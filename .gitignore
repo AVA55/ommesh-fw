@@ -1,5 +1,6 @@
 build/
 dist/
+backups/
 *.o
 *.elf
 *.bin
