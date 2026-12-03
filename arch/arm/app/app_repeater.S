@@ -715,6 +715,9 @@ app_main:
     ldr     r0, [r5, #BCFG_FLASH_ADDR]
     cmp     r0, #0
     beq     .Lrptr_id_ready
+    ldr     r1, [r0, #0]
+    adds    r1, r1, #1
+    bne     .Lrptr_id_ready
     add     r1, r0, #8192
     add     r2, r0, #12288
     str     r1, [sp, #100]
@@ -772,10 +775,15 @@ app_main:
     movs    r1, #13
     bl      hal_display_status
     ldr     r0, =g_ui_st
+    movs    r1, #1
+    strb    r1, [r0, #0]
+    ldr     r0, =g_ui_st
     mov     r1, r4
     movs    r2, #0
     ldr     r3, =g_ui_fb
     bl      mc_ui_render
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
 
     ldr     r0, =.Ls_banner_rptr
     movs    r1, #35
@@ -800,6 +808,7 @@ app_main:
 /* --- Main Event Loop --- */
 .Lrptr_loop:
     bl      hal_wdt_feed
+    bl      hal_usbd_poll
 
     bl      hal_millis
     mov     r6, r0
@@ -826,6 +835,8 @@ app_main:
     mov     r2, r6
     ldr     r3, =g_ui_fb
     bl      mc_ui_render
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
 
 .Lrptr_1hz:
     ldr     r1, =g_last_sec_ms

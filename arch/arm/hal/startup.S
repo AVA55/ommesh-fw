@@ -8,6 +8,9 @@
 
     .equ SCB_VTOR,      0xE000ED08
     .equ SCB_CPACR,     0xE000ED88
+    .equ SYST_CSR,      0xE000E010
+    .equ NVIC_ICER0,    0xE000E180
+    .equ NVIC_ICPR0,    0xE000E280
 
 /* ============================================================================
  * Cortex-M4F Vector Table (16 core + 48 nRF52840 external IRQs = 64 words)
@@ -92,6 +95,19 @@ _isr_vector:
     .type Reset_Handler, %function
     .thumb_func
 Reset_Handler:
+    /* Mask interrupts FIRST while disabling any stale bootloader SysTick/NVIC IRQs */
+    cpsid   i
+    movs    r0, #0
+    ldr     r1, =SYST_CSR
+    str     r0, [r1]
+    mvn     r2, #0
+    ldr     r1, =NVIC_ICER0
+    str     r2, [r1, #0]
+    str     r2, [r1, #4]
+    ldr     r1, =NVIC_ICPR0
+    str     r2, [r1, #0]
+    str     r2, [r1, #4]
+
     /* Set VTOR = &_isr_vector (0x00026000) */
     ldr     r0, =SCB_VTOR
     ldr     r1, =_isr_vector
@@ -130,6 +146,10 @@ Reset_Handler:
     b       .Lzero_bss
 
 .Lboot_hal:
+    /* Now that VTOR, FPU, .data, and .bss are clean, unmask interrupts */
+    movs    r0, #0
+    msr     basepri, r0
+    cpsie   i
     bl      hal_clock_init
     bl      board_init
     bl      app_main

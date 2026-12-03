@@ -188,7 +188,7 @@ def build_installer(board: str):
     dist_dir = ROOT / "dist"
     dist_dir.mkdir(parents=True, exist_ok=True)
     obj = out_dir / "installer.o"
-    assemble("arm", inst_src, obj, defines=[f"BOARD_{board.upper().replace('-', '_')}=1"])
+    assemble("arm", inst_src, obj, defines=[f"TARGET_BOARD_{board.upper().replace('-', '_')}=1"])
     elf = dist_dir / f"{board}-installer.elf"
     link_elf("arm", [obj], elf, ld_script=inst_ld)
     bin_path = dist_dir / f"{board}-installer.bin"
@@ -210,7 +210,7 @@ def build_board(board: str, role: str):
         raise RuntimeError(f"No assembly sources found for {board}-{role}")
 
     role_macro = f"ROLE_{role.upper()}=1"
-    board_macro = f"BOARD_{board.upper().replace('-', '_')}=1"
+    board_macro = f"TARGET_BOARD_{board.upper().replace('-', '_')}=1"
     objs = []
     for s in srcs:
         rel = s.relative_to(ROOT).with_suffix(".o")

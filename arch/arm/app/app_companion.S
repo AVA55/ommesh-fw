@@ -378,7 +378,7 @@ _comp_tx_packet:
     .type _comp_dispatch_frame, %function
     .thumb_func
 _comp_dispatch_frame:
-    push    {r4-r7, lr}
+    push    {r4-r8, lr}
     sub     sp, sp, #16
     ldr     r4, =g_frm_in
     ldr     r5, =g_frm_out
@@ -460,7 +460,7 @@ _comp_dispatch_frame:
 
 .Lcdf_done:
     add     sp, sp, #16
-    pop     {r4-r7, pc}
+    pop     {r4-r8, pc}
 
     .ltorg
 
@@ -471,8 +471,8 @@ _comp_dispatch_frame:
     .type app_main, %function
     .thumb_func
 app_main:
-    push    {r4-r7, lr}
-    sub     sp, sp, #112            /* sp+0..95: id/seed; sp+96: snr; sp+100: rssi */
+    push    {r4-r8, lr}
+    sub     sp, sp, #112            /* 24 + 112 = 136 (8B aligned); sp+0..95: id/seed; sp+96: snr; sp+100: rssi */
 
     /* Zero NodeState */
     ldr     r4, =g_node_state
@@ -517,6 +517,10 @@ app_main:
     movs    r0, #0x24;      strb r0, [r4, #(NODE_OFF_RADIO + RCFG_OFF_SW_LO)]
 
     ldr     r0, =.Ls_def_name
+    ldrb    r2, [r5, #BCFG_BOARD_ID]
+    cmp     r2, #BOARD_T096
+    it      eq
+    ldreq   r0, =.Ls_t096_name
     add     r1, r4, #NODE_OFF_NAME
 2:  ldrb    r2, [r0], #1; strb r2, [r1], #1; cmp r2, #0; bne 2b
 
@@ -622,6 +626,10 @@ app_main:
     ldr     r0, [r5, #BCFG_FLASH_ADDR]
     cmp     r0, #0
     beq     .Lcomp_id_ready
+    /* Non-destructive guard: do not erase existing non-ASM user flash data! */
+    ldr     r1, [r0, #0]
+    adds    r1, r1, #1
+    bne     .Lcomp_id_ready
     add     r1, r0, #8192
     add     r2, r0, #12288
     ldr     r0, =g_comp_flash_ops
@@ -639,8 +647,7 @@ app_main:
     bl      mc_log_append_safe
 
 .Lcomp_id_ready:
-    /* Init BLE SoftDevice hook + ATT/SMP host + TRNG PRNG seed */
-    bl      sd_ble_init_hook
+    /* Init BLE ATT/SMP host + TRNG PRNG seed (bare-metal: no SoftDevice MWU trap) */
     mov     r0, sp
     movs    r1, #8
     bl      hal_rng_fill
@@ -682,20 +689,18 @@ app_main:
     movs    r1, #13
     bl      hal_display_status
 
+    /* Set UI_MODE_MANUAL (always lit) and blit initial Companion Home screen */
     ldr     r0, =g_ui_st
-    movs    r1, #UI_INTENT_NEXT
-    movs    r2, #MC_ADV_TYPE_CHAT
-    movs    r3, #0
-    bl      mc_ui_handle_intent
+    movs    r1, #1
+    strb    r1, [r0, #0]
+    bl      hal_millis
+    mov     r2, r0
     ldr     r0, =g_ui_st
     mov     r1, r4
-    movs    r2, #0
     ldr     r3, =g_ui_fb
     bl      mc_ui_render
-
-    ldr     r0, =.Ls_banner_comp
-    movs    r1, #45
-    bl      hal_serial_write
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
 
     /* Init SX1262 & start RX */
     add     r0, r4, #NODE_OFF_RADIO
@@ -719,12 +724,13 @@ app_main:
 /* --- Main Event Loop --- */
 .Lcomp_loop:
     bl      hal_wdt_feed
+    bl      hal_usbd_poll
 
     bl      hal_millis
     mov     r6, r0
     str     r6, [r4, #NODE_OFF_UPTIME_MS]
 
-    /* Poll user button -> Companion UI intent + render */
+    /* Poll user button -> Companion UI intent + render + ST7735/OLED blit */
     ldrb    r0, [r5, #BCFG_BTN_PIN]
     cmp     r0, #0xFF
     beq     .Lcomp_1hz
@@ -740,11 +746,19 @@ app_main:
     movs    r2, #MC_ADV_TYPE_CHAT
     mov     r3, r6
     bl      mc_ui_handle_intent
+    cmp     r0, #6                  /* Long-press on page 5 (АДВЕРТ) -> send Self-Advert! */
+    bne     1f
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #0x0100
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+1:
     ldr     r0, =g_ui_st
     mov     r1, r4
     mov     r2, r6
     ldr     r3, =g_ui_fb
     bl      mc_ui_render
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
 
 .Lcomp_1hz:
     ldr     r1, =g_last_sec_ms
@@ -782,11 +796,66 @@ app_main:
     mov     r1, r6
     bl      mc_gps_get_fresh_utc
     cmp     r0, #0
-    beq     .Lcomp_poll_rx
+    beq     .Lcomp_1hz_ui
     str     r0, [r4, #NODE_OFF_RTC_SEC]
     ldr     r1, =g_gps_st
     ldr     r2, [r1, #0]; str r2, [r4, #NODE_OFF_LAT]
     ldr     r2, [r1, #4]; str r2, [r4, #NODE_OFF_LON]
+
+.Lcomp_1hz_ui:
+    /* If USB not configured yet on T096, show live U<reg>P<pull>I<irq> on screen;
+     * as soon as configured == 1, restore clean "T096-ASM" node name! */
+    ldrb    r0, [r5, #BCFG_BOARD_ID]
+    cmp     r0, #BOARD_T096
+    bne     .Lcomp_do_ui
+    ldr     r0, =usbd_configured
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     .Lcomp_usb_dbg
+    ldr     r0, =.Ls_t096_name
+    add     r1, r4, #NODE_OFF_NAME
+11: ldrb    r2, [r0], #1; strb r2, [r1], #1; cmp r2, #0; bne 11b
+    b       .Lcomp_do_ui
+.Lcomp_usb_dbg:
+    /* Format "U<usbreg>H<hf>P<pull>I<irq2>" (e.g. U3H3P1I04) */
+    add     r1, r4, #NODE_OFF_NAME
+    movs    r0, #'U'; strb r0, [r1, #0]
+    mov     r2, #0x40000000
+    ldr     r0, [r2, #0x438]        /* POWER->USBREGSTATUS */
+    and     r0, r0, #7
+    adds    r0, r0, #'0'; strb r0, [r1, #1]
+    movs    r0, #'H'; strb r0, [r1, #2]
+    ldr     r0, [r2, #0x40C]        /* CLOCK->HFCLKSTAT: bit16=run, bit0=xtal */
+    and     r3, r0, #1
+    ubfx    r0, r0, #16, #1
+    orr     r0, r3, r0, lsl #1
+    adds    r0, r0, #'0'; strb r0, [r1, #3]
+    movs    r0, #'P'; strb r0, [r1, #4]
+    ldr     r2, =0x40027000
+    ldr     r0, [r2, #0x504]        /* USBD->USBPULLUP */
+    and     r0, r0, #1
+    adds    r0, r0, #'0'; strb r0, [r1, #5]
+    movs    r0, #'I'; strb r0, [r1, #6]
+    ldr     r2, =usbd_irq_cnt
+    ldr     r0, [r2]
+    cmp     r0, #99; it hi; movhi r0, #99
+    movs    r2, #10
+    udiv    r3, r0, r2
+    mls     r0, r3, r2, r0
+    adds    r3, r3, #'0'; strb r3, [r1, #7]
+    adds    r0, r0, #'0'; strb r0, [r1, #8]
+    movs    r0, #0;       strb r0, [r1, #9]
+
+.Lcomp_do_ui:
+    ldr     r0, =g_ui_st
+    mov     r1, r4
+    mov     r2, r6
+    ldr     r3, =g_ui_fb
+    bl      mc_ui_render
+    cmp     r0, #0
+    beq     .Lcomp_poll_rx
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
 
 .Lcomp_poll_rx:
     ldr     r0, =g_radio_buf
@@ -1014,6 +1083,8 @@ app_main:
     .section .rodata
 .Ls_def_name:
     .asciz "MeshCore-Comp"
+.Ls_t096_name:
+    .asciz "T096-ASM"
 .Ls_reg_eu:
     .asciz "#Europe"
 .Ls_disp_comp:

@@ -39,6 +39,7 @@
     .equ SPIM_TXD_MAXCNT,       0x548
     .equ SPIM_RXD_MAXCNT,       0x538
     .equ SPIM_CONFIG,           0x554
+    .equ SPIM_FREQ_8M,          0x80000000
     .equ SPIM_FREQ_4M,          0x40000000
 
     .equ BCFG_DISP_TYPE,        3
@@ -57,7 +58,9 @@
     .bss
     .align 2
 disp_dma_buf:
-    .space 144
+    .space 328
+disp_on_flag:
+    .word 0
 
     .text
 
@@ -177,17 +180,20 @@ _disp_spim1_init:
     str     r0, [r5, #SPIM_ENABLE]
     pop     {r4-r5, pc}
 
-/* Internal: _disp_spi_tx(const u8 *buf, u32 len) via SPIM1 RAM bounce */
+/* Internal: _disp_spi_tx(const u8 *buf, u32 len) via SPIM1 RAM bounce (up to 320 B) */
     .type _disp_spi_tx, %function
     .thumb_func
 _disp_spi_tx:
     push    {r4-r5, lr}
     cmp     r1, #0
     beq     3f
-    cmp     r1, #144
+    movw    r2, #320
+    cmp     r1, r2
     it      hi
-    movhi   r1, #144
+    movhi   r1, r2
     ldr     r4, =disp_dma_buf
+    cmp     r0, r4
+    beq     .Ldst_ready
     movs    r2, #0
 1:
     ldrb    r3, [r0, r2]
@@ -195,6 +201,7 @@ _disp_spi_tx:
     adds    r2, r2, #1
     cmp     r2, r1
     blo     1b
+.Ldst_ready:
 
     ldr     r5, =NRF_SPIM1_BASE
     str     r4, [r5, #SPIM_TXD_PTR]
@@ -204,7 +211,7 @@ _disp_spi_tx:
     str     r0, [r5, #SPIM_EVENTS_END]
     movs    r0, #1
     str     r0, [r5, #SPIM_TASKS_START]
-    ldr     r2, =100000
+    ldr     r2, =200000
 2:
     ldr     r0, [r5, #SPIM_EVENTS_END]
     cmp     r0, #0
@@ -212,6 +219,7 @@ _disp_spi_tx:
     subs    r2, r2, #1
     bne     2b
 3:
+    dsb
     pop     {r4-r5, pc}
 
 /* Internal: _disp_spi_cmd(u8 cmd, const u8 *data, u32 len) */
@@ -337,21 +345,44 @@ hal_display_init:
     movs    r0, #0x29; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* DISPON */
     b       .Ldisp_done
 
-/* Type 3: ST7735 SPI TFT (t096) */
+/* Type 3: ST7735R 160x80 SPI TFT (Heltec T096 — exact port of t096/src/tft.rs!)
+ * Keeps backlight OFF (P1.12 HIGH) and panel OFF until first hal_display_blit_1bit! */
 .Ldisp_st7735:
-    ldrb    r0, [r4, #BCFG_VEXT_PIN]; movs r1, #1; bl hal_gpio_cfg_out
-    ldrb    r0, [r4, #BCFG_DISP_BL];  movs r1, #0; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BCFG_DISP_BL];  movs r1, #1; bl hal_gpio_cfg_out /* BL off (active low) */
+    ldrb    r0, [r4, #BCFG_VEXT_PIN]; movs r1, #1; bl hal_gpio_cfg_out /* VEXT on (P0.26 high) */
+    movs    r0, #100; bl hal_delay_ms
     bl      _disp_spim1_init
-    movs    r0, #10; bl hal_delay_ms
+    ldrb    r0, [r4, #BCFG_DISP_CS];  movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_DISP_RST]; movs r1, #1; bl hal_gpio_write
+    movs    r0, #2;  bl hal_delay_ms
     ldrb    r0, [r4, #BCFG_DISP_RST]; movs r1, #0; bl hal_gpio_write
     movs    r0, #10; bl hal_delay_ms
     ldrb    r0, [r4, #BCFG_DISP_RST]; movs r1, #1; bl hal_gpio_write
-    movs    r0, #20; bl hal_delay_ms
+    movs    r0, #2;  bl hal_delay_ms
+
     movs    r0, #0x11; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* SLPOUT */
-    movs    r0, #50; bl hal_delay_ms
-    movs    r0, #0x3A; ldr r1, =.Lb_05; movs r2, #1; bl _disp_spi_cmd /* 16-bit */
-    movs    r0, #0x36; ldr r1, =.Lb_60; movs r2, #1; bl _disp_spi_cmd /* landscape */
-    movs    r0, #0x29; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* DISPON */
+    movs    r0, #120; bl hal_delay_ms
+
+    /* Exact ST7735R timing, power & gamma setup table from t096/src/tft.rs */
+    movs    r0, #0xB1; ldr r1, =.Lst7735_b1; movs r2, #3;  bl _disp_spi_cmd
+    movs    r0, #0xB2; ldr r1, =.Lst7735_b1; movs r2, #3;  bl _disp_spi_cmd
+    movs    r0, #0xB3; ldr r1, =.Lst7735_b3; movs r2, #6;  bl _disp_spi_cmd
+    movs    r0, #0xB4; ldr r1, =.Lst7735_b4; movs r2, #1;  bl _disp_spi_cmd
+    movs    r0, #0xC0; ldr r1, =.Lst7735_c0; movs r2, #3;  bl _disp_spi_cmd
+    movs    r0, #0xC1; ldr r1, =.Lst7735_c1; movs r2, #1;  bl _disp_spi_cmd
+    movs    r0, #0xC2; ldr r1, =.Lst7735_c2; movs r2, #2;  bl _disp_spi_cmd
+    movs    r0, #0xC3; ldr r1, =.Lst7735_c3; movs r2, #2;  bl _disp_spi_cmd
+    movs    r0, #0xC4; ldr r1, =.Lst7735_c4; movs r2, #2;  bl _disp_spi_cmd
+    movs    r0, #0xC5; ldr r1, =.Lst7735_c5; movs r2, #1;  bl _disp_spi_cmd
+    movs    r0, #0xE0; ldr r1, =.Lst7735_e0; movs r2, #16; bl _disp_spi_cmd
+    movs    r0, #0xE1; ldr r1, =.Lst7735_e1; movs r2, #16; bl _disp_spi_cmd
+    movs    r0, #0x20; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* INVOFF */
+    movs    r0, #0x3A; ldr r1, =.Lb_05; movs r2, #1; bl _disp_spi_cmd /* 16-bit RGB565 */
+    movs    r0, #0x36; ldr r1, =.Lb_a8; movs r2, #1; bl _disp_spi_cmd /* MY|MV|BGR landscape */
+    movs    r0, #0x13; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* NORON */
+    ldr     r0, =disp_on_flag
+    movs    r1, #0
+    str     r1, [r0]
     b       .Ldisp_done
 
 /* Type 4/5: E-Paper SSD1681 (t-echo) / SSD1680 (mesh-pocket) */
@@ -375,27 +406,154 @@ hal_display_init:
 
 
 /* ----------------------------------------------------------------------------
+ * void hal_display_blit_1bit(const u8 *fb1024)
+ * Blits 128x64 1-bit vertical-page framebuffer (from mc_ui_render) to the
+ * board's display:
+ *   - Type 1 (SSD1306): writes all 8 pages x 128B over TWIM0
+ *   - Type 3 (ST7735 T096 160x80): centers 128x64 at (16, 8) with PANEL_Y=24,
+ *     streams 80 RGB565 scanlines (320 B each) over SPIM1, then turns panel &
+ *     backlight ON on the first frame!
+ * ---------------------------------------------------------------------------- */
+    .global hal_display_blit_1bit
+    .type hal_display_blit_1bit, %function
+    .thumb_func
+hal_display_blit_1bit:
+    push    {r4-r11, lr}
+    sub     sp, sp, #12
+    mov     r4, r0                  /* fb1024 */
+    ldr     r5, =board_config
+    ldrb    r0, [r5, #BCFG_DISP_TYPE]
+    cmp     r0, #3
+    beq     .Lblit_st7735
+    cmp     r0, #1
+    bne     .Lblit_done
+
+    /* SSD1306: write 8 pages x 128 bytes */
+    ldrb    r6, [r5, #BCFG_DISP_I2C_ADDR]
+    movs    r7, #0
+.Lblit_ssd_pg:
+    movs    r0, #0x00; strb r0, [sp, #0]
+    movs    r0, #0x22; strb r0, [sp, #1]
+    strb    r7, [sp, #2]
+    strb    r7, [sp, #3]
+    movs    r0, #0x21; strb r0, [sp, #4]
+    movs    r0, #0x00; strb r0, [sp, #5]
+    movs    r0, #0x7F; strb r0, [sp, #6]
+    mov     r0, r6
+    mov     r1, sp
+    movs    r2, #7
+    bl      hal_twim_write
+
+    /* Build [0x40, 128 bytes] in disp_dma_buf and send */
+    ldr     r8, =disp_dma_buf
+    movs    r0, #0x40
+    strb    r0, [r8, #0]
+    add     r9, r4, r7, lsl #7
+    movs    r1, #0
+1:
+    ldrb    r2, [r9, r1]
+    adds    r3, r1, #1
+    strb    r2, [r8, r3]
+    mov     r1, r3
+    cmp     r1, #128
+    blo     1b
+    mov     r0, r6
+    mov     r1, r8
+    movs    r2, #129
+    bl      hal_twim_write
+
+    adds    r7, r7, #1
+    cmp     r7, #8
+    blo     .Lblit_ssd_pg
+    b       .Lblit_done
+
+.Lblit_st7735:
+    /* CASET 0..159, RASET 24..103 (PANEL_X=0, PANEL_Y=24, 160x80 landscape) */
+    movs    r0, #0x2A; ldr r1, =.Lst7735_caset; movs r2, #4; bl _disp_spi_cmd
+    movs    r0, #0x2B; ldr r1, =.Lst7735_raset; movs r2, #4; bl _disp_spi_cmd
+
+    /* Begin RAMWR (0x2C) with CS low across all 80 scanlines */
+    ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BCFG_DISP_DC]; movs r1, #0; bl hal_gpio_write
+    movs    r0, #0x2C
+    strb    r0, [sp, #0]
+    mov     r0, sp
+    movs    r1, #1
+    bl      _disp_spi_tx
+    ldrb    r0, [r5, #BCFG_DISP_DC]; movs r1, #1; bl hal_gpio_write
+
+    /* Stream 80 scanlines x 160 RGB565 pixels (320 bytes each) */
+    movs    r6, #0                  /* y = 0..79 */
+.Lblit_row:
+    ldr     r7, =disp_dma_buf
+    /* Zero full 320-byte scanline (80 words) */
+    movs    r0, #0
+    mov     r1, r7
+    movs    r2, #80
+1:
+    str     r0, [r1], #4
+    subs    r2, r2, #1
+    bne     1b
+
+    /* Centered 128x64 UI sits at y in [8..71], x in [16..143] */
+    cmp     r6, #8
+    blo     .Lblit_send_row
+    cmp     r6, #72
+    bhs     .Lblit_send_row
+
+    subs    r8, r6, #8              /* uy = y - 8 (0..63) */
+    lsrs    r9, r8, #3              /* page = uy >> 3 */
+    and     r8, r8, #7              /* bit_idx = uy & 7 */
+    movs    r10, #1
+    lsl     r10, r10, r8            /* bit_mask = 1 << (uy & 7) */
+    add     r9, r4, r9, lsl #7      /* page_ptr = fb + page*128 */
+    add     r11, r7, #32            /* line_ptr = disp_dma_buf + 16*2 */
+
+    movs    r1, #0                  /* ux = 0..127 */
+    movw    r2, #0xFFFF             /* white RGB565 */
+2:
+    ldrb    r3, [r9, r1]
+    tst     r3, r10
+    it      ne
+    strhne  r2, [r11, r1, lsl #1]
+    adds    r1, r1, #1
+    cmp     r1, #128
+    blo     2b
+
+.Lblit_send_row:
+    mov     r0, r7
+    movw    r1, #320
+    bl      _disp_spi_tx
+    adds    r6, r6, #1
+    cmp     r6, #80
+    blo     .Lblit_row
+
+    ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #1; bl hal_gpio_write
+
+    /* On first frame, turn ST7735 panel ON (0x29) and backlight ON (P1.12 LOW)! */
+    ldr     r6, =disp_on_flag
+    ldr     r0, [r6]
+    cmp     r0, #0
+    bne     .Lblit_done
+    movs    r0, #1
+    str     r0, [r6]
+    movs    r0, #0x29; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* DISPON */
+    ldrb    r0, [r5, #BCFG_DISP_BL]; movs r1, #0; bl hal_gpio_write /* BL active low -> ON */
+
+.Lblit_done:
+    add     sp, sp, #12
+    pop     {r4-r11, pc}
+    .size hal_display_blit_1bit, . - hal_display_blit_1bit
+
+
+/* ----------------------------------------------------------------------------
  * void hal_display_status(const u8 *text, u32 len)
- * Minimal non-blocking status bar indicator write on the board's display.
  * ---------------------------------------------------------------------------- */
     .global hal_display_status
     .type hal_display_status, %function
     .thumb_func
 hal_display_status:
-    push    {r4-r6, lr}
-    mov     r4, r0
-    mov     r5, r1
-    ldr     r6, =board_config
-    ldrb    r0, [r6, #BCFG_DISP_TYPE]
-    cmp     r0, #1
-    bne     1f
-    /* SSD1306: set page 0, col 0..127 and write status pattern */
-    ldrb    r0, [r6, #BCFG_DISP_I2C_ADDR]
-    ldr     r1, =.Lssd1306_page0
-    movs    r2, #7
-    bl      hal_twim_write
-1:
-    pop     {r4-r6, pc}
+    bx      lr
     .size hal_display_status, . - hal_display_status
 
     .section .rodata
@@ -409,10 +567,22 @@ hal_display_status:
 .Lssd1306_zero_row:
     .byte 0x40                      /* control byte: GDDRAM data */
     .fill 128, 1, 0x00
-.Lssd1306_page0:
-    .byte 0x00, 0x22, 0x00, 0x00, 0x21, 0x00, 0x7F
+.Lst7735_b1: .byte 0x01, 0x2C, 0x2D
+.Lst7735_b3: .byte 0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D
+.Lst7735_b4: .byte 0x07
+.Lst7735_c0: .byte 0xA2, 0x02, 0x84
+.Lst7735_c1: .byte 0xC5
+.Lst7735_c2: .byte 0x0A, 0x00
+.Lst7735_c3: .byte 0x8A, 0x2A
+.Lst7735_c4: .byte 0x8A, 0xEE
+.Lst7735_c5: .byte 0x0E
+.Lst7735_e0: .byte 0x02, 0x1C, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2D, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10
+.Lst7735_e1: .byte 0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10
+.Lst7735_caset: .byte 0x00, 0x00, 0x00, 0x9F   /* 0..159 */
+.Lst7735_raset: .byte 0x00, 0x18, 0x00, 0x67   /* 24..103 */
 .Lb_55: .byte 0x55
 .Lb_60: .byte 0x60
+.Lb_a8: .byte 0xA8
 .Lb_05: .byte 0x05
 .Lb_03: .byte 0x03
 .Lb_80: .byte 0x80

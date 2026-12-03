@@ -8,6 +8,7 @@
     .equ NRF_CLOCK_BASE,        0x40000000
     .equ CLK_TASKS_HFCLKSTART,  0x000
     .equ CLK_TASKS_LFCLKSTART,  0x008
+    .equ CLK_TASKS_LFCLKSTOP,   0x00C
     .equ CLK_EVENTS_HFSTARTED,  0x100
     .equ CLK_EVENTS_LFSTARTED,  0x104
     .equ CLK_LFCLKSRC,          0x518
@@ -18,9 +19,11 @@
     .equ RTC_TASKS_STOP,        0x004
     .equ RTC_TASKS_CLEAR,       0x008
     .equ RTC_EVENTS_OVRFLW,     0x104
+    .equ RTC_EVENTS_COMPARE0,   0x140
     .equ RTC_INTENSET,          0x304
     .equ RTC_COUNTER,           0x504
     .equ RTC_PRESCALER,         0x508
+    .equ RTC_CC0,               0x540
 
     .equ NRF_WDT_BASE,          0x40010000
     .equ WDT_RR0,               0x600
@@ -52,9 +55,8 @@ hal_clock_init:
     push    {r4-r5, lr}
     ldr     r4, =NRF_CLOCK_BASE
 
-    /* Enable REG1 DC/DC converter */
-    movs    r0, #1
-    str     r0, [r4, #PWR_DCDCEN]
+    /* Keep REG1 in safe LDO mode (matching embassy-nrf Config::default / t096) —
+     * enabling DCDCEN=1 on boards without an external DCC inductor drops DEC4! */
 
     /* Start 32 MHz HFCLK crystal */
     movs    r0, #0
@@ -69,7 +71,9 @@ hal_clock_init:
     subs    r1, r1, #1
     bne     1b
 2:
-    /* Configure LFCLK source from board_config (0=RC, 1=XTAL) */
+    /* Stop LFCLK before modifying LFCLKSRC (nRF52840 PS §5.4.2.3), then start */
+    movs    r0, #1
+    str     r0, [r4, #CLK_TASKS_LFCLKSTOP]
     ldr     r5, =board_config
     ldrb    r0, [r5, #BCFG_LFCLK_SRC]
     str     r0, [r4, #CLK_LFCLKSRC]
@@ -92,9 +96,12 @@ hal_clock_init:
     str     r0, [r4, #RTC_TASKS_CLEAR]
     movs    r0, #31
     str     r0, [r4, #RTC_PRESCALER]
+    movs    r0, #10                 /* Initial 10ms wake compare */
+    str     r0, [r4, #RTC_CC0]
     movs    r0, #0
     str     r0, [r4, #RTC_EVENTS_OVRFLW]
-    movs    r0, #2                  /* OVRFLW interrupt (bit 1) */
+    str     r0, [r4, #RTC_EVENTS_COMPARE0]
+    ldr     r0, =0x00010002         /* OVRFLW (bit 1) | COMPARE0 (bit 16) */
     str     r0, [r4, #RTC_INTENSET]
 
     /* Enable RTC1 IRQ (17) in NVIC */
@@ -110,19 +117,33 @@ hal_clock_init:
 
 
 /* ----------------------------------------------------------------------------
- * RTC1_IRQHandler: clears overflow event and increments upper 24-bit epoch counter
+ * RTC1_IRQHandler: handles OVRFLW (upper epoch) and periodic 10ms COMPARE0 wake
  * ---------------------------------------------------------------------------- */
     .global RTC1_IRQHandler
     .type RTC1_IRQHandler, %function
     .thumb_func
 RTC1_IRQHandler:
     ldr     r0, =NRF_RTC1_BASE
+    ldr     r1, [r0, #RTC_EVENTS_OVRFLW]
+    cmp     r1, #0
+    beq     1f
     movs    r1, #0
     str     r1, [r0, #RTC_EVENTS_OVRFLW]
     ldr     r2, =rtc1_ovrflw_hi
     ldr     r3, [r2]
     adds    r3, r3, #1
     str     r3, [r2]
+1:
+    ldr     r1, [r0, #RTC_EVENTS_COMPARE0]
+    cmp     r1, #0
+    beq     2f
+    movs    r1, #0
+    str     r1, [r0, #RTC_EVENTS_COMPARE0]
+    ldr     r2, [r0, #RTC_COUNTER]
+    adds    r2, r2, #10             /* re-arm ~10ms wake so WFE never stalls */
+    bic     r2, r2, #0xFF000000
+    str     r2, [r0, #RTC_CC0]
+2:
     dsb
     bx      lr
     .size RTC1_IRQHandler, . - RTC1_IRQHandler

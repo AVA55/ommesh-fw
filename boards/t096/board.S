@@ -70,11 +70,12 @@ board_init:
     movs    r0, #2;                      bl hal_delay_ms
     movs    r0, #12;        movs r1, #1; bl hal_gpio_cfg_out
     movs    r0, #(32 + 9);  movs r1, #0; bl hal_gpio_cfg_out
-    /* LED P0.28 off (low), VEXT P0.26 low, BATT_EN P1.15 low, BTN P1.10 pull-up */
-    movs    r0, #28;        movs r1, #0; bl hal_gpio_cfg_out
+    /* LED P0.28 brief boot pulse, VEXT P0.26 low, BATT_EN P1.15 low, BTN P1.10 pull-up */
+    movs    r0, #28;        movs r1, #1; bl hal_gpio_cfg_out
     movs    r0, #26;        movs r1, #0; bl hal_gpio_cfg_out
     movs    r0, #(32 + 15); movs r1, #0; bl hal_gpio_cfg_out
     movs    r0, #(32 + 10); movs r1, #3; bl hal_gpio_cfg_in
     bl      hal_radio_gpio_spi_init
+    movs    r0, #28;        movs r1, #0; bl hal_gpio_write
     pop     {r4, pc}
     .size board_init, . - board_init
