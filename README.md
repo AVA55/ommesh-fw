@@ -30,6 +30,10 @@
 - **Чтение родных настроек `meshcore-rs` из флеш-памяти:** при прошивке поверх `meshcore-rs` узел сам читает разделы `MCRS` (`Identity`, `Prefs`, `Channels`, `Clock`) и журнал контактов `MCLG`, мгновенно выходя в эфир со старым ключом, именем, частотой и всеми каналами.
 - **Все исправления ошибок `meshcore-rs` (`dev.14..dev.28`) перенесены побитово** и покрыты автоматическими тестами под QEMU для всех трёх архитектур.
 
+<div align="center">
+  <img src="docs/images/size-comparison.jpg" alt="Firmware Size Comparison — OMCASM up to 23x smaller" width="100%" />
+</div>
+
 ---
 
 ## 🧩 Три процессорные архитектуры — единый протокол
