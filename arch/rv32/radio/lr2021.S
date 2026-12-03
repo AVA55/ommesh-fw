@@ -1119,18 +1119,23 @@ lr2021_cad:
     call    .Llr_set_irq
     bnez    a0, .Lcad_busy
 
+    /* FIX #46/#53: propagate SPI/busy error from CLEAR_IRQ */
     li      a0, -1
     call    .Llr_clear_irq
+    bnez    a0, .Lcad_err_restore
 
     /* SET_LORA_CAD (0x0228) */
     li      a0, LR2021_CMD_SET_LORA_CAD
     li      a1, 0
     li      a2, 0
     call    .Llr_write
-    bnez    a0, .Lcad_busy
+    bnez    a0, .Lcad_err_restore
 
-    /* Poll IRQ for CAD_DONE up to 250 ms */
-    li      s0, 250
+    /* FIX #52: compute symbol-based CAD timeout: 3 * symbol_ms + 20 ms
+     * (at SF12/BW31.25 two symbols alone exceed 250 ms!). */
+    la      a0, .Llr_state
+    call    lr2021_cad_timeout_ms
+    mv      s0, a0
 .Lcad_poll:
     call    .Llr_irq_status
     li      t0, LR_IRQ_CAD_DONE
@@ -1145,7 +1150,8 @@ lr2021_cad:
 .Lcad_done:
     mv      s0, a0
     call    lr2021_set_rx
-    /* Busy if CAD_DONE==0 OR CAD_DETECTED!=0 */
+    /* FIX #52: report clear (0) ONLY when IRQ_CAD_DONE && !IRQ_CAD_DETECTED;
+     * timeout, unrelated IRQ, or CAD_DETECTED all report busy (1)! */
     li      t0, LR_IRQ_CAD_DONE
     and     t1, s0, t0
     beqz    t1, .Lcad_busy
@@ -1155,6 +1161,8 @@ lr2021_cad:
     li      a0, 0
     j       .Lcad_ret
 
+.Lcad_err_restore:
+    call    lr2021_set_rx
 .Lcad_busy:
     li      a0, 1
 .Lcad_ret:
@@ -1163,3 +1171,36 @@ lr2021_cad:
     addi    sp, sp, 32
     ret
 .size lr2021_cad, .-lr2021_cad
+
+/* ----------------------------------------------------------------------------
+ * u32 lr2021_cad_timeout_ms(const RadioParams *cfg)
+ *   FIX #52: 3 * symbol_ms + 20 = (3000 << clamp(sf, 5, 12)) / bw_hz + 20
+ *   (e.g. SF12/BW31.25k -> 413 ms; SF8/BW62.5k -> 32 ms)
+ * ---------------------------------------------------------------------------- */
+.section .text.lr2021_cad_timeout_ms, "ax", @progbits
+.balign 4
+.globl lr2021_cad_timeout_ms
+.type lr2021_cad_timeout_ms, @function
+lr2021_cad_timeout_ms:
+    li      t0, 8
+    li      t1, 62500
+    beqz    a0, .Lct_calc
+    lbu     t0, RCFG_OFF_SF(a0)
+    lw      t1, RCFG_OFF_BW_HZ(a0)
+    li      t2, 5
+    bgeu    t0, t2, .Lct_sf_lo
+    mv      t0, t2
+.Lct_sf_lo:
+    li      t2, 12
+    bleu    t0, t2, .Lct_sf_hi
+    mv      t0, t2
+.Lct_sf_hi:
+    bnez    t1, .Lct_calc
+    li      t1, 62500
+.Lct_calc:
+    li      t2, 3000
+    sll     t2, t2, t0                  /* 3000 << sf (max 12,288,000, fits u32) */
+    divu    a0, t2, t1
+    addi    a0, a0, 20
+    ret
+.size lr2021_cad_timeout_ms, .-lr2021_cad_timeout_ms

@@ -10,6 +10,17 @@
 #undef BOARD_T3S3
 #include "meshcore_consts.inc"
 
+.equ CMD_SET_DEFAULT_FLOOD_SCOPE,   63
+.equ CMD_GET_DEFAULT_FLOOD_SCOPE,   64
+.equ RESP_CODE_DEFAULT_FLOOD_SCOPE, 28
+
+    .weak mc_mcrs_handle_cmd
+
+    .bss
+    .align 4
+g_comp_scope_name:  .space 32
+g_comp_scope_key:   .space 16
+
     .section .rodata
     .align 4
 .Lcomp_build_date:  .asciz "2026-12-03"
@@ -101,6 +112,9 @@ mc_companion_handle_frame:
     slli    a9, a9, 8
     or      a7, a8, a9              /* a7 = payload_len */
     beqz    a7, .Lcf_zero
+    /* FIX #49: Drop frames exceeding COMP_MAX_FRAME_SIZE (176 bytes) */
+    movi    a8, COMP_MAX_FRAME_SIZE
+    bltu    a8, a7, .Lcf_zero
     addi    a8, a7, 3
     bltu    a4, a8, .Lcf_zero
 
@@ -136,7 +150,14 @@ mc_companion_handle_frame:
     beq     a8, a9, .Lcmd_export_prv
     movi    a9, CMD_REBOOT
     beq     a8, a9, .Lcmd_ok
+    movi    a9, CMD_SET_DEFAULT_FLOOD_SCOPE
+    beq     a8, a9, .Lcmd_set_flood_scope
+    movi    a9, CMD_GET_DEFAULT_FLOOD_SCOPE
+    beq     a8, a9, .Lcmd_get_flood_scope
+    movi    a9, MCRS_OPCODE
+    beq     a8, a9, .Lcmd_mcrs
 
+.Lcmd_unsup:
     /* Unsupported command -> [RESP_CODE_ERR, 1] */
     movi    a8, 1
     j       .Lcmd_err
@@ -447,6 +468,114 @@ mc_companion_handle_frame:
     addi    a11, a11, 1
     addi    a12, a12, -1
     bnez    a12, .Lcep_cp
+    j       .Lcf_finish
+
+/* --- 13. CMD_SET_DEFAULT_FLOOD_SCOPE (63) — FIX #57 --- */
+.Lcmd_set_flood_scope:
+    movi    a8, 1
+    beq     a7, a8, .Lsfs_clear
+    /* Reject truncated payloads 2..47 bytes (must be 1 or >= 48) */
+    movi    a8, 48
+    bltu    a7, a8, .Lcmd_err_arg
+
+    /* Validate name in cmd[1..31]: non-empty and < 31 bytes (NUL present) */
+    addi    a8, a3, 1
+    movi    a9, 0
+    movi    a10, 31
+.Lsfs_scan:
+    beq     a9, a10, .Lcmd_err_arg
+    add     a11, a8, a9
+    l8ui    a12, a11, 0
+    beqz    a12, .Lsfs_scanned
+    addi    a9, a9, 1
+    j       .Lsfs_scan
+.Lsfs_scanned:
+    beqz    a9, .Lcmd_err_arg
+
+    /* Store name + NUL into g_comp_scope_name */
+    movi    a11, g_comp_scope_name
+    mov     a12, a9
+.Lsfs_cp_name:
+    l8ui    a13, a8, 0
+    s8i     a13, a11, 0
+    addi    a8, a8, 1
+    addi    a11, a11, 1
+    addi    a12, a12, -1
+    bnez    a12, .Lsfs_cp_name
+    movi    a13, 0
+    s8i     a13, a11, 0
+
+    /* Store 16-byte key from cmd[32..47] into g_comp_scope_key */
+    addi    a8, a3, 32
+    movi    a11, g_comp_scope_key
+    movi    a12, 16
+.Lsfs_cp_key:
+    l8ui    a13, a8, 0
+    s8i     a13, a11, 0
+    addi    a8, a8, 1
+    addi    a11, a11, 1
+    addi    a12, a12, -1
+    bnez    a12, .Lsfs_cp_key
+    j       .Lcmd_ok
+
+.Lsfs_clear:
+    movi    a8, g_comp_scope_name
+    movi    a9, 0
+    s8i     a9, a8, 0
+    movi    a8, g_comp_scope_key
+    movi    a10, 16
+.Lsfs_clr_k:
+    s8i     a9, a8, 0
+    addi    a8, a8, 1
+    addi    a10, a10, -1
+    bnez    a10, .Lsfs_clr_k
+    j       .Lcmd_ok
+
+/* --- 14. CMD_GET_DEFAULT_FLOOD_SCOPE (64) --- */
+.Lcmd_get_flood_scope:
+    movi    a8, g_comp_scope_name
+    l8ui    a8, a8, 0
+    beqz    a8, .Lgfs_empty
+    movi    a4, 48
+    movi    a8, 51
+    bltu    a6, a8, .Lcf_zero
+    addi    a7, a5, 3
+    movi    a8, RESP_CODE_DEFAULT_FLOOD_SCOPE
+    s8i     a8, a7, 0
+    addi    a10, a7, 1
+    movi    a11, g_comp_scope_name
+    movi    a12, 31
+    call8   comp_write_padded
+    movi    a8, g_comp_scope_key
+    addi    a9, a7, 32
+    movi    a10, 16
+.Lgfs_cp_k:
+    l8ui    a11, a8, 0
+    s8i     a11, a9, 0
+    addi    a8, a8, 1
+    addi    a9, a9, 1
+    addi    a10, a10, -1
+    bnez    a10, .Lgfs_cp_k
+    j       .Lcf_finish
+.Lgfs_empty:
+    movi    a4, 1
+    addi    a7, a5, 3
+    movi    a8, RESP_CODE_DEFAULT_FLOOD_SCOPE
+    s8i     a8, a7, 0
+    j       .Lcf_finish
+
+/* --- 15. MCRS v3 Extension Opcode 0x70 -> mc_mcrs_handle_cmd --- */
+.Lcmd_mcrs:
+    movi    a8, mc_mcrs_handle_cmd
+    beqz    a8, .Lcmd_unsup
+    mov     a10, a2                 /* node */
+    mov     a11, a3                 /* in ([0x70, subcmd, ...]) */
+    mov     a12, a7                 /* in_len */
+    addi    a13, a5, 3              /* out = out_frame + 3 */
+    addi    a14, a6, -3             /* out_cap = out_cap - 3 */
+    callx8  a8
+    beqz    a10, .Lcf_zero
+    mov     a4, a10                 /* body_len */
     j       .Lcf_finish
 
 /* --- Common OK / ERR / Frame Wrap --- */

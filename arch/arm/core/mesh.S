@@ -113,6 +113,20 @@ mc_mesh_route_rx:
     adds    r0, r0, #1
     str     r0, [r4, #NODE_OFF_RX_COUNT]
 
+    /* Phase 2 #58: reject ADVERT packets with payload_len < 100 or > 132 BEFORE seen-table insertion
+     * to prevent unsigned-tail flood-dedup bypass! */
+    ldrb    r6, [r5, #PKT_OFF_HEADER]
+    lsrs    r8, r6, #MC_PH_TYPE_SHIFT
+    ands    r8, r8, #MC_PH_TYPE_MASK
+    cmp     r8, #MC_PT_ADVERT
+    bne     .Lrt_check_seen
+    ldrh    r0, [r5, #PKT_OFF_PAYLOAD_LEN]
+    cmp     r0, #100
+    blo     .Lrt_drop_err
+    cmp     r0, #(100 + MC_MAX_ADVERT_DATA_SIZE)
+    bhi     .Lrt_drop_err
+
+.Lrt_check_seen:
     /* Compute packet hash and check/add seen table */
     mov     r0, r5
     mov     r1, sp
@@ -183,20 +197,25 @@ mc_mesh_route_rx:
     tst     r0, #1
     beq     .Lrt_local
 
-    /* hash_size = (path_len >> 6) + 1; hash_count = path_len & 0x3F */
+    /* hash_size = (path_len >> 6) + 1; reject reserved 4-byte mode (3); hash_count = path_len & 0x3F */
     ldrb    r9, [r5, #PKT_OFF_PATH_LEN]
     lsrs    r10, r9, #6
+    cmp     r10, #3
+    beq     .Lrt_drop
     adds    r10, r10, #1            /* r10 = hash_size (1..3) */
     and     r6, r9, #MC_PATH_HASH_COUNT_MASK /* r6 = hash_count */
 
-    /* Check max_hops */
+    /* Check max_hops and cap FLOOD at RPTR_MAX_FLOOD_HOPS (63) (Phase 2 #32) */
     ldrb    r0, [r4, #NODE_OFF_MAX_HOPS]
     cbnz    r0, .Lrt_have_maxh
-    movs    r0, #64
+    movs    r0, #RPTR_MAX_FLOOD_HOPS
 .Lrt_have_maxh:
+    cmp     r0, #RPTR_MAX_FLOOD_HOPS
+    it      hi
+    movhi   r0, #RPTR_MAX_FLOOD_HOPS
     cmp     r6, r0
     bhs     .Lrt_drop
-    cmp     r6, #MC_PATH_HASH_COUNT_MASK
+    cmp     r6, #RPTR_MAX_FLOOD_HOPS
     bhs     .Lrt_drop
 
     /* Check (hash_count + 1) * hash_size <= MC_MAX_PATH_SIZE (64) */
@@ -323,7 +342,7 @@ mc_mesh_route_rx:
     bl      _mc_update_neighbor
     b       .Lrt_local
 
-    /* --- DIRECT TRACE path --- */
+    /* --- DIRECT TRACE path (Phase 2 #50: cap TRACE path at 63 hops) --- */
 .Lrt_trace:
     ldrh    r6, [r5, #PKT_OFF_PAYLOAD_LEN]
     cmp     r6, #9
@@ -339,6 +358,14 @@ mc_mesh_route_rx:
     lsl     r10, r10, r0            /* r10 = hash_len */
     lsl     r7, r9, r0              /* r7 = offset = path_len << path_sz */
     sub     r8, r6, #9              /* r8 = available hash bytes */
+
+    /* Validate trace hop table: avail % hash_len == 0 and (avail / hash_len) <= 63 (#50) */
+    subs    r1, r10, #1
+    tst     r8, r1
+    bne     .Lrt_drop
+    lsr     r1, r8, r0
+    cmp     r1, #RPTR_MAX_TRACE_HOPS
+    bhi     .Lrt_drop
 
     cmp     r7, r8
     bhs     .Lrt_local              /* reached destination */
@@ -362,11 +389,11 @@ mc_mesh_route_rx:
     cmp     r0, r10
     blo     .Lrt_tr_cmp
 
-    /* Must have repeat_enabled and path_len < 63 */
+    /* Must have repeat_enabled and path_len < RPTR_MAX_TRACE_HOPS (63) (#50) */
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     tst     r0, #1
     beq     .Lrt_drop
-    cmp     r9, #MC_PATH_HASH_COUNT_MASK
+    cmp     r9, #RPTR_MAX_TRACE_HOPS
     bhs     .Lrt_drop
 
     /* Append pkt->snr to pkt->path[path_len++] */

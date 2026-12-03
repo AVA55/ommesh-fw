@@ -1,7 +1,8 @@
 /* ============================================================================
  * MeshCore Pure Assembly (RV32IMAC) — Companion Radio Application (XIAO ESP32-C6)
  * Uses: Semtech LR2021 driver + MeshCore protocol core + v14 Binary Framing
- * over USB Serial/JTAG ('<' len_lo len_hi cmd... -> '>' len_lo len_hi resp...).
+ *       + Phase 2 Subsystems (OTA, BLE NUS/LESC, MCRS v3, AckTable, FloodGuard,
+ *         TimeSync, Storage/LittleFS/Crash, CayenneLPP, GPS NMEA, OLED UI)
  * Exports: app_main
  * ============================================================================ */
 
@@ -22,8 +23,60 @@
 .equ DEFAULT_TX_DBM,            22
 .equ DEFAULT_EPOCH,             1735689600
 
+/* Phase 2 state sizes & offsets */
+.equ OTA_STRUCT_SIZE,           1872
+.equ OTA_COMMITTED,             12
+.equ OTA_POL_ROLE,              145
+.equ FWS_SIZE,                  16
+.equ FWS_TRIAL_SLOT,            0
+.equ FWS_NO_TRIAL,              0xFF
+.equ BLE_HOST_SIZE,             720
+.equ BLE_OFF_RNG_LO,            60
+.equ BLE_OFF_RX_LEN,            336
+.equ BLE_OFF_RX_BUF,            340
+.equ BLE_OFF_LOCAL_IRK,         700
+.equ ACK_TABLE_SIZE,            1416
+.equ FG_STRUCT_SIZE,            912
+.equ TIMESYNC_STRUCT_SIZE,      12
+.equ LOG_STRUCT_SIZE,           32
+.equ CRASH_STRUCT_SIZE,         24
+.equ GPS_STRUCT_SIZE,           32
+.equ GPS_UTC_EPOCH,             12
+.equ GPS_UTC_VALID,             26
+.equ UI_STRUCT_SIZE,            32
+.equ UI_TIMEOUT,                12
+.equ UI_PAGE_CNT,               22
+.equ UI_ROLE,                   23
+
+.equ NVM_ARENA_SIZE,            16384   /* 4 x 4KB sectors */
+.equ OTA_SLOT_SIZE,             16384   /* 4 x 4KB sectors */
+.equ INPLACE_PLAN_CAP,          8192
+
+.equ GPIO_BASE,                 0x60091000
+.equ GPIO_IN,                   0x3C
+.equ PIN_BOOT,                  9
+
 .section .rodata.app_companion, "a", @progbits
 .Lcmp_default_name: .asciz "XIAO-C6-Comp"
+
+.align 2
+.Lcmp_ota_vt:
+    .word .Lcmp_vt_cap
+    .word .Lcmp_vt_erase
+    .word .Lcmp_vt_write
+    .word .Lcmp_vt_read
+    .word .Lcmp_vt_activate
+    .word .Lcmp_vt_runcap
+    .word .Lcmp_vt_readrun
+    .word 0                             /* format = 0 (ESP32) */
+    .word OTA_ESP_CHIP_ESP32C6          /* chip_id = 0x000D */
+    .word 0x42000000                    /* load_addr */
+
+.Lcmp_flash_ops:
+    .word .Lcmp_fops_read
+    .word .Lcmp_fops_write
+    .word .Lcmp_fops_erase
+    .word .Lcmp_nvm_flash
 
 .section .bss.app_companion, "aw", @nobits
 .align 2
@@ -34,8 +87,36 @@
 .Lcmp_out_frame:    .space 260
 .Lcmp_seed:         .space 32
 
-.section .text.app_main, "ax", @progbits
+.Lcmp_nmea_buf:     .space 128
+.Lcmp_nmea_len:     .space 4
+.Lcmp_boot_act:     .space 4
+.Lcmp_ble_ntf:      .space 260
+
+.align 2
+.Lcmp_fw_state:     .space FWS_SIZE
+.Lcmp_crash_log:    .space CRASH_STRUCT_SIZE
+.Lcmp_log_state:    .space LOG_STRUCT_SIZE
+.Lcmp_ts_state:     .space TIMESYNC_STRUCT_SIZE
+.Lcmp_gps_state:    .space GPS_STRUCT_SIZE
+.Lcmp_ui_state:     .space UI_STRUCT_SIZE
+.Lcmp_lpp_buf:      .space 64
+
+.align 2
+.Lcmp_ota_sess:     .space OTA_STRUCT_SIZE
+.Lcmp_ble_host:     .space BLE_HOST_SIZE
+.Lcmp_ack_table:    .space ACK_TABLE_SIZE
+.Lcmp_flood_guard:  .space FG_STRUCT_SIZE
+.Lcmp_fb1024:       .space 1024
+.Lcmp_nvm_flash:    .space NVM_ARENA_SIZE
+.Lcmp_ota_slot:     .space OTA_SLOT_SIZE
+.Lcmp_inplace_plan: .space INPLACE_PLAN_CAP
+
+/* ============================================================================
+ * Small helpers + Board FlashOps & OtaTargetVtable backends
+ * ============================================================================ */
+.section .text.app_companion_helpers, "ax", @progbits
 .balign 4
+
 .Lcmp_strcpy:
     addi    a2, a2, -1
 .Lcsc_loop:
@@ -51,9 +132,617 @@
     sb      zero, 0(a0)
     ret
 
+.Lcmp_memcpy:
+    beqz    a2, .Lcmc_done
+.Lcmc_lp:
+    lbu     t0, 0(a1)
+    sb      t0, 0(a0)
+    addi    a0, a0, 1
+    addi    a1, a1, 1
+    addi    a2, a2, -1
+    bnez    a2, .Lcmc_lp
+.Lcmc_done:
+    ret
+
+/* FlashOps (0=ok, nonzero=err) over NVM_ARENA_SIZE */
+.Lcmp_fops_read:
+    mv      t3, a0
+    mv      t4, a1
+    mv      t5, a2
+    mv      t6, a3
+    li      a3, NVM_ARENA_SIZE
+    bgtu    t4, a3, .Lcfop_err
+    sub     t0, a3, t4
+    bgtu    t6, t0, .Lcfop_err
+    mv      a0, t5
+    add     a1, t3, t4
+    mv      a2, t6
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    call    .Lcmp_memcpy
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    li      a0, 0
+    ret
+
+.Lcmp_fops_write:
+    mv      t3, a0
+    mv      t4, a1
+    mv      t5, a2
+    mv      t6, a3
+    li      a3, NVM_ARENA_SIZE
+    bgtu    t4, a3, .Lcfop_err
+    sub     t0, a3, t4
+    bgtu    t6, t0, .Lcfop_err
+    add     a0, t3, t4
+    mv      a1, t5
+    mv      a2, t6
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    call    .Lcmp_memcpy
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    li      a0, 0
+    ret
+
+.Lcmp_fops_erase:
+    li      t0, 4096
+    li      t1, NVM_ARENA_SIZE
+    bgtu    a1, t1, .Lcfop_err
+    sub     t2, t1, a1
+    bgtu    t0, t2, .Lcfop_err
+    add     a0, a0, a1
+    li      t3, 0xFF
+.Lcfe_lp:
+    sb      t3, 0(a0)
+    addi    a0, a0, 1
+    addi    t0, t0, -1
+    bnez    t0, .Lcfe_lp
+    li      a0, 0
+    ret
+.Lcfop_err:
+    li      a0, 1
+    ret
+
+/* OtaTargetVtable (1=ok, 0=err) over OTA_SLOT_SIZE */
+.Lcmp_vt_cap:
+.Lcmp_vt_runcap:
+    li      a0, OTA_SLOT_SIZE
+    ret
+.Lcmp_vt_activate:
+    li      a0, 1
+    ret
+.Lcmp_vt_erase:
+    li      t0, OTA_SLOT_SIZE
+    bgtu    a1, t0, .Lcvt_fail
+    sub     t1, t0, a1
+    bgtu    a2, t1, .Lcvt_fail
+    add     t2, a0, a1
+    li      t3, 0xFF
+.Lcvte_lp:
+    beqz    a2, .Lcvt_ok
+    sb      t3, 0(t2)
+    addi    t2, t2, 1
+    addi    a2, a2, -1
+    j       .Lcvte_lp
+.Lcmp_vt_write:
+    li      t0, OTA_SLOT_SIZE
+    bgtu    a1, t0, .Lcvt_fail
+    sub     t1, t0, a1
+    bgtu    a3, t1, .Lcvt_fail
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    add     a0, a0, a1
+    mv      a1, a2
+    mv      a2, a3
+    call    .Lcmp_memcpy
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    li      a0, 1
+    ret
+.Lcmp_vt_read:
+.Lcmp_vt_readrun:
+    li      t0, OTA_SLOT_SIZE
+    bgtu    a1, t0, .Lcvt_fail
+    sub     t1, t0, a1
+    bgtu    a3, t1, .Lcvt_fail
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    add     a1, a0, a1
+    mv      a0, a2
+    mv      a2, a3
+    call    .Lcmp_memcpy
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+.Lcvt_ok:
+    li      a0, 1
+    ret
+.Lcvt_fail:
+    li      a0, 0
+    ret
+
+/* Emit v14 '>' response of payload len a0 from .Lcmp_out_frame+3 */
+.Lcmp_send_v14:
+    beqz    a0, .Lcsv_ret
+    la      t0, .Lcmp_out_frame
+    li      t1, COMP_FRAME_OUT
+    sb      t1, 0(t0)
+    sb      a0, 1(t0)
+    srli    t1, a0, 8
+    sb      t1, 2(t0)
+    addi    a1, a0, 3
+    mv      a0, t0
+    tail    hal_serial_write
+.Lcsv_ret:
+    ret
+
+/* Post-commit rollback plan & pull backoff helper */
+.Lcmp_ota_plan_and_backoff:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    li      a0, 0
+    li      a1, 200
+    call    mc_fwpull_next_backoff_ms
+    la      a0, .Lcmp_ota_slot
+    li      a1, 4096
+    la      a2, .Lcmp_ota_slot
+    li      a3, 4096
+    li      a4, 4096
+    la      a5, .Lcmp_inplace_plan
+    li      a6, INPLACE_PLAN_CAP
+    call    mc_inplace_build_plan
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Boot Phase 2 pre-identity check:
+ *   FwState 3-boot rollback (#29), Crash log, OTA init, LittleFS key migration.
+ *   Returns a0 = 1 if upstream key migrated, 0 otherwise.
+ * ---------------------------------------------------------------------------- */
+.Lcmp_phase2_pre_id:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    mv      s0, a0
+
+    la      a0, .Lcmp_flash_ops
+    li      a1, 0x0000
+    li      a2, 0x1000
+    la      a3, .Lcmp_fw_state
+    li      a4, FWS_SIZE
+    call    mc_storage_load_pair_safe
+    bgtz    a0, .Lcp_fws_ok
+    la      t0, .Lcmp_fw_state
+    li      t1, FWS_NO_TRIAL
+    sb      t1, FWS_TRIAL_SLOT(t0)
+.Lcp_fws_ok:
+    la      a0, .Lcmp_fw_state
+    call    mc_fwstate_boot_trial
+    la      t0, .Lcmp_boot_act
+    sw      a0, 0(t0)
+    li      t1, 2
+    bne     a0, t1, .Lcp_save_fws
+    la      a0, .Lcmp_crash_log
+    li      a1, CRASH_OTA_ROLLBACK
+    li      a2, 0
+    li      a3, 0
+    li      a4, 2
+    li      a5, 1
+    call    mc_crash_record
+.Lcp_save_fws:
+    la      a0, .Lcmp_flash_ops
+    li      a1, 0x0000
+    li      a2, 0x1000
+    la      a3, .Lcmp_fw_state
+    li      a4, FWS_SIZE
+    call    mc_storage_save_pair_safe
+
+    la      a0, .Lcmp_crash_log
+    la      a1, .Lcmp_out_frame
+    li      a2, 256
+    call    mc_crash_format
+
+    la      a0, .Lcmp_ota_sess
+    la      a1, .Lcmp_ota_vt
+    la      a2, .Lcmp_ota_slot
+    call    mc_ota_init
+    la      t0, .Lcmp_ota_sess
+    li      t1, MCRS_ROLE_COMPANION
+    sb      t1, OTA_POL_ROLE(t0)
+
+    la      a0, .Lcmp_nvm_flash
+    li      a1, NVM_ARENA_SIZE
+    addi    a2, s0, NODE_OFF_PUB_KEY
+    addi    a3, s0, NODE_OFF_PRV_KEY
+    call    mc_lfs_read_upstream_key
+
+    lw      ra, 12(sp)
+    lw      s0, 8(sp)
+    addi    sp, sp, 16
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Boot Phase 2 post-radio init:
+ *   BLE NUS+LESC + TRNG PRNG seeding, AckTable, FloodGuard, RingLog, UI render.
+ * ---------------------------------------------------------------------------- */
+.Lcmp_phase2_post_init:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    mv      s0, a0
+
+    addi    t0, s0, NODE_OFF_PUB_KEY
+    lbu     t1, 0(t0)
+    sb      t1, 0(sp)
+    lbu     t1, 1(t0)
+    sb      t1, 1(sp)
+    lbu     t1, 2(t0)
+    sb      t1, 2(sp)
+    lbu     t1, 3(t0)
+    sb      t1, 3(sp)
+    lbu     t1, 4(t0)
+    sb      t1, 4(sp)
+    lbu     t1, 5(t0)
+    ori     t1, t1, 0xC0
+    sb      t1, 5(sp)
+
+    addi    a0, sp, 8
+    li      a1, 4
+    call    hal_rng_fill
+    lw      a2, 8(sp)
+    li      t0, 1000000
+    remu    a2, a2, t0
+    la      a0, .Lcmp_ble_host
+    mv      a1, sp
+    call    mc_ble_init
+
+    /* Seed BLE PRNG and local IRK from hardware TRNG */
+    la      a0, (.Lcmp_ble_host + BLE_OFF_RNG_LO)
+    li      a1, 8
+    call    hal_rng_fill
+    la      t0, .Lcmp_ble_host
+    lw      t1, BLE_OFF_RNG_LO(t0)
+    ori     t1, t1, 1
+    sw      t1, BLE_OFF_RNG_LO(t0)
+    addi    a0, t0, BLE_OFF_LOCAL_IRK
+    li      a1, 16
+    call    hal_rng_fill
+
+    la      a0, .Lcmp_ack_table
+    call    mc_ack_table_init
+    la      a0, .Lcmp_flood_guard
+    call    mc_flood_guard_init
+
+    la      t0, .Lcmp_log_state
+    li      t1, 0x2000
+    sw      t1, 0(t0)
+    li      t1, 0x4000
+    sw      t1, 4(t0)
+    la      a0, .Lcmp_log_state
+    la      a1, .Lcmp_flash_ops
+    addi    a2, s0, NODE_OFF_PUB_KEY
+    li      a3, MC_PUB_KEY_SIZE
+    call    mc_log_append_safe
+
+    la      t0, .Lcmp_boot_act
+    lw      t0, 0(t0)
+    li      t1, 1
+    bne     t0, t1, .Lcp2_ui
+    la      a0, .Lcmp_fw_state
+    call    mc_fwstate_confirm
+    la      a0, .Lcmp_flash_ops
+    li      a1, 0x0000
+    li      a2, 0x1000
+    la      a3, .Lcmp_fw_state
+    li      a4, FWS_SIZE
+    call    mc_storage_save_pair_safe
+
+.Lcp2_ui:
+    la      t0, .Lcmp_ui_state
+    li      t1, 60000
+    sw      t1, UI_TIMEOUT(t0)
+    li      t1, 4
+    sb      t1, UI_PAGE_CNT(t0)
+    li      t1, MC_ADV_TYPE_CHAT
+    sb      t1, UI_ROLE(t0)
+    mv      a0, t0
+    mv      a1, s0
+    la      a2, .Lcmp_fb1024
+    call    mc_ui_render
+
+    lw      ra, 28(sp)
+    lw      s0, 24(sp)
+    addi    sp, sp, 32
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Radio RX Phase 2 checks: 32-slot ACK match, FloodGuard, TimeSync, LoRa OTA.
+ *   Returns a0 = 1 if standard processing may continue, 0 if consumed/suppressed.
+ * ---------------------------------------------------------------------------- */
+.Lcmp_rx_phase2:
+    addi    sp, sp, -64
+    sw      ra, 60(sp)
+    sw      s0, 56(sp)
+    sw      s1, 52(sp)
+    mv      s0, a0                      /* node */
+    mv      s1, a1                      /* pkt */
+
+    lbu     t0, PKT_OFF_HEADER(s1)
+    srli    t0, t0, MC_PH_TYPE_SHIFT
+    andi    t0, t0, MC_PH_TYPE_MASK
+
+    li      t1, MC_PT_ACK
+    beq     t0, t1, .Lcrx_ack
+    li      t1, MC_PT_TXT_MSG
+    beq     t0, t1, .Lcrx_txt
+    li      t1, MC_PT_RAW_CUSTOM
+    beq     t0, t1, .Lcrx_custom
+    j       .Lcrx_allow
+
+.Lcrx_ack:
+    lhu     t2, PKT_OFF_PAYLOAD_LEN(s1)
+    li      t3, 4
+    bltu    t2, t3, .Lcrx_allow
+    lbu     a1, (PKT_OFF_PAYLOAD + 0)(s1)
+    lbu     t4, (PKT_OFF_PAYLOAD + 1)(s1)
+    slli    t4, t4, 8
+    or      a1, a1, t4
+    lbu     t4, (PKT_OFF_PAYLOAD + 2)(s1)
+    slli    t4, t4, 16
+    or      a1, a1, t4
+    lbu     t4, (PKT_OFF_PAYLOAD + 3)(s1)
+    slli    t4, t4, 24
+    or      a1, a1, t4
+    sw      a1, 44(sp)                  /* save ack */
+    la      a0, .Lcmp_ack_table
+    mv      a2, sp                      /* out_ms at sp+0 */
+    addi    a3, sp, 8                   /* out_pub32 at sp+8..39 */
+    call    mc_ack_table_match
+    beqz    a0, .Lcrx_allow
+
+    /* Note confirmed path in FloodGuard */
+    la      a0, .Lcmp_flood_guard
+    li      a1, 2                       /* op=note_confirmed */
+    addi    a2, sp, 8                   /* pub32 prefix6 */
+    lw      a3, NODE_OFF_UPTIME_MS(s0)
+    li      a4, 0
+    li      a5, 0
+    call    mc_flood_guard_check
+
+    /* Push PUSH_CODE_SEND_CONFIRMED (9B: code + ack4 + rtt4) */
+    la      t0, (.Lcmp_out_frame + 3)
+    li      t1, PUSH_CODE_SEND_CONFIRMED
+    sb      t1, 0(t0)
+    lw      t1, 44(sp)
+    sb      t1, 1(t0)
+    srli    t2, t1, 8
+    sb      t2, 2(t0)
+    srli    t2, t1, 16
+    sb      t2, 3(t0)
+    srli    t2, t1, 24
+    sb      t2, 4(t0)
+    lw      t1, NODE_OFF_UPTIME_MS(s0)
+    lw      t2, 0(sp)
+    sub     t1, t1, t2
+    sb      t1, 5(t0)
+    srli    t2, t1, 8
+    sb      t2, 6(t0)
+    srli    t2, t1, 16
+    sb      t2, 7(t0)
+    srli    t2, t1, 24
+    sb      t2, 8(t0)
+    li      a0, 9
+    call    .Lcmp_send_v14
+    j       .Lcrx_allow
+
+.Lcrx_txt:
+    lhu     t2, PKT_OFF_PAYLOAD_LEN(s1)
+    li      t3, 6
+    bltu    t2, t3, .Lcrx_allow
+    la      a0, .Lcmp_flood_guard
+    li      a1, 1                       /* op=path_allow */
+    addi    a2, s1, PKT_OFF_PAYLOAD
+    lw      a3, NODE_OFF_UPTIME_MS(s0)
+    li      a4, 0
+    li      a5, 0
+    call    mc_flood_guard_check
+    j       .Lcrx_allow
+
+.Lcrx_custom:
+    lhu     t2, PKT_OFF_PAYLOAD_LEN(s1)
+    beqz    t2, .Lcrx_allow
+    lbu     t3, PKT_OFF_PAYLOAD(s1)
+
+    /* TimeSync beacon */
+    li      t4, 87
+    bltu    t2, t4, .Lcrx_chk_ota
+    lbu     t4, (PKT_OFF_PAYLOAD + 0)(s1)
+    lbu     t5, (PKT_OFF_PAYLOAD + 1)(s1)
+    slli    t5, t5, 8
+    or      t4, t4, t5
+    li      t5, TIME_BEACON_DATA_TYPE
+    bne     t4, t5, .Lcrx_chk_ota
+    addi    a0, s1, (PKT_OFF_PAYLOAD + 2)
+    addi    a1, s0, NODE_OFF_PUB_KEY
+    li      a2, 0
+    mv      a3, sp
+    call    mc_timesync_verify_token
+    beqz    a0, .Lcrx_allow
+    la      a0, .Lcmp_ts_state
+    addi    a1, s1, (PKT_OFF_PAYLOAD + 2)
+    addi    a2, s0, NODE_OFF_PUB_KEY
+    li      a3, 0
+    li      a4, 0
+    call    mc_timesync_apply
+    beqz    a0, .Lcrx_allow
+    la      t0, .Lcmp_ts_state
+    lw      t1, 0(t0)
+    lw      t2, 4(t0)
+    bnez    t2, .Lcrx_drop
+    li      t3, 1000
+    divu    t1, t1, t3
+    sw      t1, NODE_OFF_RTC_SEC(s0)
+    j       .Lcrx_drop
+
+.Lcrx_chk_ota:
+    li      t4, REQ_TYPE_OTA_BEGIN
+    bltu    t3, t4, .Lcrx_allow
+    li      t4, REQ_TYPE_OTA_MANIFEST
+    bgtu    t3, t4, .Lcrx_allow
+    la      a0, .Lcmp_ota_sess
+    mv      a1, t3
+    addi    a2, s1, (PKT_OFF_PAYLOAD + 1)
+    addi    a3, t2, -1
+    la      a4, (.Lcmp_out_frame + 3)
+    li      a5, 256
+    call    mc_ota_handle_req
+    call    .Lcmp_send_v14
+    la      t0, .Lcmp_ota_sess
+    lw      t0, OTA_COMMITTED(t0)
+    beqz    t0, .Lcrx_drop
+    call    .Lcmp_ota_plan_and_backoff
+    j       .Lcrx_drop
+
+.Lcrx_allow:
+    li      a0, 1
+    j       .Lcrx_ret
+.Lcrx_drop:
+    li      a0, 0
+.Lcrx_ret:
+    lw      ra, 60(sp)
+    lw      s0, 56(sp)
+    lw      s1, 52(sp)
+    addi    sp, sp, 64
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Dispatch complete v14 frame in .Lcmp_in_frame (len a1)
+ * ---------------------------------------------------------------------------- */
+.Lcmp_dispatch_frame:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    sw      s2, 16(sp)
+    mv      s0, a0                      /* node */
+    mv      s1, a1                      /* total_frame_len (3 + plen) */
+
+    la      t0, .Lcmp_in_frame
+    addi    s2, t0, 3                   /* payload ptr */
+    addi    t1, s1, -3                  /* plen */
+    blez    t1, .Lcdf_done
+    lbu     t2, 0(s2)                   /* opcode */
+
+    /* 1. OTA requests (0xF0..0xF6) */
+    li      t3, REQ_TYPE_OTA_BEGIN
+    bltu    t2, t3, .Lcdf_chk_mcrs
+    li      t3, REQ_TYPE_OTA_MANIFEST
+    bgtu    t2, t3, .Lcdf_chk_mcrs
+    la      a0, .Lcmp_ota_sess
+    mv      a1, t2
+    addi    a2, s2, 1
+    addi    a3, t1, -1
+    la      a4, (.Lcmp_out_frame + 3)
+    li      a5, 256
+    call    mc_ota_handle_req
+    call    .Lcmp_send_v14
+    la      t0, .Lcmp_ota_sess
+    lw      t0, OTA_COMMITTED(t0)
+    beqz    t0, .Lcdf_done
+    call    .Lcmp_ota_plan_and_backoff
+    j       .Lcdf_done
+
+.Lcdf_chk_mcrs:
+    /* 2. MCRS v3 extension (0x70) */
+    li      t3, MCRS_OPCODE
+    bne     t2, t3, .Lcdf_chk_att
+    mv      a0, s0
+    mv      a1, s2
+    mv      a2, t1
+    la      a3, (.Lcmp_out_frame + 3)
+    li      a4, 256
+    call    mc_mcrs_handle_cmd
+    call    .Lcmp_send_v14
+    j       .Lcdf_done
+
+.Lcdf_chk_att:
+    /* 3. BLE ATT PDU ('A') + drain NUS RX notify */
+    li      t3, 'A'
+    bne     t2, t3, .Lcdf_chk_smp
+    la      a0, .Lcmp_ble_host
+    addi    a1, s2, 1
+    addi    a2, t1, -1
+    la      a3, (.Lcmp_out_frame + 3)
+    li      a4, 256
+    call    mc_ble_handle_att
+    call    .Lcmp_send_v14
+
+    la      t0, .Lcmp_ble_host
+    lw      t1, BLE_OFF_RX_LEN(t0)
+    beqz    t1, .Lcdf_done
+    sw      zero, BLE_OFF_RX_LEN(t0)
+    mv      a0, t0
+    addi    a1, t0, BLE_OFF_RX_BUF
+    mv      a2, t1
+    la      a3, .Lcmp_ble_ntf
+    li      a4, 260
+    call    mc_ble_build_notify
+    j       .Lcdf_done
+
+.Lcdf_chk_smp:
+    /* 4. BLE SMP LESC PDU ('S') */
+    li      t3, 'S'
+    bne     t2, t3, .Lcdf_core
+    la      a0, .Lcmp_ble_host
+    lw      a1, NODE_OFF_UPTIME_MS(s0)
+    addi    a2, s2, 1
+    addi    a3, t1, -1
+    la      a4, (.Lcmp_out_frame + 3)
+    li      a5, 256
+    call    mc_ble_handle_smp
+    call    .Lcmp_send_v14
+    j       .Lcdf_done
+
+.Lcdf_core:
+    /* 5. Standard v14 companion commands; track ACKs on CMD_SEND_TXT_MSG */
+    li      t3, CMD_SEND_TXT_MSG
+    bne     t2, t3, .Lcdf_call_core
+    li      t4, 38
+    addi    a3, s0, NODE_OFF_PUB_KEY
+    bltu    t1, t4, .Lcdf_add_ack
+    addi    a3, s2, 6
+.Lcdf_add_ack:
+    la      a0, .Lcmp_ack_table
+    lw      a2, NODE_OFF_UPTIME_MS(s0)
+    mv      a1, a2
+    call    mc_ack_table_add
+
+.Lcdf_call_core:
+    mv      a0, s0
+    la      a1, .Lcmp_in_frame
+    mv      a2, s1
+    la      a3, .Lcmp_out_frame
+    li      a4, 260
+    call    mc_companion_handle_frame
+    beqz    a0, .Lcdf_done
+    mv      a1, a0
+    la      a0, .Lcmp_out_frame
+    call    hal_serial_write
+
+.Lcdf_done:
+    lw      ra, 28(sp)
+    lw      s0, 24(sp)
+    lw      s1, 20(sp)
+    lw      s2, 16(sp)
+    addi    sp, sp, 32
+    ret
+
 /* ----------------------------------------------------------------------------
  * void app_main() — Companion v14 framing + LR2021 radio loop
  * ---------------------------------------------------------------------------- */
+.section .text.app_main, "ax", @progbits
+.balign 4
 .globl app_main
 .type app_main, @function
 app_main:
@@ -75,6 +764,11 @@ app_main:
     call    hal_millis
     mv      s5, a0                      /* s5 = last_sec_ms */
 
+    /* Check FwState trial rollback, Crash log, OTA init, LittleFS key migration */
+    mv      a0, s0
+    call    .Lcmp_phase2_pre_id
+    bnez    a0, .Lcmp_id_ready
+
     /* Derive Ed25519 identity from hardware TRNG */
     la      a0, .Lcmp_seed
     li      a1, MC_SEED_SIZE
@@ -84,6 +778,7 @@ app_main:
     addi    a2, s0, NODE_OFF_PUB_KEY
     call    mc_ed25519_from_seed
 
+.Lcmp_id_ready:
     /* Default node name */
     addi    a0, s0, NODE_OFF_NAME
     la      a1, .Lcmp_default_name
@@ -126,11 +821,32 @@ app_main:
     addi    a0, s0, NODE_OFF_RADIO
     call    lr2021_init
 
+    /* Initialize BLE + TRNG PRNG, AckTable, FloodGuard, Logs & initial UI */
+    mv      a0, s0
+    call    .Lcmp_phase2_post_init
+
     /* ---- Main Event Loop ---- */
 .Lcmp_loop:
-    /* 1. Maintain uptime_ms and 1-second RTC tick */
+    /* 1. Maintain uptime_ms, UI button polling & 1-second RTC/LPP/UI tick */
     call    hal_millis
     sw      a0, NODE_OFF_UPTIME_MS(s0)
+
+    li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    srli    t1, t1, PIN_BOOT
+    andi    t1, t1, 1
+    xori    a1, t1, 1
+    mv      a2, a0
+    la      a0, .Lcmp_ui_state
+    call    mc_ui_btn_event
+    beqz    a0, .Lcmp_chk_sec
+    la      a0, .Lcmp_ui_state
+    mv      a1, s0
+    la      a2, .Lcmp_fb1024
+    call    mc_ui_render
+
+.Lcmp_chk_sec:
+    lw      a0, NODE_OFF_UPTIME_MS(s0)
     sub     t0, a0, s5
     li      t1, 1000
     bltu    t0, t1, .Lcmp_rtc_ok
@@ -140,6 +856,16 @@ app_main:
     sw      t0, NODE_OFF_RTC_SEC(s0)
     call    hal_read_batt_mv
     sh      a0, NODE_OFF_BATT_MV(s0)
+    li      t0, 10
+    divu    a3, a0, t0
+    la      a0, .Lcmp_lpp_buf
+    li      a1, 64
+    li      a2, 1
+    call    mc_lpp_add_volt
+    la      a0, .Lcmp_ui_state
+    mv      a1, s0
+    la      a2, .Lcmp_fb1024
+    call    mc_ui_render
 .Lcmp_rtc_ok:
 
     /* 2. Poll LR2021 radio RX */
@@ -161,12 +887,18 @@ app_main:
     lbu     t0, 1(sp)
     sb      t0, PKT_OFF_RSSI(s1)
 
+    /* Companion Phase 2 RX checks (ACK match, FloodGuard, TimeSync, OTA) */
+    mv      a0, s0
+    mv      a1, s1
+    call    .Lcmp_rx_phase2
+    beqz    a0, .Lcmp_serial_poll
+
     mv      a0, s0
     mv      a1, s1
     call    mc_mesh_route_rx
     mv      s6, a0
 
-    /* If received a verified ADVERT, push PUSH_CODE_ADVERT (0x80 + pub_key[32]) */
+    /* Push received ADVERT to host app as PUSH_CODE_ADVERT */
     lbu     t0, PKT_OFF_HEADER(s1)
     srli    t0, t0, MC_PH_TYPE_SHIFT
     andi    t0, t0, MC_PH_TYPE_MASK
@@ -218,14 +950,58 @@ app_main:
     call    hal_led_set
     call    lr2021_set_rx
 
-    /* 3. Poll USB Serial/JTAG v14 binary frame parser ('<' len_lo len_hi payload) */
+    /* 3. Poll USB Serial/JTAG v14 binary frame parser + NMEA GPS sentences */
 .Lcmp_serial_poll:
     call    hal_serial_read_byte
     bltz    a0, .Lcmp_flags_check
 
-    la      t0, .Lcmp_in_frame
+    /* Handle active NMEA '$G...' collection when binary frame parser is idle */
     bnez    s3, .Lcmp_rx_body
-    /* Waiting for '<' (0x3C) frame start */
+    la      t0, .Lcmp_nmea_len
+    lw      t1, 0(t0)
+    bnez    t1, .Lcmp_nmea_char
+
+    li      t2, '$'
+    bne     a0, t2, .Lcmp_chk_bin_start
+    la      t3, .Lcmp_nmea_buf
+    sb      a0, 0(t3)
+    li      t1, 1
+    sw      t1, 0(t0)
+    j       .Lcmp_serial_poll
+
+.Lcmp_nmea_char:
+    li      t2, '\r'
+    beq     a0, t2, .Lcmp_nmea_exec
+    li      t2, '\n'
+    beq     a0, t2, .Lcmp_nmea_exec
+    li      t2, 127
+    bgeu    t1, t2, .Lcmp_nmea_clr
+    la      t3, .Lcmp_nmea_buf
+    add     t3, t3, t1
+    sb      a0, 0(t3)
+    addi    t1, t1, 1
+    sw      t1, 0(t0)
+    j       .Lcmp_serial_poll
+.Lcmp_nmea_exec:
+    sw      zero, 0(t0)
+    la      a0, .Lcmp_gps_state
+    la      a1, .Lcmp_nmea_buf
+    mv      a2, t1
+    lw      a3, NODE_OFF_UPTIME_MS(s0)
+    call    mc_gps_parse_nmea
+    beqz    a0, .Lcmp_flags_check
+    la      t0, .Lcmp_gps_state
+    lbu     t1, GPS_UTC_VALID(t0)
+    beqz    t1, .Lcmp_flags_check
+    lw      t1, GPS_UTC_EPOCH(t0)
+    sw      t1, NODE_OFF_RTC_SEC(s0)
+    j       .Lcmp_flags_check
+.Lcmp_nmea_clr:
+    sw      zero, 0(t0)
+    j       .Lcmp_serial_poll
+
+.Lcmp_chk_bin_start:
+    la      t0, .Lcmp_in_frame
     li      t1, COMP_FRAME_IN
     bne     a0, t1, .Lcmp_serial_poll
     sb      a0, 0(t0)
@@ -234,7 +1010,8 @@ app_main:
     j       .Lcmp_serial_poll
 
 .Lcmp_rx_body:
-    li      t1, 259
+    la      t0, .Lcmp_in_frame
+    li      t1, (COMP_MAX_FRAME_SIZE + 3)
     bgeu    s3, t1, .Lcmp_rx_reset
     add     t2, t0, s3
     sb      a0, 0(t2)
@@ -248,9 +1025,10 @@ app_main:
     slli    t3, t3, 8
     or      t2, t2, t3
     beqz    t2, .Lcmp_rx_reset
+    /* FIX #49: drop frames > COMP_MAX_FRAME_SIZE (176 B) */
+    li      t1, COMP_MAX_FRAME_SIZE
+    bgtu    t2, t1, .Lcmp_rx_reset
     addi    s4, t2, 3
-    li      t1, 259
-    bgtu    s4, t1, .Lcmp_rx_reset
     j       .Lcmp_serial_poll
 
 .Lcmp_chk_complete:
@@ -258,24 +1036,16 @@ app_main:
 
     /* Complete v14 frame received: dispatch! */
     mv      a0, s0
-    la      a1, .Lcmp_in_frame
-    mv      a2, s3
-    la      a3, .Lcmp_out_frame
-    li      a4, 260
-    call    mc_companion_handle_frame
+    mv      a1, s3
     li      s3, 0
     li      s4, 0
-    beqz    a0, .Lcmp_flags_check
-    mv      a1, a0
-    la      a0, .Lcmp_out_frame
-    call    hal_serial_write
+    call    .Lcmp_dispatch_frame
     j       .Lcmp_flags_check
 
 .Lcmp_rx_reset:
     li      s3, 0
     li      s4, 0
 
-    /* 4. Handle pending flags from companion commands */
 .Lcmp_flags_check:
     lhu     s6, NODE_OFF_FLAGS(s0)
 

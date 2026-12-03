@@ -16,6 +16,7 @@
     .equ NRF_SPIM2_BASE,        0x40023000
     .equ SPIM_TASKS_START,      0x010
     .equ SPIM_TASKS_STOP,       0x014
+    .equ SPIM_EVENTS_STOPPED,   0x104
     .equ SPIM_EVENTS_END,       0x118
     .equ SPIM_ENABLE,           0x500
     .equ SPIM_PSEL_SCK,         0x508
@@ -207,17 +208,19 @@ hal_radio_gpio_spi_init:
 
 
 /* ----------------------------------------------------------------------------
- * void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len)
+ * u32 hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) -> 0=ok, 1=timeout/SPI error
  * Blocking NSS-framed EasyDMA SPI transaction on SPIM2.
+ * Phase 2 #46/#53: flush/stop SPI bus and DSB BEFORE deasserting NSS high even on error.
  * ---------------------------------------------------------------------------- */
     .global hal_spi_xfer
     .type hal_spi_xfer, %function
     .thumb_func
 hal_spi_xfer:
-    push    {r4-r8, lr}
+    push    {r4-r9, lr}
     mov     r4, r0                  /* tx */
     mov     r5, r1                  /* rx */
     mov     r6, r2                  /* len */
+    movs    r9, #0                  /* status = 0 (ok) */
     cmp     r6, #0
     beq     .Lspi_done
 
@@ -261,6 +264,7 @@ hal_spi_xfer:
 
     movs    r0, #0
     str     r0, [r7, #SPIM_EVENTS_END]
+    str     r0, [r7, #SPIM_EVENTS_STOPPED]
     movs    r0, #1
     str     r0, [r7, #SPIM_TASKS_START]
 
@@ -271,14 +275,27 @@ hal_spi_xfer:
     bne     3f
     subs    r1, r1, #1
     bne     2b
+    /* Timed out: explicitly stop/flush SPIM before releasing NSS (#46/#53) */
+    movs    r9, #1
+    movs    r0, #1
+    str     r0, [r7, #SPIM_TASKS_STOP]
+    ldr     r1, =10000
+22:
+    ldr     r0, [r7, #SPIM_EVENTS_STOPPED]
+    cmp     r0, #0
+    bne     3f
+    subs    r1, r1, #1
+    bne     22b
 3:
-    /* Deassert NSS high */
+    /* Flush bus writes before NSS deassert (#46/#53) */
+    dsb
     ldrb    r0, [r8, #BCFG_RADIO_NSS]
     movs    r1, #1
     bl      hal_gpio_write
 
 .Lspi_done:
-    pop     {r4-r8, pc}
+    mov     r0, r9
+    pop     {r4-r9, pc}
     .size hal_spi_xfer, . - hal_spi_xfer
 
 

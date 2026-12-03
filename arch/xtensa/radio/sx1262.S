@@ -42,25 +42,106 @@ sx_wait_busy:
 
 
 /* ----------------------------------------------------------------------------
- * Internal helper: void sx_xfer(const u8 *tx, u8 *rx, u32 len)
- *   Waits busy then executes hal_spi_xfer(tx, rx, len).
+ * Internal helper: u32 sx_xfer(const u8 *tx, u8 *rx, u32 len)
+ *   FIX #46/#53: Waits busy and PROPAGATES busy error (returns 2 on timeout);
+ *   executes hal_spi_xfer and memw flush barrier before returning 0.
  * ---------------------------------------------------------------------------- */
     .align 4
     .type sx_xfer, @function
 sx_xfer:
     entry   sp, 32
     call8   sx_wait_busy
+    bnez    a10, .Lsxx_busy_err
     mov     a10, a2
     mov     a11, a3
     mov     a12, a4
     call8   hal_spi_xfer
+    memw                            /* FIX #46: flush barrier before next op */
+    movi    a2, 0
+    retw.n
+.Lsxx_busy_err:
+    movi    a2, 2
     retw.n
     .size sx_xfer, .-sx_xfer
 
 
 /* ----------------------------------------------------------------------------
- * Internal helper: u8 sx_read_reg1(u16 reg_addr)
- *   a2 = 16-bit register address -> returns byte in a2.
+ * Internal helper: (u32 eff_bw_hz, u8 bw_code) sx_select_bw(u32 bw_hz)
+ *   FIX #27: Maps requested BW to Semtech SX126x effective BW (Hz) + code.
+ *   Returns a2 = eff_bw_hz, a3 = bw_code.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type sx_select_bw, @function
+sx_select_bw:
+    entry   sp, 16
+    movi    a8, 9000
+    bgeu    a8, a2, .Lsbw_00
+    movi    a8, 13000
+    bgeu    a8, a2, .Lsbw_08
+    movi    a8, 18000
+    bgeu    a8, a2, .Lsbw_01
+    movi    a8, 26000
+    bgeu    a8, a2, .Lsbw_09
+    movi    a8, 36000
+    bgeu    a8, a2, .Lsbw_02
+    movi    a8, 52000
+    bgeu    a8, a2, .Lsbw_0A
+    movi    a8, 93000
+    bgeu    a8, a2, .Lsbw_03
+    movi    a8, 187000
+    bgeu    a8, a2, .Lsbw_04
+    movi    a8, 375000
+    bgeu    a8, a2, .Lsbw_05
+    movi    a2, 500000
+    movi    a3, 0x06
+    retw.n
+.Lsbw_00: movi a2, 7812;   movi a3, 0x00; retw.n
+.Lsbw_08: movi a2, 10417;  movi a3, 0x08; retw.n
+.Lsbw_01: movi a2, 15625;  movi a3, 0x01; retw.n
+.Lsbw_09: movi a2, 20833;  movi a3, 0x09; retw.n
+.Lsbw_02: movi a2, 31250;  movi a3, 0x02; retw.n
+.Lsbw_0A: movi a2, 41667;  movi a3, 0x0A; retw.n
+.Lsbw_03: movi a2, 62500;  movi a3, 0x03; retw.n
+.Lsbw_04: movi a2, 125000; movi a3, 0x04; retw.n
+.Lsbw_05: movi a2, 250000; movi a3, 0x05; retw.n
+    .size sx_select_bw, .-sx_select_bw
+
+
+/* ----------------------------------------------------------------------------
+ * u32 sx1262_cad_timeout_ms(const RadioParams *cfg)
+ *   FIX #27: CAD timeout = (3 * symbol_ms) + 20 using effective BW!
+ *     = (3 * (1000 << sf)) / eff_bw_hz + 20
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global sx1262_cad_timeout_ms
+    .type sx1262_cad_timeout_ms, @function
+sx1262_cad_timeout_ms:
+    entry   sp, 32
+    l32i    a10, a2, RCFG_OFF_BW_HZ
+    call8   sx_select_bw            /* a10 = eff_bw_hz */
+    mov     a4, a10
+    l8ui    a5, a2, RCFG_OFF_SF
+    movi    a8, 5
+    bgeu    a5, a8, .Lct_lo
+    mov     a5, a8
+.Lct_lo:
+    movi    a8, 12
+    bgeu    a8, a5, .Lct_sf
+    mov     a5, a8
+.Lct_sf:
+    movi    a10, 3000               /* 3 * 1000 */
+    ssl     a5
+    sll     a10, a10                /* 3000 << sf (max 12,288,000) */
+    mov     a11, a4                 /* eff_bw_hz */
+    call8   xt_udiv32               /* a10 = 3 * symbol_ms */
+    addi    a2, a10, 20
+    retw.n
+    .size sx1262_cad_timeout_ms, .-sx1262_cad_timeout_ms
+
+
+/* ----------------------------------------------------------------------------
+ * Internal helper: (u8 val, u32 err) sx_read_reg1(u16 reg_addr)
+ *   a2 = 16-bit register address -> returns byte in a2, err in a3.
  * ---------------------------------------------------------------------------- */
     .align 4
     .type sx_read_reg1, @function
@@ -80,14 +161,15 @@ sx_read_reg1:
     mov     a11, a5
     movi    a12, 5
     call8   sx_xfer
+    mov     a3, a10                 /* err */
     l8ui    a2, a5, 4
     retw.n
     .size sx_read_reg1, .-sx_read_reg1
 
 
 /* ----------------------------------------------------------------------------
- * Internal helper: void sx_write_reg1(u16 reg_addr, u8 val)
- *   a2 = 16-bit register address, a3 = value
+ * Internal helper: u32 sx_write_reg1(u16 reg_addr, u8 val)
+ *   a2 = 16-bit register address, a3 = value -> returns err in a2
  * ---------------------------------------------------------------------------- */
     .align 4
     .type sx_write_reg1, @function
@@ -104,13 +186,14 @@ sx_write_reg1:
     movi    a11, 0
     movi    a12, 4
     call8   sx_xfer
+    mov     a2, a10
     retw.n
     .size sx_write_reg1, .-sx_write_reg1
 
 
 /* ----------------------------------------------------------------------------
- * Internal helper: void sx_modify_reg1(u16 reg_addr, u8 set_mask, u8 clr_mask)
- *   a2 = reg, a3 = set_mask, a4 = clr_mask
+ * Internal helper: u32 sx_modify_reg1(u16 reg_addr, u8 set_mask, u8 clr_mask)
+ *   a2 = reg, a3 = set_mask, a4 = clr_mask -> returns err in a2
  * ---------------------------------------------------------------------------- */
     .align 4
     .type sx_modify_reg1, @function
@@ -118,6 +201,7 @@ sx_modify_reg1:
     entry   sp, 32
     mov     a10, a2
     call8   sx_read_reg1
+    bnez    a11, .Lsmr_err
     /* a10 = old value */
     movi    a8, 0xFF
     xor     a8, a4, a8              /* ~clr_mask */
@@ -125,13 +209,16 @@ sx_modify_reg1:
     or      a11, a10, a3
     mov     a10, a2
     call8   sx_write_reg1
+    mov     a2, a10
+    retw.n
+.Lsmr_err:
+    mov     a2, a11
     retw.n
     .size sx_modify_reg1, .-sx_modify_reg1
 
 
 /* ----------------------------------------------------------------------------
- * Internal helper: void sx_set_packet_params(u8 payload_len)
- *   Uses sx_cfg.preamble_len; explicit header, CRC on, standard IQ.
+ * Internal helper: u32 sx_set_packet_params(u8 payload_len)
  * ---------------------------------------------------------------------------- */
     .align 4
     .type sx_set_packet_params, @function
@@ -159,12 +246,13 @@ sx_set_packet_params:
     movi    a11, 0
     movi    a12, 7
     call8   sx_xfer
+    mov     a2, a10
     retw.n
     .size sx_set_packet_params, .-sx_set_packet_params
 
 
 /* ----------------------------------------------------------------------------
- * Internal helper: void sx_set_irq(u16 irq_mask, u16 dio1_mask)
+ * Internal helper: u32 sx_set_irq(u16 irq_mask, u16 dio1_mask)
  * ---------------------------------------------------------------------------- */
     .align 4
     .type sx_set_irq, @function
@@ -188,12 +276,13 @@ sx_set_irq:
     movi    a11, 0
     movi    a12, 9
     call8   sx_xfer
+    mov     a2, a10
     retw.n
     .size sx_set_irq, .-sx_set_irq
 
 
 /* ----------------------------------------------------------------------------
- * Internal helper: void sx_clear_irq(u16 mask)
+ * Internal helper: u32 sx_clear_irq(u16 mask)
  * ---------------------------------------------------------------------------- */
     .align 4
     .type sx_clear_irq, @function
@@ -209,12 +298,13 @@ sx_clear_irq:
     movi    a11, 0
     movi    a12, 3
     call8   sx_xfer
+    mov     a2, a10
     retw.n
     .size sx_clear_irq, .-sx_clear_irq
 
 
 /* ----------------------------------------------------------------------------
- * Internal helper: u16 sx_get_irq_status(void)
+ * Internal helper: (u16 irq, u32 err) sx_get_irq_status(void)
  * ---------------------------------------------------------------------------- */
     .align 4
     .type sx_get_irq_status, @function
@@ -232,6 +322,7 @@ sx_get_irq_status:
     mov     a11, a5
     movi    a12, 4
     call8   sx_xfer
+    mov     a3, a10                 /* err */
     l8ui    a8, a5, 2
     l8ui    a9, a5, 3
     slli    a8, a8, 8
@@ -241,7 +332,7 @@ sx_get_irq_status:
 
 
 /* ----------------------------------------------------------------------------
- * Internal helper: void sx_set_standby(void)
+ * Internal helper: u32 sx_set_standby(void)
  * ---------------------------------------------------------------------------- */
     .align 4
     .type sx_set_standby, @function
@@ -256,6 +347,7 @@ sx_set_standby:
     movi    a11, 0
     movi    a12, 2
     call8   sx_xfer
+    mov     a2, a10
     retw.n
     .size sx_set_standby, .-sx_set_standby
 
@@ -480,43 +572,17 @@ sx1262_init:
     movi    a12, 5
     call8   sx_xfer
 
-    /* SET_MODULATION_PARAMS(sf, bw_code, cr - 4, ldro) */
-    l32i    a8, a3, RCFG_OFF_BW_HZ
-    movi    a9, 9000
-    bgeu    a9, a8, .Lbw_00
-    movi    a9, 13000
-    bgeu    a9, a8, .Lbw_08
-    movi    a9, 18000
-    bgeu    a9, a8, .Lbw_01
-    movi    a9, 26000
-    bgeu    a9, a8, .Lbw_09
-    movi    a9, 36000
-    bgeu    a9, a8, .Lbw_02
-    movi    a9, 52000
-    bgeu    a9, a8, .Lbw_0A
-    movi    a9, 93000
-    bgeu    a9, a8, .Lbw_03
-    movi    a9, 187000
-    bgeu    a9, a8, .Lbw_04
-    movi    a9, 375000
-    bgeu    a9, a8, .Lbw_05
-    movi    a9, 0x06
-    j       .Lbw_done
-.Lbw_00: movi a9, 0x00; j .Lbw_done
-.Lbw_08: movi a9, 0x08; j .Lbw_done
-.Lbw_01: movi a9, 0x01; j .Lbw_done
-.Lbw_09: movi a9, 0x09; j .Lbw_done
-.Lbw_02: movi a9, 0x02; j .Lbw_done
-.Lbw_0A: movi a9, 0x0A; j .Lbw_done
-.Lbw_03: movi a9, 0x03; j .Lbw_done
-.Lbw_04: movi a9, 0x04; j .Lbw_done
-.Lbw_05: movi a9, 0x05
-.Lbw_done:
+    /* SET_MODULATION_PARAMS(sf, bw_code, cr - 4, ldro) using effective BW (#27) */
+    l32i    a10, a3, RCFG_OFF_BW_HZ
+    call8   sx_select_bw            /* a10 = eff_bw_hz, a11 = bw_code */
+    s32i    a10, a3, RCFG_OFF_BW_HZ /* store effective BW for CAD/LDRO timing */
+    mov     a8, a10                 /* a8 = eff_bw_hz */
+    mov     a9, a11                 /* a9 = bw_code */
     l8ui    a10, a3, RCFG_OFF_SF
     l8ui    a11, a3, RCFG_OFF_CR
     addi    a11, a11, -4
 
-    /* LDRO: (1000 << sf) >= (bw_hz << 4) */
+    /* LDRO: (1000 << sf) >= (eff_bw_hz << 4) */
     movi    a12, 1000
     ssl     a10
     sll     a12, a12
@@ -535,6 +601,7 @@ sx1262_init:
     movi    a11, 0
     movi    a12, 5
     call8   sx_xfer
+    bnez    a10, .Lsxi_err_busy
 
     /* SET_PACKET_PARAMS(255) */
     movi    a10, 255
@@ -632,9 +699,9 @@ sx1262_init:
     call8   sx_modify_reg1
 .Lsxi_no_patch:
 
-    /* Enter continuous RX (also puts FEM into RX mode) */
+    /* Enter continuous RX (also puts FEM into RX mode); propagate error (#53) */
     call8   sx1262_set_rx
-    movi    a2, 0
+    mov     a2, a10
     retw.n
 
 .Lsxi_err_notfound:
@@ -659,16 +726,20 @@ sx1262_set_rx:
     movi    a10, 1                  /* FEM RX mode */
     call8   hal_radio_fem_mode
     call8   sx_set_standby
+    bnez    a10, .Lsxrx_set_err
 
     movi    a10, 0x027E             /* RX_DONE|TIMEOUT|CRC_ERR|HDR_ERR|HDR_VAL|PREAMBLE */
     movi    a11, 0x0202             /* DIO1: RX_DONE|TIMEOUT */
     call8   sx_set_irq
+    bnez    a10, .Lsxrx_set_err
 
     movi    a10, SX1262_IRQ_ALL
     call8   sx_clear_irq
+    bnez    a10, .Lsxrx_set_err
 
     movi    a10, 255
     call8   sx_set_packet_params
+    bnez    a10, .Lsxrx_set_err
 
     movi    a4, sx_spi_tx
     movi    a8, SX1262_CMD_SET_RX
@@ -681,8 +752,8 @@ sx1262_set_rx:
     movi    a11, 0
     movi    a12, 4
     call8   sx_xfer
-
-    movi    a2, 0
+.Lsxrx_set_err:
+    mov     a2, a10
     retw.n
     .size sx1262_set_rx, .-sx1262_set_rx
 
@@ -702,9 +773,11 @@ sx1262_tx:
     bltu    a8, a3, .Lsxtx_err
 
     call8   sx_set_standby
+    bnez    a10, .Lsxtx_timeout
 
     mov     a10, a3
     call8   sx_set_packet_params
+    bnez    a10, .Lsxtx_timeout
 
     /* WRITE_BUFFER: [0x0E, 0x00, buf[0..len-1]] */
     movi    a4, sx_spi_tx
@@ -752,12 +825,14 @@ sx1262_tx:
     movi    a11, 0
     movi    a12, 4
     call8   sx_xfer
+    bnez    a10, .Lsxtx_timeout
 
     /* Poll GET_IRQ_STATUS until TX_DONE or TIMEOUT */
     movi    a5, 5000
     movi    a6, 0
 .Lsxtx_poll:
     call8   sx_get_irq_status
+    bnez    a11, .Lsxtx_done        /* FIX #53: propagate SPI/busy error */
     mov     a6, a10
     movi    a8, SX1262_IRQ_TX_DONE | SX1262_IRQ_TIMEOUT
     and     a8, a6, a8
@@ -799,6 +874,7 @@ sx1262_poll_rx:
     entry   sp, 32
 
     call8   sx_get_irq_status
+    bnez    a11, .Lsxrx_crc_err     /* FIX #53: propagate SPI/busy error */
     mov     a6, a10                 /* a6 = irq */
 
     /* Check RX_DONE (bit 1) */
@@ -919,6 +995,7 @@ sx1262_cad:
     entry   sp, 32
 
     call8   sx_set_standby
+    bnez    a10, .Lsxcad_busy
 
     movi    a4, sx_cfg
     l8ui    a8, a4, RCFG_OFF_SF
@@ -941,12 +1018,15 @@ sx1262_cad:
     movi    a11, 0
     movi    a12, 8
     call8   sx_xfer
+    bnez    a10, .Lsxcad_busy
 
     movi    a10, SX1262_IRQ_CAD_DONE | SX1262_IRQ_CAD_DETECTED
     movi    a11, SX1262_IRQ_CAD_DONE
     call8   sx_set_irq
+    bnez    a10, .Lsxcad_busy
     movi    a10, SX1262_IRQ_ALL
     call8   sx_clear_irq
+    bnez    a10, .Lsxcad_busy
 
     movi    a10, 1                  /* FEM RX */
     call8   hal_radio_fem_mode
@@ -957,11 +1037,16 @@ sx1262_cad:
     movi    a11, 0
     movi    a12, 1
     call8   sx_xfer
+    bnez    a10, .Lsxcad_busy
 
-    movi    a5, 200
+    /* FIX #27: Dynamic CAD timeout from effective BW = 3 * symbol_ms + 20 */
+    movi    a10, sx_cfg
+    call8   sx1262_cad_timeout_ms
+    mov     a5, a10
     movi    a6, 0
 .Lsxcad_poll:
     call8   sx_get_irq_status
+    bnez    a11, .Lsxcad_err_rx     /* FIX #53: error -> report busy after restoring RX */
     mov     a6, a10
     bbsi    a6, 7, .Lsxcad_done     /* bit 7 = SX1262_IRQ_CAD_DONE */
     movi    a10, 1
@@ -977,6 +1062,8 @@ sx1262_cad:
     bbsi    a6, 8, .Lsxcad_busy
     movi    a2, 0
     retw.n
+.Lsxcad_err_rx:
+    call8   sx1262_set_rx
 .Lsxcad_busy:
     movi    a2, 1
     retw.n

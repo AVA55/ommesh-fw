@@ -270,12 +270,50 @@ hal_display_init:
     beq     .Ldisp_epaper
     b       .Ldisp_done
 
-/* Type 1: SSD1306 I2C OLED (promicro) */
+/* Type 1: SSD1306 I2C OLED (promicro)
+ * Phase 2 #20: initialize with display OFF (0xAE), clear all 8 pages of GDDRAM
+ * (1024 bytes) while panel is dark, THEN issue display ON (0xAF)! */
 .Ldisp_ssd1306:
-    ldrb    r0, [r4, #BCFG_DISP_I2C_ADDR]
+    push    {r6-r7}
+    ldrb    r6, [r4, #BCFG_DISP_I2C_ADDR]
+    mov     r0, r6
     ldr     r1, =.Lssd1306_init_seq
-    movs    r2, #26
+    movs    r2, #25                 /* 0x00 + 24 init cmds ending with 0xA6 (display still OFF 0xAE) */
     bl      hal_twim_write
+
+    /* Clear all 8 pages (128 columns each) while display is OFF (0xAE) */
+    movs    r7, #0
+.Lssd_clr_page:
+    sub     sp, sp, #8
+    movs    r0, #0x00; strb r0, [sp, #0]
+    movs    r0, #0x22; strb r0, [sp, #1]
+    strb    r7, [sp, #2]            /* page start */
+    strb    r7, [sp, #3]            /* page end */
+    movs    r0, #0x21; strb r0, [sp, #4]
+    movs    r0, #0x00; strb r0, [sp, #5]
+    movs    r0, #0x7F; strb r0, [sp, #6]
+    mov     r0, r6
+    mov     r1, sp
+    movs    r2, #7
+    bl      hal_twim_write
+    add     sp, sp, #8
+
+    /* Write 129-byte zeroed data row ([0x40, 0x00 * 128]) */
+    mov     r0, r6
+    ldr     r1, =.Lssd1306_zero_row
+    movs    r2, #129
+    bl      hal_twim_write
+
+    adds    r7, r7, #1
+    cmp     r7, #8
+    blo     .Lssd_clr_page
+
+    /* Only now turn display ON (0xAF) with clean GDDRAM */
+    mov     r0, r6
+    ldr     r1, =.Lssd1306_disp_on
+    movs    r2, #2
+    bl      hal_twim_write
+    pop     {r6-r7}
     b       .Ldisp_done
 
 /* Type 2: ST7789 SPI TFT (t114) */
@@ -362,10 +400,15 @@ hal_display_status:
 
     .section .rodata
 .Lssd1306_init_seq:
-    .byte 0x00                      /* control byte: commands */
+    .byte 0x00                      /* control byte: commands (leaves display OFF 0xAE, #20) */
     .byte 0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40
     .byte 0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8, 0xDA, 0x12
-    .byte 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF
+    .byte 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6
+.Lssd1306_disp_on:
+    .byte 0x00, 0xAF                /* Display ON (issued only after GDDRAM clear, #20) */
+.Lssd1306_zero_row:
+    .byte 0x40                      /* control byte: GDDRAM data */
+    .fill 128, 1, 0x00
 .Lssd1306_page0:
     .byte 0x00, 0x22, 0x00, 0x00, 0x21, 0x00, 0x7F
 .Lb_55: .byte 0x55

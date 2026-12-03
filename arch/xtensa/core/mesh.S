@@ -131,6 +131,18 @@ mc_mesh_route_rx:
     addi    a8, a8, 1
     s32i    a8, a2, NODE_OFF_RX_COUNT
 
+    /* FIX #58: Reject ADVERT with unsigned tail > 32B (or < 100B) BEFORE SeenTable */
+    l8ui    a8, a3, PKT_OFF_HEADER
+    extui   a8, a8, MC_PH_TYPE_SHIFT, 4
+    movi    a9, MC_PT_ADVERT
+    bne     a8, a9, .Lrt_hash_seen
+    l16ui   a8, a3, PKT_OFF_PAYLOAD_LEN
+    movi    a9, 100
+    bltu    a8, a9, .Lrt_err_drop
+    movi    a9, 100 + MC_MAX_ADVERT_DATA_SIZE
+    bltu    a9, a8, .Lrt_err_drop
+
+.Lrt_hash_seen:
     /* Compute packet hash into sp[0..7] */
     mov     a10, a3
     mov     a11, sp
@@ -174,6 +186,9 @@ mc_mesh_route_rx:
     movi    a9, 9
     bltu    a8, a9, .Lrt_drop
     l8ui    a9, a3, PKT_OFF_PATH_LEN    /* hop index for TRACE */
+    /* FIX #50: Reject corrupt TRACE path_len > 63 */
+    movi    a14, RPTR_MAX_TRACE_HOPS
+    bltu    a14, a9, .Lrt_drop
     l8ui    a10, a3, PKT_OFF_PAYLOAD + 8 /* flags */
     extui   a10, a10, 0, 2              /* path_sz (0..3) */
     movi    a11, 1
@@ -185,9 +200,9 @@ mc_mesh_route_rx:
     /* If offset >= hashes_len, trace finished -> ROUTE_LOCAL */
     bgeu    a12, a13, .Lrt_local
 
-    /* Check repeat_enabled and path_len < 63 and bounds */
+    /* FIX #50: Check repeat_enabled and path_len < RPTR_MAX_TRACE_HOPS (63) */
     beqz    a7, .Lrt_drop
-    movi    a14, MC_PATH_HASH_COUNT_MASK
+    movi    a14, RPTR_MAX_TRACE_HOPS
     bgeu    a9, a14, .Lrt_drop
     add     a14, a12, a11
     bltu    a13, a14, .Lrt_drop
@@ -314,12 +329,14 @@ mc_mesh_route_rx:
     l8ui    a8, a3, PKT_OFF_PATH_LEN
     extui   a9, a8, 0, 6                /* hash_count */
     extui   a10, a8, 6, 2
+    movi    a11, 3
+    beq     a10, a11, .Lrt_drop         /* reject invalid hash_size == 4 */
     addi    a10, a10, 1                 /* hash_size = 1..3 */
 
-    /* Check hash_count < max_hops and hash_count < 63 */
+    /* FIX #32: Check hash_count < max_hops and hash_count < RPTR_MAX_FLOOD_HOPS (63) */
     l8ui    a11, a2, NODE_OFF_MAX_HOPS
     bgeu    a9, a11, .Lrt_local
-    movi    a11, MC_PATH_HASH_COUNT_MASK
+    movi    a11, RPTR_MAX_FLOOD_HOPS
     bgeu    a9, a11, .Lrt_local
 
     /* Check (hash_count + 1) * hash_size <= 64 */

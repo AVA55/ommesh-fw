@@ -1,80 +1,54 @@
-# MeshCore Pure Assembly (`meshcore_asm`)
+# MeshCore-RS Pure Assembly (`meshcore_asm`)
 
-100% hand-written assembly port of [meshcore-rs](https://github.com/cm4ker/meshcore-rs) (**MeshCore v1.18** wire-compatible LoRa mesh firmware) targeting **all 10 devices** across **3 CPU architectures**:
+100% hand-written assembly port of [meshcore-rs](https://github.com/cm4ker/meshcore-rs) (**v0.9.0-dev.28 / MeshCore v1.18** wire-compatible LoRa mesh firmware + OTA + BLE LESC + MCRS v3 + all upstream bug fixes) targeting **all 10 devices** across **3 CPU architectures**:
 
-- **ARM Cortex-M4F (Thumb-2)** — nRF52840 (`promicro`, `t-echo`, `t114`, `t096`, `mesh-pocket`)
+- **ARM Cortex-M4F (Thumb-2)** — nRF52840 (`promicro`, `t-echo`, `t114`, `t096`, `mesh-pocket`) + standalone installers (`promicro-installer` @ `0xEA000`, `t-echo-installer` @ `0xED000`)
 - **RISC-V RV32IMAC** — ESP32-C6 (`xiao-c6` + Semtech LR2021)
 - **Xtensa LX7** — ESP32-S3 (`heltec-v4`, `heltec-v3`, `heltec-paper`, `t3s3`)
 
-Zero C, zero C++, zero Rust in firmware images: **79 pure `.S` files (37,580 lines)** plus **10 board linker scripts**.
+Zero C, zero C++, zero Rust in firmware images: **123 pure `.S` files (115,878 lines) + 12 linker scripts**.
 
 ---
 
-## Verified Firmware Images (18 Images / 10 Boards / 3 ISAs)
+## Verified Firmware Matrix (20 Binaries / 10 Boards / 3 ISAs)
 
-Every image includes full hand-written **SHA-256, HMAC-SHA256, SHA-512, AES-128-ECB, Ed25519, X25519 ECDH**, MeshCore v1.18 packet/advert/routing/CLI/companion-v14 protocol core, radio driver (**SX1262** or **LR2021**), bare-metal MCU HAL, display init, and exact board pinouts from `meshcore_rust`:
+Every firmware image links **all** `meshcore-rs` subsystems live (verified via `nm` symbol retention, 15 live QEMU test suites / 310 checks, zero-CRC UF2, and `esptool image_info`):
+- **Crypto**: SHA-256, HMAC-SHA256, SHA-512, AES-128-ECB (shared between LoRa & BLE — no duplicate S-box, `dev.28`), Ed25519 (`orlp`), X25519 ECDH
+- **OTA & Installers**: RFC 1950/1951 streaming DEFLATE/zlib (incl. `zopfli` empty/1-symbol distance trees, `dev.28`), IEEE CRC-32, `bsdiff40`, Ed25519 signed `MCFW` release envelopes, `MCIP`/`MCRS-IP1` in-place page planner + reverse rollback plan + power-loss resume, OTA `0xF0..0xF6` (#25 `NoRollbackSpace`, #29 3-boot rollback FSM, #40 pause/resume + adaptive RTT backoff, #47 session ownership), `.mcrs` metadata, plus standalone pure-ASM `promicro-installer` & `t-echo-installer`
+- **BLE Host (`firmware/ble`)**: constant-time NIST P-256 ECDH (rejects `DEBUG_PUBLIC_KEY` & off-curve), AES-CMAC / `f4`/`f5`/`f6`/`g2`/`ah` / RPA, Nordic UART Service ATT/GATT, 20-round SMP LESC passkey pairing + 4-bond IRK + 60s..3600s lockout backoff, PRNG seeded from hardware TRNG
+- **Protocol, Storage, Sensors, GPS, UI & Bug Fixes (`dev.14..28`)**: MCRS v3 (`0x70`: `SUB_INFO`, `PEER_DATA 0x38` <=150B, `SUB_ACL_PAGE 0x04` #31), 32-slot ACK, `flood.guard`, `rtpath`, `seen.size` 160..512, `flood.ttl`, shared Room+Repeater `dutycycle` `1..99` (#23/#28), `dyncr`, regions, Room Server, signed TimeSync (`meshcore-time/1`), ESP-NOW bridge (`LVSITANOS`), MQTT 3.1.1 / WebSocket / Ed25519 JWT, power-fail-safe storage (`LOG_MAGIC` last #54/#55/#51, `save_pair` #59, rescue magic zero #61/#62, `nWRITE<=2` #26/#33), LittleFS v1 `_main.id` migrator, crash codes `E01..E08`, CayenneLPP + INA219 (`0x399F`)/INA226 (unsigned u16 power #42 + `DIE_ID 0x2261` #43 + triggered #34)/BME280/SHT3x-4x/DS3231 (#37)/linear descriptor, coherent RMC-only GPS (#48), role-split Russian UI + #20 SSD1306 clear while `0xAE` OFF, #22 empty reset, #32/#50 63-hop caps, #46/#53 SPI flush, #52 LR2021 CAD, #57/#49 frame checks, #58 ADVERT unsigned tail rejection, and nRF52840 Errata 87 FPU sleep fix.
 
-| Firmware Image | Arch / MCU | Radio | `.text` | `.data` | `.bss` | Packaged Size | Package & Verification |
-|---|---|---|---:|---:|---:|---:|---|
-| `promicro-repeater` | ARM / nRF52840 | SX1262 | 16,048 B | 0 | 4,480 B | 16,112 B | UF2 (63 blks, `0x26000`, `MCRS-NRF` OK) |
-| `promicro-companion` | ARM / nRF52840 | SX1262 | 15,240 B | 0 | 4,620 B | 15,304 B | UF2 (60 blks, `0x26000`, `MCRS-NRF` OK) |
-| `t-echo-repeater` | ARM / nRF52840 | SX1262 | 16,064 B | 0 | 4,480 B | 16,128 B | UF2 (63 blks, `0x26000`, `MCRS-NRF` OK) |
-| `t-echo-companion` | ARM / nRF52840 | SX1262 | 15,256 B | 0 | 4,620 B | 15,320 B | UF2 (60 blks, `0x26000`, `MCRS-NRF` OK) |
-| `t114-repeater` | ARM / nRF52840 | SX1262 | 16,040 B | 0 | 4,480 B | 16,104 B | UF2 (63 blks, `0x26000`, `MCRS-NRF` OK) |
-| `t114-companion` | ARM / nRF52840 | SX1262 | 15,232 B | 0 | 4,620 B | 15,296 B | UF2 (60 blks, `0x26000`, `MCRS-NRF` OK) |
-| `t096-companion` | ARM / nRF52840 | SX1262 + KCT8103L | 15,264 B | 0 | 4,620 B | 15,328 B | UF2 (60 blks, `0x26000`, `MCRS-NRF` OK) |
-| `mesh-pocket-companion` | ARM / nRF52840 | SX1262 | 15,236 B | 0 | 4,620 B | 15,300 B | UF2 (60 blks, `0x26000`, `MCRS-NRF` OK) |
-| `xiao-c6-repeater` | RV32 / ESP32-C6 | LR2021 | 16,388 B | 0 | 3,020 B | 16,464 B | ESP32-C6 image (`esptool` valid) |
-| `xiao-c6-companion` | RV32 / ESP32-C6 | LR2021 | 15,400 B | 0 | 3,148 B | 15,488 B | ESP32-C6 image (`esptool` valid) |
-| `heltec-v4-repeater` | Xtensa / ESP32-S3 | SX1262 + FEM | 16,208 B | 0 | 3.9 KB* | 80,000 B* | ESP32-S3 image (`esptool` valid) |
-| `heltec-v4-companion` | Xtensa / ESP32-S3 | SX1262 + FEM | 15,488 B | 0 | 4.1 KB* | 79,552 B* | ESP32-S3 image (`esptool` valid) |
-| `heltec-v3-repeater` | Xtensa / ESP32-S3 | SX1262 | 16,192 B | 0 | 3.9 KB* | 79,984 B* | ESP32-S3 image (`esptool` valid) |
-| `heltec-v3-companion` | Xtensa / ESP32-S3 | SX1262 | 15,488 B | 0 | 4.1 KB* | 79,552 B* | ESP32-S3 image (`esptool` valid) |
-| `heltec-paper-repeater` | Xtensa / ESP32-S3 | SX1262 | 16,192 B | 0 | 3.9 KB* | 79,984 B* | ESP32-S3 image (`esptool` valid) |
-| `heltec-paper-companion` | Xtensa / ESP32-S3 | SX1262 | 15,488 B | 0 | 4.1 KB* | 79,552 B* | ESP32-S3 image (`esptool` valid) |
-| `t3s3-repeater` | Xtensa / ESP32-S3 | SX1262 | 16,176 B | 0 | 3.9 KB* | 79,968 B* | ESP32-S3 image (`esptool` valid) |
-| `t3s3-companion` | Xtensa / ESP32-S3 | SX1262 | 15,472 B | 0 | 4.1 KB* | 79,536 B* | ESP32-S3 image (`esptool` valid) |
+| Binary | Arch / MCU | Radio | `.text` | `.data` | `.bss` | Packaged `.bin` | vs `meshcore-rs` | Verification |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `promicro-repeater` | ARM / nRF52840 | SX1262 | 49,356 B | 64 B | 38,024 B | 49,492 B | ~5.2× smaller | UF2 194 blks, `CRC16=0`, `MCRS-NRF` OK |
+| `promicro-companion` | ARM / nRF52840 | SX1262 | 47,380 B | 68 B | 34,984 B | 47,520 B | ~5.6× smaller | UF2 186 blks, `CRC16=0`, `MCRS-NRF` OK |
+| `t-echo-repeater` | ARM / nRF52840 | SX1262 | 49,372 B | 64 B | 38,024 B | 49,508 B | ~6.5× smaller | UF2 194 blks, `CRC16=0`, `MCRS-NRF` OK |
+| `t-echo-companion` | ARM / nRF52840 | SX1262 | 47,396 B | 68 B | 34,984 B | 47,536 B | ~6.6× smaller | UF2 186 blks, `CRC16=0`, `MCRS-NRF` OK |
+| `t114-repeater` | ARM / nRF52840 | SX1262 | 49,348 B | 64 B | 38,024 B | 49,484 B | ~5.3× smaller | UF2 194 blks, `CRC16=0`, `MCRS-NRF` OK |
+| `t114-companion` | ARM / nRF52840 | SX1262 | 47,372 B | 68 B | 34,984 B | 47,512 B | ~5.6× smaller | UF2 186 blks, `CRC16=0`, `MCRS-NRF` OK |
+| `t096-companion` | ARM / nRF52840 | SX1262 + KCT8103L | 47,404 B | 68 B | 34,984 B | 47,544 B | ~5.6× smaller | UF2 186 blks, `CRC16=0`, `MCRS-NRF` OK |
+| `mesh-pocket-companion` | ARM / nRF52840 | SX1262 | 47,376 B | 68 B | 34,984 B | 47,516 B | ~5.7× smaller | UF2 186 blks, `CRC16=0`, `MCRS-NRF` OK |
+| `xiao-c6-repeater` | RV32 / ESP32-C6 | LR2021 | 53,028 B | 0 | 123,792 B | 53,104 B | ~21× smaller | ESP32-C6 `esptool` valid |
+| `xiao-c6-companion` | RV32 / ESP32-C6 | LR2021 | 45,364 B | 0 | 117,168 B | 45,440 B | ~23× smaller | ESP32-C6 `esptool` valid |
+| `heltec-v4-repeater` | Xtensa / ESP32-S3 | SX1262 + FEM | 49,616 B | 0 | 55.8 KB\* | 110,720 B\* | ~16× smaller | ESP32-S3 `esptool` valid |
+| `heltec-v4-companion` | Xtensa / ESP32-S3 | SX1262 + FEM | 47,744 B | 0 | 55.2 KB\* | 109,504 B\* | ~16× smaller | ESP32-S3 `esptool` valid |
+| `heltec-v3-repeater` | Xtensa / ESP32-S3 | SX1262 | 49,616 B | 0 | 55.8 KB\* | 110,720 B\* | ~13× smaller | ESP32-S3 `esptool` valid |
+| `heltec-v3-companion` | Xtensa / ESP32-S3 | SX1262 | 47,744 B | 0 | 55.2 KB\* | 109,504 B\* | ~13× smaller | ESP32-S3 `esptool` valid |
+| `heltec-paper-repeater` | Xtensa / ESP32-S3 | SX1262 | 49,632 B | 0 | 55.8 KB\* | 110,720 B\* | ~13× smaller | ESP32-S3 `esptool` valid |
+| `heltec-paper-companion` | Xtensa / ESP32-S3 | SX1262 | 47,760 B | 0 | 55.2 KB\* | 109,504 B\* | ~13× smaller | ESP32-S3 `esptool` valid |
+| `t3s3-repeater` | Xtensa / ESP32-S3 | SX1262 | 49,616 B | 0 | 55.8 KB\* | 110,704 B\* | ~9× smaller | ESP32-S3 `esptool` valid |
+| `t3s3-companion` | Xtensa / ESP32-S3 | SX1262 | 47,744 B | 0 | 55.2 KB\* | 109,488 B\* | ~8.5× smaller | ESP32-S3 `esptool` valid |
+| `promicro-installer` | ARM / nRF52840 | NVMC | 2,676 B | 0 | 4,240 B | 2,676 B | 22% of 12 KB | Standalone @ `0xEA000` |
+| `t-echo-installer` | ARM / nRF52840 | QSPI + NVMC | 2,216 B | 0 | 7,984 B | 2,216 B | 18% of 12 KB | Standalone @ `0xED000` |
 
-*\*Note on ESP32-S3 image size: the linker reserves a 64 KiB MMU page alignment gap between DROM (`0x3C000020`) and IROM (`0x42010020`) for ESP32-S3 cache mapping; actual code+rodata is ~15.5–16.2 KiB and actual `.dram0.bss` is ~4 KiB.*
-
----
-
-## Crypto Engine Size Comparison (Pure ASM, Byte-Exact vs `meshcore_rust`)
-
-| Architecture | `sha256.o` | `aes128.o` | `sha512.o` | `ed25519.o` | Total Crypto `.text` |
-|---|---:|---:|---:|---:|---:|
-| **ARM Thumb-2** (`umaal` F_{2^255-19}) | 1,150 B | 1,660 B | 1,816 B | 4,252 B | **8,878 B** |
-| **Xtensa LX7** (16-bit limb `mull` F_{2^255-19}) | 1,146 B | 1,697 B | 1,758 B | 4,344 B | **8,945 B** |
-| **RISC-V RV32IMAC** (`mul`/`mulhu` F_{2^255-19}) | 1,798 B | 1,714 B | 2,250 B | 5,348 B | **11,110 B** |
+*\*ESP32-S3 images include a 64 KiB MMU page alignment gap between DROM (`0x3C000020`) and IROM (`0x42010020`); actual code+rodata is 47.7–49.6 KiB and actual `.dram0.bss` is ~55 KiB.*
 
 ---
 
-## Layout
-
-```text
-docs/ABI_SPEC.md          Calling conventions, struct layouts, ABI contract
-include/meshcore_consts.inc  Shared GAS constants across ARM, RV32, Xtensa
-arch/{arm,rv32,xtensa}/
-  crypto/                 sha256.S, aes128.S, sha512.S, ed25519.S
-  core/                   packet.S, advert.S, radio_math.S, mesh.S, repeater.S, companion.S
-  radio/                  sx1262.S (ARM & Xtensa), lr2021.S (RV32)
-  hal/                    Bare-metal nRF52840 / ESP32-C6 / ESP32-S3 peripheral drivers
-  app/                    app_repeater.S, app_companion.S
-boards/<board>/           board.S (pinouts from meshcore_rust) + linker.ld
-tests/{arm,rv32,xtensa}/  Standalone QEMU crypto & integrated protocol+radio suites
-tools/
-  toolchain.py            Cross-assembler, linker, QEMU runner, UF2 & ESP packager
-  elf2uf2.py              Adafruit nRF52840 UF2 + MCRS-NRF trailer generator
-  gen_vectors.py          Golden test vector generator synced with meshcore_rust
-  verify_all.py           Full source purity + 6 QEMU suites + 18-image build & validation
-```
-
----
-
-## Build & Verify
+## Build & Verify Everything
 
 ```powershell
-# Run EVERYTHING: purity check + all 6 live QEMU suites + build & verify all 18 firmware images
+# Runs source purity + all 15 live QEMU suites (310 checks) + builds & verifies all 20 binaries
 python tools/verify_all.py
 
 # Build a single board / role
@@ -83,13 +57,4 @@ python tools/toolchain.py build --board xiao-c6 --role companion
 python tools/toolchain.py build --board heltec-v4 --role repeater
 ```
 
-## Scope Notes vs Full `meshcore_rust`
-
-This pure-assembly firmware implements the **complete bare-metal LoRa mesh core**:
-- Full byte-exact cryptography (SHA-256, HMAC-SHA256, SHA-512, AES-128-ECB, `encrypt_then_mac`/`mac_then_decrypt`, Ed25519 `orlp` keys/sign/verify, X25519 ECDH with small-order/off-curve rejection)
-- MeshCore v1.18 wire packets, transport codes, 1/2/3-byte hop paths, dedup ring buffer, flood/direct/TRACE routing, signed ADVERTs, LoRa airtime math
-- Repeater text CLI + Companion v14 binary serial framing
-- Full SX1262 (+ Heltec V4 / T096 FEM) and Semtech LR2021 SPI radio drivers
-- Bare-metal startup, clock/RTC/SYSTIMER, WDT, GPIO/SPI/I2C, UART/USB-JTAG, TRNG, display init, and SoftDevice S140 SVC hooks
-
-Not ported into bare-metal assembly (requires proprietary binary blobs on ESP32 or multi-hundred-KB stacks): Wi-Fi/TCP/MQTT/SNTP, full BLE GATT/SMP host stack, delta zlib/bsdiff OTA, GPS NMEA parsing, and full U8g2 Russian UI layout engine.
+See [docs/ABI_SPEC.md](docs/ABI_SPEC.md) and [docs/PHASE2_MESHCORE_RS_SPEC.md](docs/PHASE2_MESHCORE_RS_SPEC.md) for the complete architecture, wire formats, and bug-fix mapping.

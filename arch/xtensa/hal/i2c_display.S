@@ -49,6 +49,7 @@
 
     .section .rodata
     .align 4
+/* FIX #20: Keep Display OFF (0xAE) during init; clear GDDRAM BEFORE Display ON (0xAF)! */
 .Lssd1306_init_seq:
     .byte 0xAE                      /* Display OFF */
     .byte 0xD5, 0x80                /* Clock divide */
@@ -65,8 +66,15 @@
     .byte 0xDB, 0x40                /* VCOMH deselect */
     .byte 0xA4                      /* Resume RAM display */
     .byte 0xA6                      /* Normal display */
-    .byte 0xAF                      /* Display ON */
-.equ SSD1306_INIT_LEN, 25
+.equ SSD1306_INIT_LEN, 24
+
+.Lssd1306_full_win:
+    .byte 0x21, 0x00, 0x7F          /* Column addr 0..127 */
+    .byte 0x22, 0x00, 0x07          /* Page addr 0..7 */
+.Lssd1306_disp_on:
+    .byte 0xAF                      /* Display ON (sent AFTER GDDRAM clear!) */
+.Lssd1306_zero16:
+    .byte 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0
 
     .text
 
@@ -312,11 +320,35 @@ hal_display_init:
     s32i    a9, a5, I2C_CTR_OFF
     memw
 
-    /* Send SSD1306 initialization sequence (25 command bytes, ctrl=0x00) */
+    /* Send SSD1306 init sequence with display OFF (24 bytes, ctrl=0x00) */
     movi    a10, SSD1306_I2C_ADDR_W
     movi    a11, 0x00               /* Co=0, D/C#=0 (command stream) */
     movi    a12, .Lssd1306_init_seq
     movi    a13, SSD1306_INIT_LEN
+    call8   i2c0_send_block
+
+    /* FIX #20: Set full 128x64 GDDRAM window & zero all 1024 bytes while display is OFF */
+    movi    a10, SSD1306_I2C_ADDR_W
+    movi    a11, 0x00
+    movi    a12, .Lssd1306_full_win
+    movi    a13, 6
+    call8   i2c0_send_block
+
+    movi    a5, 64                  /* 64 * 16 = 1024 bytes */
+.Lssd_clr_ram:
+    movi    a10, SSD1306_I2C_ADDR_W
+    movi    a11, 0x40               /* Co=0, D/C#=1 (GDDRAM data) */
+    movi    a12, .Lssd1306_zero16
+    movi    a13, 16
+    call8   i2c0_send_block
+    addi    a5, a5, -1
+    bnez    a5, .Lssd_clr_ram
+
+    /* Now turn Display ON (0xAF) after clean GDDRAM */
+    movi    a10, SSD1306_I2C_ADDR_W
+    movi    a11, 0x00
+    movi    a12, .Lssd1306_disp_on
+    movi    a13, 1
     call8   i2c0_send_block
     retw.n
 

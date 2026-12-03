@@ -27,7 +27,9 @@
     .equ WDT_RELOAD_VAL,        0x6E524635
 
     .equ NVIC_ISER0,            0xE000E100
+    .equ NVIC_ICPR1,            0xE000E284
     .equ RTC1_IRQ_BIT,          (1 << 17)
+    .equ FPU_IRQ_BIT,           (1 << 6)  /* nRF52840 IRQ 38 = FPU (38 - 32 = 6) */
 
     .equ BCFG_LFCLK_SRC,        38
 
@@ -191,3 +193,26 @@ hal_wdt_feed:
     str     r1, [r0, #WDT_RR0]
     bx      lr
     .size hal_wdt_feed, . - hal_wdt_feed
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_sleep_wfe()
+ * nRF52840 Errata 87 FPU sleep fix (dev.16):
+ * Clear FPSCR cumulative exception bits (0x9F), read back FPSCR, clear NVIC
+ * FPU_IRQn pending bit (IRQ 38 -> ICPR1 bit 6), DSB, then enter System ON WFE.
+ * ---------------------------------------------------------------------------- */
+    .global hal_sleep_wfe
+    .type hal_sleep_wfe, %function
+    .thumb_func
+hal_sleep_wfe:
+    vmrs    r0, fpscr
+    bic     r0, r0, #0x9F
+    vmsr    fpscr, r0
+    vmrs    r0, fpscr               /* flush FPU write before clearing NVIC pending */
+    ldr     r1, =NVIC_ICPR1
+    movs    r0, #FPU_IRQ_BIT
+    str     r0, [r1]                /* unpend FPU_IRQn (IRQ 38) */
+    dsb
+    wfe
+    bx      lr
+    .size hal_sleep_wfe, . - hal_sleep_wfe

@@ -7,6 +7,15 @@
     .thumb
     .include "meshcore_consts.inc"
 
+    .equ CMD_SET_DEFAULT_FLOOD_SCOPE,  63
+    .equ CMD_GET_DEFAULT_FLOOD_SCOPE,  64
+    .equ RESP_CODE_DEFAULT_FLOOD_SCOPE, 24
+
+    .bss
+    .align 2
+g_comp_scope_name:  .space 32
+g_comp_scope_key:   .space 16
+
     .text
 
 /* Helper: append single byte r0 to body (r8=body_base, r9=body_pos, r10=body_cap) */
@@ -127,12 +136,14 @@ mc_companion_handle_frame:
     cmp     r0, #COMP_FRAME_IN
     bne     .Lcmp_bad
 
-    /* Read payload length (LE16) */
+    /* Read payload length (LE16); Phase 2 #49: reject frames > COMP_MAX_FRAME_SIZE (176) */
     ldrb    r0, [r5, #1]
     ldrb    r1, [r5, #2]
     orr     r1, r0, r1, lsl #8      /* r1 = plen */
     cmp     r1, #0
     beq     .Lcmp_bad
+    cmp     r1, #COMP_MAX_FRAME_SIZE
+    bhi     .Lcmp_bad
     adds    r2, r1, #3
     cmp     r2, r6
     bhi     .Lcmp_bad
@@ -175,6 +186,12 @@ mc_companion_handle_frame:
     beq     .Lcmd_export_prv
     cmp     r0, #CMD_REBOOT
     beq     .Lcmd_reboot
+    cmp     r0, #CMD_SET_DEFAULT_FLOOD_SCOPE
+    beq     .Lcmd_set_flood_scope
+    cmp     r0, #CMD_GET_DEFAULT_FLOOD_SCOPE
+    beq     .Lcmd_get_flood_scope
+    cmp     r0, #MCRS_OPCODE
+    beq     .Lcmd_mcrs
 
     /* Unsupported command -> [RESP_CODE_ERR, 1] */
     movs    r0, #RESP_CODE_ERR
@@ -416,6 +433,96 @@ mc_companion_handle_frame:
     strh    r0, [r4, #NODE_OFF_FLAGS]
     b       .Lcmp_ok
 
+/* --- CMD_SET_DEFAULT_FLOOD_SCOPE (63) — Phase 2 #57 ---
+ * len == 1: clear default scope; 2..47: reject truncated with ERR_CODE_ILLEGAL_ARG(2);
+ * len >= 48: validate 1..30-byte NUL-terminated name + 16-byte key.
+ */
+.Lcmd_set_flood_scope:
+    cmp     r6, #1
+    beq     .Lsfs_clear
+    cmp     r6, #48                 /* 1 + 31 + 16 */
+    blo     .Lcmp_err_arg
+    /* Measure c_str length in payload[1..31] (31 bytes; must be 1..30) */
+    adds    r1, r5, #1
+    movs    r2, #0
+.Lsfs_scan:
+    cmp     r2, #31
+    bhs     .Lcmp_err_arg           /* no NUL within 31 bytes -> len >= 31 -> illegal */
+    ldrb    r0, [r1, r2]
+    cbz     r0, .Lsfs_got_len
+    adds    r2, r2, #1
+    b       .Lsfs_scan
+.Lsfs_got_len:
+    cmp     r2, #0
+    beq     .Lcmp_err_arg       /* empty name -> illegal */
+    /* Store scope name + NUL */
+    ldr     r3, =g_comp_scope_name
+    movs    r0, #0
+.Lsfs_cpy_name:
+    ldrb    r12, [r1, r0]
+    strb    r12, [r3, r0]
+    adds    r0, r0, #1
+    cmp     r0, r2
+    blo     .Lsfs_cpy_name
+    movs    r12, #0
+    strb    r12, [r3, r2]
+    /* Store 16-byte scope key from payload[32..47] */
+    ldr     r3, =g_comp_scope_key
+    adds    r1, r5, #32
+    movs    r0, #0
+.Lsfs_cpy_key:
+    ldrb    r12, [r1, r0]
+    strb    r12, [r3, r0]
+    adds    r0, r0, #1
+    cmp     r0, #16
+    blo     .Lsfs_cpy_key
+    b       .Lcmp_ok
+
+.Lsfs_clear:
+    ldr     r3, =g_comp_scope_name
+    movs    r0, #0
+    strb    r0, [r3, #0]
+    ldr     r3, =g_comp_scope_key
+    str     r0, [r3, #0]
+    str     r0, [r3, #4]
+    str     r0, [r3, #8]
+    str     r0, [r3, #12]
+    b       .Lcmp_ok
+
+/* --- CMD_GET_DEFAULT_FLOOD_SCOPE (64) --- */
+.Lcmd_get_flood_scope:
+    movs    r0, #RESP_CODE_DEFAULT_FLOOD_SCOPE
+    bl      _cmp_put8
+    ldr     r0, =g_comp_scope_name
+    ldrb    r1, [r0, #0]
+    cbz     r1, .Lcmp_finish
+    movs    r1, #31
+    bl      _cmp_put_padded
+    ldr     r0, =g_comp_scope_key
+    movs    r1, #16
+    bl      _cmp_put_bytes
+    b       .Lcmp_finish
+
+/* --- MCRS_OPCODE (0x70) -> dispatch to mc_mcrs_handle_cmd --- */
+.Lcmd_mcrs:
+    sub     sp, sp, #8              /* keep 8-byte stack alignment */
+    str     r10, [sp, #0]           /* 5th arg: out_cap (body_cap) */
+    mov     r0, r4                  /* node */
+    mov     r1, r5                  /* in (starts with 0x70) */
+    mov     r2, r6                  /* in_len */
+    mov     r3, r8                  /* out (body_base) */
+    bl      mc_mcrs_handle_cmd
+    add     sp, sp, #8
+    cbz     r0, .Lcmp_unsup_mcrs
+    mov     r9, r0
+    b       .Lcmp_finish
+.Lcmp_unsup_mcrs:
+    movs    r0, #RESP_CODE_ERR
+    bl      _cmp_put8
+    movs    r0, #1
+    bl      _cmp_put8
+    b       .Lcmp_finish
+
 .Lcmp_ok:
     movs    r0, #RESP_CODE_OK
     bl      _cmp_put8
@@ -441,6 +548,15 @@ mc_companion_handle_frame:
     movs    r0, #0
     pop     {r4-r10, pc}
     .size mc_companion_handle_frame, . - mc_companion_handle_frame
+
+/* Weak fallback when mcrs_ext.S is not linked (overridden by strong mc_mcrs_handle_cmd) */
+    .weak mc_mcrs_handle_cmd
+    .type mc_mcrs_handle_cmd, %function
+    .thumb_func
+mc_mcrs_handle_cmd:
+    movs    r0, #0
+    bx      lr
+    .size mc_mcrs_handle_cmd, . - mc_mcrs_handle_cmd
 
     .section .rodata
 .Ls_cmp_build:  .asciz "2026-12-03"

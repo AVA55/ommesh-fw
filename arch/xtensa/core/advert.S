@@ -251,11 +251,12 @@ mc_advert_verify_packet:
     movi    a9, MC_PT_ADVERT
     bne     a8, a9, .Lav_fail
 
-    /* Check 100 <= payload_len <= 132 */
+    /* FIX #58: Check 100 <= payload_len <= 132 (reject unsigned tail > 32B) */
+    beqz    a2, .Lav_fail
     l16ui   a8, a2, PKT_OFF_PAYLOAD_LEN
-    movi    a9, 100
+    movi    a9, MC_PUB_KEY_SIZE + 4 + MC_SIGNATURE_SIZE
     bltu    a8, a9, .Lav_fail
-    movi    a9, 100 + MC_MAX_ADVERT_DATA_SIZE
+    movi    a9, MC_PUB_KEY_SIZE + 4 + MC_SIGNATURE_SIZE + MC_MAX_ADVERT_DATA_SIZE
     bltu    a9, a8, .Lav_fail
 
     addi    a4, a8, -100            /* app_len */

@@ -341,6 +341,8 @@ mc_advert_build_packet:
 .type mc_advert_verify_packet, @function
 mc_advert_verify_packet:
     beqz    a0, .Lver_fail
+    /* FIX #58 (0.9.0-dev.28): strictly reject ADVERT packets with an unsigned
+     * tail exceeding MC_MAX_ADVERT_DATA_SIZE (32 B) — closes flood-dedup bypass. */
     lhu     t0, PKT_OFF_PAYLOAD_LEN(a0)
     li      t1, 100
     bltu    t0, t1, .Lver_fail

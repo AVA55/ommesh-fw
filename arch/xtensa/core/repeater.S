@@ -9,6 +9,17 @@
 #undef BOARD_T3S3
 #include "meshcore_consts.inc"
 
+    .bss
+    .align 4
+    .global g_owner_info
+    .global g_rptr_seen_size
+    .global g_rptr_flood_ttl
+    .global g_rptr_af
+g_owner_info:       .space 128
+g_rptr_seen_size:   .space 4
+g_rptr_flood_ttl:   .space 4
+g_rptr_af:          .space 4
+
     .section .rodata
     .align 4
 .Lstr_ver:          .asciz "ver"
@@ -24,6 +35,24 @@
 .Lstr_advert:       .asciz "advert"
 .Lstr_get_prv:      .asciz "get prv.key"
 .Lstr_reboot:       .asciz "reboot"
+.Lstr_mcrs:         .asciz "mcrs"
+.Lstr_fw:           .asciz "fw"
+.Lstr_set_gpass_eq: .asciz "set guest.password"
+.Lstr_set_gpass_pf: .asciz "set guest.password "
+.Lstr_get_gpass:    .asciz "get guest.password"
+.Lstr_set_owner_eq: .asciz "set owner.info"
+.Lstr_set_owner_pf: .asciz "set owner.info "
+.Lstr_get_owner:    .asciz "get owner.info"
+.Lstr_set_seen:     .asciz "set seen.size "
+.Lstr_get_seen:     .asciz "get seen.size"
+.Lstr_set_fttl:     .asciz "set flood.ttl "
+.Lstr_get_fttl:     .asciz "get flood.ttl"
+.Lstr_set_af:       .asciz "set af "
+.Lstr_get_af:       .asciz "get af"
+
+.Lstr_mcrs_resp:    .asciz "> MCRS v3 (v1.18.0-asm local, esp32s3/repeater, caps 0x3ffff)"
+.Lstr_fw_resp:      .asciz "> v1.18.0-asm (trial: none)"
+.Lstr_err_seen:     .asciz "Error: range is 160-512"
 
 .Lstr_gt_sp:        .asciz "> "
 .Lstr_ok:           .asciz "OK"
@@ -814,12 +843,309 @@ mc_repeater_cli:
     mov     a11, a4
     movi    a12, .Lstr_reboot
     call8   cli_eq
-    beqz    a10, .Lcli_unknown
+    beqz    a10, .Lcli_chk_mcrs
     mov     a10, a5
     mov     a11, a6
     movi    a12, 0
     movi    a13, .Lstr_reb_ok
     call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_mcrs:
+    /* 13. "mcrs" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_mcrs
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_fw
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_mcrs_resp
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_fw:
+    /* 14. "fw" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_fw
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_set_gpass_eq
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_fw_resp
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_set_gpass_eq:
+    /* 15. FIX #22: "set guest.password" (empty reset without trailing space!) */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_set_gpass_eq
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_set_gpass_pf
+    movi    a8, 0
+    movi    a9, NODE_OFF_GUEST_PASS
+    add     a9, a2, a9
+    s8i     a8, a9, 0
+    j       .Lcli_ret_ok
+
+.Lcli_chk_set_gpass_pf:
+    /* 16. "set guest.password <val>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_set_gpass_pf
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_get_gpass
+    add     a8, a3, a10             /* val ptr */
+    sub     a9, a4, a10             /* val len */
+    movi    a11, 15
+    bgeu    a11, a9, .Lcli_sgp_ok
+    mov     a9, a11
+.Lcli_sgp_ok:
+    movi    a12, NODE_OFF_GUEST_PASS
+    add     a12, a2, a12
+    mov     a13, a9
+    beqz    a13, .Lcli_sgp_nul
+.Lcli_sgp_cp:
+    l8ui    a14, a8, 0
+    s8i     a14, a12, 0
+    addi    a8, a8, 1
+    addi    a12, a12, 1
+    addi    a13, a13, -1
+    bnez    a13, .Lcli_sgp_cp
+.Lcli_sgp_nul:
+    movi    a14, 0
+    s8i     a14, a12, 0
+    j       .Lcli_ret_ok
+
+.Lcli_chk_get_gpass:
+    /* 17. "get guest.password" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_gpass
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_set_owner_eq
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, NODE_OFF_GUEST_PASS
+    add     a13, a2, a13
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_set_owner_eq:
+    /* 18. FIX #22: "set owner.info" (empty reset without trailing space!) */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_set_owner_eq
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_set_owner_pf
+    movi    a8, g_owner_info
+    movi    a9, 0
+    s8i     a9, a8, 0
+    j       .Lcli_ret_ok
+
+.Lcli_chk_set_owner_pf:
+    /* 19. "set owner.info <val>" (maps '|' -> '\n') */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_set_owner_pf
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_get_owner
+    add     a8, a3, a10
+    sub     a9, a4, a10
+    movi    a11, 127
+    bgeu    a11, a9, .Lcli_sow_ok
+    mov     a9, a11
+.Lcli_sow_ok:
+    movi    a12, g_owner_info
+    mov     a13, a9
+    beqz    a13, .Lcli_sow_nul
+.Lcli_sow_cp:
+    l8ui    a14, a8, 0
+    movi    a15, '|'
+    bne     a14, a15, .Lcli_sow_st
+    movi    a14, '\n'
+.Lcli_sow_st:
+    s8i     a14, a12, 0
+    addi    a8, a8, 1
+    addi    a12, a12, 1
+    addi    a13, a13, -1
+    bnez    a13, .Lcli_sow_cp
+.Lcli_sow_nul:
+    movi    a14, 0
+    s8i     a14, a12, 0
+    j       .Lcli_ret_ok
+
+.Lcli_chk_get_owner:
+    /* 20. "get owner.info" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_owner
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_set_seen
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, g_owner_info
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_set_seen:
+    /* 21. "set seen.size <160..512>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_set_seen
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_get_seen
+    add     a12, a3, a10
+    sub     a13, a4, a10
+    mov     a10, a12
+    mov     a11, a13
+    call8   cli_parse_i32           /* a10=val, a11=ok */
+    beqz    a11, .Lcli_err_seen
+    movi    a8, RPTR_SEEN_MIN       /* 160 */
+    blt     a10, a8, .Lcli_err_seen
+    movi    a8, RPTR_SEEN_MAX       /* 512 */
+    blt     a8, a10, .Lcli_err_seen
+    movi    a8, g_rptr_seen_size
+    s32i    a10, a8, 0
+    j       .Lcli_ret_ok
+
+.Lcli_err_seen:
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_err_seen
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_get_seen:
+    /* 22. "get seen.size" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_seen
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_set_fttl
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a12, a10
+    movi    a8, g_rptr_seen_size
+    l32i    a13, a8, 0
+    bnez    a13, .Lcli_gseen_ok
+    movi    a13, RPTR_SEEN_MIN
+.Lcli_gseen_ok:
+    mov     a10, a5
+    mov     a11, a6
+    call8   cli_append_u32
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_set_fttl:
+    /* 23. "set flood.ttl <0..255>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_set_fttl
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_get_fttl
+    add     a12, a3, a10
+    sub     a13, a4, a10
+    mov     a10, a12
+    mov     a11, a13
+    call8   cli_parse_i32
+    beqz    a11, .Lcli_err_arg
+    bltz    a10, .Lcli_err_arg
+    movi    a8, 255
+    blt     a8, a10, .Lcli_err_arg
+    movi    a8, g_rptr_flood_ttl
+    s32i    a10, a8, 0
+    j       .Lcli_ret_ok
+
+.Lcli_chk_get_fttl:
+    /* 24. "get flood.ttl" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_fttl
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_set_af
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a12, a10
+    movi    a8, g_rptr_flood_ttl
+    l32i    a13, a8, 0
+    mov     a10, a5
+    mov     a11, a6
+    call8   cli_append_u32
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_set_af:
+    /* 25. FIX #23/#28: "set af <1..99>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_set_af
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_get_af
+    add     a12, a3, a10
+    sub     a13, a4, a10
+    mov     a10, a12
+    mov     a11, a13
+    call8   cli_parse_i32
+    beqz    a11, .Lcli_err_arg
+    movi    a8, 1
+    blt     a10, a8, .Lcli_err_arg
+    movi    a8, 99
+    blt     a8, a10, .Lcli_err_arg
+    movi    a8, g_rptr_af
+    s32i    a10, a8, 0
+    j       .Lcli_ret_ok
+
+.Lcli_chk_get_af:
+    /* 26. "get af" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_af
+    call8   cli_eq
+    beqz    a10, .Lcli_unknown
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a12, a10
+    movi    a8, g_rptr_af
+    l32i    a13, a8, 0
+    bnez    a13, .Lcli_gaf_ok
+    movi    a13, 1
+.Lcli_gaf_ok:
+    mov     a10, a5
+    mov     a11, a6
+    call8   cli_append_u32
     mov     a2, a10
     retw.n
 

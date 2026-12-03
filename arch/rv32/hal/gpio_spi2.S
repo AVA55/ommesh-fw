@@ -259,6 +259,14 @@ hal_spi_xfer:
     j       .Lxfer_chunk_loop
 
 .Lxfer_done:
+    /* FIX #46/#53: explicit SPI completion flush before NSS deassert */
+    li      t4, ((1 << 24) | (1 << 23))
+.Lxfer_wait_flush:
+    lw      t5, SPI2_CMD(t2)
+    and     t5, t5, t4
+    bnez    t5, .Lxfer_wait_flush
+    fence   rw, rw
+
     sw      t1, GPIO_OUT_W1TS(t0)       /* CS HIGH */
 .Lxfer_ret:
     ret

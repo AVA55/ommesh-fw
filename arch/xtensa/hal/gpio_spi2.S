@@ -441,6 +441,12 @@ hal_spi_xfer:
     j       .Lxfer_chunk
 
 .Lxfer_done:
+    /* FIX #46: Explicit SPI bus flush (wait SPI_USR == 0 + memw) before NSS deassert */
+.Lxfer_flush:
+    l32i    a8, a5, SPI_CMD_OFF
+    bbsi    a8, 24, .Lxfer_flush
+    memw
+
     /* Deassert NSS HIGH */
     movi    a5, g_board_cfg
     l8ui    a10, a5, BCFG_OFF_RADIO_NSS

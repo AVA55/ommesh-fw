@@ -5,6 +5,18 @@
     .thumb
     .include "meshcore_consts.inc"
 
+    .bss
+    .align 2
+    .global g_rptr_owner_info
+g_rptr_owner_info:  .space 128
+    .global g_rptr_seen_size
+g_rptr_seen_size:   .word 0         /* 0 means default RPTR_SEEN_MIN (160) */
+    .global g_rptr_flood_ttl
+g_rptr_flood_ttl:   .word 0         /* 0 = off, 5..60 seconds */
+    .global g_rptr_af
+g_rptr_af:          .word 0         /* 0 means default 1 (50% duty), stored as af+1? No: 0xFF/flag; use g_rptr_af_set */
+g_rptr_af_set:      .word 0         /* 0 -> default af=1, 1 -> use g_rptr_af (0..99) */
+
     .text
 
 /* ----------------------------------------------------------------------------
@@ -568,12 +580,313 @@ mc_repeater_cli:
     mov     r1, r6
     ldr     r2, =.Ls_cmd_reboot
     bl      _cli_eq
-    cbz     r0, .Lcli_unknown
+    cbz     r0, .Lchk_mcrs
     /* Set pending reboot flag (bit 9 in node->flags) */
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     orr     r0, r0, #0x0200
     strh    r0, [r4, #NODE_OFF_FLAGS]
     ldr     r0, =.Ls_rebooting
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 13. "mcrs" (Phase 2 MCRS v3 summary) */
+.Lchk_mcrs:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_mcrs
+    bl      _cli_eq
+    cbz     r0, .Lchk_fw
+    ldr     r0, =.Ls_mcrs_resp
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 14. "fw" (Phase 2 OTA status) */
+.Lchk_fw:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_fw
+    bl      _cli_eq
+    cbz     r0, .Lchk_get_guest
+    ldr     r0, =.Ls_fw_resp
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 15. "get guest.password" */
+.Lchk_get_guest:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_get_guest
+    bl      _cli_eq
+    cbz     r0, .Lchk_set_guest_empty
+    ldr     r0, =.Ls_gt
+    bl      _cli_puts
+    add     r0, r4, #NODE_OFF_GUEST_PASS
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 16. "set guest.password" (exact empty reset #22!) */
+.Lchk_set_guest_empty:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_set_guest_bare
+    bl      _cli_eq
+    cbz     r0, .Lchk_set_guest
+    movs    r0, #0
+    strb    r0, [r4, #NODE_OFF_GUEST_PASS]
+    ldr     r0, =.Ls_ok
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 16b. "set guest.password <pw>" */
+.Lchk_set_guest:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_set_guest
+    bl      _cli_starts
+    cbz     r0, .Lchk_get_owner
+    add     r1, r5, r0
+    sub     r2, r6, r0
+    cmp     r2, #15
+    it      hi
+    movhi   r2, #15
+    add     r3, r4, #NODE_OFF_GUEST_PASS
+    movs    r0, #0
+.Lsg_copy:
+    cmp     r0, r2
+    bhs     .Lsg_term
+    ldrb    r7, [r1, r0]
+    strb    r7, [r3, r0]
+    adds    r0, r0, #1
+    b       .Lsg_copy
+.Lsg_term:
+    movs    r7, #0
+    strb    r7, [r3, r0]
+    ldr     r0, =.Ls_ok
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 17. "get owner.info" */
+.Lchk_get_owner:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_get_owner
+    bl      _cli_eq
+    cbz     r0, .Lchk_set_owner_empty
+    ldr     r0, =.Ls_gt
+    bl      _cli_puts
+    ldr     r0, =g_rptr_owner_info
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 18. "set owner.info" (exact empty reset #22!) */
+.Lchk_set_owner_empty:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_set_owner_bare
+    bl      _cli_eq
+    cbz     r0, .Lchk_set_owner
+    ldr     r3, =g_rptr_owner_info
+    movs    r0, #0
+    strb    r0, [r3, #0]
+    ldr     r0, =.Ls_ok
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 18b. "set owner.info <info>" */
+.Lchk_set_owner:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_set_owner
+    bl      _cli_starts
+    cbz     r0, .Lchk_get_seen
+    add     r1, r5, r0
+    sub     r2, r6, r0
+    cmp     r2, #120
+    it      hi
+    movhi   r2, #120
+    ldr     r3, =g_rptr_owner_info
+    movs    r0, #0
+.Lso_copy:
+    cmp     r0, r2
+    bhs     .Lso_term
+    ldrb    r7, [r1, r0]
+    strb    r7, [r3, r0]
+    adds    r0, r0, #1
+    b       .Lso_copy
+.Lso_term:
+    movs    r7, #0
+    strb    r7, [r3, r0]
+    ldr     r0, =.Ls_ok
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 19. "get seen.size" */
+.Lchk_get_seen:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_get_seen
+    bl      _cli_eq
+    cbz     r0, .Lchk_set_seen
+    ldr     r0, =.Ls_gt
+    bl      _cli_puts
+    ldr     r1, =g_rptr_seen_size
+    ldr     r0, [r1]
+    cbnz    r0, 1f
+    movs    r0, #RPTR_SEEN_MIN
+1:
+    bl      _cli_put_u32
+    b       .Lcli_done
+
+    /* 20. "set seen.size <160..512>" */
+.Lchk_set_seen:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_set_seen
+    bl      _cli_starts
+    cbz     r0, .Lchk_get_fttl
+    add     r1, r5, r0
+    sub     r2, r6, r0
+    mov     r0, r1
+    mov     r1, r2
+    bl      _cli_parse_i32
+    cbz     r1, .Lseen_err
+    cmp     r0, #RPTR_SEEN_MIN
+    blt     .Lseen_err
+    movw    r2, #RPTR_SEEN_MAX
+    cmp     r0, r2
+    bgt     .Lseen_err
+    ldr     r1, =g_rptr_seen_size
+    str     r0, [r1]
+    mov     r7, r0
+    ldr     r0, =.Ls_seen_ok
+    bl      _cli_puts
+    mov     r0, r7
+    bl      _cli_put_u32
+    b       .Lcli_done
+.Lseen_err:
+    ldr     r0, =.Ls_seen_err
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 21. "get flood.ttl" */
+.Lchk_get_fttl:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_get_fttl
+    bl      _cli_eq
+    cbz     r0, .Lchk_set_fttl
+    ldr     r0, =.Ls_gt
+    bl      _cli_puts
+    ldr     r1, =g_rptr_flood_ttl
+    ldr     r0, [r1]
+    bl      _cli_put_u32
+    b       .Lcli_done
+
+    /* 22. "set flood.ttl <0|off|5..60>" */
+.Lchk_set_fttl:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_set_fttl
+    bl      _cli_starts
+    cbz     r0, .Lchk_get_dc
+    add     r7, r5, r0              /* arg ptr */
+    sub     r2, r6, r0              /* arg len */
+    /* Check "off" */
+    mov     r0, r7
+    mov     r1, r2
+    ldr     r2, =.Ls_off
+    bl      _cli_eq
+    cbnz    r0, .Lfttl_zero
+    /* Parse integer */
+    mov     r0, r7
+    sub     r1, r6, #14             /* strlen("set flood.ttl ") = 14 */
+    bl      _cli_parse_i32
+    cbz     r1, .Lfttl_err
+    cmp     r0, #0
+    beq     .Lfttl_zero
+    cmp     r0, #5
+    blt     .Lfttl_err
+    cmp     r0, #60
+    bgt     .Lfttl_err
+    ldr     r1, =g_rptr_flood_ttl
+    str     r0, [r1]
+    mov     r7, r0
+    ldr     r0, =.Ls_fttl_ok
+    bl      _cli_puts
+    mov     r0, r7
+    bl      _cli_put_u32
+    movs    r0, #'s'
+    bl      _cli_putc
+    b       .Lcli_done
+.Lfttl_zero:
+    ldr     r1, =g_rptr_flood_ttl
+    movs    r0, #0
+    str     r0, [r1]
+    ldr     r0, =.Ls_fttl_off
+    bl      _cli_puts
+    b       .Lcli_done
+.Lfttl_err:
+    ldr     r0, =.Ls_fttl_err
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 23. "get dutycycle" / "set dutycycle <1..100>" (#23/#28: af 0..99) */
+.Lchk_get_dc:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_get_dc
+    bl      _cli_eq
+    cbz     r0, .Lchk_set_dc
+    ldr     r0, =.Ls_gt
+    bl      _cli_puts
+    ldr     r1, =g_rptr_af_set
+    ldr     r2, [r1]
+    cbz     r2, 1f
+    ldr     r1, =g_rptr_af
+    ldr     r2, [r1]
+    b       2f
+1:
+    movs    r2, #1                  /* default af = 1 -> 50% */
+2:
+    adds    r2, r2, #1              /* af + 1 */
+    movs    r0, #100
+    udiv    r0, r0, r2
+    bl      _cli_put_u32
+    movs    r0, #'%'
+    bl      _cli_putc
+    b       .Lcli_done
+
+.Lchk_set_dc:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_set_dc
+    bl      _cli_starts
+    cbz     r0, .Lcli_unknown
+    add     r1, r5, r0
+    sub     r2, r6, r0
+    mov     r0, r1
+    mov     r1, r2
+    bl      _cli_parse_i32
+    cbz     r1, .Ldc_err
+    cmp     r0, #1
+    blt     .Ldc_err
+    cmp     r0, #100
+    bgt     .Ldc_err
+    /* af = 100 / dc - 1 (dc=1 -> af=99; dc=100 -> af=0) */
+    mov     r7, r0
+    movs    r1, #100
+    udiv    r1, r1, r7
+    subs    r1, r1, #1
+    ldr     r2, =g_rptr_af
+    str     r1, [r2]
+    ldr     r2, =g_rptr_af_set
+    movs    r3, #1
+    str     r3, [r2]
+    ldr     r0, =.Ls_ok
+    bl      _cli_puts
+    b       .Lcli_done
+.Ldc_err:
+    ldr     r0, =.Ls_dc_err
     bl      _cli_puts
     b       .Lcli_done
 
@@ -602,6 +915,29 @@ mc_repeater_cli:
 .Ls_cmd_get_prv:    .asciz "get prv.key"
 .Ls_cmd_get_pub:    .asciz "get public.key"
 .Ls_cmd_reboot:     .asciz "reboot"
+.Ls_cmd_mcrs:       .asciz "mcrs"
+.Ls_mcrs_resp:      .asciz "> MCRS v3 (v1.18.0-asm local, promicro/repeater, caps 0x3ffff)"
+.Ls_cmd_fw:         .asciz "fw"
+.Ls_fw_resp:        .asciz "> v1.18.0-asm (no pending update)"
+.Ls_cmd_get_guest:  .asciz "get guest.password"
+.Ls_cmd_set_guest_bare: .asciz "set guest.password"
+.Ls_cmd_set_guest:  .asciz "set guest.password "
+.Ls_cmd_get_owner:  .asciz "get owner.info"
+.Ls_cmd_set_owner_bare: .asciz "set owner.info"
+.Ls_cmd_set_owner:  .asciz "set owner.info "
+.Ls_cmd_get_seen:   .asciz "get seen.size"
+.Ls_cmd_set_seen:   .asciz "set seen.size "
+.Ls_seen_ok:        .asciz "OK - seen table size "
+.Ls_seen_err:       .asciz "Error: range is 160-512"
+.Ls_cmd_get_fttl:   .asciz "get flood.ttl"
+.Ls_cmd_set_fttl:   .asciz "set flood.ttl "
+.Ls_off:            .asciz "off"
+.Ls_fttl_ok:        .asciz "OK - flood ttl "
+.Ls_fttl_off:       .asciz "OK - flood ttl off"
+.Ls_fttl_err:       .asciz "Error: 0 (off) or 5-60 seconds"
+.Ls_cmd_get_dc:     .asciz "get dutycycle"
+.Ls_cmd_set_dc:     .asciz "set dutycycle "
+.Ls_dc_err:         .asciz "ERROR: dutycycle must be 1-100"
 .Ls_gt:             .asciz "> "
 .Ls_ok:             .asciz "OK"
 .Ls_err_range:      .asciz "Error: out of range"

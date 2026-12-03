@@ -16,6 +16,15 @@
 .equ NODE_FLAG_RADIO_DIRTY,     0x0400
 .equ NODE_FLAG_ADVERT_FLOOD,    0x0800
 
+/* Phase 2 per-node config fields inside NodeState._pad (996..1015) */
+.equ NODE_OFF_SEEN_SIZE,        1002    /* u16 (0 -> default 160; 160..512) */
+.equ NODE_OFF_FLOOD_TTL,        1004    /* u8  (0=off, 5..60) */
+.equ NODE_OFF_AIRTIME_FACTOR,   1005    /* u8  (0 -> default 1; 1..99) */
+
+.section .bss.repeater_ext, "aw", @nobits
+.align 2
+.Lcli_owner_info:   .space 64
+
 .section .rodata.repeater_cli, "a", @progbits
 .Lstr_ver:          .asciz "v1.18.0-asm"
 .Lstr_ok:           .asciz "OK"
@@ -47,6 +56,29 @@
 .Lcmd_get_prv:      .asciz "get prv.key"
 .Lcmd_get_pub:      .asciz "get public.key"
 .Lcmd_reboot:       .asciz "reboot"
+/* Phase 2 CLI commands & bug fixes (#22, #23, mcrs, fw, seen.size, flood.ttl) */
+.Lcmd_mcrs:         .asciz "mcrs"
+.Lcmd_fw:           .asciz "fw"
+.Lcmd_fw_pfx:       .asciz "fw "
+.Lcmd_set_gpass:    .asciz "set guest.password"
+.Lcmd_set_gpass_sp: .asciz "set guest.password "
+.Lcmd_get_gpass:    .asciz "get guest.password"
+.Lcmd_set_oinfo:    .asciz "set owner.info"
+.Lcmd_set_oinfo_sp: .asciz "set owner.info "
+.Lcmd_get_oinfo:    .asciz "get owner.info"
+.Lcmd_set_seen:     .asciz "set seen.size "
+.Lcmd_get_seen:     .asciz "get seen.size"
+.Lcmd_set_fttl:     .asciz "set flood.ttl "
+.Lcmd_get_fttl:     .asciz "get flood.ttl"
+.Lcmd_set_af:       .asciz "set af "
+.Lcmd_get_af:       .asciz "get af"
+.Lstr_mcrs_info:    .asciz "> MCRS v3 (v1.18.0-asm local, xiao-c6/repeater, caps 0x38ea2)"
+.Lstr_fw_info:      .asciz "> fw v1.18.0-asm (xiao-c6/repeater)"
+.Lstr_ok_seen:      .asciz "OK - seen table size "
+.Lstr_ok_fttl_off:  .asciz "OK - flood ttl off"
+.Lstr_ok_fttl_pfx:  .asciz "OK - flood ttl "
+.Lstr_default:      .asciz "default"
+.Lstr_off:          .asciz "off"
 .Lhex_digits:       .ascii "0123456789ABCDEF"
 
 /* ----------------------------------------------------------------------------
@@ -275,6 +307,52 @@
     ret
 .Lpfx_no:
     li      a0, 0
+    ret
+
+/* Parse unsigned decimal u32 from (a0=ptr, a1=len) -> a0=val, a1=1(ok)/0(err) */
+.Lcli_parse_u32:
+    beqz    a1, .Lpu_err
+    li      t0, 0                       /* val */
+    li      t1, 10
+.Lpu_loop:
+    beqz    a1, .Lpu_ok
+    lbu     t2, 0(a0)
+    addi    t2, t2, -'0'
+    bgeu    t2, t1, .Lpu_err
+    mul     t0, t0, t1
+    add     t0, t0, t2
+    addi    a0, a0, 1
+    addi    a1, a1, -1
+    j       .Lpu_loop
+.Lpu_ok:
+    mv      a0, t0
+    li      a1, 1
+    ret
+.Lpu_err:
+    li      a0, 0
+    li      a1, 0
+    ret
+
+/* Check if (a0=buf, a1=len) equals NUL-terminated cstr a2 -> a0=1/0 */
+.Lcli_buf_eq:
+    li      t0, 0
+.Lbe_loop:
+    add     t1, a2, t0
+    lbu     t2, 0(t1)
+    beqz    t2, .Lbe_end
+    bgeu    t0, a1, .Lbe_no
+    add     t3, a0, t0
+    lbu     t4, 0(t3)
+    bne     t4, t2, .Lbe_no
+    addi    t0, t0, 1
+    j       .Lbe_loop
+.Lbe_end:
+    beq     t0, a1, .Lbe_yes
+.Lbe_no:
+    li      a0, 0
+    ret
+.Lbe_yes:
+    li      a0, 1
     ret
 
 /* ----------------------------------------------------------------------------
@@ -701,12 +779,258 @@ mc_repeater_cli:
 .Lchk_reboot:
     la      a0, .Lcmd_reboot
     call    .Lcli_eq
-    beqz    a0, .Lcli_unknown
+    beqz    a0, .Lchk_mcrs
     lhu     t0, NODE_OFF_FLAGS(s0)
     ori     t0, t0, NODE_FLAG_REBOOT_PENDING
     sh      t0, NODE_OFF_FLAGS(s0)
     la      a0, .Lstr_ok_reboot
     call    .Lcli_puts
+    j       .Lcli_ret
+
+    /* 13. "mcrs" — MCRS v3 build identity summary */
+.Lchk_mcrs:
+    la      a0, .Lcmd_mcrs
+    call    .Lcli_eq
+    beqz    a0, .Lchk_fw
+    la      a0, .Lstr_mcrs_info
+    call    .Lcli_puts
+    j       .Lcli_ret
+
+    /* 14. "fw" / "fw ..." */
+.Lchk_fw:
+    la      a0, .Lcmd_fw
+    call    .Lcli_eq
+    bnez    a0, .Ldo_fw
+    la      a0, .Lcmd_fw_pfx
+    call    .Lcli_prefix
+    beqz    a0, .Lchk_set_gpass
+.Ldo_fw:
+    la      a0, .Lstr_fw_info
+    call    .Lcli_puts
+    j       .Lcli_ret
+
+    /* 15. FIX #22: "set guest.password" (empty reset!) & "set guest.password <pw>" */
+.Lchk_set_gpass:
+    la      a0, .Lcmd_set_gpass
+    call    .Lcli_eq
+    beqz    a0, .Lchk_set_gpass_sp
+    sb      zero, NODE_OFF_GUEST_PASS(s0)
+    la      a0, .Lstr_ok
+    call    .Lcli_puts
+    j       .Lcli_ret
+
+.Lchk_set_gpass_sp:
+    la      a0, .Lcmd_set_gpass_sp
+    call    .Lcli_prefix
+    beqz    a0, .Lchk_get_gpass
+    li      t0, 15
+    bleu    a2, t0, .Lsgp_len_ok
+    mv      a2, t0
+.Lsgp_len_ok:
+    addi    t1, s0, NODE_OFF_GUEST_PASS
+    mv      t2, a1
+    mv      t3, a2
+.Lsgp_cp:
+    beqz    t3, .Lsgp_term
+    lbu     t4, 0(t2)
+    sb      t4, 0(t1)
+    addi    t1, t1, 1
+    addi    t2, t2, 1
+    addi    t3, t3, -1
+    j       .Lsgp_cp
+.Lsgp_term:
+    sb      zero, 0(t1)
+    la      a0, .Lstr_ok
+    call    .Lcli_puts
+    j       .Lcli_ret
+
+.Lchk_get_gpass:
+    la      a0, .Lcmd_get_gpass
+    call    .Lcli_eq
+    beqz    a0, .Lchk_set_oinfo
+    la      a0, .Lstr_prompt
+    call    .Lcli_puts
+    addi    a0, s0, NODE_OFF_GUEST_PASS
+    call    .Lcli_puts
+    j       .Lcli_ret
+
+    /* 16. FIX #22: "set owner.info" (empty reset!) & "set owner.info <info>" */
+.Lchk_set_oinfo:
+    la      a0, .Lcmd_set_oinfo
+    call    .Lcli_eq
+    beqz    a0, .Lchk_set_oinfo_sp
+    la      t0, .Lcli_owner_info
+    sb      zero, 0(t0)
+    la      a0, .Lstr_ok
+    call    .Lcli_puts
+    j       .Lcli_ret
+
+.Lchk_set_oinfo_sp:
+    la      a0, .Lcmd_set_oinfo_sp
+    call    .Lcli_prefix
+    beqz    a0, .Lchk_get_oinfo
+    li      t0, 63
+    bleu    a2, t0, .Lsoi_len_ok
+    mv      a2, t0
+.Lsoi_len_ok:
+    la      t1, .Lcli_owner_info
+    mv      t2, a1
+    mv      t3, a2
+    li      t5, '|'
+    li      t6, '\n'
+.Lsoi_cp:
+    beqz    t3, .Lsoi_term
+    lbu     t4, 0(t2)
+    bne     t4, t5, .Lsoi_st
+    mv      t4, t6
+.Lsoi_st:
+    sb      t4, 0(t1)
+    addi    t1, t1, 1
+    addi    t2, t2, 1
+    addi    t3, t3, -1
+    j       .Lsoi_cp
+.Lsoi_term:
+    sb      zero, 0(t1)
+    la      a0, .Lstr_ok
+    call    .Lcli_puts
+    j       .Lcli_ret
+
+.Lchk_get_oinfo:
+    la      a0, .Lcmd_get_oinfo
+    call    .Lcli_eq
+    beqz    a0, .Lchk_set_seen
+    la      a0, .Lstr_prompt
+    call    .Lcli_puts
+    la      a0, .Lcli_owner_info
+    call    .Lcli_puts
+    j       .Lcli_ret
+
+    /* 17. "set seen.size <160..512|default>" / "get seen.size" */
+.Lchk_set_seen:
+    la      a0, .Lcmd_set_seen
+    call    .Lcli_prefix
+    beqz    a0, .Lchk_get_seen
+    mv      s6, a1
+    mv      s7, a2
+    mv      a0, s6
+    mv      a1, s7
+    la      a2, .Lstr_default
+    call    .Lcli_buf_eq
+    beqz    a0, .Lss_parse
+    li      t0, RPTR_SEEN_MIN
+    j       .Lss_store
+.Lss_parse:
+    mv      a0, s6
+    mv      a1, s7
+    call    .Lcli_parse_u32
+    beqz    a1, .Lcli_bad_param
+    mv      t0, a0
+    li      t1, RPTR_SEEN_MIN
+    bltu    t0, t1, .Lcli_out_range
+    li      t1, RPTR_SEEN_MAX
+    bgtu    t0, t1, .Lcli_out_range
+.Lss_store:
+    sh      t0, NODE_OFF_SEEN_SIZE(s0)
+    mv      s6, t0
+    la      a0, .Lstr_ok_seen
+    call    .Lcli_puts
+    mv      a0, s6
+    call    .Lcli_put_u32
+    j       .Lcli_ret
+
+.Lchk_get_seen:
+    la      a0, .Lcmd_get_seen
+    call    .Lcli_eq
+    beqz    a0, .Lchk_set_fttl
+    la      a0, .Lstr_prompt
+    call    .Lcli_puts
+    lhu     a0, NODE_OFF_SEEN_SIZE(s0)
+    bnez    a0, .Lgs_emit
+    li      a0, RPTR_SEEN_MIN
+.Lgs_emit:
+    call    .Lcli_put_u32
+    j       .Lcli_ret
+
+    /* 18. "set flood.ttl <0|off|5..60>" / "get flood.ttl" */
+.Lchk_set_fttl:
+    la      a0, .Lcmd_set_fttl
+    call    .Lcli_prefix
+    beqz    a0, .Lchk_get_fttl
+    mv      s6, a1
+    mv      s7, a2
+    mv      a0, s6
+    mv      a1, s7
+    la      a2, .Lstr_off
+    call    .Lcli_buf_eq
+    beqz    a0, .Lsft_parse
+    li      t0, 0
+    j       .Lsft_store
+.Lsft_parse:
+    mv      a0, s6
+    mv      a1, s7
+    call    .Lcli_parse_u32
+    beqz    a1, .Lcli_bad_param
+    mv      t0, a0
+    beqz    t0, .Lsft_store
+    li      t1, 5
+    bltu    t0, t1, .Lcli_out_range
+    li      t1, 60
+    bgtu    t0, t1, .Lcli_out_range
+.Lsft_store:
+    sb      t0, NODE_OFF_FLOOD_TTL(s0)
+    beqz    t0, .Lsft_off
+    mv      s6, t0
+    la      a0, .Lstr_ok_fttl_pfx
+    call    .Lcli_puts
+    mv      a0, s6
+    call    .Lcli_put_u32
+    li      a0, 's'
+    call    .Lcli_putc
+    j       .Lcli_ret
+.Lsft_off:
+    la      a0, .Lstr_ok_fttl_off
+    call    .Lcli_puts
+    j       .Lcli_ret
+
+.Lchk_get_fttl:
+    la      a0, .Lcmd_get_fttl
+    call    .Lcli_eq
+    beqz    a0, .Lchk_set_af
+    la      a0, .Lstr_prompt
+    call    .Lcli_puts
+    lbu     a0, NODE_OFF_FLOOD_TTL(s0)
+    call    .Lcli_put_u32
+    j       .Lcli_ret
+
+    /* 19. FIX #23/#28: "set af <1..99>" / "get af" */
+.Lchk_set_af:
+    la      a0, .Lcmd_set_af
+    call    .Lcli_prefix
+    beqz    a0, .Lchk_get_af
+    mv      a0, a1
+    mv      a1, a2
+    call    .Lcli_parse_u32
+    beqz    a1, .Lcli_bad_param
+    li      t1, 1
+    bltu    a0, t1, .Lcli_out_range
+    li      t1, 99
+    bgtu    a0, t1, .Lcli_out_range
+    sb      a0, NODE_OFF_AIRTIME_FACTOR(s0)
+    la      a0, .Lstr_ok
+    call    .Lcli_puts
+    j       .Lcli_ret
+
+.Lchk_get_af:
+    la      a0, .Lcmd_get_af
+    call    .Lcli_eq
+    beqz    a0, .Lcli_unknown
+    la      a0, .Lstr_prompt
+    call    .Lcli_puts
+    lbu     a0, NODE_OFF_AIRTIME_FACTOR(s0)
+    bnez    a0, .Lgaf_emit
+    li      a0, 1
+.Lgaf_emit:
+    call    .Lcli_put_u32
     j       .Lcli_ret
 
 .Lcli_out_range:

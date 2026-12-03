@@ -1,6 +1,8 @@
 /* ============================================================================
  * MeshCore Pure Assembly (RV32IMAC) — Repeater Role Application (XIAO ESP32-C6)
- * Uses: Semtech LR2021 driver + MeshCore protocol core + USB Serial/JTAG CLI.
+ * Uses: Semtech LR2021 driver + MeshCore protocol core + Phase 2 subsystems
+ *       (OTA, BLE NUS/LESC, MCRS v3, Room Server, Regions, TimeSync, Bridge,
+ *       MQTT/JWT/WS, Power-Fail-Safe Storage/LittleFS/Crash/Noise, Sensors/GPS/UI)
  * Exports: app_main
  * ============================================================================ */
 
@@ -15,6 +17,8 @@
 .equ NODE_FLAG_RADIO_DIRTY,     0x0400
 .equ NODE_FLAG_ADVERT_FLOOD,    0x0800
 
+.equ NODE_OFF_AIRTIME_FACTOR,   1005    /* u8 (0 -> default 1; 1..99) */
+
 .equ DEFAULT_FREQ_HZ,           869618000
 .equ DEFAULT_BW_HZ,             62500
 .equ DEFAULT_SF,                8
@@ -22,12 +26,82 @@
 .equ DEFAULT_TX_DBM,            22
 .equ DEFAULT_EPOCH,             1735689600 /* 2025-01-01 00:00:00 UTC */
 
+/* Phase 2 state sizes & offsets */
+.equ OTA_STRUCT_SIZE,           1872
+.equ OTA_COMMITTED,             12
+.equ FWS_SIZE,                  16
+.equ FWS_TRIAL_SLOT,            0
+.equ FWS_NO_TRIAL,              0xFF
+.equ BLE_HOST_SIZE,             720
+.equ BLE_OFF_RNG_LO,            60
+.equ BLE_OFF_RX_LEN,            336
+.equ BLE_OFF_RX_BUF,            340
+.equ BLE_OFF_LOCAL_IRK,         700
+.equ ROOM_STRUCT_SIZE,          6644
+.equ REG_STRUCT_SIZE,           324
+.equ BR_STRUCT_SIZE,            1068
+.equ TIMESYNC_STRUCT_SIZE,      12
+.equ LOG_STRUCT_SIZE,           32
+.equ CRASH_STRUCT_SIZE,         24
+.equ NF_STRUCT_SIZE,            16
+.equ DUTY_STRUCT_SIZE,          16
+.equ GPS_STRUCT_SIZE,           32
+.equ GPS_UTC_EPOCH,             12
+.equ GPS_UTC_VALID,             26
+.equ UI_STRUCT_SIZE,            32
+.equ UI_TIMEOUT,                12
+.equ UI_PAGE_CNT,               22
+.equ UI_ROLE,                   23
+
+.equ NVM_ARENA_SIZE,            16384   /* 4 x 4KB sectors (pair + ring log) */
+.equ OTA_SLOT_SIZE,             16384   /* 4 x 4KB sectors (staging/rollback) */
+.equ INPLACE_PLAN_CAP,          8192
+
+.equ GPIO_BASE,                 0x60091000
+.equ GPIO_IN,                   0x3C
+.equ PIN_BOOT,                  9
+
 .section .rodata.app_repeater, "a", @progbits
 .Lrep_banner:       .ascii "\r\nMeshCore ASM Repeater v1.18.0-asm (XIAO ESP32-C6 + LR2021)\r\n"
 .Lrep_banner_end:
 .Lrep_default_name: .asciz "XIAO-C6-Rptr"
 .Lrep_admin_pass:   .asciz "password"
 .Lrep_crlf:         .ascii "\r\n"
+
+.Lrep_cmd_room_dot: .ascii "room."
+.Lrep_cmd_room_sp:  .ascii "room "
+.Lrep_cmd_fw_ble:   .ascii "fw ble"
+.Lrep_cmd_fw_pull:  .ascii "fw pull"
+.Lrep_cmd_uplink:   .ascii "uplink"
+.Lrep_cmd_nmea_pfx: .ascii "$G"
+.Lrep_ble_msg:      .ascii "> BLE OTA window active\r\n"
+.Lrep_ble_msg_end:
+.Lrep_pull_msg:     .ascii "> OTA plan & backoff ready\r\n"
+.Lrep_pull_msg_end:
+.Lrep_up_msg:       .ascii "> Uplink frame encoded\r\n"
+.Lrep_up_msg_end:
+.Lrep_mqtt_cid:     .ascii "mc-rptr"
+.Lrep_mqtt_topic:   .ascii "meshcore/xiao-c6/rx"
+.Lrep_jwt_aud:      .ascii "https://meshcore.io"
+
+.align 2
+.Lrep_ota_vt:
+    .word .Lrep_vt_cap
+    .word .Lrep_vt_erase
+    .word .Lrep_vt_write
+    .word .Lrep_vt_read
+    .word .Lrep_vt_activate
+    .word .Lrep_vt_runcap
+    .word .Lrep_vt_readrun
+    .word 0                             /* format = 0 (ESP32) */
+    .word OTA_ESP_CHIP_ESP32C6          /* chip_id = 0x000D */
+    .word 0x42000000                    /* load_addr */
+
+.Lrep_flash_ops:
+    .word .Lrep_fops_read
+    .word .Lrep_fops_write
+    .word .Lrep_fops_erase
+    .word .Lrep_nvm_flash
 
 .section .bss.app_repeater, "aw", @nobits
 .align 2
@@ -38,11 +112,55 @@
 .Lrep_cli_out:      .space 256
 .Lrep_seed:         .space 32
 
-/* ----------------------------------------------------------------------------
- * Helper: copy NUL-terminated string from a1 to a0 (max a2 bytes incl NUL)
- * ---------------------------------------------------------------------------- */
-.section .text.app_main, "ax", @progbits
+.Lrep_bin_in:       .space 260
+.Lrep_bin_out:      .space 260
+.Lrep_bin_len:      .space 4
+.Lrep_bin_exp:      .space 4
+.Lrep_ble_active:   .space 4
+.Lrep_boot_act:     .space 4
+.Lrep_sensor_flags: .space 4            /* bit0=ina226, bit1=bme280, bit2=ds3231 */
+.Lrep_uplink_en:    .space 4
+.Lrep_bridge_en:    .space 4
+
+.align 2
+.Lrep_fw_state:     .space FWS_SIZE
+.Lrep_crash_log:    .space CRASH_STRUCT_SIZE
+.Lrep_log_state:    .space LOG_STRUCT_SIZE
+.Lrep_noise_state:  .space NF_STRUCT_SIZE
+.Lrep_duty_state:   .space DUTY_STRUCT_SIZE
+.Lrep_ts_state:     .space TIMESYNC_STRUCT_SIZE
+.Lrep_gps_state:    .space GPS_STRUCT_SIZE
+.Lrep_ui_state:     .space UI_STRUCT_SIZE
+.Lrep_ina_out:      .space 12
+.Lrep_bme_out:      .space 12
+.Lrep_ds_epoch:     .space 4
+.Lrep_lpp_buf:      .space 64
+.Lrep_ina_regs:     .space 8            /* die_id u16, bus u16, cur i16, pwr u16 */
+.Lrep_bme_tp26:     .space 26
+.Lrep_bme_hum7:     .space 7
+.Lrep_bme_raw8:     .space 8
+.Lrep_ds_cal7:      .space 8
+
+.align 2
+.Lrep_ota_sess:     .space OTA_STRUCT_SIZE
+.Lrep_ble_host:     .space BLE_HOST_SIZE
+.Lrep_ble_ntf:      .space 260
+.Lrep_room_state:   .space ROOM_STRUCT_SIZE
+.Lrep_region_tbl:   .space REG_STRUCT_SIZE
+.Lrep_bridge_state: .space BR_STRUCT_SIZE
+.Lrep_fb1024:       .space 1024
+.Lrep_uplink_buf:   .space 512
+.Lrep_nvm_flash:    .space NVM_ARENA_SIZE
+.Lrep_ota_slot:     .space OTA_SLOT_SIZE
+.Lrep_inplace_plan: .space INPLACE_PLAN_CAP
+
+/* ============================================================================
+ * Small helpers + Board FlashOps & OtaTargetVtable backends
+ * ============================================================================ */
+.section .text.app_repeater_helpers, "ax", @progbits
 .balign 4
+
+/* Copy NUL-terminated string a1 -> a0 (max a2 bytes incl NUL) */
 .Lrep_strcpy:
     addi    a2, a2, -1
 .Lsc_loop:
@@ -58,20 +176,809 @@
     sb      zero, 0(a0)
     ret
 
+/* Copy a2 bytes from a1 to a0 */
+.Lrep_memcpy:
+    beqz    a2, .Lmc_done
+.Lmc_lp:
+    lbu     t0, 0(a1)
+    sb      t0, 0(a0)
+    addi    a0, a0, 1
+    addi    a1, a1, 1
+    addi    a2, a2, -1
+    bnez    a2, .Lmc_lp
+.Lmc_done:
+    ret
+
+/* Compare prefix a0 (len a1) with pfx a2 (len a3) -> 1 if match, 0 else */
+.Lrep_has_pfx:
+    bltu    a1, a3, .Lhp_no
+    li      t0, 0
+.Lhp_lp:
+    bgeu    t0, a3, .Lhp_yes
+    add     t1, a0, t0
+    lbu     t1, 0(t1)
+    add     t2, a2, t0
+    lbu     t2, 0(t2)
+    bne     t1, t2, .Lhp_no
+    addi    t0, t0, 1
+    j       .Lhp_lp
+.Lhp_yes:
+    li      a0, 1
+    ret
+.Lhp_no:
+    li      a0, 0
+    ret
+
+/* Check bounds off(a1) + len(a2) <= cap(a3) -> 1=ok, 0=oob */
+.Lrep_chk_bounds:
+    bgtu    a1, a3, .Lcb_oob
+    sub     t0, a3, a1
+    bgtu    a2, t0, .Lcb_oob
+    li      a0, 1
+    ret
+.Lcb_oob:
+    li      a0, 0
+    ret
+
+/* FlashOps (0=ok, nonzero=err) over NVM_ARENA_SIZE */
+.Lrep_fops_read:
+    /* (ctx=a0, addr=a1, buf=a2, len=a3) -> 0=ok */
+    mv      t3, a0
+    mv      t4, a1
+    mv      t5, a2
+    mv      t6, a3
+    mv      a2, t6
+    li      a3, NVM_ARENA_SIZE
+    bgtu    t4, a3, .Lfop_err
+    sub     t0, a3, t4
+    bgtu    t6, t0, .Lfop_err
+    mv      a0, t5
+    add     a1, t3, t4
+    mv      a2, t6
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    call    .Lrep_memcpy
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    li      a0, 0
+    ret
+
+.Lrep_fops_write:
+    /* (ctx=a0, addr=a1, buf=a2, len=a3) -> 0=ok */
+    mv      t3, a0
+    mv      t4, a1
+    mv      t5, a2
+    mv      t6, a3
+    li      a3, NVM_ARENA_SIZE
+    bgtu    t4, a3, .Lfop_err
+    sub     t0, a3, t4
+    bgtu    t6, t0, .Lfop_err
+    add     a0, t3, t4
+    mv      a1, t5
+    mv      a2, t6
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    call    .Lrep_memcpy
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    li      a0, 0
+    ret
+
+.Lrep_fops_erase:
+    /* (ctx=a0, addr=a1) -> 0=ok */
+    li      t0, 4096
+    li      t1, NVM_ARENA_SIZE
+    bgtu    a1, t1, .Lfop_err
+    sub     t2, t1, a1
+    bgtu    t0, t2, .Lfop_err
+    add     a0, a0, a1
+    li      t3, 0xFF
+.Lfe_lp:
+    sb      t3, 0(a0)
+    addi    a0, a0, 1
+    addi    t0, t0, -1
+    bnez    t0, .Lfe_lp
+    li      a0, 0
+    ret
+.Lfop_err:
+    li      a0, 1
+    ret
+
+/* OtaTargetVtable (1=ok, 0=err) over OTA_SLOT_SIZE */
+.Lrep_vt_cap:
+.Lrep_vt_runcap:
+    li      a0, OTA_SLOT_SIZE
+    ret
+.Lrep_vt_activate:
+    li      a0, 1
+    ret
+.Lrep_vt_erase:
+    /* (ctx=a0, off=a1, len=a2) -> 1=ok */
+    li      t0, OTA_SLOT_SIZE
+    bgtu    a1, t0, .Lvt_fail
+    sub     t1, t0, a1
+    bgtu    a2, t1, .Lvt_fail
+    add     t2, a0, a1
+    li      t3, 0xFF
+.Lvte_lp:
+    beqz    a2, .Lvt_ok
+    sb      t3, 0(t2)
+    addi    t2, t2, 1
+    addi    a2, a2, -1
+    j       .Lvte_lp
+.Lrep_vt_write:
+    /* (ctx=a0, off=a1, buf=a2, len=a3) -> 1=ok */
+    li      t0, OTA_SLOT_SIZE
+    bgtu    a1, t0, .Lvt_fail
+    sub     t1, t0, a1
+    bgtu    a3, t1, .Lvt_fail
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    add     a0, a0, a1
+    mv      a1, a2
+    mv      a2, a3
+    call    .Lrep_memcpy
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    li      a0, 1
+    ret
+.Lrep_vt_read:
+.Lrep_vt_readrun:
+    /* (ctx=a0, off=a1, buf=a2, len=a3) -> 1=ok */
+    li      t0, OTA_SLOT_SIZE
+    bgtu    a1, t0, .Lvt_fail
+    sub     t1, t0, a1
+    bgtu    a3, t1, .Lvt_fail
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    add     a1, a0, a1
+    mv      a0, a2
+    mv      a2, a3
+    call    .Lrep_memcpy
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+.Lvt_ok:
+    li      a0, 1
+    ret
+.Lvt_fail:
+    li      a0, 0
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Boot Phase 2 pre-identity check:
+ *   Returns a0 = 1 if upstream LittleFS key migrated, 0 if fresh TRNG key needed.
+ * ---------------------------------------------------------------------------- */
+.Lrep_phase2_pre_id:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    mv      s0, a0                      /* node */
+
+    /* Load trial FwState from redundant flash pair; init NO_TRIAL if absent */
+    la      a0, .Lrep_flash_ops
+    li      a1, 0x0000
+    li      a2, 0x1000
+    la      a3, .Lrep_fw_state
+    li      a4, FWS_SIZE
+    call    mc_storage_load_pair_safe
+    bgtz    a0, .Lrp_fws_loaded
+    la      t0, .Lrep_fw_state
+    li      t1, FWS_NO_TRIAL
+    sb      t1, FWS_TRIAL_SLOT(t0)
+.Lrp_fws_loaded:
+    la      a0, .Lrep_fw_state
+    call    mc_fwstate_boot_trial
+    la      t0, .Lrep_boot_act
+    sw      a0, 0(t0)
+    li      t1, 2                       /* rollback_triggered? */
+    bne     a0, t1, .Lrp_save_init_fws
+    la      a0, .Lrep_crash_log
+    li      a1, CRASH_OTA_ROLLBACK
+    li      a2, 0
+    li      a3, 0
+    li      a4, 2
+    li      a5, 1
+    call    mc_crash_record
+.Lrp_save_init_fws:
+    la      a0, .Lrep_flash_ops
+    li      a1, 0x0000
+    li      a2, 0x1000
+    la      a3, .Lrep_fw_state
+    li      a4, FWS_SIZE
+    call    mc_storage_save_pair_safe
+.Lrp_chk_old_crash:
+    la      a0, .Lrep_crash_log
+    la      a1, .Lrep_cli_out
+    li      a2, 256
+    call    mc_crash_format
+    beqz    a0, .Lrp_init_ota
+    mv      a1, a0
+    la      a0, .Lrep_cli_out
+    call    hal_serial_write
+    la      a0, .Lrep_crlf
+    li      a1, 2
+    call    hal_serial_write
+
+.Lrp_init_ota:
+    la      a0, .Lrep_ota_sess
+    la      a1, .Lrep_ota_vt
+    la      a2, .Lrep_ota_slot
+    call    mc_ota_init
+
+    /* Upstream LittleFS v1 key migration */
+    la      a0, .Lrep_nvm_flash
+    li      a1, NVM_ARENA_SIZE
+    addi    a2, s0, NODE_OFF_PUB_KEY
+    addi    a3, s0, NODE_OFF_PRV_KEY
+    call    mc_lfs_read_upstream_key
+
+    lw      ra, 12(sp)
+    lw      s0, 8(sp)
+    addi    sp, sp, 16
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Boot Phase 2 post-radio init:
+ *   BLE init + TRNG PRNG seeding, Room, Bridge, Log/Storage, Confirm, UI render.
+ * ---------------------------------------------------------------------------- */
+.Lrep_phase2_post_init:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    mv      s0, a0                      /* node */
+
+    /* Derive BLE static random addr + TRNG passkey */
+    addi    t0, s0, NODE_OFF_PUB_KEY
+    lbu     t1, 0(t0)
+    sb      t1, 0(sp)
+    lbu     t1, 1(t0)
+    sb      t1, 1(sp)
+    lbu     t1, 2(t0)
+    sb      t1, 2(sp)
+    lbu     t1, 3(t0)
+    sb      t1, 3(sp)
+    lbu     t1, 4(t0)
+    sb      t1, 4(sp)
+    lbu     t1, 5(t0)
+    ori     t1, t1, 0xC0
+    sb      t1, 5(sp)
+
+    addi    a0, sp, 8
+    li      a1, 4
+    call    hal_rng_fill
+    lw      a2, 8(sp)
+    li      t0, 1000000
+    remu    a2, a2, t0
+    la      a0, .Lrep_ble_host
+    mv      a1, sp
+    call    mc_ble_init
+
+    /* Re-seed BLE PRNG state & local IRK directly from hardware TRNG */
+    la      a0, (.Lrep_ble_host + BLE_OFF_RNG_LO)
+    li      a1, 8
+    call    hal_rng_fill
+    la      t0, .Lrep_ble_host
+    lw      t1, BLE_OFF_RNG_LO(t0)
+    ori     t1, t1, 1
+    sw      t1, BLE_OFF_RNG_LO(t0)
+    addi    a0, t0, BLE_OFF_LOCAL_IRK
+    li      a1, 16
+    call    hal_rng_fill
+
+    /* Initialize Room Server, ESP-NOW Bridge, MCRS queue & Ring Log bounds */
+    la      a0, .Lrep_room_state
+    la      a1, .Lrep_seed
+    call    mc_room_init
+
+    la      a0, .Lrep_bridge_state
+    li      a1, 0
+    li      a2, 0
+    call    mc_bridge_init
+
+    call    mc_mcrs_queue_reset
+
+    la      t0, .Lrep_log_state
+    li      t1, 0x2000
+    sw      t1, 0(t0)                   /* start_addr */
+    li      t1, 0x4000
+    sw      t1, 4(t0)                   /* end_addr */
+    la      a0, .Lrep_log_state
+    la      a1, .Lrep_flash_ops
+    addi    a2, s0, NODE_OFF_PUB_KEY
+    li      a3, MC_PUB_KEY_SIZE
+    call    mc_log_append_safe
+
+    /* Confirm trial boot if action == 1 */
+    la      t0, .Lrep_boot_act
+    lw      t0, 0(t0)
+    li      t1, 1
+    bne     t0, t1, .Lrp2_ui
+    la      a0, .Lrep_fw_state
+    call    mc_fwstate_confirm
+    la      a0, .Lrep_flash_ops
+    li      a1, 0x0000
+    li      a2, 0x1000
+    la      a3, .Lrep_fw_state
+    li      a4, FWS_SIZE
+    call    mc_storage_save_pair_safe
+
+.Lrp2_ui:
+    la      t0, .Lrep_ui_state
+    li      t1, 60000
+    sw      t1, UI_TIMEOUT(t0)
+    li      t1, 4
+    sb      t1, UI_PAGE_CNT(t0)
+    li      t1, MC_ADV_TYPE_REPEATER
+    sb      t1, UI_ROLE(t0)
+    mv      a0, t0
+    mv      a1, s0
+    la      a2, .Lrep_fb1024
+    call    mc_ui_render
+
+    lw      ra, 28(sp)
+    lw      s0, 24(sp)
+    addi    sp, sp, 32
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Post-commit / firmware pull helper: in-place plan + backoff calculation
+ * ---------------------------------------------------------------------------- */
+.Lrep_ota_plan_and_backoff:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+
+    li      a0, 0                       /* retry_idx */
+    li      a1, 250                     /* rtt_ms */
+    call    mc_fwpull_next_backoff_ms
+
+    la      a0, .Lrep_ota_slot
+    li      a1, 4096
+    la      a2, .Lrep_ota_slot
+    li      a3, 4096
+    li      a4, 4096
+    la      a5, .Lrep_inplace_plan
+    li      a6, INPLACE_PLAN_CAP
+    call    mc_inplace_build_plan
+
+    la      a0, .Lrep_ota_slot
+    li      a1, 4096
+    la      a2, .Lrep_ota_slot
+    li      a3, 4096
+    li      a4, 4096
+    la      a5, .Lrep_inplace_plan
+    li      a6, INPLACE_PLAN_CAP
+    call    mc_inplace_reverse_plan
+
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Uplink MQTT / JWT / WebSocket telemetry encoder
+ * ---------------------------------------------------------------------------- */
+.Lrep_uplink_emit:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    mv      s0, a0                      /* node */
+
+    la      a0, .Lrep_mqtt_cid
+    li      a1, 7
+    li      a2, 0
+    li      a3, 0
+    li      a4, 0
+    li      a5, 0
+    li      a6, 60
+    la      a7, .Lrep_uplink_buf
+    li      t0, 512
+    sw      t0, 0(sp)
+    call    mc_mqtt_encode_connect
+
+    addi    a0, s0, NODE_OFF_PRV_KEY
+    addi    a1, s0, NODE_OFF_PUB_KEY
+    la      a2, .Lrep_jwt_aud
+    li      a3, 19
+    lw      a4, NODE_OFF_RTC_SEC(s0)
+    la      a5, .Lrep_uplink_buf
+    li      a6, 512
+    call    mc_jwt_build_ed25519
+    beqz    a0, .Lrue_done
+    mv      a3, a0                      /* jwt payload len */
+
+    la      a0, .Lrep_mqtt_topic
+    li      a1, 19
+    la      a2, .Lrep_uplink_buf
+    li      a4, 0
+    la      a5, .Lrep_bin_out
+    li      a6, 260
+    call    mc_mqtt_encode_publish
+    beqz    a0, .Lrue_done
+
+    mv      a2, a0                      /* published MQTT frame len */
+    li      a0, 0x82                    /* FIN | binary WS frame */
+    la      a1, .Lrep_bin_out
+    li      a3, 0
+    la      a4, .Lrep_uplink_buf
+    li      a5, 512
+    call    mc_ws_frame_encode
+
+.Lrue_done:
+    lw      ra, 28(sp)
+    lw      s0, 24(sp)
+    addi    sp, sp, 32
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Periodic 1s Telemetry & OLED Refresh (sensors + CayenneLPP + UI + uplink)
+ * ---------------------------------------------------------------------------- */
+.Lrep_tick_1s:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    mv      s0, a0                      /* node */
+
+    lhu     a3, NODE_OFF_BATT_MV(s0)
+    li      t0, 10
+    divu    a3, a3, t0                  /* centi-volts */
+    la      a0, .Lrep_lpp_buf
+    li      a1, 64
+    li      a2, 1
+    call    mc_lpp_add_volt
+
+    /* Decode wired sensors only when populated/valid */
+    la      t0, .Lrep_sensor_flags
+    lw      t1, 0(t0)
+    andi    t2, t1, 1
+    beqz    t2, .Lrt1_chk_bme
+    la      t3, .Lrep_ina_regs
+    lhu     a0, 0(t3)
+    lhu     a1, 2(t3)
+    lh      a2, 4(t3)
+    lhu     a3, 6(t3)
+    la      a4, .Lrep_ina_out
+    call    mc_sensor_decode_ina226
+
+.Lrt1_chk_bme:
+    la      t0, .Lrep_sensor_flags
+    lw      t1, 0(t0)
+    andi    t2, t1, 2
+    beqz    t2, .Lrt1_chk_ds
+    la      a0, .Lrep_bme_tp26
+    la      a1, .Lrep_bme_hum7
+    la      a2, .Lrep_bme_raw8
+    la      a3, .Lrep_bme_out
+    call    mc_sensor_decode_bme280
+
+.Lrt1_chk_ds:
+    la      a0, .Lrep_ds_cal7
+    li      a1, 0
+    li      a2, 0
+    la      a3, .Lrep_ds_epoch
+    call    mc_sensor_decode_ds3231
+    beqz    a0, .Lrt1_chk_up
+    la      t0, .Lrep_ds_epoch
+    lw      t0, 0(t0)
+    sw      t0, NODE_OFF_RTC_SEC(s0)
+
+.Lrt1_chk_up:
+    la      t0, .Lrep_uplink_en
+    lw      t0, 0(t0)
+    beqz    t0, .Lrt1_ui
+    mv      a0, s0
+    call    .Lrep_uplink_emit
+
+.Lrt1_ui:
+    la      a0, .Lrep_ui_state
+    mv      a1, s0
+    la      a2, .Lrep_fb1024
+    call    mc_ui_render
+
+    lw      ra, 12(sp)
+    lw      s0, 8(sp)
+    addi    sp, sp, 16
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Radio RX Phase 2 filters & local handlers (Noise, Region, TimeSync, Room, OTA)
+ *   Returns a0 = 1 if packet may continue to mc_mesh_route_rx, 0 = drop.
+ * ---------------------------------------------------------------------------- */
+.Lrep_rx_phase2:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    mv      s0, a0                      /* node */
+    mv      s1, a1                      /* pkt */
+
+    /* Update EWMA noise floor */
+    la      a0, .Lrep_noise_state
+    lb      a1, PKT_OFF_RSSI(s1)
+    call    mc_noise_floor_update
+
+    /* Region flood filter */
+    la      a0, .Lrep_region_tbl
+    mv      a1, s1
+    call    mc_region_filter_check
+    beqz    a0, .Lrrx_drop
+
+    /* Inspect packet type */
+    lbu     t0, PKT_OFF_HEADER(s1)
+    srli    t0, t0, MC_PH_TYPE_SHIFT
+    andi    t0, t0, MC_PH_TYPE_MASK
+
+    li      t1, MC_PT_ACK
+    beq     t0, t1, .Lrrx_ack
+    li      t1, MC_PT_ANON_REQ
+    beq     t0, t1, .Lrrx_auth
+    li      t1, MC_PT_REQ
+    beq     t0, t1, .Lrrx_auth
+    li      t1, MC_PT_RAW_CUSTOM
+    beq     t0, t1, .Lrrx_custom
+    j       .Lrrx_allow
+
+.Lrrx_ack:
+    lhu     t2, PKT_OFF_PAYLOAD_LEN(s1)
+    li      t3, 4
+    bltu    t2, t3, .Lrrx_allow
+    lbu     a1, (PKT_OFF_PAYLOAD + 0)(s1)
+    lbu     t4, (PKT_OFF_PAYLOAD + 1)(s1)
+    slli    t4, t4, 8
+    or      a1, a1, t4
+    lbu     t4, (PKT_OFF_PAYLOAD + 2)(s1)
+    slli    t4, t4, 16
+    or      a1, a1, t4
+    lbu     t4, (PKT_OFF_PAYLOAD + 3)(s1)
+    slli    t4, t4, 24
+    or      a1, a1, t4
+    la      a0, .Lrep_room_state
+    call    mc_room_ack
+    j       .Lrrx_allow
+
+.Lrrx_auth:
+    lw      a1, NODE_OFF_UPTIME_MS(s0)
+    mv      a0, s0
+    li      a2, 0
+    call    mc_pass_throttle_check
+    beqz    a0, .Lrrx_drop
+    j       .Lrrx_allow
+
+.Lrrx_custom:
+    lhu     t2, PKT_OFF_PAYLOAD_LEN(s1)
+    beqz    t2, .Lrrx_allow
+    lbu     t3, PKT_OFF_PAYLOAD(s1)
+
+    /* OTA request over LoRa (0xF0..0xF6) */
+    li      t4, REQ_TYPE_OTA_BEGIN
+    bltu    t3, t4, .Lrrx_chk_ts
+    li      t4, REQ_TYPE_OTA_MANIFEST
+    bgtu    t3, t4, .Lrrx_chk_ts
+    la      a0, .Lrep_ota_sess
+    mv      a1, t3
+    addi    a2, s1, (PKT_OFF_PAYLOAD + 1)
+    addi    a3, t2, -1
+    la      a4, .Lrep_bin_out
+    li      a5, 256
+    call    mc_ota_handle_req
+    la      t0, .Lrep_ota_sess
+    lw      t0, OTA_COMMITTED(t0)
+    beqz    t0, .Lrrx_drop
+    call    .Lrep_ota_plan_and_backoff
+    j       .Lrrx_drop
+
+.Lrrx_chk_ts:
+    li      t4, 87
+    bltu    t2, t4, .Lrrx_chk_room
+    lbu     t4, (PKT_OFF_PAYLOAD + 0)(s1)
+    lbu     t5, (PKT_OFF_PAYLOAD + 1)(s1)
+    slli    t5, t5, 8
+    or      t4, t4, t5
+    li      t5, TIME_BEACON_DATA_TYPE
+    bne     t4, t5, .Lrrx_chk_room
+    addi    a0, s1, (PKT_OFF_PAYLOAD + 2)
+    addi    a1, s0, NODE_OFF_PUB_KEY
+    li      a2, 0
+    mv      a3, sp                      /* u64 unix_ms at sp[0..7] */
+    call    mc_timesync_verify_token
+    beqz    a0, .Lrrx_allow
+    la      a0, .Lrep_ts_state
+    addi    a1, s1, (PKT_OFF_PAYLOAD + 2)
+    addi    a2, s0, NODE_OFF_PUB_KEY
+    li      a3, 0
+    li      a4, 0
+    call    mc_timesync_apply
+    beqz    a0, .Lrrx_allow
+    la      t0, .Lrep_ts_state
+    lw      t1, 0(t0)                   /* unix_ms_lo */
+    lw      t2, 4(t0)                   /* unix_ms_hi */
+    /* Approximate unix_sec if hi==0, else keep RTC if valid */
+    bnez    t2, .Lrrx_drop
+    li      t3, 1000
+    divu    t1, t1, t3
+    sw      t1, NODE_OFF_RTC_SEC(s0)
+    j       .Lrrx_drop
+
+.Lrrx_chk_room:
+    li      t4, 3
+    bltu    t2, t4, .Lrrx_allow
+    lbu     t4, (PKT_OFF_PAYLOAD + 0)(s1)
+    li      t5, 'R'
+    bne     t4, t5, .Lrrx_allow
+    lbu     t4, (PKT_OFF_PAYLOAD + 1)(s1)
+    li      t5, 'M'
+    bne     t4, t5, .Lrrx_allow
+    la      a0, .Lrep_room_state
+    addi    a1, s0, NODE_OFF_PUB_KEY
+    lw      a2, NODE_OFF_RTC_SEC(s0)
+    addi    a3, s1, (PKT_OFF_PAYLOAD + 2)
+    addi    a4, t2, -2
+    call    mc_room_handle_post
+    beqz    a0, .Lrrx_drop
+    la      a0, .Lrep_room_state
+    li      a1, 0
+    la      a2, .Lrep_bin_out
+    li      a3, 256
+    call    mc_room_push_next
+    j       .Lrrx_drop
+
+.Lrrx_allow:
+    li      a0, 1
+    j       .Lrrx_ret
+.Lrrx_drop:
+    li      a0, 0
+.Lrrx_ret:
+    lw      ra, 28(sp)
+    lw      s0, 24(sp)
+    lw      s1, 20(sp)
+    addi    sp, sp, 32
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Binary frame dispatcher (v14 '<' frames received over USB serial on repeater)
+ * ---------------------------------------------------------------------------- */
+.Lrep_dispatch_bin:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    mv      s0, a0                      /* node */
+
+    la      a1, .Lrep_bin_in
+    lbu     t0, 1(a1)
+    lbu     t1, 2(a1)
+    slli    t1, t1, 8
+    or      s1, t0, t1                  /* plen */
+    beqz    s1, .Lrdb_done
+    addi    t2, a1, 3                   /* payload ptr */
+    lbu     t3, 0(t2)                   /* opcode */
+
+    /* 1. MCRS v3 (0x70) */
+    li      t4, MCRS_OPCODE
+    bne     t3, t4, .Lrdb_chk_ota
+    mv      a0, s0
+    mv      a1, t2
+    mv      a2, s1
+    la      a3, (.Lrep_bin_out + 3)
+    li      a4, 256
+    call    mc_mcrs_handle_cmd
+    j       .Lrdb_send_v14
+
+.Lrdb_chk_ota:
+    /* 2. OTA requests (0xF0..0xF6) */
+    li      t4, REQ_TYPE_OTA_BEGIN
+    bltu    t3, t4, .Lrdb_chk_att
+    li      t4, REQ_TYPE_OTA_MANIFEST
+    bgtu    t3, t4, .Lrdb_chk_att
+    la      a0, .Lrep_ota_sess
+    mv      a1, t3
+    addi    a2, t2, 1
+    addi    a3, s1, -1
+    la      a4, (.Lrep_bin_out + 3)
+    li      a5, 256
+    call    mc_ota_handle_req
+    mv      s1, a0
+    la      t0, .Lrep_ota_sess
+    lw      t0, OTA_COMMITTED(t0)
+    beqz    t0, .Lrdb_send_s1
+    call    .Lrep_ota_plan_and_backoff
+.Lrdb_send_s1:
+    mv      a0, s1
+    j       .Lrdb_send_v14
+
+.Lrdb_chk_att:
+    /* 3. BLE ATT PDU ('A') when BLE OTA window active */
+    li      t4, 'A'
+    bne     t3, t4, .Lrdb_chk_smp
+    la      t4, .Lrep_ble_active
+    lw      t4, 0(t4)
+    beqz    t4, .Lrdb_done
+    la      a0, .Lrep_ble_host
+    addi    a1, t2, 1
+    addi    a2, s1, -1
+    la      a3, (.Lrep_bin_out + 3)
+    li      a4, 256
+    call    mc_ble_handle_att
+    la      t0, .Lrep_ble_host
+    lw      t1, BLE_OFF_RX_LEN(t0)
+    beqz    t1, .Lrdb_send_v14
+    sw      zero, BLE_OFF_RX_LEN(t0)
+    addi    sp, sp, -16
+    sw      a0, 12(sp)
+    mv      a0, t0
+    addi    a1, t0, BLE_OFF_RX_BUF
+    mv      a2, t1
+    la      a3, .Lrep_ble_ntf
+    li      a4, 260
+    call    mc_ble_build_notify
+    lw      a0, 12(sp)
+    addi    sp, sp, 16
+    j       .Lrdb_send_v14
+
+.Lrdb_chk_smp:
+    /* 4. BLE SMP PDU ('S') when BLE OTA window active */
+    li      t4, 'S'
+    bne     t3, t4, .Lrdb_chk_br
+    la      t4, .Lrep_ble_active
+    lw      t4, 0(t4)
+    beqz    t4, .Lrdb_done
+    lw      a1, NODE_OFF_UPTIME_MS(s0)
+    la      a0, .Lrep_ble_host
+    addi    a2, t2, 1
+    addi    a3, s1, -1
+    la      a4, (.Lrep_bin_out + 3)
+    li      a5, 256
+    call    mc_ble_handle_smp
+    j       .Lrdb_send_v14
+
+.Lrdb_chk_br:
+    /* 5. ESP-NOW Bridge frame ('B') */
+    li      t4, 'B'
+    bne     t3, t4, .Lrdb_done
+    la      a0, .Lrep_bridge_state
+    addi    a1, t2, 1
+    addi    a2, s1, -1
+    la      a3, .Lrep_pkt
+    call    mc_bridge_unwrap
+    beqz    a0, .Lrdb_done
+    mv      a0, s0
+    la      a1, .Lrep_pkt
+    call    mc_mesh_route_rx
+    j       .Lrdb_done
+
+.Lrdb_send_v14:
+    beqz    a0, .Lrdb_done
+    la      t0, .Lrep_bin_out
+    li      t1, COMP_FRAME_OUT
+    sb      t1, 0(t0)
+    sb      a0, 1(t0)
+    srli    t1, a0, 8
+    sb      t1, 2(t0)
+    addi    a1, a0, 3
+    mv      a0, t0
+    call    hal_serial_write
+
+.Lrdb_done:
+    lw      ra, 28(sp)
+    lw      s0, 24(sp)
+    lw      s1, 20(sp)
+    addi    sp, sp, 32
+    ret
+
 /* ----------------------------------------------------------------------------
  * void app_main() — Repeater main event loop (never returns)
  * ---------------------------------------------------------------------------- */
+.section .text.app_main, "ax", @progbits
+.balign 4
 .globl app_main
 .type app_main, @function
 app_main:
-    addi    sp, sp, -48
-    sw      ra, 44(sp)
-    sw      s0, 40(sp)
-    sw      s1, 36(sp)
-    sw      s2, 32(sp)
-    sw      s3, 28(sp)
-    sw      s4, 24(sp)
-    sw      s5, 20(sp)
+    addi    sp, sp, -64
+    sw      ra, 60(sp)
+    sw      s0, 56(sp)
+    sw      s1, 52(sp)
+    sw      s2, 48(sp)
+    sw      s3, 44(sp)
+    sw      s4, 40(sp)
+    sw      s5, 36(sp)
 
     la      s0, .Lrep_node              /* s0 = &node */
     la      s1, .Lrep_pkt               /* s1 = &pkt */
@@ -79,6 +986,11 @@ app_main:
     li      s3, 0                       /* s3 = cli_in_len */
     call    hal_millis
     mv      s4, a0                      /* s4 = last_sec_ms */
+
+    /* Boot OTA state + crash log + upstream LittleFS key migration */
+    mv      a0, s0
+    call    .Lrep_phase2_pre_id
+    bnez    a0, .Lrep_id_ready
 
     /* Generate Ed25519 identity from hardware TRNG */
     la      a0, .Lrep_seed
@@ -89,6 +1001,7 @@ app_main:
     addi    a2, s0, NODE_OFF_PUB_KEY
     call    mc_ed25519_from_seed
 
+.Lrep_id_ready:
     /* Initialize default name & admin password */
     addi    a0, s0, NODE_OFF_NAME
     la      a1, .Lrep_default_name
@@ -142,11 +1055,33 @@ app_main:
     addi    a0, s0, NODE_OFF_RADIO
     call    lr2021_init
 
+    /* Initialize BLE + TRNG PRNG, Room Server, Bridge, Logs & initial UI screen */
+    mv      a0, s0
+    call    .Lrep_phase2_post_init
+
     /* ---- Main Event Loop ---- */
 .Lrep_loop:
-    /* 1. Maintain uptime_ms and 1-second RTC tick */
+    /* 1. Maintain uptime_ms, UI button poll & 1-second RTC/telemetry tick */
     call    hal_millis
     sw      a0, NODE_OFF_UPTIME_MS(s0)
+
+    /* Poll active-low GPIO9 BOOT button for UI navigation */
+    li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    srli    t1, t1, PIN_BOOT
+    andi    t1, t1, 1
+    xori    a1, t1, 1
+    mv      a2, a0
+    la      a0, .Lrep_ui_state
+    call    mc_ui_btn_event
+    beqz    a0, .Lrep_chk_sec
+    la      a0, .Lrep_ui_state
+    mv      a1, s0
+    la      a2, .Lrep_fb1024
+    call    mc_ui_render
+
+.Lrep_chk_sec:
+    lw      a0, NODE_OFF_UPTIME_MS(s0)
     sub     t0, a0, s4
     li      t1, 1000
     bltu    t0, t1, .Lrep_rtc_ok
@@ -156,6 +1091,8 @@ app_main:
     sw      t0, NODE_OFF_RTC_SEC(s0)
     call    hal_read_batt_mv
     sh      a0, NODE_OFF_BATT_MV(s0)
+    mv      a0, s0
+    call    .Lrep_tick_1s
 .Lrep_rtc_ok:
 
     /* 2. Poll LR2021 radio RX */
@@ -178,12 +1115,45 @@ app_main:
     lbu     t0, 1(sp)
     sb      t0, PKT_OFF_RSSI(s1)
 
+    /* Phase 2 RX checks: noise floor, region filter, timesync, room, OTA */
+    mv      a0, s0
+    mv      a1, s1
+    call    .Lrep_rx_phase2
+    beqz    a0, .Lrep_serial_poll
+
     /* Route received packet */
     mv      a0, s0
     mv      a1, s1
     call    mc_mesh_route_rx
     li      t0, ROUTE_FORWARD_FLOOD
     bltu    a0, t0, .Lrep_serial_poll
+
+    /* Adapt coding rate margin dynamically from RX SNR */
+    addi    a0, s0, NODE_OFF_RADIO
+    lb      a1, PKT_OFF_SNR(s1)
+    call    mc_radio_dynamic_cr
+
+    /* Optional ESP-NOW bridge wrap */
+    la      t0, .Lrep_bridge_en
+    lw      t0, 0(t0)
+    beqz    t0, .Lrep_chk_duty
+    la      a0, .Lrep_bridge_state
+    mv      a1, s1
+    la      a2, .Lrep_bin_out
+    li      a3, 250
+    call    mc_bridge_wrap
+
+.Lrep_chk_duty:
+    /* Enforce airtime duty-cycle token bucket (#23/#28) before forwarding */
+    lbu     a3, NODE_OFF_AIRTIME_FACTOR(s0)
+    bnez    a3, .Lrep_af_ok
+    li      a3, 1
+.Lrep_af_ok:
+    la      a0, .Lrep_duty_state
+    lw      a1, NODE_OFF_UPTIME_MS(s0)
+    li      a2, 80                      /* nominal packet airtime_ms */
+    call    mc_dutycycle_allow
+    bnez    a0, .Lrep_serial_poll
 
     /* Re-encode and transmit forwarded packet */
     mv      a0, s1
@@ -210,11 +1180,64 @@ app_main:
     call    hal_led_set
     call    lr2021_set_rx
 
-    /* 3. Poll USB Serial/JTAG CLI input */
+    /* 3. Poll USB Serial/JTAG CLI + binary OTA/MCRS/BLE/Bridge framing */
 .Lrep_serial_poll:
     call    hal_serial_read_byte
     bltz    a0, .Lrep_flags_check
 
+    la      t0, .Lrep_bin_len
+    lw      t1, 0(t0)
+    bnez    t1, .Lrep_bin_rx
+    bnez    s3, .Lrep_cli_char
+
+    li      t2, COMP_FRAME_IN
+    bne     a0, t2, .Lrep_cli_char
+    la      t3, .Lrep_bin_in
+    sb      a0, 0(t3)
+    li      t1, 1
+    sw      t1, 0(t0)
+    la      t3, .Lrep_bin_exp
+    li      t1, 3
+    sw      t1, 0(t3)
+    j       .Lrep_serial_poll
+
+.Lrep_bin_rx:
+    li      t2, (COMP_MAX_FRAME_SIZE + 3)
+    bgeu    t1, t2, .Lrep_bin_reset
+    la      t3, .Lrep_bin_in
+    add     t4, t3, t1
+    sb      a0, 0(t4)
+    addi    t1, t1, 1
+    sw      t1, 0(t0)
+    li      t2, 3
+    bne     t1, t2, .Lrep_bin_chk
+    lbu     t4, 1(t3)
+    lbu     t5, 2(t3)
+    slli    t5, t5, 8
+    or      t4, t4, t5
+    beqz    t4, .Lrep_bin_reset
+    li      t2, COMP_MAX_FRAME_SIZE
+    bgtu    t4, t2, .Lrep_bin_reset
+    addi    t4, t4, 3
+    la      t5, .Lrep_bin_exp
+    sw      t4, 0(t5)
+    j       .Lrep_serial_poll
+.Lrep_bin_chk:
+    la      t5, .Lrep_bin_exp
+    lw      t4, 0(t5)
+    bltu    t1, t4, .Lrep_serial_poll
+    sw      zero, 0(t0)
+    sw      zero, 0(t5)
+    mv      a0, s0
+    call    .Lrep_dispatch_bin
+    j       .Lrep_flags_check
+.Lrep_bin_reset:
+    sw      zero, 0(t0)
+    la      t5, .Lrep_bin_exp
+    sw      zero, 0(t5)
+    j       .Lrep_flags_check
+
+.Lrep_cli_char:
     li      t0, '\r'
     beq     a0, t0, .Lrep_cli_exec
     li      t0, '\n'
@@ -231,12 +1254,110 @@ app_main:
 
 .Lrep_cli_exec:
     beqz    s3, .Lrep_flags_check
+
+    /* 3a. GPS NMEA sentence ($G...) */
+    la      a0, .Lrep_cli_in
+    mv      a1, s3
+    la      a2, .Lrep_cmd_nmea_pfx
+    li      a3, 2
+    call    .Lrep_has_pfx
+    beqz    a0, .Lrep_cli_chk_room
+    la      a0, .Lrep_gps_state
+    la      a1, .Lrep_cli_in
+    mv      a2, s3
+    lw      a3, NODE_OFF_UPTIME_MS(s0)
+    call    mc_gps_parse_nmea
+    beqz    a0, .Lrep_cli_clr
+    la      t0, .Lrep_gps_state
+    lbu     t1, GPS_UTC_VALID(t0)
+    beqz    t1, .Lrep_cli_clr
+    lw      t1, GPS_UTC_EPOCH(t0)
+    sw      t1, NODE_OFF_RTC_SEC(s0)
+    j       .Lrep_cli_clr
+
+.Lrep_cli_chk_room:
+    /* 3b. Room Server CLI ("room." or "room room....") */
+    la      a0, .Lrep_cli_in
+    mv      a1, s3
+    la      a2, .Lrep_cmd_room_dot
+    li      a3, 5
+    call    .Lrep_has_pfx
+    bnez    a0, .Lrep_cli_do_room
+    la      a0, .Lrep_cli_in
+    mv      a1, s3
+    la      a2, .Lrep_cmd_room_sp
+    li      a3, 5
+    call    .Lrep_has_pfx
+    beqz    a0, .Lrep_cli_chk_ble
+    la      a1, (.Lrep_cli_in + 5)
+    addi    a2, s3, -5
+    j       .Lrep_cli_run_room
+.Lrep_cli_do_room:
+    la      a1, .Lrep_cli_in
+    mv      a2, s3
+.Lrep_cli_run_room:
+    la      a0, .Lrep_room_state
+    la      a3, .Lrep_cli_out
+    li      a4, 256
+    call    mc_room_cli
+    j       .Lrep_cli_print
+
+.Lrep_cli_chk_ble:
+    /* 3c. "fw ble" -> activate BLE OTA window */
+    la      a0, .Lrep_cli_in
+    mv      a1, s3
+    la      a2, .Lrep_cmd_fw_ble
+    li      a3, 6
+    call    .Lrep_has_pfx
+    beqz    a0, .Lrep_cli_chk_pull
+    la      t0, .Lrep_ble_active
+    li      t1, 1
+    sw      t1, 0(t0)
+    la      a0, .Lrep_ble_msg
+    li      a1, (.Lrep_ble_msg_end - .Lrep_ble_msg)
+    call    hal_serial_write
+    j       .Lrep_cli_clr
+
+.Lrep_cli_chk_pull:
+    /* 3d. "fw pull" -> compute OTA backoff & build/reverse in-place plan */
+    la      a0, .Lrep_cli_in
+    mv      a1, s3
+    la      a2, .Lrep_cmd_fw_pull
+    li      a3, 7
+    call    .Lrep_has_pfx
+    beqz    a0, .Lrep_cli_chk_uplink
+    call    .Lrep_ota_plan_and_backoff
+    la      a0, .Lrep_pull_msg
+    li      a1, (.Lrep_pull_msg_end - .Lrep_pull_msg)
+    call    hal_serial_write
+    j       .Lrep_cli_clr
+
+.Lrep_cli_chk_uplink:
+    /* 3e. "uplink" -> build MQTT+JWT+WS telemetry frame */
+    la      a0, .Lrep_cli_in
+    mv      a1, s3
+    la      a2, .Lrep_cmd_uplink
+    li      a3, 6
+    call    .Lrep_has_pfx
+    beqz    a0, .Lrep_cli_core
+    la      t0, .Lrep_uplink_en
+    li      t1, 1
+    sw      t1, 0(t0)
+    mv      a0, s0
+    call    .Lrep_uplink_emit
+    la      a0, .Lrep_up_msg
+    li      a1, (.Lrep_up_msg_end - .Lrep_up_msg)
+    call    hal_serial_write
+    j       .Lrep_cli_clr
+
+.Lrep_cli_core:
     mv      a0, s0
     la      a1, .Lrep_cli_in
     mv      a2, s3
     la      a3, .Lrep_cli_out
     li      a4, 256
     call    mc_repeater_cli
+.Lrep_cli_print:
     li      s3, 0
     beqz    a0, .Lrep_flags_check
     mv      a1, a0
@@ -245,8 +1366,11 @@ app_main:
     la      a0, .Lrep_crlf
     li      a1, 2
     call    hal_serial_write
+    j       .Lrep_flags_check
 
-    /* 4. Handle pending action flags from CLI */
+.Lrep_cli_clr:
+    li      s3, 0
+
 .Lrep_flags_check:
     lhu     s5, NODE_OFF_FLAGS(s0)
 

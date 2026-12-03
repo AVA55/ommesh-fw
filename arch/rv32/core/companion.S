@@ -14,10 +14,21 @@
 .equ COMP_ERR_UNSUPPORTED,      1
 .equ COMP_ERR_ILLEGAL_ARG,      6
 
+.equ CMD_SET_DEFAULT_FLOOD_SCOPE, 63
+.equ CMD_GET_DEFAULT_FLOOD_SCOPE, 64
+.equ RESP_CODE_DEFAULT_FLOOD_SCOPE, 28
+
+.weak mc_mcrs_handle_cmd
+
 .equ NODE_FLAG_ADVERT_PENDING,  0x0100
 .equ NODE_FLAG_REBOOT_PENDING,  0x0200
 .equ NODE_FLAG_RADIO_DIRTY,     0x0400
 .equ NODE_FLAG_ADVERT_FLOOD,    0x0800
+
+.section .bss.companion_scope, "aw", @nobits
+.align 2
+.Lcomp_scope_name:  .space 32
+.Lcomp_scope_key:   .space 16
 
 .section .rodata.companion_v14, "a", @progbits
 .Lcomp_build_date:  .asciz "2026-12-03"
@@ -155,6 +166,9 @@ mc_companion_handle_frame:
     slli    t1, t1, 8
     or      t0, t0, t1                  /* plen */
     beqz    t0, .Lcomp_zero_ret
+    /* FIX #49: drop frames whose payload exceeds COMP_MAX_FRAME_SIZE (176 B) */
+    li      t1, COMP_MAX_FRAME_SIZE
+    bgtu    t0, t1, .Lcomp_zero_ret
     addi    t1, t0, 3
     bgtu    t1, a2, .Lcomp_zero_ret
 
@@ -204,6 +218,12 @@ mc_companion_handle_frame:
     beq     t0, t1, .Lcmd_export_prv
     li      t1, CMD_REBOOT
     beq     t0, t1, .Lcmd_do_reboot
+    li      t1, CMD_SET_DEFAULT_FLOOD_SCOPE
+    beq     t0, t1, .Lcmd_set_flood_scope
+    li      t1, CMD_GET_DEFAULT_FLOOD_SCOPE
+    beq     t0, t1, .Lcmd_get_flood_scope
+    li      t1, MCRS_OPCODE
+    beq     t0, t1, .Lcmd_mcrs
 
     /* Unsupported command */
     li      a0, RESP_CODE_ERR
@@ -474,6 +494,98 @@ mc_companion_handle_frame:
     ori     t0, t0, NODE_FLAG_REBOOT_PENDING
     sh      t0, NODE_OFF_FLAGS(s0)
     j       .Lcomp_ok
+
+/* --- CMD_SET_DEFAULT_FLOOD_SCOPE (63) — FIX #57 ---
+ * Accepts plen == 1 (clear scope) or plen >= 48 (1 + 31B name + 16B key).
+ * Strictly rejects truncated 2..47 byte frames with RESP_CODE_ERR! */
+.Lcmd_set_flood_scope:
+    li      t0, 1
+    beq     s2, t0, .Lsfs_clear
+    li      t0, 48
+    bltu    s2, t0, .Lcomp_err_arg      /* FIX #57: reject 2..47B truncated scope! */
+    /* Validate non-empty NUL-terminated name in payload[1..32] (len 1..30) */
+    lbu     t0, 1(s1)
+    beqz    t0, .Lcomp_err_arg
+    li      t1, 0                       /* idx 0..30 */
+    li      t2, 31
+.Lsfs_find_nul:
+    bgeu    t1, t2, .Lcomp_err_arg      /* no NUL in 31B -> name_len >= 31 -> reject */
+    addi    t3, s1, 1
+    add     t3, t3, t1
+    lbu     t4, 0(t3)
+    beqz    t4, .Lsfs_name_ok
+    addi    t1, t1, 1
+    j       .Lsfs_find_nul
+.Lsfs_name_ok:
+    /* Copy 31B name (NUL-terminated) and 16B key */
+    la      t2, .Lcomp_scope_name
+    addi    t3, s1, 1
+    li      t4, 0
+.Lsfs_cp_name:
+    lbu     t5, 0(t3)
+    sb      t5, 0(t2)
+    addi    t2, t2, 1
+    addi    t3, t3, 1
+    addi    t4, t4, 1
+    li      t5, 31
+    bltu    t4, t5, .Lsfs_cp_name
+    sb      zero, 0(t2)
+    la      t2, .Lcomp_scope_key
+    addi    t3, s1, 32
+    li      t4, 16
+.Lsfs_cp_key:
+    lbu     t5, 0(t3)
+    sb      t5, 0(t2)
+    addi    t2, t2, 1
+    addi    t3, t3, 1
+    addi    t4, t4, -1
+    bnez    t4, .Lsfs_cp_key
+    j       .Lcomp_ok
+
+.Lsfs_clear:
+    la      t0, .Lcomp_scope_name
+    sb      zero, 0(t0)
+    la      t0, .Lcomp_scope_key
+    sw      zero, 0(t0)
+    sw      zero, 4(t0)
+    sw      zero, 8(t0)
+    sw      zero, 12(t0)
+    j       .Lcomp_ok
+
+/* --- CMD_GET_DEFAULT_FLOOD_SCOPE (64) --- */
+.Lcmd_get_flood_scope:
+    li      a0, RESP_CODE_DEFAULT_FLOOD_SCOPE
+    call    .Lcomp_put8
+    la      t0, .Lcomp_scope_name
+    lbu     t1, 0(t0)
+    beqz    t1, .Lcomp_finalize
+    mv      a0, t0
+    li      a1, 31
+    call    .Lcomp_put_padded
+    la      a0, .Lcomp_scope_key
+    li      a1, 16
+    call    .Lcomp_put_bytes
+    j       .Lcomp_finalize
+
+/* --- MCRS v3 Extension Opcode (0x70) -> mc_mcrs_handle_cmd --- */
+.Lcmd_mcrs:
+    la      t0, mc_mcrs_handle_cmd
+    beqz    t0, .Lcmd_mcrs_unsup
+    mv      a0, s0                      /* node */
+    mv      a1, s1                      /* payload (starts with 0x70) */
+    mv      a2, s2                      /* plen */
+    addi    a3, s3, 3                   /* out payload buffer */
+    addi    a4, s5, -3                  /* out payload cap */
+    jalr    ra, t0, 0
+    beqz    a0, .Lcmd_mcrs_unsup
+    add     s4, s4, a0
+    j       .Lcomp_finalize
+.Lcmd_mcrs_unsup:
+    li      a0, RESP_CODE_ERR
+    call    .Lcomp_put8
+    li      a0, COMP_ERR_UNSUPPORTED
+    call    .Lcomp_put8
+    j       .Lcomp_finalize
 
 .Lcomp_ok:
     li      a0, RESP_CODE_OK

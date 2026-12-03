@@ -141,3 +141,67 @@ mc_radio_airtime_ms:
     li      a0, 0
     ret
 .size mc_radio_airtime_ms, .-mc_radio_airtime_ms
+
+/* ----------------------------------------------------------------------------
+ * u8 mc_radio_dynamic_cr(const RadioParams *cfg, i8 snr_x4)
+ *   a0 = cfg, a1 = snr_x4 (SNR * 4 in quarter-dB, signed)
+ *   Matches meshcore::radio::RadioParams::dynamic_cr (dyncr):
+ *     SF5..12 demod floor (x4): -10, -20, -30, -40, -50, -60, -70, -80
+ *     margin_x4 = snr_x4 - thr_x4
+ *     margin_x4 >= 60 (15.0 dB) -> 5 (CR 4/5)
+ *     margin_x4 <  28 ( 7.0 dB) -> 8 (CR 4/8)
+ *     otherwise                 -> cfg->cr (clamped 5..8)
+ * ---------------------------------------------------------------------------- */
+.section .text.mc_radio_dynamic_cr, "ax", @progbits
+.balign 4
+.globl mc_radio_dynamic_cr
+.type mc_radio_dynamic_cr, @function
+mc_radio_dynamic_cr:
+    beqz    a0, .Ldcr_default
+    lbu     t0, RCFG_OFF_SF(a0)
+    lbu     t1, RCFG_OFF_CR(a0)
+
+    /* Clamp sf to [5, 12] and cr to [5, 8] */
+    li      t2, 5
+    bgeu    t0, t2, .Ldcr_sf_lo
+    mv      t0, t2
+.Ldcr_sf_lo:
+    li      t2, 12
+    bleu    t0, t2, .Ldcr_sf_hi
+    mv      t0, t2
+.Ldcr_sf_hi:
+    li      t2, 5
+    bgeu    t1, t2, .Ldcr_cr_lo
+    mv      t1, t2
+.Ldcr_cr_lo:
+    li      t2, 8
+    bleu    t1, t2, .Ldcr_cr_hi
+    mv      t1, t2
+.Ldcr_cr_hi:
+
+    /* Sign-extend snr_x4 from 8 bits */
+    slli    t3, a1, 24
+    srai    t3, t3, 24                  /* t3 = (i32)(i8)snr_x4 */
+
+    /* thr_x4 = -10 * (sf - 4) -> margin_x4 = snr_x4 + 10 * (sf - 4) */
+    addi    t0, t0, -4                  /* 1..8 */
+    li      t2, 10
+    mul     t0, t0, t2                  /* 10..80 */
+    add     t4, t3, t0                  /* t4 = margin_x4 */
+
+    li      t2, 60                      /* DYN_CR_STRONG_MARGIN_DB (15.0) * 4 */
+    bge     t4, t2, .Ldcr_strong
+    li      t2, 28                      /* DYN_CR_WEAK_MARGIN_DB (7.0) * 4 */
+    blt     t4, t2, .Ldcr_weak
+    mv      a0, t1                      /* keep configured CR */
+    ret
+.Ldcr_strong:
+    li      a0, 5
+    ret
+.Ldcr_weak:
+    li      a0, 8
+    ret
+.Ldcr_default:
+    li      a0, 5
+    ret
+.size mc_radio_dynamic_cr, .-mc_radio_dynamic_cr

@@ -121,3 +121,56 @@ mc_radio_airtime_ms:
     movs    r0, #0
     pop     {r4-r10, pc}
     .size mc_radio_airtime_ms, . - mc_radio_airtime_ms
+
+
+/* ----------------------------------------------------------------------------
+ * u8 mc_radio_dynamic_cr(const RadioParams *cfg, i8 snr_x4)
+ * Dynamic coding rate per meshcore-rs radio.rs (dyncr):
+ *   snr_threshold_x4(sf) = -10 * (clamp(sf, 5, 12) - 4)
+ *   margin_x4 = (i32)snr_x4 - snr_threshold_x4
+ *   margin_x4 >= 60 (15.0 dB) -> CR 5 (4/5)
+ *   margin_x4 <  28 ( 7.0 dB) -> CR 8 (4/8)
+ *   otherwise                 -> cfg->cr (clamped 5..8)
+ * ---------------------------------------------------------------------------- */
+    .global mc_radio_dynamic_cr
+    .type mc_radio_dynamic_cr, %function
+    .thumb_func
+mc_radio_dynamic_cr:
+    /* r0 = cfg, r1 = snr_x4 (i8) */
+    sxtb    r1, r1                  /* sign-extend i8 snr_x4 */
+    ldrb    r2, [r0, #RCFG_OFF_SF]
+    cmp     r2, #5
+    it      lo
+    movlo   r2, #5
+    cmp     r2, #12
+    it      hi
+    movhi   r2, #12
+
+    /* snr_thr_x4 = -10 * (sf - 4) -> margin_x4 = snr_x4 + 10 * (sf - 4) */
+    subs    r2, r2, #4
+    movs    r3, #10
+    mla     r1, r2, r3, r1          /* r1 = margin_x4 */
+
+    /* DYN_CR_STRONG_MARGIN_DB = 15 dB -> 60 quarter-dB */
+    cmp     r1, #60
+    blt     .Ldcr_chk_weak
+    movs    r0, #5
+    bx      lr
+
+.Ldcr_chk_weak:
+    /* DYN_CR_WEAK_MARGIN_DB = 7 dB -> 28 quarter-dB */
+    cmp     r1, #28
+    bge     .Ldcr_default
+    movs    r0, #8
+    bx      lr
+
+.Ldcr_default:
+    ldrb    r0, [r0, #RCFG_OFF_CR]
+    cmp     r0, #5
+    it      lo
+    movlo   r0, #5
+    cmp     r0, #8
+    it      hi
+    movhi   r0, #8
+    bx      lr
+    .size mc_radio_dynamic_cr, . - mc_radio_dynamic_cr

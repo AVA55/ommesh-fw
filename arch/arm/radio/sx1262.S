@@ -42,7 +42,7 @@ _sx_wait_busy:
     movs    r0, #0
     pop     {r4, pc}
 
-/* void _sx_cmd(u8 op, const u8 *args, u32 n) */
+/* u32 _sx_cmd(u8 op, const u8 *args, u32 n) -> 0=ok, 2=busy timeout (#46/#53) */
     .type _sx_cmd, %function
     .thumb_func
 _sx_cmd:
@@ -53,6 +53,11 @@ _sx_cmd:
     mov     r6, r2                  /* n */
 
     bl      _sx_wait_busy
+    cbz     r0, .Lsxc_ready
+    movs    r0, #2
+    add     sp, sp, #4
+    pop     {r4-r7, pc}
+.Lsxc_ready:
     ldr     r7, =sx_tx_buf
     strb    r4, [r7, #0]
     movs    r0, #0
@@ -69,11 +74,13 @@ _sx_cmd:
     ldr     r1, =sx_rx_buf
     adds    r2, r6, #1
     bl      hal_spi_xfer
+    dsb
 
+    movs    r0, #0
     add     sp, sp, #4
     pop     {r4-r7, pc}
 
-/* void _sx_cmd_read(u8 op, const u8 *args, u32 n_args, u8 *out, u32 n_out)
+/* u32 _sx_cmd_read(u8 op, const u8 *args, u32 n_args, u8 *out, u32 n_out) -> 0=ok, 2=busy (#46/#53)
  * Args: r0=op, r1=args, r2=n_args, r3=out, [sp+0]=n_out
  */
     .type _sx_cmd_read, %function
@@ -87,6 +94,10 @@ _sx_cmd_read:
     ldr     r8, [sp, #32]           /* n_out */
 
     bl      _sx_wait_busy
+    cbz     r0, .Lsxcr_ready
+    movs    r0, #2
+    pop     {r4-r10, pc}
+.Lsxcr_ready:
     ldr     r9, =sx_tx_buf
     strb    r4, [r9, #0]
 
@@ -116,6 +127,7 @@ _sx_cmd_read:
     ldr     r1, =sx_rx_buf
     mov     r2, r10
     bl      hal_spi_xfer
+    dsb
 
     /* Copy rx_buf[2 + n_args .. + n_out] -> out */
     ldr     r1, =sx_rx_buf
@@ -130,9 +142,10 @@ _sx_cmd_read:
     adds    r0, r0, #1
     b       4b
 5:
+    movs    r0, #0
     pop     {r4-r10, pc}
 
-/* void _sx_write_reg(u16 addr, const u8 *data, u32 len) */
+/* u32 _sx_write_reg(u16 addr, const u8 *data, u32 len) -> 0=ok, 2=busy (#46/#53) */
     .type _sx_write_reg, %function
     .thumb_func
 _sx_write_reg:
@@ -143,6 +156,11 @@ _sx_write_reg:
     mov     r6, r2                  /* len */
 
     bl      _sx_wait_busy
+    cbz     r0, .Lsxwr_ready
+    movs    r0, #2
+    add     sp, sp, #4
+    pop     {r4-r7, pc}
+.Lsxwr_ready:
     ldr     r7, =sx_tx_buf
     movs    r0, #SX1262_CMD_WRITE_REGISTER
     strb    r0, [r7, #0]
@@ -164,7 +182,9 @@ _sx_write_reg:
     ldr     r1, =sx_rx_buf
     adds    r2, r6, #3
     bl      hal_spi_xfer
+    dsb
 
+    movs    r0, #0
     add     sp, sp, #4
     pop     {r4-r7, pc}
 
@@ -299,6 +319,8 @@ _sx_clear_irq:
 _sx_get_irq:
     push    {r4, lr}
     sub     sp, sp, #16
+    movs    r0, #0
+    strh    r0, [sp, #8]
     movs    r0, #2
     str     r0, [sp, #0]            /* n_out = 2 */
     movs    r0, #SX1262_CMD_GET_IRQ_STATUS
@@ -306,9 +328,15 @@ _sx_get_irq:
     movs    r2, #0
     add     r3, sp, #8
     bl      _sx_cmd_read
+    cmp     r0, #0
+    bne     1f
     ldrb    r0, [sp, #8]
     ldrb    r1, [sp, #9]
     orr     r0, r1, r0, lsl #8
+    b       2f
+1:
+    movs    r0, #0
+2:
     add     sp, sp, #16
     pop     {r4, pc}
 
@@ -376,6 +404,8 @@ sx1262_init:
     add     r1, sp, #8
     movs    r2, #1
     bl      _sx_cmd
+    cmp     r0, #0
+    bne     .Linit_err_busy
 
     /* Probe chip: READ_REGISTER(0x0740, 2) must be 0x1424 or 0x3444 */
     movw    r0, #SX1262_REG_SYNC_WORD
@@ -436,6 +466,8 @@ sx1262_init:
     movs    r2, #0
     add     r3, sp, #8
     bl      _sx_cmd_read
+    cmp     r0, #0
+    bne     .Linit_err_busy
     ldrb    r0, [sp, #8]
     ldrb    r1, [sp, #9]
     orr     r2, r1, r0, lsl #8
@@ -551,51 +583,18 @@ sx1262_init:
     movs    r2, #4
     bl      _sx_cmd
 
-    /* SET_MODULATION_PARAMS: [sf, bw_code, cr - 4, ldro] */
-    ldr     r7, [r5, #RCFG_OFF_BW_HZ]
-    movw    r0, #9100
-    cmp     r7, r0
-    bls     .Lbw_00
-    movw    r0, #13000
-    cmp     r7, r0
-    bls     .Lbw_08
-    movw    r0, #18200
-    cmp     r7, r0
-    bls     .Lbw_01
-    movw    r0, #26000
-    cmp     r7, r0
-    bls     .Lbw_09
-    movw    r0, #36400
-    cmp     r7, r0
-    bls     .Lbw_02
-    movw    r0, #52000
-    cmp     r7, r0
-    bls     .Lbw_0A
-    ldr     r0, =93750
-    cmp     r7, r0
-    bls     .Lbw_03
-    ldr     r0, =187500
-    cmp     r7, r0
-    bls     .Lbw_04
-    ldr     r0, =375000
-    cmp     r7, r0
-    bls     .Lbw_05
-    movs    r8, #0x06
-    b       .Lbw_done
-.Lbw_00: movs r8, #0x00; b .Lbw_done
-.Lbw_08: movs r8, #0x08; b .Lbw_done
-.Lbw_01: movs r8, #0x01; b .Lbw_done
-.Lbw_09: movs r8, #0x09; b .Lbw_done
-.Lbw_02: movs r8, #0x02; b .Lbw_done
-.Lbw_0A: movs r8, #0x0A; b .Lbw_done
-.Lbw_03: movs r8, #0x03; b .Lbw_done
-.Lbw_04: movs r8, #0x04; b .Lbw_done
-.Lbw_05: movs r8, #0x05
-.Lbw_done:
+    /* SET_MODULATION_PARAMS: [sf, bw_code, cr - 4, ldro]
+     * Phase 2 #27: map requested bw_hz to effective Semtech bandwidth (Hz) and store in sx1262_cfg
+     * so LDRO and CAD deadlines match actual hardware symbol duration! */
+    ldr     r0, [r5, #RCFG_OFF_BW_HZ]
+    bl      _sx_select_bw           /* r0 = eff_bw_hz, r1 = bw_code */
+    mov     r7, r0
+    mov     r8, r1
+    str     r7, [r5, #RCFG_OFF_BW_HZ]
     ldrb    r9, [r5, #RCFG_OFF_SF]
     ldrb    r10, [r5, #RCFG_OFF_CR]
     subs    r10, r10, #4            /* cr_code = cr - 4 */
-    /* ldro = ((1 << sf) * 1000 >= 16 * bw_hz) */
+    /* ldro = ((1 << sf) * 1000 >= 16 * eff_bw_hz) */
     movs    r0, #1
     lsl     r0, r0, r9
     movw    r1, #1000
@@ -791,6 +790,8 @@ sx1262_tx:
     mov     r1, sp
     movs    r2, #1
     bl      _sx_cmd
+    cmp     r0, #0
+    bne     .Ltx_timeout
 
     /* SET_PACKET_PARAMS(len) */
     mov     r0, r5
@@ -798,6 +799,8 @@ sx1262_tx:
 
     /* WRITE_BUFFER(0x0E, 0x00, buf[0..len-1]) */
     bl      _sx_wait_busy
+    cmp     r0, #0
+    bne     .Ltx_timeout
     ldr     r6, =sx_tx_buf
     movs    r0, #SX1262_CMD_WRITE_BUFFER
     strb    r0, [r6, #0]
@@ -836,6 +839,8 @@ sx1262_tx:
     mov     r1, sp
     movs    r2, #3
     bl      _sx_cmd
+    cmp     r0, #0
+    bne     .Ltx_timeout
 
     /* Poll GET_IRQ_STATUS until TX_DONE or TIMEOUT */
     movw    r7, #5000
@@ -921,6 +926,8 @@ sx1262_poll_rx:
     movs    r2, #0
     add     r3, sp, #8
     bl      _sx_cmd_read
+    cmp     r0, #0
+    bne     .Lrx_nothing
 
     ldrb    r9, [sp, #8]            /* r9 = rx len */
     ldrb    r10, [sp, #9]           /* r10 = rx start ptr */
@@ -938,6 +945,8 @@ sx1262_poll_rx:
     movs    r2, #1
     mov     r3, r4
     bl      _sx_cmd_read
+    cmp     r0, #0
+    bne     .Lrx_crc_err
 
 .Lrx_pkt_status:
     /* GET_PACKET_STATUS (0x14) -> [rssi_pkt, snr_pkt, signal_rssi] */
@@ -948,6 +957,8 @@ sx1262_poll_rx:
     movs    r2, #0
     add     r3, sp, #8
     bl      _sx_cmd_read
+    cmp     r0, #0
+    bne     .Lrx_crc_err
 
     /* rssi_abs = rssi_pkt / 2; snr = (i8)snr_pkt (already SNR * 4) */
     cbz     r7, 1f
@@ -984,6 +995,7 @@ sx1262_poll_rx:
 sx1262_cad:
     push    {r4-r6, lr}
     sub     sp, sp, #16
+    movs    r5, #0
 
     /* SET_STANDBY(0) */
     movs    r0, #0
@@ -992,6 +1004,8 @@ sx1262_cad:
     mov     r1, sp
     movs    r2, #1
     bl      _sx_cmd
+    cmp     r0, #0
+    bne     .Lcad_done
 
     /* SET_CAD_PARAMS: [0x01 (2 sym), sf + 13, 10, 0x00, 0, 0, 0] */
     ldr     r1, =sx1262_cfg
@@ -1024,10 +1038,14 @@ sx1262_cad:
     movs    r1, #0
     movs    r2, #0
     bl      _sx_cmd
+    cmp     r0, #0
+    bne     .Lcad_done
 
-    /* Poll for CAD_DONE */
-    movs    r4, #200
-    movs    r5, #0
+    /* Poll for CAD_DONE with effective-BW symbol-based timeout (#27):
+     * cad_timeout_ms = (3 * (1 << sf) * 1000) / eff_bw_hz + 20 */
+    ldr     r0, =sx1262_cfg
+    bl      sx1262_cad_timeout_ms
+    mov     r4, r0
 .Lcad_wait:
     bl      _sx_get_irq
     mov     r5, r0
@@ -1054,3 +1072,80 @@ sx1262_cad:
     add     sp, sp, #16
     pop     {r4-r6, pc}
     .size sx1262_cad, . - sx1262_cad
+
+
+/* ----------------------------------------------------------------------------
+ * Internal helper: (r0=eff_bw_hz, r1=bw_code) _sx_select_bw(u32 req_bw_hz)
+ * Selects nearest Semtech SX126x bandwidth mode and returns its exact Hz (#27).
+ * ---------------------------------------------------------------------------- */
+    .type _sx_select_bw, %function
+    .thumb_func
+_sx_select_bw:
+    movw    r2, #9100
+    cmp     r0, r2
+    bls     .Lsbw_00
+    movw    r2, #13000
+    cmp     r0, r2
+    bls     .Lsbw_08
+    movw    r2, #18200
+    cmp     r0, r2
+    bls     .Lsbw_01
+    movw    r2, #26000
+    cmp     r0, r2
+    bls     .Lsbw_09
+    movw    r2, #36400
+    cmp     r0, r2
+    bls     .Lsbw_02
+    movw    r2, #52000
+    cmp     r0, r2
+    bls     .Lsbw_0A
+    ldr     r2, =93750
+    cmp     r0, r2
+    bls     .Lsbw_03
+    ldr     r2, =187500
+    cmp     r0, r2
+    bls     .Lsbw_04
+    ldr     r2, =375000
+    cmp     r0, r2
+    bls     .Lsbw_05
+    ldr     r0, =500000; movs r1, #0x06; bx lr
+.Lsbw_00: movw r0, #7812;    movs r1, #0x00; bx lr
+.Lsbw_08: movw r0, #10417;   movs r1, #0x08; bx lr
+.Lsbw_01: movw r0, #15625;   movs r1, #0x01; bx lr
+.Lsbw_09: movw r0, #20833;   movs r1, #0x09; bx lr
+.Lsbw_02: movw r0, #31250;   movs r1, #0x02; bx lr
+.Lsbw_0A: movw r0, #41667;   movs r1, #0x0A; bx lr
+.Lsbw_03: ldr  r0, =62500;   movs r1, #0x03; bx lr
+.Lsbw_04: ldr  r0, =125000;  movs r1, #0x04; bx lr
+.Lsbw_05: ldr  r0, =250000;  movs r1, #0x05; bx lr
+    .size _sx_select_bw, . - _sx_select_bw
+
+
+/* ----------------------------------------------------------------------------
+ * u32 sx1262_cad_timeout_ms(const RadioParams *cfg)
+ * Phase 2 #27: effective-BW CAD deadline = (3 * (1 << sf) * 1000) / eff_bw_hz + 20.
+ * ---------------------------------------------------------------------------- */
+    .global sx1262_cad_timeout_ms
+    .type sx1262_cad_timeout_ms, %function
+    .thumb_func
+sx1262_cad_timeout_ms:
+    push    {r4, lr}
+    mov     r4, r0
+    ldr     r0, [r4, #RCFG_OFF_BW_HZ]
+    bl      _sx_select_bw           /* r0 = eff_bw_hz */
+    mov     r2, r0
+    ldrb    r3, [r4, #RCFG_OFF_SF]
+    cmp     r3, #5
+    it      lo
+    movlo   r3, #5
+    cmp     r3, #12
+    it      hi
+    movhi   r3, #12
+    movs    r0, #1
+    lsl     r0, r0, r3              /* 1 << sf (32..4096) */
+    movw    r1, #3000               /* 3 * 1000 */
+    mul     r0, r0, r1              /* max 4096 * 3000 = 12,288,000 (fits u32!) */
+    udiv    r0, r0, r2
+    adds    r0, r0, #20
+    pop     {r4, pc}
+    .size sx1262_cad_timeout_ms, . - sx1262_cad_timeout_ms

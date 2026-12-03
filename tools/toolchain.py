@@ -125,11 +125,13 @@ def size_elf(arch: str, elf: Path) -> str:
     return res.stdout.strip()
 
 
-def package_uf2(elf: Path, uf2_path: Path, bin_path: Path = None):
+def package_uf2(elf: Path, uf2_path: Path, bin_path: Path = None, zero_crc: bool = True):
     uf2_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, ROOT / "tools" / "elf2uf2.py", elf, uf2_path]
     if bin_path:
         cmd += ["--bin", bin_path]
+    if zero_crc:
+        cmd += ["--zero-crc"]
     run(cmd)
 
 
@@ -252,6 +254,9 @@ def main():
             for r in roles:
                 if r in BOARDS[b]["roles"]:
                     build_board(b, r)
+        if args.board == "all":
+            for inst_board in ("promicro", "t-echo"):
+                build_installer(inst_board)
     elif args.cmd == "qemu":
         out_dir = args.out.parent if args.out else (ROOT / "build" / f"test_{args.arch}_{os.getpid()}")
         out_dir.mkdir(parents=True, exist_ok=True)

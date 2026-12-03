@@ -173,13 +173,24 @@ mc_mesh_route_rx:
     lhu     t1, PKT_OFF_PAYLOAD_LEN(s1)
     li      t0, 9
     bltu    t1, t0, .Lrt_drop
+    /* FIX #50: TRACE path_len must not exceed RPTR_MAX_TRACE_HOPS (63)
+     * so 6-bit SNR count never overflows into bits 6..7. */
     lbu     t2, PKT_OFF_PATH_LEN(s1)    /* path_len = SNR count */
-    li      t0, MC_MAX_PATH_SIZE
-    bgeu    t2, t0, .Lrt_drop
+    li      t0, RPTR_MAX_TRACE_HOPS
+    bgtu    t2, t0, .Lrt_drop
 
     lbu     t3, (PKT_OFF_PAYLOAD + 8)(s1) /* flags */
     andi    t3, t3, 0x03                /* path_sz = 0..3 */
     addi    t4, t1, -9                  /* trace_len = payload_len - 9 */
+    /* FIX #50: valid_trace_path — trace_len aligned to hash_len and <= 63 hops */
+    li      t6, 1
+    sll     t6, t6, t3                  /* hash_len = 1 << path_sz */
+    addi    t0, t6, -1
+    and     t0, t4, t0
+    bnez    t0, .Lrt_drop               /* misaligned trace path */
+    srl     t0, t4, t3                  /* total_hops = trace_len / hash_len */
+    li      t5, RPTR_MAX_TRACE_HOPS
+    bgtu    t0, t5, .Lrt_drop           /* > 63 trace hops */
     sll     t5, t2, t3                  /* offset = path_len << path_sz */
 
     /* If offset >= trace_len: reached end of trace -> local delivery */
@@ -213,8 +224,8 @@ mc_mesh_route_rx:
     addi    a6, a6, 1
     bltu    a6, t6, .Lrt_trace_cmp
 
-    /* Matched! Check path_len < 63 and repeat_enabled */
-    li      t0, MC_PATH_HASH_COUNT_MASK
+    /* Matched! FIX #50: check path_len < RPTR_MAX_TRACE_HOPS (63) and repeat_enabled */
+    li      t0, RPTR_MAX_TRACE_HOPS
     bgeu    t2, t0, .Lrt_drop
     lhu     t0, NODE_OFF_FLAGS(s0)
     andi    t0, t0, 1
@@ -305,6 +316,17 @@ mc_mesh_route_rx:
 
     /* --- Dedup + ADVERT / Local / Flood Forwarding --- */
 .Lrt_flood_or_general:
+    /* FIX #58: reject ADVERT with payload_len outside [100, 132] BEFORE SeenTable
+     * insertion so unsigned tails > 32B cannot bypass dedup or pollute SeenTable. */
+    li      t0, MC_PT_ADVERT
+    bne     s3, t0, .Lrt_do_seen
+    lhu     t0, PKT_OFF_PAYLOAD_LEN(s1)
+    li      t1, 100
+    bltu    t0, t1, .Lrt_err_drop
+    li      t1, (100 + MC_MAX_ADVERT_DATA_SIZE)
+    bgtu    t0, t1, .Lrt_err_drop
+
+.Lrt_do_seen:
     addi    a0, s0, NODE_OFF_SEEN
     mv      a1, sp
     call    mc_seen_check_add
@@ -315,9 +337,6 @@ mc_mesh_route_rx:
     bne     s3, t0, .Lrt_after_advert
 
     /* Reject if our own pub_key echoed back */
-    lhu     t0, PKT_OFF_PAYLOAD_LEN(s1)
-    li      t1, 100
-    bltu    t0, t1, .Lrt_err_drop
     addi    t2, s1, PKT_OFF_PAYLOAD
     addi    t3, s0, NODE_OFF_PUB_KEY
     li      t4, 0
@@ -352,15 +371,18 @@ mc_mesh_route_rx:
     andi    t0, t0, 1
     beqz    t0, .Lrt_local
 
-    /* Check hop count < max_hops, < 63, and (cnt+1)*hs <= 64 */
+    /* FIX #32: reject invalid hash mode (hs==4), cap FLOOD forwarding at
+     * RPTR_MAX_FLOOD_HOPS (63), max_hops, and (cnt+1)*hs <= 64. */
     lbu     t2, PKT_OFF_PATH_LEN(s1)
     andi    t3, t2, MC_PATH_HASH_COUNT_MASK /* cnt */
     srli    t4, t2, 6
+    li      t0, 3
+    beq     t4, t0, .Lrt_local
     addi    t4, t4, 1                   /* hs (1..3) */
 
     lbu     t0, NODE_OFF_MAX_HOPS(s0)
     bgeu    t3, t0, .Lrt_local
-    li      t0, MC_PATH_HASH_COUNT_MASK
+    li      t0, RPTR_MAX_FLOOD_HOPS
     bgeu    t3, t0, .Lrt_local
     addi    t5, t3, 1
     mul     t6, t5, t4

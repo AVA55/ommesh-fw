@@ -316,7 +316,7 @@ mc_advert_verify_packet:
     cmp     r0, #MC_PT_ADVERT
     bne     .Lav_fail
 
-    /* Check 100 <= payload_len <= 132 */
+    /* Check 100 <= payload_len <= 132 (Phase 2 #58: reject unsigned tail > MC_MAX_ADVERT_DATA_SIZE) */
     ldrh    r5, [r4, #PKT_OFF_PAYLOAD_LEN]
     cmp     r5, #100
     blo     .Lav_fail

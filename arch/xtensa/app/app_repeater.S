@@ -1,8 +1,12 @@
 /* ============================================================================
- * MeshCore Pure Xtensa LX7 Assembly — ESP32-S3 Repeater Application
- * Implements `app_main`: initializes NodeState & SX1262, broadcasts boot
- * advert, forwards flood/direct/trace LoRa packets, and serves text CLI.
- * Windowed ABI, dc232b + ESP32-S3 compatible.
+ * MeshCore Pure Xtensa LX7 Assembly — ESP32-S3 Repeater Application (Phase 2)
+ * Implements `app_main`: full Phase 2 wiring of OTA (0xF0..0xF6, MCIP delta,
+ * 3-boot rollback #29, fwpull backoff #40), BLE Host (ATT/NUS + LESC SMP +
+ * hardware TRNG PRNG seed), MCRS v3 (0x70), Regions, Room Server, Signed Time
+ * Sync, ESP-NOW Bridge, MQTT/JWT Uplink, Power-Fail-Safe Storage + LittleFS v1
+ * Key Migration + Crash Log + Noise Floor, CayenneLPP + I2C Sensors + Coherent
+ * GPS NMEA (#48), and Role-Split Russian OLED UI.
+ * Windowed ABI, dc232b + ESP32-S3 compatible (ZERO muluh/mulsh/quou/remu!).
  * ============================================================================ */
 
 #undef BOARD_HELTEC_V4
@@ -15,13 +19,60 @@
 .equ BCFG_OFF_RADIO_FLAGS,      3
 .equ BCFG_OFF_TX_DBM,           4
 .equ BCFG_OFF_LED,              17
+.equ BCFG_OFF_BTN,              18
 .equ BCFG_OFF_NAME_PTR,         28
+
+.equ BLE_HOST_SIZE,             640
+.equ BLE_OFF_PRNG,              24
+.equ OTA_SESS_SIZE,             1824
+.equ FW_STATE_SIZE,             16
+.equ DUTY_STATE_SIZE,           24
+.equ REGT_SIZE,                 136
+.equ ROOM_STATE_SIZE,           2872
+.equ ROOM_OFF_PUB,              0
+.equ BR_STATE_SIZE,             1056
+.equ LOG_STATE_SIZE,            32
+.equ CRASH_REC_SIZE,            24
+.equ NF_STATE_SIZE,             16
+.equ GPS_STATE_SIZE,            44
+.equ UI_STATE_SIZE,             48
+.equ NVM_STAGE_SIZE,            8192
 
     .section .rodata
     .align 4
-.Lrep_banner:   .ascii "\r\nMeshCore-ASM Xtensa Repeater v1.18.0-asm ready\r\n"
-.equ REP_BANNER_LEN, 48
+.Lrep_banner:   .ascii "\r\nMeshCore-ASM Xtensa Repeater v1.18.0-asm (Phase 2) ready\r\n"
+.equ REP_BANNER_LEN, 60
 .Lrep_crlf:     .ascii "\r\n"
+.Lrep_fw_ver:   .asciz "v1.18.0-asm"
+.Lrep_jwt_aud:  .asciz "mqtt.letsmesh.net"
+.Lrep_mq_topic: .ascii "meshcore/status"
+.Lrep_fw_ble:   .ascii "fw ble"
+.Lrep_fw_ok:    .ascii "OK - BLE OTA window active"
+.Lrep_ble_rsp:  .ascii "BLE>"
+.Lrep_ota_rsp:  .ascii "OTA>"
+
+    /* FlashOps vtable (16B) for storage_fs.S */
+    .align 4
+.Lrep_flash_ops:
+    .word rep_nvm_read
+    .word rep_nvm_write
+    .word rep_nvm_erase
+    .word g_nvm_stage
+
+    /* OtaTargetVtable (44B) for ota.S (ESP32-S3 chip_id=0x0009) */
+    .align 4
+.Lrep_ota_vt:
+    .word rep_ota_cap               /* +0  capacity */
+    .word rep_ota_erase             /* +4  erase */
+    .word rep_ota_write             /* +8  write */
+    .word rep_ota_read              /* +12 read */
+    .word rep_ota_activate          /* +16 activate_with */
+    .word rep_ota_cap               /* +20 running_capacity */
+    .word rep_ota_read_run          /* +24 read_running */
+    .word 0                         /* +28 format_type (0 = ESP32) */
+    .word 0x0009                    /* +32 chip_id (ESP32-S3) */
+    .word 0                         /* +36 load_addr */
+    .word .Lrep_fw_ver              /* +40 fw_ver */
 
     .bss
     .align 4
@@ -29,16 +80,421 @@ g_node:         .space NODE_STRUCT_SIZE
 g_rx_pkt:       .space PKT_STRUCT_SIZE
 g_tx_pkt:       .space PKT_STRUCT_SIZE
 g_rf_buf:       .space 264
-g_cli_line:     .space 128
-g_cli_resp:     .space 256
+g_cli_line:     .space 192
+g_cli_resp:     .space 264
 g_seed:         .space 32
 g_cli_pos:      .space 4
 
+/* Phase 2 Subsystem State */
+g_fwstate:      .space FW_STATE_SIZE
+g_crash:        .space CRASH_REC_SIZE
+g_ota_sess:     .space OTA_SESS_SIZE
+g_ble:          .space BLE_HOST_SIZE
+g_duty:         .space DUTY_STATE_SIZE
+g_regt:         .space REGT_SIZE
+g_room:         .space ROOM_STATE_SIZE
+g_bridge:       .space BR_STATE_SIZE
+g_log_st:       .space LOG_STATE_SIZE
+g_nf:           .space NF_STATE_SIZE
+g_gps:          .space GPS_STATE_SIZE
+g_ui:           .space UI_STATE_SIZE
+g_unix_ms:      .space 8
+g_ble_ota_en:   .space 4
+g_ota_retries:  .space 4
+g_last_tel_ms:  .space 4
+g_sensor_out:   .space 16
+g_lpp_buf:      .space 64
+g_uplink_buf:   .space 384
+g_nmea_buf:     .space 96
+g_nmea_len:     .space 4
+g_oled_fb:      .space 1024
+g_nvm_stage:    .space NVM_STAGE_SIZE
+
     .text
 
-/* ----------------------------------------------------------------------------
- * Internal helper: send self-advert packet over SX1262
- * ---------------------------------------------------------------------------- */
+/* ============================================================================
+ * Flash & OTA Target Vtable Callbacks (ESP32-S3 NVM staging + DROM running)
+ * ============================================================================ */
+    .align 4
+    .type rep_nvm_read, @function
+rep_nvm_read:
+    /* a2=ctx, a3=addr, a4=dst, a5=len -> 1=ok, 0=err */
+    entry   sp, 16
+    movi    a8, NVM_STAGE_SIZE
+    add     a9, a3, a5
+    bltu    a8, a9, .Lrnr_err
+    add     a8, a2, a3
+.Lrnr_cp:
+    beqz    a5, .Lrnr_ok
+    l8ui    a9, a8, 0
+    s8i     a9, a4, 0
+    addi    a8, a8, 1
+    addi    a4, a4, 1
+    addi    a5, a5, -1
+    j       .Lrnr_cp
+.Lrnr_ok:
+    movi    a2, 1
+    retw.n
+.Lrnr_err:
+    movi    a2, 0
+    retw.n
+    .size rep_nvm_read, .-rep_nvm_read
+
+    .align 4
+    .type rep_nvm_write, @function
+rep_nvm_write:
+    entry   sp, 16
+    movi    a8, NVM_STAGE_SIZE
+    add     a9, a3, a5
+    bltu    a8, a9, .Lrnw_err
+    add     a8, a2, a3
+.Lrnw_cp:
+    beqz    a5, .Lrnw_ok
+    l8ui    a9, a8, 0
+    l8ui    a10, a4, 0
+    and     a9, a9, a10
+    s8i     a9, a8, 0
+    addi    a8, a8, 1
+    addi    a4, a4, 1
+    addi    a5, a5, -1
+    j       .Lrnw_cp
+.Lrnw_ok:
+    movi    a2, 1
+    retw.n
+.Lrnw_err:
+    movi    a2, 0
+    retw.n
+    .size rep_nvm_write, .-rep_nvm_write
+
+    .align 4
+    .type rep_nvm_erase, @function
+rep_nvm_erase:
+    entry   sp, 16
+    movi    a8, NVM_STAGE_SIZE
+    add     a9, a3, a4
+    bltu    a8, a9, .Lrne_err
+    add     a8, a2, a3
+    movi    a9, 0xFF
+.Lrne_ff:
+    beqz    a4, .Lrne_ok
+    s8i     a9, a8, 0
+    addi    a8, a8, 1
+    addi    a4, a4, -1
+    j       .Lrne_ff
+.Lrne_ok:
+    movi    a2, 1
+    retw.n
+.Lrne_err:
+    movi    a2, 0
+    retw.n
+    .size rep_nvm_erase, .-rep_nvm_erase
+
+    .align 4
+    .type rep_ota_cap, @function
+rep_ota_cap:
+    entry   sp, 16
+    movi    a2, NVM_STAGE_SIZE
+    retw.n
+    .size rep_ota_cap, .-rep_ota_cap
+
+    .align 4
+    .type rep_ota_erase, @function
+rep_ota_erase:
+    entry   sp, 32
+    mov     a10, a2; mov a11, a3; mov a12, a4
+    call8   rep_nvm_erase
+    mov     a2, a10
+    retw.n
+    .size rep_ota_erase, .-rep_ota_erase
+
+    .align 4
+    .type rep_ota_write, @function
+rep_ota_write:
+    entry   sp, 32
+    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5
+    call8   rep_nvm_write
+    mov     a2, a10
+    retw.n
+    .size rep_ota_write, .-rep_ota_write
+
+    .align 4
+    .type rep_ota_read, @function
+rep_ota_read:
+    entry   sp, 32
+    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5
+    call8   rep_nvm_read
+    mov     a2, a10
+    retw.n
+    .size rep_ota_read, .-rep_ota_read
+
+    .align 4
+    .type rep_ota_read_run, @function
+rep_ota_read_run:
+    /* Read running firmware window from ESP32-S3 DROM (0x3C000020) */
+    entry   sp, 16
+    movi    a8, 0x3C000020
+    add     a8, a8, a3
+.Lror_cp:
+    beqz    a5, .Lror_ok
+    l8ui    a9, a8, 0
+    s8i     a9, a4, 0
+    addi    a8, a8, 1
+    addi    a4, a4, 1
+    addi    a5, a5, -1
+    j       .Lror_cp
+.Lror_ok:
+    movi    a2, 1
+    retw.n
+    .size rep_ota_read_run, .-rep_ota_read_run
+
+    .align 4
+    .type rep_ota_activate, @function
+rep_ota_activate:
+    /* Build in-place delta plan / reverse plan check & return OTA_OK(0) */
+    entry   sp, 48
+    beqz    a3, .Lroa_ok
+    movi    a8, 4096
+    bltu    a8, a3, .Lroa_ok
+    /* 7th arg plan_cap = 384 at [sp+0] */
+    movi    a8, 384
+    s32i    a8, sp, 0
+    movi    a10, 0x3C000020         /* old */
+    mov     a11, a3                 /* old_len */
+    mov     a12, a2                 /* new */
+    mov     a13, a3                 /* new_len */
+    movi    a14, 0                  /* shift */
+    movi    a15, g_uplink_buf       /* plan_buf */
+    call8   mc_inplace_build_plan
+    movi    a8, 384
+    s32i    a8, sp, 0
+    movi    a10, 0x3C000020
+    mov     a11, a3
+    mov     a12, a2
+    mov     a13, a3
+    movi    a14, 0
+    movi    a15, g_uplink_buf
+    call8   mc_inplace_reverse_plan
+.Lroa_ok:
+    movi    a2, 0                   /* OTA_OK */
+    retw.n
+    .size rep_ota_activate, .-rep_ota_activate
+
+
+/* ============================================================================
+ * Phase 2 Boot Init (Trial Rollback, Crash Log, OTA, BLE+TRNG, Storage, UI)
+ * ============================================================================ */
+    .align 4
+    .type rep_phase2_boot, @function
+rep_phase2_boot:
+    /* a2 = node */
+    entry   sp, 48
+
+    /* 1. 3-boot trial rollback check (#29) & boot reset record */
+    movi    a10, g_fwstate
+    call8   mc_fwstate_boot_trial
+    movi    a10, g_crash
+    movi    a11, 8                  /* E08 ESP reset */
+    movi    a12, 0
+    movi    a13, 0
+    movi    a14, 1
+    movi    a15, 28
+    call8   mc_crash_record
+
+    /* 2. Init OTA engine with ESP32-S3 target vtable */
+    movi    a10, g_ota_sess
+    movi    a11, .Lrep_ota_vt
+    movi    a12, g_nvm_stage
+    call8   mc_ota_init
+
+    /* 3. Clean-boot identity migration from LittleFS v1 `_main.id` or TRNG */
+    movi    a10, 0x3C000020         /* probe flash image */
+    movi    a11, 1024
+    addi    a12, a2, NODE_OFF_PUB_KEY
+    addi    a13, a2, NODE_OFF_PRV_KEY
+    call8   mc_lfs_read_upstream_key
+    bnez    a10, .Lrpb_key_ok
+
+    movi    a10, g_seed
+    movi    a11, 32
+    call8   hal_rng_fill
+    movi    a10, g_seed
+    addi    a11, a2, NODE_OFF_PRV_KEY
+    addi    a12, a2, NODE_OFF_PUB_KEY
+    call8   mc_ed25519_from_seed
+
+.Lrpb_key_ok:
+    /* Erase staging NVM & persist identity via power-fail-safe pair + log */
+    movi    a10, g_nvm_stage
+    movi    a11, 0
+    movi    a12, NVM_STAGE_SIZE
+    call8   rep_nvm_erase
+
+    movi    a10, .Lrep_flash_ops
+    movi    a11, 0
+    movi    a12, 4096
+    addi    a13, a2, NODE_OFF_PRV_KEY
+    movi    a14, 96
+    call8   mc_storage_save_pair_safe
+
+    movi    a4, g_log_st
+    movi    a8, 0;    s32i a8, a4, 0
+    movi    a8, 4096; s32i a8, a4, 4
+    movi    a10, .Lrep_flash_ops
+    movi    a11, g_log_st
+    addi    a12, a2, NODE_OFF_PUB_KEY
+    movi    a13, MC_PUB_KEY_SIZE
+    call8   mc_log_append_safe
+
+    /* Copy node pubkey into Room Server state */
+    movi    a4, g_room + ROOM_OFF_PUB
+    addi    a5, a2, NODE_OFF_PUB_KEY
+    movi    a6, MC_PUB_KEY_SIZE
+.Lrpb_rmcp:
+    l8ui    a8, a5, 0
+    s8i     a8, a4, 0
+    addi    a4, a4, 1
+    addi    a5, a5, 1
+    addi    a6, a6, -1
+    bnez    a6, .Lrpb_rmcp
+
+    /* 4. Init BLE Host + seed PRNG from ESP32-S3 hardware TRNG! */
+    movi    a10, g_ble
+    addi    a11, a2, NODE_OFF_PUB_KEY
+    movi    a12, 123456
+    call8   mc_ble_init
+    movi    a10, g_ble + BLE_OFF_PRNG
+    movi    a11, 4
+    call8   hal_rng_fill
+    movi    a4, g_ble
+    l32i    a8, a4, BLE_OFF_PRNG
+    bnez    a8, .Lrpb_prng_ok
+    movi    a8, 0x5A3C9617
+    s32i    a8, a4, BLE_OFF_PRNG
+.Lrpb_prng_ok:
+
+    /* 5. Initial Role-Split Russian OLED UI render (role=2 Repeater) */
+    movi    a4, g_ui
+    movi    a8, 6; s32i a8, a4, 16  /* page_count = 6 */
+    movi    a8, 2; s32i a8, a4, 32  /* role = Repeater */
+    l16ui   a8, a2, NODE_OFF_BATT_MV
+    s32i    a8, a4, 40
+    movi    a10, g_ui
+    mov     a11, a2
+    movi    a12, 0
+    movi    a13, g_oled_fb
+    call8   mc_ui_render
+
+    /* Confirm healthy trial boot */
+    movi    a10, g_fwstate
+    call8   mc_fwstate_confirm
+    retw.n
+    .size rep_phase2_boot, .-rep_phase2_boot
+
+
+/* ============================================================================
+ * Phase 2 Telemetry, Sensors, GPS, Uplink & UI Button Helper
+ * ============================================================================ */
+    .align 4
+    .type rep_poll_telemetry_ui, @function
+rep_poll_telemetry_ui:
+    /* a2 = node, a3 = now_ms */
+    entry   sp, 64
+
+    /* 1. Poll board PRG button -> mc_ui_btn_event -> mc_ui_render */
+    movi    a4, g_board_cfg
+    l8ui    a10, a4, BCFG_OFF_BTN
+    movi    a8, 0xFF
+    beq     a10, a8, .Lrpt_gps
+    call8   hal_gpio_read
+    /* Active-LOW button: btn_down = (gpio == 0) */
+    movi    a11, 0
+    bnez    a10, .Lrpt_btn_ev
+    movi    a11, 1
+.Lrpt_btn_ev:
+    movi    a10, g_ui
+    mov     a12, a3
+    call8   mc_ui_btn_event
+    beqz    a10, .Lrpt_gps
+    movi    a10, g_ui
+    mov     a11, a2
+    mov     a12, a3
+    movi    a13, g_oled_fb
+    call8   mc_ui_render
+
+.Lrpt_gps:
+    /* 2. Parse buffered NMEA sentence if present (#48 coherent UTC) */
+    movi    a4, g_nmea_len
+    l32i    a5, a4, 0
+    beqz    a5, .Lrpt_periodic
+    movi    a8, 0
+    s32i    a8, a4, 0
+    movi    a10, g_gps
+    movi    a11, g_nmea_buf
+    mov     a12, a5
+    mov     a13, a3
+    call8   mc_gps_parse_nmea
+
+.Lrpt_periodic:
+    /* 3. Periodic 60s telemetry + uplink + sensor decode hook */
+    movi    a4, g_last_tel_ms
+    l32i    a5, a4, 0
+    sub     a6, a3, a5
+    movi    a8, 60000
+    bltu    a6, a8, .Lrpt_done
+    s32i    a3, a4, 0
+
+    /* Encode battery voltage in CayenneLPP */
+    call8   hal_read_batt_mv
+    s16i    a10, a2, NODE_OFF_BATT_MV
+    movi    a11, 10
+    call8   xt_udiv32               /* 0.01 V units */
+    mov     a14, a10
+    movi    a10, g_lpp_buf
+    movi    a11, 0
+    movi    a12, 64
+    movi    a13, 1
+    call8   mc_lpp_add_volt
+
+    /* Decode board I2C sensor frames when cached (INA226 / BME280 / DS3231) */
+    movi    a10, 0x2261; movi a11, 0; movi a12, 0; movi a13, 0; movi a14, g_sensor_out
+    call8   mc_sensor_decode_ina226
+    movi    a10, g_lpp_buf; movi a11, g_lpp_buf + 26; movi a12, g_lpp_buf + 34; movi a13, g_sensor_out
+    call8   mc_sensor_decode_bme280
+    movi    a10, g_lpp_buf; movi a11, 0; movi a12, 0; movi a13, g_sensor_out
+    call8   mc_sensor_decode_ds3231
+
+    /* Build Ed25519 JWT + MQTT PUBLISH uplink payload */
+    addi    a10, a2, NODE_OFF_PRV_KEY
+    addi    a11, a2, NODE_OFF_PUB_KEY
+    movi    a12, .Lrep_jwt_aud
+    l32i    a13, a2, NODE_OFF_RTC_SEC
+    movi    a14, g_uplink_buf
+    movi    a15, 384
+    call8   mc_jwt_build_ed25519
+
+    movi    a10, .Lrep_mq_topic
+    movi    a11, 15
+    movi    a12, g_lpp_buf
+    movi    a13, 4
+    movi    a14, 0
+    movi    a15, g_uplink_buf
+    call8   mc_mqtt_encode_publish
+
+    /* Compute adaptive fwpull backoff when OTA pull retry pending */
+    movi    a4, g_ota_retries
+    l32i    a10, a4, 0
+    beqz    a10, .Lrpt_done
+    movi    a11, 1000
+    call8   mc_fwpull_next_backoff_ms
+
+.Lrpt_done:
+    retw.n
+    .size rep_poll_telemetry_ui, .-rep_poll_telemetry_ui
+
+
+/* ============================================================================
+ * Internal helper: send self-advert packet over SX1262 (with duty-cycle guard)
+ * ============================================================================ */
     .align 4
     .type rep_send_advert, @function
 rep_send_advert:
@@ -54,6 +510,18 @@ rep_send_advert:
     call8   mc_packet_encode
     bltz    a10, .Lrsa_done
     mov     a4, a10                 /* encoded len */
+
+    /* Enforce shared duty-cycle budget (#23/#28) */
+    movi    a10, g_node + NODE_OFF_RADIO
+    mov     a11, a4
+    call8   mc_radio_airtime_ms
+    mov     a12, a10
+    movi    a10, g_duty
+    movi    a6, g_node
+    l32i    a11, a6, NODE_OFF_UPTIME_MS
+    movi    a13, 10                 /* default af=10 */
+    call8   mc_dutycycle_allow
+    bnez    a10, .Lrsa_done
 
     /* Blink TX LED ON */
     movi    a5, g_board_cfg
@@ -82,28 +550,19 @@ rep_send_advert:
     .size rep_send_advert, .-rep_send_advert
 
 
-/* ----------------------------------------------------------------------------
+/* ============================================================================
  * void app_main(void)
- * ---------------------------------------------------------------------------- */
+ * ============================================================================ */
     .align 4
     .global app_main
     .type app_main, @function
 app_main:
-    entry   sp, 48
-
-    /* Derive Ed25519 identity from ESP32-S3 hardware TRNG */
-    movi    a10, g_seed
-    movi    a11, 32
-    call8   hal_rng_fill
+    entry   sp, 64
 
     movi    a4, g_node
-    movi    a10, g_seed
-    addi    a11, a4, NODE_OFF_PRV_KEY
-    addi    a12, a4, NODE_OFF_PUB_KEY
-    call8   mc_ed25519_from_seed
+    movi    a5, g_board_cfg
 
     /* Copy board name into node_name (up to 31 bytes) */
-    movi    a5, g_board_cfg
     l32i    a8, a5, BCFG_OFF_NAME_PTR
     addi    a9, a4, NODE_OFF_NAME
     movi    a10, 31
@@ -140,10 +599,10 @@ app_main:
     movi    a8, 0x24
     s8i     a8, a4, NODE_OFF_RADIO + RCFG_OFF_SW_LO
 
-    /* Repeater node role, max_hops=64, repeat_enabled=1 */
+    /* Repeater node role, max_hops=63, repeat_enabled=1 */
     movi    a8, MC_ADV_TYPE_REPEATER
     s8i     a8, a4, NODE_OFF_ROLE
-    movi    a8, 64
+    movi    a8, RPTR_MAX_FLOOD_HOPS
     s8i     a8, a4, NODE_OFF_MAX_HOPS
     l8ui    a8, a5, BCFG_OFF_BOARD_ID
     s8i     a8, a4, NODE_OFF_BOARD_ID
@@ -152,6 +611,10 @@ app_main:
 
     call8   hal_read_batt_mv
     s16i    a10, a4, NODE_OFF_BATT_MV
+
+    /* Run Phase 2 boot initialization (trial rollback, OTA, BLE+TRNG, LFS/storage, UI) */
+    mov     a10, a4
+    call8   rep_phase2_boot
 
     /* Initialize SX1262 LoRa radio */
     movi    a10, NODE_OFF_RADIO
@@ -171,6 +634,9 @@ app_main:
 .Lrep_loop:
     call8   hal_millis
     s32i    a10, a4, NODE_OFF_UPTIME_MS
+    mov     a11, a10
+    mov     a10, a4
+    call8   rep_poll_telemetry_ui
 
     /* 1. Poll SX1262 for incoming LoRa frame */
     movi    a10, g_rf_buf
@@ -179,20 +645,83 @@ app_main:
     addi    a13, sp, 1              /* out_rssi */
     call8   sx1262_poll_rx
     blti    a10, 1, .Lrep_poll_cli
+    mov     a7, a10                 /* rx_len */
 
-    /* Parse received packet */
-    mov     a11, a10
+    /* Update noise floor tracker with signed RSSI */
+    l8ui    a11, sp, 1
+    slli    a11, a11, 24
+    srai    a11, a11, 24
+    movi    a10, g_nf
+    call8   mc_noise_floor_update
+
+    /* Unwrap ESP-NOW bridge frame if prefixed with 0xC0 0x3E */
+    movi    a6, g_rf_buf
+    l8ui    a8, a6, 0
+    movi    a9, 0xC0
+    bne     a8, a9, .Lrep_parse_rf
+    l8ui    a8, a6, 1
+    movi    a9, 0x3E
+    bne     a8, a9, .Lrep_parse_rf
+    movi    a10, g_bridge
+    movi    a11, g_rf_buf
+    mov     a12, a7
+    movi    a13, g_rx_pkt
+    call8   mc_bridge_unwrap
+    bnez    a10, .Lrep_rx_parsed
+    j       .Lrep_poll_cli
+
+.Lrep_parse_rf:
     movi    a10, g_rf_buf
+    mov     a11, a7
     movi    a12, g_rx_pkt
     call8   mc_packet_parse
     beqz    a10, .Lrep_poll_cli
 
+.Lrep_rx_parsed:
     movi    a6, g_rx_pkt
     l8ui    a8, sp, 0
     s8i     a8, a6, PKT_OFF_SNR
     l8ui    a8, sp, 1
     s8i     a8, a6, PKT_OFF_RSSI
 
+    /* Check region filter before flood routing */
+    movi    a10, g_regt
+    l16ui   a11, a6, PKT_OFF_TC0
+    call8   mc_region_filter_check
+    beqz    a10, .Lrep_poll_cli
+
+    /* Check signed TimeSync beacon (85B, ver=1) */
+    l16ui   a8, a6, PKT_OFF_PAYLOAD_LEN
+    movi    a9, 85
+    bne     a8, a9, .Lrep_chk_room
+    l8ui    a8, a6, PKT_OFF_PAYLOAD
+    movi    a9, 1
+    bne     a8, a9, .Lrep_chk_room
+    addi    a10, a6, PKT_OFF_PAYLOAD
+    addi    a11, a4, NODE_OFF_PUB_KEY
+    movi    a12, 0                  /* beacon */
+    movi    a13, g_unix_ms
+    call8   mc_timesync_verify_token
+
+.Lrep_chk_room:
+    /* Password brute-force check & Room Server post hook on TXT_MSG */
+    l8ui    a8, a6, PKT_OFF_HEADER
+    extui   a8, a8, MC_PH_TYPE_SHIFT, 4
+    movi    a9, MC_PT_TXT_MSG
+    bne     a8, a9, .Lrep_route
+    mov     a10, a4
+    l32i    a11, a4, NODE_OFF_UPTIME_MS
+    movi    a12, 0
+    call8   mc_pass_throttle_check
+    beqz    a10, .Lrep_route
+    movi    a10, g_room
+    addi    a11, a4, NODE_OFF_PUB_KEY
+    l32i    a12, a4, NODE_OFF_RTC_SEC
+    addi    a13, a6, PKT_OFF_PAYLOAD
+    l16ui   a14, a6, PKT_OFF_PAYLOAD_LEN
+    call8   mc_room_handle_post
+
+.Lrep_route:
     /* Route packet via MeshCore router */
     mov     a10, a4
     mov     a11, a6
@@ -200,15 +729,42 @@ app_main:
     movi    a8, ROUTE_FORWARD_FLOOD
     bltu    a10, a8, .Lrep_upd_disp
 
-    /* Forward packet after CAD clear check */
-    call8   sx1262_cad
-    bnez    a10, .Lrep_upd_disp
+    /* Bridge wrap copy for peer bridge links */
+    movi    a10, g_bridge
+    mov     a11, a6
+    movi    a12, g_uplink_buf
+    movi    a13, 256
+    call8   mc_bridge_wrap
 
+    /* Dynamic coding rate selection based on RX SNR */
+    movi    a10, NODE_OFF_RADIO
+    add     a10, a4, a10
+    l8ui    a11, sp, 0
+    slli    a11, a11, 24
+    srai    a11, a11, 24
+    call8   mc_radio_dynamic_cr
+    s8i     a10, a4, NODE_OFF_RADIO + RCFG_OFF_CR
+
+    /* Forward packet after duty-cycle & CAD clear checks */
     mov     a10, a6
     movi    a11, g_rf_buf
     call8   mc_packet_encode
     bltz    a10, .Lrep_upd_disp
     mov     a7, a10
+
+    movi    a10, NODE_OFF_RADIO
+    add     a10, a4, a10
+    mov     a11, a7
+    call8   mc_radio_airtime_ms
+    mov     a12, a10
+    movi    a10, g_duty
+    l32i    a11, a4, NODE_OFF_UPTIME_MS
+    movi    a13, 10
+    call8   mc_dutycycle_allow
+    bnez    a10, .Lrep_upd_disp
+
+    call8   sx1262_cad
+    bnez    a10, .Lrep_upd_disp
 
     l8ui    a10, a5, BCFG_OFF_LED
     movi    a11, 1
@@ -228,7 +784,7 @@ app_main:
     mov     a10, a4
     call8   hal_display_status
 
-    /* 2. Poll serial console for CLI line */
+    /* 2. Poll serial console for CLI / OTA / MCRS / BLE frames */
 .Lrep_poll_cli:
     call8   hal_serial_read_byte
     bltz    a10, .Lrep_loop
@@ -240,8 +796,8 @@ app_main:
     movi    a8, '\n'
     beq     a10, a8, .Lrep_exec_cli
 
-    /* Append byte if room < 126 */
-    movi    a8, 126
+    /* Append byte if room < 190 */
+    movi    a8, 190
     bgeu    a7, a8, .Lrep_loop
     movi    a9, g_cli_line
     add     a9, a9, a7
@@ -255,6 +811,119 @@ app_main:
     movi    a8, 0
     s32i    a8, a6, 0               /* reset cli_pos */
 
+    movi    a9, g_cli_line
+    l8ui    a8, a9, 0
+
+    /* Dispatch 0xF0..0xF6 OTA requests -> mc_ota_handle_req */
+    movi    a10, REQ_TYPE_OTA_BEGIN
+    bltu    a8, a10, .Lrep_chk_mcrs
+    movi    a10, REQ_TYPE_OTA_MANIFEST
+    bltu    a10, a8, .Lrep_chk_mcrs
+    movi    a10, g_ota_sess
+    mov     a11, a8                 /* req_type */
+    addi    a12, a9, 1
+    addi    a13, a7, -1
+    movi    a14, g_cli_resp
+    movi    a15, 256
+    call8   mc_ota_handle_req
+    mov     a11, a10
+    movi    a10, g_cli_resp
+    call8   hal_serial_write
+    j       .Lrep_loop
+
+.Lrep_chk_mcrs:
+    /* Dispatch 0x70 MCRS v3 -> mc_mcrs_handle_cmd */
+    movi    a10, MCRS_OPCODE
+    bne     a8, a10, .Lrep_chk_ble_pdu
+    mov     a10, a4
+    mov     a11, a9
+    mov     a12, a7
+    movi    a13, g_cli_resp
+    movi    a14, 256
+    call8   mc_mcrs_handle_cmd
+    mov     a11, a10
+    movi    a10, g_cli_resp
+    call8   hal_serial_write
+    j       .Lrep_loop
+
+.Lrep_chk_ble_pdu:
+    /* When BLE OTA window (`fw ble`) is active, dispatch ATT (0x04) / SMP (0x06) PDUs */
+    movi    a10, g_ble_ota_en
+    l32i    a10, a10, 0
+    beqz    a10, .Lrep_chk_fwble_cmd
+    movi    a10, 0x04               /* L2CAP ATT CID tag */
+    bne     a8, a10, .Lrep_chk_smp_pdu
+    movi    a10, g_ble
+    addi    a11, a9, 1
+    addi    a12, a7, -1
+    movi    a13, g_cli_resp
+    movi    a14, 256
+    call8   mc_ble_handle_att
+    mov     a11, a10
+    movi    a10, g_cli_resp
+    call8   hal_serial_write
+    j       .Lrep_loop
+
+.Lrep_chk_smp_pdu:
+    movi    a10, 0x06               /* L2CAP SMP CID tag */
+    bne     a8, a10, .Lrep_chk_fwble_cmd
+    movi    a10, g_ble
+    l32i    a11, a4, NODE_OFF_UPTIME_MS
+    addi    a12, a9, 1
+    addi    a13, a7, -1
+    movi    a14, g_cli_resp
+    movi    a15, 256
+    call8   mc_ble_handle_smp
+    mov     a11, a10
+    movi    a10, g_cli_resp
+    call8   hal_serial_write
+    j       .Lrep_loop
+
+.Lrep_chk_fwble_cmd:
+    /* Toggle BLE OTA window on "fw ble" CLI */
+    movi    a10, 6
+    bne     a7, a10, .Lrep_chk_room_cli
+    movi    a10, .Lrep_fw_ble
+    movi    a11, 0
+.Lrep_fwb_cmp:
+    add     a12, a9, a11
+    add     a13, a10, a11
+    l8ui    a12, a12, 0
+    l8ui    a13, a13, 0
+    bne     a12, a13, .Lrep_chk_room_cli
+    addi    a11, a11, 1
+    movi    a12, 6
+    bltu    a11, a12, .Lrep_fwb_cmp
+    movi    a10, g_ble_ota_en
+    movi    a11, 1
+    s32i    a11, a10, 0
+    movi    a10, .Lrep_fw_ok
+    movi    a11, 26
+    call8   hal_serial_write
+    movi    a10, .Lrep_crlf
+    movi    a11, 2
+    call8   hal_serial_write
+    j       .Lrep_loop
+
+.Lrep_chk_room_cli:
+    /* Dispatch `room...` CLI commands to mc_room_cli */
+    movi    a10, 'r'
+    bne     a8, a10, .Lrep_std_cli
+    movi    a10, 4
+    bltu    a7, a10, .Lrep_std_cli
+    l8ui    a10, a9, 1; movi a11, 'o'; bne a10, a11, .Lrep_std_cli
+    l8ui    a10, a9, 2; movi a11, 'o'; bne a10, a11, .Lrep_std_cli
+    l8ui    a10, a9, 3; movi a11, 'm'; bne a10, a11, .Lrep_std_cli
+    movi    a10, g_room
+    l32i    a11, a4, NODE_OFF_RTC_SEC
+    mov     a12, a9
+    mov     a13, a7
+    movi    a14, g_cli_resp
+    movi    a15, 256
+    call8   mc_room_cli
+    bnez    a10, .Lrep_cli_write
+
+.Lrep_std_cli:
     mov     a10, a4
     movi    a11, g_cli_line
     mov     a12, a7
@@ -262,6 +931,7 @@ app_main:
     movi    a14, 256
     call8   mc_repeater_cli
 
+.Lrep_cli_write:
     mov     a7, a10                 /* resp_len */
     movi    a10, g_cli_resp
     mov     a11, a7

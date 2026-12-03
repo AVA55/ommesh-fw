@@ -215,3 +215,68 @@ mc_radio_airtime_ms:
     movi    a2, 0
     retw.n
     .size mc_radio_airtime_ms, .-mc_radio_airtime_ms
+
+
+/* ----------------------------------------------------------------------------
+ * u8 mc_radio_dynamic_cr(const RadioParams *cfg, i8 snr_x4)
+ *   a2 = cfg, a3 = snr_x4 (SNR * 4, signed 8-bit)
+ *   Link margins above SF demodulation floor (meshcore::radio::dynamic_cr):
+ *     SF 5..12 floor*4 = -10 * (clamp(sf, 5, 12) - 4)  [-10 .. -80]
+ *     margin_x4 = snr_x4 - floor_x4
+ *     margin_x4 >= 60 (+15.0 dB) -> CR 5 (4/5)
+ *     margin_x4 <  28 (+7.0 dB)  -> CR 8 (4/8)
+ *     otherwise                  -> cfg->cr (clamped 5..8)
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global mc_radio_dynamic_cr
+    .type mc_radio_dynamic_cr, @function
+mc_radio_dynamic_cr:
+    entry   sp, 16
+
+    /* Clamp sf to 5..12 */
+    l8ui    a4, a2, RCFG_OFF_SF
+    movi    a8, 5
+    bgeu    a4, a8, .Ldcr_sf_lo
+    mov     a4, a8
+.Ldcr_sf_lo:
+    movi    a8, 12
+    bgeu    a8, a4, .Ldcr_sf_ok
+    mov     a4, a8
+.Ldcr_sf_ok:
+
+    /* Clamp default cr to 5..8 */
+    l8ui    a5, a2, RCFG_OFF_CR
+    movi    a8, 5
+    bgeu    a5, a8, .Ldcr_cr_lo
+    mov     a5, a8
+.Ldcr_cr_lo:
+    movi    a8, 8
+    bgeu    a8, a5, .Ldcr_cr_ok
+    mov     a5, a8
+.Ldcr_cr_ok:
+
+    /* Sign-extend snr_x4 (i8) */
+    slli    a3, a3, 24
+    srai    a3, a3, 24
+
+    /* floor_x4 = -10 * (sf - 4) -> margin_x4 = snr_x4 + 10 * (sf - 4) */
+    addi    a8, a4, -4
+    movi    a9, 10
+    mull    a8, a8, a9              /* +10 * (sf - 4) = -floor_x4 */
+    add     a6, a3, a8              /* a6 = margin_x4 */
+
+    movi    a8, 60                  /* DYN_CR_STRONG_MARGIN_DB * 4 = 15 * 4 */
+    blt     a6, a8, .Ldcr_chk_weak
+    movi    a2, 5
+    retw.n
+
+.Ldcr_chk_weak:
+    movi    a8, 28                  /* DYN_CR_WEAK_MARGIN_DB * 4 = 7 * 4 */
+    bge     a6, a8, .Ldcr_keep
+    movi    a2, 8
+    retw.n
+
+.Ldcr_keep:
+    mov     a2, a5
+    retw.n
+    .size mc_radio_dynamic_cr, .-mc_radio_dynamic_cr

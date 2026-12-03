@@ -36,6 +36,8 @@ SECTIONS
         *(.rodata .rodata.*)
         *(.srodata .srodata.*)
         . = ALIGN(4);
+        KEEP(*(.mcrs .mcrs.*))
+        . = ALIGN(4);
         _rodata_end = .;
     } > IROM
 
