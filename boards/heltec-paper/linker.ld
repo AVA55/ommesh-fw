@@ -1,0 +1,86 @@
+/* ============================================================================
+ * ESP32-S3 Linker Script — Heltec Wireless Paper (8 MB Flash)
+ * Maps IRAM (0x40378000), DRAM (0x3FC88000), DROM (0x3C000020), IROM (0x42000020).
+ * Always places *(.literal*) BEFORE *(.text*) so Xtensa l32r offsets are valid.
+ * ============================================================================ */
+
+ENTRY(_start)
+
+MEMORY
+{
+    iram_seg (RX) : ORIGIN = 0x40378000, LENGTH = 0x40000
+    dram_seg (RW) : ORIGIN = 0x3FC88000, LENGTH = 0x58000
+    drom_seg (R)  : ORIGIN = 0x3C000020, LENGTH = 8M - 0x20
+    irom_seg (RX) : ORIGIN = 0x42000020, LENGTH = 8M - 0x20
+}
+
+_stack_top = 0x3FCE0000;
+
+SECTIONS
+{
+    .iram0.text :
+    {
+        _iram_start = .;
+        *(.iram0.literal .iram0.literal.*)
+        KEEP(*(.iram0.text .iram0.text.*))
+        . = ALIGN(16);
+        _iram_end = .;
+    } > iram_seg
+
+    .dram0.dummy (NOLOAD) :
+    {
+        . = . + SIZEOF(.iram0.text);
+        . = ALIGN(16);
+    } > dram_seg
+
+    .dram0.data :
+    {
+        _data_start = .;
+        *(.data .data.*)
+        . = ALIGN(4);
+        _data_end = .;
+    } > dram_seg
+
+    .dram0.bss (NOLOAD) :
+    {
+        . = ALIGN(4);
+        _bss_start = .;
+        *(.bss .bss.*)
+        *(COMMON)
+        . = ALIGN(4);
+        _bss_end = .;
+    } > dram_seg
+
+    .flash.rodata :
+    {
+        _rodata_start = .;
+        *(.rodata .rodata.*)
+        . = ALIGN(16);
+        _rodata_end = .;
+    } > drom_seg
+
+    .flash.irom_dummy (NOLOAD) :
+    {
+        . = . + SIZEOF(.flash.rodata);
+        . = ALIGN(0x10000) + 0x20;
+    } > irom_seg
+
+    .flash.text :
+    {
+        _text_start = .;
+        *(.literal .literal.*)
+        *(.text .text.*)
+        . = ALIGN(16);
+        _text_end = .;
+    } > irom_seg
+
+    /DISCARD/ :
+    {
+        *(.comment)
+        *(.note*)
+        *(.eh_frame*)
+        *(.xtensa.info)
+        *(.xt.prop*)
+        *(.xt.lit*)
+    }
+}

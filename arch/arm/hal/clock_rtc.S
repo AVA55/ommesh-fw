@@ -1,0 +1,193 @@
+/* ============================================================================
+ * MeshCore Pure ARM Thumb-2 — nRF52840 CLOCK, RTC1 Millisecond Timer & WDT
+ * ============================================================================ */
+    .syntax unified
+    .thumb
+    .include "meshcore_consts.inc"
+
+    .equ NRF_CLOCK_BASE,        0x40000000
+    .equ CLK_TASKS_HFCLKSTART,  0x000
+    .equ CLK_TASKS_LFCLKSTART,  0x008
+    .equ CLK_EVENTS_HFSTARTED,  0x100
+    .equ CLK_EVENTS_LFSTARTED,  0x104
+    .equ CLK_LFCLKSRC,          0x518
+    .equ PWR_DCDCEN,            0x578
+
+    .equ NRF_RTC1_BASE,         0x40011000
+    .equ RTC_TASKS_START,       0x000
+    .equ RTC_TASKS_STOP,        0x004
+    .equ RTC_TASKS_CLEAR,       0x008
+    .equ RTC_EVENTS_OVRFLW,     0x104
+    .equ RTC_INTENSET,          0x304
+    .equ RTC_COUNTER,           0x504
+    .equ RTC_PRESCALER,         0x508
+
+    .equ NRF_WDT_BASE,          0x40010000
+    .equ WDT_RR0,               0x600
+    .equ WDT_RELOAD_VAL,        0x6E524635
+
+    .equ NVIC_ISER0,            0xE000E100
+    .equ RTC1_IRQ_BIT,          (1 << 17)
+
+    .equ BCFG_LFCLK_SRC,        38
+
+    .bss
+    .align 2
+rtc1_ovrflw_hi:
+    .word 0
+
+    .text
+
+/* ----------------------------------------------------------------------------
+ * void hal_clock_init()
+ * Enables DC/DC, starts HFCLK (32 MHz XTAL) and LFCLK (XTAL/RC per board_config),
+ * and starts RTC1 at 1024 Hz (prescaler = 31) with overflow IRQ enabled.
+ * ---------------------------------------------------------------------------- */
+    .global hal_clock_init
+    .type hal_clock_init, %function
+    .thumb_func
+hal_clock_init:
+    push    {r4-r5, lr}
+    ldr     r4, =NRF_CLOCK_BASE
+
+    /* Enable REG1 DC/DC converter */
+    movs    r0, #1
+    str     r0, [r4, #PWR_DCDCEN]
+
+    /* Start 32 MHz HFCLK crystal */
+    movs    r0, #0
+    str     r0, [r4, #CLK_EVENTS_HFSTARTED]
+    movs    r0, #1
+    str     r0, [r4, #CLK_TASKS_HFCLKSTART]
+    ldr     r1, =200000
+1:
+    ldr     r0, [r4, #CLK_EVENTS_HFSTARTED]
+    cmp     r0, #0
+    bne     2f
+    subs    r1, r1, #1
+    bne     1b
+2:
+    /* Configure LFCLK source from board_config (0=RC, 1=XTAL) */
+    ldr     r5, =board_config
+    ldrb    r0, [r5, #BCFG_LFCLK_SRC]
+    str     r0, [r4, #CLK_LFCLKSRC]
+    movs    r0, #0
+    str     r0, [r4, #CLK_EVENTS_LFSTARTED]
+    movs    r0, #1
+    str     r0, [r4, #CLK_TASKS_LFCLKSTART]
+    ldr     r1, =400000
+3:
+    ldr     r0, [r4, #CLK_EVENTS_LFSTARTED]
+    cmp     r0, #0
+    bne     4f
+    subs    r1, r1, #1
+    bne     3b
+4:
+    /* Configure RTC1: prescaler=31 -> 32768 / 32 = 1024 Hz */
+    ldr     r4, =NRF_RTC1_BASE
+    movs    r0, #1
+    str     r0, [r4, #RTC_TASKS_STOP]
+    str     r0, [r4, #RTC_TASKS_CLEAR]
+    movs    r0, #31
+    str     r0, [r4, #RTC_PRESCALER]
+    movs    r0, #0
+    str     r0, [r4, #RTC_EVENTS_OVRFLW]
+    movs    r0, #2                  /* OVRFLW interrupt (bit 1) */
+    str     r0, [r4, #RTC_INTENSET]
+
+    /* Enable RTC1 IRQ (17) in NVIC */
+    ldr     r1, =NVIC_ISER0
+    mov     r0, #RTC1_IRQ_BIT
+    str     r0, [r1]
+
+    movs    r0, #1
+    str     r0, [r4, #RTC_TASKS_START]
+
+    pop     {r4-r5, pc}
+    .size hal_clock_init, . - hal_clock_init
+
+
+/* ----------------------------------------------------------------------------
+ * RTC1_IRQHandler: clears overflow event and increments upper 24-bit epoch counter
+ * ---------------------------------------------------------------------------- */
+    .global RTC1_IRQHandler
+    .type RTC1_IRQHandler, %function
+    .thumb_func
+RTC1_IRQHandler:
+    ldr     r0, =NRF_RTC1_BASE
+    movs    r1, #0
+    str     r1, [r0, #RTC_EVENTS_OVRFLW]
+    ldr     r2, =rtc1_ovrflw_hi
+    ldr     r3, [r2]
+    adds    r3, r3, #1
+    str     r3, [r2]
+    dsb
+    bx      lr
+    .size RTC1_IRQHandler, . - RTC1_IRQHandler
+
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_millis()
+ * Returns monotonic milliseconds since boot: ((ticks_1024hz * 1000) >> 10).
+ * ---------------------------------------------------------------------------- */
+    .global hal_millis
+    .type hal_millis, %function
+    .thumb_func
+hal_millis:
+    ldr     r0, =NRF_RTC1_BASE
+    ldr     r1, =rtc1_ovrflw_hi
+    ldr     r2, [r1]                /* hi (each unit = 2^24 ticks) */
+    ldr     r3, [r0, #RTC_COUNTER]  /* lo 24-bit ticks */
+    /* Combine into 32-bit ticks (wraps every ~48.5 days) */
+    orr     r3, r3, r2, lsl #24
+    /* ms = (ticks * 1000) >> 10 using 64-bit product */
+    movw    r1, #1000
+    umull   r0, r2, r3, r1          /* r2:r0 = ticks * 1000 */
+    lsrs    r0, r0, #10
+    orr     r0, r0, r2, lsl #22
+    bx      lr
+    .size hal_millis, . - hal_millis
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_delay_ms(u32 ms)
+ * Waits ms milliseconds using RTC1 (feeds WDT while spinning).
+ * ---------------------------------------------------------------------------- */
+    .global hal_delay_ms
+    .type hal_delay_ms, %function
+    .thumb_func
+hal_delay_ms:
+    push    {r4-r6, lr}
+    mov     r4, r0                  /* target ms */
+    cmp     r4, #0
+    beq     2f
+    bl      hal_millis
+    mov     r5, r0                  /* start ms */
+    ldr     r6, =100000             /* guard per ms if RTC halted */
+    mul     r6, r6, r4
+1:
+    bl      hal_wdt_feed
+    bl      hal_millis
+    subs    r0, r0, r5
+    cmp     r0, r4
+    bhs     2f
+    subs    r6, r6, #1
+    bne     1b
+2:
+    pop     {r4-r6, pc}
+    .size hal_delay_ms, . - hal_delay_ms
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_wdt_feed()
+ * Reloads nRF52840 WDT channel 0 (safe no-op if WDT not running).
+ * ---------------------------------------------------------------------------- */
+    .global hal_wdt_feed
+    .type hal_wdt_feed, %function
+    .thumb_func
+hal_wdt_feed:
+    ldr     r0, =NRF_WDT_BASE
+    ldr     r1, =WDT_RELOAD_VAL
+    str     r1, [r0, #WDT_RR0]
+    bx      lr
+    .size hal_wdt_feed, . - hal_wdt_feed

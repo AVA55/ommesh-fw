@@ -1,0 +1,141 @@
+/* ============================================================================
+ * MeshCore Pure Xtensa LX7 Assembly — ESP32-S3 Serial HAL
+ * Supports BOTH:
+ *   - USB_SERIAL_JTAG (0x60038000): Heltec V4, LilyGo T3-S3 (serial_type = 0)
+ *   - UART0           (0x60000000): Heltec V3, Wireless Paper (serial_type = 1)
+ * Windowed ABI, dc232b + ESP32-S3 compatible.
+ * ============================================================================ */
+
+.equ UART0_BASE,                0x60000000
+.equ UART_FIFO_OFF,             0x00
+.equ UART_CLKDIV_OFF,           0x14
+.equ UART_STATUS_OFF,           0x1C
+
+.equ USB_JTAG_BASE,             0x60038000
+.equ USB_JTAG_EP1_OFF,          0x00
+.equ USB_JTAG_EP1_CONF_OFF,     0x04
+
+.equ BCFG_OFF_SERIAL_TYPE,      1
+
+    .text
+
+/* ----------------------------------------------------------------------------
+ * void hal_serial_init(void)
+ *   For UART0 (serial_type == 1): ensures 115200 baud divider (40MHz / 115200
+ *   = 347 = 0x15B, frac = 4). USB_SERIAL_JTAG is already active from ROM boot.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_serial_init
+    .type hal_serial_init, @function
+hal_serial_init:
+    entry   sp, 16
+    movi    a4, g_board_cfg
+    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    beqz    a8, .Lsinit_done
+
+    /* UART0 115200 baud @ 40 MHz XTAL: int=347 (0x15B), frag=4 */
+    movi    a5, UART0_BASE
+    movi    a8, (4 << 20) | 347
+    s32i    a8, a5, UART_CLKDIV_OFF
+    memw
+.Lsinit_done:
+    retw.n
+    .size hal_serial_init, .-hal_serial_init
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_serial_write(const u8 *buf, u32 len)
+ *   a2 = buf, a3 = len
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_serial_write
+    .type hal_serial_write, @function
+hal_serial_write:
+    entry   sp, 16
+    beqz    a3, .Lsw_done
+
+    movi    a4, g_board_cfg
+    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    bnez    a8, .Lsw_uart0
+
+    /* --- USB_SERIAL_JTAG (0x60038000) --- */
+    movi    a5, USB_JTAG_BASE
+.Lsw_usb_loop:
+    /* Bounded wait for SERIAL_IN_EP_DATA_FREE (bit 1) */
+    movi    a9, 50000
+.Lsw_usb_wait:
+    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    bbsi    a8, 1, .Lsw_usb_put
+    addi    a9, a9, -1
+    bnez    a9, .Lsw_usb_wait
+    j       .Lsw_done               /* host disconnected -> drop without hang */
+.Lsw_usb_put:
+    l8ui    a8, a2, 0
+    s32i    a8, a5, USB_JTAG_EP1_OFF
+    memw
+    addi    a2, a2, 1
+    addi    a3, a3, -1
+    bnez    a3, .Lsw_usb_loop
+
+    /* Flush TX endpoint packet via WR_DONE (bit 0) */
+    movi    a8, 1
+    s32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    memw
+    retw.n
+
+    /* --- UART0 (0x60000000) --- */
+.Lsw_uart0:
+    movi    a5, UART0_BASE
+.Lsw_u0_loop:
+    l32i    a8, a5, UART_STATUS_OFF
+    extui   a8, a8, 16, 8           /* TXFIFO_CNT */
+    movi    a9, 120
+    bgeu    a8, a9, .Lsw_u0_loop
+    l8ui    a8, a2, 0
+    s32i    a8, a5, UART_FIFO_OFF
+    memw
+    addi    a2, a2, 1
+    addi    a3, a3, -1
+    bnez    a3, .Lsw_u0_loop
+
+.Lsw_done:
+    retw.n
+    .size hal_serial_write, .-hal_serial_write
+
+
+/* ----------------------------------------------------------------------------
+ * i32 hal_serial_read_byte(void)
+ *   Non-blocking read: returns 0..255 or -1 if no byte is available.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_serial_read_byte
+    .type hal_serial_read_byte, @function
+hal_serial_read_byte:
+    entry   sp, 16
+
+    movi    a4, g_board_cfg
+    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    bnez    a8, .Lsr_uart0
+
+    /* --- USB_SERIAL_JTAG (0x60038000) --- */
+    movi    a5, USB_JTAG_BASE
+    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    bbci    a8, 2, .Lsr_empty       /* bit 2 = SERIAL_OUT_EP_DATA_AVAIL */
+    l32i    a2, a5, USB_JTAG_EP1_OFF
+    extui   a2, a2, 0, 8
+    retw.n
+
+    /* --- UART0 (0x60000000) --- */
+.Lsr_uart0:
+    movi    a5, UART0_BASE
+    l32i    a8, a5, UART_STATUS_OFF
+    extui   a8, a8, 0, 8            /* RXFIFO_CNT */
+    beqz    a8, .Lsr_empty
+    l32i    a2, a5, UART_FIFO_OFF
+    extui   a2, a2, 0, 8
+    retw.n
+
+.Lsr_empty:
+    movi    a2, -1
+    retw.n
+    .size hal_serial_read_byte, .-hal_serial_read_byte

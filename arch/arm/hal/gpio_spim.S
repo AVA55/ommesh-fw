@@ -1,0 +1,338 @@
+/* ============================================================================
+ * MeshCore Pure ARM Thumb-2 — nRF52840 P0/P1 GPIO & SPIM2 EasyDMA Radio Driver
+ * Pin encoding: byte = (port << 5) | pin_num (0..31 P0, 32..63 P1, 0xFF unused)
+ * ============================================================================ */
+    .syntax unified
+    .thumb
+    .include "meshcore_consts.inc"
+
+    .equ NRF_P0_BASE,           0x50000000
+    .equ NRF_P1_BASE,           0x50000300
+    .equ GPIO_OUTSET,           0x508
+    .equ GPIO_OUTCLR,           0x50C
+    .equ GPIO_IN,               0x510
+    .equ GPIO_PIN_CNF,          0x700
+
+    .equ NRF_SPIM2_BASE,        0x40023000
+    .equ SPIM_TASKS_START,      0x010
+    .equ SPIM_TASKS_STOP,       0x014
+    .equ SPIM_EVENTS_END,       0x118
+    .equ SPIM_ENABLE,           0x500
+    .equ SPIM_PSEL_SCK,         0x508
+    .equ SPIM_PSEL_MOSI,        0x50C
+    .equ SPIM_PSEL_MISO,        0x510
+    .equ SPIM_FREQUENCY,        0x524
+    .equ SPIM_RXD_PTR,          0x534
+    .equ SPIM_RXD_MAXCNT,       0x538
+    .equ SPIM_TXD_PTR,          0x544
+    .equ SPIM_TXD_MAXCNT,       0x548
+    .equ SPIM_CONFIG,           0x554
+    .equ SPIM_ORC,              0x5C0
+    .equ SPIM_FREQ_2M,          0x20000000
+
+    .equ BCFG_RADIO_SCK,        4
+    .equ BCFG_RADIO_MOSI,       5
+    .equ BCFG_RADIO_MISO,       6
+    .equ BCFG_RADIO_NSS,        7
+    .equ BCFG_RADIO_RST,        8
+    .equ BCFG_RADIO_DIO1,       9
+    .equ BCFG_RADIO_BUSY,       10
+    .equ BCFG_RADIO_RXEN,       11
+    .equ BCFG_FEM_CSD,          15
+    .equ BCFG_FEM_CTX,          16
+    .equ BCFG_LED_PIN,          18
+    .equ BCFG_LED_ACT_LOW,      19
+
+    .bss
+    .align 2
+spim_tx_bounce:
+    .space 264
+    .align 2
+spim_rx_dummy:
+    .space 264
+
+    .text
+
+/* ----------------------------------------------------------------------------
+ * Internal helper: resolve pin (r0) -> r1=port_base, r2=pin_idx (0..31)
+ * Returns r1=0 if pin == 0xFF (unused).
+ * ---------------------------------------------------------------------------- */
+    .type _gpio_resolve, %function
+    .thumb_func
+_gpio_resolve:
+    cmp     r0, #0xFF
+    beq     1f
+    cmp     r0, #32
+    bhs     2f
+    ldr     r1, =NRF_P0_BASE
+    mov     r2, r0
+    bx      lr
+2:
+    ldr     r1, =NRF_P1_BASE
+    subs    r2, r0, #32
+    bx      lr
+1:
+    movs    r1, #0
+    movs    r2, #0
+    bx      lr
+
+/* void hal_gpio_write(u32 pin, u32 level) */
+    .global hal_gpio_write
+    .type hal_gpio_write, %function
+    .thumb_func
+hal_gpio_write:
+    push    {r4, lr}
+    mov     r4, r1
+    bl      _gpio_resolve
+    cmp     r1, #0
+    beq     1f
+    movs    r3, #1
+    lsl     r3, r3, r2
+    cmp     r4, #0
+    ite     ne
+    strne   r3, [r1, #GPIO_OUTSET]
+    streq   r3, [r1, #GPIO_OUTCLR]
+1:
+    pop     {r4, pc}
+
+/* void hal_gpio_cfg_out(u32 pin, u32 initial_level) */
+    .global hal_gpio_cfg_out
+    .type hal_gpio_cfg_out, %function
+    .thumb_func
+hal_gpio_cfg_out:
+    push    {r4-r5, lr}
+    mov     r4, r0
+    mov     r5, r1
+    bl      hal_gpio_write
+    mov     r0, r4
+    bl      _gpio_resolve
+    cmp     r1, #0
+    beq     1f
+    /* PIN_CNF: DIR=Output(1), INPUT=Disconnect(1<<1) -> 0x03 */
+    add     r1, r1, #GPIO_PIN_CNF
+    movs    r3, #0x03
+    str     r3, [r1, r2, lsl #2]
+1:
+    pop     {r4-r5, pc}
+
+/* void hal_gpio_cfg_in(u32 pin, u32 pull)  (pull: 0=none, 1=down, 3=up) */
+    .global hal_gpio_cfg_in
+    .type hal_gpio_cfg_in, %function
+    .thumb_func
+hal_gpio_cfg_in:
+    push    {r4, lr}
+    mov     r4, r1
+    bl      _gpio_resolve
+    cmp     r1, #0
+    beq     1f
+    /* PIN_CNF: DIR=Input(0), INPUT=Connect(0), PULL=pull<<2 */
+    add     r1, r1, #GPIO_PIN_CNF
+    lsls    r3, r4, #2
+    str     r3, [r1, r2, lsl #2]
+1:
+    pop     {r4, pc}
+
+/* u32 hal_gpio_read(u32 pin) -> 0 or 1 */
+    .global hal_gpio_read
+    .type hal_gpio_read, %function
+    .thumb_func
+hal_gpio_read:
+    push    {lr}
+    bl      _gpio_resolve
+    cmp     r1, #0
+    beq     1f
+    ldr     r0, [r1, #GPIO_IN]
+    lsr     r0, r0, r2
+    ands    r0, r0, #1
+    pop     {pc}
+1:
+    movs    r0, #0
+    pop     {pc}
+
+/* void hal_led_set(u32 on) */
+    .global hal_led_set
+    .type hal_led_set, %function
+    .thumb_func
+hal_led_set:
+    push    {r4, lr}
+    ldr     r4, =board_config
+    ldrb    r2, [r4, #BCFG_LED_ACT_LOW]
+    eor     r1, r0, r2
+    ands    r1, r1, #1
+    ldrb    r0, [r4, #BCFG_LED_PIN]
+    bl      hal_gpio_write
+    pop     {r4, pc}
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_radio_gpio_spi_init()
+ * Initializes SX1262 GPIO control pins + SPIM2 EasyDMA master (2 MHz Mode 0).
+ * ---------------------------------------------------------------------------- */
+    .global hal_radio_gpio_spi_init
+    .type hal_radio_gpio_spi_init, %function
+    .thumb_func
+hal_radio_gpio_spi_init:
+    push    {r4-r5, lr}
+    ldr     r4, =board_config
+
+    /* NSS high, RST high, BUSY input nopull, DIO1 input pulldown */
+    ldrb    r0, [r4, #BCFG_RADIO_NSS];  movs r1, #1; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BCFG_RADIO_RST];  movs r1, #1; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BCFG_RADIO_BUSY]; movs r1, #0; bl hal_gpio_cfg_in
+    ldrb    r0, [r4, #BCFG_RADIO_DIO1]; movs r1, #1; bl hal_gpio_cfg_in
+    ldrb    r0, [r4, #BCFG_RADIO_SCK];  movs r1, #0; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BCFG_RADIO_MOSI]; movs r1, #0; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BCFG_RADIO_MISO]; movs r1, #0; bl hal_gpio_cfg_in
+
+    /* Configure SPIM2 */
+    ldr     r5, =NRF_SPIM2_BASE
+    movs    r0, #0
+    str     r0, [r5, #SPIM_ENABLE]
+
+    ldrb    r0, [r4, #BCFG_RADIO_SCK];  str r0, [r5, #SPIM_PSEL_SCK]
+    ldrb    r0, [r4, #BCFG_RADIO_MOSI]; str r0, [r5, #SPIM_PSEL_MOSI]
+    ldrb    r0, [r4, #BCFG_RADIO_MISO]; str r0, [r5, #SPIM_PSEL_MISO]
+
+    ldr     r0, =SPIM_FREQ_2M
+    str     r0, [r5, #SPIM_FREQUENCY]
+    movs    r0, #0                  /* SPI Mode 0, MSB first */
+    str     r0, [r5, #SPIM_CONFIG]
+    str     r0, [r5, #SPIM_ORC]
+
+    movs    r0, #7                  /* Enable SPIM2 */
+    str     r0, [r5, #SPIM_ENABLE]
+
+    pop     {r4-r5, pc}
+    .size hal_radio_gpio_spi_init, . - hal_radio_gpio_spi_init
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len)
+ * Blocking NSS-framed EasyDMA SPI transaction on SPIM2.
+ * ---------------------------------------------------------------------------- */
+    .global hal_spi_xfer
+    .type hal_spi_xfer, %function
+    .thumb_func
+hal_spi_xfer:
+    push    {r4-r8, lr}
+    mov     r4, r0                  /* tx */
+    mov     r5, r1                  /* rx */
+    mov     r6, r2                  /* len */
+    cmp     r6, #0
+    beq     .Lspi_done
+
+    /* Ensure TX buffer is in RAM (EasyDMA requires >= 0x20000000) */
+    cmp     r4, #0
+    beq     .Lspi_tx_ok
+    ldr     r0, =0x20000000
+    cmp     r4, r0
+    bhs     .Lspi_tx_ok
+    /* Bounce from Flash to RAM */
+    ldr     r7, =spim_tx_bounce
+    movs    r0, #0
+1:
+    ldrb    r1, [r4, r0]
+    strb    r1, [r7, r0]
+    adds    r0, r0, #1
+    cmp     r0, r6
+    blo     1b
+    mov     r4, r7
+.Lspi_tx_ok:
+    cmp     r5, #0
+    it      eq
+    ldreq   r5, =spim_rx_dummy
+
+    /* Assert NSS low */
+    ldr     r8, =board_config
+    ldrb    r0, [r8, #BCFG_RADIO_NSS]
+    movs    r1, #0
+    bl      hal_gpio_write
+
+    /* Trigger SPIM2 EasyDMA */
+    ldr     r7, =NRF_SPIM2_BASE
+    str     r4, [r7, #SPIM_TXD_PTR]
+    cmp     r4, #0
+    ite     ne
+    strne   r6, [r7, #SPIM_TXD_MAXCNT]
+    streq   r4, [r7, #SPIM_TXD_MAXCNT]
+
+    str     r5, [r7, #SPIM_RXD_PTR]
+    str     r6, [r7, #SPIM_RXD_MAXCNT]
+
+    movs    r0, #0
+    str     r0, [r7, #SPIM_EVENTS_END]
+    movs    r0, #1
+    str     r0, [r7, #SPIM_TASKS_START]
+
+    ldr     r1, =200000
+2:
+    ldr     r0, [r7, #SPIM_EVENTS_END]
+    cmp     r0, #0
+    bne     3f
+    subs    r1, r1, #1
+    bne     2b
+3:
+    /* Deassert NSS high */
+    ldrb    r0, [r8, #BCFG_RADIO_NSS]
+    movs    r1, #1
+    bl      hal_gpio_write
+
+.Lspi_done:
+    pop     {r4-r8, pc}
+    .size hal_spi_xfer, . - hal_spi_xfer
+
+
+/* ----------------------------------------------------------------------------
+ * Radio pin callbacks required by sx1262.S
+ * ---------------------------------------------------------------------------- */
+    .global hal_radio_reset
+    .type hal_radio_reset, %function
+    .thumb_func
+hal_radio_reset:
+    mov     r1, r0
+    ldr     r2, =board_config
+    ldrb    r0, [r2, #BCFG_RADIO_RST]
+    b       hal_gpio_write
+
+    .global hal_radio_busy
+    .type hal_radio_busy, %function
+    .thumb_func
+hal_radio_busy:
+    ldr     r1, =board_config
+    ldrb    r0, [r1, #BCFG_RADIO_BUSY]
+    b       hal_gpio_read
+
+/* void hal_radio_fem_mode(u32 mode): 0=off, 1=rx, 2=tx */
+    .global hal_radio_fem_mode
+    .type hal_radio_fem_mode, %function
+    .thumb_func
+hal_radio_fem_mode:
+    push    {r4-r5, lr}
+    mov     r4, r0                  /* mode */
+    ldr     r5, =board_config
+
+    cmp     r4, #2
+    beq     .Lfem_tx
+    cmp     r4, #1
+    beq     .Lfem_rx
+
+    /* Mode 0: off -> rxen=0, fem_csd=0, fem_ctx=0 */
+    ldrb    r0, [r5, #BCFG_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BCFG_FEM_CSD];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BCFG_FEM_CTX];    movs r1, #0; bl hal_gpio_write
+    pop     {r4-r5, pc}
+
+.Lfem_rx:
+    /* Mode 1: RX -> rxen=1 (ProMicro), fem_csd=1, fem_ctx=0 (T096 KCT8103L RX LNA) */
+    ldrb    r0, [r5, #BCFG_RADIO_RXEN]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r5, #BCFG_FEM_CSD];    movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r5, #BCFG_FEM_CTX];    movs r1, #0; bl hal_gpio_write
+    pop     {r4-r5, pc}
+
+.Lfem_tx:
+    /* Mode 2: TX -> rxen=0 (ProMicro), fem_csd=1, fem_ctx=1 (T096 KCT8103L TX PA) */
+    ldrb    r0, [r5, #BCFG_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BCFG_FEM_CSD];    movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r5, #BCFG_FEM_CTX];    movs r1, #1; bl hal_gpio_write
+    pop     {r4-r5, pc}
+    .size hal_radio_fem_mode, . - hal_radio_fem_mode

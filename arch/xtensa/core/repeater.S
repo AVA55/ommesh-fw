@@ -1,0 +1,852 @@
+/* ============================================================================
+ * MeshCore Pure Xtensa LX7 Assembly — Repeater Text CLI Handler
+ * Windowed ABI, dc232b + ESP32-S3 compatible (uses xt_udiv32, zero quou/remu).
+ * ============================================================================ */
+
+#undef BOARD_HELTEC_V4
+#undef BOARD_HELTEC_V3
+#undef BOARD_HELTEC_PAPER
+#undef BOARD_T3S3
+#include "meshcore_consts.inc"
+
+    .section .rodata
+    .align 4
+.Lstr_ver:          .asciz "ver"
+.Lstr_ver_resp:     .asciz "v1.18.0-asm"
+.Lstr_get_name:     .asciz "get name"
+.Lstr_set_name:     .asciz "set name "
+.Lstr_get_radio:    .asciz "get radio"
+.Lstr_set_tx:       .asciz "set tx "
+.Lstr_get_freq:     .asciz "get freq"
+.Lstr_clock:        .asciz "clock"
+.Lstr_stats:        .asciz "stats"
+.Lstr_neighbors:    .asciz "neighbors"
+.Lstr_advert:       .asciz "advert"
+.Lstr_get_prv:      .asciz "get prv.key"
+.Lstr_reboot:       .asciz "reboot"
+
+.Lstr_gt_sp:        .asciz "> "
+.Lstr_ok:           .asciz "OK"
+.Lstr_err_arg:      .asciz "Error: invalid arg"
+.Lstr_err_tx:       .asciz "Error: tx out of range (-9..22)"
+.Lstr_adv_ok:       .asciz "OK - Advert sent"
+.Lstr_reb_ok:       .asciz "OK - rebooting"
+.Lstr_unknown:      .asciz "Unknown command"
+.Lstr_none:         .asciz "(none)"
+.Lstr_st_rx:        .asciz "rx="
+.Lstr_st_tx:        .asciz " tx="
+.Lstr_st_fwd:       .asciz " fwd="
+.Lstr_st_dup:       .asciz " dup="
+.Lstr_st_err:       .asciz " err="
+.Lstr_snr_eq:       .asciz " snr="
+.Lhex_chars:        .ascii "0123456789abcdef"
+
+    .text
+
+/* ----------------------------------------------------------------------------
+ * Helper: u32 cli_append_cstr(u8 *resp, u32 cap, u32 pos, const char *s)
+ *   a2=resp, a3=cap, a4=pos, a5=s -> returns new pos in a2
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type cli_append_cstr, @function
+cli_append_cstr:
+    entry   sp, 16
+.Lacs_loop:
+    l8ui    a8, a5, 0
+    beqz    a8, .Lacs_done
+    bgeu    a4, a3, .Lacs_done
+    add     a9, a2, a4
+    s8i     a8, a9, 0
+    addi    a4, a4, 1
+    addi    a5, a5, 1
+    j       .Lacs_loop
+.Lacs_done:
+    mov     a2, a4
+    retw.n
+    .size cli_append_cstr, .-cli_append_cstr
+
+
+/* ----------------------------------------------------------------------------
+ * Helper: u32 cli_append_byte(u8 *resp, u32 cap, u32 pos, u8 ch)
+ *   a2=resp, a3=cap, a4=pos, a5=ch -> returns new pos in a2
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type cli_append_byte, @function
+cli_append_byte:
+    entry   sp, 16
+    bgeu    a4, a3, .Lab_full
+    add     a8, a2, a4
+    s8i     a5, a8, 0
+    addi    a4, a4, 1
+.Lab_full:
+    mov     a2, a4
+    retw.n
+    .size cli_append_byte, .-cli_append_byte
+
+
+/* ----------------------------------------------------------------------------
+ * Helper: u32 cli_append_u32(u8 *resp, u32 cap, u32 pos, u32 val)
+ *   a2=resp, a3=cap, a4=pos, a5=val -> returns new pos in a2
+ *   Stack frame: [0..15] tmp digits, [16..47] save area (32B)
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type cli_append_u32, @function
+cli_append_u32:
+    entry   sp, 48
+
+    movi    a6, 0                   /* digit count */
+    bnez    a5, .Lau_loop
+    movi    a8, '0'
+    s8i     a8, sp, 0
+    movi    a6, 1
+    j       .Lau_emit
+
+.Lau_loop:
+    beqz    a5, .Lau_emit
+    mov     a10, a5
+    movi    a11, 10
+    call8   xt_udiv32               /* a10 = val/10, a11 = val%10 */
+    mov     a5, a10
+    addi    a11, a11, '0'
+    add     a8, sp, a6
+    s8i     a11, a8, 0
+    addi    a6, a6, 1
+    j       .Lau_loop
+
+.Lau_emit:
+    beqz    a6, .Lau_done
+    addi    a6, a6, -1
+    bgeu    a4, a3, .Lau_done
+    add     a8, sp, a6
+    l8ui    a9, a8, 0
+    add     a10, a2, a4
+    s8i     a9, a10, 0
+    addi    a4, a4, 1
+    j       .Lau_emit
+
+.Lau_done:
+    mov     a2, a4
+    retw.n
+    .size cli_append_u32, .-cli_append_u32
+
+
+/* ----------------------------------------------------------------------------
+ * Helper: u32 cli_append_u32_pad3(u8 *resp, u32 cap, u32 pos, u32 val)
+ *   Appends exactly 3 decimal digits (000..999).
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type cli_append_u32_pad3, @function
+cli_append_u32_pad3:
+    entry   sp, 32
+
+    mov     a10, a5
+    movi    a11, 100
+    call8   xt_udiv32               /* a10 = hundreds, a11 = rem */
+    mov     a6, a11
+    addi    a13, a10, '0'
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    call8   cli_append_byte
+    mov     a4, a10
+
+    mov     a10, a6
+    movi    a11, 10
+    call8   xt_udiv32               /* a10 = tens, a11 = ones */
+    mov     a6, a11
+    addi    a13, a10, '0'
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    call8   cli_append_byte
+    mov     a4, a10
+
+    addi    a13, a6, '0'
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    call8   cli_append_byte
+    mov     a2, a10
+    retw.n
+    .size cli_append_u32_pad3, .-cli_append_u32_pad3
+
+
+/* ----------------------------------------------------------------------------
+ * Helper: u32 cli_append_i32(u8 *resp, u32 cap, u32 pos, i32 val)
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type cli_append_i32, @function
+cli_append_i32:
+    entry   sp, 32
+    bgez    a5, .Lai_pos
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    movi    a13, '-'
+    call8   cli_append_byte
+    mov     a4, a10
+    neg     a5, a5
+.Lai_pos:
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    mov     a13, a5
+    call8   cli_append_u32
+    mov     a2, a10
+    retw.n
+    .size cli_append_i32, .-cli_append_i32
+
+
+/* ----------------------------------------------------------------------------
+ * Helper: u32 cli_append_hex(u8 *resp, u32 cap, u32 pos, const u8 *src, u32 len)
+ *   a2=resp, a3=cap, a4=pos, a5=src, a6=len -> returns new pos in a2
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type cli_append_hex, @function
+cli_append_hex:
+    entry   sp, 16
+    movi    a7, .Lhex_chars
+.Lah_loop:
+    beqz    a6, .Lah_done
+    l8ui    a8, a5, 0
+    extui   a9, a8, 4, 4
+    add     a9, a7, a9
+    l8ui    a10, a9, 0
+    bgeu    a4, a3, .Lah_done
+    add     a11, a2, a4
+    s8i     a10, a11, 0
+    addi    a4, a4, 1
+
+    extui   a9, a8, 0, 4
+    add     a9, a7, a9
+    l8ui    a10, a9, 0
+    bgeu    a4, a3, .Lah_done
+    add     a11, a2, a4
+    s8i     a10, a11, 0
+    addi    a4, a4, 1
+
+    addi    a5, a5, 1
+    addi    a6, a6, -1
+    j       .Lah_loop
+.Lah_done:
+    mov     a2, a4
+    retw.n
+    .size cli_append_hex, .-cli_append_hex
+
+
+/* ----------------------------------------------------------------------------
+ * Helper: u32 cli_eq(const u8 *cmd, u32 len, const char *lit)
+ *   Returns 1 if (cmd, len) == lit, else 0.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type cli_eq, @function
+cli_eq:
+    entry   sp, 16
+    movi    a5, 0
+.Leq_loop:
+    add     a8, a4, a5
+    l8ui    a9, a8, 0
+    beqz    a9, .Leq_end
+    bgeu    a5, a3, .Leq_no
+    add     a10, a2, a5
+    l8ui    a11, a10, 0
+    bne     a9, a11, .Leq_no
+    addi    a5, a5, 1
+    j       .Leq_loop
+.Leq_end:
+    bne     a5, a3, .Leq_no
+    movi    a2, 1
+    retw.n
+.Leq_no:
+    movi    a2, 0
+    retw.n
+    .size cli_eq, .-cli_eq
+
+
+/* ----------------------------------------------------------------------------
+ * Helper: u32 cli_prefix(const u8 *cmd, u32 len, const char *lit)
+ *   Returns strlen(lit) if (cmd, len) starts with lit, else 0.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type cli_prefix, @function
+cli_prefix:
+    entry   sp, 16
+    movi    a5, 0
+.Lpf_loop:
+    add     a8, a4, a5
+    l8ui    a9, a8, 0
+    beqz    a9, .Lpf_yes
+    bgeu    a5, a3, .Lpf_no
+    add     a10, a2, a5
+    l8ui    a11, a10, 0
+    bne     a9, a11, .Lpf_no
+    addi    a5, a5, 1
+    j       .Lpf_loop
+.Lpf_yes:
+    mov     a2, a5
+    retw.n
+.Lpf_no:
+    movi    a2, 0
+    retw.n
+    .size cli_prefix, .-cli_prefix
+
+
+/* ----------------------------------------------------------------------------
+ * Helper: (i32 val, u32 ok) cli_parse_i32(const u8 *s, u32 len)
+ *   Returns a2 = signed value, a3 = 1 if valid else 0.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type cli_parse_i32, @function
+cli_parse_i32:
+    entry   sp, 16
+    beqz    a3, .Lpi_bad
+    movi    a4, 0                   /* neg = 0 */
+    movi    a5, 0                   /* val = 0 */
+    movi    a6, 0                   /* digits = 0 */
+
+    l8ui    a8, a2, 0
+    movi    a9, '-'
+    bne     a8, a9, .Lpi_loop
+    movi    a4, 1
+    addi    a2, a2, 1
+    addi    a3, a3, -1
+
+.Lpi_loop:
+    beqz    a3, .Lpi_done
+    l8ui    a8, a2, 0
+    movi    a9, '0'
+    bltu    a8, a9, .Lpi_bad
+    movi    a9, '9'
+    bltu    a9, a8, .Lpi_bad
+    addi    a8, a8, -'0'
+    movi    a9, 10
+    mull    a5, a5, a9
+    add     a5, a5, a8
+    addi    a6, a6, 1
+    addi    a2, a2, 1
+    addi    a3, a3, -1
+    j       .Lpi_loop
+
+.Lpi_done:
+    beqz    a6, .Lpi_bad
+    beqz    a4, .Lpi_ok
+    neg     a5, a5
+.Lpi_ok:
+    mov     a2, a5
+    movi    a3, 1
+    retw.n
+.Lpi_bad:
+    movi    a2, 0
+    movi    a3, 0
+    retw.n
+    .size cli_parse_i32, .-cli_parse_i32
+
+
+/* ----------------------------------------------------------------------------
+ * u32 mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len,
+ *                     u8 *resp, u32 resp_cap)
+ *   a2 = node, a3 = cmd, a4 = cmd_len, a5 = resp, a6 = resp_cap
+ *   Returns response byte length.
+ *   Stack frame (48 bytes): [0..15] locals, [16..47] save area (32B).
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global mc_repeater_cli
+    .type mc_repeater_cli, @function
+mc_repeater_cli:
+    entry   sp, 48
+
+    /* Trim trailing \r, \n, space, tab */
+.Lcli_rtrim:
+    beqz    a4, .Lcli_ltrim
+    addi    a8, a4, -1
+    add     a9, a3, a8
+    l8ui    a10, a9, 0
+    movi    a11, ' '
+    beq     a10, a11, .Lcli_rtrim_pop
+    movi    a11, '\r'
+    beq     a10, a11, .Lcli_rtrim_pop
+    movi    a11, '\n'
+    beq     a10, a11, .Lcli_rtrim_pop
+    movi    a11, '\t'
+    bne     a10, a11, .Lcli_ltrim
+.Lcli_rtrim_pop:
+    mov     a4, a8
+    j       .Lcli_rtrim
+
+    /* Trim leading space/tab */
+.Lcli_ltrim:
+    beqz    a4, .Lcli_unknown
+    l8ui    a10, a3, 0
+    movi    a11, ' '
+    beq     a10, a11, .Lcli_ltrim_pop
+    movi    a11, '\t'
+    bne     a10, a11, .Lcli_dispatch
+.Lcli_ltrim_pop:
+    addi    a3, a3, 1
+    addi    a4, a4, -1
+    j       .Lcli_ltrim
+
+.Lcli_dispatch:
+    /* 1. "ver" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_ver
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_get_name
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_ver_resp
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_get_name:
+    /* 2. "get name" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_name
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_set_name
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    addi    a13, a2, NODE_OFF_NAME
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_set_name:
+    /* 3. "set name <name>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_set_name
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_get_radio
+    add     a8, a3, a10             /* name ptr */
+    sub     a9, a4, a10             /* name len */
+    beqz    a9, .Lcli_err_arg
+    movi    a11, 31
+    bgeu    a11, a9, .Lcli_sname_ok
+    mov     a9, a11
+.Lcli_sname_ok:
+    addi    a12, a2, NODE_OFF_NAME
+    mov     a13, a9
+.Lcli_sname_cp:
+    l8ui    a14, a8, 0
+    s8i     a14, a12, 0
+    addi    a8, a8, 1
+    addi    a12, a12, 1
+    addi    a13, a13, -1
+    bnez    a13, .Lcli_sname_cp
+    movi    a14, 0
+    s8i     a14, a12, 0             /* NUL terminate */
+    j       .Lcli_ret_ok
+
+.Lcli_chk_get_radio:
+    /* 4. "get radio" -> "> <freq_mhz>.<khz>,<bw_khz>.<hz>,<sf>,<cr>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_radio
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_set_tx
+
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a7, a10                 /* pos in a7 */
+
+    /* freq_khz = freq_hz / 1000 */
+    l32i    a10, a2, NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ
+    movi    a11, 1000
+    call8   xt_udiv32               /* a10 = freq_khz */
+    movi    a11, 1000
+    call8   xt_udiv32               /* a10 = MHz, a11 = kHz rem (0..999) */
+    s32i    a11, sp, 0              /* save kHz rem */
+    mov     a13, a10
+    mov     a10, a5
+    mov     a11, a6
+    mov     a12, a7
+    call8   cli_append_u32
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, '.'
+    call8   cli_append_byte
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    l32i    a13, sp, 0
+    call8   cli_append_u32_pad3
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, ','
+    call8   cli_append_byte
+    mov     a7, a10
+
+    /* bw_hz -> bw_khz . rem3 */
+    l32i    a10, a2, NODE_OFF_RADIO + RCFG_OFF_BW_HZ
+    movi    a11, 1000
+    call8   xt_udiv32               /* a10 = bw_khz, a11 = bw_rem_hz */
+    s32i    a11, sp, 0
+    mov     a13, a10
+    mov     a10, a5
+    mov     a11, a6
+    mov     a12, a7
+    call8   cli_append_u32
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, '.'
+    call8   cli_append_byte
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    l32i    a13, sp, 0
+    call8   cli_append_u32_pad3
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, ','
+    call8   cli_append_byte
+    mov     a7, a10
+
+    /* sf */
+    mov     a10, a5
+    mov     a11, a6
+    mov     a12, a7
+    l8ui    a13, a2, NODE_OFF_RADIO + RCFG_OFF_SF
+    call8   cli_append_u32
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, ','
+    call8   cli_append_byte
+    mov     a12, a10
+
+    /* cr */
+    mov     a10, a5
+    mov     a11, a6
+    l8ui    a13, a2, NODE_OFF_RADIO + RCFG_OFF_CR
+    call8   cli_append_u32
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_set_tx:
+    /* 5. "set tx <dbm>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_set_tx
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_get_freq
+    add     a12, a3, a10
+    sub     a13, a4, a10
+    mov     a10, a12
+    mov     a11, a13
+    call8   cli_parse_i32           /* a10 = val, a11 = ok */
+    beqz    a11, .Lcli_err_tx
+    movi    a8, -9
+    blt     a10, a8, .Lcli_err_tx
+    movi    a8, 22
+    blt     a8, a10, .Lcli_err_tx
+    s8i     a10, a2, NODE_OFF_RADIO + RCFG_OFF_TX_POWER
+    j       .Lcli_ret_ok
+
+.Lcli_err_tx:
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_err_tx
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_get_freq:
+    /* 6. "get freq" -> "> <MHz>.<kHz3>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_freq
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_clock
+
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a7, a10
+
+    l32i    a10, a2, NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ
+    movi    a11, 1000
+    call8   xt_udiv32
+    movi    a11, 1000
+    call8   xt_udiv32               /* a10 = MHz, a11 = kHz */
+    s32i    a11, sp, 0
+    mov     a13, a10
+    mov     a10, a5
+    mov     a11, a6
+    mov     a12, a7
+    call8   cli_append_u32
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, '.'
+    call8   cli_append_byte
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    l32i    a13, sp, 0
+    call8   cli_append_u32_pad3
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_clock:
+    /* 7. "clock" -> "> <rtc_sec>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_clock
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_stats
+
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    l32i    a13, a2, NODE_OFF_RTC_SEC
+    call8   cli_append_u32
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_stats:
+    /* 8. "stats" -> "rx=N tx=N fwd=N dup=N err=N" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_stats
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_neighbors
+
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_st_rx
+    call8   cli_append_cstr
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    l32i    a13, a2, NODE_OFF_RX_COUNT
+    call8   cli_append_u32
+    mov     a12, a10
+
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, .Lstr_st_tx
+    call8   cli_append_cstr
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    l32i    a13, a2, NODE_OFF_TX_COUNT
+    call8   cli_append_u32
+    mov     a12, a10
+
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, .Lstr_st_fwd
+    call8   cli_append_cstr
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    l32i    a13, a2, NODE_OFF_FWD_COUNT
+    call8   cli_append_u32
+    mov     a12, a10
+
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, .Lstr_st_dup
+    call8   cli_append_cstr
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    l32i    a13, a2, NODE_OFF_DUP_COUNT
+    call8   cli_append_u32
+    mov     a12, a10
+
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, .Lstr_st_err
+    call8   cli_append_cstr
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    l32i    a13, a2, NODE_OFF_ERR_COUNT
+    call8   cli_append_u32
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_neighbors:
+    /* 9. "neighbors" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_neighbors
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_advert
+
+    l32i    a8, a2, NODE_OFF_NEIGHBOR_COUNT
+    bnez    a8, .Lcli_nbr_list
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_none
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_nbr_list:
+    movi    a9, NEIGHBOR_MAX
+    bgeu    a9, a8, .Lcli_nbr_ok
+    mov     a8, a9
+.Lcli_nbr_ok:
+    s32i    a8, sp, 0               /* total neighbors */
+    movi    a8, 0
+    s32i    a8, sp, 4               /* idx = 0 */
+    movi    a8, NODE_OFF_NEIGHBORS
+    add     a8, a2, a8
+    s32i    a8, sp, 8               /* slot ptr */
+    movi    a7, 0                   /* pos = 0 */
+
+.Lcli_nbr_loop:
+    l32i    a8, sp, 4
+    l32i    a9, sp, 0
+    bgeu    a8, a9, .Lcli_nbr_done
+    beqz    a8, .Lcli_nbr_item
+    mov     a10, a5
+    mov     a11, a6
+    mov     a12, a7
+    movi    a13, '\n'
+    call8   cli_append_byte
+    mov     a7, a10
+
+.Lcli_nbr_item:
+    /* 4-byte (8 hex char) pubkey prefix + " snr=" + snr */
+    mov     a10, a5
+    mov     a11, a6
+    mov     a12, a7
+    l32i    a13, sp, 8
+    movi    a14, 4
+    call8   cli_append_hex
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, .Lstr_snr_eq
+    call8   cli_append_cstr
+    mov     a12, a10
+    l32i    a8, sp, 8
+    l8ui    a13, a8, 36
+    slli    a13, a13, 24
+    srai    a13, a13, 24            /* sign-extend i8 snr */
+    mov     a10, a5
+    mov     a11, a6
+    call8   cli_append_i32
+    mov     a7, a10
+
+    l32i    a8, sp, 4
+    addi    a8, a8, 1
+    s32i    a8, sp, 4
+    l32i    a8, sp, 8
+    addi    a8, a8, NEIGHBOR_STRIDE
+    s32i    a8, sp, 8
+    j       .Lcli_nbr_loop
+
+.Lcli_nbr_done:
+    mov     a2, a7
+    retw.n
+
+.Lcli_chk_advert:
+    /* 10. "advert" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_advert
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_prv
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_adv_ok
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_prv:
+    /* 11. "get prv.key" -> "> <128 hex chars>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_prv
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_reboot
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    addi    a13, a2, NODE_OFF_PRV_KEY
+    movi    a14, MC_PRV_KEY_SIZE
+    call8   cli_append_hex
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_reboot:
+    /* 12. "reboot" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_reboot
+    call8   cli_eq
+    beqz    a10, .Lcli_unknown
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_reb_ok
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_ret_ok:
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_ok
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_err_arg:
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_err_arg
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_unknown:
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_unknown
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+    .size mc_repeater_cli, .-mc_repeater_cli

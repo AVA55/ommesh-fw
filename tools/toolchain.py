@@ -231,7 +231,8 @@ def main():
                 if r in BOARDS[b]["roles"]:
                     build_board(b, r)
     elif args.cmd == "qemu":
-        out_dir = ROOT / "build" / f"test_{args.arch}"
+        out_dir = args.out.parent if args.out else (ROOT / "build" / f"test_{args.arch}_{os.getpid()}")
+        out_dir.mkdir(parents=True, exist_ok=True)
         objs = []
         for idx, s in enumerate(args.sources):
             obj = out_dir / f"{idx}_{s.stem}.o"

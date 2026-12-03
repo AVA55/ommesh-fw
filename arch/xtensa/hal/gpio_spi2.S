@@ -1,0 +1,588 @@
+/* ============================================================================
+ * MeshCore Pure Xtensa LX7 Assembly — ESP32-S3 GPIO, IO_MUX, GPSPI2 & FEM HAL
+ * Peripherals (ESP32-S3 TRM):
+ *   GPIO    = 0x60004000
+ *   IO_MUX  = 0x60009000
+ *   GPSPI2  = 0x60024000
+ *   SYSTEM  = 0x600C0000
+ * Uses board pin table `g_board_cfg` defined in boards/<board>/board.S.
+ * Windowed ABI, dc232b + ESP32-S3 compatible.
+ * ============================================================================ */
+
+.equ GPIO_BASE,                 0x60004000
+.equ IO_MUX_BASE,               0x60009000
+.equ GPSPI2_BASE,               0x60024000
+.equ SYSTEM_BASE,               0x600C0000
+
+.equ GPIO_OUT_W1TS_OFF,         0x0008
+.equ GPIO_OUT_W1TC_OFF,         0x000C
+.equ GPIO_OUT1_W1TS_OFF,        0x0014
+.equ GPIO_OUT1_W1TC_OFF,        0x0018
+.equ GPIO_ENABLE_W1TS_OFF,      0x0024
+.equ GPIO_ENABLE_W1TC_OFF,      0x0028
+.equ GPIO_ENABLE1_W1TS_OFF,     0x0030
+.equ GPIO_ENABLE1_W1TC_OFF,     0x0034
+.equ GPIO_IN_OFF,               0x003C
+.equ GPIO_IN1_OFF,              0x0040
+.equ GPIO_FUNC_IN_SEL_OFF,      0x0154
+.equ GPIO_FUNC_OUT_SEL_OFF,     0x0554
+
+/* ESP32-S3 GPIO Matrix SPI2 signal numbers */
+.equ SIG_FSPICLK_OUT,           101
+.equ SIG_FSPIQ_IN,              102
+.equ SIG_FSPID_OUT,             103
+.equ SIG_GPIO_OUT_SIMPLE,       256
+
+/* GPSPI2 register offsets */
+.equ SPI_CMD_OFF,               0x00
+.equ SPI_CTRL_OFF,              0x08
+.equ SPI_CLOCK_OFF,             0x0C
+.equ SPI_USER_OFF,              0x10
+.equ SPI_USER1_OFF,             0x14
+.equ SPI_USER2_OFF,             0x18
+.equ SPI_MS_DLEN_OFF,           0x1C
+.equ SPI_MISC_OFF,              0x20
+.equ SPI_W0_OFF,                0x98
+.equ SPI_CLK_GATE_OFF,          0xE8
+
+/* BoardConfig offsets (must match boards/<board>/board.S) */
+.equ BCFG_OFF_SPI_SCK,          5
+.equ BCFG_OFF_SPI_MOSI,         6
+.equ BCFG_OFF_SPI_MISO,         7
+.equ BCFG_OFF_RADIO_NSS,        8
+.equ BCFG_OFF_RADIO_RST,        9
+.equ BCFG_OFF_RADIO_BUSY,       10
+.equ BCFG_OFF_RADIO_DIO1,       11
+.equ BCFG_OFF_FEM_LDO,          12
+.equ BCFG_OFF_FEM_CSD,          13
+.equ BCFG_OFF_FEM_CPS,          14
+.equ BCFG_OFF_FEM_CTX,          15
+
+    .bss
+    .align 4
+g_fem_kind:     .space 4        /* 0 = GC1109 (V4.2), 1 = KCT8103L (V4.3) */
+
+    .text
+
+/* ----------------------------------------------------------------------------
+ * void hal_gpio_set_output(u32 pin)
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_gpio_set_output
+    .type hal_gpio_set_output, @function
+hal_gpio_set_output:
+    entry   sp, 16
+    movi    a8, 49
+    bgeu    a2, a8, .Lgo_done
+
+    /* IO_MUX[pin]: MCU_SEL=1 (GPIO, bit 12) | FUN_DRV=2 (bits 11:10) = 0x1800 */
+    movi    a8, IO_MUX_BASE + 4
+    addx4   a8, a2, a8
+    movi    a9, 0x00001800
+    s32i    a9, a8, 0
+
+    /* GPIO_FUNCn_OUT_SEL_CFG = 256 (simple GPIO output) */
+    movi    a8, GPIO_BASE + GPIO_FUNC_OUT_SEL_OFF
+    addx4   a8, a2, a8
+    movi    a9, SIG_GPIO_OUT_SIMPLE
+    s32i    a9, a8, 0
+
+    /* Enable output driver */
+    movi    a8, GPIO_BASE
+    movi    a9, 32
+    bgeu    a2, a9, .Lgo_hi
+    movi    a9, 1
+    ssl     a2
+    sll     a9, a9
+    s32i    a9, a8, GPIO_ENABLE_W1TS_OFF
+    memw
+    retw.n
+.Lgo_hi:
+    addi    a10, a2, -32
+    movi    a9, 1
+    ssl     a10
+    sll     a9, a9
+    s32i    a9, a8, GPIO_ENABLE1_W1TS_OFF
+    memw
+.Lgo_done:
+    retw.n
+    .size hal_gpio_set_output, .-hal_gpio_set_output
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_gpio_set_input(u32 pin, u32 pullup)
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_gpio_set_input
+    .type hal_gpio_set_input, @function
+hal_gpio_set_input:
+    entry   sp, 16
+    movi    a8, 49
+    bgeu    a2, a8, .Lgi_done
+
+    /* IO_MUX[pin]: MCU_SEL=1 (1<<12) | FUN_IE=1 (1<<9) | optional FUN_WPU (1<<8) */
+    movi    a9, 0x00001200
+    beqz    a3, .Lgi_mux
+    movi    a9, 0x00001300
+.Lgi_mux:
+    movi    a8, IO_MUX_BASE + 4
+    addx4   a8, a2, a8
+    s32i    a9, a8, 0
+
+    /* Disable output driver */
+    movi    a8, GPIO_BASE
+    movi    a9, 32
+    bgeu    a2, a9, .Lgi_hi
+    movi    a9, 1
+    ssl     a2
+    sll     a9, a9
+    s32i    a9, a8, GPIO_ENABLE_W1TC_OFF
+    memw
+    retw.n
+.Lgi_hi:
+    addi    a10, a2, -32
+    movi    a9, 1
+    ssl     a10
+    sll     a9, a9
+    s32i    a9, a8, GPIO_ENABLE1_W1TC_OFF
+    memw
+.Lgi_done:
+    retw.n
+    .size hal_gpio_set_input, .-hal_gpio_set_input
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_gpio_write(u32 pin, u32 level)
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_gpio_write
+    .type hal_gpio_write, @function
+hal_gpio_write:
+    entry   sp, 16
+    movi    a8, 49
+    bgeu    a2, a8, .Lgw_done
+
+    movi    a8, GPIO_BASE
+    movi    a9, 32
+    bgeu    a2, a9, .Lgw_hi
+    movi    a9, 1
+    ssl     a2
+    sll     a9, a9
+    beqz    a3, .Lgw_lo_clr
+    s32i    a9, a8, GPIO_OUT_W1TS_OFF
+    memw
+    retw.n
+.Lgw_lo_clr:
+    s32i    a9, a8, GPIO_OUT_W1TC_OFF
+    memw
+    retw.n
+
+.Lgw_hi:
+    addi    a10, a2, -32
+    movi    a9, 1
+    ssl     a10
+    sll     a9, a9
+    beqz    a3, .Lgw_hi_clr
+    s32i    a9, a8, GPIO_OUT1_W1TS_OFF
+    memw
+    retw.n
+.Lgw_hi_clr:
+    s32i    a9, a8, GPIO_OUT1_W1TC_OFF
+    memw
+.Lgw_done:
+    retw.n
+    .size hal_gpio_write, .-hal_gpio_write
+
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_gpio_read(u32 pin)
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_gpio_read
+    .type hal_gpio_read, @function
+hal_gpio_read:
+    entry   sp, 16
+    movi    a8, 49
+    bgeu    a2, a8, .Lgr_zero
+
+    movi    a8, GPIO_BASE
+    movi    a9, 32
+    bgeu    a2, a9, .Lgr_hi
+    l32i    a10, a8, GPIO_IN_OFF
+    ssr     a2
+    srl     a10, a10
+    extui   a2, a10, 0, 1
+    retw.n
+.Lgr_hi:
+    addi    a11, a2, -32
+    l32i    a10, a8, GPIO_IN1_OFF
+    ssr     a11
+    srl     a10, a10
+    extui   a2, a10, 0, 1
+    retw.n
+.Lgr_zero:
+    movi    a2, 0
+    retw.n
+    .size hal_gpio_read, .-hal_gpio_read
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_spi_init(void)
+ *   Configures ESP32-S3 GPSPI2 (0x60024000) and SX1262 control pins.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_spi_init
+    .type hal_spi_init, @function
+hal_spi_init:
+    entry   sp, 32
+
+    /* Enable SPI2 clock & release reset in SYSTEM_PERIP_CLK_EN0 / RST_EN0 */
+    movi    a4, SYSTEM_BASE
+    l32i    a8, a4, 0x18            /* SYSTEM_PERIP_CLK_EN0_REG */
+    movi    a9, (1 << 6)            /* SPI2_CLK_EN */
+    or      a8, a8, a9
+    s32i    a8, a4, 0x18
+    l32i    a8, a4, 0x20            /* SYSTEM_PERIP_RST_EN0_REG */
+    movi    a10, -1
+    xor     a9, a9, a10
+    and     a8, a8, a9
+    s32i    a8, a4, 0x20
+    memw
+
+    movi    a4, g_board_cfg
+
+    /* Radio NSS (output HIGH), RESET (output HIGH), BUSY (input), DIO1 (input) */
+    l8ui    a10, a4, BCFG_OFF_RADIO_NSS
+    movi    a11, 1
+    call8   hal_gpio_write
+    l8ui    a10, a4, BCFG_OFF_RADIO_NSS
+    call8   hal_gpio_set_output
+
+    l8ui    a10, a4, BCFG_OFF_RADIO_RST
+    movi    a11, 1
+    call8   hal_gpio_write
+    l8ui    a10, a4, BCFG_OFF_RADIO_RST
+    call8   hal_gpio_set_output
+
+    l8ui    a10, a4, BCFG_OFF_RADIO_BUSY
+    movi    a11, 0
+    call8   hal_gpio_set_input
+
+    l8ui    a10, a4, BCFG_OFF_RADIO_DIO1
+    movi    a11, 0
+    call8   hal_gpio_set_input
+
+    /* SCK output routed to SIG_FSPICLK_OUT (101) */
+    l8ui    a5, a4, BCFG_OFF_SPI_SCK
+    mov     a10, a5
+    call8   hal_gpio_set_output
+    movi    a8, GPIO_BASE + GPIO_FUNC_OUT_SEL_OFF
+    addx4   a8, a5, a8
+    movi    a9, SIG_FSPICLK_OUT
+    s32i    a9, a8, 0
+
+    /* MOSI output routed to SIG_FSPID_OUT (103) */
+    l8ui    a5, a4, BCFG_OFF_SPI_MOSI
+    mov     a10, a5
+    call8   hal_gpio_set_output
+    movi    a8, GPIO_BASE + GPIO_FUNC_OUT_SEL_OFF
+    addx4   a8, a5, a8
+    movi    a9, SIG_FSPID_OUT
+    s32i    a9, a8, 0
+
+    /* MISO input routed to SIG_FSPIQ_IN (102) */
+    l8ui    a5, a4, BCFG_OFF_SPI_MISO
+    mov     a10, a5
+    movi    a11, 0
+    call8   hal_gpio_set_input
+    movi    a8, GPIO_BASE + GPIO_FUNC_IN_SEL_OFF + (SIG_FSPIQ_IN * 4)
+    movi    a9, (1 << 6)            /* SIG_IN_SEL = 1 (GPIO Matrix) */
+    or      a9, a9, a5
+    s32i    a9, a8, 0
+
+    /* Configure GPSPI2 (0x60024000) Master Mode 0, 4 MHz (80MHz / 20) */
+    movi    a5, GPSPI2_BASE
+    movi    a8, 0x03                /* CLK_EN | MST_CLK_ACTIVE */
+    s32i    a8, a5, SPI_CLK_GATE_OFF
+    movi    a8, 0x00241001          /* pre=9, cnt_n=1, cnt_h=0, cnt_l=1 -> 4 MHz */
+    s32i    a8, a5, SPI_CLOCK_OFF
+    movi    a8, 0x18000001          /* DOUTDIN | USR_MOSI | USR_MISO */
+    s32i    a8, a5, SPI_USER_OFF
+    movi    a8, 0
+    s32i    a8, a5, SPI_CTRL_OFF
+    s32i    a8, a5, SPI_USER1_OFF
+    s32i    a8, a5, SPI_USER2_OFF
+    movi    a8, 0x3F                /* disable HW CS lines (SW NSS) */
+    s32i    a8, a5, SPI_MISC_OFF
+    memw
+
+    /* Apply config via SPI_UPDATE (bit 23) */
+    movi    a8, (1 << 23)
+    s32i    a8, a5, SPI_CMD_OFF
+    memw
+.Lspi_init_upd:
+    l32i    a8, a5, SPI_CMD_OFF
+    bbsi    a8, 23, .Lspi_init_upd
+
+    retw.n
+    .size hal_spi_init, .-hal_spi_init
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len)
+ *   a2 = tx (may be NULL -> sends 0s), a3 = rx (may be NULL), a4 = len
+ *   Asserts NSS low, executes 64-byte chunked GPSPI2 transfers, releases NSS.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_spi_xfer
+    .type hal_spi_xfer, @function
+hal_spi_xfer:
+    entry   sp, 32
+
+    beqz    a4, .Lxfer_ret
+
+    /* Assert NSS LOW */
+    movi    a5, g_board_cfg
+    l8ui    a10, a5, BCFG_OFF_RADIO_NSS
+    movi    a11, 0
+    call8   hal_gpio_write
+
+    movi    a5, GPSPI2_BASE
+
+.Lxfer_chunk:
+    beqz    a4, .Lxfer_done
+    mov     a6, a4
+    movi    a8, 64
+    bgeu    a8, a6, .Lxfer_clen_ok
+    mov     a6, a8                  /* chunk = min(rem, 64) */
+.Lxfer_clen_ok:
+
+    /* Load TX FIFO words SPI_W0..W15 */
+    movi    a7, 0                   /* byte offset within chunk */
+    addi    a8, a5, SPI_W0_OFF      /* FIFO word ptr */
+.Lxfer_pack:
+    bgeu    a7, a6, .Lxfer_go
+    movi    a9, 0                   /* word = 0 */
+    movi    a10, 0                  /* byte_in_word = 0..3 */
+.Lxfer_pbyte:
+    add     a11, a7, a10
+    bgeu    a11, a6, .Lxfer_pstore
+    beqz    a2, .Lxfer_pnext
+    add     a12, a2, a11
+    l8ui    a13, a12, 0
+    slli    a14, a10, 3
+    ssl     a14
+    sll     a13, a13
+    or      a9, a9, a13
+.Lxfer_pnext:
+    addi    a10, a10, 1
+    movi    a11, 4
+    bltu    a10, a11, .Lxfer_pbyte
+.Lxfer_pstore:
+    s32i    a9, a8, 0
+    addi    a8, a8, 4
+    addi    a7, a7, 4
+    j       .Lxfer_pack
+
+.Lxfer_go:
+    /* Set bit length = (chunk * 8) - 1 */
+    slli    a8, a6, 3
+    addi    a8, a8, -1
+    s32i    a8, a5, SPI_MS_DLEN_OFF
+    memw
+
+    /* Trigger UPDATE then USR */
+    movi    a8, (1 << 23)
+    s32i    a8, a5, SPI_CMD_OFF
+    memw
+.Lxfer_wupd:
+    l32i    a8, a5, SPI_CMD_OFF
+    bbsi    a8, 23, .Lxfer_wupd
+
+    movi    a8, (1 << 24)
+    s32i    a8, a5, SPI_CMD_OFF
+    memw
+.Lxfer_wusr:
+    l32i    a8, a5, SPI_CMD_OFF
+    bbsi    a8, 24, .Lxfer_wusr
+
+    /* Unpack RX FIFO if rx != NULL */
+    beqz    a3, .Lxfer_adv
+    movi    a7, 0
+    addi    a8, a5, SPI_W0_OFF
+.Lxfer_unpack:
+    bgeu    a7, a6, .Lxfer_adv
+    l32i    a9, a8, 0
+    movi    a10, 0
+.Lxfer_ubyte:
+    add     a11, a7, a10
+    bgeu    a11, a6, .Lxfer_unext_w
+    slli    a14, a10, 3
+    ssr     a14
+    srl     a12, a9
+    add     a13, a3, a11
+    s8i     a12, a13, 0
+    addi    a10, a10, 1
+    movi    a11, 4
+    bltu    a10, a11, .Lxfer_ubyte
+.Lxfer_unext_w:
+    addi    a8, a8, 4
+    addi    a7, a7, 4
+    j       .Lxfer_unpack
+
+.Lxfer_adv:
+    beqz    a2, .Lxfer_adv_rx
+    add     a2, a2, a6
+.Lxfer_adv_rx:
+    beqz    a3, .Lxfer_adv_cnt
+    add     a3, a3, a6
+.Lxfer_adv_cnt:
+    sub     a4, a4, a6
+    j       .Lxfer_chunk
+
+.Lxfer_done:
+    /* Deassert NSS HIGH */
+    movi    a5, g_board_cfg
+    l8ui    a10, a5, BCFG_OFF_RADIO_NSS
+    movi    a11, 1
+    call8   hal_gpio_write
+
+.Lxfer_ret:
+    retw.n
+    .size hal_spi_xfer, .-hal_spi_xfer
+
+
+/* ----------------------------------------------------------------------------
+ * Radio Control & Heltec V4 FEM (GC1109 / KCT8103L) Callbacks
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_radio_reset
+    .type hal_radio_reset, @function
+hal_radio_reset:
+    entry   sp, 32
+    movi    a4, g_board_cfg
+    l8ui    a10, a4, BCFG_OFF_RADIO_RST
+    mov     a11, a2
+    call8   hal_gpio_write
+    retw.n
+    .size hal_radio_reset, .-hal_radio_reset
+
+    .align 4
+    .global hal_radio_busy
+    .type hal_radio_busy, @function
+hal_radio_busy:
+    entry   sp, 32
+    movi    a4, g_board_cfg
+    l8ui    a10, a4, BCFG_OFF_RADIO_BUSY
+    call8   hal_gpio_read
+    mov     a2, a10
+    retw.n
+    .size hal_radio_busy, .-hal_radio_busy
+
+/* void hal_radio_fem_init(void): powers LDO, detects GC1109 vs KCT8103L, sets RX */
+    .align 4
+    .global hal_radio_fem_init
+    .type hal_radio_fem_init, @function
+hal_radio_fem_init:
+    entry   sp, 32
+    movi    a4, g_board_cfg
+    l8ui    a5, a4, BCFG_OFF_FEM_LDO
+    movi    a8, 0xFF
+    beq     a5, a8, .Lfemi_none
+
+    /* Enable FEM LDO (GPIO7 HIGH) + 1ms settle */
+    mov     a10, a5
+    movi    a11, 1
+    call8   hal_gpio_write
+    mov     a10, a5
+    call8   hal_gpio_set_output
+    movi    a10, 1
+    call8   hal_delay_ms
+
+    /* Probe FEM CSD (GPIO2) idle pull: LOW=GC1109(0), HIGH=KCT8103L(1) */
+    l8ui    a6, a4, BCFG_OFF_FEM_CSD
+    mov     a10, a6
+    movi    a11, 0
+    call8   hal_gpio_set_input
+    movi    a10, 1
+    call8   hal_delay_ms
+    mov     a10, a6
+    call8   hal_gpio_read
+    movi    a8, g_fem_kind
+    s32i    a10, a8, 0
+    mov     a7, a10                 /* a7 = fem_kind */
+
+    /* Drive CSD HIGH (FEM enabled) */
+    mov     a10, a6
+    movi    a11, 1
+    call8   hal_gpio_write
+    mov     a10, a6
+    call8   hal_gpio_set_output
+
+    /* Configure control pin (GC1109 CPS=46 or KCT8103L CTX=5) LOW for RX */
+    l8ui    a5, a4, BCFG_OFF_FEM_CPS
+    beqz    a7, .Lfemi_ctl
+    l8ui    a5, a4, BCFG_OFF_FEM_CTX
+.Lfemi_ctl:
+    mov     a10, a5
+    movi    a11, 0
+    call8   hal_gpio_write
+    mov     a10, a5
+    call8   hal_gpio_set_output
+
+.Lfemi_none:
+    retw.n
+    .size hal_radio_fem_init, .-hal_radio_fem_init
+
+/* void hal_radio_fem_mode(u32 mode): 0=off, 1=rx, 2=tx */
+    .align 4
+    .global hal_radio_fem_mode
+    .type hal_radio_fem_mode, @function
+hal_radio_fem_mode:
+    entry   sp, 32
+    movi    a4, g_board_cfg
+    l8ui    a5, a4, BCFG_OFF_FEM_CSD
+    movi    a8, 0xFF
+    beq     a5, a8, .Lfemm_done
+
+    movi    a8, g_fem_kind
+    l32i    a8, a8, 0
+    l8ui    a6, a4, BCFG_OFF_FEM_CPS
+    beqz    a8, .Lfemm_switch
+    l8ui    a6, a4, BCFG_OFF_FEM_CTX
+
+.Lfemm_switch:
+    beqz    a2, .Lfemm_off
+    movi    a8, 2
+    beq     a2, a8, .Lfemm_tx
+
+    /* RX mode (1): CSD=1, CTL=0 */
+    mov     a10, a5
+    movi    a11, 1
+    call8   hal_gpio_write
+    mov     a10, a6
+    movi    a11, 0
+    call8   hal_gpio_write
+    retw.n
+
+.Lfemm_tx:
+    /* TX mode (2): CSD=1, CTL=1 */
+    mov     a10, a5
+    movi    a11, 1
+    call8   hal_gpio_write
+    mov     a10, a6
+    movi    a11, 1
+    call8   hal_gpio_write
+    retw.n
+
+.Lfemm_off:
+    mov     a10, a5
+    movi    a11, 0
+    call8   hal_gpio_write
+    mov     a10, a6
+    movi    a11, 0
+    call8   hal_gpio_write
+
+.Lfemm_done:
+    retw.n
+    .size hal_radio_fem_mode, .-hal_radio_fem_mode
