@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="docs/images/hero-banner.jpg" alt="OMCASM — 100% Pure Hand-Written Assembly MeshCore" width="100%" />
+<img src="docs/images/hero-banner.jpg" alt="OMCASM — Bare-Metal Assembly MeshCore Firmware" width="100%" />
 
 <br />
 
-# 🦊 OMCASM — Open MeshCore in 100% Pure Assembly
+# 🦊 OMCASM — Open MeshCore in Pure Assembly
 
-**Полная прошивка [MeshCore v1.18](https://github.com/meshcore-dev/MeshCore) / [meshcore-rs v0.9.0-dev.28](https://github.com/cm4ker/meshcore-rs), написанная с нуля вручную на чистом ассемблере сразу под 3 процессорные архитектуры и 10 аппаратных плат.**
+**Полная прошивка [MeshCore v1.18](https://github.com/meshcore-dev/MeshCore) / [meshcore-rs v0.9.0-dev.28](https://github.com/cm4ker/meshcore-rs), реализованная с нуля на чистом ассемблере сразу под 3 процессорные архитектуры и 10 аппаратных плат.**
 
 [![Pure Assembly](https://img.shields.io/badge/Language-100%25_Pure_Assembly-00d8ff?style=for-the-badge&logo=assemblyscript&logoColor=white)](#архитектура-и-структура-исходников)
 [![Zero C/C++/Rust](https://img.shields.io/badge/C_%2F_C%2B%2B_%2F_Rust-0_Lines-ff5f56?style=for-the-badge)](#архитектура-и-структура-исходников)
