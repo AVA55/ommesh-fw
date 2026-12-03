@@ -32,13 +32,38 @@ def load_segments(path):
     return sorted(segs)
 
 
-def flat_image(segments, chip=NRF52840_CHIP):
+def crc16(data, init=0xFFFF):
+    """Nordic's crc16_compute (CRC-16/CCITT-FALSE), matching meshcore_rust/tools/uf2/elf2uf2.py."""
+    crc = init
+    for b in data:
+        crc = ((crc >> 8) | (crc << 8)) & 0xFFFF
+        crc ^= b
+        crc ^= (crc & 0xFF) >> 4
+        crc ^= (crc << 12) & 0xFFFF
+        crc ^= ((crc & 0xFF) << 5) & 0xFFFF
+    return crc
+
+
+def flat_image(segments, chip=NRF52840_CHIP, zero_crc=False):
     start = segments[0][0]
     end = max(a + len(b) for a, b in segments)
     app = bytearray(b"\xff" * (end - start))
     for addr, blob in segments:
         app[addr - start : addr - start + len(blob)] = blob
     app += b"\xff" * (-len(app) % 4)
+    if zero_crc:
+        app_len = len(app) + 4
+        hdr = TRAILER_MAGIC + struct.pack("<III", app_len, start, chip) + bytes(12)
+        h_base = hashlib.sha256(app)
+        crc_base = crc16(app)
+        for nonce in range(1 << 20):
+            pad = struct.pack("<I", nonce)
+            h = h_base.copy()
+            h.update(pad)
+            trailer = hdr + h.digest()
+            if crc16(pad + trailer, crc_base) == 0:
+                return bytes(app + pad + trailer), start
+        raise RuntimeError("failed to find zero-CRC padding nonce")
     trailer = (
         TRAILER_MAGIC
         + struct.pack("<III", len(app), start, chip)
@@ -79,11 +104,12 @@ def main():
     ap.add_argument("uf2")
     ap.add_argument("--bin", dest="bin_out")
     ap.add_argument("--family", type=lambda x: int(x, 0), default=NRF52840_FAMILY)
+    ap.add_argument("--zero-crc", action="store_true", help="Pad so Nordic CRC-16 of image == 0x0000")
     args = ap.parse_args()
 
     segs = load_segments(args.elf)
     assert segs, "No PT_LOAD segments in ELF"
-    img, start = flat_image(segs)
+    img, start = flat_image(segs, zero_crc=args.zero_crc)
     uf2 = to_uf2([(start, img)], args.family)
     open(args.uf2, "wb").write(uf2)
     if args.bin_out:

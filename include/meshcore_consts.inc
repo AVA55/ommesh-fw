@@ -334,3 +334,182 @@
 .equ ROUTE_FORWARD_FLOOD,       2
 .equ ROUTE_FORWARD_DIRECT,      3
 .equ ROUTE_FORWARD_TRACE,       4
+
+/* ============================================================================
+ * Phase 2 — Full meshcore-rs (0.9.0-dev.28) Constants & Wire Formats
+ * ============================================================================ */
+
+/* --- meshcore-rs Wire Board IDs (crates/meshcore/src/release.rs) --- */
+.equ MCRS_BOARD_HELTEC_V4,          1
+.equ MCRS_BOARD_HELTEC_V3,          2
+.equ MCRS_BOARD_XIAO_C6,            3
+.equ MCRS_BOARD_T_ECHO,             4
+.equ MCRS_BOARD_PROMICRO,           5
+.equ MCRS_BOARD_HELTEC_PAPER,       6
+.equ MCRS_BOARD_HELTEC_T114,        7
+.equ MCRS_BOARD_T3S3,               8
+.equ MCRS_BOARD_HELTEC_T096,        9
+.equ MCRS_BOARD_HELTEC_MESH_POCKET, 10
+
+.equ MCRS_ROLE_REPEATER,            1
+.equ MCRS_ROLE_COMPANION,           2
+
+/* --- MCRS v3 Extension Protocol (crates/meshcore/src/mcrs.rs) --- */
+.equ MCRS_VERSION,                  3
+.equ MCRS_OPCODE,                   0x70
+.equ MCRS_PUSH_OPCODE,              0xE0
+.equ MCRS_SUB_INFO,                 0x00
+.equ MCRS_SUB_SEND_PEER_DATA,       0x01
+.equ MCRS_SUB_SYNC_PEER_DATA,       0x02
+.equ MCRS_SUB_PEER_DATA_WAITING,    0x03
+.equ MCRS_SUB_ACL_PAGE,             0x04
+.equ MCRS_MAX_PEER_DATA_LEN,        150
+.equ MC_TXT_TYPE_PEER_DATA,         0x38
+
+/* MCRS capability bitmask */
+.equ MCRS_CAP_SCREEN,               (1 << 0)
+.equ MCRS_CAP_LED,                  (1 << 1)
+.equ MCRS_CAP_BUZZER,               (1 << 2)
+.equ MCRS_CAP_GPS,                  (1 << 3)
+.equ MCRS_CAP_WIFI,                 (1 << 4)
+.equ MCRS_CAP_FEM_LNA,              (1 << 5)
+.equ MCRS_CAP_ADC_MULT,             (1 << 6)
+.equ MCRS_CAP_OTA,                  (1 << 7)
+.equ MCRS_CAP_ROLLBACK,             (1 << 8)
+.equ MCRS_CAP_TIMESYNC,             (1 << 9)
+.equ MCRS_CAP_SENSORS,              (1 << 10)
+.equ MCRS_CAP_ROOM,                 (1 << 11)
+.equ MCRS_CAP_BLE_OTA,              (1 << 12)
+.equ MCRS_CAP_WIFI_OTA,             (1 << 13)
+.equ MCRS_CAP_POWERSAVING,          (1 << 14)
+.equ MCRS_CAP_MQTT,                 (1 << 15)
+.equ MCRS_CAP_PEER_DATA,            (1 << 16)
+.equ MCRS_CAP_ACL_PAGES,            (1 << 17)
+
+/* --- OTA Protocol (crates/meshcore/src/ota.rs) --- */
+.equ OTA_SECTOR_SIZE,               4096
+.equ OTA_LORA_CHUNK_SIZE,           140
+.equ OTA_MAX_MISSING,               60
+.equ OTA_MAX_ENVELOPE,              1024
+.equ OTA_ESP_IMAGE_MAGIC,           0xE9
+.equ OTA_ESP_CHIP_ESP32S3,          0x0009
+.equ OTA_ESP_CHIP_ESP32C6,          0x000D
+.equ OTA_NRF_CHIP_NRF52840,         0x52840
+.equ OTA_NRF_TRAILER_LEN,           64
+
+.equ REQ_TYPE_OTA_BEGIN,            0xF0
+.equ REQ_TYPE_OTA_DATA,             0xF1
+.equ REQ_TYPE_OTA_STATUS,           0xF2
+.equ REQ_TYPE_OTA_COMMIT,           0xF3
+.equ REQ_TYPE_OTA_ABORT,            0xF4
+.equ REQ_TYPE_OTA_INFO,             0xF5
+.equ REQ_TYPE_OTA_MANIFEST,         0xF6
+
+.equ OTA_FLAG_ZLIB,                 (1 << 0)
+.equ OTA_FLAG_DELTA,                (1 << 1)
+.equ OTA_FLAG_CRC32,                (1 << 2)
+.equ OTA_COMMIT_ALLOW_NO_ROLLBACK,  (1 << 0)
+
+.equ OTA_ERR_OK,                    0
+.equ OTA_ERR_NO_TARGET,             1
+.equ OTA_ERR_TOO_LARGE,             2
+.equ OTA_ERR_BAD_PARAMS,            3
+.equ OTA_ERR_NO_SESSION,            4
+.equ OTA_ERR_FLASH_ERROR,           5
+.equ OTA_ERR_INCOMPLETE,            6
+.equ OTA_ERR_HASH_MISMATCH,         7
+.equ OTA_ERR_BAD_IMAGE,             8
+.equ OTA_ERR_BASE_MISMATCH,         9
+.equ OTA_ERR_UNSIGNED,              10
+.equ OTA_ERR_UNTRUSTED,             11
+.equ OTA_ERR_WRONG_TARGET,          12
+.equ OTA_ERR_DOWNGRADE,             13
+.equ OTA_ERR_BAD_MANIFEST,          14
+.equ OTA_ERR_NO_ROLLBACK_SPACE,     15
+
+/* --- In-Place Plan Format (crates/inplace/src/lib.rs) --- */
+.equ INPLACE_PAGE,                  4096
+.equ INPLACE_VERSION,               1
+.equ INPLACE_FIXED_HDR,             60
+.equ INPLACE_OP_COPY,               1
+.equ INPLACE_OP_LITERAL,            2
+.equ INPLACE_REQ_LOG_OFF,           32
+
+/* --- Release Manifest Format (crates/meshcore/src/release.rs) --- */
+.equ MCFW_FORMAT,                   1
+.equ MCFW_FIXED_LEN,                53
+.equ MCFW_VERSION_MAX,              31
+.equ MCFW_MAX_SIGNATURES,           8
+.equ MCFW_MAX_ROOTS,                4
+.equ MCFW_FLAG_DEV,                 0x01
+
+/* --- Network Time Sync (crates/meshcore/src/timesync.rs) --- */
+.equ ANON_REQ_TYPE_TIME,            0x1E
+.equ FEAT1_TIME_SERVER,             0x4000
+.equ TIME_BEACON_DATA_TYPE,         0xFF01
+.equ TIME_TOKEN_LEN,                85
+.equ TIME_TOKEN_VERSION,            1
+.equ TIME_MAX_RTT_MS,               30000
+
+/* --- Companion & Repeater Bug-Fix Limits (0.9.0-dev.23..26) --- */
+.equ COMP_ACK_SLOTS,                32
+.equ COMP_FLOOD_GUARD_DEDUP,        32
+.equ COMP_FLOOD_GUARD_WINDOW_MS,    20000
+.equ COMP_SHORT_ROUTE_GUARD_MS,     180000
+.equ COMP_MAX_FRAME_SIZE,           176
+.equ RPTR_MAX_TRACE_HOPS,           63
+.equ RPTR_MAX_FLOOD_HOPS,           63
+.equ RPTR_SEEN_MIN,                 160
+.equ RPTR_SEEN_MAX,                 512
+.equ RPTR_PASS_MAX_FAILS,           10
+.equ RPTR_PASS_LOCKOUT_MS,          600000
+
+/* --- BLE ATT & SMP Opcodes (firmware/ble/src/) --- */
+.equ ATT_OP_ERROR_RSP,              0x01
+.equ ATT_OP_EXCHANGE_MTU_REQ,       0x02
+.equ ATT_OP_EXCHANGE_MTU_RSP,       0x03
+.equ ATT_OP_FIND_INFO_REQ,          0x04
+.equ ATT_OP_FIND_INFO_RSP,          0x05
+.equ ATT_OP_READ_BY_TYPE_REQ,       0x08
+.equ ATT_OP_READ_BY_TYPE_RSP,       0x09
+.equ ATT_OP_READ_REQ,               0x0A
+.equ ATT_OP_READ_RSP,               0x0B
+.equ ATT_OP_READ_BY_GROUP_REQ,      0x10
+.equ ATT_OP_READ_BY_GROUP_RSP,      0x11
+.equ ATT_OP_WRITE_REQ,              0x12
+.equ ATT_OP_WRITE_RSP,              0x13
+.equ ATT_OP_WRITE_CMD,              0x52
+.equ ATT_OP_HANDLE_VALUE_NTF,       0x1B
+
+.equ SMP_OP_PAIRING_REQ,            0x01
+.equ SMP_OP_PAIRING_RSP,            0x02
+.equ SMP_OP_PAIRING_CONFIRM,        0x03
+.equ SMP_OP_PAIRING_RANDOM,         0x04
+.equ SMP_OP_PAIRING_FAILED,         0x05
+.equ SMP_OP_PUBLIC_KEY,             0x0C
+.equ SMP_OP_DHKEY_CHECK,            0x0D
+.equ BLE_MAX_BONDS,                 4
+.equ BLE_LOCKOUT_BASE_MS,           60000
+.equ BLE_LOCKOUT_MAX_MS,            3600000
+
+/* --- CayenneLPP Data Types (crates/meshcore/src/lpp.rs) --- */
+.equ LPP_DIGITAL_IN,                0x00
+.equ LPP_ANALOG_IN,                 0x02
+.equ LPP_TEMPERATURE,               0x67
+.equ LPP_HUMIDITY,                  0x68
+.equ LPP_BAROMETER,                 0x73
+.equ LPP_VOLTAGE,                   0x74
+.equ LPP_CURRENT,                   0x75
+.equ LPP_POWER,                     0x80
+.equ LPP_GPS,                       0x88
+
+/* --- Crash Reset Codes (firmware/fw-core/src/crash.rs) --- */
+.equ CRASH_NONE,                    0
+.equ CRASH_HARDFAULT,               1
+.equ CRASH_WDT,                     2
+.equ CRASH_BROWNOUT,                3
+.equ CRASH_STACK_OVF,               4
+.equ CRASH_PANIC,                   5
+.equ CRASH_OTA_ROLLBACK,            6
+.equ CRASH_RADIO_HANG,              7
+.equ CRASH_FLASH_ERR,               8

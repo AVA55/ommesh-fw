@@ -158,7 +158,7 @@ def collect_board_sources(board: str, role: str):
     arch = cfg["arch"]
     arch_dir = ROOT / "arch" / arch
     srcs = []
-    for sub in ("crypto", "core", "hal"):
+    for sub in ("crypto", "core", "ota", "ble", "proto", "hal"):
         d = arch_dir / sub
         if d.exists():
             srcs.extend(sorted(d.glob("*.S")))
@@ -170,8 +170,30 @@ def collect_board_sources(board: str, role: str):
         srcs.append(app_file)
     board_dir = ROOT / "boards" / board
     if board_dir.exists():
-        srcs.extend(sorted(board_dir.glob("*.S")))
+        for f in sorted(board_dir.glob("*.S")):
+            if f.name != "installer.S":
+                srcs.append(f)
     return srcs
+
+
+def build_installer(board: str):
+    """Build standalone pure-ASM nRF52840 OTA installer (promicro @ 0xEA000, t-echo @ 0xED000)."""
+    inst_src = ROOT / "boards" / board / "installer.S"
+    inst_ld = ROOT / "boards" / board / "installer.ld"
+    if not inst_src.exists() or not inst_ld.exists():
+        return None
+    out_dir = ROOT / "build" / f"{board}-installer"
+    dist_dir = ROOT / "dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    obj = out_dir / "installer.o"
+    assemble("arm", inst_src, obj, defines=[f"BOARD_{board.upper().replace('-', '_')}=1"])
+    elf = dist_dir / f"{board}-installer.elf"
+    link_elf("arm", [obj], elf, ld_script=inst_ld)
+    bin_path = dist_dir / f"{board}-installer.bin"
+    run([LLVM_OBJCOPY, "-O", "binary", elf, bin_path])
+    print(f"[OK] {board}-installer (arm):")
+    print(size_elf("arm", elf))
+    return bin_path
 
 
 def build_board(board: str, role: str):
