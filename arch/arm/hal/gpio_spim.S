@@ -51,6 +51,10 @@ spim_tx_bounce:
     .align 2
 spim_rx_dummy:
     .space 264
+    .align 2
+    .global g_fem_lna_en
+g_fem_lna_en:
+    .word 0
 
     .text
 
@@ -340,10 +344,14 @@ hal_radio_fem_mode:
     pop     {r4-r5, pc}
 
 .Lfem_rx:
-    /* Mode 1: RX -> rxen=1 (ProMicro), fem_csd=1, fem_ctx=0 (T096 KCT8103L RX LNA) */
+    /* Mode 1: RX -> rxen=1 (ProMicro), fem_csd=1, fem_ctx=(g_fem_lna_en ? 0 : 1) on KCT8103L */
     ldrb    r0, [r5, #BCFG_RADIO_RXEN]; movs r1, #1; bl hal_gpio_write
     ldrb    r0, [r5, #BCFG_FEM_CSD];    movs r1, #1; bl hal_gpio_write
-    ldrb    r0, [r5, #BCFG_FEM_CTX];    movs r1, #0; bl hal_gpio_write
+    ldr     r1, =g_fem_lna_en
+    ldr     r1, [r1]
+    eor     r1, r1, #1
+    ands    r1, r1, #1
+    ldrb    r0, [r5, #BCFG_FEM_CTX];    bl hal_gpio_write
     pop     {r4-r5, pc}
 
 .Lfem_tx:

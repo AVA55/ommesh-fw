@@ -131,6 +131,7 @@ _start:
     bl      test_repeater_cli
     bl      test_companion_v14
     bl      test_sx1262_mock_spi
+    bl      test_companion_messaging
 
     ldr     r0, =t_failures
     ldr     r0, [r0]
@@ -1092,6 +1093,185 @@ test_sx1262_mock_spi:
     add     sp, sp, #8
     bl      report_test
     pop     {r4-r5, pc}
+    .ltorg
+
+/* ----------------------------------------------------------------------------
+ * Test 12: Companion Group (#test) + Direct (X25519) TX/RX & Auto-ACK Round-Trip
+ * ---------------------------------------------------------------------------- */
+    .type test_companion_messaging, %function
+    .thumb_func
+test_companion_messaging:
+    push    {r4-r7, lr}
+    sub     sp, sp, #12             /* 8B aligned (20 + 12 = 32) */
+    ldr     r4, =t_node
+    ldr     r5, =t_node2
+
+    /* Initialize Node A ("Comp1") and Node B ("Peer2") with real Ed25519 keypairs */
+    mov     r0, r4; movw r1, #NODE_STRUCT_SIZE; bl memzero
+    mov     r0, r5; movw r1, #NODE_STRUCT_SIZE; bl memzero
+    ldr     r0, =.Lv_seed_a
+    add     r1, r4, #NODE_OFF_PRV_KEY
+    add     r2, r4, #NODE_OFF_PUB_KEY
+    bl      mc_ed25519_from_seed
+    ldr     r0, =.Lv_seed_b
+    add     r1, r5, #NODE_OFF_PRV_KEY
+    add     r2, r5, #NODE_OFF_PUB_KEY
+    bl      mc_ed25519_from_seed
+    movs    r0, #'P'; strb r0, [r4, #(NODE_OFF_NAME + 0)]
+    movs    r0, #'K'; strb r0, [r4, #(NODE_OFF_NAME + 1)]
+    movs    r0, #'I'; strb r0, [r4, #(NODE_OFF_NAME + 2)]
+    movs    r0, #'O'; strb r0, [r4, #(NODE_OFF_NAME + 3)]
+    ldr     r0, =1796300500
+    str     r0, [r4, #NODE_OFF_RTC_SEC]
+    str     r0, [r5, #NODE_OFF_RTC_SEC]
+
+    /* 1. CMD_DEVICE_QUERY (sets app_ver = 3) + CMD_SET_CHANNEL(1, "#test", key16) */
+    movs    r0, #255; str r0, [sp, #0]
+    mov     r0, r4; ldr r1, =.Lf_dev_query; movs r2, #5; ldr r3, =t_buf2
+    bl      mc_companion_handle_frame
+
+    movs    r0, #255; str r0, [sp, #0]
+    mov     r0, r4; ldr r1, =.Lf_set_ch1; movs r2, #53; ldr r3, =t_buf2
+    bl      mc_companion_handle_frame
+    cmp     r0, #4
+    bne     .Lt12_fail
+    ldr     r6, =t_buf2
+    ldrb    r0, [r6, #3]
+    cmp     r0, #RESP_CODE_OK
+    bne     .Lt12_fail
+
+    /* 2. CMD_GET_CHANNEL(1) -> RESP_CODE_CHANNEL_INFO(18), idx=1, "#test" */
+    movs    r0, #255; str r0, [sp, #0]
+    mov     r0, r4; ldr r1, =.Lf_get_ch1; movs r2, #5; mov r3, r6
+    bl      mc_companion_handle_frame
+    cmp     r0, #53                 /* 3 + 50 */
+    bne     .Lt12_fail
+    ldrb    r0, [r6, #3]; cmp r0, #RESP_CODE_CHANNEL_INFO; bne .Lt12_fail
+    ldrb    r0, [r6, #4]; cmp r0, #1; bne .Lt12_fail
+
+    /* 3. CMD_SEND_CHANNEL_TXT_MSG on ch[1] ("#test"): "Privet!" */
+    movs    r0, #255; str r0, [sp, #0]
+    mov     r0, r4; ldr r1, =.Lf_send_ch1; movs r2, #17; mov r3, r6
+    bl      mc_companion_handle_frame
+    cmp     r0, #4
+    bne     .Lt12_fail
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    tst     r0, #NODE_FLAG_TX_PENDING
+    beq     .Lt12_fail
+
+    /* Encode g_comp_tx_pkt -> raw LoRa bytes -> parse into t_pkt -> receive on Node B! */
+    ldr     r0, =g_comp_tx_pkt
+    ldr     r1, =t_buf1
+    bl      mc_packet_encode
+    cmp     r0, #20
+    ble     .Lt12_fail
+    mov     r1, r0
+    ldr     r0, =t_buf1
+    ldr     r2, =t_pkt
+    bl      mc_packet_parse
+    cmp     r0, #1
+    bne     .Lt12_fail
+    /* Verify channel hash byte == 0xFC (SHA256(10..1f)[0]) */
+    ldr     r0, =t_pkt
+    ldrb    r0, [r0, #PKT_OFF_PAYLOAD]
+    cmp     r0, #0xFC
+    bne     .Lt12_fail
+
+    mov     r0, r5
+    ldr     r1, =t_pkt
+    mov     r2, r6
+    ldr     r3, =t_pkt2
+    bl      mc_companion_rx_packet
+    cmp     r0, #4                  /* '>' + [1,0] + [PUSH_CODE_MSG_WAITING=0x83] */
+    bne     .Lt12_fail
+    ldrb    r0, [r6, #3]
+    cmp     r0, #PUSH_CODE_MSG_WAITING
+    bne     .Lt12_fail
+
+    /* 4. CMD_SYNC_NEXT_MESSAGE -> V3 channel msg (17) + "PKIO: Privet!" */
+    movs    r0, #255; str r0, [sp, #0]
+    mov     r0, r5; ldr r1, =.Lf_sync_msg; movs r2, #4; mov r3, r6
+    bl      mc_companion_handle_frame
+    cmp     r0, #27                 /* 3 + 11(V3 hdr) + 13("PKIO: Privet!") */
+    bne     .Lt12_fail
+    ldrb    r0, [r6, #3]; cmp r0, #RESP_CODE_CHANNEL_MSG_V3; bne .Lt12_fail
+    ldrb    r0, [r6, #7]; cmp r0, #1; bne .Lt12_fail        /* chan_idx = 1 */
+    adds    r0, r6, #14
+    ldr     r1, =.Le_ch1_text
+    movs    r2, #13
+    bl      memeq
+    cmp     r0, #1
+    bne     .Lt12_fail
+
+    /* 5. Direct Message: register Node B in Node A's neighbors & vice versa, send DM + verify auto-ACK! */
+    movs    r0, #1
+    str     r0, [r4, #NODE_OFF_NEIGHBOR_COUNT]
+    str     r0, [r5, #NODE_OFF_NEIGHBOR_COUNT]
+    movs    r2, #0
+1:  add     r0, r5, #NODE_OFF_PUB_KEY; ldrb r1, [r0, r2]; add r0, r4, #NODE_OFF_NEIGHBORS; strb r1, [r0, r2]
+    add     r0, r4, #NODE_OFF_PUB_KEY; ldrb r1, [r0, r2]; add r0, r5, #NODE_OFF_NEIGHBORS; strb r1, [r0, r2]
+    adds    r2, r2, #1; cmp r2, #32; blo 1b
+
+    /* Build CMD_SEND_TXT_MSG frame dynamically in t_buf1 with Node B's 6-byte pubkey prefix */
+    ldr     r7, =t_buf1
+    movs    r0, #'<'; strb r0, [r7, #0]
+    movs    r0, #16;  strb r0, [r7, #1]
+    movs    r0, #0;   strb r0, [r7, #2]
+    movs    r0, #CMD_SEND_TXT_MSG; strb r0, [r7, #3]
+    movs    r0, #0;   strb r0, [r7, #4]     /* TXT_TYPE_PLAIN */
+    movs    r0, #0;   strb r0, [r7, #5]     /* attempt = 0 */
+    movs    r0, #1;   strb r0, [r7, #6]     /* ts = 1 */
+    movs    r0, #0;   strb r0, [r7, #7]; strb r0, [r7, #8]; strb r0, [r7, #9]
+    movs    r2, #0
+2:  add     r0, r5, #NODE_OFF_PUB_KEY; ldrb r1, [r0, r2]; adds r3, r2, #10; strb r1, [r7, r3]
+    adds    r2, r2, #1; cmp r2, #6; blo 2b
+    movs    r0, #'Y'; strb r0, [r7, #16]
+    movs    r0, #'o'; strb r0, [r7, #17]
+    movs    r0, #'!'; strb r0, [r7, #18]
+
+    movs    r0, #0; bl mc_ack_table_init
+    movs    r0, #255; str r0, [sp, #0]
+    mov     r0, r4; mov r1, r7; movs r2, #19; mov r3, r6
+    bl      mc_companion_handle_frame
+    cmp     r0, #13                 /* 3 + [RESP_CODE_SENT=6, 0, ack4, timeout4] */
+    bne     .Lt12_fail
+    ldrb    r0, [r6, #3]; cmp r0, #RESP_CODE_SENT; bne .Lt12_fail
+
+    /* Deliver g_comp_tx_pkt to Node B -> decrypts DM + produces auto-ACK in t_pkt2! */
+    mov     r0, r5
+    ldr     r1, =g_comp_tx_pkt
+    mov     r2, r6
+    ldr     r3, =t_pkt2
+    bl      mc_companion_rx_packet
+    cmp     r0, #4
+    bne     .Lt12_fail
+    ldr     r0, =t_pkt2
+    ldrh    r0, [r0, #PKT_OFF_PAYLOAD_LEN]
+    cmp     r0, #4
+    bne     .Lt12_fail
+
+    /* Deliver auto-ACK t_pkt2 back to Node A -> emits PUSH_CODE_SEND_CONFIRMED (0x82)! */
+    mov     r0, r4
+    ldr     r1, =t_pkt2
+    mov     r2, r6
+    movs    r3, #0
+    bl      mc_companion_rx_packet
+    cmp     r0, #12
+    bne     .Lt12_fail
+    ldrb    r0, [r6, #3]
+    cmp     r0, #PUSH_CODE_SEND_CONFIRMED
+    bne     .Lt12_fail
+
+    movs    r0, #1
+    b       .Lt12_done
+.Lt12_fail:
+    movs    r0, #0
+.Lt12_done:
+    add     sp, sp, #12
+    ldr     r1, =.Ln_t12
+    bl      report_test
+    pop     {r4-r7, pc}
+    .ltorg
 
 
     .section .rodata
@@ -1118,6 +1298,7 @@ test_sx1262_mock_spi:
 .Ln_t11_tx:   .asciz "sx1262_tx"
 .Ln_t11_poll: .asciz "sx1262_poll_rx"
 .Ln_t11_cad:  .asciz "sx1262_cad"
+.Ln_t12:      .asciz "companion_grp_and_dm_tx_rx_ack"
 
 .Lv_pkt_flood:  .byte 0x09, 0x03, 0xAA, 0xBB, 0xCC, 1, 2, 3, 4, 5
 .Lv_pkt_tc:     .byte 0x10, 0x34, 0x12, 0xCD, 0xAB, 0x41, 7, 8, 9
@@ -1151,5 +1332,14 @@ test_sx1262_mock_spi:
 .Lf_get_time:   .byte '<', 1, 0, CMD_GET_DEVICE_TIME
 .Lf_set_name:   .byte '<', 6, 0, CMD_SET_ADVERT_NAME, 'C', 'o', 'm', 'p', '1'
 .Le_comp_name:  .asciz "Comp1"
+.Lf_set_ch1:
+    .byte '<', 50, 0, CMD_SET_CHANNEL, 1
+    .ascii "#test"
+    .space 27, 0
+    .byte 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f
+.Lf_get_ch1:    .byte '<', 2, 0, CMD_GET_CHANNEL, 1
+.Lf_send_ch1:   .byte '<', 14, 0, CMD_SEND_CHANNEL_TXT_MSG, 0, 1, 0x10, 0x20, 0x30, 0x40, 'P','r','i','v','e','t','!'
+.Lf_sync_msg:   .byte '<', 1, 0, CMD_SYNC_NEXT_MESSAGE
+.Le_ch1_text:   .ascii "PKIO: Privet!"
 
 .Lv_tx_sample:  .byte 0x09, 0x00, 0xDE, 0xAD, 0xBE

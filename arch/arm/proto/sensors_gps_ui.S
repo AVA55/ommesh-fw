@@ -1953,10 +1953,45 @@ _ui_draw_utf8:
     ldrb    r0, [r7], #1
     cmp     r0, #0; beq .Ldu_done
 
-    /* Check UTF-8 2-byte Cyrillic (0xD0 / 0xD1) */
+    /* Check UTF-8 2-byte Cyrillic (0xD0 / 0xD1), 3-byte (0xE0..0xEF), 4-byte emoji (0xF0..0xF7) */
     cmp     r0, #0xD0; beq .Ldu_d0
     cmp     r0, #0xD1; beq .Ldu_d1
+    cmp     r0, #0xF0
+    blo     .Ldu_chk_e0
+    cmp     r0, #0xF7
+    bhi     .Ldu_unk
+    /* 4-byte UTF-8 emoji (e.g. 🔥): skip up to 3 continuation bytes (0x80..0xBF) and draw flame */
+    movs    r2, #3
+.Ldu_skip4:
+    ldrb    r1, [r7]
+    and     r1, r1, #0xC0
+    cmp     r1, #0x80
+    bne     1f
+    adds    r7, r7, #1
+    subs    r2, r2, #1
+    bne     .Ldu_skip4
+1:
+    ldr     r3, =.Lglyph_flame_5x7
+    b       .Ldu_blit
 
+.Ldu_chk_e0:
+    cmp     r0, #0xE0
+    blo     .Ldu_chk_ascii
+    cmp     r0, #0xEF
+    bhi     .Ldu_unk
+    /* 3-byte UTF-8 symbol: skip up to 2 continuation bytes */
+    movs    r2, #2
+.Ldu_skip3:
+    ldrb    r1, [r7]
+    and     r1, r1, #0xC0
+    cmp     r1, #0x80
+    bne     .Ldu_unk
+    adds    r7, r7, #1
+    subs    r2, r2, #1
+    bne     .Ldu_skip3
+    b       .Ldu_unk
+
+.Ldu_chk_ascii:
     /* Printable ASCII 0x20..0x7E */
     cmp     r0, #0x20; blo .Ldu_unk
     cmp     r0, #0x7E; bhi .Ldu_unk
@@ -2238,7 +2273,46 @@ mc_ui_render:
     bl      _ui_draw_utf8
     b       .Luir_done
 
-.Lcp_p1: /* Messages */
+.Lcp_p1: /* Messages: show last received message if present, else unread / ПУСТО */
+    ldr     r3, =g_last_msg_text
+    cmp     r3, #0
+    beq     .Lcp_p1_cnt
+    ldrb    r0, [r3, #0]
+    cbz     r0, .Lcp_p1_cnt
+    /* Row y=16: channel / sender name */
+    ldr     r3, =g_last_msg_from
+    cmp     r3, #0
+    beq     1f
+    mov     r0, r7; movs r1, #0; movs r2, #16
+    bl      _ui_draw_utf8
+1:
+    /* Row y=28 & y=40: message text lines */
+    ldr     r3, =g_last_msg_text
+    mov     r0, r7; movs r1, #0; movs r2, #28
+    bl      _ui_draw_utf8
+    /* Check if longer than 20 bytes -> draw continuation at y=40 */
+    ldr     r3, =g_last_msg_text
+    movs    r1, #0
+2:  cmp     r1, #20; bhs 3f
+    ldrb    r0, [r3, r1]; cmp r0, #0; beq .Luir_done
+    adds    r1, r1, #1; b 2b
+3:
+    /* Advance to UTF-8 lead boundary */
+4:  ldrb    r0, [r3, r1]
+    cmp     r0, #0
+    beq     .Luir_done
+    and     r0, r0, #0xC0
+    cmp     r0, #0x80
+    bne     5f
+    adds    r1, r1, #1
+    b       4b
+5:
+    adds    r3, r3, r1
+    mov     r0, r7; movs r1, #0; movs r2, #40
+    bl      _ui_draw_utf8
+    b       .Luir_done
+
+.Lcp_p1_cnt:
     ldrb    r0, [r4, #UI_OFF_UNREAD]
     cmp     r0, #0
     bne     1f
@@ -2334,6 +2408,10 @@ mc_ui_render:
 .Ls_ui_rptr_hint: .asciz "[\xD0\xA3\xD0\x94\xD0\x95\xD0\xA0\xD0\x96] \xD0\x92\xD0\xAB\xD0\x9A\xD0\x9B" /* [УДЕРЖ] ВЫКЛ */
 .Ls_ui_off_hint:  .asciz "[\xD0\xA3\xD0\x94\xD0\x95\xD0\xA0\xD0\x96] \xD0\x92\xD0\xAB\xD0\x9A\xD0\x9B"
 .Ls_ui_adv_hint:  .asciz "[\xD0\xA3\xD0\x94\xD0\x95\xD0\xA0\xD0\x96] \xD0\x9E\xD0\xA2\xD0\x9F\xD0\xA0" /* [УДЕРЖ] ОТПР */
+.Lglyph_flame_5x7: .byte 0x30,0x78,0x7E,0x7D,0x30  /* 5x7 pixel flame icon */
+
+    .weak g_last_msg_from
+    .weak g_last_msg_text
 
 /* 5x7 ASCII Font (0x20..0x7E, 95 chars x 5 bytes, column-major, bit0=top row) */
 .Lfont_ascii_5x7:

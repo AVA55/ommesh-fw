@@ -844,6 +844,133 @@ mc_storage_save_pair_safe:
     .size mc_storage_save_pair_safe, . - mc_storage_save_pair_safe
 
 
+/* i32 mc_storage_load_pair_safe(const FlashOps *fl, u32 sec0, u32 sec1, u8 *out, u32 out_cap)
+ * Args: r0=fl, r1=sec0, r2=sec1, r3=out, [sp+0]=out_cap
+ * Probes both sectors with _pair_read_slot, chooses valid slot with highest seq,
+ * reads data into out, and returns exact byte length (>=0), or -1 if absent/error.
+ */
+    .global mc_storage_load_pair_safe
+    .type mc_storage_load_pair_safe, %function
+    .thumb_func
+mc_storage_load_pair_safe:
+    push    {r4-r10, lr}            /* 32 bytes -> out_cap at [sp + 32 + 24 = 56] */
+    sub     sp, sp, #24             /* sp+0..15: hdr16, sp+16: seq0, sp+20: seq1; 56B (8B aligned) */
+    mov     r4, r0                  /* fl */
+    mov     r5, r1                  /* sec0 */
+    mov     r6, r2                  /* sec1 */
+    mov     r7, r3                  /* out */
+    ldr     r8, [sp, #56]           /* out_cap */
+
+    mov     r0, r4
+    mov     r1, r5
+    add     r2, sp, #16
+    bl      _pair_read_slot
+    mov     r9, r0                  /* status0 */
+
+    mov     r0, r4
+    mov     r1, r6
+    add     r2, sp, #20
+    bl      _pair_read_slot
+    mov     r10, r0                 /* status1 */
+
+    cmp     r9, #2
+    bne     .Llp_chk_s1
+    cmp     r10, #2
+    bne     .Llp_use_s0
+    ldr     r0, [sp, #16]
+    ldr     r1, [sp, #20]
+    cmp     r1, r0
+    bhi     .Llp_use_s1
+.Llp_use_s0:
+    mov     r9, r5
+    b       .Llp_read
+.Llp_chk_s1:
+    cmp     r10, #2
+    bne     .Llp_fail
+.Llp_use_s1:
+    mov     r9, r6
+
+.Llp_read:
+    ldr     r0, [r4, #FL_OFF_CTX]
+    mov     r1, r9
+    mov     r2, sp
+    movs    r3, #SFS_HEADER
+    ldr     r12, [r4, #FL_OFF_READ]
+    blx     r12
+    cbnz    r0, .Llp_fail
+
+    ldr     r6, [sp, #8]            /* data len */
+    cmp     r6, r8
+    bhi     .Llp_fail
+    cbz     r6, .Llp_ok
+
+    ldr     r0, [r4, #FL_OFF_CTX]
+    adds    r1, r9, #SFS_HEADER
+    mov     r2, r7
+    mov     r3, r6
+    ldr     r12, [r4, #FL_OFF_READ]
+    blx     r12
+    cbnz    r0, .Llp_fail
+
+.Llp_ok:
+    mov     r0, r6
+    add     sp, sp, #24
+    pop     {r4-r10, pc}
+.Llp_fail:
+    mov     r0, #-1
+    add     sp, sp, #24
+    pop     {r4-r10, pc}
+    .size mc_storage_load_pair_safe, . - mc_storage_load_pair_safe
+
+
+/* i32 mc_log_find_latest_addr(const FlashOps *fl, u32 *out_data_addr)
+ * Scans log region [base..base+size) for newest valid CRC-verified MCLG snapshot,
+ * writes payload flash address (latest_start + 16) to *out_data_addr, and returns
+ * payload byte length (>=0), or -1 if absent/error.
+ */
+    .global mc_log_find_latest_addr
+    .type mc_log_find_latest_addr, %function
+    .thumb_func
+mc_log_find_latest_addr:
+    push    {r4-r6, lr}             /* 16 bytes */
+    sub     sp, sp, #48             /* sp+0..31: LogState, sp+32..47: hdr16; 64B (8B aligned) */
+    mov     r4, r0                  /* fl */
+    mov     r5, r1                  /* out_data_addr */
+
+    movs    r0, #0
+    movs    r1, #0
+1:  str     r0, [sp, r1]; adds r1, r1, #4; cmp r1, #32; blo 1b
+
+    mov     r0, r4
+    mov     r1, sp
+    bl      _log_scan_init
+    cbnz    r0, .Llfa_err
+
+    ldr     r6, [sp, #LS_OFF_LATEST_S]
+    ldr     r1, [sp, #LS_OFF_LATEST_E]
+    cmp     r6, r1
+    beq     .Llfa_err
+
+    ldr     r0, [r4, #FL_OFF_CTX]
+    mov     r1, r6
+    add     r2, sp, #32
+    movs    r3, #SFS_HEADER
+    ldr     r12, [r4, #FL_OFF_READ]
+    blx     r12
+    cbnz    r0, .Llfa_err
+
+    adds    r0, r6, #SFS_HEADER
+    str     r0, [r5, #0]
+    ldr     r0, [sp, #40]           /* data len */
+    add     sp, sp, #48
+    pop     {r4-r6, pc}
+.Llfa_err:
+    mov     r0, #-1
+    add     sp, sp, #48
+    pop     {r4-r6, pc}
+    .size mc_log_find_latest_addr, . - mc_log_find_latest_addr
+
+
 /* u32 mc_storage_retire_rescue_safe(const FlashOps *fl, u32 rescue_addr)
  * Phase 2 #61/#62: Retires lend/take_back rescue area by zeroing its 8-byte
  * "MCRS-LNT" magic in place (NEVER erasing the live rescue sector!).

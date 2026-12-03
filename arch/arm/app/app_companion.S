@@ -30,12 +30,14 @@
     .equ FLASH_LOG_BYTES,       16384
     .equ BLE_OFF_PRNG_STATE,    76
     .equ UI_INTENT_NEXT,        1
+    .equ UI_OFF_UNREAD,         3
 
     .bss
     .align 3
     .global g_node_state
 g_node_state:   .space NODE_STRUCT_SIZE
 g_pkt:          .space PKT_STRUCT_SIZE
+g_ack_pkt:      .space PKT_STRUCT_SIZE
 g_radio_buf:    .space 264
 g_frm_in:       .space 200
 g_frm_out:      .space 264
@@ -577,7 +579,27 @@ app_main:
     movs    r0, #0
     bl      mc_ack_table_init
 
-    /* Load identity: NOR log -> LittleFS v1 _main.id -> hardware TRNG */
+    /* 0. Read-only MCRS CompBlob + MCLG loader (0x9C000..0xD9FFF: Identity, Clock,
+     *    Prefs [868.731 MHz, SF7, CR7, PKIO], Channels, and Contacts) */
+    mov     r0, r4
+    ldr     r1, =g_comp_flash_ops
+    ldr     r2, =g_plan_buf
+    ldr     r3, =g_fem_lna_en
+    bl      mc_companion_load_mcrs_flash
+    mov     r7, r0                  /* r7 = 1 if CompBlob::Identity loaded */
+
+    /* Re-sync 64-bit g_unix_ms from loaded Clock checkpoint */
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    movw    r3, #1000
+    umull   r1, r2, r0, r3
+    ldr     r0, =g_unix_ms
+    str     r1, [r0, #0]
+    str     r2, [r0, #4]
+
+    cmp     r7, #1
+    beq     .Lcomp_id_ready
+
+    /* Fallback identity: NOR log -> LittleFS v1 _main.id -> hardware TRNG */
     ldr     r0, =g_comp_flash_ops
     mov     r1, sp
     movs    r2, #96
@@ -726,6 +748,16 @@ app_main:
     bl      hal_wdt_feed
     bl      hal_usbd_poll
 
+    /* Stream next contact frame if CMD_GET_CONTACTS iterator is active */
+    ldr     r0, =g_frm_out
+    bl      mc_companion_poll_iter_frame
+    cmp     r0, #0
+    beq     .Lcomp_after_iter
+    mov     r1, r0
+    ldr     r0, =g_frm_out
+    bl      hal_serial_write
+
+.Lcomp_after_iter:
     bl      hal_millis
     mov     r6, r0
     str     r6, [r4, #NODE_OFF_UPTIME_MS]
@@ -803,50 +835,16 @@ app_main:
     ldr     r2, [r1, #4]; str r2, [r4, #NODE_OFF_LON]
 
 .Lcomp_1hz_ui:
-    /* If USB not configured yet on T096, show live U<reg>P<pull>I<irq> on screen;
-     * as soon as configured == 1, restore clean "T096-ASM" node name! */
-    ldrb    r0, [r5, #BCFG_BOARD_ID]
-    cmp     r0, #BOARD_T096
-    bne     .Lcomp_do_ui
-    ldr     r0, =usbd_configured
-    ldr     r0, [r0]
-    cmp     r0, #0
-    beq     .Lcomp_usb_dbg
-    ldr     r0, =.Ls_t096_name
-    add     r1, r4, #NODE_OFF_NAME
-11: ldrb    r2, [r0], #1; strb r2, [r1], #1; cmp r2, #0; bne 11b
-    b       .Lcomp_do_ui
-.Lcomp_usb_dbg:
-    /* Format "U<usbreg>H<hf>P<pull>I<irq2>" (e.g. U3H3P1I04) */
-    add     r1, r4, #NODE_OFF_NAME
-    movs    r0, #'U'; strb r0, [r1, #0]
-    mov     r2, #0x40000000
-    ldr     r0, [r2, #0x438]        /* POWER->USBREGSTATUS */
-    and     r0, r0, #7
-    adds    r0, r0, #'0'; strb r0, [r1, #1]
-    movs    r0, #'H'; strb r0, [r1, #2]
-    ldr     r0, [r2, #0x40C]        /* CLOCK->HFCLKSTAT: bit16=run, bit0=xtal */
-    and     r3, r0, #1
-    ubfx    r0, r0, #16, #1
-    orr     r0, r3, r0, lsl #1
-    adds    r0, r0, #'0'; strb r0, [r1, #3]
-    movs    r0, #'P'; strb r0, [r1, #4]
-    ldr     r2, =0x40027000
-    ldr     r0, [r2, #0x504]        /* USBD->USBPULLUP */
-    and     r0, r0, #1
-    adds    r0, r0, #'0'; strb r0, [r1, #5]
-    movs    r0, #'I'; strb r0, [r1, #6]
-    ldr     r2, =usbd_irq_cnt
-    ldr     r0, [r2]
-    cmp     r0, #99; it hi; movhi r0, #99
-    movs    r2, #10
-    udiv    r3, r0, r2
-    mls     r0, r3, r2, r0
-    adds    r3, r3, #'0'; strb r3, [r1, #7]
-    adds    r0, r0, #'0'; strb r0, [r1, #8]
-    movs    r0, #0;       strb r0, [r1, #9]
-
 .Lcomp_do_ui:
+    /* Sync unread message badge on UI with RX queue count */
+    ldr     r0, =g_msgq_count
+    ldr     r0, [r0]
+    cmp     r0, #255
+    it      hi
+    movhi   r0, #255
+    ldr     r1, =g_ui_st
+    strb    r0, [r1, #UI_OFF_UNREAD]
+
     ldr     r0, =g_ui_st
     mov     r1, r4
     mov     r2, r6
@@ -883,51 +881,21 @@ app_main:
     ldrb    r0, [sp, #96];  strb r0, [r7, #PKT_OFF_SNR]
     ldrb    r0, [sp, #100]; strb r0, [r7, #PKT_OFF_RSSI]
 
-    ldr     r0, =g_rtbl
-    mov     r1, r7
-    bl      mc_region_filter_check
-    cmp     r0, #0
-    beq     .Lcomp_poll_ser
-
     mov     r0, r4
     mov     r1, r7
     bl      mc_mesh_route_rx
     cmp     r0, #ROUTE_LOCAL
     bne     .Lcomp_poll_ser
 
-    /* Local packets: ACK table match + BLE notify, TimeSync beacon, Peer dedup */
+    /* Handle TimeSync ANON_REQ beacons if present */
     ldrb    r0, [r7, #PKT_OFF_HEADER]
     lsrs    r0, r0, #MC_PH_TYPE_SHIFT
     ands    r0, r0, #MC_PH_TYPE_MASK
-
-    cmp     r0, #MC_PT_ACK
-    bne     .Lcl_chk_time
-    ldrh    r1, [r7, #PKT_OFF_PAYLOAD_LEN]
-    cmp     r1, #4
-    blo     .Lcomp_poll_ser
-    ldr     r1, [r7, #PKT_OFF_PAYLOAD]
-    movs    r0, #0
-    add     r2, sp, #8
-    bl      mc_ack_table_match
-    cmp     r0, #1
-    bne     .Lcomp_poll_ser
-    sub     sp, sp, #8
-    movs    r0, #64
-    str     r0, [sp, #0]
-    ldr     r0, =g_ble_host
-    add     r1, r7, #PKT_OFF_PAYLOAD
-    movs    r2, #4
-    ldr     r3, =g_frm_out
-    bl      mc_ble_build_notify
-    add     sp, sp, #8
-    b       .Lcomp_poll_ser
-
-.Lcl_chk_time:
     cmp     r0, #MC_PT_ANON_REQ
-    bne     .Lcl_chk_txt
+    bne     .Lcl_rx_comp
     ldrh    r1, [r7, #PKT_OFF_PAYLOAD_LEN]
     cmp     r1, #TIME_TOKEN_LEN
-    blo     .Lcomp_poll_ser
+    blo     .Lcl_rx_comp
     sub     sp, sp, #8
     movs    r0, #0
     str     r0, [sp, #0]
@@ -937,25 +905,45 @@ app_main:
     movs    r3, #0
     bl      mc_timesync_apply
     add     sp, sp, #8
-    b       .Lcomp_poll_ser
 
-.Lcl_chk_txt:
-    cmp     r0, #MC_PT_TXT_MSG
-    bne     .Lcomp_poll_ser
-    sub     sp, sp, #8
-    ldrh    r0, [r7, #PKT_OFF_PAYLOAD_LEN]
-    str     r0, [sp, #0]
-    ldr     r0, =g_flood_guard
-    movs    r1, #0                  /* 32-pkt dedup */
-    mov     r2, r6
-    add     r3, r7, #PKT_OFF_PAYLOAD
-    bl      mc_flood_guard_check
-    add     sp, sp, #8
+.Lcl_rx_comp:
+    /* Decrypt GRP_TXT / TXT_MSG / ADVERT / ACK, push async frame, and auto-ACK DMs */
+    mov     r0, r4
+    mov     r1, r7
+    ldr     r2, =g_frm_out
+    ldr     r3, =g_ack_pkt
+    bl      mc_companion_rx_packet
     cmp     r0, #0
-    bne     .Lcomp_poll_ser
-    add     r0, r7, #PKT_OFF_PAYLOAD
-    ldrh    r1, [r7, #PKT_OFF_PAYLOAD_LEN]
-    bl      mc_mcrs_push_peer_data
+    beq     .Lcl_chk_auto_ack
+
+    mov     r1, r0
+    ldr     r0, =g_frm_out
+    bl      hal_serial_write
+
+    /* Refresh unread count & ST7735 screen immediately on new RX event */
+    ldr     r0, =g_msgq_count
+    ldr     r0, [r0]
+    cmp     r0, #255; it hi; movhi r0, #255
+    ldr     r1, =g_ui_st
+    strb    r0, [r1, #UI_OFF_UNREAD]
+    ldr     r0, =g_ui_st
+    mov     r1, r4
+    mov     r2, r6
+    ldr     r3, =g_ui_fb
+    bl      mc_ui_render
+    cmp     r0, #0
+    beq     .Lcl_chk_auto_ack
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
+
+.Lcl_chk_auto_ack:
+    ldr     r7, =g_ack_pkt
+    ldrh    r0, [r7, #PKT_OFF_PAYLOAD_LEN]
+    cbz     r0, .Lcomp_poll_ser
+    movs    r0, #200                /* TXT_ACK_DELAY = 200 ms */
+    bl      hal_delay_ms
+    mov     r0, r7
+    bl      _comp_tx_packet
 
 .Lcomp_poll_ser:
     bl      hal_serial_read_byte
@@ -1013,7 +1001,12 @@ app_main:
     blo     .Lcomp_poll_ser
     movs    r0, #0; str r0, [r1]
     bl      _comp_dispatch_frame
-    b       .Lcomp_poll_ser
+    ldr     r0, =g_msgq_count
+    ldr     r0, [r0]
+    cmp     r0, #255; it hi; movhi r0, #255
+    ldr     r1, =g_ui_st
+    strb    r0, [r1, #UI_OFF_UNREAD]
+    b       .Lcomp_flags
 3:
     movs    r0, #0; str r0, [r1]
     b       .Lcomp_poll_ser
@@ -1047,25 +1040,44 @@ app_main:
     b       .Lcomp_poll_ser
 
 .Lcomp_flags:
+    /* 1. Live radio retune (CMD_SET_RADIO_PARAMS / CMD_SET_RADIO_TX_POWER) */
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
-    tst     r0, #0x0100
-    beq     .Lcomp_chk_reboot
-    bic     r0, r0, #0x0100
+    tst     r0, #NODE_FLAG_RADIO_DIRTY
+    beq     .Lcomp_chk_tx_pkt
+    bic     r0, r0, #NODE_FLAG_RADIO_DIRTY
     strh    r0, [r4, #NODE_OFF_FLAGS]
-    sub     sp, sp, #8
-    movs    r0, #0
-    str     r0, [sp, #0]
-    ldr     r0, =g_flood_guard
-    movs    r1, #1                  /* 20s path+ack flood window */
-    mov     r2, r6
-    add     r3, r4, #NODE_OFF_PUB_KEY
-    bl      mc_flood_guard_check
-    add     sp, sp, #8
-    cmp     r0, #0
-    bne     .Lcomp_chk_reboot
+    add     r0, r4, #NODE_OFF_RADIO
+    bl      sx1262_init
+    bl      sx1262_set_rx
+
+.Lcomp_chk_tx_pkt:
+    /* 2. Pending outbound message packet (CMD_SEND_CHANNEL_TXT_MSG / CMD_SEND_TXT_MSG) */
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    tst     r0, #NODE_FLAG_TX_PENDING
+    beq     .Lcomp_chk_advert
+    bic     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    ldr     r0, =g_comp_tx_pkt
+    bl      _comp_tx_packet
+
+.Lcomp_chk_advert:
+    /* 3. Pending Self-Advert (CMD_SEND_SELF_ADVERT / UI button) */
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    tst     r0, #NODE_FLAG_ADVERT
+    beq     .Lcomp_chk_reboot
+    bic     r0, r0, #NODE_FLAG_ADVERT
+    strh    r0, [r4, #NODE_OFF_FLAGS]
     mov     r0, r4
     ldr     r1, =g_pkt
     bl      mc_advert_build_packet
+    sub     sp, sp, #16
+    ldr     r0, =g_pkt
+    mov     r1, sp
+    bl      mc_packet_hash
+    add     r0, r4, #NODE_OFF_SEEN
+    mov     r1, sp
+    bl      mc_seen_check_add
+    add     sp, sp, #16
     ldr     r0, =g_pkt
     bl      _comp_tx_packet
 
