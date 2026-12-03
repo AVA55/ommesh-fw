@@ -1,0 +1,49 @@
+{
+  "sha256_abc": {
+    "msg_hex": "616263",
+    "digest_hex": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  },
+  "sha256_empty": {
+    "msg_hex": "",
+    "digest_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "sha512_abc": {
+    "msg_hex": "616263",
+    "digest_hex": "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+  },
+  "hmac_sha256_vec1": {
+    "key_hex": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+    "msg_hex": "4869205468657265",
+    "mac_hex": "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+  },
+  "aes128_fips197": {
+    "key_hex": "2b7e151628aed2a6abf7158809cf4f3c",
+    "pt_hex": "3243f6a8885a308d313198a2e0370734",
+    "ct_hex": "3925841d02dc09fbdc118597196a0b32"
+  },
+  "mc_encrypt_then_mac": {
+    "secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "pt_hex": "48656c6c6f204d657368436f72652041534d21",
+    "out_hex": "96b5e766936373c5cc049c754b5f52188ef8e3b38444584d4597cf09626f5f2cbb6d"
+  },
+  "rfc8032_test1": {
+    "seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "pub_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "msg_hex": "",
+    "sig_hex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+  },
+  "meshcore_upstream_orlp": {
+    "seed_a_hex": "01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3da",
+    "seed_b_hex": "fffcf9f6f3f0edeae7e4e1dedbd8d5d2cfccc9c6c3c0bdbab7b4b1aeaba8a5a2",
+    "a_pub_hex": "e4030998cfd5ad1723c169f956aa0b9eb8619b5992bd612c2af428ebc79f8df0",
+    "a_prv_hex": "70bf4ad35f7569b718b6bb9fbd57d9df4e28a10b53504d455917a0893257c365bfa30c91fd639026b182f3fdd6cde66667783d8610fcc0082498f12d49e5e54f",
+    "b_pub_hex": "1ff449454787a63192c08dbbf6a97edb615aba0bb1618a3ee9b9a55d4631a05d",
+    "msg_hex": "4d657368436f726520616476657274206d657373616765",
+    "sig_hex": "4f1ff5acd016ed428f957b289d95185389f6878d7e16092b9d95e9321cd137d946df6b1b5eb11710f44e4eed6a2681fdc34a8386387c4469e0f3d1025bab0502",
+    "ecdh_shared_hex": "d8d4bde871ffa6bbd5b6ad71e067ba502546e3d62de63e47cb703f6e47a16658"
+  },
+  "packet_hashes": {
+    "txt_msg_hash8_hex": "00f0b14a2947cc38",
+    "trace_path3_hash8_hex": "16adbe495c1c467c"
+  }
+}
