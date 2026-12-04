@@ -415,68 +415,139 @@ hal_display_init:
 
 
 /* ----------------------------------------------------------------------------
+ * void hal_display_blit_1bit(const u8 *fb1024)
+ *   Streams full 128x64 1-bit framebuffer to SSD1306 I2C0 GDDRAM (64 x 16B)
+ *   or to SSD1682 250x122 SPI e-paper RAM (0x24, 1=white, 0=black).
+ * ---------------------------------------------------------------------------- */
+    .bss
+    .align 4
+g_xt_disp_ui:   .space 48
+g_xt_disp_fb:   .space 1024
+
+    .text
+    .align 4
+    .global hal_display_blit_1bit
+    .type hal_display_blit_1bit, @function
+hal_display_blit_1bit:
+    entry   sp, 48
+    beqz    a2, .Ldb_done
+    movi    a4, g_board_cfg
+    l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
+    beqz    a5, .Ldb_done
+    movi    a8, 2
+    beq     a5, a8, .Ldb_epd
+
+    /* === SSD1306 128x64 OLED: set full window & stream 64 x 16B === */
+    movi    a10, SSD1306_I2C_ADDR_W
+    movi    a11, 0x00
+    movi    a12, .Lssd1306_full_win
+    movi    a13, 6
+    call8   i2c0_send_block
+
+    mov     a6, a2                  /* cur ptr */
+    movi    a7, 64                  /* 64 blocks of 16 bytes = 1024 bytes */
+.Ldb_oled_lp:
+    movi    a10, SSD1306_I2C_ADDR_W
+    movi    a11, 0x40
+    mov     a12, a6
+    movi    a13, 16
+    call8   i2c0_send_block
+    addi    a6, a6, 16
+    addi    a7, a7, -1
+    bnez    a7, .Ldb_oled_lp
+    retw.n
+
+.Ldb_epd:
+    /* === SSD1682 250x122 E-Paper: set RAM window + stream 250 x 16B + refresh === */
+    movi    a10, 0x44; call8 epd_cmd
+    movi    a10, 0x00; call8 epd_data
+    movi    a10, 0x0F; call8 epd_data
+    movi    a10, 0x45; call8 epd_cmd
+    movi    a10, 0x00; call8 epd_data
+    movi    a10, 0x00; call8 epd_data
+    movi    a10, 249;  call8 epd_data
+    movi    a10, 0x00; call8 epd_data
+    movi    a10, 0x4E; call8 epd_cmd
+    movi    a10, 0x00; call8 epd_data
+    movi    a10, 0x4F; call8 epd_cmd
+    movi    a10, 0x00; call8 epd_data
+    movi    a10, 0x00; call8 epd_data
+
+    movi    a10, 0x24; call8 epd_cmd
+    /* Stream 250 gate rows (x_epd = 0..249 -> center 128px at gates 61..188,
+     * 16 bytes per gate across 122px height, white=0xFF, ink=0) */
+    movi    a6, 0                   /* gate = 0..249 */
+.Ldb_epd_gate:
+    movi    a8, 250
+    bgeu    a6, a8, .Ldb_epd_upd
+    movi    a7, 0                   /* col_byte = 0..15 */
+.Ldb_epd_col:
+    movi    a8, 16
+    bgeu    a7, a8, .Ldb_epd_ngate
+    movi    a10, 0xFF               /* default white paper */
+    movi    a8, 61
+    bltu    a6, a8, .Ldb_epd_send
+    movi    a8, 189
+    bgeu    a6, a8, .Ldb_epd_send
+    movi    a8, 4
+    bltu    a7, a8, .Ldb_epd_send
+    movi    a8, 12
+    bgeu    a7, a8, .Ldb_epd_send
+    addi    a8, a6, -61             /* ux = 0..127 */
+    addi    a9, a7, -4              /* oled page = 0..7 */
+    slli    a9, a9, 7
+    add     a9, a9, a8
+    add     a9, a2, a9
+    l8ui    a9, a9, 0
+    movi    a10, 0xFF
+    xor     a10, a9, a10            /* invert: lit(1) -> ink(0) */
+.Ldb_epd_send:
+    call8   epd_data
+    addi    a7, a7, 1
+    j       .Ldb_epd_col
+.Ldb_epd_ngate:
+    addi    a6, a6, 1
+    j       .Ldb_epd_gate
+
+.Ldb_epd_upd:
+    movi    a10, 0x22; call8 epd_cmd
+    movi    a10, 0xF7; call8 epd_data
+    movi    a10, 0x20; call8 epd_cmd
+.Ldb_done:
+    retw.n
+    .size hal_display_blit_1bit, .-hal_display_blit_1bit
+
+
+/* ----------------------------------------------------------------------------
  * void hal_display_status(const NodeState *node)
- *   Draws status indicator pattern to OLED or triggers e-paper refresh.
+ *   Renders full Russian MeshCore screen for `node` and blits to OLED/E-Paper.
  * ---------------------------------------------------------------------------- */
     .align 4
     .global hal_display_status
     .type hal_display_status, @function
 hal_display_status:
-    entry   sp, 48
+    entry   sp, 32
+    beqz    a2, .Lds_done
     movi    a4, g_board_cfg
     l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
     beqz    a5, .Lds_done
-    movi    a8, 2
-    beq     a5, a8, .Lds_epd
 
-    /* OLED: set page 0, col 0 and draw 16-byte status bar reflecting rx/tx activity */
-    movi    a8, 0x21                /* Set column addr 0..127 */
-    s8i     a8, sp, 0
-    movi    a8, 0x00
-    s8i     a8, sp, 1
-    movi    a8, 0x7F
-    s8i     a8, sp, 2
-    movi    a8, 0x22                /* Set page addr 0..7 */
-    s8i     a8, sp, 3
-    movi    a8, 0x00
-    s8i     a8, sp, 4
-    movi    a8, 0x07
-    s8i     a8, sp, 5
-    movi    a10, SSD1306_I2C_ADDR_W
-    movi    a11, 0x00
-    mov     a12, sp
-    movi    a13, 6
-    call8   i2c0_send_block
+    movi    a6, g_xt_disp_ui
+    movi    a8, 1
+    s32i    a8, a6, 20              /* UI_OFF_MODE = 1 (manual lit) */
+    l8ui    a8, a2, NODE_OFF_ROLE
+    s32i    a8, a6, 32              /* UI_OFF_ROLE */
+    l16ui   a8, a2, NODE_OFF_BATT_MV
+    s32i    a8, a6, 40              /* UI_OFF_BATT_MV */
 
-    /* Build 16-byte activity stripe from node->rx_count ^ node->tx_count */
-    l32i    a6, a2, NODE_OFF_RX_COUNT
-    l32i    a7, a2, NODE_OFF_TX_COUNT
-    or      a6, a6, a7
-    movi    a8, 0
-.Lds_pat:
-    add     a9, sp, a8
-    movi    a10, 0x81
-    or      a10, a10, a6
-    s8i     a10, a9, 0
-    addi    a8, a8, 1
-    movi    a11, 16
-    bltu    a8, a11, .Lds_pat
+    mov     a10, a6
+    mov     a11, a2
+    l32i    a12, a2, NODE_OFF_UPTIME_MS
+    movi    a13, g_xt_disp_fb
+    call8   mc_ui_render
 
-    movi    a10, SSD1306_I2C_ADDR_W
-    movi    a11, 0x40               /* Co=0, D/C#=1 (GDDRAM data) */
-    mov     a12, sp
-    movi    a13, 16
-    call8   i2c0_send_block
-    retw.n
-
-.Lds_epd:
-    /* E-paper: trigger display update sequence 0xF7 + master activation 0x20 */
-    movi    a10, 0x22
-    call8   epd_cmd
-    movi    a10, 0xF7
-    call8   epd_data
-    movi    a10, 0x20
-    call8   epd_cmd
+    movi    a10, g_xt_disp_fb
+    call8   hal_display_blit_1bit
 
 .Lds_done:
     retw.n

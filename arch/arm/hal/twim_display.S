@@ -58,7 +58,7 @@
     .bss
     .align 2
 disp_dma_buf:
-    .space 328
+    .space 488
 disp_on_flag:
     .word 0
 
@@ -180,14 +180,14 @@ _disp_spim1_init:
     str     r0, [r5, #SPIM_ENABLE]
     pop     {r4-r5, pc}
 
-/* Internal: _disp_spi_tx(const u8 *buf, u32 len) via SPIM1 RAM bounce (up to 320 B) */
+/* Internal: _disp_spi_tx(const u8 *buf, u32 len) via SPIM1 RAM bounce (up to 480 B) */
     .type _disp_spi_tx, %function
     .thumb_func
 _disp_spi_tx:
     push    {r4-r5, lr}
     cmp     r1, #0
     beq     3f
-    movw    r2, #320
+    movw    r2, #480
     cmp     r1, r2
     it      hi
     movhi   r1, r2
@@ -407,12 +407,12 @@ hal_display_init:
 
 /* ----------------------------------------------------------------------------
  * void hal_display_blit_1bit(const u8 *fb1024)
- * Blits 128x64 1-bit vertical-page framebuffer (from mc_ui_render) to the
- * board's display:
- *   - Type 1 (SSD1306): writes all 8 pages x 128B over TWIM0
- *   - Type 3 (ST7735 T096 160x80): centers 128x64 at (16, 8) with PANEL_Y=24,
- *     streams 80 RGB565 scanlines (320 B each) over SPIM1, then turns panel &
- *     backlight ON on the first frame!
+ * Blits rendered UI to all 5 nRF52840 board display classes:
+ *   - Type 1 (SSD1306 128x64 OLED, promicro): 8 pages x 128B over TWIM0
+ *   - Type 2 (ST7789  240x135 TFT, t114):     135 native RGB565 scanlines (480B)
+ *   - Type 3 (ST7735  160x80  TFT, t096):     80  native RGB565 scanlines (320B)
+ *   - Type 4 (SSD1681 200x200 EPD, t-echo):   25  8-row E-Paper bands (200B)
+ *   - Type 5 (SSD1680 250x122 EPD, pocket):   16  8-row E-Paper bands (256B)
  * ---------------------------------------------------------------------------- */
     .global hal_display_blit_1bit
     .type hal_display_blit_1bit, %function
@@ -423,12 +423,13 @@ hal_display_blit_1bit:
     mov     r4, r0                  /* fb1024 */
     ldr     r5, =board_config
     ldrb    r0, [r5, #BCFG_DISP_TYPE]
-    cmp     r0, #3
-    beq     .Lblit_st7735
-    cmp     r0, #1
-    bne     .Lblit_done
+    cmp     r0, #2; beq .Lblit_st7789
+    cmp     r0, #3; beq .Lblit_st7735
+    cmp     r0, #4; beq .Lblit_epd200
+    cmp     r0, #5; beq .Lblit_epd250
+    cmp     r0, #1; bne .Lblit_done
 
-    /* SSD1306: write 8 pages x 128 bytes */
+    /* Type 1: SSD1306 128x64 I2C OLED */
     ldrb    r6, [r5, #BCFG_DISP_I2C_ADDR]
     movs    r7, #0
 .Lblit_ssd_pg:
@@ -444,22 +445,18 @@ hal_display_blit_1bit:
     movs    r2, #7
     bl      hal_twim_write
 
-    /* Build [0x40, 128 bytes] in disp_dma_buf and send */
     ldr     r8, =disp_dma_buf
     movs    r0, #0x40
     strb    r0, [r8, #0]
     add     r9, r4, r7, lsl #7
     movs    r1, #0
-1:
-    ldrb    r2, [r9, r1]
+1:  ldrb    r2, [r9, r1]
     adds    r3, r1, #1
     strb    r2, [r8, r3]
     mov     r1, r3
     cmp     r1, #128
     blo     1b
-    mov     r0, r6
-    mov     r1, r8
-    movs    r2, #129
+    mov     r0, r6; mov r1, r8; movs r2, #129
     bl      hal_twim_write
 
     adds    r7, r7, #1
@@ -467,78 +464,96 @@ hal_display_blit_1bit:
     blo     .Lblit_ssd_pg
     b       .Lblit_done
 
+    /* Type 2: ST7789 240x135 RGB565 TFT (Heltec T114: X_OFF=40, Y_OFF=52) */
+.Lblit_st7789:
+    movs    r0, #0x2A; ldr r1, =.Lst7789_caset; movs r2, #4; bl _disp_spi_cmd
+    movs    r0, #0x2B; ldr r1, =.Lst7789_raset; movs r2, #4; bl _disp_spi_cmd
+    movs    r8, #2                  /* mode = 2 (240x135 RGB565) */
+    movs    r9, #135                /* rows = 135 */
+    movw    r10, #480               /* bytes/row = 480 */
+    b       .Lblit_tft_stream
+
+    /* Type 3: ST7735 160x80 RGB565 TFT (Heltec T096: X_OFF=0, Y_OFF=24) */
 .Lblit_st7735:
-    /* CASET 0..159, RASET 24..103 (PANEL_X=0, PANEL_Y=24, 160x80 landscape) */
     movs    r0, #0x2A; ldr r1, =.Lst7735_caset; movs r2, #4; bl _disp_spi_cmd
     movs    r0, #0x2B; ldr r1, =.Lst7735_raset; movs r2, #4; bl _disp_spi_cmd
+    movs    r8, #1                  /* mode = 1 (160x80 RGB565) */
+    movs    r9, #80                 /* rows = 80 */
+    movw    r10, #320               /* bytes/row = 320 */
 
-    /* Begin RAMWR (0x2C) with CS low across all 80 scanlines */
+.Lblit_tft_stream:
     ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #0; bl hal_gpio_write
     ldrb    r0, [r5, #BCFG_DISP_DC]; movs r1, #0; bl hal_gpio_write
-    movs    r0, #0x2C
-    strb    r0, [sp, #0]
-    mov     r0, sp
-    movs    r1, #1
-    bl      _disp_spi_tx
+    movs    r0, #0x2C; strb r0, [sp, #0]
+    mov     r0, sp; movs r1, #1; bl _disp_spi_tx
     ldrb    r0, [r5, #BCFG_DISP_DC]; movs r1, #1; bl hal_gpio_write
 
-    /* Stream 80 scanlines x 160 RGB565 pixels (320 bytes each) */
-    movs    r6, #0                  /* y = 0..79 */
-.Lblit_row:
+    movs    r6, #0                  /* y = 0 .. rows-1 */
     ldr     r7, =disp_dma_buf
-    /* Zero full 320-byte scanline (80 words) */
-    movs    r0, #0
-    mov     r1, r7
-    movs    r2, #80
-1:
-    str     r0, [r1], #4
-    subs    r2, r2, #1
-    bne     1b
+.Lblit_tft_row:
+    mov     r0, r8                  /* mode */
+    mov     r1, r6                  /* band_y0 = y */
+    movs    r2, #1                  /* band_h = 1 scanline */
+    mov     r3, r7                  /* disp_dma_buf */
+    bl      mc_ui_render_last_band
 
-    /* Centered 128x64 UI sits at y in [8..71], x in [16..143] */
-    cmp     r6, #8
-    blo     .Lblit_send_row
-    cmp     r6, #72
-    bhs     .Lblit_send_row
-
-    subs    r8, r6, #8              /* uy = y - 8 (0..63) */
-    lsrs    r9, r8, #3              /* page = uy >> 3 */
-    and     r8, r8, #7              /* bit_idx = uy & 7 */
-    movs    r10, #1
-    lsl     r10, r10, r8            /* bit_mask = 1 << (uy & 7) */
-    add     r9, r4, r9, lsl #7      /* page_ptr = fb + page*128 */
-    add     r11, r7, #32            /* line_ptr = disp_dma_buf + 16*2 */
-
-    movs    r1, #0                  /* ux = 0..127 */
-    movw    r2, #0xFFFF             /* white RGB565 */
-2:
-    ldrb    r3, [r9, r1]
-    tst     r3, r10
-    it      ne
-    strhne  r2, [r11, r1, lsl #1]
-    adds    r1, r1, #1
-    cmp     r1, #128
-    blo     2b
-
-.Lblit_send_row:
     mov     r0, r7
-    movw    r1, #320
+    mov     r1, r10
     bl      _disp_spi_tx
+
     adds    r6, r6, #1
-    cmp     r6, #80
-    blo     .Lblit_row
+    cmp     r6, r9
+    blo     .Lblit_tft_row
 
     ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #1; bl hal_gpio_write
 
-    /* On first frame, turn ST7735 panel ON (0x29) and backlight ON (P1.12 LOW)! */
+    /* On first frame, turn panel ON (0x29) and backlight ON (active low)! */
     ldr     r6, =disp_on_flag
     ldr     r0, [r6]
-    cmp     r0, #0
-    bne     .Lblit_done
-    movs    r0, #1
-    str     r0, [r6]
-    movs    r0, #0x29; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* DISPON */
-    ldrb    r0, [r5, #BCFG_DISP_BL]; movs r1, #0; bl hal_gpio_write /* BL active low -> ON */
+    cmp     r0, #0; bne .Lblit_done
+    movs    r0, #1; str r0, [r6]
+    movs    r0, #0x29; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
+    ldrb    r0, [r5, #BCFG_DISP_BL]; movs r1, #0; bl hal_gpio_write
+    b       .Lblit_done
+
+    /* Type 4 & 5: SSD1681 200x200 (T-Echo) / SSD1680 250x122 (MeshPocket) E-Paper */
+.Lblit_epd200:
+    movs    r8, #3                  /* mode = 3 (200x200 EPD) */
+    movs    r9, #200                /* total rows */
+    movs    r10, #25                /* 25 B/row */
+    b       .Lblit_epd_stream
+.Lblit_epd250:
+    movs    r8, #4                  /* mode = 4 (250x122 EPD) */
+    movs    r9, #122
+    movs    r10, #32                /* 32 B/row */
+
+.Lblit_epd_stream:
+    movs    r0, #0x4E; ldr r1, =.Lepd_zero2; movs r2, #1; bl _disp_spi_cmd
+    movs    r0, #0x4F; ldr r1, =.Lepd_zero2; movs r2, #2; bl _disp_spi_cmd
+
+    ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BCFG_DISP_DC]; movs r1, #0; bl hal_gpio_write
+    movs    r0, #0x24; strb r0, [sp, #0]
+    mov     r0, sp; movs r1, #1; bl _disp_spi_tx
+    ldrb    r0, [r5, #BCFG_DISP_DC]; movs r1, #1; bl hal_gpio_write
+
+    movs    r6, #0
+    ldr     r7, =disp_dma_buf
+.Lblit_epd_band:
+    subs    r11, r9, r6
+    cmp     r11, #8; it hi; movhi r11, #8
+    mov     r0, r8; mov r1, r6; mov r2, r11; mov r3, r7
+    bl      mc_ui_render_last_band
+    mul     r1, r11, r10
+    mov     r0, r7
+    bl      _disp_spi_tx
+    adds    r6, r6, r11
+    cmp     r6, r9
+    blo     .Lblit_epd_band
+
+    ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #1; bl hal_gpio_write
+    movs    r0, #0x22; ldr r1, =.Lb_f7; movs r2, #1; bl _disp_spi_cmd
+    movs    r0, #0x20; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
 
 .Lblit_done:
     add     sp, sp, #12
@@ -580,6 +595,10 @@ hal_display_status:
 .Lst7735_e1: .byte 0x03, 0x1D, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10
 .Lst7735_caset: .byte 0x00, 0x00, 0x00, 0x9F   /* 0..159 */
 .Lst7735_raset: .byte 0x00, 0x18, 0x00, 0x67   /* 24..103 */
+.Lst7789_caset: .byte 0x00, 0x28, 0x01, 0x17   /* 40..279 (240w, T114) */
+.Lst7789_raset: .byte 0x00, 0x34, 0x00, 0xBA   /* 52..186 (135h, T114) */
+.Lepd_zero2:    .byte 0x00, 0x00
+.Lb_f7: .byte 0xF7
 .Lb_55: .byte 0x55
 .Lb_60: .byte 0x60
 .Lb_a8: .byte 0xA8

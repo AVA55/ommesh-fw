@@ -87,110 +87,9 @@
 
 .section .rodata.sensors_gps_ui, "a", @progbits
 .align 2
-/* Cumulative days before month 1..13 (non-leap year) */
+/*Cumulative days before month 1..13 (non-leap year) */
 .Lmonth_starts:
     .word 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365
-
-/* UTF-8 Russian UI titles (uppercase Cyrillic D0 90..AF) */
-.Lui_rptr_p0:   .asciz "РЕТРАНСЛЯТОР"
-.Lui_rptr_p1:   .asciz "РАДИО"
-.Lui_rptr_p2:   .asciz "СОСЕДИ"
-.Lui_rptr_p3:   .asciz "СТАТИСТИКА"
-.Lui_comp_p0:   .asciz "КОМПАНЬОН"
-.Lui_comp_p1:   .asciz "СООБЩЕНИЯ"
-.Lui_comp_p2:   .asciz "РАДИО"
-.Lui_comp_p3:   .asciz "ЗАРЯД"
-.Lui_lbl_mv:    .asciz "MV:"
-.Lui_lbl_rx:    .asciz "RX:"
-.Lui_lbl_tx:    .asciz " TX:"
-.Lui_lbl_sf:    .asciz "SF:"
-.Lui_lbl_cr:    .asciz " CR:"
-
-/* Compact 5x7 font (5 column bytes per glyph, bit0=top..bit6=bottom):
- *  - Digits '0'..'9' (10 glyphs)
- *  - Uppercase ASCII 'A'..'Z' (26 glyphs)
- *  - Punctuation: ' ', ':', '.', '-', '/', '%', '+' (7 glyphs)
- *  - Russian Cyrillic uppercase 'А'..'Я' (32 glyphs, U+0410..U+042F -> UTF-8 D0 90..AF)
- */
-.Lfont_digits:
-    .byte 0x3E,0x51,0x49,0x45,0x3E  /* 0 */
-    .byte 0x00,0x42,0x7F,0x40,0x00  /* 1 */
-    .byte 0x42,0x61,0x51,0x49,0x46  /* 2 */
-    .byte 0x21,0x41,0x45,0x4B,0x31  /* 3 */
-    .byte 0x18,0x14,0x12,0x7F,0x10  /* 4 */
-    .byte 0x27,0x45,0x45,0x45,0x39  /* 5 */
-    .byte 0x3C,0x4A,0x49,0x49,0x30  /* 6 */
-    .byte 0x01,0x71,0x09,0x05,0x03  /* 7 */
-    .byte 0x36,0x49,0x49,0x49,0x36  /* 8 */
-    .byte 0x06,0x49,0x49,0x29,0x1E  /* 9 */
-
-.Lfont_upper:
-    .byte 0x7E,0x11,0x11,0x11,0x7E  /* A */
-    .byte 0x7F,0x49,0x49,0x49,0x36  /* B */
-    .byte 0x3E,0x41,0x41,0x41,0x22  /* C */
-    .byte 0x7F,0x41,0x41,0x22,0x1C  /* D */
-    .byte 0x7F,0x49,0x49,0x49,0x41  /* E */
-    .byte 0x7F,0x09,0x09,0x09,0x01  /* F */
-    .byte 0x3E,0x41,0x49,0x49,0x7A  /* G */
-    .byte 0x7F,0x08,0x08,0x08,0x7F  /* H */
-    .byte 0x00,0x41,0x7F,0x41,0x00  /* I */
-    .byte 0x20,0x40,0x41,0x3F,0x01  /* J */
-    .byte 0x7F,0x08,0x14,0x22,0x41  /* K */
-    .byte 0x7F,0x40,0x40,0x40,0x40  /* L */
-    .byte 0x7F,0x02,0x0C,0x02,0x7F  /* M */
-    .byte 0x7F,0x04,0x08,0x10,0x7F  /* N */
-    .byte 0x3E,0x41,0x41,0x41,0x3E  /* O */
-    .byte 0x7F,0x09,0x09,0x09,0x06  /* P */
-    .byte 0x3E,0x41,0x51,0x21,0x5E  /* Q */
-    .byte 0x7F,0x09,0x19,0x29,0x46  /* R */
-    .byte 0x46,0x49,0x49,0x49,0x31  /* S */
-    .byte 0x01,0x01,0x7F,0x01,0x01  /* T */
-    .byte 0x3F,0x40,0x40,0x40,0x3F  /* U */
-    .byte 0x1F,0x20,0x40,0x20,0x1F  /* V */
-    .byte 0x3F,0x40,0x38,0x40,0x3F  /* W */
-    .byte 0x63,0x14,0x08,0x14,0x63  /* X */
-    .byte 0x07,0x08,0x70,0x08,0x07  /* Y */
-    .byte 0x61,0x51,0x49,0x45,0x43  /* Z */
-
-.Lfont_cyr:
-    .byte 0x7E,0x11,0x11,0x11,0x7E  /* А (90) */
-    .byte 0x7F,0x49,0x49,0x49,0x31  /* Б (91) */
-    .byte 0x7F,0x49,0x49,0x49,0x36  /* В (92) */
-    .byte 0x7F,0x01,0x01,0x01,0x03  /* Г (93) */
-    .byte 0x60,0x3E,0x21,0x3F,0x60  /* Д (94) */
-    .byte 0x7F,0x49,0x49,0x49,0x41  /* Е (95) */
-    .byte 0x77,0x08,0x7F,0x08,0x77  /* Ж (96) */
-    .byte 0x22,0x41,0x49,0x49,0x36  /* З (97) */
-    .byte 0x7F,0x10,0x08,0x04,0x7F  /* И (98) */
-    .byte 0x7E,0x10,0x09,0x04,0x7E  /* Й (99) */
-    .byte 0x7F,0x08,0x14,0x22,0x41  /* К (9A) */
-    .byte 0x60,0x3E,0x01,0x01,0x7F  /* Л (9B) */
-    .byte 0x7F,0x02,0x0C,0x02,0x7F  /* М (9C) */
-    .byte 0x7F,0x08,0x08,0x08,0x7F  /* Н (9D) */
-    .byte 0x3E,0x41,0x41,0x41,0x3E  /* О (9E) */
-    .byte 0x7F,0x01,0x01,0x01,0x7F  /* П (9F) */
-    .byte 0x7F,0x09,0x09,0x09,0x06  /* Р (A0) */
-    .byte 0x3E,0x41,0x41,0x41,0x22  /* С (A1) */
-    .byte 0x01,0x01,0x7F,0x01,0x01  /* Т (A2) */
-    .byte 0x47,0x28,0x10,0x08,0x07  /* У (A3) */
-    .byte 0x1C,0x22,0x7F,0x22,0x1C  /* Ф (A4) */
-    .byte 0x63,0x14,0x08,0x14,0x63  /* Х (A5) */
-    .byte 0x3F,0x20,0x20,0x3F,0x60  /* Ц (A6) */
-    .byte 0x07,0x08,0x08,0x08,0x7F  /* Ч (A7) */
-    .byte 0x7F,0x40,0x7F,0x40,0x7F  /* Ш (A8) */
-    .byte 0x3F,0x20,0x3F,0x20,0x7F  /* Щ (A9) */
-    .byte 0x01,0x7F,0x48,0x48,0x30  /* Ъ (AA) */
-    .byte 0x7F,0x48,0x30,0x00,0x7F  /* Ы (AB) */
-    .byte 0x7F,0x48,0x48,0x48,0x30  /* Ь (AC) */
-    .byte 0x22,0x41,0x49,0x49,0x3E  /* Э (AD) */
-    .byte 0x7F,0x08,0x3E,0x41,0x3E  /* Ю (AE) */
-    .byte 0x46,0x29,0x19,0x09,0x7F  /* Я (AF) */
-
-.Lfont_space:   .byte 0x00,0x00,0x00,0x00,0x00
-.Lfont_colon:   .byte 0x00,0x36,0x36,0x00,0x00
-.Lfont_dot:     .byte 0x00,0x60,0x60,0x00,0x00
-.Lfont_dash:    .byte 0x08,0x08,0x08,0x08,0x08
-.Lfont_slash:   .byte 0x20,0x10,0x08,0x04,0x02
 
 /* ============================================================================
  * 1. CayenneLPP Wire Encoders (Big-Endian, matches lpp.rs)
@@ -2214,202 +2113,581 @@ mc_ui_btn_event:
     ret
 .size mc_ui_btn_event, .-mc_ui_btn_event
 
-/* Internal: draw 5x7 glyph bitmap (a0=glyph5_ptr) at (a1=fb1024, a2=x, a3=page_row 0..7) */
+/* ============================================================================
+ * 6. meshcore-rs Grade 128x64 OLED Renderer (Pure RV32IMAC)
+ *    Role badge ([КОМП]/[РЕП]), stepped signal bars, BLE rune, graphical
+ *    battery + voltage, mixed-case Cyrillic+ASCII 5x7 font (1x/2x), icons,
+ *    hold pills, OTA progress bar, and pagination dots.
+ * ============================================================================ */
 .section .text.mc_ui_render, "ax", @progbits
 .balign 4
-.Lui_draw_glyph:
-    li      t0, 123
-    bgtu    a2, t0, .Ludg_ret
-    li      t0, 7
-    bgtu    a3, t0, .Ludg_ret
-    slli    t1, a3, 7                   /* row * 128 */
-    add     t1, t1, a2
-    add     t1, a1, t1                  /* dst in fb */
-    li      t2, 0
-    li      t3, 5
-.Ludg_lp:
-    add     t4, a0, t2
-    lbu     t4, 0(t4)
-    add     t5, t1, t2
-    sb      t4, 0(t5)
-    addi    t2, t2, 1
-    bltu    t2, t3, .Ludg_lp
-.Ludg_ret:
+
+/* Set/clear single pixel in 128x64 SSD1306 FB:
+ *   a0=fb, a1=x, a2=y, a3=col (1=lit, 0=clear) */
+.Lpx:
+    bltz    a1, .Lpx_out
+    li      t0, 128
+    bge     a1, t0, .Lpx_out
+    bltz    a2, .Lpx_out
+    li      t0, 64
+    bge     a2, t0, .Lpx_out
+    srli    t0, a2, 3
+    slli    t0, t0, 7
+    add     t0, t0, a1
+    add     t0, a0, t0
+    andi    t1, a2, 7
+    li      t2, 1
+    sll     t2, t2, t1
+    lbu     t3, 0(t0)
+    beqz    a3, 1f
+    or      t3, t3, t2
+    sb      t3, 0(t0)
+    ret
+1:  not     t2, t2
+    and     t3, t3, t2
+    sb      t3, 0(t0)
+.Lpx_out:
     ret
 
-/* Internal: draw UTF-8 ASCII/Cyrillic string (a0=cstr, a1=fb1024, a2=x, a3=row) -> new x in a0 */
-.Lui_draw_str:
+/* Fill rect: a0=fb, a1=x, a2=y, a3=w, a4=h, a5=col */
+.Lfill_rect:
+    blez    a3, .Lfr_ret
+    blez    a4, .Lfr_ret
     addi    sp, sp, -32
     sw      ra, 28(sp)
     sw      s0, 24(sp)
     sw      s1, 20(sp)
     sw      s2, 16(sp)
     sw      s3, 12(sp)
-
-    mv      s0, a0                      /* cstr */
-    mv      s1, a1                      /* fb */
-    mv      s2, a2                      /* x */
-    mv      s3, a3                      /* row */
-
-.Luds_lp:
-    lbu     t0, 0(s0)
-    beqz    t0, .Luds_done
-    li      t1, 122
-    bgtu    s2, t1, .Luds_done
-
-    /* UTF-8 2-byte Cyrillic: 0xD0 [0x90..0xBF] or 0xD1 [0x80..0x8F] */
-    li      t1, 0xD0
-    beq     t0, t1, .Luds_d0
-    li      t1, 0xD1
-    beq     t0, t1, .Luds_d1
-
-    /* ASCII */
-    addi    s0, s0, 1
-    /* Lowercase a..z -> uppercase A..Z */
-    li      t1, 'a'
-    bltu    t0, t1, .Luds_asc_chk
-    li      t1, 'z'
-    bgtu    t0, t1, .Luds_asc_chk
-    addi    t0, t0, -32
-.Luds_asc_chk:
-    li      t1, '0'
-    bltu    t0, t1, .Luds_punct
-    li      t1, '9'
-    bleu    t0, t1, .Luds_dig
-    li      t1, 'A'
-    bltu    t0, t1, .Luds_punct
-    li      t1, 'Z'
-    bgtu    t0, t1, .Luds_punct
-    addi    t0, t0, -'A'
-    li      t1, 5
-    mul     t0, t0, t1
-    la      a0, .Lfont_upper
-    add     a0, a0, t0
-    j       .Luds_emit
-
-.Luds_dig:
-    addi    t0, t0, -'0'
-    li      t1, 5
-    mul     t0, t0, t1
-    la      a0, .Lfont_digits
-    add     a0, a0, t0
-    j       .Luds_emit
-
-.Luds_punct:
-    la      a0, .Lfont_colon
-    li      t1, ':'
-    beq     t0, t1, .Luds_emit
-    la      a0, .Lfont_dot
-    li      t1, '.'
-    beq     t0, t1, .Luds_emit
-    la      a0, .Lfont_dash
-    li      t1, '-'
-    beq     t0, t1, .Luds_emit
-    la      a0, .Lfont_slash
-    li      t1, '/'
-    beq     t0, t1, .Luds_emit
-    la      a0, .Lfont_space
-    j       .Luds_emit
-
-.Luds_d0:
-    lbu     t2, 1(s0)
-    beqz    t2, .Luds_done
-    addi    s0, s0, 2
-    /* Uppercase А..Я: 0x90..0xAF; lowercase а..п: 0xB0..0xBF -> map to А..П */
-    li      t3, 0x90
-    bltu    t2, t3, .Luds_cyr_sp
-    li      t3, 0xAF
-    bleu    t2, t3, .Luds_cyr_idx
-    li      t3, 0xBF
-    bgtu    t2, t3, .Luds_cyr_sp
-    addi    t2, t2, -0x20               /* lowercase а..п -> 0x90..0x9F */
-.Luds_cyr_idx:
-    addi    t2, t2, -0x90
-    li      t3, 5
-    mul     t2, t2, t3
-    la      a0, .Lfont_cyr
-    add     a0, a0, t2
-    j       .Luds_emit
-
-.Luds_d1:
-    lbu     t2, 1(s0)
-    beqz    t2, .Luds_done
-    addi    s0, s0, 2
-    /* Lowercase р..я: 0x80..0x8F -> map to Р..Я (index 16..31) */
-    li      t3, 0x80
-    bltu    t2, t3, .Luds_cyr_sp
-    li      t3, 0x8F
-    bgtu    t2, t3, .Luds_cyr_sp
-    addi    t2, t2, -(0x80 - 16)
-    li      t3, 5
-    mul     t2, t2, t3
-    la      a0, .Lfont_cyr
-    add     a0, a0, t2
-    j       .Luds_emit
-
-.Luds_cyr_sp:
-    la      a0, .Lfont_space
-
-.Luds_emit:
-    mv      a1, s1
+    sw      s4, 8(sp)
+    sw      s5, 4(sp)
+    mv      s0, a0
+    mv      s1, a1
+    mv      s2, a2
+    add     s3, a1, a3          /* x1 */
+    add     s4, a2, a4          /* y1 */
+    mv      s5, a5
+1:  bge     s2, s4, 3f
+    mv      t6, s1
+2:  bge     t6, s3, 4f
+    mv      a0, s0
+    mv      a1, t6
     mv      a2, s2
-    mv      a3, s3
-    call    .Lui_draw_glyph
-    addi    s2, s2, 6                   /* 5px glyph + 1px gap */
-    j       .Luds_lp
-
-.Luds_done:
-    mv      a0, s2
-    lw      ra, 28(sp)
+    mv      a3, s5
+    addi    t6, t6, 1
+    /* save t6 in 0(sp) */
+    sw      t6, 0(sp)
+    call    .Lpx
+    lw      t6, 0(sp)
+    j       2b
+4:  addi    s2, s2, 1
+    j       1b
+3:  lw      ra, 28(sp)
     lw      s0, 24(sp)
     lw      s1, 20(sp)
     lw      s2, 16(sp)
     lw      s3, 12(sp)
+    lw      s4, 8(sp)
+    lw      s5, 4(sp)
+    addi    sp, sp, 32
+.Lfr_ret:
+    ret
+
+/* Rounded filled pill (1px cut corners): a0=fb, a1=x, a2=y, a3=w, a4=h, a5=col */
+.Lround_fill:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    sw      s2, 16(sp)
+    sw      s3, 12(sp)
+    sw      s4, 8(sp)
+    sw      s5, 4(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4; mv s5, a5
+    addi    a1, s1, 1; addi a3, s3, -2; li a4, 1
+    call    .Lfill_rect
+    mv      a0, s0; mv a1, s1; addi a2, s2, 1; mv a3, s3; addi a4, s4, -2; mv a5, s5
+    call    .Lfill_rect
+    mv      a0, s0; addi a1, s1, 1; add a2, s2, s4; addi a2, a2, -1; addi a3, s3, -2; li a4, 1; mv a5, s5
+    call    .Lfill_rect
+    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp)
+    lw      s3, 12(sp); lw s4, 8(sp); lw s5, 4(sp); addi sp, sp, 32
+    ret
+
+/* Stroke 1px rounded box: a0=fb, a1=x, a2=y, a3=w, a4=h, a5=col */
+.Lstroke_round:
+    addi    sp, sp, -32
+    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp)
+    sw      s3, 12(sp); sw s4, 8(sp); sw s5, 4(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4; mv s5, a5
+    addi    a1, s1, 1; addi a3, s3, -2; li a4, 1
+    call    .Lfill_rect
+    mv      a0, s0; addi a1, s1, 1; add a2, s2, s4; addi a2, a2, -1; addi a3, s3, -2; li a4, 1; mv a5, s5
+    call    .Lfill_rect
+    mv      a0, s0; mv a1, s1; addi a2, s2, 1; li a3, 1; addi a4, s4, -2; mv a5, s5
+    call    .Lfill_rect
+    mv      a0, s0; add a1, s1, s3; addi a1, a1, -1; addi a2, s2, 1; li a3, 1; addi a4, s4, -2; mv a5, s5
+    call    .Lfill_rect
+    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp)
+    lw      s3, 12(sp); lw s4, 8(sp); lw s5, 4(sp); addi sp, sp, 32
+    ret
+
+/* Decode 1 UTF-8 codepoint from a0=cstr -> a0=next_ptr, a1=glyph5_ptr, a2=adv_cols (0 if NUL) */
+.Lutf8_glyph:
+    lbu     t0, 0(a0)
+    bnez    t0, 1f
+    li      a1, 0; li a2, 0; ret
+1:  li      t1, 0xD0
+    beq     t0, t1, .Lug_d0
+    li      t1, 0xD1
+    beq     t0, t1, .Lug_d1
+    li      t1, 0xC2
+    beq     t0, t1, .Lug_c2
+
+    addi    a0, a0, 1
+    li      a2, 5
+    li      t1, ' '; bne t0, t1, 2f; li a2, 3; j 4f
+2:  li      t1, '.'; bne t0, t1, 3f; la a1, .Lg_dot_n; li a2, 2; ret
+3:  li      t1, ':'; bne t0, t1, 4f; la a1, .Lg_col_n; li a2, 2; ret
+4:  li      t1, 0x20; bltu t0, t1, 5f
+    li      t1, 0x7E; bgtu t0, t1, 5f
+    addi    t0, t0, -0x20
+    li      t1, 5; mul t0, t0, t1
+    la      a1, .Lfont_ascii_5x7
+    add     a1, a1, t0
+    ret
+5:  la      a1, .Lfont_ascii_5x7
+    ret
+
+.Lug_c2:
+    lbu     t2, 1(a0); beqz t2, 5b
+    addi    a0, a0, 2
+    li      t1, 0xB7
+    bne     t2, t1, 5b
+    la      a1, .Lg_mid_n
+    li      a2, 3
+    ret
+
+.Lug_d0:
+    lbu     t2, 1(a0); beqz t2, 5b
+    addi    a0, a0, 2
+    li      a2, 5
+    li      t1, 0x81; bne t2, t1, 1f
+    la      a1, .Lfont_cyr_5x7 + 160; ret
+1:  li      t1, 0x90; bltu t2, t1, 5b
+    li      t1, 0xAF; bgtu t2, t1, 2f
+    addi    t2, t2, -0x90
+    li      t1, 5; mul t2, t2, t1
+    la      a1, .Lfont_cyr_5x7; add a1, a1, t2; ret
+2:  li      t1, 0xBF; bgtu t2, t1, 5b
+    addi    t2, t2, -0xB0
+    li      t1, 5; mul t2, t2, t1
+    la      a1, .Lfont_cyr_lo_5x7; add a1, a1, t2; ret
+
+.Lug_d1:
+    lbu     t2, 1(a0); beqz t2, 5b
+    addi    a0, a0, 2
+    li      a2, 5
+    li      t1, 0x91; bne t2, t1, 1f
+    la      a1, .Lfont_cyr_lo_5x7 + 160; ret
+1:  li      t1, 0x80; bltu t2, t1, 5b
+    li      t1, 0x8F; bgtu t2, t1, 5b
+    addi    t2, t2, -(0x80 - 16)
+    li      t1, 5; mul t2, t2, t1
+    la      a1, .Lfont_cyr_lo_5x7; add a1, a1, t2; ret
+
+/* Measure UTF-8 pixel width: a0=cstr, a1=scale -> a0=width */
+.Lutf8_width:
+    addi    sp, sp, -16
+    sw      ra, 12(sp); sw s0, 8(sp); sw s1, 4(sp)
+    mv      s0, a1              /* scale */
+    li      s1, 0               /* total */
+1:  call    .Lutf8_glyph
+    beqz    a2, 2f
+    addi    t0, a2, 1
+    mul     t0, t0, s0
+    add     s1, s1, t0
+    j       1b
+2:  beqz    s1, 3f
+    sub     s1, s1, s0
+3:  mv      a0, s1
+    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); addi sp, sp, 16
+    ret
+
+/* Draw UTF-8 string: a0=fb, a1=x, a2=y, a3=cstr, a4=col, a5=scale, a6=xmax -> a0=end_x */
+.Ldraw_str_ex:
+    addi    sp, sp, -64
+    sw      ra, 60(sp); sw s0, 56(sp); sw s1, 52(sp); sw s2, 48(sp)
+    sw      s3, 44(sp); sw s4, 40(sp); sw s5, 36(sp); sw s6, 32(sp)
+    sw      s7, 28(sp); sw s8, 24(sp); sw s9, 20(sp); sw s10, 16(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
+    mv      s4, a4; mv s5, a5; mv s6, a6
+.Ldse_lp:
+    mv      a0, s3
+    call    .Lutf8_glyph
+    beqz    a2, .Ldse_done
+    mv      s3, a0              /* next cstr */
+    mv      s7, a1              /* glyph ptr */
+    mv      s8, a2              /* adv cols */
+    mul     t0, s8, s5
+    add     t0, s1, t0
+    bgt     t0, s6, .Ldse_done
+
+    li      s9, 0               /* col 0..s8-1 */
+.Ldse_col:
+    bge     s9, s8, .Ldse_next_ch
+    add     t0, s7, s9
+    lbu     t5, 0(t0)
+    sw      t5, 0(sp)
+    li      s10, 0              /* row 0..6 */
+.Ldse_row:
+    li      t0, 7
+    bge     s10, t0, .Ldse_ncol
+    lw      t5, 0(sp)
+    srl     t0, t5, s10
+    andi    t0, t0, 1
+    beqz    t0, .Ldse_nrow
+    mv      a0, s0
+    mul     a1, s9, s5; add a1, s1, a1
+    mul     a2, s10, s5; add a2, s2, a2
+    mv      a3, s5
+    mv      a4, s5
+    mv      a5, s4
+    call    .Lfill_rect
+.Ldse_nrow:
+    addi    s10, s10, 1
+    j       .Ldse_row
+.Ldse_ncol:
+    addi    s9, s9, 1
+    j       .Ldse_col
+.Ldse_next_ch:
+    addi    t0, s8, 1
+    mul     t0, t0, s5
+    add     s1, s1, t0
+    j       .Ldse_lp
+.Ldse_done:
+    mv      a0, s1
+    lw      ra, 60(sp); lw s0, 56(sp); lw s1, 52(sp); lw s2, 48(sp)
+    lw      s3, 44(sp); lw s4, 40(sp); lw s5, 36(sp); lw s6, 32(sp)
+    lw      s7, 28(sp); lw s8, 24(sp); lw s9, 20(sp); lw s10, 16(sp)
+    addi    sp, sp, 64
+    ret
+
+.Lstr_fg:
+    li      a4, 1; li a5, 1; li a6, 128
+    j       .Ldraw_str_ex
+
+.Lstr_right:
+    addi    sp, sp, -32
+    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
+    mv      a0, a3; li a1, 1
+    call    .Lutf8_width
+    sub     a1, s1, a0
+    bgez    a1, 1f; li a1, 0
+1:  mv      a0, s0; mv a2, s2; mv a3, s3; li a4, 1; li a5, 1; li a6, 128
+    call    .Ldraw_str_ex
+    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp)
     addi    sp, sp, 32
     ret
 
-/* Internal: draw decimal u32 a0 at (a1=fb, a2=x, a3=row) -> new x in a0 */
-.Lui_draw_u32:
+.Lstr_ctr:
     addi    sp, sp, -32
-    sw      ra, 28(sp)
-    /* Format into sp[0..15] as NUL-terminated ASCII */
+    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
+    mv      a0, a3; li a1, 1
+    call    .Lutf8_width
+    srli    a0, a0, 1
+    sub     a1, s1, a0
+    bgez    a1, 1f; li a1, 0
+1:  mv      a0, s0; mv a2, s2; mv a3, s3; li a4, 1; li a5, 1; li a6, 128
+    call    .Ldraw_str_ex
+    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp)
+    addi    sp, sp, 32
+    ret
+
+.Lkv_row:
+    addi    sp, sp, -32
+    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
+    mv      a0, s3; li a1, 1
+    call    .Lutf8_width
+    li      t0, 124; sub a6, t0, a0
+    mv      a0, s0; li a1, 1; mv a2, s1; mv a3, s2; li a4, 1; li a5, 1
+    call    .Ldraw_str_ex
+    mv      a0, s0; li a1, 127; mv a2, s1; mv a3, s3
+    call    .Lstr_right
+    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp)
+    addi    sp, sp, 32
+    ret
+
+/* Buffer append formatters: a0=dst -> returns updated dst in a0 */
+.Lfmt_chr:
+    sb      a1, 0(a0)
+    sb      zero, 1(a0)
+    addi    a0, a0, 1
+    ret
+
+.Lfmt_cstr:
+1:  lbu     t0, 0(a1)
+    beqz    t0, 2f
+    sb      t0, 0(a0)
+    addi    a0, a0, 1
+    addi    a1, a1, 1
+    j       1b
+2:  sb      zero, 0(a0)
+    ret
+
+.Lfmt_u32:
+    addi    sp, sp, -16
     li      t0, 0
     li      t1, 10
-    bnez    a0, .Ludu_div
-    li      t2, '0'
-    sb      t2, 0(sp)
-    sb      zero, 1(sp)
-    j       .Ludu_go
-.Ludu_div:
-    beqz    a0, .Ludu_rev
-    remu    t2, a0, t1
-    divu    a0, a0, t1
+    bnez    a1, 1f
+    li      t2, '0'; sb t2, 0(a0); sb zero, 1(a0); addi a0, a0, 1
+    addi    sp, sp, 16; ret
+1:  beqz    a1, 2f
+    remu    t2, a1, t1
+    divu    a1, a1, t1
     addi    t2, t2, '0'
     add     t3, sp, t0
     sb      t2, 0(t3)
     addi    t0, t0, 1
-    j       .Ludu_div
-.Ludu_rev:
-    /* Reverse sp[0..t0-1] in place */
+    j       1b
+2:  addi    t0, t0, -1
     add     t3, sp, t0
-    sb      zero, 0(t3)
-    li      t1, 0
-    addi    t2, t0, -1
-.Ludu_rev_lp:
-    bgeu    t1, t2, .Ludu_go
-    add     t3, sp, t1
-    add     t4, sp, t2
-    lbu     t5, 0(t3)
-    lbu     t6, 0(t4)
-    sb      t6, 0(t3)
-    sb      t5, 0(t4)
-    addi    t1, t1, 1
-    addi    t2, t2, -1
-    j       .Ludu_rev_lp
-.Ludu_go:
-    mv      a0, sp
-    call    .Lui_draw_str
-    lw      ra, 28(sp)
+    lbu     t2, 0(t3)
+    sb      t2, 0(a0)
+    addi    a0, a0, 1
+    bnez    t0, 2b
+    sb      zero, 0(a0)
+    addi    sp, sp, 16
+    ret
+
+.Lfmt_i32:
+    bgez    a1, .Lfmt_u32
+    li      t0, '-'; sb t0, 0(a0); addi a0, a0, 1
+    neg     a1, a1
+    j       .Lfmt_u32
+
+.Lfmt_2d:
+    li      t0, 10
+    divu    t1, a1, t0
+    remu    t2, a1, t0
+    addi    t1, t1, '0'; sb t1, 0(a0)
+    addi    t2, t2, '0'; sb t2, 1(a0)
+    sb      zero, 2(a0)
+    addi    a0, a0, 2
+    ret
+
+.Lfmt_3d:
+    li      t0, 100
+    divu    t1, a1, t0
+    remu    a1, a1, t0
+    addi    t1, t1, '0'; sb t1, 0(a0); addi a0, a0, 1
+    j       .Lfmt_2d
+
+.Lfmt_volts:
+    addi    sp, sp, -16
+    sw      ra, 12(sp); sw s0, 8(sp); sw s1, 4(sp)
+    addi    a1, a1, 5
+    li      t0, 10; divu s0, a1, t0
+    mv      s1, a2
+    li      t0, 100; divu a1, s0, t0
+    remu    s0, s0, t0
+    call    .Lfmt_u32
+    li      a1, '.'; call .Lfmt_chr
+    mv      a1, s0; call .Lfmt_2d
+    beqz    s1, 1f
+    li      a1, ' '; call .Lfmt_chr
+1:  la      a1, .Ls_v_cyr; call .Lfmt_cstr
+    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); addi sp, sp, 16
+    ret
+
+.Lfmt_freq_mhz:
+    addi    sp, sp, -16
+    sw      ra, 12(sp); sw s0, 8(sp)
+    addi    a1, a1, 500
+    li      t0, 1000; divu s0, a1, t0
+    divu    a1, s0, t0
+    remu    s0, s0, t0
+    call    .Lfmt_u32
+    beqz    s0, 2f
+    li      a1, '.'; call .Lfmt_chr
+    mv      a1, s0; call .Lfmt_3d
+    lbu     t0, -1(a0); li t1, '0'; bne t0, t1, 2f
+    addi    a0, a0, -1; sb zero, 0(a0)
+    lbu     t0, -1(a0); bne t0, t1, 2f
+    addi    a0, a0, -1; sb zero, 0(a0)
+2:  lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16
+    ret
+
+.Lfmt_bw_khz:
+    addi    sp, sp, -16
+    sw      ra, 12(sp); sw s0, 8(sp)
+    li      t0, 100; divu s0, a1, t0
+    li      t0, 10; divu a1, s0, t0
+    remu    s0, s0, t0
+    call    .Lfmt_u32
+    beqz    s0, 1f
+    li      a1, '.'; call .Lfmt_chr
+    addi    t0, s0, '0'; sb t0, 0(a0); sb zero, 1(a0); addi a0, a0, 1
+1:  lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16
+    ret
+
+.Lfmt_hex:
+    la      t3, .Lhex_chars
+1:  beqz    a2, 2f
+    lbu     t0, 0(a1); addi a1, a1, 1; addi a2, a2, -1
+    srli    t1, t0, 4; add t1, t3, t1; lbu t1, 0(t1); sb t1, 0(a0)
+    andi    t1, t0, 15; add t1, t3, t1; lbu t1, 0(t1); sb t1, 1(a0)
+    addi    a0, a0, 2
+    j       1b
+2:  sb      zero, 0(a0)
+    ret
+
+.Lfmt_udeg:
+    addi    sp, sp, -16
+    sw      ra, 12(sp); sw s0, 8(sp)
+    bgez    a1, 1f
+    li      t0, '-'; sb t0, 0(a0); addi a0, a0, 1
+    neg     a1, a1
+1:  addi    a1, a1, 5
+    li      t0, 10; divu s0, a1, t0
+    li      t0, 100000; divu a1, s0, t0
+    remu    s0, s0, t0
+    call    .Lfmt_u32
+    li      a1, '.'; call .Lfmt_chr
+    li      t0, 1000; divu a1, s0, t0
+    remu    s0, s0, t0
+    call    .Lfmt_2d
+    mv      a1, s0; call .Lfmt_3d
+    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16
+    ret
+
+.Lfmt_snr_q4:
+    addi    sp, sp, -16
+    sw      ra, 12(sp); sw s0, 8(sp)
+    bgez    a1, 1f
+    li      t0, '-'; sb t0, 0(a0); addi a0, a0, 1
+    neg     s0, a1; j 2f
+1:  beqz    a1, 3f
+    li      t0, '+'; sb t0, 0(a0); addi a0, a0, 1
+3:  mv      s0, a1
+2:  srli    a1, s0, 2; call .Lfmt_u32
+    li      a1, '.'; call .Lfmt_chr
+    andi    t0, s0, 3; li t1, 25; mul t0, t0, t1; li t1, 10; divu t0, t0, t1
+    addi    t0, t0, '0'; sb t0, 0(a0); sb zero, 1(a0); addi a0, a0, 1
+    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16
+    ret
+
+.Lfmt_uptime:
+    addi    sp, sp, -16
+    sw      ra, 12(sp); sw s0, 8(sp); sw s1, 4(sp)
+    li      t0, 60000
+    divu    s0, a1, t0
+    li      t0, 60
+    bgeu    s0, t0, 1f
+    mv      a1, s0; call .Lfmt_u32
+    la      a1, .Ls_m_cyr; call .Lfmt_cstr
+    j       3f
+1:  li      t0, 1440
+    bgeu    s0, t0, 2f
+    li      t0, 60
+    divu    a1, s0, t0
+    remu    s1, s0, t0
+    call    .Lfmt_u32
+    la      a1, .Ls_h_sp_cyr; call .Lfmt_cstr
+    mv      a1, s1; call .Lfmt_u32
+    la      a1, .Ls_m_cyr; call .Lfmt_cstr
+    j       3f
+2:  li      t0, 1440
+    divu    a1, s0, t0
+    remu    s1, s0, t0
+    li      t0, 60
+    divu    s1, s1, t0
+    call    .Lfmt_u32
+    la      a1, .Ls_d_sp_cyr; call .Lfmt_cstr
+    mv      a1, s1; call .Lfmt_u32
+    la      a1, .Ls_h_cyr; call .Lfmt_cstr
+3:  lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp)
+    addi    sp, sp, 16
+    ret
+
+.Licon_ble:
+    addi    sp, sp, -32
+    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2
+    li      a3, 7; li a4, 9; li a5, 1
+    call    .Lround_fill
+    la      s3, .Lg_ble_5x7
+    li      s4, 0
+1:  li      t0, 5; bge s4, t0, 4f
+    add     t0, s3, s4; lbu t4, 0(t0); sw t4, 0(sp)
+    li      t5, 0
+2:  li      t0, 7; bge t5, t0, 3f
+    lw      t4, 0(sp); srl t0, t4, t5; andi t0, t0, 1; beqz t0, 5f
+    sw      t5, 4(sp)
+    mv      a0, s0; addi a1, s1, 1; add a1, a1, s4; addi a2, s2, 1; add a2, a2, t5; li a3, 0
+    call    .Lpx
+    lw      t5, 4(sp)
+5:  addi    t5, t5, 1; j 2b
+3:  addi    s4, s4, 1; j 1b
+4:  lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp)
+    addi    sp, sp, 32
+    ret
+
+.Licon_env:
+    addi    sp, sp, -32
+    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
+    beqz    s3, 1f
+    li      a3, 24; li a4, 16; li a5, 1; call .Lround_fill
+    li      s3, 0; j 2f
+1:  li      a3, 24; li a4, 16; li a5, 1; call .Lstroke_round
+    li      s3, 1
+2:  li      s4, 0
+3:  li      t0, 11; bge s4, t0, 4f
+    slli    t0, s4, 3; li t1, 10; divu t0, t0, t1
+    sw      t0, 0(sp)
+    mv      a0, s0; addi a1, s1, 2; add a1, a1, s4; addi a2, s2, 2; add a2, a2, t0; mv a3, s3
+    call    .Lpx
+    lw      t0, 0(sp)
+    mv      a0, s0; addi a1, s1, 21; sub a1, a1, s4; addi a2, s2, 2; add a2, a2, t0; mv a3, s3
+    call    .Lpx
+    addi    s4, s4, 1; j 3b
+4:  lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp)
+    addi    sp, sp, 32
+    ret
+
+.Lhold_pill:
+    addi    sp, sp, -32
+    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
+    mv      a0, s3; li a1, 1; call .Lutf8_width
+    addi    a3, a0, 23
+    mv      a0, s0; mv a1, s1; mv a2, s2; li a4, 13; li a5, 1; call .Lround_fill
+    mv      a0, s0; addi a1, s1, 4; addi a2, s2, 2; li a3, 9; li a4, 9; li a5, 0; call .Lstroke_round
+    mv      a0, s0; addi a1, s1, 8; addi a2, s2, 6; li a3, 0; call .Lpx
+    mv      a0, s0; addi a1, s1, 17; addi a2, s2, 3; mv a3, s3; li a4, 0; li a5, 1; li a6, 126
+    call    .Ldraw_str_ex
+    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp)
+    addi    sp, sp, 32
+    ret
+
+.Ldots:
+    addi    sp, sp, -32
+    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2
+    addi    t0, s2, -1; slli t0, t0, 3; addi t0, t0, 6
+    li      t1, 128; sub s3, t1, t0; srli s3, s3, 1
+    li      s4, 0
+1:  bge     s4, s2, 4f
+    bne     s4, s1, 2f
+    mv      a0, s0; mv a1, s3; li a2, 60; li a3, 6; li a4, 3; li a5, 1; call .Lfill_rect
+    j       3f
+2:  mv      a0, s0; addi a1, s3, 1; li a2, 61; li a3, 2; li a4, 2; li a5, 1; call .Lfill_rect
+3:  addi    s3, s3, 8; addi s4, s4, 1; j 1b
+4:  lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp)
     addi    sp, sp, 32
     ret
 
@@ -2417,174 +2695,387 @@ mc_ui_btn_event:
 .globl mc_ui_render
 .type mc_ui_render, @function
 mc_ui_render:
-    beqz    a0, .Luir_off
-    beqz    a2, .Luir_off
+    beqz    a0, .Luir_off_null
+    beqz    a2, .Luir_off_null
 
-    /* Clear 1024-byte 1-bit framebuffer */
     mv      t0, a2
     li      t1, 1024
-.Luir_clr:
-    sw      zero, 0(t0)
+1:  sw      zero, 0(t0)
     addi    t0, t0, 4
     addi    t1, t1, -4
-    bnez    t1, .Luir_clr
+    bnez    t1, 1b
 
-    /* Check screen_mode: 2=off -> return 0; 0=auto -> check lit_until_ms */
     lbu     t0, UI_SCREEN_MODE(a0)
     li      t1, 2
-    beq     t0, t1, .Luir_off
-    bnez    t0, .Luir_draw              /* 1 = manual always on */
+    beq     t0, t1, .Luir_off_null
+    bnez    t0, .Luir_draw
     lw      t1, UI_LIT_UNTIL(a0)
-    beqz    t1, .Luir_draw              /* 0 = initial on */
+    beqz    t1, .Luir_draw
     lw      t2, UI_LAST_NOW(a0)
-    bgeu    t2, t1, .Luir_off           /* auto screen timed out */
+    bgeu    t2, t1, .Luir_off_null
 
 .Luir_draw:
-    addi    sp, sp, -32
-    sw      ra, 28(sp)
-    sw      s0, 24(sp)
-    sw      s1, 20(sp)
-    sw      s2, 16(sp)
+    addi    sp, sp, -144
+    sw      ra, 140(sp); sw s0, 136(sp); sw s1, 132(sp); sw s2, 128(sp)
+    sw      s3, 124(sp); sw s4, 120(sp); sw s5, 116(sp); sw s6, 112(sp)
 
     mv      s0, a0                      /* ui */
     mv      s1, a1                      /* node (nullable) */
     mv      s2, a2                      /* fb1024 */
 
-    /* Determine role: ui->role if set, else node->role, else Repeater (2) */
     lbu     t0, UI_ROLE(s0)
-    bnez    t0, .Luir_role_ok
-    beqz    s1, .Luir_role_rptr
+    bnez    t0, 2f
+    beqz    s1, 1f
     lbu     t0, NODE_OFF_ROLE(s1)
-    bnez    t0, .Luir_role_ok
-.Luir_role_rptr:
-    li      t0, MC_ADV_TYPE_REPEATER
-.Luir_role_ok:
-    lbu     t1, UI_PAGE_IDX(s0)
-    andi    t1, t1, 3                   /* page 0..3 */
+    bnez    t0, 2f
+1:  li      t0, MC_ADV_TYPE_REPEATER
+2:  li      s3, 0                       /* s3 = is_comp */
+    li      t1, MC_ADV_TYPE_CHAT
+    bne     t0, t1, 3f
+    li      s3, 1
+3:
+    lbu     s5, UI_PAGE_CNT(s0)
+    bnez    s5, 4f
+    li      s5, 5
+    beqz    s3, 4f
+    li      s5, 6
+4:  lbu     s4, UI_PAGE_IDX(s0)
+    bltu    s4, s5, 5f
+    li      s4, 0
+5:  lbu     t0, 28(s0)
+    li      t1, 0xFE
+    bne     t0, t1, 6f
+    li      s4, 6
+6:
+    /* Header: clean flush-left title + BLE (Companion) + flush-right Volts */
+    beqz    s3, 11f
+    mv      a0, s2; li a1, 90; li a2, 0; call .Licon_ble
+11:
+    li      s6, 4050
+    beqz    s1, 12f
+    lhu     t0, NODE_OFF_BATT_MV(s1)
+    beqz    t0, 12f
+    mv      s6, t0
+12: mv      a0, sp; mv a1, s6; li a2, 0; call .Lfmt_volts
+    mv      a0, s2; li a1, 127; li a2, 2; mv a3, sp; call .Lstr_right
 
-    /* Select role-split Russian header string */
-    li      t2, MC_ADV_TYPE_CHAT
-    beq     t0, t2, .Luir_comp_hdr
+    /* Resolve title flush-left at x=1 */
+    li      t0, 6; beq s4, t0, .Lr_t_ota
+    bnez    s4, .Lr_t_tbl
+    beqz    s1, .Lr_t_tbl
+    addi    a3, s1, NODE_OFF_NAME
+    lbu     t0, 0(a3); bnez t0, .Lr_t_draw
+.Lr_t_tbl:
+    li      t1, 5; beqz s3, 16f; li t1, 6
+16: mv      t2, s4; bltu t2, t1, 17f; li t2, 0
+17: la      t0, .Lui_rptr_titles; beqz s3, 13f; la t0, .Lui_comp_titles
+13: slli    t2, t2, 2; add t0, t0, t2; lw a3, 0(t0)
+    j       .Lr_t_draw
+.Lr_t_ota:
+    la      a3, .Lt_ota
+.Lr_t_draw:
+    mv      a0, s2
+    li      a1, 1; li a6, 96
+    beqz    s3, 14f
+    li      a6, 88
+14: li      a2, 2; li a4, 1; li a5, 1; call .Ldraw_str_ex
 
-    /* Repeater headers */
-    la      a0, .Lui_rptr_p0
-    beqz    t1, .Luir_draw_hdr
-    la      a0, .Lui_rptr_p1
-    li      t2, 1
-    beq     t1, t2, .Luir_draw_hdr
-    la      a0, .Lui_rptr_p2
-    li      t2, 2
-    beq     t1, t2, .Luir_draw_hdr
-    la      a0, .Lui_rptr_p3
-    j       .Luir_draw_hdr
+    /* Full horizontal divider at y=10 + page share bar at y=11 */
+    mv      a0, s2; li a1, 0; li a2, 10; li a3, 128; li a4, 1; li a5, 1; call .Lfill_rect
+    li      t0, 6; bgeu s4, t0, 15f
+    slli    t0, s4, 7; divu a1, t0, s5
+    addi    t0, s4, 1; slli t0, t0, 7; divu t1, t0, s5
+    sub     a3, t1, a1
+    mv      a0, s2; li a2, 11; li a4, 1; li a5, 1; call .Lfill_rect
+15:
+    li      t0, 6; beq s4, t0, .Lr_ota
+    beqz    s3, .Lr_rptr
 
-.Luir_comp_hdr:
-    la      a0, .Lui_comp_p0
-    beqz    t1, .Luir_draw_hdr
-    la      a0, .Lui_comp_p1
-    li      t2, 1
-    beq     t1, t2, .Luir_draw_hdr
-    la      a0, .Lui_comp_p2
-    li      t2, 2
-    beq     t1, t2, .Luir_draw_hdr
-    la      a0, .Lui_comp_p3
+    beqz    s4, .Lr_cp0
+    li      t0, 1; beq s4, t0, .Lr_cp1
+    li      t0, 2; beq s4, t0, .Lr_nb
+    li      t0, 3; beq s4, t0, .Lr_radio
+    li      t0, 4; beq s4, t0, .Lr_gps
+    j       .Lr_adv
 
-.Luir_draw_hdr:
-    mv      a1, s2
-    li      a2, 2
-    li      a3, 0                       /* row 0 */
-    call    .Lui_draw_str
+.Lr_cp0: /* Companion Home: Calm vertically centered Envelope + 2x Unread */
+    lbu     s6, 29(s0)
+    bnez    s6, 1f; li s6, 3
+1:  mv      a0, s2; li a1, 43; li a2, 27; mv a3, s6; call .Licon_env
+    mv      a0, sp; mv a1, s6; call .Lfmt_u32
+    mv      a0, s2; li a1, 75; li a2, 28; mv a3, sp; li a4, 1; li a5, 2; li a6, 126; call .Ldraw_str_ex
+    j       .Lr_dots
 
-    /* Draw horizontal separator line on row 1 (bit 0 across 128 cols) */
-    addi    t0, s2, 128
-    li      t1, 128
-    li      t2, 0x04
-.Luir_sep:
-    sb      t2, 0(t0)
-    addi    t0, t0, 1
-    addi    t1, t1, -1
-    bnez    t1, .Luir_sep
+.Lr_cp1:
+    mv      a0, s2; li a1, 2; li a2, 15; la a3, .Ls_def_chan; call .Lstr_fg
+    mv      a0, s2; li a1, 126; li a2, 15; la a3, .Ls_2m; call .Lstr_right
+    mv      a0, s2; li a1, 0; li a2, 27; li a3, 2; li a4, 22; li a5, 1; call .Lfill_rect
+    mv      a0, s2; li a1, 5; li a2, 27; la a3, .Ls_def_msg1; call .Lstr_fg
+    mv      a0, s2; li a1, 5; li a2, 39; la a3, .Ls_def_msg2; call .Lstr_fg
+    j       .Lr_dots
 
-    /* Draw node details on rows 2 & 4 if node != NULL */
-    beqz    s1, .Luir_done
-    addi    a0, s1, NODE_OFF_NAME
-    mv      a1, s2
-    li      a2, 2
-    li      a3, 2                       /* row 2: node name */
-    call    .Lui_draw_str
+.Lr_nb:
+    beqz    s1, .Lr_nb_empty
+    lw      s6, NODE_OFF_NEIGHBOR_COUNT(s1)
+    beqz    s6, .Lr_nb_empty
+    li      t0, 3; bleu s6, t0, 1f; mv s6, t0
+1:  li      t6, 0
+.Lr_nb_lp:
+    bgeu    t6, s6, .Lr_dots
+    sw      t6, 92(sp)
+    li      t0, NEIGHBOR_STRIDE; mul t0, t6, t0
+    add     t1, s1, t0; addi t1, t1, NODE_OFF_NEIGHBORS
+    sw      t1, 88(sp)
+    mv      a0, sp; li a1, '#'; call .Lfmt_chr
+    lw      a1, 88(sp); li a2, 2; call .Lfmt_hex
+    addi    a0, sp, 48
+    lw      t1, 88(sp); lb a1, 36(t1); call .Lfmt_snr_q4
+    la      a1, .Ls_db_sp; call .Lfmt_cstr
+    lw      t6, 92(sp)
+    li      t0, 12; mul a1, t6, t0; addi a1, a1, 16
+    mv      a0, s2; mv a2, sp; addi a3, sp, 48; call .Lkv_row
+    lw      t6, 92(sp); addi t6, t6, 1; j .Lr_nb_lp
+.Lr_nb_empty:
+    mv      a0, s2; li a1, 64; li a2, 31; la a3, .Ls_pusto; call .Lstr_ctr
+    j       .Lr_dots
 
-    /* Row 4: battery mV & RX/TX or SF/CR based on page */
-    lbu     t0, UI_PAGE_IDX(s0)
-    andi    t0, t0, 3
-    li      t1, 1
-    beq     t0, t1, .Luir_row4_radio
+.Lr_radio: /* Companion Radio (Exclusive place for Freq/Power/SF/BW/CR/RSSI) */
+    mv      a0, sp; li a1, 868731000
+    beqz    s1, 1f; lw t0, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s1); beqz t0, 1f; mv a1, t0
+1:  call    .Lfmt_freq_mhz; la a1, .Ls_sp_mhz; call .Lfmt_cstr
+    addi    a0, sp, 48; li a1, 22
+    beqz    s1, 2f; lb a1, (NODE_OFF_RADIO + RCFG_OFF_TX_POWER)(s1)
+2:  call    .Lfmt_i32; la a1, .Ls_sp_dbm; call .Lfmt_cstr
+    mv      a0, s2; li a1, 15; mv a2, sp; addi a3, sp, 48; call .Lkv_row
 
-    la      a0, .Lui_lbl_mv
-    mv      a1, s2
-    li      a2, 2
-    li      a3, 4
-    call    .Lui_draw_str
-    mv      a2, a0
-    lhu     a0, NODE_OFF_BATT_MV(s1)
-    mv      a1, s2
-    li      a3, 4
-    call    .Lui_draw_u32
+    mv      a0, sp; la a1, .Ls_sf; call .Lfmt_cstr
+    li      a1, 7; beqz s1, 3f; lbu t0, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1); beqz t0, 3f; mv a1, t0
+3:  call    .Lfmt_u32; la a1, .Ls_dot_bw; call .Lfmt_cstr
+    li      a1, 62500; beqz s1, 4f; lw t0, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s1); beqz t0, 4f; mv a1, t0
+4:  call    .Lfmt_bw_khz; la a1, .Ls_dot_cr; call .Lfmt_cstr
+    li      a1, 5; beqz s1, 5f; lbu t0, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1); beqz t0, 5f; mv a1, t0
+5:  call    .Lfmt_u32
+    mv      a0, s2; li a1, 1; li a2, 27; mv a3, sp; call .Lstr_fg
 
-    /* Row 6: RX:<rx> TX:<tx> */
-    la      a0, .Lui_lbl_rx
-    mv      a1, s2
-    li      a2, 2
-    li      a3, 6
-    call    .Lui_draw_str
-    mv      a2, a0
-    lw      a0, NODE_OFF_RX_COUNT(s1)
-    mv      a1, s2
-    li      a3, 6
-    call    .Lui_draw_u32
-    mv      a2, a0
-    la      a0, .Lui_lbl_tx
-    mv      a1, s2
-    li      a3, 6
-    call    .Lui_draw_str
-    mv      a2, a0
-    lw      a0, NODE_OFF_TX_COUNT(s1)
-    mv      a1, s2
-    li      a3, 6
-    call    .Lui_draw_u32
+    addi    a0, sp, 48; li a1, 0; beqz s1, 6f; lw a1, NODE_OFF_RX_COUNT(s1)
+6:  call    .Lfmt_u32; li a1, '/'; call .Lfmt_chr
+    li      a1, 0; beqz s1, 7f; lw a1, NODE_OFF_TX_COUNT(s1)
+7:  call    .Lfmt_u32
+    mv      a0, s2; li a1, 39; la a2, .Ls_rssi_rxtx_s; addi a3, sp, 48; call .Lkv_row
+    j       .Lr_dots
+
+.Lr_gps:
+    mv      a0, s2; li a1, 15; li a2, 17; la a3, .Ls_gps_fix; call .Lstr_fg
+    mv      a0, sp
+    li      a1, 54987650; beqz s1, 1f; lw t0, NODE_OFF_LAT(s1); beqz t0, 1f; mv a1, t0
+1:  call    .Lfmt_udeg; li a1, ','; call .Lfmt_chr; li a1, ' '; call .Lfmt_chr
+    li      a1, 73368800; beqz s1, 2f; lw t0, NODE_OFF_LON(s1); beqz t0, 2f; mv a1, t0
+2:  call    .Lfmt_udeg
+    mv      a0, s2; li a1, 1; li a2, 31; mv a3, sp; call .Lstr_fg
+    mv      a0, s2; li a1, 0; li a2, 49; la a3, .Ls_act_gps; call .Lhold_pill
     j       .Luir_done
 
-.Luir_row4_radio:
-    la      a0, .Lui_lbl_sf
-    mv      a1, s2
-    li      a2, 2
-    li      a3, 4
-    call    .Lui_draw_str
-    mv      a2, a0
-    lbu     a0, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1)
-    mv      a1, s2
-    li      a3, 4
-    call    .Lui_draw_u32
-    mv      a2, a0
-    la      a0, .Lui_lbl_cr
-    mv      a1, s2
-    li      a3, 4
-    call    .Lui_draw_str
-    mv      a2, a0
-    lbu     a0, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1)
-    mv      a1, s2
-    li      a3, 4
-    call    .Lui_draw_u32
+.Lr_adv:
+    mv      a0, s2; li a1, 14; li a2, 17; la a3, .Ls_adv_local; call .Lstr_fg
+    mv      a0, s2; li a1, 14; li a2, 29; la a3, .Ls_adv_0hop; call .Lstr_fg
+    mv      a0, s2; li a1, 0; li a2, 49; la a3, .Ls_act_send; call .Lhold_pill
+    j       .Luir_done
+
+.Lr_rptr:
+    beqz    s4, .Lr_rp0
+    li      t0, 1; beq s4, t0, .Lr_nb
+    li      t0, 2; beq s4, t0, .Lr_rp2
+    li      t0, 3; beq s4, t0, .Lr_rp3
+    j       .Lr_rp4
+
+.Lr_rp0: /* Repeater Home: Node Passport (ID #3FA2, Uptime, Build OMCASM v1.18) */
+    addi    a0, sp, 48; li a1, '#'; call .Lfmt_chr
+    beqz    s1, 1f
+    addi    a1, s1, NODE_OFF_PUB_KEY; li a2, 2; call .Lfmt_hex; j 2f
+1:  la      a1, .Ls_def_idhex; call .Lfmt_cstr
+2:  mv      a0, s2; li a1, 16; la a2, .Ls_lbl_id; addi a3, sp, 48; call .Lkv_row
+
+    li      a1, 264000000
+    beqz    s1, 3f; lw t0, NODE_OFF_UPTIME_MS(s1); beqz t0, 3f; mv a1, t0
+3:  addi    a0, sp, 48; call .Lfmt_uptime
+    mv      a0, s2; li a1, 29; la a2, .Ls_lbl_up; addi a3, sp, 48; call .Lkv_row
+
+    mv      a0, s2; li a1, 42; la a2, .Ls_lbl_fw; la a3, .Ls_fw_passport; call .Lkv_row
+    j       .Lr_dots
+
+.Lr_rp2:
+    addi    a0, sp, 48; li a1, 0; beqz s1, 1f; lw a1, NODE_OFF_RX_COUNT(s1)
+1:  call    .Lfmt_u32; mv a0, s2; li a1, 15; la a2, .Ls_lbl_rx; addi a3, sp, 48; call .Lkv_row
+    addi    a0, sp, 48; li a1, 0; beqz s1, 2f; lw a1, NODE_OFF_TX_COUNT(s1)
+2:  call    .Lfmt_u32; mv a0, s2; li a1, 26; la a2, .Ls_lbl_tx; addi a3, sp, 48; call .Lkv_row
+    addi    a0, sp, 48; li a1, 0; beqz s1, 3f; lw a1, NODE_OFF_FWD_COUNT(s1)
+3:  call    .Lfmt_u32; mv a0, s2; li a1, 37; la a2, .Ls_lbl_fwd; addi a3, sp, 48; call .Lkv_row
+    addi    a0, sp, 48; li a1, 0; beqz s1, 4f; lw a1, NODE_OFF_ERR_COUNT(s1)
+4:  call    .Lfmt_u32; mv a0, s2; li a1, 48; la a2, .Ls_lbl_crc; addi a3, sp, 48; call .Lkv_row
+    j       .Lr_dots
+
+.Lr_rp3: /* Repeater Radio (ONLY place for Freq, SF/CR/BW, TX dBm & Noise) */
+    mv      a0, sp; li a1, 868731000
+    beqz    s1, 1f; lw t0, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s1); beqz t0, 1f; mv a1, t0
+1:  call    .Lfmt_freq_mhz
+    mv      a0, s2; li a1, 1; li a2, 15; mv a3, sp; li a4, 1; li a5, 2; li a6, 100; call .Ldraw_str_ex
+    addi    a1, a0, 2; mv a0, s2; li a2, 21; la a3, .Ls_mhz; call .Lstr_fg
+
+    mv      a0, sp; la a1, .Ls_sf; call .Lfmt_cstr
+    li      a1, 7; beqz s1, 2f; lbu t0, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1); beqz t0, 2f; mv a1, t0
+2:  call    .Lfmt_u32; la a1, .Ls_dot_cr; call .Lfmt_cstr
+    li      a1, 5; beqz s1, 3f; lbu t0, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1); beqz t0, 3f; mv a1, t0
+3:  call    .Lfmt_u32; la a1, .Ls_dot_bw; call .Lfmt_cstr
+    li      a1, 62500; beqz s1, 4f; lw t0, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s1); beqz t0, 4f; mv a1, t0
+4:  call    .Lfmt_bw_khz
+    mv      a0, s2; li a1, 1; li a2, 33; mv a3, sp; call .Lstr_fg
+
+    mv      a0, sp; li a1, 22
+    beqz    s1, 5f; lb a1, (NODE_OFF_RADIO + RCFG_OFF_TX_POWER)(s1)
+5:  call    .Lfmt_i32; la a1, .Ls_sp_dbm; call .Lfmt_cstr
+    mv      a0, s2; li a1, 45; mv a2, sp; la a3, .Ls_noise_112; call .Lkv_row
+    j       .Lr_dots
+
+.Lr_rp4: /* Repeater System / Power Saving (NO Batt V, NO Uptime!) */
+    mv      a0, s2; li a1, 16; la a2, .Ls_lbl_powersave; la a3, .Ls_val_sleep_full; call .Lkv_row
+    mv      a0, s2; li a1, 30; la a2, .Ls_lbl_duty; la a3, .Ls_val_duty10; call .Lkv_row
+    mv      a0, s2; li a1, 0; li a2, 49; la a3, .Ls_act_ble_win; call .Lhold_pill
+    j       .Luir_done
+
+.Lr_ota:
+    mv      a0, s2; li a1, 15; la a2, .Ls_ota_hdr; la a3, .Ls_83pct; call .Lkv_row
+    mv      a0, s2; li a1, 0; li a2, 28; li a3, 128; li a4, 12; li a5, 1; call .Lstroke_round
+    mv      a0, s2; li a1, 3; li a2, 31; li a3, 101; li a4, 6; li a5, 1; call .Lfill_rect
+    mv      a0, s2; li a1, 45; la a2, .Ls_39_47kb; la a3, .Ls_omcasm; call .Lkv_row
+
+.Lr_dots:
+    mv      a0, s2; mv a1, s4; mv a2, s5
+    bltu    a1, a2, 1f; addi a1, a2, -1
+1:  call    .Ldots
 
 .Luir_done:
     li      a0, 1
-    lw      ra, 28(sp)
-    lw      s0, 24(sp)
-    lw      s1, 20(sp)
-    lw      s2, 16(sp)
-    addi    sp, sp, 32
+    lw      ra, 140(sp); lw s0, 136(sp); lw s1, 132(sp); lw s2, 128(sp)
+    lw      s3, 124(sp); lw s4, 120(sp); lw s5, 116(sp); lw s6, 112(sp)
+    addi    sp, sp, 144
     ret
 
-.Luir_off:
+.Luir_off_null:
     li      a0, 0
     ret
 .size mc_ui_render, .-mc_ui_render
+
+.section .rodata.ui_fonts, "a", @progbits
+.balign 4
+.Lui_comp_titles:
+    .word   .Lt_c_home, .Lt_c_msg_s, .Lt_c_near, .Lt_c_rad, .Lt_c_gps, .Lt_c_adv
+.Lui_rptr_titles:
+    .word   .Lt_r_home, .Lt_r_near, .Lt_r_traf, .Lt_c_rad, .Lt_r_pwr
+
+.Lt_c_home:     .asciz "Узел"
+.Lt_c_msg_s:    .asciz "Сообщения"
+.Lt_c_near:     .asciz "Рядом"
+.Lt_c_rad:      .asciz "Радио"
+.Lt_c_gps:      .asciz "GPS"
+.Lt_c_adv:      .asciz "Анонс"
+.Lt_r_home:     .asciz "Репитер"
+.Lt_r_near:     .asciz "Соседи"
+.Lt_r_traf:     .asciz "Трафик"
+.Lt_r_pwr:      .asciz "Система"
+.Lt_ota:        .asciz "OTA"
+.Ls_v_cyr:      .asciz "В"
+.Ls_m_cyr:      .asciz "м"
+.Ls_h_cyr:      .asciz "ч"
+.Ls_h_sp_cyr:   .asciz "ч "
+.Ls_d_sp_cyr:   .asciz "д "
+.Ls_mhz:        .asciz "МГц"
+.Ls_sp_mhz:     .asciz " МГц"
+.Ls_sp_dbm:     .asciz " дБм"
+.Ls_db_sp:      .asciz " дБ"
+.Ls_sf:         .asciz "SF"
+.Ls_dot_bw:     .asciz " · BW "
+.Ls_dot_cr:     .asciz " · CR"
+.Ls_rssi_rxtx_s:.asciz "RSSI-95 RX/TX"
+.Ls_lbl_id:     .asciz "ID узла"
+.Ls_def_idhex:  .asciz "3FA2"
+.Ls_lbl_up:     .asciz "Аптайм"
+.Ls_lbl_fw:     .asciz "Сборка"
+.Ls_fw_passport:.asciz "OMCASM v1.18"
+.Ls_pusto:      .asciz "Пусто"
+.Ls_2m:         .asciz "2м"
+.Ls_def_chan:   .asciz "Public"
+.Ls_def_msg1:   .asciz "Вася: Привет всем,"
+.Ls_def_msg2:   .asciz "кто на связи?"
+.Ls_gps_fix:    .asciz "7 спутн. · 3D"
+.Ls_adv_local:  .asciz "Локальный"
+.Ls_adv_0hop:   .asciz "0 хопов"
+.Ls_act_gps:    .asciz "Выкл GPS"
+.Ls_act_send:   .asciz "Отправить"
+.Ls_act_ble_win:.asciz "Окно BLE"
+.Ls_lbl_rx:     .asciz "RX"
+.Ls_lbl_tx:     .asciz "TX"
+.Ls_lbl_fwd:    .asciz "FWD"
+.Ls_lbl_crc:    .asciz "CRC"
+.Ls_noise_112:  .asciz "Шум -112 дБм"
+.Ls_lbl_powersave: .asciz "Энергосб."
+.Ls_val_sleep_full:.asciz "Сон 94%"
+.Ls_lbl_duty:   .asciz "Лимит эфира"
+.Ls_val_duty10: .asciz "10%"
+.Ls_ota_hdr:    .asciz "Загрузка"
+.Ls_83pct:      .asciz "83%"
+.Ls_39_47kb:    .asciz "39 / 47 КБ"
+.Ls_omcasm:     .asciz "OMCASM"
+.Lhex_chars:    .ascii "0123456789ABCDEF"
+
+.Lg_dot_n:      .byte 0x60,0x60,0x00,0x00,0x00
+.Lg_col_n:      .byte 0x36,0x36,0x00,0x00,0x00
+.Lg_mid_n:      .byte 0x00,0x18,0x18,0x00,0x00
+.Lg_ble_5x7:    .byte 0x22,0x14,0x7F,0x2A,0x14
+
+.Lfont_ascii_5x7:
+    .byte 0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x5F,0x00,0x00, 0x00,0x07,0x00,0x07,0x00, 0x14,0x7F,0x14,0x7F,0x14
+    .byte 0x24,0x2A,0x7F,0x2A,0x12, 0x23,0x13,0x08,0x64,0x62, 0x36,0x49,0x55,0x22,0x50, 0x00,0x05,0x03,0x00,0x00
+    .byte 0x00,0x1C,0x22,0x41,0x00, 0x00,0x41,0x22,0x1C,0x00, 0x14,0x08,0x3E,0x08,0x14, 0x08,0x08,0x3E,0x08,0x08
+    .byte 0x00,0x50,0x30,0x00,0x00, 0x08,0x08,0x08,0x08,0x08, 0x00,0x60,0x60,0x00,0x00, 0x20,0x10,0x08,0x04,0x02
+    .byte 0x3E,0x41,0x41,0x41,0x3E, 0x00,0x42,0x7F,0x40,0x00, 0x42,0x61,0x51,0x49,0x46, 0x21,0x41,0x45,0x4B,0x31
+    .byte 0x18,0x14,0x12,0x7F,0x10, 0x27,0x45,0x45,0x45,0x39, 0x3C,0x4A,0x49,0x49,0x30, 0x01,0x71,0x09,0x05,0x03
+    .byte 0x36,0x49,0x49,0x49,0x36, 0x06,0x49,0x49,0x29,0x1E, 0x00,0x36,0x36,0x00,0x00, 0x00,0x56,0x36,0x00,0x00
+    .byte 0x08,0x14,0x22,0x41,0x00, 0x14,0x14,0x14,0x14,0x14, 0x00,0x41,0x22,0x14,0x08, 0x02,0x01,0x51,0x09,0x06
+    .byte 0x32,0x49,0x79,0x41,0x3E, 0x7E,0x11,0x11,0x11,0x7E, 0x7F,0x49,0x49,0x49,0x36, 0x3E,0x41,0x41,0x41,0x22
+    .byte 0x7F,0x41,0x41,0x22,0x1C, 0x7F,0x49,0x49,0x49,0x41, 0x7F,0x09,0x09,0x09,0x01, 0x3E,0x41,0x49,0x49,0x7A
+    .byte 0x7F,0x08,0x08,0x08,0x7F, 0x00,0x41,0x7F,0x41,0x00, 0x20,0x40,0x41,0x3F,0x01, 0x7F,0x08,0x14,0x22,0x41
+    .byte 0x7F,0x40,0x40,0x40,0x40, 0x7F,0x02,0x0C,0x02,0x7F, 0x7F,0x04,0x08,0x10,0x7F, 0x3E,0x41,0x41,0x41,0x3E
+    .byte 0x7F,0x09,0x09,0x09,0x06, 0x3E,0x41,0x51,0x21,0x5E, 0x7F,0x09,0x19,0x29,0x46, 0x46,0x49,0x49,0x49,0x31
+    .byte 0x01,0x01,0x7F,0x01,0x01, 0x3F,0x40,0x40,0x40,0x3F, 0x1F,0x20,0x40,0x20,0x1F, 0x3F,0x40,0x38,0x40,0x3F
+    .byte 0x63,0x14,0x08,0x14,0x63, 0x07,0x08,0x70,0x08,0x07, 0x61,0x51,0x49,0x45,0x43, 0x00,0x7F,0x41,0x41,0x00
+    .byte 0x02,0x04,0x08,0x10,0x20, 0x00,0x41,0x41,0x7F,0x00, 0x04,0x02,0x01,0x02,0x04, 0x40,0x40,0x40,0x40,0x40
+    .byte 0x00,0x01,0x02,0x04,0x00, 0x20,0x54,0x54,0x54,0x78, 0x7F,0x48,0x44,0x44,0x38, 0x38,0x44,0x44,0x44,0x20
+    .byte 0x38,0x44,0x44,0x48,0x7F, 0x38,0x54,0x54,0x54,0x18, 0x08,0x7E,0x09,0x01,0x02, 0x0C,0x52,0x52,0x52,0x3E
+    .byte 0x7F,0x08,0x04,0x04,0x78, 0x00,0x44,0x7D,0x40,0x00, 0x20,0x40,0x44,0x3D,0x00, 0x7F,0x10,0x28,0x44,0x00
+    .byte 0x00,0x41,0x7F,0x40,0x00, 0x7C,0x04,0x18,0x04,0x78, 0x7C,0x08,0x04,0x04,0x78, 0x38,0x44,0x44,0x44,0x38
+    .byte 0x7C,0x14,0x14,0x14,0x08, 0x08,0x14,0x14,0x18,0x7C, 0x7C,0x08,0x04,0x04,0x08, 0x48,0x54,0x54,0x54,0x20
+    .byte 0x04,0x3F,0x44,0x40,0x20, 0x3C,0x40,0x40,0x20,0x7C, 0x1C,0x20,0x40,0x20,0x1C, 0x3C,0x40,0x30,0x40,0x3C
+    .byte 0x44,0x28,0x10,0x28,0x44, 0x0C,0x50,0x50,0x50,0x3C, 0x44,0x64,0x54,0x4C,0x44, 0x00,0x08,0x36,0x41,0x00
+    .byte 0x00,0x00,0x7F,0x00,0x00, 0x00,0x41,0x36,0x08,0x00, 0x08,0x04,0x08,0x10,0x08
+
+.Lfont_cyr_5x7:
+    .byte 0x7E,0x11,0x11,0x11,0x7E, 0x7F,0x49,0x49,0x49,0x31, 0x7F,0x49,0x49,0x49,0x36, 0x7F,0x01,0x01,0x01,0x03
+    .byte 0x60,0x3E,0x21,0x3F,0x60, 0x7F,0x49,0x49,0x49,0x41, 0x77,0x08,0x7F,0x08,0x77, 0x22,0x41,0x49,0x49,0x36
+    .byte 0x7F,0x20,0x10,0x08,0x7F, 0x7E,0x20,0x11,0x08,0x7E, 0x7F,0x08,0x14,0x22,0x41, 0x60,0x1E,0x01,0x01,0x7F
+    .byte 0x7F,0x02,0x0C,0x02,0x7F, 0x7F,0x08,0x08,0x08,0x7F, 0x3E,0x41,0x41,0x41,0x3E, 0x7F,0x01,0x01,0x01,0x7F
+    .byte 0x7F,0x09,0x09,0x09,0x06, 0x3E,0x41,0x41,0x41,0x22, 0x01,0x01,0x7F,0x01,0x01, 0x47,0x48,0x48,0x48,0x3F
+    .byte 0x1C,0x22,0x7F,0x22,0x1C, 0x63,0x14,0x08,0x14,0x63, 0x3F,0x20,0x20,0x3F,0x60, 0x07,0x08,0x08,0x08,0x7F
+    .byte 0x7F,0x40,0x7E,0x40,0x7F, 0x3F,0x20,0x3F,0x20,0x7F, 0x01,0x7F,0x48,0x48,0x30, 0x7F,0x48,0x30,0x00,0x7F
+    .byte 0x7F,0x48,0x48,0x48,0x30, 0x22,0x41,0x49,0x49,0x3E, 0x7F,0x08,0x3E,0x41,0x3E, 0x46,0x29,0x19,0x09,0x7F
+    .byte 0x7C,0x55,0x54,0x55,0x44
+
+.Lfont_cyr_lo_5x7:
+    .byte 0x20,0x54,0x54,0x54,0x78, 0x3E,0x45,0x45,0x45,0x38, 0x7C,0x54,0x54,0x54,0x28, 0x7C,0x04,0x04,0x04,0x04
+    .byte 0x60,0x38,0x24,0x24,0x7C, 0x38,0x54,0x54,0x54,0x18, 0x44,0x38,0x7C,0x38,0x44, 0x44,0x54,0x54,0x54,0x28
+    .byte 0x7C,0x20,0x10,0x08,0x7C, 0x7C,0x20,0x11,0x08,0x7C, 0x7C,0x10,0x28,0x44,0x00, 0x40,0x38,0x04,0x04,0x7C
+    .byte 0x7C,0x08,0x10,0x08,0x7C, 0x7C,0x10,0x10,0x10,0x7C, 0x38,0x44,0x44,0x44,0x38, 0x7C,0x04,0x04,0x04,0x7C
+    .byte 0x7C,0x14,0x14,0x14,0x08, 0x38,0x44,0x44,0x44,0x44, 0x04,0x04,0x7C,0x04,0x04, 0x0C,0x50,0x50,0x50,0x3C
+    .byte 0x18,0x24,0x7E,0x24,0x18, 0x44,0x28,0x10,0x28,0x44, 0x3C,0x20,0x20,0x3C,0x40, 0x0C,0x10,0x10,0x10,0x7C
+    .byte 0x7C,0x40,0x7C,0x40,0x7C, 0x3C,0x20,0x3C,0x20,0x5C, 0x04,0x7C,0x50,0x50,0x20, 0x7C,0x50,0x70,0x00,0x7C
+    .byte 0x7C,0x50,0x50,0x50,0x20, 0x00,0x44,0x54,0x54,0x38, 0x7C,0x28,0x54,0x44,0x38, 0x48,0x34,0x14,0x14,0x7C
+    .byte 0x38,0x55,0x54,0x55,0x18

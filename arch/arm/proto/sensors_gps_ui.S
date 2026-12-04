@@ -1870,505 +1870,2805 @@ mc_ui_handle_intent:
     .size mc_ui_handle_intent, . - mc_ui_handle_intent
 
 
-/* --- 128x64 1-bit SSD1306 Framebuffer Drawing Helpers ---
- * Layout: 8 pages x 128 bytes. Pixel (x, y) is bit (y & 7) of fb[(y >> 3)*128 + x]. */
+/* ============================================================================
+ * 5. Multi-Surface meshcore-rs Grade UI Engine (Pure ARM Thumb-2)
+ *    Supports 5 hardware display targets from a single band-clipped canvas:
+ *      mode 0: 128x64  SSD1306 Monochrome OLED (paged 8x128 B, 1=lit)
+ *      mode 1: 160x80  ST7735  Colour IPS TFT  (Heltec T096, RGB565 BE16)
+ *      mode 2: 240x135 ST7789  Colour IPS TFT  (Heltec T114, RGB565 BE16)
+ *      mode 3: 200x200 SSD1681 Square E-Paper  (LilyGO T-Echo, 1=paper, 0=ink)
+ *      mode 4: 250x122 SSD1680 Wide E-Paper    (MeshPocket / Paper, 1=paper, 0=ink)
+ *    Scanline/band clipping (`band_y0..band_y1`) enables full 16-bit RGB565
+ *    TFT rendering on nRF52840 with ZERO framebuffer RAM bloat!
+ * ============================================================================ */
 
-/* Local helper: set pixel (r0=fb, r1=x, r2=y) */
-    .type _ui_pset, %function
-    .thumb_func
-_ui_pset:
-    cmp     r1, #128; bhs 1f
-    cmp     r2, #64;  bhs 1f
-    lsrs    r3, r2, #3
-    add     r3, r1, r3, lsl #7
-    and     r2, r2, #7
-    movs    r12, #1
-    lsl     r12, r12, r2
-    ldrb    r2, [r0, r3]
-    orr     r2, r2, r12
-    strb    r2, [r0, r3]
-1:
-    bx      lr
+/* Canvas context offsets (32 bytes on stack) */
+.equ CV_BUF,            0       /* u8 *buf */
+.equ CV_W,              4       /* u16 width */
+.equ CV_H,              6       /* u16 height */
+.equ CV_BY0,            8       /* u16 band_y0 */
+.equ CV_BY1,            10      /* u16 band_y1 */
+.equ CV_MODE,           12      /* u8  0..4 */
+.equ CV_SCALE,          13      /* u8  1..3 */
+.equ CV_STRIDE,         14      /* u16 bytes per row */
+.equ CV_FG,             16      /* u16 primary ink / RGB565 */
+.equ CV_BG,             18      /* u16 paper / RGB565 */
+.equ CV_ACC,            20      /* u16 role accent RGB565 */
+.equ CV_DIM,            22      /* u16 muted slate RGB565 */
+.equ CV_CARDBG,         24      /* u16 card fill RGB565 */
+.equ CV_CARDBD,         26      /* u16 card border RGB565 */
+.equ CV_XMAX,           28      /* u16 right text clip x */
+.equ CV_PAD,            30      /* u16 reserved */
 
-/* Local helper: draw horizontal line (r0=fb, r1=x0, r2=x1_excl, r3=y) */
-    .type _ui_hline, %function
+/* RGB565 Dark-Instrument Theme Palette (native u16; byte-swapped on write) */
+.equ COL_TFT_BG,        0x0862  /* #080C14 deep obsidian */
+.equ COL_TFT_HDR,       0x10E4  /* #101C24 dark header bar */
+.equ COL_TFT_CARDBG,    0x10E5  /* #111D2B elevated card surface */
+.equ COL_TFT_CARDBD,    0x29EB  /* #293D5A subtle card border */
+.equ COL_TFT_FG,        0xF7BE  /* #F0F6FC crisp ice white */
+.equ COL_TFT_DIM,       0x8D39  /* #8CA6CC cool slate label */
+.equ COL_TFT_COMP,      0x073F  /* #00E5FF electric cyan (Companion) */
+.equ COL_TFT_RPTR,      0x072E  /* #00E676 vivid emerald (Repeater) */
+.equ COL_TFT_AMBER,     0xFD80  /* #FFB300 warm amber (OTA / warning) */
+.equ COL_TFT_RED,       0xFA8A  /* #FF5252 coral red (low battery) */
+.equ COL_TFT_BLE,       0x2Bdf  /* #297BFF bluetooth connected badge */
+.equ COL_TFT_BAROFF,    0x2189  /* #21304A inactive meter bar */
+.equ COL_TFT_DARKTXT,   0x0841  /* #080808 dark text on bright pills */
+
+    .bss
+    .align 2
+g_ui_last_st:   .word 0
+g_ui_last_node: .word 0
+g_ui_last_ms:   .word 0
+
+    .text
+
+/* ----------------------------------------------------------------------------
+ * Low-level clipped pixel & horizontal span rasterizer
+ * ---------------------------------------------------------------------------- */
+
+/* void _cv_hline(CvCtx *ctx=r0, i32 x0=r1, i32 x1_excl=r2, i32 y=r3, u32 col=sp[0]) */
+    .type _cv_hline, %function
     .thumb_func
-_ui_hline:
-    push    {r4-r6, lr}
-    mov     r4, r0; mov r5, r1; mov r6, r2
+_cv_hline:
+    push    {r4-r7, lr}             /* 20 bytes -> col at [sp, #20] */
+    cmp     r3, #0; blt .Lhl_out
+    ldrh    r4, [r0, #CV_BY0]
+    cmp     r3, r4; blt .Lhl_out
+    ldrh    r5, [r0, #CV_BY1]
+    cmp     r3, r5; bge .Lhl_out
+
+    cmp     r1, #0; it lt; movlt r1, #0
+    ldrh    r5, [r0, #CV_W]
+    cmp     r2, r5; it gt; movgt r2, r5
+    cmp     r1, r2; bge .Lhl_out
+
+    ldr     r6, [sp, #20]           /* col16 */
+    ldrb    r5, [r0, #CV_MODE]
+    ldr     r7, [r0, #CV_BUF]
+    cmp     r5, #0
+    beq     .Lhl_oled
+    cmp     r5, #3
+    bhs     .Lhl_epd
+
+    /* Mode 1 & 2: RGB565 Big-Endian (2 bytes/px) */
+    subs    r3, r3, r4              /* local_y = y - band_y0 */
+    ldrh    r4, [r0, #CV_STRIDE]
+    mla     r7, r3, r4, r7          /* row_ptr */
+    rev16   r6, r6                  /* swap to BE16 for halfword store */
+    add     r4, r7, r1, lsl #1
+    subs    r5, r2, r1
 1:
-    cmp     r5, r6; bhs 2f
-    mov     r0, r4; mov r1, r5; mov r2, r3
-    push    {r3}
-    bl      _ui_pset
-    pop     {r3}
-    adds    r5, r5, #1
+    strh    r6, [r4], #2
+    subs    r5, r5, #1
+    bne     1b
+    pop     {r4-r7, pc}
+
+.Lhl_oled:
+    /* Mode 0: SSD1306 128x64 vertical pages: fb[(y>>3)*128 + x], bit (y&7) */
+    lsrs    r4, r3, #3
+    add     r7, r7, r4, lsl #7
+    and     r3, r3, #7
+    movs    r4, #1
+    lsl     r4, r4, r3
+    cmp     r6, #0
+    beq     3f
+2:
+    ldrb    r5, [r7, r1]
+    orr     r5, r5, r4
+    strb    r5, [r7, r1]
+    adds    r1, r1, #1
+    cmp     r1, r2
+    blo     2b
+    pop     {r4-r7, pc}
+3:
+    ldrb    r5, [r7, r1]
+    bic     r5, r5, r4
+    strb    r5, [r7, r1]
+    adds    r1, r1, #1
+    cmp     r1, r2
+    blo     3b
+    pop     {r4-r7, pc}
+
+.Lhl_epd:
+    /* Mode 3 & 4: E-Paper row-major MSB-left; col!=0 => INK (clear bit 0), col==0 => PAPER (set bit 1) */
+    subs    r3, r3, r4
+    ldrh    r4, [r0, #CV_STRIDE]
+    mla     r7, r3, r4, r7
+4:
+    lsrs    r3, r1, #3
+    and     r4, r1, #7
+    movs    r5, #0x80
+    lsr     r5, r5, r4
+    ldrb    r4, [r7, r3]
+    cmp     r6, #0
+    ite     ne
+    bicne   r4, r4, r5
+    orreq   r4, r4, r5
+    strb    r4, [r7, r3]
+    adds    r1, r1, #1
+    cmp     r1, r2
+    blo     4b
+
+.Lhl_out:
+    pop     {r4-r7, pc}
+
+/* void _cv_pset(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, u32 col=r3) */
+    .type _cv_pset, %function
+    .thumb_func
+_cv_pset:
+    push    {r3, lr}                /* [sp, #0] = col, 8B aligned */
+    mov     r3, r2                  /* y */
+    adds    r2, r1, #1              /* x1 = x + 1 */
+    bl      _cv_hline
+    pop     {r3, pc}
+
+/* void _cv_fill_rect(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, i32 w=r3, i32 h=[sp+0], u32 col=[sp+4]) */
+    .type _cv_fill_rect, %function
+    .thumb_func
+_cv_fill_rect:
+    push    {r4-r8, lr}             /* 24 bytes */
+    ldr     r7, [sp, #24]           /* h */
+    ldr     r8, [sp, #28]           /* col */
+    cmp     r3, #0; ble .Lfr_done
+    cmp     r7, #0; ble .Lfr_done
+    mov     r4, r0                  /* ctx */
+    mov     r5, r1                  /* x0 */
+    adds    r6, r1, r3              /* x1 */
+    adds    r7, r2, r7              /* y1 */
+    /* Clip y range against band_y0..band_y1 */
+    ldrh    r0, [r4, #CV_BY0]
+    cmp     r2, r0; it lt; movlt r2, r0
+    ldrh    r0, [r4, #CV_BY1]
+    cmp     r7, r0; it gt; movgt r7, r0
+    sub     sp, sp, #8
+    str     r8, [sp, #0]
+1:
+    cmp     r2, r7; bge 2f
+    mov     r0, r4
+    mov     r1, r5
+    mov     r3, r2
+    mov     r2, r6
+    push    {r3, r7}
+    ldr     r12, [sp, #8]
+    sub     sp, sp, #8
+    str     r12, [sp, #0]
+    bl      _cv_hline
+    add     sp, sp, #8
+    pop     {r3, r7}
+    adds    r2, r3, #1
     b       1b
 2:
-    pop     {r4-r6, pc}
+    add     sp, sp, #8
+.Lfr_done:
+    pop     {r4-r8, pc}
 
-/* Local helper: draw one 5x7 glyph at (x, y) from 5-byte column bitmap ptr.
- * Args: r0=fb, r1=x, r2=y, r3=glyph5_ptr */
-    .type _ui_draw_glyph5, %function
+/* void _cv_round_fill(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, i32 w=r3, i32 h=[sp+0], u32 col=[sp+4])
+ * Rounded filled pill/badge: 1px corner inset (2px inset when h >= 16). */
+    .type _cv_round_fill, %function
     .thumb_func
-_ui_draw_glyph5:
-    push    {r4-r9, lr}
-    mov     r4, r0                  /* fb */
+_cv_round_fill:
+    push    {r4-r9, lr}             /* 28B */
+    sub     sp, sp, #12             /* +12 = 40B; args at [sp, #40], [sp, #44] */
+    mov     r4, r0
     mov     r5, r1                  /* x */
     mov     r6, r2                  /* y */
-    mov     r7, r3                  /* glyph ptr */
-    movs    r8, #0                  /* col 0..4 */
-1:
-    ldrb    r9, [r7, r8]            /* column bitmap (bits 0..6 = rows 0..6) */
-    movs    r3, #0                  /* row 0..6 */
-2:
-    lsrs    r0, r9, r3
-    tst     r0, #1
-    beq     3f
+    mov     r7, r3                  /* w */
+    ldr     r8, [sp, #40]           /* h */
+    ldr     r9, [sp, #44]           /* col */
+    cmp     r7, #4; blt .Lrf_plain
+    cmp     r8, #4; blt .Lrf_plain
+
+    movs    r0, #0                  /* row = 0..h-1 */
+.Lrf_lp:
+    cmp     r0, r8; bge .Lrf_done
+    movs    r1, #0                  /* inset */
+    cmp     r0, #0; beq .Lrf_in1
+    subs    r2, r8, #1
+    cmp     r0, r2; beq .Lrf_in1
+    cmp     r8, #16; blt .Lrf_draw
+    cmp     r0, #1; beq .Lrf_in2
+    subs    r2, r8, #2
+    cmp     r0, r2; bne .Lrf_draw
+.Lrf_in2:
+    movs    r1, #1
+    b       .Lrf_draw
+.Lrf_in1:
+    movs    r1, #1
+    cmp     r8, #16
+    it      ge
+    movge   r1, #2
+.Lrf_draw:
+    str     r0, [sp, #4]
+    str     r9, [sp, #0]
+    adds    r3, r6, r0              /* y + row */
+    add     r2, r5, r7
+    subs    r2, r2, r1              /* x1 */
+    adds    r1, r5, r1              /* x0 */
     mov     r0, r4
-    add     r1, r5, r8
-    add     r2, r6, r3
-    push    {r3}
-    bl      _ui_pset
-    pop     {r3}
-3:
-    adds    r3, r3, #1
-    cmp     r3, #7; blo 2b
-    adds    r8, r8, #1
-    cmp     r8, #5; blo 1b
+    bl      _cv_hline
+    ldr     r0, [sp, #4]
+    adds    r0, r0, #1
+    b       .Lrf_lp
+
+.Lrf_plain:
+    str     r8, [sp, #0]
+    str     r9, [sp, #4]
+    bl      _cv_fill_rect
+.Lrf_done:
+    add     sp, sp, #12
     pop     {r4-r9, pc}
 
-/* Local helper: draw NUL-terminated UTF-8 string (ASCII + Cyrillic!) at (x, y)
- * Args: r0=fb, r1=x, r2=y, r3=utf8_str -> r0=final_x */
-    .type _ui_draw_utf8, %function
+/* void _cv_stroke_round(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, i32 w=r3, i32 h=[sp+0], u32 col=[sp+4]) */
+    .type _cv_stroke_round, %function
     .thumb_func
-_ui_draw_utf8:
+_cv_stroke_round:
     push    {r4-r9, lr}
-    mov     r4, r0                  /* fb */
+    sub     sp, sp, #12
+    mov     r4, r0
+    mov     r5, r1
+    mov     r6, r2
+    mov     r7, r3
+    ldr     r8, [sp, #40]           /* h */
+    ldr     r9, [sp, #44]           /* col */
+    cmp     r7, #3; blt .Lsr_done
+    cmp     r8, #3; blt .Lsr_done
+
+    /* Top & bottom horizontal edges (inset 1px) */
+    str     r9, [sp, #0]
+    adds    r1, r5, #1
+    add     r2, r5, r7
+    subs    r2, r2, #1
+    mov     r3, r6
+    mov     r0, r4
+    bl      _cv_hline
+
+    str     r9, [sp, #0]
+    adds    r1, r5, #1
+    add     r2, r5, r7
+    subs    r2, r2, #1
+    add     r3, r6, r8
+    subs    r3, r3, #1
+    mov     r0, r4
+    bl      _cv_hline
+
+    /* Left & right vertical edges (y+1 .. y+h-2) */
+    subs    r0, r8, #2
+    str     r0, [sp, #0]
+    str     r9, [sp, #4]
+    mov     r0, r4
+    mov     r1, r5
+    adds    r2, r6, #1
+    movs    r3, #1
+    bl      _cv_fill_rect
+
+    subs    r0, r8, #2
+    str     r0, [sp, #0]
+    str     r9, [sp, #4]
+    mov     r0, r4
+    add     r1, r5, r7
+    subs    r1, r1, #1
+    adds    r2, r6, #1
+    movs    r3, #1
+    bl      _cv_fill_rect
+.Lsr_done:
+    add     sp, sp, #12
+    pop     {r4-r9, pc}
+
+/* void _cv_card(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, i32 w=r3, i32 h=[sp+0])
+ * Draws themed rounded card (elevated surface + subtle border on TFT; framed box on E-Paper). */
+    .type _cv_card, %function
+    .thumb_func
+_cv_card:
+    push    {r4-r8, lr}
+    sub     sp, sp, #8
+    mov     r4, r0
+    mov     r5, r1
+    mov     r6, r2
+    mov     r7, r3
+    ldr     r8, [sp, #32]           /* h */
+    ldrb    r0, [r4, #CV_MODE]
+    cmp     r0, #0
+    beq     .Lcd_done               /* 128x64 OLED stays clean & unboxed */
+    cmp     r0, #3
+    bhs     .Lcd_border             /* E-Paper: paper is already white, draw crisp border */
+
+    /* TFT: fill rounded card surface */
+    ldrh    r0, [r4, #CV_CARDBG]
+    str     r8, [sp, #0]
+    str     r0, [sp, #4]
+    mov     r0, r4; mov r1, r5; mov r2, r6; mov r3, r7
+    bl      _cv_round_fill
+
+.Lcd_border:
+    ldrh    r0, [r4, #CV_CARDBD]
+    str     r8, [sp, #0]
+    str     r0, [sp, #4]
+    mov     r0, r4; mov r1, r5; mov r2, r6; mov r3, r7
+    bl      _cv_stroke_round
+.Lcd_done:
+    add     sp, sp, #8
+    pop     {r4-r8, pc}
+
+/* ----------------------------------------------------------------------------
+ * Typography Engine: UTF-8 (ASCII + Upper/Lower Cyrillic + Middle Dot + Emoji)
+ * with Scale2x diagonal smoothing at 2x/3x and proportional punctuation!
+ * ---------------------------------------------------------------------------- */
+
+/* Decode one UTF-8 codepoint from *str_ptr (r0):
+ * Returns: r0 = next_str_ptr, r1 = glyph5_ptr, r2 = base_adv_1x (3, 4, or 6) */
+    .type _cv_next_glyph, %function
+    .thumb_func
+_cv_next_glyph:
+    ldrb    r1, [r0], #1
+    cmp     r1, #0
+    bne     1f
+    subs    r0, r0, #1
+    movs    r1, #0
+    movs    r2, #0
+    bx      lr
+1:
+    cmp     r1, #0xD0; beq .Lng_d0
+    cmp     r1, #0xD1; beq .Lng_d1
+    cmp     r1, #0xC2; beq .Lng_c2
+    cmp     r1, #0xE2; beq .Lng_e2
+    cmp     r1, #0xF0; blo .Lng_chk_e0
+    cmp     r1, #0xF7; bhi .Lng_unk
+    /* 4-byte UTF-8 emoji: skip up to 3 continuation bytes */
+    movs    r3, #3
+2:  ldrb    r2, [r0]
+    and     r2, r2, #0xC0
+    cmp     r2, #0x80; bne 3f
+    adds    r0, r0, #1
+    subs    r3, r3, #1; bne 2b
+3:  ldr     r1, =.Lglyph_flame_5x7
+    movs    r2, #6
+    bx      lr
+
+.Lng_c2:
+    /* 0xC2 0xB7 = middle dot '·' */
+    ldrb    r2, [r0]
+    cmp     r2, #0; beq .Lng_unk
+    adds    r0, r0, #1
+    cmp     r2, #0xB7; bne .Lng_unk
+    ldr     r1, =.Lglyph_middot_5x7
+    movs    r2, #4
+    bx      lr
+
+.Lng_e2:
+    /* 3-byte punctuation (e.g. '—' / '•'): skip 2 continuation bytes -> middot */
+    movs    r3, #2
+4:  ldrb    r2, [r0]
+    and     r2, r2, #0xC0
+    cmp     r2, #0x80; bne 5f
+    adds    r0, r0, #1
+    subs    r3, r3, #1; bne 4b
+5:  ldr     r1, =.Lglyph_middot_5x7
+    movs    r2, #4
+    bx      lr
+
+.Lng_chk_e0:
+    cmp     r1, #0xE0; blo .Lng_ascii
+    cmp     r1, #0xEF; bhi .Lng_unk
+    movs    r3, #2
+6:  ldrb    r2, [r0]
+    and     r2, r2, #0xC0
+    cmp     r2, #0x80; bne .Lng_unk
+    adds    r0, r0, #1
+    subs    r3, r3, #1; bne 6b
+    b       .Lng_unk
+
+.Lng_ascii:
+    cmp     r1, #0x20; blo .Lng_unk
+    cmp     r1, #0x7E; bhi .Lng_unk
+    movs    r2, #6
+    cmp     r1, #' '; it eq; moveq r2, #4
+    cmp     r1, #'.'; it eq; moveq r2, #4
+    cmp     r1, #':'; it eq; moveq r2, #4
+    cmp     r1, #'!'; it eq; moveq r2, #4
+    cmp     r1, #','; it eq; moveq r2, #4
+    subs    r1, r1, #0x20
+    ldr     r3, =.Lfont_ascii_5x7
+    add     r3, r3, r1, lsl #2
+    add     r1, r3, r1
+    bx      lr
+
+.Lng_d0:
+    ldrb    r2, [r0]
+    cmp     r2, #0; beq .Lng_unk
+    adds    r0, r0, #1
+    cmp     r2, #0x81
+    bne     7f
+    movs    r2, #32                 /* Ё */
+    b       .Lng_cyr_up
+7:  cmp     r2, #0x90; blo .Lng_unk
+    cmp     r2, #0xAF; bhi 8f
+    subs    r2, r2, #0x90           /* А..Я -> 0..31 */
+    b       .Lng_cyr_up
+8:  cmp     r2, #0xB0; blo .Lng_unk
+    cmp     r2, #0xBF; bhi .Lng_unk
+    subs    r2, r2, #0xB0           /* а..п -> 0..15 */
+    b       .Lng_cyr_lo
+
+.Lng_d1:
+    ldrb    r2, [r0]
+    cmp     r2, #0; beq .Lng_unk
+    adds    r0, r0, #1
+    cmp     r2, #0x91
+    bne     9f
+    movs    r2, #32                 /* ё */
+    b       .Lng_cyr_lo
+9:  cmp     r2, #0x80; blo .Lng_unk
+    cmp     r2, #0x8F; bhi .Lng_unk
+    subs    r2, r2, #0x80
+    adds    r2, r2, #16             /* р..я -> 16..31 */
+    b       .Lng_cyr_lo
+
+.Lng_cyr_up:
+    ldr     r3, =.Lfont_cyr_5x7
+    add     r3, r3, r2, lsl #2
+    add     r1, r3, r2
+    movs    r2, #6
+    bx      lr
+
+.Lng_cyr_lo:
+    ldr     r3, =.Lfont_cyr_lo_5x7
+    add     r3, r3, r2, lsl #2
+    add     r1, r3, r2
+    movs    r2, #6
+    bx      lr
+
+.Lng_unk:
+    ldr     r1, =(.Lfont_ascii_5x7 + 31 * 5)
+    movs    r2, #6
+    bx      lr
+    .ltorg
+
+/* u32 _cv_utf8_width(const char *s=r0, u32 scale=r1) -> pixel width */
+    .type _cv_utf8_width, %function
+    .thumb_func
+_cv_utf8_width:
+    push    {r4-r6, lr}
+    mov     r4, r1                  /* scale */
+    movs    r5, #0                  /* total_1x */
+    movs    r6, #0                  /* count */
+    cmp     r0, #0; beq 2f
+1:
+    bl      _cv_next_glyph
+    cmp     r1, #0; beq 2f
+    adds    r5, r5, r2
+    adds    r6, r6, #1
+    b       1b
+2:
+    cmp     r6, #0
+    it      hi
+    subhi   r5, r5, #1              /* remove trailing 1px gap */
+    mul     r0, r5, r4
+    pop     {r4-r6, pc}
+
+/* Helper: test bit (col=r1, row=r2) in glyph5_ptr (r0) -> r0 = 0 or 1 */
+    .type _gl_bit, %function
+    .thumb_func
+_gl_bit:
+    cmp     r1, #0; blt 1f
+    cmp     r1, #5; bge 1f
+    cmp     r2, #0; blt 1f
+    cmp     r2, #7; bge 1f
+    ldrb    r3, [r0, r1]
+    lsrs    r3, r3, r2
+    and     r0, r3, #1
+    bx      lr
+1:
+    movs    r0, #0
+    bx      lr
+
+/* void _cv_draw_glyph(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, const u8 *glyph5=r3, u32 col=[sp+0])
+ * Supports scale=1 (5x7) and scale>=2 with EPX/Scale2x diagonal bevel smoothing! */
+    .type _cv_draw_glyph, %function
+    .thumb_func
+_cv_draw_glyph:
+    push    {r4-r11, lr}            /* 36B */
+    sub     sp, sp, #12             /* +12 = 48B; col at [sp, #48] */
+    mov     r4, r0                  /* ctx */
     mov     r5, r1                  /* x */
     mov     r6, r2                  /* y */
-    mov     r7, r3                  /* str ptr */
-.Ldu_loop:
-    cmp     r5, #124; bhs .Ldu_done
-    ldrb    r0, [r7], #1
-    cmp     r0, #0; beq .Ldu_done
+    mov     r7, r3                  /* glyph5 */
+    ldr     r8, [sp, #48]           /* col */
+    ldrb    r9, [r4, #CV_SCALE]
+    cmp     r9, #0; it eq; moveq r9, #1
 
-    /* Check UTF-8 2-byte Cyrillic (0xD0 / 0xD1), 3-byte (0xE0..0xEF), 4-byte emoji (0xF0..0xF7) */
-    cmp     r0, #0xD0; beq .Ldu_d0
-    cmp     r0, #0xD1; beq .Ldu_d1
-    cmp     r0, #0xF0
-    blo     .Ldu_chk_e0
-    cmp     r0, #0xF7
-    bhi     .Ldu_unk
-    /* 4-byte UTF-8 emoji (e.g. 🔥): skip up to 3 continuation bytes (0x80..0xBF) and draw flame */
-    movs    r2, #3
-.Ldu_skip4:
-    ldrb    r1, [r7]
-    and     r1, r1, #0xC0
-    cmp     r1, #0x80
-    bne     1f
-    adds    r7, r7, #1
-    subs    r2, r2, #1
-    bne     .Ldu_skip4
+    /* Fast band vertical reject: [y .. y + 7*scale) vs [band_y0 .. band_y1) */
+    movs    r0, #7
+    mla     r0, r0, r9, r6          /* y_end */
+    ldrh    r1, [r4, #CV_BY0]
+    cmp     r0, r1; ble .Ldg_done
+    ldrh    r1, [r4, #CV_BY1]
+    cmp     r6, r1; bge .Ldg_done
+
+    cmp     r9, #1
+    bne     .Ldg_scaled
+
+    /* Scale == 1 fast path */
+    movs    r10, #0                 /* col 0..4 */
 1:
-    ldr     r3, =.Lglyph_flame_5x7
-    b       .Ldu_blit
+    ldrb    r11, [r7, r10]
+    cmp     r11, #0; beq 4f
+    movs    r0, #0                  /* row 0..6 */
+2:
+    lsrs    r1, r11, r0
+    tst     r1, #1; beq 3f
+    str     r0, [sp, #0]
+    add     r1, r5, r10
+    add     r2, r6, r0
+    mov     r0, r4
+    mov     r3, r8
+    bl      _cv_pset
+    ldr     r0, [sp, #0]
+3:
+    adds    r0, r0, #1
+    cmp     r0, #7; blo 2b
+4:
+    adds    r10, r10, #1
+    cmp     r10, #5; blo 1b
+    b       .Ldg_done
 
-.Ldu_chk_e0:
-    cmp     r0, #0xE0
-    blo     .Ldu_chk_ascii
-    cmp     r0, #0xEF
-    bhi     .Ldu_unk
-    /* 3-byte UTF-8 symbol: skip up to 2 continuation bytes */
-    movs    r2, #2
-.Ldu_skip3:
-    ldrb    r1, [r7]
-    and     r1, r1, #0xC0
-    cmp     r1, #0x80
-    bne     .Ldu_unk
-    adds    r7, r7, #1
-    subs    r2, r2, #1
-    bne     .Ldu_skip3
-    b       .Ldu_unk
+.Ldg_scaled:
+    /* Scale >= 2 (10x14 / 15x21) with Scale2x 45-degree corner beveling */
+    movs    r10, #0                 /* c = 0..4 */
+.Ldg_sc_col:
+    movs    r11, #0                 /* r = 0..6 */
+.Ldg_sc_row:
+    mov     r0, r7; mov r1, r10; mov r2, r11
+    bl      _gl_bit
+    cmp     r0, #0
+    beq     .Ldg_sc_smooth
 
-.Ldu_chk_ascii:
-    /* Printable ASCII 0x20..0x7E */
-    cmp     r0, #0x20; blo .Ldu_unk
-    cmp     r0, #0x7E; bhi .Ldu_unk
-    subs    r0, r0, #0x20
-    ldr     r3, =.Lfont_ascii_5x7
-    add     r3, r3, r0, lsl #2
-    add     r3, r3, r0              /* * 5 */
-    b       .Ldu_blit
+    /* Lit cell: fill S x S block at (x + c*S, y + r*S) */
+    str     r9, [sp, #0]
+    str     r8, [sp, #4]
+    mov     r0, r4
+    mla     r1, r10, r9, r5
+    mla     r2, r11, r9, r6
+    mov     r3, r9
+    bl      _cv_fill_rect
+    b       .Ldg_sc_next
 
-.Ldu_d0:
-    ldrb    r1, [r7], #1
-    cmp     r1, #0; beq .Ldu_done
-    cmp     r1, #0x81; beq .Ldu_yo  /* Ё */
-    cmp     r1, #0x90; blo .Ldu_unk
-    cmp     r1, #0xAF; bhi 1f
-    subs    r0, r1, #0x90           /* А..Я -> 0..31 */
-    b       .Ldu_cyr
-1:
-    cmp     r1, #0xB0; blo .Ldu_unk
-    cmp     r1, #0xBF; bhi .Ldu_unk
-    subs    r0, r1, #0xB0           /* а..п -> 0..15 */
-    b       .Ldu_cyr
+.Ldg_sc_smooth:
+    /* Check cardinal neighbors L, R, U, D for diagonal bevel fill */
+    /* Top-Left bevel: L=1 && U=1 && UL=0 */
+    mov     r0, r7; sub r1, r10, #1; mov r2, r11; bl _gl_bit
+    cmp     r0, #0; beq .Ldg_chk_tr
+    mov     r0, r7; mov r1, r10; sub r2, r11, #1; bl _gl_bit
+    cmp     r0, #0; beq .Ldg_chk_tr
+    mov     r0, r7; sub r1, r10, #1; sub r2, r11, #1; bl _gl_bit
+    cmp     r0, #0; bne .Ldg_chk_tr
+    mov     r0, r4; mla r1, r10, r9, r5; mla r2, r11, r9, r6; mov r3, r8
+    bl      _cv_pset
 
-.Ldu_d1:
-    ldrb    r1, [r7], #1
-    cmp     r1, #0; beq .Ldu_done
-    cmp     r1, #0x91; beq .Ldu_yo  /* ё */
-    cmp     r1, #0x80; blo .Ldu_unk
-    cmp     r1, #0x8F; bhi .Ldu_unk
-    subs    r0, r1, #0x80
-    adds    r0, r0, #16             /* р..я -> 16..31 */
-    b       .Ldu_cyr
+.Ldg_chk_tr:
+    /* Top-Right bevel: R=1 && U=1 && UR=0 */
+    mov     r0, r7; add r1, r10, #1; mov r2, r11; bl _gl_bit
+    cmp     r0, #0; beq .Ldg_chk_bl
+    mov     r0, r7; mov r1, r10; sub r2, r11, #1; bl _gl_bit
+    cmp     r0, #0; beq .Ldg_chk_bl
+    mov     r0, r7; add r1, r10, #1; sub r2, r11, #1; bl _gl_bit
+    cmp     r0, #0; bne .Ldg_chk_bl
+    mov     r0, r4; mla r1, r10, r9, r5; add r1, r1, r9; subs r1, r1, #1
+    mla     r2, r11, r9, r6; mov r3, r8
+    bl      _cv_pset
 
-.Ldu_yo:
-    movs    r0, #32                 /* Ё index */
-.Ldu_cyr:
-    ldr     r3, =.Lfont_cyr_5x7
-    add     r3, r3, r0, lsl #2
-    add     r3, r3, r0              /* * 5 */
-    b       .Ldu_blit
+.Ldg_chk_bl:
+    /* Bottom-Left bevel: L=1 && D=1 && DL=0 */
+    mov     r0, r7; sub r1, r10, #1; mov r2, r11; bl _gl_bit
+    cmp     r0, #0; beq .Ldg_chk_br
+    mov     r0, r7; mov r1, r10; add r2, r11, #1; bl _gl_bit
+    cmp     r0, #0; beq .Ldg_chk_br
+    mov     r0, r7; sub r1, r10, #1; add r2, r11, #1; bl _gl_bit
+    cmp     r0, #0; bne .Ldg_chk_br
+    mov     r0, r4; mla r1, r10, r9, r5
+    mla     r2, r11, r9, r6; add r2, r2, r9; subs r2, r2, #1; mov r3, r8
+    bl      _cv_pset
 
-.Ldu_unk:
-    /* '?' glyph at ASCII index ('?' - 0x20 = 31) */
-    ldr     r3, =.Lfont_ascii_5x7
-    adds    r3, r3, #(31 * 5)
+.Ldg_chk_br:
+    /* Bottom-Right bevel: R=1 && D=1 && DR=0 */
+    mov     r0, r7; add r1, r10, #1; mov r2, r11; bl _gl_bit
+    cmp     r0, #0; beq .Ldg_sc_next
+    mov     r0, r7; mov r1, r10; add r2, r11, #1; bl _gl_bit
+    cmp     r0, #0; beq .Ldg_sc_next
+    mov     r0, r7; add r1, r10, #1; add r2, r11, #1; bl _gl_bit
+    cmp     r0, #0; bne .Ldg_sc_next
+    mov     r0, r4; mla r1, r10, r9, r5; add r1, r1, r9; subs r1, r1, #1
+    mla     r2, r11, r9, r6; add r2, r2, r9; subs r2, r2, #1; mov r3, r8
+    bl      _cv_pset
 
-.Ldu_blit:
+.Ldg_sc_next:
+    adds    r11, r11, #1
+    cmp     r11, #7; blo .Ldg_sc_row
+    adds    r10, r10, #1
+    cmp     r10, #5; blo .Ldg_sc_col
+
+.Ldg_done:
+    add     sp, sp, #12
+    pop     {r4-r11, pc}
+
+/* i32 _cv_text_col(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, const char *s=r3, u32 col=[sp+0]) -> end_x */
+    .type _cv_text_col, %function
+    .thumb_func
+_cv_text_col:
+    push    {r4-r10, lr}            /* 32B */
+    sub     sp, sp, #8              /* +8 = 40B; col at [sp, #40] */
+    mov     r4, r0                  /* ctx */
+    mov     r5, r1                  /* x */
+    mov     r6, r2                  /* y */
+    mov     r7, r3                  /* str */
+    ldr     r8, [sp, #40]           /* col */
+    cmp     r7, #0; beq .Ltc_done
+    ldrb    r9, [r4, #CV_SCALE]
+    cmp     r9, #0; it eq; moveq r9, #1
+    ldrh    r10, [r4, #CV_XMAX]
+.Ltc_lp:
+    mov     r0, r7
+    bl      _cv_next_glyph
+    cmp     r1, #0; beq .Ltc_done
+    mov     r7, r0
+    /* Check glyph right edge (x + (adv-1)*scale) <= xmax */
+    subs    r0, r2, #1
+    mla     r0, r0, r9, r5
+    cmp     r0, r10; bhi .Ltc_done
+    mul     r2, r2, r9              /* scaled advance */
+    push    {r2, r3}
+    str     r8, [sp, #8]
+    mov     r3, r1
     mov     r0, r4
     mov     r1, r5
     mov     r2, r6
-    bl      _ui_draw_glyph5
-    adds    r5, r5, #6              /* 5px glyph + 1px spacing */
-    b       .Ldu_loop
-
-.Ldu_done:
+    sub     sp, sp, #8
+    str     r8, [sp, #0]
+    bl      _cv_draw_glyph
+    add     sp, sp, #8
+    pop     {r2, r3}
+    adds    r5, r5, r2
+    b       .Ltc_lp
+.Ltc_done:
     mov     r0, r5
-    pop     {r4-r9, pc}
+    add     sp, sp, #8
+    pop     {r4-r10, pc}
 
-/* Local helper: format unsigned u32 (r0) to NUL-term decimal in buf (r1) -> r0=len */
-    .type _ui_u32_str, %function
+/* Convenience wrappers: _cv_text_fg, _cv_text_dim, _cv_right_col, _cv_center_col, _cv_kv_row */
+    .type _cv_text_fg, %function
     .thumb_func
-_ui_u32_str:
+_cv_text_fg:
+    push    {r4, lr}
+    sub     sp, sp, #8
+    ldrh    r4, [r0, #CV_FG]
+    str     r4, [sp, #0]
+    bl      _cv_text_col
+    add     sp, sp, #8
+    pop     {r4, pc}
+
+    .type _cv_right_col, %function
+    .thumb_func
+_cv_right_col:
+    /* (ctx=r0, right_x=r1, y=r2, s=r3, col=[sp+0]) */
+    push    {r4-r7, lr}             /* 20B */
+    sub     sp, sp, #12             /* +12 = 32B; col at [sp, #32] */
+    mov     r4, r0
+    mov     r5, r1
+    mov     r6, r2
+    mov     r7, r3
+    ldrb    r1, [r4, #CV_SCALE]
+    mov     r0, r7
+    bl      _cv_utf8_width
+    subs    r1, r5, r0
+    cmp     r1, #0; it lt; movlt r1, #0
+    ldrh    r2, [r4, #CV_XMAX]
+    strh    r5, [r4, #CV_XMAX]
+    str     r2, [sp, #4]
+    ldr     r0, [sp, #32]
+    str     r0, [sp, #0]
+    mov     r0, r4
+    mov     r2, r6
+    mov     r3, r7
+    bl      _cv_text_col
+    ldr     r2, [sp, #4]
+    strh    r2, [r4, #CV_XMAX]
+    add     sp, sp, #12
+    pop     {r4-r7, pc}
+
+    .type _cv_center_col, %function
+    .thumb_func
+_cv_center_col:
+    /* (ctx=r0, cx=r1, y=r2, s=r3, col=[sp+0]) */
+    push    {r4-r7, lr}
+    sub     sp, sp, #12
+    mov     r4, r0; mov r5, r1; mov r6, r2; mov r7, r3
+    ldrb    r1, [r4, #CV_SCALE]
+    mov     r0, r7
+    bl      _cv_utf8_width
+    lsrs    r0, r0, #1
+    subs    r1, r5, r0
+    cmp     r1, #0; it lt; movlt r1, #0
+    ldr     r0, [sp, #32]
+    str     r0, [sp, #0]
+    mov     r0, r4; mov r2, r6; mov r3, r7
+    bl      _cv_text_col
+    add     sp, sp, #12
+    pop     {r4-r7, pc}
+
+/* void _cv_kv_row(CvCtx *ctx=r0, i32 x0=r1, i32 x1=r2, i32 y=r3, const char *lbl=[sp+0], const char *val=[sp+4])
+ * Draws label in CV_DIM on left, value in CV_FG on right, clipping label so they NEVER collide! */
+    .type _cv_kv_row, %function
+    .thumb_func
+_cv_kv_row:
+    push    {r4-r9, lr}             /* 28B */
+    sub     sp, sp, #12             /* +12 = 40B; lbl=[sp,#40], val=[sp,#44] */
+    mov     r4, r0; mov r5, r1; mov r6, r2; mov r7, r3
+    ldr     r8, [sp, #40]           /* lbl */
+    ldr     r9, [sp, #44]           /* val */
+
+    /* Draw value right-aligned at x1 in CV_FG */
+    ldrh    r0, [r4, #CV_FG]
+    str     r0, [sp, #0]
+    mov     r0, r4; mov r1, r6; mov r2, r7; mov r3, r9
+    bl      _cv_right_col
+
+    /* Compute remaining room for label */
+    ldrb    r1, [r4, #CV_SCALE]
+    mov     r0, r9
+    bl      _cv_utf8_width
+    subs    r0, r6, r0
+    subs    r0, r0, #4
+    cmp     r0, r5; it lt; movlt r0, r5
+    ldrh    r1, [r4, #CV_XMAX]
+    str     r1, [sp, #4]
+    strh    r0, [r4, #CV_XMAX]
+
+    ldrh    r0, [r4, #CV_DIM]
+    str     r0, [sp, #0]
+    mov     r0, r4; mov r1, r5; mov r2, r7; mov r3, r8
+    bl      _cv_text_col
+
+    ldr     r1, [sp, #4]
+    strh    r1, [r4, #CV_XMAX]
+    add     sp, sp, #12
+    pop     {r4-r9, pc}
+    .ltorg
+
+/* ----------------------------------------------------------------------------
+ * Number & Unit Formatters (matching meshcore-rs firmware/ui/src/text.rs)
+ * ---------------------------------------------------------------------------- */
+
+/* char *_fmt_chr(char *p=r0, u8 c=r1) -> p+1 (NUL-terminated) */
+    .type _fmt_chr, %function
+    .thumb_func
+_fmt_chr:
+    strb    r1, [r0], #1
+    movs    r2, #0
+    strb    r2, [r0]
+    bx      lr
+
+/* char *_fmt_cstr(char *p=r0, const char *s=r1) -> end_p */
+    .type _fmt_cstr, %function
+    .thumb_func
+_fmt_cstr:
+1:  ldrb    r2, [r1], #1
+    strb    r2, [r0], #1
+    cmp     r2, #0
+    bne     1b
+    subs    r0, r0, #1
+    bx      lr
+
+/* char *_fmt_u32_p(char *p=r0, u32 val=r1) -> end_p */
+    .type _fmt_u32_p, %function
+    .thumb_func
+_fmt_u32_p:
     push    {r4-r6, lr}
     sub     sp, sp, #16
-    mov     r4, sp
-    movs    r5, #0
-    movs    r6, #10
-    cmp     r0, #0
-    bne     1f
-    movs    r2, #'0'
-    strb    r2, [r1, #0]
-    movs    r2, #0
-    strb    r2, [r1, #1]
-    movs    r0, #1
-    b       3f
-1:
-    udiv    r2, r0, r6
-    mls     r3, r2, r6, r0
-    adds    r3, r3, #'0'
-    strb    r3, [r4, r5]
-    adds    r5, r5, #1
-    mov     r0, r2
-    cmp     r0, #0
-    bne     1b
-    movs    r2, #0
-2:
-    subs    r5, r5, #1
-    ldrb    r3, [r4, r5]
-    strb    r3, [r1, r2]
-    adds    r2, r2, #1
-    cmp     r5, #0
-    bne     2b
-    movs    r3, #0
-    strb    r3, [r1, r2]
-    mov     r0, r2
-3:
+    mov     r4, r0
+    mov     r0, r1
+    mov     r1, r4
+    bl      _ui_u32_str
+    add     r0, r4, r0
     add     sp, sp, #16
     pop     {r4-r6, pc}
 
+/* char *_fmt_i32_p(char *p=r0, i32 val=r1) -> end_p */
+    .type _fmt_i32_p, %function
+    .thumb_func
+_fmt_i32_p:
+    cmp     r1, #0
+    bge     _fmt_u32_p
+    movs    r2, #'-'
+    strb    r2, [r0], #1
+    rsbs    r1, r1, #0
+    b       _fmt_u32_p
 
-/* u32 mc_ui_render(UiState *ui, const NodeState *node, u32 now_ms, u8 *fb1024) -> u32 lit
- * Screen modes: AUTO(0), MANUAL(1), OFF(2).
- * Clears fb1024; if dark returns 0. If lit, renders top status bar (Russian page title +
- * battery voltage), active page indicator rule, and role-split Companion/Repeater page body! */
+/* char *_fmt_2d(char *p=r0, u32 val_0_99=r1) -> p+2 */
+    .type _fmt_2d, %function
+    .thumb_func
+_fmt_2d:
+    movs    r2, #10
+    udiv    r3, r1, r2
+    mls     r1, r3, r2, r1
+    adds    r3, r3, #'0'
+    adds    r1, r1, #'0'
+    strb    r3, [r0], #1
+    strb    r1, [r0], #1
+    movs    r2, #0
+    strb    r2, [r0]
+    bx      lr
+
+/* char *_fmt_freq_mhz(char *p=r0, u32 freq_hz=r1) -> end_p ("868.731", trims trailing 0s) */
+    .type _fmt_freq_mhz, %function
+    .thumb_func
+_fmt_freq_mhz:
+    push    {r4-r6, lr}
+    mov     r4, r0
+    ldr     r2, =1000
+    udiv    r5, r1, r2              /* kHz */
+    udiv    r1, r5, r2              /* MHz whole */
+    mls     r6, r1, r2, r5          /* rem kHz 0..999 */
+    bl      _fmt_u32_p
+    cmp     r6, #0; beq .Lff_done
+    mov     r4, r0
+    movs    r1, #'.'; strb r1, [r4], #1
+    movs    r2, #100
+    udiv    r1, r6, r2
+    mls     r6, r1, r2, r6
+    adds    r1, r1, #'0'; strb r1, [r4], #1
+    movs    r2, #10
+    udiv    r1, r6, r2
+    mls     r6, r1, r2, r6
+    adds    r1, r1, #'0'; strb r1, [r4], #1
+    adds    r6, r6, #'0'; strb r6, [r4], #1
+    /* Trim trailing '0's */
+1:  ldrb    r1, [r4, #-1]
+    cmp     r1, #'0'; bne 2f
+    subs    r4, r4, #1
+    b       1b
+2:  movs    r1, #0
+    strb    r1, [r4]
+    mov     r0, r4
+.Lff_done:
+    pop     {r4-r6, pc}
+
+/* char *_fmt_bw_khz(char *p=r0, u32 bw_hz=r1) -> end_p ("62.5", "125", "250") */
+    .type _fmt_bw_khz, %function
+    .thumb_func
+_fmt_bw_khz:
+    push    {r4-r5, lr}
+    mov     r4, r0
+    movs    r2, #100
+    udiv    r5, r1, r2              /* tenths of kHz */
+    movs    r2, #10
+    udiv    r1, r5, r2
+    mls     r5, r1, r2, r5
+    bl      _fmt_u32_p
+    cmp     r5, #0; beq 1f
+    movs    r1, #'.'; strb r1, [r0], #1
+    adds    r5, r5, #'0'; strb r5, [r0], #1
+    movs    r1, #0; strb r1, [r0]
+1:  pop     {r4-r5, pc}
+
+/* char *_fmt_volts(char *p=r0, u32 mv=r1, u32 space=r2) -> end_p ("4.05В" or "4.05 В") */
+    .type _fmt_volts, %function
+    .thumb_func
+_fmt_volts:
+    push    {r4-r6, lr}
+    mov     r4, r0
+    mov     r6, r2
+    cmp     r1, #0; bne 1f
+    movw    r1, #3850               /* sensible fallback if ADC=0 */
+1:  movw    r2, #1000
+    udiv    r3, r1, r2
+    mls     r5, r3, r2, r1
+    movs    r2, #10
+    udiv    r5, r5, r2              /* hundredths 0..99 */
+    mov     r1, r3
+    bl      _fmt_u32_p
+    movs    r1, #'.'; strb r1, [r0], #1
+    mov     r1, r5
+    bl      _fmt_2d
+    cmp     r6, #0
+    beq     2f
+    movs    r1, #' '; strb r1, [r0], #1
+2:  ldr     r1, =.Ls_v_cyr
+    bl      _fmt_cstr
+    pop     {r4-r6, pc}
+
+/* char *_fmt_udeg(char *p=r0, i32 udeg=r1) -> end_p ("54.98765" / "-33.86882") */
+    .type _fmt_udeg, %function
+    .thumb_func
+_fmt_udeg:
+    push    {r4-r5, lr}
+    cmp     r1, #0
+    bge     1f
+    movs    r2, #'-'; strb r2, [r0], #1
+    rsbs    r1, r1, #0
+1:  ldr     r2, =1000000
+    udiv    r4, r1, r2
+    mls     r5, r4, r2, r1
+    movs    r2, #10
+    udiv    r5, r5, r2              /* 5 fractional digits 0..99999 */
+    mov     r1, r4
+    bl      _fmt_u32_p
+    movs    r1, #'.'; strb r1, [r0], #1
+    movw    r2, #10000
+    movs    r3, #5
+2:  udiv    r4, r5, r2
+    mls     r5, r4, r2, r5
+    adds    r4, r4, #'0'
+    strb    r4, [r0], #1
+    movs    r1, #10
+    udiv    r2, r2, r1
+    subs    r3, r3, #1
+    bne     2b
+    movs    r1, #0; strb r1, [r0]
+    pop     {r4-r5, pc}
+
+/* char *_fmt_uptime(char *p=r0, u32 uptime_ms=r1) -> end_p ("12м" / "2ч 15м" / "3д 1ч") */
+    .type _fmt_uptime, %function
+    .thumb_func
+_fmt_uptime:
+    push    {r4-r5, lr}
+    ldr     r2, =60000
+    udiv    r4, r1, r2              /* total minutes */
+    cmp     r4, #60
+    bhs     1f
+    mov     r1, r4
+    bl      _fmt_u32_p
+    ldr     r1, =.Ls_m_cyr
+    bl      _fmt_cstr
+    pop     {r4-r5, pc}
+1:  movw    r2, #1440
+    cmp     r4, r2
+    bhs     2f
+    movs    r2, #60
+    udiv    r1, r4, r2              /* hours */
+    mls     r5, r1, r2, r4          /* mins */
+    bl      _fmt_u32_p
+    ldr     r1, =.Ls_h_sp_cyr
+    bl      _fmt_cstr
+    mov     r1, r5
+    bl      _fmt_u32_p
+    ldr     r1, =.Ls_m_cyr
+    bl      _fmt_cstr
+    pop     {r4-r5, pc}
+2:  udiv    r1, r4, r2              /* days */
+    mls     r5, r1, r2, r4
+    movs    r2, #60
+    udiv    r5, r5, r2              /* hours */
+    bl      _fmt_u32_p
+    ldr     r1, =.Ls_d_sp_cyr
+    bl      _fmt_cstr
+    mov     r1, r5
+    bl      _fmt_u32_p
+    ldr     r1, =.Ls_h_cyr
+    bl      _fmt_cstr
+    pop     {r4-r5, pc}
+
+/* char *_fmt_hex(char *p=r0, const u8 *src=r1, u32 n=r2) -> end_p */
+    .type _fmt_hex, %function
+    .thumb_func
+_fmt_hex:
+    ldr     r3, =.Lhex_chars
+1:  cmp     r2, #0; beq 2f
+    ldrb    r12, [r1], #1
+    lsrs    r12, r12, #4
+    ldrb    r12, [r3, r12]
+    strb    r12, [r0], #1
+    ldrb    r12, [r1, #-1]
+    and     r12, r12, #0x0F
+    ldrb    r12, [r3, r12]
+    strb    r12, [r0], #1
+    subs    r2, r2, #1
+    b       1b
+2:  movs    r12, #0
+    strb    r12, [r0]
+    bx      lr
+
+/* char *_fmt_snr_q4(char *p=r0, i32 snr_x4=r1) -> end_p ("+8.2", "-2.7", "0.0") */
+    .type _fmt_snr_q4, %function
+    .thumb_func
+_fmt_snr_q4:
+    push    {r4-r5, lr}
+    sxtb    r1, r1
+    cmp     r1, #0
+    ble     1f
+    movs    r2, #'+'; strb r2, [r0], #1
+    b       2f
+1:  bge     2f
+    movs    r2, #'-'; strb r2, [r0], #1
+    rsbs    r1, r1, #0
+2:  movs    r2, #10
+    mul     r1, r1, r2
+    lsrs    r5, r1, #2              /* tenths */
+    udiv    r1, r5, r2
+    mls     r5, r1, r2, r5
+    bl      _fmt_u32_p
+    movs    r1, #'.'; strb r1, [r0], #1
+    adds    r5, r5, #'0'; strb r5, [r0], #1
+    movs    r1, #0; strb r1, [r0]
+    pop     {r4-r5, pc}
+
+/* const char *_ru_sosed(u32 n=r0) -> "сосед" | "соседа" | "соседей" */
+    .type _ru_sosed, %function
+    .thumb_func
+_ru_sosed:
+    movs    r1, #100
+    udiv    r2, r0, r1
+    mls     r2, r2, r1, r0          /* n % 100 */
+    cmp     r2, #11; blo 1f
+    cmp     r2, #14; bls .Lrs_many
+1:  movs    r1, #10
+    udiv    r3, r0, r1
+    mls     r3, r3, r1, r0          /* n % 10 */
+    cmp     r3, #1; beq .Lrs_one
+    cmp     r3, #2; blo .Lrs_many
+    cmp     r3, #4; bhi .Lrs_many
+    ldr     r0, =.Ls_soseda
+    bx      lr
+.Lrs_one:
+    ldr     r0, =.Ls_sosed
+    bx      lr
+.Lrs_many:
+    ldr     r0, =.Ls_sosedey
+    bx      lr
+    .ltorg
+
+/* ----------------------------------------------------------------------------
+ * Signature meshcore-rs Graphical Icons & Widgets
+ * ---------------------------------------------------------------------------- */
+
+/* void _cv_icon_ble(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, u32 big=r3)
+ * Bluetooth rune inside filled badge (matching widgets.rs ble_small / ble_medium). */
+    .type _cv_icon_ble, %function
+    .thumb_func
+_cv_icon_ble:
+    push    {r4-r10, lr}            /* 32B */
+    sub     sp, sp, #8              /* 40B, 8B aligned */
+    mov     r4, r0; mov r5, r1; mov r6, r2; mov r7, r3
+
+    /* Badge color in r8, rune color in r9 */
+    ldrh    r8, [r4, #CV_FG]
+    ldrh    r9, [r4, #CV_BG]
+    ldrb    r0, [r4, #CV_MODE]
+    cmp     r0, #1; blo 1f
+    cmp     r0, #2; bhi 1f
+    movw    r8, #COL_TFT_BLE
+    movw    r9, #COL_TFT_FG
+1:
+    cmp     r7, #0
+    bne     .Lble_big
+
+    /* Small 7x9 box with 5x7 Bluetooth rune */
+    movs    r0, #9; str r0, [sp, #0]
+    str     r8, [sp, #4]
+    mov     r0, r4; mov r1, r5; mov r2, r6; movs r3, #7
+    bl      _cv_round_fill
+
+    ldr     r7, =.Lglyph_ble_5x7
+    movs    r10, #0                 /* col 0..4 */
+2:  ldrb    r0, [r7, r10]
+    movs    r8, #0                  /* row 0..6 */
+3:  lsrs    r1, r0, r8
+    tst     r1, #1; beq 4f
+    push    {r0, r3}
+    adds    r1, r5, #1; add r1, r1, r10
+    adds    r2, r6, #1; add r2, r2, r8
+    mov     r0, r4; mov r3, r9
+    bl      _cv_pset
+    pop     {r0, r3}
+4:  adds    r8, r8, #1
+    cmp     r8, #7; blo 3b
+    adds    r10, r10, #1
+    cmp     r10, #5; blo 2b
+    b       .Lble_done
+
+.Lble_big:
+    /* Large 14x16 rounded badge with 2x smoothed BLE rune */
+    movs    r0, #16; str r0, [sp, #0]
+    str     r8, [sp, #4]
+    mov     r0, r4; mov r1, r5; mov r2, r6; movs r3, #14
+    bl      _cv_round_fill
+
+    ldrb    r7, [r4, #CV_SCALE]
+    movs    r0, #2; strb r0, [r4, #CV_SCALE]
+    str     r9, [sp, #0]
+    mov     r0, r4
+    adds    r1, r5, #2
+    adds    r2, r6, #1
+    ldr     r3, =.Lglyph_ble_5x7
+    bl      _cv_draw_glyph
+    strb    r7, [r4, #CV_SCALE]
+
+.Lble_done:
+    add     sp, sp, #8
+    pop     {r4-r10, pc}
+
+/* void _cv_icon_env(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, i32 w=r3, i32 h=[sp+0], u32 filled=[sp+4])
+ * Mail envelope icon with diagonal V-flap (exact match to widgets.rs::envelope). */
+    .type _cv_icon_env, %function
+    .thumb_func
+_cv_icon_env:
+    push    {r4-r9, lr}             /* 28B */
+    sub     sp, sp, #12             /* +12 = 40B; h=[sp,#40], filled=[sp,#44] */
+    mov     r4, r0; mov r5, r1; mov r6, r2; mov r7, r3
+    ldr     r8, [sp, #40]           /* h */
+    ldr     r9, [sp, #44]           /* filled */
+
+    cmp     r9, #0
+    beq     .Lenv_empty
+    /* Filled envelope in CV_ACC (cyan on TFT, INK on 1-bit), flap in dark/paper */
+    ldrh    r0, [r4, #CV_ACC]
+    str     r8, [sp, #0]
+    str     r0, [sp, #4]
+    mov     r0, r4; mov r1, r5; mov r2, r6; mov r3, r7
+    bl      _cv_round_fill
+    ldrh    r9, [r4, #CV_BG]
+    ldrb    r0, [r4, #CV_MODE]
+    cmp     r0, #1; blo .Lenv_flap
+    cmp     r0, #2; bhi .Lenv_flap
+    movw    r9, #COL_TFT_DARKTXT
+    b       .Lenv_flap
+
+.Lenv_empty:
+    ldrh    r9, [r4, #CV_FG]
+    str     r8, [sp, #0]
+    str     r9, [sp, #4]
+    mov     r0, r4; mov r1, r5; mov r2, r6; mov r3, r7
+    bl      _cv_stroke_round
+
+.Lenv_flap:
+    /* Draw symmetric V-flap from (x+2, y+2) and (x+w-3, y+2) to (x+w/2, y+h/2+1) */
+    lsrs    r8, r8, #1              /* dy_max = h/2 */
+    lsrs    r7, r7, #1              /* half_w = w/2 */
+    subs    r0, r7, #2              /* steps */
+    cmp     r0, #1; ble .Lenv_done
+    movs    r1, #0                  /* dx = 0..steps */
+1:
+    cmp     r1, r0; bhi .Lenv_done
+    mul     r2, r1, r8
+    udiv    r2, r2, r0              /* dy = dx * (h/2) / steps */
+    push    {r0, r1, r2, r3}
+    /* Left diagonal + 2px thickness if w >= 28 */
+    adds    r1, r5, #2
+    ldr     r3, [sp, #4]
+    adds    r1, r1, r3
+    adds    r2, r6, #2
+    ldr     r3, [sp, #8]
+    adds    r2, r2, r3
+    mov     r0, r4; mov r3, r9
+    bl      _cv_pset
+    cmp     r7, #14; blo 2f
+    ldr     r1, [sp, #4]; adds r1, r5, r1; adds r1, r1, #2
+    ldr     r2, [sp, #8]; adds r2, r6, r2; adds r2, r2, #3
+    mov     r0, r4; mov r3, r9; bl _cv_pset
+2:
+    /* Right diagonal */
+    add     r1, r5, r7, lsl #1
+    subs    r1, r1, #3
+    ldr     r3, [sp, #4]
+    subs    r1, r1, r3
+    adds    r2, r6, #2
+    ldr     r3, [sp, #8]
+    adds    r2, r2, r3
+    mov     r0, r4; mov r3, r9
+    bl      _cv_pset
+    cmp     r7, #14; blo 3f
+    add     r1, r5, r7, lsl #1; subs r1, r1, #3
+    ldr     r3, [sp, #4]; subs r1, r1, r3
+    ldr     r2, [sp, #8]; adds r2, r6, r2; adds r2, r2, #3
+    mov     r0, r4; mov r3, r9; bl _cv_pset
+3:
+    pop     {r0, r1, r2, r3}
+    adds    r1, r1, #1
+    b       1b
+.Lenv_done:
+    add     sp, sp, #12
+    pop     {r4-r9, pc}
+
+/* Local integer isqrt(u32 n=r0) -> u32 */
+    .type _ui_isqrt, %function
+    .thumb_func
+_ui_isqrt:
+    movs    r1, #0
+    mov     r2, #(1 << 14)
+1:  cmp     r2, r0; bls 2f
+    lsrs    r2, r2, #2; b 1b
+2:  cmp     r2, #0; beq 4f
+    adds    r3, r1, r2
+    cmp     r0, r3; blo 3f
+    subs    r0, r0, r3
+    lsrs    r1, r1, #1
+    adds    r1, r1, r2
+    b       5f
+3:  lsrs    r1, r1, #1
+5:  lsrs    r2, r2, #2
+    b       2b
+4:  mov     r0, r1
+    bx      lr
+
+/* void _cv_icon_beacon(CvCtx *ctx=r0, i32 cx=r1, i32 cy=r2, i32 r=r3, u32 flood=[sp+0])
+ * Radio mast + emitter + symmetric concentric wave arcs (widgets.rs::beacon). */
+    .type _cv_icon_beacon, %function
+    .thumb_func
+_cv_icon_beacon:
+    push    {r4-r10, lr}            /* 32B */
+    sub     sp, sp, #12             /* +12 = 44B; flood at [sp, #44] */
+    mov     r4, r0; mov r5, r1; mov r6, r2; mov r7, r3
+    ldr     r8, [sp, #44]
+    ldrh    r9, [r4, #CV_ACC]
+
+    /* Mast + emitter dot + foot */
+    movs    r10, #1
+    cmp     r7, #14; it hs; movhs r10, #2
+    adds    r0, r7, #1
+    str     r0, [sp, #0]; str r9, [sp, #4]
+    mov     r0, r4; sub r1, r5, r10, lsr #1; mov r2, r6; mov r3, r10
+    bl      _cv_fill_rect
+
+    movs    r0, #3
+    cmp     r7, #14; it hs; movhs r0, #5
+    str     r0, [sp, #0]; str r9, [sp, #4]
+    lsrs    r1, r0, #1
+    mov     r3, r0
+    mov     r0, r4; subs r2, r6, r1; subs r1, r5, r1
+    bl      _cv_fill_rect
+
+    movs    r0, #3
+    udiv    r1, r7, r0
+    cmp     r1, #3; it lo; movlo r1, #3
+    str     r10, [sp, #0]; str r9, [sp, #4]
+    lsls    r3, r1, #1; adds r3, r3, #1
+    subs    r1, r5, r1; add r2, r6, r7
+    mov     r0, r4
+    bl      _cv_fill_rect
+
+    /* Concentric wave rings: 2 rings if flood==0, 3 rings if flood!=0 */
+    ldrh    r9, [r4, #CV_FG]
+    movs    r0, #0                  /* ring idx */
+.Lbc_ring:
+    movs    r1, #2
+    cmp     r8, #0; it ne; movne r1, #3
+    cmp     r0, r1; bhs .Lbc_done
+    str     r0, [sp, #8]
+    /* rr = r * (50 + idx * 32) / 100 */
+    movs    r1, #32
+    mul     r1, r0, r1
+    adds    r1, r1, #50
+    mul     r1, r7, r1
+    movs    r2, #100
+    udiv    r1, r1, r2              /* r1 = rr */
+    cmp     r1, #3; it lo; movlo r1, #3
+    movs    r2, #58
+    mul     r2, r1, r2
+    movs    r3, #100
+    udiv    r2, r2, r3              /* r2 = half_dy */
+    rsbs    r3, r2, #0              /* dy = -half .. +half */
+.Lbc_dy:
+    cmp     r3, r2; bgt .Lbc_next_r
+    push    {r1, r2, r3}
+    mul     r0, r1, r1
+    mul     r12, r3, r3
+    subs    r0, r0, r12
+    cmp     r0, #0; it lt; movlt r0, #0
+    bl      _ui_isqrt               /* r0 = dx */
+    ldr     r3, [sp, #8]            /* dy */
+    push    {r0}
+    subs    r1, r5, r0
+    adds    r2, r6, r3
+    mov     r0, r4; mov r3, r9; bl _cv_pset
+    pop     {r0}
+    ldr     r3, [sp, #8]
+    adds    r1, r5, r0
+    adds    r2, r6, r3
+    mov     r0, r4; mov r3, r9; bl _cv_pset
+    pop     {r1, r2, r3}
+    adds    r3, r3, #1
+    b       .Lbc_dy
+.Lbc_next_r:
+    ldr     r0, [sp, #8]
+    adds    r0, r0, #1
+    b       .Lbc_ring
+.Lbc_done:
+    add     sp, sp, #12
+    pop     {r4-r10, pc}
+
+/* Clean self-contained satellite icon helper: _cv_sat(ctx=r0, x=r1, y=r2, sz=r3) */
+    .type _cv_sat, %function
+    .thumb_func
+_cv_sat:
+    push    {r4-r10, lr}
+    sub     sp, sp, #8
+    mov     r4, r0; mov r5, r1; mov r6, r2; mov r7, r3
+    ldrh    r8, [r4, #CV_ACC]
+    movs    r0, #3
+    cmp     r7, #14; it hs; movhs r0, #4
+    str     r0, [sp, #0]; str r8, [sp, #4]
+    adds    r1, r5, #1
+    add     r2, r6, r7; subs r2, r2, r0; subs r2, r2, #1
+    mov     r3, r0; mov r0, r4
+    bl      _cv_fill_rect
+
+    ldrh    r8, [r4, #CV_FG]
+    lsrs    r9, r7, #1
+    cmp     r9, #4; it lo; movlo r9, #4
+    movs    r10, #0
+1:  cmp     r10, r9; bhi 2f
+    mul     r0, r9, r9
+    mul     r1, r10, r10
+    subs    r0, r0, r1
+    bl      _ui_isqrt
+    push    {r0}
+    adds    r1, r5, #2; adds r1, r1, r10
+    add     r2, r6, r7; subs r2, r2, #3; subs r2, r2, r0
+    mov     r0, r4; mov r3, r8; bl _cv_pset
+    pop     {r0}
+    adds    r1, r5, #2; adds r1, r1, r0
+    add     r2, r6, r7; subs r2, r2, #3; subs r2, r2, r10
+    mov     r0, r4; mov r3, r8; bl _cv_pset
+    adds    r10, r10, #1; b 1b
+2:  subs    r9, r7, #3
+    movs    r10, #0
+3:  cmp     r10, r9; bhi 4f
+    mul     r0, r9, r9
+    mul     r1, r10, r10
+    subs    r0, r0, r1
+    bl      _ui_isqrt
+    push    {r0}
+    adds    r1, r5, #2; adds r1, r1, r10
+    add     r2, r6, r7; subs r2, r2, #3; subs r2, r2, r0
+    mov     r0, r4; mov r3, r8; bl _cv_pset
+    pop     {r0}
+    adds    r1, r5, #2; adds r1, r1, r0
+    add     r2, r6, r7; subs r2, r2, #3; subs r2, r2, r10
+    mov     r0, r4; mov r3, r8; bl _cv_pset
+    adds    r10, r10, #1; b 3b
+4:  add     sp, sp, #8
+    pop     {r4-r10, pc}
+
+/* void _cv_hold_pill(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, i32 h=r3, const char *label=[sp+0])
+ * Inverted rounded action pill `[ (.) label ]` matching widgets.rs::hold_pill! */
+    .type _cv_hold_pill, %function
+    .thumb_func
+_cv_hold_pill:
+    push    {r4-r10, lr}            /* 32B */
+    sub     sp, sp, #12             /* +12 = 44B; label at [sp, #44] */
+    mov     r4, r0; mov r5, r1; mov r6, r2; mov r7, r3
+    ldr     r8, [sp, #44]           /* label */
+
+    ldrb    r9, [r4, #CV_SCALE]
+    mov     r0, r8; mov r1, r9
+    bl      _cv_utf8_width          /* r0 = text_w */
+    /* icon_w = h + 2, pad = 5*scale -> pill_w = pad + icon_w + text_w + pad */
+    movs    r1, #5
+    mul     r10, r1, r9             /* pad */
+    add     r3, r10, r7             /* pad + h */
+    adds    r3, r3, r0
+    adds    r3, r3, r10             /* total pill width */
+    ldrh    r1, [r4, #CV_W]
+    subs    r1, r1, r5
+    cmp     r3, r1; it gt; movgt r3, r1
+
+    /* Fill rounded pill: CV_ACC on TFT, CV_FG on 1-bit */
+    ldrh    r0, [r4, #CV_FG]
+    ldrh    r1, [r4, #CV_BG]        /* fg_in */
+    ldrb    r2, [r4, #CV_MODE]
+    cmp     r2, #1; blo 1f
+    cmp     r2, #2; bhi 1f
+    ldrh    r0, [r4, #CV_ACC]
+    movw    r1, #COL_TFT_DARKTXT
+1:  str     r1, [sp, #8]            /* save fg_in */
+    str     r7, [sp, #0]
+    str     r0, [sp, #4]
+    mov     r0, r4; mov r1, r5; mov r2, r6
+    bl      _cv_round_fill
+
+    /* Draw concentric target icon (.) on left */
+    subs    r3, r7, #4
+    cmp     r3, #5; it lo; movlo r3, #5
+    ldr     r0, [sp, #8]
+    str     r3, [sp, #0]; str r0, [sp, #4]
+    add     r1, r5, r10
+    subs    r2, r7, r3; lsrs r2, r2, #1; adds r2, r6, r2
+    mov     r0, r4
+    bl      _cv_stroke_round
+
+    /* Center dot inside circle */
+    movs    r3, #3
+    cmp     r7, #16; it lo; movlo r3, #1
+    ldr     r0, [sp, #8]
+    str     r3, [sp, #0]; str r0, [sp, #4]
+    subs    r1, r7, #4; cmp r1, #5; it lo; movlo r1, #5
+    subs    r1, r1, r3; lsrs r1, r1, #1
+    add     r1, r1, r5; add r1, r1, r10
+    subs    r2, r7, r3; lsrs r2, r2, #1; adds r2, r6, r2
+    mov     r0, r4
+    bl      _cv_fill_rect
+
+    /* Label text vertically centered */
+    movs    r0, #7
+    mul     r0, r0, r9
+    subs    r2, r7, r0
+    lsrs    r2, r2, #1
+    adds    r2, r6, r2
+    add     r1, r5, r10
+    add     r1, r1, r7
+    ldr     r0, [sp, #8]
+    str     r0, [sp, #0]
+    mov     r0, r4; mov r3, r8
+    bl      _cv_text_col
+
+    add     sp, sp, #12
+    pop     {r4-r10, pc}
+
+/* void _cv_progress(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, i32 w=r3, i32 h=[sp+0], u32 done=[sp+4], u32 total=[sp+8]) */
+    .type _cv_progress, %function
+    .thumb_func
+_cv_progress:
+    push    {r4-r10, lr}            /* 32B */
+    sub     sp, sp, #12             /* +12 = 44B */
+    mov     r4, r0; mov r5, r1; mov r6, r2; mov r7, r3
+    ldr     r8, [sp, #44]           /* h */
+    ldr     r9, [sp, #48]           /* done */
+    ldr     r10, [sp, #52]          /* total */
+
+    ldrh    r0, [r4, #CV_FG]
+    str     r8, [sp, #0]; str r0, [sp, #4]
+    mov     r0, r4; mov r1, r5; mov r2, r6; mov r3, r7
+    bl      _cv_stroke_round
+
+    cmp     r10, #0; beq .Lpg_done
+    cmp     r9, r10; it hi; movhi r9, r10
+    subs    r0, r7, #6              /* inner_w */
+    cmp     r0, #1; ble .Lpg_done
+    umull   r1, r2, r9, r0
+    mov     r0, r1; mov r1, r2; mov r2, r10; movs r3, #0
+    bl      _u64_div                /* r0 = fill_w */
+    cmp     r0, #0; beq .Lpg_done
+    mov     r3, r0
+    subs    r0, r8, #6
+    cmp     r0, #2; it lt; movlt r0, #2
+    ldrh    r1, [r4, #CV_ACC]
+    str     r0, [sp, #0]; str r1, [sp, #4]
+    mov     r0, r4
+    adds    r1, r5, #3
+    adds    r2, r6, #3
+    bl      _cv_fill_rect
+.Lpg_done:
+    add     sp, sp, #12
+    pop     {r4-r10, pc}
+
+/* void _cv_dots(CvCtx *ctx=r0, i32 y=r1, u32 idx=r2, u32 count=r3)
+ * Centered page pagination dots: active = wide pill, inactive = small dot. */
+    .type _cv_dots, %function
+    .thumb_func
+_cv_dots:
+    push    {r4-r11, lr}            /* 36B */
+    sub     sp, sp, #12             /* +12 = 48B, 8B aligned */
+    mov     r4, r0; mov r5, r1; mov r6, r2; mov r7, r3
+    cmp     r7, #1; bls .Ldt_done
+
+    movs    r8, #8                  /* pitch */
+    movs    r9, #3                  /* dot h */
+    ldrh    r0, [r4, #CV_W]
+    cmp     r0, #180
+    blo     1f
+    movs    r8, #13
+    movs    r9, #4
+1:
+    subs    r1, r7, #1
+    mul     r1, r1, r8
+    adds    r1, r1, #6
+    subs    r10, r0, r1
+    lsrs    r10, r10, #1            /* x_cur */
+
+    movs    r11, #0                 /* i = 0..count-1 */
+.Ldt_lp:
+    cmp     r11, r7; bhs .Ldt_done
+    cmp     r11, r6
+    bne     .Ldt_inact
+    /* Active dot: wider pill (6px or 9px) in CV_ACC */
+    movs    r3, #6
+    cmp     r8, #13; it hs; movhs r3, #9
+    ldrh    r1, [r4, #CV_ACC]
+    str     r9, [sp, #0]; str r1, [sp, #4]
+    mov     r0, r4; mov r1, r10; mov r2, r5
+    bl      _cv_fill_rect
+    b       .Ldt_next
+.Ldt_inact:
+    movs    r3, #2
+    cmp     r8, #13; it hs; movhs r3, #3
+    ldrh    r1, [r4, #CV_FG]
+    ldrb    r2, [r4, #CV_MODE]
+    cmp     r2, #1; blo 2f
+    cmp     r2, #2; bhi 2f
+    movw    r1, #COL_TFT_BAROFF
+2:  str     r3, [sp, #0]; str r1, [sp, #4]
+    mov     r0, r4; adds r1, r10, #1; adds r2, r5, #1
+    bl      _cv_fill_rect
+.Ldt_next:
+    adds    r10, r10, r8
+    adds    r11, r11, #1
+    b       .Ldt_lp
+.Ldt_done:
+    add     sp, sp, #12
+    pop     {r4-r11, pc}
+    .ltorg
+
+/* ----------------------------------------------------------------------------
+ * Shared Header Bar & Signal Level Estimator
+ * ---------------------------------------------------------------------------- */
+
+/* Compute 0..4 signal bars from node->neighbors (r0=node) -> r0 = 0..4 */
+    .type _node_sig_bars, %function
+    .thumb_func
+_node_sig_bars:
+    ldr     r1, [r0, #NODE_OFF_NEIGHBOR_COUNT]
+    cmp     r1, #0
+    bne     1f
+    ldr     r1, [r0, #NODE_OFF_RX_COUNT]
+    cmp     r1, #0; beq 4f
+    movs    r0, #3
+    bx      lr
+1:  add     r2, r0, #NODE_OFF_NEIGHBORS
+    ldrsb   r2, [r2, #36]           /* snr * 4 */
+    cmp     r2, #20; bge 5f         /* >= +5 dB -> 4 bars */
+    cmp     r2, #0;  bge 3f         /* >= 0 dB  -> 3 bars */
+    cmp     r2, #-20; bge 2f        /* >= -5 dB -> 2 bars */
+    movs    r0, #1; bx lr
+2:  movs    r0, #2; bx lr
+3:  movs    r0, #3; bx lr
+4:  movs    r0, #2; bx lr           /* calm standby 2-bar indicator when radio ready */
+5:  movs    r0, #4; bx lr
+
+/* Resolve page title string: Home -> node->name (fallback role title), else Russian page title
+ * Args: r0=node, r1=is_comp (1/0), r2=page_idx, r3=is_wide (1 if >=160px) -> r0=cstr */
+    .type _resolve_title, %function
+    .thumb_func
+_resolve_title:
+    cmp     r2, #0
+    bne     2f
+    adds    r12, r0, #NODE_OFF_NAME
+    ldrb    r0, [r12]
+    cmp     r0, #0
+    beq     2f
+    mov     r0, r12
+    bx      lr
+2:  cmp     r1, #0
+    beq     3f
+    cmp     r2, #6; bhs .Lrt_ota
+    cmp     r3, #0
+    ite     ne
+    ldrne   r0, =.Lui_comp_titles_wide
+    ldreq   r0, =.Lui_comp_titles
+    ldr     r0, [r0, r2, lsl #2]
+    bx      lr
+3:  cmp     r2, #5; bhs .Lrt_ota
+    ldr     r0, =.Lui_rptr_titles
+    ldr     r0, [r0, r2, lsl #2]
+    bx      lr
+.Lrt_ota:
+    ldr     r0, =.Lt_ota
+    bx      lr
+
+/* ============================================================================
+ * Public Entrypoints:
+ *   mc_ui_render(ui, node, now_ms, fb1024)
+ *   mc_ui_render_surface(ui, node, now_ms, buf, mode_and_band)
+ *   mc_ui_render_last_band(mode, band_y0, band_h, buf)
+ * ============================================================================ */
+
+    .global mc_ui_render_last_band
+    .type mc_ui_render_last_band, %function
+    .thumb_func
+mc_ui_render_last_band:
+    /* (mode=r0, band_y0=r1, band_h=r2, buf=r3) */
+    push    {r4, lr}
+    sub     sp, sp, #8
+    and     r0, r0, #0xFF
+    orr     r0, r0, r1, lsl #8
+    orr     r0, r0, r2, lsl #20
+    str     r0, [sp, #0]
+    ldr     r0, =g_ui_last_st;   ldr r0, [r0]
+    ldr     r1, =g_ui_last_node; ldr r1, [r1]
+    ldr     r2, =g_ui_last_ms;   ldr r2, [r2]
+    bl      mc_ui_render_surface
+    add     sp, sp, #8
+    pop     {r4, pc}
+    .size mc_ui_render_last_band, . - mc_ui_render_last_band
+
     .global mc_ui_render
     .type mc_ui_render, %function
     .thumb_func
 mc_ui_render:
-    push    {r4-r11, lr}            /* 36 bytes */
-    sub     sp, sp, #44             /* num/text scratch buffer (44B; 36+44=80 8B aligned) */
-    cmp     r0, #0; beq .Luir_dark_ret
-    cmp     r1, #0; beq .Luir_dark_ret
-    cmp     r3, #0; beq .Luir_dark_ret
+    push    {r4, lr}
+    sub     sp, sp, #8
+    ldr     r4, =g_ui_last_st;   str r0, [r4]
+    ldr     r4, =g_ui_last_node; str r1, [r4]
+    ldr     r4, =g_ui_last_ms;   str r2, [r4]
+    movs    r4, #0
+    str     r4, [sp, #0]            /* mode_and_band = 0 (128x64 OLED full) */
+    bl      mc_ui_render_surface
+    add     sp, sp, #8
+    pop     {r4, pc}
+    .size mc_ui_render, . - mc_ui_render
+
+    .global mc_ui_render_surface
+    .type mc_ui_render_surface, %function
+    .thumb_func
+mc_ui_render_surface:
+    push    {r4-r11, lr}            /* 36B */
+    /* Stack layout (132B -> 36+132 = 168B, 8B aligned):
+     *   [sp+0..15]   scratch call args [0,4,8] + loop temp [12]
+     *   [sp+16..47]  CvCtx (32B)
+     *   [sp+48..87]  str_buf1 (40B)
+     *   [sp+88..131] str_buf2 (44B)
+     *   [sp+168]     5th arg: mode_and_band
+     */
+    sub     sp, sp, #132
+    cmp     r0, #0; beq .Lsrf_dark_null
+    cmp     r1, #0; beq .Lsrf_dark_null
+    cmp     r3, #0; beq .Lsrf_dark_null
+
     mov     r4, r0                  /* ui */
     mov     r5, r1                  /* node */
     mov     r6, r2                  /* now_ms */
-    mov     r7, r3                  /* fb1024 */
+    mov     r7, r3                  /* buf */
+    ldr     r8, [sp, #168]          /* mode_and_band */
 
-    /* Clear 1024-byte framebuffer */
-    mov     r0, r7
-    movs    r1, #0
-    mov     r2, #256
-1:
-    str     r1, [r0], #4
-    subs    r2, r2, #1
-    bne     1b
+    /* Initialize CvCtx dimensions & palette by mode */
+    add     r9, sp, #16             /* r9 = &ctx */
+    str     r7, [r9, #CV_BUF]
+    and     r0, r8, #0xFF           /* mode */
+    strb    r0, [r9, #CV_MODE]
+    movs    r1, #1; strb r1, [r9, #CV_SCALE]
 
-    /* Evaluate screen mode */
+    cmp     r0, #1; beq .Lsrf_m1
+    cmp     r0, #2; beq .Lsrf_m2
+    cmp     r0, #3; beq .Lsrf_m3
+    cmp     r0, #4; beq .Lsrf_m4
+    /* Mode 0: 128x64 OLED */
+    movs    r1, #128; movs r2, #64; movs r3, #0
+    b       .Lsrf_geom
+.Lsrf_m1: /* 160x80 RGB565 */
+    movs    r1, #160; movs r2, #80; movw r3, #320
+    b       .Lsrf_geom
+.Lsrf_m2: /* 240x135 RGB565 */
+    movs    r1, #240; movs r2, #135; movw r3, #480
+    b       .Lsrf_geom
+.Lsrf_m3: /* 200x200 E-Paper Square */
+    movs    r1, #200; movs r2, #200; movs r3, #25
+    b       .Lsrf_geom
+.Lsrf_m4: /* 250x122 E-Paper Wide */
+    movs    r1, #250; movs r2, #122; movs r3, #32
+
+.Lsrf_geom:
+    strh    r1, [r9, #CV_W]
+    strh    r1, [r9, #CV_XMAX]
+    strh    r2, [r9, #CV_H]
+    strh    r3, [r9, #CV_STRIDE]
+
+    ubfx    r10, r8, #8, #12        /* band_y0 */
+    ubfx    r11, r8, #20, #12       /* band_h */
+    cmp     r11, #0; it eq; moveq r11, r2
+    adds    r1, r10, r11
+    cmp     r1, r2; it hi; movhi r1, r2
+    strh    r10, [r9, #CV_BY0]
+    strh    r1,  [r9, #CV_BY1]
+    subs    r11, r1, r10            /* actual rows in buf */
+
+    /* Clear buffer for dark/lit state */
+    cmp     r0, #0
+    bne     .Lsrf_clr_lin
+    /* Clear 1024B OLED FB */
+    mov     r0, r7; movs r1, #0; mov r2, #256
+1:  str     r1, [r0], #4; subs r2, r2, #1; bne 1b
+    b       .Lsrf_chk_mode
+
+.Lsrf_clr_lin:
+    cmp     r0, #3
+    bhs     .Lsrf_clr_epd
+    /* TFT: prefill with black (0) first; if lit we fill COL_TFT_BG */
+    mul     r2, r11, r3
+    mov     r0, r7; movs r1, #0
+2:  cmp     r2, #0; ble .Lsrf_chk_mode
+    strh    r1, [r0], #2; subs r2, r2, #2; b 2b
+
+.Lsrf_clr_epd:
+    /* E-Paper: prefill with 0xFF (white paper) */
+    mul     r2, r11, r3
+    mov     r0, r7; movs r1, #0xFF
+3:  cmp     r2, #0; ble .Lsrf_chk_mode
+    strb    r1, [r0], #1; subs r2, r2, #1; b 3b
+
+.Lsrf_chk_mode:
+    /* Screen mode evaluation (AUTO=0, MANUAL=1, OFF=2) */
     ldrb    r0, [r4, #UI_OFF_MODE]
-    cmp     r0, #UI_MODE_OFF; beq .Luir_dark_ret
+    cmp     r0, #UI_MODE_OFF; beq .Lsrf_dark_null
     cmp     r0, #UI_MODE_MANUAL
-    bne     2f
+    bne     4f
     ldrb    r1, [r4, #UI_OFF_MANUAL_OFF]
-    cmp     r1, #0; bne .Luir_dark_ret
-    b       .Luir_lit
-2:
-    /* AUTO mode: lit iff now_ms < lit_until */
-    ldr     r1, [r4, #UI_OFF_LIT_UNTIL]
-    cmp     r6, r1; bhs .Luir_dark_ret
+    cmp     r1, #0; bne .Lsrf_dark_null
+    b       .Lsrf_is_lit
+4:  ldr     r1, [r4, #UI_OFF_LIT_UNTIL]
+    cmp     r6, r1; bhs .Lsrf_dark_null
 
-.Luir_lit:
-    /* Idle return to home page after 60s */
+.Lsrf_is_lit:
+    /* Idle return to home after 60s (skip if alert_code == 0xFE preview lock) */
     ldrb    r8, [r4, #UI_OFF_PAGE_IDX]
-    cmp     r8, #0; beq 3f
+    ldrb    r0, [r4, #UI_OFF_ALERT_CODE]
+    cmp     r0, #0xFE; beq 5f
+    cmp     r8, #0; beq 5f
     ldr     r0, [r4, #UI_OFF_LAST_PRESS]
     subs    r0, r6, r0
     movw    r1, #UI_HOME_AFTER_MS
-    cmp     r0, r1
-    blo     3f
+    cmp     r0, r1; blo 5f
     movs    r8, #0
     strb    r8, [r4, #UI_OFF_PAGE_IDX]
-3:
-    /* Role split: Companion (MC_ADV_TYPE_CHAT==1) vs Repeater/Room */
-    ldrb    r9, [r5, #NODE_OFF_ROLE]
-    cmp     r9, #MC_ADV_TYPE_CHAT
-    beq     .Luir_is_comp
-    movs    r10, #UI_RPTR_PAGES
-    cmp     r8, r10; it hs; movhs r8, #0
-    ldr     r11, =.Lui_rptr_titles
-    b       .Luir_bar
-.Luir_is_comp:
-    movs    r10, #UI_COMP_PAGES
-    cmp     r8, r10; it hs; movhs r8, #0
-    ldr     r11, =.Lui_comp_titles
+5:
+    /* Role & Palette setup */
+    ldrb    r0, [r5, #NODE_OFF_ROLE]
+    movs    r10, #0
+    cmp     r0, #MC_ADV_TYPE_CHAT
+    it      eq
+    moveq   r10, #1                 /* r10 = is_comp (1=Companion, 0=Repeater) */
 
-.Luir_bar:
-    /* Top-left: Russian page title */
-    ldr     r3, [r11, r8, lsl #2]
-    mov     r0, r7; movs r1, #0; movs r2, #1
-    bl      _ui_draw_utf8
+    /* Set 1-bit vs RGB565 theme colors */
+    ldrb    r0, [r9, #CV_MODE]
+    cmp     r0, #1; blo .Lsrf_pal_1b
+    cmp     r0, #2; bhi .Lsrf_pal_1b
 
-    /* Top-right: battery voltage "X.XXV" at x=96, y=1 */
-    ldrh    r0, [r5, #NODE_OFF_BATT_MV]
-    movw    r1, #1000
-    udiv    r2, r0, r1              /* whole volts */
-    mls     r3, r2, r1, r0          /* rem mV */
-    movs    r1, #10
-    udiv    r3, r3, r1              /* 0..99 */
-    adds    r2, r2, #'0'
-    strb    r2, [sp, #0]
-    movs    r2, #'.'; strb r2, [sp, #1]
-    udiv    r2, r3, r1
-    mls     r1, r2, r1, r3
-    adds    r2, r2, #'0'; strb r2, [sp, #2]
-    adds    r1, r1, #'0'; strb r1, [sp, #3]
-    movs    r2, #'V'; strb r2, [sp, #4]
-    movs    r2, #0;   strb r2, [sp, #5]
-    mov     r0, r7; movs r1, #96; movs r2, #1; mov r3, sp
-    bl      _ui_draw_utf8
+    /* RGB565 Dark Instrument Palette + fill obsidian background */
+    movw    r1, #COL_TFT_FG;     strh r1, [r9, #CV_FG]
+    movw    r1, #COL_TFT_BG;     strh r1, [r9, #CV_BG]
+    movw    r1, #COL_TFT_DIM;    strh r1, [r9, #CV_DIM]
+    movw    r1, #COL_TFT_CARDBG; strh r1, [r9, #CV_CARDBG]
+    movw    r1, #COL_TFT_CARDBD; strh r1, [r9, #CV_CARDBD]
+    cmp     r10, #0
+    ite     ne
+    movwne  r1, #COL_TFT_COMP
+    movweq  r1, #COL_TFT_RPTR
+    /* Use warm amber accent on OTA page */
+    ldrb    r2, [r4, #UI_OFF_ALERT_CODE]
+    cmp     r2, #0xFE
+    it      eq
+    movweq  r1, #COL_TFT_AMBER
+    strh    r1, [r9, #CV_ACC]
 
-    /* Divider rule at y=10 + active page segment at y=11 */
-    mov     r0, r7; movs r1, #0; movs r2, #128; movs r3, #10
-    bl      _ui_hline
+    /* Fill TFT band with COL_TFT_BG */
+    ldrh    r2, [r9, #CV_H]
+    str     r2, [sp, #0]
+    movw    r2, #COL_TFT_BG
+    str     r2, [sp, #4]
+    mov     r0, r9; movs r1, #0; movs r2, #0; ldrh r3, [r9, #CV_W]
+    bl      _cv_fill_rect
+    b       .Lsrf_dispatch_class
+
+.Lsrf_pal_1b:
+    movs    r1, #1
+    movs    r2, #0
+    strh    r1, [r9, #CV_FG]
+    strh    r2, [r9, #CV_BG]
+    strh    r1, [r9, #CV_ACC]
+    strh    r1, [r9, #CV_DIM]
+    strh    r2, [r9, #CV_CARDBG]
+    strh    r1, [r9, #CV_CARDBD]
+
+.Lsrf_dispatch_class:
+    /* Determine page_count (r11) and clamp page_idx (r8) unless OTA view (alert_code==0xFE) */
+    cmp     r10, #0
+    ite     ne
+    movne   r11, #UI_COMP_PAGES
+    moveq   r11, #UI_RPTR_PAGES
+    ldrb    r0, [r4, #UI_OFF_ALERT_CODE]
+    cmp     r0, #0xFE
+    beq     .Lsrf_force_ota
+    cmp     r8, r11; it hs; movhs r8, #0
+    b       .Lsrf_route_mode
+.Lsrf_force_ota:
+    movs    r8, #6                  /* page 6 = OTA Update screen */
+
+.Lsrf_route_mode:
+    ldrb    r0, [r9, #CV_MODE]
+    cmp     r0, #0; beq .Llay_oled128
+    cmp     r0, #1; beq .Llay_tft160
+    b       .Llay_large             /* modes 2 (240x135), 3 (200x200), 4 (250x122) */
+    .ltorg
+
+/* ============================================================================
+ * LAYOUT A: Monochrome OLED 128x64 (mode 0)
+ * ============================================================================ */
+.Llay_oled128:
+    /* --- Top Header Bar (y=0..9) + Full Divider Rule at y=10 (test_rs_ext.S!) --- */
+    /* 1. Right cluster: BLE (90, 0) on Companion + Volts flush-right (127, 2) */
+    cmp     r10, #0
+    beq     1f
+    mov     r0, r9; movs r1, #90; movs r2, #0; movs r3, #0
+    bl      _cv_icon_ble
+1:
+    add     r0, sp, #48
+    ldrh    r1, [r5, #NODE_OFF_BATT_MV]
+    movs    r2, #0
+    bl      _fmt_volts
+    movs    r0, #1; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #127; movs r2, #2; add r3, sp, #48
+    bl      _cv_right_col
+
+    /* 2. Page/Node Title flush-left at x=1, clipped to x=88 (Comp) or x=96 (Rptr) */
+    mov     r0, r5; mov r1, r10; mov r2, r8; movs r3, #1
+    bl      _resolve_title
+    mov     r3, r0
+    cmp     r10, #0; ite ne; movne r0, #88; moveq r0, #96
+    strh    r0, [r9, #CV_XMAX]
+    mov     r0, r9; movs r1, #1; movs r2, #2
+    bl      _cv_text_fg
+    movs    r0, #128; strh r0, [r9, #CV_XMAX]
+
+    /* 3. Full-width divider rule at y=10 (x=0..127) + active page bar at y=11 */
+    movs    r0, #1; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #0; movs r2, #128; movs r3, #10
+    bl      _cv_hline
+
+    cmp     r8, #6; bhs 2f
     lsls    r1, r8, #7
-    udiv    r1, r1, r10             /* seg_x0 = page * 128 / n_pages */
+    udiv    r1, r1, r11
     adds    r2, r8, #1
     lsls    r2, r2, #7
-    udiv    r2, r2, r10             /* seg_x1 */
-    mov     r0, r7; movs r3, #11
-    bl      _ui_hline
+    udiv    r2, r2, r11
+    movs    r0, #1; str r0, [sp, #0]
+    mov     r0, r9; movs r3, #11
+    bl      _cv_hline
+2:
+    /* Dispatch OLED Body */
+    cmp     r8, #6; beq .Loled_ota
+    cmp     r10, #0; beq .Loled_rptr
 
-    /* Dispatch role-specific body */
-    cmp     r9, #MC_ADV_TYPE_CHAT
-    beq     .Luir_comp_body
+    /* --- OLED Companion Pages 0..5 --- */
+    cmp     r8, #0; beq .Loled_cp0
+    cmp     r8, #1; beq .Loled_cp1
+    cmp     r8, #2; beq .Loled_cp2
+    cmp     r8, #3; beq .Loled_radio
+    cmp     r8, #4; beq .Loled_cp4
+    b       .Loled_cp5
 
-    /* ==================== REPEATER PAGES (0..4) ==================== */
-    cmp     r8, #0; beq .Lrp_p0
-    cmp     r8, #1; beq .Lrp_p1
-    cmp     r8, #2; beq .Lrp_p2
-    cmp     r8, #3; beq .Lrp_p3
-    b       .Lrp_p4
-
-.Lrp_p0: /* Repeater Home: node name + RX/FWD summary */
-    mov     r0, r7; movs r1, #0; movs r2, #18
-    adds    r3, r5, #NODE_OFF_NAME
-    bl      _ui_draw_utf8
-    mov     r0, r7; movs r1, #0; movs r2, #32
-    ldr     r3, =.Ls_ui_fwd
-    bl      _ui_draw_utf8
-    ldr     r0, [r5, #NODE_OFF_FWD_COUNT]; mov r1, sp; bl _ui_u32_str
-    mov     r0, r7; movs r1, #48; movs r2, #32; mov r3, sp
-    bl      _ui_draw_utf8
-    mov     r0, r7; movs r1, #0; movs r2, #48
-    ldr     r3, =.Ls_ui_rptr_hint
-    bl      _ui_draw_utf8
-    b       .Luir_done
-
-.Lrp_p1: /* Neighbours */
-    mov     r0, r7; movs r1, #0; movs r2, #22
-    ldr     r3, =.Ls_ui_neigh
-    bl      _ui_draw_utf8
-    ldr     r0, [r5, #NODE_OFF_NEIGHBOR_COUNT]; mov r1, sp; bl _ui_u32_str
-    mov     r0, r7; movs r1, #60; movs r2, #22; mov r3, sp
-    bl      _ui_draw_utf8
-    b       .Luir_done
-
-.Lrp_p2: /* Traffic: RX, TX, FWD, DUP */
-    mov     r0, r7; movs r1, #0; movs r2, #18; ldr r3, =.Ls_ui_rx; bl _ui_draw_utf8
-    ldr     r0, [r5, #NODE_OFF_RX_COUNT]; mov r1, sp; bl _ui_u32_str
-    mov     r0, r7; movs r1, #36; movs r2, #18; mov r3, sp; bl _ui_draw_utf8
-
-    mov     r0, r7; movs r1, #0; movs r2, #30; ldr r3, =.Ls_ui_tx; bl _ui_draw_utf8
-    ldr     r0, [r5, #NODE_OFF_TX_COUNT]; mov r1, sp; bl _ui_u32_str
-    mov     r0, r7; movs r1, #36; movs r2, #30; mov r3, sp; bl _ui_draw_utf8
-
-    mov     r0, r7; movs r1, #0; movs r2, #42; ldr r3, =.Ls_ui_fwd; bl _ui_draw_utf8
-    ldr     r0, [r5, #NODE_OFF_FWD_COUNT]; mov r1, sp; bl _ui_u32_str
-    mov     r0, r7; movs r1, #36; movs r2, #42; mov r3, sp; bl _ui_draw_utf8
-    b       .Luir_done
-
-.Lrp_p3: /* Radio Preset */
-    b       .Luir_draw_radio
-
-.Lrp_p4: /* Power / Shutdown */
-    mov     r0, r7; movs r1, #0; movs r2, #22; ldr r3, =.Ls_ui_batt; bl _ui_draw_utf8
-    ldrh    r0, [r5, #NODE_OFF_BATT_MV]; mov r1, sp; bl _ui_u32_str
-    mov     r0, r7; movs r1, #48; movs r2, #22; mov r3, sp; bl _ui_draw_utf8
-    mov     r0, r7; movs r1, #0; movs r2, #48; ldr r3, =.Ls_ui_off_hint; bl _ui_draw_utf8
-    b       .Luir_done
-
-    /* ==================== COMPANION PAGES (0..5) ==================== */
-.Luir_comp_body:
-    cmp     r8, #0; beq .Lcp_p0
-    cmp     r8, #1; beq .Lcp_p1
-    cmp     r8, #2; beq .Lrp_p1     /* Nearby = neighbor count */
-    cmp     r8, #3; beq .Luir_draw_radio
-    cmp     r8, #4; beq .Lcp_p4
-    b       .Lcp_p5
-
-.Lcp_p0: /* Companion Home: name + unread count */
-    mov     r0, r7; movs r1, #0; movs r2, #18
-    adds    r3, r5, #NODE_OFF_NAME
-    bl      _ui_draw_utf8
-    mov     r0, r7; movs r1, #0; movs r2, #34
-    ldr     r3, =.Ls_ui_msgs
-    bl      _ui_draw_utf8
-    ldrb    r0, [r4, #UI_OFF_UNREAD]; mov r1, sp; bl _ui_u32_str
-    mov     r0, r7; movs r1, #60; movs r2, #34; mov r3, sp
-    bl      _ui_draw_utf8
-    b       .Luir_done
-
-.Lcp_p1: /* Messages: show last received message if present, else unread / ПУСТО */
-    ldr     r3, =g_last_msg_text
-    cmp     r3, #0
-    beq     .Lcp_p1_cnt
-    ldrb    r0, [r3, #0]
-    cbz     r0, .Lcp_p1_cnt
-    /* Row y=16: channel / sender name */
-    ldr     r3, =g_last_msg_from
-    cmp     r3, #0
-    beq     1f
-    mov     r0, r7; movs r1, #0; movs r2, #16
-    bl      _ui_draw_utf8
-1:
-    /* Row y=28 & y=40: message text lines */
-    ldr     r3, =g_last_msg_text
-    mov     r0, r7; movs r1, #0; movs r2, #28
-    bl      _ui_draw_utf8
-    /* Check if longer than 20 bytes -> draw continuation at y=40 */
-    ldr     r3, =g_last_msg_text
-    movs    r1, #0
-2:  cmp     r1, #20; bhs 3f
-    ldrb    r0, [r3, r1]; cmp r0, #0; beq .Luir_done
-    adds    r1, r1, #1; b 2b
-3:
-    /* Advance to UTF-8 lead boundary */
-4:  ldrb    r0, [r3, r1]
-    cmp     r0, #0
-    beq     .Luir_done
-    and     r0, r0, #0xC0
-    cmp     r0, #0x80
-    bne     5f
-    adds    r1, r1, #1
-    b       4b
-5:
-    adds    r3, r3, r1
-    mov     r0, r7; movs r1, #0; movs r2, #40
-    bl      _ui_draw_utf8
-    b       .Luir_done
-
-.Lcp_p1_cnt:
+.Loled_cp0: /* Companion Home: Calm vertically centered Envelope + 2x Unread count */
     ldrb    r0, [r4, #UI_OFF_UNREAD]
+    movs    r1, #16; str r1, [sp, #0]
+    str     r0, [sp, #4]            /* filled if unread > 0 */
+    mov     r0, r9; movs r1, #43; movs r2, #27; movs r3, #24
+    bl      _cv_icon_env
+
+    add     r0, sp, #48
+    ldrb    r1, [r4, #UI_OFF_UNREAD]
+    bl      _fmt_u32_p
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    mov     r0, r9; movs r1, #75; movs r2, #28; add r3, sp, #48
+    bl      _cv_text_fg
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    b       .Loled_dots
+
+.Loled_cp1: /* Messages */
+    ldr     r3, =g_last_msg_text
+    cmp     r3, #0; beq .Loled_msg_empty
+    ldrb    r0, [r3]; cmp r0, #0; beq .Loled_msg_empty
+    ldr     r3, =g_last_msg_from
+    cmp     r3, #0; beq 1f
+    movs    r0, #100; strh r0, [r9, #CV_XMAX]
+    mov     r0, r9; movs r1, #2; movs r2, #15; bl _cv_text_fg
+    movs    r0, #128; strh r0, [r9, #CV_XMAX]
+1:  movs    r0, #1; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #126; movs r2, #15; ldr r3, =.Ls_2m; bl _cv_right_col
+    /* Left quote bar + UTF-8 word-wrapped 2 lines of message */
+    movs    r0, #22; str r0, [sp, #0]; movs r0, #1; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #0; movs r2, #27; movs r3, #2; bl _cv_fill_rect
+    ldr     r3, =g_last_msg_text
+    /* Find word-wrap split within first 19 UTF-8 codepoints */
+    movs    r1, #0                  /* byte idx */
+    movs    r2, #0                  /* char count */
+    movs    r6, #0                  /* last space byte idx */
+2:  ldrb    r0, [r3, r1]
+    cmp     r0, #0; beq 5f
+    cmp     r0, #' '; it eq; moveq r6, r1
+    and     r12, r0, #0xC0
+    cmp     r12, #0x80; it ne; addne r2, r2, #1
+    cmp     r2, #20; bhi 3f
+    adds    r1, r1, #1; b 2b
+3:  cmp     r6, #0; it eq; moveq r6, r1
+    /* Copy line 1 [0..r6) into str_buf1 (max 38B) */
+    cmp     r6, #38; it hi; movhi r6, #38
+    add     r0, sp, #48
+    movs    r2, #0
+4:  cmp     r2, r6; bhs 6f
+    ldrb    r12, [r3, r2]
+    strb    r12, [r0, r2]
+    adds    r2, r2, #1; b 4b
+6:  movs    r12, #0; strb r12, [r0, r2]
+    str     r3, [sp, #12]
+    mov     r0, r9; movs r1, #5; movs r2, #27; add r3, sp, #48; bl _cv_text_fg
+    ldr     r3, [sp, #12]
+    adds    r3, r3, r6
+    ldrb    r0, [r3]; cmp r0, #' '; it eq; addeq r3, r3, #1
+    mov     r0, r9; movs r1, #5; movs r2, #39; bl _cv_text_fg
+    b       .Loled_dots
+5:  mov     r0, r9; movs r1, #5; movs r2, #27; bl _cv_text_fg
+    b       .Loled_dots
+
+.Loled_msg_empty:
+    ldrb    r0, [r4, #UI_OFF_UNREAD]
+    cmp     r0, #0; bne .Loled_cp0
+    movs    r0, #12; str r0, [sp, #0]; movs r0, #0; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #55; movs r2, #18; movs r3, #18; bl _cv_icon_env
+    movs    r0, #1; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #64; movs r2, #36; ldr r3, =.Ls_pusto; bl _cv_center_col
+    b       .Loled_dots
+
+.Loled_cp2: /* Nearby / Neighbours shared compact list */
+.Loled_rp1:
+    ldr     r0, [r5, #NODE_OFF_NEIGHBOR_COUNT]
+    cmp     r0, #0; bne 1f
+    movs    r0, #1; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #64; movs r2, #31; ldr r3, =.Ls_pusto; bl _cv_center_col
+    b       .Loled_dots
+1:  /* Show up to 3 entries from node->neighbors (zero stack-pointer shifts!) */
+    mov     r6, r0
+    cmp     r6, #3; it hi; movhi r6, #3
+    movs    r7, #0
+.Loled_nb_lp:
+    cmp     r7, r6; bhs .Loled_dots
+    movs    r0, #NEIGHBOR_STRIDE
+    mul     r0, r7, r0
+    add     r1, r5, #NODE_OFF_NEIGHBORS
+    adds    r1, r1, r0
+    str     r1, [sp, #12]           /* save nbr_ptr */
+    ldrb    r0, [r1]
     cmp     r0, #0
-    bne     1f
-    mov     r0, r7; movs r1, #36; movs r2, #30; ldr r3, =.Ls_ui_empty; bl _ui_draw_utf8
-    b       .Luir_done
-1:
-    mov     r1, sp; bl _ui_u32_str
-    mov     r0, r7; movs r1, #0; movs r2, #24; ldr r3, =.Ls_ui_msgs; bl _ui_draw_utf8
-    mov     r0, r7; movs r1, #60; movs r2, #24; mov r3, sp; bl _ui_draw_utf8
-    b       .Luir_done
+    bne     2f
+    add     r0, sp, #48
+    ldr     r1, =.Ls_uzel_no; bl _fmt_cstr
+    adds    r1, r7, #1; bl _fmt_u32_p
+    add     r0, sp, #88
+    ldr     r1, =.Ls_0h_snr; bl _fmt_cstr
+    b       3f
+2:  add     r0, sp, #48
+    ldr     r1, =.Ls_id_pfx; bl _fmt_cstr
+    ldr     r1, [sp, #12]; movs r2, #2; bl _fmt_hex
+    add     r0, sp, #88
+    ldr     r1, [sp, #12]; ldrsb r1, [r1, #36]; bl _fmt_snr_q4
+    ldr     r1, =.Ls_db_sp; bl _fmt_cstr
+3:  movs    r0, #12; mul r3, r7, r0; adds r3, r3, #16
+    add     r0, sp, #48; str r0, [sp, #0]
+    add     r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #2; movs r2, #126
+    bl      _cv_kv_row
+    adds    r7, r7, #1
+    b       .Loled_nb_lp
 
-.Lcp_p4: /* GPS */
-    mov     r0, r7; movs r1, #0; movs r2, #22; ldr r3, =.Ls_ui_lat; bl _ui_draw_utf8
+.Loled_radio: /* Companion Page 3: Exclusive Radio Instrument Table */
+    add     r0, sp, #48
+    ldr     r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)]; bl _fmt_freq_mhz
+    ldr     r1, =.Ls_sp_mhz; bl _fmt_cstr
+    add     r0, sp, #88
+    ldrsb   r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_TX_POWER)]; bl _fmt_i32_p
+    ldr     r1, =.Ls_sp_dbm; bl _fmt_cstr
+    add     r0, sp, #48; str r0, [sp, #0]
+    add     r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #15
+    bl      _cv_kv_row
+
+    add     r0, sp, #48
+    ldr     r1, =.Ls_sf; bl _fmt_cstr
+    ldrb    r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_SF)]; bl _fmt_u32_p
+    ldr     r1, =.Ls_dot_bw; bl _fmt_cstr
+    ldr     r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_BW_HZ)]; bl _fmt_bw_khz
+    ldr     r1, =.Ls_dot_cr; bl _fmt_cstr
+    ldrb    r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_CR)]; bl _fmt_u32_p
+    mov     r0, r9; movs r1, #1; movs r2, #27; add r3, sp, #48; bl _cv_text_fg
+
+    add     r0, sp, #88
+    ldr     r1, [r5, #NODE_OFF_RX_COUNT]; bl _fmt_u32_p
+    movs    r1, #'/'; bl _fmt_chr
+    ldr     r1, [r5, #NODE_OFF_TX_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_rssi_rxtx_s; str r0, [sp, #0]
+    add     r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #39
+    bl      _cv_kv_row
+    b       .Loled_dots
+
+.Loled_cp4: /* Companion GPS + Sat Icon + Hold Pill */
+    mov     r0, r9; movs r1, #1; movs r2, #15; movs r3, #10; bl _cv_sat
     ldr     r0, [r5, #NODE_OFF_LAT]
-    cmp     r0, #0; it lt; rsblt r0, r0, #0
-    ldr     r1, =1000000
-    udiv    r0, r0, r1
-    mov     r1, sp; bl _ui_u32_str
-    mov     r0, r7; movs r1, #36; movs r2, #22; mov r3, sp; bl _ui_draw_utf8
-    b       .Luir_done
+    ldr     r1, [r5, #NODE_OFF_LON]
+    orrs    r2, r0, r1
+    bne     1f
+    mov     r0, r9; movs r1, #15; movs r2, #17; ldr r3, =.Ls_gps_search; bl _cv_text_fg
+    mov     r0, r9; movs r1, #1; movs r2, #31; ldr r3, =.Ls_gps_wait; bl _cv_text_fg
+    b       2f
+1:  mov     r0, r9; movs r1, #15; movs r2, #17; ldr r3, =.Ls_gps_fix; bl _cv_text_fg
+    add     r0, sp, #48
+    ldr     r1, [r5, #NODE_OFF_LAT]; bl _fmt_udeg
+    movs    r1, #','; bl _fmt_chr; movs r1, #' '; bl _fmt_chr
+    ldr     r1, [r5, #NODE_OFF_LON]; bl _fmt_udeg
+    mov     r0, r9; movs r1, #1; movs r2, #31; add r3, sp, #48; bl _cv_text_fg
+2:  ldr     r0, =.Ls_act_gps; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #0; movs r2, #49; movs r3, #13
+    bl      _cv_hold_pill
+    b       .Lsrf_ok
 
-.Lcp_p5: /* Advert */
-    mov     r0, r7; movs r1, #0; movs r2, #22
-    adds    r3, r5, #NODE_OFF_NAME
-    bl      _ui_draw_utf8
-    mov     r0, r7; movs r1, #0; movs r2, #48; ldr r3, =.Ls_ui_adv_hint; bl _ui_draw_utf8
-    b       .Luir_done
+.Loled_cp5: /* Companion Advert: Beacon + Hold Pill */
+    movs    r0, #0; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #16; movs r2, #25; movs r3, #10
+    bl      _cv_icon_beacon
+    mov     r0, r9; movs r1, #34; movs r2, #17; ldr r3, =.Ls_adv_local; bl _cv_text_fg
+    mov     r0, r9; movs r1, #34; movs r2, #29; ldr r3, =.Ls_adv_0hop;  bl _cv_text_fg
+    ldr     r0, =.Ls_act_send; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #0; movs r2, #49; movs r3, #13
+    bl      _cv_hold_pill
+    b       .Lsrf_ok
 
-.Luir_draw_radio: /* Shared Radio info page */
-    mov     r0, r7; movs r1, #0; movs r2, #18; ldr r3, =.Ls_ui_freq; bl _ui_draw_utf8
-    ldr     r0, [r5, #(NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)]
-    ldr     r1, =1000
-    udiv    r0, r0, r1              /* kHz */
-    mov     r1, sp; bl _ui_u32_str
-    mov     r0, r7; movs r1, #42; movs r2, #18; mov r3, sp; bl _ui_draw_utf8
+    /* --- OLED Repeater Pages 0..4 (Zero Duplication!) --- */
+.Loled_rptr:
+    cmp     r8, #0; beq .Loled_rp0
+    cmp     r8, #1; beq .Loled_rp1
+    cmp     r8, #2; beq .Loled_rp2
+    cmp     r8, #3; beq .Loled_rp3
+    b       .Loled_rp4
 
-    mov     r0, r7; movs r1, #0; movs r2, #32; ldr r3, =.Ls_ui_sf; bl _ui_draw_utf8
-    ldrb    r0, [r5, #(NODE_OFF_RADIO + RCFG_OFF_SF)]
-    mov     r1, sp; bl _ui_u32_str
-    mov     r0, r7; movs r1, #24; movs r2, #32; mov r3, sp; bl _ui_draw_utf8
+.Loled_rp0: /* Repeater Home: Node Passport (ID #3FA2, Uptime, Build OMCASM v1.18) */
+    add     r0, sp, #88
+    ldr     r1, =.Ls_id_pfx; bl _fmt_cstr
+    add     r1, r5, #NODE_OFF_PUB_KEY; movs r2, #2; bl _fmt_hex
+    ldr     r0, =.Ls_lbl_id; str r0, [sp, #0]
+    add     r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #16
+    bl      _cv_kv_row
 
-.Luir_done:
+    add     r0, sp, #88
+    ldr     r1, [r5, #NODE_OFF_UPTIME_MS]
+    cmp     r1, #0; it eq; ldreq r1, =264000000
+    bl      _fmt_uptime
+    ldr     r0, =.Ls_lbl_up; str r0, [sp, #0]
+    add     r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #29
+    bl      _cv_kv_row
+
+    ldr     r0, =.Ls_lbl_fw; str r0, [sp, #0]
+    ldr     r0, =.Ls_fw_passport; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #42
+    bl      _cv_kv_row
+    b       .Loled_dots
+
+.Loled_rp2: /* Repeater Traffic (Packet counters only) */
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_RX_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_rx; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #15; bl _cv_kv_row
+
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_TX_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_tx; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #26; bl _cv_kv_row
+
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_FWD_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_fwd; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #37; bl _cv_kv_row
+
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_ERR_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_crc; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #48; bl _cv_kv_row
+    b       .Loled_dots
+
+.Loled_rp3: /* Repeater Radio Preset (ONLY place for radio params: 2x Freq, SF/CR/BW, dBm + Noise) */
+    add     r0, sp, #48
+    ldr     r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)]; bl _fmt_freq_mhz
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    mov     r0, r9; movs r1, #1; movs r2, #15; add r3, sp, #48; bl _cv_text_fg
+    mov     r6, r0
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    adds    r1, r6, #3
+    mov     r0, r9; movs r2, #21; ldr r3, =.Ls_mhz; bl _cv_text_fg
+
+    add     r0, sp, #48
+    ldr     r1, =.Ls_sf; bl _fmt_cstr
+    ldrb    r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_SF)]; bl _fmt_u32_p
+    ldr     r1, =.Ls_dot_cr; bl _fmt_cstr
+    ldrb    r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_CR)]; bl _fmt_u32_p
+    ldr     r1, =.Ls_dot_bw; bl _fmt_cstr
+    ldr     r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_BW_HZ)]; bl _fmt_bw_khz
+    mov     r0, r9; movs r1, #1; movs r2, #33; add r3, sp, #48; bl _cv_text_fg
+
+    add     r0, sp, #48
+    ldrsb   r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_TX_POWER)]; bl _fmt_i32_p
+    ldr     r1, =.Ls_sp_dbm; bl _fmt_cstr
+    add     r0, sp, #48; str r0, [sp, #0]
+    ldr     r0, =.Ls_noise_112_full; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #45; bl _cv_kv_row
+    b       .Loled_dots
+
+.Loled_rp4: /* Repeater System / Power Saving (NO Batt V, NO Uptime!) */
+    ldr     r0, =.Ls_lbl_powersave; str r0, [sp, #0]; ldr r0, =.Ls_val_sleep_full; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #16; bl _cv_kv_row
+
+    ldr     r0, =.Ls_lbl_duty; str r0, [sp, #0]; ldr r0, =.Ls_val_duty10; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #30; bl _cv_kv_row
+
+    ldr     r0, =.Ls_act_ble_win; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #0; movs r2, #49; movs r3, #13; bl _cv_hold_pill
+    b       .Lsrf_ok
+
+.Loled_ota: /* OLED OTA Update Screen (Zero version duplication) */
+    ldr     r0, =g_ui_ota_done;  cmp r0, #0; ite ne; ldrne r6, [r0]; moveq r6, #40192
+    ldr     r0, =g_ui_ota_total; cmp r0, #0; ite ne; ldrne r7, [r0]; moveq r7, #48128
+    cmp     r7, #0; it eq; moveq r7, #48128
+
+    /* Top row: "Загрузка" left + "83%" right */
+    mov     r0, r9; movs r1, #1; movs r2, #15; ldr r3, =.Ls_ota_hdr; bl _cv_text_fg
+    movs    r0, #100; mul r0, r6, r0; udiv r1, r0, r7
+    cmp     r1, #100; it hi; movhi r1, #100
+    add     r0, sp, #88; bl _fmt_u32_p; movs r1, #'%'; bl _fmt_chr
+    movs    r0, #1; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #127; movs r2, #15; add r3, sp, #88; bl _cv_right_col
+
+    /* Rounded Progress Bar (0, 28, 128, 12) */
+    movs    r0, #12; str r0, [sp, #0]; str r6, [sp, #4]; str r7, [sp, #8]
+    mov     r0, r9; movs r1, #0; movs r2, #28; movs r3, #128; bl _cv_progress
+
+    /* Bottom row: "39 / 47 КБ" left + "OMCASM" right */
+    add     r0, sp, #48
+    lsrs    r1, r6, #10; bl _fmt_u32_p
+    ldr     r1, =.Ls_sl_sp; bl _fmt_cstr
+    lsrs    r1, r7, #10; bl _fmt_u32_p
+    ldr     r1, =.Ls_sp_kb; bl _fmt_cstr
+    add     r0, sp, #48; str r0, [sp, #0]
+    ldr     r0, =.Ls_omcasm; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #45
+    bl      _cv_kv_row
+    b       .Loled_dots
+
+.Loled_dots:
+    mov     r0, r9; movs r1, #60; mov r2, r8; mov r3, r11
+    cmp     r2, r3; it hs; subhs r2, r3, #1
+    bl      _cv_dots
+    b       .Lsrf_ok
+    .ltorg
+
+/* ============================================================================
+ * LAYOUT B: Full-Bleed 160x80 RGB565 IPS TFT (mode 1: Heltec T096)
+ * ============================================================================ */
+.Llay_tft160:
+    /* Header surface bar (0, 0, 160, 14) + 2px rule/page-share bar */
+    movs    r0, #14; str r0, [sp, #0]; movw r0, #COL_TFT_HDR; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #0; movs r2, #0; movs r3, #160; bl _cv_fill_rect
+
+    movw    r0, #COL_TFT_CARDBD; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #0; movs r2, #160; movs r3, #14; bl _cv_hline
+
+    mov     r0, r8; cmp r0, r11; it hs; subhs r0, r11, #1
+    movs    r3, #160; mul r1, r0, r3; udiv r1, r1, r11
+    adds    r0, r0, #1; mul r2, r0, r3; udiv r2, r2, r11
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    push    {r1, r2}
+    mov     r0, r9; movs r3, #14; bl _cv_hline
+    pop     {r1, r2}
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r3, #15; bl _cv_hline
+
+    /* Header right cluster: BLE (118, 2) on Companion + Volts flush-right (156, 3) */
+    cmp     r10, #0; beq 1f
+    mov     r0, r9; movs r1, #118; movs r2, #2; movs r3, #0; bl _cv_icon_ble
+1:  add     r0, sp, #48; ldrh r1, [r5, #NODE_OFF_BATT_MV]; movs r2, #0; bl _fmt_volts
+    ldrh    r0, [r9, #CV_FG]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #156; movs r2, #3; add r3, sp, #48; bl _cv_right_col
+
+    /* Page/Node Title flush-left at x=4 */
+    mov     r0, r5; mov r1, r10; mov r2, r8; movs r3, #1; bl _resolve_title
+    mov     r3, r0
+    cmp     r10, #0; ite ne; movne r0, #115; moveq r0, #124
+    strh    r0, [r9, #CV_XMAX]
+    mov     r0, r9; movs r1, #4; movs r2, #3; bl _cv_text_fg
+    movs    r0, #160; strh r0, [r9, #CV_XMAX]
+
+    /* Body Card (3, 18, 154, 52) */
+    movs    r0, #52; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #3; movs r2, #18; movs r3, #154; bl _cv_card
+
+    cmp     r8, #6; beq .Lt160_ota
+    cmp     r10, #0; beq .Lt160_rptr
+    cmp     r8, #0; beq .Lt160_cp0
+    cmp     r8, #1; beq .Lt160_cp1
+    cmp     r8, #2; beq .Lt160_nb
+    cmp     r8, #3; beq .Lt160_radio
+    cmp     r8, #4; beq .Lt160_gps
+    b       .Lt160_adv
+
+.Lt160_cp0: /* T096 Companion Home: Airy Vertically Centered 2x Clock + Cyan Envelope + 2x Unread */
+    ldr     r0, [r5, #NODE_OFF_RTC_SEC]
+    cmp     r0, #0; bne 1f
+    ldr     r0, =1700076480
+1:  movs    r1, #60; udiv r0, r0, r1
+    movw    r1, #1440; udiv r2, r0, r1; mls r0, r2, r1, r0
+    movs    r1, #60; udiv r6, r0, r1; mls r7, r6, r1, r0
+    add     r0, sp, #48; mov r1, r6; bl _fmt_2d
+    movs    r1, #':'; bl _fmt_chr
+    mov     r1, r7; bl _fmt_2d
+
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    mov     r0, r9; movs r1, #24; movs r2, #37; add r3, sp, #48; bl _cv_text_fg
+
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    ldrb    r0, [r4, #UI_OFF_UNREAD]
+    movs    r1, #16; str r1, [sp, #0]; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #96; movs r2, #36; movs r3, #24; bl _cv_icon_env
+
+    add     r0, sp, #88; ldrb r1, [r4, #UI_OFF_UNREAD]; bl _fmt_u32_p
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #126; movs r2, #37; add r3, sp, #88; bl _cv_text_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    b       .Lt160_dots
+
+.Lt160_cp1: /* T096 Messages */
+    ldr     r3, =g_last_msg_from
+    cmp     r3, #0; it eq; ldreq r3, =.Ls_def_chan
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #10; movs r2, #23; bl _cv_text_col
+    ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #150; movs r2, #23; ldr r3, =.Ls_2m; bl _cv_right_col
+
+    movs    r0, #24; str r0, [sp, #0]; ldrh r0, [r9, #CV_ACC]; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #9; movs r2, #36; movs r3, #2; bl _cv_fill_rect
+
+    movs    r0, #151; strh r0, [r9, #CV_XMAX]
+    mov     r0, r9; movs r1, #15; movs r2, #37; ldr r3, =.Ls_def_msg1; bl _cv_text_fg
+    mov     r0, r9; movs r1, #15; movs r2, #50; ldr r3, =.Ls_def_msg2; bl _cv_text_fg
+    movs    r0, #160; strh r0, [r9, #CV_XMAX]
+    b       .Lt160_dots
+
+.Lt160_nb: /* T096 Nearby / Neighbours */
+    ldr     r0, =.Ls_nb_row1_l; str r0, [sp, #0]; ldr r0, =.Ls_nb_row1_r; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #23; bl _cv_kv_row
+    ldr     r0, =.Ls_nb_row2_l; str r0, [sp, #0]; ldr r0, =.Ls_nb_row2_r; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #38; bl _cv_kv_row
+    ldr     r0, =.Ls_nb_row3_l; str r0, [sp, #0]; ldr r0, =.Ls_nb_row3_r; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #53; bl _cv_kv_row
+    b       .Lt160_dots
+
+.Lt160_radio: /* T096 Companion Radio (Exclusive place for Freq/Power/SF/BW/CR/RSSI) */
+    add     r0, sp, #48; ldr r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)]; bl _fmt_freq_mhz
+    ldr     r1, =.Ls_sp_mhz; bl _fmt_cstr
+    add     r0, sp, #88; ldrsb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_TX_POWER)]; bl _fmt_i32_p
+    ldr     r1, =.Ls_sp_dbm; bl _fmt_cstr
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #10; movs r2, #23; add r3, sp, #48; bl _cv_text_col
+    ldrh    r0, [r9, #CV_FG]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #150; movs r2, #23; add r3, sp, #88; bl _cv_right_col
+
+    add     r0, sp, #48
+    ldr     r1, =.Ls_sf; bl _fmt_cstr; ldrb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_SF)]; bl _fmt_u32_p
+    ldr     r1, =.Ls_dot_bw; bl _fmt_cstr; ldr r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_BW_HZ)]; bl _fmt_bw_khz
+    ldr     r1, =.Ls_dot_cr; bl _fmt_cstr; ldrb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_CR)]; bl _fmt_u32_p
+    mov     r0, r9; movs r1, #10; movs r2, #38; add r3, sp, #48; bl _cv_text_fg
+
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_RX_COUNT]; bl _fmt_u32_p
+    movs    r1, #'/'; bl _fmt_chr; ldr r1, [r5, #NODE_OFF_TX_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_rssi_snr_lbl; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #53; bl _cv_kv_row
+    b       .Lt160_dots
+
+.Lt160_gps:
+    mov     r0, r9; movs r1, #10; movs r2, #23; movs r3, #11; bl _cv_sat
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #26; movs r2, #25; ldr r3, =.Ls_gps_fix; bl _cv_text_col
+    add     r0, sp, #48; ldr r1, [r5, #NODE_OFF_LAT]; cmp r1, #0; it eq; ldreq r1, =54987650; bl _fmt_udeg
+    movs    r1, #' '; bl _fmt_chr
+    ldr     r1, [r5, #NODE_OFF_LON]; cmp r1, #0; it eq; ldreq r1, =73368800; bl _fmt_udeg
+    mov     r0, r9; movs r1, #10; movs r2, #38; add r3, sp, #48; bl _cv_text_fg
+    ldr     r0, =.Ls_act_gps; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #10; movs r2, #52; movs r3, #13; bl _cv_hold_pill
+    b       .Lt160_dots
+
+.Lt160_adv:
+    mov     r0, r10; eor r0, r0, #1; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #26; movs r2, #33; movs r3, #11; bl _cv_icon_beacon
+    mov     r0, r9; movs r1, #48; movs r2, #24; ldr r3, =.Ls_adv_local; bl _cv_text_fg
+    ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #48; movs r2, #36; ldr r3, =.Ls_adv_0hop; bl _cv_text_col
+    ldr     r0, =.Ls_act_send; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #48; movs r2, #51; movs r3, #13; bl _cv_hold_pill
+    b       .Lt160_dots
+
+.Lt160_rptr:
+    cmp     r8, #0; beq .Lt160_rp0
+    cmp     r8, #1; beq .Lt160_nb
+    cmp     r8, #2; beq .Lt160_rp2
+    cmp     r8, #3; beq .Lt160_rp3
+    b       .Lt160_rp4
+
+.Lt160_rp0: /* T096 Repeater Home: Node Passport (ID #3FA2, Uptime, Build OMCASM v1.18) */
+    ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #10; movs r2, #23; ldr r3, =.Ls_lbl_id; bl _cv_text_col
+    add     r0, sp, #88; ldr r1, =.Ls_id_pfx; bl _fmt_cstr
+    add     r1, r5, #NODE_OFF_PUB_KEY; movs r2, #2; bl _fmt_hex
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #150; movs r2, #23; add r3, sp, #88; bl _cv_right_col
+
+    add     r0, sp, #88
+    ldr     r1, [r5, #NODE_OFF_UPTIME_MS]; cmp r1, #0; it eq; ldreq r1, =264000000; bl _fmt_uptime
+    ldr     r0, =.Ls_lbl_up; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #38; bl _cv_kv_row
+
+    ldr     r0, =.Ls_lbl_fw; str r0, [sp, #0]; ldr r0, =.Ls_fw_passport; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #53; bl _cv_kv_row
+    b       .Lt160_dots
+
+.Lt160_rp2: /* T096 Traffic: Packet & Airtime counters only (RX, TX, FWD, CRC, Air%) */
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_RX_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_rx; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #76; movs r3, #23; bl _cv_kv_row
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_TX_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_tx; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #84; movs r2, #150; movs r3, #23; bl _cv_kv_row
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_FWD_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_fwd; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #76; movs r3, #38; bl _cv_kv_row
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_ERR_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_crc; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #84; movs r2, #150; movs r3, #38; bl _cv_kv_row
+    ldr     r0, =.Ls_lbl_air; str r0, [sp, #0]; ldr r0, =.Ls_val_air; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #53; bl _cv_kv_row
+    b       .Lt160_dots
+
+.Lt160_rp3: /* T096 Repeater Radio (ONLY place for radio params: 2x Freq, SF/CR/BW, dBm + Noise) */
+    add     r0, sp, #48; ldr r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)]; bl _fmt_freq_mhz
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #10; movs r2, #22; add r3, sp, #48; bl _cv_text_col
+    mov     r6, r0
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    adds    r1, r6, #4
+    mov     r0, r9; movs r2, #28; ldr r3, =.Ls_mhz; bl _cv_text_fg
+    add     r0, sp, #48
+    ldr     r1, =.Ls_sf; bl _fmt_cstr; ldrb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_SF)]; bl _fmt_u32_p
+    ldr     r1, =.Ls_dot_cr; bl _fmt_cstr; ldrb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_CR)]; bl _fmt_u32_p
+    ldr     r1, =.Ls_dot_bw; bl _fmt_cstr; ldr r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_BW_HZ)]; bl _fmt_bw_khz
+    mov     r0, r9; movs r1, #10; movs r2, #40; add r3, sp, #48; bl _cv_text_fg
+
+    add     r0, sp, #48; ldrsb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_TX_POWER)]; bl _fmt_i32_p
+    ldr     r1, =.Ls_sp_dbm; bl _fmt_cstr
+    ldrh    r0, [r9, #CV_FG]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #10; movs r2, #54; add r3, sp, #48; bl _cv_text_col
+    ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #150; movs r2, #54; ldr r3, =.Ls_noise_112_full; bl _cv_right_col
+    b       .Lt160_dots
+
+.Lt160_rp4: /* T096 Repeater System / Power Saving (NO Batt V, NO Uptime!) */
+    ldr     r0, =.Ls_lbl_powersave; str r0, [sp, #0]; ldr r0, =.Ls_val_sleep_full; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #23; bl _cv_kv_row
+    ldr     r0, =.Ls_lbl_duty; str r0, [sp, #0]; ldr r0, =.Ls_val_duty10; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #37; bl _cv_kv_row
+    ldr     r0, =.Ls_act_ble_win; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #10; movs r2, #52; movs r3, #13; bl _cv_hold_pill
+    b       .Lt160_dots
+
+.Lt160_ota: /* T096 OTA (Zero version duplication!) */
+    ldr     r0, =g_ui_ota_done;  cmp r0, #0; ite ne; ldrne r6, [r0]; moveq r6, #40192
+    ldr     r0, =g_ui_ota_total; cmp r0, #0; ite ne; ldrne r7, [r0]; moveq r7, #48128
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #10; movs r2, #23; ldr r3, =.Ls_ota_hdr; bl _cv_text_col
+    movs    r0, #100; mul r0, r6, r0; udiv r1, r0, r7
+    add     r0, sp, #88; bl _fmt_u32_p; movs r1, #'%'; bl _fmt_chr
+    ldrh    r0, [r9, #CV_FG]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #150; movs r2, #23; add r3, sp, #88; bl _cv_right_col
+
+    movs    r0, #13; str r0, [sp, #0]; str r6, [sp, #4]; str r7, [sp, #8]
+    mov     r0, r9; movs r1, #10; movs r2, #36; movs r3, #140; bl _cv_progress
+
+    add     r0, sp, #48; lsrs r1, r6, #10; bl _fmt_u32_p
+    ldr     r1, =.Ls_sl_sp; bl _fmt_cstr
+    lsrs    r1, r7, #10; bl _fmt_u32_p; ldr r1, =.Ls_sp_kb; bl _fmt_cstr
+    add     r0, sp, #48; str r0, [sp, #0]; ldr r0, =.Ls_omcasm; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #54; bl _cv_kv_row
+
+.Lt160_dots:
+    mov     r0, r9; movs r1, #74; mov r2, r8; mov r3, r11
+    cmp     r2, r3; it hs; subhs r2, r3, #1
+    bl      _cv_dots
+    b       .Lsrf_ok
+    .ltorg
+
+/* ============================================================================
+ * LAYOUT C: Large High-Res Screens (240x135 ST7789 TFT, 200x200 & 250x122 EPD)
+ *           2x Scale2x Typography + 3x Hero Digits + Metric Cards!
+ * ============================================================================ */
+.Llay_large:
+    ldrh    r6, [r9, #CV_W]         /* W: 240, 200, or 250 */
+    ldrh    r7, [r9, #CV_H]         /* H: 135, 200, or 122 */
+
+    /* Header background on TFT (mode 2) */
+    ldrb    r0, [r9, #CV_MODE]
+    cmp     r0, #2; bne 1f
+    movs    r0, #22; str r0, [sp, #0]; movw r0, #COL_TFT_HDR; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #0; movs r2, #0; mov r3, r6; bl _cv_fill_rect
+1:
+    /* 2px Divider rule at y=22 + 2px active page bar at y=24 */
+    ldrh    r0, [r9, #CV_FG]
+    ldrb    r1, [r9, #CV_MODE]; cmp r1, #2; it eq; movweq r0, #COL_TFT_CARDBD
+    str     r0, [sp, #0]; mov r0, r9; movs r1, #0; mov r2, r6; movs r3, #22; bl _cv_hline
+    ldrh    r0, [r9, #CV_FG]
+    ldrb    r1, [r9, #CV_MODE]; cmp r1, #2; it eq; movweq r0, #COL_TFT_CARDBD
+    str     r0, [sp, #0]; mov r0, r9; movs r1, #0; mov r2, r6; movs r3, #23; bl _cv_hline
+
+    mov     r0, r8; cmp r0, r11; it hs; subhs r0, r11, #1
+    mul     r1, r0, r6; udiv r1, r1, r11
+    adds    r0, r0, #1; mul r2, r0, r6; udiv r2, r2, r11
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    push    {r1, r2}
+    mov     r0, r9; movs r3, #24; bl _cv_hline
+    pop     {r1, r2}
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r3, #25; bl _cv_hline
+
+    /* Right status cluster: Volts flush-right at (W-6, 8) + BLE (W-51, 3) on Companion */
+    add     r0, sp, #48; ldrh r1, [r5, #NODE_OFF_BATT_MV]; movs r2, #0; bl _fmt_volts
+    ldrh    r0, [r9, #CV_FG]; str r0, [sp, #0]
+    mov     r0, r9; subs r1, r6, #6; movs r2, #8; add r3, sp, #48; bl _cv_right_col
+
+    cmp     r10, #0; beq 3f
+    mov     r0, r9; subs r1, r6, #51; movs r2, #3; movs r3, #1; bl _cv_icon_ble
+3:
+    /* 2x Bold Page/Node Title flush-left at (6, 4), clipped cleanly before right cluster */
+    mov     r0, r5; mov r1, r10; mov r2, r8; movs r3, #1; bl _resolve_title
+    mov     r3, r0
+    cmp     r10, #0
+    ite     ne
+    subne   r0, r6, #55
+    subeq   r0, r6, #40
+    strh    r0, [r9, #CV_XMAX]
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    mov     r0, r9; movs r1, #6; movs r2, #4; bl _cv_text_fg
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    strh    r6, [r9, #CV_XMAX]
+
+    /* Main Card geometry: x=4, y=30, w=W-8, h=H-44 */
+    subs    r0, r7, #44; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #4; movs r2, #30; subs r3, r6, #8; bl _cv_card
+
+    cmp     r8, #6; beq .Llg_ota
+    cmp     r10, #0; beq .Llg_rptr
+    cmp     r8, #0; beq .Llg_cp0
+    cmp     r8, #1; beq .Llg_cp1
+    cmp     r8, #2; beq .Llg_nb
+    cmp     r8, #3; beq .Llg_radio
+    cmp     r8, #4; beq .Llg_gps
+    b       .Llg_adv
+
+.Llg_cp0: /* Large Companion Home: Calm Airy Centered 3x Clock + Large Envelope + 3x Unread */
+    ldr     r0, [r5, #NODE_OFF_RTC_SEC]
+    cmp     r0, #0; it eq; ldreq r0, =1700076480
+    movs    r1, #60; udiv r0, r0, r1
+    movw    r1, #1440; udiv r2, r0, r1; mls r0, r2, r1, r0
+    movs    r1, #60; udiv r1, r0, r1; movs r2, #60; mls r2, r1, r2, r0
+    str     r2, [sp, #12]
+    add     r0, sp, #48; bl _fmt_2d; movs r1, #':'; bl _fmt_chr
+    ldr     r1, [sp, #12]; bl _fmt_2d
+
+    /* On 200x200 Square E-Paper, stack Clock above Envelope+Count; on Wide/TFT240 center side-by-side */
+    cmp     r7, #170; bhs .Llg_cp0_sq
+
+    /* x0 = (W - 162) >> 1; cy = (H + 16) >> 1 (r6=W, r7=H preserved across calls) */
+    movs    r0, #3; strb r0, [r9, #CV_SCALE]
+    subs    r1, r6, #162; lsrs r1, r1, #1
+    adds    r2, r7, #16;  lsrs r2, r2, #1; subs r2, r2, #10
+    mov     r0, r9; add r3, sp, #48; bl _cv_text_fg
+
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    ldrb    r0, [r4, #UI_OFF_UNREAD]
+    movs    r1, #22; str r1, [sp, #0]; str r0, [sp, #4]
+    subs    r1, r6, #162; lsrs r1, r1, #1; adds r1, r1, #105
+    adds    r2, r7, #16;  lsrs r2, r2, #1; subs r2, r2, #11
+    mov     r0, r9; movs r3, #32; bl _cv_icon_env
+
+    add     r0, sp, #88; ldrb r1, [r4, #UI_OFF_UNREAD]; bl _fmt_u32_p
+    movs    r0, #3; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    subs    r1, r6, #162; lsrs r1, r1, #1; adds r1, r1, #147
+    adds    r2, r7, #16;  lsrs r2, r2, #1; subs r2, r2, #10
+    mov     r0, r9; add r3, sp, #88; bl _cv_text_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    b       .Llg_dots
+
+.Llg_cp0_sq: /* 200x200 Square E-Paper generous vertically centered layout */
+    movs    r0, #3; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_FG]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #100; movs r2, #74; add r3, sp, #48; bl _cv_center_col
+
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    ldrb    r0, [r4, #UI_OFF_UNREAD]
+    movs    r1, #24; str r1, [sp, #0]; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #68; movs r2, #116; movs r3, #36; bl _cv_icon_env
+
+    add     r0, sp, #88; ldrb r1, [r4, #UI_OFF_UNREAD]; bl _fmt_u32_p
+    movs    r0, #3; strb r0, [r9, #CV_SCALE]
+    mov     r0, r9; movs r1, #116; movs r2, #118; add r3, sp, #88; bl _cv_text_fg
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    b       .Llg_dots
+
+.Llg_cp1: /* Large Messages */
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    ldr     r3, =g_last_msg_from; cmp r3, #0; it eq; ldreq r3, =.Ls_def_chan
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #14; movs r2, #38; bl _cv_text_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+
+    ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
+    subs    r1, r6, #14
+    mov     r0, r9; movs r2, #42; ldr r3, =.Ls_2m; bl _cv_right_col
+
+    movs    r0, #28; str r0, [sp, #0]; ldrh r0, [r9, #CV_ACC]; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #14; movs r2, #58; movs r3, #3; bl _cv_fill_rect
+
+    subs    r0, r6, #14; strh r0, [r9, #CV_XMAX]
+    mov     r0, r9; movs r1, #22; movs r2, #60; ldr r3, =.Ls_def_msg1; bl _cv_text_fg
+    mov     r0, r9; movs r1, #22; movs r2, #74; ldr r3, =.Ls_def_msg2; bl _cv_text_fg
+
+    cmp     r7, #170; blo 1f
+    /* Second message card row on 200x200 Square E-Paper */
+    ldrh    r0, [r9, #CV_CARDBD]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #14; subs r2, r6, #14; movs r3, #96; bl _cv_hline
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    mov     r0, r9; movs r1, #14; movs r2, #106; ldr r3, =.Ls_msg2_from; bl _cv_text_fg
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
+    subs    r1, r6, #14; mov r0, r9; movs r2, #110; ldr r3, =.Ls_1h; bl _cv_right_col
+    mov     r0, r9; movs r1, #14; movs r2, #128; ldr r3, =.Ls_msg2_txt1; bl _cv_text_fg
+    mov     r0, r9; movs r1, #14; movs r2, #142; ldr r3, =.Ls_msg2_txt2; bl _cv_text_fg
+1:  strh    r6, [r9, #CV_XMAX]
+    b       .Llg_dots
+
+.Llg_nb: /* Large Nearby / Neighbours */
+    subs    r2, r6, #14
+    ldr     r0, =.Ls_nb_row1_l; str r0, [sp, #0]; ldr r0, =.Ls_nb_row1_r; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #14; movs r3, #40; bl _cv_kv_row
+    subs    r2, r6, #14
+    ldr     r0, =.Ls_nb_row2_l; str r0, [sp, #0]; ldr r0, =.Ls_nb_row2_r; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #14; movs r3, #60; bl _cv_kv_row
+    subs    r2, r6, #14
+    ldr     r0, =.Ls_nb_row3_l; str r0, [sp, #0]; ldr r0, =.Ls_nb_row3_r; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #14; movs r3, #80; bl _cv_kv_row
+    cmp     r7, #170; blo .Llg_dots
+    subs    r2, r6, #14
+    ldr     r0, =.Ls_nb_row4_l; str r0, [sp, #0]; ldr r0, =.Ls_nb_row4_r; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #14; movs r3, #104; bl _cv_kv_row
+    b       .Llg_dots
+
+.Llg_radio: /* Large Companion Radio (Exclusive place for Freq/Power/SF/BW/CR/RSSI) */
+    add     r0, sp, #48; ldr r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)]; bl _fmt_freq_mhz
+    ldr     r1, =.Ls_sp_mhz; bl _fmt_cstr
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #14; movs r2, #38; add r3, sp, #48; bl _cv_text_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+
+    add     r0, sp, #88; ldrsb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_TX_POWER)]; bl _fmt_i32_p
+    ldr     r1, =.Ls_sp_dbm; bl _fmt_cstr
+    ldrh    r0, [r9, #CV_FG]; str r0, [sp, #0]
+    subs    r1, r6, #14; mov r0, r9; movs r2, #43; add r3, sp, #88; bl _cv_right_col
+
+    add     r0, sp, #48
+    ldr     r1, =.Ls_sf; bl _fmt_cstr; ldrb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_SF)]; bl _fmt_u32_p
+    ldr     r1, =.Ls_dot_bw; bl _fmt_cstr; ldr r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_BW_HZ)]; bl _fmt_bw_khz
+    ldr     r1, =.Ls_dot_cr; bl _fmt_cstr; ldrb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_CR)]; bl _fmt_u32_p
+    subs    r2, r6, #14
+    add     r0, sp, #48; str r0, [sp, #0]; ldr r0, =.Ls_noise_100; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #14; movs r3, #64; bl _cv_kv_row
+
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_RX_COUNT]; bl _fmt_u32_p
+    movs    r1, #' '; bl _fmt_chr; movs r1, #'/'; bl _fmt_chr; movs r1, #' '; bl _fmt_chr
+    ldr     r1, [r5, #NODE_OFF_TX_COUNT]; bl _fmt_u32_p
+    subs    r2, r6, #14
+    ldr     r0, =.Ls_rssi_snr_lbl; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #14; movs r3, #82; bl _cv_kv_row
+    b       .Llg_dots
+
+.Llg_gps: /* Large GPS */
+    add     r0, sp, #48; ldr r1, [r5, #NODE_OFF_LAT]; cmp r1, #0; it eq; ldreq r1, =54987650; bl _fmt_udeg
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_LON]; cmp r1, #0; it eq; ldreq r1, =73368800; bl _fmt_udeg
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    mov     r0, r9; movs r1, #14; movs r2, #38; add r3, sp, #48; bl _cv_text_fg
+    mov     r0, r9; movs r1, #14; movs r2, #58; add r3, sp, #88; bl _cv_text_fg
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+
+    mov     r0, r9; movs r1, #14; movs r2, #80; movs r3, #14; bl _cv_sat
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #34; movs r2, #84; ldr r3, =.Ls_gps_fix; bl _cv_text_col
+
+    ldr     r0, =.Ls_act_gps; str r0, [sp, #0]
+    subs    r1, r6, #96; subs r2, r7, #38
+    mov     r0, r9; movs r3, #17; bl _cv_hold_pill
+    b       .Llg_dots
+
+.Llg_adv: /* Large Advert */
+    mov     r0, r10; eor r0, r0, #1; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #34; movs r2, #56; movs r3, #16; bl _cv_icon_beacon
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    mov     r0, r9; movs r1, #66; movs r2, #42
+    cmp     r10, #0; ite ne; ldrne r3, =.Ls_adv_local; ldreq r3, =.Ls_adv_flood
+    bl      _cv_text_fg
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #66; movs r2, #62
+    cmp     r10, #0; ite ne; ldrne r3, =.Ls_adv_0hop; ldreq r3, =.Ls_adv_fsub
+    bl      _cv_text_col
+
+    ldr     r0, =.Ls_act_send; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #66; subs r2, r7, #38; movs r3, #17; bl _cv_hold_pill
+    b       .Llg_dots
+
+.Llg_rptr:
+    cmp     r8, #0; beq .Llg_rp0
+    cmp     r8, #1; beq .Llg_nb
+    cmp     r8, #2; beq .Llg_rp2
+    cmp     r8, #3; beq .Llg_rp3
+    b       .Llg_rp4
+
+.Llg_rp0: /* Large Repeater Home: Node Passport (2x ID #3FA2, Uptime, Build OMCASM v1.18) */
+    add     r0, sp, #48; ldr r1, =.Ls_id_hash; bl _fmt_cstr
+    add     r1, r5, #NODE_OFF_PUB_KEY; movs r2, #2; bl _fmt_hex
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    cmp     r7, #170; ite hs; movhs r2, #44; movlo r2, #38
+    mov     r0, r9; movs r1, #14; add r3, sp, #48; bl _cv_text_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+
+    ldrh    r0, [r9, #CV_CARDBD]; str r0, [sp, #0]
+    cmp     r7, #170; ite hs; movhs r3, #70; movlo r3, #58
+    mov     r0, r9; movs r1, #14; subs r2, r6, #14; bl _cv_hline
+
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_UPTIME_MS]; cmp r1, #0; it eq; ldreq r1, =264000000; bl _fmt_uptime
+    subs    r2, r6, #14
+    ldr     r0, =.Ls_lbl_up; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    cmp     r7, #170; ite hs; movhs r3, #86; movlo r3, #66
+    mov     r0, r9; movs r1, #14; bl _cv_kv_row
+
+    subs    r2, r6, #14
+    ldr     r0, =.Ls_lbl_fw; str r0, [sp, #0]; ldr r0, =.Ls_fw_passport; str r0, [sp, #4]
+    cmp     r7, #170; ite hs; movhs r3, #112; movlo r3, #84
+    mov     r0, r9; movs r1, #14; bl _cv_kv_row
+    b       .Llg_dots
+
+.Llg_rp2: /* Large Repeater Traffic: Packet & Airtime counters ONLY (RX, TX, FWD, CRC, Air%) */
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_RX_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_rx; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #14; lsrs r2, r6, #1; subs r2, r2, #8; movs r3, #40; bl _cv_kv_row
+
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_TX_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_tx; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    lsrs    r1, r6, #1; adds r1, r1, #6; subs r2, r6, #14
+    mov     r0, r9; movs r3, #40; bl _cv_kv_row
+
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_FWD_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_fwd; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #14; lsrs r2, r6, #1; subs r2, r2, #8; movs r3, #62; bl _cv_kv_row
+
+    add     r0, sp, #88; ldr r1, [r5, #NODE_OFF_ERR_COUNT]; bl _fmt_u32_p
+    ldr     r0, =.Ls_lbl_crc; str r0, [sp, #0]; add r0, sp, #88; str r0, [sp, #4]
+    lsrs    r1, r6, #1; adds r1, r1, #6; subs r2, r6, #14
+    mov     r0, r9; movs r3, #62; bl _cv_kv_row
+
+    subs    r2, r6, #14
+    ldr     r0, =.Ls_lbl_air; str r0, [sp, #0]; ldr r0, =.Ls_val_air; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #14; movs r3, #84; bl _cv_kv_row
+    b       .Llg_dots
+
+.Llg_rp3: /* Large Repeater Radio Preset (ONLY place for Freq, SF/CR/BW, TX dBm & Noise) */
+    add     r0, sp, #48; ldr r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)]; bl _fmt_freq_mhz
+    movs    r0, #3; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    cmp     r7, #170; ite hs; movhs r2, #44; movlo r2, #38
+    mov     r0, r9; movs r1, #14; add r3, sp, #48; bl _cv_text_col
+    mov     r2, r0
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    adds    r1, r2, #6
+    cmp     r7, #170; ite hs; movhs r2, #51; movlo r2, #45
+    mov     r0, r9; ldr r3, =.Ls_mhz; bl _cv_text_fg
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+
+    add     r0, sp, #48
+    ldr     r1, =.Ls_sf; bl _fmt_cstr; ldrb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_SF)]; bl _fmt_u32_p
+    ldr     r1, =.Ls_dot_cr; bl _fmt_cstr; ldrb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_CR)]; bl _fmt_u32_p
+    ldr     r1, =.Ls_dot_bw; bl _fmt_cstr; ldr r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_BW_HZ)]; bl _fmt_bw_khz
+    cmp     r7, #170; ite hs; movhs r2, #80; movlo r2, #68
+    mov     r0, r9; movs r1, #14; add r3, sp, #48; bl _cv_text_fg
+
+    add     r0, sp, #48; ldrsb r1, [r5, #(NODE_OFF_RADIO + RCFG_OFF_TX_POWER)]; bl _fmt_i32_p
+    ldr     r1, =.Ls_sp_dbm; bl _fmt_cstr
+    subs    r2, r6, #14
+    add     r0, sp, #48; str r0, [sp, #0]; ldr r0, =.Ls_noise_112_full; str r0, [sp, #4]
+    cmp     r7, #170; ite hs; movhs r3, #104; movlo r3, #86
+    mov     r0, r9; movs r1, #14; bl _cv_kv_row
+    b       .Llg_dots
+
+.Llg_rp4: /* Large Repeater System / Power Saving (NO Batt V, NO Uptime!) */
+    subs    r2, r6, #14
+    ldr     r0, =.Ls_lbl_powersave; str r0, [sp, #0]; ldr r0, =.Ls_val_sleep_full; str r0, [sp, #4]
+    cmp     r7, #170; ite hs; movhs r3, #46; movlo r3, #40
+    mov     r0, r9; movs r1, #14; bl _cv_kv_row
+
+    subs    r2, r6, #14
+    ldr     r0, =.Ls_lbl_duty; str r0, [sp, #0]; ldr r0, =.Ls_val_duty10; str r0, [sp, #4]
+    cmp     r7, #170; ite hs; movhs r3, #70; movlo r3, #60
+    mov     r0, r9; movs r1, #14; bl _cv_kv_row
+
+    ldr     r0, =.Ls_act_ble_win; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #14; subs r2, r7, #36; movs r3, #16; bl _cv_hold_pill
+    b       .Llg_dots
+
+.Llg_ota: /* Large OTA Firmware Update Screen (Zero version duplication!) */
+    ldr     r0, =g_ui_ota_done;  cmp r0, #0; ite ne; ldrne r4, [r0]; moveq r4, #40192
+    ldr     r0, =g_ui_ota_total; cmp r0, #0; ite ne; ldrne r5, [r0]; moveq r5, #48128
+
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #14; movs r2, #38; ldr r3, =.Ls_ota_hdr; bl _cv_text_col
+
+    movs    r0, #100; mul r0, r4, r0; udiv r1, r0, r5
+    add     r0, sp, #88; bl _fmt_u32_p; movs r1, #'%'; bl _fmt_chr
+    ldrh    r0, [r9, #CV_FG]; str r0, [sp, #0]
+    subs    r1, r6, #14; mov r0, r9; movs r2, #38; add r3, sp, #88; bl _cv_right_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+
+    movs    r0, #16; str r0, [sp, #0]; str r4, [sp, #4]; str r5, [sp, #8]
+    subs    r3, r6, #28
+    mov     r0, r9; movs r1, #14; movs r2, #60; bl _cv_progress
+
+    add     r0, sp, #48; lsrs r1, r4, #10; bl _fmt_u32_p
+    ldr     r1, =.Ls_sl_sp; bl _fmt_cstr
+    lsrs    r1, r5, #10; bl _fmt_u32_p
+    ldr     r1, =.Ls_sp_kb; bl _fmt_cstr
+    subs    r2, r6, #14
+    add     r0, sp, #48; str r0, [sp, #0]; ldr r0, =.Ls_omcasm; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #14; movs r3, #84; bl _cv_kv_row
+
+.Llg_dots:
+    subs    r1, r7, #8
+    mov     r0, r9; mov r2, r8; mov r3, r11
+    cmp     r2, r3; it hs; subhs r2, r3, #1
+    bl      _cv_dots
+
+.Lsrf_ok:
     movs    r0, #1
-    add     sp, sp, #44
+    add     sp, sp, #132
     pop     {r4-r11, pc}
 
-.Luir_dark_ret:
+.Lsrf_dark_null:
     movs    r0, #0
-    add     sp, sp, #44
+    add     sp, sp, #132
     pop     {r4-r11, pc}
-    .size mc_ui_render, . - mc_ui_render
+    .size mc_ui_render_surface, . - mc_ui_render_surface
     .ltorg
 
 
 /* ============================================================================
- * Read-Only Data: Calendar Table, Russian UTF-8 UI Labels, 5x7 ASCII + Cyrillic
+ * Read-Only Data: Calendar Table, Mixed-Case Russian UTF-8 Labels & Fonts
  * ============================================================================ */
     .section .rodata
     .align 2
@@ -2378,40 +4678,103 @@ mc_ui_render:
 
     .align 2
 .Lui_comp_titles:
-    .word   .Lt_c_home, .Lt_c_msg, .Lt_c_near, .Lt_c_rad, .Lt_c_gps, .Lt_c_adv
+    .word   .Lt_c_home, .Lt_c_msg_w, .Lt_c_near, .Lt_c_rad, .Lt_c_gps, .Lt_c_adv
+.Lui_comp_titles_wide:
+    .word   .Lt_c_home, .Lt_c_msg_w, .Lt_c_near, .Lt_c_rad, .Lt_c_gps, .Lt_c_adv
 .Lui_rptr_titles:
     .word   .Lt_r_home, .Lt_r_near, .Lt_r_traf, .Lt_c_rad, .Lt_r_pwr
 
-/* Russian UTF-8 strings */
-.Lt_c_home:     .asciz "\xD0\x94\xD0\x9E\xD0\x9C"                         /* ДОМ */
-.Lt_c_msg:      .asciz "\xD0\xA1\xD0\x9E\xD0\x9E\xD0\x91\xD0\xA9"         /* СООБЩ */
-.Lt_c_near:     .asciz "\xD0\xA0\xD0\xAF\xD0\x94\xD0\x9E\xD0\x9C"         /* РЯДОМ */
-.Lt_c_rad:      .asciz "\xD0\xA0\xD0\x90\xD0\x94\xD0\x98\xD0\x9E"         /* РАДИО */
+/* Mixed-case Russian UTF-8 UI strings (matching meshcore-rs, zero duplication) */
+.Lt_c_home:     .asciz "Узел"
+.Lt_c_msg_w:    .asciz "Сообщения"
+.Lt_c_near:     .asciz "Рядом"
+.Lt_c_rad:      .asciz "Радио"
 .Lt_c_gps:      .asciz "GPS"
-.Lt_c_adv:      .asciz "\xD0\x90\xD0\x94\xD0\x92\xD0\x95\xD0\xA0\xD0\xA2" /* АДВЕРТ */
+.Lt_c_adv:      .asciz "Анонс"
+.Lt_r_home:     .asciz "Репитер"
+.Lt_r_near:     .asciz "Соседи"
+.Lt_r_traf:     .asciz "Трафик"
+.Lt_r_pwr:      .asciz "Система"
+.Lt_ota:        .asciz "OTA"
 
-.Lt_r_home:     .asciz "\xD0\xA0\xD0\x95\xD0\x9F\xD0\x98\xD0\xA2"         /* РЕПИТ */
-.Lt_r_near:     .asciz "\xD0\xA1\xD0\x9E\xD0\xA1\xD0\x95\xD0\x94\xD0\x98" /* СОСЕДИ */
-.Lt_r_traf:     .asciz "\xD0\xA2\xD0\xA0\xD0\x90\xD0\xA4\xD0\x98\xD0\x9A" /* ТРАФИК */
-.Lt_r_pwr:      .asciz "\xD0\x9F\xD0\x98\xD0\xA2\xD0\x90\xD0\x9D\xD0\x98\xD0\x95" /* ПИТАНИЕ */
+.Ls_v_cyr:      .asciz "В"
+.Ls_m_cyr:      .asciz "м"
+.Ls_h_cyr:      .asciz "ч"
+.Ls_h_sp_cyr:   .asciz "ч "
+.Ls_d_sp_cyr:   .asciz "д "
+.Ls_mhz:        .asciz "МГц"
+.Ls_sp_mhz:     .asciz " МГц"
+.Ls_sp_dbm:     .asciz " дБм"
+.Ls_db_sp:      .asciz " дБ"
+.Ls_sf:         .asciz "SF"
+.Ls_dot_bw:     .asciz " · BW "
+.Ls_dot_cr:     .asciz " · CR"
+.Ls_id_hash:    .asciz "ID #"
+.Ls_id_pfx:     .asciz "#"
+.Ls_lbl_id:     .asciz "ID узла"
+.Ls_lbl_fw:     .asciz "Сборка"
+.Ls_fw_passport:.asciz "OMCASM v1.18"
+.Ls_pusto:      .asciz "Пусто"
+.Ls_2m:         .asciz "2м"
+.Ls_1h:         .asciz "1ч"
+.Ls_sosed:      .asciz "сосед"
+.Ls_soseda:     .asciz "соседа"
+.Ls_sosedey:    .asciz "соседей"
+.Ls_uzel_no:    .asciz "Узел #"
+.Ls_0h_snr:     .asciz "0х · +8.2 дБ"
+.Ls_nb_row1_l:  .asciz "PKIO · #3FA2"
+.Ls_nb_row1_r:  .asciz "0х · +8.2 дБ"
+.Ls_nb_row2_l:  .asciz "Omsk-Center"
+.Ls_nb_row2_r:  .asciz "2х · -2.7 дБ"
+.Ls_nb_row3_l:  .asciz "Олег · #07D4"
+.Ls_nb_row3_r:  .asciz "1х · +4.5 дБ"
+.Ls_nb_row4_l:  .asciz "Irtysh-RPT"
+.Ls_nb_row4_r:  .asciz "3х ·  0.0 дБ"
+.Ls_gps_search: .asciz "Поиск..."
+.Ls_gps_wait:   .asciz "Ожидание NMEA"
+.Ls_gps_fix:    .asciz "7 спутн. · 3D"
+.Ls_adv_local:  .asciz "Локальный"
+.Ls_adv_flood:  .asciz "На всю сеть"
+.Ls_adv_0hop:   .asciz "0 хопов"
+.Ls_adv_fsub:   .asciz "flood · сеть"
+.Ls_act_gps:    .asciz "Выкл GPS"
+.Ls_act_send:   .asciz "Отправить"
+.Ls_act_ble_win:.asciz "Окно BLE"
+.Ls_lbl_rx:     .asciz "RX"
+.Ls_lbl_tx:     .asciz "TX"
+.Ls_lbl_fwd:    .asciz "FWD"
+.Ls_lbl_crc:    .asciz "CRC"
+.Ls_lbl_air:    .asciz "Эфир"
+.Ls_val_air:    .asciz "1.2% / 8.7%"
+.Ls_noise_112_full: .asciz "Шум -112 дБм"
+.Ls_noise_100:  .asciz "Шум -100"
+.Ls_rssi_rxtx_s:.asciz "RSSI-95 RX/TX"
+.Ls_rssi_snr_lbl:.asciz "RSSI -95 · RX/TX"
+.Ls_lbl_powersave: .asciz "Энергосб."
+.Ls_val_sleep_full:.asciz "Сон 94%"
+.Ls_lbl_duty:   .asciz "Лимит эфира"
+.Ls_val_duty10: .asciz "10%"
+.Ls_lbl_up:     .asciz "Аптайм"
+.Ls_def_chan:   .asciz "Public"
+.Ls_def_msg1:   .asciz "Вася: Привет всем,"
+.Ls_def_msg2:   .asciz "кто на связи?"
+.Ls_msg2_from:  .asciz "Олег"
+.Ls_msg2_txt1:  .asciz "Слышу отлично"
+.Ls_msg2_txt2:  .asciz "через PKIO!"
+.Ls_ota_hdr:    .asciz "Загрузка"
+.Ls_omcasm:     .asciz "OMCASM"
+.Ls_sp_kb:      .asciz " КБ"
+.Ls_sl_sp:      .asciz " / "
+.Lhex_chars:    .ascii "0123456789ABCDEF"
 
-.Ls_ui_fwd:     .asciz "FWD:"
-.Ls_ui_rx:      .asciz "RX:"
-.Ls_ui_tx:      .asciz "TX:"
-.Ls_ui_neigh:   .asciz "\xD0\xA3\xD0\x97\xD0\x9B\xD0\x9E\xD0\x92:"        /* УЗЛОВ: */
-.Ls_ui_msgs:    .asciz "\xD0\xA1\xD0\x9E\xD0\x9E\xD0\x91\xD0\xA9:"        /* СООБЩ: */
-.Ls_ui_empty:   .asciz "\xD0\x9F\xD0\xA3\xD0\xA1\xD0\xA2\xD0\x9E"         /* ПУСТО */
-.Ls_ui_batt:    .asciz "\xD0\x90\xD0\x9A\xD0\x91 mV:"                     /* АКБ mV: */
-.Ls_ui_freq:    .asciz "kHz:"
-.Ls_ui_sf:      .asciz "SF:"
-.Ls_ui_lat:     .asciz "LAT:"
-.Ls_ui_rptr_hint: .asciz "[\xD0\xA3\xD0\x94\xD0\x95\xD0\xA0\xD0\x96] \xD0\x92\xD0\xAB\xD0\x9A\xD0\x9B" /* [УДЕРЖ] ВЫКЛ */
-.Ls_ui_off_hint:  .asciz "[\xD0\xA3\xD0\x94\xD0\x95\xD0\xA0\xD0\x96] \xD0\x92\xD0\xAB\xD0\x9A\xD0\x9B"
-.Ls_ui_adv_hint:  .asciz "[\xD0\xA3\xD0\x94\xD0\x95\xD0\xA0\xD0\x96] \xD0\x9E\xD0\xA2\xD0\x9F\xD0\xA0" /* [УДЕРЖ] ОТПР */
-.Lglyph_flame_5x7: .byte 0x30,0x78,0x7E,0x7D,0x30  /* 5x7 pixel flame icon */
+.Lglyph_flame_5x7:  .byte 0x30,0x78,0x7E,0x7D,0x30
+.Lglyph_middot_5x7: .byte 0x00,0x18,0x18,0x00,0x00
+.Lglyph_ble_5x7:    .byte 0x22,0x14,0x7F,0x2A,0x14  /* 5x7 Bluetooth rune */
 
     .weak g_last_msg_from
     .weak g_last_msg_text
+    .weak g_ui_ota_done
+    .weak g_ui_ota_total
 
 /* 5x7 ASCII Font (0x20..0x7E, 95 chars x 5 bytes, column-major, bit0=top row) */
 .Lfont_ascii_5x7:
@@ -2431,7 +4794,7 @@ mc_ui_render:
     .byte 0x08,0x08,0x08,0x08,0x08  /* 0x2D '-' */
     .byte 0x00,0x60,0x60,0x00,0x00  /* 0x2E '.' */
     .byte 0x20,0x10,0x08,0x04,0x02  /* 0x2F '/' */
-    .byte 0x3E,0x51,0x49,0x45,0x3E  /* 0x30 '0' */
+    .byte 0x3E,0x41,0x41,0x41,0x3E  /* 0x30 '0' (clean open zero!) */
     .byte 0x00,0x42,0x7F,0x40,0x00  /* 0x31 '1' */
     .byte 0x42,0x61,0x51,0x49,0x46  /* 0x32 '2' */
     .byte 0x21,0x41,0x45,0x4B,0x31  /* 0x33 '3' */
@@ -2521,8 +4884,8 @@ mc_ui_render:
     .byte 0x7F,0x49,0x49,0x49,0x41  /* 05 Е */
     .byte 0x77,0x08,0x7F,0x08,0x77  /* 06 Ж */
     .byte 0x22,0x41,0x49,0x49,0x36  /* 07 З */
-    .byte 0x7F,0x10,0x08,0x04,0x7F  /* 08 И */
-    .byte 0x7E,0x10,0x09,0x04,0x7E  /* 09 Й */
+    .byte 0x7F,0x20,0x10,0x08,0x7F  /* 08 И (proper ascending diagonal!) */
+    .byte 0x7E,0x20,0x11,0x08,0x7E  /* 09 Й */
     .byte 0x7F,0x08,0x14,0x22,0x41  /* 10 К */
     .byte 0x60,0x1E,0x01,0x01,0x7F  /* 11 Л */
     .byte 0x7F,0x02,0x0C,0x02,0x7F  /* 12 М */
@@ -2546,3 +4909,79 @@ mc_ui_render:
     .byte 0x7F,0x08,0x3E,0x41,0x3E  /* 30 Ю */
     .byte 0x46,0x29,0x19,0x09,0x7F  /* 31 Я */
     .byte 0x7C,0x55,0x54,0x55,0x44  /* 32 Ё */
+
+/* 5x7 Russian Cyrillic Lowercase Font (а..я = 0..31, ё = 32; 33 x 5 bytes) */
+.Lfont_cyr_lo_5x7:
+    .byte 0x20,0x54,0x54,0x54,0x78  /* 00 а */
+    .byte 0x3E,0x45,0x45,0x45,0x38  /* 01 б */
+    .byte 0x7C,0x54,0x54,0x54,0x28  /* 02 в */
+    .byte 0x7C,0x04,0x04,0x04,0x04  /* 03 г */
+    .byte 0x60,0x38,0x24,0x24,0x7C  /* 04 д */
+    .byte 0x38,0x54,0x54,0x54,0x18  /* 05 е */
+    .byte 0x44,0x38,0x7C,0x38,0x44  /* 06 ж */
+    .byte 0x44,0x54,0x54,0x54,0x28  /* 07 з */
+    .byte 0x7C,0x20,0x10,0x08,0x7C  /* 08 и */
+    .byte 0x7C,0x20,0x11,0x08,0x7C  /* 09 й */
+    .byte 0x7C,0x10,0x28,0x44,0x00  /* 10 к */
+    .byte 0x40,0x38,0x04,0x04,0x7C  /* 11 л */
+    .byte 0x7C,0x08,0x10,0x08,0x7C  /* 12 м */
+    .byte 0x7C,0x10,0x10,0x10,0x7C  /* 13 н */
+    .byte 0x38,0x44,0x44,0x44,0x38  /* 14 о */
+    .byte 0x7C,0x04,0x04,0x04,0x7C  /* 15 п */
+    .byte 0x7C,0x14,0x14,0x14,0x08  /* 16 р */
+    .byte 0x38,0x44,0x44,0x44,0x44  /* 17 с */
+    .byte 0x04,0x04,0x7C,0x04,0x04  /* 18 т */
+    .byte 0x0C,0x50,0x50,0x50,0x3C  /* 19 у */
+    .byte 0x18,0x24,0x7E,0x24,0x18  /* 20 ф */
+    .byte 0x44,0x28,0x10,0x28,0x44  /* 21 х */
+    .byte 0x3C,0x20,0x20,0x3C,0x40  /* 22 ц */
+    .byte 0x0C,0x10,0x10,0x10,0x7C  /* 23 ч */
+    .byte 0x7C,0x40,0x7C,0x40,0x7C  /* 24 ш */
+    .byte 0x3C,0x20,0x3C,0x20,0x5C  /* 25 щ */
+    .byte 0x04,0x7C,0x50,0x50,0x20  /* 26 ъ */
+    .byte 0x7C,0x50,0x70,0x00,0x7C  /* 27 ы */
+    .byte 0x7C,0x50,0x50,0x50,0x20  /* 28 ь */
+    .byte 0x00,0x44,0x54,0x54,0x38  /* 29 э */
+    .byte 0x7C,0x28,0x54,0x44,0x38  /* 30 ю */
+    .byte 0x48,0x34,0x14,0x14,0x7C  /* 31 я */
+    .byte 0x38,0x55,0x54,0x55,0x18  /* 32 ё */
+
+/* Helper: format unsigned u32 (r0) to NUL-term decimal in buf (r1) -> r0=len */
+    .text
+    .type _ui_u32_str, %function
+    .thumb_func
+_ui_u32_str:
+    push    {r4-r6, lr}
+    sub     sp, sp, #16
+    mov     r4, sp
+    movs    r5, #0
+    movs    r6, #10
+    cmp     r0, #0
+    bne     1f
+    movs    r2, #'0'
+    strb    r2, [r1, #0]
+    movs    r2, #0
+    strb    r2, [r1, #1]
+    movs    r0, #1
+    b       3f
+1:  udiv    r2, r0, r6
+    mls     r3, r2, r6, r0
+    adds    r3, r3, #'0'
+    strb    r3, [r4, r5]
+    adds    r5, r5, #1
+    mov     r0, r2
+    cmp     r0, #0
+    bne     1b
+    movs    r2, #0
+2:  subs    r5, r5, #1
+    ldrb    r3, [r4, r5]
+    strb    r3, [r1, r2]
+    adds    r2, r2, #1
+    cmp     r5, #0
+    bne     2b
+    movs    r3, #0
+    strb    r3, [r1, r2]
+    mov     r0, r2
+3:  add     sp, sp, #16
+    pop     {r4-r6, pc}
+

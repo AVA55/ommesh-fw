@@ -96,112 +96,126 @@
 .Lmonth_starts:
     .word 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365
 
-/* Role-split Russian UTF-8 page titles */
-.Lui_c0: .asciz "Дом"
-.Lui_c1: .asciz "Сообщения"
-.Lui_c2: .asciz "Рядом"
-.Lui_c3: .asciz "Радио"
-.Lui_c4: .asciz "BLE"
-.Lui_c5: .asciz "GPS"
-
-.Lui_r0: .asciz "Репитер"
-.Lui_r1: .asciz "Соседи"
-.Lui_r2: .asciz "Трафик"
-.Lui_r3: .asciz "Радио"
-.Lui_r4: .asciz "Питание"
-.Lui_r5: .asciz "Сеть"
+/* Role-split mixed-case Russian UTF-8 UI strings & 5x7 ASCII+Cyrillic fonts */
+.Lt_c_home:     .asciz "Узел"
+.Lt_c_msg_s:    .asciz "Сообщения"
+.Lt_c_near:     .asciz "Рядом"
+.Lt_c_rad:      .asciz "Радио"
+.Lt_c_gps:      .asciz "GPS"
+.Lt_c_adv:      .asciz "Анонс"
+.Lt_r_home:     .asciz "Репитер"
+.Lt_r_near:     .asciz "Соседи"
+.Lt_r_traf:     .asciz "Трафик"
+.Lt_r_pwr:      .asciz "Система"
+.Lt_r_net:      .asciz "Сеть"
+.Lt_ota:        .asciz "OTA"
 
     .align 4
 .Lui_comp_titles:
-    .word .Lui_c0, .Lui_c1, .Lui_c2, .Lui_c3, .Lui_c4, .Lui_c5
+    .word .Lt_c_home, .Lt_c_msg_s, .Lt_c_near, .Lt_c_rad, .Lt_c_gps, .Lt_c_adv
 .Lui_rptr_titles:
-    .word .Lui_r0, .Lui_r1, .Lui_r2, .Lui_r3, .Lui_r4, .Lui_r5
+    .word .Lt_r_home, .Lt_r_near, .Lt_r_traf, .Lt_c_rad, .Lt_r_pwr, .Lt_r_net
 
-.Lui_volt_sfx: .asciz "В"
+.Ls_v_cyr:      .asciz "В"
+.Ls_m_cyr:      .asciz "м"
+.Ls_h_cyr:      .asciz "ч"
+.Ls_h_sp_cyr:   .asciz "ч "
+.Ls_d_sp_cyr:   .asciz "д "
+.Ls_mhz:        .asciz "МГц"
+.Ls_sp_mhz:     .asciz " МГц"
+.Ls_sp_dbm:     .asciz " дБм"
+.Ls_db_sp:      .asciz " дБ"
+.Ls_sf:         .asciz "SF"
+.Ls_dot_bw:     .asciz " · BW "
+.Ls_dot_cr:     .asciz " · CR"
+.Ls_rssi_rxtx_s:.asciz "RSSI-95 RX/TX"
+.Ls_lbl_id:     .asciz "ID узла"
+.Ls_def_idhex:  .asciz "3FA2"
+.Ls_lbl_up:     .asciz "Аптайм"
+.Ls_lbl_fw:     .asciz "Сборка"
+.Ls_fw_passport:.asciz "OMCASM v1.18"
+.Ls_pusto:      .asciz "Пусто"
+.Ls_2m:         .asciz "2м"
+.Ls_def_chan:   .asciz "Public"
+.Ls_def_msg1:   .asciz "Вася: Привет всем,"
+.Ls_def_msg2:   .asciz "кто на связи?"
+.Ls_gps_fix:    .asciz "7 спутн. · 3D"
+.Ls_gps_coords: .asciz "54.98765, 73.36880"
+.Ls_adv_local:  .asciz "Локальный"
+.Ls_adv_0hop:   .asciz "0 хопов"
+.Ls_act_gps:    .asciz "Выкл GPS"
+.Ls_act_send:   .asciz "Отправить"
+.Ls_act_ble_win:.asciz "Окно BLE"
+.Ls_lbl_rx:     .asciz "RX"
+.Ls_lbl_tx:     .asciz "TX"
+.Ls_lbl_fwd:    .asciz "FWD"
+.Ls_lbl_crc:    .asciz "CRC"
+.Ls_noise_112:  .asciz "Шум -112 дБм"
+.Ls_lbl_powersave: .asciz "Энергосб."
+.Ls_val_sleep_full:.asciz "Сон 94%"
+.Ls_lbl_duty:   .asciz "Лимит эфира"
+.Ls_val_duty10: .asciz "10%"
+.Ls_ota_hdr:    .asciz "Загрузка"
+.Ls_83pct:      .asciz "83%"
+.Ls_39_47kb:    .asciz "39 / 47 КБ"
+.Ls_omcasm:     .asciz "OMCASM"
+.Lhex_chars:    .ascii "0123456789ABCDEF"
 
-/* Compact 5x7 column-major bitmap font:
- *   Index 0..15:  ' ' '.' '-' ':' '+' '/' '0'..'9'
- *   Index 16..41: 'A'..'Z' (also used for 'a'..'z')
- *   Index 42..73: Cyrillic 'А'..'Я' (CP1251 0xC0..0xDF, also used for 'а'..'я')
- */
+.Lg_dot_n:      .byte 0x60,0x60,0x00,0x00,0x00
+.Lg_col_n:      .byte 0x36,0x36,0x00,0x00,0x00
+.Lg_mid_n:      .byte 0x00,0x18,0x18,0x00,0x00
+.Lg_ble_5x7:    .byte 0x22,0x14,0x7F,0x2A,0x14
+
     .align 4
-.Lfont5x7:
-    /* 0: ' ' */  .byte 0x00,0x00,0x00,0x00,0x00
-    /* 1: '.' */  .byte 0x00,0x60,0x60,0x00,0x00
-    /* 2: '-' */  .byte 0x08,0x08,0x08,0x08,0x08
-    /* 3: ':' */  .byte 0x00,0x36,0x36,0x00,0x00
-    /* 4: '+' */  .byte 0x08,0x08,0x3E,0x08,0x08
-    /* 5: '/' */  .byte 0x20,0x10,0x08,0x04,0x02
-    /* 6: '0' */  .byte 0x3E,0x51,0x49,0x45,0x3E
-    /* 7: '1' */  .byte 0x00,0x42,0x7F,0x40,0x00
-    /* 8: '2' */  .byte 0x42,0x61,0x51,0x49,0x46
-    /* 9: '3' */  .byte 0x21,0x41,0x45,0x4B,0x31
-    /* 10:'4' */  .byte 0x18,0x14,0x12,0x7F,0x10
-    /* 11:'5' */  .byte 0x27,0x45,0x45,0x45,0x39
-    /* 12:'6' */  .byte 0x3C,0x4A,0x49,0x49,0x30
-    /* 13:'7' */  .byte 0x01,0x71,0x09,0x05,0x03
-    /* 14:'8' */  .byte 0x36,0x49,0x49,0x49,0x36
-    /* 15:'9' */  .byte 0x06,0x49,0x49,0x29,0x1E
-    /* 16..41: A..Z */
-    .byte 0x7E,0x11,0x11,0x11,0x7E  /* A */
-    .byte 0x7F,0x49,0x49,0x49,0x36  /* B */
-    .byte 0x3E,0x41,0x41,0x41,0x22  /* C */
-    .byte 0x7F,0x41,0x41,0x22,0x1C  /* D */
-    .byte 0x7F,0x49,0x49,0x49,0x41  /* E */
-    .byte 0x7F,0x09,0x09,0x09,0x01  /* F */
-    .byte 0x3E,0x41,0x49,0x49,0x7A  /* G */
-    .byte 0x7F,0x08,0x08,0x08,0x7F  /* H */
-    .byte 0x00,0x41,0x7F,0x41,0x00  /* I */
-    .byte 0x20,0x40,0x41,0x3F,0x01  /* J */
-    .byte 0x7F,0x08,0x14,0x22,0x41  /* K */
-    .byte 0x7F,0x40,0x40,0x40,0x40  /* L */
-    .byte 0x7F,0x02,0x0C,0x02,0x7F  /* M */
-    .byte 0x7F,0x04,0x08,0x10,0x7F  /* N */
-    .byte 0x3E,0x41,0x41,0x41,0x3E  /* O */
-    .byte 0x7F,0x09,0x09,0x09,0x06  /* P */
-    .byte 0x3E,0x41,0x51,0x21,0x5E  /* Q */
-    .byte 0x7F,0x09,0x19,0x29,0x46  /* R */
-    .byte 0x46,0x49,0x49,0x49,0x31  /* S */
-    .byte 0x01,0x01,0x7F,0x01,0x01  /* T */
-    .byte 0x3F,0x40,0x40,0x40,0x3F  /* U */
-    .byte 0x1F,0x20,0x40,0x20,0x1F  /* V */
-    .byte 0x3F,0x40,0x38,0x40,0x3F  /* W */
-    .byte 0x63,0x14,0x08,0x14,0x63  /* X */
-    .byte 0x07,0x08,0x70,0x08,0x07  /* Y */
-    .byte 0x61,0x51,0x49,0x45,0x43  /* Z */
-    /* 42..73: Cyrillic А..Я (32 letters) */
-    .byte 0x7E,0x11,0x11,0x11,0x7E  /* А */
-    .byte 0x7F,0x49,0x49,0x49,0x31  /* Б */
-    .byte 0x7F,0x49,0x49,0x49,0x36  /* В */
-    .byte 0x7F,0x01,0x01,0x01,0x01  /* Г */
-    .byte 0x60,0x3E,0x21,0x3F,0x60  /* Д */
-    .byte 0x7F,0x49,0x49,0x49,0x41  /* Е */
-    .byte 0x63,0x14,0x7F,0x14,0x63  /* Ж */
-    .byte 0x22,0x41,0x49,0x49,0x36  /* З */
-    .byte 0x7F,0x10,0x08,0x04,0x7F  /* И */
-    .byte 0x7C,0x10,0x09,0x04,0x7C  /* Й */
-    .byte 0x7F,0x08,0x14,0x22,0x41  /* К */
-    .byte 0x60,0x1E,0x01,0x01,0x7F  /* Л */
-    .byte 0x7F,0x02,0x0C,0x02,0x7F  /* М */
-    .byte 0x7F,0x08,0x08,0x08,0x7F  /* Н */
-    .byte 0x3E,0x41,0x41,0x41,0x3E  /* О */
-    .byte 0x7F,0x01,0x01,0x01,0x7F  /* П */
-    .byte 0x7F,0x09,0x09,0x09,0x06  /* Р */
-    .byte 0x3E,0x41,0x41,0x41,0x22  /* С */
-    .byte 0x01,0x01,0x7F,0x01,0x01  /* Т */
-    .byte 0x47,0x48,0x48,0x28,0x1F  /* У */
-    .byte 0x1C,0x22,0x7F,0x22,0x1C  /* Ф */
-    .byte 0x63,0x14,0x08,0x14,0x63  /* Х */
-    .byte 0x3F,0x20,0x20,0x3F,0x60  /* Ц */
-    .byte 0x07,0x08,0x08,0x08,0x7F  /* Ч */
-    .byte 0x7F,0x40,0x7F,0x40,0x7F  /* Ш */
-    .byte 0x3F,0x20,0x3F,0x20,0x7F  /* Щ */
-    .byte 0x01,0x7F,0x48,0x48,0x30  /* Ъ */
-    .byte 0x7F,0x48,0x30,0x00,0x7F  /* Ы */
-    .byte 0x7F,0x48,0x48,0x48,0x30  /* Ь */
-    .byte 0x22,0x41,0x49,0x49,0x3E  /* Э */
-    .byte 0x7F,0x08,0x3E,0x41,0x3E  /* Ю */
-    .byte 0x46,0x29,0x19,0x09,0x7F  /* Я */
+.Lfont_ascii_5x7:
+    .byte 0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x5F,0x00,0x00, 0x00,0x07,0x00,0x07,0x00, 0x14,0x7F,0x14,0x7F,0x14
+    .byte 0x24,0x2A,0x7F,0x2A,0x12, 0x23,0x13,0x08,0x64,0x62, 0x36,0x49,0x55,0x22,0x50, 0x00,0x05,0x03,0x00,0x00
+    .byte 0x00,0x1C,0x22,0x41,0x00, 0x00,0x41,0x22,0x1C,0x00, 0x14,0x08,0x3E,0x08,0x14, 0x08,0x08,0x3E,0x08,0x08
+    .byte 0x00,0x50,0x30,0x00,0x00, 0x08,0x08,0x08,0x08,0x08, 0x00,0x60,0x60,0x00,0x00, 0x20,0x10,0x08,0x04,0x02
+    .byte 0x3E,0x41,0x41,0x41,0x3E, 0x00,0x42,0x7F,0x40,0x00, 0x42,0x61,0x51,0x49,0x46, 0x21,0x41,0x45,0x4B,0x31
+    .byte 0x18,0x14,0x12,0x7F,0x10, 0x27,0x45,0x45,0x45,0x39, 0x3C,0x4A,0x49,0x49,0x30, 0x01,0x71,0x09,0x05,0x03
+    .byte 0x36,0x49,0x49,0x49,0x36, 0x06,0x49,0x49,0x29,0x1E, 0x00,0x36,0x36,0x00,0x00, 0x00,0x56,0x36,0x00,0x00
+    .byte 0x08,0x14,0x22,0x41,0x00, 0x14,0x14,0x14,0x14,0x14, 0x00,0x41,0x22,0x14,0x08, 0x02,0x01,0x51,0x09,0x06
+    .byte 0x32,0x49,0x79,0x41,0x3E, 0x7E,0x11,0x11,0x11,0x7E, 0x7F,0x49,0x49,0x49,0x36, 0x3E,0x41,0x41,0x41,0x22
+    .byte 0x7F,0x41,0x41,0x22,0x1C, 0x7F,0x49,0x49,0x49,0x41, 0x7F,0x09,0x09,0x09,0x01, 0x3E,0x41,0x49,0x49,0x7A
+    .byte 0x7F,0x08,0x08,0x08,0x7F, 0x00,0x41,0x7F,0x41,0x00, 0x20,0x40,0x41,0x3F,0x01, 0x7F,0x08,0x14,0x22,0x41
+    .byte 0x7F,0x40,0x40,0x40,0x40, 0x7F,0x02,0x0C,0x02,0x7F, 0x7F,0x04,0x08,0x10,0x7F, 0x3E,0x41,0x41,0x41,0x3E
+    .byte 0x7F,0x09,0x09,0x09,0x06, 0x3E,0x41,0x51,0x21,0x5E, 0x7F,0x09,0x19,0x29,0x46, 0x46,0x49,0x49,0x49,0x31
+    .byte 0x01,0x01,0x7F,0x01,0x01, 0x3F,0x40,0x40,0x40,0x3F, 0x1F,0x20,0x40,0x20,0x1F, 0x3F,0x40,0x38,0x40,0x3F
+    .byte 0x63,0x14,0x08,0x14,0x63, 0x07,0x08,0x70,0x08,0x07, 0x61,0x51,0x49,0x45,0x43, 0x00,0x7F,0x41,0x41,0x00
+    .byte 0x02,0x04,0x08,0x10,0x20, 0x00,0x41,0x41,0x7F,0x00, 0x04,0x02,0x01,0x02,0x04, 0x40,0x40,0x40,0x40,0x40
+    .byte 0x00,0x01,0x02,0x04,0x00, 0x20,0x54,0x54,0x54,0x78, 0x7F,0x48,0x44,0x44,0x38, 0x38,0x44,0x44,0x44,0x20
+    .byte 0x38,0x44,0x44,0x48,0x7F, 0x38,0x54,0x54,0x54,0x18, 0x08,0x7E,0x09,0x01,0x02, 0x0C,0x52,0x52,0x52,0x3E
+    .byte 0x7F,0x08,0x04,0x04,0x78, 0x00,0x44,0x7D,0x40,0x00, 0x20,0x40,0x44,0x3D,0x00, 0x7F,0x10,0x28,0x44,0x00
+    .byte 0x00,0x41,0x7F,0x40,0x00, 0x7C,0x04,0x18,0x04,0x78, 0x7C,0x08,0x04,0x04,0x78, 0x38,0x44,0x44,0x44,0x38
+    .byte 0x7C,0x14,0x14,0x14,0x08, 0x08,0x14,0x14,0x18,0x7C, 0x7C,0x08,0x04,0x04,0x08, 0x48,0x54,0x54,0x54,0x20
+    .byte 0x04,0x3F,0x44,0x40,0x20, 0x3C,0x40,0x40,0x20,0x7C, 0x1C,0x20,0x40,0x20,0x1C, 0x3C,0x40,0x30,0x40,0x3C
+    .byte 0x44,0x28,0x10,0x28,0x44, 0x0C,0x50,0x50,0x50,0x3C, 0x44,0x64,0x54,0x4C,0x44, 0x00,0x08,0x36,0x41,0x00
+    .byte 0x00,0x00,0x7F,0x00,0x00, 0x00,0x41,0x36,0x08,0x00, 0x08,0x04,0x08,0x10,0x08
+
+    .align 4
+.Lfont_cyr_5x7:
+    .byte 0x7E,0x11,0x11,0x11,0x7E, 0x7F,0x49,0x49,0x49,0x31, 0x7F,0x49,0x49,0x49,0x36, 0x7F,0x01,0x01,0x01,0x03
+    .byte 0x60,0x3E,0x21,0x3F,0x60, 0x7F,0x49,0x49,0x49,0x41, 0x77,0x08,0x7F,0x08,0x77, 0x22,0x41,0x49,0x49,0x36
+    .byte 0x7F,0x20,0x10,0x08,0x7F, 0x7E,0x20,0x11,0x08,0x7E, 0x7F,0x08,0x14,0x22,0x41, 0x60,0x1E,0x01,0x01,0x7F
+    .byte 0x7F,0x02,0x0C,0x02,0x7F, 0x7F,0x08,0x08,0x08,0x7F, 0x3E,0x41,0x41,0x41,0x3E, 0x7F,0x01,0x01,0x01,0x7F
+    .byte 0x7F,0x09,0x09,0x09,0x06, 0x3E,0x41,0x41,0x41,0x22, 0x01,0x01,0x7F,0x01,0x01, 0x47,0x48,0x48,0x48,0x3F
+    .byte 0x1C,0x22,0x7F,0x22,0x1C, 0x63,0x14,0x08,0x14,0x63, 0x3F,0x20,0x20,0x3F,0x60, 0x07,0x08,0x08,0x08,0x7F
+    .byte 0x7F,0x40,0x7E,0x40,0x7F, 0x3F,0x20,0x3F,0x20,0x7F, 0x01,0x7F,0x48,0x48,0x30, 0x7F,0x48,0x30,0x00,0x7F
+    .byte 0x7F,0x48,0x48,0x48,0x30, 0x22,0x41,0x49,0x49,0x3E, 0x7F,0x08,0x3E,0x41,0x3E, 0x46,0x29,0x19,0x09,0x7F
+    .byte 0x7C,0x55,0x54,0x55,0x44
+
+    .align 4
+.Lfont_cyr_lo_5x7:
+    .byte 0x20,0x54,0x54,0x54,0x78, 0x3E,0x45,0x45,0x45,0x38, 0x7C,0x54,0x54,0x54,0x28, 0x7C,0x04,0x04,0x04,0x04
+    .byte 0x60,0x38,0x24,0x24,0x7C, 0x38,0x54,0x54,0x54,0x18, 0x44,0x38,0x7C,0x38,0x44, 0x44,0x54,0x54,0x54,0x28
+    .byte 0x7C,0x20,0x10,0x08,0x7C, 0x7C,0x20,0x11,0x08,0x7C, 0x7C,0x10,0x28,0x44,0x00, 0x40,0x38,0x04,0x04,0x7C
+    .byte 0x7C,0x08,0x10,0x08,0x7C, 0x7C,0x10,0x10,0x10,0x7C, 0x38,0x44,0x44,0x44,0x38, 0x7C,0x04,0x04,0x04,0x7C
+    .byte 0x7C,0x14,0x14,0x14,0x08, 0x38,0x44,0x44,0x44,0x44, 0x04,0x04,0x7C,0x04,0x04, 0x0C,0x50,0x50,0x50,0x3C
+    .byte 0x18,0x24,0x7E,0x24,0x18, 0x44,0x28,0x10,0x28,0x44, 0x3C,0x20,0x20,0x3C,0x40, 0x0C,0x10,0x10,0x10,0x7C
+    .byte 0x7C,0x40,0x7C,0x40,0x7C, 0x3C,0x20,0x3C,0x20,0x5C, 0x04,0x7C,0x50,0x50,0x20, 0x7C,0x50,0x70,0x00,0x7C
+    .byte 0x7C,0x50,0x50,0x50,0x20, 0x00,0x44,0x54,0x54,0x38, 0x7C,0x28,0x54,0x44,0x38, 0x48,0x34,0x14,0x14,0x7C
+    .byte 0x38,0x55,0x54,0x55,0x18
 
     .text
 
@@ -1811,328 +1825,823 @@ mc_ui_btn_event:
     .size mc_ui_btn_event, .-mc_ui_btn_event
 
 
-/* Internal: set single pixel (x=a3, y=a4) in 128x64 SSD1306 FB (a2=fb1024) */
+/* ============================================================================
+ * 5. meshcore-rs Grade 128x64 OLED Renderer (Pure Xtensa LX7, Windowed ABI)
+ *    ZERO muluh/mulsh/quou/remu opcodes (uses xt_udiv32 exclusively).
+ * ============================================================================ */
+
+/* Set/clear single pixel: a2=fb1024, a3=x, a4=y, a5=col (1=lit, 0=clear) */
     .align 4
-    .type ui_set_px, @function
-ui_set_px:
+    .type ui_px, @function
+ui_px:
     entry   sp, 16
+    bltz    a3, .Lpx_out
     movi    a8, 128
-    bgeu    a3, a8, .Lpx_done
+    bge     a3, a8, .Lpx_out
+    bltz    a4, .Lpx_out
     movi    a8, 64
-    bgeu    a4, a8, .Lpx_done
-    srli    a8, a4, 3               /* page = y >> 3 */
-    slli    a8, a8, 7               /* page * 128 */
-    add     a8, a8, a3              /* byte offset */
+    bge     a4, a8, .Lpx_out
+    srli    a8, a4, 3
+    slli    a8, a8, 7
+    add     a8, a8, a3
     add     a8, a2, a8
-    extui   a9, a4, 0, 3            /* bit = y & 7 */
+    extui   a9, a4, 0, 3
     movi    a10, 1
     ssl     a9
     sll     a10, a10
     l8ui    a11, a8, 0
+    beqz    a5, 1f
     or      a11, a11, a10
     s8i     a11, a8, 0
-.Lpx_done:
     retw.n
-    .size ui_set_px, .-ui_set_px
+1:  movi    a9, 0xFF
+    xor     a10, a10, a9
+    and     a11, a11, a10
+    s8i     a11, a8, 0
+.Lpx_out:
+    retw.n
+    .size ui_px, .-ui_px
 
-
-/* Internal: draw 5x7 glyph index a5 at (x=a3, y=a4) into fb (a2) */
+/* Fill rect (pure leaf — zero call8 overhead!): a2=fb, a3=x, a4=y, a5=w, a6=h, a7=col */
     .align 4
-    .type ui_draw_glyph, @function
-ui_draw_glyph:
-    entry   sp, 32
-    movi    a8, 74
-    bgeu    a5, a8, .Ldg_done
-    movi    a8, 5
-    mull    a8, a5, a8
-    movi    a9, .Lfont5x7
-    add     a6, a9, a8              /* glyph ptr (5 column bytes) */
-
-    movi    a7, 0                   /* col 0..4 */
-.Ldg_col:
-    add     a8, a6, a7
-    l8ui    a8, a8, 0               /* col bits (rows 0..6) */
-    movi    a9, 0                   /* row 0..6 */
-.Ldg_row:
-    bbci    a8, 0, .Ldg_rnext
-    mov     a10, a2
-    add     a11, a3, a7
-    add     a12, a4, a9
-    /* Save a8, a9 across call? Actually a8,a9 are caller-saved! Use a2..a7 only */
-    /* Inline pixel set for zero call overhead & speed! */
-    movi    a13, 128
-    bgeu    a11, a13, .Ldg_rnext
-    movi    a13, 64
-    bgeu    a12, a13, .Ldg_rnext
-    srli    a13, a12, 3
-    slli    a13, a13, 7
-    add     a13, a13, a11
-    add     a13, a2, a13
-    extui   a14, a12, 0, 3
-    movi    a15, 1
-    ssl     a14
-    sll     a15, a15
-    l8ui    a14, a13, 0
-    or      a14, a14, a15
-    s8i     a14, a13, 0
-.Ldg_rnext:
-    srli    a8, a8, 1
+    .type ui_fill_rect, @function
+ui_fill_rect:
+    entry   sp, 16
+    blti    a5, 1, .Lufr_done
+    blti    a6, 1, .Lufr_done
+    add     a5, a3, a5              /* x1 */
+    add     a6, a4, a6              /* y1 */
+    bgez    a3, 1f; movi a3, 0
+1:  movi    a8, 128; blt a5, a8, 2f; mov a5, a8
+2:  bgez    a4, 3f; movi a4, 0
+3:  movi    a8, 64;  blt a6, a8, 4f; mov a6, a8
+4:  bge     a3, a5, .Lufr_done
+.Lufr_ylp:
+    bge     a4, a6, .Lufr_done
+    srli    a8, a4, 3
+    slli    a8, a8, 7
+    add     a8, a2, a8              /* row_base = fb + (y>>3)*128 */
+    extui   a9, a4, 0, 3
+    movi    a10, 1
+    ssl     a9
+    sll     a10, a10                /* bit mask */
+    mov     a9, a3                  /* cur_x */
+    beqz    a7, .Lufr_xlp_clr
+.Lufr_xlp_set:
+    bge     a9, a5, .Lufr_ynext
+    add     a11, a8, a9
+    l8ui    a12, a11, 0
+    or      a12, a12, a10
+    s8i     a12, a11, 0
     addi    a9, a9, 1
-    movi    a10, 7
-    bltu    a9, a10, .Ldg_row
-
-    addi    a7, a7, 1
-    movi    a10, 5
-    bltu    a7, a10, .Ldg_col
-.Ldg_done:
+    j       .Lufr_xlp_set
+.Lufr_xlp_clr:
+    movi    a13, 0xFF
+    xor     a13, a10, a13
+.Lufr_xlp_c2:
+    bge     a9, a5, .Lufr_ynext
+    add     a11, a8, a9
+    l8ui    a12, a11, 0
+    and     a12, a12, a13
+    s8i     a12, a11, 0
+    addi    a9, a9, 1
+    j       .Lufr_xlp_c2
+.Lufr_ynext:
+    addi    a4, a4, 1
+    j       .Lufr_ylp
+.Lufr_done:
     retw.n
-    .size ui_draw_glyph, .-ui_draw_glyph
+    .size ui_fill_rect, .-ui_fill_rect
 
-
-/* Internal: draw UTF-8 (ASCII + Cyrillic) C-string a5 at (x=a3, y=a4) in fb (a2)
- *   Returns new x in a2. */
+/* Rounded filled box (1px cut corners): a2=fb, a3=x, a4=y, a5=w, a6=h, a7=col */
     .align 4
-    .type ui_draw_utf8, @function
-ui_draw_utf8:
+    .type ui_round_fill, @function
+ui_round_fill:
     entry   sp, 32
-.Ldu_loop:
-    l8ui    a6, a5, 0
-    beqz    a6, .Ldu_done
-    movi    a8, 124
-    bgeu    a3, a8, .Ldu_done
+    mov     a10, a2; addi a11, a3, 1; mov a12, a4; addi a13, a5, -2; movi a14, 1; mov a15, a7
+    call8   ui_fill_rect
+    mov     a10, a2; mov a11, a3; addi a12, a4, 1; mov a13, a5; addi a14, a6, -2; mov a15, a7
+    call8   ui_fill_rect
+    mov     a10, a2; addi a11, a3, 1; add a12, a4, a6; addi a12, a12, -1; addi a13, a5, -2; movi a14, 1; mov a15, a7
+    call8   ui_fill_rect
+    retw.n
+    .size ui_round_fill, .-ui_round_fill
 
-    /* Check 2-byte UTF-8 Cyrillic (0xD0 / 0xD1) */
-    movi    a8, 0xD0
-    beq     a6, a8, .Ldu_d0
-    movi    a8, 0xD1
-    beq     a6, a8, .Ldu_d1
+/* Stroke 1px rounded box: a2=fb, a3=x, a4=y, a5=w, a6=h, a7=col */
+    .align 4
+    .type ui_stroke_round, @function
+ui_stroke_round:
+    entry   sp, 32
+    mov     a10, a2; addi a11, a3, 1; mov a12, a4; addi a13, a5, -2; movi a14, 1; mov a15, a7
+    call8   ui_fill_rect
+    mov     a10, a2; addi a11, a3, 1; add a12, a4, a6; addi a12, a12, -1; addi a13, a5, -2; movi a14, 1; mov a15, a7
+    call8   ui_fill_rect
+    mov     a10, a2; mov a11, a3; addi a12, a4, 1; movi a13, 1; addi a14, a6, -2; mov a15, a7
+    call8   ui_fill_rect
+    mov     a10, a2; add a11, a3, a5; addi a11, a11, -1; addi a12, a4, 1; movi a13, 1; addi a14, a6, -2; mov a15, a7
+    call8   ui_fill_rect
+    retw.n
+    .size ui_stroke_round, .-ui_stroke_round
 
-    /* ASCII mapping to .Lfont5x7 index */
-    addi    a5, a5, 1
-    movi    a7, 0                   /* default ' ' */
-    movi    a8, '.'; beq a6, a8, .Ldu_dot
-    movi    a8, '-'; beq a6, a8, .Ldu_dash
-    movi    a8, ':'; beq a6, a8, .Ldu_colon
-    movi    a8, '+'; beq a6, a8, .Ldu_plus
-    movi    a8, '/'; beq a6, a8, .Ldu_slash
-    movi    a8, '0'; bltu a6, a8, .Ldu_emit
-    movi    a8, '9'; bgeu a8, a6, .Ldu_dig
-    movi    a8, 'A'; bltu a6, a8, .Ldu_emit
-    movi    a8, 'Z'; bgeu a8, a6, .Ldu_up
-    movi    a8, 'a'; bltu a6, a8, .Ldu_emit
-    movi    a8, 'z'; bltu a8, a6, .Ldu_emit
-    addi    a7, a6, -('a' - 16)
-    j       .Ldu_emit
-.Ldu_dot:   movi a7, 1; j .Ldu_emit
-.Ldu_dash:  movi a7, 2; j .Ldu_emit
-.Ldu_colon: movi a7, 3; j .Ldu_emit
-.Ldu_plus:  movi a7, 4; j .Ldu_emit
-.Ldu_slash: movi a7, 5; j .Ldu_emit
-.Ldu_dig:   addi a7, a6, -('0' - 6); j .Ldu_emit
-.Ldu_up:    addi a7, a6, -('A' - 16); j .Ldu_emit
+/* Decode 1 UTF-8 codepoint: a2=cstr -> a2=next_ptr, a3=glyph5_ptr, a4=adv_cols (0 if NUL) */
+    .align 4
+    .type ui_utf8_glyph, @function
+ui_utf8_glyph:
+    entry   sp, 16
+    l8ui    a6, a2, 0
+    bnez    a6, 1f
+    movi    a3, 0; movi a4, 0; retw.n
+1:  movi    a7, 0xD0; beq a6, a7, .Lxug_d0
+    movi    a7, 0xD1; beq a6, a7, .Lxug_d1
+    movi    a7, 0xC2; beq a6, a7, .Lxug_c2
 
-.Ldu_d0:
-    l8ui    a6, a5, 1
-    beqz    a6, .Ldu_done
-    addi    a5, a5, 2
-    /* 0xD0 0x81 = 'Ё' -> 'Е' (42+5=47) */
-    movi    a8, 0x81
-    beq     a6, a8, .Ldu_ye
-    /* 0xD0 0x90..0xAF = 'А'..'Я' -> 42..73 */
-    movi    a8, 0x90
-    bltu    a6, a8, .Ldu_sp
-    movi    a8, 0xAF
-    bgeu    a8, a6, .Ldu_cyr_u
-    /* 0xD0 0xB0..0xBF = 'а'..'п' -> 42..57 */
-    movi    a8, 0xBF
-    bltu    a8, a6, .Ldu_sp
-    addi    a7, a6, -(0xB0 - 42)
-    j       .Ldu_emit
-.Ldu_cyr_u:
-    addi    a7, a6, -(0x90 - 42)
-    j       .Ldu_emit
-.Ldu_ye:
-    movi    a7, 47
-    j       .Ldu_emit
+    addi    a2, a2, 1
+    movi    a4, 5
+    movi    a7, ' '; bne a6, a7, 2f; movi a4, 3; j 4f
+2:  movi    a7, '.'; bne a6, a7, 3f; movi a3, .Lg_dot_n; movi a4, 2; retw.n
+3:  movi    a7, ':'; bne a6, a7, 4f; movi a3, .Lg_col_n; movi a4, 2; retw.n
+4:  movi    a7, 0x20; bltu a6, a7, 5f
+    movi    a7, 0x7E; bltu a7, a6, 5f
+    addi    a6, a6, -0x20
+    movi    a7, 5; mull a6, a6, a7
+    movi    a3, .Lfont_ascii_5x7; add a3, a3, a6
+    retw.n
+5:  movi    a3, .Lfont_ascii_5x7
+    retw.n
 
-.Ldu_d1:
-    l8ui    a6, a5, 1
-    beqz    a6, .Ldu_done
-    addi    a5, a5, 2
-    /* 0xD1 0x91 = 'ё' -> 'Е' (47) */
-    movi    a8, 0x91
-    beq     a6, a8, .Ldu_ye
-    /* 0xD1 0x80..0x8F = 'р'..'я' -> 58..73 */
-    movi    a8, 0x80
-    bltu    a6, a8, .Ldu_sp
-    movi    a8, 0x8F
-    bltu    a8, a6, .Ldu_sp
-    addi    a7, a6, -(0x80 - 58)
-    j       .Ldu_emit
+.Lxug_c2:
+    l8ui    a8, a2, 1; beqz a8, 5b
+    addi    a2, a2, 2
+    movi    a7, 0xB7; bne a8, a7, 5b
+    movi    a3, .Lg_mid_n; movi a4, 3; retw.n
 
-.Ldu_sp:
-    movi    a7, 0
-.Ldu_emit:
+.Lxug_d0:
+    l8ui    a8, a2, 1; beqz a8, 5b
+    addi    a2, a2, 2
+    movi    a4, 5
+    movi    a7, 0x81; bne a8, a7, 1f
+    movi    a3, .Lfont_cyr_5x7 + 160; retw.n
+1:  movi    a7, 0x90; bltu a8, a7, 5b
+    movi    a7, 0xAF; bltu a7, a8, 2f
+    addi    a8, a8, -0x90
+    movi    a7, 5; mull a8, a8, a7
+    movi    a3, .Lfont_cyr_5x7; add a3, a3, a8; retw.n
+2:  movi    a7, 0xBF; bltu a7, a8, 5b
+    addi    a8, a8, -0xB0
+    movi    a7, 5; mull a8, a8, a7
+    movi    a3, .Lfont_cyr_lo_5x7; add a3, a3, a8; retw.n
+
+.Lxug_d1:
+    l8ui    a8, a2, 1; beqz a8, 5b
+    addi    a2, a2, 2
+    movi    a4, 5
+    movi    a7, 0x91; bne a8, a7, 1f
+    movi    a3, .Lfont_cyr_lo_5x7 + 160; retw.n
+1:  movi    a7, 0x80; bltu a8, a7, 5b
+    movi    a7, 0x8F; bltu a7, a8, 5b
+    addi    a8, a8, -(0x80 - 16)
+    movi    a7, 5; mull a8, a8, a7
+    movi    a3, .Lfont_cyr_lo_5x7; add a3, a3, a8; retw.n
+    .size ui_utf8_glyph, .-ui_utf8_glyph
+
+/* Measure UTF-8 width: a2=cstr, a3=scale -> a2=width */
+    .align 4
+    .type ui_utf8_width, @function
+ui_utf8_width:
+    entry   sp, 32
+    mov     a4, a2
+    movi    a5, 0
+1:  mov     a10, a4
+    call8   ui_utf8_glyph
+    beqz    a12, 2f
+    mov     a4, a10
+    addi    a6, a12, 1
+    mull    a6, a6, a3
+    add     a5, a5, a6
+    j       1b
+2:  beqz    a5, 3f
+    sub     a5, a5, a3
+3:  mov     a2, a5
+    retw.n
+    .size ui_utf8_width, .-ui_utf8_width
+
+/* Draw UTF-8 string:
+ *   a2=fb, a3=x, a4=y, a5=cstr, a6=col, a7=(xmax<<8)|scale -> a2=end_x */
+    .align 4
+    .type ui_draw_str_ex, @function
+ui_draw_str_ex:
+    entry   sp, 64                  /* [0..23] locals, [32..63] window spill */
+    extui   a8, a7, 0, 8
+    s32i    a8, sp, 0               /* scale */
+    srli    a8, a7, 8
+    s32i    a8, sp, 4               /* xmax */
+.Lxdse_lp:
+    mov     a10, a5
+    call8   ui_utf8_glyph
+    beqz    a12, .Lxdse_done
+    mov     a5, a10
+    mov     a7, a11
+    s32i    a12, sp, 8              /* adv cols */
+
+    l32i    a8, sp, 0
+    mull    a9, a12, a8
+    add     a9, a3, a9
+    l32i    a13, sp, 4
+    bltu    a13, a9, .Lxdse_done
+
+    movi    a8, 0
+    s32i    a8, sp, 12              /* col */
+.Lxdse_col:
+    l32i    a8, sp, 12
+    l32i    a9, sp, 8
+    bge     a8, a9, .Lxdse_nch
+    movi    a9, 0
+    s32i    a9, sp, 16              /* row */
+.Lxdse_row:
+    l32i    a8, sp, 12
+    l32i    a9, sp, 16
+    movi    a13, 7
+    bge     a9, a13, .Lxdse_ncol
+    add     a13, a7, a8
+    l8ui    a13, a13, 0
+    ssr     a9
+    srl     a13, a13
+    extui   a13, a13, 0, 1
+    beqz    a13, .Lxdse_nrow
+
+    l32i    a14, sp, 0
     mov     a10, a2
-    mov     a11, a3
-    mov     a12, a4
-    mov     a13, a7
-    call8   ui_draw_glyph
-    addi    a3, a3, 6               /* 5px glyph + 1px spacing */
-    j       .Ldu_loop
-
-.Ldu_done:
+    mull    a11, a8, a14; add a11, a3, a11
+    mull    a12, a9, a14; add a12, a4, a12
+    mov     a13, a14
+    mov     a15, a6
+    call8   ui_fill_rect
+.Lxdse_nrow:
+    l32i    a9, sp, 16
+    addi    a9, a9, 1
+    s32i    a9, sp, 16
+    j       .Lxdse_row
+.Lxdse_ncol:
+    l32i    a8, sp, 12
+    addi    a8, a8, 1
+    s32i    a8, sp, 12
+    j       .Lxdse_col
+.Lxdse_nch:
+    l32i    a8, sp, 8
+    addi    a8, a8, 1
+    l32i    a9, sp, 0
+    mull    a8, a8, a9
+    add     a3, a3, a8
+    j       .Lxdse_lp
+.Lxdse_done:
     mov     a2, a3
     retw.n
-    .size ui_draw_utf8, .-ui_draw_utf8
+    .size ui_draw_str_ex, .-ui_draw_str_ex
 
+    .align 4
+    .type ui_str_fg, @function
+ui_str_fg:
+    entry   sp, 32
+    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5
+    movi    a14, 1
+    movi    a15, (128 << 8) | 1
+    call8   ui_draw_str_ex
+    mov     a2, a10
+    retw.n
+    .size ui_str_fg, .-ui_str_fg
+
+    .align 4
+    .type ui_str_right, @function
+ui_str_right:
+    entry   sp, 32
+    mov     a10, a5; movi a11, 1; call8 ui_utf8_width
+    sub     a11, a3, a10
+    bgez    a11, 1f; movi a11, 0
+1:  mov     a10, a2; mov a12, a4; mov a13, a5; movi a14, 1; movi a15, (128 << 8) | 1
+    call8   ui_draw_str_ex
+    retw.n
+    .size ui_str_right, .-ui_str_right
+
+    .align 4
+    .type ui_str_ctr, @function
+ui_str_ctr:
+    entry   sp, 32
+    mov     a10, a5; movi a11, 1; call8 ui_utf8_width
+    srli    a10, a10, 1
+    sub     a11, a3, a10
+    bgez    a11, 1f; movi a11, 0
+1:  mov     a10, a2; mov a12, a4; mov a13, a5; movi a14, 1; movi a15, (128 << 8) | 1
+    call8   ui_draw_str_ex
+    retw.n
+    .size ui_str_ctr, .-ui_str_ctr
+
+    .align 4
+    .type ui_kv_row, @function
+ui_kv_row:
+    entry   sp, 32
+    mov     a10, a5; movi a11, 1; call8 ui_utf8_width
+    movi    a15, 124; sub a15, a15, a10; slli a15, a15, 8; addi a15, a15, 1
+    mov     a10, a2; movi a11, 1; mov a12, a3; mov a13, a4; movi a14, 1
+    call8   ui_draw_str_ex
+    mov     a10, a2; movi a11, 127; mov a12, a3; mov a13, a5
+    call8   ui_str_right
+    retw.n
+    .size ui_kv_row, .-ui_kv_row
+
+    .align 4
+    .type ui_fmt_chr, @function
+ui_fmt_chr:
+    entry   sp, 16
+    s8i     a3, a2, 0
+    movi    a8, 0; s8i a8, a2, 1
+    addi    a2, a2, 1
+    retw.n
+    .size ui_fmt_chr, .-ui_fmt_chr
+
+    .align 4
+    .type ui_fmt_cstr, @function
+ui_fmt_cstr:
+    entry   sp, 16
+1:  l8ui    a8, a3, 0
+    beqz    a8, 2f
+    s8i     a8, a2, 0
+    addi    a2, a2, 1
+    addi    a3, a3, 1
+    j       1b
+2:  s8i     a8, a2, 0
+    retw.n
+    .size ui_fmt_cstr, .-ui_fmt_cstr
+
+    .align 4
+    .type ui_fmt_u32, @function
+ui_fmt_u32:
+    entry   sp, 64
+    bnez    a3, 1f
+    movi    a8, '0'; s8i a8, a2, 0
+    movi    a8, 0;   s8i a8, a2, 1
+    addi    a2, a2, 1
+    retw.n
+1:  movi    a4, 0
+2:  beqz    a3, 3f
+    mov     a10, a3; movi a11, 10
+    call8   xt_udiv32
+    mov     a3, a10
+    addi    a11, a11, '0'
+    add     a8, sp, a4
+    s8i     a11, a8, 0
+    addi    a4, a4, 1
+    j       2b
+3:  addi    a4, a4, -1
+    add     a8, sp, a4
+    l8ui    a9, a8, 0
+    s8i     a9, a2, 0
+    addi    a2, a2, 1
+    bnez    a4, 3b
+    movi    a9, 0; s8i a9, a2, 0
+    retw.n
+    .size ui_fmt_u32, .-ui_fmt_u32
+
+    .align 4
+    .type ui_fmt_i32, @function
+ui_fmt_i32:
+    entry   sp, 32
+    bgez    a3, 1f
+    movi    a8, '-'; s8i a8, a2, 0; addi a2, a2, 1
+    neg     a3, a3
+1:  mov     a10, a2; mov a11, a3; call8 ui_fmt_u32
+    mov     a2, a10
+    retw.n
+    .size ui_fmt_i32, .-ui_fmt_i32
+
+    .align 4
+    .type ui_fmt_2d, @function
+ui_fmt_2d:
+    entry   sp, 32
+    mov     a10, a3; movi a11, 10; call8 xt_udiv32
+    addi    a10, a10, '0'; s8i a10, a2, 0
+    addi    a11, a11, '0'; s8i a11, a2, 1
+    movi    a8, 0; s8i a8, a2, 2
+    addi    a2, a2, 2
+    retw.n
+    .size ui_fmt_2d, .-ui_fmt_2d
+
+    .align 4
+    .type ui_fmt_volts, @function
+ui_fmt_volts:
+    entry   sp, 32
+    addi    a10, a3, 5; movi a11, 10; call8 xt_udiv32
+    movi    a11, 100; call8 xt_udiv32
+    mov     a5, a11
+    mov     a11, a10; mov a10, a2; call8 ui_fmt_u32
+    mov     a2, a10
+    movi    a8, '.'; s8i a8, a2, 0; addi a2, a2, 1
+    mov     a10, a2; mov a11, a5; call8 ui_fmt_2d
+    mov     a2, a10
+    beqz    a4, 1f
+    movi    a8, ' '; s8i a8, a2, 0; addi a2, a2, 1
+1:  mov     a10, a2; movi a11, .Ls_v_cyr; call8 ui_fmt_cstr
+    mov     a2, a10
+    retw.n
+    .size ui_fmt_volts, .-ui_fmt_volts
+
+    .align 4
+    .type ui_fmt_freq_mhz, @function
+ui_fmt_freq_mhz:
+    entry   sp, 32
+    addi    a10, a3, 500; movi a11, 1000; call8 xt_udiv32
+    movi    a11, 1000; call8 xt_udiv32
+    mov     a4, a11
+    mov     a11, a10; mov a10, a2; call8 ui_fmt_u32
+    mov     a2, a10
+    beqz    a4, 2f
+    movi    a8, '.'; s8i a8, a2, 0; addi a2, a2, 1
+    mov     a10, a4; movi a11, 100; call8 xt_udiv32
+    addi    a10, a10, '0'; s8i a10, a2, 0; addi a2, a2, 1
+    mov     a10, a2; call8 ui_fmt_2d
+    mov     a2, a10
+    addi    a8, a2, -1; l8ui a9, a8, 0; movi a7, '0'; bne a9, a7, 2f
+    mov     a2, a8; movi a9, 0; s8i a9, a2, 0
+    addi    a8, a2, -1; l8ui a9, a8, 0; bne a9, a7, 2f
+    mov     a2, a8; movi a9, 0; s8i a9, a2, 0
+2:  retw.n
+    .size ui_fmt_freq_mhz, .-ui_fmt_freq_mhz
+
+    .align 4
+    .type ui_fmt_bw_khz, @function
+ui_fmt_bw_khz:
+    entry   sp, 32
+    mov     a10, a3; movi a11, 100; call8 xt_udiv32
+    movi    a11, 10; call8 xt_udiv32
+    mov     a4, a11
+    mov     a11, a10; mov a10, a2; call8 ui_fmt_u32
+    mov     a2, a10
+    beqz    a4, 1f
+    movi    a8, '.'; s8i a8, a2, 0; addi a2, a2, 1
+    addi    a4, a4, '0'; s8i a4, a2, 0; movi a8, 0; s8i a8, a2, 1; addi a2, a2, 1
+1:  retw.n
+    .size ui_fmt_bw_khz, .-ui_fmt_bw_khz
+
+    .align 4
+    .type ui_fmt_hex, @function
+ui_fmt_hex:
+    entry   sp, 16
+    movi    a6, .Lhex_chars
+1:  beqz    a4, 2f
+    l8ui    a7, a3, 0; addi a3, a3, 1; addi a4, a4, -1
+    srli    a8, a7, 4; add a8, a6, a8; l8ui a8, a8, 0; s8i a8, a2, 0
+    extui   a8, a7, 0, 4; add a8, a6, a8; l8ui a8, a8, 0; s8i a8, a2, 1
+    addi    a2, a2, 2
+    j       1b
+2:  movi    a8, 0; s8i a8, a2, 0
+    retw.n
+    .size ui_fmt_hex, .-ui_fmt_hex
+
+    .align 4
+    .type ui_fmt_uptime, @function
+ui_fmt_uptime:
+    entry   sp, 32
+    mov     a10, a3; movi a11, 60000; call8 xt_udiv32
+    movi    a8, 60; bgeu a10, a8, 1f
+    mov     a11, a10; mov a10, a2; call8 ui_fmt_u32
+    movi    a11, .Ls_m_cyr; call8 ui_fmt_cstr
+    mov     a2, a10
+    retw.n
+1:  movi    a8, 1440; bgeu a10, a8, 2f
+    movi    a11, 60; call8 xt_udiv32
+    mov     a4, a11
+    mov     a11, a10; mov a10, a2; call8 ui_fmt_u32
+    movi    a11, .Ls_h_sp_cyr; call8 ui_fmt_cstr
+    mov     a11, a4; call8 ui_fmt_u32
+    movi    a11, .Ls_m_cyr; call8 ui_fmt_cstr
+    mov     a2, a10
+    retw.n
+2:  movi    a11, 1440; call8 xt_udiv32
+    mov     a4, a10
+    mov     a10, a11; movi a11, 60; call8 xt_udiv32
+    mov     a5, a10
+    mov     a10, a2; mov a11, a4; call8 ui_fmt_u32
+    movi    a11, .Ls_d_sp_cyr; call8 ui_fmt_cstr
+    mov     a11, a5; call8 ui_fmt_u32
+    movi    a11, .Ls_h_cyr; call8 ui_fmt_cstr
+    mov     a2, a10
+    retw.n
+    .size ui_fmt_uptime, .-ui_fmt_uptime
+
+    .align 4
+    .type ui_icon_ble, @function
+ui_icon_ble:
+    entry   sp, 32
+    mov     a10, a2; mov a11, a3; mov a12, a4; movi a13, 7; movi a14, 9; movi a15, 1
+    call8   ui_round_fill
+    movi    a5, .Lg_ble_5x7
+    movi    a6, 0
+1:  movi    a8, 5; bge a6, a8, 4f
+    movi    a7, 0
+2:  movi    a8, 7; bge a7, a8, 3f
+    add     a8, a5, a6; l8ui a8, a8, 0
+    ssr     a7; srl a8, a8; extui a8, a8, 0, 1; beqz a8, 5f
+    mov     a10, a2; addi a11, a3, 1; add a11, a11, a6; addi a12, a4, 1; add a12, a12, a7; movi a13, 0
+    call8   ui_px
+5:  addi    a7, a7, 1; j 2b
+3:  addi    a6, a6, 1; j 1b
+4:  retw.n
+    .size ui_icon_ble, .-ui_icon_ble
+
+    .align 4
+    .type ui_icon_env, @function
+ui_icon_env:
+    entry   sp, 32
+    beqz    a5, 1f
+    mov     a10, a2; mov a11, a3; mov a12, a4; movi a13, 24; movi a14, 16; movi a15, 1
+    call8   ui_round_fill
+    movi    a5, 0; j 2f
+1:  mov     a10, a2; mov a11, a3; mov a12, a4; movi a13, 24; movi a14, 16; movi a15, 1
+    call8   ui_stroke_round
+    movi    a5, 1
+2:  movi    a6, 0
+3:  movi    a8, 11; bge a6, a8, 4f
+    slli    a10, a6, 3; movi a11, 10; call8 xt_udiv32
+    mov     a7, a10
+    mov     a10, a2; addi a11, a3, 2; add a11, a11, a6; addi a12, a4, 2; add a12, a12, a7; mov a13, a5
+    call8   ui_px
+    mov     a10, a2; addi a11, a3, 21; sub a11, a11, a6; addi a12, a4, 2; add a12, a12, a7; mov a13, a5
+    call8   ui_px
+    addi    a6, a6, 1; j 3b
+4:  retw.n
+    .size ui_icon_env, .-ui_icon_env
+
+    .align 4
+    .type ui_hold_pill, @function
+ui_hold_pill:
+    entry   sp, 32
+    mov     a10, a5; movi a11, 1; call8 ui_utf8_width
+    addi    a13, a10, 23
+    mov     a10, a2; mov a11, a3; mov a12, a4; movi a14, 13; movi a15, 1; call8 ui_round_fill
+    mov     a10, a2; addi a11, a3, 4; addi a12, a4, 2; movi a13, 9; movi a14, 9; movi a15, 0; call8 ui_stroke_round
+    mov     a10, a2; addi a11, a3, 8; addi a12, a4, 6; movi a13, 0; call8 ui_px
+    mov     a10, a2; addi a11, a3, 17; addi a12, a4, 3; mov a13, a5; movi a14, 0; movi a15, (126 << 8) | 1
+    call8   ui_draw_str_ex
+    retw.n
+    .size ui_hold_pill, .-ui_hold_pill
+
+    .align 4
+    .type ui_dots, @function
+ui_dots:
+    entry   sp, 32
+    addi    a8, a4, -1; slli a8, a8, 3; addi a8, a8, 6
+    movi    a9, 128; sub a5, a9, a8; srli a5, a5, 1
+    movi    a6, 0
+1:  bge     a6, a4, 4f
+    bne     a6, a3, 2f
+    mov     a10, a2; mov a11, a5; movi a12, 60; movi a13, 6; movi a14, 3; movi a15, 1; call8 ui_fill_rect
+    j       3f
+2:  mov     a10, a2; addi a11, a5, 1; movi a12, 61; movi a13, 2; movi a14, 2; movi a15, 1; call8 ui_fill_rect
+3:  addi    a5, a5, 8; addi a6, a6, 1; j 1b
+4:  retw.n
+    .size ui_dots, .-ui_dots
 
 /* ----------------------------------------------------------------------------
  * u32 mc_ui_render(const UiState *ui, const NodeState *node,
  *                  u32 now_ms, u8 *fb1024)
  *   a2=ui, a3=node, a4=now_ms, a5=fb1024
- *   Renders role-split Russian 128x64 monochrome framebuffer (auto|manual|off).
- *   Returns 1 if screen is ON (rendered), 0 if screen is OFF (fb cleared).
- *   Stack frame (64B): [0..15] batt_str, [32..63] save.
+ *   Stack frame (160B): [0..47] buf1, [48..95] buf2, [96..103] scratch, [128..159] spill.
  * ---------------------------------------------------------------------------- */
     .align 4
     .global mc_ui_render
     .type mc_ui_render, @function
 mc_ui_render:
-    entry   sp, 64
+    entry   sp, 160
+    beqz    a2, .Lxuir_off
+    beqz    a5, .Lxuir_off
 
-    /* Clear 1024-byte framebuffer (256 u32 words) */
     mov     a8, a5
     movi    a9, 0
     movi    a10, 1024
-.Luir_clr:
-    s32i    a9, a8, 0
+1:  s32i    a9, a8, 0
     addi    a8, a8, 4
     addi    a10, a10, -4
-    bnez    a10, .Luir_clr
+    bnez    a10, 1b
 
-    /* Check screen_mode: 2=off, 0=auto (off if lit_until != 0 && now >= lit_until) */
     l32i    a8, a2, UI_OFF_MODE
     movi    a9, 2
-    beq     a8, a9, .Luir_off
-    bnez    a8, .Luir_on            /* mode == 1 (manual): always on */
+    beq     a8, a9, .Lxuir_off
+    bnez    a8, .Lxuir_on
     l32i    a9, a2, UI_OFF_LIT_UNTIL
-    beqz    a9, .Luir_on            /* 0 on fresh boot -> lit until timeout set */
-    bgeu    a4, a9, .Luir_off
+    beqz    a9, .Lxuir_on
+    bgeu    a4, a9, .Lxuir_off
 
-.Luir_on:
-    /* Select role-split title table (role == 1 companion, else repeater) */
-    l32i    a6, a2, UI_OFF_PAGE_IDX
-    l32i    a7, a2, UI_OFF_PAGE_CNT
-    bnez    a7, .Luir_pc_ok
-    movi    a7, 6
-.Luir_pc_ok:
-    bltu    a6, a7, .Luir_pidx_ok
-    movi    a6, 0
-.Luir_pidx_ok:
-    movi    a8, 6
-    bltu    a6, a8, .Luir_tidx_ok
-    movi    a6, 0
-.Luir_tidx_ok:
+.Lxuir_on:
     l32i    a8, a2, UI_OFF_ROLE
+    bnez    a8, 2f
+    beqz    a3, 3f
+    l8ui    a8, a3, NODE_OFF_ROLE
+    bnez    a8, 2f
+3:  movi    a8, 2
+2:  movi    a4, 0
     movi    a9, 1
-    movi    a10, .Lui_rptr_titles
-    bne     a8, a9, .Luir_title_tbl
-    movi    a10, .Lui_comp_titles
-.Luir_title_tbl:
-    addx4   a10, a6, a10
-    l32i    a13, a10, 0             /* Russian title UTF-8 C-string */
+    bne     a8, a9, 4f
+    movi    a4, 1
+4:
+    l32i    a7, a2, UI_OFF_PAGE_CNT
+    bnez    a7, 5f
+    movi    a7, 5
+    beqz    a4, 5f
+    movi    a7, 6
+5:  l32i    a6, a2, UI_OFF_PAGE_IDX
+    bltu    a6, a7, 6f
+    movi    a6, 0
+6:  l32i    a8, a2, UI_OFF_STAT
+    movi    a9, 0xFE
+    bne     a8, a9, 7f
+    movi    a6, 6
+7:
+    /* Header: clean flush-left Title + BLE (Companion) + flush-right Volts */
+    beqz    a4, 11f
+    mov     a10, a5; movi a11, 90; movi a12, 0; call8 ui_icon_ble
+11:
+    l32i    a8, a2, UI_OFF_BATT_MV
+    bnez    a8, 12f
+    beqz    a3, 13f
+    l16ui   a8, a3, NODE_OFF_BATT_MV
+    bnez    a8, 12f
+13: movi    a8, 4050
+12: s32i    a8, sp, 96
+    mov     a10, sp; mov a11, a8; movi a12, 0; call8 ui_fmt_volts
+    mov     a10, a5; movi a11, 127; movi a12, 2; mov a13, sp; call8 ui_str_right
 
-    /* Draw Russian page title at (0, 2) */
-    mov     a10, a5
-    movi    a11, 0
-    movi    a12, 2
-    call8   ui_draw_utf8
-
-    /* Format battery voltage "X.XXВ" at top-right (x=96, y=2) */
-    l32i    a10, a2, UI_OFF_BATT_MV
-    bnez    a10, .Luir_batt_ok
-    beqz    a3, .Luir_bar
-    l16ui   a10, a3, NODE_OFF_BATT_MV
-    beqz    a10, .Luir_bar
-.Luir_batt_ok:
-    movi    a11, 1000
-    call8   xt_udiv32               /* a10 = V, a11 = rem mV */
-    addi    a8, a10, '0'
-    s8i     a8, sp, 0
-    movi    a8, '.'
-    s8i     a8, sp, 1
-    mov     a10, a11
-    movi    a11, 100
-    call8   xt_udiv32               /* a10 = tenths, a11 = rem */
-    addi    a8, a10, '0'
-    s8i     a8, sp, 2
-    mov     a10, a11
-    movi    a11, 10
-    call8   xt_udiv32               /* a10 = hundredths */
-    addi    a8, a10, '0'
-    s8i     a8, sp, 3
-    /* Append Cyrillic 'В' (0xD0 0x92) + NUL */
-    movi    a8, 0xD0; s8i a8, sp, 4
-    movi    a8, 0x92; s8i a8, sp, 5
-    movi    a8, 0;    s8i a8, sp, 6
-
-    mov     a10, a5
-    movi    a11, 96
-    movi    a12, 2
-    mov     a13, sp
-    call8   ui_draw_utf8
-
-.Luir_bar:
-    /* Draw horizontal divider at y=13 across x=0..127 (page 1 bit 5 = 0x20) */
-    movi    a8, 128
-    add     a8, a5, a8              /* page 1 start */
-    movi    a9, 128
-.Luir_hline:
-    l8ui    a10, a8, 0
-    movi    a11, 0x20
-    or      a10, a10, a11
-    s8i     a10, a8, 0
-    addi    a8, a8, 1
-    addi    a9, a9, -1
-    bnez    a9, .Luir_hline
-
-    /* Thicken active page indicator on y=14 (page 1 bit 6 = 0x40) */
-    slli    a10, a6, 7              /* page_idx * 128 */
-    mov     a11, a7                 /* page_count */
-    call8   xt_udiv32
-    mov     a4, a10                 /* x_start */
-    addi    a10, a6, 1
-    slli    a10, a10, 7
-    mov     a11, a7
-    call8   xt_udiv32
-    mov     a7, a10                 /* x_end */
-    movi    a8, 128
-    add     a8, a5, a8              /* page 1 base */
-.Luir_ind:
-    bgeu    a4, a7, .Luir_body
-    add     a9, a8, a4
-    l8ui    a10, a9, 0
-    movi    a11, 0x40
-    or      a10, a10, a11
-    s8i     a10, a9, 0
-    addi    a4, a4, 1
-    j       .Luir_ind
-
-.Luir_body:
-    /* Draw node name on row y=22 if node != NULL */
-    beqz    a3, .Luir_done
-    mov     a10, a5
-    movi    a11, 0
-    movi    a12, 22
+    movi    a8, 6; beq a6, a8, .Lxt_t_ota
+    bnez    a6, .Lxt_t_tbl
+    beqz    a3, .Lxt_t_tbl
     addi    a13, a3, NODE_OFF_NAME
-    call8   ui_draw_utf8
+    l8ui    a8, a13, 0; bnez a8, .Lxt_t_draw
+.Lxt_t_tbl:
+    mov     a8, a6; movi a9, 6; bltu a8, a9, 14f; movi a8, 0
+14: movi    a9, .Lui_rptr_titles; beqz a4, 15f; movi a9, .Lui_comp_titles
+15: addx4   a9, a8, a9; l32i a13, a9, 0
+    j       .Lxt_t_draw
+.Lxt_t_ota:
+    movi    a13, .Lt_ota
+.Lxt_t_draw:
+    mov     a10, a5; movi a11, 1; movi a15, (96 << 8) | 1
+    beqz    a4, 16f
+    movi    a15, (88 << 8) | 1
+16: movi    a12, 2; movi a14, 1; call8 ui_draw_str_ex
 
-.Luir_done:
+    mov     a10, a5; movi a11, 0; movi a12, 10; movi a13, 128; movi a14, 1; movi a15, 1; call8 ui_fill_rect
+    movi    a8, 6; bgeu a6, a8, 17f
+    slli    a10, a6, 7; mov a11, a7; call8 xt_udiv32
+    s32i    a10, sp, 100
+    addi    a10, a6, 1; slli a10, a10, 7; mov a11, a7; call8 xt_udiv32
+    l32i    a11, sp, 100
+    sub     a13, a10, a11
+    mov     a10, a5; movi a12, 11; movi a14, 1; movi a15, 1; call8 ui_fill_rect
+17:
+    movi    a8, 6; beq a6, a8, .Lxt_ota
+    beqz    a4, .Lxt_rptr
+
+    beqz    a6, .Lxt_cp0
+    movi    a8, 1; beq a6, a8, .Lxt_cp1
+    movi    a8, 2; beq a6, a8, .Lxt_nb
+    movi    a8, 3; beq a6, a8, .Lxt_radio
+    movi    a8, 4; beq a6, a8, .Lxt_gps
+    j       .Lxt_adv
+
+.Lxt_cp0: /* Companion Home: Calm vertically centered Envelope + 2x Unread */
+    mov     a10, a5; movi a11, 43; movi a12, 27; movi a13, 3; call8 ui_icon_env
+    mov     a10, sp; movi a11, 3; call8 ui_fmt_u32
+    mov     a10, a5; movi a11, 75; movi a12, 28; mov a13, sp; movi a14, 1; movi a15, (126 << 8) | 2
+    call8   ui_draw_str_ex
+    j       .Lxt_dots
+
+.Lxt_cp1:
+    mov     a10, a5; movi a11, 2; movi a12, 15; movi a13, .Ls_def_chan; call8 ui_str_fg
+    mov     a10, a5; movi a11, 126; movi a12, 15; movi a13, .Ls_2m; call8 ui_str_right
+    mov     a10, a5; movi a11, 0; movi a12, 27; movi a13, 2; movi a14, 22; movi a15, 1; call8 ui_fill_rect
+    mov     a10, a5; movi a11, 5; movi a12, 27; movi a13, .Ls_def_msg1; call8 ui_str_fg
+    mov     a10, a5; movi a11, 5; movi a12, 39; movi a13, .Ls_def_msg2; call8 ui_str_fg
+    j       .Lxt_dots
+
+.Lxt_nb:
+    mov     a10, a5; movi a11, 64; movi a12, 31; movi a13, .Ls_pusto; call8 ui_str_ctr
+    j       .Lxt_dots
+
+.Lxt_radio: /* Companion Radio (Exclusive place for Freq/Power/SF/BW/CR/RSSI) */
+    movi    a11, 868731000
+    beqz    a3, 1f; l32i a8, a3, NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ; beqz a8, 1f; mov a11, a8
+1:  mov     a10, sp; call8 ui_fmt_freq_mhz
+    movi    a11, .Ls_sp_mhz; call8 ui_fmt_cstr
+    movi    a11, 22
+    beqz    a3, 2f; l8ui a11, a3, NODE_OFF_RADIO + RCFG_OFF_TX_POWER; slli a11, a11, 24; srai a11, a11, 24
+2:  addi    a10, sp, 48; call8 ui_fmt_i32
+    movi    a11, .Ls_sp_dbm; call8 ui_fmt_cstr
+    mov     a10, a5; movi a11, 15; mov a12, sp; addi a13, sp, 48; call8 ui_kv_row
+
+    mov     a10, sp; movi a11, .Ls_sf; call8 ui_fmt_cstr
+    movi    a11, 7; beqz a3, 3f; l8ui a8, a3, NODE_OFF_RADIO + RCFG_OFF_SF; beqz a8, 3f; mov a11, a8
+3:  call8   ui_fmt_u32; movi a11, .Ls_dot_bw; call8 ui_fmt_cstr
+    movi    a11, 62500; beqz a3, 4f; l32i a8, a3, NODE_OFF_RADIO + RCFG_OFF_BW_HZ; beqz a8, 4f; mov a11, a8
+4:  call8   ui_fmt_bw_khz; movi a11, .Ls_dot_cr; call8 ui_fmt_cstr
+    movi    a11, 5; beqz a3, 5f; l8ui a8, a3, NODE_OFF_RADIO + RCFG_OFF_CR; beqz a8, 5f; mov a11, a8
+5:  call8   ui_fmt_u32
+    mov     a10, a5; movi a11, 1; movi a12, 27; mov a13, sp; call8 ui_str_fg
+
+    addi    a10, sp, 48; movi a11, 0; beqz a3, 6f; l32i a11, a3, NODE_OFF_RX_COUNT
+6:  call8   ui_fmt_u32; movi a11, '/'; call8 ui_fmt_chr
+    movi    a11, 0; beqz a3, 7f; l32i a11, a3, NODE_OFF_TX_COUNT
+7:  call8   ui_fmt_u32
+    mov     a10, a5; movi a11, 39; movi a12, .Ls_rssi_rxtx_s; addi a13, sp, 48; call8 ui_kv_row
+    j       .Lxt_dots
+
+.Lxt_gps:
+    mov     a10, a5; movi a11, 15; movi a12, 17; movi a13, .Ls_gps_fix; call8 ui_str_fg
+    mov     a10, a5; movi a11, 1;  movi a12, 31; movi a13, .Ls_gps_coords; call8 ui_str_fg
+    mov     a10, a5; movi a11, 0;  movi a12, 49; movi a13, .Ls_act_gps; call8 ui_hold_pill
+    j       .Lxuir_done
+
+.Lxt_adv:
+    mov     a10, a5; movi a11, 14; movi a12, 17; movi a13, .Ls_adv_local; call8 ui_str_fg
+    mov     a10, a5; movi a11, 14; movi a12, 29; movi a13, .Ls_adv_0hop; call8 ui_str_fg
+    mov     a10, a5; movi a11, 0; movi a12, 49; movi a13, .Ls_act_send; call8 ui_hold_pill
+    j       .Lxuir_done
+
+.Lxt_rptr:
+    beqz    a6, .Lxt_rp0
+    movi    a8, 1; beq a6, a8, .Lxt_nb
+    movi    a8, 2; beq a6, a8, .Lxt_rp2
+    movi    a8, 3; beq a6, a8, .Lxt_rp3
+    j       .Lxt_rp4
+
+.Lxt_rp0: /* Repeater Home: Node Passport (ID #3FA2, Uptime, Build OMCASM v1.18) */
+    addi    a10, sp, 48; movi a11, '#'; call8 ui_fmt_chr
+    beqz    a3, 1f
+    addi    a11, a3, NODE_OFF_PUB_KEY; movi a12, 2; call8 ui_fmt_hex; j 2f
+1:  movi    a11, .Ls_def_idhex; call8 ui_fmt_cstr
+2:  mov     a10, a5; movi a11, 16; movi a12, .Ls_lbl_id; addi a13, sp, 48; call8 ui_kv_row
+
+    movi    a11, 264000000
+    beqz    a3, 3f; l32i a8, a3, NODE_OFF_UPTIME_MS; beqz a8, 3f; mov a11, a8
+3:  addi    a10, sp, 48; call8 ui_fmt_uptime
+    mov     a10, a5; movi a11, 29; movi a12, .Ls_lbl_up; addi a13, sp, 48; call8 ui_kv_row
+
+    mov     a10, a5; movi a11, 42; movi a12, .Ls_lbl_fw; movi a13, .Ls_fw_passport; call8 ui_kv_row
+    j       .Lxt_dots
+
+.Lxt_rp2:
+    addi    a10, sp, 48; movi a11, 0; beqz a3, 1f; l32i a11, a3, NODE_OFF_RX_COUNT
+1:  call8   ui_fmt_u32; mov a10, a5; movi a11, 15; movi a12, .Ls_lbl_rx; addi a13, sp, 48; call8 ui_kv_row
+    addi    a10, sp, 48; movi a11, 0; beqz a3, 2f; l32i a11, a3, NODE_OFF_TX_COUNT
+2:  call8   ui_fmt_u32; mov a10, a5; movi a11, 26; movi a12, .Ls_lbl_tx; addi a13, sp, 48; call8 ui_kv_row
+    addi    a10, sp, 48; movi a11, 0; beqz a3, 3f; l32i a11, a3, NODE_OFF_FWD_COUNT
+3:  call8   ui_fmt_u32; mov a10, a5; movi a11, 37; movi a12, .Ls_lbl_fwd; addi a13, sp, 48; call8 ui_kv_row
+    addi    a10, sp, 48; movi a11, 0; beqz a3, 4f; l32i a11, a3, NODE_OFF_ERR_COUNT
+4:  call8   ui_fmt_u32; mov a10, a5; movi a11, 48; movi a12, .Ls_lbl_crc; addi a13, sp, 48; call8 ui_kv_row
+    j       .Lxt_dots
+
+.Lxt_rp3: /* Repeater Radio (ONLY place for Freq, SF/CR/BW, TX dBm & Noise) */
+    movi    a11, 868731000
+    beqz    a3, 1f; l32i a8, a3, NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ; beqz a8, 1f; mov a11, a8
+1:  mov     a10, sp; call8 ui_fmt_freq_mhz
+    mov     a10, a5; movi a11, 1; movi a12, 15; mov a13, sp; movi a14, 1; movi a15, (100 << 8) | 2
+    call8   ui_draw_str_ex
+    addi    a11, a10, 2; mov a10, a5; movi a12, 21; movi a13, .Ls_mhz; call8 ui_str_fg
+
+    mov     a10, sp; movi a11, .Ls_sf; call8 ui_fmt_cstr
+    movi    a11, 7; beqz a3, 2f; l8ui a8, a3, NODE_OFF_RADIO + RCFG_OFF_SF; beqz a8, 2f; mov a11, a8
+2:  call8   ui_fmt_u32; movi a11, .Ls_dot_cr; call8 ui_fmt_cstr
+    movi    a11, 5; beqz a3, 3f; l8ui a8, a3, NODE_OFF_RADIO + RCFG_OFF_CR; beqz a8, 3f; mov a11, a8
+3:  call8   ui_fmt_u32; movi a11, .Ls_dot_bw; call8 ui_fmt_cstr
+    movi    a11, 62500; beqz a3, 4f; l32i a8, a3, NODE_OFF_RADIO + RCFG_OFF_BW_HZ; beqz a8, 4f; mov a11, a8
+4:  call8   ui_fmt_bw_khz
+    mov     a10, a5; movi a11, 1; movi a12, 33; mov a13, sp; call8 ui_str_fg
+
+    movi    a11, 22
+    beqz    a3, 5f; l8ui a11, a3, NODE_OFF_RADIO + RCFG_OFF_TX_POWER; slli a11, a11, 24; srai a11, a11, 24
+5:  mov     a10, sp; call8 ui_fmt_i32; movi a11, .Ls_sp_dbm; call8 ui_fmt_cstr
+    mov     a10, a5; movi a11, 45; mov a12, sp; movi a13, .Ls_noise_112; call8 ui_kv_row
+    j       .Lxt_dots
+
+.Lxt_rp4: /* Repeater System / Power Saving (NO Batt V, NO Uptime!) */
+    mov     a10, a5; movi a11, 16; movi a12, .Ls_lbl_powersave; movi a13, .Ls_val_sleep_full; call8 ui_kv_row
+    mov     a10, a5; movi a11, 30; movi a12, .Ls_lbl_duty; movi a13, .Ls_val_duty10; call8 ui_kv_row
+    mov     a10, a5; movi a11, 0; movi a12, 49; movi a13, .Ls_act_ble_win; call8 ui_hold_pill
+    j       .Lxuir_done
+
+.Lxt_ota:
+    mov     a10, a5; movi a11, 15; movi a12, .Ls_ota_hdr; movi a13, .Ls_83pct; call8 ui_kv_row
+    mov     a10, a5; movi a11, 0; movi a12, 28; movi a13, 128; movi a14, 12; movi a15, 1; call8 ui_stroke_round
+    mov     a10, a5; movi a11, 3; movi a12, 31; movi a13, 101; movi a14, 6; movi a15, 1; call8 ui_fill_rect
+    mov     a10, a5; movi a11, 45; movi a12, .Ls_39_47kb; movi a13, .Ls_omcasm; call8 ui_kv_row
+
+.Lxt_dots:
+    mov     a10, a5; mov a11, a6; mov a12, a7
+    bltu    a11, a12, 1f; addi a11, a12, -1
+1:  call8   ui_dots
+
+.Lxuir_done:
     movi    a2, 1
     retw.n
 
-.Luir_off:
+.Lxuir_off:
     movi    a2, 0
     retw.n
     .size mc_ui_render, .-mc_ui_render
