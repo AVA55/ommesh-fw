@@ -15,7 +15,10 @@
 .equ NODE_FLAG_ADVERT_PENDING,  0x0100
 .equ NODE_FLAG_REBOOT_PENDING,  0x0200
 .equ NODE_FLAG_RADIO_DIRTY,     0x0400
-.equ NODE_FLAG_ADVERT_FLOOD,    0x0800
+
+.weak g_ui_ota_src
+.weak g_rptr_ts_tx_ready
+.weak g_rptr_ts_tx_pkt
 
 .equ NODE_OFF_AIRTIME_FACTOR,   1005    /* u8 (0 -> default 1; 1..99) */
 
@@ -113,6 +116,11 @@
 .align 2
 .Lrep_node:         .space NODE_STRUCT_SIZE
 .Lrep_pkt:          .space PKT_STRUCT_SIZE
+.Lrep_reply_pkt:    .space PKT_STRUCT_SIZE
+.Lrep_ack_pkt:      .space PKT_STRUCT_SIZE
+.Lrep_orig_plen:    .byte 0
+.Lrep_fwd_plen:     .byte 0
+.balign 4
 .Lrep_raw:          .space 260
 .Lrep_cli_in:       .space 128
 .Lrep_cli_out:      .space 256
@@ -813,7 +821,14 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     bltu    t3, t4, .Lrrx_chk_ts
     li      t4, REQ_TYPE_OTA_MANIFEST
     bgtu    t3, t4, .Lrrx_chk_ts
-    la      a0, .Lrep_ota_sess
+    la      t0, g_ui_ota_src
+    beqz    t0, 1f
+    li      t4, 'L'; sb t4, 0(t0)
+    li      t4, 'o'; sb t4, 1(t0)
+    li      t4, 'R'; sb t4, 2(t0)
+    li      t4, 'a'; sb t4, 3(t0)
+    sb      zero, 4(t0)
+1:  la      a0, .Lrep_ota_sess
     mv      a1, t3
     addi    a2, s1, (PKT_OFF_PAYLOAD + 1)
     addi    a3, t2, -1
@@ -898,7 +913,13 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     bltu    t3, t4, .Lrdb_chk_devq
     li      t4, REQ_TYPE_OTA_MANIFEST
     bgtu    t3, t4, .Lrdb_chk_devq
-    la      t4, (.Lrep_bin_out + 3)
+    la      t0, g_ui_ota_src
+    beqz    t0, 1f
+    li      t4, 'U'; sb t4, 0(t0)
+    li      t4, 'S'; sb t4, 1(t0)
+    li      t4, 'B'; sb t4, 2(t0)
+    sb      zero, 3(t0)
+1:  la      t4, (.Lrep_bin_out + 3)
     sb      t3, 0(t4)
     la      a0, .Lrep_ota_sess
     mv      a1, t3
@@ -968,7 +989,13 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     la      t4, .Lrep_ble_active
     lw      t4, 0(t4)
     beqz    t4, .Lrdb_done
-    la      a0, .Lrep_ble_host
+    la      t0, g_ui_ota_src
+    beqz    t0, 1f
+    li      t4, 'B'; sb t4, 0(t0)
+    li      t4, 'L'; sb t4, 1(t0)
+    li      t4, 'E'; sb t4, 2(t0)
+    sb      zero, 3(t0)
+1:  la      a0, .Lrep_ble_host
     addi    a1, t2, 1
     addi    a2, s1, -1
     la      a3, (.Lrep_bin_out + 3)
@@ -1195,18 +1222,75 @@ app_main:
     lbu     t0, 1(sp)
     sb      t0, PKT_OFF_RSSI(s1)
 
+    lbu     t0, PKT_OFF_PATH_LEN(s1)
+    la      t1, .Lrep_orig_plen
+    sb      t0, 0(t1)
+
+    /* Deduplicate & route received packet first */
+    mv      a0, s0
+    mv      a1, s1
+    call    mc_mesh_route_rx
+    beqz    a0, .Lrep_serial_poll
+    mv      s5, a0                      /* save route action */
+
+    lbu     t0, PKT_OFF_PATH_LEN(s1)
+    la      t1, .Lrep_fwd_plen
+    sb      t0, 0(t1)
+    la      t1, .Lrep_orig_plen
+    lbu     t0, 0(t1)
+    sb      t0, PKT_OFF_PATH_LEN(s1)
+
     /* Phase 2 RX checks: noise floor, region filter, timesync, room, OTA */
     mv      a0, s0
     mv      a1, s1
     call    .Lrep_rx_phase2
     beqz    a0, .Lrep_serial_poll
 
-    /* Route received packet */
+    /* Over-the-Air Admin Login, CLI, Status/Telemetry/MCRS REQ & Node Discover */
     mv      a0, s0
     mv      a1, s1
-    call    mc_mesh_route_rx
+    la      a2, .Lrep_reply_pkt
+    la      a3, .Lrep_ack_pkt
+    call    mc_repeater_rx_admin_pkt
+    beqz    a0, .Lrep_restore_fwd
+
+    /* Transmit admin ACK if generated */
+    la      t0, .Lrep_ack_pkt
+    lhu     t1, PKT_OFF_PAYLOAD_LEN(t0)
+    beqz    t1, .Lrep_chk_adm_reply
+    mv      a0, t0
+    mv      a1, s2
+    call    mc_packet_encode
+    blez    a0, .Lrep_chk_adm_reply
+    mv      a1, a0
+    mv      a0, s2
+    call    lr2021_tx
+    call    lr2021_set_rx
+
+.Lrep_chk_adm_reply:
+    la      t0, .Lrep_reply_pkt
+    lhu     t1, PKT_OFF_PAYLOAD_LEN(t0)
+    beqz    t1, .Lrep_serial_poll
+    mv      a0, t0
+    mv      a1, s2
+    call    mc_packet_encode
+    blez    a0, .Lrep_serial_poll
+    mv      a1, a0
+    mv      a0, s2
+    call    lr2021_tx
+    bnez    a0, 1f
+    lw      t0, NODE_OFF_TX_COUNT(s0)
+    addi    t0, t0, 1
+    sw      t0, NODE_OFF_TX_COUNT(s0)
+1:  call    lr2021_set_rx
+    j       .Lrep_serial_poll
+
+.Lrep_restore_fwd:
+    la      t1, .Lrep_fwd_plen
+    lbu     t0, 0(t1)
+    sb      t0, PKT_OFF_PATH_LEN(s1)
     li      t0, ROUTE_FORWARD_FLOOD
-    bltu    a0, t0, .Lrep_serial_poll
+    bltu    s5, t0, .Lrep_serial_poll
 
     /* Adapt coding rate margin dynamically from RX SNR */
     addi    a0, s0, NODE_OFF_RADIO
@@ -1452,6 +1536,22 @@ app_main:
     li      s3, 0
 
 .Lrep_flags_check:
+    /* Transmit pending TimeSync request packet if triggered by CLI */
+    la      t0, g_rptr_ts_tx_ready
+    beqz    t0, .Lrep_chk_flags_word
+    lw      t1, 0(t0)
+    beqz    t1, .Lrep_chk_flags_word
+    sw      zero, 0(t0)
+    la      a0, g_rptr_ts_tx_pkt
+    mv      a1, s2
+    call    mc_packet_encode
+    blez    a0, .Lrep_chk_flags_word
+    mv      a1, a0
+    mv      a0, s2
+    call    lr2021_tx
+    call    lr2021_set_rx
+
+.Lrep_chk_flags_word:
     lhu     s5, NODE_OFF_FLAGS(s0)
 
     /* Radio config updated? */

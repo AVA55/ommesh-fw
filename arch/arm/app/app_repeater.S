@@ -19,6 +19,7 @@
     .equ BCFG_BOARD_ID,         0
     .equ BCFG_RADIO_FLAGS,      1
     .equ BCFG_TX_POWER,         2
+    .equ BCFG_DISP_TYPE,        3
     .equ BCFG_BTN_PIN,          20
     .equ BCFG_FLASH_ADDR,       48
     .equ BCFG_FLASH_SIZE,       52
@@ -67,7 +68,7 @@ g_ui_st:        .space 24
 g_sensor_raw:   .space 48
 g_telem_buf:    .space 384
     .balign 4
-g_ota_work_buf: .space 163840
+g_ota_work_buf: .space 147456
 g_ota_apply_len:.word 0
 g_rptr_trial:   .word 0
 g_rptr_reply_link: .word 0
@@ -619,7 +620,22 @@ _rptr_dispatch_frame:
     blo     .Ldf_chk_devq
     cmp     r7, #REQ_TYPE_OTA_MANIFEST
     bhi     .Ldf_chk_devq
-    strb    r7, [r5, #3]
+    ldr     r0, =g_ui_ota_src
+    cmp     r0, #0
+    beq     10f
+    ldr     r1, =g_rptr_reply_link; ldr r1, [r1]
+    cmp     r1, #0
+    beq     11f
+    movs    r1, #'B'; strb r1, [r0, #0]
+    movs    r1, #'L'; strb r1, [r0, #1]
+    movs    r1, #'E'; strb r1, [r0, #2]
+    movs    r1, #0;   strb r1, [r0, #3]
+    b       10f
+11: movs    r1, #'U'; strb r1, [r0, #0]
+    movs    r1, #'S'; strb r1, [r0, #1]
+    movs    r1, #'B'; strb r1, [r0, #2]
+    movs    r1, #0;   strb r1, [r0, #3]
+10: strb    r7, [r5, #3]
     adds    r0, r5, #4
     str     r0, [sp, #0]            /* out */
     movw    r0, #255
@@ -629,6 +645,24 @@ _rptr_dispatch_frame:
     adds    r2, r4, #4              /* in = body + 1 */
     subs    r3, r6, #1              /* in_len */
     bl      mc_ota_handle_req
+    push    {r0}
+    cmp     r7, #REQ_TYPE_OTA_DATA
+    bne     12f
+    ldr     r1, =g_ota_sess
+    ldr     r1, [r1, #44]           /* OS_RECEIVED_CNT */
+    tst     r1, #15
+    bne     13f
+12: bl      hal_millis
+    mov     r2, r0
+    ldr     r0, =g_ui_st
+    ldr     r1, =g_node_state
+    ldr     r3, =g_ui_fb
+    bl      mc_ui_render
+    cmp     r0, #0
+    beq     13f
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
+13: pop     {r0}
     cmp     r0, #0
     beq     .Ldf_done
     adds    r0, r0, #1
@@ -914,8 +948,8 @@ app_main:
     mov     r2, r5
     bl      mc_ota_init
     ldr     r0, =g_ota_sess
-    ldr     r1, =163840
-    str     r1, [r0, #228]          /* OS_SCRATCH_CAP = 160 KB */
+    ldr     r1, =147456
+    str     r1, [r0, #228]          /* OS_SCRATCH_CAP = 144 KB */
     ldr     r1, =g_ota_work_buf
     str     r1, [r0, #232]          /* OS_SCRATCH_BUF */
 
@@ -1073,6 +1107,21 @@ app_main:
     ldr     r0, =.Ls_disp_rptr
     movs    r1, #13
     bl      hal_display_status
+    /* Enable interactive OTA confirmation prompt on real display+button boards (not headless QEMU sim) */
+    ldr     r0, =g_nrf_sim_flash_ptr
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     1f
+    ldrb    r0, [r5, #BCFG_DISP_TYPE]
+    cmp     r0, #0
+    beq     1f
+    ldrb    r0, [r5, #BCFG_BTN_PIN]
+    cmp     r0, #0xFF
+    beq     1f
+    ldr     r0, =g_ui_ota_prompt_en
+    movs    r1, #1
+    str     r1, [r0]
+1:
     ldr     r0, =g_ui_st
     movs    r1, #1
     strb    r1, [r0, #0]

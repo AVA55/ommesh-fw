@@ -96,6 +96,23 @@ def run_qemu_suites():
             "arch/arm/radio/sx1262.S", "tests/arm/mock_hal.S",
             "tests/arm/test_rs_ext.S",
         ]),
+        ("arm-proto-parity", "arm", [
+            "arch/arm/crypto/sha256.S", "arch/arm/crypto/aes128.S",
+            "arch/arm/crypto/sha512.S", "arch/arm/crypto/ed25519.S",
+            "arch/arm/core/packet.S", "arch/arm/core/advert.S",
+            "arch/arm/core/radio_math.S", "arch/arm/core/mesh.S",
+            "arch/arm/core/repeater.S", "arch/arm/core/companion.S",
+            "arch/arm/proto/mcrs_ext.S", "arch/arm/proto/region_room.S",
+            "arch/arm/proto/storage_fs.S",
+            "arch/arm/ota/inflate.S", "arch/arm/ota/release.S",
+            "arch/arm/ota/inplace.S", "arch/arm/ota/ota.S",
+            "arch/arm/radio/sx1262.S", "tests/arm/mock_hal.S",
+            "tests/arm/test_proto_parity.S",
+        ]),
+        ("arm-ui-ota", "arm", [
+            "arch/arm/proto/sensors_gps_ui.S",
+            "tests/arm/test_ui_ota.S",
+        ]),
         # --- RISC-V RV32IMAC (ESP32-C6) ---
         ("rv32-crypto", "rv32", [
             "arch/rv32/crypto/sha256.S", "arch/rv32/crypto/aes128.S",
@@ -135,6 +152,23 @@ def run_qemu_suites():
             "arch/rv32/radio/lr2021.S",
             "tests/rv32/test_rs_ext.S",
         ]),
+        ("rv32-proto-parity", "rv32", [
+            "arch/rv32/crypto/sha256.S", "arch/rv32/crypto/aes128.S",
+            "arch/rv32/crypto/sha512.S", "arch/rv32/crypto/ed25519.S",
+            "arch/rv32/core/packet.S", "arch/rv32/core/advert.S",
+            "arch/rv32/core/radio_math.S", "arch/rv32/core/mesh.S",
+            "arch/rv32/core/repeater.S", "arch/rv32/core/companion.S",
+            "arch/rv32/proto/mcrs_ext.S", "arch/rv32/proto/region_room.S",
+            "arch/rv32/proto/storage_fs.S",
+            "arch/rv32/ota/inflate.S", "arch/rv32/ota/release.S",
+            "arch/rv32/ota/inplace.S", "arch/rv32/ota/ota.S",
+            "arch/rv32/radio/lr2021.S", "tests/rv32/mock_hal.S",
+            "tests/rv32/test_proto_parity.S",
+        ]),
+        ("rv32-ui-ota", "rv32", [
+            "arch/rv32/proto/sensors_gps_ui.S",
+            "tests/rv32/test_ui_ota.S",
+        ]),
         # --- Xtensa LX7 (ESP32-S3) ---
         ("xtensa-crypto", "xtensa", [
             "arch/xtensa/crypto/sha256.S", "arch/xtensa/crypto/aes128.S",
@@ -172,6 +206,23 @@ def run_qemu_suites():
             "arch/xtensa/proto/mcrs_ext.S", "arch/xtensa/proto/region_room.S",
             "arch/xtensa/proto/storage_fs.S", "arch/xtensa/proto/sensors_gps_ui.S",
             "tests/xtensa/test_rs_ext.S",
+        ]),
+        ("xtensa-proto-parity", "xtensa", [
+            "arch/xtensa/crypto/sha256.S", "arch/xtensa/crypto/aes128.S",
+            "arch/xtensa/crypto/sha512.S", "arch/xtensa/crypto/ed25519.S",
+            "arch/xtensa/core/packet.S", "arch/xtensa/core/advert.S",
+            "arch/xtensa/core/radio_math.S", "arch/xtensa/core/mesh.S",
+            "arch/xtensa/core/repeater.S", "arch/xtensa/core/companion.S",
+            "arch/xtensa/proto/mcrs_ext.S", "arch/xtensa/proto/region_room.S",
+            "arch/xtensa/proto/storage_fs.S",
+            "arch/xtensa/ota/inflate.S", "arch/xtensa/ota/release.S",
+            "arch/xtensa/ota/inplace.S", "arch/xtensa/ota/ota.S",
+            "arch/xtensa/radio/sx1262.S", "tests/xtensa/mock_hal.S",
+            "tests/xtensa/test_proto_parity.S",
+        ]),
+        ("xtensa-ui-ota", "xtensa", [
+            "arch/xtensa/proto/sensors_gps_ui.S",
+            "tests/xtensa/test_ui_ota.S",
         ]),
     ]
     total_pass = 0

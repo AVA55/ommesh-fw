@@ -14,7 +14,6 @@
 .equ NODE_FLAG_ADVERT_PENDING,  0x0100
 .equ NODE_FLAG_REBOOT_PENDING,  0x0200
 .equ NODE_FLAG_RADIO_DIRTY,     0x0400
-.equ NODE_FLAG_ADVERT_FLOOD,    0x0800
 
 /* Phase 2 per-node config fields inside NodeState._pad (996..1015) */
 .equ NODE_OFF_SEEN_SIZE,        1002    /* u16 (0 -> default 160; 160..512) */
@@ -30,6 +29,10 @@ g_rptr_cli_sender_ts: .space 4
 g_rptr_ts_tx_pkt:   .space PKT_STRUCT_SIZE
 .globl g_rptr_ts_tx_ready
 g_rptr_ts_tx_ready: .space 4
+.globl g_rptr_admin_cnt
+g_rptr_admin_cnt:   .space 4
+.globl g_rptr_admin_acl
+g_rptr_admin_acl:   .space (16 * 40)
 
 .section .rodata.repeater_cli, "a", @progbits
 .Lstr_ver:          .asciz "v1.18.0-asm"
@@ -1483,6 +1486,16 @@ mc_repeater_load_mcrs_flash:
 2:  add     a2, t1, t3; lbu a2, 0(a2); add t4, t6, t3; sb a2, 0(t4)
     addi    t3, t3, 1; li a3, 32; bltu t3, a3, 2b
     sb      t2, 39(t6)
+    addi    sp, sp, -16
+    sw      t5, 0(sp)
+    sw      t6, 4(sp)
+    mv      a0, t6
+    mv      a1, t2
+    li      a2, 0
+    call    mc_repeater_acl_upsert
+    lw      t5, 0(sp)
+    lw      t6, 4(sp)
+    addi    sp, sp, 16
     addi    t6, t6, NEIGHBOR_STRIDE
     addi    t5, t5, 1
 3:  addi    s6, s6, 136
@@ -1554,3 +1567,549 @@ mc_repeater_load_mcrs_flash:
 1:  mv      a0, t4; ret
 2:  li      a0, -1; ret
 .size mc_repeater_load_mcrs_flash, .-mc_repeater_load_mcrs_flash
+
+/* ============================================================================
+ * Over-the-Air Admin Login, CLI, Status/Telemetry/MCRS REQ & Node Discover
+ * ============================================================================ */
+.weak mc_pass_throttle_check
+.weak mc_mcrs_handle_cmd
+
+.section .text.mc_repeater_admin_air, "ax", @progbits
+.balign 4
+.globl mc_repeater_acl_upsert
+.type mc_repeater_acl_upsert, @function
+mc_repeater_acl_upsert:
+    beqz    a0, .Lrau_done
+    la      t0, g_rptr_admin_cnt
+    lw      t1, 0(t0)
+    la      t2, g_rptr_admin_acl
+    li      t3, 0
+.Lrau_find:
+    bgeu    t3, t1, .Lrau_add
+    li      t4, 0
+1:  add     t5, t2, t4; lbu t5, 0(t5)
+    add     t6, a0, t4; lbu t6, 0(t6)
+    bne     t5, t6, .Lrau_next
+    addi    t4, t4, 1
+    li      t5, 32
+    bltu    t4, t5, 1b
+    j       .Lrau_write
+.Lrau_next:
+    addi    t2, t2, 40
+    addi    t3, t3, 1
+    j       .Lrau_find
+.Lrau_add:
+    li      t4, 16
+    bgeu    t1, t4, .Lrau_slot0
+    addi    t3, t1, 1
+    sw      t3, 0(t0)
+    j       .Lrau_cp
+.Lrau_slot0:
+    la      t2, g_rptr_admin_acl
+.Lrau_cp:
+    li      t4, 0
+2:  add     t5, a0, t4; lbu t5, 0(t5)
+    add     t6, t2, t4; sb  t5, 0(t6)
+    addi    t4, t4, 1
+    li      t5, 32
+    bltu    t4, t5, 2b
+.Lrau_write:
+    sb      a1, 32(t2)
+    sw      a2, 36(t2)
+.Lrau_done:
+    ret
+.size mc_repeater_acl_upsert, .-mc_repeater_acl_upsert
+
+/* u32 mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,
+ *                              Packet *out_reply_pkt, Packet *out_ack_pkt) */
+.balign 4
+.globl mc_repeater_rx_admin_pkt
+.type mc_repeater_rx_admin_pkt, @function
+mc_repeater_rx_admin_pkt:
+    /* Frame: 432B (16B aligned):
+     *   sp+0..31    secret32
+     *   sp+32..215  plain_buf (184B)
+     *   sp+216..375 reply_buf (160B)
+     *   sp+376..431 saved ra, s0..s7 */
+    addi    sp, sp, -432
+    sw      ra, 428(sp)
+    sw      s0, 424(sp)
+    sw      s1, 420(sp)
+    sw      s2, 416(sp)
+    sw      s3, 412(sp)
+    sw      s4, 408(sp)
+    sw      s5, 404(sp)
+    sw      s6, 400(sp)
+    sw      s7, 396(sp)
+
+    beqz    a0, .Lrap_ret0
+    beqz    a1, .Lrap_ret0
+    mv      s0, a0                      /* node */
+    mv      s1, a1                      /* pkt */
+    mv      s2, a2                      /* out_reply_pkt */
+    mv      s3, a3                      /* out_ack_pkt */
+    beqz    s2, 1f
+    sh      zero, PKT_OFF_PAYLOAD_LEN(s2)
+1:  beqz    s3, 2f
+    sh      zero, PKT_OFF_PAYLOAD_LEN(s3)
+2:
+    lbu     t0, PKT_OFF_HEADER(s1)
+    srli    t0, t0, MC_PH_TYPE_SHIFT
+    andi    t0, t0, MC_PH_TYPE_MASK
+    li      t1, MC_PT_ANON_REQ; beq t0, t1, .Lrap_anon
+    li      t1, MC_PT_TXT_MSG;  beq t0, t1, .Lrap_txt
+    li      t1, MC_PT_REQ;      beq t0, t1, .Lrap_req
+    li      t1, MC_PT_CONTROL;  beq t0, t1, .Lrap_ctrl
+    j       .Lrap_ret0
+
+/* --- ANON_REQ admin login --- */
+.Lrap_anon:
+    lhu     s4, PKT_OFF_PAYLOAD_LEN(s1)
+    li      t0, 51; bltu s4, t0, .Lrap_ret0
+    li      t0, MC_MAX_PACKET_PAYLOAD; bgtu s4, t0, .Lrap_ret0
+    lbu     t0, PKT_OFF_PAYLOAD(s1)
+    lbu     t1, NODE_OFF_PUB_KEY(s0)
+    bne     t0, t1, .Lrap_ret0
+
+    la      t0, mc_pass_throttle_check
+    beqz    t0, 1f
+    mv      a0, s0
+    lw      a1, NODE_OFF_UPTIME_MS(s0)
+    li      a2, 0
+    jalr    ra, t0, 0
+    beqz    a0, .Lrap_ret0
+1:
+    addi    a0, s0, NODE_OFF_PRV_KEY
+    addi    a1, s1, (PKT_OFF_PAYLOAD + 1)
+    mv      a2, sp
+    call    mc_ed25519_key_exchange
+    beqz    a0, .Lrap_ret0
+
+    mv      a0, sp
+    addi    a1, sp, 32
+    addi    a2, s1, (PKT_OFF_PAYLOAD + 33)
+    addi    a3, s4, -33
+    call    mc_mac_then_decrypt
+    li      t0, 5
+    blt     a0, t0, .Lrap_ret0
+    addi    s5, sp, 32
+    add     t0, s5, a0
+    sb      zero, 0(t0)
+
+    lbu     t0, 4(s5)
+    beqz    t0, 2f
+    li      t1, ' '
+    bltu    t0, t1, .Lrap_ret0
+2:
+    addi    t1, s5, 4
+    addi    t2, s0, NODE_OFF_ADMIN_PASS
+    li      t3, 0
+3:  add     t4, t1, t3; lbu t4, 0(t4)
+    add     t5, t2, t3; lbu t5, 0(t5)
+    bne     t4, t5, .Lrap_bad_pw
+    beqz    t4, .Lrap_login_ok
+    addi    t3, t3, 1
+    li      t6, 16
+    bltu    t3, t6, 3b
+
+.Lrap_bad_pw:
+    la      t0, mc_pass_throttle_check
+    beqz    t0, .Lrap_ret0
+    mv      a0, s0
+    lw      a1, NODE_OFF_UPTIME_MS(s0)
+    li      a2, 1
+    jalr    ra, t0, 0
+    j       .Lrap_ret0
+
+.Lrap_login_ok:
+    addi    a0, s1, (PKT_OFF_PAYLOAD + 1)
+    li      a1, 3
+    li      a2, 0
+    call    mc_repeater_acl_upsert
+
+    beqz    s2, .Lrap_ret1
+    addi    s6, sp, 216
+    lw      t0, NODE_OFF_RTC_SEC(s0)
+    sb      t0, 0(s6)
+    srli    t1, t0, 8;  sb t1, 1(s6)
+    srli    t1, t0, 16; sb t1, 2(s6)
+    srli    t1, t0, 24; sb t1, 3(s6)
+    sb      zero, 4(s6); sb zero, 5(s6)
+    li      t0, 1;  sb t0, 6(s6)
+    li      t0, 3;  sb t0, 7(s6)
+    sb      zero, 8(s6); sb zero, 9(s6); sb zero, 10(s6); sb zero, 11(s6)
+    li      t0, 11; sb t0, 12(s6)
+
+    sw      zero, 0(s2); sw zero, 4(s2); sw zero, 8(s2)
+    mv      a0, sp
+    addi    a1, s2, (PKT_OFF_PAYLOAD + 2)
+    mv      a2, s6
+    li      a3, 13
+    call    mc_encrypt_then_mac
+    beqz    a0, .Lrap_ret1
+    addi    a0, a0, 2
+    sh      a0, PKT_OFF_PAYLOAD_LEN(s2)
+    li      t0, ((MC_PT_RESPONSE << 2) | MC_ROUTE_FLOOD)
+    sb      t0, PKT_OFF_HEADER(s2)
+    lbu     t0, (PKT_OFF_PAYLOAD + 1)(s1)
+    sb      t0, (PKT_OFF_PAYLOAD + 0)(s2)
+    lbu     t0, NODE_OFF_PUB_KEY(s0)
+    sb      t0, (PKT_OFF_PAYLOAD + 1)(s2)
+    j       .Lrap_ret1
+
+/* --- TXT_MSG from ACL admin --- */
+.Lrap_txt:
+    lhu     s4, PKT_OFF_PAYLOAD_LEN(s1)
+    li      t0, 20; bltu s4, t0, .Lrap_ret0
+    li      t0, MC_MAX_PACKET_PAYLOAD; bgtu s4, t0, .Lrap_ret0
+    lbu     t0, (PKT_OFF_PAYLOAD + 0)(s1)
+    lbu     t1, NODE_OFF_PUB_KEY(s0)
+    bne     t0, t1, .Lrap_ret0
+
+    lbu     s5, (PKT_OFF_PAYLOAD + 1)(s1) /* src_hash */
+    la      t0, g_rptr_admin_cnt
+    lw      s6, 0(t0)
+    la      s7, g_rptr_admin_acl
+    li      t0, 0
+.Lrap_acl_lp:
+    bgeu    t0, s6, .Lrap_ret0
+    lbu     t1, 32(s7)
+    li      t2, 3
+    bltu    t1, t2, .Lrap_acl_nxt
+    lbu     t1, 0(s7)
+    bne     t1, s5, .Lrap_acl_nxt
+
+    sw      t0, 388(sp)
+    addi    a0, s0, NODE_OFF_PRV_KEY
+    mv      a1, s7
+    mv      a2, sp
+    call    mc_ed25519_key_exchange
+    beqz    a0, .Lrap_acl_nxt_r
+
+    mv      a0, sp
+    addi    a1, sp, 32
+    addi    a2, s1, (PKT_OFF_PAYLOAD + 2)
+    addi    a3, s4, -2
+    call    mc_mac_then_decrypt
+    lw      t0, 388(sp)
+    li      t1, 6
+    bge     a0, t1, .Lrap_txt_dec
+    j       .Lrap_acl_nxt
+.Lrap_acl_nxt_r:
+    lw      t0, 388(sp)
+.Lrap_acl_nxt:
+    addi    s7, s7, 40
+    addi    t0, t0, 1
+    j       .Lrap_acl_lp
+
+.Lrap_txt_dec:
+    mv      s4, a0                      /* dec_len */
+    addi    s5, sp, 32                  /* plain_buf */
+    lbu     t0, 4(s5)
+    srli    t0, t0, 2
+    li      t1, MC_TXT_TYPE_CLI_COMMAND
+    bgtu    t0, t1, .Lrap_ret0
+    li      t1, MC_TXT_TYPE_SIGNED_PLAIN
+    beq     t0, t1, .Lrap_ret0
+    mv      s6, t0                      /* txt_type */
+
+    lbu     t2, 0(s5)
+    lbu     t1, 1(s5); slli t1, t1, 8;  or t2, t2, t1
+    lbu     t1, 2(s5); slli t1, t1, 16; or t2, t2, t1
+    lbu     t1, 3(s5); slli t1, t1, 24; or t2, t2, t1
+    lw      t3, 36(s7)
+    bltu    t2, t3, .Lrap_ret1
+    sw      t2, 36(s7)
+    sw      t2, NODE_OFF_LAST_ADMIN_TS(s0)
+    sw      t2, 388(sp)                 /* save sender_ts */
+
+    addi    t1, s5, 5
+    addi    t3, s4, -5
+    li      t0, 0
+1:  bgeu    t0, t3, 2f
+    add     t4, t1, t0; lbu t4, 0(t4)
+    beqz    t4, 2f
+    addi    t0, t0, 1
+    j       1b
+2:  mv      s4, t0                      /* text_len */
+
+    bnez    s6, .Lrap_run_cli
+    beqz    s3, .Lrap_run_cli
+    addi    sp, sp, -144
+    mv      a0, sp; call mc_sha256_init
+    mv      a0, sp; addi a1, sp, (144 + 32); addi a2, s4, 5; call mc_sha256_update
+    mv      a0, sp; mv a1, s7; li a2, 32; call mc_sha256_update
+    mv      a0, sp; addi a1, sp, 108; call mc_sha256_final
+    sw      zero, 0(s3); sw zero, 4(s3); sw zero, 8(s3)
+    li      t0, ((MC_PT_ACK << 2) | MC_ROUTE_FLOOD)
+    sb      t0, PKT_OFF_HEADER(s3)
+    li      t0, 4
+    sh      t0, PKT_OFF_PAYLOAD_LEN(s3)
+    lbu     t0, 108(sp); sb t0, (PKT_OFF_PAYLOAD + 0)(s3)
+    lbu     t0, 109(sp); sb t0, (PKT_OFF_PAYLOAD + 1)(s3)
+    lbu     t0, 110(sp); sb t0, (PKT_OFF_PAYLOAD + 2)(s3)
+    lbu     t0, 111(sp); sb t0, (PKT_OFF_PAYLOAD + 3)(s3)
+    addi    sp, sp, 144
+
+.Lrap_run_cli:
+    lw      t2, 388(sp)
+    la      t0, g_rptr_cli_sender_ts
+    sw      t2, 0(t0)
+
+    mv      a0, s0
+    addi    a1, s5, 5
+    mv      a2, s4
+    addi    a3, sp, (216 + 5)
+    li      a4, 135
+    call    mc_repeater_cli
+
+    la      t0, g_rptr_cli_sender_ts
+    sw      zero, 0(t0)
+
+    beqz    a0, .Lrap_ret1
+    beqz    s2, .Lrap_ret1
+    mv      s4, a0                      /* reply_len */
+
+    addi    t2, sp, 216
+    lw      t0, NODE_OFF_RTC_SEC(s0)
+    lw      t1, 388(sp)
+    bne     t0, t1, 1f
+    addi    t0, t0, 1
+1:  sb      t0, 0(t2)
+    srli    t1, t0, 8;  sb t1, 1(t2)
+    srli    t1, t0, 16; sb t1, 2(t2)
+    srli    t1, t0, 24; sb t1, 3(t2)
+    li      t0, (MC_TXT_TYPE_CLI_DATA << 2)
+    sb      t0, 4(t2)
+
+    sw      zero, 0(s2); sw zero, 4(s2); sw zero, 8(s2)
+    mv      a0, sp
+    addi    a1, s2, (PKT_OFF_PAYLOAD + 2)
+    mv      a2, t2
+    addi    a3, s4, 5
+    call    mc_encrypt_then_mac
+    beqz    a0, .Lrap_ret1
+    addi    a0, a0, 2
+    sh      a0, PKT_OFF_PAYLOAD_LEN(s2)
+    li      t0, ((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD)
+    sb      t0, PKT_OFF_HEADER(s2)
+    lbu     t0, 0(s7)
+    sb      t0, (PKT_OFF_PAYLOAD + 0)(s2)
+    lbu     t0, NODE_OFF_PUB_KEY(s0)
+    sb      t0, (PKT_OFF_PAYLOAD + 1)(s2)
+    j       .Lrap_ret1
+
+/* --- MC_PT_CONTROL (0x0B): CTL_TYPE_NODE_DISCOVER_REQ (0x80) -> RESP (0x92) --- */
+.Lrap_ctrl:
+    beqz    s2, .Lrap_ret0
+    lhu     s4, PKT_OFF_PAYLOAD_LEN(s1)
+    li      t0, 6; bltu s4, t0, .Lrap_ret0
+    addi    s5, s1, PKT_OFF_PAYLOAD
+    lbu     t0, 0(s5)
+    andi    t1, t0, 0xF0
+    li      t2, CTL_TYPE_NODE_DISCOVER_REQ
+    bne     t1, t2, .Lrap_ret0
+    lbu     t1, 1(s5)
+    andi    t1, t1, (1 << MC_ADV_TYPE_REPEATER)
+    beqz    t1, .Lrap_ret0
+
+    sw      zero, 0(s2); sw zero, 4(s2); sw zero, 8(s2)
+    li      t1, ((MC_PT_CONTROL << 2) | MC_ROUTE_DIRECT)
+    sb      t1, PKT_OFF_HEADER(s2)
+    sb      zero, PKT_OFF_PATH_LEN(s2)
+    andi    t0, t0, 1
+    li      t3, 32
+    beqz    t0, 1f
+    li      t3, 8
+1:  addi    t2, t3, 6
+    sh      t2, PKT_OFF_PAYLOAD_LEN(s2)
+    addi    s6, s2, PKT_OFF_PAYLOAD
+    li      t0, (CTL_TYPE_NODE_DISCOVER_RESP | MC_ADV_TYPE_REPEATER)
+    sb      t0, 0(s6)
+    lbu     t0, PKT_OFF_SNR(s1)
+    sb      t0, 1(s6)
+    li      t1, 2
+2:  add     t2, s5, t1; lbu t2, 0(t2); add t4, s6, t1; sb t2, 0(t4)
+    addi    t1, t1, 1; li t2, 6; bltu t1, t2, 2b
+    li      t1, 0
+3:  addi    t2, s0, NODE_OFF_PUB_KEY; add t2, t2, t1; lbu t2, 0(t2)
+    addi    t4, s6, 6; add t4, t4, t1; sb t2, 0(t4)
+    addi    t1, t1, 1; bltu t1, t3, 3b
+    j       .Lrap_ret1
+
+/* --- MC_PT_REQ (0x00): GET_STATUS (0x01), GET_TELEMETRY (0x03), MCRS (0x70) --- */
+.Lrap_req:
+    beqz    s2, .Lrap_ret0
+    lhu     s4, PKT_OFF_PAYLOAD_LEN(s1)
+    li      t0, 20; bltu s4, t0, .Lrap_ret0
+    li      t0, MC_MAX_PACKET_PAYLOAD; bgtu s4, t0, .Lrap_ret0
+    lbu     t0, (PKT_OFF_PAYLOAD + 0)(s1)
+    lbu     t1, NODE_OFF_PUB_KEY(s0)
+    bne     t0, t1, .Lrap_ret0
+
+    lbu     s5, (PKT_OFF_PAYLOAD + 1)(s1)
+    la      t0, g_rptr_admin_cnt; lw s6, 0(t0)
+    lw      t1, NODE_OFF_NEIGHBOR_COUNT(s0)
+    li      t2, NEIGHBOR_MAX; bleu t1, t2, 1f; mv t1, t2
+1:  add     t2, s6, t1
+    sw      t2, 384(sp)                 /* total candidates */
+    li      t0, 0
+.Lrap_req_lp:
+    lw      t2, 384(sp)
+    bgeu    t0, t2, .Lrap_ret0
+    bgeu    t0, s6, .Lrap_req_nbr
+    la      t1, g_rptr_admin_acl
+    li      t3, 40
+    mul     t3, t0, t3
+    add     s7, t1, t3
+    j       .Lrap_req_chk
+.Lrap_req_nbr:
+    sub     t1, t0, s6
+    li      t3, NEIGHBOR_STRIDE
+    mul     t3, t1, t3
+    addi    s7, s0, NODE_OFF_NEIGHBORS
+    add     s7, s7, t3
+.Lrap_req_chk:
+    lbu     t1, 0(s7)
+    bne     t1, s5, .Lrap_req_nxt
+    sw      t0, 388(sp)
+    addi    a0, s0, NODE_OFF_PRV_KEY
+    mv      a1, s7
+    mv      a2, sp
+    call    mc_ed25519_key_exchange
+    beqz    a0, .Lrap_req_nxt_r
+    mv      a0, sp
+    addi    a1, sp, 32
+    addi    a2, s1, (PKT_OFF_PAYLOAD + 2)
+    addi    a3, s4, -2
+    call    mc_mac_then_decrypt
+    lw      t0, 388(sp)
+    li      t1, 5
+    bge     a0, t1, .Lrap_req_dec
+    j       .Lrap_req_nxt
+.Lrap_req_nxt_r:
+    lw      t0, 388(sp)
+.Lrap_req_nxt:
+    addi    t0, t0, 1
+    j       .Lrap_req_lp
+
+.Lrap_req_dec:
+    mv      s4, a0
+    addi    s5, sp, 32                  /* plain_buf */
+    addi    s6, sp, 216                 /* reply_buf */
+    li      t0, 0
+1:  add     t1, s6, t0; sw zero, 0(t1); addi t0, t0, 4; li t2, 64; bltu t0, t2, 1b
+    lbu     t0, 0(s5); sb t0, 0(s6)
+    lbu     t0, 1(s5); sb t0, 1(s6)
+    lbu     t0, 2(s5); sb t0, 2(s6)
+    lbu     t0, 3(s5); sb t0, 3(s6)
+
+    lbu     t0, 4(s5)
+    li      t1, REQ_TYPE_GET_STATUS;    beq t0, t1, .Lrap_rq_status
+    li      t1, REQ_TYPE_GET_TELEMETRY; beq t0, t1, .Lrap_rq_telem
+    li      t1, MCRS_OPCODE;            beq t0, t1, .Lrap_rq_mcrs
+    j       .Lrap_ret0
+
+.Lrap_rq_status:
+    lhu     t0, NODE_OFF_BATT_MV(s0); sh t0, 4(s6)
+    li      t0, 0xFF90;               sh t0, 8(s6)
+    li      t0, 0xFFAA;               sh t0, 10(s6)
+    lw      t0, NODE_OFF_RX_COUNT(s0); sw t0, 12(s6)
+    lw      t0, NODE_OFF_TX_COUNT(s0); sw t0, 16(s6)
+    lw      t0, NODE_OFF_UPTIME_MS(s0); li t1, 1000; divu t0, t0, t1; sw t0, 24(s6)
+    lw      t0, NODE_OFF_TX_COUNT(s0); sw t0, 28(s6)
+    lw      t0, NODE_OFF_RX_COUNT(s0); sw t0, 36(s6)
+    lw      t0, NODE_OFF_DUP_COUNT(s0); sh t0, 46(s6)
+    lw      t0, NODE_OFF_ERR_COUNT(s0); sw t0, 52(s6)
+    li      a3, 56
+    j       .Lrap_rq_send
+
+.Lrap_rq_telem:
+    li      t0, 1;   sb t0, 4(s6)
+    li      t0, 116; sb t0, 5(s6)
+    lhu     t0, NODE_OFF_BATT_MV(s0); addi t0, t0, 5; li t1, 10; divu t0, t0, t1
+    srli    t1, t0, 8; sb t1, 6(s6); sb t0, 7(s6)
+    li      a3, 8
+    j       .Lrap_rq_send
+
+.Lrap_rq_mcrs:
+    la      t0, mc_mcrs_handle_cmd; beqz t0, .Lrap_ret0
+    mv      a0, s0
+    addi    a1, s5, 4
+    addi    a2, s4, -4
+    addi    a3, s6, 4
+    li      a4, 120
+    jalr    ra, t0, 0
+    beqz    a0, .Lrap_ret0
+    addi    a3, a0, 4
+
+.Lrap_rq_send:
+    sw      zero, 0(s2); sw zero, 4(s2); sw zero, 8(s2)
+    lbu     t0, PKT_OFF_HEADER(s1); andi t0, t0, MC_PH_ROUTE_MASK
+    li      t1, 1; bgtu t0, t1, .Lrap_rq_direct
+    lbu     t0, PKT_OFF_PATH_LEN(s1)
+    srli    t1, t0, 6; li t2, 3; beq t1, t2, .Lrap_rq_direct
+    addi    t1, t1, 1
+    andi    t2, t0, MC_PATH_HASH_COUNT_MASK
+    mul     t1, t1, t2                  /* path_bytes */
+    add     t2, t1, a3; addi t2, t2, 2
+    li      t4, 158; bgtu t2, t4, .Lrap_rq_direct
+
+    addi    s5, sp, 32
+    sb      t0, 0(s5)
+    li      t0, 0
+1:  bgeu    t0, t1, 2f
+    addi    t2, s1, PKT_OFF_PATH; add t2, t2, t0; lbu t2, 0(t2)
+    addi    t4, s5, 1; add t4, t4, t0; sb t2, 0(t4)
+    addi    t0, t0, 1; j 1b
+2:  addi    t4, t1, 1
+    li      t0, MC_PT_RESPONSE; add t2, s5, t4; sb t0, 0(t2)
+    addi    t4, t4, 1
+    li      t0, 0
+3:  bgeu    t0, a3, 4f
+    add     t2, s6, t0; lbu t2, 0(t2)
+    add     t5, s5, t4; add t5, t5, t0; sb t2, 0(t5)
+    addi    t0, t0, 1; j 3b
+4:  add     a3, t4, a3
+    mv      a0, sp
+    addi    a1, s2, (PKT_OFF_PAYLOAD + 2)
+    mv      a2, s5
+    call    mc_encrypt_then_mac
+    addi    a0, a0, 2
+    sh      a0, PKT_OFF_PAYLOAD_LEN(s2)
+    li      t0, ((MC_PT_PATH << 2) | MC_ROUTE_FLOOD)
+    sb      t0, PKT_OFF_HEADER(s2)
+    lbu     t0, 0(s7); sb t0, (PKT_OFF_PAYLOAD + 0)(s2)
+    lbu     t0, NODE_OFF_PUB_KEY(s0); sb t0, (PKT_OFF_PAYLOAD + 1)(s2)
+    j       .Lrap_ret1
+
+.Lrap_rq_direct:
+    mv      a0, sp
+    addi    a1, s2, (PKT_OFF_PAYLOAD + 2)
+    mv      a2, s6
+    call    mc_encrypt_then_mac
+    addi    a0, a0, 2
+    sh      a0, PKT_OFF_PAYLOAD_LEN(s2)
+    li      t0, ((MC_PT_RESPONSE << 2) | MC_ROUTE_FLOOD)
+    sb      t0, PKT_OFF_HEADER(s2)
+    lbu     t0, 0(s7); sb t0, (PKT_OFF_PAYLOAD + 0)(s2)
+    lbu     t0, NODE_OFF_PUB_KEY(s0); sb t0, (PKT_OFF_PAYLOAD + 1)(s2)
+
+.Lrap_ret1:
+    li      a0, 1
+    j       .Lrap_ret
+.Lrap_ret0:
+    li      a0, 0
+.Lrap_ret:
+    lw      s7, 396(sp)
+    lw      s6, 400(sp)
+    lw      s5, 404(sp)
+    lw      s4, 408(sp)
+    lw      s3, 412(sp)
+    lw      s2, 416(sp)
+    lw      s1, 420(sp)
+    lw      s0, 424(sp)
+    lw      ra, 428(sp)
+    addi    sp, sp, 432
+    ret
+.size mc_repeater_rx_admin_pkt, .-mc_repeater_rx_admin_pkt

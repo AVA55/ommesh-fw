@@ -20,6 +20,7 @@
     .equ BCFG_BOARD_ID,         0
     .equ BCFG_RADIO_FLAGS,      1
     .equ BCFG_TX_POWER,         2
+    .equ BCFG_DISP_TYPE,        3
     .equ BCFG_BTN_PIN,          20
     .equ BCFG_FLASH_ADDR,       48
     .equ BCFG_FLASH_SIZE,       52
@@ -67,7 +68,7 @@ g_ui_btn:       .space 16
 g_ui_st:        .space 24
 g_telem_buf:    .space 128
     .balign 4
-g_ota_work_buf: .space 163840
+g_ota_work_buf: .space 147456
 g_ota_apply_len:.word 0
 g_comp_reply_link: .word 0          /* 0 = USB serial, 1 = BLE NUS */
     .global g_nrf_sim_flash_ptr
@@ -505,7 +506,7 @@ _comp_tx_packet:
     ldrb    r1, [r6, #(NODE_OFF_NEIGHBORS + 36)]
     bl      mc_radio_dynamic_cr
 
-    /* Shared duty-cycle check before TX */
+    /* Charge airtime to duty-cycle tracker (do NOT drop self-originated Companion TX!) */
     add     r0, r6, #NODE_OFF_RADIO
     mov     r1, r5
     bl      mc_radio_airtime_ms
@@ -517,8 +518,6 @@ _comp_tx_packet:
     ldr     r3, =g_comp_af
     ldr     r3, [r3]
     bl      mc_dutycycle_allow
-    cmp     r0, #0
-    bne     .Lctx_done
 
     movs    r0, #1
     bl      hal_led_set
@@ -629,12 +628,40 @@ _comp_dispatch_frame:
     ldr     r6, [r0]                /* plen */
     ldrb    r7, [r4, #3]            /* body[0] */
 
+    /* Flush any pending outbound packet BEFORE handling a new command frame so back-to-back
+     * commands never overwrite g_comp_tx_pkt! */
+    ldr     r0, =g_node_state
+    ldrh    r1, [r0, #NODE_OFF_FLAGS]
+    tst     r1, #NODE_FLAG_TX_PENDING
+    beq     .Lcdf_after_flush
+    bic     r1, r1, #NODE_FLAG_TX_PENDING
+    strh    r1, [r0, #NODE_OFF_FLAGS]
+    ldr     r0, =g_comp_tx_pkt
+    bl      _comp_tx_packet
+.Lcdf_after_flush:
+
     /* 0xF0..0xF6 -> OTA requests (reply prefixed with req_type per ota_app.py!) */
     cmp     r7, #REQ_TYPE_OTA_BEGIN
     blo     .Lcdf_chk_ble
     cmp     r7, #REQ_TYPE_OTA_MANIFEST
     bhi     .Lcdf_chk_ble
-    strb    r7, [r5, #3]
+    /* Record OTA transport source ("BLE" vs "USB") for UI status screen */
+    ldr     r0, =g_ui_ota_src
+    cmp     r0, #0
+    beq     1f
+    ldr     r1, =g_comp_reply_link; ldr r1, [r1]
+    cmp     r1, #0
+    beq     11f
+    movs    r1, #'B'; strb r1, [r0, #0]
+    movs    r1, #'L'; strb r1, [r0, #1]
+    movs    r1, #'E'; strb r1, [r0, #2]
+    movs    r1, #0;   strb r1, [r0, #3]
+    b       1f
+11: movs    r1, #'U'; strb r1, [r0, #0]
+    movs    r1, #'S'; strb r1, [r0, #1]
+    movs    r1, #'B'; strb r1, [r0, #2]
+    movs    r1, #0;   strb r1, [r0, #3]
+1:  strb    r7, [r5, #3]
     adds    r0, r5, #4
     str     r0, [sp, #0]
     movw    r0, #255
@@ -644,6 +671,24 @@ _comp_dispatch_frame:
     adds    r2, r4, #4
     subs    r3, r6, #1
     bl      mc_ota_handle_req
+    push    {r0}
+    cmp     r7, #REQ_TYPE_OTA_DATA
+    bne     12f
+    ldr     r1, =g_ota_sess
+    ldr     r1, [r1, #44]           /* OS_RECEIVED_CNT */
+    tst     r1, #15
+    bne     13f
+12: bl      hal_millis
+    mov     r2, r0
+    ldr     r0, =g_ui_st
+    ldr     r1, =g_node_state
+    ldr     r3, =g_ui_fb
+    bl      mc_ui_render
+    cmp     r0, #0
+    beq     13f
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
+13: pop     {r0}
     cmp     r0, #0
     beq     .Lcdf_done
     adds    r0, r0, #1              /* include prepended req_type byte */
@@ -902,8 +947,8 @@ app_main:
     mov     r2, r5
     bl      mc_ota_init
     ldr     r0, =g_ota_sess
-    ldr     r1, =163840
-    str     r1, [r0, #228]          /* OS_SCRATCH_CAP = 160 KB */
+    ldr     r1, =147456
+    str     r1, [r0, #228]          /* OS_SCRATCH_CAP = 144 KB */
     ldr     r1, =g_ota_work_buf
     str     r1, [r0, #232]          /* OS_SCRATCH_BUF */
 
@@ -1115,6 +1160,22 @@ app_main:
     ldr     r0, =.Ls_disp_comp
     movs    r1, #13
     bl      hal_display_status
+
+    /* Enable interactive OTA confirmation prompt on real display+button boards (not headless QEMU sim) */
+    ldr     r0, =g_nrf_sim_flash_ptr
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     1f
+    ldrb    r0, [r5, #BCFG_DISP_TYPE]
+    cmp     r0, #0
+    beq     1f
+    ldrb    r0, [r5, #BCFG_BTN_PIN]
+    cmp     r0, #0xFF
+    beq     1f
+    ldr     r0, =g_ui_ota_prompt_en
+    movs    r1, #1
+    str     r1, [r0]
+1:
 
     /* Set UI_MODE_MANUAL (always lit) and blit initial Companion Home screen */
     ldr     r0, =g_ui_st
@@ -1345,15 +1406,7 @@ app_main:
 
 .Lcomp_1hz_ui:
 .Lcomp_do_ui:
-    /* Sync unread message badge on UI with RX queue count */
-    ldr     r0, =g_msgq_count
-    ldr     r0, [r0]
-    cmp     r0, #255
-    it      hi
-    movhi   r0, #255
-    ldr     r1, =g_ui_st
-    strb    r0, [r1, #UI_OFF_UNREAD]
-
+    /* Render Companion UI (sensors_gps_ui.S tracks g_ui_msg_seen vs g_ui_msg_count for UI_OFF_UNREAD) */
     ldr     r0, =g_ui_st
     mov     r1, r4
     mov     r2, r6
@@ -1420,14 +1473,23 @@ app_main:
     ldrb    r0, [sp, #96];  strb r0, [r7, #PKT_OFF_SNR]
     ldrb    r0, [sp, #100]; strb r0, [r7, #PKT_OFF_RSSI]
 
+    /* Save incoming path_len BEFORE mc_mesh_route_rx appends our hop (when client_repeat is on!) */
+    ldrb    r8, [r7, #PKT_OFF_PATH_LEN]
+
     mov     r0, r4
     mov     r1, r7
     bl      mc_mesh_route_rx
-    cmp     r0, #ROUTE_LOCAL
-    bne     .Lcomp_poll_ser
+    cmp     r0, #ROUTE_DROP
+    beq     .Lcomp_poll_ser
+    mov     r5, r0                  /* save route action (ROUTE_LOCAL or ROUTE_FORWARD_*) */
+    ldrb    r1, [r7, #PKT_OFF_PATH_LEN]
+    lsls    r1, r1, #8
+    orrs    r8, r8, r1              /* r8[7:0]=orig_path_len, r8[15:8]=fwd_path_len */
+    uxtb    r0, r8
+    strb    r0, [r7, #PKT_OFF_PATH_LEN]
 
 .Lcl_rx_comp:
-    /* Decrypt GRP_TXT / GRP_DATA (#time beacon) / TXT_MSG / ADVERT / ACK / TimeSync RESPONSE */
+    /* Decrypt GRP_TXT / GRP_DATA / TXT_MSG / ADVERT / ACK / REQ / RESPONSE / PATH / TRACE */
     mov     r0, r4
     mov     r1, r7
     ldr     r2, =g_frm_out
@@ -1435,11 +1497,10 @@ app_main:
     bl      mc_companion_rx_packet
     cmp     r0, #0
     bne     .Lcl_rx_push
-    /* Even when no push frame is emitted (e.g. #time beacon or TimeSync RESPONSE),
-     * refresh screen clock immediately if g_comp_ts_dirty was set! */
     ldr     r1, =g_comp_ts_dirty
     ldrb    r0, [r1]
-    cbz     r0, .Lcl_chk_auto_ack
+    cmp     r0, #0
+    beq     .Lcl_chk_auto_ack
     movs    r0, #0
     strb    r0, [r1]
     b       .Lcl_rx_ui
@@ -1450,12 +1511,6 @@ app_main:
     bl      _comp_send_push
 
 .Lcl_rx_ui:
-    /* Refresh unread count & ST7735/OLED/EPD screen immediately on new RX / clock sync event */
-    ldr     r0, =g_msgq_count
-    ldr     r0, [r0]
-    cmp     r0, #255; it hi; movhi r0, #255
-    ldr     r1, =g_ui_st
-    strb    r0, [r1, #UI_OFF_UNREAD]
     ldr     r0, =g_ui_st
     mov     r1, r4
     mov     r2, r6
@@ -1469,11 +1524,26 @@ app_main:
 .Lcl_chk_auto_ack:
     ldr     r7, =g_ack_pkt
     ldrh    r0, [r7, #PKT_OFF_PAYLOAD_LEN]
-    cbz     r0, .Lcomp_poll_ser
+    cmp     r0, #0
+    beq     .Lcl_chk_client_fwd
     movs    r0, #200                /* TXT_ACK_DELAY = 200 ms */
     bl      hal_delay_ms
     mov     r0, r7
     bl      _comp_tx_packet
+
+.Lcl_chk_client_fwd:
+    /* If client_repeat is enabled and mc_mesh_route_rx returned ROUTE_FORWARD_*, forward g_pkt! */
+    cmp     r5, #ROUTE_FORWARD_FLOOD
+    blo     .Lcl_rx_restore_r5
+    ldr     r7, =g_pkt
+    lsrs    r0, r8, #8
+    strb    r0, [r7, #PKT_OFF_PATH_LEN]
+    movs    r0, #50
+    bl      hal_delay_ms
+    mov     r0, r7
+    bl      _comp_tx_packet
+.Lcl_rx_restore_r5:
+    ldr     r5, =board_config
 
 .Lcomp_poll_ser:
     /* Poll incoming over-the-air BLE NUS command frames first */
@@ -1495,11 +1565,6 @@ app_main:
     movs    r0, #1
     str     r0, [r1]
     bl      _comp_dispatch_frame
-    ldr     r0, =g_msgq_count
-    ldr     r0, [r0]
-    cmp     r0, #255; it hi; movhi r0, #255
-    ldr     r1, =g_ui_st
-    strb    r0, [r1, #UI_OFF_UNREAD]
     b       .Lcomp_poll_ser
 
 .Lcomp_poll_usb_ser:
@@ -1586,11 +1651,6 @@ app_main:
     ldr     r1, =g_comp_reply_link
     str     r0, [r1]
     bl      _comp_dispatch_frame
-    ldr     r0, =g_msgq_count
-    ldr     r0, [r0]
-    cmp     r0, #255; it hi; movhi r0, #255
-    ldr     r1, =g_ui_st
-    strb    r0, [r1, #UI_OFF_UNREAD]
     b       .Lcomp_flags
 3:
     movs    r0, #0; str r0, [r1]

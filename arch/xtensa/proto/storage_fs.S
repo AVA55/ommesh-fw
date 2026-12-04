@@ -1266,22 +1266,23 @@ mc_lfs_read_upstream_key:
     bgeu    a8, a9, .Llfs_fail      /* cap 32 CTZ blocks */
     s32i    a8, a7, 16              /* save max_idx */
 
-    /* Walk backwards from k = max_idx down to 0 storing block indices in sp[0..127] */
-    mov     a9, a8                  /* k = max_idx */
+    /* Walk backwards from k = max_idx down to 0 storing block indices in sp[0..127]
+     * Keep k in a6 (preserved across call8!), cur in a12. */
     mov     a12, a6                 /* cur = head */
+    mov     a6, a8                  /* k = max_idx */
 .Llfs_bw:
     l32i    a13, a7, 4              /* bc */
     bgeu    a12, a13, .Llfs_fail
-    slli    a14, a9, 2
+    slli    a14, a6, 2
     add     a14, sp, a14
     s32i    a12, a14, 0             /* blocks[k] = cur */
-    beqz    a9, .Llfs_fw_init
+    beqz    a6, .Llfs_fw_init
     l32i    a13, a7, 0              /* bs */
     mull    a14, a12, a13
     add     a10, a2, a14            /* blk ptr */
     call8   lfs_u32_le              /* next = u32_le(blk, 0) */
     mov     a12, a10
-    addi    a9, a9, -1
+    addi    a6, a6, -1
     j       .Llfs_bw
 
 .Llfs_fw_init:

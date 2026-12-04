@@ -47,18 +47,25 @@
     .equ RESP_CODE_CLI_REPLY,          29
     .equ PUSH_CODE_TELEM_RESP,         0x8B
 
-    .equ COMP_MAX_CHANNELS,            16
+    .equ COMP_MAX_CHANNELS,            40
     .equ COMP_CHAN_STRIDE,             68   /* +0 used(1), +1 hash(1), +2 pad(2), +4 name(32), +36 secret(32) */
 
     .equ COMP_MAX_CONTACTS,            128
     .equ COMP_CONT_STRIDE,             152  /* +0 pub(32), +32 name(32), +64 type(1), +65 flags(1), +66 plen(1), +67 pad(1), +68 path(64), +132 adv_ts(4), +136 lastmod(4), +140 lat(4), +144 lon(4), +148 sync(4) */
     .equ COMP_CONT_DISK_LEN,           151
 
-    .equ COMP_MSGQ_SLOTS,              8
+    .equ COMP_MSGQ_SLOTS,              32
     .equ COMP_MSGQ_STRIDE,             180  /* +0 u16 len, +2 u8 body[178] */
+    .equ COMP_MAX_CONNS,               16
+    .equ COMP_CONN_STRIDE,             36   /* +0 pub32, +32 last_act(4) */
+    .equ COMP_MAX_ADV_PATHS,           16
+    .equ COMP_ADV_PATH_STRIDE,         76   /* +0 pfx7, +7 plen(1), +8 recv_ts(4), +12 path(64) */
+    .equ COMP_MAX_BLOBS,               16
+    .equ COMP_BLOB_STRIDE,             260  /* +0 pub32, +32 len(2), +34 raw[226] */
+    .equ COMP_MAX_SIGN_LEN,            8192
 
-    .bss
-    .align 2
+    .section .bss.comp_core, "aw", %nobits
+    .balign 4
 g_comp_scope_name:      .space 32
 g_comp_scope_key:       .space 16
 g_comp_send_scope:      .space 16
@@ -73,6 +80,8 @@ g_comp_ch_inited:       .word 0
     .global g_comp_channels
 g_comp_channels:        .space (COMP_MAX_CHANNELS * COMP_CHAN_STRIDE)
 
+    .section .bss.comp_contacts, "aw", %nobits
+    .balign 4
     .global g_comp_contact_cnt
 g_comp_contact_cnt:     .word 0
     .global g_comp_contact_iter
@@ -82,6 +91,8 @@ g_comp_contact_max_ts:  .word 0
     .global g_comp_contacts
 g_comp_contacts:        .space (COMP_MAX_CONTACTS * COMP_CONT_STRIDE)
 
+    .section .bss.comp_msgq, "aw", %nobits
+    .balign 4
 g_msgq_head:            .word 0
     .global g_msgq_count
 g_msgq_count:           .word 0
@@ -90,10 +101,53 @@ g_msgq_slots:           .space (COMP_MSGQ_SLOTS * COMP_MSGQ_STRIDE)
     .global g_comp_tx_pkt
 g_comp_tx_pkt:          .space PKT_STRUCT_SIZE
 
+    .section .bss.comp_ui, "aw", %nobits
+    .balign 4
+    .global g_ui_msg_count
+g_ui_msg_count:         .word 0
+    .global g_ui_msg_ring
+g_ui_msg_ring:          .space (UI_MSG_RING_SLOTS * UI_MSG_SLOT_STRIDE)
     .global g_last_msg_from
 g_last_msg_from:        .space 32
     .global g_last_msg_text
-g_last_msg_text:        .space 64
+g_last_msg_text:        .space 68
+    .global g_last_msg_ts
+g_last_msg_ts:          .word 0
+
+    .section .bss.comp_state, "aw", %nobits
+    .balign 4
+g_comp_last_unique_ts:  .word 0
+g_comp_rx_delay_ms:     .word 0
+g_comp_airtime_milli:   .word 0
+g_comp_pending_login:   .word 0
+g_comp_pending_status:  .word 0
+g_comp_pending_telem:   .word 0
+g_comp_pending_disc:    .word 0
+g_comp_pending_req:     .word 0
+g_comp_conn_cnt:        .word 0
+g_comp_conns:           .space (COMP_MAX_CONNS * COMP_CONN_STRIDE)
+g_comp_adv_path_cnt:    .word 0
+g_comp_adv_paths:       .space (COMP_MAX_ADV_PATHS * COMP_ADV_PATH_STRIDE)
+g_comp_blob_cnt:        .word 0
+g_comp_blobs:           .space (COMP_MAX_BLOBS * COMP_BLOB_STRIDE)
+g_comp_sign_len:        .word 0
+g_comp_sign_buf:        .space COMP_MAX_SIGN_LEN
+g_comp_fg_state:        .space 912
+g_comp_sign_active:     .byte 0
+g_comp_manual_add:      .byte 0
+    .section .data.comp_defaults, "aw", %progbits
+g_comp_telem_modes:     .byte 0x02
+g_comp_led_en:          .byte 1
+g_comp_buzzer_en:       .byte 1
+g_comp_screen_mode:     .byte 1
+g_comp_autoadd_hops:    .byte 64
+    .section .bss.comp_state, "aw", %nobits
+g_comp_loc_policy:      .byte 0
+g_comp_multi_acks:      .byte 0
+g_comp_fg_en:           .byte 0
+g_comp_gps_en:          .byte 0
+g_comp_fw_auto:         .byte 0
+g_comp_fw_chan:         .byte 0
 
     .balign 4
     .global g_comp_ble_pin
@@ -111,7 +165,6 @@ g_comp_bonds_len:       .word 0
     .global g_comp_bonds_buf
 g_comp_bonds_buf:       .space 200
 g_comp_autoadd_cfg:     .byte 0
-g_comp_autoadd_hops:    .byte 64
     .global g_comp_ui_show_clock
 g_comp_ui_show_clock:   .byte 0
     .global g_comp_ts_dirty
@@ -211,6 +264,148 @@ _cmp_get_u32:
     orr     r0, r1, r2, lsl #24
     bx      lr
 
+/* Helper: monotonic unique timestamp u32 _cmp_unique_ts(const NodeState *node) */
+    .type _cmp_unique_ts, %function
+    .thumb_func
+_cmp_unique_ts:
+    ldr     r0, [r0, #NODE_OFF_RTC_SEC]
+    ldr     r1, =g_comp_last_unique_ts
+    ldr     r2, [r1]
+    cmp     r0, r2
+    it      ls
+    addls   r0, r2, #1
+    str     r0, [r1]
+    bx      lr
+
+/* Helper: validate encoded path_len (r0) -> r0 = path_bytes (0..64), r1 = valid (1/0) */
+    .type _cmp_path_bytes, %function
+    .thumb_func
+_cmp_path_bytes:
+    lsrs    r1, r0, #6
+    cmp     r1, #3
+    beq     1f
+    adds    r1, r1, #1
+    and     r2, r0, #MC_PATH_HASH_COUNT_MASK
+    mul     r0, r1, r2
+    cmp     r0, #MC_MAX_PATH_SIZE
+    bhi     1f
+    movs    r1, #1
+    bx      lr
+1:  movs    r0, #0
+    movs    r1, #0
+    bx      lr
+
+/* Helper: clear pending request tags */
+    .type _cmp_clear_pending_reqs, %function
+    .thumb_func
+_cmp_clear_pending_reqs:
+    movs    r0, #0
+    ldr     r1, =g_comp_pending_login;  str r0, [r1]
+    ldr     r1, =g_comp_pending_status; str r0, [r1]
+    ldr     r1, =g_comp_pending_telem;  str r0, [r1]
+    ldr     r1, =g_comp_pending_disc;   str r0, [r1]
+    ldr     r1, =g_comp_pending_req;    str r0, [r1]
+    bx      lr
+
+/* Helper: format "#XXXX" from 2-byte prefix r0 into dst32 r1 */
+    .type _cmp_fmt_short_hex, %function
+    .thumb_func
+_cmp_fmt_short_hex:
+    push    {r4-r5, lr}
+    ldr     r4, =.Ls_hex_upper
+    movs    r2, #'#'; strb r2, [r1, #0]
+    ldrb    r2, [r0, #0]
+    lsrs    r3, r2, #4; ldrb r3, [r4, r3]; strb r3, [r1, #1]
+    ands    r2, r2, #15; ldrb r3, [r4, r2]; strb r3, [r1, #2]
+    ldrb    r2, [r0, #1]
+    lsrs    r3, r2, #4; ldrb r3, [r4, r3]; strb r3, [r1, #3]
+    ands    r2, r2, #15; ldrb r3, [r4, r2]; strb r3, [r1, #4]
+    movs    r2, #0; strb r2, [r1, #5]
+    pop     {r4-r5, pc}
+
+/* void mc_companion_record_ui_msg(u32 ts_sec, const u8 *from, const u8 *text, u32 text_len)
+ * Records ONLY real human chat messages (GRP_TXT plain & TXT_MSG plain/signed) into
+ * g_ui_msg_ring[4] (104B stride: +0 ts, +4 from[32], +36 text[68]), g_ui_msg_count, and g_last_msg_*. */
+    .global mc_companion_record_ui_msg
+    .type mc_companion_record_ui_msg, %function
+    .thumb_func
+mc_companion_record_ui_msg:
+    push    {r4-r8, lr}
+    mov     r4, r0                  /* ts_sec */
+    mov     r5, r1                  /* from */
+    mov     r6, r2                  /* text */
+    mov     r7, r3                  /* text_len */
+
+    ldr     r0, =g_last_msg_ts
+    str     r4, [r0]
+
+    ldr     r0, =g_ui_msg_count
+    ldr     r1, [r0]
+    and     r2, r1, #(UI_MSG_RING_SLOTS - 1)
+    movs    r3, #UI_MSG_SLOT_STRIDE
+    ldr     r8, =g_ui_msg_ring
+    mla     r8, r2, r3, r8          /* r8 = ring slot */
+
+    /* Zero 104B slot first */
+    movs    r2, #0
+    movs    r3, #0
+1:  str     r2, [r8, r3]
+    adds    r3, r3, #4
+    cmp     r3, #UI_MSG_SLOT_STRIDE
+    blo     1b
+
+    str     r4, [r8, #0]            /* slot.ts_sec */
+
+    /* Copy from[0..31) to slot+4 and g_last_msg_from */
+    ldr     r4, =g_last_msg_from
+    movs    r2, #0
+2:  cmp     r2, #31
+    bhs     3f
+    cmp     r5, #0
+    beq     3f
+    ldrb    r3, [r5, r2]
+    cbz     r3, 3f
+    strb    r3, [r4, r2]
+    adds    r12, r8, #4
+    strb    r3, [r12, r2]
+    adds    r2, r2, #1
+    b       2b
+3:  movs    r3, #0
+    strb    r3, [r4, r2]
+    adds    r12, r8, #4
+    strb    r3, [r12, r2]
+
+    /* Copy text[0..text_len) up to NUL: max 63 to g_last_msg_text, max 67 to slot+36 */
+    ldr     r4, =g_last_msg_text
+    movs    r2, #0
+4:  cmp     r2, r7
+    bhs     5f
+    cmp     r2, #67
+    bhs     5f
+    ldrb    r3, [r6, r2]
+    cbz     r3, 5f
+    adds    r12, r8, #36
+    strb    r3, [r12, r2]
+    cmp     r2, #63
+    it      lo
+    strblo  r3, [r4, r2]
+    adds    r2, r2, #1
+    b       4b
+5:  movs    r3, #0
+    adds    r12, r8, #36
+    strb    r3, [r12, r2]
+    cmp     r2, #63
+    ite     lo
+    strblo  r3, [r4, r2]
+    strbhs  r3, [r4, #63]
+
+    /* Publish new count AFTER slot is populated */
+    adds    r1, r1, #1
+    str     r1, [r0]
+    pop     {r4-r8, pc}
+    .size mc_companion_record_ui_msg, . - mc_companion_record_ui_msg
+    .ltorg
+
 /* Helper: mark outgoing packet in node->seen so repeater echoes are ignored */
     .type _cmp_mark_own_pkt, %function
     .thumb_func
@@ -229,6 +424,10 @@ _cmp_mark_own_pkt:
     pop     {r4, pc}
 
 /* Helper: apply path_hash_mode & regional TransportKey scope (send_flood_scoped) to Packet r0 */
+    .global mc_companion_apply_flood_scope
+    .type mc_companion_apply_flood_scope, %function
+    .thumb_func
+mc_companion_apply_flood_scope:
     .type _cmp_apply_flood_scope, %function
     .thumb_func
 _cmp_apply_flood_scope:
@@ -513,64 +712,76 @@ mc_companion_pop_msg:
     .size mc_companion_pop_msg, . - mc_companion_pop_msg
 
 /* ----------------------------------------------------------------------------
- * Contact Lookup Helper
- * i32 _comp_lookup_peer(const NodeState *node, const u8 *pfx, u32 pfx_len,
- *                       u8 *out_pub32, u8 *out_name32)
- * Searches g_comp_contacts first, then node->neighbors. Returns 1 if found, 0 else.
+ * Contact Lookup, Routing, Blob & Connection Helpers
  * ---------------------------------------------------------------------------- */
-    .type _comp_lookup_peer, %function
+
+/* i32 _comp_lookup_peer_slot(const NodeState *node, const u8 *pfx, u32 pfx_len,
+ *                            u8 *out_pub32, u8 *out_name32, u8 **out_slot_ptr)
+ * Searches g_comp_contacts first (sets *out_slot_ptr = slot, returns 1),
+ * then node->neighbors (*out_slot_ptr = 0, returns 2). Returns 0 if not found.
+ */
+    .type _comp_lookup_peer_slot, %function
     .thumb_func
-_comp_lookup_peer:
-    push    {r4-r10, lr}
+_comp_lookup_peer_slot:
+    push    {r4-r11, lr}            /* 36 bytes -> out_name32=[sp,#36], out_slot_ptr=[sp,#40] */
     mov     r4, r0                  /* node */
     mov     r5, r1                  /* pfx */
     mov     r6, r2                  /* pfx_len */
     mov     r7, r3                  /* out_pub32 */
-    ldr     r8, [sp, #32]           /* out_name32 (may be 0) */
+    ldr     r8, [sp, #36]           /* out_name32 */
+    ldr     r11, [sp, #40]          /* out_slot_ptr */
+    cmp     r11, #0
+    it      ne
+    movne   r0, #0
+    it      ne
+    strne   r0, [r11]
 
     /* 1. Search g_comp_contacts[0..cnt-1] */
     ldr     r9, =g_comp_contact_cnt
     ldr     r9, [r9]
     ldr     r10, =g_comp_contacts
     movs    r3, #0
-.Lclp_c_loop:
+.Lclps_c_loop:
     cmp     r3, r9
-    bhs     .Lclp_try_nbr
+    bhs     .Lclps_try_nbr
     movs    r2, #0
-1:
-    cmp     r2, r6
-    bhs     .Lclp_c_hit
+1:  cmp     r2, r6
+    bhs     .Lclps_c_hit
     ldrb    r0, [r10, r2]
     ldrb    r1, [r5, r2]
     cmp     r0, r1
-    bne     .Lclp_c_next
+    bne     .Lclps_c_next
     adds    r2, r2, #1
     b       1b
-.Lclp_c_hit:
+.Lclps_c_hit:
+    cmp     r11, #0
+    it      ne
+    strne   r10, [r11]
     movs    r2, #0
-2:
-    ldrb    r0, [r10, r2]
+2:  ldrb    r0, [r10, r2]
     strb    r0, [r7, r2]
     adds    r2, r2, #1
     cmp     r2, #32
     blo     2b
     cmp     r8, #0
-    beq     .Lclp_ok
+    beq     .Lclps_ret1
     adds    r1, r10, #32
+    ldrb    r0, [r1, #0]
+    cmp     r0, #0
+    beq     .Lclps_fmt_hex
     movs    r2, #0
-3:
-    ldrb    r0, [r1, r2]
+3:  ldrb    r0, [r1, r2]
     strb    r0, [r8, r2]
     adds    r2, r2, #1
     cmp     r2, #32
     blo     3b
-    b       .Lclp_ok
-.Lclp_c_next:
+    b       .Lclps_ret1
+.Lclps_c_next:
     add     r10, r10, #COMP_CONT_STRIDE
     adds    r3, r3, #1
-    b       .Lclp_c_loop
+    b       .Lclps_c_loop
 
-.Lclp_try_nbr:
+.Lclps_try_nbr:
     /* 2. Search node->neighbors[0..neighbor_count-1] */
     ldr     r9, [r4, #NODE_OFF_NEIGHBOR_COUNT]
     cmp     r9, #NEIGHBOR_MAX
@@ -578,43 +789,222 @@ _comp_lookup_peer:
     movhi   r9, #NEIGHBOR_MAX
     add     r10, r4, #NODE_OFF_NEIGHBORS
     movs    r3, #0
-.Lclp_n_loop:
+.Lclps_n_loop:
     cmp     r3, r9
-    bhs     .Lclp_miss
+    bhs     .Lclps_miss
     movs    r2, #0
-1:
-    cmp     r2, r6
-    bhs     .Lclp_n_hit
+1:  cmp     r2, r6
+    bhs     .Lclps_n_hit
     ldrb    r0, [r10, r2]
     ldrb    r1, [r5, r2]
     cmp     r0, r1
-    bne     .Lclp_n_next
+    bne     .Lclps_n_next
     adds    r2, r2, #1
     b       1b
-.Lclp_n_hit:
+.Lclps_n_hit:
     movs    r2, #0
-2:
-    ldrb    r0, [r10, r2]
+2:  ldrb    r0, [r10, r2]
     strb    r0, [r7, r2]
     adds    r2, r2, #1
     cmp     r2, #32
     blo     2b
     cmp     r8, #0
-    beq     .Lclp_ok
-    movs    r0, #0
-    strb    r0, [r8, #0]
-    b       .Lclp_ok
-.Lclp_n_next:
+    beq     .Lclps_ret2
+    mov     r0, r7
+    mov     r1, r8
+    bl      _cmp_fmt_short_hex
+    b       .Lclps_ret2
+.Lclps_n_next:
     add     r10, r10, #NEIGHBOR_STRIDE
     adds    r3, r3, #1
-    b       .Lclp_n_loop
+    b       .Lclps_n_loop
 
-.Lclp_ok:
+.Lclps_fmt_hex:
+    mov     r0, r7
+    mov     r1, r8
+    bl      _cmp_fmt_short_hex
+.Lclps_ret1:
     movs    r0, #1
-    pop     {r4-r10, pc}
-.Lclp_miss:
+    pop     {r4-r11, pc}
+.Lclps_ret2:
+    movs    r0, #2
+    pop     {r4-r11, pc}
+.Lclps_miss:
     movs    r0, #0
-    pop     {r4-r10, pc}
+    pop     {r4-r11, pc}
+
+/* Legacy 5-arg wrapper _comp_lookup_peer */
+    .type _comp_lookup_peer, %function
+    .thumb_func
+_comp_lookup_peer:
+    push    {r4, lr}
+    sub     sp, sp, #8
+    ldr     r4, [sp, #16]
+    str     r4, [sp, #0]
+    movs    r4, #0
+    str     r4, [sp, #4]
+    bl      _comp_lookup_peer_slot
+    cmp     r0, #0
+    it      ne
+    movne   r0, #1
+    add     sp, sp, #8
+    pop     {r4, pc}
+
+/* Route g_comp_tx_pkt (already populated with payload_type<<2 in header & payload) to contact:
+ * u32 _cmp_route_to_contact(NodeState *node, Packet *pkt, const u8 *slot_or_null)
+ * Returns sent_flag: 0 = DIRECT (slot != NULL && valid out_path_len != 0xFF), 1 = FLOOD.
+ * Marks packet seen in node->seen and sets NODE_FLAG_TX_PENDING. */
+    .type _cmp_route_to_contact, %function
+    .thumb_func
+_cmp_route_to_contact:
+    push    {r4-r7, lr}
+    sub     sp, sp, #4
+    mov     r4, r0                  /* node */
+    mov     r5, r1                  /* pkt */
+    mov     r6, r2                  /* slot */
+
+    cmp     r6, #0
+    beq     .Lcrtc_flood
+    ldrb    r7, [r6, #66]           /* out_path_len */
+    cmp     r7, #OUT_PATH_UNKNOWN
+    beq     .Lcrtc_flood
+    mov     r0, r7
+    bl      _cmp_path_bytes         /* r0 = bytes, r1 = valid */
+    cmp     r1, #0
+    beq     .Lcrtc_flood
+
+    /* Direct route along slot->out_path[0..r0] */
+    ldrb    r1, [r5, #PKT_OFF_HEADER]
+    bic     r1, r1, #MC_PH_ROUTE_MASK
+    orr     r1, r1, #MC_ROUTE_DIRECT
+    strb    r1, [r5, #PKT_OFF_HEADER]
+    strb    r7, [r5, #PKT_OFF_PATH_LEN]
+    movs    r1, #0
+1:  cmp     r1, r0
+    bhs     2f
+    adds    r2, r6, #68
+    ldrb    r2, [r2, r1]
+    adds    r3, r5, #PKT_OFF_PATH
+    strb    r2, [r3, r1]
+    adds    r1, r1, #1
+    b       1b
+2:  movs    r7, #0                  /* sent_flag = 0 (Sent::Direct) */
+    b       .Lcrtc_mark
+
+.Lcrtc_flood:
+    ldrb    r1, [r5, #PKT_OFF_HEADER]
+    bic     r1, r1, #MC_PH_ROUTE_MASK
+    orr     r1, r1, #MC_ROUTE_FLOOD
+    strb    r1, [r5, #PKT_OFF_HEADER]
+    movs    r1, #0
+    strb    r1, [r5, #PKT_OFF_PATH_LEN]
+    mov     r0, r5
+    bl      _cmp_apply_flood_scope
+    movs    r7, #1                  /* sent_flag = 1 (Sent::Flood) */
+
+.Lcrtc_mark:
+    mov     r0, r4
+    mov     r1, r5
+    bl      _cmp_mark_own_pkt
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    mov     r0, r7
+    add     sp, sp, #4
+    pop     {r4-r7, pc}
+
+/* Store raw flood advert blob: void _cmp_blob_put(const u8 *pub32, const u8 *raw, u32 len) */
+    .type _cmp_blob_put, %function
+    .thumb_func
+_cmp_blob_put:
+    push    {r4-r7, lr}
+    cmp     r2, #0
+    beq     .Lcbp_done
+    cmp     r2, #226
+    it      hi
+    movhi   r2, #226
+    ldr     r3, =g_comp_blob_cnt
+    ldr     r4, [r3]
+    ldr     r5, =g_comp_blobs
+    movs    r6, #0
+.Lcbp_scan:
+    cmp     r6, r4
+    bhs     .Lcbp_add
+    movs    r7, #0
+1:  ldrb    r12, [r5, r7]
+    push    {r2}
+    ldrb    r2, [r0, r7]
+    cmp     r12, r2
+    pop     {r2}
+    bne     .Lcbp_next
+    adds    r7, r7, #1
+    cmp     r7, #32
+    blo     1b
+    b       .Lcbp_write
+.Lcbp_next:
+    add     r5, r5, #COMP_BLOB_STRIDE
+    adds    r6, r6, #1
+    b       .Lcbp_scan
+.Lcbp_add:
+    cmp     r4, #COMP_MAX_BLOBS
+    bhs     .Lcbp_ovw0
+    adds    r6, r4, #1
+    str     r6, [r3]
+    b       .Lcbp_cp_key
+.Lcbp_ovw0:
+    ldr     r5, =g_comp_blobs
+.Lcbp_cp_key:
+    movs    r7, #0
+2:  ldrb    r12, [r0, r7]
+    strb    r12, [r5, r7]
+    adds    r7, r7, #1
+    cmp     r7, #32
+    blo     2b
+.Lcbp_write:
+    strh    r2, [r5, #32]
+    adds    r5, r5, #34
+    movs    r7, #0
+3:  cmp     r7, r2
+    bhs     .Lcbp_done
+    ldrb    r12, [r1, r7]
+    strb    r12, [r5, r7]
+    adds    r7, r7, #1
+    b       3b
+.Lcbp_done:
+    pop     {r4-r7, pc}
+
+/* Lookup raw advert blob: u32 _cmp_blob_get(const u8 *pub32, const u8 **out_ptr) -> len (0 if none) */
+    .type _cmp_blob_get, %function
+    .thumb_func
+_cmp_blob_get:
+    push    {r4-r6, lr}
+    ldr     r2, =g_comp_blob_cnt
+    ldr     r2, [r2]
+    ldr     r3, =g_comp_blobs
+    movs    r4, #0
+.Lcbg_scan:
+    cmp     r4, r2
+    bhs     .Lcbg_miss
+    movs    r5, #0
+1:  ldrb    r6, [r3, r5]
+    ldrb    r12, [r0, r5]
+    cmp     r6, r12
+    bne     .Lcbg_next
+    adds    r5, r5, #1
+    cmp     r5, #32
+    blo     1b
+    ldrh    r0, [r3, #32]
+    adds    r3, r3, #34
+    str     r3, [r1]
+    pop     {r4-r6, pc}
+.Lcbg_next:
+    add     r3, r3, #COMP_BLOB_STRIDE
+    adds    r4, r4, #1
+    b       .Lcbg_scan
+.Lcbg_miss:
+    movs    r0, #0
+    pop     {r4-r6, pc}
+    .ltorg
 
 
 /* ----------------------------------------------------------------------------
@@ -679,6 +1069,8 @@ mc_companion_handle_frame:
     beq     .Lcmd_send_txt
     cmp     r0, #CMD_SEND_CHANNEL_TXT_MSG
     beq     .Lcmd_send_chan_txt
+    cmp     r0, #CMD_SEND_CHANNEL_DATA
+    beq     .Lcmd_send_chan_data
     cmp     r0, #CMD_DEVICE_QUERY
     beq     .Lcmd_device_query
     cmp     r0, #CMD_GET_DEVICE_TIME
@@ -691,6 +1083,10 @@ mc_companion_handle_frame:
     beq     .Lcmd_add_contact
     cmp     r0, #CMD_REMOVE_CONTACT_ID
     beq     .Lcmd_rem_contact
+    cmp     r0, #CMD_SHARE_CONTACT
+    beq     .Lcmd_share_contact
+    cmp     r0, #CMD_IMPORT_CONTACT
+    beq     .Lcmd_import_contact
     cmp     r0, #CMD_GET_CONTACT_BY_KEY
     beq     .Lcmd_get_contact_key
     cmp     r0, #CMD_SET_RADIO_PARAMS
@@ -707,20 +1103,36 @@ mc_companion_handle_frame:
     beq     .Lcmd_get_batt
     cmp     r0, #CMD_EXPORT_PRIVATE_KEY
     beq     .Lcmd_export_prv
+    cmp     r0, #CMD_IMPORT_PRIVATE_KEY
+    beq     .Lcmd_import_prv
+    cmp     r0, #CMD_SEND_RAW_DATA
+    beq     .Lcmd_send_raw_data
+    cmp     r0, #CMD_SEND_LOGIN
+    beq     .Lcmd_send_login
+    cmp     r0, #CMD_SEND_STATUS_REQ
+    beq     .Lcmd_send_status_req
+    cmp     r0, #CMD_HAS_CONNECTION
+    beq     .Lcmd_has_conn
+    cmp     r0, #CMD_LOGOUT
+    beq     .Lcmd_logout
     cmp     r0, #CMD_GET_CHANNEL
     beq     .Lcmd_get_channel
     cmp     r0, #CMD_SET_CHANNEL
     beq     .Lcmd_set_channel
+    cmp     r0, #CMD_SIGN_START
+    beq     .Lcmd_sign_start
+    cmp     r0, #CMD_SIGN_DATA
+    beq     .Lcmd_sign_data
+    cmp     r0, #CMD_SIGN_FINISH
+    beq     .Lcmd_sign_finish
+    cmp     r0, #CMD_SEND_TRACE_PATH
+    beq     .Lcmd_send_trace
     cmp     r0, #CMD_SET_OTHER_PARAMS
-    beq     .Lcmp_ok
+    beq     .Lcmd_set_other_params
     cmp     r0, #CMD_SET_TUNING_PARAMS
-    beq     .Lcmp_ok
+    beq     .Lcmd_set_tuning
     cmp     r0, #CMD_RESET_PATH
     beq     .Lcmd_reset_path
-    cmp     r0, #CMD_HAS_CONNECTION
-    beq     .Lcmp_ok
-    cmp     r0, #CMD_LOGOUT
-    beq     .Lcmp_ok
     cmp     r0, #CMD_SET_DEVICE_PIN
     beq     .Lcmd_set_pin
     cmp     r0, #CMD_GET_CUSTOM_VARS
@@ -729,10 +1141,20 @@ mc_companion_handle_frame:
     beq     .Lcmd_set_custom_var
     cmp     r0, #CMD_GET_TUNING_PARAMS
     beq     .Lcmd_get_tuning
+    cmp     r0, #CMD_SEND_BINARY_REQ
+    beq     .Lcmd_send_bin_req
+    cmp     r0, #CMD_FACTORY_RESET
+    beq     .Lcmd_factory_reset
+    cmp     r0, #CMD_SEND_PATH_DISCOVERY_REQ
+    beq     .Lcmd_send_path_disc
     cmp     r0, #CMD_SET_FLOOD_SCOPE_KEY
     beq     .Lcmd_set_scope_key
+    cmp     r0, #CMD_SEND_CONTROL_DATA
+    beq     .Lcmd_send_ctrl_data
     cmp     r0, #CMD_GET_STATS
     beq     .Lcmd_get_stats
+    cmp     r0, #CMD_SEND_ANON_REQ
+    beq     .Lcmd_send_anon_req
     cmp     r0, #CMD_SET_AUTOADD_CONFIG
     beq     .Lcmd_set_autoadd
     cmp     r0, #CMD_GET_AUTOADD_CONFIG
@@ -754,7 +1176,9 @@ mc_companion_handle_frame:
     cmp     r0, #CMD_SEND_TELEMETRY_REQ
     beq     .Lcmd_send_telem
     cmp     r0, #CMD_GET_ADVERT_PATH
-    beq     .Lcmp_err_notfound
+    beq     .Lcmd_get_adv_path
+    cmp     r0, #CMD_SEND_RAW_PACKET
+    beq     .Lcmd_send_raw_pkt
     cmp     r0, #CMD_RUN_CLI_COMMAND
     beq     .Lcmd_cli_cmd
     cmp     r0, #MCRS_OPCODE
@@ -833,14 +1257,10 @@ mc_companion_handle_frame:
     bl      _cmp_put32
     ldr     r0, [r4, #NODE_OFF_LON]
     bl      _cmp_put32
-    movs    r0, #0                  /* multi_acks */
-    bl      _cmp_put8
-    movs    r0, #0                  /* advert_loc_policy */
-    bl      _cmp_put8
-    movs    r0, #0                  /* telemetry_modes */
-    bl      _cmp_put8
-    movs    r0, #0                  /* manual_add_contacts */
-    bl      _cmp_put8
+    ldr     r1, =g_comp_multi_acks;  ldrb r0, [r1]; bl _cmp_put8
+    ldr     r1, =g_comp_loc_policy;  ldrb r0, [r1]; bl _cmp_put8
+    ldr     r1, =g_comp_telem_modes; ldrb r0, [r1]; bl _cmp_put8
+    ldr     r1, =g_comp_manual_add;  ldrb r0, [r1]; bl _cmp_put8
     /* freq_khz = freq_hz / 1000 */
     ldr     r0, [r4, #(NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)]
     movw    r1, #1000
@@ -1004,6 +1424,138 @@ mc_companion_handle_frame:
     orr     r0, r0, #NODE_FLAG_TX_PENDING
     strh    r0, [r4, #NODE_OFF_FLAGS]
     b       .Lcmp_ok
+    .ltorg
+
+/* --- CMD_SEND_CHANNEL_DATA (62): [62, idx, path_len, opt path..., dt_le16, payload...] --- */
+.Lcmd_send_chan_data:
+    cmp     r6, #5                  /* min: [62, idx, 0xFF, dt_lo, dt_hi] */
+    blo     .Lcmp_err_illegal
+    ldrb    r1, [r5, #1]            /* chan_idx */
+    ldrb    r2, [r5, #2]            /* path_len */
+    movs    r3, #0                  /* path_bytes = 0 */
+    cmp     r2, #OUT_PATH_UNKNOWN
+    beq     .Lscd_plen_ok
+    mov     r0, r2
+    push    {r1, r2}
+    bl      _cmp_path_bytes         /* r0 = path_bytes, r1 = valid */
+    mov     r3, r0
+    mov     r12, r1
+    pop     {r1, r2}
+    cmp     r12, #0
+    beq     .Lcmp_err_illegal
+.Lscd_plen_ok:
+    adds    r12, r3, #5             /* 3 + path_bytes + 2 (data_type) */
+    cmp     r6, r12
+    blo     .Lcmp_err_illegal
+
+    /* Read data_type_le16 at r5 + 3 + path_bytes; 0 is reserved -> ILLEGAL_ARG */
+    adds    r0, r5, #3
+    add     r0, r0, r3
+    ldrb    r12, [r0, #0]
+    push    {r1, r2, r3}
+    ldrb    r1, [r0, #1]
+    orr     r12, r12, r1, lsl #8
+    pop     {r1, r2, r3}
+    cmp     r12, #0
+    beq     .Lcmp_err_illegal
+
+    /* Check payload_len <= MAX_GROUP_DATA_LENGTH (165) */
+    adds    r0, r3, #5
+    subs    r0, r6, r0              /* r0 = payload_len */
+    cmp     r0, #MAX_GROUP_DATA_LENGTH
+    bhi     .Lcmp_err_illegal
+
+    /* Check channel idx & slot->used */
+    cmp     r1, #COMP_MAX_CHANNELS
+    bhs     .Lcmp_err_notfound
+    push    {r0, r2, r3, r12}
+    ldr     r2, =g_comp_channels
+    movs    r3, #COMP_CHAN_STRIDE
+    mla     r2, r1, r3, r2          /* r2 = slot */
+    ldrb    r1, [r2, #0]
+    cmp     r1, #0
+    bne     .Lscd_have_ch
+    pop     {r0, r2, r3, r12}
+    b       .Lcmp_err_notfound
+
+.Lscd_have_ch:
+    /* Stack: [r0=pay_len, r2_orig=path_len, r3_orig=path_bytes, r12=data_type]; r2 = ch_slot */
+    mov     r1, r2                  /* r1 = ch_slot */
+    pop     {r0, r2, r3, r12}
+    /* Allocate 184B plaintext scratch on stack: [dt_lo, dt_hi, pay_len_u8, payload...] */
+    sub     sp, sp, #184
+    str     r1, [sp, #172]          /* ch_slot */
+    str     r2, [sp, #176]          /* path_len */
+    str     r3, [sp, #180]          /* path_bytes */
+
+    strb    r12, [sp, #0]
+    lsr     r1, r12, #8
+    strb    r1, [sp, #1]
+    strb    r0, [sp, #2]
+
+    adds    r1, r5, #5
+    add     r1, r1, r3              /* payload src */
+    movs    r2, #0
+1:  cmp     r2, r0
+    bhs     2f
+    ldrb    r12, [r1, r2]
+    adds    r3, r2, #3
+    strb    r12, [sp, r3]
+    adds    r2, r2, #1
+    b       1b
+2:  adds    r3, r0, #3              /* plain_len = 3 + payload_len */
+
+    ldr     r1, [sp, #172]          /* ch_slot */
+    ldr     r6, =g_comp_tx_pkt
+    movs    r0, #0
+    str     r0, [r6, #0]
+    str     r0, [r6, #4]
+    str     r0, [r6, #8]
+    ldrb    r0, [r1, #1]            /* ch.hash */
+    strb    r0, [r6, #PKT_OFF_PAYLOAD]
+
+    adds    r0, r1, #36             /* ch.secret */
+    add     r1, r6, #(PKT_OFF_PAYLOAD + 1)
+    mov     r2, sp
+    bl      mc_encrypt_then_mac
+    adds    r0, r0, #1
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+
+    ldr     r2, [sp, #176]          /* path_len */
+    ldr     r3, [sp, #180]          /* path_bytes */
+    add     sp, sp, #184
+
+    cmp     r2, #OUT_PATH_UNKNOWN
+    beq     .Lscd_flood
+    movs    r0, #((MC_PT_GRP_DATA << 2) | MC_ROUTE_DIRECT)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    strb    r2, [r6, #PKT_OFF_PATH_LEN]
+    movs    r0, #0
+3:  cmp     r0, r3
+    bhs     .Lscd_mark
+    adds    r1, r5, #3
+    ldrb    r1, [r1, r0]
+    adds    r2, r6, #PKT_OFF_PATH
+    strb    r1, [r2, r0]
+    adds    r0, r0, #1
+    b       3b
+
+.Lscd_flood:
+    movs    r0, #((MC_PT_GRP_DATA << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    movs    r0, #0
+    strb    r0, [r6, #PKT_OFF_PATH_LEN]
+    mov     r0, r6
+    bl      _cmp_apply_flood_scope
+
+.Lscd_mark:
+    mov     r0, r4
+    mov     r1, r6
+    bl      _cmp_mark_own_pkt
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    b       .Lcmp_ok
 
 /* --- CMD_SEND_TXT_MSG (2): [2, txt_type, attempt, ts4, prefix6, text...] --- */
 .Lcmd_send_txt:
@@ -1018,23 +1570,50 @@ mc_companion_handle_frame:
     beq     1f
     b       .Lcmp_err_unsup
 1:
-    /* Stack scratch (288B, 8B aligned):
-     *   sp+0..7     arg5
+    /* Stack scratch (304B, 8B aligned):
+     *   sp+0..7     arg5/arg6
      *   sp+8..39    peer_pub32
      *   sp+40..71   secret32
      *   sp+72..103  sha_out32
      *   sp+104..287 temp[184]
+     *   sp+288      u32 temp_len
+     *   sp+292      u32 contact_slot_ptr
+     *   sp+296      u32 expected_ack
      */
-    sub     sp, sp, #288
+    sub     sp, sp, #304
     movs    r0, #0
     str     r0, [sp, #0]            /* out_name32 = NULL */
+    add     r0, sp, #292
+    str     r0, [sp, #4]            /* &contact_slot_ptr */
     mov     r0, r4
     adds    r1, r5, #7              /* prefix6 */
     movs    r2, #6
     add     r3, sp, #8              /* peer_pub32 */
-    bl      _comp_lookup_peer
+    bl      _comp_lookup_peer_slot
     cmp     r0, #0
     beq     .Lsnd_txt_nf
+
+    /* Measure C-string length of text at r5[13..r6) and enforce MAX_TEXT_LEN = 160 (158 if plain & attempt>3) */
+    movs    r3, #0
+    movs    r1, #13
+2:  cmp     r1, r6
+    bhs     3f
+    ldrb    r0, [r5, r1]
+    cbz     r0, 3f
+    adds    r3, r3, #1
+    adds    r1, r1, #1
+    b       2b
+3:  cmp     r3, #160
+    bhi     .Lsnd_txt_full
+    ldrb    r0, [r5, #1]            /* txt_type */
+    cmp     r0, #0
+    bne     4f
+    ldrb    r1, [r5, #2]            /* attempt */
+    cmp     r1, #3
+    bls     4f
+    cmp     r3, #158
+    bhi     .Lsnd_txt_full
+4:  str     r3, [sp, #288]          /* text_len */
 
     /* Derive ECDH shared secret: mc_ed25519_key_exchange(node->prv64, peer_pub32, secret32) */
     add     r0, r4, #NODE_OFF_PRV_KEY
@@ -1044,12 +1623,19 @@ mc_companion_handle_frame:
     cmp     r0, #0
     beq     .Lsnd_txt_full
 
-    /* Build plaintext at sp+104: [ts4 | (txt_type<<2)|(attempt&3) | text] */
+    /* Timestamp: for txt_type == 0 use frame ts (or rtc_sec if 0); for CLI_DATA/CLI_COMMAND use _cmp_unique_ts! */
+    ldrb    r0, [r5, #1]
+    cmp     r0, #0
+    bne     .Lsnd_txt_uniq_ts
     adds    r0, r5, #3
     bl      _cmp_get_u32
-    cbnz    r0, 2f
+    cbnz    r0, .Lsnd_txt_have_ts
     ldr     r0, [r4, #NODE_OFF_RTC_SEC]
-2:
+    b       .Lsnd_txt_have_ts
+.Lsnd_txt_uniq_ts:
+    mov     r0, r4
+    bl      _cmp_unique_ts
+.Lsnd_txt_have_ts:
     add     r2, sp, #104
     strb    r0, [r2, #0]
     lsrs    r1, r0, #8;  strb r1, [r2, #1]
@@ -1062,35 +1648,30 @@ mc_companion_handle_frame:
     orr     r0, r1, r0, lsl #2
     strb    r0, [r2, #4]
 
-    movs    r3, #5                  /* temp_len */
-    movs    r1, #13
-3:
-    cmp     r1, r6
-    bhs     4f
-    cmp     r3, #163
-    bhs     4f
-    ldrb    r0, [r5, r1]
-    cbz     r0, 4f
-    strb    r0, [r2, r3]
-    adds    r3, r3, #1
+    ldr     r3, [sp, #288]          /* text_len */
+    movs    r1, #0
+5:  cmp     r1, r3
+    bhs     6f
+    adds    r0, r5, #13
+    ldrb    r0, [r0, r1]
+    adds    r12, r1, #5
+    strb    r0, [r2, r12]
     adds    r1, r1, #1
-    b       3b
-4:
-    /* Compute expected ACK = SHA256(temp[0..r3] || self_pub[0..32])[0..3] if txt_type == 0 */
-    str     r3, [sp, #4]            /* save temp_len on stack (r12 is caller-saved!) */
+    b       5b
+6:  adds    r3, r3, #5              /* base temp_len = 5 + text_len */
+    str     r3, [sp, #288]
+
+    /* Compute expected ACK = SHA256(temp[0..5+text_len] || self_pub[0..32])[0..3] if txt_type == 0 */
     ldrb    r0, [r5, #1]
     cmp     r0, #0
     bne     .Lsnd_txt_noack
 
-    ldr     r2, [sp, #4]            /* temp_len */
     sub     sp, sp, #112            /* 108B sha256 ctx + 4B pad */
-    push    {r2, r3}                /* save temp_len + 8B align */
     mov     r0, sp
-    adds    r0, r0, #8
     bl      mc_sha256_init
-    pop     {r2, r3}
     mov     r0, sp
     add     r1, sp, #(112 + 104)
+    ldr     r2, [sp, #(112 + 288)]
     bl      mc_sha256_update
     mov     r0, sp
     add     r1, r4, #NODE_OFF_PUB_KEY
@@ -1101,20 +1682,34 @@ mc_companion_handle_frame:
     bl      mc_sha256_final
     add     sp, sp, #112
 
+    /* If attempt > 3 on TXT_TYPE_PLAIN, append [0, attempt] AFTER hashing (cmd.rs:909-912)! */
+    ldrb    r1, [r5, #2]
+    cmp     r1, #3
+    bls     7f
+    ldr     r3, [sp, #288]
+    add     r2, sp, #104
+    movs    r0, #0
+    strb    r0, [r2, r3]
+    adds    r3, r3, #1
+    strb    r1, [r2, r3]
+    adds    r3, r3, #1
+    str     r3, [sp, #288]
+7:
     add     r0, sp, #72
     bl      _cmp_get_u32
-    mov     r5, r0                  /* r5 = expected_ack u32 */
+    str     r0, [sp, #296]          /* expected_ack */
 
     /* Record expected ACK in 32-slot table */
+    mov     r1, r0
     movs    r0, #0
-    mov     r1, r5
     ldr     r2, [r4, #NODE_OFF_UPTIME_MS]
     add     r3, sp, #8              /* peer_pub32 */
     bl      mc_ack_table_add
     b       .Lsnd_txt_enc
 
 .Lsnd_txt_noack:
-    movs    r5, #0
+    movs    r0, #0
+    str     r0, [sp, #296]
 
 .Lsnd_txt_enc:
     ldr     r6, =g_comp_tx_pkt
@@ -1122,10 +1717,8 @@ mc_companion_handle_frame:
     str     r0, [r6, #0]
     str     r0, [r6, #4]
     str     r0, [r6, #8]
-    movs    r0, #((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD)
+    movs    r0, #(MC_PT_TXT_MSG << 2)
     strb    r0, [r6, #PKT_OFF_HEADER]
-    movs    r0, #0
-    strb    r0, [r6, #PKT_OFF_PATH_LEN]
 
     ldrb    r0, [sp, #8]            /* dest_hash = peer_pub[0] */
     strb    r0, [r6, #(PKT_OFF_PAYLOAD + 0)]
@@ -1135,27 +1728,23 @@ mc_companion_handle_frame:
     add     r0, sp, #40             /* secret32 */
     add     r1, r6, #(PKT_OFF_PAYLOAD + 2)
     add     r2, sp, #104            /* temp */
-    ldr     r3, [sp, #4]            /* temp_len */
+    ldr     r3, [sp, #288]          /* temp_len */
     bl      mc_encrypt_then_mac
     adds    r0, r0, #2
     strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
 
-    mov     r0, r6
-    bl      _cmp_apply_flood_scope
     mov     r0, r4
     mov     r1, r6
-    bl      _cmp_mark_own_pkt
+    ldr     r2, [sp, #292]          /* contact_slot_ptr (NULL if neighbor) */
+    bl      _cmp_route_to_contact   /* r0 = sent_flag (1=flood, 0=direct) */
+    mov     r6, r0
+    ldr     r5, [sp, #296]          /* expected_ack */
+    add     sp, sp, #304
 
-    ldrh    r0, [r4, #NODE_OFF_FLAGS]
-    orr     r0, r0, #NODE_FLAG_TX_PENDING
-    strh    r0, [r4, #NODE_OFF_FLAGS]
-
-    add     sp, sp, #288
-
-    /* Reply: [RESP_CODE_SENT (6), 0 (flood), expected_ack (4), est_timeout_ms (4)] */
+    /* Reply: [RESP_CODE_SENT (6), sent_flag (1=flood, 0=direct), expected_ack (4), est_timeout_ms (4)] */
     movs    r0, #RESP_CODE_SENT
     bl      _cmp_put8
-    movs    r0, #0
+    mov     r0, r6
     bl      _cmp_put8
     mov     r0, r5
     bl      _cmp_put32
@@ -1164,15 +1753,12 @@ mc_companion_handle_frame:
     b       .Lcmp_finish
 
 .Lsnd_txt_nf:
-    add     sp, sp, #288
+    add     sp, sp, #304
     b       .Lcmp_err_notfound
 .Lsnd_txt_full:
-    add     sp, sp, #288
-    movs    r0, #RESP_CODE_ERR
-    bl      _cmp_put8
-    movs    r0, #3                  /* ERR_CODE_TABLE_FULL */
-    bl      _cmp_put8
-    b       .Lcmp_finish
+    add     sp, sp, #304
+    b       .Lcmp_err_full
+    .ltorg
 
 /* --- CMD_GET_DEVICE_TIME (5) -> RESP_CODE_CURR_TIME (9) + u32 LE --- */
 .Lcmd_get_time:
@@ -1304,10 +1890,43 @@ mc_companion_handle_frame:
     strh    r0, [r4, #NODE_OFF_FLAGS]
     b       .Lcmp_ok
 
-/* --- CMD_SEND_SELF_ADVERT (7) --- */
+/* --- CMD_SEND_SELF_ADVERT (7): [7, opt_is_flood] --- */
 .Lcmd_send_advert:
+    movs    r2, #0
+    cmp     r6, #2
+    blo     1f
+    ldrb    r0, [r5, #1]
+    cmp     r0, #1
+    it      eq
+    moveq   r2, #1
+1:  push    {r2}
+    mov     r0, r4
+    ldr     r1, =g_comp_tx_pkt
+    bl      mc_advert_build_packet
+    pop     {r2}
+    ldr     r1, =g_comp_tx_pkt
+    cmp     r2, #0
+    beq     .Lsadv_zero_hop
+    movs    r0, #((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r1, #PKT_OFF_HEADER]
+    movs    r0, #0
+    strb    r0, [r1, #PKT_OFF_PATH_LEN]
+    mov     r0, r1
+    bl      _cmp_apply_flood_scope
+    b       .Lsadv_mark
+.Lsadv_zero_hop:
+    movs    r0, #((MC_PT_ADVERT << 2) | MC_ROUTE_DIRECT)
+    strb    r0, [r1, #PKT_OFF_HEADER]
+    movs    r0, #0
+    strb    r0, [r1, #PKT_OFF_PATH_LEN]
+    strh    r0, [r1, #PKT_OFF_TC0]
+    strh    r0, [r1, #PKT_OFF_TC1]
+.Lsadv_mark:
+    mov     r0, r4
+    ldr     r1, =g_comp_tx_pkt
+    bl      _cmp_mark_own_pkt
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
-    orr     r0, r0, #NODE_FLAG_ADVERT
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
     strh    r0, [r4, #NODE_OFF_FLAGS]
     b       .Lcmp_ok
 
@@ -1641,57 +2260,150 @@ mc_companion_handle_frame:
     str     r0, [r1]
     b       .Lcmp_ok
 
-/* --- CMD_GET_CUSTOM_VARS (40) -> [21, "gps:0,screen:manual,led:1,time_sync:<mode>"] --- */
+/* --- CMD_GET_CUSTOM_VARS (40) -> [21, "gps:X,screen:...,led:X,flood_guard:X,time_sync:<mode>"] --- */
 .Lcmd_get_custom_vars:
     movs    r0, #RESP_CODE_CUSTOM_VARS
     bl      _cmp_put8
-    ldr     r0, =.Ls_custom_vars
-    movs    r1, #36                 /* "gps:0,screen:manual,led:1,time_sync:" */
+    ldr     r0, =.Ls_cv_gps
+    movs    r1, #4
     bl      _cmp_put_bytes
+    ldr     r0, =g_comp_gps_en; ldrb r0, [r0]; adds r0, r0, #'0'; bl _cmp_put8
+    ldr     r0, =.Ls_cv_scr
+    movs    r1, #8
+    bl      _cmp_put_bytes
+    ldr     r0, =g_comp_screen_mode; ldrb r0, [r0]
+    cmp     r0, #0; beq .Lgcv_s_auto
+    cmp     r0, #2; beq .Lgcv_s_off
+    ldr     r0, =.Ls_cv_manual; movs r1, #6; bl _cmp_put_bytes; b .Lgcv_led
+.Lgcv_s_auto:
+    ldr     r0, =.Ls_tsm_auto; movs r1, #4; bl _cmp_put_bytes; b .Lgcv_led
+.Lgcv_s_off:
+    ldr     r0, =.Ls_tsm_off;  movs r1, #3; bl _cmp_put_bytes
+.Lgcv_led:
+    ldr     r0, =.Ls_cv_led; movs r1, #5; bl _cmp_put_bytes
+    ldr     r0, =g_comp_led_en; ldrb r0, [r0]; adds r0, r0, #'0'; bl _cmp_put8
+    ldr     r0, =.Ls_cv_fg;  movs r1, #13; bl _cmp_put_bytes
+    ldr     r0, =g_comp_fg_en; ldrb r0, [r0]; adds r0, r0, #'0'; bl _cmp_put8
+    ldr     r0, =.Ls_cv_ts;  movs r1, #11; bl _cmp_put_bytes
     bl      mc_timesync_get_mode
     cmp     r0, #TIME_MODE_OFF
     bne     1f
-    ldr     r0, =.Ls_tsm_off
-    movs    r1, #3
-    bl      _cmp_put_bytes
-    b       .Lcmp_finish
+    ldr     r0, =.Ls_tsm_off; movs r1, #3; bl _cmp_put_bytes; b .Lcmp_finish
 1:  cmp     r0, #TIME_MODE_AUTO
     bne     2f
-    ldr     r0, =.Ls_tsm_auto
-    movs    r1, #4
-    bl      _cmp_put_bytes
-    b       .Lcmp_finish
-2:  ldr     r0, =.Ls_tsm_listen
-    movs    r1, #6
-    bl      _cmp_put_bytes
+    ldr     r0, =.Ls_tsm_auto; movs r1, #4; bl _cmp_put_bytes; b .Lcmp_finish
+2:  ldr     r0, =.Ls_tsm_listen; movs r1, #6; bl _cmp_put_bytes
     b       .Lcmp_finish
 
 /* --- CMD_SET_CUSTOM_VAR (41): [41, "key:val"] --- */
 .Lcmd_set_custom_var:
-    cmp     r6, #11                 /* [41, "time_sync:..."] */
-    blo     .Lcmp_ok
-    adds    r1, r5, #1
-    ldr     r2, =.Ls_cv_ts_pfx      /* "time_sync:" (10B) */
+    cmp     r6, #4
+    blo     .Lcmp_err_illegal
+    adds    r1, r5, #1              /* key start */
+    subs    r2, r6, #1              /* total len */
+    /* Find ':' separator */
     movs    r3, #0
-1:  ldrb    r0, [r1, r3]
-    ldrb    r12, [r2, r3]
-    cmp     r0, r12
-    bne     .Lcmp_ok
-    adds    r3, r3, #1
-    cmp     r3, #10
-    blo     1b
-    adds    r1, r5, #11             /* val ptr */
-    subs    r2, r6, #11             /* val len */
-2:  cmp     r2, #0
-    beq     .Lcmp_ok
-    subs    r3, r2, #1
+1:  cmp     r3, r2
+    bhs     .Lcmp_ok
     ldrb    r0, [r1, r3]
-    cmp     r0, #0;   beq 3f
-    cmp     r0, #' '; beq 3f
-    b       4f
-3:  subs    r2, r2, #1
-    b       2b
-4:  cmp     r2, #3
+    cmp     r0, #':'
+    beq     2f
+    adds    r3, r3, #1
+    b       1b
+2:  /* r1 = key (len r3), val = r1 + r3 + 1 (len = r2 - r3 - 1) */
+    adds    r12, r3, #1
+    add     r0, r1, r12             /* val_ptr */
+    subs    r2, r2, r12             /* val_len */
+    /* Trim trailing NUL/spaces on val */
+3:  cmp     r2, #0
+    beq     4f
+    subs    r12, r2, #1
+    push    {r3}
+    ldrb    r3, [r0, r12]
+    cmp     r3, #0;   it ne; cmpne r3, #' '
+    pop     {r3}
+    bne     4f
+    subs    r2, r2, #1
+    b       3b
+4:
+    /* gps:0/1 */
+    cmp     r3, #3
+    bne     .Lscv_chk_led
+    ldrb    r12, [r1, #0]; cmp r12, #'g'; bne .Lscv_chk_led
+    ldrb    r12, [r1, #1]; cmp r12, #'p'; bne .Lscv_chk_led
+    ldrb    r12, [r1, #2]; cmp r12, #'s'; bne .Lscv_chk_led
+    movs    r3, #0
+    cmp     r2, #0
+    beq     5f
+    ldrb    r12, [r0, #0]
+    cmp     r12, #'1'; it eq; moveq r3, #1
+5:  ldr     r1, =g_comp_gps_en; strb r3, [r1]
+    b       .Lcmp_ok
+
+.Lscv_chk_led:
+    cmp     r3, #3
+    bne     .Lscv_chk_scr
+    ldrb    r12, [r1, #0]; cmp r12, #'l'; bne .Lscv_chk_scr
+    ldrb    r12, [r1, #1]; cmp r12, #'e'; bne .Lscv_chk_scr
+    ldrb    r12, [r1, #2]; cmp r12, #'d'; bne .Lscv_chk_scr
+    cmp     r2, #0; beq .Lcmp_err_illegal
+    ldrb    r12, [r0, #0]
+    cmp     r12, #'1'; beq .Lscv_led1
+    cmp     r12, #'0'; beq .Lscv_led0
+    cmp     r12, #'o'; bne .Lcmp_err_illegal
+    cmp     r2, #2;    blo .Lcmp_err_illegal
+    ldrb    r12, [r0, #1]
+    cmp     r12, #'n'; beq .Lscv_led1
+    cmp     r12, #'f'; beq .Lscv_led0
+    b       .Lcmp_err_illegal
+.Lscv_led1:
+    ldr     r1, =g_comp_led_en; movs r0, #1; strb r0, [r1]; b .Lcmp_ok
+.Lscv_led0:
+    ldr     r1, =g_comp_led_en; movs r0, #0; strb r0, [r1]; b .Lcmp_ok
+
+.Lscv_chk_scr:
+    cmp     r3, #6
+    bne     .Lscv_chk_fg
+    ldrb    r12, [r1, #0]; cmp r12, #'s'; bne .Lscv_chk_fg
+    ldrb    r12, [r1, #1]; cmp r12, #'c'; bne .Lscv_chk_fg
+    cmp     r2, #0; beq .Lcmp_err_illegal
+    ldrb    r12, [r0, #0]
+    cmp     r12, #'a'; beq .Lscv_scr0
+    cmp     r12, #'0'; beq .Lscv_scr2
+    cmp     r12, #'o'; beq .Lscv_scr2
+    ldr     r1, =g_comp_screen_mode; movs r0, #1; strb r0, [r1]; b .Lcmp_ok
+.Lscv_scr0:
+    ldr     r1, =g_comp_screen_mode; movs r0, #0; strb r0, [r1]; b .Lcmp_ok
+.Lscv_scr2:
+    ldr     r1, =g_comp_screen_mode; movs r0, #2; strb r0, [r1]; b .Lcmp_ok
+
+.Lscv_chk_fg:
+    cmp     r3, #11
+    bne     .Lscv_chk_ts
+    ldrb    r12, [r1, #0]; cmp r12, #'f'; bne .Lscv_chk_ts
+    ldrb    r12, [r1, #6]; cmp r12, #'g'; bne .Lscv_chk_ts
+    cmp     r2, #0; beq .Lcmp_err_illegal
+    ldrb    r12, [r0, #0]
+    cmp     r12, #'1'; beq .Lscv_fg1
+    cmp     r12, #'0'; beq .Lscv_fg0
+    cmp     r12, #'o'; bne .Lcmp_err_illegal
+    cmp     r2, #2;    blo .Lcmp_err_illegal
+    ldrb    r12, [r0, #1]
+    cmp     r12, #'n'; beq .Lscv_fg1
+    cmp     r12, #'f'; beq .Lscv_fg0
+    b       .Lcmp_err_illegal
+.Lscv_fg1:
+    ldr     r1, =g_comp_fg_en; movs r0, #1; strb r0, [r1]; b .Lcmp_ok
+.Lscv_fg0:
+    ldr     r1, =g_comp_fg_en; movs r0, #0; strb r0, [r1]; b .Lcmp_ok
+
+.Lscv_chk_ts:
+    cmp     r3, #9
+    bne     .Lcmp_ok
+    ldrb    r12, [r1, #0]; cmp r12, #'t'; bne .Lcmp_ok
+    ldrb    r12, [r1, #4]; cmp r12, #'_'; bne .Lcmp_ok
+    mov     r1, r0                  /* val_ptr */
+    cmp     r2, #3
     bne     5f
     ldrb    r0, [r1, #0]; cmp r0, #'n'; bne 5f
     ldrb    r0, [r1, #1]; cmp r0, #'o'; bne 5f
@@ -1708,7 +2420,9 @@ mc_companion_handle_frame:
     orr     r0, r0, #NODE_FLAG_TX_PENDING
     strh    r0, [r4, #NODE_OFF_FLAGS]
     b       .Lcmp_ok
-5:  ldrb    r0, [r1, #0]
+5:  cmp     r2, #0
+    beq     .Lcmp_err_illegal
+    ldrb    r0, [r1, #0]
     cmp     r0, #'0'; beq .Lcv_ts_off
     cmp     r0, #'2'; beq .Lcv_ts_auto
     cmp     r0, #'a'; beq .Lcv_ts_auto
@@ -1720,27 +2434,46 @@ mc_companion_handle_frame:
     cmp     r0, #'f'
     bne     .Lcv_ts_listen
 .Lcv_ts_off:
-    movs    r0, #TIME_MODE_OFF
-    bl      mc_timesync_set_mode
-    b       .Lcmp_ok
+    movs    r0, #TIME_MODE_OFF;    bl mc_timesync_set_mode; b .Lcmp_ok
 .Lcv_ts_auto:
-    movs    r0, #TIME_MODE_AUTO
-    bl      mc_timesync_set_mode
-    b       .Lcmp_ok
+    movs    r0, #TIME_MODE_AUTO;   bl mc_timesync_set_mode; b .Lcmp_ok
 .Lcv_ts_listen:
-    movs    r0, #TIME_MODE_LISTEN
-    bl      mc_timesync_set_mode
+    movs    r0, #TIME_MODE_LISTEN; bl mc_timesync_set_mode; b .Lcmp_ok
+    .ltorg
+
+/* --- CMD_SET_TUNING_PARAMS (21) & CMD_GET_TUNING_PARAMS (43) --- */
+.Lcmd_set_tuning:
+    cmp     r6, #9
+    blo     .Lcmp_err_arg
+    adds    r0, r5, #1; bl _cmp_get_u32
+    ldr     r1, =g_comp_rx_delay_ms; str r0, [r1]
+    adds    r0, r5, #5; bl _cmp_get_u32
+    ldr     r1, =g_comp_airtime_milli; str r0, [r1]
     b       .Lcmp_ok
 
-/* --- CMD_GET_TUNING_PARAMS (43) -> [23, rx_delay_le32, airtime_le32] --- */
 .Lcmd_get_tuning:
     movs    r0, #RESP_CODE_TUNING_PARAMS
     bl      _cmp_put8
-    movs    r0, #0
-    bl      _cmp_put32
-    movs    r0, #0
-    bl      _cmp_put32
+    ldr     r0, =g_comp_rx_delay_ms;   ldr r0, [r0]; bl _cmp_put32
+    ldr     r0, =g_comp_airtime_milli; ldr r0, [r0]; bl _cmp_put32
     b       .Lcmp_finish
+
+/* --- CMD_SET_OTHER_PARAMS (38): [38, manual_add, opt telem, opt loc, opt multi_acks] --- */
+.Lcmd_set_other_params:
+    cmp     r6, #2
+    blo     .Lcmp_err_arg
+    ldrb    r0, [r5, #1]; ands r0, r0, #1
+    ldr     r1, =g_comp_manual_add; strb r0, [r1]
+    cmp     r6, #3; blo .Lcmp_ok
+    ldrb    r0, [r5, #2]
+    ldr     r1, =g_comp_telem_modes; strb r0, [r1]
+    cmp     r6, #4; blo .Lcmp_ok
+    ldrb    r0, [r5, #3]
+    ldr     r1, =g_comp_loc_policy; strb r0, [r1]
+    cmp     r6, #5; blo .Lcmp_ok
+    ldrb    r0, [r5, #4]; ands r0, r0, #1
+    ldr     r1, =g_comp_multi_acks; strb r0, [r1]
+    b       .Lcmp_ok
 
 /* --- CMD_GET_STATS (56): [56, type] -> [24, type, ...] --- */
 .Lcmd_get_stats:
@@ -1748,7 +2481,7 @@ mc_companion_handle_frame:
     blo     .Lcmp_err_arg
     ldrb    r5, [r5, #1]
     cmp     r5, #2
-    bhi     .Lcmp_err_arg
+    bhi     .Lcmp_err_illegal
     movs    r0, #RESP_CODE_STATS_V14
     bl      _cmp_put8
     mov     r0, r5
@@ -1757,7 +2490,6 @@ mc_companion_handle_frame:
     beq     .Lst_core
     cmp     r5, #1
     beq     .Lst_radio
-    /* STATS_TYPE_PACKETS (2): 7 x u32 LE */
     ldr     r0, [r4, #NODE_OFF_RX_COUNT];  bl _cmp_put32
     ldr     r0, [r4, #NODE_OFF_TX_COUNT];  bl _cmp_put32
     ldr     r0, [r4, #NODE_OFF_TX_COUNT];  bl _cmp_put32
@@ -1776,9 +2508,9 @@ mc_companion_handle_frame:
     movs    r0, #0;                        bl _cmp_put8
     b       .Lcmp_finish
 .Lst_radio:
-    movw    r0, #0xFF90                    /* -112 dBm i16 */
+    movw    r0, #0xFF90
     bl      _cmp_put16
-    movs    r0, #0xAA                      /* -86 dBm */
+    movs    r0, #0xAA
     bl      _cmp_put8
     ldrb    r0, [r4, #(NODE_OFF_NEIGHBORS + 36)]
     bl      _cmp_put8
@@ -1865,12 +2597,69 @@ mc_companion_handle_frame:
     ldr     r1, =g_comp_hash_mode
     strb    r0, [r1]
     b       .Lcmp_ok
+    .ltorg
 
-/* --- CMD_EXPORT_CONTACT (17): self flood advert when len < 33 --- */
+/* --- CMD_SHARE_CONTACT (16): [16, pub32] -> re-flood stored raw advert --- */
+.Lcmd_share_contact:
+    cmp     r6, #33
+    blo     .Lcmp_err_illegal
+    sub     sp, sp, #8
+    adds    r0, r5, #1
+    mov     r1, sp
+    bl      _cmp_blob_get
+    cmp     r0, #0
+    beq     .Lshc_nf
+    mov     r1, r0
+    ldr     r0, [sp, #0]
+    ldr     r2, =g_comp_tx_pkt
+    bl      mc_packet_parse
+    cmp     r0, #0
+    beq     .Lshc_nf
+    add     sp, sp, #8
+    ldr     r1, =g_comp_tx_pkt
+    movs    r0, #((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r1, #PKT_OFF_HEADER]
+    movs    r0, #0
+    strb    r0, [r1, #PKT_OFF_PATH_LEN]
+    strh    r0, [r1, #PKT_OFF_TC0]
+    strh    r0, [r1, #PKT_OFF_TC1]
+    mov     r0, r1
+    bl      _cmp_apply_flood_scope
+    mov     r0, r4
+    ldr     r1, =g_comp_tx_pkt
+    bl      _cmp_mark_own_pkt
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    b       .Lcmp_ok
+.Lshc_nf:
+    add     sp, sp, #8
+    b       .Lcmp_err_notfound
+
+/* --- CMD_EXPORT_CONTACT (17): self (<33B) or contact (>=33B) --- */
 .Lcmd_export_contact:
     cmp     r6, #33
-    bhs     .Lcmp_err_notfound
-    sub     sp, sp, #528            /* Packet (264B) @ sp+0, raw[256] @ sp+264 */
+    blo     .Lexp_self
+    sub     sp, sp, #8
+    adds    r0, r5, #1
+    mov     r1, sp
+    bl      _cmp_blob_get
+    cmp     r0, #0
+    beq     .Lexp_nf
+    mov     r5, r0
+    movs    r0, #RESP_CODE_EXPORT_CONTACT
+    bl      _cmp_put8
+    ldr     r0, [sp, #0]
+    mov     r1, r5
+    bl      _cmp_put_bytes
+    add     sp, sp, #8
+    b       .Lcmp_finish
+.Lexp_nf:
+    add     sp, sp, #8
+    b       .Lcmp_err_notfound
+
+.Lexp_self:
+    sub     sp, sp, #528
     mov     r0, r4
     mov     r1, sp
     bl      mc_advert_build_packet
@@ -1890,32 +2679,773 @@ mc_companion_handle_frame:
 1:  add     sp, sp, #528
     b       .Lcmp_err_notfound
 
-/* --- CMD_SEND_TELEMETRY_REQ (39): self telemetry when len == 4 --- */
+/* --- CMD_IMPORT_CONTACT (18): [18, raw_advert...] --- */
+.Lcmd_import_contact:
+    cmp     r6, #2
+    blo     .Lcmp_err_illegal
+    sub     sp, sp, #528            /* Packet (264B) @ sp+0, canon_raw[256] @ sp+264 */
+    adds    r0, r5, #1
+    subs    r1, r6, #1
+    mov     r2, sp
+    bl      mc_packet_parse
+    cmp     r0, #0
+    beq     .Limc_bad
+    ldrb    r0, [sp, #PKT_OFF_HEADER]
+    lsrs    r0, r0, #MC_PH_TYPE_SHIFT
+    and     r0, r0, #MC_PH_TYPE_MASK
+    cmp     r0, #MC_PT_ADVERT
+    bne     .Limc_bad
+    mov     r0, sp
+    bl      mc_advert_verify_packet
+    cmp     r0, #1
+    bne     .Limc_bad
+
+    /* Canonicalize as 0-hop flood advert for share/export blob */
+    movs    r0, #((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [sp, #PKT_OFF_HEADER]
+    movs    r0, #0
+    strb    r0, [sp, #PKT_OFF_PATH_LEN]
+    strh    r0, [sp, #PKT_OFF_TC0]
+    strh    r0, [sp, #PKT_OFF_TC1]
+    mov     r0, sp
+    add     r1, sp, #264
+    bl      mc_packet_encode
+    cmp     r0, #0
+    ble     1f
+    mov     r2, r0
+    add     r0, sp, #PKT_OFF_PAYLOAD
+    add     r1, sp, #264
+    bl      _cmp_blob_put
+1:  mov     r0, r4
+    mov     r1, sp
+    bl      mc_companion_upsert_advert
+    add     sp, sp, #528
+    b       .Lcmp_ok
+.Limc_bad:
+    add     sp, sp, #528
+    b       .Lcmp_err_illegal
+    .ltorg
+
+/* --- CMD_IMPORT_PRIVATE_KEY (24): [24, prv64] --- */
+.Lcmd_import_prv:
+    cmp     r6, #65
+    blo     .Lcmp_err_arg
+    ldrb    r0, [r5, #1]
+    ands    r0, r0, #7
+    bne     .Lcmp_err_illegal
+    ldrb    r0, [r5, #32]
+    and     r0, r0, #0xC0
+    cmp     r0, #0x40
+    bne     .Lcmp_err_illegal
+    movs    r0, #0
+1:  adds    r1, r5, #1
+    ldrb    r1, [r1, r0]
+    strb    r1, [r4, r0]
+    adds    r0, r0, #1
+    cmp     r0, #64
+    blo     1b
+    add     r0, r4, #NODE_OFF_PRV_KEY
+    add     r1, r4, #NODE_OFF_PUB_KEY
+    bl      mc_ed25519_derive_pub
+    b       .Lcmp_ok
+
+/* --- CMD_SEND_RAW_DATA (25): [25, path_len, path..., payload(>=4B)] --- */
+.Lcmd_send_raw_data:
+    cmp     r6, #6
+    blo     .Lcmp_err_illegal
+    ldrb    r2, [r5, #1]            /* path_len */
+    mov     r0, r2
+    push    {r2}
+    bl      _cmp_path_bytes         /* r0=path_bytes, r1=valid */
+    pop     {r2}
+    cmp     r1, #0
+    beq     .Lcmp_err_unsup         /* flood unsupported on RAW_DATA per cmd.rs:481 */
+    adds    r3, r0, #2              /* payload start offset in frame */
+    adds    r1, r3, #4
+    cmp     r6, r1
+    blo     .Lcmp_err_illegal       /* min 4B payload */
+    subs    r1, r6, r3              /* pay_len */
+    cmp     r1, #MC_MAX_PACKET_PAYLOAD
+    bhi     .Lcmp_err_full
+
+    ldr     r12, =g_comp_tx_pkt
+    push    {r4}
+    movs    r4, #0
+    str     r4, [r12, #0]
+    str     r4, [r12, #4]
+    str     r4, [r12, #8]
+    movs    r4, #((MC_PT_RAW_CUSTOM << 2) | MC_ROUTE_DIRECT)
+    strb    r4, [r12, #PKT_OFF_HEADER]
+    strb    r2, [r12, #PKT_OFF_PATH_LEN]
+    strh    r1, [r12, #PKT_OFF_PAYLOAD_LEN]
+    movs    r4, #0
+1:  cmp     r4, r0
+    bhs     2f
+    adds    r2, r5, #2
+    ldrb    r2, [r2, r4]
+    push    {r0}
+    add     r0, r12, #PKT_OFF_PATH
+    strb    r2, [r0, r4]
+    pop     {r0}
+    adds    r4, r4, #1
+    b       1b
+2:  movs    r4, #0
+3:  cmp     r4, r1
+    bhs     4f
+    add     r2, r5, r3
+    ldrb    r2, [r2, r4]
+    push    {r0}
+    add     r0, r12, #PKT_OFF_PAYLOAD
+    strb    r2, [r0, r4]
+    pop     {r0}
+    adds    r4, r4, #1
+    b       3b
+4:  pop     {r4}
+    mov     r0, r4
+    ldr     r1, =g_comp_tx_pkt
+    bl      _cmp_mark_own_pkt
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    b       .Lcmp_ok
+
+/* --- CMD_HAS_CONNECTION (28) & CMD_LOGOUT (29) --- */
+.Lcmd_has_conn:
+    cmp     r6, #33
+    blo     .Lcmp_err_arg
+    ldr     r2, =g_comp_conn_cnt
+    ldr     r2, [r2]
+    ldr     r3, =g_comp_conns
+    movs    r12, #0
+.Lhc_loop:
+    cmp     r12, r2
+    bhs     .Lcmp_err_notfound
+    movs    r0, #0
+1:  adds    r1, r5, #1
+    ldrb    r1, [r1, r0]
+    push    {r2}
+    ldrb    r2, [r3, r0]
+    cmp     r1, r2
+    pop     {r2}
+    bne     2f
+    adds    r0, r0, #1
+    cmp     r0, #32
+    blo     1b
+    b       .Lcmp_ok
+2:  add     r3, r3, #COMP_CONN_STRIDE
+    adds    r12, r12, #1
+    b       .Lhc_loop
+
+.Lcmd_logout:
+    cmp     r6, #33
+    blo     .Lcmp_err_arg
+    ldr     r1, =g_comp_conn_cnt
+    ldr     r2, [r1]
+    ldr     r3, =g_comp_conns
+    movs    r12, #0
+.Llo_loop:
+    cmp     r12, r2
+    bhs     .Lcmp_ok
+    movs    r0, #0
+1:  adds    r1, r5, #1
+    ldrb    r1, [r1, r0]
+    push    {r2}
+    ldrb    r2, [r3, r0]
+    cmp     r1, r2
+    pop     {r2}
+    bne     3f
+    adds    r0, r0, #1
+    cmp     r0, #32
+    blo     1b
+    subs    r2, r2, #1
+    ldr     r1, =g_comp_conn_cnt
+    str     r2, [r1]
+2:  cmp     r12, r2
+    bhs     .Lcmp_ok
+    add     r1, r3, #COMP_CONN_STRIDE
+    movs    r0, #0
+4:  ldr     r6, [r1, r0]; str r6, [r3, r0]; adds r0, r0, #4; cmp r0, #COMP_CONN_STRIDE; blo 4b
+    mov     r3, r1
+    adds    r12, r12, #1
+    b       2b
+3:  add     r3, r3, #COMP_CONN_STRIDE
+    adds    r12, r12, #1
+    b       .Llo_loop
+    .ltorg
+
+/* --- CMD_SEND_LOGIN (26) & CMD_SEND_ANON_REQ (57) ---
+ * Both send MC_PT_ANON_REQ: [dest_hash(1), self_pub(32), EtM(secret32, [ts4, payload...])] */
+.Lcmd_send_login:
+    cmp     r6, #33
+    blo     .Lcmp_err_arg
+    subs    r0, r6, #33
+    cmp     r0, #15
+    bhi     .Lcmp_err_illegal
+    movs    r12, #1                 /* is_login = 1 */
+    b       .Lanon_common
+
+.Lcmd_send_anon_req:
+    cmp     r6, #34
+    blo     .Lcmp_err_arg
+    subs    r0, r6, #33
+    cmp     r0, #130
+    bhi     .Lcmp_err_full
+    movs    r12, #0                 /* is_login = 0 */
+
+.Lanon_common:
+    /* Stack 272B: sp+0..7 args, sp+8..39 peer_pub, sp+40..71 secret32,
+     * sp+72..239 plain[168], sp+240 slot_ptr, sp+244 is_login, sp+248 ts4, sp+252 plain_len */
+    sub     sp, sp, #272
+    str     r12, [sp, #244]
+    movs    r0, #0
+    str     r0, [sp, #0]
+    add     r0, sp, #240
+    str     r0, [sp, #4]
+    mov     r0, r4
+    adds    r1, r5, #1
+    movs    r2, #32
+    add     r3, sp, #8
+    bl      _comp_lookup_peer_slot
+    cmp     r0, #0
+    bne     .Lanon_got_peer
+    ldr     r0, [sp, #244]
+    cmp     r0, #0
+    bne     .Lanon_nf               /* CMD_SEND_LOGIN requires existing contact */
+    /* CMD_SEND_ANON_REQ: copy pub32 from frame[1..33] directly, slot_ptr = NULL (0-hop direct) */
+    movs    r0, #0
+    str     r0, [sp, #240]
+    movs    r1, #0
+1:  adds    r2, r5, #1
+    ldrb    r2, [r2, r1]
+    add     r3, sp, #8
+    strb    r2, [r3, r1]
+    adds    r1, r1, #1
+    cmp     r1, #32
+    blo     1b
+
+.Lanon_got_peer:
+    add     r0, r4, #NODE_OFF_PRV_KEY
+    add     r1, sp, #8
+    add     r2, sp, #40
+    bl      mc_ed25519_key_exchange
+    cmp     r0, #0
+    beq     .Lanon_full
+
+    mov     r0, r4
+    bl      _cmp_unique_ts
+    str     r0, [sp, #248]
+    add     r2, sp, #72
+    strb    r0, [r2, #0]
+    lsrs    r1, r0, #8;  strb r1, [r2, #1]
+    lsrs    r1, r0, #16; strb r1, [r2, #2]
+    lsrs    r1, r0, #24; strb r1, [r2, #3]
+
+    subs    r3, r6, #33             /* extra_len */
+    ldr     r0, [sp, #244]          /* is_login */
+    movs    r1, #0
+2:  cmp     r1, r3
+    bhs     3f
+    adds    r12, r5, #33
+    ldrb    r12, [r12, r1]
+    cmp     r0, #0
+    beq     22f
+    cmp     r12, #0
+    beq     3f                      /* stop password at NUL on login */
+22: adds    r2, sp, #76
+    strb    r12, [r2, r1]
+    adds    r1, r1, #1
+    b       2b
+3:  adds    r1, r1, #4
+    str     r1, [sp, #252]
+
+    ldr     r6, =g_comp_tx_pkt
+    movs    r0, #0
+    str     r0, [r6, #0]; str r0, [r6, #4]; str r0, [r6, #8]
+    movs    r0, #(MC_PT_ANON_REQ << 2)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    ldrb    r0, [sp, #8]
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 0)]
+    movs    r1, #0
+4:  add     r2, r4, #NODE_OFF_PUB_KEY
+    ldrb    r0, [r2, r1]
+    add     r2, r6, #(PKT_OFF_PAYLOAD + 1)
+    strb    r0, [r2, r1]
+    adds    r1, r1, #1
+    cmp     r1, #32
+    blo     4b
+
+    add     r0, sp, #40
+    add     r1, r6, #(PKT_OFF_PAYLOAD + 33)
+    add     r2, sp, #72
+    ldr     r3, [sp, #252]
+    bl      mc_encrypt_then_mac
+    adds    r0, r0, #33
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+
+    ldr     r2, [sp, #240]
+    cmp     r2, #0
+    bne     5f
+    ldr     r0, [sp, #244]
+    cmp     r0, #0
+    bne     5f
+    /* Transient ANON_REQ to non-contact defaults to zero-hop direct (cmd.rs:515) */
+    movs    r0, #((MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    movs    r0, #0
+    strb    r0, [r6, #PKT_OFF_PATH_LEN]
+    mov     r0, r4; mov r1, r6; bl _cmp_mark_own_pkt
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]; orr r0, r0, #NODE_FLAG_TX_PENDING; strh r0, [r4, #NODE_OFF_FLAGS]
+    movs    r5, #0
+    b       6f
+5:  mov     r0, r4
+    mov     r1, r6
+    bl      _cmp_route_to_contact
+    mov     r5, r0
+6:
+    bl      _cmp_clear_pending_reqs
+    ldr     r0, [sp, #244]
+    cmp     r0, #0
+    beq     7f
+    add     r0, sp, #8
+    bl      _cmp_get_u32
+    ldr     r1, =g_comp_pending_login
+    str     r0, [r1]
+    mov     r6, r0
+    b       8f
+7:  ldr     r6, [sp, #248]
+    ldr     r1, =g_comp_pending_req
+    str     r6, [r1]
+8:  add     sp, sp, #272
+    movs    r0, #RESP_CODE_SENT; bl _cmp_put8
+    mov     r0, r5;              bl _cmp_put8
+    mov     r0, r6;              bl _cmp_put32
+    movw    r0, #5000;           bl _cmp_put32
+    b       .Lcmp_finish
+.Lanon_nf:
+    add     sp, sp, #272
+    b       .Lcmp_err_notfound
+.Lanon_full:
+    add     sp, sp, #272
+    b       .Lcmp_err_full
+    .ltorg
+
+/* --- Encrypted MC_PT_REQ Senders:
+ *   CMD_SEND_STATUS_REQ (27):         [27, pub32]
+ *   CMD_SEND_TELEMETRY_REQ (39):      [39, 0,0,0] (self) or [39, r0,r1,r2, pub32] (remote)
+ *   CMD_SEND_BINARY_REQ (50):         [50, pub32, req_data...]
+ *   CMD_SEND_PATH_DISCOVERY_REQ (52): [52, 0, pub32] --- */
+.Lcmd_send_status_req:
+    cmp     r6, #33
+    blo     .Lcmp_err_arg
+    adds    r1, r5, #1              /* pub32 */
+    movs    r2, #1                  /* kind = 1 (STATUS) */
+    b       .Lsreq_common
+
 .Lcmd_send_telem:
     cmp     r6, #4
-    bne     .Lcmp_err_notfound
-    movs    r0, #PUSH_CODE_TELEM_RESP
-    bl      _cmp_put8
-    movs    r0, #0
-    bl      _cmp_put8
-    add     r0, r4, #NODE_OFF_PUB_KEY
-    movs    r1, #6
-    bl      _cmp_put_bytes
-    movs    r0, #1                  /* LPP ch 1 */
-    bl      _cmp_put8
-    movs    r0, #116                /* LPP_VOLTAGE */
-    bl      _cmp_put8
+    beq     .Lstelem_self
+    cmp     r6, #36
+    blo     .Lcmp_err_illegal
+    adds    r1, r5, #4              /* pub32 */
+    movs    r2, #2                  /* kind = 2 (TELEM) */
+    b       .Lsreq_common
+
+.Lstelem_self:
+    movs    r0, #PUSH_CODE_TELEM_RESP; bl _cmp_put8
+    movs    r0, #0;                    bl _cmp_put8
+    add     r0, r4, #NODE_OFF_PUB_KEY; movs r1, #6; bl _cmp_put_bytes
+    movs    r0, #1;                    bl _cmp_put8
+    movs    r0, #116;                  bl _cmp_put8
     ldrh    r0, [r4, #NODE_OFF_BATT_MV]
     adds    r0, r0, #5
     movs    r1, #10
     udiv    r5, r0, r1
-    lsrs    r0, r5, #8
-    bl      _cmp_put8
-    mov     r0, r5
-    bl      _cmp_put8
+    lsrs    r0, r5, #8;                bl _cmp_put8
+    mov     r0, r5;                    bl _cmp_put8
     b       .Lcmp_finish
 
-/* --- CMD_RUN_CLI_COMMAND (66) -> [29, reply_text] --- */
+.Lcmd_send_bin_req:
+    cmp     r6, #34
+    blo     .Lcmp_err_arg
+    subs    r0, r6, #33
+    cmp     r0, #160
+    bhi     .Lcmp_err_full
+    adds    r1, r5, #1              /* pub32 */
+    movs    r2, #3                  /* kind = 3 (BINARY) */
+    b       .Lsreq_common
+
+.Lcmd_send_path_disc:
+    cmp     r6, #34
+    blo     .Lcmp_err_illegal
+    ldrb    r0, [r5, #1]
+    cmp     r0, #0
+    bne     .Lcmp_err_illegal
+    adds    r1, r5, #2              /* pub32 */
+    movs    r2, #4                  /* kind = 4 (PATH_DISCOVERY) */
+
+.Lsreq_common:
+    /* Stack 272B: sp+0..7 args, sp+8..39 peer_pub, sp+40..71 secret32,
+     * sp+72..243 plain[172], sp+244 slot_ptr, sp+248 kind, sp+252 ts4, sp+256 plain_len */
+    sub     sp, sp, #272
+    str     r2, [sp, #248]
+    movs    r0, #0
+    str     r0, [sp, #0]
+    add     r0, sp, #244
+    str     r0, [sp, #4]
+    mov     r0, r4
+    movs    r2, #32
+    add     r3, sp, #8
+    bl      _comp_lookup_peer_slot
+    cmp     r0, #0
+    beq     .Lsreq_nf
+
+    add     r0, r4, #NODE_OFF_PRV_KEY
+    add     r1, sp, #8
+    add     r2, sp, #40
+    bl      mc_ed25519_key_exchange
+    cmp     r0, #0
+    beq     .Lsreq_full
+
+    mov     r0, r4
+    bl      _cmp_unique_ts
+    str     r0, [sp, #252]
+    add     r2, sp, #72
+    strb    r0, [r2, #0]
+    lsrs    r1, r0, #8;  strb r1, [r2, #1]
+    lsrs    r1, r0, #16; strb r1, [r2, #2]
+    lsrs    r1, r0, #24; strb r1, [r2, #3]
+
+    ldr     r1, [sp, #248]          /* kind */
+    cmp     r1, #1
+    beq     .Lsreq_mk_status
+    cmp     r1, #2
+    beq     .Lsreq_mk_telem
+    cmp     r1, #3
+    beq     .Lsreq_mk_bin
+    /* kind == 4: PATH_DISCOVERY -> [ts4, 0x03, 0xFE, 0,0,0, rand4] (13B) */
+    movs    r3, #REQ_TYPE_GET_TELEMETRY; strb r3, [r2, #4]
+    movs    r3, #0xFE;                   strb r3, [r2, #5]
+    movs    r3, #0
+    strb    r3, [r2, #6]; strb r3, [r2, #7]; strb r3, [r2, #8]
+    eor     r0, r0, #0x5A
+    str     r0, [r2, #9]
+    movs    r3, #13
+    b       .Lsreq_enc
+
+.Lsreq_mk_status:
+    movs    r3, #REQ_TYPE_GET_STATUS; strb r3, [r2, #4]
+    eor     r0, r0, #0xA5
+    str     r0, [r2, #5]
+    movs    r3, #9
+    b       .Lsreq_enc
+
+.Lsreq_mk_telem:
+    movs    r3, #REQ_TYPE_GET_TELEMETRY; strb r3, [r2, #4]
+    movs    r3, #0
+    strb    r3, [r2, #5]; strb r3, [r2, #6]; strb r3, [r2, #7]; strb r3, [r2, #8]
+    eor     r0, r0, #0x3C
+    str     r0, [r2, #9]
+    movs    r3, #13
+    b       .Lsreq_enc
+
+.Lsreq_mk_bin:
+    subs    r3, r6, #33
+    movs    r1, #0
+1:  cmp     r1, r3
+    bhs     2f
+    adds    r12, r5, #33
+    ldrb    r12, [r12, r1]
+    adds    r0, sp, #76
+    strb    r12, [r0, r1]
+    adds    r1, r1, #1
+    b       1b
+2:  adds    r3, r3, #4
+
+.Lsreq_enc:
+    str     r3, [sp, #256]
+    ldr     r6, =g_comp_tx_pkt
+    movs    r0, #0
+    str     r0, [r6, #0]; str r0, [r6, #4]; str r0, [r6, #8]
+    movs    r0, #(MC_PT_REQ << 2)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    ldrb    r0, [sp, #8]
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 0)]
+    ldrb    r0, [r4, #NODE_OFF_PUB_KEY]
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 1)]
+    add     r0, sp, #40
+    add     r1, r6, #(PKT_OFF_PAYLOAD + 2)
+    add     r2, sp, #72
+    ldr     r3, [sp, #256]
+    bl      mc_encrypt_then_mac
+    adds    r0, r0, #2
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+
+    /* Route: PATH_DISCOVERY forces flood (slot_ptr = NULL), others use contact out_path */
+    ldr     r2, [sp, #244]
+    ldr     r0, [sp, #248]
+    cmp     r0, #4
+    it      eq
+    moveq   r2, #0
+    mov     r0, r4
+    mov     r1, r6
+    bl      _cmp_route_to_contact
+    mov     r5, r0                  /* sent_flag */
+
+    bl      _cmp_clear_pending_reqs
+    ldr     r6, [sp, #252]          /* ts4 tag */
+    ldr     r0, [sp, #248]
+    cmp     r0, #1; beq .Lsreq_p_st
+    cmp     r0, #2; beq .Lsreq_p_tl
+    cmp     r0, #3; beq .Lsreq_p_bn
+    ldr     r1, =g_comp_pending_disc; str r6, [r1]; b .Lsreq_done
+.Lsreq_p_st:
+    add     r0, sp, #8; bl _cmp_get_u32
+    ldr     r1, =g_comp_pending_status; str r0, [r1]; b .Lsreq_done
+.Lsreq_p_tl:
+    ldr     r1, =g_comp_pending_telem; str r6, [r1]; b .Lsreq_done
+.Lsreq_p_bn:
+    ldr     r1, =g_comp_pending_req;   str r6, [r1]
+.Lsreq_done:
+    add     sp, sp, #272
+    movs    r0, #RESP_CODE_SENT; bl _cmp_put8
+    mov     r0, r5;              bl _cmp_put8
+    mov     r0, r6;              bl _cmp_put32
+    movw    r0, #5000;           bl _cmp_put32
+    b       .Lcmp_finish
+.Lsreq_nf:
+    add     sp, sp, #272
+    b       .Lcmp_err_notfound
+.Lsreq_full:
+    add     sp, sp, #272
+    b       .Lcmp_err_full
+    .ltorg
+
+/* --- CMD_SIGN_START (33), CMD_SIGN_DATA (34), CMD_SIGN_FINISH (35) --- */
+.Lcmd_sign_start:
+    movs    r0, #0
+    ldr     r1, =g_comp_sign_len; str r0, [r1]
+    movs    r0, #1
+    ldr     r1, =g_comp_sign_active; strb r0, [r1]
+    movs    r0, #RESP_CODE_SIGN_START; bl _cmp_put8
+    movs    r0, #0;                    bl _cmp_put8
+    movw    r0, #COMP_MAX_SIGN_LEN;    bl _cmp_put32
+    b       .Lcmp_finish
+
+.Lcmd_sign_data:
+    cmp     r6, #2
+    blo     .Lcmp_err_arg
+    ldr     r1, =g_comp_sign_active
+    ldrb    r0, [r1]
+    cmp     r0, #0
+    beq     .Lcmp_err_badstate
+    ldr     r2, =g_comp_sign_len
+    ldr     r3, [r2]
+    subs    r0, r6, #1
+    adds    r12, r3, r0
+    cmp     r12, #COMP_MAX_SIGN_LEN
+    bhi     .Lcmp_err_full
+    str     r12, [r2]
+    ldr     r2, =g_comp_sign_buf
+    add     r2, r2, r3
+    adds    r5, r5, #1
+    movs    r1, #0
+1:  cmp     r1, r0
+    bhs     .Lcmp_ok
+    ldrb    r3, [r5, r1]
+    strb    r3, [r2, r1]
+    adds    r1, r1, #1
+    b       1b
+
+.Lcmd_sign_finish:
+    ldr     r1, =g_comp_sign_active
+    ldrb    r0, [r1]
+    cmp     r0, #0
+    beq     .Lcmp_err_badstate
+    movs    r0, #0
+    strb    r0, [r1]
+    sub     sp, sp, #72             /* sp+0 arg5, sp+8..71 sig64 */
+    add     r0, sp, #8
+    str     r0, [sp, #0]
+    add     r0, r4, #NODE_OFF_PRV_KEY
+    add     r1, r4, #NODE_OFF_PUB_KEY
+    ldr     r2, =g_comp_sign_buf
+    ldr     r3, =g_comp_sign_len
+    ldr     r3, [r3]
+    bl      mc_ed25519_sign
+    movs    r0, #RESP_CODE_SIGNATURE
+    bl      _cmp_put8
+    add     r0, sp, #8
+    movs    r1, #64
+    bl      _cmp_put_bytes
+    add     sp, sp, #72
+    b       .Lcmp_finish
+
+/* --- CMD_SEND_TRACE_PATH (36): [36, tag4, auth4, flags, path_hashes...] --- */
+.Lcmd_send_trace:
+    cmp     r6, #11                 /* need >= 1 hash byte (cmd.rs:655 len > 10) */
+    blo     .Lcmp_err_illegal
+    subs    r2, r6, #10             /* path_bytes */
+    cmp     r2, #(MC_MAX_PACKET_PAYLOAD - 9)
+    bhi     .Lcmp_err_illegal
+    ldrb    r3, [r5, #9]            /* flags */
+    and     r0, r3, #3              /* path_sz */
+    movs    r1, #1
+    lsls    r1, r1, r0              /* hash_size = 1 << path_sz */
+    subs    r12, r1, #1
+    tst     r2, r12
+    bne     .Lcmp_err_illegal
+    lsrs    r1, r2, r0              /* hop_count */
+    cmp     r1, #63
+    bhi     .Lcmp_err_illegal
+
+    adds    r0, r5, #1
+    bl      _cmp_get_u32
+    mov     r12, r0                 /* save tag4 */
+
+    ldr     r1, =g_comp_tx_pkt
+    movs    r0, #0
+    str     r0, [r1, #0]; str r0, [r1, #4]; str r0, [r1, #8]
+    movs    r0, #((MC_PT_TRACE << 2) | MC_ROUTE_DIRECT)
+    strb    r0, [r1, #PKT_OFF_HEADER]
+    movs    r0, #0
+    strb    r0, [r1, #PKT_OFF_PATH_LEN]
+    subs    r2, r6, #1              /* 9 + path_bytes */
+    strh    r2, [r1, #PKT_OFF_PAYLOAD_LEN]
+    movs    r3, #0
+1:  cmp     r3, r2
+    bhs     2f
+    adds    r0, r5, #1
+    ldrb    r0, [r0, r3]
+    push    {r2}
+    add     r2, r1, #PKT_OFF_PAYLOAD
+    strb    r0, [r2, r3]
+    pop     {r2}
+    adds    r3, r3, #1
+    b       1b
+2:  push    {r12}
+    mov     r0, r4
+    bl      _cmp_mark_own_pkt
+    pop     {r5}                    /* tag4 */
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    movs    r0, #RESP_CODE_SENT; bl _cmp_put8
+    movs    r0, #0;              bl _cmp_put8
+    mov     r0, r5;              bl _cmp_put32
+    movw    r0, #5000;           bl _cmp_put32
+    b       .Lcmp_finish
+
+/* --- CMD_GET_ADVERT_PATH (42): [42, rsvd, pub32] --- */
+.Lcmd_get_adv_path:
+    cmp     r6, #34
+    blo     .Lcmp_err_arg
+    ldr     r2, =g_comp_adv_path_cnt
+    ldr     r2, [r2]
+    ldr     r3, =g_comp_adv_paths
+    movs    r12, #0
+.Lgap_loop:
+    cmp     r12, r2
+    bhs     .Lcmp_err_notfound
+    movs    r0, #0
+1:  adds    r1, r5, #2
+    ldrb    r1, [r1, r0]
+    push    {r2}
+    ldrb    r2, [r3, r0]
+    cmp     r1, r2
+    pop     {r2}
+    bne     2f
+    adds    r0, r0, #1
+    cmp     r0, #7
+    blo     1b
+    mov     r5, r3
+    movs    r0, #RESP_CODE_ADVERT_PATH; bl _cmp_put8
+    ldr     r0, [r5, #8];               bl _cmp_put32
+    ldrb    r0, [r5, #7];               bl _cmp_put8
+    ldrb    r0, [r5, #7]
+    bl      _cmp_path_bytes
+    mov     r1, r0
+    adds    r0, r5, #12
+    bl      _cmp_put_bytes
+    b       .Lcmp_finish
+2:  add     r3, r3, #COMP_ADV_PATH_STRIDE
+    adds    r12, r12, #1
+    b       .Lgap_loop
+
+/* --- CMD_FACTORY_RESET (51): [51, "reset"] --- */
+.Lcmd_factory_reset:
+    cmp     r6, #6
+    blo     .Lcmp_err_illegal
+    ldrb    r0, [r5, #1]; cmp r0, #'r'; bne .Lcmp_err_illegal
+    ldrb    r0, [r5, #2]; cmp r0, #'e'; bne .Lcmp_err_illegal
+    ldrb    r0, [r5, #3]; cmp r0, #'s'; bne .Lcmp_err_illegal
+    ldrb    r0, [r5, #4]; cmp r0, #'e'; bne .Lcmp_err_illegal
+    ldrb    r0, [r5, #5]; cmp r0, #'t'; bne .Lcmp_err_illegal
+    movs    r0, #0
+    ldr     r1, =g_comp_contact_cnt; str r0, [r1]
+    ldr     r1, =g_msgq_count;       str r0, [r1]
+    ldr     r1, =g_msgq_head;        str r0, [r1]
+    ldr     r1, =g_comp_conn_cnt;    str r0, [r1]
+    ldr     r1, =g_comp_ch_inited;   str r0, [r1]
+    bl      mc_companion_init_channels
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_REBOOT
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    b       .Lcmp_ok
+
+/* --- CMD_SEND_CONTROL_DATA (55): [55, ctl_type(>=0x80), payload...] --- */
+.Lcmd_send_ctrl_data:
+    cmp     r6, #2
+    blo     .Lcmp_err_illegal
+    ldrb    r0, [r5, #1]
+    tst     r0, #0x80
+    beq     .Lcmp_err_unsup
+    subs    r2, r6, #1
+    cmp     r2, #MC_MAX_PACKET_PAYLOAD
+    bhi     .Lcmp_err_full
+    ldr     r1, =g_comp_tx_pkt
+    movs    r0, #0
+    str     r0, [r1, #0]; str r0, [r1, #4]; str r0, [r1, #8]
+    movs    r0, #((MC_PT_CONTROL << 2) | MC_ROUTE_DIRECT)
+    strb    r0, [r1, #PKT_OFF_HEADER]
+    movs    r0, #0
+    strb    r0, [r1, #PKT_OFF_PATH_LEN]
+    strh    r2, [r1, #PKT_OFF_PAYLOAD_LEN]
+    movs    r3, #0
+1:  cmp     r3, r2
+    bhs     2f
+    adds    r0, r5, #1
+    ldrb    r0, [r0, r3]
+    add     r12, r1, #PKT_OFF_PAYLOAD
+    strb    r0, [r12, r3]
+    adds    r3, r3, #1
+    b       1b
+2:  mov     r0, r4
+    bl      _cmp_mark_own_pkt
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    b       .Lcmp_ok
+
+/* --- CMD_SEND_RAW_PACKET (65): [65, priority, raw_wire_pkt...] --- */
+.Lcmd_send_raw_pkt:
+    cmp     r6, #4
+    blo     .Lcmp_err_illegal
+    adds    r0, r5, #2
+    subs    r1, r6, #2
+    ldr     r2, =g_comp_tx_pkt
+    bl      mc_packet_parse
+    cmp     r0, #0
+    beq     .Lcmp_err_illegal
+    mov     r0, r4
+    ldr     r1, =g_comp_tx_pkt
+    bl      _cmp_mark_own_pkt
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    b       .Lcmp_ok
+    .ltorg
+
+/* --- CMD_RUN_CLI_COMMAND (66) -> [29, opt "xx|", reply_text] --- */
 .Lcmd_cli_cmd:
     movs    r0, #RESP_CODE_CLI_REPLY
     bl      _cmp_put8
@@ -1943,14 +3473,87 @@ mc_companion_handle_frame:
 3:  subs    r6, r6, #1
     b       2b
 4:
+    /* Companion CLI prefix protocol: if len > 4 && cmd[2] == '|', echo cmd[0..3] & strip! */
+    cmp     r6, #4
+    bls     .Lccli_dispatch
+    ldrb    r0, [r5, #2]
+    cmp     r0, #'|'
+    bne     .Lccli_dispatch
+    ldrb    r0, [r5, #0]; bl _cmp_put8
+    ldrb    r0, [r5, #1]; bl _cmp_put8
+    movs    r0, #'|';     bl _cmp_put8
+    adds    r5, r5, #3
+    subs    r6, r6, #3
+5:  cmp     r6, #0
+    beq     .Lccli_ok
+    ldrb    r0, [r5]
+    cmp     r0, #' '
+    bne     .Lccli_dispatch
+    adds    r5, r5, #1
+    subs    r6, r6, #1
+    b       5b
+
+.Lccli_dispatch:
+    /* "ver" */
+    ldr     r1, =.Ls_ccli_ver
+    bl      _ccli_eq
+    cmp     r0, #0
+    beq     .Lccli_chk_board
+    ldr     r0, =.Ls_cmp_fw
+    movs    r1, #11
+    bl      _cmp_put_bytes
+    b       .Lcmp_finish
+
+.Lccli_chk_board:
+    ldr     r1, =.Ls_ccli_board
+    bl      _ccli_eq
+    cmp     r0, #0
+    beq     .Lccli_chk_gfg
+    ldr     r0, =.Ls_cmp_mfr
+    movs    r1, #12
+    bl      _cmp_put_bytes
+    b       .Lcmp_finish
+
+.Lccli_chk_gfg:
+    ldr     r1, =.Ls_ccli_gfg
+    bl      _ccli_eq
+    cmp     r0, #0
+    beq     .Lccli_chk_sfg
+    movs    r0, #'>'; bl _cmp_put8
+    movs    r0, #' '; bl _cmp_put8
+    ldr     r1, =g_comp_fg_en; ldrb r0, [r1]
+    cmp     r0, #0
+    beq     1f
+    ldr     r0, =.Ls_ccli_on; movs r1, #2; bl _cmp_put_bytes; b .Lcmp_finish
+1:  ldr     r0, =.Ls_tsm_off; movs r1, #3; bl _cmp_put_bytes; b .Lcmp_finish
+
+.Lccli_chk_sfg:
+    ldr     r1, =.Ls_ccli_sfg
+    bl      _ccli_pfx
+    cmp     r0, #0
+    beq     .Lccli_chk_tsync
+    ldrb    r1, [r0]
+    movs    r2, #0
+    cmp     r1, #'1'; it eq; moveq r2, #1
+    cmp     r1, #'o'
+    bne     1f
+    ldrb    r1, [r0, #1]
+    cmp     r1, #'n'; it eq; moveq r2, #1
+1:  ldr     r1, =g_comp_fg_en
+    strb    r2, [r1]
+    b       .Lccli_ok
+
+.Lccli_chk_tsync:
     /* "time sync" */
     ldr     r1, =.Ls_ccli_tsync
     bl      _ccli_eq
-    cbz     r0, .Lccli_chk_gts
+    cmp     r0, #0
+    beq     .Lccli_chk_gts
     mov     r0, r4
     ldr     r1, =g_comp_tx_pkt
     bl      mc_timesync_build_req
-    cbz     r0, .Lccli_no_gw
+    cmp     r0, #0
+    beq     .Lccli_no_gw
     mov     r0, r4
     ldr     r1, =g_comp_tx_pkt
     bl      _cmp_mark_own_pkt
@@ -1970,7 +3573,8 @@ mc_companion_handle_frame:
 .Lccli_chk_gts:
     ldr     r1, =.Ls_ccli_gts
     bl      _ccli_eq
-    cbz     r0, .Lccli_chk_sts
+    cmp     r0, #0
+    beq     .Lccli_chk_sts
     movs    r0, #'>'; bl _cmp_put8
     movs    r0, #' '; bl _cmp_put8
     bl      mc_timesync_get_mode
@@ -1983,7 +3587,8 @@ mc_companion_handle_frame:
 .Lccli_chk_sts:
     ldr     r1, =.Ls_ccli_sts
     bl      _ccli_pfx
-    cbz     r0, .Lccli_chk_gtst
+    cmp     r0, #0
+    beq     .Lccli_chk_gtst
     ldrb    r1, [r0, #0]
     cmp     r1, #'0'; beq 1f
     cmp     r1, #'2'; beq 2f
@@ -2000,7 +3605,8 @@ mc_companion_handle_frame:
 .Lccli_chk_gtst:
     ldr     r1, =.Ls_ccli_gtst
     bl      _ccli_eq
-    cbz     r0, .Lccli_chk_gsclk
+    cmp     r0, #0
+    beq     .Lccli_chk_gsclk
     movs    r0, #'>'; bl _cmp_put8
     movs    r0, #' '; bl _cmp_put8
     bl      mc_timesync_get_clock_state
@@ -2016,7 +3622,8 @@ mc_companion_handle_frame:
 .Lccli_chk_gsclk:
     ldr     r1, =.Ls_ccli_gsclk
     bl      _ccli_eq
-    cbz     r0, .Lccli_chk_ssclk
+    cmp     r0, #0
+    beq     .Lccli_chk_ssclk
     movs    r0, #'>'; bl _cmp_put8
     movs    r0, #' '; bl _cmp_put8
     ldr     r1, =g_comp_ui_show_clock
@@ -2028,7 +3635,8 @@ mc_companion_handle_frame:
 .Lccli_chk_ssclk:
     ldr     r1, =.Ls_ccli_ssclk
     bl      _ccli_pfx
-    cbz     r0, .Lccli_chk_stz
+    cmp     r0, #0
+    beq     .Lccli_chk_stz
     ldrb    r0, [r0]
     subs    r0, r0, #'0'
     cmp     r0, #0
@@ -2051,7 +3659,8 @@ mc_companion_handle_frame:
 .Lccli_chk_stz:
     ldr     r1, =.Ls_ccli_stz
     bl      _ccli_pfx
-    cbz     r0, .Lccli_ok
+    cmp     r0, #0
+    beq     .Lccli_ok
     sub     sp, sp, #24
     mov     r2, sp
     movs    r3, #0
@@ -2083,7 +3692,20 @@ mc_companion_handle_frame:
 
 /* --- MCRS_OPCODE (0x70) -> dispatch to mc_mcrs_handle_cmd --- */
 .Lcmd_mcrs:
-    sub     sp, sp, #8
+    cmp     r6, #2
+    blo     .Lcmp_err_illegal
+    ldrb    r0, [r5, #1]
+    cmp     r0, #MCRS_SUB_SEND_PEER_DATA
+    bne     1f
+    cmp     r6, #15
+    blo     .Lcmp_err_illegal
+    cmp     r6, #(15 + MCRS_MAX_PEER_DATA_LEN)
+    bhi     .Lcmp_err_illegal
+    ldrb    r0, [r5, #13]
+    ldrb    r1, [r5, #14]
+    orrs    r0, r0, r1
+    beq     .Lcmp_err_illegal
+1:  sub     sp, sp, #8
     str     r10, [sp, #0]
     mov     r0, r4
     mov     r1, r5
@@ -2098,6 +3720,27 @@ mc_companion_handle_frame:
 
 .Lcmp_ok:
     movs    r0, #RESP_CODE_OK
+    bl      _cmp_put8
+    b       .Lcmp_finish
+
+.Lcmp_err_full:
+    movs    r0, #RESP_CODE_ERR
+    bl      _cmp_put8
+    movs    r0, #ERR_CODE_TABLE_FULL
+    bl      _cmp_put8
+    b       .Lcmp_finish
+
+.Lcmp_err_badstate:
+    movs    r0, #RESP_CODE_ERR
+    bl      _cmp_put8
+    movs    r0, #ERR_CODE_BAD_STATE
+    bl      _cmp_put8
+    b       .Lcmp_finish
+
+.Lcmp_err_illegal:
+    movs    r0, #RESP_CODE_ERR
+    bl      _cmp_put8
+    movs    r0, #ERR_CODE_ILLEGAL_ARG
     bl      _cmp_put8
     b       .Lcmp_finish
 
@@ -2230,19 +3873,26 @@ mc_companion_poll_iter_frame:
     .thumb_func
 mc_companion_rx_packet:
     push    {r4-r11, lr}            /* 36 bytes */
-    /* Stack layout (460 bytes -> 36+460=496, 8B aligned):
+    /* Stack layout (500 bytes -> 36+500=536, 8B aligned):
      *   sp+0..31    secret32 / sha_out32
      *   sp+32..63   peer_pub32
      *   sp+64..247  plain_buf[184]
      *   sp+248..431 msg_body[184]
-     *   sp+432..459 saved ptrs (out_push, out_ack)
+     *   sp+432      out_push_frame
+     *   sp+436      out_ack_pkt
+     *   sp+440..471 peer_name32[32]
+     *   sp+472      peer_contact_slot (NULL if neighbor)
+     *   sp+476      scratch0 / sender_ts
+     *   sp+480      scratch1 / txt_type
+     *   sp+484      scratch2 / ext_attempt
      */
-    sub     sp, sp, #460
+    sub     sp, sp, #500
     mov     r4, r0                  /* node */
     mov     r5, r1                  /* pkt */
     str     r2, [sp, #432]          /* out_push_frame */
     str     r3, [sp, #436]          /* out_ack_pkt */
-    cbz     r3, 1f
+    cmp     r3, #0
+    beq     1f
     movs    r0, #0
     strh    r0, [r3, #PKT_OFF_PAYLOAD_LEN]
 1:
@@ -2253,8 +3903,7 @@ mc_companion_rx_packet:
     ands    r6, r6, #MC_PH_TYPE_MASK
 
     /* Offer packet to Network Time Sync engine first (#time GRP_DATA beacons,
-     * ADVERT FEAT1_TIME_SERVER, and pending ANON_REQ 0x1E RESPONSE / PATH+RESPONSE,
-     * including when gateway is also a contact — meshcore-rs 62b4ab5). */
+     * ADVERT FEAT1_TIME_SERVER, and pending ANON_REQ 0x1E RESPONSE / PATH+RESPONSE). */
     mov     r0, r4
     mov     r1, r5
     bl      mc_timesync_rx_packet
@@ -2271,18 +3920,17 @@ mc_companion_rx_packet:
     beq     .Lrx_none
 
 .Lrx_dispatch:
-    cmp     r6, #MC_PT_GRP_TXT
-    beq     .Lrx_grp_txt
-    cmp     r6, #MC_PT_GRP_DATA
-    beq     .Lrx_grp_data
-    cmp     r6, #MC_PT_TXT_MSG
-    beq     .Lrx_txt_msg
-    cmp     r6, #MC_PT_ADVERT
-    beq     .Lrx_advert
-    cmp     r6, #MC_PT_ACK
-    beq     .Lrx_ack
-    cmp     r6, #MC_PT_PATH
-    beq     .Lrx_path
+    cmp     r6, #MC_PT_GRP_TXT;    beq .Lrx_grp_txt
+    cmp     r6, #MC_PT_GRP_DATA;   beq .Lrx_grp_data
+    cmp     r6, #MC_PT_TXT_MSG;    beq .Lrx_txt_msg
+    cmp     r6, #MC_PT_ADVERT;     beq .Lrx_advert
+    cmp     r6, #MC_PT_ACK;        beq .Lrx_ack
+    cmp     r6, #MC_PT_PATH;       beq .Lrx_path
+    cmp     r6, #MC_PT_REQ;        beq .Lrx_req
+    cmp     r6, #MC_PT_RESPONSE;   beq .Lrx_response
+    cmp     r6, #MC_PT_TRACE;      beq .Lrx_trace
+    cmp     r6, #MC_PT_CONTROL;    beq .Lrx_control
+    cmp     r6, #MC_PT_RAW_CUSTOM; beq .Lrx_raw_custom
     b       .Lrx_none
 
 /* --- 1b. Group Channel Binary Data (MC_PT_GRP_DATA = 0x06) --- */
@@ -2297,7 +3945,8 @@ mc_companion_rx_packet:
     cmp     r10, #COMP_MAX_CHANNELS
     bhs     .Lrx_none
     ldrb    r0, [r9, #0]
-    cbz     r0, .Lrx_gd_next
+    cmp     r0, #0
+    beq     .Lrx_gd_next
     ldrb    r0, [r9, #1]
     cmp     r0, r8
     bne     .Lrx_gd_next
@@ -2309,11 +3958,11 @@ mc_companion_rx_packet:
     cmp     r0, #3
     blt     .Lrx_gd_next
     add     r1, sp, #64
-    ldrb    r2, [r1, #2]
+    ldrb    r2, [r1, #2]            /* data_len */
     subs    r0, r0, #3
     cmp     r2, r0
     bhi     .Lrx_gd_next
-    cmp     r2, #160
+    cmp     r2, #MAX_CHANNEL_DATA_LENGTH
     bhi     .Lrx_gd_next
     add     r6, sp, #248
     movs    r0, #RESP_CODE_CHANNEL_DATA_RECV; strb r0, [r6, #0]
@@ -2328,7 +3977,7 @@ mc_companion_rx_packet:
     ldrbls  r0, [r5, #PKT_OFF_PATH_LEN]
     movhi   r0, #0xFF
     strb    r0, [r6, #5]
-    adds    r3, r2, #3
+    adds    r3, r2, #3              /* dt(2) + len(1) + payload(data_len) */
     movs    r12, #0
 1:  cmp     r12, r3
     bhs     2f
@@ -2349,24 +3998,21 @@ mc_companion_rx_packet:
 /* --- 1. Group Channel Text Message (MC_PT_GRP_TXT = 0x05) --- */
 .Lrx_grp_txt:
     ldrh    r7, [r5, #PKT_OFF_PAYLOAD_LEN]
-    cmp     r7, #19                 /* 1B hash + 2B mac + >=16B block */
+    cmp     r7, #19
     blo     .Lrx_none
-
-    ldrb    r8, [r5, #PKT_OFF_PAYLOAD] /* chan_hash */
+    ldrb    r8, [r5, #PKT_OFF_PAYLOAD]
     ldr     r9, =g_comp_channels
-    movs    r10, #0                 /* idx = 0..15 */
-
+    movs    r10, #0
 .Lrx_gt_loop:
     cmp     r10, #COMP_MAX_CHANNELS
     bhs     .Lrx_none
-    ldrb    r0, [r9, #0]            /* used */
+    ldrb    r0, [r9, #0]
     cmp     r0, #0
     beq     .Lrx_gt_next
-    ldrb    r0, [r9, #1]            /* hash */
+    ldrb    r0, [r9, #1]
     cmp     r0, r8
     bne     .Lrx_gt_next
 
-    /* Try mac_then_decrypt(slot->secret, plain_buf, payload+1, payload_len-1) */
     adds    r0, r9, #36
     add     r1, sp, #64
     add     r2, r5, #(PKT_OFF_PAYLOAD + 1)
@@ -2375,17 +4021,15 @@ mc_companion_rx_packet:
     cmp     r0, #5
     blt     .Lrx_gt_next
 
-    /* Check plain_buf[4] >> 2 == 0 (TXT_TYPE_PLAIN) */
     add     r1, sp, #64
     ldrb    r2, [r1, #4]
     lsrs    r2, r2, #2
     cmp     r2, #0
     bne     .Lrx_gt_next
 
-    /* Decrypted! Format offline message into sp+248 */
     mov     r11, r0                 /* dec_len */
-    add     r6, sp, #248            /* out body */
-    movs    r7, #0                  /* pos */
+    add     r6, sp, #248
+    movs    r7, #0
 
     ldr     r0, =g_comp_app_ver
     ldr     r0, [r0]
@@ -2402,8 +4046,7 @@ mc_companion_rx_packet:
     movs    r7, #1
 
 .Lrx_gt_common:
-    strb    r10, [r6, r7]; adds r7, r7, #1  /* channel_idx */
-    /* path_len if flood (route <= 1), else 0xFF */
+    strb    r10, [r6, r7]; adds r7, r7, #1
     ldrb    r0, [r5, #PKT_OFF_HEADER]
     and     r0, r0, #MC_PH_ROUTE_MASK
     cmp     r0, #1
@@ -2412,42 +4055,35 @@ mc_companion_rx_packet:
     movhi   r0, #0xFF
     strb    r0, [r6, r7]; adds r7, r7, #1
     movs    r0, #0
-    strb    r0, [r6, r7]; adds r7, r7, #1   /* TXT_TYPE_PLAIN */
+    strb    r0, [r6, r7]; adds r7, r7, #1
 
-    /* Copy 4-byte sender timestamp */
     add     r1, sp, #64
     movs    r2, #0
 1:  ldrb    r0, [r1, r2]; strb r0, [r6, r7]; adds r7, r7, #1; adds r2, r2, #1; cmp r2, #4; blo 1b
 
-    /* Copy text from plain_buf[5..dec_len) up to NUL, also save to g_last_msg_text */
-    ldr     r3, =g_last_msg_text
-    movs    r12, #0
     movs    r2, #5
-2:
-    cmp     r2, r11
+2:  cmp     r2, r11
     bhs     3f
     cmp     r7, #COMP_MAX_FRAME_SIZE
     bhs     3f
     ldrb    r0, [r1, r2]
-    cbz     r0, 3f
+    cmp     r0, #0
+    beq     3f
     strb    r0, [r6, r7]
     adds    r7, r7, #1
-    cmp     r12, #63
-    bhs     22f
-    strb    r0, [r3, r12]
-    adds    r12, r12, #1
-22:
     adds    r2, r2, #1
     b       2b
-3:
-    movs    r0, #0
-    strb    r0, [r3, r12]
-
-    /* Copy channel name to g_last_msg_from */
-    ldr     r3, =g_last_msg_from
-    adds    r2, r9, #4
-    movs    r1, #0
-4:  ldrb    r0, [r2, r1]; strb r0, [r3, r1]; adds r1, r1, #1; cmp r1, #32; blo 4b
+3:  subs    r3, r2, #5              /* text_len */
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    cmp     r0, #0
+    bne     4f
+    add     r0, sp, #64
+    push    {r3}
+    bl      _cmp_get_u32
+    pop     {r3}
+4:  adds    r1, r9, #4              /* chan->name */
+    add     r2, sp, #(64 + 5)       /* text_ptr */
+    bl      mc_companion_record_ui_msg
 
     mov     r0, r6
     mov     r1, r7
@@ -2458,102 +4094,170 @@ mc_companion_rx_packet:
     add     r9, r9, #COMP_CHAN_STRIDE
     adds    r10, r10, #1
     b       .Lrx_gt_loop
+    .ltorg
 
-/* --- 2. Direct Text Message (MC_PT_TXT_MSG = 0x02) --- */
+/* --- 2. Direct Text / CLI / Reaction / Signed / PeerData (MC_PT_TXT_MSG = 0x02) --- */
 .Lrx_txt_msg:
-    ldrh    r7, [r5, #PKT_OFF_PAYLOAD_LEN]
-    cmp     r7, #20                 /* 2B hashes + 2B mac + >=16B block */
-    blo     .Lrx_none
-
-    /* Verify dest_hash == self_pub[0] */
-    ldrb    r0, [r5, #(PKT_OFF_PAYLOAD + 0)]
-    ldrb    r1, [r4, #NODE_OFF_PUB_KEY]
-    cmp     r0, r1
-    bne     .Lrx_none
-
-    ldrb    r8, [r5, #(PKT_OFF_PAYLOAD + 1)] /* src_hash */
-
-    /* Scan g_comp_contacts + node->neighbors for peers where pub[0] == src_hash */
-    ldr     r9, =g_comp_contact_cnt
-    ldr     r9, [r9]
-    ldr     r0, [r4, #NODE_OFF_NEIGHBOR_COUNT]
-    add     r11, r9, r0             /* total candidates */
-    movs    r10, #0
-
-.Lrx_dm_loop:
-    cmp     r10, r11
-    bhs     .Lrx_none
-    cmp     r10, r9
-    bhs     .Lrx_dm_from_nbr
-    ldr     r0, =g_comp_contacts
-    movs    r1, #COMP_CONT_STRIDE
-    mla     r6, r10, r1, r0         /* contact slot */
-    ldrb    r0, [r6, #0]
-    cmp     r0, r8
-    bne     .Lrx_dm_next
-    mov     r1, r6                  /* peer_pub ptr */
-    b       .Lrx_dm_try
-
-.Lrx_dm_from_nbr:
-    sub     r0, r10, r9
-    movs    r1, #NEIGHBOR_STRIDE
-    add     r6, r4, #NODE_OFF_NEIGHBORS
-    mla     r6, r0, r1, r6
-    ldrb    r0, [r6, #0]
-    cmp     r0, r8
-    bne     .Lrx_dm_next
-    mov     r1, r6
-
-.Lrx_dm_try:
-    /* Copy peer_pub to sp+32 */
-    movs    r2, #0
-1:  ldrb    r0, [r1, r2]; add r3, sp, #32; strb r0, [r3, r2]; adds r2, r2, #1; cmp r2, #32; blo 1b
-
-    add     r0, r4, #NODE_OFF_PRV_KEY
-    add     r1, sp, #32
-    mov     r2, sp                  /* secret32 at sp+0 */
-    bl      mc_ed25519_key_exchange
-    cmp     r0, #0
-    beq     .Lrx_dm_next
-
-    mov     r0, sp                  /* secret32 */
-    add     r1, sp, #64             /* plain_buf */
-    add     r2, r5, #(PKT_OFF_PAYLOAD + 2)
-    subs    r3, r7, #2
-    bl      mc_mac_then_decrypt
+    mov     r0, sp
+    movs    r1, #5
+    bl      _rx_decrypt_peer_dg
     cmp     r0, #5
-    blt     .Lrx_dm_next
-
-    /* Matched peer & decrypted! */
+    blt     .Lrx_none
     mov     r8, r0                  /* dec_len */
+    add     r0, sp, #64
+    bl      _cmp_get_u32
+    str     r0, [sp, #476]          /* sender_ts */
     add     r1, sp, #64
     ldrb    r2, [r1, #4]
     lsrs    r2, r2, #2              /* txt_type */
+    str     r2, [sp, #480]
+
     cmp     r2, #MC_TXT_TYPE_PEER_DATA
     beq     .Lrx_dm_peer_data
-    cmp     r2, #0
-    beq     .Lrx_dm_plain
-    cmp     r2, #1
-    beq     .Lrx_dm_plain
+    cmp     r2, #MC_TXT_TYPE_SIGNED_PLAIN
+    beq     .Lrx_dm_signed
+    cmp     r2, #MC_TXT_TYPE_PLAIN
+    beq     .Lrx_dm_text
+    cmp     r2, #MC_TXT_TYPE_CLI_DATA
+    beq     .Lrx_dm_text
+    cmp     r2, #MC_TXT_TYPE_CLI_COMMAND
+    beq     .Lrx_dm_text
     b       .Lrx_none
 
+/* --- 2a. MCRS PEER_DATA (txt_type == 0x38, wire flags == 0xE0 | (attempt & 3)) --- */
 .Lrx_dm_peer_data:
-    add     r0, sp, #64
-    mov     r1, r8
+    cmp     r8, #8
+    blt     .Lrx_none
+    add     r1, sp, #64
+    ldrb    r0, [r1, #5]
+    ldrb    r2, [r1, #6]
+    orr     r0, r0, r2, lsl #8      /* app_id */
+    cmp     r0, #0
+    beq     .Lrx_none
+    ldrb    r9, [r1, #7]            /* pay_len */
+    cmp     r9, #MCRS_MAX_PEER_DATA_LEN
+    bhi     .Lrx_none
+    adds    r2, r9, #8
+    cmp     r2, r8
+    bhi     .Lrx_none
+
+    /* ext_attempt = (8 + pay_len < dec_len) ? plain_buf[8 + pay_len] : 0 */
+    movs    r3, #0
+    cmp     r2, r8
+    it      lo
+    ldrblo  r3, [r1, r2]
+    str     r3, [sp, #484]
+
+    /* Update contact lastmod if known */
+    ldr     r3, [sp, #472]
+    cmp     r3, #0
+    beq     1f
+    ldr     r2, [r4, #NODE_OFF_RTC_SEC]
+    str     r2, [r3, #136]
+1:
+    /* Optional FloodGuard PEER_DATA dedup when g_comp_fg_en != 0 */
+    ldr     r2, =g_comp_fg_en
+    ldrb    r2, [r2]
+    cmp     r2, #0
+    beq     .Lrx_pd_queue
+    sub     sp, sp, #16
+    add     r2, sp, #(16 + 64 + 8)
+    str     r2, [sp, #0]
+    str     r9, [sp, #4]
+    mov     r3, r0                  /* app_id */
+    ldr     r0, =g_comp_fg_state
+    add     r1, sp, #(16 + 32)      /* peer_pub[0..6] */
+    ldr     r2, [sp, #(16 + 476)]   /* sender_ts */
+    bl      mc_flood_guard_peer_data
+    add     sp, sp, #16
+    cmp     r0, #0
+    bne     .Lrx_pd_ack             /* duplicate -> still ACK, skip re-queueing! */
+
+.Lrx_pd_queue:
+    /* Build 17 + pay_len SUB_SYNC_PEER_DATA frame in sp+248 */
+    add     r6, sp, #248
+    movs    r0, #MCRS_OPCODE;             strb r0, [r6, #0]
+    movs    r0, #MCRS_SUB_SYNC_PEER_DATA; strb r0, [r6, #1]
+    ldrb    r0, [r5, #PKT_OFF_SNR];       strb r0, [r6, #2]
+    add     r1, sp, #32
+    movs    r2, #0
+2:  ldrb    r0, [r1, r2]; adds r3, r2, #3; strb r0, [r6, r3]; adds r2, r2, #1; cmp r2, #6; blo 2b
+    ldrb    r0, [r5, #PKT_OFF_HEADER]
+    and     r0, r0, #MC_PH_ROUTE_MASK
+    cmp     r0, #1
+    ite     ls
+    ldrbls  r0, [r5, #PKT_OFF_PATH_LEN]
+    movhi   r0, #0xFF
+    strb    r0, [r6, #9]
+    add     r1, sp, #64
+    movs    r2, #0
+3:  ldrb    r0, [r1, r2]; adds r3, r2, #10; strb r0, [r6, r3]; adds r2, r2, #1; cmp r2, #4; blo 3b
+    adds    r2, r9, #3              /* app_id(2) + len(1) + pay(pay_len) */
+    movs    r3, #0
+4:  cmp     r3, r2
+    bhs     5f
+    adds    r0, r3, #5
+    ldrb    r0, [r1, r0]
+    adds    r12, r3, #14
+    strb    r0, [r6, r12]
+    adds    r3, r3, #1
+    b       4b
+5:  mov     r0, r6
+    adds    r1, r9, #17
     bl      mc_mcrs_push_peer_data
+
+.Lrx_pd_ack:
+    /* Build auto-ACK = SHA256(plain_buf[0..8+pay_len] || [ext_attempt] || peer_pub32)[0..4] */
+    sub     sp, sp, #112
+    mov     r0, sp
+    bl      mc_sha256_init
+    mov     r0, sp
+    add     r1, sp, #(112 + 64)
+    adds    r2, r9, #8
+    bl      mc_sha256_update
+    mov     r0, sp
+    add     r1, sp, #(112 + 484)    /* &ext_attempt (low byte) */
+    movs    r2, #1
+    bl      mc_sha256_update
+    mov     r0, sp
+    add     r1, sp, #(112 + 32)     /* peer_pub32 */
+    movs    r2, #32
+    bl      mc_sha256_update
+    mov     r0, sp
+    add     r1, sp, #(112 + 476)    /* store 32B hash? No! Use sp+80 inside sha_ctx? Use msg_body sp+(112+248)! */
+    add     r1, sp, #(112 + 248)
+    bl      mc_sha256_final
+    add     sp, sp, #112
+
+    mov     r0, sp
+    movs    r1, #MC_PT_ACK
+    add     r2, sp, #248
+    movs    r3, #4
+    bl      _rx_build_return_pkt
+
     ldr     r0, [sp, #432]
     cmp     r0, #0
     beq     .Lrx_none
-    movs    r1, #COMP_FRAME_OUT; strb r1, [r0, #0]
-    movs    r1, #2;              strb r1, [r0, #1]
-    movs    r1, #0;              strb r1, [r0, #2]
-    movs    r1, #MCRS_PUSH_OPCODE; strb r1, [r0, #3]
+    movs    r1, #COMP_FRAME_OUT;            strb r1, [r0, #0]
+    movs    r1, #2;                         strb r1, [r0, #1]
+    movs    r1, #0;                         strb r1, [r0, #2]
+    movs    r1, #MCRS_PUSH_OPCODE;          strb r1, [r0, #3]
     movs    r1, #MCRS_SUB_PEER_DATA_WAITING; strb r1, [r0, #4]
     movs    r0, #5
     b       .Lrx_ret
 
-.Lrx_dm_plain:
-    /* Format RESP_CODE_CONTACT_MSG_RX (7) or V3 (16) */
+/* --- 2b. Signed Plain Text (txt_type == 2) --- */
+.Lrx_dm_signed:
+    cmp     r8, #9
+    blt     .Lrx_none
+    movs    r10, #9                 /* text_start = 9 (extra4 at 5..9) */
+    b       .Lrx_dm_format
+
+/* --- 2c. Plain (0), CLI_DATA / Reaction (1), CLI_COMMAND (3) --- */
+.Lrx_dm_text:
+    movs    r10, #5                 /* text_start = 5 */
+
+.Lrx_dm_format:
     add     r6, sp, #248
     movs    r7, #0
     ldr     r0, =g_comp_app_ver
@@ -2566,11 +4270,9 @@ mc_companion_rx_packet:
                                            strb r0, [r6, #3]
     movs    r7, #4
     b       2f
-1:
-    movs    r0, #RESP_CODE_CONTACT_MSG_RX; strb r0, [r6, #0]
+1:  movs    r0, #RESP_CODE_CONTACT_MSG_RX; strb r0, [r6, #0]
     movs    r7, #1
 2:
-    /* 6-byte sender pubkey prefix */
     add     r1, sp, #32
     movs    r3, #0
 3:  ldrb    r0, [r1, r3]; strb r0, [r6, r7]; adds r7, r7, #1; adds r3, r3, #1; cmp r3, #6; blo 3b
@@ -2582,105 +4284,227 @@ mc_companion_rx_packet:
     ldrbls  r0, [r5, #PKT_OFF_PATH_LEN]
     movhi   r0, #0xFF
     strb    r0, [r6, r7]; adds r7, r7, #1
-    strb    r2, [r6, r7]; adds r7, r7, #1   /* txt_type */
+    ldr     r2, [sp, #480]          /* txt_type */
+    strb    r2, [r6, r7]; adds r7, r7, #1
 
-    /* 4-byte timestamp */
     add     r1, sp, #64
     movs    r3, #0
 4:  ldrb    r0, [r1, r3]; strb r0, [r6, r7]; adds r7, r7, #1; adds r3, r3, #1; cmp r3, #4; blo 4b
 
-    /* Copy text up to NUL */
-    ldr     r3, =g_last_msg_text
-    movs    r12, #0
-    movs    r11, #5
+    /* Optional 4B signature prefix for SIGNED_PLAIN (r10 == 9) */
+    cmp     r10, #9
+    bne     5f
+    movs    r3, #5
+44: ldrb    r0, [r1, r3]; strb r0, [r6, r7]; adds r7, r7, #1; adds r3, r3, #1; cmp r3, #9; blo 44b
 5:
-    cmp     r11, r8
-    bhs     6f
+    mov     r11, r10
+6:  cmp     r11, r8
+    bhs     7f
     cmp     r7, #COMP_MAX_FRAME_SIZE
-    bhs     6f
+    bhs     7f
     ldrb    r0, [r1, r11]
-    cbz     r0, 6f
+    cmp     r0, #0
+    beq     7f
     strb    r0, [r6, r7]
     adds    r7, r7, #1
-    cmp     r12, #63
-    bhs     55f
-    strb    r0, [r3, r12]
-    adds    r12, r12, #1
-55:
     adds    r11, r11, #1
-    b       5b
-6:
-    movs    r0, #0
-    strb    r0, [r3, r12]
-
-    ldr     r3, =g_last_msg_from
-    movs    r0, #'D'; strb r0, [r3, #0]
-    movs    r0, #'M'; strb r0, [r3, #1]
-    movs    r0, #0;   strb r0, [r3, #2]
-
+    b       6b
+7:
     mov     r0, r6
     mov     r1, r7
     bl      mc_companion_push_msg
 
-    /* Build auto-ACK packet if txt_type == 0 and out_ack_pkt != NULL:
-     * ack = SHA256(plain_buf[0 .. r11] || sender_pub[0..32])[0..3] (companion.rs:1820) */
-    add     r1, sp, #64
-    ldrb    r2, [r1, #4]
-    lsrs    r2, r2, #2
-    cmp     r2, #0
-    bne     .Lrx_emit_msg_waiting
-    ldr     r6, [sp, #436]          /* out_ack_pkt */
-    cmp     r6, #0
-    beq     .Lrx_emit_msg_waiting
+    /* Update UI message history & auto-ACK ONLY for human chat (txt_type == 0 or 2)! */
+    ldr     r2, [sp, #480]
+    cmp     r2, #MC_TXT_TYPE_PLAIN
+    beq     .Lrx_dm_chat_ui
+    cmp     r2, #MC_TXT_TYPE_SIGNED_PLAIN
+    beq     .Lrx_dm_chat_ui
+    b       .Lrx_emit_msg_waiting
 
+.Lrx_dm_chat_ui:
+    ldr     r3, [sp, #472]
+    cmp     r3, #0
+    beq     1f
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    str     r0, [r3, #136]
+1:  ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    cmp     r0, #0
+    it      eq
+    ldreq   r0, [sp, #476]
+    add     r1, sp, #440            /* peer_name32 */
+    add     r2, sp, #64
+    add     r2, r2, r10             /* text start */
+    subs    r3, r11, r10            /* text_len */
+    bl      mc_companion_record_ui_msg
+
+    /* Compute ACK = SHA256(plain_buf[0..r11] || (signed ? self_pub32 : peer_pub32))[0..4] */
     sub     sp, sp, #112
     mov     r0, sp
     bl      mc_sha256_init
     mov     r0, sp
     add     r1, sp, #(112 + 64)
-    mov     r2, r11                 /* 5 + text_len */
+    mov     r2, r11
     bl      mc_sha256_update
+    ldr     r2, [sp, #(112 + 480)]
+    cmp     r2, #MC_TXT_TYPE_SIGNED_PLAIN
+    ite     eq
+    addeq   r1, r4, #NODE_OFF_PUB_KEY
+    addne   r1, sp, #(112 + 32)
     mov     r0, sp
-    add     r1, sp, #(112 + 32)     /* sender_pub32 */
     movs    r2, #32
     bl      mc_sha256_update
     mov     r0, sp
-    add     r1, sp, #112            /* sha_out at old sp+0 */
+    add     r1, sp, #(112 + 248)
     bl      mc_sha256_final
     add     sp, sp, #112
 
-    movs    r0, #0
-    str     r0, [r6, #0]
-    str     r0, [r6, #4]
-    str     r0, [r6, #8]
-    movs    r0, #((MC_PT_ACK << 2) | MC_ROUTE_FLOOD)
-    strb    r0, [r6, #PKT_OFF_HEADER]
-    movs    r0, #0
-    strb    r0, [r6, #PKT_OFF_PATH_LEN]
-    movs    r0, #4
-    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
-    ldr     r0, [sp, #0]
-    str     r0, [r6, #PKT_OFF_PAYLOAD]
-
-    mov     r0, r4
-    mov     r1, r6
-    bl      _cmp_mark_own_pkt
+    mov     r0, sp
+    movs    r1, #MC_PT_ACK
+    add     r2, sp, #248
+    movs    r3, #4
+    bl      _rx_build_return_pkt
     b       .Lrx_emit_msg_waiting
-
-.Lrx_dm_next:
-    adds    r10, r10, #1
-    b       .Lrx_dm_loop
+    .ltorg
 
 /* --- 3. Advert Received (MC_PT_ADVERT = 0x04) --- */
 .Lrx_advert:
     ldrh    r0, [r5, #PKT_OFF_PAYLOAD_LEN]
     cmp     r0, #101
     blo     .Lrx_none
-    /* Upsert contact into g_comp_contacts + emit PUSH_CODE_ADVERT (0x80) */
+
+    /* Record inbound AdvertPath (pfx7, path_len, recv_ts, path) in g_comp_adv_paths */
+    ldrb    r0, [r5, #PKT_OFF_PATH_LEN]
+    bl      _cmp_path_bytes
+    cmp     r1, #0
+    beq     .Lrx_adv_blob
+    mov     r8, r0                  /* path_bytes */
+    add     r7, r5, #PKT_OFF_PAYLOAD
+    ldr     r1, =g_comp_adv_path_cnt
+    ldr     r2, [r1]
+    ldr     r3, =g_comp_adv_paths
+    movs    r6, #0
+.Lrx_ap_scan:
+    cmp     r6, r2
+    bhs     .Lrx_ap_new
+    movs    r0, #0
+1:  ldrb    r12, [r7, r0]; ldrb r9, [r3, r0]; cmp r12, r9; bne 2f
+    adds    r0, r0, #1; cmp r0, #7; blo 1b
+    b       .Lrx_ap_fill
+2:  add     r3, r3, #COMP_ADV_PATH_STRIDE
+    adds    r6, r6, #1
+    b       .Lrx_ap_scan
+.Lrx_ap_new:
+    cmp     r2, #COMP_MAX_ADV_PATHS
+    bhs     .Lrx_ap_ovw
+    adds    r6, r2, #1
+    str     r6, [r1]
+    b       .Lrx_ap_fill
+.Lrx_ap_ovw:
+    ldr     r3, =g_comp_adv_paths
+.Lrx_ap_fill:
+    movs    r0, #0
+3:  ldrb    r12, [r7, r0]; strb r12, [r3, r0]; adds r0, r0, #1; cmp r0, #7; blo 3b
+    ldrb    r0, [r5, #PKT_OFF_PATH_LEN]; strb r0, [r3, #7]
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]; str  r0, [r3, #8]
+    movs    r0, #0
+4:  cmp     r0, r8; bhs .Lrx_adv_blob
+    add     r1, r5, #PKT_OFF_PATH; ldrb r12, [r1, r0]
+    adds    r1, r3, #12; strb r12, [r1, r0]
+    adds    r0, r0, #1; b 4b
+
+.Lrx_adv_blob:
+    /* Store canonical flood raw advert in g_comp_blobs for CMD_SHARE/EXPORT_CONTACT */
+    sub     sp, sp, #272
+    movs    r0, #0
+1:  ldr     r1, [r5, r0]; str r1, [sp, r0]; adds r0, r0, #4; cmp r0, #PKT_STRUCT_SIZE; blo 1b
+    movs    r0, #((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [sp, #PKT_OFF_HEADER]
+    movs    r0, #0
+    strh    r0, [sp, #PKT_OFF_TC0]
+    strh    r0, [sp, #PKT_OFF_TC1]
+    mov     r0, sp
+    add     r1, sp, #(4 + 248)      /* reuse msg_body above! sp_orig+248 = sp+272+248 = sp+520 */
+    add     r1, sp, #(272 + 248)
+    bl      mc_packet_encode
+    add     sp, sp, #272
+    cmp     r0, #0
+    ble     2f
+    mov     r2, r0
+    add     r0, r5, #PKT_OFF_PAYLOAD
+    add     r1, sp, #248
+    bl      _cmp_blob_put
+2:
+    /* Check manual_add_contacts: if manual & not already in contacts -> emit PUSH_CODE_NEW_ADVERT (0x8A) */
+    ldr     r0, =g_comp_manual_add
+    ldrb    r0, [r0]
+    ands    r0, r0, #1
+    beq     .Lrx_adv_auto
+    /* Check if already in g_comp_contacts */
+    movs    r0, #0; str r0, [sp, #0]; add r0, sp, #472; str r0, [sp, #4]
+    mov     r0, r4; add r1, r5, #PKT_OFF_PAYLOAD; movs r2, #32; add r3, sp, #32
+    bl      _comp_lookup_peer_slot
+    cmp     r0, #1
+    beq     .Lrx_adv_auto
+    /* Check autoadd_cfg bit for adv_type */
+    add     r7, r5, #PKT_OFF_PAYLOAD
+    ldrb    r1, [r7, #100]
+    and     r1, r1, #0x0F
+    ldr     r2, =g_comp_autoadd_cfg; ldrb r2, [r2]
+    cmp     r1, #1; bne 31f; tst r2, #2; bne .Lrx_adv_auto; b .Lrx_adv_new_push
+31: cmp     r1, #2; bne 32f; tst r2, #4; bne .Lrx_adv_auto; b .Lrx_adv_new_push
+32: cmp     r1, #3; bne 33f; tst r2, #8; bne .Lrx_adv_auto; b .Lrx_adv_new_push
+33: cmp     r1, #4; bne .Lrx_adv_new_push; tst r2, #16; bne .Lrx_adv_auto
+
+.Lrx_adv_new_push:
+    /* Emit PUSH_CODE_NEW_ADVERT (0x8A) contact frame (148B body -> 151B wrapped) */
+    ldr     r6, [sp, #432]
+    cmp     r6, #0
+    beq     .Lrx_none
+    movs    r0, #0
+1:  str     r0, [r6, r0]; adds r0, r0, #4; cmp r0, #156; blo 1b
+    movs    r0, #COMP_FRAME_OUT;       strb r0, [r6, #0]
+    movs    r0, #148;                  strb r0, [r6, #1]
+    movs    r0, #0;                    strb r0, [r6, #2]
+    movs    r0, #PUSH_CODE_NEW_ADVERT; strb r0, [r6, #3]
+    add     r7, r5, #PKT_OFF_PAYLOAD
+    movs    r0, #0
+2:  ldrb    r1, [r7, r0]; adds r2, r6, #4; strb r1, [r2, r0]; adds r0, r0, #1; cmp r0, #32; blo 2b
+    ldrb    r8, [r7, #100]
+    and     r0, r8, #0x0F; strb r0, [r6, #36]   /* adv_type */
+    movs    r0, #0xFF;     strb r0, [r6, #38]   /* out_path_len */
+    adds    r0, r7, #32; bl _cmp_get_u32
+    adds    r1, r6, #135
+    strb    r0, [r1, #0]; lsrs r2, r0, #8; strb r2, [r1, #1]
+    lsrs    r2, r0, #16; strb r2, [r1, #2]; lsrs r2, r0, #24; strb r2, [r1, #3]
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    adds    r1, r6, #147
+    strb    r0, [r1, #0]; lsrs r2, r0, #8; strb r2, [r1, #1]
+    lsrs    r2, r0, #16; strb r2, [r1, #2]; lsrs r2, r0, #24; strb r2, [r1, #3]
+    /* Parse optional lat/lon & name into r6+139..146 and r6+103..134 */
+    ldrh    r9, [r5, #PKT_OFF_PAYLOAD_LEN]
+    movs    r3, #101
+    tst     r8, #MC_ADV_LATLON_MASK
+    beq     3f
+    adds    r0, r3, #8; cmp r0, r9; bhi 5f
+    movs    r0, #0
+22: adds    r1, r7, r3; ldrb r1, [r1, r0]; adds r2, r6, #139; strb r1, [r2, r0]; adds r0, r0, #1; cmp r0, #8; blo 22b
+    adds    r3, r3, #8
+3:  tst     r8, #MC_ADV_FEAT1_MASK; it ne; addne r3, r3, #2
+    tst     r8, #MC_ADV_FEAT2_MASK; it ne; addne r3, r3, #2
+    tst     r8, #MC_ADV_NAME_MASK;  beq 5f
+    movs    r1, #0
+4:  cmp     r3, r9; bhs 5f; cmp r1, #31; bhs 5f
+    ldrb    r0, [r7, r3]; cmp r0, #0; beq 5f
+    adds    r2, r6, #103; strb r0, [r2, r1]
+    adds    r1, r1, #1; adds r3, r3, #1; b 4b
+5:  movs    r0, #151
+    b       .Lrx_ret
+
+.Lrx_adv_auto:
     mov     r0, r4
     mov     r1, r5
     bl      mc_companion_upsert_advert
-
     ldr     r0, [sp, #432]
     cmp     r0, #0
     beq     .Lrx_none
@@ -2693,19 +4517,20 @@ mc_companion_rx_packet:
 1:  ldrb    r3, [r1, r2]; adds r6, r0, #4; strb r3, [r6, r2]; adds r2, r2, #1; cmp r2, #32; blo 1b
     movs    r0, #36
     b       .Lrx_ret
+    .ltorg
 
-/* --- 4. Delivery ACK Received (MC_PT_ACK = 0x03) & Return PATH+ACK (MC_PT_PATH = 0x08) --- */
+/* --- 4. Delivery ACK Received (MC_PT_ACK = 0x03) --- */
 .Lrx_ack:
     ldrh    r0, [r5, #PKT_OFF_PAYLOAD_LEN]
     cmp     r0, #4
     blo     .Lrx_none
     add     r0, r5, #PKT_OFF_PAYLOAD
     bl      _cmp_get_u32
-    mov     r6, r0                  /* ack u32 */
+    mov     r6, r0
 .Lrx_ack_match:
     movs    r0, #0
     mov     r1, r6
-    mov     r2, sp                  /* &sent_ms */
+    mov     r2, sp
     bl      mc_ack_table_match
     cmp     r0, #1
     bne     .Lrx_none
@@ -2715,7 +4540,7 @@ mc_companion_rx_packet:
     beq     .Lrx_none
     ldr     r2, [r4, #NODE_OFF_UPTIME_MS]
     ldr     r3, [sp, #0]
-    subs    r2, r2, r3              /* rtt_ms */
+    subs    r2, r2, r3
 
     movs    r1, #COMP_FRAME_OUT;           strb r1, [r0, #0]
     movs    r1, #9;                        strb r1, [r0, #1]
@@ -2732,95 +4557,342 @@ mc_companion_rx_packet:
     movs    r0, #12
     b       .Lrx_ret
 
-.Lrx_path:
-    ldrh    r7, [r5, #PKT_OFF_PAYLOAD_LEN]
-    cmp     r7, #20                 /* 2B hashes + 2B mac + >=16B block */
-    blo     .Lrx_none
-    ldrb    r0, [r5, #(PKT_OFF_PAYLOAD + 0)]
-    ldrb    r1, [r4, #NODE_OFF_PUB_KEY]
-    cmp     r0, r1
-    bne     .Lrx_none
-
-    ldrb    r8, [r5, #(PKT_OFF_PAYLOAD + 1)] /* src_hash */
-    ldr     r9, =g_comp_contact_cnt
-    ldr     r9, [r9]
-    ldr     r0, [r4, #NODE_OFF_NEIGHBOR_COUNT]
-    add     r11, r9, r0
-    movs    r10, #0
-.Lrx_path_loop:
-    cmp     r10, r11
-    bhs     .Lrx_none
-    cmp     r10, r9
-    bhs     .Lrx_path_nbr
-    ldr     r0, =g_comp_contacts
-    movs    r1, #COMP_CONT_STRIDE
-    mla     r6, r10, r1, r0
-    ldrb    r0, [r6, #0]
-    cmp     r0, r8
-    bne     .Lrx_path_next
-    mov     r1, r6
-    b       .Lrx_path_try
-.Lrx_path_nbr:
-    sub     r0, r10, r9
-    movs    r1, #NEIGHBOR_STRIDE
-    add     r6, r4, #NODE_OFF_NEIGHBORS
-    mla     r6, r0, r1, r6
-    ldrb    r0, [r6, #0]
-    cmp     r0, r8
-    bne     .Lrx_path_next
-    mov     r1, r6
-.Lrx_path_try:
-    movs    r2, #0
-1:  ldrb    r0, [r1, r2]; add r3, sp, #32; strb r0, [r3, r2]; adds r2, r2, #1; cmp r2, #32; blo 1b
-    add     r0, r4, #NODE_OFF_PRV_KEY
-    add     r1, sp, #32
-    mov     r2, sp
-    bl      mc_ed25519_key_exchange
-    cmp     r0, #0
-    beq     .Lrx_path_next
+/* --- 5. Encrypted Request (MC_PT_REQ = 0x00): Telemetry (0x03) & MCRS SUB_INFO (0x70,0x00) --- */
+.Lrx_req:
     mov     r0, sp
-    add     r1, sp, #64
-    add     r2, r5, #(PKT_OFF_PAYLOAD + 2)
-    subs    r3, r7, #2
-    bl      mc_mac_then_decrypt
-    cmp     r0, #2
-    blt     .Lrx_path_next
-
-    /* Decrypted PATH payload at sp+64 of length r0: [path_len, path..., extra_type, extra...] */
+    movs    r1, #5
+    bl      _rx_decrypt_peer_dg
+    cmp     r0, #5
+    blt     .Lrx_none
     mov     r8, r0                  /* dec_len */
     add     r7, sp, #64
-    ldrb    r1, [r7, #0]            /* path_len */
+    ldrb    r0, [r7, #4]            /* req_type */
+    cmp     r0, #REQ_TYPE_GET_TELEMETRY
+    beq     .Lrx_req_telem
+    cmp     r0, #MCRS_OPCODE
+    beq     .Lrx_req_mcrs
+    b       .Lrx_none
+
+.Lrx_req_telem:
+    /* Check base telemetry mode in g_comp_telem_modes (bits 0..1: 0=deny, 1=flags, 2=allow_all) */
+    ldr     r0, =g_comp_telem_modes; ldrb r0, [r0]
+    ands    r0, r0, #3
+    beq     .Lrx_none
+    cmp     r0, #2
+    beq     1f
+    ldr     r1, [sp, #472]
+    cmp     r1, #0; beq .Lrx_none
+    ldrb    r1, [r1, #65]           /* contact flags */
+    tst     r1, #2
+    beq     .Lrx_none
+1:  /* Check requester inverse mask: if (data[5] & 1) != 0, base perm masked out */
+    cmp     r8, #6
+    blo     2f
+    ldrb    r0, [r7, #5]
+    tst     r0, #1
+    bne     .Lrx_none
+2:  /* Build reply in msg_body (sp+248): [sender_ts(4), LPP_ch1(1), LPP_VOLT(116), hi, lo] */
+    add     r6, sp, #248
+    ldr     r0, [r7, #0]; str r0, [r6, #0]
+    movs    r0, #1;       strb r0, [r6, #4]
+    movs    r0, #116;     strb r0, [r6, #5]
+    ldrh    r0, [r4, #NODE_OFF_BATT_MV]
+    adds    r0, r0, #5; movs r1, #10; udiv r0, r0, r1
+    lsrs    r1, r0, #8;   strb r1, [r6, #6]
+    strb    r0, [r6, #7]
+    mov     r0, sp
+    movs    r1, #MC_PT_RESPONSE
+    mov     r2, r6
+    movs    r3, #8
+    bl      _rx_build_return_pkt
+    b       .Lrx_none
+
+.Lrx_req_mcrs:
+    cmp     r8, #6
+    blo     .Lrx_none
+    ldrb    r0, [r7, #5]
+    cmp     r0, #MCRS_SUB_INFO
+    bne     .Lrx_none
+    add     r6, sp, #248
+    ldr     r0, [r7, #0]; str r0, [r6, #0]
+    sub     sp, sp, #8
+    movs    r0, #64; str r0, [sp, #0]
+    mov     r0, r4
+    add     r1, sp, #(8 + 64 + 4)   /* [0x70, 0x00] */
+    movs    r2, #2
+    adds    r3, r6, #4
+    bl      mc_mcrs_handle_cmd
+    add     sp, sp, #8
+    cmp     r0, #0
+    beq     .Lrx_none
+    adds    r3, r0, #4
+    mov     r0, sp
+    movs    r1, #MC_PT_RESPONSE
+    mov     r2, r6
+    bl      _rx_build_return_pkt
+    b       .Lrx_none
+    .ltorg
+
+/* --- 6. Encrypted Response (MC_PT_RESPONSE = 0x01) --- */
+.Lrx_response:
+    mov     r0, sp
+    movs    r1, #4
+    bl      _rx_decrypt_peer_dg
+    cmp     r0, #4
+    blt     .Lrx_none
+    add     r1, sp, #64             /* data */
+    mov     r2, r0                  /* data_len */
+    b       .Lrx_handle_resp_data
+
+/* Shared handler: r1 = decrypted response data, r2 = len, peer_pub32 at sp+32 */
+.Lrx_handle_resp_data:
+    mov     r7, r1
+    mov     r8, r2
+    mov     r0, r7
+    bl      _cmp_get_u32
+    mov     r9, r0                  /* tag4 */
+    add     r0, sp, #32
+    bl      _cmp_get_u32
+    mov     r10, r0                 /* prefix4 */
+
+    ldr     r6, [sp, #432]          /* out_push_frame */
+    cmp     r6, #0
+    beq     .Lrx_none
+
+    /* 1. Pending login match (prefix4 == g_comp_pending_login) */
+    ldr     r1, =g_comp_pending_login
+    ldr     r0, [r1]
+    cmp     r0, #0
+    beq     .Lrx_rsp_chk_status
+    cmp     r0, r10
+    bne     .Lrx_rsp_chk_status
+    movs    r0, #0; str r0, [r1]
+
+    cmp     r8, #6
+    blo     .Lrx_rsp_chk_srv_login
+    ldrb    r0, [r7, #4]; cmp r0, #'O'; bne .Lrx_rsp_chk_srv_login
+    ldrb    r0, [r7, #5]; cmp r0, #'K'; bne .Lrx_rsp_chk_srv_login
+    /* Legacy repeater "OK" login */
+    mov     r0, sp; bl _rx_record_conn
+    movs    r0, #COMP_FRAME_OUT;          strb r0, [r6, #0]
+    movs    r0, #8;                       strb r0, [r6, #1]
+    movs    r0, #0;                       strb r0, [r6, #2]
+    movs    r0, #PUSH_CODE_LOGIN_SUCCESS; strb r0, [r6, #3]
+    movs    r0, #0;                       strb r0, [r6, #4]
+    add     r1, sp, #32; movs r2, #0
+1:  ldrb    r0, [r1, r2]; adds r3, r2, #5; strb r0, [r6, r3]; adds r2, r2, #1; cmp r2, #6; blo 1b
+    movs    r0, #11
+    b       .Lrx_ret
+
+.Lrx_rsp_chk_srv_login:
+    cmp     r8, #5
+    blo     .Lrx_rsp_login_fail
+    ldrb    r0, [r7, #4]
+    cmp     r0, #0                  /* RESP_SERVER_LOGIN_OK == 0 */
+    bne     .Lrx_rsp_login_fail
+    mov     r0, sp; bl _rx_record_conn
+    movs    r0, #COMP_FRAME_OUT;          strb r0, [r6, #0]
+    movs    r0, #14;                      strb r0, [r6, #1]
+    movs    r0, #0;                       strb r0, [r6, #2]
+    movs    r0, #PUSH_CODE_LOGIN_SUCCESS; strb r0, [r6, #3]
+    movs    r0, #0; cmp r8, #7; it hs; ldrbhs r0, [r7, #6]
+    strb    r0, [r6, #4]
+    add     r1, sp, #32; movs r2, #0
+1:  ldrb    r0, [r1, r2]; adds r3, r2, #5; strb r0, [r6, r3]; adds r2, r2, #1; cmp r2, #6; blo 1b
+    strb    r9, [r6, #11]; lsrs r0, r9, #8; strb r0, [r6, #12]
+    lsrs    r0, r9, #16; strb r0, [r6, #13]; lsrs r0, r9, #24; strb r0, [r6, #14]
+    movs    r0, #0; cmp r8, #8;  it hs; ldrbhs r0, [r7, #7];  strb r0, [r6, #15]
+    movs    r0, #0; cmp r8, #13; it hs; ldrbhs r0, [r7, #12]; strb r0, [r6, #16]
+    movs    r0, #17
+    b       .Lrx_ret
+
+.Lrx_rsp_login_fail:
+    movs    r0, #COMP_FRAME_OUT;       strb r0, [r6, #0]
+    movs    r0, #8;                    strb r0, [r6, #1]
+    movs    r0, #0;                    strb r0, [r6, #2]
+    movs    r0, #PUSH_CODE_LOGIN_FAIL; strb r0, [r6, #3]
+    movs    r0, #0;                    strb r0, [r6, #4]
+    add     r1, sp, #32; movs r2, #0
+1:  ldrb    r0, [r1, r2]; adds r3, r2, #5; strb r0, [r6, r3]; adds r2, r2, #1; cmp r2, #6; blo 1b
+    movs    r0, #11
+    b       .Lrx_ret
+
+.Lrx_rsp_chk_status:
+    cmp     r8, #5
+    blo     .Lrx_rsp_bin_raw
+    ldr     r1, =g_comp_pending_status
+    ldr     r0, [r1]
+    cmp     r0, #0;   beq .Lrx_rsp_chk_telem
+    cmp     r0, r10;  bne .Lrx_rsp_chk_telem
+    movs    r0, #0;   str r0, [r1]
+    movs    r12, #PUSH_CODE_STATUS_RESPONSE
+    b       .Lrx_rsp_pfx6_tail
+
+.Lrx_rsp_chk_telem:
+    ldr     r1, =g_comp_pending_telem
+    ldr     r0, [r1]
+    cmp     r0, #0;   beq .Lrx_rsp_chk_req
+    cmp     r0, r9;   bne .Lrx_rsp_chk_req
+    movs    r0, #0;   str r0, [r1]
+    movs    r12, #PUSH_CODE_TELEM_RESP
+
+.Lrx_rsp_pfx6_tail:
+    subs    r2, r8, #4
+    cmp     r2, #168; it hi; movhi r2, #168
+    adds    r1, r2, #8
+    movs    r0, #COMP_FRAME_OUT; strb r0, [r6, #0]
+    strb    r1, [r6, #1]
+    movs    r0, #0;              strb r0, [r6, #2]
+    strb    r12, [r6, #3]
+    strb    r0, [r6, #4]
+    add     r1, sp, #32; movs r3, #0
+1:  ldrb    r0, [r1, r3]; adds r12, r3, #5; strb r0, [r6, r12]; adds r3, r3, #1; cmp r3, #6; blo 1b
+    movs    r3, #0
+2:  cmp     r3, r2; bhs 3f
+    adds    r0, r3, #4; ldrb r0, [r7, r0]
+    adds    r12, r3, #11; strb r0, [r6, r12]
+    adds    r3, r3, #1; b 2b
+3:  adds    r0, r2, #11
+    b       .Lrx_ret
+
+.Lrx_rsp_chk_req:
+    ldr     r1, =g_comp_pending_req
+    ldr     r0, [r1]
+    cmp     r0, r9
+    it      eq
+    moveq   r0, #0
+    it      eq
+    streq   r0, [r1]
+
+.Lrx_rsp_bin_raw:
+    /* [PUSH_CODE_BINARY_RESPONSE (0x8C), 0, data[0..r8]] */
+    cmp     r8, #174; it hi; movhi r8, #174
+    adds    r1, r8, #2
+    movs    r0, #COMP_FRAME_OUT;            strb r0, [r6, #0]
+    strb    r1, [r6, #1]
+    movs    r0, #0;                         strb r0, [r6, #2]
+    movs    r0, #PUSH_CODE_BINARY_RESPONSE; strb r0, [r6, #3]
+    movs    r0, #0;                         strb r0, [r6, #4]
+    movs    r3, #0
+1:  cmp     r3, r8; bhs 2f
+    ldrb    r0, [r7, r3]; adds r12, r3, #5; strb r0, [r6, r12]
+    adds    r3, r3, #1; b 1b
+2:  adds    r0, r8, #5
+    b       .Lrx_ret
+    .ltorg
+
+/* --- 7. Return Path + Embedded ACK / Response / Discovery (MC_PT_PATH = 0x08) --- */
+.Lrx_path:
+    mov     r0, sp
+    movs    r1, #2
+    bl      _rx_decrypt_peer_dg
+    cmp     r0, #2
+    blt     .Lrx_none
+    mov     r8, r0                  /* dec_len */
+    add     r7, sp, #64
+    ldrb    r1, [r7, #0]            /* out_path_len */
+    mov     r0, r1
+    push    {r1}
+    bl      _cmp_path_bytes
+    pop     {r1}
+    cmp     r1, #0xFF
+    beq     .Lrx_none
+    /* Note: _cmp_path_bytes returned r0=out_bytes, r1_clobbered -> recheck valid */
+    ldrb    r1, [r7, #0]
     lsrs    r2, r1, #6
     cmp     r2, #3
     beq     .Lrx_none
-    adds    r2, r2, #1              /* hash_size */
-    and     r3, r1, #MC_PATH_HASH_COUNT_MASK
-    mul     r2, r2, r3              /* path_bytes */
-    cmp     r2, #MC_MAX_PATH_SIZE
-    bhi     .Lrx_none
-    adds    r3, r2, #1              /* k = 1 + path_bytes */
+    mov     r2, r0                  /* out_bytes */
+    adds    r3, r2, #1              /* k = 1 + out_bytes */
     cmp     r3, r8
     bhs     .Lrx_none
 
-    /* Update contact's out_path_len & out_path if sender is in g_comp_contacts */
-    cmp     r10, r9
-    bhs     3f
-    strb    r1, [r6, #66]
-    movs    r0, #0
-2:  cmp     r0, r2
-    bhs     3f
-    adds    r12, r0, #1
-    ldrb    r12, [r7, r12]
-    adds    r1, r6, #68
-    strb    r12, [r1, r0]
+    ldrb    r12, [r7, r3]           /* extra_type */
+    and     r12, r12, #0x0F
+
+    /* Check pending path discovery FIRST (companion.rs:1918): does NOT overwrite contact out_path! */
+    cmp     r12, #MC_PT_RESPONSE
+    bne     .Lrx_path_store
+    adds    r0, r3, #5
+    cmp     r0, r8
+    bhi     .Lrx_path_store
+    ldr     r0, =g_comp_pending_disc
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     .Lrx_path_store
+    push    {r1, r2, r3}
+    adds    r0, r7, r3
     adds    r0, r0, #1
-    b       2b
-3:
-    /* Check embedded extra_type == MC_PT_ACK (3) with >= 4B extra */
+    bl      _cmp_get_u32
+    mov     r9, r0
+    pop     {r1, r2, r3}
+    ldr     r0, =g_comp_pending_disc
+    ldr     r10, [r0]
+    cmp     r9, r10
+    bne     .Lrx_path_store
+    movs    r9, #0
+    str     r9, [r0]
+    /* Emit [0x8D, 0, pfx6, out_path_len, out_path..., in_path_len, in_path...] */
+    ldr     r6, [sp, #432]
+    cmp     r6, #0
+    beq     .Lrx_none
+    ldrb    r0, [r5, #PKT_OFF_PATH_LEN]
+    push    {r1, r2}
+    bl      _cmp_path_bytes
+    mov     r9, r0                  /* in_bytes */
+    mov     r10, r1                 /* valid */
+    pop     {r1, r2}
+    cmp     r10, #0
+    beq     .Lrx_none
+    movs    r0, #COMP_FRAME_OUT;                strb r0, [r6, #0]
+    adds    r0, r2, r9
+    adds    r0, r0, #10
+    strb    r0, [r6, #1]
+    movs    r0, #0;                             strb r0, [r6, #2]
+    movs    r0, #PUSH_CODE_PATH_DISCOVERY_RESP; strb r0, [r6, #3]
+    movs    r0, #0;                             strb r0, [r6, #4]
+    add     r10, sp, #32; movs r3, #0
+1:  ldrb    r0, [r10, r3]; adds r11, r3, #5; strb r0, [r6, r11]; adds r3, r3, #1; cmp r3, #6; blo 1b
+    strb    r1, [r6, #11]
+    movs    r3, #0
+2:  cmp     r3, r2; bhs 3f
+    adds    r0, r3, #1; ldrb r0, [r7, r0]
+    adds    r11, r3, #12; strb r0, [r6, r11]
+    adds    r3, r3, #1; b 2b
+3:  adds    r11, r2, #12
+    ldrb    r0, [r5, #PKT_OFF_PATH_LEN]
+    strb    r0, [r6, r11]; adds r11, r11, #1
+    movs    r3, #0
+4:  cmp     r3, r9; bhs 5f
+    add     r0, r5, #PKT_OFF_PATH; ldrb r0, [r0, r3]
+    strb    r0, [r6, r11]; adds r11, r11, #1
+    adds    r3, r3, #1; b 4b
+5:  mov     r0, r11
+    b       .Lrx_ret
+
+.Lrx_path_store:
+    ldr     r6, [sp, #472]          /* contact slot */
+    cmp     r6, #0
+    beq     .Lrx_path_chk_extra
+    strb    r1, [r6, #66]
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    str     r0, [r6, #136]
+    movs    r0, #0
+1:  cmp     r0, r2; bhs .Lrx_path_chk_extra
+    adds    r10, r0, #1; ldrb r10, [r7, r10]
+    adds    r11, r6, #68; strb r10, [r11, r0]
+    adds    r0, r0, #1; b 1b
+
+.Lrx_path_chk_extra:
     ldrb    r0, [r7, r3]
     and     r0, r0, #0x0F
     cmp     r0, #MC_PT_ACK
-    bne     .Lrx_path_upd_only
+    beq     .Lrx_path_emb_ack
+    cmp     r0, #MC_PT_RESPONSE
+    beq     .Lrx_path_emb_resp
+    b       .Lrx_path_upd_only
+
+.Lrx_path_emb_ack:
     adds    r3, r3, #1
     adds    r0, r3, #4
     cmp     r0, r8
@@ -2830,9 +4902,18 @@ mc_companion_rx_packet:
     mov     r6, r0
     b       .Lrx_ack_match
 
+.Lrx_path_emb_resp:
+    adds    r3, r3, #1
+    cmp     r3, r8
+    bhs     .Lrx_path_upd_only
+    add     r1, r7, r3
+    subs    r2, r8, r3
+    b       .Lrx_handle_resp_data
+
 .Lrx_path_upd_only:
-    cmp     r10, r9
-    bhs     .Lrx_none
+    ldr     r6, [sp, #472]
+    cmp     r6, #0
+    beq     .Lrx_none
     ldr     r0, [sp, #432]
     cmp     r0, #0
     beq     .Lrx_none
@@ -2844,14 +4925,92 @@ mc_companion_rx_packet:
 4:  ldrb    r3, [r6, r2]; adds r12, r0, #4; strb r3, [r12, r2]; adds r2, r2, #1; cmp r2, #32; blo 4b
     movs    r0, #36
     b       .Lrx_ret
+    .ltorg
 
-.Lrx_path_next:
-    adds    r10, r10, #1
-    b       .Lrx_path_loop
+/* --- 8. Trace Completed Locally (MC_PT_TRACE = 0x09) -> PUSH_CODE_TRACE_DATA (0x89) --- */
+.Lrx_trace:
+    ldrh    r7, [r5, #PKT_OFF_PAYLOAD_LEN]
+    cmp     r7, #9
+    blo     .Lrx_none
+    ldr     r6, [sp, #432]
+    cmp     r6, #0
+    beq     .Lrx_none
+    subs    r8, r7, #9              /* hash_bytes */
+    add     r9, r5, #PKT_OFF_PAYLOAD
+    ldrb    r10, [r9, #8]           /* flags */
+    and     r0, r10, #3
+    lsrs    r11, r8, r0             /* n_hops = hash_bytes >> path_sz */
+    ldrb    r0, [r5, #PKT_OFF_PATH_LEN]
+    cmp     r11, r0
+    it      hi
+    movhi   r11, r0                 /* n_snrs */
+    adds    r0, r8, r11
+    adds    r0, r0, #13             /* body_len = 12 + hash_bytes + n_snrs + 1 */
+    cmp     r0, #COMP_MAX_FRAME_SIZE
+    bhi     .Lrx_none
+
+    movs    r1, #COMP_FRAME_OUT;       strb r1, [r6, #0]
+    strb    r0, [r6, #1]
+    movs    r1, #0;                    strb r1, [r6, #2]
+    movs    r1, #PUSH_CODE_TRACE_DATA; strb r1, [r6, #3]
+    movs    r1, #0;                    strb r1, [r6, #4]
+    strb    r8, [r6, #5]
+    strb    r10, [r6, #6]
+    movs    r1, #0
+1:  ldrb    r2, [r9, r1]; adds r3, r1, #7; strb r2, [r6, r3]; adds r1, r1, #1; cmp r1, #8; blo 1b
+    movs    r1, #0
+2:  cmp     r1, r8; bhs 3f
+    adds    r2, r1, #9; ldrb r2, [r9, r2]
+    adds    r3, r1, #15; strb r2, [r6, r3]
+    adds    r1, r1, #1; b 2b
+3:  adds    r3, r8, #15
+    movs    r1, #0
+4:  cmp     r1, r11; bhs 5f
+    add     r2, r5, #PKT_OFF_PATH; ldrb r2, [r2, r1]
+    strb    r2, [r6, r3]; adds r3, r3, #1
+    adds    r1, r1, #1; b 4b
+5:  ldrb    r2, [r5, #PKT_OFF_SNR]
+    strb    r2, [r6, r3]
+    adds    r0, r3, #1
+    b       .Lrx_ret
+
+/* --- 9. Control Data (MC_PT_CONTROL = 0x0B) & Raw Custom (MC_PT_RAW_CUSTOM = 0x0F) --- */
+.Lrx_control:
+    movs    r8, #PUSH_CODE_CONTROL_DATA
+    ldrb    r9, [r5, #PKT_OFF_PATH_LEN]
+    b       .Lrx_ctl_raw_common
+
+.Lrx_raw_custom:
+    movs    r8, #PUSH_CODE_RAW_DATA
+    movs    r9, #0xFF
+
+.Lrx_ctl_raw_common:
+    ldr     r6, [sp, #432]
+    cmp     r6, #0
+    beq     .Lrx_none
+    ldrh    r7, [r5, #PKT_OFF_PAYLOAD_LEN]
+    adds    r0, r7, #4
+    cmp     r0, #COMP_MAX_FRAME_SIZE
+    bhi     .Lrx_none
+    movs    r1, #COMP_FRAME_OUT; strb r1, [r6, #0]
+    strb    r0, [r6, #1]
+    movs    r1, #0;              strb r1, [r6, #2]
+    strb    r8, [r6, #3]
+    ldrb    r1, [r5, #PKT_OFF_SNR];  strb r1, [r6, #4]
+    ldrb    r1, [r5, #PKT_OFF_RSSI]; rsbs r1, r1, #0; strb r1, [r6, #5]
+    strb    r9, [r6, #6]
+    movs    r1, #0
+1:  cmp     r1, r7; bhs 2f
+    add     r2, r5, #PKT_OFF_PAYLOAD; ldrb r2, [r2, r1]
+    adds    r3, r1, #7; strb r2, [r6, r3]
+    adds    r1, r1, #1; b 1b
+2:  adds    r0, r7, #7
+    b       .Lrx_ret
 
 .Lrx_emit_msg_waiting:
     ldr     r0, [sp, #432]
-    cbz     r0, .Lrx_none
+    cmp     r0, #0
+    beq     .Lrx_none
     movs    r1, #COMP_FRAME_OUT;        strb r1, [r0, #0]
     movs    r1, #1;                     strb r1, [r0, #1]
     movs    r1, #0;                     strb r1, [r0, #2]
@@ -2862,9 +5021,268 @@ mc_companion_rx_packet:
 .Lrx_none:
     movs    r0, #0
 .Lrx_ret:
-    add     sp, sp, #460
+    add     sp, sp, #500
     pop     {r4-r11, pc}
     .size mc_companion_rx_packet, . - mc_companion_rx_packet
+    .ltorg
+
+/* ---- Internal RX Helper: Decrypt peer datagram (r4=node, r5=pkt, r0=frame_sp, r1=min_dec_len)
+ * Populates secret32@+0, peer_pub32@+32, plain_buf@+64, peer_name32@+440, slot_ptr@+472.
+ * Returns dec_len (>= min_dec_len) or 0 on no match. ---- */
+    .type _rx_decrypt_peer_dg, %function
+    .thumb_func
+_rx_decrypt_peer_dg:
+    push    {r6-r11, lr}
+    mov     r6, r0                  /* frame_sp */
+    mov     r11, r1                 /* min_dec_len */
+    ldrh    r7, [r5, #PKT_OFF_PAYLOAD_LEN]
+    cmp     r7, #20
+    blo     .Lrdpd_miss
+    ldrb    r0, [r5, #(PKT_OFF_PAYLOAD + 0)]
+    ldrb    r1, [r4, #NODE_OFF_PUB_KEY]
+    cmp     r0, r1
+    bne     .Lrdpd_miss
+
+    ldrb    r8, [r5, #(PKT_OFF_PAYLOAD + 1)] /* src_hash */
+    ldr     r9, =g_comp_contact_cnt
+    ldr     r9, [r9]
+    ldr     r0, [r4, #NODE_OFF_NEIGHBOR_COUNT]
+    cmp     r0, #NEIGHBOR_MAX; it hi; movhi r0, #NEIGHBOR_MAX
+    add     r12, r9, r0
+    movs    r10, #0
+
+.Lrdpd_loop:
+    cmp     r10, r12
+    bhs     .Lrdpd_miss
+    push    {r12}
+    cmp     r10, r9
+    bhs     .Lrdpd_nbr
+    ldr     r0, =g_comp_contacts
+    movs    r1, #COMP_CONT_STRIDE
+    mla     r3, r10, r1, r0
+    ldrb    r0, [r3, #0]
+    cmp     r0, r8
+    bne     .Lrdpd_next
+    str     r3, [r6, #472]          /* contact slot ptr */
+    mov     r1, r3
+    b       .Lrdpd_try
+.Lrdpd_nbr:
+    movs    r0, #0
+    str     r0, [r6, #472]
+    sub     r0, r10, r9
+    movs    r1, #NEIGHBOR_STRIDE
+    add     r3, r4, #NODE_OFF_NEIGHBORS
+    mla     r3, r0, r1, r3
+    ldrb    r0, [r3, #0]
+    cmp     r0, r8
+    bne     .Lrdpd_next
+    mov     r1, r3
+.Lrdpd_try:
+    movs    r2, #0
+1:  ldrb    r0, [r1, r2]; add r3, r6, #32; strb r0, [r3, r2]; adds r2, r2, #1; cmp r2, #32; blo 1b
+    add     r0, r4, #NODE_OFF_PRV_KEY
+    add     r1, r6, #32
+    mov     r2, r6
+    bl      mc_ed25519_key_exchange
+    cmp     r0, #0
+    beq     .Lrdpd_next
+    mov     r0, r6
+    add     r1, r6, #64
+    add     r2, r5, #(PKT_OFF_PAYLOAD + 2)
+    subs    r3, r7, #2
+    bl      mc_mac_then_decrypt
+    cmp     r0, r11
+    blt     .Lrdpd_next
+
+    pop     {r12}
+    mov     r7, r0                  /* save dec_len */
+    ldr     r3, [r6, #472]
+    cmp     r3, #0
+    beq     .Lrdpd_hex_name
+    ldrb    r0, [r3, #32]
+    cmp     r0, #0
+    beq     .Lrdpd_hex_name
+    movs    r2, #0
+2:  adds    r0, r3, #32; ldrb r0, [r0, r2]; add r1, r6, #440; strb r0, [r1, r2]
+    adds    r2, r2, #1; cmp r2, #32; blo 2b
+    mov     r0, r7
+    pop     {r6-r11, pc}
+.Lrdpd_hex_name:
+    add     r0, r6, #32
+    add     r1, r6, #440
+    bl      _cmp_fmt_short_hex
+    mov     r0, r7
+    pop     {r6-r11, pc}
+
+.Lrdpd_next:
+    pop     {r12}
+    adds    r10, r10, #1
+    b       .Lrdpd_loop
+.Lrdpd_miss:
+    movs    r0, #0
+    pop     {r6-r11, pc}
+
+/* ---- Internal RX Helper: Record server connection in g_comp_conns (r0=frame_sp) ---- */
+    .type _rx_record_conn, %function
+    .thumb_func
+_rx_record_conn:
+    push    {r4-r7, lr}
+    add     r4, r0, #32             /* peer_pub32 */
+    ldr     r5, =g_comp_conn_cnt
+    ldr     r6, [r5]
+    ldr     r7, =g_comp_conns
+    movs    r1, #0
+1:  cmp     r1, r6; bhs 3f
+    movs    r2, #0
+2:  ldrb    r3, [r4, r2]; ldrb r12, [r7, r2]; cmp r3, r12; bne 22f
+    adds    r2, r2, #1; cmp r2, #32; blo 2b
+    b       5f
+22: add     r7, r7, #COMP_CONN_STRIDE
+    adds    r1, r1, #1; b 1b
+3:  cmp     r6, #COMP_MAX_CONNS; bhs 4f
+    adds    r0, r6, #1; str r0, [r5]; b 5f
+4:  ldr     r7, =g_comp_conns
+5:  movs    r2, #0
+6:  ldrb    r3, [r4, r2]; strb r3, [r7, r2]; adds r2, r2, #1; cmp r2, #32; blo 6b
+    movs    r0, #1; str r0, [r7, #32]
+    pop     {r4-r7, pc}
+
+/* ---- Internal RX Helper: Build auto-return Packet (ACK / RESPONSE / PATH+extra)
+ * r0=frame_sp, r1=extra_type (MC_PT_ACK or MC_PT_RESPONSE), r2=extra_ptr, r3=extra_len
+ * Uses r4=node, r5=rx_pkt. ---- */
+    .type _rx_build_return_pkt, %function
+    .thumb_func
+_rx_build_return_pkt:
+    push    {r6-r11, lr}
+    sub     sp, sp, #196
+    mov     r6, r0                  /* frame_sp */
+    mov     r7, r1                  /* extra_type */
+    mov     r8, r2                  /* extra_ptr */
+    mov     r9, r3                  /* extra_len */
+    ldr     r10, [r6, #436]         /* out_ack_pkt */
+    cmp     r10, #0
+    beq     .Lrbr_done
+
+    movs    r0, #0
+    str     r0, [r10, #0]; str r0, [r10, #4]; str r0, [r10, #8]
+
+    /* Check if rx_pkt was flood AND sender is in g_comp_contacts */
+    ldrb    r0, [r5, #PKT_OFF_HEADER]
+    and     r0, r0, #MC_PH_ROUTE_MASK
+    cmp     r0, #1
+    bhi     .Lrbr_non_path
+    ldr     r0, [r6, #472]          /* contact slot */
+    cmp     r0, #0
+    beq     .Lrbr_non_path
+    /* For MC_PT_ACK, require hops > 0 (Guard 2: 0-hop flood ACK uses 4B MC_PT_ACK) */
+    cmp     r7, #MC_PT_ACK
+    bne     1f
+    ldrb    r0, [r5, #PKT_OFF_PATH_LEN]
+    ands    r0, r0, #MC_PATH_HASH_COUNT_MASK
+    beq     .Lrbr_non_path
+1:  ldrb    r0, [r5, #PKT_OFF_PATH_LEN]
+    bl      _cmp_path_bytes
+    cmp     r1, #0
+    beq     .Lrbr_non_path
+    mov     r11, r0                 /* path_bytes */
+    adds    r0, r11, r9
+    adds    r0, r0, #2
+    cmp     r0, #160
+    bhi     .Lrbr_non_path
+
+    /* Build MC_PT_PATH return packet: [dest_hash, self_hash, EtM(secret32, [plen, path..., extra_type, extra...])] */
+    ldrb    r0, [r5, #PKT_OFF_PATH_LEN]
+    strb    r0, [sp, #0]
+    movs    r1, #0
+2:  cmp     r1, r11; bhs 3f
+    add     r2, r5, #PKT_OFF_PATH; ldrb r0, [r2, r1]
+    adds    r2, sp, #1; strb r0, [r2, r1]
+    adds    r1, r1, #1; b 2b
+3:  adds    r2, r11, #1
+    strb    r7, [sp, r2]
+    adds    r2, r2, #1
+    movs    r1, #0
+4:  cmp     r1, r9; bhs 5f
+    ldrb    r0, [r8, r1]
+    adds    r3, r2, r1; strb r0, [sp, r3]
+    adds    r1, r1, #1; b 4b
+5:  adds    r3, r2, r9
+    movs    r0, #((MC_PT_PATH << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r10, #PKT_OFF_HEADER]
+    ldrb    r0, [r6, #32];             strb r0, [r10, #(PKT_OFF_PAYLOAD + 0)]
+    ldrb    r0, [r4, #NODE_OFF_PUB_KEY]; strb r0, [r10, #(PKT_OFF_PAYLOAD + 1)]
+    mov     r0, r6                  /* secret32 */
+    add     r1, r10, #(PKT_OFF_PAYLOAD + 2)
+    mov     r2, sp
+    bl      mc_encrypt_then_mac
+    adds    r0, r0, #2
+    strh    r0, [r10, #PKT_OFF_PAYLOAD_LEN]
+    mov     r0, r10
+    bl      _cmp_apply_flood_scope
+    b       .Lrbr_mark
+
+.Lrbr_non_path:
+    cmp     r7, #MC_PT_ACK
+    bne     .Lrbr_resp_dg
+    movs    r0, #(MC_PT_ACK << 2)
+    strb    r0, [r10, #PKT_OFF_HEADER]
+    movs    r0, #4
+    strh    r0, [r10, #PKT_OFF_PAYLOAD_LEN]
+    mov     r0, r8; bl _cmp_get_u32
+    str     r0, [r10, #PKT_OFF_PAYLOAD]
+    b       .Lrbr_route_slot
+
+.Lrbr_resp_dg:
+    movs    r0, #(MC_PT_RESPONSE << 2)
+    strb    r0, [r10, #PKT_OFF_HEADER]
+    ldrb    r0, [r6, #32];               strb r0, [r10, #(PKT_OFF_PAYLOAD + 0)]
+    ldrb    r0, [r4, #NODE_OFF_PUB_KEY]; strb r0, [r10, #(PKT_OFF_PAYLOAD + 1)]
+    mov     r0, r6
+    add     r1, r10, #(PKT_OFF_PAYLOAD + 2)
+    mov     r2, r8
+    mov     r3, r9
+    bl      mc_encrypt_then_mac
+    adds    r0, r0, #2
+    strh    r0, [r10, #PKT_OFF_PAYLOAD_LEN]
+
+.Lrbr_route_slot:
+    ldr     r11, [r6, #472]         /* contact slot */
+    cmp     r11, #0
+    beq     .Lrbr_flood
+    ldrb    r0, [r11, #66]
+    cmp     r0, #OUT_PATH_UNKNOWN
+    beq     .Lrbr_flood
+    bl      _cmp_path_bytes
+    cmp     r1, #0
+    beq     .Lrbr_flood
+    ldrb    r1, [r10, #PKT_OFF_HEADER]
+    orr     r1, r1, #MC_ROUTE_DIRECT
+    strb    r1, [r10, #PKT_OFF_HEADER]
+    ldrb    r1, [r11, #66]
+    strb    r1, [r10, #PKT_OFF_PATH_LEN]
+    movs    r1, #0
+1:  cmp     r1, r0; bhs .Lrbr_mark
+    adds    r2, r11, #68; ldrb r2, [r2, r1]
+    add     r3, r10, #PKT_OFF_PATH; strb r2, [r3, r1]
+    adds    r1, r1, #1; b 1b
+
+.Lrbr_flood:
+    ldrb    r1, [r10, #PKT_OFF_HEADER]
+    orr     r1, r1, #MC_ROUTE_FLOOD
+    strb    r1, [r10, #PKT_OFF_HEADER]
+    movs    r0, #0
+    strb    r0, [r10, #PKT_OFF_PATH_LEN]
+    mov     r0, r10
+    bl      _cmp_apply_flood_scope
+
+.Lrbr_mark:
+    mov     r0, r4
+    mov     r1, r10
+    bl      _cmp_mark_own_pkt
+
+.Lrbr_done:
+    add     sp, sp, #196
+    pop     {r6-r11, pc}
     .ltorg
 
 
@@ -4367,6 +6785,20 @@ mc_timesync_set_key:
 mc_timesync_learn_pub:
     bx      lr
 
+    .weak mc_mcrs_push_peer_data
+    .type mc_mcrs_push_peer_data, %function
+    .thumb_func
+mc_mcrs_push_peer_data:
+    movs    r0, #0
+    bx      lr
+
+    .weak mc_flood_guard_peer_data
+    .type mc_flood_guard_peer_data, %function
+    .thumb_func
+mc_flood_guard_peer_data:
+    movs    r0, #0
+    bx      lr
+
     .section .rodata
     .align 2
 .Ls_cmp_build:  .asciz "2026-12-04"
@@ -4408,9 +6840,21 @@ mc_timesync_learn_pub:
 .Lk_time_key:   .asciz "time_key="
 .Ls_custom_vars:.asciz "gps:0,screen:manual,led:1,time_sync:"
 .Ls_cv_ts_pfx:  .asciz "time_sync:"
+.Ls_cv_gps:     .ascii "gps:"
+.Ls_cv_scr:     .ascii ",screen:"
+.Ls_cv_manual:  .ascii "manual"
+.Ls_cv_led:     .ascii ",led:"
+.Ls_cv_fg:      .ascii ",flood_guard:"
+.Ls_cv_ts:      .ascii ",time_sync:"
+.Ls_hex_upper:  .ascii "0123456789ABCDEF"
 .Ls_tsm_off:    .asciz "off"
 .Ls_tsm_listen: .asciz "listen"
 .Ls_tsm_auto:   .asciz "auto"
+.Ls_ccli_on:    .asciz "on"
+.Ls_ccli_ver:   .asciz "ver"
+.Ls_ccli_board: .asciz "board"
+.Ls_ccli_gfg:   .asciz "get flood.guard"
+.Ls_ccli_sfg:   .asciz "set flood.guard "
 .Ls_ccli_tsync: .asciz "time sync"
 .Ls_ccli_asking:.asciz "OK - asking gateway"
 .Ls_ccli_nogw:  .asciz "Error: no gateway heard yet"

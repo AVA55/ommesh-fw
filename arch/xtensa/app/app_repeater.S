@@ -16,6 +16,7 @@
 #include "meshcore_consts.inc"
 
 .equ BCFG_OFF_BOARD_ID,         0
+.equ BCFG_OFF_DISPLAY_TYPE,     2
 .equ BCFG_OFF_RADIO_FLAGS,      3
 .equ BCFG_OFF_TX_DBM,           4
 .equ BCFG_OFF_LED,              17
@@ -37,7 +38,12 @@
 .equ GPS_STATE_SIZE,            44
 .equ UI_STATE_SIZE,             48
 .equ NVM_STAGE_SIZE,            8192
-.equ OTA_WORK_BUF_SIZE,         278528
+.equ OTA_WORK_BUF_SIZE,         262144
+
+    .weak g_ui_ota_src
+    .weak hal_display_blit_1bit
+    .weak g_rptr_ts_tx_ready
+    .weak g_rptr_ts_tx_pkt
 
     .section .rodata
     .align 4
@@ -81,6 +87,12 @@
 g_node:         .space NODE_STRUCT_SIZE
 g_rx_pkt:       .space PKT_STRUCT_SIZE
 g_tx_pkt:       .space PKT_STRUCT_SIZE
+g_reply_pkt:    .space PKT_STRUCT_SIZE
+g_ack_pkt:      .space PKT_STRUCT_SIZE
+g_orig_plen:    .byte 0
+g_fwd_plen:     .byte 0
+g_route_act:    .byte 0
+    .align 4
 g_rf_buf:       .space 264
 g_cli_line:     .space 192
 g_cli_resp:     .space 264
@@ -429,10 +441,24 @@ rep_phase2_boot:
     s32i    a8, a4, BLE_OFF_PRNG
 .Lrpb_prng_ok:
 
-    /* 5. Initial Role-Split Russian OLED UI render (role=2 Repeater) */
+    /* 5. Initial Role-Split Russian OLED UI render (role=2 Repeater) + OTA prompt gate */
+    movi    a4, g_esp_sim_flash_ptr
+    l32i    a4, a4, 0
+    bnez    a4, .Lrpb_no_prompt
+    movi    a4, g_board_cfg
+    l8ui    a8, a4, BCFG_OFF_DISPLAY_TYPE
+    beqz    a8, .Lrpb_no_prompt
+    l8ui    a8, a4, BCFG_OFF_BTN
+    movi    a9, 0xFF
+    beq     a8, a9, .Lrpb_no_prompt
+    movi    a8, g_ui_ota_prompt_en
+    movi    a9, 1
+    s32i    a9, a8, 0
+.Lrpb_no_prompt:
     movi    a4, g_ui
-    movi    a8, 6; s32i a8, a4, 16  /* page_count = 6 */
-    movi    a8, 2; s32i a8, a4, 32  /* role = Repeater */
+    movi    a8, 5;     s32i a8, a4, 16  /* page_count = 5 (Repeater) */
+    movi    a8, 60000; s32i a8, a4, 24  /* wake screen for 60s on boot */
+    movi    a8, 2;     s32i a8, a4, 32  /* role = Repeater */
     l16ui   a8, a2, NODE_OFF_BATT_MV
     s32i    a8, a4, 40
     movi    a10, g_ui
@@ -440,12 +466,26 @@ rep_phase2_boot:
     movi    a12, 0
     movi    a13, g_oled_fb
     call8   mc_ui_render
+    beqz    a10, 1f
+    call8   rep_blit_ui
+1:
 
     /* Confirm healthy trial boot */
     movi    a10, g_fwstate
     call8   mc_fwstate_confirm
     retw.n
     .size rep_phase2_boot, .-rep_phase2_boot
+
+    .align 4
+    .type rep_blit_ui, @function
+rep_blit_ui:
+    entry   sp, 16
+    movi    a8, hal_display_blit_1bit
+    beqz    a8, 1f
+    movi    a10, g_oled_fb
+    callx8  a8
+1:  retw.n
+    .size rep_blit_ui, .-rep_blit_ui
 
 
 /* ============================================================================
@@ -477,6 +517,8 @@ rep_poll_telemetry_ui:
     mov     a12, a3
     movi    a13, g_oled_fb
     call8   mc_ui_render
+    beqz    a10, .Lrpt_gps
+    call8   rep_blit_ui
 
 .Lrpt_gps:
     /* 2. Parse buffered NMEA sentence if present (#48 coherent UTC) */
@@ -748,10 +790,49 @@ app_main:
     call8   mc_region_filter_check
     beqz    a10, .Lrep_poll_cli
 
+    l8ui    a8, a6, PKT_OFF_PATH_LEN
+    movi    a9, g_orig_plen; s8i a8, a9, 0
+
+    /* Deduplicate & route packet via MeshCore router first */
+    mov     a10, a4
+    mov     a11, a6
+    call8   mc_mesh_route_rx
+    beqz    a10, .Lrep_poll_cli
+    movi    a9, g_route_act; s8i a10, a9, 0
+
+    l8ui    a8, a6, PKT_OFF_PATH_LEN
+    movi    a9, g_fwd_plen; s8i a8, a9, 0
+    movi    a9, g_orig_plen; l8ui a8, a9, 0
+    s8i     a8, a6, PKT_OFF_PATH_LEN
+
     /* Signed Network Time Sync (#time GRP_DATA beacon, ADVERT 0x4000, ANON_REQ 0x1E RESPONSE) */
     mov     a10, a4
     mov     a11, a6
     call8   mc_timesync_rx_packet
+
+    /* Over-the-Air Admin Login, CLI, Status/Telemetry/MCRS REQ & Node Discover */
+    mov     a10, a4
+    mov     a11, a6
+    movi    a12, g_reply_pkt
+    movi    a13, g_ack_pkt
+    call8   mc_repeater_rx_admin_pkt
+    beqz    a10, .Lrep_chk_room
+
+    movi    a8, g_ack_pkt
+    l16ui   a9, a8, PKT_OFF_PAYLOAD_LEN
+    beqz    a9, .Lrep_adm_reply
+    mov     a10, a8; movi a11, g_rf_buf; call8 mc_packet_encode
+    blti    a10, 1, .Lrep_adm_reply
+    mov     a11, a10; movi a10, g_rf_buf; call8 sx1262_tx
+.Lrep_adm_reply:
+    movi    a8, g_reply_pkt
+    l16ui   a9, a8, PKT_OFF_PAYLOAD_LEN
+    beqz    a9, .Lrep_upd_disp
+    mov     a10, a8; movi a11, g_rf_buf; call8 mc_packet_encode
+    blti    a10, 1, .Lrep_upd_disp
+    mov     a11, a10; movi a10, g_rf_buf; call8 sx1262_tx
+    l32i    a8, a4, NODE_OFF_TX_COUNT; addi a8, a8, 1; s32i a8, a4, NODE_OFF_TX_COUNT
+    j       .Lrep_upd_disp
 
 .Lrep_chk_room:
     /* Password brute-force check & Room Server post hook on TXT_MSG */
@@ -772,10 +853,9 @@ app_main:
     call8   mc_room_handle_post
 
 .Lrep_route:
-    /* Route packet via MeshCore router */
-    mov     a10, a4
-    mov     a11, a6
-    call8   mc_mesh_route_rx
+    movi    a9, g_fwd_plen; l8ui a8, a9, 0
+    s8i     a8, a6, PKT_OFF_PATH_LEN
+    movi    a9, g_route_act; l8ui a10, a9, 0
     movi    a8, ROUTE_FORWARD_FLOOD
     bltu    a10, a8, .Lrep_upd_disp
 
@@ -836,7 +916,14 @@ app_main:
 
     /* 2. Poll serial console for '<' binary v14 frames + CLI / OTA / MCRS / BLE frames */
 .Lrep_poll_cli:
-    call8   hal_serial_read_byte
+    /* Flush pending TimeSync request packet if triggered */
+    movi    a8, g_rptr_ts_tx_ready; beqz a8, 1f
+    l32i    a9, a8, 0; beqz a9, 1f
+    movi    a9, 0; s32i a9, a8, 0
+    movi    a10, g_rptr_ts_tx_pkt; movi a11, g_rf_buf; call8 mc_packet_encode
+    blti    a10, 1, 1f
+    mov     a11, a10; movi a10, g_rf_buf; call8 sx1262_tx
+1:  call8   hal_serial_read_byte
     bltz    a10, .Lrep_loop
 
     /* Check active '<' binary frame state first */
@@ -899,7 +986,12 @@ app_main:
     bltu    a8, a10, .Lrep_bin_chk_mcrs
     movi    a10, REQ_TYPE_OTA_MANIFEST
     bltu    a10, a8, .Lrep_bin_chk_mcrs
-    movi    a9, g_bin_out
+    movi    a10, g_ui_ota_src; beqz a10, 1f
+    movi    a11, 'U'; s8i a11, a10, 0
+    movi    a11, 'S'; s8i a11, a10, 1
+    movi    a11, 'B'; s8i a11, a10, 2
+    movi    a11, 0;   s8i a11, a10, 3
+1:  movi    a9, g_bin_out
     s8i     a8, a9, 3
     movi    a10, g_ota_sess
     mov     a11, a8
@@ -908,7 +1000,7 @@ app_main:
     movi    a14, g_bin_out + 4
     movi    a15, 255
     call8   mc_ota_handle_req
-    beqz    a10, .Lrep_bin_ota_reb
+    beqz    a10, .Lrep_bin_ota_ui
     addi    a10, a10, 1
     movi    a7, g_bin_out
     movi    a8, COMP_FRAME_OUT
@@ -919,6 +1011,21 @@ app_main:
     addi    a11, a10, 3
     mov     a10, a7
     call8   hal_serial_write
+.Lrep_bin_ota_ui:
+    movi    a9, g_ota_sess
+    l32i    a9, a9, 64              /* OS_OFF_RECV_COUNT */
+    l8ui    a8, a6, 0               /* req_type */
+    movi    a7, REQ_TYPE_OTA_DATA
+    bne     a8, a7, 2f
+    extui   a9, a9, 0, 4
+    bnez    a9, .Lrep_bin_ota_reb
+2:  movi    a10, g_ui
+    mov     a11, a4
+    l32i    a12, a4, NODE_OFF_UPTIME_MS
+    movi    a13, g_oled_fb
+    call8   mc_ui_render
+    beqz    a10, .Lrep_bin_ota_reb
+    call8   rep_blit_ui
 .Lrep_bin_ota_reb:
     movi    a8, g_esp_ota_reboot_req
     l32i    a9, a8, 0
@@ -1080,7 +1187,12 @@ app_main:
     beqz    a10, .Lrep_chk_fwble_cmd
     movi    a10, 0x04               /* L2CAP ATT CID tag */
     bne     a8, a10, .Lrep_chk_smp_pdu
-    movi    a10, g_ble
+    movi    a10, g_ui_ota_src; beqz a10, 1f
+    movi    a11, 'B'; s8i a11, a10, 0
+    movi    a11, 'L'; s8i a11, a10, 1
+    movi    a11, 'E'; s8i a11, a10, 2
+    movi    a11, 0;   s8i a11, a10, 3
+1:  movi    a10, g_ble
     addi    a11, a9, 1
     addi    a12, a7, -1
     movi    a13, g_cli_resp

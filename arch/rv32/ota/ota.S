@@ -186,6 +186,24 @@ nrf_trailer_magic:
 ota_default_scratch:
     .space OTA_DEFAULT_SCRATCH_SZ
 
+    .balign 4
+    .globl g_ui_ota_state
+g_ui_ota_state:     .word 0
+    .globl g_ui_ota_decision
+g_ui_ota_decision:  .word 0
+    .globl g_ui_ota_done
+g_ui_ota_done:      .word 0
+    .globl g_ui_ota_total
+g_ui_ota_total:     .word 0
+    .globl g_ui_ota_err
+g_ui_ota_err:       .word 0
+    .globl g_ui_ota_prompt_en
+g_ui_ota_prompt_en: .word 0
+    .globl g_ui_ota_ver
+g_ui_ota_ver:       .space 32
+    .globl g_ui_ota_src
+g_ui_ota_src:       .space 24
+
 /* ============================================================================
  * mc_ota_init(OtaSession *s, const OtaTargetVtable *vt, void *ctx)
  * ============================================================================ */
@@ -221,6 +239,13 @@ mc_ota_init:
 
     la   t0, ota_default_fw_ver
     sw   t0, OTA_FW_VERSION(a0)
+
+    la   t0, g_ui_ota_state;    sw zero, 0(t0)
+    la   t0, g_ui_ota_decision; sw zero, 0(t0)
+    la   t0, g_ui_ota_done;     sw zero, 0(t0)
+    la   t0, g_ui_ota_total;    sw zero, 0(t0)
+    la   t0, g_ui_ota_err;      sw zero, 0(t0)
+    la   t0, g_ui_ota_ver;      sb zero, 0(t0)
     ret
     .size mc_ota_init, .-mc_ota_init
 
@@ -315,6 +340,11 @@ mc_ota_handle_req:
     sw   t0, OTA_SESSION_GEN(s0)
     sw   zero, OTA_ENV_LEN(s0)
     sw   zero, OTA_HAS_RELEASE(s0)
+    la   t0, g_ui_ota_state;    sw zero, 0(t0)
+    la   t0, g_ui_ota_decision; sw zero, 0(t0)
+    la   t0, g_ui_ota_done;     sw zero, 0(t0)
+    la   t0, g_ui_ota_total;    sw zero, 0(t0)
+    la   t0, g_ui_ota_err;      sw zero, 0(t0)
     li   a0, OTA_ERR_OK
     jal  ra, .Lout_status_1
     j    .Lreq_ret
@@ -387,10 +417,10 @@ mc_ota_handle_req:
     addi a2, s0, OTA_POLICY
     addi a3, s0, OTA_RELEASE
     call mc_release_verify_envelope
-    bnez a0, .Lman_reply
+    bnez a0, .Lman_err_ui
     li   t0, 1
     sw   t0, OTA_HAS_RELEASE(s0)
-    j    .Lman_ok
+    j    .Lman_ver_ui
 
 .Lman_unsigned_parse:
     /* No roots pinned: still verify envelope framing is structurally valid */
@@ -411,10 +441,33 @@ mc_ota_handle_req:
     addi t2, t2, 1
     add  t2, t2, t0
     bne  t2, s9, .Lman_bad_env
+
+.Lman_ver_ui:
+    /* Copy release.version (s0 + 156 + 48) -> g_ui_ota_ver[0..31], set PROMPT if enabled */
+    addi t0, s0, (OTA_RELEASE + 48)
+    la   t1, g_ui_ota_ver
+    li   t2, 0
+    li   t3, 31
+1:  bgeu t2, t3, 2f
+    add  t4, t0, t2; lbu t4, 0(t4)
+    add  t5, t1, t2; sb  t4, 0(t5)
+    addi t2, t2, 1
+    bnez t4, 1b
+2:  sb   zero, 31(t1)
+    lw   t0, (OTA_RELEASE + 8)(s0)
+    la   t1, g_ui_ota_total; sw t0, 0(t1)
+    la   t1, g_ui_ota_done;  sw zero, 0(t1)
+    la   t1, g_ui_ota_prompt_en; lw t0, 0(t1)
+    beqz t0, .Lman_ok
+    la   t1, g_ui_ota_decision; sw zero, 0(t1)
+    la   t1, g_ui_ota_state; li t0, OTA_UI_PROMPT; sw t0, 0(t1)
     j    .Lman_ok
 
 .Lman_bad_env:
     li   a0, OTA_ERR_BAD_MANIFEST
+.Lman_err_ui:
+    la   t0, g_ui_ota_err;   sw a0, 0(t0)
+    la   t0, g_ui_ota_state; li t1, OTA_UI_ERROR; sw t1, 0(t0)
     j    .Lman_reply
 
 .Lman_bad_params:
@@ -450,6 +503,26 @@ mc_ota_handle_req:
     mv   a0, s2
     jal  ra, .Lota_load_u32
     mv   s6, a0                 /* s6 = size */
+
+    /* Interactive UI confirmation check (when g_ui_ota_prompt_en != 0 or decision == REJECT) */
+    la   t0, g_ui_ota_decision; lw t1, 0(t0)
+    li   t2, OTA_DECISION_REJECT
+    bne  t1, t2, .Lbeg_chk_prompt
+    sw   zero, 0(t0)
+    la   t0, g_ui_ota_state; sw zero, 0(t0)
+    li   a0, OTA_ERR_NO_SESSION
+    j    .Lbeg_err_no_ui
+.Lbeg_chk_prompt:
+    li   t2, OTA_DECISION_ACCEPT
+    beq  t1, t2, .Lbeg_proceed
+    la   t0, g_ui_ota_prompt_en; lw t0, 0(t0)
+    beqz t0, .Lbeg_proceed
+    la   t0, g_ui_ota_total; sw s6, 0(t0)
+    la   t0, g_ui_ota_done;  sw zero, 0(t0)
+    la   t0, g_ui_ota_state; li t2, OTA_UI_PROMPT; sw t2, 0(t0)
+    li   a0, OTA_ERR_NO_SESSION
+    j    .Lbeg_err_no_ui
+.Lbeg_proceed:
 
     /* chunk_size (u16 LE at +36) */
     lbu  t0, 36(s2)
@@ -624,6 +697,11 @@ mc_ota_handle_req:
     sw   t0, OTA_SESSION_GEN(s0)
     sw   t0, OTA_OWNER_GEN(s0)
 
+    la   t0, g_ui_ota_done;  sw zero, 0(t0)
+    la   t0, g_ui_ota_total; sw s6, 0(t0)
+    la   t0, g_ui_ota_err;   sw zero, 0(t0)
+    la   t0, g_ui_ota_state; li t1, OTA_UI_RECEIVING; sw t1, 0(t0)
+
     li   a0, OTA_ERR_OK
     mv   a1, s11                /* total_chunks */
     jal  ra, .Lout_status_u16
@@ -647,6 +725,9 @@ mc_ota_handle_req:
 .Lbeg_unsigned:
     li   a0, OTA_ERR_UNSIGNED
 .Lbeg_err:
+    la   t0, g_ui_ota_err;   sw a0, 0(t0)
+    la   t0, g_ui_ota_state; li t1, OTA_UI_ERROR; sw t1, 0(t0)
+.Lbeg_err_no_ui:
     li   a1, 0
     jal  ra, .Lout_status_u16
     j    .Lreq_ret
@@ -814,6 +895,16 @@ mc_ota_handle_req:
     lw   t0, OTA_RECV_COUNT(s0)
     addi t0, t0, 1
     sw   t0, OTA_RECV_COUNT(s0)
+
+    /* Update g_ui_ota_done = min(recv_count * chunk_size, size) */
+    lw   t1, OTA_CHUNK_SIZE(s0)
+    mul  t0, t0, t1
+    lw   t1, OTA_SIZE(s0)
+    bleu t0, t1, 1f
+    mv   t0, t1
+1:  la   t2, g_ui_ota_done;  sw t0, 0(t2)
+    la   t2, g_ui_ota_total; sw t1, 0(t2)
+    la   t2, g_ui_ota_state; li t0, OTA_UI_RECEIVING; sw t0, 0(t2)
     j    .Lreq_ret_zero
 
 /* ----------------------------------------------------------------------------
@@ -908,6 +999,8 @@ mc_ota_handle_req:
     lw   t1, OTA_SESSION_GEN(s0)
     bne  t0, t1, .Lcom_no_sess
 
+    la   t0, g_ui_ota_state; li t1, OTA_UI_VERIFYING; sw t1, 0(t0)
+
     /* Read optional allow_no_rollback flag (#25) */
     li   s6, 0
     beqz s3, 1f
@@ -958,8 +1051,12 @@ mc_ota_handle_req:
     sw   zero, OTA_HAS_RELEASE(s0)
     li   t0, 1
     sw   t0, OTA_COMMITTED(s0)
+    lw   t0, OTA_SIZE(s0)
+    la   t1, g_ui_ota_done;  sw t0, 0(t1)
+    la   t1, g_ui_ota_err;   sw zero, 0(t1)
+    la   t1, g_ui_ota_state; li t0, OTA_UI_READY; sw t0, 0(t1)
     li   a0, OTA_ERR_OK
-    j    .Lcom_reply
+    j    .Lcom_out
 
 .Lcom_no_sess:
     li   a0, OTA_ERR_NO_SESSION
@@ -970,6 +1067,9 @@ mc_ota_handle_req:
 .Lcom_incomplete:
     li   a0, OTA_ERR_INCOMPLETE
 .Lcom_reply:
+    la   t0, g_ui_ota_err;   sw a0, 0(t0)
+    la   t0, g_ui_ota_state; li t1, OTA_UI_ERROR; sw t1, 0(t0)
+.Lcom_out:
     jal  ra, .Lout_status_1
     j    .Lreq_ret
 
@@ -1550,68 +1650,22 @@ ota_stage_compressed_or_delta:
     call ota_write_slot0
     j    .Lscd_ret
 
-    /* --- DELTA path (ZLIB + bsdiff40) --- */
+    /* --- DELTA path (ZLIB + streaming bsdiff40 / raw bsdiff) --- */
 .Lscd_delta:
-    /* Layout in scratch_buf:
-     *   [comp_buf: comp_aligned]
-     *   [old_buf:  base_aligned]
-     *   [new_buf:  raw_aligned]
-     *   [patch_buf: remaining space!] */
-    lw   s7, OTA_BASE_LEN(s0)
-    addi t0, s7, 3
-    andi t0, t0, -4             /* base_aligned */
-    addi t1, s4, 3
-    andi t1, t1, -4             /* raw_aligned */
-
-    /* Check comp_aligned + base_aligned + raw_aligned < scratch_cap */
-    sub  t2, s2, s6
-    bgtu t0, t2, .Lscd_too_large
-    sub  t2, t2, t0
-    bgtu t1, t2, .Lscd_too_large
-    sub  t2, t2, t1             /* patch_cap */
-    beqz t2, .Lscd_too_large
-
-    add  s8, s1, s6             /* old_buf */
-    add  t3, s8, t0             /* new_buf */
-    add  t4, t3, t1             /* patch_buf */
-    sw   t3, 40(sp)             /* save new_buf */
-    sw   t4, 44(sp)             /* save patch_buf */
-
-    /* 1. Inflate zlib patch stream into patch_buf */
+    /* Inflate zlib patch stream into scratch[comp_aligned..scratch_cap) */
+    bgeu s6, s2, .Lscd_too_large
+    add  s8, s1, s6             /* patch_buf */
+    sub  a3, s2, s6             /* patch_cap */
     mv   a0, s1                 /* comp_buf */
     mv   a1, s3                 /* comp_size */
-    mv   a2, t4                 /* patch_buf */
-    mv   a3, t2                 /* patch_cap */
+    mv   a2, s8                 /* patch_buf */
     call mc_zlib_decompress
     bltz a0, .Lscd_bad_img
-    sw   a0, 48(sp)             /* patch_len */
 
-    /* 2. Read running base firmware into old_buf */
-    lw   t0, OTA_VT(s0)
-    lw   t0, VT_READ_RUN(t0)
-    beqz t0, .Lscd_flash_err
-    lw   a0, OTA_CTX(s0)
-    li   a1, 0
-    mv   a2, s8                 /* old_buf */
-    mv   a3, s7                 /* base_len */
-    jalr ra, t0, 0
-    beqz a0, .Lscd_flash_err
-
-    /* 3. Apply bsdiff40 patch: old_buf + patch_buf -> new_buf */
-    mv   a0, s8                 /* old */
-    mv   a1, s7                 /* old_len */
-    lw   a2, 44(sp)             /* patch */
-    lw   a3, 48(sp)             /* patch_len */
-    lw   a4, 40(sp)             /* new_out */
-    mv   a5, s4                 /* new_cap = raw_size */
-    call mc_bsdiff_apply
-    bne  a0, s4, .Lscd_bad_img
-
-    /* 4. Write new_buf to slot offset 0 */
-    mv   a0, s0
-    lw   a1, 40(sp)
-    mv   a2, s4
-    call ota_write_slot0
+    mv   a2, a0                 /* patch_len */
+    mv   a1, s8                 /* patch_buf */
+    mv   a0, s0                 /* OtaSession *s */
+    call ota_bsdiff_stream_slot0
     j    .Lscd_ret
 
 .Lscd_too_large:
@@ -1637,6 +1691,267 @@ ota_stage_compressed_or_delta:
     addi sp, sp, 64
     ret
     .size ota_stage_compressed_or_delta, .-ota_stage_compressed_or_delta
+
+    .section .rodata.ota_bs40, "a", @progbits
+.Lrv_ota_bs40_magic:
+    .ascii "BSDIFF40"
+    .text
+
+    .balign 4
+    .type ota_rv_offtin, @function
+ota_rv_offtin:
+    /* a0 = ptr -> a0 = lo32, a1 = mag_hi32, a2 = neg_flag (0/1) */
+    lbu  t0, 0(a0); lbu t1, 1(a0); lbu t2, 2(a0); lbu t3, 3(a0)
+    slli t1, t1, 8; slli t2, t2, 16; slli t3, t3, 24
+    or   t0, t0, t1; or t2, t2, t3; or t4, t0, t2
+    lbu  t0, 4(a0); lbu t1, 5(a0); lbu t2, 6(a0); lbu t3, 7(a0)
+    srli a2, t3, 7
+    andi t3, t3, 0x7F
+    slli t1, t1, 8; slli t2, t2, 16; slli t3, t3, 24
+    or   t0, t0, t1; or t2, t2, t3; or a1, t0, t2
+    mv   a0, t4
+    ret
+    .size ota_rv_offtin, .-ota_rv_offtin
+
+    .balign 4
+    .type ota_rv_wbuf_append, @function
+ota_rv_wbuf_append:
+    /* a0 = frame_sp, a1 = src, a2 = len -> a0 = 1 (ok) / 0 (err) */
+    addi sp, sp, -32
+    sw   ra,  0(sp)
+    sw   s0,  4(sp)
+    sw   s1,  8(sp)
+    sw   s2, 12(sp)
+    sw   s3, 16(sp)
+    sw   s4, 20(sp)
+    mv   s0, a0
+    mv   s1, a1
+    mv   s2, a2
+    lw   s3, 120(s0)            /* wbuf_fill */
+    lw   s4, 124(s0)            /* flash_off */
+.Lrwba_lp:
+    beqz s2, .Lrwba_ok
+    li   t0, 256
+    sub  t0, t0, s3             /* space */
+    bleu t0, s2, 1f; mv t0, s2
+1:  addi t1, s0, 224
+    add  t1, t1, s3             /* dst */
+    mv   t2, t0
+2:  lbu  t3, 0(s1); sb t3, 0(t1)
+    addi s1, s1, 1; addi t1, t1, 1; addi t2, t2, -1; bnez t2, 2b
+    sub  s2, s2, t0
+    add  s3, s3, t0
+    li   t0, 256
+    bltu s3, t0, .Lrwba_lp
+    lw   t0, 56(s0)             /* vt */
+    lw   t0, VT_WRITE(t0)
+    lw   a0, 60(s0)             /* ctx */
+    mv   a1, s4
+    addi a2, s0, 224
+    li   a3, 256
+    jalr ra, t0, 0
+    beqz a0, .Lrwba_err
+    addi s4, s4, 256
+    li   s3, 0
+    j    .Lrwba_lp
+.Lrwba_ok:
+    sw   s3, 120(s0)
+    sw   s4, 124(s0)
+    li   a0, 1
+    j    .Lrwba_ret
+.Lrwba_err:
+    li   a0, 0
+.Lrwba_ret:
+    lw   ra,  0(sp); lw s0, 4(sp); lw s1, 8(sp); lw s2, 12(sp); lw s3, 16(sp); lw s4, 20(sp)
+    addi sp, sp, 32
+    ret
+    .size ota_rv_wbuf_append, .-ota_rv_wbuf_append
+
+    .balign 4
+    .type ota_bsdiff_stream_slot0, @function
+ota_bsdiff_stream_slot0:
+    /* a0 = OtaSession *s, a1 = patch, a2 = patch_len -> a0 = OTA_ERR_* */
+    addi sp, sp, -480
+    sw   ra,  0(sp); sw s0,  4(sp); sw s1,  8(sp); sw s2, 12(sp)
+    sw   s3, 16(sp); sw s4, 20(sp); sw s5, 24(sp); sw s6, 28(sp)
+    sw   s7, 32(sp); sw s8, 36(sp); sw s9, 40(sp); sw s10, 44(sp); sw s11, 48(sp)
+
+    lw   t0, OTA_VT(a0)
+    beqz t0, .Lrbds_fl_err
+    lw   t1, VT_READ_RUN(t0)
+    beqz t1, .Lrbds_fl_err
+    sw   t0, 56(sp)             /* vt */
+    lw   t1, OTA_CTX(a0);      sw t1, 60(sp) /* ctx */
+    lw   t1, OTA_BASE_LEN(a0); sw t1, 64(sp) /* old_len */
+    lw   t1, OTA_RAW_SIZE(a0); sw t1, 68(sp) /* raw_size */
+
+    mv   s0, a1                 /* patch */
+    mv   s1, a2                 /* patch_len */
+    li   t0, 32
+    bltu s1, t0, .Lrbds_raw_hdr
+    la   t1, .Lrv_ota_bs40_magic
+    li   t2, 0; li t3, 8
+1:  add  t4, s0, t2; lbu t4, 0(t4)
+    add  t5, t1, t2; lbu t5, 0(t5)
+    bne  t4, t5, .Lrbds_raw_hdr
+    addi t2, t2, 1; bltu t2, t3, 1b
+
+    li   t0, 1; sw t0, 72(sp)   /* is_bs40 = 1 */
+    addi a0, s0, 8;  call ota_rv_offtin; or t0, a1, a2; bnez t0, .Lrbds_bad_img; mv s2, a0 /* ctrl_len */
+    addi a0, s0, 16; call ota_rv_offtin; or t0, a1, a2; bnez t0, .Lrbds_bad_img; mv s3, a0 /* diff_len */
+    addi a0, s0, 24; call ota_rv_offtin; or t0, a1, a2; bnez t0, .Lrbds_bad_img
+    lw   t1, 68(sp); bne a0, t1, .Lrbds_bad_img
+    addi t0, s1, -32
+    bgtu s2, t0, .Lrbds_bad_img
+    sub  t0, t0, s2
+    bgtu s3, t0, .Lrbds_bad_img
+
+    addi t0, s0, 32; sw t0, 76(sp) /* ctrl_start */
+    add  t1, t0, s2; sw t1, 80(sp) /* ctrl_end */
+    sw   t1, 84(sp)                /* diff_start */
+    add  t2, t1, s3; sw t2, 88(sp) /* diff_end */
+    sw   t2, 92(sp)                /* extra_start */
+    add  t3, s0, s1; sw t3, 96(sp) /* extra_end */
+    j    .Lrbds_pass0
+
+.Lrbds_raw_hdr:
+    sw   zero, 72(sp)           /* is_bs40 = 0 */
+    sw   s0, 76(sp)
+    add  t0, s0, s1
+    sw   t0, 80(sp); sw t0, 84(sp); sw t0, 88(sp); sw t0, 92(sp); sw t0, 96(sp)
+
+.Lrbds_pass0:
+    lw   s0, 76(sp)             /* c */
+    lw   s1, 84(sp)             /* d */
+    lw   s2, 92(sp)             /* e */
+    li   s3, 0                  /* op */
+    li   s4, 0                  /* np */
+.Lrbds_p0_lp:
+    lw   t0, 72(sp)
+    beqz t0, 1f
+    lw   t1, 68(sp); beq s4, t1, .Lrbds_p0_done; j 2f
+1:  lw   t1, 80(sp); beq s0, t1, .Lrbds_p0_done
+2:  lw   t1, 80(sp); sub t1, t1, s0; li t2, 24; bltu t1, t2, .Lrbds_bad_img
+    mv   a0, s0;     call ota_rv_offtin; or t0, a1, a2; bnez t0, .Lrbds_bad_img; mv s5, a0 /* mix */
+    addi a0, s0, 8;  call ota_rv_offtin; or t0, a1, a2; bnez t0, .Lrbds_bad_img; mv s6, a0 /* copy */
+    addi a0, s0, 16; call ota_rv_offtin; bnez a1, .Lrbds_bad_img; mv s7, a0; mv s8, a2
+    addi s0, s0, 24
+
+    lw   t0, 68(sp); sub t0, t0, s4
+    bgtu s5, t0, .Lrbds_bad_img
+    sub  t0, t0, s5
+    bgtu s6, t0, .Lrbds_bad_img
+    lw   t0, 64(sp); sub t0, t0, s3
+    bgtu s5, t0, .Lrbds_bad_img
+
+    lw   t0, 72(sp); beqz t0, 3f
+    lw   t0, 88(sp); sub t0, t0, s1; bgtu s5, t0, .Lrbds_bad_img; add s1, s1, s5
+    lw   t0, 96(sp); sub t0, t0, s2; bgtu s6, t0, .Lrbds_bad_img; add s2, s2, s6
+    j    4f
+3:  lw   t0, 80(sp); sub t0, t0, s0; bgtu s5, t0, .Lrbds_bad_img
+    sub  t0, t0, s5; bgtu s6, t0, .Lrbds_bad_img
+    add  s0, s0, s5; add s0, s0, s6
+4:  add  s3, s3, s5; add s4, s4, s5; add s4, s4, s6
+    lw   t0, 72(sp); beqz t0, 5f
+    lw   t1, 68(sp); beq s4, t1, .Lrbds_p0_done; j 6f
+5:  lw   t1, 80(sp); beq s0, t1, .Lrbds_p0_done
+6:  bnez s8, 7f
+    lw   t0, 64(sp); sub t0, t0, s3; bgtu s7, t0, .Lrbds_bad_img; add s3, s3, s7; j .Lrbds_p0_lp
+7:  bgtu s7, s3, .Lrbds_bad_img; sub s3, s3, s7; j .Lrbds_p0_lp
+
+.Lrbds_p0_done:
+    lw   t0, 68(sp); bne s4, t0, .Lrbds_bad_img
+    /* Erase staging flash [0, align4096(raw_size)) */
+    li   t1, 4095; add t0, t0, t1; li t1, -4096; and a2, t0, t1
+    lw   t0, 56(sp); lw t0, VT_ERASE(t0)
+    lw   a0, 60(sp); li a1, 0
+    jalr ra, t0, 0
+    beqz a0, .Lrbds_fl_err
+
+    /* Pass 1: stream reconstruction */
+    lw   s0, 76(sp)             /* ctrl_cur */
+    lw   s1, 84(sp)             /* diff_cur */
+    lw   s2, 92(sp)             /* extra_cur */
+    li   s3, 0                  /* old_pos */
+    li   s4, 0                  /* new_pos */
+    sw   zero, 120(sp)          /* wbuf_fill */
+    sw   zero, 124(sp)          /* flash_off */
+
+.Lrbds_p1_lp:
+    lw   t0, 72(sp); beqz t0, 1f
+    lw   t1, 68(sp); beq s4, t1, .Lrbds_p1_flush; j 2f
+1:  lw   t1, 80(sp); beq s0, t1, .Lrbds_p1_flush
+2:  mv   a0, s0;     call ota_rv_offtin; mv s5, a0              /* mix */
+    addi a0, s0, 8;  call ota_rv_offtin; mv s6, a0              /* copy */
+    addi a0, s0, 16; call ota_rv_offtin; mv s7, a0; mv s8, a2   /* seek_lo, seek_neg */
+    addi s0, s0, 24
+    lw   t0, 72(sp); beqz t0, 3f
+    mv   s9, s1; add s1, s1, s5     /* diff_src */
+    mv   s10, s2; add s2, s2, s6    /* extra_src */
+    j    4f
+3:  mv   s9, s0; add s10, s0, s5; add s0, s10, s6
+4:
+.Lrbds_mix_lp:
+    beqz s5, .Lrbds_copy
+    li   s11, 64
+    bleu s11, s5, 5f; mv s11, s5
+5:  lw   t0, 56(sp); lw t0, VT_READ_RUN(t0)
+    lw   a0, 60(sp); mv a1, s3; addi a2, sp, 160; mv a3, s11
+    jalr ra, t0, 0
+    beqz a0, .Lrbds_fl_err
+
+    addi t0, sp, 160
+    mv   t1, s11
+6:  lbu  t2, 0(t0); lbu t3, 0(s9); add t2, t2, t3; sb t2, 0(t0)
+    addi t0, t0, 1; addi s9, s9, 1; addi t1, t1, -1; bnez t1, 6b
+
+    mv   a0, sp; addi a1, sp, 160; mv a2, s11
+    call ota_rv_wbuf_append
+    beqz a0, .Lrbds_fl_err
+    add  s3, s3, s11; add s4, s4, s11; sub s5, s5, s11
+    j    .Lrbds_mix_lp
+
+.Lrbds_copy:
+    beqz s6, .Lrbds_seek
+    mv   a0, sp; mv a1, s10; mv a2, s6
+    call ota_rv_wbuf_append
+    beqz a0, .Lrbds_fl_err
+    add  s4, s4, s6
+
+.Lrbds_seek:
+    lw   t0, 72(sp); beqz t0, 7f
+    lw   t1, 68(sp); beq s4, t1, .Lrbds_p1_flush; j 8f
+7:  lw   t1, 80(sp); beq s0, t1, .Lrbds_p1_flush
+8:  bnez s8, 9f
+    add  s3, s3, s7; j .Lrbds_p1_lp
+9:  sub  s3, s3, s7; j .Lrbds_p1_lp
+
+.Lrbds_p1_flush:
+    lw   s5, 120(sp)
+    beqz s5, .Lrbds_ok
+    addi s6, s5, 3; andi s6, s6, -4
+    li   t0, 0xFF
+    addi t1, sp, 224
+10: bgeu s5, s6, 11f
+    add  t2, t1, s5; sb t0, 0(t2); addi s5, s5, 1; j 10b
+11: lw   t0, 56(sp); lw t0, VT_WRITE(t0)
+    lw   a0, 60(sp); lw a1, 124(sp); addi a2, sp, 224; mv a3, s6
+    jalr ra, t0, 0
+    beqz a0, .Lrbds_fl_err
+
+.Lrbds_ok:
+    li   a0, OTA_ERR_OK; j .Lrbds_ret
+.Lrbds_bad_img:
+    li   a0, OTA_ERR_BAD_IMAGE; j .Lrbds_ret
+.Lrbds_fl_err:
+    li   a0, OTA_ERR_FLASH_ERROR
+.Lrbds_ret:
+    lw   ra,  0(sp); lw s0,  4(sp); lw s1,  8(sp); lw s2, 12(sp)
+    lw   s3, 16(sp); lw s4, 20(sp); lw s5, 24(sp); lw s6, 28(sp)
+    lw   s7, 32(sp); lw s8, 36(sp); lw s9, 40(sp); lw s10, 44(sp); lw s11, 48(sp)
+    addi sp, sp, 480
+    ret
+    .size ota_bsdiff_stream_slot0, .-ota_bsdiff_stream_slot0
 
 /* ============================================================================
  * Internal: ota_verify_staged_image(OtaSession *s) -> u32 ota_err

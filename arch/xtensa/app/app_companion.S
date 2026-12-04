@@ -16,6 +16,7 @@
 #include "meshcore_consts.inc"
 
 .equ BCFG_OFF_BOARD_ID,         0
+.equ BCFG_OFF_DISPLAY_TYPE,     2
 .equ BCFG_OFF_RADIO_FLAGS,      3
 .equ BCFG_OFF_TX_DBM,           4
 .equ BCFG_OFF_LED,              17
@@ -34,7 +35,10 @@
 .equ GPS_STATE_SIZE,            44
 .equ UI_STATE_SIZE,             48
 .equ NVM_STAGE_SIZE,            8192
-.equ OTA_WORK_BUF_SIZE,         278528
+.equ OTA_WORK_BUF_SIZE,         262144
+
+    .weak g_ui_ota_src
+    .weak hal_display_blit_1bit
 
     .section .rodata
     .align 4
@@ -68,6 +72,11 @@
 g_node:         .space NODE_STRUCT_SIZE
 g_rx_pkt:       .space PKT_STRUCT_SIZE
 g_tx_pkt:       .space PKT_STRUCT_SIZE
+g_ack_pkt:      .space PKT_STRUCT_SIZE
+g_orig_plen:    .byte 0
+g_fwd_plen:     .byte 0
+g_route_act:    .byte 0
+    .align 4
 g_rf_buf:       .space 264
 g_in_frame:     .space 264
 g_out_frame:    .space 264
@@ -386,10 +395,24 @@ comp_phase2_boot:
     s32i    a8, a4, BLE_OFF_PRNG
 .Lcpb_prng_ok:
 
-    /* 5. Initial Role-Split Russian OLED UI render (role=1 Companion) */
+    /* 5. Initial Role-Split Russian OLED UI render (role=1 Companion) + OTA prompt gate */
+    movi    a4, g_esp_sim_flash_ptr
+    l32i    a4, a4, 0
+    bnez    a4, .Lcpb_no_prompt
+    movi    a4, g_board_cfg
+    l8ui    a8, a4, BCFG_OFF_DISPLAY_TYPE
+    beqz    a8, .Lcpb_no_prompt
+    l8ui    a8, a4, BCFG_OFF_BTN
+    movi    a9, 0xFF
+    beq     a8, a9, .Lcpb_no_prompt
+    movi    a8, g_ui_ota_prompt_en
+    movi    a9, 1
+    s32i    a9, a8, 0
+.Lcpb_no_prompt:
     movi    a4, g_ui
-    movi    a8, 6; s32i a8, a4, 16
-    movi    a8, 1; s32i a8, a4, 32  /* role = Companion */
+    movi    a8, 6;     s32i a8, a4, 16
+    movi    a8, 60000; s32i a8, a4, 24  /* wake screen for 60s on boot */
+    movi    a8, 1;     s32i a8, a4, 32  /* role = Companion */
     l16ui   a8, a2, NODE_OFF_BATT_MV
     s32i    a8, a4, 40
     movi    a10, g_ui
@@ -397,11 +420,25 @@ comp_phase2_boot:
     movi    a12, 0
     movi    a13, g_oled_fb
     call8   mc_ui_render
+    beqz    a10, 1f
+    call8   comp_blit_ui
+1:
 
     movi    a10, g_fwstate
     call8   mc_fwstate_confirm
     retw.n
     .size comp_phase2_boot, .-comp_phase2_boot
+
+    .align 4
+    .type comp_blit_ui, @function
+comp_blit_ui:
+    entry   sp, 16
+    movi    a8, hal_display_blit_1bit
+    beqz    a8, 1f
+    movi    a10, g_oled_fb
+    callx8  a8
+1:  retw.n
+    .size comp_blit_ui, .-comp_blit_ui
 
 
 /* ============================================================================
@@ -427,11 +464,23 @@ comp_poll_ui_gps:
     mov     a12, a3
     call8   mc_ui_btn_event
     beqz    a10, .Lcpg_gps
-    movi    a10, g_ui
+    /* Long-press on Companion page 5 (АДВЕРТ -> action 0x16): trigger Self-Advert */
+    movi    a4, g_ui
+    l32i    a8, a4, 44              /* UI_OFF_ACTION */
+    movi    a9, 0x16
+    bne     a8, a9, 1f
+    movi    a8, 0; s32i a8, a4, 44
+    l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, (NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD)
+    or      a8, a8, a9
+    s16i    a8, a2, NODE_OFF_FLAGS
+1:  movi    a10, g_ui
     mov     a11, a2
     mov     a12, a3
     movi    a13, g_oled_fb
     call8   mc_ui_render
+    beqz    a10, .Lcpg_gps
+    call8   comp_blit_ui
 
 .Lcpg_gps:
     /* Parse buffered NMEA sentence (#48 coherent UTC) */
@@ -477,11 +526,25 @@ comp_poll_ui_gps:
     .type comp_send_advert, @function
 comp_send_advert:
     entry   sp, 32
-    movi    a10, g_node
+    movi    a6, g_node
+    l16ui   a7, a6, NODE_OFF_FLAGS
+    movi    a8, ~(NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD)
+    and     a8, a7, a8
+    s16i    a8, a6, NODE_OFF_FLAGS
+
+    mov     a10, a6
     movi    a11, g_tx_pkt
     call8   mc_advert_build_packet
     beqz    a10, .Lcsa_done
-    movi    a10, g_tx_pkt
+    movi    a8, NODE_FLAG_ADVERT_FLOOD
+    and     a8, a7, a8
+    bnez    a8, 1f
+    movi    a8, g_tx_pkt
+    l8ui    a9, a8, PKT_OFF_HEADER
+    movi    a10, ~MC_PH_ROUTE_MASK; and a9, a9, a10
+    movi    a10, MC_ROUTE_DIRECT;   or  a9, a9, a10
+    s8i     a9, a8, PKT_OFF_HEADER
+1:  movi    a10, g_tx_pkt
     movi    a11, g_rf_buf
     call8   mc_packet_encode
     bltz    a10, .Lcsa_done
@@ -505,6 +568,44 @@ comp_send_advert:
 .Lcsa_done:
     retw.n
     .size comp_send_advert, .-comp_send_advert
+
+/* Internal helper: transmit g_comp_tx_pkt if NODE_FLAG_TX_PENDING is set */
+    .align 4
+    .type comp_flush_pending_tx, @function
+comp_flush_pending_tx:
+    entry   sp, 32
+    movi    a2, g_node
+    l16ui   a3, a2, NODE_OFF_FLAGS
+    movi    a4, NODE_FLAG_TX_PENDING
+    and     a5, a3, a4
+    beqz    a5, .Lcfpt_done
+    movi    a4, ~NODE_FLAG_TX_PENDING
+    and     a3, a3, a4
+    s16i    a3, a2, NODE_OFF_FLAGS
+
+    movi    a10, g_comp_tx_pkt
+    movi    a11, g_rf_buf
+    call8   mc_packet_encode
+    blti    a10, 1, .Lcfpt_done
+    mov     a4, a10
+
+    movi    a5, g_board_cfg
+    l8ui    a10, a5, BCFG_OFF_LED
+    movi    a11, 1
+    call8   hal_gpio_write
+    movi    a10, g_rf_buf
+    mov     a11, a4
+    call8   sx1262_tx
+    l8ui    a10, a5, BCFG_OFF_LED
+    movi    a11, 0
+    call8   hal_gpio_write
+
+    l32i    a8, a2, NODE_OFF_TX_COUNT
+    addi    a8, a8, 1
+    s32i    a8, a2, NODE_OFF_TX_COUNT
+.Lcfpt_done:
+    retw.n
+    .size comp_flush_pending_tx, .-comp_flush_pending_tx
 
 
 /* ============================================================================
@@ -650,10 +751,20 @@ app_main:
     l8ui    a8, sp, 1
     s8i     a8, a6, PKT_OFF_RSSI
 
+    /* Save incoming path_len BEFORE mc_mesh_route_rx mutates pkt.path_len for client_repeat */
+    l8ui    a8, a6, PKT_OFF_PATH_LEN
+    movi    a9, g_orig_plen; s8i a8, a9, 0
+
     mov     a10, a4
     mov     a11, a6
     call8   mc_mesh_route_rx
     beqz    a10, .Lcomp_poll_host
+    movi    a9, g_route_act; s8i a10, a9, 0
+
+    l8ui    a8, a6, PKT_OFF_PATH_LEN
+    movi    a9, g_fwd_plen; s8i a8, a9, 0
+    movi    a9, g_orig_plen; l8ui a8, a9, 0
+    s8i     a8, a6, PKT_OFF_PATH_LEN
 
     /* Phase 2 RX dispatch: Signed Network Time Sync (#time GRP_DATA, ADVERT 0x4000, ANON_REQ 0x1E RESPONSE) */
     mov     a10, a4
@@ -661,29 +772,15 @@ app_main:
     call8   mc_timesync_rx_packet
     l8ui    a7, a6, PKT_OFF_HEADER
     extui   a7, a7, MC_PH_TYPE_SHIFT, 4
-    beqz    a10, .Lcomp_chk_ack
-    beqi    a7, MC_PT_GRP_DATA, .Lcomp_disp_upd
-    beqi    a7, MC_PT_RESPONSE, .Lcomp_disp_upd
-    beqi    a7, MC_PT_PATH,     .Lcomp_disp_upd
-
-.Lcomp_chk_ack:
-    /* Match 4-byte ACK against 32-slot ACK table */
-    movi    a8, MC_PT_ACK
-    bne     a7, a8, .Lcomp_chk_txt
-    l16ui   a8, a6, PKT_OFF_PAYLOAD_LEN
-    movi    a9, 4
-    bltu    a8, a9, .Lcomp_disp_upd
-    l32i    a11, a6, PKT_OFF_PAYLOAD
-    movi    a10, g_mcrs_ack_table
-    movi    a12, 0
-    movi    a13, 0
-    call8   mc_ack_table_match
-    j       .Lcomp_disp_upd
+    beqz    a10, .Lcomp_chk_txt
+    beqi    a7, MC_PT_GRP_DATA, .Lcomp_restore_fwd
+    beqi    a7, MC_PT_RESPONSE, .Lcomp_restore_fwd
+    beqi    a7, MC_PT_PATH,     .Lcomp_restore_fwd
 
 .Lcomp_chk_txt:
     /* Run Flood Guard + Room message post cache on TXT_MSG */
     movi    a8, MC_PT_TXT_MSG
-    bne     a7, a8, .Lcomp_chk_adv
+    bne     a7, a8, .Lcomp_chk_lora_ota
     movi    a10, g_fg
     movi    a11, 1                  /* PATH+ACK 20s flood guard */
     addi    a12, a6, PKT_OFF_PAYLOAD
@@ -697,48 +794,89 @@ app_main:
     addi    a13, a6, PKT_OFF_PAYLOAD
     l16ui   a14, a6, PKT_OFF_PAYLOAD_LEN
     call8   mc_room_handle_post
+    j       .Lcomp_run_rx_core
+
+.Lcomp_chk_lora_ota:
+    movi    a8, MC_PT_RAW_CUSTOM
+    bne     a7, a8, .Lcomp_run_rx_core
+    l16ui   a8, a6, PKT_OFF_PAYLOAD_LEN
+    beqz    a8, .Lcomp_run_rx_core
+    l8ui    a9, a6, PKT_OFF_PAYLOAD
+    movi    a10, REQ_TYPE_OTA_BEGIN;    bltu a9, a10, .Lcomp_run_rx_core
+    movi    a10, REQ_TYPE_OTA_MANIFEST; bltu a10, a9, .Lcomp_run_rx_core
+    movi    a10, g_ui_ota_src; beqz a10, 1f
+    movi    a11, 'L'; s8i a11, a10, 0
+    movi    a11, 'o'; s8i a11, a10, 1
+    movi    a11, 'R'; s8i a11, a10, 2
+    movi    a11, 'a'; s8i a11, a10, 3
+    movi    a11, 0;   s8i a11, a10, 4
+1:  movi    a7, g_out_frame; s8i a9, a7, 3
+    movi    a10, g_ota_sess; mov a11, a9; addi a12, a6, (PKT_OFF_PAYLOAD + 1); addi a13, a8, -1
+    movi    a14, g_out_frame + 4; movi a15, 255
+    call8   mc_ota_handle_req
+    beqz    a10, .Lcomp_disp_upd
+    addi    a10, a10, 1
+    movi    a7, g_out_frame
+    movi    a8, COMP_FRAME_OUT; s8i a8, a7, 0
+    s8i     a10, a7, 1; extui a8, a10, 8, 8; s8i a8, a7, 2
+    addi    a11, a10, 3; mov a10, a7; call8 hal_serial_write
     j       .Lcomp_disp_upd
 
-.Lcomp_chk_adv:
-    /* If received packet is an ADVERT, send PUSH_CODE_ADVERT (0x80) + 32B pubkey to host & BLE NUS */
-    movi    a9, MC_PT_ADVERT
-    bne     a7, a9, .Lcomp_disp_upd
-
-    movi    a7, g_out_frame
-    movi    a8, COMP_FRAME_OUT
-    s8i     a8, a7, 0
-    movi    a8, 33                  /* len = 1 + 32 */
-    s8i     a8, a7, 1
-    movi    a8, 0
-    s8i     a8, a7, 2
-    movi    a8, PUSH_CODE_ADVERT
-    s8i     a8, a7, 3
-    addi    a8, a6, PKT_OFF_PAYLOAD
-    addi    a9, a7, 4
-    movi    a10, MC_PUB_KEY_SIZE
-.Lcomp_push_cp:
-    l8ui    a11, a8, 0
-    s8i     a11, a9, 0
-    addi    a8, a8, 1
-    addi    a9, a9, 1
-    addi    a10, a10, -1
-    bnez    a10, .Lcomp_push_cp
-
-    mov     a10, a7
-    movi    a11, 36
+.Lcomp_run_rx_core:
+    /* Full Companion RX processor (GRP_DATA, GRP_TXT, TXT_MSG, ADVERT, ACK, REQ, RESPONSE, PATH, TRACE, CONTROL, RAW_CUSTOM) */
+    mov     a10, a4
+    mov     a11, a6
+    movi    a12, g_out_frame
+    movi    a13, g_ack_pkt
+    call8   mc_companion_rx_packet
+    beqz    a10, .Lcomp_chk_rx_ack
+    mov     a7, a10                 /* total frame len (3 + body_len) */
+    movi    a10, g_out_frame
+    mov     a11, a7
     call8   hal_serial_write
-
-    /* Build BLE NUS notification copy for bonded BLE client */
     movi    a10, g_ble
-    addi    a11, a7, 3
-    movi    a12, 33
+    movi    a11, g_out_frame + 3
+    addi    a12, a7, -3
     movi    a13, g_ble_rsp
     movi    a14, 256
     call8   mc_ble_build_notify
 
+.Lcomp_chk_rx_ack:
+    movi    a8, g_ack_pkt
+    l16ui   a9, a8, PKT_OFF_PAYLOAD_LEN
+    beqz    a9, .Lcomp_restore_fwd
+    mov     a10, a8
+    movi    a11, g_rf_buf
+    call8   mc_packet_encode
+    blti    a10, 1, .Lcomp_restore_fwd
+    mov     a7, a10
+    l8ui    a10, a5, BCFG_OFF_LED; movi a11, 1; call8 hal_gpio_write
+    movi    a10, g_rf_buf; mov a11, a7; call8 sx1262_tx
+    l8ui    a10, a5, BCFG_OFF_LED; movi a11, 0; call8 hal_gpio_write
+    l32i    a8, a4, NODE_OFF_TX_COUNT; addi a8, a8, 1; s32i a8, a4, NODE_OFF_TX_COUNT
+
+.Lcomp_restore_fwd:
+    movi    a9, g_fwd_plen; l8ui a8, a9, 0
+    s8i     a8, a6, PKT_OFF_PATH_LEN
+    movi    a9, g_route_act; l8ui a8, a9, 0
+    movi    a9, ROUTE_FORWARD_FLOOD
+    bltu    a8, a9, .Lcomp_disp_upd
+    mov     a10, a6; movi a11, g_rf_buf; call8 mc_packet_encode
+    blti    a10, 1, .Lcomp_disp_upd
+    mov     a7, a10
+    l8ui    a10, a5, BCFG_OFF_LED; movi a11, 1; call8 hal_gpio_write
+    movi    a10, g_rf_buf; mov a11, a7; call8 sx1262_tx
+    l8ui    a10, a5, BCFG_OFF_LED; movi a11, 0; call8 hal_gpio_write
+    l32i    a8, a4, NODE_OFF_TX_COUNT; addi a8, a8, 1; s32i a8, a4, NODE_OFF_TX_COUNT
+
 .Lcomp_disp_upd:
-    mov     a10, a4
-    call8   hal_display_status
+    movi    a10, g_ui
+    mov     a11, a4
+    l32i    a12, a4, NODE_OFF_UPTIME_MS
+    movi    a13, g_oled_fb
+    call8   mc_ui_render
+    beqz    a10, .Lcomp_poll_host
+    call8   comp_blit_ui
 
     /* 2. Poll host serial for MeshCore v14 / MCRS v3 / OTA / BLE frames ('<' len_lo len_hi body...) */
 .Lcomp_poll_host:
@@ -759,6 +897,7 @@ app_main:
     s32i    a8, a6, 0
 
 .Lcomp_idle_iter:
+    call8   comp_flush_pending_tx
     /* Stream pending CMD_GET_CONTACTS frames when serial RX idle */
     movi    a10, g_out_frame
     call8   mc_companion_poll_iter_frame
@@ -832,10 +971,11 @@ app_main:
     addi    a9, a9, 3               /* total frame bytes = 3 + expect */
     bltu    a8, a9, .Lcomp_loop
 
-    /* Complete frame received! Reset parser and dispatch */
+    /* Complete frame received! Reset parser, flush any pending TX, and dispatch */
     movi    a10, 0
     s32i    a10, a6, 0
     s32i    a9, sp, 4               /* save total frame len */
+    call8   comp_flush_pending_tx
 
     call8   hal_read_batt_mv
     s16i    a10, a4, NODE_OFF_BATT_MV
@@ -850,7 +990,12 @@ app_main:
     bltu    a8, a10, .Lcomp_chk_ble_frame
     movi    a10, REQ_TYPE_OTA_MANIFEST
     bltu    a10, a8, .Lcomp_chk_ble_frame
-    movi    a9, g_out_frame
+    movi    a10, g_ui_ota_src; beqz a10, 1f
+    movi    a11, 'U'; s8i a11, a10, 0
+    movi    a11, 'S'; s8i a11, a10, 1
+    movi    a11, 'B'; s8i a11, a10, 2
+    movi    a11, 0;   s8i a11, a10, 3
+1:  movi    a9, g_out_frame
     s8i     a8, a9, 3
     movi    a10, g_ota_sess
     mov     a11, a8                 /* req_type */
@@ -859,17 +1004,33 @@ app_main:
     movi    a14, g_out_frame + 4
     movi    a15, 255
     call8   mc_ota_handle_req
-    beqz    a10, .Lcomp_ota_chk_reb
+    beqz    a10, .Lcomp_ota_ui
     addi    a10, a10, 1
     movi    a7, g_out_frame
-    movi    a8, COMP_FRAME_OUT
-    s8i     a8, a7, 0
+    movi    a9, COMP_FRAME_OUT
+    s8i     a9, a7, 0
     s8i     a10, a7, 1
-    extui   a8, a10, 8, 8
-    s8i     a8, a7, 2
+    extui   a9, a10, 8, 8
+    s8i     a9, a7, 2
     addi    a11, a10, 3
     mov     a10, a7
     call8   hal_serial_write
+.Lcomp_ota_ui:
+    movi    a9, g_in_frame
+    l8ui    a8, a9, 3               /* req_type */
+    movi    a9, REQ_TYPE_OTA_DATA
+    bne     a8, a9, 2f
+    movi    a9, g_ota_sess
+    l32i    a9, a9, 64              /* OS_OFF_RECV_COUNT */
+    extui   a9, a9, 0, 4
+    bnez    a9, .Lcomp_ota_chk_reb
+2:  movi    a10, g_ui
+    mov     a11, a4
+    l32i    a12, a4, NODE_OFF_UPTIME_MS
+    movi    a13, g_oled_fb
+    call8   mc_ui_render
+    beqz    a10, .Lcomp_ota_chk_reb
+    call8   comp_blit_ui
 .Lcomp_ota_chk_reb:
     movi    a8, g_esp_ota_reboot_req
     l32i    a9, a8, 0
@@ -888,7 +1049,12 @@ app_main:
     /* Dispatch BLE ATT (0xE4), SMP (0xE6), RPA match (0xE7) bridged frames */
     movi    a10, 0xE4
     bne     a8, a10, .Lcomp_chk_smp_frame
-    movi    a10, g_ble
+    movi    a10, g_ui_ota_src; beqz a10, 1f
+    movi    a11, 'B'; s8i a11, a10, 0
+    movi    a11, 'L'; s8i a11, a10, 1
+    movi    a11, 'E'; s8i a11, a10, 2
+    movi    a11, 0;   s8i a11, a10, 3
+1:  movi    a10, g_ble
     addi    a11, a7, 4
     addi    a12, a6, -1
     movi    a13, g_out_frame + 3
@@ -941,6 +1107,7 @@ app_main:
     addi    a11, a10, 3
     mov     a10, a7
     call8   hal_serial_write
+    call8   comp_flush_pending_tx
     j       .Lcomp_loop
 
 .Lcomp_std_frame:
@@ -956,27 +1123,17 @@ app_main:
     movi    a10, g_out_frame
     call8   hal_serial_write
 
-    /* Post-command hardware effects */
-    movi    a8, g_in_frame
-    l8ui    a8, a8, 3
-    movi    a9, CMD_SEND_SELF_ADVERT
-    beq     a8, a9, .Lcomp_do_adv
-    movi    a9, CMD_SET_RADIO_PARAMS
-    beq     a8, a9, .Lcomp_reinit_rf
-    movi    a9, CMD_SET_RADIO_TX_POWER
-    beq     a8, a9, .Lcomp_reinit_rf
-    movi    a9, CMD_REBOOT
-    beq     a8, a9, .Lcomp_do_reb
-    j       .Lcomp_loop
-
-.Lcomp_do_adv:
+    /* Post-command hardware effects (TX packet, radio dirty, self advert, reboot) */
+    call8   comp_flush_pending_tx
+    l16ui   a8, a4, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_RADIO_DIRTY; and a9, a8, a9; beqz a9, 1f
+    movi    a9, ~NODE_FLAG_RADIO_DIRTY; and a8, a8, a9; s16i a8, a4, NODE_OFF_FLAGS
+    movi    a10, NODE_OFF_RADIO; add a10, a4, a10; call8 sx1262_init
+1:  l16ui   a8, a4, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_ADVERT; and a9, a8, a9; beqz a9, 2f
     call8   comp_send_advert
-    j       .Lcomp_loop
-
-.Lcomp_reinit_rf:
-    movi    a10, NODE_OFF_RADIO
-    add     a10, a4, a10
-    call8   sx1262_init
+2:  l16ui   a8, a4, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_REBOOT; and a9, a8, a9; bnez a9, .Lcomp_do_reb
     j       .Lcomp_loop
 
 .Lcomp_do_reb:

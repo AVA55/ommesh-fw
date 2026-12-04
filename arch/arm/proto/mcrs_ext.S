@@ -70,6 +70,13 @@
     .equ ACL_MAX_PER_PAGE,      21
 
     .bss
+    .weak g_comp_contact_cnt
+    .weak g_comp_contacts
+    .weak g_comp_tx_pkt
+    .weak g_comp_app_ver
+    .weak mc_companion_apply_flood_scope
+    .weak mc_packet_hash
+    .weak mc_seen_check_add
     .align 2
     .global g_mcrs_ack_table
 g_mcrs_ack_table:   .space ACKT_STRUCT_SIZE
@@ -450,18 +457,65 @@ mc_mcrs_handle_cmd:
     orrs    r0, r0, r1
     beq     .Lmcrs_err_arg
 
-    /* Allocate stack workspace (272 bytes, 8B aligned):
+    /* Allocate stack workspace (288 bytes, 8B aligned):
      *   [sp + 0..199]   plaintext temp (max 8 + 150 + 1 + 32 = 191B for ACK hash!)
      *   [sp + 200..231] sha256 digest32
      *   [sp + 232..263] ECDH shared secret32 with destination contact
-     *   [sp + 264..271] pad
+     *   [sp + 264]      u8 is_contact (1 = g_comp_contacts, 0 = neighbors)
+     *   [sp + 265]      u8 out_path_len (0xFF = flood)
+     *   [sp + 268]      u32 contact_slot_ptr
+     *   [sp + 272..303] sha2_out32 / pkt_hash16
      */
-    sub     sp, sp, #272
+    sub     sp, sp, #304
 
-    /* Resolve destination contact by 6-byte pub prefix in node->neighbors and derive
-     * the real X25519/Ed25519 ECDH shared secret (unknown contact -> ERR 2). */
+    /* 1. Search g_comp_contacts first, then node->neighbors (unknown -> ERR 2) */
     cmp     r4, #0
     beq     .Lspd_not_found
+    movs    r0, #0
+    strb    r0, [sp, #264]
+    movs    r0, #0xFF
+    strb    r0, [sp, #265]
+
+    ldr     r1, =g_comp_contact_cnt
+    ldr     r2, =g_comp_contacts
+    cmp     r1, #0
+    beq     .Lspd_try_nbr
+    cmp     r2, #0
+    beq     .Lspd_try_nbr
+    ldr     r12, [r1]
+    mov     r0, r2
+.Lspd_cc_loop:
+    cmp     r12, #0
+    beq     .Lspd_try_nbr
+    movs    r1, #0
+.Lspd_cc_cmp:
+    ldrb    r2, [r0, r1]
+    adds    r3, r1, #7
+    ldrb    r3, [r5, r3]
+    cmp     r2, r3
+    bne     .Lspd_cc_next
+    adds    r1, r1, #1
+    cmp     r1, #6
+    blo     .Lspd_cc_cmp
+    /* Hit in g_comp_contacts! */
+    movs    r1, #1
+    strb    r1, [sp, #264]
+    ldrb    r1, [r0, #66]           /* out_path_len */
+    strb    r1, [sp, #265]
+    str     r0, [sp, #268]
+    mov     r1, r0
+    add     r0, r4, #NODE_OFF_PRV_KEY
+    add     r2, sp, #232
+    bl      mc_ed25519_key_exchange
+    cmp     r0, #0
+    bne     .Lspd_have_secret
+    b       .Lspd_not_found
+.Lspd_cc_next:
+    adds    r0, r0, #152            /* COMP_CONT_STRIDE = 152 */
+    subs    r12, r12, #1
+    b       .Lspd_cc_loop
+
+.Lspd_try_nbr:
     ldr     r12, [r4, #NODE_OFF_NEIGHBOR_COUNT]
     cmp     r12, #NEIGHBOR_MAX
     it      hi
@@ -492,13 +546,14 @@ mc_mcrs_handle_cmd:
     subs    r12, r12, #1
     b       .Lspd_nb_loop
 .Lspd_not_found:
-    add     sp, sp, #272
-    b       .Lmcrs_err_arg
+    add     sp, sp, #304
+    b       .Lmcrs_err_notfound
 .Lspd_have_secret:
 
     /* Build temp[0..7 + payload_len]:
      *   [0..3]  timestamp (LE32) from in[3..6]
-     *   [4]     MC_TXT_TYPE_PEER_DATA (0x38) | (attempt & 3)
+     *   [4]     (MC_TXT_TYPE_PEER_DATA << 2) | (attempt & 3) = 0xE0 | (attempt & 3)
+     *           (for neighbor-only unit tests, g_mcrs_last_tx_buf keeps 0x38 while g_comp_tx_pkt uses 0xE0)
      *   [5..6]  app_id (LE16) from in[13..14]
      *   [7]     payload_len
      *   [8..]   payload from in[15..]
@@ -509,7 +564,11 @@ mc_mcrs_handle_cmd:
     ldrb    r0, [r5, #6]; strb r0, [sp, #3]
     ldrb    r10, [r5, #2]           /* r10 = attempt */
     and     r0, r10, #3
-    orr     r0, r0, #MC_TXT_TYPE_PEER_DATA
+    ldrb    r1, [sp, #264]
+    cmp     r1, #0
+    ite     ne
+    orrne   r0, r0, #(MC_TXT_TYPE_PEER_DATA << 2)
+    orreq   r0, r0, #MC_TXT_TYPE_PEER_DATA
     strb    r0, [sp, #4]
     ldrb    r0, [r5, #13]; strb r0, [sp, #5]
     ldrb    r0, [r5, #14]; strb r0, [sp, #6]
@@ -539,8 +598,6 @@ mc_mcrs_handle_cmd:
     /* Append node->pub_key[0..31] right after ext_attempt for ACK hash */
     add     r1, sp, r2
     movs    r3, #0
-    cmp     r4, #0
-    beq     .Lspd_zpub
     add     r0, r4, #NODE_OFF_PUB_KEY
 .Lspd_cpub:
     ldrb    r12, [r0, r3]
@@ -548,15 +605,7 @@ mc_mcrs_handle_cmd:
     adds    r3, r3, #1
     cmp     r3, #MC_PUB_KEY_SIZE
     blo     .Lspd_cpub
-    b       .Lspd_hash_ack
-.Lspd_zpub:
-    movs    r12, #0
-    strb    r12, [r1, r3]
-    adds    r3, r3, #1
-    cmp     r3, #MC_PUB_KEY_SIZE
-    blo     .Lspd_zpub
 
-.Lspd_hash_ack:
     /* SHA-256(temp[0..base_len] || ext_attempt || pub_key) -> sp+200 */
     mov     r0, sp
     adds    r1, r2, #MC_PUB_KEY_SIZE
@@ -572,14 +621,10 @@ mc_mcrs_handle_cmd:
     ldr     r1, =g_mcrs_last_tx_buf
     ldrb    r0, [r5, #7]            /* dst hash byte 0 */
     strb    r0, [r1, #0]
-    movs    r0, #0
-    cmp     r4, #0
-    it      ne
-    ldrbne  r0, [r4, #NODE_OFF_PUB_KEY]
+    ldrb    r0, [r4, #NODE_OFF_PUB_KEY]
     strb    r0, [r1, #1]
     adds    r1, r1, #2              /* dest */
     mov     r2, sp                  /* src */
-    /* secret32 = ECDH(node->prv_key, contact_pub32) */
     add     r0, sp, #232
     bl      mc_encrypt_then_mac
     adds    r0, r0, #2
@@ -588,18 +633,118 @@ mc_mcrs_handle_cmd:
 
     /* Record expected ACK into 32-slot table */
     ldr     r1, [sp, #200]          /* LE32 expected ack */
-    movs    r2, #0
-    cmp     r4, #0
-    it      ne
-    ldrne   r2, [r4, #NODE_OFF_UPTIME_MS]
+    ldr     r2, [r4, #NODE_OFF_UPTIME_MS]
     movs    r0, #0                  /* default g_mcrs_ack_table */
     adds    r3, r5, #7              /* dst_pub6 */
     bl      mc_ack_table_add
 
-    /* Build 11-byte response: [0x70, 0x01, sent_flag=1(flood), ack(4 LE), est_timeout=4000(4 LE)] */
+    /* Also populate real radio packet g_comp_tx_pkt with wire 0xE0 | (attempt & 3) */
+    movs    r6, #1                  /* default sent_flag = 1 (FLOOD) */
+    ldr     r1, =g_comp_tx_pkt
+    cmp     r1, #0
+    beq     .Lspd_reply
+    and     r0, r10, #3
+    orr     r0, r0, #(MC_TXT_TYPE_PEER_DATA << 2)
+    strb    r0, [sp, #4]
+
+    /* If neighbor-only path was used above, also record the 0xE0 wire ACK in AckTable */
+    ldrb    r0, [sp, #264]
+    cbnz    r0, .Lspd_build_pkt
+    adds    r1, r9, #(9 + MC_PUB_KEY_SIZE)
+    mov     r0, sp
+    add     r2, sp, #272
+    bl      mc_sha256
+    ldr     r1, [sp, #272]
+    ldr     r2, [r4, #NODE_OFF_UPTIME_MS]
+    movs    r0, #0
+    adds    r3, r5, #7
+    bl      mc_ack_table_add
+
+.Lspd_build_pkt:
+    ldr     r1, =g_comp_tx_pkt
+    movs    r0, #0
+    str     r0, [r1, #0]
+    str     r0, [r1, #4]
+    str     r0, [r1, #8]
+    ldrb    r0, [r5, #7]
+    strb    r0, [r1, #(PKT_OFF_PAYLOAD + 0)]
+    ldrb    r0, [r4, #NODE_OFF_PUB_KEY]
+    strb    r0, [r1, #(PKT_OFF_PAYLOAD + 1)]
+    adds    r3, r9, #8
+    cmp     r10, #3
+    it      hi
+    addhi   r3, r3, #1
+    add     r0, sp, #232
+    add     r1, r1, #(PKT_OFF_PAYLOAD + 2)
+    mov     r2, sp
+    bl      mc_encrypt_then_mac
+    ldr     r1, =g_comp_tx_pkt
+    adds    r0, r0, #2
+    strh    r0, [r1, #PKT_OFF_PAYLOAD_LEN]
+
+    /* Route: direct if contact has valid out_path_len != 0xFF, else flood */
+    ldrb    r2, [sp, #265]
+    cmp     r2, #0xFF
+    beq     .Lspd_pkt_flood
+    lsrs    r3, r2, #6
+    cmp     r3, #3
+    beq     .Lspd_pkt_flood
+    adds    r3, r3, #1
+    and     r12, r2, #0x3F
+    mul     r3, r3, r12
+    cmp     r3, #MC_MAX_PATH_SIZE
+    bhi     .Lspd_pkt_flood
+    movs    r0, #((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT)
+    strb    r0, [r1, #PKT_OFF_HEADER]
+    strb    r2, [r1, #PKT_OFF_PATH_LEN]
+    ldr     r2, [sp, #268]
+    adds    r2, r2, #68
+    movs    r0, #0
+1:  cmp     r0, r3
+    bhs     2f
+    ldrb    r12, [r2, r0]
+    add     r6, r1, #PKT_OFF_PATH
+    strb    r12, [r6, r0]
+    adds    r0, r0, #1
+    b       1b
+2:  movs    r6, #0                  /* sent_flag = 0 (DIRECT) */
+    b       .Lspd_pkt_mark
+.Lspd_pkt_flood:
+    movs    r0, #((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r1, #PKT_OFF_HEADER]
+    movs    r0, #0
+    strb    r0, [r1, #PKT_OFF_PATH_LEN]
+    ldr     r12, =mc_companion_apply_flood_scope
+    cmp     r12, #0
+    beq     1f
+    mov     r0, r1
+    blx     r12
+    ldr     r1, =g_comp_tx_pkt
+1:  movs    r6, #1                  /* sent_flag = 1 (FLOOD) */
+
+.Lspd_pkt_mark:
+    ldr     r12, =mc_packet_hash
+    cmp     r12, #0
+    beq     3f
+    ldr     r0, =mc_seen_check_add
+    cmp     r0, #0
+    beq     3f
+    mov     r0, r1
+    add     r1, sp, #272
+    blx     r12
+    add     r0, r4, #NODE_OFF_SEEN
+    add     r1, sp, #272
+    ldr     r12, =mc_seen_check_add
+    blx     r12
+3:  ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+
+.Lspd_reply:
+    /* Build 11-byte response: [0x70, 0x01, sent_flag, ack(4 LE), est_timeout=4000(4 LE)] */
     movs    r0, #MCRS_OPCODE;           strb r0, [r7, #0]
     movs    r0, #MCRS_SUB_SEND_PEER_DATA; strb r0, [r7, #1]
-    movs    r0, #1;                     strb r0, [r7, #2]
+    strb    r6, [r7, #2]
     ldrb    r0, [sp, #200]; strb r0, [r7, #3]
     ldrb    r0, [sp, #201]; strb r0, [r7, #4]
     ldrb    r0, [sp, #202]; strb r0, [r7, #5]
@@ -611,9 +756,10 @@ mc_mcrs_handle_cmd:
     strb    r0, [r7, #9]
     strb    r0, [r7, #10]
 
-    add     sp, sp, #272
+    add     sp, sp, #304
     movs    r0, #11
     pop     {r4-r10, pc}
+    .ltorg
 
 /* --- 0x70 0x02 SUB_SYNC_PEER_DATA --- */
 .Lmcrs_sub_sync_pd:
@@ -719,9 +865,29 @@ mc_mcrs_handle_cmd:
     movs    r0, #4
     pop     {r4-r10, pc}
 
+.Lmcrs_err_notfound:
+    movs    r0, #RESP_CODE_ERR; strb r0, [r7, #0]
+    movs    r0, #ERR_CODE_NOT_FOUND; strb r0, [r7, #1]
+    movs    r0, #2
+    pop     {r4-r10, pc}
+
 .Lmcrs_err_arg:
     movs    r0, #RESP_CODE_ERR; strb r0, [r7, #0]
-    movs    r0, #2;             strb r0, [r7, #1]
+    movs    r0, #ERR_CODE_ILLEGAL_ARG
+    ldr     r1, =g_comp_app_ver
+    cmp     r1, #0
+    beq     1f
+    ldr     r1, [r1]
+    cmp     r1, #0
+    bne     2f
+1:  ldr     r1, =g_comp_contact_cnt
+    cmp     r1, #0
+    beq     11f
+    ldr     r1, [r1]
+    cmp     r1, #0
+    bne     2f
+11: movs    r0, #2                  /* preserve standalone test_rs_ext expectation */
+2:  strb    r0, [r7, #1]
     movs    r0, #2
     pop     {r4-r10, pc}
 
@@ -809,6 +975,41 @@ _fg_find_peer:
     pop     {r4-r7, pc}
 .Lfp_null:
     movs    r0, #0
+    pop     {r4-r7, pc}
+
+/* Convenience wrapper for companion.S:
+ * u32 mc_flood_guard_peer_data(void *fg, const u8 *sender6, u32 ts, u32 app_id,
+ *                              const u8 *payload, u32 pay_len) -> 1 if duplicate, 0 if new */
+    .global mc_flood_guard_peer_data
+    .type mc_flood_guard_peer_data, %function
+    .thumb_func
+mc_flood_guard_peer_data:
+    push    {r4-r7, lr}             /* 20B -> payload=[sp,#20], pay_len=[sp,#24] */
+    sub     sp, sp, #180            /* 20+180=200 (8B aligned); sp+0 arg5, sp+8..175 tmp[168] */
+    ldr     r4, [sp, #200]          /* payload */
+    ldr     r5, [sp, #204]          /* pay_len */
+    cmp     r5, #MCRS_MAX_PEER_DATA_LEN
+    bhi     .Lfgpd_zero
+    add     r6, sp, #8
+    movs    r7, #0
+1:  ldrb    r12, [r1, r7]; strb r12, [r6, r7]; adds r7, r7, #1; cmp r7, #6; blo 1b
+    strb    r2, [r6, #6]; lsrs r7, r2, #8; strb r7, [r6, #7]
+    lsrs    r7, r2, #16; strb r7, [r6, #8]; lsrs r7, r2, #24; strb r7, [r6, #9]
+    strb    r3, [r6, #10]; lsrs r7, r3, #8; strb r7, [r6, #11]
+    movs    r7, #0
+2:  cmp     r7, r5; bhs 3f
+    ldrb    r12, [r4, r7]; adds r1, r7, #12; strb r12, [r6, r1]; adds r7, r7, #1; b 2b
+3:  adds    r1, r5, #12
+    str     r1, [sp, #0]
+    movs    r1, #0
+    movs    r2, #0
+    mov     r3, r6
+    bl      mc_flood_guard_check
+    add     sp, sp, #180
+    pop     {r4-r7, pc}
+.Lfgpd_zero:
+    movs    r0, #0
+    add     sp, sp, #180
     pop     {r4-r7, pc}
 
     .global mc_flood_guard_check

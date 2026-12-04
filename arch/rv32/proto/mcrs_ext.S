@@ -74,6 +74,13 @@
 /* Duty cycle window: 3,600,000 ms (1 hour) */
 .equ DUTY_WINDOW_MS,            3600000
 
+.weak g_comp_contacts
+.weak g_comp_contact_cnt
+.weak g_comp_tx_pkt
+.weak mc_companion_apply_flood_scope
+.weak mc_packet_hash
+.weak mc_seen_check_add
+
 .section .rodata.mcrs_ext, "a", @progbits
 .Lmcrs_ver_str:     .ascii "v1.18.0-asm"
 .Lmcrs_ver_end:
@@ -83,6 +90,8 @@
 .Lpeer_q_head:      .space 4
 .Lpeer_q_count:     .space 4
 .Lpeer_q_buf:       .space (PEER_Q_SLOTS * PEER_Q_STRIDE)
+    .globl g_rv32_default_ack_table
+g_rv32_default_ack_table: .space ACK_TABLE_SIZE
 
 /* Exported last encrypted peer-data datagram for radio TX / test verification */
 .globl mc_mcrs_last_dgram_len
@@ -111,7 +120,9 @@ mc_mcrs_queue_reset:
 .section .text.mc_mcrs_queue_peer_data, "ax", @progbits
 .balign 4
 .globl mc_mcrs_queue_peer_data
+.globl mc_mcrs_push_peer_data
 .type mc_mcrs_queue_peer_data, @function
+mc_mcrs_push_peer_data:
 mc_mcrs_queue_peer_data:
     beqz    a0, .Lpq_fail
     beqz    a1, .Lpq_fail
@@ -294,6 +305,34 @@ mc_mcrs_handle_cmd:
     li      t0, MCRS_MAX_PEER_DATA_LEN
     bgtu    s5, t0, .Lmhc_err_arg       /* reject > 150B */
 
+    /* 1. Search g_comp_contacts first, then fallback to node->neighbors */
+    li      t0, 0xFF
+    sb      t0, 304(sp)                 /* out_path_len = 0xFF */
+    sw      zero, 308(sp)               /* contact_slot_ptr = NULL */
+
+    la      t0, g_comp_contact_cnt
+    la      t1, g_comp_contacts
+    beqz    t0, .Lsp_try_nbr
+    beqz    t1, .Lsp_try_nbr
+    lw      t0, 0(t0)
+    mv      s6, t1
+    li      t2, 0
+.Lsp_cc_find:
+    bgeu    t2, t0, .Lsp_try_nbr
+    li      t3, 0
+1:  add     t4, s6, t3; lbu t4, 0(t4)
+    addi    t5, s1, 7; add t5, t5, t3; lbu t5, 0(t5)
+    bne     t4, t5, 2f
+    addi    t3, t3, 1; li t4, 6; bltu t3, t4, 1b
+    lbu     t4, 66(s6)
+    sb      t4, 304(sp)
+    sw      s6, 308(sp)
+    j       .Lsp_found
+2:  addi    s6, s6, 152
+    addi    t2, t2, 1
+    j       .Lsp_cc_find
+
+.Lsp_try_nbr:
     /* Lookup 6-byte contact prefix in node->neighbors */
     lw      t0, NODE_OFF_NEIGHBOR_COUNT(s0)
     li      t1, NEIGHBOR_MAX
@@ -384,15 +423,22 @@ mc_mcrs_handle_cmd:
     addi    a1, sp, 268                 /* digest32 (ack = first 4B) */
     call    mc_sha256_final
 
-    /* Save 4-byte ack into out[3..6] right away */
+    /* Save 4-byte ack into out[3..6] and register in AckTable */
     lbu     t0, 268(sp)
     sb      t0, 3(s3)
-    lbu     t0, 269(sp)
-    sb      t0, 4(s3)
-    lbu     t0, 270(sp)
-    sb      t0, 5(s3)
-    lbu     t0, 271(sp)
-    sb      t0, 6(s3)
+    lbu     t1, 269(sp)
+    sb      t1, 4(s3)
+    lbu     t2, 270(sp)
+    sb      t2, 5(s3)
+    lbu     t3, 271(sp)
+    sb      t3, 6(s3)
+    slli    t1, t1, 8; or t0, t0, t1
+    slli    t2, t2, 16; or t0, t0, t2
+    slli    t3, t3, 24; or a1, t0, t3
+    li      a0, 0                       /* default AckTable */
+    lw      a2, NODE_OFF_UPTIME_MS(s0)
+    mv      a3, s6
+    call    mc_ack_table_add
 
     /* Compute ECDH shared secret with peer pub_key at s6[0..31] */
     addi    a0, s0, NODE_OFF_PRV_KEY
@@ -425,12 +471,75 @@ mc_mcrs_handle_cmd:
     la      t0, mc_mcrs_last_dgram_len
     sw      a0, 0(t0)
 
-    /* Finalize 11-byte MCRS response: [0x70, 0x01, 0, ack(4), est_timeout=4000(4 LE)] */
+    /* Also populate g_comp_tx_pkt + NODE_FLAG_TX_PENDING when linked with companion.S */
+    li      s7, 1                       /* sent_flag = 1 (FLOOD) */
+    la      t1, g_comp_tx_pkt
+    beqz    t1, .Lsp_reply
+    sw      zero, 0(t1); sw zero, 4(t1); sw zero, 8(t1)
+    sh      a0, PKT_OFF_PAYLOAD_LEN(t1)
+    la      t2, mc_mcrs_last_dgram
+    addi    t3, t1, PKT_OFF_PAYLOAD
+    mv      t4, a0
+1:  beqz    t4, 2f
+    lbu     t5, 0(t2); sb t5, 0(t3)
+    addi    t2, t2, 1; addi t3, t3, 1; addi t4, t4, -1; j 1b
+2:  lbu     t2, 304(sp)                 /* out_path_len */
+    li      t3, 0xFF
+    beq     t2, t3, .Lsp_pkt_flood
+    srli    t3, t2, 6
+    li      t4, 3
+    beq     t3, t4, .Lsp_pkt_flood
+    addi    t3, t3, 1
+    andi    t4, t2, 0x3F
+    mul     t3, t3, t4
+    li      t4, MC_MAX_PATH_SIZE
+    bgtu    t3, t4, .Lsp_pkt_flood
+    li      t0, ((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT)
+    sb      t0, PKT_OFF_HEADER(t1)
+    sb      t2, PKT_OFF_PATH_LEN(t1)
+    lw      t4, 308(sp)
+    addi    t4, t4, 68
+    addi    t5, t1, PKT_OFF_PATH
+3:  beqz    t3, 4f
+    lbu     t0, 0(t4); sb t0, 0(t5)
+    addi    t4, t4, 1; addi t5, t5, 1; addi t3, t3, -1; j 3b
+4:  li      s7, 0                       /* sent_flag = 0 (DIRECT) */
+    j       .Lsp_pkt_mark
+
+.Lsp_pkt_flood:
+    li      t0, ((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD)
+    sb      t0, PKT_OFF_HEADER(t1)
+    sb      zero, PKT_OFF_PATH_LEN(t1)
+    la      t0, mc_companion_apply_flood_scope
+    beqz    t0, .Lsp_pkt_mark
+    mv      a0, t1
+    jalr    ra, t0, 0
+    la      t1, g_comp_tx_pkt
+
+.Lsp_pkt_mark:
+    la      t0, mc_packet_hash
+    beqz    t0, 5f
+    la      t2, mc_seen_check_add
+    beqz    t2, 5f
+    mv      a0, t1
+    addi    a1, sp, 312
+    jalr    ra, t0, 0
+    addi    a0, s0, NODE_OFF_SEEN
+    addi    a1, sp, 312
+    la      t2, mc_seen_check_add
+    jalr    ra, t2, 0
+5:  lhu     t0, NODE_OFF_FLAGS(s0)
+    li      t2, NODE_FLAG_TX_PENDING
+    or      t0, t0, t2
+    sh      t0, NODE_OFF_FLAGS(s0)
+
+.Lsp_reply:
+    /* Finalize 11-byte MCRS response: [0x70, 0x01, sent_flag, ack(4), est_timeout=4000(4 LE)] */
     li      t0, MCRS_OPCODE
     sb      t0, 0(s3)
     li      t0, MCRS_SUB_SEND_PEER_DATA
     sb      t0, 1(s3)
-    sb      zero, 2(s3)                 /* sent_flag = 0 (flood) */
+    sb      s7, 2(s3)
     li      t0, 4000                    /* default est_timeout ms */
     sb      t0, 7(s3)
     srli    t1, t0, 8
@@ -594,8 +703,9 @@ mc_mcrs_handle_cmd:
 .globl mc_ack_table_init
 .type mc_ack_table_init, @function
 mc_ack_table_init:
-    beqz    a0, .Lati_ret
-    li      t0, ACK_TABLE_SIZE
+    bnez    a0, 1f
+    la      a0, g_rv32_default_ack_table
+1:  li      t0, ACK_TABLE_SIZE
 .Lati_loop:
     sw      zero, 0(a0)
     addi    a0, a0, 4
@@ -611,8 +721,9 @@ mc_ack_table_init:
 .globl mc_ack_table_add
 .type mc_ack_table_add, @function
 mc_ack_table_add:
-    beqz    a0, .Lata_ret
-    lw      t0, 0(a0)                   /* primary_next (0..7) */
+    bnez    a0, 1f
+    la      a0, g_rv32_default_ack_table
+1:  lw      t0, 0(a0)                   /* primary_next (0..7) */
     andi    t0, t0, (ACK_PRIMARY_SLOTS - 1)
     li      t1, ACK_ENTRY_SIZE
     mul     t2, t0, t1
@@ -689,8 +800,9 @@ mc_ack_table_add:
 .globl mc_ack_table_match
 .type mc_ack_table_match, @function
 mc_ack_table_match:
-    beqz    a0, .Latm_miss
-    addi    t0, a0, 8                   /* entry ptr */
+    bnez    a0, 1f
+    la      a0, g_rv32_default_ack_table
+1:  addi    t0, a0, 8                   /* entry ptr */
     li      t1, COMP_ACK_SLOTS          /* 32 entries total (8 pri + 24 ovf) */
 .Latm_loop:
     lbu     t2, 8(t0)                   /* valid */

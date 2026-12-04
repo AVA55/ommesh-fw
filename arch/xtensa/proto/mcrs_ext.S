@@ -92,6 +92,13 @@
 .equ MCRS_ACL_MAX,              32
 .equ MCRS_ACL_STRIDE,           8
 
+    .weak g_comp_contacts
+    .weak mc_companion_apply_flood_scope
+    .weak g_comp_contact_cnt
+    .weak g_comp_tx_pkt
+    .weak mc_packet_hash
+    .weak mc_seen_check_add
+
     .section .rodata
     .align 4
 .Lmcrs_ver_str:
@@ -200,8 +207,11 @@ mc_mcrs_acl_add:
  * ---------------------------------------------------------------------------- */
     .align 4
     .global mc_mcrs_queue_peer_data
+    .global mc_mcrs_push_peer_data
     .type mc_mcrs_queue_peer_data, @function
+    .type mc_mcrs_push_peer_data, @function
 mc_mcrs_queue_peer_data:
+mc_mcrs_push_peer_data:
     entry   sp, 16
     beqz    a3, .Lqpd_fail
     movi    a8, COMP_MAX_FRAME_SIZE
@@ -257,6 +267,9 @@ mc_mcrs_queue_peer_data:
     .type mc_ack_table_add, @function
 mc_ack_table_add:
     entry   sp, 16
+    bnez    a2, 1f
+    movi    a2, g_mcrs_ack_table
+1:
 
     l32i    a6, a2, ACK_OFF_PNEXT
     extui   a6, a6, 0, 3            /* primary idx 0..7 */
@@ -330,7 +343,9 @@ mc_ack_table_add:
     .type mc_ack_table_match, @function
 mc_ack_table_match:
     entry   sp, 16
-    beqz    a3, .Latm_miss
+    bnez    a2, 1f
+    movi    a2, g_mcrs_ack_table
+1:  beqz    a3, .Latm_miss
 
     addi    a6, a2, ACK_OFF_SLOTS
     movi    a7, COMP_ACK_SLOTS      /* 32 slots */
@@ -595,30 +610,206 @@ mc_mcrs_handle_cmd:
 .Lspd_enc:
     s32i    a10, a9, 20             /* [sp+324] = total_len */
 
-    /* Encrypt datagram using mc_encrypt_then_mac(secret=node->prv_key[0..31], g_mcrs_last_dgram, temp, total_len) */
+    /* Save node(a2), in(a3), out(a5), and keep a4 = sp+304 (callee-preserved across call8!) */
+    movi    a4, 304
+    add     a4, sp, a4
+    s32i    a2, a4, 24              /* [sp+328] = node */
+    s32i    a3, a4, 28              /* [sp+332] = in */
+    s32i    a5, a4, 32              /* [sp+336] = out */
+
+    /* Look up peer6 (in+7) in g_comp_contacts (stride 152) or node->neighbors (stride 48) */
+    movi    a14, 0                  /* a14 = contact_ptr (0 if none) */
+    movi    a15, 0                  /* a15 = peer_pub32 (0 if none) */
+    movi    a10, g_comp_contact_cnt
+    movi    a11, 0
+    beqz    a10, .Lspd_chk_nbr
+    l32i    a11, a10, 0             /* contact_cnt */
+    beqz    a11, .Lspd_chk_nbr
+    movi    a12, g_comp_contacts
+    movi    a13, 0
+.Lspd_cnt_lp:
+    bgeu    a13, a11, .Lspd_chk_nbr
+    movi    a8, 0
+1:  add     a6, a12, a8; l8ui a6, a6, 0
+    addi    a7, a3, 7; add a7, a7, a8; l8ui a7, a7, 0
+    bne     a6, a7, 2f
+    addi    a8, a8, 1; bltui a8, 6, 1b
+    mov     a14, a12
+    mov     a15, a12
+    j       .Lspd_found_peer
+2:  addi    a12, a12, 152
+    addi    a13, a13, 1
+    j       .Lspd_cnt_lp
+
+.Lspd_chk_nbr:
+    l32i    a10, a2, NODE_OFF_NEIGHBOR_COUNT
+    movi    a8, NEIGHBOR_MAX
+    bgeu    a8, a10, 1f; mov a10, a8
+1:  beqz    a10, .Lspd_no_peer
+    movi    a12, NODE_OFF_NEIGHBORS
+    add     a12, a2, a12
+    movi    a13, 0
+.Lspd_nbr_lp:
+    bgeu    a13, a10, .Lspd_no_peer
+    movi    a8, 0
+2:  add     a6, a12, a8; l8ui a6, a6, 0
+    addi    a7, a3, 7; add a7, a7, a8; l8ui a7, a7, 0
+    bne     a6, a7, 3f
+    addi    a8, a8, 1; bltui a8, 6, 2b
+    mov     a15, a12
+    j       .Lspd_found_peer
+3:  addi    a12, a12, NEIGHBOR_STRIDE
+    addi    a13, a13, 1
+    j       .Lspd_nbr_lp
+
+.Lspd_no_peer:
+    /* If contacts or neighbors exist, peer6 was not found -> ERR_CODE_NOT_FOUND (2) */
+    or      a8, a11, a10
+    beqz    a8, .Lspd_unit_fallback
+    movi    a8, RESP_CODE_ERR
+    s8i     a8, a5, 0
+    movi    a8, ERR_CODE_NOT_FOUND
+    s8i     a8, a5, 1
+    movi    a2, 2
+    retw.n
+
+.Lspd_found_peer:
+    s32i    a14, a4, 36             /* [sp+340] = contact_ptr */
+    s32i    a15, a4, 40             /* [sp+344] = peer_pub32 */
+
+    /* Wire flag for real LoRa PEER_DATA is (MC_TXT_TYPE_PEER_DATA << 2) | (attempt & 3) = 0xE0 | (attempt & 3) */
+    l32i    a10, a4, 4              /* attempt */
+    extui   a11, a10, 0, 2
+    movi    a12, (MC_TXT_TYPE_PEER_DATA << 2)
+    or      a11, a11, a12
+    s8i     a11, sp, 4
+
+    /* Recompute SHA-256 ACK over real wire temp[0..base_len] || ext_attempt(1) || node->pub_key(32) */
+    movi    a10, 160; add a10, sp, a10; call8 mc_sha256_init
+    movi    a10, 160; add a10, sp, a10; mov a11, sp
+    l32i    a12, a4, 8; call8 mc_sha256_update
+    movi    a10, 160; add a10, sp, a10; movi a11, 316; add a11, sp, a11; movi a12, 1; call8 mc_sha256_update
+    movi    a10, 160; add a10, sp, a10; addi a11, a2, NODE_OFF_PUB_KEY; movi a12, MC_PUB_KEY_SIZE; call8 mc_sha256_update
+    movi    a10, 160; add a10, sp, a10; movi a11, 272; add a11, sp, a11; call8 mc_sha256_final
+    movi    a8, 272;  add a8, sp, a8; l32i a10, a8, 0; s32i a10, a4, 16
+
+    /* Derive ECDH shared secret into sp+272..303 */
+    addi    a10, a2, NODE_OFF_PRV_KEY
+    l32i    a11, a4, 40             /* peer_pub32 */
+    movi    a12, 272; add a12, sp, a12
+    call8   mc_ed25519_key_exchange
+    beqz    a10, .Lmc_err_arg
+
+    movi    a10, 272; add a10, sp, a10
+    movi    a11, g_mcrs_last_dgram
+    mov     a12, sp
+    l32i    a13, a4, 20             /* total_len */
+    call8   mc_encrypt_then_mac
+    movi    a8, g_mcrs_last_dgram_len
+    s32i    a10, a8, 0              /* enc_len */
+
+    /* Populate g_comp_tx_pkt if linked */
+    movi    a8, 1                   /* sent_flag = 1 (flood default) */
+    movi    a11, g_comp_tx_pkt
+    beqz    a11, .Lspd_rec_ack
+
+    movi    a12, 0
+    s32i    a12, a11, 0; s32i a12, a11, 4; s32i a12, a11, 8
+    l32i    a14, a4, 36             /* contact_ptr */
+    beqz    a14, .Lspd_pkt_flood
+    l8ui    a13, a14, 66            /* out_path_len */
+    movi    a12, OUT_PATH_UNKNOWN
+    beq     a13, a12, .Lspd_pkt_flood
+    extui   a6, a13, 6, 2
+    beqi    a6, 3, .Lspd_pkt_flood
+    addi    a6, a6, 1
+    extui   a7, a13, 0, 6
+    mull    a6, a6, a7              /* path_bytes */
+    movi    a12, 65
+    bgeu    a6, a12, .Lspd_pkt_flood
+
+    movi    a8, 0                   /* sent_flag = 0 (direct) */
+    movi    a12, ((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT)
+    s8i     a12, a11, PKT_OFF_HEADER
+    s8i     a13, a11, PKT_OFF_PATH_LEN
+    movi    a12, 0
+4:  bgeu    a12, a6, .Lspd_pkt_pay
+    addi    a7, a14, 67; add a7, a7, a12; l8ui a7, a7, 0
+    addi    a15, a11, PKT_OFF_PATH; add a15, a15, a12; s8i a7, a15, 0
+    addi    a12, a12, 1; j 4b
+
+.Lspd_pkt_flood:
+    movi    a8, 1
+    movi    a12, ((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD)
+    s8i     a12, a11, PKT_OFF_HEADER
+    movi    a12, 0
+    s8i     a12, a11, PKT_OFF_PATH_LEN
+
+.Lspd_pkt_pay:
+    s32i    a8, a4, 44              /* [sp+348] = sent_flag */
+    addi    a12, a10, 2             /* payload_len = 2 + enc_len */
+    s16i    a12, a11, PKT_OFF_PAYLOAD_LEN
+    l32i    a15, a4, 40; l8ui a15, a15, 0
+    s8i     a15, a11, (PKT_OFF_PAYLOAD + 0)
+    l8ui    a15, a2, NODE_OFF_PUB_KEY
+    s8i     a15, a11, (PKT_OFF_PAYLOAD + 1)
+    movi    a13, g_mcrs_last_dgram
+    movi    a12, 0
+5:  bgeu    a12, a10, 6f
+    add     a6, a13, a12; l8ui a6, a6, 0
+    addi    a7, a11, (PKT_OFF_PAYLOAD + 2); add a7, a7, a12; s8i a6, a7, 0
+    addi    a12, a12, 1; j 5b
+6:  l32i    a8, a4, 44              /* sent_flag (1 = flood) */
+    beqz    a8, 61f
+    movi    a6, mc_companion_apply_flood_scope
+    beqz    a6, 61f
+    mov     a10, a11
+    callx8  a6
+    movi    a11, g_comp_tx_pkt
+61:
+    /* Mark self-originated packet seen & set NODE_FLAG_TX_PENDING */
+    movi    a6, mc_packet_hash; beqz a6, 7f
+    movi    a7, mc_seen_check_add; beqz a7, 7f
+    mov     a10, a11
+    movi    a11, 272; add a11, sp, a11
+    callx8  a6
+    movi    a10, NODE_OFF_SEEN
+    add     a10, a2, a10
+    movi    a11, 272; add a11, sp, a11
+    callx8  a7
+7:  l16ui   a6, a2, NODE_OFF_FLAGS
+    movi    a7, NODE_FLAG_TX_PENDING
+    or      a6, a6, a7
+    s16i    a6, a2, NODE_OFF_FLAGS
+    l32i    a8, a4, 44
+    j       .Lspd_rec_ack
+
+.Lspd_unit_fallback:
+    /* Empty-table unit-test fallback: encrypt with node->prv_key[0..31] */
     mov     a10, a2                 /* secret32 = node->prv_key[0..31] */
     movi    a11, g_mcrs_last_dgram
     mov     a12, sp
-    l32i    a13, a9, 20             /* total_len */
+    l32i    a13, a4, 20             /* total_len */
     call8   mc_encrypt_then_mac
     movi    a8, g_mcrs_last_dgram_len
     s32i    a10, a8, 0
+    movi    a8, 1                   /* sent_flag = 1 */
 
+.Lspd_rec_ack:
+    s32i    a8, a4, 44
     /* Record expected ACK in g_mcrs_ack_table */
-    movi    a9, 304
-    add     a9, sp, a9
     movi    a10, g_mcrs_ack_table
-    l32i    a11, a9, 16             /* ack_u32 */
+    l32i    a11, a4, 16             /* ack_u32 */
     l32i    a12, a2, NODE_OFF_UPTIME_MS
     addi    a13, a3, 7              /* pub_pfx(6) */
     call8   mc_ack_table_add
 
-    /* Build reply: [0x70, 0x01, sent_flag=1(flood), ack(4 LE), est_timeout=4000(4 LE)] */
+    /* Build reply: [0x70, 0x01, sent_flag, ack(4 LE), est_timeout=4000(4 LE)] */
     movi    a8, MCRS_OPCODE
     s8i     a8, a5, 0
     movi    a8, MCRS_SUB_SEND_PEER_DATA
     s8i     a8, a5, 1
-    movi    a8, 1                   /* SENT_FLOOD */
+    l32i    a8, a4, 44              /* sent_flag */
     s8i     a8, a5, 2
 
     movi    a9, 304

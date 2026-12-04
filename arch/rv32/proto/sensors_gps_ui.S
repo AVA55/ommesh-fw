@@ -1983,10 +1983,166 @@ mc_gps_parse_nmea:
 .size mc_gps_parse_nmea, .-mc_gps_parse_nmea
 
 /* ============================================================================
- * 5. Role-Split Russian UI: mc_ui_btn_event & mc_ui_render
+ * 5. Role-Split Russian UI + OTA Modals & 5-Surface Engine (Pure RV32IMAC)
+ *    100% pixel-identical to ARMv7E-M across all 5 display geometries (0..4).
+ *    Zero ROM mocks — driven purely by NodeState + weak runtime globals.
  * ============================================================================ */
 
-/* u32 mc_ui_btn_event(UiState *ui, u32 down, u32 now_ms) -> intent (0=None,1=Next,2=Back,3=Act) */
+.ifndef OTA_UI_IDLE
+.equ OTA_UI_IDLE,               0
+.equ OTA_UI_PROMPT,             1
+.equ OTA_UI_RECEIVING,          2
+.equ OTA_UI_VERIFYING,          3
+.equ OTA_UI_READY,              4
+.equ OTA_UI_ERROR,              5
+.endif
+
+.ifndef OTA_DECISION_NONE
+.equ OTA_DECISION_NONE,         0
+.equ OTA_DECISION_ACCEPT,       1
+.equ OTA_DECISION_REJECT,       2
+.endif
+
+.ifndef UI_ACTION_OTA_ACCEPT
+.equ UI_ACTION_OTA_ACCEPT,      0x81
+.equ UI_ACTION_OTA_REJECT,      0x82
+.endif
+
+.ifndef UI_MSG_RING_CAP
+.equ UI_MSG_RING_CAP,           4
+.equ UI_MSG_STRIDE,             104
+.equ UI_MSG_OFF_TS,             0
+.equ UI_MSG_OFF_FROM,           4
+.equ UI_MSG_OFF_TEXT,           36
+.endif
+
+.ifndef COMP_CONT_STRIDE_UI
+.equ COMP_CONT_STRIDE_UI,       152
+.endif
+
+/* Additional RV32 UiState (32B) byte offsets in +28..31 */
+.equ UI_ALERT_CODE,             28
+.equ UI_UNREAD,                 29
+.equ UI_MANUAL_OFF,             30
+
+.equ UI_COMP_PAGES,             6
+.equ UI_RPTR_PAGES,             5
+.equ UI_HOME_AFTER_MS,          60000
+
+.equ UI_PAGE_OTA_STATUS,        6
+.equ UI_PAGE_BLE_PIN,           7
+.equ UI_PAGE_OTA_PROMPT,        8
+
+/* Canvas context offsets (32 bytes on stack) */
+.equ CV_BUF,                    0
+.equ CV_W,                      4
+.equ CV_H,                      6
+.equ CV_BY0,                    8
+.equ CV_BY1,                    10
+.equ CV_MODE,                   12
+.equ CV_SCALE,                  13
+.equ CV_STRIDE,                 14
+.equ CV_FG,                     16
+.equ CV_BG,                     18
+.equ CV_ACC,                    20
+.equ CV_DIM,                    22
+.equ CV_CARDBG,                 24
+.equ CV_CARDBD,                 26
+.equ CV_XMAX,                   28
+.equ CV_PAD,                    30
+
+/* RGB565 Dark-Instrument Theme Palette */
+.equ COL_TFT_BG,                0x0862
+.equ COL_TFT_HDR,               0x10E4
+.equ COL_TFT_CARDBG,            0x10E5
+.equ COL_TFT_CARDBD,            0x29EB
+.equ COL_TFT_FG,                0xF7BE
+.equ COL_TFT_DIM,               0x8D39
+.equ COL_TFT_COMP,              0x073F
+.equ COL_TFT_RPTR,              0x072E
+.equ COL_TFT_AMBER,             0xFD80
+.equ COL_TFT_RED,               0xFA8A
+.equ COL_TFT_BLE,               0x2BDF
+.equ COL_TFT_BAROFF,            0x2189
+.equ COL_TFT_DARKTXT,           0x0841
+
+.weak g_ui_msg_count
+.weak g_ui_msg_ring
+.weak g_last_msg_from
+.weak g_last_msg_text
+.weak g_last_msg_ts
+.weak g_ui_ota_state
+.weak g_ui_ota_decision
+.weak g_ui_ota_done
+.weak g_ui_ota_total
+.weak g_ui_ota_err
+.weak g_ui_ota_ver
+.weak g_ui_ota_src
+.weak g_ui_ble_pin
+.weak g_ui_ble_pin_active
+.weak g_ui_noise_dbm
+.weak g_ui_last_rssi
+.weak g_ui_last_snr_x4
+.weak g_ui_gps_sats
+.weak g_ui_gps_valid
+.weak g_ui_air_tx_permille
+.weak g_ui_air_rx_permille
+.weak g_ui_duty_pct
+.weak g_ui_sleep_pct
+.weak g_ts_ctx
+.weak g_comp_tz_sec
+.weak g_comp_ui_show_clock
+.weak g_comp_contacts
+.weak g_comp_contact_cnt
+.weak g_comp_af
+
+.section .bss.ui_rv32_state, "aw", @nobits
+.balign 4
+g_ui_last_st:       .word 0
+g_ui_last_node:     .word 0
+g_ui_last_ms:       .word 0
+g_rv_last_press_ms: .word 0
+.weak g_ui_msg_seen
+g_ui_msg_seen:      .word 0
+
+/* Weak-pointer table in .rodata so RV32 never emits out-of-range PCREL to 0x0! */
+.section .rodata.ui_weak_ptrs, "a", @progbits
+.balign 4
+.Lw_msg_count:      .word g_ui_msg_count
+.Lw_msg_seen:       .word g_ui_msg_seen
+.Lw_msg_ring:       .word g_ui_msg_ring
+.Lw_last_from:      .word g_last_msg_from
+.Lw_last_text:      .word g_last_msg_text
+.Lw_last_ts:        .word g_last_msg_ts
+.Lw_ota_state:      .word g_ui_ota_state
+.Lw_ota_decision:   .word g_ui_ota_decision
+.Lw_ota_done:       .word g_ui_ota_done
+.Lw_ota_total:      .word g_ui_ota_total
+.Lw_ota_err:        .word g_ui_ota_err
+.Lw_ota_ver:        .word g_ui_ota_ver
+.Lw_ota_src:        .word g_ui_ota_src
+.Lw_ble_pin:        .word g_ui_ble_pin
+.Lw_ble_active:     .word g_ui_ble_pin_active
+.Lw_noise_dbm:      .word g_ui_noise_dbm
+.Lw_last_rssi:      .word g_ui_last_rssi
+.Lw_gps_sats:       .word g_ui_gps_sats
+.Lw_gps_valid:      .word g_ui_gps_valid
+.Lw_air_tx:         .word g_ui_air_tx_permille
+.Lw_air_rx:         .word g_ui_air_rx_permille
+.Lw_duty_pct:       .word g_ui_duty_pct
+.Lw_sleep_pct:      .word g_ui_sleep_pct
+.Lw_ts_ctx:         .word g_ts_ctx
+.Lw_tz_sec:         .word g_comp_tz_sec
+.Lw_show_clk:       .word g_comp_ui_show_clock
+.Lw_contacts:       .word g_comp_contacts
+.Lw_contact_cnt:    .word g_comp_contact_cnt
+
+/* ============================================================================
+ * Button & Intent Handlers:
+ *   mc_ui_btn_event(UiState *ui, u32 down, u32 now_ms) -> intent/action
+ *   mc_ui_on_button(UiState *ui, u32 intent, u32 role, u32 now_ms) -> action
+ *   mc_ui_handle_intent(UiState *ui, u32 intent, u32 role, u32 now_ms) -> action
+ * ============================================================================ */
 .section .text.mc_ui_btn_event, "ax", @progbits
 .balign 4
 .globl mc_ui_btn_event
@@ -2001,7 +2157,12 @@ mc_ui_btn_event:
 .Lube_to_ok:
     lbu     t6, UI_PAGE_CNT(a0)
     bnez    t6, .Lube_pc_ok
-    li      t6, 4
+    lbu     t6, UI_ROLE(a0)
+    li      t4, MC_ADV_TYPE_REPEATER
+    beq     t6, t4, 1f
+    li      t6, UI_COMP_PAGES
+    j       .Lube_pc_ok
+1:  li      t6, UI_RPTR_PAGES
 .Lube_pc_ok:
 
     lbu     t0, UI_IS_DOWN(a0)
@@ -2009,16 +2170,19 @@ mc_ui_btn_event:
 
     /* Button is DOWN */
     bnez    t0, .Lube_held
-    /* Transition UP -> DOWN */
     li      t1, 1
     sb      t1, UI_IS_DOWN(a0)
     sw      a2, UI_DOWN_AT(a0)
-    /* Check if waking a dark auto screen */
-    lbu     t2, UI_SCREEN_MODE(a0)
+    /* Check if OTA modal is active -> already awake! */
+    la      t2, .Lw_ota_state; lw t2, 0(t2)
+    beqz    t2, 2f
+    lbu     t2, 0(t2)
+    bnez    t2, .Lube_wake_upd
+2:  lbu     t2, UI_SCREEN_MODE(a0)
     bnez    t2, .Lube_wake_upd
     lw      t3, UI_LIT_UNTIL(a0)
-    beqz    t3, .Lube_wake_upd          /* initial state lit */
-    bltu    a2, t3, .Lube_wake_upd      /* already lit */
+    beqz    t3, .Lube_wake_upd
+    bltu    a2, t3, .Lube_wake_upd
     sb      t1, UI_WAKING(a0)
 .Lube_wake_upd:
     add     t3, a2, t5
@@ -2043,7 +2207,6 @@ mc_ui_btn_event:
 
 .Lube_up:
     beqz    t0, .Lube_idle
-    /* Transition DOWN -> UP */
     sb      zero, UI_IS_DOWN(a0)
     lbu     t1, UI_LONG_SENT(a0)
     beqz    t1, .Lube_click
@@ -2061,7 +2224,7 @@ mc_ui_btn_event:
     sb      zero, UI_CLICKS(a0)
     add     t3, a2, t5
     sw      t3, UI_LIT_UNTIL(a0)
-    li      t1, 2                       /* BACK (double click) */
+    li      t1, 2                       /* BACK */
     j       .Lube_dispatch
 
 .Lube_idle:
@@ -2075,10 +2238,43 @@ mc_ui_btn_event:
     sb      zero, UI_CLICKS(a0)
     add     t3, a2, t5
     sw      t3, UI_LIT_UNTIL(a0)
-    li      t1, 1                       /* NEXT (single click) */
+    li      t1, 1                       /* NEXT */
 
 .Lube_dispatch:
-    /* If this press woke a dark screen, absorb intent (matches nav.rs!) */
+    la      t3, g_rv_last_press_ms
+    sw      a2, 0(t3)
+
+    /* Check OTA modal intercept */
+    la      t3, .Lw_ota_state; lw t3, 0(t3)
+    beqz    t3, .Lube_no_ota
+    lbu     t4, 0(t3)
+    beqz    t4, .Lube_no_ota
+    sb      zero, UI_WAKING(a0)
+    li      t2, OTA_UI_PROMPT
+    bne     t4, t2, .Lube_ota_other
+    la      t4, .Lw_ota_decision; lw t4, 0(t4)
+    li      t2, 3
+    bne     t1, t2, .Lube_ota_rej
+    beqz    t4, 3f
+    li      t2, OTA_DECISION_ACCEPT
+    sb      t2, 0(t4)
+3:  li      a0, UI_ACTION_OTA_ACCEPT
+    ret
+.Lube_ota_rej:
+    beqz    t4, 4f
+    li      t2, OTA_DECISION_REJECT
+    sb      t2, 0(t4)
+4:  sb      zero, 0(t3)
+    li      a0, UI_ACTION_OTA_REJECT
+    ret
+.Lube_ota_other:
+    li      t2, OTA_UI_ERROR
+    bne     t4, t2, .Lube_none
+    sb      zero, 0(t3)
+    li      a0, 1
+    ret
+
+.Lube_no_ota:
     lbu     t2, UI_WAKING(a0)
     beqz    t2, .Lube_apply
     sb      zero, UI_WAKING(a0)
@@ -2091,7 +2287,6 @@ mc_ui_btn_event:
     beq     t1, t3, .Lube_next
     li      t3, 2
     beq     t1, t3, .Lube_back
-    /* ACT (3): return 3 */
     mv      a0, t1
     ret
 .Lube_next:
@@ -2113,44 +2308,217 @@ mc_ui_btn_event:
     ret
 .size mc_ui_btn_event, .-mc_ui_btn_event
 
+/* u32 mc_ui_on_button(UiState *ui=a0, u32 intent=a1, u32 role=a2, u32 now_ms=a3) -> action */
+.section .text.mc_ui_on_button, "ax", @progbits
+.balign 4
+.globl mc_ui_on_button
+.type mc_ui_on_button, @function
+.globl mc_ui_handle_intent
+.type mc_ui_handle_intent, @function
+mc_ui_on_button:
+mc_ui_handle_intent:
+    beqz    a0, .Luob_zero
+    beqz    a1, .Luob_zero
+    sw      a3, UI_LAST_NOW(a0)
+
+    /* Active OTA modal intercept */
+    la      t0, .Lw_ota_state; lw t0, 0(t0)
+    beqz    t0, .Luob_no_ota
+    lbu     t1, 0(t0)
+    beqz    t1, .Luob_no_ota
+
+    la      t2, g_rv_last_press_ms; sw a3, 0(t2)
+    lw      t2, UI_TIMEOUT(a0)
+    bnez    t2, 1f; li t2, UI_DEF_TIMEOUT_MS
+1:  add     t2, a3, t2; sw t2, UI_LIT_UNTIL(a0)
+    sb      zero, UI_WAKING(a0)
+
+    li      t2, OTA_UI_PROMPT
+    bne     t1, t2, .Luob_ota_np
+    la      t2, .Lw_ota_decision; lw t2, 0(t2)
+    li      t3, 3
+    bne     a1, t3, .Luob_ota_rej
+    beqz    t2, 2f
+    li      t3, OTA_DECISION_ACCEPT; sb t3, 0(t2)
+2:  li      a0, UI_ACTION_OTA_ACCEPT
+    ret
+.Luob_ota_rej:
+    beqz    t2, 3f
+    li      t3, OTA_DECISION_REJECT; sb t3, 0(t2)
+3:  sb      zero, 0(t0)
+    li      a0, UI_ACTION_OTA_REJECT
+    ret
+.Luob_ota_np:
+    li      t2, OTA_UI_ERROR
+    bne     t1, t2, .Luob_zero
+    sb      zero, 0(t0)
+    j       .Luob_zero
+
+.Luob_no_ota:
+    li      t4, UI_RPTR_PAGES
+    li      t5, MC_ADV_TYPE_CHAT
+    bne     a2, t5, 4f
+    li      t4, UI_COMP_PAGES
+4:  lbu     t0, UI_SCREEN_MODE(a0)
+    li      t1, 2
+    beq     t0, t1, .Luob_zero
+    la      t2, g_rv_last_press_ms; sw a3, 0(t2)
+    bnez    t0, .Luob_step              /* manual mode */
+    lw      t2, UI_TIMEOUT(a0)
+    bnez    t2, 5f; li t2, UI_DEF_TIMEOUT_MS
+5:  lw      t3, UI_LIT_UNTIL(a0)
+    add     t2, a3, t2
+    sw      t2, UI_LIT_UNTIL(a0)
+    bgeu    a3, t3, .Luob_zero          /* dark screen -> wake only */
+
+.Luob_step:
+    lbu     t0, UI_PAGE_IDX(a0)
+    li      t1, 1
+    bne     a1, t1, 6f
+    addi    t0, t0, 1
+    bltu    t0, t4, 8f
+    li      t0, 0
+8:  sb      t0, UI_PAGE_IDX(a0)
+    j       .Luob_zero
+6:  li      t1, 2
+    bne     a1, t1, 7f
+    bnez    t0, 9f
+    addi    t0, t4, -1
+    j       10f
+9:  addi    t0, t0, -1
+10: sb      t0, UI_PAGE_IDX(a0)
+    j       .Luob_zero
+7:  li      t1, 3
+    bne     a1, t1, .Luob_zero
+    addi    a0, t0, 1
+    ret
+.Luob_zero:
+    li      a0, 0
+    ret
+.size mc_ui_on_button, .-mc_ui_on_button
+
+
 /* ============================================================================
- * 6. meshcore-rs Grade 128x64 OLED Renderer (Pure RV32IMAC)
- *    Role badge ([КОМП]/[РЕП]), stepped signal bars, BLE rune, graphical
- *    battery + voltage, mixed-case Cyrillic+ASCII 5x7 font (1x/2x), icons,
- *    hold pills, OTA progress bar, and pagination dots.
+ * 6. Multi-Surface Canvas Rasterizer, Typography & Formatters (Pure RV32IMAC)
  * ============================================================================ */
 .section .text.mc_ui_render, "ax", @progbits
 .balign 4
 
-/* Set/clear single pixel in 128x64 SSD1306 FB:
- *   a0=fb, a1=x, a2=y, a3=col (1=lit, 0=clear) */
-.Lpx:
-    bltz    a1, .Lpx_out
-    li      t0, 128
-    bge     a1, t0, .Lpx_out
-    bltz    a2, .Lpx_out
-    li      t0, 64
-    bge     a2, t0, .Lpx_out
-    srli    t0, a2, 3
-    slli    t0, t0, 7
-    add     t0, t0, a1
-    add     t0, a0, t0
-    andi    t1, a2, 7
-    li      t2, 1
-    sll     t2, t2, t1
-    lbu     t3, 0(t0)
-    beqz    a3, 1f
-    or      t3, t3, t2
-    sb      t3, 0(t0)
+/* u32 _rv_u64_div32(u32 lo=a0, u32 hi=a1, u32 den=a2) -> quot_lo=a0 */
+_rv_u64_div32:
+    beqz    a2, .Lr64_z
+    li      t0, 0                       /* rem */
+    li      t1, 0                       /* quot */
+    li      t2, 64
+1:  srli    t3, a1, 31
+    slli    t0, t0, 1
+    or      t0, t0, t3
+    srli    t3, a0, 31
+    slli    a1, a1, 1
+    or      a1, a1, t3
+    slli    a0, a0, 1
+    slli    t1, t1, 1
+    bltu    t0, a2, 2f
+    sub     t0, t0, a2
+    ori     t1, t1, 1
+2:  addi    t2, t2, -1
+    bnez    t2, 1b
+    mv      a0, t1
     ret
-1:  not     t2, t2
-    and     t3, t3, t2
-    sb      t3, 0(t0)
-.Lpx_out:
+.Lr64_z:
+    li      a0, 0
     ret
 
-/* Fill rect: a0=fb, a1=x, a2=y, a3=w, a4=h, a5=col */
-.Lfill_rect:
+/* void _cv_hline(CvCtx *ctx=a0, i32 x0=a1, i32 x1_excl=a2, i32 y=a3, u32 col=a4) */
+_cv_hline:
+    bltz    a3, .Lhl_out
+    lhu     t0, CV_BY0(a0)
+    blt     a3, t0, .Lhl_out
+    lhu     t1, CV_BY1(a0)
+    bge     a3, t1, .Lhl_out
+
+    bgez    a1, 1f; li a1, 0
+1:  lhu     t1, CV_W(a0)
+    ble     a2, t1, 2f; mv a2, t1
+2:  bge     a1, a2, .Lhl_out
+
+    lbu     t1, CV_MODE(a0)
+    lw      t2, CV_BUF(a0)
+    beqz    t1, .Lhl_oled
+    li      t3, 3
+    bgeu    t1, t3, .Lhl_epd
+
+    /* Mode 1 & 2: RGB565 Big-Endian (2 bytes/px) */
+    sub     t3, a3, t0
+    lhu     t0, CV_STRIDE(a0)
+    mul     t3, t3, t0
+    add     t2, t2, t3
+    slli    t3, a1, 1
+    add     t2, t2, t3
+    sub     t4, a2, a1
+    srli    t5, a4, 8
+3:  sb      t5, 0(t2)
+    sb      a4, 1(t2)
+    addi    t2, t2, 2
+    addi    t4, t4, -1
+    bnez    t4, 3b
+    ret
+
+.Lhl_oled:
+    srli    t0, a3, 3
+    slli    t0, t0, 7
+    add     t2, t2, t0
+    andi    t0, a3, 7
+    li      t1, 1
+    sll     t1, t1, t0
+    beqz    a4, 5f
+4:  add     t3, t2, a1
+    lbu     t4, 0(t3)
+    or      t4, t4, t1
+    sb      t4, 0(t3)
+    addi    a1, a1, 1
+    bltu    a1, a2, 4b
+    ret
+5:  not     t1, t1
+6:  add     t3, t2, a1
+    lbu     t4, 0(t3)
+    and     t4, t4, t1
+    sb      t4, 0(t3)
+    addi    a1, a1, 1
+    bltu    a1, a2, 6b
+    ret
+
+.Lhl_epd:
+    sub     t3, a3, t0
+    lhu     t0, CV_STRIDE(a0)
+    mul     t3, t3, t0
+    add     t2, t2, t3
+7:  srli    t0, a1, 3
+    andi    t1, a1, 7
+    li      t3, 0x80
+    srl     t3, t3, t1
+    add     t0, t2, t0
+    lbu     t4, 0(t0)
+    beqz    a4, 8f
+    not     t5, t3
+    and     t4, t4, t5
+    j       9f
+8:  or      t4, t4, t3
+9:  sb      t4, 0(t0)
+    addi    a1, a1, 1
+    bltu    a1, a2, 7b
+.Lhl_out:
+    ret
+
+/* void _cv_pset(CvCtx *ctx=a0, i32 x=a1, i32 y=a2, u32 col=a3) */
+_cv_pset:
+    mv      a4, a3
+    mv      a3, a2
+    addi    a2, a1, 1
+    j       _cv_hline
+
+/* void _cv_fill_rect(CvCtx *ctx=a0, i32 x=a1, i32 y=a2, i32 w=a3, i32 h=a4, u32 col=a5) */
+_cv_fill_rect:
     blez    a3, .Lfr_ret
     blez    a4, .Lfr_ret
     addi    sp, sp, -32
@@ -2163,934 +2531,2323 @@ mc_ui_btn_event:
     sw      s5, 4(sp)
     mv      s0, a0
     mv      s1, a1
-    mv      s2, a2
-    add     s3, a1, a3          /* x1 */
-    add     s4, a2, a4          /* y1 */
+    add     s2, a1, a3                  /* x1 */
+    mv      s3, a2                      /* cur_y */
+    add     s4, a2, a4                  /* y1 */
     mv      s5, a5
-1:  bge     s2, s4, 3f
-    mv      t6, s1
-2:  bge     t6, s3, 4f
-    mv      a0, s0
-    mv      a1, t6
-    mv      a2, s2
-    mv      a3, s5
-    addi    t6, t6, 1
-    /* save t6 in 0(sp) */
-    sw      t6, 0(sp)
-    call    .Lpx
-    lw      t6, 0(sp)
+    lhu     t0, CV_BY0(s0)
+    bge     s3, t0, 1f; mv s3, t0
+1:  lhu     t0, CV_BY1(s0)
+    ble     s4, t0, 2f; mv s4, t0
+2:  bge     s3, s4, 3f
+    mv      a0, s0; mv a1, s1; mv a2, s2; mv a3, s3; mv a4, s5
+    call    _cv_hline
+    addi    s3, s3, 1
     j       2b
-4:  addi    s2, s2, 1
-    j       1b
 3:  lw      ra, 28(sp)
-    lw      s0, 24(sp)
-    lw      s1, 20(sp)
-    lw      s2, 16(sp)
-    lw      s3, 12(sp)
-    lw      s4, 8(sp)
-    lw      s5, 4(sp)
+    lw      s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp); lw s5, 4(sp)
     addi    sp, sp, 32
 .Lfr_ret:
     ret
 
-/* Rounded filled pill (1px cut corners): a0=fb, a1=x, a2=y, a3=w, a4=h, a5=col */
-.Lround_fill:
+/* void _cv_round_fill(CvCtx *ctx=a0, i32 x=a1, i32 y=a2, i32 w=a3, i32 h=a4, u32 col=a5) */
+_cv_round_fill:
+    li      t0, 4
+    blt     a3, t0, _cv_fill_rect
+    blt     a4, t0, _cv_fill_rect
     addi    sp, sp, -32
     sw      ra, 28(sp)
-    sw      s0, 24(sp)
-    sw      s1, 20(sp)
-    sw      s2, 16(sp)
-    sw      s3, 12(sp)
-    sw      s4, 8(sp)
-    sw      s5, 4(sp)
+    sw      s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp); sw s5, 4(sp); sw s6, 0(sp)
     mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4; mv s5, a5
-    addi    a1, s1, 1; addi a3, s3, -2; li a4, 1
-    call    .Lfill_rect
-    mv      a0, s0; mv a1, s1; addi a2, s2, 1; mv a3, s3; addi a4, s4, -2; mv a5, s5
-    call    .Lfill_rect
-    mv      a0, s0; addi a1, s1, 1; add a2, s2, s4; addi a2, a2, -1; addi a3, s3, -2; li a4, 1; mv a5, s5
-    call    .Lfill_rect
-    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp)
-    lw      s3, 12(sp); lw s4, 8(sp); lw s5, 4(sp); addi sp, sp, 32
+    li      s6, 0
+.Lrf_lp:
+    bge     s6, s4, .Lrf_done
+    li      t1, 0                       /* inset */
+    beqz    s6, .Lrf_in1
+    addi    t2, s4, -1
+    beq     s6, t2, .Lrf_in1
+    li      t3, 16
+    blt     s4, t3, .Lrf_draw
+    li      t2, 1
+    beq     s6, t2, .Lrf_in2
+    addi    t2, s4, -2
+    bne     s6, t2, .Lrf_draw
+.Lrf_in2:
+    li      t1, 1
+    j       .Lrf_draw
+.Lrf_in1:
+    li      t1, 1
+    li      t3, 16
+    blt     s4, t3, .Lrf_draw
+    li      t1, 2
+.Lrf_draw:
+    mv      a0, s0
+    add     a1, s1, t1
+    add     a2, s1, s3
+    sub     a2, a2, t1
+    add     a3, s2, s6
+    mv      a4, s5
+    call    _cv_hline
+    addi    s6, s6, 1
+    j       .Lrf_lp
+.Lrf_done:
+    lw      ra, 28(sp)
+    lw      s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp); lw s5, 4(sp); lw s6, 0(sp)
+    addi    sp, sp, 32
     ret
 
-/* Stroke 1px rounded box: a0=fb, a1=x, a2=y, a3=w, a4=h, a5=col */
-.Lstroke_round:
+/* void _cv_stroke_round(CvCtx *ctx=a0, i32 x=a1, i32 y=a2, i32 w=a3, i32 h=a4, u32 col=a5) */
+_cv_stroke_round:
+    li      t0, 3
+    blt     a3, t0, .Lsr_ret
+    blt     a4, t0, .Lsr_ret
     addi    sp, sp, -32
-    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp)
-    sw      s3, 12(sp); sw s4, 8(sp); sw s5, 4(sp)
+    sw      ra, 28(sp)
+    sw      s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp); sw s5, 4(sp)
     mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4; mv s5, a5
-    addi    a1, s1, 1; addi a3, s3, -2; li a4, 1
-    call    .Lfill_rect
-    mv      a0, s0; addi a1, s1, 1; add a2, s2, s4; addi a2, a2, -1; addi a3, s3, -2; li a4, 1; mv a5, s5
-    call    .Lfill_rect
+
+    mv      a0, s0; addi a1, s1, 1; add a2, s1, s3; addi a2, a2, -1; mv a3, s2; mv a4, s5
+    call    _cv_hline
+    mv      a0, s0; addi a1, s1, 1; add a2, s1, s3; addi a2, a2, -1; add a3, s2, s4; addi a3, a3, -1; mv a4, s5
+    call    _cv_hline
     mv      a0, s0; mv a1, s1; addi a2, s2, 1; li a3, 1; addi a4, s4, -2; mv a5, s5
-    call    .Lfill_rect
+    call    _cv_fill_rect
     mv      a0, s0; add a1, s1, s3; addi a1, a1, -1; addi a2, s2, 1; li a3, 1; addi a4, s4, -2; mv a5, s5
-    call    .Lfill_rect
-    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp)
-    lw      s3, 12(sp); lw s4, 8(sp); lw s5, 4(sp); addi sp, sp, 32
+    call    _cv_fill_rect
+
+    lw      ra, 28(sp)
+    lw      s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp); lw s5, 4(sp)
+    addi    sp, sp, 32
+.Lsr_ret:
     ret
 
-/* Decode 1 UTF-8 codepoint from a0=cstr -> a0=next_ptr, a1=glyph5_ptr, a2=adv_cols (0 if NUL) */
-.Lutf8_glyph:
+/* void _cv_card(CvCtx *ctx=a0, i32 x=a1, i32 y=a2, i32 w=a3, i32 h=a4) */
+_cv_card:
+    lbu     t0, CV_MODE(a0)
+    beqz    t0, .Lcd_ret
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4
+    li      t1, 3
+    bgeu    t0, t1, .Lcd_bd
+    lhu     a5, CV_CARDBG(s0)
+    call    _cv_round_fill
+.Lcd_bd:
+    mv      a0, s0; mv a1, s1; mv a2, s2; mv a3, s3; mv a4, s4; lhu a5, CV_CARDBD(s0)
+    call    _cv_stroke_round
+    lw      ra, 28(sp)
+    lw      s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp)
+    addi    sp, sp, 32
+.Lcd_ret:
+    ret
+
+/* Decode one UTF-8 codepoint from *str_ptr (a0) -> a0=next_ptr, a1=glyph5_ptr, a2=adv_1x */
+_cv_next_glyph:
     lbu     t0, 0(a0)
     bnez    t0, 1f
     li      a1, 0; li a2, 0; ret
-1:  li      t1, 0xD0
-    beq     t0, t1, .Lug_d0
-    li      t1, 0xD1
-    beq     t0, t1, .Lug_d1
-    li      t1, 0xC2
-    beq     t0, t1, .Lug_c2
-
+1:  addi    a0, a0, 1
+    li      t1, 0xD0; beq t0, t1, .Lng_d0
+    li      t1, 0xD1; beq t0, t1, .Lng_d1
+    li      t1, 0xC2; beq t0, t1, .Lng_c2
+    li      t1, 0xE2; beq t0, t1, .Lng_e2
+    li      t1, 0xF0; bltu t0, t1, .Lng_chk_e0
+    li      t1, 0xF7; bgtu t0, t1, .Lng_unk
+    li      t2, 3
+2:  lbu     t3, 0(a0)
+    andi    t3, t3, 0xC0
+    li      t1, 0x80; bne t3, t1, 3f
     addi    a0, a0, 1
-    li      a2, 5
-    li      t1, ' '; bne t0, t1, 2f; li a2, 3; j 4f
-2:  li      t1, '.'; bne t0, t1, 3f; la a1, .Lg_dot_n; li a2, 2; ret
-3:  li      t1, ':'; bne t0, t1, 4f; la a1, .Lg_col_n; li a2, 2; ret
-4:  li      t1, 0x20; bltu t0, t1, 5f
-    li      t1, 0x7E; bgtu t0, t1, 5f
-    addi    t0, t0, -0x20
-    li      t1, 5; mul t0, t0, t1
-    la      a1, .Lfont_ascii_5x7
-    add     a1, a1, t0
+    addi    t2, t2, -1; bnez t2, 2b
+3:  la      a1, .Lglyph_flame_5x7; li a2, 6; ret
+
+.Lng_c2:
+    lbu     t2, 0(a0)
+    beqz    t2, .Lng_unk
+    addi    a0, a0, 1
+    li      t1, 0xB7; bne t2, t1, .Lng_unk
+    la      a1, .Lglyph_middot_5x7; li a2, 4; ret
+
+.Lng_e2:
+    li      t2, 2
+4:  lbu     t3, 0(a0)
+    andi    t3, t3, 0xC0
+    li      t1, 0x80; bne t3, t1, 5f
+    addi    a0, a0, 1
+    addi    t2, t2, -1; bnez t2, 4b
+5:  la      a1, .Lglyph_middot_5x7; li a2, 4; ret
+
+.Lng_chk_e0:
+    li      t1, 0xE0; bltu t0, t1, .Lng_ascii
+    li      t1, 0xEF; bgtu t0, t1, .Lng_unk
+    li      t2, 2
+6:  lbu     t3, 0(a0)
+    andi    t3, t3, 0xC0
+    li      t1, 0x80; bne t3, t1, .Lng_unk
+    addi    a0, a0, 1
+    addi    t2, t2, -1; bnez t2, 6b
+    j       .Lng_unk
+
+.Lng_ascii:
+    li      t1, 0x20; bltu t0, t1, .Lng_unk
+    li      t1, 0x7E; bgtu t0, t1, .Lng_unk
+    li      a2, 6
+    li      t1, ' '; bne t0, t1, 10f; li a2, 4
+10: li      t1, '.'; bne t0, t1, 11f; li a2, 4
+11: li      t1, ':'; bne t0, t1, 12f; li a2, 4
+12: li      t1, '!'; bne t0, t1, 13f; li a2, 4
+13: li      t1, ','; bne t0, t1, 14f; li a2, 4
+14: addi    t0, t0, -0x20
+    la      t2, .Lfont_ascii_5x7
+    slli    t3, t0, 2
+    add     t3, t3, t0
+    add     a1, t2, t3
     ret
-5:  la      a1, .Lfont_ascii_5x7
-    ret
 
-.Lug_c2:
-    lbu     t2, 1(a0); beqz t2, 5b
-    addi    a0, a0, 2
-    li      t1, 0xB7
-    bne     t2, t1, 5b
-    la      a1, .Lg_mid_n
-    li      a2, 3
-    ret
+.Lng_d0:
+    lbu     t2, 0(a0)
+    beqz    t2, .Lng_unk
+    addi    a0, a0, 1
+    li      t1, 0x81; bne t2, t1, 7f
+    li      t2, 32; j .Lng_cyr_up
+7:  li      t1, 0x90; bltu t2, t1, .Lng_unk
+    li      t1, 0xAF; bgtu t2, t1, 8f
+    addi    t2, t2, -0x90; j .Lng_cyr_up
+8:  li      t1, 0xB0; bltu t2, t1, .Lng_unk
+    li      t1, 0xBF; bgtu t2, t1, .Lng_unk
+    addi    t2, t2, -0xB0; j .Lng_cyr_lo
 
-.Lug_d0:
-    lbu     t2, 1(a0); beqz t2, 5b
-    addi    a0, a0, 2
-    li      a2, 5
-    li      t1, 0x81; bne t2, t1, 1f
-    la      a1, .Lfont_cyr_5x7 + 160; ret
-1:  li      t1, 0x90; bltu t2, t1, 5b
-    li      t1, 0xAF; bgtu t2, t1, 2f
-    addi    t2, t2, -0x90
-    li      t1, 5; mul t2, t2, t1
-    la      a1, .Lfont_cyr_5x7; add a1, a1, t2; ret
-2:  li      t1, 0xBF; bgtu t2, t1, 5b
-    addi    t2, t2, -0xB0
-    li      t1, 5; mul t2, t2, t1
-    la      a1, .Lfont_cyr_lo_5x7; add a1, a1, t2; ret
+.Lng_d1:
+    lbu     t2, 0(a0)
+    beqz    t2, .Lng_unk
+    addi    a0, a0, 1
+    li      t1, 0x91; bne t2, t1, 9f
+    li      t2, 32; j .Lng_cyr_lo
+9:  li      t1, 0x80; bltu t2, t1, .Lng_unk
+    li      t1, 0x8F; bgtu t2, t1, .Lng_unk
+    addi    t2, t2, (-0x80 + 16); j .Lng_cyr_lo
 
-.Lug_d1:
-    lbu     t2, 1(a0); beqz t2, 5b
-    addi    a0, a0, 2
-    li      a2, 5
-    li      t1, 0x91; bne t2, t1, 1f
-    la      a1, .Lfont_cyr_lo_5x7 + 160; ret
-1:  li      t1, 0x80; bltu t2, t1, 5b
-    li      t1, 0x8F; bgtu t2, t1, 5b
-    addi    t2, t2, -(0x80 - 16)
-    li      t1, 5; mul t2, t2, t1
-    la      a1, .Lfont_cyr_lo_5x7; add a1, a1, t2; ret
+.Lng_cyr_up:
+    la      t3, .Lfont_cyr_5x7
+    slli    t4, t2, 2; add t4, t4, t2; add a1, t3, t4; li a2, 6; ret
+.Lng_cyr_lo:
+    la      t3, .Lfont_cyr_lo_5x7
+    slli    t4, t2, 2; add t4, t4, t2; add a1, t3, t4; li a2, 6; ret
+.Lng_unk:
+    la      a1, (.Lfont_ascii_5x7 + 31 * 5); li a2, 6; ret
 
-/* Measure UTF-8 pixel width: a0=cstr, a1=scale -> a0=width */
-.Lutf8_width:
+/* u32 _cv_utf8_width(const char *s=a0, u32 scale=a1) -> a0 */
+_cv_utf8_width:
     addi    sp, sp, -16
-    sw      ra, 12(sp); sw s0, 8(sp); sw s1, 4(sp)
-    mv      s0, a1              /* scale */
-    li      s1, 0               /* total */
-1:  call    .Lutf8_glyph
-    beqz    a2, 2f
-    addi    t0, a2, 1
-    mul     t0, t0, s0
-    add     s1, s1, t0
+    sw      ra, 12(sp); sw s0, 8(sp); sw s1, 4(sp); sw s2, 0(sp)
+    mv      s0, a1; li s1, 0; li s2, 0
+    beqz    a0, 2f
+1:  call    _cv_next_glyph
+    beqz    a1, 2f
+    add     s1, s1, a2
+    addi    s2, s2, 1
     j       1b
-2:  beqz    s1, 3f
-    sub     s1, s1, s0
-3:  mv      a0, s1
-    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); addi sp, sp, 16
+2:  beqz    s2, 3f
+    addi    s1, s1, -1
+3:  mul     a0, s1, s0
+    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); lw s2, 0(sp)
+    addi    sp, sp, 16
     ret
 
-/* Draw UTF-8 string: a0=fb, a1=x, a2=y, a3=cstr, a4=col, a5=scale, a6=xmax -> a0=end_x */
-.Ldraw_str_ex:
-    addi    sp, sp, -64
-    sw      ra, 60(sp); sw s0, 56(sp); sw s1, 52(sp); sw s2, 48(sp)
-    sw      s3, 44(sp); sw s4, 40(sp); sw s5, 36(sp); sw s6, 32(sp)
-    sw      s7, 28(sp); sw s8, 24(sp); sw s9, 20(sp); sw s10, 16(sp)
-    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
-    mv      s4, a4; mv s5, a5; mv s6, a6
-.Ldse_lp:
-    mv      a0, s3
-    call    .Lutf8_glyph
-    beqz    a2, .Ldse_done
-    mv      s3, a0              /* next cstr */
-    mv      s7, a1              /* glyph ptr */
-    mv      s8, a2              /* adv cols */
-    mul     t0, s8, s5
-    add     t0, s1, t0
-    bgt     t0, s6, .Ldse_done
+/* _gl_bit(glyph5=a0, col=a1, row=a2) -> a0 (0/1) */
+_gl_bit:
+    bltz    a1, 1f; li t0, 5; bge a1, t0, 1f
+    bltz    a2, 1f; li t0, 7; bge a2, t0, 1f
+    add     t0, a0, a1
+    lbu     t0, 0(t0)
+    srl     t0, t0, a2
+    andi    a0, t0, 1
+    ret
+1:  li      a0, 0; ret
 
-    li      s9, 0               /* col 0..s8-1 */
-.Ldse_col:
-    bge     s9, s8, .Ldse_next_ch
-    add     t0, s7, s9
-    lbu     t5, 0(t0)
-    sw      t5, 0(sp)
-    li      s10, 0              /* row 0..6 */
-.Ldse_row:
-    li      t0, 7
-    bge     s10, t0, .Ldse_ncol
-    lw      t5, 0(sp)
-    srl     t0, t5, s10
-    andi    t0, t0, 1
-    beqz    t0, .Ldse_nrow
-    mv      a0, s0
-    mul     a1, s9, s5; add a1, s1, a1
-    mul     a2, s10, s5; add a2, s2, a2
-    mv      a3, s5
-    mv      a4, s5
-    mv      a5, s4
-    call    .Lfill_rect
-.Ldse_nrow:
-    addi    s10, s10, 1
-    j       .Ldse_row
-.Ldse_ncol:
-    addi    s9, s9, 1
-    j       .Ldse_col
-.Ldse_next_ch:
-    addi    t0, s8, 1
-    mul     t0, t0, s5
-    add     s1, s1, t0
-    j       .Ldse_lp
-.Ldse_done:
+/* void _cv_draw_glyph(CvCtx *ctx=a0, i32 x=a1, i32 y=a2, const u8 *glyph5=a3, u32 col=a4) */
+_cv_draw_glyph:
+    addi    sp, sp, -48
+    sw      ra, 44(sp); sw s0, 40(sp); sw s1, 36(sp); sw s2, 32(sp); sw s3, 28(sp)
+    sw      s4, 24(sp); sw s5, 20(sp); sw s6, 16(sp); sw s7, 12(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4
+    lbu     s5, CV_SCALE(s0)
+    bnez    s5, 1f; li s5, 1
+1:  li      t0, 7; mul t0, t0, s5; add t0, t0, s2
+    lhu     t1, CV_BY0(s0); ble t0, t1, .Ldg_done
+    lhu     t1, CV_BY1(s0); bge s2, t1, .Ldg_done
+
+    li      t0, 1
+    bne     s5, t0, .Ldg_scaled
+
+    li      s6, 0
+2:  add     t0, s3, s6
+    lbu     s7, 0(t0)
+    beqz    s7, 5f
+    li      t2, 0
+3:  srl     t1, s7, t2
+    andi    t1, t1, 1
+    beqz    t1, 4f
+    sw      t2, 0(sp)
+    mv      a0, s0; add a1, s1, s6; add a2, s2, t2; mv a3, s4
+    call    _cv_pset
+    lw      t2, 0(sp)
+4:  addi    t2, t2, 1; li t0, 7; bltu t2, t0, 3b
+5:  addi    s6, s6, 1; li t0, 5; bltu s6, t0, 2b
+    j       .Ldg_done
+
+.Ldg_scaled:
+    li      s6, 0                       /* col 0..4 */
+.Ldg_sc_c:
+    li      s7, 0                       /* row 0..6 */
+.Ldg_sc_r:
+    mv      a0, s3; mv a1, s6; mv a2, s7; call _gl_bit
+    beqz    a0, .Ldg_smooth
+    mul     a1, s6, s5; add a1, a1, s1
+    mul     a2, s7, s5; add a2, a2, s2
+    mv      a0, s0; mv a3, s5; mv a4, s5; mv a5, s4
+    call    _cv_fill_rect
+    j       .Ldg_sc_nxt
+
+.Ldg_smooth:
+    /* TL: L=1 && U=1 && UL=0 */
+    mv      a0, s3; addi a1, s6, -1; mv a2, s7; call _gl_bit; beqz a0, .Ldg_tr
+    mv      a0, s3; mv a1, s6; addi a2, s7, -1; call _gl_bit; beqz a0, .Ldg_tr
+    mv      a0, s3; addi a1, s6, -1; addi a2, s7, -1; call _gl_bit; bnez a0, .Ldg_tr
+    mul     a1, s6, s5; add a1, a1, s1; mul a2, s7, s5; add a2, a2, s2; mv a0, s0; mv a3, s4; call _cv_pset
+.Ldg_tr:
+    /* TR: R=1 && U=1 && UR=0 */
+    mv      a0, s3; addi a1, s6, 1; mv a2, s7; call _gl_bit; beqz a0, .Ldg_bl
+    mv      a0, s3; mv a1, s6; addi a2, s7, -1; call _gl_bit; beqz a0, .Ldg_bl
+    mv      a0, s3; addi a1, s6, 1; addi a2, s7, -1; call _gl_bit; bnez a0, .Ldg_bl
+    mul     a1, s6, s5; add a1, a1, s1; add a1, a1, s5; addi a1, a1, -1
+    mul     a2, s7, s5; add a2, a2, s2; mv a0, s0; mv a3, s4; call _cv_pset
+.Ldg_bl:
+    /* BL: L=1 && D=1 && DL=0 */
+    mv      a0, s3; addi a1, s6, -1; mv a2, s7; call _gl_bit; beqz a0, .Ldg_br
+    mv      a0, s3; mv a1, s6; addi a2, s7, 1; call _gl_bit; beqz a0, .Ldg_br
+    mv      a0, s3; addi a1, s6, -1; addi a2, s7, 1; call _gl_bit; bnez a0, .Ldg_br
+    mul     a1, s6, s5; add a1, a1, s1
+    mul     a2, s7, s5; add a2, a2, s2; add a2, a2, s5; addi a2, a2, -1; mv a0, s0; mv a3, s4; call _cv_pset
+.Ldg_br:
+    /* BR: R=1 && D=1 && DR=0 */
+    mv      a0, s3; addi a1, s6, 1; mv a2, s7; call _gl_bit; beqz a0, .Ldg_sc_nxt
+    mv      a0, s3; mv a1, s6; addi a2, s7, 1; call _gl_bit; beqz a0, .Ldg_sc_nxt
+    mv      a0, s3; addi a1, s6, 1; addi a2, s7, 1; call _gl_bit; bnez a0, .Ldg_sc_nxt
+    mul     a1, s6, s5; add a1, a1, s1; add a1, a1, s5; addi a1, a1, -1
+    mul     a2, s7, s5; add a2, a2, s2; add a2, a2, s5; addi a2, a2, -1; mv a0, s0; mv a3, s4; call _cv_pset
+
+.Ldg_sc_nxt:
+    addi    s7, s7, 1; li t0, 7; bltu s7, t0, .Ldg_sc_r
+    addi    s6, s6, 1; li t0, 5; bltu s6, t0, .Ldg_sc_c
+
+.Ldg_done:
+    lw      ra, 44(sp); lw s0, 40(sp); lw s1, 36(sp); lw s2, 32(sp); lw s3, 28(sp)
+    lw      s4, 24(sp); lw s5, 20(sp); lw s6, 16(sp); lw s7, 12(sp)
+    addi    sp, sp, 48
+    ret
+
+/* i32 _cv_text_col(CvCtx *ctx=a0, i32 x=a1, i32 y=a2, const char *s=a3, u32 col=a4) -> end_x */
+_cv_text_col:
+    addi    sp, sp, -48
+    sw      ra, 44(sp); sw s0, 40(sp); sw s1, 36(sp); sw s2, 32(sp); sw s3, 28(sp)
+    sw      s4, 24(sp); sw s5, 20(sp); sw s6, 16(sp); sw s7, 12(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4
+    beqz    s3, .Ltc_done
+    lbu     s5, CV_SCALE(s0); bnez s5, 1f; li s5, 1
+1:  lhu     s6, CV_XMAX(s0)
+.Ltc_lp:
+    mv      a0, s3; call _cv_next_glyph
+    beqz    a1, .Ltc_done
+    mv      s3, a0
+    addi    t0, a2, -1; mul t0, t0, s5; add t0, t0, s1
+    bgtu    t0, s6, .Ltc_done
+    mul     s7, a2, s5
+    mv      a3, a1; mv a0, s0; mv a1, s1; mv a2, s2; mv a4, s4
+    call    _cv_draw_glyph
+    add     s1, s1, s7
+    j       .Ltc_lp
+.Ltc_done:
     mv      a0, s1
-    lw      ra, 60(sp); lw s0, 56(sp); lw s1, 52(sp); lw s2, 48(sp)
-    lw      s3, 44(sp); lw s4, 40(sp); lw s5, 36(sp); lw s6, 32(sp)
-    lw      s7, 28(sp); lw s8, 24(sp); lw s9, 20(sp); lw s10, 16(sp)
-    addi    sp, sp, 64
+    lw      ra, 44(sp); lw s0, 40(sp); lw s1, 36(sp); lw s2, 32(sp); lw s3, 28(sp)
+    lw      s4, 24(sp); lw s5, 20(sp); lw s6, 16(sp); lw s7, 12(sp)
+    addi    sp, sp, 48
     ret
 
-.Lstr_fg:
-    li      a4, 1; li a5, 1; li a6, 128
-    j       .Ldraw_str_ex
+_cv_text_fg:
+    lhu     a4, CV_FG(a0)
+    j       _cv_text_col
 
-.Lstr_right:
+/* _cv_right_col(ctx=a0, right_x=a1, y=a2, s=a3, col=a4) */
+_cv_right_col:
     addi    sp, sp, -32
-    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp)
-    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
-    mv      a0, a3; li a1, 1
-    call    .Lutf8_width
+    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp); sw s5, 4(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4
+    mv      a0, s3; lbu a1, CV_SCALE(s0); call _cv_utf8_width
     sub     a1, s1, a0
     bgez    a1, 1f; li a1, 0
-1:  mv      a0, s0; mv a2, s2; mv a3, s3; li a4, 1; li a5, 1; li a6, 128
-    call    .Ldraw_str_ex
-    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp)
+1:  lhu     s5, CV_XMAX(s0)
+    sh      s1, CV_XMAX(s0)
+    mv      a0, s0; mv a2, s2; mv a3, s3; mv a4, s4
+    call    _cv_text_col
+    sh      s5, CV_XMAX(s0)
+    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp); lw s5, 4(sp)
     addi    sp, sp, 32
     ret
 
-.Lstr_ctr:
+/* _cv_center_col(ctx=a0, cx=a1, y=a2, s=a3, col=a4) */
+_cv_center_col:
     addi    sp, sp, -32
-    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp)
-    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
-    mv      a0, a3; li a1, 1
-    call    .Lutf8_width
+    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4
+    mv      a0, s3; lbu a1, CV_SCALE(s0); call _cv_utf8_width
     srli    a0, a0, 1
     sub     a1, s1, a0
     bgez    a1, 1f; li a1, 0
-1:  mv      a0, s0; mv a2, s2; mv a3, s3; li a4, 1; li a5, 1; li a6, 128
-    call    .Ldraw_str_ex
-    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp)
+1:  mv      a0, s0; mv a2, s2; mv a3, s3; mv a4, s4
+    call    _cv_text_col
+    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp)
     addi    sp, sp, 32
     ret
 
-.Lkv_row:
+/* _cv_kv_row(ctx=a0, x0=a1, x1=a2, y=a3, lbl=a4, val=a5) */
+_cv_kv_row:
     addi    sp, sp, -32
-    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp)
-    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
-    mv      a0, s3; li a1, 1
-    call    .Lutf8_width
-    li      t0, 124; sub a6, t0, a0
-    mv      a0, s0; li a1, 1; mv a2, s1; mv a3, s2; li a4, 1; li a5, 1
-    call    .Ldraw_str_ex
-    mv      a0, s0; li a1, 127; mv a2, s1; mv a3, s3
-    call    .Lstr_right
-    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp)
+    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp); sw s5, 4(sp); sw s6, 0(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4; mv s5, a5
+
+    mv      a0, s0; mv a1, s2; mv a2, s3; mv a3, s5; lhu a4, CV_FG(s0)
+    call    _cv_right_col
+
+    mv      a0, s5; lbu a1, CV_SCALE(s0); call _cv_utf8_width
+    sub     t0, s2, a0; addi t0, t0, -4
+    bge     t0, s1, 1f; mv t0, s1
+1:  lhu     s6, CV_XMAX(s0)
+    sh      t0, CV_XMAX(s0)
+    mv      a0, s0; mv a1, s1; mv a2, s3; mv a3, s4; lhu a4, CV_DIM(s0)
+    call    _cv_text_col
+    sh      s6, CV_XMAX(s0)
+
+    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp); lw s5, 4(sp); lw s6, 0(sp)
     addi    sp, sp, 32
     ret
 
-/* Buffer append formatters: a0=dst -> returns updated dst in a0 */
-.Lfmt_chr:
+/* _cv_draw_wrapped(ctx=a0, x=a1, y=a2, max_w=a3, step_and_lines=a4, text=a5) -> lines */
+_cv_draw_wrapped:
+    addi    sp, sp, -160
+    sw      ra, 156(sp); sw s0, 152(sp); sw s1, 148(sp); sw s2, 144(sp); sw s3, 140(sp)
+    sw      s4, 136(sp); sw s5, 132(sp); sw s6, 128(sp); sw s7, 124(sp)
+    /* [sp+0..99] line buf, [sp+100] fit_ptr, [sp+104] last_space, [sp+108] line_idx, [sp+112] max_lines, [sp+116] next_start */
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
+    slli    s4, a4, 16; srli s4, s4, 16 /* line_step */
+    srli    t0, a4, 16; sw t0, 112(sp)  /* max_lines */
+    mv      s5, a5                      /* text */
+    sw      zero, 108(sp)
+    beqz    s5, .Ldw_done
+
+.Ldw_line_lp:
+    lw      t0, 108(sp); lw t1, 112(sp)
+    bgeu    t0, t1, .Ldw_done
+1:  lbu     t0, 0(s5)
+    li      t1, ' '; beq t0, t1, 2f
+    li      t1, '\r'; bne t0, t1, 3f
+2:  addi    s5, s5, 1; j 1b
+3:  beqz    t0, .Ldw_done
+    li      t1, '\n'; bne t0, t1, 4f
+    addi    s5, s5, 1; add s2, s2, s4
+    lw      t0, 108(sp); addi t0, t0, 1; sw t0, 108(sp)
+    j       .Ldw_line_lp
+4:  mv      s6, s5                      /* scan_p */
+    li      s7, 0                       /* cur_w */
+    sw      zero, 104(sp)               /* last_space */
+    sw      s5, 100(sp)                 /* fit_ptr */
+
+.Ldw_scan:
+    lbu     t0, 0(s6)
+    bnez    t0, 5f
+    mv      a1, s6; sw s6, 116(sp); j .Ldw_emit
+5:  li      t1, '\n'; bne t0, t1, 6f
+    mv      a1, s6; addi t0, s6, 1; sw t0, 116(sp); j .Ldw_emit
+6:  li      t1, ' '; bne t0, t1, 7f
+    sw      s6, 104(sp)
+7:  mv      a0, s6; call _cv_next_glyph
+    lbu     t3, CV_SCALE(s0); bnez t3, 8f; li t3, 1
+8:  addi    t1, a2, -1; mul t1, t1, t3; add t1, t1, s7
+    bgt     t1, s3, .Ldw_wrap
+    mul     t2, a2, t3; add s7, s7, t2
+    sw      a0, 100(sp); mv s6, a0
+    j       .Ldw_scan
+
+.Ldw_wrap:
+    lw      t1, 108(sp); addi t1, t1, 1; lw t2, 112(sp)
+    bgeu    t1, t2, .Ldw_hard
+    lw      a1, 104(sp)
+    beqz    a1, .Ldw_hard
+    addi    t2, a1, 1; sw t2, 116(sp)
+    j       .Ldw_emit
+.Ldw_hard:
+    lw      a1, 100(sp)
+    bne     a1, s5, 9f; mv a1, a0
+9:  sw      a1, 116(sp)
+
+.Ldw_emit:
+    sub     t2, a1, s5
+    li      t3, 96; bleu t2, t3, 10f; mv t2, t3
+10: mv      t3, sp; li t0, 0
+11: bgeu    t0, t2, 12f
+    add     t4, s5, t0; lbu t4, 0(t4)
+    add     t5, t3, t0; sb t4, 0(t5)
+    addi    t0, t0, 1; j 11b
+12: add     t5, t3, t0; sb zero, 0(t5)
+
+    lhu     s6, CV_XMAX(s0)
+    add     t0, s1, s3; lhu t1, CV_W(s0)
+    ble     t0, t1, 13f; mv t0, t1
+13: sh      t0, CV_XMAX(s0)
+    mv      a0, s0; mv a1, s1; mv a2, s2; mv a3, sp
+    call    _cv_text_fg
+    sh      s6, CV_XMAX(s0)
+
+    add     s2, s2, s4
+    lw      s5, 116(sp)
+    lw      t0, 108(sp); addi t0, t0, 1; sw t0, 108(sp)
+    j       .Ldw_line_lp
+
+.Ldw_done:
+    lw      a0, 108(sp)
+    lw      ra, 156(sp); lw s0, 152(sp); lw s1, 148(sp); lw s2, 144(sp); lw s3, 140(sp)
+    lw      s4, 136(sp); lw s5, 132(sp); lw s6, 128(sp); lw s7, 124(sp)
+    addi    sp, sp, 160
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Formatters & Data Resolvers
+ * ---------------------------------------------------------------------------- */
+_fmt_chr:
     sb      a1, 0(a0)
-    sb      zero, 1(a0)
     addi    a0, a0, 1
+    sb      zero, 0(a0)
     ret
 
-.Lfmt_cstr:
-1:  lbu     t0, 0(a1)
-    beqz    t0, 2f
-    sb      t0, 0(a0)
-    addi    a0, a0, 1
-    addi    a1, a1, 1
+_fmt_cstr:
+1:  lbu     t0, 0(a1); sb t0, 0(a0)
+    addi    a1, a1, 1; addi a0, a0, 1
+    bnez    t0, 1b
+    addi    a0, a0, -1
+    ret
+
+_fmt_utf8_trunc:
+    mv      t4, a0                      /* dst */
+    mv      t5, a1                      /* src */
+    mv      t6, a2                      /* max_bytes */
+    beqz    t5, 3f
+1:  lbu     t0, 0(t5); beqz t0, 3f
+    li      t1, 1; li t2, 0xC0; bltu t0, t2, 2f
+    li      t1, 2; li t2, 0xE0; bltu t0, t2, 2f
+    li      t1, 3; li t2, 0xF0; bltu t0, t2, 2f
+    li      t1, 4
+2:  bgtu    t1, t6, 3f
+    sub     t6, t6, t1
+4:  lbu     t0, 0(t5); sb t0, 0(t4)
+    addi    t5, t5, 1; addi t4, t4, 1
+    addi    t1, t1, -1; bnez t1, 4b
     j       1b
-2:  sb      zero, 0(a0)
+3:  sb      zero, 0(t4)
+    mv      a0, t4
     ret
 
-.Lfmt_u32:
+_fmt_u32_p:
     addi    sp, sp, -16
-    li      t0, 0
-    li      t1, 10
     bnez    a1, 1f
-    li      t2, '0'; sb t2, 0(a0); sb zero, 1(a0); addi a0, a0, 1
+    li      t0, '0'; sb t0, 0(a0); addi a0, a0, 1; sb zero, 0(a0)
     addi    sp, sp, 16; ret
-1:  beqz    a1, 2f
-    remu    t2, a1, t1
-    divu    a1, a1, t1
-    addi    t2, t2, '0'
-    add     t3, sp, t0
-    sb      t2, 0(t3)
-    addi    t0, t0, 1
-    j       1b
-2:  addi    t0, t0, -1
-    add     t3, sp, t0
-    lbu     t2, 0(t3)
-    sb      t2, 0(a0)
-    addi    a0, a0, 1
-    bnez    t0, 2b
+1:  li      t1, 0; li t2, 10
+2:  remu    t3, a1, t2; divu a1, a1, t2
+    addi    t3, t3, '0'; add t4, sp, t1; sb t3, 0(t4); addi t1, t1, 1
+    bnez    a1, 2b
+3:  addi    t1, t1, -1; add t4, sp, t1; lbu t3, 0(t4)
+    sb      t3, 0(a0); addi a0, a0, 1
+    bnez    t1, 3b
     sb      zero, 0(a0)
     addi    sp, sp, 16
     ret
 
-.Lfmt_i32:
-    bgez    a1, .Lfmt_u32
+_fmt_i32_p:
+    bgez    a1, _fmt_u32_p
     li      t0, '-'; sb t0, 0(a0); addi a0, a0, 1
     neg     a1, a1
-    j       .Lfmt_u32
+    j       _fmt_u32_p
 
-.Lfmt_2d:
+_fmt_2d:
     li      t0, 10
-    divu    t1, a1, t0
-    remu    t2, a1, t0
-    addi    t1, t1, '0'; sb t1, 0(a0)
-    addi    t2, t2, '0'; sb t2, 1(a0)
-    sb      zero, 2(a0)
+    divu    t1, a1, t0; remu t2, a1, t0
+    addi    t1, t1, '0'; addi t2, t2, '0'
+    sb      t1, 0(a0); sb t2, 1(a0); sb zero, 2(a0)
     addi    a0, a0, 2
     ret
 
-.Lfmt_3d:
-    li      t0, 100
+_fmt_freq_mhz:
+    addi    sp, sp, -16
+    sw      ra, 12(sp); sw s0, 8(sp)
+    li      t0, 1000
     divu    t1, a1, t0
-    remu    a1, a1, t0
-    addi    t1, t1, '0'; sb t1, 0(a0); addi a0, a0, 1
-    j       .Lfmt_2d
-
-.Lfmt_volts:
-    addi    sp, sp, -16
-    sw      ra, 12(sp); sw s0, 8(sp); sw s1, 4(sp)
-    addi    a1, a1, 5
-    li      t0, 10; divu s0, a1, t0
-    mv      s1, a2
-    li      t0, 100; divu a1, s0, t0
-    remu    s0, s0, t0
-    call    .Lfmt_u32
-    li      a1, '.'; call .Lfmt_chr
-    mv      a1, s0; call .Lfmt_2d
-    beqz    s1, 1f
-    li      a1, ' '; call .Lfmt_chr
-1:  la      a1, .Ls_v_cyr; call .Lfmt_cstr
-    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); addi sp, sp, 16
-    ret
-
-.Lfmt_freq_mhz:
-    addi    sp, sp, -16
-    sw      ra, 12(sp); sw s0, 8(sp)
-    addi    a1, a1, 500
-    li      t0, 1000; divu s0, a1, t0
-    divu    a1, s0, t0
-    remu    s0, s0, t0
-    call    .Lfmt_u32
-    beqz    s0, 2f
-    li      a1, '.'; call .Lfmt_chr
-    mv      a1, s0; call .Lfmt_3d
-    lbu     t0, -1(a0); li t1, '0'; bne t0, t1, 2f
-    addi    a0, a0, -1; sb zero, 0(a0)
-    lbu     t0, -1(a0); bne t0, t1, 2f
-    addi    a0, a0, -1; sb zero, 0(a0)
-2:  lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16
-    ret
-
-.Lfmt_bw_khz:
-    addi    sp, sp, -16
-    sw      ra, 12(sp); sw s0, 8(sp)
-    li      t0, 100; divu s0, a1, t0
-    li      t0, 10; divu a1, s0, t0
-    remu    s0, s0, t0
-    call    .Lfmt_u32
-    beqz    s0, 1f
-    li      a1, '.'; call .Lfmt_chr
-    addi    t0, s0, '0'; sb t0, 0(a0); sb zero, 1(a0); addi a0, a0, 1
-1:  lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16
-    ret
-
-.Lfmt_hex:
-    la      t3, .Lhex_chars
-1:  beqz    a2, 2f
-    lbu     t0, 0(a1); addi a1, a1, 1; addi a2, a2, -1
-    srli    t1, t0, 4; add t1, t3, t1; lbu t1, 0(t1); sb t1, 0(a0)
-    andi    t1, t0, 15; add t1, t3, t1; lbu t1, 0(t1); sb t1, 1(a0)
-    addi    a0, a0, 2
-    j       1b
+    divu    a1, t1, t0
+    remu    s0, t1, t0
+    call    _fmt_u32_p
+    beqz    s0, .Lff_done
+    li      t0, '.'; sb t0, 0(a0); addi a0, a0, 1
+    li      t0, 100; divu t1, s0, t0; remu s0, s0, t0; addi t1, t1, '0'; sb t1, 0(a0); addi a0, a0, 1
+    li      t0, 10;  divu t1, s0, t0; remu s0, s0, t0; addi t1, t1, '0'; sb t1, 0(a0); addi a0, a0, 1
+    addi    s0, s0, '0'; sb s0, 0(a0); addi a0, a0, 1
+1:  lbu     t1, -1(a0); li t0, '0'; bne t1, t0, 2f
+    addi    a0, a0, -1; j 1b
 2:  sb      zero, 0(a0)
-    ret
+.Lff_done:
+    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
 
-.Lfmt_udeg:
+_fmt_bw_khz:
     addi    sp, sp, -16
     sw      ra, 12(sp); sw s0, 8(sp)
-    bgez    a1, 1f
-    li      t0, '-'; sb t0, 0(a0); addi a0, a0, 1
-    neg     a1, a1
-1:  addi    a1, a1, 5
-    li      t0, 10; divu s0, a1, t0
-    li      t0, 100000; divu a1, s0, t0
-    remu    s0, s0, t0
-    call    .Lfmt_u32
-    li      a1, '.'; call .Lfmt_chr
-    li      t0, 1000; divu a1, s0, t0
-    remu    s0, s0, t0
-    call    .Lfmt_2d
-    mv      a1, s0; call .Lfmt_3d
-    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16
-    ret
+    li      t0, 100; divu t1, a1, t0
+    li      t0, 10;  divu a1, t1, t0; remu s0, t1, t0
+    call    _fmt_u32_p
+    beqz    s0, 1f
+    li      t0, '.'; sb t0, 0(a0); addi s0, s0, '0'; sb s0, 1(a0); sb zero, 2(a0); addi a0, a0, 2
+1:  lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
 
-.Lfmt_snr_q4:
-    addi    sp, sp, -16
-    sw      ra, 12(sp); sw s0, 8(sp)
-    bgez    a1, 1f
-    li      t0, '-'; sb t0, 0(a0); addi a0, a0, 1
-    neg     s0, a1; j 2f
-1:  beqz    a1, 3f
-    li      t0, '+'; sb t0, 0(a0); addi a0, a0, 1
-3:  mv      s0, a1
-2:  srli    a1, s0, 2; call .Lfmt_u32
-    li      a1, '.'; call .Lfmt_chr
-    andi    t0, s0, 3; li t1, 25; mul t0, t0, t1; li t1, 10; divu t0, t0, t1
-    addi    t0, t0, '0'; sb t0, 0(a0); sb zero, 1(a0); addi a0, a0, 1
-    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16
-    ret
+_fmt_ble_pin6:
+    la      t0, .Lw_ble_pin; lw t0, 0(t0)
+    li      t1, 0; beqz t0, 1f; lw t1, 0(t0)
+1:  li      t2, 1000000; remu t1, t1, t2
+    li      t2, 10; li t3, 6
+2:  remu    t4, t1, t2; divu t1, t1, t2
+    addi    t4, t4, '0'; addi t3, t3, -1
+    mv      t5, t3; li t0, 3; bltu t3, t0, 3f; addi t5, t3, 1
+3:  add     t5, a0, t5; sb t4, 0(t5)
+    bnez    t3, 2b
+    li      t0, ' '; sb t0, 3(a0)
+    sb      zero, 7(a0); addi a0, a0, 7; ret
 
-.Lfmt_uptime:
-    addi    sp, sp, -16
+_fmt_volts:
+    bnez    a1, 1f
+    sb      zero, 0(a0); ret
+1:  addi    sp, sp, -16
     sw      ra, 12(sp); sw s0, 8(sp); sw s1, 4(sp)
-    li      t0, 60000
-    divu    s0, a1, t0
-    li      t0, 60
-    bgeu    s0, t0, 1f
-    mv      a1, s0; call .Lfmt_u32
-    la      a1, .Ls_m_cyr; call .Lfmt_cstr
-    j       3f
-1:  li      t0, 1440
-    bgeu    s0, t0, 2f
-    li      t0, 60
-    divu    a1, s0, t0
-    remu    s1, s0, t0
-    call    .Lfmt_u32
-    la      a1, .Ls_h_sp_cyr; call .Lfmt_cstr
-    mv      a1, s1; call .Lfmt_u32
-    la      a1, .Ls_m_cyr; call .Lfmt_cstr
-    j       3f
-2:  li      t0, 1440
-    divu    a1, s0, t0
-    remu    s1, s0, t0
-    li      t0, 60
-    divu    s1, s1, t0
-    call    .Lfmt_u32
-    la      a1, .Ls_d_sp_cyr; call .Lfmt_cstr
-    mv      a1, s1; call .Lfmt_u32
-    la      a1, .Ls_h_cyr; call .Lfmt_cstr
-3:  lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp)
-    addi    sp, sp, 16
-    ret
+    mv      s1, a2
+    addi    a1, a1, 5; li t0, 10; divu a1, a1, t0
+    li      t0, 100; remu s0, a1, t0; divu a1, a1, t0
+    call    _fmt_u32_p
+    li      t0, '.'; sb t0, 0(a0); addi a0, a0, 1
+    mv      a1, s0; call _fmt_2d
+    beqz    s1, 2f
+    li      t0, ' '; sb t0, 0(a0); addi a0, a0, 1
+2:  la      a1, .Ls_v_cyr; call _fmt_cstr
+    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); addi sp, sp, 16; ret
 
-.Licon_ble:
+_fmt_udeg:
+    addi    sp, sp, -16; sw ra, 12(sp); sw s0, 8(sp)
+    bgez    a1, 1f
+    li      t0, '-'; sb t0, 0(a0); addi a0, a0, 1; neg a1, a1
+1:  li      t0, 1000000; remu s0, a1, t0; divu a1, a1, t0
+    li      t0, 10; divu s0, s0, t0
+    call    _fmt_u32_p
+    li      t0, '.'; sb t0, 0(a0); addi a0, a0, 1
+    li      t0, 10000; li t1, 5; li t2, 10
+2:  divu    t3, s0, t0; remu s0, s0, t0; addi t3, t3, '0'; sb t3, 0(a0); addi a0, a0, 1
+    divu    t0, t0, t2; addi t1, t1, -1; bnez t1, 2b
+    sb      zero, 0(a0)
+    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
+
+_fmt_uptime:
+    addi    sp, sp, -16; sw ra, 12(sp); sw s0, 8(sp)
+    li      t0, 60000; divu s0, a1, t0
+    li      t0, 60; bgeu s0, t0, 1f
+    mv      a1, s0; call _fmt_u32_p
+    la      a1, .Ls_m_cyr; call _fmt_cstr
+    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
+1:  li      t0, 1440; bgeu s0, t0, 2f
+    li      t0, 60; divu a1, s0, t0; remu s0, s0, t0
+    call    _fmt_u32_p; la a1, .Ls_h_sp_cyr; call _fmt_cstr
+    mv      a1, s0; call _fmt_u32_p; la a1, .Ls_m_cyr; call _fmt_cstr
+    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
+2:  li      t0, 1440; divu a1, s0, t0; remu s0, s0, t0
+    li      t0, 60; divu s0, s0, t0
+    call    _fmt_u32_p; la a1, .Ls_d_sp_cyr; call _fmt_cstr
+    mv      a1, s0; call _fmt_u32_p; la a1, .Ls_h_cyr; call _fmt_cstr
+    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
+
+_fmt_hex:
+    la      t0, .Lhex_chars
+1:  beqz    a2, 2f
+    lbu     t1, 0(a1); addi a1, a1, 1
+    srli    t2, t1, 4; add t2, t0, t2; lbu t2, 0(t2); sb t2, 0(a0)
+    andi    t2, t1, 15; add t2, t0, t2; lbu t2, 0(t2); sb t2, 1(a0)
+    addi    a0, a0, 2; addi a2, a2, -1; j 1b
+2:  sb      zero, 0(a0); ret
+
+_fmt_snr_q4:
+    addi    sp, sp, -16; sw ra, 12(sp); sw s0, 8(sp)
+    slli    a1, a1, 24; srai a1, a1, 24
+    blez    a1, 1f
+    li      t0, '+'; sb t0, 0(a0); addi a0, a0, 1; j 2f
+1:  bgez    a1, 2f
+    li      t0, '-'; sb t0, 0(a0); addi a0, a0, 1; neg a1, a1
+2:  li      t0, 10; mul a1, a1, t0; srli t1, a1, 2
+    divu    a1, t1, t0; remu s0, t1, t0
+    call    _fmt_u32_p
+    li      t0, '.'; sb t0, 0(a0); addi s0, s0, '0'; sb s0, 1(a0); sb zero, 2(a0); addi a0, a0, 2
+    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
+
+_fmt_permille_pct:
+    addi    sp, sp, -16; sw ra, 12(sp); sw s0, 8(sp)
+    li      t0, 10; remu s0, a1, t0; divu a1, a1, t0
+    call    _fmt_u32_p
+    li      t0, '.'; sb t0, 0(a0); addi s0, s0, '0'; sb s0, 1(a0)
+    li      t0, '%'; sb t0, 2(a0); sb zero, 3(a0); addi a0, a0, 3
+    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
+
+_fmt_msg_ts:
+    beqz    a2, .Lfts_e
+    lw      t0, NODE_OFF_RTC_SEC(a1)
+    beqz    t0, .Lfts_e
+    bltu    t0, a2, .Lfts_e
+    addi    sp, sp, -16; sw ra, 12(sp)
+    sub     t0, t0, a2
+    li      t1, 60; bgeu t0, t1, 1f
+    la      a1, .Ls_lt1m; call _fmt_cstr; lw ra, 12(sp); addi sp, sp, 16; ret
+1:  li      t1, 3600; bgeu t0, t1, 2f
+    li      t1, 60; divu a1, t0, t1; call _fmt_u32_p
+    la      a1, .Ls_m_cyr; call _fmt_cstr; lw ra, 12(sp); addi sp, sp, 16; ret
+2:  li      t1, 86400; bgeu t0, t1, 3f
+    li      t1, 3600; divu a1, t0, t1; call _fmt_u32_p
+    la      a1, .Ls_h_cyr; call _fmt_cstr; lw ra, 12(sp); addi sp, sp, 16; ret
+3:  li      t1, 86400; divu a1, t0, t1; call _fmt_u32_p
+    la      a1, .Ls_d_cyr; call _fmt_cstr; lw ra, 12(sp); addi sp, sp, 16; ret
+.Lfts_e:
+    sb      zero, 0(a0); ret
+
+_ui_get_msg:
+    la      t0, .Lw_msg_count; lw t0, 0(t0)
+    la      t1, .Lw_msg_ring;  lw t1, 0(t1)
+    beqz    t0, .Lugm_fb; beqz t1, .Lugm_fb
+    lw      t2, 0(t0); beqz t2, .Lugm_fb
+    mv      t3, t2; li t4, UI_MSG_RING_CAP; bleu t3, t4, 1f; mv t3, t4
+1:  bgeu    a0, t3, .Lugm_no
+    addi    t0, t2, -1; sub t0, t0, a0; andi t0, t0, (UI_MSG_RING_CAP - 1)
+    li      t2, UI_MSG_STRIDE; mul t0, t0, t2; add t1, t1, t0
+    lbu     t2, UI_MSG_OFF_TEXT(t1); beqz t2, .Lugm_no
+    lw      t2, UI_MSG_OFF_TS(t1); sw t2, 0(a3)
+    addi    t2, t1, UI_MSG_OFF_FROM; sw t2, 0(a1)
+    addi    t2, t1, UI_MSG_OFF_TEXT; sw t2, 0(a2)
+    mv      a0, t3; ret
+.Lugm_fb:
+    bnez    a0, .Lugm_no
+    la      t1, .Lw_last_text; lw t1, 0(t1); beqz t1, .Lugm_no
+    lbu     t2, 0(t1); beqz t2, .Lugm_no
+    sw      t1, 0(a2)
+    la      t0, .Lw_last_from; lw t0, 0(t0); bnez t0, 2f; la t0, .Ls_empty
+2:  sw      t0, 0(a1)
+    li      t2, 0; la t0, .Lw_last_ts; lw t0, 0(t0); beqz t0, 3f; lw t2, 0(t0)
+3:  sw      t2, 0(a3)
+    li      a0, 1; ret
+.Lugm_no:
+    li      a0, 0; ret
+
+/* _fmt_nbr_entry(node=a0, idx=a1, buf_l=a2, buf_r=a3, wide=a4) */
+_fmt_nbr_entry:
     addi    sp, sp, -32
     sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp)
-    mv      s0, a0; mv s1, a1; mv s2, a2
-    li      a3, 7; li a4, 9; li a5, 1
-    call    .Lround_fill
-    la      s3, .Lg_ble_5x7
-    li      s4, 0
-1:  li      t0, 5; bge s4, t0, 4f
-    add     t0, s3, s4; lbu t4, 0(t0); sw t4, 0(sp)
-    li      t5, 0
-2:  li      t0, 7; bge t5, t0, 3f
-    lw      t4, 0(sp); srl t0, t4, t5; andi t0, t0, 1; beqz t0, 5f
-    sw      t5, 4(sp)
-    mv      a0, s0; addi a1, s1, 1; add a1, a1, s4; addi a2, s2, 1; add a2, a2, t5; li a3, 0
-    call    .Lpx
-    lw      t5, 4(sp)
-5:  addi    t5, t5, 1; j 2b
-3:  addi    s4, s4, 1; j 1b
-4:  lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp)
-    addi    sp, sp, 32
-    ret
+    li      t0, NEIGHBOR_STRIDE; mul t0, a1, t0
+    addi    t1, a0, NODE_OFF_NEIGHBORS; add s0, t1, t0 /* nbr_ptr */
+    mv      s1, a2; mv s2, a3; mv s3, a4
+    li      s4, 0                       /* matched name */
 
-.Licon_env:
-    addi    sp, sp, -32
-    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp)
+    la      t0, .Lw_contact_cnt; lw t0, 0(t0)
+    la      t1, .Lw_contacts;    lw t1, 0(t1)
+    beqz    t0, .Lfne_resv; beqz t1, .Lfne_resv
+    lw      t0, 0(t0); li t2, 128; bleu t0, t2, 1f; mv t0, t2
+1:  li      t2, 0
+2:  bgeu    t2, t0, .Lfne_resv
+    lw      t3, 0(t1); lw t4, 0(s0); bne t3, t4, 3f
+    lw      t3, 4(t1); lw t4, 4(s0); bne t3, t4, 3f
+    lbu     t3, 32(t1); beqz t3, 3f
+    addi    s4, t1, 32; j .Lfne_l
+3:  addi    t1, t1, COMP_CONT_STRIDE_UI; addi t2, t2, 1; j 2b
+
+.Lfne_resv:
+    lbu     t0, 40(s0); beqz t0, .Lfne_l; addi s4, s0, 40
+.Lfne_l:
+    beqz    s4, .Lfne_hex
+    mv      a0, s1; mv a1, s4
+    li      a2, 14; beqz s3, 4f; li a2, 18
+4:  call    _fmt_utf8_trunc
+    beqz    s3, .Lfne_r
+    sub     t0, a0, s1; li t1, 10; bgtu t0, t1, .Lfne_r
+    la      a1, .Ls_dot_id; call _fmt_cstr
+    mv      a1, s0; li a2, 2; call _fmt_hex
+    j       .Lfne_r
+.Lfne_hex:
+    mv      a0, s1; la a1, .Ls_id_pfx; call _fmt_cstr
+    mv      a1, s0; li a2, 2; call _fmt_hex
+.Lfne_r:
+    mv      a0, s2
+    beqz    s3, .Lfne_rc
+    lbu     a1, 38(s0); call _fmt_u32_p
+    la      a1, .Ls_hop_dot; call _fmt_cstr
+.Lfne_rc:
+    lb      a1, 36(s0); call _fmt_snr_q4
+    la      a1, .Ls_db_sp; call _fmt_cstr
+    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp)
+    addi    sp, sp, 32; ret
+
+_fmt_noise:
+    addi    sp, sp, -16; sw ra, 12(sp); sw s0, 8(sp)
+    mv      s0, a1; la a1, .Ls_shum_sp; call _fmt_cstr
+    la      t0, .Lw_noise_dbm; lw t0, 0(t0); li a1, 0; beqz t0, 1f; lh a1, 0(t0)
+1:  bnez    a1, 2f
+    la      a1, .Ls_dash2; call _fmt_cstr; j 3f
+2:  call    _fmt_i32_p
+3:  beqz    s0, 4f; la a1, .Ls_sp_dbm; call _fmt_cstr
+4:  lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
+
+_fmt_rssi_lbl:
+    addi    sp, sp, -16; sw ra, 12(sp); sw s0, 8(sp); sw s1, 4(sp)
+    mv      s0, a0; mv s1, a2
+    li      t1, 0; la t0, .Lw_last_rssi; lw t0, 0(t0); beqz t0, 1f; lh t1, 0(t0)
+1:  bnez    t1, 2f
+    lw      t0, NODE_OFF_NEIGHBOR_COUNT(a1); beqz t0, .Lfrl_nr
+    addi    t0, a1, NODE_OFF_NEIGHBORS; lbu t1, 37(t0); beqz t1, .Lfrl_nr
+    neg     t1, t1
+2:  mv      a0, s0; mv s0, t1
+    la      a1, .Ls_rssi_nosp; beqz s1, 3f; la a1, .Ls_rssi_sp
+3:  call    _fmt_cstr
+    mv      a1, s0; call _fmt_i32_p
+    la      a1, .Ls_sp_rxtx; beqz s1, 4f; la a1, .Ls_dot_rxtx
+4:  call    _fmt_cstr
+    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); addi sp, sp, 16; ret
+.Lfrl_nr:
+    mv      a0, s0; la a1, .Ls_rx_sl_tx; call _fmt_cstr
+    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); addi sp, sp, 16; ret
+
+_fmt_airtime_val:
+    addi    sp, sp, -16; sw ra, 12(sp)
+    li      a1, 0; la t0, .Lw_air_tx; lw t0, 0(t0); beqz t0, 1f; lhu a1, 0(t0)
+1:  call    _fmt_permille_pct
+    la      a1, .Ls_sl_sp; call _fmt_cstr
+    li      a1, 0; la t0, .Lw_air_rx; lw t0, 0(t0); beqz t0, 2f; lhu a1, 0(t0)
+2:  call    _fmt_permille_pct
+    lw      ra, 12(sp); addi sp, sp, 16; ret
+
+_fmt_powersave_val:
+    addi    sp, sp, -16; sw ra, 12(sp); sw s0, 8(sp)
+    lhu     t0, NODE_OFF_FLAGS(a1); andi t0, t0, 2; bnez t0, 1f
+    la      a1, .Ls_off_ru; call _fmt_cstr; lw ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
+1:  li      s0, 0; la t0, .Lw_sleep_pct; lw t0, 0(t0); beqz t0, 2f; lbu s0, 0(t0)
+2:  bnez    s0, 3f
+    la      a1, .Ls_on_ru; call _fmt_cstr; lw ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
+3:  la      a1, .Ls_son_sp; call _fmt_cstr
+    mv      a1, s0; call _fmt_u32_p; li a1, '%'; call _fmt_chr
+    lw      ra, 12(sp); lw s0, 8(sp); addi sp, sp, 16; ret
+
+_fmt_duty_val:
+    addi    sp, sp, -16; sw ra, 12(sp)
+    li      a1, 0; la t0, .Lw_duty_pct; lw t0, 0(t0); beqz t0, 1f; lbu a1, 0(t0)
+1:  bnez    a1, 2f
+    la      a1, .Ls_off_ru; call _fmt_cstr; lw ra, 12(sp); addi sp, sp, 16; ret
+2:  call    _fmt_u32_p; li a1, '%'; call _fmt_chr
+    lw      ra, 12(sp); addi sp, sp, 16; ret
+
+_ui_gps_info:
+    addi    sp, sp, -16; sw ra, 12(sp); sw s0, 8(sp); sw s1, 4(sp)
+    mv      s0, a0; mv s1, a1
+    li      t1, 0; la t0, .Lw_gps_valid; lw t0, 0(t0); beqz t0, 1f; lbu t1, 0(t0)
+1:  li      t2, 0xFF; bne t1, t2, 2f
+    mv      a0, s1; la a1, .Ls_gps_off; call _fmt_cstr; li a0, 2; j .Lugi_r
+2:  lw      t0, NODE_OFF_LAT(s0); lw t2, NODE_OFF_LON(s0)
+    or      t0, t0, t2; or t0, t0, t1; bnez t0, 3f
+    mv      a0, s1; la a1, .Ls_gps_search; call _fmt_cstr; li a0, 0; j .Lugi_r
+3:  li      a1, 0; la t0, .Lw_gps_sats; lw t0, 0(t0); beqz t0, 4f; lbu a1, 0(t0)
+4:  beqz    a1, 5f
+    mv      a0, s1; call _fmt_u32_p; la a1, .Ls_sats_3d; call _fmt_cstr; li a0, 1; j .Lugi_r
+5:  mv      a0, s1; la a1, .Ls_fix_3d; call _fmt_cstr; li a0, 1
+.Lugi_r:
+    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); addi sp, sp, 16; ret
+
+_ui_ota_info:
+    li      t1, 0; la t0, .Lw_ota_done;  lw t0, 0(t0); beqz t0, 1f; lw t1, 0(t0)
+1:  li      t2, 0; la t0, .Lw_ota_total; lw t0, 0(t0); beqz t0, 2f; lw t2, 0(t0)
+2:  bnez    a0, 3f
+    beqz    t2, 3f; li a0, OTA_UI_RECEIVING
+3:  li      t0, OTA_UI_VERIFYING; beq a0, t0, 4f
+    li      t0, OTA_UI_READY;     bne a0, t0, 5f
+4:  bnez    t1, 5f; mv t1, t2
+5:  beqz    t2, 6f; bleu t1, t2, 6f; mv t1, t2
+6:  sw      t1, 0(a1); sw t2, 0(a2)
+    la      t0, .Lw_ota_ver; lw t0, 0(t0); beqz t0, 7f
+    lbu     t3, 0(t0); bnez t3, 8f
+7:  la      t0, .Ls_omcasm
+8:  sw      t0, 0(a3)
+    li      t0, OTA_UI_RECEIVING; beq a0, t0, 10f
+    li      t0, OTA_UI_VERIFYING; beq a0, t0, 11f
+    li      t0, OTA_UI_READY;     beq a0, t0, 12f
+    li      t0, OTA_UI_ERROR;     beq a0, t0, 13f
+    la      a0, .Ls_ota_idle; ret
+10: la      a0, .Ls_ota_rcv; ret
+11: la      a0, .Ls_ota_vfy; ret
+12: la      a0, .Ls_ota_rdy; ret
+13: la      a0, .Ls_ota_err; ret
+
+_fmt_ota_right:
+    addi    sp, sp, -16; sw ra, 12(sp); sw s0, 8(sp); sw s1, 4(sp)
+    mv      s0, a0
+    li      t0, OTA_UI_ERROR; bne a1, t0, 1f
+    li      s1, 0; la t0, .Lw_ota_err; lw t0, 0(t0); beqz t0, 2f; lw s1, 0(t0)
+2:  beqz    s1, 3f
+    mv      a0, s0; la a1, .Ls_err_hash; call _fmt_cstr
+    mv      a1, s1; call _fmt_u32_p; j .Lfor_r
+3:  mv      a0, s0; la a1, .Ls_sboy; call _fmt_cstr; j .Lfor_r
+1:  li      a1, 0; beqz a3, 4f
+    li      t0, 100; mul a0, a2, t0; mulhu a1, a2, t0; mv a2, a3
+    call    _rv_u64_div32
+    mv      a1, a0; li t0, 100; bleu a1, t0, 4f; mv a1, t0
+4:  mv      a0, s0; call _fmt_u32_p; li a1, '%'; call _fmt_chr
+.Lfor_r:
+    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); addi sp, sp, 16; ret
+
+/* ----------------------------------------------------------------------------
+ * Graphical Icons & Widgets (100% pixel-identical to ARM)
+ * ---------------------------------------------------------------------------- */
+_ui_isqrt:
+    li      t0, 0
+    li      t1, (1 << 14)
+1:  bleu    t1, a0, 2f; srli t1, t1, 2; j 1b
+2:  beqz    t1, 4f
+    add     t2, t0, t1
+    bltu    a0, t2, 3f
+    sub     a0, a0, t2; srli t0, t0, 1; add t0, t0, t1; j 5f
+3:  srli    t0, t0, 1
+5:  srli    t1, t1, 2; j 2b
+4:  mv      a0, t0; ret
+
+_cv_icon_ble:
+    addi    sp, sp, -48
+    sw      ra, 44(sp); sw s0, 40(sp); sw s1, 36(sp); sw s2, 32(sp); sw s3, 28(sp)
+    sw      s4, 24(sp); sw s5, 20(sp); sw s6, 16(sp); sw s7, 12(sp)
     mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
-    beqz    s3, 1f
-    li      a3, 24; li a4, 16; li a5, 1; call .Lround_fill
-    li      s3, 0; j 2f
-1:  li      a3, 24; li a4, 16; li a5, 1; call .Lstroke_round
-    li      s3, 1
-2:  li      s4, 0
-3:  li      t0, 11; bge s4, t0, 4f
-    slli    t0, s4, 3; li t1, 10; divu t0, t0, t1
-    sw      t0, 0(sp)
-    mv      a0, s0; addi a1, s1, 2; add a1, a1, s4; addi a2, s2, 2; add a2, a2, t0; mv a3, s3
-    call    .Lpx
-    lw      t0, 0(sp)
-    mv      a0, s0; addi a1, s1, 21; sub a1, a1, s4; addi a2, s2, 2; add a2, a2, t0; mv a3, s3
-    call    .Lpx
-    addi    s4, s4, 1; j 3b
-4:  lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp)
-    addi    sp, sp, 32
-    ret
+    lhu     s4, CV_FG(s0); lhu s5, CV_BG(s0)
+    lbu     t0, CV_MODE(s0); li t1, 1; bltu t0, t1, 1f; li t1, 2; bgtu t0, t1, 1f
+    li      s4, COL_TFT_BLE; li s5, COL_TFT_FG
+1:  bnez    s3, .Lble_big
+    mv      a0, s0; mv a1, s1; mv a2, s2; li a3, 7; li a4, 9; mv a5, s4; call _cv_round_fill
+    la      s3, .Lglyph_ble_5x7; li s6, 0
+2:  add     t0, s3, s6; lbu s7, 0(t0); li s4, 0
+3:  srl     t0, s7, s4; andi t0, t0, 1; beqz t0, 4f
+    mv      a0, s0; addi a1, s1, 1; add a1, a1, s6; addi a2, s2, 1; add a2, a2, s4; mv a3, s5; call _cv_pset
+4:  addi    s4, s4, 1; li t0, 7; bltu s4, t0, 3b
+    addi    s6, s6, 1; li t0, 5; bltu s6, t0, 2b
+    j       .Lble_done
+.Lble_big:
+    mv      a0, s0; mv a1, s1; mv a2, s2; li a3, 14; li a4, 16; mv a5, s4; call _cv_round_fill
+    lbu     s6, CV_SCALE(s0); li t0, 2; sb t0, CV_SCALE(s0)
+    mv      a0, s0; addi a1, s1, 2; addi a2, s2, 1; la a3, .Lglyph_ble_5x7; mv a4, s5; call _cv_draw_glyph
+    sb      s6, CV_SCALE(s0)
+.Lble_done:
+    lw      ra, 44(sp); lw s0, 40(sp); lw s1, 36(sp); lw s2, 32(sp); lw s3, 28(sp)
+    lw      s4, 24(sp); lw s5, 20(sp); lw s6, 16(sp); lw s7, 12(sp); addi sp, sp, 48; ret
 
-.Lhold_pill:
-    addi    sp, sp, -32
-    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp)
+/* _cv_icon_env(ctx=a0, x=a1, y=a2, w=a3, h=a4, filled=a5) */
+_cv_icon_env:
+    addi    sp, sp, -48
+    sw      ra, 44(sp); sw s0, 40(sp); sw s1, 36(sp); sw s2, 32(sp); sw s3, 28(sp)
+    sw      s4, 24(sp); sw s5, 20(sp); sw s6, 16(sp); sw s7, 12(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4; mv s5, a5
+    beqz    s5, .Lenv_emp
+    lhu     a5, CV_ACC(s0); call _cv_round_fill
+    lhu     s5, CV_BG(s0)
+    lbu     t0, CV_MODE(s0); li t1, 1; bltu t0, t1, .Lenv_fl; li t1, 2; bgtu t0, t1, .Lenv_fl
+    li      s5, COL_TFT_DARKTXT; j .Lenv_fl
+.Lenv_emp:
+    lhu     s5, CV_FG(s0); mv a5, s5; call _cv_stroke_round
+.Lenv_fl:
+    srli    s4, s4, 1                   /* dy_max = h/2 */
+    srli    s3, s3, 1                   /* half_w = w/2 */
+    addi    s6, s3, -2                  /* steps */
+    li      t0, 1; ble s6, t0, .Lenv_dn
+    li      s7, 0                       /* dx */
+1:  bgtu    s7, s6, .Lenv_dn
+    mul     t0, s7, s4; divu t0, t0, s6; sw t0, 0(sp)
+    mv      a0, s0; addi a1, s1, 2; add a1, a1, s7; addi a2, s2, 2; add a2, a2, t0; mv a3, s5; call _cv_pset
+    li      t1, 14; bltu s3, t1, 2f
+    lw      t0, 0(sp); mv a0, s0; addi a1, s1, 2; add a1, a1, s7; addi a2, s2, 3; add a2, a2, t0; mv a3, s5; call _cv_pset
+2:  lw      t0, 0(sp); slli a1, s3, 1; add a1, s1, a1; addi a1, a1, -3; sub a1, a1, s7
+    mv      a0, s0; addi a2, s2, 2; add a2, a2, t0; mv a3, s5; call _cv_pset
+    li      t1, 14; bltu s3, t1, 3f
+    lw      t0, 0(sp); slli a1, s3, 1; add a1, s1, a1; addi a1, a1, -3; sub a1, a1, s7
+    mv      a0, s0; addi a2, s2, 3; add a2, a2, t0; mv a3, s5; call _cv_pset
+3:  addi    s7, s7, 1; j 1b
+.Lenv_dn:
+    lw      ra, 44(sp); lw s0, 40(sp); lw s1, 36(sp); lw s2, 32(sp); lw s3, 28(sp)
+    lw      s4, 24(sp); lw s5, 20(sp); lw s6, 16(sp); lw s7, 12(sp); addi sp, sp, 48; ret
+
+/* _cv_icon_beacon(ctx=a0, cx=a1, cy=a2, r=a3, flood=a4) */
+_cv_icon_beacon:
+    addi    sp, sp, -48
+    sw      ra, 44(sp); sw s0, 40(sp); sw s1, 36(sp); sw s2, 32(sp); sw s3, 28(sp)
+    sw      s4, 24(sp); sw s5, 20(sp); sw s6, 16(sp); sw s7, 12(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4
+    lhu     s5, CV_ACC(s0)
+    li      s6, 1; li t0, 14; bltu s3, t0, 1f; li s6, 2
+1:  srli    t0, s6, 1; sub a1, s1, t0; mv a0, s0; mv a2, s2; mv a3, s6; addi a4, s3, 1; mv a5, s5; call _cv_fill_rect
+    li      a3, 3; li t0, 14; bltu s3, t0, 2f; li a3, 5
+2:  srli    t0, a3, 1; sub a1, s1, t0; sub a2, s2, t0; mv a0, s0; mv a4, a3; mv a5, s5; call _cv_fill_rect
+    li      t0, 3; divu t1, s3, t0; bgeu t1, t0, 3f; mv t1, t0
+3:  slli    a3, t1, 1; addi a3, a3, 1; sub a1, s1, t1; add a2, s2, s3; mv a0, s0; mv a4, s6; mv a5, s5; call _cv_fill_rect
+
+    lhu     s5, CV_FG(s0); li s6, 0     /* ring idx */
+.Lbc_rg:
+    li      t0, 2; beqz s4, 4f; li t0, 3
+4:  bgeu    s6, t0, .Lbc_dn
+    li      t0, 32; mul t0, s6, t0; addi t0, t0, 50; mul t0, s3, t0; li t1, 100; divu t0, t0, t1
+    li      t1, 3; bgeu t0, t1, 5f; mv t0, t1
+5:  sw      t0, 0(sp)                   /* rr */
+    li      t1, 58; mul t1, t0, t1; li t2, 100; divu t1, t1, t2; sw t1, 4(sp) /* half_dy */
+    neg     s7, t1                      /* dy */
+.Lbc_dy:
+    lw      t1, 4(sp); bgt s7, t1, .Lbc_nrg
+    lw      t0, 0(sp); mul a0, t0, t0; mul t2, s7, s7; sub a0, a0, t2
+    bgez    a0, 6f; li a0, 0
+6:  call    _ui_isqrt
+    sw      a0, 8(sp)
+    sub     a1, s1, a0; add a2, s2, s7; mv a0, s0; mv a3, s5; call _cv_pset
+    lw      t0, 8(sp); add a1, s1, t0; add a2, s2, s7; mv a0, s0; mv a3, s5; call _cv_pset
+    addi    s7, s7, 1; j .Lbc_dy
+.Lbc_nrg:
+    addi    s6, s6, 1; j .Lbc_rg
+.Lbc_dn:
+    lw      ra, 44(sp); lw s0, 40(sp); lw s1, 36(sp); lw s2, 32(sp); lw s3, 28(sp)
+    lw      s4, 24(sp); lw s5, 20(sp); lw s6, 16(sp); lw s7, 12(sp); addi sp, sp, 48; ret
+
+/* _cv_sat(ctx=a0, x=a1, y=a2, sz=a3) */
+_cv_sat:
+    addi    sp, sp, -48
+    sw      ra, 44(sp); sw s0, 40(sp); sw s1, 36(sp); sw s2, 32(sp); sw s3, 28(sp)
+    sw      s4, 24(sp); sw s5, 20(sp); sw s6, 16(sp)
     mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
-    mv      a0, s3; li a1, 1; call .Lutf8_width
-    addi    a3, a0, 23
-    mv      a0, s0; mv a1, s1; mv a2, s2; li a4, 13; li a5, 1; call .Lround_fill
-    mv      a0, s0; addi a1, s1, 4; addi a2, s2, 2; li a3, 9; li a4, 9; li a5, 0; call .Lstroke_round
-    mv      a0, s0; addi a1, s1, 8; addi a2, s2, 6; li a3, 0; call .Lpx
-    mv      a0, s0; addi a1, s1, 17; addi a2, s2, 3; mv a3, s3; li a4, 0; li a5, 1; li a6, 126
-    call    .Ldraw_str_ex
-    lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp)
-    addi    sp, sp, 32
+    lhu     a5, CV_ACC(s0); li a3, 3; li t0, 14; bltu s3, t0, 1f; li a3, 4
+1:  addi    a1, s1, 1; add a2, s2, s3; sub a2, a2, a3; addi a2, a2, -1; mv a4, a3; mv a0, s0; call _cv_fill_rect
+    lhu     s4, CV_FG(s0); srli s5, s3, 1; li t0, 4; bgeu s5, t0, 2f; mv s5, t0
+2:  li      s6, 0
+3:  bgtu    s6, s5, 4f
+    mul     a0, s5, s5; mul t0, s6, s6; sub a0, a0, t0; call _ui_isqrt; sw a0, 0(sp)
+    addi    a1, s1, 2; add a1, a1, s6; add a2, s2, s3; addi a2, a2, -3; sub a2, a2, a0; mv a0, s0; mv a3, s4; call _cv_pset
+    lw      t0, 0(sp); addi a1, s1, 2; add a1, a1, t0; add a2, s2, s3; addi a2, a2, -3; sub a2, a2, s6; mv a0, s0; mv a3, s4; call _cv_pset
+    addi    s6, s6, 1; j 3b
+4:  addi    s5, s3, -3; li s6, 0
+5:  bgtu    s6, s5, 6f
+    mul     a0, s5, s5; mul t0, s6, s6; sub a0, a0, t0; call _ui_isqrt; sw a0, 0(sp)
+    addi    a1, s1, 2; add a1, a1, s6; add a2, s2, s3; addi a2, a2, -3; sub a2, a2, a0; mv a0, s0; mv a3, s4; call _cv_pset
+    lw      t0, 0(sp); addi a1, s1, 2; add a1, a1, t0; add a2, s2, s3; addi a2, a2, -3; sub a2, a2, s6; mv a0, s0; mv a3, s4; call _cv_pset
+    addi    s6, s6, 1; j 5b
+6:  lw      ra, 44(sp); lw s0, 40(sp); lw s1, 36(sp); lw s2, 32(sp); lw s3, 28(sp)
+    lw      s4, 24(sp); lw s5, 20(sp); lw s6, 16(sp); addi sp, sp, 48; ret
+
+/* _cv_hold_pill(ctx=a0, x=a1, y=a2, h=a3, label=a4) */
+_cv_hold_pill:
+    addi    sp, sp, -48
+    sw      ra, 44(sp); sw s0, 40(sp); sw s1, 36(sp); sw s2, 32(sp); sw s3, 28(sp)
+    sw      s4, 24(sp); sw s5, 20(sp); sw s6, 16(sp); sw s7, 12(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4
+    lbu     s5, CV_SCALE(s0); mv a0, s4; mv a1, s5; call _cv_utf8_width
+    li      t0, 5; mul s6, t0, s5       /* pad */
+    add     a3, s6, s3; add a3, a3, a0; add a3, a3, s6
+    lhu     t0, CV_W(s0); sub t0, t0, s1; ble a3, t0, 1f; mv a3, t0
+1:  lhu     a5, CV_FG(s0); lhu s7, CV_BG(s0)
+    lbu     t0, CV_MODE(s0); li t1, 1; bltu t0, t1, 2f; li t1, 2; bgtu t0, t1, 2f
+    lhu     a5, CV_ACC(s0); li s7, COL_TFT_DARKTXT
+2:  mv      a0, s0; mv a1, s1; mv a2, s2; mv a4, s3; call _cv_round_fill
+
+    addi    a3, s3, -4; li t0, 5; bgeu a3, t0, 3f; mv a3, t0
+3:  add     a1, s1, s6; sub a2, s3, a3; srli a2, a2, 1; add a2, s2, a2
+    mv      a0, s0; mv a4, a3; mv a5, s7; call _cv_stroke_round
+
+    li      a3, 3; li t0, 16; bgeu s3, t0, 4f; li a3, 1
+4:  addi    t1, s3, -4; li t0, 5; bgeu t1, t0, 5f; mv t1, t0
+5:  sub     a1, t1, a3; srli a1, a1, 1; add a1, a1, s1; add a1, a1, s6
+    sub     a2, s3, a3; srli a2, a2, 1; add a2, s2, a2
+    mv      a0, s0; mv a4, a3; mv a5, s7; call _cv_fill_rect
+
+    li      t0, 7; mul t0, t0, s5; sub a2, s3, t0; srli a2, a2, 1; add a2, s2, a2
+    add     a1, s1, s6; add a1, a1, s3
+    mv      a0, s0; mv a3, s4; mv a4, s7; call _cv_text_col
+
+    lw      ra, 44(sp); lw s0, 40(sp); lw s1, 36(sp); lw s2, 32(sp); lw s3, 28(sp)
+    lw      s4, 24(sp); lw s5, 20(sp); lw s6, 16(sp); lw s7, 12(sp); addi sp, sp, 48; ret
+
+/* _cv_progress(ctx=a0, x=a1, y=a2, w=a3, h=a4, done=a5, total=a6) */
+_cv_progress:
+    addi    sp, sp, -48
+    sw      ra, 44(sp); sw s0, 40(sp); sw s1, 36(sp); sw s2, 32(sp); sw s3, 28(sp)
+    sw      s4, 24(sp); sw s5, 20(sp); sw s6, 16(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4; mv s5, a5; mv s6, a6
+    lhu     a5, CV_FG(s0); call _cv_stroke_round
+    beqz    s6, .Lpg_dn
+    bleu    s5, s6, 1f; mv s5, s6
+1:  addi    t0, s3, -6; li t1, 1; ble t0, t1, .Lpg_dn
+    mul     a0, s5, t0; mulhu a1, s5, t0; mv a2, s6; call _rv_u64_div32
+    beqz    a0, .Lpg_dn
+    mv      a3, a0
+    addi    a4, s4, -6; li t0, 2; bge a4, t0, 2f; mv a4, t0
+2:  mv      a0, s0; addi a1, s1, 3; addi a2, s2, 3; lhu a5, CV_ACC(s0); call _cv_fill_rect
+.Lpg_dn:
+    lw      ra, 44(sp); lw s0, 40(sp); lw s1, 36(sp); lw s2, 32(sp); lw s3, 28(sp)
+    lw      s4, 24(sp); lw s5, 20(sp); lw s6, 16(sp); addi sp, sp, 48; ret
+
+/* _cv_dots(ctx=a0, y=a1, idx=a2, count=a3) */
+_cv_dots:
+    li      t0, 1; bleu a3, t0, .Ldt_ret
+    addi    sp, sp, -48
+    sw      ra, 44(sp); sw s0, 40(sp); sw s1, 36(sp); sw s2, 32(sp); sw s3, 28(sp)
+    sw      s4, 24(sp); sw s5, 20(sp); sw s6, 16(sp); sw s7, 12(sp)
+    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
+    li      s4, 8; li s5, 3
+    lhu     t0, CV_W(s0); li t1, 180; bltu t0, t1, 1f
+    li      s4, 13; li s5, 4
+1:  addi    t1, s3, -1; mul t1, t1, s4; addi t1, t1, 6; sub s6, t0, t1; srli s6, s6, 1
+    li      s7, 0
+.Ldt_lp:
+    bgeu    s7, s3, .Ldt_dn
+    bne     s7, s2, .Ldt_in
+    li      a3, 6; li t0, 13; bltu s4, t0, 2f; li a3, 9
+2:  mv      a0, s0; mv a1, s6; mv a2, s1; mv a4, s5; lhu a5, CV_ACC(s0); call _cv_fill_rect
+    j       .Ldt_nx
+.Ldt_in:
+    li      a3, 2; li t0, 13; bltu s4, t0, 3f; li a3, 3
+3:  lhu     a5, CV_FG(s0)
+    lbu     t0, CV_MODE(s0); li t1, 1; bltu t0, t1, 4f; li t1, 2; bgtu t0, t1, 4f
+    li      a5, COL_TFT_BAROFF
+4:  mv      a0, s0; addi a1, s6, 1; addi a2, s1, 1; mv a4, a3; call _cv_fill_rect
+.Ldt_nx:
+    add     s6, s6, s4; addi s7, s7, 1; j .Ldt_lp
+.Ldt_dn:
+    lw      ra, 44(sp); lw s0, 40(sp); lw s1, 36(sp); lw s2, 32(sp); lw s3, 28(sp)
+    lw      s4, 24(sp); lw s5, 20(sp); lw s6, 16(sp); lw s7, 12(sp); addi sp, sp, 48
+.Ldt_ret:
     ret
 
-.Ldots:
-    addi    sp, sp, -32
-    sw      ra, 28(sp); sw s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp)
-    mv      s0, a0; mv s1, a1; mv s2, a2
-    addi    t0, s2, -1; slli t0, t0, 3; addi t0, t0, 6
-    li      t1, 128; sub s3, t1, t0; srli s3, s3, 1
-    li      s4, 0
-1:  bge     s4, s2, 4f
-    bne     s4, s1, 2f
-    mv      a0, s0; mv a1, s3; li a2, 60; li a3, 6; li a4, 3; li a5, 1; call .Lfill_rect
-    j       3f
-2:  mv      a0, s0; addi a1, s3, 1; li a2, 61; li a3, 2; li a4, 2; li a5, 1; call .Lfill_rect
-3:  addi    s3, s3, 8; addi s4, s4, 1; j 1b
-4:  lw      ra, 28(sp); lw s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp)
-    addi    sp, sp, 32
-    ret
+_resolve_title:
+    li      t0, UI_PAGE_OTA_PROMPT; bne a2, t0, 1f; la a0, .Lt_ota_prompt; ret
+1:  li      t0, UI_PAGE_BLE_PIN;    bne a2, t0, 2f; la a0, .Lt_ble_pin; ret
+2:  li      t0, UI_PAGE_OTA_STATUS; bne a2, t0, 3f; la a0, .Lt_ota_status; ret
+3:  bnez    a2, 4f
+    addi    t0, a0, NODE_OFF_NAME; lbu t1, 0(t0); beqz t1, 4f
+    mv      a0, t0; ret
+4:  beqz    a1, 5f
+    li      t0, UI_COMP_PAGES; bgeu a2, t0, 6f
+    la      t0, .Lui_comp_titles; slli t1, a2, 2; add t0, t0, t1; lw a0, 0(t0); ret
+5:  li      t0, UI_RPTR_PAGES; bgeu a2, t0, 6f
+    la      t0, .Lui_rptr_titles; slli t1, a2, 2; add t0, t0, t1; lw a0, 0(t0); ret
+6:  la      a0, .Lt_ota_status; ret
 
-/* u32 mc_ui_render(const UiState *ui, const NodeState *node, u8 *fb1024) -> 1=rendered, 0=off */
+_ui_fmt_home_clock:
+    addi    sp, sp, -16; sw ra, 12(sp); sw s0, 8(sp); sw s1, 4(sp)
+    mv      s0, a0
+    la      t0, .Lw_ts_ctx; lw t0, 0(t0); beqz t0, 1f
+    lbu     t1, 17(t0); beqz t1, .Lufc_unk
+1:  lw      t2, NODE_OFF_RTC_SEC(a1); bnez t2, .Lufc_kn
+.Lufc_unk:
+    li      t0, '-'; sb t0, 0(s0); sb t0, 1(s0); sb t0, 3(s0); sb t0, 4(s0)
+    li      t0, ':'; sb t0, 2(s0); sb zero, 5(s0)
+    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); addi sp, sp, 16; ret
+.Lufc_kn:
+    li      t0, 86400; remu t2, t2, t0
+    la      t1, .Lw_tz_sec; lw t1, 0(t1); beqz t1, 2f
+    lw      t1, 0(t1); add t2, t2, t1
+    bgez    t2, 3f; add t2, t2, t0
+3:  blt     t2, t0, 2f; sub t2, t2, t0
+2:  li      t0, 3600; divu a1, t2, t0; remu t2, t2, t0
+    li      t0, 60;   divu s1, t2, t0
+    mv      a0, s0; call _fmt_2d
+    li      a1, ':'; call _fmt_chr
+    mv      a1, s1; call _fmt_2d
+    lw      ra, 12(sp); lw s0, 8(sp); lw s1, 4(sp); addi sp, sp, 16; ret
+
+/* ============================================================================
+ * Public Render Entrypoints:
+ *   mc_ui_render(UiState *ui=a0, const NodeState *node=a1, u8 *fb1024=a2) -> lit
+ *   mc_ui_render_surface(ui=a0, node=a1, now_ms=a2, buf=a3, mode_and_band=a4) -> lit
+ *   mc_ui_render_last_band(mode=a0, band_y0=a1, band_h=a2, buf=a3) -> lit
+ * ============================================================================ */
+.globl mc_ui_render_last_band
+.type mc_ui_render_last_band, @function
+mc_ui_render_last_band:
+    andi    t0, a0, 0xFF
+    slli    t1, a1, 8;  or t0, t0, t1
+    slli    t1, a2, 20; or a4, t0, t1
+    la      t0, g_ui_last_st;   lw a0, 0(t0)
+    la      t0, g_ui_last_node; lw a1, 0(t0)
+    la      t0, g_ui_last_ms;   lw a2, 0(t0)
+    j       mc_ui_render_surface
+.size mc_ui_render_last_band, .-mc_ui_render_last_band
+
 .globl mc_ui_render
 .type mc_ui_render, @function
 mc_ui_render:
-    beqz    a0, .Luir_off_null
-    beqz    a2, .Luir_off_null
-
-    mv      t0, a2
-    li      t1, 1024
-1:  sw      zero, 0(t0)
-    addi    t0, t0, 4
-    addi    t1, t1, -4
-    bnez    t1, 1b
-
-    lbu     t0, UI_SCREEN_MODE(a0)
-    li      t1, 2
-    beq     t0, t1, .Luir_off_null
-    bnez    t0, .Luir_draw
-    lw      t1, UI_LIT_UNTIL(a0)
-    beqz    t1, .Luir_draw
-    lw      t2, UI_LAST_NOW(a0)
-    bgeu    t2, t1, .Luir_off_null
-
-.Luir_draw:
-    addi    sp, sp, -144
-    sw      ra, 140(sp); sw s0, 136(sp); sw s1, 132(sp); sw s2, 128(sp)
-    sw      s3, 124(sp); sw s4, 120(sp); sw s5, 116(sp); sw s6, 112(sp)
-
-    mv      s0, a0                      /* ui */
-    mv      s1, a1                      /* node (nullable) */
-    mv      s2, a2                      /* fb1024 */
-
-    lbu     t0, UI_ROLE(s0)
-    bnez    t0, 2f
-    beqz    s1, 1f
-    lbu     t0, NODE_OFF_ROLE(s1)
-    bnez    t0, 2f
-1:  li      t0, MC_ADV_TYPE_REPEATER
-2:  li      s3, 0                       /* s3 = is_comp */
-    li      t1, MC_ADV_TYPE_CHAT
-    bne     t0, t1, 3f
-    li      s3, 1
-3:
-    lbu     s5, UI_PAGE_CNT(s0)
-    bnez    s5, 4f
-    li      s5, 5
-    beqz    s3, 4f
-    li      s5, 6
-4:  lbu     s4, UI_PAGE_IDX(s0)
-    bltu    s4, s5, 5f
-    li      s4, 0
-5:  lbu     t0, 28(s0)
-    li      t1, 0xFE
-    bne     t0, t1, 6f
-    li      s4, 6
-6:
-    /* Header: clean flush-left title + BLE (Companion) + flush-right Volts */
-    beqz    s3, 11f
-    mv      a0, s2; li a1, 90; li a2, 0; call .Licon_ble
-11:
-    li      s6, 4050
-    beqz    s1, 12f
-    lhu     t0, NODE_OFF_BATT_MV(s1)
-    beqz    t0, 12f
-    mv      s6, t0
-12: mv      a0, sp; mv a1, s6; li a2, 0; call .Lfmt_volts
-    mv      a0, s2; li a1, 127; li a2, 2; mv a3, sp; call .Lstr_right
-
-    /* Resolve title flush-left at x=1 */
-    li      t0, 6; beq s4, t0, .Lr_t_ota
-    bnez    s4, .Lr_t_tbl
-    beqz    s1, .Lr_t_tbl
-    addi    a3, s1, NODE_OFF_NAME
-    lbu     t0, 0(a3); bnez t0, .Lr_t_draw
-.Lr_t_tbl:
-    li      t1, 5; beqz s3, 16f; li t1, 6
-16: mv      t2, s4; bltu t2, t1, 17f; li t2, 0
-17: la      t0, .Lui_rptr_titles; beqz s3, 13f; la t0, .Lui_comp_titles
-13: slli    t2, t2, 2; add t0, t0, t2; lw a3, 0(t0)
-    j       .Lr_t_draw
-.Lr_t_ota:
-    la      a3, .Lt_ota
-.Lr_t_draw:
-    mv      a0, s2
-    li      a1, 1; li a6, 96
-    beqz    s3, 14f
-    li      a6, 88
-14: li      a2, 2; li a4, 1; li a5, 1; call .Ldraw_str_ex
-
-    /* Full horizontal divider at y=10 + page share bar at y=11 */
-    mv      a0, s2; li a1, 0; li a2, 10; li a3, 128; li a4, 1; li a5, 1; call .Lfill_rect
-    li      t0, 6; bgeu s4, t0, 15f
-    slli    t0, s4, 7; divu a1, t0, s5
-    addi    t0, s4, 1; slli t0, t0, 7; divu t1, t0, s5
-    sub     a3, t1, a1
-    mv      a0, s2; li a2, 11; li a4, 1; li a5, 1; call .Lfill_rect
-15:
-    li      t0, 6; beq s4, t0, .Lr_ota
-    beqz    s3, .Lr_rptr
-
-    beqz    s4, .Lr_cp0
-    li      t0, 1; beq s4, t0, .Lr_cp1
-    li      t0, 2; beq s4, t0, .Lr_nb
-    li      t0, 3; beq s4, t0, .Lr_radio
-    li      t0, 4; beq s4, t0, .Lr_gps
-    j       .Lr_adv
-
-.Lr_cp0: /* Companion Home: optional 2x Clock (ui.show_clock=1) or calm Envelope + 2x Unread */
-    la      t0, g_comp_ui_show_clock
-    beqz    t0, .Lr_cp0_noclk
-    lbu     t0, 0(t0)
-    beqz    t0, .Lr_cp0_noclk
-
-    mv      a0, sp; mv a1, s1; call .Lrv_fmt_home_clk
-    mv      a0, s2; li a1, 34; li a2, 17; mv a3, sp; li a4, 1; li a5, 2; li a6, 126; call .Ldraw_str_ex
-    lbu     s6, 29(s0)
-    mv      a0, s2; li a1, 49; li a2, 41; mv a3, s6; call .Licon_env
-    mv      a0, sp; mv a1, s6; call .Lfmt_u32
-    mv      a0, s2; li a1, 70; li a2, 42; mv a3, sp; call .Lstr_fg
-    j       .Lr_dots
-
-.Lr_cp0_noclk:
-    lbu     s6, 29(s0)
-    bnez    s6, 1f; li s6, 3
-1:  mv      a0, s2; li a1, 43; li a2, 27; mv a3, s6; call .Licon_env
-    mv      a0, sp; mv a1, s6; call .Lfmt_u32
-    mv      a0, s2; li a1, 75; li a2, 28; mv a3, sp; li a4, 1; li a5, 2; li a6, 126; call .Ldraw_str_ex
-    j       .Lr_dots
-
-.Lr_cp1:
-    mv      a0, s2; li a1, 2; li a2, 15; la a3, .Ls_def_chan; call .Lstr_fg
-    mv      a0, s2; li a1, 126; li a2, 15; la a3, .Ls_2m; call .Lstr_right
-    mv      a0, s2; li a1, 0; li a2, 27; li a3, 2; li a4, 22; li a5, 1; call .Lfill_rect
-    mv      a0, s2; li a1, 5; li a2, 27; la a3, .Ls_def_msg1; call .Lstr_fg
-    mv      a0, s2; li a1, 5; li a2, 39; la a3, .Ls_def_msg2; call .Lstr_fg
-    j       .Lr_dots
-
-.Lr_nb:
-    beqz    s1, .Lr_nb_empty
-    lw      s6, NODE_OFF_NEIGHBOR_COUNT(s1)
-    beqz    s6, .Lr_nb_empty
-    li      t0, 3; bleu s6, t0, 1f; mv s6, t0
-1:  li      t6, 0
-.Lr_nb_lp:
-    bgeu    t6, s6, .Lr_dots
-    sw      t6, 92(sp)
-    li      t0, NEIGHBOR_STRIDE; mul t0, t6, t0
-    add     t1, s1, t0; addi t1, t1, NODE_OFF_NEIGHBORS
-    sw      t1, 88(sp)
-    mv      a0, sp; li a1, '#'; call .Lfmt_chr
-    lw      a1, 88(sp); li a2, 2; call .Lfmt_hex
-    addi    a0, sp, 48
-    lw      t1, 88(sp); lb a1, 36(t1); call .Lfmt_snr_q4
-    la      a1, .Ls_db_sp; call .Lfmt_cstr
-    lw      t6, 92(sp)
-    li      t0, 12; mul a1, t6, t0; addi a1, a1, 16
-    mv      a0, s2; mv a2, sp; addi a3, sp, 48; call .Lkv_row
-    lw      t6, 92(sp); addi t6, t6, 1; j .Lr_nb_lp
-.Lr_nb_empty:
-    mv      a0, s2; li a1, 64; li a2, 31; la a3, .Ls_pusto; call .Lstr_ctr
-    j       .Lr_dots
-
-.Lr_radio: /* Companion Radio (Exclusive place for Freq/Power/SF/BW/CR/RSSI) */
-    mv      a0, sp; li a1, 868731000
-    beqz    s1, 1f; lw t0, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s1); beqz t0, 1f; mv a1, t0
-1:  call    .Lfmt_freq_mhz; la a1, .Ls_sp_mhz; call .Lfmt_cstr
-    addi    a0, sp, 48; li a1, 22
-    beqz    s1, 2f; lb a1, (NODE_OFF_RADIO + RCFG_OFF_TX_POWER)(s1)
-2:  call    .Lfmt_i32; la a1, .Ls_sp_dbm; call .Lfmt_cstr
-    mv      a0, s2; li a1, 15; mv a2, sp; addi a3, sp, 48; call .Lkv_row
-
-    mv      a0, sp; la a1, .Ls_sf; call .Lfmt_cstr
-    li      a1, 7; beqz s1, 3f; lbu t0, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1); beqz t0, 3f; mv a1, t0
-3:  call    .Lfmt_u32; la a1, .Ls_dot_bw; call .Lfmt_cstr
-    li      a1, 62500; beqz s1, 4f; lw t0, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s1); beqz t0, 4f; mv a1, t0
-4:  call    .Lfmt_bw_khz; la a1, .Ls_dot_cr; call .Lfmt_cstr
-    li      a1, 5; beqz s1, 5f; lbu t0, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1); beqz t0, 5f; mv a1, t0
-5:  call    .Lfmt_u32
-    mv      a0, s2; li a1, 1; li a2, 27; mv a3, sp; call .Lstr_fg
-
-    addi    a0, sp, 48; li a1, 0; beqz s1, 6f; lw a1, NODE_OFF_RX_COUNT(s1)
-6:  call    .Lfmt_u32; li a1, '/'; call .Lfmt_chr
-    li      a1, 0; beqz s1, 7f; lw a1, NODE_OFF_TX_COUNT(s1)
-7:  call    .Lfmt_u32
-    mv      a0, s2; li a1, 39; la a2, .Ls_rssi_rxtx_s; addi a3, sp, 48; call .Lkv_row
-    j       .Lr_dots
-
-.Lr_gps:
-    mv      a0, s2; li a1, 15; li a2, 17; la a3, .Ls_gps_fix; call .Lstr_fg
-    mv      a0, sp
-    li      a1, 54987650; beqz s1, 1f; lw t0, NODE_OFF_LAT(s1); beqz t0, 1f; mv a1, t0
-1:  call    .Lfmt_udeg; li a1, ','; call .Lfmt_chr; li a1, ' '; call .Lfmt_chr
-    li      a1, 73368800; beqz s1, 2f; lw t0, NODE_OFF_LON(s1); beqz t0, 2f; mv a1, t0
-2:  call    .Lfmt_udeg
-    mv      a0, s2; li a1, 1; li a2, 31; mv a3, sp; call .Lstr_fg
-    mv      a0, s2; li a1, 0; li a2, 49; la a3, .Ls_act_gps; call .Lhold_pill
-    j       .Luir_done
-
-.Lr_adv:
-    mv      a0, s2; li a1, 14; li a2, 17; la a3, .Ls_adv_local; call .Lstr_fg
-    mv      a0, s2; li a1, 14; li a2, 29; la a3, .Ls_adv_0hop; call .Lstr_fg
-    mv      a0, s2; li a1, 0; li a2, 49; la a3, .Ls_act_send; call .Lhold_pill
-    j       .Luir_done
-
-.Lr_rptr:
-    beqz    s4, .Lr_rp0
-    li      t0, 1; beq s4, t0, .Lr_nb
-    li      t0, 2; beq s4, t0, .Lr_rp2
-    li      t0, 3; beq s4, t0, .Lr_rp3
-    j       .Lr_rp4
-
-.Lr_rp0: /* Repeater Home: Node Passport (ID #3FA2, Uptime, Build OMCASM v1.18) */
-    addi    a0, sp, 48; li a1, '#'; call .Lfmt_chr
-    beqz    s1, 1f
-    addi    a1, s1, NODE_OFF_PUB_KEY; li a2, 2; call .Lfmt_hex; j 2f
-1:  la      a1, .Ls_def_idhex; call .Lfmt_cstr
-2:  mv      a0, s2; li a1, 16; la a2, .Ls_lbl_id; addi a3, sp, 48; call .Lkv_row
-
-    li      a1, 264000000
-    beqz    s1, 3f; lw t0, NODE_OFF_UPTIME_MS(s1); beqz t0, 3f; mv a1, t0
-3:  addi    a0, sp, 48; call .Lfmt_uptime
-    mv      a0, s2; li a1, 29; la a2, .Ls_lbl_up; addi a3, sp, 48; call .Lkv_row
-
-    mv      a0, s2; li a1, 42; la a2, .Ls_lbl_fw; la a3, .Ls_fw_passport; call .Lkv_row
-    j       .Lr_dots
-
-.Lr_rp2:
-    addi    a0, sp, 48; li a1, 0; beqz s1, 1f; lw a1, NODE_OFF_RX_COUNT(s1)
-1:  call    .Lfmt_u32; mv a0, s2; li a1, 15; la a2, .Ls_lbl_rx; addi a3, sp, 48; call .Lkv_row
-    addi    a0, sp, 48; li a1, 0; beqz s1, 2f; lw a1, NODE_OFF_TX_COUNT(s1)
-2:  call    .Lfmt_u32; mv a0, s2; li a1, 26; la a2, .Ls_lbl_tx; addi a3, sp, 48; call .Lkv_row
-    addi    a0, sp, 48; li a1, 0; beqz s1, 3f; lw a1, NODE_OFF_FWD_COUNT(s1)
-3:  call    .Lfmt_u32; mv a0, s2; li a1, 37; la a2, .Ls_lbl_fwd; addi a3, sp, 48; call .Lkv_row
-    addi    a0, sp, 48; li a1, 0; beqz s1, 4f; lw a1, NODE_OFF_ERR_COUNT(s1)
-4:  call    .Lfmt_u32; mv a0, s2; li a1, 48; la a2, .Ls_lbl_crc; addi a3, sp, 48; call .Lkv_row
-    j       .Lr_dots
-
-.Lr_rp3: /* Repeater Radio (ONLY place for Freq, SF/CR/BW, TX dBm & Noise) */
-    mv      a0, sp; li a1, 868731000
-    beqz    s1, 1f; lw t0, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s1); beqz t0, 1f; mv a1, t0
-1:  call    .Lfmt_freq_mhz
-    mv      a0, s2; li a1, 1; li a2, 15; mv a3, sp; li a4, 1; li a5, 2; li a6, 100; call .Ldraw_str_ex
-    addi    a1, a0, 2; mv a0, s2; li a2, 21; la a3, .Ls_mhz; call .Lstr_fg
-
-    mv      a0, sp; la a1, .Ls_sf; call .Lfmt_cstr
-    li      a1, 7; beqz s1, 2f; lbu t0, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1); beqz t0, 2f; mv a1, t0
-2:  call    .Lfmt_u32; la a1, .Ls_dot_cr; call .Lfmt_cstr
-    li      a1, 5; beqz s1, 3f; lbu t0, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1); beqz t0, 3f; mv a1, t0
-3:  call    .Lfmt_u32; la a1, .Ls_dot_bw; call .Lfmt_cstr
-    li      a1, 62500; beqz s1, 4f; lw t0, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s1); beqz t0, 4f; mv a1, t0
-4:  call    .Lfmt_bw_khz
-    mv      a0, s2; li a1, 1; li a2, 33; mv a3, sp; call .Lstr_fg
-
-    mv      a0, sp; li a1, 22
-    beqz    s1, 5f; lb a1, (NODE_OFF_RADIO + RCFG_OFF_TX_POWER)(s1)
-5:  call    .Lfmt_i32; la a1, .Ls_sp_dbm; call .Lfmt_cstr
-    mv      a0, s2; li a1, 45; mv a2, sp; la a3, .Ls_noise_112; call .Lkv_row
-    j       .Lr_dots
-
-.Lr_rp4: /* Repeater System / Power Saving (NO Batt V, NO Uptime!) */
-    mv      a0, s2; li a1, 16; la a2, .Ls_lbl_powersave; la a3, .Ls_val_sleep_full; call .Lkv_row
-    mv      a0, s2; li a1, 30; la a2, .Ls_lbl_duty; la a3, .Ls_val_duty10; call .Lkv_row
-    mv      a0, s2; li a1, 0; li a2, 49; la a3, .Ls_act_ble_win; call .Lhold_pill
-    j       .Luir_done
-
-.Lr_ota:
-    mv      a0, s2; li a1, 15; la a2, .Ls_ota_hdr; la a3, .Ls_83pct; call .Lkv_row
-    mv      a0, s2; li a1, 0; li a2, 28; li a3, 128; li a4, 12; li a5, 1; call .Lstroke_round
-    mv      a0, s2; li a1, 3; li a2, 31; li a3, 101; li a4, 6; li a5, 1; call .Lfill_rect
-    mv      a0, s2; li a1, 45; la a2, .Ls_39_47kb; la a3, .Ls_omcasm; call .Lkv_row
-
-.Lr_dots:
-    mv      a0, s2; mv a1, s4; mv a2, s5
-    bltu    a1, a2, 1f; addi a1, a2, -1
-1:  call    .Ldots
-
-.Luir_done:
-    li      a0, 1
-    lw      ra, 140(sp); lw s0, 136(sp); lw s1, 132(sp); lw s2, 128(sp)
-    lw      s3, 124(sp); lw s4, 120(sp); lw s5, 116(sp); lw s6, 112(sp)
-    addi    sp, sp, 144
-    ret
-
-.Luir_off_null:
-    li      a0, 0
-    ret
+    beqz    a0, .Lsrf_ret0
+    mv      a3, a2                      /* fb1024 */
+    lw      a2, UI_LAST_NOW(a0)         /* now_ms */
+    la      t0, g_ui_last_st;   sw a0, 0(t0)
+    la      t0, g_ui_last_node; sw a1, 0(t0)
+    la      t0, g_ui_last_ms;   sw a2, 0(t0)
+    li      a4, 0                       /* mode 0: 128x64 OLED */
+    j       mc_ui_render_surface
+.Lsrf_ret0:
+    li      a0, 0; ret
 .size mc_ui_render, .-mc_ui_render
 
-.section .rodata.ui_fonts, "a", @progbits
+.globl mc_ui_render_surface
+.type mc_ui_render_surface, @function
+mc_ui_render_surface:
+    /* Stack layout (224B, 16B aligned):
+     *   [sp+0..31]    CvCtx (32B) -> s5 = sp
+     *   [sp+32..79]   str_buf1 (48B)
+     *   [sp+80..127]  str_buf2 (48B)
+     *   [sp+128]      ota_state
+     *   [sp+132]      msg_from / done_tmp
+     *   [sp+136]      msg_text / total_tmp
+     *   [sp+140]      scratch / msg_ts / ver_ptr
+     *   [sp+176..220] saved s0..s10, ra
+     */
+    addi    sp, sp, -224
+    sw      ra, 220(sp); sw s0, 216(sp); sw s1, 212(sp); sw s2, 208(sp)
+    sw      s3, 204(sp); sw s4, 200(sp); sw s5, 196(sp); sw s6, 192(sp)
+    sw      s7, 188(sp); sw s8, 184(sp); sw s9, 180(sp); sw s10, 176(sp)
+
+    beqz    a0, .Lsrf_dark
+    beqz    a1, .Lsrf_dark
+    beqz    a3, .Lsrf_dark
+
+    mv      s0, a0                      /* ui */
+    mv      s1, a1                      /* node */
+    mv      s2, a2                      /* now_ms */
+    mv      s3, a3                      /* buf */
+    mv      s4, a4                      /* mode_and_band */
+    mv      s5, sp                      /* &ctx */
+
+    li      t1, 0; la t0, .Lw_ota_state; lw t0, 0(t0); beqz t0, 1f; lbu t1, 0(t0)
+1:  sw      t1, 128(sp)
+
+    sw      s3, CV_BUF(s5)
+    andi    t0, s4, 0xFF
+    sb      t0, CV_MODE(s5)
+    li      t1, 1; sb t1, CV_SCALE(s5)
+
+    li      t1, 1; beq t0, t1, .Lsrf_m1
+    li      t1, 2; beq t0, t1, .Lsrf_m2
+    li      t1, 3; beq t0, t1, .Lsrf_m3
+    li      t1, 4; beq t0, t1, .Lsrf_m4
+    li      t1, 128; li t2, 64; li t3, 0; j .Lsrf_gm
+.Lsrf_m1:
+    li      t1, 160; li t2, 80; li t3, 320; j .Lsrf_gm
+.Lsrf_m2:
+    li      t1, 240; li t2, 135; li t3, 480; j .Lsrf_gm
+.Lsrf_m3:
+    li      t1, 200; li t2, 200; li t3, 25; j .Lsrf_gm
+.Lsrf_m4:
+    li      t1, 250; li t2, 122; li t3, 32
+.Lsrf_gm:
+    sh      t1, CV_W(s5); sh t1, CV_XMAX(s5); sh t2, CV_H(s5); sh t3, CV_STRIDE(s5)
+
+    srli    t4, s4, 8;  li t6, 0xFFF; and t4, t4, t6    /* band_y0 */
+    srli    t5, s4, 20; and t5, t5, t6                  /* band_h */
+    bnez    t5, 2f; mv t5, t2
+2:  add     t6, t4, t5
+    bleu    t6, t2, 3f; mv t6, t2
+3:  sh      t4, CV_BY0(s5); sh t6, CV_BY1(s5)
+    sub     t5, t6, t4
+
+    /* Clear buffer */
+    bnez    t0, .Lsrf_cl_lin
+    mv      t1, s3; li t2, 256
+4:  sw      zero, 0(t1); addi t1, t1, 4; addi t2, t2, -1; bnez t2, 4b
+    j       .Lsrf_chk
+.Lsrf_cl_lin:
+    li      t6, 3; bgeu t0, t6, .Lsrf_cl_epd
+    mul     t2, t5, t3; mv t1, s3
+5:  blez    t2, .Lsrf_chk; sb zero, 0(t1); addi t1, t1, 1; addi t2, t2, -1; j 5b
+.Lsrf_cl_epd:
+    mul     t2, t5, t3; mv t1, s3; li t4, 0xFF
+6:  blez    t2, .Lsrf_chk; sb t4, 0(t1); addi t1, t1, 1; addi t2, t2, -1; j 6b
+
+.Lsrf_chk:
+    la      t0, .Lw_ble_active; lw t0, 0(t0); beqz t0, 7f
+    lw      t0, 0(t0); bnez t0, .Lsrf_lit
+7:  lw      t0, 128(sp); bnez t0, .Lsrf_lit
+
+    lbu     t0, UI_SCREEN_MODE(s0)
+    li      t1, 2; beq t0, t1, .Lsrf_dark
+    li      t1, 1; bne t0, t1, 8f
+    lbu     t1, UI_MANUAL_OFF(s0); bnez t1, .Lsrf_dark
+    j       .Lsrf_lit
+8:  lw      t1, UI_LIT_UNTIL(s0)
+    beqz    t1, .Lsrf_lit               /* RV32 fresh-boot lit convention when lit_until==0 */
+    bgeu    s2, t1, .Lsrf_dark
+
+.Lsrf_lit:
+    lbu     s6, UI_PAGE_IDX(s0)         /* s6 = page_idx */
+    lw      t0, 128(sp); bnez t0, 9f
+    lbu     t0, UI_ALERT_CODE(s0); li t1, 0xFE; beq t0, t1, 9f
+    beqz    s6, 9f
+    la      t0, g_rv_last_press_ms; lw t0, 0(t0)
+    bleu    s2, t0, 9f
+    sub     t0, s2, t0; li t1, UI_HOME_AFTER_MS
+    bltu    t0, t1, 9f
+    li      s6, 0; sb zero, UI_PAGE_IDX(s0)
+9:
+    /* Role: check UI_ROLE(ui) first (for RV32 test_rs_ext.S!), fallback node->role */
+    lbu     t0, UI_ROLE(s0)
+    bnez    t0, 10f
+    lbu     t0, NODE_OFF_ROLE(s1)
+10: li      s7, 0                       /* s7 = is_comp */
+    li      t1, MC_ADV_TYPE_CHAT
+    bne     t0, t1, 11f; li s7, 1
+11: li      s8, UI_RPTR_PAGES           /* s8 = page_cnt */
+    beqz    s7, 12f; li s8, UI_COMP_PAGES
+12:
+    la      t0, .Lw_ble_active; lw t0, 0(t0); beqz t0, 13f
+    lw      t0, 0(t0); beqz t0, 13f
+    li      s6, UI_PAGE_BLE_PIN; j .Lsrf_pal
+13: lw      t0, 128(sp)
+    li      t1, OTA_UI_PROMPT; bne t0, t1, 14f
+    li      s6, UI_PAGE_OTA_PROMPT; j .Lsrf_pal
+14: bnez    t0, .Lsrf_fota
+    lbu     t0, UI_ALERT_CODE(s0); li t1, 0xFE; beq t0, t1, .Lsrf_fota
+    bltu    s6, s8, .Lsrf_pal; li s6, 0; j .Lsrf_pal
+.Lsrf_fota:
+    li      s6, UI_PAGE_OTA_STATUS
+
+.Lsrf_pal:
+    /* Sync Companion unread count from g_ui_msg_count vs g_ui_msg_seen */
+    beqz    s7, .Lsrf_pal_go
+    la      t0, .Lw_msg_count; lw t0, 0(t0); beqz t0, .Lsrf_pal_go
+    lw      t1, 0(t0)
+    la      t2, .Lw_msg_seen;  lw t2, 0(t2)
+    lw      t3, 0(t2)
+    bleu    t3, t1, 1f; li t3, 0
+1:  li      t4, 1; bne s6, t4, 2f; mv t3, t1
+2:  sw      t3, 0(t2)
+    sub     t1, t1, t3
+    li      t4, 99; bleu t1, t4, 3f; mv t1, t4
+3:  sb      t1, UI_UNREAD(s0)
+.Lsrf_pal_go:
+    lbu     t0, CV_MODE(s5)
+    li      t1, 1; bltu t0, t1, .Lsrf_p1b
+    li      t1, 2; bgtu t0, t1, .Lsrf_p1b
+
+    li      t1, COL_TFT_FG;     sh t1, CV_FG(s5)
+    li      t1, COL_TFT_BG;     sh t1, CV_BG(s5)
+    li      t1, COL_TFT_DIM;    sh t1, CV_DIM(s5)
+    li      t1, COL_TFT_CARDBG; sh t1, CV_CARDBG(s5)
+    li      t1, COL_TFT_CARDBD; sh t1, CV_CARDBD(s5)
+    li      t1, COL_TFT_RPTR; beqz s7, 15f; li t1, COL_TFT_COMP
+15: li      t2, UI_PAGE_OTA_STATUS; beq s6, t2, 16f
+    li      t2, UI_PAGE_OTA_PROMPT; bne s6, t2, 17f
+16: li      t1, COL_TFT_AMBER
+    lw      t2, 128(sp); li t3, OTA_UI_ERROR; bne t2, t3, 17f; li t1, COL_TFT_RED
+17: sh      t1, CV_ACC(s5)
+
+    mv      a0, s5; li a1, 0; li a2, 0; lhu a3, CV_W(s5); lhu a4, CV_H(s5); li a5, COL_TFT_BG
+    call    _cv_fill_rect
+    j       .Lsrf_route
+
+.Lsrf_p1b:
+    li      t1, 1
+    sh      t1, CV_FG(s5); sh zero, CV_BG(s5); sh t1, CV_ACC(s5)
+    sh      t1, CV_DIM(s5); sh zero, CV_CARDBG(s5); sh t1, CV_CARDBD(s5)
+
+.Lsrf_route:
+    lbu     t0, CV_MODE(s5)
+    beqz    t0, .Llay_oled128
+    li      t1, 1; beq t0, t1, .Llay_tft160
+    j       .Llay_large
+
+/* ============================================================================
+ * LAYOUT A: Monochrome OLED 128x64 (mode 0)
+ * ============================================================================ */
+.Llay_oled128:
+    lhu     s9, NODE_OFF_BATT_MV(s1)
+    beqz    s7, 1f
+    li      t0, UI_PAGE_OTA_STATUS; bgeu s6, t0, 1f
+    li      a1, 120; beqz s9, 11f; li a1, 90
+11: mv      a0, s5; li a2, 0; li a3, 0; call _cv_icon_ble
+1:  beqz    s9, 2f
+    addi    a0, sp, 32; mv a1, s9; li a2, 0; call _fmt_volts
+    mv      a0, s5; li a1, 127; li a2, 2; addi a3, sp, 32; li a4, 1; call _cv_right_col
+2:  mv      a0, s1; mv a1, s7; mv a2, s6; call _resolve_title
+    mv      a3, a0
+    li      t0, 96
+    beqz    s7, 3f
+    li      t1, UI_PAGE_OTA_STATUS; bgeu s6, t1, 3f
+    li      t0, 88
+3:  bnez    s9, 31f; addi t0, t0, 28
+31: sh      t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 1; li a2, 2; call _cv_text_fg
+    li      t0, 128; sh t0, CV_XMAX(s5)
+
+    mv      a0, s5; li a1, 0; li a2, 128; li a3, 10; li a4, 1; call _cv_hline
+    li      t0, UI_PAGE_OTA_STATUS; bgeu s6, t0, 4f
+    slli    a1, s6, 7; divu a1, a1, s8
+    addi    a2, s6, 1; slli a2, a2, 7; divu a2, a2, s8
+    mv      a0, s5; li a3, 11; li a4, 1; call _cv_hline
+4:
+    li      t0, UI_PAGE_OTA_PROMPT; beq s6, t0, .Loled_ota_prompt
+    li      t0, UI_PAGE_BLE_PIN;    beq s6, t0, .Loled_ble_pin
+    li      t0, UI_PAGE_OTA_STATUS; beq s6, t0, .Loled_ota_status
+    beqz    s7, .Loled_rptr
+    beqz    s6, .Loled_cp0
+    li      t0, 1; beq s6, t0, .Loled_cp1
+    li      t0, 2; beq s6, t0, .Loled_nb
+    li      t0, 3; beq s6, t0, .Loled_radio
+    li      t0, 4; beq s6, t0, .Loled_gps
+    j       .Loled_adv
+
+.Loled_cp0:
+    la      t0, .Lw_show_clk; lw t0, 0(t0); beqz t0, .Loled_cp0_nc
+    lbu     t0, 0(t0); beqz t0, .Loled_cp0_nc
+
+    addi    a0, sp, 32; mv a1, s1; call _ui_fmt_home_clock
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 64; li a2, 17; addi a3, sp, 32; li a4, 1; call _cv_center_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
+
+    mv      a0, s5; li a1, 49; li a2, 40; li a3, 12; li a4, 8; lbu a5, UI_UNREAD(s0); call _cv_icon_env
+    addi    a0, sp, 80; lbu a1, UI_UNREAD(s0); call _fmt_u32_p
+    mv      a0, s5; li a1, 66; li a2, 41; addi a3, sp, 80; call _cv_text_fg
+    j       .Loled_dots
+
+.Loled_cp0_nc:
+    mv      a0, s5; li a1, 43; li a2, 27; li a3, 24; li a4, 16; lbu a5, UI_UNREAD(s0); call _cv_icon_env
+    addi    a0, sp, 32; lbu a1, UI_UNREAD(s0); call _fmt_u32_p
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 75; li a2, 28; addi a3, sp, 32; call _cv_text_fg
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    j       .Loled_dots
+
+.Loled_cp1:
+    li      a0, 0; addi a1, sp, 132; addi a2, sp, 136; addi a3, sp, 140; call _ui_get_msg
+    beqz    a0, .Loled_msg_emp
+    addi    a0, sp, 80; mv a1, s1; lw a2, 140(sp); call _fmt_msg_ts
+    mv      a0, s5; li a1, 126; li a2, 15; addi a3, sp, 80; li a4, 1; call _cv_right_col
+    li      t0, 98; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 2; li a2, 15; lw a3, 132(sp); call _cv_text_fg
+    li      t0, 128; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 0; li a2, 27; li a3, 2; li a4, 22; li a5, 1; call _cv_fill_rect
+    mv      a0, s5; li a1, 5; li a2, 27; li a3, 122; li a4, (12 | (2 << 16)); lw a5, 136(sp); call _cv_draw_wrapped
+    j       .Loled_dots
+.Loled_msg_emp:
+    mv      a0, s5; li a1, 55; li a2, 18; li a3, 18; li a4, 12; li a5, 0; call _cv_icon_env
+    mv      a0, s5; li a1, 64; li a2, 37; la a3, .Ls_no_msgs; li a4, 1; call _cv_center_col
+    j       .Loled_dots
+
+.Loled_nb:
+    lw      s9, NODE_OFF_NEIGHBOR_COUNT(s1)
+    bnez    s9, 1f
+    mv      a0, s5; li a1, 64; li a2, 31; la a3, .Ls_pusto; li a4, 1; call _cv_center_col
+    j       .Loled_dots
+1:  li      t0, 3; bleu s9, t0, 2f; mv s9, t0
+2:  li      s10, 0
+3:  bgeu    s10, s9, .Loled_dots
+    mv      a0, s1; mv a1, s10; addi a2, sp, 32; addi a3, sp, 80; li a4, 0; call _fmt_nbr_entry
+    li      t0, 12; mul a3, s10, t0; addi a3, a3, 16
+    mv      a0, s5; li a1, 2; li a2, 126; addi a4, sp, 32; addi a5, sp, 80; call _cv_kv_row
+    addi    s10, s10, 1; j 3b
+
+.Loled_radio:
+    addi    a0, sp, 32; lw a1, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s1); call _fmt_freq_mhz
+    la      a1, .Ls_sp_mhz; call _fmt_cstr
+    addi    a0, sp, 80; lb a1, (NODE_OFF_RADIO + RCFG_OFF_TX_POWER)(s1); call _fmt_i32_p
+    la      a1, .Ls_sp_dbm; call _fmt_cstr
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 15; addi a4, sp, 32; addi a5, sp, 80; call _cv_kv_row
+
+    addi    a0, sp, 32; la a1, .Ls_sf; call _fmt_cstr
+    lbu     a1, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1); call _fmt_u32_p
+    la      a1, .Ls_dot_bw; call _fmt_cstr
+    lw      a1, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s1); call _fmt_bw_khz
+    la      a1, .Ls_dot_cr; call _fmt_cstr
+    lbu     a1, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 1; li a2, 27; addi a3, sp, 32; call _cv_text_fg
+
+    addi    a0, sp, 32; mv a1, s1; li a2, 0; call _fmt_rssi_lbl
+    addi    a0, sp, 80; lw a1, NODE_OFF_RX_COUNT(s1); call _fmt_u32_p
+    li      a1, '/'; call _fmt_chr; lw a1, NODE_OFF_TX_COUNT(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 39; addi a4, sp, 32; addi a5, sp, 80; call _cv_kv_row
+    j       .Loled_dots
+
+.Loled_gps:
+    mv      a0, s5; li a1, 1; li a2, 15; li a3, 10; call _cv_sat
+    mv      a0, s1; addi a1, sp, 80; call _ui_gps_info
+    mv      s9, a0
+    mv      a0, s5; li a1, 15; li a2, 17; addi a3, sp, 80; call _cv_text_fg
+    li      t0, 1; beq s9, t0, 1f
+    li      t0, 2; beq s9, t0, 2f
+    mv      a0, s5; li a1, 1; li a2, 31; la a3, .Ls_gps_wait; call _cv_text_fg; j 3f
+2:  mv      a0, s5; li a1, 1; li a2, 31; la a3, .Ls_gps_pwr_off; call _cv_text_fg
+    mv      a0, s5; li a1, 0; li a2, 49; li a3, 13; la a4, .Ls_act_gps_on; call _cv_hold_pill
+    j       .Lsrf_ok
+1:  addi    a0, sp, 32; lw a1, NODE_OFF_LAT(s1); call _fmt_udeg
+    li      a1, ','; call _fmt_chr; li a1, ' '; call _fmt_chr
+    lw      a1, NODE_OFF_LON(s1); call _fmt_udeg
+    mv      a0, s5; li a1, 1; li a2, 31; addi a3, sp, 32; call _cv_text_fg
+3:  mv      a0, s5; li a1, 0; li a2, 49; li a3, 13; la a4, .Ls_act_gps; call _cv_hold_pill
+    j       .Lsrf_ok
+
+.Loled_adv:
+    mv      a0, s5; li a1, 16; li a2, 25; li a3, 10; li a4, 0; call _cv_icon_beacon
+    mv      a0, s5; li a1, 34; li a2, 17; la a3, .Ls_adv_local; call _cv_text_fg
+    mv      a0, s5; li a1, 34; li a2, 29; la a3, .Ls_adv_0hop;  call _cv_text_fg
+    mv      a0, s5; li a1, 0;  li a2, 49; li a3, 13; la a4, .Ls_act_send; call _cv_hold_pill
+    j       .Lsrf_ok
+
+.Loled_rptr:
+    beqz    s6, .Loled_rp0
+    li      t0, 1; beq s6, t0, .Loled_nb
+    li      t0, 2; beq s6, t0, .Loled_rp2
+    li      t0, 3; beq s6, t0, .Loled_rp3
+    j       .Loled_rp4
+
+.Loled_rp0:
+    addi    a0, sp, 80; la a1, .Ls_id_pfx; call _fmt_cstr
+    addi    a1, s1, NODE_OFF_PUB_KEY; li a2, 2; call _fmt_hex
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 16; la a4, .Ls_lbl_id; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; lw a1, NODE_OFF_UPTIME_MS(s1); call _fmt_uptime
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 29; la a4, .Ls_lbl_up; addi a5, sp, 80; call _cv_kv_row
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 42; la a4, .Ls_lbl_fw; la a5, .Ls_fw_passport; call _cv_kv_row
+    j       .Loled_dots
+
+.Loled_rp2:
+    addi    a0, sp, 80; lw a1, NODE_OFF_RX_COUNT(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 15; la a4, .Ls_lbl_rx; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; lw a1, NODE_OFF_TX_COUNT(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 26; la a4, .Ls_lbl_tx; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; lw a1, NODE_OFF_FWD_COUNT(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 37; la a4, .Ls_lbl_fwd; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; lw a1, NODE_OFF_ERR_COUNT(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 48; la a4, .Ls_lbl_crc; addi a5, sp, 80; call _cv_kv_row
+    j       .Loled_dots
+
+.Loled_rp3:
+    addi    a0, sp, 32; lw a1, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s1); call _fmt_freq_mhz
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 1; li a2, 15; addi a3, sp, 32; call _cv_text_fg
+    mv      s9, a0
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    mv      a0, s5; addi a1, s9, 3; li a2, 21; la a3, .Ls_mhz; call _cv_text_fg
+
+    addi    a0, sp, 32; la a1, .Ls_sf; call _fmt_cstr
+    lbu     a1, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1); call _fmt_u32_p
+    la      a1, .Ls_dot_cr; call _fmt_cstr
+    lbu     a1, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1); call _fmt_u32_p
+    la      a1, .Ls_dot_bw; call _fmt_cstr
+    lw      a1, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s1); call _fmt_bw_khz
+    mv      a0, s5; li a1, 1; li a2, 33; addi a3, sp, 32; call _cv_text_fg
+
+    addi    a0, sp, 32; lb a1, (NODE_OFF_RADIO + RCFG_OFF_TX_POWER)(s1); call _fmt_i32_p
+    la      a1, .Ls_sp_dbm; call _fmt_cstr
+    addi    a0, sp, 80; li a1, 1; call _fmt_noise
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 45; addi a4, sp, 32; addi a5, sp, 80; call _cv_kv_row
+    j       .Loled_dots
+
+.Loled_rp4:
+    addi    a0, sp, 80; mv a1, s1; call _fmt_powersave_val
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 16; la a4, .Ls_lbl_powersave; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; call _fmt_duty_val
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 30; la a4, .Ls_lbl_duty; addi a5, sp, 80; call _cv_kv_row
+    mv      a0, s5; li a1, 0; li a2, 49; li a3, 13; la a4, .Ls_act_ble_win; call _cv_hold_pill
+    j       .Lsrf_ok
+
+.Loled_ota_prompt:
+    lw      a0, 128(sp); addi a1, sp, 132; addi a2, sp, 136; addi a3, sp, 140; call _ui_ota_info
+    li      t0, 88; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 1; li a2, 15; lw a3, 140(sp); call _cv_text_fg
+    li      t0, 128; sh t0, CV_XMAX(s5)
+
+    la      t0, .Lw_ota_src; lw a3, 0(t0); beqz a3, 1f
+    lbu     t0, 0(a3); beqz t0, 1f
+    mv      a0, s5; li a1, 127; li a2, 15; li a4, 1; call _cv_right_col
+1:  mv      a0, s5; li a1, 1; li a2, 28; la a3, .Ls_ota_cancel_s; call _cv_text_fg
+    lw      a1, 136(sp); beqz a1, 2f
+    addi    a0, sp, 80; srli a1, a1, 10; call _fmt_u32_p; la a1, .Ls_sp_kib; call _fmt_cstr
+    mv      a0, s5; li a1, 127; li a2, 28; addi a3, sp, 80; li a4, 1; call _cv_right_col
+2:  mv      a0, s5; li a1, 12; li a2, 44; li a3, 14; la a4, .Ls_ota_accept_s; call _cv_hold_pill
+    j       .Lsrf_ok
+
+.Loled_ota_status:
+    lw      a0, 128(sp); addi a1, sp, 132; addi a2, sp, 136; addi a3, sp, 140; call _ui_ota_info
+    mv      s9, a0
+    addi    a0, sp, 80; lw a1, 128(sp); lw a2, 132(sp); lw a3, 136(sp); call _fmt_ota_right
+    mv      a0, s5; li a1, 127; li a2, 15; addi a3, sp, 80; li a4, 1; call _cv_right_col
+    li      t0, 96; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 1; li a2, 15; mv a3, s9; call _cv_text_fg
+    li      t0, 128; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 0; li a2, 28; li a3, 128; li a4, 12; lw a5, 132(sp); lw a6, 136(sp); call _cv_progress
+    addi    a0, sp, 32; lw a1, 132(sp); srli a1, a1, 10; call _fmt_u32_p
+    la      a1, .Ls_sl_sp; call _fmt_cstr
+    lw      a1, 136(sp); srli a1, a1, 10; call _fmt_u32_p; la a1, .Ls_sp_kib; call _fmt_cstr
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 46; addi a4, sp, 32; lw a5, 140(sp); call _cv_kv_row
+    j       .Lsrf_ok
+
+.Loled_ble_pin:
+    mv      a0, s5; li a1, 6; li a2, 18; li a3, 1; call _cv_icon_ble
+    mv      a0, s5; li a1, 26; li a2, 17; la a3, .Ls_ble_enter; call _cv_text_fg
+    addi    a0, sp, 32; call _fmt_ble_pin6
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 26; li a2, 32; addi a3, sp, 32; call _cv_text_fg
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    j       .Lsrf_ok
+
+.Loled_dots:
+    mv      a2, s6; bltu a2, s8, 1f; addi a2, s8, -1
+1:  mv      a0, s5; li a1, 60; mv a3, s8; call _cv_dots
+    j       .Lsrf_ok
+
+/* ============================================================================
+ * LAYOUT B: Full-Bleed 160x80 RGB565 IPS TFT (mode 1: Heltec T096)
+ * ============================================================================ */
+.Llay_tft160:
+    mv      a0, s5; li a1, 0; li a2, 0; li a3, 160; li a4, 14; li a5, COL_TFT_HDR; call _cv_fill_rect
+    mv      a0, s5; li a1, 0; li a2, 160; li a3, 14; li a4, COL_TFT_CARDBD; call _cv_hline
+
+    li      t0, UI_PAGE_OTA_STATUS; bgeu s6, t0, 1f
+    li      t0, 160; mul s9, s6, t0; divu s9, s9, s8
+    addi    s10, s6, 1; mul s10, s10, t0; divu s10, s10, s8; j 2f
+1:  li      s9, 0; li s10, 160
+2:  mv      a0, s5; mv a1, s9; mv a2, s10; li a3, 14; lhu a4, CV_ACC(s5); call _cv_hline
+    mv      a0, s5; mv a1, s9; mv a2, s10; li a3, 15; lhu a4, CV_ACC(s5); call _cv_hline
+
+    lhu     s9, NODE_OFF_BATT_MV(s1)
+    beqz    s7, 3f
+    li      t0, UI_PAGE_OTA_STATUS; bgeu s6, t0, 3f
+    li      a1, 149; beqz s9, 31f; li a1, 118
+31: mv      a0, s5; li a2, 2; li a3, 0; call _cv_icon_ble
+3:  beqz    s9, 4f
+    addi    a0, sp, 32; mv a1, s9; li a2, 0; call _fmt_volts
+    mv      a0, s5; li a1, 156; li a2, 3; addi a3, sp, 32; lhu a4, CV_FG(s5); call _cv_right_col
+4:  mv      a0, s1; mv a1, s7; mv a2, s6; call _resolve_title
+    mv      a3, a0
+    li      t0, 124; beqz s7, 5f
+    li      t1, UI_PAGE_OTA_STATUS; bgeu s6, t1, 5f
+    li      t0, 115
+5:  bnez    s9, 51f; addi t0, t0, 28
+51: sh      t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 4; li a2, 3; call _cv_text_fg
+    li      t0, 160; sh t0, CV_XMAX(s5)
+
+    li      a4, 52; li t0, UI_PAGE_OTA_STATUS; bltu s6, t0, 6f; li a4, 58
+6:  mv      a0, s5; li a1, 3; li a2, 18; li a3, 154; call _cv_card
+
+    li      t0, UI_PAGE_OTA_PROMPT; beq s6, t0, .Lt160_ota_prompt
+    li      t0, UI_PAGE_BLE_PIN;    beq s6, t0, .Lt160_ble_pin
+    li      t0, UI_PAGE_OTA_STATUS; beq s6, t0, .Lt160_ota_status
+    beqz    s7, .Lt160_rptr
+    beqz    s6, .Lt160_cp0
+    li      t0, 1; beq s6, t0, .Lt160_cp1
+    li      t0, 2; beq s6, t0, .Lt160_nb
+    li      t0, 3; beq s6, t0, .Lt160_radio
+    li      t0, 4; beq s6, t0, .Lt160_gps
+    j       .Lt160_adv
+
+.Lt160_cp0:
+    addi    a0, sp, 32; mv a1, s1; call _ui_fmt_home_clock
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 24; li a2, 37; addi a3, sp, 32; call _cv_text_fg
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 96; li a2, 36; li a3, 24; li a4, 16; lbu a5, UI_UNREAD(s0); call _cv_icon_env
+    addi    a0, sp, 80; lbu a1, UI_UNREAD(s0); call _fmt_u32_p
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 126; li a2, 37; addi a3, sp, 80; lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    j       .Lt160_dots
+
+.Lt160_cp1:
+    li      a0, 0; addi a1, sp, 132; addi a2, sp, 136; addi a3, sp, 140; call _ui_get_msg
+    beqz    a0, .Lt160_msg_emp
+    addi    a0, sp, 80; mv a1, s1; lw a2, 140(sp); call _fmt_msg_ts
+    mv      a0, s5; li a1, 150; li a2, 23; addi a3, sp, 80; lhu a4, CV_DIM(s5); call _cv_right_col
+    li      t0, 118; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 10; li a2, 23; lw a3, 132(sp); lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 160; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 9; li a2, 36; li a3, 2; li a4, 24; lhu a5, CV_ACC(s5); call _cv_fill_rect
+    mv      a0, s5; li a1, 15; li a2, 37; li a3, 136; li a4, (13 | (2 << 16)); lw a5, 136(sp); call _cv_draw_wrapped
+    j       .Lt160_dots
+.Lt160_msg_emp:
+    mv      a0, s5; li a1, 69; li a2, 26; li a3, 22; li a4, 14; li a5, 0; call _cv_icon_env
+    mv      a0, s5; li a1, 80; li a2, 48; la a3, .Ls_no_msgs; lhu a4, CV_DIM(s5); call _cv_center_col
+    j       .Lt160_dots
+
+.Lt160_nb:
+    lw      s9, NODE_OFF_NEIGHBOR_COUNT(s1)
+    bnez    s9, 1f
+    mv      a0, s5; li a1, 80; li a2, 40; la a3, .Ls_pusto; lhu a4, CV_DIM(s5); call _cv_center_col
+    j       .Lt160_dots
+1:  li      t0, 3; bleu s9, t0, 2f; mv s9, t0
+2:  li      s10, 0
+3:  bgeu    s10, s9, .Lt160_dots
+    mv      a0, s1; mv a1, s10; addi a2, sp, 32; addi a3, sp, 80; li a4, 1; call _fmt_nbr_entry
+    li      t0, 15; mul a3, s10, t0; addi a3, a3, 23
+    mv      a0, s5; li a1, 10; li a2, 150; addi a4, sp, 32; addi a5, sp, 80; call _cv_kv_row
+    addi    s10, s10, 1; j 3b
+
+.Lt160_radio:
+    addi    a0, sp, 32; lw a1, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s1); call _fmt_freq_mhz
+    la      a1, .Ls_sp_mhz; call _fmt_cstr
+    addi    a0, sp, 80; lb a1, (NODE_OFF_RADIO + RCFG_OFF_TX_POWER)(s1); call _fmt_i32_p
+    la      a1, .Ls_sp_dbm; call _fmt_cstr
+    mv      a0, s5; li a1, 10; li a2, 23; addi a3, sp, 32; lhu a4, CV_ACC(s5); call _cv_text_col
+    mv      a0, s5; li a1, 150; li a2, 23; addi a3, sp, 80; lhu a4, CV_FG(s5); call _cv_right_col
+
+    addi    a0, sp, 32; la a1, .Ls_sf; call _fmt_cstr
+    lbu     a1, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1); call _fmt_u32_p
+    la      a1, .Ls_dot_bw; call _fmt_cstr; lw a1, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s1); call _fmt_bw_khz
+    la      a1, .Ls_dot_cr; call _fmt_cstr; lbu a1, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 10; li a2, 38; addi a3, sp, 32; call _cv_text_fg
+
+    addi    a0, sp, 32; mv a1, s1; li a2, 1; call _fmt_rssi_lbl
+    addi    a0, sp, 80; lw a1, NODE_OFF_RX_COUNT(s1); call _fmt_u32_p
+    li      a1, '/'; call _fmt_chr; lw a1, NODE_OFF_TX_COUNT(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 10; li a2, 150; li a3, 53; addi a4, sp, 32; addi a5, sp, 80; call _cv_kv_row
+    j       .Lt160_dots
+
+.Lt160_gps:
+    mv      a0, s5; li a1, 10; li a2, 23; li a3, 11; call _cv_sat
+    mv      a0, s1; addi a1, sp, 80; call _ui_gps_info
+    mv      s9, a0
+    mv      a0, s5; li a1, 26; li a2, 25; addi a3, sp, 80; lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; beq s9, t0, 1f
+    li      t0, 2; beq s9, t0, 2f
+    mv      a0, s5; li a1, 10; li a2, 38; la a3, .Ls_gps_wait; lhu a4, CV_DIM(s5); call _cv_text_col; j 3f
+2:  mv      a0, s5; li a1, 10; li a2, 38; la a3, .Ls_gps_pwr_off; lhu a4, CV_DIM(s5); call _cv_text_col
+    mv      a0, s5; li a1, 10; li a2, 52; li a3, 13; la a4, .Ls_act_gps_on; call _cv_hold_pill
+    j       .Lt160_dots
+1:  addi    a0, sp, 32; lw a1, NODE_OFF_LAT(s1); call _fmt_udeg
+    li      a1, ' '; call _fmt_chr; lw a1, NODE_OFF_LON(s1); call _fmt_udeg
+    mv      a0, s5; li a1, 10; li a2, 38; addi a3, sp, 32; call _cv_text_fg
+3:  mv      a0, s5; li a1, 10; li a2, 52; li a3, 13; la a4, .Ls_act_gps; call _cv_hold_pill
+    j       .Lt160_dots
+
+.Lt160_adv:
+    xori    a4, s7, 1; mv a0, s5; li a1, 26; li a2, 33; li a3, 11; call _cv_icon_beacon
+    mv      a0, s5; li a1, 48; li a2, 24; la a3, .Ls_adv_local; call _cv_text_fg
+    mv      a0, s5; li a1, 48; li a2, 36; la a3, .Ls_adv_0hop; lhu a4, CV_DIM(s5); call _cv_text_col
+    mv      a0, s5; li a1, 48; li a2, 51; li a3, 13; la a4, .Ls_act_send; call _cv_hold_pill
+    j       .Lt160_dots
+
+.Lt160_rptr:
+    beqz    s6, .Lt160_rp0
+    li      t0, 1; beq s6, t0, .Lt160_nb
+    li      t0, 2; beq s6, t0, .Lt160_rp2
+    li      t0, 3; beq s6, t0, .Lt160_rp3
+    j       .Lt160_rp4
+
+.Lt160_rp0:
+    mv      a0, s5; li a1, 10; li a2, 23; la a3, .Ls_lbl_id; lhu a4, CV_DIM(s5); call _cv_text_col
+    addi    a0, sp, 80; la a1, .Ls_id_pfx; call _fmt_cstr
+    addi    a1, s1, NODE_OFF_PUB_KEY; li a2, 2; call _fmt_hex
+    mv      a0, s5; li a1, 150; li a2, 23; addi a3, sp, 80; lhu a4, CV_ACC(s5); call _cv_right_col
+    addi    a0, sp, 80; lw a1, NODE_OFF_UPTIME_MS(s1); call _fmt_uptime
+    mv      a0, s5; li a1, 10; li a2, 150; li a3, 38; la a4, .Ls_lbl_up; addi a5, sp, 80; call _cv_kv_row
+    mv      a0, s5; li a1, 10; li a2, 150; li a3, 53; la a4, .Ls_lbl_fw; la a5, .Ls_fw_passport; call _cv_kv_row
+    j       .Lt160_dots
+
+.Lt160_rp2:
+    addi    a0, sp, 80; lw a1, NODE_OFF_RX_COUNT(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 10; li a2, 76; li a3, 23; la a4, .Ls_lbl_rx; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; lw a1, NODE_OFF_TX_COUNT(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 84; li a2, 150; li a3, 23; la a4, .Ls_lbl_tx; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; lw a1, NODE_OFF_FWD_COUNT(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 10; li a2, 76; li a3, 38; la a4, .Ls_lbl_fwd; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; lw a1, NODE_OFF_ERR_COUNT(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 84; li a2, 150; li a3, 38; la a4, .Ls_lbl_crc; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; call _fmt_airtime_val
+    mv      a0, s5; li a1, 10; li a2, 150; li a3, 53; la a4, .Ls_lbl_air; addi a5, sp, 80; call _cv_kv_row
+    j       .Lt160_dots
+
+.Lt160_rp3:
+    addi    a0, sp, 32; lw a1, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s1); call _fmt_freq_mhz
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 10; li a2, 22; addi a3, sp, 32; lhu a4, CV_ACC(s5); call _cv_text_col
+    mv      s9, a0; li t0, 1; sb t0, CV_SCALE(s5)
+    mv      a0, s5; addi a1, s9, 4; li a2, 28; la a3, .Ls_mhz; call _cv_text_fg
+
+    addi    a0, sp, 32; la a1, .Ls_sf; call _fmt_cstr
+    lbu     a1, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1); call _fmt_u32_p
+    la      a1, .Ls_dot_cr; call _fmt_cstr; lbu a1, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1); call _fmt_u32_p
+    la      a1, .Ls_dot_bw; call _fmt_cstr; lw a1, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s1); call _fmt_bw_khz
+    mv      a0, s5; li a1, 10; li a2, 40; addi a3, sp, 32; call _cv_text_fg
+
+    addi    a0, sp, 32; lb a1, (NODE_OFF_RADIO + RCFG_OFF_TX_POWER)(s1); call _fmt_i32_p; la a1, .Ls_sp_dbm; call _fmt_cstr
+    addi    a0, sp, 80; li a1, 1; call _fmt_noise
+    mv      a0, s5; li a1, 10; li a2, 150; li a3, 54; addi a4, sp, 32; addi a5, sp, 80; call _cv_kv_row
+    j       .Lt160_dots
+
+.Lt160_rp4:
+    addi    a0, sp, 80; mv a1, s1; call _fmt_powersave_val
+    mv      a0, s5; li a1, 10; li a2, 150; li a3, 23; la a4, .Ls_lbl_powersave; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; call _fmt_duty_val
+    mv      a0, s5; li a1, 10; li a2, 150; li a3, 37; la a4, .Ls_lbl_duty; addi a5, sp, 80; call _cv_kv_row
+    mv      a0, s5; li a1, 10; li a2, 52; li a3, 13; la a4, .Ls_act_ble_win; call _cv_hold_pill
+    j       .Lt160_dots
+
+.Lt160_ota_prompt:
+    lw      a0, 128(sp); addi a1, sp, 132; addi a2, sp, 136; addi a3, sp, 140; call _ui_ota_info
+    addi    a0, sp, 80; sb zero, 0(a0)
+    la      t0, .Lw_ota_src; lw a1, 0(t0); beqz a1, 1f
+    lbu     t0, 0(a1); beqz t0, 1f
+    call    _fmt_cstr
+    lw      t0, 136(sp); beqz t0, 2f
+    la      a1, .Ls_middot_sp; call _fmt_cstr
+1:  lw      a1, 136(sp); beqz a1, 2f
+    srli    a1, a1, 10; call _fmt_u32_p; la a1, .Ls_sp_kib; call _fmt_cstr
+2:  mv      a0, s5; li a1, 150; li a2, 23; addi a3, sp, 80; lhu a4, CV_FG(s5); call _cv_right_col
+
+    li      t0, 88; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 10; li a2, 23; lw a3, 140(sp); lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 160; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 10; li a2, 38; la a3, .Ls_ota_cancel_s; lhu a4, CV_DIM(s5); call _cv_text_col
+    mv      a0, s5; li a1, 10; li a2, 54; li a3, 14; la a4, .Ls_ota_accept_s; call _cv_hold_pill
+    j       .Lsrf_ok
+
+.Lt160_ota_status:
+    lw      a0, 128(sp); addi a1, sp, 132; addi a2, sp, 136; addi a3, sp, 140; call _ui_ota_info
+    mv      s9, a0
+    addi    a0, sp, 80; lw a1, 128(sp); lw a2, 132(sp); lw a3, 136(sp); call _fmt_ota_right
+    mv      a0, s5; li a1, 150; li a2, 24; addi a3, sp, 80; lhu a4, CV_FG(s5); call _cv_right_col
+    li      t0, 114; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 10; li a2, 24; mv a3, s9; lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 160; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 10; li a2, 39; li a3, 140; li a4, 13; lw a5, 132(sp); lw a6, 136(sp); call _cv_progress
+    addi    a0, sp, 32; lw a1, 132(sp); srli a1, a1, 10; call _fmt_u32_p
+    la      a1, .Ls_sl_sp; call _fmt_cstr
+    lw      a1, 136(sp); srli a1, a1, 10; call _fmt_u32_p; la a1, .Ls_sp_kib; call _fmt_cstr
+    mv      a0, s5; li a1, 10; li a2, 150; li a3, 58; addi a4, sp, 32; lw a5, 140(sp); call _cv_kv_row
+    j       .Lsrf_ok
+
+.Lt160_ble_pin:
+    mv      a0, s5; li a1, 14; li a2, 35; li a3, 1; call _cv_icon_ble
+    mv      a0, s5; li a1, 36; li a2, 25; la a3, .Ls_ble_enter; lhu a4, CV_DIM(s5); call _cv_text_col
+    addi    a0, sp, 32; call _fmt_ble_pin6
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 36; li a2, 40; addi a3, sp, 32; lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    j       .Lsrf_ok
+
+.Lt160_dots:
+    mv      a2, s6; bltu a2, s8, 1f; addi a2, s8, -1
+1:  mv      a0, s5; li a1, 74; mv a3, s8; call _cv_dots
+    j       .Lsrf_ok
+
+/* ============================================================================
+ * LAYOUT C: Large High-Res Screens (240x135 ST7789 TFT, 200x200 & 250x122 EPD)
+ * ============================================================================ */
+.Llay_large:
+    lhu     s9, CV_W(s5)                /* W */
+    lhu     s10, CV_H(s5)               /* H */
+
+    lbu     t0, CV_MODE(s5); li t1, 2; bne t0, t1, 1f
+    mv      a0, s5; li a1, 0; li a2, 0; mv a3, s9; li a4, 22; li a5, COL_TFT_HDR; call _cv_fill_rect
+1:  lhu     a4, CV_FG(s5)
+    lbu     t0, CV_MODE(s5); li t1, 2; bne t0, t1, 11f; li a4, COL_TFT_CARDBD
+11: mv      a0, s5; li a1, 0; mv a2, s9; li a3, 22; call _cv_hline
+    lhu     a4, CV_FG(s5)
+    lbu     t0, CV_MODE(s5); li t1, 2; bne t0, t1, 12f; li a4, COL_TFT_CARDBD
+12: mv      a0, s5; li a1, 0; mv a2, s9; li a3, 23; call _cv_hline
+
+    li      t0, UI_PAGE_OTA_STATUS; bgeu s6, t0, 2f
+    mul     t1, s6, s9; divu t1, t1, s8
+    addi    t2, s6, 1; mul t2, t2, s9; divu t2, t2, s8; j 3f
+2:  li      t1, 0; mv t2, s9
+3:  sw      t1, 132(sp); sw t2, 136(sp)
+    mv      a0, s5; mv a1, t1; mv a2, t2; li a3, 24; lhu a4, CV_ACC(s5); call _cv_hline
+    lw      a1, 132(sp); lw a2, 136(sp)
+    mv      a0, s5; li a3, 25; lhu a4, CV_ACC(s5); call _cv_hline
+
+    lhu     t0, NODE_OFF_BATT_MV(s1); sw t0, 140(sp)
+    beqz    t0, 4f
+    addi    a0, sp, 32; mv a1, t0; li a2, 0; call _fmt_volts
+    mv      a0, s5; addi a1, s9, -6; li a2, 8; addi a3, sp, 32; lhu a4, CV_FG(s5); call _cv_right_col
+4:  beqz    s7, 5f
+    li      t0, UI_PAGE_OTA_STATUS; bgeu s6, t0, 5f
+    lw      t0, 140(sp)
+    addi    a1, s9, -20; beqz t0, 41f; addi a1, s9, -51
+41: mv      a0, s5; li a2, 3; li a3, 1; call _cv_icon_ble
+5:  mv      a0, s1; mv a1, s7; mv a2, s6; call _resolve_title
+    mv      a3, a0
+    addi    t0, s9, -38
+    beqz    s7, 6f
+    li      t1, UI_PAGE_OTA_STATUS; bgeu s6, t1, 6f
+    addi    t0, s9, -55
+6:  lw      t1, 140(sp); bnez t1, 61f; addi t0, t0, 32
+61: sh      t0, CV_XMAX(s5)
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 6; li a2, 4; call _cv_text_fg
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    sh      s9, CV_XMAX(s5)
+
+    addi    a4, s10, -44
+    li      t0, UI_PAGE_OTA_STATUS; bltu s6, t0, 7f; addi a4, s10, -36
+7:  mv      a0, s5; li a1, 4; li a2, 30; addi a3, s9, -8; call _cv_card
+
+    li      t0, UI_PAGE_OTA_PROMPT; beq s6, t0, .Llg_ota_prompt
+    li      t0, UI_PAGE_BLE_PIN;    beq s6, t0, .Llg_ble_pin
+    li      t0, UI_PAGE_OTA_STATUS; beq s6, t0, .Llg_ota_status
+    beqz    s7, .Llg_rptr
+    beqz    s6, .Llg_cp0
+    li      t0, 1; beq s6, t0, .Llg_cp1
+    li      t0, 2; beq s6, t0, .Llg_nb
+    li      t0, 3; beq s6, t0, .Llg_radio
+    li      t0, 4; beq s6, t0, .Llg_gps
+    j       .Llg_adv
+
+.Llg_cp0:
+    addi    a0, sp, 32; mv a1, s1; call _ui_fmt_home_clock
+    li      t0, 170; bgeu s10, t0, .Llg_cp0_sq
+
+    li      t0, 3; sb t0, CV_SCALE(s5)
+    addi    a1, s9, -162; srli a1, a1, 1
+    addi    a2, s10, 16;  srli a2, a2, 1; addi a2, a2, -10
+    mv      a0, s5; addi a3, sp, 32; call _cv_text_fg
+
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    addi    a1, s9, -162; srli a1, a1, 1; addi a1, a1, 105
+    addi    a2, s10, 16;  srli a2, a2, 1; addi a2, a2, -11
+    mv      a0, s5; li a3, 32; li a4, 22; lbu a5, UI_UNREAD(s0); call _cv_icon_env
+
+    addi    a0, sp, 80; lbu a1, UI_UNREAD(s0); call _fmt_u32_p
+    li      t0, 3; sb t0, CV_SCALE(s5)
+    addi    a1, s9, -162; srli a1, a1, 1; addi a1, a1, 147
+    addi    a2, s10, 16;  srli a2, a2, 1; addi a2, a2, -10
+    mv      a0, s5; addi a3, sp, 80; lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    j       .Llg_dots
+
+.Llg_cp0_sq:
+    li      t0, 3; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 100; li a2, 74; addi a3, sp, 32; lhu a4, CV_FG(s5); call _cv_center_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 68; li a2, 116; li a3, 36; li a4, 24; lbu a5, UI_UNREAD(s0); call _cv_icon_env
+    addi    a0, sp, 80; lbu a1, UI_UNREAD(s0); call _fmt_u32_p
+    li      t0, 3; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 116; li a2, 118; addi a3, sp, 80; call _cv_text_fg
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    j       .Llg_dots
+
+.Llg_cp1:
+    li      a0, 0; addi a1, sp, 132; addi a2, sp, 136; addi a3, sp, 140; call _ui_get_msg
+    beqz    a0, .Llg_msg_emp
+    li      t0, 2; bltu a0, t0, .Llg_msg_1
+    li      t0, 170; bgeu s10, t0, .Llg_msg_2sq
+    li      t0, 130; bltu s10, t0, .Llg_msg_1
+
+    /* 240x135 2-message list */
+    addi    a0, sp, 80; mv a1, s1; lw a2, 140(sp); call _fmt_msg_ts
+    mv      a0, s5; addi a1, s9, -14; li a2, 36; addi a3, sp, 80; lhu a4, CV_DIM(s5); call _cv_right_col
+    addi    t0, s9, -46; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 14; li a2, 36; lw a3, 132(sp); lhu a4, CV_ACC(s5); call _cv_text_col
+    sh      s9, CV_XMAX(s5)
+    mv      a0, s5; li a1, 14; li a2, 48; li a3, 2; li a4, 20; lhu a5, CV_ACC(s5); call _cv_fill_rect
+    mv      a0, s5; li a1, 20; li a2, 48; addi a3, s9, -34; li a4, (11 | (2 << 16)); lw a5, 136(sp); call _cv_draw_wrapped
+
+    mv      a0, s5; li a1, 14; addi a2, s9, -14; li a3, 73; lhu a4, CV_CARDBD(s5); call _cv_hline
+
+    li      a0, 1; addi a1, sp, 132; addi a2, sp, 136; addi a3, sp, 140; call _ui_get_msg
+    beqz    a0, .Llg_dots
+    addi    a0, sp, 80; mv a1, s1; lw a2, 140(sp); call _fmt_msg_ts
+    mv      a0, s5; addi a1, s9, -14; li a2, 79; addi a3, sp, 80; lhu a4, CV_DIM(s5); call _cv_right_col
+    addi    t0, s9, -46; sh t0, CV_XMAX(s5)
+    mv      a0, s5; li a1, 14; li a2, 79; lw a3, 132(sp); lhu a4, CV_ACC(s5); call _cv_text_col
+    sh      s9, CV_XMAX(s5)
+    mv      a0, s5; li a1, 14; li a2, 91; li a3, 2; li a4, 20; lhu a5, CV_DIM(s5); call _cv_fill_rect
+    mv      a0, s5; li a1, 20; li a2, 91; addi a3, s9, -34; li a4, (11 | (2 << 16)); lw a5, 136(sp); call _cv_draw_wrapped
+    j       .Llg_dots
+
+.Llg_msg_2sq:
+    addi    a0, sp, 80; mv a1, s1; lw a2, 140(sp); call _fmt_msg_ts
+    mv      a0, s5; addi a1, s9, -14; li a2, 42; addi a3, sp, 80; lhu a4, CV_DIM(s5); call _cv_right_col
+    addi    t0, s9, -46; sh t0, CV_XMAX(s5)
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 14; li a2, 38; lw a3, 132(sp); lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5); sh s9, CV_XMAX(s5)
+    mv      a0, s5; li a1, 14; li a2, 58; li a3, 3; li a4, 26; lhu a5, CV_ACC(s5); call _cv_fill_rect
+    mv      a0, s5; li a1, 22; li a2, 60; addi a3, s9, -36; li a4, (14 | (2 << 16)); lw a5, 136(sp); call _cv_draw_wrapped
+
+    mv      a0, s5; li a1, 14; addi a2, s9, -14; li a3, 96; lhu a4, CV_CARDBD(s5); call _cv_hline
+
+    li      a0, 1; addi a1, sp, 132; addi a2, sp, 136; addi a3, sp, 140; call _ui_get_msg
+    beqz    a0, .Llg_dots
+    addi    a0, sp, 80; mv a1, s1; lw a2, 140(sp); call _fmt_msg_ts
+    mv      a0, s5; addi a1, s9, -14; li a2, 108; addi a3, sp, 80; lhu a4, CV_DIM(s5); call _cv_right_col
+    addi    t0, s9, -46; sh t0, CV_XMAX(s5)
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 14; li a2, 104; lw a3, 132(sp); call _cv_text_fg
+    li      t0, 1; sb t0, CV_SCALE(s5); sh s9, CV_XMAX(s5)
+    mv      a0, s5; li a1, 14; li a2, 126; addi a3, s9, -28; li a4, (14 | (2 << 16)); lw a5, 136(sp); call _cv_draw_wrapped
+    j       .Llg_dots
+
+.Llg_msg_1:
+    addi    a0, sp, 80; mv a1, s1; lw a2, 140(sp); call _fmt_msg_ts
+    mv      a0, s5; addi a1, s9, -14; li a2, 42; addi a3, sp, 80; lhu a4, CV_DIM(s5); call _cv_right_col
+    addi    t0, s9, -48; sh t0, CV_XMAX(s5)
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 14; li a2, 38; lw a3, 132(sp); lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5); sh s9, CV_XMAX(s5)
+    li      a4, 28; li t0, 130; bltu s10, t0, 1f; li a4, 40
+1:  mv      a0, s5; li a1, 14; li a2, 58; li a3, 3; lhu a5, CV_ACC(s5); call _cv_fill_rect
+    li      a4, (14 | (2 << 16)); li t0, 130; bltu s10, t0, 2f; li a4, (14 | (3 << 16))
+2:  mv      a0, s5; li a1, 22; li a2, 60; addi a3, s9, -36; lw a5, 136(sp); call _cv_draw_wrapped
+    j       .Llg_dots
+
+.Llg_msg_emp:
+    addi    a1, s9, -32; srli a1, a1, 1
+    addi    a2, s10, 12; srli a2, a2, 1; addi a2, a2, -22
+    mv      a0, s5; li a3, 32; li a4, 20; li a5, 0; call _cv_icon_env
+    srli    a1, s9, 1; addi a2, s10, 12; srli a2, a2, 1; addi a2, a2, 6
+    mv      a0, s5; la a3, .Ls_no_msgs; lhu a4, CV_DIM(s5); call _cv_center_col
+    j       .Llg_dots
+
+.Llg_nb:
+    lw      t0, NODE_OFF_NEIGHBOR_COUNT(s1); bnez t0, 1f
+    srli    a1, s9, 1; addi a2, s10, 10; srli a2, a2, 1
+    mv      a0, s5; la a3, .Ls_pusto; lhu a4, CV_DIM(s5); call _cv_center_col
+    j       .Llg_dots
+1:  li      t1, 3; li t2, 170; bltu s10, t2, 2f; li t1, 4
+2:  bleu    t0, t1, 3f; mv t0, t1
+3:  sw      t0, 132(sp); sw zero, 136(sp)
+4:  lw      a1, 136(sp); lw t0, 132(sp); bgeu a1, t0, .Llg_dots
+    mv      a0, s1; addi a2, sp, 32; addi a3, sp, 80; li a4, 1; call _fmt_nbr_entry
+    lw      t1, 136(sp)
+    li      t0, 20; li t2, 170; bltu s10, t2, 5f; li t0, 24
+5:  mul     a3, t1, t0; addi a3, a3, 40
+    mv      a0, s5; li a1, 14; addi a2, s9, -14; addi a4, sp, 32; addi a5, sp, 80; call _cv_kv_row
+    lw      t1, 136(sp); addi t1, t1, 1; sw t1, 136(sp); j 4b
+
+.Llg_radio:
+    addi    a0, sp, 32; lw a1, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s1); call _fmt_freq_mhz; la a1, .Ls_sp_mhz; call _fmt_cstr
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 14; li a2, 38; addi a3, sp, 32; lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
+
+    addi    a0, sp, 80; lb a1, (NODE_OFF_RADIO + RCFG_OFF_TX_POWER)(s1); call _fmt_i32_p; la a1, .Ls_sp_dbm; call _fmt_cstr
+    mv      a0, s5; addi a1, s9, -14; li a2, 43; addi a3, sp, 80; lhu a4, CV_FG(s5); call _cv_right_col
+
+    addi    a0, sp, 32; la a1, .Ls_sf; call _fmt_cstr; lbu a1, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1); call _fmt_u32_p
+    la      a1, .Ls_dot_bw; call _fmt_cstr; lw a1, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s1); call _fmt_bw_khz
+    la      a1, .Ls_dot_cr; call _fmt_cstr; lbu a1, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1); call _fmt_u32_p
+    addi    a0, sp, 80; li a1, 0; call _fmt_noise
+    mv      a0, s5; li a1, 14; addi a2, s9, -14; li a3, 64; addi a4, sp, 32; addi a5, sp, 80; call _cv_kv_row
+
+    addi    a0, sp, 32; mv a1, s1; li a2, 1; call _fmt_rssi_lbl
+    addi    a0, sp, 80; lw a1, NODE_OFF_RX_COUNT(s1); call _fmt_u32_p
+    li      a1, ' '; call _fmt_chr; li a1, '/'; call _fmt_chr; li a1, ' '; call _fmt_chr
+    lw      a1, NODE_OFF_TX_COUNT(s1); call _fmt_u32_p
+    mv      a0, s5; li a1, 14; addi a2, s9, -14; li a3, 82; addi a4, sp, 32; addi a5, sp, 80; call _cv_kv_row
+    j       .Llg_dots
+
+.Llg_gps:
+    mv      a0, s1; addi a1, sp, 80; call _ui_gps_info
+    sw      a0, 132(sp)
+    li      t0, 1; beq a0, t0, .Llg_gps_fix
+
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 14; li a2, 40; addi a3, sp, 80; call _cv_text_fg
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    lw      t0, 132(sp); li t1, 2
+    la      a3, .Ls_gps_wait; bne t0, t1, 1f; la a3, .Ls_gps_pwr_off
+1:  mv      a0, s5; li a1, 14; li a2, 64; lhu a4, CV_DIM(s5); call _cv_text_col
+    mv      a0, s5; li a1, 14; li a2, 80; li a3, 14; call _cv_sat
+    lw      t0, 132(sp); li t1, 2
+    la      a4, .Ls_act_gps; bne t0, t1, 2f; la a4, .Ls_act_gps_on
+2:  mv      a0, s5; addi a1, s9, -96; addi a2, s10, -38; li a3, 17; call _cv_hold_pill
+    j       .Llg_dots
+
+.Llg_gps_fix:
+    addi    a0, sp, 32; lw a1, NODE_OFF_LAT(s1); call _fmt_udeg
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 14; li a2, 38; addi a3, sp, 32; call _cv_text_fg
+    addi    a0, sp, 32; lw a1, NODE_OFF_LON(s1); call _fmt_udeg
+    mv      a0, s5; li a1, 14; li a2, 58; addi a3, sp, 32; call _cv_text_fg
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 14; li a2, 80; li a3, 14; call _cv_sat
+    mv      a0, s5; li a1, 34; li a2, 84; addi a3, sp, 80; lhu a4, CV_ACC(s5); call _cv_text_col
+    mv      a0, s5; addi a1, s9, -96; addi a2, s10, -38; li a3, 17; la a4, .Ls_act_gps; call _cv_hold_pill
+    j       .Llg_dots
+
+.Llg_adv:
+    xori    a4, s7, 1; mv a0, s5; li a1, 34; li a2, 56; li a3, 16; call _cv_icon_beacon
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    la      a3, .Ls_adv_flood; beqz s7, 1f; la a3, .Ls_adv_local
+1:  mv      a0, s5; li a1, 66; li a2, 42; call _cv_text_fg
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    la      a3, .Ls_adv_fsub; beqz s7, 2f; la a3, .Ls_adv_0hop
+2:  mv      a0, s5; li a1, 66; li a2, 62; lhu a4, CV_DIM(s5); call _cv_text_col
+    mv      a0, s5; li a1, 66; addi a2, s10, -38; li a3, 17; la a4, .Ls_act_send; call _cv_hold_pill
+    j       .Llg_dots
+
+.Llg_rptr:
+    beqz    s6, .Llg_rp0
+    li      t0, 1; beq s6, t0, .Llg_nb
+    li      t0, 2; beq s6, t0, .Llg_rp2
+    li      t0, 3; beq s6, t0, .Llg_rp3
+    j       .Llg_rp4
+
+.Llg_rp0:
+    addi    a0, sp, 32; la a1, .Ls_id_hash; call _fmt_cstr
+    addi    a1, s1, NODE_OFF_PUB_KEY; li a2, 2; call _fmt_hex
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    li      a2, 38; li t0, 170; bltu s10, t0, 1f; li a2, 44
+1:  mv      a0, s5; li a1, 14; addi a3, sp, 32; lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    li      a3, 58; li t0, 170; bltu s10, t0, 2f; li a3, 70
+2:  mv      a0, s5; li a1, 14; addi a2, s9, -14; lhu a4, CV_CARDBD(s5); call _cv_hline
+    addi    a0, sp, 80; lw a1, NODE_OFF_UPTIME_MS(s1); call _fmt_uptime
+    li      a3, 66; li t0, 170; bltu s10, t0, 3f; li a3, 86
+3:  mv      a0, s5; li a1, 14; addi a2, s9, -14; la a4, .Ls_lbl_up; addi a5, sp, 80; call _cv_kv_row
+    li      a3, 84; li t0, 170; bltu s10, t0, 4f; li a3, 112
+4:  mv      a0, s5; li a1, 14; addi a2, s9, -14; la a4, .Ls_lbl_fw; la a5, .Ls_fw_passport; call _cv_kv_row
+    j       .Llg_dots
+
+.Llg_rp2:
+    addi    a0, sp, 80; lw a1, NODE_OFF_RX_COUNT(s1); call _fmt_u32_p
+    srli    a2, s9, 1; addi a2, a2, -8
+    mv      a0, s5; li a1, 14; li a3, 40; la a4, .Ls_lbl_rx; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; lw a1, NODE_OFF_TX_COUNT(s1); call _fmt_u32_p
+    srli    a1, s9, 1; addi a1, a1, 6; addi a2, s9, -14
+    mv      a0, s5; li a3, 40; la a4, .Ls_lbl_tx; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; lw a1, NODE_OFF_FWD_COUNT(s1); call _fmt_u32_p
+    srli    a2, s9, 1; addi a2, a2, -8
+    mv      a0, s5; li a1, 14; li a3, 62; la a4, .Ls_lbl_fwd; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; lw a1, NODE_OFF_ERR_COUNT(s1); call _fmt_u32_p
+    srli    a1, s9, 1; addi a1, a1, 6; addi a2, s9, -14
+    mv      a0, s5; li a3, 62; la a4, .Ls_lbl_crc; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; call _fmt_airtime_val
+    mv      a0, s5; li a1, 14; addi a2, s9, -14; li a3, 84; la a4, .Ls_lbl_air; addi a5, sp, 80; call _cv_kv_row
+    j       .Llg_dots
+
+.Llg_rp3:
+    addi    a0, sp, 32; lw a1, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s1); call _fmt_freq_mhz
+    li      t0, 3; sb t0, CV_SCALE(s5)
+    li      a2, 38; li t0, 170; bltu s10, t0, 1f; li a2, 44
+1:  mv      a0, s5; li a1, 14; addi a3, sp, 32; lhu a4, CV_ACC(s5); call _cv_text_col
+    addi    a1, a0, 6; li t0, 2; sb t0, CV_SCALE(s5)
+    li      a2, 45; li t0, 170; bltu s10, t0, 2f; li a2, 51
+2:  mv      a0, s5; la a3, .Ls_mhz; call _cv_text_fg
+    li      t0, 1; sb t0, CV_SCALE(s5)
+
+    addi    a0, sp, 32; la a1, .Ls_sf; call _fmt_cstr; lbu a1, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1); call _fmt_u32_p
+    la      a1, .Ls_dot_cr; call _fmt_cstr; lbu a1, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1); call _fmt_u32_p
+    la      a1, .Ls_dot_bw; call _fmt_cstr; lw a1, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s1); call _fmt_bw_khz
+    li      a2, 68; li t0, 170; bltu s10, t0, 3f; li a2, 80
+3:  mv      a0, s5; li a1, 14; addi a3, sp, 32; call _cv_text_fg
+
+    addi    a0, sp, 32; lb a1, (NODE_OFF_RADIO + RCFG_OFF_TX_POWER)(s1); call _fmt_i32_p; la a1, .Ls_sp_dbm; call _fmt_cstr
+    addi    a0, sp, 80; li a1, 1; call _fmt_noise
+    li      a3, 86; li t0, 170; bltu s10, t0, 4f; li a3, 104
+4:  mv      a0, s5; li a1, 14; addi a2, s9, -14; addi a4, sp, 32; addi a5, sp, 80; call _cv_kv_row
+    j       .Llg_dots
+
+.Llg_rp4:
+    addi    a0, sp, 80; mv a1, s1; call _fmt_powersave_val
+    li      a3, 40; li t0, 170; bltu s10, t0, 1f; li a3, 46
+1:  mv      a0, s5; li a1, 14; addi a2, s9, -14; la a4, .Ls_lbl_powersave; addi a5, sp, 80; call _cv_kv_row
+    addi    a0, sp, 80; call _fmt_duty_val
+    li      a3, 60; li t0, 170; bltu s10, t0, 2f; li a3, 70
+2:  mv      a0, s5; li a1, 14; addi a2, s9, -14; la a4, .Ls_lbl_duty; addi a5, sp, 80; call _cv_kv_row
+    mv      a0, s5; li a1, 14; addi a2, s10, -36; li a3, 16; la a4, .Ls_act_ble_win; call _cv_hold_pill
+    j       .Llg_dots
+
+.Llg_ota_prompt:
+    lw      a0, 128(sp); addi a1, sp, 132; addi a2, sp, 136; addi a3, sp, 140; call _ui_ota_info
+    addi    a0, sp, 80; sb zero, 0(a0)
+    la      t0, .Lw_ota_src; lw a1, 0(t0); beqz a1, 1f
+    lbu     t0, 0(a1); beqz t0, 1f
+    call    _fmt_cstr
+    lw      t0, 136(sp); beqz t0, 2f
+    la      a1, .Ls_middot_sp; call _fmt_cstr
+1:  lw      a1, 136(sp); beqz a1, 2f
+    srli    a1, a1, 10; call _fmt_u32_p; la a1, .Ls_sp_kib; call _fmt_cstr
+2:  li      a2, 40; li t0, 170; bltu s10, t0, 3f; li a2, 46
+3:  mv      a0, s5; addi a1, s9, -14; addi a3, sp, 80; lhu a4, CV_FG(s5); call _cv_right_col
+
+    addi    t0, s9, -78; sh t0, CV_XMAX(s5)
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    li      a2, 36; li t0, 170; bltu s10, t0, 4f; li a2, 42
+4:  mv      a0, s5; li a1, 14; lw a3, 140(sp); lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5); sh s9, CV_XMAX(s5)
+
+    li      a2, 56; li t0, 170; bltu s10, t0, 5f; li a2, 74
+5:  mv      a0, s5; li a1, 14; la a3, .Ls_ota_ask; call _cv_text_fg
+    li      a2, 70; li t0, 170; bltu s10, t0, 6f; li a2, 96
+6:  mv      a0, s5; li a1, 14; la a3, .Ls_ota_cancel_s; lhu a4, CV_DIM(s5); call _cv_text_col
+    mv      a0, s5; li a1, 14; addi a2, s10, -36; li a3, 16; la a4, .Ls_ota_accept_s; call _cv_hold_pill
+    j       .Lsrf_ok
+
+.Llg_ota_status:
+    lw      a0, 128(sp); addi a1, sp, 132; addi a2, sp, 136; addi a3, sp, 140; call _ui_ota_info
+    lw      t0, 128(sp); li t1, OTA_UI_READY; bne t0, t1, 1f
+    li      t1, 220; bgeu s9, t1, 1f; la a0, .Ls_ota_rdy_s
+1:  mv      s6, a0                      /* stage_cstr */
+
+    addi    a0, sp, 80; lw a1, 128(sp); lw a2, 132(sp); lw a3, 136(sp); call _fmt_ota_right
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    li      a2, 38; li t0, 170; bltu s10, t0, 2f; li a2, 44
+2:  mv      a0, s5; addi a1, s9, -14; addi a3, sp, 80; lhu a4, CV_FG(s5); call _cv_right_col
+
+    addi    t0, s9, -64; sh t0, CV_XMAX(s5)
+    li      a2, 38; li t0, 170; bltu s10, t0, 3f; li a2, 44
+3:  mv      a0, s5; li a1, 14; mv a3, s6; lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5); sh s9, CV_XMAX(s5)
+
+    li      a2, 60; li t0, 170; bltu s10, t0, 4f; li a2, 72
+4:  mv      a0, s5; li a1, 14; addi a3, s9, -28; li a4, 16; lw a5, 132(sp); lw a6, 136(sp); call _cv_progress
+
+    addi    a0, sp, 32; lw a1, 132(sp); srli a1, a1, 10; call _fmt_u32_p
+    la      a1, .Ls_sl_sp; call _fmt_cstr
+    lw      a1, 136(sp); srli a1, a1, 10; call _fmt_u32_p; la a1, .Ls_sp_kib; call _fmt_cstr
+    li      a3, 84; li t0, 170; bltu s10, t0, 5f; li a3, 102
+5:  mv      a0, s5; li a1, 14; addi a2, s9, -14; addi a4, sp, 32; lw a5, 140(sp); call _cv_kv_row
+
+    li      t0, 170; bltu s10, t0, .Lsrf_ok
+    la      t0, .Lw_ota_src; lw a5, 0(t0); beqz a5, .Lsrf_ok
+    lbu     t0, 0(a5); beqz t0, .Lsrf_ok
+    mv      a0, s5; li a1, 14; addi a2, s9, -14; li a3, 126; la a4, .Ls_lbl_src; call _cv_kv_row
+    j       .Lsrf_ok
+
+.Llg_ble_pin:
+    mv      a0, s5; li a1, 16; li a2, 42; li a3, 1; call _cv_icon_ble
+    mv      a0, s5; li a1, 38; li a2, 45; la a3, .Ls_ble_enter; lhu a4, CV_DIM(s5); call _cv_text_col
+    addi    a0, sp, 32; call _fmt_ble_pin6
+    li      t0, 3; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 24; li a2, 68; addi a3, sp, 32; lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    j       .Lsrf_ok
+
+.Llg_dots:
+    mv      a2, s6; bltu a2, s8, 1f; addi a2, s8, -1
+1:  mv      a0, s5; addi a1, s10, -8; mv a3, s8; call _cv_dots
+
+.Lsrf_ok:
+    li      a0, 1
+    j       .Lsrf_epi
+.Lsrf_dark:
+    li      a0, 0
+.Lsrf_epi:
+    lw      ra, 220(sp); lw s0, 216(sp); lw s1, 212(sp); lw s2, 208(sp)
+    lw      s3, 204(sp); lw s4, 200(sp); lw s5, 196(sp); lw s6, 192(sp)
+    lw      s7, 188(sp); lw s8, 184(sp); lw s9, 180(sp); lw s10, 176(sp)
+    addi    sp, sp, 224
+    ret
+.size mc_ui_render_surface, .-mc_ui_render_surface
+
+/* ============================================================================
+ * Read-Only UI Strings & 5x7 ASCII + Cyrillic Fonts
+ * ============================================================================ */
+.section .rodata.ui_strings, "a", @progbits
 .balign 4
 .Lui_comp_titles:
-    .word   .Lt_c_home, .Lt_c_msg_s, .Lt_c_near, .Lt_c_rad, .Lt_c_gps, .Lt_c_adv
+    .word   .Lt_c_home, .Lt_c_msg_w, .Lt_c_near, .Lt_c_rad, .Lt_c_gps, .Lt_c_adv
 .Lui_rptr_titles:
     .word   .Lt_r_home, .Lt_r_near, .Lt_r_traf, .Lt_c_rad, .Lt_r_pwr
 
-.Lt_c_home:     .asciz "Узел"
-.Lt_c_msg_s:    .asciz "Сообщения"
-.Lt_c_near:     .asciz "Рядом"
-.Lt_c_rad:      .asciz "Радио"
-.Lt_c_gps:      .asciz "GPS"
-.Lt_c_adv:      .asciz "Анонс"
-.Lt_r_home:     .asciz "Репитер"
-.Lt_r_near:     .asciz "Соседи"
-.Lt_r_traf:     .asciz "Трафик"
-.Lt_r_pwr:      .asciz "Система"
-.Lt_ota:        .asciz "OTA"
-.Ls_v_cyr:      .asciz "В"
-.Ls_m_cyr:      .asciz "м"
-.Ls_h_cyr:      .asciz "ч"
-.Ls_h_sp_cyr:   .asciz "ч "
-.Ls_d_sp_cyr:   .asciz "д "
-.Ls_mhz:        .asciz "МГц"
-.Ls_sp_mhz:     .asciz " МГц"
-.Ls_sp_dbm:     .asciz " дБм"
-.Ls_db_sp:      .asciz " дБ"
-.Ls_sf:         .asciz "SF"
-.Ls_dot_bw:     .asciz " · BW "
-.Ls_dot_cr:     .asciz " · CR"
-.Ls_rssi_rxtx_s:.asciz "RSSI-95 RX/TX"
-.Ls_lbl_id:     .asciz "ID узла"
-.Ls_def_idhex:  .asciz "3FA2"
-.Ls_lbl_up:     .asciz "Аптайм"
-.Ls_lbl_fw:     .asciz "Сборка"
-.Ls_fw_passport:.asciz "OMCASM v1.18"
-.Ls_pusto:      .asciz "Пусто"
-.Ls_2m:         .asciz "2м"
-.Ls_def_chan:   .asciz "Public"
-.Ls_def_msg1:   .asciz "Вася: Привет всем,"
-.Ls_def_msg2:   .asciz "кто на связи?"
-.Ls_gps_fix:    .asciz "7 спутн. · 3D"
-.Ls_adv_local:  .asciz "Локальный"
-.Ls_adv_0hop:   .asciz "0 хопов"
-.Ls_act_gps:    .asciz "Выкл GPS"
-.Ls_act_send:   .asciz "Отправить"
-.Ls_act_ble_win:.asciz "Окно BLE"
-.Ls_lbl_rx:     .asciz "RX"
-.Ls_lbl_tx:     .asciz "TX"
-.Ls_lbl_fwd:    .asciz "FWD"
-.Ls_lbl_crc:    .asciz "CRC"
-.Ls_noise_112:  .asciz "Шум -112 дБм"
-.Ls_lbl_powersave: .asciz "Энергосб."
-.Ls_val_sleep_full:.asciz "Сон 94%"
-.Ls_lbl_duty:   .asciz "Лимит эфира"
-.Ls_val_duty10: .asciz "10%"
-.Ls_ota_hdr:    .asciz "Загрузка"
-.Ls_83pct:      .asciz "83%"
-.Ls_39_47kb:    .asciz "39 / 47 КБ"
-.Ls_omcasm:     .asciz "OMCASM"
-.Lhex_chars:    .ascii "0123456789ABCDEF"
+.Lt_c_home:         .asciz "Узел"
+.Lt_c_msg_w:        .asciz "Сообщения"
+.Lt_c_near:         .asciz "Рядом"
+.Lt_c_rad:          .asciz "Радио"
+.Lt_c_gps:          .asciz "GPS"
+.Lt_c_adv:          .asciz "Анонс"
+.Lt_r_home:         .asciz "Репитер"
+.Lt_r_near:         .asciz "Соседи"
+.Lt_r_traf:         .asciz "Трафик"
+.Lt_r_pwr:          .asciz "Система"
+.Lt_ota_prompt:     .asciz "Запрос OTA"
+.Lt_ota_status:     .asciz "Обновление ПО"
+.Lt_ble_pin:        .asciz "Bluetooth · PIN"
+.Ls_ble_enter:      .asciz "Код сопряжения"
 
-.Lg_dot_n:      .byte 0x60,0x60,0x00,0x00,0x00
-.Lg_col_n:      .byte 0x36,0x36,0x00,0x00,0x00
-.Lg_mid_n:      .byte 0x00,0x18,0x18,0x00,0x00
-.Lg_ble_5x7:    .byte 0x22,0x14,0x7F,0x2A,0x14
+.Ls_empty:          .asciz ""
+.Ls_v_cyr:          .asciz "В"
+.Ls_m_cyr:          .asciz "м"
+.Ls_h_cyr:          .asciz "ч"
+.Ls_d_cyr:          .asciz "д"
+.Ls_lt1m:           .asciz "<1м"
+.Ls_h_sp_cyr:       .asciz "ч "
+.Ls_d_sp_cyr:       .asciz "д "
+.Ls_mhz:            .asciz "МГц"
+.Ls_sp_mhz:         .asciz " МГц"
+.Ls_sp_dbm:         .asciz " дБм"
+.Ls_db_sp:          .asciz " дБ"
+.Ls_sf:             .asciz "SF"
+.Ls_dot_bw:         .asciz " · BW "
+.Ls_dot_cr:         .asciz " · CR"
+.Ls_id_hash:        .asciz "ID #"
+.Ls_id_pfx:         .asciz "#"
+.Ls_dot_id:         .asciz " · #"
+.Ls_hop_dot:        .asciz "х · "
+.Ls_middot_sp:      .asciz " · "
+.Ls_lbl_id:         .asciz "ID узла"
+.Ls_lbl_fw:         .asciz "Сборка"
+.Ls_fw_passport:    .asciz "OMCASM v1.18"
+.Ls_pusto:          .asciz "Пусто"
+.Ls_no_msgs:        .asciz "Нет сообщений"
+.Ls_gps_search:     .asciz "Поиск..."
+.Ls_gps_wait:       .asciz "Ожидание NMEA"
+.Ls_gps_off:        .asciz "GPS выкл"
+.Ls_gps_pwr_off:    .asciz "Питание откл."
+.Ls_sats_3d:        .asciz " спутн. · 3D"
+.Ls_fix_3d:         .asciz "Фикс 3D"
+.Ls_adv_local:      .asciz "Локальный"
+.Ls_adv_flood:      .asciz "На всю сеть"
+.Ls_adv_0hop:       .asciz "0 хопов"
+.Ls_adv_fsub:       .asciz "flood · сеть"
+.Ls_act_gps:        .asciz "Выкл GPS"
+.Ls_act_gps_on:     .asciz "Вкл GPS"
+.Ls_act_send:       .asciz "Отправить"
+.Ls_act_ble_win:    .asciz "Окно BLE"
+.Ls_lbl_rx:         .asciz "RX"
+.Ls_lbl_tx:         .asciz "TX"
+.Ls_lbl_fwd:        .asciz "FWD"
+.Ls_lbl_crc:        .asciz "CRC"
+.Ls_lbl_air:        .asciz "Эфир"
+.Ls_shum_sp:        .asciz "Шум "
+.Ls_dash2:          .asciz "--"
+.Ls_rssi_sp:        .asciz "RSSI "
+.Ls_rssi_nosp:      .asciz "RSSI"
+.Ls_dot_rxtx:       .asciz " · RX/TX"
+.Ls_sp_rxtx:        .asciz " RX/TX"
+.Ls_rx_sl_tx:       .asciz "RX / TX"
+.Ls_lbl_powersave:  .asciz "Энергосб."
+.Ls_son_sp:         .asciz "Сон "
+.Ls_on_ru:          .asciz "вкл"
+.Ls_off_ru:         .asciz "выкл"
+.Ls_lbl_duty:       .asciz "Лимит эфира"
+.Ls_lbl_up:         .asciz "Аптайм"
+.Ls_lbl_src:        .asciz "Канал"
+.Ls_ota_idle:       .asciz "Нет обновлений"
+.Ls_ota_rcv:        .asciz "Приём..."
+.Ls_ota_vfy:        .asciz "Проверка..."
+.Ls_ota_rdy:        .asciz "Перезапуск..."
+.Ls_ota_rdy_s:      .asciz "Перезапуск"
+.Ls_ota_err:        .asciz "Ошибка OTA"
+.Ls_ota_ask:        .asciz "Установить обновление ПО?"
+.Ls_ota_accept_s:   .asciz "Удерж: Принять"
+.Ls_ota_cancel_s:   .asciz "Нажм: Отмена"
+.Ls_err_hash:       .asciz "Код #"
+.Ls_sboy:           .asciz "Сбой"
+.Ls_omcasm:         .asciz "OMCASM"
+.Ls_sp_kib:         .asciz " КиБ"
+.Ls_sl_sp:          .asciz " / "
+.Lhex_chars:        .ascii "0123456789ABCDEF"
 
-.weak g_ts_ctx
-.weak g_comp_tz_sec
-.weak g_comp_ui_show_clock
-
-.section .text.rv_home_clk, "ax", @progbits
-.balign 4
-/* a0 = dst_buf, a1 = node */
-.Lrv_fmt_home_clk:
-    la      t0, g_ts_ctx
-    beqz    t0, .Lrvfc_known
-    lbu     t1, 17(t0)
-    bnez    t1, .Lrvfc_known
-    li      t2, '-'
-    sb      t2, 0(a0); sb t2, 1(a0); sb t2, 3(a0); sb t2, 4(a0)
-    li      t2, ':'; sb t2, 2(a0)
-    sb      zero, 5(a0)
-    ret
-.Lrvfc_known:
-    li      t1, 1700076480
-    beqz    a1, 1f
-    lw      t0, NODE_OFF_RTC_SEC(a1)
-    beqz    t0, 1f; mv t1, t0
-1:  li      t2, 86400
-    remu    t1, t1, t2
-    la      t0, g_comp_tz_sec
-    beqz    t0, 2f
-    lw      t0, 0(t0)
-    add     t1, t1, t0
-    bgez    t1, 3f; add t1, t1, t2
-3:  blt     t1, t2, 2f; sub t1, t1, t2
-2:  li      t2, 3600
-    divu    t3, t1, t2                  /* hh */
-    remu    t1, t1, t2
-    li      t2, 60
-    divu    t4, t1, t2                  /* mm */
-    li      t2, 10
-    divu    t5, t3, t2; addi t5, t5, '0'; sb t5, 0(a0)
-    remu    t5, t3, t2; addi t5, t5, '0'; sb t5, 1(a0)
-    li      t5, ':'; sb t5, 2(a0)
-    divu    t5, t4, t2; addi t5, t5, '0'; sb t5, 3(a0)
-    remu    t5, t4, t2; addi t5, t5, '0'; sb t5, 4(a0)
-    sb      zero, 5(a0)
-    ret
-
-.section .rodata, "a", @progbits
+.Lglyph_flame_5x7:  .byte 0x30,0x78,0x7E,0x7D,0x30
+.Lglyph_middot_5x7: .byte 0x00,0x18,0x18,0x00,0x00
+.Lglyph_ble_5x7:    .byte 0x22,0x14,0x7F,0x2A,0x14
 
 .Lfont_ascii_5x7:
     .byte 0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x5F,0x00,0x00, 0x00,0x07,0x00,0x07,0x00, 0x14,0x7F,0x14,0x7F,0x14

@@ -14,7 +14,8 @@
 .equ NODE_FLAG_ADVERT_PENDING,  0x0100
 .equ NODE_FLAG_REBOOT_PENDING,  0x0200
 .equ NODE_FLAG_RADIO_DIRTY,     0x0400
-.equ NODE_FLAG_ADVERT_FLOOD,    0x0800
+
+.weak g_ui_ota_src
 
 .equ DEFAULT_FREQ_HZ,           869618000
 .equ DEFAULT_BW_HZ,             62500
@@ -86,6 +87,10 @@
 .align 2
 .Lcmp_node:         .space NODE_STRUCT_SIZE
 .Lcmp_pkt:          .space PKT_STRUCT_SIZE
+.Lcmp_ack_pkt:      .space PKT_STRUCT_SIZE
+.Lcmp_orig_plen:    .byte 0
+.Lcmp_fwd_plen:     .byte 0
+.balign 4
 .Lcmp_raw:          .space 260
 .Lcmp_in_frame:     .space 260
 .Lcmp_out_frame:    .space 260
@@ -548,68 +553,10 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     lbu     t0, PKT_OFF_HEADER(s1)
     srli    t0, t0, MC_PH_TYPE_SHIFT
     andi    t0, t0, MC_PH_TYPE_MASK
-    li      t1, MC_PT_ACK
-    beq     t0, t1, .Lcrx_ack
     li      t1, MC_PT_TXT_MSG
     beq     t0, t1, .Lcrx_txt
     li      t1, MC_PT_RAW_CUSTOM
     beq     t0, t1, .Lcrx_custom
-    j       .Lcrx_allow
-
-.Lcrx_ack:
-    lhu     t2, PKT_OFF_PAYLOAD_LEN(s1)
-    li      t3, 4
-    bltu    t2, t3, .Lcrx_allow
-    lbu     a1, (PKT_OFF_PAYLOAD + 0)(s1)
-    lbu     t4, (PKT_OFF_PAYLOAD + 1)(s1)
-    slli    t4, t4, 8
-    or      a1, a1, t4
-    lbu     t4, (PKT_OFF_PAYLOAD + 2)(s1)
-    slli    t4, t4, 16
-    or      a1, a1, t4
-    lbu     t4, (PKT_OFF_PAYLOAD + 3)(s1)
-    slli    t4, t4, 24
-    or      a1, a1, t4
-    sw      a1, 44(sp)                  /* save ack */
-    la      a0, .Lcmp_ack_table
-    mv      a2, sp                      /* out_ms at sp+0 */
-    addi    a3, sp, 8                   /* out_pub32 at sp+8..39 */
-    call    mc_ack_table_match
-    beqz    a0, .Lcrx_allow
-
-    /* Note confirmed path in FloodGuard */
-    la      a0, .Lcmp_flood_guard
-    li      a1, 2                       /* op=note_confirmed */
-    addi    a2, sp, 8                   /* pub32 prefix6 */
-    lw      a3, NODE_OFF_UPTIME_MS(s0)
-    li      a4, 0
-    li      a5, 0
-    call    mc_flood_guard_check
-
-    /* Push PUSH_CODE_SEND_CONFIRMED (9B: code + ack4 + rtt4) */
-    la      t0, (.Lcmp_out_frame + 3)
-    li      t1, PUSH_CODE_SEND_CONFIRMED
-    sb      t1, 0(t0)
-    lw      t1, 44(sp)
-    sb      t1, 1(t0)
-    srli    t2, t1, 8
-    sb      t2, 2(t0)
-    srli    t2, t1, 16
-    sb      t2, 3(t0)
-    srli    t2, t1, 24
-    sb      t2, 4(t0)
-    lw      t1, NODE_OFF_UPTIME_MS(s0)
-    lw      t2, 0(sp)
-    sub     t1, t1, t2
-    sb      t1, 5(t0)
-    srli    t2, t1, 8
-    sb      t2, 6(t0)
-    srli    t2, t1, 16
-    sb      t2, 7(t0)
-    srli    t2, t1, 24
-    sb      t2, 8(t0)
-    li      a0, 9
-    call    .Lcmp_send_v14
     j       .Lcrx_allow
 
 .Lcrx_txt:
@@ -635,7 +582,14 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     bltu    t3, t4, .Lcrx_allow
     li      t4, REQ_TYPE_OTA_MANIFEST
     bgtu    t3, t4, .Lcrx_allow
-    la      t4, (.Lcmp_out_frame + 3)
+    la      t0, g_ui_ota_src
+    beqz    t0, 1f
+    li      t1, 'L'; sb t1, 0(t0)
+    li      t1, 'o'; sb t1, 1(t0)
+    li      t1, 'R'; sb t1, 2(t0)
+    li      t1, 'a'; sb t1, 3(t0)
+    sb      zero, 4(t0)
+1:  la      t4, (.Lcmp_out_frame + 3)
     sb      t3, 0(t4)
     la      a0, .Lcmp_ota_sess
     mv      a1, t3
@@ -678,6 +632,29 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     mv      s0, a0                      /* node */
     mv      s1, a1                      /* total_frame_len (3 + plen) */
 
+    /* Flush any pending g_comp_tx_pkt before dispatching a new command */
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    li      t1, NODE_FLAG_TX_PENDING
+    and     t1, t0, t1
+    beqz    t1, .Lcdf_after_flush
+    li      t1, ~NODE_FLAG_TX_PENDING
+    and     t0, t0, t1
+    sh      t0, NODE_OFF_FLAGS(s0)
+    la      a0, g_comp_tx_pkt
+    la      a1, .Lcmp_raw
+    call    mc_packet_encode
+    blez    a0, .Lcdf_after_flush
+    mv      s2, a0
+    la      a0, .Lcmp_raw
+    mv      a1, s2
+    call    lr2021_tx
+    bnez    a0, 1f
+    lw      t0, NODE_OFF_TX_COUNT(s0)
+    addi    t0, t0, 1
+    sw      t0, NODE_OFF_TX_COUNT(s0)
+1:  call    lr2021_set_rx
+
+.Lcdf_after_flush:
     la      t0, .Lcmp_in_frame
     addi    s2, t0, 3                   /* payload ptr */
     addi    t1, s1, -3                  /* plen */
@@ -689,7 +666,13 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     bltu    t2, t3, .Lcdf_chk_mcrs
     li      t3, REQ_TYPE_OTA_MANIFEST
     bgtu    t2, t3, .Lcdf_chk_mcrs
-    la      t4, (.Lcmp_out_frame + 3)
+    la      t0, g_ui_ota_src
+    beqz    t0, 1f
+    li      t3, 'U'; sb t3, 0(t0)
+    li      t3, 'S'; sb t3, 1(t0)
+    li      t3, 'B'; sb t3, 2(t0)
+    sb      zero, 3(t0)
+1:  la      t4, (.Lcmp_out_frame + 3)
     sb      t2, 0(t4)
     la      a0, .Lcmp_ota_sess
     mv      a1, t2
@@ -702,6 +685,10 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     addi    a0, a0, 1
     call    .Lcmp_send_v14
 .Lcdf_ota_post:
+    la      a0, .Lcmp_ui_state
+    mv      a1, s0
+    la      a2, .Lcmp_fb1024
+    call    mc_ui_render
     la      t0, .Lcmp_ota_sess
     lw      t0, OTA_COMMITTED(t0)
     beqz    t0, .Lcdf_done
@@ -735,7 +722,13 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     /* 3. BLE ATT PDU ('A') + drain NUS RX notify */
     li      t3, 'A'
     bne     t2, t3, .Lcdf_chk_smp
-    la      a0, .Lcmp_ble_host
+    la      t0, g_ui_ota_src
+    beqz    t0, 1f
+    li      t3, 'B'; sb t3, 0(t0)
+    li      t3, 'L'; sb t3, 1(t0)
+    li      t3, 'E'; sb t3, 2(t0)
+    sb      zero, 3(t0)
+1:  la      a0, .Lcmp_ble_host
     addi    a1, s2, 1
     addi    a2, t1, -1
     la      a3, (.Lcmp_out_frame + 3)
@@ -770,20 +763,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     j       .Lcdf_done
 
 .Lcdf_core:
-    /* 5. Standard v14 companion commands; track ACKs on CMD_SEND_TXT_MSG */
-    li      t3, CMD_SEND_TXT_MSG
-    bne     t2, t3, .Lcdf_call_core
-    li      t4, 38
-    addi    a3, s0, NODE_OFF_PUB_KEY
-    bltu    t1, t4, .Lcdf_add_ack
-    addi    a3, s2, 6
-.Lcdf_add_ack:
-    la      a0, .Lcmp_ack_table
-    lw      a2, NODE_OFF_UPTIME_MS(s0)
-    mv      a1, a2
-    call    mc_ack_table_add
-
-.Lcdf_call_core:
+    /* 5. Standard v14 companion commands (CMD_SEND_TXT_MSG records real SHA-256 ACK inside companion.S) */
     mv      a0, s0
     la      a1, .Lcmp_in_frame
     mv      a2, s1
@@ -986,46 +966,78 @@ app_main:
     lbu     t0, 1(sp)
     sb      t0, PKT_OFF_RSSI(s1)
 
-    /* Companion Phase 2 RX checks (ACK match, FloodGuard, TimeSync, OTA) */
-    mv      a0, s0
-    mv      a1, s1
-    call    .Lcmp_rx_phase2
-    beqz    a0, .Lcmp_serial_poll
+    /* Save incoming path_len BEFORE mc_mesh_route_rx mutates pkt.path_len for client_repeat */
+    lbu     t0, PKT_OFF_PATH_LEN(s1)
+    la      t1, .Lcmp_orig_plen
+    sb      t0, 0(t1)
 
+    /* Deduplicate & route received packet (drops self-originated TX echoes after 0x88 log) */
     mv      a0, s0
     mv      a1, s1
     call    mc_mesh_route_rx
-    mv      s6, a0
+    beqz    a0, .Lcmp_serial_poll
+    mv      s6, a0                      /* save route action */
 
-    /* Push received ADVERT to host app as PUSH_CODE_ADVERT */
-    lbu     t0, PKT_OFF_HEADER(s1)
-    srli    t0, t0, MC_PH_TYPE_SHIFT
-    andi    t0, t0, MC_PH_TYPE_MASK
-    li      t1, MC_PT_ADVERT
-    bne     t0, t1, .Lcmp_chk_fwd
-    beqz    s6, .Lcmp_serial_poll       /* dropped */
+    /* Preserve forwarding path_len, restore original incoming path_len for local delivery */
+    lbu     t0, PKT_OFF_PATH_LEN(s1)
+    la      t1, .Lcmp_fwd_plen
+    sb      t0, 0(t1)
+    la      t1, .Lcmp_orig_plen
+    lbu     t0, 0(t1)
+    sb      t0, PKT_OFF_PATH_LEN(s1)
 
-    la      t2, .Lcmp_out_frame
-    li      t0, COMP_FRAME_OUT
-    sb      t0, 0(t2)
-    li      t0, 33                      /* 1 + 32 bytes */
-    sb      t0, 1(t2)
-    sb      zero, 2(t2)
-    li      t0, PUSH_CODE_ADVERT
-    sb      t0, 3(t2)
-    addi    t3, s1, PKT_OFF_PAYLOAD
-    addi    t4, t2, 4
-    li      t5, MC_PUB_KEY_SIZE
-.Lcmp_push_adv:
-    lbu     t0, 0(t3)
-    sb      t0, 0(t4)
-    addi    t3, t3, 1
-    addi    t4, t4, 1
-    addi    t5, t5, -1
-    bnez    t5, .Lcmp_push_adv
-    mv      a0, t2
-    li      a1, 36
+    /* Companion Phase 2 RX checks (TimeSync, FloodGuard, LoRa OTA) */
+    mv      a0, s0
+    mv      a1, s1
+    call    .Lcmp_rx_phase2
+    beqz    a0, .Lcmp_restore_fwd
+
+    /* Full Companion RX processor (GRP_DATA, GRP_TXT, TXT_MSG, ADVERT, ACK, REQ, RESPONSE, PATH, TRACE, CONTROL, RAW_CUSTOM) */
+    mv      a0, s0
+    mv      a1, s1
+    la      a2, .Lcmp_out_frame
+    la      a3, .Lcmp_ack_pkt
+    call    mc_companion_rx_packet
+    blez    a0, .Lcmp_chk_rx_ack
+    mv      a1, a0
+    la      a0, .Lcmp_out_frame
     call    hal_serial_write
+    la      t0, .Lcmp_out_frame
+    lbu     t0, 3(t0)
+    li      t1, PUSH_CODE_MSG_WAITING
+    bne     t0, t1, .Lcmp_chk_rx_ack
+    la      a0, .Lcmp_ui_state
+    mv      a1, s0
+    la      a2, .Lcmp_fb1024
+    call    mc_ui_render
+
+.Lcmp_chk_rx_ack:
+    /* Transmit auto-ACK / return PATH / self-REQ reply if generated */
+    la      t0, .Lcmp_ack_pkt
+    lhu     t1, PKT_OFF_PAYLOAD_LEN(t0)
+    beqz    t1, .Lcmp_restore_fwd
+    mv      a0, t0
+    mv      a1, s2
+    call    mc_packet_encode
+    blez    a0, .Lcmp_restore_fwd
+    mv      t6, a0
+    li      a0, 1
+    call    hal_led_set
+    mv      a0, s2
+    mv      a1, t6
+    call    lr2021_tx
+    bnez    a0, 1f
+    lw      t0, NODE_OFF_TX_COUNT(s0)
+    addi    t0, t0, 1
+    sw      t0, NODE_OFF_TX_COUNT(s0)
+1:  li      a0, 0
+    call    hal_led_set
+    call    lr2021_set_rx
+
+.Lcmp_restore_fwd:
+    la      t1, .Lcmp_fwd_plen
+    lbu     t0, 0(t1)
+    sb      t0, PKT_OFF_PATH_LEN(s1)
 
 .Lcmp_chk_fwd:
     li      t0, ROUTE_FORWARD_FLOOD
@@ -1169,6 +1181,33 @@ app_main:
 .Lcmp_flags_check:
     lhu     s6, NODE_OFF_FLAGS(s0)
 
+    /* Transmit pending Companion TX packet (g_comp_tx_pkt) */
+    li      t1, NODE_FLAG_TX_PENDING
+    and     t0, s6, t1
+    beqz    t0, .Lcmp_chk_radio
+    li      t1, ~NODE_FLAG_TX_PENDING
+    and     s6, s6, t1
+    sh      s6, NODE_OFF_FLAGS(s0)
+    la      a0, g_comp_tx_pkt
+    mv      a1, s2
+    call    mc_packet_encode
+    blez    a0, .Lcmp_chk_radio
+    mv      t6, a0
+    li      a0, 1
+    call    hal_led_set
+    mv      a0, s2
+    mv      a1, t6
+    call    lr2021_tx
+    bnez    a0, 1f
+    lw      t0, NODE_OFF_TX_COUNT(s0)
+    addi    t0, t0, 1
+    sw      t0, NODE_OFF_TX_COUNT(s0)
+1:  li      a0, 0
+    call    hal_led_set
+    call    lr2021_set_rx
+
+.Lcmp_chk_radio:
+    lhu     s6, NODE_OFF_FLAGS(s0)
     andi    t0, s6, NODE_FLAG_RADIO_DIRTY
     beqz    t0, .Lcmp_chk_adv
     li      t1, ~NODE_FLAG_RADIO_DIRTY
