@@ -1,7 +1,7 @@
 /* ============================================================================
  * mc_ota_handle_req(OtaSession *s, u8 req_type, const u8 *in, u32 in_len,
  *                   u8 *out, u32 out_cap) -> u32 out_len
- *   a0 = s, a1 = req_type, a2 = in, a3 = in_len, a4 = out, a5 = out_cap
+ * Register map: s0=s, s1=req_type, s2=in, s3=in_len, s4=out, s5=out_cap.
  *
  * Note: `in` is the request body AFTER `req_type`.
  * ============================================================================ */

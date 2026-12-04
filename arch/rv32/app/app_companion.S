@@ -623,6 +623,8 @@ g_ui_gps_valid:     .byte 0
 
 /* ----------------------------------------------------------------------------
  * void app_main() — Companion v14 framing + LR2021 radio loop
+ * Register map (main loop): s0=&node, s1=&pkt, s2=raw_buf,
+ *   s3=rx_frame_pos, s4=rx_frame_expected_total, s5=last_sec_ms.
  * ---------------------------------------------------------------------------- */
 .section .text.app_main, "ax", @progbits
 .balign 4
@@ -713,18 +715,9 @@ app_main:
     call    hal_millis
     sw      a0, NODE_OFF_UPTIME_MS(s0)
 
-    la      t0, g_esp_sim_flash_ptr
-    lw      t0, 0(t0)
-    bnez    t0, .Lcmp_chk_sec
-
-    li      t0, GPIO_BASE
-    lw      t1, GPIO_IN(t0)
-    srli    t1, t1, PIN_BOOT
-    andi    t1, t1, 1
-    xori    a1, t1, 1
-    mv      a2, a0
+    mv      a1, a0
     la      a0, .Lcmp_ui_state
-    call    mc_ui_btn_event
+    call    app_poll_button
     beqz    a0, .Lcmp_chk_sec
     li      t0, 3
     bne     a0, t0, 2f

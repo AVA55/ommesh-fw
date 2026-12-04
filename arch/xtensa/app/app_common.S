@@ -196,5 +196,42 @@ app_off_ui:
 1:  retw.n
     .size app_off_ui, .-app_off_ui
 
+/* ============================================================================
+ * i32 app_poll_button(void *ui=a2, u32 now_ms=a3) -> i32
+ *   Reads active-LOW board PRG/BOOT button (g_board_cfg[+18]) -> mc_ui_btn_event.
+ *   Returns: 0 = idle, -1 = button-down edge (wake screen), >0 = UI event.
+ *   Register map: a2=ui, a3=now_ms, a6=was_down, a7=down.
+ * ============================================================================ */
+.equ BCFG_OFF_BTN,              18
+
     .align 4
-    .type app_refresh_ui, @function
+    .type app_poll_button, @function
+    .global app_poll_button
+app_poll_button:
+    entry   sp, 32
+    movi    a4, g_board_cfg
+    l8ui    a10, a4, BCFG_OFF_BTN
+    movi    a8, 0xFF
+    beq     a10, a8, .Lapb_none
+    call8   hal_gpio_read
+    movi    a7, 0
+    bnez    a10, .Lapb_ev
+    movi    a7, 1                   /* active-LOW: down = (gpio == 0) */
+.Lapb_ev:
+    l8ui    a6, a2, 4               /* was_down (UI_OFF_IS_DOWN) */
+    mov     a10, a2
+    mov     a11, a7
+    mov     a12, a3
+    call8   mc_ui_btn_event
+    bnez    a10, .Lapb_ret          /* event > 0 */
+    beqz    a7, .Lapb_none          /* not down */
+    bnez    a6, .Lapb_none          /* already down */
+    movi    a2, -1                  /* button-down edge -> wake redraw */
+    retw.n
+.Lapb_none:
+    movi    a2, 0
+    retw.n
+.Lapb_ret:
+    mov     a2, a10
+    retw.n
+    .size app_poll_button, .-app_poll_button

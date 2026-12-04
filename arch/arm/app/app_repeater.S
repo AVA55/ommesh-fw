@@ -461,6 +461,8 @@ _rptr_dispatch_frame:
 
 /* ============================================================================
  * void app_main() — Repeater Firmware Entry & Main Loop
+ * Register map (main loop): r4=&g_node_state, r5=&board_config, r6=now_ms,
+ *   sp+0..95=seed/id_blob, sp+96=snr, sp+100=rssi.
  * ============================================================================ */
     .global app_main
     .type app_main, %function
@@ -911,50 +913,14 @@ app_main:
 .Lrptr_after_ble:
 
     /* Poll user button -> UI intent -> render */
-    ldrb    r0, [r5, #BCFG_BTN_PIN]
-    cmp     r0, #0xFF
-    beq     .Lrptr_1hz
-    bl      hal_gpio_read
-    eor     r1, r0, #1              /* active-low pull-up -> down=1 */
-    ldr     r0, =g_ui_btn
-    ldrb    r3, [r0, #BTN_OFF_IS_DOWN]
-    push    {r1, r3}
-    mov     r2, r6
-    bl      mc_ui_btn_event
-    pop     {r1, r3}
-    cmp     r0, #0
-    bne     .Lrptr_btn_act
-    cmp     r1, #0
-    beq     .Lrptr_1hz
-    cmp     r3, #0
-    bne     .Lrptr_1hz
+    mov     r0, r5
+    ldr     r1, =g_ui_btn
     ldr     r2, =g_ui_st
-    ldrb    r3, [r2, #UI_OFF_MODE]
-    cmp     r3, #2
+    mov     r3, r6
+    bl      app_poll_button
+    cmp     r0, #0
     beq     .Lrptr_1hz
-    cmp     r3, #1
-    beq     .Lrptr_btn_wman
-    ldr     r3, [r2, #UI_OFF_LIT_UNTIL]
-    cmp     r6, r3
-    blo     .Lrptr_1hz
-    b       .Lrptr_btn_wake
-.Lrptr_btn_wman:
-    ldrb    r3, [r2, #UI_OFF_MANUAL_OFF]
-    cmp     r3, #0
-    bne     .Lrptr_btn_wake
-    ldr     r3, [r2, #UI_OFF_LIT_UNTIL]
-    cmp     r3, #0
-    beq     .Lrptr_1hz
-    cmp     r6, r3
-    blo     .Lrptr_1hz
-.Lrptr_btn_wake:
-    movs    r3, #1
-    strb    r3, [r2, #UI_OFF_WAKING]
-    movs    r3, #0
-    strb    r3, [r2, #UI_OFF_MANUAL_OFF]
-    ldr     r3, =UI_SCREEN_TIMEOUT_MS
-    adds    r3, r6, r3
-    str     r3, [r2, #UI_OFF_LIT_UNTIL]
+    bgt     .Lrptr_btn_act
     mov     r0, r6
     bl      _rptr_refresh_ui
     b       .Lrptr_1hz

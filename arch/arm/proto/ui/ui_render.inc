@@ -39,6 +39,7 @@ mc_ui_render:
     pop     {r4, pc}
     .size mc_ui_render, . - mc_ui_render
 
+/* Register map: r4=ui, r5=node, r6=now_ms, r7=buf, r8=mode_and_band, r9=&CvCtx(sp+16). */
     .global mc_ui_render_surface
     .type mc_ui_render_surface, %function
     .thumb_func

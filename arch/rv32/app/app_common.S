@@ -202,3 +202,36 @@ app_vt_readrun:
 .Lcvt_fail:
     li      a0, 0
     ret
+
+/* ============================================================================
+ * u32 app_poll_button(void *ui_state=a0, u32 now_ms=a1) -> u32 ui_event
+ *   Polls active-LOW GPIO9 BOOT button on XIAO ESP32-C6 (skipped in QEMU sim)
+ *   and feeds mc_ui_btn_event(ui_state, down, now_ms).
+ * ============================================================================ */
+.equ GPIO_BASE,                 0x60091000
+.equ GPIO_IN,                   0x3C
+.equ PIN_BOOT,                  9
+
+.globl app_poll_button
+.type app_poll_button, @function
+app_poll_button:
+    la      t0, g_esp_sim_flash_ptr
+    lw      t0, 0(t0)
+    bnez    t0, .Lapb_sim_none
+
+    li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    srli    t1, t1, PIN_BOOT
+    andi    t1, t1, 1
+    mv      a2, a1                  /* now_ms */
+    xori    a1, t1, 1               /* active-low -> down=1 */
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    call    mc_ui_btn_event
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+.Lapb_sim_none:
+    li      a0, 0
+    ret
+.size app_poll_button, .-app_poll_button

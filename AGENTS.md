@@ -6,17 +6,22 @@ This repository (`meshcore_asm`) is a **100% pure hand-written assembly** implem
 
 ## 1. Fast Navigation (Start Here!)
 
-Never scan multi-thousand-line `.S` files from line 1 when searching for a function or global.
+**Rule: Never scan multi-thousand-line `.S`/`.inc` files from line 1.** Always narrow to the exact 80–150 line window in 1–2 tool calls first:
 
-- **Instant cross-ISA lookup**:
-  ```powershell
-  python tools/symbol_index.py <symbol_or_regex>      # exact file:Lstart-Lend across arm/rv32/xtensa
-  python tools/symbol_index.py --file repeater_cli    # list all globals in matching .S file(s)
-  python tools/symbol_index.py --largest 20           # largest functions to watch/decompose
-  python tools/symbol_index.py --write-doc            # regenerate docs/SYMBOL_MAP.md after moving/adding symbols
-  ```
-- **Static cross-ISA map**: `docs/SYMBOL_MAP.md` (module line counts + every global symbol across all 3 ISAs).
-- **ABI & protocol specs**: `docs/ABI_SPEC.md` and `docs/PHASE2_MESHCORE_RS_SPEC.md`.
+1. **End-to-end subsystem flows & 10-board pinout matrix**: read `docs/FLOWS.md` (~200 lines) to locate the exact pipeline (button/UI/display, radio, BLE/serial, companion, repeater, OTA, flash, GPS/TimeSync).
+2. **Instant cross-ISA lookup (`tools/symbol_index.py`)**:
+   ```powershell
+   python tools/symbol_index.py <symbol_or_regex>                 # exact file:Lstart-Lend across arm/rv32/xtensa
+   python tools/symbol_index.py --refs <symbol_or_regex>          # all callers/address refs + enclosing function
+   python tools/symbol_index.py --outline <func> --arch arm       # section notes, .L labels & calls inside huge functions
+   python tools/symbol_index.py --board all                       # 10-board summary (ISA, MCU, BTN, display, board.S)
+   python tools/symbol_index.py --board t114                      # full board_config/g_board_cfg + board_init calls
+   python tools/symbol_index.py --const <pattern>                 # search .equ/.set/#define across include/ and arch/
+   python tools/symbol_index.py --file repeater_cli               # list all globals in matching .S file(s)
+   python tools/symbol_index.py --largest 20                      # largest functions to watch/decompose
+   python tools/symbol_index.py --write-doc                       # regenerate docs/SYMBOL_MAP.md after moving/adding symbols
+   ```
+3. **Static references**: `docs/SYMBOL_MAP.md` (cross-ISA symbol map), `docs/ABI_SPEC.md`, and `docs/PHASE2_MESHCORE_RS_SPEC.md`.
 
 ---
 
@@ -86,5 +91,6 @@ Key flags on `tools/verify_all.py`:
    - Put functions in individual `.section .text.<name>, "ax", ...` sections so `--gc-sections` works cleanly, and declare `.weak` for optional cross-module calls used in minimal QEMU suites (e.g., `protocol` does not link `timesync.S` or `storage_fs.S`).
 6. **Keep Modules Small & Readable**:
    - Prefer splitting files before they exceed ~1,000–1,200 lines (both `toolchain.py` and `verify_all.py` auto-discover `*.S` in `crypto`, `core`, `ota`, `ble`, `proto`, `hal`).
+   - Add a short `/* Register map: r5=..., r6=... */` comment at the top of long (>150L) functions/loops so readers don't have to trace callee-saved registers across hundreds of lines.
    - Prefer **1 instruction per line** (avoid packing multiple instructions with `;` in `rv32`/`xtensa`) so assembler diagnostics, diffs, and edits stay unambiguous.
    - After adding, renaming, or splitting `.S` files, run `python tools/symbol_index.py --write-doc`.

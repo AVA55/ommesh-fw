@@ -396,26 +396,10 @@ rep_poll_telemetry_ui:
     entry   sp, 64
 
     /* 1. Poll board PRG button -> mc_ui_btn_event -> mc_ui_render */
-    movi    a4, g_board_cfg
-    l8ui    a10, a4, BCFG_OFF_BTN
-    movi    a8, 0xFF
-    beq     a10, a8, .Lrpt_ui_tick
-    call8   hal_gpio_read
-    /* Active-LOW button: btn_down = (gpio == 0) */
-    movi    a11, 0
-    bnez    a10, .Lrpt_btn_ev
-    movi    a11, 1
-.Lrpt_btn_ev:
-    movi    a4, g_ui
-    l8ui    a6, a4, 4
-    mov     a7, a11
-    mov     a10, a4
-    mov     a12, a3
-    call8   mc_ui_btn_event
-    bnez    a10, .Lrpt_btn_act
-    beqz    a7, .Lrpt_ui_tick
-    bnez    a6, .Lrpt_ui_tick
-.Lrpt_btn_act:
+    movi    a10, g_ui
+    mov     a11, a3
+    call8   app_poll_button
+    beqz    a10, .Lrpt_ui_tick
     mov     a10, a2
     mov     a11, a3
     call8   rep_refresh_ui
@@ -568,6 +552,7 @@ rep_send_advert:
 
 /* ============================================================================
  * void app_main(void)
+ * Register map (main loop): a4=&g_node, a5=&g_board_cfg, sp+0=snr, sp+1=rssi.
  * ============================================================================ */
     .align 4
     .global app_main

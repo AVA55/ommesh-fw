@@ -454,6 +454,81 @@ _app_apply_ota_if_ready:
     .ltorg
 
 /* ============================================================================
+ * i32 app_poll_button(const void *board_cfg=r0, void *ui_btn=r1, void *ui_st=r2, u32 now_ms=r3)
+ *   Reads active-LOW board button -> mc_ui_btn_event -> dark-screen wake check.
+ *   Returns: 0 = idle, -1 = dark screen woke (redraw UI), >0 = UI intent (1..3).
+ *   Register map: r4=ui_btn, r5=ui_st, r6=now_ms, r7=down, r8=was_down.
+ * ============================================================================ */
+    .equ BCFG_BTN_PIN,          20
+    .equ BTN_OFF_IS_DOWN,       8
+    .equ UI_OFF_MODE,           0
+    .equ UI_OFF_WAKING,         2
+    .equ UI_OFF_LIT_UNTIL,      8
+    .equ UI_OFF_MANUAL_OFF,     16
+    .equ UI_SCREEN_TIMEOUT_MS,  60000
+
+    .type app_poll_button, %function
+    .thumb_func
+    .global app_poll_button
+app_poll_button:
+    push    {r4-r8, lr}
+    mov     r4, r1                  /* ui_btn */
+    mov     r5, r2                  /* ui_st */
+    mov     r6, r3                  /* now_ms */
+    ldrb    r0, [r0, #BCFG_BTN_PIN]
+    cmp     r0, #0xFF
+    beq     .Lapb_none
+    bl      hal_gpio_read
+    eor     r7, r0, #1              /* active-low pull-up -> down=1 */
+    ldrb    r8, [r4, #BTN_OFF_IS_DOWN]
+    mov     r0, r4
+    mov     r1, r7
+    mov     r2, r6
+    bl      mc_ui_btn_event
+    cmp     r0, #0
+    bne     .Lapb_ret               /* intent > 0 -> return directly */
+    /* Button-down edge on a dark screen wakes it immediately (without advancing page on release) */
+    cmp     r7, #0
+    beq     .Lapb_none
+    cmp     r8, #0
+    bne     .Lapb_none
+    ldrb    r3, [r5, #UI_OFF_MODE]
+    cmp     r3, #2                  /* AlwaysOn -> already lit */
+    beq     .Lapb_none
+    cmp     r3, #1                  /* Manual */
+    beq     .Lapb_wman
+    ldr     r3, [r5, #UI_OFF_LIT_UNTIL]
+    cmp     r6, r3
+    blo     .Lapb_none
+    b       .Lapb_wake
+.Lapb_wman:
+    ldrb    r3, [r5, #UI_OFF_MANUAL_OFF]
+    cmp     r3, #0
+    bne     .Lapb_wake
+    ldr     r3, [r5, #UI_OFF_LIT_UNTIL]
+    cmp     r3, #0
+    beq     .Lapb_none
+    cmp     r6, r3
+    blo     .Lapb_none
+.Lapb_wake:
+    movs    r3, #1
+    strb    r3, [r5, #UI_OFF_WAKING]
+    movs    r3, #0
+    strb    r3, [r5, #UI_OFF_MANUAL_OFF]
+    ldr     r3, =UI_SCREEN_TIMEOUT_MS
+    adds    r3, r6, r3
+    str     r3, [r5, #UI_OFF_LIT_UNTIL]
+    mvn     r0, #0                  /* -1 = woke dark screen */
+    pop     {r4-r8, pc}
+.Lapb_none:
+    movs    r0, #0
+.Lapb_ret:
+    pop     {r4-r8, pc}
+    .size app_poll_button, . - app_poll_button
+
+    .ltorg
+
+/* ============================================================================
  * Radio TX, Binary Framing & Telemetry Helpers
  * ============================================================================ */
 

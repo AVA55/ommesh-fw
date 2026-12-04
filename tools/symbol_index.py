@@ -1,12 +1,18 @@
-"""Cross-ISA assembly symbol index & lookup tool for meshcore_asm.
+"""Cross-ISA assembly symbol index, call-graph, outline, board & constant lookup tool.
 
-Helps developers and AI agents jump straight to any function or global symbol
-across ARM, RV32, and Xtensa without scanning multi-thousand-line .S files.
+Helps developers and AI agents jump straight to any function, caller, internal
+section, board pinout, or struct offset across ARM, RV32, and Xtensa without
+scanning multi-thousand-line .S files.
 
 Examples:
     python tools/symbol_index.py mc_timesync_verify_token
     python tools/symbol_index.py --file repeater_cli
     python tools/symbol_index.py --largest 20
+    python tools/symbol_index.py --refs mc_ui_btn_event
+    python tools/symbol_index.py --outline app_main --arch arm --file companion
+    python tools/symbol_index.py --board all
+    python tools/symbol_index.py --board t114
+    python tools/symbol_index.py --const BTN
     python tools/symbol_index.py --write-doc
 """
 import argparse
@@ -21,19 +27,81 @@ SUBDIR_ORDER = ("crypto", "core", "ota", "ble", "proto", "radio", "hal", "app")
 
 RE_GLOB = re.compile(r"^\s*\.glob(?:al|l)\s+([A-Za-z_][A-Za-z0-9_]*)")
 RE_LABEL = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:")
+RE_LOCAL_LABEL = re.compile(r"^\s*(\.L[A-Za-z0-9_]+)\s*:")
 RE_TYPE_FUNC = re.compile(r"^\s*\.type\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*[@%]function\b")
 RE_SIZE = re.compile(r"^\s*\.size\s+([A-Za-z_][A-Za-z0-9_]*)\s*,")
 RE_SECTION = re.compile(r"^\s*(?:\.section\s+([^\s,]+)|\.(text|bss|data|rodata)\b)")
+RE_EQU = re.compile(
+    r"^\s*(?:\.(?:equ|set)\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([^/;#*\r\n]+)|"
+    r"#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+([^/\r\n]+))"
+)
+RE_INLINE_COMMENT = re.compile(r"/\*\s*(.*?)\s*\*/|//\s*(.*)")
+
+# Call instructions across ARM Thumb-2, RV32IMAC, and Xtensa LX7 (matched per ;-separated stmt)
+RE_CALL = re.compile(
+    r"^\s*(?:bl(?:\.w)?|blx|call(?:0|4|8|12)?|tail|jal\s+[A-Za-z0-9_]+\s*,)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+# Reference-capable instructions (calls, jumps, address loads, data pointers)
+RE_ADDR_REF = re.compile(
+    r"^\s*(?:bl(?:\.w)?|blx|b(?:\.w)?|call(?:0|4|8|12)?|tail|j|jal\s+[A-Za-z0-9_]+\s*,|"
+    r"la\s+[A-Za-z0-9_]+\s*,|ldr\s+[A-Za-z0-9_]+\s*,\s*=|movi\s+[A-Za-z0-9_]+\s*,|"
+    r"\.word|\.long)\s*([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+RE_BLOCK_COMMENT = re.compile(r"^\s*/\*\s*(.*?)\s*(?:\*/)?\s*$")
+RE_LINE_COMMENT = re.compile(r"^\s*(?://|@)\s*(.+?)\s*$")
 
 
-def scan_file(path: Path):
-    """Return list of symbol dicts defined in a single .S file."""
+def _strip_comments(line: str, in_block: bool = False):
+    """Strip /* ... */ and // comments while tracking multiline block comment state."""
+    out = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if in_block:
+            end = line.find("*/", i)
+            if end == -1:
+                return "".join(out), True
+            in_block = False
+            i = end + 2
+        else:
+            if line[i : i + 2] == "/*":
+                in_block = True
+                i += 2
+            elif line[i : i + 2] == "//":
+                break
+            else:
+                out.append(line[i])
+                i += 1
+    return "".join(out), in_block
+
+
+def _extract_calls(code_line: str):
+    """Return list of called symbol names from a single (possibly ';'-joined) code line."""
+    found = []
+    for stmt in code_line.split(";"):
+        m = RE_CALL.match(stmt)
+        if m:
+            found.append(m.group(1))
+    return found
+
+
+def _file_arch_subdir(path: Path):
+    parts = path.relative_to(ROOT).parts
+    if len(parts) > 2 and parts[0] == "arch":
+        return parts[1], parts[2] if len(parts) > 3 else "other"
+    if parts[0] == "boards":
+        return "board", parts[1] if len(parts) > 2 else "boards"
+    if parts[0] == "include":
+        return "inc", "include"
+    return "other", parts[0]
+
+
+def scan_file(path: Path, include_local_funcs: bool = False):
+    """Return list of symbol dicts defined in a single .S/.inc file."""
     lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
     total_lines = len(lines)
     rel = path.relative_to(ROOT).as_posix()
-    parts = path.relative_to(ROOT).parts
-    arch = parts[1] if len(parts) > 2 and parts[0] == "arch" else "other"
-    subdir = parts[2] if len(parts) > 3 and parts[0] == "arch" else "other"
+    arch, subdir = _file_arch_subdir(path)
 
     globals_order = []
     global_set = set()
@@ -66,9 +134,21 @@ def scan_file(path: Path):
         if m_sz:
             size_end[m_sz.group(1)] = idx
 
-    # Compute ordered start lines for globals that have definitions in this file
+    # Optionally include file-local functions (e.g. _comp_refresh_ui)
+    syms_to_emit = list(globals_order)
+    if include_local_funcs:
+        seen = set(global_set)
+        for sym, lno in label_line.items():
+            if sym in seen:
+                continue
+            sec = label_section.get(sym, ".text")
+            is_text = not any(k in sec for k in (".bss", ".data", ".rodata", ".mcrs"))
+            if sym in func_set or (is_text and sym.startswith("_")):
+                seen.add(sym)
+                syms_to_emit.append((sym, lno))
+
     defined = []
-    for sym, g_line in globals_order:
+    for sym, g_line in syms_to_emit:
         start = label_line.get(sym, g_line)
         sec = label_section.get(sym, ".text")
         is_data = any(k in sec for k in (".bss", ".data", ".rodata", ".mcrs")) or sym.startswith("g_")
@@ -84,6 +164,7 @@ def scan_file(path: Path):
             "kind": kind,
             "section": sec,
             "file_lines": total_lines,
+            "is_global": sym in global_set,
         })
 
     defined.sort(key=lambda d: d["start"])
@@ -102,7 +183,7 @@ def scan_file(path: Path):
     return defined
 
 
-def scan_all():
+def scan_all(include_local_funcs: bool = False):
     entries = []
     file_stats = []
     for arch in ARCHES:
@@ -125,8 +206,319 @@ def scan_all():
                 "sub_rel": sub_rel,
                 "lines": n_lines,
             })
-            entries.extend(scan_file(p))
+            entries.extend(scan_file(p, include_local_funcs=include_local_funcs))
     return entries, file_stats
+
+
+def _iter_asm_files(arch_filter=None, file_pat=None, include_boards=True, include_headers=False):
+    paths = []
+    for arch in ARCHES:
+        if arch_filter and arch != arch_filter:
+            continue
+        base = ROOT / "arch" / arch
+        if base.exists():
+            paths.extend(sorted(p for p in base.rglob("*") if p.is_file() and p.suffix in (".S", ".inc")))
+    if include_boards and not arch_filter:
+        bdir = ROOT / "boards"
+        if bdir.exists():
+            paths.extend(sorted(p for p in bdir.rglob("*.S") if p.is_file()))
+    if include_headers and not arch_filter:
+        idir = ROOT / "include"
+        if idir.exists():
+            paths.extend(sorted(p for p in idir.rglob("*.inc") if p.is_file()))
+    if file_pat:
+        pat = file_pat.lower()
+        paths = [p for p in paths if pat in p.relative_to(ROOT).as_posix().lower()]
+    return paths
+
+
+def _enclosing_symbol(syms_in_file, lineno: int) -> str:
+    best = None
+    for s in syms_in_file:
+        if s["start"] <= lineno <= s["end"]:
+            best = s["symbol"]
+        elif s["start"] > lineno:
+            break
+    return best or "<top-level>"
+
+
+def find_refs(pattern: str, arch_filter=None, file_pat=None):
+    """Find all call / address / symbol references across arch/ and boards/."""
+    rx_sym = re.compile(pattern, re.IGNORECASE)
+    # Match exact symbol tokens on code lines (skip pure comments, labels, .globl/.type/.size)
+    re_tok = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+    results = []
+    for p in _iter_asm_files(arch_filter=arch_filter, file_pat=file_pat, include_boards=True):
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        if not rx_sym.search(text):
+            continue
+        lines = text.splitlines()
+        syms = scan_file(p, include_local_funcs=True)
+        rel = p.relative_to(ROOT).as_posix()
+        arch, _ = _file_arch_subdir(p)
+        in_block = False
+        for idx, raw in enumerate(lines, 1):
+            code, in_block = _strip_comments(raw, in_block)
+            code = code.strip()
+            if not code:
+                continue
+            if code.startswith((".globl", ".global", ".type", ".size", ".weak", ".section")):
+                continue
+            # Skip label definition itself (e.g. `mc_ui_btn_event:`)
+            m_lbl = RE_LABEL.match(code)
+            if m_lbl and rx_sym.fullmatch(m_lbl.group(1)):
+                continue
+            ref_kind = "ref"
+            matched = None
+            for stmt in code.split(";"):
+                stmt = stmt.strip()
+                m_ref = RE_ADDR_REF.match(stmt)
+                if m_ref and rx_sym.search(m_ref.group(1)):
+                    matched = m_ref.group(1)
+                    if RE_CALL.match(stmt):
+                        ref_kind = "call"
+                    elif stmt.startswith((".word", ".long")):
+                        ref_kind = "ptr"
+                    else:
+                        ref_kind = "addr"
+                    break
+            if not matched:
+                for m in re_tok.finditer(code):
+                    tok = m.group(1)
+                    if rx_sym.search(tok):
+                        matched = tok
+                        break
+            if not matched:
+                continue
+            results.append({
+                "arch": arch,
+                "file": rel,
+                "line": idx,
+                "in_func": _enclosing_symbol(syms, idx),
+                "kind": ref_kind,
+                "symbol": matched,
+                "code": raw.strip(),
+            })
+    return results
+
+
+def build_outline(pattern: str, arch_filter=None, file_pat=None):
+    """Build a compact structural outline (header, sections, labels, calls) of matching functions."""
+    rx = re.compile(pattern, re.IGNORECASE)
+    entries, _ = scan_all(include_local_funcs=True)
+    # Also scan board_init in boards/
+    bdir = ROOT / "boards"
+    if bdir.exists() and not arch_filter:
+        for bp in sorted(bdir.rglob("board.S")):
+            entries.extend(scan_file(bp, include_local_funcs=True))
+
+    matches = [e for e in entries if e["kind"] == "func" and rx.search(e["symbol"])]
+    if arch_filter:
+        matches = [e for e in matches if e["arch"] == arch_filter]
+    if file_pat:
+        fp = file_pat.lower()
+        matches = [e for e in matches if fp in e["file"].lower()]
+
+    outlines = []
+    for e in matches:
+        p = ROOT / e["file"]
+        lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+        start, end = e["start"], e["end"]
+
+        # Capture leading doc comment immediately before the symbol (up to 6 lines)
+        header_comments = []
+        scan_up = max(1, start - 8)
+        for lno in range(start - 1, scan_up - 1, -1):
+            s = lines[lno - 1].strip()
+            if not s or s.startswith((".globl", ".global", ".type", ".thumb_func", ".align", ".balign", ".section")):
+                continue
+            if s.startswith(("/*", "*", "//")):
+                header_comments.append((lno, s))
+            else:
+                break
+        header_comments.reverse()
+
+        items = []
+        seen_calls_in_block = set()
+        for lno in range(start, min(end, len(lines)) + 1):
+            raw = lines[lno - 1]
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            # Section/block comment on its own line
+            m_bc = RE_BLOCK_COMMENT.match(raw)
+            if m_bc:
+                txt = m_bc.group(1).strip("=*- \t")
+                if txt and len(txt) >= 4:
+                    items.append({"line": lno, "kind": "note", "text": txt})
+                    seen_calls_in_block.clear()
+                continue
+            m_lc = RE_LINE_COMMENT.match(raw)
+            if m_lc:
+                txt = m_lc.group(1).strip("=*- \t")
+                if txt and len(txt) >= 4:
+                    items.append({"line": lno, "kind": "note", "text": txt})
+                    seen_calls_in_block.clear()
+                continue
+            # Local label
+            m_ll = RE_LOCAL_LABEL.match(raw)
+            if m_ll:
+                items.append({"line": lno, "kind": "label", "text": m_ll.group(1)})
+                seen_calls_in_block.clear()
+            # Outgoing call(s)
+            code, _ = _strip_comments(raw, False)
+            for callee in _extract_calls(code):
+                if callee not in seen_calls_in_block:
+                    items.append({"line": lno, "kind": "call", "text": callee})
+                    seen_calls_in_block.add(callee)
+
+        outlines.append({
+            "symbol": e["symbol"],
+            "arch": e["arch"],
+            "file": e["file"],
+            "start": start,
+            "end": end,
+            "lines": e["lines"],
+            "header": [t for _, t in header_comments],
+            "items": items,
+        })
+    return outlines
+
+
+def find_consts(pattern: str, arch_filter=None, file_pat=None):
+    """Search .equ / .set / #define constants across include/ and arch/."""
+    rx = re.compile(pattern, re.IGNORECASE)
+    results = []
+    paths = _iter_asm_files(
+        arch_filter=arch_filter,
+        file_pat=file_pat,
+        include_boards=True,
+        include_headers=True,
+    )
+    for p in paths:
+        rel = p.relative_to(ROOT).as_posix()
+        arch, _ = _file_arch_subdir(p)
+        for idx, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            m = RE_EQU.match(line)
+            if not m:
+                continue
+            name = m.group(1) or m.group(3)
+            val = (m.group(2) or m.group(4)).strip()
+            if not rx.search(name) and not rx.search(line):
+                continue
+            cm = RE_INLINE_COMMENT.search(line)
+            comment = (cm.group(1) or cm.group(2)).strip() if cm else ""
+            results.append({
+                "name": name,
+                "value": val,
+                "arch": arch,
+                "file": rel,
+                "line": idx,
+                "comment": comment,
+            })
+    return results
+
+
+def parse_boards(board_filter: str = "all"):
+    """Parse all boards/*/board.S files for instant hardware/pinout lookup."""
+    bdir = ROOT / "boards"
+    boards = []
+    for bp in sorted(bdir.glob("*/board.S")):
+        name = bp.parent.name
+        if board_filter != "all" and board_filter.lower() not in name.lower():
+            continue
+        lines = bp.read_text(encoding="utf-8", errors="ignore").splitlines()
+        text = "\n".join(lines)
+        if ".thumb" in text:
+            arch, mcu = "arm", "nRF52840"
+        elif "entry   sp" in text or "entry\tsp" in text:
+            arch, mcu = "xtensa", "ESP32-S3"
+        else:
+            arch, mcu = "rv32", "ESP32-C6"
+
+        header_lines = []
+        for l in lines[:12]:
+            s = l.strip()
+            if s.startswith(("/*", "*")):
+                cleaned = s.lstrip("/* ").rstrip("*/ ").strip()
+                if cleaned and not set(cleaned) <= {"=", "-"}:
+                    header_lines.append(cleaned)
+
+        fields = []
+        in_cfg = False
+        cfg_sym = None
+        cfg_start = 0
+        init_start = 0
+        init_calls = []
+        for idx, line in enumerate(lines, 1):
+            m_lbl = RE_LABEL.match(line)
+            if m_lbl:
+                lbl = m_lbl.group(1)
+                if lbl in ("board_config", "g_board_cfg", "board_pinout_info"):
+                    in_cfg = True
+                    cfg_sym = lbl
+                    cfg_start = idx
+                    continue
+                elif lbl == "board_init":
+                    in_cfg = False
+                    init_start = idx
+                    continue
+                elif in_cfg:
+                    in_cfg = False
+            if in_cfg:
+                s = line.strip()
+                if s.startswith((".byte", ".hword", ".word", ".long")):
+                    parts = s.split(None, 1)
+                    directive = parts[0]
+                    rest = parts[1] if len(parts) > 1 else ""
+                    cm = RE_INLINE_COMMENT.search(rest)
+                    comment = (cm.group(1) or cm.group(2)).strip() if cm else ""
+                    val, _ = _strip_comments(rest, False)
+                    fields.append({"line": idx, "dir": directive, "value": val.strip(), "comment": comment})
+            elif init_start:
+                code, _ = _strip_comments(line, False)
+                for callee in _extract_calls(code):
+                    init_calls.append((idx, callee))
+
+        def _compact_btn():
+            for f in fields:
+                c = f["comment"].lower()
+                if "btn_pin" in c or "pin_btn" in c:
+                    m_pin = re.search(r"(P\d\.\d+|GPIO\d+)", f["comment"])
+                    return m_pin.group(1) if m_pin else f["value"]
+            for h in header_lines:
+                m_b = re.search(r"BOOT\s*=\s*(GPIO\d+)", h)
+                if m_b:
+                    return m_b.group(1)
+            return "—"
+
+        def _compact_disp():
+            for f in fields:
+                c = f["comment"].lower()
+                if "disp_type" in c or "display_type" in c:
+                    return re.sub(r"^\+\d+\s+\w+\s*[:=]\s*", "", f["comment"]).strip()
+            for h in header_lines:
+                if any(k in h for k in ("OLED", "TFT", "E-Paper", "ST77", "SSD1")):
+                    return h[:34]
+            return "none (headless)"
+
+        boards.append({
+            "board": name,
+            "arch": arch,
+            "mcu": mcu,
+            "file": bp.relative_to(ROOT).as_posix(),
+            "cfg_symbol": cfg_sym or "—",
+            "cfg_line": cfg_start,
+            "init_line": init_start,
+            "header": header_lines,
+            "fields": fields,
+            "init_calls": init_calls,
+            "summary": {
+                "display": _compact_disp(),
+                "btn": _compact_btn(),
+            },
+        })
+    return boards
 
 
 def render_markdown(entries, file_stats) -> str:
@@ -134,13 +526,13 @@ def render_markdown(entries, file_stats) -> str:
         "# MeshCore ASM — Cross-ISA Symbol Map",
         "",
         "> Auto-generated by `python tools/symbol_index.py --write-doc`. Do not edit manually.",
-        "> For instant CLI lookup: `python tools/symbol_index.py <pattern>`.",
+        "> For instant CLI lookup: `python tools/symbol_index.py <pattern>` "
+        "(`--refs`, `--outline`, `--board`, `--const`).",
         "",
         "## Module File Layout (lines per ISA)",
         "",
     ]
 
-    # Group files by (subdir, relative path inside subdir)
     by_mod = defaultdict(dict)
     for fs in file_stats:
         by_mod[(fs["subdir"], fs["sub_rel"])][fs["arch"]] = fs["lines"]
@@ -160,7 +552,6 @@ def render_markdown(entries, file_stats) -> str:
     lines.append("## Global Symbols by Subsystem")
     lines.append("")
 
-    # Group symbols by (subdir, symbol)
     by_sub_sym = defaultdict(lambda: defaultdict(list))
     for e in entries:
         by_sub_sym[e["subdir"]][e["symbol"]].append(e)
@@ -199,14 +590,99 @@ def render_markdown(entries, file_stats) -> str:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Cross-ISA assembly symbol index & lookup")
+    ap = argparse.ArgumentParser(description="Cross-ISA assembly symbol index, call-graph & board lookup")
     ap.add_argument("query", nargs="?", help="Substring or regex to match symbol names")
     ap.add_argument("--arch", choices=ARCHES, help="Restrict results to one ISA")
     ap.add_argument("--file", dest="file_pat", help="Filter by filename substring")
     ap.add_argument("--largest", type=int, metavar="N", help="Show top N largest functions across all ISAs")
+    ap.add_argument("--refs", metavar="PATTERN", help="Find all call/address references to matching symbol(s)")
+    ap.add_argument("--outline", metavar="PATTERN", help="Show section comments, labels & calls inside matching function(s)")
+    ap.add_argument("--board", metavar="NAME", help="Inspect board config/pinout ('all' or board name substring)")
+    ap.add_argument("--const", dest="const_pat", metavar="PATTERN", help="Search .equ/.set/#define constants across include/ and arch/")
     ap.add_argument("--write-doc", action="store_true", help="Regenerate docs/SYMBOL_MAP.md")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     args = ap.parse_args()
+
+    # Mode 1: --refs
+    if args.refs:
+        refs = find_refs(args.refs, arch_filter=args.arch, file_pat=args.file_pat)
+        if args.json:
+            print(json.dumps(refs, indent=2))
+            return
+        if not refs:
+            print("No references found.")
+            return
+        print(f"{'Arch':<6} {'Kind':<4} {'In Function':<28} {'Location':<44} Code")
+        print("-" * 116)
+        for r in refs:
+            loc = f"{r['file']}:L{r['line']}"
+            print(f"{r['arch']:<6} {r['kind']:<4} {r['in_func']:<28} {loc:<44} {r['code']}")
+        print(f"\nTotal: {len(refs)} reference(s)")
+        return
+
+    # Mode 2: --outline
+    if args.outline:
+        outlines = build_outline(args.outline, arch_filter=args.arch, file_pat=args.file_pat)
+        if args.json:
+            print(json.dumps(outlines, indent=2))
+            return
+        if not outlines:
+            print("No matching functions found.")
+            return
+        for o in outlines:
+            print(f"=== {o['symbol']} [{o['arch']}] {o['file']}:L{o['start']}-L{o['end']} ({o['lines']}L) ===")
+            for h in o["header"][:4]:
+                print(f"  {h}")
+            for it in o["items"]:
+                tag = {"note": "#", "label": ":", "call": "->"}[it["kind"]]
+                print(f"  L{it['line']:<5} {tag:<2} {it['text']}")
+            print()
+        return
+
+    # Mode 3: --board
+    if args.board:
+        boards = parse_boards(args.board)
+        if args.json:
+            print(json.dumps(boards, indent=2))
+            return
+        if not boards:
+            print("No matching boards found.")
+            return
+        if args.board == "all" or len(boards) > 1:
+            print(f"{'Board':<13} {'Arch':<6} {'MCU':<9} {'BTN':<7} {'Display':<34} File")
+            print("-" * 102)
+            for b in boards:
+                disp = b["summary"]["display"][:33]
+                print(f"{b['board']:<13} {b['arch']:<6} {b['mcu']:<9} {b['summary']['btn']:<7} {disp:<34} {b['file']}")
+            return
+        b = boards[0]
+        print(f"=== {b['board']} ({b['arch']} / {b['mcu']}) — {b['file']} ===")
+        for h in b["header"]:
+            print(f"  {h}")
+        print(f"\nConfig struct `{b['cfg_symbol']}` (L{b['cfg_line']}):")
+        for f in b["fields"]:
+            print(f"  L{f['line']:<4} {f['dir']:<7} {f['value']:<20} /* {f['comment']} */")
+        print(f"\nboard_init (L{b['init_line']}) calls:")
+        for lno, callee in b["init_calls"]:
+            print(f"  L{lno:<4} -> {callee}")
+        return
+
+    # Mode 4: --const
+    if args.const_pat:
+        consts = find_consts(args.const_pat, arch_filter=args.arch, file_pat=args.file_pat)
+        if args.json:
+            print(json.dumps(consts, indent=2))
+            return
+        if not consts:
+            print("No matching constants found.")
+            return
+        print(f"{'Constant':<30} {'Value':<14} {'Arch':<6} {'Location':<40} Comment")
+        print("-" * 116)
+        for c in consts:
+            loc = f"{c['file']}:L{c['line']}"
+            print(f"{c['name']:<30} {c['value']:<14} {c['arch']:<6} {loc:<40} {c['comment']}")
+        print(f"\nTotal: {len(consts)} constant(s)")
+        return
 
     entries, file_stats = scan_all()
 

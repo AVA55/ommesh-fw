@@ -1,7 +1,8 @@
 /* ----------------------------------------------------------------------------
  * u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
  *                               u8 *out_frame, u32 out_cap)
- * Args: r0=node, r1=in_frame, r2=in_len, r3=out_frame, [sp+0]=out_cap
+ * Register map (after framing check): r4=node, r5=payload(in+3), r6=plen,
+ *   r7=out_frame, r8=out_body(out+3), r9=body_pos, r10=body_cap(out_cap-3).
  * Returns total output frame length (3 + resp_body_len), or 0 on bad framing.
  * ---------------------------------------------------------------------------- */
     .section .text.mc_companion_handle_frame, "ax", %progbits

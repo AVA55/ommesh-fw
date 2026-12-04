@@ -1,6 +1,7 @@
 /* ============================================================================
  * u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
  *                               u8 *out_frame, u32 out_cap)
+ * Register map: s0=node, s1=payload(in+3), s2=plen, s3=out_frame, s4=cursor(3+), s5=out_cap.
  * ============================================================================ */
 .section .text.mc_companion_handle_frame, "ax", @progbits
 .balign 4

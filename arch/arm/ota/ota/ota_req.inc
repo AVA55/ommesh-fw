@@ -1,7 +1,7 @@
 /* ============================================================================
  * u32 mc_ota_handle_req(OtaSession *s, u8 req_type, const u8 *in, u32 in_len,
  *                       u8 *out, u32 out_cap) -> u32 out_len
- *   r0=s, r1=req_type (0xF0..0xF6), r2=in, r3=in_len, [sp,#0]=out, [sp,#4]=out_cap
+ * Register map: r4=s, r5=in, r6=in_len, r8=out, r9=out_cap, [sp+200]=req_type.
  * ============================================================================ */
     .section .text.mc_ota_handle_req, "ax", %progbits
     .global mc_ota_handle_req

@@ -31,6 +31,7 @@ mc_ui_render:
     li      a0, 0; ret
 .size mc_ui_render, .-mc_ui_render
 
+/* Register map: s0=ui, s1=node, s2=now_ms, s3=buf, s4=mode_and_band, s5=&CvCtx(sp+0). */
 .globl mc_ui_render_surface
 .type mc_ui_render_surface, @function
 mc_ui_render_surface:

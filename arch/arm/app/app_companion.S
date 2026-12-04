@@ -449,6 +449,8 @@ _comp_dispatch_frame:
 
 /* ============================================================================
  * app_main — Companion Application Entrypoint
+ * Register map (main loop): r4=&g_node_state, r5=&board_config, r6=now_ms,
+ *   sp+0..95=id/seed scratch, sp+96=snr, sp+100=rssi.
  * ============================================================================ */
     .global app_main
     .type app_main, %function
@@ -1000,51 +1002,14 @@ app_main:
 .Lcomp_after_iter:
 
     /* Poll user button -> Companion UI intent + render + ST7735/OLED blit */
-    ldrb    r0, [r5, #BCFG_BTN_PIN]
-    cmp     r0, #0xFF
-    beq     .Lcomp_1hz
-    bl      hal_gpio_read
-    eor     r1, r0, #1
-    ldr     r0, =g_ui_btn
-    ldrb    r3, [r0, #BTN_OFF_IS_DOWN]
-    push    {r1, r3}
-    mov     r2, r6
-    bl      mc_ui_btn_event
-    pop     {r1, r3}
-    cmp     r0, #0
-    bne     .Lcomp_btn_act
-    /* Button-down edge on a dark screen wakes it immediately (without advancing page on release) */
-    cmp     r1, #0
-    beq     .Lcomp_1hz
-    cmp     r3, #0
-    bne     .Lcomp_1hz
+    mov     r0, r5
+    ldr     r1, =g_ui_btn
     ldr     r2, =g_ui_st
-    ldrb    r3, [r2, #UI_OFF_MODE]
-    cmp     r3, #2
+    mov     r3, r6
+    bl      app_poll_button
+    cmp     r0, #0
     beq     .Lcomp_1hz
-    cmp     r3, #1
-    beq     .Lcomp_btn_wman
-    ldr     r3, [r2, #UI_OFF_LIT_UNTIL]
-    cmp     r6, r3
-    blo     .Lcomp_1hz
-    b       .Lcomp_btn_wake
-.Lcomp_btn_wman:
-    ldrb    r3, [r2, #UI_OFF_MANUAL_OFF]
-    cmp     r3, #0
-    bne     .Lcomp_btn_wake
-    ldr     r3, [r2, #UI_OFF_LIT_UNTIL]
-    cmp     r3, #0
-    beq     .Lcomp_1hz
-    cmp     r6, r3
-    blo     .Lcomp_1hz
-.Lcomp_btn_wake:
-    movs    r3, #1
-    strb    r3, [r2, #UI_OFF_WAKING]
-    movs    r3, #0
-    strb    r3, [r2, #UI_OFF_MANUAL_OFF]
-    ldr     r3, =UI_SCREEN_TIMEOUT_MS
-    adds    r3, r6, r3
-    str     r3, [r2, #UI_OFF_LIT_UNTIL]
+    bgt     .Lcomp_btn_act
     mov     r0, r6
     bl      _comp_refresh_ui
     b       .Lcomp_1hz

@@ -370,25 +370,11 @@ comp_poll_ui_gps:
     entry   sp, 48
 
     /* Poll board PRG button -> mc_ui_btn_event -> mc_ui_render */
-    movi    a4, g_board_cfg
-    l8ui    a10, a4, BCFG_OFF_BTN
-    movi    a8, 0xFF
-    beq     a10, a8, .Lcpg_ui_tick
-    call8   hal_gpio_read
-    movi    a11, 0
-    bnez    a10, .Lcpg_btn_ev
-    movi    a11, 1
-.Lcpg_btn_ev:
-    movi    a4, g_ui
-    l8ui    a6, a4, 4               /* was_down (UI_OFF_IS_DOWN) */
-    mov     a7, a11                 /* down */
-    mov     a10, a4
-    mov     a12, a3
-    call8   mc_ui_btn_event
-    bnez    a10, .Lcpg_btn_act
-    /* Immediate redraw when button-down edge wakes dark screen */
-    beqz    a7, .Lcpg_ui_tick
-    bnez    a6, .Lcpg_ui_tick
+    movi    a10, g_ui
+    mov     a11, a3
+    call8   app_poll_button
+    beqz    a10, .Lcpg_ui_tick
+    bgez    a10, .Lcpg_btn_act      /* >0 -> UI action; -1 -> wake redraw */
     mov     a10, a2
     mov     a11, a3
     call8   comp_refresh_ui
@@ -595,6 +581,7 @@ comp_flush_pending_tx:
 
 /* ============================================================================
  * void app_main(void)
+ * Register map (main loop): a4=&g_node, a5=&g_board_cfg, sp+0=snr, sp+1=rssi.
  * ============================================================================ */
     .align 4
     .global app_main
