@@ -757,6 +757,11 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     call    mc_region_filter_check
     beqz    a0, .Lrrx_drop
 
+    /* Signed Network Time Sync (#time GRP_DATA beacon, ADVERT 0x4000, ANON_REQ 0x1E RESPONSE) */
+    mv      a0, s0
+    mv      a1, s1
+    call    mc_timesync_rx_packet
+
     /* Inspect packet type */
     lbu     t0, PKT_OFF_HEADER(s1)
     srli    t0, t0, MC_PH_TYPE_SHIFT
@@ -822,37 +827,6 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     j       .Lrrx_drop
 
 .Lrrx_chk_ts:
-    li      t4, 87
-    bltu    t2, t4, .Lrrx_chk_room
-    lbu     t4, (PKT_OFF_PAYLOAD + 0)(s1)
-    lbu     t5, (PKT_OFF_PAYLOAD + 1)(s1)
-    slli    t5, t5, 8
-    or      t4, t4, t5
-    li      t5, TIME_BEACON_DATA_TYPE
-    bne     t4, t5, .Lrrx_chk_room
-    addi    a0, s1, (PKT_OFF_PAYLOAD + 2)
-    addi    a1, s0, NODE_OFF_PUB_KEY
-    li      a2, 0
-    mv      a3, sp                      /* u64 unix_ms at sp[0..7] */
-    call    mc_timesync_verify_token
-    beqz    a0, .Lrrx_allow
-    la      a0, .Lrep_ts_state
-    addi    a1, s1, (PKT_OFF_PAYLOAD + 2)
-    addi    a2, s0, NODE_OFF_PUB_KEY
-    li      a3, 0
-    li      a4, 0
-    call    mc_timesync_apply
-    beqz    a0, .Lrrx_allow
-    la      t0, .Lrep_ts_state
-    lw      t1, 0(t0)                   /* unix_ms_lo */
-    lw      t2, 4(t0)                   /* unix_ms_hi */
-    /* Approximate unix_sec if hi==0, else keep RTC if valid */
-    bnez    t2, .Lrrx_drop
-    li      t3, 1000
-    divu    t1, t1, t3
-    sw      t1, NODE_OFF_RTC_SEC(s0)
-    j       .Lrrx_drop
-
 .Lrrx_chk_room:
     li      t4, 3
     bltu    t2, t4, .Lrrx_allow

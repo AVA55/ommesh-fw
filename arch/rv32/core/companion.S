@@ -24,6 +24,9 @@
 
 .weak mc_mcrs_handle_cmd
 .weak mc_storage_load_pair_safe
+.weak mc_timesync_note_set
+.weak mc_timesync_set_mode
+.weak mc_timesync_set_key
 
 .equ NODE_FLAG_ADVERT_PENDING,  0x0100
 .equ NODE_FLAG_REBOOT_PENDING,  0x0200
@@ -50,6 +53,13 @@ g_comp_ota_policy:  .space 24
 g_comp_ota_roots:   .space 128
 .globl g_comp_ota_owners
 g_comp_ota_owners:  .space 128
+.globl g_comp_tz_sec
+g_comp_tz_sec:      .space 4
+.globl g_comp_ui_show_clock
+g_comp_ui_show_clock: .space 1
+.globl g_comp_ts_dirty
+g_comp_ts_dirty:    .space 1
+.balign 4
 
 .section .rodata.companion_v14, "a", @progbits
 .Lcomp_build_date:  .asciz "2026-12-03"
@@ -72,6 +82,10 @@ g_comp_ota_owners:  .space 128
 .Lcpk_rxgain:       .asciz "rxgain="
 .Lcpk_ota_root:     .asciz "ota_root="
 .Lcpk_ota_owner:    .asciz "ota_owner="
+.Lcpk_tz_off:       .asciz "tz_offset="
+.Lcpk_show_clk:     .asciz "ui_show_clock="
+.Lcpk_time_sync:    .asciz "time_sync="
+.Lcpk_time_key:     .asciz "time_key="
 
 /* ----------------------------------------------------------------------------
  * Internal helpers writing payload bytes into (s3 = out_frame, s4 = total_pos,
@@ -373,6 +387,14 @@ mc_companion_handle_frame:
     lw      t0, NODE_OFF_RTC_SEC(s0)
     bltu    a0, t0, .Lcomp_err_arg
     sw      a0, NODE_OFF_RTC_SEC(s0)
+    la      t0, mc_timesync_note_set
+    beqz    t0, 1f
+    mv      a0, s0
+    li      a1, TIME_CLOCK_APPROX
+    jalr    ra, t0, 0
+1:  la      t0, g_comp_ts_dirty
+    li      t1, 1
+    sb      t1, 0(t0)
     j       .Lcomp_ok
 
 /* --- CMD_SET_ADVERT_NAME (8) --- */
@@ -975,6 +997,10 @@ mc_companion_load_mcrs_flash:
     la      a1, .Lcpk_rxgain;    call .Lrvc_pfx; bnez a0, .Lrvc_k_rxgain
     la      a1, .Lcpk_ota_root;  call .Lrvc_pfx; bnez a0, .Lrvc_k_root
     la      a1, .Lcpk_ota_owner; call .Lrvc_pfx; bnez a0, .Lrvc_k_owner
+    la      a1, .Lcpk_tz_off;    call .Lrvc_pfx; bnez a0, .Lrvc_k_tz
+    la      a1, .Lcpk_show_clk;  call .Lrvc_pfx; bnez a0, .Lrvc_k_sclk
+    la      a1, .Lcpk_time_sync; call .Lrvc_pfx; bnez a0, .Lrvc_k_tsync
+    la      a1, .Lcpk_time_key;  call .Lrvc_pfx; bnez a0, .Lrvc_k_tkey
     j       .Lrvc_next
 
 .Lrvc_k_name:
@@ -1021,7 +1047,32 @@ mc_companion_load_mcrs_flash:
     la      t0, g_comp_ota_policy; sw a0, 4(t0); j .Lrvc_next
 .Lrvc_k_owner:
     la      a1, g_comp_ota_owners; call .Lrvc_fps
-    la      t0, g_comp_ota_policy; sw a0, 12(t0)
+    la      t0, g_comp_ota_policy; sw a0, 12(t0); j .Lrvc_next
+.Lrvc_k_tz:
+    li      t6, 0
+    lbu     t0, 0(a0)
+    li      t1, '-'; bne t0, t1, 1f; li t6, 1; addi a0, a0, 1; j 2f
+1:  li      t1, '+'; bne t0, t1, 2f; addi a0, a0, 1
+2:  sw      t6, 8(sp)
+    li      a1, 3600; call .Lrvc_scaled
+    li      t0, 50400; bleu a0, t0, 3f; mv a0, t0
+3:  lw      t6, 8(sp); beqz t6, 4f; neg a0, a0
+4:  la      t0, g_comp_tz_sec; sw a0, 0(t0); j .Lrvc_next
+.Lrvc_k_sclk:
+    li      a1, 1; call .Lrvc_scaled
+    snez    a0, a0
+    la      t0, g_comp_ui_show_clock; sb a0, 0(t0); j .Lrvc_next
+.Lrvc_k_tsync:
+    li      a1, 1; call .Lrvc_scaled
+    la      t0, mc_timesync_set_mode; beqz t0, .Lrvc_next
+    jalr    ra, t0, 0; j .Lrvc_next
+.Lrvc_k_tkey:
+    addi    sp, sp, -32
+    mv      a1, sp; call .Lrvc_fps
+    beqz    a0, 1f
+    la      t0, mc_timesync_set_key; beqz t0, 1f
+    mv      a0, sp; jalr ra, t0, 0
+1:  addi    sp, sp, 32
 
 .Lrvc_next:
     mv      s6, s7; j .Lrvc_line
@@ -1184,3 +1235,27 @@ mc_companion_load_mcrs_flash:
 1:  mv      a0, t4; ret
 2:  li      a0, -1; ret
 .size mc_companion_load_mcrs_flash, .-mc_companion_load_mcrs_flash
+
+/* Lookup 32B contact pub_key by 6B prefix (a0=prefix6, a1=out_pub32) -> 1/0 */
+.section .text.mc_companion_find_pub_by_prefix6, "ax", @progbits
+.balign 4
+.globl mc_companion_find_pub_by_prefix6
+.type mc_companion_find_pub_by_prefix6, @function
+mc_companion_find_pub_by_prefix6:
+    la      t0, g_comp_contact_cnt; lw t0, 0(t0)
+    la      t1, g_comp_contacts
+    li      t2, 0
+1:  bgeu    t2, t0, 4f
+    li      t3, 0; li t4, 6
+2:  add     t5, t1, t3; lbu t5, 0(t5)
+    add     t6, a0, t3; lbu t6, 0(t6)
+    bne     t5, t6, 3f
+    addi    t3, t3, 1; bltu t3, t4, 2b
+    li      t3, 0; li t4, 32
+5:  add     t5, t1, t3; lbu t5, 0(t5)
+    add     t6, a1, t3; sb  t5, 0(t6)
+    addi    t3, t3, 1; bltu t3, t4, 5b
+    li      a0, 1; ret
+3:  addi    t1, t1, 152; addi t2, t2, 1; j 1b
+4:  li      a0, 0; ret
+.size mc_companion_find_pub_by_prefix6, .-mc_companion_find_pub_by_prefix6

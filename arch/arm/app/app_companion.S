@@ -1336,6 +1336,9 @@ app_main:
     cmp     r0, #0
     beq     .Lcomp_1hz_ui
     str     r0, [r4, #NODE_OFF_RTC_SEC]
+    mov     r0, r4
+    movs    r1, #TIME_CLOCK_TRUSTED
+    bl      mc_timesync_note_set
     ldr     r1, =g_gps_st
     ldr     r2, [r1, #0]; str r2, [r4, #NODE_OFF_LAT]
     ldr     r2, [r1, #4]; str r2, [r4, #NODE_OFF_LON]
@@ -1423,40 +1426,31 @@ app_main:
     cmp     r0, #ROUTE_LOCAL
     bne     .Lcomp_poll_ser
 
-    /* Handle TimeSync ANON_REQ beacons if present */
-    ldrb    r0, [r7, #PKT_OFF_HEADER]
-    lsrs    r0, r0, #MC_PH_TYPE_SHIFT
-    ands    r0, r0, #MC_PH_TYPE_MASK
-    cmp     r0, #MC_PT_ANON_REQ
-    bne     .Lcl_rx_comp
-    ldrh    r1, [r7, #PKT_OFF_PAYLOAD_LEN]
-    cmp     r1, #TIME_TOKEN_LEN
-    blo     .Lcl_rx_comp
-    sub     sp, sp, #8
-    movs    r0, #0
-    str     r0, [sp, #0]
-    ldr     r0, =g_unix_ms
-    add     r1, r7, #PKT_OFF_PAYLOAD
-    add     r2, r4, #NODE_OFF_PUB_KEY
-    movs    r3, #0
-    bl      mc_timesync_apply
-    add     sp, sp, #8
-
 .Lcl_rx_comp:
-    /* Decrypt GRP_TXT / TXT_MSG / ADVERT / ACK, push async frame, and auto-ACK DMs */
+    /* Decrypt GRP_TXT / GRP_DATA (#time beacon) / TXT_MSG / ADVERT / ACK / TimeSync RESPONSE */
     mov     r0, r4
     mov     r1, r7
     ldr     r2, =g_frm_out
     ldr     r3, =g_ack_pkt
     bl      mc_companion_rx_packet
     cmp     r0, #0
-    beq     .Lcl_chk_auto_ack
+    bne     .Lcl_rx_push
+    /* Even when no push frame is emitted (e.g. #time beacon or TimeSync RESPONSE),
+     * refresh screen clock immediately if g_comp_ts_dirty was set! */
+    ldr     r1, =g_comp_ts_dirty
+    ldrb    r0, [r1]
+    cbz     r0, .Lcl_chk_auto_ack
+    movs    r0, #0
+    strb    r0, [r1]
+    b       .Lcl_rx_ui
 
+.Lcl_rx_push:
     mov     r1, r0
     ldr     r0, =g_frm_out
     bl      _comp_send_push
 
-    /* Refresh unread count & ST7735 screen immediately on new RX event */
+.Lcl_rx_ui:
+    /* Refresh unread count & ST7735/OLED/EPD screen immediately on new RX / clock sync event */
     ldr     r0, =g_msgq_count
     ldr     r0, [r0]
     cmp     r0, #255; it hi; movhi r0, #255
@@ -1631,6 +1625,31 @@ app_main:
     b       .Lcomp_poll_ser
 
 .Lcomp_flags:
+    /* 0. Poll TimeSync auto-request timer & UI clock dirty flag */
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    tst     r0, #NODE_FLAG_TX_PENDING
+    bne     1f
+    mov     r0, r4
+    ldr     r1, =g_comp_tx_pkt
+    bl      mc_timesync_poll
+    cbz     r0, 1f
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+1:  ldr     r1, =g_comp_ts_dirty
+    ldrb    r0, [r1]
+    cbz     r0, 2f
+    movs    r0, #0
+    strb    r0, [r1]
+    ldr     r0, =g_ui_st
+    mov     r1, r4
+    mov     r2, r6
+    ldr     r3, =g_ui_fb
+    bl      mc_ui_render
+    cbz     r0, 2f
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
+2:
     /* 1. Live radio retune (CMD_SET_RADIO_PARAMS / CMD_SET_RADIO_TX_POWER) */
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     tst     r0, #NODE_FLAG_RADIO_DIRTY

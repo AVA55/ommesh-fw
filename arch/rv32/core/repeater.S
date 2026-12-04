@@ -24,6 +24,12 @@
 .section .bss.repeater_ext, "aw", @nobits
 .align 2
 .Lcli_owner_info:   .space 64
+.globl g_rptr_cli_sender_ts
+g_rptr_cli_sender_ts: .space 4
+.globl g_rptr_ts_tx_pkt
+g_rptr_ts_tx_pkt:   .space PKT_STRUCT_SIZE
+.globl g_rptr_ts_tx_ready
+g_rptr_ts_tx_ready: .space 4
 
 .section .rodata.repeater_cli, "a", @progbits
 .Lstr_ver:          .asciz "v1.18.0-asm"
@@ -50,6 +56,22 @@
 .Lcmd_get_tx:       .asciz "get tx"
 .Lcmd_get_freq:     .asciz "get freq"
 .Lcmd_clock:        .asciz "clock"
+.Lcmd_clock_sync:   .asciz "clock sync"
+.Lcmd_time_sync:    .asciz "time sync"
+.Lcmd_time_sp:      .asciz "time "
+.Lcmd_get_tsync:    .asciz "get time.sync"
+.Lcmd_set_tsync:    .asciz "set time.sync "
+.Lcmd_get_tstat:    .asciz "get time.status"
+.Lstr_clk_set_ok:   .asciz "OK - clock set: "
+.Lstr_clk_back_err: .asciz "ERR: clock cannot go backwards"
+.Lstr_ts_asking:    .asciz "OK - asking gateway"
+.Lstr_ts_nogw:      .asciz "Error: no gateway heard yet"
+.Lstr_ts_off:       .asciz "off"
+.Lstr_ts_listen:    .asciz "listen"
+.Lstr_ts_auto:      .asciz "auto"
+.Lstr_ts_unk:       .asciz "unknown "
+.Lstr_ts_trst:      .asciz "trusted "
+.Lstr_ts_appx:      .asciz "approximate "
 .Lcmd_stats:        .asciz "stats"
 .Lcmd_neighbors:    .asciz "neighbors"
 .Lcmd_advert:       .asciz "advert"
@@ -1023,7 +1045,7 @@ mc_repeater_cli:
 .Lchk_get_af:
     la      a0, .Lcmd_get_af
     call    .Lcli_eq
-    beqz    a0, .Lcli_unknown
+    beqz    a0, .Lchk_clock_sync
     la      a0, .Lstr_prompt
     call    .Lcli_puts
     lbu     a0, NODE_OFF_AIRTIME_FACTOR(s0)
@@ -1031,6 +1053,104 @@ mc_repeater_cli:
     li      a0, 1
 .Lgaf_emit:
     call    .Lcli_put_u32
+    j       .Lcli_ret
+
+    /* 20. Clock Sync & Network Time Sync CLI */
+.Lchk_clock_sync:
+    la      a0, .Lcmd_clock_sync
+    call    .Lcli_prefix
+    beqz    a0, .Lchk_time_sync
+    la      t0, g_rptr_cli_sender_ts; lw t1, 0(t0)
+    lw      t2, NODE_OFF_RTC_SEC(s0)
+    bleu    t1, t2, .Lclksync_back
+    addi    t1, t1, 1
+    sw      t1, NODE_OFF_RTC_SEC(s0)
+    la      t0, mc_timesync_note_set
+    beqz    t0, 1f
+    mv      a0, s0; li a1, TIME_CLOCK_APPROX; jalr ra, t0, 0
+1:  la      a0, .Lstr_clk_set_ok; call .Lcli_puts
+    lw      a0, NODE_OFF_RTC_SEC(s0); call .Lcli_put_u32
+    j       .Lcli_ret
+.Lclksync_back:
+    la      a0, .Lstr_clk_back_err; call .Lcli_puts
+    j       .Lcli_ret
+
+.Lchk_time_sync:
+    la      a0, .Lcmd_time_sync
+    call    .Lcli_eq
+    beqz    a0, .Lchk_time_epoch
+    la      t0, mc_timesync_build_req
+    beqz    t0, .Lts_nogw
+    mv      a0, s0; la a1, g_rptr_ts_tx_pkt; jalr ra, t0, 0
+    beqz    a0, .Lts_nogw
+    la      t0, g_rptr_ts_tx_ready; li t1, 1; sw t1, 0(t0)
+    la      a0, .Lstr_ts_asking; call .Lcli_puts
+    j       .Lcli_ret
+.Lts_nogw:
+    la      a0, .Lstr_ts_nogw; call .Lcli_puts
+    j       .Lcli_ret
+
+.Lchk_time_epoch:
+    la      a0, .Lcmd_time_sp
+    call    .Lcli_prefix
+    beqz    a0, .Lchk_get_tsync
+    mv      a0, a1; mv a1, a2; call .Lcli_parse_u32
+    beqz    a1, .Lclksync_back
+    mv      s6, a0
+    lw      t0, NODE_OFF_RTC_SEC(s0)
+    bgtu    s6, t0, 1f
+    la      t0, g_rptr_cli_sender_ts; lw t0, 0(t0); bnez t0, .Lclksync_back
+    li      t0, 1715806200; bleu s6, t0, .Lclksync_back
+1:  sw      s6, NODE_OFF_RTC_SEC(s0)
+    la      t0, mc_timesync_note_set
+    beqz    t0, 2f
+    mv      a0, s0; li a1, TIME_CLOCK_APPROX; jalr ra, t0, 0
+2:  la      a0, .Lstr_clk_set_ok; call .Lcli_puts
+    mv      a0, s6; call .Lcli_put_u32
+    j       .Lcli_ret
+
+.Lchk_get_tsync:
+    la      a0, .Lcmd_get_tsync
+    call    .Lcli_eq
+    beqz    a0, .Lchk_set_tsync
+    la      a0, .Lstr_prompt; call .Lcli_puts
+    li      a0, TIME_MODE_LISTEN
+    la      t0, mc_timesync_get_mode; beqz t0, 1f; jalr ra, t0, 0
+1:  beqz    a0, 2f
+    li      t0, TIME_MODE_AUTO; beq a0, t0, 3f
+    la      a0, .Lstr_ts_listen; call .Lcli_puts; j .Lcli_ret
+2:  la      a0, .Lstr_ts_off;    call .Lcli_puts; j .Lcli_ret
+3:  la      a0, .Lstr_ts_auto;   call .Lcli_puts; j .Lcli_ret
+
+.Lchk_set_tsync:
+    la      a0, .Lcmd_set_tsync
+    call    .Lcli_prefix
+    beqz    a0, .Lchk_get_tstat
+    lbu     t0, 0(a1)
+    li      a0, TIME_MODE_LISTEN
+    li      t1, '0'; bne t0, t1, 1f; li a0, TIME_MODE_OFF;  j 4f
+1:  li      t1, '2'; bne t0, t1, 2f; li a0, TIME_MODE_AUTO; j 4f
+2:  li      t1, 'a'; bne t0, t1, 3f; li a0, TIME_MODE_AUTO; j 4f
+3:  li      t1, 'o'; bne t0, t1, 4f
+    li      t1, 3; bne a2, t1, 4f
+    lbu     t0, 1(a1); li t1, 'f'; bne t0, t1, 4f; li a0, TIME_MODE_OFF
+4:  la      t0, mc_timesync_set_mode; beqz t0, 5f; jalr ra, t0, 0
+5:  la      a0, .Lstr_ok; call .Lcli_puts
+    j       .Lcli_ret
+
+.Lchk_get_tstat:
+    la      a0, .Lcmd_get_tstat
+    call    .Lcli_eq
+    beqz    a0, .Lcli_unknown
+    la      a0, .Lstr_prompt; call .Lcli_puts
+    li      a0, TIME_CLOCK_UNKNOWN
+    la      t0, mc_timesync_get_clock_state; beqz t0, 1f; jalr ra, t0, 0
+1:  li      t0, TIME_CLOCK_TRUSTED; beq a0, t0, 2f
+    li      t0, TIME_CLOCK_APPROX;  beq a0, t0, 3f
+    la      a0, .Lstr_ts_unk;  call .Lcli_puts; j 4f
+2:  la      a0, .Lstr_ts_trst; call .Lcli_puts; j 4f
+3:  la      a0, .Lstr_ts_appx; call .Lcli_puts
+4:  lw      a0, NODE_OFF_RTC_SEC(s0); call .Lcli_put_u32
     j       .Lcli_ret
 
 .Lcli_out_range:
@@ -1068,6 +1188,12 @@ mc_repeater_cli:
  *                                 u32 data_base, u8 *scratch_4k) -> got_id
  * ============================================================================ */
 .weak mc_storage_load_pair_safe
+.weak mc_timesync_note_set
+.weak mc_timesync_build_req
+.weak mc_timesync_get_mode
+.weak mc_timesync_set_mode
+.weak mc_timesync_get_clock_state
+.weak mc_timesync_set_key
 
 .section .rodata.rptr_mcrs, "a", @progbits
 .Lrpk_name:         .asciz "name="

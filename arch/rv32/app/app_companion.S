@@ -526,6 +526,28 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     srli    t0, t0, MC_PH_TYPE_SHIFT
     andi    t0, t0, MC_PH_TYPE_MASK
 
+    /* Offer packet to Signed Network Time Sync (#time GRP_DATA, ADVERT 0x4000, ANON_REQ 0x1E RESPONSE) */
+    mv      a0, s0
+    mv      a1, s1
+    call    mc_timesync_rx_packet
+    beqz    a0, .Lcrx_disp
+    li      t2, 2
+    bne     a0, t2, 1f
+    la      a0, .Lcmp_ui_state
+    mv      a1, s0
+    la      a2, .Lcmp_fb1024
+    call    mc_ui_render
+1:  lbu     t0, PKT_OFF_HEADER(s1)
+    srli    t0, t0, MC_PH_TYPE_SHIFT
+    andi    t0, t0, MC_PH_TYPE_MASK
+    li      t1, MC_PT_GRP_DATA; beq t0, t1, .Lcrx_drop
+    li      t1, MC_PT_RESPONSE; beq t0, t1, .Lcrx_drop
+    li      t1, MC_PT_PATH;     beq t0, t1, .Lcrx_drop
+
+.Lcrx_disp:
+    lbu     t0, PKT_OFF_HEADER(s1)
+    srli    t0, t0, MC_PH_TYPE_SHIFT
+    andi    t0, t0, MC_PH_TYPE_MASK
     li      t1, MC_PT_ACK
     beq     t0, t1, .Lcrx_ack
     li      t1, MC_PT_TXT_MSG
@@ -607,37 +629,6 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     lhu     t2, PKT_OFF_PAYLOAD_LEN(s1)
     beqz    t2, .Lcrx_allow
     lbu     t3, PKT_OFF_PAYLOAD(s1)
-
-    /* TimeSync beacon */
-    li      t4, 87
-    bltu    t2, t4, .Lcrx_chk_ota
-    lbu     t4, (PKT_OFF_PAYLOAD + 0)(s1)
-    lbu     t5, (PKT_OFF_PAYLOAD + 1)(s1)
-    slli    t5, t5, 8
-    or      t4, t4, t5
-    li      t5, TIME_BEACON_DATA_TYPE
-    bne     t4, t5, .Lcrx_chk_ota
-    addi    a0, s1, (PKT_OFF_PAYLOAD + 2)
-    addi    a1, s0, NODE_OFF_PUB_KEY
-    li      a2, 0
-    mv      a3, sp
-    call    mc_timesync_verify_token
-    beqz    a0, .Lcrx_allow
-    la      a0, .Lcmp_ts_state
-    addi    a1, s1, (PKT_OFF_PAYLOAD + 2)
-    addi    a2, s0, NODE_OFF_PUB_KEY
-    li      a3, 0
-    li      a4, 0
-    call    mc_timesync_apply
-    beqz    a0, .Lcrx_allow
-    la      t0, .Lcmp_ts_state
-    lw      t1, 0(t0)
-    lw      t2, 4(t0)
-    bnez    t2, .Lcrx_drop
-    li      t3, 1000
-    divu    t1, t1, t3
-    sw      t1, NODE_OFF_RTC_SEC(s0)
-    j       .Lcrx_drop
 
 .Lcrx_chk_ota:
     li      t4, REQ_TYPE_OTA_BEGIN

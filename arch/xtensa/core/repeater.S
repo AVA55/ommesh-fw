@@ -19,6 +19,12 @@ g_owner_info:       .space 128
 g_rptr_seen_size:   .space 4
 g_rptr_flood_ttl:   .space 4
 g_rptr_af:          .space 4
+    .global g_rptr_cli_sender_ts
+    .global g_rptr_ts_tx_pkt
+    .global g_rptr_ts_tx_ready
+g_rptr_cli_sender_ts: .space 4
+g_rptr_ts_tx_pkt:   .space PKT_STRUCT_SIZE
+g_rptr_ts_tx_ready: .space 4
 
     .section .rodata
     .align 4
@@ -30,6 +36,22 @@ g_rptr_af:          .space 4
 .Lstr_set_tx:       .asciz "set tx "
 .Lstr_get_freq:     .asciz "get freq"
 .Lstr_clock:        .asciz "clock"
+.Lstr_clock_sync:   .asciz "clock sync"
+.Lstr_time_sync:    .asciz "time sync"
+.Lstr_time_sp:      .asciz "time "
+.Lstr_get_tsync:    .asciz "get time.sync"
+.Lstr_set_tsync:    .asciz "set time.sync "
+.Lstr_get_tstat:    .asciz "get time.status"
+.Lstr_clk_set_ok:   .asciz "OK - clock set: "
+.Lstr_clk_back_err: .asciz "ERR: clock cannot go backwards"
+.Lstr_ts_asking:    .asciz "OK - asking gateway"
+.Lstr_ts_nogw:      .asciz "Error: no gateway heard yet"
+.Lstr_ts_off:       .asciz "off"
+.Lstr_ts_listen:    .asciz "listen"
+.Lstr_ts_auto:      .asciz "auto"
+.Lstr_ts_unk:       .asciz "unknown "
+.Lstr_ts_trst:      .asciz "trusted "
+.Lstr_ts_appx:      .asciz "approximate "
 .Lstr_stats:        .asciz "stats"
 .Lstr_neighbors:    .asciz "neighbors"
 .Lstr_advert:       .asciz "advert"
@@ -1169,7 +1191,7 @@ mc_repeater_cli:
     mov     a11, a4
     movi    a12, .Lstr_get_af
     call8   cli_eq
-    beqz    a10, .Lcli_unknown
+    beqz    a10, .Lcli_chk_clock_sync
     mov     a10, a5
     mov     a11, a6
     movi    a12, 0
@@ -1186,6 +1208,107 @@ mc_repeater_cli:
     call8   cli_append_u32
     mov     a2, a10
     retw.n
+
+.Lcli_chk_clock_sync:
+    /* 27. "clock sync", "time sync", "time <epoch>", "get/set time.sync", "get time.status" */
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_clock_sync
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_tsync
+    movi    a8, g_rptr_cli_sender_ts; l32i a9, a8, 0
+    l32i    a8, a2, NODE_OFF_RTC_SEC
+    bgeu    a8, a9, .Lcli_clk_back
+    addi    a9, a9, 1
+    s32i    a9, a2, NODE_OFF_RTC_SEC
+    movi    a8, mc_timesync_note_set
+    beqz    a8, 1f
+    mov     a10, a2; movi a11, TIME_CLOCK_APPROX; callx8 a8
+1:  mov     a10, a5; mov a11, a6; movi a12, 0; movi a13, .Lstr_clk_set_ok; call8 cli_append_cstr
+    mov     a12, a10; mov a10, a5; mov a11, a6; l32i a13, a2, NODE_OFF_RTC_SEC; call8 cli_append_u32
+    mov     a2, a10; retw.n
+.Lcli_clk_back:
+    mov     a10, a5; mov a11, a6; movi a12, 0; movi a13, .Lstr_clk_back_err; call8 cli_append_cstr
+    mov     a2, a10; retw.n
+
+.Lcli_chk_tsync:
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_time_sync
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_time_ep
+    movi    a8, mc_timesync_build_req
+    beqz    a8, .Lcli_ts_nogw
+    mov     a10, a2; movi a11, g_rptr_ts_tx_pkt; callx8 a8
+    beqz    a10, .Lcli_ts_nogw
+    movi    a8, g_rptr_ts_tx_ready; movi a9, 1; s32i a9, a8, 0
+    mov     a10, a5; mov a11, a6; movi a12, 0; movi a13, .Lstr_ts_asking; call8 cli_append_cstr
+    mov     a2, a10; retw.n
+.Lcli_ts_nogw:
+    mov     a10, a5; mov a11, a6; movi a12, 0; movi a13, .Lstr_ts_nogw; call8 cli_append_cstr
+    mov     a2, a10; retw.n
+
+.Lcli_chk_time_ep:
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_time_sp
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_gts
+    add     a12, a3, a10; sub a13, a4, a10
+    mov     a10, a12; mov a11, a13; call8 cli_parse_i32
+    beqz    a11, .Lcli_clk_back
+    mov     a7, a10
+    l32i    a8, a2, NODE_OFF_RTC_SEC
+    bltu    a8, a7, 1f
+    movi    a8, g_rptr_cli_sender_ts; l32i a8, a8, 0; bnez a8, .Lcli_clk_back
+    movi    a8, 1715806200; bgeu a8, a7, .Lcli_clk_back
+1:  s32i    a7, a2, NODE_OFF_RTC_SEC
+    movi    a8, mc_timesync_note_set
+    beqz    a8, 2f
+    mov     a10, a2; movi a11, TIME_CLOCK_APPROX; callx8 a8
+2:  mov     a10, a5; mov a11, a6; movi a12, 0; movi a13, .Lstr_clk_set_ok; call8 cli_append_cstr
+    mov     a12, a10; mov a10, a5; mov a11, a6; mov a13, a7; call8 cli_append_u32
+    mov     a2, a10; retw.n
+
+.Lcli_chk_gts:
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_get_tsync
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_sts
+    mov     a10, a5; mov a11, a6; movi a12, 0; movi a13, .Lstr_gt_sp; call8 cli_append_cstr
+    mov     a7, a10
+    movi    a10, TIME_MODE_LISTEN
+    movi    a8, mc_timesync_get_mode; beqz a8, 1f; callx8 a8
+1:  movi    a13, .Lstr_ts_listen
+    beqz    a10, 2f
+    bnei    a10, TIME_MODE_AUTO, 3f
+    movi    a13, .Lstr_ts_auto; j 3f
+2:  movi    a13, .Lstr_ts_off
+3:  mov     a10, a5; mov a11, a6; mov a12, a7; call8 cli_append_cstr
+    mov     a2, a10; retw.n
+
+.Lcli_chk_sts:
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_set_tsync
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_gtst
+    add     a8, a3, a10; sub a9, a4, a10
+    l8ui    a11, a8, 0
+    movi    a10, TIME_MODE_LISTEN
+    movi    a12, '0'; bne a11, a12, 1f; movi a10, TIME_MODE_OFF;  j 4f
+1:  movi    a12, '2'; bne a11, a12, 2f; movi a10, TIME_MODE_AUTO; j 4f
+2:  movi    a12, 'a'; bne a11, a12, 3f; movi a10, TIME_MODE_AUTO; j 4f
+3:  movi    a12, 'o'; bne a11, a12, 4f; bnei a9, 3, 4f
+    l8ui    a11, a8, 1; movi a12, 'f'; bne a11, a12, 4f; movi a10, TIME_MODE_OFF
+4:  movi    a8, mc_timesync_set_mode; beqz a8, .Lcli_ret_ok; callx8 a8
+    j       .Lcli_ret_ok
+
+.Lcli_chk_gtst:
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_get_tstat
+    call8   cli_eq
+    beqz    a10, .Lcli_unknown
+    mov     a10, a5; mov a11, a6; movi a12, 0; movi a13, .Lstr_gt_sp; call8 cli_append_cstr
+    mov     a7, a10
+    movi    a10, TIME_CLOCK_UNKNOWN
+    movi    a8, mc_timesync_get_clock_state; beqz a8, 1f; callx8 a8
+1:  movi    a13, .Lstr_ts_unk
+    bnei    a10, TIME_CLOCK_TRUSTED, 2f; movi a13, .Lstr_ts_trst; j 3f
+2:  bnei    a10, TIME_CLOCK_APPROX,  3f; movi a13, .Lstr_ts_appx
+3:  mov     a10, a5; mov a11, a6; mov a12, a7; call8 cli_append_cstr
+    mov     a12, a10; mov a10, a5; mov a11, a6; l32i a13, a2, NODE_OFF_RTC_SEC; call8 cli_append_u32
+    mov     a2, a10; retw.n
 
 .Lcli_ret_ok:
     mov     a10, a5
@@ -1224,6 +1347,12 @@ mc_repeater_cli:
     .weak mc_storage_load_pair_safe
     .weak mc_mcrs_acl_clear
     .weak mc_mcrs_acl_add
+    .weak mc_timesync_note_set
+    .weak mc_timesync_build_req
+    .weak mc_timesync_get_mode
+    .weak mc_timesync_set_mode
+    .weak mc_timesync_get_clock_state
+    .weak mc_timesync_set_key
 
     .bss
     .align 4

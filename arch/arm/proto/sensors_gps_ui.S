@@ -3809,7 +3809,33 @@ mc_ui_render_surface:
     cmp     r8, #4; beq .Loled_cp4
     b       .Loled_cp5
 
-.Loled_cp0: /* Companion Home: Calm vertically centered Envelope + 2x Unread count */
+.Loled_cp0: /* Companion Home: optional 2x Clock (ui.show_clock=1) or calm Envelope + 2x Unread */
+    ldr     r0, =g_comp_ui_show_clock
+    cbz     r0, .Loled_cp0_noclk
+    ldrb    r0, [r0]
+    cbz     r0, .Loled_cp0_noclk
+
+    add     r0, sp, #48
+    mov     r1, r5
+    bl      _ui_fmt_home_clock
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    movs    r0, #1; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #64; movs r2, #17; add r3, sp, #48
+    bl      _cv_center_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+
+    ldrb    r0, [r4, #UI_OFF_UNREAD]
+    movs    r1, #8; str r1, [sp, #0]; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #49; movs r2, #40; movs r3, #12
+    bl      _cv_icon_env
+    add     r0, sp, #88
+    ldrb    r1, [r4, #UI_OFF_UNREAD]
+    bl      _fmt_u32_p
+    mov     r0, r9; movs r1, #66; movs r2, #41; add r3, sp, #88
+    bl      _cv_text_fg
+    b       .Loled_dots
+
+.Loled_cp0_noclk:
     ldrb    r0, [r4, #UI_OFF_UNREAD]
     movs    r1, #16; str r1, [sp, #0]
     str     r0, [sp, #4]            /* filled if unread > 0 */
@@ -4167,15 +4193,9 @@ mc_ui_render_surface:
     b       .Lt160_adv
 
 .Lt160_cp0: /* T096 Companion Home: Airy Vertically Centered 2x Clock + Cyan Envelope + 2x Unread */
-    ldr     r0, [r5, #NODE_OFF_RTC_SEC]
-    cmp     r0, #0; bne 1f
-    ldr     r0, =1700076480
-1:  movs    r1, #60; udiv r0, r0, r1
-    movw    r1, #1440; udiv r2, r0, r1; mls r0, r2, r1, r0
-    movs    r1, #60; udiv r6, r0, r1; mls r7, r6, r1, r0
-    add     r0, sp, #48; mov r1, r6; bl _fmt_2d
-    movs    r1, #':'; bl _fmt_chr
-    mov     r1, r7; bl _fmt_2d
+    add     r0, sp, #48
+    mov     r1, r5
+    bl      _ui_fmt_home_clock
 
     movs    r0, #2; strb r0, [r9, #CV_SCALE]
     mov     r0, r9; movs r1, #24; movs r2, #37; add r3, sp, #48; bl _cv_text_fg
@@ -4441,14 +4461,9 @@ mc_ui_render_surface:
     b       .Llg_adv
 
 .Llg_cp0: /* Large Companion Home: Calm Airy Centered 3x Clock + Large Envelope + 3x Unread */
-    ldr     r0, [r5, #NODE_OFF_RTC_SEC]
-    cmp     r0, #0; it eq; ldreq r0, =1700076480
-    movs    r1, #60; udiv r0, r0, r1
-    movw    r1, #1440; udiv r2, r0, r1; mls r0, r2, r1, r0
-    movs    r1, #60; udiv r1, r0, r1; movs r2, #60; mls r2, r1, r2, r0
-    str     r2, [sp, #12]
-    add     r0, sp, #48; bl _fmt_2d; movs r1, #':'; bl _fmt_chr
-    ldr     r1, [sp, #12]; bl _fmt_2d
+    add     r0, sp, #48
+    mov     r1, r5
+    bl      _ui_fmt_home_clock
 
     /* On 200x200 Square E-Paper, stack Clock above Envelope+Count; on Wide/TFT240 center side-by-side */
     cmp     r7, #170; bhs .Llg_cp0_sq
@@ -4757,6 +4772,62 @@ mc_ui_render_surface:
     .size mc_ui_render_surface, . - mc_ui_render_surface
     .ltorg
 
+/* Format Companion Home clock ("--:--" while Unknown, else "HH:MM" in tz_offset).
+ * Args: r0=dst_buf, r1=node. Preserves r4-r11! */
+    .type _ui_fmt_home_clock, %function
+    .thumb_func
+_ui_fmt_home_clock:
+    push    {r4-r7, lr}
+    mov     r6, r0                  /* dst_buf */
+    ldr     r2, =g_ts_ctx
+    cbz     r2, .Lufc_known         /* ui_preview standalone -> render HH:MM */
+    ldrb    r3, [r2, #17]           /* clock_state */
+    cbnz    r3, .Lufc_known
+    /* Clock not synced since boot -> "--:--" */
+    movs    r2, #'-'
+    strb    r2, [r6, #0]
+    strb    r2, [r6, #1]
+    movs    r3, #':'
+    strb    r3, [r6, #2]
+    strb    r2, [r6, #3]
+    strb    r2, [r6, #4]
+    movs    r2, #0
+    strb    r2, [r6, #5]
+    pop     {r4-r7, pc}
+
+.Lufc_known:
+    ldr     r2, [r1, #NODE_OFF_RTC_SEC]
+    cmp     r2, #0
+    it      eq
+    ldreq   r2, =1700076480
+    ldr     r4, =86400
+    udiv    r5, r2, r4
+    mls     r2, r5, r4, r2          /* r2 = utc_day_sec (0..86399) */
+    ldr     r3, =g_comp_tz_sec
+    cbz     r3, 1f
+    ldr     r3, [r3]                /* signed tz_sec (-50400..+50400) */
+    adds    r2, r2, r3
+    cmp     r2, #0
+    it      lt
+    addlt   r2, r2, r4
+    cmp     r2, r4
+    it      ge
+    subge   r2, r2, r4
+1:  movw    r4, #3600
+    udiv    r5, r2, r4              /* hh */
+    mls     r2, r5, r4, r2
+    movs    r4, #60
+    udiv    r7, r2, r4              /* mm */
+    mov     r0, r6
+    mov     r1, r5
+    bl      _fmt_2d
+    movs    r1, #':'
+    bl      _fmt_chr
+    mov     r1, r7
+    bl      _fmt_2d
+    pop     {r4-r7, pc}
+    .ltorg
+
 
 /* ============================================================================
  * Read-Only Data: Calendar Table, Mixed-Case Russian UTF-8 Labels & Fonts
@@ -4870,6 +4941,9 @@ mc_ui_render_surface:
     .weak g_ui_ota_total
     .weak g_ui_ble_pin
     .weak g_ui_ble_pin_active
+    .weak g_ts_ctx
+    .weak g_comp_tz_sec
+    .weak g_comp_ui_show_clock
 
 /* 5x7 ASCII Font (0x20..0x7E, 95 chars x 5 bytes, column-major, bit0=top row) */
 .Lfont_ascii_5x7:

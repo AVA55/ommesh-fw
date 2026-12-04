@@ -72,6 +72,11 @@
 .Lstr_hash_eu:      .ascii "#Europe"
 .Lstr_hash_omsk:    .ascii "#omsk"
 .Lstr_ts_ctx:       .ascii "meshcore-time/1"
+.Lcli_clk_sync:     .asciz "clock sync"
+    .align 2
+.Lts_chan_sec32:
+    .byte 0x5d,0x13,0x04,0x3d,0x9a,0x5e,0x61,0xbc,0x61,0xae,0xb6,0x32,0x08,0xf5,0xc6,0x4e
+    .zero 16
 .Lstr_abcde:        .ascii "abcde"
 .Lstr_other_sec:    .ascii "other"
 .Lstr_cid:          .ascii "xiao-c6-node"
@@ -1614,6 +1619,220 @@ _start:
     lw      t1, 0(t0)
     li      t2, (0x00001000 + 500)
     bne     t1, t2, .Lt8_fail
+
+    /* Live over-the-air #time GRP_DATA (0x06) beacon + ANON_REQ (0x1E) / RESPONSE round-trip!
+     * Use year-2025/2026 64-bit timestamp 1765000000000 ms = 0x0000019A_F232B200 (hi != 0!) */
+    la      a0, g_ts_ctx
+    li      a1, 72
+    call    .Lzero_mem
+    la      a0, .Lpub3
+    call    mc_timesync_set_key
+    li      a0, TIME_MODE_AUTO
+    call    mc_timesync_set_mode
+    call    mc_timesync_get_clock_state
+    bnez    a0, .Lt8_fail
+
+    /* Configure fast radio params on .Lnode1 (250k/SF7/CR5 -> air_ms < 200ms) */
+    la      s1, .Lnode1
+    li      t0, 250000
+    sw      t0, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s1)
+    li      t0, 7
+    sb      t0, (NODE_OFF_RADIO + RCFG_OFF_SF)(s1)
+    li      t0, 5
+    sb      t0, (NODE_OFF_RADIO + RCFG_OFF_CR)(s1)
+    li      t0, 5000
+    sw      t0, NODE_OFF_UPTIME_MS(s1)
+    sw      zero, NODE_OFF_RTC_SEC(s1)
+
+    /* Sign beacon token at 0x0000019A_F232B200 (1765000000000 ms) */
+    li      t0, 0xF232B200
+    sw      t0, 1(s0)
+    li      t0, 0x0000019A
+    sw      t0, 5(s0)
+    la      t0, .Lstr_ts_ctx
+    la      t1, .Lbuf1
+    li      t2, 15
+1:  lbu     t3, 0(t0); sb t3, 0(t1); addi t0, t0, 1; addi t1, t1, 1; addi t2, t2, -1; bnez t2, 1b
+    mv      t0, s0
+    li      t2, 17
+2:  lbu     t3, 0(t0); sb t3, 0(t1); addi t0, t0, 1; addi t1, t1, 1; addi t2, t2, -1; bnez t2, 2b
+    la      a0, .Lprv3
+    la      a1, .Lpub3
+    la      a2, .Lbuf1
+    li      a3, 32
+    addi    a4, s0, 21
+    call    mc_ed25519_sign
+
+    /* Build 94B #time beacon plaintext in .Lbuf2: [0x01, 0xFF, 91, node2_pub6, tok85] */
+    la      t0, .Lbuf2
+    li      t1, 0x01; sb t1, 0(t0)
+    li      t1, 0xFF; sb t1, 1(t0)
+    li      t1, TIME_BEACON_PAYLOAD_LEN; sb t1, 2(t0)
+    la      t1, .Lnode2 + NODE_OFF_PUB_KEY
+    li      t2, 0; li t3, 6
+3:  add     t4, t1, t2; lbu t4, 0(t4); addi t5, t0, 3; add t5, t5, t2; sb t4, 0(t5)
+    addi    t2, t2, 1; bltu t2, t3, 3b
+    li      t2, 0; li t3, TIME_TOKEN_LEN
+4:  add     t4, s0, t2; lbu t4, 0(t4); addi t5, t0, 9; add t5, t5, t2; sb t4, 0(t5)
+    addi    t2, t2, 1; bltu t2, t3, 4b
+
+    la      a0, .Lpkt1
+    li      a1, PKT_STRUCT_SIZE
+    call    .Lzero_mem
+    la      s2, .Lpkt1
+    li      t0, ((MC_PT_GRP_DATA << 2) | MC_ROUTE_FLOOD)
+    sb      t0, PKT_OFF_HEADER(s2)
+    li      t0, 1                       /* 1 hop [0x7E] */
+    sb      t0, PKT_OFF_PATH_LEN(s2)
+    li      t0, 0x7E
+    sb      t0, PKT_OFF_PATH(s2)
+    li      t0, TIME_CHAN_HASH
+    sb      t0, PKT_OFF_PAYLOAD(s2)
+    la      a0, .Lts_chan_sec32
+    addi    a1, s2, (PKT_OFF_PAYLOAD + 1)
+    la      a2, .Lbuf2
+    li      a3, TIME_BEACON_PLAIN_LEN
+    call    mc_encrypt_then_mac
+    beqz    a0, .Lt8_fail
+    addi    a0, a0, 1
+    sh      a0, PKT_OFF_PAYLOAD_LEN(s2)
+
+    mv      a0, s1
+    mv      a1, s2
+    call    mc_timesync_rx_packet
+    li      t0, 2                       /* 2 = clock updated! */
+    bne     a0, t0, .Lt8_fail
+    call    mc_timesync_get_clock_state
+    li      t0, TIME_CLOCK_TRUSTED
+    bne     a0, t0, .Lt8_fail
+    lw      t0, NODE_OFF_RTC_SEC(s1)
+    li      t1, 1765000000
+    bne     t0, t1, .Lt8_fail
+
+    /* Replay of same beacon -> returns 1 (handled, NOT stepped) */
+    mv      a0, s1
+    mv      a1, s2
+    call    mc_timesync_rx_packet
+    li      t0, 1
+    bne     a0, t0, .Lt8_fail
+
+    /* Learn full gateway pub_key (.Lnode2) -> build ANON_REQ (0x1E) -> RESPONSE steps backward! */
+    la      a0, .Lnode2 + NODE_OFF_PUB_KEY
+    call    mc_timesync_learn_pub
+    mv      a0, s1
+    la      a1, .Lpkt2
+    call    mc_timesync_build_req
+    li      t0, 1
+    bne     a0, t0, .Lt8_fail
+
+    la      s3, .Lpkt2
+    lbu     t0, PKT_OFF_HEADER(s3)
+    li      t1, ((MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT)
+    bne     t0, t1, .Lt8_fail
+    lbu     t0, PKT_OFF_PATH_LEN(s3)
+    li      t1, 1
+    bne     t0, t1, .Lt8_fail
+    lbu     t0, PKT_OFF_PATH(s3)
+    li      t1, 0x7E
+    bne     t0, t1, .Lt8_fail
+
+    /* Gateway (.Lnode2) decrypts ANON_REQ */
+    la      a0, .Lnode2 + NODE_OFF_PRV_KEY
+    addi    a1, s3, (PKT_OFF_PAYLOAD + 1)
+    la      a2, .Lsecret
+    call    mc_ed25519_key_exchange
+    beqz    a0, .Lt8_fail
+    la      a0, .Lsecret
+    la      a1, .Lbuf2
+    addi    a2, s3, (PKT_OFF_PAYLOAD + 33)
+    lhu     a3, PKT_OFF_PAYLOAD_LEN(s3)
+    addi    a3, a3, -33
+    call    mc_mac_then_decrypt
+    li      t0, 16
+    blt     a0, t0, .Lt8_fail
+    la      t0, .Lbuf2
+    lbu     t1, 4(t0)
+    li      t2, ANON_REQ_TYPE_TIME
+    bne     t1, t2, .Lt8_fail
+
+    /* Sign fresh token 15 s BEHIND (1764999985000 ms = 0x0000019A_F2327768) with req nonce8 at .Lbuf2+7 */
+    li      t1, 0xF2327768
+    sw      t1, 1(s0)
+    li      t1, 0x0000019A
+    sw      t1, 5(s0)
+    li      t2, 0; li t3, 8
+5:  addi    t4, t0, 7; add t4, t4, t2; lbu t4, 0(t4)
+    addi    t5, s0, 9; add t5, t5, t2; sb  t4, 0(t5)
+    addi    t2, t2, 1; bltu t2, t3, 5b
+    la      t0, .Lstr_ts_ctx
+    la      t1, .Lbuf1
+    li      t2, 15
+6:  lbu     t3, 0(t0); sb t3, 0(t1); addi t0, t0, 1; addi t1, t1, 1; addi t2, t2, -1; bnez t2, 6b
+    mv      t0, s0
+    li      t2, 17
+7:  lbu     t3, 0(t0); sb t3, 0(t1); addi t0, t0, 1; addi t1, t1, 1; addi t2, t2, -1; bnez t2, 7b
+    la      a0, .Lprv3
+    la      a1, .Lpub3
+    la      a2, .Lbuf1
+    li      a3, 32
+    addi    a4, s0, 21
+    call    mc_ed25519_sign
+
+    /* Build RESPONSE: [tag4 | 0(READY) | tok85] in .Lbuf3 -> encrypt into .Lpkt1 */
+    la      t0, .Lbuf2
+    la      t1, .Lbuf3
+    lw      t2, 0(t0)
+    sw      t2, 0(t1)
+    sb      zero, 4(t1)
+    li      t2, 0; li t3, TIME_TOKEN_LEN
+8:  add     t4, s0, t2; lbu t4, 0(t4); addi t5, t1, 5; add t5, t5, t2; sb t4, 0(t5)
+    addi    t2, t2, 1; bltu t2, t3, 8b
+
+    mv      a0, s2
+    li      a1, PKT_STRUCT_SIZE
+    call    .Lzero_mem
+    li      t0, ((MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT)
+    sb      t0, PKT_OFF_HEADER(s2)
+    lbu     t0, NODE_OFF_PUB_KEY(s1)
+    sb      t0, (PKT_OFF_PAYLOAD + 0)(s2)
+    la      t1, .Lnode2 + NODE_OFF_PUB_KEY
+    lbu     t0, 0(t1)
+    sb      t0, (PKT_OFF_PAYLOAD + 1)(s2)
+    la      a0, .Lsecret
+    addi    a1, s2, (PKT_OFF_PAYLOAD + 2)
+    la      a2, .Lbuf3
+    li      a3, (5 + TIME_TOKEN_LEN)
+    call    mc_encrypt_then_mac
+    beqz    a0, .Lt8_fail
+    addi    a0, a0, 2
+    sh      a0, PKT_OFF_PAYLOAD_LEN(s2)
+
+    li      t0, 5400                    /* RTT = 400 ms */
+    sw      t0, NODE_OFF_UPTIME_MS(s1)
+    mv      a0, s1
+    mv      a1, s2
+    call    mc_timesync_rx_packet
+    li      t0, 2
+    bne     a0, t0, .Lt8_fail
+    lw      t0, NODE_OFF_RTC_SEC(s1)
+    li      t1, 1764999985
+    bne     t0, t1, .Lt8_fail
+
+    /* Repeater CLI "clock sync" with g_rptr_cli_sender_ts = 1765000100 -> rtc_sec = 1765000101 */
+    la      t0, g_rptr_cli_sender_ts
+    li      t1, 1765000100
+    sw      t1, 0(t0)
+    mv      a0, s1
+    la      a1, .Lcli_clk_sync
+    li      a2, 10
+    la      a3, .Lbuf1
+    li      a4, 128
+    call    mc_repeater_cli
+    la      t0, g_rptr_cli_sender_ts
+    sw      zero, 0(t0)
+    lw      t0, NODE_OFF_RTC_SEC(s1)
+    li      t1, 1765000101
+    bne     t0, t1, .Lt8_fail
 
     li      a0, 1
     j       .Lt8_rep

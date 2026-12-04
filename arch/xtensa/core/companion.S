@@ -20,6 +20,9 @@
 
     .weak mc_mcrs_handle_cmd
     .weak mc_storage_load_pair_safe
+    .weak mc_timesync_note_set
+    .weak mc_timesync_set_mode
+    .weak mc_timesync_set_key
 
     .bss
     .align 4
@@ -40,6 +43,13 @@ g_comp_contact_iter:.space 4
 g_comp_ota_policy:  .space 24
 g_comp_ota_roots:   .space 128
 g_comp_ota_owners:  .space 128
+    .global g_comp_tz_sec
+    .global g_comp_ui_show_clock
+    .global g_comp_ts_dirty
+g_comp_tz_sec:      .space 4
+g_comp_ui_show_clock: .space 1
+g_comp_ts_dirty:    .space 1
+    .align 4
 
     .section .rodata
     .align 4
@@ -58,6 +68,10 @@ g_comp_ota_owners:  .space 128
 .Lcpk_rxgain:       .asciz "rxgain="
 .Lcpk_ota_root:     .asciz "ota_root="
 .Lcpk_ota_owner:    .asciz "ota_owner="
+.Lcpk_tz_off:       .asciz "tz_offset="
+.Lcpk_show_clk:     .asciz "ui_show_clock="
+.Lcpk_time_sync:    .asciz "time_sync="
+.Lcpk_time_key:     .asciz "time_key="
 
     .text
 
@@ -355,6 +369,14 @@ mc_companion_handle_frame:
     addi    a10, a3, 1
     call8   comp_read_u32_le
     s32i    a10, a2, NODE_OFF_RTC_SEC
+    movi    a8, mc_timesync_note_set
+    beqz    a8, 1f
+    mov     a10, a2
+    movi    a11, TIME_CLOCK_APPROX
+    callx8  a8
+1:  movi    a8, g_comp_ts_dirty
+    movi    a9, 1
+    s8i     a9, a8, 0
     j       .Lcmd_ok
 
 /* --- 5. CMD_SET_ADVERT_NAME -> OK / ERR --- */
@@ -1038,6 +1060,10 @@ mc_companion_load_mcrs_flash:
     mov a10, a7; movi a11, .Lcpk_rxgain;    call8 cpk_match_pfx; bnez a10, .Lxcm_k_rxgain
     mov a10, a7; movi a11, .Lcpk_ota_root;  call8 cpk_match_pfx; bnez a10, .Lxcm_k_root
     mov a10, a7; movi a11, .Lcpk_ota_owner; call8 cpk_match_pfx; bnez a10, .Lxcm_k_owner
+    mov a10, a7; movi a11, .Lcpk_tz_off;    call8 cpk_match_pfx; bnez a10, .Lxcm_k_tz
+    mov a10, a7; movi a11, .Lcpk_show_clk;  call8 cpk_match_pfx; bnez a10, .Lxcm_k_sclk
+    mov a10, a7; movi a11, .Lcpk_time_sync; call8 cpk_match_pfx; bnez a10, .Lxcm_k_tsync
+    mov a10, a7; movi a11, .Lcpk_time_key;  call8 cpk_match_pfx; bnez a10, .Lxcm_k_tkey
     j       .Lxcm_next
 
 .Lxcm_k_name:
@@ -1083,7 +1109,31 @@ mc_companion_load_mcrs_flash:
     movi    a8, g_comp_ota_policy; s32i a10, a8, 4; j .Lxcm_next
 .Lxcm_k_owner:
     movi    a11, g_comp_ota_owners; call8 cpk_parse_fps
-    movi    a8, g_comp_ota_policy; s32i a10, a8, 12
+    movi    a8, g_comp_ota_policy; s32i a10, a8, 12; j .Lxcm_next
+.Lxcm_k_tz:
+    movi    a8, 0
+    l8ui    a9, a10, 0
+    movi    a11, '-'; bne a9, a11, 1f; movi a8, 1; addi a10, a10, 1; j 2f
+1:  movi    a11, '+'; bne a9, a11, 2f; addi a10, a10, 1
+2:  s32i    a8, sp, 12
+    movi    a11, 3600; call8 cpk_parse_scaled
+    movi    a8, 50400; bgeu a8, a10, 3f; mov a10, a8
+3:  l32i    a8, sp, 12; beqz a8, 4f; neg a10, a10
+4:  movi    a8, g_comp_tz_sec; s32i a10, a8, 0; j .Lxcm_next
+.Lxcm_k_sclk:
+    movi    a11, 1; call8 cpk_parse_scaled
+    beqz    a10, 1f; movi a10, 1
+1:  movi    a8, g_comp_ui_show_clock; s8i a10, a8, 0; j .Lxcm_next
+.Lxcm_k_tsync:
+    movi    a11, 1; call8 cpk_parse_scaled
+    movi    a8, mc_timesync_set_mode; beqz a8, .Lxcm_next
+    callx8  a8; j .Lxcm_next
+.Lxcm_k_tkey:
+    movi    a11, g_comp_ota_owners  /* scratch check? use sp-based or g_comp_scope_name? no, stack has 64B: sp+16..47 free here! */
+    addi    a11, sp, 16; call8 cpk_parse_fps
+    beqz    a10, .Lxcm_next
+    movi    a8, mc_timesync_set_key; beqz a8, .Lxcm_next
+    addi    a10, sp, 16; callx8 a8
 
 .Lxcm_next:
     l32i    a9, sp, 8; s32i a9, sp, 4; j .Lxcm_line
@@ -1211,3 +1261,27 @@ mc_companion_load_mcrs_flash:
     l32i    a2, sp, 0
     retw.n
     .size mc_companion_load_mcrs_flash, .-mc_companion_load_mcrs_flash
+
+/* Lookup 32B contact pub_key by 6B prefix (a2=prefix6, a3=out_pub32) -> 1/0 */
+    .align 4
+    .global mc_companion_find_pub_by_prefix6
+    .type mc_companion_find_pub_by_prefix6, @function
+mc_companion_find_pub_by_prefix6:
+    entry   sp, 16
+    movi    a8, g_comp_contact_cnt; l32i a8, a8, 0
+    movi    a9, g_comp_contacts
+    movi    a10, 0
+1:  bgeu    a10, a8, 4f
+    movi    a11, 0
+2:  add     a12, a9, a11; l8ui a12, a12, 0
+    add     a13, a2, a11; l8ui a13, a13, 0
+    bne     a12, a13, 3f
+    addi    a11, a11, 1; bnei a11, 6, 2b
+    movi    a11, 0
+5:  add     a12, a9, a11; l8ui a12, a12, 0
+    add     a13, a3, a11; s8i  a12, a13, 0
+    addi    a11, a11, 1; bnei a11, 32, 5b
+    movi    a2, 1; retw.n
+3:  addi    a9, a9, 152; addi a10, a10, 1; j 1b
+4:  movi    a2, 0; retw.n
+    .size mc_companion_find_pub_by_prefix6, .-mc_companion_find_pub_by_prefix6

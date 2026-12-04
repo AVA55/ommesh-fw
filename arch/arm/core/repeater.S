@@ -16,6 +16,16 @@ g_rptr_flood_ttl:   .word 0         /* 0 = off, 5..60 seconds */
     .global g_rptr_af
 g_rptr_af:          .word 0         /* 0 means default 1 (50% duty), stored as af+1? No: 0xFF/flag; use g_rptr_af_set */
 g_rptr_af_set:      .word 0         /* 0 -> default af=1, 1 -> use g_rptr_af (0..99) */
+    .global g_rptr_cli_sender_ts
+g_rptr_cli_sender_ts: .word 0
+    .global g_rptr_ts_tx_pkt
+g_rptr_ts_tx_pkt:   .space PKT_STRUCT_SIZE
+    .global g_rptr_ts_tx_ready
+g_rptr_ts_tx_ready: .word 0
+    .global g_rptr_admin_cnt
+g_rptr_admin_cnt:   .word 0
+    .global g_rptr_admin_acl
+g_rptr_admin_acl:   .space (16 * 40) /* 16 slots x 40B: +0 pub32, +32 perm(u8), +33 plen(u8), +36 last_ts(u32) */
 
     .text
 
@@ -455,8 +465,38 @@ mc_repeater_cli:
     bl      _cli_put_3dig
     b       .Lcli_done
 
-    /* 7. "clock" */
+    /* 7. "clock" & "clock sync" */
 .Lchk_clock:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_clock_sync
+    bl      _cli_starts
+    cbz     r0, .Lchk_clock_bare
+    /* "clock sync": step forward using g_rptr_cli_sender_ts (+1s) */
+    ldr     r1, =g_rptr_cli_sender_ts
+    ldr     r2, [r1]
+    ldr     r3, [r4, #NODE_OFF_RTC_SEC]
+    cmp     r2, r3
+    bls     .Lclksync_back
+    adds    r2, r2, #1
+    str     r2, [r4, #NODE_OFF_RTC_SEC]
+    ldr     r12, =mc_timesync_note_set
+    cmp     r12, #0
+    beq     1f
+    mov     r0, r4
+    movs    r1, #TIME_CLOCK_APPROX
+    blx     r12
+1:  ldr     r0, =.Ls_clk_set_ok
+    bl      _cli_puts
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    bl      _cli_put_u32
+    b       .Lcli_done
+.Lclksync_back:
+    ldr     r0, =.Ls_clk_back_err
+    bl      _cli_puts
+    b       .Lcli_done
+
+.Lchk_clock_bare:
     mov     r0, r5
     mov     r1, r6
     ldr     r2, =.Ls_cmd_clock
@@ -861,7 +901,7 @@ mc_repeater_cli:
     mov     r1, r6
     ldr     r2, =.Ls_cmd_set_dc
     bl      _cli_starts
-    cbz     r0, .Lcli_unknown
+    cbz     r0, .Lchk_time_sync
     add     r1, r5, r0
     sub     r2, r6, r0
     mov     r0, r1
@@ -890,6 +930,140 @@ mc_repeater_cli:
     bl      _cli_puts
     b       .Lcli_done
 
+    /* 24. Network Time Sync CLI ("time sync", "time <epoch>", "get/set time.sync", "get time.status") */
+.Lchk_time_sync:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_time_sync
+    bl      _cli_eq
+    cbz     r0, .Lchk_time_epoch
+    ldr     r12, =mc_timesync_build_req
+    cmp     r12, #0
+    beq     .Lts_cli_nogw
+    mov     r0, r4
+    ldr     r1, =g_rptr_ts_tx_pkt
+    blx     r12
+    cbz     r0, .Lts_cli_nogw
+    ldr     r1, =g_rptr_ts_tx_ready
+    movs    r0, #1
+    str     r0, [r1]
+    ldr     r0, =.Ls_ts_asking
+    bl      _cli_puts
+    b       .Lcli_done
+.Lts_cli_nogw:
+    ldr     r0, =.Ls_ts_nogw
+    bl      _cli_puts
+    b       .Lcli_done
+
+.Lchk_time_epoch:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_time_sp
+    bl      _cli_starts
+    cbz     r0, .Lchk_get_tsync
+    add     r0, r5, r0
+    sub     r1, r6, #5
+    bl      _cli_parse_i32
+    cbz     r1, .Ltime_ep_err
+    mov     r7, r0                  /* secs */
+    ldr     r1, [r4, #NODE_OFF_RTC_SEC]
+    cmp     r7, r1
+    bhi     .Ltime_ep_set
+    /* Local serial console (sender_ts == 0) may also correct clock > DEFAULT_EPOCH (1715806200) */
+    ldr     r1, =g_rptr_cli_sender_ts
+    ldr     r1, [r1]
+    cbnz    r1, .Ltime_ep_err
+    ldr     r1, =1715806200
+    cmp     r7, r1
+    bls     .Ltime_ep_err
+.Ltime_ep_set:
+    str     r7, [r4, #NODE_OFF_RTC_SEC]
+    ldr     r12, =mc_timesync_note_set
+    cmp     r12, #0
+    beq     1f
+    mov     r0, r4
+    movs    r1, #TIME_CLOCK_APPROX
+    blx     r12
+1:  ldr     r0, =.Ls_clk_set_ok
+    bl      _cli_puts
+    mov     r0, r7
+    bl      _cli_put_u32
+    b       .Lcli_done
+.Ltime_ep_err:
+    ldr     r0, =.Ls_clk_back_paren
+    bl      _cli_puts
+    b       .Lcli_done
+
+.Lchk_get_tsync:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_get_tsync
+    bl      _cli_eq
+    cbz     r0, .Lchk_set_tsync
+    ldr     r0, =.Ls_gt
+    bl      _cli_puts
+    movs    r0, #TIME_MODE_LISTEN
+    ldr     r12, =mc_timesync_get_mode
+    cmp     r12, #0
+    beq     1f
+    blx     r12
+1:  cmp     r0, #TIME_MODE_OFF;  beq 2f
+    cmp     r0, #TIME_MODE_AUTO; beq 3f
+    ldr     r0, =.Ls_ts_listen; bl _cli_puts; b .Lcli_done
+2:  ldr     r0, =.Ls_off;       bl _cli_puts; b .Lcli_done
+3:  ldr     r0, =.Ls_ts_auto;   bl _cli_puts; b .Lcli_done
+
+.Lchk_set_tsync:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_set_tsync
+    bl      _cli_starts
+    cbz     r0, .Lchk_get_tstat
+    add     r1, r5, r0
+    sub     r2, r6, r0
+    ldrb    r3, [r1, #0]
+    movs    r0, #TIME_MODE_LISTEN
+    cmp     r3, #'0'; it eq; moveq r0, #TIME_MODE_OFF
+    cmp     r3, #'2'; it eq; moveq r0, #TIME_MODE_AUTO
+    cmp     r3, #'a'; it eq; moveq r0, #TIME_MODE_AUTO
+    cmp     r3, #'o'
+    bne     1f
+    cmp     r2, #3
+    bne     1f
+    ldrb    r3, [r1, #1]
+    cmp     r3, #'f'
+    it      eq
+    moveq   r0, #TIME_MODE_OFF
+1:  ldr     r12, =mc_timesync_set_mode
+    cmp     r12, #0
+    beq     2f
+    blx     r12
+2:  ldr     r0, =.Ls_ok
+    bl      _cli_puts
+    b       .Lcli_done
+
+.Lchk_get_tstat:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_get_tstat
+    bl      _cli_eq
+    cbz     r0, .Lcli_unknown
+    ldr     r0, =.Ls_gt
+    bl      _cli_puts
+    movs    r0, #TIME_CLOCK_UNKNOWN
+    ldr     r12, =mc_timesync_get_clock_state
+    cmp     r12, #0
+    beq     1f
+    blx     r12
+1:  cmp     r0, #TIME_CLOCK_TRUSTED; beq 2f
+    cmp     r0, #TIME_CLOCK_APPROX;  beq 3f
+    ldr     r0, =.Ls_ts_st_unk;  bl _cli_puts; b 4f
+2:  ldr     r0, =.Ls_ts_st_trst; bl _cli_puts; b 4f
+3:  ldr     r0, =.Ls_ts_st_appx; bl _cli_puts
+4:  ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    bl      _cli_put_u32
+    b       .Lcli_done
+
 .Lcli_unknown:
     ldr     r0, =.Ls_unknown
     bl      _cli_puts
@@ -909,6 +1083,22 @@ mc_repeater_cli:
 .Ls_cmd_get_tx:     .asciz "get tx"
 .Ls_cmd_get_freq:   .asciz "get freq"
 .Ls_cmd_clock:      .asciz "clock"
+.Ls_cmd_clock_sync: .asciz "clock sync"
+.Ls_clk_set_ok:     .asciz "OK - clock set: "
+.Ls_clk_back_err:   .asciz "ERR: clock cannot go backwards"
+.Ls_clk_back_paren: .asciz "(ERR: clock cannot go backwards)"
+.Ls_cmd_time_sync:  .asciz "time sync"
+.Ls_cmd_time_sp:    .asciz "time "
+.Ls_cmd_get_tsync:  .asciz "get time.sync"
+.Ls_cmd_set_tsync:  .asciz "set time.sync "
+.Ls_cmd_get_tstat:  .asciz "get time.status"
+.Ls_ts_asking:      .asciz "OK - asking gateway"
+.Ls_ts_nogw:        .asciz "Error: no gateway heard yet"
+.Ls_ts_listen:      .asciz "listen"
+.Ls_ts_auto:        .asciz "auto"
+.Ls_ts_st_unk:      .asciz "unknown "
+.Ls_ts_st_trst:     .asciz "trusted "
+.Ls_ts_st_appx:     .asciz "approximate "
 .Ls_cmd_stats:      .asciz "stats"
 .Ls_cmd_neighbors:  .asciz "neighbors"
 .Ls_cmd_advert:     .asciz "advert"
@@ -967,6 +1157,8 @@ mc_repeater_cli:
 .Lrpk_fttl:         .asciz "flood_ttl="
 .Lrpk_ota_root:     .asciz "ota_root="
 .Lrpk_ota_owner:    .asciz "ota_owner="
+.Lrpk_time_sync:    .asciz "time_sync="
+.Lrpk_time_key:     .asciz "time_key="
 
 /* ============================================================================
  * Read-Only MCRS Repeater Blob Loader (DATA_REGION: 0xDA000 / QSPI / meshcore)
@@ -978,6 +1170,13 @@ mc_repeater_cli:
     .weak mc_storage_load_pair_safe
     .weak mc_acl_clear
     .weak mc_acl_add
+    .weak mc_pass_throttle_check
+    .weak mc_timesync_note_set
+    .weak mc_timesync_build_req
+    .weak mc_timesync_get_mode
+    .weak mc_timesync_set_mode
+    .weak mc_timesync_get_clock_state
+    .weak mc_timesync_set_key
 
     .section .bss.rptr_ota_pol, "aw", %nobits
     .balign 4
@@ -1169,6 +1368,8 @@ mc_repeater_load_mcrs_flash:
     ldr     r1, =.Lrpk_fttl;      bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_fttl
     ldr     r1, =.Lrpk_ota_root;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_root
     ldr     r1, =.Lrpk_ota_owner; bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_otaown
+    ldr     r1, =.Lrpk_time_sync; bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tsync
+    ldr     r1, =.Lrpk_time_key;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tkey
     b       .Lrml_next
 
 .Lrpk_do_name:
@@ -1241,7 +1442,26 @@ mc_repeater_load_mcrs_flash:
     ldr     r1, =g_rptr_ota_policy; str r0, [r1, #4]; b .Lrml_next
 .Lrpk_do_otaown:
     ldr     r1, =g_rptr_ota_owners; bl _rpk_fps
-    ldr     r1, =g_rptr_ota_policy; str r0, [r1, #12]
+    ldr     r1, =g_rptr_ota_policy; str r0, [r1, #12]; b .Lrml_next
+.Lrpk_do_tsync:
+    movs    r1, #1; bl _rpk_scaled
+    ldr     r12, =mc_timesync_set_mode
+    cmp     r12, #0
+    beq     .Lrml_next
+    blx     r12
+    b       .Lrml_next
+.Lrpk_do_tkey:
+    sub     sp, sp, #32
+    mov     r1, sp
+    bl      _rpk_fps
+    cmp     r0, #0
+    beq     1f
+    ldr     r12, =mc_timesync_set_key
+    cmp     r12, #0
+    beq     1f
+    mov     r0, sp
+    blx     r12
+1:  add     sp, sp, #32
 
 .Lrml_next:
     mov     r9, r11
@@ -1270,7 +1490,10 @@ mc_repeater_load_mcrs_flash:
     cmp     r12, #0
     beq     1f
     blx     r12
-1:  movs    r10, #0
+1:  ldr     r0, =g_rptr_admin_cnt
+    movs    r1, #0
+    str     r1, [r0]
+    movs    r10, #0
 .Lrml_acl_lp:
     adds    r0, r10, #136
     cmp     r0, r9
@@ -1279,7 +1502,11 @@ mc_repeater_load_mcrs_flash:
     ldrb    r1, [r0, #32]           /* perm */
     cmp     r1, #0
     beq     2f
+    push    {r0-r1}
     bl      mc_acl_add
+    pop     {r0-r1}
+    movs    r2, #0
+    bl      mc_repeater_acl_upsert
 2:  adds    r10, r10, #136
     b       .Lrml_acl_lp
 
@@ -1343,3 +1570,416 @@ _rpk_nib:
 1:  mov     r0, r1; bx lr
 2:  mov     r0, #-1; bx lr
     .size mc_repeater_load_mcrs_flash, . - mc_repeater_load_mcrs_flash
+
+
+/* ============================================================================
+ * Over-the-Air Admin Login (ANON_REQ) & Admin CLI / "clock sync" (TXT_MSG)
+ * ============================================================================ */
+
+/* void mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts) */
+    .section .text.mc_repeater_admin_air, "ax", %progbits
+    .balign 4
+    .global mc_repeater_acl_upsert
+    .type mc_repeater_acl_upsert, %function
+    .thumb_func
+mc_repeater_acl_upsert:
+    push    {r4-r7, lr}
+    cbz     r0, .Lrau_done
+    ldr     r3, =g_rptr_admin_cnt
+    ldr     r4, [r3]
+    ldr     r5, =g_rptr_admin_acl
+    movs    r6, #0
+.Lrau_find:
+    cmp     r6, r4
+    bhs     .Lrau_add
+    movs    r7, #0
+1:  ldrb    r12, [r5, r7]
+    push    {r1}
+    ldrb    r1, [r0, r7]
+    cmp     r12, r1
+    pop     {r1}
+    bne     .Lrau_next
+    adds    r7, r7, #1
+    cmp     r7, #32
+    blo     1b
+    b       .Lrau_write
+.Lrau_next:
+    adds    r5, r5, #40
+    adds    r6, r6, #1
+    b       .Lrau_find
+.Lrau_add:
+    cmp     r4, #16
+    bhs     .Lrau_write_slot0
+    adds    r6, r4, #1
+    str     r6, [r3]
+    b       .Lrau_copy
+.Lrau_write_slot0:
+    ldr     r5, =g_rptr_admin_acl
+.Lrau_copy:
+    movs    r7, #0
+2:  ldrb    r12, [r0, r7]
+    strb    r12, [r5, r7]
+    adds    r7, r7, #1
+    cmp     r7, #32
+    blo     2b
+.Lrau_write:
+    strb    r1, [r5, #32]           /* perm */
+    str     r2, [r5, #36]           /* last_ts */
+.Lrau_done:
+    pop     {r4-r7, pc}
+    .size mc_repeater_acl_upsert, . - mc_repeater_acl_upsert
+
+/* u32 mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,
+ *                              Packet *out_reply_pkt, Packet *out_ack_pkt)
+ * Handles:
+ *   - MC_PT_ANON_REQ admin password login -> registers ACL admin, builds RESPONSE
+ *   - MC_PT_TXT_MSG from ACL admin (e.g. "clock sync", "time ...", "set ...") ->
+ *     executes mc_repeater_cli with sender_ts, builds TXT_MSG reply (+ ACK if PLAIN)
+ * Returns 1 if handled as admin packet, else 0.
+ */
+    .global mc_repeater_rx_admin_pkt
+    .type mc_repeater_rx_admin_pkt, %function
+    .thumb_func
+mc_repeater_rx_admin_pkt:
+    push    {r4-r11, lr}            /* 36 bytes */
+    sub     sp, sp, #380            /* 36+380=416 (8B aligned):
+                                     * sp+0..31   secret32
+                                     * sp+32..215 plain_buf (184B)
+                                     * sp+216..375 reply_buf (160B) */
+    cmp     r0, #0
+    beq     .Lrap_ret0
+    cmp     r1, #0
+    beq     .Lrap_ret0
+    mov     r4, r0                  /* node */
+    mov     r5, r1                  /* pkt */
+    mov     r6, r2                  /* out_reply_pkt */
+    mov     r7, r3                  /* out_ack_pkt */
+    cbz     r6, 1f
+    movs    r0, #0
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+1:  cbz     r7, 2f
+    movs    r0, #0
+    strh    r0, [r7, #PKT_OFF_PAYLOAD_LEN]
+2:
+    ldrb    r0, [r5, #PKT_OFF_HEADER]
+    lsrs    r0, r0, #MC_PH_TYPE_SHIFT
+    ands    r0, r0, #MC_PH_TYPE_MASK
+    cmp     r0, #MC_PT_ANON_REQ
+    beq     .Lrap_anon
+    cmp     r0, #MC_PT_TXT_MSG
+    beq     .Lrap_txt
+    b       .Lrap_ret0
+
+/* --- ANON_REQ admin login: [dest_hash(1) | sender_pub(32) | mac(2) | cipher(>=16)] --- */
+.Lrap_anon:
+    ldrh    r8, [r5, #PKT_OFF_PAYLOAD_LEN]
+    cmp     r8, #51                 /* 33 + 2 + 16 */
+    blo     .Lrap_ret0
+    cmp     r8, #MC_MAX_PACKET_PAYLOAD
+    bhi     .Lrap_ret0
+    ldrb    r0, [r5, #PKT_OFF_PAYLOAD]
+    ldrb    r1, [r4, #NODE_OFF_PUB_KEY]
+    cmp     r0, r1
+    bne     .Lrap_ret0
+
+    /* Throttle check before attempting password */
+    ldr     r12, =mc_pass_throttle_check
+    cmp     r12, #0
+    beq     1f
+    mov     r0, r4
+    ldr     r1, [r4, #NODE_OFF_UPTIME_MS]
+    movs    r2, #0
+    blx     r12
+    cmp     r0, #0
+    beq     .Lrap_ret0
+1:
+    add     r0, r4, #NODE_OFF_PRV_KEY
+    add     r1, r5, #(PKT_OFF_PAYLOAD + 1) /* sender_pub32 */
+    mov     r2, sp                         /* secret32 */
+    bl      mc_ed25519_key_exchange
+    cmp     r0, #0
+    beq     .Lrap_ret0
+
+    mov     r0, sp
+    add     r1, sp, #32
+    add     r2, r5, #(PKT_OFF_PAYLOAD + 33)
+    subs    r3, r8, #33
+    bl      mc_mac_then_decrypt
+    cmp     r0, #5
+    blt     .Lrap_ret0
+    mov     r9, r0                  /* dec_len */
+    add     r10, sp, #32
+    movs    r0, #0
+    strb    r0, [r10, r9]           /* NUL-terminate password */
+
+    /* kind = plain[4]: login iff kind == 0 || kind >= ' ' */
+    ldrb    r0, [r10, #4]
+    cmp     r0, #0
+    beq     2f
+    cmp     r0, #' '
+    blo     .Lrap_ret0
+2:
+    /* Compare plain+4 with node->admin_pass */
+    adds    r1, r10, #4
+    add     r2, r4, #NODE_OFF_ADMIN_PASS
+    movs    r3, #0
+3:  ldrb    r0, [r1, r3]
+    ldrb    r12, [r2, r3]
+    cmp     r0, r12
+    bne     .Lrap_bad_pw
+    cbz     r0, .Lrap_login_ok
+    adds    r3, r3, #1
+    cmp     r3, #16
+    blo     3b
+
+.Lrap_bad_pw:
+    ldr     r12, =mc_pass_throttle_check
+    cmp     r12, #0
+    beq     .Lrap_ret0
+    mov     r0, r4
+    ldr     r1, [r4, #NODE_OFF_UPTIME_MS]
+    movs    r2, #1                  /* record failed attempt */
+    blx     r12
+    b       .Lrap_ret0
+
+.Lrap_login_ok:
+    /* sender_ts = u32_le(plain[0..3]) */
+    ldrb    r2, [r10, #0]
+    ldrb    r0, [r10, #1]; orr r2, r2, r0, lsl #8
+    ldrb    r0, [r10, #2]; orr r2, r2, r0, lsl #16
+    ldrb    r0, [r10, #3]; orr r2, r2, r0, lsl #24
+    /* Upsert admin (perm = 3) with last_ts = 0 so next TXT_MSG >= ts succeeds */
+    add     r0, r5, #(PKT_OFF_PAYLOAD + 1)
+    movs    r1, #3
+    movs    r2, #0
+    bl      mc_repeater_acl_upsert
+
+    ldr     r12, =mc_acl_add
+    cmp     r12, #0
+    beq     4f
+    add     r0, r5, #(PKT_OFF_PAYLOAD + 1)
+    movs    r1, #3
+    blx     r12
+4:
+    cmp     r6, #0
+    beq     .Lrap_ret1
+    /* Build 13B login RESPONSE: [rtc_sec(4) | 0(LOGIN_OK) | 0 | 1(admin) | 3(perm) | 0,0,0,0 | 11] */
+    add     r11, sp, #216
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    strb    r0, [r11, #0]
+    lsrs    r1, r0, #8;  strb r1, [r11, #1]
+    lsrs    r1, r0, #16; strb r1, [r11, #2]
+    lsrs    r1, r0, #24; strb r1, [r11, #3]
+    movs    r0, #0;  strb r0, [r11, #4]; strb r0, [r11, #5]
+    movs    r0, #1;  strb r0, [r11, #6]
+    movs    r0, #3;  strb r0, [r11, #7]
+    movs    r0, #0;  strb r0, [r11, #8]; strb r0, [r11, #9]; strb r0, [r11, #10]; strb r0, [r11, #11]
+    movs    r0, #11; strb r0, [r11, #12]
+
+    movs    r0, #0
+    str     r0, [r6, #0]; str r0, [r6, #4]; str r0, [r6, #8]
+    mov     r0, sp                  /* secret32 */
+    add     r1, r6, #(PKT_OFF_PAYLOAD + 2)
+    mov     r2, r11
+    movs    r3, #13
+    bl      mc_encrypt_then_mac
+    cmp     r0, #0
+    beq     .Lrap_ret1
+    adds    r0, r0, #2
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+    movs    r0, #((MC_PT_RESPONSE << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    ldrb    r0, [r5, #(PKT_OFF_PAYLOAD + 1)] /* sender hash */
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 0)]
+    ldrb    r0, [r4, #NODE_OFF_PUB_KEY]
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 1)]
+    b       .Lrap_ret1
+
+/* --- TXT_MSG from ACL admin: [dest_hash(1) | src_hash(1) | mac(2) | cipher(>=16)] --- */
+.Lrap_txt:
+    ldrh    r8, [r5, #PKT_OFF_PAYLOAD_LEN]
+    cmp     r8, #20
+    blo     .Lrap_ret0
+    cmp     r8, #MC_MAX_PACKET_PAYLOAD
+    bhi     .Lrap_ret0
+    ldrb    r0, [r5, #(PKT_OFF_PAYLOAD + 0)]
+    ldrb    r1, [r4, #NODE_OFF_PUB_KEY]
+    cmp     r0, r1
+    bne     .Lrap_ret0
+
+    ldrb    r9, [r5, #(PKT_OFF_PAYLOAD + 1)] /* src_hash */
+    ldr     r10, =g_rptr_admin_cnt
+    ldr     r10, [r10]
+    ldr     r11, =g_rptr_admin_acl
+    movs    r0, #0
+.Lrap_acl_lp:
+    cmp     r0, r10
+    bhs     .Lrap_ret0
+    ldrb    r1, [r11, #32]          /* perm */
+    cmp     r1, #3                  /* PERM_ACL_ADMIN = 3 */
+    blo     .Lrap_acl_nxt
+    ldrb    r1, [r11, #0]
+    cmp     r1, r9
+    bne     .Lrap_acl_nxt
+
+    push    {r0, r10}
+    add     r0, r4, #NODE_OFF_PRV_KEY
+    mov     r1, r11                 /* admin pub32 */
+    mov     r2, sp
+    adds    r2, r2, #8              /* secret32 at old sp+0 */
+    bl      mc_ed25519_key_exchange
+    mov     r12, r0
+    pop     {r0, r10}
+    cmp     r12, #0
+    beq     .Lrap_acl_nxt
+
+    push    {r0, r10}
+    add     r0, sp, #8              /* secret32 */
+    add     r1, sp, #(8 + 32)       /* plain_buf */
+    add     r2, r5, #(PKT_OFF_PAYLOAD + 2)
+    subs    r3, r8, #2
+    bl      mc_mac_then_decrypt
+    mov     r12, r0
+    pop     {r0, r10}
+    cmp     r12, #6                 /* 4B ts + 1B flags + >=1B text */
+    bge     .Lrap_txt_dec
+
+.Lrap_acl_nxt:
+    adds    r11, r11, #40
+    adds    r0, r0, #1
+    b       .Lrap_acl_lp
+
+.Lrap_txt_dec:
+    /* Decrypted admin TXT_MSG of length r12 at sp+32! */
+    mov     r8, r12                 /* dec_len */
+    add     r9, sp, #32             /* plain_buf */
+    ldrb    r0, [r9, #4]
+    lsrs    r0, r0, #2              /* flags = txt_type */
+    cmp     r0, #2                  /* PLAIN(0), CLI_DATA(1), CLI_CMD(2) */
+    bhi     .Lrap_ret0
+    mov     r10, r0                 /* save txt_type */
+
+    /* sender_ts = u32_le(plain[0..3]) */
+    ldrb    r2, [r9, #0]
+    ldrb    r0, [r9, #1]; orr r2, r2, r0, lsl #8
+    ldrb    r0, [r9, #2]; orr r2, r2, r0, lsl #16
+    ldrb    r0, [r9, #3]; orr r2, r2, r0, lsl #24
+    ldr     r3, [r11, #36]          /* acl.last_ts */
+    cmp     r2, r3
+    blo     .Lrap_ret1              /* replay -> ignore */
+    str     r2, [r11, #36]
+    str     r2, [r4, #NODE_OFF_LAST_ADMIN_TS]
+
+    /* Measure C-string length of command at plain[5..dec_len) */
+    adds    r1, r9, #5
+    subs    r3, r8, #5
+    movs    r0, #0
+1:  cmp     r0, r3
+    bhs     2f
+    ldrb    r12, [r1, r0]
+    cmp     r12, #0
+    beq     2f
+    adds    r0, r0, #1
+    b       1b
+2:  mov     r8, r0                  /* text_len */
+
+    /* If txt_type == MC_TXT_TYPE_PLAIN (0) and out_ack_pkt != NULL: build 4B SHA-256 ACK */
+    cmp     r10, #0
+    bne     .Lrap_run_cli
+    cmp     r7, #0
+    beq     .Lrap_run_cli
+    sub     sp, sp, #144            /* sp+0..107 sha_ctx, sp+108..139 digest */
+    mov     r0, sp
+    bl      mc_sha256_init
+    mov     r0, sp
+    add     r1, sp, #(144 + 32)     /* plain_buf */
+    adds    r2, r8, #5              /* 5 + text_len */
+    bl      mc_sha256_update
+    mov     r0, sp
+    mov     r1, r11                 /* admin pub32 */
+    movs    r2, #32
+    bl      mc_sha256_update
+    mov     r0, sp
+    add     r1, sp, #108
+    bl      mc_sha256_final
+    ldr     r2, [sp, #108]
+    add     sp, sp, #144
+
+    movs    r0, #0
+    str     r0, [r7, #0]; str r0, [r7, #4]; str r0, [r7, #8]
+    movs    r0, #((MC_PT_ACK << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r7, #PKT_OFF_HEADER]
+    movs    r0, #4
+    strh    r0, [r7, #PKT_OFF_PAYLOAD_LEN]
+    str     r2, [r7, #PKT_OFF_PAYLOAD]
+
+.Lrap_run_cli:
+    /* Set g_rptr_cli_sender_ts = sender_ts, run mc_repeater_cli, then clear it */
+    ldrb    r2, [r9, #0]
+    ldrb    r0, [r9, #1]; orr r2, r2, r0, lsl #8
+    ldrb    r0, [r9, #2]; orr r2, r2, r0, lsl #16
+    ldrb    r0, [r9, #3]; orr r2, r2, r0, lsl #24
+    mov     r10, r2                 /* save sender_ts */
+    ldr     r0, =g_rptr_cli_sender_ts
+    str     r2, [r0]
+
+    sub     sp, sp, #8
+    movs    r0, #135
+    str     r0, [sp, #0]
+    mov     r0, r4
+    adds    r1, r9, #5
+    mov     r2, r8
+    add     r3, sp, #(8 + 216 + 5)  /* leave 5B at reply_buf[0..4] for [ts4 | 0x04]! */
+    bl      mc_repeater_cli
+    add     sp, sp, #8
+
+    ldr     r1, =g_rptr_cli_sender_ts
+    movs    r2, #0
+    str     r2, [r1]
+
+    cmp     r0, #0
+    beq     .Lrap_ret1
+    cmp     r6, #0
+    beq     .Lrap_ret1
+    mov     r8, r0                  /* reply_len */
+
+    /* Build encrypted TXT_MSG CLI reply: [ts4 | (MC_TXT_TYPE_CLI_DATA << 2) | reply_bytes] */
+    add     r2, sp, #216
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    cmp     r0, r10
+    it      eq
+    addeq   r0, r0, #1              /* reply ts must differ from sender_ts */
+    strb    r0, [r2, #0]
+    lsrs    r1, r0, #8;  strb r1, [r2, #1]
+    lsrs    r1, r0, #16; strb r1, [r2, #2]
+    lsrs    r1, r0, #24; strb r1, [r2, #3]
+    movs    r0, #(MC_TXT_TYPE_CLI_DATA << 2)
+    strb    r0, [r2, #4]
+
+    movs    r0, #0
+    str     r0, [r6, #0]; str r0, [r6, #4]; str r0, [r6, #8]
+    mov     r0, sp                  /* secret32 */
+    add     r1, r6, #(PKT_OFF_PAYLOAD + 2)
+    adds    r3, r8, #5
+    bl      mc_encrypt_then_mac
+    cmp     r0, #0
+    beq     .Lrap_ret1
+    adds    r0, r0, #2
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+    movs    r0, #((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    ldrb    r0, [r11, #0]           /* admin hash */
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 0)]
+    ldrb    r0, [r4, #NODE_OFF_PUB_KEY]
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 1)]
+
+.Lrap_ret1:
+    movs    r0, #1
+    add     sp, sp, #380
+    pop     {r4-r11, pc}
+.Lrap_ret0:
+    movs    r0, #0
+    add     sp, sp, #380
+    pop     {r4-r11, pc}
+    .size mc_repeater_rx_admin_pkt, . - mc_repeater_rx_admin_pkt
+    .ltorg

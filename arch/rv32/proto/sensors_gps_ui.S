@@ -2798,7 +2798,21 @@ mc_ui_render:
     li      t0, 4; beq s4, t0, .Lr_gps
     j       .Lr_adv
 
-.Lr_cp0: /* Companion Home: Calm vertically centered Envelope + 2x Unread */
+.Lr_cp0: /* Companion Home: optional 2x Clock (ui.show_clock=1) or calm Envelope + 2x Unread */
+    la      t0, g_comp_ui_show_clock
+    beqz    t0, .Lr_cp0_noclk
+    lbu     t0, 0(t0)
+    beqz    t0, .Lr_cp0_noclk
+
+    mv      a0, sp; mv a1, s1; call .Lrv_fmt_home_clk
+    mv      a0, s2; li a1, 34; li a2, 17; mv a3, sp; li a4, 1; li a5, 2; li a6, 126; call .Ldraw_str_ex
+    lbu     s6, 29(s0)
+    mv      a0, s2; li a1, 49; li a2, 41; mv a3, s6; call .Licon_env
+    mv      a0, sp; mv a1, s6; call .Lfmt_u32
+    mv      a0, s2; li a1, 70; li a2, 42; mv a3, sp; call .Lstr_fg
+    j       .Lr_dots
+
+.Lr_cp0_noclk:
     lbu     s6, 29(s0)
     bnez    s6, 1f; li s6, 3
 1:  mv      a0, s2; li a1, 43; li a2, 27; mv a3, s6; call .Licon_env
@@ -3031,6 +3045,52 @@ mc_ui_render:
 .Lg_col_n:      .byte 0x36,0x36,0x00,0x00,0x00
 .Lg_mid_n:      .byte 0x00,0x18,0x18,0x00,0x00
 .Lg_ble_5x7:    .byte 0x22,0x14,0x7F,0x2A,0x14
+
+.weak g_ts_ctx
+.weak g_comp_tz_sec
+.weak g_comp_ui_show_clock
+
+.section .text.rv_home_clk, "ax", @progbits
+.balign 4
+/* a0 = dst_buf, a1 = node */
+.Lrv_fmt_home_clk:
+    la      t0, g_ts_ctx
+    beqz    t0, .Lrvfc_known
+    lbu     t1, 17(t0)
+    bnez    t1, .Lrvfc_known
+    li      t2, '-'
+    sb      t2, 0(a0); sb t2, 1(a0); sb t2, 3(a0); sb t2, 4(a0)
+    li      t2, ':'; sb t2, 2(a0)
+    sb      zero, 5(a0)
+    ret
+.Lrvfc_known:
+    li      t1, 1700076480
+    beqz    a1, 1f
+    lw      t0, NODE_OFF_RTC_SEC(a1)
+    beqz    t0, 1f; mv t1, t0
+1:  li      t2, 86400
+    remu    t1, t1, t2
+    la      t0, g_comp_tz_sec
+    beqz    t0, 2f
+    lw      t0, 0(t0)
+    add     t1, t1, t0
+    bgez    t1, 3f; add t1, t1, t2
+3:  blt     t1, t2, 2f; sub t1, t1, t2
+2:  li      t2, 3600
+    divu    t3, t1, t2                  /* hh */
+    remu    t1, t1, t2
+    li      t2, 60
+    divu    t4, t1, t2                  /* mm */
+    li      t2, 10
+    divu    t5, t3, t2; addi t5, t5, '0'; sb t5, 0(a0)
+    remu    t5, t3, t2; addi t5, t5, '0'; sb t5, 1(a0)
+    li      t5, ':'; sb t5, 2(a0)
+    divu    t5, t4, t2; addi t5, t5, '0'; sb t5, 3(a0)
+    remu    t5, t4, t2; addi t5, t5, '0'; sb t5, 4(a0)
+    sb      zero, 5(a0)
+    ret
+
+.section .rodata, "a", @progbits
 
 .Lfont_ascii_5x7:
     .byte 0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x5F,0x00,0x00, 0x00,0x07,0x00,0x07,0x00, 0x14,0x7F,0x14,0x7F,0x14

@@ -42,6 +42,7 @@
     .equ RESP_CODE_STATS_V14,          24
     .equ RESP_CODE_AUTOADD_CFG,        25
     .equ RESP_CODE_REPEAT_FREQ,        26
+    .equ RESP_CODE_CHANNEL_DATA_RECV,  27
     .equ RESP_CODE_DEFAULT_FLOOD_SCOPE, 28
     .equ RESP_CODE_CLI_REPLY,          29
     .equ PUSH_CODE_TELEM_RESP,         0x8B
@@ -111,7 +112,13 @@ g_comp_bonds_len:       .word 0
 g_comp_bonds_buf:       .space 200
 g_comp_autoadd_cfg:     .byte 0
 g_comp_autoadd_hops:    .byte 64
+    .global g_comp_ui_show_clock
+g_comp_ui_show_clock:   .byte 0
+    .global g_comp_ts_dirty
+g_comp_ts_dirty:        .byte 0
     .balign 4
+    .global g_comp_tz_sec
+g_comp_tz_sec:          .word 0
 
     .section .text.comp_helpers, "ax", %progbits
 
@@ -719,7 +726,7 @@ mc_companion_handle_frame:
     cmp     r0, #CMD_GET_CUSTOM_VARS
     beq     .Lcmd_get_custom_vars
     cmp     r0, #CMD_SET_CUSTOM_VAR
-    beq     .Lcmp_ok
+    beq     .Lcmd_set_custom_var
     cmp     r0, #CMD_GET_TUNING_PARAMS
     beq     .Lcmd_get_tuning
     cmp     r0, #CMD_SET_FLOOD_SCOPE_KEY
@@ -1182,6 +1189,12 @@ mc_companion_handle_frame:
     adds    r0, r5, #1
     bl      _cmp_get_u32
     str     r0, [r4, #NODE_OFF_RTC_SEC]
+    mov     r0, r4
+    movs    r1, #TIME_CLOCK_APPROX
+    bl      mc_timesync_note_set
+    ldr     r1, =g_comp_ts_dirty
+    movs    r0, #1
+    strb    r0, [r1]
     b       .Lcmp_ok
 
 /* --- CMD_SET_ADVERT_LATLON (14) -> RESP_CODE_OK (0) --- */
@@ -1628,14 +1641,96 @@ mc_companion_handle_frame:
     str     r0, [r1]
     b       .Lcmp_ok
 
-/* --- CMD_GET_CUSTOM_VARS (40) -> [21, "gps:0,screen:manual,led:1"] --- */
+/* --- CMD_GET_CUSTOM_VARS (40) -> [21, "gps:0,screen:manual,led:1,time_sync:<mode>"] --- */
 .Lcmd_get_custom_vars:
     movs    r0, #RESP_CODE_CUSTOM_VARS
     bl      _cmp_put8
     ldr     r0, =.Ls_custom_vars
-    movs    r1, #25
+    movs    r1, #36                 /* "gps:0,screen:manual,led:1,time_sync:" */
+    bl      _cmp_put_bytes
+    bl      mc_timesync_get_mode
+    cmp     r0, #TIME_MODE_OFF
+    bne     1f
+    ldr     r0, =.Ls_tsm_off
+    movs    r1, #3
     bl      _cmp_put_bytes
     b       .Lcmp_finish
+1:  cmp     r0, #TIME_MODE_AUTO
+    bne     2f
+    ldr     r0, =.Ls_tsm_auto
+    movs    r1, #4
+    bl      _cmp_put_bytes
+    b       .Lcmp_finish
+2:  ldr     r0, =.Ls_tsm_listen
+    movs    r1, #6
+    bl      _cmp_put_bytes
+    b       .Lcmp_finish
+
+/* --- CMD_SET_CUSTOM_VAR (41): [41, "key:val"] --- */
+.Lcmd_set_custom_var:
+    cmp     r6, #11                 /* [41, "time_sync:..."] */
+    blo     .Lcmp_ok
+    adds    r1, r5, #1
+    ldr     r2, =.Ls_cv_ts_pfx      /* "time_sync:" (10B) */
+    movs    r3, #0
+1:  ldrb    r0, [r1, r3]
+    ldrb    r12, [r2, r3]
+    cmp     r0, r12
+    bne     .Lcmp_ok
+    adds    r3, r3, #1
+    cmp     r3, #10
+    blo     1b
+    adds    r1, r5, #11             /* val ptr */
+    subs    r2, r6, #11             /* val len */
+2:  cmp     r2, #0
+    beq     .Lcmp_ok
+    subs    r3, r2, #1
+    ldrb    r0, [r1, r3]
+    cmp     r0, #0;   beq 3f
+    cmp     r0, #' '; beq 3f
+    b       4f
+3:  subs    r2, r2, #1
+    b       2b
+4:  cmp     r2, #3
+    bne     5f
+    ldrb    r0, [r1, #0]; cmp r0, #'n'; bne 5f
+    ldrb    r0, [r1, #1]; cmp r0, #'o'; bne 5f
+    ldrb    r0, [r1, #2]; cmp r0, #'w'; bne 5f
+    mov     r0, r4
+    ldr     r1, =g_comp_tx_pkt
+    bl      mc_timesync_build_req
+    cmp     r0, #0
+    beq     .Lcmp_ok
+    mov     r0, r4
+    ldr     r1, =g_comp_tx_pkt
+    bl      _cmp_mark_own_pkt
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    b       .Lcmp_ok
+5:  ldrb    r0, [r1, #0]
+    cmp     r0, #'0'; beq .Lcv_ts_off
+    cmp     r0, #'2'; beq .Lcv_ts_auto
+    cmp     r0, #'a'; beq .Lcv_ts_auto
+    cmp     r0, #'o'
+    bne     .Lcv_ts_listen
+    cmp     r2, #3
+    bne     .Lcv_ts_listen
+    ldrb    r0, [r1, #1]
+    cmp     r0, #'f'
+    bne     .Lcv_ts_listen
+.Lcv_ts_off:
+    movs    r0, #TIME_MODE_OFF
+    bl      mc_timesync_set_mode
+    b       .Lcmp_ok
+.Lcv_ts_auto:
+    movs    r0, #TIME_MODE_AUTO
+    bl      mc_timesync_set_mode
+    b       .Lcmp_ok
+.Lcv_ts_listen:
+    movs    r0, #TIME_MODE_LISTEN
+    bl      mc_timesync_set_mode
+    b       .Lcmp_ok
 
 /* --- CMD_GET_TUNING_PARAMS (43) -> [23, rx_delay_le32, airtime_le32] --- */
 .Lcmd_get_tuning:
@@ -1820,10 +1915,166 @@ mc_companion_handle_frame:
     bl      _cmp_put8
     b       .Lcmp_finish
 
-/* --- CMD_RUN_CLI_COMMAND (66) -> [29, "OK"] --- */
+/* --- CMD_RUN_CLI_COMMAND (66) -> [29, reply_text] --- */
 .Lcmd_cli_cmd:
     movs    r0, #RESP_CODE_CLI_REPLY
     bl      _cmp_put8
+    cmp     r6, #2
+    blo     .Lccli_ok
+    adds    r5, r5, #1              /* text ptr */
+    subs    r6, r6, #1              /* text len */
+1:  cmp     r6, #0
+    beq     .Lccli_ok
+    ldrb    r0, [r5]
+    cmp     r0, #' '
+    bne     2f
+    adds    r5, r5, #1
+    subs    r6, r6, #1
+    b       1b
+2:  cmp     r6, #0
+    beq     .Lccli_ok
+    subs    r1, r6, #1
+    ldrb    r0, [r5, r1]
+    cmp     r0, #0;    beq 3f
+    cmp     r0, #'\r'; beq 3f
+    cmp     r0, #'\n'; beq 3f
+    cmp     r0, #' ';  beq 3f
+    b       4f
+3:  subs    r6, r6, #1
+    b       2b
+4:
+    /* "time sync" */
+    ldr     r1, =.Ls_ccli_tsync
+    bl      _ccli_eq
+    cbz     r0, .Lccli_chk_gts
+    mov     r0, r4
+    ldr     r1, =g_comp_tx_pkt
+    bl      mc_timesync_build_req
+    cbz     r0, .Lccli_no_gw
+    mov     r0, r4
+    ldr     r1, =g_comp_tx_pkt
+    bl      _cmp_mark_own_pkt
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #NODE_FLAG_TX_PENDING
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    ldr     r0, =.Ls_ccli_asking
+    movs    r1, #19
+    bl      _cmp_put_bytes
+    b       .Lcmp_finish
+.Lccli_no_gw:
+    ldr     r0, =.Ls_ccli_nogw
+    movs    r1, #27
+    bl      _cmp_put_bytes
+    b       .Lcmp_finish
+
+.Lccli_chk_gts:
+    ldr     r1, =.Ls_ccli_gts
+    bl      _ccli_eq
+    cbz     r0, .Lccli_chk_sts
+    movs    r0, #'>'; bl _cmp_put8
+    movs    r0, #' '; bl _cmp_put8
+    bl      mc_timesync_get_mode
+    cmp     r0, #TIME_MODE_OFF;  beq 1f
+    cmp     r0, #TIME_MODE_AUTO; beq 2f
+    ldr     r0, =.Ls_tsm_listen; movs r1, #6; bl _cmp_put_bytes; b .Lcmp_finish
+1:  ldr     r0, =.Ls_tsm_off;    movs r1, #3; bl _cmp_put_bytes; b .Lcmp_finish
+2:  ldr     r0, =.Ls_tsm_auto;   movs r1, #4; bl _cmp_put_bytes; b .Lcmp_finish
+
+.Lccli_chk_sts:
+    ldr     r1, =.Ls_ccli_sts
+    bl      _ccli_pfx
+    cbz     r0, .Lccli_chk_gtst
+    ldrb    r1, [r0, #0]
+    cmp     r1, #'0'; beq 1f
+    cmp     r1, #'2'; beq 2f
+    cmp     r1, #'a'; beq 2f
+    cmp     r1, #'o'
+    bne     3f
+    ldrb    r1, [r0, #1]
+    cmp     r1, #'f'
+    bne     3f
+1:  movs    r0, #TIME_MODE_OFF;    bl mc_timesync_set_mode; b .Lccli_ok
+2:  movs    r0, #TIME_MODE_AUTO;   bl mc_timesync_set_mode; b .Lccli_ok
+3:  movs    r0, #TIME_MODE_LISTEN; bl mc_timesync_set_mode; b .Lccli_ok
+
+.Lccli_chk_gtst:
+    ldr     r1, =.Ls_ccli_gtst
+    bl      _ccli_eq
+    cbz     r0, .Lccli_chk_gsclk
+    movs    r0, #'>'; bl _cmp_put8
+    movs    r0, #' '; bl _cmp_put8
+    bl      mc_timesync_get_clock_state
+    cmp     r0, #TIME_CLOCK_TRUSTED; beq 1f
+    cmp     r0, #TIME_CLOCK_APPROX;  beq 2f
+    ldr     r0, =.Ls_ccli_unk;  movs r1, #8;  bl _cmp_put_bytes; b 3f
+1:  ldr     r0, =.Ls_ccli_trst; movs r1, #8;  bl _cmp_put_bytes; b 3f
+2:  ldr     r0, =.Ls_ccli_appx; movs r1, #12; bl _cmp_put_bytes
+3:  ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    bl      _cmp_put_dec_u32
+    b       .Lcmp_finish
+
+.Lccli_chk_gsclk:
+    ldr     r1, =.Ls_ccli_gsclk
+    bl      _ccli_eq
+    cbz     r0, .Lccli_chk_ssclk
+    movs    r0, #'>'; bl _cmp_put8
+    movs    r0, #' '; bl _cmp_put8
+    ldr     r1, =g_comp_ui_show_clock
+    ldrb    r0, [r1]
+    adds    r0, r0, #'0'
+    bl      _cmp_put8
+    b       .Lcmp_finish
+
+.Lccli_chk_ssclk:
+    ldr     r1, =.Ls_ccli_ssclk
+    bl      _ccli_pfx
+    cbz     r0, .Lccli_chk_stz
+    ldrb    r0, [r0]
+    subs    r0, r0, #'0'
+    cmp     r0, #0
+    ite     ne
+    movne   r0, #1
+    moveq   r0, #0
+    ldr     r1, =g_comp_ui_show_clock
+    strb    r0, [r1]
+    mov     r5, r0
+    ldr     r1, =g_comp_ts_dirty
+    movs    r0, #1
+    strb    r0, [r1]
+    ldr     r0, =.Ls_ccli_now
+    movs    r1, #6
+    bl      _cmp_put_bytes
+    adds    r0, r5, #'0'
+    bl      _cmp_put8
+    b       .Lcmp_finish
+
+.Lccli_chk_stz:
+    ldr     r1, =.Ls_ccli_stz
+    bl      _ccli_pfx
+    cbz     r0, .Lccli_ok
+    sub     sp, sp, #24
+    mov     r2, sp
+    movs    r3, #0
+1:  cmp     r3, #18; bhs 2f
+    add     r12, r5, r6
+    add     r1, r0, r3
+    cmp     r1, r12; bhs 2f
+    ldrb    r1, [r1]
+    strb    r1, [r2, r3]
+    adds    r3, r3, #1
+    b       1b
+2:  movs    r1, #0
+    strb    r1, [r2, r3]
+    mov     r0, r2
+    bl      _mfl_parse_tz_sec
+    add     sp, sp, #24
+    ldr     r1, =g_comp_tz_sec
+    str     r0, [r1]
+    ldr     r1, =g_comp_ts_dirty
+    movs    r0, #1
+    strb    r0, [r1]
+
+.Lccli_ok:
     movs    r0, #'O'
     bl      _cmp_put8
     movs    r0, #'K'
@@ -2001,8 +2252,29 @@ mc_companion_rx_packet:
     lsrs    r6, r6, #MC_PH_TYPE_SHIFT
     ands    r6, r6, #MC_PH_TYPE_MASK
 
+    /* Offer packet to Network Time Sync engine first (#time GRP_DATA beacons,
+     * ADVERT FEAT1_TIME_SERVER, and pending ANON_REQ 0x1E RESPONSE / PATH+RESPONSE,
+     * including when gateway is also a contact — meshcore-rs 62b4ab5). */
+    mov     r0, r4
+    mov     r1, r5
+    bl      mc_timesync_rx_packet
+    cmp     r0, #0
+    beq     .Lrx_dispatch
+    cmp     r0, #2
+    bne     1f
+    ldr     r1, =g_comp_ts_dirty
+    movs    r2, #1
+    strb    r2, [r1]
+1:  cmp     r6, #MC_PT_RESPONSE
+    beq     .Lrx_none
+    cmp     r6, #MC_PT_PATH
+    beq     .Lrx_none
+
+.Lrx_dispatch:
     cmp     r6, #MC_PT_GRP_TXT
     beq     .Lrx_grp_txt
+    cmp     r6, #MC_PT_GRP_DATA
+    beq     .Lrx_grp_data
     cmp     r6, #MC_PT_TXT_MSG
     beq     .Lrx_txt_msg
     cmp     r6, #MC_PT_ADVERT
@@ -2012,6 +2284,67 @@ mc_companion_rx_packet:
     cmp     r6, #MC_PT_PATH
     beq     .Lrx_path
     b       .Lrx_none
+
+/* --- 1b. Group Channel Binary Data (MC_PT_GRP_DATA = 0x06) --- */
+.Lrx_grp_data:
+    ldrh    r7, [r5, #PKT_OFF_PAYLOAD_LEN]
+    cmp     r7, #19
+    blo     .Lrx_none
+    ldrb    r8, [r5, #PKT_OFF_PAYLOAD]
+    ldr     r9, =g_comp_channels
+    movs    r10, #0
+.Lrx_gd_loop:
+    cmp     r10, #COMP_MAX_CHANNELS
+    bhs     .Lrx_none
+    ldrb    r0, [r9, #0]
+    cbz     r0, .Lrx_gd_next
+    ldrb    r0, [r9, #1]
+    cmp     r0, r8
+    bne     .Lrx_gd_next
+    adds    r0, r9, #36
+    add     r1, sp, #64
+    add     r2, r5, #(PKT_OFF_PAYLOAD + 1)
+    subs    r3, r7, #1
+    bl      mc_mac_then_decrypt
+    cmp     r0, #3
+    blt     .Lrx_gd_next
+    add     r1, sp, #64
+    ldrb    r2, [r1, #2]
+    subs    r0, r0, #3
+    cmp     r2, r0
+    bhi     .Lrx_gd_next
+    cmp     r2, #160
+    bhi     .Lrx_gd_next
+    add     r6, sp, #248
+    movs    r0, #RESP_CODE_CHANNEL_DATA_RECV; strb r0, [r6, #0]
+    ldrb    r0, [r5, #PKT_OFF_SNR];           strb r0, [r6, #1]
+    movs    r0, #0;                           strb r0, [r6, #2]
+                                              strb r0, [r6, #3]
+    strb    r10, [r6, #4]
+    ldrb    r0, [r5, #PKT_OFF_HEADER]
+    and     r0, r0, #MC_PH_ROUTE_MASK
+    cmp     r0, #1
+    ite     ls
+    ldrbls  r0, [r5, #PKT_OFF_PATH_LEN]
+    movhi   r0, #0xFF
+    strb    r0, [r6, #5]
+    adds    r3, r2, #3
+    movs    r12, #0
+1:  cmp     r12, r3
+    bhs     2f
+    ldrb    r0, [r1, r12]
+    adds    r7, r12, #6
+    strb    r0, [r6, r7]
+    adds    r12, r12, #1
+    b       1b
+2:  adds    r1, r3, #6
+    mov     r0, r6
+    bl      mc_companion_push_msg
+    b       .Lrx_emit_msg_waiting
+.Lrx_gd_next:
+    add     r9, r9, #COMP_CHAN_STRIDE
+    adds    r10, r10, #1
+    b       .Lrx_gd_loop
 
 /* --- 1. Group Channel Text Message (MC_PT_GRP_TXT = 0x05) --- */
 .Lrx_grp_txt:
@@ -2585,6 +2918,9 @@ mc_companion_upsert_advert:
 3:  ldrb    r1, [r7, r0]; strb r1, [r9, r0]; adds r0, r0, #1; cmp r0, #32; blo 3b
 
 .Luadv_fill:
+    /* Teach TimeSync any contact pubkey matching a heard #time beacon prefix */
+    mov     r0, r7
+    bl      mc_timesync_learn_pub
     /* Parse app_data starting at payload[100] */
     adds    r0, r7, #32
     bl      _cmp_get_u32
@@ -3415,6 +3751,10 @@ _mfl_apply_prefs:
     ldr     r1, =.Lk_defs_key;  bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_defs_key
     ldr     r1, =.Lk_ota_root;  bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_ota_root
     ldr     r1, =.Lk_ota_owner; bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_ota_owner
+    ldr     r1, =.Lk_tz_off;    bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_tz_off
+    ldr     r1, =.Lk_show_clk;  bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_show_clk
+    ldr     r1, =.Lk_time_sync; bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_time_sync
+    ldr     r1, =.Lk_time_key;  bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_time_key
     b       .Lmfl_next_line
 
 .Lmfl_k_name:
@@ -3559,6 +3899,56 @@ _mfl_apply_prefs:
     bl      _mfl_parse_fps
     ldr     r1, =g_comp_ota_policy
     str     r0, [r1, #12]
+    b       .Lmfl_next_line
+
+.Lmfl_k_tz_off:
+    bl      _mfl_parse_tz_sec
+    ldr     r1, =g_comp_tz_sec
+    str     r0, [r1]
+    b       .Lmfl_next_line
+
+.Lmfl_k_show_clk:
+    movs    r1, #1
+    bl      _mfl_parse_scaled
+    cmp     r0, #0
+    ite     ne
+    movne   r0, #1
+    moveq   r0, #0
+    ldr     r1, =g_comp_ui_show_clock
+    strb    r0, [r1]
+    b       .Lmfl_next_line
+
+.Lmfl_k_time_sync:
+    movs    r1, #1
+    bl      _mfl_parse_scaled
+    bl      mc_timesync_set_mode
+    b       .Lmfl_next_line
+
+.Lmfl_k_time_key:
+    sub     sp, sp, #32
+    mov     r2, r0
+    mov     r3, sp
+    movs    r1, #0
+1:  cmp     r1, #32; bhs 2f
+    ldrb    r0, [r2, #0]
+    push    {r1-r3}
+    bl      _mfl_hex_nib
+    pop     {r1-r3}
+    cmp     r0, #0; blt 3f
+    lsls    r12, r0, #4
+    ldrb    r0, [r2, #1]
+    push    {r1-r3, r12}
+    bl      _mfl_hex_nib
+    pop     {r1-r3, r12}
+    cmp     r0, #0; blt 3f
+    orrs    r12, r12, r0
+    strb    r12, [r3, r1]
+    adds    r2, r2, #2
+    adds    r1, r1, #1
+    b       1b
+2:  mov     r0, sp
+    bl      mc_timesync_set_key
+3:  add     sp, sp, #32
 
 .Lmfl_next_line:
     mov     r9, r11
@@ -3779,8 +4169,144 @@ _mfl_parse_i32:
     .size mc_companion_load_mcrs_flash, . - mc_companion_load_mcrs_flash
 
 
-/* Weak fallback when mcrs_ext.S is not linked */
+/* Parse signed fractional timezone hours (e.g. "6", "5.5", "5.75", "-3.5") -> seconds (i32) */
+    .type _mfl_parse_tz_sec, %function
+    .thumb_func
+_mfl_parse_tz_sec:
+    push    {r4-r6, lr}
+    mov     r4, r0
+    movs    r5, #0
+    ldrb    r0, [r4]
+    cmp     r0, #'-'
+    bne     1f
+    movs    r5, #1
+    adds    r4, r4, #1
+    b       2f
+1:  cmp     r0, #'+'
+    it      eq
+    addeq   r4, r4, #1
+2:  mov     r0, r4
+    movw    r1, #3600
+    bl      _mfl_parse_scaled
+    ldr     r1, =50400
+    cmp     r0, r1
+    it      hi
+    movhi   r0, r1
+    cbz     r5, 3f
+    rsbs    r0, r0, #0
+3:  pop     {r4-r6, pc}
+
+/* Lookup 32B contact pub_key by 6B prefix (r0=prefix6, r1=out_pub32) -> 1=found, 0=not found */
+    .section .text.mc_companion_find_pub_by_prefix6, "ax", %progbits
+    .global mc_companion_find_pub_by_prefix6
+    .type mc_companion_find_pub_by_prefix6, %function
+    .thumb_func
+mc_companion_find_pub_by_prefix6:
+    push    {r4-r6, lr}
+    ldr     r2, =g_comp_contact_cnt
+    ldr     r2, [r2]
+    ldr     r3, =g_comp_contacts
+    movs    r4, #0
+.Lcfp_lp:
+    cmp     r4, r2
+    bhs     .Lcfp_nf
+    movs    r5, #0
+1:  ldrb    r6, [r3, r5]
+    ldrb    r12, [r0, r5]
+    cmp     r6, r12
+    bne     .Lcfp_nxt
+    adds    r5, r5, #1
+    cmp     r5, #6
+    blo     1b
+    movs    r5, #0
+2:  ldrb    r6, [r3, r5]
+    strb    r6, [r1, r5]
+    adds    r5, r5, #1
+    cmp     r5, #32
+    blo     2b
+    movs    r0, #1
+    pop     {r4-r6, pc}
+.Lcfp_nxt:
+    add     r3, r3, #COMP_CONT_STRIDE
+    adds    r4, r4, #1
+    b       .Lcfp_lp
+.Lcfp_nf:
+    movs    r0, #0
+    pop     {r4-r6, pc}
+    .size mc_companion_find_pub_by_prefix6, . - mc_companion_find_pub_by_prefix6
+
+/* CLI string helpers for CMD_RUN_CLI_COMMAND (r5=cmd, r6=len) */
+    .section .text.comp_helpers, "ax", %progbits
+    .type _ccli_eq, %function
+    .thumb_func
+_ccli_eq:
+    movs    r2, #0
+1:  ldrb    r3, [r1, r2]
+    cbz     r3, 2f
+    cmp     r2, r6
+    bhs     3f
+    ldrb    r12, [r5, r2]
+    cmp     r12, r3
+    bne     3f
+    adds    r2, r2, #1
+    b       1b
+2:  cmp     r2, r6
+    bne     3f
+    movs    r0, #1
+    bx      lr
+3:  movs    r0, #0
+    bx      lr
+
+    .type _ccli_pfx, %function
+    .thumb_func
+_ccli_pfx:
+    movs    r2, #0
+1:  ldrb    r3, [r1, r2]
+    cbz     r3, 2f
+    cmp     r2, r6
+    bhs     3f
+    ldrb    r12, [r5, r2]
+    cmp     r12, r3
+    bne     3f
+    adds    r2, r2, #1
+    b       1b
+2:  add     r0, r5, r2
+    bx      lr
+3:  movs    r0, #0
+    bx      lr
+
+    .type _cmp_put_dec_u32, %function
+    .thumb_func
+_cmp_put_dec_u32:
+    push    {r4-r6, lr}
+    sub     sp, sp, #16
+    mov     r4, sp
+    movs    r5, #0
+    movs    r6, #10
+    cbnz    r0, 1f
+    movs    r0, #'0'
+    bl      _cmp_put8
+    b       3f
+1:  udiv    r1, r0, r6
+    mls     r2, r1, r6, r0
+    adds    r2, r2, #'0'
+    strb    r2, [r4, r5]
+    adds    r5, r5, #1
+    mov     r0, r1
+    cmp     r0, #0
+    bne     1b
+2:  subs    r5, r5, #1
+    ldrb    r0, [r4, r5]
+    bl      _cmp_put8
+    cmp     r5, #0
+    bne     2b
+3:  add     sp, sp, #16
+    pop     {r4-r6, pc}
+
+/* Weak fallbacks when mcrs_ext.S / region_room.S / storage_fs.S are not linked */
     .section .text.mc_mcrs_weak, "ax", %progbits
+    .weak mc_storage_load_pair_safe
+    .weak mc_log_find_latest_addr
     .weak mc_mcrs_handle_cmd
     .type mc_mcrs_handle_cmd, %function
     .thumb_func
@@ -3788,6 +4314,58 @@ mc_mcrs_handle_cmd:
     movs    r0, #0
     bx      lr
     .size mc_mcrs_handle_cmd, . - mc_mcrs_handle_cmd
+
+    .weak mc_timesync_rx_packet
+    .type mc_timesync_rx_packet, %function
+    .thumb_func
+mc_timesync_rx_packet:
+    movs    r0, #0
+    bx      lr
+
+    .weak mc_timesync_build_req
+    .type mc_timesync_build_req, %function
+    .thumb_func
+mc_timesync_build_req:
+    movs    r0, #0
+    bx      lr
+
+    .weak mc_timesync_note_set
+    .type mc_timesync_note_set, %function
+    .thumb_func
+mc_timesync_note_set:
+    bx      lr
+
+    .weak mc_timesync_get_mode
+    .type mc_timesync_get_mode, %function
+    .thumb_func
+mc_timesync_get_mode:
+    movs    r0, #TIME_MODE_LISTEN
+    bx      lr
+
+    .weak mc_timesync_set_mode
+    .type mc_timesync_set_mode, %function
+    .thumb_func
+mc_timesync_set_mode:
+    bx      lr
+
+    .weak mc_timesync_get_clock_state
+    .type mc_timesync_get_clock_state, %function
+    .thumb_func
+mc_timesync_get_clock_state:
+    movs    r0, #TIME_CLOCK_UNKNOWN
+    bx      lr
+
+    .weak mc_timesync_set_key
+    .type mc_timesync_set_key, %function
+    .thumb_func
+mc_timesync_set_key:
+    bx      lr
+
+    .weak mc_timesync_learn_pub
+    .type mc_timesync_learn_pub, %function
+    .thumb_func
+mc_timesync_learn_pub:
+    bx      lr
 
     .section .rodata
     .align 2
@@ -3824,4 +4402,25 @@ mc_mcrs_handle_cmd:
 .Lk_defs_key:   .asciz "defs_key="
 .Lk_ota_root:   .asciz "ota_root="
 .Lk_ota_owner:  .asciz "ota_owner="
-.Ls_custom_vars:.asciz "gps:0,screen:manual,led:1"
+.Lk_tz_off:     .asciz "tz_offset="
+.Lk_show_clk:   .asciz "ui_show_clock="
+.Lk_time_sync:  .asciz "time_sync="
+.Lk_time_key:   .asciz "time_key="
+.Ls_custom_vars:.asciz "gps:0,screen:manual,led:1,time_sync:"
+.Ls_cv_ts_pfx:  .asciz "time_sync:"
+.Ls_tsm_off:    .asciz "off"
+.Ls_tsm_listen: .asciz "listen"
+.Ls_tsm_auto:   .asciz "auto"
+.Ls_ccli_tsync: .asciz "time sync"
+.Ls_ccli_asking:.asciz "OK - asking gateway"
+.Ls_ccli_nogw:  .asciz "Error: no gateway heard yet"
+.Ls_ccli_gts:   .asciz "get time.sync"
+.Ls_ccli_sts:   .asciz "set time.sync "
+.Ls_ccli_gtst:  .asciz "get time.status"
+.Ls_ccli_unk:   .asciz "unknown "
+.Ls_ccli_trst:  .asciz "trusted "
+.Ls_ccli_appx:  .asciz "approximate "
+.Ls_ccli_gsclk: .asciz "get ui.show_clock"
+.Ls_ccli_ssclk: .asciz "set ui.show_clock "
+.Ls_ccli_now:   .asciz "> now "
+.Ls_ccli_stz:   .asciz "set tz.offset "

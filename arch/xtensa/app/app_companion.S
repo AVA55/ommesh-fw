@@ -655,13 +655,21 @@ app_main:
     call8   mc_mesh_route_rx
     beqz    a10, .Lcomp_poll_host
 
-    /* Phase 2 RX dispatch: ACK table, Flood Guard, TimeSync beacon, Room cache */
+    /* Phase 2 RX dispatch: Signed Network Time Sync (#time GRP_DATA, ADVERT 0x4000, ANON_REQ 0x1E RESPONSE) */
+    mov     a10, a4
+    mov     a11, a6
+    call8   mc_timesync_rx_packet
     l8ui    a7, a6, PKT_OFF_HEADER
     extui   a7, a7, MC_PH_TYPE_SHIFT, 4
+    beqz    a10, .Lcomp_chk_ack
+    beqi    a7, MC_PT_GRP_DATA, .Lcomp_disp_upd
+    beqi    a7, MC_PT_RESPONSE, .Lcomp_disp_upd
+    beqi    a7, MC_PT_PATH,     .Lcomp_disp_upd
 
+.Lcomp_chk_ack:
     /* Match 4-byte ACK against 32-slot ACK table */
     movi    a8, MC_PT_ACK
-    bne     a7, a8, .Lcomp_chk_ts
+    bne     a7, a8, .Lcomp_chk_txt
     l16ui   a8, a6, PKT_OFF_PAYLOAD_LEN
     movi    a9, 4
     bltu    a8, a9, .Lcomp_disp_upd
@@ -671,20 +679,6 @@ app_main:
     movi    a13, 0
     call8   mc_ack_table_match
     j       .Lcomp_disp_upd
-
-.Lcomp_chk_ts:
-    /* Verify signed TimeSync beacon (85B, ver=1) */
-    l16ui   a8, a6, PKT_OFF_PAYLOAD_LEN
-    movi    a9, 85
-    bne     a8, a9, .Lcomp_chk_txt
-    l8ui    a8, a6, PKT_OFF_PAYLOAD
-    movi    a9, 1
-    bne     a8, a9, .Lcomp_chk_txt
-    addi    a10, a6, PKT_OFF_PAYLOAD
-    addi    a11, a4, NODE_OFF_PUB_KEY
-    movi    a12, 0
-    movi    a13, g_unix_ms
-    call8   mc_timesync_verify_token
 
 .Lcomp_chk_txt:
     /* Run Flood Guard + Room message post cache on TXT_MSG */

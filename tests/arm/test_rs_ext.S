@@ -3332,6 +3332,7 @@ test_rest3_entry:
     bl      test_gps_48
     bl      test_ui_buttons
     bl      test_ui_render
+    bl      test_timesync_live
     bl      test_sx1262_cad_27
     pop     {r4, pc}
 
@@ -4203,6 +4204,475 @@ test_ui_render:
 
 
 /* ----------------------------------------------------------------------------
+ * Live over-the-air Clock Sync packets:
+ *   1. #time (0xE4) encrypted GRP_DATA beacon -> forward-only trusted sync
+ *   2. Gateway ADVERT (0x4000) -> ANON_REQ (0x1E) -> RESPONSE RTT/2 backward step
+ *   3. Companion Home UI clock (--:-- vs HH:MM with tz.offset)
+ *   4. Repeater LoRa admin ANON_REQ login + TXT_MSG "clock sync"
+ * ---------------------------------------------------------------------------- */
+/* c_rx(r0=pkt) -> mc_companion_rx_packet(t_nodeA, pkt, t_out, NULL) */
+    .type c_rx, %function
+    .thumb_func
+c_rx:
+    push    {r4, lr}
+    mov     r1, r0
+    ldr     r0, =t_nodeA
+    ldr     r2, =t_out
+    movs    r3, #0
+    bl      mc_companion_rx_packet
+    pop     {r4, pc}
+
+/* comp_cli(r0=cstr) -> send CMD_RUN_CLI_COMMAND (50) frame via comp() */
+    .type comp_cli, %function
+    .thumb_func
+comp_cli:
+    push    {r4-r6, lr}
+    mov     r4, r0
+    bl      t_strlen
+    mov     r5, r0                  /* cmd_len */
+    ldr     r6, =t_in
+    movs    r0, #'<'
+    strb    r0, [r6, #0]
+    adds    r0, r5, #1
+    strb    r0, [r6, #1]
+    movs    r0, #0
+    strb    r0, [r6, #2]
+    movs    r0, #CMD_RUN_CLI_COMMAND
+    strb    r0, [r6, #3]
+    adds    r0, r6, #4
+    mov     r1, r4
+    mov     r2, r5
+    bl      memcpy8
+    mov     r0, r6
+    adds    r1, r5, #4
+    bl      comp
+    pop     {r4-r6, pc}
+
+    .type test_timesync_live, %function
+    .thumb_func
+test_timesync_live:
+    push    {r4-r10, lr}
+    sub     sp, sp, #8
+    bl      t_begin
+
+    /* Fresh Companion (t_nodeA), Gateway/Admin peer (t_nodeB), and Server key (t_kpub) */
+    ldr     r0, =t_nodeA
+    ldr     r1, =.Lv_seed_a
+    movs    r2, #MC_ADV_TYPE_CHAT
+    bl      mk_node
+    ldr     r0, =t_nodeB
+    ldr     r1, =.Lv_seed_b
+    movs    r2, #MC_ADV_TYPE_REPEATER
+    bl      mk_node
+    ldr     r0, =.Lv_seed_b
+    ldr     r1, =t_kprv
+    ldr     r2, =t_kpub
+    bl      mc_ed25519_from_seed
+
+    /* Reset global TimeSync state & register custom server key */
+    ldr     r0, =g_ts_ctx
+    movs    r1, #80
+    bl      memzero
+    ldr     r0, =t_kpub
+    bl      mc_timesync_set_key
+    movs    r0, #TIME_MODE_AUTO
+    bl      mc_timesync_set_mode
+    bl      mc_timesync_get_clock_state
+    EQ      TIME_CLOCK_UNKNOWN
+
+    /* --- 1. Companion UI clock shows --:-- while unsynced --- */
+    ldr     r0, =.Lc_ui_clk1
+    bl      comp_cli
+    ldr     r0, =t_out
+    ldrb    r0, [r0, #3]
+    EQ      RESP_CODE_CLI_REPLY
+    ldr     r0, =.Lc_tz_6
+    bl      comp_cli
+    ldr     r0, =g_comp_tz_sec
+    ldr     r0, [r0]
+    EQ      21600
+
+    /* Wake UI (manual mode=1, page=0) and checksum unsynced "--:--" home screen */
+    ldr     r0, =t_tmp
+    movs    r1, #24
+    bl      memzero
+    ldr     r0, =t_tmp
+    movs    r1, #1
+    strb    r1, [r0, #0]            /* MANUAL lit */
+    ldr     r0, =t_nodeA
+    movw    r1, #1000
+    bl      render
+    EQ      1
+    bl      fb_sum
+    mov     r8, r0                  /* r8 = sum("--:--") */
+
+    /* --- 2. Encrypted #time (0xE4) GRP_DATA beacon steps clock forward --- */
+    ldr     r4, =t_nodeA
+    movw    r0, #5000
+    str     r0, [r4, #NODE_OFF_UPTIME_MS]
+    movs    r0, #0
+    str     r0, [r4, #NODE_OFF_RTC_SEC]
+
+    ldr     r0, =TS_MS_LO
+    ldr     r1, =TS_MS_HI
+    ldr     r2, =.Lv_nonce
+    bl      build_token
+
+    /* Plaintext (94B) in t_in: [0x01, 0xFF, 91, gw_pub6, tok85] */
+    ldr     r5, =t_in
+    movs    r0, #0x01; strb r0, [r5, #0]
+    movs    r0, #0xFF; strb r0, [r5, #1]
+    movs    r0, #TIME_BEACON_PAYLOAD_LEN; strb r0, [r5, #2]
+    adds    r0, r5, #3
+    ldr     r1, =t_nodeB + NODE_OFF_PUB_KEY
+    movs    r2, #6
+    bl      memcpy8
+    adds    r0, r5, #9
+    ldr     r1, =t_tok
+    movs    r2, #TIME_TOKEN_LEN
+    bl      memcpy8
+
+    /* #time secret32 = SHA-256("#time")[0..16] || 16x0x00 */
+    ldr     r0, =t_secret
+    movs    r1, #32
+    bl      memzero
+    ldr     r0, =t_secret
+    ldr     r1, =.Lv_time_sec16
+    movs    r2, #16
+    bl      memcpy8
+
+    ldr     r6, =t_pkt
+    mov     r0, r6
+    movw    r1, #PKT_STRUCT_SIZE
+    bl      memzero
+    movs    r0, #((MC_PT_GRP_DATA << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    movs    r0, #TIME_CHAN_HASH
+    strb    r0, [r6, #PKT_OFF_PAYLOAD]
+    ldr     r0, =t_secret
+    add     r1, r6, #(PKT_OFF_PAYLOAD + 1)
+    mov     r2, r5
+    movs    r3, #TIME_BEACON_PLAIN_LEN
+    bl      mc_encrypt_then_mac
+    NE      0
+    adds    r0, r0, #1
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+
+    ldr     r0, =g_comp_ts_dirty
+    movs    r1, #0
+    strb    r1, [r0]
+    mov     r0, r6
+    bl      c_rx
+    EQ      0                       /* silent to app when #time not added */
+    ldr     r0, =g_comp_ts_dirty
+    ldrb    r0, [r0]
+    EQ      1
+    bl      mc_timesync_get_clock_state
+    EQ      TIME_CLOCK_TRUSTED
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    EQ      1792670000
+
+    /* Replay / behind local clock -> rejected (beacon is forward-only) */
+    ldr     r0, =1792670005
+    str     r0, [r4, #NODE_OFF_RTC_SEC]
+    ldr     r0, =g_comp_ts_dirty
+    movs    r1, #0
+    strb    r1, [r0]
+    mov     r0, r6
+    bl      c_rx
+    EQ      0
+    ldr     r0, =g_comp_ts_dirty
+    ldrb    r0, [r0]
+    EQ      0
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    EQ      1792670005
+
+    /* UI clock now renders HH:MM with +06:00 != "--:--", and changing tz to 0 changes HH:MM */
+    mov     r0, r4
+    movw    r1, #1001
+    bl      render
+    EQ      1
+    bl      fb_sum
+    mov     r9, r0                  /* r9 = sum(tz=+6) */
+    subs    r0, r9, r8
+    NE      0
+    ldr     r0, =.Lc_tz_0
+    bl      comp_cli
+    mov     r0, r4
+    movw    r1, #1002
+    bl      render
+    EQ      1
+    bl      fb_sum
+    mov     r10, r0                 /* r10 = sum(tz=0) */
+    subs    r0, r10, r9
+    NE      0
+    subs    r0, r10, r8
+    NE      0
+
+    /* Restore UI prefs so global state stays clean */
+    ldr     r0, =g_comp_ui_show_clock
+    movs    r1, #0
+    strb    r1, [r0]
+    ldr     r0, =g_comp_tz_sec
+    str     r1, [r0]
+
+    /* --- 3. Gateway ADVERT (0x4000) -> ANON_REQ (0x1E) -> RESPONSE backward step --- */
+    /* Build signed ADVERT from t_nodeB with app_data = [0x22, 0x00, 0x40] (REPEATER + FEAT1=0x4000)
+     * arriving over 2 hops [0xA1, 0xB2] */
+    mov     r0, r6
+    movw    r1, #PKT_STRUCT_SIZE
+    bl      memzero
+    movs    r0, #((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    movs    r0, #2
+    strb    r0, [r6, #PKT_OFF_PATH_LEN]
+    movs    r0, #0xA1; strb r0, [r6, #(PKT_OFF_PATH + 0)]
+    movs    r0, #0xB2; strb r0, [r6, #(PKT_OFF_PATH + 1)]
+    movs    r0, #103
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+    add     r0, r6, #PKT_OFF_PAYLOAD
+    ldr     r1, =t_nodeB + NODE_OFF_PUB_KEY
+    movs    r2, #32
+    bl      memcpy8
+    ldr     r0, =1792660000
+    str     r0, [r6, #(PKT_OFF_PAYLOAD + 32)]
+    movs    r0, #(0x20 | MC_ADV_TYPE_REPEATER)
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 100)]
+    movs    r0, #0x00
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 101)]
+    movs    r0, #0x40
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 102)]
+
+    /* Sign [pub32 | ts4 | app_data(3)] = 39B in t_in */
+    mov     r0, r5
+    add     r1, r6, #PKT_OFF_PAYLOAD
+    movs    r2, #36
+    bl      memcpy8
+    adds    r0, r5, #36
+    add     r1, r6, #(PKT_OFF_PAYLOAD + 100)
+    movs    r2, #3
+    bl      memcpy8
+    add     r0, r6, #(PKT_OFF_PAYLOAD + 36)
+    str     r0, [sp, #0]
+    ldr     r0, =t_nodeB + NODE_OFF_PRV_KEY
+    ldr     r1, =t_nodeB + NODE_OFF_PUB_KEY
+    mov     r2, r5
+    movs    r3, #39
+    bl      mc_ed25519_sign
+
+    mov     r0, r6
+    bl      mc_advert_verify_packet
+    EQ      1
+
+    /* Deliver gateway ADVERT to Companion -> contact upserted AND gateway learned */
+    mov     r0, r6
+    bl      c_rx
+    NE      0
+
+    /* Build ANON_REQ (0x1E) -> verify reversed direct path [0xB2, 0xA1] */
+    mov     r0, r4
+    ldr     r1, =t_pkt2
+    bl      mc_timesync_build_req
+    EQ      1
+    ldr     r7, =t_pkt2
+    ldrb    r0, [r7, #PKT_OFF_HEADER]
+    EQ      ((MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT)
+    ldrb    r0, [r7, #PKT_OFF_PATH_LEN]
+    EQ      2
+    ldrb    r0, [r7, #(PKT_OFF_PATH + 0)]
+    EQ      0xB2
+    ldrb    r0, [r7, #(PKT_OFF_PATH + 1)]
+    EQ      0xA1
+
+    /* Gateway decrypts ANON_REQ: [tag4 | 0x1E | reply_path_len(2) | A1 B2 | nonce8] */
+    ldr     r0, =t_nodeB + NODE_OFF_PRV_KEY
+    add     r1, r7, #(PKT_OFF_PAYLOAD + 1)
+    ldr     r2, =t_secret
+    bl      mc_ed25519_key_exchange
+    EQ      1
+    ldr     r0, =t_secret
+    mov     r1, r5                  /* t_in = decrypted req */
+    add     r2, r7, #(PKT_OFF_PAYLOAD + 33)
+    ldrh    r3, [r7, #PKT_OFF_PAYLOAD_LEN]
+    subs    r3, r3, #33
+    bl      mc_mac_then_decrypt
+    EQ      16                      /* 4 + 1 + 1 + 2 + 8 = 16 */
+    ldrb    r0, [r5, #4]
+    EQ      ANON_REQ_TYPE_TIME
+    ldr     r8, [r5, #0]            /* save tag4 */
+
+    /* Sign fresh token at 1792669985000 ms (20 s BEHIND t_nodeA's clock, inside 30 s sanity window!) */
+    ldr     r0, =(TS_MS_LO - 15123)
+    ldr     r1, =TS_MS_HI
+    adds    r2, r5, #8              /* req nonce8 */
+    bl      build_token
+
+    /* Gateway builds MC_PT_RESPONSE: [dest=A, src=B, EtM([tag4 | 0(READY) | tok85])] */
+    str     r8, [r5, #0]
+    movs    r0, #TIME_STATUS_READY
+    strb    r0, [r5, #4]
+    adds    r0, r5, #5
+    ldr     r1, =t_tok
+    movs    r2, #TIME_TOKEN_LEN
+    bl      memcpy8
+
+    mov     r0, r6
+    movw    r1, #PKT_STRUCT_SIZE
+    bl      memzero
+    movs    r0, #((MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    ldrb    r0, [r4, #NODE_OFF_PUB_KEY]
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 0)]
+    ldr     r1, =t_nodeB + NODE_OFF_PUB_KEY
+    ldrb    r0, [r1]
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 1)]
+    ldr     r0, =t_secret
+    add     r1, r6, #(PKT_OFF_PAYLOAD + 2)
+    mov     r2, r5
+    movs    r3, #(5 + TIME_TOKEN_LEN)
+    bl      mc_encrypt_then_mac
+    NE      0
+    adds    r0, r0, #2
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+
+    /* Advance uptime by 400 ms (RTT = 400 ms <= 30 s) -> est = 1792669985200 ms -> 1792669985 s! */
+    movw    r0, #5400
+    str     r0, [r4, #NODE_OFF_UPTIME_MS]
+    ldr     r0, =g_comp_ts_dirty
+    movs    r1, #0
+    strb    r1, [r0]
+    mov     r0, r6
+    bl      c_rx
+    EQ      0                       /* consumed as time response despite gateway contact (62b4ab5) */
+    ldr     r0, =g_comp_ts_dirty
+    ldrb    r0, [r0]
+    EQ      1
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    EQ      1792669985
+
+    /* --- 4. Repeater LoRa Admin ANON_REQ login + TXT_MSG "clock sync" --- */
+    movs    r0, #MC_ADV_TYPE_REPEATER
+    strb    r0, [r4, #NODE_OFF_ROLE]
+    movw    r0, #1000
+    str     r0, [r4, #NODE_OFF_RTC_SEC]
+    add     r0, r4, #NODE_OFF_ADMIN_PASS
+    ldr     r1, =.Ls_s3cret_pw
+    movs    r2, #7
+    bl      memcpy8
+
+    /* Admin ANON_REQ login from t_nodeB: [dest_hash(1) | pub32 | EtM([ts4=2000 | "s3cret\0"])] */
+    movw    r0, #2000
+    str     r0, [r5, #0]
+    adds    r0, r5, #4
+    ldr     r1, =.Ls_s3cret_pw
+    movs    r2, #7
+    bl      memcpy8
+    mov     r0, r6
+    movw    r1, #PKT_STRUCT_SIZE
+    bl      memzero
+    movs    r0, #((MC_PT_ANON_REQ << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    ldrb    r0, [r4, #NODE_OFF_PUB_KEY]
+    strb    r0, [r6, #PKT_OFF_PAYLOAD]
+    add     r0, r6, #(PKT_OFF_PAYLOAD + 1)
+    ldr     r1, =t_nodeB + NODE_OFF_PUB_KEY
+    movs    r2, #32
+    bl      memcpy8
+    ldr     r0, =t_secret
+    add     r1, r6, #(PKT_OFF_PAYLOAD + 33)
+    mov     r2, r5
+    movs    r3, #11
+    bl      mc_encrypt_then_mac
+    adds    r0, r0, #33
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+
+    mov     r0, r4
+    mov     r1, r6
+    mov     r2, r7                  /* out_reply_pkt = t_pkt2 */
+    movs    r3, #0
+    bl      mc_repeater_rx_admin_pkt
+    EQ      1
+    ldrb    r0, [r7, #PKT_OFF_HEADER]
+    EQ      ((MC_PT_RESPONSE << 2) | MC_ROUTE_FLOOD)
+
+    /* Admin TXT_MSG "clock sync" at sender_ts = 1792680000 -> rtc_sec becomes 1792680001 (+1s)! */
+    ldr     r0, =1792680000
+    str     r0, [r5, #0]
+    movs    r0, #(MC_TXT_TYPE_CLI_DATA << 2)
+    strb    r0, [r5, #4]
+    adds    r0, r5, #5
+    ldr     r1, =.Lc_clk_sync
+    movs    r2, #11
+    bl      memcpy8
+    mov     r0, r6
+    movw    r1, #PKT_STRUCT_SIZE
+    bl      memzero
+    movs    r0, #((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD)
+    strb    r0, [r6, #PKT_OFF_HEADER]
+    ldrb    r0, [r4, #NODE_OFF_PUB_KEY]
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 0)]
+    ldr     r1, =t_nodeB + NODE_OFF_PUB_KEY
+    ldrb    r0, [r1]
+    strb    r0, [r6, #(PKT_OFF_PAYLOAD + 1)]
+    ldr     r0, =t_secret
+    add     r1, r6, #(PKT_OFF_PAYLOAD + 2)
+    mov     r2, r5
+    movs    r3, #16
+    bl      mc_encrypt_then_mac
+    adds    r0, r0, #2
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+
+    mov     r0, r4
+    mov     r1, r6
+    mov     r2, r7
+    movs    r3, #0
+    bl      mc_repeater_rx_admin_pkt
+    EQ      1
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    EQ      1792680001
+
+    /* If repeater clock is ahead (1792690000), "clock sync" at 1792680010 refuses backward step */
+    ldr     r0, =1792690000
+    str     r0, [r4, #NODE_OFF_RTC_SEC]
+    ldr     r0, =1792680010
+    str     r0, [r5, #0]
+    ldr     r0, =t_secret
+    add     r1, r6, #(PKT_OFF_PAYLOAD + 2)
+    mov     r2, r5
+    movs    r3, #16
+    bl      mc_encrypt_then_mac
+    adds    r0, r0, #2
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+    mov     r0, r4
+    mov     r1, r6
+    mov     r2, r7
+    movs    r3, #0
+    bl      mc_repeater_rx_admin_pkt
+    EQ      1
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    EQ      1792690000
+    /* Decrypt CLI reply in t_pkt2 and verify "ERR" prefix */
+    ldr     r0, =t_secret
+    ldr     r1, =t_out
+    add     r2, r7, #(PKT_OFF_PAYLOAD + 2)
+    ldrh    r3, [r7, #PKT_OFF_PAYLOAD_LEN]
+    subs    r3, r3, #2
+    bl      mc_mac_then_decrypt
+    NE      0
+    ldr     r0, =t_out + 5
+    ldr     r1, =.Le_clk_back
+    movs    r2, #28
+    bl      memeq
+    EQ      1
+
+    add     sp, sp, #8
+    ldr     r0, =.Ln_ts_live
+    bl      t_end
+    pop     {r4-r10, pc}
+    .ltorg
+
+
+/* ----------------------------------------------------------------------------
  * #27 effective-BW CAD timeout (only when arch/arm/radio/sx1262.S is linked)
  * ---------------------------------------------------------------------------- */
     .type test_sx1262_cad_27, %function
@@ -4417,4 +4887,15 @@ test_sx1262_cad_27:
 .Ln_gps:        .asciz "#48 GPS NMEA: checksum + coherent UTC only from valid RMC + 5s freshness"
 .Ln_btn:        .asciz "UI button: click=NEXT, double=BACK, hold=ACT"
 .Ln_ui:         .asciz "UI render: auto/manual/off + ASCII/Cyrillic glyphs + role-split pages"
+.Ln_ts_live:    .asciz "Live Clock Sync: #time GRP_DATA + ADVERT 0x4000/ANON_REQ 0x1E/RESPONSE + UI tz + LoRa clock sync"
 .Ln_cad:        .asciz "#27 SX1262 effective-BW CAD timeout"
+.Lc_ui_clk1:    .asciz "set ui.show_clock 1"
+.Lc_tz_6:       .asciz "set tz.offset 6"
+.Lc_tz_0:       .asciz "set tz.offset 0"
+.Lc_adm_pw:     .asciz "password s3cret"
+.Ls_s3cret_pw:  .asciz "s3cret"
+.Lc_clk_sync:   .asciz "clock sync"
+.Le_clk_back:   .asciz "ERR: clock cannot go backwards"
+    .align 2
+.Lv_time_sec16:
+    .byte 0x5d,0x13,0x04,0x3d,0x9a,0x5e,0x61,0xbc,0x61,0xae,0xb6,0x32,0x08,0xf5,0xc6,0x4e

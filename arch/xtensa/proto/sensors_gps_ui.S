@@ -2506,7 +2506,21 @@ mc_ui_render:
     movi    a8, 4; beq a6, a8, .Lxt_gps
     j       .Lxt_adv
 
-.Lxt_cp0: /* Companion Home: Calm vertically centered Envelope + 2x Unread */
+.Lxt_cp0: /* Companion Home: optional 2x Clock (ui.show_clock=1) or calm Envelope + 2x Unread */
+    movi    a8, g_comp_ui_show_clock
+    beqz    a8, .Lxt_cp0_noclk
+    l8ui    a8, a8, 0
+    beqz    a8, .Lxt_cp0_noclk
+
+    mov     a10, sp; mov a11, a3; call8 xt_ui_fmt_home_clk
+    mov     a10, a5; movi a11, 34; movi a12, 17; mov a13, sp; movi a14, 1; movi a15, (126 << 8) | 2
+    call8   ui_draw_str_ex
+    mov     a10, a5; movi a11, 49; movi a12, 41; movi a13, 3; call8 ui_icon_env
+    mov     a10, sp; movi a11, 3; call8 ui_fmt_u32
+    mov     a10, a5; movi a11, 70; movi a12, 42; mov a13, sp; call8 ui_str_fg
+    j       .Lxt_dots
+
+.Lxt_cp0_noclk:
     mov     a10, a5; movi a11, 43; movi a12, 27; movi a13, 3; call8 ui_icon_env
     mov     a10, sp; movi a11, 3; call8 ui_fmt_u32
     mov     a10, a5; movi a11, 75; movi a12, 28; mov a13, sp; movi a14, 1; movi a15, (126 << 8) | 2
@@ -2645,3 +2659,79 @@ mc_ui_render:
     movi    a2, 0
     retw.n
     .size mc_ui_render, .-mc_ui_render
+
+    .weak g_ts_ctx
+    .weak g_comp_tz_sec
+    .weak g_comp_ui_show_clock
+
+/* Helper: u32 a2 / u32 a3 -> a2=quot, a3=rem (zero quou/remu!) */
+    .align 4
+    .type xt_ui_divmod32, @function
+xt_ui_divmod32:
+    entry   sp, 16
+    movi    a8, 0
+    movi    a9, 0
+    beqz    a3, 3f
+    movi    a10, 32
+1:  srli    a11, a2, 31
+    slli    a9, a9, 1
+    or      a9, a9, a11
+    slli    a2, a2, 1
+    slli    a8, a8, 1
+    bltu    a9, a3, 2f
+    sub     a9, a9, a3
+    addi    a8, a8, 1
+2:  addi    a10, a10, -1
+    bnez    a10, 1b
+3:  mov     a2, a8
+    mov     a3, a9
+    retw.n
+
+/* Format Companion Home clock ("--:--" while Unknown, else "HH:MM" in tz_offset).
+ * a2 = dst_buf, a3 = node */
+    .align 4
+    .type xt_ui_fmt_home_clk, @function
+xt_ui_fmt_home_clk:
+    entry   sp, 32
+    movi    a8, g_ts_ctx
+    beqz    a8, .Lxtfc_known
+    l8ui    a9, a8, 17
+    bnez    a9, .Lxtfc_known
+    movi    a8, '-'
+    s8i     a8, a2, 0; s8i a8, a2, 1; s8i a8, a2, 3; s8i a8, a2, 4
+    movi    a8, ':'; s8i a8, a2, 2
+    movi    a8, 0;   s8i a8, a2, 5
+    retw.n
+.Lxtfc_known:
+    movi    a4, 1700076480
+    beqz    a3, 1f
+    l32i    a8, a3, NODE_OFF_RTC_SEC
+    beqz    a8, 1f; mov a4, a8
+1:  mov     a10, a4
+    movi    a11, 86400
+    call8   xt_ui_divmod32              /* a11 = utc_day_sec */
+    mov     a4, a11
+    movi    a8, g_comp_tz_sec
+    beqz    a8, 2f
+    l32i    a8, a8, 0
+    movi    a9, 86400
+    add     a4, a4, a8
+    bgez    a4, 3f; add a4, a4, a9
+3:  blt     a4, a9, 2f; sub a4, a4, a9
+2:  mov     a10, a4
+    movi    a11, 3600
+    call8   xt_ui_divmod32              /* a10 = hh, a11 = rem */
+    mov     a5, a10
+    mov     a10, a11
+    movi    a11, 60
+    call8   xt_ui_divmod32              /* a10 = mm */
+    mov     a6, a10
+    mov     a10, a5; movi a11, 10; call8 xt_ui_divmod32
+    addi    a10, a10, '0'; s8i a10, a2, 0
+    addi    a11, a11, '0'; s8i a11, a2, 1
+    movi    a8, ':'; s8i a8, a2, 2
+    mov     a10, a6; movi a11, 10; call8 xt_ui_divmod32
+    addi    a10, a10, '0'; s8i a10, a2, 3
+    addi    a11, a11, '0'; s8i a11, a2, 4
+    movi    a8, 0; s8i a8, a2, 5
+    retw.n

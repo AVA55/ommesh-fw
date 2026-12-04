@@ -95,6 +95,11 @@
 .Lts_ctx:       .ascii "meshcore-time/1"
 .Lts_nonce:     .byte 0xA1,0xB2,0xC3,0xD4,0xE5,0xF6,0x07,0x18
 .Lts_bad_nonce: .byte 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01
+.Lts_clk_sync:  .asciz "clock sync"
+    .align 4
+.Lts_chan_sec32:
+    .byte 0x5d,0x13,0x04,0x3d,0x9a,0x5e,0x61,0xbc,0x61,0xae,0xb6,0x32,0x08,0xf5,0xc6,0x4e
+    .zero 16
 
 /* --- Test 9: Bridge vectors --- */
 .Lbr_abcde:     .ascii "abcde"
@@ -1226,6 +1231,166 @@ test_timesync_ed25519:
     movi    a10, g_tok; movi a11, g_pub; movi a12, 0; movi a13, 0
     call8   mc_timesync_verify_token
     bnez    a10, .Lt8_fail
+
+    /* --- Live over-the-air #time GRP_DATA (0x06) + ANON_REQ (0x1E) / RESPONSE round-trip! --- */
+    /* Derive second keypair for gateway in g_prv2 / g_pub2 (seed byte 0x44) */
+    movi    a10, g_seed; movi a11, 32; call8 memzero
+    movi    a4, g_seed; movi a8, 0x44; s8i a8, a4, 0
+    movi    a10, g_seed; movi a11, g_prv2; movi a12, g_pub2
+    call8   mc_ed25519_from_seed
+
+    /* Reset g_ts_ctx and configure server key = g_pub, mode = AUTO */
+    movi    a10, g_ts_ctx; movi a11, 72; call8 memzero
+    movi    a10, g_pub; call8 mc_timesync_set_key
+    movi    a10, TIME_MODE_AUTO; call8 mc_timesync_set_mode
+    call8   mc_timesync_get_clock_state
+    bnez    a10, .Lt8_fail
+
+    /* Configure g_node with valid Ed25519 keypair (seed 0x55) & fast radio (250k/SF7/CR5) */
+    movi    a10, g_node; movi a11, NODE_STRUCT_SIZE; call8 memzero
+    movi    a4, g_seed; movi a8, 0x55; s8i a8, a4, 0
+    movi    a10, g_seed; movi a11, g_node + NODE_OFF_PRV_KEY; movi a12, g_node + NODE_OFF_PUB_KEY
+    call8   mc_ed25519_from_seed
+    movi    a4, g_node
+    movi    a8, 250000; s32i a8, a4, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)
+    movi    a8, 7;      s8i  a8, a4, (NODE_OFF_RADIO + RCFG_OFF_SF)
+    movi    a8, 5;      s8i  a8, a4, (NODE_OFF_RADIO + RCFG_OFF_CR)
+    movi    a8, 5000;   s32i a8, a4, NODE_OFF_UPTIME_MS
+    movi    a8, 0;      s32i a8, a4, NODE_OFF_RTC_SEC
+
+    /* Sign #time beacon token at 1765000000000 ms (0x0000019A_F232B200) */
+    movi    a4, g_tok
+    movi    a8, 1;    s8i a8, a4, 0
+    movi    a8, 0x00; s8i a8, a4, 1
+    movi    a8, 0xB2; s8i a8, a4, 2
+    movi    a8, 0x32; s8i a8, a4, 3
+    movi    a8, 0xF2; s8i a8, a4, 4
+    movi    a8, 0x9A; s8i a8, a4, 5
+    movi    a8, 0x01; s8i a8, a4, 6
+    movi    a8, 0x00; s8i a8, a4, 7
+    s8i     a8, a4, 8
+    movi    a10, g_buf1; movi a11, .Lts_ctx; movi a12, 15; call8 memcopy
+    movi    a10, g_buf1 + 15; movi a11, g_tok; movi a12, 17; call8 memcopy
+    movi    a10, g_prv; movi a11, g_pub; movi a12, g_buf1; movi a13, 32; movi a14, g_tok + 21
+    call8   mc_ed25519_sign
+
+    /* Plaintext (94B) in g_buf2: [0x01, 0xFF, 91, g_pub2[0..5], g_tok[0..84]] */
+    movi    a4, g_buf2
+    movi    a8, 0x01; s8i a8, a4, 0
+    movi    a8, 0xFF; s8i a8, a4, 1
+    movi    a8, TIME_BEACON_PAYLOAD_LEN; s8i a8, a4, 2
+    movi    a10, g_buf2 + 3; movi a11, g_pub2; movi a12, 6; call8 memcopy
+    movi    a10, g_buf2 + 9; movi a11, g_tok;  movi a12, TIME_TOKEN_LEN; call8 memcopy
+
+    movi    a10, g_pkt1; movi a11, PKT_STRUCT_SIZE; call8 memzero
+    movi    a4, g_pkt1
+    movi    a8, ((MC_PT_GRP_DATA << 2) | MC_ROUTE_FLOOD); s8i a8, a4, PKT_OFF_HEADER
+    movi    a8, 1;    s8i a8, a4, PKT_OFF_PATH_LEN
+    movi    a8, 0x7E; s8i a8, a4, PKT_OFF_PATH
+    movi    a8, TIME_CHAN_HASH; s8i a8, a4, PKT_OFF_PAYLOAD
+    movi    a10, .Lts_chan_sec32
+    movi    a11, g_pkt1 + PKT_OFF_PAYLOAD + 1
+    movi    a12, g_buf2
+    movi    a13, TIME_BEACON_PLAIN_LEN
+    call8   mc_encrypt_then_mac
+    beqz    a10, .Lt8_fail
+    addi    a10, a10, 1
+    movi    a4, g_pkt1
+    s16i    a10, a4, PKT_OFF_PAYLOAD_LEN
+
+    movi    a10, g_node; movi a11, g_pkt1
+    call8   mc_timesync_rx_packet
+    movi    a8, 2; bne a10, a8, .Lt8_fail
+    call8   mc_timesync_get_clock_state
+    movi    a8, TIME_CLOCK_TRUSTED; bne a10, a8, .Lt8_fail
+    movi    a4, g_node
+    l32i    a8, a4, NODE_OFF_RTC_SEC
+    movi    a9, 1765000000; bne a8, a9, .Lt8_fail
+
+    /* Replay same beacon -> returns 1 (not stepped) */
+    movi    a10, g_node; movi a11, g_pkt1
+    call8   mc_timesync_rx_packet
+    movi    a8, 1; bne a10, a8, .Lt8_fail
+
+    /* Learn gateway pub_key (g_pub2) -> build ANON_REQ (0x1E) -> RESPONSE steps backward! */
+    movi    a10, g_pub2; call8 mc_timesync_learn_pub
+    movi    a10, g_node; movi a11, g_pkt2
+    call8   mc_timesync_build_req
+    movi    a8, 1; bne a10, a8, .Lt8_fail
+    movi    a4, g_pkt2
+    l8ui    a8, a4, PKT_OFF_HEADER
+    movi    a9, ((MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT); bne a8, a9, .Lt8_fail
+    l8ui    a8, a4, PKT_OFF_PATH_LEN
+    movi    a9, 1; bne a8, a9, .Lt8_fail
+    l8ui    a8, a4, PKT_OFF_PATH
+    movi    a9, 0x7E; bne a8, a9, .Lt8_fail
+
+    /* Gateway decrypts ANON_REQ into g_buf2 (shared secret in g_buf3) */
+    movi    a10, g_prv2
+    movi    a11, g_pkt2 + PKT_OFF_PAYLOAD + 1
+    movi    a12, g_buf3
+    call8   mc_ed25519_key_exchange
+    beqz    a10, .Lt8_fail
+    movi    a4, g_pkt2
+    l16ui   a13, a4, PKT_OFF_PAYLOAD_LEN
+    addi    a13, a13, -33
+    movi    a10, g_buf3
+    movi    a11, g_buf2
+    movi    a12, g_pkt2 + PKT_OFF_PAYLOAD + 33
+    call8   mc_mac_then_decrypt
+    movi    a8, 16; blt a10, a8, .Lt8_fail
+    movi    a4, g_buf2
+    l8ui    a8, a4, 4
+    movi    a9, ANON_REQ_TYPE_TIME; bne a8, a9, .Lt8_fail
+
+    /* Sign fresh token 15 s BEHIND (1764999985000 ms = 0x0000019A_F2327768) with req nonce8 at g_buf2+7 */
+    movi    a4, g_tok
+    movi    a8, 0x68; s8i a8, a4, 1
+    movi    a8, 0x77; s8i a8, a4, 2
+    movi    a8, 0x32; s8i a8, a4, 3
+    movi    a8, 0xF2; s8i a8, a4, 4
+    movi    a8, 0x9A; s8i a8, a4, 5
+    movi    a8, 0x01; s8i a8, a4, 6
+    movi    a8, 0x00; s8i a8, a4, 7
+    s8i     a8, a4, 8
+    movi    a10, g_tok + 9; movi a11, g_buf2 + 7; movi a12, 8; call8 memcopy
+    movi    a10, g_buf1; movi a11, .Lts_ctx; movi a12, 15; call8 memcopy
+    movi    a10, g_buf1 + 15; movi a11, g_tok; movi a12, 17; call8 memcopy
+    movi    a10, g_prv; movi a11, g_pub; movi a12, g_buf1; movi a13, 32; movi a14, g_tok + 21
+    call8   mc_ed25519_sign
+
+    /* Build RESPONSE: [tag4 | 0(READY) | tok85] in g_buf1 -> encrypt into g_pkt1 */
+    movi    a10, g_buf1; movi a11, g_buf2; movi a12, 4; call8 memcopy
+    movi    a4, g_buf1; movi a8, 0; s8i a8, a4, 4
+    movi    a10, g_buf1 + 5; movi a11, g_tok; movi a12, TIME_TOKEN_LEN; call8 memcopy
+
+    movi    a10, g_pkt1; movi a11, PKT_STRUCT_SIZE; call8 memzero
+    movi    a4, g_pkt1
+    movi    a8, ((MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT); s8i a8, a4, PKT_OFF_HEADER
+    movi    a5, g_node; l8ui a8, a5, NODE_OFF_PUB_KEY; s8i a8, a4, (PKT_OFF_PAYLOAD + 0)
+    movi    a5, g_pub2; l8ui a8, a5, 0;                s8i a8, a4, (PKT_OFF_PAYLOAD + 1)
+    movi    a10, g_buf3
+    movi    a11, g_pkt1 + PKT_OFF_PAYLOAD + 2
+    movi    a12, g_buf1
+    movi    a13, (5 + TIME_TOKEN_LEN)
+    call8   mc_encrypt_then_mac
+    beqz    a10, .Lt8_fail
+    addi    a10, a10, 2
+    movi    a4, g_pkt1; s16i a10, a4, PKT_OFF_PAYLOAD_LEN
+
+    movi    a4, g_node; movi a8, 5400; s32i a8, a4, NODE_OFF_UPTIME_MS
+    movi    a10, g_node; movi a11, g_pkt1
+    call8   mc_timesync_rx_packet
+    movi    a8, 2; bne a10, a8, .Lt8_fail
+    movi    a4, g_node; l32i a8, a4, NODE_OFF_RTC_SEC
+    movi    a9, 1764999985; bne a8, a9, .Lt8_fail
+
+    /* Repeater CLI "clock sync" with g_rptr_cli_sender_ts = 1765000100 -> rtc_sec = 1765000101 */
+    movi    a4, g_rptr_cli_sender_ts; movi a8, 1765000100; s32i a8, a4, 0
+    movi    a10, g_node; movi a11, .Lts_clk_sync; movi a12, g_buf1; movi a13, 128; call8 cli_cstr
+    movi    a4, g_rptr_cli_sender_ts; movi a8, 0; s32i a8, a4, 0
+    movi    a4, g_node; l32i a8, a4, NODE_OFF_RTC_SEC
+    movi    a9, 1765000101; bne a8, a9, .Lt8_fail
 
     movi    a2, 1
     retw.n

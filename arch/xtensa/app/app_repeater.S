@@ -748,18 +748,10 @@ app_main:
     call8   mc_region_filter_check
     beqz    a10, .Lrep_poll_cli
 
-    /* Check signed TimeSync beacon (85B, ver=1) */
-    l16ui   a8, a6, PKT_OFF_PAYLOAD_LEN
-    movi    a9, 85
-    bne     a8, a9, .Lrep_chk_room
-    l8ui    a8, a6, PKT_OFF_PAYLOAD
-    movi    a9, 1
-    bne     a8, a9, .Lrep_chk_room
-    addi    a10, a6, PKT_OFF_PAYLOAD
-    addi    a11, a4, NODE_OFF_PUB_KEY
-    movi    a12, 0                  /* beacon */
-    movi    a13, g_unix_ms
-    call8   mc_timesync_verify_token
+    /* Signed Network Time Sync (#time GRP_DATA beacon, ADVERT 0x4000, ANON_REQ 0x1E RESPONSE) */
+    mov     a10, a4
+    mov     a11, a6
+    call8   mc_timesync_rx_packet
 
 .Lrep_chk_room:
     /* Password brute-force check & Room Server post hook on TXT_MSG */

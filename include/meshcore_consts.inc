@@ -208,6 +208,7 @@
 .equ CMD_GET_CONTACT_BY_KEY,    30
 .equ CMD_GET_CHANNEL,           31
 .equ CMD_SET_CHANNEL,           32
+.equ CMD_RUN_CLI_COMMAND,       66
 
 .equ RESP_CODE_OK,              0
 .equ RESP_CODE_ERR,             1
@@ -227,6 +228,7 @@
 .equ RESP_CODE_CONTACT_MSG_V3,  16
 .equ RESP_CODE_CHANNEL_MSG_V3,  17
 .equ RESP_CODE_CHANNEL_INFO,    18
+.equ RESP_CODE_CLI_REPLY,       29
 
 .equ PUSH_CODE_ADVERT,          0x80
 .equ PUSH_CODE_PATH_UPDATED,    0x81
@@ -457,9 +459,32 @@
 .equ ANON_REQ_TYPE_TIME,            0x1E
 .equ FEAT1_TIME_SERVER,             0x4000
 .equ TIME_BEACON_DATA_TYPE,         0xFF01
+.equ TIME_CHAN_HASH,                0xE4
+.equ TIME_GATEWAY_PREFIX,           6
+.equ TIME_NONCE_LEN,                8
 .equ TIME_TOKEN_LEN,                85
+.equ TIME_BEACON_PAYLOAD_LEN,       91
+.equ TIME_BEACON_PLAIN_LEN,         94
+.equ TIME_BEACON_MIN_RAW_LEN,       99
 .equ TIME_TOKEN_VERSION,            1
 .equ TIME_MAX_RTT_MS,               30000
+.equ TIME_MIN_STEP_MS,              250
+.equ TIME_AHEAD_MS,                 60000
+.equ TIME_MAX_CORRECTED_HOPS,       8
+.equ TIME_STATUS_READY,             0
+.equ TIME_STATUS_UNAVAILABLE,       1
+.equ TIME_STATUS_BUSY,              2
+.equ TIME_MODE_OFF,                 0
+.equ TIME_MODE_LISTEN,              1
+.equ TIME_MODE_AUTO,                2
+.equ TIME_CLOCK_UNKNOWN,            0
+.equ TIME_CLOCK_APPROX,             1
+.equ TIME_CLOCK_TRUSTED,            2
+
+/* --- Direct Text Message Flags (txt_type = data[4] >> 2) --- */
+.equ MC_TXT_TYPE_PLAIN,             0
+.equ MC_TXT_TYPE_CLI_DATA,          1
+.equ MC_TXT_TYPE_SIGNED_PLAIN,      2
 
 /* --- Companion & Repeater Bug-Fix Limits (0.9.0-dev.23..26) --- */
 .equ COMP_ACK_SLOTS,                32

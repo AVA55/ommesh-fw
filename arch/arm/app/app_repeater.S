@@ -1297,12 +1297,56 @@ app_main:
     cmp     r0, #0
     beq     .Lrptr_poll_cli
 
+    /* Save incoming path_len BEFORE mc_mesh_route_rx appends our flood hop */
+    ldrb    r8, [r7, #PKT_OFF_PATH_LEN]
+
     mov     r0, r4
     mov     r1, r7
     bl      mc_mesh_route_rx
-    cmp     r0, #ROUTE_LOCAL
+    cmp     r0, #ROUTE_DROP
+    beq     .Lrptr_poll_cli
+    mov     r9, r0                  /* save route action */
+    ldrb    r10, [r7, #PKT_OFF_PATH_LEN] /* save post-route path_len */
+    strb    r8, [r7, #PKT_OFF_PATH_LEN]  /* restore incoming path_len for local inspection */
+
+    /* 1. Signed Network Time Sync (#time GRP_DATA beacon, ADVERT 0x4000, ANON_REQ 0x1E RESPONSE) */
+    mov     r0, r4
+    mov     r1, r7
+    bl      mc_timesync_rx_packet
+
+    /* 2. Over-the-Air Admin Login (ANON_REQ) & Admin CLI / "clock sync" (TXT_MSG) */
+    mov     r0, r4
+    mov     r1, r7
+    ldr     r2, =g_pkt2
+    ldr     r3, =g_rptr_ts_tx_pkt
+    bl      mc_repeater_rx_admin_pkt
+    cbz     r0, .Lrptr_after_admin
+    ldr     r0, =g_rptr_ts_tx_pkt
+    ldrh    r1, [r0, #PKT_OFF_PAYLOAD_LEN]
+    cbz     r1, 1f
+    movs    r0, #200
+    bl      hal_delay_ms
+    ldr     r0, =g_rptr_ts_tx_pkt
+    bl      _app_tx_packet
+    ldr     r0, =g_rptr_ts_tx_pkt
+    movs    r1, #0
+    strh    r1, [r0, #PKT_OFF_PAYLOAD_LEN]
+1:  ldr     r0, =g_pkt2
+    ldrh    r1, [r0, #PKT_OFF_PAYLOAD_LEN]
+    cbz     r1, .Lrptr_after_admin
+    movw    r0, #300
+    bl      hal_delay_ms
+    ldr     r0, =g_pkt2
+    bl      _app_tx_packet
+    ldr     r0, =g_pkt2
+    movs    r1, #0
+    strh    r1, [r0, #PKT_OFF_PAYLOAD_LEN]
+
+.Lrptr_after_admin:
+    strb    r10, [r7, #PKT_OFF_PATH_LEN] /* restore post-route path_len */
+    cmp     r9, #ROUTE_LOCAL
     beq     .Lrptr_rx_local
-    cmp     r0, #ROUTE_FORWARD_FLOOD
+    cmp     r9, #ROUTE_FORWARD_FLOOD
     blo     .Lrptr_poll_cli
 
     add     r0, r4, #NODE_OFF_RADIO
@@ -1316,29 +1360,10 @@ app_main:
     b       .Lrptr_poll_cli
 
 .Lrptr_rx_local:
-    /* Local packets: signed time beacon, Room post, ACK push, Bridge wrap/unwrap, auth throttle */
+    /* Local packets: Room post, ACK push, Bridge wrap/unwrap, auth throttle */
     ldrb    r0, [r7, #PKT_OFF_HEADER]
     lsrs    r0, r0, #MC_PH_TYPE_SHIFT
     ands    r0, r0, #MC_PH_TYPE_MASK
-
-    cmp     r0, #MC_PT_ANON_REQ
-    bne     .Lrl_chk_txt
-    ldrh    r1, [r7, #PKT_OFF_PAYLOAD_LEN]
-    cmp     r1, #TIME_TOKEN_LEN
-    blo     .Lrptr_poll_cli
-    ldr     r1, [r4, #NODE_OFF_RTC_SEC]
-    movw    r3, #1000
-    umull   r0, r2, r1, r3
-    str     r0, [sp, #8]
-    str     r2, [sp, #12]
-    movs    r0, #0                  /* rtt=0 (beacon) */
-    str     r0, [sp, #0]
-    add     r0, sp, #8              /* u64 unix_ms */
-    add     r1, r7, #PKT_OFF_PAYLOAD
-    add     r2, r4, #NODE_OFF_PUB_KEY
-    movs    r3, #0
-    bl      mc_timesync_apply
-    b       .Lrptr_poll_cli
 
 .Lrl_chk_txt:
     cmp     r0, #MC_PT_TXT_MSG
@@ -1559,6 +1584,20 @@ app_main:
     bl      hal_serial_write
 
 .Lrptr_chk_reboot:
+    /* Transmit pending TimeSync ANON_REQ (from CLI "time sync" or auto mode) */
+    ldr     r1, =g_rptr_ts_tx_ready
+    ldr     r0, [r1]
+    cbnz    r0, 1f
+    mov     r0, r4
+    ldr     r1, =g_rptr_ts_tx_pkt
+    bl      mc_timesync_poll
+    cbz     r0, 2f
+    b       3f
+1:  movs    r0, #0
+    str     r0, [r1]
+3:  ldr     r0, =g_rptr_ts_tx_pkt
+    bl      _app_tx_packet
+2:
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     tst     r0, #0x0200
     beq     .Lrptr_sleep
