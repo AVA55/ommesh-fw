@@ -45,7 +45,7 @@ mc_ui_render:
     .thumb_func
 mc_ui_render_surface:
     push    {r4-r11, lr}            /* 36B */
-    /* Stack layout (156B -> 36+156 = 192B, 8B aligned):
+    /* Stack layout (164B -> 36+164 = 200B, 8B aligned):
      *   [sp+0..15]    outgoing call args [0,4,8] + scratch [12]
      *   [sp+16..47]   CvCtx (32B)
      *   [sp+48..95]   str_buf1 (48B)
@@ -53,9 +53,10 @@ mc_ui_render_surface:
      *   [sp+144]      ota_state (u32)
      *   [sp+148]      msg_from / done_tmp
      *   [sp+152]      msg_text / total_tmp
-     *   [sp+192]      5th arg: mode_and_band
+     *   [sp+156]      unread_u32 (0..9999)
+     *   [sp+200]      5th arg: mode_and_band
      */
-    sub     sp, sp, #156
+    sub     sp, sp, #164
     cmp     r0, #0; beq .Lsrf_dark_null
     cmp     r1, #0; beq .Lsrf_dark_null
     cmp     r3, #0; beq .Lsrf_dark_null
@@ -64,7 +65,7 @@ mc_ui_render_surface:
     mov     r5, r1                  /* node */
     mov     r6, r2                  /* now_ms */
     mov     r7, r3                  /* buf */
-    ldr     r8, [sp, #192]          /* mode_and_band */
+    ldr     r8, [sp, #200]          /* mode_and_band */
 
     /* Read g_ui_ota_state once into [sp+144]; promote PROMPT->RECEIVING once user accepted */
     movs    r0, #0
@@ -219,7 +220,9 @@ mc_ui_render_surface:
     movs    r8, #UI_PAGE_OTA_STATUS
 
 .Lsrf_pal:
-    /* Sync Companion unread count from g_ui_msg_count vs g_ui_msg_seen (immune to BLE msgq drain & reactions) */
+    /* Sync Companion unread count (0..9999) from g_ui_msg_count vs g_ui_msg_seen (immune to BLE msgq drain & reactions) */
+    ldrb    r1, [r4, #UI_OFF_UNREAD]
+    str     r1, [sp, #156]
     cmp     r10, #0; beq .Lsrf_pal_go
     ldr     r0, =g_ui_msg_count
     cmp     r0, #0; beq .Lsrf_pal_go
@@ -230,7 +233,10 @@ mc_ui_render_surface:
     cmp     r8, #1; it eq; moveq r3, r1
     str     r3, [r2]
     subs    r1, r1, r3
-    cmp     r1, #99; it hi; movhi r1, #99
+    movw    r3, #9999
+    cmp     r1, r3; it hi; movhi r1, r3
+    str     r1, [sp, #156]
+    cmp     r1, #255; it hi; movhi r1, #255
     strb    r1, [r4, #UI_OFF_UNREAD]
 .Lsrf_pal_go:
     ldrb    r0, [r9, #CV_MODE]
@@ -350,36 +356,106 @@ mc_ui_render_surface:
 
 .Loled_cp0:
     ldr     r0, =g_comp_ui_show_clock
-    cbz     r0, .Loled_cp0_noclk
+    cmp     r0, #0
+    beq     .Loled_cp0_noclk
     ldrb    r0, [r0]
-    cbz     r0, .Loled_cp0_noclk
+    cmp     r0, #0
+    beq     .Loled_cp0_noclk
 
-    add     r0, sp, #48; mov r1, r5; bl _ui_fmt_home_clock
-    movs    r0, #2; strb r0, [r9, #CV_SCALE]
-    movs    r0, #1; str r0, [sp, #0]
-    mov     r0, r9; movs r1, #64; movs r2, #17; add r3, sp, #48
+    add     r0, sp, #48
+    mov     r1, r5
+    bl      _ui_fmt_home_clock
+    ldr     r6, [sp, #156]          /* unread (0..9999) */
+    cmp     r6, #0
+    bne     .Loled_cp0_clk_msg
+
+    /* No unread messages: draw larger 4x clock centered in body */
+    movs    r0, #4
+    strb    r0, [r9, #CV_SCALE]
+    movs    r0, #1
+    str     r0, [sp, #0]
+    mov     r0, r9
+    movs    r1, #64
+    movs    r2, #24
+    add     r3, sp, #48
     bl      _cv_center_col
-    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
+    b       .Loled_dots
 
-    ldrb    r0, [r4, #UI_OFF_UNREAD]
-    movs    r1, #8; str r1, [sp, #0]; str r0, [sp, #4]
-    mov     r0, r9; movs r1, #49; movs r2, #40; movs r3, #12
+.Loled_cp0_clk_msg:
+    movs    r0, #2
+    strb    r0, [r9, #CV_SCALE]
+    movs    r0, #1
+    str     r0, [sp, #0]
+    mov     r0, r9
+    movs    r1, #64
+    movs    r2, #19
+    add     r3, sp, #48
+    bl      _cv_center_col
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
+
+    add     r0, sp, #96
+    mov     r1, r6
+    bl      _fmt_u32_p
+    add     r0, sp, #96
+    movs    r1, #2
+    bl      _cv_utf8_width
+    adds    r0, r0, #26             /* env_w(20) + gap(6) + num_w */
+    rsb     r7, r0, #128
+    lsrs    r7, r7, #1              /* x0 = (128 - total_w) >> 1 */
+
+    movs    r1, #14
+    str     r1, [sp, #0]
+    str     r6, [sp, #4]
+    mov     r0, r9
+    mov     r1, r7
+    movs    r2, #41
+    movs    r3, #20
     bl      _cv_icon_env
-    add     r0, sp, #96; ldrb r1, [r4, #UI_OFF_UNREAD]; bl _fmt_u32_p
-    mov     r0, r9; movs r1, #66; movs r2, #41; add r3, sp, #96
+
+    movs    r0, #2
+    strb    r0, [r9, #CV_SCALE]
+    mov     r0, r9
+    adds    r1, r7, #26
+    movs    r2, #41
+    add     r3, sp, #96
     bl      _cv_text_fg
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
     b       .Loled_dots
 
 .Loled_cp0_noclk:
-    ldrb    r0, [r4, #UI_OFF_UNREAD]
-    movs    r1, #16; str r1, [sp, #0]; str r0, [sp, #4]
-    mov     r0, r9; movs r1, #43; movs r2, #27; movs r3, #24
+    ldr     r6, [sp, #156]          /* unread (0..9999) */
+    add     r0, sp, #48
+    mov     r1, r6
+    bl      _fmt_u32_p
+    add     r0, sp, #48
+    movs    r1, #2
+    bl      _cv_utf8_width
+    adds    r0, r0, #32             /* env_w(24) + gap(8) + num_w */
+    rsb     r7, r0, #128
+    lsrs    r7, r7, #1              /* x0 = (128 - total_w) >> 1 */
+
+    movs    r1, #16
+    str     r1, [sp, #0]
+    str     r6, [sp, #4]
+    mov     r0, r9
+    mov     r1, r7
+    movs    r2, #27
+    movs    r3, #24
     bl      _cv_icon_env
-    add     r0, sp, #48; ldrb r1, [r4, #UI_OFF_UNREAD]; bl _fmt_u32_p
-    movs    r0, #2; strb r0, [r9, #CV_SCALE]
-    mov     r0, r9; movs r1, #75; movs r2, #28; add r3, sp, #48
+
+    movs    r0, #2
+    strb    r0, [r9, #CV_SCALE]
+    mov     r0, r9
+    adds    r1, r7, #32
+    movs    r2, #28
+    add     r3, sp, #48
     bl      _cv_text_fg
-    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
     b       .Loled_dots
 
 .Loled_cp1: /* OLED Messages (100% real runtime state!) */
@@ -762,20 +838,70 @@ mc_ui_render_surface:
     b       .Lt160_adv
 
 .Lt160_cp0:
-    add     r0, sp, #48; mov r1, r5; bl _ui_fmt_home_clock
-    movs    r0, #2; strb r0, [r9, #CV_SCALE]
-    mov     r0, r9; movs r1, #24; movs r2, #37; add r3, sp, #48; bl _cv_text_fg
-    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    add     r0, sp, #48
+    mov     r1, r5
+    bl      _ui_fmt_home_clock
+    ldr     r6, [sp, #156]          /* unread (0..9999) */
+    cmp     r6, #0
+    bne     .Lt160_cp0_msg
 
-    ldrb    r0, [r4, #UI_OFF_UNREAD]
-    movs    r1, #16; str r1, [sp, #0]; str r0, [sp, #4]
-    mov     r0, r9; movs r1, #96; movs r2, #36; movs r3, #24; bl _cv_icon_env
+    /* No unread messages: draw larger 5x clock centered in body (y=16..79) */
+    movs    r0, #5
+    strb    r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_FG]
+    str     r0, [sp, #0]
+    mov     r0, r9
+    movs    r1, #80
+    movs    r2, #30
+    add     r3, sp, #48
+    bl      _cv_center_col
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
+    b       .Lt160_dots
 
-    add     r0, sp, #96; ldrb r1, [r4, #UI_OFF_UNREAD]; bl _fmt_u32_p
-    movs    r0, #2; strb r0, [r9, #CV_SCALE]
-    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
-    mov     r0, r9; movs r1, #126; movs r2, #37; add r3, sp, #96; bl _cv_text_col
-    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+.Lt160_cp0_msg:
+    movs    r0, #3
+    strb    r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_FG]
+    str     r0, [sp, #0]
+    mov     r0, r9
+    movs    r1, #80
+    movs    r2, #24
+    add     r3, sp, #48
+    bl      _cv_center_col
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
+
+    add     r0, sp, #96
+    mov     r1, r6
+    bl      _fmt_u32_p
+    add     r0, sp, #96
+    movs    r1, #2
+    bl      _cv_utf8_width
+    adds    r0, r0, #29             /* env_w(22) + gap(7) + num_w */
+    rsb     r7, r0, #160
+    lsrs    r7, r7, #1              /* x0 = (160 - total_w) >> 1 */
+
+    movs    r1, #15
+    str     r1, [sp, #0]
+    str     r6, [sp, #4]
+    mov     r0, r9
+    mov     r1, r7
+    movs    r2, #54
+    movs    r3, #22
+    bl      _cv_icon_env
+
+    movs    r0, #2
+    strb    r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]
+    str     r0, [sp, #0]
+    mov     r0, r9
+    adds    r1, r7, #29
+    movs    r2, #55
+    add     r3, sp, #96
+    bl      _cv_text_col
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
     b       .Lt160_dots
 
 .Lt160_cp1: /* T096 160x80 Messages (100% real runtime state!) */
@@ -1142,44 +1268,123 @@ mc_ui_render_surface:
     b       .Llg_adv
 
 .Llg_cp0:
-    add     r0, sp, #48; mov r1, r5; bl _ui_fmt_home_clock
-    cmp     r7, #170; bhs .Llg_cp0_sq
+    add     r0, sp, #48
+    mov     r1, r5
+    bl      _ui_fmt_home_clock
+    ldr     r10, [sp, #156]         /* unread (0..9999) */
+    cmp     r10, #0
+    bne     .Llg_cp0_msg
 
-    movs    r0, #3; strb r0, [r9, #CV_SCALE]
-    subs    r1, r6, #162; lsrs r1, r1, #1
-    adds    r2, r7, #16;  lsrs r2, r2, #1; subs r2, r2, #10
-    mov     r0, r9; add r3, sp, #48; bl _cv_text_fg
+    /* No unread messages: draw larger 6x clock centered in body (y=26..H-1) */
+    movs    r0, #6
+    strb    r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_FG]
+    str     r0, [sp, #0]
+    mov     r0, r9
+    lsrs    r1, r6, #1              /* W >> 1 */
+    subs    r2, r7, #16
+    lsrs    r2, r2, #1              /* (H - 16) >> 1 */
+    add     r3, sp, #48
+    bl      _cv_center_col
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
+    b       .Llg_dots
 
-    movs    r0, #1; strb r0, [r9, #CV_SCALE]
-    ldrb    r0, [r4, #UI_OFF_UNREAD]
-    movs    r1, #22; str r1, [sp, #0]; str r0, [sp, #4]
-    subs    r1, r6, #162; lsrs r1, r1, #1; adds r1, r1, #105
-    adds    r2, r7, #16;  lsrs r2, r2, #1; subs r2, r2, #11
-    mov     r0, r9; movs r3, #32; bl _cv_icon_env
+.Llg_cp0_msg:
+    cmp     r7, #170
+    bhs     .Llg_cp0_sq
 
-    add     r0, sp, #96; ldrb r1, [r4, #UI_OFF_UNREAD]; bl _fmt_u32_p
-    movs    r0, #3; strb r0, [r9, #CV_SCALE]
-    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
-    subs    r1, r6, #162; lsrs r1, r1, #1; adds r1, r1, #147
-    adds    r2, r7, #16;  lsrs r2, r2, #1; subs r2, r2, #10
-    mov     r0, r9; add r3, sp, #96; bl _cv_text_col
-    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    /* 240x135 TFT & 250x122 EPD: 4x clock centered top, [32x22 env + 3x count] centered bottom */
+    sub     r8, r7, #40
+    lsr     r8, r8, #1              /* y_clk = (H - 40) >> 1 */
+    movs    r0, #4
+    strb    r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_FG]
+    str     r0, [sp, #0]
+    mov     r0, r9
+    lsrs    r1, r6, #1
+    mov     r2, r8
+    add     r3, sp, #48
+    bl      _cv_center_col
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
+
+    add     r0, sp, #96
+    mov     r1, r10
+    bl      _fmt_u32_p
+    add     r0, sp, #96
+    movs    r1, #3
+    bl      _cv_utf8_width
+    adds    r0, r0, #42             /* env_w(32) + gap(10) + num_w */
+    sub     r11, r6, r0
+    lsr     r11, r11, #1            /* x0 = (W - total_w) >> 1 */
+
+    movs    r1, #22
+    str     r1, [sp, #0]
+    str     r10, [sp, #4]
+    mov     r0, r9
+    mov     r1, r11
+    add     r2, r8, #44
+    movs    r3, #32
+    bl      _cv_icon_env
+
+    movs    r0, #3
+    strb    r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]
+    str     r0, [sp, #0]
+    mov     r0, r9
+    add     r1, r11, #42
+    add     r2, r8, #45
+    add     r3, sp, #96
+    bl      _cv_text_col
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
     b       .Llg_dots
 
 .Llg_cp0_sq:
-    movs    r0, #3; strb r0, [r9, #CV_SCALE]
-    ldrh    r0, [r9, #CV_FG]; str r0, [sp, #0]
-    mov     r0, r9; movs r1, #100; movs r2, #74; add r3, sp, #48; bl _cv_center_col
+    /* 200x200 Square EPD: 4x clock centered top, [36x24 env + 3x count] centered bottom */
+    movs    r0, #4
+    strb    r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_FG]
+    str     r0, [sp, #0]
+    mov     r0, r9
+    movs    r1, #100
+    movs    r2, #75
+    add     r3, sp, #48
+    bl      _cv_center_col
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
 
-    movs    r0, #1; strb r0, [r9, #CV_SCALE]
-    ldrb    r0, [r4, #UI_OFF_UNREAD]
-    movs    r1, #24; str r1, [sp, #0]; str r0, [sp, #4]
-    mov     r0, r9; movs r1, #68; movs r2, #116; movs r3, #36; bl _cv_icon_env
+    add     r0, sp, #96
+    mov     r1, r10
+    bl      _fmt_u32_p
+    add     r0, sp, #96
+    movs    r1, #3
+    bl      _cv_utf8_width
+    adds    r0, r0, #46             /* env_w(36) + gap(10) + num_w */
+    rsb     r11, r0, #200
+    lsr     r11, r11, #1            /* x0 = (200 - total_w) >> 1 */
 
-    add     r0, sp, #96; ldrb r1, [r4, #UI_OFF_UNREAD]; bl _fmt_u32_p
-    movs    r0, #3; strb r0, [r9, #CV_SCALE]
-    mov     r0, r9; movs r1, #116; movs r2, #118; add r3, sp, #96; bl _cv_text_fg
-    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    movs    r1, #24
+    str     r1, [sp, #0]
+    str     r10, [sp, #4]
+    mov     r0, r9
+    mov     r1, r11
+    movs    r2, #127
+    movs    r3, #36
+    bl      _cv_icon_env
+
+    movs    r0, #3
+    strb    r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]
+    str     r0, [sp, #0]
+    mov     r0, r9
+    add     r1, r11, #46
+    movs    r2, #129
+    add     r3, sp, #96
+    bl      _cv_text_col
+    movs    r0, #1
+    strb    r0, [r9, #CV_SCALE]
     b       .Llg_dots
 
 .Llg_cp1: /* Large Messages (100% real runtime state, 1 or 2 messages!) */
@@ -1679,12 +1884,12 @@ mc_ui_render_surface:
 .Llg_dots:
 .Lsrf_ok:
     movs    r0, #1
-    add     sp, sp, #156
+    add     sp, sp, #164
     pop     {r4-r11, pc}
 
 .Lsrf_dark_null:
     movs    r0, #0
-    add     sp, sp, #156
+    add     sp, sp, #164
     pop     {r4-r11, pc}
     .size mc_ui_render_surface, . - mc_ui_render_surface
     .ltorg

@@ -347,6 +347,69 @@ int test_main(void) {
     CHECK(t_fnv1a(t_fb2, 1024) != h_adv0, "adv_feedback_visual_change");
     t_pass("ui_comp_ota_check_states_and_adv_feedback");
 
+    /* 9. Companion Home: larger clock at 0 unread + stacked 4-digit unread (1..9999 & clamp) */
+    reset_all();
+    ui_set_mode(t_ui, 1); /* MANUAL lit */
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    wr_le32(t_node + NODE_OFF_RTC_SEC, 1700076480u);
+    g_comp_ui_show_clock = 1;
+    if (&g_ui_msg_seen) g_ui_msg_seen = 0;
+
+    static const u32 surf_bytes[5] = { 1024u, 25600u, 64800u, 5000u, 3904u };
+    for (u32 m = 0; m < 5; m++) {
+        u32 nb = surf_bytes[m];
+        ui_set_page(t_ui, 0);
+        g_ui_msg_count = 0;
+        if (&g_ui_msg_seen) g_ui_msg_seen = 0;
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, m) != 0, "home_0_render");
+        u32 h0 = t_fnv1a(t_surf, nb);
+
+        g_ui_msg_count = 2;
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, m) != 0, "home_2_render");
+        u32 h2 = t_fnv1a(t_surf, nb);
+        CHECK(h2 != h0, "home_2_differs_from_big_clock_0");
+
+        g_ui_msg_count = 1234;
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, m) != 0, "home_1234_render");
+        u32 h1234 = t_fnv1a(t_surf, nb);
+        CHECK(h1234 != h2, "home_4digit_differs_from_1digit");
+
+        g_ui_msg_count = 9999;
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, m) != 0, "home_9999_render");
+        u32 h9999 = t_fnv1a(t_surf, nb);
+        CHECK(h9999 != h1234, "home_9999_differs_from_1234");
+
+        g_ui_msg_count = 12345;
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, m) != 0, "home_clamp_render");
+        CHECK_EQ(t_fnv1a(t_surf, nb), h9999, "home_unread_clamps_at_9999");
+
+        /* Visiting Messages tab marks all seen -> Home returns to larger clock */
+        ui_set_page(t_ui, 1);
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, m) != 0, "home_visit_msg");
+        ui_set_page(t_ui, 0);
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, m) != 0, "home_after_seen");
+        CHECK_EQ(t_fnv1a(t_surf, nb), h0, "home_returns_to_big_clock_when_seen");
+    }
+
+    /* OLED with show_clock=0: centered 0..9999 + clamp */
+    g_comp_ui_show_clock = 0;
+    ui_set_page(t_ui, 0);
+    g_ui_msg_count = 2;
+    if (&g_ui_msg_seen) g_ui_msg_seen = 0;
+    CHECK(ui_call_render(t_ui, t_node, 3000, t_fb1) != 0, "oled_noclk_2");
+    u32 h_nc2 = t_fnv1a(t_fb1, 1024);
+    g_ui_msg_count = 1234;
+    CHECK(ui_call_render(t_ui, t_node, 3000, t_fb1) != 0, "oled_noclk_1234");
+    u32 h_nc1234 = t_fnv1a(t_fb1, 1024);
+    CHECK(h_nc1234 != h_nc2, "oled_noclk_4digit_differs");
+    g_ui_msg_count = 9999;
+    CHECK(ui_call_render(t_ui, t_node, 3000, t_fb1) != 0, "oled_noclk_9999");
+    u32 h_nc9999 = t_fnv1a(t_fb1, 1024);
+    g_ui_msg_count = 12345;
+    CHECK(ui_call_render(t_ui, t_node, 3000, t_fb2) != 0, "oled_noclk_clamp");
+    CHECK_EQ(t_fnv1a(t_fb2, 1024), h_nc9999, "oled_noclk_clamps_9999");
+    t_pass("ui_comp_home_vertical_big_clock_and_4digit_unread");
+
     t_puts("=== ALL UI + OTA TESTS PASSED ===\n");
     return 0;
 }
