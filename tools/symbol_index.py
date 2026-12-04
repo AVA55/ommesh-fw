@@ -109,14 +109,20 @@ def scan_all():
         base = ROOT / "arch" / arch
         if not base.exists():
             continue
-        for p in sorted(base.rglob("*.S")):
+        asm_paths = sorted(
+            p for p in base.rglob("*")
+            if p.is_file() and p.suffix in (".S", ".inc")
+        )
+        for p in asm_paths:
             rel = p.relative_to(ROOT).as_posix()
             n_lines = sum(1 for _ in p.open("r", encoding="utf-8", errors="ignore"))
             parts = p.relative_to(ROOT).parts
+            sub_rel = "/".join(parts[3:]) if len(parts) > 3 else p.name
             file_stats.append({
                 "arch": arch,
                 "subdir": parts[2] if len(parts) > 3 else "other",
                 "file": rel,
+                "sub_rel": sub_rel,
                 "lines": n_lines,
             })
             entries.extend(scan_file(p))
@@ -134,11 +140,10 @@ def render_markdown(entries, file_stats) -> str:
         "",
     ]
 
-    # Group files by (subdir, filename)
+    # Group files by (subdir, relative path inside subdir)
     by_mod = defaultdict(dict)
     for fs in file_stats:
-        fname = Path(fs["file"]).name
-        by_mod[(fs["subdir"], fname)][fs["arch"]] = fs["lines"]
+        by_mod[(fs["subdir"], fs["sub_rel"])][fs["arch"]] = fs["lines"]
 
     lines.append("| Subsystem | File | ARM | RV32 | Xtensa |")
     lines.append("|---|---|---:|---:|---:|")
@@ -164,7 +169,8 @@ def render_markdown(entries, file_stats) -> str:
         if not items:
             return "—"
         it = items[0]
-        fname = Path(it["file"]).name
+        parts = Path(it["file"]).parts
+        fname = "/".join(parts[3:]) if len(parts) > 3 else Path(it["file"]).name
         if it["kind"] == "data" and it["lines"] <= 3:
             return f"`{fname}:L{it['start']}`"
         return f"`{fname}:L{it['start']}-L{it['end']}` ({it['lines']}L)"
@@ -207,7 +213,7 @@ def main():
     if args.write_doc:
         out_path = ROOT / "docs" / "SYMBOL_MAP.md"
         out_path.write_text(render_markdown(entries, file_stats), encoding="utf-8")
-        print(f"[OK] Wrote {out_path.relative_to(ROOT).as_posix()} ({len(entries)} symbols across {len(file_stats)} .S files)")
+        print(f"[OK] Wrote {out_path.relative_to(ROOT).as_posix()} ({len(entries)} symbols across {len(file_stats)} .S/.inc files)")
         return
 
     filtered = entries

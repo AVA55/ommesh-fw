@@ -27,10 +27,10 @@ All three architectures under `arch/{arm,rv32,xtensa}/` share a mirrored subsyst
 | Directory | Contents |
 |---|---|
 | `crypto/` | `sha256.S`, `sha512.S`, `aes128.S`, `ed25519.S` |
-| `core/` | `packet.S`, `advert.S`, `radio_math.S`, `mesh.S`, `companion.S`, `repeater_cli.S`, `repeater_storage.S`, `repeater_admin.S` |
-| `ota/` | `inflate.S`, `release.S`, `inplace.S`, `ota.S` |
+| `core/` | `packet.S`, `advert.S`, `radio_math.S`, `mesh.S`, `repeater_cli.S`, `repeater_storage.S`, `repeater_admin.S`, `companion.S` → `companion/{comp_state,comp_frame,comp_rx,comp_storage,comp_ota_check}.inc` |
+| `ota/` | `inflate.S`, `release.S`, `inplace.S`, `ota.S` → `ota/{ota_state,ota_helpers,ota_req,ota_fwstate}.inc` |
 | `ble/` | `p256.S`, `ble_crypto.S`, `att.S`, `smp.S` |
-| `proto/` | `mcrs_ext.S`, `region_room.S`, `timesync.S`, `bridge_net.S`, `storage_fs.S`, `sensors_gps_ui.S` |
+| `proto/` | `mcrs_ext.S`, `region_room.S`, `timesync.S`, `bridge_net.S`, `storage_fs.S`, `lpp_sensors.S`, `gps_nmea.S`, `ui_engine.S` → `ui/{ui_state,ui_canvas,ui_format,ui_render}.inc` |
 | `radio/` | `sx1262.S` (ARM & Xtensa), `lr2021.S` (RV32) |
 | `hal/` | MCU startup, clocks, SPI/I2C/UART/USB, flash/RNG, SoftDevice SVC (ARM) |
 | `app/` | `app_companion.S`, `app_repeater.S` (and optional `app_common.S` if extracted) |

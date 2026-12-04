@@ -98,7 +98,7 @@ def compile_c(arch: str, src: Path, obj: Path, defines=None):
 
 def assemble(arch: str, src: Path, obj: Path, defines=None):
     obj.parent.mkdir(parents=True, exist_ok=True)
-    inc = f"-I{ROOT / 'include'}"
+    inc = [f"-I{ROOT / 'include'}", f"-I{src.parent}"]
     defs = [f"-D{d}" for d in (defines or [])]
     if arch == "arm":
         cmd = [
@@ -106,7 +106,7 @@ def assemble(arch: str, src: Path, obj: Path, defines=None):
             "--target=thumbv7em-none-eabihf",
             "-mcpu=cortex-m4",
             "-mthumb",
-            inc,
+            *inc,
             *defs,
             "-c",
             src,
@@ -119,7 +119,7 @@ def assemble(arch: str, src: Path, obj: Path, defines=None):
             "--target=riscv32-unknown-none-elf",
             "-march=rv32imac",
             "-mabi=ilp32",
-            inc,
+            *inc,
             *defs,
             "-c",
             src,
@@ -129,7 +129,7 @@ def assemble(arch: str, src: Path, obj: Path, defines=None):
     elif arch == "xtensa":
         cmd = [
             XTENSA_GCC,
-            inc,
+            *inc,
             *defs,
             "-c",
             src,

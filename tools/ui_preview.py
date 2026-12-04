@@ -669,7 +669,7 @@ def run_isa_harness(arch: str, payload_asm: str, expected_bytes: int) -> bytes:
             obj_rm = BUILD_DIR / "rm_xtensa.o"
             toolchain.assemble("xtensa", ROOT / "arch" / "xtensa" / "core" / "radio_math.S", obj_rm)
             objs.insert(0, obj_rm)
-        toolchain.assemble(arch, ROOT / "arch" / arch / "proto" / "sensors_gps_ui.S", obj_sgu)
+        toolchain.assemble(arch, ROOT / "arch" / arch / "proto" / "ui_engine.S", obj_sgu)
         toolchain.assemble(arch, h_src, obj_har)
     finally:
         h_src.unlink(missing_ok=True)
