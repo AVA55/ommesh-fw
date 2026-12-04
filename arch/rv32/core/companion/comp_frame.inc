@@ -1218,6 +1218,8 @@ mc_companion_handle_frame:
     la      t0, g_comp_ts_dirty
     li      t4, 1
     sb      t4, 0(t0)
+    la      t0, g_comp_gps_dirty
+    sb      t4, 0(t0)
     j       .Lcomp_ok
 .Lscv_fg:
     li      t4, 6; bne t3, t4, .Lscv_fg_real

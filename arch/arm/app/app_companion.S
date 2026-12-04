@@ -39,6 +39,9 @@
     .equ BTN_OFF_IS_DOWN,       8
     .equ UI_SCREEN_TIMEOUT_MS,  60000
     .equ BATT_POLL_INTERVAL_MS, 60000
+    .equ UI_PREFS_FLASH_A,      0x0008C000
+    .equ UI_PREFS_FLASH_B,      0x0008D000
+    .equ UI_PREFS_MAGIC,        0x4955434D      /* "MCUI" LE */
 
     .bss
     .align 3
@@ -746,6 +749,41 @@ app_main:
     bl      mc_log_append_safe
 
 .Lcomp_id_ready:
+    /* Restore persisted UI/GPS preferences ("MCUI") from non-destructive pair 0x8C000/0x8D000 */
+    ldr     r0, =g_nrf_sim_flash_ptr
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lcomp_after_gps_nv
+    sub     sp, sp, #16
+    movs    r0, #8
+    str     r0, [sp, #0]
+    ldr     r0, =g_app_flash_ops
+    ldr     r1, =UI_PREFS_FLASH_A
+    ldr     r2, =UI_PREFS_FLASH_B
+    add     r3, sp, #8
+    bl      mc_storage_load_pair_safe
+    cmp     r0, #6
+    blt     1f
+    ldr     r0, [sp, #8]
+    ldr     r1, =UI_PREFS_MAGIC
+    cmp     r0, r1
+    bne     1f
+    ldrb    r0, [sp, #12]           /* version */
+    cmp     r0, #1
+    bne     1f
+    ldrb    r0, [sp, #13]           /* gps_en (0/1) */
+    ands    r0, r0, #1
+    ldr     r1, =g_comp_gps_en
+    strb    r0, [r1]
+    ldr     r1, =g_ui_gps_valid
+    cmp     r0, #0
+    ite     eq
+    moveq   r2, #0xFF
+    movne   r2, #0
+    strb    r2, [r1]
+1:  add     sp, sp, #16
+.Lcomp_after_gps_nv:
+
     /* Bring up real 2.4 GHz BLE (Nordic UART + LESC + MCRS Bonds) via SoftDevice S140!
      * (Safe no-op in QEMU sim or on boards without S140) */
     ldr     r0, =g_nrf_sim_flash_ptr
@@ -987,6 +1025,38 @@ app_main:
     bl      mc_storage_save_pair_safe
 2:  add     sp, sp, #16
 
+    /* Persist GPS enabled/disabled state to non-destructive flash pair 0x8C000/0x8D000 */
+    ldr     r0, =g_comp_gps_dirty
+    ldrb    r1, [r0]
+    cmp     r1, #0
+    beq     .Lcomp_after_gps_save
+    movs    r1, #0
+    strb    r1, [r0]
+    ldr     r1, =g_nrf_sim_flash_ptr
+    ldr     r1, [r1]
+    cmp     r1, #0
+    bne     .Lcomp_after_gps_save
+    sub     sp, sp, #16
+    ldr     r0, =UI_PREFS_MAGIC
+    str     r0, [sp, #8]
+    movs    r0, #1                  /* version = 1 */
+    strb    r0, [sp, #12]
+    ldr     r1, =g_comp_gps_en
+    ldrb    r0, [r1]
+    ands    r0, r0, #1
+    strb    r0, [sp, #13]
+    movs    r0, #0
+    strh    r0, [sp, #14]
+    movs    r0, #8
+    str     r0, [sp, #0]
+    ldr     r0, =g_app_flash_ops
+    ldr     r1, =UI_PREFS_FLASH_A
+    ldr     r2, =UI_PREFS_FLASH_B
+    add     r3, sp, #8
+    bl      mc_storage_save_pair_safe
+    add     sp, sp, #16
+.Lcomp_after_gps_save:
+
     /* Stream next contact frame if CMD_GET_CONTACTS iterator is active (paced to BLE TX FIFO!) */
     ldr     r0, =g_comp_reply_link
     ldr     r0, [r0]
@@ -1034,12 +1104,17 @@ app_main:
     strb    r2, [r1]
     movs    r2, #0
     strb    r2, [r3]
+    ldr     r1, =g_comp_gps_dirty
+    movs    r2, #1
+    strb    r2, [r1]
     b       2f
 .Lcomp_gps_on:
     movs    r2, #0
     strb    r2, [r1]
     movs    r2, #1
     strb    r2, [r3]
+    ldr     r1, =g_comp_gps_dirty
+    strb    r2, [r1]
     b       2f
 0:  cmp     r0, #6                  /* Long-press on page 5 (OTA -> "Проверить" / "Перезагрузка") */
     bne     1f

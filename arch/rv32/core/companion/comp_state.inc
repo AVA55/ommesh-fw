@@ -151,6 +151,8 @@ g_comp_tz_sec:          .word 0
 g_comp_ui_show_clock:   .byte 0
 .globl g_comp_ts_dirty
 g_comp_ts_dirty:        .byte 0
+.globl g_comp_gps_dirty
+g_comp_gps_dirty:       .byte 0
 .balign 4
 g_ota_chk_ctx:          .space 64
 

@@ -78,6 +78,7 @@
 .globl g_ui_gps_valid
 g_ui_gps_valid:     .byte 0
 .balign 4
+.Lcmp_gps_nv:       .space 8
 .Lcmp_raw:          .space 260
 .Lcmp_in_frame:     .space 260
 .Lcmp_out_frame:    .space 260
@@ -228,6 +229,51 @@ g_ui_gps_valid:     .byte 0
     la      a1, g_esp_flash_ops
     la      a4, g_app_ota_slot
     call    mc_companion_load_mcrs_flash
+    mv      t5, a0
+
+    /* Restore persisted GPS state ("MCUI") from g_esp_comp_base + 0xC000/+0xD000 */
+    la      t0, g_esp_sim_flash_ptr
+    lw      t0, 0(t0)
+    bnez    t0, .Lcp_after_gps_nv
+    la      t0, g_esp_comp_base
+    lw      t1, 0(t0)
+    beqz    t1, .Lcp_after_gps_nv
+    la      t0, g_esp_comp_size
+    lw      t2, 0(t0)
+    li      t3, 0xE000
+    bltu    t2, t3, .Lcp_after_gps_nv
+    addi    sp, sp, -16
+    sw      t5, 0(sp)
+    la      a0, g_esp_flash_ops
+    li      t3, 0xC000
+    add     a1, t1, t3
+    li      t3, 0xD000
+    add     a2, t1, t3
+    la      a3, .Lcmp_gps_nv
+    li      a4, 8
+    call    mc_storage_load_pair_safe
+    lw      t5, 0(sp)
+    addi    sp, sp, 16
+    li      t0, 6
+    blt     a0, t0, .Lcp_after_gps_nv
+    la      t1, .Lcmp_gps_nv
+    lw      t0, 0(t1)
+    li      t2, 0x4955434D          /* "MCUI" LE */
+    bne     t0, t2, .Lcp_after_gps_nv
+    lbu     t0, 4(t1)
+    li      t2, 1
+    bne     t0, t2, .Lcp_after_gps_nv
+    lbu     t0, 5(t1)
+    andi    t0, t0, 1
+    la      t2, g_comp_gps_en
+    sb      t0, 0(t2)
+    la      t2, g_ui_gps_valid
+    li      t3, 0xFF
+    beqz    t0, 1f
+    li      t3, 0
+1:  sb      t3, 0(t2)
+.Lcp_after_gps_nv:
+    mv      a0, t5
     beqz    a0, .Lcp_try_lfs
 
     /* Copy pinned ota_root / ota_owner policy into OtaSession.policy (+128) */
@@ -732,11 +778,16 @@ app_main:
     beq     t2, t4, .Lcmp_gps_on
     sb      t4, 0(t1)
     sb      zero, 0(t3)
+    la      t1, g_comp_gps_dirty
+    li      t4, 1
+    sb      t4, 0(t1)
     j       2f
 .Lcmp_gps_on:
     sb      zero, 0(t1)
     li      t4, 1
     sb      t4, 0(t3)
+    la      t1, g_comp_gps_dirty
+    sb      t4, 0(t1)
     j       2f
 0:  li      t2, 5
     bne     t0, t2, 1f
@@ -767,6 +818,39 @@ app_main:
     call    mc_ui_render
 
 .Lcmp_chk_sec:
+    /* Persist GPS enabled/disabled state if dirty */
+    la      t0, g_comp_gps_dirty
+    lbu     t1, 0(t0)
+    beqz    t1, .Lcmp_after_gps_save
+    sb      zero, 0(t0)
+    la      t0, g_esp_sim_flash_ptr
+    lw      t0, 0(t0)
+    bnez    t0, .Lcmp_after_gps_save
+    la      t0, g_esp_comp_base
+    lw      t1, 0(t0)
+    beqz    t1, .Lcmp_after_gps_save
+    la      t0, g_esp_comp_size
+    lw      t2, 0(t0)
+    li      t3, 0xE000
+    bltu    t2, t3, .Lcmp_after_gps_save
+    la      a3, .Lcmp_gps_nv
+    li      t0, 0x4955434D          /* "MCUI" LE */
+    sw      t0, 0(a3)
+    li      t0, 1
+    sb      t0, 4(a3)
+    la      t2, g_comp_gps_en
+    lbu     t0, 0(t2)
+    andi    t0, t0, 1
+    sb      t0, 5(a3)
+    sh      zero, 6(a3)
+    la      a0, g_esp_flash_ops
+    li      t3, 0xC000
+    add     a1, t1, t3
+    li      t3, 0xD000
+    add     a2, t1, t3
+    li      a4, 8
+    call    mc_storage_save_pair_safe
+.Lcmp_after_gps_save:
     mv      a0, s0
     call    mc_companion_ota_check_poll
     la      t2, g_comp_screen_dirty

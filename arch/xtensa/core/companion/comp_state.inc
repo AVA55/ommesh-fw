@@ -166,6 +166,7 @@ g_comp_ota_owners:      .space 128
     .global g_comp_tz_sec
     .global g_comp_ui_show_clock
     .global g_comp_ts_dirty
+    .global g_comp_gps_dirty
     .global g_comp_screen_mode
     .global g_comp_screen_dirty
     .global g_comp_gps_en
@@ -176,6 +177,7 @@ g_comp_ui_show_clock:   .byte 0
 g_comp_screen_mode:     .byte 0
 g_comp_screen_dirty:    .byte 0
 g_comp_ts_dirty:        .byte 0
+g_comp_gps_dirty:       .byte 0
 g_comp_fw_chan:         .byte 0
 g_ui_ota_chk:           .byte 0
 g_ui_adv_feedback:      .byte 0

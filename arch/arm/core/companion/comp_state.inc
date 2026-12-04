@@ -148,6 +148,8 @@ g_comp_autoadd_cfg:     .byte 0
 g_comp_ui_show_clock:   .byte 0
     .global g_comp_ts_dirty
 g_comp_ts_dirty:        .byte 0
+    .global g_comp_gps_dirty
+g_comp_gps_dirty:       .byte 0
     .balign 4
     .global g_comp_tz_sec
 g_comp_tz_sec:          .word 0

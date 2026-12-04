@@ -1351,6 +1351,8 @@ mc_companion_handle_frame:
 52: ldr     r1, =g_comp_ts_dirty
     movs    r0, #1
     strb    r0, [r1]
+    ldr     r1, =g_comp_gps_dirty
+    strb    r0, [r1]
     b       .Lcmp_ok
 
 .Lscv_chk_led:

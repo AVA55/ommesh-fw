@@ -1134,6 +1134,8 @@ mc_companion_handle_frame:
     movi    a10, g_comp_ts_dirty
     movi    a13, 1
     s8i     a13, a10, 0
+    movi    a10, g_comp_gps_dirty
+    s8i     a13, a10, 0
     j       .Lcmd_ok
 
 .Lscv_chk_scr:

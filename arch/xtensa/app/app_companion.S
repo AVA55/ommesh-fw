@@ -99,6 +99,7 @@ g_nmea_len:     .space 4
     .global g_ui_gps_valid
 g_ui_gps_valid: .byte 0
     .align 4
+g_gps_nv_buf:   .space 8
 
     .text
 
@@ -187,7 +188,47 @@ comp_phase2_boot:
     movi    a11, g_esp_flash_ops
     movi    a14, g_nvm_stage
     call8   mc_companion_load_mcrs_flash
-    beqz    a10, .Lcpb_try_lfs
+    mov     a6, a10
+
+    /* Restore persisted GPS state ("MCUI") from g_esp_comp_base + 0xC000/+0xD000 */
+    movi    a4, g_esp_sim_flash_ptr
+    l32i    a4, a4, 0
+    bnez    a4, .Lcpb_after_gps_nv
+    movi    a4, g_esp_comp_base
+    l32i    a5, a4, 0
+    beqz    a5, .Lcpb_after_gps_nv
+    movi    a4, g_esp_comp_size
+    l32i    a4, a4, 0
+    movi    a8, 0xE000
+    bltu    a4, a8, .Lcpb_after_gps_nv
+    movi    a10, g_esp_flash_ops
+    movi    a8, 0xC000
+    add     a11, a5, a8
+    movi    a8, 0xD000
+    add     a12, a5, a8
+    movi    a13, g_gps_nv_buf
+    movi    a14, 8
+    call8   mc_storage_load_pair_safe
+    movi    a8, 6
+    blt     a10, a8, .Lcpb_after_gps_nv
+    movi    a4, g_gps_nv_buf
+    l32i    a8, a4, 0
+    movi    a9, 0x4955434D          /* "MCUI" LE */
+    bne     a8, a9, .Lcpb_after_gps_nv
+    l8ui    a8, a4, 4
+    movi    a9, 1
+    bne     a8, a9, .Lcpb_after_gps_nv
+    l8ui    a8, a4, 5
+    extui   a8, a8, 0, 1
+    movi    a9, g_comp_gps_en
+    s8i     a8, a9, 0
+    movi    a9, g_ui_gps_valid
+    movi    a10, 0xFF
+    beqz    a8, 1f
+    movi    a10, 0
+1:  s8i     a10, a9, 0
+.Lcpb_after_gps_nv:
+    beqz    a6, .Lcpb_try_lfs
 
     /* Copy pinned ota_root / ota_owner policy into g_ota_sess + 8 */
     movi    a4, g_comp_ota_policy
@@ -393,10 +434,14 @@ comp_poll_ui_gps:
     beq     a9, a11, .Lcpg_gps_on
     s8i     a11, a8, 0
     movi    a11, 0; s8i a11, a10, 0
+    movi    a10, g_comp_gps_dirty
+    movi    a11, 1; s8i a11, a10, 0
     j       2f
 .Lcpg_gps_on:
     movi    a11, 0; s8i a11, a8, 0
     movi    a11, 1; s8i a11, a10, 0
+    movi    a10, g_comp_gps_dirty
+    s8i     a11, a10, 0
     j       2f
 0:  movi    a9, 0x16
     bne     a8, a9, 1f
@@ -454,6 +499,43 @@ comp_poll_ui_gps:
     call8   comp_refresh_ui
 
 .Lcpg_gps:
+    /* Persist GPS enabled/disabled state if dirty */
+    movi    a4, g_comp_gps_dirty
+    l8ui    a5, a4, 0
+    beqz    a5, .Lcpg_nmea
+    movi    a5, 0
+    s8i     a5, a4, 0
+    movi    a4, g_esp_sim_flash_ptr
+    l32i    a4, a4, 0
+    bnez    a4, .Lcpg_nmea
+    movi    a4, g_esp_comp_base
+    l32i    a5, a4, 0
+    beqz    a5, .Lcpg_nmea
+    movi    a4, g_esp_comp_size
+    l32i    a4, a4, 0
+    movi    a8, 0xE000
+    bltu    a4, a8, .Lcpg_nmea
+    movi    a4, g_gps_nv_buf
+    movi    a8, 0x4955434D          /* "MCUI" LE */
+    s32i    a8, a4, 0
+    movi    a8, 1
+    s8i     a8, a4, 4
+    movi    a9, g_comp_gps_en
+    l8ui    a8, a9, 0
+    extui   a8, a8, 0, 1
+    s8i     a8, a4, 5
+    movi    a8, 0
+    s16i    a8, a4, 6
+    movi    a10, g_esp_flash_ops
+    movi    a8, 0xC000
+    add     a11, a5, a8
+    movi    a8, 0xD000
+    add     a12, a5, a8
+    mov     a13, a4
+    movi    a14, 8
+    call8   mc_storage_save_pair_safe
+
+.Lcpg_nmea:
     /* Parse buffered NMEA sentence (#48 coherent UTC) */
     movi    a4, g_nmea_len
     l32i    a5, a4, 0
