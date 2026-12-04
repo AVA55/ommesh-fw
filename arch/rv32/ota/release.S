@@ -56,6 +56,7 @@
     .equ RP_OFF_BOARD,      16
     .equ RP_OFF_ROLE,       17
     .equ RP_OFF_MIN_CTR,    20
+    .equ OTA_ERR_NOT_OWNER, 15
 
     .section .rodata.release, "a", @progbits
     .balign 4
@@ -422,7 +423,7 @@ mc_release_verify_envelope:
 .Lrve_sig_done:
     /* 5. Enforce trust policy, target board/role, and anti-downgrade */
     beqz s7, .Lrve_untrusted
-    beqz s8, .Lrve_untrusted
+    beqz s8, .Lrve_not_owner
 
     lbu  t0, RM_OFF_BOARD(s3)
     lbu  t1, RP_OFF_BOARD(s2)
@@ -444,6 +445,10 @@ mc_release_verify_envelope:
 
 .Lrve_untrusted:
     li   a0, OTA_ERR_UNTRUSTED
+    j    .Lrve_ret
+
+.Lrve_not_owner:
+    li   a0, OTA_ERR_NOT_OWNER
     j    .Lrve_ret
 
 .Lrve_wrong_target:

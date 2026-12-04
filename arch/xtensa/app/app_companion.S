@@ -34,6 +34,7 @@
 .equ GPS_STATE_SIZE,            44
 .equ UI_STATE_SIZE,             48
 .equ NVM_STAGE_SIZE,            8192
+.equ OTA_WORK_BUF_SIZE,         278528
 
     .section .rodata
     .align 4
@@ -74,6 +75,7 @@ g_seed:         .space 32
 g_rx_state:     .space 4            /* 0=wait '<', 1=len_lo, 2=len_hi, 3=body */
 g_rx_expect:    .space 4
 g_rx_idx:       .space 4
+g_rx_last_ms:   .space 4
 
 /* Phase 2 Subsystem State */
 g_fwstate:      .space FW_STATE_SIZE
@@ -93,6 +95,8 @@ g_nmea_buf:     .space 96
 g_nmea_len:     .space 4
 g_oled_fb:      .space 1024
 g_nvm_stage:    .space NVM_STAGE_SIZE
+    .align 4
+g_ota_work_buf: .space OTA_WORK_BUF_SIZE
 
     .text
 
@@ -263,7 +267,16 @@ comp_phase2_boot:
     /* a2 = node */
     entry   sp, 48
 
-    /* 1. 3-boot trial rollback (#29) & reset record */
+    /* 1. ESP32 dual-slot otadata + OtaTrial 3-boot rollback check (#29) */
+    call8   hal_esp_ota_init
+    call8   hal_esp_ota_boot_trial
+    movi    a8, 2
+    bne     a10, a8, .Lcpb_fws_chk
+    movi    a10, g_crash
+    movi    a11, CRASH_OTA_ROLLBACK
+    movi    a12, 0; movi a13, 0; movi a14, 2; movi a15, 1
+    call8   mc_crash_record
+.Lcpb_fws_chk:
     movi    a10, g_fwstate
     call8   mc_fwstate_boot_trial
     movi    a10, g_crash
@@ -271,19 +284,61 @@ comp_phase2_boot:
     movi    a12, 0; movi a13, 0; movi a14, 1; movi a15, 28
     call8   mc_crash_record
 
-    /* 2. Init OTA engine */
-    movi    a10, g_ota_sess
-    movi    a11, .Lcomp_ota_vt
-    movi    a12, g_nvm_stage
-    call8   mc_ota_init
+    /* Retain inplace plan symbol link */
+    movi    a10, g_nvm_stage
+    movi    a11, 0
+    call8   comp_ota_activate
 
-    /* 3. Clean-boot LittleFS v1 key migration or hardware TRNG keypair */
+    /* 2. Init OTA engine wired to real ESP32 SPI/QEMU dual-slot vtable */
+    movi    a10, g_ota_sess
+    movi    a11, g_esp_ota_vt
+    movi    a12, 0
+    call8   mc_ota_init
+    movi    a4, g_ota_sess
+    movi    a8, 2                   /* MCRS_ROLE_COMPANION */
+    s8i     a8, a4, 25
+    movi    a8, g_ota_work_buf
+    s32i    a8, a4, 112
+    movi    a8, OTA_WORK_BUF_SIZE
+    s32i    a8, a4, 116
+
+    /* Default RTC epoch before MCRS load */
+    movi    a8, 1735689600
+    s32i    a8, a2, NODE_OFF_RTC_SEC
+
+    /* 3. Load MCRS blobs + MCLG contacts from ESP32 companion partition */
+    movi    a4, g_esp_comp_base
+    l32i    a12, a4, 0
+    movi    a4, g_esp_comp_size
+    l32i    a13, a4, 0
+    mov     a10, a2
+    movi    a11, g_esp_flash_ops
+    movi    a14, g_nvm_stage
+    call8   mc_companion_load_mcrs_flash
+    beqz    a10, .Lcpb_try_lfs
+
+    /* Copy pinned ota_root / ota_owner policy into g_ota_sess + 8 */
+    movi    a4, g_comp_ota_policy
+    movi    a5, g_ota_sess + 8
+    l32i    a8, a4, 0;  s32i a8, a5, 0
+    l32i    a8, a4, 4;  s32i a8, a5, 4
+    l32i    a8, a4, 8;  s32i a8, a5, 8
+    l32i    a8, a4, 12; s32i a8, a5, 12
+    j       .Lcpb_key_ok
+
+.Lcpb_try_lfs:
+    /* Clean-boot LittleFS v1 key migration or hardware TRNG keypair */
+    movi    a4, g_esp_sim_flash_ptr
+    l32i    a4, a4, 0
+    bnez    a4, .Lcpb_trng_key
     movi    a10, 0x3C000020
     movi    a11, 1024
     addi    a12, a2, NODE_OFF_PUB_KEY
     addi    a13, a2, NODE_OFF_PRV_KEY
     call8   mc_lfs_read_upstream_key
     bnez    a10, .Lcpb_key_ok
+
+.Lcpb_trng_key:
 
     movi    a10, g_seed
     movi    a11, 32
@@ -518,10 +573,11 @@ app_main:
     mov     a10, a4
     call8   comp_phase2_boot
 
-    /* Init SX1262 and display */
+    /* Init SX1262, confirm ESP32 trial boot, and update display */
     movi    a10, NODE_OFF_RADIO
     add     a10, a4, a10
     call8   sx1262_init
+    call8   hal_esp_ota_confirm
 
     mov     a10, a4
     call8   hal_display_status
@@ -653,7 +709,35 @@ app_main:
     /* 2. Poll host serial for MeshCore v14 / MCRS v3 / OTA / BLE frames ('<' len_lo len_hi body...) */
 .Lcomp_poll_host:
     call8   hal_serial_read_byte
-    bltz    a10, .Lcomp_loop
+    bgez    a10, .Lcomp_got_byte
+
+    /* 400 ms inter-byte timeout resets torn '<' parser state */
+    movi    a6, g_rx_state
+    l32i    a7, a6, 0
+    beqz    a7, .Lcomp_idle_iter
+    l32i    a8, a4, NODE_OFF_UPTIME_MS
+    movi    a9, g_rx_last_ms
+    l32i    a9, a9, 0
+    sub     a8, a8, a9
+    movi    a9, 400
+    bltu    a8, a9, .Lcomp_idle_iter
+    movi    a8, 0
+    s32i    a8, a6, 0
+
+.Lcomp_idle_iter:
+    /* Stream pending CMD_GET_CONTACTS frames when serial RX idle */
+    movi    a10, g_out_frame
+    call8   mc_companion_poll_iter_frame
+    beqz    a10, .Lcomp_loop
+    mov     a11, a10
+    movi    a10, g_out_frame
+    call8   hal_serial_write
+    j       .Lcomp_loop
+
+.Lcomp_got_byte:
+    l32i    a8, a4, NODE_OFF_UPTIME_MS
+    movi    a9, g_rx_last_ms
+    s32i    a8, a9, 0
 
     movi    a6, g_rx_state
     l32i    a7, a6, 0
@@ -727,19 +811,44 @@ app_main:
     l32i    a9, sp, 4
     addi    a6, a9, -3              /* body_len */
 
-    /* Dispatch 0xF0..0xF6 binary OTA frames -> mc_ota_handle_req */
+    /* Dispatch 0xF0..0xF6 binary OTA frames -> mc_ota_handle_req (reply starts with req_type) */
     movi    a10, REQ_TYPE_OTA_BEGIN
     bltu    a8, a10, .Lcomp_chk_ble_frame
     movi    a10, REQ_TYPE_OTA_MANIFEST
     bltu    a10, a8, .Lcomp_chk_ble_frame
+    movi    a9, g_out_frame
+    s8i     a8, a9, 3
     movi    a10, g_ota_sess
     mov     a11, a8                 /* req_type */
     addi    a12, a7, 4              /* payload */
     addi    a13, a6, -1             /* payload_len */
-    movi    a14, g_out_frame + 3
-    movi    a15, 256
+    movi    a14, g_out_frame + 4
+    movi    a15, 255
     call8   mc_ota_handle_req
-    j       .Lcomp_emit_framed
+    beqz    a10, .Lcomp_ota_chk_reb
+    addi    a10, a10, 1
+    movi    a7, g_out_frame
+    movi    a8, COMP_FRAME_OUT
+    s8i     a8, a7, 0
+    s8i     a10, a7, 1
+    extui   a8, a10, 8, 8
+    s8i     a8, a7, 2
+    addi    a11, a10, 3
+    mov     a10, a7
+    call8   hal_serial_write
+.Lcomp_ota_chk_reb:
+    movi    a8, g_esp_ota_reboot_req
+    l32i    a9, a8, 0
+    beqz    a9, .Lcomp_loop
+    movi    a9, 0
+    s32i    a9, a8, 0
+    movi    a8, g_esp_sim_flash_ptr
+    l32i    a8, a8, 0
+    bnez    a8, .Lcomp_loop
+    movi    a10, 100
+    call8   hal_delay_ms
+    call8   hal_reboot
+    j       .Lcomp_loop
 
 .Lcomp_chk_ble_frame:
     /* Dispatch BLE ATT (0xE4), SMP (0xE6), RPA match (0xE7) bridged frames */

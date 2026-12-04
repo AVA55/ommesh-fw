@@ -127,7 +127,10 @@
 
     .equ OTA_MAX_CHUNKS,    4096
     .equ OTA_MAX_SECTORS,   512
+    .equ OTA_ERR_NOT_OWNER, 15
+    .equ OTA_ERR_NO_ROOT,   16
     .equ OTA_ERR_INSTALLED, 17
+    .set OTA_ERR_NO_ROLLBACK_SPACE, 18
     .equ OTA_FLAG_STAGED_OK, (1 << 16)
     .equ OTA_DEFAULT_SCRATCH_SZ, 65536
 
@@ -163,9 +166,11 @@ mc_mcrs_meta:
     .byte MCRS_ROLE_REPEATER
 #endif
     .byte 0                     /* reserved */
-    .word 1                     /* release counter */
+    .word 0                     /* release counter (0 = local) */
     .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_LED | MCRS_CAP_TIMESYNC | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
-    .asciz "0.9.0-dev.28-asm"
+    .byte 11
+    .ascii "v1.18.0-asm"
+    .byte 0
     .balign 4
     .size mc_mcrs_meta, .-mc_mcrs_meta
 
@@ -202,7 +207,11 @@ mc_ota_init:
 
     li   t0, MCRS_BOARD_XIAO_C6
     sb   t0, OTA_POL_BOARD(a0)
+#ifdef ROLE_COMPANION
+    li   t0, MCRS_ROLE_COMPANION
+#else
     li   t0, MCRS_ROLE_REPEATER
+#endif
     sb   t0, OTA_POL_ROLE(a0)
 
     la   t0, ota_default_scratch
@@ -998,13 +1007,21 @@ mc_ota_handle_req:
     addi s7, s7, 1
     bnez t0, 2b
 
-    /* running_len (u32) + running_sha8 (8B): zeroes if unknown */
-    li   a1, 0
+    /* running_len (u32) + running_sha8 (8B): probe ESP 0xE9 / NRF trailer via read_running */
+    addi sp, sp, -48
+    sw   zero, 0(sp)
+    sw   zero, 4(sp)
+    mv   a0, s0
+    mv   a1, sp
+    call ota_probe_running_rv32
+    mv   s7, a0
+    mv   a1, s7
     jal  ra, .Linfo_put_u32
-    li   a1, 0
+    lw   a1, 0(sp)
     jal  ra, .Linfo_put_u32
-    li   a1, 0
+    lw   a1, 4(sp)
     jal  ra, .Linfo_put_u32
+    addi sp, sp, 48
 
     /* board (u8), role (u8), min_counter (u32 LE), num_roots (u8), num_owners (u8) */
     bgeu s6, s5, .Linfo_done
@@ -1123,6 +1140,177 @@ mc_ota_handle_req:
     addi sp, sp, 64
     ret
     .size mc_ota_handle_req, .-mc_ota_handle_req
+
+/* ============================================================================
+ * Internal: ota_probe_running_rv32(OtaSession *s, u8 *out_sha8) -> u32 run_len
+ * ============================================================================ */
+    .section .text.ota_helpers, "ax", @progbits
+    .balign 4
+    .type ota_probe_running_rv32, @function
+ota_probe_running_rv32:
+    addi sp, sp, -464
+    sw   ra,  0(sp)
+    sw   s0,  4(sp)
+    sw   s1,  8(sp)
+    sw   s2, 12(sp)
+    sw   s3, 16(sp)
+    sw   s4, 20(sp)
+    sw   s5, 24(sp)
+    sw   s6, 28(sp)
+    /* sp+40..147: sha256_ctx (108B), sp+148..179: digest[32], sp+180..435: buf[256] */
+    mv   s0, a0                 /* s */
+    mv   s1, a1                 /* out_sha8 */
+
+    lw   s2, OTA_VT(s0)
+    beqz s2, .Lprr_none
+    lw   t0, VT_RUN_CAP(s2)
+    beqz t0, .Lprr_none
+    lw   t1, VT_READ_RUN(s2)
+    beqz t1, .Lprr_none
+
+    lw   a0, OTA_CTX(s0)
+    jalr ra, t0, 0
+    mv   s3, a0                 /* run_cap */
+    li   t0, 64
+    bltu s3, t0, .Lprr_none
+
+    lw   t0, VT_FORMAT(s2)
+    bnez t0, .Lprr_nrf
+
+    /* ESP (0xE9): parse header + segment lengths */
+    lw   t0, VT_READ_RUN(s2)
+    lw   a0, OTA_CTX(s0)
+    li   a1, 0
+    addi a2, sp, 180
+    li   a3, 24
+    jalr ra, t0, 0
+    beqz a0, .Lprr_none
+
+    lbu  t0, 180(sp)
+    li   t1, OTA_ESP_IMAGE_MAGIC
+    bne  t0, t1, .Lprr_none
+
+    lbu  s4, 181(sp)            /* seg_count */
+    lbu  s5, 203(sp)            /* hdr[23] hash_appended */
+    li   s6, 24                 /* off */
+.Lprr_seg:
+    beqz s4, .Lprr_seg_done
+    addi t0, s6, 8
+    bgtu t0, s3, .Lprr_none
+    lw   t0, VT_READ_RUN(s2)
+    lw   a0, OTA_CTX(s0)
+    mv   a1, s6
+    addi a2, sp, 180
+    li   a3, 8
+    jalr ra, t0, 0
+    beqz a0, .Lprr_none
+    lbu  t0, 184(sp)
+    lbu  t1, 185(sp)
+    lbu  t2, 186(sp)
+    lbu  t3, 187(sp)
+    slli t1, t1, 8
+    slli t2, t2, 16
+    slli t3, t3, 24
+    or   t0, t0, t1
+    or   t2, t2, t3
+    or   t0, t0, t2             /* seg_len */
+    addi s6, s6, 8
+    sub  t1, s3, s6
+    bgtu t0, t1, .Lprr_none
+    add  s6, s6, t0
+    addi s4, s4, -1
+    j    .Lprr_seg
+
+.Lprr_seg_done:
+    srli s6, s6, 4
+    addi s6, s6, 1
+    slli s6, s6, 4
+    li   t0, 1
+    bne  s5, t0, 1f
+    addi s6, s6, 32
+1:  bgtu s6, s3, .Lprr_none
+    j    .Lprr_hash
+
+.Lprr_nrf:
+    addi s4, s3, -64            /* max_off */
+    li   s5, 0                  /* off */
+.Lprr_nrf_lp:
+    bgtu s5, s4, .Lprr_none
+    lw   t0, VT_READ_RUN(s2)
+    lw   a0, OTA_CTX(s0)
+    mv   a1, s5
+    addi a2, sp, 180
+    li   a3, 64
+    jalr ra, t0, 0
+    beqz a0, .Lprr_none
+    lw   t0, 180(sp)
+    li   t1, 0x5352434D         /* "MCRS" */
+    bne  t0, t1, .Lprr_nrf_nx
+    lw   t0, 184(sp)
+    li   t1, 0x46524E2D         /* "-NRF" */
+    bne  t0, t1, .Lprr_nrf_nx
+    lw   t0, 188(sp)
+    bne  t0, s5, .Lprr_nrf_nx
+    lw   t0, 192(sp)
+    lw   t1, VT_LOAD_ADDR(s2)
+    bne  t0, t1, .Lprr_nrf_nx
+    lw   t0, 196(sp)
+    lw   t1, VT_CHIP_ID(s2)
+    bne  t0, t1, .Lprr_nrf_nx
+    addi s6, s5, 64
+    j    .Lprr_hash
+.Lprr_nrf_nx:
+    addi s5, s5, 4
+    j    .Lprr_nrf_lp
+
+.Lprr_hash:
+    addi a0, sp, 40
+    call mc_sha256_init
+    li   s4, 0
+.Lprr_hlp:
+    bgeu s4, s6, .Lprr_hfin
+    sub  s5, s6, s4
+    li   t0, 256
+    bleu s5, t0, 2f
+    mv   s5, t0
+2:  lw   t0, VT_READ_RUN(s2)
+    lw   a0, OTA_CTX(s0)
+    mv   a1, s4
+    addi a2, sp, 180
+    mv   a3, s5
+    jalr ra, t0, 0
+    beqz a0, .Lprr_none
+    addi a0, sp, 40
+    addi a1, sp, 180
+    mv   a2, s5
+    call mc_sha256_update
+    add  s4, s4, s5
+    j    .Lprr_hlp
+.Lprr_hfin:
+    addi a0, sp, 40
+    addi a1, sp, 148
+    call mc_sha256_final
+    lw   t0, 148(sp)
+    sw   t0, 0(s1)
+    lw   t0, 152(sp)
+    sw   t0, 4(s1)
+    mv   a0, s6
+    j    .Lprr_ret
+
+.Lprr_none:
+    li   a0, 0
+.Lprr_ret:
+    lw   ra,  0(sp)
+    lw   s0,  4(sp)
+    lw   s1,  8(sp)
+    lw   s2, 12(sp)
+    lw   s3, 16(sp)
+    lw   s4, 20(sp)
+    lw   s5, 24(sp)
+    lw   s6, 28(sp)
+    addi sp, sp, 464
+    ret
+    .size ota_probe_running_rv32, .-ota_probe_running_rv32
 
 /* ============================================================================
  * Internal: ota_check_running_sha256(OtaSession *s, u32 len, const u8 *exp32)

@@ -55,6 +55,8 @@ SECTIONS
     {
         _rodata_start = .;
         *(.rodata .rodata.*)
+        . = ALIGN(4);
+        KEEP(*(.mcrs .mcrs.*))
         . = ALIGN(16);
         _rodata_end = .;
     } > drom_seg

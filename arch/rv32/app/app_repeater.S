@@ -29,6 +29,9 @@
 /* Phase 2 state sizes & offsets */
 .equ OTA_STRUCT_SIZE,           1872
 .equ OTA_COMMITTED,             12
+.equ OTA_POLICY,                128
+.equ OTA_POL_ROLE,              145
+.equ OTA_WORK_BUF_SIZE,         229376
 .equ FWS_SIZE,                  16
 .equ FWS_TRIAL_SLOT,            0
 .equ FWS_NO_TRIAL,              0xFF
@@ -66,6 +69,9 @@
 .Lrep_banner_end:
 .Lrep_default_name: .asciz "XIAO-C6-Rptr"
 .Lrep_admin_pass:   .asciz "password"
+.Lrep_fw_brand:     .asciz "meshcore-asm"
+.Lrep_model_str:    .asciz "Xiao-C6"
+.Lrep_ver_str:      .asciz "v1.18.0-asm"
 .Lrep_crlf:         .ascii "\r\n"
 
 .Lrep_cmd_room_dot: .ascii "room."
@@ -153,6 +159,8 @@
 .Lrep_nvm_flash:    .space NVM_ARENA_SIZE
 .Lrep_ota_slot:     .space OTA_SLOT_SIZE
 .Lrep_inplace_plan: .space INPLACE_PLAN_CAP
+.balign 4
+g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
 
 /* ============================================================================
  * Small helpers + Board FlashOps & OtaTargetVtable backends
@@ -400,11 +408,57 @@
     call    hal_serial_write
 
 .Lrp_init_ota:
-    la      a0, .Lrep_ota_sess
-    la      a1, .Lrep_ota_vt
-    la      a2, .Lrep_ota_slot
-    call    mc_ota_init
+    call    hal_esp_ota_init
+    call    hal_esp_ota_boot_trial
+    li      t1, 2
+    bne     a0, t1, .Lrp_esp_trial_done
+    la      a0, .Lrep_crash_log
+    li      a1, CRASH_OTA_ROLLBACK
+    li      a2, 0
+    li      a3, 0
+    li      a4, 2
+    li      a5, 1
+    call    mc_crash_record
+.Lrp_esp_trial_done:
 
+    la      a0, .Lrep_ota_sess
+    la      a1, g_esp_ota_vt
+    li      a2, 0
+    call    mc_ota_init
+    la      t0, .Lrep_ota_sess
+    li      t1, MCRS_ROLE_REPEATER
+    sb      t1, OTA_POL_ROLE(t0)
+    la      t1, g_ota_work_buf
+    li      t2, 1848
+    add     t3, t0, t2
+    sw      t1, 0(t3)
+    li      t1, OTA_WORK_BUF_SIZE
+    sw      t1, 4(t3)
+
+    /* Load MCRS blobs (Identity, Clock+journal, Prefs, ACL) from ESP32 meshcore partition */
+    la      t0, g_esp_mc_base
+    lw      a2, 0(t0)
+    mv      a0, s0
+    la      a1, g_esp_flash_ops
+    la      a3, .Lrep_ota_slot
+    call    mc_repeater_load_mcrs_flash
+    beqz    a0, .Lrp_try_lfs
+
+    /* Copy pinned ota_root / ota_owner policy into OtaSession.policy (+128) */
+    la      t0, g_rptr_ota_policy
+    la      t1, (.Lrep_ota_sess + OTA_POLICY)
+    lw      t2, 0(t0)
+    sw      t2, 0(t1)
+    lw      t2, 4(t0)
+    sw      t2, 4(t1)
+    lw      t2, 8(t0)
+    sw      t2, 8(t1)
+    lw      t2, 12(t0)
+    sw      t2, 12(t1)
+    li      a0, 1
+    j       .Lrp_pre_ret
+
+.Lrp_try_lfs:
     /* Upstream LittleFS v1 key migration */
     la      a0, .Lrep_nvm_flash
     li      a1, NVM_ARENA_SIZE
@@ -412,6 +466,7 @@
     addi    a3, s0, NODE_OFF_PRV_KEY
     call    mc_lfs_read_upstream_key
 
+.Lrp_pre_ret:
     lw      ra, 12(sp)
     lw      s0, 8(sp)
     addi    sp, sp, 16
@@ -503,6 +558,7 @@
     call    mc_storage_save_pair_safe
 
 .Lrp2_ui:
+    call    hal_esp_ota_confirm
     la      t0, .Lrep_ui_state
     li      t1, 60000
     sw      t1, UI_TIMEOUT(t0)
@@ -863,25 +919,72 @@
     j       .Lrdb_send_v14
 
 .Lrdb_chk_ota:
-    /* 2. OTA requests (0xF0..0xF6) */
+    /* 2. OTA requests (0xF0..0xF6) — reply body starts with req_type */
     li      t4, REQ_TYPE_OTA_BEGIN
-    bltu    t3, t4, .Lrdb_chk_att
+    bltu    t3, t4, .Lrdb_chk_devq
     li      t4, REQ_TYPE_OTA_MANIFEST
-    bgtu    t3, t4, .Lrdb_chk_att
+    bgtu    t3, t4, .Lrdb_chk_devq
+    la      t4, (.Lrep_bin_out + 3)
+    sb      t3, 0(t4)
     la      a0, .Lrep_ota_sess
     mv      a1, t3
     addi    a2, t2, 1
     addi    a3, s1, -1
-    la      a4, (.Lrep_bin_out + 3)
-    li      a5, 256
+    addi    a4, t4, 1
+    li      a5, 255
     call    mc_ota_handle_req
-    mv      s1, a0
+    blez    a0, .Lrdb_ota_post
+    addi    a0, a0, 1
+    call    .Lrdb_send_v14
+.Lrdb_ota_post:
     la      t0, .Lrep_ota_sess
     lw      t0, OTA_COMMITTED(t0)
-    beqz    t0, .Lrdb_send_s1
+    beqz    t0, .Lrdb_done
     call    .Lrep_ota_plan_and_backoff
-.Lrdb_send_s1:
-    mv      a0, s1
+    la      t0, g_esp_ota_reboot_req
+    lw      t1, 0(t0)
+    beqz    t1, .Lrdb_done
+    sw      zero, 0(t0)
+    la      t0, g_esp_sim_flash_ptr
+    lw      t0, 0(t0)
+    bnez    t0, .Lrdb_done
+    li      a0, 100
+    call    hal_delay_ms
+    call    hal_reboot
+    j       .Lrdb_done
+
+.Lrdb_chk_devq:
+    /* 2b. CMD_DEVICE_QUERY (22) -> 82B RESP_CODE_DEVICE_INFO (13) */
+    li      t4, CMD_DEVICE_QUERY
+    bne     t3, t4, .Lrdb_chk_att
+    la      t4, (.Lrep_bin_out + 3)
+    li      t0, 82
+    mv      t1, t4
+1:  sb      zero, 0(t1)
+    addi    t1, t1, 1
+    addi    t0, t0, -1
+    bnez    t0, 1b
+    li      t0, RESP_CODE_DEVICE_INFO
+    sb      t0, 0(t4)
+    li      t0, 14
+    sb      t0, 1(t4)
+    li      t0, 100
+    sb      t0, 2(t4)
+    li      t0, 8
+    sb      t0, 3(t4)
+    addi    a0, t4, 8
+    la      a1, .Lrep_fw_brand
+    li      a2, 12
+    call    .Lrep_memcpy
+    la      a0, (.Lrep_bin_out + 3 + 20)
+    la      a1, .Lrep_model_str
+    li      a2, 40
+    call    .Lrep_strcpy
+    la      a0, (.Lrep_bin_out + 3 + 60)
+    la      a1, .Lrep_ver_str
+    li      a2, 20
+    call    .Lrep_strcpy
+    li      a0, 82
     j       .Lrdb_send_v14
 
 .Lrdb_chk_att:
@@ -987,22 +1090,7 @@ app_main:
     call    hal_millis
     mv      s4, a0                      /* s4 = last_sec_ms */
 
-    /* Boot OTA state + crash log + upstream LittleFS key migration */
-    mv      a0, s0
-    call    .Lrep_phase2_pre_id
-    bnez    a0, .Lrep_id_ready
-
-    /* Generate Ed25519 identity from hardware TRNG */
-    la      a0, .Lrep_seed
-    li      a1, MC_SEED_SIZE
-    call    hal_rng_fill
-    la      a0, .Lrep_seed
-    addi    a1, s0, NODE_OFF_PRV_KEY
-    addi    a2, s0, NODE_OFF_PUB_KEY
-    call    mc_ed25519_from_seed
-
-.Lrep_id_ready:
-    /* Initialize default name & admin password */
+    /* Initialize default name, admin password, RadioParams, and NodeState FIRST (before MCRS load) */
     addi    a0, s0, NODE_OFF_NAME
     la      a1, .Lrep_default_name
     li      a2, 32
@@ -1013,7 +1101,6 @@ app_main:
     li      a2, 16
     call    .Lrep_strcpy
 
-    /* Initialize RadioParams */
     li      t0, DEFAULT_FREQ_HZ
     sw      t0, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s0)
     li      t0, DEFAULT_BW_HZ
@@ -1032,7 +1119,6 @@ app_main:
     sb      t0, (NODE_OFF_RADIO + RCFG_OFF_SW_HI)(s0)
     sb      zero, (NODE_OFF_RADIO + RCFG_OFF_SW_LO)(s0)
 
-    /* Initialize NodeState metadata */
     li      t0, DEFAULT_EPOCH
     sw      t0, NODE_OFF_RTC_SEC(s0)
     li      t0, MC_ADV_TYPE_REPEATER
@@ -1045,6 +1131,22 @@ app_main:
     sb      t0, NODE_OFF_BOARD_ID(s0)
     li      t0, (NODE_FLAG_REPEAT_EN | NODE_FLAG_ADVERT_PENDING)
     sh      t0, NODE_OFF_FLAGS(s0)
+
+    /* Boot ESP32 otadata/trial rollback + MCRS flash load / LittleFS migration */
+    mv      a0, s0
+    call    .Lrep_phase2_pre_id
+    bnez    a0, .Lrep_id_ready
+
+    /* Generate Ed25519 identity from hardware TRNG */
+    la      a0, .Lrep_seed
+    li      a1, MC_SEED_SIZE
+    call    hal_rng_fill
+    la      a0, .Lrep_seed
+    addi    a1, s0, NODE_OFF_PRV_KEY
+    addi    a2, s0, NODE_OFF_PUB_KEY
+    call    mc_ed25519_from_seed
+
+.Lrep_id_ready:
 
     /* Print startup banner */
     la      a0, .Lrep_banner
@@ -1066,6 +1168,10 @@ app_main:
     sw      a0, NODE_OFF_UPTIME_MS(s0)
 
     /* Poll active-low GPIO9 BOOT button for UI navigation */
+    la      t0, g_esp_sim_flash_ptr
+    lw      t0, 0(t0)
+    bnez    t0, .Lrep_chk_sec
+
     li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
     srli    t1, t1, PIN_BOOT

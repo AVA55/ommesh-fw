@@ -37,12 +37,14 @@
 .equ GPS_STATE_SIZE,            44
 .equ UI_STATE_SIZE,             48
 .equ NVM_STAGE_SIZE,            8192
+.equ OTA_WORK_BUF_SIZE,         278528
 
     .section .rodata
     .align 4
 .Lrep_banner:   .ascii "\r\nMeshCore-ASM Xtensa Repeater v1.18.0-asm (Phase 2) ready\r\n"
 .equ REP_BANNER_LEN, 60
 .Lrep_crlf:     .ascii "\r\n"
+.Lrep_fw_brand: .asciz "meshcore-asm"
 .Lrep_fw_ver:   .asciz "v1.18.0-asm"
 .Lrep_jwt_aud:  .asciz "mqtt.letsmesh.net"
 .Lrep_mq_topic: .ascii "meshcore/status"
@@ -109,6 +111,12 @@ g_nmea_buf:     .space 96
 g_nmea_len:     .space 4
 g_oled_fb:      .space 1024
 g_nvm_stage:    .space NVM_STAGE_SIZE
+g_bin_in:       .space 264
+g_bin_out:      .space 264
+g_bin_len:      .space 4
+g_bin_exp:      .space 4
+    .align 4
+g_ota_work_buf: .space OTA_WORK_BUF_SIZE
 
     .text
 
@@ -289,7 +297,16 @@ rep_phase2_boot:
     /* a2 = node */
     entry   sp, 48
 
-    /* 1. 3-boot trial rollback check (#29) & boot reset record */
+    /* 1. ESP32 dual-slot otadata + OtaTrial 3-boot rollback check (#29) */
+    call8   hal_esp_ota_init
+    call8   hal_esp_ota_boot_trial
+    movi    a8, 2
+    bne     a10, a8, .Lrpb_fws_chk
+    movi    a10, g_crash
+    movi    a11, CRASH_OTA_ROLLBACK
+    movi    a12, 0; movi a13, 0; movi a14, 2; movi a15, 1
+    call8   mc_crash_record
+.Lrpb_fws_chk:
     movi    a10, g_fwstate
     call8   mc_fwstate_boot_trial
     movi    a10, g_crash
@@ -300,19 +317,59 @@ rep_phase2_boot:
     movi    a15, 28
     call8   mc_crash_record
 
-    /* 2. Init OTA engine with ESP32-S3 target vtable */
-    movi    a10, g_ota_sess
-    movi    a11, .Lrep_ota_vt
-    movi    a12, g_nvm_stage
-    call8   mc_ota_init
+    /* Retain inplace plan symbol link */
+    movi    a10, g_nvm_stage
+    movi    a11, 0
+    call8   rep_ota_activate
 
-    /* 3. Clean-boot identity migration from LittleFS v1 `_main.id` or TRNG */
+    /* 2. Init OTA engine wired to real ESP32 SPI/QEMU dual-slot vtable */
+    movi    a10, g_ota_sess
+    movi    a11, g_esp_ota_vt
+    movi    a12, 0
+    call8   mc_ota_init
+    movi    a4, g_ota_sess
+    movi    a8, 1                   /* MCRS_ROLE_REPEATER */
+    s8i     a8, a4, 25
+    movi    a8, g_ota_work_buf
+    s32i    a8, a4, 112
+    movi    a8, OTA_WORK_BUF_SIZE
+    s32i    a8, a4, 116
+
+    /* Default RTC epoch + admin password before MCRS load */
+    movi    a8, 1735689600
+    s32i    a8, a2, NODE_OFF_RTC_SEC
+
+    /* 3. Load MCRS blobs (Identity, Clock+journal, Prefs, ACL) from ESP32 meshcore partition */
+    movi    a4, g_esp_mc_base
+    l32i    a12, a4, 0
+    mov     a10, a2
+    movi    a11, g_esp_flash_ops
+    movi    a13, g_nvm_stage
+    call8   mc_repeater_load_mcrs_flash
+    beqz    a10, .Lrpb_try_lfs
+
+    /* Copy pinned ota_root / ota_owner policy into g_ota_sess + 8 */
+    movi    a4, g_rptr_ota_policy
+    movi    a5, g_ota_sess + 8
+    l32i    a8, a4, 0;  s32i a8, a5, 0
+    l32i    a8, a4, 4;  s32i a8, a5, 4
+    l32i    a8, a4, 8;  s32i a8, a5, 8
+    l32i    a8, a4, 12; s32i a8, a5, 12
+    j       .Lrpb_key_ok
+
+.Lrpb_try_lfs:
+    /* Clean-boot identity migration from LittleFS v1 `_main.id` or TRNG */
+    movi    a4, g_esp_sim_flash_ptr
+    l32i    a4, a4, 0
+    bnez    a4, .Lrpb_trng_key
     movi    a10, 0x3C000020         /* probe flash image */
     movi    a11, 1024
     addi    a12, a2, NODE_OFF_PUB_KEY
     addi    a13, a2, NODE_OFF_PRV_KEY
     call8   mc_lfs_read_upstream_key
     bnez    a10, .Lrpb_key_ok
+
+.Lrpb_trng_key:
 
     movi    a10, g_seed
     movi    a11, 32
@@ -616,10 +673,11 @@ app_main:
     mov     a10, a4
     call8   rep_phase2_boot
 
-    /* Initialize SX1262 LoRa radio */
+    /* Initialize SX1262 LoRa radio and confirm ESP32 trial boot */
     movi    a10, NODE_OFF_RADIO
     add     a10, a4, a10
     call8   sx1262_init
+    call8   hal_esp_ota_confirm
 
     /* Print startup banner and broadcast initial advert */
     movi    a10, .Lrep_banner
@@ -784,13 +842,190 @@ app_main:
     mov     a10, a4
     call8   hal_display_status
 
-    /* 2. Poll serial console for CLI / OTA / MCRS / BLE frames */
+    /* 2. Poll serial console for '<' binary v14 frames + CLI / OTA / MCRS / BLE frames */
 .Lrep_poll_cli:
     call8   hal_serial_read_byte
     bltz    a10, .Lrep_loop
 
+    /* Check active '<' binary frame state first */
+    movi    a8, g_bin_len
+    l32i    a9, a8, 0
+    bnez    a9, .Lrep_bin_rx
+
     movi    a6, g_cli_pos
     l32i    a7, a6, 0
+    bnez    a7, .Lrep_cli_byte
+
+    movi    a9, COMP_FRAME_IN       /* '<' */
+    bne     a10, a9, .Lrep_cli_byte
+    movi    a9, g_bin_in
+    s8i     a10, a9, 0
+    movi    a9, 1
+    s32i    a9, a8, 0
+    movi    a8, g_bin_exp
+    movi    a9, 3
+    s32i    a9, a8, 0
+    j       .Lrep_loop
+
+.Lrep_bin_rx:
+    movi    a6, (COMP_MAX_FRAME_SIZE + 3)
+    bgeu    a9, a6, .Lrep_bin_rst
+    movi    a6, g_bin_in
+    add     a7, a6, a9
+    s8i     a10, a7, 0
+    addi    a9, a9, 1
+    s32i    a9, a8, 0
+    movi    a7, 3
+    bne     a9, a7, .Lrep_bin_chk
+    l8ui    a7, a6, 1
+    l8ui    a10, a6, 2
+    slli    a10, a10, 8
+    or      a7, a7, a10
+    beqz    a7, .Lrep_bin_rst
+    movi    a10, COMP_MAX_FRAME_SIZE
+    bltu    a10, a7, .Lrep_bin_rst
+    addi    a7, a7, 3
+    movi    a10, g_bin_exp
+    s32i    a7, a10, 0
+    j       .Lrep_loop
+
+.Lrep_bin_chk:
+    movi    a10, g_bin_exp
+    l32i    a7, a10, 0
+    bltu    a9, a7, .Lrep_loop
+    movi    a7, 0
+    s32i    a7, a8, 0
+    s32i    a7, a10, 0
+
+    /* Dispatch complete '<' frame in g_bin_in (total len = a9, body_len = a9 - 3) */
+    addi    a7, a9, -3
+    movi    a6, g_bin_in + 3
+    l8ui    a8, a6, 0
+
+    /* Binary OTA 0xF0..0xF6 (reply body starts with req_type) */
+    movi    a10, REQ_TYPE_OTA_BEGIN
+    bltu    a8, a10, .Lrep_bin_chk_mcrs
+    movi    a10, REQ_TYPE_OTA_MANIFEST
+    bltu    a10, a8, .Lrep_bin_chk_mcrs
+    movi    a9, g_bin_out
+    s8i     a8, a9, 3
+    movi    a10, g_ota_sess
+    mov     a11, a8
+    addi    a12, a6, 1
+    addi    a13, a7, -1
+    movi    a14, g_bin_out + 4
+    movi    a15, 255
+    call8   mc_ota_handle_req
+    beqz    a10, .Lrep_bin_ota_reb
+    addi    a10, a10, 1
+    movi    a7, g_bin_out
+    movi    a8, COMP_FRAME_OUT
+    s8i     a8, a7, 0
+    s8i     a10, a7, 1
+    extui   a8, a10, 8, 8
+    s8i     a8, a7, 2
+    addi    a11, a10, 3
+    mov     a10, a7
+    call8   hal_serial_write
+.Lrep_bin_ota_reb:
+    movi    a8, g_esp_ota_reboot_req
+    l32i    a9, a8, 0
+    beqz    a9, .Lrep_loop
+    movi    a9, 0
+    s32i    a9, a8, 0
+    movi    a8, g_esp_sim_flash_ptr
+    l32i    a8, a8, 0
+    bnez    a8, .Lrep_loop
+    movi    a10, 100
+    call8   hal_delay_ms
+    call8   hal_reboot
+    j       .Lrep_loop
+
+.Lrep_bin_chk_mcrs:
+    movi    a10, MCRS_OPCODE
+    bne     a8, a10, .Lrep_bin_chk_devq
+    mov     a10, a4
+    mov     a11, a6
+    mov     a12, a7
+    movi    a13, g_bin_out + 3
+    movi    a14, 256
+    call8   mc_mcrs_handle_cmd
+    j       .Lrep_bin_emit
+
+.Lrep_bin_chk_devq:
+    movi    a10, CMD_DEVICE_QUERY
+    bne     a8, a10, .Lrep_loop
+    movi    a7, g_bin_out + 3
+    movi    a8, 0
+    movi    a9, 82
+1:  s8i     a8, a7, 0
+    addi    a7, a7, 1
+    addi    a9, a9, -1
+    bnez    a9, 1b
+    movi    a7, g_bin_out + 3
+    movi    a8, RESP_CODE_DEVICE_INFO
+    s8i     a8, a7, 0
+    movi    a8, 14
+    s8i     a8, a7, 1
+    movi    a8, 100
+    s8i     a8, a7, 2
+    movi    a8, 8
+    s8i     a8, a7, 3
+    /* Copy "meshcore-asm" at +8 */
+    movi    a8, .Lrep_fw_brand
+    addi    a9, a7, 8
+    movi    a10, 12
+2:  l8ui    a11, a8, 0
+    s8i     a11, a9, 0
+    addi    a8, a8, 1
+    addi    a9, a9, 1
+    addi    a10, a10, -1
+    bnez    a10, 2b
+    /* Copy board name at +20 */
+    l32i    a8, a5, BCFG_OFF_NAME_PTR
+    addi    a9, a7, 20
+    movi    a10, 39
+3:  beqz    a10, 4f
+    l8ui    a11, a8, 0
+    beqz    a11, 4f
+    s8i     a11, a9, 0
+    addi    a8, a8, 1
+    addi    a9, a9, 1
+    addi    a10, a10, -1
+    j       3b
+4:  /* Copy "v1.18.0-asm" at +60 */
+    movi    a8, .Lrep_fw_ver
+    addi    a9, a7, 60
+    movi    a10, 11
+5:  l8ui    a11, a8, 0
+    s8i     a11, a9, 0
+    addi    a8, a8, 1
+    addi    a9, a9, 1
+    addi    a10, a10, -1
+    bnez    a10, 5b
+    movi    a10, 82
+
+.Lrep_bin_emit:
+    beqz    a10, .Lrep_loop
+    movi    a7, g_bin_out
+    movi    a8, COMP_FRAME_OUT
+    s8i     a8, a7, 0
+    s8i     a10, a7, 1
+    extui   a8, a10, 8, 8
+    s8i     a8, a7, 2
+    addi    a11, a10, 3
+    mov     a10, a7
+    call8   hal_serial_write
+    j       .Lrep_loop
+
+.Lrep_bin_rst:
+    movi    a7, 0
+    s32i    a7, a8, 0
+    movi    a8, g_bin_exp
+    s32i    a7, a8, 0
+    j       .Lrep_loop
+
+.Lrep_cli_byte:
     movi    a8, '\r'
     beq     a10, a8, .Lrep_exec_cli
     movi    a8, '\n'

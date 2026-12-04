@@ -60,6 +60,7 @@
 .equ RPOL_OFF_BOARD,            16
 .equ RPOL_OFF_ROLE,             17
 .equ RPOL_OFF_MIN_COUNTER,      20
+.equ OTA_ERR_NOT_OWNER,         15
 
     .section .rodata
     .align 4
@@ -395,7 +396,7 @@ mc_release_verify_envelope:
     l32i    a8, sp, 128             /* root_ok */
     beqz    a8, .Lve_untrusted
     l32i    a8, sp, 132             /* owner_ok */
-    beqz    a8, .Lve_untrusted
+    beqz    a8, .Lve_not_owner
 
     /* 7. Check board & role match */
     l32i    a4, sp, 152             /* pol */
@@ -421,6 +422,10 @@ mc_release_verify_envelope:
 
 .Lve_untrusted:
     movi    a2, OTA_ERR_UNTRUSTED
+    retw.n
+
+.Lve_not_owner:
+    movi    a2, OTA_ERR_NOT_OWNER
     retw.n
 
 .Lve_wrong_target:

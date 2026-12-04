@@ -98,19 +98,27 @@ def to_uf2(regions, family):
     return bytes(out)
 
 
+def data_region(arg):
+    path, _, addr = arg.rpartition("@")
+    data = open(path, "rb").read()
+    return int(addr, 0), data + b"\xff" * (-len(data) % PAYLOAD)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("elf")
     ap.add_argument("uf2")
     ap.add_argument("--bin", dest="bin_out")
     ap.add_argument("--family", type=lambda x: int(x, 0), default=NRF52840_FAMILY)
+    ap.add_argument("--data", action="append", default=[], metavar="FILE@ADDR", help="Additional flash region for UF2")
     ap.add_argument("--zero-crc", action="store_true", help="Pad so Nordic CRC-16 of image == 0x0000")
     args = ap.parse_args()
 
     segs = load_segments(args.elf)
     assert segs, "No PT_LOAD segments in ELF"
     img, start = flat_image(segs, zero_crc=args.zero_crc)
-    uf2 = to_uf2([(start, img)], args.family)
+    extra = [data_region(d) for d in args.data]
+    uf2 = to_uf2([(start, img)] + extra, args.family)
     open(args.uf2, "wb").write(uf2)
     if args.bin_out:
         open(args.bin_out, "wb").write(img)

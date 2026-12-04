@@ -35,6 +35,8 @@ SECTIONS
     {
         *(.rodata .rodata.*)
         . = ALIGN(4);
+        KEEP(*(.mcrs .mcrs.*))
+        . = ALIGN(4);
     } > FLASH :flash
 
     .data : ALIGN(4)

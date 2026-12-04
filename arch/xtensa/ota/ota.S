@@ -67,13 +67,13 @@
  *   u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms)
  * ============================================================================ */
 
-#if defined(BOARD_HELTEC_V4)
+#if defined(TARGET_BOARD_HELTEC_V4)
 .equ MCRS_META_BOARD,           1
-#elif defined(BOARD_HELTEC_V3)
+#elif defined(TARGET_BOARD_HELTEC_V3)
 .equ MCRS_META_BOARD,           2
-#elif defined(BOARD_HELTEC_PAPER)
+#elif defined(TARGET_BOARD_HELTEC_PAPER)
 .equ MCRS_META_BOARD,           6
-#elif defined(BOARD_T3S3)
+#elif defined(TARGET_BOARD_T3S3)
 .equ MCRS_META_BOARD,           8
 #else
 .equ MCRS_META_BOARD,           1
@@ -157,7 +157,10 @@
 .equ FW_ROLLBACK_SELECTED,      0xFE
 .equ FW_MAX_TRIAL_BOOTS,        3
 
+.equ OTA_ERR_NOT_OWNER,         15
+.equ OTA_ERR_NO_ROOT,           16
 .equ OTA_ERR_INSTALLED,         17
+.set OTA_ERR_NO_ROLLBACK_SPACE, 18
 .equ OTA_MAX_CHUNKS_BMP,        4096
 .equ OTA_MAX_SECTORS_BMP,       512
 .equ OTA_DEFAULT_SCRATCH_SZ,    32768
@@ -750,6 +753,265 @@
     movi    a2, OTA_ERR_BAD_IMAGE
     retw.n
     .size .Lota_verify_image, .-.Lota_verify_image
+
+
+/* ============================================================================
+ * Internal: i32 .Lota_bsdiff_stream_run(OtaSession *s=a2, const u8 *patch=a3,
+ *                                       u32 patch_len=a4, u8 *new_out=a5,
+ *                                       u32 new_cap=a6)
+ *   Streams old image bytes directly via s->vt->read_running into new_out
+ *   without requiring old_buf in RAM (supports 100KB..1.5MB base images!).
+ * ============================================================================ */
+    .section .rodata
+    .align 4
+.Lota_bs40_magic:
+    .ascii "BSDIFF40"
+    .text
+
+    .align 4
+    .type .Lota_bsdiff_stream_run, @function
+.Lota_bsdiff_stream_run:
+    entry   sp, 96
+    l32i    a8, a2, OS_OFF_VT
+    beqz    a8, .Lbss_err
+    l32i    a9, a8, VT_OFF_READ_RUN
+    beqz    a9, .Lbss_err
+    s32i    a8, sp, 0               /* vt */
+    l32i    a9, a2, OS_OFF_CTX
+    s32i    a9, sp, 4               /* ctx */
+    l32i    a9, a2, OS_OFF_BASE_LEN
+    s32i    a9, sp, 8               /* old_len */
+    s32i    a5, sp, 12              /* new_out */
+    s32i    a6, sp, 16              /* new_cap */
+    movi    a8, 0
+    s32i    a8, sp, 20              /* old_pos = 0 */
+    s32i    a8, sp, 24              /* new_pos = 0 */
+
+    bltui   a4, 32, .Lbss_mode_raw
+    movi    a8, .Lota_bs40_magic
+    movi    a9, 0
+.Lbss_chk_mag:
+    add     a10, a3, a9
+    add     a11, a8, a9
+    l8ui    a10, a10, 0
+    l8ui    a11, a11, 0
+    bne     a10, a11, .Lbss_mode_raw
+    addi    a9, a9, 1
+    bltui   a9, 8, .Lbss_chk_mag
+
+    /* BSDIFF40 32-byte header */
+    addi    a10, a3, 12
+    call8   .Lota_u32_le
+    bnez    a10, .Lbss_err
+    addi    a10, a3, 8
+    call8   .Lota_u32_le
+    mov     a2, a10                 /* ctrl_len */
+
+    addi    a10, a3, 20
+    call8   .Lota_u32_le
+    bnez    a10, .Lbss_err
+    addi    a10, a3, 16
+    call8   .Lota_u32_le
+    mov     a5, a10                 /* diff_len */
+
+    addi    a10, a3, 28
+    call8   .Lota_u32_le
+    bnez    a10, .Lbss_err
+    addi    a10, a3, 24
+    call8   .Lota_u32_le
+    mov     a7, a10                 /* target_new_size */
+
+    l32i    a8, sp, 16
+    bltu    a8, a7, .Lbss_err
+    addi    a8, a4, -32
+    bltu    a8, a2, .Lbss_err
+    sub     a8, a8, a2
+    bltu    a8, a5, .Lbss_err
+
+    addi    a9, a3, 32
+    s32i    a9, sp, 28              /* ctrl_ptr */
+    add     a9, a9, a2
+    s32i    a9, sp, 32              /* ctrl_end */
+    s32i    a9, sp, 36              /* diff_ptr */
+    add     a9, a9, a5
+    s32i    a9, sp, 40              /* diff_end */
+    s32i    a9, sp, 44              /* extra_ptr */
+    add     a9, a3, a4
+    s32i    a9, sp, 48              /* extra_end */
+    movi    a8, 1
+    s32i    a8, sp, 52              /* is_bsdiff40 = 1 */
+    s32i    a7, sp, 56              /* limit */
+    j       .Lbss_loop
+
+.Lbss_mode_raw:
+    s32i    a3, sp, 28              /* ctrl_ptr = patch */
+    add     a8, a3, a4
+    s32i    a8, sp, 32              /* ctrl_end */
+    movi    a8, 0
+    s32i    a8, sp, 52              /* is_bsdiff40 = 0 */
+    s32i    a6, sp, 56              /* limit = new_cap */
+
+.Lbss_loop:
+    l32i    a4, sp, 28              /* ctrl_ptr */
+    l32i    a5, sp, 32              /* ctrl_end */
+    l32i    a8, sp, 52
+    beqz    a8, .Lbss_raw_cond
+    l32i    a9, sp, 24
+    l32i    a10, sp, 56
+    beq     a9, a10, .Lbss_done
+    j       .Lbss_need_24
+.Lbss_raw_cond:
+    beq     a4, a5, .Lbss_done
+
+.Lbss_need_24:
+    sub     a8, a5, a4
+    movi    a9, 24
+    bltu    a8, a9, .Lbss_err
+
+    addi    a10, a4, 4
+    call8   .Lota_u32_le
+    bnez    a10, .Lbss_err
+    mov     a10, a4
+    call8   .Lota_u32_le
+    mov     a2, a10                 /* a2 = mix */
+
+    addi    a10, a4, 12
+    call8   .Lota_u32_le
+    bnez    a10, .Lbss_err
+    addi    a10, a4, 8
+    call8   .Lota_u32_le
+    mov     a3, a10                 /* a3 = copy */
+
+    addi    a10, a4, 20
+    call8   .Lota_u32_le
+    mov     a6, a10                 /* a6 = seek_hi */
+    addi    a10, a4, 16
+    call8   .Lota_u32_le
+    mov     a7, a10                 /* a7 = seek_lo */
+
+    addi    a4, a4, 24
+    s32i    a4, sp, 28
+
+    l32i    a8, sp, 56              /* limit */
+    l32i    a9, sp, 24              /* new_pos */
+    sub     a8, a8, a9
+    bltu    a8, a2, .Lbss_err
+    sub     a8, a8, a2
+    bltu    a8, a3, .Lbss_err
+
+    l32i    a8, sp, 8               /* old_len */
+    l32i    a9, sp, 20              /* old_pos */
+    sub     a8, a8, a9
+    bltu    a8, a2, .Lbss_err
+
+    l32i    a8, sp, 52
+    beqz    a8, .Lbss_raw_ptrs
+
+    l32i    a10, sp, 36             /* diff_ptr */
+    l32i    a11, sp, 40             /* diff_end */
+    sub     a12, a11, a10
+    bltu    a12, a2, .Lbss_err
+    add     a11, a10, a2
+    s32i    a11, sp, 36
+
+    l32i    a11, sp, 44             /* extra_ptr */
+    l32i    a12, sp, 48             /* extra_end */
+    sub     a13, a12, a11
+    bltu    a13, a3, .Lbss_err
+    add     a12, a11, a3
+    s32i    a12, sp, 44
+    j       .Lbss_apply
+
+.Lbss_raw_ptrs:
+    l32i    a10, sp, 28             /* diff_src */
+    l32i    a12, sp, 32             /* patch_end */
+    sub     a13, a12, a10
+    bltu    a13, a2, .Lbss_err
+    sub     a13, a13, a2
+    bltu    a13, a3, .Lbss_err
+    add     a11, a10, a2            /* extra_src */
+    add     a12, a11, a3
+    s32i    a12, sp, 28
+
+.Lbss_apply:
+    s32i    a10, sp, 60             /* diff_src */
+    s32i    a11, sp, 64             /* extra_src */
+    beqz    a2, .Lbss_mix_done
+
+    /* Read old[old_pos .. old_pos + mix] directly into new_out + new_pos */
+    l32i    a8, sp, 12              /* new_out */
+    l32i    a9, sp, 24              /* new_pos */
+    add     a12, a8, a9             /* dst */
+    l32i    a10, sp, 4              /* ctx */
+    l32i    a11, sp, 20             /* old_pos */
+    mov     a13, a2                 /* mix */
+    l32i    a8, sp, 0               /* vt */
+    l32i    a8, a8, VT_OFF_READ_RUN
+    callx8  a8
+    beqz    a10, .Lbss_err
+
+    l32i    a8, sp, 12
+    l32i    a9, sp, 24
+    add     a8, a8, a9              /* dst */
+    l32i    a10, sp, 60             /* diff_src */
+    mov     a14, a2
+.Lbss_mix_lp:
+    l8ui    a15, a8, 0
+    l8ui    a4, a10, 0
+    add     a15, a15, a4
+    s8i     a15, a8, 0
+    addi    a10, a10, 1
+    addi    a8, a8, 1
+    addi    a14, a14, -1
+    bnez    a14, .Lbss_mix_lp
+
+.Lbss_mix_done:
+    l32i    a13, sp, 20
+    add     a13, a13, a2            /* old_pos += mix */
+    l32i    a9, sp, 24
+    add     a9, a9, a2              /* new_pos += mix */
+
+    beqz    a3, .Lbss_copy_done
+    l32i    a8, sp, 12
+    add     a8, a8, a9              /* dst = new_out + new_pos */
+    l32i    a11, sp, 64             /* extra_src */
+    mov     a14, a3
+.Lbss_copy_lp:
+    l8ui    a15, a11, 0
+    s8i     a15, a8, 0
+    addi    a11, a11, 1
+    addi    a8, a8, 1
+    addi    a14, a14, -1
+    bnez    a14, .Lbss_copy_lp
+
+.Lbss_copy_done:
+    add     a9, a9, a3              /* new_pos += copy */
+    s32i    a9, sp, 24
+
+    extui   a14, a6, 31, 1
+    slli    a6, a6, 1
+    srli    a6, a6, 1
+    bnez    a6, .Lbss_err
+    l32i    a8, sp, 8               /* old_len */
+    bnez    a14, .Lbss_seek_neg
+    sub     a15, a8, a13
+    bltu    a15, a7, .Lbss_err
+    add     a13, a13, a7
+    j       .Lbss_seek_ok
+.Lbss_seek_neg:
+    bltu    a13, a7, .Lbss_err
+    sub     a13, a13, a7
+.Lbss_seek_ok:
+    s32i    a13, sp, 20
+    j       .Lbss_loop
+
+.Lbss_done:
+    l32i    a2, sp, 24
+    retw.n
+.Lbss_err:
+    movi    a2, -1
+    retw.n
+    .size .Lota_bsdiff_stream_run, .-.Lota_bsdiff_stream_run
 
 
 /* ============================================================================
@@ -1663,50 +1925,80 @@ mc_ota_handle_req:
     j       .Lcom_verify
 
 .Lcom_delta:
-    /* ZLIB + DELTA: partition scratch into comp | old | new | patch */
-    l32i    a4, sp, 60              /* comp_buf */
+    /* ZLIB + DELTA:
+     *   1) Inflate comp_buf into comp_buf + comp_sz (using all remaining scratch).
+     *   2) Shift decompressed patch down to scratch_buf[0..patch_len] (reclaiming comp_sz).
+     *   3) Place new_buf at scratch_buf + align4(patch_len).
+     *   4) If old_sz fits in remaining scratch, read old_buf and call mc_bsdiff_apply;
+     *      otherwise stream old directly via .Lota_bsdiff_stream_run! */
+    l32i    a4, sp, 60              /* scratch_buf / comp_buf */
     l32i    a5, sp, 64              /* scratch_cap */
     l32i    a7, sp, 68              /* comp_sz */
-    l32i    a6, a2, OS_OFF_BASE_LEN
-    addi    a8, a6, 3
-    movi    a9, -4
-    and     a8, a8, a9              /* old_sz */
-    l32i    a3, a2, OS_OFF_RAW_SIZE
-    addi    a10, a3, 3
-    and     a10, a10, a9            /* new_sz */
+    bgeu    a7, a5, .Lcom_too_large
 
-    add     a11, a7, a8
-    add     a11, a11, a10           /* used = comp_sz + old_sz + new_sz */
-    bgeu    a11, a5, .Lcom_too_large
+    add     a12, a4, a7             /* temp patch_buf = scratch_buf + comp_sz */
+    sub     a13, a5, a7             /* patch_cap = scratch_cap - comp_sz */
+    s32i    a12, sp, 80
 
-    add     a6, a4, a7              /* old_buf */
-    add     a7, a6, a8              /* new_buf */
-    add     a12, a4, a11            /* patch_buf */
-    sub     a13, a5, a11            /* patch_cap */
-    s32i    a6, sp, 72              /* old_buf */
-    s32i    a7, sp, 76              /* new_buf */
-    s32i    a12, sp, 80             /* patch_buf */
-
-    /* Decompress zlib patch into patch_buf */
     mov     a10, a4                 /* comp_buf */
     l32i    a11, a2, OS_OFF_SIZE
-    /* a12 = patch_buf, a13 = patch_cap */
     call8   mc_zlib_decompress
     bltz    a10, .Lcom_bad_img
     s32i    a10, sp, 84             /* patch_len */
 
-    /* Read running base image into old_buf */
+    /* Move decompressed patch down from scratch_buf + comp_sz to scratch_buf */
+    l32i    a4, sp, 60              /* dst = scratch_buf */
+    l32i    a8, sp, 80              /* src = scratch_buf + comp_sz */
+    mov     a9, a10                 /* count = patch_len */
+    beqz    a9, .Lcom_d_mv_done
+.Lcom_d_mv:
+    l8ui    a11, a8, 0
+    s8i     a11, a4, 0
+    addi    a8, a8, 1
+    addi    a4, a4, 1
+    addi    a9, a9, -1
+    bnez    a9, .Lcom_d_mv
+.Lcom_d_mv_done:
+    l32i    a4, sp, 60
+    s32i    a4, sp, 80              /* patch_buf = scratch_buf */
+
+    /* Align patch_len to 4 -> new_buf = scratch_buf + patch_aligned */
+    addi    a8, a10, 3
+    movi    a9, -4
+    and     a8, a8, a9              /* patch_aligned */
+
     l32i    a2, sp, 32
+    l32i    a3, a2, OS_OFF_RAW_SIZE
+    addi    a10, a3, 3
+    and     a10, a10, a9            /* new_sz */
+
+    l32i    a5, sp, 64              /* scratch_cap */
+    bltu    a5, a8, .Lcom_too_large
+    sub     a11, a5, a8             /* rem after patch */
+    bltu    a11, a10, .Lcom_too_large
+
+    add     a7, a4, a8              /* new_buf */
+    s32i    a7, sp, 76
+    sub     a11, a11, a10           /* rem after patch + new */
+
+    l32i    a6, a2, OS_OFF_BASE_LEN
+    addi    a12, a6, 3
+    and     a12, a12, a9            /* old_sz */
+    bltu    a11, a12, .Lcom_d_stream
+
+    /* Fast path: old_sz fits in RAM -> read old_buf and call mc_bsdiff_apply */
+    add     a6, a7, a10             /* old_buf = new_buf + new_sz */
+    s32i    a6, sp, 72
+
     l32i    a10, a2, OS_OFF_CTX
     movi    a11, 0
-    l32i    a12, sp, 72             /* old_buf */
+    mov     a12, a6                 /* old_buf */
     l32i    a13, a2, OS_OFF_BASE_LEN
     l32i    a8, a2, OS_OFF_VT
     l32i    a8, a8, VT_OFF_READ_RUN
     callx8  a8
     beqz    a10, .Lcom_flash_err
 
-    /* Apply bsdiff patch: old_buf + patch_buf -> new_buf */
     l32i    a2, sp, 32
     l32i    a10, sp, 72             /* old */
     l32i    a11, a2, OS_OFF_BASE_LEN
@@ -1717,7 +2009,21 @@ mc_ota_handle_req:
     call8   mc_bsdiff_apply
     l32i    a8, a2, OS_OFF_RAW_SIZE
     bne     a10, a8, .Lcom_bad_img
+    j       .Lcom_d_write
 
+.Lcom_d_stream:
+    /* Streaming path: read old directly via vt->read_running into new_out */
+    l32i    a2, sp, 32
+    mov     a10, a2                 /* s */
+    l32i    a11, sp, 80             /* patch */
+    l32i    a12, sp, 84             /* patch_len */
+    l32i    a13, sp, 76             /* new_out */
+    l32i    a14, a2, OS_OFF_RAW_SIZE
+    call8   .Lota_bsdiff_stream_run
+    l32i    a8, a2, OS_OFF_RAW_SIZE
+    bne     a10, a8, .Lcom_bad_img
+
+.Lcom_d_write:
     /* Write patched new image to target offset 0 */
     l32i    a10, a2, OS_OFF_VT
     l32i    a11, a2, OS_OFF_CTX
@@ -2126,7 +2432,7 @@ mc_fwpull_next_backoff_ms:
  * .mcrs ELF Metadata Section — exported in every firmware ELF image
  * Non-alloc metadata record (never disturbs ESP32-S3 memory map / esptool).
  * ============================================================================ */
-    .section .mcrs, "", @progbits
+    .section .mcrs, "a", @progbits
     .align 4
     .global mc_mcrs_elf_meta
 mc_mcrs_elf_meta:

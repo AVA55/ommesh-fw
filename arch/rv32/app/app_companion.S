@@ -26,7 +26,11 @@
 /* Phase 2 state sizes & offsets */
 .equ OTA_STRUCT_SIZE,           1872
 .equ OTA_COMMITTED,             12
+.equ OTA_POLICY,                128
 .equ OTA_POL_ROLE,              145
+.equ OTA_SCRATCH_BUF,           1848
+.equ OTA_SCRATCH_CAP,           1852
+.equ OTA_WORK_BUF_SIZE,         229376
 .equ FWS_SIZE,                  16
 .equ FWS_TRIAL_SLOT,            0
 .equ FWS_NO_TRIAL,              0xFF
@@ -109,7 +113,10 @@
 .Lcmp_fb1024:       .space 1024
 .Lcmp_nvm_flash:    .space NVM_ARENA_SIZE
 .Lcmp_ota_slot:     .space OTA_SLOT_SIZE
+.Lcmp_rx_last_ms:   .word 0
 .Lcmp_inplace_plan: .space INPLACE_PLAN_CAP
+.balign 4
+g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
 
 /* ============================================================================
  * Small helpers + Board FlashOps & OtaTargetVtable backends
@@ -343,20 +350,66 @@
     li      a2, 256
     call    mc_crash_format
 
+    call    hal_esp_ota_init
+    call    hal_esp_ota_boot_trial
+    li      t1, 2
+    bne     a0, t1, .Lcp_esp_trial_done
+    la      a0, .Lcmp_crash_log
+    li      a1, CRASH_OTA_ROLLBACK
+    li      a2, 0
+    li      a3, 0
+    li      a4, 2
+    li      a5, 1
+    call    mc_crash_record
+.Lcp_esp_trial_done:
+
     la      a0, .Lcmp_ota_sess
-    la      a1, .Lcmp_ota_vt
-    la      a2, .Lcmp_ota_slot
+    la      a1, g_esp_ota_vt
+    li      a2, 0
     call    mc_ota_init
     la      t0, .Lcmp_ota_sess
     li      t1, MCRS_ROLE_COMPANION
     sb      t1, OTA_POL_ROLE(t0)
+    la      t1, g_ota_work_buf
+    li      t2, 1848
+    add     t3, t0, t2
+    sw      t1, 0(t3)
+    li      t1, OTA_WORK_BUF_SIZE
+    sw      t1, 4(t3)
 
+    /* Load MCRS blobs + MCLG contacts from ESP32 companion partition */
+    la      t0, g_esp_comp_base
+    lw      a2, 0(t0)
+    la      t0, g_esp_comp_size
+    lw      a3, 0(t0)
+    mv      a0, s0
+    la      a1, g_esp_flash_ops
+    la      a4, .Lcmp_ota_slot
+    call    mc_companion_load_mcrs_flash
+    beqz    a0, .Lcp_try_lfs
+
+    /* Copy pinned ota_root / ota_owner policy into OtaSession.policy (+128) */
+    la      t0, g_comp_ota_policy
+    la      t1, (.Lcmp_ota_sess + OTA_POLICY)
+    lw      t2, 0(t0)
+    sw      t2, 0(t1)
+    lw      t2, 4(t0)
+    sw      t2, 4(t1)
+    lw      t2, 8(t0)
+    sw      t2, 8(t1)
+    lw      t2, 12(t0)
+    sw      t2, 12(t1)
+    li      a0, 1
+    j       .Lcp_pre_ret
+
+.Lcp_try_lfs:
     la      a0, .Lcmp_nvm_flash
     li      a1, NVM_ARENA_SIZE
     addi    a2, s0, NODE_OFF_PUB_KEY
     addi    a3, s0, NODE_OFF_PRV_KEY
     call    mc_lfs_read_upstream_key
 
+.Lcp_pre_ret:
     lw      ra, 12(sp)
     lw      s0, 8(sp)
     addi    sp, sp, 16
@@ -439,6 +492,7 @@
     call    mc_storage_save_pair_safe
 
 .Lcp2_ui:
+    call    hal_esp_ota_confirm
     la      t0, .Lcmp_ui_state
     li      t1, 60000
     sw      t1, UI_TIMEOUT(t0)
@@ -590,14 +644,19 @@
     bltu    t3, t4, .Lcrx_allow
     li      t4, REQ_TYPE_OTA_MANIFEST
     bgtu    t3, t4, .Lcrx_allow
+    la      t4, (.Lcmp_out_frame + 3)
+    sb      t3, 0(t4)
     la      a0, .Lcmp_ota_sess
     mv      a1, t3
     addi    a2, s1, (PKT_OFF_PAYLOAD + 1)
     addi    a3, t2, -1
-    la      a4, (.Lcmp_out_frame + 3)
-    li      a5, 256
+    addi    a4, t4, 1
+    li      a5, 255
     call    mc_ota_handle_req
+    blez    a0, .Lcrx_ota_post
+    addi    a0, a0, 1
     call    .Lcmp_send_v14
+.Lcrx_ota_post:
     la      t0, .Lcmp_ota_sess
     lw      t0, OTA_COMMITTED(t0)
     beqz    t0, .Lcrx_drop
@@ -634,23 +693,38 @@
     blez    t1, .Lcdf_done
     lbu     t2, 0(s2)                   /* opcode */
 
-    /* 1. OTA requests (0xF0..0xF6) */
+    /* 1. OTA requests (0xF0..0xF6) — reply body starts with req_type */
     li      t3, REQ_TYPE_OTA_BEGIN
     bltu    t2, t3, .Lcdf_chk_mcrs
     li      t3, REQ_TYPE_OTA_MANIFEST
     bgtu    t2, t3, .Lcdf_chk_mcrs
+    la      t4, (.Lcmp_out_frame + 3)
+    sb      t2, 0(t4)
     la      a0, .Lcmp_ota_sess
     mv      a1, t2
     addi    a2, s2, 1
     addi    a3, t1, -1
-    la      a4, (.Lcmp_out_frame + 3)
-    li      a5, 256
+    addi    a4, t4, 1
+    li      a5, 255
     call    mc_ota_handle_req
+    blez    a0, .Lcdf_ota_post
+    addi    a0, a0, 1
     call    .Lcmp_send_v14
+.Lcdf_ota_post:
     la      t0, .Lcmp_ota_sess
     lw      t0, OTA_COMMITTED(t0)
     beqz    t0, .Lcdf_done
     call    .Lcmp_ota_plan_and_backoff
+    la      t0, g_esp_ota_reboot_req
+    lw      t1, 0(t0)
+    beqz    t1, .Lcdf_done
+    sw      zero, 0(t0)
+    la      t0, g_esp_sim_flash_ptr
+    lw      t0, 0(t0)
+    bnez    t0, .Lcdf_done
+    li      a0, 100
+    call    hal_delay_ms
+    call    hal_reboot
     j       .Lcdf_done
 
 .Lcdf_chk_mcrs:
@@ -764,28 +838,12 @@ app_main:
     call    hal_millis
     mv      s5, a0                      /* s5 = last_sec_ms */
 
-    /* Check FwState trial rollback, Crash log, OTA init, LittleFS key migration */
-    mv      a0, s0
-    call    .Lcmp_phase2_pre_id
-    bnez    a0, .Lcmp_id_ready
-
-    /* Derive Ed25519 identity from hardware TRNG */
-    la      a0, .Lcmp_seed
-    li      a1, MC_SEED_SIZE
-    call    hal_rng_fill
-    la      a0, .Lcmp_seed
-    addi    a1, s0, NODE_OFF_PRV_KEY
-    addi    a2, s0, NODE_OFF_PUB_KEY
-    call    mc_ed25519_from_seed
-
-.Lcmp_id_ready:
-    /* Default node name */
+    /* Default node name, RadioParams, and NodeState metadata FIRST (before MCRS load) */
     addi    a0, s0, NODE_OFF_NAME
     la      a1, .Lcmp_default_name
     li      a2, 32
     call    .Lcmp_strcpy
 
-    /* Default RadioParams */
     li      t0, DEFAULT_FREQ_HZ
     sw      t0, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s0)
     li      t0, DEFAULT_BW_HZ
@@ -804,7 +862,6 @@ app_main:
     sb      t0, (NODE_OFF_RADIO + RCFG_OFF_SW_HI)(s0)
     sb      zero, (NODE_OFF_RADIO + RCFG_OFF_SW_LO)(s0)
 
-    /* NodeState metadata (companion chat role, repeat disabled by default) */
     li      t0, DEFAULT_EPOCH
     sw      t0, NODE_OFF_RTC_SEC(s0)
     li      t0, MC_ADV_TYPE_CHAT
@@ -816,6 +873,22 @@ app_main:
     li      t0, BOARD_XIAO_C6
     sb      t0, NODE_OFF_BOARD_ID(s0)
     sh      zero, NODE_OFF_FLAGS(s0)
+
+    /* Check ESP32 otadata/trial rollback, OTA init, MCRS flash load / LittleFS migration */
+    mv      a0, s0
+    call    .Lcmp_phase2_pre_id
+    bnez    a0, .Lcmp_id_ready
+
+    /* Derive Ed25519 identity from hardware TRNG */
+    la      a0, .Lcmp_seed
+    li      a1, MC_SEED_SIZE
+    call    hal_rng_fill
+    la      a0, .Lcmp_seed
+    addi    a1, s0, NODE_OFF_PRV_KEY
+    addi    a2, s0, NODE_OFF_PUB_KEY
+    call    mc_ed25519_from_seed
+
+.Lcmp_id_ready:
 
     /* Initialize Semtech LR2021 radio */
     addi    a0, s0, NODE_OFF_RADIO
@@ -830,6 +903,10 @@ app_main:
     /* 1. Maintain uptime_ms, UI button polling & 1-second RTC/LPP/UI tick */
     call    hal_millis
     sw      a0, NODE_OFF_UPTIME_MS(s0)
+
+    la      t0, g_esp_sim_flash_ptr
+    lw      t0, 0(t0)
+    bnez    t0, .Lcmp_chk_sec
 
     li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
@@ -953,7 +1030,28 @@ app_main:
     /* 3. Poll USB Serial/JTAG v14 binary frame parser + NMEA GPS sentences */
 .Lcmp_serial_poll:
     call    hal_serial_read_byte
-    bltz    a0, .Lcmp_flags_check
+    bgez    a0, .Lcmp_ser_got
+
+    /* 400 ms inter-byte timeout resets torn '<' / '$' parser state */
+    la      t0, .Lcmp_nmea_len
+    lw      t1, 0(t0)
+    or      t2, s3, t1
+    beqz    t2, .Lcmp_flags_check
+    lw      t2, NODE_OFF_UPTIME_MS(s0)
+    la      t3, .Lcmp_rx_last_ms
+    lw      t3, 0(t3)
+    sub     t2, t2, t3
+    li      t3, 400
+    bltu    t2, t3, .Lcmp_flags_check
+    li      s3, 0
+    li      s4, 0
+    sw      zero, 0(t0)
+    j       .Lcmp_flags_check
+
+.Lcmp_ser_got:
+    lw      t2, NODE_OFF_UPTIME_MS(s0)
+    la      t3, .Lcmp_rx_last_ms
+    sw      t2, 0(t3)
 
     /* Handle active NMEA '$G...' collection when binary frame parser is idle */
     bnez    s3, .Lcmp_rx_body
@@ -1098,6 +1196,15 @@ app_main:
     call    lr2021_set_rx
 
 .Lcmp_chk_reb:
+    /* Stream pending CMD_GET_CONTACTS frames if active */
+    la      a0, .Lcmp_out_frame
+    call    mc_companion_poll_iter_frame
+    blez    a0, .Lcmp_chk_reb_flag
+    mv      a1, a0
+    la      a0, .Lcmp_out_frame
+    call    hal_serial_write
+
+.Lcmp_chk_reb_flag:
     lhu     s6, NODE_OFF_FLAGS(s0)
     andi    t0, s6, NODE_FLAG_REBOOT_PENDING
     beqz    t0, .Lcmp_loop

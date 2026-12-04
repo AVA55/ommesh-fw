@@ -29,6 +29,8 @@
  * ============================================================================ */
 
     .include "meshcore_consts.inc"
+    .equ OTA_ERR_NOT_OWNER,     15
+    .set OTA_ERR_NO_ROLLBACK_SPACE, 18
 
     .section .rodata.test_ota, "a", @progbits
 str_pass_prefix: .ascii "[PASS] "
@@ -1013,7 +1015,7 @@ _start:
     la   a0, lbl_rel_valid
     call report
 
-    /* 14. Owner key pinned: root-only fails (UNTRUSTED), root+owner succeeds (OK) */
+    /* 14. Owner key pinned: root-only fails (NOT_OWNER=15), root+owner succeeds (OK) */
     la   t0, buf_policy
     la   t1, fp_owner
     sw   t1, 8(t0)
@@ -1025,7 +1027,7 @@ _start:
     la   a2, buf_policy
     la   a3, buf_manifest
     call mc_release_verify_envelope
-    li   t0, OTA_ERR_UNTRUSTED
+    li   t0, OTA_ERR_NOT_OWNER
     bne  a0, t0, .Lt14_fail
 
     /* Add owner co-signature (n_sigs=2, total=251) */

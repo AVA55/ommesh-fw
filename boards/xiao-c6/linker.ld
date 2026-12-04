@@ -51,6 +51,14 @@ SECTIONS
         _trap_end = .;
     } > RAM
 
+    .iram : ALIGN(4)
+    {
+        _iram_start = .;
+        KEEP(*(.iram .iram.*))
+        . = ALIGN(4);
+        _iram_end = .;
+    } > RAM
+
     .data : ALIGN(4)
     {
         _data_start = .;

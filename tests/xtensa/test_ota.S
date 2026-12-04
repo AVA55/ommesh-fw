@@ -51,7 +51,9 @@
 #undef BOARD_T3S3
 #include "meshcore_consts.inc"
 
+.equ OTA_ERR_NOT_OWNER,         15
 .equ OTA_ERR_INSTALLED,         17
+.set OTA_ERR_NO_ROLLBACK_SPACE, 18
 
 /* OtaSession offsets (matching ota.S) */
 .equ OS_OFF_POL_ROOTS,          8
@@ -1284,13 +1286,13 @@ test_main:
     movi    a6, 1
     s32i    a6, a3, 12
 
-    /* Root alone -> OTA_ERR_UNTRUSTED */
+    /* Root alone -> OTA_ERR_NOT_OWNER (15) */
     movi    a10, buf_envelope
     mov     a11, a5
     movi    a12, buf_policy
     movi    a13, buf_rel_out
     call8   mc_release_verify_envelope
-    movi    a8, OTA_ERR_UNTRUSTED
+    movi    a8, OTA_ERR_NOT_OWNER
     beq     a10, a8, .Lt4_cosign
     movi    a10, 33
     call8   fail_exit

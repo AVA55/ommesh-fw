@@ -117,7 +117,10 @@
     .equ OS_STRUCT_SIZE,        4096
 
     .equ OTA_MAX_CHUNKS,        16384
+    .equ OTA_ERR_NOT_OWNER,     15
+    .equ OTA_ERR_NO_ROOT,       16
     .equ OTA_ERR_INSTALLED,     17
+    .set OTA_ERR_NO_ROLLBACK_SPACE, 18
 
     /* ReleaseManifest offsets (must match release.S) */
     .equ RM_OFF_IMAGE_LEN,      8
@@ -142,15 +145,15 @@
  * Non-allocatable ELF section so it survives --gc-sections and never conflicts
  * with board linker PHDRS, plus a runtime-readable copy in .rodata.mcrs_meta.
  * ============================================================================ */
-#if defined(BOARD_PROMICRO)
+#if defined(TARGET_BOARD_PROMICRO)
   #define MCRS_META_BOARD MCRS_BOARD_PROMICRO
-#elif defined(BOARD_T_ECHO)
+#elif defined(TARGET_BOARD_T_ECHO)
   #define MCRS_META_BOARD MCRS_BOARD_T_ECHO
-#elif defined(BOARD_T114)
+#elif defined(TARGET_BOARD_T114)
   #define MCRS_META_BOARD MCRS_BOARD_HELTEC_T114
-#elif defined(BOARD_T096)
+#elif defined(TARGET_BOARD_T096)
   #define MCRS_META_BOARD MCRS_BOARD_HELTEC_T096
-#elif defined(BOARD_MESH_POCKET)
+#elif defined(TARGET_BOARD_MESH_POCKET)
   #define MCRS_META_BOARD MCRS_BOARD_HELTEC_MESH_POCKET
 #else
   #define MCRS_META_BOARD MCRS_BOARD_PROMICRO
@@ -164,7 +167,7 @@
   #define MCRS_META_ROLE MCRS_ROLE_REPEATER
 #endif
 
-    .section .mcrs, "", %progbits
+    .section .mcrs, "a", %progbits
     .balign 4
     .global mc_mcrs_elf_meta
 mc_mcrs_elf_meta:
@@ -175,7 +178,9 @@ mc_mcrs_elf_meta:
     .byte 0
     .word 0                         /* release counter */
     .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_BLE_OTA | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
-    .asciz "v1.18.0-asm"
+    .byte 11
+    .ascii "v1.18.0-asm"
+    .byte 0
 
     .section .rodata.ota_consts, "a", %progbits
     .balign 4
@@ -188,6 +193,7 @@ mc_mcrs_meta:
     .byte 0
     .word 0
     .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_BLE_OTA | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
+    .byte 11
 .Lota_ver_str:
     .asciz "v1.18.0-asm"
     .equ OTA_VER_STR_LEN, 12                    /* "v1.18.0-asm\0" */
@@ -198,6 +204,7 @@ mc_mcrs_meta:
 
 /* Static fallback work buffer for inflate/delta when OtaSession.scratch_buf == NULL */
     .section .bss.ota_work, "aw", %nobits
+    .weak g_nrf_sim_flash_ptr
     .balign 4
     .equ OTA_WORK_CAP, 16384
 .Lota_work_buf:
@@ -328,6 +335,156 @@ ota_hash_running:
     pop     {r4-r8, pc}
     .size ota_hash_running, . - ota_hash_running
 
+/* Discover running image length & hash [0..len) -> out32.
+ * u32 ota_probe_running(const OtaTargetVtable *vt, void *ctx, u32 run_cap, u8 *out32) -> len (0 if none)
+ *   - format == 0 (NRF): scans [0..run_cap-64] at 4B steps for "MCRS-NRF" trailer matching
+ *     app_len == off, load == vt->nrf_load, chip == vt->nrf_chip; hashes [0..off+64).
+ *   - format != 0 (ESP): parses 0xE9 header + segment lengths -> hashes [0..img_len). */
+    .thumb_func
+    .type ota_probe_running, %function
+ota_probe_running:
+    push    {r4-r11, lr}            /* 36 bytes */
+    sub     sp, sp, #68             /* sp+0..63: 64B trailer/hdr buf; 36+68=104 (8B aligned) */
+    mov     r4, r0                  /* vt */
+    mov     r5, r1                  /* ctx */
+    mov     r6, r2                  /* run_cap */
+    mov     r7, r3                  /* out32 */
+
+    ldr     r0, [r4, #VT_READ_RUNNING]
+    cmp     r0, #0
+    beq     .Lpr_none
+    cmp     r6, #64
+    blo     .Lpr_none
+
+    movs    r8, #0                  /* fmt = 0 (NRF default) */
+    ldr     r12, [r4, #VT_GET_FORMAT]
+    cmp     r12, #0
+    beq     1f
+    mov     r0, r5
+    blx     r12
+    mov     r8, r0
+1:
+    cmp     r8, #0
+    bne     .Lpr_esp
+
+    /* NRF: scan at 4-byte steps for "MCRS-NRF" trailer */
+    subs    r9, r6, #64             /* max_off */
+    movs    r10, #0                 /* off */
+.Lpr_nrf_scan:
+    cmp     r10, r9
+    bhi     .Lpr_none
+    mov     r0, r5
+    mov     r1, r10
+    mov     r2, sp
+    movs    r3, #8
+    ldr     r12, [r4, #VT_READ_RUNNING]
+    blx     r12
+    cmp     r0, #0
+    beq     .Lpr_none
+
+    ldr     r0, [sp, #0]
+    ldr     r1, =0x5352434D         /* "MCRS" LE */
+    cmp     r0, r1
+    bne     .Lpr_nrf_next
+    ldr     r0, [sp, #4]
+    ldr     r1, =0x46524E2D         /* "-NRF" LE */
+    cmp     r0, r1
+    bne     .Lpr_nrf_next
+
+    /* Matched magic! Read full 64B trailer at off */
+    mov     r0, r5
+    mov     r1, r10
+    mov     r2, sp
+    movs    r3, #64
+    ldr     r12, [r4, #VT_READ_RUNNING]
+    blx     r12
+    cmp     r0, #0
+    beq     .Lpr_none
+
+    ldr     r0, [sp, #8]            /* app_len */
+    cmp     r0, r10
+    bne     .Lpr_nrf_next
+    ldr     r0, [sp, #12]           /* load_addr */
+    ldr     r1, [r4, #VT_NRF_LOAD]
+    cmp     r0, r1
+    bne     .Lpr_nrf_next
+    ldr     r0, [sp, #16]           /* chip_id */
+    ldr     r1, [r4, #VT_NRF_CHIP]
+    cmp     r0, r1
+    bne     .Lpr_nrf_next
+
+    adds    r11, r10, #64           /* total running image len */
+    b       .Lpr_do_hash
+
+.Lpr_nrf_next:
+    adds    r10, r10, #4
+    b       .Lpr_nrf_scan
+
+.Lpr_esp:
+    mov     r0, r5
+    movs    r1, #0
+    mov     r2, sp
+    movs    r3, #24
+    ldr     r12, [r4, #VT_READ_RUNNING]
+    blx     r12
+    cmp     r0, #0
+    beq     .Lpr_none
+    ldrb    r0, [sp, #0]
+    cmp     r0, #OTA_ESP_IMAGE_MAGIC
+    bne     .Lpr_none
+    ldrb    r9, [sp, #1]            /* seg_count */
+    ldrb    r10, [sp, #23]          /* hash_appended */
+    movs    r11, #24                /* off */
+.Lpr_esp_seg:
+    cmp     r9, #0
+    beq     .Lpr_esp_done
+    adds    r0, r11, #8
+    cmp     r0, r6
+    bhi     .Lpr_none
+    mov     r0, r5
+    mov     r1, r11
+    mov     r2, sp
+    movs    r3, #8
+    ldr     r12, [r4, #VT_READ_RUNNING]
+    blx     r12
+    cmp     r0, #0
+    beq     .Lpr_none
+    ldr     r0, [sp, #4]            /* seg_len */
+    adds    r11, r11, #8
+    subs    r1, r6, r11
+    cmp     r0, r1
+    bhi     .Lpr_none
+    add     r11, r11, r0
+    subs    r9, r9, #1
+    b       .Lpr_esp_seg
+.Lpr_esp_done:
+    lsrs    r11, r11, #4
+    adds    r11, r11, #1
+    lsls    r11, r11, #4
+    cmp     r10, #1
+    it      eq
+    addeq   r11, r11, #32
+    cmp     r11, r6
+    bhi     .Lpr_none
+
+.Lpr_do_hash:
+    mov     r0, r4
+    mov     r1, r5
+    mov     r2, r11
+    mov     r3, r7
+    bl      ota_hash_running
+    cbz     r0, .Lpr_none
+    mov     r0, r11
+    add     sp, sp, #68
+    pop     {r4-r11, pc}
+
+.Lpr_none:
+    movs    r0, #0
+    add     sp, sp, #68
+    pop     {r4-r11, pc}
+    .ltorg
+    .size ota_probe_running, . - ota_probe_running
+
 /* ============================================================================
  * void mc_ota_init(OtaSession *s, const OtaTargetVtable *vt, void *ctx)
  * ============================================================================ */
@@ -346,6 +503,10 @@ mc_ota_init:
     blo     .Loi_zero
     str     r1, [r0, #OS_VT]
     str     r2, [r0, #OS_CTX]
+    movs    r3, #MCRS_META_BOARD
+    strb    r3, [r0, #OS_BOARD]
+    movs    r3, #MCRS_META_ROLE
+    strb    r3, [r0, #OS_ROLE]
     pop     {r4, pc}
     .size mc_ota_init, . - mc_ota_init
 
@@ -776,9 +937,10 @@ mc_ota_handle_req:
     ldr     r1, [r4, #OS_CTX]
     mov     r2, r11
     add     r3, sp, #8
-    bl      ota_hash_running
-    cbnz    r0, .Linfo_run_w
-    movs    r11, #0
+    bl      ota_probe_running
+    mov     r11, r0
+    cmp     r11, #0
+    bne     .Linfo_run_w
     str     r11, [sp, #8]
     str     r11, [sp, #12]
 .Linfo_run_w:
@@ -1505,60 +1667,83 @@ mc_ota_handle_req:
 
 .Lcm_zlib_delta:
     /* --- ZLIB + bsdiff delta ---
-     * Partition scratch:
-     *   comp_buf  = r5                   (r1 bytes, aligned 4)
-     *   old_buf   = comp_buf + r1        (align4(base_len))
-     *   new_buf   = old_buf + align4(bl) (align4(raw_size))
-     *   patch_buf = new_buf + align4(rs) (remaining bytes) */
-    ldr     r2, [r4, #OS_BASE_LEN]
-    adds    r2, r2, #3
-    bic     r2, r2, #3              /* aligned base_len */
-    ldr     r3, [r4, #OS_RAW_SIZE]
-    adds    r3, r3, #3
-    bic     r3, r3, #3              /* aligned raw_size */
-    adds    r0, r1, r2
-    adds    r0, r0, r3              /* offset to patch_buf */
-    cmp     r0, r6
+     * Step 1: inflate comp_buf (r5[0..r11], aligned r1) into r5 + r1 (cap = r6 - r1)
+     * Step 2: move inflated patch down to r5[0..patch_len], place new_buf right after it.
+     * Step 3: if old_buf also fits in scratch_buf, read via VT_READ_RUNNING;
+     *         otherwise read running base directly from XIP flash (vt->nrf_load_addr)! */
+    cmp     r1, r6
     bhs     .Lcm_too_large
-    subs    r6, r6, r0              /* patch_cap */
-
-    adds    r1, r5, r1              /* old_buf */
-    adds    r2, r1, r2              /* new_buf */
-    adds    r3, r5, r0              /* patch_buf */
-    push    {r1-r3, r12}
-
-    /* Inflate zlib patch stream into patch_buf */
+    subs    r3, r6, r1              /* inflate_cap */
+    adds    r2, r5, r1              /* tmp_patch */
+    push    {r1, r2, r6, r12}
     mov     r0, r5
     mov     r1, r11
-    mov     r2, r3
-    mov     r3, r6
     bl      mc_zlib_decompress
-    pop     {r1-r3, r12}
+    pop     {r1, r2, r6, r12}
     cmp     r0, #0
     blt     .Lcm_bad_image
-    mov     r6, r0                  /* patch_len */
+    mov     r11, r0                 /* r11 = patch_len */
 
-    /* Read running base image into old_buf */
-    push    {r1-r3, r12}
+    /* Move tmp_patch (r2) down to r5[0..r11] so comp_buf space is reclaimed */
+    movs    r0, #0
+1:  cmp     r0, r11
+    bhs     2f
+    ldrb    r3, [r2, r0]
+    strb    r3, [r5, r0]
+    adds    r0, r0, #1
+    b       1b
+2:
+    adds    r0, r11, #3
+    bic     r0, r0, #3              /* aligned_patch */
+    ldr     r3, [r4, #OS_RAW_SIZE]
+    adds    r3, r3, #3
+    bic     r3, r3, #3              /* aligned_raw */
+    adds    r1, r0, r3              /* end of new_buf */
+    cmp     r1, r6
+    bhi     .Lcm_too_large
+
+    adds    r2, r5, r0              /* r2 = new_buf */
+    ldr     r0, [r4, #OS_BASE_LEN]
+    adds    r0, r0, #3
+    bic     r0, r0, #3              /* aligned_base */
+    adds    r0, r1, r0
+    cmp     r0, r6
+    bhi     .Lcm_zd_xip_old
+
+    /* Enough scratch room: read running base into old_buf = r5 + r1 */
+    adds    r1, r5, r1              /* r1 = old_buf */
+    push    {r1, r2}
     ldr     r0, [r4, #OS_CTX]
-    mov     r2, r1                  /* old_buf */
-    movs    r1, #0                  /* offset 0 */
+    mov     r2, r1
+    movs    r1, #0
     ldr     r3, [r4, #OS_BASE_LEN]
     ldr     r12, [r10, #VT_READ_RUNNING]
     blx     r12
-    pop     {r1-r3, r12}
+    pop     {r1, r2}
     cmp     r0, #0
     beq     .Lcm_flash_err
+    b       .Lcm_zd_apply
 
-    /* Apply bsdiff(old_buf, base_len, patch_buf, patch_len, new_buf, raw_size) */
+.Lcm_zd_xip_old:
+    /* XIP direct running flash pointer (0x26000 on nRF52840, or sim_flash + 0x26000 in QEMU) */
+    ldr     r1, [r10, #VT_NRF_LOAD]
+    ldr     r0, =g_nrf_sim_flash_ptr
+    cmp     r0, #0
+    beq     .Lcm_zd_apply
+    ldr     r0, [r0]
+    adds    r1, r1, r0
+
+.Lcm_zd_apply:
+    /* Apply bsdiff(old_buf=r1, base_len, patch_buf=r5, patch_len=r11, new_buf=r2, raw_size) */
     str     r2, [sp, #0]            /* new_out = new_buf */
     ldr     r12, [r4, #OS_RAW_SIZE]
     str     r12, [sp, #4]           /* new_cap = raw_size */
-    mov     r5, r2                  /* save new_buf in r5 */
+    mov     r3, r11                 /* patch_len */
+    mov     r12, r2                 /* save new_buf */
+    mov     r2, r5                  /* patch_buf */
+    mov     r5, r12                 /* r5 = new_buf (final image ptr) */
     mov     r0, r1                  /* old_buf */
     ldr     r1, [r4, #OS_BASE_LEN]
-    mov     r2, r3                  /* patch_buf */
-    mov     r3, r6                  /* patch_len */
     bl      mc_bsdiff_apply
     ldr     r3, [r4, #OS_RAW_SIZE]
     cmp     r0, r3

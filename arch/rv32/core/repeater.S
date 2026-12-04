@@ -1061,3 +1061,370 @@ mc_repeater_cli:
     addi    sp, sp, 48
     ret
 .size mc_repeater_cli, .-mc_repeater_cli
+
+/* ============================================================================
+ * Read-Only MCRS Repeater Blob Loader (ESP32-C6 meshcore partition)
+ * u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl,
+ *                                 u32 data_base, u8 *scratch_4k) -> got_id
+ * ============================================================================ */
+.weak mc_storage_load_pair_safe
+
+.section .rodata.rptr_mcrs, "a", @progbits
+.Lrpk_name:         .asciz "name="
+.Lrpk_pass:         .asciz "password="
+.Lrpk_gpass:        .asciz "guest_password="
+.Lrpk_owner:        .asciz "owner_info="
+.Lrpk_freq:         .asciz "freq="
+.Lrpk_bw:           .asciz "bw="
+.Lrpk_sf:           .asciz "sf="
+.Lrpk_cr:           .asciz "cr="
+.Lrpk_tx:           .asciz "tx="
+.Lrpk_rxgain:       .asciz "rxgain="
+.Lrpk_disfwd:       .asciz "disable_fwd="
+.Lrpk_af:           .asciz "af="
+.Lrpk_seen:         .asciz "seen_size="
+.Lrpk_fttl:         .asciz "flood_ttl="
+.Lrpk_ota_root:     .asciz "ota_root="
+.Lrpk_ota_owner:    .asciz "ota_owner="
+
+.section .bss.rptr_ota_pol, "aw", @nobits
+.balign 4
+.globl g_rptr_ota_policy
+g_rptr_ota_policy:  .space 24
+.globl g_rptr_ota_roots
+g_rptr_ota_roots:   .space 128
+.globl g_rptr_ota_owners
+g_rptr_ota_owners:  .space 128
+
+.section .text.mc_repeater_load_mcrs_flash, "ax", @progbits
+.balign 4
+.globl mc_repeater_load_mcrs_flash
+.type mc_repeater_load_mcrs_flash, @function
+mc_repeater_load_mcrs_flash:
+    addi    sp, sp, -48
+    sw      ra, 44(sp)
+    sw      s0, 40(sp)
+    sw      s1, 36(sp)
+    sw      s2, 32(sp)
+    sw      s3, 28(sp)
+    sw      s4, 24(sp)
+    sw      s5, 20(sp)
+    sw      s6, 16(sp)
+
+    mv      s0, a0                  /* node */
+    mv      s1, a1                  /* fl */
+    mv      s2, a2                  /* data_base */
+    mv      s3, a3                  /* scratch_4k */
+    li      s4, 0                   /* got_id = 0 */
+
+    la      t0, g_rptr_ota_policy
+    la      t1, g_rptr_ota_roots;   sw t1, 0(t0)
+    sw      zero, 4(t0)
+    la      t1, g_rptr_ota_owners;  sw t1, 8(t0)
+    sw      zero, 12(t0)
+    li      t1, MCRS_BOARD_XIAO_C6; sb t1, 16(t0)
+    li      t1, MCRS_ROLE_REPEATER; sb t1, 17(t0)
+    sh      zero, 18(t0)
+    sw      zero, 20(t0)
+
+    la      t0, mc_storage_load_pair_safe
+    beqz    t0, .Lrvr_done
+
+    /* 1. Blob::Identity (base + 0x0000 / +0x1000) */
+    mv      a0, s1
+    mv      a1, s2
+    li      t0, 0x1000
+    add     a2, s2, t0
+    mv      a3, s3
+    li      a4, 128
+    call    mc_storage_load_pair_safe
+    li      t0, 96
+    bne     a0, t0, .Lrvr_clk
+    li      t0, 0
+1:  add     t1, s3, t0; lbu t2, 0(t1); add t3, s0, t0; sb t2, 0(t3)
+    addi    t0, t0, 1; li t4, 64; bltu t0, t4, 1b
+    li      t0, 0
+2:  addi    t1, t0, 64; add t1, s3, t1; lbu t2, 0(t1)
+    addi    t3, s0, NODE_OFF_PUB_KEY; add t3, t3, t0; sb t2, 0(t3)
+    addi    t0, t0, 1; li t4, 32; bltu t0, t4, 2b
+    li      s4, 1
+
+.Lrvr_clk:
+    /* 2. Blob::Clock (base + 0x6000 / +0x7000) + journal scan */
+    mv      a0, s1
+    li      t0, 0x6000; add a1, s2, t0
+    li      t0, 0x7000; add a2, s2, t0
+    mv      a3, s3
+    li      a4, 32
+    call    mc_storage_load_pair_safe
+    li      t0, 4
+    blt     a0, t0, .Lrvr_prefs
+    mv      s5, a0
+    lbu     t0, 0(s3); lbu t1, 1(s3); slli t1, t1, 8; or t0, t0, t1
+    lbu     t1, 2(s3); slli t1, t1, 16; or t0, t0, t1
+    lbu     t1, 3(s3); slli t1, t1, 24; or s6, t0, t1
+
+    li      t0, 8
+    bne     s5, t0, .Lrvr_clk_set
+    li      t0, 0x6000; add s5, s2, t0
+    lw      a0, 12(s1); mv a1, s5; mv a2, s3; li a3, 24
+    lw      t2, 0(s1); jalr ra, t2, 0
+    lw      t0, 0(s3); li t1, 0x5352434D; li t6, 0
+    bne     t0, t1, 1f; lw t6, 4(s3)
+1:  sw      t6, 8(sp)
+    lw      a0, 12(s1); li t0, 0x7000; add a1, s2, t0; mv a2, s3; li a3, 24
+    lw      t2, 0(s1); jalr ra, t2, 0
+    lw      t0, 0(s3); li t1, 0x5352434D; bne t0, t1, .Lrvr_clk_rd
+    lw      t3, 4(s3); lw t6, 8(sp); beqz t6, 2f
+    sub     t4, t3, t6; blez t4, .Lrvr_clk_rd
+2:  li      t0, 0x7000; add s5, s2, t0
+
+.Lrvr_clk_rd:
+    lw      a0, 12(s1); mv a1, s5; mv a2, s3; li a3, 4096
+    lw      t2, 0(s1); jalr ra, t2, 0
+    bnez    a0, .Lrvr_clk_set
+    li      t0, 24
+    li      t5, 4096
+.Lrvr_cj:
+    bgeu    t0, t5, .Lrvr_clk_set
+    add     t1, s3, t0
+    lw      t2, 0(t1)
+    lw      t3, 4(t1)
+    li      t4, -1
+    bne     t2, t4, 1f
+    beq     t3, t4, .Lrvr_clk_set
+1:  not     t4, t2
+    bne     t3, t4, 2f
+    mv      s6, t2
+2:  addi    t0, t0, 8
+    j       .Lrvr_cj
+
+.Lrvr_clk_set:
+    addi    s6, s6, 1
+    lw      t0, NODE_OFF_RTC_SEC(s0)
+    bleu    s6, t0, .Lrvr_prefs
+    sw      s6, NODE_OFF_RTC_SEC(s0)
+
+.Lrvr_prefs:
+    mv      a0, s1
+    li      t0, 0x2000; add a1, s2, t0
+    li      t0, 0x3000; add a2, s2, t0
+    mv      a3, s3
+    li      a4, 3072
+    call    mc_storage_load_pair_safe
+    blez    a0, .Lrvr_acl
+    add     t0, s3, a0
+    sb      zero, 0(t0)
+    mv      s5, s3                  /* line cursor */
+
+.Lrvr_line:
+    lbu     t0, 0(s5)
+    beqz    t0, .Lrvr_acl
+    li      t1, '\r'; beq t0, t1, .Lrvr_sk1
+    li      t1, '\n'; beq t0, t1, .Lrvr_sk1
+
+    mv      t2, s5
+1:  lbu     t0, 0(t2)
+    beqz    t0, 2f
+    li      t1, '\r'; beq t0, t1, 2f
+    li      t1, '\n'; beq t0, t1, 2f
+    addi    t2, t2, 1
+    j       1b
+2:  mv      s6, t2
+    beqz    t0, 3f
+    sb      zero, 0(t2)
+    addi    s6, t2, 1
+3:
+    la      a1, .Lrpk_name;      call .Lrvr_pfx; bnez a0, .Lrvr_k_name
+    la      a1, .Lrpk_pass;      call .Lrvr_pfx; bnez a0, .Lrvr_k_pass
+    la      a1, .Lrpk_gpass;     call .Lrvr_pfx; bnez a0, .Lrvr_k_gpass
+    la      a1, .Lrpk_owner;     call .Lrvr_pfx; bnez a0, .Lrvr_k_owner
+    la      a1, .Lrpk_freq;      call .Lrvr_pfx; bnez a0, .Lrvr_k_freq
+    la      a1, .Lrpk_bw;        call .Lrvr_pfx; bnez a0, .Lrvr_k_bw
+    la      a1, .Lrpk_sf;        call .Lrvr_pfx; bnez a0, .Lrvr_k_sf
+    la      a1, .Lrpk_cr;        call .Lrvr_pfx; bnez a0, .Lrvr_k_cr
+    la      a1, .Lrpk_tx;        call .Lrvr_pfx; bnez a0, .Lrvr_k_tx
+    la      a1, .Lrpk_rxgain;    call .Lrvr_pfx; bnez a0, .Lrvr_k_rxgain
+    la      a1, .Lrpk_disfwd;    call .Lrvr_pfx; bnez a0, .Lrvr_k_disfwd
+    la      a1, .Lrpk_af;        call .Lrvr_pfx; bnez a0, .Lrvr_k_af
+    la      a1, .Lrpk_seen;      call .Lrvr_pfx; bnez a0, .Lrvr_k_seen
+    la      a1, .Lrpk_fttl;      call .Lrvr_pfx; bnez a0, .Lrvr_k_fttl
+    la      a1, .Lrpk_ota_root;  call .Lrvr_pfx; bnez a0, .Lrvr_k_root
+    la      a1, .Lrpk_ota_owner; call .Lrvr_pfx; bnez a0, .Lrvr_k_otaown
+    j       .Lrvr_next
+
+.Lrvr_k_name:
+    lbu     t0, 0(a0); beqz t0, .Lrvr_next
+    addi    a1, s0, NODE_OFF_NAME; li a2, 31; call .Lrvr_cstr; j .Lrvr_next
+.Lrvr_k_pass:
+    lbu     t0, 0(a0); beqz t0, .Lrvr_next
+    addi    a1, s0, NODE_OFF_ADMIN_PASS; li a2, 15; call .Lrvr_cstr; j .Lrvr_next
+.Lrvr_k_gpass:
+    addi    a1, s0, NODE_OFF_GUEST_PASS; li a2, 15; call .Lrvr_cstr; j .Lrvr_next
+.Lrvr_k_owner:
+    la      a1, .Lcli_owner_info; li a2, 63; call .Lrvr_cstr; j .Lrvr_next
+.Lrvr_k_freq:
+    li      a1, 1000000; call .Lrvr_scaled
+    li      t0, 150000000; bltu a0, t0, .Lrvr_next
+    li      t0, 0x9502F900; bgtu a0, t0, .Lrvr_next
+    sw      a0, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s0); j .Lrvr_next
+.Lrvr_k_bw:
+    li      a1, 1000; call .Lrvr_scaled
+    li      t0, 7000; bltu a0, t0, .Lrvr_next
+    li      t0, 500000; bgtu a0, t0, .Lrvr_next
+    sw      a0, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s0); j .Lrvr_next
+.Lrvr_k_sf:
+    li      a1, 1; call .Lrvr_scaled
+    li      t0, 5; bltu a0, t0, .Lrvr_next
+    li      t0, 12; bgtu a0, t0, .Lrvr_next
+    sb      a0, (NODE_OFF_RADIO + RCFG_OFF_SF)(s0)
+    li      t0, 8; li t1, 32; bleu a0, t0, 1f; li t1, 16
+1:  sh      t1, (NODE_OFF_RADIO + RCFG_OFF_PREAMBLE)(s0); j .Lrvr_next
+.Lrvr_k_cr:
+    li      a1, 1; call .Lrvr_scaled
+    li      t0, 5; bltu a0, t0, .Lrvr_next
+    li      t0, 8; bgtu a0, t0, .Lrvr_next
+    sb      a0, (NODE_OFF_RADIO + RCFG_OFF_CR)(s0); j .Lrvr_next
+.Lrvr_k_tx:
+    call    .Lrvr_i32
+    li      t0, -9; blt a0, t0, .Lrvr_next
+    li      t0, 22; bgt a0, t0, .Lrvr_next
+    sb      a0, (NODE_OFF_RADIO + RCFG_OFF_TX_POWER)(s0); j .Lrvr_next
+.Lrvr_k_rxgain:
+    li      a1, 1; call .Lrvr_scaled
+    lbu     t0, (NODE_OFF_RADIO + RCFG_OFF_FLAGS)(s0)
+    andi    t0, t0, ~1
+    beqz    a0, 1f; ori t0, t0, 1
+1:  sb      t0, (NODE_OFF_RADIO + RCFG_OFF_FLAGS)(s0); j .Lrvr_next
+.Lrvr_k_disfwd:
+    li      a1, 1; call .Lrvr_scaled
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    andi    t0, t0, ~1
+    bnez    a0, 1f; ori t0, t0, 1
+1:  sh      t0, NODE_OFF_FLAGS(s0); j .Lrvr_next
+.Lrvr_k_af:
+    li      a1, 1; call .Lrvr_scaled
+    li      t0, 99; bgtu a0, t0, .Lrvr_next
+    sb      a0, NODE_OFF_AIRTIME_FACTOR(s0); j .Lrvr_next
+.Lrvr_k_seen:
+    li      a1, 1; call .Lrvr_scaled
+    li      t0, RPTR_SEEN_MIN; bltu a0, t0, .Lrvr_next
+    li      t0, RPTR_SEEN_MAX; bgtu a0, t0, .Lrvr_next
+    sh      a0, NODE_OFF_SEEN_SIZE(s0); j .Lrvr_next
+.Lrvr_k_fttl:
+    li      a1, 1; call .Lrvr_scaled
+    li      t0, 60; bgtu a0, t0, .Lrvr_next
+    sb      a0, NODE_OFF_FLOOD_TTL(s0); j .Lrvr_next
+.Lrvr_k_root:
+    la      a1, g_rptr_ota_roots; call .Lrvr_fps
+    la      t0, g_rptr_ota_policy; sw a0, 4(t0); j .Lrvr_next
+.Lrvr_k_otaown:
+    la      a1, g_rptr_ota_owners; call .Lrvr_fps
+    la      t0, g_rptr_ota_policy; sw a0, 12(t0)
+
+.Lrvr_next:
+    mv      s5, s6
+    j       .Lrvr_line
+.Lrvr_sk1:
+    addi    s5, s5, 1
+    j       .Lrvr_line
+
+.Lrvr_acl:
+    /* 4. Blob::Acl (base + 0x4000 / +0x5000): 136B records -> NODE_OFF_NEIGHBORS (perm @ +39) */
+    mv      a0, s1
+    li      t0, 0x4000; add a1, s2, t0
+    li      t0, 0x5000; add a2, s2, t0
+    mv      a3, s3
+    li      a4, 3584
+    call    mc_storage_load_pair_safe
+    li      t0, 136
+    blt     a0, t0, .Lrvr_done
+    mv      s5, a0
+    li      s6, 0                   /* byte off */
+    li      t5, 0                   /* nbr count */
+    addi    t6, s0, NODE_OFF_NEIGHBORS
+.Lrvr_acl_lp:
+    addi    t0, s6, 136
+    bgtu    t0, s5, .Lrvr_acl_set
+    li      t0, NEIGHBOR_MAX
+    bgeu    t5, t0, .Lrvr_acl_set
+    add     t1, s3, s6
+    lbu     t2, 32(t1)
+    beqz    t2, 3f
+    li      t3, 0
+1:  add     t4, t6, t3; sb zero, 0(t4); addi t3, t3, 1; li a2, NEIGHBOR_STRIDE; bltu t3, a2, 1b
+    li      t3, 0
+2:  add     a2, t1, t3; lbu a2, 0(a2); add t4, t6, t3; sb a2, 0(t4)
+    addi    t3, t3, 1; li a3, 32; bltu t3, a3, 2b
+    sb      t2, 39(t6)
+    addi    t6, t6, NEIGHBOR_STRIDE
+    addi    t5, t5, 1
+3:  addi    s6, s6, 136
+    j       .Lrvr_acl_lp
+.Lrvr_acl_set:
+    sw      t5, NODE_OFF_NEIGHBOR_COUNT(s0)
+
+.Lrvr_done:
+    mv      a0, s4
+    lw      s6, 16(sp)
+    lw      s5, 20(sp)
+    lw      s4, 24(sp)
+    lw      s3, 28(sp)
+    lw      s2, 32(sp)
+    lw      s1, 36(sp)
+    lw      s0, 40(sp)
+    lw      ra, 44(sp)
+    addi    sp, sp, 48
+    ret
+
+.Lrvr_pfx:
+    mv      a0, s5
+1:  lbu     t0, 0(a1); beqz t0, 2f
+    lbu     t1, 0(a0); bne t0, t1, 3f
+    addi    a1, a1, 1; addi a0, a0, 1; j 1b
+2:  ret
+3:  li      a0, 0; ret
+
+.Lrvr_cstr:
+    li      t0, 0
+1:  bgeu    t0, a2, 2f
+    add     t1, a0, t0; lbu t1, 0(t1); beqz t1, 2f
+    add     t2, a1, t0; sb t1, 0(t2); addi t0, t0, 1; j 1b
+2:  add     t2, a1, t0; sb zero, 0(t2); ret
+
+.Lrvr_scaled:
+    mv      t0, a0; mv t1, a1; li a0, 0; li t2, 10
+1:  lbu     t3, 0(t0); addi t4, t3, -'0'; bgeu t4, t2, 2f
+    mul     a0, a0, t2; add a0, a0, t4; addi t0, t0, 1; j 1b
+2:  mul     a0, a0, t1; li t4, '.'; bne t3, t4, 4f; addi t0, t0, 1
+3:  divu    t1, t1, t2; beqz t1, 4f
+    lbu     t3, 0(t0); addi t0, t0, 1; addi t4, t3, -'0'; bgeu t4, t2, 4f
+    mul     t4, t4, t1; add a0, a0, t4; j 3b
+4:  ret
+
+.Lrvr_i32:
+    mv      t0, a0; li a0, 0; li t1, 0; li t2, 10
+    lbu     t3, 0(t0); li t4, '-'; bne t3, t4, 1f; li t1, 1; addi t0, t0, 1
+1:  lbu     t3, 0(t0); addi t0, t0, 1; addi t4, t3, -'0'; bgeu t4, t2, 2f
+    mul     a0, a0, t2; add a0, a0, t4; j 1b
+2:  beqz    t1, 3f; neg a0, a0
+3:  ret
+
+.Lrvr_fps:
+    addi    sp, sp, -16; sw ra, 12(sp)
+    mv      t0, a0; mv t1, a1; li t2, 0
+1:  li      t3, 4; bgeu t2, t3, 5f; li t3, 0
+2:  li      t4, 32; bgeu t3, t4, 4f
+    lbu     a0, 0(t0); call .Lrvr_nib; bltz a0, 5f; slli t5, a0, 4
+    lbu     a0, 1(t0); call .Lrvr_nib; bltz a0, 5f; or t5, t5, a0
+    add     t4, t1, t3; sb t5, 0(t4); addi t0, t0, 2; addi t3, t3, 1; j 2b
+4:  addi    t1, t1, 32; addi t2, t2, 1
+    lbu     t4, 0(t0); li t5, ','; bne t4, t5, 5f; addi t0, t0, 1; j 1b
+5:  mv      a0, t2; lw ra, 12(sp); addi sp, sp, 16; ret
+
+.Lrvr_nib:
+    addi    t4, a0, -'0'; li t6, 10; bltu t4, t6, 1f
+    ori     a0, a0, 0x20; addi t4, a0, -'a'; li t6, 6; bgeu t4, t6, 2f; addi t4, t4, 10
+1:  mv      a0, t4; ret
+2:  li      a0, -1; ret
+.size mc_repeater_load_mcrs_flash, .-mc_repeater_load_mcrs_flash

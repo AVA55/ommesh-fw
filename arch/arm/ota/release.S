@@ -60,6 +60,7 @@
     .equ RP_OFF_MIN_COUNTER,    20
 
     .equ MCFW_SIG_ENTRY_SIZE,   96      /* 32B pub + 64B sig */
+    .equ OTA_ERR_NOT_OWNER,     15
 
     .section .rodata.release_consts, "a", %progbits
     .balign 4
@@ -381,7 +382,7 @@ mc_release_verify_envelope:
     ldr     r0, [sp, #128]          /* root_ok */
     cbz     r0, .Lve_untrusted
     ldr     r0, [sp, #132]          /* owner_ok */
-    cbz     r0, .Lve_untrusted
+    cbz     r0, .Lve_not_owner
 
     ldrb    r0, [r7, #RM_OFF_BOARD]
     ldrb    r1, [r6, #RP_OFF_BOARD]
@@ -406,6 +407,9 @@ mc_release_verify_envelope:
     b       .Lve_ret
 .Lve_untrusted:
     movs    r0, #OTA_ERR_UNTRUSTED
+    b       .Lve_ret
+.Lve_not_owner:
+    movs    r0, #OTA_ERR_NOT_OWNER
     b       .Lve_ret
 .Lve_wrong_target:
     movs    r0, #OTA_ERR_WRONG_TARGET

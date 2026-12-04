@@ -66,6 +66,14 @@ g_ui_btn:       .space 16
 g_ui_st:        .space 24
 g_sensor_raw:   .space 48
 g_telem_buf:    .space 384
+    .balign 4
+g_ota_work_buf: .space 163840
+g_ota_apply_len:.word 0
+g_rptr_trial:   .word 0
+    .global g_nrf_sim_flash_ptr
+g_nrf_sim_flash_ptr: .word 0
+    .global g_nrf_sim_rebooted
+g_nrf_sim_rebooted:  .word 0
 
     .data
     .align 2
@@ -92,176 +100,184 @@ g_ota_vt:
  * FlashOps & OtaTargetVtable HAL Wrappers
  * ============================================================================ */
 
+    .equ OTA_NRF_STAGE_BASE,    0x00044000
+    .equ OTA_NRF_STAGE_CAP,     0x00048000
+
     .type _rptr_fl_read, %function
     .thumb_func
 _rptr_fl_read:
-    /* (ctx=r0, addr=r1, out=r2, len=r3) -> 0=ok, 1=err */
-    push    {r4, lr}
+    push    {r4-r5, lr}
     cmp     r1, #0
     beq     1f
+    ldr     r4, =g_nrf_sim_flash_ptr
+    ldr     r4, [r4]
+    cmp     r4, #0
+    beq     .Lrfr_hw
+    cmp     r1, #0x01000000
+    blo     2f
+    sub     r1, r1, #0x01000000
+    add     r1, r1, #0x00100000
+2:  add     r4, r4, r1
+3:  cmp     r3, #0
+    beq     4f
+    ldrb    r5, [r4], #1
+    strb    r5, [r2], #1
+    subs    r3, r3, #1
+    b       3b
+4:  movs    r0, #0
+    pop     {r4-r5, pc}
+.Lrfr_hw:
     mov     r0, r1
     mov     r1, r2
     mov     r2, r3
     bl      hal_flash_read
     movs    r0, #0
-    pop     {r4, pc}
-1:
-    movs    r0, #1
-    pop     {r4, pc}
+    pop     {r4-r5, pc}
+1:  movs    r0, #1
+    pop     {r4-r5, pc}
 
     .type _rptr_fl_write, %function
     .thumb_func
 _rptr_fl_write:
-    push    {r4, lr}
+    push    {r4-r6, lr}
     cmp     r1, #0
     beq     1f
+    ldr     r4, =g_nrf_sim_flash_ptr
+    ldr     r4, [r4]
+    cmp     r4, #0
+    beq     .Lrfw_hw
+    cmp     r1, #0x01000000
+    blo     2f
+    sub     r1, r1, #0x01000000
+    add     r1, r1, #0x00100000
+2:  add     r4, r4, r1
+3:  cmp     r3, #0
+    beq     4f
+    ldrb    r5, [r4]
+    ldrb    r6, [r2], #1
+    ands    r5, r5, r6
+    strb    r5, [r4], #1
+    subs    r3, r3, #1
+    b       3b
+4:  movs    r0, #0
+    pop     {r4-r6, pc}
+.Lrfw_hw:
     mov     r0, r1
     mov     r1, r2
     mov     r2, r3
     bl      hal_flash_write
     movs    r0, #0
-    pop     {r4, pc}
-1:
-    movs    r0, #1
-    pop     {r4, pc}
+    pop     {r4-r6, pc}
+1:  movs    r0, #1
+    pop     {r4-r6, pc}
 
     .type _rptr_fl_erase, %function
     .thumb_func
 _rptr_fl_erase:
-    /* (ctx=r0, addr=r1, len=r2) -> 0=ok, 1=err */
-    push    {r4-r5, lr}
+    push    {r4-r6, lr}
     cmp     r1, #0
     beq     2f
     mov     r4, r1
     mov     r5, r2
+    ldr     r6, =g_nrf_sim_flash_ptr
+    ldr     r6, [r6]
+    cmp     r6, #0
+    beq     1f
+    cmp     r4, #0x01000000
+    blo     4f
+    sub     r4, r4, #0x01000000
+    add     r4, r4, #0x00100000
+4:  add     r4, r6, r4
+    mvn     r0, #0
+5:  cmp     r5, #0
+    ble     3f
+    str     r0, [r4], #4
+    subs    r5, r5, #4
+    b       5b
 1:
     cmp     r5, #0
     ble     3f
+    bl      hal_wdt_feed
     mov     r0, r4
     bl      hal_flash_erase_page
     add     r4, r4, #OTA_SECTOR_SIZE
     subs    r5, r5, #OTA_SECTOR_SIZE
     b       1b
-3:
-    movs    r0, #0
-    pop     {r4-r5, pc}
-2:
-    movs    r0, #1
-    pop     {r4-r5, pc}
+3:  movs    r0, #0
+    pop     {r4-r6, pc}
+2:  movs    r0, #1
+    pop     {r4-r6, pc}
 
     .type _rptr_ota_cap, %function
     .thumb_func
 _rptr_ota_cap:
-    ldr     r0, [r0, #BCFG_FLASH_SIZE]
-    cmp     r0, #FLASH_LOG_BYTES
-    bls     1f
-    subs    r0, r0, #FLASH_LOG_BYTES
-    bx      lr
-1:
-    movs    r0, #0
+    ldr     r0, =OTA_NRF_STAGE_CAP
     bx      lr
 
     .type _rptr_ota_erase, %function
     .thumb_func
 _rptr_ota_erase:
-    /* (ctx=r0, off=r1, len=r2) -> 1=ok, 0=err */
-    push    {r4-r6, lr}
-    ldr     r4, [r0, #BCFG_FLASH_ADDR]
-    ldr     r5, [r0, #BCFG_FLASH_SIZE]
-    cmp     r5, #FLASH_LOG_BYTES
-    bls     9f
-    subs    r5, r5, #FLASH_LOG_BYTES
-    add     r6, r1, r2
-    cmp     r6, r5
+    push    {r4-r5, lr}
+    ldr     r4, =OTA_NRF_STAGE_CAP
+    adds    r5, r1, r2
+    cmp     r5, r4
     bhi     9f
-    add     r4, r4, #FLASH_LOG_BYTES
-    add     r4, r4, r1
-    mov     r5, r2
-1:
-    cmp     r5, #0
-    ble     2f
-    mov     r0, r4
-    bl      hal_flash_erase_page
-    add     r4, r4, #OTA_SECTOR_SIZE
-    subs    r5, r5, #OTA_SECTOR_SIZE
-    b       1b
-2:
-    movs    r0, #1
-    pop     {r4-r6, pc}
-9:
+    ldr     r4, =OTA_NRF_STAGE_BASE
+    adds    r1, r4, r1
     movs    r0, #0
-    pop     {r4-r6, pc}
+    bl      _rptr_fl_erase
+    rsbs    r0, r0, #1
+    pop     {r4-r5, pc}
+9:  movs    r0, #0
+    pop     {r4-r5, pc}
 
     .type _rptr_ota_write, %function
     .thumb_func
 _rptr_ota_write:
-    /* (ctx=r0, off=r1, data=r2, len=r3) -> 1=ok, 0=err */
-    push    {r4-r6, lr}
-    ldr     r4, [r0, #BCFG_FLASH_ADDR]
-    ldr     r5, [r0, #BCFG_FLASH_SIZE]
-    cmp     r5, #FLASH_LOG_BYTES
-    bls     9f
-    subs    r5, r5, #FLASH_LOG_BYTES
-    add     r6, r1, r3
-    cmp     r6, r5
+    push    {r4-r5, lr}
+    ldr     r4, =OTA_NRF_STAGE_CAP
+    adds    r5, r1, r3
+    cmp     r5, r4
     bhi     9f
-    add     r4, r4, #FLASH_LOG_BYTES
-    add     r0, r4, r1
-    mov     r1, r2
-    mov     r2, r3
-    bl      hal_flash_write
-    movs    r0, #1
-    pop     {r4-r6, pc}
-9:
+    ldr     r4, =OTA_NRF_STAGE_BASE
+    adds    r1, r4, r1
     movs    r0, #0
-    pop     {r4-r6, pc}
+    bl      _rptr_fl_write
+    rsbs    r0, r0, #1
+    pop     {r4-r5, pc}
+9:  movs    r0, #0
+    pop     {r4-r5, pc}
 
     .type _rptr_ota_read, %function
     .thumb_func
 _rptr_ota_read:
-    push    {r4-r6, lr}
-    ldr     r4, [r0, #BCFG_FLASH_ADDR]
-    ldr     r5, [r0, #BCFG_FLASH_SIZE]
-    cmp     r5, #FLASH_LOG_BYTES
-    bls     9f
-    subs    r5, r5, #FLASH_LOG_BYTES
-    add     r6, r1, r3
-    cmp     r6, r5
+    push    {r4-r5, lr}
+    ldr     r4, =OTA_NRF_STAGE_CAP
+    adds    r5, r1, r3
+    cmp     r5, r4
     bhi     9f
-    add     r4, r4, #FLASH_LOG_BYTES
-    add     r0, r4, r1
-    mov     r1, r2
-    mov     r2, r3
-    bl      hal_flash_read
-    movs    r0, #1
-    pop     {r4-r6, pc}
-9:
+    ldr     r4, =OTA_NRF_STAGE_BASE
+    adds    r1, r4, r1
     movs    r0, #0
-    pop     {r4-r6, pc}
+    bl      _rptr_fl_read
+    rsbs    r0, r0, #1
+    pop     {r4-r5, pc}
+9:  movs    r0, #0
+    pop     {r4-r5, pc}
 
     .type _rptr_ota_activate, %function
     .thumb_func
 _rptr_ota_activate:
-    /* Build forward + reverse MCRS-IP1 plan over staged image and record trial boot */
     push    {r4-r6, lr}
-    sub     sp, sp, #16
-    mov     r4, r0                  /* ctx */
-    mov     r5, r1                  /* size */
-    ldr     r6, [r4, #BCFG_FLASH_ADDR]
-    add     r6, r6, #FLASH_LOG_BYTES
+    sub     sp, sp, #32
+    mov     r4, r0
+    mov     r5, r1
+    ldr     r6, =OTA_NRF_STAGE_BASE
 
-    mov     r0, #OTA_SECTOR_SIZE
-    str     r0, [sp, #0]            /* shift = 4096 */
-    ldr     r0, =g_plan_buf
-    str     r0, [sp, #4]
-    movw    r0, #4160
-    str     r0, [sp, #8]
-    ldr     r0, =SD_APP_VECTORS
-    mov     r1, r5
-    mov     r2, r6
-    mov     r3, r5
-    bl      mc_inplace_build_plan
-
+    ldr     r0, =g_nrf_sim_flash_ptr
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lroa_rec_trial
     mov     r0, #OTA_SECTOR_SIZE
     str     r0, [sp, #0]
     ldr     r0, =g_plan_buf
@@ -269,25 +285,50 @@ _rptr_ota_activate:
     movw    r0, #4160
     str     r0, [sp, #8]
     ldr     r0, =SD_APP_VECTORS
-    mov     r1, r5
+    mov     r1, #OTA_SECTOR_SIZE
     mov     r2, r6
-    mov     r3, r5
-    bl      mc_inplace_reverse_plan
+    mov     r3, #OTA_SECTOR_SIZE
+    bl      mc_inplace_build_plan
 
-    /* Mark active trial boot in FwState */
+.Lroa_rec_trial:
+    ldrb    r0, [r4, #BCFG_BOARD_ID]
+    ldr     r1, =0x000E2000
+    cmp     r0, #BOARD_TECHO
+    bne     1f
+    ldr     r0, =g_nrf_sim_flash_ptr
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     2f
+    ldr     r1, =0x01008000
+1:  movs    r0, #0
+    str     r0, [sp, #16]
+    movs    r0, #3
+    str     r0, [sp, #0]
+    ldr     r0, =g_flash_ops
+    add     r2, r1, #0x1000
+    add     r3, sp, #16
+    bl      mc_storage_save_pair_safe
+2:
+    ldr     r0, =g_ota_apply_len
+    str     r5, [r0]
     ldr     r0, =g_fw_st
     movs    r1, #1
-    strb    r1, [r0, #0]            /* trial_active = 1 */
+    strb    r1, [r0, #0]
     bl      mc_fwstate_boot_trial
 
     movs    r0, #OTA_ERR_OK
-    add     sp, sp, #16
+    add     sp, sp, #32
     pop     {r4-r6, pc}
 
     .type _rptr_ota_run_cap, %function
     .thumb_func
 _rptr_ota_run_cap:
-    ldr     r0, =65536
+    ldrb    r1, [r0, #BCFG_BOARD_ID]
+    cmp     r1, #BOARD_TECHO
+    beq     1f
+    ldr     r0, =0x00069000
+    bx      lr
+1:  ldr     r0, =0x000C7000
     bx      lr
 
     .type _rptr_ota_run_read, %function
@@ -295,11 +336,10 @@ _rptr_ota_run_cap:
 _rptr_ota_run_read:
     push    {r4, lr}
     ldr     r4, =SD_APP_VECTORS
-    add     r0, r4, r1
-    mov     r1, r2
-    mov     r2, r3
-    bl      hal_flash_read
-    movs    r0, #1
+    adds    r1, r4, r1
+    movs    r0, #0
+    bl      _rptr_fl_read
+    rsbs    r0, r0, #1
     pop     {r4, pc}
 
     .type _rptr_ota_fmt, %function
@@ -307,6 +347,109 @@ _rptr_ota_run_read:
 _rptr_ota_fmt:
     movs    r0, #0                  /* 0 = MCRS-NRF */
     bx      lr
+
+    .section .data.sram_ota_apply_rptr, "awx", %progbits
+    .balign 4
+    .type _sram_nvmc_apply_rptr, %function
+    .thumb_func
+_sram_nvmc_apply_rptr:
+    cpsid   i
+    movw    r1, #0x0600
+    movt    r1, #0x4001             /* NRF_WDT->RR[0] */
+    movw    r2, #0x4635
+    movt    r2, #0x6E52
+    str     r2, [r1, #0]
+
+    movw    r3, #0xE000
+    movt    r3, #0x4001             /* NRF_NVMC */
+    movw    r4, #0x6000
+    movt    r4, #0x0002             /* dst = 0x26000 */
+    movw    r5, #0x4000
+    movt    r5, #0x0004             /* src = 0x44000 */
+    adds    r6, r4, r0
+
+.Lsar_page:
+    cmp     r4, r6
+    bhs     .Lsar_rst
+    str     r2, [r1, #0]
+1:  ldr     r7, [r3, #0x400]; tst r7, #1; beq 1b
+    movs    r7, #2; str r7, [r3, #0x504]
+2:  ldr     r7, [r3, #0x400]; tst r7, #1; beq 2b
+    str     r4, [r3, #0x508]
+3:  ldr     r7, [r3, #0x400]; tst r7, #1; beq 3b
+    movs    r7, #1; str r7, [r3, #0x504]
+4:  ldr     r7, [r3, #0x400]; tst r7, #1; beq 4b
+
+    movw    r12, #1024
+.Lsar_word:
+    ldr     r7, [r5], #4
+    str     r7, [r4], #4
+5:  ldr     r7, [r3, #0x400]; tst r7, #1; beq 5b
+    subs    r12, r12, #1
+    bne     .Lsar_word
+
+    movs    r7, #0; str r7, [r3, #0x504]
+    b       .Lsar_page
+
+.Lsar_rst:
+    dsb
+    movw    r1, #0xED0C
+    movt    r1, #0xE000
+    movw    r2, #0x0004
+    movt    r2, #0x05FA
+    str     r2, [r1, #0]
+    dsb
+6:  b       6b
+    .size _sram_nvmc_apply_rptr, . - _sram_nvmc_apply_rptr
+
+    .text
+    .type _rptr_apply_ota_if_ready, %function
+    .thumb_func
+_rptr_apply_ota_if_ready:
+    push    {r4-r6, lr}
+    ldr     r0, =g_ota_sess
+    ldr     r0, [r0, #12]
+    cmp     r0, #2
+    bne     .Lraor_ret
+    ldr     r4, =g_ota_apply_len
+    ldr     r5, [r4]
+    cmp     r5, #0
+    beq     .Lraor_ret
+    movs    r0, #0
+    str     r0, [r4]
+
+    ldr     r6, =g_nrf_sim_flash_ptr
+    ldr     r6, [r6]
+    cmp     r6, #0
+    beq     .Lraor_hw
+
+    movw    r2, #4095
+    adds    r5, r5, r2
+    bic     r5, r5, r2
+    add     r0, r6, #0x26000
+    add     r1, r6, #0x44000
+1:  cmp     r5, #0
+    beq     2f
+    ldr     r2, [r1], #4
+    str     r2, [r0], #4
+    subs    r5, r5, #4
+    b       1b
+2:  ldr     r0, =g_nrf_sim_rebooted
+    movs    r1, #1
+    str     r1, [r0]
+    pop     {r4-r6, pc}
+
+.Lraor_hw:
+    bl      hal_usbd_poll
+    movs    r0, #120
+    bl      hal_delay_ms
+    bl      hal_usbd_poll
+    adds    r0, r5, #3
+    bic     r0, r0, #3
+    bl      _sram_nvmc_apply_rptr
+.Lraor_ret:
+    pop     {r4-r6, pc}
+    .ltorg
 
 
 /* ============================================================================
@@ -469,20 +612,56 @@ _rptr_dispatch_frame:
     ldr     r6, [r0]                /* plen */
     ldrb    r7, [r4, #3]            /* cmd = body[0] */
 
-    /* 0xF0..0xF6 -> OTA request handler */
+    /* 0xF0..0xF6 -> OTA request handler (reply prefixed with req_type!) */
     cmp     r7, #REQ_TYPE_OTA_BEGIN
-    blo     .Ldf_chk_mcrs
+    blo     .Ldf_chk_devq
     cmp     r7, #REQ_TYPE_OTA_MANIFEST
-    bhi     .Ldf_chk_mcrs
-    adds    r0, r5, #3
+    bhi     .Ldf_chk_devq
+    strb    r7, [r5, #3]
+    adds    r0, r5, #4
     str     r0, [sp, #0]            /* out */
-    movw    r0, #256
+    movw    r0, #255
     str     r0, [sp, #4]            /* out_cap */
     ldr     r0, =g_ota_sess
     mov     r1, r7                  /* req_type */
     adds    r2, r4, #4              /* in = body + 1 */
     subs    r3, r6, #1              /* in_len */
     bl      mc_ota_handle_req
+    cmp     r0, #0
+    beq     .Ldf_done
+    adds    r0, r0, #1
+    movs    r1, #COMP_FRAME_OUT
+    strb    r1, [r5, #0]
+    strb    r0, [r5, #1]
+    lsrs    r1, r0, #8
+    strb    r1, [r5, #2]
+    adds    r1, r0, #3
+    mov     r0, r5
+    bl      hal_serial_write
+    bl      _rptr_apply_ota_if_ready
+    b       .Ldf_done
+
+.Ldf_chk_devq:
+    /* CMD_DEVICE_QUERY (22) -> 82B RESP_CODE_DEVICE_INFO (13) so ota_app.py works on Repeaters! */
+    cmp     r7, #CMD_DEVICE_QUERY
+    bne     .Ldf_chk_mcrs
+    adds    r0, r5, #3
+    movs    r1, #82
+    movs    r2, #0
+1:  strb    r2, [r0, r1]; subs r1, r1, #1; bpl 1b
+    movs    r1, #RESP_CODE_DEVICE_INFO; strb r1, [r0, #0]
+    movs    r1, #14;                    strb r1, [r0, #1]
+    movs    r1, #8;                     strb r1, [r0, #2]
+    ldr     r1, =.Ls_banner_rptr
+    movs    r2, #0
+2:  cmp     r2, #25; bhs 3f
+    ldrb    r3, [r1, r2]; adds r12, r0, #20; strb r3, [r12, r2]; adds r2, r2, #1; b 2b
+3:  ldr     r1, =.Ls_ver_rptr
+    movs    r2, #0
+4:  ldrb    r3, [r1, r2]; cbz r3, 5f
+    adds    r12, r0, #60; strb r3, [r12, r2]; adds r2, r2, #1; b 4b
+5:  movs    r1, #1; strb r1, [r0, #80]
+    movs    r0, #82
     b       .Ldf_send
 
 .Ldf_chk_mcrs:
@@ -612,11 +791,83 @@ app_main:
     ldr     r1, [r5, #BCFG_FLASH_ADDR]
     str     r1, [r0, #16]
 
+    /* Clear residual RECORD page & check Blob::OtaTrial in flash */
+    ldrb    r0, [r5, #BCFG_BOARD_ID]
+    ldr     r1, =0x000D9000
+    ldr     r6, =0x000E2000
+    cmp     r0, #BOARD_TECHO
+    bne     .Lrbt_chk_rec
+    movs    r1, #0
+    ldr     r0, =g_nrf_sim_flash_ptr
+    ldr     r0, [r0]
+    cmp     r0, #0
+    ite     ne
+    ldrne   r6, =0x01008000
+    moveq   r6, #0
+.Lrbt_chk_rec:
+    cmp     r1, #0
+    beq     .Lrbt_chk_trial
+    movs    r0, #0
+    mov     r2, sp
+    movs    r3, #4
+    str     r1, [sp, #8]
+    bl      _rptr_fl_read
+    ldr     r0, [sp, #0]
+    adds    r0, r0, #1
+    beq     .Lrbt_chk_trial
+    movs    r0, #0
+    ldr     r1, [sp, #8]
+    mov     r2, #OTA_SECTOR_SIZE
+    bl      _rptr_fl_erase
+
+.Lrbt_chk_trial:
+    cmp     r6, #0
+    beq     .Lrbt_ram_fws
+    movw    r0, #256
+    str     r0, [sp, #0]
+    ldr     r0, =g_flash_ops
+    mov     r1, r6
+    add     r2, r6, #0x1000
+    ldr     r3, =g_plan_buf
+    bl      mc_storage_load_pair_safe
+    cmp     r0, #1
+    blt     .Lrbt_ram_fws
+    ldr     r3, =g_plan_buf
+    ldrb    r1, [r3, #0]
+    cmp     r1, #0xFF
+    beq     .Lrbt_ram_fws
+    cmp     r1, #3
+    bhs     .Lrbt_rb_hit
+    adds    r1, r1, #1
+    strb    r1, [r3, #0]
+    cmp     r0, #3
+    it      lt
+    movlt   r0, #3
+    str     r0, [sp, #0]
+    ldr     r0, =g_flash_ops
+    mov     r1, r6
+    add     r2, r6, #0x1000
+    ldr     r3, =g_plan_buf
+    bl      mc_storage_save_pair_safe
+    ldr     r0, =g_fw_st
+    movs    r1, #1
+    strb    r1, [r0, #0]
+    b       .Lrbt_ram_fws
+.Lrbt_rb_hit:
+    ldr     r1, =g_rptr_trial
+    movs    r0, #2
+    str     r0, [r1]
+    b       .Lrbt_do_rb_crash
+
+.Lrbt_ram_fws:
     /* Check 3-boot trial rollback FSM (#29) + Crash Log */
     ldr     r0, =g_fw_st
     bl      mc_fwstate_boot_trial
+    ldr     r1, =g_rptr_trial
+    str     r0, [r1]
     cmp     r0, #2
     bne     .Lrptr_chk_crash
+.Lrbt_do_rb_crash:
     movs    r0, #0
     str     r0, [sp, #0]
     str     r0, [sp, #4]
@@ -644,6 +895,11 @@ app_main:
     ldr     r1, =g_ota_vt
     mov     r2, r5
     bl      mc_ota_init
+    ldr     r0, =g_ota_sess
+    ldr     r1, =163840
+    str     r1, [r0, #228]          /* OS_SCRATCH_CAP = 160 KB */
+    ldr     r1, =g_ota_work_buf
+    str     r1, [r0, #232]          /* OS_SCRATCH_BUF */
 
     /* Compute initial adaptive backoff seed & setup regions (#Europe allowed + wildcard) */
     movs    r0, #0
@@ -660,6 +916,31 @@ app_main:
     movs    r0, #1
     str     r0, [r1, #0]
 
+    /* Load MCRS DATA_REGION blobs (Identity, Prefs, ACL, Clock+journal, ota_root/owner) FIRST! */
+    ldrb    r0, [r5, #BCFG_BOARD_ID]
+    ldr     r2, =0x000DA000
+    cmp     r0, #BOARD_TECHO
+    bne     .Lrptr_do_mcrs_ld
+    ldr     r0, =g_nrf_sim_flash_ptr
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     .Lrptr_fallback_log
+    ldr     r2, =0x01000000
+.Lrptr_do_mcrs_ld:
+    mov     r0, r4
+    ldr     r1, =g_flash_ops
+    ldr     r3, =g_plan_buf
+    bl      mc_repeater_load_mcrs_flash
+    mov     r6, r0
+    ldr     r0, =g_ota_sess
+    ldr     r1, =g_rptr_ota_policy
+    ldrb    r2, [r0, #58]
+    strb    r2, [r1, #16]
+    str     r1, [r0, #8]
+    cmp     r6, #1
+    beq     .Lrptr_id_ready
+
+.Lrptr_fallback_log:
     /* Load saved identity from safe NOR log -> else LittleFS v1 _main.id -> else hardware TRNG */
     ldr     r0, =g_flash_ops
     mov     r1, sp
@@ -792,6 +1073,46 @@ app_main:
     /* Init SX1262 radio and start continuous RX */
     add     r0, r4, #NODE_OFF_RADIO
     bl      sx1262_init
+    cmp     r0, #0
+    bne     .Lrptr_start_rx
+    ldr     r0, =g_rptr_trial
+    ldr     r0, [r0]
+    cmp     r0, #1
+    bne     .Lrptr_start_rx
+    ldr     r0, =g_fw_st
+    bl      mc_fwstate_confirm
+    ldrb    r0, [r5, #BCFG_BOARD_ID]
+    ldr     r6, =0x000E2000
+    cmp     r0, #BOARD_TECHO
+    bne     1f
+    ldr     r0, =g_nrf_sim_flash_ptr
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     .Lrptr_start_rx
+    ldr     r6, =0x01008000
+1:  movw    r0, #256
+    str     r0, [sp, #0]
+    ldr     r0, =g_flash_ops
+    mov     r1, r6
+    add     r2, r6, #0x1000
+    ldr     r3, =g_plan_buf
+    bl      mc_storage_load_pair_safe
+    cmp     r0, #3
+    bge     2f
+    ldr     r3, =g_plan_buf
+    movs    r1, #0
+    strb    r1, [r3, #1]
+    strb    r1, [r3, #2]
+    movs    r0, #3
+2:  ldr     r3, =g_plan_buf
+    movs    r1, #0xFF
+    strb    r1, [r3, #0]
+    str     r0, [sp, #0]
+    ldr     r0, =g_flash_ops
+    mov     r1, r6
+    add     r2, r6, #0x1000
+    bl      mc_storage_save_pair_safe
+.Lrptr_start_rx:
     bl      sx1262_set_rx
 
     /* Initial boot advert */
@@ -1175,6 +1496,13 @@ app_main:
     b       .Lrptr_loop
     .size app_main, . - app_main
 
+    .global HardFault_Handler
+    .type HardFault_Handler, %function
+    .thumb_func
+HardFault_Handler:
+    b       hal_reboot
+    .size HardFault_Handler, . - HardFault_Handler
+
     .section .rodata
 .Ls_def_name:    .asciz "MeshCore-ASM"
 .Ls_def_pass:    .asciz "password"
@@ -1182,6 +1510,7 @@ app_main:
 .Ls_mqtt_aud:    .asciz "agent.ommesh.ru"
 .Ls_mqtt_topic:  .asciz "mesh/telemetry"
 .Ls_disp_rptr:   .asciz "MeshCore Rptr"
+.Ls_ver_rptr:    .asciz "v1.18.0-asm"
 .Ls_banner_rptr: .ascii "MeshCore ASM Repeater v1.18.0-asm\r\n"
 .Ls_ble_open:    .ascii "OK BLE 300s\n"
 .Ls_fw_conf:     .ascii "OK FW CONFIRM\n"

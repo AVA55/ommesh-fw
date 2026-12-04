@@ -68,6 +68,23 @@ g_rptr_af:          .space 4
 .Lstr_st_dup:       .asciz " dup="
 .Lstr_st_err:       .asciz " err="
 .Lstr_snr_eq:       .asciz " snr="
+.Lstr_get_pub:      .asciz "get public.key"
+.Lrpk_name:         .asciz "name="
+.Lrpk_pass:         .asciz "password="
+.Lrpk_gpass:        .asciz "guest_password="
+.Lrpk_owner:        .asciz "owner_info="
+.Lrpk_freq:         .asciz "freq="
+.Lrpk_bw:           .asciz "bw="
+.Lrpk_sf:           .asciz "sf="
+.Lrpk_cr:           .asciz "cr="
+.Lrpk_tx:           .asciz "tx="
+.Lrpk_rxgain:       .asciz "rxgain="
+.Lrpk_disfwd:       .asciz "disable_fwd="
+.Lrpk_af:           .asciz "af="
+.Lrpk_seen:         .asciz "seen_size="
+.Lrpk_fttl:         .asciz "flood_ttl="
+.Lrpk_ota_root:     .asciz "ota_root="
+.Lrpk_ota_owner:    .asciz "ota_owner="
 .Lhex_chars:        .ascii "0123456789abcdef"
 
     .text
@@ -822,7 +839,7 @@ mc_repeater_cli:
     mov     a11, a4
     movi    a12, .Lstr_get_prv
     call8   cli_eq
-    beqz    a10, .Lcli_chk_reboot
+    beqz    a10, .Lcli_chk_pub
     mov     a10, a5
     mov     a11, a6
     movi    a12, 0
@@ -833,6 +850,27 @@ mc_repeater_cli:
     mov     a11, a6
     addi    a13, a2, NODE_OFF_PRV_KEY
     movi    a14, MC_PRV_KEY_SIZE
+    call8   cli_append_hex
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_pub:
+    /* 11b. "get public.key" -> "> <64 hex chars>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_pub
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_reboot
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    addi    a13, a2, NODE_OFF_PUB_KEY
+    movi    a14, MC_PUB_KEY_SIZE
     call8   cli_append_hex
     mov     a2, a10
     retw.n
@@ -1176,3 +1214,427 @@ mc_repeater_cli:
     mov     a2, a10
     retw.n
     .size mc_repeater_cli, .-mc_repeater_cli
+
+/* ============================================================================
+ * Read-Only MCRS Repeater Blob Loader (ESP32-S3 meshcore partition)
+ * u32 mc_repeater_load_mcrs_flash(NodeState *node=a2, const FlashOps *fl=a3,
+ *                                 u32 data_base=a4, u8 *scratch_4k=a5) -> got_id
+ * ZERO muluh / mulsh / quou / remu instructions!
+ * ============================================================================ */
+    .weak mc_storage_load_pair_safe
+    .weak mc_mcrs_acl_clear
+    .weak mc_mcrs_acl_add
+
+    .bss
+    .align 4
+    .global g_rptr_ota_policy
+    .global g_rptr_ota_roots
+    .global g_rptr_ota_owners
+g_rptr_ota_policy:  .space 24
+g_rptr_ota_roots:   .space 128
+g_rptr_ota_owners:  .space 128
+
+    .text
+    .align 4
+    .type rpk_match_pfx, @function
+rpk_match_pfx:
+    /* a2=line, a3=pfx -> a2=val_ptr or 0 */
+    entry   sp, 16
+1:  l8ui    a8, a3, 0
+    beqz    a8, 2f
+    l8ui    a9, a2, 0
+    bne     a8, a9, 3f
+    addi    a3, a3, 1
+    addi    a2, a2, 1
+    j       1b
+2:  retw.n
+3:  movi    a2, 0
+    retw.n
+    .size rpk_match_pfx, .-rpk_match_pfx
+
+    .align 4
+    .type rpk_copy_cstr, @function
+rpk_copy_cstr:
+    /* a2=src, a3=dst, a4=max_chars */
+    entry   sp, 16
+    movi    a8, 0
+1:  bgeu    a8, a4, 2f
+    add     a9, a2, a8; l8ui a9, a9, 0; beqz a9, 2f
+    add     a10, a3, a8; s8i a9, a10, 0
+    addi    a8, a8, 1; j 1b
+2:  add     a10, a3, a8; movi a9, 0; s8i a9, a10, 0
+    retw.n
+    .size rpk_copy_cstr, .-rpk_copy_cstr
+
+    .align 4
+    .type rpk_parse_scaled, @function
+rpk_parse_scaled:
+    /* a2=str, a3=scale -> a2=val */
+    entry   sp, 32
+    mov     a4, a2                  /* str */
+    mov     a5, a3                  /* scale */
+    movi    a6, 0                   /* int_part */
+    movi    a7, 10
+1:  l8ui    a8, a4, 0
+    addi    a9, a8, -'0'
+    bgeu    a9, a7, 2f
+    mull    a6, a6, a7
+    add     a6, a6, a9
+    addi    a4, a4, 1
+    j       1b
+2:  mull    a6, a6, a5
+    movi    a9, '.'
+    bne     a8, a9, 4f
+    addi    a4, a4, 1
+3:  mov     a10, a5
+    movi    a11, 10
+    call8   xt_udiv32
+    mov     a5, a10
+    beqz    a5, 4f
+    l8ui    a8, a4, 0
+    addi    a4, a4, 1
+    addi    a9, a8, -'0'
+    bgeu    a9, a7, 4f
+    mull    a9, a9, a5
+    add     a6, a6, a9
+    j       3b
+4:  mov     a2, a6
+    retw.n
+    .size rpk_parse_scaled, .-rpk_parse_scaled
+
+    .align 4
+    .type rpk_parse_i32, @function
+rpk_parse_i32:
+    entry   sp, 16
+    mov     a3, a2
+    movi    a2, 0
+    movi    a4, 0
+    movi    a5, 10
+    l8ui    a8, a3, 0
+    movi    a9, '-'
+    bne     a8, a9, 1f
+    movi    a4, 1
+    addi    a3, a3, 1
+1:  l8ui    a8, a3, 0
+    addi    a3, a3, 1
+    addi    a9, a8, -'0'
+    bgeu    a9, a5, 2f
+    mull    a2, a2, a5
+    add     a2, a2, a9
+    j       1b
+2:  beqz    a4, 3f
+    neg     a2, a2
+3:  retw.n
+    .size rpk_parse_i32, .-rpk_parse_i32
+
+    .align 4
+    .type rpk_hex_nib, @function
+rpk_hex_nib:
+    entry   sp, 16
+    addi    a8, a2, -'0'
+    movi    a9, 10
+    bltu    a8, a9, 1f
+    movi    a9, 0x20
+    or      a2, a2, a9
+    addi    a8, a2, -'a'
+    movi    a9, 6
+    bgeu    a8, a9, 2f
+    addi    a8, a8, 10
+1:  mov     a2, a8
+    retw.n
+2:  movi    a2, -1
+    retw.n
+    .size rpk_hex_nib, .-rpk_hex_nib
+
+    .align 4
+    .type rpk_parse_fps, @function
+rpk_parse_fps:
+    /* a2=str, a3=dst -> a2=count */
+    entry   sp, 32
+    mov     a4, a2
+    mov     a5, a3
+    movi    a6, 0
+1:  bgeui   a6, 4, 5f
+    movi    a7, 0
+2:  bgeui   a7, 32, 4f
+    l8ui    a10, a4, 0
+    call8   rpk_hex_nib
+    bltz    a10, 5f
+    slli    a8, a10, 4
+    s32i    a8, sp, 0
+    l8ui    a10, a4, 1
+    call8   rpk_hex_nib
+    bltz    a10, 5f
+    l32i    a8, sp, 0
+    or      a8, a8, a10
+    add     a9, a5, a7
+    s8i     a8, a9, 0
+    addi    a4, a4, 2
+    addi    a7, a7, 1
+    j       2b
+4:  addi    a5, a5, 32
+    addi    a6, a6, 1
+    l8ui    a8, a4, 0
+    movi    a9, ','
+    bne     a8, a9, 5f
+    addi    a4, a4, 1
+    j       1b
+5:  mov     a2, a6
+    retw.n
+    .size rpk_parse_fps, .-rpk_parse_fps
+
+    .align 4
+    .global mc_repeater_load_mcrs_flash
+    .type mc_repeater_load_mcrs_flash, @function
+mc_repeater_load_mcrs_flash:
+    entry   sp, 64
+    /* a2=node, a3=fl, a4=data_base, a5=scratch_4k; sp+0: got_id, sp+4: cur, sp+8: next */
+    movi    a8, 0
+    s32i    a8, sp, 0
+
+    movi    a8, g_rptr_ota_policy
+    movi    a9, g_rptr_ota_roots;  s32i a9, a8, 0
+    movi    a9, 0;                 s32i a9, a8, 4
+    movi    a9, g_rptr_ota_owners; s32i a9, a8, 8
+    movi    a9, 0;                 s32i a9, a8, 12
+    s32i    a9, a8, 16
+    movi    a9, MCRS_ROLE_REPEATER; s8i a9, a8, 17
+    movi    a9, 0;                 s32i a9, a8, 20
+
+    movi    a8, mc_storage_load_pair_safe
+    beqz    a8, .Lxrm_done
+
+    /* 1. Blob::Identity (base + 0x0000 / +0x1000) */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a9, 0x1000
+    add     a12, a4, a9
+    mov     a13, a5
+    movi    a14, 128
+    callx8  a8
+    movi    a9, 96
+    bne     a10, a9, .Lxrm_clk
+
+    movi    a8, 0
+1:  add     a9, a5, a8; l8ui a10, a9, 0; add a11, a2, a8; s8i a10, a11, 0
+    addi    a8, a8, 1; movi a12, 64; bltu a8, a12, 1b
+    movi    a8, 0
+2:  addi    a9, a8, 64; add a9, a5, a9; l8ui a10, a9, 0
+    addi    a11, a2, NODE_OFF_PUB_KEY; add a11, a11, a8; s8i a10, a11, 0
+    addi    a8, a8, 1; movi a12, 32; bltu a8, a12, 2b
+    movi    a8, 1
+    s32i    a8, sp, 0
+
+.Lxrm_clk:
+    /* 2. Blob::Clock (base + 0x6000 / +0x7000) + journal */
+    mov     a10, a3
+    movi    a9, 0x6000; add a11, a4, a9
+    movi    a9, 0x7000; add a12, a4, a9
+    mov     a13, a5
+    movi    a14, 32
+    movi    a8, mc_storage_load_pair_safe
+    callx8  a8
+    movi    a9, 4
+    blt     a10, a9, .Lxrm_prefs
+    mov     a7, a10                 /* len */
+    l8ui    a6, a5, 0
+    l8ui    a8, a5, 1; slli a8, a8, 8; or a6, a6, a8
+    l8ui    a8, a5, 2; slli a8, a8, 16; or a6, a6, a8
+    l8ui    a8, a5, 3; slli a8, a8, 24; or a6, a6, a8
+
+    bnei    a7, 8, .Lxrm_clk_set
+    movi    a9, 0x6000; add a7, a4, a9
+    l32i    a10, a3, 12; mov a11, a7; mov a12, a5; movi a13, 24
+    l32i    a8, a3, 0; callx8 a8
+    l32i    a8, a5, 0; movi a9, 0x5352434D; movi a14, 0
+    bne     a8, a9, 1f; l32i a14, a5, 4
+1:  s32i    a14, sp, 12
+    l32i    a10, a3, 12; movi a9, 0x7000; add a11, a4, a9; mov a12, a5; movi a13, 24
+    l32i    a8, a3, 0; callx8 a8
+    l32i    a8, a5, 0; movi a9, 0x5352434D; bne a8, a9, .Lxrm_clk_rd
+    l32i    a11, a5, 4; l32i a14, sp, 12; beqz a14, 2f
+    sub     a12, a11, a14; bltz a12, .Lxrm_clk_rd; beqz a12, .Lxrm_clk_rd
+2:  movi    a9, 0x7000; add a7, a4, a9
+
+.Lxrm_clk_rd:
+    l32i    a10, a3, 12; mov a11, a7; mov a12, a5; movi a13, 4096
+    l32i    a8, a3, 0; callx8 a8
+    beqz    a10, .Lxrm_clk_set      /* Xtensa FlashOps returns 1=ok, 0=err! */
+    movi    a8, 24
+    movi    a9, 4096
+.Lxrm_cj:
+    bgeu    a8, a9, .Lxrm_clk_set
+    add     a10, a5, a8
+    l32i    a11, a10, 0
+    l32i    a12, a10, 4
+    movi    a13, -1
+    bne     a11, a13, 1f
+    beq     a12, a13, .Lxrm_clk_set
+1:  xor     a14, a11, a13
+    bne     a12, a14, 2f
+    mov     a6, a11
+2:  addi    a8, a8, 8
+    j       .Lxrm_cj
+
+.Lxrm_clk_set:
+    addi    a6, a6, 1
+    l32i    a8, a2, NODE_OFF_RTC_SEC
+    bgeu    a8, a6, .Lxrm_prefs
+    s32i    a6, a2, NODE_OFF_RTC_SEC
+
+.Lxrm_prefs:
+    mov     a10, a3
+    movi    a9, 0x2000; add a11, a4, a9
+    movi    a9, 0x3000; add a12, a4, a9
+    mov     a13, a5
+    movi    a14, 3072
+    movi    a8, mc_storage_load_pair_safe
+    callx8  a8
+    blti    a10, 1, .Lxrm_acl
+    add     a8, a5, a10
+    movi    a9, 0; s8i a9, a8, 0
+    s32i    a5, sp, 4
+
+.Lxrm_line:
+    l32i    a6, sp, 4
+    l8ui    a8, a6, 0
+    beqz    a8, .Lxrm_acl
+    movi    a9, '\r'; beq a8, a9, .Lxrm_sk1
+    movi    a9, '\n'; beq a8, a9, .Lxrm_sk1
+
+    mov     a7, a6
+1:  l8ui    a8, a7, 0
+    beqz    a8, 2f
+    movi    a9, '\r'; beq a8, a9, 2f
+    movi    a9, '\n'; beq a8, a9, 2f
+    addi    a7, a7, 1
+    j       1b
+2:  mov     a9, a7
+    beqz    a8, 3f
+    movi    a10, 0; s8i a10, a7, 0
+    addi    a9, a7, 1
+3:  s32i    a9, sp, 8
+
+    mov a10, a6; movi a11, .Lrpk_name;      call8 rpk_match_pfx; bnez a10, .Lxrm_k_name
+    mov a10, a6; movi a11, .Lrpk_pass;      call8 rpk_match_pfx; bnez a10, .Lxrm_k_pass
+    mov a10, a6; movi a11, .Lrpk_gpass;     call8 rpk_match_pfx; bnez a10, .Lxrm_k_gpass
+    mov a10, a6; movi a11, .Lrpk_owner;     call8 rpk_match_pfx; bnez a10, .Lxrm_k_owner
+    mov a10, a6; movi a11, .Lrpk_freq;      call8 rpk_match_pfx; bnez a10, .Lxrm_k_freq
+    mov a10, a6; movi a11, .Lrpk_bw;        call8 rpk_match_pfx; bnez a10, .Lxrm_k_bw
+    mov a10, a6; movi a11, .Lrpk_sf;        call8 rpk_match_pfx; bnez a10, .Lxrm_k_sf
+    mov a10, a6; movi a11, .Lrpk_cr;        call8 rpk_match_pfx; bnez a10, .Lxrm_k_cr
+    mov a10, a6; movi a11, .Lrpk_tx;        call8 rpk_match_pfx; bnez a10, .Lxrm_k_tx
+    mov a10, a6; movi a11, .Lrpk_rxgain;    call8 rpk_match_pfx; bnez a10, .Lxrm_k_rxgain
+    mov a10, a6; movi a11, .Lrpk_disfwd;    call8 rpk_match_pfx; bnez a10, .Lxrm_k_disfwd
+    mov a10, a6; movi a11, .Lrpk_af;        call8 rpk_match_pfx; bnez a10, .Lxrm_k_af
+    mov a10, a6; movi a11, .Lrpk_seen;      call8 rpk_match_pfx; bnez a10, .Lxrm_k_seen
+    mov a10, a6; movi a11, .Lrpk_fttl;      call8 rpk_match_pfx; bnez a10, .Lxrm_k_fttl
+    mov a10, a6; movi a11, .Lrpk_ota_root;  call8 rpk_match_pfx; bnez a10, .Lxrm_k_root
+    mov a10, a6; movi a11, .Lrpk_ota_owner; call8 rpk_match_pfx; bnez a10, .Lxrm_k_otaown
+    j       .Lxrm_next
+
+.Lxrm_k_name:
+    l8ui    a8, a10, 0; beqz a8, .Lxrm_next
+    addi    a11, a2, NODE_OFF_NAME; movi a12, 31; call8 rpk_copy_cstr; j .Lxrm_next
+.Lxrm_k_pass:
+    l8ui    a8, a10, 0; beqz a8, .Lxrm_next
+    movi    a11, NODE_OFF_ADMIN_PASS; add a11, a2, a11; movi a12, 15; call8 rpk_copy_cstr; j .Lxrm_next
+.Lxrm_k_gpass:
+    movi    a11, NODE_OFF_GUEST_PASS; add a11, a2, a11; movi a12, 15; call8 rpk_copy_cstr; j .Lxrm_next
+.Lxrm_k_owner:
+    movi    a11, g_owner_info; movi a12, 120; call8 rpk_copy_cstr; j .Lxrm_next
+.Lxrm_k_freq:
+    movi    a11, 1000000; call8 rpk_parse_scaled
+    movi    a8, 150000000; bltu a10, a8, .Lxrm_next
+    movi    a8, 0x9502F900; bltu a8, a10, .Lxrm_next
+    s32i    a10, a2, NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ; j .Lxrm_next
+.Lxrm_k_bw:
+    movi    a11, 1000; call8 rpk_parse_scaled
+    movi    a8, 7000; bltu a10, a8, .Lxrm_next
+    movi    a8, 500000; bltu a8, a10, .Lxrm_next
+    s32i    a10, a2, NODE_OFF_RADIO + RCFG_OFF_BW_HZ; j .Lxrm_next
+.Lxrm_k_sf:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, 5; bltu a10, a8, .Lxrm_next
+    movi    a8, 12; bltu a8, a10, .Lxrm_next
+    s8i     a10, a2, NODE_OFF_RADIO + RCFG_OFF_SF
+    movi    a8, 32; movi a9, 8; bgeu a9, a10, 1f; movi a8, 16
+1:  s16i    a8, a2, NODE_OFF_RADIO + RCFG_OFF_PREAMBLE; j .Lxrm_next
+.Lxrm_k_cr:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, 5; bltu a10, a8, .Lxrm_next
+    movi    a8, 8; bltu a8, a10, .Lxrm_next
+    s8i     a10, a2, NODE_OFF_RADIO + RCFG_OFF_CR; j .Lxrm_next
+.Lxrm_k_tx:
+    call8   rpk_parse_i32
+    movi    a8, -9; blt a10, a8, .Lxrm_next
+    movi    a8, 22; blt a8, a10, .Lxrm_next
+    s8i     a10, a2, NODE_OFF_RADIO + RCFG_OFF_TX_POWER; j .Lxrm_next
+.Lxrm_k_rxgain:
+    movi    a11, 1; call8 rpk_parse_scaled
+    l8ui    a8, a2, NODE_OFF_RADIO + RCFG_OFF_FLAGS
+    movi    a9, -2; and a8, a8, a9
+    beqz    a10, 1f; movi a9, 1; or a8, a8, a9
+1:  s8i     a8, a2, NODE_OFF_RADIO + RCFG_OFF_FLAGS; j .Lxrm_next
+.Lxrm_k_disfwd:
+    movi    a11, 1; call8 rpk_parse_scaled
+    l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, -2; and a8, a8, a9
+    bnez    a10, 1f; movi a9, 1; or a8, a8, a9
+1:  s16i    a8, a2, NODE_OFF_FLAGS; j .Lxrm_next
+.Lxrm_k_af:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, 99; bltu a8, a10, .Lxrm_next
+    movi    a8, g_rptr_af; s32i a10, a8, 0; j .Lxrm_next
+.Lxrm_k_seen:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, RPTR_SEEN_MIN; bltu a10, a8, .Lxrm_next
+    movi    a8, RPTR_SEEN_MAX; bltu a8, a10, .Lxrm_next
+    movi    a8, g_rptr_seen_size; s32i a10, a8, 0; j .Lxrm_next
+.Lxrm_k_fttl:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, 60; bltu a8, a10, .Lxrm_next
+    movi    a8, g_rptr_flood_ttl; s32i a10, a8, 0; j .Lxrm_next
+.Lxrm_k_root:
+    movi    a11, g_rptr_ota_roots; call8 rpk_parse_fps
+    movi    a8, g_rptr_ota_policy; s32i a10, a8, 4; j .Lxrm_next
+.Lxrm_k_otaown:
+    movi    a11, g_rptr_ota_owners; call8 rpk_parse_fps
+    movi    a8, g_rptr_ota_policy; s32i a10, a8, 12
+
+.Lxrm_next:
+    l32i    a9, sp, 8; s32i a9, sp, 4; j .Lxrm_line
+.Lxrm_sk1:
+    addi    a6, a6, 1; s32i a6, sp, 4; j .Lxrm_line
+
+.Lxrm_acl:
+    movi    a8, mc_mcrs_acl_add
+    beqz    a8, .Lxrm_done
+    mov     a10, a3
+    movi    a9, 0x4000; add a11, a4, a9
+    movi    a9, 0x5000; add a12, a4, a9
+    mov     a13, a5
+    movi    a14, 3584
+    movi    a8, mc_storage_load_pair_safe
+    callx8  a8
+    movi    a9, 136
+    blt     a10, a9, .Lxrm_done
+    mov     a6, a10                 /* len */
+    movi    a8, mc_mcrs_acl_clear
+    beqz    a8, 1f; callx8 a8
+1:  movi    a7, 0                   /* off */
+.Lxrm_acl_lp:
+    addi    a8, a7, 136
+    bltu    a6, a8, .Lxrm_done
+    add     a10, a5, a7
+    l8ui    a11, a10, 32
+    beqz    a11, 2f
+    movi    a8, mc_mcrs_acl_add
+    callx8  a8
+2:  addi    a7, a7, 136
+    j       .Lxrm_acl_lp
+
+.Lxrm_done:
+    l32i    a2, sp, 0
+    retw.n
+    .size mc_repeater_load_mcrs_flash, .-mc_repeater_load_mcrs_flash

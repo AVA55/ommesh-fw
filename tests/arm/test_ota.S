@@ -9,6 +9,8 @@
     .cpu cortex-m4
     .thumb
     .include "meshcore_consts.inc"
+    .equ OTA_ERR_NOT_OWNER,     15
+    .set OTA_ERR_NO_ROLLBACK_SPACE, 18
 
     /* Struct offsets matching release.S, inplace.S, ota.S */
     .equ RM_OFF_BOARD,          0
@@ -870,7 +872,7 @@ _start:
     ldr     r0, =t_rel_valid
     bl      print_result
 
-    /* 9b. Owner co-sign check: pin fp_b as owner -> single root fails, co-signed passes! */
+    /* 9b. Owner co-sign check: pin fp_b as owner -> single root fails (NotOwner=15), co-signed passes! */
     ldr     r4, =rel_policy
     ldr     r0, =fp_b; str r0, [r4, #RP_OFF_OWNERS]
     movs    r0, #1;    str r0, [r4, #RP_OFF_OWNERS_CNT]
@@ -879,7 +881,7 @@ _start:
     mov     r2, r4
     ldr     r3, =rel_manifest
     bl      mc_release_verify_envelope
-    cmp     r0, #OTA_ERR_UNTRUSTED
+    cmp     r0, #OTA_ERR_NOT_OWNER
     ite     eq
     moveq   r7, #1
     movne   r7, #0
