@@ -1,0 +1,446 @@
+/* ============================================================================
+ * MeshCore Pure ARM Thumb-2 — Repeater MCRS Flash Blob Loader & OTA Policy
+ * Split from arch/arm/core/repeater.S for modular navigation.
+ * ============================================================================ */
+    .syntax unified
+    .thumb
+    .include "meshcore_consts.inc"
+
+    .section .rodata
+.Lrpk_name:         .asciz "name="
+.Lrpk_pass:         .asciz "password="
+.Lrpk_gpass:        .asciz "guest_password="
+.Lrpk_owner:        .asciz "owner_info="
+.Lrpk_freq:         .asciz "freq="
+.Lrpk_bw:           .asciz "bw="
+.Lrpk_sf:           .asciz "sf="
+.Lrpk_cr:           .asciz "cr="
+.Lrpk_tx:           .asciz "tx="
+.Lrpk_rxgain:       .asciz "rxgain="
+.Lrpk_disfwd:       .asciz "disable_fwd="
+.Lrpk_af:           .asciz "af="
+.Lrpk_seen:         .asciz "seen_size="
+.Lrpk_fttl:         .asciz "flood_ttl="
+.Lrpk_ota_root:     .asciz "ota_root="
+.Lrpk_ota_owner:    .asciz "ota_owner="
+.Lrpk_time_sync:    .asciz "time_sync="
+.Lrpk_time_key:     .asciz "time_key="
+.Lrpk_screen:       .asciz "screen="
+
+/* ============================================================================
+ * Read-Only MCRS Repeater Blob Loader (DATA_REGION: 0xDA000 / QSPI / meshcore)
+ * u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl,
+ *                                 u32 data_base, u8 *scratch_4k)
+ * Loads Blob::Identity (0), Blob::Prefs (1), Blob::Acl (2), Blob::Clock (3 + journal).
+ * Populates g_rptr_ota_policy (roots/owners) and returns 1 if Identity loaded.
+ * ============================================================================ */
+    .weak mc_storage_load_pair_safe
+    .weak mc_acl_clear
+    .weak mc_acl_add
+    .weak mc_pass_throttle_check
+    .weak mc_timesync_note_set
+    .weak mc_timesync_build_req
+    .weak mc_timesync_get_mode
+    .weak mc_timesync_set_mode
+    .weak mc_timesync_get_clock_state
+    .weak mc_timesync_set_key
+
+    .section .bss.rptr_ota_pol, "aw", %nobits
+    .balign 4
+    .global g_rptr_ota_policy
+g_rptr_ota_policy:  .space 24
+g_rptr_ota_roots:   .space 128
+g_rptr_ota_owners:  .space 128
+
+    .section .text.mc_repeater_load_mcrs_flash, "ax", %progbits
+    .balign 4
+    .global mc_repeater_load_mcrs_flash
+    .type mc_repeater_load_mcrs_flash, %function
+    .thumb_func
+mc_repeater_load_mcrs_flash:
+    push    {r4-r11, lr}
+    sub     sp, sp, #20
+    mov     r4, r0                  /* node */
+    mov     r5, r1                  /* fl */
+    mov     r7, r2                  /* data_base */
+    mov     r6, r3                  /* scratch_4k */
+    movs    r8, #0                  /* got_id = 0 */
+
+    /* Init g_rptr_ota_policy */
+    ldr     r0, =g_rptr_ota_policy
+    ldr     r1, =g_rptr_ota_roots;  str r1, [r0, #0]
+    movs    r1, #0;                 str r1, [r0, #4]
+    ldr     r2, =g_rptr_ota_owners; str r2, [r0, #8]
+    str     r1, [r0, #12]
+    str     r1, [r0, #16]
+    movs    r2, #MCRS_ROLE_REPEATER
+    strb    r2, [r0, #17]
+    str     r1, [r0, #20]
+
+    ldr     r12, =mc_storage_load_pair_safe
+    cmp     r12, #0
+    beq     .Lrml_done
+
+    /* 1. Blob::Identity (base + 0x0000 / +0x1000): prv[64] || pub[32] */
+    movs    r0, #128
+    str     r0, [sp, #0]
+    mov     r0, r5
+    mov     r1, r7
+    add     r2, r7, #0x1000
+    mov     r3, r6
+    bl      mc_storage_load_pair_safe
+    cmp     r0, #96
+    bne     .Lrml_clock
+    movs    r1, #0
+1:  ldrb    r2, [r6, r1]; strb r2, [r4, r1]; adds r1, r1, #1; cmp r1, #64; blo 1b
+    movs    r1, #0
+    add     r3, r4, #NODE_OFF_PUB_KEY
+2:  adds    r2, r1, #64; ldrb r2, [r6, r2]; strb r2, [r3, r1]; adds r1, r1, #1; cmp r1, #32; blo 2b
+    movs    r8, #1
+
+.Lrml_clock:
+    /* 2. Blob::Clock (base + 0x6000 / +0x7000) + 8-byte journal scan */
+    movs    r0, #32
+    str     r0, [sp, #0]
+    mov     r0, r5
+    add     r1, r7, #0x6000
+    add     r2, r7, #0x7000
+    mov     r3, r6
+    bl      mc_storage_load_pair_safe
+    cmp     r0, #4
+    blt     .Lrml_prefs
+    mov     r10, r0                 /* len (4 or 8) */
+    ldrb    r9, [r6, #0]
+    ldrb    r1, [r6, #1]; orr r9, r9, r1, lsl #8
+    ldrb    r1, [r6, #2]; orr r9, r9, r1, lsl #16
+    ldrb    r1, [r6, #3]; orr r9, r9, r1, lsl #24
+
+    cmp     r10, #8
+    bne     .Lrml_clk_set
+    /* Scan active journal page */
+    add     r11, r7, #0x6000
+    ldr     r0, [r5, #12]
+    mov     r1, r11
+    mov     r2, r6
+    movs    r3, #24
+    ldr     r12, [r5, #0]
+    blx     r12
+    ldr     r0, [r6, #0]
+    ldr     r1, =0x5352434D
+    cmp     r0, r1
+    ite     eq
+    ldreq   r10, [r6, #4]
+    movne   r10, #0
+
+    ldr     r0, [r5, #12]
+    add     r1, r7, #0x7000
+    mov     r2, r6
+    movs    r3, #24
+    ldr     r12, [r5, #0]
+    blx     r12
+    ldr     r0, [r6, #0]
+    ldr     r1, =0x5352434D
+    cmp     r0, r1
+    bne     .Lrml_clk_rd
+    ldr     r0, [r6, #4]
+    cmp     r10, #0
+    beq     1f
+    subs    r1, r0, r10
+    cmp     r1, #0
+    ble     .Lrml_clk_rd
+1:  add     r11, r7, #0x7000
+
+.Lrml_clk_rd:
+    ldr     r0, [r5, #12]
+    mov     r1, r11
+    mov     r2, r6
+    movw    r3, #4096
+    ldr     r12, [r5, #0]
+    blx     r12
+    cmp     r0, #0
+    bne     .Lrml_clk_set
+    movs    r2, #24
+.Lrml_clk_j:
+    cmp     r2, #4096
+    bhs     .Lrml_clk_set
+    ldr     r0, [r6, r2]
+    adds    r3, r2, #4
+    ldr     r1, [r6, r3]
+    adds    r3, r0, #1
+    bne     1f
+    adds    r3, r1, #1
+    beq     .Lrml_clk_set
+1:  mvn     r3, r0
+    cmp     r1, r3
+    it      eq
+    moveq   r9, r0
+    adds    r2, r2, #8
+    b       .Lrml_clk_j
+
+.Lrml_clk_set:
+    adds    r9, r9, #1
+    ldr     r1, [r4, #NODE_OFF_RTC_SEC]
+    cmp     r9, r1
+    it      hi
+    strhi   r9, [r4, #NODE_OFF_RTC_SEC]
+
+.Lrml_prefs:
+    /* 3. Blob::Prefs (base + 0x2000 / +0x3000) */
+    movw    r0, #3072
+    str     r0, [sp, #0]
+    mov     r0, r5
+    add     r1, r7, #0x2000
+    add     r2, r7, #0x3000
+    mov     r3, r6
+    bl      mc_storage_load_pair_safe
+    cmp     r0, #0
+    ble     .Lrml_acl
+    movs    r1, #0
+    strb    r1, [r6, r0]
+    mov     r9, r6
+
+.Lrml_line:
+    ldrb    r0, [r9]
+    cmp     r0, #0
+    beq     .Lrml_acl
+    cmp     r0, #'\r'; beq .Lrml_sk1
+    cmp     r0, #'\n'; beq .Lrml_sk1
+
+    mov     r10, r9
+1:  ldrb    r0, [r10]
+    cbz     r0, 2f
+    cmp     r0, #'\r'; beq 2f
+    cmp     r0, #'\n'; beq 2f
+    adds    r10, r10, #1
+    b       1b
+2:  mov     r11, r10
+    cbz     r0, 3f
+    movs    r1, #0
+    strb    r1, [r10]
+    adds    r11, r10, #1
+3:
+    ldr     r1, =.Lrpk_name;      bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_name
+    ldr     r1, =.Lrpk_pass;      bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_pass
+    ldr     r1, =.Lrpk_gpass;     bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_gpass
+    ldr     r1, =.Lrpk_owner;     bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_owner
+    ldr     r1, =.Lrpk_freq;      bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_freq
+    ldr     r1, =.Lrpk_bw;        bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_bw
+    ldr     r1, =.Lrpk_sf;        bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_sf
+    ldr     r1, =.Lrpk_cr;        bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_cr
+    ldr     r1, =.Lrpk_tx;        bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tx
+    ldr     r1, =.Lrpk_rxgain;    bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_rxgain
+    ldr     r1, =.Lrpk_disfwd;    bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_disfwd
+    ldr     r1, =.Lrpk_af;        bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_af
+    ldr     r1, =.Lrpk_seen;      bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_seen
+    ldr     r1, =.Lrpk_fttl;      bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_fttl
+    ldr     r1, =.Lrpk_ota_root;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_root
+    ldr     r1, =.Lrpk_ota_owner; bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_otaown
+    ldr     r1, =.Lrpk_time_sync; bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tsync
+    ldr     r1, =.Lrpk_time_key;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tkey
+    ldr     r1, =.Lrpk_screen;    bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_screen
+    b       .Lrml_next
+
+.Lrpk_do_name:
+    ldrb    r1, [r0]; cmp r1, #0; beq .Lrml_next
+    add     r2, r4, #NODE_OFF_NAME; movs r3, #31
+    bl      _rpk_cstr; b .Lrml_next
+.Lrpk_do_pass:
+    ldrb    r1, [r0]; cmp r1, #0; beq .Lrml_next
+    add     r2, r4, #NODE_OFF_ADMIN_PASS; movs r3, #15
+    bl      _rpk_cstr; b .Lrml_next
+.Lrpk_do_gpass:
+    add     r2, r4, #NODE_OFF_GUEST_PASS; movs r3, #15
+    bl      _rpk_cstr; b .Lrml_next
+.Lrpk_do_owner:
+    ldr     r2, =g_rptr_owner_info; movs r3, #120
+    bl      _rpk_cstr; b .Lrml_next
+.Lrpk_do_freq:
+    ldr     r1, =1000000; bl _rpk_scaled
+    ldr     r1, =150000000; cmp r0, r1; blo .Lrml_next
+    ldr     r1, =2500000000; cmp r0, r1; bhi .Lrml_next
+    str     r0, [r4, #(NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)]; b .Lrml_next
+.Lrpk_do_bw:
+    movw    r1, #1000; bl _rpk_scaled
+    movw    r1, #7000; cmp r0, r1; blo .Lrml_next
+    ldr     r1, =500000; cmp r0, r1; bhi .Lrml_next
+    str     r0, [r4, #(NODE_OFF_RADIO + RCFG_OFF_BW_HZ)]; b .Lrml_next
+.Lrpk_do_sf:
+    movs    r1, #1; bl _rpk_scaled
+    cmp     r0, #5; blo .Lrml_next
+    cmp     r0, #12; bhi .Lrml_next
+    strb    r0, [r4, #(NODE_OFF_RADIO + RCFG_OFF_SF)]
+    cmp     r0, #8; ite ls; movls r1, #32; movhi r1, #16
+    strh    r1, [r4, #(NODE_OFF_RADIO + RCFG_OFF_PREAMBLE)]; b .Lrml_next
+.Lrpk_do_cr:
+    movs    r1, #1; bl _rpk_scaled
+    cmp     r0, #5; blo .Lrml_next
+    cmp     r0, #8; bhi .Lrml_next
+    strb    r0, [r4, #(NODE_OFF_RADIO + RCFG_OFF_CR)]; b .Lrml_next
+.Lrpk_do_tx:
+    bl      _rpk_i32
+    cmp     r0, #-9; blt .Lrml_next
+    cmp     r0, #22; bgt .Lrml_next
+    strb    r0, [r4, #(NODE_OFF_RADIO + RCFG_OFF_TX_POWER)]; b .Lrml_next
+.Lrpk_do_rxgain:
+    movs    r1, #1; bl _rpk_scaled
+    ldrb    r1, [r4, #(NODE_OFF_RADIO + RCFG_OFF_FLAGS)]
+    cmp     r0, #0; ite ne; orrne r1, r1, #1; biceq r1, r1, #1
+    strb    r1, [r4, #(NODE_OFF_RADIO + RCFG_OFF_FLAGS)]; b .Lrml_next
+.Lrpk_do_disfwd:
+    movs    r1, #1; bl _rpk_scaled
+    ldrh    r1, [r4, #NODE_OFF_FLAGS]
+    cmp     r0, #0; ite eq; orreq r1, r1, #1; bicne r1, r1, #1
+    strh    r1, [r4, #NODE_OFF_FLAGS]; b .Lrml_next
+.Lrpk_do_af:
+    movs    r1, #1; bl _rpk_scaled
+    cmp     r0, #99; bhi .Lrml_next
+    ldr     r1, =g_rptr_af; str r0, [r1]
+    ldr     r1, =g_rptr_af_set; movs r2, #1; str r2, [r1]; b .Lrml_next
+.Lrpk_do_seen:
+    movs    r1, #1; bl _rpk_scaled
+    cmp     r0, #RPTR_SEEN_MIN; blo .Lrml_next
+    movw    r1, #RPTR_SEEN_MAX; cmp r0, r1; bhi .Lrml_next
+    ldr     r1, =g_rptr_seen_size; str r0, [r1]; b .Lrml_next
+.Lrpk_do_fttl:
+    movs    r1, #1; bl _rpk_scaled
+    cmp     r0, #60; bhi .Lrml_next
+    ldr     r1, =g_rptr_flood_ttl; str r0, [r1]; b .Lrml_next
+.Lrpk_do_root:
+    ldr     r1, =g_rptr_ota_roots; bl _rpk_fps
+    ldr     r1, =g_rptr_ota_policy; str r0, [r1, #4]; b .Lrml_next
+.Lrpk_do_otaown:
+    ldr     r1, =g_rptr_ota_owners; bl _rpk_fps
+    ldr     r1, =g_rptr_ota_policy; str r0, [r1, #12]; b .Lrml_next
+.Lrpk_do_tsync:
+    movs    r1, #1; bl _rpk_scaled
+    ldr     r12, =mc_timesync_set_mode
+    cmp     r12, #0
+    beq     .Lrml_next
+    blx     r12
+    b       .Lrml_next
+.Lrpk_do_tkey:
+    sub     sp, sp, #32
+    mov     r1, sp
+    bl      _rpk_fps
+    cmp     r0, #0
+    beq     1f
+    ldr     r12, =mc_timesync_set_key
+    cmp     r12, #0
+    beq     1f
+    mov     r0, sp
+    blx     r12
+1:  add     sp, sp, #32
+    b       .Lrml_next
+.Lrpk_do_screen:
+    movs    r1, #1; bl _rpk_scaled
+    cmp     r0, #2; it hi; movhi r0, #0
+    ldr     r1, =g_rptr_screen_mode; strb r0, [r1]
+    ldr     r1, =g_rptr_screen_dirty; movs r0, #1; strb r0, [r1]
+
+.Lrml_next:
+    mov     r9, r11
+    b       .Lrml_line
+.Lrml_sk1:
+    adds    r9, r9, #1
+    b       .Lrml_line
+    .ltorg
+
+.Lrml_acl:
+    /* 4. Blob::Acl (base + 0x4000 / +0x5000): 136-byte records (pub32 @ +0, perm @ +32) */
+    ldr     r12, =mc_acl_add
+    cmp     r12, #0
+    beq     .Lrml_done
+    movw    r0, #3584
+    str     r0, [sp, #0]
+    mov     r0, r5
+    add     r1, r7, #0x4000
+    add     r2, r7, #0x5000
+    mov     r3, r6
+    bl      mc_storage_load_pair_safe
+    cmp     r0, #136
+    blt     .Lrml_done
+    mov     r9, r0
+    ldr     r12, =mc_acl_clear
+    cmp     r12, #0
+    beq     1f
+    blx     r12
+1:  ldr     r0, =g_rptr_admin_cnt
+    movs    r1, #0
+    str     r1, [r0]
+    movs    r10, #0
+.Lrml_acl_lp:
+    adds    r0, r10, #136
+    cmp     r0, r9
+    bhi     .Lrml_done
+    add     r0, r6, r10             /* pub32 (first 6B = pub6) */
+    ldrb    r1, [r0, #32]           /* perm */
+    cmp     r1, #0
+    beq     2f
+    push    {r0-r1}
+    bl      mc_acl_add
+    pop     {r0-r1}
+    movs    r2, #0
+    bl      mc_repeater_acl_upsert
+2:  adds    r10, r10, #136
+    b       .Lrml_acl_lp
+
+.Lrml_done:
+    mov     r0, r8
+    add     sp, sp, #20
+    pop     {r4-r11, pc}
+    .ltorg
+
+_rpk_pfx:
+    mov     r0, r9
+1:  ldrb    r2, [r1], #1
+    cbz     r2, 2f
+    ldrb    r3, [r0], #1
+    cmp     r2, r3
+    beq     1b
+    movs    r0, #0
+2:  bx      lr
+
+_rpk_cstr:
+    movs    r12, #0
+1:  cmp     r12, r3; bhs 2f
+    ldrb    r1, [r0, r12]; cbz r1, 2f
+    strb    r1, [r2, r12]; adds r12, r12, #1; b 1b
+2:  movs    r1, #0; strb r1, [r2, r12]; bx lr
+
+_rpk_scaled:
+    push    {r4-r6, lr}
+    mov     r4, r0; mov r5, r1; movs r0, #0; movs r6, #10
+1:  ldrb    r2, [r4]; subs r3, r2, #'0'; cmp r3, #9; bhi 2f
+    mla     r0, r0, r6, r3; adds r4, r4, #1; b 1b
+2:  mul     r0, r0, r5; cmp r2, #'.'; bne 4f; adds r4, r4, #1
+3:  udiv    r5, r5, r6; cbz r5, 4f
+    ldrb    r2, [r4], #1; subs r3, r2, #'0'; cmp r3, #9; bhi 4f
+    mla     r0, r3, r5, r0; b 3b
+4:  pop     {r4-r6, pc}
+
+_rpk_i32:
+    mov     r1, r0; movs r0, #0; movs r2, #0
+    ldrb    r3, [r1]; cmp r3, #'-'; bne 1f; movs r2, #1; adds r1, r1, #1
+1:  ldrb    r3, [r1], #1; subs r3, r3, #'0'; cmp r3, #9; bhi 2f
+    add     r0, r0, r0, lsl #2; lsls r0, r0, #1; adds r0, r0, r3; b 1b
+2:  cbz     r2, 3f; rsbs r0, r0, #0
+3:  bx      lr
+
+_rpk_fps:
+    push    {r4-r7, lr}
+    mov     r4, r0; mov r5, r1; movs r6, #0
+1:  cmp     r6, #4; bhs 5f; movs r7, #0
+2:  cmp     r7, #32; bhs 4f
+    ldrb    r0, [r4, #0]; bl _rpk_nib; cmp r0, #0; blt 5f; lsls r2, r0, #4
+    ldrb    r0, [r4, #1]; bl _rpk_nib; cmp r0, #0; blt 5f; orrs r2, r2, r0
+    strb    r2, [r5, r7]; adds r4, r4, #2; adds r7, r7, #1; b 2b
+4:  adds    r5, r5, #32; adds r6, r6, #1
+    ldrb    r0, [r4]; cmp r0, #','; bne 5f; adds r4, r4, #1; b 1b
+5:  mov     r0, r6; pop {r4-r7, pc}
+
+_rpk_nib:
+    subs    r1, r0, #'0'; cmp r1, #9; bls 1f
+    orr     r0, r0, #0x20; subs r1, r0, #'a'; cmp r1, #5; bhi 2f; adds r1, r1, #10
+1:  mov     r0, r1; bx lr
+2:  mov     r0, #-1; bx lr
+    .size mc_repeater_load_mcrs_flash, . - mc_repeater_load_mcrs_flash
