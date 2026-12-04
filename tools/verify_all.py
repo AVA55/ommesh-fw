@@ -18,11 +18,15 @@ Verifies:
    - 10 ESP32-C6 / ESP32-S3 .bin images: `esptool image_info` valid checksum & SHA-256!
    - All Xtensa .o `.text`/`.iram0.text`: ZERO unsupported `muluh`/`mulsh`/`quou`/`remu` opcodes!
 """
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import os
 import re
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,69 +67,92 @@ def check_source_purity():
     )
 
 
-def run_qemu_suites():
+def _rel_arch_srcs(arch: str, sub: str):
+    return [str(p.relative_to(ROOT).as_posix()) for p in toolchain.list_arch_sources(arch, sub)]
+
+
+def _parse_filter_list(values):
+    if not values:
+        return None
+    out = []
+    for v in values:
+        for item in v.split(","):
+            item = item.strip()
+            if item:
+                out.append(item)
+    return set(out) if out else None
+
+
+def _run_one_qemu_suite(name: str, arch: str, srcs):
+    t0 = time.monotonic()
+    out_elf = ROOT / "build" / "verify_all" / name / f"{name}.elf"
+    cmd = [sys.executable, str(ROOT / "tools" / "toolchain.py"), "qemu", arch, *srcs, "--out", str(out_elf)]
+    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    dt = time.monotonic() - t0
+    if res.returncode != 0:
+        msg = f"=== FAILED {name} (rc={res.returncode}, {dt:.1f}s) ===\n{res.stdout}\n{res.stderr}"
+        raise RuntimeError(msg)
+    pass_lines = [l for l in res.stdout.splitlines() if "PASS" in l and "===" not in l and "ALL " not in l]
+    return name, len(pass_lines), dt
+
+
+def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
     suites = []
-    for arch in ("arm", "rv32", "xtensa"):
+    target_arches = [a for a in ("arm", "rv32", "xtensa") if not arches or a in arches]
+    for arch in target_arches:
         radio = f"arch/{arch}/radio/lr2021.S" if arch == "rv32" else f"arch/{arch}/radio/sx1262.S"
         crt = [f"tests/crt0_{arch}.S", "tests/test_runtime.c"]
-        crypto = [
-            f"arch/{arch}/crypto/sha256.S", f"arch/{arch}/crypto/aes128.S",
-            f"arch/{arch}/crypto/sha512.S", f"arch/{arch}/crypto/ed25519.S",
-        ]
-        core = [
-            f"arch/{arch}/core/packet.S", f"arch/{arch}/core/advert.S",
-            f"arch/{arch}/core/radio_math.S", f"arch/{arch}/core/mesh.S",
-            f"arch/{arch}/core/repeater.S", f"arch/{arch}/core/companion.S",
-        ]
-        ota = [
-            f"arch/{arch}/ota/inflate.S", f"arch/{arch}/ota/release.S",
-            f"arch/{arch}/ota/inplace.S", f"arch/{arch}/ota/ota.S",
-        ]
+        crypto = _rel_arch_srcs(arch, "crypto")
+        core = _rel_arch_srcs(arch, "core")
+        ota = _rel_arch_srcs(arch, "ota")
+        ble = _rel_arch_srcs(arch, "ble")
+        proto_all = _rel_arch_srcs(arch, "proto")
+        proto_ui = [p for p in proto_all if Path(p).name.startswith(("sensors_gps_ui", "ui_"))]
+        proto_no_ui = [p for p in proto_all if p not in proto_ui]
         ble_crypto = [f"arch/{arch}/crypto/aes128.S"]
         if arch == "xtensa":
             ble_crypto.insert(0, f"arch/{arch}/crypto/sha256.S")
-        suites += [
-            (f"{arch}-crypto", arch, [*crypto, *crt, "tests/test_crypto.c"]),
-            (f"{arch}-protocol", arch, [
+        arch_suites = [
+            ("crypto", f"{arch}-crypto", arch, [*crypto, *crt, "tests/test_crypto.c"]),
+            ("protocol", f"{arch}-protocol", arch, [
                 *crypto, *core, f"arch/{arch}/proto/mcrs_ext.S", radio,
                 *crt, "tests/mock_hal.c", "tests/test_protocol.c",
             ]),
-            (f"{arch}-ota", arch, [*crypto, *ota, *crt, "tests/test_ota.c"]),
-            (f"{arch}-ble", arch, [
-                *ble_crypto,
-                f"arch/{arch}/ble/p256.S", f"arch/{arch}/ble/ble_crypto.S", f"arch/{arch}/ble/att_smp.S",
-                *crt, "tests/test_ble.c",
-            ]),
-            (f"{arch}-rs-ext", arch, [
-                *crypto, *core,
-                f"arch/{arch}/proto/mcrs_ext.S", f"arch/{arch}/proto/region_room.S",
-                f"arch/{arch}/proto/storage_fs.S", f"arch/{arch}/proto/sensors_gps_ui.S",
-                *crt, "tests/test_rs_ext.c",
-            ]),
-            (f"{arch}-proto-parity", arch, [
-                *crypto, *core,
-                f"arch/{arch}/proto/mcrs_ext.S", f"arch/{arch}/proto/region_room.S",
-                f"arch/{arch}/proto/storage_fs.S", *ota, radio,
+            ("ota", f"{arch}-ota", arch, [*crypto, *ota, *crt, "tests/test_ota.c"]),
+            ("ble", f"{arch}-ble", arch, [*ble_crypto, *ble, *crt, "tests/test_ble.c"]),
+            ("rs-ext", f"{arch}-rs-ext", arch, [*crypto, *core, *proto_all, *crt, "tests/test_rs_ext.c"]),
+            ("proto-parity", f"{arch}-proto-parity", arch, [
+                *crypto, *core, *proto_no_ui, *ota, radio,
                 *crt, "tests/mock_hal.c", "tests/test_proto_parity.c",
             ]),
-            (f"{arch}-ui-ota", arch, [
-                f"arch/{arch}/proto/sensors_gps_ui.S",
-                *crt, "tests/test_ui_ota.c",
-            ]),
+            ("ui-ota", f"{arch}-ui-ota", arch, [*proto_ui, *crt, "tests/test_ui_ota.c"]),
         ]
-    total_pass = 0
-    for name, arch, srcs in suites:
-        out_elf = ROOT / "build" / "verify_all" / name / f"{name}.elf"
-        cmd = [sys.executable, str(ROOT / "tools" / "toolchain.py"), "qemu", arch, *srcs, "--out", str(out_elf)]
-        res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
-        if res.returncode != 0:
-            print(f"=== FAILED {name} ===")
-            print(res.stdout)
-            print(res.stderr)
-            raise RuntimeError(f"QEMU suite {name} failed (rc={res.returncode})")
-        pass_lines = [l for l in res.stdout.splitlines() if "PASS" in l and "===" not in l and "ALL " not in l]
-        total_pass += len(pass_lines)
-        print(f"[PASS] QEMU {name:<16} ({len(pass_lines):>2} checks PASS, rc=0)")
+        for short_name, full_name, a, srcs in arch_suites:
+            if suite_filter and short_name not in suite_filter and full_name not in suite_filter:
+                continue
+            suites.append((full_name, a, srcs))
+
+    if not suites:
+        print("[SKIP] No QEMU suites matched filters")
+        return
+
+    results = {}
+    if jobs <= 1 or len(suites) == 1:
+        for name, arch, srcs in suites:
+            _, n_pass, dt = _run_one_qemu_suite(name, arch, srcs)
+            results[name] = (n_pass, dt)
+            print(f"[PASS] QEMU {name:<16} ({n_pass:>2} checks PASS, {dt:4.1f}s, rc=0)")
+    else:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(suites))) as ex:
+            futs = {ex.submit(_run_one_qemu_suite, name, arch, srcs): name for name, arch, srcs in suites}
+            for fut in as_completed(futs):
+                name, n_pass, dt = fut.result()
+                results[name] = (n_pass, dt)
+        for name, _, _ in suites:
+            n_pass, dt = results[name]
+            print(f"[PASS] QEMU {name:<16} ({n_pass:>2} checks PASS, {dt:4.1f}s, rc=0)")
+
+    total_pass = sum(v[0] for v in results.values())
     print(f"[PASS] ALL {len(suites)} LIVE QEMU SUITES PASSED ({total_pass} individual checks)")
 
 
@@ -184,8 +211,8 @@ def verify_xtensa_disasm(board: str, role: str):
         assert not bad, f"{obj}: forbidden Xtensa opcodes found: {set(bad)}"
 
 
-def verify_installer(board: str, expected_base: int):
-    bin_path = toolchain.build_installer(board)
+def verify_installer(board: str, expected_base: int, quiet: bool = False):
+    bin_path = toolchain.build_installer(board, quiet=quiet)
     assert bin_path and bin_path.exists(), f"{board}-installer failed to build"
     data = bin_path.read_bytes()
     assert 100 < len(data) <= 12288, f"{board}-installer size {len(data)} out of 12 KiB budget"
@@ -240,39 +267,90 @@ def parse_size(arch: str, elf_path: Path):
     return int(parts[0]), int(parts[1]), int(parts[2])
 
 
+def _build_and_verify_board(board: str, role: str, cfg, quiet: bool = False):
+    arch = cfg["arch"]
+    toolchain.build_board(board, role, quiet=quiet)
+    elf = ROOT / "dist" / f"{board}-{role}.elf"
+    verify_live_symbols(arch, elf)
+    text_b, data_b, bss_b = parse_size(arch, elf)
+    if cfg["pkg"] == "uf2":
+        uf2 = ROOT / "dist" / f"{board}-{role}.uf2"
+        binf = ROOT / "dist" / f"{board}-{role}.bin"
+        nblk, app_len = verify_uf2(uf2, binf)
+        detail = f"UF2 {nblk} blks, CRC16=0, MCRS-NRF OK"
+        pkg_sz = binf.stat().st_size
+    else:
+        binf = ROOT / "dist" / f"{board}-{role}.bin"
+        entry = verify_esp_image(cfg["pkg"], binf)
+        if arch == "xtensa":
+            verify_xtensa_disasm(board, role)
+        detail = f"ESP {cfg['pkg']} entry={entry} valid"
+        pkg_sz = binf.stat().st_size
+    return (f"{board}-{role}", arch, cfg["radio"], text_b, data_b, bss_b, pkg_sz, detail)
+
+
 def main():
-    check_source_purity()
-    run_qemu_suites()
+    ap = argparse.ArgumentParser(description="MeshCore ASM end-to-end verification suite")
+    ap.add_argument("--arch", action="append", help="Filter architectures (arm, rv32, xtensa; comma-separated or repeatable)")
+    ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, ui-ota, or <arch>-<suite>)")
+    ap.add_argument("--board", action="append", help="Filter board builds (comma-separated or repeatable)")
+    ap.add_argument("--only-qemu", action="store_true", help="Run purity + QEMU suites only (skip firmware builds)")
+    ap.add_argument("--only-build", action="store_true", help="Run purity + firmware builds only (skip QEMU suites)")
+    ap.add_argument("--skip-purity", action="store_true", help="Skip firmware purity scan")
+    ap.add_argument("-j", "--jobs", type=int, default=min(6, os.cpu_count() or 4), help="Parallel workers (default: min(6, cpu_count); use 1 for sequential)")
+    args = ap.parse_args()
 
-    print("\n=== Building & validating all 18 firmware images + 2 standalone installers ===")
-    rows = []
+    arches = _parse_filter_list(args.arch)
+    suite_filter = _parse_filter_list(args.suite)
+    board_filter = _parse_filter_list(args.board)
+    t_start = time.monotonic()
+
+    if not args.skip_purity:
+        check_source_purity()
+    if not args.only_build:
+        run_qemu_suites(arches=arches, suite_filter=suite_filter, jobs=args.jobs)
+    if args.only_qemu:
+        print(f"\n[DONE] QEMU verification finished in {time.monotonic() - t_start:.1f}s")
+        return
+
+    targets = []
     for board, cfg in toolchain.BOARDS.items():
-        arch = cfg["arch"]
+        if arches and cfg["arch"] not in arches:
+            continue
+        if board_filter and board not in board_filter:
+            continue
         for role in cfg["roles"]:
-            toolchain.build_board(board, role)
-            elf = ROOT / "dist" / f"{board}-{role}.elf"
-            verify_live_symbols(arch, elf)
-            text_b, data_b, bss_b = parse_size(arch, elf)
-            if cfg["pkg"] == "uf2":
-                uf2 = ROOT / "dist" / f"{board}-{role}.uf2"
-                binf = ROOT / "dist" / f"{board}-{role}.bin"
-                nblk, app_len = verify_uf2(uf2, binf)
-                detail = f"UF2 {nblk} blks, CRC16=0, MCRS-NRF OK"
-                pkg_sz = binf.stat().st_size
-            else:
-                binf = ROOT / "dist" / f"{board}-{role}.bin"
-                entry = verify_esp_image(cfg["pkg"], binf)
-                if arch == "xtensa":
-                    verify_xtensa_disasm(board, role)
-                detail = f"ESP {cfg['pkg']} entry={entry} valid"
-                pkg_sz = binf.stat().st_size
-            rows.append((f"{board}-{role}", arch, cfg["radio"], text_b, data_b, bss_b, pkg_sz, detail))
+            targets.append((board, role, cfg))
 
-    for inst_board, base in (("promicro", 0xEA000), ("t-echo", 0xED000)):
-        t, d, b, sz, det = verify_installer(inst_board, base)
+    installers = [
+        (inst_board, base)
+        for inst_board, base in (("promicro", 0xEA000), ("t-echo", 0xED000))
+        if (not arches or "arm" in arches) and (not board_filter or inst_board in board_filter)
+    ]
+
+    print(f"\n=== Building & validating {len(targets)} firmware images + {len(installers)} installers (jobs={args.jobs}) ===")
+    rows = []
+    if args.jobs <= 1 or len(targets) <= 1:
+        for board, role, cfg in targets:
+            rows.append(_build_and_verify_board(board, role, cfg, quiet=False))
+    else:
+        row_map = {}
+        with ThreadPoolExecutor(max_workers=min(args.jobs, len(targets))) as ex:
+            futs = {
+                ex.submit(_build_and_verify_board, board, role, cfg, True): (board, role)
+                for board, role, cfg in targets
+            }
+            for fut in as_completed(futs):
+                key = futs[fut]
+                row_map[key] = fut.result()
+        for board, role, _ in targets:
+            rows.append(row_map[(board, role)])
+
+    for inst_board, base in installers:
+        t, d, b, sz, det = verify_installer(inst_board, base, quiet=(args.jobs > 1))
         rows.append((f"{inst_board}-installer", "arm", "nvmc", t, d, b, sz, det))
 
-    print("\n=== FINAL VERIFIED MESHCORE-RS PURE ASM MATRIX (20 binaries / 10 boards / 3 ISAs) ===")
+    print(f"\n=== VERIFIED MESHCORE-RS PURE ASM MATRIX ({len(rows)} binaries, {time.monotonic() - t_start:.1f}s) ===")
     print(f"{'Image':<24} {'Arch':<7} {'Radio':<7} {'text':>7} {'data':>6} {'bss':>6} {'bin':>7}  Status")
     print("-" * 100)
     for img, arch, radio, t, d, b, sz, det in rows:

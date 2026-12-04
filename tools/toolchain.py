@@ -212,18 +212,24 @@ BOARDS = {
 }
 
 
+def list_arch_sources(arch: str, sub: str):
+    d = ROOT / "arch" / arch / sub
+    return sorted(d.glob("*.S")) if d.exists() else []
+
+
 def collect_board_sources(board: str, role: str):
     cfg = BOARDS[board]
     arch = cfg["arch"]
     arch_dir = ROOT / "arch" / arch
     srcs = []
     for sub in ("crypto", "core", "ota", "ble", "proto", "hal"):
-        d = arch_dir / sub
-        if d.exists():
-            srcs.extend(sorted(d.glob("*.S")))
+        srcs.extend(list_arch_sources(arch, sub))
     radio_file = arch_dir / "radio" / f"{cfg['radio']}.S"
     if radio_file.exists():
         srcs.append(radio_file)
+    app_common = arch_dir / "app" / "app_common.S"
+    if app_common.exists():
+        srcs.append(app_common)
     app_file = arch_dir / "app" / f"app_{role}.S"
     if app_file.exists():
         srcs.append(app_file)
@@ -235,7 +241,7 @@ def collect_board_sources(board: str, role: str):
     return srcs
 
 
-def build_installer(board: str):
+def build_installer(board: str, quiet: bool = False):
     """Build standalone pure-ASM nRF52840 OTA installer (promicro @ 0xEA000, t-echo @ 0xED000)."""
     inst_src = ROOT / "boards" / board / "installer.S"
     inst_ld = ROOT / "boards" / board / "installer.ld"
@@ -250,12 +256,13 @@ def build_installer(board: str):
     link_elf("arm", [obj], elf, ld_script=inst_ld)
     bin_path = dist_dir / f"{board}-installer.bin"
     run([LLVM_OBJCOPY, "-O", "binary", elf, bin_path])
-    print(f"[OK] {board}-installer (arm):")
-    print(size_elf("arm", elf))
+    if not quiet:
+        print(f"[OK] {board}-installer (arm):")
+        print(size_elf("arm", elf))
     return bin_path
 
 
-def build_board(board: str, role: str):
+def build_board(board: str, role: str, quiet: bool = False):
     cfg = BOARDS[board]
     arch = cfg["arch"]
     out_dir = ROOT / "build" / f"{board}-{role}"
@@ -286,8 +293,9 @@ def build_board(board: str, role: str):
     else:
         package_esp_bin(cfg["pkg"], elf, dist_dir / f"{board}-{role}.bin")
 
-    print(f"[OK] {board}-{role} ({arch}):")
-    print(size_elf(arch, elf))
+    if not quiet:
+        print(f"[OK] {board}-{role} ({arch}):")
+        print(size_elf(arch, elf))
 
 
 def main():
