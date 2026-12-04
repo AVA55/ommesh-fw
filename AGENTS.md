@@ -32,8 +32,8 @@ All three architectures under `arch/{arm,rv32,xtensa}/` share a mirrored subsyst
 | `ble/` | `p256.S`, `ble_crypto.S`, `att.S`, `smp.S` |
 | `proto/` | `mcrs_ext.S`, `region_room.S`, `timesync.S`, `bridge_net.S`, `storage_fs.S`, `lpp_sensors.S`, `gps_nmea.S`, `ui_engine.S` → `ui/{ui_state,ui_canvas,ui_format,ui_render}.inc` |
 | `radio/` | `sx1262.S` (ARM & Xtensa), `lr2021.S` (RV32) |
-| `hal/` | MCU startup, clocks, SPI/I2C/UART/USB, flash/RNG, SoftDevice SVC (ARM) |
-| `app/` | `app_companion.S`, `app_repeater.S` (and optional `app_common.S` if extracted) |
+| `hal/` | MCU startup, clocks, SPI/I2C/UART/USB, flash/RNG, `softdevice_svc.S` → `sd/{sd_soc,sd_ble_init,sd_ble_poll}.inc` (ARM) |
+| `app/` | `app_common.S` (shared FlashOps/OTA/display runtime), `app_companion.S`, `app_repeater.S` |
 | `include/` | Shared constants (`meshcore_consts.inc`, `ble_consts.inc`, `ota_consts.inc`, `proto_consts.inc`, `ui_consts.inc`) & `rodata/*.inc` |
 | `boards/` | Per-board linker scripts, pinouts, and standalone nRF52840 installers (`promicro`, `t-echo`) |
 | `tests/` | Unified freestanding C test suites (`test_crypto.c`, `test_protocol.c`, `test_ota.c`, `test_ble.c`, `test_rs_ext.c`, `test_proto_parity.c`, `test_ui_ota.c`) + `crt0_<isa>.S` |

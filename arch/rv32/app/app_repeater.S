@@ -96,25 +96,6 @@
 .Lrep_mqtt_topic:   .ascii "meshcore/xiao-c6/rx"
 .Lrep_jwt_aud:      .ascii "https://meshcore.io"
 
-.align 2
-.Lrep_ota_vt:
-    .word .Lrep_vt_cap
-    .word .Lrep_vt_erase
-    .word .Lrep_vt_write
-    .word .Lrep_vt_read
-    .word .Lrep_vt_activate
-    .word .Lrep_vt_runcap
-    .word .Lrep_vt_readrun
-    .word 0                             /* format = 0 (ESP32) */
-    .word OTA_ESP_CHIP_ESP32C6          /* chip_id = 0x000D */
-    .word 0x42000000                    /* load_addr */
-
-.Lrep_flash_ops:
-    .word .Lrep_fops_read
-    .word .Lrep_fops_write
-    .word .Lrep_fops_erase
-    .word .Lrep_nvm_flash
-
 .section .bss.app_repeater, "aw", @nobits
 .align 2
 .Lrep_node:         .space NODE_STRUCT_SIZE
@@ -152,6 +133,7 @@
 .Lrep_bme_out:      .space 12
 .Lrep_ds_epoch:     .space 4
 .Lrep_lpp_buf:      .space 64
+.Lrep_inplace_plan: .space INPLACE_PLAN_CAP
 .Lrep_ina_regs:     .space 8            /* die_id u16, bus u16, cur i16, pwr u16 */
 .Lrep_bme_tp26:     .space 26
 .Lrep_bme_hum7:     .space 7
@@ -167,46 +149,11 @@
 .Lrep_bridge_state: .space BR_STRUCT_SIZE
 .Lrep_fb1024:       .space 1024
 .Lrep_uplink_buf:   .space 512
-.Lrep_nvm_flash:    .space NVM_ARENA_SIZE
-.Lrep_ota_slot:     .space OTA_SLOT_SIZE
-.Lrep_inplace_plan: .space INPLACE_PLAN_CAP
-.balign 4
-g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
 
 /* ============================================================================
  * Small helpers + Board FlashOps & OtaTargetVtable backends
  * ============================================================================ */
 .section .text.app_repeater_helpers, "ax", @progbits
-.balign 4
-
-/* Copy NUL-terminated string a1 -> a0 (max a2 bytes incl NUL) */
-.Lrep_strcpy:
-    addi    a2, a2, -1
-.Lsc_loop:
-    beqz    a2, .Lsc_term
-    lbu     t0, 0(a1)
-    beqz    t0, .Lsc_term
-    sb      t0, 0(a0)
-    addi    a0, a0, 1
-    addi    a1, a1, 1
-    addi    a2, a2, -1
-    j       .Lsc_loop
-.Lsc_term:
-    sb      zero, 0(a0)
-    ret
-
-/* Copy a2 bytes from a1 to a0 */
-.Lrep_memcpy:
-    beqz    a2, .Lmc_done
-.Lmc_lp:
-    lbu     t0, 0(a1)
-    sb      t0, 0(a0)
-    addi    a0, a0, 1
-    addi    a1, a1, 1
-    addi    a2, a2, -1
-    bnez    a2, .Lmc_lp
-.Lmc_done:
-    ret
 
 /* Compare prefix a0 (len a1) with pfx a2 (len a3) -> 1 if match, 0 else */
 .Lrep_has_pfx:
@@ -239,130 +186,6 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     li      a0, 0
     ret
 
-/* FlashOps (0=ok, nonzero=err) over NVM_ARENA_SIZE */
-.Lrep_fops_read:
-    /* (ctx=a0, addr=a1, buf=a2, len=a3) -> 0=ok */
-    mv      t3, a0
-    mv      t4, a1
-    mv      t5, a2
-    mv      t6, a3
-    mv      a2, t6
-    li      a3, NVM_ARENA_SIZE
-    bgtu    t4, a3, .Lfop_err
-    sub     t0, a3, t4
-    bgtu    t6, t0, .Lfop_err
-    mv      a0, t5
-    add     a1, t3, t4
-    mv      a2, t6
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    call    .Lrep_memcpy
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
-    li      a0, 0
-    ret
-
-.Lrep_fops_write:
-    /* (ctx=a0, addr=a1, buf=a2, len=a3) -> 0=ok */
-    mv      t3, a0
-    mv      t4, a1
-    mv      t5, a2
-    mv      t6, a3
-    li      a3, NVM_ARENA_SIZE
-    bgtu    t4, a3, .Lfop_err
-    sub     t0, a3, t4
-    bgtu    t6, t0, .Lfop_err
-    add     a0, t3, t4
-    mv      a1, t5
-    mv      a2, t6
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    call    .Lrep_memcpy
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
-    li      a0, 0
-    ret
-
-.Lrep_fops_erase:
-    /* (ctx=a0, addr=a1) -> 0=ok */
-    li      t0, 4096
-    li      t1, NVM_ARENA_SIZE
-    bgtu    a1, t1, .Lfop_err
-    sub     t2, t1, a1
-    bgtu    t0, t2, .Lfop_err
-    add     a0, a0, a1
-    li      t3, 0xFF
-.Lfe_lp:
-    sb      t3, 0(a0)
-    addi    a0, a0, 1
-    addi    t0, t0, -1
-    bnez    t0, .Lfe_lp
-    li      a0, 0
-    ret
-.Lfop_err:
-    li      a0, 1
-    ret
-
-/* OtaTargetVtable (1=ok, 0=err) over OTA_SLOT_SIZE */
-.Lrep_vt_cap:
-.Lrep_vt_runcap:
-    li      a0, OTA_SLOT_SIZE
-    ret
-.Lrep_vt_activate:
-    li      a0, 1
-    ret
-.Lrep_vt_erase:
-    /* (ctx=a0, off=a1, len=a2) -> 1=ok */
-    li      t0, OTA_SLOT_SIZE
-    bgtu    a1, t0, .Lvt_fail
-    sub     t1, t0, a1
-    bgtu    a2, t1, .Lvt_fail
-    add     t2, a0, a1
-    li      t3, 0xFF
-.Lvte_lp:
-    beqz    a2, .Lvt_ok
-    sb      t3, 0(t2)
-    addi    t2, t2, 1
-    addi    a2, a2, -1
-    j       .Lvte_lp
-.Lrep_vt_write:
-    /* (ctx=a0, off=a1, buf=a2, len=a3) -> 1=ok */
-    li      t0, OTA_SLOT_SIZE
-    bgtu    a1, t0, .Lvt_fail
-    sub     t1, t0, a1
-    bgtu    a3, t1, .Lvt_fail
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    add     a0, a0, a1
-    mv      a1, a2
-    mv      a2, a3
-    call    .Lrep_memcpy
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
-    li      a0, 1
-    ret
-.Lrep_vt_read:
-.Lrep_vt_readrun:
-    /* (ctx=a0, off=a1, buf=a2, len=a3) -> 1=ok */
-    li      t0, OTA_SLOT_SIZE
-    bgtu    a1, t0, .Lvt_fail
-    sub     t1, t0, a1
-    bgtu    a3, t1, .Lvt_fail
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    add     a1, a0, a1
-    mv      a0, a2
-    mv      a2, a3
-    call    .Lrep_memcpy
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
-.Lvt_ok:
-    li      a0, 1
-    ret
-.Lvt_fail:
-    li      a0, 0
-    ret
-
 /* ----------------------------------------------------------------------------
  * Boot Phase 2 pre-identity check:
  *   Returns a0 = 1 if upstream LittleFS key migrated, 0 if fresh TRNG key needed.
@@ -374,7 +197,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     mv      s0, a0                      /* node */
 
     /* Load trial FwState from redundant flash pair; init NO_TRIAL if absent */
-    la      a0, .Lrep_flash_ops
+    la      a0, g_app_flash_ops
     li      a1, 0x0000
     li      a2, 0x1000
     la      a3, .Lrep_fw_state
@@ -399,7 +222,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     li      a5, 1
     call    mc_crash_record
 .Lrp_save_init_fws:
-    la      a0, .Lrep_flash_ops
+    la      a0, g_app_flash_ops
     li      a1, 0x0000
     li      a2, 0x1000
     la      a3, .Lrep_fw_state
@@ -451,7 +274,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     lw      a2, 0(t0)
     mv      a0, s0
     la      a1, g_esp_flash_ops
-    la      a3, .Lrep_ota_slot
+    la      a3, g_app_ota_slot
     call    mc_repeater_load_mcrs_flash
     beqz    a0, .Lrp_try_lfs
 
@@ -471,7 +294,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
 
 .Lrp_try_lfs:
     /* Upstream LittleFS v1 key migration */
-    la      a0, .Lrep_nvm_flash
+    la      a0, g_app_nvm_flash
     li      a1, NVM_ARENA_SIZE
     addi    a2, s0, NODE_OFF_PUB_KEY
     addi    a3, s0, NODE_OFF_PRV_KEY
@@ -549,7 +372,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     li      t1, 0x4000
     sw      t1, 4(t0)                   /* end_addr */
     la      a0, .Lrep_log_state
-    la      a1, .Lrep_flash_ops
+    la      a1, g_app_flash_ops
     addi    a2, s0, NODE_OFF_PUB_KEY
     li      a3, MC_PUB_KEY_SIZE
     call    mc_log_append_safe
@@ -561,7 +384,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     bne     t0, t1, .Lrp2_ui
     la      a0, .Lrep_fw_state
     call    mc_fwstate_confirm
-    la      a0, .Lrep_flash_ops
+    la      a0, g_app_flash_ops
     li      a1, 0x0000
     li      a2, 0x1000
     la      a3, .Lrep_fw_state
@@ -599,18 +422,18 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     li      a1, 250                     /* rtt_ms */
     call    mc_fwpull_next_backoff_ms
 
-    la      a0, .Lrep_ota_slot
+    la      a0, g_app_ota_slot
     li      a1, 4096
-    la      a2, .Lrep_ota_slot
+    la      a2, g_app_ota_slot
     li      a3, 4096
     li      a4, 4096
     la      a5, .Lrep_inplace_plan
     li      a6, INPLACE_PLAN_CAP
     call    mc_inplace_build_plan
 
-    la      a0, .Lrep_ota_slot
+    la      a0, g_app_ota_slot
     li      a1, 4096
-    la      a2, .Lrep_ota_slot
+    la      a2, g_app_ota_slot
     li      a3, 4096
     li      a4, 4096
     la      a5, .Lrep_inplace_plan
@@ -974,15 +797,15 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     addi    a0, t4, 8
     la      a1, .Lrep_fw_brand
     li      a2, 12
-    call    .Lrep_memcpy
+    call    app_memcpy
     la      a0, (.Lrep_bin_out + 3 + 20)
     la      a1, .Lrep_model_str
     li      a2, 40
-    call    .Lrep_strcpy
+    call    app_strcpy
     la      a0, (.Lrep_bin_out + 3 + 60)
     la      a1, .Lrep_ver_str
     li      a2, 20
-    call    .Lrep_strcpy
+    call    app_strcpy
     li      a0, 82
     j       .Lrdb_send_v14
 
@@ -1099,12 +922,12 @@ app_main:
     addi    a0, s0, NODE_OFF_NAME
     la      a1, .Lrep_default_name
     li      a2, 32
-    call    .Lrep_strcpy
+    call    app_strcpy
 
     addi    a0, s0, NODE_OFF_ADMIN_PASS
     la      a1, .Lrep_admin_pass
     li      a2, 16
-    call    .Lrep_strcpy
+    call    app_strcpy
 
     li      t0, DEFAULT_FREQ_HZ
     sw      t0, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s0)

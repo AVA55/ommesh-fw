@@ -68,25 +68,6 @@
 .section .rodata.app_companion, "a", @progbits
 .Lcmp_default_name: .asciz "XIAO-C6-Comp"
 
-.align 2
-.Lcmp_ota_vt:
-    .word .Lcmp_vt_cap
-    .word .Lcmp_vt_erase
-    .word .Lcmp_vt_write
-    .word .Lcmp_vt_read
-    .word .Lcmp_vt_activate
-    .word .Lcmp_vt_runcap
-    .word .Lcmp_vt_readrun
-    .word 0                             /* format = 0 (ESP32) */
-    .word OTA_ESP_CHIP_ESP32C6          /* chip_id = 0x000D */
-    .word 0x42000000                    /* load_addr */
-
-.Lcmp_flash_ops:
-    .word .Lcmp_fops_read
-    .word .Lcmp_fops_write
-    .word .Lcmp_fops_erase
-    .word .Lcmp_nvm_flash
-
 .section .bss.app_companion, "aw", @nobits
 .align 2
 .Lcmp_node:         .space NODE_STRUCT_SIZE
@@ -122,163 +103,13 @@ g_ui_gps_valid:     .byte 0
 .Lcmp_ack_table:    .space ACK_TABLE_SIZE
 .Lcmp_flood_guard:  .space FG_STRUCT_SIZE
 .Lcmp_fb1024:       .space 1024
-.Lcmp_nvm_flash:    .space NVM_ARENA_SIZE
-.Lcmp_ota_slot:     .space OTA_SLOT_SIZE
 .Lcmp_rx_last_ms:   .word 0
 .Lcmp_inplace_plan: .space INPLACE_PLAN_CAP
-.balign 4
-g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
 
 /* ============================================================================
  * Small helpers + Board FlashOps & OtaTargetVtable backends
  * ============================================================================ */
 .section .text.app_companion_helpers, "ax", @progbits
-.balign 4
-
-.Lcmp_strcpy:
-    addi    a2, a2, -1
-.Lcsc_loop:
-    beqz    a2, .Lcsc_term
-    lbu     t0, 0(a1)
-    beqz    t0, .Lcsc_term
-    sb      t0, 0(a0)
-    addi    a0, a0, 1
-    addi    a1, a1, 1
-    addi    a2, a2, -1
-    j       .Lcsc_loop
-.Lcsc_term:
-    sb      zero, 0(a0)
-    ret
-
-.Lcmp_memcpy:
-    beqz    a2, .Lcmc_done
-.Lcmc_lp:
-    lbu     t0, 0(a1)
-    sb      t0, 0(a0)
-    addi    a0, a0, 1
-    addi    a1, a1, 1
-    addi    a2, a2, -1
-    bnez    a2, .Lcmc_lp
-.Lcmc_done:
-    ret
-
-/* FlashOps (0=ok, nonzero=err) over NVM_ARENA_SIZE */
-.Lcmp_fops_read:
-    mv      t3, a0
-    mv      t4, a1
-    mv      t5, a2
-    mv      t6, a3
-    li      a3, NVM_ARENA_SIZE
-    bgtu    t4, a3, .Lcfop_err
-    sub     t0, a3, t4
-    bgtu    t6, t0, .Lcfop_err
-    mv      a0, t5
-    add     a1, t3, t4
-    mv      a2, t6
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    call    .Lcmp_memcpy
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
-    li      a0, 0
-    ret
-
-.Lcmp_fops_write:
-    mv      t3, a0
-    mv      t4, a1
-    mv      t5, a2
-    mv      t6, a3
-    li      a3, NVM_ARENA_SIZE
-    bgtu    t4, a3, .Lcfop_err
-    sub     t0, a3, t4
-    bgtu    t6, t0, .Lcfop_err
-    add     a0, t3, t4
-    mv      a1, t5
-    mv      a2, t6
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    call    .Lcmp_memcpy
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
-    li      a0, 0
-    ret
-
-.Lcmp_fops_erase:
-    li      t0, 4096
-    li      t1, NVM_ARENA_SIZE
-    bgtu    a1, t1, .Lcfop_err
-    sub     t2, t1, a1
-    bgtu    t0, t2, .Lcfop_err
-    add     a0, a0, a1
-    li      t3, 0xFF
-.Lcfe_lp:
-    sb      t3, 0(a0)
-    addi    a0, a0, 1
-    addi    t0, t0, -1
-    bnez    t0, .Lcfe_lp
-    li      a0, 0
-    ret
-.Lcfop_err:
-    li      a0, 1
-    ret
-
-/* OtaTargetVtable (1=ok, 0=err) over OTA_SLOT_SIZE */
-.Lcmp_vt_cap:
-.Lcmp_vt_runcap:
-    li      a0, OTA_SLOT_SIZE
-    ret
-.Lcmp_vt_activate:
-    li      a0, 1
-    ret
-.Lcmp_vt_erase:
-    li      t0, OTA_SLOT_SIZE
-    bgtu    a1, t0, .Lcvt_fail
-    sub     t1, t0, a1
-    bgtu    a2, t1, .Lcvt_fail
-    add     t2, a0, a1
-    li      t3, 0xFF
-.Lcvte_lp:
-    beqz    a2, .Lcvt_ok
-    sb      t3, 0(t2)
-    addi    t2, t2, 1
-    addi    a2, a2, -1
-    j       .Lcvte_lp
-.Lcmp_vt_write:
-    li      t0, OTA_SLOT_SIZE
-    bgtu    a1, t0, .Lcvt_fail
-    sub     t1, t0, a1
-    bgtu    a3, t1, .Lcvt_fail
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    add     a0, a0, a1
-    mv      a1, a2
-    mv      a2, a3
-    call    .Lcmp_memcpy
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
-    li      a0, 1
-    ret
-.Lcmp_vt_read:
-.Lcmp_vt_readrun:
-    li      t0, OTA_SLOT_SIZE
-    bgtu    a1, t0, .Lcvt_fail
-    sub     t1, t0, a1
-    bgtu    a3, t1, .Lcvt_fail
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    add     a1, a0, a1
-    mv      a0, a2
-    mv      a2, a3
-    call    .Lcmp_memcpy
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
-.Lcvt_ok:
-    li      a0, 1
-    ret
-.Lcvt_fail:
-    li      a0, 0
-    ret
-
 /* Emit v14 '>' response of payload len a0 from .Lcmp_out_frame+3 */
 .Lcmp_send_v14:
     beqz    a0, .Lcsv_ret
@@ -301,9 +132,9 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     li      a0, 0
     li      a1, 200
     call    mc_fwpull_next_backoff_ms
-    la      a0, .Lcmp_ota_slot
+    la      a0, g_app_ota_slot
     li      a1, 4096
-    la      a2, .Lcmp_ota_slot
+    la      a2, g_app_ota_slot
     li      a3, 4096
     li      a4, 4096
     la      a5, .Lcmp_inplace_plan
@@ -324,7 +155,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     sw      s0, 8(sp)
     mv      s0, a0
 
-    la      a0, .Lcmp_flash_ops
+    la      a0, g_app_flash_ops
     li      a1, 0x0000
     li      a2, 0x1000
     la      a3, .Lcmp_fw_state
@@ -349,7 +180,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     li      a5, 1
     call    mc_crash_record
 .Lcp_save_fws:
-    la      a0, .Lcmp_flash_ops
+    la      a0, g_app_flash_ops
     li      a1, 0x0000
     li      a2, 0x1000
     la      a3, .Lcmp_fw_state
@@ -395,7 +226,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     lw      a3, 0(t0)
     mv      a0, s0
     la      a1, g_esp_flash_ops
-    la      a4, .Lcmp_ota_slot
+    la      a4, g_app_ota_slot
     call    mc_companion_load_mcrs_flash
     beqz    a0, .Lcp_try_lfs
 
@@ -414,7 +245,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     j       .Lcp_pre_ret
 
 .Lcp_try_lfs:
-    la      a0, .Lcmp_nvm_flash
+    la      a0, g_app_nvm_flash
     li      a1, NVM_ARENA_SIZE
     addi    a2, s0, NODE_OFF_PUB_KEY
     addi    a3, s0, NODE_OFF_PRV_KEY
@@ -484,7 +315,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     li      t1, 0x4000
     sw      t1, 4(t0)
     la      a0, .Lcmp_log_state
-    la      a1, .Lcmp_flash_ops
+    la      a1, g_app_flash_ops
     addi    a2, s0, NODE_OFF_PUB_KEY
     li      a3, MC_PUB_KEY_SIZE
     call    mc_log_append_safe
@@ -495,7 +326,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     bne     t0, t1, .Lcp2_ui
     la      a0, .Lcmp_fw_state
     call    mc_fwstate_confirm
-    la      a0, .Lcmp_flash_ops
+    la      a0, g_app_flash_ops
     li      a1, 0x0000
     li      a2, 0x1000
     la      a3, .Lcmp_fw_state
@@ -820,7 +651,7 @@ app_main:
     addi    a0, s0, NODE_OFF_NAME
     la      a1, .Lcmp_default_name
     li      a2, 32
-    call    .Lcmp_strcpy
+    call    app_strcpy
 
     li      t0, DEFAULT_FREQ_HZ
     sw      t0, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s0)

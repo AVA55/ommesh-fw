@@ -275,10 +275,13 @@ def build_board(board: str, role: str, quiet: bool = False):
 
     role_macro = f"ROLE_{role.upper()}=1"
     board_macro = f"TARGET_BOARD_{board.upper().replace('-', '_')}=1"
+    obj_root = out_dir / "obj"
+    if obj_root.exists():
+        shutil.rmtree(obj_root)
     objs = []
     for s in srcs:
         rel = s.relative_to(ROOT).with_suffix(".o")
-        obj = out_dir / "obj" / rel
+        obj = obj_root / rel
         assemble(arch, s, obj, defines=[role_macro, board_macro])
         objs.append(obj)
 

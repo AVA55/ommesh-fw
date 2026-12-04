@@ -59,24 +59,17 @@
 .Lrep_ble_rsp:  .ascii "BLE>"
 .Lrep_ota_rsp:  .ascii "OTA>"
 
-    /* FlashOps vtable (16B) for storage_fs.S */
-    .align 4
-.Lrep_flash_ops:
-    .word rep_nvm_read
-    .word rep_nvm_write
-    .word rep_nvm_erase
-    .word g_nvm_stage
 
     /* OtaTargetVtable (44B) for ota.S (ESP32-S3 chip_id=0x0009) */
     .align 4
 .Lrep_ota_vt:
-    .word rep_ota_cap               /* +0  capacity */
-    .word rep_ota_erase             /* +4  erase */
-    .word rep_ota_write             /* +8  write */
-    .word rep_ota_read              /* +12 read */
+    .word app_ota_cap               /* +0  capacity */
+    .word app_ota_erase             /* +4  erase */
+    .word app_ota_write             /* +8  write */
+    .word app_ota_read              /* +12 read */
     .word rep_ota_activate          /* +16 activate_with */
-    .word rep_ota_cap               /* +20 running_capacity */
-    .word rep_ota_read_run          /* +24 read_running */
+    .word app_ota_cap               /* +20 running_capacity */
+    .word app_ota_read_run          /* +24 read_running */
     .word 0                         /* +28 format_type (0 = ESP32) */
     .word 0x0009                    /* +32 chip_id (ESP32-S3) */
     .word 0                         /* +36 load_addr */
@@ -122,152 +115,17 @@ g_lpp_buf:      .space 64
 g_uplink_buf:   .space 384
 g_nmea_buf:     .space 96
 g_nmea_len:     .space 4
-g_oled_fb:      .space 1024
-g_nvm_stage:    .space NVM_STAGE_SIZE
 g_bin_in:       .space 264
 g_bin_out:      .space 264
 g_bin_len:      .space 4
 g_bin_exp:      .space 4
     .align 4
-g_ota_work_buf: .space OTA_WORK_BUF_SIZE
 
     .text
 
 /* ============================================================================
  * Flash & OTA Target Vtable Callbacks (ESP32-S3 NVM staging + DROM running)
  * ============================================================================ */
-    .align 4
-    .type rep_nvm_read, @function
-rep_nvm_read:
-    /* a2=ctx, a3=addr, a4=dst, a5=len -> 1=ok, 0=err */
-    entry   sp, 16
-    movi    a8, NVM_STAGE_SIZE
-    add     a9, a3, a5
-    bltu    a8, a9, .Lrnr_err
-    add     a8, a2, a3
-.Lrnr_cp:
-    beqz    a5, .Lrnr_ok
-    l8ui    a9, a8, 0
-    s8i     a9, a4, 0
-    addi    a8, a8, 1
-    addi    a4, a4, 1
-    addi    a5, a5, -1
-    j       .Lrnr_cp
-.Lrnr_ok:
-    movi    a2, 1
-    retw.n
-.Lrnr_err:
-    movi    a2, 0
-    retw.n
-    .size rep_nvm_read, .-rep_nvm_read
-
-    .align 4
-    .type rep_nvm_write, @function
-rep_nvm_write:
-    entry   sp, 16
-    movi    a8, NVM_STAGE_SIZE
-    add     a9, a3, a5
-    bltu    a8, a9, .Lrnw_err
-    add     a8, a2, a3
-.Lrnw_cp:
-    beqz    a5, .Lrnw_ok
-    l8ui    a9, a8, 0
-    l8ui    a10, a4, 0
-    and     a9, a9, a10
-    s8i     a9, a8, 0
-    addi    a8, a8, 1
-    addi    a4, a4, 1
-    addi    a5, a5, -1
-    j       .Lrnw_cp
-.Lrnw_ok:
-    movi    a2, 1
-    retw.n
-.Lrnw_err:
-    movi    a2, 0
-    retw.n
-    .size rep_nvm_write, .-rep_nvm_write
-
-    .align 4
-    .type rep_nvm_erase, @function
-rep_nvm_erase:
-    entry   sp, 16
-    movi    a8, NVM_STAGE_SIZE
-    add     a9, a3, a4
-    bltu    a8, a9, .Lrne_err
-    add     a8, a2, a3
-    movi    a9, 0xFF
-.Lrne_ff:
-    beqz    a4, .Lrne_ok
-    s8i     a9, a8, 0
-    addi    a8, a8, 1
-    addi    a4, a4, -1
-    j       .Lrne_ff
-.Lrne_ok:
-    movi    a2, 1
-    retw.n
-.Lrne_err:
-    movi    a2, 0
-    retw.n
-    .size rep_nvm_erase, .-rep_nvm_erase
-
-    .align 4
-    .type rep_ota_cap, @function
-rep_ota_cap:
-    entry   sp, 16
-    movi    a2, NVM_STAGE_SIZE
-    retw.n
-    .size rep_ota_cap, .-rep_ota_cap
-
-    .align 4
-    .type rep_ota_erase, @function
-rep_ota_erase:
-    entry   sp, 32
-    mov     a10, a2; mov a11, a3; mov a12, a4
-    call8   rep_nvm_erase
-    mov     a2, a10
-    retw.n
-    .size rep_ota_erase, .-rep_ota_erase
-
-    .align 4
-    .type rep_ota_write, @function
-rep_ota_write:
-    entry   sp, 32
-    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5
-    call8   rep_nvm_write
-    mov     a2, a10
-    retw.n
-    .size rep_ota_write, .-rep_ota_write
-
-    .align 4
-    .type rep_ota_read, @function
-rep_ota_read:
-    entry   sp, 32
-    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5
-    call8   rep_nvm_read
-    mov     a2, a10
-    retw.n
-    .size rep_ota_read, .-rep_ota_read
-
-    .align 4
-    .type rep_ota_read_run, @function
-rep_ota_read_run:
-    /* Read running firmware window from ESP32-S3 DROM (0x3C000020) */
-    entry   sp, 16
-    movi    a8, 0x3C000020
-    add     a8, a8, a3
-.Lror_cp:
-    beqz    a5, .Lror_ok
-    l8ui    a9, a8, 0
-    s8i     a9, a4, 0
-    addi    a8, a8, 1
-    addi    a4, a4, 1
-    addi    a5, a5, -1
-    j       .Lror_cp
-.Lror_ok:
-    movi    a2, 1
-    retw.n
-    .size rep_ota_read_run, .-rep_ota_read_run
-
     .align 4
     .type rep_ota_activate, @function
 rep_ota_activate:
@@ -397,9 +255,9 @@ rep_phase2_boot:
     movi    a10, g_nvm_stage
     movi    a11, 0
     movi    a12, NVM_STAGE_SIZE
-    call8   rep_nvm_erase
+    call8   app_nvm_erase
 
-    movi    a10, .Lrep_flash_ops
+    movi    a10, g_app_flash_ops
     movi    a11, 0
     movi    a12, 4096
     addi    a13, a2, NODE_OFF_PRV_KEY
@@ -409,7 +267,7 @@ rep_phase2_boot:
     movi    a4, g_log_st
     movi    a8, 0;    s32i a8, a4, 0
     movi    a8, 4096; s32i a8, a4, 4
-    movi    a10, .Lrep_flash_ops
+    movi    a10, g_app_flash_ops
     movi    a11, g_log_st
     addi    a12, a2, NODE_OFF_PUB_KEY
     movi    a13, MC_PUB_KEY_SIZE
@@ -475,27 +333,6 @@ rep_phase2_boot:
     .size rep_phase2_boot, .-rep_phase2_boot
 
     .align 4
-    .type rep_blit_ui, @function
-rep_blit_ui:
-    entry   sp, 16
-    movi    a8, hal_display_blit_1bit
-    beqz    a8, 1f
-    movi    a10, g_oled_fb
-    callx8  a8
-1:  retw.n
-    .size rep_blit_ui, .-rep_blit_ui
-
-    .align 4
-    .type rep_off_ui, @function
-rep_off_ui:
-    entry   sp, 16
-    movi    a8, hal_display_off
-    beqz    a8, 1f
-    callx8  a8
-1:  retw.n
-    .size rep_off_ui, .-rep_off_ui
-
-    .align 4
     .type rep_refresh_ui, @function
 rep_refresh_ui:
     /* a2 = node, a3 = now_ms */
@@ -542,9 +379,9 @@ rep_refresh_ui:
     movi    a13, g_oled_fb
     call8   mc_ui_render
     beqz    a10, 2f
-    call8   rep_blit_ui
+    call8   app_blit_ui
     retw.n
-2:  call8   rep_off_ui
+2:  call8   app_off_ui
     retw.n
     .size rep_refresh_ui, .-rep_refresh_ui
 

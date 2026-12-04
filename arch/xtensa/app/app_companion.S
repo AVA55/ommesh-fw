@@ -44,24 +44,16 @@
     .align 4
 .Lcomp_fw_ver:  .asciz "v1.18.0-asm"
 
-    /* FlashOps vtable (16B) */
-    .align 4
-.Lcomp_flash_ops:
-    .word comp_nvm_read
-    .word comp_nvm_write
-    .word comp_nvm_erase
-    .word g_nvm_stage
-
     /* OtaTargetVtable (44B) for ota.S (ESP32-S3 chip_id=0x0009) */
     .align 4
 .Lcomp_ota_vt:
-    .word comp_ota_cap              /* +0  capacity */
-    .word comp_ota_erase            /* +4  erase */
-    .word comp_ota_write            /* +8  write */
-    .word comp_ota_read             /* +12 read */
+    .word app_ota_cap              /* +0  capacity */
+    .word app_ota_erase            /* +4  erase */
+    .word app_ota_write            /* +8  write */
+    .word app_ota_read             /* +12 read */
     .word comp_ota_activate         /* +16 activate_with */
-    .word comp_ota_cap              /* +20 running_capacity */
-    .word comp_ota_read_run         /* +24 read_running */
+    .word app_ota_cap              /* +20 running_capacity */
+    .word app_ota_read_run         /* +24 read_running */
     .word 0                         /* +28 format_type (0 = ESP32) */
     .word 0x0009                    /* +32 chip_id (ESP32-S3) */
     .word 0                         /* +36 load_addr */
@@ -107,146 +99,12 @@ g_nmea_len:     .space 4
     .global g_ui_gps_valid
 g_ui_gps_valid: .byte 0
     .align 4
-g_oled_fb:      .space 1024
-g_nvm_stage:    .space NVM_STAGE_SIZE
-    .align 4
-g_ota_work_buf: .space OTA_WORK_BUF_SIZE
 
     .text
 
 /* ============================================================================
- * Flash & OTA Target Vtable Callbacks (ESP32-S3 NVM staging + DROM running)
+ * OTA Target Activate Callback (Companion)
  * ============================================================================ */
-    .align 4
-    .type comp_nvm_read, @function
-comp_nvm_read:
-    entry   sp, 16
-    movi    a8, NVM_STAGE_SIZE
-    add     a9, a3, a5
-    bltu    a8, a9, .Lcnr_err
-    add     a8, a2, a3
-.Lcnr_cp:
-    beqz    a5, .Lcnr_ok
-    l8ui    a9, a8, 0
-    s8i     a9, a4, 0
-    addi    a8, a8, 1
-    addi    a4, a4, 1
-    addi    a5, a5, -1
-    j       .Lcnr_cp
-.Lcnr_ok:
-    movi    a2, 1
-    retw.n
-.Lcnr_err:
-    movi    a2, 0
-    retw.n
-    .size comp_nvm_read, .-comp_nvm_read
-
-    .align 4
-    .type comp_nvm_write, @function
-comp_nvm_write:
-    entry   sp, 16
-    movi    a8, NVM_STAGE_SIZE
-    add     a9, a3, a5
-    bltu    a8, a9, .Lcnw_err
-    add     a8, a2, a3
-.Lcnw_cp:
-    beqz    a5, .Lcnw_ok
-    l8ui    a9, a8, 0
-    l8ui    a10, a4, 0
-    and     a9, a9, a10
-    s8i     a9, a8, 0
-    addi    a8, a8, 1
-    addi    a4, a4, 1
-    addi    a5, a5, -1
-    j       .Lcnw_cp
-.Lcnw_ok:
-    movi    a2, 1
-    retw.n
-.Lcnw_err:
-    movi    a2, 0
-    retw.n
-    .size comp_nvm_write, .-comp_nvm_write
-
-    .align 4
-    .type comp_nvm_erase, @function
-comp_nvm_erase:
-    entry   sp, 16
-    movi    a8, NVM_STAGE_SIZE
-    add     a9, a3, a4
-    bltu    a8, a9, .Lcne_err
-    add     a8, a2, a3
-    movi    a9, 0xFF
-.Lcne_ff:
-    beqz    a4, .Lcne_ok
-    s8i     a9, a8, 0
-    addi    a8, a8, 1
-    addi    a4, a4, -1
-    j       .Lcne_ff
-.Lcne_ok:
-    movi    a2, 1
-    retw.n
-.Lcne_err:
-    movi    a2, 0
-    retw.n
-    .size comp_nvm_erase, .-comp_nvm_erase
-
-    .align 4
-    .type comp_ota_cap, @function
-comp_ota_cap:
-    entry   sp, 16
-    movi    a2, NVM_STAGE_SIZE
-    retw.n
-    .size comp_ota_cap, .-comp_ota_cap
-
-    .align 4
-    .type comp_ota_erase, @function
-comp_ota_erase:
-    entry   sp, 32
-    mov     a10, a2; mov a11, a3; mov a12, a4
-    call8   comp_nvm_erase
-    mov     a2, a10
-    retw.n
-    .size comp_ota_erase, .-comp_ota_erase
-
-    .align 4
-    .type comp_ota_write, @function
-comp_ota_write:
-    entry   sp, 32
-    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5
-    call8   comp_nvm_write
-    mov     a2, a10
-    retw.n
-    .size comp_ota_write, .-comp_ota_write
-
-    .align 4
-    .type comp_ota_read, @function
-comp_ota_read:
-    entry   sp, 32
-    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5
-    call8   comp_nvm_read
-    mov     a2, a10
-    retw.n
-    .size comp_ota_read, .-comp_ota_read
-
-    .align 4
-    .type comp_ota_read_run, @function
-comp_ota_read_run:
-    entry   sp, 16
-    movi    a8, 0x3C000020
-    add     a8, a8, a3
-.Lcor_cp:
-    beqz    a5, .Lcor_ok
-    l8ui    a9, a8, 0
-    s8i     a9, a4, 0
-    addi    a8, a8, 1
-    addi    a4, a4, 1
-    addi    a5, a5, -1
-    j       .Lcor_cp
-.Lcor_ok:
-    movi    a2, 1
-    retw.n
-    .size comp_ota_read_run, .-comp_ota_read_run
-
     .align 4
     .type comp_ota_activate, @function
 comp_ota_activate:
@@ -367,9 +225,9 @@ comp_phase2_boot:
     movi    a10, g_nvm_stage
     movi    a11, 0
     movi    a12, NVM_STAGE_SIZE
-    call8   comp_nvm_erase
+    call8   app_nvm_erase
 
-    movi    a10, .Lcomp_flash_ops
+    movi    a10, g_app_flash_ops
     movi    a11, 0
     movi    a12, 4096
     addi    a13, a2, NODE_OFF_PRV_KEY
@@ -379,7 +237,7 @@ comp_phase2_boot:
     movi    a4, g_log_st
     movi    a8, 0;    s32i a8, a4, 0
     movi    a8, 4096; s32i a8, a4, 4
-    movi    a10, .Lcomp_flash_ops
+    movi    a10, g_app_flash_ops
     movi    a11, g_log_st
     addi    a12, a2, NODE_OFF_PUB_KEY
     movi    a13, MC_PUB_KEY_SIZE
@@ -432,28 +290,6 @@ comp_phase2_boot:
     .size comp_phase2_boot, .-comp_phase2_boot
 
     .align 4
-    .type comp_blit_ui, @function
-comp_blit_ui:
-    entry   sp, 16
-    movi    a8, hal_display_blit_1bit
-    beqz    a8, 1f
-    movi    a10, g_oled_fb
-    callx8  a8
-1:  retw.n
-    .size comp_blit_ui, .-comp_blit_ui
-
-    .align 4
-    .type comp_off_ui, @function
-comp_off_ui:
-    entry   sp, 16
-    movi    a8, hal_display_off
-    beqz    a8, 1f
-    callx8  a8
-1:  retw.n
-    .size comp_off_ui, .-comp_off_ui
-
-    .align 4
-    .type comp_refresh_ui, @function
 comp_refresh_ui:
     /* a2 = node, a3 = now_ms */
     entry   sp, 32
@@ -517,9 +353,9 @@ comp_refresh_ui:
     movi    a13, g_oled_fb
     call8   mc_ui_render
     beqz    a10, 3f
-    call8   comp_blit_ui
+    call8   app_blit_ui
     retw.n
-3:  call8   comp_off_ui
+3:  call8   app_off_ui
     retw.n
     .size comp_refresh_ui, .-comp_refresh_ui
 
