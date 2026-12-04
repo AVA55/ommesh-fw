@@ -54,7 +54,7 @@
 .equ ROOM_OFF_SUB_NEXT,         52
 .equ ROOM_OFF_SUBS,             56
 .equ ROOM_SUB_STRIDE,           24
-.equ ROOM_MAX_SUBS,             8
+#include "proto_consts.inc"
 .equ ROOM_OFF_POSTS,            248
 .equ ROOM_POST_STRIDE,          164
 .equ ROOM_MAX_POSTS,            16
@@ -65,12 +65,7 @@
  *   +1032 u32 secret_len (0 -> default "LVSITANOS")
  *   +1036 u8[20] secret
  */
-.equ BR_OFF_SEEN,               0
 .equ BR_OFF_SECLEN,             1032
-.equ BR_OFF_SECRET,             1036
-.equ BR_MAGIC_HI,               0xC0
-.equ BR_MAGIC_LO,               0x3E
-.equ BR_MAX_FRAME,              250
 
 /* MqttConnectOpts layout (44 bytes):
  *   +0  const u8 *client_id, +4  u32 client_id_len
@@ -969,8 +964,6 @@ mc_timesync_apply:
     .weak mc_companion_find_pub_by_prefix6
     .weak hal_rng_fill
 
-.equ TS_GW_MAX,         4
-.equ TS_GW_STRIDE,      112
 
     .section .rodata
     .align 4

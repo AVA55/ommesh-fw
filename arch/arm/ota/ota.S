@@ -73,10 +73,7 @@
     .include "meshcore_consts.inc"
 
     /* OtaTargetVtable offsets */
-    .equ VT_CAPACITY,           0
-    .equ VT_ERASE,              4
-    .equ VT_WRITE,              8
-    .equ VT_READ,               12
+#include "ota_consts.inc"
     .equ VT_ACTIVATE_WITH,      16
     .equ VT_RUNNING_CAP,        20
     .equ VT_READ_RUNNING,       24
@@ -117,16 +114,9 @@
     .equ OS_STRUCT_SIZE,        4096
 
     .equ OTA_MAX_CHUNKS,        16384
-    .equ OTA_ERR_NOT_OWNER,     15
-    .equ OTA_ERR_NO_ROOT,       16
-    .equ OTA_ERR_INSTALLED,     17
     .set OTA_ERR_NO_ROLLBACK_SPACE, 18
 
     /* ReleaseManifest offsets (must match release.S) */
-    .equ RM_OFF_IMAGE_LEN,      8
-    .equ RM_OFF_SHA256,         16
-    .equ RM_OFF_VERSION,        48
-    .equ RM_OFF_WIRE_LEN,       80
 
     /* ReleasePolicy offsets (must match release.S) */
     .equ RP_OFF_ROOTS_CNT,      4
@@ -139,7 +129,6 @@
     .equ FW_BOOTS,              3
     .equ FW_SKIP_COUNTER,       4
     .equ FW_FLAGS,              8
-    .equ FW_MAX_TRIAL_BOOTS,    3
 
 /* ============================================================================
  * .section .mcrs — ELF Metadata Record (exported in every firmware image!)

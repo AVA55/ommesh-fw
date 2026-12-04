@@ -23,16 +23,11 @@
 #undef BOARD_T3S3
 #include "meshcore_consts.inc"
 
-.equ COMP_MAX_CHANNELS,             40
-.equ COMP_CHAN_STRIDE,              68
+#include "proto_consts.inc"
 .equ COMP_MAX_CONTACTS,             64
-.equ COMP_CONT_STRIDE,              152
-.equ COMP_CONT_DISK_LEN,            151
 .equ COMP_MSGQ_SLOTS,               16
-.equ COMP_MSGQ_STRIDE,              180
 .equ COMP_SIGN_MAX,                 8192
 .equ COMP_ADV_PATH_SLOTS,           16
-.equ COMP_ADV_PATH_STRIDE,          76
 .equ COMP_ADV_BLOB_SLOTS,           8
 .equ COMP_ADV_BLOB_STRIDE,          184
 .equ COMP_CONN_SLOTS,               4

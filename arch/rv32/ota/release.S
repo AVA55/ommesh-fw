@@ -38,25 +38,11 @@
 
     .include "meshcore_consts.inc"
 
-    .equ RM_OFF_BOARD,      0
-    .equ RM_OFF_ROLE,       1
-    .equ RM_OFF_FLAGS,      2
-    .equ RM_OFF_VER_LEN,    3
-    .equ RM_OFF_COUNTER,    4
-    .equ RM_OFF_IMAGE_LEN,  8
-    .equ RM_OFF_ISSUED,     12
-    .equ RM_OFF_SHA256,     16
-    .equ RM_OFF_VERSION,    48
-    .equ RM_OFF_WIRE_LEN,   80
+#include "ota_consts.inc"
 
-    .equ RP_OFF_ROOTS,      0
     .equ RP_OFF_NUM_ROOTS,  4
-    .equ RP_OFF_OWNERS,     8
     .equ RP_OFF_NUM_OWNERS, 12
-    .equ RP_OFF_BOARD,      16
-    .equ RP_OFF_ROLE,       17
     .equ RP_OFF_MIN_CTR,    20
-    .equ OTA_ERR_NOT_OWNER, 15
 
     .section .rodata.release, "a", @progbits
     .balign 4

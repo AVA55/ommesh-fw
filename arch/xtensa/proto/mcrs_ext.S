@@ -32,8 +32,7 @@
  *          +14 u8 valid
  *          +15 u8 pad
  */
-.equ ACK_PRIMARY_SLOTS,         8
-.equ ACK_OVERFLOW_SLOTS,        24
+#include "proto_consts.inc"
 .equ ACK_SLOT_SIZE,             16
 .equ ACK_OFF_PNEXT,             0
 .equ ACK_OFF_ONEXT,             4
@@ -56,12 +55,9 @@
  *          +12..15 path_confirmed_ms
  */
 .equ FG_OFF_DNEXT,              0
-.equ FG_OFF_DCOUNT,             4
-.equ FG_OFF_DEDUP,              8
 .equ FG_DEDUP_STRIDE,           16
 .equ FG_OFF_PCOUNT,             520
 .equ FG_OFF_PEERS,              524
-.equ FG_PEER_STRIDE,            16
 .equ FG_MAX_PEERS,              16
 
 /* Password throttle state stored in NodeState._pad (+996..1015, 20 bytes) */
@@ -80,12 +76,9 @@
 .equ DUTY_OFF_BALANCE,          0
 .equ DUTY_OFF_UPDATED,          4
 .equ DUTY_OFF_FACTOR,           8
-.equ DUTY_OFF_INIT,             12
 .equ DUTY_OFF_TOTAL_TX,         16
-.equ DUTY_WINDOW_MS,            3600000
 
 /* Offline peer-data queue (8 slots x 180 bytes: 4B len + 176B frame) */
-.equ PDQ_SLOTS,                 8
 .equ PDQ_STRIDE,                180
 
 /* Extended ACL table for SUB_ACL_PAGE pagination (32 slots x 8B: 6B pub + 1B perm + 1B pad) */

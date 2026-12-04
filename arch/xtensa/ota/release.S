@@ -60,7 +60,7 @@
 .equ RPOL_OFF_BOARD,            16
 .equ RPOL_OFF_ROLE,             17
 .equ RPOL_OFF_MIN_COUNTER,      20
-.equ OTA_ERR_NOT_OWNER,         15
+#include "ota_consts.inc"
 
     .section .rodata
     .align 4

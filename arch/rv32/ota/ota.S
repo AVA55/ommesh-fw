@@ -72,10 +72,7 @@
     .include "meshcore_consts.inc"
 
     /* Vtable offsets */
-    .equ VT_CAPACITY,       0
-    .equ VT_ERASE,          4
-    .equ VT_WRITE,          8
-    .equ VT_READ,           12
+#include "ota_consts.inc"
     .equ VT_ACTIVATE,       16
     .equ VT_RUN_CAP,        20
     .equ VT_READ_RUN,       24
@@ -127,9 +124,6 @@
 
     .equ OTA_MAX_CHUNKS,    4096
     .equ OTA_MAX_SECTORS,   512
-    .equ OTA_ERR_NOT_OWNER, 15
-    .equ OTA_ERR_NO_ROOT,   16
-    .equ OTA_ERR_INSTALLED, 17
     .set OTA_ERR_NO_ROLLBACK_SPACE, 18
     .equ OTA_FLAG_STAGED_OK, (1 << 16)
     .equ OTA_DEFAULT_SCRATCH_SZ, 65536

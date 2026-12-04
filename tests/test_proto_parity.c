@@ -1,0 +1,742 @@
+/* ============================================================================
+ * Unified Freestanding C Protocol Parity Test Suite (ARM, RV32, Xtensa)
+ * Replaces tests/{arm,rv32,xtensa}/test_proto_parity.S (~4,300 lines -> 1 file)
+ *
+ * Covers all 7 end-to-end parity tests with meshcore-rs & meshnet:
+ *   1. Channel Reactions (CMD_SEND_CHANNEL_DATA=62 flood+scope+hashmode & direct,
+ *      self-seen echo tracking, GRP_DATA=0x06 RX -> RESP_CODE_CHANNEL_DATA_RECV=27)
+ *   2. Direct Reactions vs Human Chat & UI Message Ring (CLI_DATA no-ACK/no-UI,
+ *      human DM & channel chat -> g_ui_msg_ring + g_last_msg_*, return PATH+ACK)
+ *   3. MCRS v3 0x70 / 0xE0 Peer Data Roundtrip (SUB_INFO, SUB_SEND_PEER_DATA,
+ *      RX [0xE0, 0x03] + auto-ACK, isolated SUB_SYNC_PEER_DATA)
+ *   4. Companion v14 Commands (ADVERT->0x80, GET_ADVERT_PATH=42, EXPORT/REMOVE/
+ *      IMPORT/SHARE, SIGN_START/DATA/FINISH + Ed25519 verify, PRIVKEY, CLI=66)
+ *   5. Over-the-Air Repeater & Discovery (LOGIN/HAS_CONN/LOGOUT, STATUS_REQ,
+ *      TELEMETRY_REQ self & remote, CONTROL_DATA, TRACE_PATH, RAW_DATA)
+ *   6. OTA UI Confirmation Prompt, Reject/Accept & Live Progress Globals
+ *   7. QA Adversarial Edge Cases (40 channels, scope, MCRS scope + illegal arg,
+ *      unique DM reaction TS & zero ACK, SIGN_START/REPEAT_FREQ/PATH_DISC/ANON/
+ *      RAW_PKT/GET_CONTACTS iterator)
+ * ============================================================================ */
+#include "test_harness.h"
+
+/* Assembly prototypes & shared globals */
+extern void mc_sha256(const u8 *data, u32 len, u8 *out32);
+extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
+extern u32  mc_ed25519_verify(const u8 *pub32, const u8 *msg, u32 msg_len, const u8 *sig64);
+extern void mc_packet_hash(const void *pkt, u8 *out8);
+extern u32  mc_seen_check_add(void *seen_tbl, const u8 *hash8);
+extern u32  mc_advert_build_packet(void *node, void *out_pkt);
+extern u32  mc_companion_handle_frame(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+extern u32  mc_companion_rx_packet(void *node, const void *pkt, u8 *push_out, void *reply_pkt);
+extern u32  mc_companion_poll_iter_frame(u8 *out_frame);
+extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *reply_pkt, u32 now_ms);
+extern void mc_ota_init(void *s, const void *vt, void *ctx);
+extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+
+extern u8  g_comp_tx_pkt[];
+extern u32 g_ui_msg_count;
+extern u8  g_ui_msg_ring[];
+extern u8  g_last_msg_from[];
+extern u8  g_last_msg_text[];
+
+extern u32 g_ui_ota_prompt_en;
+extern u32 g_ui_ota_decision;
+extern u32 g_ui_ota_state;
+extern u32 g_ui_ota_done;
+extern u32 g_ui_ota_total;
+extern u8  g_ui_ota_ver[];
+
+/* Aligned test buffers */
+static ALIGN4 u8 t_node_a[NODE_STRUCT_SIZE];
+static ALIGN4 u8 t_node_b[NODE_STRUCT_SIZE];
+static ALIGN4 u8 t_node_r[NODE_STRUCT_SIZE];
+static ALIGN4 u8 t_pkt1[PKT_STRUCT_SIZE];
+static ALIGN4 u8 t_pkt2[PKT_STRUCT_SIZE];
+static ALIGN4 u8 t_pkt3[PKT_STRUCT_SIZE];
+static ALIGN4 u8 t_in[320];
+static ALIGN4 u8 t_out[320];
+static ALIGN4 u8 t_push[320];
+static ALIGN4 u8 t_blob[320];
+static ALIGN4 u8 t_ota_sess[4096];
+static ALIGN4 u8 t_ota_slot[16384];
+static ALIGN4 u8 t_ota_img[128];
+static ALIGN4 u8 t_ota_sha[32];
+static ALIGN4 u8 t_ota_env[128];
+
+static const u8 SEED_A[32] = {
+    0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F,0x20,
+    0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2A,0x2B,0x2C,0x2D,0x2E,0x2F,0x30
+};
+static const u8 SEED_B[32] = {
+    0x41,0x42,0x43,0x44,0x45,0x46,0x47,0x48,0x49,0x4A,0x4B,0x4C,0x4D,0x4E,0x4F,0x50,
+    0x51,0x52,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5A,0x5B,0x5C,0x5D,0x5E,0x5F,0x60
+};
+static const u8 SEED_R[32] = {
+    0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7A,0x7B,0x7C,0x7D,0x7E,0x7F,0x80,
+    0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8A,0x8B,0x8C,0x8D,0x8E,0x8F,0x90
+};
+static const u8 CHAN1_SEC[32] = {
+    0xA0,0xA1,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8,0xA9,0xAA,0xAB,0xAC,0xAD,0xAE,0xAF,
+    0xB0,0xB1,0xB2,0xB3,0xB4,0xB5,0xB6,0xB7,0xB8,0xB9,0xBA,0xBB,0xBC,0xBD,0xBE,0xBF
+};
+static const u8 SCOPE_KEY[16] = {
+    0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80,0x90,0xA0,0xB0,0xC0,0xD0,0xE0,0xF0,0x01
+};
+static const u8 REACT_PAY[5] = { 0x42, 0xF0, 0x9F, 0x91, 0x8D };
+
+/* Helpers */
+static u32 send_cmd(u8 *node, const u8 *payload, u32 len) {
+    t_in[0] = COMP_FRAME_IN;
+    t_in[1] = (u8)(len & 0xFF);
+    t_in[2] = (u8)((len >> 8) & 0xFF);
+    memcpy(t_in + 3, payload, len);
+    return mc_companion_handle_frame(node, t_in, len + 3, t_out, 300);
+}
+
+static void init_node(u8 *node, const u8 *seed, const char *name, u8 role) {
+    memset(node, 0, NODE_STRUCT_SIZE);
+    mc_ed25519_from_seed(seed, node + NODE_OFF_PRV_KEY, node + NODE_OFF_PUB_KEY);
+    strcpy((char *)(node + NODE_OFF_NAME), name);
+    node[NODE_OFF_ROLE] = role;
+    node[NODE_OFF_MAX_HOPS] = 8;
+    wr_le16(node + NODE_OFF_BATT_MV, 3850);
+    wr_le32(node + NODE_OFF_RTC_SEC, 1735689600u);
+    wr_le32(node + NODE_OFF_UPTIME_MS, 5000u);
+    wr_le32(node + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ, 869618000u);
+    wr_le32(node + NODE_OFF_RADIO + RCFG_OFF_BW_HZ, 62500u);
+    node[NODE_OFF_RADIO + RCFG_OFF_SF] = 8;
+    node[NODE_OFF_RADIO + RCFG_OFF_CR] = 5;
+    node[NODE_OFF_RADIO + RCFG_OFF_TX_POWER] = 22;
+}
+
+static void add_contact_cmd(u8 *node, const u8 *peer, u8 type, u8 out_path_len) {
+    ALIGN4 u8 cmd[148];
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = CMD_ADD_UPDATE_CONTACT;
+    memcpy(cmd + 1, peer + NODE_OFF_PUB_KEY, 32);
+    cmd[33] = type;
+    cmd[34] = 0;
+    cmd[35] = out_path_len;
+    memcpy(cmd + 100, peer + NODE_OFF_NAME, 16);
+    wr_le32(cmd + 132, 100u);
+    wr_le32(cmd + 144, 100u);
+    send_cmd(node, cmd, sizeof(cmd));
+}
+
+/* Mock ESP32 OTA flash target */
+static u32 m_ota_cap(void *c) { (void)c; return 16384u; }
+static u32 m_ota_erase(void *c, u32 off, u32 len) { memset((u8 *)c + off, 0xFF, len); return 1; }
+static u32 m_ota_write(void *c, u32 off, const u8 *src, u32 len) { memcpy((u8 *)c + off, src, len); return 1; }
+static u32 m_ota_read(void *c, u32 off, u8 *dst, u32 len) { memcpy(dst, (const u8 *)c + off, len); return 1; }
+static u32 m_ota_act(void *c, u32 sz, u32 allow_no_rb) { (void)c; (void)sz; (void)allow_no_rb; return OTA_ERR_OK; }
+#if defined(ARCH_ARM)
+static u32 m_ota_fmt(void *c) { (void)c; return 0x0009u; }
+#endif
+
+typedef struct {
+    u32 (*cap)(void *);
+    u32 (*erase)(void *, u32, u32);
+    u32 (*write)(void *, u32, const u8 *, u32);
+    u32 (*read)(void *, u32, u8 *, u32);
+    u32 (*activate)(void *, u32, u32);
+    u32 (*rcap)(void *);
+    u32 (*rread)(void *, u32, u8 *, u32);
+#if defined(ARCH_ARM)
+    u32 (*get_format)(void *);
+    u32 nrf_load_addr;
+    u32 nrf_chip_id;
+#else
+    u32 format_type;
+    u32 chip_id;
+    u32 load_addr;
+    const char *fw_ver;
+#endif
+} OtaVt;
+
+static const OtaVt g_ota_vt = {
+    m_ota_cap, m_ota_erase, m_ota_write, m_ota_read, m_ota_act, 0, 0,
+#if defined(ARCH_ARM)
+    m_ota_fmt, 0, 0
+#else
+    0u, 0x0009u, 0u, 0
+#endif
+};
+
+/* ============================================================================
+ * TEST 1: Channel Reactions (Flood + Scope + HashMode, Direct Path, Self-Seen)
+ * ============================================================================ */
+static void test_1_channel_reactions(void) {
+    ALIGN4 u8 cmd[80];
+    u8 hash[8];
+
+    init_node(t_node_a, SEED_A, "Bob", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Alice", MC_ADV_TYPE_CHAT);
+
+    /* Negotiate v14 */
+    cmd[0] = CMD_DEVICE_QUERY; cmd[1] = 14;
+    CHECK(send_cmd(t_node_a, cmd, 2) >= 10 && t_out[3] == RESP_CODE_DEVICE_INFO, "t1_dev_query");
+
+    /* SET_CHANNEL idx=1 "#dev" */
+    memset(cmd, 0, 50);
+    cmd[0] = CMD_SET_CHANNEL; cmd[1] = 1;
+    memcpy(cmd + 2, "#dev", 4);
+    memcpy(cmd + 34, CHAN1_SEC, 16);
+    send_cmd(t_node_a, cmd, 50);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "t1_set_ch1");
+
+    cmd[0] = CMD_GET_CHANNEL; cmd[1] = 1;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 2), 53u, "t1_get_ch1_len");
+    CHECK_EQ(t_out[3], RESP_CODE_CHANNEL_INFO, "t1_get_ch1_code");
+
+    /* SET_FLOOD_SCOPE + SET_PATH_HASH_MODE(1 -> 2B) */
+    cmd[0] = CMD_SET_FLOOD_SCOPE; cmd[1] = 0; memcpy(cmd + 2, SCOPE_KEY, 16);
+    send_cmd(t_node_a, cmd, 18); CHECK_EQ(t_out[3], RESP_CODE_OK, "t1_scope");
+    cmd[0] = CMD_SET_PATH_HASH_MODE; cmd[1] = 0; cmd[2] = 1;
+    send_cmd(t_node_a, cmd, 3); CHECK_EQ(t_out[3], RESP_CODE_OK, "t1_hashmode");
+
+    /* CMD_SEND_CHANNEL_DATA (62) Flood */
+    cmd[0] = CMD_SEND_CHANNEL_DATA; cmd[1] = 1; cmd[2] = OUT_PATH_UNKNOWN;
+    cmd[3] = 0x0E; cmd[4] = 0xFF;
+    memcpy(cmd + 5, REACT_PAY, 5);
+    send_cmd(t_node_a, cmd, 10); CHECK_EQ(t_out[3], RESP_CODE_OK, "t1_send_flood");
+
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_HEADER], (MC_PT_GRP_DATA << 2) | MC_ROUTE_TRANSPORT_FLOOD, "t1_hdr");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], 0x40, "t1_plen");
+    CHECK((rd_le16(g_comp_tx_pkt + PKT_OFF_TC0) | rd_le16(g_comp_tx_pkt + PKT_OFF_TC1)) != 0, "t1_tc");
+    CHECK((rd_le16(t_node_a + NODE_OFF_FLAGS) & NODE_FLAG_TX_PENDING) != 0, "t1_tx_pend");
+
+    mc_packet_hash(g_comp_tx_pkt, hash);
+    CHECK_EQ(mc_seen_check_add(t_node_a + NODE_OFF_SEEN, hash), 1u, "t1_self_seen");
+
+    /* Deliver to Node B */
+    g_comp_tx_pkt[PKT_OFF_SNR] = 28;
+    g_comp_tx_pkt[PKT_OFF_RSSI] = 75;
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, g_comp_tx_pkt, t_push, t_pkt2), 4u, "t1_rx_len");
+    CHECK_EQ(t_push[3], PUSH_CODE_MSG_WAITING, "t1_push_wait");
+    CHECK_EQ(g_ui_msg_count, 0u, "t1_no_ui_ring");
+
+    cmd[0] = CMD_SYNC_NEXT_MESSAGE;
+    CHECK_EQ(send_cmd(t_node_b, cmd, 1), 17u, "t1_sync_len");
+    CHECK_EQ(t_out[3], RESP_CODE_CHANNEL_DATA_RECV, "t1_sync_code");
+    CHECK_EQ(t_out[5], 0, "t1_sync_r5"); CHECK_EQ(t_out[6], 0, "t1_sync_r6");
+    CHECK_EQ(t_out[7], 1, "t1_sync_ch"); CHECK_EQ(t_out[8], 0x40, "t1_sync_plen");
+    CHECK_EQ(t_out[9], 0x0E, "t1_sync_dt0"); CHECK_EQ(t_out[10], 0xFF, "t1_sync_dt1");
+    CHECK_EQ(t_out[11], 5, "t1_sync_dlen");
+    CHECK_MEM(t_out + 12, REACT_PAY, 5, "t1_sync_pay");
+
+    /* Reset scope & hash mode, then send Direct [0xAA, 0xBB] */
+    cmd[0] = CMD_SET_FLOOD_SCOPE; cmd[1] = 0; send_cmd(t_node_a, cmd, 2);
+    cmd[0] = CMD_SET_PATH_HASH_MODE; cmd[1] = 0; cmd[2] = 0; send_cmd(t_node_a, cmd, 3);
+
+    cmd[0] = CMD_SEND_CHANNEL_DATA; cmd[1] = 1; cmd[2] = 2;
+    cmd[3] = 0xAA; cmd[4] = 0xBB; cmd[5] = 0x0E; cmd[6] = 0xFF;
+    memcpy(cmd + 7, REACT_PAY, 5);
+    send_cmd(t_node_a, cmd, 12); CHECK_EQ(t_out[3], RESP_CODE_OK, "t1_direct_ok");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_HEADER], (MC_PT_GRP_DATA << 2) | MC_ROUTE_DIRECT, "t1_dir_hdr");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], 2, "t1_dir_plen");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH + 0], 0xAA, "t1_dir_p0");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH + 1], 0xBB, "t1_dir_p1");
+
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, g_comp_tx_pkt, t_push, t_pkt2), 4u, "t1_dir_rx");
+    cmd[0] = CMD_SYNC_NEXT_MESSAGE; send_cmd(t_node_b, cmd, 1);
+    CHECK_EQ(t_out[3], RESP_CODE_CHANNEL_DATA_RECV, "t1_dir_sync");
+    CHECK_EQ(t_out[8], OUT_PATH_UNKNOWN, "t1_dir_sync_plen");
+    t_pass("channel_reactions_flood_and_direct_tx_rx");
+}
+
+/* ============================================================================
+ * TEST 2: Direct Reactions vs Human Chat, UI Message Ring, Return Path+ACK
+ * ============================================================================ */
+static void test_2_direct_reactions_and_ui_ring(void) {
+    ALIGN4 u8 cmd[80];
+
+    add_contact_cmd(t_node_a, t_node_b, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
+    add_contact_cmd(t_node_b, t_node_a, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
+
+    /* 1. Direct Reaction (CLI_DATA=1) Alice -> Bob */
+    cmd[0] = CMD_SEND_TXT_MSG; cmd[1] = MC_TXT_TYPE_CLI_DATA; cmd[2] = 0;
+    wr_le32(cmd + 3, 1735689610u);
+    memcpy(cmd + 7, t_node_a + NODE_OFF_PUB_KEY, 6);
+    memcpy(cmd + 13, "r:+", 3);
+    CHECK_EQ(send_cmd(t_node_b, cmd, 16), 13u, "t2_dm_react_len");
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "t2_dm_react_sent");
+    CHECK_EQ(t_out[4], 1, "t2_dm_react_flood");
+
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2), 4u, "t2_react_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_MSG_WAITING, "t2_react_push");
+    CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t2_react_no_ack");
+    CHECK_EQ(g_ui_msg_count, 0u, "t2_react_no_ui");
+
+    cmd[0] = CMD_SYNC_NEXT_MESSAGE;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 1), 22u, "t2_react_sync_len");
+    CHECK_EQ(t_out[3], RESP_CODE_CONTACT_MSG_V3, "t2_react_v3");
+    CHECK_EQ(t_out[14], MC_TXT_TYPE_CLI_DATA, "t2_react_type");
+    CHECK_MEM(t_out + 19, "r:+", 3, "t2_react_body");
+
+    /* 2. Human DM ("Privet!") Alice -> Bob over 2-hop flood [0x11, 0x22] */
+    cmd[0] = CMD_SEND_TXT_MSG; cmd[1] = MC_TXT_TYPE_PLAIN; cmd[2] = 0;
+    wr_le32(cmd + 3, 1735689620u);
+    memcpy(cmd + 7, t_node_a + NODE_OFF_PUB_KEY, 6);
+    memcpy(cmd + 13, "Privet!", 7);
+    send_cmd(t_node_b, cmd, 20);
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "t2_human_sent");
+    u32 exp_ack = rd_le32(t_out + 5);
+
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    t_pkt1[PKT_OFF_PATH_LEN] = 2;
+    t_pkt1[PKT_OFF_PATH + 0] = 0x11;
+    t_pkt1[PKT_OFF_PATH + 1] = 0x22;
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2), 4u, "t2_human_rx");
+
+    CHECK_EQ(g_ui_msg_count, 1u, "t2_ui_cnt1");
+    CHECK_MEM(g_ui_msg_ring + 4, "Alice", 6, "t2_ring0_from");
+    CHECK_MEM(g_ui_msg_ring + 36, "Privet!", 8, "t2_ring0_text");
+    CHECK_MEM(g_last_msg_from, "Alice", 6, "t2_last_from");
+    CHECK_MEM(g_last_msg_text, "Privet!", 8, "t2_last_text");
+
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) > 0, "t2_ack_built");
+    CHECK_EQ((t_pkt2[PKT_OFF_HEADER] >> 2) & 0x0F, MC_PT_PATH, "t2_ack_is_path");
+
+    cmd[0] = CMD_SYNC_NEXT_MESSAGE; send_cmd(t_node_a, cmd, 1);
+    CHECK_EQ(t_out[3], RESP_CODE_CONTACT_MSG_V3, "t2_human_sync");
+
+    /* Deliver return PATH+ACK to Alice -> PUSH_CODE_SEND_CONFIRMED */
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt2, t_push, t_pkt3), 12u, "t2_ack_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_SEND_CONFIRMED, "t2_ack_push");
+    CHECK_EQ(rd_le32(t_push + 4), exp_ack, "t2_ack_tag");
+
+    /* Next Direct Reaction Alice -> Bob MUST route DIRECT with learned path [0x11, 0x22] */
+    cmd[0] = CMD_SEND_TXT_MSG; cmd[1] = MC_TXT_TYPE_CLI_DATA; cmd[2] = 0;
+    wr_le32(cmd + 3, 1735689630u);
+    memcpy(cmd + 7, t_node_a + NODE_OFF_PUB_KEY, 6);
+    memcpy(cmd + 13, "r:+", 3);
+    send_cmd(t_node_b, cmd, 16);
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "t2_dir_sent");
+    CHECK_EQ(t_out[4], 0, "t2_dir_flag");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_HEADER], (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT, "t2_dir_hdr");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], 2, "t2_dir_plen");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH + 0], 0x11, "t2_dir_p0");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH + 1], 0x22, "t2_dir_p1");
+
+    mc_companion_rx_packet(t_node_a, g_comp_tx_pkt, t_push, t_pkt3);
+    cmd[0] = CMD_SYNC_NEXT_MESSAGE; send_cmd(t_node_a, cmd, 1);
+
+    /* 3. Human Channel Chat ("Bob: Yo!") -> g_ui_msg_count == 2 */
+    cmd[0] = CMD_SEND_CHANNEL_TXT_MSG; cmd[1] = 0; cmd[2] = 1;
+    wr_le32(cmd + 3, 1735689640u);
+    memcpy(cmd + 7, "Yo!", 3);
+    send_cmd(t_node_a, cmd, 10); CHECK_EQ(t_out[3], RESP_CODE_OK, "t2_ch_send");
+
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, g_comp_tx_pkt, t_push, t_pkt3), 4u, "t2_ch_rx");
+    CHECK_EQ(g_ui_msg_count, 2u, "t2_ui_cnt2");
+    CHECK_MEM(g_ui_msg_ring + UI_MSG_SLOT_STRIDE + 4, "#dev", 5, "t2_ring1_ch");
+    CHECK_MEM(g_ui_msg_ring + UI_MSG_SLOT_STRIDE + 36, "Bob: Yo!", 9, "t2_ring1_txt");
+
+    cmd[0] = CMD_SYNC_NEXT_MESSAGE; send_cmd(t_node_b, cmd, 1);
+    CHECK_EQ(t_out[3], RESP_CODE_CHANNEL_MSG_V3, "t2_ch_v3");
+    t_pass("direct_reactions_vs_human_chat_and_ui_ring");
+}
+
+/* ============================================================================
+ * TEST 3: MCRS v3 0x70 / 0xE0 Peer Data Roundtrip
+ * ============================================================================ */
+static void test_3_mcrs_peer_data(void) {
+    ALIGN4 u8 cmd[80];
+
+    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_INFO;
+    CHECK(send_cmd(t_node_a, cmd, 2) >= 19, "t3_info_len");
+    CHECK_EQ(t_out[3], MCRS_OPCODE, "t3_info_op");
+    CHECK_EQ(t_out[4], MCRS_SUB_INFO, "t3_info_sub");
+    CHECK_EQ(t_out[5], MCRS_VERSION, "t3_info_ver");
+
+    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 2;
+    wr_le32(cmd + 3, 0x12345678u);
+    memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
+    cmd[13] = 0xEF; cmd[14] = 0xBE;
+    memcpy(cmd + 15, "PING", 4);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 19), 14u, "t3_send_len");
+    CHECK_EQ(t_out[3], MCRS_OPCODE, "t3_send_op");
+    CHECK_EQ(t_out[4], MCRS_SUB_SEND_PEER_DATA, "t3_send_sub");
+    u32 exp_ack = rd_le32(t_out + 6);
+
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 5u, "t3_rx_len");
+    CHECK_EQ(t_push[3], MCRS_PUSH_OPCODE, "t3_rx_push_op");
+    CHECK_EQ(t_push[4], MCRS_SUB_PEER_DATA_WAITING, "t3_rx_push_sub");
+    CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 4u, "t3_auto_ack");
+    CHECK_EQ(g_ui_msg_count, 2u, "t3_no_ui");
+
+    cmd[0] = CMD_SYNC_NEXT_MESSAGE; send_cmd(t_node_b, cmd, 1);
+    CHECK_EQ(t_out[3], RESP_CODE_NO_MORE_MSGS, "t3_msgq_isolated");
+
+    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SYNC_PEER_DATA;
+    CHECK_EQ(send_cmd(t_node_b, cmd, 2), 24u, "t3_sync_len");
+    CHECK_EQ(t_out[3], MCRS_OPCODE, "t3_sync_op");
+    CHECK_EQ(t_out[4], MCRS_SUB_SYNC_PEER_DATA, "t3_sync_sub");
+    CHECK_EQ(t_out[17], 0xEF, "t3_app0"); CHECK_EQ(t_out[18], 0xBE, "t3_app1");
+    CHECK_EQ(t_out[19], 4, "t3_dlen");
+    CHECK_MEM(t_out + 20, "PING", 4, "t3_body");
+
+    CHECK_EQ(send_cmd(t_node_b, cmd, 2), 5u, "t3_sync_empty");
+
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3), 12u, "t3_ack_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_SEND_CONFIRMED, "t3_ack_push");
+    CHECK_EQ(rd_le32(t_push + 4), exp_ack, "t3_ack_tag");
+    t_pass("mcrs_peer_data_0x70_0xe0_roundtrip");
+}
+
+/* ============================================================================
+ * TEST 4: Companion v14 Commands (ADVERT, Path, Export/Import/Share, Sign, CLI)
+ * ============================================================================ */
+static void test_4_companion_v14_cmds(void) {
+    ALIGN4 u8 cmd[80];
+
+    init_node(t_node_r, SEED_R, "Rptr1", MC_ADV_TYPE_REPEATER);
+    CHECK(mc_advert_build_packet(t_node_r, t_pkt1) != 0, "t4_adv_build");
+    t_pkt1[PKT_OFF_PATH_LEN] = 2;
+    t_pkt1[PKT_OFF_PATH + 0] = 0x77;
+    t_pkt1[PKT_OFF_PATH + 1] = 0x88;
+
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2), 36u, "t4_adv_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_ADVERT, "t4_adv_push");
+
+    cmd[0] = CMD_GET_ADVERT_PATH; cmd[1] = 0;
+    memcpy(cmd + 2, t_node_r + NODE_OFF_PUB_KEY, 32);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 34), 11u, "t4_adv_path_len");
+    CHECK_EQ(t_out[3], RESP_CODE_ADVERT_PATH, "t4_adv_path_code");
+    CHECK_EQ(t_out[8], 2, "t4_adv_plen");
+    CHECK_EQ(t_out[9], 0x77, "t4_adv_p0"); CHECK_EQ(t_out[10], 0x88, "t4_adv_p1");
+
+    /* EXPORT -> REMOVE -> GET_BY_KEY(NOT_FOUND) -> IMPORT -> GET_BY_KEY(OK) -> SHARE */
+    cmd[0] = CMD_EXPORT_CONTACT; memcpy(cmd + 1, t_node_r + NODE_OFF_PUB_KEY, 32);
+    CHECK(send_cmd(t_node_a, cmd, 33) >= 105, "t4_exp_len");
+    CHECK_EQ(t_out[3], RESP_CODE_EXPORT_CONTACT, "t4_exp_code");
+    u32 raw_len = (u32)rd_le16(t_out + 1) - 1u;
+    memcpy(t_blob, t_out + 4, raw_len);
+
+    cmd[0] = CMD_REMOVE_CONTACT; send_cmd(t_node_a, cmd, 33);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "t4_rm_ok");
+    cmd[0] = CMD_GET_CONTACT_BY_KEY; send_cmd(t_node_a, cmd, 33);
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_NOT_FOUND, "t4_rm_gone");
+
+    t_push[0] = CMD_IMPORT_CONTACT; memcpy(t_push + 1, t_blob, raw_len);
+    send_cmd(t_node_a, t_push, raw_len + 1); CHECK_EQ(t_out[3], RESP_CODE_OK, "t4_imp_ok");
+    cmd[0] = CMD_GET_CONTACT_BY_KEY; send_cmd(t_node_a, cmd, 33);
+    CHECK_EQ(t_out[3], RESP_CODE_CONTACT, "t4_imp_found");
+
+    cmd[0] = CMD_SHARE_CONTACT; send_cmd(t_node_a, cmd, 33);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "t4_share_ok");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_HEADER], (MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD, "t4_share_hdr");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], 0, "t4_share_plen");
+
+    /* SIGN_START / SIGN_DATA / SIGN_FINISH + Ed25519 verify */
+    cmd[0] = CMD_SIGN_START; send_cmd(t_node_a, cmd, 1);
+    CHECK_EQ(t_out[3], RESP_CODE_SIGN_START, "t4_sign_start");
+    cmd[0] = CMD_SIGN_DATA; memcpy(cmd + 1, "MeshCoreASM", 11);
+    send_cmd(t_node_a, cmd, 12); CHECK_EQ(t_out[3], RESP_CODE_OK, "t4_sign_data");
+    cmd[0] = CMD_SIGN_FINISH;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 1), 68u, "t4_sign_fin_len");
+    CHECK_EQ(t_out[3], RESP_CODE_SIGNATURE, "t4_sign_fin_code");
+    CHECK_EQ(mc_ed25519_verify(t_node_a + NODE_OFF_PUB_KEY, (const u8 *)"MeshCoreASM", 11, t_out + 4), 1u, "t4_sign_ver");
+
+    /* EXPORT / IMPORT PRIVATE KEY */
+    cmd[0] = CMD_EXPORT_PRIVATE_KEY;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 1), 68u, "t4_exp_prv_len");
+    CHECK_EQ(t_out[3], RESP_CODE_PRIVATE_KEY, "t4_exp_prv_code");
+    cmd[0] = CMD_IMPORT_PRIVATE_KEY; memcpy(cmd + 1, t_out + 4, 64);
+    send_cmd(t_node_a, cmd, 65); CHECK_EQ(t_out[3], RESP_CODE_OK, "t4_imp_prv_ok");
+
+    /* CMD_RUN_CLI_COMMAND (66): "01|ver" -> "01|v1.18.0-asm" */
+    cmd[0] = CMD_RUN_CLI_COMMAND; memcpy(cmd + 1, "01|ver", 6);
+    CHECK(send_cmd(t_node_a, cmd, 7) >= 18, "t4_cli_len");
+    CHECK_EQ(t_out[3], RESP_CODE_CLI_REPLY, "t4_cli_code");
+    CHECK_MEM(t_out + 4, "01|v1.18.0-asm", 14, "t4_cli_val");
+    t_pass("companion_v14_commands_sign_contacts_cli");
+}
+
+/* ============================================================================
+ * TEST 5: Repeater Air Login, Status, Telemetry, Control, Trace & Raw Pushes
+ * ============================================================================ */
+static void test_5_repeater_air_and_pushes(void) {
+    ALIGN4 u8 cmd[80];
+
+    strcpy((char *)(t_node_r + NODE_OFF_ADMIN_PASS), "secret");
+
+    /* 1. LOGIN -> 0x85 + HAS_CONNECTION */
+    cmd[0] = CMD_SEND_LOGIN;
+    memcpy(cmd + 1, t_node_r + NODE_OFF_PUB_KEY, 32);
+    memcpy(cmd + 33, "secret", 6);
+    send_cmd(t_node_a, cmd, 39); CHECK_EQ(t_out[3], RESP_CODE_SENT, "t5_login_sent");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, g_comp_tx_pkt, t_pkt2, 0), 1u, "t5_login_rptr");
+    CHECK(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3) >= 5, "t5_login_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_LOGIN_SUCCESS, "t5_login_ok");
+
+    cmd[0] = CMD_HAS_CONNECTION; send_cmd(t_node_a, cmd, 33);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "t5_has_conn");
+
+    /* 2. STATUS_REQ -> 0x87 */
+    cmd[0] = CMD_SEND_STATUS_REQ; send_cmd(t_node_a, cmd, 33);
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "t5_stat_sent");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, g_comp_tx_pkt, t_pkt2, 0), 1u, "t5_stat_rptr");
+    CHECK(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3) >= 5, "t5_stat_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_STATUS_RESPONSE, "t5_stat_push");
+
+    /* 3. TELEMETRY_REQ self & remote -> 0x8B */
+    cmd[0] = CMD_SEND_TELEMETRY_REQ; cmd[1] = 0; cmd[2] = 0; cmd[3] = 0;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 4), 15u, "t5_telem_self_len");
+    CHECK_EQ(t_out[3], PUSH_CODE_TELEMETRY_RESPONSE, "t5_telem_self");
+
+    memcpy(cmd + 4, t_node_r + NODE_OFF_PUB_KEY, 32);
+    send_cmd(t_node_a, cmd, 36); CHECK_EQ(t_out[3], RESP_CODE_SENT, "t5_telem_rem_sent");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, g_comp_tx_pkt, t_pkt2, 0), 1u, "t5_telem_rptr");
+    mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3);
+    CHECK_EQ(t_push[3], PUSH_CODE_TELEMETRY_RESPONSE, "t5_telem_rem_push");
+
+    /* LOGOUT -> HAS_CONNECTION ERR */
+    cmd[0] = CMD_LOGOUT; memcpy(cmd + 1, t_node_r + NODE_OFF_PUB_KEY, 32);
+    send_cmd(t_node_a, cmd, 33); CHECK_EQ(t_out[3], RESP_CODE_OK, "t5_logout_ok");
+    cmd[0] = CMD_HAS_CONNECTION; send_cmd(t_node_a, cmd, 33);
+    CHECK_EQ(t_out[3], RESP_CODE_ERR, "t5_logout_gone");
+
+    /* 4. CONTROL_DATA 0x80 -> 0x92 -> 0x8E */
+    cmd[0] = CMD_SEND_CONTROL_DATA; cmd[1] = 0x80; cmd[2] = 0xFF;
+    wr_le32(cmd + 3, 0x44332211u);
+    send_cmd(t_node_a, cmd, 7); CHECK_EQ(t_out[3], RESP_CODE_OK, "t5_ctrl_ok");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, g_comp_tx_pkt, t_pkt2, 0), 1u, "t5_ctrl_rptr");
+    CHECK(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3) >= 10, "t5_ctrl_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_CONTROL_DATA, "t5_ctrl_push");
+
+    /* 5. TRACE_PATH -> 0x89 */
+    cmd[0] = CMD_SEND_TRACE_PATH;
+    wr_le32(cmd + 1, 0xAABBCCDDu); wr_le32(cmd + 5, 0x01020304u);
+    cmd[9] = 0; cmd[10] = 0x55;
+    send_cmd(t_node_a, cmd, 11); CHECK_EQ(t_out[3], RESP_CODE_SENT, "t5_trace_sent");
+    g_comp_tx_pkt[PKT_OFF_PATH_LEN] = 1;
+    g_comp_tx_pkt[PKT_OFF_PATH + 0] = 0x14;
+    CHECK(mc_companion_rx_packet(t_node_b, g_comp_tx_pkt, t_push, t_pkt3) >= 10, "t5_trace_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_TRACE_DATA, "t5_trace_push");
+
+    /* 6. RAW_DATA -> 0x84 */
+    cmd[0] = CMD_SEND_RAW_DATA; cmd[1] = 0; memcpy(cmd + 2, "RAW!", 4);
+    send_cmd(t_node_a, cmd, 6); CHECK_EQ(t_out[3], RESP_CODE_OK, "t5_raw_ok");
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, g_comp_tx_pkt, t_push, t_pkt3), 11u, "t5_raw_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_RAW_DATA, "t5_raw_push");
+    CHECK_EQ(t_push[7], 'R', "t5_raw_byte");
+    t_pass("repeater_air_login_status_telem_disc_ctrl_trace_raw");
+}
+
+/* ============================================================================
+ * TEST 6: OTA UI Prompt, Accept/Reject & Live Progress Globals
+ * ============================================================================ */
+static void test_6_ota_ui_prompt_and_progress(void) {
+    memset(t_ota_sess, 0, sizeof(t_ota_sess));
+    memset(t_ota_img, 0, sizeof(t_ota_img));
+    memset(t_ota_env, 0, sizeof(t_ota_env));
+
+    mc_ota_init(t_ota_sess, &g_ota_vt, t_ota_slot);
+
+    /* Valid 128B ESP32 image with chip=0x0009, hash_appended=1, sha256@96..127 */
+    t_ota_img[0] = 0xE9; t_ota_img[1] = 1;
+    t_ota_img[12] = 0x09; t_ota_img[13] = 0x00;
+    t_ota_img[23] = 1;
+    mc_sha256(t_ota_img, 96, t_ota_img + 96);
+    mc_sha256(t_ota_img, 128, t_ota_sha);
+
+    /* 64B unsigned MCFW v1 manifest ("v2.0.0-ota") wrapped in MANIFEST chunk header */
+    wr_le16(t_ota_env + 0, 0);
+    wr_le16(t_ota_env + 2, 64);
+    t_ota_env[4] = 64;
+    u8 *m = t_ota_env + 5;
+    memcpy(m, "MCFW", 4);
+    m[4] = 1; m[5] = 1; m[6] = 2; m[7] = 0;
+    wr_le32(m + 8, 29u); wr_le32(m + 12, 128u);
+    memcpy(m + 16, t_ota_sha, 32);
+    wr_le32(m + 48, 1735689600u);
+    m[52] = 10;
+    memcpy(m + 53, "v2.0.0-ota", 10);
+    m[63] = 0;
+
+    g_ui_ota_prompt_en = 1;
+    g_ui_ota_decision = 0;
+    g_ui_ota_state = 0;
+
+    CHECK_EQ(mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_MANIFEST, t_ota_env, 69, t_out, 64), 3u, "t6_man_len");
+    CHECK_EQ(t_out[0], OTA_ERR_OK, "t6_man_ok");
+    CHECK_EQ(g_ui_ota_state, OTA_UI_PROMPT, "t6_state_prompt");
+    CHECK_EQ(g_ui_ota_total, 128u, "t6_total");
+    CHECK_MEM(g_ui_ota_ver, "v2.0.0-ota", 11, "t6_ver");
+
+    /* OTA_BEGIN payload */
+    wr_le32(t_in + 0, 128u);
+    memcpy(t_in + 4, t_ota_sha, 32);
+    wr_le16(t_in + 36, 64u);
+
+    /* Gated before decision */
+    mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_BEGIN, t_in, 38, t_out, 64);
+    CHECK(t_out[0] != OTA_ERR_OK, "t6_begin_gated");
+    CHECK_EQ(g_ui_ota_state, OTA_UI_PROMPT, "t6_still_prompt");
+
+    /* REJECT resets to IDLE */
+    g_ui_ota_decision = OTA_DECISION_REJECT;
+    mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_BEGIN, t_in, 38, t_out, 64);
+    CHECK(t_out[0] != OTA_ERR_OK, "t6_begin_rej");
+    CHECK_EQ(g_ui_ota_state, OTA_UI_IDLE, "t6_idle");
+    CHECK_EQ(g_ui_ota_decision, 0u, "t6_dec_clr");
+
+    /* Re-send MANIFEST -> ACCEPT -> RECEIVING -> 2 chunks -> COMMIT -> READY */
+    mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_MANIFEST, t_ota_env, 69, t_out, 64);
+    CHECK_EQ(g_ui_ota_state, OTA_UI_PROMPT, "t6_prompt2");
+
+    g_ui_ota_decision = OTA_DECISION_ACCEPT;
+    CHECK_EQ(mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_BEGIN, t_in, 38, t_out, 64), 3u, "t6_acc_len");
+    CHECK(t_out[0] == OTA_ERR_OK && rd_le16(t_out + 1) == 2u, "t6_acc_ok");
+    CHECK_EQ(g_ui_ota_state, OTA_UI_RECEIVING, "t6_recv");
+
+    wr_le16(t_in, 0); memcpy(t_in + 2, t_ota_img, 64);
+    mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_DATA, t_in, 66, t_out, 64);
+    CHECK_EQ(g_ui_ota_done, 64u, "t6_done64");
+
+    wr_le16(t_in, 1); memcpy(t_in + 2, t_ota_img + 64, 64);
+    mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_DATA, t_in, 66, t_out, 64);
+    CHECK_EQ(g_ui_ota_done, 128u, "t6_done128");
+
+    CHECK_EQ(mc_ota_handle_req(t_ota_sess, REQ_TYPE_OTA_COMMIT, t_in, 0, t_out, 64), 1u, "t6_commit_len");
+    CHECK_EQ(t_out[0], OTA_ERR_OK, "t6_commit_ok");
+    CHECK_EQ(g_ui_ota_state, OTA_UI_READY, "t6_ready");
+    t_pass("ota_ui_prompt_accept_reject_and_progress");
+}
+
+/* ============================================================================
+ * TEST 7: QA Adversarial Edge Cases (40ch, Scope, MCRS, Unique TS, Iter)
+ * ============================================================================ */
+static void test_7_qa_adversarial_parity(void) {
+    ALIGN4 u8 cmd[80];
+    u8 h1[8], h2[8];
+
+    /* 1. 40th channel (slot 39), idx=40 NOT_FOUND, data_type=0 ILLEGAL_ARG */
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = CMD_SET_CHANNEL; cmd[1] = 39;
+    memcpy(cmd + 2, "#dev", 4); memcpy(cmd + 34, CHAN1_SEC, 16);
+    send_cmd(t_node_a, cmd, 50); CHECK_EQ(t_out[3], RESP_CODE_OK, "t7_ch39_set");
+
+    cmd[0] = CMD_GET_CHANNEL; cmd[1] = 39; send_cmd(t_node_a, cmd, 2);
+    CHECK(t_out[3] == RESP_CODE_CHANNEL_INFO && t_out[4] == 39, "t7_ch39_get");
+
+    cmd[0] = CMD_SEND_CHANNEL_DATA; cmd[1] = 40; cmd[2] = 0xFF;
+    cmd[3] = 0x0E; cmd[4] = 0xFF; cmd[5] = 0x42;
+    send_cmd(t_node_a, cmd, 6);
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_NOT_FOUND, "t7_ch40_err");
+
+    cmd[1] = 39; cmd[3] = 0; cmd[4] = 0;
+    send_cmd(t_node_a, cmd, 6);
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_ILLEGAL_ARG, "t7_dt0_err");
+
+    /* 2. Scoped flood on ch39 & MCRS SUB_SEND_PEER_DATA */
+    cmd[0] = CMD_SET_FLOOD_SCOPE; cmd[1] = 0; memcpy(cmd + 2, SCOPE_KEY, 16);
+    send_cmd(t_node_a, cmd, 18); CHECK_EQ(t_out[3], RESP_CODE_OK, "t7_scope");
+    cmd[0] = CMD_SET_PATH_HASH_MODE; cmd[1] = 0; cmd[2] = 1; send_cmd(t_node_a, cmd, 3);
+
+    cmd[0] = CMD_SEND_CHANNEL_DATA; cmd[1] = 39; cmd[2] = 0xFF;
+    cmd[3] = 0x0E; cmd[4] = 0xFF; cmd[5] = 0x42;
+    send_cmd(t_node_a, cmd, 6); CHECK_EQ(t_out[3], RESP_CODE_OK, "t7_ch39_scoped");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_HEADER], (MC_PT_GRP_DATA << 2) | MC_ROUTE_TRANSPORT_FLOOD, "t7_sc_hdr");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], 0x40, "t7_sc_plen");
+    CHECK(rd_le16(g_comp_tx_pkt + PKT_OFF_TC0) != 0 && rd_le16(g_comp_tx_pkt + PKT_OFF_TC1) == 0, "t7_sc_tc");
+
+    add_contact_cmd(t_node_a, t_node_b, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
+    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 0;
+    wr_le32(cmd + 3, 0x13572468u);
+    memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
+    cmd[13] = 0xEF; cmd[14] = 0xBE; cmd[15] = 'O'; cmd[16] = 'K';
+    send_cmd(t_node_a, cmd, 17); CHECK_EQ(t_out[3], MCRS_OPCODE, "t7_mcrs_sc");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_HEADER], (MC_PT_TXT_MSG << 2) | MC_ROUTE_TRANSPORT_FLOOD, "t7_mcrs_hdr");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], 0x40, "t7_mcrs_plen");
+    CHECK(rd_le16(g_comp_tx_pkt + PKT_OFF_TC0) != 0 && rd_le16(g_comp_tx_pkt + PKT_OFF_TC1) == 0, "t7_mcrs_tc");
+
+    cmd[13] = 0; cmd[14] = 0;
+    send_cmd(t_node_a, cmd, 17);
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_ILLEGAL_ARG, "t7_mcrs_app0");
+
+    /* Explicit unscoped [54, 1] */
+    cmd[0] = CMD_SET_FLOOD_SCOPE; cmd[1] = 1; send_cmd(t_node_a, cmd, 2);
+    cmd[0] = CMD_SET_PATH_HASH_MODE; cmd[1] = 0; cmd[2] = 0; send_cmd(t_node_a, cmd, 3);
+    cmd[0] = CMD_SEND_CHANNEL_DATA; cmd[1] = 39; cmd[2] = 0xFF;
+    cmd[3] = 0x0E; cmd[4] = 0xFF; cmd[5] = 0x42;
+    send_cmd(t_node_a, cmd, 6);
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_HEADER], (MC_PT_GRP_DATA << 2) | MC_ROUTE_FLOOD, "t7_unscoped");
+    CHECK_EQ(rd_le16(g_comp_tx_pkt + PKT_OFF_TC0), 0u, "t7_unscoped_tc0");
+
+    /* 3. Two back-to-back DM reactions w/ same ts -> ack_tag == 0 & distinct hashes */
+    cmd[0] = CMD_SEND_TXT_MSG; cmd[1] = MC_TXT_TYPE_CLI_DATA; cmd[2] = 0;
+    wr_le32(cmd + 3, 1735689610u);
+    memcpy(cmd + 7, t_node_a + NODE_OFF_PUB_KEY, 6);
+    memcpy(cmd + 13, "r:+", 3);
+    send_cmd(t_node_b, cmd, 16);
+    CHECK(t_out[3] == RESP_CODE_SENT && rd_le32(t_out + 5) == 0u, "t7_dm_r1");
+    mc_packet_hash(g_comp_tx_pkt, h1);
+    send_cmd(t_node_b, cmd, 16);
+    CHECK(t_out[3] == RESP_CODE_SENT && rd_le32(t_out + 5) == 0u, "t7_dm_r2");
+    mc_packet_hash(g_comp_tx_pkt, h2);
+    CHECK(memcmp(h1, h2, 8) != 0, "t7_dm_distinct_hash");
+
+    cmd[1] = 2; send_cmd(t_node_b, cmd, 16);
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_UNSUPPORTED_CMD, "t7_bad_txt_type");
+
+    /* 4. SIGN_START=9B, REPEAT_FREQ=28B, PATH_DISC, ANON, RAW_PKT, GET_CONTACTS iterator */
+    cmd[0] = CMD_SIGN_START;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 1), 9u, "t7_sign_start_len");
+    CHECK(t_out[3] == RESP_CODE_SIGN_START && t_out[4] == 0, "t7_sign_start_val");
+
+    cmd[0] = CMD_GET_ALLOWED_REPEAT_FREQ;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 1), 28u, "t7_rep_freq_len");
+    CHECK_EQ(t_out[3], RESP_CODE_ALLOWED_REPEAT_FREQ, "t7_rep_freq_code");
+
+    memset(cmd, 0, 40);
+    cmd[0] = CMD_SEND_PATH_DISCOVERY_REQ; cmd[2] = 0xEE; cmd[3] = 0xEE;
+    send_cmd(t_node_a, cmd, 34);
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_NOT_FOUND, "t7_pdisc_unk");
+
+    memcpy(cmd + 2, t_node_r + NODE_OFF_PUB_KEY, 32);
+    send_cmd(t_node_a, cmd, 34);
+    CHECK(t_out[3] == RESP_CODE_SENT && t_out[4] == 1, "t7_pdisc_ok");
+
+    cmd[0] = CMD_SEND_ANON_REQ; memcpy(cmd + 1, t_node_r + NODE_OFF_PUB_KEY, 32);
+    cmd[33] = 1; cmd[34] = 2;
+    send_cmd(t_node_a, cmd, 35); CHECK_EQ(t_out[3], RESP_CODE_SENT, "t7_anon_ok");
+
+    cmd[0] = CMD_SEND_RAW_PACKET; cmd[1] = 0; cmd[2] = 0x39; cmd[3] = 0; cmd[4] = 'Z';
+    send_cmd(t_node_a, cmd, 5);
+    CHECK(t_out[3] == RESP_CODE_OK && g_comp_tx_pkt[PKT_OFF_HEADER] == 0x39, "t7_raw_pkt");
+
+    cmd[0] = CMD_GET_CONTACTS; send_cmd(t_node_a, cmd, 1);
+    CHECK_EQ(t_out[3], RESP_CODE_CONTACTS_START, "t7_get_contacts");
+    u32 cnt = 0;
+    for (;;) {
+        u32 n = mc_companion_poll_iter_frame(t_out);
+        CHECK(n > 0, "t7_iter_nz");
+        if (t_out[3] == RESP_CODE_END_OF_CONTACTS) break;
+        CHECK_EQ(t_out[3], RESP_CODE_CONTACT, "t7_iter_contact");
+        cnt++;
+        CHECK(cnt < 64, "t7_iter_bound");
+    }
+    CHECK(cnt >= 2, "t7_iter_min2");
+    t_pass("qa_adversarial_v14_scope_unique_ts_40ch_mcrs");
+}
+
+int test_main(void) {
+    t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
+    test_1_channel_reactions();
+    test_2_direct_reactions_and_ui_ring();
+    test_3_mcrs_peer_data();
+    test_4_companion_v14_cmds();
+    test_5_repeater_air_and_pushes();
+    test_6_ota_ui_prompt_and_progress();
+    test_7_qa_adversarial_parity();
+    t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
+    return 0;
+}

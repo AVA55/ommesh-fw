@@ -156,11 +156,8 @@
 .equ FW_NO_TRIAL,               0xFF
 .equ FW_ROLLBACK_PENDING,       0xFF
 .equ FW_ROLLBACK_SELECTED,      0xFE
-.equ FW_MAX_TRIAL_BOOTS,        3
+#include "ota_consts.inc"
 
-.equ OTA_ERR_NOT_OWNER,         15
-.equ OTA_ERR_NO_ROOT,           16
-.equ OTA_ERR_INSTALLED,         17
 .set OTA_ERR_NO_ROLLBACK_SPACE, 18
 .equ OTA_MAX_CHUNKS_BMP,        4096
 .equ OTA_MAX_SECTORS_BMP,       512

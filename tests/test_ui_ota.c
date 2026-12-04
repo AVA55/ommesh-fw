@@ -1,0 +1,216 @@
+/* ============================================================================
+ * Unified Freestanding C Mock-Free UI + OTA Screens Test Suite (ARM/RV32/Xtensa)
+ * Links directly against arch/<isa>/proto/sensors_gps_ui.S
+ * ============================================================================ */
+#include "test_harness.h"
+
+/* UI global symbols expected by sensors_gps_ui.S */
+u32 g_ui_msg_count;
+ALIGN4 u8  g_ui_msg_ring[416];
+u8  g_ui_ota_state;
+u8  g_ui_ota_decision;
+u32 g_ui_ota_done;
+u32 g_ui_ota_total;
+u32 g_ui_ota_err;
+ALIGN4 u8  g_ui_ota_ver[32];
+ALIGN4 u8  g_ui_ota_src[24];
+u8  g_ui_gps_sats;
+u8  g_ui_gps_valid;
+i32 g_ui_noise_dbm;
+i32 g_ui_last_rssi;
+u32 g_ui_air_tx_permille;
+u32 g_ui_air_rx_permille;
+u32 g_ui_duty_pct;
+u32 g_ui_sleep_pct;
+ALIGN4 u8  g_comp_contacts[64 * 152];
+u32 g_comp_contact_cnt;
+u32 g_comp_ui_show_clock;
+i32 g_comp_tz_sec;
+extern u32 g_ui_msg_seen __attribute__((weak));
+
+extern u32 mc_ui_btn_event(void *ctx, u32 pressed, u32 now_ms);
+extern u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms);
+extern u32 mc_ui_render_surface(void *ui, void *node, u32 now_ms, u8 *buf, u32 mode);
+extern u32 mc_ui_render_last_band(u32 mode, u32 y0, u32 y1, u8 *buf);
+
+#if defined(ARCH_ARM)
+extern u32 mc_ui_render(void *ui, void *node, u32 now_ms, u8 *fb);
+static void ui_set_mode(u8 *ui, u32 mode)  { ui[0] = (u8)mode; }
+static void ui_set_page(u8 *ui, u32 page)  { ui[1] = (u8)page; }
+static void ui_set_role(u8 *ui, u8 *node, u32 role) { (void)ui; node[NODE_OFF_ROLE] = (u8)role; }
+static u32  ui_call_render(u8 *ui, u8 *node, u32 ms, u8 *fb)  { return mc_ui_render(ui, node, ms, fb); }
+#elif defined(ARCH_RV32)
+extern u32 mc_ui_render(void *ui, void *node, u8 *fb);
+static void ui_set_mode(u8 *ui, u32 mode)  { ui[20] = (u8)mode; }
+static void ui_set_page(u8 *ui, u32 page)  { ui[21] = (u8)page; }
+static void ui_set_role(u8 *ui, u8 *node, u32 role) { ui[23] = (u8)role; node[NODE_OFF_ROLE] = (u8)role; }
+static u32  ui_call_render(u8 *ui, u8 *node, u32 ms, u8 *fb)  { (void)ms; return mc_ui_render(ui, node, fb); }
+#else /* ARCH_XTENSA */
+extern u32 mc_ui_render(void *ui, void *node, u32 now_ms, u8 *fb);
+static void ui_set_mode(u8 *ui, u32 mode)  { wr_le32(ui + 20, mode); }
+static void ui_set_page(u8 *ui, u32 page)  { wr_le32(ui + 12, page); }
+static void ui_set_role(u8 *ui, u8 *node, u32 role) { wr_le32(ui + 32, role); node[NODE_OFF_ROLE] = (u8)role; }
+static u32  ui_call_render(u8 *ui, u8 *node, u32 ms, u8 *fb)  { return mc_ui_render(ui, node, ms, fb); }
+#endif
+static u32 ui_call_btn(u8 *ui, u32 intent, u32 role, u32 ms) { return mc_ui_on_button(ui, intent, role, ms); }
+static u32 ui_call_surface(u8 *ui, u8 *node, u32 ms, u8 *buf, u32 mode) { return mc_ui_render_surface(ui, node, ms, buf, mode); }
+
+static ALIGN4 u8 t_node[NODE_STRUCT_SIZE];
+static ALIGN4 u8 t_ui[64];
+static ALIGN4 u8 t_btn[32];
+static ALIGN4 u8 t_fb1[1024];
+static ALIGN4 u8 t_fb2[1024];
+static ALIGN4 u8 t_surf[65536];
+
+static void reset_all(void) {
+    memset(t_node, 0, sizeof(t_node));
+    memset(t_ui, 0, sizeof(t_ui));
+    memset(t_btn, 0, sizeof(t_btn));
+    g_ui_msg_count = 0;
+    memset(g_ui_msg_ring, 0, sizeof(g_ui_msg_ring));
+    g_ui_ota_state = 0;
+    g_ui_ota_decision = 0;
+    g_ui_ota_done = 0;
+    g_ui_ota_total = 0;
+    g_ui_ota_err = 0;
+    memset(g_ui_ota_ver, 0, sizeof(g_ui_ota_ver));
+    memset(g_ui_ota_src, 0, sizeof(g_ui_ota_src));
+    g_ui_gps_valid = 0;
+    g_ui_gps_sats = 0;
+    g_comp_contact_cnt = 0;
+}
+
+int test_main(void) {
+    /* 1. Button intents + OLED y=10 full divider + Companion/Repeater role split */
+    reset_all();
+    void *btn_ctx =
+#if defined(ARCH_ARM)
+        t_btn;
+#else
+        t_ui;
+#endif
+    mc_ui_btn_event(btn_ctx, 1, 0);
+    mc_ui_btn_event(btn_ctx, 0, 80);
+    CHECK_EQ(mc_ui_btn_event(btn_ctx, 0, 400), 1, "btn_click_next");
+
+    mc_ui_btn_event(btn_ctx, 1, 1000);
+    CHECK_EQ(mc_ui_btn_event(btn_ctx, 1, 2005), 3, "btn_hold_act");
+
+    ui_set_mode(t_ui, 1); /* MANUAL lit */
+    ui_set_page(t_ui, 0);
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_REPEATER);
+    CHECK(ui_call_render(t_ui, t_node, 500, t_fb1) != 0, "rptr_home_render");
+
+    u8 y10_mask = 0x04;
+    for (u32 x = 0; x < 128; x++) y10_mask &= t_fb1[128 + x];
+    CHECK_EQ(y10_mask, 0x04, "oled_y10_divider_rule");
+
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    CHECK(ui_call_render(t_ui, t_node, 500, t_fb2) != 0, "comp_home_render");
+    CHECK(t_fnv1a(t_fb1, 128) != t_fnv1a(t_fb2, 128), "role_header_differs");
+    t_pass("ui_btn_intents_y10_rule_and_role_split");
+
+    /* 2. Mock-Free Messages Screen (Empty vs 1 Cyrillic Msg vs 2 Cyrillic Msgs on EPD) */
+    reset_all();
+    ui_set_mode(t_ui, 1);
+    ui_set_page(t_ui, 1); /* Messages */
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    wr_le32(t_node + NODE_OFF_RTC_SEC, 1700076600u);
+
+    CHECK(ui_call_render(t_ui, t_node, 0, t_fb1) != 0, "msg_empty_render");
+    CHECK(t_popcount_buf(t_fb1, 1024) >= 120, "msg_empty_pixels");
+    u32 h_empty = t_fnv1a(t_fb1, 1024);
+
+    g_ui_msg_count = 1;
+    wr_le32(g_ui_msg_ring + 0, 1700076480u);
+    strcpy((char *)(g_ui_msg_ring + 4), "Иван");
+    strcpy((char *)(g_ui_msg_ring + 36), "Привет из эфира MeshCore!");
+    CHECK(ui_call_render(t_ui, t_node, 0, t_fb2) != 0, "msg_one_render");
+    CHECK(t_fnv1a(t_fb2, 1024) != h_empty, "msg_one_differs_from_empty");
+
+    CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 3) != 0, "epd_200x200_1msg");
+    u32 h_epd1 = t_fnv1a(t_surf, 5000);
+
+    g_ui_msg_count = 2;
+    wr_le32(g_ui_msg_ring + 104 + 0, 1700076570u);
+    strcpy((char *)(g_ui_msg_ring + 104 + 4), "Ольга");
+    strcpy((char *)(g_ui_msg_ring + 104 + 36), "Сигнал отличный +12 дБ");
+    CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 3) != 0, "epd_200x200_2msg");
+    CHECK(t_fnv1a(t_surf, 5000) != h_epd1, "epd_200x200_2msg_differs");
+    t_pass("ui_mock_free_messages_cyrillic_and_epd");
+
+    /* 3. Zero-Mock GPS on Large TFT 240x135 */
+    ui_set_page(t_ui, 4); /* GPS */
+    CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 2) != 0, "gps_searching_render");
+    u32 h_gps0 = t_fnv1a(t_surf, 64800);
+
+    wr_le32(t_node + NODE_OFF_LAT, 54987650u);
+    wr_le32(t_node + NODE_OFF_LON, 73368800u);
+    g_ui_gps_valid = 1;
+    g_ui_gps_sats = 9;
+    CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 2) != 0, "gps_fix_render");
+    CHECK(t_fnv1a(t_surf, 64800) != h_gps0, "gps_fix_differs_from_search");
+    t_pass("ui_mock_free_gps_tft");
+
+    /* 4. OTA Request Prompt Modal (Auto-wake from UI_MODE_OFF + Hold=Accept + Click=Cancel) */
+    reset_all();
+    ui_set_mode(t_ui, 2); /* UI_MODE_OFF */
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    CHECK_EQ(ui_call_render(t_ui, t_node, 5000, t_fb1), 0, "off_mode_stays_dark");
+
+    g_ui_ota_state = OTA_UI_PROMPT;
+    strcpy((char *)g_ui_ota_ver, "0.9.0-dev.28");
+    strcpy((char *)g_ui_ota_src, "LoRa #A1B2");
+    g_ui_ota_total = 49152;
+    CHECK(ui_call_render(t_ui, t_node, 5000, t_fb1) != 0, "ota_prompt_autowake");
+    CHECK(t_popcount_buf(t_fb1, 1024) >= 200, "ota_prompt_pixels");
+
+    CHECK_EQ(ui_call_btn(t_ui, 3, MC_ADV_TYPE_CHAT, 5100), UI_ACTION_OTA_ACCEPT, "ota_hold_accept_ret");
+    CHECK_EQ(g_ui_ota_decision, OTA_DECISION_ACCEPT, "ota_hold_accept_dec");
+
+    g_ui_ota_decision = OTA_DECISION_NONE;
+    CHECK_EQ(ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 5200), UI_ACTION_OTA_REJECT, "ota_click_reject_ret");
+    CHECK_EQ(g_ui_ota_decision, OTA_DECISION_REJECT, "ota_click_reject_dec");
+    CHECK_EQ(g_ui_ota_state, OTA_UI_IDLE, "ota_click_dismiss");
+    t_pass("ui_ota_prompt_autowake_accept_reject");
+
+    /* 5. OTA Live Progress (0% < 50% < 100%) + Error dismiss */
+    g_ui_ota_state = OTA_UI_RECEIVING;
+    g_ui_ota_done = 0;
+    CHECK(ui_call_render(t_ui, t_node, 6000, t_fb1) != 0, "ota_rcv_0");
+    u32 p0 = t_popcount_buf(t_fb1, 1024);
+
+    g_ui_ota_done = 24576;
+    CHECK(ui_call_render(t_ui, t_node, 6100, t_fb1) != 0, "ota_rcv_50");
+    u32 p50 = t_popcount_buf(t_fb1, 1024);
+    CHECK(p50 > p0, "ota_progress_50_gt_0");
+
+    g_ui_ota_done = 49152;
+    CHECK(ui_call_render(t_ui, t_node, 6200, t_fb1) != 0, "ota_rcv_100");
+    u32 p100 = t_popcount_buf(t_fb1, 1024);
+    CHECK(p100 > p50, "ota_progress_100_gt_50");
+
+    g_ui_ota_state = OTA_UI_ERROR;
+    g_ui_ota_err = 7;
+    CHECK(ui_call_render(t_ui, t_node, 6300, t_fb2) != 0, "ota_err_render");
+    ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 6400);
+    CHECK_EQ(g_ui_ota_state, OTA_UI_IDLE, "ota_err_dismiss");
+    t_pass("ui_ota_progress_monotonic_and_error_dismiss");
+
+    /* 6. All 5 Display Surfaces (0..4) + 2-Band Streaming Parity on TFT 160x80 */
+    g_ui_ota_state = OTA_UI_PROMPT;
+    for (u32 m = 0; m < 5; m++) {
+        CHECK(ui_call_surface(t_ui, t_node, 7000, t_surf, m) != 0, "all_5_surfaces");
+    }
+    ui_call_render(t_ui, t_node, 7000, t_fb1);
+    CHECK(ui_call_surface(t_ui, t_node, 7000, t_surf, 1) != 0, "tft_160x80_full");
+    u32 h_full = t_fnv1a(t_surf, 25600);
+    memset(t_surf, 0, 25600);
+    mc_ui_render_last_band(1, 0, 40, t_surf);
+    mc_ui_render_last_band(1, 40, 40, t_surf + 12800);
+    CHECK_EQ(t_fnv1a(t_surf, 25600), h_full, "tft_160x80_band_parity");
+    t_pass("ui_5_surfaces_and_band_streaming_parity");
+
+    t_puts("=== ALL UI + OTA TESTS PASSED ===\n");
+    return 0;
+}

@@ -30,7 +30,7 @@
 .equ STO_HEADER_LEN,            16
 .equ STO_MAGIC,                 0x5352434D      /* "MCRS" LE */
 .equ STO_LOG_MAGIC,             0x474C434D      /* "MCLG" LE */
-.equ CRASH_MAGIC,               0x43525348      /* "CRSH" LE */
+#include "proto_consts.inc"
 
 /* FlashOps vtable (16 bytes):
  *   +0:  read(ctx, addr, buf, len) -> 0=ok
@@ -38,10 +38,6 @@
  *   +8:  erase_sector(ctx, addr) -> 0=ok
  *   +12: ctx
  */
-.equ FOPS_READ,                 0
-.equ FOPS_WRITE,                4
-.equ FOPS_ERASE,                8
-.equ FOPS_CTX,                  12
 
 /* LogState (32 bytes):
  *   +0:  start_addr
@@ -63,8 +59,6 @@
 .equ LOG_COMMIT_END,            28
 
 /* LittleFS v1 constants */
-.equ LFS_TYPE_REG,              0x11
-.equ LFS_TYPE_SUPERBLOCK,       0x2E
 
 .section .rodata.storage_fs, "a", @progbits
 .align 2

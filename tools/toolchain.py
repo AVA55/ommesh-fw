@@ -40,6 +40,62 @@ def win_to_wsl(p: Path) -> str:
     return f"/mnt/{drive}{rest}"
 
 
+def compile_c(arch: str, src: Path, obj: Path, defines=None):
+    """Compile a freestanding C test harness source for QEMU verification."""
+    obj.parent.mkdir(parents=True, exist_ok=True)
+    inc = [f"-I{ROOT / 'include'}", f"-I{ROOT / 'tests'}"]
+    common = [
+        "-ffreestanding",
+        "-nostdlib",
+        "-fno-builtin",
+        "-fno-stack-protector",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-Os",
+        f"-DARCH_{arch.upper()}=1",
+        *inc,
+        *[f"-D{d}" for d in (defines or [])],
+    ]
+    if arch == "arm":
+        cmd = [
+            LLVM_CLANG,
+            "--target=thumbv7em-none-eabihf",
+            "-mcpu=cortex-m4",
+            "-mthumb",
+            *common,
+            "-c",
+            src,
+            "-o",
+            obj,
+        ]
+    elif arch == "rv32":
+        cmd = [
+            LLVM_CLANG,
+            "--target=riscv32-unknown-none-elf",
+            "-march=rv32imac",
+            "-mabi=ilp32",
+            *common,
+            "-c",
+            src,
+            "-o",
+            obj,
+        ]
+    elif arch == "xtensa":
+        # Use LX6 (esp32) GCC for QEMU C test harness so compiler never emits
+        # ESP32-S3-only opcodes (e.g. salt/saltu) absent on qemu-xtensa dc232b.
+        cmd = [
+            XTENSA_BIN / "xtensa-esp32-elf-gcc.exe",
+            *common,
+            "-c",
+            src,
+            "-o",
+            obj,
+        ]
+    else:
+        raise ValueError(f"Unknown arch: {arch}")
+    run(cmd)
+
+
 def assemble(arch: str, src: Path, obj: Path, defines=None):
     obj.parent.mkdir(parents=True, exist_ok=True)
     inc = f"-I{ROOT / 'include'}"
@@ -87,17 +143,18 @@ def assemble(arch: str, src: Path, obj: Path, defines=None):
 
 def link_elf(arch: str, objs, elf: Path, ld_script: Path = None, entry: str = None):
     elf.parent.mkdir(parents=True, exist_ok=True)
+    ld_common = ROOT / "boards" / "common"
     if arch in ("arm", "rv32"):
         cmd = [LD_LLD, "--gc-sections"]
         if ld_script:
-            cmd += ["-T", ld_script]
+            cmd += [f"-L{ld_common}", "-T", ld_script]
         if entry:
             cmd += ["-e", entry]
         cmd += [*objs, "-o", elf]
     elif arch == "xtensa":
         cmd = [XTENSA_LD, "--gc-sections"]
         if ld_script:
-            cmd += ["-T", ld_script]
+            cmd += [f"-L{ld_common}", "-T", ld_script]
         if entry:
             cmd += ["-e", entry]
         cmd += [*objs, "-o", elf]
@@ -262,8 +319,12 @@ def main():
         out_dir.mkdir(parents=True, exist_ok=True)
         objs = []
         for idx, s in enumerate(args.sources):
+            src_path = s.resolve()
             obj = out_dir / f"{idx}_{s.stem}.o"
-            assemble(args.arch, s.resolve(), obj)
+            if src_path.suffix.lower() == ".c":
+                compile_c(args.arch, src_path, obj)
+            else:
+                assemble(args.arch, src_path, obj)
             objs.append(obj)
         elf = args.out or (out_dir / "test.elf")
         link_elf(args.arch, objs, elf, entry="_start")

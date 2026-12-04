@@ -1,8 +1,8 @@
 """Full End-to-End Verification Suite for MeshCore-RS Pure Assembly (0.9.0-dev.28 Parity).
 
 Verifies:
-1. Source purity: 100% pure hand-written .S assembly across arch/, boards/, tests/ (0 .c/.cpp/.rs).
-2. All 15 live QEMU execution suites across ARM Thumb-2, RISC-V RV32IMAC, and Xtensa LX7:
+1. Firmware purity: 100% pure hand-written .S/.inc assembly across arch/, boards/, include/ (0 .c/.cpp/.rs).
+2. All 21 live QEMU execution suites (7 unified freestanding C suites x 3 ISAs: ARM, RV32, Xtensa):
    - Crypto engine (SHA-256, HMAC-SHA256, SHA-512, AES-128, Ed25519 orlp, X25519 ECDH)
    - Integrated protocol + REAL crypto + radio driver (SX1262 / LR2021)
    - OTA engine (DEFLATE/zlib + zopfli, bsdiff40, Ed25519 MCFW, MCIP in-place + resume + rollback,
@@ -34,9 +34,11 @@ import toolchain  # noqa: E402
 def check_source_purity():
     bad = []
     asm_files = []
+    inc_files = []
     ld_files = []
-    total_lines = 0
-    for base in (ROOT / "arch", ROOT / "boards", ROOT / "tests"):
+    fw_lines = 0
+    inc_lines = 0
+    for base in (ROOT / "arch", ROOT / "boards", ROOT / "include"):
         for p in base.rglob("*"):
             if not p.is_file():
                 continue
@@ -44,187 +46,73 @@ def check_source_purity():
                 bad.append(p)
             elif p.suffix == ".S":
                 asm_files.append(p)
-                total_lines += sum(1 for _ in p.open("r", encoding="utf-8", errors="ignore"))
+                fw_lines += sum(1 for _ in p.open("r", encoding="utf-8", errors="ignore"))
+            elif p.suffix == ".inc":
+                inc_files.append(p)
+                inc_lines += sum(1 for _ in p.open("r", encoding="utf-8", errors="ignore"))
             elif p.suffix == ".ld":
                 ld_files.append(p)
     if bad:
-        raise RuntimeError(f"Non-assembly source files found: {bad}")
+        raise RuntimeError(f"Non-assembly source files found in firmware trees: {bad}")
+    test_files = [p for p in (ROOT / "tests").rglob("*") if p.is_file() and p.suffix.lower() in (".c", ".h", ".S")]
+    test_lines = sum(sum(1 for _ in p.open("r", encoding="utf-8", errors="ignore")) for p in test_files)
     print(
-        f"[PASS] Source purity: {len(asm_files)} pure .S files ({total_lines:,} lines) "
-        f"+ {len(ld_files)} linker scripts, 0 C/C++/Rust files"
+        f"[PASS] Firmware purity: {len(asm_files)} pure .S files ({fw_lines:,} lines) "
+        f"+ {len(inc_files)} shared .inc ({inc_lines:,} lines) + {len(ld_files)} .ld, "
+        f"0 C/C++/Rust in firmware | Unified tests: {len(test_files)} files ({test_lines:,} lines)"
     )
 
 
 def run_qemu_suites():
-    suites = [
-        # --- ARM Cortex-M4F (Thumb-2) ---
-        ("arm-crypto", "arm", [
-            "arch/arm/crypto/sha256.S", "arch/arm/crypto/aes128.S",
-            "arch/arm/crypto/sha512.S", "arch/arm/crypto/ed25519.S",
-            "tests/arm/test_crypto.S",
-        ]),
-        ("arm-protocol", "arm", [
-            "arch/arm/crypto/sha256.S", "arch/arm/crypto/aes128.S",
-            "arch/arm/crypto/sha512.S", "arch/arm/crypto/ed25519.S",
-            "arch/arm/core/packet.S", "arch/arm/core/advert.S",
-            "arch/arm/core/radio_math.S", "arch/arm/core/mesh.S",
-            "arch/arm/core/repeater.S", "arch/arm/core/companion.S",
-            "arch/arm/proto/mcrs_ext.S",
-            "arch/arm/radio/sx1262.S", "tests/arm/mock_hal.S",
-            "tests/arm/test_protocol.S",
-        ]),
-        ("arm-ota", "arm", [
-            "arch/arm/crypto/sha256.S", "arch/arm/crypto/aes128.S",
-            "arch/arm/crypto/sha512.S", "arch/arm/crypto/ed25519.S",
-            "arch/arm/ota/inflate.S", "arch/arm/ota/release.S",
-            "arch/arm/ota/inplace.S", "arch/arm/ota/ota.S",
-            "tests/arm/test_ota.S",
-        ]),
-        ("arm-ble", "arm", [
-            "arch/arm/crypto/aes128.S",
-            "arch/arm/ble/p256.S", "arch/arm/ble/ble_crypto.S", "arch/arm/ble/att_smp.S",
-            "tests/arm/test_ble.S",
-        ]),
-        ("arm-rs-ext", "arm", [
-            "arch/arm/crypto/sha256.S", "arch/arm/crypto/aes128.S",
-            "arch/arm/crypto/sha512.S", "arch/arm/crypto/ed25519.S",
-            "arch/arm/core/packet.S", "arch/arm/core/advert.S",
-            "arch/arm/core/radio_math.S", "arch/arm/core/mesh.S",
-            "arch/arm/core/repeater.S", "arch/arm/core/companion.S",
-            "arch/arm/proto/mcrs_ext.S", "arch/arm/proto/region_room.S",
-            "arch/arm/proto/storage_fs.S", "arch/arm/proto/sensors_gps_ui.S",
-            "arch/arm/radio/sx1262.S", "tests/arm/mock_hal.S",
-            "tests/arm/test_rs_ext.S",
-        ]),
-        ("arm-proto-parity", "arm", [
-            "arch/arm/crypto/sha256.S", "arch/arm/crypto/aes128.S",
-            "arch/arm/crypto/sha512.S", "arch/arm/crypto/ed25519.S",
-            "arch/arm/core/packet.S", "arch/arm/core/advert.S",
-            "arch/arm/core/radio_math.S", "arch/arm/core/mesh.S",
-            "arch/arm/core/repeater.S", "arch/arm/core/companion.S",
-            "arch/arm/proto/mcrs_ext.S", "arch/arm/proto/region_room.S",
-            "arch/arm/proto/storage_fs.S",
-            "arch/arm/ota/inflate.S", "arch/arm/ota/release.S",
-            "arch/arm/ota/inplace.S", "arch/arm/ota/ota.S",
-            "arch/arm/radio/sx1262.S", "tests/arm/mock_hal.S",
-            "tests/arm/test_proto_parity.S",
-        ]),
-        ("arm-ui-ota", "arm", [
-            "arch/arm/proto/sensors_gps_ui.S",
-            "tests/arm/test_ui_ota.S",
-        ]),
-        # --- RISC-V RV32IMAC (ESP32-C6) ---
-        ("rv32-crypto", "rv32", [
-            "arch/rv32/crypto/sha256.S", "arch/rv32/crypto/aes128.S",
-            "arch/rv32/crypto/sha512.S", "arch/rv32/crypto/ed25519.S",
-            "tests/rv32/test_crypto.S",
-        ]),
-        ("rv32-protocol", "rv32", [
-            "arch/rv32/crypto/sha256.S", "arch/rv32/crypto/aes128.S",
-            "arch/rv32/crypto/sha512.S", "arch/rv32/crypto/ed25519.S",
-            "arch/rv32/core/packet.S", "arch/rv32/core/advert.S",
-            "arch/rv32/core/radio_math.S", "arch/rv32/core/mesh.S",
-            "arch/rv32/core/repeater.S", "arch/rv32/core/companion.S",
-            "arch/rv32/proto/mcrs_ext.S",
-            "arch/rv32/radio/lr2021.S", "tests/rv32/mock_hal.S",
-            "tests/rv32/test_protocol.S",
-        ]),
-        ("rv32-ota", "rv32", [
-            "arch/rv32/crypto/sha256.S", "arch/rv32/crypto/aes128.S",
-            "arch/rv32/crypto/sha512.S", "arch/rv32/crypto/ed25519.S",
-            "arch/rv32/ota/inflate.S", "arch/rv32/ota/release.S",
-            "arch/rv32/ota/inplace.S", "arch/rv32/ota/ota.S",
-            "tests/rv32/test_ota.S",
-        ]),
-        ("rv32-ble", "rv32", [
-            "arch/rv32/crypto/aes128.S",
-            "arch/rv32/ble/p256.S", "arch/rv32/ble/ble_crypto.S", "arch/rv32/ble/att_smp.S",
-            "tests/rv32/test_ble.S",
-        ]),
-        ("rv32-rs-ext", "rv32", [
-            "arch/rv32/crypto/sha256.S", "arch/rv32/crypto/aes128.S",
-            "arch/rv32/crypto/sha512.S", "arch/rv32/crypto/ed25519.S",
-            "arch/rv32/core/packet.S", "arch/rv32/core/advert.S",
-            "arch/rv32/core/radio_math.S", "arch/rv32/core/mesh.S",
-            "arch/rv32/core/repeater.S", "arch/rv32/core/companion.S",
-            "arch/rv32/proto/mcrs_ext.S", "arch/rv32/proto/region_room.S",
-            "arch/rv32/proto/storage_fs.S", "arch/rv32/proto/sensors_gps_ui.S",
-            "arch/rv32/radio/lr2021.S",
-            "tests/rv32/test_rs_ext.S",
-        ]),
-        ("rv32-proto-parity", "rv32", [
-            "arch/rv32/crypto/sha256.S", "arch/rv32/crypto/aes128.S",
-            "arch/rv32/crypto/sha512.S", "arch/rv32/crypto/ed25519.S",
-            "arch/rv32/core/packet.S", "arch/rv32/core/advert.S",
-            "arch/rv32/core/radio_math.S", "arch/rv32/core/mesh.S",
-            "arch/rv32/core/repeater.S", "arch/rv32/core/companion.S",
-            "arch/rv32/proto/mcrs_ext.S", "arch/rv32/proto/region_room.S",
-            "arch/rv32/proto/storage_fs.S",
-            "arch/rv32/ota/inflate.S", "arch/rv32/ota/release.S",
-            "arch/rv32/ota/inplace.S", "arch/rv32/ota/ota.S",
-            "arch/rv32/radio/lr2021.S", "tests/rv32/mock_hal.S",
-            "tests/rv32/test_proto_parity.S",
-        ]),
-        ("rv32-ui-ota", "rv32", [
-            "arch/rv32/proto/sensors_gps_ui.S",
-            "tests/rv32/test_ui_ota.S",
-        ]),
-        # --- Xtensa LX7 (ESP32-S3) ---
-        ("xtensa-crypto", "xtensa", [
-            "arch/xtensa/crypto/sha256.S", "arch/xtensa/crypto/aes128.S",
-            "arch/xtensa/crypto/sha512.S", "arch/xtensa/crypto/ed25519.S",
-            "tests/xtensa/test_crypto.S",
-        ]),
-        ("xtensa-protocol", "xtensa", [
-            "arch/xtensa/crypto/sha256.S", "arch/xtensa/crypto/aes128.S",
-            "arch/xtensa/crypto/sha512.S", "arch/xtensa/crypto/ed25519.S",
-            "arch/xtensa/core/packet.S", "arch/xtensa/core/advert.S",
-            "arch/xtensa/core/radio_math.S", "arch/xtensa/core/mesh.S",
-            "arch/xtensa/core/repeater.S", "arch/xtensa/core/companion.S",
-            "arch/xtensa/proto/mcrs_ext.S",
-            "arch/xtensa/radio/sx1262.S", "tests/xtensa/mock_hal.S",
-            "tests/xtensa/test_protocol.S",
-        ]),
-        ("xtensa-ota", "xtensa", [
-            "arch/xtensa/crypto/sha256.S", "arch/xtensa/crypto/aes128.S",
-            "arch/xtensa/crypto/sha512.S", "arch/xtensa/crypto/ed25519.S",
-            "arch/xtensa/ota/inflate.S", "arch/xtensa/ota/release.S",
-            "arch/xtensa/ota/inplace.S", "arch/xtensa/ota/ota.S",
-            "tests/xtensa/test_ota.S",
-        ]),
-        ("xtensa-ble", "xtensa", [
-            "arch/xtensa/crypto/aes128.S",
-            "arch/xtensa/ble/p256.S", "arch/xtensa/ble/ble_crypto.S", "arch/xtensa/ble/att_smp.S",
-            "tests/xtensa/test_ble.S",
-        ]),
-        ("xtensa-rs-ext", "xtensa", [
-            "arch/xtensa/crypto/sha256.S", "arch/xtensa/crypto/aes128.S",
-            "arch/xtensa/crypto/sha512.S", "arch/xtensa/crypto/ed25519.S",
-            "arch/xtensa/core/packet.S", "arch/xtensa/core/advert.S",
-            "arch/xtensa/core/radio_math.S", "arch/xtensa/core/mesh.S",
-            "arch/xtensa/core/repeater.S", "arch/xtensa/core/companion.S",
-            "arch/xtensa/proto/mcrs_ext.S", "arch/xtensa/proto/region_room.S",
-            "arch/xtensa/proto/storage_fs.S", "arch/xtensa/proto/sensors_gps_ui.S",
-            "tests/xtensa/test_rs_ext.S",
-        ]),
-        ("xtensa-proto-parity", "xtensa", [
-            "arch/xtensa/crypto/sha256.S", "arch/xtensa/crypto/aes128.S",
-            "arch/xtensa/crypto/sha512.S", "arch/xtensa/crypto/ed25519.S",
-            "arch/xtensa/core/packet.S", "arch/xtensa/core/advert.S",
-            "arch/xtensa/core/radio_math.S", "arch/xtensa/core/mesh.S",
-            "arch/xtensa/core/repeater.S", "arch/xtensa/core/companion.S",
-            "arch/xtensa/proto/mcrs_ext.S", "arch/xtensa/proto/region_room.S",
-            "arch/xtensa/proto/storage_fs.S",
-            "arch/xtensa/ota/inflate.S", "arch/xtensa/ota/release.S",
-            "arch/xtensa/ota/inplace.S", "arch/xtensa/ota/ota.S",
-            "arch/xtensa/radio/sx1262.S", "tests/xtensa/mock_hal.S",
-            "tests/xtensa/test_proto_parity.S",
-        ]),
-        ("xtensa-ui-ota", "xtensa", [
-            "arch/xtensa/proto/sensors_gps_ui.S",
-            "tests/xtensa/test_ui_ota.S",
-        ]),
-    ]
+    suites = []
+    for arch in ("arm", "rv32", "xtensa"):
+        radio = f"arch/{arch}/radio/lr2021.S" if arch == "rv32" else f"arch/{arch}/radio/sx1262.S"
+        crt = [f"tests/crt0_{arch}.S", "tests/test_runtime.c"]
+        crypto = [
+            f"arch/{arch}/crypto/sha256.S", f"arch/{arch}/crypto/aes128.S",
+            f"arch/{arch}/crypto/sha512.S", f"arch/{arch}/crypto/ed25519.S",
+        ]
+        core = [
+            f"arch/{arch}/core/packet.S", f"arch/{arch}/core/advert.S",
+            f"arch/{arch}/core/radio_math.S", f"arch/{arch}/core/mesh.S",
+            f"arch/{arch}/core/repeater.S", f"arch/{arch}/core/companion.S",
+        ]
+        ota = [
+            f"arch/{arch}/ota/inflate.S", f"arch/{arch}/ota/release.S",
+            f"arch/{arch}/ota/inplace.S", f"arch/{arch}/ota/ota.S",
+        ]
+        ble_crypto = [f"arch/{arch}/crypto/aes128.S"]
+        if arch == "xtensa":
+            ble_crypto.insert(0, f"arch/{arch}/crypto/sha256.S")
+        suites += [
+            (f"{arch}-crypto", arch, [*crypto, *crt, "tests/test_crypto.c"]),
+            (f"{arch}-protocol", arch, [
+                *crypto, *core, f"arch/{arch}/proto/mcrs_ext.S", radio,
+                *crt, "tests/mock_hal.c", "tests/test_protocol.c",
+            ]),
+            (f"{arch}-ota", arch, [*crypto, *ota, *crt, "tests/test_ota.c"]),
+            (f"{arch}-ble", arch, [
+                *ble_crypto,
+                f"arch/{arch}/ble/p256.S", f"arch/{arch}/ble/ble_crypto.S", f"arch/{arch}/ble/att_smp.S",
+                *crt, "tests/test_ble.c",
+            ]),
+            (f"{arch}-rs-ext", arch, [
+                *crypto, *core,
+                f"arch/{arch}/proto/mcrs_ext.S", f"arch/{arch}/proto/region_room.S",
+                f"arch/{arch}/proto/storage_fs.S", f"arch/{arch}/proto/sensors_gps_ui.S",
+                *crt, "tests/test_rs_ext.c",
+            ]),
+            (f"{arch}-proto-parity", arch, [
+                *crypto, *core,
+                f"arch/{arch}/proto/mcrs_ext.S", f"arch/{arch}/proto/region_room.S",
+                f"arch/{arch}/proto/storage_fs.S", *ota, radio,
+                *crt, "tests/mock_hal.c", "tests/test_proto_parity.c",
+            ]),
+            (f"{arch}-ui-ota", arch, [
+                f"arch/{arch}/proto/sensors_gps_ui.S",
+                *crt, "tests/test_ui_ota.c",
+            ]),
+        ]
     total_pass = 0
     for name, arch, srcs in suites:
         out_elf = ROOT / "build" / "verify_all" / name / f"{name}.elf"

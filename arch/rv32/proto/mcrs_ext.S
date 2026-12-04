@@ -36,8 +36,7 @@
 .equ MCRS_XIAO_C6_CAPS, (MCRS_CAP_LED | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_ROOM | MCRS_CAP_POWERSAVING | MCRS_CAP_MQTT | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
 
 /* NodeState._pad offsets for password throttle (996..1001) */
-.equ NODE_OFF_PASS_WIN_MS,      996     /* u32 */
-.equ NODE_OFF_PASS_FAILS,       1000    /* u16 */
+#include "proto_consts.inc"
 
 /* AckTable layout (1416 bytes):
  *   +0:   u32 primary_next (0..7)
@@ -46,8 +45,6 @@
  *   +360: AckEntry[24] overflow
  */
 .equ ACK_ENTRY_SIZE,            44
-.equ ACK_PRIMARY_SLOTS,         8
-.equ ACK_OVERFLOW_SLOTS,        24
 .equ ACK_TABLE_SIZE,            (8 + COMP_ACK_SLOTS * ACK_ENTRY_SIZE)
 
 /* FloodGuard layout (912 bytes):
@@ -63,8 +60,6 @@
 .equ FG_PEER_NEXT_OFF,          648
 .equ FG_PEER_CNT_OFF,           652
 .equ FG_PEER_OFF,               656
-.equ FG_PEER_STRIDE,            16
-.equ FG_PEER_MAX,               16
 .equ FG_STRUCT_SIZE,            912
 
 /* Peer-data offline queue: 4 slots x 180 bytes (4B len + 176B frame) */
@@ -72,7 +67,6 @@
 .equ PEER_Q_STRIDE,             180
 
 /* Duty cycle window: 3,600,000 ms (1 hour) */
-.equ DUTY_WINDOW_MS,            3600000
 
 .weak g_comp_contacts
 .weak g_comp_contact_cnt

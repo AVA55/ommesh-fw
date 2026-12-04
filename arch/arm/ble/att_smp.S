@@ -64,15 +64,7 @@
     .include "meshcore_consts.inc"
 
 /* --- BleHost Struct Offsets --- */
-.equ BLE_OFF_LOCAL_ADDR,        0
-.equ BLE_OFF_LOCAL_ADDR_TYPE,   6
-.equ BLE_OFF_PEER_ADDR_TYPE,    7
-.equ BLE_OFF_PEER_ADDR,         8
-.equ BLE_OFF_MTU,               14
-.equ BLE_OFF_CCCD,              16
-.equ BLE_OFF_AUTHENTICATED,     18
-.equ BLE_OFF_KEYED,             19
-.equ BLE_OFF_PASSKEY,           20
+#include "ble_consts.inc"
 .equ BLE_OFF_NAME,              24
 .equ BLE_OFF_LOCAL_IRK,         48
 .equ BLE_OFF_RX_LEN,            64
@@ -100,22 +92,12 @@
 .equ BLE_OFF_SMP_PEER_ID_ADDR,  349
 .equ BLE_OFF_SMP_LAST_BOND_IDX, 355
 .equ BLE_OFF_BONDS,             356
-.equ BLE_BOND_STRIDE,           44
 .equ BLE_OFF_RX_BUF,            532
 .equ BLE_HOST_SIZE,             768
 
 /* --- BleBond Slot Offsets (44B) --- */
-.equ BOND_OFF_VALID,            0
-.equ BOND_OFF_ADDR_TYPE,        1
-.equ BOND_OFF_ADDR,             2
-.equ BOND_OFF_LTK,              8
-.equ BOND_OFF_IRK,              24
-.equ BOND_OFF_AUTHENTICATED,    40
-.equ BOND_OFF_BONDED,           41
 
 /* --- Additional ATT Constants --- */
-.equ ATT_MTU_DEFAULT,           23
-.equ ATT_MTU_MAX,               251
 .equ ATT_HANDLE_NAME,           3
 .equ ATT_HANDLE_RX,             9
 .equ ATT_HANDLE_TX,             11
@@ -124,19 +106,8 @@
 
 .equ ATT_OP_FIND_BY_TYPE_REQ,   0x06
 .equ ATT_OP_FIND_BY_TYPE_RSP,   0x07
-.equ ATT_OP_READ_BLOB_REQ,      0x0C
-.equ ATT_OP_READ_BLOB_RSP,      0x0D
 
-.equ ATT_ERR_INVALID_HANDLE,    0x01
-.equ ATT_ERR_READ_NOT_PERM,     0x02
-.equ ATT_ERR_WRITE_NOT_PERM,    0x03
-.equ ATT_ERR_INVALID_PDU,       0x04
-.equ ATT_ERR_INSUFF_AUTH,       0x05
-.equ ATT_ERR_REQ_NOT_SUPP,      0x06
-.equ ATT_ERR_INVALID_OFFSET,    0x07
-.equ ATT_ERR_ATTR_NOT_FOUND,    0x0A
 .equ ATT_ERR_INVALID_VAL_LEN,   0x0D
-.equ ATT_ERR_INSUFF_ENC,        0x0F
 .equ ATT_ERR_UNSUPP_GROUP_TYPE, 0x10
 
 /* --- Additional SMP Constants --- */
@@ -145,19 +116,9 @@
 .equ SMP_OP_KEYPRESS_NTF,       0x0E
 
 .equ SMP_ERR_OOB_NOT_AVAIL,     0x02
-.equ SMP_ERR_AUTH_REQ,          0x03
 .equ SMP_ERR_CONFIRM_FAILED,    0x04
-.equ SMP_ERR_ENC_KEY_SIZE,      0x06
-.equ SMP_ERR_CMD_NOT_SUPP,      0x07
-.equ SMP_ERR_UNSPECIFIED,       0x08
-.equ SMP_ERR_REPEATED_ATTEMPTS, 0x09
-.equ SMP_ERR_INVALID_PARAMS,    0x0A
 .equ SMP_ERR_DHKEY_CHECK_FAIL,  0x0B
 
-.equ SMP_STAGE_IDLE,            0
-.equ SMP_STAGE_PUBKEY,          1
-.equ SMP_STAGE_CONFIRM,         2
-.equ SMP_STAGE_RANDOM,          3
 .equ SMP_STAGE_CHECK,           4
 .equ SMP_STAGE_ID_INFO,         6
 .equ SMP_STAGE_ID_ADDR,         7

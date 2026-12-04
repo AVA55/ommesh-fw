@@ -21,21 +21,11 @@
 .equ COMP_ERR_BAD_STATE,        4
 .equ COMP_ERR_ILLEGAL_ARG,      6
 
-.equ COMP_MAX_CHANNELS,         40
-.equ COMP_CHAN_STRIDE,          68      /* +0 used(1), +1 hash(1), +2 pad(2), +4 name(32), +36 secret(32) */
+#include "proto_consts.inc"
 .equ COMP_MAX_CONTACTS,         128
-.equ COMP_CONT_STRIDE,          152     /* +0 pub(32), +32 name(32), +64 type(1), +65 flags(1), +66 plen(1), +67 pad(1), +68 path(64), +132 adv_ts(4), +136 lastmod(4), +140 lat(4), +144 lon(4), +148 sync(4) */
-.equ COMP_CONT_DISK_LEN,        151
 
 .equ COMP_MSGQ_SLOTS,           32
-.equ COMP_MSGQ_STRIDE,          180     /* +0 u16 len, +2 u8 body[178] */
-.equ COMP_MAX_CONNS,            16
 .equ COMP_CONN_STRIDE,          36      /* +0 pub32, +32 last_act(4) */
-.equ COMP_MAX_ADV_PATHS,        16
-.equ COMP_ADV_PATH_STRIDE,      76      /* +0 pfx7, +7 plen(1), +8 recv_ts(4), +12 path(64) */
-.equ COMP_MAX_BLOBS,            16
-.equ COMP_BLOB_STRIDE,          260     /* +0 pub32, +32 len(2), +34 raw[226] */
-.equ COMP_MAX_SIGN_LEN,         8192
 
 .equ NODE_FLAG_ADVERT_PENDING,  0x0100
 .equ NODE_FLAG_REBOOT_PENDING,  0x0200

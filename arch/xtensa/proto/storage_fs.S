@@ -18,10 +18,7 @@
  *   +8  u32 (*erase)(void *ctx, u32 addr, u32 len) -> 1=ok, 0=err
  *   +12 void *ctx
  */
-.equ FOPS_READ,                 0
-.equ FOPS_WRITE,                4
-.equ FOPS_ERASE,                8
-.equ FOPS_CTX,                  12
+#include "proto_consts.inc"
 
 .equ ST_SECTOR,                 4096
 .equ ST_HEADER,                 16
@@ -55,7 +52,6 @@
  *   +16 u32 extra
  *   +20 u32 release
  */
-.equ CRASH_MAGIC,               0x43525348
 .equ CRASH_OFF_MAGIC,           0
 .equ CRASH_OFF_CODE,            4
 .equ CRASH_OFF_PC,              8
@@ -69,13 +65,10 @@
  *   +8  i32 sum
  *   +12 u32 state (bit 0 = closed, bits 16..31 = burst_count)
  */
-.equ NF_OFF_FLOOR,              0
 .equ NF_OFF_SAMPLES,            4
 .equ NF_OFF_SUM,                8
 .equ NF_OFF_STATE,              12
 
-.equ LFS_TYPE_REG,              0x11
-.equ LFS_TYPE_SUPERBLOCK,       0x2E
 
     .section .rodata
     .align 4

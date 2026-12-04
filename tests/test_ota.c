@@ -1,0 +1,401 @@
+/* ============================================================================
+ * Unified Freestanding C OTA Engine Test Suite (ARM, RV32, Xtensa)
+ * Links real arch/<isa>/crypto + ota/{inflate,release,inplace,ota}.S
+ * ============================================================================ */
+#include "test_harness.h"
+
+/* Crypto & OTA assembly prototypes */
+extern void mc_sha256(const u8 *data, u32 len, u8 *out32);
+extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
+extern void mc_ed25519_sign(const u8 *prv64, const u8 *pub32, const u8 *msg, u32 msg_len, u8 *sig64);
+extern u32  mc_adler32(u32 state, const u8 *buf, u32 len);
+extern u32  mc_crc32(u32 state, const u8 *buf, u32 len);
+extern i32  mc_inflate_raw(const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+extern i32  mc_zlib_decompress(const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+extern i32  mc_bsdiff_apply(const u8 *old_img, u32 old_len, const u8 *patch, u32 patch_len,
+                            u8 *out_img, u32 out_cap);
+extern u32  mc_release_parse_manifest(const u8 *buf, u32 len, void *out_m);
+extern u32  mc_release_verify_envelope(const u8 *env, u32 env_len, const void *pol, void *out_m);
+extern u32  mc_inplace_parse_header(const u8 *page, u32 len, void *out_h);
+extern u32  mc_inplace_lowest(const void *h, u32 p);
+extern i32  mc_inplace_build_plan(const u8 *old_img, u32 old_len, const u8 *new_img, u32 new_len,
+                                  u32 shift, u8 *plan_buf, u32 plan_cap);
+extern i32  mc_inplace_reverse_plan(const u8 *old_img, u32 old_len, const u8 *new_img, u32 new_len,
+                                    u32 shift, u8 *rev_buf, u32 rev_cap);
+extern u32  mc_inplace_install_step(u8 *flash_sim, u32 flash_size, u32 app_off, u32 plan_off, u32 req_off);
+extern void mc_ota_init(void *s, const void *vt, void *ctx);
+extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+extern u32  mc_fwstate_boot_trial(void *st);
+extern void mc_fwstate_confirm(void *st);
+extern u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
+
+/* Golden vectors (from tools/vectors_phase2.json + dev.28 zopfli) */
+static const u8 V_ZLIB_STORED[] = {
+    0x78,0x01,0x01,0x12,0x00,0xed,0xff,
+    'H','e','l','l','o',' ','s','t','o','r','e','d',' ','z','l','i','b','!',
+    0x40,0x2b,0x06,0x98
+};
+static const u8 V_ZLIB_DYN[] = {
+    0x78,0xda,0xf3,0x4d,0x2d,0xce,0x70,0xce,0x2f,0x4a,0xd5,0x0d,0x0a,0x56,0x08,0x28,
+    0x2d,0x4a,0x55,0x70,0x2c,0x2e,0x4e,0xcd,0x4d,0xca,0xa9,0x54,0xf0,0x0f,0x71,0x54,
+    0x08,0x48,0xac,0xcc,0xc9,0x4f,0x4c,0x51,0x54,0xf0,0x1d,0x55,0x86,0xaa,0x8c,0x81,
+    0x91,0x89,0x99,0x85,0x95,0x8d,0x9d,0x83,0x93,0x8b,0x9b,0x87,0x97,0x8f,0x5f,0x40,
+    0x50,0x48,0x58,0x44,0x54,0x4c,0x5c,0x42,0x52,0x4a,0x5a,0x46,0x56,0x4e,0x5e,0x41,
+    0x51,0x49,0x59,0x45,0x55,0x4d,0x5d,0x43,0x53,0x4b,0x5b,0x47,0x57,0x4f,0xdf,0xc0,
+    0xd0,0xc8,0xd8,0xc4,0xd4,0xcc,0xdc,0xc2,0xd2,0xca,0xda,0xc6,0xd6,0xce,0xde,0x35,
+    0x2f,0x45,0x21,0x3f,0x4d,0xc1,0xc5,0xd5,0xcd,0xc7,0x31,0xc4,0x55,0x21,0xa5,0x32,
+    0x2f,0x31,0x37,0x33,0x59,0xc1,0xa3,0x34,0x2d,0x2d,0x37,0x31,0x4f,0xa1,0x24,0xb5,
+    0xb8,0x44,0x21,0x29,0x27,0x3f,0x39,0x5b,0x0f,0x00,0xa3,0x90,0x7f,0xbd
+};
+static const u8 V_ZLIB_DYN_SHA[32] = {
+    0x77,0x9f,0x34,0xea,0x8a,0xc3,0x71,0xf9,0x39,0xab,0x81,0xe1,0xe9,0xb0,0x35,0xc2,
+    0x83,0x90,0x82,0xf2,0x10,0xf5,0x49,0xd8,0xb9,0x52,0x96,0x0b,0x39,0x88,0x70,0xae
+};
+static const u8 V_RAW_DEF[] = {
+    0x73,0xcb,0xac,0x48,0x4d,0xd1,0x77,0xa9,0xcc,0x4b,0xcc,0xcd,0x4c,0x56,0x28,0x4a,
+    0x2c,0x57,0x70,0x71,0x75,0xf3,0x71,0x0c,0x71,0x55,0x28,0x2e,0x29,0x4a,0x4d,0xcc,
+    0x55,0x28,0x49,0x2d,0x2e,0x51,0x30,0x34,0x32,0x36,0x31,0x35,0x33,0xb7,0xb0,0x34,
+    0x70,0xa3,0xb1,0x7a,0x00
+};
+static const u8 V_ZOPFLI_1SYM[16] = {
+    0x6d,0xc0,0x01,0x09,0x00,0x00,0x00,0x80,0xa0,0x6d,0xfd,0x3f,0xd5,0x01,0x0d,0x06
+};
+static const u8 V_ZOPFLI_EMPTY[14] = {
+    0x05,0xc0,0x01,0x09,0x00,0x00,0x00,0x80,0xa0,0x6d,0xfe,0x3f,0x25,0x08
+};
+static const u8 V_BS_PATCH[110] = {
+    0x0c,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x05,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x0f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0xff,0xf9,0x13,0x5f,0x76,0x32,0x2e,0x30,0x0a,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x19,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x80,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x0a,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x21
+};
+static const u8 V_SEED_A[32] = {
+    0x01,0x08,0x0f,0x16,0x1d,0x24,0x2b,0x32,0x39,0x40,0x47,0x4e,0x55,0x5c,0x63,0x6a,
+    0x71,0x78,0x7f,0x86,0x8d,0x94,0x9b,0xa2,0xa9,0xb0,0xb7,0xbe,0xc5,0xcc,0xd3,0xda
+};
+static const u8 V_SEED_B[32] = {
+    0xff,0xfc,0xf9,0xf6,0xf3,0xf0,0xed,0xea,0xe7,0xe4,0xe1,0xde,0xdb,0xd8,0xd5,0xd2,
+    0xcf,0xcc,0xc9,0xc6,0xc3,0xc0,0xbd,0xba,0xb7,0xb4,0xb1,0xae,0xab,0xa8,0xa5,0xa2
+};
+
+/* Mock in-memory OTA storage backend (16 KB) */
+static ALIGN4 u8 g_stage[16384];
+static ALIGN4 u8 g_running[16384];
+static u32 g_activated_size;
+
+static u32 mt_cap(void *c) { (void)c; return sizeof(g_stage); }
+static u32 mt_erase(void *c, u32 off, u32 len) {
+    (void)c; if (off + len > sizeof(g_stage)) return 0;
+    memset(g_stage + off, 0xFF, len); return 1;
+}
+static u32 mt_write(void *c, u32 off, const u8 *d, u32 len) {
+    (void)c; if (off + len > sizeof(g_stage)) return 0;
+    memcpy(g_stage + off, d, len); return 1;
+}
+static u32 mt_read(void *c, u32 off, u8 *b, u32 len) {
+    (void)c; if (off + len > sizeof(g_stage)) return 0;
+    memcpy(b, g_stage + off, len); return 1;
+}
+static u32 mt_activate(void *c, u32 sz, u32 allow_no_rb) {
+    (void)c; (void)allow_no_rb; g_activated_size = sz; return OTA_ERR_OK;
+}
+static u32 mt_rcap(void *c) { (void)c; return sizeof(g_running); }
+static u32 mt_rread(void *c, u32 off, u8 *b, u32 len) {
+    (void)c; if (off + len > sizeof(g_running)) return 0;
+    memcpy(b, g_running + off, len); return 1;
+}
+#if defined(ARCH_ARM)
+static u32 mt_fmt(void *c) { (void)c; return 0; }
+#endif
+
+typedef struct {
+    u32 (*capacity)(void *);
+    u32 (*erase)(void *, u32, u32);
+    u32 (*write)(void *, u32, const u8 *, u32);
+    u32 (*read)(void *, u32, u8 *, u32);
+    u32 (*activate_with)(void *, u32, u32);
+    u32 (*running_capacity)(void *);
+    u32 (*read_running)(void *, u32, u8 *, u32);
+#if defined(ARCH_ARM)
+    u32 (*get_format)(void *);
+    u32 nrf_load_addr;
+    u32 nrf_chip_id;
+#else
+    u32 format_type;
+    u32 chip_id;
+    u32 load_addr;
+    const char *fw_ver;
+#endif
+} OtaVtable;
+
+static const OtaVtable g_vt = {
+    mt_cap, mt_erase, mt_write, mt_read, mt_activate, mt_rcap, mt_rread,
+#if defined(ARCH_ARM)
+    mt_fmt, 0x26000u, 0x52840u
+#else
+    1u, 0x52840u, 0x26000u, 0
+#endif
+};
+
+typedef struct {
+    const u8 *roots;
+    u32 roots_count;
+    const u8 *owners;
+    u32 owners_count;
+    u8 board;
+    u8 role;
+    u16 _pad;
+    u32 min_counter;
+} RelPolicy;
+
+static ALIGN4 u8 g_out[1024];
+static ALIGN4 u8 g_tmp[1024];
+static ALIGN4 u8 g_plan[24576];
+static ALIGN4 u8 g_flash[40960];
+static ALIGN4 u8 g_ota_sess[4096];
+
+/* Helper: build MCFW signed envelope with 1 or 2 signers */
+static u32 build_mcfw_env(u8 *env, u8 board, u8 role, u32 counter, u32 img_len,
+                          const u8 *img_sha, const char *ver,
+                          const u8 *prv1, const u8 *pub1,
+                          const u8 *prv2, const u8 *pub2) {
+    u32 vlen = (u32)strlen(ver);
+    u32 mlen = 53 + vlen;
+    /* Manifest bytes */
+    u8 man[96];
+    memcpy(man, "MCFW", 4);
+    man[4] = 1; /* format v1 */
+    man[5] = board;
+    man[6] = role;
+    man[7] = 0; /* flags */
+    wr_le32(man + 8, counter);
+    wr_le32(man + 12, img_len);
+    memcpy(man + 16, img_sha, 32);
+    wr_le32(man + 48, 1700000000u); /* issued */
+    man[52] = (u8)vlen;
+    memcpy(man + 53, ver, vlen);
+
+    u8 smsg[104];
+    memcpy(smsg, "MCFW-SIG", 8);
+    memcpy(smsg + 8, man, mlen);
+
+    u32 pos = 0;
+    memcpy(env + pos, man, mlen); pos += mlen;
+    u8 nsig = prv2 ? 2 : 1;
+    env[pos++] = nsig;
+    memcpy(env + pos, pub1, 32); pos += 32;
+    mc_ed25519_sign(prv1, pub1, smsg, 8 + mlen, env + pos); pos += 64;
+    if (prv2) {
+        memcpy(env + pos, pub2, 32); pos += 32;
+        mc_ed25519_sign(prv2, pub2, smsg, 8 + mlen, env + pos); pos += 64;
+    }
+    return pos;
+}
+
+int test_main(void) {
+    u8 sha[32], prvA[64], pubA[32], prvB[64], pubB[32], fpA[32], fpB[32];
+
+    /* 1. CRC32 & Adler32 golden vectors (oneshot + streaming) */
+    CHECK_EQ(mc_crc32(0, (const u8 *)"123456789", 9), 0xcbf43926u, "crc32_oneshot");
+    u32 c = mc_crc32(0, (const u8 *)"1234", 4);
+    c = mc_crc32(c, (const u8 *)"56789", 5);
+    CHECK_EQ(c, 0xcbf43926u, "crc32_stream");
+
+    CHECK_EQ(mc_adler32(1, (const u8 *)"Wikipedia", 9), 0x11e60398u, "adler32_oneshot");
+    u32 a = mc_adler32(1, (const u8 *)"Wiki", 4);
+    a = mc_adler32(a, (const u8 *)"pedia", 5);
+    CHECK_EQ(a, 0x11e60398u, "adler32_stream");
+    t_pass("crc32_and_adler32_vectors");
+
+    /* 2. DEFLATE / zlib stored, dynamic, raw, zopfli 1-sym & empty dist, bad adler32 */
+    i32 n = mc_zlib_decompress(V_ZLIB_STORED, sizeof(V_ZLIB_STORED), g_out, sizeof(g_out));
+    CHECK_EQ(n, 18, "zlib_stored_len");
+    CHECK_MEM(g_out, "Hello stored zlib!", 18, "zlib_stored_data");
+
+    n = mc_zlib_decompress(V_ZLIB_DYN, sizeof(V_ZLIB_DYN), g_out, sizeof(g_out));
+    CHECK(n > 300, "zlib_dyn_len");
+    mc_sha256(g_out, (u32)n, sha);
+    CHECK_MEM(sha, V_ZLIB_DYN_SHA, 32, "zlib_dyn_sha");
+
+    n = mc_inflate_raw(V_RAW_DEF, sizeof(V_RAW_DEF), g_out, sizeof(g_out));
+    CHECK_EQ(n, 144, "raw_deflate_len");
+    CHECK_MEM(g_out, "Fixed/Dynamic raw DEFLATE stream test 1234567890", 48, "raw_deflate_prefix");
+
+    n = mc_inflate_raw(V_ZOPFLI_1SYM, sizeof(V_ZOPFLI_1SYM), g_out, sizeof(g_out));
+    CHECK_EQ(n, 20, "zopfli_1sym_len");
+    for (u32 i = 0; i < 20; i++) CHECK_EQ(g_out[i], 'A', "zopfli_1sym_val");
+
+    n = mc_inflate_raw(V_ZOPFLI_EMPTY, sizeof(V_ZOPFLI_EMPTY), g_out, sizeof(g_out));
+    CHECK_EQ(n, 3, "zopfli_empty_len");
+    CHECK_MEM(g_out, "AAA", 3, "zopfli_empty_val");
+
+    memcpy(g_tmp, V_ZLIB_DYN, sizeof(V_ZLIB_DYN));
+    g_tmp[sizeof(V_ZLIB_DYN) - 1] ^= 0x01;
+    CHECK(mc_zlib_decompress(g_tmp, sizeof(V_ZLIB_DYN), g_out, sizeof(g_out)) < 0, "zlib_bad_adler");
+    t_pass("deflate_zlib_zopfli_and_rejects");
+
+    /* 3. bsdiff40 roundtrip (+15 / -25 offtin seeks) + OOB reject */
+    const char *bs_old = "MeshCore_OLD_Firmware_v1.0_0123456789!";
+    const char *bs_exp = "MeshCore_NEW_v2.00123456789_Firmware_!";
+    n = mc_bsdiff_apply((const u8 *)bs_old, 38, V_BS_PATCH, sizeof(V_BS_PATCH), g_out, sizeof(g_out));
+    CHECK_EQ(n, 38, "bsdiff_len");
+    CHECK_MEM(g_out, bs_exp, 38, "bsdiff_bytes");
+    CHECK(mc_bsdiff_apply((const u8 *)bs_old, 38, V_BS_PATCH, sizeof(V_BS_PATCH), g_out, 16) < 0, "bsdiff_oob");
+    t_pass("bsdiff_apply_roundtrip_and_oob");
+
+    /* 4. MCFW signed release verification (Ed25519 root, owner co-sign, untrusted, board, downgrade, tamper) */
+    mc_ed25519_from_seed(V_SEED_A, prvA, pubA);
+    mc_ed25519_from_seed(V_SEED_B, prvB, pubB);
+    mc_sha256(pubA, 32, fpA);
+    mc_sha256(pubB, 32, fpB);
+
+    u8 img_sha[32];
+    memset(img_sha, 0x5A, 32);
+    ALIGN4 u8 env[384], man_out[96];
+    u32 elen = build_mcfw_env(env, 1, 2, 10, 4096, img_sha, "0.9.0", prvA, pubA, 0, 0);
+
+    RelPolicy pol = { fpA, 1, 0, 0, 1, 2, 0, 5 };
+    CHECK_EQ(mc_release_verify_envelope(env, elen, &pol, man_out), OTA_ERR_OK, "rel_valid_root");
+    CHECK_EQ(rd_le32(man_out + RM_OFF_COUNTER), 10, "rel_counter");
+    CHECK_MEM(man_out + RM_OFF_VERSION, "0.9.0", 5, "rel_version");
+
+    /* Owner co-sign required */
+    RelPolicy pol_own = { fpA, 1, fpB, 1, 1, 2, 0, 5 };
+    CHECK(mc_release_verify_envelope(env, elen, &pol_own, man_out) != OTA_ERR_OK, "rel_missing_owner");
+    u32 elen2 = build_mcfw_env(env, 1, 2, 10, 4096, img_sha, "0.9.0", prvA, pubA, prvB, pubB);
+    CHECK_EQ(mc_release_verify_envelope(env, elen2, &pol_own, man_out), OTA_ERR_OK, "rel_owner_cosign_ok");
+
+    /* Reject untrusted root, wrong board, downgrade, tampered manifest */
+    RelPolicy pol_badroot = { fpB, 1, 0, 0, 1, 2, 0, 5 };
+    CHECK(mc_release_verify_envelope(env, elen, &pol_badroot, man_out) != OTA_ERR_OK, "rel_untrusted_root");
+    RelPolicy pol_badbrd = { fpA, 1, 0, 0, 9, 2, 0, 5 };
+    CHECK(mc_release_verify_envelope(env, elen, &pol_badbrd, man_out) != OTA_ERR_OK, "rel_wrong_board");
+    RelPolicy pol_down = { fpA, 1, 0, 0, 1, 2, 0, 10 };
+    CHECK(mc_release_verify_envelope(env, elen, &pol_down, man_out) != OTA_ERR_OK, "rel_downgrade");
+    env[10] ^= 0x01;
+    CHECK(mc_release_verify_envelope(env, elen, &pol, man_out) != OTA_ERR_OK, "rel_tampered");
+    t_pass("release_mcfw_ed25519_policy_and_rejects");
+
+    /* 5. MCIP In-Place Sector Planner (build, parse, lowest, reverse, simulated flash install) */
+    static ALIGN4 u8 old_img[8192], new_img[8192];
+    for (u32 i = 0; i < 8192; i++) {
+        old_img[i] = (u8)((i * 3 + 7) & 0xFF);
+        new_img[i] = (u8)((i < 4096) ? old_img[i] : ((i * 5 + 13) & 0xFF));
+    }
+    i32 plen = mc_inplace_build_plan(old_img, 8192, new_img, 8192, 4096, g_plan, sizeof(g_plan));
+    CHECK(plen >= 4096, "inplace_build_plan");
+    ALIGN4 u8 iph[64];
+    CHECK_EQ(mc_inplace_parse_header(g_plan, (u32)plen, iph), 1, "inplace_parse_hdr");
+    CHECK_EQ(rd_le32(iph + IPH_OFF_PAGES), 2, "inplace_pages");
+    CHECK_EQ(mc_inplace_lowest(iph, 0), 0xFFFFFFFFu, "inplace_lowest_0");
+    CHECK_EQ(mc_inplace_lowest(iph, 1), 4096u, "inplace_lowest_1");
+
+    /* Install plan on simulated 40KB flash (app@0, plan@12288, req@32768) */
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    memcpy(g_flash, old_img, 8192);
+    memcpy(g_flash + 12288, g_plan, (u32)plen);
+    u8 *reqp = g_flash + 32768;
+    memcpy(reqp, "MCRS-IP1", 8);
+    wr_le32(reqp + 8,  0u);        wr_le32(reqp + 12, ~0u);
+    wr_le32(reqp + 16, (u32)plen); wr_le32(reqp + 20, ~(u32)plen);
+    wr_le32(reqp + 24, 8192u);     wr_le32(reqp + 28, ~8192u);
+    CHECK_EQ(mc_inplace_install_step(g_flash, sizeof(g_flash), 0, 12288, 32768), 1, "inplace_install_ok");
+    CHECK_MEM(g_flash, new_img, 8192, "inplace_installed_matches_new");
+
+    /* Reverse plan builds cleanly */
+    i32 rplen = mc_inplace_reverse_plan(old_img, 8192, new_img, 8192, 4096, g_plan, sizeof(g_plan));
+    CHECK(rplen >= 4096, "inplace_reverse_plan");
+    t_pass("inplace_plan_install_and_reverse");
+
+    /* 6. OTA 0xF0..0xF6 state machine (INFO, BEGIN, DATA + CRC, STATUS, COMMIT) */
+    memset(g_stage, 0xFF, sizeof(g_stage));
+    memset(g_running, 0xAA, sizeof(g_running));
+    g_activated_size = 0;
+    mc_ota_init(g_ota_sess, &g_vt, 0);
+
+    u8 ota_rsp[64];
+    u32 orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_INFO, 0, 0, ota_rsp, sizeof(ota_rsp));
+    CHECK(orlen >= 6 && ota_rsp[0] == 1 && rd_le32(ota_rsp + 1) == sizeof(g_stage), "ota_info_ok");
+
+    /* Build a minimal 128-byte payload with valid MCRS-NRF trailer (last 64B) */
+    u8 raw_fw[128];
+    memset(raw_fw, 0x55, 64);
+    wr_le32(raw_fw + 0, 0x20040000u); /* valid Cortex-M4 SP */
+    wr_le32(raw_fw + 4, 0x00026041u); /* valid Thumb Reset_Handler */
+    memset(raw_fw + 64, 0, 64);
+    memcpy(raw_fw + 64, "MCRS-NRF", 8);
+    wr_le32(raw_fw + 72, 64u);        /* app_len */
+    wr_le32(raw_fw + 76, 0x26000u);   /* load_addr */
+    wr_le32(raw_fw + 80, 0x52840u);   /* chip */
+    mc_sha256(raw_fw, 64, raw_fw + 96);
+
+    u8 fw_sha[32];
+    mc_sha256(raw_fw, 128, fw_sha);
+
+    /* OTA_REQ_BEGIN: size(4) sha256(32) chunk_size(2) flags(1) */
+    u8 req_begin[40];
+    wr_le32(req_begin + 0, 128u);
+    memcpy(req_begin + 4, fw_sha, 32);
+    wr_le16(req_begin + 36, 64u);
+    req_begin[38] = OTA_FLAG_CRC32;
+    orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_BEGIN, req_begin, 39, ota_rsp, sizeof(ota_rsp));
+    CHECK(orlen >= 3 && ota_rsp[0] == OTA_ERR_OK && rd_le16(ota_rsp + 1) == 2, "ota_begin_ok");
+
+    /* Send chunk 1 first (out-of-order!) then chunk 0 with CRC32 */
+    u8 req_data[72];
+    for (int ci = 1; ci >= 0; ci--) {
+        wr_le16(req_data + 0, (u16)ci);
+        memcpy(req_data + 2, raw_fw + ci * 64, 64);
+        wr_le32(req_data + 66, mc_crc32(0, req_data, 66));
+        orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_DATA, req_data, 70, ota_rsp, sizeof(ota_rsp));
+        CHECK_EQ(orlen, 0, "ota_data_chunk_ff");
+    }
+
+    orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_STATUS, 0, 0, ota_rsp, sizeof(ota_rsp));
+    CHECK(orlen >= 5 && ota_rsp[0] == OTA_ERR_OK, "ota_status_ok");
+
+    u8 req_commit[1] = { 0 };
+    orlen = mc_ota_handle_req(g_ota_sess, REQ_TYPE_OTA_COMMIT, req_commit, 1, ota_rsp, sizeof(ota_rsp));
+    CHECK(orlen >= 1 && ota_rsp[0] == OTA_ERR_OK, "ota_commit_ok");
+    CHECK_EQ(g_activated_size, 128u, "ota_activated_size");
+    t_pass("ota_0xf0_0xf6_ooo_crc32_commit");
+
+    /* 7. FwState 3-boot trial rollback FSM + Adaptive pull backoff (#29/#40) */
+    ALIGN4 u8 fwst[16];
+    memset(fwst, 0, sizeof(fwst));
+#if defined(ARCH_ARM)
+    fwst[0] = 1; /* trial_active = 1 */
+#else
+    fwst[0] = 1; /* trial_slot = 1 */
+    fwst[1] = 0; /* prev_slot = 0 */
+    fwst[2] = 0; /* boots = 0 */
+    fwst[3] = 1; /* booted_slot = 1 */
+#endif
+    CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_boot1");
+    CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_boot2");
+    CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_boot3");
+    CHECK_EQ(mc_fwstate_boot_trial(fwst), 2, "fwstate_boot4_rollback");
+
+    /* Fresh healthy trial: boot 1 -> confirm -> subsequent boot returns 0 (normal) */
+    memset(fwst, 0, sizeof(fwst));
+#if defined(ARCH_ARM)
+    fwst[0] = 1;
+#else
+    fwst[0] = 1; fwst[1] = 0; fwst[2] = 0; fwst[3] = 1;
+#endif
+    CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_healthy_boot1");
+    mc_fwstate_confirm(fwst);
+    CHECK_EQ(mc_fwstate_boot_trial(fwst), 0, "fwstate_confirmed_normal");
+
+    u32 b0 = mc_fwpull_next_backoff_ms(0, 200);
+    u32 b1 = mc_fwpull_next_backoff_ms(1, 200);
+    u32 b2 = mc_fwpull_next_backoff_ms(2, 200);
+    CHECK(b0 > 0 && b1 >= b0 && b2 >= b1, "fwpull_backoff_monotonic");
+    t_pass("fwstate_trial_rollback_and_backoff");
+
+    t_puts("=== ALL OTA TESTS PASSED ===\n");
+    return 0;
+}

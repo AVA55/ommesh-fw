@@ -17,50 +17,17 @@
  *   - Scalars mod L = 2^252 + 27742317777372353535851937790883648493: 32 bytes LE.
  * ============================================================================ */
 
+#include "rodata/ed25519_consts.inc"
+
     .section .rodata.ed25519, "a", @progbits
     .balign 4
-fe_zero:
-    .word 0x00000000, 0x00000000, 0x00000000, 0x00000000
-    .word 0x00000000, 0x00000000, 0x00000000, 0x00000000
-
-fe_one:
-    .word 0x00000001, 0x00000000, 0x00000000, 0x00000000
-    .word 0x00000000, 0x00000000, 0x00000000, 0x00000000
-
-/* d = -121665 / 121666 mod p */
-fe_d:
-    .word 0x135978a3, 0x75eb4dca, 0x4141d8ab, 0x00700a4d
-    .word 0x7779e898, 0x8cc74079, 0x2b6ffe73, 0x52036cee
-
-/* 2*d mod p */
-fe_2d:
-    .word 0x26b2f159, 0xebd69b94, 0x8283b156, 0x00e0149a
-    .word 0xeef3d130, 0x198e80f2, 0x56dffce7, 0x2406d9dc
-
-/* sqrt(-1) = 2^((p-1)/4) mod p */
-fe_sqrt_m1:
-    .word 0x4a0ea0b0, 0xc4ee1b27, 0xad2fe478, 0x2f431806
-    .word 0x3dfbd7a7, 0x2b4d0099, 0x4fc1df0b, 0x2b832480
-
-/* Ed25519 base point B = (Bx, By, 1, Bx*By) */
-ge_base:
-    /* X */
-    .word 0x8f25d51a, 0xc9562d60, 0x9525a7b2, 0x692cc760
-    .word 0xfdd6dc5c, 0xc0a4e231, 0xcd6e53fe, 0x216936d3
-    /* Y = 4/5 mod p */
-    .word 0x66666658, 0x66666666, 0x66666666, 0x66666666
-    .word 0x66666666, 0x66666666, 0x66666666, 0x66666666
-    /* Z = 1 */
-    .word 0x00000001, 0x00000000, 0x00000000, 0x00000000
-    .word 0x00000000, 0x00000000, 0x00000000, 0x00000000
-    /* T = Bx * By mod p */
-    .word 0xa5b7dda3, 0x6dde8ab3, 0x775152f5, 0x20f09f80
-    .word 0x64abe37d, 0x66ea4e8e, 0xd78b7665, 0x67875f0f
-
-/* Group order L = 2^252 + 27742317777372353535851937790883648493 */
-sc_l:
-    .word 0x5cf5d3ed, 0x5812631a, 0xa2f79cd6, 0x14def9de
-    .word 0x00000000, 0x00000000, 0x00000000, 0x10000000
+fe_zero:    MC_ED25519_FE_ZERO
+fe_one:     MC_ED25519_FE_ONE
+fe_d:       MC_ED25519_FE_D
+fe_2d:      MC_ED25519_FE_2D
+fe_sqrt_m1: MC_ED25519_FE_SQRTM1
+ge_base:    MC_ED25519_BASE_B
+sc_l:       MC_ED25519_SC_L
 
 /* ============================================================================
  * Field Arithmetic over F_{2^255 - 19} (8 x u32 limbs)

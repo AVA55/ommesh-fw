@@ -21,51 +21,18 @@
 /* ============================================================================
  * Read-Only Curve & Scalar Constants
  * ============================================================================ */
+#include "rodata/ed25519_consts.inc"
+
     .section .rodata.ed25519_consts, "a", %progbits
     .balign 4
-.Lfe_zero:
-    .word 0x00000000, 0x00000000, 0x00000000, 0x00000000
-    .word 0x00000000, 0x00000000, 0x00000000, 0x00000000
-
-.Lfe_one:
-    .word 0x00000001, 0x00000000, 0x00000000, 0x00000000
-    .word 0x00000000, 0x00000000, 0x00000000, 0x00000000
-
-.Lfe_d:
-    .word 0x135978a3, 0x75eb4dca, 0x4141d8ab, 0x00700a4d
-    .word 0x7779e898, 0x8cc74079, 0x2b6ffe73, 0x52036cee
-
-.Lfe_2d:
-    .word 0x26b2f159, 0xebd69b94, 0x8283b156, 0x00e0149a
-    .word 0xeef3d130, 0x198e80f2, 0x56dffce7, 0x2406d9dc
-
-.Lfe_sqrtm1:
-    .word 0x4a0ea0b0, 0xc4ee1b27, 0xad2fe478, 0x2f431806
-    .word 0x3dfbd7a7, 0x2b4d0099, 0x4fc1df0b, 0x2b832480
-
-.Lfe_a24:
-    .word 0x0001db41, 0x00000000, 0x00000000, 0x00000000
-    .word 0x00000000, 0x00000000, 0x00000000, 0x00000000
-
-/* Ed25519 Base Point B = (Bx, By, 1, Bt) in extended coords (128 bytes) */
-.Led_base_B:
-    /* X */
-    .word 0x8f25d51a, 0xc9562d60, 0x9525a7b2, 0x692cc760
-    .word 0xfdd6dc5c, 0xc0a4e231, 0xcd6e53fe, 0x216936d3
-    /* Y */
-    .word 0x66666658, 0x66666666, 0x66666666, 0x66666666
-    .word 0x66666666, 0x66666666, 0x66666666, 0x66666666
-    /* Z = 1 */
-    .word 0x00000001, 0x00000000, 0x00000000, 0x00000000
-    .word 0x00000000, 0x00000000, 0x00000000, 0x00000000
-    /* T = Bx * By mod p */
-    .word 0xa5b7dda3, 0x6dde8ab3, 0x775152f5, 0x20f09f80
-    .word 0x64abe37d, 0x66ea4e8e, 0xd78b7665, 0x67875f0f
-
-/* Group order L = 2^252 + 27742317777372353535851937790883648493 */
-.Lsc_L:
-    .word 0x5cf5d3ed, 0x5812631a, 0xa2f79cd6, 0x14def9de
-    .word 0x00000000, 0x00000000, 0x00000000, 0x10000000
+.Lfe_zero:   MC_ED25519_FE_ZERO
+.Lfe_one:    MC_ED25519_FE_ONE
+.Lfe_d:      MC_ED25519_FE_D
+.Lfe_2d:     MC_ED25519_FE_2D
+.Lfe_sqrtm1: MC_ED25519_FE_SQRTM1
+.Lfe_a24:    MC_ED25519_FE_A24
+.Led_base_B: MC_ED25519_BASE_B
+.Lsc_L:      MC_ED25519_SC_L
 
 /* ============================================================================
  * Field Arithmetic over F_{2^255 - 19}

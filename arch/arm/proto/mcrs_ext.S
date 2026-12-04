@@ -34,18 +34,13 @@
      *                            +8 last_flood_ms(4), +12 confirmed_ms(4)
      */
     .equ FG_OFF_DHEAD,          0
-    .equ FG_OFF_DCOUNT,         4
-    .equ FG_OFF_DEDUP,          8
+#include "proto_consts.inc"
     .equ FG_DEDUP_STRIDE,       20
     .equ FG_OFF_PCOUNT,         648
     .equ FG_OFF_PEERS,          652
-    .equ FG_PEER_STRIDE,        16
-    .equ FG_PEER_MAX,           16
     .equ FG_STRUCT_SIZE,        912
 
     /* NodeState pad offsets used for per-node monotonic password throttle */
-    .equ NODE_OFF_PASS_WIN_MS,  996
-    .equ NODE_OFF_PASS_FAILS,   1000
 
     /* DutyState layout (16 bytes, 4-byte aligned):
      *   +0  i32 balance_ms
@@ -56,12 +51,9 @@
     .equ DUTY_OFF_BAL,          0
     .equ DUTY_OFF_UPD,          4
     .equ DUTY_OFF_AF,           8
-    .equ DUTY_OFF_INIT,         12
-    .equ DUTY_WINDOW_MS,        3600000
     .equ DUTY_MIN_CREDIT_MS,    100
 
     /* Peer-data offline queue (8 slots x 180B: +0 len(u16), +2 frame[176]) */
-    .equ PDQ_SLOTS,             8
     .equ PDQ_SLOT_STRIDE,       180
 
     /* MCRS ACL table (32 slots x 8B: +0 pub6(6), +6 perm(1), +7 pad(1)) */

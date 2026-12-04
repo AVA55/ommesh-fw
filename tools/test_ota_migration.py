@@ -949,7 +949,7 @@ _start:
     bl      app_main
     b       sim_finish_and_exit
 """
-        extra_srcs = [ROOT / "tests/arm/mock_hal.S", harness_s]
+        extra_srcs = [ROOT / "tests/mock_hal.c", ROOT / "tests/test_runtime.c", harness_s]
 
     elif arch == "rv32":
         dump_asm = ""
@@ -1273,7 +1273,7 @@ _start:
     call8   app_main
     j       sim_finish_and_exit
 """
-        extra_srcs = [ROOT / "tests/xtensa/mock_hal.S", harness_s]
+        extra_srcs = [ROOT / "tests/mock_hal.c", ROOT / "tests/test_runtime.c", harness_s]
     else:
         raise ValueError(arch)
 
@@ -1281,7 +1281,10 @@ _start:
     extra_objs = []
     for idx, s in enumerate(extra_srcs):
         o = tdir / f"extra_{idx}.o"
-        toolchain.assemble(arch, s, o)
+        if s.suffix == ".c":
+            toolchain.compile_c(arch, s, o)
+        else:
+            toolchain.assemble(arch, s, o)
         extra_objs.append(o)
 
     elf = tdir / f"{tag}.elf"

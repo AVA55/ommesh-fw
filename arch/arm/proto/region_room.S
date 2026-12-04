@@ -725,8 +725,7 @@ mc_timesync_apply:
     .weak mc_companion_find_pub_by_prefix6
     .weak hal_rng_fill
 
-.equ TS_GW_MAX,         4
-.equ TS_GW_STRIDE,      112
+#include "proto_consts.inc"
 /* Gateway slot (112B):
  *   +0   u8[6]  prefix6
  *   +6   u8     has_pub

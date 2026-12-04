@@ -38,8 +38,7 @@
     .equ SFS_LOG_MAGIC,         0x474C434D  /* "MCLG" LE */
 
     /* LittleFS v1 constants */
-    .equ LFS_TYPE_REG,          0x11
-    .equ LFS_TYPE_SUPERBLOCK,   0x2E
+#include "proto_consts.inc"
 
     /* CrashRecord (32 bytes, 4-byte aligned) */
     .equ CR_MAGIC_VAL,          0x43525348  /* "CRSH" */
@@ -52,7 +51,6 @@
     .equ CR_OFF_RELEASE,        24
 
     /* NoiseFloor (16 bytes, 4-byte aligned) */
-    .equ NF_OFF_FLOOR,          0
     .equ NF_OFF_SAMPLES,        2
     .equ NF_OFF_SUM,            4
     .equ NF_OFF_STATE,          8           /* 0=uninit/open, 1=closed, 2=reopen */

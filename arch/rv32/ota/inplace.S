@@ -33,12 +33,7 @@
 
     .include "meshcore_consts.inc"
 
-    .equ IPH_OFF_OLD_LEN,   0
-    .equ IPH_OFF_NEW_LEN,   4
-    .equ IPH_OFF_SHIFT,     8
-    .equ IPH_OFF_PAGES,     12
-    .equ IPH_OFF_LEN,       16
-    .equ IPH_OFF_SHA256,    20
+#include "ota_consts.inc"
     .equ IPH_STRUCT_SIZE,   52
 
     .equ INPLACE_MAX_PAGES, ((INPLACE_PAGE - INPLACE_FIXED_HDR) / 4) /* 1009 */

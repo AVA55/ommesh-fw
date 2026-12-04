@@ -27,15 +27,7 @@
 #include "meshcore_consts.inc"
 
 /* --- BleHost Struct Layout (640 bytes, 4-byte aligned) --- */
-.equ BLE_OFF_LOCAL_ADDR,        0       /* u8[6] air order */
-.equ BLE_OFF_LOCAL_TYPE,        6       /* u8 (1 = static random) */
-.equ BLE_OFF_PEER_TYPE,         7       /* u8 (0 = public, 1 = random) */
-.equ BLE_OFF_PEER_ADDR,         8       /* u8[6] air order */
-.equ BLE_OFF_AUTH,              14      /* u8 (0/1) */
-.equ BLE_OFF_KEYED,             15      /* u8 (0/1: bonded peer not yet encrypted) */
-.equ BLE_OFF_MTU,               16      /* u16 (default 23, max 251) */
-.equ BLE_OFF_CCCD,              18      /* u16 (bit 0 = notify enabled) */
-.equ BLE_OFF_PASSKEY,           20      /* u32 (0..999999) */
+#include "ble_consts.inc"
 .equ BLE_OFF_PRNG,              24      /* u32 xorshift32 state */
 .equ BLE_OFF_SMP_STAGE,         28      /* u8 */
 .equ BLE_OFF_SMP_ROUND,         29      /* u8 (0..19) */
@@ -57,7 +49,6 @@
 .equ BLE_OFF_RX_LEN,            252     /* u32 */
 .equ BLE_OFF_RX_BUF,            256     /* u8[180] */
 .equ BLE_OFF_BONDS,             436     /* 4 * 44 = 176 bytes -> ends at 612 */
-.equ BLE_BOND_STRIDE,           44
 .equ BLE_BOND_VALID,            0
 .equ BLE_BOND_KIND,             1
 .equ BLE_BOND_ADDR,             2
@@ -67,39 +58,10 @@
 .equ BLE_HOST_SIZE,             640
 
 /* --- ATT Constants --- */
-.equ ATT_MTU_DEFAULT,           23
-.equ ATT_MTU_MAX,               251
-.equ ATT_OP_READ_BLOB_REQ,      0x0C
-.equ ATT_ERR_INVALID_HANDLE,    0x01
-.equ ATT_ERR_READ_NOT_PERM,     0x02
-.equ ATT_ERR_WRITE_NOT_PERM,    0x03
-.equ ATT_ERR_INVALID_PDU,       0x04
-.equ ATT_ERR_INSUFF_AUTH,       0x05
-.equ ATT_ERR_REQ_NOT_SUPP,      0x06
-.equ ATT_ERR_INVALID_OFFSET,    0x07
-.equ ATT_ERR_ATTR_NOT_FOUND,    0x0A
-.equ ATT_ERR_INVALID_LEN,       0x0D
-.equ ATT_ERR_INSUFF_ENC,        0x0F
-.equ ATT_ERR_UNSUPP_GROUP,      0x10
 
 /* --- SMP Constants --- */
-.equ SMP_OP_ID_INFO,            0x08
-.equ SMP_OP_ID_ADDR,            0x09
-.equ SMP_OP_KEYPRESS,           0x0E
-.equ SMP_ERR_OOB_UNAVAIL,       0x02
-.equ SMP_ERR_AUTH_REQ,          0x03
-.equ SMP_ERR_CONFIRM_FAIL,      0x04
-.equ SMP_ERR_ENC_KEY_SIZE,      0x06
-.equ SMP_ERR_CMD_NOT_SUPP,      0x07
-.equ SMP_ERR_UNSPECIFIED,       0x08
-.equ SMP_ERR_REPEATED_ATTEMPTS, 0x09
-.equ SMP_ERR_INVALID_PARAMS,    0x0A
 .equ SMP_ERR_DHKEY_FAIL,        0x0B
 
-.equ SMP_STAGE_IDLE,            0
-.equ SMP_STAGE_PUBKEY,          1
-.equ SMP_STAGE_CONFIRM,         2
-.equ SMP_STAGE_RANDOM,          3
 .equ SMP_STAGE_DHKEY,           4
 .equ SMP_STAGE_ID_INFO,         5
 .equ SMP_STAGE_ID_ADDR,         6

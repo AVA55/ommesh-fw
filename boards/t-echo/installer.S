@@ -13,25 +13,7 @@
  *   - Safe rollback restore of SAVED_FIRST (QSPI+0x1FE000); DFU UF2 (0x57) on Broken/HardFault
  * ============================================================================ */
 
-    .syntax unified
-    .cpu cortex-m4
-    .thumb
-
-    /* nRF52840 Peripheral Registers */
-    .equ NRF_POWER_BASE,    0x40000000
-    .equ POWER_GPREGRET,    0x51C
-    .equ DFU_MAGIC_UF2,     0x57
-
-    .equ NRF_WDT_BASE,      0x40010000
-    .equ WDT_RUNSTATUS,     0x400
-    .equ WDT_RREN,          0x508
-    .equ WDT_RR0,           0x600
-    .equ WDT_RELOAD_VAL,    0x6E524635
-
-    .equ NRF_NVMC_BASE,     0x4001E000
-    .equ NVMC_READY,        0x400
-    .equ NVMC_CONFIG,       0x504
-    .equ NVMC_ERASEPAGE,    0x508
+#include "nrf52840_installer_common.inc"
 
     .equ NRF_QSPI_BASE,     0x40029000
     .equ QSPI_TASKS_ACT,    0x000
@@ -59,75 +41,16 @@
     .equ QSPI_IFCONFIG1,    0x600
     .equ QSPI_IFTIMING,     0x640
 
-    .equ NRF_P0_BASE,       0x50000000
     .equ NRF_P1_BASE,       0x50000300
-    .equ GPIO_OUTSET,       0x508
-    .equ GPIO_OUTCLR,       0x50C
     .equ GPIO_PIN_CNF,      0x700
 
-    .equ SCB_VTOR,          0xE000ED08
-    .equ SCB_AIRCR,         0xE000ED0C
-    .equ AIRCR_SYSRESET,    0x05FA0004
-
     /* T-Echo Flash & QSPI Address Map (t-echo/installer/src/lib.rs) */
-    .equ APP_START,         0x00026000
     .equ APP_END,           0x000ED000
     .equ QSPI_MARKER,       0x12000000
     .equ STAGING_ADDR,      0x12110000      /* QSPI + 0x110000 */
     .equ SAVED_FIRST,       0x121FE000      /* QSPI + 0x1FE000 */
     .equ RECORD_ADDR,       0x121FF000      /* QSPI + 0x1FF000 */
     .equ LOG_ADDR,          0x121FF020      /* RECORD + 32 */
-
-    .equ PAGE_SIZE,         4096
-    .equ TRAILER_LEN,       64
-    .equ CHIP_NRF52840,     0x52840
-
-/* ============================================================================
- * Cortex-M4F Vector Table (placed at 0x000ED000)
- * ============================================================================ */
-    .section .isr_vector, "a", %progbits
-    .balign 4
-    .global _isr_vector
-_isr_vector:
-    .word _estack                   /* 0: Initial SP */
-    .word Reset_Handler             /* 1: Reset */
-    .word Fault_Handler             /* 2: NMI */
-    .word Fault_Handler             /* 3: HardFault -> DFU UF2 */
-    .word Fault_Handler             /* 4: MemManage */
-    .word Fault_Handler             /* 5: BusFault */
-    .word Fault_Handler             /* 6: UsageFault */
-    .word 0, 0, 0, 0
-    .word Fault_Handler             /* 11: SVCall */
-    .word Fault_Handler             /* 12: DebugMon */
-    .word 0
-    .word Fault_Handler             /* 14: PendSV */
-    .word Fault_Handler             /* 15: SysTick */
-
-/* ============================================================================
- * Constants & RAM Buffers
- * ============================================================================ */
-    .section .rodata, "a", %progbits
-    .balign 4
-.Lsha256_iv:
-    .word 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
-    .word 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-.Lsha256_k:
-    .word 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5
-    .word 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5
-    .word 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3
-    .word 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174
-    .word 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc
-    .word 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da
-    .word 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7
-    .word 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967
-    .word 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13
-    .word 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85
-    .word 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3
-    .word 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070
-    .word 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5
-    .word 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3
-    .word 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208
-    .word 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
 
     .section .bss, "aw", %nobits
     .balign 4
@@ -146,61 +69,7 @@ sha_out:
 rec_buf:
     .space 64
 
-/* ============================================================================
- * Code Section
- * ============================================================================ */
     .section .text, "ax", %progbits
-
-    .thumb_func
-    .type Fault_Handler, %function
-Fault_Handler:
-    movs    r0, #DFU_MAGIC_UF2
-    b       sys_reset
-    .size Fault_Handler, . - Fault_Handler
-
-    .thumb_func
-    .type sys_reset, %function
-sys_reset:
-    ldr     r1, =NRF_POWER_BASE
-    str     r0, [r1, #POWER_GPREGRET]
-    dsb
-    ldr     r1, =SCB_AIRCR
-    ldr     r2, =AIRCR_SYSRESET
-    str     r2, [r1]
-    dsb
-1:  wfe
-    b       1b
-    .size sys_reset, . - sys_reset
-
-    .thumb_func
-    .type wdt_feed, %function
-wdt_feed:
-    ldr     r0, =NRF_WDT_BASE
-    ldr     r1, [r0, #WDT_RUNSTATUS]
-    tst     r1, #1
-    beq     2f
-    ldr     r1, [r0, #WDT_RREN]
-    ldr     r2, =WDT_RELOAD_VAL
-    adds    r0, r0, #WDT_RR0
-    movs    r3, #8
-1:  lsrs    r1, r1, #1
-    it      cs
-    strcs   r2, [r0]
-    adds    r0, r0, #4
-    subs    r3, r3, #1
-    bne     1b
-2:  bx      lr
-    .size wdt_feed, . - wdt_feed
-
-    .thumb_func
-    .type nvmc_wait_ready, %function
-nvmc_wait_ready:
-    ldr     r12, =NRF_NVMC_BASE
-1:  ldr     r0, [r12, #NVMC_READY]
-    tst     r0, #1
-    beq     1b
-    bx      lr
-    .size nvmc_wait_ready, . - nvmc_wait_ready
 
 /* ============================================================================
  * T-Echo QSPI Hardware Init (P0.12 power, SCK P1.14, CSN P1.15, IO0..3)
@@ -480,66 +349,7 @@ copy_page:
 /* ============================================================================
  * Compact Inline SHA-256 (streams QSPI flash via dma_tmp[256] for image_ok)
  * ============================================================================ */
-    .thumb_func
-    .type inst_sha256_compress, %function
-inst_sha256_compress:
-    push    {r4-r11, lr}
-    sub     sp, sp, #268
-    str     r0, [sp, #256]
-    mov     r2, sp
-    movs    r3, #16
-1:  ldrb    r4, [r1], #1
-    ldrb    r5, [r1], #1
-    ldrb    r6, [r1], #1
-    ldrb    r7, [r1], #1
-    lsls    r4, r4, #24
-    orr     r4, r4, r5, lsl #16
-    orr     r4, r4, r6, lsl #8
-    orr     r4, r4, r7
-    str     r4, [r2], #4
-    subs    r3, r3, #1
-    bne     1b
-    movs    r3, #48
-2:  ldr     r4, [r2, #-60]
-    ror     r5, r4, #7; eor r5, r5, r4, ror #18; eor r5, r5, r4, lsr #3
-    ldr     r6, [r2, #-8]
-    ror     r7, r6, #17; eor r7, r7, r6, ror #19; eor r7, r7, r6, lsr #10
-    ldr     r4, [r2, #-64]; ldr r6, [r2, #-28]
-    add     r4, r4, r5; add r4, r4, r6; add r4, r4, r7
-    str     r4, [r2], #4
-    subs    r3, r3, #1
-    bne     2b
-    ldr     r0, [sp, #256]
-    ldr     r4, [r0,#0];  ldr r5, [r0,#4];  ldr r6, [r0,#8];  ldr r7, [r0,#12]
-    ldr     r8, [r0,#16]; ldr r9, [r0,#20]; ldr r10,[r0,#24]; ldr r11,[r0,#28]
-    mov     r12, sp
-    ldr     lr, =.Lsha256_k
-3:  ldr     r0, [r12], #4; ldr r1, [lr], #4
-    add     r0, r0, r1; add r0, r0, r11
-    ror     r1, r8, #6; eor r1, r1, r8, ror #11; eor r1, r1, r8, ror #25
-    add     r0, r0, r1
-    and     r1, r8, r9; bic r2, r10, r8; eor r1, r1, r2
-    add     r0, r0, r1
-    ror     r1, r4, #2; eor r1, r1, r4, ror #13; eor r1, r1, r4, ror #22
-    and     r2, r4, r5; and r3, r4, r6; orr r2, r2, r3; and r3, r5, r6; orr r2, r2, r3
-    add     r1, r1, r2
-    mov     r11, r10; mov r10, r9; mov r9, r8; add r8, r7, r0
-    mov     r7, r6; mov r6, r5; mov r5, r4; add r4, r0, r1
-    add     r0, sp, #256
-    cmp     r12, r0
-    bne     3b
-    ldr     r0, [sp, #256]
-    ldr     r1, [r0,#0];  add r1, r1, r4;  str r1, [r0,#0]
-    ldr     r1, [r0,#4];  add r1, r1, r5;  str r1, [r0,#4]
-    ldr     r1, [r0,#8];  add r1, r1, r6;  str r1, [r0,#8]
-    ldr     r1, [r0,#12]; add r1, r1, r7;  str r1, [r0,#12]
-    ldr     r1, [r0,#16]; add r1, r1, r8;  str r1, [r0,#16]
-    ldr     r1, [r0,#20]; add r1, r1, r9;  str r1, [r0,#20]
-    ldr     r1, [r0,#24]; add r1, r1, r10; str r1, [r0,#24]
-    ldr     r1, [r0,#28]; add r1, r1, r11; str r1, [r0,#28]
-    add     sp, sp, #268
-    pop     {r4-r11, pc}
-    .size inst_sha256_compress, . - inst_sha256_compress
+/* inst_sha256_compress provided by nrf52840_installer_common.inc */
 
 /* u32 verify_staged_image(u32 total) -> 1=ok, 0=invalid */
     .thumb_func

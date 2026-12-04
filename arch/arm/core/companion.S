@@ -19,50 +19,17 @@
 
     .equ CMD_REMOVE_CONTACT_ID,        15
     .equ CMD_EXPORT_CONTACT_ID,        17
-    .equ CMD_HAS_CONNECTION,           28
-    .equ CMD_LOGOUT,                   29
-    .equ CMD_SET_DEVICE_PIN,           37
-    .equ CMD_SET_OTHER_PARAMS,         38
-    .equ CMD_SEND_TELEMETRY_REQ,       39
-    .equ CMD_GET_CUSTOM_VARS,          40
-    .equ CMD_SET_CUSTOM_VAR,           41
-    .equ CMD_GET_ADVERT_PATH,          42
-    .equ CMD_GET_TUNING_PARAMS,        43
-    .equ CMD_SET_FLOOD_SCOPE_KEY,      54
-    .equ CMD_GET_STATS,                56
-    .equ CMD_SET_AUTOADD_CONFIG,       58
-    .equ CMD_GET_AUTOADD_CONFIG,       59
-    .equ CMD_GET_ALLOWED_REPEAT_FREQ,  60
-    .equ CMD_SET_PATH_HASH_MODE,       61
-    .equ CMD_SET_DEFAULT_FLOOD_SCOPE,  63
-    .equ CMD_GET_DEFAULT_FLOOD_SCOPE,  64
-    .equ CMD_RUN_CLI_COMMAND,          66
-    .equ RESP_CODE_CUSTOM_VARS,        21
-    .equ RESP_CODE_TUNING_PARAMS,      23
+#include "proto_consts.inc"
     .equ RESP_CODE_STATS_V14,          24
     .equ RESP_CODE_AUTOADD_CFG,        25
     .equ RESP_CODE_REPEAT_FREQ,        26
-    .equ RESP_CODE_CHANNEL_DATA_RECV,  27
-    .equ RESP_CODE_DEFAULT_FLOOD_SCOPE, 28
-    .equ RESP_CODE_CLI_REPLY,          29
     .equ PUSH_CODE_TELEM_RESP,         0x8B
 
-    .equ COMP_MAX_CHANNELS,            40
-    .equ COMP_CHAN_STRIDE,             68   /* +0 used(1), +1 hash(1), +2 pad(2), +4 name(32), +36 secret(32) */
 
     .equ COMP_MAX_CONTACTS,            128
-    .equ COMP_CONT_STRIDE,             152  /* +0 pub(32), +32 name(32), +64 type(1), +65 flags(1), +66 plen(1), +67 pad(1), +68 path(64), +132 adv_ts(4), +136 lastmod(4), +140 lat(4), +144 lon(4), +148 sync(4) */
-    .equ COMP_CONT_DISK_LEN,           151
 
     .equ COMP_MSGQ_SLOTS,              32
-    .equ COMP_MSGQ_STRIDE,             180  /* +0 u16 len, +2 u8 body[178] */
-    .equ COMP_MAX_CONNS,               16
     .equ COMP_CONN_STRIDE,             36   /* +0 pub32, +32 last_act(4) */
-    .equ COMP_MAX_ADV_PATHS,           16
-    .equ COMP_ADV_PATH_STRIDE,         76   /* +0 pfx7, +7 plen(1), +8 recv_ts(4), +12 path(64) */
-    .equ COMP_MAX_BLOBS,               16
-    .equ COMP_BLOB_STRIDE,             260  /* +0 pub32, +32 len(2), +34 raw[226] */
-    .equ COMP_MAX_SIGN_LEN,            8192
 
     .section .bss.comp_core, "aw", %nobits
     .balign 4
