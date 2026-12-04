@@ -106,9 +106,12 @@ g_comp_manual_add:      .byte 0
 g_comp_telem_modes:     .byte 0x02
 g_comp_led_en:          .byte 1
 g_comp_buzzer_en:       .byte 1
-g_comp_screen_mode:     .byte 1
+    .global g_comp_screen_mode
+g_comp_screen_mode:     .byte 0
 g_comp_autoadd_hops:    .byte 64
     .section .bss.comp_state, "aw", %nobits
+    .global g_comp_screen_dirty
+g_comp_screen_dirty:    .byte 0
 g_comp_loc_policy:      .byte 0
 g_comp_multi_acks:      .byte 0
 g_comp_fg_en:           .byte 0
@@ -2336,13 +2339,25 @@ mc_companion_handle_frame:
     cmp     r2, #0; beq .Lcmp_err_illegal
     ldrb    r12, [r0, #0]
     cmp     r12, #'a'; beq .Lscv_scr0
+    cmp     r12, #'1'; beq .Lscv_scr0
     cmp     r12, #'0'; beq .Lscv_scr2
-    cmp     r12, #'o'; beq .Lscv_scr2
-    ldr     r1, =g_comp_screen_mode; movs r0, #1; strb r0, [r1]; b .Lcmp_ok
+    cmp     r12, #'m'; beq .Lscv_scr1
+    cmp     r12, #'o'; bne .Lcmp_err_illegal
+    cmp     r2, #2;    blo .Lcmp_err_illegal
+    ldrb    r12, [r0, #1]
+    cmp     r12, #'n'; beq .Lscv_scr0
+    cmp     r12, #'f'; beq .Lscv_scr2
+    b       .Lcmp_err_illegal
+.Lscv_scr1:
+    movs    r0, #1; b .Lscv_scr_store
 .Lscv_scr0:
-    ldr     r1, =g_comp_screen_mode; movs r0, #0; strb r0, [r1]; b .Lcmp_ok
+    movs    r0, #0; b .Lscv_scr_store
 .Lscv_scr2:
-    ldr     r1, =g_comp_screen_mode; movs r0, #2; strb r0, [r1]; b .Lcmp_ok
+    movs    r0, #2
+.Lscv_scr_store:
+    ldr     r1, =g_comp_screen_mode; strb r0, [r1]
+    ldr     r1, =g_comp_screen_dirty; movs r0, #1; strb r0, [r1]
+    b       .Lcmp_ok
 
 .Lscv_chk_fg:
     cmp     r3, #11
@@ -3624,6 +3639,40 @@ mc_companion_handle_frame:
     b       .Lcmp_finish
 
 .Lccli_chk_stz:
+    ldr     r1, =.Ls_ccli_gscr
+    bl      _ccli_eq
+    cmp     r0, #0
+    beq     .Lccli_chk_sscr
+    movs    r0, #'>'; bl _cmp_put8
+    movs    r0, #' '; bl _cmp_put8
+    ldr     r1, =g_comp_screen_mode
+    ldrb    r0, [r1]
+    cmp     r0, #1; beq 1f
+    cmp     r0, #2; beq 2f
+    ldr     r0, =.Ls_tsm_auto;  movs r1, #4; bl _cmp_put_bytes; b .Lcmp_finish
+1:  ldr     r0, =.Ls_cv_manual; movs r1, #6; bl _cmp_put_bytes; b .Lcmp_finish
+2:  ldr     r0, =.Ls_tsm_off;   movs r1, #3; bl _cmp_put_bytes; b .Lcmp_finish
+
+.Lccli_chk_sscr:
+    ldr     r1, =.Ls_ccli_sscr
+    bl      _ccli_pfx
+    cmp     r0, #0
+    beq     .Lccli_chk_stz_real
+    ldrb    r1, [r0, #0]
+    movs    r2, #0
+    cmp     r1, #'a'; beq 3f
+    cmp     r1, #'1'; beq 3f
+    cmp     r1, #'m'; it eq; moveq r2, #1; beq 3f
+    cmp     r1, #'0'; it eq; moveq r2, #2; beq 3f
+    cmp     r1, #'o'; bne .Lccli_ok
+    ldrb    r1, [r0, #1]
+    cmp     r1, #'n'; beq 3f
+    movs    r2, #2
+3:  ldr     r1, =g_comp_screen_mode; strb r2, [r1]
+    ldr     r1, =g_comp_screen_dirty; movs r0, #1; strb r0, [r1]
+    b       .Lccli_ok
+
+.Lccli_chk_stz_real:
     ldr     r1, =.Ls_ccli_stz
     bl      _ccli_pfx
     cmp     r0, #0
@@ -6138,6 +6187,7 @@ _mfl_apply_prefs:
     ldr     r1, =.Lk_ota_owner; bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_ota_owner
     ldr     r1, =.Lk_tz_off;    bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_tz_off
     ldr     r1, =.Lk_show_clk;  bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_show_clk
+    ldr     r1, =.Lk_screen;    bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_screen
     ldr     r1, =.Lk_time_sync; bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_time_sync
     ldr     r1, =.Lk_time_key;  bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_time_key
     b       .Lmfl_next_line
@@ -6300,6 +6350,19 @@ _mfl_apply_prefs:
     movne   r0, #1
     moveq   r0, #0
     ldr     r1, =g_comp_ui_show_clock
+    strb    r0, [r1]
+    b       .Lmfl_next_line
+
+.Lmfl_k_screen:
+    movs    r1, #1
+    bl      _mfl_parse_scaled
+    cmp     r0, #2
+    it      hi
+    movhi   r0, #0
+    ldr     r1, =g_comp_screen_mode
+    strb    r0, [r1]
+    ldr     r1, =g_comp_screen_dirty
+    movs    r0, #1
     strb    r0, [r1]
     b       .Lmfl_next_line
 
@@ -6803,9 +6866,10 @@ mc_flood_guard_peer_data:
 .Lk_ota_owner:  .asciz "ota_owner="
 .Lk_tz_off:     .asciz "tz_offset="
 .Lk_show_clk:   .asciz "ui_show_clock="
+.Lk_screen:     .asciz "screen="
 .Lk_time_sync:  .asciz "time_sync="
 .Lk_time_key:   .asciz "time_key="
-.Ls_custom_vars:.asciz "gps:0,screen:manual,led:1,time_sync:"
+.Ls_custom_vars:.asciz "gps:0,screen:auto,led:1,time_sync:"
 .Ls_cv_ts_pfx:  .asciz "time_sync:"
 .Ls_cv_gps:     .ascii "gps:"
 .Ls_cv_scr:     .ascii ",screen:"
@@ -6834,4 +6898,6 @@ mc_flood_guard_peer_data:
 .Ls_ccli_gsclk: .asciz "get ui.show_clock"
 .Ls_ccli_ssclk: .asciz "set ui.show_clock "
 .Ls_ccli_now:   .asciz "> now "
+.Ls_ccli_gscr:  .asciz "get screen"
+.Ls_ccli_sscr:  .asciz "set screen "
 .Ls_ccli_stz:   .asciz "set tz.offset "

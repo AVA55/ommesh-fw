@@ -116,7 +116,10 @@ g_comp_multi_acks:      .byte 0
 g_comp_fg_en:           .byte 0
 g_comp_gps_en:          .byte 0
 g_comp_led_en:          .byte 1
-g_comp_screen_mode:     .byte 1
+.globl g_comp_screen_mode
+g_comp_screen_mode:     .byte 0
+.globl g_comp_screen_dirty
+g_comp_screen_dirty:    .byte 0
 g_comp_autoadd_cfg:     .byte 0
 g_comp_autoadd_hops:    .byte 64
 
@@ -2007,6 +2010,25 @@ mc_companion_handle_frame:
     li      t5, 0; beqz t2, 22f; lbu t4, 0(a0); li t6, '1'; bne t4, t6, 22f; li t5, 1
 22: la      t0, g_comp_gps_en; sb t5, 0(t0); j .Lcomp_ok
 .Lscv_fg:
+    li      t4, 6; bne t3, t4, .Lscv_fg_real
+    lbu     t4, 0(t1); li t5, 's'; bne t4, t5, .Lscv_fg_real
+    beqz    t2, .Lcomp_err_arg
+    lbu     t4, 0(a0)
+    li      t5, 0
+    li      t6, 'a'; beq t4, t6, 25f
+    li      t6, '1'; beq t4, t6, 25f
+    li      t6, 'm'; bne t4, t6, 23f; li t5, 1; j 25f
+23: li      t6, '0'; bne t4, t6, 24f; li t5, 2; j 25f
+24: li      t6, 'o'; bne t4, t6, .Lcomp_err_arg
+    li      t6, 2; bltu t2, t6, .Lcomp_err_arg
+    lbu     t4, 1(a0)
+    li      t6, 'n'; beq t4, t6, 25f
+    li      t6, 'f'; bne t4, t6, .Lcomp_err_arg
+    li      t5, 2
+25: la      t0, g_comp_screen_mode; sb t5, 0(t0)
+    la      t0, g_comp_screen_dirty; li t5, 1; sb t5, 0(t0)
+    j       .Lcomp_ok
+.Lscv_fg_real:
     li      t4, 11; bne t3, t4, .Lscv_ts
     beqz    t2, .Lcomp_err_arg
     lbu     t4, 0(a0); li t5, 0; li t6, '1'; beq t4, t6, 31f

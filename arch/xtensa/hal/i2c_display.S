@@ -227,6 +227,9 @@ epd_data:
     .type hal_display_init, @function
 hal_display_init:
     entry   sp, 32
+    movi    a4, g_xt_disp_hash
+    movi    a5, 0
+    s32i    a5, a4, 0
     movi    a4, g_board_cfg
     l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
     beqz    a5, .Ldisp_done
@@ -344,12 +347,10 @@ hal_display_init:
     addi    a5, a5, -1
     bnez    a5, .Lssd_clr_ram
 
-    /* Now turn Display ON (0xAF) after clean GDDRAM */
-    movi    a10, SSD1306_I2C_ADDR_W
-    movi    a11, 0x00
-    movi    a12, .Lssd1306_disp_on
-    movi    a13, 1
-    call8   i2c0_send_block
+    /* Leave Display OFF (0xAE, g_xt_disp_state = 1 INITED_DARK) until first hal_display_blit_1bit */
+    movi    a4, g_xt_disp_state
+    movi    a5, 1
+    s32i    a5, a4, 0
     retw.n
 
     /* === SSD1682 250x122 E-Paper (Heltec Wireless Paper) === */
@@ -408,6 +409,9 @@ hal_display_init:
     call8   epd_cmd
     movi    a10, 0x01
     call8   epd_data
+    movi    a4, g_xt_disp_state
+    movi    a5, 1
+    s32i    a5, a4, 0
 
 .Ldisp_done:
     retw.n
@@ -421,8 +425,10 @@ hal_display_init:
  * ---------------------------------------------------------------------------- */
     .bss
     .align 4
-g_xt_disp_ui:   .space 48
-g_xt_disp_fb:   .space 1024
+g_xt_disp_ui:    .space 48
+g_xt_disp_fb:    .space 1024
+g_xt_disp_state: .space 4
+g_xt_disp_hash:  .space 4
 
     .text
     .align 4
@@ -430,10 +436,44 @@ g_xt_disp_fb:   .space 1024
     .type hal_display_blit_1bit, @function
 hal_display_blit_1bit:
     entry   sp, 48
-    beqz    a2, .Ldb_done
-    movi    a4, g_board_cfg
+    bnez    a2, 1f
+    call8   hal_display_off
+    retw.n
+1:  movi    a4, g_board_cfg
     l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
     beqz    a5, .Ldb_done
+
+    /* Wake & re-init display controller if previously turned off (g_xt_disp_state == 0) */
+    movi    a6, g_xt_disp_state
+    l32i    a7, a6, 0
+    bnez    a7, 2f
+    call8   hal_display_init
+    movi    a4, g_board_cfg
+    l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
+2:
+    /* DJB2 hash over 1024B fb: skip I2C/E-Paper refresh when already lit & unchanged */
+    movi    a8, 5381
+    mov     a6, a2
+    movi    a7, 1024
+3:  l8ui    a9, a6, 0
+    slli    a10, a8, 5
+    add     a8, a10, a8
+    xor     a8, a8, a9
+    addi    a6, a6, 1
+    addi    a7, a7, -1
+    bnez    a7, 3b
+    movi    a9, 1
+    or      a8, a8, a9
+
+    movi    a6, g_xt_disp_state
+    l32i    a7, a6, 0
+    movi    a9, g_xt_disp_hash
+    movi    a10, 2
+    bne     a7, a10, 4f
+    l32i    a7, a9, 0
+    beq     a7, a8, .Ldb_done
+4:  s32i    a8, a9, 0
+
     movi    a8, 2
     beq     a5, a8, .Ldb_epd
 
@@ -455,6 +495,17 @@ hal_display_blit_1bit:
     addi    a6, a6, 16
     addi    a7, a7, -1
     bnez    a7, .Ldb_oled_lp
+
+    movi    a6, g_xt_disp_state
+    l32i    a7, a6, 0
+    movi    a8, 2
+    beq     a7, a8, .Ldb_done
+    movi    a10, SSD1306_I2C_ADDR_W
+    movi    a11, 0x00
+    movi    a12, .Lssd1306_disp_on
+    movi    a13, 1
+    call8   i2c0_send_block
+    s32i    a8, a6, 0
     retw.n
 
 .Ldb_epd:
@@ -513,9 +564,51 @@ hal_display_blit_1bit:
     movi    a10, 0x22; call8 epd_cmd
     movi    a10, 0xF7; call8 epd_data
     movi    a10, 0x20; call8 epd_cmd
+    movi    a6, g_xt_disp_state
+    movi    a8, 2
+    s32i    a8, a6, 0
 .Ldb_done:
     retw.n
     .size hal_display_blit_1bit, .-hal_display_blit_1bit
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_display_off(void)
+ *   Turns SSD1306 OLED OFF (0xAE) or puts SSD1682 E-Paper controller in deep sleep.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_display_off
+    .type hal_display_off, @function
+hal_display_off:
+    entry   sp, 32
+    movi    a4, g_xt_disp_state
+    l32i    a5, a4, 0
+    beqz    a5, .Ldoff_done
+    movi    a5, 0
+    s32i    a5, a4, 0
+    movi    a4, g_xt_disp_hash
+    s32i    a5, a4, 0
+
+    movi    a4, g_board_cfg
+    l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
+    beqz    a5, .Ldoff_done
+    movi    a8, 2
+    beq     a5, a8, .Ldoff_epd
+
+    /* SSD1306 Display OFF (0xAE = first byte of .Lssd1306_init_seq) */
+    movi    a10, SSD1306_I2C_ADDR_W
+    movi    a11, 0x00
+    movi    a12, .Lssd1306_init_seq
+    movi    a13, 1
+    call8   i2c0_send_block
+    retw.n
+
+.Ldoff_epd:
+    movi    a10, 0x10; call8 epd_cmd
+    movi    a10, 0x01; call8 epd_data
+.Ldoff_done:
+    retw.n
+    .size hal_display_off, .-hal_display_off
 
 
 /* ----------------------------------------------------------------------------

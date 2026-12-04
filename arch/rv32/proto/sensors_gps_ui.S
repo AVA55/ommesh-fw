@@ -2124,7 +2124,20 @@ mc_ui_btn_event:
     lbu     t2, 0(t2)
     bnez    t2, .Lube_wake_upd
 2:  lbu     t2, UI_SCREEN_MODE(a0)
-    bnez    t2, .Lube_wake_upd
+    li      t3, 2
+    beq     t2, t3, .Lube_none
+    beqz    t2, .Lube_chk_auto
+    lbu     t3, UI_MANUAL_OFF(a0)
+    lw      t4, UI_LIT_UNTIL(a0)
+    or      t2, t3, t4
+    beqz    t2, .Lube_none
+    sb      zero, UI_MANUAL_OFF(a0)
+    bnez    t3, .Lube_set_waking
+    bltu    a2, t4, .Lube_wake_upd
+.Lube_set_waking:
+    sb      t1, UI_WAKING(a0)
+    j       .Lube_wake_upd
+.Lube_chk_auto:
     lw      t3, UI_LIT_UNTIL(a0)
     beqz    t3, .Lube_wake_upd
     bltu    a2, t3, .Lube_wake_upd
@@ -2308,7 +2321,20 @@ mc_ui_handle_intent:
     li      t1, 2
     beq     t0, t1, .Luob_zero
     la      t2, g_rv_last_press_ms; sw a3, 0(t2)
-    bnez    t0, .Luob_step              /* manual mode */
+    beqz    t0, .Luob_auto
+    lbu     t1, UI_MANUAL_OFF(a0)
+    lw      t3, UI_LIT_UNTIL(a0)
+    or      t2, t1, t3
+    beqz    t2, .Luob_step              /* static manual-on */
+    sb      zero, UI_MANUAL_OFF(a0)
+    lw      t2, UI_TIMEOUT(a0)
+    bnez    t2, 11f; li t2, UI_DEF_TIMEOUT_MS
+11: add     t2, a3, t2
+    sw      t2, UI_LIT_UNTIL(a0)
+    bnez    t1, .Luob_zero
+    bgeu    a3, t3, .Luob_zero
+    j       .Luob_step
+.Luob_auto:
     lw      t2, UI_TIMEOUT(a0)
     bnez    t2, 5f; li t2, UI_DEF_TIMEOUT_MS
 5:  lw      t3, UI_LIT_UNTIL(a0)
@@ -2564,27 +2590,6 @@ _cv_stroke_round:
     lw      s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp); lw s5, 4(sp)
     addi    sp, sp, 32
 .Lsr_ret:
-    ret
-
-/* void _cv_card(CvCtx *ctx=a0, i32 x=a1, i32 y=a2, i32 w=a3, i32 h=a4) */
-_cv_card:
-    lbu     t0, CV_MODE(a0)
-    beqz    t0, .Lcd_ret
-    addi    sp, sp, -32
-    sw      ra, 28(sp)
-    sw      s0, 24(sp); sw s1, 20(sp); sw s2, 16(sp); sw s3, 12(sp); sw s4, 8(sp)
-    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3; mv s4, a4
-    li      t1, 3
-    bgeu    t0, t1, .Lcd_bd
-    lhu     a5, CV_CARDBG(s0)
-    call    _cv_round_fill
-.Lcd_bd:
-    mv      a0, s0; mv a1, s1; mv a2, s2; mv a3, s3; mv a4, s4; lhu a5, CV_CARDBD(s0)
-    call    _cv_stroke_round
-    lw      ra, 28(sp)
-    lw      s0, 24(sp); lw s1, 20(sp); lw s2, 16(sp); lw s3, 12(sp); lw s4, 8(sp)
-    addi    sp, sp, 32
-.Lcd_ret:
     ret
 
 /* Decode one UTF-8 codepoint from *str_ptr (a0) -> a0=next_ptr, a1=glyph5_ptr, a2=adv_1x */
@@ -3548,38 +3553,6 @@ _cv_progress:
     lw      ra, 44(sp); lw s0, 40(sp); lw s1, 36(sp); lw s2, 32(sp); lw s3, 28(sp)
     lw      s4, 24(sp); lw s5, 20(sp); lw s6, 16(sp); addi sp, sp, 48; ret
 
-/* _cv_dots(ctx=a0, y=a1, idx=a2, count=a3) */
-_cv_dots:
-    li      t0, 1; bleu a3, t0, .Ldt_ret
-    addi    sp, sp, -48
-    sw      ra, 44(sp); sw s0, 40(sp); sw s1, 36(sp); sw s2, 32(sp); sw s3, 28(sp)
-    sw      s4, 24(sp); sw s5, 20(sp); sw s6, 16(sp); sw s7, 12(sp)
-    mv      s0, a0; mv s1, a1; mv s2, a2; mv s3, a3
-    li      s4, 8; li s5, 3
-    lhu     t0, CV_W(s0); li t1, 180; bltu t0, t1, 1f
-    li      s4, 13; li s5, 4
-1:  addi    t1, s3, -1; mul t1, t1, s4; addi t1, t1, 6; sub s6, t0, t1; srli s6, s6, 1
-    li      s7, 0
-.Ldt_lp:
-    bgeu    s7, s3, .Ldt_dn
-    bne     s7, s2, .Ldt_in
-    li      a3, 6; li t0, 13; bltu s4, t0, 2f; li a3, 9
-2:  mv      a0, s0; mv a1, s6; mv a2, s1; mv a4, s5; lhu a5, CV_ACC(s0); call _cv_fill_rect
-    j       .Ldt_nx
-.Ldt_in:
-    li      a3, 2; li t0, 13; bltu s4, t0, 3f; li a3, 3
-3:  lhu     a5, CV_FG(s0)
-    lbu     t0, CV_MODE(s0); li t1, 1; bltu t0, t1, 4f; li t1, 2; bgtu t0, t1, 4f
-    li      a5, COL_TFT_BAROFF
-4:  mv      a0, s0; addi a1, s6, 1; addi a2, s1, 1; mv a4, a3; call _cv_fill_rect
-.Ldt_nx:
-    add     s6, s6, s4; addi s7, s7, 1; j .Ldt_lp
-.Ldt_dn:
-    lw      ra, 44(sp); lw s0, 40(sp); lw s1, 36(sp); lw s2, 32(sp); lw s3, 28(sp)
-    lw      s4, 24(sp); lw s5, 20(sp); lw s6, 16(sp); lw s7, 12(sp); addi sp, sp, 48
-.Ldt_ret:
-    ret
-
 _resolve_title:
     li      t0, UI_PAGE_OTA_PROMPT; bne a2, t0, 1f; la a0, .Lt_ota_prompt; ret
 1:  li      t0, UI_PAGE_BLE_PIN;    bne a2, t0, 2f; la a0, .Lt_ble_pin; ret
@@ -3733,7 +3706,11 @@ mc_ui_render_surface:
     li      t1, 2; beq t0, t1, .Lsrf_dark
     li      t1, 1; bne t0, t1, 8f
     lbu     t1, UI_MANUAL_OFF(s0); bnez t1, .Lsrf_dark
-    j       .Lsrf_lit
+    lw      t1, UI_LIT_UNTIL(s0)
+    beqz    t1, .Lsrf_lit
+    bltu    s2, t1, .Lsrf_lit
+    li      t1, 1; sb t1, UI_MANUAL_OFF(s0)
+    j       .Lsrf_dark
 8:  lw      t1, UI_LIT_UNTIL(s0)
     beqz    t1, .Lsrf_lit               /* RV32 fresh-boot lit convention when lit_until==0 */
     bgeu    s2, t1, .Lsrf_dark
@@ -3854,6 +3831,7 @@ mc_ui_render_surface:
     li      t0, 2; beq s6, t0, .Loled_nb
     li      t0, 3; beq s6, t0, .Loled_radio
     li      t0, 4; beq s6, t0, .Loled_gps
+    li      t0, UI_PAGE_COMP_OTA; beq s6, t0, .Loled_cp_ota
     j       .Loled_adv
 
 .Loled_cp0:
@@ -3944,6 +3922,15 @@ mc_ui_render_surface:
     lw      a1, NODE_OFF_LON(s1); call _fmt_udeg
     mv      a0, s5; li a1, 1; li a2, 31; addi a3, sp, 32; call _cv_text_fg
 3:  mv      a0, s5; li a1, 0; li a2, 49; li a3, 13; la a4, .Ls_act_gps; call _cv_hold_pill
+    j       .Lsrf_ok
+
+.Loled_cp_ota:
+    lw      t0, 128(sp); bnez t0, .Loled_ota_status
+    la      t0, .Lw_ota_total; lw t0, 0(t0); beqz t0, 1f
+    lw      t0, 0(t0); bnez t0, .Loled_ota_status
+1:  mv      a0, s5; li a1, 1; li a2, 16; la a3, .Ls_ota_idle; call _cv_text_fg
+    mv      a0, s5; li a1, 1; li a2, 127; li a3, 30; la a4, .Ls_lbl_fw; la a5, .Ls_fw_passport; call _cv_kv_row
+    mv      a0, s5; li a1, 0; li a2, 49; li a3, 13; la a4, .Ls_act_ota_chk; call _cv_hold_pill
     j       .Lsrf_ok
 
 .Loled_adv:
@@ -4051,8 +4038,6 @@ mc_ui_render_surface:
     j       .Lsrf_ok
 
 .Loled_dots:
-    mv      a2, s6; bltu a2, s8, 1f; addi a2, s8, -1
-1:  mv      a0, s5; li a1, 60; mv a3, s8; call _cv_dots
     j       .Lsrf_ok
 
 /* ============================================================================
@@ -4087,9 +4072,6 @@ mc_ui_render_surface:
     mv      a0, s5; li a1, 4; li a2, 3; call _cv_text_fg
     li      t0, 160; sh t0, CV_XMAX(s5)
 
-    li      a4, 52; li t0, UI_PAGE_OTA_STATUS; bltu s6, t0, 6f; li a4, 58
-6:  mv      a0, s5; li a1, 3; li a2, 18; li a3, 154; call _cv_card
-
     li      t0, UI_PAGE_OTA_PROMPT; beq s6, t0, .Lt160_ota_prompt
     li      t0, UI_PAGE_BLE_PIN;    beq s6, t0, .Lt160_ble_pin
     li      t0, UI_PAGE_OTA_STATUS; beq s6, t0, .Lt160_ota_status
@@ -4099,6 +4081,7 @@ mc_ui_render_surface:
     li      t0, 2; beq s6, t0, .Lt160_nb
     li      t0, 3; beq s6, t0, .Lt160_radio
     li      t0, 4; beq s6, t0, .Lt160_gps
+    li      t0, UI_PAGE_COMP_OTA; beq s6, t0, .Lt160_cp_ota
     j       .Lt160_adv
 
 .Lt160_cp0:
@@ -4177,6 +4160,15 @@ mc_ui_render_surface:
     li      a1, ' '; call _fmt_chr; lw a1, NODE_OFF_LON(s1); call _fmt_udeg
     mv      a0, s5; li a1, 10; li a2, 38; addi a3, sp, 32; call _cv_text_fg
 3:  mv      a0, s5; li a1, 10; li a2, 52; li a3, 13; la a4, .Ls_act_gps; call _cv_hold_pill
+    j       .Lt160_dots
+
+.Lt160_cp_ota:
+    lw      t0, 128(sp); bnez t0, .Lt160_ota_status
+    la      t0, .Lw_ota_total; lw t0, 0(t0); beqz t0, 1f
+    lw      t0, 0(t0); bnez t0, .Lt160_ota_status
+1:  mv      a0, s5; li a1, 10; li a2, 23; la a3, .Ls_ota_idle; lhu a4, CV_ACC(s5); call _cv_text_col
+    mv      a0, s5; li a1, 10; li a2, 150; li a3, 38; la a4, .Ls_lbl_fw; la a5, .Ls_fw_passport; call _cv_kv_row
+    mv      a0, s5; li a1, 10; li a2, 52; li a3, 13; la a4, .Ls_act_ota_chk; call _cv_hold_pill
     j       .Lt160_dots
 
 .Lt160_adv:
@@ -4286,8 +4278,6 @@ mc_ui_render_surface:
     j       .Lsrf_ok
 
 .Lt160_dots:
-    mv      a2, s6; bltu a2, s8, 1f; addi a2, s8, -1
-1:  mv      a0, s5; li a1, 74; mv a3, s8; call _cv_dots
     j       .Lsrf_ok
 
 /* ============================================================================
@@ -4337,10 +4327,6 @@ mc_ui_render_surface:
     li      t0, 1; sb t0, CV_SCALE(s5)
     sh      s9, CV_XMAX(s5)
 
-    addi    a4, s10, -44
-    li      t0, UI_PAGE_OTA_STATUS; bltu s6, t0, 7f; addi a4, s10, -36
-7:  mv      a0, s5; li a1, 4; li a2, 30; addi a3, s9, -8; call _cv_card
-
     li      t0, UI_PAGE_OTA_PROMPT; beq s6, t0, .Llg_ota_prompt
     li      t0, UI_PAGE_BLE_PIN;    beq s6, t0, .Llg_ble_pin
     li      t0, UI_PAGE_OTA_STATUS; beq s6, t0, .Llg_ota_status
@@ -4350,6 +4336,7 @@ mc_ui_render_surface:
     li      t0, 2; beq s6, t0, .Llg_nb
     li      t0, 3; beq s6, t0, .Llg_radio
     li      t0, 4; beq s6, t0, .Llg_gps
+    li      t0, UI_PAGE_COMP_OTA; beq s6, t0, .Llg_cp_ota
     j       .Llg_adv
 
 .Llg_cp0:
@@ -4525,6 +4512,19 @@ mc_ui_render_surface:
     mv      a0, s5; addi a1, s9, -96; addi a2, s10, -38; li a3, 17; la a4, .Ls_act_gps; call _cv_hold_pill
     j       .Llg_dots
 
+.Llg_cp_ota:
+    lw      t0, 128(sp); bnez t0, .Llg_ota_status
+    la      t0, .Lw_ota_total; lw t0, 0(t0); beqz t0, 1f
+    lw      t0, 0(t0); bnez t0, .Llg_ota_status
+1:  li      t0, 2; sb t0, CV_SCALE(s5)
+    li      a2, 38; li t0, 170; bltu s10, t0, 2f; li a2, 44
+2:  mv      a0, s5; li a1, 14; la a3, .Ls_ota_idle; lhu a4, CV_ACC(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    li      a3, 62; li t0, 170; bltu s10, t0, 3f; li a3, 74
+3:  mv      a0, s5; li a1, 14; addi a2, s9, -14; la a4, .Ls_lbl_fw; la a5, .Ls_fw_passport; call _cv_kv_row
+    mv      a0, s5; li a1, 14; addi a2, s10, -36; li a3, 16; la a4, .Ls_act_ota_chk; call _cv_hold_pill
+    j       .Llg_dots
+
 .Llg_adv:
     xori    a4, s7, 1; mv a0, s5; li a1, 34; li a2, 56; li a3, 16; call _cv_icon_beacon
     li      t0, 2; sb t0, CV_SCALE(s5)
@@ -4675,9 +4675,6 @@ mc_ui_render_surface:
     j       .Lsrf_ok
 
 .Llg_dots:
-    mv      a2, s6; bltu a2, s8, 1f; addi a2, s8, -1
-1:  mv      a0, s5; addi a1, s10, -8; mv a3, s8; call _cv_dots
-
 .Lsrf_ok:
     li      a0, 1
     j       .Lsrf_epi

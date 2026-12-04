@@ -98,6 +98,8 @@ g_gps:          .space GPS_STATE_SIZE
 g_ui:           .space UI_STATE_SIZE
 g_unix_ms:      .space 8
 g_last_tel_ms:  .space 4
+g_last_ui_ms:   .space 4
+g_xt_msg_lit:   .space 4
 g_lpp_buf:      .space 64
 g_ble_rsp:      .space 264
 g_nmea_buf:     .space 96
@@ -410,19 +412,16 @@ comp_phase2_boot:
     s32i    a9, a8, 0
 .Lcpb_no_prompt:
     movi    a4, g_ui
-    movi    a8, 6;     s32i a8, a4, 16
-    movi    a8, 60000; s32i a8, a4, 24  /* wake screen for 60s on boot */
+    movi    a8, 7;     s32i a8, a4, 16  /* page_count = 7 (Companion) */
     movi    a8, 1;     s32i a8, a4, 32  /* role = Companion */
     l16ui   a8, a2, NODE_OFF_BATT_MV
     s32i    a8, a4, 40
-    movi    a10, g_ui
-    mov     a11, a2
-    movi    a12, 0
-    movi    a13, g_oled_fb
-    call8   mc_ui_render
-    beqz    a10, 1f
-    call8   comp_blit_ui
-1:
+    movi    a8, g_comp_screen_dirty
+    movi    a9, 1
+    s8i     a9, a8, 0
+    mov     a10, a2
+    movi    a11, 0
+    call8   comp_refresh_ui
 
     movi    a10, g_fwstate
     call8   mc_fwstate_confirm
@@ -440,6 +439,87 @@ comp_blit_ui:
 1:  retw.n
     .size comp_blit_ui, .-comp_blit_ui
 
+    .align 4
+    .type comp_off_ui, @function
+comp_off_ui:
+    entry   sp, 16
+    movi    a8, hal_display_off
+    beqz    a8, 1f
+    callx8  a8
+1:  retw.n
+    .size comp_off_ui, .-comp_off_ui
+
+    .align 4
+    .type comp_refresh_ui, @function
+comp_refresh_ui:
+    /* a2 = node, a3 = now_ms */
+    entry   sp, 32
+    movi    a4, g_ui
+    movi    a5, g_comp_screen_dirty
+    l8ui    a6, a5, 0
+    beqz    a6, .Lcru_chk_msg
+    movi    a6, 0
+    s8i     a6, a5, 0
+
+    movi    a5, g_comp_screen_mode
+    l8ui    a6, a5, 0
+    movi    a7, g_board_cfg
+    l8ui    a7, a7, BCFG_OFF_DISPLAY_TYPE
+    beqi    a6, 2, .Lcru_off_m
+    beqi    a6, 1, .Lcru_man_m
+    beqi    a7, 2, .Lcru_epd_auto
+    movi    a8, 0
+    s32i    a8, a4, 20              /* UI_OFF_MODE = 0 (AUTO) */
+    s8i     a8, a4, 38              /* UI_OFF_MANOFF_B = 0 */
+    s8i     a8, a4, 7               /* UI_OFF_WAKING = 0 */
+    movi    a8, 60000
+    add     a8, a3, a8
+    bnez    a8, 1f; movi a8, 1
+1:  s32i    a8, a4, 24              /* UI_OFF_LIT_UNTIL */
+    j       .Lcru_chk_msg
+.Lcru_epd_auto:
+    movi    a8, 1; s32i a8, a4, 20
+    movi    a8, 0; s8i  a8, a4, 38; s32i a8, a4, 24
+    j       .Lcru_chk_msg
+.Lcru_man_m:
+    movi    a8, 1; s32i a8, a4, 20; s8i a8, a4, 38
+    movi    a8, 0; s32i a8, a4, 24; s8i a8, a4, 7
+    j       .Lcru_chk_msg
+.Lcru_off_m:
+    movi    a8, 2; s32i a8, a4, 20
+    movi    a8, 0; s32i a8, a4, 24
+
+.Lcru_chk_msg:
+    movi    a5, g_ui_msg_count
+    beqz    a5, .Lcru_do_render
+    l32i    a6, a5, 0
+    movi    a7, g_xt_msg_lit
+    l32i    a8, a7, 0
+    beq     a6, a8, .Lcru_do_render
+    s32i    a6, a7, 0
+    movi    a5, g_comp_screen_mode
+    l8ui    a6, a5, 0
+    bnez    a6, .Lcru_do_render
+    l32i    a6, a4, 20
+    bnez    a6, .Lcru_do_render
+    movi    a8, 60000
+    add     a8, a3, a8
+    bnez    a8, 2f; movi a8, 1
+2:  s32i    a8, a4, 24
+
+.Lcru_do_render:
+    mov     a10, a4
+    mov     a11, a2
+    mov     a12, a3
+    movi    a13, g_oled_fb
+    call8   mc_ui_render
+    beqz    a10, 3f
+    call8   comp_blit_ui
+    retw.n
+3:  call8   comp_off_ui
+    retw.n
+    .size comp_refresh_ui, .-comp_refresh_ui
+
 
 /* ============================================================================
  * Phase 2 Telemetry, GPS, Button & UI Render Helper
@@ -454,33 +534,68 @@ comp_poll_ui_gps:
     movi    a4, g_board_cfg
     l8ui    a10, a4, BCFG_OFF_BTN
     movi    a8, 0xFF
-    beq     a10, a8, .Lcpg_gps
+    beq     a10, a8, .Lcpg_ui_tick
     call8   hal_gpio_read
     movi    a11, 0
     bnez    a10, .Lcpg_btn_ev
     movi    a11, 1
 .Lcpg_btn_ev:
-    movi    a10, g_ui
+    movi    a4, g_ui
+    l8ui    a6, a4, 4               /* was_down (UI_OFF_IS_DOWN) */
+    mov     a7, a11                 /* down */
+    mov     a10, a4
     mov     a12, a3
     call8   mc_ui_btn_event
-    beqz    a10, .Lcpg_gps
-    /* Long-press on Companion page 5 (АДВЕРТ -> action 0x16): trigger Self-Advert */
+    bnez    a10, .Lcpg_btn_act
+    /* Immediate redraw when button-down edge wakes dark screen */
+    beqz    a7, .Lcpg_ui_tick
+    bnez    a6, .Lcpg_ui_tick
+    mov     a10, a2
+    mov     a11, a3
+    call8   comp_refresh_ui
+    j       .Lcpg_gps
+.Lcpg_btn_act:
+    /* Long-press on Companion page 5 (OTA -> 0x16) or page 6 (Анонс -> 0x17) */
     movi    a4, g_ui
     l32i    a8, a4, 44              /* UI_OFF_ACTION */
     movi    a9, 0x16
     bne     a8, a9, 1f
     movi    a8, 0; s32i a8, a4, 44
+    movi    a10, g_ota_sess
+    movi    a11, REQ_TYPE_OTA_INFO
+    movi    a12, 0
+    movi    a13, 0
+    movi    a14, g_out_frame + 4
+    movi    a15, 255
+    call8   mc_ota_handle_req
+    j       2f
+1:  movi    a9, 0x17
+    bne     a8, a9, 2f
+    movi    a8, 0; s32i a8, a4, 44
     l16ui   a8, a2, NODE_OFF_FLAGS
     movi    a9, (NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD)
     or      a8, a8, a9
     s16i    a8, a2, NODE_OFF_FLAGS
-1:  movi    a10, g_ui
-    mov     a11, a2
-    mov     a12, a3
-    movi    a13, g_oled_fb
-    call8   mc_ui_render
-    beqz    a10, .Lcpg_gps
-    call8   comp_blit_ui
+2:  mov     a10, a2
+    mov     a11, a3
+    call8   comp_refresh_ui
+    j       .Lcpg_gps
+
+.Lcpg_ui_tick:
+    movi    a4, g_comp_screen_dirty
+    l8ui    a5, a4, 0
+    bnez    a5, .Lcpg_do_tick
+    movi    a4, g_last_ui_ms
+    l32i    a5, a4, 0
+    sub     a6, a3, a5
+    movi    a8, 1000
+    bltu    a6, a8, .Lcpg_gps
+.Lcpg_do_tick:
+    movi    a4, g_last_ui_ms
+    s32i    a3, a4, 0
+    mov     a10, a2
+    mov     a11, a3
+    call8   comp_refresh_ui
 
 .Lcpg_gps:
     /* Parse buffered NMEA sentence (#48 coherent UTC) */
@@ -680,9 +795,6 @@ app_main:
     call8   sx1262_init
     call8   hal_esp_ota_confirm
 
-    mov     a10, a4
-    call8   hal_display_status
-
     /* === Main Companion Loop === */
 .Lcomp_loop:
     call8   hal_millis
@@ -870,13 +982,9 @@ app_main:
     l32i    a8, a4, NODE_OFF_TX_COUNT; addi a8, a8, 1; s32i a8, a4, NODE_OFF_TX_COUNT
 
 .Lcomp_disp_upd:
-    movi    a10, g_ui
-    mov     a11, a4
-    l32i    a12, a4, NODE_OFF_UPTIME_MS
-    movi    a13, g_oled_fb
-    call8   mc_ui_render
-    beqz    a10, .Lcomp_poll_host
-    call8   comp_blit_ui
+    mov     a10, a4
+    l32i    a11, a4, NODE_OFF_UPTIME_MS
+    call8   comp_refresh_ui
 
     /* 2. Poll host serial for MeshCore v14 / MCRS v3 / OTA / BLE frames ('<' len_lo len_hi body...) */
 .Lcomp_poll_host:
@@ -1024,13 +1132,9 @@ app_main:
     l32i    a9, a9, 64              /* OS_OFF_RECV_COUNT */
     extui   a9, a9, 0, 4
     bnez    a9, .Lcomp_ota_chk_reb
-2:  movi    a10, g_ui
-    mov     a11, a4
-    l32i    a12, a4, NODE_OFF_UPTIME_MS
-    movi    a13, g_oled_fb
-    call8   mc_ui_render
-    beqz    a10, .Lcomp_ota_chk_reb
-    call8   comp_blit_ui
+2:  mov     a10, a4
+    l32i    a11, a4, NODE_OFF_UPTIME_MS
+    call8   comp_refresh_ui
 .Lcomp_ota_chk_reb:
     movi    a8, g_esp_ota_reboot_req
     l32i    a9, a8, 0

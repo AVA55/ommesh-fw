@@ -4,11 +4,13 @@
  * ============================================================================ */
 
 /* --- UI Page & Action Constants --- */
-.equ UI_COMP_PAGES,          6
+.equ UI_COMP_PAGES,          7
 .equ UI_RPTR_PAGES,          5
-.equ UI_PAGE_OTA_STATUS,     6
-.equ UI_PAGE_BLE_PIN,        7
-.equ UI_PAGE_OTA_PROMPT,     8
+.equ UI_PAGE_COMP_OTA,       5
+.equ UI_PAGE_COMP_ADV,       6
+.equ UI_PAGE_OTA_STATUS,     7
+.equ UI_PAGE_BLE_PIN,        8
+.equ UI_PAGE_OTA_PROMPT,     9
 .equ UI_ACTION_OTA_ACCEPT,   0x81
 .equ UI_ACTION_OTA_REJECT,   0x82
 .equ UI_HOME_AFTER_MS,       60000

@@ -827,6 +827,7 @@ hal_gpio_read:
     .global hal_display_init
     .global hal_display_status
     .global hal_display_blit_1bit
+    .global hal_display_off
     .global hal_gpio_cfg_in
     .global hal_gpio_cfg_out
     .global hal_led_set
@@ -851,6 +852,7 @@ hal_gpio_read:
 hal_display_init:
 hal_display_status:
 hal_display_blit_1bit:
+hal_display_off:
 hal_gpio_cfg_in:
 hal_gpio_cfg_out:
 hal_led_set:
@@ -1140,7 +1142,10 @@ hal_display_init:
     .align 4
     .global hal_display_status
     .type hal_display_status, @function
+    .global hal_display_off
+    .type hal_display_off, @function
 hal_display_status:
+hal_display_off:
     entry   sp, 16
     retw.n
 

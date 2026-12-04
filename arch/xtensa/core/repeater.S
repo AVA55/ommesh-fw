@@ -27,8 +27,13 @@ g_rptr_ts_tx_pkt:   .space PKT_STRUCT_SIZE
 g_rptr_ts_tx_ready: .space 4
     .global g_rptr_admin_cnt
     .global g_rptr_admin_acl
+    .global g_rptr_screen_mode
+    .global g_rptr_screen_dirty
 g_rptr_admin_cnt:   .space 4
 g_rptr_admin_acl:   .space (16 * 40)
+g_rptr_screen_mode: .space 1
+g_rptr_screen_dirty:.space 1
+    .align 4
 
     .section .rodata
     .align 4
@@ -46,6 +51,9 @@ g_rptr_admin_acl:   .space (16 * 40)
 .Lstr_get_tsync:    .asciz "get time.sync"
 .Lstr_set_tsync:    .asciz "set time.sync "
 .Lstr_get_tstat:    .asciz "get time.status"
+.Lstr_get_scr:      .asciz "get screen"
+.Lstr_set_scr:      .asciz "set screen "
+.Lstr_scr_manual:   .asciz "manual"
 .Lstr_clk_set_ok:   .asciz "OK - clock set: "
 .Lstr_clk_back_err: .asciz "ERR: clock cannot go backwards"
 .Lstr_ts_asking:    .asciz "OK - asking gateway"
@@ -1302,7 +1310,7 @@ mc_repeater_cli:
 .Lcli_chk_gtst:
     mov     a10, a3; mov a11, a4; movi a12, .Lstr_get_tstat
     call8   cli_eq
-    beqz    a10, .Lcli_unknown
+    beqz    a10, .Lcli_chk_gscr
     mov     a10, a5; mov a11, a6; movi a12, 0; movi a13, .Lstr_gt_sp; call8 cli_append_cstr
     mov     a7, a10
     movi    a10, TIME_CLOCK_UNKNOWN
@@ -1313,6 +1321,43 @@ mc_repeater_cli:
 3:  mov     a10, a5; mov a11, a6; mov a12, a7; call8 cli_append_cstr
     mov     a12, a10; mov a10, a5; mov a11, a6; l32i a13, a2, NODE_OFF_RTC_SEC; call8 cli_append_u32
     mov     a2, a10; retw.n
+
+.Lcli_chk_gscr:
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_get_scr
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_sscr
+    mov     a10, a5; mov a11, a6; movi a12, 0; movi a13, .Lstr_gt_sp; call8 cli_append_cstr
+    mov     a7, a10
+    movi    a8, g_rptr_screen_mode; l8ui a8, a8, 0
+    movi    a13, .Lstr_ts_auto
+    beqi    a8, 0, 1f
+    movi    a13, .Lstr_scr_manual
+    beqi    a8, 1, 1f
+    movi    a13, .Lstr_ts_off
+1:  mov     a10, a5; mov a11, a6; mov a12, a7; call8 cli_append_cstr
+    mov     a2, a10; retw.n
+
+.Lcli_chk_sscr:
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_set_scr
+    call8   cli_prefix
+    beqz    a10, .Lcli_unknown
+    add     a8, a3, a10; sub a9, a4, a10
+    beqz    a9, .Lcli_unknown
+    l8ui    a11, a8, 0
+    movi    a10, 0
+    movi    a12, 'a'; beq a11, a12, 2f
+    movi    a12, '1'; beq a11, a12, 2f
+    movi    a12, 'm'; bne a11, a12, 3f; movi a10, 1; j 2f
+3:  movi    a12, '0'; bne a11, a12, 4f; movi a10, 2; j 2f
+4:  movi    a12, 'o'; bne a11, a12, .Lcli_unknown
+    movi    a12, 2; bltu a9, a12, .Lcli_unknown
+    l8ui    a11, a8, 1
+    movi    a12, 'n'; beq a11, a12, 2f
+    movi    a12, 'f'; bne a11, a12, .Lcli_unknown
+    movi    a10, 2
+2:  movi    a8, g_rptr_screen_mode;  s8i a10, a8, 0
+    movi    a8, g_rptr_screen_dirty; movi a9, 1; s8i a9, a8, 0
+    j       .Lcli_ret_ok
 
 .Lcli_ret_ok:
     mov     a10, a5

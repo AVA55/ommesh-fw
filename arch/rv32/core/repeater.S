@@ -23,6 +23,11 @@
 .section .bss.repeater_ext, "aw", @nobits
 .align 2
 .Lcli_owner_info:   .space 64
+.globl g_rptr_screen_mode
+g_rptr_screen_mode: .space 1
+.globl g_rptr_screen_dirty
+g_rptr_screen_dirty:.space 1
+.align 2
 .globl g_rptr_cli_sender_ts
 g_rptr_cli_sender_ts: .space 4
 .globl g_rptr_ts_tx_pkt
@@ -65,6 +70,9 @@ g_rptr_admin_acl:   .space (16 * 40)
 .Lcmd_get_tsync:    .asciz "get time.sync"
 .Lcmd_set_tsync:    .asciz "set time.sync "
 .Lcmd_get_tstat:    .asciz "get time.status"
+.Lcmd_get_scr:      .asciz "get screen"
+.Lcmd_set_scr:      .asciz "set screen "
+.Lstr_scr_manual:   .asciz "manual"
 .Lstr_clk_set_ok:   .asciz "OK - clock set: "
 .Lstr_clk_back_err: .asciz "ERR: clock cannot go backwards"
 .Lstr_ts_asking:    .asciz "OK - asking gateway"
@@ -1144,7 +1152,7 @@ mc_repeater_cli:
 .Lchk_get_tstat:
     la      a0, .Lcmd_get_tstat
     call    .Lcli_eq
-    beqz    a0, .Lcli_unknown
+    beqz    a0, .Lchk_get_scr
     la      a0, .Lstr_prompt; call .Lcli_puts
     li      a0, TIME_CLOCK_UNKNOWN
     la      t0, mc_timesync_get_clock_state; beqz t0, 1f; jalr ra, t0, 0
@@ -1154,6 +1162,41 @@ mc_repeater_cli:
 2:  la      a0, .Lstr_ts_trst; call .Lcli_puts; j 4f
 3:  la      a0, .Lstr_ts_appx; call .Lcli_puts
 4:  lw      a0, NODE_OFF_RTC_SEC(s0); call .Lcli_put_u32
+    j       .Lcli_ret
+
+.Lchk_get_scr:
+    la      a0, .Lcmd_get_scr
+    call    .Lcli_eq
+    beqz    a0, .Lchk_set_scr
+    la      a0, .Lstr_prompt; call .Lcli_puts
+    la      t0, g_rptr_screen_mode; lbu t0, 0(t0)
+    la      a0, .Lstr_ts_auto
+    beqz    t0, 1f
+    li      t1, 1; la a0, .Lstr_scr_manual; beq t0, t1, 1f
+    la      a0, .Lstr_ts_off
+1:  call    .Lcli_puts
+    j       .Lcli_ret
+
+.Lchk_set_scr:
+    la      a0, .Lcmd_set_scr
+    call    .Lcli_prefix
+    beqz    a0, .Lcli_unknown
+    beqz    a2, .Lcli_unknown
+    lbu     t0, 0(a1)
+    li      t2, 0
+    li      t1, 'a'; beq t0, t1, 2f
+    li      t1, '1'; beq t0, t1, 2f
+    li      t1, 'm'; bne t0, t1, 3f; li t2, 1; j 2f
+3:  li      t1, '0'; bne t0, t1, 4f; li t2, 2; j 2f
+4:  li      t1, 'o'; bne t0, t1, .Lcli_unknown
+    li      t1, 2; bltu a2, t1, .Lcli_unknown
+    lbu     t0, 1(a1)
+    li      t1, 'n'; beq t0, t1, 2f
+    li      t1, 'f'; bne t0, t1, .Lcli_unknown
+    li      t2, 2
+2:  la      t0, g_rptr_screen_mode;  sb t2, 0(t0)
+    la      t0, g_rptr_screen_dirty; li t1, 1; sb t1, 0(t0)
+    la      a0, .Lstr_ok; call .Lcli_puts
     j       .Lcli_ret
 
 .Lcli_out_range:

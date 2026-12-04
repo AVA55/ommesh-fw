@@ -30,6 +30,12 @@
     .equ LFS_UPSTREAM_SIZE,     0x00007000
     .equ FLASH_LOG_BYTES,       16384
     .equ BLE_OFF_PRNG_STATE,    76
+    .equ UI_OFF_MODE,           0
+    .equ UI_OFF_WAKING,         2
+    .equ UI_OFF_LIT_UNTIL,      8
+    .equ UI_OFF_MANUAL_OFF,     16
+    .equ BTN_OFF_IS_DOWN,       8
+    .equ UI_SCREEN_TIMEOUT_MS,  60000
 
     .bss
     .align 3
@@ -602,6 +608,75 @@ _rptr_telemetry_step:
     add     sp, sp, #24
     pop     {r4-r6, pc}
 
+/* Sync g_rptr_screen_mode -> g_ui_st, render Repeater UI, and blit OR power off display */
+    .type _rptr_refresh_ui, %function
+    .thumb_func
+_rptr_refresh_ui:
+    push    {r4-r5, lr}
+    mov     r4, r0                  /* now_ms */
+    ldr     r5, =g_ui_st
+
+    ldr     r0, =g_rptr_screen_dirty
+    ldrb    r1, [r0]
+    cmp     r1, #0
+    beq     .Lrru_render
+    movs    r1, #0
+    strb    r1, [r0]
+
+    ldr     r0, =g_rptr_screen_mode
+    ldrb    r1, [r0]
+    ldr     r2, =board_config
+    ldrb    r2, [r2, #BCFG_DISP_TYPE]
+    cmp     r1, #2
+    beq     .Lrru_set_off
+    cmp     r1, #1
+    beq     .Lrru_set_man
+    cmp     r2, #4
+    bhs     .Lrru_set_epd_auto
+    movs    r1, #0
+    strb    r1, [r5, #UI_OFF_MODE]
+    strb    r1, [r5, #UI_OFF_MANUAL_OFF]
+    strb    r1, [r5, #UI_OFF_WAKING]
+    ldr     r1, =UI_SCREEN_TIMEOUT_MS
+    adds    r1, r4, r1
+    str     r1, [r5, #UI_OFF_LIT_UNTIL]
+    b       .Lrru_render
+.Lrru_set_epd_auto:
+    movs    r1, #1
+    strb    r1, [r5, #UI_OFF_MODE]
+    movs    r1, #0
+    strb    r1, [r5, #UI_OFF_MANUAL_OFF]
+    str     r1, [r5, #UI_OFF_LIT_UNTIL]
+    b       .Lrru_render
+.Lrru_set_man:
+    movs    r1, #1
+    strb    r1, [r5, #UI_OFF_MODE]
+    strb    r1, [r5, #UI_OFF_MANUAL_OFF]
+    movs    r1, #0
+    str     r1, [r5, #UI_OFF_LIT_UNTIL]
+    strb    r1, [r5, #UI_OFF_WAKING]
+    b       .Lrru_render
+.Lrru_set_off:
+    movs    r1, #2
+    strb    r1, [r5, #UI_OFF_MODE]
+    movs    r1, #0
+    str     r1, [r5, #UI_OFF_LIT_UNTIL]
+
+.Lrru_render:
+    mov     r0, r5
+    ldr     r1, =g_node_state
+    mov     r2, r4
+    ldr     r3, =g_ui_fb
+    bl      mc_ui_render
+    cmp     r0, #0
+    beq     .Lrru_off
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
+    pop     {r4-r5, pc}
+.Lrru_off:
+    bl      hal_display_off
+    pop     {r4-r5, pc}
+
 
 /* Dispatch binary frame g_frm_in[0 .. need+3) and reply as '>' LE16 frame */
     .type _rptr_dispatch_frame, %function
@@ -653,15 +728,7 @@ _rptr_dispatch_frame:
     tst     r1, #15
     bne     13f
 12: bl      hal_millis
-    mov     r2, r0
-    ldr     r0, =g_ui_st
-    ldr     r1, =g_node_state
-    ldr     r3, =g_ui_fb
-    bl      mc_ui_render
-    cmp     r0, #0
-    beq     13f
-    ldr     r0, =g_ui_fb
-    bl      hal_display_blit_1bit
+    bl      _rptr_refresh_ui
 13: pop     {r0}
     cmp     r0, #0
     beq     .Ldf_done
@@ -1122,16 +1189,11 @@ app_main:
     movs    r1, #1
     str     r1, [r0]
 1:
-    ldr     r0, =g_ui_st
+    ldr     r0, =g_rptr_screen_dirty
     movs    r1, #1
-    strb    r1, [r0, #0]
-    ldr     r0, =g_ui_st
-    mov     r1, r4
-    movs    r2, #0
-    ldr     r3, =g_ui_fb
-    bl      mc_ui_render
-    ldr     r0, =g_ui_fb
-    bl      hal_display_blit_1bit
+    strb    r1, [r0]
+    bl      hal_millis
+    bl      _rptr_refresh_ui
 
     ldr     r0, =.Ls_banner_rptr
     movs    r1, #35
@@ -1244,10 +1306,48 @@ app_main:
     bl      hal_gpio_read
     eor     r1, r0, #1              /* active-low pull-up -> down=1 */
     ldr     r0, =g_ui_btn
+    ldrb    r3, [r0, #BTN_OFF_IS_DOWN]
+    push    {r1, r3}
     mov     r2, r6
     bl      mc_ui_btn_event
+    pop     {r1, r3}
     cmp     r0, #0
+    bne     .Lrptr_btn_act
+    cmp     r1, #0
     beq     .Lrptr_1hz
+    cmp     r3, #0
+    bne     .Lrptr_1hz
+    ldr     r2, =g_ui_st
+    ldrb    r3, [r2, #UI_OFF_MODE]
+    cmp     r3, #2
+    beq     .Lrptr_1hz
+    cmp     r3, #1
+    beq     .Lrptr_btn_wman
+    ldr     r3, [r2, #UI_OFF_LIT_UNTIL]
+    cmp     r6, r3
+    blo     .Lrptr_1hz
+    b       .Lrptr_btn_wake
+.Lrptr_btn_wman:
+    ldrb    r3, [r2, #UI_OFF_MANUAL_OFF]
+    cmp     r3, #0
+    bne     .Lrptr_btn_wake
+    ldr     r3, [r2, #UI_OFF_LIT_UNTIL]
+    cmp     r3, #0
+    beq     .Lrptr_1hz
+    cmp     r6, r3
+    blo     .Lrptr_1hz
+.Lrptr_btn_wake:
+    movs    r3, #1
+    strb    r3, [r2, #UI_OFF_WAKING]
+    movs    r3, #0
+    strb    r3, [r2, #UI_OFF_MANUAL_OFF]
+    ldr     r3, =UI_SCREEN_TIMEOUT_MS
+    adds    r3, r6, r3
+    str     r3, [r2, #UI_OFF_LIT_UNTIL]
+    mov     r0, r6
+    bl      _rptr_refresh_ui
+    b       .Lrptr_1hz
+.Lrptr_btn_act:
     mov     r1, r0
     ldr     r0, =g_ui_st
     movs    r2, #MC_ADV_TYPE_REPEATER
@@ -1267,13 +1367,8 @@ app_main:
     adds    r0, r6, r0
     ldr     r1, =g_ble_ota_until
     str     r0, [r1]
-1:  ldr     r0, =g_ui_st
-    mov     r1, r4
-    mov     r2, r6
-    ldr     r3, =g_ui_fb
-    bl      mc_ui_render
-    ldr     r0, =g_ui_fb
-    bl      hal_display_blit_1bit
+1:  mov     r0, r6
+    bl      _rptr_refresh_ui
 
 .Lrptr_1hz:
     ldr     r1, =g_last_sec_ms
@@ -1287,6 +1382,8 @@ app_main:
     ldr     r0, [r4, #NODE_OFF_RTC_SEC]
     adds    r0, r0, #1
     str     r0, [r4, #NODE_OFF_RTC_SEC]
+    mov     r0, r6
+    bl      _rptr_refresh_ui
 
 .Lrptr_chk_adv:
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
@@ -1647,6 +1744,12 @@ app_main:
 3:  ldr     r0, =g_rptr_ts_tx_pkt
     bl      _app_tx_packet
 2:
+    ldr     r0, =g_rptr_screen_dirty
+    ldrb    r0, [r0]
+    cbz     r0, 4f
+    mov     r0, r6
+    bl      _rptr_refresh_ui
+4:
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     tst     r0, #0x0200
     beq     .Lrptr_sleep

@@ -178,9 +178,9 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
 void hal_radio_reset(u32 level) { (void)level; mock_reset_count++; }
 u32  hal_radio_busy(void) { return 0; }
 void hal_radio_fem_mode(u32 mode) { mock_fem_mode = mode; }
-void hal_delay_ms(u32 ms) { mock_millis += ms; }
-u32  hal_millis(void) { return mock_millis; }
-u32  hal_read_batt_mv(void) { return 0; }
+__attribute__((weak)) void hal_delay_ms(u32 ms) { mock_millis += ms; }
+__attribute__((weak)) u32  hal_millis(void) { return mock_millis; }
+__attribute__((weak)) u32  hal_read_batt_mv(void) { return 0; }
 
 #else
 /* ===================== SX1262 Mock HAL (ARM & Xtensa) ===================== */
@@ -228,9 +228,9 @@ void mock_hal_reset_state(void) {
 void hal_radio_reset(u32 level) { (void)level; mock_reset_count++; }
 u32  hal_radio_busy(void) { return 0; }
 void hal_radio_fem_mode(u32 mode) { mock_last_fem = mode; }
-void hal_delay_ms(u32 ms) { mock_millis += ms; }
-u32  hal_millis(void) { return mock_millis; }
-u32  hal_read_batt_mv(void) { return 0; }
+__attribute__((weak)) void hal_delay_ms(u32 ms) { mock_millis += ms; }
+__attribute__((weak)) u32  hal_millis(void) { return mock_millis; }
+__attribute__((weak)) u32  hal_read_batt_mv(void) { return 0; }
 
 void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
     if (len == 0) return;

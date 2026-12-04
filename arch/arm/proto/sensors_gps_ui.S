@@ -1888,12 +1888,12 @@ mc_ui_handle_intent:
     it      eq
     moveq   r4, #UI_COMP_PAGES
 
-    /* Check screen mode & wake if AUTO */
+    /* Check screen mode & wake if AUTO or timed MANUAL */
     ldrb    r5, [r0, #UI_OFF_MODE]
     cmp     r5, #UI_MODE_OFF; beq .Lhi_none
     str     r3, [r0, #UI_OFF_LAST_PRESS]
     cmp     r5, #UI_MODE_AUTO
-    bne     .Lhi_step
+    bne     .Lhi_chk_man
     ldr     r5, [r0, #UI_OFF_TIMEOUT_MS]
     cmp     r5, #0
     it      eq
@@ -1901,9 +1901,40 @@ mc_ui_handle_intent:
     ldr     r12, [r0, #UI_OFF_LIT_UNTIL]
     adds    r5, r3, r5
     str     r5, [r0, #UI_OFF_LIT_UNTIL]
-    /* If screen was dark (now >= prev lit_until), this press only wakes it */
+    ldrb    r5, [r0, #UI_OFF_WAKING]
+    cmp     r5, #0
+    beq     3f
+    movs    r5, #0
+    strb    r5, [r0, #UI_OFF_WAKING]
+    b       .Lhi_none
+3:  /* If screen was dark (now >= prev lit_until), this press only wakes it */
     cmp     r3, r12
     bhs     .Lhi_none
+    b       .Lhi_step
+
+.Lhi_chk_man:
+    ldrb    r5, [r0, #UI_OFF_MANUAL_OFF]
+    ldr     r12, [r0, #UI_OFF_LIT_UNTIL]
+    orrs    r6, r5, r12
+    beq     .Lhi_step
+    movs    r6, #0
+    strb    r6, [r0, #UI_OFF_MANUAL_OFF]
+    ldr     r6, [r0, #UI_OFF_TIMEOUT_MS]
+    cmp     r6, #0
+    it      eq
+    movweq  r6, #UI_DEFAULT_TIMEOUT_MS
+    adds    r6, r3, r6
+    str     r6, [r0, #UI_OFF_LIT_UNTIL]
+    cmp     r5, #0
+    bne     4f
+    ldrb    r5, [r0, #UI_OFF_WAKING]
+    cmp     r5, #0
+    bne     4f
+    cmp     r3, r12
+    blo     .Lhi_step
+4:  movs    r5, #0
+    strb    r5, [r0, #UI_OFF_WAKING]
+    b       .Lhi_none
 
 .Lhi_step:
     ldrb    r5, [r0, #UI_OFF_PAGE_IDX]
@@ -2199,39 +2230,6 @@ _cv_stroke_round:
 .Lsr_done:
     add     sp, sp, #12
     pop     {r4-r9, pc}
-
-/* void _cv_card(CvCtx *ctx=r0, i32 x=r1, i32 y=r2, i32 w=r3, i32 h=[sp+0]) */
-    .type _cv_card, %function
-    .thumb_func
-_cv_card:
-    push    {r4-r8, lr}
-    sub     sp, sp, #8
-    mov     r4, r0
-    mov     r5, r1
-    mov     r6, r2
-    mov     r7, r3
-    ldr     r8, [sp, #32]
-    ldrb    r0, [r4, #CV_MODE]
-    cmp     r0, #0
-    beq     .Lcd_done
-    cmp     r0, #3
-    bhs     .Lcd_border
-
-    ldrh    r0, [r4, #CV_CARDBG]
-    str     r8, [sp, #0]
-    str     r0, [sp, #4]
-    mov     r0, r4; mov r1, r5; mov r2, r6; mov r3, r7
-    bl      _cv_round_fill
-
-.Lcd_border:
-    ldrh    r0, [r4, #CV_CARDBD]
-    str     r8, [sp, #0]
-    str     r0, [sp, #4]
-    mov     r0, r4; mov r1, r5; mov r2, r6; mov r3, r7
-    bl      _cv_stroke_round
-.Lcd_done:
-    add     sp, sp, #8
-    pop     {r4-r8, pc}
 
 /* ----------------------------------------------------------------------------
  * Typography Engine: UTF-8 (ASCII + Upper/Lower Cyrillic + Middle Dot + Emoji)
@@ -3973,60 +3971,6 @@ _cv_progress:
     add     sp, sp, #12
     pop     {r4-r10, pc}
 
-    .type _cv_dots, %function
-    .thumb_func
-_cv_dots:
-    push    {r4-r11, lr}
-    sub     sp, sp, #12
-    mov     r4, r0; mov r5, r1; mov r6, r2; mov r7, r3
-    cmp     r7, #1; bls .Ldt_done
-
-    movs    r8, #8
-    movs    r9, #3
-    ldrh    r0, [r4, #CV_W]
-    cmp     r0, #180
-    blo     1f
-    movs    r8, #13
-    movs    r9, #4
-1:
-    subs    r1, r7, #1
-    mul     r1, r1, r8
-    adds    r1, r1, #6
-    subs    r10, r0, r1
-    lsrs    r10, r10, #1
-
-    movs    r11, #0
-.Ldt_lp:
-    cmp     r11, r7; bhs .Ldt_done
-    cmp     r11, r6
-    bne     .Ldt_inact
-    movs    r3, #6
-    cmp     r8, #13; it hs; movhs r3, #9
-    ldrh    r1, [r4, #CV_ACC]
-    str     r9, [sp, #0]; str r1, [sp, #4]
-    mov     r0, r4; mov r1, r10; mov r2, r5
-    bl      _cv_fill_rect
-    b       .Ldt_next
-.Ldt_inact:
-    movs    r3, #2
-    cmp     r8, #13; it hs; movhs r3, #3
-    ldrh    r1, [r4, #CV_FG]
-    ldrb    r2, [r4, #CV_MODE]
-    cmp     r2, #1; blo 2f
-    cmp     r2, #2; bhi 2f
-    movw    r1, #COL_TFT_BAROFF
-2:  str     r3, [sp, #0]; str r1, [sp, #4]
-    mov     r0, r4; adds r1, r10, #1; adds r2, r5, #1
-    bl      _cv_fill_rect
-.Ldt_next:
-    adds    r10, r10, r8
-    adds    r11, r11, #1
-    b       .Ldt_lp
-.Ldt_done:
-    add     sp, sp, #12
-    pop     {r4-r11, pc}
-    .ltorg
-
 /* Resolve page title string:
  * r0=node, r1=is_comp (1/0), r2=page_idx (0..8) -> r0=cstr */
     .type _resolve_title, %function
@@ -4272,7 +4216,12 @@ mc_ui_render_surface:
     bne     4f
     ldrb    r1, [r4, #UI_OFF_MANUAL_OFF]
     cmp     r1, #0; bne .Lsrf_dark_null
-    b       .Lsrf_is_lit
+    ldr     r1, [r4, #UI_OFF_LIT_UNTIL]
+    cmp     r1, #0; beq .Lsrf_is_lit
+    cmp     r6, r1; blo .Lsrf_is_lit
+    movs    r1, #1
+    strb    r1, [r4, #UI_OFF_MANUAL_OFF]
+    b       .Lsrf_dark_null
 4:  ldr     r1, [r4, #UI_OFF_LIT_UNTIL]
     cmp     r6, r1; bhs .Lsrf_dark_null
 
@@ -4453,6 +4402,7 @@ mc_ui_render_surface:
     cmp     r8, #2; beq .Loled_nb
     cmp     r8, #3; beq .Loled_radio
     cmp     r8, #4; beq .Loled_gps
+    cmp     r8, #UI_PAGE_COMP_OTA; beq .Loled_cp_ota
     b       .Loled_adv
 
 .Loled_cp0:
@@ -4606,6 +4556,21 @@ mc_ui_render_surface:
     ldr     r1, [r5, #NODE_OFF_LON]; bl _fmt_udeg
     mov     r0, r9; movs r1, #1; movs r2, #31; add r3, sp, #48; bl _cv_text_fg
 3:  ldr     r0, =.Ls_act_gps; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #0; movs r2, #49; movs r3, #13; bl _cv_hold_pill
+    b       .Lsrf_ok
+
+.Loled_cp_ota:
+    ldr     r0, [sp, #144]
+    cmp     r0, #OTA_UI_IDLE; bne .Loled_ota_status
+    ldr     r0, =g_ui_ota_total
+    cmp     r0, #0; beq 1f
+    ldr     r0, [r0]
+    cmp     r0, #0; bne .Loled_ota_status
+1:  mov     r0, r9; movs r1, #1; movs r2, #16; ldr r3, =.Ls_ota_idle; bl _cv_text_fg
+    ldr     r0, =.Ls_lbl_fw; str r0, [sp, #0]
+    ldr     r0, =.Ls_fw_passport; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #30; bl _cv_kv_row
+    ldr     r0, =.Ls_act_ota_chk; str r0, [sp, #0]
     mov     r0, r9; movs r1, #0; movs r2, #49; movs r3, #13; bl _cv_hold_pill
     b       .Lsrf_ok
 
@@ -4782,9 +4747,6 @@ mc_ui_render_surface:
     b       .Lsrf_ok
 
 .Loled_dots:
-    mov     r0, r9; movs r1, #60; mov r2, r8; mov r3, r11
-    cmp     r2, r3; it hs; subhs r2, r3, #1
-    bl      _cv_dots
     b       .Lsrf_ok
     .ltorg
 
@@ -4838,13 +4800,6 @@ mc_ui_render_surface:
     mov     r0, r9; movs r1, #4; movs r2, #3; bl _cv_text_fg
     movs    r0, #160; strh r0, [r9, #CV_XMAX]
 
-    cmp     r8, #UI_PAGE_OTA_STATUS
-    ite     hs
-    movhs   r0, #58
-    movlo   r0, #52
-    str     r0, [sp, #0]
-    mov     r0, r9; movs r1, #3; movs r2, #18; movs r3, #154; bl _cv_card
-
     cmp     r8, #UI_PAGE_OTA_PROMPT; beq .Lt160_ota_prompt
     cmp     r8, #UI_PAGE_BLE_PIN;    beq .Lt160_ble_pin
     cmp     r8, #UI_PAGE_OTA_STATUS; beq .Lt160_ota_status
@@ -4854,6 +4809,7 @@ mc_ui_render_surface:
     cmp     r8, #2; beq .Lt160_nb
     cmp     r8, #3; beq .Lt160_radio
     cmp     r8, #4; beq .Lt160_gps
+    cmp     r8, #UI_PAGE_COMP_OTA; beq .Lt160_cp_ota
     b       .Lt160_adv
 
 .Lt160_cp0:
@@ -4970,6 +4926,22 @@ mc_ui_render_surface:
     ldr     r1, [r5, #NODE_OFF_LON]; bl _fmt_udeg
     mov     r0, r9; movs r1, #10; movs r2, #38; add r3, sp, #48; bl _cv_text_fg
 3:  ldr     r0, =.Ls_act_gps; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #10; movs r2, #52; movs r3, #13; bl _cv_hold_pill
+    b       .Lt160_dots
+
+.Lt160_cp_ota:
+    ldr     r0, [sp, #144]
+    cmp     r0, #OTA_UI_IDLE; bne .Lt160_ota_status
+    ldr     r0, =g_ui_ota_total
+    cmp     r0, #0; beq 1f
+    ldr     r0, [r0]
+    cmp     r0, #0; bne .Lt160_ota_status
+1:  ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #10; movs r2, #23; ldr r3, =.Ls_ota_idle; bl _cv_text_col
+    ldr     r0, =.Ls_lbl_fw; str r0, [sp, #0]
+    ldr     r0, =.Ls_fw_passport; str r0, [sp, #4]
+    mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #38; bl _cv_kv_row
+    ldr     r0, =.Ls_act_ota_chk; str r0, [sp, #0]
     mov     r0, r9; movs r1, #10; movs r2, #52; movs r3, #13; bl _cv_hold_pill
     b       .Lt160_dots
 
@@ -5133,9 +5105,6 @@ mc_ui_render_surface:
     b       .Lsrf_ok
 
 .Lt160_dots:
-    mov     r0, r9; movs r1, #74; mov r2, r8; mov r3, r11
-    cmp     r2, r3; it hs; subhs r2, r3, #1
-    bl      _cv_dots
     b       .Lsrf_ok
     .ltorg
 
@@ -5205,13 +5174,6 @@ mc_ui_render_surface:
     movs    r0, #1; strb r0, [r9, #CV_SCALE]
     strh    r6, [r9, #CV_XMAX]
 
-    cmp     r8, #UI_PAGE_OTA_STATUS
-    ite     hs
-    subhs   r0, r7, #36
-    sublo   r0, r7, #44
-    str     r0, [sp, #0]
-    mov     r0, r9; movs r1, #4; movs r2, #30; subs r3, r6, #8; bl _cv_card
-
     cmp     r8, #UI_PAGE_OTA_PROMPT; beq .Llg_ota_prompt
     cmp     r8, #UI_PAGE_BLE_PIN;    beq .Llg_ble_pin
     cmp     r8, #UI_PAGE_OTA_STATUS; beq .Llg_ota_status
@@ -5221,6 +5183,7 @@ mc_ui_render_surface:
     cmp     r8, #2; beq .Llg_nb
     cmp     r8, #3; beq .Llg_radio
     cmp     r8, #4; beq .Llg_gps
+    cmp     r8, #UI_PAGE_COMP_OTA; beq .Llg_cp_ota
     b       .Llg_adv
 
 .Llg_cp0:
@@ -5503,6 +5466,27 @@ mc_ui_render_surface:
     mov     r0, r9; movs r3, #17; bl _cv_hold_pill
     b       .Llg_dots
 
+.Llg_cp_ota:
+    ldr     r0, [sp, #144]
+    cmp     r0, #OTA_UI_IDLE; bne .Llg_ota_status
+    ldr     r0, =g_ui_ota_total
+    cmp     r0, #0; beq 1f
+    ldr     r0, [r0]
+    cmp     r0, #0; bne .Llg_ota_status
+1:  movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    cmp     r7, #170; ite hs; movhs r2, #44; movlo r2, #38
+    mov     r0, r9; movs r1, #14; ldr r3, =.Ls_ota_idle; bl _cv_text_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    subs    r2, r6, #14
+    ldr     r0, =.Ls_lbl_fw; str r0, [sp, #0]
+    ldr     r0, =.Ls_fw_passport; str r0, [sp, #4]
+    cmp     r7, #170; ite hs; movhs r3, #74; movlo r3, #62
+    mov     r0, r9; movs r1, #14; bl _cv_kv_row
+    ldr     r0, =.Ls_act_ota_chk; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #14; subs r2, r7, #36; movs r3, #16; bl _cv_hold_pill
+    b       .Llg_dots
+
 .Llg_adv:
     mov     r0, r10; eor r0, r0, #1; str r0, [sp, #0]
     mov     r0, r9; movs r1, #34; movs r2, #56; movs r3, #16; bl _cv_icon_beacon
@@ -5729,11 +5713,6 @@ mc_ui_render_surface:
     b       .Lsrf_ok
 
 .Llg_dots:
-    subs    r1, r7, #8
-    mov     r0, r9; mov r2, r8; mov r3, r11
-    cmp     r2, r3; it hs; subhs r2, r3, #1
-    bl      _cv_dots
-
 .Lsrf_ok:
     movs    r0, #1
     add     sp, sp, #156

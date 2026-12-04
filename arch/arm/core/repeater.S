@@ -26,6 +26,11 @@ g_rptr_ts_tx_ready: .word 0
 g_rptr_admin_cnt:   .word 0
     .global g_rptr_admin_acl
 g_rptr_admin_acl:   .space (16 * 40) /* 16 slots x 40B: +0 pub32, +32 perm(u8), +33 plen(u8), +36 last_ts(u32) */
+    .global g_rptr_screen_mode
+g_rptr_screen_mode: .byte 0
+    .global g_rptr_screen_dirty
+g_rptr_screen_dirty:.byte 0
+    .align 2
 
     .text
 
@@ -1047,7 +1052,7 @@ mc_repeater_cli:
     mov     r1, r6
     ldr     r2, =.Ls_cmd_get_tstat
     bl      _cli_eq
-    cbz     r0, .Lcli_unknown
+    cbz     r0, .Lchk_get_scr
     ldr     r0, =.Ls_gt
     bl      _cli_puts
     movs    r0, #TIME_CLOCK_UNKNOWN
@@ -1062,6 +1067,49 @@ mc_repeater_cli:
 3:  ldr     r0, =.Ls_ts_st_appx; bl _cli_puts
 4:  ldr     r0, [r4, #NODE_OFF_RTC_SEC]
     bl      _cli_put_u32
+    b       .Lcli_done
+
+.Lchk_get_scr:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_get_scr
+    bl      _cli_eq
+    cbz     r0, .Lchk_set_scr
+    ldr     r0, =.Ls_gt
+    bl      _cli_puts
+    ldr     r1, =g_rptr_screen_mode
+    ldrb    r0, [r1]
+    cmp     r0, #1; beq 1f
+    cmp     r0, #2; beq 2f
+    ldr     r0, =.Ls_ts_auto;   bl _cli_puts; b .Lcli_done
+1:  ldr     r0, =.Ls_manual;    bl _cli_puts; b .Lcli_done
+2:  ldr     r0, =.Ls_off;       bl _cli_puts; b .Lcli_done
+
+.Lchk_set_scr:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_set_scr
+    bl      _cli_starts
+    cbz     r0, .Lcli_unknown
+    add     r1, r5, r0
+    sub     r2, r6, r0
+    cbz     r2, .Lcli_unknown
+    ldrb    r3, [r1, #0]
+    movs    r0, #0
+    cmp     r3, #'a'; beq 3f
+    cmp     r3, #'1'; beq 3f
+    cmp     r3, #'m'; it eq; moveq r0, #1; beq 3f
+    cmp     r3, #'0'; it eq; moveq r0, #2; beq 3f
+    cmp     r3, #'o'; bne .Lcli_unknown
+    cmp     r2, #2;   blo .Lcli_unknown
+    ldrb    r3, [r1, #1]
+    cmp     r3, #'n'; beq 3f
+    cmp     r3, #'f'; bne .Lcli_unknown
+    movs    r0, #2
+3:  ldr     r1, =g_rptr_screen_mode; strb r0, [r1]
+    ldr     r1, =g_rptr_screen_dirty; movs r0, #1; strb r0, [r1]
+    ldr     r0, =.Ls_ok
+    bl      _cli_puts
     b       .Lcli_done
 
 .Lcli_unknown:
@@ -1092,6 +1140,9 @@ mc_repeater_cli:
 .Ls_cmd_get_tsync:  .asciz "get time.sync"
 .Ls_cmd_set_tsync:  .asciz "set time.sync "
 .Ls_cmd_get_tstat:  .asciz "get time.status"
+.Ls_cmd_get_scr:    .asciz "get screen"
+.Ls_cmd_set_scr:    .asciz "set screen "
+.Ls_manual:         .asciz "manual"
 .Ls_ts_asking:      .asciz "OK - asking gateway"
 .Ls_ts_nogw:        .asciz "Error: no gateway heard yet"
 .Ls_ts_listen:      .asciz "listen"
@@ -1159,6 +1210,7 @@ mc_repeater_cli:
 .Lrpk_ota_owner:    .asciz "ota_owner="
 .Lrpk_time_sync:    .asciz "time_sync="
 .Lrpk_time_key:     .asciz "time_key="
+.Lrpk_screen:       .asciz "screen="
 
 /* ============================================================================
  * Read-Only MCRS Repeater Blob Loader (DATA_REGION: 0xDA000 / QSPI / meshcore)
@@ -1370,6 +1422,7 @@ mc_repeater_load_mcrs_flash:
     ldr     r1, =.Lrpk_ota_owner; bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_otaown
     ldr     r1, =.Lrpk_time_sync; bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tsync
     ldr     r1, =.Lrpk_time_key;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tkey
+    ldr     r1, =.Lrpk_screen;    bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_screen
     b       .Lrml_next
 
 .Lrpk_do_name:
@@ -1462,6 +1515,12 @@ mc_repeater_load_mcrs_flash:
     mov     r0, sp
     blx     r12
 1:  add     sp, sp, #32
+    b       .Lrml_next
+.Lrpk_do_screen:
+    movs    r1, #1; bl _rpk_scaled
+    cmp     r0, #2; it hi; movhi r0, #0
+    ldr     r1, =g_rptr_screen_mode; strb r0, [r1]
+    ldr     r1, =g_rptr_screen_dirty; movs r0, #1; strb r0, [r1]
 
 .Lrml_next:
     mov     r9, r11

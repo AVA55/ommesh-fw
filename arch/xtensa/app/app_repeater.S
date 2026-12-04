@@ -116,6 +116,7 @@ g_unix_ms:      .space 8
 g_ble_ota_en:   .space 4
 g_ota_retries:  .space 4
 g_last_tel_ms:  .space 4
+g_last_ui_ms:   .space 4
 g_sensor_out:   .space 16
 g_lpp_buf:      .space 64
 g_uplink_buf:   .space 384
@@ -457,18 +458,15 @@ rep_phase2_boot:
 .Lrpb_no_prompt:
     movi    a4, g_ui
     movi    a8, 5;     s32i a8, a4, 16  /* page_count = 5 (Repeater) */
-    movi    a8, 60000; s32i a8, a4, 24  /* wake screen for 60s on boot */
     movi    a8, 2;     s32i a8, a4, 32  /* role = Repeater */
     l16ui   a8, a2, NODE_OFF_BATT_MV
     s32i    a8, a4, 40
-    movi    a10, g_ui
-    mov     a11, a2
-    movi    a12, 0
-    movi    a13, g_oled_fb
-    call8   mc_ui_render
-    beqz    a10, 1f
-    call8   rep_blit_ui
-1:
+    movi    a8, g_rptr_screen_dirty
+    movi    a9, 1
+    s8i     a9, a8, 0
+    mov     a10, a2
+    movi    a11, 0
+    call8   rep_refresh_ui
 
     /* Confirm healthy trial boot */
     movi    a10, g_fwstate
@@ -487,6 +485,69 @@ rep_blit_ui:
 1:  retw.n
     .size rep_blit_ui, .-rep_blit_ui
 
+    .align 4
+    .type rep_off_ui, @function
+rep_off_ui:
+    entry   sp, 16
+    movi    a8, hal_display_off
+    beqz    a8, 1f
+    callx8  a8
+1:  retw.n
+    .size rep_off_ui, .-rep_off_ui
+
+    .align 4
+    .type rep_refresh_ui, @function
+rep_refresh_ui:
+    /* a2 = node, a3 = now_ms */
+    entry   sp, 32
+    movi    a4, g_ui
+    movi    a5, g_rptr_screen_dirty
+    l8ui    a6, a5, 0
+    beqz    a6, .Lrru_render
+    movi    a6, 0
+    s8i     a6, a5, 0
+
+    movi    a5, g_rptr_screen_mode
+    l8ui    a6, a5, 0
+    movi    a7, g_board_cfg
+    l8ui    a7, a7, BCFG_OFF_DISPLAY_TYPE
+    beqi    a6, 2, .Lrru_off_m
+    beqi    a6, 1, .Lrru_man_m
+    beqi    a7, 2, .Lrru_epd_auto
+    movi    a8, 0
+    s32i    a8, a4, 20
+    s8i     a8, a4, 38
+    s8i     a8, a4, 7
+    movi    a8, 60000
+    add     a8, a3, a8
+    bnez    a8, 1f; movi a8, 1
+1:  s32i    a8, a4, 24
+    j       .Lrru_render
+.Lrru_epd_auto:
+    movi    a8, 1; s32i a8, a4, 20
+    movi    a8, 0; s8i  a8, a4, 38; s32i a8, a4, 24
+    j       .Lrru_render
+.Lrru_man_m:
+    movi    a8, 1; s32i a8, a4, 20; s8i a8, a4, 38
+    movi    a8, 0; s32i a8, a4, 24; s8i a8, a4, 7
+    j       .Lrru_render
+.Lrru_off_m:
+    movi    a8, 2; s32i a8, a4, 20
+    movi    a8, 0; s32i a8, a4, 24
+
+.Lrru_render:
+    mov     a10, a4
+    mov     a11, a2
+    mov     a12, a3
+    movi    a13, g_oled_fb
+    call8   mc_ui_render
+    beqz    a10, 2f
+    call8   rep_blit_ui
+    retw.n
+2:  call8   rep_off_ui
+    retw.n
+    .size rep_refresh_ui, .-rep_refresh_ui
+
 
 /* ============================================================================
  * Phase 2 Telemetry, Sensors, GPS, Uplink & UI Button Helper
@@ -501,24 +562,43 @@ rep_poll_telemetry_ui:
     movi    a4, g_board_cfg
     l8ui    a10, a4, BCFG_OFF_BTN
     movi    a8, 0xFF
-    beq     a10, a8, .Lrpt_gps
+    beq     a10, a8, .Lrpt_ui_tick
     call8   hal_gpio_read
     /* Active-LOW button: btn_down = (gpio == 0) */
     movi    a11, 0
     bnez    a10, .Lrpt_btn_ev
     movi    a11, 1
 .Lrpt_btn_ev:
-    movi    a10, g_ui
+    movi    a4, g_ui
+    l8ui    a6, a4, 4
+    mov     a7, a11
+    mov     a10, a4
     mov     a12, a3
     call8   mc_ui_btn_event
-    beqz    a10, .Lrpt_gps
-    movi    a10, g_ui
-    mov     a11, a2
-    mov     a12, a3
-    movi    a13, g_oled_fb
-    call8   mc_ui_render
-    beqz    a10, .Lrpt_gps
-    call8   rep_blit_ui
+    bnez    a10, .Lrpt_btn_act
+    beqz    a7, .Lrpt_ui_tick
+    bnez    a6, .Lrpt_ui_tick
+.Lrpt_btn_act:
+    mov     a10, a2
+    mov     a11, a3
+    call8   rep_refresh_ui
+    j       .Lrpt_gps
+
+.Lrpt_ui_tick:
+    movi    a4, g_rptr_screen_dirty
+    l8ui    a5, a4, 0
+    bnez    a5, .Lrpt_do_tick
+    movi    a4, g_last_ui_ms
+    l32i    a5, a4, 0
+    sub     a6, a3, a5
+    movi    a8, 1000
+    bltu    a6, a8, .Lrpt_gps
+.Lrpt_do_tick:
+    movi    a4, g_last_ui_ms
+    s32i    a3, a4, 0
+    mov     a10, a2
+    mov     a11, a3
+    call8   rep_refresh_ui
 
 .Lrpt_gps:
     /* 2. Parse buffered NMEA sentence if present (#48 coherent UTC) */
@@ -727,8 +807,6 @@ app_main:
     call8   hal_serial_write
 
     call8   rep_send_advert
-    mov     a10, a4
-    call8   hal_display_status
 
     /* === Main Repeater Loop === */
 .Lrep_loop:
@@ -912,7 +990,8 @@ app_main:
 
 .Lrep_upd_disp:
     mov     a10, a4
-    call8   hal_display_status
+    l32i    a11, a4, NODE_OFF_UPTIME_MS
+    call8   rep_refresh_ui
 
     /* 2. Poll serial console for '<' binary v14 frames + CLI / OTA / MCRS / BLE frames */
 .Lrep_poll_cli:
@@ -1019,13 +1098,9 @@ app_main:
     bne     a8, a7, 2f
     extui   a9, a9, 0, 4
     bnez    a9, .Lrep_bin_ota_reb
-2:  movi    a10, g_ui
-    mov     a11, a4
-    l32i    a12, a4, NODE_OFF_UPTIME_MS
-    movi    a13, g_oled_fb
-    call8   mc_ui_render
-    beqz    a10, .Lrep_bin_ota_reb
-    call8   rep_blit_ui
+2:  mov     a10, a4
+    l32i    a11, a4, NODE_OFF_UPTIME_MS
+    call8   rep_refresh_ui
 .Lrep_bin_ota_reb:
     movi    a8, g_esp_ota_reboot_req
     l32i    a9, a8, 0

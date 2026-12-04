@@ -61,13 +61,13 @@ SCEN_OTA_ERROR   = 7
 # (2x4 + 2x4 on 4-col sheets; 3x5 = 15 full cells on 5-col 200x200 sheet)
 COMP_SCREENS = [
     ("comp_0_home",      SCEN_COMP_LIVE,   1, 0, "Компаньон · Дом"),
-    ("comp_1_msg_empty", SCEN_COMP_EMPTY,  1, 1, "Сообщения (пусто)"),
-    ("comp_1_msg",       SCEN_COMP_LIVE,   1, 1, "Сообщения (чат)"),
+    ("comp_1_msg",       SCEN_COMP_LIVE,   1, 1, "Сообщения"),
     ("comp_2_near",      SCEN_COMP_LIVE,   1, 2, "Рядом"),
     ("comp_3_radio",     SCEN_COMP_LIVE,   1, 3, "Радио"),
     ("comp_4_gps",       SCEN_COMP_LIVE,   1, 4, "GPS"),
-    ("comp_5_adv",       SCEN_COMP_LIVE,   1, 5, "Анонс"),
-    ("comp_6_ota",       SCEN_COMP_OTA_RX, 1, 0, "Приём OTA (83%)"),
+    ("comp_5_ota",       SCEN_COMP_LIVE,   1, 5, "OTA"),
+    ("comp_6_adv",       SCEN_COMP_LIVE,   1, 6, "Анонс"),
+    ("comp_6_ota",       SCEN_COMP_OTA_RX, 1, 5, "Приём OTA (83%)"),
 ]
 
 RPTR_SCREENS = [
@@ -81,6 +81,7 @@ RPTR_SCREENS = [
 ]
 
 EXTRA_OTA_SCREENS = [
+    ("comp_1_msg_empty", SCEN_COMP_EMPTY,  1, 1, "Сообщения (пусто)"),
     ("ota_ready",        SCEN_OTA_READY,   1, 0, "Перезапуск OTA"),
     ("ota_error",        SCEN_OTA_ERROR,   1, 0, "Ошибка OTA (#3)"),
 ]
@@ -800,7 +801,7 @@ def build_class_sheet(
             *((s, lbl, (0, 230, 118)) for s, _sc, _r, _p, lbl in RPTR_SCREENS),
         ]
         draw.rounded_rectangle([margin_x, 88, margin_x + 12, 110], radius=3, fill=(0, 229, 255))
-        draw.text((margin_x + 20, 86), "КОМПАНЬОН (8 экр.: чат, пусто, приём OTA)", font=f_sec, fill=(228, 236, 248))
+        draw.text((margin_x + 20, 86), "КОМПАНЬОН (7 вкладок + приём OTA)", font=f_sec, fill=(228, 236, 248))
         draw.rounded_rectangle([margin_x + 500, 88, margin_x + 512, 110], radius=3, fill=(0, 230, 118))
         draw.text((margin_x + 520, 86), "РЕПИТЕР (7 экр.: телеметрия, запрос и проверка OTA)", font=f_sec, fill=(228, 236, 248))
 
@@ -820,7 +821,7 @@ def build_class_sheet(
     bezel_base = (68, 90, 124) if m["id"] <= 2 else (112, 120, 124)
 
     sections = [
-        ("КОМПАНЬОН  (живые сообщения без моков + пустая очередь + приём OTA)", (0, 229, 255), COMP_SCREENS),
+        ("КОМПАНЬОН  (все 7 вкладок карусели вкл. OTA + живой приём OTA)", (0, 229, 255), COMP_SCREENS),
         ("РЕПИТЕР  (живые соседи + трафик + запрос подтверждения и проверка OTA)", (0, 230, 118), RPTR_SCREENS),
     ]
 
@@ -1061,15 +1062,15 @@ def build_cross_isa_sheet(
     draw_header_banner(
         sheet,
         "100% побитовый паритет 3 архитектур  ·  ARMv7E-M  ·  RISC-V RV32IMAC  ·  Xtensa LX7",
-        "Проверено в QEMU по всем 5 дисплеям (85 фреймбуферов, 1 705 576 байт на ISA — 0 расхождений)",
+        "Проверено в QEMU по всем 5 дисплеям (90 фреймбуферов, 1 805 904 байт на ISA — 0 расхождений)",
     )
     draw = ImageDraw.Draw(sheet)
     f_row = load_ui_font(20, bold=True)
     f_lbl = load_ui_font(16, bold=False)
 
     sample_cols = [
-        ("comp_1_msg_empty", "Сообщения (пусто)"),
         ("comp_1_msg",       "Сообщения (чат)"),
+        ("comp_5_ota",       "Вкладка OTA"),
         ("rptr_5_ota_req",   "Запрос OTA"),
         ("comp_6_ota",       "Приём OTA (83%)"),
         ("rptr_5_ota",       "Проверка OTA"),

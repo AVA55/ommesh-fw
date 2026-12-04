@@ -31,10 +31,13 @@ extern u32  mc_companion_handle_frame(void *node, const u8 *in, u32 in_len, u8 *
 extern u32  mc_companion_rx_packet(void *node, const void *pkt, u8 *push_out, void *reply_pkt);
 extern u32  mc_companion_poll_iter_frame(u8 *out_frame);
 extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *reply_pkt, u32 now_ms);
+extern u32  mc_repeater_cli(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 extern void mc_ota_init(void *s, const void *vt, void *ctx);
 extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 
 extern u8  g_comp_tx_pkt[];
+extern u8  g_comp_screen_mode;
+extern u8  g_rptr_screen_mode;
 extern u32 g_ui_msg_count;
 extern u8  g_ui_msg_ring[];
 extern u8  g_last_msg_from[];
@@ -456,6 +459,46 @@ static void test_4_companion_v14_cmds(void) {
     CHECK(send_cmd(t_node_a, cmd, 7) >= 18, "t4_cli_len");
     CHECK_EQ(t_out[3], RESP_CODE_CLI_REPLY, "t4_cli_code");
     CHECK_MEM(t_out + 4, "01|v1.18.0-asm", 14, "t4_cli_val");
+
+    /* Screen mode custom vars & CLI (default auto=0, off=2, manual=1, on=0) */
+    CHECK_EQ(g_comp_screen_mode, 0u, "t4_screen_def_auto");
+    cmd[0] = CMD_GET_CUSTOM_VARS;
+    u32 cv_len = send_cmd(t_node_a, cmd, 1);
+    CHECK(cv_len >= 16 && t_out[3] == RESP_CODE_CUSTOM_VARS, "t4_cv_get");
+
+    cmd[0] = CMD_SET_CUSTOM_VAR; memcpy(cmd + 1, "screen:off", 10);
+    send_cmd(t_node_a, cmd, 11);
+    CHECK(t_out[3] == RESP_CODE_OK && g_comp_screen_mode == 2u, "t4_screen_set_off");
+
+    cmd[0] = CMD_SET_CUSTOM_VAR; memcpy(cmd + 1, "screen:manual", 13);
+    send_cmd(t_node_a, cmd, 14);
+    CHECK(t_out[3] == RESP_CODE_OK && g_comp_screen_mode == 1u, "t4_screen_set_manual");
+
+    cmd[0] = CMD_SET_CUSTOM_VAR; memcpy(cmd + 1, "screen:on", 9);
+    send_cmd(t_node_a, cmd, 10);
+    CHECK(t_out[3] == RESP_CODE_OK && g_comp_screen_mode == 0u, "t4_screen_set_on");
+
+    cmd[0] = CMD_SET_CUSTOM_VAR; memcpy(cmd + 1, "screen:0", 8);
+    send_cmd(t_node_a, cmd, 9);
+    CHECK(t_out[3] == RESP_CODE_OK && g_comp_screen_mode == 2u, "t4_screen_set_0");
+
+    cmd[0] = CMD_SET_CUSTOM_VAR; memcpy(cmd + 1, "screen:1", 8);
+    send_cmd(t_node_a, cmd, 9);
+    CHECK(t_out[3] == RESP_CODE_OK && g_comp_screen_mode == 0u, "t4_screen_set_1");
+
+    /* Repeater CLI get/set screen */
+    CHECK_EQ(g_rptr_screen_mode, 0u, "t4_rptr_screen_def");
+    u32 rn = mc_repeater_cli(t_node_r, (const u8 *)"get screen", 10, t_out, 64);
+    CHECK_EQ(rn, 6u, "t4_rptr_get_auto_len");
+    CHECK_MEM(t_out, "> auto", 6, "t4_rptr_get_auto_val");
+
+    rn = mc_repeater_cli(t_node_r, (const u8 *)"set screen off", 14, t_out, 64);
+    CHECK(rn >= 2u && g_rptr_screen_mode == 2u, "t4_rptr_set_off");
+    rn = mc_repeater_cli(t_node_r, (const u8 *)"set screen manual", 17, t_out, 64);
+    CHECK(rn >= 2u && g_rptr_screen_mode == 1u, "t4_rptr_set_manual");
+    rn = mc_repeater_cli(t_node_r, (const u8 *)"set screen auto", 15, t_out, 64);
+    CHECK(rn >= 2u && g_rptr_screen_mode == 0u, "t4_rptr_set_auto");
+
     t_pass("companion_v14_commands_sign_contacts_cli");
 }
 

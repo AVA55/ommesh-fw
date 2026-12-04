@@ -55,9 +55,12 @@
 .equ GPS_UTC_EPOCH,             12
 .equ GPS_UTC_VALID,             26
 .equ UI_STRUCT_SIZE,            32
+.equ UI_LIT_UNTIL,              8
 .equ UI_TIMEOUT,                12
+.equ UI_SCREEN_MODE,            20
 .equ UI_PAGE_CNT,               22
 .equ UI_ROLE,                   23
+.equ UI_MANUAL_OFF,             30
 
 .equ NVM_ARENA_SIZE,            16384   /* 4 x 4KB sectors (pair + ring log) */
 .equ OTA_SLOT_SIZE,             16384   /* 4 x 4KB sectors (staging/rollback) */
@@ -570,6 +573,7 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     la      t0, .Lrep_ui_state
     li      t1, 60000
     sw      t1, UI_TIMEOUT(t0)
+    sw      t1, UI_LIT_UNTIL(t0)
     li      t1, 4
     sb      t1, UI_PAGE_CNT(t0)
     li      t1, MC_ADV_TYPE_REPEATER
@@ -1188,7 +1192,26 @@ app_main:
     call    mc_ui_render
 
 .Lrep_chk_sec:
-    lw      a0, NODE_OFF_UPTIME_MS(s0)
+    la      t2, g_rptr_screen_dirty
+    lbu     t3, 0(t2)
+    beqz    t3, 1f
+    sb      zero, 0(t2)
+    la      t2, g_rptr_screen_mode
+    lbu     t3, 0(t2)
+    la      t4, .Lrep_ui_state
+    sb      t3, UI_SCREEN_MODE(t4)
+    li      t5, 1
+    beq     t3, t5, 2f
+    sb      zero, UI_MANUAL_OFF(t4)
+    li      t5, 60000
+    lw      t6, NODE_OFF_UPTIME_MS(s0)
+    add     t6, t6, t5
+    bnez    t6, 3f; li t6, 1
+3:  sw      t6, UI_LIT_UNTIL(t4)
+    j       1f
+2:  sb      t5, UI_MANUAL_OFF(t4)
+    sw      zero, UI_LIT_UNTIL(t4)
+1:  lw      a0, NODE_OFF_UPTIME_MS(s0)
     sub     t0, a0, s4
     li      t1, 1000
     bltu    t0, t1, .Lrep_rtc_ok

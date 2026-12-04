@@ -161,8 +161,12 @@ g_comp_ota_owners:      .space 128
     .global g_comp_tz_sec
     .global g_comp_ui_show_clock
     .global g_comp_ts_dirty
+    .global g_comp_screen_mode
+    .global g_comp_screen_dirty
 g_comp_tz_sec:          .word 0
 g_comp_ui_show_clock:   .byte 0
+g_comp_screen_mode:     .byte 0
+g_comp_screen_dirty:    .byte 0
 g_comp_ts_dirty:        .byte 0
     .align 4
 
@@ -185,6 +189,9 @@ g_comp_ts_dirty:        .byte 0
 .Lcli_off:              .asciz "off"
 .Lcli_ok:               .asciz "OK"
 .Lcli_unknown:          .asciz "Unknown command"
+.Lcv_def_auto:          .asciz "screen:auto,gps:0,tz:0"
+.Lcv_def_manual:        .asciz "screen:manual,gps:0,tz:0"
+.Lcv_def_off:           .asciz "screen:off,gps:0,tz:0"
 
 .Lcpk_name:             .asciz "name="
 .Lcpk_freq:             .asciz "freq="
@@ -1810,7 +1817,15 @@ mc_companion_handle_frame:
 .Lcmd_get_custom_vars:
     movi    a8, RESP_CODE_CUSTOM_VARS; s8i a8, a7, 0
     movi    a8, g_comp_custom_vars
-    movi    a9, 0
+    l8ui    a9, a8, 0
+    bnez    a9, 3f
+    movi    a9, g_comp_screen_mode; l8ui a9, a9, 0
+    movi    a8, .Lcv_def_auto
+    beqi    a9, 0, 3f
+    movi    a8, .Lcv_def_manual
+    beqi    a9, 1, 3f
+    movi    a8, .Lcv_def_off
+3:  movi    a9, 0
 1:  movi    a10, 127; bgeu a9, a10, 2f
     add     a10, a8, a9; l8ui a10, a10, 0; beqz a10, 2f
     addi    a11, a7, 1; add a11, a11, a9; s8i a10, a11, 0
@@ -1826,6 +1841,25 @@ mc_companion_handle_frame:
     call8   comp_memcpy
     XLEA    a9, sp, 340; l32i a8, a9, 0
     movi    a10, g_comp_custom_vars; add a10, a10, a8; movi a11, 0; s8i a11, a10, 0
+    /* Parse "screen:<auto|on|1|manual|off|0>" into g_comp_screen_mode + g_comp_screen_dirty */
+    movi    a9, 8; bltu a8, a9, .Lcmd_ok
+    movi    a10, g_comp_custom_vars
+    l8ui    a11, a10, 0; movi a12, 's'; bne a11, a12, .Lcmd_ok
+    l8ui    a11, a10, 1; movi a12, 'c'; bne a11, a12, .Lcmd_ok
+    l8ui    a11, a10, 6; movi a12, ':'; bne a11, a12, .Lcmd_ok
+    l8ui    a11, a10, 7
+    movi    a13, 0
+    movi    a12, 'a'; beq a11, a12, 2f
+    movi    a12, '1'; beq a11, a12, 2f
+    movi    a12, 'm'; bne a11, a12, 3f; movi a13, 1; j 2f
+3:  movi    a12, '0'; bne a11, a12, 4f; movi a13, 2; j 2f
+4:  movi    a12, 'o'; bne a11, a12, .Lcmd_ok
+    l8ui    a11, a10, 8
+    movi    a12, 'n'; beq a11, a12, 2f
+    movi    a12, 'f'; bne a11, a12, .Lcmd_ok
+    movi    a13, 2
+2:  movi    a10, g_comp_screen_mode;  s8i a13, a10, 0
+    movi    a10, g_comp_screen_dirty; movi a13, 1; s8i a13, a10, 0
     j       .Lcmd_ok
 
 .Lcmd_get_advert_path:

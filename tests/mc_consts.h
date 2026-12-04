@@ -512,11 +512,13 @@
 #define CRASH_FLASH_ERR                  (8)
 
 /* === From include/ui_consts.inc === */
-#define UI_COMP_PAGES                    (6)
+#define UI_COMP_PAGES                    (7)
 #define UI_RPTR_PAGES                    (5)
-#define UI_PAGE_OTA_STATUS               (6)
-#define UI_PAGE_BLE_PIN                  (7)
-#define UI_PAGE_OTA_PROMPT               (8)
+#define UI_PAGE_COMP_OTA                 (5)
+#define UI_PAGE_COMP_ADV                 (6)
+#define UI_PAGE_OTA_STATUS               (7)
+#define UI_PAGE_BLE_PIN                  (8)
+#define UI_PAGE_OTA_PROMPT               (9)
 #define UI_ACTION_OTA_ACCEPT             (0x81)
 #define UI_ACTION_OTA_REJECT             (0x82)
 #define UI_HOME_AFTER_MS                 (60000)

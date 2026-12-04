@@ -10,7 +10,7 @@
 
     .balign 4
 .Lui_comp_titles:
-    .word   .Lt_c_home, .Lt_c_msg_w, .Lt_c_near, .Lt_c_rad, .Lt_c_gps, .Lt_c_adv
+    .word   .Lt_c_home, .Lt_c_msg_w, .Lt_c_near, .Lt_c_rad, .Lt_c_gps, .Lt_c_ota, .Lt_c_adv
 .Lui_rptr_titles:
     .word   .Lt_r_home, .Lt_r_near, .Lt_r_traf, .Lt_c_rad, .Lt_r_pwr
 
@@ -19,6 +19,7 @@
 .Lt_c_near:         .asciz "Рядом"
 .Lt_c_rad:          .asciz "Радио"
 .Lt_c_gps:          .asciz "GPS"
+.Lt_c_ota:          .asciz "OTA"
 .Lt_c_adv:          .asciz "Анонс"
 .Lt_r_home:         .asciz "Репитер"
 .Lt_r_near:         .asciz "Соседи"
@@ -66,6 +67,7 @@
 .Ls_adv_fsub:       .asciz "flood · сеть"
 .Ls_act_gps:        .asciz "Выкл GPS"
 .Ls_act_gps_on:     .asciz "Вкл GPS"
+.Ls_act_ota_chk:    .asciz "Проверить"
 .Ls_act_send:       .asciz "Отправить"
 .Ls_act_ble_win:    .asciz "Окно BLE"
 .Ls_lbl_rx:         .asciz "RX"

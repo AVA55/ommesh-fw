@@ -49,9 +49,13 @@
 .equ GPS_UTC_EPOCH,             12
 .equ GPS_UTC_VALID,             26
 .equ UI_STRUCT_SIZE,            32
+.equ UI_LIT_UNTIL,              8
 .equ UI_TIMEOUT,                12
+.equ UI_SCREEN_MODE,            20
+.equ UI_PAGE_IDX,               21
 .equ UI_PAGE_CNT,               22
 .equ UI_ROLE,                   23
+.equ UI_MANUAL_OFF,             30
 
 .equ NVM_ARENA_SIZE,            16384   /* 4 x 4KB sectors */
 .equ OTA_SLOT_SIZE,             16384   /* 4 x 4KB sectors */
@@ -501,7 +505,8 @@ g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
     la      t0, .Lcmp_ui_state
     li      t1, 60000
     sw      t1, UI_TIMEOUT(t0)
-    li      t1, 4
+    sw      t1, UI_LIT_UNTIL(t0)
+    li      t1, 7
     sb      t1, UI_PAGE_CNT(t0)
     li      t1, MC_ADV_TYPE_CHAT
     sb      t1, UI_ROLE(t0)
@@ -888,13 +893,51 @@ app_main:
     la      a0, .Lcmp_ui_state
     call    mc_ui_btn_event
     beqz    a0, .Lcmp_chk_sec
-    la      a0, .Lcmp_ui_state
+    li      t0, 3
+    bne     a0, t0, 2f
+    la      t1, .Lcmp_ui_state
+    lbu     t0, UI_PAGE_IDX(t1)
+    li      t2, 5
+    bne     t0, t2, 1f
+    la      a0, .Lcmp_ota_sess
+    li      a1, REQ_TYPE_OTA_INFO
+    li      a2, 0
+    li      a3, 0
+    la      a4, (.Lcmp_out_frame + 4)
+    li      a5, 255
+    call    mc_ota_handle_req
+    j       2f
+1:  li      t2, 6
+    bne     t0, t2, 2f
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    ori     t0, t0, NODE_FLAG_ADVERT_PENDING
+    sh      t0, NODE_OFF_FLAGS(s0)
+2:  la      a0, .Lcmp_ui_state
     mv      a1, s0
     la      a2, .Lcmp_fb1024
     call    mc_ui_render
 
 .Lcmp_chk_sec:
-    lw      a0, NODE_OFF_UPTIME_MS(s0)
+    la      t2, g_comp_screen_dirty
+    lbu     t3, 0(t2)
+    beqz    t3, 1f
+    sb      zero, 0(t2)
+    la      t2, g_comp_screen_mode
+    lbu     t3, 0(t2)
+    la      t4, .Lcmp_ui_state
+    sb      t3, UI_SCREEN_MODE(t4)
+    li      t5, 1
+    beq     t3, t5, 2f
+    sb      zero, UI_MANUAL_OFF(t4)
+    li      t5, 60000
+    lw      t6, NODE_OFF_UPTIME_MS(s0)
+    add     t6, t6, t5
+    bnez    t6, 3f; li t6, 1
+3:  sw      t6, UI_LIT_UNTIL(t4)
+    j       1f
+2:  sb      t5, UI_MANUAL_OFF(t4)
+    sw      zero, UI_LIT_UNTIL(t4)
+1:  lw      a0, NODE_OFF_UPTIME_MS(s0)
     sub     t0, a0, s5
     li      t1, 1000
     bltu    t0, t1, .Lcmp_rtc_ok

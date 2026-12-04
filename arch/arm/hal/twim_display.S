@@ -61,6 +61,8 @@ disp_dma_buf:
     .space 488
 disp_on_flag:
     .word 0
+disp_last_hash:
+    .word 0
 
     .text
 
@@ -263,6 +265,9 @@ hal_display_init:
     push    {r4-r5, lr}
     sub     sp, sp, #4
     ldr     r4, =board_config
+    ldr     r0, =disp_last_hash
+    movs    r1, #0
+    str     r1, [r0]
     bl      hal_twim_init
 
     ldrb    r5, [r4, #BCFG_DISP_TYPE]
@@ -316,19 +321,18 @@ hal_display_init:
     cmp     r7, #8
     blo     .Lssd_clr_page
 
-    /* Only now turn display ON (0xAF) with clean GDDRAM */
-    mov     r0, r6
-    ldr     r1, =.Lssd1306_disp_on
-    movs    r2, #2
-    bl      hal_twim_write
+    /* Leave panel OFF (0xAE, disp_on_flag=1 INITED_DARK) until first hal_display_blit_1bit */
+    ldr     r0, =disp_on_flag
+    movs    r1, #1
+    str     r1, [r0]
     pop     {r6-r7}
     b       .Ldisp_done
 
-/* Type 2: ST7789 SPI TFT (t114) */
+/* Type 2: ST7789 SPI TFT (t114) — keeps backlight OFF (P0.15 HIGH) until first frame! */
 .Ldisp_st7789:
-    ldrb    r0, [r4, #BCFG_VEXT_PIN];  movs r1, #1; bl hal_gpio_cfg_out
-    ldrb    r0, [r4, #BCFG_DISP_BUSY]; movs r1, #0; bl hal_gpio_cfg_out /* power active low */
-    ldrb    r0, [r4, #BCFG_DISP_BL];   movs r1, #0; bl hal_gpio_cfg_out /* backlight active low */
+    ldrb    r0, [r4, #BCFG_DISP_BL];   movs r1, #1; bl hal_gpio_cfg_out /* backlight OFF (active low) */
+    ldrb    r0, [r4, #BCFG_VEXT_PIN];  movs r1, #1; bl hal_gpio_cfg_out /* VEXT ON */
+    ldrb    r0, [r4, #BCFG_DISP_BUSY]; movs r1, #0; bl hal_gpio_cfg_out /* TFT power ON (active low) */
     bl      _disp_spim1_init
     movs    r0, #10; bl hal_delay_ms
     ldrb    r0, [r4, #BCFG_DISP_RST];  movs r1, #0; bl hal_gpio_write
@@ -342,7 +346,10 @@ hal_display_init:
     movs    r0, #0x3A; ldr r1, =.Lb_55; movs r2, #1; bl _disp_spi_cmd /* 16-bit */
     movs    r0, #0x36; ldr r1, =.Lb_60; movs r2, #1; bl _disp_spi_cmd /* landscape */
     movs    r0, #0x21; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* INVON */
-    movs    r0, #0x29; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* DISPON */
+    movs    r0, #0x13; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* NORON */
+    ldr     r0, =disp_on_flag
+    movs    r1, #1
+    str     r1, [r0]
     b       .Ldisp_done
 
 /* Type 3: ST7735R 160x80 SPI TFT (Heltec T096 — exact port of t096/src/tft.rs!)
@@ -381,7 +388,7 @@ hal_display_init:
     movs    r0, #0x36; ldr r1, =.Lb_a8; movs r2, #1; bl _disp_spi_cmd /* MY|MV|BGR landscape */
     movs    r0, #0x13; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* NORON */
     ldr     r0, =disp_on_flag
-    movs    r1, #0
+    movs    r1, #1
     str     r1, [r0]
     b       .Ldisp_done
 
@@ -398,6 +405,9 @@ hal_display_init:
     movs    r0, #0x11; ldr r1, =.Lb_03; movs r2, #1; bl _disp_spi_cmd /* data entry */
     movs    r0, #0x3C; ldr r1, =.Lb_05; movs r2, #1; bl _disp_spi_cmd /* border white */
     movs    r0, #0x18; ldr r1, =.Lb_80; movs r2, #1; bl _disp_spi_cmd /* temp sensor */
+    ldr     r0, =disp_on_flag
+    movs    r1, #1
+    str     r1, [r0]
 
 .Ldisp_done:
     add     sp, sp, #4
@@ -418,10 +428,23 @@ hal_display_init:
     .type hal_display_blit_1bit, %function
     .thumb_func
 hal_display_blit_1bit:
+    cmp     r0, #0
+    beq     hal_display_off
     push    {r4-r11, lr}
     sub     sp, sp, #12
     mov     r4, r0                  /* fb1024 */
     ldr     r5, =board_config
+    ldrb    r0, [r5, #BCFG_DISP_TYPE]
+    cmp     r0, #0; beq .Lblit_done
+    cmp     r0, #5; bhi .Lblit_done
+
+    /* Wake & re-initialize display hardware cleanly if previously powered off (disp_on_flag == 0) */
+    ldr     r6, =disp_on_flag
+    ldr     r1, [r6]
+    cmp     r1, #0
+    bne     1f
+    bl      hal_display_init
+1:
     ldrb    r0, [r5, #BCFG_DISP_TYPE]
     cmp     r0, #2; beq .Lblit_st7789
     cmp     r0, #3; beq .Lblit_st7735
@@ -429,7 +452,27 @@ hal_display_blit_1bit:
     cmp     r0, #5; beq .Lblit_epd250
     cmp     r0, #1; bne .Lblit_done
 
-    /* Type 1: SSD1306 128x64 I2C OLED */
+    /* Type 1: SSD1306 128x64 I2C OLED — skip I2C transfer if already lit & frame unchanged */
+    ldr     r1, =0x811C9DC5
+    ldr     r2, =0x01000193
+    mov     r3, #1024
+2:  subs    r3, r3, #1
+    ldrb    r12, [r4, r3]
+    eor     r1, r1, r12
+    mul     r1, r1, r2
+    cmp     r3, #0
+    bne     2b
+    orr     r1, r1, #1
+    ldr     r6, =disp_on_flag
+    ldr     r0, [r6]
+    ldr     r7, =disp_last_hash
+    cmp     r0, #2
+    bne     3f
+    ldr     r0, [r7]
+    cmp     r0, r1
+    beq     .Lblit_done
+3:  str     r1, [r7]
+
     ldrb    r6, [r5, #BCFG_DISP_I2C_ADDR]
     movs    r7, #0
 .Lblit_ssd_pg:
@@ -462,6 +505,17 @@ hal_display_blit_1bit:
     adds    r7, r7, #1
     cmp     r7, #8
     blo     .Lblit_ssd_pg
+
+    ldr     r7, =disp_on_flag
+    ldr     r0, [r7]
+    cmp     r0, #2
+    beq     .Lblit_done
+    mov     r0, r6
+    ldr     r1, =.Lssd1306_disp_on
+    movs    r2, #2
+    bl      hal_twim_write
+    movs    r0, #2
+    str     r0, [r7]
     b       .Lblit_done
 
     /* Type 2: ST7789 240x135 RGB565 TFT (Heltec T114: X_OFF=40, Y_OFF=52) */
@@ -507,11 +561,11 @@ hal_display_blit_1bit:
 
     ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #1; bl hal_gpio_write
 
-    /* On first frame, turn panel ON (0x29) and backlight ON (active low)! */
+    /* On first frame after init/wake, turn panel ON (0x29) and backlight ON (active low)! */
     ldr     r6, =disp_on_flag
     ldr     r0, [r6]
-    cmp     r0, #0; bne .Lblit_done
-    movs    r0, #1; str r0, [r6]
+    cmp     r0, #2; beq .Lblit_done
+    movs    r0, #2; str r0, [r6]
     movs    r0, #0x29; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
     ldrb    r0, [r5, #BCFG_DISP_BL]; movs r1, #0; bl hal_gpio_write
     b       .Lblit_done
@@ -528,6 +582,40 @@ hal_display_blit_1bit:
     movs    r10, #32                /* 32 B/row */
 
 .Lblit_epd_stream:
+    /* Pre-hash E-Paper bands in RAM so unchanged 1 Hz ticks never flash E-Paper */
+    ldr     r4, =0x811C9DC5
+    movs    r6, #0
+    ldr     r7, =disp_dma_buf
+.Lblit_epd_hash:
+    subs    r11, r9, r6
+    cmp     r11, #8; it hi; movhi r11, #8
+    mov     r0, r8; mov r1, r6; mov r2, r11; mov r3, r7
+    bl      mc_ui_render_last_band
+    mul     r1, r11, r10
+    ldr     r2, =0x01000193
+1:  subs    r1, r1, #1
+    ldrb    r3, [r7, r1]
+    eor     r4, r4, r3
+    mul     r4, r4, r2
+    cmp     r1, #0
+    bne     1b
+    adds    r6, r6, r11
+    cmp     r6, r9
+    blo     .Lblit_epd_hash
+
+    orr     r4, r4, #1
+    ldr     r6, =disp_on_flag
+    ldr     r0, [r6]
+    ldr     r7, =disp_last_hash
+    cmp     r0, #2
+    bne     2f
+    ldr     r0, [r7]
+    cmp     r0, r4
+    beq     .Lblit_done
+2:  str     r4, [r7]
+    movs    r0, #2
+    str     r0, [r6]
+
     movs    r0, #0x4E; ldr r1, =.Lepd_zero2; movs r2, #1; bl _disp_spi_cmd
     movs    r0, #0x4F; ldr r1, =.Lepd_zero2; movs r2, #2; bl _disp_spi_cmd
 
@@ -562,6 +650,76 @@ hal_display_blit_1bit:
 
 
 /* ----------------------------------------------------------------------------
+ * void hal_display_off()
+ * Powers down / blanks panel & backlight when screen timeout expires or mode=off:
+ *   - Type 1 (SSD1306 OLED):  0xAE Display OFF over TWIM0
+ *   - Type 2 (ST7789 T114):   BL off (HIGH), 0x28 DISPOFF, 0x10 SLPIN, power off (HIGH)
+ *   - Type 3 (ST7735 T096):   BL off (HIGH), 0x28 DISPOFF, 0x10 SLPIN
+ *   - Type 4/5 (SSD168x EPD): frontlight off (LOW if present), 0x10 0x01 deep sleep
+ * ---------------------------------------------------------------------------- */
+    .global hal_display_off
+    .type hal_display_off, %function
+    .thumb_func
+hal_display_off:
+    ldr     r0, =disp_on_flag
+    ldr     r1, [r0]
+    cmp     r1, #0
+    beq     .Ldoff_ret
+    push    {r4-r5, lr}
+    movs    r1, #0
+    str     r1, [r0]
+    ldr     r0, =disp_last_hash
+    str     r1, [r0]
+
+    ldr     r4, =board_config
+    ldrb    r5, [r4, #BCFG_DISP_TYPE]
+    cmp     r5, #1; beq .Ldoff_ssd1306
+    cmp     r5, #2; beq .Ldoff_st7789
+    cmp     r5, #3; beq .Ldoff_st7735
+    cmp     r5, #4; beq .Ldoff_epd
+    cmp     r5, #5; beq .Ldoff_epd
+    pop     {r4-r5, pc}
+
+.Ldoff_ssd1306:
+    ldrb    r0, [r4, #BCFG_DISP_I2C_ADDR]
+    ldr     r1, =.Lssd1306_disp_off
+    movs    r2, #2
+    bl      hal_twim_write
+    pop     {r4-r5, pc}
+
+.Ldoff_st7789:
+    ldrb    r0, [r4, #BCFG_DISP_BL];   movs r1, #1; bl hal_gpio_write
+    movs    r0, #0x28; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
+    movs    r0, #0x10; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
+    ldrb    r0, [r4, #BCFG_DISP_BUSY]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_DISP_CS];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_DISP_DC];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_DISP_RST];  movs r1, #0; bl hal_gpio_write
+    pop     {r4-r5, pc}
+
+.Ldoff_st7735:
+    ldrb    r0, [r4, #BCFG_DISP_BL];   movs r1, #1; bl hal_gpio_write
+    movs    r0, #0x28; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
+    movs    r0, #0x10; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
+    ldrb    r0, [r4, #BCFG_DISP_CS];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_DISP_RST];  movs r1, #0; bl hal_gpio_write
+    pop     {r4-r5, pc}
+
+.Ldoff_epd:
+    ldrb    r0, [r4, #BCFG_DISP_BL]
+    cmp     r0, #0xFF
+    beq     1f
+    movs    r1, #0
+    bl      hal_gpio_cfg_out
+1:  movs    r0, #0x10; ldr r1, =.Lb_01; movs r2, #1; bl _disp_spi_cmd
+    pop     {r4-r5, pc}
+
+.Ldoff_ret:
+    bx      lr
+    .size hal_display_off, . - hal_display_off
+
+
+/* ----------------------------------------------------------------------------
  * void hal_display_status(const u8 *text, u32 len)
  * ---------------------------------------------------------------------------- */
     .global hal_display_status
@@ -579,6 +737,8 @@ hal_display_status:
     .byte 0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6
 .Lssd1306_disp_on:
     .byte 0x00, 0xAF                /* Display ON (issued only after GDDRAM clear, #20) */
+.Lssd1306_disp_off:
+    .byte 0x00, 0xAE                /* Display OFF */
 .Lssd1306_zero_row:
     .byte 0x40                      /* control byte: GDDRAM data */
     .fill 128, 1, 0x00
@@ -604,4 +764,5 @@ hal_display_status:
 .Lb_a8: .byte 0xA8
 .Lb_05: .byte 0x05
 .Lb_03: .byte 0x03
+.Lb_01: .byte 0x01
 .Lb_80: .byte 0x80

@@ -37,18 +37,27 @@ extern u32 mc_ui_render_last_band(u32 mode, u32 y0, u32 y1, u8 *buf);
 extern u32 mc_ui_render(void *ui, void *node, u32 now_ms, u8 *fb);
 static void ui_set_mode(u8 *ui, u32 mode)  { ui[0] = (u8)mode; }
 static void ui_set_page(u8 *ui, u32 page)  { ui[1] = (u8)page; }
+static u32  ui_get_page(const u8 *ui)      { return ui[1]; }
+static void ui_set_lit_until(u8 *ui, u32 ms) { wr_le32(ui + 8, ms); }
+static void ui_set_manual_off(u8 *ui, u32 v) { ui[16] = (u8)v; }
 static void ui_set_role(u8 *ui, u8 *node, u32 role) { (void)ui; node[NODE_OFF_ROLE] = (u8)role; }
 static u32  ui_call_render(u8 *ui, u8 *node, u32 ms, u8 *fb)  { return mc_ui_render(ui, node, ms, fb); }
 #elif defined(ARCH_RV32)
 extern u32 mc_ui_render(void *ui, void *node, u8 *fb);
 static void ui_set_mode(u8 *ui, u32 mode)  { ui[20] = (u8)mode; }
 static void ui_set_page(u8 *ui, u32 page)  { ui[21] = (u8)page; }
+static u32  ui_get_page(const u8 *ui)      { return ui[21]; }
+static void ui_set_lit_until(u8 *ui, u32 ms) { wr_le32(ui + 8, ms); }
+static void ui_set_manual_off(u8 *ui, u32 v) { ui[30] = (u8)v; }
 static void ui_set_role(u8 *ui, u8 *node, u32 role) { ui[23] = (u8)role; node[NODE_OFF_ROLE] = (u8)role; }
-static u32  ui_call_render(u8 *ui, u8 *node, u32 ms, u8 *fb)  { (void)ms; return mc_ui_render(ui, node, fb); }
+static u32  ui_call_render(u8 *ui, u8 *node, u32 ms, u8 *fb)  { wr_le32(ui + 24, ms); return mc_ui_render(ui, node, fb); }
 #else /* ARCH_XTENSA */
 extern u32 mc_ui_render(void *ui, void *node, u32 now_ms, u8 *fb);
 static void ui_set_mode(u8 *ui, u32 mode)  { wr_le32(ui + 20, mode); }
 static void ui_set_page(u8 *ui, u32 page)  { wr_le32(ui + 12, page); }
+static u32  ui_get_page(const u8 *ui)      { return rd_le32(ui + 12); }
+static void ui_set_lit_until(u8 *ui, u32 ms) { wr_le32(ui + 24, ms); }
+static void ui_set_manual_off(u8 *ui, u32 v) { ui[38] = (u8)v; }
 static void ui_set_role(u8 *ui, u8 *node, u32 role) { wr_le32(ui + 32, role); node[NODE_OFF_ROLE] = (u8)role; }
 static u32  ui_call_render(u8 *ui, u8 *node, u32 ms, u8 *fb)  { return mc_ui_render(ui, node, ms, fb); }
 #endif
@@ -152,6 +161,32 @@ int test_main(void) {
     CHECK(t_fnv1a(t_surf, 64800) != h_gps0, "gps_fix_differs_from_search");
     t_pass("ui_mock_free_gps_tft");
 
+    /* 3b. Companion OTA Tab (page 5 of 7: idle status + hold action + all 5 surfaces) */
+    reset_all();
+    ui_set_mode(t_ui, 1); /* MANUAL lit */
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    ui_set_page(t_ui, UI_PAGE_COMP_OTA);
+    CHECK(ui_call_render(t_ui, t_node, 1000, t_fb1) != 0, "comp_ota_tab_oled");
+    CHECK(t_popcount_buf(t_fb1, 1024) >= 160, "comp_ota_tab_pixels");
+    u32 h_ota_tab = t_fnv1a(t_fb1, 1024);
+
+    ui_set_page(t_ui, UI_PAGE_COMP_ADV);
+    CHECK(ui_call_render(t_ui, t_node, 1000, t_fb2) != 0, "comp_adv_tab_oled");
+    CHECK(t_fnv1a(t_fb2, 1024) != h_ota_tab, "comp_ota_differs_from_adv");
+
+    ui_set_page(t_ui, UI_PAGE_COMP_OTA);
+    CHECK_EQ(ui_call_btn(t_ui, 3, MC_ADV_TYPE_CHAT, 1100), UI_PAGE_COMP_OTA + 1, "comp_ota_hold_action");
+    CHECK_EQ(ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 1200), 0, "comp_ota_next_to_adv");
+    CHECK_EQ(ui_call_btn(t_ui, 3, MC_ADV_TYPE_CHAT, 1300), UI_PAGE_COMP_ADV + 1, "comp_adv_hold_action");
+    CHECK_EQ(ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 1400), 0, "comp_adv_wraps_to_home");
+    CHECK_EQ(ui_call_btn(t_ui, 3, MC_ADV_TYPE_CHAT, 1500), 1, "comp_home_hold_action");
+
+    ui_set_page(t_ui, UI_PAGE_COMP_OTA);
+    for (u32 m = 0; m < 5; m++) {
+        CHECK(ui_call_surface(t_ui, t_node, 1600, t_surf, m) != 0, "comp_ota_tab_all_surfaces");
+    }
+    t_pass("ui_comp_ota_tab_carousel_and_surfaces");
+
     /* 4. OTA Request Prompt Modal (Auto-wake from UI_MODE_OFF + Hold=Accept + Click=Cancel) */
     reset_all();
     ui_set_mode(t_ui, 2); /* UI_MODE_OFF */
@@ -210,6 +245,46 @@ int test_main(void) {
     mc_ui_render_last_band(1, 40, 40, t_surf + 12800);
     CHECK_EQ(t_fnv1a(t_surf, 25600), h_full, "tft_160x80_band_parity");
     t_pass("ui_5_surfaces_and_band_streaming_parity");
+
+    /* 7. Screen Auto 60s Timeout + Wake Without Advancing Page + Timed Manual Mode */
+    reset_all();
+    ui_set_mode(t_ui, 0); /* UI_MODE_AUTO */
+    ui_set_page(t_ui, 0);
+    ui_set_lit_until(t_ui, 60000);
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+
+    CHECK(ui_call_render(t_ui, t_node, 0, t_fb1) != 0, "auto_lit_at_0");
+    CHECK(ui_call_render(t_ui, t_node, 59999, t_fb1) != 0, "auto_lit_at_59999");
+    CHECK_EQ(ui_call_render(t_ui, t_node, 60000, t_fb1), 0, "auto_dark_at_60000");
+
+    /* First click on dark screen wakes for 60s WITHOUT advancing page_idx */
+    ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 70000);
+    CHECK_EQ(ui_get_page(t_ui), 0u, "auto_wake_keeps_page");
+    CHECK(ui_call_render(t_ui, t_node, 70000, t_fb1) != 0, "auto_lit_after_wake");
+    CHECK(ui_call_render(t_ui, t_node, 129999, t_fb1) != 0, "auto_lit_before_re_expire");
+    CHECK_EQ(ui_call_render(t_ui, t_node, 130000, t_fb1), 0, "auto_dark_at_130000");
+
+    /* Wake again, then click while lit -> advances page_idx to 1 */
+    ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 140000);
+    CHECK_EQ(ui_get_page(t_ui), 0u, "auto_wake2_keeps_page");
+    ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 140500);
+    CHECK_EQ(ui_get_page(t_ui), 1u, "auto_click_while_lit_advances");
+
+    /* Timed MANUAL mode: initially dark (manual_off=1), wakes for 60s on click, then dark */
+    reset_all();
+    ui_set_mode(t_ui, 1); /* UI_MODE_MANUAL */
+    ui_set_manual_off(t_ui, 1);
+    ui_set_lit_until(t_ui, 0);
+    ui_set_page(t_ui, 0);
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+
+    CHECK_EQ(ui_call_render(t_ui, t_node, 1000, t_fb1), 0, "manual_starts_dark");
+    ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 2000);
+    CHECK_EQ(ui_get_page(t_ui), 0u, "manual_wake_keeps_page");
+    CHECK(ui_call_render(t_ui, t_node, 2000, t_fb1) != 0, "manual_lit_at_2000");
+    CHECK(ui_call_render(t_ui, t_node, 61999, t_fb1) != 0, "manual_lit_at_61999");
+    CHECK_EQ(ui_call_render(t_ui, t_node, 62000, t_fb1), 0, "manual_dark_at_62000");
+    t_pass("ui_auto_60s_timeout_and_manual_wake");
 
     t_puts("=== ALL UI + OTA TESTS PASSED ===\n");
     return 0;

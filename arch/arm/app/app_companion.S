@@ -31,7 +31,13 @@
     .equ FLASH_LOG_BYTES,       16384
     .equ BLE_OFF_PRNG_STATE,    76
     .equ UI_INTENT_NEXT,        1
+    .equ UI_OFF_MODE,           0
+    .equ UI_OFF_WAKING,         2
     .equ UI_OFF_UNREAD,         3
+    .equ UI_OFF_LIT_UNTIL,      8
+    .equ UI_OFF_MANUAL_OFF,     16
+    .equ BTN_OFF_IS_DOWN,       8
+    .equ UI_SCREEN_TIMEOUT_MS,  60000
 
     .bss
     .align 3
@@ -71,6 +77,7 @@ g_telem_buf:    .space 128
 g_ota_work_buf: .space 147456
 g_ota_apply_len:.word 0
 g_comp_reply_link: .word 0          /* 0 = USB serial, 1 = BLE NUS */
+g_comp_msg_lit: .word 0
     .global g_nrf_sim_flash_ptr
 g_nrf_sim_flash_ptr: .word 0
     .global g_nrf_sim_rebooted
@@ -582,6 +589,95 @@ _comp_send_push:
     bl      sd_ble_send_frame
 1:  pop     {r4-r5, pc}
 
+/* Sync g_comp_screen_mode / message wake -> g_ui_st, render UI, and blit OR power off display */
+    .type _comp_refresh_ui, %function
+    .thumb_func
+_comp_refresh_ui:
+    push    {r4-r5, lr}
+    mov     r4, r0                  /* now_ms */
+    ldr     r5, =g_ui_st
+
+    ldr     r0, =g_comp_screen_dirty
+    ldrb    r1, [r0]
+    cmp     r1, #0
+    beq     .Lcru_chk_msg
+    movs    r1, #0
+    strb    r1, [r0]
+
+    ldr     r0, =g_comp_screen_mode
+    ldrb    r1, [r0]
+    ldr     r2, =board_config
+    ldrb    r2, [r2, #BCFG_DISP_TYPE]
+    cmp     r1, #2
+    beq     .Lcru_set_off
+    cmp     r1, #1
+    beq     .Lcru_set_man
+    /* Auto (0): E-Paper (type >= 4) stays always-on; OLED/TFT (1..3) wakes for 60s */
+    cmp     r2, #4
+    bhs     .Lcru_set_epd_auto
+    movs    r1, #0
+    strb    r1, [r5, #UI_OFF_MODE]
+    strb    r1, [r5, #UI_OFF_MANUAL_OFF]
+    strb    r1, [r5, #UI_OFF_WAKING]
+    ldr     r1, =UI_SCREEN_TIMEOUT_MS
+    adds    r1, r4, r1
+    str     r1, [r5, #UI_OFF_LIT_UNTIL]
+    b       .Lcru_chk_msg
+.Lcru_set_epd_auto:
+    movs    r1, #1
+    strb    r1, [r5, #UI_OFF_MODE]
+    movs    r1, #0
+    strb    r1, [r5, #UI_OFF_MANUAL_OFF]
+    str     r1, [r5, #UI_OFF_LIT_UNTIL]
+    b       .Lcru_chk_msg
+.Lcru_set_man:
+    movs    r1, #1
+    strb    r1, [r5, #UI_OFF_MODE]
+    strb    r1, [r5, #UI_OFF_MANUAL_OFF]
+    movs    r1, #0
+    str     r1, [r5, #UI_OFF_LIT_UNTIL]
+    strb    r1, [r5, #UI_OFF_WAKING]
+    b       .Lcru_chk_msg
+.Lcru_set_off:
+    movs    r1, #2
+    strb    r1, [r5, #UI_OFF_MODE]
+    movs    r1, #0
+    str     r1, [r5, #UI_OFF_LIT_UNTIL]
+
+.Lcru_chk_msg:
+    ldr     r0, =g_ui_msg_count
+    ldr     r1, [r0]
+    ldr     r2, =g_comp_msg_lit
+    ldr     r3, [r2]
+    cmp     r1, r3
+    beq     .Lcru_render
+    str     r1, [r2]
+    ldr     r0, =g_comp_screen_mode
+    ldrb    r0, [r0]
+    cmp     r0, #0
+    bne     .Lcru_render
+    ldrb    r0, [r5, #UI_OFF_MODE]
+    cmp     r0, #0
+    bne     .Lcru_render
+    ldr     r0, =UI_SCREEN_TIMEOUT_MS
+    adds    r0, r4, r0
+    str     r0, [r5, #UI_OFF_LIT_UNTIL]
+
+.Lcru_render:
+    mov     r0, r5
+    ldr     r1, =g_node_state
+    mov     r2, r4
+    ldr     r3, =g_ui_fb
+    bl      mc_ui_render
+    cmp     r0, #0
+    beq     .Lcru_off
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
+    pop     {r4-r5, pc}
+.Lcru_off:
+    bl      hal_display_off
+    pop     {r4-r5, pc}
+
 /* Sync dynamic BLE PIN / advertised name after Companion command */
     .type _comp_sync_ble_cfg, %function
     .thumb_func
@@ -679,15 +775,7 @@ _comp_dispatch_frame:
     tst     r1, #15
     bne     13f
 12: bl      hal_millis
-    mov     r2, r0
-    ldr     r0, =g_ui_st
-    ldr     r1, =g_node_state
-    ldr     r3, =g_ui_fb
-    bl      mc_ui_render
-    cmp     r0, #0
-    beq     13f
-    ldr     r0, =g_ui_fb
-    bl      hal_display_blit_1bit
+    bl      _comp_refresh_ui
 13: pop     {r0}
     cmp     r0, #0
     beq     .Lcdf_done
@@ -746,6 +834,11 @@ _comp_dispatch_frame:
     mov     r0, r5
     bl      _comp_send_reply
     bl      _comp_sync_ble_cfg
+    ldr     r0, =g_comp_screen_dirty
+    ldrb    r0, [r0]
+    cbz     r0, .Lcdf_done
+    bl      hal_millis
+    bl      _comp_refresh_ui
     b       .Lcdf_done
 
 .Lcdf_wrap:
@@ -1177,18 +1270,12 @@ app_main:
     str     r1, [r0]
 1:
 
-    /* Set UI_MODE_MANUAL (always lit) and blit initial Companion Home screen */
-    ldr     r0, =g_ui_st
+    /* Sync ScreenMode::Auto (60s timeout on OLED/TFT, always-on on E-Paper) & blit Home screen */
+    ldr     r0, =g_comp_screen_dirty
     movs    r1, #1
-    strb    r1, [r0, #0]
+    strb    r1, [r0]
     bl      hal_millis
-    mov     r2, r0
-    ldr     r0, =g_ui_st
-    mov     r1, r4
-    ldr     r3, =g_ui_fb
-    bl      mc_ui_render
-    ldr     r0, =g_ui_fb
-    bl      hal_display_blit_1bit
+    bl      _comp_refresh_ui
 
     /* Init SX1262 & start RX */
     add     r0, r4, #NODE_OFF_RADIO
@@ -1265,13 +1352,8 @@ app_main:
     beq     .Lcomp_chk_bonds_save
     movs    r1, #0
     str     r1, [r0]
-    ldr     r0, =g_ui_st
-    mov     r1, r4
-    mov     r2, r6
-    ldr     r3, =g_ui_fb
-    bl      mc_ui_render
-    ldr     r0, =g_ui_fb
-    bl      hal_display_blit_1bit
+    mov     r0, r6
+    bl      _comp_refresh_ui
 
 .Lcomp_chk_bonds_save:
     /* Persist newly paired BLE LESC bonds to 0x8A000/0x8B000 mirror AND CompBlob::Bonds (+0x8000/+0x9000) */
@@ -1336,28 +1418,77 @@ app_main:
     bl      hal_gpio_read
     eor     r1, r0, #1
     ldr     r0, =g_ui_btn
+    ldrb    r3, [r0, #BTN_OFF_IS_DOWN]
+    push    {r1, r3}
     mov     r2, r6
     bl      mc_ui_btn_event
+    pop     {r1, r3}
     cmp     r0, #0
+    bne     .Lcomp_btn_act
+    /* Button-down edge on a dark screen wakes it immediately (without advancing page on release) */
+    cmp     r1, #0
     beq     .Lcomp_1hz
+    cmp     r3, #0
+    bne     .Lcomp_1hz
+    ldr     r2, =g_ui_st
+    ldrb    r3, [r2, #UI_OFF_MODE]
+    cmp     r3, #2
+    beq     .Lcomp_1hz
+    cmp     r3, #1
+    beq     .Lcomp_btn_wman
+    ldr     r3, [r2, #UI_OFF_LIT_UNTIL]
+    cmp     r6, r3
+    blo     .Lcomp_1hz
+    b       .Lcomp_btn_wake
+.Lcomp_btn_wman:
+    ldrb    r3, [r2, #UI_OFF_MANUAL_OFF]
+    cmp     r3, #0
+    bne     .Lcomp_btn_wake
+    ldr     r3, [r2, #UI_OFF_LIT_UNTIL]
+    cmp     r3, #0
+    beq     .Lcomp_1hz
+    cmp     r6, r3
+    blo     .Lcomp_1hz
+.Lcomp_btn_wake:
+    movs    r3, #1
+    strb    r3, [r2, #UI_OFF_WAKING]
+    movs    r3, #0
+    strb    r3, [r2, #UI_OFF_MANUAL_OFF]
+    ldr     r3, =UI_SCREEN_TIMEOUT_MS
+    adds    r3, r6, r3
+    str     r3, [r2, #UI_OFF_LIT_UNTIL]
+    mov     r0, r6
+    bl      _comp_refresh_ui
+    b       .Lcomp_1hz
+.Lcomp_btn_act:
     mov     r1, r0
     ldr     r0, =g_ui_st
     movs    r2, #MC_ADV_TYPE_CHAT
     mov     r3, r6
     bl      mc_ui_handle_intent
-    cmp     r0, #6                  /* Long-press on page 5 (АДВЕРТ) -> send Self-Advert! */
+    cmp     r0, #6                  /* Long-press on page 5 (OTA -> "Проверить"): apply staged OTA or probe OTA info */
     bne     1f
+    bl      _comp_apply_ota_if_ready
+    sub     sp, sp, #8
+    ldr     r0, =g_frm_out
+    str     r0, [sp, #0]
+    movs    r0, #255
+    str     r0, [sp, #4]
+    ldr     r0, =g_ota_sess
+    movs    r1, #REQ_TYPE_OTA_INFO
+    movs    r2, #0
+    movs    r3, #0
+    bl      mc_ota_handle_req
+    add     sp, sp, #8
+    b       2f
+1:  cmp     r0, #7                  /* Long-press on page 6 (Анонс) -> send Self-Advert! */
+    bne     2f
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     orr     r0, r0, #0x0100
     strh    r0, [r4, #NODE_OFF_FLAGS]
-1:
-    ldr     r0, =g_ui_st
-    mov     r1, r4
-    mov     r2, r6
-    ldr     r3, =g_ui_fb
-    bl      mc_ui_render
-    ldr     r0, =g_ui_fb
-    bl      hal_display_blit_1bit
+2:
+    mov     r0, r6
+    bl      _comp_refresh_ui
 
 .Lcomp_1hz:
     ldr     r1, =g_last_sec_ms
@@ -1406,16 +1537,9 @@ app_main:
 
 .Lcomp_1hz_ui:
 .Lcomp_do_ui:
-    /* Render Companion UI (sensors_gps_ui.S tracks g_ui_msg_seen vs g_ui_msg_count for UI_OFF_UNREAD) */
-    ldr     r0, =g_ui_st
-    mov     r1, r4
-    mov     r2, r6
-    ldr     r3, =g_ui_fb
-    bl      mc_ui_render
-    cmp     r0, #0
-    beq     .Lcomp_poll_rx
-    ldr     r0, =g_ui_fb
-    bl      hal_display_blit_1bit
+    /* Render Companion UI (auto-off after 60s on OLED/TFT; unread tracked via g_ui_msg_seen) */
+    mov     r0, r6
+    bl      _comp_refresh_ui
 
 .Lcomp_poll_rx:
     ldr     r0, =g_radio_buf
@@ -1511,15 +1635,8 @@ app_main:
     bl      _comp_send_push
 
 .Lcl_rx_ui:
-    ldr     r0, =g_ui_st
-    mov     r1, r4
-    mov     r2, r6
-    ldr     r3, =g_ui_fb
-    bl      mc_ui_render
-    cmp     r0, #0
-    beq     .Lcl_chk_auto_ack
-    ldr     r0, =g_ui_fb
-    bl      hal_display_blit_1bit
+    mov     r0, r6
+    bl      _comp_refresh_ui
 
 .Lcl_chk_auto_ack:
     ldr     r7, =g_ack_pkt
@@ -1698,17 +1815,14 @@ app_main:
     strh    r0, [r4, #NODE_OFF_FLAGS]
 1:  ldr     r1, =g_comp_ts_dirty
     ldrb    r0, [r1]
+    ldr     r2, =g_comp_screen_dirty
+    ldrb    r3, [r2]
+    orrs    r0, r0, r3
     cbz     r0, 2f
     movs    r0, #0
     strb    r0, [r1]
-    ldr     r0, =g_ui_st
-    mov     r1, r4
-    mov     r2, r6
-    ldr     r3, =g_ui_fb
-    bl      mc_ui_render
-    cbz     r0, 2f
-    ldr     r0, =g_ui_fb
-    bl      hal_display_blit_1bit
+    mov     r0, r6
+    bl      _comp_refresh_ui
 2:
     /* 1. Live radio retune (CMD_SET_RADIO_PARAMS / CMD_SET_RADIO_TX_POWER) */
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
