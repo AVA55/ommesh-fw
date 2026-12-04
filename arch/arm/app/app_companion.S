@@ -69,6 +69,7 @@ g_telem_buf:    .space 128
     .balign 4
 g_ota_work_buf: .space 163840
 g_ota_apply_len:.word 0
+g_comp_reply_link: .word 0          /* 0 = USB serial, 1 = BLE NUS */
     .global g_nrf_sim_flash_ptr
 g_nrf_sim_flash_ptr: .word 0
     .global g_nrf_sim_rebooted
@@ -474,6 +475,7 @@ _comp_apply_ota_if_ready:
     movs    r0, #120
     bl      hal_delay_ms
     bl      hal_usbd_poll
+    bl      sd_ble_stop
     adds    r0, r5, #3
     bic     r0, r0, #3
     bl      _sram_nvmc_apply_comp
@@ -550,6 +552,71 @@ _comp_tx_packet:
     pop     {r4-r6, pc}
 
 
+/* Send v14-wrapped frame r0 (total len r1 = 3 + plen) to active request link (USB or BLE NUS) */
+    .type _comp_send_reply, %function
+    .thumb_func
+_comp_send_reply:
+    ldr     r2, =g_comp_reply_link
+    ldr     r2, [r2]
+    cmp     r2, #0
+    beq     1f
+    cmp     r1, #3
+    bls     2f
+    adds    r0, r0, #3
+    subs    r1, r1, #3
+    b       sd_ble_send_frame
+1:  b       hal_serial_write
+2:  bx      lr
+
+/* Broadcast async push frame r0 (total len r1 = 3 + plen) to BOTH USB and BLE NUS */
+    .type _comp_send_push, %function
+    .thumb_func
+_comp_send_push:
+    push    {r4-r5, lr}
+    mov     r4, r0
+    mov     r5, r1
+    bl      hal_serial_write
+    cmp     r5, #3
+    bls     1f
+    adds    r0, r4, #3
+    subs    r1, r5, #3
+    bl      sd_ble_send_frame
+1:  pop     {r4-r5, pc}
+
+/* Sync dynamic BLE PIN / advertised name after Companion command */
+    .type _comp_sync_ble_cfg, %function
+    .thumb_func
+_comp_sync_ble_cfg:
+    push    {r4, lr}
+    ldr     r4, =g_comp_pin_dirty
+    ldr     r0, [r4]
+    cmp     r0, #0
+    beq     2f
+    movs    r0, #0
+    str     r0, [r4]
+    ldr     r0, =g_comp_ble_pin
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     1f
+    ldr     r1, =g_node_state
+    ldrb    r1, [r1, #NODE_OFF_BOARD_ID]
+    cmp     r1, #BOARD_PROMICRO
+    it      eq
+    ldreq   r0, =123456
+1:  bl      sd_ble_set_pin
+2:
+    ldr     r4, =g_comp_name_dirty
+    ldr     r0, [r4]
+    cmp     r0, #0
+    beq     3f
+    movs    r0, #0
+    str     r0, [r4]
+    ldr     r0, =g_node_state
+    add     r0, r0, #NODE_OFF_NAME
+    movs    r1, #0
+    bl      sd_ble_update_name
+3:  pop     {r4, pc}
+
 /* Dispatch received binary frame g_frm_in[0 .. need+3) */
     .type _comp_dispatch_frame, %function
     .thumb_func
@@ -587,7 +654,7 @@ _comp_dispatch_frame:
     strb    r1, [r5, #2]
     adds    r1, r0, #3
     mov     r0, r5
-    bl      hal_serial_write
+    bl      _comp_send_reply
     bl      _comp_apply_ota_if_ready
     b       .Lcdf_done
 
@@ -632,7 +699,8 @@ _comp_dispatch_frame:
     beq     .Lcdf_done
     mov     r1, r0
     mov     r0, r5
-    bl      hal_serial_write
+    bl      _comp_send_reply
+    bl      _comp_sync_ble_cfg
     b       .Lcdf_done
 
 .Lcdf_wrap:
@@ -645,7 +713,7 @@ _comp_dispatch_frame:
     strb    r1, [r5, #2]
     adds    r1, r0, #3
     mov     r0, r5
-    bl      hal_serial_write
+    bl      _comp_send_reply
 
 .Lcdf_done:
     add     sp, sp, #16
@@ -948,7 +1016,65 @@ app_main:
     bl      mc_log_append_safe
 
 .Lcomp_id_ready:
-    /* Init BLE ATT/SMP host + TRNG PRNG seed (bare-metal: no SoftDevice MWU trap) */
+    /* Bring up real 2.4 GHz BLE (Nordic UART + LESC + MCRS Bonds) via SoftDevice S140!
+     * (Safe no-op in QEMU sim or on boards without S140) */
+    ldr     r0, =g_nrf_sim_flash_ptr
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lcomp_ble_host_init
+    ldrb    r0, [r5, #BCFG_BOARD_ID]
+    cmp     r0, #BOARD_TECHO
+    beq     .Lcomp_ble_host_init
+
+    /* Load dedicated non-destructive BLE bond mirror (0x8A000 / 0x8B000) if present,
+     * ensuring bonds paired while MCRS-LNT is active survive UF2 reflashes & reboots! */
+    sub     sp, sp, #8
+    movw    r0, #256
+    str     r0, [sp, #0]
+    ldr     r0, =g_comp_flash_ops
+    ldr     r1, =0x0008A000
+    ldr     r2, =0x0008B000
+    ldr     r3, =g_plan_buf
+    bl      mc_storage_load_pair_safe
+    add     sp, sp, #8
+    cmp     r0, #50
+    blt     .Lcomp_ble_do_start
+    cmp     r0, #200
+    it      gt
+    movgt   r0, #200
+    ldr     r1, =g_comp_bonds_len
+    str     r0, [r1]
+    ldr     r1, =g_comp_bonds_buf
+    ldr     r2, =g_plan_buf
+    movs    r3, #0
+0:  cmp     r3, r0
+    bhs     .Lcomp_ble_do_start
+    ldrb    r12, [r2, r3]
+    strb    r12, [r1, r3]
+    adds    r3, r3, #1
+    b       0b
+
+.Lcomp_ble_do_start:
+    ldr     r1, =g_comp_ble_pin
+    ldr     r1, [r1]
+    cmp     r1, #0
+    bne     1f
+    ldrb    r0, [r5, #BCFG_BOARD_ID]
+    cmp     r0, #BOARD_PROMICRO
+    it      eq
+    ldreq   r1, =123456
+1:  sub     sp, sp, #8
+    movs    r0, #0
+    str     r0, [sp, #0]            /* is_ota = 0 ("MeshCore-<node_name>") */
+    add     r0, r4, #NODE_OFF_NAME
+    ldr     r2, =g_comp_bonds_buf
+    ldr     r3, =g_comp_bonds_len
+    ldr     r3, [r3]
+    bl      sd_ble_start
+    add     sp, sp, #8
+
+.Lcomp_ble_host_init:
+    /* Init BLE ATT/SMP tunnel host + TRNG PRNG seed */
     mov     r0, sp
     movs    r1, #8
     bl      hal_rng_fill
@@ -1065,20 +1191,82 @@ app_main:
 .Lcomp_loop:
     bl      hal_wdt_feed
     bl      hal_usbd_poll
+    bl      hal_millis
+    mov     r6, r0
+    str     r6, [r4, #NODE_OFF_UPTIME_MS]
+    mov     r0, r6
+    bl      sd_ble_poll
 
-    /* Stream next contact frame if CMD_GET_CONTACTS iterator is active */
-    ldr     r0, =g_frm_out
+    /* Immediate screen wakeup/redraw when BLE pairing passkey appears or clears! */
+    ldr     r0, =g_ui_ble_redraw
+    ldr     r1, [r0]
+    cmp     r1, #0
+    beq     .Lcomp_chk_bonds_save
+    movs    r1, #0
+    str     r1, [r0]
+    ldr     r0, =g_ui_st
+    mov     r1, r4
+    mov     r2, r6
+    ldr     r3, =g_ui_fb
+    bl      mc_ui_render
+    ldr     r0, =g_ui_fb
+    bl      hal_display_blit_1bit
+
+.Lcomp_chk_bonds_save:
+    /* Persist newly paired BLE LESC bonds to 0x8A000/0x8B000 mirror AND CompBlob::Bonds (+0x8000/+0x9000) */
+    sub     sp, sp, #16
+    add     r0, sp, #4
+    bl      sd_ble_take_bonds_dirty
+    cmp     r0, #0
+    beq     2f
+    str     r0, [sp, #8]            /* save byte_len */
+    ldr     r1, =g_nrf_sim_flash_ptr
+    ldr     r1, [r1]
+    cmp     r1, #0
+    bne     1f
+    ldrb    r1, [r5, #BCFG_BOARD_ID]
+    cmp     r1, #BOARD_TECHO
+    beq     1f
+    str     r0, [sp, #0]
+    ldr     r0, =g_comp_flash_ops
+    ldr     r1, =0x0008A000
+    ldr     r2, =0x0008B000
+    ldr     r3, [sp, #4]
+    bl      mc_storage_save_pair_safe
+1:  ldr     r1, =g_comp_mcrs_lent
+    ldr     r1, [r1]
+    cmp     r1, #0
+    bne     2f
+    ldr     r1, =g_comp_mcrs_base
+    ldr     r1, [r1]
+    cmp     r1, #0
+    beq     2f
+    ldr     r0, [sp, #8]
+    str     r0, [sp, #0]
+    ldr     r0, =g_comp_flash_ops
+    add     r2, r1, #0x9000
+    add     r1, r1, #0x8000
+    ldr     r3, [sp, #4]
+    bl      mc_storage_save_pair_safe
+2:  add     sp, sp, #16
+
+    /* Stream next contact frame if CMD_GET_CONTACTS iterator is active (paced to BLE TX FIFO!) */
+    ldr     r0, =g_comp_reply_link
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     2f
+    bl      sd_ble_tx_has_room
+    cmp     r0, #0
+    beq     .Lcomp_after_iter
+2:  ldr     r0, =g_frm_out
     bl      mc_companion_poll_iter_frame
     cmp     r0, #0
     beq     .Lcomp_after_iter
     mov     r1, r0
     ldr     r0, =g_frm_out
-    bl      hal_serial_write
+    bl      _comp_send_reply
 
 .Lcomp_after_iter:
-    bl      hal_millis
-    mov     r6, r0
-    str     r6, [r4, #NODE_OFF_UPTIME_MS]
 
     /* Poll user button -> Companion UI intent + render + ST7735/OLED blit */
     ldrb    r0, [r5, #BCFG_BTN_PIN]
@@ -1236,7 +1424,7 @@ app_main:
 
     mov     r1, r0
     ldr     r0, =g_frm_out
-    bl      hal_serial_write
+    bl      _comp_send_push
 
     /* Refresh unread count & ST7735 screen immediately on new RX event */
     ldr     r0, =g_msgq_count
@@ -1264,6 +1452,33 @@ app_main:
     bl      _comp_tx_packet
 
 .Lcomp_poll_ser:
+    /* Poll incoming over-the-air BLE NUS command frames first */
+    ldr     r0, =g_frm_in
+    adds    r0, r0, #3
+    movs    r1, #244
+    bl      sd_ble_recv_frame
+    cmp     r0, #0
+    beq     .Lcomp_poll_usb_ser
+    ldr     r1, =g_frm_in
+    movs    r2, #COMP_FRAME_IN
+    strb    r2, [r1, #0]
+    strb    r0, [r1, #1]
+    lsrs    r2, r0, #8
+    strb    r2, [r1, #2]
+    ldr     r1, =g_frm_need
+    str     r0, [r1]
+    ldr     r1, =g_comp_reply_link
+    movs    r0, #1
+    str     r0, [r1]
+    bl      _comp_dispatch_frame
+    ldr     r0, =g_msgq_count
+    ldr     r0, [r0]
+    cmp     r0, #255; it hi; movhi r0, #255
+    ldr     r1, =g_ui_st
+    strb    r0, [r1, #UI_OFF_UNREAD]
+    b       .Lcomp_poll_ser
+
+.Lcomp_poll_usb_ser:
     bl      hal_serial_read_byte
     cmp     r0, #0
     bge     .Lcomp_ser_got_byte
@@ -1344,6 +1559,8 @@ app_main:
     cmp     r12, r0
     blo     .Lcomp_poll_ser
     movs    r0, #0; str r0, [r1]
+    ldr     r1, =g_comp_reply_link
+    str     r0, [r1]
     bl      _comp_dispatch_frame
     ldr     r0, =g_msgq_count
     ldr     r0, [r0]
@@ -1429,6 +1646,7 @@ app_main:
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     tst     r0, #0x0200
     beq     .Lcomp_sleep
+    bl      sd_ble_stop
     bl      hal_reboot
 
 .Lcomp_sleep:

@@ -949,7 +949,7 @@ test_companion_57_49:
     EQ      4
     ldrb    r0, [r5, #3]
     EQ      RESP_CODE_OK
-    /* GET returns 24 + name(31) + key(16) */
+    /* GET returns 28 (RESP_CODE_DEFAULT_FLOOD_SCOPE) + name(31) + key(16) */
     movs    r0, #1;  strb r0, [r4, #1]
     movs    r0, #64; strb r0, [r4, #3]
     mov     r0, r4
@@ -957,7 +957,7 @@ test_companion_57_49:
     bl      comp
     EQ      (3 + 1 + 31 + 16)
     ldrb    r0, [r5, #3]
-    EQ      24
+    EQ      28
     adds    r0, r5, #4
     ldr     r1, =.Ls_europe
     movs    r2, #7

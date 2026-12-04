@@ -56,20 +56,57 @@ saadc_sample_buf:
     .type hal_rng_fill, %function
     .thumb_func
 hal_rng_fill:
-    push    {r4-r6, lr}
+    push    {r4-r8, lr}
     mov     r4, r0                  /* buf */
     mov     r5, r1                  /* len */
     cmp     r5, #0
     beq     .Lrng_done
 
-    /* If SoftDevice is enabled, route through sd_rand_application_vector_get */
+    /* If SoftDevice is enabled, route through sd_rand_application_vector_get in <=16B chunks,
+     * retrying while NRF_ERROR_SOC_RAND_NOT_ENOUGH_VALUES (0x2007) up to 500 ms! */
     bl      sd_is_enabled
     cmp     r0, #0
     beq     .Lrng_bare
+
+.Lrng_sd_chunk:
+    cmp     r5, #0
+    beq     .Lrng_done
+    mov     r6, r5
+    cmp     r6, #16
+    it      hi
+    movhi   r6, #16
+    bl      hal_millis
+    mov     r7, r0
+1:
     mov     r0, r4
-    mov     r1, r5
+    mov     r1, r6
     bl      sd_rand_application_vector_get
-    b       .Lrng_done
+    cmp     r0, #0
+    beq     2f
+    movw    r1, #0x2007             /* NRF_ERROR_SOC_RAND_NOT_ENOUGH_VALUES */
+    cmp     r0, r1
+    bne     3f
+    bl      hal_wdt_feed
+    bl      hal_millis
+    subs    r0, r0, r7
+    cmp     r0, #500
+    blo     1b
+3:
+    /* Fallback deterministic mix if pool starved (never leave buffer zeroed!) */
+    bl      hal_millis
+    eor     r8, r0, #0xA5
+4:  eor     r8, r8, r8, lsl #13
+    eor     r8, r8, r8, lsr #17
+    eor     r8, r8, r8, lsl #5
+    strb    r8, [r4], #1
+    subs    r5, r5, #1
+    subs    r6, r6, #1
+    bne     4b
+    b       .Lrng_sd_chunk
+2:
+    add     r4, r4, r6
+    subs    r5, r5, r6
+    b       .Lrng_sd_chunk
 
 .Lrng_bare:
     ldr     r6, =NRF_RNG_BASE
@@ -100,7 +137,7 @@ hal_rng_fill:
     str     r0, [r6, #RNG_TASKS_STOP]
 
 .Lrng_done:
-    pop     {r4-r6, pc}
+    pop     {r4-r8, pc}
     .size hal_rng_fill, . - hal_rng_fill
 
 
@@ -139,6 +176,13 @@ hal_flash_read:
 hal_flash_erase_page:
     push    {r4-r5, lr}
     mov     r4, r0
+    bl      sd_is_enabled
+    cmp     r0, #0
+    beq     1f
+    mov     r0, r4
+    bl      sd_flash_erase_sync
+    pop     {r4-r5, pc}
+1:
     ldr     r5, =NRF_NVMC_BASE
     bl      _nvmc_wait_ready
     movs    r0, #2                  /* EEN = Erase Enable */
@@ -162,6 +206,15 @@ hal_flash_write:
     lsrs    r6, r2, #2              /* word count */
     cmp     r6, #0
     beq     2f
+    bl      sd_is_enabled
+    cmp     r0, #0
+    beq     3f
+    mov     r0, r4
+    mov     r1, r5
+    mov     r2, r6
+    bl      sd_flash_write_sync
+    pop     {r4-r7, pc}
+3:
     ldr     r7, =NRF_NVMC_BASE
     bl      _nvmc_wait_ready
     movs    r0, #1                  /* WEN = Write Enable */

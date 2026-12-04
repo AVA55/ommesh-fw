@@ -71,10 +71,11 @@
     .equ USBD_EPOUT2_MAXCNT,        0x72C
     .equ USBD_ERRATA199_OFF,        0xC1C   /* 0x40027C1C: 0x82 during DMA */
 
-    /* NVIC for USBD IRQ 39 (ISER1/ICER1/ICPR1 bit 7) */
+    /* NVIC for USBD IRQ 39 (ISER1/ICER1/ICPR1 bit 7, IPR byte +39 = 0xE000E427) */
     .equ NVIC_ISER1,                0xE000E104
     .equ NVIC_ICER1,                0xE000E184
     .equ NVIC_ICPR1,                0xE000E284
+    .equ NVIC_IPR_USBD,             0xE000E427  /* Priority P2 = 0x40 (SoftDevice-safe!) */
     .equ USBD_IRQ_BIT,              (1 << 7)
 
     /* USBD INTEN mask: USBRESET(0) | EP0DATADONE(10) | USBEVENT(22) | EP0SETUP(23) | EPDATA(24) */
@@ -174,11 +175,12 @@ _usbd_enable:
     ldr     r4, =NRF_USBD_BASE
     ldr     r5, =NRF_POWER_BASE
 
-    /* 1. Check VBUS detect (bit 0) ONLY — OUTPUTRDY (bit 1) only asserts
-     *    AFTER USBD->ENABLE = 1 powers up the 3.3V USB PHY LDO! */
-    ldr     r0, [r5, #POWER_USBREGSTATUS]
+    /* 1. Check VBUS detect (bit 0) via SoftDevice-safe helper — OUTPUTRDY (bit 1)
+     *    only asserts AFTER USBD->ENABLE = 1 powers up the 3.3V USB PHY LDO! */
+    bl      sd_usbregstatus_get
     tst     r0, #1
     beq     .Lue_done
+    bl      sd_ensure_usb_hfclk
 
     /* 2. Mask USBD NVIC IRQ first */
     ldr     r0, =NVIC_ICER1
@@ -234,7 +236,10 @@ _usbd_enable:
 
     bl      _usbd_errata_post_enable
 
-    /* Enable USBD interrupts and NVIC IRQ 39 BEFORE attaching D+ pull-up */
+    /* Set USBD IRQ 39 priority = P2 (0x40, SoftDevice-safe!) and enable NVIC BEFORE D+ pull-up */
+    ldr     r0, =NVIC_IPR_USBD
+    movs    r1, #0x40
+    strb    r1, [r0]
     ldr     r0, =USBD_INTEN_MASK
     str     r0, [r4, #USBD_INTENSET]
     ldr     r0, =NVIC_ICPR1
@@ -245,12 +250,12 @@ _usbd_enable:
     dsb
 
     /* 5. Wait for 3.3V USB regulator OUTPUTRDY (bit 1) now that USBD is enabled */
-    ldr     r1, =2000000
+    ldr     r5, =2000000
 5:
-    ldr     r0, [r5, #POWER_USBREGSTATUS]
+    bl      sd_usbregstatus_get
     tst     r0, #2
     bne     6f
-    subs    r1, r1, #1
+    subs    r5, r5, #1
     bne     5b
 6:
     /* Mark active and connect D+ pullup -> Windows enumerates immediately! */
@@ -844,6 +849,8 @@ hal_enter_uf2_bootloader:
     movs    r0, #0
     str     r0, [r4, #USBD_USBPULLUP]
     str     r0, [r4, #USBD_ENABLE]
+    /* Gracefully disconnect active BLE link & disable SoftDevice before GPREGRET UF2 reset */
+    bl      sd_ble_stop
     ldr     r0, =NRF_POWER_BASE
     movs    r1, #DFU_MAGIC_UF2_RESET
     str     r1, [r0, #POWER_GPREGRET]
@@ -882,9 +889,8 @@ hal_usbd_poll:
     ldr     r1, [r0]
     cmp     r1, #0
     bne     2f
-    ldr     r0, =NRF_POWER_BASE
-    ldr     r1, [r0, #POWER_USBREGSTATUS]
-    tst     r1, #1
+    bl      sd_usbregstatus_get
+    tst     r0, #1
     beq     2f
     bl      _usbd_enable
 2:
@@ -965,8 +971,11 @@ hal_serial_write:
     b       .Lsw_done
 
 .Lsw_start_dma:
-    /* Critical section (~2 us) protects Erratum 199 register from USBD ISR */
-    cpsid   i
+    /* Critical section (~2 us) masks app IRQs (P2+ via BASEPRI=0x40) without
+     * masking SoftDevice radio/timer IRQs (P0/P1)! */
+    movs    r0, #0x40
+    msr     basepri, r0
+    isb
     ldr     r0, =usbd_ep2in_ready
     movs    r1, #0
     str     r1, [r0]
@@ -991,7 +1000,7 @@ hal_serial_write:
     str     r0, [r6, #USBD_EVENTS_ENDEPIN2]
     str     r0, [r6, #USBD_ERRATA199_OFF]
     dsb
-    cpsie   i
+    msr     basepri, r0
 
     add     r4, r4, r7
     sub     r5, r5, r7

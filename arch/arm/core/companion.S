@@ -18,10 +18,33 @@
     .include "meshcore_consts.inc"
 
     .equ CMD_REMOVE_CONTACT_ID,        15
+    .equ CMD_EXPORT_CONTACT_ID,        17
+    .equ CMD_HAS_CONNECTION,           28
+    .equ CMD_LOGOUT,                   29
+    .equ CMD_SET_DEVICE_PIN,           37
     .equ CMD_SET_OTHER_PARAMS,         38
+    .equ CMD_SEND_TELEMETRY_REQ,       39
+    .equ CMD_GET_CUSTOM_VARS,          40
+    .equ CMD_SET_CUSTOM_VAR,           41
+    .equ CMD_GET_ADVERT_PATH,          42
+    .equ CMD_GET_TUNING_PARAMS,        43
+    .equ CMD_SET_FLOOD_SCOPE_KEY,      54
+    .equ CMD_GET_STATS,                56
+    .equ CMD_SET_AUTOADD_CONFIG,       58
+    .equ CMD_GET_AUTOADD_CONFIG,       59
+    .equ CMD_GET_ALLOWED_REPEAT_FREQ,  60
+    .equ CMD_SET_PATH_HASH_MODE,       61
     .equ CMD_SET_DEFAULT_FLOOD_SCOPE,  63
     .equ CMD_GET_DEFAULT_FLOOD_SCOPE,  64
-    .equ RESP_CODE_DEFAULT_FLOOD_SCOPE, 24
+    .equ CMD_RUN_CLI_COMMAND,          66
+    .equ RESP_CODE_CUSTOM_VARS,        21
+    .equ RESP_CODE_TUNING_PARAMS,      23
+    .equ RESP_CODE_STATS_V14,          24
+    .equ RESP_CODE_AUTOADD_CFG,        25
+    .equ RESP_CODE_REPEAT_FREQ,        26
+    .equ RESP_CODE_DEFAULT_FLOOD_SCOPE, 28
+    .equ RESP_CODE_CLI_REPLY,          29
+    .equ PUSH_CODE_TELEM_RESP,         0x8B
 
     .equ COMP_MAX_CHANNELS,            16
     .equ COMP_CHAN_STRIDE,             68   /* +0 used(1), +1 hash(1), +2 pad(2), +4 name(32), +36 secret(32) */
@@ -66,6 +89,25 @@ g_comp_tx_pkt:          .space PKT_STRUCT_SIZE
 g_last_msg_from:        .space 32
     .global g_last_msg_text
 g_last_msg_text:        .space 64
+
+    .balign 4
+    .global g_comp_ble_pin
+g_comp_ble_pin:         .word 0
+    .global g_comp_pin_dirty
+g_comp_pin_dirty:       .word 0
+    .global g_comp_name_dirty
+g_comp_name_dirty:      .word 0
+    .global g_comp_mcrs_base
+g_comp_mcrs_base:      .word 0
+    .global g_comp_mcrs_lent
+g_comp_mcrs_lent:      .word 0
+    .global g_comp_bonds_len
+g_comp_bonds_len:       .word 0
+    .global g_comp_bonds_buf
+g_comp_bonds_buf:       .space 200
+g_comp_autoadd_cfg:     .byte 0
+g_comp_autoadd_hops:    .byte 64
+    .balign 4
 
     .section .text.comp_helpers, "ax", %progbits
 
@@ -577,6 +619,32 @@ mc_companion_handle_frame:
     beq     .Lcmp_ok
     cmp     r0, #CMD_SET_TUNING_PARAMS
     beq     .Lcmp_ok
+    cmp     r0, #CMD_RESET_PATH
+    beq     .Lcmd_reset_path
+    cmp     r0, #CMD_HAS_CONNECTION
+    beq     .Lcmp_ok
+    cmp     r0, #CMD_LOGOUT
+    beq     .Lcmp_ok
+    cmp     r0, #CMD_SET_DEVICE_PIN
+    beq     .Lcmd_set_pin
+    cmp     r0, #CMD_GET_CUSTOM_VARS
+    beq     .Lcmd_get_custom_vars
+    cmp     r0, #CMD_SET_CUSTOM_VAR
+    beq     .Lcmp_ok
+    cmp     r0, #CMD_GET_TUNING_PARAMS
+    beq     .Lcmd_get_tuning
+    cmp     r0, #CMD_SET_FLOOD_SCOPE_KEY
+    beq     .Lcmp_ok
+    cmp     r0, #CMD_GET_STATS
+    beq     .Lcmd_get_stats
+    cmp     r0, #CMD_SET_AUTOADD_CONFIG
+    beq     .Lcmd_set_autoadd
+    cmp     r0, #CMD_GET_AUTOADD_CONFIG
+    beq     .Lcmd_get_autoadd
+    cmp     r0, #CMD_GET_ALLOWED_REPEAT_FREQ
+    beq     .Lcmd_get_repeat_freq
+    cmp     r0, #CMD_SET_PATH_HASH_MODE
+    beq     .Lcmp_ok
     cmp     r0, #CMD_SET_ADVERT_LATLON
     beq     .Lcmd_set_latlon
     cmp     r0, #CMD_REBOOT
@@ -585,6 +653,14 @@ mc_companion_handle_frame:
     beq     .Lcmd_set_flood_scope
     cmp     r0, #CMD_GET_DEFAULT_FLOOD_SCOPE
     beq     .Lcmd_get_flood_scope
+    cmp     r0, #CMD_EXPORT_CONTACT_ID
+    beq     .Lcmd_export_contact
+    cmp     r0, #CMD_SEND_TELEMETRY_REQ
+    beq     .Lcmd_send_telem
+    cmp     r0, #CMD_GET_ADVERT_PATH
+    beq     .Lcmp_err_notfound
+    cmp     r0, #CMD_RUN_CLI_COMMAND
+    beq     .Lcmd_cli_cmd
     cmp     r0, #MCRS_OPCODE
     beq     .Lcmd_mcrs
 
@@ -612,8 +688,15 @@ mc_companion_handle_frame:
     bl      _cmp_put8
     movs    r0, #COMP_MAX_CHANNELS
     bl      _cmp_put8
-    ldr     r0, =123456             /* default BLE PIN */
-    bl      _cmp_put32
+    ldr     r0, =g_comp_ble_pin
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     2f
+    ldrb    r1, [r4, #NODE_OFF_BOARD_ID]
+    cmp     r1, #BOARD_PROMICRO
+    it      eq
+    ldreq   r0, =123456
+2:  bl      _cmp_put32
     ldr     r0, =.Ls_cmp_build
     movs    r1, #12
     bl      _cmp_put_padded
@@ -1041,6 +1124,9 @@ mc_companion_handle_frame:
 .Lsn_end:
     movs    r6, #0
     strb    r6, [r3, r0]
+    ldr     r1, =g_comp_name_dirty
+    movs    r0, #1
+    str     r0, [r1]
     b       .Lcmp_ok
 
 /* --- CMD_SET_RADIO_PARAMS (11) --- */
@@ -1389,12 +1475,219 @@ mc_companion_handle_frame:
     bl      _cmp_put8
     ldr     r0, =g_comp_scope_name
     ldrb    r1, [r0, #0]
-    cbz     r1, .Lcmp_finish
+    cmp     r1, #0
+    beq     .Lcmp_finish
     movs    r1, #31
     bl      _cmp_put_padded
     ldr     r0, =g_comp_scope_key
     movs    r1, #16
     bl      _cmp_put_bytes
+    b       .Lcmp_finish
+    .ltorg
+
+/* --- CMD_RESET_PATH (13): [13, pub32] -> reset out_path_len = 0xFF --- */
+.Lcmd_reset_path:
+    cmp     r6, #33
+    blo     .Lcmp_err_arg
+    ldr     r2, =g_comp_contact_cnt
+    ldr     r2, [r2]
+    ldr     r3, =g_comp_contacts
+    movs    r12, #0
+1:  cmp     r12, r2
+    bhs     .Lcmp_ok
+    movs    r0, #0
+2:  adds    r1, r5, #1
+    ldrb    r1, [r1, r0]
+    push    {r2}
+    ldrb    r2, [r3, r0]
+    cmp     r1, r2
+    pop     {r2}
+    bne     3f
+    adds    r0, r0, #1
+    cmp     r0, #32
+    blo     2b
+    movs    r0, #0xFF
+    strb    r0, [r3, #66]
+    b       .Lcmp_ok
+3:  add     r3, r3, #COMP_CONT_STRIDE
+    adds    r12, r12, #1
+    b       1b
+
+/* --- CMD_SET_DEVICE_PIN (37): [37, pin_le32] --- */
+.Lcmd_set_pin:
+    cmp     r6, #5
+    blo     .Lcmp_err_arg
+    adds    r0, r5, #1
+    bl      _cmp_get_u32
+    cmp     r0, #0
+    beq     1f
+    ldr     r1, =100000
+    cmp     r0, r1
+    blo     .Lcmp_err_arg
+    ldr     r1, =999999
+    cmp     r0, r1
+    bhi     .Lcmp_err_arg
+1:  ldr     r1, =g_comp_ble_pin
+    str     r0, [r1]
+    ldr     r1, =g_comp_pin_dirty
+    movs    r0, #1
+    str     r0, [r1]
+    b       .Lcmp_ok
+
+/* --- CMD_GET_CUSTOM_VARS (40) -> [21, "gps:0,screen:manual,led:1"] --- */
+.Lcmd_get_custom_vars:
+    movs    r0, #RESP_CODE_CUSTOM_VARS
+    bl      _cmp_put8
+    ldr     r0, =.Ls_custom_vars
+    movs    r1, #25
+    bl      _cmp_put_bytes
+    b       .Lcmp_finish
+
+/* --- CMD_GET_TUNING_PARAMS (43) -> [23, rx_delay_le32, airtime_le32] --- */
+.Lcmd_get_tuning:
+    movs    r0, #RESP_CODE_TUNING_PARAMS
+    bl      _cmp_put8
+    movs    r0, #0
+    bl      _cmp_put32
+    movs    r0, #0
+    bl      _cmp_put32
+    b       .Lcmp_finish
+
+/* --- CMD_GET_STATS (56): [56, type] -> [24, type, ...] --- */
+.Lcmd_get_stats:
+    cmp     r6, #2
+    blo     .Lcmp_err_arg
+    ldrb    r5, [r5, #1]
+    cmp     r5, #2
+    bhi     .Lcmp_err_arg
+    movs    r0, #RESP_CODE_STATS_V14
+    bl      _cmp_put8
+    mov     r0, r5
+    bl      _cmp_put8
+    cmp     r5, #0
+    beq     .Lst_core
+    cmp     r5, #1
+    beq     .Lst_radio
+    /* STATS_TYPE_PACKETS (2): 7 x u32 LE */
+    ldr     r0, [r4, #NODE_OFF_RX_COUNT];  bl _cmp_put32
+    ldr     r0, [r4, #NODE_OFF_TX_COUNT];  bl _cmp_put32
+    ldr     r0, [r4, #NODE_OFF_TX_COUNT];  bl _cmp_put32
+    movs    r0, #0;                        bl _cmp_put32
+    ldr     r0, [r4, #NODE_OFF_RX_COUNT];  bl _cmp_put32
+    movs    r0, #0;                        bl _cmp_put32
+    ldr     r0, [r4, #NODE_OFF_ERR_COUNT]; bl _cmp_put32
+    b       .Lcmp_finish
+.Lst_core:
+    ldrh    r0, [r4, #NODE_OFF_BATT_MV];   bl _cmp_put16
+    ldr     r0, [r4, #NODE_OFF_UPTIME_MS]
+    movw    r1, #1000
+    udiv    r0, r0, r1
+    bl      _cmp_put32
+    movs    r0, #0;                        bl _cmp_put16
+    movs    r0, #0;                        bl _cmp_put8
+    b       .Lcmp_finish
+.Lst_radio:
+    movw    r0, #0xFF90                    /* -112 dBm i16 */
+    bl      _cmp_put16
+    movs    r0, #0xAA                      /* -86 dBm */
+    bl      _cmp_put8
+    ldrb    r0, [r4, #(NODE_OFF_NEIGHBORS + 36)]
+    bl      _cmp_put8
+    movs    r0, #0;                        bl _cmp_put32
+    movs    r0, #0;                        bl _cmp_put32
+    b       .Lcmp_finish
+
+/* --- CMD_SET_AUTOADD_CONFIG (58) & CMD_GET_AUTOADD_CONFIG (59) --- */
+.Lcmd_set_autoadd:
+    cmp     r6, #2
+    blo     .Lcmp_err_arg
+    ldrb    r0, [r5, #1]
+    ldr     r1, =g_comp_autoadd_cfg
+    strb    r0, [r1]
+    cmp     r6, #3
+    blo     .Lcmp_ok
+    ldrb    r0, [r5, #2]
+    cmp     r0, #64; it hi; movhi r0, #64
+    ldr     r1, =g_comp_autoadd_hops
+    strb    r0, [r1]
+    b       .Lcmp_ok
+
+.Lcmd_get_autoadd:
+    movs    r0, #RESP_CODE_AUTOADD_CFG
+    bl      _cmp_put8
+    ldr     r0, =g_comp_autoadd_cfg;  ldrb r0, [r0]; bl _cmp_put8
+    ldr     r0, =g_comp_autoadd_hops; ldrb r0, [r0]; bl _cmp_put8
+    b       .Lcmp_finish
+
+/* --- CMD_GET_ALLOWED_REPEAT_FREQ (60) --- */
+.Lcmd_get_repeat_freq:
+    movs    r0, #RESP_CODE_REPEAT_FREQ
+    bl      _cmp_put8
+    ldr     r0, =433000; bl _cmp_put32
+    ldr     r0, =435000; bl _cmp_put32
+    ldr     r0, =868000; bl _cmp_put32
+    ldr     r0, =870000; bl _cmp_put32
+    ldr     r0, =902000; bl _cmp_put32
+    ldr     r0, =928000; bl _cmp_put32
+    b       .Lcmp_finish
+
+/* --- CMD_EXPORT_CONTACT (17): self flood advert when len < 33 --- */
+.Lcmd_export_contact:
+    cmp     r6, #33
+    bhs     .Lcmp_err_notfound
+    sub     sp, sp, #528            /* Packet (264B) @ sp+0, raw[256] @ sp+264 */
+    mov     r0, r4
+    mov     r1, sp
+    bl      mc_advert_build_packet
+    mov     r0, sp
+    add     r1, sp, #264
+    bl      mc_packet_encode
+    cmp     r0, #0
+    ble     1f
+    mov     r5, r0
+    movs    r0, #RESP_CODE_EXPORT_CONTACT
+    bl      _cmp_put8
+    add     r0, sp, #264
+    mov     r1, r5
+    bl      _cmp_put_bytes
+    add     sp, sp, #528
+    b       .Lcmp_finish
+1:  add     sp, sp, #528
+    b       .Lcmp_err_notfound
+
+/* --- CMD_SEND_TELEMETRY_REQ (39): self telemetry when len == 4 --- */
+.Lcmd_send_telem:
+    cmp     r6, #4
+    bne     .Lcmp_err_notfound
+    movs    r0, #PUSH_CODE_TELEM_RESP
+    bl      _cmp_put8
+    movs    r0, #0
+    bl      _cmp_put8
+    add     r0, r4, #NODE_OFF_PUB_KEY
+    movs    r1, #6
+    bl      _cmp_put_bytes
+    movs    r0, #1                  /* LPP ch 1 */
+    bl      _cmp_put8
+    movs    r0, #116                /* LPP_VOLTAGE */
+    bl      _cmp_put8
+    ldrh    r0, [r4, #NODE_OFF_BATT_MV]
+    adds    r0, r0, #5
+    movs    r1, #10
+    udiv    r5, r0, r1
+    lsrs    r0, r5, #8
+    bl      _cmp_put8
+    mov     r0, r5
+    bl      _cmp_put8
+    b       .Lcmp_finish
+
+/* --- CMD_RUN_CLI_COMMAND (66) -> [29, "OK"] --- */
+.Lcmd_cli_cmd:
+    movs    r0, #RESP_CODE_CLI_REPLY
+    bl      _cmp_put8
+    movs    r0, #'O'
+    bl      _cmp_put8
+    movs    r0, #'K'
+    bl      _cmp_put8
     b       .Lcmp_finish
 
 /* --- MCRS_OPCODE (0x70) -> dispatch to mc_mcrs_handle_cmd --- */
@@ -2156,6 +2449,10 @@ mc_companion_load_mcrs_flash:
     movs    r2, #MCRS_ROLE_COMPANION
     strb    r2, [r0, #17]
     str     r1, [r0, #20]
+    ldr     r0, =g_comp_ble_pin;   str r1, [r0]
+    ldr     r0, =g_comp_bonds_len; str r1, [r0]
+    ldr     r0, =g_comp_mcrs_base; str r1, [r0]
+    ldr     r0, =g_comp_mcrs_lent; str r1, [r0]
 
     bl      mc_companion_init_channels
 
@@ -2314,7 +2611,7 @@ mc_companion_load_mcrs_flash:
     bl      _mfl_apply_channels
     b       .Lmfl_lnt_adv
 4:  cmp     r1, #3                  /* CompBlob::Clock */
-    bne     .Lmfl_lnt_adv
+    bne     5f
     cmp     r2, #4
     blt     .Lmfl_lnt_adv
     mov     r0, r6
@@ -2325,6 +2622,21 @@ mc_companion_load_mcrs_flash:
     it      hi
     strhi   r0, [r4, #NODE_OFF_RTC_SEC]
     b       .Lmfl_lnt_adv
+5:  cmp     r1, #4                  /* CompBlob::Bonds */
+    bne     .Lmfl_lnt_adv
+    cmp     r2, #200
+    it      hi
+    movhi   r2, #200
+    ldr     r0, =g_comp_bonds_len
+    str     r2, [r0]
+    ldr     r0, =g_comp_bonds_buf
+    movs    r1, #0
+6:  cmp     r1, r2
+    bhs     .Lmfl_lnt_adv
+    ldrb    r3, [r6, r1]
+    strb    r3, [r0, r1]
+    adds    r1, r1, #1
+    b       6b
 
 .Lmfl_lnt_contacts:
     /* Stream zero-run contacts record of ANY u16 length (even >3584B & spanning aside0->aside1!) */
@@ -2342,7 +2654,11 @@ mc_companion_load_mcrs_flash:
 
 .Lmfl_lnt_done:
     cmp     r8, #1
-    beq     .Lmfl_done
+    bne     .Lmfl_direct
+    ldr     r0, =g_comp_mcrs_lent
+    movs    r1, #1
+    str     r1, [r0]
+    b       .Lmfl_done
 
 /* ---- Step B: Direct COMPANION_REGION CompBlob + Clock Journal + MCLG ---- */
 .Lmfl_direct:
@@ -2380,6 +2696,8 @@ mc_companion_load_mcrs_flash:
     bne     .Lmfl_done
 
 .Lmfl_id_ok:
+    ldr     r0, =g_comp_mcrs_base
+    str     r9, [r0]
     mov     r0, r6
     bl      _mfl_apply_id
     movs    r8, #1
@@ -2414,6 +2732,31 @@ mc_companion_load_mcrs_flash:
     bl      _mfl_apply_channels
 
 .Lmfl_dir_layout:
+    /* 4b. CompBlob::Bonds (base + 0x8000 / +0x9000) */
+    movw    r0, #256
+    str     r0, [sp, #0]
+    mov     r0, r5
+    add     r1, r9, #0x8000
+    add     r2, r9, #0x9000
+    mov     r3, r6
+    bl      mc_storage_load_pair_safe
+    cmp     r0, #50
+    blt     .Lmfl_dir_lay2
+    cmp     r0, #200
+    it      gt
+    movgt   r0, #200
+    ldr     r1, =g_comp_bonds_len
+    str     r0, [r1]
+    ldr     r1, =g_comp_bonds_buf
+    movs    r2, #0
+1:  cmp     r2, r0
+    bhs     .Lmfl_dir_lay2
+    ldrb    r3, [r6, r2]
+    strb    r3, [r1, r2]
+    adds    r2, r2, #1
+    b       1b
+
+.Lmfl_dir_lay2:
     /* 5. CompBlob::Layout (base + 0xA000 / +0xB000): "ring" -> log at +0x14000, else +0x28000 */
     movs    r0, #32
     str     r0, [sp, #0]
@@ -2806,6 +3149,7 @@ _mfl_apply_prefs:
     ldr     r1, =.Lk_tx;        bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_tx
     ldr     r1, =.Lk_rxgain;    bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_rxgain
     ldr     r1, =.Lk_femgain;   bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_femgain
+    ldr     r1, =.Lk_pin;       bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_pin
     ldr     r1, =.Lk_ota_root;  bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_ota_root
     ldr     r1, =.Lk_ota_owner; bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_ota_owner
     b       .Lmfl_next_line
@@ -2888,6 +3232,16 @@ _mfl_apply_prefs:
     beq     .Lmfl_next_line
     ands    r0, r0, #1
     str     r0, [r7]
+    b       .Lmfl_next_line
+
+.Lmfl_k_pin:
+    movs    r1, #1
+    bl      _mfl_parse_scaled
+    ldr     r1, =999999
+    cmp     r0, r1
+    bhi     .Lmfl_next_line
+    ldr     r1, =g_comp_ble_pin
+    str     r0, [r1]
     b       .Lmfl_next_line
 
 .Lmfl_k_ota_root:
@@ -3161,5 +3515,7 @@ mc_mcrs_handle_cmd:
 .Lk_tx:         .asciz "tx="
 .Lk_rxgain:     .asciz "rxgain="
 .Lk_femgain:    .asciz "fem_rxgain="
+.Lk_pin:        .asciz "pin="
 .Lk_ota_root:   .asciz "ota_root="
 .Lk_ota_owner:  .asciz "ota_owner="
+.Ls_custom_vars:.asciz "gps:0,screen:manual,led:1"

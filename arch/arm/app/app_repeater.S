@@ -70,6 +70,7 @@ g_telem_buf:    .space 384
 g_ota_work_buf: .space 163840
 g_ota_apply_len:.word 0
 g_rptr_trial:   .word 0
+g_rptr_reply_link: .word 0
     .global g_nrf_sim_flash_ptr
 g_nrf_sim_flash_ptr: .word 0
     .global g_nrf_sim_rebooted
@@ -444,6 +445,7 @@ _rptr_apply_ota_if_ready:
     movs    r0, #120
     bl      hal_delay_ms
     bl      hal_usbd_poll
+    bl      sd_disable_if_enabled
     adds    r0, r5, #3
     bic     r0, r0, #3
     bl      _sram_nvmc_apply_rptr
@@ -637,8 +639,16 @@ _rptr_dispatch_frame:
     strb    r1, [r5, #2]
     adds    r1, r0, #3
     mov     r0, r5
-    bl      hal_serial_write
-    bl      _rptr_apply_ota_if_ready
+    ldr     r2, =g_rptr_reply_link
+    ldr     r2, [r2]
+    cmp     r2, #0
+    beq     1f
+    adds    r0, r0, #3
+    subs    r1, r1, #3
+    bl      sd_ble_send_frame
+    b       2f
+1:  bl      hal_serial_write
+2:  bl      _rptr_apply_ota_if_ready
     b       .Ldf_done
 
 .Ldf_chk_devq:
@@ -723,7 +733,15 @@ _rptr_dispatch_frame:
     strb    r1, [r5, #2]
     adds    r1, r0, #3
     mov     r0, r5
-    bl      hal_serial_write
+    ldr     r2, =g_rptr_reply_link
+    ldr     r2, [r2]
+    cmp     r2, #0
+    beq     1f
+    adds    r0, r0, #3
+    subs    r1, r1, #3
+    bl      sd_ble_send_frame
+    b       .Ldf_done
+1:  bl      hal_serial_write
 .Ldf_done:
     add     sp, sp, #16
     pop     {r4-r7, pc}
@@ -1135,6 +1153,41 @@ app_main:
     mov     r6, r0
     str     r6, [r4, #NODE_OFF_UPTIME_MS]
 
+    /* Poll BLE OTA window if active; auto-close when 300s window expires */
+    ldr     r1, =g_ble_ota_until
+    ldr     r2, [r1]
+    cmp     r2, #0
+    beq     .Lrptr_after_ble
+    subs    r3, r2, r6
+    cmp     r3, #0
+    bgt     1f
+    movs    r0, #0
+    str     r0, [r1]
+    bl      sd_ble_stop
+    b       .Lrptr_after_ble
+1:  mov     r0, r6
+    bl      sd_ble_poll
+2:  ldr     r0, =g_frm_in
+    adds    r0, r0, #3
+    movs    r1, #244
+    bl      sd_ble_recv_frame
+    cmp     r0, #0
+    beq     .Lrptr_after_ble
+    ldr     r1, =g_frm_in
+    movs    r2, #COMP_FRAME_IN
+    strb    r2, [r1, #0]
+    strb    r0, [r1, #1]
+    lsrs    r2, r0, #8
+    strb    r2, [r1, #2]
+    ldr     r1, =g_frm_need
+    str     r0, [r1]
+    ldr     r1, =g_rptr_reply_link
+    movs    r0, #1
+    str     r0, [r1]
+    bl      _rptr_dispatch_frame
+    b       2b
+.Lrptr_after_ble:
+
     /* Poll user button -> UI intent -> render */
     ldrb    r0, [r5, #BCFG_BTN_PIN]
     cmp     r0, #0xFF
@@ -1151,7 +1204,21 @@ app_main:
     movs    r2, #MC_ADV_TYPE_REPEATER
     mov     r3, r6
     bl      mc_ui_handle_intent
-    ldr     r0, =g_ui_st
+    cmp     r0, #5                  /* Long-press on Repeater page 4 ("Окно BLE") -> open BLE OTA window! */
+    bne     1f
+    sub     sp, sp, #8
+    movs    r0, #1; str r0, [sp, #0]
+    add     r0, r4, #NODE_OFF_NAME
+    ldr     r1, =123456
+    movs    r2, #0
+    movs    r3, #0
+    bl      sd_ble_start
+    add     sp, sp, #8
+    ldr     r0, =300000
+    adds    r0, r6, r0
+    ldr     r1, =g_ble_ota_until
+    str     r0, [r1]
+1:  ldr     r0, =g_ui_st
     mov     r1, r4
     mov     r2, r6
     ldr     r3, =g_ui_fb
@@ -1379,6 +1446,8 @@ app_main:
     cmp     r12, r0
     blo     .Lrptr_poll_cli
     movs    r0, #0; str r0, [r1]
+    ldr     r1, =g_rptr_reply_link
+    str     r0, [r1]
     bl      _rptr_dispatch_frame
     b       .Lrptr_poll_cli
 3:
@@ -1428,13 +1497,20 @@ app_main:
     movw    r2, #0x656C             /* "le" */
     cmp     r0, r2
     bne     1f
-    bl      sd_ble_init_hook
+    sub     sp, sp, #8
+    movs    r0, #1; str r0, [sp, #0]
+    add     r0, r4, #NODE_OFF_NAME
+    ldr     r1, =123456
+    movs    r2, #0
+    movs    r3, #0
+    bl      sd_ble_start
+    add     sp, sp, #8
     ldr     r0, =300000
     adds    r0, r6, r0
     ldr     r1, =g_ble_ota_until
     str     r0, [r1]
     ldr     r0, =.Ls_ble_open
-    movs    r1, #12
+    movs    r1, #24
     bl      hal_serial_write
     b       .Lrptr_chk_reboot
 1:
@@ -1512,6 +1588,6 @@ HardFault_Handler:
 .Ls_disp_rptr:   .asciz "MeshCore Rptr"
 .Ls_ver_rptr:    .asciz "v1.18.0-asm"
 .Ls_banner_rptr: .ascii "MeshCore ASM Repeater v1.18.0-asm\r\n"
-.Ls_ble_open:    .ascii "OK BLE 300s\n"
+.Ls_ble_open:    .ascii "OK BLE 300s PIN: 123456\n"
 .Ls_fw_conf:     .ascii "OK FW CONFIRM\n"
 .Ls_crlf:        .ascii "\r\n"

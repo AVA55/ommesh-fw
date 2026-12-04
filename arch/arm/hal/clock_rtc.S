@@ -31,6 +31,7 @@
 
     .equ NVIC_ISER0,            0xE000E100
     .equ NVIC_ICPR1,            0xE000E284
+    .equ NVIC_IPR_RTC1,         0xE000E411  /* IRQ 17 priority byte (P3 = 0x60 for SoftDevice!) */
     .equ RTC1_IRQ_BIT,          (1 << 17)
     .equ FPU_IRQ_BIT,           (1 << 6)  /* nRF52840 IRQ 38 = FPU (38 - 32 = 6) */
 
@@ -104,7 +105,11 @@ hal_clock_init:
     ldr     r0, =0x00010002         /* OVRFLW (bit 1) | COMPARE0 (bit 16) */
     str     r0, [r4, #RTC_INTENSET]
 
-    /* Enable RTC1 IRQ (17) in NVIC */
+    /* Set RTC1 IRQ (17) priority = P3 (0x60) BEFORE enabling in NVIC so SoftDevice S140
+     * never faults on an app interrupt at priority 0! */
+    ldr     r1, =NVIC_IPR_RTC1
+    movs    r0, #0x60
+    strb    r0, [r1]
     ldr     r1, =NVIC_ISER0
     mov     r0, #RTC1_IRQ_BIT
     str     r0, [r1]

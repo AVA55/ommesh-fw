@@ -783,6 +783,12 @@ sim_ms:         .word 0
 status_word:    .word 0
     .global g_fem_lna_en
 g_fem_lna_en:   .word 0
+    .global g_ui_ble_redraw
+g_ui_ble_redraw: .word 0
+    .global g_ui_ble_pin
+g_ui_ble_pin:   .word 0
+    .global g_ui_ble_pin_active
+g_ui_ble_pin_active: .word 0
 
     .section .text, "ax", %progbits
     .thumb_func
@@ -830,6 +836,15 @@ hal_gpio_read:
     .global hal_usbd_poll
     .global hal_wdt_feed
     .global sd_ble_init_hook
+    .global sd_ble_start
+    .global sd_ble_stop
+    .global sd_ble_poll
+    .global sd_ble_recv_frame
+    .global sd_ble_send_frame
+    .global sd_ble_set_pin
+    .global sd_ble_update_name
+    .global sd_ble_take_bonds_dirty
+    .global sd_disable_if_enabled
     .global hal_flash_read
     .global hal_flash_write
     .global hal_flash_erase_page
@@ -845,10 +860,25 @@ hal_sleep_wfe:
 hal_usbd_poll:
 hal_wdt_feed:
 sd_ble_init_hook:
+sd_ble_start:
+sd_ble_stop:
+sd_ble_poll:
+sd_ble_recv_frame:
+sd_ble_send_frame:
+sd_ble_set_pin:
+sd_ble_update_name:
+sd_ble_take_bonds_dirty:
+sd_disable_if_enabled:
 hal_flash_read:
 hal_flash_write:
 hal_flash_erase_page:
     movs    r0, #0
+    bx      lr
+
+    .thumb_func
+    .global sd_ble_tx_has_room
+sd_ble_tx_has_room:
+    movs    r0, #1
     bx      lr
 
     .thumb_func

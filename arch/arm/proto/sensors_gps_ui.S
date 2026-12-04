@@ -2770,6 +2770,41 @@ _fmt_bw_khz:
     movs    r1, #0; strb r1, [r0]
 1:  pop     {r4-r5, pc}
 
+/* char *_fmt_ble_pin6(char *p=r0) -> formats g_ui_ble_pin as "XXX XXX\0" */
+    .type _fmt_ble_pin6, %function
+    .thumb_func
+_fmt_ble_pin6:
+    push    {r4-r5, lr}
+    mov     r4, r0
+    ldr     r0, =g_ui_ble_pin
+    cmp     r0, #0
+    ite     ne
+    ldrne   r1, [r0]
+    moveq   r1, #0
+    ldr     r2, =1000000
+    udiv    r3, r1, r2
+    mls     r1, r3, r2, r1          /* r1 = 0..999999 */
+    movs    r2, #10
+    movs    r5, #6
+1:  udiv    r3, r1, r2
+    mls     r0, r3, r2, r1
+    adds    r0, r0, #'0'
+    mov     r1, r3
+    subs    r5, r5, #1
+    cmp     r5, #3
+    ite     hs
+    addhs   r3, r5, #1              /* indices 4, 5, 6 -> positions 4, 5, 6 */
+    movlo   r3, r5                  /* indices 0, 1, 2 -> positions 0, 1, 2 */
+    strb    r0, [r4, r3]
+    cmp     r5, #0
+    bne     1b
+    movs    r0, #' '
+    strb    r0, [r4, #3]
+    movs    r0, #0
+    strb    r0, [r4, #7]
+    adds    r0, r4, #7
+    pop     {r4-r5, pc}
+
 /* char *_fmt_volts(char *p=r0, u32 mv=r1, u32 space=r2) -> end_p ("4.05В" or "4.05 В") */
     .type _fmt_volts, %function
     .thumb_func
@@ -3456,7 +3491,11 @@ _resolve_title:
     beq     2f
     mov     r0, r12
     bx      lr
-2:  cmp     r1, #0
+2:  cmp     r2, #7
+    bne     4f
+    ldr     r0, =.Lt_ble_pin
+    bx      lr
+4:  cmp     r1, #0
     beq     3f
     cmp     r2, #6; bhs .Lrt_ota
     cmp     r3, #0
@@ -3604,6 +3643,14 @@ mc_ui_render_surface:
     strb    r1, [r0], #1; subs r2, r2, #1; b 3b
 
 .Lsrf_chk_mode:
+    /* Active BLE pairing passkey wakes screen regardless of AUTO/MANUAL/OFF! */
+    ldr     r0, =g_ui_ble_pin_active
+    cmp     r0, #0
+    beq     1f
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lsrf_is_lit
+1:
     /* Screen mode evaluation (AUTO=0, MANUAL=1, OFF=2) */
     ldrb    r0, [r4, #UI_OFF_MODE]
     cmp     r0, #UI_MODE_OFF; beq .Lsrf_dark_null
@@ -3677,12 +3724,20 @@ mc_ui_render_surface:
     strh    r1, [r9, #CV_CARDBD]
 
 .Lsrf_dispatch_class:
-    /* Determine page_count (r11) and clamp page_idx (r8) unless OTA view (alert_code==0xFE) */
+    /* Determine page_count (r11) and clamp page_idx (r8) unless BLE PIN or OTA view */
     cmp     r10, #0
     ite     ne
     movne   r11, #UI_COMP_PAGES
     moveq   r11, #UI_RPTR_PAGES
-    ldrb    r0, [r4, #UI_OFF_ALERT_CODE]
+    ldr     r0, =g_ui_ble_pin_active
+    cmp     r0, #0
+    beq     1f
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     1f
+    movs    r8, #7                  /* page 7 = BLE Pairing Passkey overlay */
+    b       .Lsrf_route_mode
+1:  ldrb    r0, [r4, #UI_OFF_ALERT_CODE]
     cmp     r0, #0xFE
     beq     .Lsrf_force_ota
     cmp     r8, r11; it hs; movhs r8, #0
@@ -3742,6 +3797,7 @@ mc_ui_render_surface:
     bl      _cv_hline
 2:
     /* Dispatch OLED Body */
+    cmp     r8, #7; beq .Loled_ble_pin
     cmp     r8, #6; beq .Loled_ota
     cmp     r10, #0; beq .Loled_rptr
 
@@ -4044,6 +4100,15 @@ mc_ui_render_surface:
     bl      _cv_kv_row
     b       .Loled_dots
 
+.Loled_ble_pin: /* OLED BLE Pairing Passkey Overlay */
+    mov     r0, r9; movs r1, #6; movs r2, #18; movs r3, #1; bl _cv_icon_ble
+    mov     r0, r9; movs r1, #26; movs r2, #17; ldr r3, =.Ls_ble_enter; bl _cv_text_fg
+    add     r0, sp, #48; bl _fmt_ble_pin6
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    mov     r0, r9; movs r1, #26; movs r2, #32; add r3, sp, #48; bl _cv_text_fg
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    b       .Lsrf_ok
+
 .Loled_dots:
     mov     r0, r9; movs r1, #60; mov r2, r8; mov r3, r11
     cmp     r2, r3; it hs; subhs r2, r3, #1
@@ -4091,6 +4156,7 @@ mc_ui_render_surface:
     movs    r0, #52; str r0, [sp, #0]
     mov     r0, r9; movs r1, #3; movs r2, #18; movs r3, #154; bl _cv_card
 
+    cmp     r8, #7; beq .Lt160_ble_pin
     cmp     r8, #6; beq .Lt160_ota
     cmp     r10, #0; beq .Lt160_rptr
     cmp     r8, #0; beq .Lt160_cp0
@@ -4287,6 +4353,18 @@ mc_ui_render_surface:
     lsrs    r1, r7, #10; bl _fmt_u32_p; ldr r1, =.Ls_sp_kb; bl _fmt_cstr
     add     r0, sp, #48; str r0, [sp, #0]; ldr r0, =.Ls_omcasm; str r0, [sp, #4]
     mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #54; bl _cv_kv_row
+    b       .Lt160_dots
+
+.Lt160_ble_pin: /* T096 160x80 RGB565 BLE Pairing Passkey Overlay */
+    mov     r0, r9; movs r1, #14; movs r2, #35; movs r3, #1; bl _cv_icon_ble
+    ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #36; movs r2, #25; ldr r3, =.Ls_ble_enter; bl _cv_text_col
+    add     r0, sp, #48; bl _fmt_ble_pin6
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #36; movs r2, #40; add r3, sp, #48; bl _cv_text_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    b       .Lsrf_ok
 
 .Lt160_dots:
     mov     r0, r9; movs r1, #74; mov r2, r8; mov r3, r11
@@ -4352,6 +4430,7 @@ mc_ui_render_surface:
     subs    r0, r7, #44; str r0, [sp, #0]
     mov     r0, r9; movs r1, #4; movs r2, #30; subs r3, r6, #8; bl _cv_card
 
+    cmp     r8, #7; beq .Llg_ble_pin
     cmp     r8, #6; beq .Llg_ota
     cmp     r10, #0; beq .Llg_rptr
     cmp     r8, #0; beq .Llg_cp0
@@ -4647,6 +4726,18 @@ mc_ui_render_surface:
     subs    r2, r6, #14
     add     r0, sp, #48; str r0, [sp, #0]; ldr r0, =.Ls_omcasm; str r0, [sp, #4]
     mov     r0, r9; movs r1, #14; movs r3, #84; bl _cv_kv_row
+    b       .Llg_dots
+
+.Llg_ble_pin: /* Large 240x135 / E-Paper BLE Pairing Passkey Overlay */
+    mov     r0, r9; movs r1, #16; movs r2, #42; movs r3, #1; bl _cv_icon_ble
+    ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #38; movs r2, #45; ldr r3, =.Ls_ble_enter; bl _cv_text_col
+    add     r0, sp, #48; bl _fmt_ble_pin6
+    movs    r0, #3; strb r0, [r9, #CV_SCALE]
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #24; movs r2, #68; add r3, sp, #48; bl _cv_text_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    b       .Lsrf_ok
 
 .Llg_dots:
     subs    r1, r7, #8
@@ -4696,6 +4787,8 @@ mc_ui_render_surface:
 .Lt_r_traf:     .asciz "Трафик"
 .Lt_r_pwr:      .asciz "Система"
 .Lt_ota:        .asciz "OTA"
+.Lt_ble_pin:    .asciz "Bluetooth · PIN"
+.Ls_ble_enter:  .asciz "Код сопряжения"
 
 .Ls_v_cyr:      .asciz "В"
 .Ls_m_cyr:      .asciz "м"
@@ -4775,6 +4868,8 @@ mc_ui_render_surface:
     .weak g_last_msg_text
     .weak g_ui_ota_done
     .weak g_ui_ota_total
+    .weak g_ui_ble_pin
+    .weak g_ui_ble_pin_active
 
 /* 5x7 ASCII Font (0x20..0x7E, 95 chars x 5 bytes, column-major, bit0=top row) */
 .Lfont_ascii_5x7:
