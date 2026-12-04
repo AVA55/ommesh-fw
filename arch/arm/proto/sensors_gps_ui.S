@@ -3531,6 +3531,118 @@ _ui_ota_info:
 .Luoi_err:
     ldr     r0, =.Ls_ota_err; pop {r4-r6, pc}
 
+/* Resolve Companion OTA tab idle/check strings:
+ * u32 _ui_ota_chk_info(const char **out_top=r0, const char **out_left=r1, const char **out_right=r2)
+ * Returns r0 = show_pill (0 while OTA_CHK_CHECKING, 1 otherwise). */
+    .type _ui_ota_chk_info, %function
+    .thumb_func
+_ui_ota_chk_info:
+    push    {r4-r6, lr}
+    movs    r3, #0
+    ldr     r4, =g_ui_ota_chk
+    cmp     r4, #0
+    it      ne
+    ldrbne  r3, [r4]
+
+    movs    r5, #0
+    ldr     r4, =g_ui_ota_src
+    cmp     r4, #0; beq 1f
+    ldrb    r6, [r4]
+    cmp     r6, #0; it ne; movne r5, r4
+1:  movs    r6, #0
+    ldr     r4, =g_ui_ota_ver
+    cmp     r4, #0; beq 2f
+    ldrb    r12, [r4]
+    cmp     r12, #0; it ne; movne r6, r4
+2:
+    cmp     r3, #OTA_CHK_CHECKING;   beq .Luc_chk
+    cmp     r3, #OTA_CHK_NO_ROOT;    beq .Luc_noroot
+    cmp     r3, #OTA_CHK_NO_RPTR;    beq .Luc_norptr
+    cmp     r3, #OTA_CHK_UP_TO_DATE; beq .Luc_ok
+    cmp     r3, #OTA_CHK_NO_REPLY;   beq .Luc_noreply
+    cmp     r3, #OTA_CHK_FETCHING;   beq .Luc_fetch
+    cmp     r3, #OTA_CHK_UNAVAIL;    beq .Luc_unavail
+    cmp     r3, #OTA_CHK_TOO_LARGE;  beq .Luc_large
+    cmp     r3, #OTA_CHK_AVAILABLE;  beq .Luc_avail
+
+    ldr     r3, =.Ls_ota_idle;    str r3, [r0]
+    ldr     r3, =.Ls_lbl_fw;      str r3, [r1]
+    ldr     r3, =.Ls_fw_passport; str r3, [r2]
+    movs    r0, #1
+    pop     {r4-r6, pc}
+.Luc_chk:
+    ldr     r3, =.Ls_ota_vfy;  str r3, [r0]
+    ldr     r3, =.Ls_lbl_src;  str r3, [r1]
+    cmp     r5, #0; ite ne; movne r3, r5; ldreq r3, =.Ls_val_lora
+    str     r3, [r2]
+    movs    r0, #0
+    pop     {r4-r6, pc}
+.Luc_noroot:
+    ldr     r3, =.Ls_ota_no_root;  str r3, [r0]
+    ldr     r3, =.Ls_lbl_key;      str r3, [r1]
+    ldr     r3, =.Ls_val_ota_root; str r3, [r2]
+    movs    r0, #1
+    pop     {r4-r6, pc}
+.Luc_norptr:
+    ldr     r3, =.Ls_ota_no_rptr; str r3, [r0]
+    ldr     r3, =.Ls_lbl_air;     str r3, [r1]
+    ldr     r3, =.Ls_adv_0hop;    str r3, [r2]
+    movs    r0, #1
+    pop     {r4-r6, pc}
+.Luc_ok:
+    ldr     r3, =.Ls_ota_uptodate; str r3, [r0]
+    ldr     r3, =.Lt_c_home;       str r3, [r1]
+    cmp     r5, #0; ite ne; movne r3, r5; ldreq r3, =.Ls_fw_passport
+    str     r3, [r2]
+    movs    r0, #1
+    pop     {r4-r6, pc}
+.Luc_noreply:
+    ldr     r3, =.Ls_ota_noreply; str r3, [r0]
+    ldr     r3, =.Lt_c_home;      str r3, [r1]
+    cmp     r5, #0; ite ne; movne r3, r5; ldreq r3, =.Ls_dash2
+    str     r3, [r2]
+    movs    r0, #1
+    pop     {r4-r6, pc}
+.Luc_fetch:
+    ldr     r3, =.Ls_ota_fetching; str r3, [r0]
+    ldr     r3, =.Ls_lbl_retry;    str r3, [r1]
+    ldr     r3, =.Ls_val_1min;     str r3, [r2]
+    movs    r0, #1
+    pop     {r4-r6, pc}
+.Luc_unavail:
+    ldr     r3, =.Ls_ota_unavail; str r3, [r0]
+    ldr     r3, =.Lt_c_home;      str r3, [r1]
+    cmp     r5, #0; ite ne; movne r3, r5; ldreq r3, =.Ls_val_no_ota
+    str     r3, [r2]
+    movs    r0, #1
+    pop     {r4-r6, pc}
+.Luc_large:
+    ldr     r3, =.Ls_ota_toolarge; str r3, [r0]
+    ldr     r3, =.Ls_lbl_src;      str r3, [r1]
+    ldr     r3, =.Ls_val_usb_ble;  str r3, [r2]
+    movs    r0, #1
+    pop     {r4-r6, pc}
+.Luc_avail:
+    ldr     r3, =.Ls_ota_avail; str r3, [r0]
+    ldr     r3, =.Ls_lbl_ver;   str r3, [r1]
+    cmp     r6, #0; ite ne; movne r3, r6; ldreq r3, =.Ls_val_usb_ble
+    str     r3, [r2]
+    movs    r0, #1
+    pop     {r4-r6, pc}
+
+/* Helper: return Companion Advert subtitle (.Ls_adv_sent if g_ui_adv_feedback!=0 else .Ls_adv_0hop) */
+    .type _ui_adv_comp_sub, %function
+    .thumb_func
+_ui_adv_comp_sub:
+    ldr     r0, =g_ui_adv_feedback
+    cmp     r0, #0; beq 1f
+    ldrb    r0, [r0]
+    cmp     r0, #0; beq 1f
+    ldr     r0, =.Ls_adv_sent
+    bx      lr
+1:  ldr     r0, =.Ls_adv_0hop
+    bx      lr
+
 /* Format OTA right-side percentage or error code: r0=dst, r1=ota_state, r2=done, r3=total */
     .type _fmt_ota_right, %function
     .thumb_func
@@ -4132,13 +4244,22 @@ mc_ui_render_surface:
     mov     r7, r3                  /* buf */
     ldr     r8, [sp, #192]          /* mode_and_band */
 
-    /* Read g_ui_ota_state once into [sp+144] */
+    /* Read g_ui_ota_state once into [sp+144]; promote PROMPT->RECEIVING once user accepted */
     movs    r0, #0
     ldr     r1, =g_ui_ota_state
     cmp     r1, #0
     it      ne
     ldrbne  r0, [r1]
-    str     r0, [sp, #144]
+    cmp     r0, #OTA_UI_PROMPT
+    bne     1f
+    ldr     r1, =g_ui_ota_decision
+    cmp     r1, #0
+    beq     1f
+    ldrb    r1, [r1]
+    cmp     r1, #OTA_DECISION_ACCEPT
+    it      eq
+    moveq   r0, #OTA_UI_RECEIVING
+1:  str     r0, [sp, #144]
 
     /* Initialize CvCtx dimensions & palette by mode */
     add     r9, sp, #16             /* r9 = &ctx */
@@ -4566,10 +4687,14 @@ mc_ui_render_surface:
     cmp     r0, #0; beq 1f
     ldr     r0, [r0]
     cmp     r0, #0; bne .Loled_ota_status
-1:  mov     r0, r9; movs r1, #1; movs r2, #16; ldr r3, =.Ls_ota_idle; bl _cv_text_fg
-    ldr     r0, =.Ls_lbl_fw; str r0, [sp, #0]
-    ldr     r0, =.Ls_fw_passport; str r0, [sp, #4]
+1:  add     r0, sp, #48; add r1, sp, #52; add r2, sp, #56
+    bl      _ui_ota_chk_info
+    mov     r6, r0
+    mov     r0, r9; movs r1, #1; movs r2, #16; ldr r3, [sp, #48]; bl _cv_text_fg
+    ldr     r0, [sp, #52]; str r0, [sp, #0]
+    ldr     r0, [sp, #56]; str r0, [sp, #4]
     mov     r0, r9; movs r1, #1; movs r2, #127; movs r3, #30; bl _cv_kv_row
+    cmp     r6, #0; beq .Lsrf_ok
     ldr     r0, =.Ls_act_ota_chk; str r0, [sp, #0]
     mov     r0, r9; movs r1, #0; movs r2, #49; movs r3, #13; bl _cv_hold_pill
     b       .Lsrf_ok
@@ -4578,7 +4703,9 @@ mc_ui_render_surface:
     movs    r0, #0; str r0, [sp, #0]
     mov     r0, r9; movs r1, #16; movs r2, #25; movs r3, #10; bl _cv_icon_beacon
     mov     r0, r9; movs r1, #34; movs r2, #17; ldr r3, =.Ls_adv_local; bl _cv_text_fg
-    mov     r0, r9; movs r1, #34; movs r2, #29; ldr r3, =.Ls_adv_0hop;  bl _cv_text_fg
+    bl      _ui_adv_comp_sub
+    mov     r3, r0
+    mov     r0, r9; movs r1, #34; movs r2, #29; bl _cv_text_fg
     ldr     r0, =.Ls_act_send; str r0, [sp, #0]
     mov     r0, r9; movs r1, #0; movs r2, #49; movs r3, #13; bl _cv_hold_pill
     b       .Lsrf_ok
@@ -4936,11 +5063,15 @@ mc_ui_render_surface:
     cmp     r0, #0; beq 1f
     ldr     r0, [r0]
     cmp     r0, #0; bne .Lt160_ota_status
-1:  ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
-    mov     r0, r9; movs r1, #10; movs r2, #23; ldr r3, =.Ls_ota_idle; bl _cv_text_col
-    ldr     r0, =.Ls_lbl_fw; str r0, [sp, #0]
-    ldr     r0, =.Ls_fw_passport; str r0, [sp, #4]
+1:  add     r0, sp, #48; add r1, sp, #52; add r2, sp, #56
+    bl      _ui_ota_chk_info
+    mov     r6, r0
+    ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
+    mov     r0, r9; movs r1, #10; movs r2, #23; ldr r3, [sp, #48]; bl _cv_text_col
+    ldr     r0, [sp, #52]; str r0, [sp, #0]
+    ldr     r0, [sp, #56]; str r0, [sp, #4]
     mov     r0, r9; movs r1, #10; movs r2, #150; movs r3, #38; bl _cv_kv_row
+    cmp     r6, #0; beq .Lt160_dots
     ldr     r0, =.Ls_act_ota_chk; str r0, [sp, #0]
     mov     r0, r9; movs r1, #10; movs r2, #52; movs r3, #13; bl _cv_hold_pill
     b       .Lt160_dots
@@ -4949,8 +5080,10 @@ mc_ui_render_surface:
     mov     r0, r10; eor r0, r0, #1; str r0, [sp, #0]
     mov     r0, r9; movs r1, #26; movs r2, #33; movs r3, #11; bl _cv_icon_beacon
     mov     r0, r9; movs r1, #48; movs r2, #24; ldr r3, =.Ls_adv_local; bl _cv_text_fg
+    bl      _ui_adv_comp_sub
+    mov     r3, r0
     ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
-    mov     r0, r9; movs r1, #48; movs r2, #36; ldr r3, =.Ls_adv_0hop; bl _cv_text_col
+    mov     r0, r9; movs r1, #48; movs r2, #36; bl _cv_text_col
     ldr     r0, =.Ls_act_send; str r0, [sp, #0]
     mov     r0, r9; movs r1, #48; movs r2, #51; movs r3, #13; bl _cv_hold_pill
     b       .Lt160_dots
@@ -5473,16 +5606,21 @@ mc_ui_render_surface:
     cmp     r0, #0; beq 1f
     ldr     r0, [r0]
     cmp     r0, #0; bne .Llg_ota_status
-1:  movs    r0, #2; strb r0, [r9, #CV_SCALE]
+1:  add     r0, sp, #48; add r1, sp, #52; add r2, sp, #56
+    bl      _ui_ota_chk_info
+    str     r0, [sp, #148]
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
     ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
     cmp     r7, #170; ite hs; movhs r2, #44; movlo r2, #38
-    mov     r0, r9; movs r1, #14; ldr r3, =.Ls_ota_idle; bl _cv_text_col
+    mov     r0, r9; movs r1, #14; ldr r3, [sp, #48]; bl _cv_text_col
     movs    r0, #1; strb r0, [r9, #CV_SCALE]
     subs    r2, r6, #14
-    ldr     r0, =.Ls_lbl_fw; str r0, [sp, #0]
-    ldr     r0, =.Ls_fw_passport; str r0, [sp, #4]
+    ldr     r0, [sp, #52]; str r0, [sp, #0]
+    ldr     r0, [sp, #56]; str r0, [sp, #4]
     cmp     r7, #170; ite hs; movhs r3, #74; movlo r3, #62
     mov     r0, r9; movs r1, #14; bl _cv_kv_row
+    ldr     r0, [sp, #148]
+    cmp     r0, #0; beq .Llg_dots
     ldr     r0, =.Ls_act_ota_chk; str r0, [sp, #0]
     mov     r0, r9; movs r1, #14; subs r2, r7, #36; movs r3, #16; bl _cv_hold_pill
     b       .Llg_dots
@@ -5495,9 +5633,13 @@ mc_ui_render_surface:
     cmp     r10, #0; ite ne; ldrne r3, =.Ls_adv_local; ldreq r3, =.Ls_adv_flood
     bl      _cv_text_fg
     movs    r0, #1; strb r0, [r9, #CV_SCALE]
-    ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
+    cmp     r10, #0; beq 1f
+    bl      _ui_adv_comp_sub
+    mov     r3, r0
+    b       2f
+1:  ldr     r3, =.Ls_adv_fsub
+2:  ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
     mov     r0, r9; movs r1, #66; movs r2, #62
-    cmp     r10, #0; ite ne; ldrne r3, =.Ls_adv_0hop; ldreq r3, =.Ls_adv_fsub
     bl      _cv_text_col
 
     ldr     r0, =.Ls_act_send; str r0, [sp, #0]
@@ -5748,6 +5890,8 @@ mc_ui_render_surface:
     .weak g_ui_ota_err
     .weak g_ui_ota_ver
     .weak g_ui_ota_src
+    .weak g_ui_ota_chk
+    .weak g_ui_adv_feedback
     .weak g_ui_ble_pin
     .weak g_ui_ble_pin_active
     .weak g_ui_noise_dbm

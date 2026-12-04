@@ -531,7 +531,9 @@
 .equ MCFW_MAX_ROOTS,                4
 .equ MCFW_FLAG_DEV,                 0x01
 
-/* --- Network Time Sync (crates/meshcore/src/timesync.rs) --- */
+/* --- Network Time Sync & Firmware Pull (crates/meshcore/src/{timesync.rs, fwshare.rs}) --- */
+.equ ANON_REQ_TYPE_FW_QUERY,        0x1C
+.equ ANON_REQ_TYPE_FW_GET,          0x1D
 .equ ANON_REQ_TYPE_TIME,            0x1E
 .equ FEAT1_TIME_SERVER,             0x4000
 .equ TIME_BEACON_DATA_TYPE,         0xFF01

@@ -104,6 +104,9 @@ g_lpp_buf:      .space 64
 g_ble_rsp:      .space 264
 g_nmea_buf:     .space 96
 g_nmea_len:     .space 4
+    .global g_ui_gps_valid
+g_ui_gps_valid: .byte 0
+    .align 4
 g_oled_fb:      .space 1024
 g_nvm_stage:    .space NVM_STAGE_SIZE
     .align 4
@@ -555,19 +558,40 @@ comp_poll_ui_gps:
     call8   comp_refresh_ui
     j       .Lcpg_gps
 .Lcpg_btn_act:
-    /* Long-press on Companion page 5 (OTA -> 0x16) or page 6 (Анонс -> 0x17) */
+    /* Long-press on Companion page 4 (GPS -> 0x15), page 5 (OTA -> 0x16), or page 6 (Анонс -> 0x17) */
     movi    a4, g_ui
     l32i    a8, a4, 44              /* UI_OFF_ACTION */
-    movi    a9, 0x16
+    movi    a9, 0x15
+    bne     a8, a9, 0f
+    movi    a8, 0; s32i a8, a4, 44
+    movi    a8, g_ui_gps_valid
+    l8ui    a9, a8, 0
+    movi    a10, g_comp_gps_en
+    movi    a11, 0xFF
+    beq     a9, a11, .Lcpg_gps_on
+    s8i     a11, a8, 0
+    movi    a11, 0; s8i a11, a10, 0
+    j       2f
+.Lcpg_gps_on:
+    movi    a11, 0; s8i a11, a8, 0
+    movi    a11, 1; s8i a11, a10, 0
+    j       2f
+0:  movi    a9, 0x16
     bne     a8, a9, 1f
     movi    a8, 0; s32i a8, a4, 44
-    movi    a10, g_ota_sess
-    movi    a11, REQ_TYPE_OTA_INFO
-    movi    a12, 0
-    movi    a13, 0
-    movi    a14, g_out_frame + 4
-    movi    a15, 255
-    call8   mc_ota_handle_req
+    movi    a8, g_ui_ota_state
+    l8ui    a9, a8, 0
+    movi    a10, OTA_UI_READY
+    bne     a9, a10, .Lcpg_ota_probe
+    movi    a8, g_esp_ota_reboot_req
+    movi    a9, 1
+    s32i    a9, a8, 0
+    j       2f
+.Lcpg_ota_probe:
+    mov     a10, a2
+    movi    a11, g_ota_sess
+    movi    a12, g_comp_tx_pkt
+    call8   mc_companion_ota_check_trigger
     j       2f
 1:  movi    a9, 0x17
     bne     a8, a9, 2f
@@ -576,12 +600,16 @@ comp_poll_ui_gps:
     movi    a9, (NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD)
     or      a8, a8, a9
     s16i    a8, a2, NODE_OFF_FLAGS
+    mov     a10, a2
+    call8   mc_companion_note_advert
 2:  mov     a10, a2
     mov     a11, a3
     call8   comp_refresh_ui
     j       .Lcpg_gps
 
 .Lcpg_ui_tick:
+    mov     a10, a2
+    call8   mc_companion_ota_check_poll
     movi    a4, g_comp_screen_dirty
     l8ui    a5, a4, 0
     bnez    a5, .Lcpg_do_tick
@@ -1006,6 +1034,14 @@ app_main:
 
 .Lcomp_idle_iter:
     call8   comp_flush_pending_tx
+    l16ui   a8, a4, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_ADVERT
+    and     a9, a8, a9
+    beqz    a9, 1f
+    call8   comp_send_advert
+1:  movi    a8, g_esp_ota_reboot_req
+    l32i    a9, a8, 0
+    bnez    a9, .Lcomp_ota_chk_reb
     /* Stream pending CMD_GET_CONTACTS frames when serial RX idle */
     movi    a10, g_out_frame
     call8   mc_companion_poll_iter_frame

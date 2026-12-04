@@ -23,6 +23,9 @@
 /* Assembly prototypes & shared globals */
 extern void mc_sha256(const u8 *data, u32 len, u8 *out32);
 extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
+extern u32  mc_ed25519_key_exchange(const u8 *prv64, const u8 *pub32, u8 *shared32);
+extern u32  mc_encrypt_then_mac(const u8 *secret32, u8 *dst, const u8 *src, u32 src_len);
+extern i32  mc_mac_then_decrypt(const u8 *secret32, u8 *dst, const u8 *src, u32 src_len);
 extern u32  mc_ed25519_verify(const u8 *pub32, const u8 *msg, u32 msg_len, const u8 *sig64);
 extern void mc_packet_hash(const void *pkt, u8 *out8);
 extern u32  mc_seen_check_add(void *seen_tbl, const u8 *hash8);
@@ -34,8 +37,18 @@ extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *reply_pk
 extern u32  mc_repeater_cli(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 extern void mc_ota_init(void *s, const void *vt, void *ctx);
 extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+extern void mc_companion_note_advert(const void *node);
+extern u32  mc_companion_ota_check_trigger(void *node, void *ota_sess, void *out_pkt);
+extern u32  mc_companion_ota_check_poll(void *node);
+extern u32  mc_companion_ota_check_rx(void *node, const void *pkt);
 
 extern u8  g_comp_tx_pkt[];
+extern u8  g_comp_ota_policy[];
+extern u8  g_comp_ota_roots[];
+extern u8  g_comp_ota_owners[];
+extern u8  g_ui_ota_chk;
+extern u8  g_ui_adv_feedback;
+extern u8  g_ui_ota_src[];
 extern u8  g_comp_screen_mode;
 extern u8  g_rptr_screen_mode;
 extern u32 g_ui_msg_count;
@@ -771,6 +784,131 @@ static void test_7_qa_adversarial_parity(void) {
     t_pass("qa_adversarial_v14_scope_unique_ts_40ch_mcrs");
 }
 
+/* ============================================================================
+ * TEST 8: On-Device Companion OTA Check Engine (FW_QUERY 0x1C + RESPONSE)
+ * ============================================================================ */
+static void test_8_companion_ota_check_engine(void) {
+    ALIGN4 u8 shared[32];
+    ALIGN4 u8 plain[64];
+    ALIGN4 u8 reply_plain[64];
+
+    /* 1. No OTA root key -> immediate OTA_CHK_CHECKING (1), then OTA_CHK_NO_ROOT (2) at +600 ms */
+    memset(g_comp_ota_policy, 0, 24);
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 10000u);
+    CHECK_EQ(mc_companion_ota_check_trigger(t_node_a, 0, g_comp_tx_pkt), 0u, "t8_noroot_ret");
+    CHECK_EQ(g_ui_ota_chk, OTA_CHK_CHECKING, "t8_noroot_checking");
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 10500u);
+    CHECK_EQ(mc_companion_ota_check_poll(t_node_a), 0u, "t8_noroot_500ms");
+    CHECK_EQ(g_ui_ota_chk, OTA_CHK_CHECKING, "t8_noroot_still_chk");
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 10600u);
+    CHECK_EQ(mc_companion_ota_check_poll(t_node_a), 1u, "t8_noroot_600ms");
+    CHECK_EQ(g_ui_ota_chk, OTA_CHK_NO_ROOT, "t8_noroot_res");
+
+    /* 2. Pinned root key, no 0-hop repeater neighbor -> OTA_CHK_NO_RPTR (3) at +600 ms */
+    memset(g_comp_ota_roots, 0xAA, 32);
+    memset(g_comp_ota_owners, 0xBB, 32);
+    wr_le32(g_comp_ota_policy + 0, (u32)(uintptr_t)g_comp_ota_roots);
+    wr_le32(g_comp_ota_policy + 4, 1u);
+    wr_le32(g_comp_ota_policy + 8, (u32)(uintptr_t)g_comp_ota_owners);
+    wr_le32(g_comp_ota_policy + 12, 1u);
+    wr_le32(t_node_a + NODE_OFF_NEIGHBOR_COUNT, 0u);
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 20000u);
+    CHECK_EQ(mc_companion_ota_check_trigger(t_node_a, 0, g_comp_tx_pkt), 0u, "t8_norptr_ret");
+    CHECK_EQ(g_ui_ota_chk, OTA_CHK_CHECKING, "t8_norptr_checking");
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 20600u);
+    CHECK_EQ(mc_companion_ota_check_poll(t_node_a), 1u, "t8_norptr_600ms");
+    CHECK_EQ(g_ui_ota_chk, OTA_CHK_NO_RPTR, "t8_norptr_res");
+
+    /* 3. Add 0-hop Repeater neighbor (t_node_r) -> builds direct ANON_REQ FW_QUERY (0x1C) */
+    u8 *nb = t_node_a + NODE_OFF_NEIGHBORS;
+    memset(nb, 0, NEIGHBOR_STRIDE);
+    memcpy(nb, t_node_r + NODE_OFF_PUB_KEY, 32);
+    nb[36] = (u8)24; /* +6.0 dB SNR */
+    nb[38] = 0;      /* 0 hops (direct) */
+    nb[39] = MC_ADV_TYPE_REPEATER;
+    wr_le32(t_node_a + NODE_OFF_NEIGHBOR_COUNT, 1u);
+    t_node_a[NODE_OFF_BOARD_ID] = BOARD_T114;
+    t_node_a[NODE_OFF_FLAGS] = 0;
+    t_node_a[NODE_OFF_FLAGS + 1] = 0;
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 30000u);
+
+    CHECK_EQ(mc_companion_ota_check_trigger(t_node_a, 0, g_comp_tx_pkt), 1u, "t8_query_sent");
+    CHECK_EQ(g_ui_ota_chk, OTA_CHK_CHECKING, "t8_query_checking");
+    CHECK_MEM(g_ui_ota_src, "Rptr1", 6, "t8_src_contact_name");
+    CHECK((rd_le16(t_node_a + NODE_OFF_FLAGS) & NODE_FLAG_TX_PENDING) != 0, "t8_tx_pending");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_HEADER], (MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT, "t8_pkt_hdr");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], 0u, "t8_pkt_plen");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PAYLOAD], t_node_r[NODE_OFF_PUB_KEY], "t8_dest_hash");
+    CHECK_MEM(g_comp_tx_pkt + PKT_OFF_PAYLOAD + 1, t_node_a + NODE_OFF_PUB_KEY, 32, "t8_eph_pub");
+
+    /* Repeater decrypts FW_QUERY and verifies wire format */
+    CHECK_EQ(mc_ed25519_key_exchange(t_node_r + NODE_OFF_PRV_KEY, t_node_a + NODE_OFF_PUB_KEY, shared), 1u, "t8_ecdh");
+    u32 pay_len = rd_le16(g_comp_tx_pkt + PKT_OFF_PAYLOAD_LEN);
+    i32 dec_len = mc_mac_then_decrypt(shared, plain, g_comp_tx_pkt + PKT_OFF_PAYLOAD + 33, pay_len - 33);
+    CHECK(dec_len >= 37, "t8_dec_len");
+    u32 tag = rd_le32(plain);
+    CHECK(tag != 0u, "t8_tag_nz");
+    CHECK_EQ(plain[4], ANON_REQ_TYPE_FW_QUERY, "t8_opcode_1c");
+    CHECK_EQ(plain[5], 0u, "t8_reply_plen0");
+    CHECK_EQ(plain[6], MCRS_BOARD_HELTEC_T114, "t8_mcrs_board");
+    CHECK_EQ(plain[7], MCRS_ROLE_COMPANION, "t8_mcrs_role");
+    CHECK_EQ(plain[24], 0x80u, "t8_fresh_stable");
+    CHECK_MEM(plain + 25, g_comp_ota_owners, 8, "t8_owner8");
+    CHECK_EQ(rd_le32(plain + 33), 163840u, "t8_max_file");
+
+    /* 4. Repeater replies READY (status=0) with version "0.9.0-ota28" -> OTA_CHK_AVAILABLE (9) */
+    memset(reply_plain, 0, sizeof(reply_plain));
+    wr_le32(reply_plain + 0, tag);
+    reply_plain[4] = 0; /* status::READY */
+    wr_le32(reply_plain + 5, 28672u);
+    wr_le32(reply_plain + 9, 7u);
+    wr_le32(reply_plain + 13, 30u);
+    reply_plain[17] = 11;
+    memcpy(reply_plain + 18, "0.9.0-ota28", 11);
+
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    t_pkt2[PKT_OFF_HEADER] = (MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT;
+    t_pkt2[PKT_OFF_PAYLOAD + 0] = t_node_a[NODE_OFF_PUB_KEY];
+    t_pkt2[PKT_OFF_PAYLOAD + 1] = t_node_r[NODE_OFF_PUB_KEY];
+    u32 enc_n = mc_encrypt_then_mac(shared, t_pkt2 + PKT_OFF_PAYLOAD + 2, reply_plain, 29);
+    wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2));
+
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3), 0u, "t8_rx_consumed");
+    CHECK_EQ(g_ui_ota_chk, OTA_CHK_AVAILABLE, "t8_chk_avail");
+    CHECK_MEM(g_ui_ota_ver, "0.9.0-ota28", 12, "t8_ver_str");
+
+    /* 5. Second check -> NONE (status=2) -> OTA_CHK_UP_TO_DATE (4), and 8s timeout -> OTA_CHK_NO_REPLY (5) */
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 40000u);
+    CHECK_EQ(mc_companion_ota_check_trigger(t_node_a, 0, g_comp_tx_pkt), 1u, "t8_q2_sent");
+    pay_len = rd_le16(g_comp_tx_pkt + PKT_OFF_PAYLOAD_LEN);
+    mc_mac_then_decrypt(shared, plain, g_comp_tx_pkt + PKT_OFF_PAYLOAD + 33, pay_len - 33);
+    wr_le32(reply_plain + 0, rd_le32(plain));
+    reply_plain[4] = 2; /* status::NONE */
+    enc_n = mc_encrypt_then_mac(shared, t_pkt2 + PKT_OFF_PAYLOAD + 2, reply_plain, 5);
+    wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2));
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3), 0u, "t8_rx2_consumed");
+    CHECK_EQ(g_ui_ota_chk, OTA_CHK_UP_TO_DATE, "t8_chk_uptodate");
+
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 50000u);
+    CHECK_EQ(mc_companion_ota_check_trigger(t_node_a, 0, g_comp_tx_pkt), 1u, "t8_q3_sent");
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 58000u);
+    CHECK_EQ(mc_companion_ota_check_poll(t_node_a), 1u, "t8_timeout_poll");
+    CHECK_EQ(g_ui_ota_chk, OTA_CHK_NO_REPLY, "t8_chk_noreply");
+
+    /* 6. Advert feedback timer (2500 ms auto-clear) */
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 60000u);
+    mc_companion_note_advert(t_node_a);
+    CHECK_EQ(g_ui_adv_feedback, 1u, "t8_adv_fb_on");
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 62400u);
+    CHECK_EQ(mc_companion_ota_check_poll(t_node_a), 0u, "t8_adv_fb_2400");
+    CHECK_EQ(g_ui_adv_feedback, 1u, "t8_adv_fb_still_on");
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 62500u);
+    CHECK_EQ(mc_companion_ota_check_poll(t_node_a), 1u, "t8_adv_fb_2500");
+    CHECK_EQ(g_ui_adv_feedback, 0u, "t8_adv_fb_cleared");
+
+    t_pass("companion_ota_check_fw_query_and_adv_feedback");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -780,6 +918,7 @@ int test_main(void) {
     test_5_repeater_air_and_pushes();
     test_6_ota_ui_prompt_and_progress();
     test_7_qa_adversarial_parity();
+    test_8_companion_ota_check_engine();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

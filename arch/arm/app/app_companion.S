@@ -82,6 +82,9 @@ g_comp_msg_lit: .word 0
 g_nrf_sim_flash_ptr: .word 0
     .global g_nrf_sim_rebooted
 g_nrf_sim_rebooted:  .word 0
+    .global g_ui_gps_valid
+g_ui_gps_valid:      .byte 0
+    .balign 4
 
     .data
     .align 2
@@ -1466,26 +1469,39 @@ app_main:
     movs    r2, #MC_ADV_TYPE_CHAT
     mov     r3, r6
     bl      mc_ui_handle_intent
-    cmp     r0, #6                  /* Long-press on page 5 (OTA -> "Проверить"): apply staged OTA or probe OTA info */
+    cmp     r0, #5                  /* Long-press on page 4 (GPS -> "Выкл GPS" / "Вкл GPS") */
+    bne     0f
+    ldr     r1, =g_ui_gps_valid
+    ldrb    r2, [r1]
+    ldr     r3, =g_comp_gps_en
+    cmp     r2, #0xFF
+    beq     .Lcomp_gps_on
+    movs    r2, #0xFF
+    strb    r2, [r1]
+    movs    r2, #0
+    strb    r2, [r3]
+    b       2f
+.Lcomp_gps_on:
+    movs    r2, #0
+    strb    r2, [r1]
+    movs    r2, #1
+    strb    r2, [r3]
+    b       2f
+0:  cmp     r0, #6                  /* Long-press on page 5 (OTA -> "Проверить" / "Перезагрузка") */
     bne     1f
     bl      _comp_apply_ota_if_ready
-    sub     sp, sp, #8
-    ldr     r0, =g_frm_out
-    str     r0, [sp, #0]
-    movs    r0, #255
-    str     r0, [sp, #4]
-    ldr     r0, =g_ota_sess
-    movs    r1, #REQ_TYPE_OTA_INFO
-    movs    r2, #0
-    movs    r3, #0
-    bl      mc_ota_handle_req
-    add     sp, sp, #8
+    mov     r0, r4
+    ldr     r1, =g_ota_sess
+    ldr     r2, =g_comp_tx_pkt
+    bl      mc_companion_ota_check_trigger
     b       2f
-1:  cmp     r0, #7                  /* Long-press on page 6 (Анонс) -> send Self-Advert! */
+1:  cmp     r0, #7                  /* Long-press on page 6 (Анонс) -> send Self-Advert + "Отправлено!" */
     bne     2f
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     orr     r0, r0, #0x0100
     strh    r0, [r4, #NODE_OFF_FLAGS]
+    mov     r0, r4
+    bl      mc_companion_note_advert
 2:
     mov     r0, r6
     bl      _comp_refresh_ui
@@ -1522,11 +1538,22 @@ app_main:
     bl      mc_lpp_add_volt
     add     sp, sp, #8
 
+    ldr     r1, =g_ui_gps_valid
+    ldrb    r2, [r1]
+    cmp     r2, #0xFF
+    beq     .Lcomp_1hz_ui
     ldr     r0, =g_gps_st
     mov     r1, r6
     bl      mc_gps_get_fresh_utc
+    ldr     r1, =g_ui_gps_valid
     cmp     r0, #0
-    beq     .Lcomp_1hz_ui
+    bne     .Lcomp_gps_fresh
+    movs    r2, #0
+    strb    r2, [r1]
+    b       .Lcomp_1hz_ui
+.Lcomp_gps_fresh:
+    movs    r2, #1
+    strb    r2, [r1]
     str     r0, [r4, #NODE_OFF_RTC_SEC]
     mov     r0, r4
     movs    r1, #TIME_CLOCK_TRUSTED
@@ -1802,7 +1829,9 @@ app_main:
     b       .Lcomp_poll_ser
 
 .Lcomp_flags:
-    /* 0. Poll TimeSync auto-request timer & UI clock dirty flag */
+    /* 0. Poll Companion OTA check / Advert feedback & TimeSync auto-request timer */
+    mov     r0, r4
+    bl      mc_companion_ota_check_poll
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     tst     r0, #NODE_FLAG_TX_PENDING
     bne     1f

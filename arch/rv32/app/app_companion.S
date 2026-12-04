@@ -94,6 +94,8 @@
 .Lcmp_ack_pkt:      .space PKT_STRUCT_SIZE
 .Lcmp_orig_plen:    .byte 0
 .Lcmp_fwd_plen:     .byte 0
+.globl g_ui_gps_valid
+g_ui_gps_valid:     .byte 0
 .balign 4
 .Lcmp_raw:          .space 260
 .Lcmp_in_frame:     .space 260
@@ -897,27 +899,52 @@ app_main:
     bne     a0, t0, 2f
     la      t1, .Lcmp_ui_state
     lbu     t0, UI_PAGE_IDX(t1)
-    li      t2, 5
+    li      t2, 4
+    bne     t0, t2, 0f
+    la      t1, g_ui_gps_valid
+    lbu     t2, 0(t1)
+    la      t3, g_comp_gps_en
+    li      t4, 0xFF
+    beq     t2, t4, .Lcmp_gps_on
+    sb      t4, 0(t1)
+    sb      zero, 0(t3)
+    j       2f
+.Lcmp_gps_on:
+    sb      zero, 0(t1)
+    li      t4, 1
+    sb      t4, 0(t3)
+    j       2f
+0:  li      t2, 5
     bne     t0, t2, 1f
-    la      a0, .Lcmp_ota_sess
-    li      a1, REQ_TYPE_OTA_INFO
-    li      a2, 0
-    li      a3, 0
-    la      a4, (.Lcmp_out_frame + 4)
-    li      a5, 255
-    call    mc_ota_handle_req
+    la      t1, g_ui_ota_state
+    lbu     t2, 0(t1)
+    li      t3, OTA_UI_READY
+    bne     t2, t3, .Lcmp_ota_probe
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    ori     t0, t0, NODE_FLAG_REBOOT_PENDING
+    sh      t0, NODE_OFF_FLAGS(s0)
+    j       2f
+.Lcmp_ota_probe:
+    mv      a0, s0
+    la      a1, .Lcmp_ota_sess
+    la      a2, g_comp_tx_pkt
+    call    mc_companion_ota_check_trigger
     j       2f
 1:  li      t2, 6
     bne     t0, t2, 2f
     lhu     t0, NODE_OFF_FLAGS(s0)
     ori     t0, t0, NODE_FLAG_ADVERT_PENDING
     sh      t0, NODE_OFF_FLAGS(s0)
+    mv      a0, s0
+    call    mc_companion_note_advert
 2:  la      a0, .Lcmp_ui_state
     mv      a1, s0
     la      a2, .Lcmp_fb1024
     call    mc_ui_render
 
 .Lcmp_chk_sec:
+    mv      a0, s0
+    call    mc_companion_ota_check_poll
     la      t2, g_comp_screen_dirty
     lbu     t3, 0(t2)
     beqz    t3, 1f
@@ -934,9 +961,13 @@ app_main:
     add     t6, t6, t5
     bnez    t6, 3f; li t6, 1
 3:  sw      t6, UI_LIT_UNTIL(t4)
-    j       1f
+    j       4f
 2:  sb      t5, UI_MANUAL_OFF(t4)
     sw      zero, UI_LIT_UNTIL(t4)
+4:  la      a0, .Lcmp_ui_state
+    mv      a1, s0
+    la      a2, .Lcmp_fb1024
+    call    mc_ui_render
 1:  lw      a0, NODE_OFF_UPTIME_MS(s0)
     sub     t0, a0, s5
     li      t1, 1000

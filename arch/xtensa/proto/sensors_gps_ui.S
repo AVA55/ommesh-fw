@@ -1586,6 +1586,8 @@ mc_gps_parse_nmea:
     .weak g_ui_ota_err
     .weak g_ui_ota_ver
     .weak g_ui_ota_src
+    .weak g_ui_ota_chk
+    .weak g_ui_adv_feedback
     .weak g_ui_ble_pin
     .weak g_ui_ble_pin_active
     .weak g_ui_noise_dbm
@@ -3044,6 +3046,85 @@ _ui_ota_info:
     .size _ui_ota_info, .-_ui_ota_info
 
     .align 4
+    .type _ui_ota_chk_info, @function
+_ui_ota_chk_info:
+    entry   sp, 32
+    movi    a6, 0; movi a8, g_ui_ota_chk; beqz a8, 1f; l8ui a6, a8, 0
+1:  movi    a7, 0; movi a8, g_ui_ota_src; beqz a8, 2f
+    l8ui    a9, a8, 0; beqz a9, 2f; mov a7, a8
+2:  movi    a9, 0; movi a8, g_ui_ota_ver; beqz a8, 3f
+    l8ui    a10, a8, 0; beqz a10, 3f; mov a9, a8
+3:  movi    a8, OTA_CHK_CHECKING;   beq a6, a8, .Luc_chk
+    movi    a8, OTA_CHK_NO_ROOT;    beq a6, a8, .Luc_noroot
+    movi    a8, OTA_CHK_NO_RPTR;    beq a6, a8, .Luc_norptr
+    movi    a8, OTA_CHK_UP_TO_DATE; beq a6, a8, .Luc_ok
+    movi    a8, OTA_CHK_NO_REPLY;   beq a6, a8, .Luc_noreply
+    movi    a8, OTA_CHK_FETCHING;   beq a6, a8, .Luc_fetch
+    movi    a8, OTA_CHK_UNAVAIL;    beq a6, a8, .Luc_unavail
+    movi    a8, OTA_CHK_TOO_LARGE;  beq a6, a8, .Luc_large
+    movi    a8, OTA_CHK_AVAILABLE;  beq a6, a8, .Luc_avail
+    movi    a8, .Ls_ota_idle;    s32i a8, a2, 0
+    movi    a8, .Ls_lbl_fw;      s32i a8, a3, 0
+    movi    a8, .Ls_fw_passport; s32i a8, a4, 0
+    movi    a2, 1; retw.n
+.Luc_chk:
+    movi    a8, .Ls_ota_vfy;  s32i a8, a2, 0
+    movi    a8, .Ls_lbl_src;  s32i a8, a3, 0
+    bnez    a7, 4f; movi a7, .Ls_val_lora
+4:  s32i    a7, a4, 0; movi a2, 0; retw.n
+.Luc_noroot:
+    movi    a8, .Ls_ota_no_root;  s32i a8, a2, 0
+    movi    a8, .Ls_lbl_key;      s32i a8, a3, 0
+    movi    a8, .Ls_val_ota_root; s32i a8, a4, 0
+    movi    a2, 1; retw.n
+.Luc_norptr:
+    movi    a8, .Ls_ota_no_rptr; s32i a8, a2, 0
+    movi    a8, .Ls_lbl_air;     s32i a8, a3, 0
+    movi    a8, .Ls_adv_0hop;    s32i a8, a4, 0
+    movi    a2, 1; retw.n
+.Luc_ok:
+    movi    a8, .Ls_ota_uptodate; s32i a8, a2, 0
+    movi    a8, .Lt_c_home;       s32i a8, a3, 0
+    bnez    a7, 5f; movi a7, .Ls_fw_passport
+5:  s32i    a7, a4, 0; movi a2, 1; retw.n
+.Luc_noreply:
+    movi    a8, .Ls_ota_noreply; s32i a8, a2, 0
+    movi    a8, .Lt_c_home;      s32i a8, a3, 0
+    bnez    a7, 6f; movi a7, .Ls_dash2
+6:  s32i    a7, a4, 0; movi a2, 1; retw.n
+.Luc_fetch:
+    movi    a8, .Ls_ota_fetching; s32i a8, a2, 0
+    movi    a8, .Ls_lbl_retry;    s32i a8, a3, 0
+    movi    a8, .Ls_val_1min;     s32i a8, a4, 0
+    movi    a2, 1; retw.n
+.Luc_unavail:
+    movi    a8, .Ls_ota_unavail; s32i a8, a2, 0
+    movi    a8, .Lt_c_home;      s32i a8, a3, 0
+    bnez    a7, 7f; movi a7, .Ls_val_no_ota
+7:  s32i    a7, a4, 0; movi a2, 1; retw.n
+.Luc_large:
+    movi    a8, .Ls_ota_toolarge; s32i a8, a2, 0
+    movi    a8, .Ls_lbl_src;      s32i a8, a3, 0
+    movi    a8, .Ls_val_usb_ble;  s32i a8, a4, 0
+    movi    a2, 1; retw.n
+.Luc_avail:
+    movi    a8, .Ls_ota_avail; s32i a8, a2, 0
+    movi    a8, .Ls_lbl_ver;   s32i a8, a3, 0
+    bnez    a9, 8f; movi a9, .Ls_val_usb_ble
+8:  s32i    a9, a4, 0; movi a2, 1; retw.n
+    .size _ui_ota_chk_info, .-_ui_ota_chk_info
+
+    .align 4
+    .type _ui_adv_comp_sub, @function
+_ui_adv_comp_sub:
+    entry   sp, 16
+    movi    a8, g_ui_adv_feedback; beqz a8, 1f
+    l8ui    a8, a8, 0; beqz a8, 1f
+    movi    a2, .Ls_adv_sent; retw.n
+1:  movi    a2, .Ls_adv_0hop; retw.n
+    .size _ui_adv_comp_sub, .-_ui_adv_comp_sub
+
+    .align 4
     .type _fmt_ota_right, @function
 _fmt_ota_right:
     entry   sp, 32
@@ -3392,6 +3473,10 @@ mc_ui_render_surface:
     beqz    a5, .Lsrf_dark
 
     movi    a8, 0; movi a9, g_ui_ota_state; beqz a9, 1f; l8ui a8, a9, 0
+    movi    a10, OTA_UI_PROMPT; bne a8, a10, 1f
+    movi    a9, g_ui_ota_decision; beqz a9, 1f
+    l8ui    a10, a9, 0; movi a11, OTA_DECISION_ACCEPT; bne a10, a11, 1f
+    movi    a8, OTA_UI_RECEIVING
 1:  s32i    a8, sp, 128
 
     s32i    a5, sp, CV_BUF
@@ -3664,15 +3749,19 @@ mc_ui_render_surface:
     l32i    a8, sp, 128; bnez a8, .Loled_ota_status
     movi    a8, g_ui_ota_total; beqz a8, 1f
     l32i    a8, a8, 0; bnez a8, .Loled_ota_status
-1:  mov     a10, a5; movi a11, 1; movi a12, 16; movi a13, .Ls_ota_idle; call8 _cv_text_fg
-    mov     a10, a5; movi a11, 1; movi a12, 127; movi a13, 30; movi a14, .Ls_lbl_fw; movi a15, .Ls_fw_passport; call8 _cv_kv_row
+1:  addi    a10, sp, 32; addi a11, sp, 36; addi a12, sp, 40; call8 _ui_ota_chk_info
+    s32i    a10, sp, 44
+    mov     a10, a5; movi a11, 1; movi a12, 16; l32i a13, sp, 32; call8 _cv_text_fg
+    mov     a10, a5; movi a11, 1; movi a12, 127; movi a13, 30; l32i a14, sp, 36; l32i a15, sp, 40; call8 _cv_kv_row
+    l32i    a8, sp, 44; beqz a8, .Lsrf_ok
     mov     a10, a5; movi a11, 0; movi a12, 49; movi a13, 13; movi a14, .Ls_act_ota_chk; call8 _cv_hold_pill
     j       .Lsrf_ok
 
 .Loled_adv:
     mov     a10, a5; movi a11, 16; movi a12, 25; movi a13, 10; movi a14, 0; call8 _cv_icon_beacon
     mov     a10, a5; movi a11, 34; movi a12, 17; movi a13, .Ls_adv_local; call8 _cv_text_fg
-    mov     a10, a5; movi a11, 34; movi a12, 29; movi a13, .Ls_adv_0hop;  call8 _cv_text_fg
+    call8   _ui_adv_comp_sub
+    mov     a13, a10; mov a10, a5; movi a11, 34; movi a12, 29; call8 _cv_text_fg
     mov     a10, a5; movi a11, 0;  movi a12, 49; movi a13, 13; movi a14, .Ls_act_send; call8 _cv_hold_pill
     j       .Lsrf_ok
 
@@ -3893,8 +3982,11 @@ mc_ui_render_surface:
     l32i    a8, sp, 128; bnez a8, .Lt160_ota_status
     movi    a8, g_ui_ota_total; beqz a8, 1f
     l32i    a8, a8, 0; bnez a8, .Lt160_ota_status
-1:  mov     a10, a5; movi a11, 10; movi a12, 23; movi a13, .Ls_ota_idle; l16ui a14, a5, CV_ACC; call8 _cv_text_col
-    mov     a10, a5; movi a11, 10; movi a12, 150; movi a13, 38; movi a14, .Ls_lbl_fw; movi a15, .Ls_fw_passport; call8 _cv_kv_row
+1:  addi    a10, sp, 32; addi a11, sp, 36; addi a12, sp, 40; call8 _ui_ota_chk_info
+    s32i    a10, sp, 44
+    mov     a10, a5; movi a11, 10; movi a12, 23; l32i a13, sp, 32; l16ui a14, a5, CV_ACC; call8 _cv_text_col
+    mov     a10, a5; movi a11, 10; movi a12, 150; movi a13, 38; l32i a14, sp, 36; l32i a15, sp, 40; call8 _cv_kv_row
+    l32i    a8, sp, 44; beqz a8, .Lt160_dots
     mov     a10, a5; movi a11, 10; movi a12, 52; movi a13, 13; movi a14, .Ls_act_ota_chk; call8 _cv_hold_pill
     j       .Lt160_dots
 
@@ -3902,7 +3994,8 @@ mc_ui_render_surface:
     movi    a14, 1; xor a14, a7, a14
     mov     a10, a5; movi a11, 26; movi a12, 33; movi a13, 11; call8 _cv_icon_beacon
     mov     a10, a5; movi a11, 48; movi a12, 24; movi a13, .Ls_adv_local; call8 _cv_text_fg
-    mov     a10, a5; movi a11, 48; movi a12, 36; movi a13, .Ls_adv_0hop; l16ui a14, a5, CV_DIM; call8 _cv_text_col
+    call8   _ui_adv_comp_sub
+    mov     a13, a10; mov a10, a5; movi a11, 48; movi a12, 36; l16ui a14, a5, CV_DIM; call8 _cv_text_col
     mov     a10, a5; movi a11, 48; movi a12, 51; movi a13, 13; movi a14, .Ls_act_send; call8 _cv_hold_pill
     j       .Lt160_dots
 
@@ -4268,14 +4361,17 @@ mc_ui_render_surface:
     l32i    a10, sp, 128; bnez a10, .Llg_ota_status
     movi    a10, g_ui_ota_total; beqz a10, 1f
     l32i    a10, a10, 0; bnez a10, .Llg_ota_status
-1:  l16ui   a9, a5, CV_H
+1:  addi    a10, sp, 32; addi a11, sp, 36; addi a12, sp, 40; call8 _ui_ota_chk_info
+    s32i    a10, sp, 44
+    l16ui   a9, a5, CV_H
     movi    a10, 2; s8i a10, a5, CV_SCALE
     movi    a12, 38; movi a10, 170; bltu a9, a10, 2f; movi a12, 44
-2:  mov     a10, a5; movi a11, 14; movi a13, .Ls_ota_idle; l16ui a14, a5, CV_ACC; call8 _cv_text_col
+2:  mov     a10, a5; movi a11, 14; l32i a13, sp, 32; l16ui a14, a5, CV_ACC; call8 _cv_text_col
     movi    a10, 1; s8i a10, a5, CV_SCALE
     l16ui   a8, a5, CV_W; l16ui a9, a5, CV_H
     movi    a13, 62; movi a10, 170; bltu a9, a10, 3f; movi a13, 74
-3:  mov     a10, a5; movi a11, 14; addi a12, a8, -14; movi a14, .Ls_lbl_fw; movi a15, .Ls_fw_passport; call8 _cv_kv_row
+3:  mov     a10, a5; movi a11, 14; addi a12, a8, -14; l32i a14, sp, 36; l32i a15, sp, 40; call8 _cv_kv_row
+    l32i    a8, sp, 44; beqz a8, .Llg_dots
     l16ui   a9, a5, CV_H
     mov     a10, a5; movi a11, 14; addi a12, a9, -36; movi a13, 16; movi a14, .Ls_act_ota_chk; call8 _cv_hold_pill
     j       .Llg_dots
@@ -4286,7 +4382,10 @@ mc_ui_render_surface:
     movi    a13, .Ls_adv_flood; beqz a7, 1f; movi a13, .Ls_adv_local
 1:  mov     a10, a5; movi a11, 66; movi a12, 42; call8 _cv_text_fg
     movi    a10, 1; s8i a10, a5, CV_SCALE
-    movi    a13, .Ls_adv_fsub; beqz a7, 2f; movi a13, .Ls_adv_0hop
+    beqz    a7, 3f
+    call8   _ui_adv_comp_sub
+    mov     a13, a10; j 2f
+3:  movi    a13, .Ls_adv_fsub
 2:  mov     a10, a5; movi a11, 66; movi a12, 62; l16ui a14, a5, CV_DIM; call8 _cv_text_col
     l16ui   a9, a5, CV_H
     mov     a10, a5; movi a11, 66; addi a12, a9, -38; movi a13, 17; movi a14, .Ls_act_send; call8 _cv_hold_pill

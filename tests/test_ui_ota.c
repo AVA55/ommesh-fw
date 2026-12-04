@@ -9,6 +9,8 @@ u32 g_ui_msg_count;
 ALIGN4 u8  g_ui_msg_ring[416];
 u8  g_ui_ota_state;
 u8  g_ui_ota_decision;
+u8  g_ui_ota_chk;
+u8  g_ui_adv_feedback;
 u32 g_ui_ota_done;
 u32 g_ui_ota_total;
 u32 g_ui_ota_err;
@@ -79,6 +81,8 @@ static void reset_all(void) {
     memset(g_ui_msg_ring, 0, sizeof(g_ui_msg_ring));
     g_ui_ota_state = 0;
     g_ui_ota_decision = 0;
+    g_ui_ota_chk = 0;
+    g_ui_adv_feedback = 0;
     g_ui_ota_done = 0;
     g_ui_ota_total = 0;
     g_ui_ota_err = 0;
@@ -199,9 +203,13 @@ int test_main(void) {
     g_ui_ota_total = 49152;
     CHECK(ui_call_render(t_ui, t_node, 5000, t_fb1) != 0, "ota_prompt_autowake");
     CHECK(t_popcount_buf(t_fb1, 1024) >= 200, "ota_prompt_pixels");
+    u32 h_prompt = t_fnv1a(t_fb1, 1024);
 
     CHECK_EQ(ui_call_btn(t_ui, 3, MC_ADV_TYPE_CHAT, 5100), UI_ACTION_OTA_ACCEPT, "ota_hold_accept_ret");
     CHECK_EQ(g_ui_ota_decision, OTA_DECISION_ACCEPT, "ota_hold_accept_dec");
+    CHECK_EQ(g_ui_ota_state, OTA_UI_PROMPT, "ota_hold_keeps_state");
+    CHECK(ui_call_render(t_ui, t_node, 5100, t_fb2) != 0, "ota_hold_render_imm");
+    CHECK(t_fnv1a(t_fb2, 1024) != h_prompt, "ota_hold_visual_feedback");
 
     g_ui_ota_decision = OTA_DECISION_NONE;
     CHECK_EQ(ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 5200), UI_ACTION_OTA_REJECT, "ota_click_reject_ret");
@@ -285,6 +293,48 @@ int test_main(void) {
     CHECK(ui_call_render(t_ui, t_node, 61999, t_fb1) != 0, "manual_lit_at_61999");
     CHECK_EQ(ui_call_render(t_ui, t_node, 62000, t_fb1), 0, "manual_dark_at_62000");
     t_pass("ui_auto_60s_timeout_and_manual_wake");
+
+    /* 8. Companion OTA Check States (OTA_CHK_*) + Advert Feedback across all 5 Surfaces */
+    reset_all();
+    ui_set_mode(t_ui, 0);
+    ui_set_lit_until(t_ui, 60000);
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    ui_set_page(t_ui, UI_PAGE_COMP_OTA);
+    strcpy((char *)g_ui_ota_src, "R1-Omsk");
+    strcpy((char *)g_ui_ota_ver, "0.9.0-ota28");
+
+    u32 chk_hashes[10];
+    for (u32 st = 0; st <= OTA_CHK_AVAILABLE; st++) {
+        g_ui_ota_chk = (u8)st;
+        CHECK(ui_call_render(t_ui, t_node, 1000 + st * 10, t_fb1) != 0, "ota_chk_oled_lit");
+        CHECK(t_popcount_buf(t_fb1, 1024) >= 120, "ota_chk_oled_pixels");
+        chk_hashes[st] = t_fnv1a(t_fb1, 1024);
+        for (u32 m = 1; m < 5; m++) {
+            memset(t_surf, 0, sizeof(t_surf));
+            CHECK(ui_call_surface(t_ui, t_node, 1000 + st * 10, t_surf, m) != 0, "ota_chk_surf");
+            u32 h_idle_or_cur = t_fnv1a(t_surf, sizeof(t_surf));
+            if (st == OTA_CHK_CHECKING) {
+                g_ui_ota_chk = OTA_CHK_IDLE;
+                memset(t_surf, 0, sizeof(t_surf));
+                ui_call_surface(t_ui, t_node, 1000, t_surf, m);
+                CHECK(h_idle_or_cur != t_fnv1a(t_surf, sizeof(t_surf)), "ota_chk_surf_diff_from_idle");
+                g_ui_ota_chk = (u8)st;
+            }
+        }
+    }
+    for (u32 st = 1; st <= OTA_CHK_AVAILABLE; st++) {
+        CHECK(chk_hashes[st] != chk_hashes[OTA_CHK_IDLE], "ota_chk_distinct_from_idle");
+        CHECK(chk_hashes[st] != chk_hashes[st - 1], "ota_chk_distinct_adj");
+    }
+
+    ui_set_page(t_ui, UI_PAGE_COMP_ADV);
+    g_ui_adv_feedback = 0;
+    ui_call_render(t_ui, t_node, 2000, t_fb1);
+    u32 h_adv0 = t_fnv1a(t_fb1, 1024);
+    g_ui_adv_feedback = 1;
+    ui_call_render(t_ui, t_node, 2000, t_fb2);
+    CHECK(t_fnv1a(t_fb2, 1024) != h_adv0, "adv_feedback_visual_change");
+    t_pass("ui_comp_ota_check_states_and_adv_feedback");
 
     t_puts("=== ALL UI + OTA TESTS PASSED ===\n");
     return 0;

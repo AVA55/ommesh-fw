@@ -17,6 +17,18 @@
 .equ UI_LONG_PRESS_MS,       1000
 .equ UI_MULTI_CLICK_MS,      280
 
+/* --- Companion OTA Check UI States (g_ui_ota_chk) --- */
+.equ OTA_CHK_IDLE,           0
+.equ OTA_CHK_CHECKING,       1
+.equ OTA_CHK_NO_ROOT,        2
+.equ OTA_CHK_NO_RPTR,        3
+.equ OTA_CHK_UP_TO_DATE,     4
+.equ OTA_CHK_NO_REPLY,       5
+.equ OTA_CHK_FETCHING,       6
+.equ OTA_CHK_UNAVAIL,        7
+.equ OTA_CHK_TOO_LARGE,      8
+.equ OTA_CHK_AVAILABLE,      9
+
 /* --- UI Message Ring & Contact Stride --- */
 .equ UI_MSG_RING_CAP,        4
 .equ UI_MSG_STRIDE,          104
