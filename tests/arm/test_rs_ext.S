@@ -966,6 +966,16 @@ test_companion_57_49:
     ldrb    r0, [r5, #(4 + 31)]
     EQ      0xA5
 
+    /* Clear default flood scope (1-byte CMD 63) so later tests remain unscoped */
+    movs    r0, #1;  strb r0, [r4, #1]
+    movs    r0, #63; strb r0, [r4, #3]
+    mov     r0, r4
+    movs    r1, #4
+    bl      comp
+    EQ      4
+    ldrb    r0, [r5, #3]
+    EQ      RESP_CODE_OK
+
     /* #49: plen 177 -> dropped (0), plen 176 accepted (unsupported cmd -> ERR) */
     mov     r0, r4
     movs    r1, #200

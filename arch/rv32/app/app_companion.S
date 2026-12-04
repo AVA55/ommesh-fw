@@ -952,8 +952,39 @@ app_main:
     addi    a3, sp, 1                   /* &rssi */
     call    lr2021_poll_rx
     blez    a0, .Lcmp_serial_poll
+    mv      s6, a0                      /* save raw_len */
 
-    mv      a1, a0
+    /* Emit PUSH_CODE_LOG_RX_DATA (0x88) before SeenTable filter so repeater echoes reach app */
+    li      t0, 173
+    bgtu    s6, t0, .Lcmp_parse_rx
+    la      t2, .Lcmp_out_frame
+    li      t0, COMP_FRAME_OUT
+    sb      t0, 0(t2)
+    addi    t0, s6, 3
+    sb      t0, 1(t2)
+    sb      zero, 2(t2)
+    li      t0, PUSH_CODE_LOG_RX_DATA
+    sb      t0, 3(t2)
+    lbu     t0, 0(sp)
+    sb      t0, 4(t2)
+    lbu     t0, 1(sp)
+    sub     t0, zero, t0
+    sb      t0, 5(t2)
+    mv      t3, s2
+    addi    t4, t2, 6
+    mv      t5, s6
+1:  lbu     t0, 0(t3)
+    sb      t0, 0(t4)
+    addi    t3, t3, 1
+    addi    t4, t4, 1
+    addi    t5, t5, -1
+    bnez    t5, 1b
+    mv      a0, t2
+    addi    a1, s6, 6
+    call    hal_serial_write
+
+.Lcmp_parse_rx:
+    mv      a1, s6
     mv      a0, s2
     mv      a2, s1
     call    mc_packet_parse

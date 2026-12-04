@@ -597,8 +597,48 @@ app_main:
     addi    a13, sp, 1
     call8   sx1262_poll_rx
     blti    a10, 1, .Lcomp_poll_host
+    mov     a6, a10                     /* save raw_len */
 
-    mov     a11, a10
+    /* Emit PUSH_CODE_LOG_RX_DATA (0x88) before SeenTable filter so repeater echoes reach app */
+    movi    a8, 173
+    bltu    a8, a6, .Lcomp_parse_rx
+    movi    a7, g_out_frame
+    movi    a8, COMP_FRAME_OUT
+    s8i     a8, a7, 0
+    addi    a8, a6, 3
+    s8i     a8, a7, 1
+    movi    a8, 0
+    s8i     a8, a7, 2
+    movi    a8, PUSH_CODE_LOG_RX_DATA
+    s8i     a8, a7, 3
+    l8ui    a8, sp, 0
+    s8i     a8, a7, 4
+    l8ui    a8, sp, 1
+    neg     a8, a8
+    s8i     a8, a7, 5
+    movi    a8, g_rf_buf
+    addi    a9, a7, 6
+    mov     a12, a6
+.Lcomp_log_rx_cp:
+    l8ui    a11, a8, 0
+    s8i     a11, a9, 0
+    addi    a8, a8, 1
+    addi    a9, a9, 1
+    addi    a12, a12, -1
+    bnez    a12, .Lcomp_log_rx_cp
+    mov     a10, a7
+    addi    a11, a6, 6
+    call8   hal_serial_write
+    movi    a10, g_ble
+    movi    a11, g_out_frame
+    addi    a11, a11, 3
+    addi    a12, a6, 3
+    movi    a13, g_ble_rsp
+    movi    a14, 256
+    call8   mc_ble_build_notify
+
+.Lcomp_parse_rx:
+    mov     a11, a6
     movi    a10, g_rf_buf
     movi    a12, g_rx_pkt
     call8   mc_packet_parse

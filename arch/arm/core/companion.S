@@ -60,6 +60,10 @@
     .align 2
 g_comp_scope_name:      .space 32
 g_comp_scope_key:       .space 16
+g_comp_send_scope:      .space 16
+g_comp_send_unscoped:   .byte 0
+g_comp_hash_mode:       .byte 0
+    .align 2
 
     .global g_comp_app_ver
 g_comp_app_ver:         .word 0
@@ -216,6 +220,91 @@ _cmp_mark_own_pkt:
     bl      mc_seen_check_add
     add     sp, sp, #16
     pop     {r4, pc}
+
+/* Helper: apply path_hash_mode & regional TransportKey scope (send_flood_scoped) to Packet r0 */
+    .type _cmp_apply_flood_scope, %function
+    .thumb_func
+_cmp_apply_flood_scope:
+    push    {r4-r6, lr}
+    sub     sp, sp, #208
+    mov     r4, r0
+
+    ldr     r0, =g_comp_hash_mode
+    ldrb    r0, [r0]
+    lsls    r0, r0, #6
+    strb    r0, [r4, #PKT_OFF_PATH_LEN]
+
+    ldr     r0, =g_comp_send_unscoped
+    ldrb    r0, [r0]
+    cmp     r0, #0
+    bne     .Lcafs_done
+
+    ldr     r5, =g_comp_send_scope
+    ldr     r0, [r5, #0]
+    ldr     r1, [r5, #4]
+    orrs    r0, r0, r1
+    ldr     r1, [r5, #8]
+    orrs    r0, r0, r1
+    ldr     r1, [r5, #12]
+    orrs    r0, r0, r1
+    bne     .Lcafs_have_key
+
+    ldr     r5, =g_comp_scope_key
+    ldr     r0, [r5, #0]
+    ldr     r1, [r5, #4]
+    orrs    r0, r0, r1
+    ldr     r1, [r5, #8]
+    orrs    r0, r0, r1
+    ldr     r1, [r5, #12]
+    orrs    r0, r0, r1
+    beq     .Lcafs_done
+
+.Lcafs_have_key:
+    ldrb    r0, [r4, #PKT_OFF_HEADER]
+    lsrs    r0, r0, #MC_PH_TYPE_SHIFT
+    and     r0, r0, #MC_PH_TYPE_MASK
+    strb    r0, [sp, #12]
+    ldrh    r6, [r4, #PKT_OFF_PAYLOAD_LEN]
+    cmp     r6, #MC_MAX_PACKET_PAYLOAD
+    it      hi
+    movhi   r6, #MC_MAX_PACKET_PAYLOAD
+    movs    r1, #0
+1:  cmp     r1, r6
+    bhs     2f
+    add     r2, r4, #PKT_OFF_PAYLOAD
+    ldrb    r2, [r2, r1]
+    add     r3, sp, #13
+    strb    r2, [r3, r1]
+    adds    r1, r1, #1
+    b       1b
+2:  add     r0, sp, #8
+    str     r0, [sp, #0]
+    movs    r0, #2
+    str     r0, [sp, #4]
+    mov     r0, r5
+    movs    r1, #16
+    add     r2, sp, #12
+    adds    r3, r6, #1
+    bl      mc_hmac_sha256
+
+    ldrh    r0, [sp, #8]
+    cmp     r0, #0
+    it      eq
+    moveq   r0, #1
+    movw    r1, #0xFFFF
+    cmp     r0, r1
+    it      eq
+    subeq   r0, r0, #1
+    strh    r0, [r4, #PKT_OFF_TC0]
+    movs    r0, #0
+    strh    r0, [r4, #PKT_OFF_TC1]
+    ldrb    r0, [r4, #PKT_OFF_HEADER]
+    bic     r0, r0, #MC_PH_ROUTE_MASK
+    strb    r0, [r4, #PKT_OFF_HEADER]
+
+.Lcafs_done:
+    add     sp, sp, #208
+    pop     {r4-r6, pc}
 
 /* ----------------------------------------------------------------------------
  * Channel Table Management
@@ -634,7 +723,7 @@ mc_companion_handle_frame:
     cmp     r0, #CMD_GET_TUNING_PARAMS
     beq     .Lcmd_get_tuning
     cmp     r0, #CMD_SET_FLOOD_SCOPE_KEY
-    beq     .Lcmp_ok
+    beq     .Lcmd_set_scope_key
     cmp     r0, #CMD_GET_STATS
     beq     .Lcmd_get_stats
     cmp     r0, #CMD_SET_AUTOADD_CONFIG
@@ -644,7 +733,7 @@ mc_companion_handle_frame:
     cmp     r0, #CMD_GET_ALLOWED_REPEAT_FREQ
     beq     .Lcmd_get_repeat_freq
     cmp     r0, #CMD_SET_PATH_HASH_MODE
-    beq     .Lcmp_ok
+    beq     .Lcmd_set_hash_mode
     cmp     r0, #CMD_SET_ADVERT_LATLON
     beq     .Lcmd_set_latlon
     cmp     r0, #CMD_REBOOT
@@ -709,7 +798,8 @@ mc_companion_handle_frame:
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     ands    r0, r0, #1              /* repeat_enabled */
     bl      _cmp_put8
-    movs    r0, #0                  /* path_hash_mode = 0 (1-byte) */
+    ldr     r0, =g_comp_hash_mode
+    ldrb    r0, [r0]
     bl      _cmp_put8
     b       .Lcmp_finish
 
@@ -895,7 +985,9 @@ mc_companion_handle_frame:
 
     add     sp, sp, #184
 
-    /* Mark own packet seen so repeater echoes are dropped */
+    /* Apply path_hash_mode & regional TransportKey scope, then mark own packet seen */
+    mov     r0, r6
+    bl      _cmp_apply_flood_scope
     mov     r0, r4
     mov     r1, r6
     bl      _cmp_mark_own_pkt
@@ -1041,6 +1133,8 @@ mc_companion_handle_frame:
     adds    r0, r0, #2
     strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
 
+    mov     r0, r6
+    bl      _cmp_apply_flood_scope
     mov     r0, r4
     mov     r1, r6
     bl      _cmp_mark_own_pkt
@@ -1631,6 +1725,52 @@ mc_companion_handle_frame:
     ldr     r0, =928000; bl _cmp_put32
     b       .Lcmp_finish
 
+/* --- CMD_SET_FLOOD_SCOPE_KEY (54) & CMD_SET_PATH_HASH_MODE (61) --- */
+.Lcmd_set_scope_key:
+    cmp     r6, #2
+    blo     .Lcmp_err_arg
+    ldrb    r0, [r5, #1]
+    cmp     r0, #1
+    beq     2f
+    cmp     r0, #0
+    bne     .Lcmp_err_arg
+    ldr     r1, =g_comp_send_unscoped
+    strb    r0, [r1]
+    ldr     r1, =g_comp_send_scope
+    cmp     r6, #18
+    blo     1f
+    movs    r2, #0
+0:  adds    r3, r2, #2
+    ldrb    r3, [r5, r3]
+    strb    r3, [r1, r2]
+    adds    r2, r2, #1
+    cmp     r2, #16
+    blo     0b
+    b       .Lcmp_ok
+1:  movs    r0, #0
+    str     r0, [r1, #0]
+    str     r0, [r1, #4]
+    str     r0, [r1, #8]
+    str     r0, [r1, #12]
+    b       .Lcmp_ok
+2:  ldr     r1, =g_comp_send_unscoped
+    movs    r0, #1
+    strb    r0, [r1]
+    b       .Lcmp_ok
+
+.Lcmd_set_hash_mode:
+    cmp     r6, #3
+    blo     .Lcmp_err_arg
+    ldrb    r0, [r5, #1]
+    cmp     r0, #0
+    bne     .Lcmp_err_arg
+    ldrb    r0, [r5, #2]
+    cmp     r0, #3
+    bhs     .Lcmp_err_arg
+    ldr     r1, =g_comp_hash_mode
+    strb    r0, [r1]
+    b       .Lcmp_ok
+
 /* --- CMD_EXPORT_CONTACT (17): self flood advert when len < 33 --- */
 .Lcmd_export_contact:
     cmp     r6, #33
@@ -1869,6 +2009,8 @@ mc_companion_rx_packet:
     beq     .Lrx_advert
     cmp     r6, #MC_PT_ACK
     beq     .Lrx_ack
+    cmp     r6, #MC_PT_PATH
+    beq     .Lrx_path
     b       .Lrx_none
 
 /* --- 1. Group Channel Text Message (MC_PT_GRP_TXT = 0x05) --- */
@@ -2219,7 +2361,7 @@ mc_companion_rx_packet:
     movs    r0, #36
     b       .Lrx_ret
 
-/* --- 4. Delivery ACK Received (MC_PT_ACK = 0x03) --- */
+/* --- 4. Delivery ACK Received (MC_PT_ACK = 0x03) & Return PATH+ACK (MC_PT_PATH = 0x08) --- */
 .Lrx_ack:
     ldrh    r0, [r5, #PKT_OFF_PAYLOAD_LEN]
     cmp     r0, #4
@@ -2227,6 +2369,7 @@ mc_companion_rx_packet:
     add     r0, r5, #PKT_OFF_PAYLOAD
     bl      _cmp_get_u32
     mov     r6, r0                  /* ack u32 */
+.Lrx_ack_match:
     movs    r0, #0
     mov     r1, r6
     mov     r2, sp                  /* &sent_ms */
@@ -2255,6 +2398,123 @@ mc_companion_rx_packet:
     lsrs    r1, r2, #24; strb r1, [r0, #11]
     movs    r0, #12
     b       .Lrx_ret
+
+.Lrx_path:
+    ldrh    r7, [r5, #PKT_OFF_PAYLOAD_LEN]
+    cmp     r7, #20                 /* 2B hashes + 2B mac + >=16B block */
+    blo     .Lrx_none
+    ldrb    r0, [r5, #(PKT_OFF_PAYLOAD + 0)]
+    ldrb    r1, [r4, #NODE_OFF_PUB_KEY]
+    cmp     r0, r1
+    bne     .Lrx_none
+
+    ldrb    r8, [r5, #(PKT_OFF_PAYLOAD + 1)] /* src_hash */
+    ldr     r9, =g_comp_contact_cnt
+    ldr     r9, [r9]
+    ldr     r0, [r4, #NODE_OFF_NEIGHBOR_COUNT]
+    add     r11, r9, r0
+    movs    r10, #0
+.Lrx_path_loop:
+    cmp     r10, r11
+    bhs     .Lrx_none
+    cmp     r10, r9
+    bhs     .Lrx_path_nbr
+    ldr     r0, =g_comp_contacts
+    movs    r1, #COMP_CONT_STRIDE
+    mla     r6, r10, r1, r0
+    ldrb    r0, [r6, #0]
+    cmp     r0, r8
+    bne     .Lrx_path_next
+    mov     r1, r6
+    b       .Lrx_path_try
+.Lrx_path_nbr:
+    sub     r0, r10, r9
+    movs    r1, #NEIGHBOR_STRIDE
+    add     r6, r4, #NODE_OFF_NEIGHBORS
+    mla     r6, r0, r1, r6
+    ldrb    r0, [r6, #0]
+    cmp     r0, r8
+    bne     .Lrx_path_next
+    mov     r1, r6
+.Lrx_path_try:
+    movs    r2, #0
+1:  ldrb    r0, [r1, r2]; add r3, sp, #32; strb r0, [r3, r2]; adds r2, r2, #1; cmp r2, #32; blo 1b
+    add     r0, r4, #NODE_OFF_PRV_KEY
+    add     r1, sp, #32
+    mov     r2, sp
+    bl      mc_ed25519_key_exchange
+    cmp     r0, #0
+    beq     .Lrx_path_next
+    mov     r0, sp
+    add     r1, sp, #64
+    add     r2, r5, #(PKT_OFF_PAYLOAD + 2)
+    subs    r3, r7, #2
+    bl      mc_mac_then_decrypt
+    cmp     r0, #2
+    blt     .Lrx_path_next
+
+    /* Decrypted PATH payload at sp+64 of length r0: [path_len, path..., extra_type, extra...] */
+    mov     r8, r0                  /* dec_len */
+    add     r7, sp, #64
+    ldrb    r1, [r7, #0]            /* path_len */
+    lsrs    r2, r1, #6
+    cmp     r2, #3
+    beq     .Lrx_none
+    adds    r2, r2, #1              /* hash_size */
+    and     r3, r1, #MC_PATH_HASH_COUNT_MASK
+    mul     r2, r2, r3              /* path_bytes */
+    cmp     r2, #MC_MAX_PATH_SIZE
+    bhi     .Lrx_none
+    adds    r3, r2, #1              /* k = 1 + path_bytes */
+    cmp     r3, r8
+    bhs     .Lrx_none
+
+    /* Update contact's out_path_len & out_path if sender is in g_comp_contacts */
+    cmp     r10, r9
+    bhs     3f
+    strb    r1, [r6, #66]
+    movs    r0, #0
+2:  cmp     r0, r2
+    bhs     3f
+    adds    r12, r0, #1
+    ldrb    r12, [r7, r12]
+    adds    r1, r6, #68
+    strb    r12, [r1, r0]
+    adds    r0, r0, #1
+    b       2b
+3:
+    /* Check embedded extra_type == MC_PT_ACK (3) with >= 4B extra */
+    ldrb    r0, [r7, r3]
+    and     r0, r0, #0x0F
+    cmp     r0, #MC_PT_ACK
+    bne     .Lrx_path_upd_only
+    adds    r3, r3, #1
+    adds    r0, r3, #4
+    cmp     r0, r8
+    bhi     .Lrx_path_upd_only
+    add     r0, r7, r3
+    bl      _cmp_get_u32
+    mov     r6, r0
+    b       .Lrx_ack_match
+
+.Lrx_path_upd_only:
+    cmp     r10, r9
+    bhs     .Lrx_none
+    ldr     r0, [sp, #432]
+    cmp     r0, #0
+    beq     .Lrx_none
+    movs    r1, #COMP_FRAME_OUT;         strb r1, [r0, #0]
+    movs    r1, #33;                     strb r1, [r0, #1]
+    movs    r1, #0;                      strb r1, [r0, #2]
+    movs    r1, #PUSH_CODE_PATH_UPDATED; strb r1, [r0, #3]
+    movs    r2, #0
+4:  ldrb    r3, [r6, r2]; adds r12, r0, #4; strb r3, [r12, r2]; adds r2, r2, #1; cmp r2, #32; blo 4b
+    movs    r0, #36
+    b       .Lrx_ret
+
+.Lrx_path_next:
+    adds    r10, r10, #1
+    b       .Lrx_path_loop
 
 .Lrx_emit_msg_waiting:
     ldr     r0, [sp, #432]
@@ -3150,6 +3410,9 @@ _mfl_apply_prefs:
     ldr     r1, =.Lk_rxgain;    bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_rxgain
     ldr     r1, =.Lk_femgain;   bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_femgain
     ldr     r1, =.Lk_pin;       bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_pin
+    ldr     r1, =.Lk_hash_mode; bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_hash_mode
+    ldr     r1, =.Lk_defs_nm;   bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_defs_nm
+    ldr     r1, =.Lk_defs_key;  bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_defs_key
     ldr     r1, =.Lk_ota_root;  bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_ota_root
     ldr     r1, =.Lk_ota_owner; bl _mfl_match_pfx; cmp r0, #0; bne .Lmfl_k_ota_owner
     b       .Lmfl_next_line
@@ -3243,6 +3506,46 @@ _mfl_apply_prefs:
     ldr     r1, =g_comp_ble_pin
     str     r0, [r1]
     b       .Lmfl_next_line
+
+.Lmfl_k_hash_mode:
+    movs    r1, #1
+    bl      _mfl_parse_scaled
+    cmp     r0, #2
+    bhi     .Lmfl_next_line
+    ldr     r1, =g_comp_hash_mode
+    strb    r0, [r1]
+    b       .Lmfl_next_line
+
+.Lmfl_k_defs_nm:
+    ldr     r2, =g_comp_scope_name
+    movs    r3, #0
+1:  cmp     r3, #31; bhs 2f
+    ldrb    r1, [r0, r3]; cbz r1, 2f
+    strb    r1, [r2, r3]; adds r3, r3, #1; b 1b
+2:  movs    r1, #0; strb r1, [r2, r3]
+    b       .Lmfl_next_line
+
+.Lmfl_k_defs_key:
+    mov     r2, r0
+    ldr     r3, =g_comp_scope_key
+    movs    r1, #0
+1:  cmp     r1, #16; bhs .Lmfl_next_line
+    ldrb    r0, [r2, #0]
+    push    {r1-r3}
+    bl      _mfl_hex_nib
+    pop     {r1-r3}
+    cmp     r0, #0; blt .Lmfl_next_line
+    lsls    r12, r0, #4
+    ldrb    r0, [r2, #1]
+    push    {r1-r3, r12}
+    bl      _mfl_hex_nib
+    pop     {r1-r3, r12}
+    cmp     r0, #0; blt .Lmfl_next_line
+    orrs    r12, r12, r0
+    strb    r12, [r3, r1]
+    adds    r2, r2, #2
+    adds    r1, r1, #1
+    b       1b
 
 .Lmfl_k_ota_root:
     ldr     r1, =g_comp_ota_roots
@@ -3516,6 +3819,9 @@ mc_mcrs_handle_cmd:
 .Lk_rxgain:     .asciz "rxgain="
 .Lk_femgain:    .asciz "fem_rxgain="
 .Lk_pin:        .asciz "pin="
+.Lk_hash_mode:  .asciz "hash_mode="
+.Lk_defs_nm:    .asciz "defs_nm="
+.Lk_defs_key:   .asciz "defs_key="
 .Lk_ota_root:   .asciz "ota_root="
 .Lk_ota_owner:  .asciz "ota_owner="
 .Ls_custom_vars:.asciz "gps:0,screen:manual,led:1"

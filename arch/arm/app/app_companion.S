@@ -1376,6 +1376,36 @@ app_main:
     ldr     r0, =g_nf_st
     bl      mc_noise_floor_update
 
+    /* Emit PUSH_CODE_LOG_RX_DATA (0x88) for every heard LoRa frame BEFORE SeenTable filter
+     * so repeater echoes ("Heard N repeats") and RX Log reach the Companion app! */
+    cmp     r7, #173
+    bhi     .Lcomp_parse_rx
+    ldr     r0, =g_frm_out
+    movs    r1, #COMP_FRAME_OUT
+    strb    r1, [r0, #0]
+    adds    r1, r7, #3
+    strb    r1, [r0, #1]
+    movs    r1, #0
+    strb    r1, [r0, #2]
+    movs    r1, #PUSH_CODE_LOG_RX_DATA
+    strb    r1, [r0, #3]
+    ldrb    r1, [sp, #96]
+    strb    r1, [r0, #4]
+    ldrb    r1, [sp, #100]
+    rsbs    r1, r1, #0
+    strb    r1, [r0, #5]
+    ldr     r2, =g_radio_buf
+    movs    r3, #0
+1:  ldrb    r1, [r2, r3]
+    adds    r12, r0, #6
+    strb    r1, [r12, r3]
+    adds    r3, r3, #1
+    cmp     r3, r7
+    blo     1b
+    adds    r1, r7, #6
+    bl      _comp_send_push
+
+.Lcomp_parse_rx:
     ldr     r0, =g_radio_buf
     mov     r1, r7
     ldr     r2, =g_pkt
