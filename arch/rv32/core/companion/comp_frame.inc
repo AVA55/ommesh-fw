@@ -1189,8 +1189,35 @@ mc_companion_handle_frame:
     lbu     t4, 0(a0); li t5, 0; li t6, '1'; bne t4, t6, 21f; li t5, 1
 21: la      t0, g_comp_led_en; sb t5, 0(t0); j .Lcomp_ok
 .Lscv_gps:
-    li      t5, 0; beqz t2, 22f; lbu t4, 0(a0); li t6, '1'; bne t4, t6, 22f; li t5, 1
-22: la      t0, g_comp_gps_en; sb t5, 0(t0); j .Lcomp_ok
+    li      t5, 0
+    beqz    t2, 22f
+    lbu     t4, 0(a0)
+    li      t6, '1'
+    beq     t4, t6, 219f
+    li      t6, 'o'
+    bne     t4, t6, 22f
+    li      t6, 2
+    bltu    t2, t6, 22f
+    lbu     t4, 1(a0)
+    li      t6, 'n'
+    bne     t4, t6, 22f
+219:
+    li      t5, 1
+22: la      t0, g_comp_gps_en
+    sb      t5, 0(t0)
+    la      t0, .Lw_comp_gps_valid
+    lw      t0, 0(t0)
+    beqz    t0, 221f
+    li      t4, 0xFF
+    beqz    t5, 220f
+    li      t4, 0
+220:
+    sb      t4, 0(t0)
+221:
+    la      t0, g_comp_ts_dirty
+    li      t4, 1
+    sb      t4, 0(t0)
+    j       .Lcomp_ok
 .Lscv_fg:
     li      t4, 6; bne t3, t4, .Lscv_fg_real
     lbu     t4, 0(t1); li t5, 's'; bne t4, t5, .Lscv_fg_real

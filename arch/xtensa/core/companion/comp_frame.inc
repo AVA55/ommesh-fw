@@ -1049,51 +1049,148 @@ mc_companion_handle_frame:
 
 /* --- 40, 41, 42 --- */
 .Lcmd_get_custom_vars:
-    movi    a8, RESP_CODE_CUSTOM_VARS; s8i a8, a7, 0
+    movi    a8, RESP_CODE_CUSTOM_VARS
+    s8i     a8, a7, 0
     movi    a8, g_comp_custom_vars
+    movi    a12, 0
     l8ui    a9, a8, 0
     bnez    a9, 3f
-    movi    a9, g_comp_screen_mode; l8ui a9, a9, 0
+    movi    a9, g_comp_screen_mode
+    l8ui    a9, a9, 0
     movi    a8, .Lcv_def_auto
+    movi    a12, 16
     beqi    a9, 0, 3f
     movi    a8, .Lcv_def_manual
+    movi    a12, 18
     beqi    a9, 1, 3f
     movi    a8, .Lcv_def_off
+    movi    a12, 15
 3:  movi    a9, 0
-1:  movi    a10, 127; bgeu a9, a10, 2f
-    add     a10, a8, a9; l8ui a10, a10, 0; beqz a10, 2f
-    addi    a11, a7, 1; add a11, a11, a9; s8i a10, a11, 0
-    addi    a9, a9, 1; j 1b
-2:  addi    a4, a9, 1; j .Lcf_finish
+1:  movi    a10, 127
+    bgeu    a9, a10, 2f
+    add     a10, a8, a9
+    l8ui    a10, a10, 0
+    beqz    a10, 2f
+    addi    a11, a7, 1
+    add     a11, a11, a9
+    s8i     a10, a11, 0
+    addi    a9, a9, 1
+    j       1b
+2:  beqz    a12, 21f
+    movi    a10, g_comp_gps_en
+    l8ui    a10, a10, 0
+    addi    a10, a10, '0'
+    addi    a11, a7, 1
+    add     a11, a11, a12
+    s8i     a10, a11, 0
+21: addi    a4, a9, 1
+    j       .Lcf_finish
 
 .Lcmd_set_custom_var:
-    movi    a8, 2; bltu a4, a8, .Lcmd_err_arg
+    movi    a8, 2
+    bltu    a4, a8, .Lcmd_err_arg
     addi    a8, a4, -1
-    movi    a9, 127; bgeu a9, a8, 1f; mov a8, a9
-1:  movi    a10, g_comp_custom_vars; addi a11, a3, 1; mov a12, a8
-    XLEA    a9, sp, 340; s32i a8, a9, 0
-    call8   comp_memcpy
-    XLEA    a9, sp, 340; l32i a8, a9, 0
-    movi    a10, g_comp_custom_vars; add a10, a10, a8; movi a11, 0; s8i a11, a10, 0
-    /* Parse "screen:<auto|on|1|manual|off|0>" into g_comp_screen_mode + g_comp_screen_dirty */
-    movi    a9, 8; bltu a8, a9, .Lcmd_ok
-    movi    a10, g_comp_custom_vars
-    l8ui    a11, a10, 0; movi a12, 's'; bne a11, a12, .Lcmd_ok
-    l8ui    a11, a10, 1; movi a12, 'c'; bne a11, a12, .Lcmd_ok
-    l8ui    a11, a10, 6; movi a12, ':'; bne a11, a12, .Lcmd_ok
-    l8ui    a11, a10, 7
+    movi    a9, 127
+    bgeu    a9, a8, 1f
+    mov     a8, a9
+1:  /* Check "gps:<0|1|off|on>" -> sync g_comp_gps_en + g_ui_gps_valid + UI refresh */
+    movi    a9, 5
+    bltu    a8, a9, .Lscv_chk_scr
+    l8ui    a11, a3, 1
+    movi    a12, 'g'
+    bne     a11, a12, .Lscv_chk_scr
+    l8ui    a11, a3, 2
+    movi    a12, 'p'
+    bne     a11, a12, .Lscv_chk_scr
+    l8ui    a11, a3, 3
+    movi    a12, 's'
+    bne     a11, a12, .Lscv_chk_scr
+    l8ui    a11, a3, 4
+    movi    a12, ':'
+    bne     a11, a12, .Lscv_chk_scr
     movi    a13, 0
-    movi    a12, 'a'; beq a11, a12, 2f
-    movi    a12, '1'; beq a11, a12, 2f
-    movi    a12, 'm'; bne a11, a12, 3f; movi a13, 1; j 2f
-3:  movi    a12, '0'; bne a11, a12, 4f; movi a13, 2; j 2f
-4:  movi    a12, 'o'; bne a11, a12, .Lcmd_ok
-    l8ui    a11, a10, 8
-    movi    a12, 'n'; beq a11, a12, 2f
-    movi    a12, 'f'; bne a11, a12, .Lcmd_ok
+    l8ui    a11, a3, 5
+    movi    a12, '1'
+    beq     a11, a12, .Lscv_gps_1
+    movi    a12, 'o'
+    bne     a11, a12, .Lscv_gps_st
+    movi    a9, 6
+    bltu    a8, a9, .Lscv_gps_st
+    l8ui    a11, a3, 6
+    movi    a12, 'n'
+    bne     a11, a12, .Lscv_gps_st
+.Lscv_gps_1:
+    movi    a13, 1
+.Lscv_gps_st:
+    movi    a10, g_comp_gps_en
+    s8i     a13, a10, 0
+    movi    a10, g_ui_gps_valid
+    beqz    a10, .Lscv_gps_ui
+    movi    a11, 0xFF
+    beqz    a13, 11f
+    movi    a11, 0
+11: s8i     a11, a10, 0
+.Lscv_gps_ui:
+    movi    a10, g_comp_ts_dirty
+    movi    a13, 1
+    s8i     a13, a10, 0
+    j       .Lcmd_ok
+
+.Lscv_chk_scr:
+    /* Parse "screen:<auto|on|1|manual|off|0>" into g_comp_screen_mode + g_comp_screen_dirty */
+    movi    a9, 8
+    bltu    a8, a9, .Lscv_raw
+    l8ui    a11, a3, 1
+    movi    a12, 's'
+    bne     a11, a12, .Lscv_raw
+    l8ui    a11, a3, 2
+    movi    a12, 'c'
+    bne     a11, a12, .Lscv_raw
+    l8ui    a11, a3, 7
+    movi    a12, ':'
+    bne     a11, a12, .Lscv_raw
+    l8ui    a11, a3, 8
+    movi    a13, 0
+    movi    a12, 'a'
+    beq     a11, a12, 2f
+    movi    a12, '1'
+    beq     a11, a12, 2f
+    movi    a12, 'm'
+    bne     a11, a12, 3f
+    movi    a13, 1
+    j       2f
+3:  movi    a12, '0'
+    bne     a11, a12, 4f
     movi    a13, 2
-2:  movi    a10, g_comp_screen_mode;  s8i a13, a10, 0
-    movi    a10, g_comp_screen_dirty; movi a13, 1; s8i a13, a10, 0
+    j       2f
+4:  movi    a12, 'o'
+    bne     a11, a12, .Lcmd_ok
+    l8ui    a11, a3, 9
+    movi    a12, 'n'
+    beq     a11, a12, 2f
+    movi    a12, 'f'
+    bne     a11, a12, .Lcmd_ok
+    movi    a13, 2
+2:  movi    a10, g_comp_screen_mode
+    s8i     a13, a10, 0
+    movi    a10, g_comp_screen_dirty
+    movi    a13, 1
+    s8i     a13, a10, 0
+    j       .Lcmd_ok
+
+.Lscv_raw:
+    movi    a10, g_comp_custom_vars
+    addi    a11, a3, 1
+    mov     a12, a8
+    XLEA    a9, sp, 340
+    s32i    a8, a9, 0
+    call8   comp_memcpy
+    XLEA    a9, sp, 340
+    l32i    a8, a9, 0
+    movi    a10, g_comp_custom_vars
+    add     a10, a10, a8
+    movi    a11, 0
+    s8i     a11, a10, 0
     j       .Lcmd_ok
 
 .Lcmd_get_advert_path:

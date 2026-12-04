@@ -449,7 +449,13 @@ comp_poll_ui_gps:
     movi    a4, g_comp_screen_dirty
     l8ui    a5, a4, 0
     bnez    a5, .Lcpg_do_tick
-    movi    a4, g_last_ui_ms
+    movi    a4, g_comp_ts_dirty
+    l8ui    a5, a4, 0
+    beqz    a5, 1f
+    movi    a5, 0
+    s8i     a5, a4, 0
+    j       .Lcpg_do_tick
+1:  movi    a4, g_last_ui_ms
     l32i    a5, a4, 0
     sub     a6, a3, a5
     movi    a8, 1000

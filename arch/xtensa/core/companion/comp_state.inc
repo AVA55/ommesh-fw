@@ -51,6 +51,7 @@
     .weak mc_timesync_learn_pub
     .weak g_ui_ota_src
     .weak g_ui_ota_ver
+    .weak g_ui_gps_valid
     .weak mc_ota_handle_req
 
 .macro XLEA reg, base, off
@@ -175,12 +176,14 @@ g_comp_ui_show_clock:   .byte 0
 g_comp_screen_mode:     .byte 0
 g_comp_screen_dirty:    .byte 0
 g_comp_ts_dirty:        .byte 0
-g_comp_gps_en:          .byte 0
 g_comp_fw_chan:         .byte 0
 g_ui_ota_chk:           .byte 0
 g_ui_adv_feedback:      .byte 0
     .align 4
 g_ota_chk_ctx:          .space 64
+
+    .section .data.comp_defaults, "aw", @progbits
+g_comp_gps_en:          .byte 1
 
     .section .rodata
     .align 4

@@ -1415,4 +1415,5 @@ mc_flood_guard_peer_data:
 
     .weak g_ui_ota_src
     .weak g_ui_ota_ver
+    .weak g_ui_gps_valid
     .weak mc_ota_handle_req

@@ -1317,7 +1317,7 @@ mc_companion_handle_frame:
     subs    r2, r2, #1
     b       3b
 4:
-    /* gps:0/1 */
+    /* gps:0/1/off/on -> sync g_comp_gps_en + g_ui_gps_valid + UI refresh */
     cmp     r3, #3
     bne     .Lscv_chk_led
     ldrb    r12, [r1, #0]; cmp r12, #'g'; bne .Lscv_chk_led
@@ -1327,8 +1327,29 @@ mc_companion_handle_frame:
     cmp     r2, #0
     beq     5f
     ldrb    r12, [r0, #0]
-    cmp     r12, #'1'; it eq; moveq r3, #1
-5:  ldr     r1, =g_comp_gps_en; strb r3, [r1]
+    cmp     r12, #'1'
+    beq     51f
+    cmp     r12, #'o'
+    bne     5f
+    cmp     r2, #2
+    blo     5f
+    ldrb    r12, [r0, #1]
+    cmp     r12, #'n'
+    bne     5f
+51: movs    r3, #1
+5:  ldr     r1, =g_comp_gps_en
+    strb    r3, [r1]
+    ldr     r1, =g_ui_gps_valid
+    cmp     r1, #0
+    beq     52f
+    cmp     r3, #0
+    ite     eq
+    moveq   r0, #0xFF
+    movne   r0, #0
+    strb    r0, [r1]
+52: ldr     r1, =g_comp_ts_dirty
+    movs    r0, #1
+    strb    r0, [r1]
     b       .Lcmp_ok
 
 .Lscv_chk_led:

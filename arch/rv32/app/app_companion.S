@@ -799,7 +799,15 @@ app_main:
     mv      a1, s0
     la      a2, .Lcmp_fb1024
     call    mc_ui_render
-1:  lw      a0, NODE_OFF_UPTIME_MS(s0)
+1:  la      t2, g_comp_ts_dirty
+    lbu     t3, 0(t2)
+    beqz    t3, 5f
+    sb      zero, 0(t2)
+    la      a0, .Lcmp_ui_state
+    mv      a1, s0
+    la      a2, .Lcmp_fb1024
+    call    mc_ui_render
+5:  lw      a0, NODE_OFF_UPTIME_MS(s0)
     sub     t0, a0, s5
     li      t1, 1000
     bltu    t0, t1, .Lcmp_rtc_ok

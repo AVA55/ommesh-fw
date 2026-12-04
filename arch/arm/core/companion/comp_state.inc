@@ -107,6 +107,8 @@ g_comp_manual_add:      .byte 0
 g_comp_telem_modes:     .byte 0x02
 g_comp_led_en:          .byte 1
 g_comp_buzzer_en:       .byte 1
+    .global g_comp_gps_en
+g_comp_gps_en:          .byte 1
     .global g_comp_screen_mode
 g_comp_screen_mode:     .byte 0
 g_comp_autoadd_hops:    .byte 64
@@ -116,8 +118,6 @@ g_comp_screen_dirty:    .byte 0
 g_comp_loc_policy:      .byte 0
 g_comp_multi_acks:      .byte 0
 g_comp_fg_en:           .byte 0
-    .global g_comp_gps_en
-g_comp_gps_en:          .byte 0
 g_comp_fw_auto:         .byte 0
 g_comp_fw_chan:         .byte 0
     .global g_ui_ota_chk

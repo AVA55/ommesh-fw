@@ -152,17 +152,28 @@ int test_main(void) {
     CHECK(t_fnv1a(t_surf, 5000) != h_epd1, "epd_200x200_2msg_differs");
     t_pass("ui_mock_free_messages_cyrillic_and_epd");
 
-    /* 3. Zero-Mock GPS on Large TFT 240x135 */
+    /* 3. Zero-Mock GPS on OLED, T096 TFT 160x80 & Large TFT 240x135 (Search, Fix, Off + Hold) */
     ui_set_page(t_ui, 4); /* GPS */
+    CHECK_EQ(ui_call_btn(t_ui, 3, MC_ADV_TYPE_CHAT, 100), 5u, "gps_hold_action_5");
     CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 2) != 0, "gps_searching_render");
     u32 h_gps0 = t_fnv1a(t_surf, 64800);
+    CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 1) != 0, "gps_t096_search_render");
+    u32 h_t096_0 = t_fnv1a(t_surf, 25600);
 
     wr_le32(t_node + NODE_OFF_LAT, 54987650u);
     wr_le32(t_node + NODE_OFF_LON, 73368800u);
     g_ui_gps_valid = 1;
     g_ui_gps_sats = 9;
     CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 2) != 0, "gps_fix_render");
-    CHECK(t_fnv1a(t_surf, 64800) != h_gps0, "gps_fix_differs_from_search");
+    u32 h_gps1 = t_fnv1a(t_surf, 64800);
+    CHECK(h_gps1 != h_gps0, "gps_fix_differs_from_search");
+
+    g_ui_gps_valid = 0xFF;
+    CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 2) != 0, "gps_off_render");
+    u32 h_gps_off = t_fnv1a(t_surf, 64800);
+    CHECK(h_gps_off != h_gps0 && h_gps_off != h_gps1, "gps_off_differs_from_search_and_fix");
+    CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 1) != 0, "gps_t096_off_render");
+    CHECK(t_fnv1a(t_surf, 25600) != h_t096_0, "gps_t096_off_differs_from_search");
     t_pass("ui_mock_free_gps_tft");
 
     /* 3b. Companion OTA Tab (page 5 of 7: idle status + hold action + all 5 surfaces) */

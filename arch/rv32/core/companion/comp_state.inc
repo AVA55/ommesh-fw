@@ -47,6 +47,7 @@
 .weak mc_timesync_learn_pub
 .weak g_ui_ota_src
 .weak g_ui_ota_ver
+.weak g_ui_gps_valid
 .weak mc_ota_handle_req
 
 .section .bss.companion_v14, "aw", @nobits
@@ -118,8 +119,6 @@ g_comp_telem_modes:     .byte 0x02
 g_comp_loc_policy:      .byte 0
 g_comp_multi_acks:      .byte 0
 g_comp_fg_en:           .byte 0
-.globl g_comp_gps_en
-g_comp_gps_en:          .byte 0
 g_comp_fw_chan:         .byte 0
 .globl g_ui_ota_chk
 g_ui_ota_chk:           .byte 0
@@ -155,6 +154,10 @@ g_comp_ts_dirty:        .byte 0
 .balign 4
 g_ota_chk_ctx:          .space 64
 
+.section .data.comp_defaults, "aw", @progbits
+.globl g_comp_gps_en
+g_comp_gps_en:          .byte 1
+
 .section .rodata.companion_v14, "a", @progbits
 .Lcomp_build_date:  .asciz "2026-12-04"
 #if defined(TARGET_BOARD_XIAO_C6)
@@ -171,6 +174,7 @@ g_ota_chk_ctx:          .space 64
 .balign 4
 .Lw_comp_ota_src:   .word g_ui_ota_src
 .Lw_comp_ota_ver:   .word g_ui_ota_ver
+.Lw_comp_gps_valid: .word g_ui_gps_valid
 .Lw_comp_ota_hreq:  .word mc_ota_handle_req
 .Lcpk_name:         .asciz "name="
 .Lcpk_freq:         .asciz "freq="

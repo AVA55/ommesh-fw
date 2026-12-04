@@ -50,7 +50,10 @@ extern u8  g_ui_ota_chk;
 extern u8  g_ui_adv_feedback;
 extern u8  g_ui_ota_src[];
 extern u8  g_comp_screen_mode;
+extern u8  g_comp_ts_dirty;
+extern u8  g_comp_gps_en;
 extern u8  g_rptr_screen_mode;
+u8 g_ui_gps_valid;
 extern u32 g_ui_msg_count;
 extern u8  g_ui_msg_ring[];
 extern u8  g_last_msg_from[];
@@ -498,6 +501,42 @@ static void test_4_companion_v14_cmds(void) {
     cmd[0] = CMD_SET_CUSTOM_VAR; memcpy(cmd + 1, "screen:1", 8);
     send_cmd(t_node_a, cmd, 9);
     CHECK(t_out[3] == RESP_CODE_OK && g_comp_screen_mode == 0u, "t4_screen_set_1");
+
+    /* GPS custom var sync (default enabled=1; gps:0/off -> ui=0xFF, gps:1/on -> ui=0) */
+    CHECK_EQ(g_comp_gps_en, 1u, "t4_gps_def_on");
+    g_comp_ts_dirty = 0;
+    cmd[0] = CMD_SET_CUSTOM_VAR; memcpy(cmd + 1, "gps:0", 5);
+    send_cmd(t_node_a, cmd, 6);
+    CHECK(t_out[3] == RESP_CODE_OK && g_comp_gps_en == 0u && g_ui_gps_valid == 0xFFu && g_comp_ts_dirty == 1u, "t4_gps_set_0");
+
+    cmd[0] = CMD_GET_CUSTOM_VARS;
+    cv_len = send_cmd(t_node_a, cmd, 1);
+    u32 found_gps0 = 0;
+    for (u32 i = 4; i + 5 <= cv_len; i++) {
+        if (memcmp(t_out + i, "gps:0", 5) == 0) found_gps0 = 1;
+    }
+    CHECK(found_gps0 == 1u, "t4_cv_has_gps0");
+
+    g_comp_ts_dirty = 0;
+    cmd[0] = CMD_SET_CUSTOM_VAR; memcpy(cmd + 1, "gps:1", 5);
+    send_cmd(t_node_a, cmd, 6);
+    CHECK(t_out[3] == RESP_CODE_OK && g_comp_gps_en == 1u && g_ui_gps_valid == 0u && g_comp_ts_dirty == 1u, "t4_gps_set_1");
+
+    cmd[0] = CMD_GET_CUSTOM_VARS;
+    cv_len = send_cmd(t_node_a, cmd, 1);
+    u32 found_gps1 = 0;
+    for (u32 i = 4; i + 5 <= cv_len; i++) {
+        if (memcmp(t_out + i, "gps:1", 5) == 0) found_gps1 = 1;
+    }
+    CHECK(found_gps1 == 1u, "t4_cv_has_gps1");
+
+    cmd[0] = CMD_SET_CUSTOM_VAR; memcpy(cmd + 1, "gps:off", 7);
+    send_cmd(t_node_a, cmd, 8);
+    CHECK(t_out[3] == RESP_CODE_OK && g_comp_gps_en == 0u && g_ui_gps_valid == 0xFFu, "t4_gps_set_off");
+
+    cmd[0] = CMD_SET_CUSTOM_VAR; memcpy(cmd + 1, "gps:on", 6);
+    send_cmd(t_node_a, cmd, 7);
+    CHECK(t_out[3] == RESP_CODE_OK && g_comp_gps_en == 1u && g_ui_gps_valid == 0u, "t4_gps_set_on");
 
     /* Repeater CLI get/set screen */
     CHECK_EQ(g_rptr_screen_mode, 0u, "t4_rptr_screen_def");
