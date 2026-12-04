@@ -43,9 +43,18 @@
 | `proto` | `region_room.S` | 541 | 918 | 733 |
 | `proto` | `storage_fs.S` | 1783 | 1929 | 1705 |
 | `proto` | `timesync.S` | 1279 | 1135 | 1102 |
+| `proto` | `ui/screens/scr_advert.inc` | 59 | 39 | 41 |
+| `proto` | `ui/screens/scr_ble_pin.inc` | 46 | 36 | 36 |
+| `proto` | `ui/screens/scr_gps.inc` | 104 | 73 | 75 |
+| `proto` | `ui/screens/scr_home.inc` | 306 | 285 | 301 |
+| `proto` | `ui/screens/scr_messages.inc` | 223 | 114 | 128 |
+| `proto` | `ui/screens/scr_nodes.inc` | 91 | 51 | 51 |
+| `proto` | `ui/screens/scr_ota.inc` | 306 | 171 | 185 |
+| `proto` | `ui/screens/scr_radio.inc` | 101 | 72 | 70 |
+| `proto` | `ui/screens/scr_repeater.inc` | 278 | 194 | 202 |
 | `proto` | `ui/ui_canvas.inc` | 797 | 570 | 568 |
 | `proto` | `ui/ui_format.inc` | 1390 | 689 | 847 |
-| `proto` | `ui/ui_render.inc` | 1775 | 1122 | 1155 |
+| `proto` | `ui/ui_render.inc` | 619 | 405 | 398 |
 | `proto` | `ui/ui_state.inc` | 274 | 424 | 453 |
 | `proto` | `ui_engine.S` | 102 | 47 | 56 |
 | `radio` | `lr2021.S` | — | 1206 | — |
@@ -356,7 +365,7 @@
 | `mc_ui_on_button` | func | `ui/ui_state.inc:L113-L113` (1L) | `ui/ui_state.inc:L299-L392` (94L) | `ui/ui_state.inc:L357-L453` (97L) |
 | `mc_ui_render` | func | `ui/ui_render.inc:L29-L40` (12L) | `ui/ui_render.inc:L21-L32` (12L) | `ui/ui_render.inc:L27-L36` (10L) |
 | `mc_ui_render_last_band` | func | `ui/ui_render.inc:L11-L24` (14L) | `ui/ui_render.inc:L9-L17` (9L) | `ui/ui_render.inc:L10-L22` (13L) |
-| `mc_ui_render_surface` | func | `ui/ui_render.inc:L46-L1689` (1644L) | `ui/ui_render.inc:L37-L1116` (1080L) | `ui/ui_render.inc:L41-L1149` (1109L) |
+| `mc_ui_render_surface` | func | `ui/ui_render.inc:L46-L534` (489L) | `ui/ui_render.inc:L37-L399` (363L) | `ui/ui_render.inc:L41-L392` (352L) |
 | `mc_ws_frame_encode` | func | `bridge_net.S:L488-L570` (83L) | `bridge_net.S:L589-L654` (66L) | `bridge_net.S:L538-L623` (86L) |
 | `ymdhms_to_epoch2000` | func | — | — | `lpp_sensors.S:L727-L786` (60L) |
 

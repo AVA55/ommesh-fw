@@ -57,6 +57,10 @@ boards/<board>/board.S (board_init: configure BTN pull-up; board_config/g_board_
         (arch/<isa>/proto/ui/ui_state.inc)
   └─▶ Framebuffer Render & Hardware Blit / Sleep:
         mc_ui_render_surface                          (arch/<isa>/proto/ui/ui_render.inc)
+        ├─ per-screen layouts (OLED 128x64, TFT 160x80, Large 240x135 / EPD):
+        │    arch/<isa>/proto/ui/screens/
+        │      scr_home.inc, scr_messages.inc, scr_nodes.inc, scr_radio.inc,
+        │      scr_gps.inc, scr_ota.inc, scr_advert.inc, scr_repeater.inc, scr_ble_pin.inc
         ├─ helper formatting / glyphs                 (arch/<isa>/proto/ui/ui_{format,canvas}.inc)
         └─ hardware blit / display off:
              ARM:    _comp_refresh_ui / _rptr_refresh_ui -> hal_display_blit_1bit / hal_display_off
@@ -197,7 +201,8 @@ Serial/Net Bridge:       proto/bridge_net.S (mc_bridge_*)
 
 | Symptom | Run These Commands First |
 |---|---|
-| Button / display / sleep issue on `<board>` | `python tools/symbol_index.py --board <board>` then `--refs mc_ui_btn_event` |
+| Button / display / sleep issue on `<board>` | `python tools/symbol_index.py --board <board>` then `--refs app_poll_button` |
+| Edit a specific UI screen (Home/Msg/GPS/OTA/…) | Open `arch/<isa>/proto/ui/screens/scr_<name>.inc` directly (all 3 display sizes inside) |
 | Trace where inside `app_main` a feature runs | `python tools/symbol_index.py --outline app_main --arch <isa> --file companion` |
 | Find all callers of any `mc_*` / `hal_*` function | `python tools/symbol_index.py --refs <symbol>` |
 | Check struct offsets or magic constants | `python tools/symbol_index.py --const <pattern>` |

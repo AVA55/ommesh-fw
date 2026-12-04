@@ -35,7 +35,7 @@ All three architectures under `arch/{arm,rv32,xtensa}/` share a mirrored subsyst
 | `core/` | `packet.S`, `advert.S`, `radio_math.S`, `mesh.S`, `repeater_cli.S`, `repeater_storage.S`, `repeater_admin.S`, `companion.S` → `companion/{comp_state,comp_frame,comp_rx,comp_storage,comp_ota_check}.inc` |
 | `ota/` | `inflate.S`, `release.S`, `inplace.S`, `ota.S` → `ota/{ota_state,ota_helpers,ota_req,ota_fwstate}.inc` |
 | `ble/` | `p256.S`, `ble_crypto.S`, `att.S`, `smp.S` |
-| `proto/` | `mcrs_ext.S`, `region_room.S`, `timesync.S`, `bridge_net.S`, `storage_fs.S`, `lpp_sensors.S`, `gps_nmea.S`, `ui_engine.S` → `ui/{ui_state,ui_canvas,ui_format,ui_render}.inc` |
+| `proto/` | `mcrs_ext.S`, `region_room.S`, `timesync.S`, `bridge_net.S`, `storage_fs.S`, `lpp_sensors.S`, `gps_nmea.S`, `ui_engine.S` → `ui/{ui_state,ui_canvas,ui_format,ui_render}.inc` → `ui/screens/scr_{home,messages,nodes,radio,gps,ota,advert,repeater,ble_pin}.inc` |
 | `radio/` | `sx1262.S` (ARM & Xtensa), `lr2021.S` (RV32) |
 | `hal/` | MCU startup, clocks, SPI/I2C/UART/USB, flash/RNG, `softdevice_svc.S` → `sd/{sd_soc,sd_ble_init,sd_ble_poll}.inc` (ARM) |
 | `app/` | `app_common.S` (shared FlashOps/OTA/display runtime), `app_companion.S`, `app_repeater.S` |
