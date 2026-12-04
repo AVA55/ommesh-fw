@@ -20,7 +20,7 @@ mc_companion_note_advert:
     it      ne
     ldrne   r2, [r0, #NODE_OFF_UPTIME_MS]
     str     r2, [r1, #16]
-    ldr     r1, =g_comp_screen_dirty
+    ldr     r1, =g_comp_ts_dirty
     movs    r2, #1
     strb    r2, [r1]
     bx      lr
@@ -83,7 +83,7 @@ mc_companion_ota_check_poll:
 .Locp_done:
     cmp     r0, #0
     beq     2f
-    ldr     r1, =g_comp_screen_dirty
+    ldr     r1, =g_comp_ts_dirty
     movs    r2, #1
     strb    r2, [r1]
 2:  bx      lr
@@ -108,7 +108,7 @@ mc_companion_ota_check_trigger:
     ldr     r0, =g_ui_ota_chk
     movs    r1, #OTA_CHK_CHECKING
     strb    r1, [r0]
-    ldr     r0, =g_comp_screen_dirty
+    ldr     r0, =g_comp_ts_dirty
     movs    r1, #1
     strb    r1, [r0]
 
@@ -568,7 +568,7 @@ mc_companion_ota_check_rx:
 .Locr_commit:
     ldr     r0, =g_ui_ota_chk
     strb    r2, [r0]
-    ldr     r0, =g_comp_screen_dirty
+    ldr     r0, =g_comp_ts_dirty
     movs    r1, #1
     strb    r1, [r0]
     movs    r0, #1

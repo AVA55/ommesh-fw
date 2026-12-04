@@ -50,6 +50,7 @@ extern u8  g_ui_ota_chk;
 extern u8  g_ui_adv_feedback;
 extern u8  g_ui_ota_src[];
 extern u8  g_comp_screen_mode;
+extern u8  g_comp_screen_dirty;
 extern u8  g_comp_ts_dirty;
 extern u8  g_comp_gps_en;
 extern u8  g_rptr_screen_mode;
@@ -834,14 +835,20 @@ static void test_8_companion_ota_check_engine(void) {
     /* 1. No OTA root key -> immediate OTA_CHK_CHECKING (1), then OTA_CHK_NO_ROOT (2) at +600 ms */
     memset(g_comp_ota_policy, 0, 24);
     wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 10000u);
+    g_comp_screen_dirty = 0;
+    g_comp_ts_dirty = 0;
     CHECK_EQ(mc_companion_ota_check_trigger(t_node_a, 0, g_comp_tx_pkt), 0u, "t8_noroot_ret");
     CHECK_EQ(g_ui_ota_chk, OTA_CHK_CHECKING, "t8_noroot_checking");
+    CHECK(g_comp_ts_dirty == 1u && g_comp_screen_dirty == 0u, "t8_trigger_redraw_only");
     wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 10500u);
     CHECK_EQ(mc_companion_ota_check_poll(t_node_a), 0u, "t8_noroot_500ms");
     CHECK_EQ(g_ui_ota_chk, OTA_CHK_CHECKING, "t8_noroot_still_chk");
     wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 10600u);
+    g_comp_screen_dirty = 0;
+    g_comp_ts_dirty = 0;
     CHECK_EQ(mc_companion_ota_check_poll(t_node_a), 1u, "t8_noroot_600ms");
     CHECK_EQ(g_ui_ota_chk, OTA_CHK_NO_ROOT, "t8_noroot_res");
+    CHECK(g_comp_ts_dirty == 1u && g_comp_screen_dirty == 0u, "t8_poll_redraw_only");
 
     /* 2. Pinned root key, no 0-hop repeater neighbor -> OTA_CHK_NO_RPTR (3) at +600 ms */
     memset(g_comp_ota_roots, 0xAA, 32);
@@ -912,9 +919,12 @@ static void test_8_companion_ota_check_engine(void) {
     u32 enc_n = mc_encrypt_then_mac(shared, t_pkt2 + PKT_OFF_PAYLOAD + 2, reply_plain, 29);
     wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2));
 
+    g_comp_screen_dirty = 0;
+    g_comp_ts_dirty = 0;
     CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3), 0u, "t8_rx_consumed");
     CHECK_EQ(g_ui_ota_chk, OTA_CHK_AVAILABLE, "t8_chk_avail");
     CHECK_MEM(g_ui_ota_ver, "0.9.0-ota28", 12, "t8_ver_str");
+    CHECK(g_comp_ts_dirty == 1u && g_comp_screen_dirty == 0u, "t8_rx_redraw_only");
 
     /* 5. Second check -> NONE (status=2) -> OTA_CHK_UP_TO_DATE (4), and 8s timeout -> OTA_CHK_NO_REPLY (5) */
     wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 40000u);
@@ -936,8 +946,11 @@ static void test_8_companion_ota_check_engine(void) {
 
     /* 6. Advert feedback timer (2500 ms auto-clear) */
     wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 60000u);
+    g_comp_screen_dirty = 0;
+    g_comp_ts_dirty = 0;
     mc_companion_note_advert(t_node_a);
     CHECK_EQ(g_ui_adv_feedback, 1u, "t8_adv_fb_on");
+    CHECK(g_comp_ts_dirty == 1u && g_comp_screen_dirty == 0u, "t8_adv_redraw_only");
     wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 62400u);
     CHECK_EQ(mc_companion_ota_check_poll(t_node_a), 0u, "t8_adv_fb_2400");
     CHECK_EQ(g_ui_adv_feedback, 1u, "t8_adv_fb_still_on");

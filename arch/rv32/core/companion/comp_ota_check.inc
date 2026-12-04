@@ -15,7 +15,7 @@ mc_companion_note_advert:
     beqz    a0, 1f
     lw      t2, NODE_OFF_UPTIME_MS(a0)
 1:  sw      t2, 16(t0)
-    la      t0, g_comp_screen_dirty
+    la      t0, g_comp_ts_dirty
     sb      t1, 0(t0)
     ret
 .size mc_companion_note_advert, .-mc_companion_note_advert
@@ -63,7 +63,7 @@ mc_companion_ota_check_poll:
 
 .Locp_done:
     beqz    a0, 2f
-    la      t0, g_comp_screen_dirty
+    la      t0, g_comp_ts_dirty
     li      t1, 1
     sb      t1, 0(t0)
 2:  ret
@@ -104,7 +104,7 @@ mc_companion_ota_check_trigger:
     la      t0, g_ui_ota_chk
     li      t1, OTA_CHK_CHECKING
     sb      t1, 0(t0)
-    la      t0, g_comp_screen_dirty
+    la      t0, g_comp_ts_dirty
     li      t1, 1
     sb      t1, 0(t0)
 
@@ -414,7 +414,7 @@ mc_companion_ota_check_rx:
 
 .Locr_commit:
     la      t0, g_ui_ota_chk; sb t2, 0(t0)
-    la      t0, g_comp_screen_dirty; li t1, 1; sb t1, 0(t0)
+    la      t0, g_comp_ts_dirty; li t1, 1; sb t1, 0(t0)
     li      a0, 1
     j       .Locr_epilog
 .Locr_ret0:

@@ -15,7 +15,7 @@ mc_companion_note_advert:
     beqz    a2, 1f
     l32i    a10, a2, NODE_OFF_UPTIME_MS
 1:  s32i    a10, a8, 16
-    movi    a8, g_comp_screen_dirty
+    movi    a8, g_comp_ts_dirty
     s8i     a9, a8, 0
     retw.n
     .size mc_companion_note_advert, .-mc_companion_note_advert
@@ -69,7 +69,7 @@ mc_companion_ota_check_poll:
 
 .Lxocp_done:
     beqz    a2, 2f
-    movi    a5, g_comp_screen_dirty
+    movi    a5, g_comp_ts_dirty
     movi    a6, 1
     s8i     a6, a5, 0
 2:  retw.n
@@ -98,7 +98,7 @@ mc_companion_ota_check_trigger:
     movi    a8, g_ui_ota_chk
     movi    a9, OTA_CHK_CHECKING
     s8i     a9, a8, 0
-    movi    a8, g_comp_screen_dirty
+    movi    a8, g_comp_ts_dirty
     movi    a9, 1
     s8i     a9, a8, 0
 
@@ -384,7 +384,7 @@ mc_companion_ota_check_rx:
 
 .Lxocr_commit:
     movi    a8, g_ui_ota_chk; s8i a7, a8, 0
-    movi    a8, g_comp_screen_dirty; movi a9, 1; s8i a9, a8, 0
+    movi    a8, g_comp_ts_dirty; movi a9, 1; s8i a9, a8, 0
     movi    a2, 1
     retw.n
 .Lxocr_ret0:
