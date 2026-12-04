@@ -950,9 +950,6 @@ app_main:
     s32i    a9, sp, 4               /* save total frame len */
     call8   comp_flush_pending_tx
 
-    call8   hal_read_batt_mv
-    s16i    a10, a4, NODE_OFF_BATT_MV
-
     movi    a7, g_in_frame
     l8ui    a8, a7, 3               /* body[0] opcode */
     l32i    a9, sp, 4

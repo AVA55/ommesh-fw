@@ -25,6 +25,7 @@
 .equ BCFG_OFF_BATT_ADC,         25
 .equ BCFG_OFF_BATT_CTRL,        26
 .equ BCFG_OFF_BATT_POL,         27
+.equ BATT_DEADBAND_MV,          25
 
 .equ ROM_SPIFLASH_ERASE_SECTOR, 0x400009FC
 .equ ROM_SPIFLASH_WRITE,        0x40000A14
@@ -73,6 +74,8 @@ g_esp_sim_flash_ptr:        .word 0
     .global g_esp_sim_flash_size
 g_esp_sim_flash_size:       .word 0
 g_esp_flash_unlocked:       .word 0
+g_batt_ema_q4:              .word 0
+g_batt_rep_mv:              .word 0
 
     .global g_esp_otadata_base
 g_esp_otadata_base:         .word 0
@@ -308,7 +311,38 @@ hal_read_batt_mv:
     bltu    a7, a8, .Lbatt_nom
     movi    a8, 4300
     bltu    a8, a7, .Lbatt_nom
+
+    /* EMA (alpha=1/4, Q4 fixed-point) + 25 mV hysteresis deadband to prevent status-bar/EPD flicker */
+    movi    a4, g_batt_ema_q4
+    l32i    a5, a4, 0
+    movi    a6, g_batt_rep_mv
+    bnez    a5, .Lbatt_ema_upd
+    slli    a5, a7, 4
+    s32i    a5, a4, 0
+    s32i    a7, a6, 0
     mov     a2, a7
+    retw.n
+
+.Lbatt_ema_upd:
+    srli    a8, a5, 2
+    sub     a5, a5, a8
+    slli    a8, a7, 2
+    add     a5, a5, a8
+    s32i    a5, a4, 0
+    addi    a5, a5, 8
+    srli    a5, a5, 4               /* ema_mv */
+    l32i    a8, a6, 0               /* rep_mv */
+    sub     a9, a5, a8
+    bgez    a9, 1f
+    neg     a9, a9
+1:  movi    a10, BATT_DEADBAND_MV
+    bltu    a9, a10, .Lbatt_keep_rep
+    s32i    a5, a6, 0
+    mov     a2, a5
+    retw.n
+
+.Lbatt_keep_rep:
+    mov     a2, a8
     retw.n
 
 .Lbatt_nom:

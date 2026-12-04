@@ -38,6 +38,7 @@
     .equ UI_OFF_MANUAL_OFF,     16
     .equ BTN_OFF_IS_DOWN,       8
     .equ UI_SCREEN_TIMEOUT_MS,  60000
+    .equ BATT_POLL_INTERVAL_MS, 60000
 
     .bss
     .align 3
@@ -55,6 +56,7 @@ g_frm_pos:      .word 0
 g_frm_last_ms:  .word 0
 g_line_len:     .word 0
 g_last_sec_ms:  .word 0
+g_last_batt_ms: .word 0
 g_trial_boot:   .word 0
 g_unix_ms:      .space 8
 
@@ -924,6 +926,8 @@ app_main:
     bl      hal_millis
     ldr     r1, =g_last_sec_ms
     str     r0, [r1]
+    ldr     r1, =g_last_batt_ms
+    str     r0, [r1]
 
 /* --- Main Event Loop --- */
 .Lcomp_loop:
@@ -1076,7 +1080,14 @@ app_main:
     str     r2, [r1, #0]
     str     r3, [r1, #4]
 
-    /* Refresh battery CayenneLPP + coherent GPS UTC/coords */
+    /* Refresh battery CayenneLPP every 60s (avoids 1Hz ADC/divider wake & E-Paper flicker) */
+    ldr     r1, =g_last_batt_ms
+    ldr     r2, [r1]
+    subs    r3, r6, r2
+    ldr     r0, =BATT_POLL_INTERVAL_MS
+    cmp     r3, r0
+    blo     .Lcomp_1hz_gps
+    str     r6, [r1]
     bl      hal_read_batt_mv
     strh    r0, [r4, #NODE_OFF_BATT_MV]
     sub     sp, sp, #8
@@ -1087,6 +1098,8 @@ app_main:
     movs    r3, #1
     bl      mc_lpp_add_volt
     add     sp, sp, #8
+
+.Lcomp_1hz_gps:
 
     ldr     r1, =g_ui_gps_valid
     ldrb    r2, [r1]

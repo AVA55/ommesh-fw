@@ -21,15 +21,21 @@
     .equ SAADC_TASKS_START,     0x000
     .equ SAADC_TASKS_SAMPLE,    0x004
     .equ SAADC_TASKS_STOP,      0x008
+    .equ SAADC_TASKS_CALIBRATE, 0x00C
     .equ SAADC_EVENTS_STARTED,  0x100
     .equ SAADC_EVENTS_END,      0x104
+    .equ SAADC_EVENTS_CALDONE,  0x110
+    .equ SAADC_EVENTS_STOPPED,  0x114
     .equ SAADC_ENABLE,          0x500
     .equ SAADC_CH0_PSELP,       0x510
     .equ SAADC_CH0_PSELN,       0x514
     .equ SAADC_CH0_CONFIG,      0x518
     .equ SAADC_RESOLUTION,      0x5F0
+    .equ SAADC_OVERSAMPLE,      0x5F4
     .equ SAADC_RESULT_PTR,      0x62C
     .equ SAADC_RESULT_MAXCNT,   0x630
+
+    .equ BATT_DEADBAND_MV,      25
 
     .equ SCB_AIRCR,             0xE000ED0C
     .equ AIRCR_SYSRESET,        0x05FA0004
@@ -44,6 +50,12 @@
 saadc_sample_buf:
     .hword 0
     .hword 0
+saadc_cal_done:
+    .word 0
+saadc_ema_q4:
+    .word 0
+saadc_rep_mv:
+    .word 0
 
     .text
 
@@ -261,56 +273,89 @@ hal_read_batt_mv:
     str     r0, [r6, #SAADC_ENABLE]
     movs    r0, #2                  /* 12-bit resolution */
     str     r0, [r6, #SAADC_RESOLUTION]
+    movs    r0, #5                  /* 32x hardware oversampling */
+    str     r0, [r6, #SAADC_OVERSAMPLE]
     str     r5, [r6, #SAADC_CH0_PSELP]
     movs    r0, #0
     str     r0, [r6, #SAADC_CH0_PSELN]
 
-    /* CH0.CONFIG: GAIN=(batt_gain << 8), REFSEL=Internal(0), TACQ=10us(2<<16) */
+    /* CH0.CONFIG: GAIN=(batt_gain << 8), REFSEL=Internal(0), TACQ=40us(5<<16), BURST=1(1<<24) */
     ldrb    r0, [r4, #BCFG_BATT_GAIN]
     lsls    r0, r0, #8
-    orr     r0, r0, #(2 << 16)
+    orr     r0, r0, #(5 << 16)
+    orr     r0, r0, #(1 << 24)
     str     r0, [r6, #SAADC_CH0_CONFIG]
 
+    /* One-time SAADC offset calibration */
+    ldr     r2, =saadc_cal_done
+    ldr     r0, [r2]
+    cmp     r0, #0
+    bne     .Lbatt_cal_ok
+    movs    r0, #1
+    str     r0, [r2]
+    movs    r0, #0
+    str     r0, [r6, #SAADC_EVENTS_CALDONE]
+    movs    r0, #1
+    str     r0, [r6, #SAADC_TASKS_CALIBRATE]
+    ldr     r1, =100000
+2:
+    ldr     r0, [r6, #SAADC_EVENTS_CALDONE]
+    cmp     r0, #0
+    bne     .Lbatt_cal_ok
+    subs    r1, r1, #1
+    bne     2b
+.Lbatt_cal_ok:
     ldr     r0, =saadc_sample_buf
     str     r0, [r6, #SAADC_RESULT_PTR]
     movs    r0, #1
     str     r0, [r6, #SAADC_RESULT_MAXCNT]
     movs    r0, #0
+    str     r0, [r6, #SAADC_EVENTS_CALDONE]
     str     r0, [r6, #SAADC_EVENTS_STARTED]
     str     r0, [r6, #SAADC_EVENTS_END]
+    str     r0, [r6, #SAADC_EVENTS_STOPPED]
 
     movs    r0, #1
     str     r0, [r6, #SAADC_TASKS_START]
     ldr     r1, =50000
-2:
+3:
     ldr     r0, [r6, #SAADC_EVENTS_STARTED]
     cmp     r0, #0
-    bne     3f
+    bne     4f
     subs    r1, r1, #1
-    bne     2b
-3:
+    bne     3b
+4:
     movs    r0, #1
     str     r0, [r6, #SAADC_TASKS_SAMPLE]
-    ldr     r1, =50000
-4:
+    ldr     r1, =100000
+5:
     ldr     r0, [r6, #SAADC_EVENTS_END]
     cmp     r0, #0
-    bne     5f
+    bne     6f
     subs    r1, r1, #1
-    bne     4b
-5:
+    bne     5b
+6:
     movs    r0, #1
     str     r0, [r6, #SAADC_TASKS_STOP]
+    ldr     r1, =50000
+7:
+    ldr     r0, [r6, #SAADC_EVENTS_STOPPED]
+    cmp     r0, #0
+    bne     8f
+    subs    r1, r1, #1
+    bne     7b
+8:
     movs    r0, #0
+    str     r0, [r6, #SAADC_OVERSAMPLE]
     str     r0, [r6, #SAADC_ENABLE]
 
     /* Disable divider pin */
     ldrb    r0, [r4, #BCFG_BATT_EN]
     cmp     r0, #0xFF
-    beq     6f
+    beq     9f
     movs    r1, #0
     bl      hal_gpio_write
-6:
+9:
     ldr     r0, =saadc_sample_buf
     ldrsh   r0, [r0]
     cmp     r0, #0
@@ -320,6 +365,39 @@ hal_read_batt_mv:
     mul     r0, r0, r1
     movw    r1, #1000
     udiv    r0, r0, r1
+
+    /* EMA (alpha=1/4, Q4 fixed-point) + 25 mV hysteresis deadband to prevent status-bar/EPD flicker */
+    ldr     r4, =saadc_ema_q4
+    ldr     r5, =saadc_rep_mv
+    ldr     r1, [r4]
+    cmp     r1, #0
+    bne     .Lbatt_ema_upd
+    cmp     r0, #0
+    beq     .Lbatt_ret
+    lsls    r1, r0, #4
+    str     r1, [r4]
+    str     r0, [r5]
+.Lbatt_ret:
+    pop     {r4-r6, pc}
+
+.Lbatt_ema_upd:
+    lsrs    r2, r1, #2
+    subs    r1, r1, r2
+    add     r1, r1, r0, lsl #2
+    str     r1, [r4]
+    adds    r2, r1, #8
+    lsrs    r2, r2, #4              /* ema_mv */
+    ldr     r3, [r5]                /* rep_mv */
+    subs    r0, r2, r3
+    it      lt
+    rsblt   r0, r0, #0
+    cmp     r0, #BATT_DEADBAND_MV
+    blo     .Lbatt_keep_rep
+    str     r2, [r5]
+    mov     r0, r2
+    pop     {r4-r6, pc}
+.Lbatt_keep_rep:
+    mov     r0, r3
     pop     {r4-r6, pc}
 
 .Lbatt_zero:
