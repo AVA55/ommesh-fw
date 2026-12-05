@@ -198,6 +198,10 @@ ble_txq_buf:            .space (BLE_TXQ_SLOTS * BLE_TXQ_STRIDE)
 .Lnus_base_uuid:
     .byte 0x9E,0xCA,0xDC,0x24,0x0E,0xE5,0xA9,0xE0,0x93,0xF3,0xA3,0xB5,0x00,0x00,0x40,0x6E
 
+/* Fast connection parameters: 7.5..15 ms, latency 0, timeout 5 s (iOS/Android/Win compatible) */
+    .balign 2
+.Lactive_conn_params:
+    .hword 6, 12, 0, 500
 /* Fast connection parameters for OTA upload: 7.5..15 ms, latency 0, timeout 20 s */
     .balign 2
 .Lupload_conn_params:

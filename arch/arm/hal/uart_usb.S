@@ -103,6 +103,7 @@ usbd_active:        .word 0
 usbd_configured:    .word 0
 usbd_irq_cnt:       .word 0
 usbd_ep2in_ready:   .word 0
+usbd_tx_stalled:    .word 0
 usbd_dtr:           .word 0
 usbd_boot_req:      .word 0
 usbd_ep0_in_ptr:    .word 0
@@ -629,6 +630,12 @@ USBD_IRQHandler:
     ldr     r1, =usbd_dtr
     ldr     r2, [r1]                /* old_dtr */
     str     r0, [r1]
+    cmp     r0, #0
+    beq     10f
+    ldr     r1, =usbd_tx_stalled
+    movs    r3, #0
+    str     r3, [r1]
+10:
     /* Status stage first so Windows receives clean ACK */
     movs    r3, #1
     str     r3, [r4, #USBD_TASKS_EP0STATUS]
@@ -763,11 +770,14 @@ USBD_IRQHandler:
     ldr     r5, [r4, #USBD_EPDATASTATUS]
     str     r5, [r4, #USBD_EPDATASTATUS]   /* W1C */
 
-    /* Bit 2 = EP2IN sent to host -> mark TX ready */
+    /* Bit 2 = EP2IN sent to host -> mark TX ready & clear stall flag */
     tst     r5, #(1 << 2)
     beq     .Lirq_chk_out2
     ldr     r0, =usbd_ep2in_ready
     movs    r1, #1
+    str     r1, [r0]
+    ldr     r0, =usbd_tx_stalled
+    movs    r1, #0
     str     r1, [r0]
 
 .Lirq_chk_out2:
@@ -951,6 +961,21 @@ hal_serial_write:
     blo     1b
 
 .Lsw_wait_ready:
+    /* Fast path: if EP2IN is free, send immediately (even if host left DTR=0) */
+    ldr     r0, =usbd_ep2in_ready
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lsw_start_dma
+    /* If no terminal opened COM port (DTR=0) or previous write stalled, drop in 0 ms
+     * so BLE/LoRa loops are NEVER blocked by an unread USB CDC endpoint! */
+    ldr     r0, =usbd_dtr
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     .Lsw_done
+    ldr     r0, =usbd_tx_stalled
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lsw_done
     bl      hal_millis
     mov     r8, r0                  /* start_ms */
 2:
@@ -965,9 +990,12 @@ hal_serial_write:
     bl      hal_wdt_feed
     bl      hal_millis
     subs    r0, r0, r8
-    cmp     r0, #250
+    cmp     r0, #50
     blo     2b
-    /* Timed out waiting for host IN read -> abort without hanging firmware */
+    /* Timed out waiting for host IN read -> latch stall until host drains EP2IN */
+    ldr     r0, =usbd_tx_stalled
+    movs    r1, #1
+    str     r1, [r0]
     b       .Lsw_done
 
 .Lsw_start_dma:

@@ -167,20 +167,22 @@ _comp_send_reply:
 1:  b       hal_serial_write
 2:  bx      lr
 
-/* Broadcast async push frame r0 (total len r1 = 3 + plen) to BOTH USB and BLE NUS */
+/* Broadcast async push frame r0 (total len r1 = 3 + plen) to BOTH BLE NUS and USB */
     .type _comp_send_push, %function
     .thumb_func
 _comp_send_push:
     push    {r4-r5, lr}
     mov     r4, r0
     mov     r5, r1
-    bl      hal_serial_write
     cmp     r5, #3
     bls     1f
     adds    r0, r4, #3
     subs    r1, r5, #3
     bl      sd_ble_send_frame
-1:  pop     {r4-r5, pc}
+1:  mov     r0, r4
+    mov     r1, r5
+    bl      hal_serial_write
+    pop     {r4-r5, pc}
 
 /* Sync g_comp_screen_mode / message wake -> g_ui_st, render UI, and blit OR power off display */
     .type _comp_refresh_ui, %function

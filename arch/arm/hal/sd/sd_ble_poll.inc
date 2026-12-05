@@ -689,6 +689,12 @@ sd_ble_poll:
     movhs   r2, #1
 1:  ldr     r1, =ble_authenticated; strb r2, [r1]
     ldr     r1, =g_ble_connected;   str  r2, [r1]
+    /* Request low-latency 7.5..15 ms BLE connection interval once authenticated */
+    cmp     r2, #0
+    beq     .Lsbp_evt_loop
+    mov     r0, r6
+    ldr     r1, =.Lactive_conn_params
+    svc     #SVC_SD_GAP_CONN_PARAM_UPD
     b       .Lsbp_evt_loop
 
 /* --- 0x21 / 0x23 / 0x01 / 0x52 / 0x55 / 0x56 Protocol Plumbing --- */
