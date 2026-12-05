@@ -152,3 +152,39 @@ u32 __bswapsi2(u32 x) {
     volatile u32 b3 = (x & 0xFF000000u) >> 24;
     return b0 | b1 | b2 | b3;
 }
+
+#ifdef ARCH_ARM
+/* ARM EABI memory helpers emitted by older LLVM/Clang (e.g. clang-18 on
+ * Ubuntu 24.04) for struct copies and zero-init in freestanding C tests.
+ * Note: __aeabi_memset takes (dest, n, c) — count and value are swapped vs memset! */
+void __aeabi_memcpy(void *dst, const void *src, size_t n) {
+    volatile u8 *d = (volatile u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+}
+void __aeabi_memcpy4(void *dst, const void *src, size_t n) { __aeabi_memcpy(dst, src, n); }
+void __aeabi_memcpy8(void *dst, const void *src, size_t n) { __aeabi_memcpy(dst, src, n); }
+
+void __aeabi_memmove(void *dst, const void *src, size_t n) {
+    volatile u8 *d = (volatile u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    if ((const u8 *)dst < s) {
+        for (size_t i = 0; i < n; i++) d[i] = s[i];
+    } else if ((const u8 *)dst > s) {
+        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    }
+}
+void __aeabi_memmove4(void *dst, const void *src, size_t n) { __aeabi_memmove(dst, src, n); }
+void __aeabi_memmove8(void *dst, const void *src, size_t n) { __aeabi_memmove(dst, src, n); }
+
+void __aeabi_memset(void *dst, size_t n, int c) {
+    volatile u8 *d = (volatile u8 *)dst;
+    for (size_t i = 0; i < n; i++) d[i] = (u8)c;
+}
+void __aeabi_memset4(void *dst, size_t n, int c) { __aeabi_memset(dst, n, c); }
+void __aeabi_memset8(void *dst, size_t n, int c) { __aeabi_memset(dst, n, c); }
+
+void __aeabi_memclr(void *dst, size_t n) { __aeabi_memset(dst, n, 0); }
+void __aeabi_memclr4(void *dst, size_t n) { __aeabi_memset(dst, n, 0); }
+void __aeabi_memclr8(void *dst, size_t n) { __aeabi_memset(dst, n, 0); }
+#endif
