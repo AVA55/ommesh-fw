@@ -2,7 +2,9 @@
  * MeshCore Pure Xtensa LX7 Assembly — ESP32-S3 Display HAL
  * Supports BOTH:
  *   - I2C0 (0x60013000) SSD1306 128x64 OLED (Heltec V4, Heltec V3, T3-S3)
- *   - SPI SSD1682 250x122 e-paper (Heltec Wireless Paper)
+ *   - SPI 250x122 E-Paper (Heltec Wireless Paper): auto-detects both
+ *     Fitipower LCMEN2R13EFC1 (V1.1, BUSY=LOW) and Solomon SSD1682 (V1.1.1+,
+ *     BUSY=HIGH), rendering native 250x122 landscape UI (mode=4) rotated 270 deg.
  * Windowed ABI, dc232b + ESP32-S3 compatible.
  * ============================================================================ */
 
@@ -11,6 +13,10 @@
 #undef BOARD_HELTEC_PAPER
 #undef BOARD_T3S3
 #include "meshcore_consts.inc"
+
+    .weak mc_ui_render_last_band
+    .weak hal_wdt_feed
+    .weak g_esp_sim_flash_ptr
 
 .equ I2C0_BASE,                 0x60013000
 .equ I2C_SCL_LOW_OFF,           0x00
@@ -92,6 +98,42 @@
     .byte 0xAF                      /* Display ON (sent AFTER GDDRAM clear!) */
 .Lssd1306_zero16:
     .byte 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0
+
+/* E-Paper static command payload tables (Fitipower FC1 & Solomon SSD1682) */
+.Lepd_fc1_00:   .byte 0xDF
+.Lepd_fc1_50:   .byte 0xB7
+.Lepd_fc1_00f:  .byte 0xFF
+.Lepd_fc1_50f:  .byte 0xD7
+.Lepd_fc1_slp:  .byte 0xA5
+.Lepd_s82_01:   .byte 249, 0x00
+.Lepd_s82_18:   .byte 0x80
+.Lepd_s82_37:   .byte 0x00, 0x80, 0x03, 0x0E
+.Lepd_s82_3c:   .byte 0x01
+.Lepd_s82_3cf:  .byte 0x80
+.Lepd_s82_11:   .byte 0x03
+.Lepd_s82_44:   .byte 0x00, 0x0F
+.Lepd_s82_45:   .byte 0x00, 249
+.Lepd_s82_00:   .byte 0x00
+.Lepd_s82_b1:   .byte 0xB1
+.Lepd_s82_b9:   .byte 0xB9
+.Lepd_s82_c7:   .byte 0xC7
+.Lepd_s82_cf:   .byte 0xCF
+.Lepd_s82_22:   .byte 0xF7
+.Lepd_s82_22f:  .byte 0xFF
+.Lepd_s82_slp:  .byte 0x01
+
+/* Fitipower FC1 partial-refresh LUTs (0x20..0x24, 5 x 56 bytes, from heltec/paper/epaper.rs) */
+.Lepd_fc1_lut:
+    .byte 0x01,0x06,0x03,0x02,0x01,0x01,0x01, 0x01,0x06,0x02,0x01,0x01,0x01,0x01
+    .space 42, 0
+    .byte 0x01,0x06,0x03,0x02,0x81,0x01,0x01, 0x01,0x06,0x02,0x01,0x01,0x01,0x01
+    .space 42, 0
+    .byte 0x01,0x86,0x83,0x82,0x81,0x01,0x01, 0x01,0x86,0x82,0x01,0x01,0x01,0x01
+    .space 42, 0
+    .byte 0x01,0x46,0x43,0x02,0x01,0x01,0x01, 0x01,0x46,0x42,0x01,0x01,0x01,0x01
+    .space 42, 0
+    .byte 0x01,0x06,0x03,0x42,0x41,0x01,0x01, 0x01,0x06,0x02,0x01,0x01,0x01,0x01
+    .space 42, 0
 
     .text
 
@@ -187,74 +229,320 @@ i2c0_send_block:
 
 
 /* ----------------------------------------------------------------------------
- * Internal helper: SSD1682 3-wire/4-wire bit-banged SPI byte (a2 = byte)
+ * Internal helpers: E-Paper bit-banged SPI (mode 0) with proper CS framing
+ * and BUSY polling for both Fitipower FC1 (panel=0, BUSY active LOW) and
+ * Solomon SSD1682 (panel=1, BUSY active HIGH).
  * ---------------------------------------------------------------------------- */
     .align 4
-    .type epd_spi_byte, @function
-epd_spi_byte:
-    entry   sp, 32
+    .type epd_spi_tx, @function
+epd_spi_tx:
+    /* a2 = buf_ptr, a3 = len (fast GPIO_OUT_W1TS/W1TC for pins < 32) */
+    entry   sp, 16
+    beqz    a3, .Lepd_tx_done
     movi    a4, g_board_cfg
     l8ui    a5, a4, BCFG_OFF_DISP_SCL   /* SCK = GPIO3 */
     l8ui    a6, a4, BCFG_OFF_DISP_SDA   /* MOSI = GPIO2 */
-    movi    a7, 8
-.Lepd_bit:
-    mov     a10, a5
-    movi    a11, 0
-    call8   hal_gpio_write
-    extui   a11, a2, 7, 1
-    slli    a2, a2, 1
-    mov     a10, a6
-    call8   hal_gpio_write
-    mov     a10, a5
-    movi    a11, 1
-    call8   hal_gpio_write
-    addi    a7, a7, -1
-    bnez    a7, .Lepd_bit
-    mov     a10, a5
-    movi    a11, 0
-    call8   hal_gpio_write
+    movi    a8, 1
+    ssl     a5
+    sll     a5, a8                      /* a5 = 1 << SCK */
+    ssl     a6
+    sll     a6, a8                      /* a6 = 1 << MOSI */
+    movi    a4, GPIO_BASE
+.Lepd_tx_byte:
+    l8ui    a7, a2, 0
+    movi    a9, 8
+.Lepd_tx_bit:
+    s32i    a5, a4, 0x0C                /* SCK = 0 */
+    bbci    a7, 7, 1f
+    s32i    a6, a4, 0x08                /* MOSI = 1 */
+    j       2f
+1:  s32i    a6, a4, 0x0C                /* MOSI = 0 */
+2:  memw
+    slli    a7, a7, 1
+    s32i    a5, a4, 0x08                /* SCK = 1 (rising edge latch) */
+    memw
+    addi    a9, a9, -1
+    bnez    a9, .Lepd_tx_bit
+    s32i    a5, a4, 0x0C                /* SCK = 0 */
+    addi    a2, a2, 1
+    addi    a3, a3, -1
+    bnez    a3, .Lepd_tx_byte
+    memw
+.Lepd_tx_done:
     retw.n
-    .size epd_spi_byte, .-epd_spi_byte
+    .size epd_spi_tx, .-epd_spi_tx
 
-/* Helper: epd_cmd(a2 = cmd) */
+/* Helper: epd_spi_rx(a2 = buf_ptr, a3 = len)
+ * Reads `len` bytes MSB-first over 3-wire SPI (SDA already switched to input). */
     .align 4
-    .type epd_cmd, @function
-epd_cmd:
-    entry   sp, 32
+    .type epd_spi_rx, @function
+epd_spi_rx:
+    entry   sp, 16
+    beqz    a3, .Lepd_rx_done
     movi    a4, g_board_cfg
-    l8ui    a10, a4, BCFG_OFF_DISP_DC
-    movi    a11, 0
-    call8   hal_gpio_write
-    l8ui    a10, a4, BCFG_OFF_DISP_CS
-    movi    a11, 0
-    call8   hal_gpio_write
-    mov     a10, a2
-    call8   epd_spi_byte
-    l8ui    a10, a4, BCFG_OFF_DISP_CS
-    movi    a11, 1
-    call8   hal_gpio_write
+    l8ui    a5, a4, BCFG_OFF_DISP_SCL   /* SCK = GPIO3 */
+    l8ui    a6, a4, BCFG_OFF_DISP_SDA   /* SDA = GPIO2 */
+    movi    a8, 1
+    ssl     a5
+    sll     a5, a8                      /* a5 = 1 << SCK */
+    ssl     a6
+    sll     a6, a8                      /* a6 = 1 << SDA */
+    movi    a4, GPIO_BASE
+.Lepd_rx_byte:
+    movi    a7, 0
+    movi    a9, 8
+.Lepd_rx_bit:
+    s32i    a5, a4, 0x0C                /* SCK = 0 */
+    memw
+    slli    a7, a7, 1
+    s32i    a5, a4, 0x08                /* SCK = 1 (sample on rising edge) */
+    memw
+    l32i    a8, a4, 0x3C                /* GPIO_IN */
+    and     a8, a8, a6
+    beqz    a8, 1f
+    addi    a7, a7, 1
+1:  addi    a9, a9, -1
+    bnez    a9, .Lepd_rx_bit
+    s32i    a5, a4, 0x0C                /* SCK = 0 */
+    s8i     a7, a2, 0
+    addi    a2, a2, 1
+    addi    a3, a3, -1
+    bnez    a3, .Lepd_rx_byte
+    memw
+.Lepd_rx_done:
     retw.n
-    .size epd_cmd, .-epd_cmd
+    .size epd_spi_rx, .-epd_spi_rx
 
-/* Helper: epd_data(a2 = byte) */
+/* Helper: epd_read(a2 = cmd, a3 = out_ptr, a4 = out_len)
+ * 3-wire half-duplex SPI read: sends cmd (DC=0), switches SDA to input,
+ * reads `out_len` bytes (DC=1), restores SDA to output. */
     .align 4
-    .type epd_data, @function
-epd_data:
+    .type epd_read, @function
+epd_read:
     entry   sp, 32
-    movi    a4, g_board_cfg
-    l8ui    a10, a4, BCFG_OFF_DISP_DC
-    movi    a11, 1
-    call8   hal_gpio_write
-    l8ui    a10, a4, BCFG_OFF_DISP_CS
+    s8i     a2, sp, 0
+    movi    a5, g_board_cfg
+    l8ui    a10, a5, BCFG_OFF_DISP_CS
     movi    a11, 0
     call8   hal_gpio_write
-    mov     a10, a2
-    call8   epd_spi_byte
-    l8ui    a10, a4, BCFG_OFF_DISP_CS
+    l8ui    a10, a5, BCFG_OFF_DISP_DC
+    movi    a11, 0
+    call8   hal_gpio_write
+    mov     a10, sp
+    movi    a11, 1
+    call8   epd_spi_tx
+    l8ui    a10, a5, BCFG_OFF_DISP_SDA
+    movi    a11, 0
+    call8   hal_gpio_set_input
+    l8ui    a10, a5, BCFG_OFF_DISP_DC
+    movi    a11, 1
+    call8   hal_gpio_write
+    mov     a10, a3
+    mov     a11, a4
+    call8   epd_spi_rx
+    l8ui    a10, a5, BCFG_OFF_DISP_CS
+    movi    a11, 1
+    call8   hal_gpio_write
+    l8ui    a10, a5, BCFG_OFF_DISP_SDA
+    call8   hal_gpio_set_output
+    retw.n
+    .size epd_read, .-epd_read
+
+/* Helper: epd_s82_load_waveform(a2 = is_fast) -> a2 (1=HOLD LUT loaded, 0=fallback)
+ * Mirrors meshcore_rust epaper.rs::load_waveform + with_hold:
+ *   1. Loads panel's temp-compensated OTP LUT (0xB1 full / 0xB9 fast) via 0x22/0x20.
+ *   2. Reads 153B LUT via 3-wire 0x33 into g_epd_lut.
+ *   3. Appends HOLD group (VSH1 for black, VSL for white, >=2 frames) to kill
+ *      ghosting & white-grey drift, then writes 153B back via 0x32. */
+    .align 4
+    .type epd_s82_load_waveform, @function
+epd_s82_load_waveform:
+    entry   sp, 32
+    movi    a11, .Lepd_s82_b1
+    beqz    a2, 1f
+    movi    a11, .Lepd_s82_b9
+1:  movi    a10, 0x22
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 0x20
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    call8   epd_wait_idle
+
+    movi    a10, 0x33
+    movi    a11, g_epd_lut
+    movi    a12, 153
+    call8   epd_read
+
+    /* Scan 12 waveform groups (timing at +60 + g*7) for first empty slot */
+    movi    a4, g_epd_lut
+    movi    a5, 0                   /* frames = 0 */
+    movi    a6, 0                   /* g = 0..11 */
+    addi    a7, a4, 60              /* t = &w[60 + g*7] */
+.Lwf_grp:
+    movi    a8, 12
+    bgeu    a6, a8, .Lwf_fail
+    l8ui    a8, a7, 0
+    l8ui    a9, a7, 1
+    or      a10, a8, a9
+    l8ui    a11, a7, 2
+    or      a10, a10, a11
+    l8ui    a11, a7, 3
+    or      a10, a10, a11
+    l8ui    a12, a7, 4
+    or      a10, a10, a12
+    l8ui    a13, a7, 5
+    or      a10, a10, a13
+    l8ui    a13, a7, 6
+    or      a10, a10, a13
+    beqz    a10, .Lwf_empty
+    /* frames += (t[0] + t[1] + t[3] + t[4]) * (t[6] + 1) */
+    add     a8, a8, a9
+    add     a8, a8, a11
+    add     a8, a8, a12
+    addi    a13, a13, 1
+    mull    a8, a8, a13
+    add     a5, a5, a8
+    addi    a7, a7, 7
+    addi    a6, a6, 1
+    j       .Lwf_grp
+
+.Lwf_empty:
+    beqz    a5, .Lwf_fail           /* read failed (empty LUT) -> fallback */
+    /* Append HOLD group: [0x40, 0x80, 0x40, 0x80, 0x00] at w[i*12 + g] */
+    add     a8, a4, a6
+    movi    a9, 0x40                /* VSH1 -> black */
+    movi    a10, 0x80               /* VSL  -> white */
+    movi    a11, 0x00               /* VCOM */
+    s8i     a9,  a8, 0
+    s8i     a10, a8, 12
+    s8i     a9,  a8, 24
+    s8i     a10, a8, 36
+    s8i     a11, a8, 48
+    /* hold_frames = clamp((frames + 14) / 15, 2, 6) -> crisp anti-ghosting pulse */
+    addi    a10, a5, 14
+    movi    a11, 15
+    call8   xt_udiv32
+    movi    a8, 2
+    bgeu    a10, a8, 2f
+    movi    a10, 2
+2:  movi    a8, 6
+    bltu    a10, a8, 3f
+    movi    a10, 6
+3:  s8i     a10, a7, 0              /* w[60 + g*7] = hold_frames */
+    movi    a10, 0x32
+    movi    a11, g_epd_lut
+    movi    a12, 153
+    call8   epd_send
+    movi    a2, 1
+    retw.n
+
+.Lwf_fail:
+    movi    a2, 0
+    retw.n
+    .size epd_s82_load_waveform, .-epd_s82_load_waveform
+
+/* Helper: epd_send(a2 = cmd_byte, a3 = data_ptr, a4 = data_len)
+ * Holds CS LOW across command (DC=0) and entire data payload (DC=1). */
+    .align 4
+    .type epd_send, @function
+epd_send:
+    entry   sp, 32
+    s8i     a2, sp, 0
+    movi    a5, g_board_cfg
+    l8ui    a10, a5, BCFG_OFF_DISP_CS
+    movi    a11, 0
+    call8   hal_gpio_write
+    l8ui    a10, a5, BCFG_OFF_DISP_DC
+    movi    a11, 0
+    call8   hal_gpio_write
+    mov     a10, sp
+    movi    a11, 1
+    call8   epd_spi_tx
+    beqz    a4, .Lepd_snd_hi
+    l8ui    a10, a5, BCFG_OFF_DISP_DC
+    movi    a11, 1
+    call8   hal_gpio_write
+    mov     a10, a3
+    mov     a11, a4
+    call8   epd_spi_tx
+.Lepd_snd_hi:
+    l8ui    a10, a5, BCFG_OFF_DISP_CS
     movi    a11, 1
     call8   hal_gpio_write
     retw.n
-    .size epd_data, .-epd_data
+    .size epd_send, .-epd_send
+
+/* Helper: epd_wait_idle(void)
+ * Waits up to 5000ms for panel BUSY pin to become idle while feeding WDT.
+ * FC1 (panel=0): busy while LOW (idle == 1).
+ * SSD1682 (panel=1): busy while HIGH (idle == 0). */
+    .align 4
+    .type epd_wait_idle, @function
+epd_wait_idle:
+    entry   sp, 32
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Lepd_wi_done
+1:
+    movi    a4, g_board_cfg
+    l8ui    a5, a4, BCFG_OFF_DISP_BUSY
+    movi    a4, g_epd_panel
+    l32i    a6, a4, 0                   /* 0=FC1 (idle=1), 1=SSD1682 (idle=0) */
+    call8   hal_millis
+    mov     a7, a10                     /* start_ms */
+.Lepd_wi_lp:
+    mov     a10, a5
+    call8   hal_gpio_read
+    beqz    a6, .Lepd_wi_fc1
+    beqz    a10, .Lepd_wi_done          /* SSD1682 idle when BUSY == 0 */
+    j       .Lepd_wi_chk
+.Lepd_wi_fc1:
+    bnez    a10, .Lepd_wi_done          /* FC1 idle when BUSY == 1 */
+.Lepd_wi_chk:
+    movi    a8, hal_wdt_feed
+    beqz    a8, 2f
+    callx8  a8
+2:  call8   hal_millis
+    sub     a8, a10, a7
+    movi    a9, 5000
+    bgeu    a8, a9, .Lepd_wi_done
+    movi    a10, 5
+    call8   hal_delay_ms
+    j       .Lepd_wi_lp
+.Lepd_wi_done:
+    retw.n
+    .size epd_wait_idle, .-epd_wait_idle
+
+/* Helper: epd_set_s82_window(void) — SSD1682 16x250 RAM window & cursor (0,0) */
+    .align 4
+    .type epd_set_s82_window, @function
+epd_set_s82_window:
+    entry   sp, 32
+    movi    a10, 0x11
+    movi    a11, .Lepd_s82_11
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 0x44
+    movi    a11, .Lepd_s82_44
+    movi    a12, 2
+    call8   epd_send
+    movi    a10, 0x45
+    movi    a11, .Lepd_s82_45
+    movi    a12, 2
+    call8   epd_send
+    movi    a10, 0x4E
+    movi    a11, .Lepd_s82_00
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 0x4F
+    movi    a11, .Lepd_s82_00
+    movi    a12, 1
+    call8   epd_send
+    retw.n
+    .size epd_set_s82_window, .-epd_set_s82_window
 
 
 /* ----------------------------------------------------------------------------
@@ -421,7 +709,7 @@ hal_display_init:
     s32i    a5, a4, 0
     retw.n
 
-    /* === SSD1682 250x122 E-Paper (Heltec Wireless Paper) === */
+    /* === 2.13" 250x122 E-Paper (Heltec Wireless Paper V1.1 FC1 / V1.1.1+ SSD1682) === */
 .Ldisp_epd_init:
     l8ui    a10, a4, BCFG_OFF_DISP_CS
     movi    a11, 1
@@ -430,16 +718,28 @@ hal_display_init:
     call8   hal_gpio_set_output
 
     l8ui    a10, a4, BCFG_OFF_DISP_DC
+    movi    a11, 1
+    call8   hal_gpio_write
+    l8ui    a10, a4, BCFG_OFF_DISP_DC
     call8   hal_gpio_set_output
+
+    l8ui    a10, a4, BCFG_OFF_DISP_SCL
+    movi    a11, 0
+    call8   hal_gpio_write
     l8ui    a10, a4, BCFG_OFF_DISP_SCL
     call8   hal_gpio_set_output
+
+    l8ui    a10, a4, BCFG_OFF_DISP_SDA
+    movi    a11, 0
+    call8   hal_gpio_write
     l8ui    a10, a4, BCFG_OFF_DISP_SDA
     call8   hal_gpio_set_output
+
     l8ui    a10, a4, BCFG_OFF_DISP_BUSY
     movi    a11, 0
     call8   hal_gpio_set_input
 
-    /* Hardware reset pulse */
+    /* Hardware reset pulse + panel auto-detect (BUSY=0 -> FC1, BUSY=1 -> SSD1682) */
     l8ui    a6, a4, BCFG_OFF_DISP_RST
     mov     a10, a6
     movi    a11, 0
@@ -448,35 +748,64 @@ hal_display_init:
     call8   hal_gpio_set_output
     movi    a10, 10
     call8   hal_delay_ms
+
+    l8ui    a10, a4, BCFG_OFF_DISP_BUSY
+    call8   hal_gpio_read
+    movi    a7, 0
+    beqz    a10, 1f
+    movi    a7, 1                   /* BUSY=1 while RST=LOW -> Solomon SSD1682 */
+1:  movi    a8, g_epd_panel
+    s32i    a7, a8, 0
+
     mov     a10, a6
     movi    a11, 1
     call8   hal_gpio_write
     movi    a10, 10
     call8   hal_delay_ms
+    call8   epd_wait_idle
 
-    /* SSD1682 software reset + 250-gate setup (from heltec/paper/src/epaper.rs) */
-    movi    a10, 0x12               /* SWRESET */
-    call8   epd_cmd
-    movi    a10, 10
-    call8   hal_delay_ms
-    movi    a10, 0x01               /* Driver output control: 249 (250 rows) */
-    call8   epd_cmd
-    movi    a10, 249
-    call8   epd_data
+    bnez    a7, .Ldisp_epd_s82
+
+    /* Fitipower LCMEN2R13EFC1 (V1.1) full-refresh panel setup */
     movi    a10, 0x00
-    call8   epd_data
-    movi    a10, 0x18               /* Internal temperature sensor */
-    call8   epd_cmd
-    movi    a10, 0x80
-    call8   epd_data
-    movi    a10, 0x11               /* Data entry mode: X+, Y+ */
-    call8   epd_cmd
-    movi    a10, 0x03
-    call8   epd_data
-    movi    a10, 0x3C               /* Border waveform */
-    call8   epd_cmd
+    movi    a11, .Lepd_fc1_00
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 0x50
+    movi    a11, .Lepd_fc1_50
+    movi    a12, 1
+    call8   epd_send
+    j       .Ldisp_epd_ready
+
+.Ldisp_epd_s82:
+    /* Solomon SSD1682 (V1.1.1+) software reset + 250-gate setup (heltec/paper/epaper.rs) */
+    movi    a10, 0x12
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    call8   epd_wait_idle
     movi    a10, 0x01
-    call8   epd_data
+    movi    a11, .Lepd_s82_01
+    movi    a12, 2
+    call8   epd_send
+    movi    a10, 0x18
+    movi    a11, .Lepd_s82_18
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 0x37
+    movi    a11, .Lepd_s82_37
+    movi    a12, 4
+    call8   epd_send
+    movi    a10, 0x3C
+    movi    a11, .Lepd_s82_3c
+    movi    a12, 1
+    call8   epd_send
+    call8   epd_wait_idle
+
+.Ldisp_epd_ready:
+    movi    a4, g_epd_fast_cnt
+    movi    a5, 0
+    s32i    a5, a4, 0
     movi    a4, g_xt_disp_state
     movi    a5, 1
     s32i    a5, a4, 0
@@ -489,7 +818,8 @@ hal_display_init:
 /* ----------------------------------------------------------------------------
  * void hal_display_blit_1bit(const u8 *fb1024)
  *   Streams full 128x64 1-bit framebuffer to SSD1306 I2C0 GDDRAM (64 x 16B)
- *   or to SSD1682 250x122 SPI e-paper RAM (0x24, 1=white, 0=black).
+ *   or renders native 250x122 landscape UI (mode=4), rotates 270 deg into
+ *   16x250 controller RAM, and refreshes FC1 / SSD1682 e-paper.
  * ---------------------------------------------------------------------------- */
     .bss
     .align 4
@@ -497,6 +827,12 @@ g_xt_disp_ui:    .space 48
 g_xt_disp_fb:    .space 1024
 g_xt_disp_state: .space 4
 g_xt_disp_hash:  .space 4
+    .global g_epd_panel
+g_epd_panel:     .space 4           /* 0 = Fitipower FC1, 1 = Solomon SSD1682 */
+g_epd_fast_cnt:  .space 4           /* 0 = next refresh full; 1..9 = fast partial */
+g_epd_lut:       .space 156         /* 153B SSD1682 OTP waveform + HOLD buffer */
+g_epd_fb:        .space 3904        /* 122 rows * 32 bytes (250x122 landscape) */
+g_epd_ctrl:      .space 4000        /* 250 rows * 16 bytes (rotated controller RAM) */
 
     .text
     .align 4
@@ -519,7 +855,10 @@ hal_display_blit_1bit:
     movi    a4, g_board_cfg
     l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
 2:
-    /* DJB2 hash over 1024B fb: skip I2C/E-Paper refresh when already lit & unchanged */
+    movi    a8, 2
+    beq     a5, a8, .Ldb_epd
+
+    /* === SSD1306 128x64 OLED: DJB2 hash dedup over 1024B fb === */
     movi    a8, 5381
     mov     a6, a2
     movi    a7, 1024
@@ -542,10 +881,7 @@ hal_display_blit_1bit:
     beq     a7, a8, .Ldb_done
 4:  s32i    a8, a9, 0
 
-    movi    a8, 2
-    beq     a5, a8, .Ldb_epd
-
-    /* === SSD1306 128x64 OLED: set full window & stream 64 x 16B === */
+    /* Set full window & stream 64 x 16B */
     movi    a10, SSD1306_I2C_ADDR_W
     movi    a11, 0x00
     movi    a12, .Lssd1306_full_win
@@ -577,61 +913,261 @@ hal_display_blit_1bit:
     retw.n
 
 .Ldb_epd:
-    /* === SSD1682 250x122 E-Paper: set RAM window + stream 250 x 16B + refresh === */
-    movi    a10, 0x44; call8 epd_cmd
-    movi    a10, 0x00; call8 epd_data
-    movi    a10, 0x0F; call8 epd_data
-    movi    a10, 0x45; call8 epd_cmd
-    movi    a10, 0x00; call8 epd_data
-    movi    a10, 0x00; call8 epd_data
-    movi    a10, 249;  call8 epd_data
-    movi    a10, 0x00; call8 epd_data
-    movi    a10, 0x4E; call8 epd_cmd
-    movi    a10, 0x00; call8 epd_data
-    movi    a10, 0x4F; call8 epd_cmd
-    movi    a10, 0x00; call8 epd_data
-    movi    a10, 0x00; call8 epd_data
+    /* === 250x122 E-Paper: render native wide UI (mode=4) -> hash -> rotate -> refresh === */
+    movi    a8, mc_ui_render_last_band
+    beqz    a8, .Ldb_done
+    movi    a10, 4                  /* mode 4 = 250x122 E-Paper landscape */
+    movi    a11, 0                  /* band_y0 = 0 */
+    movi    a12, 122                /* band_h = 122 */
+    movi    a13, g_epd_fb
+    callx8  a8
+    beqz    a10, .Ldb_done
 
-    movi    a10, 0x24; call8 epd_cmd
-    /* Stream 250 gate rows (x_epd = 0..249 -> center 128px at gates 61..188,
-     * 16 bytes per gate across 122px height, white=0xFF, ink=0) */
-    movi    a6, 0                   /* gate = 0..249 */
-.Ldb_epd_gate:
+    /* DJB2 hash over 3904B g_epd_fb: skip slow E-Paper refresh if unchanged */
+    movi    a8, 5381
+    movi    a6, g_epd_fb
+    movi    a7, 3904
+.Ldb_ehash:
+    l8ui    a9, a6, 0
+    slli    a10, a8, 5
+    add     a8, a10, a8
+    xor     a8, a8, a9
+    addi    a6, a6, 1
+    addi    a7, a7, -1
+    bnez    a7, .Ldb_ehash
+    movi    a9, 1
+    or      a8, a8, a9
+
+    movi    a6, g_xt_disp_state
+    l32i    a7, a6, 0
+    movi    a9, g_xt_disp_hash
+    movi    a10, 2
+    bne     a7, a10, .Ldb_esave_h
+    l32i    a7, a9, 0
+    beq     a7, a8, .Ldb_done
+.Ldb_esave_h:
+    s32i    a8, a9, 0
+
+    /* Transpose 250x122 landscape (g_epd_fb, 32 B/row) -> 16x250 controller RAM
+     * (g_epd_ctrl, rotation 3: cx = py, cy = 249 - px; bit7=left, 1=white, 0=ink).
+     * Register map: a2=g_epd_fb, a3=dst_ptr, a4=row(0..249), a5=col_byte(0..15),
+     *               a6=src_x_byte, a7=src_x_bit_mask. */
+    movi    a2, g_epd_fb
+    movi    a3, g_epd_ctrl
+    movi    a4, 0
+.Ldb_rot_row:
     movi    a8, 250
-    bgeu    a6, a8, .Ldb_epd_upd
-    movi    a7, 0                   /* col_byte = 0..15 */
-.Ldb_epd_col:
+    bgeu    a4, a8, .Ldb_epd_tx
+    movi    a8, 249
+    sub     a8, a8, a4              /* px = 249 - row */
+    srli    a6, a8, 3               /* src_x_byte = px >> 3 */
+    extui   a9, a8, 0, 3            /* px & 7 */
+    movi    a7, 0x80
+    ssr     a9
+    srl     a7, a7                  /* src_x_mask = 0x80 >> (px & 7) */
+    movi    a5, 0                   /* col_byte = 0..15 */
+.Ldb_rot_col:
     movi    a8, 16
-    bgeu    a7, a8, .Ldb_epd_ngate
-    movi    a10, 0xFF               /* default white paper */
-    movi    a8, 61
-    bltu    a6, a8, .Ldb_epd_send
-    movi    a8, 189
-    bgeu    a6, a8, .Ldb_epd_send
-    movi    a8, 4
-    bltu    a7, a8, .Ldb_epd_send
-    movi    a8, 12
-    bgeu    a7, a8, .Ldb_epd_send
-    addi    a8, a6, -61             /* ux = 0..127 */
-    addi    a9, a7, -4              /* oled page = 0..7 */
-    slli    a9, a9, 7
-    add     a9, a9, a8
+    bgeu    a5, a8, .Ldb_rot_nrow
+    movi    a10, 0xFF               /* out_byte = all white */
+    slli    a11, a5, 3              /* py = col_byte * 8 */
+    movi    a12, 0x80               /* out_bit_mask = 0x80 >> b */
+.Ldb_rot_bit:
+    movi    a8, 122
+    bgeu    a11, a8, .Ldb_rot_store
+    slli    a9, a11, 5              /* py * 32 */
+    add     a9, a9, a6              /* + src_x_byte */
     add     a9, a2, a9
     l8ui    a9, a9, 0
-    movi    a10, 0xFF
-    xor     a10, a9, a10            /* invert: lit(1) -> ink(0) */
-.Ldb_epd_send:
-    call8   epd_data
-    addi    a7, a7, 1
-    j       .Ldb_epd_col
-.Ldb_epd_ngate:
-    addi    a6, a6, 1
-    j       .Ldb_epd_gate
+    and     a9, a9, a7
+    bnez    a9, .Ldb_rot_nbit       /* 1 = white -> leave bit set */
+    xor     a10, a10, a12           /* 0 = ink -> clear bit */
+.Ldb_rot_nbit:
+    addi    a11, a11, 1
+    srli    a12, a12, 1
+    bnez    a12, .Ldb_rot_bit
+.Ldb_rot_store:
+    s8i     a10, a3, 0
+    addi    a3, a3, 1
+    addi    a5, a5, 1
+    j       .Ldb_rot_col
+.Ldb_rot_nrow:
+    addi    a4, a4, 1
+    j       .Ldb_rot_row
 
-.Ldb_epd_upd:
-    movi    a10, 0x22; call8 epd_cmd
-    movi    a10, 0xF7; call8 epd_data
-    movi    a10, 0x20; call8 epd_cmd
+.Ldb_epd_tx:
+    /* Decide Full (first frame or every 10th update) vs Fast partial refresh */
+    movi    a4, g_epd_fast_cnt
+    l32i    a6, a4, 0
+    movi    a7, 0                   /* a7 = is_fast (0=full, 1=fast) */
+    beqz    a6, .Ldb_epd_go
+    movi    a8, 10
+    bgeu    a6, a8, .Ldb_epd_go
+    movi    a7, 1
+.Ldb_epd_go:
+    movi    a4, g_epd_panel
+    l32i    a5, a4, 0
+    bnez    a5, .Ldb_s82_tx
+
+    /* === Fitipower FC1: Full (is_fast=0) or Fast partial with LUT_FC1 (is_fast=1) === */
+    beqz    a7, .Ldb_fc1_full
+    movi    a10, 0x00
+    movi    a11, .Lepd_fc1_00f
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 0x50
+    movi    a11, .Lepd_fc1_50f
+    movi    a12, 1
+    call8   epd_send
+    movi    a4, 0
+    movi    a5, .Lepd_fc1_lut
+.Ldb_fc1_lut_lp:
+    addi    a10, a4, 0x20
+    mov     a11, a5
+    movi    a12, 56
+    call8   epd_send
+    addi    a5, a5, 56
+    addi    a4, a4, 1
+    movi    a8, 5
+    bltu    a4, a8, .Ldb_fc1_lut_lp
+    movi    a10, 0x13               /* new image */
+    movi    a11, g_epd_ctrl
+    movi    a12, 4000
+    call8   epd_send
+    movi    a10, 0x04               /* power on */
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    call8   epd_wait_idle
+    movi    a10, 0x12               /* fast refresh */
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    call8   epd_wait_idle
+    movi    a10, 0x02               /* power off */
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    movi    a10, 0x10               /* sync base RAM for next fast refresh */
+    movi    a11, g_epd_ctrl
+    movi    a12, 4000
+    call8   epd_send
+    j       .Ldb_epd_inc
+
+.Ldb_fc1_full:
+    movi    a10, 0x00
+    movi    a11, .Lepd_fc1_00
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 0x50
+    movi    a11, .Lepd_fc1_50
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 0x13
+    movi    a11, g_epd_ctrl
+    movi    a12, 4000
+    call8   epd_send
+    movi    a10, 0x10
+    movi    a11, g_epd_ctrl
+    movi    a12, 4000
+    call8   epd_send
+    movi    a10, 0x04
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    call8   epd_wait_idle
+    movi    a10, 0x12
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    call8   epd_wait_idle
+    movi    a10, 0x02
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    j       .Ldb_epd_rst_cnt
+
+.Ldb_s82_tx:
+    /* === Solomon SSD1682: Full (0xC7/0xF7) or Fast partial with HOLD pulse (0xCF/0xFF) === */
+    beqz    a7, .Ldb_s82_full
+    movi    a10, 0x3C               /* Border waveform: Hi-Z (0x80) for fast partial */
+    movi    a11, .Lepd_s82_3cf
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 1                  /* is_fast = 1 -> load fast OTP LUT + HOLD pulse */
+    call8   epd_s82_load_waveform
+    mov     a6, a10                 /* a6 = own (1 -> 0xCF, 0 -> 0xFF fallback) */
+    call8   epd_set_s82_window
+    movi    a10, 0x24               /* Write new image RAM */
+    movi    a11, g_epd_ctrl
+    movi    a12, 4000
+    call8   epd_send
+    movi    a11, .Lepd_s82_22f      /* 0xFF fallback */
+    beqz    a6, 1f
+    movi    a11, .Lepd_s82_cf       /* 0xCF: use HOLD-enhanced LUT in register */
+1:  movi    a10, 0x22
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 0x20               /* Trigger refresh */
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    call8   epd_wait_idle
+    call8   epd_set_s82_window
+    movi    a10, 0x26               /* Sync base RAM for next fast refresh */
+    movi    a11, g_epd_ctrl
+    movi    a12, 4000
+    call8   epd_send
+    movi    a10, 0x7F               /* Terminate RAM write without refresh */
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    call8   epd_wait_idle
+    j       .Ldb_epd_inc
+
+.Ldb_s82_full:
+    movi    a10, 0x3C               /* Border waveform: VBD full (0x01) */
+    movi    a11, .Lepd_s82_3c
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 0                  /* is_fast = 0 -> load full OTP LUT + HOLD pulse */
+    call8   epd_s82_load_waveform
+    mov     a6, a10                 /* a6 = own (1 -> 0xC7, 0 -> 0xF7 fallback) */
+    call8   epd_set_s82_window
+    movi    a10, 0x24
+    movi    a11, g_epd_ctrl
+    movi    a12, 4000
+    call8   epd_send
+    call8   epd_set_s82_window
+    movi    a10, 0x26
+    movi    a11, g_epd_ctrl
+    movi    a12, 4000
+    call8   epd_send
+    movi    a11, .Lepd_s82_22       /* 0xF7 fallback */
+    beqz    a6, 2f
+    movi    a11, .Lepd_s82_c7       /* 0xC7: use HOLD-enhanced LUT in register */
+2:  movi    a10, 0x22
+    movi    a12, 1
+    call8   epd_send
+    movi    a10, 0x20
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    call8   epd_wait_idle
+
+.Ldb_epd_rst_cnt:
+    movi    a4, g_epd_fast_cnt
+    movi    a8, 1
+    s32i    a8, a4, 0
+    j       .Ldb_epd_done
+
+.Ldb_epd_inc:
+    movi    a4, g_epd_fast_cnt
+    l32i    a8, a4, 0
+    addi    a8, a8, 1
+    s32i    a8, a4, 0
+
+.Ldb_epd_done:
     movi    a6, g_xt_disp_state
     movi    a8, 2
     s32i    a8, a6, 0
@@ -672,8 +1208,18 @@ hal_display_off:
     retw.n
 
 .Ldoff_epd:
-    movi    a10, 0x10; call8 epd_cmd
-    movi    a10, 0x01; call8 epd_data
+    movi    a4, g_epd_panel
+    l32i    a5, a4, 0
+    bnez    a5, 1f
+    movi    a10, 0x07
+    movi    a11, .Lepd_fc1_slp
+    movi    a12, 1
+    call8   epd_send
+    j       .Ldoff_done
+1:  movi    a10, 0x10
+    movi    a11, .Lepd_s82_slp
+    movi    a12, 1
+    call8   epd_send
 .Ldoff_done:
     retw.n
     .size hal_display_off, .-hal_display_off

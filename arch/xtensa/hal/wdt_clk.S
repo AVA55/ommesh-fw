@@ -235,7 +235,7 @@ hal_reboot:
     .global hal_cpu_set_xtal40
     .type hal_cpu_set_xtal40, @function
 hal_cpu_set_xtal40:
-    entry   sp, 16
+    entry   sp, 32
     movi    a4, g_esp_sim_flash_ptr
     beqz    a4, 1f
     l32i    a4, a4, 0
@@ -270,7 +270,7 @@ hal_cpu_set_xtal40:
     .global hal_cpu_set_pll80
     .type hal_cpu_set_pll80, @function
 hal_cpu_set_pll80:
-    entry   sp, 16
+    entry   sp, 32
     movi    a4, g_esp_sim_flash_ptr
     beqz    a4, 1f
     l32i    a4, a4, 0
@@ -324,7 +324,7 @@ hal_cpu_set_pll80:
     .global hal_cpu_power_init
     .type hal_cpu_power_init, @function
 hal_cpu_power_init:
-    entry   sp, 16
+    entry   sp, 32
     movi    a4, g_esp_sim_flash_ptr
     beqz    a4, 1f
     l32i    a4, a4, 0
@@ -407,7 +407,7 @@ hal_cpu_power_init:
     .global hal_idle_ms
     .type hal_idle_ms, @function
 hal_idle_ms:
-    entry   sp, 16
+    entry   sp, 32
     beqz    a2, .Lidle_done
     movi    a4, g_esp_sim_flash_ptr
     beqz    a4, 1f

@@ -177,7 +177,7 @@ app_ota_read_run:
     .type app_blit_ui, @function
     .global app_blit_ui
 app_blit_ui:
-    entry   sp, 16
+    entry   sp, 32
     movi    a8, hal_display_blit_1bit
     beqz    a8, 1f
     movi    a10, g_oled_fb
@@ -189,7 +189,7 @@ app_blit_ui:
     .type app_off_ui, @function
     .global app_off_ui
 app_off_ui:
-    entry   sp, 16
+    entry   sp, 32
     movi    a8, hal_display_off
     beqz    a8, 1f
     callx8  a8

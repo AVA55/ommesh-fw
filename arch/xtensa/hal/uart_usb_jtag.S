@@ -10,6 +10,8 @@
 .equ UART_FIFO_OFF,             0x00
 .equ UART_CLKDIV_OFF,           0x14
 .equ UART_STATUS_OFF,           0x1C
+.equ UART_CLK_CONF_OFF,         0x78
+.equ UART_ID_OFF,               0x80
 
 .equ USB_JTAG_BASE,             0x60038000
 .equ USB_JTAG_EP1_OFF,          0x00
@@ -33,11 +35,30 @@ hal_serial_init:
     l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
     beqz    a8, .Lsinit_done
 
-    /* UART0 115200 baud @ 40 MHz XTAL: int=347 (0x15B), frag=4 */
+    /* Lock UART0 core clock to 40 MHz XTAL (SCLK_SEL=3, div=1, TX/RX/SCLK_EN=1)
+     * so 115200 baud stays exact across 40 MHz XTAL <-> 80 MHz PLL CPU scaling. */
     movi    a5, UART0_BASE
-    movi    a8, (4 << 20) | 347
+    movi    a9, 50000
+.Lsinit_drain:
+    l32i    a8, a5, UART_STATUS_OFF
+    extui   a8, a8, 16, 8           /* TXFIFO_CNT */
+    beqz    a8, .Lsinit_clk
+    addi    a9, a9, -1
+    bnez    a9, .Lsinit_drain
+.Lsinit_clk:
+    movi    a8, 0x03700000          /* RX_SCLK_EN(25)|TX_SCLK_EN(24)|SCLK_EN(22)|SCLK_SEL=3(21:20), div=1 */
+    s32i    a8, a5, UART_CLK_CONF_OFF
+    movi    a8, (4 << 20) | 347     /* 40 MHz / 115200 = 347.222 -> int=347, frag=4 */
     s32i    a8, a5, UART_CLKDIV_OFF
+    movi    a8, 0x80000500          /* HIGH_SPEED=0, REG_UPDATE=1 -> sync into UART core clock */
+    s32i    a8, a5, UART_ID_OFF
     memw
+    movi    a9, 50000
+.Lsinit_sync:
+    l32i    a8, a5, UART_ID_OFF
+    bbci    a8, 31, .Lsinit_done
+    addi    a9, a9, -1
+    bnez    a9, .Lsinit_sync
 .Lsinit_done:
     retw.n
     .size hal_serial_init, .-hal_serial_init
