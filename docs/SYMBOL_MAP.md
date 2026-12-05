@@ -8,7 +8,7 @@
 | Subsystem | File | ARM | RV32 | Xtensa |
 |---|---|---:|---:|---:|
 | `crypto` | `aes128.S` | 550 | 634 | 591 |
-| `crypto` | `ed25519.S` | 2048 | 2166 | 1860 |
+| `crypto` | `ed25519.S` | 2128 | 2245 | 1958 |
 | `crypto` | `sha256.S` | 506 | 643 | 536 |
 | `crypto` | `sha512.S` | 553 | 614 | 547 |
 | `core` | `advert.S` | 362 | 399 | 303 |
@@ -64,7 +64,7 @@
 | `radio` | `sx1262.S` | 1176 | — | 1096 |
 | `hal` | `clock_rtc.S` | 244 | — | — |
 | `hal` | `gpio_spi2.S` | — | 352 | 617 |
-| `hal` | `gpio_spim.S` | 363 | — | — |
+| `hal` | `gpio_spim.S` | 411 | — | — |
 | `hal` | `i2c_display.S` | — | — | 715 |
 | `hal` | `nvmc_rng.S` | 425 | — | — |
 | `hal` | `rng_flash.S` | — | 1334 | 1634 |
@@ -72,8 +72,8 @@
 | `hal` | `sd/sd_ble_poll.inc` | 807 | — | — |
 | `hal` | `sd/sd_soc.inc` | 588 | — | — |
 | `hal` | `softdevice_svc.S` | 9 | — | — |
-| `hal` | `startup.S` | 193 | 93 | 94 |
-| `hal` | `twim_display.S` | 768 | — | — |
+| `hal` | `startup.S` | 195 | 93 | 94 |
+| `hal` | `twim_display.S` | 803 | — | — |
 | `hal` | `uart_usb.S` | 1101 | — | — |
 | `hal` | `uart_usb_jtag.S` | — | — | 155 |
 | `hal` | `usb_jtag.S` | — | 111 | — |
@@ -81,7 +81,7 @@
 | `hal` | `wifi_c6.S` | — | 1199 | — |
 | `hal` | `wifi_s3.S` | — | — | 1406 |
 | `app` | `app_common.S` | 541 | 237 | 237 |
-| `app` | `app_companion.S` | 1556 | 1268 | 1200 |
+| `app` | `app_companion.S` | 1559 | 1268 | 1200 |
 | `app` | `app_repeater.S` | 1353 | 1471 | 1278 |
 
 ## Global Symbols by Subsystem
@@ -95,7 +95,7 @@
 | `mc_aes128_expand_key` | func | `aes128.S:L36-L90` (55L) | `aes128.S:L108-L184` (77L) | `aes128.S:L38-L109` (72L) |
 | `mc_ed25519_derive_pub` | func | `ed25519.S:L1473-L1510` (38L) | `ed25519.S:L1565-L1610` (46L) | `ed25519.S:L1349-L1369` (21L) |
 | `mc_ed25519_from_seed` | func | `ed25519.S:L1520-L1547` (28L) | `ed25519.S:L1619-L1653` (35L) | `ed25519.S:L1376-L1402` (27L) |
-| `mc_ed25519_key_exchange` | func | `ed25519.S:L1810-L2048` (239L) | `ed25519.S:L1912-L2166` (255L) | `ed25519.S:L1642-L1860` (219L) |
+| `mc_ed25519_key_exchange` | func | `ed25519.S:L1817-L2128` (312L) | `ed25519.S:L1919-L2245` (327L) | `ed25519.S:L1650-L1958` (309L) |
 | `mc_ed25519_sign` | func | `ed25519.S:L1558-L1673` (116L) | `ed25519.S:L1663-L1773` (111L) | `ed25519.S:L1419-L1497` (79L) |
 | `mc_ed25519_verify` | func | `ed25519.S:L1684-L1799` (116L) | `ed25519.S:L1783-L1900` (118L) | `ed25519.S:L1516-L1615` (100L) |
 | `mc_encrypt_then_mac` | func | `aes128.S:L373-L450` (78L) | `aes128.S:L417-L513` (97L) | `aes128.S:L421-L491` (71L) |
@@ -414,7 +414,8 @@
 
 | Symbol | Kind | ARM | RV32 | Xtensa |
 |---|---|---|---|---|
-| `Default_Handler` | func | `startup.S:L167-L193` (27L) | — | — |
+| `Default_Handler` | func | `startup.S:L167-L195` (29L) | — | — |
+| `GPIOTE_IRQHandler` | func | `gpio_spim.S:L252-L259` (8L) | — | — |
 | `RTC1_IRQHandler` | func | `clock_rtc.S:L130-L154` (25L) | — | — |
 | `Reset_Handler` | func | `startup.S:L97-L160` (64L) | — | — |
 | `SWI2_EGU2_IRQHandler` | func | `sd/sd_soc.inc:L333-L343` (11L) | — | — |
@@ -438,17 +439,17 @@
 | `g_esp_sim_flash_size` | data | — | `rng_flash.S:L65` | `rng_flash.S:L86` |
 | `g_esp_tgt_base` | data | — | `rng_flash.S:L75` | `rng_flash.S:L99` |
 | `g_esp_tgt_size` | data | — | `rng_flash.S:L77` | `rng_flash.S:L101` |
-| `g_fem_lna_en` | data | `gpio_spim.S:L56` | — | — |
+| `g_fem_lna_en` | data | `gpio_spim.S:L64` | — | — |
 | `g_ui_ble_pin` | data | `sd/sd_soc.inc:L141` | — | — |
 | `g_ui_ble_pin_active` | data | `sd/sd_soc.inc:L143` | — | — |
 | `g_ui_ble_redraw` | data | `sd/sd_soc.inc:L145` | — | — |
 | `hal_clock_init` | func | `clock_rtc.S:L55-L121` (67L) | — | — |
 | `hal_dbg_ch` | func | — | — | `uart_usb_jtag.S:L146-L155` (10L) |
 | `hal_delay_ms` | func | `clock_rtc.S:L187-L206` (20L) | `wdt_clk.S:L171-L192` (22L) | `wdt_clk.S:L176-L187` (12L) |
-| `hal_display_blit_1bit` | func | `twim_display.S:L430-L649` (220L) | — | `i2c_display.S:L505-L640` (136L) |
-| `hal_display_init` | func | `twim_display.S:L264-L415` (152L) | — | `i2c_display.S:L267-L486` (220L) |
-| `hal_display_off` | func | `twim_display.S:L663-L719` (57L) | — | `i2c_display.S:L650-L679` (30L) |
-| `hal_display_status` | func | `twim_display.S:L728-L730` (3L) | — | `i2c_display.S:L689-L715` (27L) |
+| `hal_display_blit_1bit` | func | `twim_display.S:L439-L684` (246L) | — | `i2c_display.S:L505-L640` (136L) |
+| `hal_display_init` | func | `twim_display.S:L273-L424` (152L) | — | `i2c_display.S:L267-L486` (220L) |
+| `hal_display_off` | func | `twim_display.S:L698-L754` (57L) | — | `i2c_display.S:L650-L679` (30L) |
+| `hal_display_status` | func | `twim_display.S:L763-L765` (3L) | — | `i2c_display.S:L689-L715` (27L) |
 | `hal_enter_uf2_bootloader` | func | `uart_usb.S:L844-L860` (17L) | — | — |
 | `hal_esp_ota_boot_trial` | func | — | `rng_flash.S:L893-L1017` (125L) | `rng_flash.S:L1231-L1340` (110L) |
 | `hal_esp_ota_confirm` | func | — | `rng_flash.S:L1027-L1106` (80L) | `rng_flash.S:L1348-L1417` (70L) |
@@ -459,21 +460,21 @@
 | `hal_flash_erase_sector` | func | — | `rng_flash.S:L482-L517` (36L) | `rng_flash.S:L822-L857` (36L) |
 | `hal_flash_read` | func | `nvmc_rng.S:L173-L187` (15L) | `rng_flash.S:L285-L370` (86L) | `rng_flash.S:L672-L734` (63L) |
 | `hal_flash_write` | func | `nvmc_rng.S:L214-L254` (41L) | `rng_flash.S:L378-L474` (97L) | `rng_flash.S:L742-L814` (73L) |
-| `hal_gpio_cfg_in` | func | `gpio_spim.S:L127-L143` (17L) | — | — |
-| `hal_gpio_cfg_out` | func | `gpio_spim.S:L107-L126` (20L) | — | — |
-| `hal_gpio_read` | func | `gpio_spim.S:L144-L160` (17L) | — | `gpio_spi2.S:L204-L227` (24L) |
+| `hal_gpio_cfg_in` | func | `gpio_spim.S:L135-L151` (17L) | — | — |
+| `hal_gpio_cfg_out` | func | `gpio_spim.S:L115-L134` (20L) | — | — |
+| `hal_gpio_read` | func | `gpio_spim.S:L152-L168` (17L) | — | `gpio_spi2.S:L204-L227` (24L) |
 | `hal_gpio_set_input` | func | — | — | `gpio_spi2.S:L119-L152` (34L) |
 | `hal_gpio_set_output` | func | — | — | `gpio_spi2.S:L74-L110` (37L) |
 | `hal_gpio_spi2_init` | func | — | `gpio_spi2.S:L80-L155` (76L) | — |
-| `hal_gpio_write` | func | `gpio_spim.S:L88-L106` (19L) | — | `gpio_spi2.S:L161-L195` (35L) |
-| `hal_led_set` | func | `gpio_spim.S:L161-L178` (18L) | `gpio_spi2.S:L343-L352` (10L) | — |
+| `hal_gpio_write` | func | `gpio_spim.S:L96-L114` (19L) | — | `gpio_spi2.S:L161-L195` (35L) |
+| `hal_led_set` | func | `gpio_spim.S:L169-L186` (18L) | `gpio_spi2.S:L343-L352` (10L) | — |
 | `hal_millis` | func | `clock_rtc.S:L164-L177` (14L) | `wdt_clk.S:L111-L161` (51L) | `wdt_clk.S:L143-L166` (24L) |
-| `hal_radio_busy` | func | `gpio_spim.S:L321-L329` (9L) | `gpio_spi2.S:L300-L306` (7L) | `gpio_spi2.S:L485-L492` (8L) |
+| `hal_radio_busy` | func | `gpio_spim.S:L369-L377` (9L) | `gpio_spi2.S:L300-L306` (7L) | `gpio_spi2.S:L485-L492` (8L) |
 | `hal_radio_fem_init` | func | — | — | `gpio_spi2.S:L515-L564` (50L) |
-| `hal_radio_fem_mode` | func | `gpio_spim.S:L330-L363` (34L) | `gpio_spi2.S:L331-L333` (3L) | `gpio_spi2.S:L570-L617` (48L) |
-| `hal_radio_gpio_spi_init` | func | `gpio_spim.S:L179-L211` (33L) | — | — |
+| `hal_radio_fem_mode` | func | `gpio_spim.S:L378-L411` (34L) | `gpio_spi2.S:L331-L333` (3L) | `gpio_spi2.S:L570-L617` (48L) |
+| `hal_radio_gpio_spi_init` | func | `gpio_spim.S:L187-L242` (56L) | — | — |
 | `hal_radio_irq` | func | — | `gpio_spi2.S:L315-L321` (7L) | `gpio_spi2.S:L497-L509` (13L) |
-| `hal_radio_reset` | func | `gpio_spim.S:L312-L320` (9L) | `gpio_spi2.S:L282-L291` (10L) | `gpio_spi2.S:L473-L480` (8L) |
+| `hal_radio_reset` | func | `gpio_spim.S:L360-L368` (9L) | `gpio_spi2.S:L282-L291` (10L) | `gpio_spi2.S:L473-L480` (8L) |
 | `hal_read_batt_mv` | func | `nvmc_rng.S:L255-L406` (152L) | `rng_flash.S:L183-L186` (4L) | `rng_flash.S:L323-L664` (342L) |
 | `hal_reboot` | func | `nvmc_rng.S:L416-L425` (10L) | `wdt_clk.S:L202-L210` (9L) | `wdt_clk.S:L197-L207` (11L) |
 | `hal_rng_fill` | func | `nvmc_rng.S:L70-L153` (84L) | `rng_flash.S:L127-L177` (51L) | `rng_flash.S:L263-L310` (48L) |
@@ -482,10 +483,10 @@
 | `hal_serial_write` | func | `uart_usb.S:L909-L1011` (103L) | `usb_jtag.S:L52-L91` (40L) | `uart_usb_jtag.S:L53-L103` (51L) |
 | `hal_sleep_wfe` | func | `clock_rtc.S:L233-L244` (12L) | — | — |
 | `hal_spi_init` | func | — | — | `gpio_spi2.S:L237-L334` (98L) |
-| `hal_spi_xfer` | func | `gpio_spim.S:L222-L303` (82L) | `gpio_spi2.S:L166-L273` (108L) | `gpio_spi2.S:L345-L464` (120L) |
+| `hal_spi_xfer` | func | `gpio_spim.S:L270-L351` (82L) | `gpio_spi2.S:L166-L273` (108L) | `gpio_spi2.S:L345-L464` (120L) |
 | `hal_systimer_init` | func | — | `wdt_clk.S:L85-L100` (16L) | — |
 | `hal_twim_init` | func | `twim_display.S:L76-L104` (29L) | — | — |
-| `hal_twim_write` | func | `twim_display.S:L105-L263` (159L) | — | — |
+| `hal_twim_write` | func | `twim_display.S:L105-L272` (168L) | — | — |
 | `hal_usbd_poll` | func | `uart_usb.S:L876-L898` (23L) | — | — |
 | `hal_wdt_arm_20s` | func | — | — | `wdt_clk.S:L99-L117` (19L) |
 | `hal_wdt_disable` | func | — | `wdt_clk.S:L45-L75` (31L) | `wdt_clk.S:L39-L88` (50L) |
@@ -554,7 +555,7 @@
 | `app_fops_erase` | func | — | `app_common.S:L123-L143` (21L) | — |
 | `app_fops_read` | func | — | `app_common.S:L81-L101` (21L) | — |
 | `app_fops_write` | func | — | `app_common.S:L102-L122` (21L) | — |
-| `app_main` | func | `app_companion.S:L463-L1545` (1083L) | `app_companion.S:L679-L1268` (590L) | `app_companion.S:L671-L1200` (530L) |
+| `app_main` | func | `app_companion.S:L463-L1548` (1086L) | `app_companion.S:L679-L1268` (590L) | `app_companion.S:L671-L1200` (530L) |
 | `app_memcpy` | func | — | `app_common.S:L67-L80` (14L) | — |
 | `app_nvm_erase` | func | — | — | `app_common.S:L92-L111` (20L) |
 | `app_nvm_read` | func | — | — | `app_common.S:L40-L60` (21L) |

@@ -1292,16 +1292,14 @@ app_main:
     beq     .Lcl_chk_auto_ack
     movs    r0, #0
     strb    r0, [r1]
-    b       .Lcl_rx_ui
+    orr     r8, r8, #0x10000        /* defer UI refresh until after radio ACK/forward */
+    b       .Lcl_chk_auto_ack
 
 .Lcl_rx_push:
     mov     r1, r0
     ldr     r0, =g_frm_out
     bl      _comp_send_push
-
-.Lcl_rx_ui:
-    mov     r0, r6
-    bl      _comp_refresh_ui
+    orr     r8, r8, #0x10000        /* defer UI refresh until after radio ACK/forward */
 
 .Lcl_chk_auto_ack:
     ldr     r7, =g_ack_pkt
@@ -1326,6 +1324,11 @@ app_main:
     bl      _comp_tx_packet
 .Lcl_rx_restore_r5:
     ldr     r5, =board_config
+    tst     r8, #0x10000
+    beq     .Lcomp_poll_ser
+    bl      hal_millis
+    mov     r6, r0
+    bl      _comp_refresh_ui
 
 .Lcomp_poll_ser:
     /* Poll incoming over-the-air BLE NUS command frames first */

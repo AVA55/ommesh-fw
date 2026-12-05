@@ -43,7 +43,7 @@ _isr_vector:
     .word Default_Handler           /* IRQ 3:  SPIM0_SPIS0_TWIM0_TWIS0 */
     .word Default_Handler           /* IRQ 4:  SPIM1_SPIS1_TWIM1_TWIS1 */
     .word Default_Handler           /* IRQ 5:  NFCT */
-    .word Default_Handler           /* IRQ 6:  GPIOTE */
+    .word GPIOTE_IRQHandler         /* IRQ 6:  GPIOTE (SX1262 DIO1 instant wake) */
     .word Default_Handler           /* IRQ 7:  SAADC */
     .word Default_Handler           /* IRQ 8:  TIMER0 */
     .word Default_Handler           /* IRQ 9:  TIMER1 */
@@ -185,6 +185,8 @@ Default_Handler:
     .thumb_set PendSV_Handler, Default_Handler
     .weak SysTick_Handler
     .thumb_set SysTick_Handler, Default_Handler
+    .weak GPIOTE_IRQHandler
+    .thumb_set GPIOTE_IRQHandler, Default_Handler
     .weak RTC1_IRQHandler
     .thumb_set RTC1_IRQHandler, Default_Handler
     .weak SWI2_EGU2_IRQHandler

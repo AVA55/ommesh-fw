@@ -174,7 +174,16 @@ _disp_spim1_init:
     ldrb    r0, [r4, #BCFG_DISP_MOSI]; str r0, [r5, #SPIM_PSEL_MOSI]
     mov     r0, #0x80000000         /* MISO disconnected */
     str     r0, [r5, #SPIM_PSEL_MISO]
+    ldrb    r1, [r4, #BCFG_DISP_TYPE]
+    cmp     r1, #2
+    beq     1f
+    cmp     r1, #3
+    beq     1f
     ldr     r0, =SPIM_FREQ_4M
+    b       2f
+1:
+    ldr     r0, =SPIM_FREQ_8M
+2:
     str     r0, [r5, #SPIM_FREQUENCY]
     movs    r0, #0
     str     r0, [r5, #SPIM_CONFIG]
@@ -520,20 +529,46 @@ hal_display_blit_1bit:
 
     /* Type 2: ST7789 240x135 RGB565 TFT (Heltec T114: X_OFF=40, Y_OFF=52) */
 .Lblit_st7789:
-    movs    r0, #0x2A; ldr r1, =.Lst7789_caset; movs r2, #4; bl _disp_spi_cmd
-    movs    r0, #0x2B; ldr r1, =.Lst7789_raset; movs r2, #4; bl _disp_spi_cmd
     movs    r8, #2                  /* mode = 2 (240x135 RGB565) */
     movs    r9, #135                /* rows = 135 */
     movw    r10, #480               /* bytes/row = 480 */
-    b       .Lblit_tft_stream
+    b       .Lblit_tft_hash
 
     /* Type 3: ST7735 160x80 RGB565 TFT (Heltec T096: X_OFF=0, Y_OFF=24) */
 .Lblit_st7735:
-    movs    r0, #0x2A; ldr r1, =.Lst7735_caset; movs r2, #4; bl _disp_spi_cmd
-    movs    r0, #0x2B; ldr r1, =.Lst7735_raset; movs r2, #4; bl _disp_spi_cmd
     movs    r8, #1                  /* mode = 1 (160x80 RGB565) */
     movs    r9, #80                 /* rows = 80 */
     movw    r10, #320               /* bytes/row = 320 */
+
+.Lblit_tft_hash:
+    /* Skip full RGB565 scanline render + SPI stream when already lit & fb unchanged */
+    ldr     r1, =0x811C9DC5
+    ldr     r2, =0x01000193
+    mov     r3, #1024
+1:  subs    r3, r3, #1
+    ldrb    r12, [r4, r3]
+    eor     r1, r1, r12
+    mul     r1, r1, r2
+    cmp     r3, #0
+    bne     1b
+    orr     r1, r1, #1
+    ldr     r6, =disp_on_flag
+    ldr     r0, [r6]
+    ldr     r7, =disp_last_hash
+    cmp     r0, #2
+    bne     2f
+    ldr     r0, [r7]
+    cmp     r0, r1
+    beq     .Lblit_done
+2:  str     r1, [r7]
+
+    cmp     r8, #2
+    beq     3f
+    movs    r0, #0x2A; ldr r1, =.Lst7735_caset; movs r2, #4; bl _disp_spi_cmd
+    movs    r0, #0x2B; ldr r1, =.Lst7735_raset; movs r2, #4; bl _disp_spi_cmd
+    b       .Lblit_tft_stream
+3:  movs    r0, #0x2A; ldr r1, =.Lst7789_caset; movs r2, #4; bl _disp_spi_cmd
+    movs    r0, #0x2B; ldr r1, =.Lst7789_raset; movs r2, #4; bl _disp_spi_cmd
 
 .Lblit_tft_stream:
     ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #0; bl hal_gpio_write

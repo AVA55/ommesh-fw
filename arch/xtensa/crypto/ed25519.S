@@ -1636,11 +1636,65 @@ mc_ed25519_verify:
  *   sp+576 : CB[32]
  *   sp+608 : out_tmp[32]
  * Frame: 640 + 32 = 672 */
+    .section .bss.mc_ed25519_kex_cache, "aw", @nobits
+    .align 4
+g_kex_cache:
+    .space 800                      /* 8 slots x 100B: valid(4) + prv(32) + pub(32) + shared(32) */
+g_kex_cache_next:
+    .space 4
+
+    .text
     .global mc_ed25519_key_exchange
     .align 4
     .type mc_ed25519_key_exchange, @function
 mc_ed25519_key_exchange:
     entry   sp, 672
+
+    /* 0. Fast 8-slot shared-secret cache lookup on (prv64[0..31], other_pub32[0..31]) */
+    movi    a5, g_kex_cache
+    movi    a6, 8
+.Lkex_cscan:
+    l32i    a7, a5, 0
+    beqz    a7, .Lkex_cnext
+    addi    a7, a5, 4
+    mov     a8, a2
+    movi    a9, 32
+.Lkex_cprv:
+    l8ui    a10, a7, 0
+    l8ui    a11, a8, 0
+    bne     a10, a11, .Lkex_cnext
+    addi    a7, a7, 1
+    addi    a8, a8, 1
+    addi    a9, a9, -1
+    bnez    a9, .Lkex_cprv
+    addi    a7, a5, 36
+    mov     a8, a3
+    movi    a9, 32
+.Lkex_cpub:
+    l8ui    a10, a7, 0
+    l8ui    a11, a8, 0
+    bne     a10, a11, .Lkex_cnext
+    addi    a7, a7, 1
+    addi    a8, a8, 1
+    addi    a9, a9, -1
+    bnez    a9, .Lkex_cpub
+    /* Cache hit: copy shared32 -> a4 and return 1 */
+    addi    a7, a5, 68
+    mov     a8, a4
+    movi    a9, 32
+.Lkex_chit:
+    l8ui    a10, a7, 0
+    s8i     a10, a8, 0
+    addi    a7, a7, 1
+    addi    a8, a8, 1
+    addi    a9, a9, -1
+    bnez    a9, .Lkex_chit
+    movi    a2, 1
+    retw.n
+.Lkex_cnext:
+    addi    a5, a5, 100
+    addi    a6, a6, -1
+    bnez    a6, .Lkex_cscan
 
     /* Validate other_pub32 is a valid Edwards curve point */
     LEA_SP  a10, 0
@@ -1850,6 +1904,50 @@ mc_ed25519_key_exchange:
     addi    a6, a6, 1
     addi    a7, a7, -1
     bnez    a7, .Lkex_out
+
+    /* Store (prv64[0..31], other_pub32[0..31], shared32) into 8-slot cache */
+    movi    a5, g_kex_cache_next
+    l32i    a6, a5, 0
+    extui   a6, a6, 0, 3
+    addi    a7, a6, 1
+    extui   a7, a7, 0, 3
+    s32i    a7, a5, 0
+    movi    a7, 100
+    mull    a6, a6, a7
+    movi    a5, g_kex_cache
+    add     a5, a5, a6
+    movi    a7, 1
+    s32i    a7, a5, 0
+    addi    a6, a5, 4
+    mov     a7, a2
+    movi    a8, 32
+.Lkex_cs1:
+    l8ui    a9, a7, 0
+    s8i     a9, a6, 0
+    addi    a7, a7, 1
+    addi    a6, a6, 1
+    addi    a8, a8, -1
+    bnez    a8, .Lkex_cs1
+    addi    a6, a5, 36
+    mov     a7, a3
+    movi    a8, 32
+.Lkex_cs2:
+    l8ui    a9, a7, 0
+    s8i     a9, a6, 0
+    addi    a7, a7, 1
+    addi    a6, a6, 1
+    addi    a8, a8, -1
+    bnez    a8, .Lkex_cs2
+    addi    a6, a5, 68
+    mov     a7, a4
+    movi    a8, 32
+.Lkex_cs3:
+    l8ui    a9, a7, 0
+    s8i     a9, a6, 0
+    addi    a7, a7, 1
+    addi    a6, a6, 1
+    addi    a8, a8, -1
+    bnez    a8, .Lkex_cs3
 
     movi    a2, 1
     retw.n

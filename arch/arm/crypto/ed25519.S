@@ -1803,13 +1803,20 @@ mc_ed25519_verify:
  *                             u8 *shared32)
  *   r0=prv64, r1=other_pub32, r2=shared32 -> returns 1 (ok) or 0 (fail)
  * ---------------------------------------------------------------------------- */
+    .section .bss.mc_ed25519_kex_cache, "aw", %nobits
+    .balign 4
+g_kex_cache:
+    .space 800                      /* 8 slots x 100B: valid(4) + prv(32) + pub(32) + shared(32) */
+g_kex_cache_next:
+    .space 4
+
     .section .text.mc_ed25519_key_exchange, "ax", %progbits
     .global mc_ed25519_key_exchange
     .thumb_func
     .type mc_ed25519_key_exchange, %function
 mc_ed25519_key_exchange:
-    push    {r4-r7, lr}             /* 20 bytes */
-    /* Stack layout (516 bytes -> 20+516=536, 8B aligned):
+    push    {r4-r9, lr}             /* 28 bytes */
+    /* Stack layout (516 bytes -> 28+516=544, 8B aligned):
      *   [sp+0..31]    k_clamped (32B)
      *   [sp+32..159]  P_ed      (128B) -> after conversion, reused for ladder temps!
      *   Let's keep non-overlapping clear slots:
@@ -1835,6 +1842,52 @@ mc_ed25519_key_exchange:
     mov     r4, r0                  /* prv64 */
     mov     r5, r1                  /* other_pub32 */
     mov     r6, r2                  /* shared32 */
+    mov     r8, r0                  /* preserved prv64 */
+    mov     r9, r1                  /* preserved other_pub32 */
+
+    /* 0. Fast 8-slot shared-secret cache lookup on (prv64[0..31], other_pub32[0..31]) */
+    ldr     r0, =g_kex_cache
+    movs    r7, #8
+.Lkex_cscan:
+    ldr     r1, [r0, #0]
+    cmp     r1, #0
+    beq     .Lkex_cnext
+    movs    r2, #0
+.Lkex_cprv:
+    adds    r3, r0, #4
+    ldrb    r1, [r3, r2]
+    ldrb    r3, [r8, r2]
+    cmp     r1, r3
+    bne     .Lkex_cnext
+    adds    r2, r2, #1
+    cmp     r2, #32
+    blo     .Lkex_cprv
+    movs    r2, #0
+.Lkex_cpub:
+    adds    r3, r0, #36
+    ldrb    r1, [r3, r2]
+    ldrb    r3, [r9, r2]
+    cmp     r1, r3
+    bne     .Lkex_cnext
+    adds    r2, r2, #1
+    cmp     r2, #32
+    blo     .Lkex_cpub
+    /* Cache hit: copy shared32 and return 1 */
+    adds    r0, r0, #68
+    movs    r2, #0
+.Lkex_chit:
+    ldrb    r1, [r0, r2]
+    strb    r1, [r6, r2]
+    adds    r2, r2, #1
+    cmp     r2, #32
+    blo     .Lkex_chit
+    movs    r0, #1
+    add     sp, sp, #516
+    pop     {r4-r9, pc}
+.Lkex_cnext:
+    adds    r0, r0, #100
+    subs    r7, r7, #1
+    bne     .Lkex_cscan
 
     /* 1. Validate other_pub32 lies on the twisted Edwards curve */
     add     r0, sp, #192            /* P_ed (128B at [sp+192..319]) */
@@ -2037,12 +2090,39 @@ mc_ed25519_key_exchange:
     add     r1, sp, #64
     bl      fe_to_bytes
 
+    /* Store (prv64[0..31], other_pub32[0..31], shared32) into 8-slot cache */
+    ldr     r1, =g_kex_cache_next
+    ldr     r2, [r1]
+    and     r3, r2, #7
+    adds    r2, r3, #1
+    and     r2, r2, #7
+    str     r2, [r1]
+    movs    r1, #100
+    ldr     r0, =g_kex_cache
+    mla     r0, r3, r1, r0
+    movs    r1, #1
+    str     r1, [r0, #0]
+    movs    r2, #0
+.Lkex_cstore:
+    ldrb    r1, [r8, r2]
+    adds    r3, r0, #4
+    strb    r1, [r3, r2]
+    ldrb    r1, [r9, r2]
+    adds    r3, r0, #36
+    strb    r1, [r3, r2]
+    ldrb    r1, [r6, r2]
+    adds    r3, r0, #68
+    strb    r1, [r3, r2]
+    adds    r2, r2, #1
+    cmp     r2, #32
+    blo     .Lkex_cstore
+
     movs    r0, #1
     add     sp, sp, #516
-    pop     {r4-r7, pc}
+    pop     {r4-r9, pc}
 
 .Lkex_fail:
     movs    r0, #0
     add     sp, sp, #516
-    pop     {r4-r7, pc}
+    pop     {r4-r9, pc}
     .size mc_ed25519_key_exchange, .-mc_ed25519_key_exchange

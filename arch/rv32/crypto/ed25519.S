@@ -1905,6 +1905,13 @@ mc_ed25519_verify:
  *   runs X25519 Montgomery ladder with clamp(prv64[0..32]), rejects all-zero output.
  *   Returns 1 on success, 0 on failure.
  * ---------------------------------------------------------------------------- */
+    .section .bss.mc_ed25519_kex_cache, "aw", @nobits
+    .balign 4
+g_kex_cache:
+    .space 800
+g_kex_cache_next:
+    .space 4
+
     .section .text.mc_ed25519_key_exchange, "ax", @progbits
     .globl mc_ed25519_key_exchange
     .balign 4
@@ -1924,7 +1931,7 @@ mc_ed25519_key_exchange:
      *   416(sp) : CB (32B)
      *   448(sp) : k  (32B)  [clamped scalar]
      *   480(sp) : out_tmp (32B)
-     *   512..543: saved ra, s0..s4
+     *   516..543: saved ra, s0..s5
      */
     addi sp, sp, -544
     sw   ra, 540(sp)
@@ -1933,10 +1940,52 @@ mc_ed25519_key_exchange:
     sw   s2, 528(sp)
     sw   s3, 524(sp)
     sw   s4, 520(sp)
+    sw   s5, 516(sp)
 
     mv   s0, a0                 /* prv64 */
     mv   s1, a1                 /* other_pub32 */
     mv   s2, a2                 /* shared32 */
+    mv   s5, a1                 /* preserved other_pub32 */
+
+    /* 0. Fast 8-slot shared-secret cache lookup on (prv64[0..31], other_pub32[0..31]) */
+    la   t0, g_kex_cache
+    li   t1, 8
+.Lkex_cscan:
+    lw   t2, 0(t0)
+    beqz t2, .Lkex_cnext
+    li   t3, 0
+    li   t6, 32
+.Lkex_cprv:
+    add  t4, t0, t3
+    lbu  t4, 4(t4)
+    add  t5, s0, t3
+    lbu  t5, 0(t5)
+    bne  t4, t5, .Lkex_cnext
+    addi t3, t3, 1
+    bltu t3, t6, .Lkex_cprv
+    li   t3, 0
+.Lkex_cpub:
+    add  t4, t0, t3
+    lbu  t4, 36(t4)
+    add  t5, s5, t3
+    lbu  t5, 0(t5)
+    bne  t4, t5, .Lkex_cnext
+    addi t3, t3, 1
+    bltu t3, t6, .Lkex_cpub
+    li   t3, 0
+.Lkex_chit:
+    add  t4, t0, t3
+    lbu  t4, 68(t4)
+    add  t5, s2, t3
+    sb   t4, 0(t5)
+    addi t3, t3, 1
+    bltu t3, t6, .Lkex_chit
+    li   a0, 1
+    j    .Lkex_ret
+.Lkex_cnext:
+    addi t0, t0, 100
+    addi t1, t1, -1
+    bnez t1, .Lkex_cscan
 
     /* 1. Validate & decompress other_pub32 on Edwards curve */
     mv   a0, sp                 /* P (128B) */
@@ -2149,12 +2198,42 @@ mc_ed25519_key_exchange:
     addi t2, t2, 1
     bltu t0, t1, .Lkex_out
 
+    /* Store (prv64[0..31], other_pub32[0..31], shared32) into 8-slot cache */
+    la   t1, g_kex_cache_next
+    lw   t2, 0(t1)
+    andi t2, t2, 7
+    addi t3, t2, 1
+    andi t3, t3, 7
+    sw   t3, 0(t1)
+    li   t3, 100
+    mul  t2, t2, t3
+    la   t0, g_kex_cache
+    add  t0, t0, t2
+    li   t3, 1
+    sw   t3, 0(t0)
+    li   t3, 0
+    li   t6, 32
+.Lkex_cstore:
+    add  t4, s0, t3
+    lbu  t4, 0(t4)
+    add  t5, t0, t3
+    sb   t4, 4(t5)
+    add  t4, s5, t3
+    lbu  t4, 0(t4)
+    sb   t4, 36(t5)
+    add  t4, s2, t3
+    lbu  t4, 0(t4)
+    sb   t4, 68(t5)
+    addi t3, t3, 1
+    bltu t3, t6, .Lkex_cstore
+
     li   a0, 1
     j    .Lkex_ret
 
 .Lkex_fail:
     li   a0, 0
 .Lkex_ret:
+    lw   s5, 516(sp)
     lw   s4, 520(sp)
     lw   s3, 524(sp)
     lw   s2, 528(sp)

@@ -31,6 +31,14 @@
     .equ SPIM_ORC,              0x5C0
     .equ SPIM_FREQ_2M,          0x20000000
 
+    .equ NRF_GPIOTE_BASE,       0x40006000
+    .equ GPIOTE_EVENTS_PORT,    0x17C
+    .equ GPIOTE_INTENSET,       0x304
+    .equ NVIC_ISER0,            0xE000E100
+    .equ NVIC_ICPR0,            0xE000E280
+    .equ NVIC_IPR_GPIOTE,       0xE000E406  /* IRQ 6 priority byte (P6 = 0xC0, SoftDevice-safe) */
+    .equ GPIOTE_IRQ_BIT,        (1 << 6)
+
     .equ BCFG_RADIO_SCK,        4
     .equ BCFG_RADIO_MOSI,       5
     .equ BCFG_RADIO_MISO,       6
@@ -207,8 +215,48 @@ hal_radio_gpio_spi_init:
     movs    r0, #7                  /* Enable SPIM2 */
     str     r0, [r5, #SPIM_ENABLE]
 
+    /* Enable zero-power GPIOTE PORT wake on SX1262 DIO1 rising edge (instant WFE wake on RX_DONE) */
+    ldrb    r0, [r4, #BCFG_RADIO_DIO1]
+    bl      _gpio_resolve
+    cmp     r1, #0
+    beq     1f
+    add     r1, r1, #GPIO_PIN_CNF
+    ldr     r3, [r1, r2, lsl #2]
+    orr     r3, r3, #(2 << 16)      /* SENSE = High (2) */
+    str     r3, [r1, r2, lsl #2]
+    ldr     r5, =NRF_GPIOTE_BASE
+    movs    r0, #0
+    str     r0, [r5, #GPIOTE_EVENTS_PORT]
+    mov     r0, #(1 << 31)          /* PORT interrupt */
+    str     r0, [r5, #GPIOTE_INTENSET]
+    ldr     r1, =NVIC_IPR_GPIOTE
+    movs    r0, #0xC0               /* Priority 6 (SoftDevice S140 safe) */
+    strb    r0, [r1]
+    movs    r0, #GPIOTE_IRQ_BIT
+    ldr     r1, =NVIC_ICPR0
+    str     r0, [r1]
+    ldr     r1, =NVIC_ISER0
+    str     r0, [r1]
+1:
     pop     {r4-r5, pc}
     .size hal_radio_gpio_spi_init, . - hal_radio_gpio_spi_init
+
+
+/* ----------------------------------------------------------------------------
+ * GPIOTE_IRQHandler: clears EVENTS_PORT latch so DIO1 rising edge wakes WFE
+ * immediately without waiting for the 10ms RTC1 tick.
+ * ---------------------------------------------------------------------------- */
+    .global GPIOTE_IRQHandler
+    .type GPIOTE_IRQHandler, %function
+    .thumb_func
+GPIOTE_IRQHandler:
+    ldr     r0, =NRF_GPIOTE_BASE
+    movs    r1, #0
+    str     r1, [r0, #GPIOTE_EVENTS_PORT]
+    ldr     r1, [r0, #GPIOTE_EVENTS_PORT]
+    dsb
+    bx      lr
+    .size GPIOTE_IRQHandler, . - GPIOTE_IRQHandler
 
 
 /* ----------------------------------------------------------------------------
