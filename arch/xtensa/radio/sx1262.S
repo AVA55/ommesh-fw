@@ -21,18 +21,28 @@ sx_spi_rx:      .space 272                  /* SPI RX scratch buffer */
 
 /* ----------------------------------------------------------------------------
  * Internal helper: u32 sx_wait_busy(void)
- *   Polls hal_radio_busy() until 0 (up to 10000 polls). Returns 0=ok, 1=busy.
+ *   Fast-polls hal_radio_busy() (256 tries), then polls every 1ms up to 100ms
+ *   so long SX1262 ops (TCXO+CALIBRATE ~8.5ms, CALIBRATE_IMAGE ~3.5ms) never
+ *   time out prematurely on 160-240 MHz ESP32-S3. Returns 0=ok, 1=busy.
  * ---------------------------------------------------------------------------- */
     .align 4
     .type sx_wait_busy, @function
 sx_wait_busy:
     entry   sp, 32
-    movi    a4, 10000
-.Lwb_loop:
+    movi    a4, 256
+.Lwb_fast:
     call8   hal_radio_busy
     beqz    a10, .Lwb_ok
     addi    a4, a4, -1
-    bnez    a4, .Lwb_loop
+    bnez    a4, .Lwb_fast
+    movi    a4, 100
+.Lwb_slow:
+    movi    a10, 1
+    call8   hal_delay_ms
+    call8   hal_radio_busy
+    beqz    a10, .Lwb_ok
+    addi    a4, a4, -1
+    bnez    a4, .Lwb_slow
     movi    a2, 1
     retw.n
 .Lwb_ok:
@@ -461,7 +471,7 @@ sx1262_init:
     call8   sx_xfer
 .Lsxi_no_tcxo:
 
-    /* CALIBRATE(0x7F) + 5ms */
+    /* CALIBRATE(0x7F) + 10ms settle + full busy wait (TCXO 5ms + cal ~3.5ms) */
     movi    a8, SX1262_CMD_CALIBRATE
     s8i     a8, a4, 0
     movi    a8, 0x7F
@@ -470,9 +480,11 @@ sx1262_init:
     movi    a11, 0
     movi    a12, 2
     call8   sx_xfer
-    movi    a10, 5
+    bnez    a10, .Lsxi_err_busy
+    movi    a10, 10
     call8   hal_delay_ms
     call8   sx_wait_busy
+    bnez    a10, .Lsxi_err_busy
 
     /* SET_REGULATOR_MODE(DCDC = 0x01) */
     movi    a8, SX1262_CMD_SET_REGULATOR_MODE
@@ -483,6 +495,7 @@ sx1262_init:
     movi    a11, 0
     movi    a12, 2
     call8   sx_xfer
+    bnez    a10, .Lsxi_err_busy
 
     /* SET_DIO2_RF_SWITCH(0x01) */
     movi    a8, SX1262_CMD_SET_DIO2_RF_SWITCH
@@ -493,6 +506,7 @@ sx1262_init:
     movi    a11, 0
     movi    a12, 2
     call8   sx_xfer
+    bnez    a10, .Lsxi_err_busy
 
     /* SET_PACKET_TYPE(LoRa = 0x01) */
     movi    a8, SX1262_CMD_SET_PACKET_TYPE
@@ -503,6 +517,7 @@ sx1262_init:
     movi    a11, 0
     movi    a12, 2
     call8   sx_xfer
+    bnez    a10, .Lsxi_err_busy
 
     /* SET_BUFFER_BASE(0, 0) */
     movi    a8, SX1262_CMD_SET_BUFFER_BASE
@@ -514,6 +529,7 @@ sx1262_init:
     movi    a11, 0
     movi    a12, 3
     call8   sx_xfer
+    bnez    a10, .Lsxi_err_busy
 
     /* CALIBRATE_IMAGE based on freq_hz */
     l32i    a7, a3, RCFG_OFF_FREQ_HZ
@@ -552,6 +568,9 @@ sx1262_init:
     movi    a11, 0
     movi    a12, 3
     call8   sx_xfer
+    bnez    a10, .Lsxi_err_busy
+    call8   sx_wait_busy
+    bnez    a10, .Lsxi_err_busy
 
     /* SET_RF_FREQUENCY: frf = ((u64)freq_hz << 20) / 1_000_000 */
     srli    a10, a7, 12             /* hi = freq_hz >> 12 */
@@ -571,6 +590,7 @@ sx1262_init:
     movi    a11, 0
     movi    a12, 5
     call8   sx_xfer
+    bnez    a10, .Lsxi_err_busy
 
     /* SET_MODULATION_PARAMS(sf, bw_code, cr - 4, ldro) using effective BW (#27) */
     l32i    a10, a3, RCFG_OFF_BW_HZ

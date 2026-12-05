@@ -25,20 +25,28 @@ sx_rx_buf:
  * Internal helpers
  * ---------------------------------------------------------------------------- */
 
-/* u32 _sx_wait_busy() -> 0 if ready, 1 on timeout */
+/* u32 _sx_wait_busy() -> 0 if ready, 1 on timeout (256 fast polls + up to 100ms) */
     .type _sx_wait_busy, %function
     .thumb_func
 _sx_wait_busy:
     push    {r4, lr}
-    movw    r4, #10000
+    movs    r4, #255
 1:
     bl      hal_radio_busy
-    cbz     r0, 2f
+    cbz     r0, 3f
     subs    r4, r4, #1
     bne     1b
+    movs    r4, #100
+2:
+    movs    r0, #1
+    bl      hal_delay_ms
+    bl      hal_radio_busy
+    cbz     r0, 3f
+    subs    r4, r4, #1
+    bne     2b
     movs    r0, #1
     pop     {r4, pc}
-2:
+3:
     movs    r0, #0
     pop     {r4, pc}
 
@@ -549,7 +557,11 @@ sx1262_init:
     add     r1, sp, #8
     movs    r2, #2
     bl      _sx_cmd
+    cmp     r0, #0
+    bne     .Linit_err_busy
     bl      _sx_wait_busy
+    cmp     r0, #0
+    bne     .Linit_err_busy
 
     /* SET_RF_FREQUENCY: frf = (freq_hz << 14) / 15625 (64/32 exact unsigned div) */
     lsls    r2, r7, #14             /* lo */
@@ -582,6 +594,8 @@ sx1262_init:
     add     r1, sp, #8
     movs    r2, #4
     bl      _sx_cmd
+    cmp     r0, #0
+    bne     .Linit_err_busy
 
     /* SET_MODULATION_PARAMS: [sf, bw_code, cr - 4, ldro]
      * Phase 2 #27: map requested bw_hz to effective Semtech bandwidth (Hz) and store in sx1262_cfg

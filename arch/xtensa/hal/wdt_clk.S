@@ -181,7 +181,7 @@ hal_delay_ms:
 .Ldly_loop:
     call8   hal_millis
     sub     a8, a10, a4
-    bltu    a8, a2, .Ldly_loop
+    bgeu    a2, a8, .Ldly_loop      /* wait strictly > ms so ms=1 is at least 1.0 ms */
 .Ldly_done:
     retw.n
     .size hal_delay_ms, .-hal_delay_ms

@@ -619,10 +619,23 @@ app_main:
     mov     a10, a4
     call8   rep_phase2_boot
 
-    /* Initialize SX1262 LoRa radio (OTA trial confirm deferred until 60s healthy uptime!) */
+    /* Initialize SX1262 LoRa radio with up to 3 attempts; record err if all fail */
+    movi    a6, 3
+.Lrm_radio_try:
     movi    a10, NODE_OFF_RADIO
     add     a10, a4, a10
     call8   sx1262_init
+    beqz    a10, .Lrm_radio_ok
+    addi    a6, a6, -1
+    beqz    a6, .Lrm_radio_err
+    movi    a10, 50
+    call8   hal_delay_ms
+    j       .Lrm_radio_try
+.Lrm_radio_err:
+    l32i    a8, a4, NODE_OFF_ERR_COUNT
+    addi    a8, a8, 1
+    s32i    a8, a4, NODE_OFF_ERR_COUNT
+.Lrm_radio_ok:
 
     /* Bind node pointer for Wi-Fi MQTT JWT; Wi-Fi STA auto-starts after 2s in loop
      * so LoRa is immediately reachable even during RF bring-up */

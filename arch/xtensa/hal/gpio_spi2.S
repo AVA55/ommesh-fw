@@ -43,6 +43,7 @@
 .equ SPI_MS_DLEN_OFF,           0x1C
 .equ SPI_MISC_OFF,              0x20
 .equ SPI_W0_OFF,                0x98
+.equ SPI_SLAVE_OFF,             0xE0
 .equ SPI_CLK_GATE_OFF,          0xE8
 
 /* BoardConfig offsets (must match boards/<board>/board.S) */
@@ -236,13 +237,16 @@ hal_gpio_read:
 hal_spi_init:
     entry   sp, 32
 
-    /* Enable SPI2 clock & release reset in SYSTEM_PERIP_CLK_EN0 / RST_EN0 */
+    /* Enable SPI2 clock & pulse reset in SYSTEM_PERIP_CLK_EN0 / RST_EN0 */
     movi    a4, SYSTEM_BASE
     l32i    a8, a4, 0x18            /* SYSTEM_PERIP_CLK_EN0_REG */
     movi    a9, (1 << 6)            /* SPI2_CLK_EN */
     or      a8, a8, a9
     s32i    a8, a4, 0x18
     l32i    a8, a4, 0x20            /* SYSTEM_PERIP_RST_EN0_REG */
+    or      a8, a8, a9
+    s32i    a8, a4, 0x20
+    memw
     movi    a10, -1
     xor     a9, a9, a10
     and     a8, a8, a9
@@ -300,11 +304,13 @@ hal_spi_init:
     or      a9, a9, a5
     s32i    a9, a8, 0
 
-    /* Configure GPSPI2 (0x60024000) Master Mode 0, 4 MHz (80MHz / 20) */
+    /* Configure GPSPI2 (0x60024000) Master Mode 0, 2-4 MHz */
     movi    a5, GPSPI2_BASE
     movi    a8, 0x03                /* CLK_EN | MST_CLK_ACTIVE */
     s32i    a8, a5, SPI_CLK_GATE_OFF
-    movi    a8, 0x00241001          /* pre=9, cnt_n=1, cnt_h=0, cnt_l=1 -> 4 MHz */
+    movi    a8, 0
+    s32i    a8, a5, SPI_SLAVE_OFF   /* explicit master mode */
+    movi    a8, 0x00241001          /* pre=9, cnt_n=1, cnt_h=0, cnt_l=1 */
     s32i    a8, a5, SPI_CLOCK_OFF
     movi    a8, 0x18000001          /* DOUTDIN | USR_MOSI | USR_MISO */
     s32i    a8, a5, SPI_USER_OFF
@@ -496,13 +502,13 @@ hal_radio_fem_init:
     movi    a8, 0xFF
     beq     a5, a8, .Lfemi_none
 
-    /* Enable FEM LDO (GPIO7 HIGH) + 1ms settle */
+    /* Enable FEM LDO (GPIO7 HIGH) + 2ms settle */
     mov     a10, a5
     movi    a11, 1
     call8   hal_gpio_write
     mov     a10, a5
     call8   hal_gpio_set_output
-    movi    a10, 1
+    movi    a10, 2
     call8   hal_delay_ms
 
     /* Probe FEM CSD (GPIO2) idle pull: LOW=GC1109(0), HIGH=KCT8103L(1) */
@@ -510,7 +516,7 @@ hal_radio_fem_init:
     mov     a10, a6
     movi    a11, 0
     call8   hal_gpio_set_input
-    movi    a10, 1
+    movi    a10, 2
     call8   hal_delay_ms
     mov     a10, a6
     call8   hal_gpio_read
