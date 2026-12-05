@@ -8,3 +8,4 @@
 #include "companion/comp_rx.inc"
 #include "companion/comp_storage.inc"
 #include "companion/comp_ota_check.inc"
+.weak mc_v119_cli_ext

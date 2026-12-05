@@ -825,7 +825,10 @@ _ui_fmt_home_clock:
     entry   sp, 32
     movi    a8, g_ts_ctx; beqz a8, 1f
     l8ui    a9, a8, 17; beqz a9, .Lufc_unk
-1:  l32i    a4, a3, NODE_OFF_RTC_SEC; bnez a4, .Lufc_kn
+1:  l32i    a4, a3, NODE_OFF_RTC_SEC
+    /* v1.19 (#3966): RTC guard — require >= 2025-01-01 UTC (1735689600) */
+    movi    a8, 1735689600
+    bgeu    a4, a8, .Lufc_kn
 .Lufc_unk:
     movi    a8, '-'; s8i a8, a2, 0; s8i a8, a2, 1; s8i a8, a2, 3; s8i a8, a2, 4
     movi    a8, ':'; s8i a8, a2, 2; movi a8, 0; s8i a8, a2, 5

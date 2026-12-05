@@ -1566,7 +1566,25 @@ mc_companion_handle_frame:
 31: movi    a10, 'f'; l32i a12, a11, 0; l8ui a12, a12, 17; bne a12, a10, 32f; movi a9, 0
 32: movi    a10, g_comp_fg_en; s8i a9, a10, 0
     movi    a11, .Lcli_ok; j .Lrcli_emit
-4:  movi    a11, .Lcli_unknown
+4:  /* v1.19 common CLI extensions: advert.loc, adc.multiplier, ble.name, fractional tz.offset, gps */
+    movi    a8, mc_v119_cli_ext
+    beqz    a8, 41f
+    XLEA    a11, sp, 340
+    l32i    a9, a11, 8              /* out_pos */
+    addi    a14, a6, -3
+    bgeu    a9, a14, 41f
+    sub     a14, a14, a9            /* rem_cap */
+    add     a13, a7, a9             /* dst */
+    mov     a10, a2                 /* node */
+    l32i    a12, a11, 4             /* cmd_len */
+    l32i    a11, a11, 0             /* cmd_ptr */
+    callx8  a8
+    beqz    a10, 41f
+    XLEA    a11, sp, 340
+    l32i    a9, a11, 8
+    add     a4, a9, a10
+    j       .Lcf_finish
+41: movi    a11, .Lcli_unknown
 .Lrcli_emit:
     XLEA    a12, sp, 340; l32i a10, a12, 8
 1:  l8ui    a8, a11, 0; beqz a8, 2f

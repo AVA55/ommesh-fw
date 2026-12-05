@@ -9,6 +9,9 @@
     .thumb
     .include "meshcore_consts.inc"
 
+    .weak g_comp_tz_sec
+    .weak g_comp_ts_dirty
+
     .bss
     .align 2
     .global g_rptr_ro_pass
@@ -141,6 +144,234 @@ _v19_parse_u32:
 .Lpu_fail:
     movs    r0, #0
     pop     {r4-r6, pc}
+
+/* u32 _v19_parse_milli(const u8 *s, u32 len, u32 *out) -> 1/0 (0..10000 for 0.000..10.000) */
+    .type _v19_parse_milli, %function
+    .thumb_func
+_v19_parse_milli:
+    push    {r4-r7, lr}
+    cmp     r1, #0
+    beq     .Lpm_fail
+    movs    r4, #0                  /* int part */
+    movs    r5, #0                  /* i */
+    movs    r6, #10
+    movs    r7, #0                  /* saw digit */
+.Lpm_int:
+    cmp     r5, r1
+    bhs     .Lpm_no_frac
+    ldrb    r3, [r0, r5]
+    cmp     r3, #'.'
+    beq     .Lpm_dot
+    subs    r3, r3, #'0'
+    cmp     r3, #9
+    bhi     .Lpm_fail
+    movs    r7, #1
+    mul     r4, r4, r6
+    add     r4, r4, r3
+    cmp     r4, #10
+    bhi     .Lpm_fail
+    adds    r5, r5, #1
+    b       .Lpm_int
+.Lpm_no_frac:
+    cmp     r7, #0
+    beq     .Lpm_fail
+    movw    r3, #1000
+    mul     r4, r4, r3
+    b       .Lpm_done
+.Lpm_dot:
+    adds    r5, r5, #1
+    movw    r3, #1000
+    mul     r4, r4, r3
+    movs    r6, #100                /* weight: 100, 10, 1 */
+    movs    r12, #0                 /* frac digits */
+.Lpm_frac:
+    cmp     r5, r1
+    bhs     .Lpm_frac_end
+    ldrb    r3, [r0, r5]
+    subs    r3, r3, #'0'
+    cmp     r3, #9
+    bhi     .Lpm_fail
+    movs    r7, #1
+    cmp     r6, #0
+    beq     1f
+    mla     r4, r3, r6, r4
+    movs    r3, #10
+    udiv    r6, r6, r3
+1:  adds    r5, r5, #1
+    b       .Lpm_frac
+.Lpm_frac_end:
+    cmp     r7, #0
+    beq     .Lpm_fail
+.Lpm_done:
+    movw    r3, #10000
+    cmp     r4, r3
+    bhi     .Lpm_fail
+    str     r4, [r2]
+    movs    r0, #1
+    pop     {r4-r7, pc}
+.Lpm_fail:
+    movs    r0, #0
+    pop     {r4-r7, pc}
+
+/* void _v19_put_milli(u32 val_x1000) -> prints "X.YYY" */
+    .type _v19_put_milli, %function
+    .thumb_func
+_v19_put_milli:
+    push    {r4-r6, lr}
+    movw    r4, #1000
+    udiv    r5, r0, r4              /* whole */
+    mls     r6, r5, r4, r0          /* frac 0..999 */
+    mov     r0, r5
+    bl      _v19_put_u32
+    movs    r0, #'.'
+    bl      _v19_putc
+    movs    r4, #100
+    udiv    r0, r6, r4
+    mls     r6, r0, r4, r6
+    adds    r0, r0, #'0'
+    bl      _v19_putc
+    movs    r4, #10
+    udiv    r0, r6, r4
+    mls     r6, r0, r4, r6
+    adds    r0, r0, #'0'
+    bl      _v19_putc
+    adds    r0, r6, #'0'
+    bl      _v19_putc
+    pop     {r4-r6, pc}
+
+/* u32 _v19_parse_tz_q(const u8 *s, u32 len, i32 *out_q) -> 1/0 (quarter hours -48..+56) */
+    .type _v19_parse_tz_q, %function
+    .thumb_func
+_v19_parse_tz_q:
+    push    {r4-r7, lr}
+    cmp     r1, #0
+    beq     .Lptz_fail
+    movs    r4, #0                  /* neg */
+    movs    r5, #0                  /* i */
+    ldrb    r3, [r0, #0]
+    cmp     r3, #'-'
+    bne     1f
+    movs    r4, #1
+    adds    r5, r5, #1
+    b       2f
+1:  cmp     r3, #'+'
+    bne     2f
+    adds    r5, r5, #1
+2:  cmp     r5, r1
+    bhs     .Lptz_fail
+    movs    r6, #0                  /* hrs */
+    movs    r7, #0                  /* digits */
+.Lptz_hr:
+    cmp     r5, r1
+    bhs     .Lptz_nofrac
+    ldrb    r3, [r0, r5]
+    cmp     r3, #'.'
+    beq     .Lptz_dot
+    subs    r3, r3, #'0'
+    cmp     r3, #9
+    bhi     .Lptz_fail
+    movs    r12, #10
+    mul     r6, r6, r12
+    add     r6, r6, r3
+    cmp     r6, #14
+    bhi     .Lptz_fail
+    adds    r7, r7, #1
+    adds    r5, r5, #1
+    b       .Lptz_hr
+.Lptz_nofrac:
+    cmp     r7, #0
+    beq     .Lptz_fail
+    lsls    r6, r6, #2              /* hrs * 4 */
+    b       .Lptz_sign
+.Lptz_dot:
+    cmp     r7, #0
+    beq     .Lptz_fail
+    adds    r5, r5, #1
+    subs    r7, r1, r5              /* frac_len */
+    cmp     r7, #1
+    blo     .Lptz_fail
+    cmp     r7, #2
+    bhi     .Lptz_fail
+    ldrb    r3, [r0, r5]
+    subs    r3, r3, #'0'
+    cmp     r3, #9
+    bhi     .Lptz_fail
+    movs    r12, #10
+    mul     r3, r3, r12             /* d0 * 10 */
+    cmp     r7, #2
+    bne     3f
+    adds    r5, r5, #1
+    ldrb    r7, [r0, r5]
+    subs    r7, r7, #'0'
+    cmp     r7, #9
+    bhi     .Lptz_fail
+    add     r3, r3, r7              /* hundredths: 0, 25, 50, 75 */
+3:  lsls    r6, r6, #2
+    cmp     r3, #0
+    beq     .Lptz_sign
+    cmp     r3, #25
+    it      eq
+    addeq   r6, r6, #1
+    beq     .Lptz_sign
+    cmp     r3, #50
+    it      eq
+    addeq   r6, r6, #2
+    beq     .Lptz_sign
+    cmp     r3, #75
+    it      eq
+    addeq   r6, r6, #3
+    beq     .Lptz_sign
+    b       .Lptz_fail
+.Lptz_sign:
+    cmp     r4, #0
+    beq     4f
+    rsbs    r6, r6, #0
+4:  cmn     r6, #48                 /* r6 < -48? */
+    blt     .Lptz_fail
+    cmp     r6, #56                 /* r6 > +56? */
+    bgt     .Lptz_fail
+    str     r6, [r2]
+    movs    r0, #1
+    pop     {r4-r7, pc}
+.Lptz_fail:
+    movs    r0, #0
+    pop     {r4-r7, pc}
+
+/* void _v19_put_tz_q(i32 q) -> prints "[-]H.0" / ".5" / ".25" / ".75" (#3617) */
+    .type _v19_put_tz_q, %function
+    .thumb_func
+_v19_put_tz_q:
+    push    {r4-r5, lr}
+    mov     r4, r0
+    cmp     r4, #0
+    bge     1f
+    movs    r0, #'-'
+    bl      _v19_putc
+    rsbs    r4, r4, #0
+1:  lsrs    r0, r4, #2
+    ands    r5, r4, #3
+    bl      _v19_put_u32
+    cmp     r5, #0
+    beq     .Lptq_0
+    cmp     r5, #1
+    beq     .Lptq_25
+    cmp     r5, #2
+    beq     .Lptq_5
+    ldr     r0, =.Ls_v19_q75
+    bl      _v19_puts
+    pop     {r4-r5, pc}
+.Lptq_0:
+    ldr     r0, =.Ls_v19_q0
+    bl      _v19_puts
+    pop     {r4-r5, pc}
+.Lptq_25:
+    ldr     r0, =.Ls_v19_q25
+    bl      _v19_puts
+    pop     {r4-r5, pc}
+.Lptq_5:
+    ldr     r0, =.Ls_v19_q5
+    bl      _v19_puts
+    pop     {r4-r5, pc}
 
 /* Helper: _v19_eq_cstr(const u8 *s, u32 len, const char *cstr) -> 1/0 (capped at 15B) */
     .type _v19_eq_cstr, %function
@@ -403,7 +634,7 @@ mc_v119_cli_ext:
     ldr     r2, =.Ls_v19_set_fma
     bl      _v19_starts
     cmp     r0, #0
-    beq     .Lv19_unhandled
+    beq     .Lv19_get_aloc
     add     r1, r5, r0
     sub     r2, r6, r0
     mov     r0, r1
@@ -417,6 +648,263 @@ mc_v119_cli_ext:
     bhi     .Lv19_err_rng
     strb    r0, [r4, #NODE_OFF_FLOOD_MAX_ADVERT]
     ldr     r0, =.Ls_v19_ok
+    bl      _v19_puts
+    b       .Lv19_ret
+
+    /* 9. "get advert.loc" (#3815) */
+.Lv19_get_aloc:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_v19_get_aloc
+    bl      _v19_eq
+    cmp     r0, #0
+    beq     .Lv19_set_aloc
+    ldrb    r0, [r4, #NODE_OFF_ADVERT_LOC_POLICY]
+    cmp     r0, #ADVERT_LOC_NONE
+    beq     1f
+    cmp     r0, #ADVERT_LOC_SHARE
+    beq     2f
+    cmp     r0, #ADVERT_LOC_PREFS
+    beq     3f
+    ldr     r0, =.Ls_v19_err_pol
+    bl      _v19_puts
+    b       .Lv19_ret
+1:  ldr     r0, =.Ls_v19_gt_none
+    bl      _v19_puts
+    b       .Lv19_ret
+2:  ldr     r0, =.Ls_v19_gt_share
+    bl      _v19_puts
+    b       .Lv19_ret
+3:  ldr     r0, =.Ls_v19_gt_prefs
+    bl      _v19_puts
+    b       .Lv19_ret
+
+    /* 10. "set advert.loc <none|share|prefs>" (#3815) */
+.Lv19_set_aloc:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_v19_set_aloc
+    bl      _v19_starts
+    cmp     r0, #0
+    beq     .Lv19_get_adc
+    add     r7, r5, r0
+    sub     r12, r6, r0
+    str     r12, [sp, #0]
+    mov     r0, r7
+    mov     r1, r12
+    ldr     r2, =.Ls_v19_none
+    bl      _v19_eq
+    cmp     r0, #0
+    beq     1f
+    movs    r0, #ADVERT_LOC_NONE
+    b       4f
+1:  mov     r0, r7
+    ldr     r1, [sp, #0]
+    ldr     r2, =.Ls_v19_share
+    bl      _v19_eq
+    cmp     r0, #0
+    beq     2f
+    movs    r0, #ADVERT_LOC_SHARE
+    b       4f
+2:  mov     r0, r7
+    ldr     r1, [sp, #0]
+    ldr     r2, =.Ls_v19_prefs
+    bl      _v19_eq
+    cmp     r0, #0
+    beq     3f
+    movs    r0, #ADVERT_LOC_PREFS
+    b       4f
+3:  ldr     r0, =.Ls_v19_err_pol
+    bl      _v19_puts
+    b       .Lv19_ret
+4:  strb    r0, [r4, #NODE_OFF_ADVERT_LOC_POLICY]
+    ldr     r0, =.Ls_v19_ok
+    bl      _v19_puts
+    b       .Lv19_ret
+
+    /* 11. "get adc.multiplier" (#3785) */
+.Lv19_get_adc:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_v19_get_adc
+    bl      _v19_eq
+    cmp     r0, #0
+    beq     .Lv19_set_adc
+    ldr     r0, =.Ls_v19_gt
+    bl      _v19_puts
+    ldrh    r0, [r4, #NODE_OFF_ADC_MULT_X1000]
+    bl      _v19_put_milli
+    b       .Lv19_ret
+
+    /* 12. "set adc.multiplier <0.0..10.0>" (#3785) */
+.Lv19_set_adc:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_v19_set_adc
+    bl      _v19_starts
+    cmp     r0, #0
+    beq     .Lv19_get_ble
+    add     r1, r5, r0
+    sub     r2, r6, r0
+    mov     r0, r1
+    mov     r1, r2
+    add     r2, sp, #4
+    bl      _v19_parse_milli
+    cmp     r0, #0
+    beq     1f
+    ldr     r7, [sp, #4]
+    strh    r7, [r4, #NODE_OFF_ADC_MULT_X1000]
+    cmp     r7, #0
+    bne     2f
+    ldr     r0, =.Ls_v19_adc_def
+    bl      _v19_puts
+    b       .Lv19_ret
+2:  ldr     r0, =.Ls_v19_adc_set
+    bl      _v19_puts
+    mov     r0, r7
+    bl      _v19_put_milli
+    b       .Lv19_ret
+1:  ldr     r0, =.Ls_v19_err_adc
+    bl      _v19_puts
+    b       .Lv19_ret
+
+    /* 13. "get ble.name" (#3754) */
+.Lv19_get_ble:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_v19_get_ble
+    bl      _v19_eq
+    cmp     r0, #0
+    beq     .Lv19_set_ble_bare
+    ldr     r0, =.Ls_v19_gt
+    bl      _v19_puts
+    ldr     r7, =g_comp_ble_name
+    ldrb    r0, [r7, #0]
+    cmp     r0, #0
+    beq     1f
+    mov     r0, r7
+    bl      _v19_puts
+    b       .Lv19_ret
+1:  ldr     r0, =.Ls_v19_mc_pfx
+    bl      _v19_puts
+    add     r0, r4, #NODE_OFF_NAME
+    bl      _v19_puts
+    b       .Lv19_ret
+
+    /* 14. "set ble.name" (reset to default) */
+.Lv19_set_ble_bare:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_v19_set_ble_bare
+    bl      _v19_eq
+    cmp     r0, #0
+    beq     .Lv19_set_ble
+    ldr     r1, =g_comp_ble_name
+    movs    r0, #0
+    strb    r0, [r1]
+    ldr     r0, =.Ls_v19_ble_rst
+    bl      _v19_puts
+    add     r0, r4, #NODE_OFF_NAME
+    bl      _v19_puts
+    ldr     r0, =.Ls_v19_reboot
+    bl      _v19_puts
+    b       .Lv19_ret
+
+    /* 15. "set ble.name <name>" (#3754) */
+.Lv19_set_ble:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_v19_set_ble
+    bl      _v19_starts
+    cmp     r0, #0
+    beq     .Lv19_get_tz
+    add     r7, r5, r0
+    sub     r2, r6, r0
+    cmp     r2, #0
+    beq     .Lv19_bad_ble
+    cmp     r2, #31
+    it      hi
+    movhi   r2, #31
+    /* Validate printable chars (no < 0x20 or 0x7F) */
+    movs    r0, #0
+1:  cmp     r0, r2
+    bhs     2f
+    ldrb    r1, [r7, r0]
+    cmp     r1, #0x20
+    blo     .Lv19_bad_ble
+    cmp     r1, #0x7F
+    beq     .Lv19_bad_ble
+    adds    r0, r0, #1
+    b       1b
+2:  ldr     r3, =g_comp_ble_name
+    movs    r0, #0
+3:  cmp     r0, r2
+    bhs     4f
+    ldrb    r1, [r7, r0]
+    strb    r1, [r3, r0]
+    adds    r0, r0, #1
+    b       3b
+4:  movs    r1, #0
+    strb    r1, [r3, r0]
+    ldr     r0, =.Ls_v19_ble_now
+    bl      _v19_puts
+    ldr     r0, =g_comp_ble_name
+    bl      _v19_puts
+    ldr     r0, =.Ls_v19_reboot
+    bl      _v19_puts
+    b       .Lv19_ret
+.Lv19_bad_ble:
+    ldr     r0, =.Ls_v19_err_chr
+    bl      _v19_puts
+    b       .Lv19_ret
+
+    /* 16. "get tz.offset" (#3610, #3617) */
+.Lv19_get_tz:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_v19_get_tz
+    bl      _v19_eq
+    cmp     r0, #0
+    beq     .Lv19_set_tz
+    ldr     r0, =.Ls_v19_gt
+    bl      _v19_puts
+    ldrsb   r0, [r4, #NODE_OFF_TZ_QUARTER_HRS]
+    bl      _v19_put_tz_q
+    b       .Lv19_ret
+
+    /* 17. "set tz.offset <float>" (#3610, #3617) */
+.Lv19_set_tz:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_v19_set_tz
+    bl      _v19_starts
+    cmp     r0, #0
+    beq     .Lv19_unhandled
+    add     r1, r5, r0
+    sub     r2, r6, r0
+    mov     r0, r1
+    mov     r1, r2
+    add     r2, sp, #4
+    bl      _v19_parse_tz_q
+    cmp     r0, #0
+    beq     1f
+    ldr     r0, [sp, #4]
+    strb    r0, [r4, #NODE_OFF_TZ_QUARTER_HRS]
+    ldr     r1, =g_comp_tz_sec
+    cmp     r1, #0
+    beq     2f
+    movw    r2, #900
+    mul     r2, r0, r2
+    str     r2, [r1]
+2:  ldr     r1, =g_comp_ts_dirty
+    cmp     r1, #0
+    beq     3f
+    movs    r2, #1
+    strb    r2, [r1]
+3:  ldr     r0, =.Ls_v19_ok
+    bl      _v19_puts
+    b       .Lv19_ret
+1:  ldr     r0, =.Ls_v19_err_tz
     bl      _v19_puts
     b       .Lv19_ret
 
@@ -449,3 +937,32 @@ mc_v119_cli_ext:
 .Ls_v19_set_fmu:        .asciz "set flood.max.unscoped "
 .Ls_v19_get_fma:        .asciz "get flood.max.advert"
 .Ls_v19_set_fma:        .asciz "set flood.max.advert "
+.Ls_v19_get_aloc:       .asciz "get advert.loc"
+.Ls_v19_set_aloc:       .asciz "set advert.loc "
+.Ls_v19_none:           .asciz "none"
+.Ls_v19_share:          .asciz "share"
+.Ls_v19_prefs:          .asciz "prefs"
+.Ls_v19_gt_none:        .asciz "> none"
+.Ls_v19_gt_share:       .asciz "> share"
+.Ls_v19_gt_prefs:       .asciz "> prefs"
+.Ls_v19_err_pol:        .asciz "Error, invalid policy"
+.Ls_v19_get_adc:        .asciz "get adc.multiplier"
+.Ls_v19_set_adc:        .asciz "set adc.multiplier "
+.Ls_v19_adc_def:        .asciz "OK - using default board multiplier"
+.Ls_v19_adc_set:        .asciz "OK - multiplier set to "
+.Ls_v19_err_adc:        .asciz "Error, must be from 0 to 10"
+.Ls_v19_get_ble:        .asciz "get ble.name"
+.Ls_v19_set_ble_bare:   .asciz "set ble.name"
+.Ls_v19_set_ble:        .asciz "set ble.name "
+.Ls_v19_mc_pfx:         .asciz "MeshCore-"
+.Ls_v19_ble_rst:        .asciz "> BLE name reset to MeshCore-"
+.Ls_v19_ble_now:        .asciz "> BLE name is now "
+.Ls_v19_reboot:         .asciz " (reboot to apply)"
+.Ls_v19_err_chr:        .asciz "Error, bad chars"
+.Ls_v19_get_tz:         .asciz "get tz.offset"
+.Ls_v19_set_tz:         .asciz "set tz.offset "
+.Ls_v19_err_tz:         .asciz "Error, must be from -12 to +14"
+.Ls_v19_q0:             .asciz ".0"
+.Ls_v19_q25:            .asciz ".25"
+.Ls_v19_q5:             .asciz ".5"
+.Ls_v19_q75:            .asciz ".75"

@@ -1297,12 +1297,25 @@ mc_companion_handle_frame:
 4:  la      a1, .Ls_ccli_gsclk; call _ccli_eq; beqz a0, 5f
     li      a0, '>'; call .Lcomp_put8; li a0, ' '; call .Lcomp_put8
     la      t0, g_comp_ui_show_clock; lbu a0, 0(t0); addi a0, a0, '0'; call .Lcomp_put8; j .Lcomp_finalize
-5:  la      a1, .Ls_ccli_ssclk; call _ccli_pfx; beqz a0, .Lccli_ok
+5:  la      a1, .Ls_ccli_ssclk; call _ccli_pfx; beqz a0, 6f
     lbu     t0, 0(a0); addi t0, t0, -'0'; snez s6, t0
     la      t0, g_comp_ui_show_clock; sb s6, 0(t0)
     la      t0, g_comp_ts_dirty; li t1, 1; sb t1, 0(t0)
     la      a0, .Ls_ccli_now; li a1, 6; call .Lcomp_put_bytes
     addi    a0, s6, '0'; call .Lcomp_put8; j .Lcomp_finalize
+6:  /* v1.19 common CLI extensions: advert.loc, adc.multiplier, ble.name, fractional tz.offset, gps */
+    la      t0, mc_v119_cli_ext
+    beqz    t0, .Lccli_ok
+    bgeu    s4, s5, .Lccli_ok
+    mv      a0, s0
+    mv      a1, s1
+    mv      a2, s2
+    add     a3, s3, s4
+    sub     a4, s5, s4
+    jalr    ra, t0, 0
+    beqz    a0, .Lccli_ok
+    add     s4, s4, a0
+    j       .Lcomp_finalize
 .Lccli_ok:
     li      a0, 'O'; call .Lcomp_put8
     li      a0, 'K'; call .Lcomp_put8

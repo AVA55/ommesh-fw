@@ -351,7 +351,7 @@ int test_main(void) {
     reset_all();
     ui_set_mode(t_ui, 1); /* MANUAL lit */
     ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
-    wr_le32(t_node + NODE_OFF_RTC_SEC, 1700076480u);
+    wr_le32(t_node + NODE_OFF_RTC_SEC, 1750076480u); /* >= 2025-01-01 (RTC guard #3966) */
     g_comp_ui_show_clock = 1;
     if (&g_ui_msg_seen) g_ui_msg_seen = 0;
 
@@ -408,6 +408,21 @@ int test_main(void) {
     g_ui_msg_count = 12345;
     CHECK(ui_call_render(t_ui, t_node, 3000, t_fb2) != 0, "oled_noclk_clamp");
     CHECK_EQ(t_fnv1a(t_fb2, 1024), h_nc9999, "oled_noclk_clamps_9999");
+
+    /* v1.19 (#3966): RTC guard hides clock as "--:--" when rtc_sec < 2025-01-01 (1735689600) */
+    g_comp_ui_show_clock = 1;
+    g_ui_msg_count = 0;
+    if (&g_ui_msg_seen) g_ui_msg_seen = 0;
+    wr_le32(t_node + NODE_OFF_RTC_SEC, 0u);
+    CHECK(ui_call_render(t_ui, t_node, 3000, t_fb1) != 0, "rtc_guard_0");
+    u32 h_rtc0 = t_fnv1a(t_fb1, 1024);
+    wr_le32(t_node + NODE_OFF_RTC_SEC, 1700076480u); /* Nov 2023 < 2025 -> still "--:--" */
+    CHECK(ui_call_render(t_ui, t_node, 3000, t_fb2) != 0, "rtc_guard_2023");
+    CHECK_EQ(t_fnv1a(t_fb2, 1024), h_rtc0, "rtc_guard_2023_matches_unsynced");
+    wr_le32(t_node + NODE_OFF_RTC_SEC, 1750076480u); /* Jun 2025 >= 2025 -> shows HH:MM */
+    CHECK(ui_call_render(t_ui, t_node, 3000, t_fb2) != 0, "rtc_guard_2025");
+    CHECK(t_fnv1a(t_fb2, 1024) != h_rtc0, "rtc_guard_2025_shows_clock");
+
     t_pass("ui_comp_home_vertical_big_clock_and_4digit_unread");
 
     t_puts("=== ALL UI + OTA TESTS PASSED ===\n");

@@ -6,3 +6,4 @@
 #include "sd/sd_soc.inc"
 #include "sd/sd_ble_init.inc"
 #include "sd/sd_ble_poll.inc"
+    .weak g_comp_ble_name

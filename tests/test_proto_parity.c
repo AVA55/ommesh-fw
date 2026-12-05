@@ -51,6 +51,8 @@ extern u32 g_comp_contact_cnt;
 extern u8  g_rptr_admin_acl[];
 extern u32 g_rptr_admin_cnt;
 extern u8  g_rptr_ro_pass[];
+extern u8  g_comp_ble_name[];
+extern i32 g_comp_tz_sec;
 extern u8  g_comp_ota_policy[];
 extern u8  g_comp_ota_roots[];
 extern u8  g_comp_ota_owners[];
@@ -1173,6 +1175,99 @@ static void test_10_v119_packet2_ro_pass_and_scope0(void) {
     t_pass("v119_packet2_ro_password_acl_and_scope0");
 }
 
+/* ============================================================================
+ * TEST 11: MeshCore v1.19 Packet 3 (advert.loc, adc.multiplier, ble.name, tz.offset)
+ * ============================================================================ */
+static void test_11_v119_packet3_cli_and_tz(void) {
+    init_node(t_node_a, SEED_A, "Alice", MC_ADV_TYPE_CHAT);
+    init_node(t_node_r, SEED_R, "Rptr", MC_ADV_TYPE_REPEATER);
+    g_comp_ble_name[0] = 0;
+    g_comp_tz_sec = 0;
+
+    /* 1. #3815 advert.loc via Repeater CLI */
+    u32 n = mc_repeater_cli(t_node_r, (const u8 *)"get advert.loc", 14, t_out, 160);
+    CHECK_EQ(n, 6u, "t11_aloc_def_len");
+    CHECK_MEM(t_out, "> none", 6, "t11_aloc_def");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set advert.loc share", 20, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t11_aloc_share_ok");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get advert.loc", 14, t_out, 160);
+    CHECK_MEM(t_out, "> share", 7, "t11_aloc_get_share");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set advert.loc prefs", 20, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t11_aloc_prefs_ok");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get advert.loc", 14, t_out, 160);
+    CHECK_MEM(t_out, "> prefs", 7, "t11_aloc_get_prefs");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set advert.loc bogus", 20, t_out, 160);
+    CHECK_MEM(t_out, "Error", 5, "t11_aloc_bad");
+
+    /* 2. #3785 adc.multiplier via Companion CLI (CMD_RUN_CLI_COMMAND = 66) */
+    u8 cmd[64];
+    cmd[0] = CMD_RUN_CLI_COMMAND;
+    memcpy(cmd + 1, "set adc.multiplier 1.725", 24);
+    n = send_cmd(t_node_a, cmd, 25);
+    CHECK(n >= 4 && t_out[3] == RESP_CODE_CLI_REPLY, "t11_adc_cli_hdr");
+    CHECK_MEM(t_out + 4, "OK - multiplier set to 1.725", 28, "t11_adc_set_1725");
+    CHECK_EQ(rd_le16(t_node_a + NODE_OFF_ADC_MULT_X1000), 1725u, "t11_adc_val_1725");
+
+    memcpy(cmd + 1, "get adc.multiplier", 18);
+    n = send_cmd(t_node_a, cmd, 19);
+    CHECK_MEM(t_out + 4, "> 1.725", 7, "t11_adc_get_1725");
+
+    memcpy(cmd + 1, "set adc.multiplier 12.5", 23);
+    n = send_cmd(t_node_a, cmd, 24);
+    CHECK_MEM(t_out + 4, "Error", 5, "t11_adc_oob");
+
+    memcpy(cmd + 1, "set adc.multiplier 0", 20);
+    n = send_cmd(t_node_a, cmd, 21);
+    CHECK_MEM(t_out + 4, "OK - using default", 18, "t11_adc_zero_def");
+    CHECK_EQ(rd_le16(t_node_a + NODE_OFF_ADC_MULT_X1000), 0u, "t11_adc_val_0");
+
+    /* 3. #3754 ble.name via Companion CLI */
+    memcpy(cmd + 1, "get ble.name", 12);
+    n = send_cmd(t_node_a, cmd, 13);
+    CHECK_MEM(t_out + 4, "> MeshCore-Alice", 16, "t11_ble_def");
+
+    memcpy(cmd + 1, "set ble.name MyRadio-01", 23);
+    n = send_cmd(t_node_a, cmd, 24);
+    CHECK_MEM(t_out + 4, "> BLE name is now MyRadio-01", 28, "t11_ble_set");
+    CHECK_MEM(g_comp_ble_name, "MyRadio-01", 11, "t11_ble_global");
+
+    memcpy(cmd + 1, "get ble.name", 12);
+    n = send_cmd(t_node_a, cmd, 13);
+    CHECK_MEM(t_out + 4, "> MyRadio-01", 12, "t11_ble_get_custom");
+
+    memcpy(cmd + 1, "set ble.name", 12);
+    n = send_cmd(t_node_a, cmd, 13);
+    CHECK_MEM(t_out + 4, "> BLE name reset to MeshCore-Alice", 34, "t11_ble_reset");
+    CHECK_EQ(g_comp_ble_name[0], 0u, "t11_ble_cleared");
+
+    /* 4. #3610 + #3617 fractional tz.offset (.5, .25, .75, negative, range check) */
+    memcpy(cmd + 1, "set tz.offset 5.75", 18);
+    n = send_cmd(t_node_a, cmd, 19);
+    CHECK_MEM(t_out + 4, "OK", 2, "t11_tz_575_ok");
+    CHECK_EQ((u32)g_comp_tz_sec, 20700u, "t11_tz_575_sec"); /* 5.75 * 3600 = 20700 */
+    memcpy(cmd + 1, "get tz.offset", 13);
+    n = send_cmd(t_node_a, cmd, 14);
+    CHECK_MEM(t_out + 4, "> 5.75", 6, "t11_tz_get_575");
+
+    memcpy(cmd + 1, "set tz.offset -3.5", 18);
+    n = send_cmd(t_node_a, cmd, 19);
+    CHECK_MEM(t_out + 4, "OK", 2, "t11_tz_m35_ok");
+    CHECK_EQ(g_comp_tz_sec, -12600, "t11_tz_m35_sec");
+    memcpy(cmd + 1, "get tz.offset", 13);
+    n = send_cmd(t_node_a, cmd, 14);
+    CHECK_MEM(t_out + 4, "> -3.5", 6, "t11_tz_get_m35");
+
+    memcpy(cmd + 1, "set tz.offset 15", 16);
+    n = send_cmd(t_node_a, cmd, 17);
+    CHECK_MEM(t_out + 4, "Error", 5, "t11_tz_oob");
+
+    g_comp_tz_sec = 0;
+    t_pass("v119_packet3_advert_loc_adc_ble_name_and_tz");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -1185,6 +1280,7 @@ int test_main(void) {
     test_8_companion_ota_check_engine();
     test_9_v119_packet1_bugfixes();
     test_10_v119_packet2_ro_pass_and_scope0();
+    test_11_v119_packet3_cli_and_tz();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

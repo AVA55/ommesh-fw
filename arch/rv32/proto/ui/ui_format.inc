@@ -670,7 +670,10 @@ _ui_fmt_home_clock:
     mv      s0, a0
     la      t0, .Lw_ts_ctx; lw t0, 0(t0); beqz t0, 1f
     lbu     t1, 17(t0); beqz t1, .Lufc_unk
-1:  lw      t2, NODE_OFF_RTC_SEC(a1); bnez t2, .Lufc_kn
+1:  lw      t2, NODE_OFF_RTC_SEC(a1)
+    /* v1.19 (#3966): RTC guard — require >= 2025-01-01 UTC (1735689600) */
+    li      t0, 1735689600
+    bgeu    t2, t0, .Lufc_kn
 .Lufc_unk:
     li      t0, '-'; sb t0, 0(s0); sb t0, 1(s0); sb t0, 3(s0); sb t0, 4(s0)
     li      t0, ':'; sb t0, 2(s0); sb zero, 5(s0)

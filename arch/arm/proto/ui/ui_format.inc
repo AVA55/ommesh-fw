@@ -1347,7 +1347,10 @@ _ui_fmt_home_clock:
     cbz     r3, .Lufc_unknown
 .Lufc_chk_rtc:
     ldr     r2, [r1, #NODE_OFF_RTC_SEC]
-    cbnz    r2, .Lufc_known
+    /* v1.19 (#3966): RTC guard — require >= 2025-01-01 UTC (1735689600) */
+    ldr     r3, =1735689600
+    cmp     r2, r3
+    bhs     .Lufc_known
 .Lufc_unknown:
     movs    r2, #'-'
     strb    r2, [r6, #0]

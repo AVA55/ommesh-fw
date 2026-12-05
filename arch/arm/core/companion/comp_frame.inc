@@ -2718,31 +2718,25 @@ mc_companion_handle_frame:
     b       .Lccli_ok
 
 .Lccli_chk_stz_real:
-    ldr     r1, =.Ls_ccli_stz
-    bl      _ccli_pfx
+    /* v1.19 common CLI extensions: advert.loc, adc.multiplier, ble.name, fractional tz.offset, gps */
+    ldr     r12, =mc_v119_cli_ext
+    cmp     r12, #0
+    beq     .Lccli_ok
+    cmp     r9, r10
+    bhs     .Lccli_ok
+    sub     sp, sp, #8
+    sub     r0, r10, r9
+    str     r0, [sp, #0]
+    mov     r0, r4
+    mov     r1, r5
+    mov     r2, r6
+    add     r3, r8, r9
+    blx     r12
+    add     sp, sp, #8
     cmp     r0, #0
     beq     .Lccli_ok
-    sub     sp, sp, #24
-    mov     r2, sp
-    movs    r3, #0
-1:  cmp     r3, #18; bhs 2f
-    add     r12, r5, r6
-    add     r1, r0, r3
-    cmp     r1, r12; bhs 2f
-    ldrb    r1, [r1]
-    strb    r1, [r2, r3]
-    adds    r3, r3, #1
-    b       1b
-2:  movs    r1, #0
-    strb    r1, [r2, r3]
-    mov     r0, r2
-    bl      _mfl_parse_tz_sec
-    add     sp, sp, #24
-    ldr     r1, =g_comp_tz_sec
-    str     r0, [r1]
-    ldr     r1, =g_comp_ts_dirty
-    movs    r0, #1
-    strb    r0, [r1]
+    add     r9, r9, r0
+    b       .Lcmp_finish
 
 .Lccli_ok:
     movs    r0, #'O'

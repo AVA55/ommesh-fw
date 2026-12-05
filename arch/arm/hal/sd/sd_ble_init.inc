@@ -210,13 +210,24 @@ _sd_build_and_set_name:
     push    {r4-r7, lr}
     sub     sp, sp, #8
     mov     r4, r0                  /* node_name */
-    cmp     r1, #0
-    ite     ne
-    ldrne   r5, =.Ls_ota_pfx
-    ldreq   r5, =.Ls_mc_pfx
-
     ldr     r6, =(sh_scan_buf + 2)
     movs    r7, #0                  /* len */
+    /* v1.19 (#3754): custom BLE name overrides "MeshCore-<node_name>" when is_ota == 0 */
+    cmp     r1, #0
+    bne     .Lsbn_ota_pfx
+    ldr     r0, =g_comp_ble_name
+    cmp     r0, #0
+    beq     .Lsbn_mc_pfx
+    ldrb    r2, [r0, #0]
+    cmp     r2, #0
+    beq     .Lsbn_mc_pfx
+    mov     r4, r0
+    b       2f
+.Lsbn_ota_pfx:
+    ldr     r5, =.Ls_ota_pfx
+    b       1f
+.Lsbn_mc_pfx:
+    ldr     r5, =.Ls_mc_pfx
 1:  ldrb    r0, [r5], #1
     cbz     r0, 2f
     strb    r0, [r6, r7]
