@@ -20,8 +20,15 @@
 #include "meshcore_consts.inc"
 
 .equ WDEV_RND_REG,              0x6003507C
-.equ SENS_SAR_BASE,             0x60040000
+.equ SENS_SAR_BASE,             0x60008800
+.equ RTC_IO_BASE,               0x60008400
+.equ GPIO_BASE_RF,              0x60004000
+.equ IO_MUX_BASE_RF,            0x60009000
+.equ SYSTEM_BASE_RF,            0x600C0000
+.equ EFUSE_BLK2_BASE,           0x6000705C
+.equ ROM_I2C_WRITE_MASK,        0x40005D6C
 
+.equ BCFG_OFF_BOARD_ID_RF,      0
 .equ BCFG_OFF_BATT_ADC,         25
 .equ BCFG_OFF_BATT_CTRL,        26
 .equ BCFG_OFF_BATT_POL,         27
@@ -80,6 +87,7 @@ g_esp_sim_flash_size:       .word 0
 g_esp_flash_unlocked:       .word 0
 g_batt_ema_q4:              .word 0
 g_batt_rep_mv:              .word 0
+g_batt_cal_code:            .word 0
 
     .global g_esp_otadata_base
 g_esp_otadata_base:         .word 0
@@ -303,36 +311,279 @@ hal_rng_fill:
 
 /* ----------------------------------------------------------------------------
  * u32 hal_read_batt_mv(void)
+ *   Real ESP32-S3 RTC SAR ADC1 (0x60008800) oneshot measurement with factory
+ *   eFuse 11 dB calibration (850 mV ref, REGI2C_SAR_I2C block 0x69), 16x
+ *   oversampling, board divider scaling (4.9x Heltec V3/V4, 2.0x T3-S3),
+ *   and EMA + 25 mV hysteresis deadband.
+ *   Locals: sp+0=pin, sp+4=ch, sp+8=cal_code, sp+12=ctrl_pin, sp+16=ctrl_pol.
  * ---------------------------------------------------------------------------- */
     .align 4
     .global hal_read_batt_mv
     .type hal_read_batt_mv, @function
 hal_read_batt_mv:
-    entry   sp, 32
+    entry   sp, 48
 
     movi    a4, g_esp_sim_flash_ptr
     l32i    a4, a4, 0
     bnez    a4, .Lbatt_nom
 
     movi    a4, g_board_cfg
+    l8ui    a5, a4, BCFG_OFF_BATT_ADC
+    beqz    a5, .Lbatt_nom
+    movi    a8, 10
+    bltu    a8, a5, .Lbatt_nom      /* ADC1 supports GPIO1..GPIO10 (ch 0..9) */
+    s32i    a5, sp, 0               /* sp+0 = pin_batt_adc */
+    addi    a6, a5, -1
+    s32i    a6, sp, 4               /* sp+4 = ADC1 channel (0..9) */
+
     l8ui    a5, a4, BCFG_OFF_BATT_CTRL
     l8ui    a6, a4, BCFG_OFF_BATT_POL
-    movi    a8, 0xFF
-    beq     a5, a8, .Lbatt_sample
+    s32i    a5, sp, 12
+    s32i    a6, sp, 16
 
+    /* Enable battery voltage divider switch + 10ms RC settle (matches meshcore_rust) */
+    movi    a8, 0xFF
+    beq     a5, a8, .Lbatt_adc_cfg
     mov     a10, a5
     mov     a11, a6
     call8   hal_gpio_write
     mov     a10, a5
     call8   hal_gpio_set_output
-    movi    a10, 2
+    movi    a10, 10
     call8   hal_delay_ms
 
-.Lbatt_sample:
-    movi    a7, SENS_SAR_BASE
-    l32i    a7, a7, 0x00
-    extui   a7, a7, 0, 12
+.Lbatt_adc_cfg:
+    /* Run one-time ADC1/eFuse/REGI2C/SENS init only once (at boot before Wi-Fi PHY!) */
+    movi    a4, g_batt_cal_code
+    l32i    a6, a4, 0
+    beqz    a6, .Lbatt_init_once
+    s32i    a6, sp, 8
+    movi    a4, SENS_SAR_BASE
+    l32i    a5, sp, 4               /* ch (0..9) */
+    j       .Lbatt_sample
 
+.Lbatt_init_once:
+    /* 1. Enable APB_SARADC clock (bit 28) & clear reset in SYSTEM_PERIP_CLK_EN0/RST_EN0 */
+    movi    a4, SYSTEM_BASE_RF
+    movi    a9, (1 << 28)
+    l32i    a8, a4, 0x18
+    or      a8, a8, a9
+    s32i    a8, a4, 0x18
+    l32i    a8, a4, 0x20
+    movi    a10, -1
+    xor     a9, a9, a10
+    and     a8, a8, a9
+    s32i    a8, a4, 0x20
+    memw
+
+    /* 2. Enable RTC_IO (IOMUX_CLK_EN bit 31) & SARADC (bit 30) clocks, then route GPIO to RTC analog */
+    movi    a4, SENS_SAR_BASE
+    l32i    a8, a4, 0x104           /* SAR_PERI_CLK_GATE_CONF */
+    movi    a9, 0xC0000000          /* IOMUX_CLK_EN(31) | SARADC_CLK_EN(30) */
+    or      a8, a8, a9
+    s32i    a8, a4, 0x104
+    memw
+
+    l32i    a5, sp, 0               /* pin (1..10) */
+    movi    a4, GPIO_BASE_RF
+    movi    a8, 1
+    ssl     a5
+    sll     a8, a8
+    s32i    a8, a4, 0x28            /* GPIO_ENABLE_W1TC */
+    movi    a4, IO_MUX_BASE_RF + 4
+    addx4   a4, a5, a4
+    movi    a8, 0x00001000          /* MCU_SEL=1, IE=0, WPU=0, WPD=0 */
+    s32i    a8, a4, 0
+    movi    a4, RTC_IO_BASE + 0x84
+    addx4   a4, a5, a4              /* RTC_IO_TOUCH_PAD[pin] */
+    l32i    a8, a4, 0
+    movi    a9, (1 << 19)           /* MUX_SEL = 1 (RTC analog) */
+    or      a8, a8, a9
+    movi    a9, ~((1 << 13) | (1 << 27) | (1 << 28)) /* FUN_IE=0, RUE=0, RDE=0 */
+    and     a8, a8, a9
+    s32i    a8, a4, 0
+    memw
+
+    /* 3. Read ESP32-S3 factory ADC1 11dB calibration from eFuse BLOCK2 (0x6000705C) */
+    movi    a4, EFUSE_BLK2_BASE
+    l32i    a5, a4, 0x10            /* word 4: ver[1:0], d0[28:21], d1_lo[31:29] */
+    extui   a8, a5, 0, 2
+    movi    a9, 1
+    bne     a8, a9, .Lbatt_ef_def
+    l32i    a6, a4, 0x14            /* word 5: d1_hi[2:0], d2[8:3], d3[14:9] */
+    l32i    a7, a4, 0x1C            /* word 7: v3[8:1] */
+    extui   a8, a5, 21, 8           /* d0 */
+    extui   a9, a5, 29, 3           /* d1_lo */
+    extui   a10, a6, 0, 3           /* d1_hi */
+    slli    a10, a10, 3
+    or      a9, a9, a10             /* d1 */
+    extui   a10, a6, 3, 6           /* d2 */
+    extui   a11, a6, 9, 6           /* d3 */
+    movi    a5, 2010
+    add     a5, a5, a8
+    add     a5, a5, a9
+    add     a5, a5, a10
+    add     a5, a5, a11             /* a5 = init_code(atten3) */
+    extui   a6, a7, 1, 8            /* v3 */
+    movi    a7, 900
+    add     a6, a6, a7              /* a6 = cal_code(atten3) at 850 mV */
+    j       .Lbatt_ef_ok
+.Lbatt_ef_def:
+    movi    a5, 2150
+    movi    a6, 1100
+.Lbatt_ef_ok:
+    s32i    a6, sp, 8               /* sp+8 = cal_code */
+
+    /* 4. Apply SAR1 DREF=4 & initial_code via ROM I2C (REGI2C_SAR_I2C = 0x69, host=1) */
+    movi    a4, 0x60008034          /* RTC_CNTL_ANA_CONF: power up I2C_RESET_POR & SAR_I2C_PU */
+    l32i    a8, a4, 0
+    movi    a9, 0xFFFBFFFF          /* clear bit 18 (I2C_RESET_POR_FORCE_PD) */
+    and     a8, a8, a9
+    movi    a9, 0x00480000          /* set bit 19 (I2C_RESET_POR_FORCE_PU) | bit 22 (SAR_I2C_PU) */
+    or      a8, a8, a9
+    s32i    a8, a4, 0
+    movi    a4, 0x60008000          /* RTC_CNTL_OPTIONS0 |= 0x80 (BB_I2C_FORCE_PU) */
+    l32i    a8, a4, 0
+    movi    a9, 0x80
+    or      a8, a8, a9
+    s32i    a8, a4, 0
+    memw
+    movi    a4, ROM_I2C_WRITE_MASK
+    movi    a10, 0x69
+    movi    a11, 1
+    movi    a12, 2
+    movi    a13, 6
+    movi    a14, 4
+    movi    a15, 4
+    callx8  a4                      /* ADC_SAR1_DREF = 4 */
+    extui   a15, a5, 8, 4
+    movi    a10, 0x69
+    movi    a11, 1
+    movi    a12, 1
+    movi    a13, 3
+    movi    a14, 0
+    callx8  a4                      /* ADC_SAR1_INITIAL_CODE_HIGH */
+    extui   a15, a5, 0, 8
+    movi    a10, 0x69
+    movi    a11, 1
+    movi    a12, 0
+    movi    a13, 7
+    movi    a14, 0
+    callx8  a4                      /* ADC_SAR1_INITIAL_CODE_LOW */
+
+    /* 5. Configure SENS (0x60008800) for RTC SW ADC1 oneshot @ 11dB attenuation */
+    movi    a4, SENS_SAR_BASE
+    l32i    a8, a4, 0x104           /* SAR_PERI_CLK_GATE_CONF |= SARADC_CLK_EN(30) */
+    movi    a9, (1 << 30)
+    or      a8, a8, a9
+    s32i    a8, a4, 0x104
+    memw
+    l32i    a8, a4, 0x108           /* Pulse SAR_SARADC_RESET(30) to clear any stuck RTC FSM */
+    or      a8, a8, a9
+    s32i    a8, a4, 0x108
+    memw
+    movi    a9, ~(1 << 30)
+    and     a8, a8, a9
+    s32i    a8, a4, 0x108
+    memw
+    l32i    a8, a4, 0x00            /* SAR_READER1_CTRL: ensure SAR1_CLK_GATED(18)=1, DIV>=2 */
+    movi    a9, (1 << 18)
+    or      a8, a8, a9
+    s32i    a8, a4, 0x00
+    l32i    a8, a4, 0x3C            /* SAR_POWER_XPD_SAR |= SARCLK_EN(31)|FORCE_XPD_SAR=3(30:29) */
+    movi    a9, 0xE0000000
+    or      a8, a8, a9
+    s32i    a8, a4, 0x3C
+    l32i    a8, a4, 0xFC            /* SAR_HALL_CTRL |= XPD_HALL_FORCE(29)|HALL_PHASE_FORCE(31) */
+    movi    a9, 0xA0000000
+    or      a8, a8, a9
+    s32i    a8, a4, 0xFC
+    l32i    a8, a4, 0x08            /* SAR_MEAS1_CTRL1: FORCE_XPD_AMP=3 (bits 25:24!) */
+    movi    a9, 0x00FFFFFF
+    and     a8, a8, a9
+    movi    a9, 0x03000000          /* bits 25:24 = FORCE_XPD_AMP = 0b11 (disable AMP) */
+    or      a8, a8, a9
+    s32i    a8, a4, 0x08
+    movi    a8, 0x00010001
+    s32i    a8, a4, 0x18            /* SAR_AMP_CTRL1: wait1=1, wait2=1 */
+    movi    a8, 0x00010000
+    s32i    a8, a4, 0x1C            /* SAR_AMP_CTRL2: wait3=1, FSM_IDLE=0 */
+    movi    a8, 0x007000F3
+    s32i    a8, a4, 0x20            /* SAR_AMP_CTRL3: XPD_SAR_FSM=7, AMP_FSM=0 (survives RTC soft reset!) */
+    l32i    a8, a4, 0x10            /* SAR_MEAS1_MUX &= ~SAR1_DIG_FORCE(31) */
+    movi    a9, 0x7FFFFFFF
+    and     a8, a8, a9
+    s32i    a8, a4, 0x10
+    /* Set channel attenuation = 3 (11 dB) in SAR_ATTEN1 (+0x14) */
+    l32i    a5, sp, 4               /* ch (0..9) */
+    slli    a9, a5, 1               /* ch * 2 */
+    movi    a10, 3
+    ssl     a9
+    sll     a10, a10
+    l32i    a8, a4, 0x14
+    or      a8, a8, a10
+    s32i    a8, a4, 0x14
+    memw
+    movi    a8, g_batt_cal_code
+    l32i    a9, sp, 8
+    s32i    a9, a8, 0
+
+.Lbatt_sample:
+    /* 6. Take 16 oneshot samples and average (sum >> 4) */
+    movi    a8, 1
+    ssl     a5
+    sll     a8, a8                  /* 1 << ch */
+    slli    a8, a8, 19              /* SAR1_EN_PAD bitmap in bits 30:19 */
+    movi    a9, 0x80040000          /* SAR1_EN_PAD_FORCE(31) | MEAS1_START_FORCE(18) */
+    or      a5, a8, a9              /* a5 = CTRL2 base (START=0) */
+    movi    a9, (1 << 17)           /* MEAS1_START_SAR */
+    or      a6, a5, a9              /* a6 = CTRL2 trigger (START=1) */
+
+    movi    a7, 0                   /* sum = 0 */
+    movi    a12, 16                 /* 16 samples */
+.Lbatt_samp_lp:
+    s32i    a5, a4, 0x0C            /* START=0 */
+    memw
+    /* Wait until SARADC1 FSM is idle (SAR_SLAVE_ADDR1[29:22] == 0) */
+    movi    a11, 50000
+.Lbatt_wait_idle:
+    l32i    a8, a4, 0x40
+    extui   a8, a8, 22, 8
+    beqz    a8, .Lbatt_trig
+    addi    a11, a11, -1
+    bnez    a11, .Lbatt_wait_idle
+.Lbatt_trig:
+    s32i    a6, a4, 0x0C            /* START=1 */
+    memw
+    movi    a11, 50000
+.Lbatt_wait_done:
+    l32i    a8, a4, 0x0C
+    bbsi    a8, 16, .Lbatt_got_s    /* bit 16 = MEAS1_DONE_SAR */
+    addi    a11, a11, -1
+    bnez    a11, .Lbatt_wait_done
+    j       .Lbatt_samp_err
+.Lbatt_got_s:
+    extui   a8, a8, 0, 12
+    add     a7, a7, a8
+    s32i    a5, a4, 0x0C            /* clear START */
+    memw
+    addi    a12, a12, -1
+    bnez    a12, .Lbatt_samp_lp
+    addi    a7, a7, 8
+    srli    a7, a7, 4               /* a7 = avg_raw (0..4095) */
+    j       .Lbatt_ctrl_off
+
+.Lbatt_samp_err:
+    movi    a7, 0
+
+.Lbatt_ctrl_off:
+    /* Clear SAR1_EN_PAD to prevent ESP32-S3 pad retention leakage on GPIO1 */
+    movi    a8, 0
+    s32i    a8, a4, 0x0C
+    memw
+    /* Turn off battery divider switch to save power */
+    l32i    a5, sp, 12
+    l32i    a6, sp, 16
     movi    a8, 0xFF
     beq     a5, a8, .Lbatt_calc
     mov     a10, a5
@@ -344,12 +595,34 @@ hal_read_batt_mv:
     beqz    a7, .Lbatt_nom
     movi    a8, 4095
     beq     a7, a8, .Lbatt_nom
-    movi    a8, 4900
-    mull    a7, a7, a8
-    srli    a7, a7, 12
-    movi    a8, 3000
+
+    /* pin_mv = (avg_raw * 850 + cal_code/2) / cal_code */
+    l32i    a11, sp, 8              /* cal_code */
+    movi    a8, 850
+    mull    a10, a7, a8
+    srli    a9, a11, 1
+    add     a10, a10, a9
+    call8   xt_udiv32               /* a10 = pin_mv */
+
+    /* Apply board voltage divider: T3-S3 = 2.0x (100k/100k), Heltec V3/V4 = 4.9x (390k/100k) */
+    movi    a4, g_board_cfg
+    l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
+    movi    a9, BOARD_T3S3
+    beq     a8, a9, .Lbatt_div2
+    movi    a8, 49
+    mull    a10, a10, a8
+    addi    a10, a10, 5
+    movi    a11, 10
+    call8   xt_udiv32
+    mov     a7, a10
+    j       .Lbatt_chk_rng
+.Lbatt_div2:
+    slli    a7, a10, 1
+
+.Lbatt_chk_rng:
+    movi    a8, 1500
     bltu    a7, a8, .Lbatt_nom
-    movi    a8, 4300
+    movi    a8, 5500
     bltu    a8, a7, .Lbatt_nom
 
     /* EMA (alpha=1/4, Q4 fixed-point) + 25 mV hysteresis deadband to prevent status-bar/EPD flicker */
