@@ -4,12 +4,32 @@
  * calls board_init() then app_main().
  * ============================================================================ */
 
+.section .rodata_desc, "a", @progbits
+.balign 4
+.globl g_esp_app_desc
+g_esp_app_desc:
+    /* ESP-IDF esp_app_desc_t (256 bytes) required at IROM[0] (0x42000020) */
+    .word 0xABCD5432                /* magic_word */
+    .word 0                         /* secure_version */
+    .word 0, 0                      /* reserv1[2] */
+    .ascii "1.18.0-asm"             /* version[32] */
+    .space 22
+    .ascii "meshcore-asm"           /* project_name[32] */
+    .space 20
+    .ascii "00:00:00"               /* time[16] */
+    .space 8
+    .ascii "2026-12-05"             /* date[16] */
+    .space 6
+    .ascii "v5.0-asm"               /* idf_ver[32] */
+    .space 24
+    .space 32                       /* app_elf_sha256[32] */
+    .space 80                       /* min/max efuse + reserv2 */
+
 .section .trap, "ax", @progbits
 .align 8                                /* 256-byte alignment required for mtvec */
 .globl _trap_vector
 .type _trap_vector, @function
 _trap_vector:
-    /* Minimal direct-mode exception/interrupt trap stub */
     j       _trap_vector
 .size _trap_vector, .-_trap_vector
 
@@ -45,6 +65,14 @@ _start:
     addi    t0, t0, 4
     j       .Lbss_zero_loop
 .Lbss_zero_done:
+
+    /* Disable ESP32-C6 APM access path filters so DMA masters (Wi-Fi MAC, GDMA) can access HP SRAM */
+    li      t0, 0x600990C4                  /* HP_APM_FUNC_CTRL */
+    sw      zero, 0(t0)
+    li      t0, 0x600998C4                  /* LP_APM0_FUNC_CTRL */
+    sw      zero, 0(t0)
+    li      t0, 0x600B38C4                  /* LP_APM_FUNC_CTRL */
+    sw      zero, 0(t0)
 
     /* Disable all ESP32-C6 watchdogs (LP_WDT, SWD, TIMG0, TIMG1) */
     call    hal_wdt_disable

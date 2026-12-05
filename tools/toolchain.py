@@ -192,9 +192,15 @@ def package_uf2(elf: Path, uf2_path: Path, bin_path: Path = None, zero_crc: bool
     run(cmd)
 
 
-def package_esp_bin(chip: str, elf: Path, bin_path: Path):
+def package_esp_bin(chip: str, elf: Path, bin_path: Path, flash_size: str = "4MB"):
     bin_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [ESPTOOL, "--chip", chip, "elf2image", "--output", bin_path, elf]
+    cmd = [
+        ESPTOOL, "--chip", chip, "elf2image",
+        "--flash_mode", "dio",
+        "--flash_freq", "40m",
+        "--flash_size", flash_size,
+        "--output", bin_path, elf,
+    ]
     run(cmd)
 
 
@@ -204,11 +210,11 @@ BOARDS = {
     "t114":         {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "uf2"},
     "t096":         {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["companion"],             "pkg": "uf2"},
     "mesh-pocket":  {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["companion"],             "pkg": "uf2"},
-    "xiao-c6":      {"arch": "rv32",   "mcu": "esp32c6",  "radio": "lr2021", "roles": ["repeater", "companion"], "pkg": "esp32c6"},
-    "heltec-v4":    {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3"},
-    "heltec-v3":    {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3"},
-    "heltec-paper": {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3"},
-    "t3s3":         {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3"},
+    "xiao-c6":      {"arch": "rv32",   "mcu": "esp32c6",  "radio": "lr2021", "roles": ["repeater", "companion"], "pkg": "esp32c6", "flash_size": "4MB"},
+    "heltec-v4":    {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "flash_size": "16MB"},
+    "heltec-v3":    {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "flash_size": "8MB"},
+    "heltec-paper": {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "flash_size": "8MB"},
+    "t3s3":         {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "flash_size": "4MB"},
 }
 
 
@@ -222,7 +228,7 @@ def collect_board_sources(board: str, role: str):
     arch = cfg["arch"]
     arch_dir = ROOT / "arch" / arch
     srcs = []
-    for sub in ("crypto", "core", "ota", "ble", "proto", "hal"):
+    for sub in ("crypto", "core", "ota", "ble", "proto", "net", "hal"):
         srcs.extend(list_arch_sources(arch, sub))
     radio_file = arch_dir / "radio" / f"{cfg['radio']}.S"
     if radio_file.exists():
@@ -294,7 +300,7 @@ def build_board(board: str, role: str, quiet: bool = False):
     if cfg["pkg"] == "uf2":
         package_uf2(elf, dist_dir / f"{board}-{role}.uf2", dist_dir / f"{board}-{role}.bin")
     else:
-        package_esp_bin(cfg["pkg"], elf, dist_dir / f"{board}-{role}.bin")
+        package_esp_bin(cfg["pkg"], elf, dist_dir / f"{board}-{role}.bin", cfg.get("flash_size", "4MB"))
 
     if not quiet:
         print(f"[OK] {board}-{role} ({arch}):")

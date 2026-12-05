@@ -9,6 +9,7 @@ INC_FILES = [
     "ble_consts.inc",
     "ota_consts.inc",
     "proto_consts.inc",
+    "wifi_consts.inc",
 ]
 OUT = ROOT / "tests" / "mc_consts.h"
 

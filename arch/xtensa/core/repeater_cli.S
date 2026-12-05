@@ -9,6 +9,7 @@
 #undef BOARD_T3S3
 #include "meshcore_consts.inc"
 
+    .weak mc_wifi_rt_cli
     .bss
     .align 4
     .global g_owner_info
@@ -451,6 +452,20 @@ mc_repeater_cli:
     j       .Lcli_ltrim
 
 .Lcli_dispatch:
+    /* 0. Optional pure-ASM Wi-Fi CLI ("wifi status/sta/stop/espnow", "start ota") */
+    movi    a8, mc_wifi_rt_cli
+    beqz    a8, .Lcli_disp_ver
+    mov     a10, a3
+    mov     a11, a4
+    l32i    a12, a2, NODE_OFF_UPTIME_MS
+    mov     a13, a5
+    mov     a14, a6
+    callx8  a8
+    beqz    a10, .Lcli_disp_ver
+    mov     a2, a10
+    retw.n
+
+.Lcli_disp_ver:
     /* 1. "ver" */
     mov     a10, a3
     mov     a11, a4

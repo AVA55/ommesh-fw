@@ -28,6 +28,11 @@
 .Lrpk_fttl:         .asciz "flood_ttl="
 .Lrpk_ota_root:     .asciz "ota_root="
 .Lrpk_ota_owner:    .asciz "ota_owner="
+.Lrpk_wifi_ssid:    .asciz "wifi_ssid="
+.Lrpk_wifi_pwd:     .asciz "wifi_pwd="
+.Lrpk_wifi_en:      .asciz "wifi_enabled="
+.Lrpk_mqtt_iata:    .asciz "mqtt_iata="
+.Lrpk_mqtt_brk:     .asciz "mqtt_brokers="
 
     .weak mc_storage_load_pair_safe
     .weak mc_mcrs_acl_clear
@@ -44,9 +49,19 @@
     .global g_rptr_ota_policy
     .global g_rptr_ota_roots
     .global g_rptr_ota_owners
+    .global g_rptr_wifi_ssid
+    .global g_rptr_wifi_pwd
+    .global g_rptr_wifi_en
+    .global g_rptr_mqtt_iata
+    .global g_rptr_mqtt_brokers
 g_rptr_ota_policy:  .space 24
 g_rptr_ota_roots:   .space 128
 g_rptr_ota_owners:  .space 128
+g_rptr_wifi_ssid:   .space 36
+g_rptr_wifi_pwd:    .space 68
+g_rptr_wifi_en:     .space 4
+g_rptr_mqtt_iata:   .space 16
+g_rptr_mqtt_brokers:.space 4
 
     .text
     .align 4
@@ -297,6 +312,9 @@ mc_repeater_load_mcrs_flash:
     s32i    a6, a2, NODE_OFF_RTC_SEC
 
 .Lxrm_prefs:
+    movi    a8, g_rptr_wifi_en
+    movi    a9, 1
+    s32i    a9, a8, 0
     mov     a10, a3
     movi    a9, 0x2000; add a11, a4, a9
     movi    a9, 0x3000; add a12, a4, a9
@@ -345,6 +363,11 @@ mc_repeater_load_mcrs_flash:
     mov a10, a6; movi a11, .Lrpk_fttl;      call8 rpk_match_pfx; bnez a10, .Lxrm_k_fttl
     mov a10, a6; movi a11, .Lrpk_ota_root;  call8 rpk_match_pfx; bnez a10, .Lxrm_k_root
     mov a10, a6; movi a11, .Lrpk_ota_owner; call8 rpk_match_pfx; bnez a10, .Lxrm_k_otaown
+    mov a10, a6; movi a11, .Lrpk_wifi_ssid; call8 rpk_match_pfx; bnez a10, .Lxrm_k_wssid
+    mov a10, a6; movi a11, .Lrpk_wifi_pwd;  call8 rpk_match_pfx; bnez a10, .Lxrm_k_wpwd
+    mov a10, a6; movi a11, .Lrpk_wifi_en;   call8 rpk_match_pfx; bnez a10, .Lxrm_k_wen
+    mov a10, a6; movi a11, .Lrpk_mqtt_iata; call8 rpk_match_pfx; bnez a10, .Lxrm_k_miata
+    mov a10, a6; movi a11, .Lrpk_mqtt_brk;  call8 rpk_match_pfx; bnez a10, .Lxrm_k_mbrk
     j       .Lxrm_next
 
 .Lxrm_k_name:
@@ -414,7 +437,19 @@ mc_repeater_load_mcrs_flash:
     movi    a8, g_rptr_ota_policy; s32i a10, a8, 4; j .Lxrm_next
 .Lxrm_k_otaown:
     movi    a11, g_rptr_ota_owners; call8 rpk_parse_fps
-    movi    a8, g_rptr_ota_policy; s32i a10, a8, 12
+    movi    a8, g_rptr_ota_policy; s32i a10, a8, 12; j .Lxrm_next
+.Lxrm_k_wssid:
+    movi    a11, g_rptr_wifi_ssid; movi a12, 32; call8 rpk_copy_cstr; j .Lxrm_next
+.Lxrm_k_wpwd:
+    movi    a11, g_rptr_wifi_pwd;  movi a12, 64; call8 rpk_copy_cstr; j .Lxrm_next
+.Lxrm_k_wen:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, g_rptr_wifi_en; s32i a10, a8, 0; j .Lxrm_next
+.Lxrm_k_miata:
+    movi    a11, g_rptr_mqtt_iata; movi a12, 15; call8 rpk_copy_cstr; j .Lxrm_next
+.Lxrm_k_mbrk:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, g_rptr_mqtt_brokers; s32i a10, a8, 0
 
 .Lxrm_next:
     l32i    a9, sp, 8; s32i a9, sp, 4; j .Lxrm_line

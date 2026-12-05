@@ -35,7 +35,7 @@
 .equ GPS_STATE_SIZE,            44
 .equ UI_STATE_SIZE,             48
 .equ NVM_STAGE_SIZE,            8192
-.equ OTA_WORK_BUF_SIZE,         262144
+.equ OTA_WORK_BUF_SIZE,         196608
 
     .weak g_ui_ota_src
     .weak hal_display_blit_1bit
@@ -736,11 +736,14 @@ app_main:
 
     /* === Main Companion Loop === */
 .Lcomp_loop:
+    call8   hal_wdt_feed
     call8   hal_millis
     s32i    a10, a4, NODE_OFF_UPTIME_MS
     mov     a11, a10
     mov     a10, a4
     call8   comp_poll_ui_gps
+    l32i    a10, a4, NODE_OFF_UPTIME_MS
+    call8   mc_wifi_rt_poll
 
     /* 1. Poll SX1262 for received LoRa packets */
     movi    a10, g_rf_buf

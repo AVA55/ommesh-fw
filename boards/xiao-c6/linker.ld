@@ -11,9 +11,10 @@ ENTRY(_start)
 MEMORY
 {
     /* Flash XIP memory (unified I-Bus / D-Bus mapping on ESP32-C6).
-     * 0x20 offset accounts for ESP image header (0x18) + segment header (0x08)
-     * so physical flash address % 64KB == virtual address % 64KB. */
-    IROM (rx)  : ORIGIN = 0x42000020, LENGTH = 0x400000 - 0x20
+     * ESP-IDF 2nd-stage bootloader asserts rom_index == 2 (separate DROM + IROM
+     * flash-mapped segments, each 64KB+0x20 aligned). */
+    DROM (r)   : ORIGIN = 0x42000020, LENGTH = 0x020000 - 0x20
+    IROM (rx)  : ORIGIN = 0x42020020, LENGTH = 0x3E0000 - 0x20
 
     /* High-Power SRAM (512 KB total; 32 KB cache + bootloader segment at 0x4086E610) */
     RAM  (rwx) : ORIGIN = 0x40800000, LENGTH = 0x6E610
@@ -21,27 +22,20 @@ MEMORY
 
 SECTIONS
 {
-    /* 1. Flash XIP code & read-only data merged into a single IROM segment
-     *    starting at 0x42000020 so all flash-mapped sections share one 64KB
-     *    MMU page cleanly for esptool --chip esp32c6 elf2image. */
-    .text : ALIGN(4)
+    /* 1. Flash DROM (segment 0): esp_app_desc_t at 0x42000020 + read-only data */
+    .rodata : ALIGN(4)
     {
-        _text_start = .;
-        KEEP(*(.init))
-        KEEP(*(.init.*))
-        *(.text .text.*)
-        . = ALIGN(4);
-        _text_end = .;
         _rodata_start = .;
+        KEEP(*(.rodata_desc))
         *(.rodata .rodata.*)
         *(.srodata .srodata.*)
         . = ALIGN(4);
         KEEP(*(.mcrs .mcrs.*))
         . = ALIGN(4);
         _rodata_end = .;
-    } > IROM
+    } > DROM
 
-    /* 2. HP SRAM trap vector, initialized data, zero-initialized .bss, stack */
+    /* 2. HP SRAM trap vector, IRAM, initialized data, zero-initialized .bss */
     .trap : ALIGN(256)
     {
         _trap_start = .;
@@ -68,6 +62,17 @@ SECTIONS
         . = ALIGN(4);
         _data_end = .;
     } > RAM
+
+    /* 3. Flash IROM (segment 2): executable code at 0x42020020 */
+    .text : ALIGN(4)
+    {
+        _text_start = .;
+        KEEP(*(.init))
+        KEEP(*(.init.*))
+        *(.text .text.*)
+        . = ALIGN(4);
+        _text_end = .;
+    } > IROM
 
     .bss (NOLOAD) : ALIGN(4)
     {

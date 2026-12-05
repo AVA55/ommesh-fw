@@ -31,6 +31,10 @@
 .equ ROM_SPIFLASH_WRITE,        0x40000A14
 .equ ROM_SPIFLASH_READ,         0x40000A20
 .equ ROM_SPIFLASH_UNLOCK,       0x40000A2C
+.equ ROM_CACHE_SUSPEND_ICACHE,  0x4000189C
+.equ ROM_CACHE_RESUME_ICACHE,   0x400018A8
+.equ ROM_CACHE_SUSPEND_DCACHE,  0x400018B4
+.equ ROM_CACHE_RESUME_DCACHE,   0x400018C0
 
 .equ DEF_OTADATA_BASE,          0x00E000
 #if defined(TARGET_BOARD_HELTEC_V4)
@@ -142,14 +146,26 @@ g_esp_ota_vt:
     .align 4
     .type _iram_rom_read, @function
 _iram_rom_read:
-    entry   sp, 32
+    entry   sp, 48
     rsil    a5, 15
+    movi    a8, ROM_CACHE_SUSPEND_ICACHE
+    callx8  a8
+    mov     a6, a10                         /* icache_autoload */
+    movi    a8, ROM_CACHE_SUSPEND_DCACHE
+    callx8  a8
+    mov     a7, a10                         /* dcache_autoload */
     mov     a10, a2
     mov     a11, a3
     mov     a12, a4
     movi    a8, ROM_SPIFLASH_READ
     callx8  a8
     mov     a2, a10
+    mov     a10, a7
+    movi    a8, ROM_CACHE_RESUME_DCACHE
+    callx8  a8
+    mov     a10, a6
+    movi    a8, ROM_CACHE_RESUME_ICACHE
+    callx8  a8
     wsr     a5, ps
     rsync
     retw.n
@@ -159,8 +175,14 @@ _iram_rom_read:
     .type _iram_rom_unlock_and_erase, @function
 _iram_rom_unlock_and_erase:
     /* a2 = sector_num, a3 = &g_esp_flash_unlocked -> a2 = rc */
-    entry   sp, 32
+    entry   sp, 48
     rsil    a5, 15
+    movi    a8, ROM_CACHE_SUSPEND_ICACHE
+    callx8  a8
+    s32i    a10, sp, 0                      /* icache_autoload */
+    movi    a8, ROM_CACHE_SUSPEND_DCACHE
+    callx8  a8
+    s32i    a10, sp, 4                      /* dcache_autoload */
     l32i    a6, a3, 0
     bnez    a6, 1f
     movi    a8, ROM_SPIFLASH_UNLOCK
@@ -172,6 +194,12 @@ _iram_rom_unlock_and_erase:
     movi    a8, ROM_SPIFLASH_ERASE_SECTOR
     callx8  a8
     mov     a2, a10
+    l32i    a10, sp, 4
+    movi    a8, ROM_CACHE_RESUME_DCACHE
+    callx8  a8
+    l32i    a10, sp, 0
+    movi    a8, ROM_CACHE_RESUME_ICACHE
+    callx8  a8
     wsr     a5, ps
     rsync
     retw.n
@@ -181,8 +209,14 @@ _iram_rom_unlock_and_erase:
     .type _iram_rom_unlock_and_write, @function
 _iram_rom_unlock_and_write:
     /* a2 = aligned_addr, a3 = ram_src, a4 = aligned_len, a5 = &g_esp_flash_unlocked -> a2 = rc */
-    entry   sp, 32
+    entry   sp, 48
     rsil    a6, 15
+    movi    a8, ROM_CACHE_SUSPEND_ICACHE
+    callx8  a8
+    s32i    a10, sp, 0
+    movi    a8, ROM_CACHE_SUSPEND_DCACHE
+    callx8  a8
+    s32i    a10, sp, 4
     l32i    a7, a5, 0
     bnez    a7, 1f
     movi    a8, ROM_SPIFLASH_UNLOCK
@@ -196,6 +230,12 @@ _iram_rom_unlock_and_write:
     movi    a8, ROM_SPIFLASH_WRITE
     callx8  a8
     mov     a2, a10
+    l32i    a10, sp, 4
+    movi    a8, ROM_CACHE_RESUME_DCACHE
+    callx8  a8
+    l32i    a10, sp, 0
+    movi    a8, ROM_CACHE_RESUME_ICACHE
+    callx8  a8
     wsr     a6, ps
     rsync
     retw.n

@@ -161,7 +161,7 @@ mc_mcrs_meta:
 #endif
     .byte 0                     /* reserved */
     .word 0                     /* release counter (0 = local) */
-    .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_LED | MCRS_CAP_TIMESYNC | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
+    .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_WIFI_OTA | MCRS_CAP_MQTT | MCRS_CAP_TIMESYNC | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
     .byte 11
     .ascii "v1.18.0-asm"
     .byte 0

@@ -157,7 +157,7 @@ mc_mcrs_elf_meta:
     .byte MCRS_META_ROLE
     .byte 0
     .word 0                         /* release counter (0 = local) */
-    .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_SCREEN | MCRS_CAP_LED | MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_ROOM | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
+    .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_SCREEN | MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_WIFI_OTA | MCRS_CAP_MQTT | MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_ROOM | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
     .byte 11                        /* version length */
     .ascii "v1.18.0-asm"
     .byte 0

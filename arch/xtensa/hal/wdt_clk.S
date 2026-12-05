@@ -16,6 +16,9 @@
 .equ TIMG0_BASE,                0x6001F000
 .equ TIMG1_BASE,                0x60020000
 .equ TIMG_WDTCONFIG0_OFF,       0x48
+.equ TIMG_WDTCONFIG1_OFF,       0x4C
+.equ TIMG_WDTCONFIG2_OFF,       0x50
+.equ TIMG_WDTFEED_OFF,          0x60
 .equ TIMG_WDTWPROTECT_OFF,      0x64
 
 .equ SYSTIMER_BASE,             0x60023000
@@ -83,6 +86,51 @@ hal_wdt_disable:
 
     retw.n
     .size hal_wdt_disable, .-hal_wdt_disable
+
+/* ----------------------------------------------------------------------------
+ * void hal_wdt_arm_20s(void) / void hal_wdt_feed(void)
+ *   Arms TIMG0 WDT for 20s system-reset safety net (80 MHz / 40000 = 2 kHz,
+ *   stage0 = 40000 ticks = 20s) so any boot/HAL hang automatically resets
+ *   and triggers ESP-IDF OTA rollback without manual button press!
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_wdt_arm_20s
+    .type hal_wdt_arm_20s, @function
+hal_wdt_arm_20s:
+    entry   sp, 16
+    movi    a4, TIMG0_BASE
+    movi    a5, RTC_WDT_UNLOCK
+    s32i    a5, a4, TIMG_WDTWPROTECT_OFF
+    memw
+    movi    a6, 0x9C400000          /* prescaler = 40000 -> 2 kHz */
+    s32i    a6, a4, TIMG_WDTCONFIG1_OFF
+    movi    a6, 40000               /* 20 seconds */
+    s32i    a6, a4, TIMG_WDTCONFIG2_OFF
+    movi    a6, 0xE003B000          /* EN | STG0=sys_reset | PRO/APP reset */
+    s32i    a6, a4, TIMG_WDTCONFIG0_OFF
+    movi    a6, 1
+    s32i    a6, a4, TIMG_WDTFEED_OFF
+    memw
+    movi    a6, 0
+    s32i    a6, a4, TIMG_WDTWPROTECT_OFF
+    retw.n
+    .size hal_wdt_arm_20s, .-hal_wdt_arm_20s
+
+    .align 4
+    .global hal_wdt_feed
+    .type hal_wdt_feed, @function
+hal_wdt_feed:
+    entry   sp, 16
+    movi    a4, TIMG0_BASE
+    movi    a5, RTC_WDT_UNLOCK
+    s32i    a5, a4, TIMG_WDTWPROTECT_OFF
+    movi    a6, 1
+    s32i    a6, a4, TIMG_WDTFEED_OFF
+    movi    a6, 0
+    s32i    a6, a4, TIMG_WDTWPROTECT_OFF
+    memw
+    retw.n
+    .size hal_wdt_feed, .-hal_wdt_feed
 
 
 /* ----------------------------------------------------------------------------

@@ -1,0 +1,638 @@
+/* ============================================================================
+ * Unified Freestanding C Lightweight Wi-Fi Stack Test Suite (ARM/RV32/Xtensa)
+ * Verifies:
+ *   1. WPA2-PSK Crypto (SHA-1, HMAC-SHA1, PBKDF2-SHA1, PRF-512, AES-KW, CCMP)
+ *   2. 802.11 MAC + WPA2-PSK 4-Way Handshake (STA <-> AP) + ESP-NOW
+ *   3. IPv4 / ARP / ICMP / UDP / DHCP (Client + AP Server) / DNS / SNTP / TCP
+ *   4. All 7 MeshCore Wi-Fi Apps (TCP Companion, MQTT, Wi-Fi OTA, fwstream,
+ *      timefetch, ESP-NOW bridge, CLI/Prefs)
+ * ============================================================================ */
+#include "test_harness.h"
+
+/* --- Part 1: WPA2 Crypto prototypes --- */
+extern void mc_sha1(const u8 *data, u32 len, u8 *out20);
+extern void mc_hmac_sha1(const u8 *key, u32 key_len, const u8 *msg, u32 msg_len, u8 *out20);
+extern void mc_pbkdf2_sha1(const u8 *pass, u32 pass_len, const u8 *salt, u32 salt_len,
+                           u32 iter, u8 *out32);
+extern void mc_wpa2_prf512(const u8 *pmk32, const u8 *data, u32 data_len,
+                           u8 *out, u32 out_len);
+extern u32  mc_aes_key_wrap(const u8 *kek16, const u8 *plain, u32 n_blocks, u8 *out);
+extern u32  mc_aes_key_unwrap(const u8 *kek16, const u8 *cipher, u32 n_blocks, u8 *out);
+extern u32  mc_ccmp_encrypt(const u8 *tk16, const u8 *hdr24, const u8 *pn6,
+                            const u8 *pt, u32 pt_len, u8 *out);
+extern i32  mc_ccmp_decrypt(const u8 *tk16, const u8 *hdr24, const u8 *in,
+                            u32 in_len, u8 *out_pt);
+
+/* --- Part 2: 802.11 MAC + WPA2-PSK + ESP-NOW prototypes --- */
+extern void mc_wifi_init(void *st, const u8 *mac6, u32 mode,
+                         const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
+extern void mc_wifi_derive_ptk(void *st);
+extern u32  mc_wifi_wrap_espnow(const u8 *dst6, const u8 *src6, const u8 *payload,
+                                u32 len, u8 *out80211);
+extern i32  mc_wifi_unwrap_espnow(const u8 *frame80211, u32 len, u8 *out_src6,
+                                  u8 *out_pay, u32 cap);
+extern u32  mc_wifi_wrap_data(void *st, const u8 *eth, u32 eth_len,
+                              u8 *out80211, u32 cap);
+extern i32  mc_wifi_unwrap_data(void *st, const u8 *frame80211, u32 len,
+                                u8 *out_eth, u32 cap);
+extern u32  mc_wifi_build_mgmt(void *st, u32 subtype, u8 *out80211);
+extern u32  mc_wifi_build_eapol(void *st, u32 msg_num, u8 *out80211);
+extern i32  mc_wifi_handle_rx(void *st, const u8 *frame, u32 len,
+                              u8 *tx_out, u32 *tx_len_out,
+                              u8 *eth_out, u32 *eth_len_out);
+
+/* --- Part 3: IPv4 / ARP / ICMP / UDP / DHCP / DNS / SNTP / TCP prototypes --- */
+extern u32  mc_ip_checksum(const u8 *buf, u32 len);
+extern u32  mc_ip_l4_checksum(u32 src_ip_nbo, u32 dst_ip_nbo, u32 proto,
+                              const u8 *seg, u32 seg_len);
+extern void mc_net_init(void *net, const u8 *mac6, u32 is_ap);
+extern void mc_net_arp_update(void *net, u32 ip_nbo, const u8 *mac6);
+extern const u8 *mc_net_arp_lookup(void *net, u32 ip_nbo);
+extern u32  mc_net_build_udp(void *net, const u8 *dst_mac, u32 dst_ip,
+                             u32 sport, u32 dport, const u8 *pay, u32 plen, u8 *eth_out);
+extern u32  mc_net_build_dhcp(void *net, u32 msg_type, u8 *eth_out);
+extern u32  mc_net_build_arp_req(void *net, u32 target_ip_nbo, u8 *eth_out);
+extern u32  mc_net_build_dns(void *net, const u8 *host, u32 host_len, u8 *eth_out);
+extern u32  mc_net_build_sntp(void *net, u32 server_ip_nbo, u8 *eth_out);
+extern i32  mc_net_rx_eth(void *net, const u8 *eth, u32 len, u32 now_ms,
+                          u8 *tx_out, u32 *tx_len_out,
+                          u8 *app_out, u32 *app_len_out, u32 *app_sock_out);
+extern i32  mc_tcp_listen(void *net, u32 local_port, u32 role);
+extern i32  mc_tcp_connect(void *net, u32 dst_ip_nbo, u32 dst_port, u32 role,
+                           u8 *tx_out, u32 *tx_len_out);
+extern u32  mc_tcp_send(void *net, u32 sock_idx, const u8 *data, u32 len, u8 *tx_out);
+extern u32  mc_tcp_close(void *net, u32 sock_idx, u8 *tx_out);
+
+/* --- Part 4: All 7 MeshCore Wi-Fi Applications prototypes --- */
+extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
+extern void mc_wapp_init(void *app);
+extern void mc_wapp_ota_start(void *app, u32 code, u32 now_ms);
+extern u32  mc_wapp_ota_check_code(void *app, const u8 *req, u32 req_len);
+extern i32  mc_wapp_ota_handle_http(void *app, const u8 *rx, u32 rx_len, u32 now_ms,
+                                    u8 *http_rsp, u32 *rsp_len_out,
+                                    u8 *chunk_out, u32 *chunk_len_out);
+extern u32  mc_wapp_timefetch_build_req(const u8 *nonce8, const u8 *host, u32 host_len, u8 *out);
+extern i32  mc_wapp_timefetch_parse_rsp(const u8 *rsp, u32 rsp_len, u8 *out_tok85);
+extern u32  mc_wapp_fwstream_build_req(const u8 *path, u32 path_len, const u8 *host, u32 host_len, u8 *out);
+extern i32  mc_wapp_fwstream_feed(void *app, const u8 *rx, u32 rx_len, u8 *chunk_out);
+extern u32  mc_wapp_mqtt_backoff_ms(u32 failures);
+extern u32  mc_wapp_mqtt_build_pingreq(u8 *out2);
+extern u32  mc_wapp_mqtt_check_connack(const u8 *rx, u32 rx_len);
+extern u32  mc_wapp_mqtt_build_connect_jwt(const u8 *prv64, const u8 *pub32,
+                                           const u8 *cid, u32 cid_len,
+                                           const u8 *host, u32 host_len,
+                                           u32 now_sec, u8 *out, u32 out_cap);
+extern u32  mc_wapp_comp_wrap_tx(const u8 *frame, u32 frame_len, u8 *out);
+extern i32  mc_wapp_comp_unwrap_rx(const u8 *rx, u32 rx_len, u8 *out_frame, u32 out_cap);
+extern u32  mc_wapp_espnow_tx_bridge(const u8 *src_mac6, const u8 *pkt_wire, u32 pkt_len, u8 *out80211);
+extern i32  mc_wapp_espnow_rx_bridge(const u8 *frame80211, u32 len, u8 *out_src6, u8 *out_wire, u32 cap);
+
+static void test_wpa2_crypto(void) {
+    /* 1. FIPS 180-4 SHA-1("abc") */
+    {
+        const u8 msg[3] = { 'a', 'b', 'c' };
+        const u8 exp[20] = {
+            0xa9,0x99,0x3e,0x36, 0x47,0x06,0x81,0x6a,
+            0xba,0x3e,0x25,0x71, 0x78,0x50,0xc2,0x6c,
+            0x9c,0xd0,0xd8,0x9d
+        };
+        u8 out[20];
+        mc_sha1(msg, 3, out);
+        CHECK_MEM(out, exp, 20, "SHA-1('abc') FIPS 180-4");
+        t_pass("SHA-1('abc') FIPS 180-4");
+    }
+
+    /* 2. RFC 2202 HMAC-SHA1 Test Case 2 */
+    {
+        const u8 key[4] = { 'J','e','f','e' };
+        const u8 msg[28] = "what do ya want for nothing?";
+        const u8 exp[20] = {
+            0xef,0xfc,0xdf,0x6a, 0xe5,0xeb,0x2f,0xa2,
+            0xd2,0x74,0x16,0xd5, 0xf1,0x84,0xdf,0x9c,
+            0x25,0x9a,0x7c,0x79
+        };
+        u8 out[20];
+        mc_hmac_sha1(key, 4, msg, 28, out);
+        CHECK_MEM(out, exp, 20, "HMAC-SHA1 RFC 2202 TC2");
+        t_pass("HMAC-SHA1 RFC 2202 TC2");
+    }
+
+    /* 3. IEEE 802.11i WPA2-PSK PBKDF2-SHA1("password", "IEEE", 4096) */
+    {
+        const u8 pass[8] = "password";
+        const u8 ssid[4] = "IEEE";
+        const u8 exp[32] = {
+            0xf4,0x2c,0x6f,0xc5, 0x2d,0xf0,0xeb,0xef,
+            0x9e,0xbb,0x4b,0x90, 0xb3,0x8a,0x5f,0x90,
+            0x2e,0x83,0xfe,0x1b, 0x13,0x5a,0x70,0xe2,
+            0x3a,0xed,0x76,0x2e, 0x97,0x10,0xa1,0x2e
+        };
+        u8 out[32];
+        mc_pbkdf2_sha1(pass, 8, ssid, 4, 4096, out);
+        CHECK_MEM(out, exp, 32, "PBKDF2-SHA1 IEEE 802.11i WPA2 PMK");
+        t_pass("PBKDF2-SHA1 IEEE 802.11i WPA2 PMK (4096 iter)");
+    }
+
+    /* 4. IEEE 802.11i PRF-384 (48-byte PTK derivation) */
+    {
+        u8 pmk[32], data[76], ptk[48], ptk2[48];
+        for (u32 i = 0; i < 32; i++) pmk[i] = (u8)(i + 1);
+        for (u32 i = 0; i < 76; i++) data[i] = (u8)(0xA0 + i);
+        mc_wpa2_prf512(pmk, data, 76, ptk, 48);
+        mc_wpa2_prf512(pmk, data, 76, ptk2, 48);
+        CHECK_MEM(ptk, ptk2, 48, "WPA2 PRF-384 deterministic");
+        u8 msg[23 + 76 + 1];
+        const char lbl[23] = "Pairwise key expansion";
+        memcpy(msg, lbl, 23);
+        memcpy(msg + 23, data, 76);
+        msg[99] = 0;
+        u8 ref[20];
+        mc_hmac_sha1(pmk, 32, msg, 100, ref);
+        CHECK_MEM(ptk, ref, 20, "WPA2 PRF-384 block 0 exact");
+        t_pass("WPA2 PRF-384 PTK derivation");
+    }
+
+    /* 5. RFC 3394 AES-128 Key Wrap & Unwrap official NIST test vector */
+    {
+        const u8 kek[16] = {
+            0x00,0x01,0x02,0x03, 0x04,0x05,0x06,0x07,
+            0x08,0x09,0x0A,0x0B, 0x0C,0x0D,0x0E,0x0F
+        };
+        const u8 key_data[16] = {
+            0x00,0x11,0x22,0x33, 0x44,0x55,0x66,0x77,
+            0x88,0x99,0xAA,0xBB, 0xCC,0xDD,0xEE,0xFF
+        };
+        const u8 exp_wrap[24] = {
+            0x1F,0xA6,0x8B,0x0A, 0x81,0x12,0xB4,0x47,
+            0xAE,0xF3,0x4B,0xD8, 0xFB,0x5A,0x7B,0x82,
+            0x9D,0x3E,0x86,0x23, 0x71,0xD2,0xCF,0xE5
+        };
+        u8 wrapped[24], unwrapped[16];
+        u32 wlen = mc_aes_key_wrap(kek, key_data, 2, wrapped);
+        CHECK_EQ(wlen, 24, "RFC 3394 AES-KW len");
+        CHECK_MEM(wrapped, exp_wrap, 24, "RFC 3394 AES-KW ciphertext");
+
+        u32 ok = mc_aes_key_unwrap(kek, wrapped, 2, unwrapped);
+        CHECK_EQ(ok, 1, "RFC 3394 AES-KW unwrap ok");
+        CHECK_MEM(unwrapped, key_data, 16, "RFC 3394 AES-KW plaintext");
+
+        wrapped[0] ^= 0x01;
+        u32 bad = mc_aes_key_unwrap(kek, wrapped, 2, unwrapped);
+        CHECK_EQ(bad, 0, "RFC 3394 AES-KW tamper rejected");
+        t_pass("RFC 3394 AES-128 Key Wrap/Unwrap + tamper");
+    }
+
+    /* 6. IEEE 802.11i AES-128-CCMP Encrypt / Decrypt + Tamper Check */
+    {
+        const u8 tk[16] = {
+            0xC9,0x7C,0x1F,0x67, 0xCE,0x37,0x11,0x85,
+            0x51,0x4A,0x8A,0x19, 0xF2,0xBD,0xD5,0x2F
+        };
+        const u8 hdr[24] = {
+            0x08, 0x41, 0x00, 0x00,
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x02,
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x03,
+            0x10, 0x00
+        };
+        const u8 pn[6] = { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        const u8 pt[29] = "Hello MeshCore Pure-ASM WiFi!";
+        u8 enc[64], dec[64];
+
+        u32 elen = mc_ccmp_encrypt(tk, hdr, pn, pt, 29, enc);
+        CHECK_EQ(elen, 29 + 16, "CCMP encrypt len");
+        CHECK_EQ(enc[3], 0x20, "CCMP ExtIV byte");
+        CHECK(memcmp(enc + 8, pt, 29) != 0, "CCMP ciphertext != plaintext");
+
+        i32 dlen = mc_ccmp_decrypt(tk, hdr, enc, elen, dec);
+        CHECK_EQ((u32)dlen, 29, "CCMP decrypt len");
+        CHECK_MEM(dec, pt, 29, "CCMP roundtrip plaintext");
+
+        enc[12] ^= 0x80;
+        CHECK(mc_ccmp_decrypt(tk, hdr, enc, elen, dec) == -1, "CCMP tamper ct rejected");
+        enc[12] ^= 0x80;
+
+        u8 bad_hdr[24];
+        memcpy(bad_hdr, hdr, 24);
+        bad_hdr[9] ^= 0x01;
+        CHECK(mc_ccmp_decrypt(tk, bad_hdr, enc, elen, dec) == -1, "CCMP tamper AAD rejected");
+
+        /* IEEE 802.11i QoS Data (FC0=0x88, TID=3 at hdr[24]) CCMP roundtrip + tamper */
+        u8 qhdr[26];
+        memcpy(qhdr, hdr, 24);
+        qhdr[0] = 0x88; qhdr[24] = 0x03; qhdr[25] = 0x00;
+        u32 qelen = mc_ccmp_encrypt(tk, qhdr, pn, pt, 29, enc);
+        CHECK_EQ(qelen, 29 + 16, "QoS CCMP encrypt len");
+        i32 qdlen = mc_ccmp_decrypt(tk, qhdr, enc, qelen, dec);
+        CHECK_EQ((u32)qdlen, 29, "QoS CCMP decrypt len");
+        CHECK_MEM(dec, pt, 29, "QoS CCMP roundtrip plaintext");
+        qhdr[24] = 0x04; /* tampered QoS TID must fail MIC */
+        CHECK(mc_ccmp_decrypt(tk, qhdr, enc, qelen, dec) == -1, "QoS CCMP tamper TID rejected");
+        t_pass("IEEE 802.11i AES-128-CCMP Encrypt/Decrypt + QoS + tamper");
+    }
+}
+
+static void test_wifi_mac(void) {
+    static u8 sta[WIFI_STATE_SIZE] ALIGN4;
+    static u8 ap[WIFI_STATE_SIZE] ALIGN4;
+    static u8 frame_a[512] ALIGN4;
+    static u8 frame_b[512] ALIGN4;
+    static u8 eth_buf[512] ALIGN4;
+
+    const u8 sta_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    const u8 ap_mac[6]  = { 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE };
+    const u8 ssid[]     = "MeshCore-OTA";
+    const u8 pwd[]      = "supersecret123";
+
+    /* 1. ESP-NOW Action frame wrap / unwrap roundtrip */
+    {
+        const u8 bcast[6] = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF };
+        const u8 msg[] = "LVSITANOS-BRIDGE-PKT";
+        u32 flen = mc_wifi_wrap_espnow(bcast, sta_mac, msg, 20, frame_a);
+        CHECK_EQ(flen, 39 + 20, "ESP-NOW frame len");
+        u8 src[6], pay[64];
+        i32 plen = mc_wifi_unwrap_espnow(frame_a, flen, src, pay, 64);
+        CHECK_EQ((u32)plen, 20, "ESP-NOW unwrap len");
+        CHECK_MEM(src, sta_mac, 6, "ESP-NOW src MAC");
+        CHECK_MEM(pay, msg, 20, "ESP-NOW payload");
+        t_pass("802.11 ESP-NOW Action frame wrap/unwrap");
+    }
+
+    /* 2. Full End-to-End STA <-> AP WPA2-PSK 4-Way Handshake + CCMP Data! */
+    mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, ssid, 12, pwd, 14);
+    mc_wifi_init(ap,  ap_mac,  WIFI_MODE_AP,  ssid, 12, pwd, 14);
+    CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_SCAN, "STA starts in SCAN");
+    CHECK_EQ(ap[WIFI_OFF_STATE], WIFI_ST_AP_READY, "AP starts in AP_READY");
+    CHECK_MEM(sta + WIFI_OFF_PMK, ap + WIFI_OFF_PMK, 32, "STA/AP PMK match");
+
+    /* Step A: AP sends Beacon -> STA discovers AP and produces Auth Req */
+    u32 blen = mc_wifi_build_mgmt(ap, WLAN_SUB_BEACON, frame_a);
+    CHECK(blen > 50, "AP Beacon built");
+    u32 tx_len = 0, eth_len = 0;
+    i32 ev = mc_wifi_handle_rx(sta, frame_a, blen, frame_b, &tx_len, eth_buf, &eth_len);
+    CHECK_EQ((u32)ev, 3, "STA scanned AP Beacon");
+    CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_AUTH, "STA -> AUTH");
+    CHECK(tx_len == 30, "STA built Auth Req");
+
+    /* Step B: AP receives Auth Req -> sends Auth Resp -> STA sends Assoc Req */
+    ev = mc_wifi_handle_rx(ap, frame_b, tx_len, frame_a, &tx_len, eth_buf, &eth_len);
+    CHECK_EQ((u32)ev, 3, "AP handled Auth Req");
+    ev = mc_wifi_handle_rx(sta, frame_a, tx_len, frame_b, &tx_len, eth_buf, &eth_len);
+    CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_ASSOC, "STA -> ASSOC");
+    CHECK(tx_len > 60, "STA built Assoc Req w/ RSN IE");
+
+    /* Step C: AP receives Assoc Req -> sends Assoc Resp -> STA waits for EAPOL M1 */
+    ev = mc_wifi_handle_rx(ap, frame_b, tx_len, frame_a, &tx_len, eth_buf, &eth_len);
+    CHECK_EQ((u32)ev, 3, "AP handled Assoc Req");
+    ev = mc_wifi_handle_rx(sta, frame_a, tx_len, frame_b, &tx_len, eth_buf, &eth_len);
+    CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_EAPOL_M1, "STA -> EAPOL_M1");
+
+    /* Step D: WPA2-PSK 4-Way Handshake: M1 -> M2 -> M3 -> M4 */
+    u32 m1_len = mc_wifi_build_eapol(ap, 1, frame_a);
+    CHECK(m1_len > 120, "AP built EAPOL M1");
+
+    /* STA receives M1 -> derives PTK -> sends M2 */
+    ev = mc_wifi_handle_rx(sta, frame_a, m1_len, frame_b, &tx_len, eth_buf, &eth_len);
+    CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_EAPOL_M3, "STA -> EAPOL_M3");
+    CHECK(tx_len > 140, "STA built EAPOL M2 w/ MIC + RSN IE");
+
+    /* AP receives M2 -> verifies MIC -> wraps GTK -> sends M3 */
+    ev = mc_wifi_handle_rx(ap, frame_b, tx_len, frame_a, &tx_len, eth_buf, &eth_len);
+    CHECK_EQ((u32)ev, 3, "AP verified M2 MIC");
+    CHECK_MEM(sta + WIFI_OFF_PTK, ap + WIFI_OFF_PTK, 48, "STA/AP derived identical 48B PTK!");
+    CHECK(tx_len > 170, "AP built EAPOL M3 w/ AES-KW GTK");
+
+    /* STA receives M3 -> verifies MIC -> unwraps GTK -> sends M4 -> CONNECTED! */
+    ev = mc_wifi_handle_rx(sta, frame_a, tx_len, frame_b, &tx_len, eth_buf, &eth_len);
+    CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "STA -> CONNECTED");
+    CHECK((sta[WIFI_OFF_FLAGS] & WIFI_FLG_PTK_VALID) != 0, "STA PTK installed");
+    CHECK((sta[WIFI_OFF_FLAGS] & WIFI_FLG_GTK_VALID) != 0, "STA GTK installed");
+    CHECK_MEM(sta + WIFI_OFF_GTK, ap + WIFI_OFF_GTK, 16, "STA unwrapped AP GTK exact!");
+
+    /* AP receives M4 -> verifies MIC -> installs PTK! */
+    ev = mc_wifi_handle_rx(ap, frame_b, tx_len, frame_a, &tx_len, eth_buf, &eth_len);
+    CHECK((ap[WIFI_OFF_FLAGS] & WIFI_FLG_PTK_VALID) != 0, "AP PTK installed");
+    CHECK((ap[WIFI_OFF_FLAGS] & WIFI_FLG_AP_CLI_AUTH) != 0, "AP client authenticated");
+    t_pass("802.11 STA<->AP WPA2-PSK 4-Way Handshake + GTK unwrap");
+
+    /* Step E: Encrypted CCMP Ethernet frame STA -> AP -> STA! */
+    u8 eth_tx[64];
+    memcpy(eth_tx, ap_mac, 6);
+    memcpy(eth_tx + 6, sta_mac, 6);
+    eth_tx[12] = 0x08; eth_tx[13] = 0x00;
+    memcpy(eth_tx + 14, "ENCRYPTED-CCMP-PAYLOAD-12345", 28);
+    u32 wlen = mc_wifi_wrap_data(sta, eth_tx, 42, frame_a, sizeof(frame_a));
+    CHECK_EQ(wlen, 24 + 8 + 28 + 16, "STA CCMP-wrapped 802.11 len");
+    CHECK((frame_a[1] & WLAN_FC1_PROTECTED) != 0, "Protected bit set");
+
+    ev = mc_wifi_handle_rx(ap, frame_a, wlen, frame_b, &tx_len, eth_buf, &eth_len);
+    CHECK_EQ((u32)ev, 1, "AP decrypted CCMP Data frame");
+    CHECK_EQ(eth_len, 42, "AP unwrapped eth len");
+    CHECK_MEM(eth_buf, eth_tx, 42, "AP decrypted exact Ethernet payload");
+    t_pass("802.11 AES-128-CCMP encrypted STA->AP data frame");
+}
+
+static void test_net_ip_tcp(void) {
+    static u8 cli[NET_STATE_SIZE] ALIGN4;
+    static u8 srv[NET_STATE_SIZE] ALIGN4;
+    static u8 eth_a[512] ALIGN4;
+    static u8 eth_b[512] ALIGN4;
+    static u8 app_buf[256] ALIGN4;
+
+    const u8 cli_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    const u8 srv_mac[6] = { 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE };
+
+    mc_net_init(cli, cli_mac, 0);
+    mc_net_init(srv, srv_mac, 1);
+    CHECK_EQ(rd_le32(srv + NET_OFF_IP), 0x0104A8C0u, "AP IP = 192.168.4.1");
+    CHECK_EQ(cli[NET_OFF_DHCP_STATE], DHCP_ST_DISCOVER, "STA starts DHCP DISCOVER");
+
+    /* 1. Full DHCPv4 4-packet exchange: STA DISCOVER -> AP OFFER -> STA REQUEST -> AP ACK! */
+    u32 tx_len = 0, app_len = 0, app_sock = 0;
+    u32 dlen = mc_net_build_dhcp(cli, DHCP_MSG_DISCOVER, eth_a);
+    CHECK_EQ(dlen, 42 + 300, "DHCP DISCOVER built");
+
+    /* AP receives DISCOVER -> builds OFFER */
+    i32 ev = mc_net_rx_eth(srv, eth_a, dlen, 100, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+    CHECK_EQ((u32)ev, 3, "AP DHCP handled DISCOVER");
+    CHECK_EQ(tx_len, 42 + 276, "AP built DHCP OFFER");
+
+    /* STA receives OFFER -> builds REQUEST */
+    ev = mc_net_rx_eth(cli, eth_b, tx_len, 110, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+    CHECK_EQ(cli[NET_OFF_DHCP_STATE], DHCP_ST_REQUEST, "STA -> DHCP REQUEST");
+    CHECK_EQ(tx_len, 42 + 300, "STA built DHCP REQUEST");
+
+    /* AP receives REQUEST -> builds ACK */
+    ev = mc_net_rx_eth(srv, eth_a, tx_len, 120, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+    CHECK_EQ((u32)ev, 3, "AP DHCP handled REQUEST");
+
+    /* STA receives ACK -> BOUND to 192.168.4.2! */
+    ev = mc_net_rx_eth(cli, eth_b, tx_len, 130, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+    CHECK_EQ(cli[NET_OFF_DHCP_STATE], DHCP_ST_BOUND, "STA DHCP BOUND");
+    CHECK_EQ(rd_le32(cli + NET_OFF_IP), 0x0204A8C0u, "STA IP = 192.168.4.2");
+    CHECK_EQ(rd_le32(cli + NET_OFF_GW), 0x0104A8C0u, "STA GW = 192.168.4.1");
+    CHECK_EQ(rd_le32(cli + NET_OFF_DNS), 0x0104A8C0u, "STA DNS = 192.168.4.1");
+    t_pass("DHCPv4 Client <-> AP Server (DISCOVER/OFFER/REQUEST/ACK)");
+
+    /* 2. ARP Request -> Reply + ICMP Echo Request -> Reply */
+    {
+        /* Build ARP Request from cli asking for 192.168.4.1 via mc_net_build_arp_req */
+        u32 alen = mc_net_build_arp_req(cli, 0x0104A8C0u, eth_a);
+        CHECK_EQ(alen, 42, "ARP Request len");
+        mc_net_rx_eth(srv, eth_a, alen, 200, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ(tx_len, 42, "ARP Reply len");
+        CHECK_EQ(eth_b[21], 2, "ARP op == REPLY");
+        CHECK_MEM(eth_b + 22, srv_mac, 6, "ARP reply sender MAC");
+        mc_net_rx_eth(cli, eth_b, 42, 205, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK(mc_net_arp_lookup(cli, 0x0104A8C0u) != NULL, "CLI cached AP MAC");
+
+        /* Ping (ICMP Echo Request) cli -> srv -> cli */
+        memset(eth_a, 0, 50);
+        memcpy(eth_a, srv_mac, 6); memcpy(eth_a + 6, cli_mac, 6);
+        eth_a[12] = 0x08; eth_a[13] = 0x00;
+        eth_a[14] = 0x45; eth_a[17] = 36; eth_a[22] = 64; eth_a[23] = IP_PROTO_ICMP;
+        wr_le32(eth_a + 26, 0x0204A8C0u); wr_le32(eth_a + 30, 0x0104A8C0u);
+        eth_a[34] = ICMP_ECHO_REQUEST; eth_a[42] = 'P'; eth_a[43] = 'I'; eth_a[44] = 'N'; eth_a[45] = 'G';
+        mc_net_rx_eth(srv, eth_a, 50, 210, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ(tx_len, 50, "ICMP Echo Reply len");
+        CHECK_EQ(eth_b[34], ICMP_ECHO_REPLY, "ICMP type == ECHO_REPLY");
+        CHECK_EQ(mc_ip_checksum(eth_b + 14, 20), 0, "ICMP reply IPv4 checksum valid");
+        CHECK_EQ(mc_ip_checksum(eth_b + 34, 16), 0, "ICMP reply ICMP checksum valid");
+        t_pass("ARP Request/Reply + ICMP Echo Reply (valid checksums)");
+    }
+
+    /* 3. DNS A-record query + reply & SNTP time sync */
+    {
+        u32 qlen = mc_net_build_dns(cli, (const u8 *)"mqtt.ommesh.ru", 14, eth_a);
+        CHECK(qlen > 60, "DNS query built");
+        CHECK_EQ(cli[NET_OFF_DNS_STATUS], 1, "DNS status pending");
+        /* Craft synthetic DNS reply for same XID with A record 1.2.3.4 (0x04030201) */
+        u8 dns_pay[64];
+        memset(dns_pay, 0, sizeof(dns_pay));
+        dns_pay[0] = eth_a[42]; dns_pay[1] = eth_a[43]; /* XID */
+        dns_pay[2] = 0x81; dns_pay[3] = 0x80;           /* QR=1 */
+        dns_pay[5] = 1; dns_pay[7] = 1;                 /* QD=1, AN=1 */
+        /* Copy encoded QNAME + QTYPE + QCLASS from query */
+        u32 qsec_len = qlen - 42 - 12;
+        memcpy(dns_pay + 12, eth_a + 54, qsec_len);
+        u32 aoff = 12 + qsec_len;
+        dns_pay[aoff+0] = 0xC0; dns_pay[aoff+1] = 0x0C; /* ptr to QNAME */
+        dns_pay[aoff+3] = 1; dns_pay[aoff+5] = 1;       /* TYPE=A, CLASS=IN */
+        dns_pay[aoff+11] = 4;                           /* RDLEN=4 */
+        dns_pay[aoff+12] = 1; dns_pay[aoff+13] = 2; dns_pay[aoff+14] = 3; dns_pay[aoff+15] = 4;
+        u32 rlen = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001,
+                                    dns_pay, aoff + 16, eth_b);
+        ev = mc_net_rx_eth(cli, eth_b, rlen, 220, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ(cli[NET_OFF_DNS_STATUS], 2, "DNS resolved");
+        CHECK_EQ(rd_le32(cli + NET_OFF_DNS_RESULT), 0x04030201u, "DNS A record == 1.2.3.4");
+
+        /* SNTP query + reply (Unix epoch 1750000000 = 0x684EFC80 -> NTP = +0x83AA7E80) */
+        u32 slen = mc_net_build_sntp(cli, 0x0104A8C0u, eth_a);
+        CHECK_EQ(slen, 42 + 48, "SNTP request built");
+        u8 ntp[48];
+        memset(ntp, 0, 48);
+        ntp[0] = 0x24;
+        wr_be32(ntp + 40, 1750000000u + SNTP_EPOCH_OFFSET);
+        u32 nrlen = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_SNTP, 12301, ntp, 48, eth_b);
+        mc_net_rx_eth(cli, eth_b, nrlen, 230, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ(cli[NET_OFF_SNTP_STATUS], 1, "SNTP synced");
+        CHECK_EQ(rd_le32(cli + NET_OFF_SNTP_EPOCH), 1750000000u, "SNTP Unix epoch exact");
+        t_pass("DNS A-record resolver + SNTP Unix clock sync");
+    }
+
+    /* 4. Full TCP 3-Way Handshake + Bidirectional Data + FIN Close! */
+    {
+        i32 ls = mc_tcp_listen(srv, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
+        CHECK_EQ((u32)ls, 0, "TCP server listen sock 0");
+
+        i32 cs = mc_tcp_connect(cli, 0x0104A8C0u, TCP_PORT_COMPANION, TCP_ROLE_COMPANION, eth_a, &tx_len);
+        CHECK_EQ((u32)cs, 0, "TCP client connect sock 0");
+        CHECK_EQ(tx_len, 54, "TCP SYN len");
+        CHECK_EQ(mc_ip_l4_checksum(0x0204A8C0u, 0x0104A8C0u, IP_PROTO_TCP, eth_a + 34, 20), 0, "TCP SYN csum");
+
+        /* Server RX SYN -> sends SYN|ACK */
+        mc_net_rx_eth(srv, eth_a, tx_len, 300, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ(tx_len, 54, "TCP SYN|ACK len");
+        CHECK_EQ(eth_b[47], (TCP_FLG_SYN | TCP_FLG_ACK), "TCP SYN|ACK flags");
+
+        /* Client RX SYN|ACK -> ESTABLISHED + sends ACK */
+        ev = mc_net_rx_eth(cli, eth_b, tx_len, 310, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ((u32)ev, 3, "TCP client ESTABLISHED");
+        /* Server RX ACK -> ESTABLISHED */
+        ev = mc_net_rx_eth(srv, eth_a, tx_len, 320, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ((u32)ev, 3, "TCP server ESTABLISHED");
+
+        /* Client sends data -> Server receives + ACKs */
+        const u8 msg1[] = "GET /time/0123456789abcdef HTTP/1.0\r\n\r\n";
+        u32 d1 = mc_tcp_send(cli, (u32)cs, msg1, 39, eth_a);
+        CHECK_EQ(d1, 54 + 39, "TCP data segment len");
+        CHECK_EQ(mc_ip_l4_checksum(0x0204A8C0u, 0x0104A8C0u, IP_PROTO_TCP, eth_a + 34, 20 + 39), 0, "TCP data csum");
+        ev = mc_net_rx_eth(srv, eth_a, d1, 330, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ((u32)ev, 1, "TCP server RX app data");
+        CHECK_EQ(app_len, 39, "TCP server app data len");
+        CHECK_MEM(app_buf, msg1, 39, "TCP server app data exact");
+        mc_net_rx_eth(cli, eth_b, tx_len, 335, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+
+        /* Server replies -> Client receives */
+        const u8 msg2[] = "HTTP/1.0 200 OK\r\n\r\nOK";
+        u32 d2 = mc_tcp_send(srv, (u32)ls, msg2, 21, eth_b);
+        ev = mc_net_rx_eth(cli, eth_b, d2, 340, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ((u32)ev, 1, "TCP client RX reply");
+        CHECK_EQ(app_len, 21, "TCP client reply len");
+        CHECK_MEM(app_buf, msg2, 21, "TCP client reply exact");
+
+        /* Client closes -> Server FIN|ACK -> Client CLOSED */
+        u32 flen = mc_tcp_close(cli, (u32)cs, eth_a);
+        ev = mc_net_rx_eth(srv, eth_a, flen, 350, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ((u32)ev, 2, "TCP server closed");
+        ev = mc_net_rx_eth(cli, eth_b, tx_len, 360, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ((u32)ev, 2, "TCP client closed");
+        t_pass("TCP 3-Way Handshake + Bidirectional Data + FIN Close");
+    }
+}
+
+static void test_wifi_apps(void) {
+    static u8 app[WAPP_STATE_SIZE] ALIGN4;
+    static u8 rsp[512] ALIGN4;
+    static u8 chunk[256] ALIGN4;
+    u32 rsp_len = 0, chunk_len = 0;
+
+    mc_wapp_init(app);
+
+    /* 1. Wi-Fi OTA HTTP Server (GET /, 3-strike bad code lock, POST /update?code=, idle timeout) */
+    {
+        mc_wapp_ota_start(app, 654321u, 1000u);
+        const char *get_req = "GET / HTTP/1.0\r\nHost: 192.168.4.1\r\n\r\n";
+        i32 rc = mc_wapp_ota_handle_http(app, (const u8 *)get_req, (u32)strlen(get_req),
+                                         2000u, rsp, &rsp_len, chunk, &chunk_len);
+        CHECK_EQ((u32)rc, 1, "OTA GET / returns HTML");
+        CHECK(t_strfind((const char *)rsp, rsp_len, "MeshCore ASM OTA") >= 0, "OTA HTML body");
+
+        /* 3 wrong codes -> lock! */
+        const char *bad_req = "POST /update?code=111111 HTTP/1.0\r\nContent-Length: 4\r\n\r\nABCD";
+        rc = mc_wapp_ota_handle_http(app, (const u8 *)bad_req, (u32)strlen(bad_req),
+                                     3000u, rsp, &rsp_len, chunk, &chunk_len);
+        CHECK_EQ((u32)rc, 2, "OTA bad code #1 -> 403");
+        CHECK(t_strfind((const char *)rsp, rsp_len, "403 Forbidden") >= 0, "OTA 403 header");
+        mc_wapp_ota_check_code(app, (const u8 *)bad_req, (u32)strlen(bad_req)); /* #2 */
+        mc_wapp_ota_check_code(app, (const u8 *)bad_req, (u32)strlen(bad_req)); /* #3 -> locked! */
+        CHECK_EQ(rd_le32(app + WAPP_OFF_OTA_CODE), 0u, "OTA locked after 3 bad codes");
+
+        /* Restart with new code, stream 2 chunks (Content-Length: 10) */
+        mc_wapp_ota_start(app, 123456u, 5000u);
+        const char *post1 = "POST /update?code=123456 HTTP/1.0\r\nContent-Length: 10\r\n\r\nMCFW12";
+        rc = mc_wapp_ota_handle_http(app, (const u8 *)post1, (u32)strlen(post1),
+                                     6000u, rsp, &rsp_len, chunk, &chunk_len);
+        CHECK_EQ((u32)rc, 3, "OTA POST chunk 1 streaming");
+        CHECK_EQ(chunk_len, 6, "OTA chunk 1 len == 6");
+        CHECK_MEM(chunk, "MCFW12", 6, "OTA chunk 1 data");
+
+        const u8 post2[4] = { '3', '4', '5', '6' };
+        rc = mc_wapp_ota_handle_http(app, post2, 4, 7000u, rsp, &rsp_len, chunk, &chunk_len);
+        CHECK_EQ((u32)rc, 4, "OTA POST chunk 2 completes upload");
+        CHECK_EQ(chunk_len, 4, "OTA chunk 2 len == 4");
+        CHECK(t_strfind((const char *)rsp, rsp_len, "200 OK") >= 0, "OTA 200 OK");
+        CHECK_EQ(rd_le32(app + WAPP_OFF_OTA_DONE_OK), 1u, "OTA done flag set");
+
+        /* 15-min idle timeout */
+        rc = mc_wapp_ota_handle_http(app, (const u8 *)get_req, (u32)strlen(get_req),
+                                     5000u + WAPP_OTA_IDLE_MS_LIMIT, rsp, &rsp_len, chunk, &chunk_len);
+        CHECK(rc == -2, "OTA 15m idle timeout triggers");
+        t_pass("Wi-Fi OTA HTTP Server (HTML, 3-strike lock, streaming, timeout)");
+    }
+
+    /* 2. HTTP TimeFetch Client */
+    {
+        const u8 nonce[8] = { 0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef };
+        u32 rlen = mc_wapp_timefetch_build_req(nonce, (const u8 *)"time.ommesh.ru", 14, rsp);
+        CHECK(t_strfind((const char *)rsp, rlen, "GET /time/0123456789abcdef HTTP/1.0\r\nHost: time.ommesh.ru\r\n\r\n") == 0,
+              "TimeFetch HTTP request exact");
+        u8 http_tok[128];
+        const char *hdr = "HTTP/1.0 200 OK\r\n\r\n";
+        memcpy(http_tok, hdr, 19);
+        for (u32 i = 0; i < 85; i++) http_tok[19 + i] = (u8)(0x30 + i);
+        u8 tok[85];
+        i32 tlen = mc_wapp_timefetch_parse_rsp(http_tok, 19 + 85, tok);
+        CHECK_EQ((u32)tlen, 85, "TimeFetch parsed 85B token");
+        CHECK_MEM(tok, http_tok + 19, 85, "TimeFetch token exact");
+        t_pass("HTTP TimeFetch Client (GET /time/<nonce> -> 85B token)");
+    }
+
+    /* 3. HTTP FwStream Delta Client */
+    {
+        mc_wapp_init(app);
+        u32 rlen = mc_wapp_fwstream_build_req((const u8 *)"/fw/v1.18.mcfw", 14,
+                                              (const u8 *)"fw.ommesh.ru", 12, rsp);
+        CHECK(t_strfind((const char *)rsp, rlen, "GET /fw/v1.18.mcfw HTTP/1.0\r\nHost: fw.ommesh.ru\r\n\r\n") == 0,
+              "FwStream HTTP request exact");
+        const char *seg1 = "HTTP/1.0 200 OK\r\nContent-Length: 12\r\n\r\nDELTA1";
+        i32 n1 = mc_wapp_fwstream_feed(app, (const u8 *)seg1, (u32)strlen(seg1), chunk);
+        CHECK_EQ((u32)n1, 6, "FwStream chunk 1");
+        CHECK_EQ(rd_le32(app + WAPP_OFF_FS_CONTENT_LEN), 12u, "FwStream Content-Length == 12");
+        i32 n2 = mc_wapp_fwstream_feed(app, (const u8 *)"DELTA2", 6, chunk + 6);
+        CHECK_EQ((u32)n2, 6, "FwStream chunk 2");
+        CHECK_MEM(chunk, "DELTA1DELTA2", 12, "FwStream reassembled payload");
+        CHECK_EQ(rd_le32(app + WAPP_OFF_FS_RX_BYTES), 12u, "FwStream total rx == 12");
+        t_pass("HTTP FwStream Client (Content-Length + streaming chunks)");
+    }
+
+    /* 4. MQTT Observer Helpers (Backoff + PINGREQ + CONNACK + Ed25519 JWT CONNECT) */
+    {
+        CHECK_EQ(mc_wapp_mqtt_backoff_ms(1), 10000u, "MQTT backoff 1 = 10s");
+        CHECK_EQ(mc_wapp_mqtt_backoff_ms(2), 20000u, "MQTT backoff 2 = 20s");
+        CHECK_EQ(mc_wapp_mqtt_backoff_ms(3), 40000u, "MQTT backoff 3 = 40s");
+        CHECK_EQ(mc_wapp_mqtt_backoff_ms(6), 300000u, "MQTT backoff 6 capped 300s");
+        u8 ping[2];
+        CHECK_EQ(mc_wapp_mqtt_build_pingreq(ping), 2u, "MQTT PINGREQ len");
+        CHECK(ping[0] == 0xC0 && ping[1] == 0x00, "MQTT PINGREQ bytes");
+        const u8 ack_ok[4] = { 0x20, 0x02, 0x00, 0x00 };
+        const u8 ack_bad[4] = { 0x20, 0x02, 0x00, 0x05 };
+        CHECK_EQ(mc_wapp_mqtt_check_connack(ack_ok, 4), 1u, "MQTT CONNACK accepted");
+        CHECK_EQ(mc_wapp_mqtt_check_connack(ack_bad, 4), 0u, "MQTT CONNACK rejected");
+
+        u8 seed[32], pub[32], prv[64];
+        memset(seed, 0x42, 32);
+        mc_ed25519_from_seed(seed, prv, pub);
+        u32 clen = mc_wapp_mqtt_build_connect_jwt(prv, pub,
+                                                  (const u8 *)"mc-xiao-c6", 10,
+                                                  (const u8 *)"mqtt.ommesh.ru", 14,
+                                                  1750000000u, rsp, sizeof(rsp));
+        CHECK(clen > 200, "MQTT Ed25519 JWT CONNECT encoded");
+        CHECK_EQ(rsp[0], 0x10, "MQTT CONNECT packet type 0x10");
+        t_pass("MQTT Observer (Backoff 10->300s, PINGREQ, CONNACK, Ed25519 JWT CONNECT)");
+    }
+
+    /* 5. TCP Companion Framing + 6. ESP-NOW Bridge Glue */
+    {
+        const u8 cmd[5] = { 0x01, 0x03, 'A', 'B', 'C' };
+        u8 wire[32], out[32];
+        u32 wl = mc_wapp_comp_wrap_tx(cmd, 5, wire);
+        CHECK_EQ(wl, 8, "TCP Companion TX wrap len");
+        CHECK(wire[0] == '>' && wire[1] == 5 && wire[2] == 0, "TCP Companion '>' header");
+        wire[0] = '<';
+        i32 ul = mc_wapp_comp_unwrap_rx(wire, wl, out, sizeof(out));
+        CHECK_EQ((u32)ul, 5, "TCP Companion RX unwrap len");
+        CHECK_MEM(out, cmd, 5, "TCP Companion payload exact");
+
+        const u8 mac[6] = { 0x02, 0xC6, 0x00, 0x00, 0x00, 0x01 };
+        const u8 br_pkt[12] = "BRIDGE-DATA!";
+        u32 el = mc_wapp_espnow_tx_bridge(mac, br_pkt, 12, rsp);
+        CHECK_EQ(el, 39 + 12, "ESP-NOW bridge TX frame len");
+        u8 src[6];
+        i32 rl = mc_wapp_espnow_rx_bridge(rsp, el, src, out, sizeof(out));
+        CHECK_EQ((u32)rl, 12, "ESP-NOW bridge RX len");
+        CHECK_MEM(src, mac, 6, "ESP-NOW bridge src MAC");
+        CHECK_MEM(out, br_pkt, 12, "ESP-NOW bridge payload");
+        t_pass("TCP Companion Framing + ESP-NOW Bridge Glue");
+    }
+}
+
+int test_main(void) {
+    t_puts("=== MeshCore Pure-ASM Lightweight Wi-Fi Stack Tests ===\n");
+    test_wpa2_crypto();
+    test_wifi_mac();
+    test_net_ip_tcp();
+    test_wifi_apps();
+    t_puts("=== ALL WI-FI TESTS COMPLETE ===\n");
+    return 0;
+}

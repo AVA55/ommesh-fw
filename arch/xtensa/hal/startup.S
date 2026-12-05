@@ -4,28 +4,41 @@
  * zeroes .bss, disables watchdogs, calls board_init() then app_main().
  * ============================================================================ */
 
+    .section .rodata_desc, "a", @progbits
+    .align 4
+    .global g_esp_app_desc
+g_esp_app_desc:
+    /* ESP-IDF esp_app_desc_t (256 bytes) required at DROM[0] (0x3C000020) */
+    .word 0xABCD5432                /* magic_word */
+    .word 0                         /* secure_version */
+    .word 0, 0                      /* reserv1[2] */
+    .ascii "1.18.0-asm"             /* version[32] */
+    .space 22
+    .ascii "meshcore-asm"           /* project_name[32] */
+    .space 20
+    .ascii "00:00:00"               /* time[16] */
+    .space 8
+    .ascii "2026-12-05"             /* date[16] */
+    .space 6
+    .ascii "v5.0-asm"               /* idf_ver[32] */
+    .space 24
+    .space 32                       /* app_elf_sha256[32] */
+    .space 80                       /* min/max efuse + reserv2 */
+
     .section .iram0.text, "ax"
     .align 4
     .global _start
     .type _start, @function
 _start:
-    /* Reset register window state before enabling PS.WOE=1 */
-    movi    a8, 0
-    wsr     a8, windowbase
-    rsync
-    movi    a8, 1
-    wsr     a8, windowstart
-    rsync
-
-    /* Set PS: WOE=1 (bit 18), UM=1 (bit 5), INTLEVEL=0 -> 0x00040020 */
-    movi    a8, 0x00040020
-    wsr     a8, ps
+    /* ESP-IDF 2nd-stage bootloader invokes entry via callx4 (PS.WOE=1, CALLINC=1) */
+    entry   sp, 16
+    movi    a0, 0                   /* terminate call backtrace */
+    wsr     a0, intenable
     rsync
 
     /* Set initial stack pointer in DRAM (0x3FCE0000 - 32B save area) */
     movi    a1, _stack_top
     addi    a1, a1, -32
-    movi    a0, 0                   /* terminate call backtrace */
 
     /* Zero .bss section (_bss_start .. _bss_end, 4-byte aligned) */
     movi    a8, _bss_start
@@ -38,8 +51,33 @@ _start:
     j       .Lbss_zero
 .Lbss_done:
 
-    /* Disable RTC, TIMG0, TIMG1 watchdogs and start SYSTIMER (IRAM -> IROM via callx8) */
+    /* Configure ESP32-S3 ICache (16KB, 4-way, 32B) & DCache (32KB, 4-way, 32B)
+     * in IRAM before executing any code from IROM (0x42000000)! */
+    movi    a8, 0x4000189C          /* rom_Cache_Suspend_ICache */
+    callx8  a8
+    movi    a10, 0x4000
+    movi    a11, 4
+    movi    a12, 32
+    movi    a8, 0x40001A1C          /* rom_config_instruction_cache_mode */
+    callx8  a8
+    movi    a10, 0
+    movi    a8, 0x400018A8          /* Cache_Resume_ICache */
+    callx8  a8
+    movi    a8, 0x400018B4          /* rom_Cache_Suspend_DCache */
+    callx8  a8
+    movi    a10, 0x8000
+    movi    a11, 4
+    movi    a12, 32
+    movi    a8, 0x40001A28          /* rom_config_data_cache_mode */
+    callx8  a8
+    movi    a10, 0
+    movi    a8, 0x400018C0          /* Cache_Resume_DCache */
+    callx8  a8
+
+    /* Disable boot watchdogs, start SYSTIMER, then arm 20s TIMG0 safety WDT */
     movi    a8, hal_wdt_disable
+    callx8  a8
+    movi    a8, hal_wdt_arm_20s
     callx8  a8
 
     /* Initialize board hardware (VEXT, GPIO, SPI2, FEM, serial, display) */

@@ -47,6 +47,7 @@ SECTIONS
     .flash.rodata :
     {
         _rodata_start = .;
+        KEEP(*(.rodata_desc))
         *(.rodata .rodata.*)
         . = ALIGN(4);
         KEEP(*(.mcrs .mcrs.*))

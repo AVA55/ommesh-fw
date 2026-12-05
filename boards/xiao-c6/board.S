@@ -39,6 +39,19 @@ board_init:
     call    hal_serial_init
     call    hal_gpio_spi2_init
 
+    /* Enable Seeed XIAO ESP32-C6 RF antenna switch: GPIO3=LOW (power), GPIO14=LOW (internal ceramic antenna) */
+    li      t0, 0x60090000                  /* IO_MUX_BASE */
+    li      t1, 0x00001000                  /* MCU_SEL = 1 (GPIO) */
+    sw      t1, (0x04 + 3*4)(t0)            /* IO_MUX_GPIO3 */
+    sw      t1, (0x04 + 14*4)(t0)           /* IO_MUX_GPIO14 */
+    li      t0, 0x60091000                  /* GPIO_BASE */
+    li      t1, 128                         /* SIG_GPIO_OUT */
+    sw      t1, (0x554 + 3*4)(t0)           /* GPIO_FUNC3_OUT_SEL_CFG */
+    sw      t1, (0x554 + 14*4)(t0)          /* GPIO_FUNC14_OUT_SEL_CFG */
+    li      t1, ((1 << 3) | (1 << 14))
+    sw      t1, 0x0C(t0)                    /* GPIO_OUT_W1TC: drive LOW */
+    sw      t1, 0x24(t0)                    /* GPIO_ENABLE_W1TS: output enable */
+
     /* Ensure LED starts off (active-low -> high) */
     li      a0, 0
     call    hal_led_set

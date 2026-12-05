@@ -38,7 +38,7 @@
 .equ GPS_STATE_SIZE,            44
 .equ UI_STATE_SIZE,             48
 .equ NVM_STAGE_SIZE,            8192
-.equ OTA_WORK_BUF_SIZE,         262144
+.equ OTA_WORK_BUF_SIZE,         196608
 
     .weak g_ui_ota_src
     .weak hal_display_blit_1bit
@@ -89,6 +89,8 @@ g_route_act:    .byte 0
 g_rf_buf:       .space 264
 g_cli_line:     .space 192
 g_cli_resp:     .space 264
+g_ota_confirmed:.space 4
+g_wifi_autostart:.space 4
 g_seed:         .space 32
 g_cli_pos:      .space 4
 
@@ -617,11 +619,15 @@ app_main:
     mov     a10, a4
     call8   rep_phase2_boot
 
-    /* Initialize SX1262 LoRa radio and confirm ESP32 trial boot */
+    /* Initialize SX1262 LoRa radio (OTA trial confirm deferred until 60s healthy uptime!) */
     movi    a10, NODE_OFF_RADIO
     add     a10, a4, a10
     call8   sx1262_init
-    call8   hal_esp_ota_confirm
+
+    /* Bind node pointer for Wi-Fi MQTT JWT; Wi-Fi STA auto-starts after 2s in loop
+     * so LoRa is immediately reachable even during RF bring-up */
+    mov     a10, a4
+    call8   mc_wifi_rt_set_node
 
     /* Print startup banner and broadcast initial advert */
     movi    a10, .Lrep_banner
@@ -632,11 +638,49 @@ app_main:
 
     /* === Main Repeater Loop === */
 .Lrep_loop:
+    call8   hal_wdt_feed
     call8   hal_millis
     s32i    a10, a4, NODE_OFF_UPTIME_MS
     mov     a11, a10
     mov     a10, a4
     call8   rep_poll_telemetry_ui
+
+    /* 0b. Deferred auto-start Wi-Fi STA at t=10s + poll Wi-Fi + 60s delayed OTA confirm */
+    movi    a8, g_wifi_autostart
+    l32i    a9, a8, 0
+    bnez    a9, .Lrep_wifi_poll
+    l32i    a9, a4, NODE_OFF_UPTIME_MS
+    movi    a10, 2000
+    bltu    a9, a10, .Lrep_wifi_poll
+    movi    a9, 1
+    s32i    a9, a8, 0
+    movi    a8, g_rptr_wifi_en
+    l32i    a8, a8, 0
+    beqz    a8, .Lrep_wifi_poll
+    movi    a8, g_rptr_wifi_ssid
+    l8ui    a9, a8, 0
+    beqz    a9, .Lrep_wifi_poll
+    movi    a8, g_rptr_wifi_ssid
+    movi    a11, 0
+1:  add     a9, a8, a11; l8ui a9, a9, 0; beqz a9, 2f; addi a11, a11, 1; j 1b
+2:  movi    a12, g_rptr_wifi_pwd
+    movi    a13, 0
+3:  add     a9, a12, a13; l8ui a9, a9, 0; beqz a9, 4f; addi a13, a13, 1; j 3b
+4:  mov     a10, a8
+    call8   mc_wifi_rt_start_sta
+.Lrep_wifi_poll:
+    l32i    a10, a4, NODE_OFF_UPTIME_MS
+    call8   mc_wifi_rt_poll
+    movi    a8, g_ota_confirmed
+    l32i    a9, a8, 0
+    bnez    a9, .Lrep_ota_cfm_done
+    l32i    a9, a4, NODE_OFF_UPTIME_MS
+    movi    a10, 60000
+    bltu    a9, a10, .Lrep_ota_cfm_done
+    movi    a9, 1
+    s32i    a9, a8, 0
+    call8   hal_esp_ota_confirm
+.Lrep_ota_cfm_done:
 
     /* 1. Poll SX1262 for incoming LoRa frame */
     movi    a10, g_rf_buf
@@ -1160,6 +1204,15 @@ app_main:
     bnez    a10, .Lrep_cli_write
 
 .Lrep_std_cli:
+    /* Pure-ASM Wi-Fi CLI ("start ota", "wifi sta/espnow/status/stop") */
+    mov     a10, a9
+    mov     a11, a7
+    l32i    a12, a4, NODE_OFF_UPTIME_MS
+    movi    a13, g_cli_resp
+    movi    a14, 256
+    call8   mc_wifi_rt_cli
+    bnez    a10, .Lrep_cli_write
+
     mov     a10, a4
     movi    a11, g_cli_line
     mov     a12, a7

@@ -10,7 +10,7 @@
 #include "meshcore_consts.inc"
 
 .equ NVM_STAGE_SIZE,            8192
-.equ OTA_WORK_BUF_SIZE,         262144
+.equ OTA_WORK_BUF_SIZE,         196608
 
     .weak hal_display_blit_1bit
 

@@ -139,3 +139,17 @@ hal_serial_read_byte:
     movi    a2, -1
     retw.n
     .size hal_serial_read_byte, .-hal_serial_read_byte
+
+    .align 4
+    .global hal_dbg_ch
+    .type hal_dbg_ch, @function
+hal_dbg_ch:
+    /* a2 = char -> writes 1 byte + WR_DONE directly to USB_SERIAL_JTAG (0x60038000) */
+    entry   sp, 16
+    movi    a5, USB_JTAG_BASE
+    s32i    a2, a5, USB_JTAG_EP1_OFF
+    movi    a8, 1
+    s32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    memw
+    retw.n
+    .size hal_dbg_ch, .-hal_dbg_ch

@@ -106,6 +106,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
         core = _rel_arch_srcs(arch, "core")
         ota = _rel_arch_srcs(arch, "ota")
         ble = _rel_arch_srcs(arch, "ble")
+        net = _rel_arch_srcs(arch, "net")
         proto_all = _rel_arch_srcs(arch, "proto")
         proto_ui = [p for p in proto_all if Path(p).name.startswith(("sensors_gps_ui", "ui_"))]
         proto_no_ui = [p for p in proto_all if p not in proto_ui]
@@ -126,6 +127,15 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 *crt, "tests/mock_hal.c", "tests/test_proto_parity.c",
             ]),
             ("ui-ota", f"{arch}-ui-ota", arch, [*proto_ui, *crt, "tests/test_ui_ota.c"]),
+            ("wifi", f"{arch}-wifi", arch, [
+                *crypto,
+                f"arch/{arch}/core/packet.S",
+                f"arch/{arch}/core/mesh.S",
+                f"arch/{arch}/core/radio_math.S",
+                f"arch/{arch}/proto/bridge_net.S",
+                f"arch/{arch}/proto/timesync.S",
+                *net, *crt, "tests/test_wifi.c",
+            ]),
         ]
         for short_name, full_name, a, srcs in arch_suites:
             if suite_filter and short_name not in suite_filter and full_name not in suite_filter:

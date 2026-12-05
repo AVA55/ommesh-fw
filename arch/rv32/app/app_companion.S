@@ -760,6 +760,8 @@ app_main:
     /* 1. Maintain uptime_ms, UI button polling & 1-second RTC/LPP/UI tick */
     call    hal_millis
     sw      a0, NODE_OFF_UPTIME_MS(s0)
+    call    mc_wifi_rt_poll
+    lw      a0, NODE_OFF_UPTIME_MS(s0)
 
     mv      a1, a0
     la      a0, .Lcmp_ui_state

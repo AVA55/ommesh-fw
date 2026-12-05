@@ -1039,6 +1039,15 @@ app_main:
     mv      a0, s0
     call    .Lrep_tick_1s
 .Lrep_rtc_ok:
+    /* 1b. Poll pure-ASM Wi-Fi / TCP-IP / OTA / ESP-NOW runtime (drain burst) */
+    li      s5, 8
+.Lrep_wpoll:
+    lw      a0, NODE_OFF_UPTIME_MS(s0)
+    call    mc_wifi_rt_poll
+    beqz    a0, .Lrep_wpoll_done
+    addi    s5, s5, -1
+    bnez    s5, .Lrep_wpoll
+.Lrep_wpoll_done:
 
     /* 2. Poll LR2021 radio RX */
     mv      a0, s2                      /* raw_buf */
@@ -1353,6 +1362,15 @@ app_main:
     j       .Lrep_cli_clr
 
 .Lrep_cli_core:
+    /* 3f. Pure-ASM Wi-Fi CLI ("start ota", "wifi sta/espnow/status/stop") */
+    la      a0, .Lrep_cli_in
+    mv      a1, s3
+    lw      a2, NODE_OFF_UPTIME_MS(s0)
+    la      a3, .Lrep_cli_out
+    li      a4, 256
+    call    mc_wifi_rt_cli
+    bnez    a0, .Lrep_cli_print
+
     mv      a0, s0
     la      a1, .Lrep_cli_in
     mv      a2, s3
