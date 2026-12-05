@@ -357,6 +357,7 @@
 .equ SX1262_REG_TX_CLAMP,               0x08D8
 .equ SX1262_REG_OCP,                    0x08E7
 .equ SX1262_REG_HELTEC_V4_PATCH,        0x08B5
+.equ SX1262_REG_RX_HEADER_CRC,          0x076B /* bit 4 = CRC present in LoRa RX header (#3739) */
 
 .equ SX1262_IRQ_TX_DONE,                0x0001
 .equ SX1262_IRQ_RX_DONE,                0x0002

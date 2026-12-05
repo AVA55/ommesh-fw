@@ -735,15 +735,20 @@ _comp_lookup_peer_slot:
     adds    r2, r2, #1
     b       1b
 .Lclps_c_hit:
-    cmp     r11, #0
-    it      ne
-    strne   r10, [r11]
     movs    r2, #0
+    movs    r12, #0
 2:  ldrb    r0, [r10, r2]
+    orr     r12, r12, r0
     strb    r0, [r7, r2]
     adds    r2, r2, #1
     cmp     r2, #32
     blo     2b
+    /* v1.19 (#3639): skip empty/all-zero pub_key slot */
+    cmp     r12, #0
+    beq     .Lclps_c_next
+    cmp     r11, #0
+    it      ne
+    strne   r10, [r11]
     cmp     r8, #0
     beq     .Lclps_ret1
     adds    r1, r10, #32
@@ -784,11 +789,16 @@ _comp_lookup_peer_slot:
     b       1b
 .Lclps_n_hit:
     movs    r2, #0
+    movs    r12, #0
 2:  ldrb    r0, [r10, r2]
+    orr     r12, r12, r0
     strb    r0, [r7, r2]
     adds    r2, r2, #1
     cmp     r2, #32
     blo     2b
+    /* v1.19 (#3639): skip empty/all-zero pub_key slot */
+    cmp     r12, #0
+    beq     .Lclps_n_next
     cmp     r8, #0
     beq     .Lclps_ret2
     mov     r0, r7

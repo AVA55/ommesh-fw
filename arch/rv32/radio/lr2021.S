@@ -1022,6 +1022,7 @@ lr2021_poll_rx:
 
 .Lprx_pkt_status:
     /* GET_LORA_PKT_STATUS (0x022A) -> 6 bytes:
+     *   st[0] bit 4 = CRC present in LoRa RX header (#3739)
      *   st[2] = snr_x4 (i8), st[3] = rssi_abs (-RSSI dBm) */
     li      a0, LR2021_CMD_GET_LORA_PKT_STATUS
     li      a1, 0
@@ -1030,6 +1031,9 @@ lr2021_poll_rx:
     li      a4, 6
     call    .Llr_read
     bnez    a0, .Lprx_finish_ok
+    lbu     t0, 520(sp)
+    andi    t0, t0, 0x10
+    beqz    t0, .Lprx_crc_err
     beqz    s2, .Lprx_chk_rssi
     lbu     t0, 522(sp)                 /* st[2] = snr_x4 */
     sb      t0, 0(s2)

@@ -918,6 +918,17 @@ sx1262_poll_rx:
     tst     r8, #(SX1262_IRQ_CRC_ERR | SX1262_IRQ_HEADER_ERR)
     bne     .Lrx_crc_err
 
+    /* v1.19 (#3739): drop LoRa packets whose explicit header says CRC=0 */
+    movw    r0, #SX1262_REG_RX_HEADER_CRC
+    add     r1, sp, #8
+    movs    r2, #1
+    bl      _sx_read_reg
+    cmp     r0, #0
+    bne     .Lrx_crc_err
+    ldrb    r0, [sp, #8]
+    tst     r0, #0x10
+    beq     .Lrx_crc_err
+
     /* GET_RX_BUFFER_STATUS (0x13) -> [len, ptr] */
     movs    r0, #2
     str     r0, [sp, #0]

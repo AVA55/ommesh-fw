@@ -316,6 +316,9 @@
     lbu     t5, 5(s2)
     addi    t5, t5, -'0'
     add     t4, t4, t5                  /* yy (0..99) */
+    /* v1.19 (#3972): GpsGuard — reject GPS dates before 2020 (yy < 20) */
+    li      t3, 20
+    bltu    t4, t3, .Lgru_err
 
     beqz    t1, .Lgru_err
     li      t3, 12
@@ -587,6 +590,7 @@ mc_gps_parse_nmea:
 
 .Lgps_rmc_no_utc:
     sb      zero, GPS_UTC_VALID(s0)
+    sw      zero, GPS_UTC_EPOCH(s0)
     li      a0, 1
     j       .Lgps_ret
 

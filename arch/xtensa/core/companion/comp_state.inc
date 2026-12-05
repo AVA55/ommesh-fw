@@ -350,10 +350,22 @@ comp_find_contact32:
     movi    a5, g_comp_contacts
     movi    a6, 0
 1:  bgeu    a6, a4, 2f
-    mov     a10, a5; mov a11, a2; movi a12, 32
+    /* v1.19 (#3639): skip empty/all-zero pub_key slot */
+    movi    a8, 0
+    movi    a9, 0
+    movi    a10, 32
+11: add     a11, a5, a9
+    l8ui    a11, a11, 0
+    or      a8, a8, a11
+    addi    a9, a9, 1
+    bltu    a9, a10, 11b
+    beqz    a8, 12f
+    mov     a10, a5
+    mov     a11, a2
+    movi    a12, 32
     call8   comp_memeq
     bnez    a10, 3f
-    addi    a5, a5, COMP_CONT_STRIDE
+12: addi    a5, a5, COMP_CONT_STRIDE
     addi    a6, a6, 1
     j       1b
 2:  movi    a2, 0; retw.n
@@ -369,10 +381,22 @@ comp_find_contact6:
     movi    a5, g_comp_contacts
     movi    a6, 0
 1:  bgeu    a6, a4, 2f
-    mov     a10, a5; mov a11, a2; movi a12, 6
+    /* v1.19 (#3639): skip empty/all-zero pub_key slot */
+    movi    a8, 0
+    movi    a9, 0
+    movi    a10, 32
+11: add     a11, a5, a9
+    l8ui    a11, a11, 0
+    or      a8, a8, a11
+    addi    a9, a9, 1
+    bltu    a9, a10, 11b
+    beqz    a8, 12f
+    mov     a10, a5
+    mov     a11, a2
+    movi    a12, 6
     call8   comp_memeq
     bnez    a10, 3f
-    addi    a5, a5, COMP_CONT_STRIDE
+12: addi    a5, a5, COMP_CONT_STRIDE
     addi    a6, a6, 1
     j       1b
 2:  movi    a2, 0; retw.n

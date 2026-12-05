@@ -670,9 +670,21 @@ _comp_lookup_peer_slot:
     bne     t4, t5, .Lclps_c_nx
     addi    t3, t3, 1; j 11b
 .Lclps_c_hit:
-    beqz    a5, 12f; sw t1, 0(a5)
-12: li      t3, 0; li t4, 32
-13: add     t5, t1, t3; lbu t5, 0(t5); add t6, a3, t3; sb t5, 0(t6); addi t3, t3, 1; bltu t3, t4, 13b
+    li      t3, 0
+    li      t4, 32
+    li      a6, 0
+13: add     t5, t1, t3
+    lbu     t5, 0(t5)
+    or      a6, a6, t5
+    add     t6, a3, t3
+    sb      t5, 0(t6)
+    addi    t3, t3, 1
+    bltu    t3, t4, 13b
+    /* v1.19 (#3639): skip empty/all-zero pub_key slot */
+    beqz    a6, .Lclps_c_nx
+    beqz    a5, 12f
+    sw      t1, 0(a5)
+12:
     beqz    a4, .Lclps_ret1
     lbu     t5, 32(t1)
     beqz    t5, .Lclps_fmt1
@@ -700,8 +712,18 @@ _comp_lookup_peer_slot:
     bne     t4, t5, .Lclps_n_nx
     addi    t3, t3, 1; j 21b
 .Lclps_n_hit:
-    li      t3, 0; li t4, 32
-22: add     t5, t1, t3; lbu t5, 0(t5); add t6, a3, t3; sb t5, 0(t6); addi t3, t3, 1; bltu t3, t4, 22b
+    li      t3, 0
+    li      t4, 32
+    li      a6, 0
+22: add     t5, t1, t3
+    lbu     t5, 0(t5)
+    or      a6, a6, t5
+    add     t6, a3, t3
+    sb      t5, 0(t6)
+    addi    t3, t3, 1
+    bltu    t3, t4, 22b
+    /* v1.19 (#3639): skip empty/all-zero pub_key slot */
+    beqz    a6, .Lclps_n_nx
     beqz    a4, .Lclps_ret2
     mv      a0, a3; mv a1, a4; call _cmp_fmt_short_hex
 .Lclps_ret2:

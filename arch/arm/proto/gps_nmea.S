@@ -501,6 +501,9 @@ mc_gps_parse_nmea:
     mov     r0, r9;      bl _gps_2dig; cmp r0, #31; bhi .Lrmc_clear_utc; mov r10, r0 /* dd */
     adds    r0, r9, #2;  bl _gps_2dig; cmp r0, #12; bhi .Lrmc_clear_utc; mov r11, r0 /* mon */
     adds    r0, r9, #4;  bl _gps_2dig; cmp r0, #99; bhi .Lrmc_clear_utc              /* yy in r0 */
+    /* v1.19 (#3972): GpsGuard — reject GPS dates before 2020 (yy < 20) */
+    cmp     r0, #20
+    blo     .Lrmc_clear_utc
 
     /* _sgu_ymd_to_epoch(yy=r0, mon=r11, day=r10, hr=r8, min=[sp+0], sec=[sp+4]) */
     mov     r1, r11

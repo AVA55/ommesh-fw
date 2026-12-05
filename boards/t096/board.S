@@ -12,7 +12,7 @@
     .global board_config
 board_config:
     .byte BOARD_T096                /* +0  board_id */
-    .byte 0x0B                      /* +1  radio_flags: rx_boost | use_tcxo | has_fem */
+    .byte 0x0F                      /* +1  radio_flags: rx_boost | use_tcxo | reg_patch_8b5 (#3835) | has_fem */
     .byte 9                         /* +2  default_tx_power: 9 dBm before KCT8103L PA */
     .byte 3                         /* +3  disp_type: ST7735 160x80 SPI TFT */
     .byte (32 + 8)                  /* +4  radio_sck:  P1.08 */

@@ -26,7 +26,7 @@
 .globl mc_repeater_acl_upsert
 .type mc_repeater_acl_upsert, @function
 mc_repeater_acl_upsert:
-    beqz    a0, .Lrau_done
+    beqz    a0, .Lrau_fail
     la      t0, g_rptr_admin_cnt
     lw      t1, 0(t0)
     la      t2, g_rptr_admin_acl
@@ -34,8 +34,10 @@ mc_repeater_acl_upsert:
 .Lrau_find:
     bgeu    t3, t1, .Lrau_add
     li      t4, 0
-1:  add     t5, t2, t4; lbu t5, 0(t5)
-    add     t6, a0, t4; lbu t6, 0(t6)
+1:  add     t5, t2, t4
+    lbu     t5, 0(t5)
+    add     t6, a0, t4
+    lbu     t6, 0(t6)
     bne     t5, t6, .Lrau_next
     addi    t4, t4, 1
     li      t5, 32
@@ -47,23 +49,52 @@ mc_repeater_acl_upsert:
     j       .Lrau_find
 .Lrau_add:
     li      t4, 16
-    bgeu    t1, t4, .Lrau_slot0
+    bgeu    t1, t4, .Lrau_evict
     addi    t3, t1, 1
     sw      t3, 0(t0)
     j       .Lrau_cp
-.Lrau_slot0:
+.Lrau_evict:
+    /* v1.19 (#3950): evict oldest non-admin entry; never overwrite an admin */
     la      t2, g_rptr_admin_acl
+    li      t3, 0
+    li      a3, 0                   /* best_ptr = NULL */
+    li      a4, -1                  /* best_ts = 0xFFFFFFFF */
+    li      a5, 16
+.Lrau_ev_lp:
+    bgeu    t3, a5, .Lrau_ev_done
+    lbu     t4, 32(t2)
+    andi    t4, t4, 3
+    li      t5, 3
+    beq     t4, t5, .Lrau_ev_nxt
+    lw      t6, 36(t2)
+    beqz    a3, .Lrau_ev_take
+    bgeu    t6, a4, .Lrau_ev_nxt
+.Lrau_ev_take:
+    mv      a3, t2
+    mv      a4, t6
+.Lrau_ev_nxt:
+    addi    t2, t2, 40
+    addi    t3, t3, 1
+    j       .Lrau_ev_lp
+.Lrau_ev_done:
+    beqz    a3, .Lrau_fail
+    mv      t2, a3
 .Lrau_cp:
     li      t4, 0
-2:  add     t5, a0, t4; lbu t5, 0(t5)
-    add     t6, t2, t4; sb  t5, 0(t6)
+2:  add     t5, a0, t4
+    lbu     t5, 0(t5)
+    add     t6, t2, t4
+    sb      t5, 0(t6)
     addi    t4, t4, 1
     li      t5, 32
     bltu    t4, t5, 2b
 .Lrau_write:
     sb      a1, 32(t2)
     sw      a2, 36(t2)
-.Lrau_done:
+    li      a0, 1
+    ret
+.Lrau_fail:
+    li      a0, 0
     ret
 .size mc_repeater_acl_upsert, .-mc_repeater_acl_upsert
 
@@ -173,6 +204,7 @@ mc_repeater_rx_admin_pkt:
     li      a1, 3
     li      a2, 0
     call    mc_repeater_acl_upsert
+    beqz    a0, .Lrap_ret0
 
     beqz    s2, .Lrap_ret1
     addi    s6, sp, 216
@@ -466,7 +498,11 @@ mc_repeater_rx_admin_pkt:
     lw      t0, NODE_OFF_UPTIME_MS(s0); li t1, 1000; divu t0, t0, t1; sw t0, 24(s6)
     lw      t0, NODE_OFF_TX_COUNT(s0); sw t0, 28(s6)
     lw      t0, NODE_OFF_RX_COUNT(s0); sw t0, 36(s6)
-    lw      t0, NODE_OFF_DUP_COUNT(s0); sh t0, 46(s6)
+    lw      t0, NODE_OFF_DUP_COUNT(s0)
+    li      t1, 0xFFFF
+    bleu    t0, t1, 1f
+    mv      t0, t1
+1:  sh      t0, 46(s6)
     lw      t0, NODE_OFF_ERR_COUNT(s0); sw t0, 52(s6)
     li      a3, 56
     j       .Lrap_rq_send

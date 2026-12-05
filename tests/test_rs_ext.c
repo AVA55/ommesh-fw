@@ -739,6 +739,14 @@ int test_main(void) {
 #else
     CHECK_EQ(rd_le32(gps + 12), utc1, "gps_gga_preserves_utc");
 #endif
+    /* v1.19 (#3972): GpsGuard rejects dates before 2020 (yy < 20) even with valid checksum */
+    const char *rmc_2019 = "$GNRMC,120000.00,A,5501.2345,N,07324.5678,E,0.02,,010119,,,A*58";
+    CHECK_EQ(mc_gps_parse_nmea(gps, (const u8 *)rmc_2019, (u32)strlen(rmc_2019), 2000u), 1u, "gps_2019_parsed");
+#if defined(ARCH_XTENSA)
+    CHECK_EQ(rd_le32(gps + 20), 0u, "gps_2019_utc_rejected");
+#else
+    CHECK_EQ(rd_le32(gps + 12), 0u, "gps_2019_utc_rejected");
+#endif
     t_pass("gps_48_nmea_coherent_utc_and_rejects");
 
     /* 15. UI button state machine & OLED render smoke */

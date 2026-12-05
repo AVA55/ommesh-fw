@@ -34,6 +34,7 @@ extern u32  mc_companion_handle_frame(void *node, const u8 *in, u32 in_len, u8 *
 extern u32  mc_companion_rx_packet(void *node, const void *pkt, u8 *push_out, void *reply_pkt);
 extern u32  mc_companion_poll_iter_frame(u8 *out_frame);
 extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *reply_pkt, u32 now_ms);
+extern u32  mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts);
 extern u32  mc_repeater_cli(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 extern void mc_ota_init(void *s, const void *vt, void *ctx);
 extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
@@ -43,6 +44,10 @@ extern u32  mc_companion_ota_check_poll(void *node);
 extern u32  mc_companion_ota_check_rx(void *node, const void *pkt);
 
 extern u8  g_comp_tx_pkt[];
+extern u8  g_comp_contacts[];
+extern u32 g_comp_contact_cnt;
+extern u8  g_rptr_admin_acl[];
+extern u32 g_rptr_admin_cnt;
 extern u8  g_comp_ota_policy[];
 extern u8  g_comp_ota_roots[];
 extern u8  g_comp_ota_owners[];
@@ -961,6 +966,78 @@ static void test_8_companion_ota_check_engine(void) {
     t_pass("companion_ota_check_fw_query_and_adv_feedback");
 }
 
+/* ============================================================================
+ * TEST 9: MeshCore v1.19 Packet 1 Bugfixes (#3950, #3688, #3639)
+ * ============================================================================ */
+static void test_9_v119_packet1_bugfixes(void) {
+    /* 1. #3950: ACL full of admins must NOT overwrite slot 0; evict oldest non-admin only */
+    memset(g_rptr_admin_acl, 0, 16 * 40);
+    g_rptr_admin_cnt = 0;
+    u8 k[32];
+    for (u32 i = 0; i < 16; i++) {
+        memset(k, (int)(0x10 + i), 32);
+        CHECK_EQ(mc_repeater_acl_upsert(k, 3, 100u + i), 1u, "t9_acl_fill_admin");
+    }
+    CHECK_EQ(g_rptr_admin_cnt, 16u, "t9_acl_cnt16");
+    memset(k, 0xEE, 32);
+    CHECK_EQ(mc_repeater_acl_upsert(k, 3, 200u), 0u, "t9_acl_reject_all_admins");
+    CHECK_EQ(g_rptr_admin_acl[0], 0x10u, "t9_acl_slot0_preserved");
+
+    /* Downgrade slot 5 (ts=50) and slot 9 (ts=20) to non-admin -> slot 9 (oldest) evicted */
+    g_rptr_admin_acl[5 * 40 + 32] = 1;
+    wr_le32(g_rptr_admin_acl + 5 * 40 + 36, 50u);
+    g_rptr_admin_acl[9 * 40 + 32] = 1;
+    wr_le32(g_rptr_admin_acl + 9 * 40 + 36, 20u);
+    CHECK_EQ(mc_repeater_acl_upsert(k, 3, 300u), 1u, "t9_acl_evict_non_admin");
+    CHECK_EQ(g_rptr_admin_acl[9 * 40], 0xEEu, "t9_acl_slot9_evicted");
+    CHECK_EQ(g_rptr_admin_acl[5 * 40], 0x15u, "t9_acl_slot5_kept");
+    CHECK_EQ(g_rptr_admin_acl[0], 0x10u, "t9_acl_slot0_still_kept");
+
+    /* 2. #3688: Saturate dup_count at 0xFFFF in REQ_TYPE_GET_STATUS instead of u16 wrap */
+    init_node(t_node_a, SEED_A, "Alice", MC_ADV_TYPE_CHAT);
+    init_node(t_node_r, SEED_R, "Rptr", MC_ADV_TYPE_REPEATER);
+    memset(g_rptr_admin_acl, 0, 16 * 40);
+    g_rptr_admin_cnt = 0;
+    CHECK_EQ(mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, 3, 0u), 1u, "t9_rptr_add_a");
+    wr_le32(t_node_r + NODE_OFF_DUP_COUNT, 0x00012345u);
+    u8 shared[32], req_plain[8], dec[64];
+    CHECK_EQ(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, shared), 1u, "t9_ecdh");
+    wr_le32(req_plain + 0, 1735690000u);
+    req_plain[4] = REQ_TYPE_GET_STATUS;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    u32 enc_n = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_plain, 5);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t9_status_handled");
+    u32 rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    CHECK(rpay > 2, "t9_status_reply_nz");
+    i32 dlen = mc_mac_then_decrypt(shared, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK(dlen >= 56, "t9_status_len56");
+    CHECK_EQ(rd_le16(dec + 46), 0xFFFFu, "t9_dup_saturated_ffff");
+
+    /* 3. #3639: Empty/all-zero pub_key slot must NOT decrypt forged TXT_MSG under zero shared secret */
+    memset(g_comp_contacts, 0, COMP_CONT_STRIDE * 2);
+    g_comp_contact_cnt = 1; /* slot 0 has all-zero pub_key */
+    u8 zero_sec[32];
+    memset(zero_sec, 0, 32);
+    u8 forged_plain[16];
+    memset(forged_plain, 0, sizeof(forged_plain));
+    wr_le32(forged_plain + 0, 1735690100u);
+    forged_plain[4] = (MC_TXT_TYPE_PLAIN << 2);
+    memcpy(forged_plain + 5, "forged", 6);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_a[NODE_OFF_PUB_KEY]; /* dest_hash = self */
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = 0x00;                       /* src_hash = 0x00 */
+    enc_n = mc_encrypt_then_mac(zero_sec, t_pkt1 + PKT_OFF_PAYLOAD + 2, forged_plain, 12);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2));
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt3), 0u, "t9_zero_key_rejected");
+
+    t_pass("v119_packet1_bugfixes_acl_dup_zerokey");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -971,6 +1048,7 @@ int test_main(void) {
     test_6_ota_ui_prompt_and_progress();
     test_7_qa_adversarial_parity();
     test_8_companion_ota_check_engine();
+    test_9_v119_packet1_bugfixes();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

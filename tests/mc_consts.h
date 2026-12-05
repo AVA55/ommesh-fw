@@ -271,6 +271,7 @@
 #define SX1262_REG_TX_CLAMP              (0x08D8)
 #define SX1262_REG_OCP                   (0x08E7)
 #define SX1262_REG_HELTEC_V4_PATCH       (0x08B5)
+#define SX1262_REG_RX_HEADER_CRC         (0x076B)
 #define SX1262_IRQ_TX_DONE               (0x0001)
 #define SX1262_IRQ_RX_DONE               (0x0002)
 #define SX1262_IRQ_PREAMBLE_DETECTED     (0x0004)

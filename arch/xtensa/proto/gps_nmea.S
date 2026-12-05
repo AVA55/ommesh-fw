@@ -451,7 +451,10 @@ mc_gps_parse_nmea:
     addi    a10, a7, 2; call8 nmea_2dig; beqz a11, .Lrmc_utc_clear
     s32i    a10, sp, 112            /* mo */
     addi    a10, a7, 4; call8 nmea_2dig; beqz a11, .Lrmc_utc_clear
-    /* a10 = yy (0..99) */
+    /* v1.19 (#3972): GpsGuard — reject GPS dates before 2020 (yy < 20) */
+    movi    a8, 20
+    bltu    a10, a8, .Lrmc_utc_clear
+    /* a10 = yy (20..99) */
     l32i    a11, sp, 112            /* mo */
     l32i    a12, sp, 108            /* dd */
     l32i    a13, sp, 96             /* hh */

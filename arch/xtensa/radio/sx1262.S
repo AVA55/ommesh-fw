@@ -897,6 +897,12 @@ sx1262_poll_rx:
     and     a8, a6, a8
     bnez    a8, .Lsxrx_crc_err
 
+    /* v1.19 (#3739): drop LoRa packets whose explicit header says CRC=0 */
+    movi    a10, SX1262_REG_RX_HEADER_CRC
+    call8   sx_read_reg1
+    bnez    a11, .Lsxrx_crc_err
+    bbci    a10, 4, .Lsxrx_crc_err
+
     /* GET_RX_BUFFER_STATUS: [0x13, 0, 0, 0] -> rx[2]=len, rx[3]=ptr */
     movi    a6, sx_spi_tx
     movi    a7, sx_spi_rx

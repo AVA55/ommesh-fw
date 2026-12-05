@@ -162,8 +162,20 @@ rx_decrypt_from_peer:
     s32i    a13, sp, 24
 
 .Lrdp_try:
-    l32i    a13, sp, 24; l8ui a14, a13, 0
-    l32i    a9, sp, 4; bne a14, a9, .Lrdp_next
+    l32i    a13, sp, 24
+    l8ui    a14, a13, 0
+    l32i    a9, sp, 4
+    bne     a14, a9, .Lrdp_next
+    /* v1.19 (#3639): skip empty/all-zero pub_key slot (prevent null-key ECDH sink) */
+    movi    a8, 0
+    movi    a10, 0
+    movi    a11, 32
+11: add     a12, a13, a10
+    l8ui    a12, a12, 0
+    or      a8, a8, a12
+    addi    a10, a10, 1
+    bltu    a10, a11, 11b
+    beqz    a8, .Lrdp_next
     addi    a10, a2, NODE_OFF_PRV_KEY; mov a11, a13; mov a12, a4
     call8   mc_ed25519_key_exchange
     beqz    a10, .Lrdp_next

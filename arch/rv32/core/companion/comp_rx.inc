@@ -601,8 +601,19 @@ _rx_decrypt_peer_dg:
     sub     t1, t0, s6; li t2, NEIGHBOR_STRIDE; mul t1, t1, t2; addi t2, s0, NODE_OFF_NEIGHBORS; add t2, t2, t1
     lbu     t3, 0(t2); bne t3, s5, .Lrdpd_nx
 .Lrdpd_try:
-    li      t1, 0; li t3, 32
-2:  add     t4, t2, t1; lbu t4, 0(t4); addi t5, s2, 32; add t5, t5, t1; sb t4, 0(t5); addi t1, t1, 1; bltu t1, t3, 2b
+    li      t1, 0
+    li      t3, 32
+    li      t6, 0
+2:  add     t4, t2, t1
+    lbu     t4, 0(t4)
+    or      t6, t6, t4
+    addi    t5, s2, 32
+    add     t5, t5, t1
+    sb      t4, 0(t5)
+    addi    t1, t1, 1
+    bltu    t1, t3, 2b
+    /* v1.19 (#3639): skip empty/all-zero pub_key slot (prevent null-key ECDH sink) */
+    beqz    t6, .Lrdpd_nx
     addi    a0, s0, NODE_OFF_PRV_KEY; addi a1, s2, 32; mv a2, s2; call mc_ed25519_key_exchange
     beqz    a0, .Lrdpd_nx
     mv      a0, s2; addi a1, s2, 64; addi a2, s1, (PKT_OFF_PAYLOAD + 2); addi a3, s4, -2; call mc_mac_then_decrypt

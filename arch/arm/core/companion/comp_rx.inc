@@ -1221,7 +1221,17 @@ _rx_decrypt_peer_dg:
     mov     r1, r3
 .Lrdpd_try:
     movs    r2, #0
-1:  ldrb    r0, [r1, r2]; add r3, r6, #32; strb r0, [r3, r2]; adds r2, r2, #1; cmp r2, #32; blo 1b
+    movs    r12, #0
+1:  ldrb    r0, [r1, r2]
+    orr     r12, r12, r0
+    add     r3, r6, #32
+    strb    r0, [r3, r2]
+    adds    r2, r2, #1
+    cmp     r2, #32
+    blo     1b
+    /* v1.19 (#3639): skip empty/all-zero pub_key slot (prevent null-key ECDH sink) */
+    cmp     r12, #0
+    beq     .Lrdpd_next
     add     r0, r4, #NODE_OFF_PRV_KEY
     add     r1, r6, #32
     mov     r2, r6

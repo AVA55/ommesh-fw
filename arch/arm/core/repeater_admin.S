@@ -13,15 +13,17 @@
  * Over-the-Air Admin Login (ANON_REQ) & Admin CLI / "clock sync" (TXT_MSG)
  * ============================================================================ */
 
-/* void mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts) */
+/* u32 mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts)
+ * Returns 1 on success, 0 if pub32 is NULL or ACL is full of admins (#3950). */
     .section .text.mc_repeater_admin_air, "ax", %progbits
     .balign 4
     .global mc_repeater_acl_upsert
     .type mc_repeater_acl_upsert, %function
     .thumb_func
 mc_repeater_acl_upsert:
-    push    {r4-r7, lr}
-    cbz     r0, .Lrau_done
+    push    {r4-r10, lr}
+    cmp     r0, #0
+    beq     .Lrau_fail
     ldr     r3, =g_rptr_admin_cnt
     ldr     r4, [r3]
     ldr     r5, =g_rptr_admin_acl
@@ -31,10 +33,8 @@ mc_repeater_acl_upsert:
     bhs     .Lrau_add
     movs    r7, #0
 1:  ldrb    r12, [r5, r7]
-    push    {r1}
-    ldrb    r1, [r0, r7]
-    cmp     r12, r1
-    pop     {r1}
+    ldrb    r8, [r0, r7]
+    cmp     r12, r8
     bne     .Lrau_next
     adds    r7, r7, #1
     cmp     r7, #32
@@ -46,12 +46,39 @@ mc_repeater_acl_upsert:
     b       .Lrau_find
 .Lrau_add:
     cmp     r4, #16
-    bhs     .Lrau_write_slot0
+    bhs     .Lrau_evict
     adds    r6, r4, #1
     str     r6, [r3]
     b       .Lrau_copy
-.Lrau_write_slot0:
+.Lrau_evict:
+    /* v1.19 (#3950): evict oldest non-admin entry; never overwrite an admin */
     ldr     r5, =g_rptr_admin_acl
+    movs    r6, #0
+    movs    r8, #0                  /* best_ptr = NULL */
+    mvn     r9, #0                  /* best_ts = 0xFFFFFFFF */
+.Lrau_ev_lp:
+    cmp     r6, #16
+    bhs     .Lrau_ev_done
+    ldrb    r7, [r5, #32]
+    and     r7, r7, #3
+    cmp     r7, #3
+    beq     .Lrau_ev_nxt
+    ldr     r10, [r5, #36]
+    cmp     r8, #0
+    beq     .Lrau_ev_take
+    cmp     r10, r9
+    bhs     .Lrau_ev_nxt
+.Lrau_ev_take:
+    mov     r8, r5
+    mov     r9, r10
+.Lrau_ev_nxt:
+    adds    r5, r5, #40
+    adds    r6, r6, #1
+    b       .Lrau_ev_lp
+.Lrau_ev_done:
+    cmp     r8, #0
+    beq     .Lrau_fail
+    mov     r5, r8
 .Lrau_copy:
     movs    r7, #0
 2:  ldrb    r12, [r0, r7]
@@ -62,8 +89,11 @@ mc_repeater_acl_upsert:
 .Lrau_write:
     strb    r1, [r5, #32]           /* perm */
     str     r2, [r5, #36]           /* last_ts */
-.Lrau_done:
-    pop     {r4-r7, pc}
+    movs    r0, #1
+    pop     {r4-r10, pc}
+.Lrau_fail:
+    movs    r0, #0
+    pop     {r4-r10, pc}
     .size mc_repeater_acl_upsert, . - mc_repeater_acl_upsert
 
 /* u32 mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,
@@ -194,6 +224,8 @@ mc_repeater_rx_admin_pkt:
     movs    r1, #3
     movs    r2, #0
     bl      mc_repeater_acl_upsert
+    cmp     r0, #0
+    beq     .Lrap_ret0
 
     ldr     r12, =mc_acl_add
     cmp     r12, #0
@@ -552,7 +584,12 @@ mc_repeater_rx_admin_pkt:
     movw    r1, #1000; udiv r0, r0, r1;  str r0, [r10, #24]
     ldr     r0, [r4, #NODE_OFF_TX_COUNT]; str r0, [r10, #28]
     ldr     r0, [r4, #NODE_OFF_RX_COUNT]; str r0, [r10, #36]
-    ldr     r0, [r4, #NODE_OFF_DUP_COUNT]; strh r0, [r10, #46]
+    ldr     r0, [r4, #NODE_OFF_DUP_COUNT]
+    movw    r1, #0xFFFF
+    cmp     r0, r1
+    it      hi
+    movhi   r0, r1
+    strh    r0, [r10, #46]
     ldr     r0, [r4, #NODE_OFF_ERR_COUNT]; str r0, [r10, #52]
     movs    r3, #56
     b       .Lrap_rq_send
