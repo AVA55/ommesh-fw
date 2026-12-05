@@ -22,9 +22,25 @@
     .global mc_repeater_acl_upsert
     .type mc_repeater_acl_upsert, @function
 mc_repeater_acl_upsert:
-    /* a2=pub32, a3=perm, a4=last_ts -> a2=1 ok, 0 full of admins (#3950) */
+    /* a2=pub32, a3=perm, a4=last_ts -> calls mc_repeater_acl_upsert_ex(..., 0) */
     entry   sp, 32
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    movi    a13, 0
+    call8   mc_repeater_acl_upsert_ex
+    mov     a2, a10
+    retw.n
+    .size mc_repeater_acl_upsert, .-mc_repeater_acl_upsert
+
+    .align 4
+    .global mc_repeater_acl_upsert_ex
+    .type mc_repeater_acl_upsert_ex, @function
+mc_repeater_acl_upsert_ex:
+    /* a2=pub32, a3=perm, a4=last_ts, a5=shared_login -> a2=1 ok, 0 full (#3950, #4014) */
+    entry   sp, 48
     beqz    a2, .Lxrau_fail
+    s32i    a5, sp, 0               /* shared_login */
     movi    a5, g_rptr_admin_cnt
     l32i    a6, a5, 0
     movi    a7, g_rptr_admin_acl
@@ -40,7 +56,16 @@ mc_repeater_acl_upsert:
     addi    a9, a9, 1
     movi    a12, 32
     bltu    a9, a12, 1b
-    j       .Lxrau_wr
+    /* Existing entry: shared_login must not overwrite saved entry (#4014) */
+    l32i    a9, sp, 0
+    beqz    a9, .Lxrau_wr
+    l8ui    a10, a7, 32
+    beqz    a10, .Lxrau_wr
+    l8ui    a10, a7, 33
+    bnez    a10, .Lxrau_wr
+    s32i    a4, a7, 36
+    movi    a2, 1
+    retw.n
 .Lxrau_nxt:
     addi    a7, a7, 40
     addi    a8, a8, 1
@@ -52,19 +77,33 @@ mc_repeater_acl_upsert:
     s32i    a8, a5, 0
     j       .Lxrau_cp
 .Lxrau_evict:
-    /* v1.19 (#3950): evict oldest non-admin entry; never overwrite an admin */
+    /* v1.19 (#3950, #4014): evict oldest unsaved first; shared never evicts saved; never evict admin */
     movi    a7, g_rptr_admin_acl
     movi    a8, 0
-    movi    a13, 0                  /* best_ptr = NULL */
-    movi    a14, -1                 /* best_ts = 0xFFFFFFFF */
+    movi    a13, 0                  /* oldest_non_admin_ptr */
+    movi    a14, -1                 /* oldest_non_admin_ts */
+    s32i    a13, sp, 4              /* oldest_unsaved_ptr */
+    s32i    a14, sp, 8              /* oldest_unsaved_ts */
     movi    a15, 16
 .Lxrau_ev_lp:
     bgeu    a8, a15, .Lxrau_ev_done
     l8ui    a9, a7, 32
-    extui   a9, a9, 0, 2
-    movi    a10, 3
-    beq     a9, a10, .Lxrau_ev_nxt
+    extui   a10, a9, 0, 2
+    movi    a11, 3
+    beq     a10, a11, .Lxrau_ev_nxt
     l32i    a11, a7, 36
+    beqz    a9, .Lxrau_ev_uns
+    l8ui    a10, a7, 33
+    beqz    a10, .Lxrau_ev_any
+.Lxrau_ev_uns:
+    l32i    a12, sp, 4
+    beqz    a12, .Lxrau_ev_uns_take
+    l32i    a12, sp, 8
+    bgeu    a11, a12, .Lxrau_ev_any
+.Lxrau_ev_uns_take:
+    s32i    a7, sp, 4
+    s32i    a11, sp, 8
+.Lxrau_ev_any:
     beqz    a13, .Lxrau_ev_take
     bgeu    a11, a14, .Lxrau_ev_nxt
 .Lxrau_ev_take:
@@ -75,6 +114,10 @@ mc_repeater_acl_upsert:
     addi    a8, a8, 1
     j       .Lxrau_ev_lp
 .Lxrau_ev_done:
+    l32i    a7, sp, 4
+    bnez    a7, .Lxrau_cp
+    l32i    a9, sp, 0
+    bnez    a9, .Lxrau_fail
     beqz    a13, .Lxrau_fail
     mov     a7, a13
 .Lxrau_cp:
@@ -88,13 +131,15 @@ mc_repeater_acl_upsert:
     bltu    a9, a12, 2b
 .Lxrau_wr:
     s8i     a3, a7, 32
+    l32i    a9, sp, 0
+    s8i     a9, a7, 33
     s32i    a4, a7, 36
     movi    a2, 1
     retw.n
 .Lxrau_fail:
     movi    a2, 0
     retw.n
-    .size mc_repeater_acl_upsert, .-mc_repeater_acl_upsert
+    .size mc_repeater_acl_upsert_ex, .-mc_repeater_acl_upsert_ex
 
 /* u32 mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,
  *                              Packet *out_reply_pkt, Packet *out_ack_pkt)
@@ -159,13 +204,65 @@ mc_repeater_rx_admin_pkt:
     l8ui    a8, a7, 4; beqz a8, 2f
     movi    a9, ' '; bltu a8, a9, .Lxrap_ret0
 2:  addi    a8, a7, 4
-    movi    a9, NODE_OFF_ADMIN_PASS; add a9, a2, a9
+    movi    a9, NODE_OFF_ADMIN_PASS
+    add     a9, a2, a9
     movi    a10, 0
-3:  add     a11, a8, a10; l8ui a11, a11, 0
-    add     a12, a9, a10; l8ui a12, a12, 0
+3:  add     a11, a8, a10
+    l8ui    a11, a11, 0
+    add     a12, a9, a10
+    l8ui    a12, a12, 0
+    bne     a11, a12, .Lxrap_try_ro
+    beqz    a11, .Lxrap_ok_admin
+    addi    a10, a10, 1
+    movi    a13, 16
+    bltu    a10, a13, 3b
+    j       .Lxrap_ok_admin
+
+.Lxrap_try_ro:
+    movi    a9, g_rptr_ro_pass
+    l8ui    a11, a9, 0
+    beqz    a11, .Lxrap_try_guest
+    movi    a10, 0
+31: add     a11, a8, a10
+    l8ui    a11, a11, 0
+    add     a12, a9, a10
+    l8ui    a12, a12, 0
+    bne     a11, a12, .Lxrap_try_guest
+    beqz    a11, .Lxrap_ok_ro
+    addi    a10, a10, 1
+    movi    a13, 16
+    bltu    a10, a13, 31b
+    j       .Lxrap_ok_ro
+
+.Lxrap_try_guest:
+    movi    a9, NODE_OFF_GUEST_PASS
+    add     a9, a2, a9
+    l8ui    a11, a9, 0
+    beqz    a11, .Lxrap_bad_pw
+    movi    a10, 0
+32: add     a11, a8, a10
+    l8ui    a11, a11, 0
+    add     a12, a9, a10
+    l8ui    a12, a12, 0
     bne     a11, a12, .Lxrap_bad_pw
-    beqz    a11, .Lxrap_login_ok
-    addi    a10, a10, 1; movi a13, 16; bltu a10, a13, 3b
+    beqz    a11, .Lxrap_ok_guest
+    addi    a10, a10, 1
+    movi    a13, 16
+    bltu    a10, a13, 32b
+    j       .Lxrap_ok_guest
+
+.Lxrap_ok_admin:
+    movi    a6, PERM_ACL_ADMIN
+    movi    a7, 0
+    j       .Lxrap_login_ok
+.Lxrap_ok_ro:
+    movi    a6, PERM_ACL_RO
+    movi    a7, 1
+    j       .Lxrap_login_ok
+.Lxrap_ok_guest:
+    movi    a6, PERM_ACL_GUEST
+    movi    a7, 1
+    j       .Lxrap_login_ok
 
 .Lxrap_bad_pw:
     movi    a8, mc_pass_throttle_check; beqz a8, .Lxrap_ret0
@@ -175,12 +272,14 @@ mc_repeater_rx_admin_pkt:
 
 .Lxrap_login_ok:
     addi    a10, a3, (PKT_OFF_PAYLOAD + 1)
-    movi    a11, 3
+    mov     a11, a6
     movi    a12, 0
-    call8   mc_repeater_acl_upsert
+    mov     a13, a7
+    call8   mc_repeater_acl_upsert_ex
     beqz    a10, .Lxrap_ret0
+    bnez    a7, 4f
     movi    a8, mc_mcrs_acl_add; beqz a8, 4f
-    addi    a10, a3, (PKT_OFF_PAYLOAD + 1); movi a11, 3; callx8 a8
+    addi    a10, a3, (PKT_OFF_PAYLOAD + 1); mov a11, a6; callx8 a8
 4:  beqz    a4, .Lxrap_ret1
     movi    a7, 216; add a7, sp, a7
     l32i    a8, a2, NODE_OFF_RTC_SEC
@@ -189,8 +288,11 @@ mc_repeater_rx_admin_pkt:
     extui   a9, a8, 16, 8; s8i a9, a7, 2
     extui   a9, a8, 24, 8; s8i a9, a7, 3
     movi    a8, 0;  s8i a8, a7, 4; s8i a8, a7, 5
-    movi    a8, 1;  s8i a8, a7, 6
-    movi    a8, 3;  s8i a8, a7, 7
+    movi    a9, PERM_ACL_ADMIN
+    bne     a6, a9, 41f
+    movi    a8, 1
+41: s8i     a8, a7, 6
+    s8i     a6, a7, 7
     movi    a8, 0;  s8i a8, a7, 8; s8i a8, a7, 9; s8i a8, a7, 10; s8i a8, a7, 11
     movi    a8, 11; s8i a8, a7, 12
 

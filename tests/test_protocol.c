@@ -26,7 +26,7 @@ extern void mock_hal_reset_state(void);
 extern void mock_hal_reset(void);
 extern void mock_hal_inject_rx(const u8 *data, u32 len, i8 snr, u8 rssi, u32 irq);
 extern void mock_hal_set_cad_irq(u32 irq_val);
-extern u32  mock_cmd_count, mock_reset_count, mock_cal_seen, mock_tx_len, mock_last_sync;
+extern u32  mock_cmd_count, mock_reset_count, mock_cal_seen, mock_tx_len, mock_last_sync, mock_rx_has_crc;
 extern u8   mock_tx_fifo[260];
 extern u32  lr2021_init(const void *cfg);
 extern u32  lr2021_tx(const u8 *buf, u32 len);
@@ -35,7 +35,7 @@ extern u32  lr2021_cad(void);
 #else
 extern u32  mock_cmd_count, mock_reset_count, mock_last_fem, mock_next_irq;
 extern u32  mock_rf_freq, mock_reg_rxgain, mock_reg_ocp, mock_tx_len, mock_rx_len;
-extern u32  mock_pkt_rssi, mock_pkt_snr;
+extern u32  mock_pkt_rssi, mock_pkt_snr, mock_reg_rx_crc;
 extern u8   mock_tx_buf[256], mock_rx_buf[256], mock_reg_sw[4];
 extern u32  sx1262_init(const void *cfg);
 extern u32  sx1262_set_rx(void);
@@ -257,6 +257,12 @@ int test_main(void) {
     mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 0, 100, (1u << 18) | (1u << 6) | (1u << 22));
     CHECK_EQ(lr2021_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "lr2021_rx_crc_err");
 
+    /* v1.19 (#3739): LoRa explicit header without CRC (has_crc=0) returns -1 */
+    mock_rx_has_crc = 0;
+    mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 24, 90, (1u << 18) | (1u << 6));
+    CHECK_EQ(lr2021_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "lr2021_rx_no_crc_drop");
+    mock_rx_has_crc = 1;
+
     mock_hal_set_cad_irq(1u << 20); /* LR_IRQ_CAD_DONE */
     CHECK_EQ(lr2021_cad(), 0, "lr2021_cad_clear");
     mock_hal_set_cad_irq((1u << 20) | (1u << 7)); /* CAD_DONE | CAD_DETECTED */
@@ -286,6 +292,12 @@ int test_main(void) {
     i8 rx_snr = 0; u8 rx_rssi = 0;
     CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), &rx_snr, &rx_rssi), (i32)sizeof(tx_msg), "sx1262_rx");
     CHECK_MEM(raw2, tx_msg, sizeof(tx_msg), "sx1262_rx_bytes");
+
+    /* v1.19 (#3739): LoRa explicit header without CRC (reg 0x076B bit 4 == 0) returns -1 */
+    mock_reg_rx_crc = 0x00;
+    mock_next_irq = SX1262_IRQ_RX_DONE;
+    CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "sx1262_rx_no_crc_drop");
+    mock_reg_rx_crc = 0x10;
 
     mock_next_irq = SX1262_IRQ_CAD_DONE;
     CHECK_EQ(sx1262_cad(), 0, "sx1262_cad_clear");

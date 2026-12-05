@@ -10,6 +10,8 @@
 #include "meshcore_consts.inc"
 
     .weak mc_wifi_rt_cli
+    .weak mc_v119_cli_ext
+    .weak mc_v119_pw_conflict
     .bss
     .align 4
     .global g_owner_info
@@ -75,6 +77,7 @@ g_rptr_screen_dirty:.space 1
 .Lstr_set_gpass_eq: .asciz "set guest.password"
 .Lstr_set_gpass_pf: .asciz "set guest.password "
 .Lstr_get_gpass:    .asciz "get guest.password"
+.Lstr_err_gpass_dup:.asciz "Error, must differ from admin and ro passwords"
 .Lstr_set_owner_eq: .asciz "set owner.info"
 .Lstr_set_owner_pf: .asciz "set owner.info "
 .Lstr_get_owner:    .asciz "get owner.info"
@@ -979,6 +982,31 @@ mc_repeater_cli:
     bgeu    a11, a9, .Lcli_sgp_ok
     mov     a9, a11
 .Lcli_sgp_ok:
+    /* v1.19 (#4014): guest password must differ from admin and ro passwords */
+    movi    a12, mc_v119_pw_conflict
+    beqz    a12, .Lcli_sgp_store
+    mov     a10, a2
+    mov     a11, a8
+    mov     a13, a12
+    mov     a12, a9
+    mov     a14, a13
+    movi    a13, 1
+    callx8  a14
+    beqz    a10, .Lcli_sgp_recalc
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_err_gpass_dup
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+.Lcli_sgp_recalc:
+    addi    a8, a3, 19              /* strlen("set guest.password ") */
+    addi    a9, a4, -19
+    movi    a11, 15
+    bgeu    a11, a9, .Lcli_sgp_store
+    mov     a9, a11
+.Lcli_sgp_store:
     movi    a12, NODE_OFF_GUEST_PASS
     add     a12, a2, a12
     mov     a13, a9
@@ -1377,7 +1405,18 @@ mc_repeater_cli:
     retw.n
 
 .Lcli_unknown:
-    mov     a10, a5
+    movi    a8, mc_v119_cli_ext
+    beqz    a8, 1f
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    mov     a13, a5
+    mov     a14, a6
+    callx8  a8
+    beqz    a10, 1f
+    mov     a2, a10
+    retw.n
+1:  mov     a10, a5
     mov     a11, a6
     movi    a12, 0
     movi    a13, .Lstr_unknown

@@ -218,6 +218,26 @@ mc_mesh_route_rx:
     cmp     r6, #RPTR_MAX_FLOOD_HOPS
     bhs     .Lrt_drop
 
+    /* v1.19 (#3682): Scope 0 rule — flood_max_unscoped applies to FLOOD and scope-0 TRANSPORT_FLOOD */
+    ldrb    r0, [r4, #NODE_OFF_FLOOD_MAX_UNSCOPED]
+    cbz     r0, .Lrt_chk_adv_max
+    cmp     r7, #MC_ROUTE_FLOOD
+    beq     1f
+    cmp     r7, #MC_ROUTE_TRANSPORT_FLOOD
+    bne     .Lrt_chk_adv_max
+    ldrh    r1, [r5, #PKT_OFF_TC0]
+    cbnz    r1, .Lrt_chk_adv_max
+1:  cmp     r6, r0
+    bhs     .Lrt_local
+.Lrt_chk_adv_max:
+    cmp     r8, #MC_PT_ADVERT
+    bne     .Lrt_chk_path_sz
+    ldrb    r0, [r4, #NODE_OFF_FLOOD_MAX_ADVERT]
+    cbz     r0, .Lrt_chk_path_sz
+    cmp     r6, r0
+    bhs     .Lrt_local
+.Lrt_chk_path_sz:
+
     /* Check (hash_count + 1) * hash_size <= MC_MAX_PATH_SIZE (64) */
     adds    r0, r6, #1
     mul     r1, r0, r10

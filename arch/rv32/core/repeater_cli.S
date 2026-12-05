@@ -11,6 +11,9 @@
 
 .include "meshcore_consts.inc"
 
+.weak mc_v119_cli_ext
+.weak mc_v119_pw_conflict
+
 .equ NODE_FLAG_ADVERT_PENDING,  0x0100
 .equ NODE_FLAG_REBOOT_PENDING,  0x0200
 .equ NODE_FLAG_RADIO_DIRTY,     0x0400
@@ -97,6 +100,7 @@ g_rptr_admin_acl:   .space (16 * 40)
 .Lcmd_set_gpass:    .asciz "set guest.password"
 .Lcmd_set_gpass_sp: .asciz "set guest.password "
 .Lcmd_get_gpass:    .asciz "get guest.password"
+.Lstr_err_gpass_dup:.asciz "Error, must differ from admin and ro passwords"
 .Lcmd_set_oinfo:    .asciz "set owner.info"
 .Lcmd_set_oinfo_sp: .asciz "set owner.info "
 .Lcmd_get_oinfo:    .asciz "get owner.info"
@@ -861,6 +865,24 @@ mc_repeater_cli:
     bleu    a2, t0, .Lsgp_len_ok
     mv      a2, t0
 .Lsgp_len_ok:
+    /* v1.19 (#4014): guest password must differ from admin and ro passwords */
+    la      t0, mc_v119_pw_conflict
+    beqz    t0, .Lsgp_no_chk
+    mv      s6, a1
+    mv      s7, a2
+    mv      a0, s0
+    mv      a1, s6
+    mv      a2, s7
+    li      a3, 1
+    jalr    ra, t0, 0
+    beqz    a0, .Lsgp_rest
+    la      a0, .Lstr_err_gpass_dup
+    call    .Lcli_puts
+    j       .Lcli_ret
+.Lsgp_rest:
+    mv      a1, s6
+    mv      a2, s7
+.Lsgp_no_chk:
     addi    t1, s0, NODE_OFF_GUEST_PASS
     mv      t2, a1
     mv      t3, a2
@@ -1211,7 +1233,18 @@ mc_repeater_cli:
     j       .Lcli_ret
 
 .Lcli_unknown:
-    la      a0, .Lstr_unknown
+    la      t0, mc_v119_cli_ext
+    beqz    t0, 1f
+    mv      a0, s0
+    mv      a1, s1
+    mv      a2, s2
+    mv      a3, s3
+    mv      a4, s5
+    jalr    ra, t0, 0
+    beqz    a0, 1f
+    mv      s4, a0
+    j       .Lcli_ret
+1:  la      a0, .Lstr_unknown
     call    .Lcli_puts
 
 .Lcli_ret:

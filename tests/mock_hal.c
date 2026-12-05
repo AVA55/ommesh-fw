@@ -31,6 +31,7 @@ u8  mock_tx_fifo[260];
 u32 mock_rx_len;
 u32 mock_rx_snr;
 u32 mock_rx_rssi;
+u32 mock_rx_has_crc = 1;
 u8  mock_rx_fifo[260];
 
 void mock_hal_reset(void) {
@@ -54,6 +55,7 @@ void mock_hal_reset(void) {
     mock_rx_len = 0;
     mock_rx_snr = 0;
     mock_rx_rssi = 0;
+    mock_rx_has_crc = 1;
     memset(mock_rx_fifo, 0, sizeof(mock_rx_fifo));
 }
 
@@ -97,7 +99,8 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         }
         if (pend == LR2021_CMD_GET_LORA_PKT_STATUS) {
             if (len >= 8) {
-                rx[2] = 0; rx[3] = 0;
+                rx[2] = mock_rx_has_crc ? 0x10 : 0x00;
+                rx[3] = 0;
                 rx[4] = (u8)mock_rx_snr;
                 rx[5] = (u8)mock_rx_rssi;
                 rx[6] = 0; rx[7] = 0;
@@ -195,6 +198,7 @@ u8  mock_reg_sw[4];
 u32 mock_reg_rxgain;
 u32 mock_reg_ocp;
 u32 mock_reg_patch;
+u32 mock_reg_rx_crc = 0x10;
 u32 mock_tx_len;
 u8  mock_tx_buf[256];
 u32 mock_rx_len;
@@ -218,6 +222,7 @@ void mock_hal_reset_state(void) {
     mock_reg_rxgain = 0;
     mock_reg_ocp = 0;
     mock_reg_patch = 0;
+    mock_reg_rx_crc = 0x10;
     mock_tx_len = 0;
     mock_rx_len = 0;
     mock_pkt_rssi = 0;
@@ -251,6 +256,8 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
                 rx[5] = mock_reg_sw[1];
             } else if (reg == SX1262_REG_HELTEC_V4_PATCH) {
                 rx[4] = (u8)mock_reg_patch;
+            } else if (reg == SX1262_REG_RX_HEADER_CRC) {
+                rx[4] = (u8)mock_reg_rx_crc;
             }
         }
         break;

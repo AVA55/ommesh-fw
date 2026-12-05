@@ -35,6 +35,8 @@ extern u32  mc_companion_rx_packet(void *node, const void *pkt, u8 *push_out, vo
 extern u32  mc_companion_poll_iter_frame(u8 *out_frame);
 extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *reply_pkt, u32 now_ms);
 extern u32  mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts);
+extern u32  mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_login);
+extern u32  mc_mesh_route_rx(void *node, void *pkt);
 extern u32  mc_repeater_cli(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 extern void mc_ota_init(void *s, const void *vt, void *ctx);
 extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
@@ -48,6 +50,7 @@ extern u8  g_comp_contacts[];
 extern u32 g_comp_contact_cnt;
 extern u8  g_rptr_admin_acl[];
 extern u32 g_rptr_admin_cnt;
+extern u8  g_rptr_ro_pass[];
 extern u8  g_comp_ota_policy[];
 extern u8  g_comp_ota_roots[];
 extern u8  g_comp_ota_owners[];
@@ -1038,6 +1041,138 @@ static void test_9_v119_packet1_bugfixes(void) {
     t_pass("v119_packet1_bugfixes_acl_dup_zerokey");
 }
 
+/* ============================================================================
+ * TEST 10: MeshCore v1.19 Packet 2 (#4014 ro.password + saved ACL, #3682 Scope 0)
+ * ============================================================================ */
+static void test_10_v119_packet2_ro_pass_and_scope0(void) {
+    init_node(t_node_a, SEED_A, "Alice", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Bob", MC_ADV_TYPE_CHAT);
+    init_node(t_node_r, SEED_R, "Rptr", MC_ADV_TYPE_REPEATER);
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1); /* repeat_enabled */
+    strcpy((char *)(t_node_r + NODE_OFF_ADMIN_PASS), "secret");
+    t_node_r[NODE_OFF_GUEST_PASS] = 0;
+    g_rptr_ro_pass[0] = 0;
+    memset(g_rptr_admin_acl, 0, 16 * 40);
+    g_rptr_admin_cnt = 0;
+
+    /* 1. CLI ro.password & password conflict checks (#4014) */
+    u32 n;
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get ro.password", 15, t_out, 160);
+    t_out[n] = 0;
+    CHECK_MEM(t_out, "> ", 2, "t10_ro_blank");
+    CHECK_EQ(n, 2u, "t10_ro_blank_len");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set ro.password secret", 22, t_out, 160);
+    t_out[n] = 0;
+    CHECK_MEM(t_out, "Error", 5, "t10_ro_dup_admin");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set ro.password readonly1", 25, t_out, 160);
+    t_out[n] = 0;
+    CHECK_MEM(t_out, "OK", 2, "t10_ro_set_ok");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get ro.password", 15, t_out, 160);
+    t_out[n] = 0;
+    CHECK_MEM(t_out, "> readonly1", 11, "t10_ro_get");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set guest.password readonly1", 28, t_out, 160);
+    CHECK_MEM(t_out, "Error", 5, "t10_guest_dup_ro");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set guest.password guest1", 25, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t10_guest_set_ok");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"password readonly1", 18, t_out, 160);
+    CHECK_MEM(t_out, "Error", 5, "t10_admin_dup_ro");
+
+    /* 2. ANON_REQ login with ro.password -> is_admin=0, perm=PERM_ACL_RO(2), shared_login=1 */
+    u8 shared_b[32], plain[32], dec[64];
+    CHECK_EQ(mc_ed25519_key_exchange(t_node_b + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, shared_b), 1u, "t10_ecdh_b");
+    wr_le32(plain + 0, 1735690200u);
+    memcpy(plain + 4, "readonly1", 10); /* incl NUL */
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    memcpy(t_pkt1 + PKT_OFF_PAYLOAD + 1, t_node_b + NODE_OFF_PUB_KEY, 32);
+    u32 enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 33, plain, 14);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(33 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t10_ro_login_ok");
+    u32 rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    i32 dlen = mc_mac_then_decrypt(shared_b, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK(dlen >= 13, "t10_ro_resp_len");
+    CHECK_EQ(dec[6], 0u, "t10_ro_not_admin");
+    CHECK_EQ(dec[7], PERM_ACL_RO, "t10_ro_perm2");
+    CHECK_EQ(g_rptr_admin_acl[33], 1u, "t10_ro_shared_flag");
+
+    /* RO user CANNOT execute admin CLI over TXT_MSG */
+    memset(plain, 0, sizeof(plain));
+    wr_le32(plain + 0, 1735690210u);
+    plain[4] = (MC_TXT_TYPE_CLI_COMMAND << 2);
+    memcpy(plain + 5, "ver", 4);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_b[NODE_OFF_PUB_KEY];
+    enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 9);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "t10_ro_cli_denied");
+
+    /* 3. Saved ACL protection: shared login cannot evict saved entries; cannot downgrade admin */
+    memset(g_rptr_admin_acl, 0, 16 * 40);
+    g_rptr_admin_cnt = 0;
+    u8 k[32];
+    for (u32 i = 0; i < 16; i++) {
+        memset(k, (int)(0x30 + i), 32);
+        CHECK_EQ(mc_repeater_acl_upsert_ex(k, (i == 0) ? PERM_ACL_ADMIN : PERM_ACL_RO, 100u + i, 0u), 1u, "t10_fill_saved");
+    }
+    memset(k, 0xCC, 32);
+    CHECK_EQ(mc_repeater_acl_upsert_ex(k, PERM_ACL_GUEST, 500u, 1u), 0u, "t10_shared_cannot_evict_saved");
+    /* Existing admin logging in with shared password keeps PERM_ACL_ADMIN */
+    memset(k, 0x30, 32);
+    CHECK_EQ(mc_repeater_acl_upsert_ex(k, PERM_ACL_RO, 600u, 1u), 1u, "t10_admin_shared_ok");
+    CHECK_EQ(g_rptr_admin_acl[32], PERM_ACL_ADMIN, "t10_admin_not_downgraded");
+
+    /* 4. #3682 Scope 0 rule: flood.max.unscoped applies to FLOOD and scope-0 TRANSPORT_FLOOD, NOT scoped */
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set flood.max.unscoped 2", 24, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t10_fmu_set");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get flood.max.unscoped", 22, t_out, 160);
+    CHECK_MEM(t_out, "> 2", 3, "t10_fmu_get");
+
+    /* Unscoped FLOOD with 2 hops -> blocked from forwarding */
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD;
+    t_pkt1[PKT_OFF_PATH_LEN] = 2;
+    t_pkt1[PKT_OFF_PATH + 0] = 0xAA; t_pkt1[PKT_OFF_PATH + 1] = 0xBB;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 4);
+    t_pkt1[PKT_OFF_PAYLOAD] = 1;
+    CHECK(mc_mesh_route_rx(t_node_r, t_pkt1) != ROUTE_FORWARD_FLOOD, "t10_unscoped_flood_blocked");
+
+    /* Scope-0 TRANSPORT_FLOOD (tc0 == 0) with 2 hops -> treated as unscoped, blocked! */
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_GRP_TXT << 2) | MC_ROUTE_TRANSPORT_FLOOD;
+    wr_le16(t_pkt1 + PKT_OFF_TC0, 0);
+    t_pkt1[PKT_OFF_PATH_LEN] = 2;
+    t_pkt1[PKT_OFF_PATH + 0] = 0xAA; t_pkt1[PKT_OFF_PATH + 1] = 0xBB;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 4);
+    t_pkt1[PKT_OFF_PAYLOAD] = 2;
+    CHECK(mc_mesh_route_rx(t_node_r, t_pkt1) != ROUTE_FORWARD_FLOOD, "t10_scope0_tflood_blocked");
+
+    /* Scoped TRANSPORT_FLOOD (tc0 != 0) with 2 hops -> allowed up to max_hops (8)! */
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_GRP_TXT << 2) | MC_ROUTE_TRANSPORT_FLOOD;
+    wr_le16(t_pkt1 + PKT_OFF_TC0, 0x1234);
+    t_pkt1[PKT_OFF_PATH_LEN] = 2;
+    t_pkt1[PKT_OFF_PATH + 0] = 0xAA; t_pkt1[PKT_OFF_PATH + 1] = 0xBB;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 4);
+    t_pkt1[PKT_OFF_PAYLOAD] = 3;
+    CHECK_EQ(mc_mesh_route_rx(t_node_r, t_pkt1), ROUTE_FORWARD_FLOOD, "t10_scoped_tflood_fwd");
+
+    /* Clean up g_rptr_ro_pass */
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set ro.password", 15, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t10_ro_clear");
+    CHECK_EQ(g_rptr_ro_pass[0], 0u, "t10_ro_cleared");
+
+    t_pass("v119_packet2_ro_password_acl_and_scope0");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -1049,6 +1184,7 @@ int test_main(void) {
     test_7_qa_adversarial_parity();
     test_8_companion_ota_check_engine();
     test_9_v119_packet1_bugfixes();
+    test_10_v119_packet2_ro_pass_and_scope0();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

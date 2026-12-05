@@ -14,14 +14,22 @@
  * ============================================================================ */
 
 /* u32 mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts)
- * Returns 1 on success, 0 if pub32 is NULL or ACL is full of admins (#3950). */
+ * u32 mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_login)
+ * Returns 1 on success, 0 if pub32 is NULL or ACL is full of admins / saved entries (#3950, #4014). */
     .section .text.mc_repeater_admin_air, "ax", %progbits
     .balign 4
     .global mc_repeater_acl_upsert
     .type mc_repeater_acl_upsert, %function
     .thumb_func
 mc_repeater_acl_upsert:
-    push    {r4-r10, lr}
+    movs    r3, #0
+    .global mc_repeater_acl_upsert_ex
+    .type mc_repeater_acl_upsert_ex, %function
+    .thumb_func
+mc_repeater_acl_upsert_ex:
+    push    {r4-r11, lr}            /* 36 bytes */
+    sub     sp, sp, #12             /* 48 bytes total (8B aligned): sp+0=shared, sp+4=uns_ptr, sp+8=uns_ts */
+    str     r3, [sp, #0]
     cmp     r0, #0
     beq     .Lrau_fail
     ldr     r3, =g_rptr_admin_cnt
@@ -39,7 +47,18 @@ mc_repeater_acl_upsert:
     adds    r7, r7, #1
     cmp     r7, #32
     blo     1b
-    b       .Lrau_write
+    /* Existing entry: shared_login must not downgrade/overwrite saved entry (#4014) */
+    ldr     r7, [sp, #0]
+    cmp     r7, #0
+    beq     .Lrau_write
+    ldrb    r8, [r5, #32]
+    cmp     r8, #0
+    beq     .Lrau_write
+    ldrb    r8, [r5, #33]
+    cmp     r8, #0
+    bne     .Lrau_write
+    str     r2, [r5, #36]           /* update last_ts only */
+    b       .Lrau_ok
 .Lrau_next:
     adds    r5, r5, #40
     adds    r6, r6, #1
@@ -51,19 +70,38 @@ mc_repeater_acl_upsert:
     str     r6, [r3]
     b       .Lrau_copy
 .Lrau_evict:
-    /* v1.19 (#3950): evict oldest non-admin entry; never overwrite an admin */
+    /* v1.19 (#3950, #4014): evict oldest unsaved entry first; shared logins never evict saved entries; never evict admins */
     ldr     r5, =g_rptr_admin_acl
     movs    r6, #0
-    movs    r8, #0                  /* best_ptr = NULL */
-    mvn     r9, #0                  /* best_ts = 0xFFFFFFFF */
+    movs    r8, #0                  /* oldest_non_admin_ptr = NULL */
+    mvn     r9, #0                  /* oldest_non_admin_ts = 0xFFFFFFFF */
+    str     r8, [sp, #4]            /* oldest_unsaved_ptr = NULL */
+    str     r9, [sp, #8]            /* oldest_unsaved_ts = 0xFFFFFFFF */
 .Lrau_ev_lp:
     cmp     r6, #16
     bhs     .Lrau_ev_done
     ldrb    r7, [r5, #32]
-    and     r7, r7, #3
-    cmp     r7, #3
+    and     r11, r7, #3
+    cmp     r11, #3
     beq     .Lrau_ev_nxt
     ldr     r10, [r5, #36]
+    /* Check if unsaved (perm == 0 || shared_login != 0) */
+    cmp     r7, #0
+    beq     .Lrau_ev_uns
+    ldrb    r11, [r5, #33]
+    cmp     r11, #0
+    beq     .Lrau_ev_any
+.Lrau_ev_uns:
+    ldr     r11, [sp, #4]
+    cmp     r11, #0
+    beq     .Lrau_ev_uns_take
+    ldr     r11, [sp, #8]
+    cmp     r10, r11
+    bhs     .Lrau_ev_any
+.Lrau_ev_uns_take:
+    str     r5, [sp, #4]
+    str     r10, [sp, #8]
+.Lrau_ev_any:
     cmp     r8, #0
     beq     .Lrau_ev_take
     cmp     r10, r9
@@ -76,6 +114,12 @@ mc_repeater_acl_upsert:
     adds    r6, r6, #1
     b       .Lrau_ev_lp
 .Lrau_ev_done:
+    ldr     r5, [sp, #4]
+    cmp     r5, #0
+    bne     .Lrau_copy
+    ldr     r7, [sp, #0]            /* shared_login? */
+    cmp     r7, #0
+    bne     .Lrau_fail
     cmp     r8, #0
     beq     .Lrau_fail
     mov     r5, r8
@@ -88,12 +132,18 @@ mc_repeater_acl_upsert:
     blo     2b
 .Lrau_write:
     strb    r1, [r5, #32]           /* perm */
+    ldr     r7, [sp, #0]
+    strb    r7, [r5, #33]           /* shared_login */
     str     r2, [r5, #36]           /* last_ts */
+.Lrau_ok:
     movs    r0, #1
-    pop     {r4-r10, pc}
+    add     sp, sp, #12
+    pop     {r4-r11, pc}
 .Lrau_fail:
     movs    r0, #0
-    pop     {r4-r10, pc}
+    add     sp, sp, #12
+    pop     {r4-r11, pc}
+    .size mc_repeater_acl_upsert_ex, . - mc_repeater_acl_upsert_ex
     .size mc_repeater_acl_upsert, . - mc_repeater_acl_upsert
 
 /* u32 mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,
@@ -190,18 +240,64 @@ mc_repeater_rx_admin_pkt:
     cmp     r0, #' '
     blo     .Lrap_ret0
 2:
-    /* Compare plain+4 with node->admin_pass */
+    /* Compare plain+4 with: 1) admin_pass, 2) ro_pass (#4014), 3) guest_pass */
     adds    r1, r10, #4
     add     r2, r4, #NODE_OFF_ADMIN_PASS
     movs    r3, #0
 3:  ldrb    r0, [r1, r3]
     ldrb    r12, [r2, r3]
     cmp     r0, r12
-    bne     .Lrap_bad_pw
-    cbz     r0, .Lrap_login_ok
+    bne     .Lrap_try_ro
+    cbz     r0, .Lrap_ok_admin
     adds    r3, r3, #1
     cmp     r3, #16
     blo     3b
+    b       .Lrap_ok_admin
+
+.Lrap_try_ro:
+    ldr     r2, =g_rptr_ro_pass
+    ldrb    r0, [r2, #0]
+    cmp     r0, #0
+    beq     .Lrap_try_guest
+    movs    r3, #0
+31: ldrb    r0, [r1, r3]
+    ldrb    r12, [r2, r3]
+    cmp     r0, r12
+    bne     .Lrap_try_guest
+    cbz     r0, .Lrap_ok_ro
+    adds    r3, r3, #1
+    cmp     r3, #16
+    blo     31b
+    b       .Lrap_ok_ro
+
+.Lrap_try_guest:
+    add     r2, r4, #NODE_OFF_GUEST_PASS
+    ldrb    r0, [r2, #0]
+    cmp     r0, #0
+    beq     .Lrap_bad_pw
+    movs    r3, #0
+32: ldrb    r0, [r1, r3]
+    ldrb    r12, [r2, r3]
+    cmp     r0, r12
+    bne     .Lrap_bad_pw
+    cbz     r0, .Lrap_ok_guest
+    adds    r3, r3, #1
+    cmp     r3, #16
+    blo     32b
+    b       .Lrap_ok_guest
+
+.Lrap_ok_admin:
+    movs    r8, #PERM_ACL_ADMIN
+    movs    r9, #0                  /* shared_login = 0 */
+    b       .Lrap_login_ok
+.Lrap_ok_ro:
+    movs    r8, #PERM_ACL_RO
+    movs    r9, #1                  /* shared_login = 1 */
+    b       .Lrap_login_ok
+.Lrap_ok_guest:
+    movs    r8, #PERM_ACL_GUEST
+    movs    r9, #1                  /* shared_login = 1 */
+    b       .Lrap_login_ok
 
 .Lrap_bad_pw:
     ldr     r12, =mc_pass_throttle_check
@@ -214,29 +310,27 @@ mc_repeater_rx_admin_pkt:
     b       .Lrap_ret0
 
 .Lrap_login_ok:
-    /* sender_ts = u32_le(plain[0..3]) */
-    ldrb    r2, [r10, #0]
-    ldrb    r0, [r10, #1]; orr r2, r2, r0, lsl #8
-    ldrb    r0, [r10, #2]; orr r2, r2, r0, lsl #16
-    ldrb    r0, [r10, #3]; orr r2, r2, r0, lsl #24
-    /* Upsert admin (perm = 3) with last_ts = 0 so next TXT_MSG >= ts succeeds */
+    /* Upsert ACL entry (perm=r8, shared_login=r9) with last_ts = 0 */
     add     r0, r5, #(PKT_OFF_PAYLOAD + 1)
-    movs    r1, #3
+    mov     r1, r8
     movs    r2, #0
-    bl      mc_repeater_acl_upsert
+    mov     r3, r9
+    bl      mc_repeater_acl_upsert_ex
     cmp     r0, #0
     beq     .Lrap_ret0
 
+    cmp     r9, #0
+    bne     4f                      /* shared logins are transient, never persisted (#4014) */
     ldr     r12, =mc_acl_add
     cmp     r12, #0
     beq     4f
     add     r0, r5, #(PKT_OFF_PAYLOAD + 1)
-    movs    r1, #3
+    mov     r1, r8
     blx     r12
 4:
     cmp     r6, #0
     beq     .Lrap_ret1
-    /* Build 13B login RESPONSE: [rtc_sec(4) | 0(LOGIN_OK) | 0 | 1(admin) | 3(perm) | 0,0,0,0 | 11] */
+    /* Build 13B login RESPONSE: [rtc_sec(4) | 0(LOGIN_OK) | 0 | is_admin | perm | 0,0,0,0 | 11] */
     add     r11, sp, #216
     ldr     r0, [r4, #NODE_OFF_RTC_SEC]
     strb    r0, [r11, #0]
@@ -244,8 +338,12 @@ mc_repeater_rx_admin_pkt:
     lsrs    r1, r0, #16; strb r1, [r11, #2]
     lsrs    r1, r0, #24; strb r1, [r11, #3]
     movs    r0, #0;  strb r0, [r11, #4]; strb r0, [r11, #5]
-    movs    r0, #1;  strb r0, [r11, #6]
-    movs    r0, #3;  strb r0, [r11, #7]
+    cmp     r8, #PERM_ACL_ADMIN
+    ite     eq
+    moveq   r0, #1
+    movne   r0, #0
+    strb    r0, [r11, #6]
+    strb    r8, [r11, #7]
     movs    r0, #0;  strb r0, [r11, #8]; strb r0, [r11, #9]; strb r0, [r11, #10]; strb r0, [r11, #11]
     movs    r0, #11; strb r0, [r11, #12]
 

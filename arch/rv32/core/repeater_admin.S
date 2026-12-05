@@ -26,6 +26,11 @@
 .globl mc_repeater_acl_upsert
 .type mc_repeater_acl_upsert, @function
 mc_repeater_acl_upsert:
+    li      a3, 0
+.globl mc_repeater_acl_upsert_ex
+.type mc_repeater_acl_upsert_ex, @function
+mc_repeater_acl_upsert_ex:
+    /* a0=pub32, a1=perm, a2=last_ts, a3=shared_login -> 1/0 (#3950, #4014) */
     beqz    a0, .Lrau_fail
     la      t0, g_rptr_admin_cnt
     lw      t1, 0(t0)
@@ -42,7 +47,15 @@ mc_repeater_acl_upsert:
     addi    t4, t4, 1
     li      t5, 32
     bltu    t4, t5, 1b
-    j       .Lrau_write
+    /* Existing entry: shared_login must not overwrite saved entry (#4014) */
+    beqz    a3, .Lrau_write
+    lbu     t4, 32(t2)
+    beqz    t4, .Lrau_write
+    lbu     t4, 33(t2)
+    bnez    t4, .Lrau_write
+    sw      a2, 36(t2)
+    li      a0, 1
+    ret
 .Lrau_next:
     addi    t2, t2, 40
     addi    t3, t3, 1
@@ -54,31 +67,48 @@ mc_repeater_acl_upsert:
     sw      t3, 0(t0)
     j       .Lrau_cp
 .Lrau_evict:
-    /* v1.19 (#3950): evict oldest non-admin entry; never overwrite an admin */
+    /* v1.19 (#3950, #4014): evict oldest unsaved first; shared never evicts saved; never evict admin */
     la      t2, g_rptr_admin_acl
     li      t3, 0
-    li      a3, 0                   /* best_ptr = NULL */
-    li      a4, -1                  /* best_ts = 0xFFFFFFFF */
-    li      a5, 16
+    li      a4, 0                   /* oldest_non_admin_ptr */
+    li      a5, -1                  /* oldest_non_admin_ts */
+    li      a6, 0                   /* oldest_unsaved_ptr */
+    li      a7, -1                  /* oldest_unsaved_ts */
 .Lrau_ev_lp:
-    bgeu    t3, a5, .Lrau_ev_done
+    li      t4, 16
+    bgeu    t3, t4, .Lrau_ev_done
     lbu     t4, 32(t2)
-    andi    t4, t4, 3
-    li      t5, 3
-    beq     t4, t5, .Lrau_ev_nxt
+    andi    t5, t4, 3
+    li      t6, 3
+    beq     t5, t6, .Lrau_ev_nxt
     lw      t6, 36(t2)
-    beqz    a3, .Lrau_ev_take
-    bgeu    t6, a4, .Lrau_ev_nxt
+    beqz    t4, .Lrau_ev_uns
+    lbu     t5, 33(t2)
+    beqz    t5, .Lrau_ev_any
+.Lrau_ev_uns:
+    beqz    a6, .Lrau_ev_uns_take
+    bgeu    t6, a7, .Lrau_ev_any
+.Lrau_ev_uns_take:
+    mv      a6, t2
+    mv      a7, t6
+.Lrau_ev_any:
+    beqz    a4, .Lrau_ev_take
+    bgeu    t6, a5, .Lrau_ev_nxt
 .Lrau_ev_take:
-    mv      a3, t2
-    mv      a4, t6
+    mv      a4, t2
+    mv      a5, t6
 .Lrau_ev_nxt:
     addi    t2, t2, 40
     addi    t3, t3, 1
     j       .Lrau_ev_lp
 .Lrau_ev_done:
-    beqz    a3, .Lrau_fail
-    mv      t2, a3
+    bnez    a6, .Lrau_use_uns
+    bnez    a3, .Lrau_fail
+    beqz    a4, .Lrau_fail
+    mv      t2, a4
+    j       .Lrau_cp
+.Lrau_use_uns:
+    mv      t2, a6
 .Lrau_cp:
     li      t4, 0
 2:  add     t5, a0, t4
@@ -90,12 +120,14 @@ mc_repeater_acl_upsert:
     bltu    t4, t5, 2b
 .Lrau_write:
     sb      a1, 32(t2)
+    sb      a3, 33(t2)
     sw      a2, 36(t2)
     li      a0, 1
     ret
 .Lrau_fail:
     li      a0, 0
     ret
+.size mc_repeater_acl_upsert_ex, .-mc_repeater_acl_upsert_ex
 .size mc_repeater_acl_upsert, .-mc_repeater_acl_upsert
 
 /* u32 mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,
@@ -182,13 +214,61 @@ mc_repeater_rx_admin_pkt:
     addi    t1, s5, 4
     addi    t2, s0, NODE_OFF_ADMIN_PASS
     li      t3, 0
-3:  add     t4, t1, t3; lbu t4, 0(t4)
-    add     t5, t2, t3; lbu t5, 0(t5)
-    bne     t4, t5, .Lrap_bad_pw
-    beqz    t4, .Lrap_login_ok
+3:  add     t4, t1, t3
+    lbu     t4, 0(t4)
+    add     t5, t2, t3
+    lbu     t5, 0(t5)
+    bne     t4, t5, .Lrap_try_ro
+    beqz    t4, .Lrap_ok_admin
     addi    t3, t3, 1
     li      t6, 16
     bltu    t3, t6, 3b
+    j       .Lrap_ok_admin
+
+.Lrap_try_ro:
+    la      t2, g_rptr_ro_pass
+    lbu     t4, 0(t2)
+    beqz    t4, .Lrap_try_guest
+    li      t3, 0
+31: add     t4, t1, t3
+    lbu     t4, 0(t4)
+    add     t5, t2, t3
+    lbu     t5, 0(t5)
+    bne     t4, t5, .Lrap_try_guest
+    beqz    t4, .Lrap_ok_ro
+    addi    t3, t3, 1
+    li      t6, 16
+    bltu    t3, t6, 31b
+    j       .Lrap_ok_ro
+
+.Lrap_try_guest:
+    addi    t2, s0, NODE_OFF_GUEST_PASS
+    lbu     t4, 0(t2)
+    beqz    t4, .Lrap_bad_pw
+    li      t3, 0
+32: add     t4, t1, t3
+    lbu     t4, 0(t4)
+    add     t5, t2, t3
+    lbu     t5, 0(t5)
+    bne     t4, t5, .Lrap_bad_pw
+    beqz    t4, .Lrap_ok_guest
+    addi    t3, t3, 1
+    li      t6, 16
+    bltu    t3, t6, 32b
+    j       .Lrap_ok_guest
+
+.Lrap_ok_admin:
+    li      s6, PERM_ACL_ADMIN
+    li      s7, 0
+    j       .Lrap_login_ok
+.Lrap_ok_ro:
+    li      s6, PERM_ACL_RO
+    li      s7, 1
+    j       .Lrap_login_ok
+.Lrap_ok_guest:
+    li      s6, PERM_ACL_GUEST
+    li      s7, 1
+    j       .Lrap_login_ok
 
 .Lrap_bad_pw:
     la      t0, mc_pass_throttle_check
@@ -201,12 +281,14 @@ mc_repeater_rx_admin_pkt:
 
 .Lrap_login_ok:
     addi    a0, s1, (PKT_OFF_PAYLOAD + 1)
-    li      a1, 3
+    mv      a1, s6
     li      a2, 0
-    call    mc_repeater_acl_upsert
+    mv      a3, s7
+    call    mc_repeater_acl_upsert_ex
     beqz    a0, .Lrap_ret0
 
     beqz    s2, .Lrap_ret1
+    mv      s7, s6                  /* save perm in s7 before reusing s6 for reply_buf */
     addi    s6, sp, 216
     lw      t0, NODE_OFF_RTC_SEC(s0)
     sb      t0, 0(s6)
@@ -214,8 +296,12 @@ mc_repeater_rx_admin_pkt:
     srli    t1, t0, 16; sb t1, 2(s6)
     srli    t1, t0, 24; sb t1, 3(s6)
     sb      zero, 4(s6); sb zero, 5(s6)
-    li      t0, 1;  sb t0, 6(s6)
-    li      t0, 3;  sb t0, 7(s6)
+    li      t1, PERM_ACL_ADMIN
+    li      t0, 0
+    bne     s7, t1, 41f
+    li      t0, 1
+41: sb      t0, 6(s6)
+    sb      s7, 7(s6)
     sb      zero, 8(s6); sb zero, 9(s6); sb zero, 10(s6); sb zero, 11(s6)
     li      t0, 11; sb t0, 12(s6)
 

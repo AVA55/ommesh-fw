@@ -384,6 +384,24 @@ mc_mesh_route_rx:
     bgeu    t3, t0, .Lrt_local
     li      t0, RPTR_MAX_FLOOD_HOPS
     bgeu    t3, t0, .Lrt_local
+
+    /* v1.19 (#3682): Scope 0 rule — flood_max_unscoped applies to FLOOD and scope-0 TRANSPORT_FLOOD */
+    lbu     t0, NODE_OFF_FLOOD_MAX_UNSCOPED(s0)
+    beqz    t0, .Lrt_chk_adv_max
+    li      t1, MC_ROUTE_FLOOD
+    beq     s2, t1, 1f
+    li      t1, MC_ROUTE_TRANSPORT_FLOOD
+    bne     s2, t1, .Lrt_chk_adv_max
+    lhu     t1, PKT_OFF_TC0(s1)
+    bnez    t1, .Lrt_chk_adv_max
+1:  bgeu    t3, t0, .Lrt_local
+.Lrt_chk_adv_max:
+    li      t1, MC_PT_ADVERT
+    bne     s3, t1, .Lrt_chk_path_sz
+    lbu     t0, NODE_OFF_FLOOD_MAX_ADVERT(s0)
+    beqz    t0, .Lrt_chk_path_sz
+    bgeu    t3, t0, .Lrt_local
+.Lrt_chk_path_sz:
     addi    t5, t3, 1
     mul     t6, t5, t4
     li      t0, MC_MAX_PATH_SIZE

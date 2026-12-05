@@ -5,6 +5,9 @@
     .thumb
     .include "meshcore_consts.inc"
 
+    .weak mc_v119_cli_ext
+    .weak mc_v119_pw_conflict
+
     .bss
     .align 2
     .global g_rptr_owner_info
@@ -695,6 +698,21 @@ mc_repeater_cli:
     cmp     r2, #15
     it      hi
     movhi   r2, #15
+    /* v1.19 (#4014): guest password must differ from admin and ro passwords */
+    ldr     r12, =mc_v119_pw_conflict
+    cmp     r12, #0
+    beq     .Lsg_no_chk
+    push    {r1, r2}
+    mov     r0, r4
+    movs    r3, #1
+    blx     r12
+    pop     {r1, r2}
+    cmp     r0, #0
+    beq     .Lsg_no_chk
+    ldr     r0, =.Ls_err_gpass_dup
+    bl      _cli_puts
+    b       .Lcli_done
+.Lsg_no_chk:
     add     r3, r4, #NODE_OFF_GUEST_PASS
     movs    r0, #0
 .Lsg_copy:
@@ -1114,7 +1132,22 @@ mc_repeater_cli:
     b       .Lcli_done
 
 .Lcli_unknown:
-    ldr     r0, =.Ls_unknown
+    ldr     r12, =mc_v119_cli_ext
+    cmp     r12, #0
+    beq     1f
+    sub     sp, sp, #8
+    str     r10, [sp, #0]
+    mov     r0, r4
+    mov     r1, r5
+    mov     r2, r6
+    mov     r3, r8
+    blx     r12
+    add     sp, sp, #8
+    cmp     r0, #0
+    beq     1f
+    mov     r9, r0
+    b       .Lcli_done
+1:  ldr     r0, =.Ls_unknown
     bl      _cli_puts
 
 .Lcli_done:
@@ -1164,6 +1197,7 @@ mc_repeater_cli:
 .Ls_cmd_get_guest:  .asciz "get guest.password"
 .Ls_cmd_set_guest_bare: .asciz "set guest.password"
 .Ls_cmd_set_guest:  .asciz "set guest.password "
+.Ls_err_gpass_dup:  .asciz "Error, must differ from admin and ro passwords"
 .Ls_cmd_get_owner:  .asciz "get owner.info"
 .Ls_cmd_set_owner_bare: .asciz "set owner.info"
 .Ls_cmd_set_owner:  .asciz "set owner.info "
