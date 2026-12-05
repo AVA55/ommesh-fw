@@ -296,7 +296,7 @@ hal_spi_init:
     movi    a11, 0
     call8   hal_gpio_set_input
     movi    a8, GPIO_BASE + GPIO_FUNC_IN_SEL_OFF + (SIG_FSPIQ_IN * 4)
-    movi    a9, (1 << 6)            /* SIG_IN_SEL = 1 (GPIO Matrix) */
+    movi    a9, (1 << 7)            /* ESP32-S3 SEL (bit 7) = 1 (GPIO Matrix) */
     or      a9, a9, a5
     s32i    a9, a8, 0
 

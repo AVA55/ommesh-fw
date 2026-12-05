@@ -16,6 +16,7 @@
 .equ I2C_SCL_LOW_OFF,           0x00
 .equ I2C_CTR_OFF,               0x04
 .equ I2C_SR_OFF,                0x08
+.equ I2C_TO_OFF,                0x0C
 .equ I2C_FIFO_CONF_OFF,         0x18
 .equ I2C_DATA_OFF,              0x1C
 .equ I2C_INT_RAW_OFF,           0x20
@@ -27,9 +28,25 @@
 .equ I2C_SCL_RSTART_OFF,        0x44
 .equ I2C_SCL_STOP_HOLD_OFF,     0x48
 .equ I2C_SCL_STOP_SETUP_OFF,    0x4C
+.equ I2C_FILTER_CFG_OFF,        0x50
+.equ I2C_CLK_CONF_OFF,          0x54
 .equ I2C_COMD0_OFF,             0x58
 .equ I2C_COMD1_OFF,             0x5C
 .equ I2C_COMD2_OFF,             0x60
+.equ I2C_COMD3_OFF,             0x64
+.equ I2C_SCL_ST_TO_OFF,         0x78
+.equ I2C_SCL_MAIN_ST_TO_OFF,    0x7C
+
+/* ESP32-S3 I2C_CTR_REG: ARBITRATION_EN(9) | CLK_EN(8) | MS_MODE(4) | RX_FULL_ACK_LEVEL(3)
+ * with SDA_FORCE_OUT(0)=0 (open-drain), SCL_FORCE_OUT(1)=0 (open-drain). */
+.equ I2C_CTR_MASTER_VAL,        0x0318
+/* ESP32-S3 I2C_COMD opcodes (bits 13:11): WRITE=1, STOP=2, READ=3, END=4, RSTART=6 */
+.equ I2C_CMD_RSTART,            (6 << 11)
+.equ I2C_CMD_WRITE_ACK,         ((1 << 11) | (1 << 8))
+.equ I2C_CMD_STOP,              (2 << 11)
+/* ESP32-S3 I2C_INT_RAW completion & error masks */
+.equ I2C_INT_DONE_MASK,         0x65A0  /* TRANS_COMPLETE(7)|NACK(10)|TO(8)|ARB(5)|SCL_ST_TO(13)|SCL_MAIN_ST_TO(14) */
+.equ I2C_INT_ERR_MASK,          0x6520  /* NACK(10)|TO(8)|ARB(5)|SCL_ST_TO(13)|SCL_MAIN_ST_TO(14) */
 
 .equ GPIO_BASE,                 0x60004000
 .equ IO_MUX_BASE,               0x60009000
@@ -88,17 +105,25 @@ i2c0_send_block:
     entry   sp, 16
     movi    a6, I2C0_BASE
 
-    /* Reset TX FIFO */
-    l32i    a8, a6, I2C_FIFO_CONF_OFF
-    movi    a9, (1 << 13)           /* TX_FIFO_RST */
-    or      a8, a8, a9
+    /* Clear pending interrupts and reset TX/RX FIFOs */
+    movi    a8, -1
+    s32i    a8, a6, I2C_INT_CLR_OFF
+    movi    a8, 0x7101              /* FIFO_PRT_EN | TX_FIFO_RST | RX_FIFO_RST | TX_WM=8 | RX_WM=1 */
     s32i    a8, a6, I2C_FIFO_CONF_OFF
-    movi    a10, -1
-    xor     a9, a9, a10
-    and     a8, a8, a9
+    memw
+    movi    a8, 0x4101              /* Release TX/RX FIFO resets, keep FIFO_PRT_EN=1, NONFIFO_EN=0 */
     s32i    a8, a6, I2C_FIFO_CONF_OFF
+    movi    a8, I2C_CTR_MASTER_VAL | (1 << 11)
+    s32i    a8, a6, I2C_CTR_OFF     /* CONF_UPGATE */
+    memw
 
-    /* Push addr_w, ctrl_byte, and len data bytes */
+    /* Clear command registers and push addr_w, ctrl_byte, and len data bytes */
+    movi    a8, 0
+    s32i    a8, a6, I2C_COMD0_OFF
+    s32i    a8, a6, I2C_COMD1_OFF
+    s32i    a8, a6, I2C_COMD2_OFF
+    s32i    a8, a6, I2C_COMD3_OFF
+
     s32i    a2, a6, I2C_DATA_OFF
     s32i    a3, a6, I2C_DATA_OFF
     mov     a8, a4
@@ -112,37 +137,51 @@ i2c0_send_block:
     j       .Li2c_push
 
 .Li2c_cmd:
-    /* COMD0 = RSTART (0x0000), COMD1 = WRITE (opcode 1<<11) | ACK_CHECK_EN (1<<8) | (len+2), COMD2 = STOP (3<<11) */
-    movi    a8, 0x0000              /* RSTART */
+    /* ESP32-S3 command list: COMD0=RSTART(6), COMD1=WRITE(1)|ACK_CHECK_EN|(len+2), COMD2=STOP(2) */
+    movi    a8, I2C_CMD_RSTART
     s32i    a8, a6, I2C_COMD0_OFF
     addi    a8, a5, 2               /* byte_num */
-    movi    a9, (1 << 11) | (1 << 8)
+    movi    a9, I2C_CMD_WRITE_ACK
     or      a8, a8, a9
     s32i    a8, a6, I2C_COMD1_OFF
-    movi    a8, (3 << 11)           /* STOP */
+    movi    a8, I2C_CMD_STOP
     s32i    a8, a6, I2C_COMD2_OFF
 
     movi    a8, -1
     s32i    a8, a6, I2C_INT_CLR_OFF
-
-    /* Start I2C0 master transaction: TRANS_START (bit 5) | CONF_UPGATE (bit 11) */
-    l32i    a8, a6, I2C_CTR_OFF
-    movi    a9, (1 << 5) | (1 << 11)
-    or      a8, a8, a9
-    s32i    a8, a6, I2C_CTR_OFF
+    movi    a8, I2C_CTR_MASTER_VAL | (1 << 11)
+    s32i    a8, a6, I2C_CTR_OFF     /* CONF_UPGATE */
+    memw
+    movi    a8, I2C_CTR_MASTER_VAL | (1 << 5)
+    s32i    a8, a6, I2C_CTR_OFF     /* TRANS_START */
     memw
 
-    /* Bounded poll for TRANS_COMPLETE_INT (bit 7) or NACK (bit 10) */
-    movi    a9, 20000
+    /* Bounded poll for TRANS_COMPLETE (bit 7) or error interrupts */
+    movi    a9, 200000
+    movi    a10, I2C_INT_DONE_MASK
 .Li2c_wait:
     l32i    a8, a6, I2C_INT_RAW_OFF
-    movi    a10, (1 << 7) | (1 << 10)
-    and     a8, a8, a10
-    bnez    a8, .Li2c_done
+    and     a11, a8, a10
+    bnez    a11, .Li2c_check
     addi    a9, a9, -1
     bnez    a9, .Li2c_wait
+    j       .Li2c_err
 
-.Li2c_done:
+.Li2c_check:
+    movi    a10, I2C_INT_ERR_MASK
+    and     a11, a8, a10
+    bnez    a11, .Li2c_err
+    movi    a2, 1
+    retw.n
+
+.Li2c_err:
+    /* Reset I2C FSM on timeout/NACK so subsequent transfers cannot wedge */
+    movi    a8, I2C_CTR_MASTER_VAL | (1 << 10) | (1 << 11)
+    s32i    a8, a6, I2C_CTR_OFF     /* FSM_RST | CONF_UPGATE */
+    memw
+    movi    a8, -1
+    s32i    a8, a6, I2C_INT_CLR_OFF
+    movi    a2, 0
     retw.n
     .size i2c0_send_block, .-i2c0_send_block
 
@@ -252,32 +291,47 @@ hal_display_init:
     movi    a10, 5
     call8   hal_delay_ms
 
-    /* Enable I2C0 clock in SYSTEM_PERIP_CLK_EN0 (bit 7) */
+    /* Enable I2C0 clock in SYSTEM_PERIP_CLK_EN0 (bit 7) and pulse peripheral reset */
     movi    a5, SYSTEM_BASE
     l32i    a8, a5, 0x18
     movi    a9, (1 << 7)
     or      a8, a8, a9
     s32i    a8, a5, 0x18
     l32i    a8, a5, 0x20
+    or      a8, a8, a9
+    s32i    a8, a5, 0x20
+    memw
     movi    a10, -1
     xor     a9, a9, a10
     and     a8, a8, a9
     s32i    a8, a5, 0x20
     memw
 
-    /* Route I2C0 SCL & SDA via GPIO Matrix (open-drain + internal pullup) */
+    /* Route I2C0 SCL & SDA via GPIO Matrix (open-drain + internal pullup + OE enabled) */
     l8ui    a6, a4, BCFG_OFF_DISP_SCL
     l8ui    a7, a4, BCFG_OFF_DISP_SDA
 
-    /* Configure IO_MUX for SCL and SDA: GPIO + IE + WPU (0x1300) */
+    /* Pre-drive HIGH and enable GPIO output driver before switching to open-drain I2C */
+    mov     a10, a6
+    movi    a11, 1
+    call8   hal_gpio_write
+    mov     a10, a6
+    call8   hal_gpio_set_output
+    mov     a10, a7
+    movi    a11, 1
+    call8   hal_gpio_write
+    mov     a10, a7
+    call8   hal_gpio_set_output
+
+    /* Configure IO_MUX for SCL and SDA: MCU_SEL=1 | FUN_DRV=2 | FUN_IE=1 | FUN_WPU=1 (0x1B00) */
     movi    a8, IO_MUX_BASE + 4
     addx4   a9, a6, a8
-    movi    a10, 0x1300
+    movi    a10, 0x1B00
     s32i    a10, a9, 0
     addx4   a9, a7, a8
     s32i    a10, a9, 0
 
-    /* Open-drain bit (bit 2) in GPIO_PINn_REG (GPIO_BASE + 0x74 + 4*pin) */
+    /* Open-drain bit (PAD_DRIVER = bit 2) in GPIO_PINn_REG (GPIO_BASE + 0x74 + 4*pin) */
     movi    a8, GPIO_BASE + 0x74
     addx4   a9, a6, a8
     movi    a10, 4
@@ -285,7 +339,17 @@ hal_display_init:
     addx4   a9, a7, a8
     s32i    a10, a9, 0
 
-    /* GPIO_FUNC_OUT_SEL & IN_SEL for I2C0 SCL (89) and SDA (90) */
+    /* GPIO_FUNC_IN_SEL_CFG (ESP32-S3: bit 7 = SEL, bits 5:0 = pin) for SCL (89) and SDA (90) */
+    movi    a8, GPIO_BASE + 0x0154 + (SIG_I2C0_SCL * 4)
+    movi    a10, (1 << 7)
+    or      a10, a10, a6
+    s32i    a10, a8, 0
+    movi    a8, GPIO_BASE + 0x0154 + (SIG_I2C0_SDA * 4)
+    movi    a10, (1 << 7)
+    or      a10, a10, a7
+    s32i    a10, a8, 0
+
+    /* GPIO_FUNC_OUT_SEL_CFG (OEN_SEL=0 so I2C0 controls OEN) for SCL (89) and SDA (90) */
     movi    a8, GPIO_BASE + 0x0554
     addx4   a9, a6, a8
     movi    a10, SIG_I2C0_SCL
@@ -293,34 +357,38 @@ hal_display_init:
     addx4   a9, a7, a8
     movi    a10, SIG_I2C0_SDA
     s32i    a10, a9, 0
+    memw
 
-    movi    a8, GPIO_BASE + 0x0154 + (SIG_I2C0_SCL * 4)
-    movi    a10, (1 << 6)
-    or      a10, a10, a6
-    s32i    a10, a8, 0
-    movi    a8, GPIO_BASE + 0x0154 + (SIG_I2C0_SDA * 4)
-    movi    a10, (1 << 6)
-    or      a10, a10, a7
-    s32i    a10, a8, 0
-
-    /* Configure I2C0 master @ ~400 kHz (40 MHz XTAL -> half-period 50) */
+    /* Configure I2C0 master @ 400 kHz (40 MHz XTAL -> half_cycle = 50, esp-hal v3 timings) */
     movi    a5, I2C0_BASE
-    movi    a8, 0x00000013          /* MS_MODE(4) | SCL_FORCE_OUT(1) | SDA_FORCE_OUT(0) */
+    movi    a8, I2C_CTR_MASTER_VAL
     s32i    a8, a5, I2C_CTR_OFF
-    movi    a8, 50
+    movi    a8, 0x0377              /* SCL_FILTER_EN | SDA_FILTER_EN | thres=7 */
+    s32i    a8, a5, I2C_FILTER_CFG_OFF
+    movi    a8, 0x00200000          /* SCLK_ACTIVE=1, SCLK_SEL=0 (40MHz XTAL), div=1 */
+    s32i    a8, a5, I2C_CLK_CONF_OFF
+    movi    a8, 49                  /* scl_low_period = half_cycle - 1 */
     s32i    a8, a5, I2C_SCL_LOW_OFF
+    movi    a8, (23 << 9) | 27      /* scl_wait_high=23, scl_high=27 */
     s32i    a8, a5, I2C_SCL_HIGH_OFF
-    movi    a8, 25
+    movi    a8, 11                  /* sda_hold = 50/4 - 1 */
     s32i    a8, a5, I2C_SDA_HOLD_OFF
+    movi    a8, 24                  /* sda_sample = 50/2 - 1 */
     s32i    a8, a5, I2C_SDA_SAMPLE_OFF
+    movi    a8, 49                  /* start/rstart/stop setup & hold = half_cycle - 1 */
     s32i    a8, a5, I2C_SCL_START_OFF
     s32i    a8, a5, I2C_SCL_RSTART_OFF
     s32i    a8, a5, I2C_SCL_STOP_HOLD_OFF
     s32i    a8, a5, I2C_SCL_STOP_SETUP_OFF
-    movi    a8, (1 << 11)           /* CONF_UPGATE */
-    l32i    a9, a5, I2C_CTR_OFF
-    or      a9, a9, a8
-    s32i    a9, a5, I2C_CTR_OFF
+    movi    a8, 0x3F                /* TIME_OUT_EN=1, TIME_OUT_VALUE=31 */
+    s32i    a8, a5, I2C_TO_OFF
+    movi    a8, 23                  /* SCL_ST_TO <= 23, SCL_MAIN_ST_TO <= 23 */
+    s32i    a8, a5, I2C_SCL_ST_TO_OFF
+    s32i    a8, a5, I2C_SCL_MAIN_ST_TO_OFF
+    movi    a8, 0x4101              /* FIFO_PRT_EN=1, NONFIFO_EN=0 */
+    s32i    a8, a5, I2C_FIFO_CONF_OFF
+    movi    a8, I2C_CTR_MASTER_VAL | (1 << 11)
+    s32i    a8, a5, I2C_CTR_OFF     /* CONF_UPGATE */
     memw
 
     /* Send SSD1306 init sequence with display OFF (24 bytes, ctrl=0x00) */
