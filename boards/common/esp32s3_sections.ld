@@ -13,6 +13,8 @@ SECTIONS
     .iram0.text :
     {
         _iram_start = .;
+        KEEP(*(.iram0.vectors))
+        . = ALIGN(16);
         *(.iram0.literal .iram0.literal.*)
         KEEP(*(.iram0.text .iram0.text.*))
         . = ALIGN(16);

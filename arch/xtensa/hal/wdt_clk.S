@@ -27,6 +27,23 @@
 .equ SYSTIMER_UNIT0_HI_OFF,     0x40
 .equ SYSTIMER_UNIT0_LO_OFF,     0x44
 
+.equ SYSTEM_BASE_CLK,           0x600C0000
+.equ SYSTEM_CPU_PER_CONF_OFF,   0x08
+.equ SYSTEM_PERIP_CLK_EN0_OFF,  0x18
+.equ SYSTEM_PERIP_CLK_EN1_OFF,  0x1C
+.equ SYSTEM_SYSCLK_CONF_OFF,    0x60
+.equ RTC_CNTL_DIG_PWC_OFF,      0x90
+.equ RTC_CNTL_DIG_ISO_OFF,      0x94
+.equ RTC_CNTL_DATE_OFF,         0x1FC
+.equ EXTMEM_BASE_CLK,           0x600C4000
+.equ SYSCON_CLKGATE_FORCE_ON,   0x600260A8
+.equ SPI0_CLK_GATE_REG,         0x600030E8
+.equ SPI1_CLK_GATE_REG,         0x600020E8
+.equ ROM_ETS_GET_CPU_FREQ,      0x40001A40
+.equ ROM_ETS_UPDATE_CPU_FREQ,   0x40001A4C
+
+    .weak g_esp_sim_flash_ptr
+
     .text
 
 /* ----------------------------------------------------------------------------
@@ -205,3 +222,213 @@ hal_reboot:
 .Lreb_spin:
     j       .Lreb_spin
     .size hal_reboot, .-hal_reboot
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_cpu_set_xtal40(void) / void hal_cpu_set_pll80(void)
+ *   Switches ESP32-S3 CPU/APB between 40 MHz XTAL (idle / Wi-Fi asleep) and
+ *   80 MHz PLL (Wi-Fi active) while keeping BBPLL running so USB-Serial/JTAG
+ *   48 MHz stays live. Also scales LDO slave count (RTC_CNTL_SLAVE_PD: 7 at
+ *   40 MHz = 3 slaves on; 3 at 80 MHz = 4 slaves on). No-op under QEMU.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_cpu_set_xtal40
+    .type hal_cpu_set_xtal40, @function
+hal_cpu_set_xtal40:
+    entry   sp, 16
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Lxt40_done
+1:
+    /* Switch SOC_CLK_SEL[11:10] = 0 (XTAL) & PRE_DIV_CNT[9:0] = 0 (div 1 = 40 MHz) */
+    movi    a4, SYSTEM_BASE_CLK
+    l32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    movi    a6, ~0x0FFF
+    and     a5, a5, a6
+    s32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    memw
+
+    /* Reduce LDO slaves to 3 (SLAVE_PD[18:13] = 7) AFTER lowering clock */
+    movi    a4, RTC_CNTL_BASE
+    l32i    a5, a4, RTC_CNTL_DATE_OFF
+    movi    a6, ~0x0007E000
+    and     a5, a5, a6
+    movi    a6, (7 << 13)
+    or      a5, a5, a6
+    s32i    a5, a4, RTC_CNTL_DATE_OFF
+    memw
+
+    movi    a10, 40
+    movi    a8, ROM_ETS_UPDATE_CPU_FREQ
+    callx8  a8
+.Lxt40_done:
+    retw.n
+    .size hal_cpu_set_xtal40, .-hal_cpu_set_xtal40
+
+    .align 4
+    .global hal_cpu_set_pll80
+    .type hal_cpu_set_pll80, @function
+hal_cpu_set_pll80:
+    entry   sp, 16
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Lpl80_done
+1:
+    /* Raise LDO slaves to 4 (SLAVE_PD[18:13] = 3) BEFORE raising clock */
+    movi    a4, RTC_CNTL_BASE
+    l32i    a5, a4, RTC_CNTL_DATE_OFF
+    movi    a6, ~0x0007E000
+    and     a5, a5, a6
+    movi    a6, (3 << 13)
+    or      a5, a5, a6
+    s32i    a5, a4, RTC_CNTL_DATE_OFF
+    memw
+
+    /* Ensure CPUPERIOD_SEL[1:0] = 0 (80 MHz), CPU_WAIT_MODE_FORCE_ON = 0 */
+    movi    a4, SYSTEM_BASE_CLK
+    l32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+    movi    a6, ~0xFB
+    and     a5, a5, a6
+    s32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+
+    /* Switch SOC_CLK_SEL[11:10] = 1 (PLL) & PRE_DIV_CNT[9:0] = 0 -> 80 MHz */
+    l32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    movi    a6, ~0x0FFF
+    and     a5, a5, a6
+    movi    a6, 0x0400
+    or      a5, a5, a6
+    s32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    memw
+
+    movi    a10, 80
+    movi    a8, ROM_ETS_UPDATE_CPU_FREQ
+    callx8  a8
+.Lpl80_done:
+    retw.n
+    .size hal_cpu_set_pll80, .-hal_cpu_set_pll80
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_cpu_power_init(void)
+ *   Configures ESP32-S3 low-power defaults at boot:
+ *     1. Clears CPU_WAIT_MODE_FORCE_ON so `waiti 0` gates the Xtensa core clock.
+ *     2. Gates unused peripheral clocks in PERIP_CLK_EN0/EN1.
+ *     3. Clears bootloader FORCE_ON clock gates (EXTMEM/SPI0/SPI1/SYSCON).
+ *     4. Powers down unused Bluetooth digital domain (BT_FORCE_ISO | BT_FORCE_PD).
+ *     5. Switches CPU/APB from 160/240 MHz PLL -> 40 MHz XTAL (BBPLL kept on
+ *        for USB-Serial/JTAG; Wi-Fi bumps to 80 MHz PLL only while awake).
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_cpu_power_init
+    .type hal_cpu_power_init, @function
+hal_cpu_power_init:
+    entry   sp, 16
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Lcpup_done
+1:
+    movi    a4, SYSTEM_BASE_CLK
+    l32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+    /* Clear CPUPERIOD_SEL[1:0]=0 (80MHz), CPU_WAIT_MODE_FORCE_ON[3]=0,
+     * CPU_WAITI_DELAY_NUM[7:4]=0; preserve PLL_FREQ_SEL[2] and upper bits */
+    movi    a6, ~0xFB
+    and     a5, a5, a6
+    s32i    a5, a4, SYSTEM_CPU_PER_CONF_OFF
+
+    /* Gate unused peripheral clocks in PERIP_CLK_EN0/EN1:
+     * EN0 keep: TIMERS(0)|SPI01(1)|UART0(2)|WDG(3)|UART1(5)|SPI2(6)|I2C0(7)|
+     *           TIMG0(13)|EFUSE(14)|USB(23)|UART_MEM(24)|SARADC(28)|SYSTIMER(29) = 0x318060EF
+     * EN1 keep: USB_DEVICE(10) = 0x00000400 */
+    l32i    a5, a4, SYSTEM_PERIP_CLK_EN0_OFF
+    movi    a6, 0x318060EF
+    and     a5, a5, a6
+    s32i    a5, a4, SYSTEM_PERIP_CLK_EN0_OFF
+    l32i    a5, a4, SYSTEM_PERIP_CLK_EN1_OFF
+    movi    a6, 0x00000400
+    and     a5, a5, a6
+    s32i    a5, a4, SYSTEM_PERIP_CLK_EN1_OFF
+
+    /* Clear bootloader FORCE_ON clock gates (mirrors ESP-IDF rtc_init) */
+    movi    a4, EXTMEM_BASE_CLK
+    movi    a6, -2
+    l32i    a5, a4, 0x08            /* EXTMEM_DCACHE_TAG_POWER_CTRL_REG */
+    and     a5, a5, a6
+    s32i    a5, a4, 0x08
+    l32i    a5, a4, 0x68            /* EXTMEM_ICACHE_TAG_POWER_CTRL_REG */
+    and     a5, a5, a6
+    s32i    a5, a4, 0x68
+    l32i    a5, a4, 0x12C           /* EXTMEM_CACHE_MMU_POWER_CTRL_REG */
+    and     a5, a5, a6
+    s32i    a5, a4, 0x12C
+    movi    a4, SYSCON_CLKGATE_FORCE_ON
+    movi    a5, 0
+    s32i    a5, a4, 0
+    movi    a4, SPI0_CLK_GATE_REG
+    l32i    a5, a4, 0
+    and     a5, a5, a6
+    s32i    a5, a4, 0
+    movi    a4, SPI1_CLK_GATE_REG
+    l32i    a5, a4, 0
+    and     a5, a5, a6
+    s32i    a5, a4, 0
+
+    /* Power down unused Bluetooth digital domain (BT_FORCE_ISO | BT_FORCE_PD) */
+    movi    a4, RTC_CNTL_BASE
+    l32i    a5, a4, RTC_CNTL_DIG_ISO_OFF
+    movi    a6, ~(1 << 23)          /* clear BT_FORCE_NOISO */
+    and     a5, a5, a6
+    movi    a6, (1 << 22)           /* set BT_FORCE_ISO */
+    or      a5, a5, a6
+    s32i    a5, a4, RTC_CNTL_DIG_ISO_OFF
+    l32i    a5, a4, RTC_CNTL_DIG_PWC_OFF
+    movi    a6, ~(1 << 12)          /* clear BT_FORCE_PU */
+    and     a5, a5, a6
+    movi    a6, (1 << 11)           /* set BT_FORCE_PD */
+    or      a5, a5, a6
+    s32i    a5, a4, RTC_CNTL_DIG_PWC_OFF
+    memw
+
+    /* Drop CPU/APB to 40 MHz XTAL until Wi-Fi activates */
+    call8   hal_cpu_set_xtal40
+.Lcpup_done:
+    retw.n
+    .size hal_cpu_power_init, .-hal_cpu_power_init
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_idle_ms(u32 ms)
+ *   Gates ESP32-S3 CPU core clock via `waiti 0` for `ms` milliseconds using
+ *   internal Xtensa TIMER0 (CCOMPARE0 / IRQ #6). No-op under QEMU simulation.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_idle_ms
+    .type hal_idle_ms, @function
+hal_idle_ms:
+    entry   sp, 16
+    beqz    a2, .Lidle_done
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Lidle_done
+1:
+    movi    a8, ROM_ETS_GET_CPU_FREQ
+    callx8  a8                      /* a10 = CPU MHz (typically 80) */
+    bnez    a10, 2f
+    movi    a10, 80
+2:
+    movi    a8, 1000
+    mull    a9, a10, a8             /* cycles per ms */
+    mull    a9, a9, a2              /* total cycles */
+    rsr     a8, ccount
+    add     a8, a8, a9
+    wsr     a8, ccompare0
+    movi    a8, (1 << 6)            /* XCHAL_TIMER0_INTERRUPT = 6 */
+    wsr     a8, intenable
+    rsync
+    waiti   0
+.Lidle_done:
+    retw.n
+    .size hal_idle_ms, .-hal_idle_ms

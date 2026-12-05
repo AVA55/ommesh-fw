@@ -67,6 +67,9 @@
 .equ S3_RX_DESC_CNT,            8
 .equ S3_RX_BUF_SIZE,            1600
 
+    .weak hal_cpu_set_xtal40
+    .weak hal_cpu_set_pll80
+
 /* --- Static DMA Descriptor Ring & Buffers in DRAM (.bss) --- */
     .section .bss.wifi_s3_dma, "aw", @nobits
     .align 16
@@ -499,6 +502,11 @@ hal_wifi_set_channel:
     .type hal_wifi_init, @function
 hal_wifi_init:
     entry   sp, 32
+    /* Ensure CPU/APB is at 80 MHz PLL before initializing Wi-Fi WMAC/PHY */
+    movi    a8, hal_cpu_set_pll80
+    beqz    a8, 1f
+    callx8  a8
+1:
     /* Checkpoint [0]: read BBPLL reg 3 right at entry (before touching ANY register!) */
     movi    a8, ROM_S3_PHY_GET_ROMFUNCS; callx8 a8
     mov     a7, a10
@@ -665,67 +673,14 @@ hal_wifi_init:
     l32i    a5, a4, 0; movi a6, 0xFFFDFFFF; and a5, a5, a6; s32i a5, a4, 0; memw
     l32i    a5, a4, 0; movi a6, 0x00020000; or  a5, a5, a6; s32i a5, a4, 0; memw
 
-    /* Set I2C_MST0_MASK (0x6000E048 bits 16:4 = 0x1FE00, from ram_get_i2c_hostid)
-     * so hostid=0 reaches blocks 102/106 and hostid=1 reaches blocks 98/99/100/103/107! */
-    movi    a4, 0x6000E048
-    l32i    a5, a4, 0; movi a6, 0xFFFE000F; and a5, a5, a6
-    movi    a6, 0x0001FE00; or a5, a5, a6; s32i a5, a4, 0; memw
-
-    /* Explicit RFRX (block 107, hostid=1), RFPLL (98,1), SDM (99,1), ULP (100,1), BBTOP (103,1) */
-    l32i    a6, a7, 0x190                   /* rom_i2c_writeReg */
-    /* Block 107 (I2C_RFRX: LNA + Mixer + PA bias, hostid=1!) from ram_phy_i2c_init1 */
-    movi    a10, 107; movi a11, 1; movi a12, 1;  movi a13, 27;   callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 2;  movi a13, 95;   callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 3;  movi a13, 8;    callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 4;  movi a13, 164;  callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 5;  movi a13, 10;   callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 6;  movi a13, 8;    callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 7;  movi a13, 95;   callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 8;  movi a13, 10;   callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 10; movi a13, 116;  callx8 a6
-    movi    a10, 107; movi a11, 1; movi a12, 11; movi a13, 5;    callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 3;  movi a13, 127;  callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 8;  movi a13, 0;    callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 10; movi a13, 0xF0; callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 9;  movi a13, 2;    callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 4;  movi a13, 63;   callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 0;  movi a13, 0xA8; callx8 a6
-    movi    a10, 99;  movi a11, 1; movi a12, 1;  movi a13, 0xF3; callx8 a6
-    movi    a10, 100; movi a11, 1; movi a12, 8;  movi a13, 0x94; callx8 a6
-    movi    a10, 100; movi a11, 1; movi a12, 4;  movi a13, 68;   callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 2;  movi a13, 38;   callx8 a6
-
-    /* bias_reg_set(1): power up analog RF bias via internal I2C block 106 (hostid=0) */
-    l32i    a6, a7, 0x190                   /* rom_chip_i2c_writeReg */
-    movi    a10, 106; movi a11, 0; movi a12, 0; movi a13, 252; callx8 a6
-    movi    a10, 106; movi a11, 0; movi a12, 1; movi a13, 124; callx8 a6
+    /* Restore analog RF/RFPLL/SDM/ULP/BBTOP I2C registers + bias_reg_set(1) + init2 */
+    call8   _s3_wifi_i2c_rf_cfg
 
     /* i2c_bbpll_set: configure BBPLL dividers via block 102 (hostid=0, preserve USB bit!) */
     l32i    a5, a7, 0x198                   /* rom_chip_i2c_writeReg_Mask */
     movi    a10, 102; movi a11, 0; movi a12, 9;  movi a13, 3; movi a14, 2; movi a15, 3; callx8 a5
     movi    a10, 102; movi a11, 0; movi a12, 9;  movi a13, 5; movi a14, 4; movi a15, 2; callx8 a5
     movi    a10, 102; movi a11, 0; movi a12, 10; movi a13, 1; movi a14, 0; movi a15, 1; callx8 a5
-
-    /* phy_i2c_init2: analog RX/TX filter & LNA bias via block 103 (hostid=1, preserve reset RC caps!) */
-    movi    a10, 103; movi a11, 1; movi a12, 36; movi a13, 72;  callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 40; movi a13, 72;  callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 37; movi a13, 8;   callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 41; movi a13, 8;   callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 44; movi a13, 136; callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 48; movi a13, 136; callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 45; movi a13, 136; callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 49; movi a13, 136; callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 52; movi a13, 17;  callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 53; movi a13, 17;  callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 54; movi a13, 0;   callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 55; movi a13, 0;   callx8 a6
-    movi    a10, 103; movi a11, 1; movi a12, 56; movi a13, 255; callx8 a6
-    l32i    a5, a7, 0x198                   /* rom_i2c_writeReg_Mask */
-    movi    a10, 103; movi a11, 1; movi a12, 2;  movi a13, 3; movi a14, 2; movi a15, 1; callx8 a5
-    /* RFPLL VCO bias/band enable (end of phy_i2c_init2: block 98 regs 0, 11, 2!) */
-    movi    a10, 98;  movi a11, 1; movi a12, 0;  movi a13, 168; callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 11; movi a13, 72;  callx8 a6
-    movi    a10, 98;  movi a11, 1; movi a12, 2;  movi a13, 136; callx8 a6
     /* Checkpoint [3]: after phy_i2c_init1 + bias + i2c_bbpll_set + phy_i2c_init2 */
     movi    a10, 102; movi a11, 1; movi a12, 3
     movi    a8, 0x40005D48; callx8 a8
@@ -1273,10 +1228,78 @@ hal_wifi_tx_raw:
     .size hal_wifi_tx_raw, .-hal_wifi_tx_raw
 
 /* ============================================================================
+ * _s3_wifi_i2c_rf_cfg(void)
+ *   Shared helper called by hal_wifi_init and hal_wifi_rf_wake to configure
+ *   I2C_MST0_MASK and all analog RF/RFPLL/SDM/ULP/BBTOP + bias_reg_set(1)
+ *   registers after powering up RTC_CNTL_ANA_CONF RF rails.
+ * ============================================================================ */
+    .section .text._s3_wifi_i2c_rf_cfg, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _s3_wifi_i2c_rf_cfg, @function
+_s3_wifi_i2c_rf_cfg:
+    entry   sp, 32
+    /* Set I2C_MST0_MASK (0x6000E048 bits 16:4 = 0x1FE00, from ram_get_i2c_hostid) */
+    movi    a4, 0x6000E048
+    l32i    a5, a4, 0; movi a6, 0xFFFE000F; and a5, a5, a6
+    movi    a6, 0x0001FE00; or a5, a5, a6; s32i a5, a4, 0; memw
+
+    movi    a4, g_s3_phy_funs
+    l32i    a7, a4, 0
+    l32i    a6, a7, 0x190                   /* rom_chip_i2c_writeReg */
+    /* Block 107 (I2C_RFRX: LNA + Mixer + PA bias, hostid=1) */
+    movi    a10, 107; movi a11, 1; movi a12, 1;  movi a13, 27;   callx8 a6
+    movi    a10, 107; movi a11, 1; movi a12, 2;  movi a13, 95;   callx8 a6
+    movi    a10, 107; movi a11, 1; movi a12, 3;  movi a13, 8;    callx8 a6
+    movi    a10, 107; movi a11, 1; movi a12, 4;  movi a13, 164;  callx8 a6
+    movi    a10, 107; movi a11, 1; movi a12, 5;  movi a13, 10;   callx8 a6
+    movi    a10, 107; movi a11, 1; movi a12, 6;  movi a13, 8;    callx8 a6
+    movi    a10, 107; movi a11, 1; movi a12, 7;  movi a13, 95;   callx8 a6
+    movi    a10, 107; movi a11, 1; movi a12, 8;  movi a13, 10;   callx8 a6
+    movi    a10, 107; movi a11, 1; movi a12, 10; movi a13, 116;  callx8 a6
+    movi    a10, 107; movi a11, 1; movi a12, 11; movi a13, 5;    callx8 a6
+    /* RFPLL (98), SDM (99), ULP (100), BBTOP (103) */
+    movi    a10, 98;  movi a11, 1; movi a12, 3;  movi a13, 127;  callx8 a6
+    movi    a10, 98;  movi a11, 1; movi a12, 8;  movi a13, 0;    callx8 a6
+    movi    a10, 98;  movi a11, 1; movi a12, 10; movi a13, 0xF0; callx8 a6
+    movi    a10, 98;  movi a11, 1; movi a12, 9;  movi a13, 2;    callx8 a6
+    movi    a10, 98;  movi a11, 1; movi a12, 4;  movi a13, 63;   callx8 a6
+    movi    a10, 98;  movi a11, 1; movi a12, 0;  movi a13, 0xA8; callx8 a6
+    movi    a10, 99;  movi a11, 1; movi a12, 1;  movi a13, 0xF3; callx8 a6
+    movi    a10, 100; movi a11, 1; movi a12, 8;  movi a13, 0x94; callx8 a6
+    movi    a10, 100; movi a11, 1; movi a12, 4;  movi a13, 68;   callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 2;  movi a13, 38;   callx8 a6
+    /* bias_reg_set(1): power up analog RF bias via block 106 (hostid=0) */
+    movi    a10, 106; movi a11, 0; movi a12, 0;  movi a13, 252;  callx8 a6
+    movi    a10, 106; movi a11, 0; movi a12, 1;  movi a13, 124;  callx8 a6
+    /* phy_i2c_init2: analog RX/TX filter & LNA bias via block 103 + RFPLL VCO */
+    movi    a10, 103; movi a11, 1; movi a12, 36; movi a13, 72;   callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 40; movi a13, 72;   callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 37; movi a13, 8;    callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 41; movi a13, 8;    callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 44; movi a13, 136;  callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 48; movi a13, 136;  callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 45; movi a13, 136;  callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 49; movi a13, 136;  callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 52; movi a13, 17;   callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 53; movi a13, 17;   callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 54; movi a13, 0;    callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 55; movi a13, 0;    callx8 a6
+    movi    a10, 103; movi a11, 1; movi a12, 56; movi a13, 255;  callx8 a6
+    l32i    a5, a7, 0x198                   /* rom_chip_i2c_writeReg_Mask */
+    movi    a10, 103; movi a11, 1; movi a12, 2;  movi a13, 3; movi a14, 2; movi a15, 1; callx8 a5
+    movi    a10, 98;  movi a11, 1; movi a12, 0;  movi a13, 168;  callx8 a6
+    movi    a10, 98;  movi a11, 1; movi a12, 11; movi a13, 72;   callx8 a6
+    movi    a10, 98;  movi a11, 1; movi a12, 2;  movi a13, 136;  callx8 a6
+    retw.n
+    .size _s3_wifi_i2c_rf_cfg, .-_s3_wifi_i2c_rf_cfg
+
+/* ============================================================================
  * void hal_wifi_rf_sleep(void) / void hal_wifi_rf_wake(u32 ch)
- *   Fast ESP32-S3 Modem-Sleep: powers down analog RF/FE XPD (0x600061C0=0x5555),
- *   WMAC RX & PHY/BB clocks (~90% Wi-Fi RF power reduction) while preserving
- *   all WMAC DMA/filter/gain/PBUS state and USB 48 MHz clock!
+ *   Deep ESP32-S3 Modem-Sleep: powers down analog RF/FE XPD (0x600061C0=0x5555),
+ *   bias_reg_set(0), BBTOP (103[2]=6), RTC_CNTL_ANA_CONF RF rails (0xD8000000),
+ *   WMAC/PHY clocks, and drops CPU/APB to 40 MHz XTAL while preserving WMAC DMA,
+ *   SAR_I2C_PU (TSENS/ADC), and USB 48 MHz BBPLL!
  * ============================================================================ */
     .section .text.hal_wifi_rf_sleep, "ax", @progbits
     .align 4
@@ -1304,12 +1327,25 @@ hal_wifi_rf_sleep:
     and     a4, a4, a5
     s32i    a4, a3, S3_WMAC_RX_CTRL
     memw
-    /* Force FE TX/RX off & power down analog RF/FE XPD (0x600061C0 bits 15:0 = 0x5555) */
+    /* Force FE TX/RX off & power down analog RF/FE XPD (0x600061C0 = 0x5555),
+     * bias_reg_set(0) (106[0..1]=119), BBTOP clock off (103[2]=6), and
+     * RTC_CNTL_ANA_CONF RF rails (clear PLL/CKGEN/RFRX/TXRF = 0xD8000000, keep SAR!) */
     movi    a4, 0x60006110
     l32i    a5, a4, 0; movi a6, 0x0300; or a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x600061C0
     l32i    a5, a4, 0; movi a6, 0xFFFF0000; and a5, a5, a6
     movi    a6, 0x5555; or a5, a5, a6; s32i a5, a4, 0
+    movi    a8, ROM_S3_I2C_WRITE_REG
+    movi    a10, 106; movi a11, 0; movi a12, 0; movi a13, 119; callx8 a8
+    movi    a8, ROM_S3_I2C_WRITE_REG
+    movi    a10, 106; movi a11, 0; movi a12, 1; movi a13, 119; callx8 a8
+    movi    a8, ROM_S3_I2C_WRITE_REG
+    movi    a10, 103; movi a11, 1; movi a12, 2; movi a13, 6;   callx8 a8
+    movi    a4, 0x60008034                  /* RTC_CNTL_ANA_CONF */
+    l32i    a5, a4, 0
+    movi    a6, 0x27FFFFFF                  /* ~0xD8000000: keep SAR_I2C_PU(22) & POR(19) */
+    and     a5, a5, a6
+    s32i    a5, a4, 0
     /* Put WMAC clock domain to sleep & gate PHY/BB clocks (0x0078078F) */
     movi    a4, 0x60033D14
     l32i    a5, a4, 0; movi a6, -3; and a5, a5, a6; s32i a5, a4, 0
@@ -1319,6 +1355,10 @@ hal_wifi_rf_sleep:
     and     a4, a4, a5
     s32i    a4, a3, S3_APB_WIFI_CLK_EN
     memw
+    /* Drop CPU/APB to 40 MHz XTAL while Wi-Fi sleeps (keeps USB BBPLL alive) */
+    movi    a8, hal_cpu_set_xtal40
+    beqz    a8, .Ls3slp_done
+    callx8  a8
 .Ls3slp_done:
     retw.n
     .size hal_wifi_rf_sleep, .-hal_wifi_rf_sleep
@@ -1333,14 +1373,32 @@ hal_wifi_rf_wake:
     entry   sp, 32
     movi    a4, g_s3_wifi_up; l32i a4, a4, 0
     beqz    a4, .Ls3wk_done
+    /* Raise CPU/APB back to 80 MHz PLL before waking WMAC/PHY */
+    movi    a8, hal_cpu_set_pll80
+    beqz    a8, 1f
+    callx8  a8
+1:
     /* Re-enable Wi-Fi/PHY clocks */
     movi    a3, S3_APB_CTRL
     l32i    a4, a3, S3_APB_WIFI_CLK_EN
     movi    a5, 0x00FB9FCF
     or      a4, a4, a5
     s32i    a4, a3, S3_APB_WIFI_CLK_EN
+    /* Power up RTC_CNTL_ANA_CONF RF rails + open I2C XPD + 20us settle */
+    movi    a4, 0x60008034
+    l32i    a5, a4, 0
+    movi    a6, 0xFFFBFFFF                  /* clear I2C_RESET_POR_FORCE_PD(18) */
+    and     a5, a5, a6
+    movi    a6, 0xF8080000                  /* set PLL/CKGEN/RFRX/TXRF + POR_PU */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    movi    a4, 0x60008000                  /* RTC_CNTL_OPTIONS0 |= BB_I2C_FORCE_PU */
+    l32i    a5, a4, 0; movi a6, 0x80; or a5, a5, a6; s32i a5, a4, 0
     memw
-    /* Power up analog RF/FE XPD (0x600061C0 bits 15:0 = 0x0000) + 50us settle */
+    movi    a10, 20; movi a8, ROM_S3_ETS_DELAY_US; callx8 a8
+    movi    a10, 1;  movi a8, ROM_S3_OPEN_I2C_XPD; callx8 a8
+    /* Restore all RF/RFPLL/BBTOP I2C registers + bias_reg_set(1) + XPD ON */
+    call8   _s3_wifi_i2c_rf_cfg
     movi    a4, 0x600061C0
     l32i    a5, a4, 0; movi a6, 0xFFFF0000; and a5, a5, a6; s32i a5, a4, 0
     memw
@@ -1379,9 +1437,18 @@ hal_wifi_rf_wake:
     .type hal_wifi_deinit, @function
 hal_wifi_deinit:
     entry   sp, 32
-    call8   hal_wifi_rf_sleep
+    movi    a4, g_s3_wifi_up; l32i a4, a4, 0
+    beqz    a4, .Ls3de_done
+    movi    a3, S3_APB_CTRL
+    l32i    a4, a3, S3_APB_WIFI_CLK_EN
+    movi    a5, 0x00FB9FCF
+    or      a4, a4, a5
+    s32i    a4, a3, S3_APB_WIFI_CLK_EN
+    memw
     movi    a8, ROM_S3_PHY_CLOSE_RF;    callx8 a8
+    call8   hal_wifi_rf_sleep
     movi    a3, g_s3_wifi_up; movi a4, 0; s32i a4, a3, 0
+.Ls3de_done:
     retw.n
     .size hal_wifi_deinit, .-hal_wifi_deinit
 

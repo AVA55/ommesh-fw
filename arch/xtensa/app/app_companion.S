@@ -989,10 +989,14 @@ app_main:
     /* Stream pending CMD_GET_CONTACTS frames when serial RX idle */
     movi    a10, g_out_frame
     call8   mc_companion_poll_iter_frame
-    beqz    a10, .Lcomp_loop
+    beqz    a10, .Lcomp_do_idle
     mov     a11, a10
     movi    a10, g_out_frame
     call8   hal_serial_write
+    j       .Lcomp_loop
+.Lcomp_do_idle:
+    movi    a10, 16
+    call8   hal_idle_ms
     j       .Lcomp_loop
 
 .Lcomp_got_byte:

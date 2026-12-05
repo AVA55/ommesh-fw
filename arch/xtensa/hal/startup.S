@@ -25,6 +25,99 @@ g_esp_app_desc:
     .space 32                       /* app_elf_sha256[32] */
     .space 80                       /* min/max efuse + reserv2 */
 
+    .section .iram0.vectors, "ax", @progbits
+    .balign 1024
+    .global _xt_vecbase
+_xt_vecbase:
+    .org    0x000
+    s32e    a0, a5, -16
+    s32e    a1, a5, -12
+    s32e    a2, a5,  -8
+    s32e    a3, a5,  -4
+    rfwo
+
+    .org    0x040
+    l32e    a0, a5, -16
+    l32e    a1, a5, -12
+    l32e    a2, a5,  -8
+    l32e    a3, a5,  -4
+    rfwu
+
+    .org    0x080
+    s32e    a0, a9, -16
+    l32e    a0, a1, -12
+    s32e    a1, a9, -12
+    s32e    a2, a9,  -8
+    s32e    a3, a9,  -4
+    s32e    a4, a0, -32
+    s32e    a5, a0, -28
+    s32e    a6, a0, -24
+    s32e    a7, a0, -20
+    rfwo
+
+    .org    0x0C0
+    l32e    a0, a9, -16
+    l32e    a1, a9, -12
+    l32e    a2, a9,  -8
+    l32e    a7, a1, -12
+    l32e    a3, a9,  -4
+    l32e    a4, a7, -32
+    l32e    a5, a7, -28
+    l32e    a6, a7, -24
+    l32e    a7, a7, -20
+    rfwu
+
+    .org    0x100
+    s32e    a0,  a13, -16
+    l32e    a0,  a1,  -12
+    s32e    a1,  a13, -12
+    s32e    a2,  a13,  -8
+    s32e    a3,  a13,  -4
+    s32e    a4,  a0,  -48
+    s32e    a5,  a0,  -44
+    s32e    a6,  a0,  -40
+    s32e    a7,  a0,  -36
+    s32e    a8,  a0,  -32
+    s32e    a9,  a0,  -28
+    s32e    a10, a0,  -24
+    s32e    a11, a0,  -20
+    rfwo
+
+    .org    0x140
+    l32e    a0,  a13, -16
+    l32e    a1,  a13, -12
+    l32e    a2,  a13,  -8
+    l32e    a11, a1,  -12
+    l32e    a3,  a13,  -4
+    l32e    a4,  a11, -48
+    l32e    a5,  a11, -44
+    l32e    a6,  a11, -40
+    l32e    a7,  a11, -36
+    l32e    a8,  a11, -32
+    l32e    a9,  a11, -28
+    l32e    a10, a11, -24
+    l32e    a11, a11, -20
+    rfwu
+
+    /* Minimal Level-1 TIMER0 wakeup handlers for waiti 0 (Kernel + User mode) */
+    .org    0x300
+    wsr     a2, excsave1
+    movi    a2, 0
+    wsr     a2, intenable
+    wsr     a2, ccompare0
+    rsync
+    rsr     a2, excsave1
+    rfe
+
+    .org    0x340
+    wsr     a2, excsave1
+    movi    a2, 0
+    wsr     a2, intenable
+    wsr     a2, ccompare0
+    rsync
+    rsr     a2, excsave1
+    rfe
+
     .section .iram0.text, "ax"
     .align 4
     .global _start
@@ -34,6 +127,8 @@ _start:
     entry   sp, 16
     movi    a0, 0                   /* terminate call backtrace */
     wsr     a0, intenable
+    movi    a8, _xt_vecbase
+    wsr     a8, vecbase
     rsync
 
     /* Set initial stack pointer in DRAM (0x3FCE0000 - 32B save area) */
@@ -74,8 +169,11 @@ _start:
     movi    a8, 0x400018C0          /* Cache_Resume_DCache */
     callx8  a8
 
-    /* Disable boot watchdogs, start SYSTIMER, then arm 20s TIMG0 safety WDT */
+    /* Disable boot watchdogs, start SYSTIMER, lower CPU clock to 80 MHz + enable waiti gating,
+     * then arm 20s TIMG0 safety WDT */
     movi    a8, hal_wdt_disable
+    callx8  a8
+    movi    a8, hal_cpu_power_init
     callx8  a8
     movi    a8, hal_wdt_arm_20s
     callx8  a8

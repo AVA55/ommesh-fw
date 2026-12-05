@@ -265,7 +265,7 @@ mc_wifi_rt_poll:
     j       .Lwrp_active_poll
 .Lwrp_slp_chk:
     movi    a9, g_wifi_ps_ms; l32i a8, a9, 0; sub a8, a2, a8
-    movi    a10, 450; bltu a8, a10, .Lwrp_z_raw
+    movi    a10, 1500; bltu a8, a10, .Lwrp_z_raw
     mov     a10, a2; movi a11, 1; call8 _wrt_ps_wake
     j       .Lwrp_rx
 
@@ -538,7 +538,6 @@ mc_wifi_rt_poll:
 
 .Lwrp_ev:
     bnei    a4, 1, .Lwrp_chk_en
-    movi    a8, g_wifi_ps_ms; s32i a2, a8, 0
     movi    a8, g_wifi_eth_cnt; l32i a9, a8, 0; addi a9, a9, 1; s32i a9, a8, 0
     movi    a8, g_wifi_app_rx; s32i a8, sp, 0
     addi    a8, sp, 28;        s32i a8, sp, 4
@@ -548,7 +547,12 @@ mc_wifi_rt_poll:
     call8   mc_net_rx_eth
     mov     a4, a10
 
-    l32i    a12, sp, 24; beqz a12, .Lwrp_app
+    /* Reset PS idle dwell ONLY on our own reply or app payload (ignore LAN broadcasts!) */
+    l32i    a12, sp, 24
+    bnez    a4, 1f
+    beqz    a12, .Lwrp_app
+1:  movi    a8, g_wifi_ps_ms; s32i a2, a8, 0
+    beqz    a12, .Lwrp_app
     mov     a10, a3; movi a11, g_wifi_eth_tx; movi a13, g_wifi_tx802; movi a14, 1600
     call8   mc_wifi_wrap_data
     beqz    a10, .Lwrp_app
@@ -604,7 +608,7 @@ mc_wifi_rt_poll:
     bnez    a8, 1f
     s32i    a2, a9, 0; j .Lwrp_z_raw
 1:  sub     a8, a2, a8
-    movi    a10, 150; bltu a8, a10, .Lwrp_z_raw
+    movi    a10, 60; bltu a8, a10, .Lwrp_z_raw
     /* Notify AP (Null-Data PM=1), allow HW TX+ACK (6ms), then power down RF/PHY/WMAC */
     movi    a10, 1; call8 _wrt_send_null
     movi    a8, hal_delay_ms; beqz a8, 2f; movi a10, 6; callx8 a8
@@ -632,6 +636,19 @@ mc_wifi_rt_get_ip:
 mc_wifi_rt_get_state:
     entry   sp, 16
     movi    a3, g_wifi_mac; l8ui a2, a3, WIFI_OFF_STATE; retw.n
+
+    .align 4
+    .literal_position
+    .globl mc_wifi_rt_is_awake
+    .type mc_wifi_rt_is_awake, @function
+mc_wifi_rt_is_awake:
+    entry   sp, 16
+    movi    a2, 0
+    movi    a3, g_wifi_active; l32i a4, a3, 0; beqz a4, 1f
+    movi    a3, g_wifi_ps_asleep; l32i a4, a3, 0; bnez a4, 1f
+    movi    a2, 1
+1:  retw.n
+    .size mc_wifi_rt_is_awake, .-mc_wifi_rt_is_awake
 
     .align 4
     .literal_position

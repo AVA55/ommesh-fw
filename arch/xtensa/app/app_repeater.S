@@ -720,6 +720,7 @@ app_main:
 .Lrep_wifi_poll:
     l32i    a10, a4, NODE_OFF_UPTIME_MS
     call8   mc_wifi_rt_poll
+    s32i    a10, sp, 4              /* remember whether Wi-Fi RX had activity */
     movi    a8, g_ota_confirmed
     l32i    a9, a8, 0
     bnez    a9, .Lrep_ota_cfm_done
@@ -928,8 +929,22 @@ app_main:
     movi    a10, g_rptr_ts_tx_pkt; movi a11, g_rf_buf; call8 mc_packet_encode
     blti    a10, 1, 1f
     mov     a11, a10; movi a10, g_rf_buf; call8 sx1262_tx
+    .weak   mc_wifi_rt_is_awake
 1:  call8   hal_serial_read_byte
-    bltz    a10, .Lrep_loop
+    bgez    a10, .Lrep_has_serial
+    l32i    a8, sp, 4               /* skip waiti if Wi-Fi just processed RX */
+    bnez    a8, .Lrep_loop
+    movi    a10, 20
+    movi    a8, mc_wifi_rt_is_awake
+    beqz    a8, 2f
+    callx8  a8
+    beqz    a10, 3f
+    movi    a10, 2
+    j       2f
+3:  movi    a10, 20
+2:  call8   hal_idle_ms
+    j       .Lrep_loop
+.Lrep_has_serial:
 
     /* Check active '<' binary frame state first */
     movi    a8, g_bin_len
