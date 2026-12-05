@@ -71,13 +71,13 @@
 .equ PIN_BOOT,                  9
 
 .section .rodata.app_repeater, "a", @progbits
-.Lrep_banner:       .ascii "\r\nMeshCore ASM Repeater v1.18.0-asm (XIAO ESP32-C6 + LR2021)\r\n"
+.Lrep_banner:       .ascii "\r\nMeshCore ASM Repeater v1.19.0-asm (XIAO ESP32-C6 + LR2021)\r\n"
 .Lrep_banner_end:
 .Lrep_default_name: .asciz "XIAO-C6-Rptr"
 .Lrep_admin_pass:   .asciz "password"
 .Lrep_fw_brand:     .asciz "meshcore-asm"
 .Lrep_model_str:    .asciz "Xiao-C6"
-.Lrep_ver_str:      .asciz "v1.18.0-asm"
+.Lrep_ver_str:      .asciz "v1.19.0-asm"
 .Lrep_crlf:         .ascii "\r\n"
 
 .Lrep_cmd_room_dot: .ascii "room."

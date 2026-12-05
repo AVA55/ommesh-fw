@@ -109,7 +109,7 @@ g_esp_ota_reboot_req:       .word 0
     .section .rodata
     .align 4
 .Lesp_fw_ver_str:
-    .asciz "v1.18.0-asm"
+    .asciz "v1.19.0-asm"
 .equ ESP_LBL_VER_LEN, 11
 
     .align 4

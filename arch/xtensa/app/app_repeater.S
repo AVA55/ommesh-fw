@@ -47,11 +47,11 @@
 
     .section .rodata
     .align 4
-.Lrep_banner:   .ascii "\r\nMeshCore-ASM Xtensa Repeater v1.18.0-asm (Phase 2) ready\r\n"
+.Lrep_banner:   .ascii "\r\nMeshCore-ASM Xtensa Repeater v1.19.0-asm (Phase 2) ready\r\n"
 .equ REP_BANNER_LEN, 60
 .Lrep_crlf:     .ascii "\r\n"
 .Lrep_fw_brand: .asciz "meshcore-asm"
-.Lrep_fw_ver:   .asciz "v1.18.0-asm"
+.Lrep_fw_ver:   .asciz "v1.19.0-asm"
 .Lrep_jwt_aud:  .asciz "mqtt.letsmesh.net"
 .Lrep_mq_topic: .ascii "meshcore/status"
 .Lrep_fw_ble:   .ascii "fw ble"
@@ -1033,7 +1033,7 @@ app_main:
     addi    a9, a9, 1
     addi    a10, a10, -1
     j       3b
-4:  /* Copy "v1.18.0-asm" at +60 */
+4:  /* Copy "v1.19.0-asm" at +60 */
     movi    a8, .Lrep_fw_ver
     addi    a9, a7, 60
     movi    a10, 11

@@ -169,7 +169,7 @@ mc_mcrs_elf_meta:
     .word 0                         /* release counter */
     .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_BLE_OTA | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
     .byte 11
-    .ascii "v1.18.0-asm"
+    .ascii "v1.19.0-asm"
     .byte 0
 
     .section .rodata.ota_consts, "a", %progbits
@@ -185,8 +185,8 @@ mc_mcrs_meta:
     .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_BLE_OTA | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
     .byte 11
 .Lota_ver_str:
-    .asciz "v1.18.0-asm"
-    .equ OTA_VER_STR_LEN, 12                    /* "v1.18.0-asm\0" */
+    .asciz "v1.19.0-asm"
+    .equ OTA_VER_STR_LEN, 12                    /* "v1.19.0-asm\0" */
 
     .balign 4
 .Lnrf_trailer_magic:

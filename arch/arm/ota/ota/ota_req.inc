@@ -80,7 +80,7 @@ mc_ota_handle_req:
     bl      ota_write_u32
     adds    r7, r7, #4
 
-    /* version string "v1.18.0-asm\0" */
+    /* version string "v1.19.0-asm\0" */
     ldr     r0, =.Lota_ver_str
     movs    r1, #OTA_VER_STR_LEN
 .Linfo_ver_cp:

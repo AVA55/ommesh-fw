@@ -6,7 +6,7 @@
 
 # 🦊 OMCASM — Open MeshCore in Pure Assembly
 
-**Полная прошивка [MeshCore v1.18](https://github.com/meshcore-dev/MeshCore) / [meshcore-rs v0.9.0-dev.28](https://github.com/cm4ker/meshcore-rs), реализованная с нуля на чистом ассемблере сразу под 3 процессорные архитектуры и 10 аппаратных плат.**
+**Полная прошивка [MeshCore v1.19](https://github.com/meshcore-dev/MeshCore) / [meshcore-rs v0.9.0-dev.28](https://github.com/cm4ker/meshcore-rs), реализованная с нуля на чистом ассемблере сразу под 3 процессорные архитектуры и 10 аппаратных плат.**
 
 [![Pure Assembly](https://img.shields.io/badge/Language-100%25_Pure_Assembly-00d8ff?style=for-the-badge&logo=assemblyscript&logoColor=white)](#архитектура-и-структура-исходников)
 [![Zero C/C++/Rust](https://img.shields.io/badge/C_%2F_C%2B%2B_%2F_Rust-0_Lines-ff5f56?style=for-the-badge)](#архитектура-и-структура-исходников)
@@ -23,7 +23,7 @@
 
 ## ✨ Зачем и что это такое?
 
-**OMCASM** — это бескомпромиссный bare-metal порт [meshcore-rs](https://github.com/cm4ker/meshcore-rs) (**v0.9.0-dev.28**, полностью совместимый по радиоэфиру, флеш-разделам `MCRS` и USB/BLE-протоколу v14 с сетью **MeshCore v1.18**), в котором **нет ни одной строчки C, C++, Rust или сторонних рантайм-библиотек**:
+**OMCASM** — это бескомпромиссный bare-metal порт [meshcore-rs](https://github.com/cm4ker/meshcore-rs) (**v0.9.0-dev.28**, полностью совместимый по радиоэфиру, флеш-разделам `MCRS` и USB/BLE-протоколу v14 с сетью **MeshCore v1.19**), в котором **нет ни одной строчки C, C++, Rust или сторонних рантайм-библиотек**:
 
 - **Никакого HAL-блоата и аллокаторов кучи:** прямое управление регистрами периферии (`USBD`, `SPIM` EasyDMA, `TWIM`, `SAADC`, `NVMC`, `QSPI`, `RNG`, `RTC`, `WDT`, `ST7735`, `SSD1306`) и детерминированные таблицы фиксированного размера в SRAM.
 - **52–55 КБ на всю прошивку целиком** — включая криптографию `Ed25519`/`X25519`/`P-256`/`AES-128`/`SHA-256`/`SHA-512`, стек `BLE LESC`, дельта-обновления `OTA (bsdiff40 + zlib)`, `Room Server`, `MQTT/WebSocket/JWT`, драйверы `SX1262`/`LR2021`, датчики `CayenneLPP` и русский графический интерфейс!

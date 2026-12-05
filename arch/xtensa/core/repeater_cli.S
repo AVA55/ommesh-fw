@@ -41,7 +41,7 @@ g_rptr_screen_dirty:.space 1
     .section .rodata
     .align 4
 .Lstr_ver:          .asciz "ver"
-.Lstr_ver_resp:     .asciz "v1.18.0-asm"
+.Lstr_ver_resp:     .asciz "v1.19.0-asm"
 .Lstr_get_name:     .asciz "get name"
 .Lstr_set_name:     .asciz "set name "
 .Lstr_get_radio:    .asciz "get radio"
@@ -88,8 +88,8 @@ g_rptr_screen_dirty:.space 1
 .Lstr_set_af:       .asciz "set af "
 .Lstr_get_af:       .asciz "get af"
 
-.Lstr_mcrs_resp:    .asciz "> MCRS v3 (v1.18.0-asm local, esp32s3/repeater, caps 0x3ffff)"
-.Lstr_fw_resp:      .asciz "> v1.18.0-asm (trial: none)"
+.Lstr_mcrs_resp:    .asciz "> MCRS v3 (v1.19.0-asm local, esp32s3/repeater, caps 0x3ffff)"
+.Lstr_fw_resp:      .asciz "> v1.19.0-asm (trial: none)"
 .Lstr_err_seen:     .asciz "Error: range is 160-512"
 
 .Lstr_gt_sp:        .asciz "> "

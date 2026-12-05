@@ -76,7 +76,7 @@
 .weak mc_seen_check_add
 
 .section .rodata.mcrs_ext, "a", @progbits
-.Lmcrs_ver_str:     .ascii "v1.18.0-asm"
+.Lmcrs_ver_str:     .ascii "v1.19.0-asm"
 .Lmcrs_ver_end:
 
 .section .bss.mcrs_ext, "aw", @nobits
@@ -267,7 +267,7 @@ mc_mcrs_handle_cmd:
     srli    t1, t0, 24
     sb      t1, 12(s3)
 
-    /* ver_len = 11 + "v1.18.0-asm" */
+    /* ver_len = 11 + "v1.19.0-asm" */
     li      t0, (.Lmcrs_ver_end - .Lmcrs_ver_str)
     sb      t0, 13(s3)
     la      t1, .Lmcrs_ver_str

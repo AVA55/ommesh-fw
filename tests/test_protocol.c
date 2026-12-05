@@ -196,7 +196,7 @@ int test_main(void) {
     /* 9. Repeater CLI commands */
     init_test_node(MC_ADV_TYPE_REPEATER);
     u32 rlen = mc_repeater_cli(g_node, (const u8 *)"ver", 3, out, sizeof(out));
-    CHECK(rlen > 0 && t_strfind((const char *)out, rlen, "v1.18") >= 0, "cli_ver");
+    CHECK(rlen > 0 && t_strfind((const char *)out, rlen, "v1.19") >= 0, "cli_ver");
 
     rlen = mc_repeater_cli(g_node, (const u8 *)"set name NewRepeater", 20, out, sizeof(out));
     CHECK(rlen > 0, "cli_set_name");

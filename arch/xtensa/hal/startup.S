@@ -12,7 +12,7 @@ g_esp_app_desc:
     .word 0xABCD5432                /* magic_word */
     .word 0                         /* secure_version */
     .word 0, 0                      /* reserv1[2] */
-    .ascii "1.18.0-asm"             /* version[32] */
+    .ascii "1.19.0-asm"             /* version[32] */
     .space 22
     .ascii "meshcore-asm"           /* project_name[32] */
     .space 20

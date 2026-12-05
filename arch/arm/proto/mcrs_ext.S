@@ -416,7 +416,7 @@ mc_mcrs_handle_cmd:
     lsrs    r1, r0, #16; strb r1, [r7, #11]
     lsrs    r1, r0, #24; strb r1, [r7, #12]
 
-    /* Version string: len=11 + "v1.18.0-asm" at +13..+24 */
+    /* Version string: len=11 + "v1.19.0-asm" at +13..+24 */
     movs    r0, #11
     strb    r0, [r7, #13]
     ldr     r1, =.Ls_mcrs_ver
@@ -1328,4 +1328,4 @@ mc_dutycycle_allow:
     .size mc_dutycycle_allow, . - mc_dutycycle_allow
 
     .section .rodata
-.Ls_mcrs_ver:   .ascii "v1.18.0-asm"
+.Ls_mcrs_ver:   .ascii "v1.19.0-asm"

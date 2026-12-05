@@ -1,7 +1,7 @@
 /* ============================================================================
  * MeshCore Pure Assembly — Shared Protocol, Crypto, Radio & Struct Constants
  * Compatible with GNU as / LLVM integrated assembler across ARM, RV32, Xtensa.
- * Matches C:\projects\meshcore_rust (MeshCore v1.18 wire format).
+ * Matches C:\projects\meshcore_rust (MeshCore v1.19 wire format).
  * ============================================================================ */
 
 /* --- MeshCore Core Sizes --- */

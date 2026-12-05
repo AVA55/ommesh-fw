@@ -486,11 +486,11 @@ static void test_4_companion_v14_cmds(void) {
     cmd[0] = CMD_IMPORT_PRIVATE_KEY; memcpy(cmd + 1, t_out + 4, 64);
     send_cmd(t_node_a, cmd, 65); CHECK_EQ(t_out[3], RESP_CODE_OK, "t4_imp_prv_ok");
 
-    /* CMD_RUN_CLI_COMMAND (66): "01|ver" -> "01|v1.18.0-asm" */
+    /* CMD_RUN_CLI_COMMAND (66): "01|ver" -> "01|v1.19.0-asm" */
     cmd[0] = CMD_RUN_CLI_COMMAND; memcpy(cmd + 1, "01|ver", 6);
     CHECK(send_cmd(t_node_a, cmd, 7) >= 18, "t4_cli_len");
     CHECK_EQ(t_out[3], RESP_CODE_CLI_REPLY, "t4_cli_code");
-    CHECK_MEM(t_out + 4, "01|v1.18.0-asm", 14, "t4_cli_val");
+    CHECK_MEM(t_out + 4, "01|v1.19.0-asm", 14, "t4_cli_val");
 
     /* Screen mode custom vars & CLI (default auto=0, off=2, manual=1, on=0) */
     CHECK_EQ(g_comp_screen_mode, 0u, "t4_screen_def_auto");

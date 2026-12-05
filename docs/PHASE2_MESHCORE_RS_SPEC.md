@@ -86,7 +86,7 @@ Reuses `mc_aes128_expand_key` + `mc_aes128_encrypt_block` (NO duplicate AES S-bo
 
 ### 3.1 `mcrs_ext.S` (MCRS v3 + `0.9.0-dev.20..26` Protocol Bug Fixes)
 - **`mc_mcrs_handle_cmd(NodeState *n, const u8 *in, u32 in_len, u8 *out, u32 out_cap) -> u32 out_len`**
-  - Handles `0x70 0x00` (`SUB_INFO` — returns `MCRS_VERSION=3`, board ID `MCRS_BOARD_*`, role, release counter, caps bitmask, version string `"v1.18.0-asm"`),
+  - Handles `0x70 0x00` (`SUB_INFO` — returns `MCRS_VERSION=3`, board ID `MCRS_BOARD_*`, role, release counter, caps bitmask, version string `"v1.19.0-asm"`),
   - `0x70 0x01` (`SUB_SEND_PEER_DATA` — validates <= 150 B, builds `TXT_TYPE_PEER_DATA = 0x38` encrypted datagram),
   - `0x70 0x02` (`SUB_SYNC_PEER_DATA` — pops only tagged peer-data frames from offline queue, keeping `CMD_SYNC_NEXT_MESSAGE` compatible!),
   - `0x70 0x04` (`SUB_ACL_PAGE` — paginated `[total, returned, (6B pub prefix + 1B perm) x returned]`, #31!).

@@ -42,7 +42,7 @@
 
     .section .rodata
     .align 4
-.Lcomp_fw_ver:  .asciz "v1.18.0-asm"
+.Lcomp_fw_ver:  .asciz "v1.19.0-asm"
 
     /* OtaTargetVtable (44B) for ota.S (ESP32-S3 chip_id=0x0009) */
     .align 4

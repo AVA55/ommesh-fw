@@ -1551,6 +1551,6 @@ app_main:
 .Ls_reg_eu:
     .asciz "#Europe"
 .Ls_disp_comp:
-    .asciz "COMP v1.18-rs"
+    .asciz "COMP v1.19-rs"
 .Ls_banner_comp:
     .asciz "MeshCore Companion ASM Ready (BLE+OTA+MCRS)\r\n"

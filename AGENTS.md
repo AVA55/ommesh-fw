@@ -1,6 +1,6 @@
 # AGENTS.md — MeshCore Pure Assembly Guide
 
-This repository (`meshcore_asm`) is a **100% pure hand-written assembly** implementation of MeshCore (MeshCore-RS 0.9.0-dev.28 / v1.18 wire parity) across **3 CPU ISAs** (`arm`, `rv32`, `xtensa`) and **10 hardware boards**.
+This repository (`meshcore_asm`) is a **100% pure hand-written assembly** implementation of MeshCore (MeshCore-RS 0.9.0-dev.28 / v1.19 wire parity) across **3 CPU ISAs** (`arm`, `rv32`, `xtensa`) and **10 hardware boards**.
 
 ---
 

@@ -52,7 +52,7 @@
 .Ls_middot_sp:      .asciz " · "
 .Ls_lbl_id:         .asciz "ID узла"
 .Ls_lbl_fw:         .asciz "Сборка"
-.Ls_fw_passport:    .asciz "OMCASM v1.18"
+.Ls_fw_passport:    .asciz "OMCASM v1.19"
 .Ls_pusto:          .asciz "Пусто"
 .Ls_no_msgs:        .asciz "Нет сообщений"
 .Ls_gps_search:     .asciz "Поиск..."
