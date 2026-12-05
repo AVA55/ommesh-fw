@@ -514,9 +514,13 @@ hal_wifi_init:
     movi    a8, 0x40005D48; callx8 a8       /* rom_i2c_readReg(102,1,3) */
     movi    a4, g_s3_trace; s32i a10, a4, 0
 
-    /* 1. Enable APB_CTRL Wi-Fi + PHY + internal I2C clocks */
+    /* 1. Enable APB_CTRL Wi-Fi + PHY + internal I2C clocks (SYSTEM_WIFI_CLK_EN, no BT/SDIO!) */
     movi    a3, S3_APB_CTRL
-    movi    a4, -1
+    l32i    a4, a3, S3_APB_WIFI_CLK_EN
+    movi    a5, ~0x00003020                 /* clear I2C_EXT/unused/SDIO_HOST bits */
+    and     a4, a4, a5
+    movi    a5, 0x00FB9FCF                  /* SYSTEM_WIFI_CLK_EN */
+    or      a4, a4, a5
     s32i    a4, a3, S3_APB_WIFI_CLK_EN
     /* btbb_wifi_bb_cfg2: 0x60026010 |= 0x000F000B */
     l32i    a4, a3, 0x10
@@ -1269,6 +1273,103 @@ hal_wifi_tx_raw:
     .size hal_wifi_tx_raw, .-hal_wifi_tx_raw
 
 /* ============================================================================
+ * void hal_wifi_rf_sleep(void) / void hal_wifi_rf_wake(u32 ch)
+ *   Fast ESP32-S3 Modem-Sleep: powers down analog RF/FE XPD (0x600061C0=0x5555),
+ *   WMAC RX & PHY/BB clocks (~90% Wi-Fi RF power reduction) while preserving
+ *   all WMAC DMA/filter/gain/PBUS state and USB 48 MHz clock!
+ * ============================================================================ */
+    .section .text.hal_wifi_rf_sleep, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl hal_wifi_rf_sleep
+    .type hal_wifi_rf_sleep, @function
+hal_wifi_rf_sleep:
+    entry   sp, 32
+    movi    a4, g_s3_wifi_up; l32i a4, a4, 0
+    beqz    a4, .Ls3slp_done
+    /* Wait briefly for any in-flight TXQ0 frame (e.g. Null-Data PM=1) */
+    movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
+    movi    a9, 0xC0000000
+    movi    a5, 200000
+.Ls3slp_txw:
+    l32i    a6, a8, 0
+    bnone   a6, a9, .Ls3slp_txok
+    addi    a5, a5, -1
+    bnez    a5, .Ls3slp_txw
+.Ls3slp_txok:
+    /* Disable WMAC RX */
+    movi    a3, S3_WMAC_BASE
+    l32i    a4, a3, S3_WMAC_RX_CTRL
+    movi    a5, 0x7FFFFFFF
+    and     a4, a4, a5
+    s32i    a4, a3, S3_WMAC_RX_CTRL
+    memw
+    /* Force FE TX/RX off & power down analog RF/FE XPD (0x600061C0 bits 15:0 = 0x5555) */
+    movi    a4, 0x60006110
+    l32i    a5, a4, 0; movi a6, 0x0300; or a5, a5, a6; s32i a5, a4, 0
+    movi    a4, 0x600061C0
+    l32i    a5, a4, 0; movi a6, 0xFFFF0000; and a5, a5, a6
+    movi    a6, 0x5555; or a5, a5, a6; s32i a5, a4, 0
+    /* Put WMAC clock domain to sleep & gate PHY/BB clocks (0x0078078F) */
+    movi    a4, 0x60033D14
+    l32i    a5, a4, 0; movi a6, -3; and a5, a5, a6; s32i a5, a4, 0
+    movi    a3, S3_APB_CTRL
+    l32i    a4, a3, S3_APB_WIFI_CLK_EN
+    movi    a5, ~0x0078078F
+    and     a4, a4, a5
+    s32i    a4, a3, S3_APB_WIFI_CLK_EN
+    memw
+.Ls3slp_done:
+    retw.n
+    .size hal_wifi_rf_sleep, .-hal_wifi_rf_sleep
+
+    .section .text.hal_wifi_rf_wake, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl hal_wifi_rf_wake
+    .type hal_wifi_rf_wake, @function
+hal_wifi_rf_wake:
+    /* a2 = channel (1..13) */
+    entry   sp, 32
+    movi    a4, g_s3_wifi_up; l32i a4, a4, 0
+    beqz    a4, .Ls3wk_done
+    /* Re-enable Wi-Fi/PHY clocks */
+    movi    a3, S3_APB_CTRL
+    l32i    a4, a3, S3_APB_WIFI_CLK_EN
+    movi    a5, 0x00FB9FCF
+    or      a4, a4, a5
+    s32i    a4, a3, S3_APB_WIFI_CLK_EN
+    memw
+    /* Power up analog RF/FE XPD (0x600061C0 bits 15:0 = 0x0000) + 50us settle */
+    movi    a4, 0x600061C0
+    l32i    a5, a4, 0; movi a6, 0xFFFF0000; and a5, a5, a6; s32i a5, a4, 0
+    memw
+    movi    a10, 50; movi a8, ROM_S3_ETS_DELAY_US; callx8 a8
+    /* Wake WMAC domain (0x60033D14 |= 2, wait bit 0) */
+    movi    a4, 0x60033D14
+    l32i    a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0; memw
+    movi    a6, 50000
+.Ls3wk_w:
+    l32i    a5, a4, 0
+    bbsi    a5, 0, .Ls3wk_ch
+    addi    a6, a6, -1
+    bnez    a6, .Ls3wk_w
+.Ls3wk_ch:
+    /* Re-lock RFPLL, clear 0x60006110 force_off, and re-enable AGC on channel */
+    mov     a10, a2
+    call8   hal_wifi_set_channel
+    /* Re-enable WMAC RX */
+    movi    a3, S3_WMAC_BASE
+    l32i    a4, a3, S3_WMAC_RX_CTRL
+    movi    a5, 0x80000001
+    or      a4, a4, a5
+    s32i    a4, a3, S3_WMAC_RX_CTRL
+    memw
+.Ls3wk_done:
+    retw.n
+    .size hal_wifi_rf_wake, .-hal_wifi_rf_wake
+
+/* ============================================================================
  * void hal_wifi_deinit(void)
  * ============================================================================ */
     .section .text.hal_wifi_deinit, "ax", @progbits
@@ -1278,12 +1379,7 @@ hal_wifi_tx_raw:
     .type hal_wifi_deinit, @function
 hal_wifi_deinit:
     entry   sp, 32
-    movi    a3, S3_WMAC_BASE
-    l32i    a4, a3, S3_WMAC_RX_CTRL
-    movi    a5, 0x7FFFFFFF                  /* hal_mac_rx_disable: clear bit 31 */
-    and     a4, a4, a5
-    s32i    a4, a3, S3_WMAC_RX_CTRL
-    memw
+    call8   hal_wifi_rf_sleep
     movi    a8, ROM_S3_PHY_CLOSE_RF;    callx8 a8
     movi    a3, g_s3_wifi_up; movi a4, 0; s32i a4, a3, 0
     retw.n

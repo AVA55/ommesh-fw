@@ -42,6 +42,7 @@
 
     .weak g_ui_ota_src
     .weak hal_display_blit_1bit
+    .weak hal_radio_irq
     .weak g_rptr_ts_tx_ready
     .weak g_rptr_ts_tx_pkt
 
@@ -112,6 +113,7 @@ g_ble_ota_en:   .space 4
 g_ota_retries:  .space 4
 g_last_tel_ms:  .space 4
 g_last_ui_ms:   .space 4
+g_last_rf_ms:   .space 4
 g_sensor_out:   .space 16
 g_lpp_buf:      .space 64
 g_uplink_buf:   .space 384
@@ -695,7 +697,19 @@ app_main:
     call8   hal_esp_ota_confirm
 .Lrep_ota_cfm_done:
 
-    /* 1. Poll SX1262 for incoming LoRa frame */
+    /* 1. Poll SX1262 for incoming LoRa frame (DIO1-gated, 200ms safety fallback) */
+    movi    a8, hal_radio_irq
+    beqz    a8, .Lrep_do_rf_poll
+    callx8  a8
+    bnez    a10, .Lrep_do_rf_poll
+    movi    a8, g_last_rf_ms
+    l32i    a9, a8, 0
+    l32i    a10, a4, NODE_OFF_UPTIME_MS
+    sub     a9, a10, a9
+    movi    a11, 200
+    bltu    a9, a11, .Lrep_poll_cli
+    s32i    a10, a8, 0
+.Lrep_do_rf_poll:
     movi    a10, g_rf_buf
     movi    a11, MC_MAX_TRANS_UNIT
     addi    a12, sp, 0              /* out_snr */
@@ -823,14 +837,13 @@ app_main:
     movi    a13, 256
     call8   mc_bridge_wrap
 
-    /* Dynamic coding rate selection based on RX SNR */
+    /* Dynamic coding rate check based on RX SNR (do not overwrite configured CR!) */
     movi    a10, NODE_OFF_RADIO
     add     a10, a4, a10
     l8ui    a11, sp, 0
     slli    a11, a11, 24
     srai    a11, a11, 24
     call8   mc_radio_dynamic_cr
-    s8i     a10, a4, NODE_OFF_RADIO + RCFG_OFF_CR
 
     /* Forward packet after duty-cycle & CAD clear checks */
     mov     a10, a6

@@ -491,6 +491,23 @@ hal_radio_busy:
     retw.n
     .size hal_radio_busy, .-hal_radio_busy
 
+    .align 4
+    .global hal_radio_irq
+    .type hal_radio_irq, @function
+hal_radio_irq:
+    entry   sp, 32
+    movi    a4, g_board_cfg
+    l8ui    a10, a4, BCFG_OFF_RADIO_DIO1
+    movi    a8, 0xFF
+    beq     a10, a8, .Lri_always
+    call8   hal_gpio_read
+    mov     a2, a10
+    retw.n
+.Lri_always:
+    movi    a2, 1
+    retw.n
+    .size hal_radio_irq, .-hal_radio_irq
+
 /* void hal_radio_fem_init(void): powers LDO, detects GC1109 vs KCT8103L, sets RX */
     .align 4
     .global hal_radio_fem_init

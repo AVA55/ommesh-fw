@@ -17,7 +17,10 @@
     .weak hal_wifi_poll_rx
     .weak hal_wifi_tx_raw
     .weak hal_wifi_deinit
+    .weak hal_wifi_rf_sleep
+    .weak hal_wifi_rf_wake
     .weak hal_wifi_diag
+    .weak hal_delay_ms
     .weak hal_dbg_ch
     .weak g_esp_booted_slot
     .weak hal_esp_ota_select_slot
@@ -51,6 +54,86 @@ g_wifi_mqtt_st: .space 4
 g_wifi_mqtt_sk: .space 4
 g_wifi_cid_buf: .space 24
 g_wifi_usr_buf: .space 72
+g_wifi_ps_en:   .space 4
+g_wifi_ps_asleep:.space 4
+g_wifi_ps_ms:   .space 4
+g_wifi_ps_cnt:  .space 4
+
+/* ============================================================================
+ * Internal Modem-Sleep helpers: 802.11 Null-Data (PM=1/PM=0) & RF wake
+ * ============================================================================ */
+    .section .text._wrt_send_null, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _wrt_send_null, @function
+_wrt_send_null:
+    /* a2 = pm_bit (0=awake, 1=power-save) */
+    entry   sp, 32
+    movi    a4, g_wifi_tx802
+    movi    a5, g_wifi_mac
+    movi    a8, 0x48                        /* Type=Data(2), Subtype=Null(4) */
+    s8i     a8, a4, 0
+    movi    a8, 0x01                        /* ToDS=1, PM=0 */
+    beqz    a2, 1f
+    movi    a8, 0x11                        /* ToDS=1, PM=1 */
+1:  s8i     a8, a4, 1
+    movi    a8, 0x3A; s8i a8, a4, 2
+    movi    a8, 0x01; s8i a8, a4, 3         /* Dur = 314 us */
+    /* Addr1 = BSSID, Addr2 = STA MAC, Addr3 = BSSID */
+    movi    a6, 0
+2:  addi    a7, a5, WIFI_OFF_BSSID; add a7, a7, a6; l8ui a8, a7, 0
+    add     a9, a4, a6; s8i a8, a9, 4; s8i a8, a9, 16
+    addi    a7, a5, WIFI_OFF_MAC;   add a7, a7, a6; l8ui a8, a7, 0
+    s8i     a8, a9, 10
+    addi    a6, a6, 1
+    bltui   a6, 6, 2b
+    /* Seq = (seq++ << 4) */
+    l16ui   a8, a5, WIFI_OFF_SEQ
+    addi    a9, a8, 1
+    s16i    a9, a5, WIFI_OFF_SEQ
+    slli    a8, a8, 4
+    s8i     a8, a4, 22
+    extui   a8, a8, 8, 8
+    s8i     a8, a4, 23
+    movi    a8, hal_wifi_tx_raw
+    beqz    a8, 3f
+    mov     a10, a4
+    movi    a11, 24
+    callx8  a8
+3:  retw.n
+    .size _wrt_send_null, .-_wrt_send_null
+
+    .section .text._wrt_ps_wake, "ax", @progbits
+    .align 4
+    .literal_position
+    .type _wrt_ps_wake, @function
+_wrt_ps_wake:
+    /* a2 = now_ms, a3 = listen_only (0=full 150ms window, 1=short 50ms listen) */
+    entry   sp, 32
+    movi    a4, g_wifi_ps_asleep
+    l32i    a5, a4, 0
+    beqz    a5, .Lwps_was_up
+    movi    a5, 0
+    s32i    a5, a4, 0
+    movi    a8, hal_wifi_rf_wake
+    beqz    a8, 1f
+    movi    a9, g_wifi_scan_ch
+    l32i    a10, a9, 0
+    callx8  a8
+1:  movi    a10, 0                          /* Null-Data PM=0 -> flush AP buffer */
+    call8   _wrt_send_null
+    mov     a8, a2
+    beqz    a3, 2f
+    addi    a8, a2, -100                    /* 50ms quick listen if no data arrives */
+2:  movi    a9, g_wifi_ps_ms
+    s32i    a8, a9, 0
+    retw.n
+.Lwps_was_up:
+    bnez    a3, 3f
+    movi    a9, g_wifi_ps_ms
+    s32i    a2, a9, 0
+3:  retw.n
+    .size _wrt_ps_wake, .-_wrt_ps_wake
 
     .section .text.mc_wifi_rt_start_sta, "ax", @progbits
     .align 4
@@ -88,6 +171,10 @@ mc_wifi_rt_start_sta:
     movi    a8, g_wifi_scan_ch; movi a9, 1; s32i a9, a8, 0
     movi    a8, g_wifi_scan_ms; movi a9, 0; s32i a9, a8, 0
     movi    a8, g_wifi_mqtt_st; movi a9, 0; s32i a9, a8, 0
+    movi    a8, g_wifi_ps_en;   movi a9, 1; s32i a9, a8, 0
+    movi    a8, g_wifi_ps_asleep; movi a9, 0; s32i a9, a8, 0
+    movi    a8, g_wifi_ps_ms;   s32i a9, a8, 0
+    movi    a8, g_wifi_ps_cnt;  s32i a9, a8, 0
     movi    a8, g_wifi_active; movi a9, 1; s32i a9, a8, 0
     movi    a2, 0; retw.n
 .Lwrs_err:
@@ -128,6 +215,8 @@ mc_wifi_rt_start_ap_ota:
     movi    a8, g_wifi_scan_ch; movi a9, 1; s32i a9, a8, 0
     movi    a8, g_wifi_scan_ms; movi a9, 0; s32i a9, a8, 0
     movi    a8, g_wifi_mqtt_st; movi a9, 0; s32i a9, a8, 0
+    movi    a8, g_wifi_ps_en;   movi a9, 0; s32i a9, a8, 0
+    movi    a8, g_wifi_ps_asleep; s32i a9, a8, 0
     movi    a8, g_wifi_active; movi a9, 1; s32i a9, a8, 0
     movi    a2, 0; retw.n
 .Lwra_err:
@@ -142,6 +231,7 @@ mc_wifi_rt_start_ap_ota:
 mc_wifi_rt_send_espnow:
     entry   sp, 32
     movi    a8, g_wifi_active; l32i a8, a8, 0; beqz a8, .Lwre_err
+    movi    a10, 0; movi a11, 0; call8 _wrt_ps_wake
     movi    a10, g_wifi_mac; addi a10, a10, WIFI_OFF_MAC
     mov     a11, a2; mov a12, a3; movi a13, g_wifi_tx802
     call8   mc_wapp_espnow_tx_bridge
@@ -162,9 +252,24 @@ mc_wifi_rt_poll:
     /* sp+0..15=call args, +16=tx_len, +20=eth_len, +24=net_tx_len, +28=app_len,
      * +32=app_sock, +36=rsp_len, +40=chunk_len, +48..91=MqttConnectOpts(44B) (+52 save) */
     entry   sp, 144
-    movi    a8, g_wifi_active; l32i a8, a8, 0; beqz a8, .Lwrp_z
+    movi    a8, g_wifi_active; l32i a8, a8, 0; beqz a8, .Lwrp_z_raw
 
     movi    a3, g_wifi_mac                  /* callee-saved a3 = g_wifi_mac */
+
+    /* Modem-Sleep gate: while RF asleep, skip RX polling until 450ms wake or 25s MQTT ping */
+    movi    a8, g_wifi_ps_asleep; l32i a8, a8, 0
+    beqz    a8, .Lwrp_active_poll
+    movi    a9, g_wifi_mqtt_ms; l32i a8, a9, 0; sub a8, a2, a8
+    movi    a10, 25000; bltu a8, a10, .Lwrp_slp_chk
+    mov     a10, a2; movi a11, 0; call8 _wrt_ps_wake
+    j       .Lwrp_active_poll
+.Lwrp_slp_chk:
+    movi    a9, g_wifi_ps_ms; l32i a8, a9, 0; sub a8, a2, a8
+    movi    a10, 450; bltu a8, a10, .Lwrp_z_raw
+    mov     a10, a2; movi a11, 1; call8 _wrt_ps_wake
+    j       .Lwrp_rx
+
+.Lwrp_active_poll:
     l8ui    a8, a3, WIFI_OFF_MODE
     bnei    a8, WIFI_MODE_AP, .Lwrp_chk_dhcp
     movi    a9, WIFI_OFF_BEACON_MS; add a9, a3, a9
@@ -394,6 +499,7 @@ mc_wifi_rt_poll:
     call8   mc_wifi_wrap_data
     beqz    a10, .Lwrp_rx
     mov     a11, a10; movi a10, g_wifi_tx802; movi a8, hal_wifi_tx_raw; callx8 a8
+    movi    a9, g_wifi_ps_ms; s32i a2, a9, 0
 
 .Lwrp_rx:
     movi    a8, hal_wifi_poll_rx; beqz a8, .Lwrp_z
@@ -432,6 +538,7 @@ mc_wifi_rt_poll:
 
 .Lwrp_ev:
     bnei    a4, 1, .Lwrp_chk_en
+    movi    a8, g_wifi_ps_ms; s32i a2, a8, 0
     movi    a8, g_wifi_eth_cnt; l32i a9, a8, 0; addi a9, a9, 1; s32i a9, a8, 0
     movi    a8, g_wifi_app_rx; s32i a8, sp, 0
     addi    a8, sp, 28;        s32i a8, sp, 4
@@ -485,6 +592,27 @@ mc_wifi_rt_poll:
 .Lwrp_ret:
     mov     a2, a4; retw.n
 .Lwrp_z:
+    /* Idle RX: enter Modem-Sleep after 150ms inactivity when STA + DHCP + MQTT connected */
+    movi    a8, g_wifi_ps_en; l32i a8, a8, 0; beqz a8, .Lwrp_z_raw
+    movi    a8, hal_wifi_rf_sleep; beqz a8, .Lwrp_z_raw
+    movi    a8, g_wifi_ps_asleep; l32i a8, a8, 0; bnez a8, .Lwrp_z_raw
+    l8ui    a8, a3, WIFI_OFF_MODE; bnei a8, WIFI_MODE_STA, .Lwrp_z_raw
+    l8ui    a8, a3, WIFI_OFF_STATE; bnei a8, WIFI_ST_CONNECTED, .Lwrp_z_raw
+    movi    a8, g_wifi_net; l8ui a8, a8, NET_OFF_DHCP_STATE; bnei a8, DHCP_ST_BOUND, .Lwrp_z_raw
+    movi    a8, g_wifi_mqtt_st; l32i a8, a8, 0; bnei a8, 3, .Lwrp_z_raw
+    movi    a9, g_wifi_ps_ms; l32i a8, a9, 0
+    bnez    a8, 1f
+    s32i    a2, a9, 0; j .Lwrp_z_raw
+1:  sub     a8, a2, a8
+    movi    a10, 150; bltu a8, a10, .Lwrp_z_raw
+    /* Notify AP (Null-Data PM=1), allow HW TX+ACK (6ms), then power down RF/PHY/WMAC */
+    movi    a10, 1; call8 _wrt_send_null
+    movi    a8, hal_delay_ms; beqz a8, 2f; movi a10, 6; callx8 a8
+2:  movi    a8, hal_wifi_rf_sleep; callx8 a8
+    movi    a8, g_wifi_ps_asleep; movi a9, 1; s32i a9, a8, 0
+    movi    a8, g_wifi_ps_ms; s32i a2, a8, 0
+    movi    a8, g_wifi_ps_cnt; l32i a9, a8, 0; addi a9, a9, 1; s32i a9, a8, 0
+.Lwrp_z_raw:
     movi    a2, 0; retw.n
     .size mc_wifi_rt_poll, .-mc_wifi_rt_poll
 
@@ -523,6 +651,7 @@ mc_wifi_rt_set_node:
 .Lwcli_s_wen:   .ascii "wifi espnow"
 .Lwcli_s_wst:   .ascii "wifi status"
 .Lwcli_s_wstop: .ascii "wifi stop"
+.Lwcli_s_wps:   .ascii "wifi ps "
 .Lwcli_s_fwrb:  .ascii "fw rollback"
 .Lwcli_s_wdiag: .ascii "wifi diag"
 .Lwcli_s_wip:   .ascii "wifi ip"
@@ -538,6 +667,8 @@ mc_wifi_rt_set_node:
 .Lwcli_r_en_e:
 .Lwcli_r_off:   .ascii "OK WIFI OFF"
 .Lwcli_r_off_e:
+.Lwcli_r_pson:  .ascii "OK WIFI PS ON"
+.Lwcli_r_psoff: .ascii "OK WIFI PS OFF"
 .Lwcli_r_err:   .ascii "ERR wifi"
 .Lwcli_r_err_e:
 .Lwcli_p_mac:   .ascii "WIFI MAC="
@@ -546,6 +677,7 @@ mc_wifi_rt_set_node:
 .Lwcli_p_rx:    .ascii " rx="
 .Lwcli_p_ch:    .ascii " ch="
 .Lwcli_p_mq:    .ascii " mq="
+.Lwcli_p_slp:   .ascii " slp="
 .Lwcli_om_host: .asciz "nw.ommesh.ru"
 .Lwcli_om_cid:  .ascii "mqtt_ommesh-"
 .Lwcli_om_usr:  .ascii "v1_"
@@ -698,11 +830,36 @@ mc_wifi_rt_cli:
     /* 4. "wifi stop" */
     mov     a10, a2; mov a11, a3; movi a12, .Lwcli_s_wstop; movi a13, 9
     call8   _wcli_pfx
-    beqz    a10, .Lwcli_chk_st
+    beqz    a10, .Lwcli_chk_ps
+    movi    a8, g_wifi_ps_asleep; movi a9, 0; s32i a9, a8, 0
     movi    a8, g_wifi_active; movi a9, 0; s32i a9, a8, 0
     movi    a8, hal_wifi_deinit; beqz a8, 1f
     callx8  a8
 1:  mov     a10, a5; movi a11, .Lwcli_r_off; movi a12, 11
+    call8   _wcli_cp
+    sub     a2, a10, a5
+    retw.n
+
+.Lwcli_chk_ps:
+    /* 4a. "wifi ps 0|1" -> disable/enable Wi-Fi modem-sleep */
+    mov     a10, a2; mov a11, a3; movi a12, .Lwcli_s_wps; movi a13, 8
+    call8   _wcli_pfx
+    beqz    a10, .Lwcli_chk_st
+    movi    a8, 9
+    bltu    a3, a8, .Lwcli_err
+    l8ui    a8, a2, 8
+    movi    a9, '0'
+    beq     a8, a9, .Lwcli_ps_off
+    movi    a8, g_wifi_ps_en; movi a9, 1; s32i a9, a8, 0
+    movi    a8, g_wifi_ps_ms; s32i a4, a8, 0
+    mov     a10, a5; movi a11, .Lwcli_r_pson; movi a12, 13
+    call8   _wcli_cp
+    sub     a2, a10, a5
+    retw.n
+.Lwcli_ps_off:
+    movi    a8, g_wifi_ps_en; movi a9, 0; s32i a9, a8, 0
+    mov     a10, a4; movi a11, 0; call8 _wrt_ps_wake
+    mov     a10, a5; movi a11, .Lwcli_r_psoff; movi a12, 14
     call8   _wcli_cp
     sub     a2, a10, a5
     retw.n
@@ -797,6 +954,8 @@ mc_wifi_rt_cli:
     movi    a8, g_wifi_scan_ch; l32i a11, a8, 0; call8 _wcli_u32
     movi    a11, .Lwcli_p_mq; movi a12, 4; call8 _wcli_cp
     movi    a8, g_wifi_mqtt_st; l32i a11, a8, 0; call8 _wcli_u32
+    movi    a11, .Lwcli_p_slp; movi a12, 5; call8 _wcli_cp
+    movi    a8, g_wifi_ps_cnt; l32i a11, a8, 0; call8 _wcli_u32
     sub     a2, a10, a5
     retw.n
 
