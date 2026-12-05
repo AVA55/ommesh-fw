@@ -8,6 +8,8 @@
 
     .weak mc_pass_throttle_check
     .weak mc_mcrs_handle_cmd
+    .weak mc_telem_handle_sub
+    .weak mc_telem_handle_unsub
 
 /* ============================================================================
  * Over-the-Air Admin Login (ANON_REQ) & Admin CLI / "clock sync" (TXT_MSG)
@@ -651,6 +653,11 @@ mc_repeater_rx_admin_pkt:
     b       .Lrap_req_lp
 
 .Lrap_req_dec:
+    /* Save acl_slot_or_null in r7 (idx=r0 < admin_cnt=r10 ? r11 : 0) */
+    cmp     r0, r10
+    ite     lo
+    movlo   r7, r11
+    movhs   r7, #0
     mov     r8, r1                  /* dec_len */
     add     r9, sp, #32             /* plain_buf: [ts4, req_type, ...] */
     add     r10, sp, #216           /* reply_buf */
@@ -667,9 +674,44 @@ mc_repeater_rx_admin_pkt:
     beq     .Lrap_rq_status
     cmp     r0, #REQ_TYPE_GET_TELEMETRY
     beq     .Lrap_rq_telem
+    cmp     r0, #REQ_TYPE_SUBSCRIBE
+    beq     .Lrap_rq_sub
+    cmp     r0, #REQ_TYPE_UNSUBSCRIBE
+    beq     .Lrap_rq_unsub
     cmp     r0, #MCRS_OPCODE
     beq     .Lrap_rq_mcrs
     b       .Lrap_ret0
+
+.Lrap_rq_sub:
+    ldr     r12, =mc_telem_handle_sub
+    cmp     r12, #0
+    beq     .Lrap_ret0
+    sub     sp, sp, #8
+    adds    r0, r10, #4
+    str     r0, [sp, #0]
+    mov     r0, r4
+    mov     r1, r7
+    adds    r2, r9, #5
+    subs    r3, r8, #5
+    blx     r12
+    add     sp, sp, #8
+    cmp     r0, #0
+    beq     .Lrap_ret0
+    adds    r3, r0, #4
+    b       .Lrap_rq_send
+
+.Lrap_rq_unsub:
+    ldr     r12, =mc_telem_handle_unsub
+    cmp     r12, #0
+    beq     .Lrap_ret0
+    mov     r0, r4
+    mov     r1, r7
+    adds    r2, r10, #4
+    blx     r12
+    cmp     r0, #0
+    beq     .Lrap_ret0
+    adds    r3, r0, #4
+    b       .Lrap_rq_send
 
 .Lrap_rq_status:
     /* 4B tag + 52B RepeaterStats = 56B */

@@ -33,11 +33,15 @@ extern u32  mc_advert_build_packet(void *node, void *out_pkt);
 extern u32  mc_companion_handle_frame(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 extern u32  mc_companion_rx_packet(void *node, const void *pkt, u8 *push_out, void *reply_pkt);
 extern u32  mc_companion_poll_iter_frame(u8 *out_frame);
-extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *reply_pkt, u32 now_ms);
+extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *reply_pkt, void *out_ack_pkt);
 extern u32  mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts);
 extern u32  mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_login);
 extern u32  mc_mesh_route_rx(void *node, void *pkt);
 extern u32  mc_repeater_cli(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+extern void mc_telem_sub_reset(void);
+extern u32  mc_telem_push_check(void *node, const u8 *lpp_buf, u32 lpp_len,
+                                u8 *out_pub32, u8 *out_resp, u32 out_cap);
+extern u32  mc_gps_periodic_tick(u32 now_ms, u32 has_valid_fix, u32 time_synced);
 extern void mc_ota_init(void *s, const void *vt, void *ctx);
 extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 extern void mc_companion_note_advert(const void *node);
@@ -52,6 +56,7 @@ extern u8  g_rptr_admin_acl[];
 extern u32 g_rptr_admin_cnt;
 extern u8  g_rptr_ro_pass[];
 extern u8  g_comp_ble_name[];
+extern u8  g_gps_cli_cfg[];
 extern i32 g_comp_tz_sec;
 extern u8  g_comp_ota_policy[];
 extern u8  g_comp_ota_roots[];
@@ -1268,6 +1273,189 @@ static void test_11_v119_packet3_cli_and_tz(void) {
     t_pass("v119_packet3_advert_loc_adc_ble_name_and_tz");
 }
 
+/* ============================================================================
+ * TEST 12: MeshCore v1.19 Packet 4 (Telemetry Push #3892/#3936/#4014 + GPS #3753/#3823/#3845)
+ * ============================================================================ */
+static void put_be24(u8 *dst, i32 v) {
+    u32 u = (u32)v;
+    dst[0] = (u8)((u >> 16) & 0xFF);
+    dst[1] = (u8)((u >> 8) & 0xFF);
+    dst[2] = (u8)(u & 0xFF);
+}
+
+static void test_12_v119_packet4_telem_push_and_gps(void) {
+    init_node(t_node_a, SEED_A, "Alice", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Bob", MC_ADV_TYPE_CHAT);
+    init_node(t_node_r, SEED_R, "Rptr", MC_ADV_TYPE_REPEATER);
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1750000000u);
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 5000u);
+    memset(g_rptr_admin_acl, 0, 16 * 40);
+    g_rptr_admin_cnt = 0;
+    mc_telem_sub_reset();
+
+    /* Add Alice as saved ADMIN (shared=0) and Bob as shared RO (shared=1) */
+    CHECK_EQ(mc_repeater_acl_upsert_ex(t_node_a + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 0u, 0u), 1u, "t12_acl_a");
+    CHECK_EQ(mc_repeater_acl_upsert_ex(t_node_b + NODE_OFF_PUB_KEY, PERM_ACL_RO, 0u, 1u), 1u, "t12_acl_b");
+
+    u8 shared_a[32], shared_b[32], plain[64], dec[64], out_pub[32], push_resp[64];
+    CHECK_EQ(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, shared_a), 1u, "t12_ecdh_a");
+    CHECK_EQ(mc_ed25519_key_exchange(t_node_b + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, shared_b), 1u, "t12_ecdh_b");
+
+    /* 1. Alice subscribes (#3892 + #3936): timeout=7200 (clamped->3600), VOLTAGE delta 0.20V + GPS 50m */
+    memset(plain, 0, sizeof(plain));
+    wr_le32(plain + 0, 1750000010u);
+    plain[4] = REQ_TYPE_SUBSCRIBE;
+    wr_le32(plain + 5, 0x11223344u);  /* push_tag */
+    wr_le16(plain + 9, 7200u);        /* requested timeout > 3600 */
+    plain[11] = 0;
+    plain[12] = 15;                   /* min_deltas_len = 4 (VOLT) + 11 (GPS) */
+    /* Voltage delta: ch=1, LPP_VOLTAGE(0x74), 20 (=0.20V) */
+    plain[13] = 1; plain[14] = 0x74; plain[15] = 0x00; plain[16] = 20;
+    /* GPS distance delta: ch=1, LPP_GPS(0x88), 50000 mm (0x0000C350) + 5B pad */
+    plain[17] = 1; plain[18] = LPP_GPS;
+    plain[19] = 0x00; plain[20] = 0x00; plain[21] = 0xC3; plain[22] = 0x50;
+
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    u32 enc_n = mc_encrypt_then_mac(shared_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 28);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t12_sub_a_handled");
+    u32 rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    i32 dlen = mc_mac_then_decrypt(shared_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK(dlen >= 8, "t12_sub_a_reply_len");
+    CHECK_EQ(rd_le16(dec + 4), TELEM_SUBSCRIBE_MAX_SECS, "t12_sub_a_clamped_3600");
+
+    /* Build LPP telemetry: ch1 VOLTAGE 4.00V (400) + ch1 GPS (45.0000, 10.0000, 100m) */
+    u8 lpp[15];
+    lpp[0] = 1; lpp[1] = 0x74; lpp[2] = (u8)(400 >> 8); lpp[3] = (u8)(400 & 0xFF);
+    lpp[4] = 1; lpp[5] = LPP_GPS;
+    put_be24(lpp + 6, 450000);
+    put_be24(lpp + 9, 100000);
+    put_be24(lpp + 12, 10000);
+
+    /* Initial push triggers immediately */
+    u32 plen = mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 64);
+    CHECK_EQ(plen, 23u, "t12_push1_len");
+    CHECK_MEM(out_pub, t_node_a + NODE_OFF_PUB_KEY, 32, "t12_push1_pub");
+    CHECK_EQ(rd_le32(push_resp + 0), 0x11223344u, "t12_push1_tag");
+    CHECK_EQ(rd_le32(push_resp + 4), 1750000000u, "t12_push1_rtc");
+
+    /* Small voltage change (+0.05V) & tiny GPS drift (~11m < 50m) -> no push */
+    lpp[2] = (u8)(405 >> 8); lpp[3] = (u8)(405 & 0xFF);
+    put_be24(lpp + 6, 450001);
+    CHECK_EQ(mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 64), 0u, "t12_push_small_noop");
+
+    /* Voltage jump (+0.35V -> 435 vs prev 400) -> triggers push */
+    lpp[2] = (u8)(435 >> 8); lpp[3] = (u8)(435 & 0xFF);
+    CHECK_EQ(mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 64), 23u, "t12_push_volt_trig");
+
+    /* #3936 GPS move (+0.0010 deg lat = ~111m > 50m), voltage unchanged -> triggers push */
+    put_be24(lpp + 6, 450011);
+    CHECK_EQ(mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 64), 23u, "t12_push_gps_trig");
+
+    /* Unsubscribe Alice (REQ_TYPE_UNSUBSCRIBE = 0x09) -> 14B reply & no further pushes */
+    wr_le32(plain + 0, 1750000020u);
+    plain[4] = REQ_TYPE_UNSUBSCRIBE;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    enc_n = mc_encrypt_then_mac(shared_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 5);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t12_unsub_handled");
+    rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dlen = mc_mac_then_decrypt(shared_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK(dlen >= 14, "t12_unsub_reply_len");
+    lpp[2] = (u8)(500 >> 8); lpp[3] = (u8)(500 & 0xFF);
+    CHECK_EQ(mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 64), 0u, "t12_unsub_stopped");
+
+    /* 2. #4014 Shared RO Bob: GPS delta subscribe rejected; voltage subscribe strips GPS on push */
+    memset(plain, 0, sizeof(plain));
+    wr_le32(plain + 0, 1750000030u);
+    plain[4] = REQ_TYPE_SUBSCRIBE;
+    wr_le32(plain + 5, 0xAABBCCDDu);
+    wr_le16(plain + 9, 600u);
+    plain[12] = 11;
+    plain[13] = 1; plain[14] = LPP_GPS;
+    plain[15] = 0; plain[16] = 0; plain[17] = 0xC3; plain[18] = 0x50;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_b[NODE_OFF_PUB_KEY];
+    enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 24);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t12_ro_gps_sub_handled");
+    rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dlen = mc_mac_then_decrypt(shared_b, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK(dlen >= 8, "t12_ro_gps_sub_rlen");
+    CHECK_EQ(rd_le16(dec + 4), 0u, "t12_ro_gps_sub_denied");
+
+    /* Bob subscribes to VOLTAGE only -> granted 600s, GPS stripped from pushed LPP */
+    plain[12] = 4;
+    plain[13] = 1; plain[14] = 0x74; plain[15] = 0x00; plain[16] = 10;
+    enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 17);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t12_ro_volt_sub_ok");
+    rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    mc_mac_then_decrypt(shared_b, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK_EQ(rd_le16(dec + 4), 600u, "t12_ro_volt_granted_600");
+    plen = mc_telem_push_check(t_node_r, lpp, 15, out_pub, push_resp, 64);
+    CHECK_EQ(plen, 12u, "t12_ro_push_gps_stripped"); /* 8B hdr + 4B VOLTAGE only (11B GPS stripped!) */
+    CHECK_EQ(rd_le32(push_resp + 0), 0xAABBCCDDu, "t12_ro_push_tag");
+    mc_telem_sub_reset();
+
+    /* 3. Periodic GPS CLI & FSM (#3753, #3823, #3845) */
+    memset(g_gps_cli_cfg, 0, 24);
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 1000u);
+
+    u32 n = mc_repeater_cli(t_node_r, (const u8 *)"gps", 3, t_out, 160);
+    CHECK_EQ(n, 5u, "t12_gps_off_len");
+    CHECK_MEM(t_out, "> off", 5, "t12_gps_off");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"gps period 10m", 14, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t12_gps_per_set");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"gps period", 10, t_out, 160);
+    CHECK_MEM(t_out, "> 600s", 6, "t12_gps_per_get");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"gps firstfix 30m", 16, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t12_gps_ff_set");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"gps firstfix", 12, t_out, 160);
+    CHECK_MEM(t_out, "> 1800s", 7, "t12_gps_ff_get");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"gps on", 6, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t12_gps_on_ok");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"gps", 3, t_out, 160);
+    CHECK_MEM(t_out, "> on (active)", 13, "t12_gps_on_active");
+
+    /* #3823: First-fix timeout limit (1800s = 1,800,000 ms) */
+    CHECK_EQ(mc_gps_periodic_tick(1000u + 1799000u, 0, 0), 1u, "t12_ff_before_lim");
+    CHECK_EQ(mc_gps_periodic_tick(1000u + 1800000u, 0, 0), 0u, "t12_ff_timeout_sleep");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"gps", 3, t_out, 160);
+    CHECK_MEM(t_out, "> on (waiting)", 14, "t12_gps_waiting");
+
+    /* Sleep 600s period -> wakes at 1801000 + 600000 */
+    CHECK_EQ(mc_gps_periodic_tick(1801000u + 599000u, 0, 0), 0u, "t12_per_still_sleep");
+    CHECK_EQ(mc_gps_periodic_tick(1801000u + 600000u, 0, 0), 1u, "t12_per_wake");
+
+    /* #3845: Settle time (5000ms) must NOT close window until time_synced==1 */
+    CHECK_EQ(mc_gps_periodic_tick(2402000u, 1, 0), 1u, "t12_fix_start_settle");
+    CHECK_EQ(mc_gps_periodic_tick(2402000u + 6000u, 1, 0), 1u, "t12_settle_waits_sync");
+    CHECK_EQ(mc_gps_periodic_tick(2409000u, 1, 1), 0u, "t12_sync_closes_win");
+
+    /* gps once -s while waiting, and gps off + gps once */
+    n = mc_repeater_cli(t_node_r, (const u8 *)"gps once -s", 11, t_out, 160);
+    CHECK_MEM(t_out, "OK - waking gps", 15, "t12_gps_once_wake");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"gps off", 7, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t12_gps_off_ok");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"gps once", 8, t_out, 160);
+    CHECK_MEM(t_out, "OK - turning on and acquiring", 29, "t12_gps_once_turnon");
+
+    memset(g_gps_cli_cfg, 0, 24);
+    t_pass("v119_packet4_telem_push_and_periodic_gps");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -1281,6 +1469,7 @@ int test_main(void) {
     test_9_v119_packet1_bugfixes();
     test_10_v119_packet2_ro_pass_and_scope0();
     test_11_v119_packet3_cli_and_tz();
+    test_12_v119_packet4_telem_push_and_gps();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

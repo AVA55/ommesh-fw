@@ -11,6 +11,7 @@
 
     .weak g_comp_tz_sec
     .weak g_comp_ts_dirty
+    .weak mc_v119_gps_cli
 
     .bss
     .align 2
@@ -19,7 +20,7 @@ g_rptr_ro_pass:     .space 16       /* NUL-terminated read-only password (#4014)
     .global g_comp_ble_name
 g_comp_ble_name:    .space 32       /* NUL-terminated custom BLE name (#3754) */
     .global g_gps_cli_cfg
-g_gps_cli_cfg:      .space 16       /* +0 mode, +1 first_fix_done, +2 period_s, +4..15 timers */
+g_gps_cli_cfg:      .space 24       /* periodic GPS FSM state (#3753, #3823, #3845) */
 
     .text
 
@@ -914,7 +915,18 @@ mc_v119_cli_ext:
     b       .Lv19_ret
 
 .Lv19_unhandled:
-    movs    r9, #0
+    ldr     r12, =mc_v119_gps_cli
+    cmp     r12, #0
+    beq     1f
+    str     r10, [sp, #0]
+    mov     r0, r4
+    mov     r1, r5
+    mov     r2, r6
+    mov     r3, r8
+    blx     r12
+    mov     r9, r0
+    b       .Lv19_ret
+1:  movs    r9, #0
 .Lv19_ret:
     mov     r0, r9
     add     sp, sp, #16

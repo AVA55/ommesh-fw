@@ -7,6 +7,7 @@
 
 .weak g_comp_tz_sec
 .weak g_comp_ts_dirty
+.weak mc_v119_gps_cli
 
 .section .bss.v119_cli, "aw", @nobits
 .align 2
@@ -15,7 +16,7 @@ g_rptr_ro_pass:     .space 16
 .globl g_comp_ble_name
 g_comp_ble_name:    .space 32
 .globl g_gps_cli_cfg
-g_gps_cli_cfg:      .space 16
+g_gps_cli_cfg:      .space 24
 
 .section .rodata.v119_cli, "a", @progbits
 .Ls_v19_gt:             .asciz "> "
@@ -870,7 +871,17 @@ mc_v119_cli_ext:
     j       .Lv19_ret
 
 .Lv19_unhandled:
-    li      s4, 0
+    la      t0, mc_v119_gps_cli
+    beqz    t0, 1f
+    mv      a0, s0
+    mv      a1, s1
+    mv      a2, s2
+    mv      a3, s3
+    mv      a4, s5
+    jalr    ra, t0, 0
+    mv      s4, a0
+    j       .Lv19_ret
+1:  li      s4, 0
 .Lv19_ret:
     mv      a0, s4
     lw      s7, 12(sp)

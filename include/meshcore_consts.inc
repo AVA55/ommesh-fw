@@ -327,6 +327,14 @@
 .equ REQ_TYPE_KEEP_ALIVE,       0x02
 .equ REQ_TYPE_GET_TELEMETRY_DATA, 0x03
 .equ REQ_TYPE_GET_TELEMETRY,    0x03
+.equ REQ_TYPE_SUBSCRIBE,        0x08  /* v1.19 (#3892): repeater telemetry push subscribe */
+.equ REQ_TYPE_UNSUBSCRIBE,      0x09  /* v1.19 (#3892): repeater telemetry push unsubscribe */
+.equ TELEM_SUBSCRIBE_MAX_SECS,  3600
+.equ TELEM_SUB_MAX,             4
+.equ TELEM_SUB_STRIDE,          96
+.equ GPS_PERIODIC_ACQ_TIMEOUT_MS, 300000
+.equ GPS_SETTLE_MS,             5000
+.equ GPS_FIRST_FIX_DEFAULT_S,   3600
 .equ CTL_TYPE_NODE_DISCOVER_REQ,  0x80
 .equ CTL_TYPE_NODE_DISCOVER_RESP, 0x90
 
@@ -647,6 +655,7 @@
 .equ LPP_VOLTAGE,                   0x74
 .equ LPP_CURRENT,                   0x75
 .equ LPP_POWER,                     0x80
+.equ LPP_DISTANCE,                  0x82
 .equ LPP_GPS,                       0x88
 
 /* --- Crash Reset Codes (firmware/fw-core/src/crash.rs) --- */

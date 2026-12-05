@@ -12,6 +12,7 @@
 
     .weak g_comp_tz_sec
     .weak g_comp_ts_dirty
+    .weak mc_v119_gps_cli
 
     .bss
     .align 4
@@ -20,7 +21,7 @@ g_rptr_ro_pass:     .space 16
     .global g_comp_ble_name
 g_comp_ble_name:    .space 32
     .global g_gps_cli_cfg
-g_gps_cli_cfg:      .space 16
+g_gps_cli_cfg:      .space 24
 
     .section .rodata
     .align 4
@@ -1005,6 +1006,16 @@ mc_v119_cli_ext:
     retw.n
 
 .Lxv19_unhandled:
-    movi    a2, 0
+    movi    a8, mc_v119_gps_cli
+    beqz    a8, 1f
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    mov     a13, a5
+    mov     a14, a6
+    callx8  a8
+    mov     a2, a10
+    retw.n
+1:  movi    a2, 0
     retw.n
     .size mc_v119_cli_ext, .-mc_v119_cli_ext

@@ -20,6 +20,8 @@
  * ============================================================================ */
 .weak mc_pass_throttle_check
 .weak mc_mcrs_handle_cmd
+.weak mc_telem_handle_sub
+.weak mc_telem_handle_unsub
 
 .section .text.mc_repeater_admin_air, "ax", @progbits
 .balign 4
@@ -559,6 +561,11 @@ mc_repeater_rx_admin_pkt:
     j       .Lrap_req_lp
 
 .Lrap_req_dec:
+    /* Save acl_slot_or_null in 384(sp): (idx=t0 < admin_cnt=s6 ? s7 : 0) */
+    li      t1, 0
+    bgeu    t0, s6, 10f
+    mv      t1, s7
+10: sw      t1, 384(sp)
     mv      s4, a0
     addi    s5, sp, 32                  /* plain_buf */
     addi    s6, sp, 216                 /* reply_buf */
@@ -572,8 +579,34 @@ mc_repeater_rx_admin_pkt:
     lbu     t0, 4(s5)
     li      t1, REQ_TYPE_GET_STATUS;    beq t0, t1, .Lrap_rq_status
     li      t1, REQ_TYPE_GET_TELEMETRY; beq t0, t1, .Lrap_rq_telem
+    li      t1, REQ_TYPE_SUBSCRIBE;     beq t0, t1, .Lrap_rq_sub
+    li      t1, REQ_TYPE_UNSUBSCRIBE;   beq t0, t1, .Lrap_rq_unsub
     li      t1, MCRS_OPCODE;            beq t0, t1, .Lrap_rq_mcrs
     j       .Lrap_ret0
+
+.Lrap_rq_sub:
+    la      t0, mc_telem_handle_sub
+    beqz    t0, .Lrap_ret0
+    mv      a0, s0
+    lw      a1, 384(sp)
+    addi    a2, s5, 5
+    addi    a3, s4, -5
+    addi    a4, s6, 4
+    jalr    ra, t0, 0
+    beqz    a0, .Lrap_ret0
+    addi    a3, a0, 4
+    j       .Lrap_rq_send
+
+.Lrap_rq_unsub:
+    la      t0, mc_telem_handle_unsub
+    beqz    t0, .Lrap_ret0
+    mv      a0, s0
+    lw      a1, 384(sp)
+    addi    a2, s6, 4
+    jalr    ra, t0, 0
+    beqz    a0, .Lrap_ret0
+    addi    a3, a0, 4
+    j       .Lrap_rq_send
 
 .Lrap_rq_status:
     lhu     t0, NODE_OFF_BATT_MV(s0); sh t0, 4(s6)

@@ -17,6 +17,8 @@
  * ============================================================================ */
     .weak mc_pass_throttle_check
     .weak mc_mcrs_handle_cmd
+    .weak mc_telem_handle_sub
+    .weak mc_telem_handle_unsub
 
     .align 4
     .global mc_repeater_acl_upsert
@@ -501,8 +503,45 @@ mc_repeater_rx_admin_pkt:
     l8ui    a9, sp, 36
     movi    a10, REQ_TYPE_GET_STATUS;    beq a9, a10, .Lxrap_rq_st
     movi    a10, REQ_TYPE_GET_TELEMETRY; beq a9, a10, .Lxrap_rq_tl
+    movi    a10, REQ_TYPE_SUBSCRIBE;     beq a9, a10, .Lxrap_rq_sub
+    movi    a10, REQ_TYPE_UNSUBSCRIBE;   beq a9, a10, .Lxrap_rq_unsub
     movi    a10, MCRS_OPCODE;            beq a9, a10, .Lxrap_rq_mcrs
     j       .Lxrap_ret0
+
+.Lxrap_rq_sub:
+    movi    a9, mc_telem_handle_sub
+    beqz    a9, .Lxrap_ret0
+    movi    a10, 488; add a10, sp, a10
+    l32i    a11, a10, 12            /* idx */
+    l32i    a12, a10, 4             /* admin_cnt */
+    mov     a11, a7
+    l32i    a13, a10, 12
+    bltu    a13, a12, 1f
+    movi    a11, 0
+1:  mov     a10, a2
+    addi    a12, sp, 37             /* plain+5 */
+    addi    a13, a6, -5             /* pay_len */
+    addi    a14, a8, 4              /* reply+4 */
+    callx8  a9
+    beqz    a10, .Lxrap_ret0
+    addi    a6, a10, 4
+    j       .Lxrap_rq_send
+
+.Lxrap_rq_unsub:
+    movi    a9, mc_telem_handle_unsub
+    beqz    a9, .Lxrap_ret0
+    movi    a10, 488; add a10, sp, a10
+    l32i    a12, a10, 4             /* admin_cnt */
+    l32i    a13, a10, 12            /* idx */
+    mov     a11, a7
+    bltu    a13, a12, 1f
+    movi    a11, 0
+1:  mov     a10, a2
+    addi    a12, a8, 4              /* reply+4 */
+    callx8  a9
+    beqz    a10, .Lxrap_ret0
+    addi    a6, a10, 4
+    j       .Lxrap_rq_send
 
 .Lxrap_rq_st:
     l16ui   a9, a2, NODE_OFF_BATT_MV; s16i a9, a8, 4
