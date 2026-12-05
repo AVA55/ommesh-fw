@@ -747,6 +747,14 @@ app_main:
 
 .Lcmp_id_ready:
 
+    /* Sample initial internal die temperature */
+    call    hal_read_temp_dC
+    li      t0, MC_TEMP_INVALID
+    beq     a0, t0, 1f
+    sh      a0, NODE_OFF_TEMP_DC(s0)
+    li      t0, 1
+    sb      t0, NODE_OFF_TEMP_VALID(s0)
+1:
     /* Initialize Semtech LR2021 radio */
     addi    a0, s0, NODE_OFF_RADIO
     call    lr2021_init
@@ -902,6 +910,27 @@ app_main:
     li      a1, 64
     li      a2, 1
     call    mc_lpp_add_volt
+    /* Refresh internal die temperature every 60s & append CayenneLPP temperature */
+    lw      t0, NODE_OFF_RTC_SEC(s0)
+    li      t1, 60
+    remu    t0, t0, t1
+    bnez    t0, .Lcmp_lpp_temp
+    call    hal_read_temp_dC
+    li      t0, MC_TEMP_INVALID
+    beq     a0, t0, .Lcmp_lpp_temp
+    sh      a0, NODE_OFF_TEMP_DC(s0)
+    li      t0, 1
+    sb      t0, NODE_OFF_TEMP_VALID(s0)
+.Lcmp_lpp_temp:
+    lbu     t0, NODE_OFF_TEMP_VALID(s0)
+    beqz    t0, .Lcmp_lpp_done
+    la      a0, .Lcmp_lpp_buf
+    addi    a0, a0, 4
+    li      a1, 60
+    li      a2, 1
+    lh      a3, NODE_OFF_TEMP_DC(s0)
+    call    mc_lpp_add_temp
+.Lcmp_lpp_done:
     la      a0, .Lcmp_ui_state
     mv      a1, s0
     la      a2, .Lcmp_fb1024

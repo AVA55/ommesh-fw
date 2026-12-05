@@ -35,6 +35,14 @@
 .equ LP_PERI_RNG_DATA,          0x08
 .equ LP_PERI_RNG_CK_EN_BIT,     (1 << 24)
 
+.equ PCR_BASE_RF,               0x60096000
+.equ PCR_SARADC_CONF,           0x80
+.equ PCR_TSENS_CLK_CONF,        0x88
+.equ APB_SARADC_BASE_RF,        0x6000E000
+.equ APB_SARADC_TSENS_CTRL,     0x58
+.equ APB_SARADC_TSENS_CTRL2,    0x5C
+.equ EFUSE_C6_BLK2_W4,          0x600B086C  /* EFUSE(0x600B0800) + 0x5C + 0x10 */
+
 .equ ROM_SPIFLASH_ERASE_SECTOR, 0x40000144
 .equ ROM_SPIFLASH_WRITE,        0x4000014C
 .equ ROM_SPIFLASH_READ,         0x40000150
@@ -184,6 +192,97 @@ hal_read_batt_mv:
     li      a0, 0
     ret
 .size hal_read_batt_mv, .-hal_read_batt_mv
+
+/* ----------------------------------------------------------------------------
+ * i32 hal_read_temp_dC(void)
+ * Reads ESP32-C6 internal die temperature sensor (APB_SARADC TSENS + eFuse
+ * BLOCK2 TEMP_CALIB). Returns signed 0.1 degC, or MC_TEMP_INVALID (-32768)
+ * under QEMU simulation or out-of-range error.
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_read_temp_dC, "ax", @progbits
+.balign 4
+.globl hal_read_temp_dC
+.type hal_read_temp_dC, @function
+hal_read_temp_dC:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    sw      s1, 4(sp)
+
+    la      t0, g_esp_sim_flash_ptr
+    lw      t0, 0(t0)
+    bnez    t0, .Lc6t_inv
+
+    /* 1. Enable SARADC APB clock and TSENS XTAL clock in PCR */
+    li      s0, PCR_BASE_RF
+    lw      t0, PCR_SARADC_CONF(s0)
+    ori     t0, t0, 0x05                /* SARADC_CLK_EN(0) | SARADC_REG_CLK_EN(2) */
+    andi    t0, t0, ~0x0A               /* clear RST_EN(1) | REG_RST_EN(3) */
+    sw      t0, PCR_SARADC_CONF(s0)
+
+    lw      t0, PCR_TSENS_CLK_CONF(s0)
+    li      t1, 0x00500000              /* TSENS_CLK_SEL(20)=XTAL | TSENS_CLK_EN(22)=1 */
+    or      t0, t0, t1
+    li      t1, ~0x00800000             /* clear TSENS_RST_EN(23) */
+    and     t0, t0, t1
+    sw      t0, PCR_TSENS_CLK_CONF(s0)
+
+    /* 2. Select XTAL clock and power up TSENS in APB_SARADC */
+    li      s0, APB_SARADC_BASE_RF
+    lw      t0, APB_SARADC_TSENS_CTRL2(s0)
+    li      t1, (1 << 15)               /* CLK_SEL = 1 (XTAL) */
+    or      t0, t0, t1
+    sw      t0, APB_SARADC_TSENS_CTRL2(s0)
+
+    lw      t0, APB_SARADC_TSENS_CTRL(s0)
+    li      t1, (1 << 22)               /* PU = 1 */
+    or      t0, t0, t1
+    sw      t0, APB_SARADC_TSENS_CTRL(s0)
+
+    /* Wait >= 200 us for sigma-delta ADC to settle */
+    li      a0, 1
+    call    hal_delay_ms
+
+    /* 3. Read 8-bit raw output and power down TSENS */
+    lw      t0, APB_SARADC_TSENS_CTRL(s0)
+    andi    s1, t0, 0xFF                /* s1 = raw (0..255) */
+    li      t1, ~(1 << 22)              /* PU = 0 */
+    and     t0, t0, t1
+    sw      t0, APB_SARADC_TSENS_CTRL(s0)
+
+    /* 4. Read factory eFuse TEMP_CALIB (BLK2 word 4 bits[8:0], sign-magnitude 0.1 C) */
+    li      t0, EFUSE_C6_BLK2_W4
+    lw      t0, 0(t0)
+    andi    t1, t0, 0xFF                /* magnitude (0.1 degC) */
+    andi    t2, t0, 0x100               /* bit 8 = sign (1 = negative) */
+    beqz    t2, 1f
+    neg     t1, t1
+1:
+    /* 5. Convert (default hardware DAC offset = -1):
+     *    T(0.1 C) = round(4.386 * raw + 73.6) - delta_dC */
+    li      t0, 4386
+    mul     a0, s1, t0
+    li      t0, 74100
+    add     a0, a0, t0
+    li      t0, 1000
+    divu    a0, a0, t0
+    sub     a0, a0, t1
+
+    li      t0, -550
+    blt     a0, t0, .Lc6t_inv
+    li      t0, 1500
+    bgt     a0, t0, .Lc6t_inv
+    j       .Lc6t_ret
+
+.Lc6t_inv:
+    li      a0, MC_TEMP_INVALID
+.Lc6t_ret:
+    lw      s1, 4(sp)
+    lw      s0, 8(sp)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+.size hal_read_temp_dC, .-hal_read_temp_dC
 
 /* ============================================================================
  * HP SRAM (.iram) Trampolines to ESP32-C6 ROM spiflash Functions

@@ -458,6 +458,27 @@ rep_poll_telemetry_ui:
     movi    a12, 64
     movi    a13, 1
     call8   mc_lpp_add_volt
+    mov     a7, a10                 /* a7 = lpp_len (4 or 8) */
+
+    /* Sample internal die temperature and append CayenneLPP temperature */
+    call8   hal_read_temp_dC
+    movi    a8, MC_TEMP_INVALID
+    beq     a10, a8, .Lrpt_after_temp
+    movi    a8, NODE_OFF_TEMP_DC
+    add     a8, a2, a8
+    s16i    a10, a8, 0
+    movi    a8, NODE_OFF_TEMP_VALID
+    add     a8, a2, a8
+    movi    a9, 1
+    s8i     a9, a8, 0
+    mov     a14, a10
+    movi    a10, g_lpp_buf
+    mov     a11, a7
+    movi    a12, 64
+    movi    a13, 1
+    call8   mc_lpp_add_temp
+    mov     a7, a10
+.Lrpt_after_temp:
 
     /* Decode board I2C sensor frames when cached (INA226 / BME280 / DS3231) */
     movi    a10, 0x2261; movi a11, 0; movi a12, 0; movi a13, 0; movi a14, g_sensor_out
@@ -479,7 +500,7 @@ rep_poll_telemetry_ui:
     movi    a10, .Lrep_mq_topic
     movi    a11, 15
     movi    a12, g_lpp_buf
-    movi    a13, 4
+    mov     a13, a7
     movi    a14, 0
     movi    a15, g_uplink_buf
     call8   mc_mqtt_encode_publish
@@ -616,6 +637,19 @@ app_main:
 
     call8   hal_read_batt_mv
     s16i    a10, a4, NODE_OFF_BATT_MV
+
+    /* Sample internal die temp once at boot (before Wi-Fi PHY init) */
+    call8   hal_read_temp_dC
+    movi    a8, MC_TEMP_INVALID
+    beq     a10, a8, 1f
+    movi    a8, NODE_OFF_TEMP_DC
+    add     a8, a4, a8
+    s16i    a10, a8, 0
+    movi    a8, NODE_OFF_TEMP_VALID
+    add     a8, a4, a8
+    movi    a9, 1
+    s8i     a9, a8, 0
+1:
 
     /* Run Phase 2 boot initialization (trial rollback, OTA, BLE+TRNG, LFS/storage, UI) */
     mov     a10, a4

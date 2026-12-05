@@ -742,6 +742,15 @@ mc_repeater_rx_admin_pkt:
     lsrs    r1, r0, #8; strb r1, [r10, #6]
     strb    r0, [r10, #7]
     movs    r3, #8
+    ldrb    r0, [r4, #NODE_OFF_TEMP_VALID]
+    cmp     r0, #0
+    beq     .Lrap_rq_send
+    movs    r0, #1;               strb r0, [r10, #8]
+    movs    r0, #LPP_TEMPERATURE; strb r0, [r10, #9]
+    ldrh    r0, [r4, #NODE_OFF_TEMP_DC]
+    lsrs    r1, r0, #8;           strb r1, [r10, #10]
+    strb    r0, [r10, #11]
+    movs    r3, #12
     b       .Lrap_rq_send
 
 .Lrap_rq_mcrs:

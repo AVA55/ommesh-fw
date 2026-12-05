@@ -88,6 +88,8 @@ g_esp_flash_unlocked:       .word 0
 g_batt_ema_q4:              .word 0
 g_batt_rep_mv:              .word 0
 g_batt_cal_code:            .word 0
+g_tsens_inited:             .word 0
+g_tsens_delta_dC:           .word 0
 
     .global g_esp_otadata_base
 g_esp_otadata_base:         .word 0
@@ -662,6 +664,171 @@ hal_read_batt_mv:
     movi    a2, 3850
     retw.n
     .size hal_read_batt_mv, .-hal_read_batt_mv
+
+/* ----------------------------------------------------------------------------
+ * i32 hal_read_temp_dC(void)
+ * Reads ESP32-S3 internal die temperature sensor (SENS SAR_TSENS_CTRL + eFuse
+ * BLOCK2 TEMP_CALIB, REGI2C TSENS_DAC=0xF -> offset=0, range -10..+80 degC).
+ * Returns signed 0.1 degC, or MC_TEMP_INVALID (-32768) in QEMU sim or timeout.
+ * ZERO muluh / mulsh / quou / remu instructions!
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .global hal_read_temp_dC
+    .type hal_read_temp_dC, @function
+hal_read_temp_dC:
+    entry   sp, 32
+
+    movi    a4, g_esp_sim_flash_ptr
+    l32i    a4, a4, 0
+    bnez    a4, .Lts_inv
+
+    /* One-time init (before Wi-Fi PHY): set TSENS_DAC=0xF (offset=0) & cache eFuse delta */
+    movi    a4, g_tsens_inited
+    l32i    a5, a4, 0
+    bnez    a5, .Lts_measure
+
+    /* Enable APB_SARADC clock (bit 28) & clear reset in SYSTEM_PERIP_CLK_EN0/RST_EN0 */
+    movi    a5, SYSTEM_BASE_RF
+    movi    a9, (1 << 28)
+    l32i    a8, a5, 0x18
+    or      a8, a8, a9
+    s32i    a8, a5, 0x18
+    l32i    a8, a5, 0x20
+    movi    a10, -1
+    xor     a9, a9, a10
+    and     a8, a8, a9
+    s32i    a8, a5, 0x20
+    memw
+
+    /* Power up analog I2C master (safe even if hal_read_batt_mv was not called first) */
+    movi    a5, 0x60008034          /* RTC_CNTL_ANA_CONF */
+    l32i    a8, a5, 0
+    movi    a9, 0xFFFBFFFF          /* clear I2C_RESET_POR_FORCE_PD(18) */
+    and     a8, a8, a9
+    movi    a9, 0x00480000          /* set I2C_RESET_POR_FORCE_PU(19) | SAR_I2C_PU(22) */
+    or      a8, a8, a9
+    s32i    a8, a5, 0
+    movi    a5, 0x60008000          /* RTC_CNTL_OPTIONS0 |= BB_I2C_FORCE_PU(7) */
+    l32i    a8, a5, 0
+    movi    a9, 0x80
+    or      a8, a8, a9
+    s32i    a8, a5, 0
+    memw
+
+    /* Enable I2C_SAR_ADC analog bus (regi2c_ctrl_ll_i2c_saradc_enable):
+     * ANA_CONFIG_REG (0x6000E044) &= ~BIT(18); ANA_CONFIG2_REG (0x6000E048) |= BIT(16) */
+    movi    a5, 0x6000E044
+    l32i    a8, a5, 0
+    movi    a9, ~(1 << 18)
+    and     a8, a8, a9
+    s32i    a8, a5, 0
+    l32i    a8, a5, 4               /* ANA_CONFIG2_REG = 0x6000E048 */
+    movi    a9, (1 << 16)
+    or      a8, a8, a9
+    s32i    a8, a5, 4
+    memw
+
+    /* Set I2C_SARADC_TSENS_DAC (block 0x69, host 1, reg 6, bits 3..0) = 0xF (offset 0, -10..80 C) */
+    movi    a6, ROM_I2C_WRITE_MASK
+    movi    a10, 0x69
+    movi    a11, 1
+    movi    a12, 6
+    movi    a13, 3
+    movi    a14, 0
+    movi    a15, 0xF
+    callx8  a6
+
+    /* Read factory eFuse BLOCK2 word 4: BLK_VERSION_MAJOR[1:0], TEMP_CALIB[12:4] */
+    movi    a5, EFUSE_BLK2_BASE
+    l32i    a6, a5, 0x10
+    extui   a8, a6, 0, 2            /* BLK_VERSION_MAJOR */
+    movi    a7, 0                   /* default delta_dC = 0 */
+    beqz    a8, 1f
+    extui   a7, a6, 4, 8            /* magnitude (0.1 degC) */
+    bbci    a6, 12, 1f              /* bit 12 = sign (1 = negative) */
+    neg     a7, a7
+1:
+    movi    a5, g_tsens_delta_dC
+    s32i    a7, a5, 0
+    movi    a8, 1
+    s32i    a8, a4, 0               /* g_tsens_inited = 1 */
+
+.Lts_measure:
+    movi    a4, SENS_SAR_BASE
+    /* Enable TSENS clock gate (bit 29 of SAR_PERI_CLK_GATE_CONF at +0x104) */
+    l32i    a8, a4, 0x104
+    movi    a9, (1 << 29)
+    or      a8, a8, a9
+    s32i    a8, a4, 0x104
+    /* Power up TSENS (matches ESP-IDF temperature_sensor_ll_enable(true)):
+     * SAR_TSENS_CTRL2 (+0x54) = CLK_INV(14) | XPD_FORCE=1(12) | XPD_WAIT=2 = 0x5002
+     * SAR_TSENS_CTRL  (+0x50) = CLK_DIV=6(21:14) | POWER_UP(22) | POWER_UP_FORCE(23) */
+    movi    a8, 0x5002
+    s32i    a8, a4, 0x54
+    movi    a8, 0x00C18000
+    s32i    a8, a4, 0x50
+    memw
+
+    /* Wait 1 ms (>300 us recommended by ESP-IDF) for analog bias to settle */
+    movi    a10, 1
+    call8   hal_delay_ms
+
+    /* Trigger DUMP_OUT (bit 24) and poll READY (bit 8) */
+    movi    a8, 0x01C18000
+    s32i    a8, a4, 0x50
+    memw
+
+    movi    a6, 50000
+.Lts_wait:
+    l32i    a8, a4, 0x50
+    bbsi    a8, 8, .Lts_got
+    addi    a6, a6, -1
+    bnez    a6, .Lts_wait
+
+    /* Timeout -> power down and return MC_TEMP_INVALID */
+    movi    a8, 0x00018000
+    s32i    a8, a4, 0x50
+    movi    a8, 0x4002
+    s32i    a8, a4, 0x54
+    memw
+    j       .Lts_inv
+
+.Lts_got:
+    /* Clear DUMP_OUT, read 8-bit OUT, then power down TSENS */
+    movi    a8, 0x00C18000
+    s32i    a8, a4, 0x50
+    memw
+    l32i    a8, a4, 0x50
+    extui   a5, a8, 0, 8            /* a5 = raw (0..255) */
+    movi    a8, 0x00018000
+    s32i    a8, a4, 0x50
+    movi    a8, 0x4002
+    s32i    a8, a4, 0x54
+    memw
+
+    /* Convert (offset = 0): T(0.1 C) = ((4386 * raw + 300) / 1000) - 205 - delta_dC */
+    movi    a8, 4386
+    mull    a10, a5, a8
+    movi    a8, 300
+    add     a10, a10, a8
+    movi    a11, 1000
+    call8   xt_udiv32
+    movi    a8, 205
+    sub     a10, a10, a8
+    movi    a8, g_tsens_delta_dC
+    l32i    a8, a8, 0
+    sub     a2, a10, a8
+
+    movi    a8, -550
+    blt     a2, a8, .Lts_inv
+    movi    a8, 1500
+    blt     a8, a2, .Lts_inv
+    retw.n
+
+.Lts_inv:
+    movi    a2, MC_TEMP_INVALID
+    retw.n
+    .size hal_read_temp_dC, .-hal_read_temp_dC
 
 /* ----------------------------------------------------------------------------
  * u32 hal_flash_read(u32 addr=a2, u8 *dst=a3, u32 len=a4) -> 0=ok

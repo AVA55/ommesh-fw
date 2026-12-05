@@ -632,6 +632,14 @@ mc_repeater_rx_admin_pkt:
     lhu     t0, NODE_OFF_BATT_MV(s0); addi t0, t0, 5; li t1, 10; divu t0, t0, t1
     srli    t1, t0, 8; sb t1, 6(s6); sb t0, 7(s6)
     li      a3, 8
+    lbu     t0, NODE_OFF_TEMP_VALID(s0)
+    beqz    t0, .Lrap_rq_send
+    li      t0, 1;               sb t0, 8(s6)
+    li      t0, LPP_TEMPERATURE; sb t0, 9(s6)
+    lhu     t0, NODE_OFF_TEMP_DC(s0)
+    srli    t1, t0, 8;           sb t1, 10(s6)
+    sb      t0, 11(s6)
+    li      a3, 12
     j       .Lrap_rq_send
 
 .Lrap_rq_mcrs:

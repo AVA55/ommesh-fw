@@ -150,7 +150,7 @@ _rptr_telemetry_step:
     sub     sp, sp, #24             /* sp+0..7: stack args, sp+8..23: reading scratch */
     ldr     r4, =g_node_state
 
-    /* Refresh battery mV and push CayenneLPP voltage */
+    /* Refresh battery mV and push CayenneLPP voltage + internal die temp */
     bl      hal_read_batt_mv
     strh    r0, [r4, #NODE_OFF_BATT_MV]
     str     r0, [sp, #0]
@@ -160,6 +160,24 @@ _rptr_telemetry_step:
     movs    r3, #1                  /* CHANNEL_SELF */
     bl      mc_lpp_add_volt
     mov     r5, r0                  /* lpp_len */
+
+    bl      hal_read_temp_dC
+    ldr     r1, =MC_TEMP_INVALID
+    cmp     r0, r1
+    beq     .Lrt_no_temp
+    strh    r0, [r4, #NODE_OFF_TEMP_DC]
+    movs    r1, #1
+    strb    r1, [r4, #NODE_OFF_TEMP_VALID]
+    str     r0, [sp, #0]
+    ldr     r0, =g_telem_buf
+    movs    r1, #128
+    mov     r2, r5
+    movs    r3, #1                  /* CHANNEL_SELF */
+    bl      mc_lpp_add_temp
+    cmp     r0, #0
+    it      ne
+    movne   r5, r0
+.Lrt_no_temp:
 
     /* Decode onboard I2C sensor snapshots & RTC calendar if present */
     ldr     r0, =g_sensor_raw
@@ -780,9 +798,17 @@ app_main:
     add     r2, r4, #NODE_OFF_PUB_KEY
     bl      mc_ble_find_bond
 
-    /* Read initial battery mV, init display & render initial UI page */
+    /* Read initial battery mV + internal die temp, init display & render initial UI page */
     bl      hal_read_batt_mv
     strh    r0, [r4, #NODE_OFF_BATT_MV]
+    bl      hal_read_temp_dC
+    ldr     r1, =MC_TEMP_INVALID
+    cmp     r0, r1
+    beq     .Lrptr_boot_notemp
+    strh    r0, [r4, #NODE_OFF_TEMP_DC]
+    movs    r1, #1
+    strb    r1, [r4, #NODE_OFF_TEMP_VALID]
+.Lrptr_boot_notemp:
     bl      hal_display_init
     ldr     r0, =.Ls_disp_rptr
     movs    r1, #13

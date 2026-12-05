@@ -171,15 +171,18 @@
 .equ NODE_OFF_LAST_ADMIN_TS,    220
 .equ NODE_OFF_NEIGHBOR_COUNT,   224
 .equ NODE_OFF_NEIGHBORS,        228
-/* v1.19 NodeState extensions inside _pad (1006..1015) */
+/* v1.19 NodeState extensions inside _pad (1005..1015) */
+.equ NODE_OFF_TEMP_VALID,         1005  /* u8 (0=no reading, 1=valid internal temp in NODE_OFF_TEMP_DC) */
 .equ NODE_OFF_FLOOD_MAX_UNSCOPED, 1006  /* u8 (0=default/off; 1..63=unscoped & scope-0 flood cap, #3682) */
 .equ NODE_OFF_FLOOD_MAX_ADVERT,   1007  /* u8 (0=default/off; 1..63=advert flood cap) */
 .equ NODE_OFF_ADVERT_LOC_POLICY,  1008  /* u8 (0=none, 1=share, 2=prefs, #3815) */
 .equ NODE_OFF_TZ_QUARTER_HRS,     1009  /* i8 (-48..+56 = -12.00..+14.00h in 15-min steps, #3610/#3617) */
 .equ NODE_OFF_ADC_MULT_X1000,     1010  /* u16 (0=board default; 1..10000 = 0.001..10.000, #3785) */
 .equ NODE_OFF_GPS_PERIOD_S,       1012  /* u16 (0=continuous; >0=periodic GPS interval secs, #3753) */
-.equ NODE_OFF_SEEN,             1016
-.equ NODE_STRUCT_SIZE,          2048
+.equ NODE_OFF_TEMP_DC,            1014  /* i16 (signed 0.1 degC internal MCU die temperature) */
+.equ NODE_OFF_SEEN,               1016
+.equ NODE_STRUCT_SIZE,            2048
+.equ MC_TEMP_INVALID,             -32768  /* i16/i32 sentinel when MCU temp sensor unavailable */
 
 /* v1.19 ACL permission roles (#4014) */
 .equ PERM_ACL_GUEST,            1

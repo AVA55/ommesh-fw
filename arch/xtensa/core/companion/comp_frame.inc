@@ -1045,7 +1045,19 @@ mc_companion_handle_frame:
     movi    a8, LPP_VOLTAGE; s8i a8, a7, 9
     l16ui   a10, a2, NODE_OFF_BATT_MV; addi a10, a10, 5; movi a11, 10; call8 xt_udiv32
     extui   a8, a10, 8, 8; s8i a8, a7, 10; s8i a10, a7, 11
-    movi    a4, 12; j .Lcf_finish
+    movi    a4, 12
+    movi    a8, NODE_OFF_TEMP_VALID
+    add     a8, a2, a8
+    l8ui    a8, a8, 0
+    beqz    a8, .Lcf_finish
+    movi    a8, 1;               s8i a8, a7, 12
+    movi    a8, LPP_TEMPERATURE; s8i a8, a7, 13
+    movi    a8, NODE_OFF_TEMP_DC
+    add     a8, a2, a8
+    l16ui   a10, a8, 0
+    extui   a8, a10, 8, 8; s8i a8, a7, 14; s8i a10, a7, 15
+    movi    a4, 16
+    j       .Lcf_finish
 
 /* --- 40, 41, 42 --- */
 .Lcmd_get_custom_vars:

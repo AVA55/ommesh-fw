@@ -566,6 +566,23 @@ comp_poll_ui_gps:
     movi    a12, 64
     movi    a13, 1
     call8   mc_lpp_add_volt
+    mov     a5, a10
+    call8   hal_read_temp_dC
+    movi    a8, MC_TEMP_INVALID
+    beq     a10, a8, .Lcpg_done
+    movi    a8, NODE_OFF_TEMP_DC
+    add     a8, a2, a8
+    s16i    a10, a8, 0
+    movi    a8, NODE_OFF_TEMP_VALID
+    add     a8, a2, a8
+    movi    a9, 1
+    s8i     a9, a8, 0
+    mov     a14, a10
+    movi    a10, g_lpp_buf
+    mov     a11, a5
+    movi    a12, 64
+    movi    a13, 1
+    call8   mc_lpp_add_temp
 
 .Lcpg_done:
     retw.n
@@ -723,6 +740,19 @@ app_main:
 
     call8   hal_read_batt_mv
     s16i    a10, a4, NODE_OFF_BATT_MV
+
+    /* Sample internal die temp once at boot (before Wi-Fi PHY init) */
+    call8   hal_read_temp_dC
+    movi    a8, MC_TEMP_INVALID
+    beq     a10, a8, 1f
+    movi    a8, NODE_OFF_TEMP_DC
+    add     a8, a4, a8
+    s16i    a10, a8, 0
+    movi    a8, NODE_OFF_TEMP_VALID
+    add     a8, a4, a8
+    movi    a9, 1
+    s8i     a9, a8, 0
+1:
 
     /* Run Phase 2 boot initialization (trial rollback, OTA, BLE+TRNG, LFS/storage, UI) */
     mov     a10, a4

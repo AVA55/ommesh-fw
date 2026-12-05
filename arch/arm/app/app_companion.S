@@ -869,7 +869,7 @@ app_main:
     add     r2, r4, #NODE_OFF_PUB_KEY
     bl      mc_ble_find_bond
 
-    /* Read battery mV + initial CayenneLPP encoding + wake & render Companion UI */
+    /* Read battery mV + internal die temp + initial CayenneLPP encoding */
     bl      hal_read_batt_mv
     strh    r0, [r4, #NODE_OFF_BATT_MV]
     sub     sp, sp, #8
@@ -879,6 +879,21 @@ app_main:
     movs    r2, #0
     movs    r3, #1
     bl      mc_lpp_add_volt
+    str     r0, [sp, #4]
+    bl      hal_read_temp_dC
+    ldr     r1, =MC_TEMP_INVALID
+    cmp     r0, r1
+    beq     .Lcomp_boot_notemp
+    strh    r0, [r4, #NODE_OFF_TEMP_DC]
+    movs    r1, #1
+    strb    r1, [r4, #NODE_OFF_TEMP_VALID]
+    str     r0, [sp, #0]
+    ldr     r0, =g_telem_buf
+    movs    r1, #128
+    ldr     r2, [sp, #4]
+    movs    r3, #1
+    bl      mc_lpp_add_temp
+.Lcomp_boot_notemp:
     add     sp, sp, #8
 
     bl      hal_display_init
@@ -1174,6 +1189,21 @@ app_main:
     movs    r2, #0
     movs    r3, #1
     bl      mc_lpp_add_volt
+    str     r0, [sp, #4]
+    bl      hal_read_temp_dC
+    ldr     r1, =MC_TEMP_INVALID
+    cmp     r0, r1
+    beq     .Lcomp_1hz_notemp
+    strh    r0, [r4, #NODE_OFF_TEMP_DC]
+    movs    r1, #1
+    strb    r1, [r4, #NODE_OFF_TEMP_VALID]
+    str     r0, [sp, #0]
+    ldr     r0, =g_telem_buf
+    movs    r1, #128
+    ldr     r2, [sp, #4]
+    movs    r3, #1
+    bl      mc_lpp_add_temp
+.Lcomp_1hz_notemp:
     add     sp, sp, #8
 
 .Lcomp_1hz_gps:

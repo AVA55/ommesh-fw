@@ -570,6 +570,17 @@ mc_repeater_rx_admin_pkt:
     movi    a8, 216; add a8, sp, a8
     extui   a9, a10, 8, 8; s8i a9, a8, 6; s8i a10, a8, 7
     movi    a6, 8
+    movi    a9, NODE_OFF_TEMP_VALID
+    add     a9, a2, a9
+    l8ui    a9, a9, 0
+    beqz    a9, .Lxrap_rq_send
+    movi    a9, 1;               s8i a9, a8, 8
+    movi    a9, LPP_TEMPERATURE; s8i a9, a8, 9
+    movi    a9, NODE_OFF_TEMP_DC
+    add     a9, a2, a9
+    l16ui   a10, a9, 0
+    extui   a9, a10, 8, 8; s8i a9, a8, 10; s8i a10, a8, 11
+    movi    a6, 12
     j       .Lxrap_rq_send
 
 .Lxrap_rq_mcrs:

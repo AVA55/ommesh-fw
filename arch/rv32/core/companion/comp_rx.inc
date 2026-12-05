@@ -347,7 +347,16 @@ mc_companion_rx_packet:
     li      t0, 1; sb t0, 4(s6); li t0, 116; sb t0, 5(s6)
     lhu     t0, NODE_OFF_BATT_MV(s0); addi t0, t0, 5; li t1, 10; divu t0, t0, t1
     srli    t1, t0, 8; sb t1, 6(s6); sb t0, 7(s6)
-    mv      a0, sp; li a1, MC_PT_RESPONSE; mv a2, s6; li a3, 8; call _rx_build_return_pkt
+    li      a3, 8
+    lbu     t0, NODE_OFF_TEMP_VALID(s0)
+    beqz    t0, 2f
+    li      t0, 1;               sb t0, 8(s6)
+    li      t0, LPP_TEMPERATURE; sb t0, 9(s6)
+    lhu     t0, NODE_OFF_TEMP_DC(s0)
+    srli    t1, t0, 8;           sb t1, 10(s6)
+    sb      t0, 11(s6)
+    li      a3, 12
+2:  mv      a0, sp; li a1, MC_PT_RESPONSE; mv a2, s6; call _rx_build_return_pkt
     j       .Lrx_none
 .Lrx_rq_mcrs:
     li      t0, 6; bltu s8, t0, .Lrx_none

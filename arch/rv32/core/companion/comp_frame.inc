@@ -861,6 +861,13 @@ mc_companion_handle_frame:
     lhu     a0, NODE_OFF_BATT_MV(s0); addi a0, a0, 5; li t0, 10; divu s6, a0, t0
     srli    a0, s6, 8; call .Lcomp_put8
     mv      a0, s6;    call .Lcomp_put8
+    lbu     t0, NODE_OFF_TEMP_VALID(s0)
+    beqz    t0, .Lcomp_finalize
+    li      a0, 1;               call .Lcomp_put8
+    li      a0, LPP_TEMPERATURE; call .Lcomp_put8
+    lhu     s6, NODE_OFF_TEMP_DC(s0)
+    srli    a0, s6, 8;           call .Lcomp_put8
+    mv      a0, s6;              call .Lcomp_put8
     j       .Lcomp_finalize
 .Lcmd_send_bin_req:
     li      t0, 34; bltu s2, t0, .Lcomp_err_arg

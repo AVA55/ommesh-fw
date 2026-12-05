@@ -710,7 +710,17 @@ mc_companion_rx_packet:
     movi    a8, 1; s8i a8, a5, 4; movi a8, LPP_VOLTAGE; s8i a8, a5, 5
     l16ui   a10, a2, NODE_OFF_BATT_MV; addi a10, a10, 5; movi a11, 10; call8 xt_udiv32
     extui   a8, a10, 8, 8; s8i a8, a5, 6; s8i a10, a5, 7
-    movi    a13, 8; j .Lrx_req_send
+    movi    a13, 8
+    movi    a8, NODE_OFF_TEMP_VALID
+    add     a8, a2, a8
+    l8ui    a8, a8, 0
+    beqz    a8, .Lrx_req_send
+    movi    a8, 1; s8i a8, a5, 8; movi a8, LPP_TEMPERATURE; s8i a8, a5, 9
+    movi    a8, NODE_OFF_TEMP_DC
+    add     a8, a2, a8
+    l16ui   a10, a8, 0
+    extui   a8, a10, 8, 8; s8i a8, a5, 10; s8i a10, a5, 11
+    movi    a13, 12; j .Lrx_req_send
 .Lrx_req_ka:
     movi    a13, 4
 .Lrx_req_send:

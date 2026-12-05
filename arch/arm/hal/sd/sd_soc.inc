@@ -314,6 +314,13 @@ sd_clock_hfclk_request:
     svc     #SVC_SD_HFCLK_REQ
     bx      lr
 
+    .global sd_temp_get
+    .type sd_temp_get, %function
+    .thumb_func
+sd_temp_get:
+    svc     #SVC_SD_TEMP_GET
+    bx      lr
+
     .global sd_ble_enable
     .type sd_ble_enable, %function
     .thumb_func

@@ -2089,6 +2089,14 @@ mc_companion_handle_frame:
     udiv    r5, r0, r1
     lsrs    r0, r5, #8;                bl _cmp_put8
     mov     r0, r5;                    bl _cmp_put8
+    ldrb    r0, [r4, #NODE_OFF_TEMP_VALID]
+    cmp     r0, #0
+    beq     .Lcmp_finish
+    movs    r0, #1;                    bl _cmp_put8
+    movs    r0, #LPP_TEMPERATURE;      bl _cmp_put8
+    ldrh    r5, [r4, #NODE_OFF_TEMP_DC]
+    lsrs    r0, r5, #8;                bl _cmp_put8
+    mov     r0, r5;                    bl _cmp_put8
     b       .Lcmp_finish
 
 .Lcmd_send_bin_req:

@@ -737,10 +737,19 @@ mc_companion_rx_packet:
     adds    r0, r0, #5; movs r1, #10; udiv r0, r0, r1
     lsrs    r1, r0, #8;   strb r1, [r6, #6]
     strb    r0, [r6, #7]
-    mov     r0, sp
+    movs    r3, #8
+    ldrb    r0, [r4, #NODE_OFF_TEMP_VALID]
+    cmp     r0, #0
+    beq     3f
+    movs    r0, #1;               strb r0, [r6, #8]
+    movs    r0, #LPP_TEMPERATURE; strb r0, [r6, #9]
+    ldrh    r0, [r4, #NODE_OFF_TEMP_DC]
+    lsrs    r1, r0, #8;           strb r1, [r6, #10]
+    strb    r0, [r6, #11]
+    movs    r3, #12
+3:  mov     r0, sp
     movs    r1, #MC_PT_RESPONSE
     mov     r2, r6
-    movs    r3, #8
     bl      _rx_build_return_pkt
     b       .Lrx_none
 

@@ -608,6 +608,32 @@ static void test_5_repeater_air_and_pushes(void) {
     mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3);
     CHECK_EQ(t_push[3], PUSH_CODE_TELEMETRY_RESPONSE, "t5_telem_rem_push");
 
+    /* 3b. Internal MCU temperature (CayenneLPP ch1 LPP_TEMPERATURE 0x67) self (+36.5 C) & remote (-12.5 C) */
+    t_node_a[NODE_OFF_TEMP_VALID] = 1;
+    t_node_a[NODE_OFF_TEMP_DC + 0] = (u8)(365u & 0xFFu);
+    t_node_a[NODE_OFF_TEMP_DC + 1] = (u8)((365u >> 8) & 0xFFu);
+    cmd[0] = CMD_SEND_TELEMETRY_REQ; cmd[1] = 0; cmd[2] = 0; cmd[3] = 0;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 4), 19u, "t5_telem_self_temp_len");
+    CHECK_EQ(t_out[15], 1u, "t5_telem_self_temp_ch");
+    CHECK_EQ(t_out[16], (u8)LPP_TEMPERATURE, "t5_telem_self_temp_type");
+    CHECK_EQ(t_out[17], 0x01u, "t5_telem_self_temp_hi");
+    CHECK_EQ(t_out[18], 0x6Du, "t5_telem_self_temp_lo");
+
+    t_node_r[NODE_OFF_TEMP_VALID] = 1;
+    t_node_r[NODE_OFF_TEMP_DC + 0] = (u8)((u16)(-125) & 0xFFu);
+    t_node_r[NODE_OFF_TEMP_DC + 1] = (u8)(((u16)(-125) >> 8) & 0xFFu);
+    memcpy(cmd + 4, t_node_r + NODE_OFF_PUB_KEY, 32);
+    send_cmd(t_node_a, cmd, 36); CHECK_EQ(t_out[3], RESP_CODE_SENT, "t5_telem_rem_t_sent");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, g_comp_tx_pkt, t_pkt2, 0), 1u, "t5_telem_rptr_t");
+    CHECK(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3) >= 19u, "t5_telem_rem_t_len");
+    CHECK_EQ(t_push[3], PUSH_CODE_TELEMETRY_RESPONSE, "t5_telem_rem_t_push");
+    CHECK_EQ(t_push[15], 1u, "t5_telem_rem_t_ch");
+    CHECK_EQ(t_push[16], (u8)LPP_TEMPERATURE, "t5_telem_rem_t_type");
+    CHECK_EQ(t_push[17], 0xFFu, "t5_telem_rem_t_hi");
+    CHECK_EQ(t_push[18], 0x83u, "t5_telem_rem_t_lo");
+    t_node_a[NODE_OFF_TEMP_VALID] = 0;
+    t_node_r[NODE_OFF_TEMP_VALID] = 0;
+
     /* LOGOUT -> HAS_CONNECTION ERR */
     cmd[0] = CMD_LOGOUT; memcpy(cmd + 1, t_node_r + NODE_OFF_PUB_KEY, 32);
     send_cmd(t_node_a, cmd, 33); CHECK_EQ(t_out[3], RESP_CODE_OK, "t5_logout_ok");

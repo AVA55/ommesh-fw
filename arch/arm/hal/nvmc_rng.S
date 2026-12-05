@@ -12,6 +12,12 @@
     .equ RNG_CONFIG,            0x504
     .equ RNG_VALUE,             0x508
 
+    .equ NRF_TEMP_BASE,         0x4000C000
+    .equ TEMP_TASKS_START,      0x000
+    .equ TEMP_TASKS_STOP,       0x004
+    .equ TEMP_EVENTS_DATARDY,   0x100
+    .equ TEMP_VALUE,            0x508
+
     .equ NRF_NVMC_BASE,         0x4001E000
     .equ NVMC_READY,            0x400
     .equ NVMC_CONFIG,           0x504
@@ -404,6 +410,97 @@ hal_read_batt_mv:
     movw    r0, #3700               /* fallback nominal 3.7 V */
     pop     {r4-r6, pc}
     .size hal_read_batt_mv, . - hal_read_batt_mv
+
+
+/* ----------------------------------------------------------------------------
+ * i32 hal_read_temp_dC()
+ * Reads nRF52840 internal die temperature sensor (0.25 degC raw -> 0.1 degC
+ * signed). Uses SoftDevice sd_temp_get() when S140 is active, or NRF_TEMP
+ * (0x4000C000) directly when bare-metal. Returns MC_TEMP_INVALID (-32768) in
+ * QEMU simulation or on timeout/error.
+ * ---------------------------------------------------------------------------- */
+    .weak   g_nrf_sim_flash_ptr
+    .section .text.hal_read_temp_dC, "ax", %progbits
+    .global hal_read_temp_dC
+    .type hal_read_temp_dC, %function
+    .thumb_func
+hal_read_temp_dC:
+    push    {r4, lr}
+    ldr     r0, =g_nrf_sim_flash_ptr
+    cmp     r0, #0
+    beq     1f
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Ltemp_inv
+1:
+    bl      sd_is_enabled
+    cmp     r0, #0
+    beq     .Ltemp_bare
+
+    /* SoftDevice S140 active: NRF_TEMP is restricted -> use SVC sd_temp_get */
+    sub     sp, sp, #8
+    mov     r0, sp
+    bl      sd_temp_get
+    cmp     r0, #0
+    bne     .Ltemp_sd_err
+    ldr     r0, [sp, #0]            /* signed i32 in 0.25 degC units */
+    add     sp, sp, #8
+    b       .Ltemp_conv
+.Ltemp_sd_err:
+    add     sp, sp, #8
+    b       .Ltemp_inv
+
+.Ltemp_bare:
+    ldr     r4, =NRF_TEMP_BASE
+    movs    r0, #0
+    str     r0, [r4, #TEMP_EVENTS_DATARDY]
+    movs    r0, #1
+    str     r0, [r4, #TEMP_TASKS_START]
+    ldr     r1, =200000
+2:
+    ldr     r0, [r4, #TEMP_EVENTS_DATARDY]
+    cmp     r0, #0
+    bne     3f
+    subs    r1, r1, #1
+    bne     2b
+    movs    r0, #1
+    str     r0, [r4, #TEMP_TASKS_STOP]
+    b       .Ltemp_inv
+3:
+    ldr     r0, [r4, #TEMP_VALUE]   /* signed i32 in 0.25 degC units */
+    movs    r1, #0
+    str     r1, [r4, #TEMP_EVENTS_DATARDY]
+    movs    r1, #1
+    str     r1, [r4, #TEMP_TASKS_STOP]
+
+.Ltemp_conv:
+    /* Convert 0.25 degC -> 0.1 degC with symmetric rounding: round(x * 5 / 2) */
+    add     r0, r0, r0, lsl #2
+    cmp     r0, #0
+    blt     4f
+    adds    r0, r0, #1
+    asrs    r0, r0, #1
+    b       5f
+4:
+    rsbs    r0, r0, #0
+    adds    r0, r0, #1
+    asrs    r0, r0, #1
+    rsbs    r0, r0, #0
+5:
+    ldr     r1, =-550
+    cmp     r0, r1
+    blt     .Ltemp_inv
+    ldr     r1, =1500
+    cmp     r0, r1
+    bgt     .Ltemp_inv
+    pop     {r4, pc}
+
+.Ltemp_inv:
+    ldr     r0, =MC_TEMP_INVALID
+    pop     {r4, pc}
+    .size hal_read_temp_dC, . - hal_read_temp_dC
+
+    .text
 
 
 /* ----------------------------------------------------------------------------
