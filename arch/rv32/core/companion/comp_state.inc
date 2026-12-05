@@ -115,7 +115,6 @@ g_comp_sign_buf:        .space COMP_MAX_SIGN_LEN
 g_comp_fg_state:        .space 912
 g_comp_sign_active:     .byte 0
 g_comp_manual_add:      .byte 0
-g_comp_telem_modes:     .byte 0x02
 g_comp_loc_policy:      .byte 0
 g_comp_multi_acks:      .byte 0
 g_comp_fg_en:           .byte 0
@@ -124,13 +123,11 @@ g_comp_fw_chan:         .byte 0
 g_ui_ota_chk:           .byte 0
 .globl g_ui_adv_feedback
 g_ui_adv_feedback:      .byte 0
-g_comp_led_en:          .byte 1
 .globl g_comp_screen_mode
 g_comp_screen_mode:     .byte 0
 .globl g_comp_screen_dirty
 g_comp_screen_dirty:    .byte 0
 g_comp_autoadd_cfg:     .byte 0
-g_comp_autoadd_hops:    .byte 64
 
 .balign 4
 .globl g_comp_ble_pin
@@ -159,6 +156,9 @@ g_ota_chk_ctx:          .space 64
 .section .data.comp_defaults, "aw", @progbits
 .globl g_comp_gps_en
 g_comp_gps_en:          .byte 1
+g_comp_telem_modes:     .byte 0x02
+g_comp_led_en:          .byte 1
+g_comp_autoadd_hops:    .byte 64
 
 .section .rodata.companion_v14, "a", @progbits
 .Lcomp_build_date:  .asciz "2026-12-04"

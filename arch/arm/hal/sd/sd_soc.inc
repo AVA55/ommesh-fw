@@ -145,10 +145,14 @@ g_ui_ble_pin_active:    .word 0
 g_ui_ble_redraw:        .word 0
 
 /* BLE Link / Pairing State */
+    .section .data.sd_ble_state, "aw", %progbits
+    .balign 2
 ble_conn_handle:        .hword 0xFFFF
+ble_adv_handle:         .byte 0xFF
+    .bss
+    .balign 2
 ble_rx_handle:          .hword 0
 ble_tx_handle:          .hword 0
-ble_adv_handle:         .byte 0xFF
 ble_authenticated:      .byte 0
 ble_pairing_started:    .byte 0
 ble_scan_len:           .byte 0
