@@ -12,9 +12,10 @@
 /* Phase 2 per-node config fields inside NodeState._pad (996..1015) */
 .equ NODE_OFF_SEEN_SIZE,        1002    /* u16 (0 -> default 160; 160..512) */
 .equ NODE_OFF_FLOOD_TTL,        1004    /* u8  (0=off, 5..60) */
-.equ NODE_OFF_AIRTIME_FACTOR,   1005    /* u8  (0 -> default 1; 1..99) */
 
 
+.weak g_rptr_af
+.weak g_rptr_af_set
 .weak mc_storage_load_pair_safe
 .weak mc_timesync_note_set
 .weak mc_timesync_build_req
@@ -257,9 +258,18 @@ mc_repeater_load_mcrs_flash:
     bnez    a0, 1f; ori t0, t0, 1
 1:  sh      t0, NODE_OFF_FLAGS(s0); j .Lrvr_next
 .Lrvr_k_af:
-    li      a1, 1; call .Lrvr_scaled
-    li      t0, 99; bgtu a0, t0, .Lrvr_next
-    sb      a0, NODE_OFF_AIRTIME_FACTOR(s0); j .Lrvr_next
+    li      a1, 1
+    call    .Lrvr_scaled
+    li      t0, 99
+    bgtu    a0, t0, .Lrvr_next
+    la      t1, g_rptr_af
+    beqz    t1, .Lrvr_next
+    sw      a0, 0(t1)
+    la      t1, g_rptr_af_set
+    beqz    t1, .Lrvr_next
+    li      t0, 1
+    sw      t0, 0(t1)
+    j       .Lrvr_next
 .Lrvr_k_seen:
     li      a1, 1; call .Lrvr_scaled
     li      t0, RPTR_SEEN_MIN; bltu a0, t0, .Lrvr_next

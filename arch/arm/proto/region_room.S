@@ -431,6 +431,55 @@ _rr_starts:
     movs    r0, #0
     pop     {r4, pc}
 
+/* Local bounded writers operating on (r8=resp, r10=pos, r9=cap) */
+    .type _rr_putc, %function
+    .thumb_func
+_rr_putc:
+    cmp     r10, r9
+    bhs     1f
+    strb    r0, [r8, r10]
+    add     r10, r10, #1
+1:  bx      lr
+
+    .type _rr_puts, %function
+    .thumb_func
+_rr_puts:
+    push    {r4, lr}
+    mov     r4, r0
+1:  ldrb    r0, [r4], #1
+    cbz     r0, 2f
+    bl      _rr_putc
+    b       1b
+2:  pop     {r4, pc}
+
+    .type _rr_put_u32, %function
+    .thumb_func
+_rr_put_u32:
+    push    {r4-r6, lr}
+    sub     sp, sp, #16
+    movs    r4, #0
+    movs    r5, #10
+    cmp     r0, #0
+    bne     1f
+    movs    r0, #'0'
+    bl      _rr_putc
+    b       3f
+1:  cbz     r0, 2f
+    udiv    r6, r0, r5
+    mls     r1, r6, r5, r0
+    adds    r1, r1, #'0'
+    strb    r1, [sp, r4]
+    adds    r4, r4, #1
+    mov     r0, r6
+    b       1b
+2:  cbz     r4, 3f
+    subs    r4, r4, #1
+    ldrb    r0, [sp, r4]
+    bl      _rr_putc
+    b       2b
+3:  add     sp, sp, #16
+    pop     {r4-r6, pc}
+
 /* u32 mc_room_cli(RoomState *r, u32 now_sec, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap)
  * Args: r0=r, r1=now_sec, r2=cmd, r3=cmd_len, [sp+0]=resp, [sp+4]=resp_cap
  * Returns response byte length, or 0 if not a room-specific CLI command.
@@ -439,20 +488,21 @@ _rr_starts:
     .type mc_room_cli, %function
     .thumb_func
 mc_room_cli:
-    push    {r4-r9, lr}             /* 28 bytes -> [sp+28]=resp, [sp+32]=resp_cap */
+    push    {r4-r10, lr}            /* 32 bytes (8B aligned) -> [sp+32]=resp, [sp+36]=resp_cap */
     mov     r4, r0                  /* room */
     mov     r5, r1                  /* now_sec */
     mov     r6, r2                  /* cmd */
     mov     r7, r3                  /* cmd_len */
-    ldr     r8, [sp, #28]           /* resp */
-    ldr     r9, [sp, #32]           /* resp_cap */
+    ldr     r8, [sp, #32]           /* resp */
+    ldr     r9, [sp, #36]           /* resp_cap */
+    movs    r10, #0                 /* pos */
 
     /* 1. "room.post" */
     mov     r0, r6
     mov     r1, r7
     ldr     r2, =.Ls_rm_post
     bl      _rr_starts
-    cbz     r0, .Lrc_chk_rep
+    cbz     r0, .Lrc_chk_stats
     add     r1, r6, r0              /* rest ptr */
     sub     r2, r7, r0              /* rest len */
     /* Skip spaces */
@@ -478,14 +528,67 @@ mc_room_cli:
     mov     r1, r8
     mov     r2, r9
     bl      _rr_copy_cstr
-    pop     {r4-r9, pc}
+    pop     {r4-r10, pc}
 
 .Lrc_empty_post:
     ldr     r0, =.Ls_rm_empty
     mov     r1, r8
     mov     r2, r9
     bl      _rr_copy_cstr
-    pop     {r4-r9, pc}
+    pop     {r4-r10, pc}
+
+    /* 2. "room.stats" -> "posts=<N> pushes=<M>" */
+.Lrc_chk_stats:
+    mov     r0, r6
+    mov     r1, r7
+    ldr     r2, =.Ls_rm_stats
+    bl      _rr_starts
+    cbz     r0, .Lrc_chk_clear
+    ldr     r0, =.Ls_rm_posts_pfx
+    bl      _rr_puts
+    ldr     r0, [r4, #ROOM_OFF_POST_COUNT]
+    bl      _rr_put_u32
+    ldr     r0, =.Ls_rm_pushes_pfx
+    bl      _rr_puts
+    ldr     r0, [r4, #ROOM_OFF_PUSH_COUNT]
+    bl      _rr_put_u32
+    mov     r0, r10
+    pop     {r4-r10, pc}
+
+    /* 3. "room.clear" -> reset next_post/post_count and zero post ring, reply "OK" */
+.Lrc_chk_clear:
+    mov     r0, r6
+    mov     r1, r7
+    ldr     r2, =.Ls_rm_clear
+    bl      _rr_starts
+    cbz     r0, .Lrc_chk_disc
+    movs    r0, #0
+    str     r0, [r4, #ROOM_OFF_NEXT_POST]
+    str     r0, [r4, #ROOM_OFF_POST_COUNT]
+    add     r1, r4, #ROOM_OFF_POSTS
+    movw    r2, #(ROOM_POST_MAX * ROOM_POST_STRIDE)
+1:  cbz     r2, 2f
+    str     r0, [r1], #4
+    subs    r2, r2, #4
+    b       1b
+2:  ldr     r0, =.Ls_rm_ok
+    mov     r1, r8
+    mov     r2, r9
+    bl      _rr_copy_cstr
+    pop     {r4-r10, pc}
+
+    /* 4. "discover.neighbors" -> "Unknown command" */
+.Lrc_chk_disc:
+    mov     r0, r6
+    mov     r1, r7
+    ldr     r2, =.Ls_rm_disc_nbr
+    bl      _rr_starts
+    cbz     r0, .Lrc_chk_rep
+    ldr     r0, =.Ls_rm_unk
+    mov     r1, r8
+    mov     r2, r9
+    bl      _rr_copy_cstr
+    pop     {r4-r10, pc}
 
 .Lrc_chk_rep:
     mov     r0, r6
@@ -497,7 +600,7 @@ mc_room_cli:
     mov     r1, r8
     mov     r2, r9
     bl      _rr_copy_cstr
-    pop     {r4-r9, pc}
+    pop     {r4-r10, pc}
 
 .Lrc_chk_nbr:
     mov     r0, r6
@@ -509,7 +612,7 @@ mc_room_cli:
     mov     r1, r8
     mov     r2, r9
     bl      _rr_copy_cstr
-    pop     {r4-r9, pc}
+    pop     {r4-r10, pc}
 
 .Lrc_chk_role:
     mov     r0, r6
@@ -521,21 +624,27 @@ mc_room_cli:
     mov     r1, r8
     mov     r2, r9
     bl      _rr_copy_cstr
-    pop     {r4-r9, pc}
+    pop     {r4-r10, pc}
 
 .Lrc_none:
     movs    r0, #0
-    pop     {r4-r9, pc}
+    pop     {r4-r10, pc}
     .size mc_room_cli, . - mc_room_cli
 
 
     .section .rodata
 .Ls_rm_post:        .asciz "room.post"
+.Ls_rm_stats:       .asciz "room.stats"
+.Ls_rm_clear:       .asciz "room.clear"
+.Ls_rm_disc_nbr:    .asciz "discover.neighbors"
 .Ls_rm_setrep:      .asciz "set repeat on"
 .Ls_rm_nbr:         .asciz "neighbors"
 .Ls_rm_role:        .asciz "get role"
 .Ls_rm_ok:          .asciz "OK"
 .Ls_rm_empty:       .asciz "ERR empty message"
+.Ls_rm_posts_pfx:   .asciz "posts="
+.Ls_rm_pushes_pfx:  .asciz " pushes="
+.Ls_rm_unk:         .asciz "Unknown command"
 .Ls_rm_rep_err:     .asciz "ERR - repeat now deprecated"
 .Ls_rm_notsup:      .asciz "not supported"
 .Ls_rm_role_resp:   .asciz "> room_server"

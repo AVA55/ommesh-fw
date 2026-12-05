@@ -21,12 +21,15 @@
 /* Phase 2 per-node config fields inside NodeState._pad (996..1015) */
 .equ NODE_OFF_SEEN_SIZE,        1002    /* u16 (0 -> default 160; 160..512) */
 .equ NODE_OFF_FLOOD_TTL,        1004    /* u8  (0=off, 5..60) */
-.equ NODE_OFF_AIRTIME_FACTOR,   1005    /* u8  (0 -> default 1; 1..99) */
 
 .section .bss.repeater_ext, "aw", @nobits
 .align 2
 .globl g_rptr_owner_info
 g_rptr_owner_info:   .space 64
+.globl g_rptr_af
+g_rptr_af:           .space 4
+.globl g_rptr_af_set
+g_rptr_af_set:       .space 4
 .globl g_rptr_screen_mode
 g_rptr_screen_mode: .space 1
 .globl g_rptr_screen_dirty
@@ -110,6 +113,9 @@ g_rptr_admin_acl:   .space (16 * 40)
 .Lcmd_get_fttl:     .asciz "get flood.ttl"
 .Lcmd_set_af:       .asciz "set af "
 .Lcmd_get_af:       .asciz "get af"
+.Lcmd_get_dc:       .asciz "get dutycycle"
+.Lcmd_set_dc:       .asciz "set dutycycle "
+.Lstr_dc_err:       .asciz "ERROR: dutycycle must be 1-100"
 .Lstr_mcrs_info:    .asciz "> MCRS v3 (v1.19.0-asm local, xiao-c6/repeater, caps 0x38ea2)"
 .Lstr_fw_info:      .asciz "> fw v1.19.0-asm (xiao-c6/repeater)"
 .Lstr_ok_seen:      .asciz "OK - seen table size "
@@ -504,23 +510,49 @@ mc_repeater_cli:
     call    .Lcli_puts
     j       .Lcli_ret
 
-    /* 4. "get radio" -> "> <freq_mhz>,<bw_khz>,<sf>,<cr>" */
+    /* 4. "get radio" -> "> <freq_mhz>.<3dig>,<bw_khz>.<1dig>,<sf>,<cr>" */
 .Lchk_get_radio:
     la      a0, .Lcmd_get_radio
     call    .Lcli_eq
     beqz    a0, .Lchk_set_tx
     la      a0, .Lstr_prompt
     call    .Lcli_puts
-    /* freq_khz = freq_hz / 1000 -> print fixed3 (= MHz) */
-    lw      a0, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s0)
+    /* freq_mhz . 3dig */
+    lw      s6, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s0)
+    li      t0, 1000000
+    divu    a0, s6, t0
+    remu    s6, s6, t0
+    call    .Lcli_put_u32
+    li      a0, '.'
+    call    .Lcli_putc
     li      t0, 1000
-    divu    a0, a0, t0
-    call    .Lcli_put_fixed3
+    divu    s6, s6, t0
+    li      t0, 100
+    divu    a0, s6, t0
+    remu    s6, s6, t0
+    addi    a0, a0, '0'
+    call    .Lcli_putc
+    li      t0, 10
+    divu    a0, s6, t0
+    remu    s6, s6, t0
+    addi    a0, a0, '0'
+    call    .Lcli_putc
+    addi    a0, s6, '0'
+    call    .Lcli_putc
     li      a0, ','
     call    .Lcli_putc
-    /* bw_hz -> print fixed3 (= kHz) */
-    lw      a0, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s0)
-    call    .Lcli_put_fixed3
+    /* bw_khz . 1dig */
+    lw      s6, (NODE_OFF_RADIO + RCFG_OFF_BW_HZ)(s0)
+    li      t0, 1000
+    divu    a0, s6, t0
+    remu    s6, s6, t0
+    call    .Lcli_put_u32
+    li      a0, '.'
+    call    .Lcli_putc
+    li      t0, 100
+    divu    a0, s6, t0
+    addi    a0, a0, '0'
+    call    .Lcli_putc
     li      a0, ','
     call    .Lcli_putc
     lbu     a0, (NODE_OFF_RADIO + RCFG_OFF_SF)(s0)
@@ -596,17 +628,34 @@ mc_repeater_cli:
     call    .Lcli_put_i32
     j       .Lcli_ret
 
-    /* 6. "get freq" */
+    /* 6. "get freq" -> "> <freq_mhz>.<3dig>" */
 .Lchk_get_freq:
     la      a0, .Lcmd_get_freq
     call    .Lcli_eq
     beqz    a0, .Lchk_clock
     la      a0, .Lstr_prompt
     call    .Lcli_puts
-    lw      a0, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s0)
+    lw      s6, (NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ)(s0)
+    li      t0, 1000000
+    divu    a0, s6, t0
+    remu    s6, s6, t0
+    call    .Lcli_put_u32
+    li      a0, '.'
+    call    .Lcli_putc
     li      t0, 1000
-    divu    a0, a0, t0
-    call    .Lcli_put_fixed3
+    divu    s6, s6, t0
+    li      t0, 100
+    divu    a0, s6, t0
+    remu    s6, s6, t0
+    addi    a0, a0, '0'
+    call    .Lcli_putc
+    li      t0, 10
+    divu    a0, s6, t0
+    remu    s6, s6, t0
+    addi    a0, a0, '0'
+    call    .Lcli_putc
+    addi    a0, s6, '0'
+    call    .Lcli_putc
     j       .Lcli_ret
 
     /* 7. "clock" -> "HH:MM - D/M/YYYY UTC" */
@@ -1058,7 +1107,7 @@ mc_repeater_cli:
     call    .Lcli_put_u32
     j       .Lcli_ret
 
-    /* 19. FIX #23/#28: "set af <1..99>" / "get af" */
+    /* 19. FIX #23/#28: "set af <0..99>" / "get af" & "get/set dutycycle" */
 .Lchk_set_af:
     la      a0, .Lcmd_set_af
     call    .Lcli_prefix
@@ -1067,11 +1116,13 @@ mc_repeater_cli:
     mv      a1, a2
     call    .Lcli_parse_u32
     beqz    a1, .Lcli_bad_param
-    li      t1, 1
-    bltu    a0, t1, .Lcli_out_range
     li      t1, 99
     bgtu    a0, t1, .Lcli_out_range
-    sb      a0, NODE_OFF_AIRTIME_FACTOR(s0)
+    la      t0, g_rptr_af
+    sw      a0, 0(t0)
+    la      t0, g_rptr_af_set
+    li      t1, 1
+    sw      t1, 0(t0)
     la      a0, .Lstr_ok
     call    .Lcli_puts
     j       .Lcli_ret
@@ -1079,14 +1130,64 @@ mc_repeater_cli:
 .Lchk_get_af:
     la      a0, .Lcmd_get_af
     call    .Lcli_eq
-    beqz    a0, .Lchk_clock_sync
+    beqz    a0, .Lchk_get_dc
     la      a0, .Lstr_prompt
     call    .Lcli_puts
-    lbu     a0, NODE_OFF_AIRTIME_FACTOR(s0)
-    bnez    a0, .Lgaf_emit
+    la      t0, g_rptr_af_set
+    lw      t1, 0(t0)
     li      a0, 1
+    beqz    t1, .Lgaf_emit
+    la      t0, g_rptr_af
+    lw      a0, 0(t0)
 .Lgaf_emit:
     call    .Lcli_put_u32
+    j       .Lcli_ret
+
+.Lchk_get_dc:
+    la      a0, .Lcmd_get_dc
+    call    .Lcli_eq
+    beqz    a0, .Lchk_set_dc
+    la      a0, .Lstr_prompt
+    call    .Lcli_puts
+    la      t0, g_rptr_af_set
+    lw      t1, 0(t0)
+    li      t2, 1
+    beqz    t1, .Lgdc_calc
+    la      t0, g_rptr_af
+    lw      t2, 0(t0)
+.Lgdc_calc:
+    addi    t2, t2, 1
+    li      t3, 100
+    divu    a0, t3, t2
+    call    .Lcli_put_u32
+    li      a0, '%'
+    call    .Lcli_putc
+    j       .Lcli_ret
+
+.Lchk_set_dc:
+    la      a0, .Lcmd_set_dc
+    call    .Lcli_prefix
+    beqz    a0, .Lchk_clock_sync
+    mv      a0, a1
+    mv      a1, a2
+    call    .Lcli_parse_u32
+    beqz    a1, .Ldc_err
+    beqz    a0, .Ldc_err
+    li      t1, 100
+    bgtu    a0, t1, .Ldc_err
+    divu    t2, t1, a0
+    addi    t2, t2, -1
+    la      t0, g_rptr_af
+    sw      t2, 0(t0)
+    la      t0, g_rptr_af_set
+    li      t1, 1
+    sw      t1, 0(t0)
+    la      a0, .Lstr_ok
+    call    .Lcli_puts
+    j       .Lcli_ret
+.Ldc_err:
+    la      a0, .Lstr_dc_err
+    call    .Lcli_puts
     j       .Lcli_ret
 
     /* 20. Clock Sync & Network Time Sync CLI */

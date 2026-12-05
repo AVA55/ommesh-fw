@@ -330,8 +330,14 @@
 .equ REQ_TYPE_KEEP_ALIVE,       0x02
 .equ REQ_TYPE_GET_TELEMETRY_DATA, 0x03
 .equ REQ_TYPE_GET_TELEMETRY,    0x03
+.equ REQ_TYPE_GET_ACCESS_LIST,  0x05
+.equ REQ_TYPE_GET_NEIGHBOURS,   0x06
+.equ REQ_TYPE_GET_OWNER_INFO,   0x07
 .equ REQ_TYPE_SUBSCRIBE,        0x08  /* v1.19 (#3892): repeater telemetry push subscribe */
 .equ REQ_TYPE_UNSUBSCRIBE,      0x09  /* v1.19 (#3892): repeater telemetry push unsubscribe */
+.equ ANON_REQ_TYPE_REGIONS,     0x01
+.equ ANON_REQ_TYPE_OWNER,       0x02
+.equ ANON_REQ_TYPE_BASIC,       0x03
 .equ TELEM_SUBSCRIBE_MAX_SECS,  3600
 .equ TELEM_SUB_MAX,             4
 .equ TELEM_SUB_STRIDE,          96
@@ -341,11 +347,14 @@
 .equ CTL_TYPE_NODE_DISCOVER_REQ,  0x80
 .equ CTL_TYPE_NODE_DISCOVER_RESP, 0x90
 
+.equ NODE_FLAG_LED_OFF,         0x0008
 .equ NODE_FLAG_ADVERT,          0x0100
 .equ NODE_FLAG_REBOOT,          0x0200
 .equ NODE_FLAG_RADIO_DIRTY,     0x0400
 .equ NODE_FLAG_TX_PENDING,      0x0800
 .equ NODE_FLAG_ADVERT_FLOOD,    0x1000
+.equ NODE_FLAG_POWEROFF,        0x2000
+.equ NODE_FLAG_ADVERT_ZEROHOP,  0x4000
 
 /* --- SX1262 Opcodes & Registers --- */
 .equ SX1262_CMD_SET_SLEEP,              0x84

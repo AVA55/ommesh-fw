@@ -198,10 +198,29 @@ g_comp_gps_en:          .byte 1
 .Lcomp_anon_name:       .asciz "Anon"
 
 .Lcli_ver:              .asciz "ver"
-.Lcli_board:            .asciz "board"
-.Lcli_board_ans:        .asciz "esp32s3"
 .Lcli_get_fg:           .asciz "get flood.guard"
 .Lcli_set_fg:           .asciz "set flood.guard "
+.Lcli_tsync:            .asciz "time sync"
+.Lcli_get_ts:           .asciz "get time.sync"
+.Lcli_set_ts:           .asciz "set time.sync "
+.Lcli_get_tstat:        .asciz "get time.status"
+.Lcli_get_sclk:         .asciz "get ui.show_clock"
+.Lcli_set_sclk:         .asciz "set ui.show_clock "
+.Lcli_get_scr:          .asciz "get screen"
+.Lcli_set_scr:          .asciz "set screen "
+.Lcli_ts_asking:        .asciz "OK - asking gateway"
+.Lcli_ts_nogw:          .asciz "Error: no gateway heard yet"
+.Lcli_gt_off:           .asciz "> off"
+.Lcli_gt_listen:        .asciz "> listen"
+.Lcli_gt_auto:          .asciz "> auto"
+.Lcli_gt_manual:        .asciz "> manual"
+.Lcli_gt_unk:           .asciz "> unknown "
+.Lcli_gt_appx:          .asciz "> approximate "
+.Lcli_gt_trst:          .asciz "> trusted "
+.Lcli_gt_0:             .asciz "> 0"
+.Lcli_gt_1:             .asciz "> 1"
+.Lcli_now_0:            .asciz "> now 0"
+.Lcli_now_1:            .asciz "> now 1"
 .Lcli_on:               .asciz "on"
 .Lcli_off:              .asciz "off"
 .Lcli_ok:               .asciz "OK"
@@ -321,6 +340,40 @@ comp_memeq:
 2:  movi    a2, 1; retw.n
 3:  movi    a2, 0; retw.n
     .size comp_memeq, .-comp_memeq
+
+    .align 4
+    .type comp_append_u32, @function
+comp_append_u32:
+    /* a2=dst_base, a3=cap_body, a4=pos, a5=val -> a2=new_pos (uses xt_udiv32) */
+    entry   sp, 48
+    movi    a6, 0
+    bnez    a5, 1f
+    movi    a8, '0'
+    s8i     a8, sp, 0
+    movi    a6, 1
+    j       2f
+1:  beqz    a5, 2f
+    mov     a10, a5
+    movi    a11, 10
+    call8   xt_udiv32
+    addi    a11, a11, '0'
+    add     a8, sp, a6
+    s8i     a11, a8, 0
+    addi    a6, a6, 1
+    mov     a5, a10
+    j       1b
+2:  beqz    a6, 3f
+    addi    a6, a6, -1
+    bgeu    a4, a3, 3f
+    add     a8, sp, a6
+    l8ui    a9, a8, 0
+    add     a8, a2, a4
+    s8i     a9, a8, 0
+    addi    a4, a4, 1
+    j       2b
+3:  mov     a2, a4
+    retw.n
+    .size comp_append_u32, .-comp_append_u32
 
 /* Mark g_comp_tx_pkt as seen in node->seen_table and set NODE_FLAG_TX_PENDING (a2=node) */
     .align 4

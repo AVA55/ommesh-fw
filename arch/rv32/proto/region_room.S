@@ -75,11 +75,19 @@
 
 
 .section .rodata.region_room, "a", @progbits
+.Lrm_cmd_post_bare: .asciz "room.post"
 .Lrm_cmd_post:      .asciz "room.post "
 .Lrm_cmd_stats:     .asciz "room.stats"
 .Lrm_cmd_clear:     .asciz "room.clear"
+.Lrm_cmd_setrep:    .asciz "set repeat on"
+.Lrm_cmd_nbrs:      .asciz "neighbors"
+.Lrm_cmd_role:      .asciz "get role"
 .Lrm_str_ok:        .asciz "OK"
 .Lrm_str_err:       .asciz "Err"
+.Lrm_str_empty:     .asciz "ERR empty message"
+.Lrm_str_rep_err:   .asciz "ERR - repeat now deprecated"
+.Lrm_str_notsup:    .asciz "not supported"
+.Lrm_str_role:      .asciz "> room_server"
 .Lrm_str_unk:       .asciz "Unknown command"
 .Lrm_str_posts:     .asciz "posts="
 .Lrm_str_pushes:    .asciz " pushes="
@@ -751,6 +759,16 @@ mc_room_cli:
     li      s4, 0                       /* resp_len */
     mv      s5, a4                      /* resp_cap */
 
+    /* Trim leading spaces */
+.Lrcli_ltrim:
+    beqz    s2, .Lrcli_done
+    lbu     t1, 0(s1)
+    li      t2, ' '
+    bne     t1, t2, .Lrcli_trim
+    addi    s1, s1, 1
+    addi    s2, s2, -1
+    j       .Lrcli_ltrim
+
     /* Trim trailing CR/LF/space */
 .Lrcli_trim:
     beqz    s2, .Lrcli_done
@@ -767,6 +785,11 @@ mc_room_cli:
     j       .Lrcli_trim
 
 .Lrcli_dispatch:
+    /* Check exact "room.post" (empty message) */
+    la      a0, .Lrm_cmd_post_bare
+    call    .Lrr_eq
+    bnez    a0, .Lrcli_empty_post
+
     /* Check prefix "room.post " (10 bytes) */
     li      t0, 10
     bltu    s2, t0, .Lrcli_chk_stats
@@ -781,32 +804,37 @@ mc_room_cli:
     addi    t2, t2, 1
     bltu    t2, t0, .Lrcli_cp_post
 
-    /* Handle room.post <text> */
+    /* Handle room.post <text>, skipping extra leading spaces */
+    addi    a3, s1, 10
+    addi    a4, s2, -10
+.Lrcli_post_sp:
+    beqz    a4, .Lrcli_empty_post
+    lbu     t0, 0(a3)
+    li      t1, ' '
+    bne     t0, t1, .Lrcli_post_go
+    addi    a3, a3, 1
+    addi    a4, a4, -1
+    j       .Lrcli_post_sp
+.Lrcli_post_go:
     mv      a0, s0
     addi    a1, s0, ROOM_OFF_PUB
     lw      a2, ROOM_OFF_CLOCK(s0)
     addi    a2, a2, 1
-    addi    a3, s1, 10
-    addi    a4, s2, -10
     call    mc_room_handle_post
     beqz    a0, .Lrcli_err
     la      a0, .Lrm_str_ok
     call    .Lrr_puts
     j       .Lrcli_done
 
+.Lrcli_empty_post:
+    la      a0, .Lrm_str_empty
+    call    .Lrr_puts
+    j       .Lrcli_done
+
 .Lrcli_chk_stats:
-    li      t0, 10
-    bne     s2, t0, .Lrcli_chk_clear
-    la      t1, .Lrm_cmd_stats
-    li      t2, 0
-.Lrcli_cp_st:
-    add     t3, s1, t2
-    lbu     t3, 0(t3)
-    add     t4, t1, t2
-    lbu     t4, 0(t4)
-    bne     t3, t4, .Lrcli_chk_clear
-    addi    t2, t2, 1
-    bltu    t2, t0, .Lrcli_cp_st
+    la      a0, .Lrm_cmd_stats
+    call    .Lrr_eq
+    beqz    a0, .Lrcli_chk_clear
 
     la      a0, .Lrm_str_posts
     call    .Lrr_puts
@@ -819,18 +847,9 @@ mc_room_cli:
     j       .Lrcli_done
 
 .Lrcli_chk_clear:
-    li      t0, 10
-    bne     s2, t0, .Lrcli_unk
-    la      t1, .Lrm_cmd_clear
-    li      t2, 0
-.Lrcli_cp_cl:
-    add     t3, s1, t2
-    lbu     t3, 0(t3)
-    add     t4, t1, t2
-    lbu     t4, 0(t4)
-    bne     t3, t4, .Lrcli_unk
-    addi    t2, t2, 1
-    bltu    t2, t0, .Lrcli_cp_cl
+    la      a0, .Lrm_cmd_clear
+    call    .Lrr_eq
+    beqz    a0, .Lrcli_chk_setrep
 
     sw      zero, ROOM_OFF_NEXT_POST(s0)
     sw      zero, ROOM_OFF_POST_CNT(s0)
@@ -842,6 +861,30 @@ mc_room_cli:
     addi    t1, t1, -4
     bnez    t1, .Lrcli_clr_lp
     la      a0, .Lrm_str_ok
+    call    .Lrr_puts
+    j       .Lrcli_done
+
+.Lrcli_chk_setrep:
+    la      a0, .Lrm_cmd_setrep
+    call    .Lrr_eq
+    beqz    a0, .Lrcli_chk_nbrs
+    la      a0, .Lrm_str_rep_err
+    call    .Lrr_puts
+    j       .Lrcli_done
+
+.Lrcli_chk_nbrs:
+    la      a0, .Lrm_cmd_nbrs
+    call    .Lrr_eq
+    beqz    a0, .Lrcli_chk_role
+    la      a0, .Lrm_str_notsup
+    call    .Lrr_puts
+    j       .Lrcli_done
+
+.Lrcli_chk_role:
+    la      a0, .Lrm_cmd_role
+    call    .Lrr_eq
+    beqz    a0, .Lrcli_unk
+    la      a0, .Lrm_str_role
     call    .Lrr_puts
     j       .Lrcli_done
 
@@ -867,6 +910,24 @@ mc_room_cli:
     ret
 .Lrcli_zero:
     li      a0, 0
+    ret
+
+/* Exact match (s1=cmd, s2=len) == NUL-term a0 -> a0=1/0 */
+.Lrr_eq:
+    li      t0, 0
+1:  add     t1, a0, t0
+    lbu     t1, 0(t1)
+    beqz    t1, 2f
+    bgeu    t0, s2, 3f
+    add     t2, s1, t0
+    lbu     t2, 0(t2)
+    bne     t2, t1, 3f
+    addi    t0, t0, 1
+    j       1b
+2:  bne     t0, s2, 3f
+    li      a0, 1
+    ret
+3:  li      a0, 0
     ret
 
 /* Local puts & put_u32 into (s3, s4, s5) */

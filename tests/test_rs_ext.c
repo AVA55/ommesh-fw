@@ -455,12 +455,26 @@ int test_main(void) {
     u32 ack = mc_room_handle_post(g_room, g_nodeB + NODE_OFF_PUB_KEY, 1792670000u, (const u8 *)"hi all", 6);
     CHECK(ack != 0u, "room_post_ack");
 #if defined(ARCH_RV32)
-    n = mc_room_cli(g_room, (const u8 *)"room.stats", 10, g_out, sizeof(g_out));
-    CHECK(t_memfind(g_out, n, "posts=1", 7) >= 0, "room_cli_stats");
+#define CALL_ROOM_CLI(cmd_s, cmd_l) mc_room_cli(g_room, (const u8 *)(cmd_s), (cmd_l), g_out, sizeof(g_out))
 #else
-    n = mc_room_cli(g_room, 1792670000u, (const u8 *)"get role", 8, g_out, sizeof(g_out));
-    CHECK(t_memfind(g_out, n, "room_server", 11) >= 0, "room_cli_role");
+#define CALL_ROOM_CLI(cmd_s, cmd_l) mc_room_cli(g_room, 1792670000u, (const u8 *)(cmd_s), (cmd_l), g_out, sizeof(g_out))
 #endif
+    n = CALL_ROOM_CLI("room.stats", 10);
+    CHECK(t_memfind(g_out, n, "posts=1", 7) >= 0, "room_cli_stats");
+    n = CALL_ROOM_CLI("get role", 8);
+    CHECK(t_memfind(g_out, n, "room_server", 11) >= 0, "room_cli_role");
+    n = CALL_ROOM_CLI("neighbors", 9);
+    CHECK(t_memfind(g_out, n, "not supported", 13) >= 0, "room_cli_nbrs");
+    n = CALL_ROOM_CLI("set repeat on", 13);
+    CHECK(t_memfind(g_out, n, "deprecated", 10) >= 0, "room_cli_setrep");
+    n = CALL_ROOM_CLI("discover.neighbors", 18);
+    CHECK(t_memfind(g_out, n, "Unknown", 7) >= 0, "room_cli_disc");
+    n = CALL_ROOM_CLI("room.clear", 10);
+    CHECK_EQ(n, 2u, "room_cli_clear_len");
+    CHECK_MEM(g_out, "OK", 2, "room_cli_clear_ok");
+    n = CALL_ROOM_CLI("room.stats", 10);
+    CHECK(t_memfind(g_out, n, "posts=0", 7) >= 0, "room_cli_stats_after_clear");
+#undef CALL_ROOM_CLI
     t_pass("regions_and_room_server");
 
     /* 7. Signed TimeSync (meshcore-time/1 Ed25519 token verify & clock state) */

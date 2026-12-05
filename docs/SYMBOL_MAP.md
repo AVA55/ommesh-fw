@@ -12,21 +12,22 @@
 | `crypto` | `sha256.S` | 506 | 643 | 536 |
 | `crypto` | `sha512.S` | 553 | 614 | 547 |
 | `core` | `advert.S` | 362 | 399 | 303 |
+| `core` | `cli_ext.S` | 1620 | 1464 | 1656 |
 | `core` | `companion.S` | 11 | 11 | 11 |
-| `core` | `companion/comp_frame.inc` | 2924 | 1434 | 1645 |
+| `core` | `companion/comp_frame.inc` | 2924 | 1615 | 1793 |
 | `core` | `companion/comp_ota_check.inc` | 658 | 426 | 393 |
 | `core` | `companion/comp_rx.inc` | 1561 | 775 | 961 |
-| `core` | `companion/comp_state.inc` | 998 | 860 | 810 |
+| `core` | `companion/comp_state.inc` | 999 | 863 | 863 |
 | `core` | `companion/comp_storage.inc` | 1419 | 359 | 276 |
 | `core` | `gps_periodic.S` | 476 | 308 | 318 |
 | `core` | `mesh.S` | 447 | 489 | 432 |
 | `core` | `packet.S` | 379 | 393 | 384 |
 | `core` | `radio_math.S` | 176 | 207 | 282 |
-| `core` | `repeater_admin.S` | 839 | 725 | 643 |
-| `core` | `repeater_cli.S` | 1236 | 1276 | 1440 |
-| `core` | `repeater_storage.S` | 446 | 394 | 493 |
+| `core` | `repeater_admin.S` | 1257 | 1114 | 989 |
+| `core` | `repeater_cli.S` | 1236 | 1377 | 1558 |
+| `core` | `repeater_storage.S` | 446 | 404 | 493 |
 | `core` | `telem_push.S` | 696 | 530 | 542 |
-| `core` | `v119_cli.S` | 980 | 898 | 1021 |
+| `core` | `v119_cli.S` | 994 | 911 | 1033 |
 | `ota` | `inflate.S` | 1218 | 1239 | 1281 |
 | `ota` | `inplace.S` | 1153 | 1133 | 1312 |
 | `ota` | `ota.S` | 9 | 9 | 9 |
@@ -43,7 +44,7 @@
 | `proto` | `gps_nmea.S` | 557 | 702 | 558 |
 | `proto` | `lpp_sensors.S` | 1137 | 1263 | 962 |
 | `proto` | `mcrs_ext.S` | 1331 | 1358 | 1388 |
-| `proto` | `region_room.S` | 541 | 918 | 733 |
+| `proto` | `region_room.S` | 650 | 979 | 864 |
 | `proto` | `storage_fs.S` | 1783 | 1929 | 1705 |
 | `proto` | `timesync.S` | 1279 | 1135 | 1102 |
 | `proto` | `ui/screens/scr_advert.inc` | 59 | 39 | 41 |
@@ -82,7 +83,7 @@
 | `hal` | `wifi_s3.S` | — | — | 1473 |
 | `app` | `app_common.S` | 541 | 237 | 237 |
 | `app` | `app_companion.S` | 1591 | 1297 | 1234 |
-| `app` | `app_repeater.S` | 1379 | 1501 | 1327 |
+| `app` | `app_repeater.S` | 1379 | 1506 | 1327 |
 
 ## Global Symbols by Subsystem
 
@@ -115,79 +116,81 @@
 | Symbol | Kind | ARM | RV32 | Xtensa |
 |---|---|---|---|---|
 | `g_comp_app_ver` | data | `companion/comp_state.inc:L45` | `companion/comp_state.inc:L63` | `companion/comp_state.inc:L81` |
-| `g_comp_ble_name` | data | `v119_cli.S:L21` | `v119_cli.S:L17` | `v119_cli.S:L22` |
-| `g_comp_ble_pin` | data | `companion/comp_state.inc:L133` | `companion/comp_state.inc:L134` | — |
-| `g_comp_bonds_buf` | data | `companion/comp_state.inc:L145` | — | — |
-| `g_comp_bonds_len` | data | `companion/comp_state.inc:L143` | — | — |
+| `g_comp_ble_name` | data | `v119_cli.S:L22` | `v119_cli.S:L18` | `v119_cli.S:L23` |
+| `g_comp_ble_pin` | data | `companion/comp_state.inc:L134` | `companion/comp_state.inc:L134` | — |
+| `g_comp_bonds_buf` | data | `companion/comp_state.inc:L146` | — | — |
+| `g_comp_bonds_len` | data | `companion/comp_state.inc:L144` | — | — |
 | `g_comp_channels` | data | `companion/comp_state.inc:L49` | `companion/comp_state.inc:L67` | `companion/comp_state.inc:L85` |
 | `g_comp_contact_cnt` | data | `companion/comp_state.inc:L54` | `companion/comp_state.inc:L70` | `companion/comp_state.inc:L92` |
 | `g_comp_contact_iter` | data | `companion/comp_state.inc:L56` | `companion/comp_state.inc:L72` | `companion/comp_state.inc:L94` |
 | `g_comp_contacts` | data | `companion/comp_state.inc:L60` | `companion/comp_state.inc:L76` | `companion/comp_state.inc:L90` |
-| `g_comp_gps_dirty` | data | `companion/comp_state.inc:L152` | `companion/comp_state.inc:L152` | `companion/comp_state.inc:L180` |
-| `g_comp_gps_en` | data | `companion/comp_state.inc:L111` | `companion/comp_state.inc:L158` | `companion/comp_state.inc:L188` |
-| `g_comp_mcrs_base` | data | `companion/comp_state.inc:L139` | — | — |
-| `g_comp_mcrs_lent` | data | `companion/comp_state.inc:L141` | — | — |
-| `g_comp_name_dirty` | data | `companion/comp_state.inc:L137` | `companion/comp_state.inc:L138` | — |
+| `g_comp_gps_dirty` | data | `companion/comp_state.inc:L153` | `companion/comp_state.inc:L152` | `companion/comp_state.inc:L180` |
+| `g_comp_gps_en` | data | `companion/comp_state.inc:L112` | `companion/comp_state.inc:L158` | `companion/comp_state.inc:L188` |
+| `g_comp_led_en` | data | `companion/comp_state.inc:L109` | `companion/comp_state.inc:L161` | — |
+| `g_comp_mcrs_base` | data | `companion/comp_state.inc:L140` | — | — |
+| `g_comp_mcrs_lent` | data | `companion/comp_state.inc:L142` | — | — |
+| `g_comp_name_dirty` | data | `companion/comp_state.inc:L138` | `companion/comp_state.inc:L138` | — |
 | `g_comp_ota_owners` | data | `companion/comp_storage.inc:L24` | `companion/comp_state.inc:L144` | `companion/comp_state.inc:L165` |
 | `g_comp_ota_policy` | data | `companion/comp_storage.inc:L22` | `companion/comp_state.inc:L140` | `companion/comp_state.inc:L163` |
 | `g_comp_ota_roots` | data | `companion/comp_storage.inc:L23` | `companion/comp_state.inc:L142` | `companion/comp_state.inc:L164` |
-| `g_comp_pin_dirty` | data | `companion/comp_state.inc:L135` | `companion/comp_state.inc:L136` | — |
-| `g_comp_screen_dirty` | data | `companion/comp_state.inc:L117` | `companion/comp_state.inc:L129` | `companion/comp_state.inc:L178` |
-| `g_comp_screen_mode` | data | `companion/comp_state.inc:L113` | `companion/comp_state.inc:L127` | `companion/comp_state.inc:L177` |
-| `g_comp_ts_dirty` | data | `companion/comp_state.inc:L150` | `companion/comp_state.inc:L150` | `companion/comp_state.inc:L179` |
+| `g_comp_pin_dirty` | data | `companion/comp_state.inc:L136` | `companion/comp_state.inc:L136` | — |
+| `g_comp_screen_dirty` | data | `companion/comp_state.inc:L118` | `companion/comp_state.inc:L129` | `companion/comp_state.inc:L178` |
+| `g_comp_screen_mode` | data | `companion/comp_state.inc:L114` | `companion/comp_state.inc:L127` | `companion/comp_state.inc:L177` |
+| `g_comp_ts_dirty` | data | `companion/comp_state.inc:L151` | `companion/comp_state.inc:L150` | `companion/comp_state.inc:L179` |
 | `g_comp_tx_pkt` | data | `companion/comp_state.inc:L70` | `companion/comp_state.inc:L84` | `companion/comp_state.inc:L106` |
-| `g_comp_tz_sec` | data | `companion/comp_state.inc:L155` | `companion/comp_state.inc:L146` | `companion/comp_state.inc:L175` |
-| `g_comp_ui_show_clock` | data | `companion/comp_state.inc:L148` | `companion/comp_state.inc:L148` | `companion/comp_state.inc:L176` |
-| `g_gps_cli_cfg` | data | `v119_cli.S:L23` | `v119_cli.S:L19` | `v119_cli.S:L24` |
+| `g_comp_tz_sec` | data | `companion/comp_state.inc:L156` | `companion/comp_state.inc:L146` | `companion/comp_state.inc:L175` |
+| `g_comp_ui_show_clock` | data | `companion/comp_state.inc:L149` | `companion/comp_state.inc:L148` | `companion/comp_state.inc:L176` |
+| `g_gps_cli_cfg` | data | `v119_cli.S:L24` | `v119_cli.S:L20` | `v119_cli.S:L25` |
 | `g_last_msg_from` | data | `companion/comp_state.inc:L79` | `companion/comp_state.inc:L92` | `companion/comp_state.inc:L116` |
 | `g_last_msg_text` | data | `companion/comp_state.inc:L81` | `companion/comp_state.inc:L94` | `companion/comp_state.inc:L118` |
 | `g_last_msg_ts` | data | `companion/comp_state.inc:L83` | `companion/comp_state.inc:L96` | `companion/comp_state.inc:L120` |
 | `g_msgq_count` | data | `companion/comp_state.inc:L66` | `companion/comp_state.inc:L80` | `companion/comp_state.inc:L102` |
-| `g_owner_info` | data | — | — | `repeater_cli.S:L21` |
-| `g_rptr_admin_acl` | data | `repeater_cli.S:L32` | `repeater_cli.S:L44` | `repeater_cli.S:L36` |
-| `g_rptr_admin_cnt` | data | `repeater_cli.S:L30` | `repeater_cli.S:L42` | `repeater_cli.S:L35` |
-| `g_rptr_af` | data | `repeater_cli.S:L20` | — | `repeater_cli.S:L24` |
-| `g_rptr_af_set` | data | `repeater_cli.S:L22` | — | — |
-| `g_rptr_cli_sender_ts` | data | `repeater_cli.S:L24` | `repeater_cli.S:L36` | `repeater_cli.S:L28` |
-| `g_rptr_flood_ttl` | data | `repeater_cli.S:L18` | — | `repeater_cli.S:L23` |
+| `g_owner_info` | data | — | — | `repeater_cli.S:L23` |
+| `g_rptr_admin_acl` | data | `repeater_cli.S:L32` | `repeater_cli.S:L47` | `repeater_cli.S:L40` |
+| `g_rptr_admin_cnt` | data | `repeater_cli.S:L30` | `repeater_cli.S:L45` | `repeater_cli.S:L39` |
+| `g_rptr_af` | data | `repeater_cli.S:L20` | `repeater_cli.S:L30` | `repeater_cli.S:L27` |
+| `g_rptr_af_set` | data | `repeater_cli.S:L22` | `repeater_cli.S:L32` | `repeater_cli.S:L28` |
+| `g_rptr_cli_sender_ts` | data | `repeater_cli.S:L24` | `repeater_cli.S:L39` | `repeater_cli.S:L32` |
+| `g_rptr_flood_ttl` | data | `repeater_cli.S:L18` | — | `repeater_cli.S:L26` |
 | `g_rptr_mqtt_brokers` | data | — | — | `repeater_storage.S:L64` |
 | `g_rptr_mqtt_iata` | data | — | — | `repeater_storage.S:L63` |
-| `g_rptr_ota_owners` | data | — | `repeater_storage.S:L51` | `repeater_storage.S:L59` |
-| `g_rptr_ota_policy` | data | `repeater_storage.S:L51` | `repeater_storage.S:L47` | `repeater_storage.S:L57` |
-| `g_rptr_ota_roots` | data | — | `repeater_storage.S:L49` | `repeater_storage.S:L58` |
-| `g_rptr_owner_info` | data | `repeater_cli.S:L14` | `repeater_cli.S:L29` | — |
-| `g_rptr_ro_pass` | data | `v119_cli.S:L19` | `v119_cli.S:L15` | `v119_cli.S:L20` |
-| `g_rptr_screen_dirty` | data | `repeater_cli.S:L36` | `repeater_cli.S:L33` | `repeater_cli.S:L38` |
-| `g_rptr_screen_mode` | data | `repeater_cli.S:L34` | `repeater_cli.S:L31` | `repeater_cli.S:L37` |
-| `g_rptr_seen_size` | data | `repeater_cli.S:L16` | — | `repeater_cli.S:L22` |
-| `g_rptr_ts_tx_pkt` | data | `repeater_cli.S:L26` | `repeater_cli.S:L38` | `repeater_cli.S:L29` |
-| `g_rptr_ts_tx_ready` | data | `repeater_cli.S:L28` | `repeater_cli.S:L40` | `repeater_cli.S:L30` |
+| `g_rptr_ota_owners` | data | — | `repeater_storage.S:L52` | `repeater_storage.S:L59` |
+| `g_rptr_ota_policy` | data | `repeater_storage.S:L51` | `repeater_storage.S:L48` | `repeater_storage.S:L57` |
+| `g_rptr_ota_roots` | data | — | `repeater_storage.S:L50` | `repeater_storage.S:L58` |
+| `g_rptr_owner_info` | data | `repeater_cli.S:L14` | `repeater_cli.S:L28` | `repeater_cli.S:L24` |
+| `g_rptr_ro_pass` | data | `v119_cli.S:L20` | `v119_cli.S:L16` | `v119_cli.S:L21` |
+| `g_rptr_screen_dirty` | data | `repeater_cli.S:L36` | `repeater_cli.S:L36` | `repeater_cli.S:L42` |
+| `g_rptr_screen_mode` | data | `repeater_cli.S:L34` | `repeater_cli.S:L34` | `repeater_cli.S:L41` |
+| `g_rptr_seen_size` | data | `repeater_cli.S:L16` | — | `repeater_cli.S:L25` |
+| `g_rptr_ts_tx_pkt` | data | `repeater_cli.S:L26` | `repeater_cli.S:L41` | `repeater_cli.S:L33` |
+| `g_rptr_ts_tx_ready` | data | `repeater_cli.S:L28` | `repeater_cli.S:L43` | `repeater_cli.S:L34` |
 | `g_rptr_wifi_en` | data | — | — | `repeater_storage.S:L62` |
 | `g_rptr_wifi_pwd` | data | — | — | `repeater_storage.S:L61` |
 | `g_rptr_wifi_ssid` | data | — | — | `repeater_storage.S:L60` |
 | `g_telem_subs` | data | `telem_push.S:L15` | `telem_push.S:L9` | `telem_push.S:L14` |
-| `g_ui_adv_feedback` | data | `companion/comp_state.inc:L126` | `companion/comp_state.inc:L125` | `companion/comp_state.inc:L183` |
+| `g_ui_adv_feedback` | data | `companion/comp_state.inc:L127` | `companion/comp_state.inc:L125` | `companion/comp_state.inc:L183` |
 | `g_ui_msg_count` | data | `companion/comp_state.inc:L75` | `companion/comp_state.inc:L88` | `companion/comp_state.inc:L112` |
 | `g_ui_msg_ring` | data | `companion/comp_state.inc:L77` | `companion/comp_state.inc:L90` | `companion/comp_state.inc:L114` |
-| `g_ui_ota_chk` | data | `companion/comp_state.inc:L124` | `companion/comp_state.inc:L123` | `companion/comp_state.inc:L182` |
+| `g_ui_ota_chk` | data | `companion/comp_state.inc:L125` | `companion/comp_state.inc:L123` | `companion/comp_state.inc:L182` |
 | `mc_advert_build_packet` | func | `advert.S:L197-L297` (101L) | `advert.S:L212-L329` (118L) | `advert.S:L121-L231` (111L) |
 | `mc_advert_encode_data` | func | `advert.S:L126-L186` (61L) | `advert.S:L129-L198` (70L) | `advert.S:L25-L102` (78L) |
 | `mc_advert_verify_packet` | func | `advert.S:L307-L362` (56L) | `advert.S:L342-L399` (58L) | `advert.S:L245-L303` (59L) |
-| `mc_companion_apply_flood_scope` | func | `companion/comp_state.inc:L411-L502` (92L) | `companion/comp_state.inc:L457-L526` (70L) | `companion/comp_state.inc:L546-L621` (76L) |
-| `mc_companion_find_pub_by_prefix6` | func | `companion/comp_storage.inc:L1236-L1268` (33L) | `companion/comp_storage.inc:L342-L359` (18L) | `companion/comp_state.inc:L410-L422` (13L) |
-| `mc_companion_handle_frame` | func | `companion/comp_frame.inc:L12-L2835` (2824L) | `companion/comp_frame.inc:L10-L1373` (1364L) | `companion/comp_frame.inc:L61-L1645` (1585L) |
-| `mc_companion_init_channels` | func | `companion/comp_state.inc:L590-L604` (15L) | `companion/comp_state.inc:L527-L543` (17L) | `companion/comp_state.inc:L751-L768` (18L) |
+| `mc_cli_ext` | func | `cli_ext.S:L815-L1538` (724L) | `cli_ext.S:L475-L1464` (990L) | `cli_ext.S:L535-L1656` (1122L) |
+| `mc_companion_apply_flood_scope` | func | `companion/comp_state.inc:L412-L503` (92L) | `companion/comp_state.inc:L460-L529` (70L) | `companion/comp_state.inc:L599-L674` (76L) |
+| `mc_companion_find_pub_by_prefix6` | func | `companion/comp_storage.inc:L1236-L1268` (33L) | `companion/comp_storage.inc:L342-L359` (18L) | `companion/comp_state.inc:L463-L475` (13L) |
+| `mc_companion_handle_frame` | func | `companion/comp_frame.inc:L12-L2835` (2824L) | `companion/comp_frame.inc:L10-L1554` (1545L) | `companion/comp_frame.inc:L61-L1793` (1733L) |
+| `mc_companion_init_channels` | func | `companion/comp_state.inc:L591-L605` (15L) | `companion/comp_state.inc:L530-L546` (17L) | `companion/comp_state.inc:L804-L821` (18L) |
 | `mc_companion_load_mcrs_flash` | func | `companion/comp_storage.inc:L31-L1201` (1171L) | `companion/comp_storage.inc:L9-L335` (327L) | `companion/comp_storage.inc:L70-L276` (207L) |
 | `mc_companion_note_advert` | func | `companion/comp_ota_check.inc:L12-L27` (16L) | `companion/comp_ota_check.inc:L8-L21` (14L) | `companion/comp_ota_check.inc:L7-L21` (15L) |
 | `mc_companion_ota_check_poll` | func | `companion/comp_ota_check.inc:L32-L93` (62L) | `companion/comp_ota_check.inc:L25-L73` (49L) | `companion/comp_ota_check.inc:L26-L79` (54L) |
 | `mc_companion_ota_check_rx` | func | `companion/comp_ota_check.inc:L456-L582` (127L) | `companion/comp_ota_check.inc:L331-L426` (96L) | `companion/comp_ota_check.inc:L309-L393` (85L) |
 | `mc_companion_ota_check_trigger` | func | `companion/comp_ota_check.inc:L98-L451` (354L) | `companion/comp_ota_check.inc:L77-L327` (251L) | `companion/comp_ota_check.inc:L84-L304` (221L) |
-| `mc_companion_poll_iter_frame` | func | `companion/comp_frame.inc:L2848-L2924` (77L) | `companion/comp_frame.inc:L1383-L1434` (52L) | `companion/comp_frame.inc:L3-L46` (44L) |
-| `mc_companion_pop_msg` | func | `companion/comp_state.inc:L658-L693` (36L) | `companion/comp_state.inc:L631-L653` (23L) | `companion/comp_state.inc:L680-L701` (22L) |
-| `mc_companion_push_msg` | func | `companion/comp_state.inc:L612-L653` (42L) | `companion/comp_state.inc:L603-L627` (25L) | `companion/comp_state.inc:L647-L674` (28L) |
-| `mc_companion_record_ui_msg` | func | `companion/comp_state.inc:L313-L387` (75L) | `companion/comp_state.inc:L392-L436` (45L) | `companion/comp_state.inc:L707-L746` (40L) |
+| `mc_companion_poll_iter_frame` | func | `companion/comp_frame.inc:L2848-L2924` (77L) | `companion/comp_frame.inc:L1564-L1615` (52L) | `companion/comp_frame.inc:L3-L46` (44L) |
+| `mc_companion_pop_msg` | func | `companion/comp_state.inc:L659-L694` (36L) | `companion/comp_state.inc:L634-L656` (23L) | `companion/comp_state.inc:L733-L754` (22L) |
+| `mc_companion_push_msg` | func | `companion/comp_state.inc:L613-L654` (42L) | `companion/comp_state.inc:L606-L630` (25L) | `companion/comp_state.inc:L700-L727` (28L) |
+| `mc_companion_record_ui_msg` | func | `companion/comp_state.inc:L314-L388` (75L) | `companion/comp_state.inc:L395-L439` (45L) | `companion/comp_state.inc:L760-L799` (40L) |
 | `mc_companion_rx_packet` | func | `companion/comp_rx.inc:L11-L1177` (1167L) | `companion/comp_rx.inc:L9-L588` (580L) | `companion/comp_rx.inc:L343-L961` (619L) |
-| `mc_companion_set_channel` | func | `companion/comp_state.inc:L503-L584` (82L) | `companion/comp_state.inc:L547-L598` (52L) | `companion/comp_state.inc:L773-L808` (36L) |
+| `mc_companion_set_channel` | func | `companion/comp_state.inc:L504-L585` (82L) | `companion/comp_state.inc:L550-L601` (52L) | `companion/comp_state.inc:L826-L861` (36L) |
 | `mc_companion_upsert_advert` | func | `companion/comp_rx.inc:L1455-L1561` (107L) | `companion/comp_rx.inc:L730-L775` (46L) | `companion/comp_rx.inc:L8-L114` (107L) |
 | `mc_gps_periodic_tick` | func | `gps_periodic.S:L182-L293` (112L) | `gps_periodic.S:L122-L202` (81L) | `gps_periodic.S:L144-L215` (72L) |
 | `mc_mesh_route_rx` | func | `mesh.S:L105-L447` (343L) | `mesh.S:L130-L489` (360L) | `mesh.S:L126-L432` (307L) |
@@ -196,19 +199,19 @@
 | `mc_packet_parse` | func | `packet.S:L17-L137` (121L) | `packet.S:L21-L133` (113L) | `packet.S:L22-L137` (116L) |
 | `mc_radio_airtime_ms` | func | `radio_math.S:L19-L123` (105L) | `radio_math.S:L19-L143` (125L) | `radio_math.S:L117-L217` (101L) |
 | `mc_radio_dynamic_cr` | func | `radio_math.S:L138-L176` (39L) | `radio_math.S:L159-L207` (49L) | `radio_math.S:L233-L282` (50L) |
-| `mc_repeater_acl_upsert` | func | `repeater_admin.S:L26-L149` (124L) | `repeater_admin.S:L30-L133` (104L) | `repeater_admin.S:L26-L36` (11L) |
-| `mc_repeater_acl_upsert_ex` | func | `repeater_admin.S:L31-L148` (118L) | `repeater_admin.S:L34-L132` (99L) | `repeater_admin.S:L41-L144` (104L) |
-| `mc_repeater_cli` | func | `repeater_cli.S:L283-L1156` (874L) | `repeater_cli.S:L403-L1263` (861L) | `repeater_cli.S:L423-L1426` (1004L) |
-| `mc_repeater_load_mcrs_flash` | func | `repeater_storage.S:L60-L446` (387L) | `repeater_storage.S:L57-L394` (338L) | `repeater_storage.S:L218-L493` (276L) |
-| `mc_repeater_rx_admin_pkt` | func | `repeater_admin.S:L162-L838` (677L) | `repeater_admin.S:L140-L725` (586L) | `repeater_admin.S:L159-L643` (485L) |
+| `mc_repeater_acl_upsert` | func | `repeater_admin.S:L27-L150` (124L) | `repeater_admin.S:L32-L135` (104L) | `repeater_admin.S:L33-L43` (11L) |
+| `mc_repeater_acl_upsert_ex` | func | `repeater_admin.S:L32-L149` (118L) | `repeater_admin.S:L36-L134` (99L) | `repeater_admin.S:L48-L151` (104L) |
+| `mc_repeater_cli` | func | `repeater_cli.S:L283-L1156` (874L) | `repeater_cli.S:L409-L1364` (956L) | `repeater_cli.S:L431-L1544` (1114L) |
+| `mc_repeater_load_mcrs_flash` | func | `repeater_storage.S:L60-L446` (387L) | `repeater_storage.S:L58-L404` (347L) | `repeater_storage.S:L218-L493` (276L) |
+| `mc_repeater_rx_admin_pkt` | func | `repeater_admin.S:L163-L1253` (1091L) | `repeater_admin.S:L142-L1114` (973L) | `repeater_admin.S:L166-L989` (824L) |
 | `mc_seen_check_add` | func | `packet.S:L315-L379` (65L) | `packet.S:L330-L393` (64L) | `packet.S:L318-L384` (67L) |
 | `mc_telem_handle_sub` | func | `telem_push.S:L177-L318` (142L) | `telem_push.S:L143-L260` (118L) | `telem_push.S:L152-L251` (100L) |
 | `mc_telem_handle_unsub` | func | `telem_push.S:L328-L370` (43L) | `telem_push.S:L266-L300` (35L) | `telem_push.S:L257-L290` (34L) |
 | `mc_telem_push_check` | func | `telem_push.S:L381-L695` (315L) | `telem_push.S:L306-L530` (225L) | `telem_push.S:L296-L542` (247L) |
 | `mc_telem_sub_reset` | func | `telem_push.S:L158-L166` (9L) | `telem_push.S:L129-L137` (9L) | `telem_push.S:L136-L146` (11L) |
-| `mc_v119_cli_ext` | func | `v119_cli.S:L463-L934` (472L) | `v119_cli.S:L448-L898` (451L) | `v119_cli.S:L487-L1021` (535L) |
+| `mc_v119_cli_ext` | func | `v119_cli.S:L464-L948` (485L) | `v119_cli.S:L449-L911` (463L) | `v119_cli.S:L488-L1033` (546L) |
 | `mc_v119_gps_cli` | func | `gps_periodic.S:L303-L455` (153L) | `gps_periodic.S:L210-L308` (99L) | `gps_periodic.S:L223-L318` (96L) |
-| `mc_v119_pw_conflict` | func | `v119_cli.S:L396-L452` (57L) | `v119_cli.S:L381-L439` (59L) | `v119_cli.S:L434-L478` (45L) |
+| `mc_v119_pw_conflict` | func | `v119_cli.S:L397-L453` (57L) | `v119_cli.S:L382-L440` (59L) | `v119_cli.S:L435-L479` (45L) |
 | `xt_udiv32` | func | — | — | `radio_math.S:L22-L54` (33L) |
 | `xt_udiv64_32` | func | — | — | `radio_math.S:L65-L100` (36L) |
 
@@ -345,20 +348,20 @@
 | `mc_mqtt_encode_publish` | func | `bridge_net.S:L398-L477` (80L) | `bridge_net.S:L489-L581` (93L) | `bridge_net.S:L471-L526` (56L) |
 | `mc_noise_floor_update` | func | `storage_fs.S:L1697-L1767` (71L) | `storage_fs.S:L1842-L1929` (88L) | `storage_fs.S:L1631-L1705` (75L) |
 | `mc_pass_throttle_check` | func | `mcrs_ext.S:L1193-L1236` (44L) | `mcrs_ext.S:L1232-L1268` (37L) | `mcrs_ext.S:L1242-L1290` (49L) |
-| `mc_region_filter_check` | func | `region_room.S:L122-L163` (42L) | `region_room.S:L298-L371` (74L) | `region_room.S:L257-L293` (37L) |
-| `mc_region_packet_code` | func | — | — | `region_room.S:L200-L246` (47L) |
-| `mc_region_pkt_code` | func | — | `region_room.S:L170-L226` (57L) | — |
-| `mc_region_table_add` | func | — | `region_room.S:L233-L291` (59L) | — |
-| `mc_region_transport_code` | func | `region_room.S:L60-L113` (54L) | `region_room.S:L146-L162` (17L) | `region_room.S:L163-L188` (26L) |
-| `mc_region_transport_key` | func | — | — | `region_room.S:L94-L151` (58L) |
-| `mc_room_ack` | func | — | `region_room.S:L700-L726` (27L) | — |
+| `mc_region_filter_check` | func | `region_room.S:L122-L163` (42L) | `region_room.S:L306-L379` (74L) | `region_room.S:L261-L297` (37L) |
+| `mc_region_packet_code` | func | — | — | `region_room.S:L204-L250` (47L) |
+| `mc_region_pkt_code` | func | — | `region_room.S:L178-L234` (57L) | — |
+| `mc_region_table_add` | func | — | `region_room.S:L241-L299` (59L) | — |
+| `mc_region_transport_code` | func | `region_room.S:L60-L113` (54L) | `region_room.S:L154-L170` (17L) | `region_room.S:L167-L192` (26L) |
+| `mc_region_transport_key` | func | — | — | `region_room.S:L98-L155` (58L) |
+| `mc_room_ack` | func | — | `region_room.S:L708-L734` (27L) | — |
 | `mc_room_ack_push` | func | `region_room.S:L360-L390` (31L) | — | — |
-| `mc_room_add_sub` | func | `region_room.S:L174-L206` (33L) | `region_room.S:L420-L455` (36L) | — |
-| `mc_room_cli` | func | `region_room.S:L441-L529` (89L) | `region_room.S:L733-L918` (186L) | `region_room.S:L619-L733` (115L) |
-| `mc_room_handle_post` | func | `region_room.S:L217-L353` (137L) | `region_room.S:L463-L530` (68L) | `region_room.S:L310-L413` (104L) |
-| `mc_room_init` | func | — | `region_room.S:L383-L413` (31L) | — |
-| `mc_room_process_ack` | func | — | — | `region_room.S:L534-L562` (29L) |
-| `mc_room_push_next` | func | — | `region_room.S:L537-L693` (157L) | `region_room.S:L426-L525` (100L) |
+| `mc_room_add_sub` | func | `region_room.S:L174-L206` (33L) | `region_room.S:L428-L463` (36L) | — |
+| `mc_room_cli` | func | `region_room.S:L490-L632` (143L) | `region_room.S:L741-L979` (239L) | `region_room.S:L696-L864` (169L) |
+| `mc_room_handle_post` | func | `region_room.S:L217-L353` (137L) | `region_room.S:L471-L538` (68L) | `region_room.S:L314-L417` (104L) |
+| `mc_room_init` | func | — | `region_room.S:L391-L421` (31L) | — |
+| `mc_room_process_ack` | func | — | — | `region_room.S:L538-L566` (29L) |
+| `mc_room_push_next` | func | — | `region_room.S:L545-L701` (157L) | `region_room.S:L430-L529` (100L) |
 | `mc_sensor_decode_bme280` | func | `lpp_sensors.S:L530-L814` (285L) | `lpp_sensors.S:L381-L780` (400L) | `lpp_sensors.S:L353-L584` (232L) |
 | `mc_sensor_decode_ds3231` | func | `lpp_sensors.S:L942-L1017` (76L) | `lpp_sensors.S:L925-L1096` (172L) | `lpp_sensors.S:L799-L888` (90L) |
 | `mc_sensor_decode_ina219` | func | `lpp_sensors.S:L397-L436` (40L) | `lpp_sensors.S:L291-L312` (22L) | `lpp_sensors.S:L249-L273` (25L) |

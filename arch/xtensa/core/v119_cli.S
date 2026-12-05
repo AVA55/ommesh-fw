@@ -13,6 +13,7 @@
     .weak g_comp_tz_sec
     .weak g_comp_ts_dirty
     .weak mc_v119_gps_cli
+    .weak mc_cli_ext
 
     .bss
     .align 4
@@ -1014,8 +1015,19 @@ mc_v119_cli_ext:
     mov     a13, a5
     mov     a14, a6
     callx8  a8
+    beqz    a10, 1f
     mov     a2, a10
     retw.n
-1:  movi    a2, 0
+1:  movi    a8, mc_cli_ext
+    beqz    a8, 2f
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    mov     a13, a5
+    mov     a14, a6
+    callx8  a8
+    mov     a2, a10
+    retw.n
+2:  movi    a2, 0
     retw.n
     .size mc_v119_cli_ext, .-mc_v119_cli_ext

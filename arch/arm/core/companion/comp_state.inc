@@ -105,6 +105,7 @@ g_comp_sign_active:     .byte 0
 g_comp_manual_add:      .byte 0
     .section .data.comp_defaults, "aw", %progbits
 g_comp_telem_modes:     .byte 0x02
+    .global g_comp_led_en
 g_comp_led_en:          .byte 1
 g_comp_buzzer_en:       .byte 1
     .global g_comp_gps_en

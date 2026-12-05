@@ -15,13 +15,17 @@
     .bss
     .align 4
     .global g_owner_info
+    .global g_rptr_owner_info
     .global g_rptr_seen_size
     .global g_rptr_flood_ttl
     .global g_rptr_af
-g_owner_info:       .space 128
+    .global g_rptr_af_set
+g_owner_info:
+g_rptr_owner_info:  .space 128
 g_rptr_seen_size:   .space 4
 g_rptr_flood_ttl:   .space 4
 g_rptr_af:          .space 4
+g_rptr_af_set:      .space 4
     .global g_rptr_cli_sender_ts
     .global g_rptr_ts_tx_pkt
     .global g_rptr_ts_tx_ready
@@ -46,6 +50,7 @@ g_rptr_screen_dirty:.space 1
 .Lstr_set_name:     .asciz "set name "
 .Lstr_get_radio:    .asciz "get radio"
 .Lstr_set_tx:       .asciz "set tx "
+.Lstr_get_tx:       .asciz "get tx"
 .Lstr_get_freq:     .asciz "get freq"
 .Lstr_clock:        .asciz "clock"
 .Lstr_clock_sync:   .asciz "clock sync"
@@ -87,6 +92,9 @@ g_rptr_screen_dirty:.space 1
 .Lstr_get_fttl:     .asciz "get flood.ttl"
 .Lstr_set_af:       .asciz "set af "
 .Lstr_get_af:       .asciz "get af"
+.Lstr_get_dc:       .asciz "get dutycycle"
+.Lstr_set_dc:       .asciz "set dutycycle "
+.Lstr_err_dc:       .asciz "ERROR: dutycycle must be 1-100"
 
 .Lstr_mcrs_resp:    .asciz "> MCRS v3 (v1.19.0-asm local, esp32s3/repeater, caps 0x3ffff)"
 .Lstr_fw_resp:      .asciz "> v1.19.0-asm (trial: none)"
@@ -574,7 +582,7 @@ mc_repeater_cli:
     call8   cli_append_byte
     mov     a7, a10
 
-    /* bw_hz -> bw_khz . rem3 */
+    /* bw_hz -> bw_khz . tenths */
     l32i    a10, a2, NODE_OFF_RADIO + RCFG_OFF_BW_HZ
     movi    a11, 1000
     call8   xt_udiv32               /* a10 = bw_khz, a11 = bw_rem_hz */
@@ -589,11 +597,15 @@ mc_repeater_cli:
     mov     a11, a6
     movi    a13, '.'
     call8   cli_append_byte
-    mov     a12, a10
+    mov     a7, a10
+    l32i    a10, sp, 0
+    movi    a11, 100
+    call8   xt_udiv32               /* a10 = tenths (0..9) */
+    addi    a13, a10, '0'
     mov     a10, a5
     mov     a11, a6
-    l32i    a13, sp, 0
-    call8   cli_append_u32_pad3
+    mov     a12, a7
+    call8   cli_append_byte
     mov     a12, a10
     mov     a10, a5
     mov     a11, a6
@@ -628,7 +640,7 @@ mc_repeater_cli:
     mov     a11, a4
     movi    a12, .Lstr_set_tx
     call8   cli_prefix
-    beqz    a10, .Lcli_chk_get_freq
+    beqz    a10, .Lcli_chk_get_tx
     add     a12, a3, a10
     sub     a13, a4, a10
     mov     a10, a12
@@ -640,6 +652,10 @@ mc_repeater_cli:
     movi    a8, 22
     blt     a8, a10, .Lcli_err_tx
     s8i     a10, a2, NODE_OFF_RADIO + RCFG_OFF_TX_POWER
+    l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_RADIO_DIRTY
+    or      a8, a8, a9
+    s16i    a8, a2, NODE_OFF_FLAGS
     j       .Lcli_ret_ok
 
 .Lcli_err_tx:
@@ -648,6 +664,28 @@ mc_repeater_cli:
     movi    a12, 0
     movi    a13, .Lstr_err_tx
     call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_get_tx:
+    /* 5b. "get tx" -> "> <signed tx_power>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_tx
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_get_freq
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a12, a10
+    l8ui    a13, a2, NODE_OFF_RADIO + RCFG_OFF_TX_POWER
+    slli    a13, a13, 24
+    srai    a13, a13, 24            /* sign-extend i8 */
+    mov     a10, a5
+    mov     a11, a6
+    call8   cli_append_i32
     mov     a2, a10
     retw.n
 
@@ -918,6 +956,10 @@ mc_repeater_cli:
     movi    a12, .Lstr_reboot
     call8   cli_eq
     beqz    a10, .Lcli_chk_mcrs
+    l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_REBOOT
+    or      a8, a8, a9
+    s16i    a8, a2, NODE_OFF_FLAGS
     mov     a10, a5
     mov     a11, a6
     movi    a12, 0
@@ -1204,7 +1246,7 @@ mc_repeater_cli:
     retw.n
 
 .Lcli_chk_set_af:
-    /* 25. FIX #23/#28: "set af <1..99>" */
+    /* 25. FIX #23/#28: "set af <0..99>" */
     mov     a10, a3
     mov     a11, a4
     movi    a12, .Lstr_set_af
@@ -1216,12 +1258,14 @@ mc_repeater_cli:
     mov     a11, a13
     call8   cli_parse_i32
     beqz    a11, .Lcli_err_arg
-    movi    a8, 1
-    blt     a10, a8, .Lcli_err_arg
+    bltz    a10, .Lcli_err_arg
     movi    a8, 99
     blt     a8, a10, .Lcli_err_arg
     movi    a8, g_rptr_af
     s32i    a10, a8, 0
+    movi    a8, g_rptr_af_set
+    movi    a9, 1
+    s32i    a9, a8, 0
     j       .Lcli_ret_ok
 
 .Lcli_chk_get_af:
@@ -1230,21 +1274,95 @@ mc_repeater_cli:
     mov     a11, a4
     movi    a12, .Lstr_get_af
     call8   cli_eq
-    beqz    a10, .Lcli_chk_clock_sync
+    beqz    a10, .Lcli_chk_get_dc
     mov     a10, a5
     mov     a11, a6
     movi    a12, 0
     movi    a13, .Lstr_gt_sp
     call8   cli_append_cstr
     mov     a12, a10
+    movi    a8, g_rptr_af_set
+    l32i    a8, a8, 0
+    movi    a13, 1
+    beqz    a8, .Lcli_gaf_ok
     movi    a8, g_rptr_af
     l32i    a13, a8, 0
-    bnez    a13, .Lcli_gaf_ok
-    movi    a13, 1
 .Lcli_gaf_ok:
     mov     a10, a5
     mov     a11, a6
     call8   cli_append_u32
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_get_dc:
+    /* 26b. "get dutycycle" -> "> <dc>%" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_dc
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_set_dc
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a7, a10
+    movi    a8, g_rptr_af_set
+    l32i    a8, a8, 0
+    movi    a11, 1
+    beqz    a8, 1f
+    movi    a8, g_rptr_af
+    l32i    a11, a8, 0
+1:  addi    a11, a11, 1
+    movi    a10, 100
+    call8   xt_udiv32               /* a10 = 100 / (af + 1) */
+    mov     a13, a10
+    mov     a10, a5
+    mov     a11, a6
+    mov     a12, a7
+    call8   cli_append_u32
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, '%'
+    call8   cli_append_byte
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_set_dc:
+    /* 26c. "set dutycycle <1..100>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_set_dc
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_clock_sync
+    add     a12, a3, a10
+    sub     a13, a4, a10
+    mov     a10, a12
+    mov     a11, a13
+    call8   cli_parse_i32           /* a10 = val, a11 = ok */
+    beqz    a11, .Lcli_err_dc
+    movi    a8, 1
+    blt     a10, a8, .Lcli_err_dc
+    movi    a8, 100
+    blt     a8, a10, .Lcli_err_dc
+    mov     a11, a10
+    movi    a10, 100
+    call8   xt_udiv32               /* a10 = 100 / dc */
+    addi    a10, a10, -1            /* af = (100 / dc) - 1 */
+    movi    a8, g_rptr_af
+    s32i    a10, a8, 0
+    movi    a8, g_rptr_af_set
+    movi    a9, 1
+    s32i    a9, a8, 0
+    j       .Lcli_ret_ok
+
+.Lcli_err_dc:
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_err_dc
+    call8   cli_append_cstr
     mov     a2, a10
     retw.n
 

@@ -12,6 +12,7 @@
     .weak g_comp_tz_sec
     .weak g_comp_ts_dirty
     .weak mc_v119_gps_cli
+    .weak mc_cli_ext
 
     .bss
     .align 2
@@ -924,9 +925,22 @@ mc_v119_cli_ext:
     mov     r2, r6
     mov     r3, r8
     blx     r12
+    cmp     r0, #0
+    beq     1f
     mov     r9, r0
     b       .Lv19_ret
-1:  movs    r9, #0
+1:  ldr     r12, =mc_cli_ext
+    cmp     r12, #0
+    beq     2f
+    str     r10, [sp, #0]
+    mov     r0, r4
+    mov     r1, r5
+    mov     r2, r6
+    mov     r3, r8
+    blx     r12
+    mov     r9, r0
+    b       .Lv19_ret
+2:  movs    r9, #0
 .Lv19_ret:
     mov     r0, r9
     add     sp, sp, #16

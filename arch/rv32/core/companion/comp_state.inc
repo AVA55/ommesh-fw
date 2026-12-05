@@ -157,6 +157,7 @@ g_ota_chk_ctx:          .space 64
 .globl g_comp_gps_en
 g_comp_gps_en:          .byte 1
 g_comp_telem_modes:     .byte 0x02
+.globl g_comp_led_en
 g_comp_led_en:          .byte 1
 g_comp_autoadd_hops:    .byte 64
 
@@ -218,6 +219,8 @@ g_comp_autoadd_hops:    .byte 64
 .Ls_ccli_appx:      .asciz "approximate "
 .Ls_ccli_gsclk:     .asciz "get ui.show_clock"
 .Ls_ccli_ssclk:     .asciz "set ui.show_clock "
+.Ls_ccli_gscr:      .asciz "get screen"
+.Ls_ccli_sscr:      .asciz "set screen "
 .Ls_ccli_now:       .asciz "> now "
 .Ls_ccli_stz:       .asciz "set tz.offset "
 

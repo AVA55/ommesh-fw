@@ -1549,36 +1549,184 @@ mc_companion_handle_frame:
     s8i     a12, a7, 3
     movi    a10, 4
     addi    a8, a8, 3; addi a9, a9, -3
+6:  beqz    a9, .Lrcli_nopfx
+    l8ui    a11, a8, 0
+    movi    a12, ' '
+    bne     a11, a12, .Lrcli_nopfx
+    addi    a8, a8, 1; addi a9, a9, -1; j 6b
 .Lrcli_nopfx:
     XLEA    a11, sp, 340
     s32i    a8, a11, 0; s32i a9, a11, 4; s32i a10, a11, 8
     /* "ver" */
-    movi    a12, 3; bne a9, a12, 1f
+    movi    a12, 3; bne a9, a12, .Lrcli_chk_gfg
     mov     a10, a8; movi a11, .Lcli_ver; call8 comp_memeq
-    beqz    a10, 1f
+    beqz    a10, .Lrcli_chk_gfg
     movi    a11, .Lcomp_fw_ver; j .Lrcli_emit
-1:  XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
-    movi    a12, 5; bne a9, a12, 2f
-    mov     a10, a8; movi a11, .Lcli_board; call8 comp_memeq
-    beqz    a10, 2f
-    movi    a11, .Lcli_board_ans; j .Lrcli_emit
-2:  XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
-    movi    a12, 15; bne a9, a12, 3f
+
+.Lrcli_chk_gfg:
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 15; bne a9, a12, .Lrcli_chk_sfg
     mov     a10, a8; movi a11, .Lcli_get_fg; call8 comp_memeq
-    beqz    a10, 3f
+    beqz    a10, .Lrcli_chk_sfg
     movi    a8, g_comp_fg_en; l8ui a8, a8, 0
     movi    a11, .Lcli_on; bnez a8, .Lrcli_emit; movi a11, .Lcli_off; j .Lrcli_emit
-3:  XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
-    movi    a12, 17; bltu a9, a12, 4f
+
+.Lrcli_chk_sfg:
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 17; bltu a9, a12, .Lrcli_chk_tsync
     mov     a10, a8; movi a11, .Lcli_set_fg; movi a12, 16; call8 comp_memeq
-    beqz    a10, 4f
+    beqz    a10, .Lrcli_chk_tsync
     XLEA    a11, sp, 340; l32i a8, a11, 0; l8ui a8, a8, 16
     movi    a9, 1
     movi    a10, '0'; bne a8, a10, 31f; movi a9, 0
 31: movi    a10, 'f'; l32i a12, a11, 0; l8ui a12, a12, 17; bne a12, a10, 32f; movi a9, 0
 32: movi    a10, g_comp_fg_en; s8i a9, a10, 0
     movi    a11, .Lcli_ok; j .Lrcli_emit
-4:  /* v1.19 common CLI extensions: advert.loc, adc.multiplier, ble.name, fractional tz.offset, gps */
+
+.Lrcli_chk_tsync:
+    /* "time sync" */
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 9; bne a9, a12, .Lrcli_chk_gts
+    mov     a10, a8; movi a11, .Lcli_tsync; call8 comp_memeq
+    beqz    a10, .Lrcli_chk_gts
+    movi    a8, mc_timesync_build_req
+    beqz    a8, .Lrcli_ts_nogw
+    mov     a10, a2; movi a11, g_comp_tx_pkt; callx8 a8
+    beqz    a10, .Lrcli_ts_nogw
+    mov     a10, a2; call8 comp_queue_tx
+    movi    a11, .Lcli_ts_asking; j .Lrcli_emit
+.Lrcli_ts_nogw:
+    movi    a11, .Lcli_ts_nogw; j .Lrcli_emit
+
+.Lrcli_chk_gts:
+    /* "get time.sync" */
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 13; bne a9, a12, .Lrcli_chk_sts
+    mov     a10, a8; movi a11, .Lcli_get_ts; call8 comp_memeq
+    beqz    a10, .Lrcli_chk_sts
+    movi    a10, TIME_MODE_LISTEN
+    movi    a8, mc_timesync_get_mode
+    beqz    a8, 1f
+    callx8  a8
+1:  movi    a11, .Lcli_gt_off
+    beqz    a10, .Lrcli_emit
+    movi    a11, .Lcli_gt_auto
+    movi    a8, TIME_MODE_AUTO
+    beq     a10, a8, .Lrcli_emit
+    movi    a11, .Lcli_gt_listen
+    j       .Lrcli_emit
+
+.Lrcli_chk_sts:
+    /* "set time.sync <off|listen|auto>" */
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 15; bltu a9, a12, .Lrcli_chk_gtst
+    mov     a10, a8; movi a11, .Lcli_set_ts; movi a12, 14; call8 comp_memeq
+    beqz    a10, .Lrcli_chk_gtst
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    l8ui    a12, a8, 14
+    movi    a10, TIME_MODE_LISTEN
+    movi    a13, '0'; bne a12, a13, 1f; movi a10, TIME_MODE_OFF;  j 4f
+1:  movi    a13, '2'; bne a12, a13, 2f; movi a10, TIME_MODE_AUTO; j 4f
+2:  movi    a13, 'a'; bne a12, a13, 3f; movi a10, TIME_MODE_AUTO; j 4f
+3:  movi    a13, 'o'; bne a12, a13, 4f
+    movi    a13, 16; bltu a9, a13, 4f
+    l8ui    a12, a8, 15; movi a13, 'f'; bne a12, a13, 4f
+    movi    a10, TIME_MODE_OFF
+4:  movi    a8, mc_timesync_set_mode
+    beqz    a8, 5f
+    callx8  a8
+5:  movi    a8, g_comp_ts_dirty; movi a9, 1; s8i a9, a8, 0
+    movi    a11, .Lcli_ok; j .Lrcli_emit
+
+.Lrcli_chk_gtst:
+    /* "get time.status" */
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 15; bne a9, a12, .Lrcli_chk_gsclk
+    mov     a10, a8; movi a11, .Lcli_get_tstat; call8 comp_memeq
+    beqz    a10, .Lrcli_chk_gsclk
+    movi    a10, TIME_CLOCK_UNKNOWN
+    movi    a8, mc_timesync_get_clock_state
+    beqz    a8, 1f
+    callx8  a8
+1:  movi    a11, .Lcli_gt_trst
+    movi    a8, TIME_CLOCK_TRUSTED; beq a10, a8, 2f
+    movi    a11, .Lcli_gt_appx
+    movi    a8, TIME_CLOCK_APPROX;  beq a10, a8, 2f
+    movi    a11, .Lcli_gt_unk
+2:  XLEA    a12, sp, 340; l32i a10, a12, 8
+    addi    a13, a6, -3             /* body_cap */
+3:  l8ui    a8, a11, 0; beqz a8, 4f
+    bgeu    a10, a13, 4f
+    add     a9, a7, a10; s8i a8, a9, 0
+    addi    a10, a10, 1; addi a11, a11, 1; j 3b
+4:  mov     a12, a10                /* pos */
+    mov     a10, a7                 /* dst_base */
+    addi    a11, a6, -3             /* body_cap */
+    l32i    a13, a2, NODE_OFF_RTC_SEC
+    call8   comp_append_u32
+    mov     a4, a10
+    j       .Lcf_finish
+
+.Lrcli_chk_gsclk:
+    /* "get ui.show_clock" */
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 17; bne a9, a12, .Lrcli_chk_ssclk
+    mov     a10, a8; movi a11, .Lcli_get_sclk; call8 comp_memeq
+    beqz    a10, .Lrcli_chk_ssclk
+    movi    a8, g_comp_ui_show_clock; l8ui a8, a8, 0
+    movi    a11, .Lcli_gt_1; bnez a8, .Lrcli_emit
+    movi    a11, .Lcli_gt_0; j .Lrcli_emit
+
+.Lrcli_chk_ssclk:
+    /* "set ui.show_clock <0|1>" */
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 19; bltu a9, a12, .Lrcli_chk_gscr
+    mov     a10, a8; movi a11, .Lcli_set_sclk; movi a12, 18; call8 comp_memeq
+    beqz    a10, .Lrcli_chk_gscr
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l8ui a8, a8, 18
+    movi    a9, 1
+    movi    a10, '0'; bne a8, a10, 1f; movi a9, 0
+1:  movi    a10, g_comp_ui_show_clock; s8i a9, a10, 0
+    movi    a10, g_comp_ts_dirty; movi a12, 1; s8i a12, a10, 0
+    movi    a11, .Lcli_now_1; bnez a9, .Lrcli_emit
+    movi    a11, .Lcli_now_0; j .Lrcli_emit
+
+.Lrcli_chk_gscr:
+    /* "get screen" */
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 10; bne a9, a12, .Lrcli_chk_sscr
+    mov     a10, a8; movi a11, .Lcli_get_scr; call8 comp_memeq
+    beqz    a10, .Lrcli_chk_sscr
+    movi    a8, g_comp_screen_mode; l8ui a8, a8, 0
+    movi    a11, .Lcli_gt_auto;   beqz a8, .Lrcli_emit
+    movi    a11, .Lcli_gt_manual; movi a9, 1; beq a8, a9, .Lrcli_emit
+    movi    a11, .Lcli_gt_off;    j .Lrcli_emit
+
+.Lrcli_chk_sscr:
+    /* "set screen <auto|manual|off>" */
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 12; bltu a9, a12, .Lrcli_chk_v119
+    mov     a10, a8; movi a11, .Lcli_set_scr; movi a12, 11; call8 comp_memeq
+    beqz    a10, .Lrcli_chk_v119
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    l8ui    a12, a8, 11
+    movi    a10, 0
+    movi    a13, 'a'; beq a12, a13, 3f
+    movi    a13, '1'; beq a12, a13, 3f
+    movi    a13, 'm'; bne a12, a13, 1f; movi a10, 1; j 3f
+1:  movi    a13, '0'; bne a12, a13, 2f; movi a10, 2; j 3f
+2:  movi    a13, 'o'; bne a12, a13, 4f
+    movi    a13, 13; bltu a9, a13, 4f
+    l8ui    a12, a8, 12
+    movi    a13, 'n'; beq a12, a13, 3f
+    movi    a13, 'f'; bne a12, a13, 4f
+    movi    a10, 2
+3:  movi    a8, g_comp_screen_mode;  s8i a10, a8, 0
+    movi    a8, g_comp_screen_dirty; movi a9, 1; s8i a9, a8, 0
+4:  movi    a11, .Lcli_ok; j .Lrcli_emit
+
+.Lrcli_chk_v119:
+    /* v1.19 common CLI extensions + mc_cli_ext */
     movi    a8, mc_v119_cli_ext
     beqz    a8, 41f
     XLEA    a11, sp, 340

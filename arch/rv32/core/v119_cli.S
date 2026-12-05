@@ -8,6 +8,7 @@
 .weak g_comp_tz_sec
 .weak g_comp_ts_dirty
 .weak mc_v119_gps_cli
+.weak mc_cli_ext
 
 .section .bss.v119_cli, "aw", @nobits
 .align 2
@@ -872,6 +873,18 @@ mc_v119_cli_ext:
 
 .Lv19_unhandled:
     la      t0, mc_v119_gps_cli
+    beqz    t0, .Lv19_try_ext
+    mv      a0, s0
+    mv      a1, s1
+    mv      a2, s2
+    mv      a3, s3
+    mv      a4, s5
+    jalr    ra, t0, 0
+    beqz    a0, .Lv19_try_ext
+    mv      s4, a0
+    j       .Lv19_ret
+.Lv19_try_ext:
+    la      t0, mc_cli_ext
     beqz    t0, 1f
     mv      a0, s0
     mv      a1, s1

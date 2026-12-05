@@ -1297,19 +1297,200 @@ mc_companion_handle_frame:
     la      t0, g_comp_fg_en; lbu t0, 0(t0); beqz t0, 21f
     la      a0, .Ls_ccli_on; li a1, 2; call .Lcomp_put_bytes; j .Lcomp_finalize
 21: la      a0, .Ls_tsm_off; li a1, 3; call .Lcomp_put_bytes; j .Lcomp_finalize
-3:  la      a1, .Ls_ccli_sfg; call _ccli_pfx; beqz a0, 4f
+3:  la      a1, .Ls_ccli_sfg; call _ccli_pfx; beqz a0, .Lccli_tsync
     lbu     t0, 0(a0); li t1, 0; li t2, '1'; bne t0, t2, 31f; li t1, 1
 31: li      t2, 'o'; bne t0, t2, 32f; lbu t0, 1(a0); li t2, 'n'; bne t0, t2, 32f; li t1, 1
 32: la      t0, g_comp_fg_en; sb t1, 0(t0); j .Lccli_ok
-4:  la      a1, .Ls_ccli_gsclk; call _ccli_eq; beqz a0, 5f
+
+.Lccli_tsync:
+    la      a1, .Ls_ccli_tsync
+    call    _ccli_eq
+    beqz    a0, .Lccli_gts
+    la      t0, mc_timesync_build_req
+    beqz    t0, .Lccli_no_gw
+    mv      a0, s0
+    la      a1, g_comp_tx_pkt
+    jalr    ra, t0, 0
+    beqz    a0, .Lccli_no_gw
+    mv      a0, s0
+    la      a1, g_comp_tx_pkt
+    call    _cmp_mark_own_pkt
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    li      t1, NODE_FLAG_TX_PENDING
+    or      t0, t0, t1
+    sh      t0, NODE_OFF_FLAGS(s0)
+    la      a0, .Ls_ccli_asking
+    li      a1, 19
+    call    .Lcomp_put_bytes
+    j       .Lcomp_finalize
+.Lccli_no_gw:
+    la      a0, .Ls_ccli_nogw
+    li      a1, 27
+    call    .Lcomp_put_bytes
+    j       .Lcomp_finalize
+
+.Lccli_gts:
+    la      a1, .Ls_ccli_gts
+    call    _ccli_eq
+    beqz    a0, .Lccli_sts
+    li      a0, '>'
+    call    .Lcomp_put8
+    li      a0, ' '
+    call    .Lcomp_put8
+    li      a0, TIME_MODE_LISTEN
+    la      t0, mc_timesync_get_mode
+    beqz    t0, 1f
+    jalr    ra, t0, 0
+1:  li      t0, TIME_MODE_OFF
+    beq     a0, t0, 2f
+    li      t0, TIME_MODE_AUTO
+    beq     a0, t0, 3f
+    la      a0, .Ls_tsm_listen
+    li      a1, 6
+    call    .Lcomp_put_bytes
+    j       .Lcomp_finalize
+2:  la      a0, .Ls_tsm_off
+    li      a1, 3
+    call    .Lcomp_put_bytes
+    j       .Lcomp_finalize
+3:  la      a0, .Ls_tsm_auto
+    li      a1, 4
+    call    .Lcomp_put_bytes
+    j       .Lcomp_finalize
+
+.Lccli_sts:
+    la      a1, .Ls_ccli_sts
+    call    _ccli_pfx
+    beqz    a0, .Lccli_gtst
+    lbu     t0, 0(a0)
+    li      t1, TIME_MODE_LISTEN
+    li      t2, '0'
+    bne     t0, t2, 1f
+    li      t1, TIME_MODE_OFF
+    j       4f
+1:  li      t2, '2'
+    bne     t0, t2, 2f
+    li      t1, TIME_MODE_AUTO
+    j       4f
+2:  li      t2, 'a'
+    bne     t0, t2, 3f
+    li      t1, TIME_MODE_AUTO
+    j       4f
+3:  li      t2, 'o'
+    bne     t0, t2, 4f
+    lbu     t0, 1(a0)
+    li      t2, 'f'
+    bne     t0, t2, 4f
+    li      t1, TIME_MODE_OFF
+4:  la      t0, mc_timesync_set_mode
+    beqz    t0, 5f
+    mv      a0, t1
+    jalr    ra, t0, 0
+5:  la      t0, g_comp_ts_dirty
+    li      t1, 1
+    sb      t1, 0(t0)
+    j       .Lccli_ok
+
+.Lccli_gtst:
+    la      a1, .Ls_ccli_gtst
+    call    _ccli_eq
+    beqz    a0, .Lccli_gsclk
+    li      a0, '>'
+    call    .Lcomp_put8
+    li      a0, ' '
+    call    .Lcomp_put8
+    li      a0, TIME_CLOCK_UNKNOWN
+    la      t0, mc_timesync_get_clock_state
+    beqz    t0, 1f
+    jalr    ra, t0, 0
+1:  li      t0, TIME_CLOCK_TRUSTED
+    beq     a0, t0, 2f
+    li      t0, TIME_CLOCK_APPROX
+    beq     a0, t0, 3f
+    la      a0, .Ls_ccli_unk
+    li      a1, 8
+    call    .Lcomp_put_bytes
+    j       4f
+2:  la      a0, .Ls_ccli_trst
+    li      a1, 8
+    call    .Lcomp_put_bytes
+    j       4f
+3:  la      a0, .Ls_ccli_appx
+    li      a1, 12
+    call    .Lcomp_put_bytes
+4:  lw      a0, NODE_OFF_RTC_SEC(s0)
+    call    .Lcomp_put_dec_u32
+    j       .Lcomp_finalize
+
+.Lccli_gsclk:
+    la      a1, .Ls_ccli_gsclk; call _ccli_eq; beqz a0, 5f
     li      a0, '>'; call .Lcomp_put8; li a0, ' '; call .Lcomp_put8
     la      t0, g_comp_ui_show_clock; lbu a0, 0(t0); addi a0, a0, '0'; call .Lcomp_put8; j .Lcomp_finalize
-5:  la      a1, .Ls_ccli_ssclk; call _ccli_pfx; beqz a0, 6f
+5:  la      a1, .Ls_ccli_ssclk; call _ccli_pfx; beqz a0, .Lccli_gscr
     lbu     t0, 0(a0); addi t0, t0, -'0'; snez s6, t0
     la      t0, g_comp_ui_show_clock; sb s6, 0(t0)
     la      t0, g_comp_ts_dirty; li t1, 1; sb t1, 0(t0)
     la      a0, .Ls_ccli_now; li a1, 6; call .Lcomp_put_bytes
     addi    a0, s6, '0'; call .Lcomp_put8; j .Lcomp_finalize
+
+.Lccli_gscr:
+    la      a1, .Ls_ccli_gscr
+    call    _ccli_eq
+    beqz    a0, .Lccli_sscr
+    li      a0, '>'
+    call    .Lcomp_put8
+    li      a0, ' '
+    call    .Lcomp_put8
+    la      t0, g_comp_screen_mode
+    lbu     t0, 0(t0)
+    li      t1, 1
+    beq     t0, t1, 1f
+    li      t1, 2
+    beq     t0, t1, 2f
+    la      a0, .Ls_tsm_auto
+    li      a1, 4
+    call    .Lcomp_put_bytes
+    j       .Lcomp_finalize
+1:  la      a0, .Ls_cv_manual
+    li      a1, 6
+    call    .Lcomp_put_bytes
+    j       .Lcomp_finalize
+2:  la      a0, .Ls_tsm_off
+    li      a1, 3
+    call    .Lcomp_put_bytes
+    j       .Lcomp_finalize
+
+.Lccli_sscr:
+    la      a1, .Ls_ccli_sscr
+    call    _ccli_pfx
+    beqz    a0, 6f
+    lbu     t0, 0(a0)
+    li      t1, 0
+    li      t2, 'a'
+    beq     t0, t2, 3f
+    li      t2, '1'
+    beq     t0, t2, 3f
+    li      t2, 'm'
+    bne     t0, t2, 1f
+    li      t1, 1
+    j       3f
+1:  li      t2, '0'
+    bne     t0, t2, 2f
+    li      t1, 2
+    j       3f
+2:  li      t2, 'o'
+    bne     t0, t2, .Lccli_ok
+    lbu     t0, 1(a0)
+    li      t2, 'n'
+    beq     t0, t2, 3f
+    li      t1, 2
+3:  la      t0, g_comp_screen_mode
+    sb      t1, 0(t0)
+    la      t0, g_comp_screen_dirty
+    li      t1, 1
+    sb      t1, 0(t0)
+    j       .Lccli_ok
+
 6:  /* v1.19 common CLI extensions: advert.loc, adc.multiplier, ble.name, fractional tz.offset, gps */
     la      t0, mc_v119_cli_ext
     beqz    t0, .Lccli_ok

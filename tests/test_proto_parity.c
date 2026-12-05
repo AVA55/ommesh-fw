@@ -1482,6 +1482,341 @@ static void test_12_v119_packet4_telem_push_and_gps(void) {
     t_pass("v119_packet4_telem_push_and_periodic_gps");
 }
 
+static u32 run_comp_cli(u8 *node, const char *s, u8 *out_txt, u32 cap) {
+    u32 slen = 0;
+    while (s[slen]) slen++;
+    u8 cmd[160];
+    cmd[0] = CMD_RUN_CLI_COMMAND;
+    memcpy(cmd + 1, s, slen);
+    u32 fl = send_cmd(node, cmd, 1u + slen);
+    if (fl < 4u || t_out[0] != '>' || t_out[3] != RESP_CODE_CLI_REPLY) return 0u;
+    u32 rlen = fl - 4u;
+    if (rlen > cap) rlen = cap;
+    memcpy(out_txt, t_out + 4, rlen);
+    return rlen;
+}
+
+static void hex_encode_upper(const u8 *src, u32 n, char *dst) {
+    static const char H[] = "0123456789ABCDEF";
+    for (u32 i = 0; i < n; i++) {
+        dst[2u * i]      = H[src[i] >> 4];
+        dst[2u * i + 1u] = H[src[i] & 0x0Fu];
+    }
+    dst[2u * n] = '\0';
+}
+
+/* ============================================================================
+ * TEST 13: Tri-ISA Command Parity (P5), Extended Repeater/Companion CLI (P3/P4)
+ *          & Remote Repeater REQ_TYPE / ANON_REQ_TYPE Packets (P2)
+ * ============================================================================ */
+static void test_13_cmd_parity_and_remote_reqs(void) {
+    init_node(t_node_r, SEED_R, "RptrParity", MC_ADV_TYPE_REPEATER);
+    init_node(t_node_a, SEED_A, "AdminNode", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "GuestNode", MC_ADV_TYPE_CHAT);
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1760000100u);
+    wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1760000100u);
+    t_node_r[NODE_OFF_BOARD_ID] = BOARD_PROMICRO;
+
+    /* --- 1. Repeater P5 & P3 CLI commands --- */
+    u32 n = mc_repeater_cli(t_node_r, (const u8 *)"board", 5, t_out, 160);
+    CHECK_EQ(n, 8u, "t13_board_promicro_len");
+    CHECK_MEM(t_out, "promicro", 8, "t13_board_promicro");
+    t_node_r[NODE_OFF_BOARD_ID] = BOARD_XIAO_C6;
+    n = mc_repeater_cli(t_node_r, (const u8 *)"board", 5, t_out, 160);
+    CHECK_MEM(t_out, "xiao-c6", 7, "t13_board_xiaoc6");
+
+    /* af <-> dutycycle parity across all 3 ISAs */
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set af 4", 8, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_set_af");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get af", 6, t_out, 160);
+    CHECK_MEM(t_out, "> 4", 3, "t13_get_af");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get dutycycle", 13, t_out, 160);
+    CHECK_MEM(t_out, "> 20%", 5, "t13_get_dc_from_af");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set dutycycle 50", 16, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_set_dc");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get af", 6, t_out, 160);
+    CHECK_MEM(t_out, "> 1", 3, "t13_get_af_from_dc");
+
+    /* set radio / get radio / set freq / get freq / get tx */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 0u);
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set radio 869.618,62.5,8,5", 26, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_set_radio_ok");
+    CHECK((rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_RADIO_DIRTY) != 0u, "t13_radio_dirty");
+    CHECK_EQ(rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ), 869618000u, "t13_freq_hz");
+    CHECK_EQ(rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_BW_HZ), 62500u, "t13_bw_hz");
+    CHECK_EQ(t_node_r[NODE_OFF_RADIO + RCFG_OFF_SF], 8u, "t13_sf");
+    CHECK_EQ(t_node_r[NODE_OFF_RADIO + RCFG_OFF_CR], 5u, "t13_cr");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get radio", 9, t_out, 160);
+    CHECK_MEM(t_out, "> 869.618,62.5,8,5", 18, "t13_get_radio");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set freq 915.125", 16, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_set_freq_ok");
+    CHECK_EQ(rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ), 915125000u, "t13_freq_915");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get freq", 8, t_out, 160);
+    CHECK_MEM(t_out, "> 915.125", 9, "t13_get_freq");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set tx -5", 9, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_set_tx_neg");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get tx", 6, t_out, 160);
+    CHECK_MEM(t_out, "> -5", 4, "t13_get_tx_neg");
+
+    /* repeat, lat/lon, flood.max, advert.zerohop, clear stats, led, poweroff */
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set repeat on", 13, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_rep_on");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get repeat", 10, t_out, 160);
+    CHECK_MEM(t_out, "> on", 4, "t13_get_rep_on");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set repeat off", 14, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_rep_off");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get repeat", 10, t_out, 160);
+    CHECK_MEM(t_out, "> off", 5, "t13_get_rep_off");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set lat 55.7558", 15, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_set_lat");
+    CHECK_EQ((i32)rd_le32(t_node_r + NODE_OFF_LAT), 55755800, "t13_lat_val");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get lat", 7, t_out, 160);
+    CHECK_MEM(t_out, "> 55.755800", 11, "t13_get_lat");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set lon -37.6173", 16, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_set_lon");
+    CHECK_EQ((i32)rd_le32(t_node_r + NODE_OFF_LON), -37617300, "t13_lon_val");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get lon", 7, t_out, 160);
+    CHECK_MEM(t_out, "> -37.617300", 12, "t13_get_lon");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set lat 95.0", 12, t_out, 160);
+    CHECK_MEM(t_out, "Err", 3, "t13_lat_oob");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set flood.max 12", 16, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_fmax_set");
+    CHECK_EQ(t_node_r[NODE_OFF_MAX_HOPS], 12u, "t13_fmax_val");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get flood.max", 13, t_out, 160);
+    CHECK_MEM(t_out, "> 12", 4, "t13_fmax_get");
+
+    wr_le16(t_node_r + NODE_OFF_FLAGS, NODE_FLAG_ADVERT_FLOOD);
+    n = mc_repeater_cli(t_node_r, (const u8 *)"advert.zerohop", 14, t_out, 160);
+    CHECK_MEM(t_out, "OK - zerohop advert sent", 24, "t13_adv_zh_str");
+    CHECK((rd_le16(t_node_r + NODE_OFF_FLAGS) & (NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_ZEROHOP)) ==
+          (NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_ZEROHOP), "t13_adv_zh_flags");
+    CHECK((rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_ADVERT_FLOOD) == 0u, "t13_adv_zh_no_flood");
+
+    wr_le32(t_node_r + NODE_OFF_RX_COUNT, 42u);
+    wr_le32(t_node_r + NODE_OFF_TX_COUNT, 17u);
+    wr_le32(t_node_r + NODE_OFF_ERR_COUNT, 3u);
+    n = mc_repeater_cli(t_node_r, (const u8 *)"clear stats", 11, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_clr_stats");
+    CHECK_EQ(rd_le32(t_node_r + NODE_OFF_RX_COUNT), 0u, "t13_rx_zero");
+    CHECK_EQ(rd_le32(t_node_r + NODE_OFF_TX_COUNT), 0u, "t13_tx_zero");
+    CHECK_EQ(rd_le32(t_node_r + NODE_OFF_ERR_COUNT), 0u, "t13_err_zero");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set led off", 11, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_led_off_set");
+    CHECK((rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_LED_OFF) != 0u, "t13_led_off_flag");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get led", 7, t_out, 160);
+    CHECK_MEM(t_out, "> off", 5, "t13_led_off_get");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set led on", 10, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_led_on_set");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get led", 7, t_out, 160);
+    CHECK_MEM(t_out, "> on", 4, "t13_led_on_get");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"poweroff", 8, t_out, 160);
+    CHECK_MEM(t_out, "OK - powering off", 17, "t13_poweroff");
+    CHECK((rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_POWEROFF) != 0u, "t13_poweroff_flag");
+
+    /* setperm + get acl */
+    g_rptr_admin_cnt = 0;
+    memset(g_rptr_admin_acl, 0, 16u * 40u);
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get acl", 7, t_out, 160);
+    CHECK_MEM(t_out, "ACL: empty", 10, "t13_acl_empty");
+
+    char hex_a[65], sp_cmd[96];
+    hex_encode_upper(t_node_a + NODE_OFF_PUB_KEY, 32u, hex_a);
+    memcpy(sp_cmd, "setperm ", 8);
+    memcpy(sp_cmd + 8, hex_a, 64);
+    memcpy(sp_cmd + 72, " 3", 3);
+    n = mc_repeater_cli(t_node_r, (const u8 *)sp_cmd, 74u, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t13_setperm_full");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get acl", 7, t_out, 160);
+    CHECK(n >= 67u, "t13_get_acl_len");
+    CHECK_MEM(t_out, "03 ", 3, "t13_get_acl_perm");
+    CHECK_MEM(t_out + 3, hex_a, 64, "t13_get_acl_hex");
+
+    /* --- 2. Companion CLI parity (P5 + P4) --- */
+    u8 cres[160];
+    n = run_comp_cli(t_node_a, "set time.sync listen", cres, sizeof(cres));
+    CHECK_MEM(cres, "OK", 2, "t13_comp_sts");
+    n = run_comp_cli(t_node_a, "get time.sync", cres, sizeof(cres));
+    CHECK_MEM(cres, "> listen", 8, "t13_comp_gts");
+    n = run_comp_cli(t_node_a, "get time.status", cres, sizeof(cres));
+    CHECK(n >= 10u && memcmp(cres, "> ", 2) == 0, "t13_comp_gtst");
+    n = run_comp_cli(t_node_a, "set ui.show_clock 1", cres, sizeof(cres));
+    CHECK_MEM(cres, "> now 1", 7, "t13_comp_ssclk");
+    n = run_comp_cli(t_node_a, "get ui.show_clock", cres, sizeof(cres));
+    CHECK_MEM(cres, "> 1", 3, "t13_comp_gsclk");
+    n = run_comp_cli(t_node_a, "set screen manual", cres, sizeof(cres));
+    CHECK_MEM(cres, "OK", 2, "t13_comp_sscr");
+    n = run_comp_cli(t_node_a, "get screen", cres, sizeof(cres));
+    CHECK_MEM(cres, "> manual", 8, "t13_comp_gscr");
+    n = run_comp_cli(t_node_a, "set name CompCLI", cres, sizeof(cres));
+    CHECK_MEM(cres, "OK", 2, "t13_comp_sname");
+    n = run_comp_cli(t_node_a, "get name", cres, sizeof(cres));
+    CHECK_MEM(cres, "> CompCLI", 9, "t13_comp_gname");
+    n = run_comp_cli(t_node_a, "set radio 868.5,125,9,6", cres, sizeof(cres));
+    CHECK_MEM(cres, "OK", 2, "t13_comp_sradio");
+    n = run_comp_cli(t_node_a, "get radio", cres, sizeof(cres));
+    CHECK_MEM(cres, "> 868.500,125.0,9,6", 19, "t13_comp_gradio");
+    n = run_comp_cli(t_node_a, "set tx 17", cres, sizeof(cres));
+    CHECK_MEM(cres, "OK", 2, "t13_comp_stx");
+    n = run_comp_cli(t_node_a, "get tx", cres, sizeof(cres));
+    CHECK_MEM(cres, "> 17", 4, "t13_comp_gtx");
+    n = run_comp_cli(t_node_a, "mcrs", cres, sizeof(cres));
+    CHECK_MEM(cres, "> MCRS v3", 9, "t13_comp_mcrs");
+    n = run_comp_cli(t_node_a, "fw", cres, sizeof(cres));
+    CHECK_MEM(cres, "> v1.19.0-asm", 13, "t13_comp_fw");
+    n = run_comp_cli(t_node_a, "reboot", cres, sizeof(cres));
+    CHECK_MEM(cres, "OK - rebooting", 14, "t13_comp_reboot");
+    CHECK((rd_le16(t_node_a + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) != 0u, "t13_comp_reboot_flag");
+
+    /* --- 3. Remote Repeater REQ_TYPE_* & ANON_REQ_TYPE_* (P2) --- */
+    /* Populate ACL: node A = ADMIN (3), node B = RO (2) */
+    g_rptr_admin_cnt = 0;
+    memset(g_rptr_admin_acl, 0, 16u * 40u);
+    CHECK_EQ(mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 100u), 1u, "t13_acl_a");
+    CHECK_EQ(mc_repeater_acl_upsert(t_node_b + NODE_OFF_PUB_KEY, PERM_ACL_RO, 200u), 1u, "t13_acl_b");
+    mc_repeater_cli(t_node_r, (const u8 *)"set owner.info ops@mesh", 23, t_out, 160);
+
+    u8 sh_a[32], sh_b[32], req_pl[32], dec[184];
+    mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, sh_a);
+    mc_ed25519_key_exchange(t_node_b + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, sh_b);
+
+    /* 3a. REQ_TYPE_GET_ACCESS_LIST (0x05): Admin allowed, RO rejected */
+    wr_le32(req_pl, 0x11223344u);
+    req_pl[4] = REQ_TYPE_GET_ACCESS_LIST;
+    req_pl[5] = 0; req_pl[6] = 0;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    u32 en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 7u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_req_acl_admin");
+    u32 rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    i32 dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK(dl >= 18, "t13_req_acl_dlen");
+    CHECK_EQ(rd_le32(dec), 0x11223344u, "t13_req_acl_ts");
+    CHECK_MEM(dec + 4, t_node_a + NODE_OFF_PUB_KEY, 6, "t13_req_acl_row0_pub");
+    CHECK_EQ(dec[10], PERM_ACL_ADMIN, "t13_req_acl_row0_perm");
+    CHECK_MEM(dec + 11, t_node_b + NODE_OFF_PUB_KEY, 6, "t13_req_acl_row1_pub");
+    CHECK_EQ(dec[17], PERM_ACL_RO, "t13_req_acl_row1_perm");
+
+    /* RO client requesting ACL must be rejected */
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_b[NODE_OFF_PUB_KEY];
+    en = mc_encrypt_then_mac(sh_b, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 7u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "t13_req_acl_ro_denied");
+
+    /* 3b. REQ_TYPE_GET_NEIGHBOURS (0x06): 3 neighbors sorted by newest (0) and highest signed SNR (2) */
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, 3u);
+    u8 *nb = t_node_r + NODE_OFF_NEIGHBORS;
+    memset(nb, 0, 3u * NEIGHBOR_STRIDE);
+    nb[0 * NEIGHBOR_STRIDE + 0] = 0xAA; wr_le32(nb + 0 * NEIGHBOR_STRIDE + 32, 1760000050u); nb[0 * NEIGHBOR_STRIDE + 36] = (u8)(i8)(-12);
+    nb[1 * NEIGHBOR_STRIDE + 0] = 0xBB; wr_le32(nb + 1 * NEIGHBOR_STRIDE + 32, 1760000090u); nb[1 * NEIGHBOR_STRIDE + 36] = (u8)(i8)(+4);
+    nb[2 * NEIGHBOR_STRIDE + 0] = 0xCC; wr_le32(nb + 2 * NEIGHBOR_STRIDE + 32, 1760000070u); nb[2 * NEIGHBOR_STRIDE + 36] = (u8)(i8)(+20);
+
+    wr_le32(req_pl, 0x22334455u);
+    req_pl[4] = REQ_TYPE_GET_NEIGHBOURS;
+    req_pl[5] = 0;      /* version 0 */
+    req_pl[6] = 2;      /* count = 2 */
+    wr_le16(req_pl + 7, 0u); /* offset = 0 */
+    req_pl[9] = 0;      /* order_by = 0 (newest first: 0xBB, 0xCC) */
+    req_pl[10] = 4;     /* prefix_len = 4 */
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 11u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_req_nbr_newest");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK(dl >= 8 + 2 * 9, "t13_req_nbr_len");
+    CHECK_EQ(rd_le16(dec + 4), 3u, "t13_req_nbr_total");
+    CHECK_EQ(rd_le16(dec + 6), 2u, "t13_req_nbr_cnt");
+    CHECK_EQ(dec[8], 0xBBu, "t13_req_nbr_first_bb");
+    CHECK_EQ(rd_le32(dec + 12), 10u, "t13_req_nbr_bb_age");
+    CHECK_EQ(dec[17], 0xCCu, "t13_req_nbr_second_cc");
+
+    /* order_by = 2 (highest signed SNR first: +20=0xCC, +4=0xBB, -12=0xAA) */
+    req_pl[6] = 3;
+    req_pl[9] = 2;
+    en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 11u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_req_nbr_snr");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK_EQ(dec[8], 0xCCu, "t13_req_nbr_snr0");
+    CHECK_EQ(dec[17], 0xBBu, "t13_req_nbr_snr1");
+    CHECK_EQ(dec[26], 0xAAu, "t13_req_nbr_snr2");
+
+    /* 3c. REQ_TYPE_GET_OWNER_INFO (0x07) */
+    wr_le32(req_pl, 0x33445566u);
+    req_pl[4] = REQ_TYPE_GET_OWNER_INFO;
+    en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 5u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_req_owner");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK(dl >= 4 + 29, "t13_req_owner_len");
+    CHECK_MEM(dec + 4, "v1.19.0-asm\nRptrParity\nops@mesh", 31, "t13_req_owner_str");
+
+    /* 3d. ANON_REQ_TYPE_REGIONS (0x01), OWNER (0x02), BASIC (0x03) — direct only */
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    memcpy(t_pkt1 + PKT_OFF_PAYLOAD + 1, t_node_a + NODE_OFF_PUB_KEY, 32u);
+
+    /* REGIONS with 2-byte return path [0x51, 0x52] */
+    wr_le32(req_pl, 0x44556677u);
+    req_pl[4] = ANON_REQ_TYPE_REGIONS;
+    req_pl[5] = 2u; req_pl[6] = 0x51u; req_pl[7] = 0x52u;
+    en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 33, req_pl, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(33u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_anon_regions");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 2u, "t13_anon_rpath_len");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH + 0], 0x51u, "t13_anon_rpath0");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH + 1], 0x52u, "t13_anon_rpath1");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK(dl >= 9, "t13_anon_reg_len");
+    CHECK_EQ(rd_le32(dec), 0x44556677u, "t13_anon_reg_ts");
+    CHECK_EQ(rd_le32(dec + 4), 1760000100u, "t13_anon_reg_rtc");
+    CHECK_EQ(dec[8], '*', "t13_anon_reg_star");
+
+    /* OWNER */
+    req_pl[4] = ANON_REQ_TYPE_OWNER;
+    req_pl[5] = 0u;
+    en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 33, req_pl, 6u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(33u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_anon_owner");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK_MEM(dec + 8, "RptrParity\nops@mesh", 19, "t13_anon_owner_str");
+
+    /* BASIC: repeat off -> 0x80, repeat on -> 0x00 */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 0u);
+    req_pl[4] = ANON_REQ_TYPE_BASIC;
+    en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 33, req_pl, 6u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(33u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_anon_basic_off");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK_EQ(dec[8], 0x80u, "t13_anon_basic_disfwd");
+
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_anon_basic_on");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK_EQ(dec[8], 0x00u, "t13_anon_basic_enfwd");
+
+    /* FLOOD route ANON_REQ_TYPE_BASIC must be rejected */
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ANON_REQ << 2) | MC_ROUTE_FLOOD;
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "t13_anon_flood_rejected");
+
+    t_pass("cmd_parity_and_remote_reqs");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -1496,6 +1831,7 @@ int test_main(void) {
     test_10_v119_packet2_ro_pass_and_scope0();
     test_11_v119_packet3_cli_and_tz();
     test_12_v119_packet4_telem_push_and_gps();
+    test_13_cmd_parity_and_remote_reqs();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

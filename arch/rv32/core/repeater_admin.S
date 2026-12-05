@@ -12,7 +12,6 @@
 /* Phase 2 per-node config fields inside NodeState._pad (996..1015) */
 .equ NODE_OFF_SEEN_SIZE,        1002    /* u16 (0 -> default 160; 160..512) */
 .equ NODE_OFF_FLOOD_TTL,        1004    /* u8  (0=off, 5..60) */
-.equ NODE_OFF_AIRTIME_FACTOR,   1005    /* u8  (0 -> default 1; 1..99) */
 
 
 /* ============================================================================
@@ -22,6 +21,9 @@
 .weak mc_mcrs_handle_cmd
 .weak mc_telem_handle_sub
 .weak mc_telem_handle_unsub
+
+.section .rodata.repeater_admin, "a", @progbits
+.Lrap_ver_nl:       .asciz "v1.19.0-asm\n"
 
 .section .text.mc_repeater_admin_air, "ax", @progbits
 .balign 4
@@ -204,6 +206,7 @@ mc_repeater_rx_admin_pkt:
     call    mc_mac_then_decrypt
     li      t0, 5
     blt     a0, t0, .Lrap_ret0
+    mv      s4, a0                      /* dec_len */
     addi    s5, sp, 32
     add     t0, s5, a0
     sb      zero, 0(t0)
@@ -211,7 +214,7 @@ mc_repeater_rx_admin_pkt:
     lbu     t0, 4(s5)
     beqz    t0, 2f
     li      t1, ' '
-    bltu    t0, t1, .Lrap_ret0
+    bltu    t0, t1, .Lrap_anon_type
 2:
     addi    t1, s5, 4
     addi    t2, s0, NODE_OFF_ADMIN_PASS
@@ -318,6 +321,134 @@ mc_repeater_rx_admin_pkt:
     sh      a0, PKT_OFF_PAYLOAD_LEN(s2)
     li      t0, ((MC_PT_RESPONSE << 2) | MC_ROUTE_FLOOD)
     sb      t0, PKT_OFF_HEADER(s2)
+    lbu     t0, (PKT_OFF_PAYLOAD + 1)(s1)
+    sb      t0, (PKT_OFF_PAYLOAD + 0)(s2)
+    lbu     t0, NODE_OFF_PUB_KEY(s0)
+    sb      t0, (PKT_OFF_PAYLOAD + 1)(s2)
+    j       .Lrap_ret1
+
+/* --- Direct ANON_REQ types: REGIONS (0x01), OWNER (0x02), BASIC (0x03) --- */
+.Lrap_anon_type:
+    beqz    s2, .Lrap_ret0
+    li      t1, ANON_REQ_TYPE_REGIONS
+    bltu    t0, t1, .Lrap_ret0
+    li      t1, ANON_REQ_TYPE_BASIC
+    bgtu    t0, t1, .Lrap_ret0
+    sw      t0, 384(sp)                 /* save kind */
+
+    /* Require direct route (MC_ROUTE_DIRECT=2 or MC_ROUTE_TRANSPORT_DIRECT=3) */
+    lbu     t1, PKT_OFF_HEADER(s1)
+    andi    t1, t1, MC_PH_ROUTE_MASK
+    li      t2, MC_ROUTE_DIRECT
+    bltu    t1, t2, .Lrap_ret0
+
+    /* Validate anon_prologue: dec_len >= 6, hash_sz <= 3, rpath_bytes <= 64, 6 + rpath_bytes <= dec_len */
+    li      t1, 6
+    bltu    s4, t1, .Lrap_ret0
+    lbu     s6, 5(s5)                   /* rpath_len */
+    srli    t1, s6, 6
+    li      t2, 3
+    bgeu    t1, t2, .Lrap_ret0
+    addi    t1, t1, 1                   /* hash_sz (1..3) */
+    andi    t2, s6, 0x3F                /* hop_count */
+    mul     s7, t1, t2                  /* rpath_bytes */
+    li      t2, 64
+    bgtu    s7, t2, .Lrap_ret0
+    addi    t2, s7, 6
+    bgtu    t2, s4, .Lrap_ret0
+
+    /* Build reply plaintext in reply_buf (sp+216): [sender_ts(4B), rtc_sec(4B), ...] */
+    addi    t3, sp, 216
+    lbu     t0, 0(s5)
+    sb      t0, 0(t3)
+    lbu     t0, 1(s5)
+    sb      t0, 1(t3)
+    lbu     t0, 2(s5)
+    sb      t0, 2(t3)
+    lbu     t0, 3(s5)
+    sb      t0, 3(t3)
+    lw      t0, NODE_OFF_RTC_SEC(s0)
+    sb      t0, 4(t3)
+    srli    t1, t0, 8
+    sb      t1, 5(t3)
+    srli    t1, t0, 16
+    sb      t1, 6(t3)
+    srli    t1, t0, 24
+    sb      t1, 7(t3)
+
+    lw      t0, 384(sp)
+    li      t1, ANON_REQ_TYPE_REGIONS
+    beq     t0, t1, .Lan_regions
+    li      t1, ANON_REQ_TYPE_OWNER
+    beq     t0, t1, .Lan_owner
+
+    /* ANON_REQ_TYPE_BASIC (0x03): ((flags & 1) == 0 ? 0x80 : 0x00) */
+    lhu     t1, NODE_OFF_FLAGS(s0)
+    andi    t1, t1, 1
+    li      t2, 0x80
+    beqz    t1, 1f
+    li      t2, 0
+1:  sb      t2, 8(t3)
+    li      a3, 9
+    j       .Lan_send
+
+.Lan_regions:
+    li      t1, '*'
+    sb      t1, 8(t3)
+    li      a3, 9
+    j       .Lan_send
+
+.Lan_owner:
+    li      a3, 8
+    li      t6, 150
+    addi    t1, s0, NODE_OFF_NAME
+1:  bgeu    a3, t6, .Lan_send
+    lbu     t2, 0(t1)
+    beqz    t2, 2f
+    add     t4, t3, a3
+    sb      t2, 0(t4)
+    addi    a3, a3, 1
+    addi    t1, t1, 1
+    j       1b
+2:  bgeu    a3, t6, .Lan_send
+    li      t2, '\n'
+    add     t4, t3, a3
+    sb      t2, 0(t4)
+    addi    a3, a3, 1
+    la      t1, g_rptr_owner_info
+3:  bgeu    a3, t6, .Lan_send
+    lbu     t2, 0(t1)
+    beqz    t2, .Lan_send
+    add     t4, t3, a3
+    sb      t2, 0(t4)
+    addi    a3, a3, 1
+    addi    t1, t1, 1
+    j       3b
+
+.Lan_send:
+    sw      zero, 0(s2)
+    sw      zero, 4(s2)
+    sw      zero, 8(s2)
+    li      t0, ((MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT)
+    sb      t0, PKT_OFF_HEADER(s2)
+    sb      s6, PKT_OFF_PATH_LEN(s2)
+    li      t0, 0
+1:  bgeu    t0, s7, 2f
+    addi    t1, s5, 6
+    add     t1, t1, t0
+    lbu     t1, 0(t1)
+    addi    t2, s2, PKT_OFF_PATH
+    add     t2, t2, t0
+    sb      t1, 0(t2)
+    addi    t0, t0, 1
+    j       1b
+2:  mv      a0, sp
+    addi    a1, s2, (PKT_OFF_PAYLOAD + 2)
+    addi    a2, sp, 216
+    call    mc_encrypt_then_mac
+    beqz    a0, .Lrap_ret1
+    addi    a0, a0, 2
+    sh      a0, PKT_OFF_PAYLOAD_LEN(s2)
     lbu     t0, (PKT_OFF_PAYLOAD + 1)(s1)
     sb      t0, (PKT_OFF_PAYLOAD + 0)(s2)
     lbu     t0, NODE_OFF_PUB_KEY(s0)
@@ -577,12 +708,270 @@ mc_repeater_rx_admin_pkt:
     lbu     t0, 3(s5); sb t0, 3(s6)
 
     lbu     t0, 4(s5)
-    li      t1, REQ_TYPE_GET_STATUS;    beq t0, t1, .Lrap_rq_status
-    li      t1, REQ_TYPE_GET_TELEMETRY; beq t0, t1, .Lrap_rq_telem
-    li      t1, REQ_TYPE_SUBSCRIBE;     beq t0, t1, .Lrap_rq_sub
-    li      t1, REQ_TYPE_UNSUBSCRIBE;   beq t0, t1, .Lrap_rq_unsub
-    li      t1, MCRS_OPCODE;            beq t0, t1, .Lrap_rq_mcrs
+    li      t1, REQ_TYPE_GET_STATUS;      beq t0, t1, .Lrap_rq_status
+    li      t1, REQ_TYPE_GET_TELEMETRY;   beq t0, t1, .Lrap_rq_telem
+    li      t1, REQ_TYPE_GET_ACCESS_LIST; beq t0, t1, .Lrap_rq_acl
+    li      t1, REQ_TYPE_GET_NEIGHBOURS;  beq t0, t1, .Lrap_rq_nbrs
+    li      t1, REQ_TYPE_GET_OWNER_INFO;  beq t0, t1, .Lrap_rq_owner
+    li      t1, REQ_TYPE_SUBSCRIBE;       beq t0, t1, .Lrap_rq_sub
+    li      t1, REQ_TYPE_UNSUBSCRIBE;     beq t0, t1, .Lrap_rq_unsub
+    li      t1, MCRS_OPCODE;              beq t0, t1, .Lrap_rq_mcrs
     j       .Lrap_ret0
+
+/* REQ_TYPE_GET_ACCESS_LIST (0x05) — admin only */
+.Lrap_rq_acl:
+    lw      t0, 384(sp)
+    beqz    t0, .Lrap_ret0
+    lbu     t1, 32(t0)
+    andi    t1, t1, PERM_ACL_ROLE_MASK
+    li      t2, PERM_ACL_ADMIN
+    bne     t1, t2, .Lrap_ret0
+    li      t0, 7
+    bltu    s4, t0, .Lrap_ret0
+    lbu     t0, 5(s5)
+    bnez    t0, .Lrap_ret0
+    lbu     t0, 6(s5)
+    bnez    t0, .Lrap_ret0
+
+    la      t0, g_rptr_admin_cnt
+    lw      t1, 0(t0)
+    li      t2, 16
+    bleu    t1, t2, 1f
+    mv      t1, t2
+1:  la      t2, g_rptr_admin_acl
+    li      a3, 4
+    li      t3, 0
+.Lrq_acl_lp:
+    bgeu    t3, t1, .Lrap_rq_send
+    lbu     t4, 32(t2)
+    beqz    t4, .Lrq_acl_nxt
+    addi    t5, a3, 7
+    li      t6, 144
+    bgtu    t5, t6, .Lrap_rq_send
+    add     a4, s6, a3
+    lbu     t5, 0(t2)
+    sb      t5, 0(a4)
+    lbu     t5, 1(t2)
+    sb      t5, 1(a4)
+    lbu     t5, 2(t2)
+    sb      t5, 2(a4)
+    lbu     t5, 3(t2)
+    sb      t5, 3(a4)
+    lbu     t5, 4(t2)
+    sb      t5, 4(a4)
+    lbu     t5, 5(t2)
+    sb      t5, 5(a4)
+    sb      t4, 6(a4)
+    addi    a3, a3, 7
+.Lrq_acl_nxt:
+    addi    t2, t2, 40
+    addi    t3, t3, 1
+    j       .Lrq_acl_lp
+
+/* REQ_TYPE_GET_NEIGHBOURS (0x06) */
+.Lrap_rq_nbrs:
+    li      t0, 11
+    bltu    s4, t0, .Lrap_ret0
+    lbu     t0, 5(s5)
+    bnez    t0, .Lrap_ret0
+
+    /* Local sub-frame (32B): sp+0..15=idx[16], sp+16=count, sp+20=offset, sp+24=order, sp+28=prefix_len */
+    addi    sp, sp, -32
+    lbu     t0, 6(s5)
+    sw      t0, 16(sp)
+    lbu     t0, 7(s5)
+    lbu     t1, 8(s5)
+    slli    t1, t1, 8
+    or      t0, t0, t1
+    sw      t0, 20(sp)
+    lbu     t0, 9(s5)
+    sw      t0, 24(sp)
+    lbu     t0, 10(s5)
+    li      t1, 32
+    bleu    t0, t1, 1f
+    mv      t0, t1
+1:  sw      t0, 28(sp)
+
+    /* Collect valid neighbor indices (last_seen > 0) */
+    li      s3, 0                       /* total_count */
+    li      t0, 0                       /* i = 0..15 */
+    addi    t1, s0, NODE_OFF_NEIGHBORS
+.Lrq_nb_col:
+    li      t2, NEIGHBOR_MAX
+    bgeu    t0, t2, .Lrq_nb_sort
+    lw      t3, 32(t1)                  /* last_seen */
+    beqz    t3, .Lrq_nb_cnxt
+    add     t4, sp, s3
+    sb      t0, 0(t4)
+    addi    s3, s3, 1
+.Lrq_nb_cnxt:
+    addi    t1, t1, NEIGHBOR_STRIDE
+    addi    t0, t0, 1
+    j       .Lrq_nb_col
+
+    /* Bubble sort idx[0..s3-1] according to order_by */
+.Lrq_nb_sort:
+    li      t0, 2
+    bltu    s3, t0, .Lrq_nb_emit
+    lw      s4, 24(sp)                  /* order_by */
+    addi    t0, s3, -1                  /* outer_limit */
+.Lrq_nb_so:
+    beqz    t0, .Lrq_nb_emit
+    li      t1, 0                       /* j */
+.Lrq_nb_si:
+    bgeu    t1, t0, .Lrq_nb_son
+    add     t2, sp, t1
+    lbu     a4, 0(t2)                   /* idx[j] */
+    lbu     a5, 1(t2)                   /* idx[j+1] */
+    li      t3, NEIGHBOR_STRIDE
+    mul     t4, a4, t3
+    addi    a6, s0, NODE_OFF_NEIGHBORS
+    add     a6, a6, t4                  /* nbr_a */
+    mul     t4, a5, t3
+    addi    a7, s0, NODE_OFF_NEIGHBORS
+    add     a7, a7, t4                  /* nbr_b */
+
+    li      t5, 1
+    beq     s4, t5, .Lrq_nb_o1
+    li      t5, 2
+    beq     s4, t5, .Lrq_nb_o2
+    li      t5, 3
+    beq     s4, t5, .Lrq_nb_o3
+    /* order 0: desc last_seen */
+    lw      t5, 32(a6)
+    lw      t6, 32(a7)
+    bgeu    t5, t6, .Lrq_nb_sin
+    j       .Lrq_nb_swp
+.Lrq_nb_o1:
+    /* order 1: asc last_seen */
+    lw      t5, 32(a6)
+    lw      t6, 32(a7)
+    bleu    t5, t6, .Lrq_nb_sin
+    j       .Lrq_nb_swp
+.Lrq_nb_o2:
+    /* order 2: desc signed snr */
+    lb      t5, 36(a6)
+    lb      t6, 36(a7)
+    bge     t5, t6, .Lrq_nb_sin
+    j       .Lrq_nb_swp
+.Lrq_nb_o3:
+    /* order 3: asc signed snr */
+    lb      t5, 36(a6)
+    lb      t6, 36(a7)
+    ble     t5, t6, .Lrq_nb_sin
+.Lrq_nb_swp:
+    sb      a5, 0(t2)
+    sb      a4, 1(t2)
+.Lrq_nb_sin:
+    addi    t1, t1, 1
+    j       .Lrq_nb_si
+.Lrq_nb_son:
+    addi    t0, t0, -1
+    j       .Lrq_nb_so
+
+.Lrq_nb_emit:
+    sb      s3, 4(s6)                   /* total_count u16 LE */
+    srli    t0, s3, 8
+    sb      t0, 5(s6)
+
+    lw      s4, 16(sp)                  /* max count */
+    lw      t0, 20(sp)                  /* k = offset */
+    lw      s5, 28(sp)                  /* prefix_len */
+    li      a3, 8                       /* reply_pos */
+    li      a4, 0                       /* results_bytes */
+    li      a5, 0                       /* results_count */
+    addi    a6, s5, 5                   /* row_size = prefix_len + 5 */
+    lw      a7, NODE_OFF_RTC_SEC(s0)    /* rtc_sec */
+
+.Lrq_nb_row:
+    bgeu    t0, s3, .Lrq_nb_done
+    bgeu    a5, s4, .Lrq_nb_done
+    add     t1, a4, a6
+    li      t2, 130
+    bgtu    t1, t2, .Lrq_nb_done
+
+    add     t2, sp, t0
+    lbu     t2, 0(t2)                   /* nbr index */
+    li      t3, NEIGHBOR_STRIDE
+    mul     t2, t2, t3
+    addi    t2, t2, NODE_OFF_NEIGHBORS
+    add     t2, s0, t2                  /* nbr ptr */
+
+    /* Copy prefix_len bytes of pubkey */
+    li      t3, 0
+1:  bgeu    t3, s5, 2f
+    add     t4, t2, t3
+    lbu     t4, 0(t4)
+    add     t5, s6, a3
+    sb      t4, 0(t5)
+    addi    a3, a3, 1
+    addi    t3, t3, 1
+    j       1b
+
+2:  /* Age = saturating(rtc_sec - last_seen) u32 LE */
+    lw      t3, 32(t2)
+    li      t4, 0
+    bltu    a7, t3, 3f
+    sub     t4, a7, t3
+3:  add     t5, s6, a3
+    sb      t4, 0(t5)
+    srli    t6, t4, 8
+    sb      t6, 1(t5)
+    srli    t6, t4, 16
+    sb      t6, 2(t5)
+    srli    t6, t4, 24
+    sb      t6, 3(t5)
+    lbu     t4, 36(t2)                  /* snr u8 */
+    sb      t4, 4(t5)
+    addi    a3, a3, 5
+    add     a4, a4, a6
+    addi    a5, a5, 1
+    addi    t0, t0, 1
+    j       .Lrq_nb_row
+
+.Lrq_nb_done:
+    sb      a5, 6(s6)                   /* results_count u16 LE */
+    srli    t0, a5, 8
+    sb      t0, 7(s6)
+    addi    sp, sp, 32
+    j       .Lrap_rq_send
+
+/* REQ_TYPE_GET_OWNER_INFO (0x07) */
+.Lrap_rq_owner:
+    li      a3, 4
+    li      t6, 150
+    la      t1, .Lrap_ver_nl
+1:  bgeu    a3, t6, .Lrap_rq_send
+    lbu     t2, 0(t1)
+    beqz    t2, 2f
+    add     t3, s6, a3
+    sb      t2, 0(t3)
+    addi    a3, a3, 1
+    addi    t1, t1, 1
+    j       1b
+2:  addi    t1, s0, NODE_OFF_NAME
+3:  bgeu    a3, t6, .Lrap_rq_send
+    lbu     t2, 0(t1)
+    beqz    t2, 4f
+    add     t3, s6, a3
+    sb      t2, 0(t3)
+    addi    a3, a3, 1
+    addi    t1, t1, 1
+    j       3b
+4:  bgeu    a3, t6, .Lrap_rq_send
+    li      t2, '\n'
+    add     t3, s6, a3
+    sb      t2, 0(t3)
+    addi    a3, a3, 1
+    la      t1, g_rptr_owner_info
+5:  bgeu    a3, t6, .Lrap_rq_send
+    lbu     t2, 0(t1)
+    beqz    t2, .Lrap_rq_send
+    add     t3, s6, a3
+    sb      t2, 0(t3)
+    addi    a3, a3, 1
+    addi    t1, t1, 1
+    j       5b
 
 .Lrap_rq_sub:
     la      t0, mc_telem_handle_sub

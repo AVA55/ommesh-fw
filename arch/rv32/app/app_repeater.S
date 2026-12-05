@@ -19,8 +19,8 @@
 .weak g_ui_ota_src
 .weak g_rptr_ts_tx_ready
 .weak g_rptr_ts_tx_pkt
-
-.equ NODE_OFF_AIRTIME_FACTOR,   1005    /* u8 (0 -> default 1; 1..99) */
+.weak g_rptr_af
+.weak g_rptr_af_set
 
 .equ DEFAULT_FREQ_HZ,           869618000
 .equ DEFAULT_BW_HZ,             62500
@@ -1186,9 +1186,14 @@ app_main:
 
 .Lrep_chk_duty:
     /* Enforce airtime duty-cycle token bucket (#23/#28) before forwarding */
-    lbu     a3, NODE_OFF_AIRTIME_FACTOR(s0)
-    bnez    a3, .Lrep_af_ok
     li      a3, 1
+    la      t0, g_rptr_af_set
+    beqz    t0, .Lrep_af_ok
+    lw      t1, 0(t0)
+    beqz    t1, .Lrep_af_ok
+    la      t0, g_rptr_af
+    beqz    t0, .Lrep_af_ok
+    lw      a3, 0(t0)
 .Lrep_af_ok:
     la      a0, .Lrep_duty_state
     lw      a1, NODE_OFF_UPTIME_MS(s0)

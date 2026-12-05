@@ -19,6 +19,13 @@
     .weak mc_mcrs_handle_cmd
     .weak mc_telem_handle_sub
     .weak mc_telem_handle_unsub
+    .weak g_rptr_owner_info
+
+    .section .rodata
+    .align 4
+.Lra_ver_nl:        .asciz "v1.19.0-asm\n"
+
+    .text
 
     .align 4
     .global mc_repeater_acl_upsert
@@ -173,7 +180,7 @@ mc_repeater_rx_admin_pkt:
     movi    a9, MC_PT_CONTROL;  beq a8, a9, .Lxrap_ctrl
     j       .Lxrap_ret0
 
-/* --- ANON_REQ admin login --- */
+/* --- ANON_REQ admin login & direct ANON_REQ_TYPE_{REGIONS,OWNER,BASIC} --- */
 .Lxrap_anon:
     l16ui   a6, a3, PKT_OFF_PAYLOAD_LEN
     movi    a8, 51; bltu a6, a8, .Lxrap_ret0
@@ -182,11 +189,6 @@ mc_repeater_rx_admin_pkt:
     l8ui    a9, a2, NODE_OFF_PUB_KEY
     bne     a8, a9, .Lxrap_ret0
 
-    movi    a8, mc_pass_throttle_check; beqz a8, 1f
-    mov     a10, a2; l32i a11, a2, NODE_OFF_UPTIME_MS; movi a12, 0
-    callx8  a8
-    beqz    a10, .Lxrap_ret0
-1:
     addi    a10, a2, NODE_OFF_PRV_KEY
     addi    a11, a3, (PKT_OFF_PAYLOAD + 1)
     mov     a12, sp
@@ -200,11 +202,23 @@ mc_repeater_rx_admin_pkt:
     call8   mc_mac_then_decrypt
     movi    a8, 5
     blt     a10, a8, .Lxrap_ret0    /* signed check! */
+    mov     a6, a10                 /* save dec_len */
     addi    a7, sp, 32
-    add     a8, a7, a10; movi a9, 0; s8i a9, a8, 0
 
-    l8ui    a8, a7, 4; beqz a8, 2f
+    /* Direct ANON_REQ_TYPE_REGIONS (1) / OWNER (2) / BASIC (3) */
+    l8ui    a8, a7, 4
+    movi    a9, ANON_REQ_TYPE_REGIONS; beq a8, a9, .Lxrap_anon_q
+    movi    a9, ANON_REQ_TYPE_OWNER;   beq a8, a9, .Lxrap_anon_q
+    movi    a9, ANON_REQ_TYPE_BASIC;   beq a8, a9, .Lxrap_anon_q
+
+    /* Password login path */
+    add     a9, a7, a6; movi a10, 0; s8i a10, a9, 0
+    beqz    a8, 1f
     movi    a9, ' '; bltu a8, a9, .Lxrap_ret0
+1:  movi    a8, mc_pass_throttle_check; beqz a8, 2f
+    mov     a10, a2; l32i a11, a2, NODE_OFF_UPTIME_MS; movi a12, 0
+    callx8  a8
+    beqz    a10, .Lxrap_ret0
 2:  addi    a8, a7, 4
     movi    a9, NODE_OFF_ADMIN_PASS
     add     a9, a2, a9
@@ -305,6 +319,117 @@ mc_repeater_rx_admin_pkt:
     addi    a10, a10, 2; s16i a10, a4, PKT_OFF_PAYLOAD_LEN
     movi    a8, ((MC_PT_RESPONSE << 2) | MC_ROUTE_FLOOD); s8i a8, a4, PKT_OFF_HEADER
     l8ui    a8, a3, (PKT_OFF_PAYLOAD + 1); s8i a8, a4, (PKT_OFF_PAYLOAD + 0)
+    l8ui    a8, a2, NODE_OFF_PUB_KEY;      s8i a8, a4, (PKT_OFF_PAYLOAD + 1)
+    j       .Lxrap_ret1
+
+/* --- Direct ANON_REQ_TYPE_{REGIONS,OWNER,BASIC} --- */
+.Lxrap_anon_q:
+    beqz    a4, .Lxrap_ret0
+    l8ui    a9, a3, PKT_OFF_HEADER
+    extui   a9, a9, 0, 2
+    movi    a10, MC_ROUTE_DIRECT
+    bltu    a9, a10, .Lxrap_ret0    /* must be DIRECT (2) or TRANSPORT_DIRECT (3) */
+
+    /* Validate anon_prologue: dec_len >= 6, hash_sz <= 3, rpath_bytes <= 64, 6+rpath_bytes <= dec_len */
+    movi    a9, 6
+    bltu    a6, a9, .Lxrap_ret0
+    l8ui    a9, a7, 5               /* rpath_len */
+    extui   a10, a9, 6, 2           /* hash_mode */
+    movi    a11, 3
+    beq     a10, a11, .Lxrap_ret0
+    addi    a10, a10, 1             /* hash_sz = 1..3 */
+    extui   a11, a9, 0, 6           /* hop_cnt */
+    mull    a12, a11, a10           /* rpath_bytes */
+    movi    a13, 64
+    bltu    a13, a12, .Lxrap_ret0
+    addi    a13, a12, 6
+    bltu    a6, a13, .Lxrap_ret0
+    s32i    a9,  sp, 488            /* save rpath_len */
+    s32i    a12, sp, 492            /* save rpath_bytes */
+
+    /* Reply plaintext: [sender_ts(4B LE), rtc_sec(4B LE), body...] at sp+216 */
+    movi    a10, 216
+    add     a10, sp, a10
+    l8ui    a9, a7, 0; s8i a9, a10, 0
+    l8ui    a9, a7, 1; s8i a9, a10, 1
+    l8ui    a9, a7, 2; s8i a9, a10, 2
+    l8ui    a9, a7, 3; s8i a9, a10, 3
+    l32i    a9, a2, NODE_OFF_RTC_SEC
+    s8i     a9, a10, 4
+    extui   a11, a9, 8, 8;  s8i a11, a10, 5
+    extui   a11, a9, 16, 8; s8i a11, a10, 6
+    extui   a11, a9, 24, 8; s8i a11, a10, 7
+
+    movi    a9, ANON_REQ_TYPE_REGIONS
+    beq     a8, a9, .Lxraq_regions
+    movi    a9, ANON_REQ_TYPE_BASIC
+    beq     a8, a9, .Lxraq_basic
+
+    /* ANON_REQ_TYPE_OWNER (0x02): node_name + "\n" + g_rptr_owner_info (<=150B) */
+    movi    a6, 8
+    movi    a12, 150
+    addi    a13, a2, NODE_OFF_NAME
+1:  bgeu    a6, a12, 2f
+    l8ui    a14, a13, 0
+    beqz    a14, 2f
+    add     a15, a10, a6
+    s8i     a14, a15, 0
+    addi    a6, a6, 1
+    addi    a13, a13, 1
+    j       1b
+2:  bgeu    a6, a12, .Lxraq_send
+    movi    a14, '\n'
+    add     a15, a10, a6
+    s8i     a14, a15, 0
+    addi    a6, a6, 1
+    movi    a13, g_rptr_owner_info
+    beqz    a13, .Lxraq_send
+3:  bgeu    a6, a12, .Lxraq_send
+    l8ui    a14, a13, 0
+    beqz    a14, .Lxraq_send
+    add     a15, a10, a6
+    s8i     a14, a15, 0
+    addi    a6, a6, 1
+    addi    a13, a13, 1
+    j       3b
+
+.Lxraq_regions:
+    movi    a9, '*'
+    s8i     a9, a10, 8
+    movi    a6, 9
+    j       .Lxraq_send
+
+.Lxraq_basic:
+    l16ui   a9, a2, NODE_OFF_FLAGS
+    extui   a9, a9, 0, 1
+    movi    a11, 0x80
+    beqz    a9, 1f
+    movi    a11, 0x00
+1:  s8i     a11, a10, 8
+    movi    a6, 9
+
+.Lxraq_send:
+    movi    a8, 0; s32i a8, a4, 0; s32i a8, a4, 4; s32i a8, a4, 8
+    mov     a10, sp
+    addi    a11, a4, (PKT_OFF_PAYLOAD + 2)
+    movi    a12, 216; add a12, sp, a12
+    mov     a13, a6
+    call8   mc_encrypt_then_mac
+    beqz    a10, .Lxrap_ret1
+    addi    a10, a10, 2
+    s16i    a10, a4, PKT_OFF_PAYLOAD_LEN
+    movi    a8, ((MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT)
+    s8i     a8, a4, PKT_OFF_HEADER
+    l32i    a8, sp, 488             /* rpath_len */
+    s8i     a8, a4, PKT_OFF_PATH_LEN
+    l32i    a9, sp, 492             /* rpath_bytes */
+    movi    a10, 0
+1:  bgeu    a10, a9, 2f
+    addi    a11, sp, 38; add a11, a11, a10; l8ui a11, a11, 0
+    addi    a12, a4, PKT_OFF_PATH; add a12, a12, a10; s8i a11, a12, 0
+    addi    a10, a10, 1
+    j       1b
+2:  l8ui    a8, a3, (PKT_OFF_PAYLOAD + 1); s8i a8, a4, (PKT_OFF_PAYLOAD + 0)
     l8ui    a8, a2, NODE_OFF_PUB_KEY;      s8i a8, a4, (PKT_OFF_PAYLOAD + 1)
     j       .Lxrap_ret1
 
@@ -501,12 +626,233 @@ mc_repeater_rx_admin_pkt:
     l8ui    a9, sp, 35; s8i a9, a8, 3
 
     l8ui    a9, sp, 36
-    movi    a10, REQ_TYPE_GET_STATUS;    beq a9, a10, .Lxrap_rq_st
-    movi    a10, REQ_TYPE_GET_TELEMETRY; beq a9, a10, .Lxrap_rq_tl
-    movi    a10, REQ_TYPE_SUBSCRIBE;     beq a9, a10, .Lxrap_rq_sub
-    movi    a10, REQ_TYPE_UNSUBSCRIBE;   beq a9, a10, .Lxrap_rq_unsub
-    movi    a10, MCRS_OPCODE;            beq a9, a10, .Lxrap_rq_mcrs
+    movi    a10, REQ_TYPE_GET_STATUS;      beq a9, a10, .Lxrap_rq_st
+    movi    a10, REQ_TYPE_GET_TELEMETRY;   beq a9, a10, .Lxrap_rq_tl
+    movi    a10, REQ_TYPE_GET_ACCESS_LIST; beq a9, a10, .Lxrap_rq_acl
+    movi    a10, REQ_TYPE_GET_NEIGHBOURS;  beq a9, a10, .Lxrap_rq_nbrs
+    movi    a10, REQ_TYPE_GET_OWNER_INFO;  beq a9, a10, .Lxrap_rq_owner
+    movi    a10, REQ_TYPE_SUBSCRIBE;       beq a9, a10, .Lxrap_rq_sub
+    movi    a10, REQ_TYPE_UNSUBSCRIBE;     beq a9, a10, .Lxrap_rq_unsub
+    movi    a10, MCRS_OPCODE;              beq a9, a10, .Lxrap_rq_mcrs
     j       .Lxrap_ret0
+
+.Lxrap_rq_acl:
+    /* Requires admin ACL entry & dec_len >= 7 && plain[5] == 0 && plain[6] == 0 */
+    l32i    a9,  sp, 500            /* idx */
+    l32i    a10, sp, 492            /* admin_cnt */
+    bgeu    a9, a10, .Lxrap_ret0
+    l8ui    a9, a7, 32              /* acl->perm */
+    extui   a9, a9, 0, 2
+    movi    a10, PERM_ACL_ADMIN
+    bne     a9, a10, .Lxrap_ret0
+    movi    a9, 7
+    bltu    a6, a9, .Lxrap_ret0
+    l8ui    a9, sp, 37; bnez a9, .Lxrap_ret0
+    l8ui    a9, sp, 38; bnez a9, .Lxrap_ret0
+
+    movi    a6, 4                   /* reply_len (sender_ts already at a8+0..3) */
+    movi    a9, g_rptr_admin_cnt; l32i a9, a9, 0
+    movi    a10, 16; bgeu a10, a9, 1f; mov a9, a10
+1:  movi    a10, g_rptr_admin_acl
+    movi    a11, 0                  /* i */
+.Lxra_acl_lp:
+    bgeu    a11, a9, .Lxrap_rq_send
+    l8ui    a12, a10, 32            /* perm */
+    beqz    a12, .Lxra_acl_nx
+    addi    a13, a6, 7
+    movi    a14, 144
+    bltu    a14, a13, .Lxrap_rq_send
+    movi    a13, 0
+2:  add     a14, a10, a13; l8ui a14, a14, 0
+    add     a15, a8, a6;   add a15, a15, a13; s8i a14, a15, 0
+    addi    a13, a13, 1
+    movi    a14, 6; bltu a13, a14, 2b
+    add     a15, a8, a6;   s8i a12, a15, 6
+    addi    a6, a6, 7
+.Lxra_acl_nx:
+    addi    a10, a10, 40
+    addi    a11, a11, 1
+    j       .Lxra_acl_lp
+
+.Lxrap_rq_nbrs:
+    /* Requires dec_len >= 11 && plain[5] == 0 */
+    movi    a9, 11
+    bltu    a6, a9, .Lxrap_ret0
+    l8ui    a9, sp, 37; bnez a9, .Lxrap_ret0
+
+    s32i    a7, sp, 504             /* save peer_pub32 */
+    l8ui    a9, sp, 38; s32i a9, sp, 488            /* count */
+    l8ui    a9, sp, 39
+    l8ui    a10, sp, 40; slli a10, a10, 8; or a9, a9, a10
+    s32i    a9, sp, 492                             /* offset */
+    l8ui    a9, sp, 41; s32i a9, sp, 496            /* order_by */
+    l8ui    a9, sp, 42
+    movi    a10, 32; bgeu a10, a9, 1f; mov a9, a10
+1:  s32i    a9, sp, 500                             /* prefix_len */
+
+    /* Collect valid neighbor indices (last_seen > 0) into sp+376..391 */
+    movi    a7, NODE_OFF_NEIGHBORS; add a7, a2, a7  /* nbr_base */
+    movi    a9, 376; add a9, sp, a9                 /* idxs ptr */
+    movi    a10, 0                                  /* total = 0 */
+    movi    a11, 0                                  /* slot i = 0..15 */
+    movi    a12, NEIGHBOR_MAX
+.Lxrn_col:
+    bgeu    a11, a12, .Lxrn_col_done
+    movi    a13, NEIGHBOR_STRIDE; mull a13, a11, a13
+    add     a13, a7, a13
+    l32i    a14, a13, 32                            /* last_seen */
+    beqz    a14, 2f
+    add     a15, a9, a10
+    s8i     a11, a15, 0
+    addi    a10, a10, 1
+2:  addi    a11, a11, 1
+    j       .Lxrn_col
+
+.Lxrn_col_done:
+    s32i    a10, sp, 508                            /* total_count */
+
+    /* Sort idxs[0..total-1] according to order_by (sp+496) */
+    movi    a11, 0                                  /* i */
+.Lxrn_si:
+    bgeu    a11, a10, .Lxrn_sort_done
+    addi    a12, a11, 1                             /* j = i + 1 */
+.Lxrn_sj:
+    bgeu    a12, a10, .Lxrn_si_nx
+    add     a13, a9, a11; l8ui a13, a13, 0          /* ia */
+    add     a14, a9, a12; l8ui a14, a14, 0          /* ib */
+    movi    a15, NEIGHBOR_STRIDE
+    mull    a6,  a13, a15; add a6,  a7, a6          /* sa */
+    mull    a15, a14, a15; add a15, a7, a15         /* sb */
+    l32i    a8, sp, 496                             /* order_by */
+    movi    a13, 1; beq a8, a13, .Lxrn_o1
+    movi    a13, 2; beq a8, a13, .Lxrn_o2
+    movi    a13, 3; beq a8, a13, .Lxrn_o3
+    /* order_by == 0: desc last_seen -> swap if sa.ls < sb.ls */
+    l32i    a6,  a6,  32
+    l32i    a15, a15, 32
+    bltu    a6, a15, .Lxrn_swap
+    j       .Lxrn_sj_nx
+.Lxrn_o1:
+    /* asc last_seen -> swap if sb.ls < sa.ls */
+    l32i    a6,  a6,  32
+    l32i    a15, a15, 32
+    bltu    a15, a6, .Lxrn_swap
+    j       .Lxrn_sj_nx
+.Lxrn_o2:
+    /* desc signed snr -> swap if sa.snr < sb.snr */
+    l8ui    a6,  a6,  36; slli a6,  a6,  24; srai a6,  a6,  24
+    l8ui    a15, a15, 36; slli a15, a15, 24; srai a15, a15, 24
+    blt     a6, a15, .Lxrn_swap
+    j       .Lxrn_sj_nx
+.Lxrn_o3:
+    /* asc signed snr -> swap if sb.snr < sa.snr */
+    l8ui    a6,  a6,  36; slli a6,  a6,  24; srai a6,  a6,  24
+    l8ui    a15, a15, 36; slli a15, a15, 24; srai a15, a15, 24
+    blt     a15, a6, .Lxrn_swap
+    j       .Lxrn_sj_nx
+.Lxrn_swap:
+    add     a6,  a9, a11; l8ui a13, a6,  0
+    add     a15, a9, a12; l8ui a14, a15, 0
+    s8i     a14, a6,  0
+    s8i     a13, a15, 0
+.Lxrn_sj_nx:
+    addi    a12, a12, 1
+    j       .Lxrn_sj
+.Lxrn_si_nx:
+    addi    a11, a11, 1
+    j       .Lxrn_si
+
+.Lxrn_sort_done:
+    /* Output [sender_ts(4), total(u16 LE), res_cnt(u16 LE), rows...] at sp+216 */
+    movi    a8, 216; add a8, sp, a8
+    l32i    a10, sp, 508                            /* total */
+    s8i     a10, a8, 4
+    extui   a11, a10, 8, 8; s8i a11, a8, 5
+    movi    a6, 8                                   /* pos */
+    movi    a11, 0                                  /* res_bytes */
+    s32i    a11, sp, 512                            /* res_cnt */
+    l32i    a12, sp, 492                            /* k = offset */
+
+.Lxrn_out_lp:
+    l32i    a10, sp, 508                            /* total */
+    bgeu    a12, a10, .Lxrn_out_done
+    l32i    a13, sp, 512                            /* res_cnt */
+    l32i    a14, sp, 488                            /* count */
+    bgeu    a13, a14, .Lxrn_out_done
+    l32i    a14, sp, 500                            /* prefix_len */
+    add     a15, a11, a14; addi a15, a15, 5
+    movi    a13, 130
+    bltu    a13, a15, .Lxrn_out_done                /* results_bytes + prefix_len + 5 <= 130 */
+
+    /* slot = nbr_base + idxs[k] * 48 */
+    add     a13, a9, a12; l8ui a13, a13, 0
+    movi    a15, NEIGHBOR_STRIDE; mull a13, a13, a15
+    add     a13, a7, a13                            /* slot */
+
+    /* Copy pub[0..prefix_len] */
+    movi    a15, 0
+3:  bgeu    a15, a14, 4f
+    add     a10, a13, a15; l8ui a10, a10, 0
+    s32i    a12, sp, 516                            /* temp save k */
+    add     a12, a8, a6; add a12, a12, a15; s8i a10, a12, 0
+    l32i    a12, sp, 516
+    addi    a15, a15, 1
+    j       3b
+4:  add     a6, a6, a14
+
+    /* (rtc_sec - last_seen) u32 LE */
+    l32i    a10, a2, NODE_OFF_RTC_SEC
+    l32i    a15, a13, 32                            /* last_seen */
+    s32i    a12, sp, 516
+    movi    a12, 0
+    bltu    a10, a15, 5f
+    sub     a12, a10, a15
+5:  add     a10, a8, a6
+    s8i     a12, a10, 0
+    extui   a15, a12, 8, 8;  s8i a15, a10, 1
+    extui   a15, a12, 16, 8; s8i a15, a10, 2
+    extui   a15, a12, 24, 8; s8i a15, a10, 3
+    l8ui    a15, a13, 36                            /* snr */
+    s8i     a15, a10, 4
+    l32i    a12, sp, 516
+
+    addi    a6, a6, 5
+    add     a11, a11, a14; addi a11, a11, 5
+    l32i    a13, sp, 512; addi a13, a13, 1; s32i a13, sp, 512
+    addi    a12, a12, 1
+    j       .Lxrn_out_lp
+
+.Lxrn_out_done:
+    l32i    a13, sp, 512                            /* res_cnt */
+    s8i     a13, a8, 6
+    extui   a14, a13, 8, 8; s8i a14, a8, 7
+    l32i    a7, sp, 504                             /* restore peer_pub32 */
+    j       .Lxrap_rq_send
+
+.Lxrap_rq_owner:
+    /* [sender_ts(4B), "v1.19.0-asm\n", node_name, "\n", g_rptr_owner_info] (<=150B) */
+    movi    a6, 4
+    movi    a12, 150
+    movi    a13, .Lra_ver_nl
+1:  bgeu    a6, a12, .Lxrap_rq_send
+    l8ui    a14, a13, 0; beqz a14, 2f
+    add     a15, a8, a6; s8i a14, a15, 0
+    addi    a6, a6, 1; addi a13, a13, 1; j 1b
+2:  addi    a13, a2, NODE_OFF_NAME
+3:  bgeu    a6, a12, .Lxrap_rq_send
+    l8ui    a14, a13, 0; beqz a14, 4f
+    add     a15, a8, a6; s8i a14, a15, 0
+    addi    a6, a6, 1; addi a13, a13, 1; j 3b
+4:  bgeu    a6, a12, .Lxrap_rq_send
+    movi    a14, '\n'
+    add     a15, a8, a6; s8i a14, a15, 0
+    addi    a6, a6, 1
+    movi    a13, g_rptr_owner_info
+    beqz    a13, .Lxrap_rq_send
+5:  bgeu    a6, a12, .Lxrap_rq_send
+    l8ui    a14, a13, 0; beqz a14, .Lxrap_rq_send
+    add     a15, a8, a6; s8i a14, a15, 0
+    addi    a6, a6, 1; addi a13, a13, 1; j 5b
 
 .Lxrap_rq_sub:
     movi    a9, mc_telem_handle_sub

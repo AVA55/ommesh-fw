@@ -64,11 +64,15 @@
     .section .rodata
     .align 4
 .Lrcli_room_post:   .asciz "room.post"
+.Lrcli_room_stats:  .asciz "room.stats"
+.Lrcli_room_clear:  .asciz "room.clear"
 .Lrcli_set_rep_on:  .asciz "set repeat on"
 .Lrcli_neighbors:   .asciz "neighbors"
 .Lrcli_disc_nbr:    .asciz "discover.neighbors"
 .Lrcli_get_role:    .asciz "get role"
 .Lrcli_ok:          .asciz "OK"
+.Lrcli_posts_eq:    .asciz "posts="
+.Lrcli_pushes_eq:   .asciz " pushes="
 .Lrcli_err_empty:   .asciz "ERR empty message"
 .Lrcli_err_rep:     .asciz "ERR - repeat now deprecated"
 .Lrcli_not_sup:     .asciz "not supported"
@@ -587,6 +591,79 @@ rr_prefix:
     .size rr_prefix, .-rr_prefix
 
     .align 4
+    .type rr_eq, @function
+rr_eq:
+    /* a2=s, a3=len, a4=lit -> 1/0 */
+    entry   sp, 16
+    movi    a5, 0
+1:  add     a8, a4, a5
+    l8ui    a9, a8, 0
+    beqz    a9, 2f
+    bgeu    a5, a3, 3f
+    add     a10, a2, a5
+    l8ui    a11, a10, 0
+    bne     a9, a11, 3f
+    addi    a5, a5, 1
+    j       1b
+2:  bne     a5, a3, 3f
+    movi    a2, 1
+    retw.n
+3:  movi    a2, 0
+    retw.n
+    .size rr_eq, .-rr_eq
+
+    .align 4
+    .type rr_append_cstr, @function
+rr_append_cstr:
+    /* a2=dst, a3=cap, a4=pos, a5=cstr -> new_pos */
+    entry   sp, 16
+1:  l8ui    a8, a5, 0
+    beqz    a8, 2f
+    bgeu    a4, a3, 2f
+    add     a9, a2, a4
+    s8i     a8, a9, 0
+    addi    a4, a4, 1
+    addi    a5, a5, 1
+    j       1b
+2:  mov     a2, a4
+    retw.n
+    .size rr_append_cstr, .-rr_append_cstr
+
+    .align 4
+    .type rr_append_u32, @function
+rr_append_u32:
+    /* a2=dst, a3=cap, a4=pos, a5=val -> new_pos (uses xt_udiv32) */
+    entry   sp, 48
+    movi    a6, 0
+    bnez    a5, 1f
+    movi    a8, '0'
+    s8i     a8, sp, 0
+    movi    a6, 1
+    j       2f
+1:  beqz    a5, 2f
+    mov     a10, a5
+    movi    a11, 10
+    call8   xt_udiv32
+    addi    a11, a11, '0'
+    add     a8, sp, a6
+    s8i     a11, a8, 0
+    addi    a6, a6, 1
+    mov     a5, a10
+    j       1b
+2:  beqz    a6, 3f
+    addi    a6, a6, -1
+    bgeu    a4, a3, 3f
+    add     a8, sp, a6
+    l8ui    a9, a8, 0
+    add     a8, a2, a4
+    s8i     a9, a8, 0
+    addi    a4, a4, 1
+    j       2b
+3:  mov     a2, a4
+    retw.n
+    .size rr_append_u32, .-rr_append_u32
+
+    .align 4
     .type rr_copy_cstr, @function
 rr_copy_cstr:
     /* a2=dst, a3=cap, a4=cstr -> returns len */
@@ -719,10 +796,64 @@ mc_room_cli:
     mov     a11, a5
     movi    a12, .Lrcli_get_role
     call8   rr_prefix
-    beqz    a10, .Lrc_none
+    beqz    a10, .Lrc_chk_stats
     mov     a10, a6
     mov     a11, a7
     movi    a12, .Lrcli_role_resp
+    call8   rr_copy_cstr
+    mov     a2, a10
+    retw.n
+
+.Lrc_chk_stats:
+    /* "room.stats" -> "posts=<N> pushes=<M>" */
+    mov     a10, a4
+    mov     a11, a5
+    movi    a12, .Lrcli_room_stats
+    call8   rr_eq
+    beqz    a10, .Lrc_chk_clear
+    mov     a10, a6
+    mov     a11, a7
+    movi    a12, 0
+    movi    a13, .Lrcli_posts_eq
+    call8   rr_append_cstr
+    mov     a12, a10
+    mov     a10, a6
+    mov     a11, a7
+    l32i    a13, a2, ROOM_OFF_PCOUNT
+    call8   rr_append_u32
+    mov     a12, a10
+    mov     a10, a6
+    mov     a11, a7
+    movi    a13, .Lrcli_pushes_eq
+    call8   rr_append_cstr
+    mov     a12, a10
+    mov     a10, a6
+    mov     a11, a7
+    l32i    a13, a2, ROOM_OFF_NUM_PUSHES
+    call8   rr_append_u32
+    mov     a2, a10
+    retw.n
+
+.Lrc_chk_clear:
+    /* "room.clear" -> reset post_head & post_count and zero post ring */
+    mov     a10, a4
+    mov     a11, a5
+    movi    a12, .Lrcli_room_clear
+    call8   rr_eq
+    beqz    a10, .Lrc_none
+    movi    a8, 0
+    s32i    a8, a2, ROOM_OFF_PHEAD
+    s32i    a8, a2, ROOM_OFF_PCOUNT
+    movi    a9, ROOM_OFF_POSTS
+    add     a9, a2, a9
+    movi    a10, (ROOM_MAX_POSTS * ROOM_POST_STRIDE)
+1:  s32i    a8, a9, 0
+    addi    a9, a9, 4
+    addi    a10, a10, -4
+    bnez    a10, 1b
+    mov     a10, a6
+    mov     a11, a7
+    movi    a12, .Lrcli_ok
     call8   rr_copy_cstr
     mov     a2, a10
     retw.n
