@@ -10,20 +10,58 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+IS_WINDOWS = os.name == "nt"
+EXE = ".exe" if IS_WINDOWS else ""
 
-LLVM_BIN = Path(r"C:\Program Files\LLVM\bin")
-LLVM_CLANG = LLVM_BIN / "clang.exe"
-LLVM_OBJCOPY = LLVM_BIN / "llvm-objcopy.exe"
-LLVM_SIZE = LLVM_BIN / "llvm-size.exe"
-LD_LLD = Path(shutil.which("ld.lld") or str(LLVM_BIN / "ld.lld.exe"))
 
-XTENSA_BIN = Path(r"C:\Users\cmake\.rustup\toolchains\esp\xtensa-esp-elf\bin")
-XTENSA_GCC = XTENSA_BIN / "xtensa-esp32s3-elf-gcc.exe"
-XTENSA_LD = XTENSA_BIN / "xtensa-esp32s3-elf-ld.exe"
-XTENSA_OBJCOPY = XTENSA_BIN / "xtensa-esp32s3-elf-objcopy.exe"
-XTENSA_SIZE = XTENSA_BIN / "xtensa-esp32s3-elf-size.exe"
+def _resolve_tool(name: str, env_dir: str, win_fallback: Path | None = None, aliases=()) -> Path:
+    custom_dir = os.environ.get(env_dir)
+    candidates = (name, *aliases)
+    if custom_dir:
+        base = Path(custom_dir)
+        for cand in candidates:
+            p = base / f"{cand}{EXE}"
+            if p.exists():
+                return p
+    if IS_WINDOWS and win_fallback is not None:
+        for cand in candidates:
+            p = win_fallback / f"{cand}{EXE}"
+            if p.exists():
+                return p
+    for cand in candidates:
+        found = shutil.which(cand)
+        if found:
+            return Path(found)
+    if win_fallback is not None and IS_WINDOWS:
+        return win_fallback / f"{name}{EXE}"
+    return Path(name)
 
-ESPTOOL = shutil.which("esptool") or r"C:\tools\reticulum\venv\Scripts\esptool.exe"
+
+_WIN_LLVM_BIN = Path(r"C:\Program Files\LLVM\bin")
+_WIN_XTENSA_BIN = Path(r"C:\Users\cmake\.rustup\toolchains\esp\xtensa-esp-elf\bin")
+
+LLVM_CLANG = _resolve_tool("clang", "LLVM_BIN", _WIN_LLVM_BIN)
+LLVM_BIN = Path(os.environ.get("LLVM_BIN") or (LLVM_CLANG.parent if LLVM_CLANG.is_absolute() else _WIN_LLVM_BIN))
+LLVM_OBJCOPY = _resolve_tool("llvm-objcopy", "LLVM_BIN", _WIN_LLVM_BIN)
+LLVM_SIZE = _resolve_tool("llvm-size", "LLVM_BIN", _WIN_LLVM_BIN)
+LLVM_NM = _resolve_tool("llvm-nm", "LLVM_BIN", _WIN_LLVM_BIN)
+LD_LLD = _resolve_tool("ld.lld", "LLVM_BIN", _WIN_LLVM_BIN)
+
+XTENSA_GCC = _resolve_tool("xtensa-esp32s3-elf-gcc", "XTENSA_BIN", _WIN_XTENSA_BIN)
+XTENSA_BIN = Path(os.environ.get("XTENSA_BIN") or (XTENSA_GCC.parent if XTENSA_GCC.is_absolute() else _WIN_XTENSA_BIN))
+XTENSA_ESP32_GCC = _resolve_tool("xtensa-esp32-elf-gcc", "XTENSA_BIN", _WIN_XTENSA_BIN)
+XTENSA_LD = _resolve_tool("xtensa-esp32s3-elf-ld", "XTENSA_BIN", _WIN_XTENSA_BIN)
+XTENSA_OBJCOPY = _resolve_tool("xtensa-esp32s3-elf-objcopy", "XTENSA_BIN", _WIN_XTENSA_BIN)
+XTENSA_OBJDUMP = _resolve_tool("xtensa-esp32s3-elf-objdump", "XTENSA_BIN", _WIN_XTENSA_BIN)
+XTENSA_NM = _resolve_tool("xtensa-esp32s3-elf-nm", "XTENSA_BIN", _WIN_XTENSA_BIN)
+XTENSA_SIZE = _resolve_tool("xtensa-esp32s3-elf-size", "XTENSA_BIN", _WIN_XTENSA_BIN)
+
+ESPTOOL = (
+    os.environ.get("ESPTOOL")
+    or shutil.which("esptool")
+    or shutil.which("esptool.py")
+    or (r"C:\tools\reticulum\venv\Scripts\esptool.exe" if IS_WINDOWS else "esptool")
+)
 
 
 def run(cmd, cwd=None, check=True):
@@ -84,7 +122,7 @@ def compile_c(arch: str, src: Path, obj: Path, defines=None):
         # Use LX6 (esp32) GCC for QEMU C test harness so compiler never emits
         # ESP32-S3-only opcodes (e.g. salt/saltu) absent on qemu-xtensa dc232b.
         cmd = [
-            XTENSA_BIN / "xtensa-esp32-elf-gcc.exe",
+            XTENSA_ESP32_GCC,
             *common,
             "-c",
             src,
@@ -163,16 +201,31 @@ def link_elf(arch: str, objs, elf: Path, ld_script: Path = None, entry: str = No
     run(cmd)
 
 
+def _qemu_bin(target: str) -> str:
+    return shutil.which(f"qemu-{target}-static") or shutil.which(f"qemu-{target}") or f"qemu-{target}-static"
+
+
 def run_qemu(arch: str, elf: Path) -> int:
-    wsl_elf = win_to_wsl(elf)
-    if arch == "arm":
-        qcmd = ["wsl", "-d", "Ubuntu", "--", "qemu-arm-static", wsl_elf]
-    elif arch == "rv32":
-        qcmd = ["wsl", "-d", "Ubuntu", "--", "qemu-riscv32-static", wsl_elf]
-    elif arch == "xtensa":
-        qcmd = ["wsl", "-d", "Ubuntu", "--", "qemu-xtensa-static", "-cpu", "dc232b", wsl_elf]
+    if IS_WINDOWS:
+        wsl_elf = win_to_wsl(elf)
+        if arch == "arm":
+            qcmd = ["wsl", "-d", "Ubuntu", "--", "qemu-arm-static", wsl_elf]
+        elif arch == "rv32":
+            qcmd = ["wsl", "-d", "Ubuntu", "--", "qemu-riscv32-static", wsl_elf]
+        elif arch == "xtensa":
+            qcmd = ["wsl", "-d", "Ubuntu", "--", "qemu-xtensa-static", "-cpu", "dc232b", wsl_elf]
+        else:
+            raise ValueError(f"Unknown arch: {arch}")
     else:
-        raise ValueError(f"Unknown arch: {arch}")
+        elf_str = str(elf.resolve())
+        if arch == "arm":
+            qcmd = [_qemu_bin("arm"), elf_str]
+        elif arch == "rv32":
+            qcmd = [_qemu_bin("riscv32"), elf_str]
+        elif arch == "xtensa":
+            qcmd = [_qemu_bin("xtensa"), "-cpu", "dc232b", elf_str]
+        else:
+            raise ValueError(f"Unknown arch: {arch}")
     return run(qcmd, check=False)
 
 

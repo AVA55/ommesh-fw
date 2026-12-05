@@ -21,6 +21,7 @@ Verifies:
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import json
 import os
 import re
 import struct
@@ -65,6 +66,15 @@ def check_source_purity():
         f"+ {len(inc_files)} shared .inc ({inc_lines:,} lines) + {len(ld_files)} .ld, "
         f"0 C/C++/Rust in firmware | Unified tests: {len(test_files)} files ({test_lines:,} lines)"
     )
+    return {
+        "asm_files": len(asm_files),
+        "asm_lines": fw_lines,
+        "inc_files": len(inc_files),
+        "inc_lines": inc_lines,
+        "ld_files": len(ld_files),
+        "test_files": len(test_files),
+        "test_lines": test_lines,
+    }
 
 
 def _rel_arch_srcs(arch: str, sub: str):
@@ -144,7 +154,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
 
     if not suites:
         print("[SKIP] No QEMU suites matched filters")
-        return
+        return {"suites": 0, "total_checks": 0, "details": []}
 
     results = {}
     if jobs <= 1 or len(suites) == 1:
@@ -164,6 +174,14 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
 
     total_pass = sum(v[0] for v in results.values())
     print(f"[PASS] ALL {len(suites)} LIVE QEMU SUITES PASSED ({total_pass} individual checks)")
+    return {
+        "suites": len(suites),
+        "total_checks": total_pass,
+        "details": [
+            {"name": name, "checks": results[name][0], "seconds": round(results[name][1], 2)}
+            for name, _, _ in suites
+        ],
+    }
 
 
 def verify_uf2(uf2_path: Path, bin_path: Path):
@@ -210,7 +228,7 @@ def verify_esp_image(chip: str, bin_path: Path):
 
 
 def verify_xtensa_disasm(board: str, role: str):
-    objdump = toolchain.XTENSA_BIN / "xtensa-esp32s3-elf-objdump.exe"
+    objdump = toolchain.XTENSA_OBJDUMP
     obj_root = ROOT / "build" / f"{board}-{role}" / "obj"
     for obj in sorted(obj_root.rglob("*.o")):
         res = subprocess.run(
@@ -255,11 +273,7 @@ REQUIRED_LIVE_SYMBOLS = (
 
 
 def verify_live_symbols(arch: str, elf_path: Path):
-    nm_tool = (
-        toolchain.XTENSA_BIN / "xtensa-esp32s3-elf-nm.exe"
-        if arch == "xtensa"
-        else toolchain.LLVM_BIN / "llvm-nm.exe"
-    )
+    nm_tool = toolchain.XTENSA_NM if arch == "xtensa" else toolchain.LLVM_NM
     res = subprocess.run([str(nm_tool), "--defined-only", str(elf_path)], capture_output=True, text=True, check=True)
     defined = set()
     for line in res.stdout.splitlines():
@@ -307,6 +321,7 @@ def main():
     ap.add_argument("--only-qemu", action="store_true", help="Run purity + QEMU suites only (skip firmware builds)")
     ap.add_argument("--only-build", action="store_true", help="Run purity + firmware builds only (skip QEMU suites)")
     ap.add_argument("--skip-purity", action="store_true", help="Skip firmware purity scan")
+    ap.add_argument("--json-out", type=Path, help="Write structured JSON verification report to path")
     ap.add_argument("-j", "--jobs", type=int, default=min(6, os.cpu_count() or 4), help="Parallel workers (default: min(6, cpu_count); use 1 for sequential)")
     args = ap.parse_args()
 
@@ -314,12 +329,17 @@ def main():
     suite_filter = _parse_filter_list(args.suite)
     board_filter = _parse_filter_list(args.board)
     t_start = time.monotonic()
+    report = {"purity": None, "qemu": None, "binaries": []}
 
     if not args.skip_purity:
-        check_source_purity()
+        report["purity"] = check_source_purity()
     if not args.only_build:
-        run_qemu_suites(arches=arches, suite_filter=suite_filter, jobs=args.jobs)
+        report["qemu"] = run_qemu_suites(arches=arches, suite_filter=suite_filter, jobs=args.jobs)
     if args.only_qemu:
+        report["elapsed_seconds"] = round(time.monotonic() - t_start, 2)
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"\n[DONE] QEMU verification finished in {time.monotonic() - t_start:.1f}s")
         return
 
@@ -365,6 +385,20 @@ def main():
     print("-" * 100)
     for img, arch, radio, t, d, b, sz, det in rows:
         print(f"{img:<24} {arch:<7} {radio:<7} {t:>7} {d:>6} {b:>6} {sz:>7}  {det}")
+        report["binaries"].append({
+            "image": img,
+            "arch": arch,
+            "radio": radio,
+            "text": t,
+            "data": d,
+            "bss": b,
+            "bin_size": sz,
+            "status": det,
+        })
+    report["elapsed_seconds"] = round(time.monotonic() - t_start, 2)
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\nALL {len(rows)} BINARIES BUILT, PACKAGED, AND VERIFIED!")
 
 
