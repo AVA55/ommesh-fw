@@ -224,9 +224,9 @@ ble_txq_buf:            .space (BLE_TXQ_SLOTS * BLE_TXQ_STRIDE)
 /* ============================================================================
  * Direct S140 SVC Wrappers & Low-Level SoC Helpers
  * ============================================================================ */
-    .text
-
-    .global sd_present
+    .section .text.sd_present, "ax", %progbits
+    .balign 4
+    .weak sd_present
     .type sd_present, %function
     .thumb_func
 sd_present:
@@ -249,6 +249,7 @@ sd_present:
     bx      lr
     .size sd_present, . - sd_present
 
+    .text
     .global sd_is_enabled
     .type sd_is_enabled, %function
     .thumb_func
@@ -413,7 +414,9 @@ sd_ensure_usb_hfclk:
     .size sd_ensure_usb_hfclk, . - sd_ensure_usb_hfclk
 
 /* void sd_disable_if_enabled() — clean teardown before UF2 reset or SRAM OTA */
-    .global sd_disable_if_enabled
+    .section .text.sd_disable_if_enabled, "ax", %progbits
+    .balign 4
+    .weak sd_disable_if_enabled
     .type sd_disable_if_enabled, %function
     .thumb_func
 sd_disable_if_enabled:
@@ -458,6 +461,7 @@ sd_disable_if_enabled:
 2:  pop     {r4, pc}
     .size sd_disable_if_enabled, . - sd_disable_if_enabled
 
+    .text
 /* Internal: dispatch non-flash SoC events (USB VBUS detect/remove) */
     .type _sd_handle_soc_evt, %function
     .thumb_func

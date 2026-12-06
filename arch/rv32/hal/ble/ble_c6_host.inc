@@ -524,7 +524,7 @@ hal_ble_start:
     beqz    t1, 2f
     sb      t1, BLE_OFF_AUTH(t0)
 2:
-    /* Import persisted MCRS bonds (N x 50B: [0]=type, [1..6]=addr, [7..22]=ltk, [23..38]=irk) */
+    /* Import persisted MCRS bonds (N x 50B: +0 addr7, +7 irk16, +23 ltk16) */
     beqz    s2, .Lhst_no_bonds
     li      t0, C6_BOND_MCRS_LEN
     bltu    s3, t0, .Lhst_no_bonds
@@ -533,9 +533,9 @@ hal_ble_start:
     bltu    s3, t0, .Lhst_no_bonds
     la      a0, g_c6_ble_host
     lbu     a1, 0(s2)
-    addi    a2, s2, 1
-    addi    a3, s2, 7
-    addi    a4, s2, 23
+    addi    a2, s2, 1                       /* addr6 */
+    addi    a3, s2, 23                      /* ltk16 */
+    addi    a4, s2, 7                       /* irk16 */
     call    mc_ble_add_bond
     addi    s2, s2, C6_BOND_MCRS_LEN
     addi    s3, s3, -C6_BOND_MCRS_LEN
@@ -984,11 +984,11 @@ hal_ble_take_bonds_dirty:
     li      a2, 6
     call    _c6_memcpy
     addi    a0, s2, 7
-    addi    a1, s1, BOND_OFF_LTK
+    addi    a1, s1, BOND_OFF_IRK
     li      a2, 16
     call    _c6_memcpy
     addi    a0, s2, 23
-    addi    a1, s1, BOND_OFF_IRK
+    addi    a1, s1, BOND_OFF_LTK
     li      a2, 16
     call    _c6_memcpy
 

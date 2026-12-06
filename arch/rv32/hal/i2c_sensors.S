@@ -174,6 +174,10 @@ _rv_i2c_scl_hi:
 2:  ret
 
 /* Configure GPIO22/23 as open-drain pull-up I2C pins + 9-clock bus recovery */
+.section .text._rv_i2c_bus_init, "ax", @progbits
+.balign 4
+.weak _rv_i2c_bus_init
+.type _rv_i2c_bus_init, @function
 _rv_i2c_bus_init:
     addi    sp, sp, -16
     sw      ra, 12(sp)
@@ -224,6 +228,8 @@ _rv_i2c_bus_init:
     ret
 
 /* Generate I2C START / Repeated-START condition */
+.section .text.rv_i2c_bb, "ax", @progbits
+.balign 4
 _rv_i2c_start:
     addi    sp, sp, -16
     sw      ra, 12(sp)
@@ -341,6 +347,10 @@ _rv_i2c_rx_byte:
     ret
 
 /* u32 _rv_i2c_probe(u32 addr7=a0) -> 1=ACK, 0=NACK */
+.section .text._rv_i2c_probe, "ax", @progbits
+.balign 4
+.weak _rv_i2c_probe
+.type _rv_i2c_probe, @function
 _rv_i2c_probe:
     addi    sp, sp, -16
     sw      ra, 12(sp)
@@ -358,6 +368,10 @@ _rv_i2c_probe:
     ret
 
 /* u32 _rv_i2c_write(u32 addr7=a0, const u8 *buf=a1, u32 len=a2) -> 0=ok, 1=err */
+.section .text._rv_i2c_write, "ax", @progbits
+.balign 4
+.weak _rv_i2c_write
+.type _rv_i2c_write, @function
 _rv_i2c_write:
     addi    sp, sp, -32
     sw      ra, 28(sp)
@@ -395,6 +409,10 @@ _rv_i2c_write:
     ret
 
 /* u32 _rv_i2c_read(u32 addr7=a0, u8 *buf=a1, u32 len=a2) -> 0=ok, 1=err */
+.section .text._rv_i2c_read, "ax", @progbits
+.balign 4
+.weak _rv_i2c_read
+.type _rv_i2c_read, @function
 _rv_i2c_read:
     addi    sp, sp, -32
     sw      ra, 28(sp)
@@ -436,6 +454,10 @@ _rv_i2c_read:
 
 /* u32 _rv_i2c_wr_rd(u32 addr7=a0, const u8 *tx=a1, u32 tx_len=a2,
  *                   u8 *rx=a3, u32 rx_len=a4) -> 0=ok, 1=err */
+.section .text._rv_i2c_wr_rd, "ax", @progbits
+.balign 4
+.weak _rv_i2c_wr_rd
+.type _rv_i2c_wr_rd, @function
 _rv_i2c_wr_rd:
     addi    sp, sp, -32
     sw      ra, 28(sp)
@@ -499,6 +521,8 @@ _rv_i2c_wr_rd:
     ret
 
 /* Helper: read 16-bit BE register (addr7=a0, reg=a1) -> a0=val16 or -1 on err */
+.section .text.rv_i2c_bb, "ax", @progbits
+.balign 4
 _rv_i2c_rd_reg16:
     addi    sp, sp, -16
     sw      ra, 12(sp)
@@ -1202,6 +1226,11 @@ _rv_read_ina219:
     call    mc_sensor_decode_ina219
     j       .Lr219_ret
 .Lr219_err:
+    /* Always power down INA219 even on mid-read I2C error (solar battery life) */
+    mv      a0, s0
+    li      a1, 0x00
+    li      a2, 0x3998
+    call    _rv_i2c_wr_reg16
     li      a0, 0
 .Lr219_ret:
     lw      s3, 12(sp)
@@ -1258,6 +1287,11 @@ _rv_read_ina226:
     call    mc_sensor_decode_ina226
     j       .Lr226_ret
 .Lr226_err:
+    /* Always power down INA226 even on mid-read I2C error */
+    mv      a0, s0
+    li      a1, 0x00
+    li      a2, 0x4520
+    call    _rv_i2c_wr_reg16
     li      a0, 0
 .Lr226_ret:
     lw      s3, 12(sp)

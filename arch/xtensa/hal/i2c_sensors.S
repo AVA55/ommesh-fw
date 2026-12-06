@@ -200,7 +200,9 @@ _xts_i2c_run:
     retw.n
 
 /* u32 _xts_i2c_write(u32 addr7=a2, const u8 *buf=a3, u32 len=a4) -> 0=ok, 1=err */
+    .section .text._xts_i2c_write, "ax", @progbits
     .align 4
+    .weak _xts_i2c_write
     .type _xts_i2c_write, @function
 _xts_i2c_write:
     entry   sp, 32
@@ -232,7 +234,9 @@ _xts_i2c_write:
     retw.n
 
 /* u32 _xts_i2c_read(u32 addr7=a2, u8 *buf=a3, u32 len=a4) -> 0=ok, 1=err */
+    .section .text._xts_i2c_read, "ax", @progbits
     .align 4
+    .weak _xts_i2c_read
     .type _xts_i2c_read, @function
 _xts_i2c_read:
     entry   sp, 32
@@ -274,7 +278,9 @@ _xts_i2c_read:
 
 /* u32 _xts_i2c_wr_rd(u32 addr7=a2, const u8 *tx=a3, u32 tx_len=a4,
  *                    u8 *rx=a5, u32 rx_len=a6) -> 0=ok, 1=err */
+    .section .text._xts_i2c_wr_rd, "ax", @progbits
     .align 4
+    .weak _xts_i2c_wr_rd
     .type _xts_i2c_wr_rd, @function
 _xts_i2c_wr_rd:
     entry   sp, 32
@@ -334,10 +340,11 @@ _xts_i2c_wr_rd:
 
 /* Register helpers: _xts_wr1(addr, reg, val), _xts_wr16(addr, reg, val16),
  * _xts_rd_reg(addr, reg, rx, len), _xts_rd16(addr, reg, u16 *out) */
+    .text
     .align 4
     .type _xts_wr1, @function
 _xts_wr1:
-    entry   sp, 32
+    entry   sp, 48
     s8i     a3, sp, 0
     s8i     a4, sp, 1
     mov     a10, a2; mov a11, sp; movi a12, 2
@@ -348,7 +355,7 @@ _xts_wr1:
     .align 4
     .type _xts_wr16, @function
 _xts_wr16:
-    entry   sp, 32
+    entry   sp, 48
     s8i     a3, sp, 0
     extui   a8, a4, 8, 8
     s8i     a8, sp, 1
@@ -361,7 +368,7 @@ _xts_wr16:
     .align 4
     .type _xts_rd_reg, @function
 _xts_rd_reg:
-    entry   sp, 32
+    entry   sp, 48
     s8i     a3, sp, 0
     mov     a10, a2; mov a11, sp; movi a12, 1; mov a13, a4; mov a14, a5
     call8   _xts_i2c_wr_rd
@@ -371,7 +378,7 @@ _xts_rd_reg:
     .align 4
     .type _xts_rd16, @function
 _xts_rd16:
-    entry   sp, 32
+    entry   sp, 48
     mov     a10, a2; mov a11, a3; mov a12, sp; movi a13, 2
     call8   _xts_rd_reg
     bnez    a10, 1f
@@ -500,7 +507,7 @@ _xf_put_hund:
     .align 4
     .type _xprobe_all, @function
 _xprobe_all:
-    entry   sp, 48
+    entry   sp, 64
     /* a2 = node (optional for DS3231 RTC sync) */
     mov     a4, a2
 
@@ -645,7 +652,7 @@ _xprobe_all:
     .type _xread_ahtx0, @function
 _xread_ahtx0:
     /* a2 = out2 ([temp_x100, hum_x100]) */
-    entry   sp, 32
+    entry   sp, 64
     movi    a8, g_xs_aht_addr; l8ui a4, a8, 0; beqz a4, .Lxra_err
     movi    a8, 0xAC; s8i a8, sp, 0
     movi    a8, 0x33; s8i a8, sp, 1
@@ -678,7 +685,7 @@ _xread_ahtx0:
     .type _xread_bmx280, @function
 _xread_bmx280:
     /* a2=addr, a3=tp26, a4=h7, a5=is_bme, a6=out3 -> 1=ok, 0=err */
-    entry   sp, 32
+    entry   sp, 64
     beqz    a2, .Lxrb_err
     mov     a10, a2; movi a11, 0xF4; movi a12, 0x25; call8 _xts_wr1
     bnez    a10, .Lxrb_err
@@ -706,7 +713,7 @@ _xread_bmx280:
     .align 4
     .type _xread_shtc3, @function
 _xread_shtc3:
-    entry   sp, 32
+    entry   sp, 64
     movi    a8, g_xs_shtc3_addr; l8ui a4, a8, 0; beqz a4, .Lxrsc_err
     movi    a8, 0x35; s8i a8, sp, 0; movi a8, 0x17; s8i a8, sp, 1
     mov     a10, a4; mov a11, sp; movi a12, 2; call8 _xts_i2c_write
@@ -732,7 +739,7 @@ _xread_shtc3:
     .align 4
     .type _xread_sht4x, @function
 _xread_sht4x:
-    entry   sp, 32
+    entry   sp, 64
     movi    a8, g_xs_sht4x_addr; l8ui a4, a8, 0; beqz a4, .Lxrs4_err
     movi    a8, 0xFD; s8i a8, sp, 0
     mov     a10, a4; mov a11, sp; movi a12, 1; call8 _xts_i2c_write
@@ -751,7 +758,7 @@ _xread_sht4x:
     .align 4
     .type _xread_sht3x, @function
 _xread_sht3x:
-    entry   sp, 32
+    entry   sp, 64
     movi    a8, g_xs_sht3x_addr; l8ui a4, a8, 0; beqz a4, .Lxrs3_err
     movi    a8, 0x24; s8i a8, sp, 0; movi a8, 0x00; s8i a8, sp, 1
     mov     a10, a4; mov a11, sp; movi a12, 2; call8 _xts_i2c_write
@@ -771,7 +778,7 @@ _xread_sht3x:
     .type _xread_ina219, @function
 _xread_ina219:
     /* a2 = out3 ([bus_mv, cur_ma, pwr_mw]) */
-    entry   sp, 32
+    entry   sp, 64
     movi    a6, 0                   /* ok */
     movi    a8, g_xs_ina219_addr; l8ui a4, a8, 0; beqz a4, .Lxri19_done
     movi    a10, 0x40; movi a11, 0x05; movi a12, 4096; call8 _xts_wr16
@@ -803,7 +810,7 @@ _xread_ina219:
     .type _xread_ina226, @function
 _xread_ina226:
     /* a2 = out3 ([bus_mv, cur_ma, pwr_mw]) */
-    entry   sp, 32
+    entry   sp, 64
     movi    a6, 0
     movi    a8, g_xs_ina226_addr; l8ui a4, a8, 0; beqz a4, .Lxri26_done
     movi    a10, 0x44; movi a11, 0x05; movi a12, 2097; call8 _xts_wr16
@@ -891,7 +898,7 @@ _xscan_emit:
     .type hal_sensors_format_scan, @function
 hal_sensors_format_scan:
     /* a2=out, a3=cap -> len */
-    entry   sp, 48                  /* sp+0: ch, sp+4: cnt, sp+8: probe_byte */
+    entry   sp, 64                  /* sp+0: ch, sp+4: cnt, sp+8: probe_byte */
     call8   _xts_has_bus
     beqz    a10, .Lxfs_zero
     movi    a10, 0
@@ -963,7 +970,7 @@ hal_sensors_format_scan:
     .global hal_sensors_poll_lpp
     .type hal_sensors_poll_lpp, @function
 hal_sensors_poll_lpp:
-    entry   sp, 48                  /* sp+0..15: reading scratch */
+    entry   sp, 64                  /* sp+0..15: reading scratch */
     movi    a8, g_xs_inited; l32i a8, a8, 0; beqz a8, .Lxpl_done
     mov     a5, a4                  /* pos */
     movi    a6, 2                   /* ch */
@@ -1056,7 +1063,7 @@ hal_sensors_poll_lpp:
     .global hal_sensors_format_readings
     .type hal_sensors_format_readings, @function
 hal_sensors_format_readings:
-    entry   sp, 48                  /* sp+0..15: reading scratch */
+    entry   sp, 64                  /* sp+0..15: reading scratch */
     movi    a5, 0                   /* pos */
     movi    a6, 2                   /* ch */
 
