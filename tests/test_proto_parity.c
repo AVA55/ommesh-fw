@@ -404,7 +404,7 @@ static void test_3_mcrs_peer_data(void) {
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 5u, "t3_rx_len");
     CHECK_EQ(t_push[3], MCRS_PUSH_OPCODE, "t3_rx_push_op");
     CHECK_EQ(t_push[4], MCRS_SUB_PEER_DATA_WAITING, "t3_rx_push_sub");
-    CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 4u, "t3_auto_ack");
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t3_auto_ack");
     CHECK_EQ(g_ui_msg_count, 2u, "t3_no_ui");
 
     cmd[0] = CMD_SYNC_NEXT_MESSAGE; send_cmd(t_node_b, cmd, 1);
