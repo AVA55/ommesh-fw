@@ -1427,12 +1427,20 @@ app_main:
     li      s3, 0
 
 .Lrep_flags_check:
-    /* Transmit pending TimeSync request packet if triggered by CLI */
+    /* Transmit pending TimeSync ANON_REQ (from CLI "time sync" or auto mode) */
     la      t0, g_rptr_ts_tx_ready
-    beqz    t0, .Lrep_chk_flags_word
+    beqz    t0, .Lrep_ts_poll
     lw      t1, 0(t0)
-    beqz    t1, .Lrep_chk_flags_word
+    beqz    t1, .Lrep_ts_poll
     sw      zero, 0(t0)
+    j       .Lrep_ts_tx
+.Lrep_ts_poll:
+    la      a1, g_rptr_ts_tx_pkt
+    beqz    a1, .Lrep_chk_flags_word
+    mv      a0, s0
+    call    mc_timesync_poll
+    beqz    a0, .Lrep_chk_flags_word
+.Lrep_ts_tx:
     la      a0, g_rptr_ts_tx_pkt
     mv      a1, s2
     call    mc_packet_encode
@@ -1440,7 +1448,11 @@ app_main:
     mv      a1, a0
     mv      a0, s2
     call    lr2021_tx
-    call    lr2021_set_rx
+    bnez    a0, 1f
+    lw      t0, NODE_OFF_TX_COUNT(s0)
+    addi    t0, t0, 1
+    sw      t0, NODE_OFF_TX_COUNT(s0)
+1:  call    lr2021_set_rx
 
 .Lrep_chk_flags_word:
     lhu     s5, NODE_OFF_FLAGS(s0)

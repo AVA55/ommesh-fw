@@ -17,6 +17,7 @@ extern void mc_sha256(const u8 *data, u32 len, u8 *out32);
 extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
 extern void mc_ed25519_sign(const u8 *prv64, const u8 *pub32, const u8 *msg, u32 len, u8 *sig64);
 extern u32  mc_ed25519_verify(const u8 *pub32, const u8 *msg, u32 len, const u8 *sig64);
+extern u32  mc_encrypt_then_mac(const u8 *secret32, u8 *out_buf, const u8 *plain, u32 plain_len);
 extern u32  mc_advert_build_packet(void *node, void *out_pkt);
 extern u32  mc_advert_verify_packet(const void *pkt);
 extern u32  mc_mesh_route_rx(void *node, void *pkt);
@@ -62,6 +63,9 @@ extern u32  mc_timesync_verify_token(const u8 *tok85, const u8 *pub32, const u8 
 extern void mc_timesync_set_key(const u8 *pub32);
 extern void mc_timesync_set_mode(u32 mode);
 extern u32  mc_timesync_get_clock_state(void);
+extern void mc_timesync_note_set(void *node, u32 clock_state);
+extern u32  mc_timesync_rx_packet(void *node, const void *pkt);
+extern u32  mc_timesync_poll(void *node, void *out_pkt);
 extern u32  mc_ws_frame_encode(u8 opcode, const u8 *pay, u32 pay_len, const u8 *mask4, u8 *out, u32 cap);
 #if defined(ARCH_ARM)
 extern u32  mc_region_filter_check(const void *tbl, const void *pkt);
@@ -499,8 +503,56 @@ int test_main(void) {
     CHECK_EQ((u32)(out_unix_ms >> 32), (u32)(unix_ms >> 32), "ts_ms_hi");
     ts_tok[1] ^= 0x01; /* tamper timestamp */
     CHECK_EQ(mc_timesync_verify_token(ts_tok, ts_pub, nonce8, &out_unix_ms), 0u, "ts_tamper_rej");
+    ts_tok[1] ^= 0x01; /* restore valid token for beacon test */
     mc_timesync_set_key(ts_pub);
-    mc_timesync_set_mode(2);
+    mc_timesync_set_mode(2); /* TIME_MODE_AUTO */
+
+    /* Discover time-server gateway via ADVERT with FEAT1_TIME_SERVER (0x4000) */
+    memset(g_pkt, 0, PKT_STRUCT_SIZE);
+    g_pkt[PKT_OFF_HEADER] = (MC_PT_ADVERT << 2) | MC_ROUTE_DIRECT;
+    wr_le16(g_pkt + PKT_OFF_PAYLOAD_LEN, 103);
+    memcpy(g_pkt + PKT_OFF_PAYLOAD, ts_pub, 32);
+    g_pkt[PKT_OFF_PAYLOAD + 100] = MC_ADV_FEAT1_MASK;
+    wr_le16(g_pkt + PKT_OFF_PAYLOAD + 101, FEAT1_TIME_SERVER);
+    CHECK_EQ(mc_timesync_rx_packet(g_nodeA, g_pkt), 0u, "ts_adv_learn");
+
+    /* Receive #time GRP_DATA beacon 200s behind local clock -> arms ask_due in auto mode */
+    u32 saved_rtc = rd_le32(g_nodeA + NODE_OFF_RTC_SEC);
+    u32 saved_up  = rd_le32(g_nodeA + NODE_OFF_UPTIME_MS);
+    wr_le32(g_nodeA + NODE_OFF_RTC_SEC, 1792670200u);
+    wr_le32(g_nodeA + NODE_OFF_UPTIME_MS, 10000u);
+    mc_timesync_note_set(g_nodeA, TIME_CLOCK_APPROX);
+
+    u8 ts_chan_sec[32], ts_plain[94];
+    mc_sha256((const u8 *)"#time", 5, ts_chan_sec);
+    memset(ts_chan_sec + 16, 0, 16);
+    wr_le16(ts_plain + 0, TIME_BEACON_DATA_TYPE);
+    ts_plain[2] = TIME_BEACON_PAYLOAD_LEN;
+    memcpy(ts_plain + 3, ts_pub, 6);
+    memcpy(ts_plain + 9, ts_tok, 85);
+
+    memset(g_pkt, 0, PKT_STRUCT_SIZE);
+    g_pkt[PKT_OFF_HEADER] = (MC_PT_GRP_DATA << 2) | MC_ROUTE_DIRECT;
+    g_pkt[PKT_OFF_PAYLOAD] = TIME_CHAN_HASH;
+    u32 ts_enc_len = mc_encrypt_then_mac(ts_chan_sec, g_pkt + PKT_OFF_PAYLOAD + 1, ts_plain, 94);
+    CHECK(ts_enc_len >= 98u, "ts_beacon_enc");
+    wr_le16(g_pkt + PKT_OFF_PAYLOAD_LEN, (u16)(1u + ts_enc_len));
+    CHECK_EQ(mc_timesync_rx_packet(g_nodeA, g_pkt), 1u, "ts_beacon_ahead_rx");
+
+    /* mc_timesync_poll emits ANON_REQ (0x1E), then suppresses until RTT timeout (>30s) */
+    memset(g_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_timesync_poll(g_nodeA, g_pkt2), 1u, "ts_poll_auto_req");
+    CHECK_EQ(g_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT), "ts_poll_hdr");
+    CHECK_EQ(g_pkt2[PKT_OFF_PAYLOAD], ts_pub[0], "ts_poll_dst");
+    CHECK(rd_le16(g_pkt2 + PKT_OFF_PAYLOAD_LEN) > 33u, "ts_poll_plen");
+    CHECK_EQ(mc_timesync_poll(g_nodeA, g_pkt2), 0u, "ts_poll_pending_hold");
+
+    wr_le32(g_nodeA + NODE_OFF_UPTIME_MS, 50000u); /* > 30s RTT timeout */
+    CHECK_EQ(mc_timesync_rx_packet(g_nodeA, g_pkt), 1u, "ts_beacon_rearm");
+    CHECK_EQ(mc_timesync_poll(g_nodeA, g_pkt2), 1u, "ts_poll_after_timeout");
+
+    wr_le32(g_nodeA + NODE_OFF_RTC_SEC, saved_rtc);
+    wr_le32(g_nodeA + NODE_OFF_UPTIME_MS, saved_up);
     t_pass("signed_timesync_ed25519_verify");
 
     /* 8. Bridge (Fletcher-16 + LVSITANOS wrap/unwrap + anti-loop + tamper reject) */

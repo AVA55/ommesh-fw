@@ -1148,6 +1148,9 @@ app_main:
     beqz    t1, .Lcmp_flags_check
     lw      t1, GPS_UTC_EPOCH(t0)
     sw      t1, NODE_OFF_RTC_SEC(s0)
+    mv      a0, s0
+    li      a1, TIME_CLOCK_TRUSTED
+    call    mc_timesync_note_set
     j       .Lcmp_flags_check
 .Lcmp_nmea_clr:
     sw      zero, 0(t0)
@@ -1202,10 +1205,20 @@ app_main:
 .Lcmp_flags_check:
     lhu     s6, NODE_OFF_FLAGS(s0)
 
-    /* Transmit pending Companion TX packet (g_comp_tx_pkt) */
+    /* Poll TimeSync auto-request timer / pending expiry when TX slot is free */
     li      t1, NODE_FLAG_TX_PENDING
     and     t0, s6, t1
-    beqz    t0, .Lcmp_chk_radio
+    bnez    t0, .Lcmp_do_tx
+    mv      a0, s0
+    la      a1, g_comp_tx_pkt
+    call    mc_timesync_poll
+    beqz    a0, .Lcmp_chk_radio
+    li      t1, NODE_FLAG_TX_PENDING
+    or      s6, s6, t1
+    sh      s6, NODE_OFF_FLAGS(s0)
+
+.Lcmp_do_tx:
+    /* Transmit pending Companion TX packet (g_comp_tx_pkt) */
     li      t1, ~NODE_FLAG_TX_PENDING
     and     s6, s6, t1
     sh      s6, NODE_OFF_FLAGS(s0)

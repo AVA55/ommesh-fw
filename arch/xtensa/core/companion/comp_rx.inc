@@ -97,7 +97,13 @@ mc_companion_upsert_advert:
     movi    a5, 1
 
 .Lcua_fill:
-    l8ui    a8, sp, 32; beqz a8, 1f
+    /* Teach TimeSync any contact pubkey matching a heard #time beacon prefix */
+    movi    a8, mc_timesync_learn_pub
+    beqz    a8, 0f
+    mov     a10, a6
+    callx8  a8
+0:  l8ui    a8, sp, 32
+    beqz    a8, 1f
     addi    a10, a7, 32; addi a11, sp, 32; movi a12, 32; call8 comp_memcpy
 1:  l32i    a8, sp, 8; s8i a8, a7, 64
     XLEA    a10, a7, 131; l32i a11, sp, 0; call8 comp_write_u32_le

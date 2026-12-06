@@ -977,6 +977,20 @@ app_main:
     s32i    a8, a6, 0
 
 .Lcomp_idle_iter:
+    /* Poll TimeSync auto-request timer / pending expiry when TX slot is free */
+    l16ui   a8, a4, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_TX_PENDING
+    and     a9, a8, a9
+    bnez    a9, .Lcomp_do_flush_tx
+    mov     a10, a4
+    movi    a11, g_comp_tx_pkt
+    call8   mc_timesync_poll
+    beqz    a10, .Lcomp_do_flush_tx
+    l16ui   a8, a4, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_TX_PENDING
+    or      a8, a8, a9
+    s16i    a8, a4, NODE_OFF_FLAGS
+.Lcomp_do_flush_tx:
     call8   comp_flush_pending_tx
     l16ui   a8, a4, NODE_OFF_FLAGS
     movi    a9, NODE_FLAG_ADVERT

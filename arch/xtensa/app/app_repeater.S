@@ -922,15 +922,35 @@ app_main:
 
     /* 2. Poll serial console for '<' binary v14 frames + CLI / OTA / MCRS / BLE frames */
 .Lrep_poll_cli:
-    /* Flush pending TimeSync request packet if triggered */
-    movi    a8, g_rptr_ts_tx_ready; beqz a8, 1f
-    l32i    a9, a8, 0; beqz a9, 1f
-    movi    a9, 0; s32i a9, a8, 0
-    movi    a10, g_rptr_ts_tx_pkt; movi a11, g_rf_buf; call8 mc_packet_encode
-    blti    a10, 1, 1f
-    mov     a11, a10; movi a10, g_rf_buf; call8 sx1262_tx
+    /* Flush pending TimeSync ANON_REQ (from CLI "time sync" or auto mode) */
+    movi    a8, g_rptr_ts_tx_ready
+    beqz    a8, .Lrep_ts_poll
+    l32i    a9, a8, 0
+    beqz    a9, .Lrep_ts_poll
+    movi    a9, 0
+    s32i    a9, a8, 0
+    j       .Lrep_ts_send
+.Lrep_ts_poll:
+    movi    a11, g_rptr_ts_tx_pkt
+    beqz    a11, .Lrep_serial_read
+    mov     a10, a4
+    call8   mc_timesync_poll
+    beqz    a10, .Lrep_serial_read
+.Lrep_ts_send:
+    movi    a10, g_rptr_ts_tx_pkt
+    movi    a11, g_rf_buf
+    call8   mc_packet_encode
+    blti    a10, 1, .Lrep_serial_read
+    mov     a11, a10
+    movi    a10, g_rf_buf
+    call8   sx1262_tx
+    bnez    a10, .Lrep_serial_read
+    l32i    a8, a4, NODE_OFF_TX_COUNT
+    addi    a8, a8, 1
+    s32i    a8, a4, NODE_OFF_TX_COUNT
     .weak   mc_wifi_rt_is_awake
-1:  call8   hal_serial_read_byte
+.Lrep_serial_read:
+    call8   hal_serial_read_byte
     bgez    a10, .Lrep_has_serial
     l32i    a8, sp, 4               /* skip waiti if Wi-Fi just processed RX */
     bnez    a8, .Lrep_loop
