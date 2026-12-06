@@ -680,3 +680,20 @@
 .equ CRASH_OTA_ROLLBACK,            6
 .equ CRASH_RADIO_HANG,              7
 .equ CRASH_FLASH_ERR,               8
+
+/* --- Power Saving State (arch/<isa>/core/powersave.S) --- */
+.equ NODE_FLAG_POWERSAVING,         0x0002  /* bit 1 of NODE_OFF_FLAGS (+218) */
+.equ PS_OFF_SLEEP_MS_LO,            0       /* u32 total slept ms low */
+.equ PS_OFF_SLEEP_MS_HI,            4       /* u32 total slept ms high */
+.equ PS_OFF_WAKE_COUNT,             8       /* u32 completed sleep spans */
+.equ PS_OFF_STARTED_MS,             12      /* u32 uptime_ms when stats started */
+.equ PS_OFF_AWAKE_UNTIL_MS,         16      /* u32 activity/boot grace deadline */
+.equ PS_OFF_LAST_SOF_MS,            20      /* u32 last USB SOF change ms */
+.equ PS_OFF_LAST_SOF_NUM,           24      /* u16 last USB FRAM_NUM & 0x7FF */
+.equ PS_OFF_BRIDGE_ACTIVE,          26      /* u8  1 = ESP-NOW bridge active */
+.equ PS_OFF_PREFS_DIRTY,            27      /* u8  1 = persist toggle to flash */
+.equ PS_OFF_SUPPORTED,              28      /* u8  1 = board supports powersaving */
+.equ PS_OFF_USB_ACTIVE,             29      /* u8  cached USB host active (0/1) */
+.equ PS_OFF_SLEEP_PCT,              30      /* u8  0..100 sleep percentage */
+.equ PS_OFF_FLAGS,                  31      /* u8  bit0 = initialized */
+.equ PS_STRUCT_SIZE,                32
