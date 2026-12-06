@@ -1246,6 +1246,7 @@ mc_companion_handle_frame:
     li      t5, 2
 25: la      t0, g_comp_screen_mode; sb t5, 0(t0)
     la      t0, g_comp_screen_dirty; li t5, 1; sb t5, 0(t0)
+    la      t0, g_comp_gps_dirty; sb t5, 0(t0)
     j       .Lcomp_ok
 .Lscv_fg_real:
     li      t4, 11; bne t3, t4, .Lscv_ts
@@ -1430,6 +1431,7 @@ mc_companion_handle_frame:
     lbu     t0, 0(a0); addi t0, t0, -'0'; snez s6, t0
     la      t0, g_comp_ui_show_clock; sb s6, 0(t0)
     la      t0, g_comp_ts_dirty; li t1, 1; sb t1, 0(t0)
+    la      t0, g_comp_gps_dirty; sb t1, 0(t0)
     la      a0, .Ls_ccli_now; li a1, 6; call .Lcomp_put_bytes
     addi    a0, s6, '0'; call .Lcomp_put8; j .Lcomp_finalize
 
@@ -1488,6 +1490,8 @@ mc_companion_handle_frame:
     sb      t1, 0(t0)
     la      t0, g_comp_screen_dirty
     li      t1, 1
+    sb      t1, 0(t0)
+    la      t0, g_comp_gps_dirty
     sb      t1, 0(t0)
     j       .Lccli_ok
 

@@ -1,0 +1,1276 @@
+/* ============================================================================
+ * ESP32-S3 Pure-Assembly HCI / L2CAP <-> mc_ble_* (ATT/NUS + SMP LESC) Bridge
+ *
+ * Included by arch/xtensa/hal/ble_s3.S.
+ * Bridges the ESP32-S3 Mask ROM BLE 5.0 Link Layer (via s3_ble_ctrl_*) to our
+ * pure-ASM BLE Host stack (arch/xtensa/ble/att.S + smp.S) and exports the
+ * ARM-parity HAL BLE API for Companion & Repeater firmware:
+ *
+ *   u32  hal_ble_start(const char *node_name, u32 pin,
+ *                      const u8 *bonds, u32 bonds_len, u32 is_ota) -> 1=ok,0=err
+ *   void hal_ble_stop(void)
+ *   void hal_ble_poll(u32 now_ms)
+ *   u32  hal_ble_recv_frame(u8 *out_buf, u32 max_len) -> u32 len
+ *   u32  hal_ble_send_frame(const u8 *buf, u32 len)   -> 1=queued, 0=dropped
+ *   u32  hal_ble_tx_has_room(void)                    -> 1/0
+ *   u32  hal_ble_is_connected(void)                   -> 1/0
+ *   void hal_ble_set_pin(u32 pin)
+ *   void hal_ble_update_name(const char *node_name, u32 is_ota)
+ *   u32  hal_ble_take_bonds_dirty(const u8 **out_ptr) -> byte_len (0 if clean)
+ *   void hal_ble_diag(u32 *out4)
+ *
+ * ZERO muluh/mulsh/quou/remu instructions (dc232b + ESP32-S3 compatible).
+ * ============================================================================ */
+
+    .weak g_comp_ble_name
+    .weak g_esp_sim_flash_ptr
+    .weak g_ui_ble_pin
+    .weak g_ui_ble_pin_active
+
+/* Internal Xtensa BleHost offsets (matching arch/xtensa/ble/att.S) */
+.equ S3_BLE_OFF_PRNG,           24
+.equ S3_BLE_OFF_SMP_STAGE,      28
+.equ S3_BLE_OFF_SMP_ROUND,      29
+.equ S3_BLE_OFF_BOND_COUNT,     30
+.equ S3_BLE_OFF_NAME_LEN,       31
+.equ S3_BLE_OFF_NAME,           52
+.equ S3_BLE_OFF_LTK,            220
+.equ S3_BLE_OFF_RX_LEN,         252
+.equ S3_BLE_OFF_RX_BUF,         256
+.equ S3_BLE_OFF_BONDS,          436
+.equ S3_BLE_HOST_SIZE,          640
+
+.equ S3_BLE_MAX_PAYLOAD,        244
+.equ S3_RXQ_SLOTS,              4
+.equ S3_TXQ_SLOTS,              8
+.equ S3_ACL_FRAG_MAX,           27
+.equ S3_BOND_MCRS_LEN,          50
+
+    .section .rodata.s3_ble_hci, "a", @progbits
+    .align 4
+.Ls3_mc_pfx:        .asciz "MeshCore-"
+.Ls3_ota_pfx:       .asciz "MeshCore-OTA-"
+
+/* 21-byte Advertising Data: Flags(0x06) + Complete 128-bit NUS UUID (6E400001-...) */
+    .align 4
+.Ls3_adv_data:
+    .byte 0x02, 0x01, 0x06
+    .byte 0x11, 0x07
+    .byte 0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0
+    .byte 0x93, 0xF3, 0xA3, 0xB5, 0x01, 0x00, 0x40, 0x6E
+.equ S3_ADV_DATA_LEN, 21
+
+    .section .bss.s3_ble_hci, "aw", @nobits
+    .align 4
+    .globl g_s3_hci_conn_valid
+g_s3_hci_conn_valid:    .space 4        /* 1 while LE link active */
+g_s3_hci_conn_handle:   .space 4        /* 12-bit conn handle (0xFFFF when idle) */
+g_s3_hci_encrypted:     .space 4        /* 1 after HCI Encryption Change */
+g_s3_hci_tx_credits:    .space 4        /* Remaining ACL TX packets (max 4) */
+g_s3_ble_open_mode:     .space 4        /* 1 if pin == 0 (unauthenticated NUS allowed) */
+g_s3_ble_now_ms:        .space 4        /* Cached timestamp for SMP lockout */
+g_s3_adv_restart_pend:  .space 4        /* 1 -> restart adv in hal_ble_poll */
+g_s3_bonds_dirty:       .space 4        /* 1 -> new/updated bond ready to persist */
+g_s3_hci_rx_cnt:        .space 4        /* Diagnostic counter: C2H packets seen */
+g_s3_hci_last_evt:      .space 4        /* Diagnostic: last [type,evt,subevt,status] */
+g_s3_ble_last_adv_rc:   .space 4        /* Diagnostic: return code of start_adv */
+
+/* Scan Response buffer (AD Complete Local Name, up to 31B) */
+g_s3_srsp_buf:          .space 32
+g_s3_srsp_len:          .space 4
+
+/* L2CAP RX reassembly + TX staging buffers */
+g_s3_l2_rx_cid:         .space 4
+g_s3_l2_rx_need:        .space 4
+g_s3_l2_rx_pos:         .space 4
+g_s3_l2_rx_buf:         .space 264
+g_s3_l2_tx_buf:         .space 264
+g_s3_hci_pkt_buf:       .space 40       /* HCI CMD / ACL fragment staging (<=32B) */
+
+/* NUS RX ring (4 x 256B: u16 len @ +0, payload @ +4) */
+g_s3_rxq_head:          .space 4
+g_s3_rxq_tail:          .space 4
+g_s3_rxq_count:         .space 4
+g_s3_rxq_buf:           .space (S3_RXQ_SLOTS * 256)
+
+/* NUS TX ring (8 x 256B: u16 len @ +0, payload @ +4) */
+g_s3_txq_head:          .space 4
+g_s3_txq_tail:          .space 4
+g_s3_txq_count:         .space 4
+g_s3_txq_buf:           .space (S3_TXQ_SLOTS * 256)
+
+/* MCRS CompBlob::Bonds export buffer (4 x 50B = 200B) */
+g_s3_bonds_export:      .space 204
+
+/* Our pure-ASM BLE ATT/SMP host instance (640B) */
+    .align 4
+g_s3_ble_host:          .space S3_BLE_HOST_SIZE
+
+/* ============================================================================
+ * Internal Byte Helpers & Advertising Name Builder
+ * ============================================================================ */
+    .section .text.s3_ble_hci_util, "ax", @progbits
+    .align 4
+    .literal_position
+
+/* _s3_memcpy(dst=a2, src=a3, len=a4) */
+    .align 4
+_s3_memcpy:
+    entry   sp, 16
+1:  beqz    a4, 2f
+    l8ui    a5, a3, 0
+    s8i     a5, a2, 0
+    addi    a2, a2, 1
+    addi    a3, a3, 1
+    addi    a4, a4, -1
+    j       1b
+2:  retw.n
+
+/* _s3_build_srsp_name(node_name=a2, is_ota=a3) -> name_len (stored in g_s3_srsp_buf & g_s3_ble_host)
+ * Matches ARM _sd_build_and_set_name:
+ *   - is_ota == 0 && g_comp_ble_name non-empty -> use g_comp_ble_name verbatim
+ *   - else "<MeshCore- | MeshCore-OTA-><node_name>" truncated UTF-8-safely to <=29B */
+    .align 4
+_s3_build_srsp_name:
+    entry   sp, 32
+    mov     a4, a2                  /* src name */
+    movi    a6, g_s3_srsp_buf + 2   /* dst */
+    movi    a7, 0                   /* len */
+
+    bnez    a3, .Lbsn_ota
+    movi    a5, g_comp_ble_name
+    beqz    a5, .Lbsn_mc
+    l8ui    a8, a5, 0
+    beqz    a8, .Lbsn_mc
+    mov     a4, a5
+    j       .Lbsn_copy_name
+
+.Lbsn_ota:
+    movi    a5, .Ls3_ota_pfx
+    j       .Lbsn_copy_pfx
+.Lbsn_mc:
+    movi    a5, .Ls3_mc_pfx
+.Lbsn_copy_pfx:
+    l8ui    a8, a5, 0
+    beqz    a8, .Lbsn_copy_name
+    add     a9, a6, a7
+    s8i     a8, a9, 0
+    addi    a5, a5, 1
+    addi    a7, a7, 1
+    j       .Lbsn_copy_pfx
+
+.Lbsn_copy_name:
+    beqz    a4, .Lbsn_done_name
+.Lbsn_nl:
+    movi    a9, 29
+    bgeu    a7, a9, .Lbsn_utf8_trim
+    l8ui    a8, a4, 0
+    beqz    a8, .Lbsn_done_name
+    add     a9, a6, a7
+    s8i     a8, a9, 0
+    addi    a4, a4, 1
+    addi    a7, a7, 1
+    j       .Lbsn_nl
+
+.Lbsn_utf8_trim:
+    /* If next byte is UTF-8 continuation (10xxxxxx), back up to lead byte */
+    l8ui    a8, a4, 0
+    movi    a9, 0xC0
+    and     a8, a8, a9
+    bnei    a8, 0x80, .Lbsn_done_name
+.Lbsn_utl:
+    bltui   a7, 10, .Lbsn_done_name
+    addi    a7, a7, -1
+    add     a9, a6, a7
+    l8ui    a8, a9, 0
+    movi    a9, 0xC0
+    and     a8, a8, a9
+    beqi    a8, 0x80, .Lbsn_utl
+
+.Lbsn_done_name:
+    movi    a5, g_s3_srsp_buf
+    addi    a8, a7, 1
+    s8i     a8, a5, 0               /* AD length = name_len + 1 */
+    movi    a8, 0x09                /* AD Complete Local Name */
+    s8i     a8, a5, 1
+    addi    a8, a7, 2
+    movi    a5, g_s3_srsp_len
+    s32i    a8, a5, 0
+
+    /* Copy up to 22 bytes into g_s3_ble_host GAP Device Name (0x2A00) */
+    mov     a8, a7
+    movi    a9, 23
+    bltu    a8, a9, 1f
+    movi    a8, 22
+1:  movi    a5, g_s3_ble_host
+    s8i     a8, a5, S3_BLE_OFF_NAME_LEN
+    addi    a10, a5, S3_BLE_OFF_NAME
+    mov     a11, a6
+    mov     a12, a8
+    call8   _s3_memcpy
+    mov     a2, a7
+    retw.n
+
+/* _s3_rxq_push(const u8 *src=a2, u32 len=a3) */
+    .align 4
+_s3_rxq_push:
+    entry   sp, 32
+    beqz    a3, .Lrxp_done
+    movi    a4, S3_BLE_MAX_PAYLOAD
+    bltu    a3, a4, 1f
+    mov     a3, a4
+1:  movi    a4, g_s3_rxq_count
+    l32i    a5, a4, 0
+    bgeui   a5, S3_RXQ_SLOTS, .Lrxp_done
+    movi    a6, g_s3_rxq_head
+    l32i    a7, a6, 0
+    slli    a8, a7, 8               /* slot * 256 */
+    movi    a9, g_s3_rxq_buf
+    add     a8, a9, a8
+    s16i    a3, a8, 0               /* len */
+    addi    a7, a7, 1
+    extui   a7, a7, 0, 2            /* & 3 */
+    s32i    a7, a6, 0
+    addi    a5, a5, 1
+    s32i    a5, a4, 0
+    addi    a10, a8, 4
+    mov     a11, a2
+    mov     a12, a3
+    call8   _s3_memcpy
+.Lrxp_done:
+    retw.n
+
+/* ============================================================================
+ * HCI ACL TX Fragmentation (L2CAP PDU -> <=27B HCI ACL fragments)
+ *   void s3_hci_send_l2cap(u32 cid=a2, const u8 *pld=a3, u32 len=a4)
+ * ============================================================================ */
+    .section .text.s3_hci_send_l2cap, "ax", @progbits
+    .align 4
+    .literal_position
+s3_hci_send_l2cap:
+    /* Register map: a4=rem, a5=src_ptr, a6=first_flag(1/0), a7=handle, a14=cid, a15=total_len */
+    entry   sp, 64
+    movi    a8, g_s3_hci_conn_valid
+    l32i    a8, a8, 0
+    beqz    a8, .Lsl2_done
+    movi    a8, g_s3_hci_conn_handle
+    l32i    a7, a8, 0
+    mov     a5, a3                  /* src */
+    mov     a6, a4                  /* rem */
+    s32i    a2, sp, 0               /* save cid */
+    s32i    a4, sp, 4               /* save total_len */
+    movi    a8, 1
+    s32i    a8, sp, 8               /* first = 1 */
+
+.Lsl2_loop:
+    movi    a9, g_s3_hci_pkt_buf
+    movi    a8, 0x02                /* H4 ACL Data */
+    s8i     a8, a9, 0
+    s8i     a7, a9, 1               /* handle_lo */
+    srli    a8, a7, 8
+    extui   a8, a8, 0, 4            /* handle_hi */
+
+    l32i    a10, sp, 8              /* first? */
+    beqz    a10, .Lsl2_cont
+
+    /* First fragment: PB = 0b00 (non-auto-flushable), 4B L2CAP header + up to 23B */
+    s8i     a8, a9, 2
+    movi    a10, 0
+    s32i    a10, sp, 8              /* first = 0 */
+    l32i    a10, sp, 4              /* total L2CAP len */
+    s8i     a10, a9, 5
+    srli    a10, a10, 8
+    s8i     a10, a9, 6
+    l32i    a10, sp, 0              /* L2CAP CID */
+    s8i     a10, a9, 7
+    srli    a10, a10, 8
+    s8i     a10, a9, 8
+
+    mov     a11, a6                 /* chunk = min(rem, 23) */
+    movi    a12, 24
+    bltu    a11, a12, 1f
+    movi    a11, 23
+1:  addi    a12, a11, 4             /* acl_len = chunk + 4 */
+    s8i     a12, a9, 3
+    srli    a10, a12, 8
+    s8i     a10, a9, 4
+    s32i    a11, sp, 12             /* save chunk */
+    s32i    a12, sp, 16             /* save acl_len */
+
+    addi    a10, a9, 9
+    mov     a12, a11
+    mov     a11, a5
+    call8   _s3_memcpy
+    j       .Lsl2_emit
+
+.Lsl2_cont:
+    /* Continuation fragment: PB = 0b01 (bit 4 of byte 2), up to 27B */
+    movi    a10, 0x10
+    or      a8, a8, a10
+    s8i     a8, a9, 2
+    mov     a11, a6                 /* chunk = min(rem, 27) */
+    movi    a12, 28
+    bltu    a11, a12, 2f
+    movi    a11, 27
+2:  s8i     a11, a9, 3
+    movi    a10, 0
+    s8i     a10, a9, 4
+    s32i    a11, sp, 12             /* chunk */
+    s32i    a11, sp, 16             /* acl_len */
+
+    addi    a10, a9, 5
+    mov     a12, a11
+    mov     a11, a5
+    call8   _s3_memcpy
+
+.Lsl2_emit:
+    l32i    a11, sp, 16             /* acl_len */
+    addi    a11, a11, 5             /* total H4 packet = 5 + acl_len */
+    movi    a10, g_s3_hci_pkt_buf
+    call8   s3_ble_ctrl_send_hci
+
+    /* Decrement TX credit (saturating at 0) */
+    movi    a8, g_s3_hci_tx_credits
+    l32i    a9, a8, 0
+    beqz    a9, 3f
+    addi    a9, a9, -1
+    s32i    a9, a8, 0
+3:
+    l32i    a11, sp, 12             /* chunk */
+    add     a5, a5, a11
+    sub     a6, a6, a11
+    bnez    a6, .Lsl2_loop
+
+.Lsl2_done:
+    retw.n
+
+/* ============================================================================
+ * Controller -> Host HCI Dispatcher (called from s3_vhci_send_to_host)
+ *   void s3_hci_on_rx_from_ctrl(const u8 *data=a2, u32 len=a3)
+ * ============================================================================ */
+    .section .text.s3_hci_on_rx_from_ctrl, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_hci_on_rx_from_ctrl
+    .type s3_hci_on_rx_from_ctrl, @function
+s3_hci_on_rx_from_ctrl:
+    entry   sp, 48
+    beqz    a2, .Lhrx_ret
+    bltui   a3, 3, .Lhrx_ret
+
+    /* Diagnostic counter + snapshot first 4 bytes */
+    movi    a4, g_s3_hci_rx_cnt
+    l32i    a5, a4, 0
+    addi    a5, a5, 1
+    s32i    a5, a4, 0
+
+    l8ui    a4, a2, 0               /* H4 packet type */
+    beqi    a4, 0x04, .Lhrx_evt
+    beqi    a4, 0x02, .Lhrx_acl
+    retw.n
+
+/* --- HCI Event (type == 0x04) --- */
+.Lhrx_evt:
+    l8ui    a5, a2, 1               /* evt_code */
+    l8ui    a6, a2, 3               /* param[0] (subevt or status) */
+    movi    a7, 0
+    bltui   a3, 5, 1f
+    l8ui    a7, a2, 4               /* param[1] */
+1:  slli    a8, a5, 8;  or a8, a8, a4
+    slli    a9, a6, 16; or a8, a8, a9
+    slli    a9, a7, 24; or a8, a8, a9
+    movi    a9, g_s3_hci_last_evt
+    s32i    a8, a9, 0
+
+    movi    a9, 0x3E; beq a5, a9, .Lhrx_le_meta
+    beqi    a5, 0x05, .Lhrx_disconn
+    beqi    a5, 0x08, .Lhrx_enc_chg
+    movi    a9, 0x30; beq a5, a9, .Lhrx_key_ref
+    movi    a9, 0x13; beq a5, a9, .Lhrx_num_comp
+    retw.n
+
+.Lhrx_le_meta:
+    /* a6 = subevent code */
+    beqi    a6, 0x01, .Lhrx_le_conn
+    beqi    a6, 0x0A, .Lhrx_le_conn
+    beqi    a6, 0x05, .Lhrx_ltk_req
+    retw.n
+
+/* LE Connection Complete (0x01) / LE Enhanced Connection Complete (0x0A) */
+.Lhrx_le_conn:
+    movi    a9, 15
+    bltu    a3, a9, .Lhrx_ret
+    l8ui    a4, a2, 4               /* status */
+    bnez    a4, .Lhrx_ret
+    l8ui    a5, a2, 5               /* handle_lo */
+    l8ui    a6, a2, 6               /* handle_hi */
+    slli    a6, a6, 8
+    or      a5, a5, a6
+    movi    a6, 0x0FFF
+    and     a5, a5, a6
+    movi    a6, g_s3_hci_conn_handle; s32i a5, a6, 0
+    movi    a5, 1
+    movi    a6, g_s3_hci_conn_valid;  s32i a5, a6, 0
+    movi    a5, 0
+    movi    a6, g_s3_ble_adv_active;  s32i a5, a6, 0
+    movi    a6, g_s3_hci_encrypted;   s32i a5, a6, 0
+    movi    a6, g_s3_adv_restart_pend; s32i a5, a6, 0
+    movi    a6, g_s3_l2_rx_need;      s32i a5, a6, 0
+    movi    a6, g_s3_l2_rx_pos;       s32i a5, a6, 0
+    movi    a5, 4
+    movi    a6, g_s3_hci_tx_credits;  s32i a5, a6, 0
+
+    /* Reset per-connection ATT/SMP fields */
+    movi    a4, g_s3_ble_host
+    movi    a5, ATT_MTU_DEFAULT
+    s16i    a5, a4, BLE_OFF_MTU
+    movi    a5, 0
+    s16i    a5, a4, BLE_OFF_CCCD
+    s8i     a5, a4, S3_BLE_OFF_SMP_STAGE
+    s8i     a5, a4, S3_BLE_OFF_SMP_ROUND
+    s32i    a5, a4, S3_BLE_OFF_RX_LEN
+
+    /* Set peer address (sets BLE_OFF_KEYED=1 if bonded) */
+    l8ui    a11, a2, 8
+    extui   a11, a11, 0, 1          /* 0=public, 1=random */
+    movi    a10, g_s3_ble_host
+    addi    a12, a2, 9              /* peer_addr[6] */
+    call8   mc_ble_set_peer_addr
+
+    /* Open mode (pin == 0): authorize NUS immediately without SMP */
+    movi    a4, g_s3_ble_open_mode
+    l32i    a4, a4, 0
+    beqz    a4, .Lhrx_ret
+    movi    a4, g_s3_ble_host
+    movi    a5, 1
+    s8i     a5, a4, BLE_OFF_AUTH
+    movi    a5, 0
+    s8i     a5, a4, BLE_OFF_KEYED
+    retw.n
+
+/* LE Long Term Key Request (subevt 0x05): reply with fresh or bonded LTK */
+.Lhrx_ltk_req:
+    bltui   a3, 16, .Lhrx_ret
+    l8ui    a4, a2, 4               /* handle_lo */
+    l8ui    a5, a2, 5               /* handle_hi */
+    movi    a6, g_s3_ble_host
+    movi    a7, 0                   /* ltk_ptr = NULL */
+
+    /* Prefer fresh LTK if BLE_OFF_AUTH is already set (just finished LESC DHKey) */
+    l8ui    a8, a6, BLE_OFF_AUTH
+    beqz    a8, .Lltk_try_bond
+    movi    a8, S3_BLE_OFF_LTK
+    add     a7, a6, a8
+    j       .Lltk_have
+
+.Lltk_try_bond:
+    mov     a10, a6
+    addi    a11, a6, BLE_OFF_PEER_ADDR
+    call8   mc_ble_match_rpa
+    bltz    a10, .Lltk_neg
+    /* slot_ptr = g_s3_ble_host + 436 + slot * 44 */
+    movi    a8, BLE_BOND_STRIDE
+    mull    a8, a10, a8
+    movi    a9, S3_BLE_OFF_BONDS
+    add     a8, a8, a9
+    add     a7, a6, a8
+    addi    a7, a7, BOND_OFF_LTK
+
+.Lltk_have:
+    /* Build HCI_LE_LTK_Request_Reply (0x201A, 22 bytes) */
+    movi    a8, g_s3_hci_pkt_buf
+    movi    a9, 0x01; s8i a9, a8, 0
+    movi    a9, 0x1A; s8i a9, a8, 1
+    movi    a9, 0x20; s8i a9, a8, 2
+    movi    a9, 18;   s8i a9, a8, 3
+    s8i     a4, a8, 4
+    s8i     a5, a8, 5
+    addi    a10, a8, 6
+    mov     a11, a7
+    movi    a12, 16
+    call8   _s3_memcpy
+    movi    a10, g_s3_hci_pkt_buf
+    movi    a11, 22
+    call8   s3_ble_ctrl_send_hci
+    retw.n
+
+.Lltk_neg:
+    /* Build HCI_LE_LTK_Request_Negative_Reply (0x201B, 6 bytes) */
+    movi    a8, g_s3_hci_pkt_buf
+    movi    a9, 0x01; s8i a9, a8, 0
+    movi    a9, 0x1B; s8i a9, a8, 1
+    movi    a9, 0x20; s8i a9, a8, 2
+    movi    a9, 2;    s8i a9, a8, 3
+    s8i     a4, a8, 4
+    s8i     a5, a8, 5
+    movi    a10, g_s3_hci_pkt_buf
+    movi    a11, 6
+    call8   s3_ble_ctrl_send_hci
+    retw.n
+
+/* Disconnection Complete (0x05) */
+.Lhrx_disconn:
+    movi    a4, 0
+    movi    a5, g_s3_hci_conn_valid;  s32i a4, a5, 0
+    movi    a5, g_s3_hci_encrypted;   s32i a4, a5, 0
+    movi    a5, g_s3_l2_rx_need;      s32i a4, a5, 0
+    movi    a5, g_s3_l2_rx_pos;       s32i a4, a5, 0
+    movi    a5, g_s3_txq_count;       s32i a4, a5, 0
+    movi    a5, g_s3_txq_head;        s32i a4, a5, 0
+    movi    a5, g_s3_txq_tail;        s32i a4, a5, 0
+    movi    a5, 0xFFFF
+    movi    a6, g_s3_hci_conn_handle; s32i a5, a6, 0
+
+    movi    a5, g_s3_ble_host
+    s8i     a4, a5, BLE_OFF_AUTH
+    s8i     a4, a5, BLE_OFF_KEYED
+    s16i    a4, a5, BLE_OFF_CCCD
+    s8i     a4, a5, S3_BLE_OFF_SMP_STAGE
+    s8i     a4, a5, S3_BLE_OFF_SMP_ROUND
+    movi    a6, ATT_MTU_DEFAULT
+    s16i    a6, a5, BLE_OFF_MTU
+
+    /* Schedule advertising restart on next hal_ble_poll */
+    movi    a4, 1
+    movi    a5, g_s3_adv_restart_pend
+    s32i    a4, a5, 0
+    movi    a5, g_ui_ble_pin_active
+    beqz    a5, 1f
+    movi    a4, 0
+    s32i    a4, a5, 0
+1:  retw.n
+
+/* Encryption Change (0x08) */
+.Lhrx_enc_chg:
+    bltui   a3, 7, .Lhrx_ret
+    l8ui    a4, a2, 3               /* status */
+    bnez    a4, .Lhrx_ret
+    l8ui    a5, a2, 6               /* enc_enabled */
+    movi    a6, g_s3_hci_encrypted
+    s32i    a5, a6, 0
+    beqz    a5, .Lhrx_ret
+    movi    a6, g_s3_ble_host
+    movi    a7, 1
+    s8i     a7, a6, BLE_OFF_AUTH
+    movi    a7, 0
+    s8i     a7, a6, BLE_OFF_KEYED
+    movi    a6, g_ui_ble_pin_active
+    beqz    a6, 1f
+    s32i    a7, a6, 0
+1:  retw.n
+
+/* Encryption Key Refresh Complete (0x30) */
+.Lhrx_key_ref:
+    bltui   a3, 6, .Lhrx_ret
+    l8ui    a4, a2, 3               /* status */
+    bnez    a4, .Lhrx_ret
+    movi    a5, 1
+    movi    a6, g_s3_hci_encrypted; s32i a5, a6, 0
+    movi    a6, g_s3_ble_host
+    s8i     a5, a6, BLE_OFF_AUTH
+    movi    a5, 0
+    s8i     a5, a6, BLE_OFF_KEYED
+    retw.n
+
+/* Number of Completed Packets (0x13) */
+.Lhrx_num_comp:
+    bltui   a3, 8, .Lhrx_ret
+    l8ui    a4, a2, 3               /* num_handles */
+    beqz    a4, .Lhrx_ret
+    l8ui    a5, a2, 6
+    l8ui    a6, a2, 7
+    slli    a6, a6, 8
+    or      a5, a5, a6              /* completed */
+    movi    a6, g_s3_hci_tx_credits
+    l32i    a7, a6, 0
+    add     a7, a7, a5
+    bltui   a7, 5, 1f
+    movi    a7, 4
+1:  s32i    a7, a6, 0
+    retw.n
+
+/* --- HCI ACL Data (type == 0x02) --- */
+.Lhrx_acl:
+    bltui   a3, 5, .Lhrx_ret
+    /* Fallback: if ACL arrives before LE_Connection_Complete, latch conn_handle & state */
+    movi    a8, g_s3_hci_conn_valid
+    l32i    a9, a8, 0
+    bnez    a9, .Lacl_conn_ok
+    l8ui    a4, a2, 1
+    l8ui    a5, a2, 2
+    extui   a5, a5, 0, 4
+    slli    a5, a5, 8
+    or      a4, a4, a5
+    movi    a9, g_s3_hci_conn_handle; s32i a4, a9, 0
+    movi    a9, 1; s32i a9, a8, 0
+    movi    a9, 4; movi a8, g_s3_hci_tx_credits; s32i a9, a8, 0
+    movi    a8, g_s3_ble_host
+    movi    a9, ATT_MTU_DEFAULT; s16i a9, a8, BLE_OFF_MTU
+    movi    a9, g_s3_ble_open_mode; l32i a9, a9, 0
+    beqz    a9, .Lacl_conn_ok
+    movi    a9, 1; s8i a9, a8, BLE_OFF_AUTH
+.Lacl_conn_ok:
+    l8ui    a4, a2, 2               /* hi byte: PB in bits [5:4] */
+    extui   a4, a4, 4, 2            /* pb */
+    l8ui    a5, a2, 3
+    l8ui    a6, a2, 4
+    slli    a6, a6, 8
+    or      a5, a5, a6              /* acl_len */
+    addi    a6, a2, 5               /* acl_pld */
+    addi    a7, a3, -5
+    bltu    a5, a7, 1f
+    mov     a5, a7                  /* clamp to actual len */
+1:
+    beqi    a4, 1, .Lacl_cont
+
+    /* Start of L2CAP PDU (PB == 0 or 2): need >= 4B L2CAP header */
+    bltui   a5, 4, .Lacl_drop
+    l8ui    a7, a6, 0
+    l8ui    a8, a6, 1
+    slli    a8, a8, 8
+    or      a7, a7, a8              /* l2_len */
+    l8ui    a8, a6, 2
+    l8ui    a9, a6, 3
+    slli    a9, a9, 8
+    or      a8, a8, a9              /* l2_cid */
+    beqz    a7, .Lacl_drop
+    movi    a9, 260
+    bltu    a9, a7, .Lacl_drop
+
+    movi    a9, g_s3_l2_rx_cid;  s32i a8, a9, 0
+    movi    a9, g_s3_l2_rx_need; s32i a7, a9, 0
+    addi    a5, a5, -4              /* avail payload */
+    bltu    a5, a7, 2f
+    mov     a5, a7
+2:  movi    a9, g_s3_l2_rx_pos;  s32i a5, a9, 0
+    movi    a10, g_s3_l2_rx_buf
+    addi    a11, a6, 4
+    mov     a12, a5
+    call8   _s3_memcpy
+    j       .Lacl_chk_full
+
+.Lacl_cont:
+    movi    a7, g_s3_l2_rx_need
+    l32i    a7, a7, 0
+    beqz    a7, .Lhrx_ret
+    movi    a8, g_s3_l2_rx_pos
+    l32i    a9, a8, 0
+    sub     a10, a7, a9             /* remaining */
+    bltu    a5, a10, 3f
+    mov     a5, a10
+3:  add     a10, a9, a5
+    s32i    a10, a8, 0
+    movi    a10, g_s3_l2_rx_buf
+    add     a10, a10, a9
+    mov     a11, a6
+    mov     a12, a5
+    call8   _s3_memcpy
+
+.Lacl_chk_full:
+    movi    a7, g_s3_l2_rx_need; l32i a4, a7, 0
+    movi    a8, g_s3_l2_rx_pos;  l32i a5, a8, 0
+    beqz    a4, .Lhrx_ret
+    bltu    a5, a4, .Lhrx_ret
+
+    /* Complete L2CAP PDU ready: consume & dispatch by CID */
+    movi    a6, 0
+    s32i    a6, a7, 0
+    s32i    a6, a8, 0
+    movi    a9, g_s3_l2_rx_cid; l32i a6, a9, 0
+    beqi    a6, 4, .Ll2_att
+    beqi    a6, 6, .Ll2_smp
+    beqi    a6, 5, .Ll2_sig
+    retw.n
+
+.Lacl_drop:
+    movi    a7, g_s3_l2_rx_need; movi a8, 0; s32i a8, a7, 0
+    movi    a7, g_s3_l2_rx_pos;              s32i a8, a7, 0
+    retw.n
+
+/* L2CAP CID 0x0004: ATT Server (mc_ble_handle_att) */
+.Ll2_att:
+    movi    a7, g_s3_ble_host
+    movi    a8, 0
+    s32i    a8, a7, S3_BLE_OFF_RX_LEN
+
+    mov     a10, a7
+    movi    a11, g_s3_l2_rx_buf
+    mov     a12, a4                 /* req_len */
+    movi    a13, g_s3_l2_tx_buf
+    movi    a14, 256
+    call8   mc_ble_handle_att
+    beqz    a10, .Ll2_att_rxchk
+
+    mov     a12, a10                /* rsp_len */
+    movi    a10, 4                  /* CID = ATT */
+    movi    a11, g_s3_l2_tx_buf
+    call8   s3_hci_send_l2cap
+
+.Ll2_att_rxchk:
+    /* If NUS RX characteristic was written, enqueue payload into RX ring */
+    movi    a7, g_s3_ble_host
+    l32i    a11, a7, S3_BLE_OFF_RX_LEN
+    beqz    a11, .Lhrx_ret
+    movi    a8, 0
+    s32i    a8, a7, S3_BLE_OFF_RX_LEN
+    movi    a8, S3_BLE_OFF_RX_BUF
+    add     a10, a7, a8
+    call8   _s3_rxq_push
+    retw.n
+
+/* L2CAP CID 0x0006: SMP LESC Passkey (mc_ble_handle_smp) */
+.Ll2_smp:
+    /* On PAIRING_REQ (0x01), publish passkey to UI screen (scr_ble_pin) */
+    movi    a7, g_s3_l2_rx_buf
+    l8ui    a8, a7, 0
+    bnei    a8, 0x01, .Ll2_smp_run
+    movi    a7, g_s3_ble_host
+    l32i    a8, a7, BLE_OFF_PASSKEY
+    movi    a9, g_ui_ble_pin
+    beqz    a9, .Ll2_smp_run
+    s32i    a8, a9, 0
+    movi    a9, g_ui_ble_pin_active
+    beqz    a9, .Ll2_smp_run
+    movi    a8, 1
+    s32i    a8, a9, 0
+.Ll2_smp_run:
+    movi    a7, g_s3_ble_host
+    l8ui    a5, a7, S3_BLE_OFF_BOND_COUNT
+    l8ui    a6, a7, S3_BLE_OFF_SMP_STAGE
+    mov     a10, a7
+    movi    a8, g_s3_ble_now_ms; l32i a11, a8, 0
+    movi    a12, g_s3_l2_rx_buf
+    mov     a13, a4
+    movi    a14, g_s3_l2_tx_buf
+    movi    a15, 256
+    call8   mc_ble_handle_smp
+
+    /* Detect bond table change */
+    l8ui    a8, a7, S3_BLE_OFF_BOND_COUNT
+    bne     a8, a5, 1f
+    bnei    a6, 6, 2f               /* SMP_STAGE_ID_ADDR == 6 */
+1:  movi    a8, 1
+    movi    a9, g_s3_bonds_dirty
+    s32i    a8, a9, 0
+2:
+    beqz    a10, .Lhrx_ret
+    mov     a12, a10
+    movi    a10, 6                  /* CID = SMP */
+    movi    a11, g_s3_l2_tx_buf
+    call8   s3_hci_send_l2cap
+    retw.n
+
+/* L2CAP CID 0x0005: LE Signaling (accept Connection Parameter Update Req 0x12) */
+.Ll2_sig:
+    bltui   a4, 4, .Lhrx_ret
+    movi    a7, g_s3_l2_rx_buf
+    l8ui    a8, a7, 0
+    movi    a9, 0x12
+    bne     a8, a9, .Lhrx_ret
+    l8ui    a9, a7, 1               /* identifier */
+    movi    a8, g_s3_l2_tx_buf
+    movi    a7, 0x13; s8i a7, a8, 0 /* Conn Param Update Rsp */
+    s8i     a9, a8, 1               /* identifier */
+    movi    a7, 2;    s8i a7, a8, 2 /* len = 2 */
+    movi    a7, 0;    s8i a7, a8, 3
+    s8i     a7, a8, 4               /* result = 0 (Accepted) */
+    s8i     a7, a8, 5
+    movi    a10, 5
+    movi    a11, g_s3_l2_tx_buf
+    movi    a12, 6
+    call8   s3_hci_send_l2cap
+.Lhrx_ret:
+    retw.n
+    .size s3_hci_on_rx_from_ctrl, .-s3_hci_on_rx_from_ctrl
+
+/* ============================================================================
+ * Public HAL BLE API (ARM sd_ble_* parity)
+ * ============================================================================ */
+    .section .text.hal_ble_api, "ax", @progbits
+    .align 4
+    .literal_position
+
+/* _s3_txq_drain(): emit queued NUS TX frames as ATT Notifications if credits & CCCD allow */
+_s3_txq_drain:
+    entry   sp, 32
+    movi    a4, g_s3_hci_conn_valid; l32i a4, a4, 0
+    beqz    a4, .Ltxd_done
+    movi    a4, g_s3_ble_host
+    l8ui    a5, a4, BLE_OFF_AUTH
+    beqz    a5, .Ltxd_done
+    l16ui   a5, a4, BLE_OFF_CCCD
+    bbci    a5, 0, .Ltxd_done
+
+.Ltxd_loop:
+    movi    a4, g_s3_txq_count; l32i a5, a4, 0
+    beqz    a5, .Ltxd_done
+    movi    a6, g_s3_hci_tx_credits; l32i a7, a6, 0
+    beqz    a7, .Ltxd_done
+
+    movi    a6, g_s3_txq_tail; l32i a7, a6, 0
+    slli    a8, a7, 8
+    movi    a9, g_s3_txq_buf
+    add     a8, a9, a8              /* slot ptr */
+    l16ui   a12, a8, 0              /* frame len */
+
+    /* Advance tail & count BEFORE sending */
+    addi    a7, a7, 1
+    extui   a7, a7, 0, 3            /* & 7 */
+    s32i    a7, a6, 0
+    addi    a5, a5, -1
+    s32i    a5, a4, 0
+
+    /* Build ATT Handle Value Notification (0x1B) into g_s3_l2_tx_buf */
+    movi    a10, g_s3_ble_host
+    addi    a11, a8, 4              /* frame payload */
+    movi    a13, g_s3_l2_tx_buf
+    movi    a14, 256
+    call8   mc_ble_build_notify
+    beqz    a10, .Ltxd_loop
+
+    mov     a12, a10
+    movi    a10, 4                  /* CID = ATT */
+    movi    a11, g_s3_l2_tx_buf
+    call8   s3_hci_send_l2cap
+    j       .Ltxd_loop
+
+.Ltxd_done:
+    retw.n
+
+/* u32 hal_ble_start(const char *node_name=a2, u32 pin=a3,
+ *                   const u8 *bonds=a4, u32 bonds_len=a5, u32 is_ota=a6) -> 1=ok, 0=err */
+    .align 4
+    .globl hal_ble_start
+    .type hal_ble_start, @function
+hal_ble_start:
+    entry   sp, 64
+    /* QEMU guard: never touch ESP32-S3 Mask ROM / BT MMIO under QEMU */
+    movi    a7, g_esp_sim_flash_ptr
+    beqz    a7, 1f
+    l32i    a7, a7, 0
+    bnez    a7, .Lhbs_fail
+1:
+    s32i    a2, sp, 0               /* node_name */
+    s32i    a3, sp, 4               /* pin */
+    s32i    a4, sp, 8               /* bonds */
+    s32i    a5, sp, 12              /* bonds_len */
+    s32i    a6, sp, 16              /* is_ota */
+
+    /* If already running, just refresh PIN + name + adv without rebooting controller */
+    movi    a7, g_s3_ble_running
+    l32i    a7, a7, 0
+    bnez    a7, .Lhbs_already
+
+    /* Reset HCI & ring state */
+    movi    a7, 0
+    movi    a8, g_s3_hci_conn_valid;  s32i a7, a8, 0
+    movi    a8, g_s3_hci_encrypted;   s32i a7, a8, 0
+    movi    a8, g_s3_adv_restart_pend; s32i a7, a8, 0
+    movi    a8, g_s3_bonds_dirty;     s32i a7, a8, 0
+    movi    a8, g_s3_l2_rx_need;      s32i a7, a8, 0
+    movi    a8, g_s3_l2_rx_pos;       s32i a7, a8, 0
+    movi    a8, g_s3_rxq_head;        s32i a7, a8, 0
+    movi    a8, g_s3_rxq_tail;        s32i a7, a8, 0
+    movi    a8, g_s3_rxq_count;       s32i a7, a8, 0
+    movi    a8, g_s3_txq_head;        s32i a7, a8, 0
+    movi    a8, g_s3_txq_tail;        s32i a7, a8, 0
+    movi    a8, g_s3_txq_count;       s32i a7, a8, 0
+    movi    a8, g_s3_hci_rx_cnt;      s32i a7, a8, 0
+    movi    a8, g_s3_hci_last_evt;    s32i a7, a8, 0
+    movi    a7, 0xFFFF
+    movi    a8, g_s3_hci_conn_handle; s32i a7, a8, 0
+    movi    a7, 4
+    movi    a8, g_s3_hci_tx_credits;  s32i a7, a8, 0
+
+    /* 1. Start ESP32-S3 Mask ROM BLE 5.0 Link Layer */
+    call8   s3_ble_ctrl_start
+    bnez    a10, .Lhbs_fail
+
+    /* 2. Init pure-ASM ATT/SMP BleHost with our Public BD_ADDR & PIN */
+    movi    a10, g_s3_ble_host
+    movi    a11, g_s3_ble_bdaddr
+    l32i    a12, sp, 4              /* pin */
+    call8   mc_ble_init
+    /* We advertise with Public BD_ADDR (type 0), so match local_addr_type = 0 */
+    movi    a7, g_s3_ble_host
+    movi    a8, 0
+    s8i     a8, a7, BLE_OFF_LOCAL_TYPE
+
+    /* Seed BleHost PRNG from hardware TRNG */
+    call8   s3_osi_rand
+    bnez    a10, 2f
+    movi    a10, 0xA5A55A5A
+2:  s32i    a10, a7, S3_BLE_OFF_PRNG
+
+    /* 3. Import persisted MCRS bonds (50B/slot: +0 addr7, +7 irk16, +23 ltk16) */
+    l32i    a4, sp, 8               /* bonds */
+    l32i    a5, sp, 12              /* bonds_len */
+    beqz    a4, .Lhbs_cfg
+.Lhbs_imp:
+    movi    a9, S3_BOND_MCRS_LEN
+    bltu    a5, a9, .Lhbs_cfg
+    l8ui    a11, a4, 0
+    extui   a11, a11, 0, 1          /* addr_type */
+    movi    a10, g_s3_ble_host
+    addi    a12, a4, 1              /* addr6 */
+    addi    a13, a4, 23             /* ltk16 */
+    addi    a14, a4, 7              /* irk16 */
+    call8   mc_ble_bond_store
+    addi    a4, a4, S3_BOND_MCRS_LEN
+    addi    a5, a5, -S3_BOND_MCRS_LEN
+    j       .Lhbs_imp
+
+.Lhbs_already:
+    /* Update PIN on existing host */
+    l32i    a10, sp, 4
+    call8   hal_ble_set_pin
+
+.Lhbs_cfg:
+    /* Set open_mode = 1 when pin == 0 */
+    l32i    a7, sp, 4
+    movi    a8, 0
+    bnez    a7, 3f
+    movi    a8, 1
+3:  movi    a9, g_s3_ble_open_mode
+    s32i    a8, a9, 0
+
+    /* 4. Build SCAN_RSP name and start 2.4 GHz BLE advertising */
+    l32i    a10, sp, 0              /* node_name */
+    l32i    a11, sp, 16             /* is_ota */
+    call8   _s3_build_srsp_name
+
+    movi    a7, g_s3_hci_conn_valid
+    l32i    a7, a7, 0
+    bnez    a7, .Lhbs_ok            /* connected: new name applies on next disconnect */
+
+    movi    a10, .Ls3_adv_data
+    movi    a11, S3_ADV_DATA_LEN
+    movi    a12, g_s3_srsp_buf
+    movi    a13, g_s3_srsp_len
+    l32i    a13, a13, 0
+    call8   s3_ble_ctrl_start_adv
+    movi    a7, g_s3_ble_last_adv_rc
+    s32i    a10, a7, 0
+    bnez    a10, .Lhbs_fail
+
+.Lhbs_ok:
+    movi    a2, 1
+    retw.n
+.Lhbs_fail:
+    movi    a2, 0
+    retw.n
+    .size hal_ble_start, .-hal_ble_start
+
+/* void hal_ble_stop(void) */
+    .align 4
+    .globl hal_ble_stop
+    .type hal_ble_stop, @function
+hal_ble_stop:
+    entry   sp, 32
+    movi    a4, g_s3_ble_running
+    l32i    a5, a4, 0
+    beqz    a5, .Lhbsp_done
+
+    /* If connected, send HCI_Disconnect (0x0406) cleanly first */
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a5, a4, 0
+    beqz    a5, 1f
+    movi    a6, g_s3_hci_conn_handle; l32i a6, a6, 0
+    movi    a7, g_s3_hci_pkt_buf
+    movi    a8, 0x01; s8i a8, a7, 0
+    movi    a8, 0x06; s8i a8, a7, 1
+    movi    a8, 0x04; s8i a8, a7, 2
+    movi    a8, 3;    s8i a8, a7, 3
+    s8i     a6, a7, 4
+    srli    a8, a6, 8; s8i a8, a7, 5
+    movi    a8, 0x13; s8i a8, a7, 6
+    mov     a10, a7
+    movi    a11, 7
+    call8   s3_ble_ctrl_send_hci
+    call8   s3_ble_ctrl_poll
+1:
+    call8   s3_ble_ctrl_stop_adv
+    call8   s3_ble_ctrl_stop
+    movi    a4, 0
+    movi    a5, g_s3_hci_conn_valid;  s32i a4, a5, 0
+    movi    a5, g_s3_hci_encrypted;   s32i a4, a5, 0
+    movi    a5, g_s3_adv_restart_pend; s32i a4, a5, 0
+.Lhbsp_done:
+    retw.n
+    .size hal_ble_stop, .-hal_ble_stop
+
+/* void hal_ble_poll(u32 now_ms=a2) */
+    .align 4
+    .globl hal_ble_poll
+    .type hal_ble_poll, @function
+hal_ble_poll:
+    entry   sp, 32
+    movi    a4, g_s3_ble_running
+    l32i    a4, a4, 0
+    beqz    a4, .Lhbp_done
+
+    movi    a4, g_s3_ble_now_ms
+    s32i    a2, a4, 0
+
+    /* 1. Pump Mask ROM RWIP scheduler (processes IRQs, RX ACL, HCI events) */
+    call8   s3_ble_ctrl_poll
+
+    /* 2. Restart advertising if a disconnect occurred */
+    movi    a4, g_s3_adv_restart_pend
+    l32i    a5, a4, 0
+    beqz    a5, 1f
+    movi    a6, 0
+    s32i    a6, a4, 0
+    movi    a6, g_s3_hci_conn_valid
+    l32i    a6, a6, 0
+    bnez    a6, 1f
+    movi    a10, .Ls3_adv_data
+    movi    a11, S3_ADV_DATA_LEN
+    movi    a12, g_s3_srsp_buf
+    movi    a13, g_s3_srsp_len
+    l32i    a13, a13, 0
+    call8   s3_ble_ctrl_start_adv
+    movi    a6, g_s3_ble_last_adv_rc
+    s32i    a10, a6, 0
+1:
+    /* 3. Drain queued NUS TX notifications & pump scheduler once more if queued */
+    call8   _s3_txq_drain
+    movi    a4, g_s3_ble_sched_pend
+    l32i    a4, a4, 0
+    beqz    a4, .Lhbp_done
+    call8   s3_ble_ctrl_poll
+.Lhbp_done:
+    retw.n
+    .size hal_ble_poll, .-hal_ble_poll
+
+/* u32 hal_ble_recv_frame(u8 *out_buf=a2, u32 max_len=a3) -> u32 len (0 if empty) */
+    .align 4
+    .globl hal_ble_recv_frame
+    .type hal_ble_recv_frame, @function
+hal_ble_recv_frame:
+    entry   sp, 32
+    movi    a4, g_s3_rxq_count
+    l32i    a5, a4, 0
+    beqz    a5, .Lhbr_empty
+    movi    a6, g_s3_rxq_tail
+    l32i    a7, a6, 0
+    slli    a8, a7, 8
+    movi    a9, g_s3_rxq_buf
+    add     a8, a9, a8
+    l16ui   a9, a8, 0               /* stored len */
+    bltu    a9, a3, 1f
+    mov     a9, a3
+1:  mov     a3, a9                  /* preserve len in a3 across call8! */
+    mov     a10, a2
+    addi    a11, a8, 4
+    mov     a12, a3
+    call8   _s3_memcpy
+
+    addi    a7, a7, 1
+    extui   a7, a7, 0, 2            /* & 3 */
+    s32i    a7, a6, 0
+    addi    a5, a5, -1
+    s32i    a5, a4, 0
+    mov     a2, a3
+    retw.n
+.Lhbr_empty:
+    movi    a2, 0
+    retw.n
+    .size hal_ble_recv_frame, .-hal_ble_recv_frame
+
+/* u32 hal_ble_send_frame(const u8 *buf=a2, u32 len=a3) -> 1=queued, 0=dropped */
+    .align 4
+    .globl hal_ble_send_frame
+    .type hal_ble_send_frame, @function
+hal_ble_send_frame:
+    entry   sp, 32
+    beqz    a3, .Lhbsf_drop
+    movi    a4, S3_BLE_MAX_PAYLOAD
+    bltu    a4, a3, .Lhbsf_drop
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    beqz    a4, .Lhbsf_drop
+
+    movi    a4, g_s3_txq_count
+    l32i    a5, a4, 0
+    bgeui   a5, S3_TXQ_SLOTS, .Lhbsf_drop
+    movi    a6, g_s3_txq_head
+    l32i    a7, a6, 0
+    slli    a8, a7, 8
+    movi    a9, g_s3_txq_buf
+    add     a8, a9, a8
+    s16i    a3, a8, 0
+    addi    a7, a7, 1
+    extui   a7, a7, 0, 3            /* & 7 */
+    s32i    a7, a6, 0
+    addi    a5, a5, 1
+    s32i    a5, a4, 0
+
+    addi    a10, a8, 4
+    mov     a11, a2
+    mov     a12, a3
+    call8   _s3_memcpy
+
+    call8   _s3_txq_drain
+    movi    a2, 1
+    retw.n
+.Lhbsf_drop:
+    movi    a2, 0
+    retw.n
+    .size hal_ble_send_frame, .-hal_ble_send_frame
+
+/* u32 hal_ble_tx_has_room(void) -> 1 if room (or disconnected), 0 if full */
+    .align 4
+    .globl hal_ble_tx_has_room
+    .type hal_ble_tx_has_room, @function
+hal_ble_tx_has_room:
+    entry   sp, 16
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    beqz    a4, 1f
+    movi    a4, g_s3_txq_count
+    l32i    a4, a4, 0
+    bgeui   a4, S3_TXQ_SLOTS, 2f
+1:  movi    a2, 1
+    retw.n
+2:  movi    a2, 0
+    retw.n
+    .size hal_ble_tx_has_room, .-hal_ble_tx_has_room
+
+/* u32 hal_ble_is_connected(void) -> 0 or 1 */
+    .align 4
+    .globl hal_ble_is_connected
+    .type hal_ble_is_connected, @function
+hal_ble_is_connected:
+    entry   sp, 16
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a2, a4, 0
+    retw.n
+    .size hal_ble_is_connected, .-hal_ble_is_connected
+
+/* void hal_ble_set_pin(u32 pin=a2) */
+    .align 4
+    .globl hal_ble_set_pin
+    .type hal_ble_set_pin, @function
+hal_ble_set_pin:
+    entry   sp, 16
+    movi    a4, g_s3_ble_host
+    s32i    a2, a4, BLE_OFF_PASSKEY
+    movi    a5, 0
+    bnez    a2, 1f
+    movi    a5, 1
+1:  movi    a4, g_s3_ble_open_mode
+    s32i    a5, a4, 0
+    retw.n
+    .size hal_ble_set_pin, .-hal_ble_set_pin
+
+/* void hal_ble_update_name(const char *node_name=a2, u32 is_ota=a3) */
+    .align 4
+    .globl hal_ble_update_name
+    .type hal_ble_update_name, @function
+hal_ble_update_name:
+    entry   sp, 32
+    mov     a10, a2
+    mov     a11, a3
+    call8   _s3_build_srsp_name
+    movi    a4, g_s3_ble_running
+    l32i    a4, a4, 0
+    beqz    a4, 1f
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    bnez    a4, 1f
+    movi    a10, .Ls3_adv_data
+    movi    a11, S3_ADV_DATA_LEN
+    movi    a12, g_s3_srsp_buf
+    movi    a13, g_s3_srsp_len
+    l32i    a13, a13, 0
+    call8   s3_ble_ctrl_start_adv
+    movi    a4, g_s3_ble_last_adv_rc
+    s32i    a10, a4, 0
+1:  retw.n
+    .size hal_ble_update_name, .-hal_ble_update_name
+
+/* u32 hal_ble_take_bonds_dirty(const u8 **out_ptr=a2) -> byte_len (0 if clean) */
+    .align 4
+    .globl hal_ble_take_bonds_dirty
+    .type hal_ble_take_bonds_dirty, @function
+hal_ble_take_bonds_dirty:
+    entry   sp, 32
+    movi    a4, g_s3_bonds_dirty
+    l32i    a5, a4, 0
+    beqz    a5, .Lhtbd_none
+    movi    a5, 0
+    s32i    a5, a4, 0
+
+    /* Pack valid BleHost bond slots into MCRS 50B format in g_s3_bonds_export */
+    movi    a4, g_s3_ble_host
+    movi    a5, S3_BLE_OFF_BONDS
+    add     a4, a4, a5              /* src slot */
+    movi    a5, g_s3_bonds_export   /* dst */
+    movi    a6, 0                   /* slot idx 0..3 */
+    movi    a7, 0                   /* out bytes */
+.Lhtbd_lp:
+    bgeui   a6, 4, .Lhtbd_done
+    l8ui    a8, a4, BOND_OFF_VALID
+    beqz    a8, .Lhtbd_next
+    /* Zero 50B entry */
+    movi    a8, 0
+    movi    a9, 0
+    movi    a11, S3_BOND_MCRS_LEN
+1:  add     a10, a5, a8; s8i a9, a10, 0
+    addi    a8, a8, 1
+    bltu    a8, a11, 1b
+    /* +0 addr_type, +1..6 addr, +7..22 irk, +23..38 ltk */
+    l8ui    a8, a4, BOND_OFF_ADDR_TYPE
+    s8i     a8, a5, 0
+    addi    a10, a5, 1;  addi a11, a4, BOND_OFF_ADDR; movi a12, 6;  call8 _s3_memcpy
+    addi    a10, a5, 7;  addi a11, a4, BOND_OFF_IRK;  movi a12, 16; call8 _s3_memcpy
+    addi    a10, a5, 23; addi a11, a4, BOND_OFF_LTK;  movi a12, 16; call8 _s3_memcpy
+    addi    a5, a5, S3_BOND_MCRS_LEN
+    addi    a7, a7, S3_BOND_MCRS_LEN
+.Lhtbd_next:
+    addi    a4, a4, BLE_BOND_STRIDE
+    addi    a6, a6, 1
+    j       .Lhtbd_lp
+
+.Lhtbd_done:
+    movi    a5, g_s3_bonds_export
+    s32i    a5, a2, 0
+    mov     a2, a7
+    retw.n
+.Lhtbd_none:
+    movi    a2, 0
+    retw.n
+    .size hal_ble_take_bonds_dirty, .-hal_ble_take_bonds_dirty
+
+/* void hal_ble_diag(u32 *out4=a2)
+ *   out[0] = diag_stage (1..8)
+ *   out[1] = adv_active | (conn_valid<<8) | (encrypted<<16) | (last_adv_rc<<24)
+ *   out[2] = hci_rx_cnt
+ *   out[3] = hci_last_evt */
+    .align 4
+    .globl hal_ble_diag
+    .type hal_ble_diag, @function
+hal_ble_diag:
+    entry   sp, 16
+    /* out[0] = RWBLECNTL (0x60031000) or diag_stage if not running */
+    movi    a4, g_s3_ble_running; l32i a5, a4, 0
+    beqz    a5, 1f
+    movi    a4, g_s3_ble_diag_stage; l32i a5, a4, 0; s32i a5, a2, 0
+    movi    a4, g_s3_ble_adv_active; l32i a5, a4, 0
+    movi    a4, g_s3_hci_conn_valid; l32i a6, a4, 0; slli a6, a6, 8; or a5, a5, a6
+    movi    a4, g_s3_hci_encrypted;  l32i a6, a4, 0; slli a6, a6, 16; or a5, a5, a6
+    movi    a4, g_s3_ble_last_adv_rc; l32i a6, a4, 0; slli a6, a6, 24; or a5, a5, a6
+    s32i    a5, a2, 4
+    movi    a4, g_s3_hci_rx_cnt;     l32i a5, a4, 0
+    slli    a5, a5, 16
+    movi    a4, g_xt_irq_cnt;        l32i a6, a4, 0
+    extui   a6, a6, 0, 16
+    or      a5, a5, a6
+    s32i    a5, a2, 8
+    movi    a4, g_s3_hci_last_evt;   l32i a5, a4, 0; s32i a5, a2, 12
+    retw.n
+1:  movi    a4, g_s3_ble_diag_stage; l32i a5, a4, 0; s32i a5, a2, 0
+    movi    a5, 0; s32i a5, a2, 4; s32i a5, a2, 8; s32i a5, a2, 12
+    retw.n
+    .size hal_ble_diag, .-hal_ble_diag

@@ -741,7 +741,7 @@ app_main:
     bl      mc_log_append_safe
 
 .Lcomp_id_ready:
-    /* Restore persisted UI/GPS preferences ("MCUI") from non-destructive pair 0x8C000/0x8D000 */
+    /* Restore persisted UI/GPS/TZ preferences ("MCUI" v1/v2) from non-destructive pair 0x8C000/0x8D000 */
     ldr     r0, =g_nrf_sim_flash_ptr
     ldr     r0, [r0]
     cmp     r0, #0
@@ -756,23 +756,51 @@ app_main:
     bl      mc_storage_load_pair_safe
     cmp     r0, #6
     blt     1f
+    mov     r3, r0                  /* r3 = loaded len */
     ldr     r0, [sp, #8]
     ldr     r1, =UI_PREFS_MAGIC
     cmp     r0, r1
     bne     1f
-    ldrb    r0, [sp, #12]           /* version */
-    cmp     r0, #1
-    bne     1f
-    ldrb    r0, [sp, #13]           /* gps_en (0/1) */
-    ands    r0, r0, #1
-    ldr     r1, =g_comp_gps_en
-    strb    r0, [r1]
-    ldr     r1, =g_ui_gps_valid
-    cmp     r0, #0
+    ldrb    r2, [sp, #12]           /* version (1 or 2) */
+    cmp     r2, #1
+    blo     1f
+    cmp     r2, #2
+    bhi     1f
+    ldrb    r0, [sp, #13]           /* flags: b0=gps_en, b1=show_clk, b2..3=screen */
+    ands    r1, r0, #1
+    ldr     r12, =g_comp_gps_en
+    strb    r1, [r12]
+    ldr     r12, =g_ui_gps_valid
+    cmp     r1, #0
     ite     eq
-    moveq   r2, #0xFF
-    movne   r2, #0
-    strb    r2, [r1]
+    moveq   r1, #0xFF
+    movne   r1, #0
+    strb    r1, [r12]
+    cmp     r2, #2
+    blo     1f
+    cmp     r3, #7
+    blt     1f
+    ubfx    r1, r0, #1, #1
+    ldr     r12, =g_comp_ui_show_clock
+    strb    r1, [r12]
+    ubfx    r1, r0, #2, #2
+    cmp     r1, #2
+    bhi     2f
+    ldr     r12, =g_comp_screen_mode
+    strb    r1, [r12]
+    ldr     r12, =g_comp_screen_dirty
+    movs    r1, #1
+    strb    r1, [r12]
+2:  ldrsb   r0, [sp, #14]           /* tz_quarter_hrs (i8, -48..+56) */
+    cmn     r0, #48
+    blt     1f
+    cmp     r0, #56
+    bgt     1f
+    strb    r0, [r4, #NODE_OFF_TZ_QUARTER_HRS]
+    movw    r1, #900
+    mul     r0, r0, r1
+    ldr     r12, =g_comp_tz_sec
+    str     r0, [r12]
 1:  add     sp, sp, #16
 .Lcomp_after_gps_nv:
 
@@ -1022,7 +1050,7 @@ app_main:
     bl      mc_storage_save_pair_safe
 2:  add     sp, sp, #16
 
-    /* Persist GPS enabled/disabled state to non-destructive flash pair 0x8C000/0x8D000 */
+    /* Persist UI/GPS/TZ preferences ("MCUI" v2) to non-destructive flash pair 0x8C000/0x8D000 */
     ldr     r0, =g_comp_gps_dirty
     ldrb    r1, [r0]
     cmp     r1, #0
@@ -1036,14 +1064,24 @@ app_main:
     sub     sp, sp, #16
     ldr     r0, =UI_PREFS_MAGIC
     str     r0, [sp, #8]
-    movs    r0, #1                  /* version = 1 */
+    movs    r0, #2                  /* version = 2 */
     strb    r0, [sp, #12]
     ldr     r1, =g_comp_gps_en
     ldrb    r0, [r1]
     ands    r0, r0, #1
+    ldr     r1, =g_comp_ui_show_clock
+    ldrb    r2, [r1]
+    ands    r2, r2, #1
+    orr     r0, r0, r2, lsl #1
+    ldr     r1, =g_comp_screen_mode
+    ldrb    r2, [r1]
+    ands    r2, r2, #3
+    orr     r0, r0, r2, lsl #2
     strb    r0, [sp, #13]
+    ldrb    r0, [r4, #NODE_OFF_TZ_QUARTER_HRS]
+    strb    r0, [sp, #14]
     movs    r0, #0
-    strh    r0, [sp, #14]
+    strb    r0, [sp, #15]
     movs    r0, #8
     str     r0, [sp, #0]
     ldr     r0, =g_app_flash_ops

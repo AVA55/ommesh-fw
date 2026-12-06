@@ -127,6 +127,7 @@ g_sign_total:           .word 0
 g_sign_len:             .word 0
 g_sign_buf:             .space COMP_SIGN_MAX
 
+    .global g_comp_pin
 g_comp_pin:             .word 0
 g_comp_manual_add:      .byte 0
 g_comp_telem_mode:      .byte 0

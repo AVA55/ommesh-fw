@@ -7,6 +7,7 @@
 
 .weak g_comp_tz_sec
 .weak g_comp_ts_dirty
+.weak g_comp_gps_dirty
 .weak mc_v119_gps_cli
 .weak mc_cli_ext
 
@@ -859,7 +860,11 @@ mc_v119_cli_ext:
     beqz    t1, 3f
     li      t2, 1
     sb      t2, 0(t1)
-3:  la      a0, .Ls_v19_ok
+3:  la      t1, g_comp_gps_dirty
+    beqz    t1, 4f
+    li      t2, 1
+    sb      t2, 0(t1)
+4:  la      a0, .Ls_v19_ok
     call    .Lv19_puts
     j       .Lv19_ret
 1:  la      a0, .Ls_v19_err_tz

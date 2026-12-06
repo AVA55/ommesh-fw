@@ -69,6 +69,7 @@
 
     .weak hal_cpu_set_xtal40
     .weak hal_cpu_set_pll80
+    .weak g_s3_ble_running
 
 /* --- Static DMA Descriptor Ring & Buffers in DRAM (.bss) --- */
     .section .bss.wifi_s3_dma, "aw", @nobits
@@ -88,7 +89,12 @@ g_s3_rx_idx:
     .space 4
 g_s3_wifi_up:
     .space 4
+    .globl g_s3_phy_funs
+    .globl g_s3_phy_param
+    .globl g_s3_phy_up
 g_s3_phy_funs:
+    .space 4
+g_s3_phy_up:
     .space 4
 g_s3_trace:
     .space 24
@@ -331,6 +337,8 @@ hal_wifi_set_bssid:
 /* ============================================================================
  * void hal_wifi_set_channel(u32 ch)
  * ============================================================================ */
+    .weak g_s3_ble_running
+
     .section .text.hal_wifi_set_channel, "ax", @progbits
     .align 4
     .literal_position
@@ -340,7 +348,13 @@ hal_wifi_set_channel:
     /* a2 = ch (1..13). Tunes RFPLL via rom_i2c_writeReg(99, 1, reg, val)
      * + rom_set_chan_reg(ch, 0). Uses xt_udiv32 (zero quos/quou). */
     entry   sp, 48
-    bnez    a2, .Ls3c_hi
+    /* Do not clobber 2.4 GHz RFPLL while native BLE controller owns the radio */
+    movi    a4, g_s3_ble_running
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    beqz    a4, 1f
+    retw.n
+1:  bnez    a2, .Ls3c_hi
     movi    a2, 1
 .Ls3c_hi:
     movi    a3, 13
@@ -493,16 +507,21 @@ hal_wifi_set_channel:
     .size hal_wifi_set_channel, .-hal_wifi_set_channel
 
 /* ============================================================================
- * i32 hal_wifi_init(const u8 *mac6)
+ * void hal_s3_phy_bringup(void)
+ *   Shared ESP32-S3 2.4 GHz RF/PHY/BBPLL/PBUS/AGC bring-up (idempotent via
+ *   g_s3_phy_up so Wi-Fi and BLE can share the 2.4 GHz front-end cleanly).
  * ============================================================================ */
-    .section .text.hal_wifi_init, "ax", @progbits
+    .section .text.hal_s3_phy_bringup, "ax", @progbits
     .align 4
     .literal_position
-    .globl hal_wifi_init
-    .type hal_wifi_init, @function
-hal_wifi_init:
+    .globl hal_s3_phy_bringup
+    .type hal_s3_phy_bringup, @function
+hal_s3_phy_bringup:
     entry   sp, 32
-    /* Ensure CPU/APB is at 80 MHz PLL before initializing Wi-Fi WMAC/PHY */
+    movi    a4, g_s3_phy_up
+    l32i    a5, a4, 0
+    bnez    a5, .Ls3phy_ret
+    /* Ensure CPU/APB is at 80 MHz PLL before initializing 2.4 GHz PHY */
     movi    a8, hal_cpu_set_pll80
     beqz    a8, 1f
     callx8  a8
@@ -808,11 +827,11 @@ hal_wifi_init:
     movi    a8, 83
     bltu    a4, a8, .Ls3i_gain
 
-    /* rom_set_tx_gain_mem: populate 16 Wi-Fi TX gain entries (pa=0x7F, bb=0xA0, dig=-7, dc=0x100)
-     * via g_phyFuns[44] (rom_write_gain_mem) starting at base = (REG32(0x60006000) >> 18) & 0xFF */
+    /* rom_set_tx_gain_mem: populate 16 Wi-Fi (base+0..15) + 16 BT/BLE (base+16..31) TX gain entries
+     * (pa=0x7F, bb=0xA0, dig=-7, dc=0x100) via g_phyFuns[44] (rom_write_gain_mem) */
     movi    a4, 0x60006000; l32i a4, a4, 0
     extui   a4, a4, 18, 8                   /* base index (160) */
-    addi    a5, a4, 16                      /* end index (176) */
+    addi    a5, a4, 32                      /* end index (192 = Wi-Fi 160..175 + BT/BLE 176..191) */
     l32i    a6, a7, 44                      /* rom_write_gain_mem */
 .Ls3i_txg:
     movi    a10, 0x0FF00804                 /* pa=0x7F<<21 | dc0=0x100<<12 | dc1=0x100<<3 | dc2>>6 */
@@ -887,6 +906,40 @@ hal_wifi_init:
     movi    a5, 0x36C052ED; s32i a5, a4, 0; memw
     movi    a10, 5; movi a8, ROM_S3_ETS_DELAY_US; callx8 a8
     movi    a5, 0x364052ED; s32i a5, a4, 0; memw
+    movi    a4, g_s3_phy_up
+    movi    a5, 1
+    s32i    a5, a4, 0
+.Ls3phy_ret:
+    retw.n
+    .size hal_s3_phy_bringup, .-hal_s3_phy_bringup
+
+/* ============================================================================
+ * i32 hal_wifi_init(const u8 *mac6)
+ * ============================================================================ */
+    .section .text.hal_wifi_init, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl hal_wifi_init
+    .type hal_wifi_init, @function
+hal_wifi_init:
+    entry   sp, 32
+    /* Do not steal 2.4 GHz RF/coex arbiter while native BLE is active */
+    movi    a4, g_s3_ble_running
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    beqz    a4, 1f
+    movi    a2, 0
+    retw.n
+1:  call8   hal_s3_phy_bringup
+
+    /* Release any forced BT coex RF arbiter override & re-enable Wi-Fi PHY route */
+    movi    a4, 0x600350B0
+    l32i    a5, a4, 0; movi a6, 0x20FFFFFF; and a5, a5, a6; s32i a5, a4, 0
+    movi    a4, 0x60035100
+    l32i    a5, a4, 0; and a5, a5, a6; s32i a5, a4, 0
+    movi    a4, 0x6002600C
+    l32i    a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
+    memw
 
     /* 2b. Wake WMAC hardware clock/power domain (hal_init: 0x60033D14 |= 2, wait bit 0) */
     movi    a4, 0x60033D14
@@ -1310,6 +1363,11 @@ hal_wifi_rf_sleep:
     entry   sp, 32
     movi    a4, g_s3_wifi_up; l32i a4, a4, 0
     beqz    a4, .Ls3slp_done
+    movi    a4, g_s3_ble_running
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Ls3slp_done
+1:
     /* Wait briefly for any in-flight TXQ0 frame (e.g. Null-Data PM=1) */
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP0)
     movi    a9, 0xC0000000

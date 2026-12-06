@@ -1190,6 +1190,8 @@ mc_companion_handle_frame:
     movi    a10, g_comp_screen_dirty
     movi    a13, 1
     s8i     a13, a10, 0
+    movi    a10, g_comp_gps_dirty
+    s8i     a13, a10, 0
     j       .Lcmd_ok
 
 .Lscv_raw:
@@ -1688,6 +1690,7 @@ mc_companion_handle_frame:
     movi    a10, '0'; bne a8, a10, 1f; movi a9, 0
 1:  movi    a10, g_comp_ui_show_clock; s8i a9, a10, 0
     movi    a10, g_comp_ts_dirty; movi a12, 1; s8i a12, a10, 0
+    movi    a10, g_comp_gps_dirty; s8i a12, a10, 0
     movi    a11, .Lcli_now_1; bnez a9, .Lrcli_emit
     movi    a11, .Lcli_now_0; j .Lrcli_emit
 
@@ -1723,6 +1726,7 @@ mc_companion_handle_frame:
     movi    a10, 2
 3:  movi    a8, g_comp_screen_mode;  s8i a10, a8, 0
     movi    a8, g_comp_screen_dirty; movi a9, 1; s8i a9, a8, 0
+    movi    a8, g_comp_gps_dirty; s8i a9, a8, 0
 4:  movi    a11, .Lcli_ok; j .Lrcli_emit
 
 .Lrcli_chk_v119:

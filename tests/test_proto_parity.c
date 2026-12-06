@@ -67,6 +67,7 @@ extern u8  g_ui_ota_src[];
 extern u8  g_comp_screen_mode;
 extern u8  g_comp_screen_dirty;
 extern u8  g_comp_ts_dirty;
+extern u8  g_comp_gps_dirty;
 extern u8  g_comp_gps_en;
 extern u8  g_rptr_screen_mode;
 u8 g_ui_gps_valid;
@@ -1275,25 +1276,31 @@ static void test_11_v119_packet3_cli_and_tz(void) {
     CHECK_EQ(g_comp_ble_name[0], 0u, "t11_ble_cleared");
 
     /* 4. #3610 + #3617 fractional tz.offset (.5, .25, .75, negative, range check) */
+    g_comp_gps_dirty = 0;
     memcpy(cmd + 1, "set tz.offset 5.75", 18);
     n = send_cmd(t_node_a, cmd, 19);
     CHECK_MEM(t_out + 4, "OK", 2, "t11_tz_575_ok");
     CHECK_EQ((u32)g_comp_tz_sec, 20700u, "t11_tz_575_sec"); /* 5.75 * 3600 = 20700 */
+    CHECK_EQ((u32)g_comp_gps_dirty, 1u, "t11_tz_575_dirty");
     memcpy(cmd + 1, "get tz.offset", 13);
     n = send_cmd(t_node_a, cmd, 14);
     CHECK_MEM(t_out + 4, "> 5.75", 6, "t11_tz_get_575");
 
+    g_comp_gps_dirty = 0;
     memcpy(cmd + 1, "set tz.offset -3.5", 18);
     n = send_cmd(t_node_a, cmd, 19);
     CHECK_MEM(t_out + 4, "OK", 2, "t11_tz_m35_ok");
     CHECK_EQ(g_comp_tz_sec, -12600, "t11_tz_m35_sec");
+    CHECK_EQ((u32)g_comp_gps_dirty, 1u, "t11_tz_m35_dirty");
     memcpy(cmd + 1, "get tz.offset", 13);
     n = send_cmd(t_node_a, cmd, 14);
     CHECK_MEM(t_out + 4, "> -3.5", 6, "t11_tz_get_m35");
 
+    g_comp_gps_dirty = 0;
     memcpy(cmd + 1, "set tz.offset 15", 16);
     n = send_cmd(t_node_a, cmd, 17);
     CHECK_MEM(t_out + 4, "Error", 5, "t11_tz_oob");
+    CHECK_EQ((u32)g_comp_gps_dirty, 0u, "t11_tz_oob_clean");
 
     g_comp_tz_sec = 0;
     t_pass("v119_packet3_advert_loc_adc_ble_name_and_tz");
@@ -1644,12 +1651,16 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     CHECK_MEM(cres, "> listen", 8, "t13_comp_gts");
     n = run_comp_cli(t_node_a, "get time.status", cres, sizeof(cres));
     CHECK(n >= 10u && memcmp(cres, "> ", 2) == 0, "t13_comp_gtst");
+    g_comp_gps_dirty = 0;
     n = run_comp_cli(t_node_a, "set ui.show_clock 1", cres, sizeof(cres));
     CHECK_MEM(cres, "> now 1", 7, "t13_comp_ssclk");
+    CHECK_EQ((u32)g_comp_gps_dirty, 1u, "t13_comp_ssclk_dirty");
     n = run_comp_cli(t_node_a, "get ui.show_clock", cres, sizeof(cres));
     CHECK_MEM(cres, "> 1", 3, "t13_comp_gsclk");
+    g_comp_gps_dirty = 0;
     n = run_comp_cli(t_node_a, "set screen manual", cres, sizeof(cres));
     CHECK_MEM(cres, "OK", 2, "t13_comp_sscr");
+    CHECK_EQ((u32)g_comp_gps_dirty, 1u, "t13_comp_sscr_dirty");
     n = run_comp_cli(t_node_a, "get screen", cres, sizeof(cres));
     CHECK_MEM(cres, "> manual", 8, "t13_comp_gscr");
     n = run_comp_cli(t_node_a, "set name CompCLI", cres, sizeof(cres));

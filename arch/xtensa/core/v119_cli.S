@@ -12,6 +12,7 @@
 
     .weak g_comp_tz_sec
     .weak g_comp_ts_dirty
+    .weak g_comp_gps_dirty
     .weak mc_v119_gps_cli
     .weak mc_cli_ext
 
@@ -989,7 +990,11 @@ mc_v119_cli_ext:
     beqz    a9, 3f
     movi    a10, 1
     s8i     a10, a9, 0
-3:  j       .Lxv19_ret_ok
+3:  movi    a9, g_comp_gps_dirty
+    beqz    a9, 4f
+    movi    a10, 1
+    s8i     a10, a9, 0
+4:  j       .Lxv19_ret_ok
 1:  movi    a13, .Ls_v19_err_tz
     j       .Lxv19_ret_cstr
 

@@ -253,11 +253,13 @@ g_ui_gps_valid:     .byte 0
     lw      t0, 0(t1)
     li      t2, 0x4955434D          /* "MCUI" LE */
     bne     t0, t2, .Lcp_after_gps_nv
-    lbu     t0, 4(t1)
+    lbu     t4, 4(t1)               /* version (1 or 2) */
     li      t2, 1
-    bne     t0, t2, .Lcp_after_gps_nv
-    lbu     t0, 5(t1)
-    andi    t0, t0, 1
+    bltu    t4, t2, .Lcp_after_gps_nv
+    li      t2, 2
+    bgtu    t4, t2, .Lcp_after_gps_nv
+    lbu     t6, 5(t1)
+    andi    t0, t6, 1
     la      t2, g_comp_gps_en
     sb      t0, 0(t2)
     la      t2, g_ui_gps_valid
@@ -265,6 +267,33 @@ g_ui_gps_valid:     .byte 0
     beqz    t0, 1f
     li      t3, 0
 1:  sb      t3, 0(t2)
+    li      t2, 2
+    bltu    t4, t2, .Lcp_after_gps_nv
+    li      t2, 7
+    blt     a0, t2, .Lcp_after_gps_nv
+    srli    t0, t6, 1
+    andi    t0, t0, 1
+    la      t2, g_comp_ui_show_clock
+    sb      t0, 0(t2)
+    srli    t0, t6, 2
+    andi    t0, t0, 3
+    li      t2, 2
+    bgtu    t0, t2, 2f
+    la      t2, g_comp_screen_mode
+    sb      t0, 0(t2)
+    la      t2, g_comp_screen_dirty
+    li      t3, 1
+    sb      t3, 0(t2)
+2:  lb      t0, 6(t1)               /* tz_quarter_hrs (i8, -48..+56) */
+    li      t2, -48
+    blt     t0, t2, .Lcp_after_gps_nv
+    li      t2, 56
+    bgt     t0, t2, .Lcp_after_gps_nv
+    sb      t0, NODE_OFF_TZ_QUARTER_HRS(s0)
+    li      t2, 900
+    mul     t0, t0, t2
+    la      t2, g_comp_tz_sec
+    sw      t0, 0(t2)
 .Lcp_after_gps_nv:
     mv      a0, t5
     beqz    a0, .Lcp_try_lfs
@@ -821,7 +850,7 @@ app_main:
     call    mc_ui_render
 
 .Lcmp_chk_sec:
-    /* Persist GPS enabled/disabled state if dirty */
+    /* Persist UI/GPS/TZ preferences ("MCUI" v2) if dirty */
     la      t0, g_comp_gps_dirty
     lbu     t1, 0(t0)
     beqz    t1, .Lcmp_after_gps_save
@@ -839,13 +868,25 @@ app_main:
     la      a3, .Lcmp_gps_nv
     li      t0, 0x4955434D          /* "MCUI" LE */
     sw      t0, 0(a3)
-    li      t0, 1
+    li      t0, 2                   /* version = 2 */
     sb      t0, 4(a3)
     la      t2, g_comp_gps_en
     lbu     t0, 0(t2)
     andi    t0, t0, 1
+    la      t2, g_comp_ui_show_clock
+    lbu     t3, 0(t2)
+    andi    t3, t3, 1
+    slli    t3, t3, 1
+    or      t0, t0, t3
+    la      t2, g_comp_screen_mode
+    lbu     t3, 0(t2)
+    andi    t3, t3, 3
+    slli    t3, t3, 2
+    or      t0, t0, t3
     sb      t0, 5(a3)
-    sh      zero, 6(a3)
+    lbu     t0, NODE_OFF_TZ_QUARTER_HRS(s0)
+    sb      t0, 6(a3)
+    sb      zero, 7(a3)
     la      a0, g_esp_flash_ops
     li      t3, 0xC000
     add     a1, t1, t3

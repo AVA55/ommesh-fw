@@ -729,6 +729,7 @@ mc_ble_handle_att:
     s32i    a7, sp, 64
 
     beqi    a7, ATT_OP_EXCHANGE_MTU_REQ, .Latt_mtu
+    beqi    a7, ATT_OP_FIND_BY_TYPE_REQ, .Latt_find_type
     beqi    a7, ATT_OP_READ_BY_GROUP_REQ, .Latt_rbg
     beqi    a7, ATT_OP_READ_BY_TYPE_REQ, .Latt_rbt
     beqi    a7, ATT_OP_FIND_INFO_REQ, .Latt_find_info
@@ -776,6 +777,92 @@ mc_ble_handle_att:
     s8i     a8, a5, 2
     movi    a2, 3
     retw.n
+
+/* --- FIND_BY_TYPE_VALUE_REQ (0x06) --- */
+.Latt_find_type:
+    movi    a8, 7
+    bgeu    a4, a8, .Latt_fbt_hdr
+    movi    a8, 0
+    movi    a9, ATT_ERR_INVALID_PDU
+    j       .Latt_send_err
+.Latt_fbt_hdr:
+    l8ui    a8, a3, 1
+    l8ui    a9, a3, 2
+    slli    a9, a9, 8
+    or      a8, a8, a9              /* start */
+    l8ui    a9, a3, 3
+    l8ui    a10, a3, 4
+    slli    a10, a10, 8
+    or      a9, a9, a10             /* end */
+    beqz    a8, .Latt_fbt_badh
+    bltu    a9, a8, .Latt_fbt_badh
+    s32i    a8, sp, 44              /* start */
+    s32i    a9, sp, 48              /* end */
+    /* Only Primary Service (0x2800) attribute type can match */
+    l8ui    a10, a3, 5
+    bnez    a10, .Latt_fbt_nf
+    l8ui    a10, a3, 6
+    movi    a11, 0x28
+    bne     a10, a11, .Latt_fbt_nf
+    addi    a10, a4, -7             /* val_len */
+    beqi    a10, 2, .Latt_fbt_u16
+    movi    a11, 16
+    beq     a10, a11, .Latt_fbt_u128
+    j       .Latt_fbt_nf
+.Latt_fbt_badh:
+    movi    a9, ATT_ERR_INVALID_HANDLE
+    j       .Latt_send_err
+.Latt_fbt_u16:
+    l8ui    a10, a3, 7
+    l8ui    a11, a3, 8
+    movi    a12, 0x18
+    bne     a11, a12, .Latt_fbt_nf
+    beqi    a10, 0x00, .Latt_fbt_gap
+    beqi    a10, 0x01, .Latt_fbt_gatt
+    j       .Latt_fbt_nf
+.Latt_fbt_gap:
+    /* Service 1: handle=1, end=5 */
+    movi    a10, 1
+    bltu    a10, a8, .Latt_fbt_nf
+    bltu    a9, a10, .Latt_fbt_nf
+    movi    a11, 5
+    j       .Latt_fbt_emit
+.Latt_fbt_gatt:
+    /* Service 6: handle=6, end=6 */
+    movi    a10, 6
+    bltu    a10, a8, .Latt_fbt_nf
+    bltu    a9, a10, .Latt_fbt_nf
+    movi    a11, 6
+    j       .Latt_fbt_emit
+.Latt_fbt_u128:
+    /* Service 7: handle=7, end=0xFFFF, UUID=NUS */
+    movi    a10, 7
+    bltu    a10, a8, .Latt_fbt_nf
+    bltu    a9, a10, .Latt_fbt_nf
+    addi    a10, a3, 7
+    movi    a11, .Lnus_svc_uuid
+    movi    a12, 16
+    call8   mc_ble_as_memeq
+    beqz    a10, .Latt_fbt_nf
+    movi    a10, 7
+    movi    a11, 0xFFFF
+.Latt_fbt_emit:
+    l32i    a12, sp, 40             /* eff_mtu */
+    bltui   a12, 5, .Latt_silent
+    movi    a12, ATT_OP_FIND_BY_TYPE_RSP
+    s8i     a12, a5, 0
+    s8i     a10, a5, 1
+    srli    a12, a10, 8
+    s8i     a12, a5, 2
+    s8i     a11, a5, 3
+    srli    a12, a11, 8
+    s8i     a12, a5, 4
+    movi    a2, 5
+    retw.n
+.Latt_fbt_nf:
+    l32i    a8, sp, 44
+    movi    a9, ATT_ERR_ATTR_NOT_FOUND
+    j       .Latt_send_err
 
 /* --- READ_BY_GROUP_TYPE_REQ (0x10) --- */
 .Latt_rbg:

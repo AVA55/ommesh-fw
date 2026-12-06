@@ -1402,6 +1402,7 @@ mc_companion_handle_frame:
 .Lscv_scr_store:
     ldr     r1, =g_comp_screen_mode; strb r0, [r1]
     ldr     r1, =g_comp_screen_dirty; movs r0, #1; strb r0, [r1]
+    ldr     r1, =g_comp_gps_dirty; strb r0, [r1]
     b       .Lcmp_ok
 
 .Lscv_chk_fg:
@@ -2684,6 +2685,8 @@ mc_companion_handle_frame:
     ldr     r1, =g_comp_ts_dirty
     movs    r0, #1
     strb    r0, [r1]
+    ldr     r1, =g_comp_gps_dirty
+    strb    r0, [r1]
     ldr     r0, =.Ls_ccli_now
     movs    r1, #6
     bl      _cmp_put_bytes
@@ -2723,6 +2726,7 @@ mc_companion_handle_frame:
     movs    r2, #2
 3:  ldr     r1, =g_comp_screen_mode; strb r2, [r1]
     ldr     r1, =g_comp_screen_dirty; movs r0, #1; strb r0, [r1]
+    ldr     r1, =g_comp_gps_dirty; strb r0, [r1]
     b       .Lccli_ok
 
 .Lccli_chk_stz_real:

@@ -94,6 +94,10 @@ g_last_ui_ms:   .space 4
 g_xt_msg_lit:   .space 4
 g_lpp_buf:      .space 64
 g_ble_rsp:      .space 264
+g_ble_rx_frame: .space 264
+g_ble_tx_frame: .space 264
+g_ble_last_pin: .space 4
+g_ble_last_name:.space 32
 g_nmea_buf:     .space 96
 g_nmea_len:     .space 4
     .global g_ui_gps_valid
@@ -186,7 +190,7 @@ comp_phase2_boot:
     call8   mc_companion_load_mcrs_flash
     mov     a6, a10
 
-    /* Restore persisted GPS state ("MCUI") from g_esp_comp_base + 0xC000/+0xD000 */
+    /* Restore persisted UI/GPS/TZ preferences ("MCUI" v1/v2) from g_esp_comp_base + 0xC000/+0xD000 */
     movi    a4, g_esp_sim_flash_ptr
     l32i    a4, a4, 0
     bnez    a4, .Lcpb_after_gps_nv
@@ -207,22 +211,51 @@ comp_phase2_boot:
     call8   mc_storage_load_pair_safe
     movi    a8, 6
     blt     a10, a8, .Lcpb_after_gps_nv
+    mov     a5, a10                 /* save loaded len */
     movi    a4, g_gps_nv_buf
     l32i    a8, a4, 0
     movi    a9, 0x4955434D          /* "MCUI" LE */
     bne     a8, a9, .Lcpb_after_gps_nv
-    l8ui    a8, a4, 4
+    l8ui    a7, a4, 4               /* version (1 or 2) */
     movi    a9, 1
-    bne     a8, a9, .Lcpb_after_gps_nv
+    bltu    a7, a9, .Lcpb_after_gps_nv
+    movi    a9, 2
+    bltu    a9, a7, .Lcpb_after_gps_nv
     l8ui    a8, a4, 5
-    extui   a8, a8, 0, 1
-    movi    a9, g_comp_gps_en
+    extui   a9, a8, 0, 1
+    movi    a10, g_comp_gps_en
+    s8i     a9, a10, 0
+    movi    a10, g_ui_gps_valid
+    movi    a11, 0xFF
+    beqz    a9, 1f
+    movi    a11, 0
+1:  s8i     a11, a10, 0
+    movi    a9, 2
+    bltu    a7, a9, .Lcpb_after_gps_nv
+    movi    a9, 7
+    blt     a5, a9, .Lcpb_after_gps_nv
+    extui   a9, a8, 1, 1
+    movi    a10, g_comp_ui_show_clock
+    s8i     a9, a10, 0
+    extui   a9, a8, 2, 2
+    movi    a10, 2
+    bltu    a10, a9, 2f
+    movi    a10, g_comp_screen_mode
+    s8i     a9, a10, 0
+2:  l8ui    a8, a4, 6               /* tz_quarter_hrs (i8, -48..+56) */
+    slli    a8, a8, 24
+    srai    a8, a8, 24
+    movi    a9, -48
+    blt     a8, a9, .Lcpb_after_gps_nv
+    movi    a9, 56
+    blt     a9, a8, .Lcpb_after_gps_nv
+    movi    a9, NODE_OFF_TZ_QUARTER_HRS
+    add     a9, a2, a9
     s8i     a8, a9, 0
-    movi    a9, g_ui_gps_valid
-    movi    a10, 0xFF
-    beqz    a8, 1f
-    movi    a10, 0
-1:  s8i     a10, a9, 0
+    movi    a9, 900
+    mull    a8, a8, a9
+    movi    a9, g_comp_tz_sec
+    s32i    a8, a9, 0
 .Lcpb_after_gps_nv:
     beqz    a6, .Lcpb_try_lfs
 
@@ -495,7 +528,7 @@ comp_poll_ui_gps:
     call8   comp_refresh_ui
 
 .Lcpg_gps:
-    /* Persist GPS enabled/disabled state if dirty */
+    /* Persist UI/GPS/TZ preferences ("MCUI" v2) if dirty */
     movi    a4, g_comp_gps_dirty
     l8ui    a5, a4, 0
     beqz    a5, .Lcpg_nmea
@@ -514,14 +547,28 @@ comp_poll_ui_gps:
     movi    a4, g_gps_nv_buf
     movi    a8, 0x4955434D          /* "MCUI" LE */
     s32i    a8, a4, 0
-    movi    a8, 1
+    movi    a8, 2                   /* version = 2 */
     s8i     a8, a4, 4
     movi    a9, g_comp_gps_en
     l8ui    a8, a9, 0
     extui   a8, a8, 0, 1
+    movi    a9, g_comp_ui_show_clock
+    l8ui    a9, a9, 0
+    extui   a9, a9, 0, 1
+    slli    a9, a9, 1
+    or      a8, a8, a9
+    movi    a9, g_comp_screen_mode
+    l8ui    a9, a9, 0
+    extui   a9, a9, 0, 2
+    slli    a9, a9, 2
+    or      a8, a8, a9
     s8i     a8, a4, 5
+    movi    a9, NODE_OFF_TZ_QUARTER_HRS
+    add     a9, a2, a9
+    l8ui    a8, a9, 0
+    s8i     a8, a4, 6
     movi    a8, 0
-    s16i    a8, a4, 6
+    s8i     a8, a4, 7
     movi    a10, g_esp_flash_ops
     movi    a8, 0xC000
     add     a11, a5, a8
@@ -673,6 +720,165 @@ comp_flush_pending_tx:
     retw.n
     .size comp_flush_pending_tx, .-comp_flush_pending_tx
 
+/* ============================================================================
+ * Native ESP32-S3 BLE Poll, Config Sync & NUS Frame Dispatcher (Companion)
+ *   void comp_sync_ble_cfg(Node *node=a2)
+ *   void comp_poll_ble(Node *node=a2, u32 now_ms=a3)
+ * ============================================================================ */
+    .align 4
+    .type comp_sync_ble_cfg, @function
+comp_sync_ble_cfg:
+    entry   sp, 32
+    /* Sync PIN changes (CMD_SET_DEVICE_PIN) */
+    movi    a4, g_comp_pin
+    l32i    a5, a4, 0
+    bnez    a5, 1f
+    movi    a5, 123456
+1:  movi    a6, g_ble_last_pin
+    l32i    a7, a6, 0
+    beq     a5, a7, 2f
+    s32i    a5, a6, 0
+    mov     a10, a5
+    call8   hal_ble_set_pin
+2:
+    /* Sync advertising name changes (set name / set ble.name) */
+    movi    a4, g_comp_ble_name
+    l8ui    a5, a4, 0
+    bnez    a5, 3f
+    addi    a4, a2, NODE_OFF_NAME
+3:  movi    a6, g_ble_last_name
+    movi    a7, 0
+4:  add     a8, a4, a7; l8ui a8, a8, 0
+    add     a9, a6, a7; l8ui a9, a9, 0
+    bne     a8, a9, 5f
+    beqz    a8, .Lcsbc_done
+    addi    a7, a7, 1
+    movi    a10, 31
+    bltu    a7, a10, 4b
+    j       .Lcsbc_done
+5:  /* Copy new name into g_ble_last_name & refresh BLE advertising */
+    movi    a7, 0
+6:  add     a8, a4, a7; l8ui a8, a8, 0
+    add     a9, a6, a7; s8i  a8, a9, 0
+    beqz    a8, 7f
+    addi    a7, a7, 1
+    movi    a10, 31
+    bltu    a7, a10, 6b
+    movi    a8, 0; s8i a8, a6, 31
+7:  addi    a10, a2, NODE_OFF_NAME
+    movi    a11, 0
+    call8   hal_ble_update_name
+.Lcsbc_done:
+    retw.n
+    .size comp_sync_ble_cfg, .-comp_sync_ble_cfg
+
+    .align 4
+    .type comp_poll_ble, @function
+comp_poll_ble:
+    /* a2 = node, a3 = now_ms */
+    entry   sp, 48
+    mov     a10, a3
+    call8   hal_ble_poll
+
+.Lcpbl_rx:
+    movi    a10, g_ble_rx_frame
+    movi    a11, 256
+    call8   hal_ble_recv_frame
+    beqz    a10, .Lcpbl_done
+    mov     a7, a10                 /* payload len */
+    movi    a6, g_ble_rx_frame
+    l8ui    a8, a6, 0               /* opcode */
+
+    /* 1. Binary OTA 0xF0..0xF6 -> mc_ota_handle_req */
+    movi    a9, REQ_TYPE_OTA_BEGIN
+    bltu    a8, a9, .Lcpbl_mcrs
+    movi    a9, REQ_TYPE_OTA_MANIFEST
+    bltu    a9, a8, .Lcpbl_mcrs
+    movi    a9, g_ui_ota_src
+    beqz    a9, 1f
+    movi    a10, 'B'; s8i a10, a9, 0
+    movi    a10, 'L'; s8i a10, a9, 1
+    movi    a10, 'E'; s8i a10, a9, 2
+    movi    a10, 0;   s8i a10, a9, 3
+1:  movi    a9, g_ble_tx_frame
+    s8i     a8, a9, 0
+    movi    a10, g_ota_sess
+    mov     a11, a8
+    addi    a12, a6, 1
+    addi    a13, a7, -1
+    addi    a14, a9, 1
+    movi    a15, 255
+    call8   mc_ota_handle_req
+    beqz    a10, 2f
+    addi    a11, a10, 1
+    movi    a10, g_ble_tx_frame
+    call8   hal_ble_send_frame
+2:  mov     a10, a2
+    mov     a11, a3
+    call8   comp_refresh_ui
+    j       .Lcpbl_rx
+
+.Lcpbl_mcrs:
+    /* 2. MCRS v3 (0x70) -> mc_mcrs_handle_cmd */
+    movi    a9, MCRS_OPCODE
+    bne     a8, a9, .Lcpbl_std
+    mov     a10, a2
+    mov     a11, a6
+    mov     a12, a7
+    movi    a13, g_ble_tx_frame
+    movi    a14, 256
+    call8   mc_mcrs_handle_cmd
+    beqz    a10, .Lcpbl_rx
+    mov     a11, a10
+    movi    a10, g_ble_tx_frame
+    call8   hal_ble_send_frame
+    j       .Lcpbl_rx
+
+.Lcpbl_std:
+    /* 3. Standard Companion v14 frame: wrap raw NUS body with '<' len_lo len_hi */
+    movi    a9, COMP_MAX_FRAME_SIZE
+    bltu    a9, a7, .Lcpbl_rx
+    movi    a9, g_in_frame
+    movi    a10, COMP_FRAME_IN
+    s8i     a10, a9, 0
+    s8i     a7, a9, 1
+    srli    a10, a7, 8
+    s8i     a10, a9, 2
+    movi    a10, 0
+3:  bgeu    a10, a7, 4f
+    add     a11, a6, a10; l8ui a11, a11, 0
+    add     a12, a9, a10; s8i  a11, a12, 3
+    addi    a10, a10, 1
+    j       3b
+4:  mov     a10, a2
+    mov     a11, a9
+    addi    a12, a7, 3
+    movi    a13, g_out_frame
+    movi    a14, 260
+    call8   mc_companion_handle_frame
+    bltui   a10, 4, .Lcpbl_post
+    movi    a11, g_out_frame + 3
+    addi    a12, a10, -3
+    mov     a10, a11
+    mov     a11, a12
+    call8   hal_ble_send_frame
+.Lcpbl_post:
+    call8   comp_flush_pending_tx
+    mov     a10, a2
+    call8   comp_sync_ble_cfg
+    l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_RADIO_DIRTY; and a9, a8, a9; beqz a9, 5f
+    movi    a9, ~NODE_FLAG_RADIO_DIRTY; and a8, a8, a9; s16i a8, a2, NODE_OFF_FLAGS
+    movi    a10, NODE_OFF_RADIO; add a10, a2, a10; call8 sx1262_init
+5:  l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_ADVERT; and a9, a8, a9; beqz a9, .Lcpbl_rx
+    call8   comp_send_advert
+    j       .Lcpbl_rx
+
+.Lcpbl_done:
+    retw.n
+    .size comp_poll_ble, .-comp_poll_ble
+
 
 /* ============================================================================
  * void app_main(void)
@@ -754,11 +960,26 @@ app_main:
     mov     a10, a4
     call8   comp_phase2_boot
 
-    /* Init SX1262, confirm ESP32 trial boot, and update display */
+    /* Init SX1262, confirm ESP32 trial boot, and start native ESP32-S3 BLE */
     movi    a10, NODE_OFF_RADIO
     add     a10, a4, a10
     call8   sx1262_init
     call8   hal_esp_ota_confirm
+
+    movi    a8, g_comp_pin
+    l32i    a11, a8, 0
+    bnez    a11, 1f
+    movi    a11, 123456
+1:  movi    a8, g_ble_last_pin
+    s32i    a11, a8, 0
+    addi    a10, a4, NODE_OFF_NAME
+    movi    a12, 0
+    movi    a13, 0
+    movi    a14, 0                  /* is_ota = 0 -> "MeshCore-<name>" */
+    call8   hal_ble_start
+    mov     a10, a4
+    call8   comp_sync_ble_cfg
+
     call8   hal_millis
     movi    a8, g_last_sec_ms
     s32i    a10, a8, 0
@@ -796,6 +1017,9 @@ app_main:
     call8   comp_poll_ui_gps
     l32i    a10, a4, NODE_OFF_UPTIME_MS
     call8   mc_wifi_rt_poll
+    mov     a10, a4
+    l32i    a11, a4, NODE_OFF_UPTIME_MS
+    call8   comp_poll_ble
 
     /* 1. Poll SX1262 for received LoRa packets */
     movi    a10, g_rf_buf
@@ -836,13 +1060,9 @@ app_main:
     mov     a10, a7
     addi    a11, a6, 6
     call8   hal_serial_write
-    movi    a10, g_ble
-    movi    a11, g_out_frame
-    addi    a11, a11, 3
-    addi    a12, a6, 3
-    movi    a13, g_ble_rsp
-    movi    a14, 256
-    call8   mc_ble_build_notify
+    movi    a10, g_out_frame + 3
+    addi    a11, a6, 3
+    call8   hal_ble_send_frame
 
 .Lcomp_parse_rx:
     mov     a11, a6
@@ -940,12 +1160,9 @@ app_main:
     movi    a10, g_out_frame
     mov     a11, a7
     call8   hal_serial_write
-    movi    a10, g_ble
-    movi    a11, g_out_frame + 3
-    addi    a12, a7, -3
-    movi    a13, g_ble_rsp
-    movi    a14, 256
-    call8   mc_ble_build_notify
+    movi    a10, g_out_frame + 3
+    addi    a11, a7, -3
+    call8   hal_ble_send_frame
 
 .Lcomp_chk_rx_ack:
     movi    a8, g_ack_pkt
@@ -1022,17 +1239,28 @@ app_main:
 1:  movi    a8, g_esp_ota_reboot_req
     l32i    a9, a8, 0
     bnez    a9, .Lcomp_ota_chk_reb
-    /* Stream pending CMD_GET_CONTACTS frames when serial RX idle */
+    /* Stream pending CMD_GET_CONTACTS frames when serial & BLE TX ready */
+    call8   hal_ble_tx_has_room
+    beqz    a10, .Lcomp_do_idle
     movi    a10, g_out_frame
     call8   mc_companion_poll_iter_frame
     beqz    a10, .Lcomp_do_idle
-    mov     a11, a10
+    mov     a7, a10
+    mov     a11, a7
     movi    a10, g_out_frame
     call8   hal_serial_write
+    bltui   a7, 4, .Lcomp_loop
+    movi    a10, g_out_frame + 3
+    addi    a11, a7, -3
+    call8   hal_ble_send_frame
     j       .Lcomp_loop
 .Lcomp_do_idle:
-    movi    a10, 16
-    call8   hal_idle_ms
+    call8   hal_ble_is_connected
+    beqz    a10, 2f
+    movi    a10, 2
+    j       3f
+2:  movi    a10, 8
+3:  call8   hal_idle_ms
     j       .Lcomp_loop
 
 .Lcomp_got_byte:
@@ -1244,8 +1472,10 @@ app_main:
     movi    a10, g_out_frame
     call8   hal_serial_write
 
-    /* Post-command hardware effects (TX packet, radio dirty, self advert, reboot) */
+    /* Post-command hardware effects (TX packet, radio dirty, BLE cfg, self advert, reboot) */
     call8   comp_flush_pending_tx
+    mov     a10, a4
+    call8   comp_sync_ble_cfg
     l16ui   a8, a4, NODE_OFF_FLAGS
     movi    a9, NODE_FLAG_RADIO_DIRTY; and a9, a8, a9; beqz a9, 1f
     movi    a9, ~NODE_FLAG_RADIO_DIRTY; and a8, a8, a9; s16i a8, a4, NODE_OFF_FLAGS

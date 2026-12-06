@@ -32,6 +32,8 @@
 /* --- ATT Constants & Error Codes --- */
 .equ ATT_MTU_DEFAULT,        23
 .equ ATT_MTU_MAX,            251
+.equ ATT_OP_FIND_BY_TYPE_REQ, 0x06
+.equ ATT_OP_FIND_BY_TYPE_RSP, 0x07
 .equ ATT_OP_READ_BLOB_REQ,   0x0C
 .equ ATT_OP_READ_BLOB_RSP,   0x0D
 .equ ATT_ERR_INVALID_HANDLE, 0x01

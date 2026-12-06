@@ -425,7 +425,9 @@ hal_idle_ms:
     rsr     a8, ccount
     add     a8, a8, a9
     wsr     a8, ccompare0
-    movi    a8, (1 << 6)            /* XCHAL_TIMER0_INTERRUPT = 6 */
+    rsr     a8, intenable
+    movi    a9, (1 << 6)            /* XCHAL_TIMER0_INTERRUPT = 6; preserve BLE IRQs! */
+    or      a8, a8, a9
     wsr     a8, intenable
     rsync
     waiti   0

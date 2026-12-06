@@ -99,24 +99,224 @@ _xt_vecbase:
     l32e    a11, a11, -20
     rfwu
 
-    /* Minimal Level-1 TIMER0 wakeup handlers for waiti 0 (Kernel + User mode) */
+    /* Level-1 interrupt/exception vectors (Kernel 0x300 + User 0x340) */
     .org    0x300
+    j       _xt_level1_handler
+
+    .org    0x340
+    j       _xt_level1_handler
+
+    /* Double exception vector (0x3C0) */
+    .org    0x3C0
+    j       _xt_double_exc_handler
+
+/* ============================================================================
+ * Dedicated BSS save area & 4 KB ISR stack for Xtensa Level-1 BLE/Timer IRQs
+ * ============================================================================ */
+    .section .bss.xt_isr, "aw", @nobits
+    .align 16
+g_xt_isr_regs:
+    .space 256                      /* 64 physical registers (16 panes x 4) */
+g_xt_isr_ctx:
+    .space 64                       /* epc1, eps1, sar, lbeg, lend, lcount, wb, ws */
+    .align 16
+g_xt_isr_stack:
+    .space 4096
+g_xt_isr_stack_top:
+    .globl g_xt_irq12_fn
+    .globl g_xt_irq12_arg
+    .globl g_xt_irq13_fn
+    .globl g_xt_irq13_arg
+    .globl g_xt_irq_cnt
+g_xt_irq12_fn:  .space 4            /* CPU IRQ 12 handler (BT_BB source 5) */
+g_xt_irq12_arg: .space 4
+g_xt_irq13_fn:  .space 4            /* CPU IRQ 13 handler (RWBLE source 8) */
+g_xt_irq13_arg: .space 4
+g_xt_irq_cnt:   .space 4            /* Diagnostic: BLE IRQ count */
+
+    .section .iram0.text, "ax"
+    .align 4
+    .literal_position
+_xt_level1_handler:
+    /* Fast path: save a2 to excsave1, a3 to misc0; check if ONLY TIMER0 (bit 6) fired */
     wsr     a2, excsave1
-    movi    a2, 0
+    wsr     a3, misc0
+    rsr     a2, interrupt
+    rsr     a3, intenable
+    and     a2, a2, a3
+    movi    a3, (1 << 6)
+    bne     a2, a3, .Lxt_irq_full
+    /* TIMER0-only wakeup for waiti 0: clear ccompare0 & bit 6 of intenable */
+    rsr     a2, intenable
+    movi    a3, ~(1 << 6)
+    and     a2, a2, a3
     wsr     a2, intenable
+    movi    a2, 0
     wsr     a2, ccompare0
     rsync
+    rsr     a3, misc0
     rsr     a2, excsave1
     rfe
 
-    .org    0x340
-    wsr     a2, excsave1
-    movi    a2, 0
-    wsr     a2, intenable
-    wsr     a2, ccompare0
+.Lxt_irq_full:
+    /* Full 64-register-file save (Windowed-ABI safe, PS.EXCM=1 throughout save) */
+    movi    a2, g_xt_isr_regs
+    s32i    a0, a2, 0
+    s32i    a1, a2, 4
+    rsr     a0, excsave1
+    s32i    a0, a2, 8               /* original a2 */
+    rsr     a0, misc0
+    s32i    a0, a2, 12              /* original a3 */
+
+    /* Save special registers & window state */
+    movi    a0, g_xt_isr_ctx
+    rsr     a1, epc1;        s32i a1, a0, 0
+    rsr     a1, ps;          s32i a1, a0, 4
+    rsr     a1, sar;         s32i a1, a0, 8
+    rsr     a1, lbeg;        s32i a1, a0, 12
+    rsr     a1, lend;        s32i a1, a0, 16
+    rsr     a1, lcount;      s32i a1, a0, 20
+    rsr     a1, windowbase;  s32i a1, a0, 24
+    rsr     a1, windowstart; s32i a1, a0, 28
+
+    /* Save remaining 15 register panes (W0+1 .. W0+15) */
+    addi    a0, a2, 16
+    movi    a1, 15
+.Lxt_save_lp:
+    s32i    a4, a0, 0
+    s32i    a5, a0, 4
+    s32i    a6, a0, 8
+    s32i    a7, a0, 12
+    addi    a4, a0, 16
+    addi    a5, a1, -1
+    rotw    1
+    bnez    a1, .Lxt_save_lp
+    rotw    1
+
+    /* Switch to clean Windowed-ABI ISR stack (WB=0, WS=1, PS=WOE|UM|INTLEVEL=3).
+     * Seed valid caller-SP chain at [a1-12] so WindowOverflow8/12 never dereferences NULL! */
+    movi    a0, 0
+    wsr     a0, windowbase
     rsync
-    rsr     a2, excsave1
+    movi    a0, 1
+    wsr     a0, windowstart
+    rsync
+    movi    a1, g_xt_isr_stack_top - 64
+    movi    a2, g_xt_isr_stack_top - 16
+    movi    a3, g_xt_isr_stack_top - 76
+    s32i    a2, a3, 0               /* caller SP at [a1-12] for WindowOverflow8/12 */
+    movi    a0, 0x00040023          /* WOE=1 (bit 18), UM=1 (bit 5), EXCM=0, INTLEVEL=3 */
+    wsr     a0, ps
+    rsync
+
+    /* Call Windowed-ABI IRQ dispatcher */
+    call8   _xt_irq_dispatch_c
+
+    /* Re-enter EXCM=1 critical state before restoring interrupted register file */
+    movi    a0, 0x00040013          /* WOE=1, EXCM=1 (bit 4), INTLEVEL=3 */
+    wsr     a0, ps
+    rsync
+
+    movi    a0, g_xt_isr_ctx
+    l32i    a2, a0, 28              /* load windowstart BEFORE rotating windowbase! */
+    l32i    a1, a0, 24              /* load windowbase */
+    wsr     a2, windowstart
+    wsr     a1, windowbase
+    rsync
+
+    /* Restore panes W0+1 .. W0+15 forward (rotw +1):
+     * At wb = W0+k (k=1..15): a0..a3 = pane W0+k, a4 = ptr, a5 = cnt.
+     * Next ptr/cnt are staged in a8, a9 (pane W0+k+2, not yet restored)
+     * so W0+1..W0+k are never touched after being loaded. */
+    rotw    1                       /* wb = W0 + 1 */
+    movi    a4, g_xt_isr_regs + 16
+    movi    a5, 15
+.Lxt_rest_lp:
+    l32i    a0, a4, 0
+    l32i    a1, a4, 4
+    l32i    a2, a4, 8
+    l32i    a3, a4, 12
+    addi    a5, a5, -1
+    beqz    a5, .Lxt_rest_done
+    addi    a8, a4, 16
+    mov     a9, a5
+    rotw    1
+    j       .Lxt_rest_lp
+.Lxt_rest_done:
+    rotw    1                       /* wb = W0 + 16 == W0 (original) */
+    /* Restore special registers, then pane W0 (a0..a3) */
+    movi    a0, g_xt_isr_ctx
+    l32i    a1, a0, 0;  wsr a1, epc1
+    l32i    a1, a0, 4;  wsr a1, ps
+    l32i    a1, a0, 8;  wsr a1, sar
+    l32i    a1, a0, 12; wsr a1, lbeg
+    l32i    a1, a0, 16; wsr a1, lend
+    l32i    a1, a0, 20; wsr a1, lcount
+    rsync
+    movi    a0, g_xt_isr_regs
+    l32i    a1, a0, 4
+    l32i    a2, a0, 8
+    l32i    a3, a0, 12
+    l32i    a0, a0, 0
     rfe
+
+    .align 4
+    .literal_position
+    .type _xt_irq_dispatch_c, @function
+_xt_irq_dispatch_c:
+    entry   sp, 48
+    rsr     a2, exccause
+    beqi    a2, 4, .Lxt_is_irq
+    /* Synchronous CPU exception (EXCCAUSE != 4): halt cleanly */
+.Lxt_exc_halt:
+    j       .Lxt_exc_halt
+
+.Lxt_is_irq:
+    rsr     a2, interrupt
+    rsr     a3, intenable
+    and     a4, a2, a3              /* a4 = active enabled IRQs */
+
+    /* TIMER0 (bit 6) if also pending */
+    bbci    a4, 6, 1f
+    movi    a5, ~(1 << 6)
+    and     a3, a3, a5
+    wsr     a3, intenable
+    movi    a5, 0
+    wsr     a5, ccompare0
+    rsync
+1:
+    /* CPU IRQ 13: RWBLE (peripheral source 8) */
+    bbci    a4, 13, 2f
+    movi    a5, g_xt_irq_cnt
+    l32i    a6, a5, 0
+    addi    a6, a6, 1
+    s32i    a6, a5, 0
+    movi    a5, g_xt_irq13_fn
+    l32i    a8, a5, 0
+    beqz    a8, 2f
+    movi    a5, g_xt_irq13_arg
+    l32i    a10, a5, 0
+    callx8  a8
+2:
+    /* CPU IRQ 12: BT_BB (peripheral source 5) */
+    bbci    a4, 12, 3f
+    movi    a5, g_xt_irq_cnt
+    l32i    a6, a5, 0
+    addi    a6, a6, 1
+    s32i    a6, a5, 0
+    movi    a5, g_xt_irq12_fn
+    l32i    a8, a5, 0
+    beqz    a8, 3f
+    movi    a5, g_xt_irq12_arg
+    l32i    a10, a5, 0
+    callx8  a8
+3:
+    retw.n
+    .size _xt_irq_dispatch_c, .-_xt_irq_dispatch_c
+
+    .align 4
+_xt_double_exc_handler:
+    j       _xt_double_exc_handler
 
     .section .iram0.text, "ax"
     .align 4
