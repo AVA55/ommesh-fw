@@ -801,6 +801,10 @@ hal_s3_phy_bringup:
     add     a5, a4, a5
     movi    a6, 1;  s8i a6, a5, 0           /* +0x2A6: phy_bbpll_en_usb = 1 (keep USB 48MHz!) */
     s8i     a6, a5, 2                       /* +0x2A8: init flag */
+    movi    a5, 0x2DC
+    add     a5, a4, a5
+    movi    a6, 0x47474747                  /* +0x2DC: bt_bb_gain_set 0x60011858/5C (76-5=0x47 x4) */
+    s32i    a6, a5, 0
     mov     a10, a4
     movi    a8, ROM_S3_PHY_PARAM_ADDR
     callx8  a8
@@ -916,10 +920,12 @@ hal_s3_phy_bringup:
     callx8  a8
 .Ls3i_n4:
 
-    /* Populate 83-entry (0..82) calibrated RX AGC gain table via rom_write_gain_mem:
+    /* Populate calibrated RX AGC gain memory via rom_write_gain_mem:
+     *   - Wi-Fi RX gain table: indices  0..82 (83 entries)
+     *   - BT/BLE RX gain table: indices 83..159 (77 entries; 0x60011848[23:16] = 83 = 0x53!)
      *   bb_db   = bb_min[stage] + sub_idx (9 stages: rf=0xA0..0xFE, max bb_coarse=29=0x1D)
      *   entry16 = (rf_tbl[stage] << 8) | (bb_coarse[bb_db/6] << 3) | (bb_db%6)
-     *   a10 = (entry16 << 17) | 0x00010080, a11 = 0x40200000, a12 = i */
+     *   a10 = (entry16 << 17) | 0x00010080, a11 = 0x40200000, a12 = slot */
     movi    a4, 0                           /* i = 0..82 */
     movi    a3, 0                           /* stage = 0..8 */
     movi    a5, 0                           /* sub_idx within stage */
@@ -963,9 +969,17 @@ hal_s3_phy_bringup:
     slli    a10, a10, 17
     movi    a8, 0x00010080
     or      a10, a10, a8
+    mov     a2, a10                         /* preserve encoded gain word for BT slot */
     movi    a11, 0x40200000
-    mov     a12, a4
+    mov     a12, a4                         /* Wi-Fi RX slot 0..82 */
     callx8  a6
+    movi    a8, 77
+    bgeu    a4, a8, .Ls3i_gnext
+    mov     a10, a2
+    movi    a11, 0x40200000
+    addi    a12, a4, 83                     /* BT/BLE RX slot 83..159 (right before TX base 160) */
+    callx8  a6
+.Ls3i_gnext:
     addi    a5, a5, 1
     addi    a4, a4, 1
     movi    a8, 83

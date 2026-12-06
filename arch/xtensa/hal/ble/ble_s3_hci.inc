@@ -24,6 +24,11 @@
 
     .weak g_comp_ble_name
     .weak g_esp_sim_flash_ptr
+    .weak g_s3_coex_phase
+    .weak g_s3_ble_isr_err
+    .weak g_s3_rf_ref_cap
+    .weak g_s3_rf_cal_cnt
+    .weak s3_bt_track_rfpll
 
 /* Internal Xtensa BleHost offsets (matching arch/xtensa/ble/att.S) */
 .equ S3_BLE_OFF_PRNG,           24
@@ -74,8 +79,9 @@ g_s3_hci_last_evt:      .space 4        /* Diagnostic: last [type,evt,subevt,sta
 g_s3_ble_last_adv_rc:   .space 4        /* Diagnostic: return code of start_adv */
 g_s3_last_disc_reason:  .space 4        /* Persistent last HCI Disconnect reason byte */
 g_s3_smp_trace:         .space 4        /* Diagnostic: [smp_rx|smp_tx<<8|flags<<16] */
-g_s3_hci_log_idx:       .space 4        /* Ring index into 8-entry HCI event log */
-g_s3_hci_log:           .space 64       /* 8 x 8B (a2[1..8] of non-0x13 HCI events) */
+g_s3_hci_log_idx:       .space 4        /* Ring index into 16-entry compact HCI/ACL log */
+g_s3_hci_log:           .space 64       /* 16 x 4B entries */
+g_s3_rf_track_ms:       .space 4        /* Last s3_bt_track_rfpll() timestamp */
     .globl g_ui_ble_pin
 g_ui_ble_pin:           .space 4        /* Live 6-digit passkey for scr_ble_pin */
     .globl g_ui_ble_pin_active
@@ -388,28 +394,30 @@ s3_hci_on_rx_from_ctrl:
     movi    a9, g_s3_hci_last_evt
     s32i    a8, a9, 0
 
-    /* Record non-0x13 (NumCompleted) HCI events (bytes a2[1..8]) into 8-slot ring g_s3_hci_log */
+    /* Record non-0x13 HCI events as compact u32: [evt<<24 | p0<<16 | p1<<8 | p3_or_p2] */
     movi    a9, 0x13
     beq     a5, a9, .Lhrx_evt_disp
+    movi    a11, 0
+    movi    a9, 0x05
+    bne     a5, a9, 10f
+    bltui   a3, 7, 11f
+    l8ui    a11, a2, 6              /* Disconn reason */
+    j       11f
+10: bltui   a3, 6, 11f
+    l8ui    a11, a2, 5
+11: slli    a12, a5, 24
+    slli    a13, a6, 16; or a12, a12, a13
+    slli    a13, a7, 8;  or a12, a12, a13
+    or      a12, a12, a11
     movi    a8, g_s3_hci_log_idx
     l32i    a9, a8, 0
-    extui   a10, a9, 0, 3
+    extui   a10, a9, 0, 4
     addi    a9, a9, 1
     s32i    a9, a8, 0
-    slli    a10, a10, 3
+    slli    a10, a10, 2
     movi    a11, g_s3_hci_log
     add     a10, a11, a10
-    movi    a11, 0
-.Lhl_cp:
-    addi    a12, a11, 1
-    movi    a13, 0
-    bgeu    a12, a3, 10f
-    add     a13, a2, a12
-    l8ui    a13, a13, 0
-10: add     a12, a10, a11
-    s8i     a13, a12, 0
-    addi    a11, a11, 1
-    bltui   a11, 8, .Lhl_cp
+    s32i    a12, a10, 0
 
 .Lhrx_evt_disp:
     movi    a9, 0x3E; beq a5, a9, .Lhrx_le_meta
@@ -709,6 +717,32 @@ s3_hci_on_rx_from_ctrl:
     l8ui    a6, a2, 4
     slli    a6, a6, 8
     or      a5, a5, a6              /* acl_len */
+
+    /* Log compact ACL RX: 0xAC=first [len, att_op, b1], 0xAD=cont [len, b0, b1] */
+    movi    a12, 0xAC
+    beqi    a4, 1, 12f
+    movi    a10, 0; movi a11, 0
+    movi    a9, 10; bltu a3, a9, 13f; l8ui a10, a2, 9
+    movi    a9, 11; bltu a3, a9, 13f; l8ui a11, a2, 10
+    j       13f
+12: movi    a12, 0xAD
+    movi    a10, 0; movi a11, 0
+    movi    a9, 6; bltu a3, a9, 13f; l8ui a10, a2, 5
+    movi    a9, 7; bltu a3, a9, 13f; l8ui a11, a2, 6
+13: slli    a12, a12, 24
+    extui   a9, a5, 0, 8; slli a9, a9, 16; or a12, a12, a9
+    slli    a10, a10, 8; or a12, a12, a10
+    or      a12, a12, a11
+    movi    a8, g_s3_hci_log_idx
+    l32i    a9, a8, 0
+    extui   a10, a9, 0, 4
+    addi    a9, a9, 1
+    s32i    a9, a8, 0
+    slli    a10, a10, 2
+    movi    a11, g_s3_hci_log
+    add     a10, a11, a10
+    s32i    a12, a10, 0
+
     addi    a6, a2, 5               /* acl_pld */
     addi    a7, a3, -5
     bltu    a5, a7, 1f
@@ -1008,6 +1042,7 @@ hal_ble_start:
     movi    a8, g_s3_hci_last_evt;    s32i a7, a8, 0
     movi    a8, g_s3_last_disc_reason; s32i a7, a8, 0
     movi    a8, g_s3_hci_log_idx;     s32i a7, a8, 0
+    movi    a8, g_s3_rf_track_ms;     s32i a7, a8, 0
     movi    a8, g_ui_ble_pin;         s32i a7, a8, 0
     movi    a8, g_ui_ble_pin_active;  s32i a7, a8, 0
     movi    a7, 0xFFFF
@@ -1145,6 +1180,24 @@ hal_ble_poll:
     movi    a4, g_s3_ble_now_ms
     s32i    a2, a4, 0
 
+    /* 0. Periodic 15s thermal RFPLL VCO cap tracking (~150 us; only in BLE Phase 1) */
+    movi    a4, g_s3_rf_track_ms
+    l32i    a5, a4, 0
+    bnez    a5, 10f
+    s32i    a2, a4, 0
+    j       11f
+10: sub     a6, a2, a5
+    movi    a7, 15000
+    bltu    a6, a7, 11f
+    movi    a7, g_s3_coex_phase
+    beqz    a7, 11f
+    l32i    a7, a7, 0
+    beqz    a7, 11f
+    movi    a8, s3_bt_track_rfpll
+    beqz    a8, 11f
+    s32i    a2, a4, 0
+    callx8  a8
+11:
     /* 1. Pump Mask ROM RWIP scheduler (processes IRQs, RX ACL, HCI events) */
     call8   s3_ble_ctrl_poll
 
@@ -1412,9 +1465,11 @@ hal_ble_diag:
     .size hal_ble_diag, .-hal_ble_diag
 
 /* void hal_ble_log(u32 *out16=a2)
- *   out[0..11] = last 6 HCI events (2 u32 words each, chronological)
- *   out[12..15] = [0x60031090 (RADIOTXRXTIM0), 0x60011844 (BT_AGC0),
- *                  0x60011850 (BT_AGC1), *(u32*)0x3FCEFC80 (lld_exp_sync_pos)] */
+ *   out[0..11] = last 12 compact HCI/ACL log entries (chronological)
+ *   out[12] = credits | (txq<<8) | (rxq<<16) | (cccd<<24)
+ *   out[13] = g_s3_ble_isr_err[0]
+ *   out[14] = g_s3_ble_isr_err[68]
+ *   out[15] = (g_s3_rf_ref_cap << 16) | g_s3_rf_cal_cnt */
     .align 4
     .globl hal_ble_log
     .type hal_ble_log, @function
@@ -1422,25 +1477,44 @@ hal_ble_log:
     entry   sp, 16
     movi    a4, g_s3_hci_log_idx
     l32i    a5, a4, 0
-    addi    a5, a5, -6              /* start from oldest of last 6 */
+    addi    a5, a5, -12             /* start from oldest of last 12 */
     movi    a6, g_s3_hci_log
-    movi    a7, 0                   /* i = 0..5 */
+    movi    a7, 0                   /* i = 0..11 */
 .Lhbl_lp:
-    extui   a8, a5, 0, 3
-    slli    a8, a8, 3
+    extui   a8, a5, 0, 4
+    slli    a8, a8, 2
     add     a8, a6, a8
     l32i    a9, a8, 0
-    l32i    a10, a8, 4
-    slli    a11, a7, 3
+    slli    a11, a7, 2
     add     a11, a2, a11
     s32i    a9, a11, 0
-    s32i    a10, a11, 4
     addi    a5, a5, 1
     addi    a7, a7, 1
-    bltui   a7, 6, .Lhbl_lp
-    movi    a4, 0x60031090; l32i a5, a4, 0; s32i a5, a2, 48
-    movi    a4, 0x60011844; l32i a5, a4, 0; s32i a5, a2, 52
-    movi    a4, 0x60011850; l32i a5, a4, 0; s32i a5, a2, 56
-    movi    a4, 0x3FCEFC80; l32i a5, a4, 0; s32i a5, a2, 60
+    movi    a10, 12
+    bltu    a7, a10, .Lhbl_lp
+    movi    a4, g_s3_hci_tx_credits; l32i a5, a4, 0; extui a5, a5, 0, 8
+    movi    a4, g_s3_txq_count;      l32i a6, a4, 0; extui a6, a6, 0, 8; slli a6, a6, 8;  or a5, a5, a6
+    movi    a4, g_s3_rxq_count;      l32i a6, a4, 0; extui a6, a6, 0, 8; slli a6, a6, 16; or a5, a5, a6
+    movi    a4, g_s3_ble_host;      l16ui a6, a4, BLE_OFF_CCCD; extui a6, a6, 0, 8; slli a6, a6, 24; or a5, a5, a6
+    s32i    a5, a2, 48
+    movi    a5, 0
+    movi    a6, 0
+    movi    a4, g_s3_ble_isr_err
+    beqz    a4, 1f
+    l32i    a5, a4, 0
+    l32i    a6, a4, 68
+1:  s32i    a5, a2, 52
+    s32i    a6, a2, 56
+    movi    a5, 0
+    movi    a4, g_s3_rf_ref_cap
+    beqz    a4, 2f
+    l32i    a5, a4, 0
+    slli    a5, a5, 16
+2:  movi    a4, g_s3_rf_cal_cnt
+    beqz    a4, 3f
+    l32i    a6, a4, 0
+    extui   a6, a6, 0, 16
+    or      a5, a5, a6
+3:  s32i    a5, a2, 60
     retw.n
     .size hal_ble_log, .-hal_ble_log

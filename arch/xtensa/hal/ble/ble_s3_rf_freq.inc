@@ -10,6 +10,11 @@
  * RW-BLE 5.0 Link Layer autonomously hops across all 40 BLE RF channels.
  * ============================================================================ */
 
+    .section .bss.s3_rf_track, "aw", @nobits
+    .align 4
+g_s3_rf_ref_cap:        .space 4        /* Last calibrated 9-bit VCO cap at 2437 MHz */
+g_s3_rf_cal_cnt:        .space 4        /* Count of thermal RFPLL LUT adjustments */
+
     .section .rodata.s3_rf_freq_tbl, "a", @progbits
     .align 4
 
@@ -311,6 +316,11 @@ s3_bt_rf_hw_freq_init:
     add     a10, a10, a6
     call8   s3_rf_tune_read_cap
     mov     a4, a10                     /* exact 9-bit VCO cap (0..511), preserved across call8 */
+    movi    a8, 37
+    bne     a6, a8, 1f
+    movi    a8, g_s3_rf_ref_cap
+    s32i    a4, a8, 0                   /* save baseline 2437 MHz cap for thermal tracking */
+1:
 
     movi    a10, 2400
     add     a10, a10, a6
@@ -403,5 +413,134 @@ s3_bt_rf_hw_freq_init:
     or      a5, a5, a10
     s32i    a5, a4, 0
     memw
+    movi    a4, g_s3_rf_cal_cnt
+    movi    a5, 0
+    s32i    a5, a4, 0
     retw.n
     .size s3_bt_rf_hw_freq_init, .-s3_bt_rf_hw_freq_init
+
+/* ============================================================================
+ * void s3_bt_track_rfpll(void)
+ *   Periodic (~15s) thermal VCO capacitor tracking (mirrors ESP-IDF
+ *   pll_cap_mem_update + rfpll_cap_track, ~150 us total):
+ *     1. Briefly masks BLE IRQs & pauses HW auto-hop (bit 25 of 0x6000E0C4).
+ *     2. Re-measures 9-bit VCO cap at 2437 MHz via s3_rf_tune_read_cap.
+ *     3. Restores fixed-cap LUT mode (98[11] bit 6 = 1).
+ *     4. If cap drifted from g_s3_rf_ref_cap, shifts all 85 RFPLL LUT entries
+ *        (0x6000E0C0 read -> clamp(cap + delta, 0..511) -> 0x6000E148 strobe).
+ *     5. Re-enables HW auto-hop and restores IRQs.
+ * ============================================================================ */
+    .section .text.s3_bt_track_rfpll, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_bt_track_rfpll
+    .type s3_bt_track_rfpll, @function
+s3_bt_track_rfpll:
+    entry   sp, 32
+    movi    a2, g_s3_phy_funs
+    l32i    a2, a2, 0
+    beqz    a2, .Lrft_ret
+
+    call8   s3_osi_int_disable
+
+    /* 1. Pause HW auto-frequency hopping */
+    movi    a4, 0x6000E0C4
+    l32i    a5, a4, 0
+    movi    a6, 0x02000000
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    movi    a10, 4
+    movi    a8, 0x40000600              /* ets_delay_us(4) */
+    callx8  a8
+
+    /* 2. Re-measure exact 9-bit VCO cap at 2437 MHz */
+    movi    a10, 2437
+    call8   s3_rf_tune_read_cap
+    mov     a4, a10                     /* a4 = cap_now (0..511) */
+
+    /* 3. Restore fixed-cap LUT mode: writeReg_Mask(98, 1, 11, 6, 6, 1) */
+    l32i    a8, a2, 0x198
+    movi    a10, 98; movi a11, 1; movi a12, 11; movi a13, 6; movi a14, 6; movi a15, 1
+    callx8  a8
+
+    /* 4. Check delta = cap_now - g_s3_rf_ref_cap */
+    movi    a6, g_s3_rf_ref_cap
+    l32i    a5, a6, 0
+    sub     a5, a4, a5                  /* a5 = signed delta */
+    beqz    a5, .Lrft_resume
+    s32i    a4, a6, 0                   /* update reference cap */
+
+    /* Shift all 85 RFPLL LUT entries (addr = 0, 3, ..., 252) in-place */
+    movi    a6, 0x6000E0C4
+    movi    a7, 0x6000E0C0              /* LUT read port */
+    movi    a3, 0x6000E148              /* LUT write port */
+    movi    a4, 0                       /* addr = 0..252 step 3 */
+.Lrft_lut_lp:
+    memw
+    l32i    a8, a6, 0
+    movi    a9, 0xFFFFFF00
+    and     a8, a8, a9
+    or      a8, a8, a4
+    memw
+    s32i    a8, a6, 0
+    memw
+    l32i    a10, a7, 0                  /* w0 from LUT read port */
+
+    extui   a11, a10, 12, 1
+    slli    a11, a11, 8
+    extui   a12, a10, 0, 8
+    or      a11, a11, a12               /* old 9-bit cap */
+    add     a11, a11, a5                /* new cap = old + delta */
+    bgez    a11, 1f
+    movi    a11, 0
+1:  movi    a12, 511
+    bgeu    a12, a11, 2f
+    movi    a11, 511
+2:  movi    a12, 0xEF00
+    and     a10, a10, a12
+    extui   a12, a11, 0, 8
+    or      a10, a10, a12
+    srli    a11, a11, 8
+    slli    a11, a11, 12
+    or      a10, a10, a11               /* updated w0 */
+    memw
+    s32i    a10, a3, 0                  /* write w0 to 0x6000E148 */
+
+    /* Strobe bit 9 (0x200) on 0x6000E0C4 */
+    memw
+    l32i    a8, a6, 0
+    movi    a9, 0x200
+    or      a8, a8, a9
+    memw
+    s32i    a8, a6, 0
+    memw
+    l32i    a8, a6, 0
+    movi    a9, 0xFFFFFDFF
+    and     a8, a8, a9
+    memw
+    s32i    a8, a6, 0
+
+    addi    a4, a4, 3
+    movi    a9, 255                     /* 85 * 3 = 255 */
+    bltu    a4, a9, .Lrft_lut_lp
+
+    movi    a6, g_s3_rf_cal_cnt
+    l32i    a8, a6, 0
+    addi    a8, a8, 1
+    s32i    a8, a6, 0
+
+.Lrft_resume:
+    /* 5. Resume HW auto-frequency hopping (clear bit 25, ensure bit 24 & 30 set) */
+    movi    a4, 0x6000E0C4
+    l32i    a5, a4, 0
+    movi    a6, 0xFDFFFFFF
+    and     a5, a5, a6
+    movi    a6, 0x41000000
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    call8   s3_osi_int_restore
+.Lrft_ret:
+    retw.n
+    .size s3_bt_track_rfpll, .-s3_bt_track_rfpll
