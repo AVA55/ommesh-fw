@@ -862,12 +862,21 @@ mc_companion_handle_frame:
     srli    a0, s6, 8; call .Lcomp_put8
     mv      a0, s6;    call .Lcomp_put8
     lbu     t0, NODE_OFF_TEMP_VALID(s0)
-    beqz    t0, .Lcomp_finalize
+    beqz    t0, 1f
     li      a0, 1;               call .Lcomp_put8
     li      a0, LPP_TEMPERATURE; call .Lcomp_put8
     lhu     s6, NODE_OFF_TEMP_DC(s0)
     srli    a0, s6, 8;           call .Lcomp_put8
     mv      a0, s6;              call .Lcomp_put8
+1:  la      t0, hal_sensors_poll_lpp
+    beqz    t0, .Lcomp_finalize
+    li      t1, 15
+    bltu    s5, t1, .Lcomp_finalize
+    addi    a0, s3, 11
+    addi    a1, s5, -11
+    addi    a2, s4, -11
+    jalr    ra, t0, 0
+    addi    s4, a0, 11
     j       .Lcomp_finalize
 .Lcmd_send_bin_req:
     li      t0, 34; bltu s2, t0, .Lcomp_err_arg

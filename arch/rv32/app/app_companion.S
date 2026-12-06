@@ -960,7 +960,7 @@ app_main:
 
 .Lcmp_id_ready:
 
-    /* Sample initial internal die temperature */
+    /* Sample initial internal die temperature & auto-detect I2C sensors (D4/D5) */
     call    hal_read_temp_dC
     li      t0, MC_TEMP_INVALID
     beq     a0, t0, 1f
@@ -968,6 +968,8 @@ app_main:
     li      t0, 1
     sb      t0, NODE_OFF_TEMP_VALID(s0)
 1:
+    mv      a0, s0
+    call    hal_sensors_init
     /* Initialize Semtech LR2021 radio */
     addi    a0, s0, NODE_OFF_RADIO
     call    lr2021_init

@@ -912,6 +912,8 @@ app_main:
     add     sp, sp, #8
 
     bl      hal_display_init
+    mov     r0, r4
+    bl      hal_sensors_init
     ldr     r0, =.Ls_disp_comp
     movs    r1, #13
     bl      hal_display_status

@@ -284,6 +284,58 @@ _cli_parse_i32:
     .type mc_repeater_cli, %function
     .thumb_func
 mc_repeater_cli:
+    /* Optional "XX|" companion radio CLI tag (repeater.rs): strip & echo back */
+    push    {r4-r7, lr}             /* 20 bytes -> resp_cap at [sp, #20] */
+    sub     sp, sp, #12             /* +12 = 32B (8B aligned); resp_cap at [sp, #32] */
+    mov     r4, r0                  /* node */
+    mov     r5, r1                  /* cmd */
+    mov     r6, r2                  /* cmd_len */
+    mov     r7, r3                  /* resp */
+    ldr     r12, [sp, #32]          /* cap */
+1:  cmp     r6, #0
+    beq     2f
+    ldrb    r0, [r5]
+    cmp     r0, #' '
+    bne     2f
+    adds    r5, r5, #1
+    subs    r6, r6, #1
+    b       1b
+2:  cmp     r6, #5
+    blo     .Lcli_notag
+    ldrb    r0, [r5, #2]
+    cmp     r0, #'|'
+    bne     .Lcli_notag
+    cmp     r12, #3
+    blo     .Lcli_notag
+    ldrb    r0, [r5, #0]; strb r0, [r7, #0]
+    ldrb    r0, [r5, #1]; strb r0, [r7, #1]
+    movs    r0, #'|';     strb r0, [r7, #2]
+    subs    r12, r12, #3
+    str     r12, [sp, #0]
+    mov     r0, r4
+    adds    r1, r5, #3
+    subs    r2, r6, #3
+    adds    r3, r7, #3
+    bl      _mc_repeater_cli_inner
+    cmp     r0, #0
+    it      ne
+    addne   r0, r0, #3
+    add     sp, sp, #12
+    pop     {r4-r7, pc}
+.Lcli_notag:
+    str     r12, [sp, #0]
+    mov     r0, r4
+    mov     r1, r5
+    mov     r2, r6
+    mov     r3, r7
+    bl      _mc_repeater_cli_inner
+    add     sp, sp, #12
+    pop     {r4-r7, pc}
+    .size mc_repeater_cli, . - mc_repeater_cli
+
+    .type _mc_repeater_cli_inner, %function
+    .thumb_func
+_mc_repeater_cli_inner:
     push    {r4-r10, lr}            /* 32 bytes -> resp_cap at [sp, #32] */
     mov     r4, r0                  /* r4 = node */
     mov     r5, r1                  /* r5 = cmd */
@@ -492,6 +544,9 @@ mc_repeater_cli:
     bls     .Lclksync_back
     adds    r2, r2, #1
     str     r2, [r4, #NODE_OFF_RTC_SEC]
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #0x0800         /* persist clock to flash */
+    strh    r0, [r4, #NODE_OFF_FLAGS]
     ldr     r12, =mc_timesync_note_set
     cmp     r12, #0
     beq     1f
@@ -626,16 +681,37 @@ mc_repeater_cli:
     bl      _cli_put_hex
     b       .Lcli_done
 
-    /* 12. "reboot" */
+    /* 12. "reboot" / "clkreboot" */
 .Lchk_reboot:
     mov     r0, r5
     mov     r1, r6
     ldr     r2, =.Ls_cmd_reboot
     bl      _cli_eq
-    cbz     r0, .Lchk_mcrs
+    cbz     r0, .Lchk_clkreboot
     /* Set pending reboot flag (bit 9 in node->flags) */
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     orr     r0, r0, #0x0200
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    ldr     r0, =.Ls_rebooting
+    bl      _cli_puts
+    b       .Lcli_done
+
+.Lchk_clkreboot:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_clkreboot
+    bl      _cli_eq
+    cbz     r0, .Lchk_mcrs
+    ldr     r0, =1715806200         /* DEFAULT_EPOCH (15 May 2024) */
+    str     r0, [r4, #NODE_OFF_RTC_SEC]
+    ldr     r12, =mc_timesync_note_set
+    cmp     r12, #0
+    beq     1f
+    mov     r0, r4
+    movs    r1, #TIME_CLOCK_UNKNOWN
+    blx     r12
+1:  ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #0x0A00         /* reboot (0x0200) + persist clock (0x0800) */
     strh    r0, [r4, #NODE_OFF_FLAGS]
     ldr     r0, =.Ls_rebooting
     bl      _cli_puts
@@ -1022,6 +1098,9 @@ mc_repeater_cli:
     bls     .Ltime_ep_err
 .Ltime_ep_set:
     str     r7, [r4, #NODE_OFF_RTC_SEC]
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    orr     r0, r0, #0x0800         /* persist clock to flash */
+    strh    r0, [r4, #NODE_OFF_FLAGS]
     ldr     r12, =mc_timesync_note_set
     cmp     r12, #0
     beq     1f
@@ -1212,7 +1291,7 @@ mc_repeater_cli:
 .Lcli_done:
     mov     r0, r9
     pop     {r4-r10, pc}
-    .size mc_repeater_cli, . - mc_repeater_cli
+    .size _mc_repeater_cli_inner, . - _mc_repeater_cli_inner
 
     .section .rodata
 .Ls_cmd_ver:        .asciz "ver"
@@ -1256,6 +1335,7 @@ mc_repeater_cli:
 .Ls_cmd_get_prv:    .asciz "get prv.key"
 .Ls_cmd_get_pub:    .asciz "get public.key"
 .Ls_cmd_reboot:     .asciz "reboot"
+.Ls_cmd_clkreboot:  .asciz "clkreboot"
 .Ls_cmd_mcrs:       .asciz "mcrs"
 .Ls_mcrs_resp:      .asciz "> MCRS v3 (ommesh-fw 1 local, promicro/repeater, caps 0x3ffff)"
 .Ls_cmd_fw:         .asciz "fw"

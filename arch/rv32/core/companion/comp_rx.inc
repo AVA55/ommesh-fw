@@ -340,6 +340,7 @@ mc_companion_rx_packet:
     li      t1, MCRS_OPCODE;            beq t0, t1, .Lrx_rq_mcrs
     j       .Lrx_none
 .Lrx_rq_tl:
+    .weak hal_sensors_poll_lpp
     la      t0, g_comp_telem_modes; lbu t0, 0(t0); andi t0, t0, 3; beqz t0, .Lrx_none
     li      t1, 6; bltu s8, t1, 1f; lbu t0, 5(s7); andi t0, t0, 1; bnez t0, .Lrx_none
 1:  addi    s6, sp, 248
@@ -356,7 +357,14 @@ mc_companion_rx_packet:
     srli    t1, t0, 8;           sb t1, 10(s6)
     sb      t0, 11(s6)
     li      a3, 12
-2:  mv      a0, sp; li a1, MC_PT_RESPONSE; mv a2, s6; call _rx_build_return_pkt
+2:  la      t0, hal_sensors_poll_lpp
+    beqz    t0, 3f
+    addi    a0, s6, 4
+    li      a1, 140
+    addi    a2, a3, -4
+    jalr    ra, t0, 0
+    addi    a3, a0, 4
+3:  mv      a0, sp; li a1, MC_PT_RESPONSE; mv a2, s6; call _rx_build_return_pkt
     j       .Lrx_none
 .Lrx_rq_mcrs:
     li      t0, 6; bltu s8, t0, .Lrx_none

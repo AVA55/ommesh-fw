@@ -2092,12 +2092,22 @@ mc_companion_handle_frame:
     mov     r0, r5;                    bl _cmp_put8
     ldrb    r0, [r4, #NODE_OFF_TEMP_VALID]
     cmp     r0, #0
-    beq     .Lcmp_finish
+    beq     1f
     movs    r0, #1;                    bl _cmp_put8
     movs    r0, #LPP_TEMPERATURE;      bl _cmp_put8
     ldrh    r5, [r4, #NODE_OFF_TEMP_DC]
     lsrs    r0, r5, #8;                bl _cmp_put8
     mov     r0, r5;                    bl _cmp_put8
+1:  ldr     r12, =hal_sensors_poll_lpp
+    cmp     r12, #0
+    beq     .Lcmp_finish
+    cmp     r10, #12
+    blo     .Lcmp_finish
+    add     r0, r8, #8
+    sub     r1, r10, #8
+    sub     r2, r9, #8
+    blx     r12
+    add     r9, r0, #8
     b       .Lcmp_finish
 
 .Lcmd_send_bin_req:

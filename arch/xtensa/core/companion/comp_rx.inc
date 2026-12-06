@@ -713,6 +713,7 @@ mc_companion_rx_packet:
     addi    a10, a5, 16; l32i a11, a2, NODE_OFF_TX_COUNT; call8 comp_write_u32_le
     movi    a13, 56; j .Lrx_req_send
 .Lrx_req_tl:
+    .weak hal_sensors_poll_lpp
     movi    a8, 1; s8i a8, a5, 4; movi a8, LPP_VOLTAGE; s8i a8, a5, 5
     l16ui   a10, a2, NODE_OFF_BATT_MV; addi a10, a10, 5; movi a11, 10; call8 xt_udiv32
     extui   a8, a10, 8, 8; s8i a8, a5, 6; s8i a10, a5, 7
@@ -720,13 +721,21 @@ mc_companion_rx_packet:
     movi    a8, NODE_OFF_TEMP_VALID
     add     a8, a2, a8
     l8ui    a8, a8, 0
-    beqz    a8, .Lrx_req_send
+    beqz    a8, 1f
     movi    a8, 1; s8i a8, a5, 8; movi a8, LPP_TEMPERATURE; s8i a8, a5, 9
     movi    a8, NODE_OFF_TEMP_DC
     add     a8, a2, a8
     l16ui   a10, a8, 0
     extui   a8, a10, 8, 8; s8i a8, a5, 10; s8i a10, a5, 11
-    movi    a13, 12; j .Lrx_req_send
+    movi    a13, 12
+1:  movi    a8, hal_sensors_poll_lpp
+    beqz    a8, .Lrx_req_send
+    addi    a10, a5, 4
+    movi    a11, 140
+    addi    a12, a13, -4
+    callx8  a8
+    addi    a13, a10, 4
+    j       .Lrx_req_send
 .Lrx_req_ka:
     movi    a13, 4
 .Lrx_req_send:

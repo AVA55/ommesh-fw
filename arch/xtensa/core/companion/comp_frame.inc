@@ -1049,7 +1049,7 @@ mc_companion_handle_frame:
     movi    a8, NODE_OFF_TEMP_VALID
     add     a8, a2, a8
     l8ui    a8, a8, 0
-    beqz    a8, .Lcf_finish
+    beqz    a8, 1f
     movi    a8, 1;               s8i a8, a7, 12
     movi    a8, LPP_TEMPERATURE; s8i a8, a7, 13
     movi    a8, NODE_OFF_TEMP_DC
@@ -1057,6 +1057,13 @@ mc_companion_handle_frame:
     l16ui   a10, a8, 0
     extui   a8, a10, 8, 8; s8i a8, a7, 14; s8i a10, a7, 15
     movi    a4, 16
+1:  movi    a8, hal_sensors_poll_lpp
+    beqz    a8, .Lcf_finish
+    addi    a10, a7, 8
+    addi    a11, a6, -8
+    addi    a12, a4, -8
+    callx8  a8
+    addi    a4, a10, 8
     j       .Lcf_finish
 
 /* --- 40, 41, 42 --- */

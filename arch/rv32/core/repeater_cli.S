@@ -104,6 +104,7 @@ g_rptr_admin_acl:   .space (16 * 40)
 .Lcmd_get_prv:      .asciz "get prv.key"
 .Lcmd_get_pub:      .asciz "get public.key"
 .Lcmd_reboot:       .asciz "reboot"
+.Lcmd_clkreboot:    .asciz "clkreboot"
 /* Phase 2 CLI commands & bug fixes (#22, #23, mcrs, fw, seen.size, flood.ttl) */
 .Lcmd_mcrs:         .asciz "mcrs"
 .Lcmd_fw:           .asciz "fw"
@@ -415,6 +416,48 @@ g_rptr_admin_acl:   .space (16 * 40)
 .globl mc_repeater_cli
 .type mc_repeater_cli, @function
 mc_repeater_cli:
+    /* Optional "XX|" companion radio CLI tag (repeater.rs): strip & echo back */
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    beqz    a0, .Lcli_w_inner
+    beqz    a1, .Lcli_w_inner
+    beqz    a3, .Lcli_w_inner
+1:  beqz    a2, .Lcli_w_inner
+    lbu     t0, 0(a1)
+    li      t1, ' '
+    bne     t0, t1, 2f
+    addi    a1, a1, 1
+    addi    a2, a2, -1
+    j       1b
+2:  li      t0, 5
+    bltu    a2, t0, .Lcli_w_inner
+    lbu     t0, 2(a1)
+    li      t1, '|'
+    bne     t0, t1, .Lcli_w_inner
+    li      t0, 3
+    bltu    a4, t0, .Lcli_w_inner
+    lbu     t0, 0(a1); sb t0, 0(a3)
+    lbu     t0, 1(a1); sb t0, 1(a3)
+    sb      t1, 2(a3)
+    addi    a1, a1, 3
+    addi    a2, a2, -3
+    addi    a3, a3, 3
+    addi    a4, a4, -3
+    call    _mc_repeater_cli_inner
+    beqz    a0, 3f
+    addi    a0, a0, 3
+3:  lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+.Lcli_w_inner:
+    call    _mc_repeater_cli_inner
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+.size mc_repeater_cli, .-mc_repeater_cli
+
+.type _mc_repeater_cli_inner, @function
+_mc_repeater_cli_inner:
     addi    sp, sp, -48
     sw      ra, 44(sp)
     sw      s0, 40(sp)
@@ -870,13 +913,32 @@ mc_repeater_cli:
     call    .Lcli_put_hex
     j       .Lcli_ret
 
-    /* 12. "reboot" */
+    /* 12. "reboot" / "clkreboot" */
 .Lchk_reboot:
     la      a0, .Lcmd_reboot
     call    .Lcli_eq
-    beqz    a0, .Lchk_mcrs
+    beqz    a0, .Lchk_clkreboot
     lhu     t0, NODE_OFF_FLAGS(s0)
     ori     t0, t0, NODE_FLAG_REBOOT_PENDING
+    sh      t0, NODE_OFF_FLAGS(s0)
+    la      a0, .Lstr_ok_reboot
+    call    .Lcli_puts
+    j       .Lcli_ret
+
+.Lchk_clkreboot:
+    la      a0, .Lcmd_clkreboot
+    call    .Lcli_eq
+    beqz    a0, .Lchk_mcrs
+    li      t0, 1715806200
+    sw      t0, NODE_OFF_RTC_SEC(s0)
+    la      t0, mc_timesync_note_set
+    beqz    t0, 1f
+    mv      a0, s0
+    li      a1, TIME_CLOCK_UNKNOWN
+    jalr    ra, t0, 0
+1:  lhu     t0, NODE_OFF_FLAGS(s0)
+    li      t1, 0x0A00
+    or      t0, t0, t1
     sh      t0, NODE_OFF_FLAGS(s0)
     la      a0, .Lstr_ok_reboot
     call    .Lcli_puts
@@ -1403,7 +1465,7 @@ mc_repeater_cli:
     lw      s7, 12(sp)
     addi    sp, sp, 48
     ret
-.size mc_repeater_cli, .-mc_repeater_cli
+.size _mc_repeater_cli_inner, .-_mc_repeater_cli_inner
 
 /* ============================================================================
  * Read-Only MCRS Repeater Blob Loader (ESP32-C6 meshcore partition)

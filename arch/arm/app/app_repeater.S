@@ -1174,7 +1174,7 @@ app_main:
 .Lrptr_poll_cli:
     bl      hal_serial_read_byte
     cmp     r0, #0
-    blt     .Lrptr_sleep
+    blt     .Lrptr_chk_reboot
 
     /* Multiplexed binary frame ('<' at idle) or NMEA GPS ('$') or text CLI */
     ldr     r1, =g_frm_state
@@ -1250,7 +1250,7 @@ app_main:
 
 .Lrptr_exec_cli:
     cmp     r3, #0
-    beq     .Lrptr_sleep
+    beq     .Lrptr_chk_reboot
     movs    r0, #0
     str     r0, [r7]
     mov     r7, r3                  /* line len */
@@ -1459,6 +1459,25 @@ app_main:
     beq     5f
     bl      _app_apply_ota_if_ready
 5:
+    /* Persist clock to MCRS Blob::Clock (+0x6000/+0x7000) when dirty (clock sync / time / clkreboot) */
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    tst     r0, #0x0800
+    beq     6f
+    bic     r0, r0, #0x0800
+    strh    r0, [r4, #NODE_OFF_FLAGS]
+    ldr     r1, [r5, #BCFG_FLASH_ADDR]
+    cmp     r1, #0
+    beq     6f
+    ldr     r0, [r4, #NODE_OFF_RTC_SEC]
+    str     r0, [sp, #16]
+    movs    r0, #4
+    str     r0, [sp, #0]
+    ldr     r0, =g_app_flash_ops
+    add     r2, r1, #0x7000
+    add     r1, r1, #0x6000
+    add     r3, sp, #16
+    bl      mc_storage_save_pair_safe
+6:
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     tst     r0, #0x0200
     beq     .Lrptr_sleep

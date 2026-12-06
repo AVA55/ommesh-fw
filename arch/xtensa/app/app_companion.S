@@ -960,6 +960,10 @@ app_main:
     mov     a10, a4
     call8   comp_phase2_boot
 
+    /* Auto-detect I2C sensors on ESP32-S3 I2C0 bus */
+    mov     a10, a4
+    call8   hal_sensors_init
+
     /* Init SX1262, confirm ESP32 trial boot, and start native ESP32-S3 BLE */
     movi    a10, NODE_OFF_RADIO
     add     a10, a4, a10

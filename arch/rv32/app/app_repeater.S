@@ -141,7 +141,7 @@
 .Lrep_ina_out:      .space 12
 .Lrep_bme_out:      .space 12
 .Lrep_ds_epoch:     .space 4
-.Lrep_lpp_buf:      .space 64
+.Lrep_lpp_buf:      .space 128
 .Lrep_inplace_plan: .space INPLACE_PLAN_CAP
 .Lrep_ina_regs:     .space 8            /* die_id u16, bus u16, cur i16, pwr u16 */
 .Lrep_bme_tp26:     .space 26
@@ -628,11 +628,11 @@
     li      t0, 10
     divu    a3, a3, t0                  /* centi-volts */
     la      a0, .Lrep_lpp_buf
-    li      a1, 64
+    li      a1, 128
     li      a2, 1
     call    mc_lpp_add_volt
 
-    /* Refresh internal die temperature every 60s & append CayenneLPP temperature */
+    /* Refresh internal die temperature + I2C sensors every 60s */
     lw      t0, NODE_OFF_RTC_SEC(s0)
     li      t1, 60
     remu    t0, t0, t1
@@ -644,50 +644,25 @@
     li      t0, 1
     sb      t0, NODE_OFF_TEMP_VALID(s0)
 .Lrt1_lpp_temp:
+    li      a2, 4
     lbu     t0, NODE_OFF_TEMP_VALID(s0)
     beqz    t0, .Lrt1_lpp_done
     la      a0, .Lrep_lpp_buf
     addi    a0, a0, 4
-    li      a1, 60
+    li      a1, 124
     li      a2, 1
     lh      a3, NODE_OFF_TEMP_DC(s0)
     call    mc_lpp_add_temp
+    addi    a2, a0, 4
 .Lrt1_lpp_done:
-
-    /* Decode wired sensors only when populated/valid */
-    la      t0, .Lrep_sensor_flags
-    lw      t1, 0(t0)
-    andi    t2, t1, 1
-    beqz    t2, .Lrt1_chk_bme
-    la      t3, .Lrep_ina_regs
-    lhu     a0, 0(t3)
-    lhu     a1, 2(t3)
-    lh      a2, 4(t3)
-    lhu     a3, 6(t3)
-    la      a4, .Lrep_ina_out
-    call    mc_sensor_decode_ina226
-
-.Lrt1_chk_bme:
-    la      t0, .Lrep_sensor_flags
-    lw      t1, 0(t0)
-    andi    t2, t1, 2
-    beqz    t2, .Lrt1_chk_ds
-    la      a0, .Lrep_bme_tp26
-    la      a1, .Lrep_bme_hum7
-    la      a2, .Lrep_bme_raw8
-    la      a3, .Lrep_bme_out
-    call    mc_sensor_decode_bme280
-
-.Lrt1_chk_ds:
-    la      a0, .Lrep_ds_cal7
-    li      a1, 0
-    li      a2, 0
-    la      a3, .Lrep_ds_epoch
-    call    mc_sensor_decode_ds3231
-    beqz    a0, .Lrt1_chk_up
-    la      t0, .Lrep_ds_epoch
-    lw      t0, 0(t0)
-    sw      t0, NODE_OFF_RTC_SEC(s0)
+    /* Poll discovered I2C sensors every 60s (appends ch2+ CayenneLPP & syncs DS3231) */
+    lw      t0, NODE_OFF_RTC_SEC(s0)
+    li      t1, 60
+    remu    t0, t0, t1
+    bnez    t0, .Lrt1_chk_up
+    la      a0, .Lrep_lpp_buf
+    li      a1, 128
+    call    hal_sensors_poll_lpp
 
 .Lrt1_chk_up:
     la      t0, .Lrep_uplink_en
@@ -1119,7 +1094,7 @@ app_main:
 
 .Lrep_id_ready:
 
-    /* Sample initial internal die temperature */
+    /* Sample initial internal die temperature & auto-detect I2C sensors (D4/D5) */
     call    hal_read_temp_dC
     li      t0, MC_TEMP_INVALID
     beq     a0, t0, 1f
@@ -1127,6 +1102,8 @@ app_main:
     li      t0, 1
     sb      t0, NODE_OFF_TEMP_VALID(s0)
 1:
+    mv      a0, s0
+    call    hal_sensors_init
     /* Print startup banner */
     la      a0, .Lrep_banner
     li      a1, (.Lrep_banner_end - .Lrep_banner)

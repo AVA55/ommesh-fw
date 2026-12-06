@@ -85,6 +85,7 @@ g_rptr_screen_dirty:.space 1
 .Lstr_advert:       .asciz "advert"
 .Lstr_get_prv:      .asciz "get prv.key"
 .Lstr_reboot:       .asciz "reboot"
+.Lstr_clkreboot:    .asciz "clkreboot"
 .Lstr_mcrs:         .asciz "mcrs"
 .Lstr_fw:           .asciz "fw"
 .Lstr_set_gpass_eq: .asciz "set guest.password"
@@ -437,6 +438,49 @@ cli_parse_i32:
     .global mc_repeater_cli
     .type mc_repeater_cli, @function
 mc_repeater_cli:
+    /* Optional "XX|" companion radio CLI tag (repeater.rs): strip & echo back */
+    entry   sp, 32
+1:  beqz    a4, .Lcli_w_notag
+    l8ui    a8, a3, 0
+    movi    a9, ' '
+    bne     a8, a9, 2f
+    addi    a3, a3, 1
+    addi    a4, a4, -1
+    j       1b
+2:  movi    a8, 5
+    bltu    a4, a8, .Lcli_w_notag
+    l8ui    a8, a3, 2
+    movi    a9, '|'
+    bne     a8, a9, .Lcli_w_notag
+    movi    a8, 3
+    bltu    a6, a8, .Lcli_w_notag
+    l8ui    a8, a3, 0; s8i a8, a5, 0
+    l8ui    a8, a3, 1; s8i a8, a5, 1
+    s8i     a9, a5, 2
+    mov     a10, a2
+    addi    a11, a3, 3
+    addi    a12, a4, -3
+    addi    a13, a5, 3
+    addi    a14, a6, -3
+    call8   _mc_repeater_cli_inner
+    beqz    a10, 3f
+    addi    a10, a10, 3
+3:  mov     a2, a10
+    retw.n
+.Lcli_w_notag:
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    mov     a13, a5
+    mov     a14, a6
+    call8   _mc_repeater_cli_inner
+    mov     a2, a10
+    retw.n
+    .size mc_repeater_cli, .-mc_repeater_cli
+
+    .align 4
+    .type _mc_repeater_cli_inner, @function
+_mc_repeater_cli_inner:
     entry   sp, 48
 
     /* Trim trailing \r, \n, space, tab */
@@ -958,14 +1002,39 @@ mc_repeater_cli:
     retw.n
 
 .Lcli_chk_reboot:
-    /* 12. "reboot" */
+    /* 12. "reboot" / "clkreboot" */
     mov     a10, a3
     mov     a11, a4
     movi    a12, .Lstr_reboot
     call8   cli_eq
-    beqz    a10, .Lcli_chk_mcrs
+    beqz    a10, .Lcli_chk_clkreboot
     l16ui   a8, a2, NODE_OFF_FLAGS
     movi    a9, NODE_FLAG_REBOOT
+    or      a8, a8, a9
+    s16i    a8, a2, NODE_OFF_FLAGS
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_reb_ok
+    call8   cli_append_cstr
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_clkreboot:
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_clkreboot
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_mcrs
+    movi    a8, 1715806200
+    s32i    a8, a2, NODE_OFF_RTC_SEC
+    movi    a8, mc_timesync_note_set
+    beqz    a8, 1f
+    mov     a10, a2
+    movi    a11, TIME_CLOCK_UNKNOWN
+    callx8  a8
+1:  l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, 0x0A00
     or      a8, a8, a9
     s16i    a8, a2, NODE_OFF_FLAGS
     mov     a10, a5
@@ -1582,7 +1651,7 @@ mc_repeater_cli:
     call8   cli_append_cstr
     mov     a2, a10
     retw.n
-    .size mc_repeater_cli, .-mc_repeater_cli
+    .size _mc_repeater_cli_inner, .-_mc_repeater_cli_inner
 
 /* ============================================================================
  * Read-Only MCRS Repeater Blob Loader (ESP32-S3 meshcore partition)

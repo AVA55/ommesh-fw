@@ -123,7 +123,7 @@ g_last_tel_ms:  .space 4
 g_last_ui_ms:   .space 4
 g_last_rf_ms:   .space 4
 g_sensor_out:   .space 16
-g_lpp_buf:      .space 64
+g_lpp_buf:      .space 128
 g_uplink_buf:   .space 384
 g_nmea_buf:     .space 96
 g_nmea_len:     .space 4
@@ -471,7 +471,7 @@ rep_poll_telemetry_ui:
     mov     a14, a10
     movi    a10, g_lpp_buf
     movi    a11, 0
-    movi    a12, 64
+    movi    a12, 128
     movi    a13, 1
     call8   mc_lpp_add_volt
     mov     a7, a10                 /* a7 = lpp_len (4 or 8) */
@@ -490,19 +490,18 @@ rep_poll_telemetry_ui:
     mov     a14, a10
     movi    a10, g_lpp_buf
     mov     a11, a7
-    movi    a12, 64
+    movi    a12, 128
     movi    a13, 1
     call8   mc_lpp_add_temp
     mov     a7, a10
 .Lrpt_after_temp:
 
-    /* Decode board I2C sensor frames when cached (INA226 / BME280 / DS3231) */
-    movi    a10, 0x2261; movi a11, 0; movi a12, 0; movi a13, 0; movi a14, g_sensor_out
-    call8   mc_sensor_decode_ina226
-    movi    a10, g_lpp_buf; movi a11, g_lpp_buf + 26; movi a12, g_lpp_buf + 34; movi a13, g_sensor_out
-    call8   mc_sensor_decode_bme280
-    movi    a10, g_lpp_buf; movi a11, 0; movi a12, 0; movi a13, g_sensor_out
-    call8   mc_sensor_decode_ds3231
+    /* Poll discovered I2C sensors (ch2+ CayenneLPP) and sync DS3231 RTC */
+    movi    a10, g_lpp_buf
+    movi    a11, 128
+    mov     a12, a7
+    call8   hal_sensors_poll_lpp
+    mov     a7, a10
 
     /* Build Ed25519 JWT + MQTT PUBLISH uplink payload */
     addi    a10, a2, NODE_OFF_PRV_KEY
@@ -802,6 +801,10 @@ app_main:
     /* Run Phase 2 boot initialization (trial rollback, OTA, BLE+TRNG, LFS/storage, UI) */
     mov     a10, a4
     call8   rep_phase2_boot
+
+    /* Auto-detect I2C sensors (AHTX0/BME280/BMP280/SHTC3/SHT4X/INA219/INA226/SHT3X/DS3231) */
+    mov     a10, a4
+    call8   hal_sensors_init
 
     /* Initialize SX1262 LoRa radio with up to 3 attempts; record err if all fail */
     movi    a6, 3

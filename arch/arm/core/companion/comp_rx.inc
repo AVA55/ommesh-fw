@@ -711,6 +711,7 @@ mc_companion_rx_packet:
     b       .Lrx_none
 
 .Lrx_req_telem:
+    .weak hal_sensors_poll_lpp
     /* Check base telemetry mode in g_comp_telem_modes (bits 0..1: 0=deny, 1=flags, 2=allow_all) */
     ldr     r0, =g_comp_telem_modes; ldrb r0, [r0]
     ands    r0, r0, #3
@@ -747,7 +748,15 @@ mc_companion_rx_packet:
     lsrs    r1, r0, #8;           strb r1, [r6, #10]
     strb    r0, [r6, #11]
     movs    r3, #12
-3:  mov     r0, sp
+3:  ldr     r12, =hal_sensors_poll_lpp
+    cmp     r12, #0
+    beq     4f
+    adds    r0, r6, #4
+    movs    r1, #140
+    subs    r2, r3, #4
+    blx     r12
+    adds    r3, r0, #4
+4:  mov     r0, sp
     movs    r1, #MC_PT_RESPONSE
     mov     r2, r6
     bl      _rx_build_return_pkt
