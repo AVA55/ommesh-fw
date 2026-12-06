@@ -394,7 +394,7 @@ _rptr_dispatch_frame:
     movs    r1, #8;                     strb r1, [r0, #2]
     ldr     r1, =.Ls_banner_rptr
     movs    r2, #0
-2:  cmp     r2, #25; bhs 3f
+2:  cmp     r2, #20; bhs 3f
     ldrb    r3, [r1, r2]; adds r12, r0, #20; strb r3, [r12, r2]; adds r2, r2, #1; b 2b
 3:  ldr     r1, =.Ls_ver_rptr
     movs    r2, #0
@@ -810,7 +810,7 @@ app_main:
     bl      _rptr_refresh_ui
 
     ldr     r0, =.Ls_banner_rptr
-    movs    r1, #35
+    movs    r1, #22
     bl      hal_serial_write
 
     /* Init SX1262 radio and start continuous RX */
@@ -1351,14 +1351,14 @@ app_main:
     b       .Lrptr_loop
     .size app_main, . - app_main
 
-.Ls_def_name:    .asciz "MeshCore-ASM"
+.Ls_def_name:    .asciz "ommesh-fw"
 .Ls_def_pass:    .asciz "password"
 .Ls_reg_eu:      .ascii "#Europe"
 .Ls_mqtt_aud:    .asciz "agent.ommesh.ru"
 .Ls_mqtt_topic:  .asciz "mesh/telemetry"
 .Ls_disp_rptr:   .asciz "MeshCore Rptr"
-.Ls_ver_rptr:    .asciz "v1.19.0-asm"
-.Ls_banner_rptr: .ascii "MeshCore ASM Repeater v1.19.0-asm\r\n"
+.Ls_ver_rptr:    .asciz "ommesh-fw 1"
+.Ls_banner_rptr: .ascii "ommesh-fw 1 Repeater\r\n"
 .Ls_ble_open:    .ascii "OK BLE 300s PIN: 123456\n"
 .Ls_fw_conf:     .ascii "OK FW CONFIRM\n"
 .Ls_crlf:        .ascii "\r\n"

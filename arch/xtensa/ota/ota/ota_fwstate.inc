@@ -159,5 +159,5 @@ mc_mcrs_elf_meta:
     .word 0                         /* release counter (0 = local) */
     .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_SCREEN | MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_WIFI_OTA | MCRS_CAP_MQTT | MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_ROOM | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
     .byte 11                        /* version length */
-    .ascii "v1.19.0-asm"
+    .ascii "ommesh-fw 1"
     .byte 0

@@ -167,7 +167,7 @@
     .align 4
 
 .Lota_default_ver:
-    .asciz "v1.19.0-asm"
+    .asciz "ommesh-fw 1"
 
 .Lota_nrf_magic:
     .ascii "MCRS-NRF"

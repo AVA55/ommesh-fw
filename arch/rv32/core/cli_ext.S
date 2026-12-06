@@ -32,13 +32,13 @@
 .Lce_ok_zerohop:    .asciz "OK - zerohop advert sent"
 .Lce_ok_pwroff:     .asciz "OK - powering off"
 .Lce_ok_reboot:     .asciz "OK - rebooting"
-.Lce_mcrs_resp:     .asciz "> MCRS v3 (v1.19.0-asm)"
-.Lce_fw_resp:       .asciz "> v1.19.0-asm (no pending update)"
+.Lce_mcrs_resp:     .asciz "> MCRS v3 (ommesh-fw 1)"
+.Lce_fw_resp:       .asciz "> ommesh-fw 1 (no pending update)"
 .Lce_acl_empty:     .asciz "ACL: empty"
 .Lce_hex:           .ascii "0123456789ABCDEF"
 
 /* Board names for board_id 1..10 + fallback */
-.Lce_brd_def:       .asciz "meshcore-asm"
+.Lce_brd_def:       .asciz "ommesh-fw"
 .Lce_brd_1:         .asciz "promicro"
 .Lce_brd_2:         .asciz "t-echo"
 .Lce_brd_3:         .asciz "t114"

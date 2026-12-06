@@ -48,7 +48,7 @@ g_rptr_admin_cnt:   .space 4
 g_rptr_admin_acl:   .space (16 * 40)
 
 .section .rodata.repeater_cli, "a", @progbits
-.Lstr_ver:          .asciz "v1.19.0-asm"
+.Lstr_ver:          .asciz "ommesh-fw 1"
 .Lstr_ok:           .asciz "OK"
 .Lstr_ok_advert:    .asciz "OK - Advert sent"
 .Lstr_ok_reboot:    .asciz "OK - rebooting"
@@ -117,8 +117,8 @@ g_rptr_admin_acl:   .space (16 * 40)
 .Lcmd_get_dc:       .asciz "get dutycycle"
 .Lcmd_set_dc:       .asciz "set dutycycle "
 .Lstr_dc_err:       .asciz "ERROR: dutycycle must be 1-100"
-.Lstr_mcrs_info:    .asciz "> MCRS v3 (v1.19.0-asm local, xiao-c6/repeater, caps 0x38ea2)"
-.Lstr_fw_info:      .asciz "> fw v1.19.0-asm (xiao-c6/repeater)"
+.Lstr_mcrs_info:    .asciz "> MCRS v3 (ommesh-fw 1 local, xiao-c6/repeater, caps 0x38ea2)"
+.Lstr_fw_info:      .asciz "> fw ommesh-fw 1 (xiao-c6/repeater)"
 .Lstr_ok_seen:      .asciz "OK - seen table size "
 .Lstr_ok_fttl_off:  .asciz "OK - flood ttl off"
 .Lstr_ok_fttl_pfx:  .asciz "OK - flood ttl "

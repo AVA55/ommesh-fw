@@ -190,8 +190,8 @@ g_comp_gps_en:          .byte 1
     .section .rodata
     .align 4
 .Lcomp_build_date:      .asciz "2026-12-03"
-.Lcomp_mfr:             .asciz "MeshCore-ASM Xtensa ESP32-S3"
-.Lcomp_fw_ver:          .asciz "v1.19.0-asm"
+.Lcomp_mfr:             .asciz "ommesh-fw ESP32-S3"
+.Lcomp_fw_ver:          .asciz "ommesh-fw 1"
 .Lcomp_pub_name:        .asciz "Public"
 .Lcomp_pub_psk:         .byte 0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a
                         .byte 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72

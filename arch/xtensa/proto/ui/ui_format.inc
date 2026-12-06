@@ -466,7 +466,7 @@ _ui_ota_info:
 6:  s32i    a6, a3, 0; s32i a7, a4, 0
     movi    a8, g_ui_ota_ver; beqz a8, 7f
     l8ui    a9, a8, 0; bnez a9, 8f
-7:  movi    a8, .Ls_omcasm
+7:  movi    a8, .Ls_fw_brand
 8:  s32i    a8, a5, 0
     movi    a8, OTA_UI_RECEIVING; beq a2, a8, 10f
     movi    a8, OTA_UI_VERIFYING; beq a2, a8, 11f

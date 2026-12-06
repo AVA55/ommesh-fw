@@ -1,7 +1,7 @@
 # MeshCore Pure Assembly — Architecture & ABI Specification
 
 This repository (`C:\projects\meshcore_asm`) is a **100% pure hand-written assembly** port of
-`C:\projects\meshcore_rust` (MeshCore v1.19 wire-compatible LoRa mesh firmware) covering **all 10
+`C:\projects\meshcore_rust` (MeshCore wire-compatible LoRa mesh firmware) covering **all 10
 hardware boards** across **3 CPU architectures**:
 
 | Architecture | Toolchain | QEMU User Runner (WSL2) | Boards |
@@ -100,7 +100,7 @@ All struct offsets are defined in `include/meshcore_consts.inc`.
 9. **`mc_mesh_route_rx(NodeState *node, Packet *pkt) -> u32 action`**
    - Checks dedup (`mc_seen_check_add`), handles `ADVERT` neighbor update, `TRACE` (append SNR & forward), `DIRECT` (match first hop hash, strip hop, forward or deliver locally), `FLOOD` (if repeater enabled & hops < max_hops & not loop, append own hop hash & return `ROUTE_FORWARD_FLOOD`).
 10. **`mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) -> u32 resp_len`**
-    - Handles text CLI commands: `ver` (`v1.19.0-asm`), `get name`, `set name <name>`, `get radio`, `set tx <dbm>`, `get freq`, `clock`, `stats`, `neighbors`, `advert`, `get prv.key`, `reboot`.
+    - Handles text CLI commands: `ver` (`ommesh-fw 1`), `get name`, `set name <name>`, `get radio`, `set tx <dbm>`, `get freq`, `clock`, `stats`, `neighbors`, `advert`, `get prv.key`, `reboot`.
 11. **`mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len, u8 *out_frame, u32 out_cap) -> u32 out_len`**
     - Handles MeshCore v14 binary frames (`<` len_lo len_hi cmd... -> `>` len_lo len_hi resp...):
       `CMD_APP_START`, `CMD_DEVICE_QUERY`, `CMD_GET_DEVICE_TIME`, `CMD_SET_DEVICE_TIME`,

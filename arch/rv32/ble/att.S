@@ -75,7 +75,7 @@
     .balign 4
 
 ble_default_name:
-    .ascii "MeshCore-ASM"
+    .ascii "ommesh-fw"
 
 /* Nordic UART Service UUIDs (on-the-air little-endian order):
  *   Service: 6E400001-B5A3-F393-E0A9-E50E24DCCA9E
@@ -256,10 +256,10 @@ mc_ble_init:
     remu t1, a2, t0
     sw   t1, BLE_OFF_PASSKEY(a0)
 
-    /* Default device name "MeshCore-ASM" (12 bytes) */
+    /* Default device name "ommesh-fw" (9 bytes) */
     la   t0, ble_default_name
     addi t1, a0, BLE_OFF_NAME
-    li   t2, 12
+    li   t2, 9
 .Lbi_name:
     lbu  t3, 0(t0)
     sb   t3, 0(t1)
@@ -267,7 +267,7 @@ mc_ble_init:
     addi t1, t1, 1
     addi t2, t2, -1
     bnez t2, .Lbi_name
-    li   t0, 12
+    li   t0, 9
     sb   t0, BLE_OFF_NAME_LEN(a0)
 
     /* Seed PRNG from addr6 ^ passkey ^ constant */

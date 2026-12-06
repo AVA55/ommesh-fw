@@ -70,7 +70,7 @@
     .align 4
 
 .Lble_default_name:
-    .ascii "MeshCore-ASM"
+    .ascii "ommesh-fw"
     .equ BLE_DEFAULT_NAME_LEN, . - .Lble_default_name
 
 /* Nordic UART Service UUIDs (128-bit LE air order: 6E400001/2/3-B5A3-F393-E0A9-E50E24DCCA9E) */
@@ -285,7 +285,7 @@ mc_ble_init:
 .Linit_seed_ok:
     s32i    a8, a2, BLE_OFF_PRNG
 
-    /* Default Device Name = "MeshCore-ASM" (12B) */
+    /* Default Device Name = "ommesh-fw" (9B) */
     movi    a8, BLE_DEFAULT_NAME_LEN
     s8i     a8, a2, BLE_OFF_NAME_LEN
     addi    a10, a2, BLE_OFF_NAME

@@ -1563,7 +1563,7 @@ mc_cli_ext:
 .Ls_ce_brd_8:       .asciz "heltec-v3"
 .Ls_ce_brd_9:       .asciz "heltec-paper"
 .Ls_ce_brd_10:      .asciz "t3s3"
-.Ls_ce_brd_def:     .asciz "meshcore-asm"
+.Ls_ce_brd_def:     .asciz "ommesh-fw"
 
 .Ls_ce_gt:          .asciz "> "
 .Ls_ce_ok:          .asciz "OK"
@@ -1582,8 +1582,8 @@ mc_cli_ext:
 .Ls_ce_adv_zh_ok:   .asciz "OK - zerohop advert sent"
 .Ls_ce_pwroff_ok:   .asciz "OK - powering off"
 .Ls_ce_reboot_ok:   .asciz "OK - rebooting"
-.Ls_ce_mcrs_resp:   .asciz "> MCRS v3 (v1.19.0-asm)"
-.Ls_ce_fw_resp:     .asciz "> v1.19.0-asm (no pending update)"
+.Ls_ce_mcrs_resp:   .asciz "> MCRS v3 (ommesh-fw 1)"
+.Ls_ce_fw_resp:     .asciz "> ommesh-fw 1 (no pending update)"
 .Ls_ce_acl_empty:   .asciz "ACL: empty"
 
 .Ls_ce_board:       .asciz "board"

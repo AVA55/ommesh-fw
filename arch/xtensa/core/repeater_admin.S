@@ -25,7 +25,7 @@
 
     .section .rodata
     .align 4
-.Lra_ver_nl:        .asciz "v1.19.0-asm\n"
+.Lra_ver_nl:        .asciz "ommesh-fw 1\n"
 
     .text
 
@@ -844,7 +844,7 @@ mc_repeater_rx_admin_pkt:
     j       .Lxrap_rq_send
 
 .Lxrap_rq_owner:
-    /* [sender_ts(4B), "v1.19.0-asm\n", node_name, "\n", g_rptr_owner_info] (<=150B) */
+    /* [sender_ts(4B), "ommesh-fw 1\n", node_name, "\n", g_rptr_owner_info] (<=150B) */
     movi    a6, 4
     movi    a12, 150
     movi    a13, .Lra_ver_nl

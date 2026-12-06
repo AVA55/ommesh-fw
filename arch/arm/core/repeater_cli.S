@@ -1175,7 +1175,7 @@ mc_repeater_cli:
 
     .section .rodata
 .Ls_cmd_ver:        .asciz "ver"
-.Ls_ver_resp:       .asciz "v1.19.0-asm"
+.Ls_ver_resp:       .asciz "ommesh-fw 1"
 .Ls_cmd_get_name:   .asciz "get name"
 .Ls_cmd_set_name:   .asciz "set name "
 .Ls_cmd_get_radio:  .asciz "get radio"
@@ -1209,9 +1209,9 @@ mc_repeater_cli:
 .Ls_cmd_get_pub:    .asciz "get public.key"
 .Ls_cmd_reboot:     .asciz "reboot"
 .Ls_cmd_mcrs:       .asciz "mcrs"
-.Ls_mcrs_resp:      .asciz "> MCRS v3 (v1.19.0-asm local, promicro/repeater, caps 0x3ffff)"
+.Ls_mcrs_resp:      .asciz "> MCRS v3 (ommesh-fw 1 local, promicro/repeater, caps 0x3ffff)"
 .Ls_cmd_fw:         .asciz "fw"
-.Ls_fw_resp:        .asciz "> v1.19.0-asm (no pending update)"
+.Ls_fw_resp:        .asciz "> ommesh-fw 1 (no pending update)"
 .Ls_cmd_get_guest:  .asciz "get guest.password"
 .Ls_cmd_set_guest_bare: .asciz "set guest.password"
 .Ls_cmd_set_guest:  .asciz "set guest.password "

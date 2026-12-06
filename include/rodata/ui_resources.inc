@@ -1,5 +1,5 @@
 /* ============================================================================
- * Shared OMCASM UI Read-Only Resources (ARM Thumb-2, RISC-V RV32, Xtensa LX7)
+ * Shared ommesh-fw UI Read-Only Resources (ARM Thumb-2, RISC-V RV32, Xtensa LX7)
  * Includes:
  *   - Russian page title pointer tables (.Lui_comp_titles, .Lui_rptr_titles)
  *   - All 86 UTF-8 Russian/ASCII UI strings (.Lt_*, .Ls_*, .Lhex_chars)
@@ -52,7 +52,7 @@
 .Ls_middot_sp:      .asciz " · "
 .Ls_lbl_id:         .asciz "ID узла"
 .Ls_lbl_fw:         .asciz "Сборка"
-.Ls_fw_passport:    .asciz "OMCASM v1.19"
+.Ls_fw_passport:    .asciz "ommesh-fw 1"
 .Ls_pusto:          .asciz "Пусто"
 .Ls_no_msgs:        .asciz "Нет сообщений"
 .Ls_gps_search:     .asciz "Поиск..."
@@ -117,7 +117,7 @@
 .Ls_ota_cancel_s:   .asciz "Нажм: Отмена"
 .Ls_err_hash:       .asciz "Код #"
 .Ls_sboy:           .asciz "Сбой"
-.Ls_omcasm:         .asciz "OMCASM"
+.Ls_fw_brand:       .asciz "ommesh-fw"
 .Ls_sp_kib:         .asciz " КиБ"
 .Ls_sl_sp:          .asciz " / "
 .Lhex_chars:        .ascii "0123456789ABCDEF"

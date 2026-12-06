@@ -12,10 +12,10 @@ g_esp_app_desc:
     .word 0xABCD5432                /* magic_word */
     .word 0                         /* secure_version */
     .word 0, 0                      /* reserv1[2] */
-    .ascii "1.19.0-asm"             /* version[32] */
-    .space 22
-    .ascii "meshcore-asm"           /* project_name[32] */
-    .space 20
+    .ascii "ommesh-fw 1"            /* version[32] */
+    .space 21
+    .ascii "ommesh-fw"              /* project_name[32] */
+    .space 23
     .ascii "00:00:00"               /* time[16] */
     .space 8
     .ascii "2026-12-05"             /* date[16] */

@@ -1,4 +1,4 @@
-# MeshCore ASM — End-to-End Subsystem Flows & Hardware Map
+# ommesh-fw — End-to-End Subsystem Flows & Hardware Map
 
 > **Agent Fast-Path**: Read this file (~200 lines) *before* opening any `.S` file.
 > Use `python tools/symbol_index.py` (`--board`, `--refs`, `--outline`, `--const`) to jump straight to the exact 50–100 lines you need.

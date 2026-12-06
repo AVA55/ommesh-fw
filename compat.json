@@ -1,0 +1,32 @@
+{
+  "firmware": "ommesh-fw",
+  "versioning": "sequential",
+  "portal": "https://fw.ommesh.ru",
+  "versions": [
+    {
+      "version": 1,
+      "label": "ommesh-fw 1",
+      "date": "2026-12-06",
+      "protocol": {
+        "companion": 14,
+        "mcrs": 3,
+        "meshcore": {
+          "repo": "meshcore-dev/MeshCore",
+          "commit": "7df3b9826f5530f0a95f4d7c0d92875ea8b4f664",
+          "short": "7df3b9826f55",
+          "date": "2026-12-03",
+          "pr": 4014,
+          "summary": "Read-only пароль и сохранённый ACL, телеметрия по подписке (репитеры и сенсоры), периодический GPS и GpsGuard, RTC guard, advert.loc, adc.multiplier, ble.name, дробный tz.offset, Scope 0 и фильтрация LoRa без CRC"
+        },
+        "meshcore_rs": {
+          "repo": "cm4ker/meshcore-rs",
+          "commit": "50e1f91bb420852ea1826f1fa8bd5ff79feb88de",
+          "short": "50e1f91",
+          "date": "2026-12-04",
+          "pr": 68,
+          "summary": "Хранилище MCRS/MCLG, MCRS v3, потоковая дельта-OTA (bsdiff40 + zlib + MCIP), TimeServe, BLE LESC, температура МК в CayenneLPP"
+        }
+      }
+    }
+  ]
+}

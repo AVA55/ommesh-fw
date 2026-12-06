@@ -1309,4 +1309,4 @@ mc_repeater_rx_admin_pkt:
     .ltorg
 
     .section .rodata
-.Ls_rap_ver_nl:     .asciz "v1.19.0-asm\n"
+.Ls_rap_ver_nl:     .asciz "ommesh-fw 1\n"

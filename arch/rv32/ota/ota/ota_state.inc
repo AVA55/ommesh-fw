@@ -163,7 +163,7 @@ mc_mcrs_meta:
     .word 0                     /* release counter (0 = local) */
     .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_WIFI_OTA | MCRS_CAP_MQTT | MCRS_CAP_TIMESYNC | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
     .byte 11
-    .ascii "v1.19.0-asm"
+    .ascii "ommesh-fw 1"
     .byte 0
     .balign 4
     .size mc_mcrs_meta, .-mc_mcrs_meta
@@ -171,7 +171,7 @@ mc_mcrs_meta:
     .section .rodata.ota, "a", @progbits
     .balign 4
 ota_default_fw_ver:
-    .asciz "v1.19.0-asm"
+    .asciz "ommesh-fw 1"
 nrf_trailer_magic:
     .ascii "MCRS-NRF"
 

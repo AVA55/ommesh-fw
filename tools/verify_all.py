@@ -315,7 +315,7 @@ def _build_and_verify_board(board: str, role: str, cfg, quiet: bool = False):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="MeshCore ASM end-to-end verification suite")
+    ap = argparse.ArgumentParser(description="ommesh-fw end-to-end verification suite")
     ap.add_argument("--arch", action="append", help="Filter architectures (arm, rv32, xtensa; comma-separated or repeatable)")
     ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, ui-ota, or <arch>-<suite>)")
     ap.add_argument("--board", action="append", help="Filter board builds (comma-separated or repeatable)")

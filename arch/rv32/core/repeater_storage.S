@@ -44,6 +44,11 @@
 .Lrpk_fttl:         .asciz "flood_ttl="
 .Lrpk_ota_root:     .asciz "ota_root="
 .Lrpk_ota_owner:    .asciz "ota_owner="
+.Lrpk_wifi_ssid:    .asciz "wifi_ssid="
+.Lrpk_wifi_pwd:     .asciz "wifi_pwd="
+.Lrpk_wifi_en:      .asciz "wifi_enabled="
+.Lrpk_mqtt_iata:    .asciz "mqtt_iata="
+.Lrpk_mqtt_brk:     .asciz "mqtt_brokers="
 .Lrpk_time_sync:    .asciz "time_sync="
 .Lrpk_time_serve:   .asciz "time_serve="
 .Lrpk_time_beacons: .asciz "time_beacons="
@@ -57,6 +62,16 @@ g_rptr_ota_policy:  .space 24
 g_rptr_ota_roots:   .space 128
 .globl g_rptr_ota_owners
 g_rptr_ota_owners:  .space 128
+.globl g_rptr_wifi_ssid
+g_rptr_wifi_ssid:   .space 36
+.globl g_rptr_wifi_pwd
+g_rptr_wifi_pwd:    .space 68
+.globl g_rptr_wifi_en
+g_rptr_wifi_en:     .space 4
+.globl g_rptr_mqtt_iata
+g_rptr_mqtt_iata:   .space 16
+.globl g_rptr_mqtt_brokers
+g_rptr_mqtt_brokers:.space 4
 
 .section .text.mc_repeater_load_mcrs_flash, "ax", @progbits
 .balign 4
@@ -168,6 +183,8 @@ mc_repeater_load_mcrs_flash:
     sw      s6, NODE_OFF_RTC_SEC(s0)
 
 .Lrvr_prefs:
+    la      t0, g_rptr_wifi_en;      li t1, 1;    sw t1, 0(t0)
+    la      t0, g_rptr_mqtt_brokers; li t1, 0x08; sw t1, 0(t0)
     mv      a0, s1
     li      t0, 0x2000; add a1, s2, t0
     li      t0, 0x3000; add a2, s2, t0
@@ -213,6 +230,11 @@ mc_repeater_load_mcrs_flash:
     la      a1, .Lrpk_fttl;      call .Lrvr_pfx; bnez a0, .Lrvr_k_fttl
     la      a1, .Lrpk_ota_root;  call .Lrvr_pfx; bnez a0, .Lrvr_k_root
     la      a1, .Lrpk_ota_owner; call .Lrvr_pfx; bnez a0, .Lrvr_k_otaown
+    la      a1, .Lrpk_wifi_ssid; call .Lrvr_pfx; bnez a0, .Lrvr_k_wssid
+    la      a1, .Lrpk_wifi_pwd;  call .Lrvr_pfx; bnez a0, .Lrvr_k_wpwd
+    la      a1, .Lrpk_wifi_en;   call .Lrvr_pfx; bnez a0, .Lrvr_k_wen
+    la      a1, .Lrpk_mqtt_iata; call .Lrvr_pfx; bnez a0, .Lrvr_k_miata
+    la      a1, .Lrpk_mqtt_brk;  call .Lrvr_pfx; bnez a0, .Lrvr_k_mbrk
     la      a1, .Lrpk_time_sync;    call .Lrvr_pfx; bnez a0, .Lrvr_k_tsync
     la      a1, .Lrpk_time_serve;   call .Lrvr_pfx; bnez a0, .Lrvr_k_tserve
     la      a1, .Lrpk_time_beacons; call .Lrvr_pfx; bnez a0, .Lrvr_k_tbeac
@@ -297,6 +319,18 @@ mc_repeater_load_mcrs_flash:
     la      a1, g_rptr_ota_owners; call .Lrvr_fps
     la      t0, g_rptr_ota_policy; sw a0, 12(t0)
     j       .Lrvr_next
+.Lrvr_k_wssid:
+    la      a1, g_rptr_wifi_ssid; li a2, 32; call .Lrvr_cstr; j .Lrvr_next
+.Lrvr_k_wpwd:
+    la      a1, g_rptr_wifi_pwd;  li a2, 64; call .Lrvr_cstr; j .Lrvr_next
+.Lrvr_k_wen:
+    li      a1, 1; call .Lrvr_scaled
+    la      t0, g_rptr_wifi_en; sw a0, 0(t0); j .Lrvr_next
+.Lrvr_k_miata:
+    la      a1, g_rptr_mqtt_iata; li a2, 15; call .Lrvr_cstr; j .Lrvr_next
+.Lrvr_k_mbrk:
+    li      a1, 1; call .Lrvr_scaled
+    la      t0, g_rptr_mqtt_brokers; sw a0, 0(t0); j .Lrvr_next
 .Lrvr_k_tsync:
     li      a1, 1; call .Lrvr_scaled
     la      t0, mc_timesync_set_mode; beqz t0, .Lrvr_next; jalr ra, t0, 0

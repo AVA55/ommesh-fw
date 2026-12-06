@@ -322,6 +322,9 @@ mc_repeater_load_mcrs_flash:
     movi    a8, g_rptr_wifi_en
     movi    a9, 1
     s32i    a9, a8, 0
+    movi    a8, g_rptr_mqtt_brokers
+    movi    a9, 0x08
+    s32i    a9, a8, 0
     mov     a10, a3
     movi    a9, 0x2000; add a11, a4, a9
     movi    a9, 0x3000; add a12, a4, a9

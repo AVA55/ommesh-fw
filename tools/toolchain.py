@@ -362,7 +362,7 @@ def build_board(board: str, role: str, quiet: bool = False):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="MeshCore ASM build & QEMU runner")
+    ap = argparse.ArgumentParser(description="ommesh-fw build & QEMU runner")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_build = sub.add_parser("build", help="Build one or all board images")

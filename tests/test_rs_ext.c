@@ -416,7 +416,7 @@ int test_main(void) {
     u32 n = run_cli("mcrs");
     CHECK(n >= 9 && memcmp(g_out, "> MCRS v3", 9) == 0, "cli_mcrs");
     n = run_cli("fw");
-    CHECK(n >= 10 && t_memfind(g_out, n, "v1.19", 5) >= 0, "cli_fw");
+    CHECK(n >= 10 && t_memfind(g_out, n, "ommesh-fw 1", 11) >= 0, "cli_fw");
     n = run_cli("set seen.size 100");
     CHECK(t_memfind(g_out, n, "Err", 3) >= 0 || t_memfind(g_out, n, "ERR", 3) >= 0, "cli_seen_err");
     n = run_cli("set seen.size 256");

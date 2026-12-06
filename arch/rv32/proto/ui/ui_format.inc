@@ -363,7 +363,7 @@ _ui_ota_info:
 6:  sw      t1, 0(a1); sw t2, 0(a2)
     la      t0, .Lw_ota_ver; lw t0, 0(t0); beqz t0, 7f
     lbu     t3, 0(t0); bnez t3, 8f
-7:  la      t0, .Ls_omcasm
+7:  la      t0, .Ls_fw_brand
 8:  sw      t0, 0(a3)
     li      t0, OTA_UI_RECEIVING; beq a0, t0, 10f
     li      t0, OTA_UI_VERIFYING; beq a0, t0, 11f

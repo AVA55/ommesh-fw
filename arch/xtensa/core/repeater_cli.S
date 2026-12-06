@@ -46,7 +46,7 @@ g_rptr_screen_dirty:.space 1
     .section .rodata
     .align 4
 .Lstr_ver:          .asciz "ver"
-.Lstr_ver_resp:     .asciz "v1.19.0-asm"
+.Lstr_ver_resp:     .asciz "ommesh-fw 1"
 .Lstr_get_name:     .asciz "get name"
 .Lstr_set_name:     .asciz "set name "
 .Lstr_get_radio:    .asciz "get radio"
@@ -97,8 +97,8 @@ g_rptr_screen_dirty:.space 1
 .Lstr_set_dc:       .asciz "set dutycycle "
 .Lstr_err_dc:       .asciz "ERROR: dutycycle must be 1-100"
 
-.Lstr_mcrs_resp:    .asciz "> MCRS v3 (v1.19.0-asm local, esp32s3/repeater, caps 0x3ffff)"
-.Lstr_fw_resp:      .asciz "> v1.19.0-asm (trial: none)"
+.Lstr_mcrs_resp:    .asciz "> MCRS v3 (ommesh-fw 1 local, esp32s3/repeater, caps 0x3ffff)"
+.Lstr_fw_resp:      .asciz "> ommesh-fw 1 (trial: none)"
 .Lstr_err_seen:     .asciz "Error: range is 160-512"
 
 .Lstr_gt_sp:        .asciz "> "

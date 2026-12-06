@@ -70,13 +70,13 @@
 .equ PIN_BOOT,                  9
 
 .section .rodata.app_repeater, "a", @progbits
-.Lrep_banner:       .ascii "\r\nMeshCore ASM Repeater v1.19.0-asm (XIAO ESP32-C6 + LR2021)\r\n"
+.Lrep_banner:       .ascii "\r\nommesh-fw 1 Repeater (XIAO ESP32-C6 + LR2021)\r\n"
 .Lrep_banner_end:
 .Lrep_default_name: .asciz "XIAO-C6-Rptr"
 .Lrep_admin_pass:   .asciz "password"
-.Lrep_fw_brand:     .asciz "meshcore-asm"
+.Lrep_fw_brand:     .asciz "ommesh-fw"
 .Lrep_model_str:    .asciz "Xiao-C6"
-.Lrep_ver_str:      .asciz "v1.19.0-asm"
+.Lrep_ver_str:      .asciz "ommesh-fw 1"
 .Lrep_crlf:         .ascii "\r\n"
 
 .Lrep_cmd_room_dot: .ascii "room."
@@ -118,6 +118,7 @@
 .Lrep_sensor_flags: .space 4            /* bit0=ina226, bit1=bme280, bit2=ds3231 */
 .Lrep_uplink_en:    .space 4
 .Lrep_bridge_en:    .space 4
+.Lrep_wifi_auto:    .space 4
 
 .align 2
 .Lrep_fw_state:     .space FWS_SIZE
@@ -596,10 +597,14 @@
     mv      s0, a0                      /* node */
     mv      s1, a1                      /* pkt */
 
-    /* Update EWMA noise floor */
+    /* Update EWMA noise floor with signed RSSI (-rssi_abs dBm) */
     la      a0, .Lrep_noise_state
-    lb      a1, PKT_OFF_RSSI(s1)
+    lbu     a1, PKT_OFF_RSSI(s1)
+    neg     a1, a1
     call    mc_noise_floor_update
+    beqz    a0, 1f
+    call    mc_wifi_rt_set_noise_floor
+1:
 
     /* Region flood filter */
     la      a0, .Lrep_region_tbl
@@ -1012,6 +1017,8 @@ app_main:
     /* Initialize BLE + TRNG PRNG, Room Server, Bridge, Logs & initial UI screen */
     mv      a0, s0
     call    .Lrep_phase2_post_init
+    mv      a0, s0
+    call    mc_wifi_rt_set_node
 
     /* ---- Main Event Loop ---- */
 .Lrep_loop:
@@ -1062,7 +1069,25 @@ app_main:
     mv      a0, s0
     call    .Lrep_tick_1s
 .Lrep_rtc_ok:
-    /* 1b. Poll pure-ASM Wi-Fi / TCP-IP / OTA / ESP-NOW runtime (drain burst) */
+    /* 1a. Deferred auto-start Wi-Fi STA at t=2s from MCRS Prefs */
+    la      t0, .Lrep_wifi_auto
+    lw      t1, 0(t0)
+    bnez    t1, .Lrep_wifi_poll_go
+    lw      t1, NODE_OFF_UPTIME_MS(s0)
+    li      t2, 2000
+    bltu    t1, t2, .Lrep_wifi_poll_go
+    li      t1, 1
+    sw      t1, 0(t0)
+    la      t0, g_rptr_wifi_en; lw t0, 0(t0); beqz t0, .Lrep_wifi_poll_go
+    la      a0, g_rptr_wifi_ssid; lbu t0, 0(a0); beqz t0, .Lrep_wifi_poll_go
+    li      a1, 0
+1:  add     t0, a0, a1; lbu t0, 0(t0); beqz t0, 2f; addi a1, a1, 1; j 1b
+2:  la      a2, g_rptr_wifi_pwd
+    li      a3, 0
+3:  add     t0, a2, a3; lbu t0, 0(t0); beqz t0, 4f; addi a3, a3, 1; j 3b
+4:  call    mc_wifi_rt_start_sta
+.Lrep_wifi_poll_go:
+    /* 1b. Poll pure-ASM Wi-Fi / TCP-IP / OTA / ESP-NOW / MQTT runtime (drain burst) */
     li      s5, 8
 .Lrep_wpoll:
     lw      a0, NODE_OFF_UPTIME_MS(s0)
@@ -1079,18 +1104,26 @@ app_main:
     addi    a3, sp, 1                   /* &rssi */
     call    lr2021_poll_rx
     blez    a0, .Lrep_serial_poll
+    mv      s5, a0                          /* preserve raw_len */
 
     /* Parse received packet */
-    mv      a1, a0                      /* raw_len */
-    mv      a0, s2                      /* raw_buf */
-    mv      a2, s1                      /* &pkt */
+    mv      a1, s5                          /* raw_len */
+    mv      a0, s2                          /* raw_buf */
+    mv      a2, s1                          /* &pkt */
     call    mc_packet_parse
     beqz    a0, .Lrep_serial_poll
 
     lbu     t0, 0(sp)
     sb      t0, PKT_OFF_SNR(s1)
-    lbu     t0, 1(sp)
-    sb      t0, PKT_OFF_RSSI(s1)
+    lbu     t1, 1(sp)
+    sb      t1, PKT_OFF_RSSI(s1)
+
+    /* Queue every valid received LoRa packet for MQTT observer uplink (nw.ommesh.ru) */
+    slli    a2, t1, 8
+    or      a2, a2, t0                      /* rx_meta = (0<<16) | (rssi_abs<<8) | snr_x4 */
+    mv      a0, s2
+    mv      a1, s5
+    call    mc_wifi_rt_mqtt_push
 
     lbu     t0, PKT_OFF_PATH_LEN(s1)
     la      t1, .Lrep_orig_plen

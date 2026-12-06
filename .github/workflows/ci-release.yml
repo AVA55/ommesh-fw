@@ -3,13 +3,13 @@ name: CI & Firmware Releases
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v*", "[0-9]*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.19.0-test.1; leave empty for test-r<run>-<sha>)"
+        description: "Release tag (e.g. v1 or 1; leave empty for test-r<run>-<sha>)"
         required: false
         default: ""
       prerelease:
@@ -68,7 +68,7 @@ jobs:
           short_sha="$(git rev-parse --short HEAD)"
           echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
 
-          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == refs/tags/* ]]; then
             tag_name="${{ github.ref_name }}"
             is_rolling="false"
             if [[ "$tag_name" == *-* ]]; then
@@ -181,7 +181,7 @@ jobs:
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: omcasm-firmware
+          name: ommesh-fw-firmware
           path: build/release/
           retention-days: 30
           if-no-files-found: error
@@ -189,7 +189,7 @@ jobs:
       - name: Upload debug ELF artifact
         uses: actions/upload-artifact@v4
         with:
-          name: omcasm-debug-elf
+          name: ommesh-fw-debug-elf
           path: build/debug-elf/
           retention-days: 14
           if-no-files-found: error
@@ -197,7 +197,7 @@ jobs:
       - name: Upload release notes artifact
         uses: actions/upload-artifact@v4
         with:
-          name: omcasm-release-notes
+          name: ommesh-fw-release-notes
           path: build/release-notes.md
           retention-days: 7
           if-no-files-found: error
@@ -207,7 +207,7 @@ jobs:
     needs: verify-and-build
     runs-on: ubuntu-24.04
     if: >-
-      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
       || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     permissions:
       contents: write
@@ -221,13 +221,13 @@ jobs:
       - name: Download staged firmware files
         uses: actions/download-artifact@v4
         with:
-          name: omcasm-firmware
+          name: ommesh-fw-firmware
           path: release
 
       - name: Download release notes
         uses: actions/download-artifact@v4
         with:
-          name: omcasm-release-notes
+          name: ommesh-fw-release-notes
           path: notes
 
       - name: Publish or update GitHub Release
@@ -248,7 +248,7 @@ jobs:
           fi
 
           if [[ "$IS_ROLLING" == "true" ]]; then
-            title="OMCASM Latest Test (${SHORT_SHA})"
+            title="ommesh-fw Latest Test (${SHORT_SHA})"
             git tag -f "$TAG_NAME" "${{ github.sha }}"
             git push -f origin "refs/tags/${TAG_NAME}"
 
@@ -275,7 +275,7 @@ jobs:
                 --target "${{ github.sha }}"
             fi
           else
-            title="OMCASM ${TAG_NAME}"
+            title="ommesh-fw ${TAG_NAME}"
             rel_flags=(--title "$title" --notes-file notes/release-notes.md)
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               rel_flags+=(--prerelease)

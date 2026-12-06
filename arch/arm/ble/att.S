@@ -138,7 +138,7 @@
     .byte 0x9E,0xCA,0xDC,0x24,0x0E,0xE5,0xA9,0xE0,0x93,0xF3,0xA3,0xB5,0x03,0x00,0x40,0x6E
 
 .Lble_default_name:
-    .asciz "MeshCore-ASM"
+    .asciz "ommesh-fw"
 
 /* ============================================================================
  * Internal Utilities
@@ -272,10 +272,10 @@ mc_ble_init:
 .Linit_pk_ok:
     str     r6, [r4, #BLE_OFF_PASSKEY]
 
-    /* Default device name "MeshCore-ASM" */
+    /* Default device name "ommesh-fw" */
     add     r0, r4, #BLE_OFF_NAME
     ldr     r1, =.Lble_default_name
-    movs    r2, #13
+    movs    r2, #10
     bl      att_memcpy
 
     /* Mark last bond idx = 0xFF (none) */

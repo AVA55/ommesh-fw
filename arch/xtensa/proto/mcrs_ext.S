@@ -95,7 +95,7 @@
     .section .rodata
     .align 4
 .Lmcrs_ver_str:
-    .ascii "v1.19.0-asm"
+    .ascii "ommesh-fw 1"
 .equ MCRS_VER_LEN,              11
 
     .bss
@@ -426,7 +426,7 @@ mc_mcrs_handle_cmd:
 
 /* --- SUB_INFO (0x00) --- */
 .Lmc_sub_info:
-    /* Output: [0x70, 0x00, ver=3, board, role, counter(4 LE), caps(4 LE), vlen=11, "v1.19.0-asm"] = 25B */
+    /* Output: [0x70, 0x00, ver=3, board, role, counter(4 LE), caps(4 LE), vlen=11, "ommesh-fw 1"] = 25B */
     movi    a8, 14 + MCRS_VER_LEN
     bltu    a6, a8, .Lmc_zero
 

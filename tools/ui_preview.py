@@ -1,4 +1,4 @@
-"""Generate pixel-exact MeshCore ASM UI previews & cross-ISA parity verification via QEMU.
+"""Generate pixel-exact ommesh-fw UI previews & cross-ISA parity verification via QEMU.
 
 Executes real assembly UI engines across ALL THREE ISAs inside QEMU across ALL 5 display modes:
   - ARMv7E-M Thumb-2 (`arch/arm/proto/sensors_gps_ui.S` via `qemu-arm-static`)
@@ -786,7 +786,7 @@ def build_class_sheet(
 
     draw_header_banner(
         sheet,
-        f"MeshCore ASM  ·  {m['title']}",
+        f"ommesh-fw  ·  {m['title']}",
         f"{sc}× nearest-neighbor ({sw}×{sh} px, нативно {m['w']}×{m['h']}) · 100% ARM = RV32 = Xtensa",
     )
     draw = ImageDraw.Draw(sheet)
@@ -1101,7 +1101,7 @@ def build_cross_isa_sheet(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Render pixel-exact MeshCore ASM UI previews via QEMU (ARM/RV32/Xtensa)")
+    ap = argparse.ArgumentParser(description="Render pixel-exact ommesh-fw UI previews via QEMU (ARM/RV32/Xtensa)")
     ap.add_argument("--brain-dir", type=Path, default=None, help="Optional brain artifact directory to copy showcase PNGs")
     args = ap.parse_args()
 

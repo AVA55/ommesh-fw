@@ -122,7 +122,7 @@ g_esp_ota_vt:
     .word 0                         /* load_addr = 0 */
 
 .Lesp_lbl_ver:
-    .ascii "v1.19.0-asm"
+    .ascii "ommesh-fw 1"
 .equ ESP_LBL_VER_LEN, 11
 
 /* ============================================================================

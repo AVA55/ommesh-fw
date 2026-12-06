@@ -1562,10 +1562,10 @@ app_main:
 .Ls_def_name:
     .asciz "MeshCore-Comp"
 .Ls_t096_name:
-    .asciz "T096-ASM"
+    .asciz "ommesh-T096"
 .Ls_reg_eu:
     .asciz "#Europe"
 .Ls_disp_comp:
-    .asciz "COMP v1.19-rs"
+    .asciz "ommesh-fw 1"
 .Ls_banner_comp:
-    .asciz "MeshCore Companion ASM Ready (BLE+OTA+MCRS)\r\n"
+    .asciz "ommesh-fw 1 Companion Ready (BLE+OTA+MCRS)\r\n"

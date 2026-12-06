@@ -533,7 +533,7 @@ USBD_IRQHandler:
     cmp     r1, #2
     bne     5f
     ldr     r0, =.Lusb_str2
-    movs    r1, #26
+    movs    r1, #20
     mov     r2, r9
     bl      _usbd_ep0_start_in
     b       .Lirq_ep0data
@@ -541,7 +541,7 @@ USBD_IRQHandler:
     cmp     r1, #3
     bne     .Lsup_stall
     ldr     r0, =.Lusb_str3
-    movs    r1, #22
+    movs    r1, #20
     mov     r2, r9
     bl      _usbd_ep0_start_in
     b       .Lirq_ep0data
@@ -1118,12 +1118,12 @@ hal_serial_read_byte:
     .byte 24, 3
     .hword 'H','e','l','t','e','c',' ','T','0','9','6'
 
-/* String 2: "MeshCore ASM" (26B) */
+/* String 2: "ommesh-fw" (20B) */
 .Lusb_str2:
-    .byte 26, 3
-    .hword 'M','e','s','h','C','o','r','e',' ','A','S','M'
+    .byte 20, 3
+    .hword 'o','m','m','e','s','h','-','f','w'
 
-/* String 3: "MCASM-T096" (22B) */
+/* String 3: "OMFW-T096" (20B) */
 .Lusb_str3:
-    .byte 22, 3
-    .hword 'M','C','A','S','M','-','T','0','9','6'
+    .byte 20, 3
+    .hword 'O','M','F','W','-','T','0','9','6'

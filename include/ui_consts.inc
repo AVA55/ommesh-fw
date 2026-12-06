@@ -1,5 +1,5 @@
 /* ============================================================================
- * Shared OMCASM UI, Display Canvas & Sensor Constants (ARM, RV32, Xtensa)
+ * Shared ommesh-fw UI, Display Canvas & Sensor Constants (ARM, RV32, Xtensa)
  * Requires: meshcore_consts.inc (for OTA_UI_*, OTA_DECISION_*, UI_MODE_*)
  * ============================================================================ */
 

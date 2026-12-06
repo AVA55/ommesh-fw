@@ -26,6 +26,8 @@
     .weak hal_esp_ota_select_slot
     .weak mc_ota_dispatch_active
     .weak g_board_cfg
+    .weak g_rptr_mqtt_iata
+    .weak g_rptr_mqtt_brokers
 
     .section .bss.wifi_runtime, "aw", @nobits
     .align 4
@@ -40,7 +42,7 @@ g_wifi_tx802:   .space 1600
 g_wifi_eth_rx:  .space 1536
 g_wifi_eth_tx:  .space 1536
 g_wifi_app_rx:  .space 1536
-g_wifi_app_tx:  .space 512
+g_wifi_app_tx:  .space 1280
 g_wifi_active:  .space 4
     .globl g_wifi_rx_cnt
 g_wifi_rx_cnt:  .space 4
@@ -51,9 +53,25 @@ g_wifi_scan_ms: .space 4
 g_wifi_scan_ch: .space 4
 g_wifi_node_ptr:.space 4
 g_wifi_dns_ms:  .space 4
+g_wifi_sntp_applied: .space 4
 g_wifi_mqtt_ms: .space 4
 g_wifi_mqtt_st: .space 4
 g_wifi_mqtt_sk: .space 4
+g_wifi_mqtt_rx_ms:   .space 4
+g_wifi_mqtt_conn_ms: .space 4
+g_wifi_mqtt_st_ms:   .space 4
+g_wifi_mqtt_tx_ms:   .space 4
+g_wifi_mqtt_backoff: .space 4
+g_wifi_mqtt_pkt_id:  .space 4
+g_wifi_mqtt_st_due:  .space 4
+    .globl g_wifi_mqtt_pub_cnt
+g_wifi_mqtt_pub_cnt: .space 4
+g_wifi_mqtt_nf:      .space 4
+g_wifi_mqtt_topic:   .space 96
+g_wifi_mqtt_json:    .space 1152
+g_mqtt_q_head:       .space 4
+g_mqtt_q_tail:       .space 4
+g_mqtt_q:            .space (8 * 264)       /* 8 slots: +0 u16 len, +4 u32 meta, +8 raw[256] */
 g_wifi_cid_buf: .space 24
 g_wifi_usr_buf: .space 72
 g_wifi_ps_en:   .space 4
@@ -177,7 +195,15 @@ mc_wifi_rt_start_sta:
 
     movi    a8, g_wifi_scan_ch; movi a9, 1; s32i a9, a8, 0
     movi    a8, g_wifi_scan_ms; movi a9, 0; s32i a9, a8, 0
-    movi    a8, g_wifi_mqtt_st; movi a9, 0; s32i a9, a8, 0
+    movi    a8, g_wifi_sntp_applied; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_st; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_ms; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_backoff; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_st_due;  s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_pub_cnt; s32i a9, a8, 0
+    movi    a8, g_mqtt_q_head;       s32i a9, a8, 0
+    movi    a8, g_mqtt_q_tail;       s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_nf; movi a10, -115; s32i a10, a8, 0
     movi    a8, g_wifi_ps_en;   movi a9, 1; s32i a9, a8, 0
     movi    a8, g_wifi_ps_asleep; movi a9, 0; s32i a9, a8, 0
     movi    a8, g_wifi_ps_ms;   s32i a9, a8, 0
@@ -265,7 +291,7 @@ mc_wifi_rt_poll:
 
     movi    a3, g_wifi_mac                  /* callee-saved a3 = g_wifi_mac */
 
-    /* Modem-Sleep gate: while RF asleep, skip RX polling until TimeFetch active, 25s MQTT ping, or 1.5s listen */
+    /* Modem-Sleep gate: while RF asleep, wake for TimeFetch, pending MQTT TX/status/ping, or 1.5s listen */
     movi    a8, g_wifi_ps_asleep; l32i a8, a8, 0
     beqz    a8, .Lwrp_active_poll
     movi    a9, g_wifi_app; l8ui a8, a9, WAPP_OFF_TF_STATE
@@ -274,8 +300,17 @@ mc_wifi_rt_poll:
     mov     a10, a2; movi a11, 0; call8 _wrt_ps_wake
     j       .Lwrp_active_poll
 .Lwrp_slp_mq:
+    /* Wake immediately if MQTT queue non-empty or status due or 300s status or 22s ping */
+    movi    a9, g_mqtt_q_head; l32i a8, a9, 0
+    movi    a9, g_mqtt_q_tail; l32i a10, a9, 0
+    bne     a8, a10, .Lwrp_slp_wake_full
+    movi    a9, g_wifi_mqtt_st_due; l32i a8, a9, 0
+    bnez    a8, .Lwrp_slp_wake_full
+    movi    a9, g_wifi_mqtt_st_ms; l32i a8, a9, 0; sub a8, a2, a8
+    movi    a10, 300000; bgeu a8, a10, .Lwrp_slp_wake_full
     movi    a9, g_wifi_mqtt_ms; l32i a8, a9, 0; sub a8, a2, a8
-    movi    a10, 25000; bltu a8, a10, .Lwrp_slp_chk
+    movi    a10, 22000; bltu a8, a10, .Lwrp_slp_chk
+.Lwrp_slp_wake_full:
     mov     a10, a2; movi a11, 0; call8 _wrt_ps_wake
     j       .Lwrp_active_poll
 .Lwrp_slp_chk:
@@ -362,9 +397,13 @@ mc_wifi_rt_poll:
     bnei    a8, DHCP_ST_BOUND, .Lwrp_rx
     movi    a5, g_wifi_node_ptr; l32i a5, a5, 0
     beqz    a5, .Lwrp_chk_gw
-    /* Always sync NODE_OFF_RTC_SEC from SNTP so Ed25519 JWT iat/exp is exact UTC! */
+    /* Apply fresh SNTP epoch to NODE_OFF_RTC_SEC once per sync (never freeze 1Hz RTC tick!) */
     l32i    a9, a4, NET_OFF_SNTP_EPOCH
     beqz    a9, .Lwrp_chk_gw
+    movi    a8, g_wifi_sntp_applied
+    l32i    a10, a8, 0
+    beq     a9, a10, .Lwrp_chk_gw
+    s32i    a9, a8, 0
     s32i    a9, a5, NODE_OFF_RTC_SEC
 .Lwrp_chk_gw:
     /* 1) Ensure default gateway MAC is in ARP table before routing off-LAN! */
@@ -413,9 +452,17 @@ mc_wifi_rt_poll:
     j       .Lwrp_rx
 
 .Lwrp_mq_fsm:
+    call8   _wrt_mqtt_enabled
+    beqz    a10, .Lwrp_rx
+    l32i    a8, a4, NET_OFF_DNS_RESULT
     movi    a6, g_wifi_mqtt_st; l32i a7, a6, 0
     bnez    a7, .Lwrp_mq_chk_est
-    /* State 0 -> TCP connect to nw.ommesh.ru:1883 */
+    /* State 0 -> honor backoff, then TCP connect to nw.ommesh.ru:1883 */
+    movi    a9, g_wifi_mqtt_backoff; l32i a10, a9, 0
+    beqz    a10, .Lwrp_mq_dial
+    movi    a9, g_wifi_mqtt_ms; l32i a11, a9, 0; sub a11, a2, a11
+    bltu    a11, a10, .Lwrp_rx
+.Lwrp_mq_dial:
     mov     a10, a4; mov a11, a8; movi a12, TCP_PORT_MQTT; movi a13, TCP_ROLE_MQTT1
     movi    a14, g_wifi_eth_tx; addi a15, sp, 24
     call8   mc_tcp_connect
@@ -437,10 +484,11 @@ mc_wifi_rt_poll:
     slli    a9, a8, 6; addi a9, a9, NET_OFF_SOCKS; add a9, a4, a9
     l8ui    a10, a9, TCP_OFF_STATE
     beqi    a10, TCP_ST_ESTABLISHED, .Lwrp_mq_send_conn
+    beqz    a10, .Lwrp_mq_est_drop
     movi    a11, g_wifi_mqtt_ms; l32i a12, a11, 0; sub a12, a2, a12
     movi    a13, 5000; bltu a12, a13, .Lwrp_rx
-    movi    a12, 0; s8i a12, a9, TCP_OFF_STATE
-    s32i    a12, a6, 0
+.Lwrp_mq_est_drop:
+    mov     a10, a2; movi a11, 10000; call8 _wrt_mqtt_drop
     j       .Lwrp_rx
 .Lwrp_mq_send_conn:
     /* Build client_id="mqtt_ommesh-<6hex>" (18B) & user="v1_<64hex>" (67B) */
@@ -480,7 +528,7 @@ mc_wifi_rt_poll:
     movi    a9, 0
     s32i    a9, a8, 24; s32i a9, a8, 28; s32i a9, a8, 32; s32i a9, a8, 36
     movi    a9, 30; s32i a9, a8, 40         /* keepalive = 30s */
-    mov     a10, a8; movi a11, g_wifi_app_tx; movi a12, 512
+    mov     a10, a8; movi a11, g_wifi_app_tx; movi a12, 1280
     call8   mc_mqtt_encode_connect
     beqz    a10, .Lwrp_rx
     mov     a13, a10
@@ -501,27 +549,15 @@ mc_wifi_rt_poll:
     /* State 2: retry MQTT connect if no CONNACK within 8s */
     movi    a9, g_wifi_mqtt_ms; l32i a8, a9, 0; sub a8, a2, a8
     movi    a10, 8000; bltu a8, a10, .Lwrp_rx
-    movi    a9, g_wifi_mqtt_sk; l32i a8, a9, 0
-    slli    a9, a8, 6; addi a9, a9, NET_OFF_SOCKS; add a9, a4, a9
-    movi    a10, 0; s8i a10, a9, TCP_OFF_STATE
-    s32i    a10, a6, 0
+    mov     a10, a2; movi a11, 10000; call8 _wrt_mqtt_drop
     j       .Lwrp_rx
 .Lwrp_mq_ping3:
     bnei    a7, 3, .Lwrp_rx
-    movi    a9, g_wifi_mqtt_ms; l32i a8, a9, 0; sub a8, a2, a8
-    movi    a10, 25000; bltu a8, a10, .Lwrp_rx
-    s32i    a2, a9, 0
-    movi    a10, g_wifi_app_tx; call8 mc_wapp_mqtt_build_pingreq
-    mov     a13, a10
-    movi    a9, g_wifi_mqtt_sk; l32i a11, a9, 0
-    mov     a10, a4; movi a12, g_wifi_app_tx; movi a14, g_wifi_eth_tx
-    call8   mc_tcp_send
-    beqz    a10, .Lwrp_rx
-    mov     a12, a10; mov a10, a3; movi a11, g_wifi_eth_tx; movi a13, g_wifi_tx802; movi a14, 1600
-    call8   mc_wifi_wrap_data
-    beqz    a10, .Lwrp_rx
-    mov     a11, a10; movi a10, g_wifi_tx802; movi a8, hal_wifi_tx_raw; callx8 a8
-    movi    a9, g_wifi_ps_ms; s32i a2, a9, 0
+    /* State 3: verify TCP socket health, publish status/packets, or send keepalive PINGREQ */
+    mov     a10, a5
+    mov     a11, a2
+    call8   _wrt_mqtt_up_poll
+    j       .Lwrp_rx
 
 .Lwrp_rx:
     movi    a8, hal_wifi_poll_rx; beqz a8, .Lwrp_z
@@ -610,7 +646,15 @@ mc_wifi_rt_poll:
     j       .Lwrp_ret
 .Lwrp_app_cl:
     bnei    a4, 2, .Lwrp_app_d
-    /* TCP close/RST: if companion/OTA listener closed, re-open port 5000 */
+    /* TCP close/RST: reset MQTT session if broker dropped us, or re-open port 5000 listener */
+    movi    a8, g_wifi_mqtt_st; l32i a9, a8, 0
+    beqz    a9, .Lwrp_cl_comp
+    movi    a9, g_wifi_mqtt_sk; l32i a9, a9, 0
+    l32i    a10, sp, 32
+    bne     a9, a10, .Lwrp_cl_comp
+    mov     a10, a2; movi a11, 10000; call8 _wrt_mqtt_drop
+    j       .Lwrp_ret
+.Lwrp_cl_comp:
     movi    a5, g_wifi_app
     l8ui    a8, a5, WAPP_OFF_COMP_LISTEN_SOCK
     l32i    a9, sp, 32
@@ -622,16 +666,32 @@ mc_wifi_rt_poll:
     j       .Lwrp_ret
 .Lwrp_app_d:
     bnei    a4, 1, .Lwrp_ret
-    /* Check MQTT broker CONNACK on g_wifi_mqtt_sk */
+    /* Check MQTT broker RX on g_wifi_mqtt_sk (CONNACK in st=2, PUBACK/PINGRESP in st=3) */
     movi    a8, g_wifi_mqtt_st; l32i a9, a8, 0
-    bnei    a9, 2, .Lwrp_app_ota
-    movi    a9, g_wifi_mqtt_sk; l32i a9, a9, 0
-    l32i    a10, sp, 32
-    bne     a9, a10, .Lwrp_app_ota
+    beqz    a9, .Lwrp_app_ota
+    movi    a10, g_wifi_mqtt_sk; l32i a10, a10, 0
+    l32i    a11, sp, 32
+    bne     a10, a11, .Lwrp_app_ota
+    beqi    a9, 3, .Lwrp_mq_rx_up
+    bnei    a9, 2, .Lwrp_ret
     movi    a10, g_wifi_app_rx; l32i a11, sp, 28
     call8   mc_wapp_mqtt_check_connack
-    beqz    a10, .Lwrp_ret
-    movi    a8, g_wifi_mqtt_st; movi a9, 3; s32i a9, a8, 0
+    beqz    a10, .Lwrp_mq_refused
+    movi    a8, g_wifi_mqtt_st;      movi a9, 3; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_rx_ms;   s32i a2, a8, 0
+    movi    a8, g_wifi_mqtt_conn_ms; s32i a2, a8, 0
+    movi    a8, g_wifi_mqtt_st_ms;   s32i a2, a8, 0
+    movi    a8, g_wifi_mqtt_ms;      s32i a2, a8, 0
+    movi    a8, g_wifi_mqtt_tx_ms;   movi a9, 0; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_backoff; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_st_due;  movi a9, 1; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_pkt_id;  s32i a9, a8, 0
+    j       .Lwrp_ret
+.Lwrp_mq_refused:
+    mov     a10, a2; movi a11, 10000; call8 _wrt_mqtt_drop
+    j       .Lwrp_ret
+.Lwrp_mq_rx_up:
+    movi    a8, g_wifi_mqtt_rx_ms; s32i a2, a8, 0
     j       .Lwrp_ret
 .Lwrp_app_ota:
     movi    a5, g_wifi_app
@@ -702,6 +762,11 @@ mc_wifi_rt_poll:
     l8ui    a8, a3, WIFI_OFF_STATE; bnei a8, WIFI_ST_CONNECTED, .Lwrp_z_raw
     movi    a8, g_wifi_net; l8ui a8, a8, NET_OFF_DHCP_STATE; bnei a8, DHCP_ST_BOUND, .Lwrp_z_raw
     movi    a8, g_wifi_mqtt_st; l32i a8, a8, 0; bnei a8, 3, .Lwrp_z_raw
+    /* Do not sleep while MQTT packets or status are pending TX */
+    movi    a8, g_mqtt_q_head; l32i a8, a8, 0
+    movi    a9, g_mqtt_q_tail; l32i a9, a9, 0
+    bne     a8, a9, .Lwrp_z_raw
+    movi    a8, g_wifi_mqtt_st_due; l32i a8, a8, 0; bnez a8, .Lwrp_z_raw
     movi    a9, g_wifi_ps_ms; l32i a8, a9, 0
     bnez    a8, 1f
     s32i    a2, a9, 0; j .Lwrp_z_raw
@@ -1092,7 +1157,7 @@ _wrt_comp_rx:
     movi    a11, 8;   s8i a11, a10, 3
     movi    a11, .Lwcli_fw_brand
     addi    a12, a10, 8
-    movi    a13, 12
+    movi    a13, 9
 7:  l8ui    a14, a11, 0; s8i a14, a12, 0; addi a11, a11, 1; addi a12, a12, 1; addi a13, a13, -1; bnez a13, 7b
     movi    a11, g_board_cfg
     beqz    a11, 8f
@@ -1187,6 +1252,334 @@ mc_wifi_rt_set_node:
     retw.n
     .size mc_wifi_rt_set_node, .-mc_wifi_rt_set_node
 
+/* ============================================================================
+ * MQTT Observer Publisher Queue, State Helpers & Periodic Status (nw.ommesh.ru)
+ * ============================================================================ */
+    .section .text.mc_wifi_rt_mqtt, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl mc_wifi_rt_mqtt_push
+    .type mc_wifi_rt_mqtt_push, @function
+mc_wifi_rt_mqtt_push:
+    /* a2=raw, a3=raw_len, a4=rx_meta -> 1 queued, 0 dropped */
+    entry   sp, 16
+    movi    a8, g_wifi_active
+    l32i    a8, a8, 0
+    beqz    a8, .Lmqp_no
+    beqz    a2, .Lmqp_no
+    beqz    a3, .Lmqp_no
+    movi    a8, 255
+    bltu    a8, a3, .Lmqp_no
+    movi    a5, g_mqtt_q_tail
+    l32i    a6, a5, 0
+    addi    a7, a6, 1
+    extui   a7, a7, 0, 3                    /* next = (tail + 1) & 7 */
+    movi    a8, g_mqtt_q_head
+    l32i    a8, a8, 0
+    beq     a7, a8, .Lmqp_no                /* queue full */
+    /* slot = g_mqtt_q + tail * 264 = (tail << 8) + (tail << 3) */
+    slli    a8, a6, 8
+    slli    a9, a6, 3
+    add     a8, a8, a9
+    movi    a9, g_mqtt_q
+    add     a8, a9, a8
+    s16i    a3, a8, 0
+    s32i    a4, a8, 4
+    addi    a9, a8, 8
+    movi    a10, 0
+1:  bgeu    a10, a3, 2f
+    add     a11, a2, a10
+    l8ui    a11, a11, 0
+    add     a12, a9, a10
+    s8i     a11, a12, 0
+    addi    a10, a10, 1
+    j       1b
+2:  s32i    a7, a5, 0
+    movi    a2, 1
+    retw.n
+.Lmqp_no:
+    movi    a2, 0
+    retw.n
+    .size mc_wifi_rt_mqtt_push, .-mc_wifi_rt_mqtt_push
+
+    .align 4
+    .literal_position
+    .globl mc_wifi_rt_mqtt_request_status
+    .type mc_wifi_rt_mqtt_request_status, @function
+mc_wifi_rt_mqtt_request_status:
+    entry   sp, 16
+    movi    a3, g_wifi_mqtt_st_due
+    movi    a4, 1
+    s32i    a4, a3, 0
+    retw.n
+    .size mc_wifi_rt_mqtt_request_status, .-mc_wifi_rt_mqtt_request_status
+
+    .align 4
+    .literal_position
+    .globl mc_wifi_rt_set_noise_floor
+    .type mc_wifi_rt_set_noise_floor, @function
+mc_wifi_rt_set_noise_floor:
+    entry   sp, 16
+    movi    a3, g_wifi_mqtt_nf
+    s32i    a2, a3, 0
+    retw.n
+    .size mc_wifi_rt_set_noise_floor, .-mc_wifi_rt_set_noise_floor
+
+    .align 4
+    .literal_position
+    .type _wrt_mqtt_enabled, @function
+_wrt_mqtt_enabled:
+    /* returns 1 if ommesh MQTT is enabled and IATA != "UNSET", else 0 */
+    entry   sp, 16
+    movi    a8, g_rptr_mqtt_brokers
+    beqz    a8, .Lme_chk_iata
+    l32i    a9, a8, 0
+    extui   a9, a9, 3, 1                    /* bit 3 (0x08) = ommesh */
+    beqz    a9, .Lme_off
+.Lme_chk_iata:
+    movi    a8, g_rptr_mqtt_iata
+    beqz    a8, .Lme_on
+    l8ui    a9, a8, 0
+    movi    a10, 'U'; bne a9, a10, .Lme_on
+    l8ui    a9, a8, 1
+    movi    a10, 'N'; bne a9, a10, .Lme_on
+    l8ui    a9, a8, 2
+    movi    a10, 'S'; bne a9, a10, .Lme_on
+    l8ui    a9, a8, 3
+    movi    a10, 'E'; bne a9, a10, .Lme_on
+    l8ui    a9, a8, 4
+    movi    a10, 'T'; bne a9, a10, .Lme_on
+    l8ui    a9, a8, 5
+    beqz    a9, .Lme_off
+.Lme_on:
+    movi    a2, 1
+    retw.n
+.Lme_off:
+    movi    a2, 0
+    retw.n
+    .size _wrt_mqtt_enabled, .-_wrt_mqtt_enabled
+
+    .align 4
+    .literal_position
+    .type _wrt_mqtt_drop, @function
+_wrt_mqtt_drop:
+    /* a2=now_ms, a3=backoff_ms */
+    entry   sp, 16
+    movi    a8, g_wifi_mqtt_sk
+    l32i    a8, a8, 0
+    bgeui   a8, TCPSOCK_MAX, 1f
+    slli    a9, a8, 6
+    addi    a9, a9, NET_OFF_SOCKS
+    movi    a10, g_wifi_net
+    add     a9, a10, a9
+    movi    a10, 0
+    s8i     a10, a9, TCP_OFF_STATE
+1:  movi    a8, g_wifi_mqtt_st
+    movi    a9, 0
+    s32i    a9, a8, 0
+    movi    a8, g_wifi_mqtt_ms
+    s32i    a2, a8, 0
+    movi    a8, g_wifi_mqtt_backoff
+    s32i    a3, a8, 0
+    retw.n
+    .size _wrt_mqtt_drop, .-_wrt_mqtt_drop
+
+    .align 4
+    .literal_position
+    .type _wrt_mqtt_publish, @function
+_wrt_mqtt_publish:
+    /* a2=node, a3=leaf_cstr, a4=json, a5=json_len, a6=retain(0/1), a7=now_ms -> 1/0 */
+    entry   sp, 32
+    beqz    a5, .Lmp_fail
+    movi    a10, g_rptr_mqtt_iata
+    addi    a11, a2, NODE_OFF_PUB_KEY
+    mov     a12, a3
+    movi    a13, g_wifi_mqtt_topic
+    movi    a14, 96
+    call8   mc_mqtt_format_topic
+    beqz    a10, .Lmp_fail
+    mov     a11, a10                        /* topic_len */
+    /* Next non-zero packet_id (1..65535) */
+    movi    a8, g_wifi_mqtt_pkt_id
+    l32i    a9, a8, 0
+    addi    a9, a9, 1
+    extui   a9, a9, 0, 16
+    bnez    a9, 1f
+    movi    a9, 1
+1:  s32i    a9, a8, 0
+    /* Xtensa flags_and_id = (retain<<18) | (qos=1<<16) | pkt_id */
+    slli    a14, a6, 18
+    movi    a8, (1 << 16)
+    or      a14, a14, a8
+    or      a14, a14, a9
+    movi    a10, g_wifi_mqtt_topic
+    mov     a12, a4
+    mov     a13, a5
+    movi    a15, g_wifi_app_tx
+    call8   mc_mqtt_encode_publish
+    beqz    a10, .Lmp_fail
+    mov     a12, a10
+    movi    a8, g_wifi_mqtt_sk
+    l32i    a10, a8, 0
+    movi    a11, g_wifi_app_tx
+    call8   _wrt_tcp_tx
+    movi    a8, g_wifi_mqtt_pub_cnt
+    l32i    a9, a8, 0
+    addi    a9, a9, 1
+    s32i    a9, a8, 0
+    movi    a8, g_wifi_mqtt_ms; s32i a7, a8, 0
+    movi    a8, g_wifi_mqtt_tx_ms; s32i a7, a8, 0
+    movi    a8, g_wifi_ps_ms; s32i a7, a8, 0
+    movi    a2, 1
+    retw.n
+.Lmp_fail:
+    movi    a2, 0
+    retw.n
+    .size _wrt_mqtt_publish, .-_wrt_mqtt_publish
+
+    .align 4
+    .literal_position
+    .type _wrt_mqtt_up_poll, @function
+_wrt_mqtt_up_poll:
+    /* a2=node, a3=now_ms */
+    entry   sp, 32
+    /* 1. Verify TCP socket still ESTABLISHED */
+    movi    a8, g_wifi_mqtt_sk
+    l32i    a4, a8, 0
+    bgeui   a4, TCPSOCK_MAX, .Lmup_drop
+    slli    a9, a4, 6
+    addi    a9, a9, NET_OFF_SOCKS
+    movi    a10, g_wifi_net
+    add     a9, a10, a9
+    l8ui    a8, a9, TCP_OFF_STATE
+    bnei    a8, TCP_ST_ESTABLISHED, .Lmup_drop
+
+    /* 2. Check silent timeout (65s without CONNACK/PUBACK/PINGRESP) */
+    movi    a8, g_wifi_mqtt_rx_ms
+    l32i    a9, a8, 0
+    sub     a9, a3, a9
+    movi    a10, 65000
+    bgeu    a9, a10, .Lmup_close_drop
+
+    /* 3. Refresh Ed25519 JWT before 1h expiry (50 min = 3,000,000 ms) */
+    movi    a8, g_wifi_mqtt_conn_ms
+    l32i    a9, a8, 0
+    sub     a9, a3, a9
+    movi    a10, 3000000
+    bgeu    a9, a10, .Lmup_refresh
+
+    /* 4. Status publish (immediately on connect, on CLI request, or every 300s) */
+    movi    a8, g_wifi_mqtt_st_due
+    l32i    a9, a8, 0
+    bnez    a9, .Lmup_do_status
+    movi    a8, g_wifi_mqtt_st_ms
+    l32i    a9, a8, 0
+    sub     a9, a3, a9
+    movi    a10, 300000
+    bltu    a9, a10, .Lmup_chk_q
+.Lmup_do_status:
+    movi    a8, g_wifi_mqtt_st_due; movi a9, 0; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_st_ms;  s32i a3, a8, 0
+    /* Model name from g_board_cfg + 28 if available */
+    movi    a11, 0
+    movi    a8, g_board_cfg
+    beqz    a8, 1f
+    l32i    a11, a8, 28
+1:  mov     a10, a2
+    movi    a8, g_wifi_mqtt_nf; l32i a12, a8, 0
+    movi    a13, 1                          /* online = 1 */
+    movi    a14, g_wifi_mqtt_json
+    movi    a15, 1152
+    call8   mc_mqtt_format_status_json
+    mov     a13, a10
+    mov     a10, a2
+    movi    a11, .Lwcli_om_st
+    movi    a12, g_wifi_mqtt_json
+    movi    a14, 1                          /* retain = 1 */
+    mov     a15, a3
+    call8   _wrt_mqtt_publish
+    retw.n
+
+.Lmup_chk_q:
+    /* 5. Drain 1 queued LoRa packet per poll (pace >= 40ms between TCP segments) */
+    movi    a5, g_mqtt_q_head
+    l32i    a6, a5, 0
+    movi    a8, g_mqtt_q_tail
+    l32i    a9, a8, 0
+    beq     a6, a9, .Lmup_chk_ping
+    movi    a8, g_wifi_mqtt_tx_ms
+    l32i    a9, a8, 0
+    beqz    a9, .Lmup_pop
+    sub     a9, a3, a9
+    movi    a10, 40
+    bltu    a9, a10, .Lmup_done
+.Lmup_pop:
+    slli    a7, a6, 8
+    slli    a8, a6, 3
+    add     a7, a7, a8
+    movi    a8, g_mqtt_q
+    add     a7, a8, a7                      /* a7 = slot ptr */
+    addi    a6, a6, 1
+    extui   a6, a6, 0, 3
+    s32i    a6, a5, 0
+    mov     a10, a2
+    addi    a11, a7, 8                      /* raw */
+    l16ui   a12, a7, 0                      /* raw_len */
+    l32i    a13, a7, 4                      /* rx_meta */
+    movi    a14, g_wifi_mqtt_json
+    movi    a15, 1152
+    call8   mc_mqtt_format_packet_json
+    mov     a13, a10
+    mov     a10, a2
+    movi    a11, .Lwcli_om_pkt
+    movi    a12, g_wifi_mqtt_json
+    movi    a14, 0                          /* retain = 0 */
+    mov     a15, a3
+    call8   _wrt_mqtt_publish
+    retw.n
+
+.Lmup_chk_ping:
+    /* 6. Keepalive PINGREQ every 22s (keepalive=30s) */
+    movi    a8, g_wifi_mqtt_ms
+    l32i    a9, a8, 0
+    sub     a9, a3, a9
+    movi    a10, 22000
+    bltu    a9, a10, .Lmup_done
+    s32i    a3, a8, 0
+    movi    a10, g_wifi_app_tx
+    call8   mc_wapp_mqtt_build_pingreq
+    mov     a12, a10
+    mov     a10, a4
+    movi    a11, g_wifi_app_tx
+    call8   _wrt_tcp_tx
+    movi    a8, g_wifi_ps_ms
+    s32i    a3, a8, 0
+.Lmup_done:
+    retw.n
+
+.Lmup_refresh:
+    movi    a10, g_wifi_net; mov a11, a4; movi a12, g_wifi_eth_tx
+    call8   mc_tcp_close
+    beqz    a10, 2f
+    mov     a12, a10; movi a10, g_wifi_mac; movi a11, g_wifi_eth_tx; movi a13, g_wifi_tx802; movi a14, 1600
+    call8   mc_wifi_wrap_data
+    beqz    a10, 2f
+    mov     a11, a10; movi a10, g_wifi_tx802; movi a8, hal_wifi_tx_raw; beqz a8, 2f; callx8 a8
+2:  mov     a10, a3; movi a11, 0; call8 _wrt_mqtt_drop
+    retw.n
+.Lmup_close_drop:
+    movi    a10, g_wifi_net; mov a11, a4; movi a12, g_wifi_eth_tx
+    call8   mc_tcp_close
+    beqz    a10, .Lmup_drop
+    mov     a12, a10; movi a10, g_wifi_mac; movi a11, g_wifi_eth_tx; movi a13, g_wifi_tx802; movi a14, 1600
+    call8   mc_wifi_wrap_data
+    beqz    a10, .Lmup_drop
+    mov     a11, a10; movi a10, g_wifi_tx802; movi a8, hal_wifi_tx_raw; beqz a8, .Lmup_drop; callx8 a8
+.Lmup_drop:
+    mov     a10, a3; movi a11, 10000; call8 _wrt_mqtt_drop
+    retw.n
+    .size _wrt_mqtt_up_poll, .-_wrt_mqtt_up_poll
+
     .section .rodata.wifi_cli, "a", @progbits
 .Lwcli_hex:     .ascii "0123456789ABCDEF"
 .Lwcli_s_ota:   .ascii "start ota"
@@ -1201,8 +1594,8 @@ mc_wifi_rt_set_node:
 .Lwcli_s_wip:   .ascii "wifi ip"
 .Lwcli_r_rb:    .ascii "OK rollback"
 .Lwcli_r_tcp:   .ascii "OK TCP OTA :5000 15m"
-.Lwcli_fw_brand: .asciz "meshcore-asm"
-.Lwcli_fw_ver:   .ascii "v1.19.0-asm"
+.Lwcli_fw_brand: .asciz "ommesh-fw"
+.Lwcli_fw_ver:   .ascii "ommesh-fw 1"
 .Lwcli_ap_ssid: .ascii "MeshCore-OTA"
 .Lwcli_ap_pwd:  .ascii "meshcore1"
 .Lwcli_ap_code: .ascii "123456"
@@ -1224,10 +1617,36 @@ mc_wifi_rt_set_node:
 .Lwcli_p_rx:    .ascii " rx="
 .Lwcli_p_ch:    .ascii " ch="
 .Lwcli_p_mq:    .ascii " mq="
+.Lwcli_p_pub:   .ascii " pub="
 .Lwcli_p_slp:   .ascii " slp="
 .Lwcli_om_host: .asciz "nw.ommesh.ru"
 .Lwcli_om_cid:  .ascii "mqtt_ommesh-"
 .Lwcli_om_usr:  .ascii "v1_"
+.Lwcli_om_pkt:  .asciz "packets"
+.Lwcli_om_st:   .asciz "status"
+.Lwcli_s_mqst:  .ascii "get mqtt.status"
+.Lwcli_s_mqi:   .ascii "get mqtt.iata"
+.Lwcli_s_smqi:  .ascii "set mqtt.iata "
+.Lwcli_s_mqo:   .ascii "get mqtt.ommesh"
+.Lwcli_s_smqo:  .ascii "set mqtt.ommesh "
+.Lwcli_s_mqnow: .ascii "mqtt.status"
+.Lwcli_r_mqnow: .ascii "OK mqtt status queued"
+.Lwcli_r_gt:    .ascii "> "
+.Lwcli_r_mqon:  .ascii "> on"
+.Lwcli_r_mqoff: .ascii "> off"
+.Lwcli_r_ok:    .ascii "OK"
+.Lwcli_r_oms:   .ascii "OMS"
+.Lwcli_m_wifi:  .ascii "wifi:"
+.Lwcli_m_ntp:   .ascii " ntp:"
+.Lwcli_m_iata:  .ascii " iata:"
+.Lwcli_m_om:    .ascii " ommesh:"
+.Lwcli_m_pub:   .ascii " pub="
+.Lwcli_m_up:    .ascii "up"
+.Lwcli_m_ok:    .ascii "ok"
+.Lwcli_m_no:    .ascii "no"
+.Lwcli_m_dn:    .ascii "off"
+.Lwcli_m_wt:    .ascii "wait"
+.Lwcli_m_cn:    .ascii "conn"
 
     .section .text.mc_wifi_rt_cli, "ax", @progbits
     .align 4
@@ -1483,7 +1902,7 @@ mc_wifi_rt_cli:
     /* 5. "wifi status" */
     mov     a10, a2; mov a11, a3; movi a12, .Lwcli_s_wst; movi a13, 11
     call8   _wcli_pfx
-    beqz    a10, .Lwcli_none
+    beqz    a10, .Lwcli_chk_mqtt
     movi    a8, 0; s32i a8, sp, 0; s32i a8, sp, 4
     movi    a8, hal_wifi_read_mac; beqz a8, 1f
     mov     a10, sp; callx8 a8
@@ -1519,10 +1938,137 @@ mc_wifi_rt_cli:
     movi    a8, g_wifi_scan_ch; l32i a11, a8, 0; call8 _wcli_u32
     movi    a11, .Lwcli_p_mq; movi a12, 4; call8 _wcli_cp
     movi    a8, g_wifi_mqtt_st; l32i a11, a8, 0; call8 _wcli_u32
+    movi    a11, .Lwcli_p_pub; movi a12, 5; call8 _wcli_cp
+    movi    a8, g_wifi_mqtt_pub_cnt; l32i a11, a8, 0; call8 _wcli_u32
     movi    a11, .Lwcli_p_slp; movi a12, 5; call8 _wcli_cp
     movi    a8, g_wifi_ps_cnt; l32i a11, a8, 0; call8 _wcli_u32
     sub     a2, a10, a5
     retw.n
+
+.Lwcli_chk_mqtt:
+    /* 6. "mqtt.status" -> queue immediate MQTT status publish */
+    mov     a10, a2; mov a11, a3; movi a12, .Lwcli_s_mqnow; movi a13, 11
+    call8   _wcli_pfx
+    beqz    a10, .Lwcli_chk_mqst
+    call8   mc_wifi_rt_mqtt_request_status
+    mov     a10, a5; movi a11, .Lwcli_r_mqnow; movi a12, 21; call8 _wcli_cp
+    sub     a2, a10, a5
+    retw.n
+
+.Lwcli_chk_mqst:
+    /* 7. "get mqtt.status" */
+    mov     a10, a2; mov a11, a3; movi a12, .Lwcli_s_mqst; movi a13, 15
+    call8   _wcli_pfx
+    beqz    a10, .Lwcli_chk_mqi
+    mov     a10, a5; movi a11, .Lwcli_m_wifi; movi a12, 5; call8 _wcli_cp
+    movi    a8, g_wifi_mac; l8ui a8, a8, WIFI_OFF_STATE
+    movi    a11, .Lwcli_m_dn; movi a12, 3
+    bnei    a8, WIFI_ST_CONNECTED, 1f
+    movi    a11, .Lwcli_m_up; movi a12, 2
+1:  call8   _wcli_cp
+    movi    a11, .Lwcli_m_ntp; movi a12, 5; call8 _wcli_cp
+    movi    a8, g_wifi_net; l32i a8, a8, NET_OFF_SNTP_EPOCH
+    movi    a11, .Lwcli_m_no; movi a12, 2
+    beqz    a8, 2f
+    movi    a11, .Lwcli_m_ok; movi a12, 2
+2:  call8   _wcli_cp
+    movi    a11, .Lwcli_m_iata; movi a12, 6; call8 _wcli_cp
+    movi    a8, g_rptr_mqtt_iata
+    beqz    a8, 3f
+    l8ui    a9, a8, 0; beqz a9, 3f
+    movi    a12, 0
+4:  add     a9, a8, a12; l8ui a9, a9, 0; beqz a9, 5f; addi a12, a12, 1; bltui a12, 7, 4b
+5:  mov     a11, a8; call8 _wcli_cp; j 6f
+3:  movi    a11, .Lwcli_r_oms; movi a12, 3; call8 _wcli_cp
+6:  movi    a11, .Lwcli_m_om; movi a12, 8; call8 _wcli_cp
+    movi    a8, g_wifi_mqtt_st; l32i a8, a8, 0
+    beqi    a8, 3, .Lms_up
+    beqi    a8, 2, .Lms_cn
+    beqi    a8, 1, .Lms_cn
+    movi    a11, .Lwcli_m_wt; movi a12, 4
+    j       .Lms_em
+.Lms_cn:
+    movi    a11, .Lwcli_m_cn; movi a12, 4; j .Lms_em
+.Lms_up:
+    movi    a11, .Lwcli_m_up; movi a12, 2
+.Lms_em:
+    call8   _wcli_cp
+    movi    a11, .Lwcli_m_pub; movi a12, 5; call8 _wcli_cp
+    movi    a8, g_wifi_mqtt_pub_cnt; l32i a11, a8, 0; call8 _wcli_u32
+    sub     a2, a10, a5
+    retw.n
+
+.Lwcli_chk_mqi:
+    /* 8. "get mqtt.iata" */
+    mov     a10, a2; mov a11, a3; movi a12, .Lwcli_s_mqi; movi a13, 13
+    call8   _wcli_pfx
+    beqz    a10, .Lwcli_chk_smqi
+    mov     a10, a5; movi a11, .Lwcli_r_gt; movi a12, 2; call8 _wcli_cp
+    movi    a8, g_rptr_mqtt_iata
+    beqz    a8, 1f
+    l8ui    a9, a8, 0; beqz a9, 1f
+    movi    a12, 0
+2:  add     a9, a8, a12; l8ui a9, a9, 0; beqz a9, 3f; addi a12, a12, 1; bltui a12, 7, 2b
+3:  mov     a11, a8; call8 _wcli_cp
+    sub     a2, a10, a5; retw.n
+1:  movi    a11, .Lwcli_r_oms; movi a12, 3; call8 _wcli_cp
+    sub     a2, a10, a5; retw.n
+
+.Lwcli_chk_smqi:
+    /* 9. "set mqtt.iata <X>" */
+    mov     a10, a2; mov a11, a3; movi a12, .Lwcli_s_smqi; movi a13, 14
+    call8   _wcli_pfx
+    beqz    a10, .Lwcli_chk_mqo
+    movi    a8, g_rptr_mqtt_iata; beqz a8, .Lwcli_err
+    addi    a9, a2, 14
+    addi    a11, a3, -14
+    movi    a12, 7
+    bltu    a11, a12, 1f
+    mov     a11, a12
+1:  movi    a12, 0
+2:  bgeu    a12, a11, 3f
+    add     a13, a9, a12; l8ui a13, a13, 0
+    movi    a14, 'a'; bltu a13, a14, 4f
+    movi    a14, 'z'; bltu a14, a13, 4f
+    addi    a13, a13, -32
+4:  add     a14, a8, a12; s8i a13, a14, 0
+    addi    a12, a12, 1; j 2b
+3:  add     a14, a8, a12; movi a13, 0; s8i a13, a14, 0
+    mov     a10, a5; movi a11, .Lwcli_r_ok; movi a12, 2; call8 _wcli_cp
+    sub     a2, a10, a5; retw.n
+
+.Lwcli_chk_mqo:
+    /* 10. "get mqtt.ommesh" */
+    mov     a10, a2; mov a11, a3; movi a12, .Lwcli_s_mqo; movi a13, 15
+    call8   _wcli_pfx
+    beqz    a10, .Lwcli_chk_smqo
+    call8   _wrt_mqtt_enabled
+    movi    a11, .Lwcli_r_mqoff; movi a12, 5
+    beqz    a10, 1f
+    movi    a11, .Lwcli_r_mqon; movi a12, 4
+1:  mov     a10, a5; call8 _wcli_cp
+    sub     a2, a10, a5; retw.n
+
+.Lwcli_chk_smqo:
+    /* 11. "set mqtt.ommesh on|off" */
+    mov     a10, a2; mov a11, a3; movi a12, .Lwcli_s_smqo; movi a13, 16
+    call8   _wcli_pfx
+    beqz    a10, .Lwcli_none
+    movi    a8, g_rptr_mqtt_brokers; beqz a8, .Lwcli_err
+    movi    a9, 17; bltu a3, a9, .Lwcli_err
+    l8ui    a9, a2, 16
+    l32i    a10, a8, 0
+    movi    a11, '0'; beq a9, a11, 1f
+    movi    a11, 'o'; bne a9, a11, 2f
+    movi    a12, 18; bltu a3, a12, 2f
+    l8ui    a11, a2, 17
+    movi    a12, 'f'; beq a11, a12, 1f
+2:  movi    a11, 0x08; or a10, a10, a11; s32i a10, a8, 0
+    j       3f
+1:  movi    a11, -9; and a10, a10, a11; s32i a10, a8, 0
+    mov     a10, a4; movi a11, 0; call8 _wrt_mqtt_drop
+3:  mov     a10, a5; movi a11, .Lwcli_r_ok; movi a12, 2; call8 _wcli_cp
+    sub     a2, a10, a5; retw.n
 
 .Lwcli_err:
     mov     a10, a5; movi a11, .Lwcli_r_err; movi a12, 8

@@ -47,11 +47,11 @@
 
     .section .rodata
     .align 4
-.Lrep_banner:   .ascii "\r\nMeshCore-ASM Xtensa Repeater v1.19.0-asm (Phase 2) ready\r\n"
-.equ REP_BANNER_LEN, 60
+.Lrep_banner:   .ascii "\r\nommesh-fw 1 Xtensa Repeater ready\r\n"
+.equ REP_BANNER_LEN, . - .Lrep_banner
 .Lrep_crlf:     .ascii "\r\n"
-.Lrep_fw_brand: .asciz "meshcore-asm"
-.Lrep_fw_ver:   .asciz "v1.19.0-asm"
+.Lrep_fw_brand: .asciz "ommesh-fw"
+.Lrep_fw_ver:   .asciz "ommesh-fw 1"
 .Lrep_jwt_aud:  .asciz "mqtt.letsmesh.net"
 .Lrep_mq_topic: .ascii "meshcore/status"
 .Lrep_fw_ble:   .ascii "fw ble"
@@ -766,12 +766,16 @@ app_main:
     blti    a10, 1, .Lrep_poll_cli
     mov     a7, a10                 /* rx_len */
 
-    /* Update noise floor tracker with signed RSSI */
+    /* Update noise floor tracker with signed RSSI (-rssi_abs dBm) */
     l8ui    a11, sp, 1
-    slli    a11, a11, 24
-    srai    a11, a11, 24
+    neg     a11, a11
     movi    a10, g_nf
     call8   mc_noise_floor_update
+    movi    a10, g_nf
+    l32i    a10, a10, 0                     /* NF_OFF_FLOOR */
+    beqz    a10, 1f
+    call8   mc_wifi_rt_set_noise_floor
+1:
 
     /* Unwrap ESP-NOW bridge frame if prefixed with 0xC0 0x3E */
     movi    a6, g_rf_buf
@@ -795,6 +799,15 @@ app_main:
     movi    a12, g_rx_pkt
     call8   mc_packet_parse
     beqz    a10, .Lrep_poll_cli
+
+    /* Queue every valid received LoRa RF packet for MQTT observer uplink (nw.ommesh.ru) */
+    l8ui    a8, sp, 0
+    l8ui    a9, sp, 1
+    slli    a12, a9, 8
+    or      a12, a12, a8                    /* rx_meta = (0<<16) | (rssi_abs<<8) | snr_x4 */
+    movi    a10, g_rf_buf
+    mov     a11, a7                         /* raw_len */
+    call8   mc_wifi_rt_mqtt_push
 
 .Lrep_rx_parsed:
     movi    a6, g_rx_pkt
@@ -1171,7 +1184,7 @@ app_main:
     addi    a9, a9, 1
     addi    a10, a10, -1
     j       3b
-4:  /* Copy "v1.19.0-asm" at +60 */
+4:  /* Copy "ommesh-fw 1" at +60 */
     movi    a8, .Lrep_fw_ver
     addi    a9, a7, 60
     movi    a10, 11

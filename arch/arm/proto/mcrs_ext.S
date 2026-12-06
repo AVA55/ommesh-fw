@@ -1328,4 +1328,4 @@ mc_dutycycle_allow:
     .size mc_dutycycle_allow, . - mc_dutycycle_allow
 
     .section .rodata
-.Ls_mcrs_ver:   .ascii "v1.19.0-asm"
+.Ls_mcrs_ver:   .ascii "ommesh-fw 1"

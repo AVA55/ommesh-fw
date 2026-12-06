@@ -1,12 +1,14 @@
 <div align="center">
 
-<img src="docs/images/hero-banner.jpg" alt="OMCASM — Bare-Metal Assembly MeshCore Firmware" width="100%" />
+<img src="docs/images/hero-banner.jpg" alt="ommesh-fw — Bare-Metal Assembly Firmware for Ommesh" width="100%" />
 
 <br />
 
-# 🦊 OMCASM — Open MeshCore in Pure Assembly
+# 🦊 ommesh-fw — Прошивка Ommesh на чистом ассемблере
 
-**Полная прошивка [MeshCore v1.19](https://github.com/meshcore-dev/MeshCore) / [meshcore-rs v0.9.0-dev.28](https://github.com/cm4ker/meshcore-rs), реализованная с нуля на чистом ассемблере сразу под 3 процессорные архитектуры и 10 аппаратных плат.**
+**Полная прошивка с поддержкой протокола [MeshCore](https://github.com/meshcore-dev/MeshCore) и расширений [meshcore-rs](https://github.com/cm4ker/meshcore-rs), реализованная с нуля на чистом ассемблере сразу под 3 процессорные архитектуры и 10 аппаратных плат.**
+
+> Версии `ommesh-fw` нумеруются последовательно (`1`, `2`, `3`, …) с сохранением обратной совместимости по протоколу. Сопоставление каждой версии с коммитами поддержки протокола публикуется на **[fw.ommesh.ru](https://fw.ommesh.ru)** (и в [`compat.json`](compat.json)).
 
 [![Pure Assembly](https://img.shields.io/badge/Language-100%25_Pure_Assembly-00d8ff?style=for-the-badge&logo=assemblyscript&logoColor=white)](#архитектура-и-структура-исходников)
 [![Zero C/C++/Rust](https://img.shields.io/badge/C_%2F_C%2B%2B_%2F_Rust-0_Lines-ff5f56?style=for-the-badge)](#архитектура-и-структура-исходников)
@@ -23,7 +25,7 @@
 
 ## ✨ Зачем и что это такое?
 
-**OMCASM** — это бескомпромиссный bare-metal порт [meshcore-rs](https://github.com/cm4ker/meshcore-rs) (**v0.9.0-dev.28**, полностью совместимый по радиоэфиру, флеш-разделам `MCRS` и USB/BLE-протоколу v14 с сетью **MeshCore v1.19**), в котором **нет ни одной строчки C, C++, Rust или сторонних рантайм-библиотек**:
+**ommesh-fw** — это бескомпромиссная bare-metal прошивка для экосистемы [Ommesh](https://ommesh.ru) (совместимая по радиоэфиру, флеш-разделам `MCRS` и USB/BLE-протоколу с сетью MeshCore и [meshcore-rs](https://github.com/cm4ker/meshcore-rs)), в которой **нет ни одной строчки C, C++, Rust или сторонних рантайм-библиотек**:
 
 - **Никакого HAL-блоата и аллокаторов кучи:** прямое управление регистрами периферии (`USBD`, `SPIM` EasyDMA, `TWIM`, `SAADC`, `NVMC`, `QSPI`, `RNG`, `RTC`, `WDT`, `ST7735`, `SSD1306`) и детерминированные таблицы фиксированного размера в SRAM.
 - **52–55 КБ на всю прошивку целиком** — включая криптографию `Ed25519`/`X25519`/`P-256`/`AES-128`/`SHA-256`/`SHA-512`, стек `BLE LESC`, дельта-обновления `OTA (bsdiff40 + zlib)`, `Room Server`, `MQTT/WebSocket/JWT`, драйверы `SX1262`/`LR2021`, датчики `CayenneLPP` и русский графический интерфейс!
@@ -31,7 +33,7 @@
 - **Все исправления ошибок `meshcore-rs` (`dev.14..dev.28`) перенесены побитово** и покрыты автоматическими тестами под QEMU для всех трёх архитектур.
 
 <div align="center">
-  <img src="docs/images/size-comparison.jpg" alt="Firmware Size Comparison — OMCASM up to 23x smaller" width="100%" />
+  <img src="docs/images/size-comparison.jpg" alt="Firmware Size Comparison — ommesh-fw up to 23x smaller" width="100%" />
 </div>
 
 ---
@@ -81,7 +83,7 @@
 
 ## 📻 Проверено на живом железе и в реальном эфире
 
-Помимо 311 автоматических проверок в QEMU, прошивка **OMCASM** прошла боевую проверку на реальной плате **Heltec Mesh Node T096 (nRF52840 + SX1262 + KCT8103L + ST7735 160×80)** в живой городской сети MeshCore (`868.731 МГц / BW 62.5 кГц / SF7 / CR 4/7`):
+Помимо автоматических проверок в QEMU, прошивка **ommesh-fw** прошла боевую проверку на реальной плате **Heltec Mesh Node T096 (nRF52840 + SX1262 + KCT8103L + ST7735 160×80)** в живой городской сети MeshCore (`868.731 МГц / BW 62.5 кГц / SF7 / CR 4/7`):
 
 - **Bare-metal USB 2.0 CDC-ACM (`USBD`):** мгновенная энумерация в Windows с обходом аппаратных errata nRF52840 (`171 / 187 / 199`) и автоматическим сбросом в UF2-загрузчик по `1200-baud touch` (`GPREGRET = 0x57`) — перепрошивка за 6 секунд без нажатия кнопок.
 - **Цветной экран ST7735 160×80 и навигация кнопкой:** русские страницы (`ДОМ`, `СООБЩ`, `РЯДОМ`, `РАДИО`, `GPS`, `АДВЕРТ`), отрисовка кириллицы и эмодзи-иконки `🔥`, живой вольтметр АКБ через `SAADC`.
@@ -96,7 +98,7 @@
 ## 📦 Матрица поддерживаемых плат и прошивок (10 устройств / 20 образов)
 
 <div align="center">
-  <img src="docs/images/hardware-matrix.jpg" alt="OMCASM Supported Hardware Matrix — 10 Boards / 3 ISAs" width="100%" />
+  <img src="docs/images/hardware-matrix.jpg" alt="ommesh-fw Supported Hardware Matrix — 10 Boards / 3 ISAs" width="100%" />
 </div>
 
 <details>

@@ -486,11 +486,11 @@ static void test_4_companion_v14_cmds(void) {
     cmd[0] = CMD_IMPORT_PRIVATE_KEY; memcpy(cmd + 1, t_out + 4, 64);
     send_cmd(t_node_a, cmd, 65); CHECK_EQ(t_out[3], RESP_CODE_OK, "t4_imp_prv_ok");
 
-    /* CMD_RUN_CLI_COMMAND (66): "01|ver" -> "01|v1.19.0-asm" */
+    /* CMD_RUN_CLI_COMMAND (66): "01|ver" -> "01|ommesh-fw 1" */
     cmd[0] = CMD_RUN_CLI_COMMAND; memcpy(cmd + 1, "01|ver", 6);
     CHECK(send_cmd(t_node_a, cmd, 7) >= 18, "t4_cli_len");
     CHECK_EQ(t_out[3], RESP_CODE_CLI_REPLY, "t4_cli_code");
-    CHECK_MEM(t_out + 4, "01|v1.19.0-asm", 14, "t4_cli_val");
+    CHECK_MEM(t_out + 4, "01|ommesh-fw 1", 14, "t4_cli_val");
 
     /* Screen mode custom vars & CLI (default auto=0, off=2, manual=1, on=0) */
     CHECK_EQ(g_comp_screen_mode, 0u, "t4_screen_def_auto");
@@ -1667,7 +1667,7 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     n = run_comp_cli(t_node_a, "mcrs", cres, sizeof(cres));
     CHECK_MEM(cres, "> MCRS v3", 9, "t13_comp_mcrs");
     n = run_comp_cli(t_node_a, "fw", cres, sizeof(cres));
-    CHECK_MEM(cres, "> v1.19.0-asm", 13, "t13_comp_fw");
+    CHECK_MEM(cres, "> ommesh-fw 1", 13, "t13_comp_fw");
     n = run_comp_cli(t_node_a, "reboot", cres, sizeof(cres));
     CHECK_MEM(cres, "OK - rebooting", 14, "t13_comp_reboot");
     CHECK((rd_le16(t_node_a + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) != 0u, "t13_comp_reboot_flag");
@@ -1759,7 +1759,7 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
     CHECK(dl >= 4 + 29, "t13_req_owner_len");
-    CHECK_MEM(dec + 4, "v1.19.0-asm\nRptrParity\nops@mesh", 31, "t13_req_owner_str");
+    CHECK_MEM(dec + 4, "ommesh-fw 1\nRptrParity\nops@mesh", 31, "t13_req_owner_str");
 
     /* 3d. ANON_REQ_TYPE_REGIONS (0x01), OWNER (0x02), BASIC (0x03) — direct only */
     memset(t_pkt1, 0, sizeof(t_pkt1));

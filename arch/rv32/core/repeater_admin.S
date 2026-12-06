@@ -24,7 +24,7 @@
 .weak mc_ota_dispatch_active
 
 .section .rodata.repeater_admin, "a", @progbits
-.Lrap_ver_nl:       .asciz "v1.19.0-asm\n"
+.Lrap_ver_nl:       .asciz "ommesh-fw 1\n"
 
 .section .text.mc_repeater_admin_air, "ax", @progbits
 .balign 4

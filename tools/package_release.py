@@ -1,4 +1,4 @@
-"""Stage verified OMCASM firmware artifacts, SHA256SUMS.txt, and tester release notes."""
+"""Stage verified ommesh-fw firmware artifacts, SHA256SUMS.txt, and tester release notes."""
 import argparse
 import datetime as dt
 import hashlib
@@ -94,7 +94,7 @@ def _build_notes(
 ) -> str:
     now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines: list[str] = []
-    lines.append(f"## OMCASM Firmware Build `{tag}`")
+    lines.append(f"## ommesh-fw Build `{tag}`")
     lines.append("")
     meta_parts = [f"**Commit:** `{commit or 'unknown'}`"]
     if ref_name:
@@ -192,7 +192,7 @@ def _build_notes(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Package verified OMCASM firmware files for release")
+    ap = argparse.ArgumentParser(description="Package verified ommesh-fw firmware files for release")
     ap.add_argument("--dist", type=Path, default=ROOT / "dist", help="Directory with built firmware files")
     ap.add_argument("--out", type=Path, required=True, help="Output directory for release assets")
     ap.add_argument("--elf-out", type=Path, help="Optional output directory for debug .elf files")

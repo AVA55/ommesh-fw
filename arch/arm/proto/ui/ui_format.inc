@@ -725,7 +725,7 @@ _ui_ota_info:
     cmp     r0, #0; beq 5f
     ldrb    r12, [r0]
     cmp     r12, #0; bne 6f
-5:  ldr     r0, =.Ls_omcasm
+5:  ldr     r0, =.Ls_fw_brand
 6:  str     r0, [r3]
 
     cmp     r4, #OTA_UI_RECEIVING; beq .Luoi_rcv

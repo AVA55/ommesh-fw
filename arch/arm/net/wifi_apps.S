@@ -26,7 +26,7 @@
     .ascii " 200 "
 .Lwa_ota_html:
     .ascii "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n"
-    .ascii "<h1>MeshCore ASM OTA</h1><form method=POST action=/update>"
+    .ascii "<h1>ommesh-fw OTA</h1><form method=POST action=/update>"
     .ascii "<input type=file name=f><button>Flash</button></form>\n"
 .Lwa_ota_html_end:
 .Lwa_http_403:

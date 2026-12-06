@@ -585,19 +585,19 @@ mc_companion_ota_check_rx:
     .align 2
 .Ls_cmp_build:  .asciz "2026-12-04"
 #if defined(TARGET_BOARD_PROMICRO)
-.Ls_cmp_mfr:    .asciz "ProMicro (MeshCore ASM)"
+.Ls_cmp_mfr:    .asciz "ProMicro (ommesh-fw)"
 #elif defined(TARGET_BOARD_T_ECHO)
-.Ls_cmp_mfr:    .asciz "T-Echo (MeshCore ASM)"
+.Ls_cmp_mfr:    .asciz "T-Echo (ommesh-fw)"
 #elif defined(TARGET_BOARD_T096)
-.Ls_cmp_mfr:    .asciz "Heltec-T096 (MeshCore ASM)"
+.Ls_cmp_mfr:    .asciz "Heltec-T096 (ommesh-fw)"
 #elif defined(TARGET_BOARD_T114)
-.Ls_cmp_mfr:    .asciz "Heltec-T114 (MeshCore ASM)"
+.Ls_cmp_mfr:    .asciz "Heltec-T114 (ommesh-fw)"
 #elif defined(TARGET_BOARD_MESH_POCKET)
-.Ls_cmp_mfr:    .asciz "MeshPocket (MeshCore ASM)"
+.Ls_cmp_mfr:    .asciz "MeshPocket (ommesh-fw)"
 #else
-.Ls_cmp_mfr:    .asciz "MeshCore ASM"
+.Ls_cmp_mfr:    .asciz "ommesh-fw"
 #endif
-.Ls_cmp_fw:     .asciz "v1.19.0-asm"
+.Ls_cmp_fw:     .asciz "ommesh-fw 1"
 .Ls_pub_name:   .asciz "Public"
 .Lb_pub_psk:    .byte 0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a
                 .byte 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72

@@ -94,6 +94,14 @@ extern i32  mc_wifi_rt_poll(u32 now_ms);
 extern u32  mc_wifi_rt_timefetch_online(void);
 extern u32  mc_wifi_rt_timefetch_start(const u8 *nonce8, const char *server);
 extern i32  mc_wifi_rt_timefetch_take(u8 *out_nonce8, u8 *out_tok85);
+extern void mc_wifi_rt_set_node(void *node);
+extern i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta);
+extern void mc_wifi_rt_mqtt_request_status(void);
+extern void mc_wifi_rt_set_noise_floor(i32 nf);
+extern u32  g_wifi_mqtt_pub_cnt;
+extern u32  mc_mqtt_format_topic(const u8 *iata, const u8 *pub32, const u8 *leaf, u8 *out, u32 cap);
+extern u32  mc_mqtt_format_packet_json(const u8 *node, const u8 *raw, u32 raw_len, u32 rx_meta, u8 *out, u32 cap);
+extern u32  mc_mqtt_format_status_json(const u8 *node, const u8 *model, i32 nf, u32 online, u8 *out, u32 cap);
 
 /* Minimal in-memory 802.11 HAL loop for mc_wifi_rt_poll TimeFetch & TCP OTA loopback */
 static u8  g_hal_tx_buf[1600] ALIGN4;
@@ -560,7 +568,7 @@ static void test_wifi_apps(void) {
         i32 rc = mc_wapp_ota_handle_http(app, (const u8 *)get_req, (u32)strlen(get_req),
                                          2000u, rsp, &rsp_len, chunk, &chunk_len);
         CHECK_EQ((u32)rc, 1, "OTA GET / returns HTML");
-        CHECK(t_strfind((const char *)rsp, rsp_len, "MeshCore ASM OTA") >= 0, "OTA HTML body");
+        CHECK(t_strfind((const char *)rsp, rsp_len, "ommesh-fw OTA") >= 0, "OTA HTML body");
 
         /* 3 wrong codes -> lock! */
         const char *bad_req = "POST /update?code=111111 HTTP/1.0\r\nContent-Length: 4\r\n\r\nABCD";
@@ -615,9 +623,9 @@ static void test_wifi_apps(void) {
     /* 3. HTTP FwStream Delta Client */
     {
         mc_wapp_init(app);
-        u32 rlen = mc_wapp_fwstream_build_req((const u8 *)"/fw/v1.18.mcfw", 14,
+        u32 rlen = mc_wapp_fwstream_build_req((const u8 *)"/fw/v1.mcfw", 11,
                                               (const u8 *)"fw.ommesh.ru", 12, rsp);
-        CHECK(t_strfind((const char *)rsp, rlen, "GET /fw/v1.18.mcfw HTTP/1.0\r\nHost: fw.ommesh.ru\r\n\r\n") == 0,
+        CHECK(t_strfind((const char *)rsp, rlen, "GET /fw/v1.mcfw HTTP/1.0\r\nHost: fw.ommesh.ru\r\n\r\n") == 0,
               "FwStream HTTP request exact");
         const char *seg1 = "HTTP/1.0 200 OK\r\nContent-Length: 12\r\n\r\nDELTA1";
         i32 n1 = mc_wapp_fwstream_feed(app, (const u8 *)seg1, (u32)strlen(seg1), chunk);
@@ -802,7 +810,7 @@ static void test_wifi_apps(void) {
         CHECK_EQ(app_l, 85u, "TCP DEVICE_INFO frame len == 85");
         CHECK_EQ(app_in[0], (u32)'>', "TCP DEVICE_INFO magic");
         CHECK_EQ(app_in[3], 13u, "TCP RESP_CODE_DEVICE_INFO");
-        CHECK(t_strfind((const char *)app_in, app_l, "v1.19.0-asm") >= 0, "TCP DEVICE_INFO version");
+        CHECK(t_strfind((const char *)app_in, app_l, "ommesh-fw 1") >= 0, "TCP DEVICE_INFO version");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[1], g_hal_tx_ql[1], eth_tmp, sizeof(eth_tmp));
         app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2026u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
@@ -821,6 +829,154 @@ static void test_wifi_apps(void) {
         CHECK_EQ(g_wifi_net[NET_OFF_SOCKS + (u32)lsk * TCPSOCK_SIZE + TCP_OFF_STATE],
                  (u32)TCP_ST_LISTEN, "TCP :5000 auto-reopened in LISTEN");
         t_pass("Wi-Fi Runtime TCP :5000 Pipelined DEVICE_INFO + OTA_INFO + Auto-Relisten");
+
+        /* 8. MQTT Uplink Formatters (topic, packet JSON, status JSON) */
+        static u8 mq_node[NODE_STRUCT_SIZE] ALIGN4;
+        static u8 mq_buf[1152] ALIGN4;
+        memset(mq_node, 0, sizeof(mq_node));
+        u8 mq_seed[32];
+        memset(mq_seed, 0x5A, 32);
+        mc_ed25519_from_seed(mq_seed, mq_node + NODE_OFF_PRV_KEY, mq_node + NODE_OFF_PUB_KEY);
+        memcpy(mq_node + NODE_OFF_NAME, "PKIO", 5);
+        wr_le32(mq_node + NODE_OFF_RTC_SEC, 1750000000u);   /* 2025-06-15 15:06:40 UTC */
+        wr_le32(mq_node + NODE_OFF_UPTIME_MS, 123456u);
+        wr_le32(mq_node + NODE_OFF_ERR_COUNT, 2u);
+        wr_le16(mq_node + NODE_OFF_BATT_MV, 4120u);
+        wr_le32(mq_node + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ, 868731000u);
+        wr_le32(mq_node + NODE_OFF_RADIO + RCFG_OFF_BW_HZ, 62500u);
+        mq_node[NODE_OFF_RADIO + RCFG_OFF_SF] = 7;
+        mq_node[NODE_OFF_RADIO + RCFG_OFF_CR] = 7;
+
+        u32 tl = mc_mqtt_format_topic((const u8 *)"oms", mq_node + NODE_OFF_PUB_KEY, (const u8 *)"packets", mq_buf, 128);
+        CHECK_EQ(tl, 85u, "MQTT topic len == 85 (meshcore/OMS/<64HEX>/packets)");
+        CHECK_MEM(mq_buf, "meshcore/OMS/", 13, "MQTT topic uppercase IATA prefix");
+        CHECK_MEM(mq_buf + tl - 8, "/packets", 8, "MQTT topic /packets suffix");
+        tl = mc_mqtt_format_topic((const u8 *)"o m/s!?", mq_node + NODE_OFF_PUB_KEY, (const u8 *)"status", mq_buf, 128);
+        CHECK_MEM(mq_buf, "meshcore/O_M_S__/", 17, "MQTT topic sanitized IATA");
+        tl = mc_mqtt_format_topic((const u8 *)0, mq_node + NODE_OFF_PUB_KEY, (const u8 *)"status", mq_buf, 128);
+        CHECK_MEM(mq_buf, "meshcore/OMS/", 13, "MQTT topic NULL fallback OMS");
+
+        const u8 raw_rx[5] = { 0x11, 0x22, 0x33, 0x44, 0x55 }; /* type=4 (ADVERT), route=1 (FLOOD) */
+        u32 rx_meta = (95u << 8) | (u32)(u8)(-6); /* snr=-1.5 dB, rssi=-95 dBm, rx */
+        u32 jl = mc_mqtt_format_packet_json(mq_node, raw_rx, 5, rx_meta, mq_buf, sizeof(mq_buf));
+        CHECK(jl > 200 && jl < 500, "MQTT packet JSON len plausible");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"origin\":\"PKIO\"") >= 0, "pkt JSON origin");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"timestamp\":\"2025-06-15T15:06:40.000000\"") >= 0, "pkt JSON ISO ts");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"type\":\"PACKET\",\"direction\":\"rx\"") >= 0, "pkt JSON dir rx");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"time\":\"15:06:40\",\"date\":\"15/06/2025\"") >= 0, "pkt JSON time+date");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"len\":\"5\",\"packet_type\":\"4\",\"route\":\"F\"") >= 0, "pkt JSON hdr fields");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"raw\":\"1122334455\"") >= 0, "pkt JSON raw hex");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"SNR\":\"-1.5\",\"RSSI\":\"-95\"}") >= 0, "pkt JSON SNR & RSSI");
+
+        /* Check direct route + tx + fractional SNR (-0.3 dB) + JSON escaping */
+        const u8 raw_tx[2] = { 0x0A, 0xFE }; /* type=2, route=2 (DIRECT) */
+        u32 tx_meta = (1u << 16) | (0u << 8) | (u32)(u8)(-1);
+        jl = mc_mqtt_format_packet_json(mq_node, raw_tx, 2, tx_meta, mq_buf, sizeof(mq_buf));
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"direction\":\"tx\"") >= 0, "pkt JSON dir tx");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"packet_type\":\"2\",\"route\":\"D\"") >= 0, "pkt JSON direct");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"SNR\":\"-0.3\",\"RSSI\":\"0\"}") >= 0, "pkt JSON snr -0.3 & rssi 0");
+
+        jl = mc_mqtt_format_status_json(mq_node, (const u8 *)"Heltec V4", -115, 1, mq_buf, sizeof(mq_buf));
+        CHECK(jl > 250 && jl < 600, "MQTT status online JSON len");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"status\":\"online\",\"timestamp\":\"2025-06-15T15:06:40.000000\"") >= 0, "status online ts");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"model\":\"Heltec V4\",\"firmware_version\":\"ommesh-fw 1\"") >= 0, "status model+fw");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"radio\":\"868.731000,62.5,7,7\"") >= 0, "status radio string");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"stats\":{\"battery_mv\":4120,\"uptime_secs\":123,\"errors\":2,\"queue_len\":0,\"noise_floor\":-115,\"tx_air_secs\":0,\"rx_air_secs\":0,\"recv_errors\":2}}") >= 0, "status stats block");
+
+        jl = mc_mqtt_format_status_json(mq_node, (const u8 *)"Heltec V4", -115, 0, mq_buf, sizeof(mq_buf));
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"status\":\"offline\"") >= 0, "status offline");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"stats\"") < 0, "status offline omits stats");
+        t_pass("MQTT Uplink Formatters (topic, packet JSON, status JSON, Hinnant UTC)");
+
+        /* 9. End-to-End Wi-Fi Runtime MQTT Publisher Loopback (CONNECT -> CONNACK -> status -> packets -> RST reconnect) */
+        static u8 mq_rx_app[1536] ALIGN4;
+        mc_net_init(ap_net, ap_mac, 1);
+        i32 brk_sk = mc_tcp_listen(ap_net, TCP_PORT_MQTT, TCP_ROLE_MQTT1);
+        CHECK(brk_sk >= 0, "Mock MQTT broker listening on :1883");
+
+        mc_wifi_rt_set_node(mq_node);
+        mc_wifi_rt_set_noise_floor(-115);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000100u);
+
+        /* Poll 1: applies SNTP once and dials TCP SYN to 192.168.4.1:1883 */
+        g_hal_tx_qn = 0; g_hal_tx_len = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(3000u);
+        CHECK_EQ(rd_le32(mq_node + NODE_OFF_RTC_SEC), 1750000100u, "SNTP applied to NODE_OFF_RTC_SEC");
+        /* Simulate 1Hz RTC tick (+5s) and verify next poll does NOT overwrite RTC back to 1750000100! */
+        wr_le32(mq_node + NODE_OFF_RTC_SEC, 1750000105u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "STA sent MQTT TCP SYN");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        tx_l = 0; app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 3005u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 54u, "Mock broker built SYN|ACK");
+
+        /* Feed SYN|ACK -> STA sends ACK */
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(3010u);
+        CHECK_EQ(rd_le32(mq_node + NODE_OFF_RTC_SEC), 1750000105u, "SNTP did not freeze 1Hz RTC tick");
+        CHECK_EQ(g_hal_tx_qn, 1u, "STA sent TCP ACK");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 3015u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+
+        /* Poll 2: TCP ESTABLISHED -> STA sends MQTT CONNECT with v1_<key> + Ed25519 JWT */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(3020u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "STA sent MQTT CONNECT");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 3025u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK(app_l > 400u && mq_rx_app[0] == 0x10u, "Mock broker received MQTT CONNECT (0x10)");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "mqtt_ommesh-") >= 0, "CONNECT client_id");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "v1_") >= 0, "CONNECT v1_ user");
+
+        /* Broker sends CONNACK (0x20 0x02 0x00 0x00) */
+        const u8 connack[4] = { 0x20, 0x02, 0x00, 0x00 };
+        u32 cseg = mc_tcp_send(ap_net, (u32)brk_sk, connack, 4, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, cseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(3030u);
+
+        /* Poll 3: Immediately publishes retained QoS1 status JSON on meshcore/OMS/<KEY>/status */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(3040u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "STA auto-published online status after CONNACK");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 3045u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK(app_l > 300u && mq_rx_app[0] == 0x33u, "MQTT PUBLISH status QoS1+Retain (0x33)");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "/status") >= 0, "Status topic /status");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"status\":\"online\"") >= 0, "Status online payload");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"battery_mv\":4120") >= 0, "Status battery_mv");
+
+        /* Push a received LoRa packet into MQTT queue and poll after 50ms pacing */
+        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_rx, 5, rx_meta), 1u, "LoRa RX packet queued for MQTT");
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(3100u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "STA published queued LoRa packet");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 3105u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK(app_l > 280u && mq_rx_app[0] == 0x32u, "MQTT PUBLISH packet QoS1 (0x32)");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "/packets") >= 0, "Packet topic /packets");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"raw\":\"1122334455\"") >= 0, "Packet raw hex");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"SNR\":\"-1.5\",\"RSSI\":\"-95\"") >= 0, "Packet SNR/RSSI");
+        CHECK_EQ(g_wifi_mqtt_pub_cnt, 2u, "g_wifi_mqtt_pub_cnt == 2 (status + packet)");
+
+        /* Broker closes TCP connection (FIN) -> STA drops session and reconnects after 10s backoff */
+        u32 bfseg = mc_tcp_close(ap_net, (u32)brk_sk, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, bfseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(3200u);
+        /* Within backoff (+5s): must NOT reconnect yet */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(8000u);
+        CHECK_EQ(g_hal_tx_qn, 0u, "MQTT honors 10s reconnect backoff");
+        /* After backoff (+11s): must dial fresh TCP SYN */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(14000u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "MQTT reconnects with fresh TCP SYN after backoff");
+        t_pass("Wi-Fi Runtime End-to-End MQTT Publisher Loopback (CONNECT/status/packets/reconnect)");
     }
 }
 
