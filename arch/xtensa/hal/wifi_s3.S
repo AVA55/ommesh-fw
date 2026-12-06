@@ -339,6 +339,126 @@ hal_wifi_set_bssid:
     .size hal_wifi_set_bssid, .-hal_wifi_set_bssid
 
 /* ============================================================================
+ * void s3_set_chan_freq_sw_start(u32 lut_idx)
+ *   HW-coex-safe RFPLL channel switch using the 85-channel hardware LUT
+ *   (lut_idx = freq_mhz - 2400 = 5*ch + 7 for Wi-Fi ch 1..13).
+ *   Updates 0x6000E150[27:20] (Wi-Fi HW auto-hop target) and pulses
+ *   0x6000E0C4[8] while masking Level-1 BLE IRQs to avoid sequencer races.
+ * ============================================================================ */
+    .section .text.s3_set_chan_freq_sw_start, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_set_chan_freq_sw_start
+    .type s3_set_chan_freq_sw_start, @function
+s3_set_chan_freq_sw_start:
+    /* a2 = lut_idx (0..84) */
+    entry   sp, 32
+    extui   a2, a2, 0, 8
+    rsil    a3, 3                           /* save PS.INTLEVEL & mask BLE ISR */
+    movi    a5, 0x6000E0C4
+    movi    a6, 0x6000E168                  /* bit 31 = HW freq-set busy */
+    movi    a7, 0x60035000                  /* coex us clock */
+
+    /* Clear bit 8 (SW trigger) on 0x6000E0C4 */
+    memw
+    l32i    a8, a5, 0
+    movi    a9, 0xFFFFFEFF
+    and     a8, a8, a9
+    memw
+    s32i    a8, a5, 0
+
+    /* Write Wi-Fi HW auto-hop channel LUT index into 0x6000E150[27:20] */
+    movi    a9, 0x6000E150
+    memw
+    l32i    a8, a9, 0
+    movi    a10, 0xF00FFFFF
+    and     a8, a8, a10
+    slli    a10, a2, 20
+    or      a8, a8, a10
+    memw
+    s32i    a8, a9, 0
+
+    /* Write (lut_idx << 1) into 0x6000E0C4[7:0] */
+    memw
+    l32i    a8, a5, 0
+    movi    a9, 0xFFFFFF00
+    and     a8, a8, a9
+    slli    a9, a2, 1
+    extui   a9, a9, 0, 8
+    or      a8, a8, a9
+    memw
+    s32i    a8, a5, 0
+
+    movi    a4, 3                           /* up to 3 lock attempts */
+.Ls3sw_try:
+    /* wait_freq_set_busy (timeout 1000us) */
+    memw
+    l32i    a11, a7, 0
+    movi    a12, 1000
+1:  memw
+    l32i    a9, a6, 0
+    bgez    a9, 2f
+    memw
+    l32i    a9, a7, 0
+    sub     a9, a9, a11
+    bgeu    a12, a9, 1b
+    /* Timeout: pulse phy_freq_module_resetn (0x6000E130 bit 17) */
+    movi    a9, 0x6000E130
+    l32i    a10, a9, 0; movi a11, 0xFFFDFFFF; and a10, a10, a11; s32i a10, a9, 0; memw
+    l32i    a10, a9, 0; movi a11, 0x00020000; or  a10, a10, a11; s32i a10, a9, 0; memw
+2:
+    /* Pulse 0x6000E0C4 bit 8 (0 -> 1 -> 0) to start HW RFPLL tune */
+    memw
+    l32i    a8, a5, 0
+    movi    a9, 0x100
+    or      a8, a8, a9
+    memw
+    s32i    a8, a5, 0
+    memw
+    l32i    a8, a5, 0
+    movi    a9, 0xFFFFFEFF
+    and     a8, a8, a9
+    memw
+    s32i    a8, a5, 0
+
+    movi    a10, 1
+    movi    a8, ROM_S3_ETS_DELAY_US
+    callx8  a8
+
+    /* wait_freq_set_busy after pulse */
+    memw
+    l32i    a11, a7, 0
+    movi    a12, 1000
+3:  memw
+    l32i    a9, a6, 0
+    bgez    a9, 4f
+    memw
+    l32i    a9, a7, 0
+    sub     a9, a9, a11
+    bgeu    a12, a9, 3b
+4:
+    /* Verify locked channel index in 0x6000E170[23:17] */
+    movi    a9, 0x6000E170
+    memw
+    l32i    a8, a9, 0
+    extui   a8, a8, 17, 7
+    beq     a2, a8, .Ls3sw_done
+    addi    a4, a4, -1
+    bnez    a4, .Ls3sw_try
+
+.Ls3sw_done:
+    /* Restore ONLY PS.INTLEVEL (bits 3:0) */
+    extui   a3, a3, 0, 4
+    rsr     a4, ps
+    movi    a5, ~0xF
+    and     a4, a4, a5
+    or      a4, a4, a3
+    wsr     a4, ps
+    rsync
+    retw.n
+    .size s3_set_chan_freq_sw_start, .-s3_set_chan_freq_sw_start
+
+/* ============================================================================
  * void hal_wifi_set_channel(u32 ch)
  * ============================================================================ */
     .weak g_s3_ble_running
@@ -349,16 +469,11 @@ hal_wifi_set_bssid:
     .globl hal_wifi_set_channel
     .type hal_wifi_set_channel, @function
 hal_wifi_set_channel:
-    /* a2 = ch (1..13). Tunes RFPLL via rom_i2c_writeReg(99, 1, reg, val)
-     * + rom_set_chan_reg(ch, 0). Uses xt_udiv32 (zero quos/quou). */
+    /* a2 = ch (1..13). When BLE HW auto-hopping is active, uses hardware LUT
+     * via s3_set_chan_freq_sw_start(5*ch+7) so Wi-Fi & BLE coexist seamlessly!
+     * Otherwise tunes RFPLL via I2C SDM + rom_set_chan_reg(0). */
     entry   sp, 48
-    /* Do not clobber 2.4 GHz RFPLL while native BLE controller owns the radio */
-    movi    a4, g_s3_ble_running
-    beqz    a4, 1f
-    l32i    a4, a4, 0
-    beqz    a4, 1f
-    retw.n
-1:  bnez    a2, .Ls3c_hi
+    bnez    a2, .Ls3c_hi
     movi    a2, 1
 .Ls3c_hi:
     movi    a3, 13
@@ -368,6 +483,28 @@ hal_wifi_set_channel:
     mov     a3, a2                          /* a3 = ch */
     movi    a4, g_s3_wifi_ch
     s32i    a3, a4, 0
+
+    /* If native BLE HW auto-frequency hopping is active, switch via HW LUT! */
+    movi    a4, g_s3_ble_running
+    beqz    a4, .Ls3c_sw_i2c
+    l32i    a4, a4, 0
+    beqz    a4, .Ls3c_sw_i2c
+
+    /* ram_disable_wifi_agc while switching Wi-Fi channel */
+    movi    a4, 0x6001C01C; l32i a8, a4, 0; movi a9, 0xFF00FFFF; and a8, a8, a9
+    movi    a9, 0x007F0000; or a8, a8, a9; s32i a8, a4, 0
+    movi    a4, 0x6001C034; l32i a8, a4, 0; movi a9, 0x80; or a8, a8, a9; s32i a8, a4, 0
+    movi    a4, 0x6001C080; l32i a8, a4, 0; movi a9, 1; or a8, a8, a9; s32i a8, a4, 0
+    memw
+
+    /* lut_idx = (2407 + 5*ch) - 2400 = 5*ch + 7 */
+    slli    a10, a3, 2
+    add     a10, a10, a3
+    addi    a10, a10, 7
+    call8   s3_set_chan_freq_sw_start
+    j       .Ls3c_set_bb
+
+.Ls3c_sw_i2c:
     /* freq_mhz = 2407 + 5*ch; num = freq_mhz * 4000 - 3840000 (40MHz XTAL) */
     slli    a4, a3, 2
     add     a4, a4, a3                      /* 5*ch */
@@ -462,6 +599,7 @@ hal_wifi_set_channel:
     movi    a10, 98; movi a11, 1; movi a12, 2; movi a13, 4; movi a14, 4; callx8 a6
     movi    a10, 98; movi a11, 1; movi a12, 11; movi a13, 6; movi a14, 6; movi a15, 1; callx8 a6
 
+.Ls3c_set_bb:
     /* Populate g_s3_phy_param channel fields expected by rom_set_chan_reg(cbw=0):
      *   +0x1F2 (498) = ch, +0x1F3 = 0 (CBW20), +0x1F4 = 0, +0x2A8 (680) = 1 */
     movi    a6, g_s3_phy_param
@@ -929,18 +1067,13 @@ hal_s3_phy_bringup:
     .type hal_wifi_init, @function
 hal_wifi_init:
     entry   sp, 32
-    /* Do not steal 2.4 GHz RF/coex arbiter while native BLE is active */
-    movi    a4, g_s3_ble_running
-    beqz    a4, 1f
-    l32i    a4, a4, 0
-    beqz    a4, 1f
-    movi    a2, 0
-    retw.n
-1:  call8   hal_s3_phy_bringup
+    call8   hal_s3_phy_bringup
 
-    /* Release any forced BT coex RF arbiter override & re-enable Wi-Fi PHY route */
-    movi    a4, 0x600350B0
+    /* Release any forced coex timers & keep Wi-Fi PHY enabled for simultaneous coex */
+    movi    a4, 0x600350A8
     l32i    a5, a4, 0; movi a6, 0x20FFFFFF; and a5, a5, a6; s32i a5, a4, 0
+    movi    a4, 0x600350B0
+    l32i    a5, a4, 0; and a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x60035100
     l32i    a5, a4, 0; and a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x6002600C
@@ -1107,15 +1240,19 @@ hal_wifi_init:
 
     movi    a10, 1
     call8   hal_wifi_set_channel
-    /* Checkpoint [5]: after hal_wifi_set_channel(1): (reg98_7<<16)|(reg99_3<<8)|reg102_3 */
-    movi    a10, 98;  movi a11, 1; movi a12, 7; movi a8, 0x40005D48; callx8 a8
+    /* Checkpoint [5]: skip raw I2C diag read when BLE HW auto-hopping owns I2C master */
+    movi    a4, g_s3_ble_running
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, 2f
+1:  movi    a10, 98;  movi a11, 1; movi a12, 7; movi a8, 0x40005D48; callx8 a8
     slli    a5, a10, 16
     movi    a10, 99;  movi a11, 1; movi a12, 3; movi a8, 0x40005D48; callx8 a8
     slli    a10, a10, 8; or a5, a5, a10
     movi    a10, 102; movi a11, 1; movi a12, 3; movi a8, 0x40005D48; callx8 a8
     or      a10, a10, a5
     movi    a4, g_s3_trace; s32i a10, a4, 20
-
+2:
     movi    a4, g_s3_wifi_up; movi a5, 1; s32i a5, a4, 0
     movi    a2, 0
     retw.n
@@ -1437,6 +1574,19 @@ hal_wifi_rf_wake:
     entry   sp, 32
     movi    a4, g_s3_wifi_up; l32i a4, a4, 0
     beqz    a4, .Ls3wk_done
+    /* While BLE HW auto-hopping is active, RF rails stay awake; never re-bang I2C! */
+    movi    a4, g_s3_ble_running
+    beqz    a4, .Ls3wk_full
+    l32i    a4, a4, 0
+    beqz    a4, .Ls3wk_full
+    movi    a3, S3_WMAC_BASE
+    l32i    a4, a3, S3_WMAC_RX_CTRL
+    movi    a5, 0x80000001
+    or      a4, a4, a5
+    s32i    a4, a3, S3_WMAC_RX_CTRL
+    memw
+    retw.n
+.Ls3wk_full:
     /* Raise CPU/APB back to 80 MHz PLL before waking WMAC/PHY */
     movi    a8, hal_cpu_set_pll80
     beqz    a8, 1f
@@ -1461,6 +1611,8 @@ hal_wifi_rf_wake:
     memw
     movi    a10, 20; movi a8, ROM_S3_ETS_DELAY_US; callx8 a8
     movi    a10, 1;  movi a8, ROM_S3_OPEN_I2C_XPD; callx8 a8
+    /* Restore all analog I2C blocks (including BT/BLE RX bias powered down during Modem-Sleep) */
+    movi    a8, ROM_S3_PHY_I2C_INIT1; callx8 a8
     /* Restore all RF/RFPLL/BBTOP I2C registers + bias_reg_set(1) + XPD ON */
     call8   _s3_wifi_i2c_rf_cfg
     /* Ensure Wi-Fi PHY route is enabled when BLE is not active */
@@ -1511,7 +1663,19 @@ hal_wifi_deinit:
     entry   sp, 32
     movi    a4, g_s3_wifi_up; l32i a4, a4, 0
     beqz    a4, .Ls3de_done
-    movi    a3, S3_APB_CTRL
+    /* Disable WMAC RX */
+    movi    a3, S3_WMAC_BASE
+    l32i    a4, a3, S3_WMAC_RX_CTRL
+    movi    a5, 0x7FFFFFFF
+    and     a4, a4, a5
+    s32i    a4, a3, S3_WMAC_RX_CTRL
+    memw
+    /* Only power down shared RF front-end if native BLE is NOT running! */
+    movi    a4, g_s3_ble_running
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, 2f
+1:  movi    a3, S3_APB_CTRL
     l32i    a4, a3, S3_APB_WIFI_CLK_EN
     movi    a5, 0x00FB9FCF
     or      a4, a4, a5
@@ -1519,7 +1683,8 @@ hal_wifi_deinit:
     memw
     movi    a8, ROM_S3_PHY_CLOSE_RF;    callx8 a8
     call8   hal_wifi_rf_sleep
-    movi    a3, g_s3_wifi_up; movi a4, 0; s32i a4, a3, 0
+    movi    a3, g_s3_phy_up; movi a4, 0; s32i a4, a3, 0
+2:  movi    a3, g_s3_wifi_up; movi a4, 0; s32i a4, a3, 0
 .Ls3de_done:
     retw.n
     .size hal_wifi_deinit, .-hal_wifi_deinit

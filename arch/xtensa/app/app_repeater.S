@@ -892,14 +892,10 @@ app_main:
 4:  mov     a10, a8
     call8   mc_wifi_rt_start_sta
 .Lrep_wifi_poll:
-    /* Pause Wi-Fi poll while native BLE OTA window owns the 2.4 GHz radio */
-    movi    a8, g_ble_ota_en
-    l32i    a8, a8, 0
-    movi    a10, 0
-    bnez    a8, 1f
+    /* Poll Wi-Fi/MQTT and BLE simultaneously (hardware TDM coexistence!) */
     l32i    a10, a4, NODE_OFF_UPTIME_MS
     call8   mc_wifi_rt_poll
-1:  s32i    a10, sp, 4              /* remember whether Wi-Fi RX had activity */
+    s32i    a10, sp, 4              /* remember whether Wi-Fi RX had activity */
     mov     a10, a4
     l32i    a11, a4, NODE_OFF_UPTIME_MS
     call8   rep_poll_ble

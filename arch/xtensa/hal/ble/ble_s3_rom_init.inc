@@ -112,6 +112,9 @@ g_s3_ble_srsp_em_buf:   .space 4            /* EM offset of current SCAN_RSP buf
 g_s3_ble_adv_active:    .space 4
 g_s3_ble_bdaddr:        .space 8            /* 6-byte LE public BD_ADDR from eFuse */
 g_s3_ble_diag_stage:    .space 4            /* boot progress diagnostic word */
+g_s3_coex_last_us:      .space 4            /* last TDM phase switch (ms) */
+g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi phase (37ms), 1 = BT phase (53ms) */
+g_s3_coex_bt_boost_ms:  .space 4            /* hold BT phase until this ms (1.5s conn setup) */
     .globl g_s3_ble_running
 g_s3_ble_running:       .space 4
 
@@ -267,6 +270,14 @@ s3_assert_warn:
 s3_ret1:
     entry   sp, 16
     movi    a2, 1
+    retw.n
+
+    .align 4
+s3_coex_pti_tbl_get:
+    /* Returns 0xFFFFFFFF (PTI=15 for all 16 BLE packet priority slots) so
+     * ROM r_rwip_wlcoex_set(1) programs 0x6003115C/60 > Wi-Fi default PTI=4! */
+    entry   sp, 16
+    movi    a2, -1
     retw.n
 
     .align 4
@@ -1223,6 +1234,10 @@ s3_ble_ctrl_start:
 
     movi    a4, g_s3_ble_running; movi a5, 1; s32i a5, a4, 0
     movi    a4, g_s3_ble_diag_stage; movi a5, 7; s32i a5, a4, 0
+    call8   hal_millis
+    movi    a4, g_s3_coex_phase;   movi a5, 1;   s32i a5, a4, 0
+    movi    a4, g_s3_coex_last_us;               s32i a10, a4, 0
+    movi    a4, g_s3_coex_bt_boost_ms; movi a5, 0; s32i a5, a4, 0
     movi    a2, 0
     retw.n
     .size s3_ble_ctrl_start, .-s3_ble_ctrl_start
@@ -1248,11 +1263,15 @@ s3_ble_ctrl_stop:
     movi    a6, 0x02000000          /* set bit 25 (disable) */
     or      a5, a5, a6
     s32i    a5, a4, 0
-    /* Release forced BT coex RF arbiter grant & restore Wi-Fi PHY route */
-    movi    a4, 0x600350B0
+    /* Release coex arbiter overrides & restore Wi-Fi-only PHY route */
+    movi    a4, 0x600350A8
     l32i    a5, a4, 0; movi a6, 0x20FFFFFF; and a5, a5, a6; s32i a5, a4, 0
+    movi    a4, 0x600350B0
+    l32i    a5, a4, 0; and a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x60035100
     l32i    a5, a4, 0; and a5, a5, a6; s32i a5, a4, 0
+    movi    a4, 0x60035084
+    l32i    a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x6002600C
     l32i    a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
     memw
@@ -1280,6 +1299,125 @@ s3_ble_ctrl_poll:
     movi    a4, g_s3_ble_running
     l32i    a5, a4, 0
     beqz    a5, 2f
+
+    /* Non-Harmonic 2-Phase TDM Coexistence Scheduler (69ms period = 37ms BT / 32ms Wi-Fi):
+     *   - Wi-Fi OFF (g_s3_wifi_up == 0): hold Phase 1 (100% pristine BLE RF).
+     *   - Wi-Fi ON  (g_s3_wifi_up != 0):
+     *     * Steady-state: 37ms BLE / 32ms Wi-Fi (69ms period: non-harmonic with 30/45ms BLE
+     *       conn intervals & 102.4ms Wi-Fi beacons; never drops 2 consecutive BLE conn events
+     *       and keeps Wi-Fi/MQTT TCP RTT & TLS handshakes responsive).
+     *     * GATT discovery boost (up to 3.5s on LE Connection Complete, cleared early on CCCD):
+     *       160ms BLE / 25ms Wi-Fi (86% BLE for fast MTU+GATT while keeping Wi-Fi/MQTT alive!).
+     *     * Phase 1 (BLE): 0x60035084&=~2, 0x6003115C/60=-1, 0x60031150&=~3, 0x6002600C&=~2,
+     *       0x600350B0/100|=0xDF000000.
+     *     * Phase 0 (Wi-Fi): mute BLE TX (0x6003115C/60=0, 0x60031150|=3), release B0/100,
+     *       enable 0x60035084|=2 + 0x6002600C|=2 (HW auto-hop snaps RFPLL to 5*wifi_ch+7). */
+    movi    a4, g_s3_wifi_up
+    beqz    a4, .Ltdm_bt_only
+    l32i    a5, a4, 0
+    beqz    a5, .Ltdm_bt_only
+
+    call8   hal_millis                      /* a10 = exact 1ms SYSTIMER tick */
+    mov     a5, a10                         /* a5 = now_ms */
+    movi    a6, g_s3_coex_phase
+    l32i    a7, a6, 0                       /* a7 = cur_phase (0=Wi-Fi, 1=BT) */
+    movi    a8, g_s3_coex_last_us
+    l32i    a9, a8, 0
+    sub     a9, a5, a9                      /* a9 = elapsed_ms */
+
+    /* Check if BLE GATT discovery boost is active -> a13 = 1 (160ms BT / 25ms Wi-Fi) else 0 */
+    movi    a13, 0
+    movi    a10, g_s3_coex_bt_boost_ms
+    l32i    a11, a10, 0
+    beqz    a11, .Ltdm_chk_phase
+    sub     a12, a5, a11
+    bgez    a12, .Ltdm_boost_exp
+    movi    a13, 1
+    j       .Ltdm_chk_phase
+.Ltdm_boost_exp:
+    movi    a12, 0
+    s32i    a12, a10, 0
+
+.Ltdm_chk_phase:
+    bnez    a7, .Ltdm_in_bt
+
+    /* Currently in Phase 0 (Wi-Fi): 32ms steady-state, 25ms during GATT boost (defer if TXQ0 busy) */
+    movi    a10, 32
+    beqz    a13, 1f
+    movi    a10, 25
+1:  bltu    a9, a10, .Ltdm_done
+    movi    a10, 0x60033D08                 /* S3_WMAC_TXQ0_PLCP0: defer if Wi-Fi TX in-flight */
+    memw
+    l32i    a11, a10, 0
+    movi    a12, 0xC0000000
+    bany    a11, a12, .Ltdm_done
+
+.Ltdm_enter_bt:
+    /* Enter Phase 1 (Pristine BLE window — clear 0x60035084 bit 1 so Wi-Fi never steals T_IFS!) */
+    s32i    a5, a8, 0
+    movi    a7, 1
+    s32i    a7, a6, 0
+    movi    a4, 0x60035084
+    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
+    movi    a4, 0x60031160;              s32i a9, a4, 0
+    movi    a4, 0x60031150
+    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x6002600C
+    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x600350B0
+    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x60035100
+    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
+    memw
+    j       .Ltdm_done
+
+.Ltdm_in_bt:
+    /* Currently in Phase 1 (BLE): 47ms steady-state (79ms prime period), 160ms during GATT boost */
+    movi    a10, 47
+    beqz    a13, 1f
+    movi    a10, 160
+1:  bltu    a9, a10, .Ltdm_done
+    /* Enter Phase 0 (Pristine Wi-Fi window — mute BLE TX via PTI=0 + WLCOEX=1!) */
+    s32i    a5, a8, 0
+    movi    a7, 0
+    s32i    a7, a6, 0
+    movi    a4, 0x6003115C; movi a9, 0; s32i a9, a4, 0
+    movi    a4, 0x60031160;             s32i a9, a4, 0
+    movi    a4, 0x60031150
+    l32i    a9, a4, 0; movi a10, 3; or a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x600350B0
+    l32i    a9, a4, 0; movi a10, 0x20FFFFFF; and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x60035100
+    l32i    a9, a4, 0;                       and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x60035084
+    l32i    a9, a4, 0; movi a10, 2; or a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x6002600C
+    l32i    a9, a4, 0; movi a10, 2; or a9, a9, a10; s32i a9, a4, 0
+    memw
+    j       .Ltdm_done
+
+.Ltdm_bt_only:
+    movi    a6, g_s3_coex_phase
+    l32i    a7, a6, 0
+    bnez    a7, .Ltdm_done
+    movi    a7, 1
+    s32i    a7, a6, 0
+    movi    a4, 0x60035084
+    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
+    movi    a4, 0x60031160;              s32i a9, a4, 0
+    movi    a4, 0x60031150
+    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x6002600C
+    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x600350B0
+    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x60035100
+    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
+    memw
+
+.Ltdm_done:
     /* Run up to 8 cooperative Mask ROM RWIP schedule iterations */
     movi    a6, 8
 1:  movi    a4, g_s3_ble_sched_pend
@@ -1381,7 +1519,7 @@ s3_ble_ctrl_start_adv:
     movi    a8, g_s3_ble_bdaddr
     l32i    a9, a8, 0; s32i a9, sp, 0       /* +0..3  own_addr */
     l16ui   a9, a8, 4; s16i a9, sp, 4       /* +4..5  own_addr */
-    movi    a9, 160;   s32i a9, sp, 12      /* +12    prim_adv_intv = 100 ms (160*625us) */
+    movi    a9, 160;   s32i a9, sp, 12      /* +12    prim_adv_intv = 160 (proven RWBLE timing) */
     s16i    a4, sp, 16                      /* +16    init_adv_data_buf */
     s16i    a5, sp, 18                      /* +18    init_scan_rsp_data_buf */
     s16i    a7, sp, 20                      /* +20    init_adv_data_len */

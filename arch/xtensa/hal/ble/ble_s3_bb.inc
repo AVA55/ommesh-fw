@@ -106,12 +106,10 @@ g_s3_bt_bb_rmw_tbl:
     .word 0x600118A0, 0xF0FFFFFF, 0x03000000
     .word 0x600118A8, 0xFF83FFFF, 0x00100000
     .word 0x6001C080, 0xFFFFFFC1, 0x00000008
-    /* bt_bb_gain_set */
+    /* bt_bb_gain_set (static part; dynamic 0x60011844/50/58/5C programmed in s3_bt_power_clocks_init) */
     .word 0x6001C094, 0xFFFFFFFF, 0x00000001
     .word 0x60011854, 0xFFFFFE03, 0x000000C9
     .word 0x6001104C, 0xFFFFFFFF, 0x00000004
-    .word 0x60011844, 0x0001807F, 0x00D00000
-    .word 0x60011850, 0x1FC00000, 0x00000000
     .word 0x60011848, 0xFF00FFFF, 0x00530000
     .word 0x6001184C, 0xFFF80000, 0x04002710
     /* bt_bb_v2_rx_rssi_thresh(-100, -110) */
@@ -133,17 +131,18 @@ g_s3_bt_bb_rmw_tbl:
     .word 0x6000E0C4, 0xFDFFFFFF, 0x00000000
     .word 0
 
-/* coex_pti_v2: enable HW RF arbiter grant for BLE TX/RX (also re-applied after MASTER_SOFT_RST) */
+/* coex_pti_v2: enable dynamic HW RF arbiter PTI coexistence (Wi-Fi + BLE simultaneous!) */
 g_s3_coex_rmw_tbl:
     .word 0x6001C080, 0xFFFFFF3F, 0x00000000
-    .word 0x60031530, 0xFFFFFFFF, 0x000000F1
-    .word 0x60031150, 0xFFFFFFFF, 0x000000F1
-    .word 0x60035084, 0xF0F000FF, 0x0C003C01
-    .word 0x6003509C, 0x00000000, 0x00140064
+    .word 0x60031530, 0xFFFFFFFF, 0x000000F0    /* coex_pti_v2: PTI=15 (bits 7:4), keep bit0=0! */
+    .word 0x60031150, 0xFFFFFFFF, 0x000000F0    /* coex_pti_v2: PTI=15 (bits 7:4), keep bit0=0! */
+    .word 0x60035084, 0xF0F000FD, 0x0C003C01    /* Phase 1 BLE: BT coex bit0=1, Wi-Fi bit1=0! */
+    .word 0x6003509C, 0x00000000, 0x0C800064    /* preserve set_chan_freq_hw_init 0x0C80 | coex low16=100! */
     .word 0x60035098, 0x0000FFFF, 0x06400000
-    .word 0x600350B0, 0xF0FFFFFF, 0xDF000000    /* force_coex_timer1_bt_v2 + PTI=15 */
-    .word 0x60035100, 0xF0FFFFFF, 0xDF000000    /* force_coex_timer11_bt_v2 + PTI=15 */
-    .word 0x6002600C, 0xFFFFFFFD, 0x00000000    /* phy_wifi_enable_set(0): release Wi-Fi PHY override */
+    .word 0x600350A8, 0x20FFFFFF, 0x00000000    /* unforce timer0 */
+    .word 0x600350B0, 0xF0FFFFFF, 0xDF000000    /* start in Phase 1 (pristine BLE) */
+    .word 0x60035100, 0xF0FFFFFF, 0xDF000000    /* start in Phase 1 (pristine BLE) */
+    .word 0x6002600C, 0xFFFFFFFD, 0x00000000    /* phy_wifi_enable_set(0) during Phase 1 BLE */
     .word 0x60031048, 0xFFFFFFFF, 0x000001F0
     .word 0
 
@@ -258,16 +257,25 @@ s3_bt_power_clocks_init:
     s32i    a5, a4, 0
     memw
 
-    /* 3. Wake RF rails if Wi-Fi was in Modem-Sleep, then bring up 2.4 GHz RF/PHY */
-    movi    a4, g_s3_wifi_up
-    beqz    a4, 1f
-    l32i    a4, a4, 0
-    beqz    a4, 1f
-    movi    a8, hal_wifi_rf_wake
+    /* 3. Wake Wi-Fi out of Modem-Sleep (+ send PM=0) if asleep, then bring up shared 2.4 GHz PHY */
+    movi    a8, mc_wifi_rt_wake_now
     beqz    a8, 1f
-    movi    a10, 1
     callx8  a8
-1:  call8   hal_s3_phy_bringup
+    j       2f
+1:  movi    a4, g_s3_wifi_up
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    beqz    a4, 2f
+    movi    a8, hal_wifi_rf_wake
+    beqz    a8, 2f
+    movi    a4, g_s3_wifi_ch
+    movi    a10, 1
+    beqz    a4, 3f
+    l32i    a5, a4, 0
+    beqz    a5, 3f
+    mov     a10, a5
+3:  callx8  a8
+2:  call8   hal_s3_phy_bringup
 
     /* 4. Ensure Wi-Fi + BT/BLE modem clocks are enabled in APB_CTRL_WIFI_CLK_EN */
     movi    a4, 0x60026014
@@ -286,15 +294,51 @@ s3_bt_power_clocks_init:
     movi    a10, g_s3_coex_rmw_tbl
     call8   _s3_mmio_rmw_tbl
 
-    /* Mirror phy_param[0x2DC] into BT AGC gain regs 0x60011858/5C */
+    /* Dynamic bt_bb_gain_set + bt_agc_gain_max (mirrors Wi-Fi AGC max/floor into BT AGC!):
+     *   1) 0x60011844[13:7] & [6:0] = 0x6001C0D0[15:9], [23:19] = 0x1A (0x00D00000)
+     *   2) 0x60011850[20:14], [13:7], [6:0] = 0x6001C0A4[21:15] (max gain = 76 dB!),
+     *      0x60011850[27:21] = 0x6001C0A4[28:22]
+     *   3) 0x60011858/5C = phy_param[0x2DC] only if non-zero (never zero out HW defaults!) */
+    movi    a4, 0x6001C0D0
+    l32i    a5, a4, 0
+    extui   a5, a5, 9, 7                    /* a5 = 0x6001C0D0[15:9] */
+    slli    a6, a5, 7
+    or      a5, a5, a6                      /* (v << 7) | v */
+    movi    a6, 0x00D00000
+    or      a5, a5, a6
+    movi    a4, 0x60011844
+    l32i    a6, a4, 0
+    movi    a7, 0xFF07C000
+    and     a6, a6, a7
+    or      a6, a6, a5
+    s32i    a6, a4, 0
+
+    movi    a4, 0x6001C0A4
+    l32i    a5, a4, 0
+    extui   a6, a5, 15, 7                   /* a6 = max_gain (76 = 0x4C) */
+    extui   a7, a5, 22, 7                   /* a7 = hi field [28:22] */
+    slli    a8, a6, 7
+    or      a8, a8, a6
+    slli    a9, a6, 14
+    or      a8, a8, a9
+    slli    a7, a7, 21
+    or      a8, a8, a7                      /* [27:21]=a7, [20:14]=a6, [13:7]=a6, [6:0]=a6 */
+    movi    a4, 0x60011850
+    l32i    a6, a4, 0
+    movi    a7, 0xF0000000
+    and     a6, a6, a7
+    or      a6, a6, a8
+    s32i    a6, a4, 0
+
     movi    a4, g_s3_phy_param
     movi    a5, 0x2DC
     add     a4, a4, a5
     l32i    a5, a4, 0
+    beqz    a5, 4f
     movi    a4, 0x60011858
     s32i    a5, a4, 0
     s32i    a5, a4, 4
-    memw
+4:  memw
 
     retw.n
     .size s3_bt_power_clocks_init, .-s3_bt_power_clocks_init

@@ -411,6 +411,11 @@ s3_hci_on_rx_from_ctrl:
     movi    a6, g_s3_hci_conn_handle; s32i a5, a6, 0
     movi    a5, 1
     movi    a6, g_s3_hci_conn_valid;  s32i a5, a6, 0
+    /* Boost BLE TDM (160ms BT / 25ms Wi-Fi) for up to 3.5s on fresh connection for instant
+     * LL + MTU + GATT discovery (cleared early once CCCD is subscribed; Wi-Fi stays alive!) */
+    movi    a6, g_s3_ble_now_ms; l32i a5, a6, 0
+    movi    a6, 3500; add a5, a5, a6
+    movi    a6, g_s3_coex_bt_boost_ms; s32i a5, a6, 0
     movi    a5, 0
     movi    a6, g_s3_ble_adv_active;  s32i a5, a6, 0
     movi    a6, g_s3_hci_encrypted;   s32i a5, a6, 0
@@ -520,6 +525,8 @@ s3_hci_on_rx_from_ctrl:
     movi    a5, g_s3_txq_tail;        s32i a4, a5, 0
     movi    a5, 0xFFFF
     movi    a6, g_s3_hci_conn_handle; s32i a5, a6, 0
+    movi    a5, 4
+    movi    a6, g_s3_hci_tx_credits;  s32i a5, a6, 0
 
     movi    a5, g_s3_ble_host
     s8i     a4, a5, BLE_OFF_AUTH
@@ -530,10 +537,13 @@ s3_hci_on_rx_from_ctrl:
     movi    a6, ATT_MTU_DEFAULT
     s16i    a6, a5, BLE_OFF_MTU
 
-    /* Schedule advertising restart on next hal_ble_poll */
+    /* Schedule advertising restart on next hal_ble_poll + 200ms clean BT window for re-adv */
     movi    a4, 1
     movi    a5, g_s3_adv_restart_pend
     s32i    a4, a5, 0
+    movi    a5, g_s3_ble_now_ms; l32i a4, a5, 0
+    addi    a4, a4, 200
+    movi    a5, g_s3_coex_bt_boost_ms; s32i a4, a5, 0
     movi    a5, g_ui_ble_pin_active
     beqz    a5, 1f
     movi    a4, 0
@@ -707,8 +717,14 @@ s3_hci_on_rx_from_ctrl:
     call8   s3_hci_send_l2cap
 
 .Ll2_att_rxchk:
-    /* If NUS RX characteristic was written, enqueue payload into RX ring */
+    /* Once client enables NUS TX notifications (CCCD != 0), GATT discovery is done -> resume TDM! */
     movi    a7, g_s3_ble_host
+    l16ui   a8, a7, BLE_OFF_CCCD
+    beqz    a8, 1f
+    movi    a8, g_s3_coex_bt_boost_ms
+    movi    a9, 0
+    s32i    a9, a8, 0
+1:  /* If NUS RX characteristic was written, enqueue payload into RX ring */
     l32i    a11, a7, S3_BLE_OFF_RX_LEN
     beqz    a11, .Lhrx_ret
     movi    a8, 0

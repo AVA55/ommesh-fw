@@ -166,6 +166,24 @@ _wrt_ps_wake:
 3:  retw.n
     .size _wrt_ps_wake, .-_wrt_ps_wake
 
+    .weak g_s3_ble_running
+
+    .section .text.mc_wifi_rt_wake_now, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl mc_wifi_rt_wake_now
+    .type mc_wifi_rt_wake_now, @function
+mc_wifi_rt_wake_now:
+    entry   sp, 32
+    movi    a4, g_wifi_ps_asleep
+    l32i    a5, a4, 0
+    beqz    a5, 1f
+    movi    a10, 0
+    movi    a11, 0
+    call8   _wrt_ps_wake
+1:  retw.n
+    .size mc_wifi_rt_wake_now, .-mc_wifi_rt_wake_now
+
     .section .text.mc_wifi_rt_start_sta, "ax", @progbits
     .align 4
     .literal_position
@@ -775,7 +793,9 @@ mc_wifi_rt_poll:
     l8ui    a9, a8, TCP_OFF_STATE
     bgeui   a9, TCP_ST_SYN_SENT, .Lwrp_z_raw
 .Lwrp_z_ps:
-    movi    a8, g_wifi_ps_en; l32i a8, a8, 0; beqz a8, .Lwrp_z_raw
+    /* Keep RF awake while native BLE coex shares the 2.4 GHz front-end */
+    movi    a8, g_s3_ble_running; beqz a8, 1f; l32i a8, a8, 0; bnez a8, .Lwrp_z_raw
+1:  movi    a8, g_wifi_ps_en; l32i a8, a8, 0; beqz a8, .Lwrp_z_raw
     movi    a8, hal_wifi_rf_sleep; beqz a8, .Lwrp_z_raw
     movi    a8, g_wifi_ps_asleep; l32i a8, a8, 0; bnez a8, .Lwrp_z_raw
     l8ui    a8, a3, WIFI_OFF_MODE; bnei a8, WIFI_MODE_STA, .Lwrp_z_raw

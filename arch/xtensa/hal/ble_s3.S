@@ -22,6 +22,8 @@
     .weak g_s3_wifi_up
     .weak g_s3_wifi_ch
     .weak hal_wifi_rf_wake
+    .weak mc_wifi_rt_wake_now
+    .weak s3_set_chan_freq_sw_start
 
 #include "ble/ble_s3_rom_tbl.inc"
 #include "ble/ble_s3_bb.inc"

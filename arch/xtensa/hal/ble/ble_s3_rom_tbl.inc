@@ -184,7 +184,7 @@ g_s3_modules_funcs:
     .word 0x400032f4                   /* +0x190 r_bt_rf_coex_ext_scan_dynamic_pti_en_get */
     .word 0x40003300                   /* +0x194 r_bt_rf_coex_legacy_adv_dynamic_pti_en_get */
     .word 0x4000330c                   /* +0x198 r_bt_rf_coex_per_adv_dynamic_pti_en_get */
-    .word 0x40003318                   /* +0x19c r_bt_rf_coex_pti_table_get */
+    .word s3_coex_pti_tbl_get          /* +0x19c r_bt_rf_coex_pti_table_get -> 0xFFFFFFFF (PTI=15) */
     .word 0x40003324                   /* +0x1a0 r_bt_rf_coex_st_param_get */
     .word 0x40003330                   /* +0x1a4 r_bt_rf_coex_st_param_set */
     .word 0x4000333c                   /* +0x1a8 r_bt_rf_coex_sync_scan_dynamic_pti_en_get */

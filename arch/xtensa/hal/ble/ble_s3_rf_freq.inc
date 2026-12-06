@@ -399,5 +399,23 @@ s3_bt_rf_hw_freq_init:
     s32i    a5, a4, 0
     memw
 
+    /* 10. Seed Wi-Fi HW auto-hop target 0x6000E150[27:20] = 5*wifi_ch + 7 (no SW pulse!) */
+    movi    a10, 1
+    movi    a4, g_s3_wifi_ch
+    beqz    a4, 1f
+    l32i    a5, a4, 0
+    beqz    a5, 1f
+    mov     a10, a5
+1:  slli    a5, a10, 2
+    add     a10, a5, a10
+    addi    a10, a10, 7                 /* lut_idx = 5*ch + 7 (2412..2472 MHz) */
+    slli    a10, a10, 20
+    movi    a4, 0x6000E150
+    l32i    a5, a4, 0
+    movi    a6, 0xF00FFFFF
+    and     a5, a5, a6
+    or      a5, a5, a10
+    s32i    a5, a4, 0
+    memw
     retw.n
     .size s3_bt_rf_hw_freq_init, .-s3_bt_rf_hw_freq_init
