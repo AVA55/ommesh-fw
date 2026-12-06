@@ -1737,19 +1737,33 @@ mc_companion_handle_frame:
 4:  movi    a11, .Lcli_ok; j .Lrcli_emit
 
 .Lrcli_chk_v119:
-    /* "ble diag" -> 4 hex u32 words from hal_ble_diag (if present) */
+    /* "ble diag" (4 words) or "ble log" (16 words) */
     XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
-    movi    a12, 8; bne a9, a12, .Lrcli_do_v119
+    movi    a12, 8; bne a9, a12, .Lrcli_chk_ble_log
     mov     a10, a8; movi a11, .Lcli_ble_diag; call8 comp_memeq
     beqz    a10, .Lrcli_do_v119
     movi    a8, hal_ble_diag
     beqz    a8, .Lrcli_do_v119
     XLEA    a10, sp, 360
     callx8  a8
-    XLEA    a11, sp, 340; l32i a10, a11, 8      /* out_pos */
-    movi    a8, 0                                /* word idx 0..3 */
+    movi    a12, 4
+    j       .Lbd_emit
+.Lrcli_chk_ble_log:
+    movi    a12, 7; bne a9, a12, .Lrcli_do_v119
+    mov     a10, a8; movi a11, .Lcli_ble_log; call8 comp_memeq
+    beqz    a10, .Lrcli_do_v119
+    movi    a8, hal_ble_log
+    beqz    a8, .Lrcli_do_v119
+    XLEA    a10, sp, 360
+    callx8  a8
+    movi    a12, 16
+.Lbd_emit:
+    XLEA    a11, sp, 340; s32i a12, a11, 12      /* word count (4 or 16) */
+    l32i    a10, a11, 8                          /* out_pos */
+    movi    a8, 0                                /* word idx */
 .Lbd_wlp:
-    bgeui   a8, 4, .Lbd_done
+    XLEA    a11, sp, 340; l32i a12, a11, 12
+    bgeu    a8, a12, .Lbd_done
     beqz    a8, 1f
     add     a9, a7, a10; movi a11, ' '; s8i a11, a9, 0; addi a10, a10, 1
 1:  slli    a9, a8, 2

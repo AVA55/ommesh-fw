@@ -10,3 +10,4 @@
 #include "companion/comp_ota_check.inc"
     .weak mc_v119_cli_ext
     .weak hal_ble_diag
+    .weak hal_ble_log

@@ -908,16 +908,16 @@ g_s3_ip_funcs:
     .word s3_ret0                      /* +0x908 r_sch_plan_conflict_check (stub) */
     .word s3_ret0                      /* +0x90c r_rwble_isr_hw_fixed (stub) */
     .word s3_llc_enc_state_get         /* +0x910 r_llc_enc_state_get */
-    .word s3_ret0                      /* +0x914 r_ble_ll_qa_config_get (stub) */
-    .word s3_ret0                      /* +0x918 r_ble_isr_error_state_get (stub) */
-    .word s3_ret0                      /* +0x91c r_lld_con_cntl_pkt_info_get (stub) */
-    .word s3_ret0                      /* +0x920 r_sch_prog_state_get (stub) */
+    .word s3_ble_ll_qa_config_get      /* +0x914 r_ble_ll_qa_config_get */
+    .word s3_ble_isr_error_state_get   /* +0x918 r_ble_isr_error_state_get */
+    .word s3_lld_con_cntl_pkt_info_get /* +0x91c r_lld_con_cntl_pkt_info_get */
+    .word s3_sch_prog_state_get        /* +0x920 r_sch_prog_state_get */
     .word s3_ret0                      /* +0x924 r_llm_le_scan_duplicate_opt_get (stub) */
     .word 0                            /* +0x928 null */
     .word 0                            /* +0x92c null */
     .word s3_ret0                      /* +0x930 r_lld_ext_scan_dynamic_pti_reset (stub) */
     .word 0x40003f3c                   /* +0x934 r_llc_rem_phy_upd_proc_continue_eco */
-    .word s3_ret0                      /* +0x938 r_llm_get_preferred_phys (stub) */
+    .word s3_llm_get_preferred_phys    /* +0x938 r_llm_get_preferred_phys */
     .word 0                            /* +0x93c null */
     .word 0                            /* +0x940 null */
     .word 0                            /* +0x944 null */

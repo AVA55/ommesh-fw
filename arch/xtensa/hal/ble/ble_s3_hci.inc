@@ -74,6 +74,8 @@ g_s3_hci_last_evt:      .space 4        /* Diagnostic: last [type,evt,subevt,sta
 g_s3_ble_last_adv_rc:   .space 4        /* Diagnostic: return code of start_adv */
 g_s3_last_disc_reason:  .space 4        /* Persistent last HCI Disconnect reason byte */
 g_s3_smp_trace:         .space 4        /* Diagnostic: [smp_rx|smp_tx<<8|flags<<16] */
+g_s3_hci_log_idx:       .space 4        /* Ring index into 8-entry HCI event log */
+g_s3_hci_log:           .space 64       /* 8 x 8B (a2[1..8] of non-0x13 HCI events) */
     .globl g_ui_ble_pin
 g_ui_ble_pin:           .space 4        /* Live 6-digit passkey for scr_ble_pin */
     .globl g_ui_ble_pin_active
@@ -386,6 +388,30 @@ s3_hci_on_rx_from_ctrl:
     movi    a9, g_s3_hci_last_evt
     s32i    a8, a9, 0
 
+    /* Record non-0x13 (NumCompleted) HCI events (bytes a2[1..8]) into 8-slot ring g_s3_hci_log */
+    movi    a9, 0x13
+    beq     a5, a9, .Lhrx_evt_disp
+    movi    a8, g_s3_hci_log_idx
+    l32i    a9, a8, 0
+    extui   a10, a9, 0, 3
+    addi    a9, a9, 1
+    s32i    a9, a8, 0
+    slli    a10, a10, 3
+    movi    a11, g_s3_hci_log
+    add     a10, a11, a10
+    movi    a11, 0
+.Lhl_cp:
+    addi    a12, a11, 1
+    movi    a13, 0
+    bgeu    a12, a3, 10f
+    add     a13, a2, a12
+    l8ui    a13, a13, 0
+10: add     a12, a10, a11
+    s8i     a13, a12, 0
+    addi    a11, a11, 1
+    bltui   a11, 8, .Lhl_cp
+
+.Lhrx_evt_disp:
     movi    a9, 0x3E; beq a5, a9, .Lhrx_le_meta
     beqi    a5, 0x05, .Lhrx_disconn
     beqi    a5, 0x08, .Lhrx_enc_chg
@@ -981,6 +1007,7 @@ hal_ble_start:
     movi    a8, g_s3_hci_rx_cnt;      s32i a7, a8, 0
     movi    a8, g_s3_hci_last_evt;    s32i a7, a8, 0
     movi    a8, g_s3_last_disc_reason; s32i a7, a8, 0
+    movi    a8, g_s3_hci_log_idx;     s32i a7, a8, 0
     movi    a8, g_ui_ble_pin;         s32i a7, a8, 0
     movi    a8, g_ui_ble_pin_active;  s32i a7, a8, 0
     movi    a7, 0xFFFF
@@ -1383,3 +1410,37 @@ hal_ble_diag:
     movi    a5, 0; s32i a5, a2, 4; s32i a5, a2, 8; s32i a5, a2, 12
     retw.n
     .size hal_ble_diag, .-hal_ble_diag
+
+/* void hal_ble_log(u32 *out16=a2)
+ *   out[0..11] = last 6 HCI events (2 u32 words each, chronological)
+ *   out[12..15] = [0x60031090 (RADIOTXRXTIM0), 0x60011844 (BT_AGC0),
+ *                  0x60011850 (BT_AGC1), *(u32*)0x3FCEFC80 (lld_exp_sync_pos)] */
+    .align 4
+    .globl hal_ble_log
+    .type hal_ble_log, @function
+hal_ble_log:
+    entry   sp, 16
+    movi    a4, g_s3_hci_log_idx
+    l32i    a5, a4, 0
+    addi    a5, a5, -6              /* start from oldest of last 6 */
+    movi    a6, g_s3_hci_log
+    movi    a7, 0                   /* i = 0..5 */
+.Lhbl_lp:
+    extui   a8, a5, 0, 3
+    slli    a8, a8, 3
+    add     a8, a6, a8
+    l32i    a9, a8, 0
+    l32i    a10, a8, 4
+    slli    a11, a7, 3
+    add     a11, a2, a11
+    s32i    a9, a11, 0
+    s32i    a10, a11, 4
+    addi    a5, a5, 1
+    addi    a7, a7, 1
+    bltui   a7, 6, .Lhbl_lp
+    movi    a4, 0x60031090; l32i a5, a4, 0; s32i a5, a2, 48
+    movi    a4, 0x60011844; l32i a5, a4, 0; s32i a5, a2, 52
+    movi    a4, 0x60011850; l32i a5, a4, 0; s32i a5, a2, 56
+    movi    a4, 0x3FCEFC80; l32i a5, a4, 0; s32i a5, a2, 60
+    retw.n
+    .size hal_ble_log, .-hal_ble_log

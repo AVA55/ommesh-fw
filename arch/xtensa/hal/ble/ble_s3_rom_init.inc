@@ -116,6 +116,10 @@ g_s3_coex_last_us:      .space 4            /* last TDM phase switch (ms) */
 g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi phase (37ms), 1 = BT phase (53ms) */
 g_s3_coex_bt_boost_ms:  .space 4            /* hold BT phase until this ms (1.5s conn setup) */
 g_s3_llc_enc_state:     .space 4            /* 4B LLC encryption state bitmap for ROM */
+g_s3_ble_qa_cfg:        .space 40           /* 40B ble_ll_qa_config for ROM */
+g_s3_ble_isr_err:       .space 96           /* 96B ble_isr_error_state for ROM */
+g_s3_lld_cntl_info:     .space 96           /* 96B lld_con_cntl_pkt_info for ROM */
+g_s3_sch_prog_st:       .space 32           /* 32B sch_prog_state for ROM */
     .globl g_s3_ble_running
 g_s3_ble_running:       .space 4
 
@@ -507,6 +511,41 @@ s3_llc_llcp_pdu_get_ow:
 s3_llc_enc_state_get:
     entry   sp, 16
     movi    a2, g_s3_llc_enc_state
+    retw.n
+
+    .align 4
+s3_ble_ll_qa_config_get:
+    entry   sp, 16
+    movi    a2, g_s3_ble_qa_cfg
+    retw.n
+
+    .align 4
+s3_ble_isr_error_state_get:
+    entry   sp, 16
+    movi    a2, g_s3_ble_isr_err
+    retw.n
+
+    .align 4
+s3_lld_con_cntl_pkt_info_get:
+    entry   sp, 16
+    movi    a2, g_s3_lld_cntl_info
+    retw.n
+
+    .align 4
+s3_sch_prog_state_get:
+    entry   sp, 16
+    movi    a2, g_s3_sch_prog_st
+    retw.n
+
+    .align 4
+s3_llm_get_preferred_phys:
+    entry   sp, 16
+    movi    a8, ROM_P_LLM_ENV
+    l32i    a8, a8, 0
+    l8ui    a9, a8, 162
+    s8i     a9, a2, 0
+    l8ui    a9, a8, 163
+    s8i     a9, a3, 0
     retw.n
 
     .align 4
@@ -1161,6 +1200,9 @@ s3_ble_ctrl_start:
     movi    a4, g_s3_ble_adv_em_buf;           s32i a5, a4, 0
     movi    a4, g_s3_ble_srsp_em_buf;          s32i a5, a4, 0
     movi    a4, g_s3_llc_enc_state;            s32i a5, a4, 0
+    movi    a4, g_s3_ble_qa_cfg
+    movi    a6, (40 + 96 + 96 + 32)
+10: s32i    a5, a4, 0; addi a4, a4, 4; addi a6, a6, -4; bnez a6, 10b
     movi    a4, g_s3_ble_diag_stage; movi a5, 1; s32i a5, a4, 0
 
     /* Read our 6-byte LE public BD_ADDR (reverse of big-endian eFuse MAC + 2) */

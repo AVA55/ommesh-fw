@@ -25,7 +25,7 @@
 
 #include "proto_consts.inc"
 #include "ui_consts.inc"
-.equ COMP_MAX_CONTACTS,             64
+.equ COMP_MAX_CONTACTS,             350
 .equ COMP_MSGQ_SLOTS,               16
 .equ COMP_SIGN_MAX,                 8192
 .equ COMP_ADV_PATH_SLOTS,           16
@@ -210,6 +210,7 @@ g_comp_gps_en:          .byte 1
 .Lcli_get_scr:          .asciz "get screen"
 .Lcli_set_scr:          .asciz "set screen "
 .Lcli_ble_diag:         .asciz "ble diag"
+.Lcli_ble_log:          .asciz "ble log"
 .Lcli_ts_asking:        .asciz "OK - asking gateway"
 .Lcli_ts_nogw:          .asciz "Error: no gateway heard yet"
 .Lcli_gt_off:           .asciz "> off"
