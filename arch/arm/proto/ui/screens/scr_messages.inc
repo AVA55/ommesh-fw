@@ -209,15 +209,17 @@
     b       .Llg_dots
 
 .Llg_msg_empty:
-    adds    r2, r7, #12; lsrs r2, r2, #1
-    movs    r0, #20; str r0, [sp, #0]; movs r0, #0; str r0, [sp, #4]
-    subs    r1, r6, #32; lsrs r1, r1, #1
-    subs    r2, r2, #22
-    mov     r0, r9; movs r3, #32; bl _cv_icon_env
+    adds    r2, r7, #26; lsrs r2, r2, #1
+    movs    r0, #24; str r0, [sp, #0]; movs r0, #0; str r0, [sp, #4]
+    subs    r1, r6, #36; lsrs r1, r1, #1
+    subs    r2, r2, #24
+    mov     r0, r9; movs r3, #36; bl _cv_icon_env
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
     ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
     lsrs    r1, r6, #1
-    adds    r2, r7, #12; lsrs r2, r2, #1; adds r2, r2, #6
+    adds    r2, r7, #26; lsrs r2, r2, #1; adds r2, r2, #6
     mov     r0, r9; ldr r3, =.Ls_no_msgs; bl _cv_center_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
     b       .Llg_dots
 
     .ltorg

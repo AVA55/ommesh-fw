@@ -28,12 +28,12 @@
     xori    a4, s7, 1; mv a0, s5; li a1, 34; li a2, 56; li a3, 16; call _cv_icon_beacon
     li      t0, 2; sb t0, CV_SCALE(s5)
     la      a3, .Ls_adv_flood; beqz s7, 1f; la a3, .Ls_adv_local
-1:  mv      a0, s5; li a1, 66; li a2, 42; call _cv_text_fg
-    li      t0, 1; sb t0, CV_SCALE(s5)
+1:  mv      a0, s5; li a1, 66; li a2, 40; call _cv_text_fg
     beqz    s7, 3f
     call    _ui_adv_comp_sub
     mv      a3, a0; j 2f
 3:  la      a3, .Ls_adv_fsub
-2:  mv      a0, s5; li a1, 66; li a2, 62; lhu a4, CV_DIM(s5); call _cv_text_col
+2:  mv      a0, s5; li a1, 66; li a2, 60; lhu a4, CV_DIM(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
     mv      a0, s5; li a1, 66; addi a2, s10, -38; li a3, 17; la a4, .Ls_act_send; call _cv_hold_pill
     j       .Llg_dots

@@ -335,21 +335,23 @@ mc_ui_render_surface:
     l32i    a11, sp, 148
     beqz    a11, 4f
     addi    a10, sp, 32; movi a12, 0; call8 _fmt_volts
+    movi    a10, 2; s8i a10, a5, CV_SCALE
     l16ui   a8, a5, CV_W
-    mov     a10, a5; addi a11, a8, -6; movi a12, 8; addi a13, sp, 32; l16ui a14, a5, CV_FG; call8 _cv_right_col
+    mov     a10, a5; addi a11, a8, -6; movi a12, 4; addi a13, sp, 32; l16ui a14, a5, CV_FG; call8 _cv_right_col
+    movi    a10, 1; s8i a10, a5, CV_SCALE
 4:  beqz    a7, 5f
     movi    a10, UI_PAGE_OTA_STATUS; bgeu a6, a10, 5f
     l16ui   a8, a5, CV_W
     l32i    a10, sp, 148
-    addi    a11, a8, -20; beqz a10, 41f; addi a11, a8, -51
+    addi    a11, a8, -20; beqz a10, 41f; addi a11, a8, -78
 41: mov     a10, a5; movi a12, 3; movi a13, 1; call8 _cv_icon_ble
 5:  mov     a10, a3; mov a11, a7; mov a12, a6; call8 _resolve_title
     mov     a13, a10
     l16ui   a8, a5, CV_W
-    addi    a10, a8, -38
+    addi    a10, a8, -64
     beqz    a7, 6f
-    movi    a11, UI_PAGE_OTA_STATUS; bgeu a6, a11, 6f; addi a10, a8, -55
-6:  l32i    a11, sp, 148; bnez a11, 61f; addi a10, a10, 32
+    movi    a11, UI_PAGE_OTA_STATUS; bgeu a6, a11, 6f; addi a10, a8, -82
+6:  l32i    a11, sp, 148; bnez a11, 61f; addi a10, a10, 58
 61: s16i    a10, a5, CV_XMAX
     movi    a10, 2; s8i a10, a5, CV_SCALE
     mov     a10, a5; movi a11, 6; movi a12, 4; call8 _cv_text_fg

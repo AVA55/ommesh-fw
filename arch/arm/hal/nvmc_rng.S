@@ -177,8 +177,15 @@ _nvmc_wait_ready:
     .type hal_flash_read, %function
     .thumb_func
 hal_flash_read:
+    cmp     r0, #0x01000000
+    blo     .Lfr_internal
+    sub     r0, r0, #0x01000000
+    b       hal_qspi_read
+.Lfr_internal:
     cmp     r2, #0
     beq     2f
+    cmp     r0, #0x00100000
+    bhs     .Lfr_oob
 1:
     ldrb    r3, [r0], #1
     strb    r3, [r1], #1
@@ -186,12 +193,24 @@ hal_flash_read:
     bne     1b
 2:
     bx      lr
+.Lfr_oob:
+    movs    r3, #0xFF
+3:
+    strb    r3, [r1], #1
+    subs    r2, r2, #1
+    bne     3b
+    bx      lr
 
 /* void hal_flash_erase_page(u32 page_addr) */
     .global hal_flash_erase_page
     .type hal_flash_erase_page, %function
     .thumb_func
 hal_flash_erase_page:
+    cmp     r0, #0x01000000
+    blo     .Lfe_internal
+    sub     r0, r0, #0x01000000
+    b       hal_qspi_erase_sector
+.Lfe_internal:
     push    {r4-r5, lr}
     mov     r4, r0
     bl      sd_is_enabled
@@ -218,6 +237,11 @@ hal_flash_erase_page:
     .type hal_flash_write, %function
     .thumb_func
 hal_flash_write:
+    cmp     r0, #0x01000000
+    blo     .Lfw_internal
+    sub     r0, r0, #0x01000000
+    b       hal_qspi_write
+.Lfw_internal:
     push    {r4-r7, lr}
     mov     r4, r0                  /* dst flash addr */
     mov     r5, r1                  /* src */

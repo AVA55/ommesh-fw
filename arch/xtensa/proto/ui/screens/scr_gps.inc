@@ -49,12 +49,12 @@
     movi    a11, 1; beq a10, a11, .Llg_gps_fix
 
     movi    a10, 2; s8i a10, a5, CV_SCALE
-    mov     a10, a5; movi a11, 14; movi a12, 40; addi a13, sp, 80; call8 _cv_text_fg
-    movi    a10, 1; s8i a10, a5, CV_SCALE
+    mov     a10, a5; movi a11, 14; movi a12, 38; addi a13, sp, 80; call8 _cv_text_fg
     l32i    a10, sp, 132; movi a11, 2
     movi    a13, .Ls_gps_wait; bne a10, a11, 1f; movi a13, .Ls_gps_pwr_off
-1:  mov     a10, a5; movi a11, 14; movi a12, 64; l16ui a14, a5, CV_DIM; call8 _cv_text_col
-    mov     a10, a5; movi a11, 14; movi a12, 80; movi a13, 14; call8 _cv_sat
+1:  mov     a10, a5; movi a11, 14; movi a12, 58; l16ui a14, a5, CV_DIM; call8 _cv_text_col
+    movi    a10, 1; s8i a10, a5, CV_SCALE
+    mov     a10, a5; movi a11, 14; movi a12, 82; movi a13, 14; call8 _cv_sat
     l16ui   a8, a5, CV_W; l16ui a9, a5, CV_H
     l32i    a10, sp, 132; movi a11, 2
     movi    a14, .Ls_act_gps; bne a10, a11, 2f; movi a14, .Ls_act_gps_on

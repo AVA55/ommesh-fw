@@ -64,12 +64,20 @@ board_config:
     .thumb_func
 board_init:
     push    {r4, lr}
-    /* Power peripherals P0.12 high, TCXO P0.21 high, RGB LEDs P0.13/14/15 off (high) */
+    /* Enable REG1 DC/DC (T-Echo has L2/L3 DCC inductor; matches meshcore-rs & TechoBoard) */
+    ldr     r0, =0x40000578
+    movs    r1, #1
+    str     r1, [r0]
+    /* Power peripherals P0.12 high, TCXO P0.21 high, GPS P1.02/P1.05 low, RGB LEDs P0.13/14/15 off (high) */
     movs    r0, #12;        movs r1, #1; bl hal_gpio_cfg_out
     movs    r0, #21;        movs r1, #1; bl hal_gpio_cfg_out
+    movs    r0, #(32 + 2);  movs r1, #0; bl hal_gpio_cfg_out /* GPS enable off */
+    movs    r0, #(32 + 5);  movs r1, #0; bl hal_gpio_cfg_out /* GPS reset low */
     movs    r0, #13;        movs r1, #1; bl hal_gpio_cfg_out
     movs    r0, #14;        movs r1, #1; bl hal_gpio_cfg_out
     movs    r0, #15;        movs r1, #1; bl hal_gpio_cfg_out
+    movs    r0, #(32 + 11); movs r1, #0; bl hal_gpio_cfg_out /* frontlight off */
+    movs    r0, #11;        movs r1, #3; bl hal_gpio_cfg_in  /* capacitive touch pad (pull-up) */
     movs    r0, #(32 + 10); movs r1, #3; bl hal_gpio_cfg_in
     movs    r0, #10;                     bl hal_delay_ms
     bl      hal_radio_gpio_spi_init

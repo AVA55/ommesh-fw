@@ -401,6 +401,115 @@ hal_display_init:
     str     r1, [r0]
     b       .Ldisp_done
 
+/* Internal: _epd_wait_busy() — wait up to 2.5s for EPD BUSY pin to go LOW */
+    .type _epd_wait_busy, %function
+    .thumb_func
+_epd_wait_busy:
+    push    {r4-r5, lr}
+    ldr     r4, =board_config
+    ldrb    r4, [r4, #BCFG_DISP_BUSY]
+    cmp     r4, #0xFF
+    beq     2f
+    movw    r5, #500                /* 500 * 5ms = 2.5s max */
+1:
+    mov     r0, r4
+    bl      hal_gpio_read
+    cmp     r0, #0
+    beq     2f
+    bl      hal_wdt_feed
+    movs    r0, #5
+    bl      hal_delay_ms
+    subs    r5, r5, #1
+    bne     1b
+2:
+    pop     {r4-r5, pc}
+
+/* Internal: _epd200_write_ram(u8 ram_cmd=r0, u32 invert_mask=r1)
+ * Streams 200x200 mode-3 UI rotated 270 deg (GxEPD2 rot 3) into SSD1681 RAM (0x24/0x26). */
+    .type _epd200_write_ram, %function
+    .thumb_func
+_epd200_write_ram:
+    push    {r4-r11, lr}
+    sub     sp, sp, #8
+    ldr     r4, =board_config
+    mov     r5, r0                  /* ram_cmd (0x24 or 0x26) */
+    mov     r6, r1                  /* 0x00 normal or 0xFF inverted */
+    ldr     r7, =disp_dma_buf
+    movs    r8, #0                  /* band k = 0..24 (phys_x byte col) */
+.Le2w_band:
+    strb    r8, [sp, #0]
+    movs    r0, #0x4E
+    mov     r1, sp
+    movs    r2, #1
+    bl      _disp_spi_cmd
+    movs    r0, #0x4F
+    ldr     r1, =.Lepd_zero2
+    movs    r2, #2
+    bl      _disp_spi_cmd
+
+    ldrb    r0, [r4, #BCFG_DISP_CS]
+    movs    r1, #0
+    bl      hal_gpio_write
+    ldrb    r0, [r4, #BCFG_DISP_DC]
+    movs    r1, #0
+    bl      hal_gpio_write
+    strb    r5, [sp, #4]
+    add     r0, sp, #4
+    movs    r1, #1
+    bl      _disp_spi_tx
+    ldrb    r0, [r4, #BCFG_DISP_DC]
+    movs    r1, #1
+    bl      hal_gpio_write
+
+    /* Render 8 visual rows (py = 8*k .. 8*k+7) into disp_dma_buf + 200 (200B) */
+    movs    r0, #3                  /* mode = 3 (200x200 EPD) */
+    lsls    r1, r8, #3              /* band_y0 = 8 * k */
+    movs    r2, #8                  /* band_h = 8 */
+    add     r3, r7, #200
+    bl      mc_ui_render_last_band
+
+    /* Transpose 8x200 -> 200 vertical bytes (phys_y = 0..199, px = 199 - phys_y) */
+    movs    r9, #0                  /* phys_y */
+    movs    r10, #199               /* px */
+.Le2w_col:
+    lsrs    r11, r10, #3            /* px >> 3 */
+    and     r12, r10, #7            /* px & 7 */
+    movs    r3, #0x80
+    lsr     r3, r3, r12             /* src_bit */
+    add     r2, r7, #200
+    add     r2, r2, r11             /* src_ptr */
+    movs    r0, #0                  /* out_byte */
+    movs    r1, #8
+1:
+    ldrb    r12, [r2]
+    adds    r2, r2, #25
+    lsls    r0, r0, #1
+    tst     r12, r3
+    it      ne
+    orrne   r0, r0, #1
+    subs    r1, r1, #1
+    bne     1b
+    eor     r0, r0, r6
+    strb    r0, [r7, r9]
+    adds    r9, r9, #1
+    subs    r10, r10, #1
+    cmp     r9, #200
+    blo     .Le2w_col
+
+    mov     r0, r7
+    movs    r1, #200
+    bl      _disp_spi_tx
+    ldrb    r0, [r4, #BCFG_DISP_CS]
+    movs    r1, #1
+    bl      hal_gpio_write
+
+    adds    r8, r8, #1
+    cmp     r8, #25
+    blo     .Le2w_band
+
+    add     sp, sp, #8
+    pop     {r4-r11, pc}
+
 /* Type 4/5: E-Paper SSD1681 (t-echo) / SSD1680 (mesh-pocket) */
 .Ldisp_epaper:
     ldrb    r0, [r4, #BCFG_DISP_BUSY]; movs r1, #0; bl hal_gpio_cfg_in
@@ -409,11 +518,31 @@ hal_display_init:
     movs    r0, #10; bl hal_delay_ms
     ldrb    r0, [r4, #BCFG_DISP_RST];  movs r1, #1; bl hal_gpio_write
     movs    r0, #10; bl hal_delay_ms
+    bl      _epd_wait_busy
     movs    r0, #0x12; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* SWRESET */
-    movs    r0, #10; bl hal_delay_ms
+    bl      _epd_wait_busy
+    cmp     r5, #4
+    beq     .Ldisp_ssd1681
+    /* Type 5: SSD1680 250x122 (Mesh Pocket) */
     movs    r0, #0x11; ldr r1, =.Lb_03; movs r2, #1; bl _disp_spi_cmd /* data entry */
     movs    r0, #0x3C; ldr r1, =.Lb_05; movs r2, #1; bl _disp_spi_cmd /* border white */
     movs    r0, #0x18; ldr r1, =.Lb_80; movs r2, #1; bl _disp_spi_cmd /* temp sensor */
+    b       .Ldisp_epd_mark
+
+.Ldisp_ssd1681:
+    /* Type 4: DEPG0150BN SSD1681 200x200 (LilyGO T-Echo, port of t-echo/src/epaper.rs) */
+    movs    r0, #0x01; ldr r1, =.Lssd1681_gate;  movs r2, #3;   bl _disp_spi_cmd
+    movs    r0, #0x11; ldr r1, =.Lb_07;          movs r2, #1;   bl _disp_spi_cmd /* AM=1 Y-major, Y+ X+ */
+    movs    r0, #0x44; ldr r1, =.Lssd1681_xwin;  movs r2, #2;   bl _disp_spi_cmd
+    movs    r0, #0x45; ldr r1, =.Lssd1681_ywin;  movs r2, #4;   bl _disp_spi_cmd
+    movs    r0, #0x3C; ldr r1, =.Lb_05;          movs r2, #1;   bl _disp_spi_cmd /* border white */
+    movs    r0, #0x18; ldr r1, =.Lb_80;          movs r2, #1;   bl _disp_spi_cmd /* internal temp */
+    movs    r0, #0x22; ldr r1, =.Lb_b1;          movs r2, #1;   bl _disp_spi_cmd /* load OTP voltages */
+    movs    r0, #0x20; movs r1, #0; movs r2, #0;                bl _disp_spi_cmd
+    bl      _epd_wait_busy
+    movs    r0, #0x32; ldr r1, =.Lssd1681_lut;   movs r2, #153; bl _disp_spi_cmd /* GxEPD2 partial LUT */
+
+.Ldisp_epd_mark:
     ldr     r0, =disp_on_flag
     movs    r1, #1
     str     r1, [r0]
@@ -605,12 +734,61 @@ hal_display_blit_1bit:
     ldrb    r0, [r5, #BCFG_DISP_BL]; movs r1, #0; bl hal_gpio_write
     b       .Lblit_done
 
-    /* Type 4 & 5: SSD1681 200x200 (T-Echo) / SSD1680 250x122 (MeshPocket) E-Paper */
+    /* Type 4: SSD1681 200x200 (T-Echo) with Rotation 3 & LUT_PARTIAL full/partial drive */
 .Lblit_epd200:
-    movs    r8, #3                  /* mode = 3 (200x200 EPD) */
-    movs    r9, #200                /* total rows */
-    movs    r10, #25                /* 25 B/row */
-    b       .Lblit_epd_stream
+    ldr     r4, =0x811C9DC5
+    movs    r6, #0
+    ldr     r7, =disp_dma_buf
+.Lblit_e200_hash:
+    movs    r0, #3
+    mov     r1, r6
+    movs    r2, #8
+    mov     r3, r7
+    bl      mc_ui_render_last_band
+    movs    r1, #200
+    ldr     r2, =0x01000193
+1:  subs    r1, r1, #1
+    ldrb    r3, [r7, r1]
+    eor     r4, r4, r3
+    mul     r4, r4, r2
+    cmp     r1, #0
+    bne     1b
+    adds    r6, r6, #8
+    cmp     r6, #200
+    blo     .Lblit_e200_hash
+
+    orr     r4, r4, #1
+    ldr     r6, =disp_on_flag
+    ldr     r0, [r6]                /* prev state: 1=first/full, 2=active/partial */
+    ldr     r7, =disp_last_hash
+    cmp     r0, #2
+    bne     2f
+    ldr     r1, [r7]
+    cmp     r1, r4
+    beq     .Lblit_done
+2:  mov     r11, r0                 /* save prev disp_on_flag (1 -> full inverse base) */
+    str     r4, [r7]
+    movs    r0, #2
+    str     r0, [r6]
+
+    bl      _epd_wait_busy
+    cmp     r11, #2
+    beq     3f
+    movs    r0, #0x26
+    movs    r1, #0xFF               /* full refresh: inverse frame into base RAM 0x26 */
+    bl      _epd200_write_ram
+3:  movs    r0, #0x24
+    movs    r1, #0x00               /* new frame into RAM 0x24 */
+    bl      _epd200_write_ram
+    movs    r0, #0x22; ldr r1, =.Lb_cf; movs r2, #1; bl _disp_spi_cmd
+    movs    r0, #0x20; movs r1, #0; movs r2, #0;     bl _disp_spi_cmd
+    bl      _epd_wait_busy
+    movs    r0, #0x26
+    movs    r1, #0x00               /* sync base RAM 0x26 for next partial refresh */
+    bl      _epd200_write_ram
+    b       .Lblit_done
+
+    /* Type 5: SSD1680 250x122 (MeshPocket) E-Paper */
 .Lblit_epd250:
     movs    r8, #4                  /* mode = 4 (250x122 EPD) */
     movs    r9, #122
@@ -793,10 +971,35 @@ hal_display_status:
 .Lst7789_caset: .byte 0x00, 0x28, 0x01, 0x17   /* 40..279 (240w, T114) */
 .Lst7789_raset: .byte 0x00, 0x34, 0x00, 0xBA   /* 52..186 (135h, T114) */
 .Lepd_zero2:    .byte 0x00, 0x00
+.Lssd1681_gate: .byte 0xC7, 0x00, 0x00
+.Lssd1681_xwin: .byte 0x00, 0x18
+.Lssd1681_ywin: .byte 0x00, 0x00, 0xC7, 0x00
+.Lssd1681_lut:
+    .byte 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x80, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x40, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+    .byte 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    .byte 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x00, 0x00, 0x00
 .Lb_f7: .byte 0xF7
+.Lb_b1: .byte 0xB1
+.Lb_cf: .byte 0xCF
 .Lb_55: .byte 0x55
 .Lb_60: .byte 0x60
 .Lb_a8: .byte 0xA8
+.Lb_07: .byte 0x07
 .Lb_05: .byte 0x05
 .Lb_03: .byte 0x03
 .Lb_01: .byte 0x01

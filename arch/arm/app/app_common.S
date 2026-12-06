@@ -29,6 +29,7 @@ g_ota_apply_len: .word 0
 g_nrf_sim_flash_ptr: .word 0
     .global g_nrf_sim_rebooted
 g_nrf_sim_rebooted:  .word 0
+g_techo_touch_st:    .word 0         /* [0]=inited, [1]=idle_lvl */
 
     .data
     .align 2
@@ -274,11 +275,7 @@ _app_ota_activate:
     b       3f
 1:  ldr     r1, =0x00090000
     b       3f
-2:  ldr     r0, =g_nrf_sim_flash_ptr
-    ldr     r0, [r0]
-    cmp     r0, #0
-    beq     4f
-    ldr     r1, =0x01008000
+2:  ldr     r1, =0x01008000
 3:  movs    r0, #0
     str     r0, [sp, #16]
     movs    r0, #3
@@ -460,6 +457,7 @@ _app_apply_ota_if_ready:
  *   Register map: r4=ui_btn, r5=ui_st, r6=now_ms, r7=down, r8=was_down.
  * ============================================================================ */
     .equ BCFG_BTN_PIN,          20
+    .equ BCFG_DISP_BL,          34
     .equ BTN_OFF_IS_DOWN,       8
     .equ UI_OFF_MODE,           0
     .equ UI_OFF_WAKING,         2
@@ -472,10 +470,40 @@ _app_apply_ota_if_ready:
     .global app_poll_button
 app_poll_button:
     push    {r4-r8, lr}
+    mov     r7, r0                  /* board_cfg */
     mov     r4, r1                  /* ui_btn */
     mov     r5, r2                  /* ui_st */
     mov     r6, r3                  /* now_ms */
-    ldrb    r0, [r0, #BCFG_BTN_PIN]
+
+    /* T-Echo capacitive touch pad (P0.11, auto-calibrated polarity) -> momentary frontlight (P1.11) */
+    ldrb    r0, [r7, #BCFG_BOARD_ID]
+    cmp     r0, #BOARD_TECHO
+    bne     .Lapb_btn
+    movs    r0, #11
+    bl      hal_gpio_read           /* r0 = raw level (0 or 1) */
+    ldr     r8, =g_techo_touch_st
+    ldrb    r1, [r8, #0]
+    cmp     r1, #0
+    bne     .Lapb_tch_run
+    movs    r1, #1
+    strb    r1, [r8, #0]            /* inited = 1 */
+    strb    r0, [r8, #1]            /* idle_lvl = boot level */
+    movs    r1, #0
+    b       .Lapb_tch_apply
+.Lapb_tch_run:
+    ldrb    r1, [r8, #1]            /* idle_lvl */
+    eor     r1, r0, r1
+    ands    r1, r1, #1              /* 1 while held (level != idle_lvl), 0 when released */
+.Lapb_tch_apply:
+    ldrb    r2, [r5, #UI_OFF_MODE]
+    cmp     r2, #2                  /* UI_MODE_OFF suppresses frontlight */
+    it      eq
+    moveq   r1, #0
+    ldrb    r0, [r7, #BCFG_DISP_BL]
+    bl      hal_gpio_write
+
+.Lapb_btn:
+    ldrb    r0, [r7, #BCFG_BTN_PIN]
     cmp     r0, #0xFF
     beq     .Lapb_none
     bl      hal_gpio_read

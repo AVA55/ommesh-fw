@@ -39,18 +39,18 @@
     mov     r0, r10; eor r0, r0, #1; str r0, [sp, #0]
     mov     r0, r9; movs r1, #34; movs r2, #56; movs r3, #16; bl _cv_icon_beacon
     movs    r0, #2; strb r0, [r9, #CV_SCALE]
-    mov     r0, r9; movs r1, #66; movs r2, #42
+    mov     r0, r9; movs r1, #66; movs r2, #40
     cmp     r10, #0; ite ne; ldrne r3, =.Ls_adv_local; ldreq r3, =.Ls_adv_flood
     bl      _cv_text_fg
-    movs    r0, #1; strb r0, [r9, #CV_SCALE]
     cmp     r10, #0; beq 1f
     bl      _ui_adv_comp_sub
     mov     r3, r0
     b       2f
 1:  ldr     r3, =.Ls_adv_fsub
 2:  ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
-    mov     r0, r9; movs r1, #66; movs r2, #62
+    mov     r0, r9; movs r1, #66; movs r2, #60
     bl      _cv_text_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
 
     ldr     r0, =.Ls_act_send; str r0, [sp, #0]
     mov     r0, r9; movs r1, #66; subs r2, r7, #38; movs r3, #17; bl _cv_hold_pill

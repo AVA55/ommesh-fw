@@ -540,12 +540,7 @@ app_main:
     b       .Lcbt_chk_rec
 .Lcbt_techo:
     movs    r1, #0
-    ldr     r0, =g_nrf_sim_flash_ptr
-    ldr     r0, [r0]
-    cmp     r0, #0
-    ite     ne
-    ldrne   r6, =0x01008000
-    moveq   r6, #0
+    ldr     r6, =0x01008000
 .Lcbt_chk_rec:
     cmp     r1, #0
     beq     .Lcbt_chk_trial
@@ -792,9 +787,6 @@ app_main:
     ldr     r0, [r0]
     cmp     r0, #0
     bne     .Lcomp_ble_host_init
-    ldrb    r0, [r5, #BCFG_BOARD_ID]
-    cmp     r0, #BOARD_TECHO
-    beq     .Lcomp_ble_host_init
 
     /* Load dedicated non-destructive BLE bond mirror (0x8A000 / 0x8B000) if present,
      * ensuring bonds paired while MCRS-LNT is active survive UF2 reflashes & reboots! */
@@ -947,11 +939,7 @@ app_main:
     b       3f
 1:  ldr     r6, =0x00090000
     b       3f
-2:  ldr     r0, =g_nrf_sim_flash_ptr
-    ldr     r0, [r0]
-    cmp     r0, #0
-    beq     .Lcomp_start_rx
-    ldr     r6, =0x01008000
+2:  ldr     r6, =0x01008000
 3:  movw    r0, #256
     str     r0, [sp, #0]
     ldr     r0, =g_app_flash_ops
@@ -1016,9 +1004,6 @@ app_main:
     ldr     r1, [r1]
     cmp     r1, #0
     bne     1f
-    ldrb    r1, [r5, #BCFG_BOARD_ID]
-    cmp     r1, #BOARD_TECHO
-    beq     1f
     str     r0, [sp, #0]
     ldr     r0, =g_app_flash_ops
     ldr     r1, =0x0008A000

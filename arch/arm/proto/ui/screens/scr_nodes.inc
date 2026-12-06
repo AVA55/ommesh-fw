@@ -55,9 +55,11 @@
 .Llg_nb:
     ldr     r0, [r5, #NODE_OFF_NEIGHBOR_COUNT]
     cmp     r0, #0; bne 1f
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
     ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
-    lsrs    r1, r6, #1; adds r2, r7, #10; lsrs r2, r2, #1
+    lsrs    r1, r6, #1; adds r2, r7, #12; lsrs r2, r2, #1
     mov     r0, r9; ldr r3, =.Ls_pusto; bl _cv_center_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
     b       .Llg_dots
 1:  cmp     r7, #170
     ite     hs

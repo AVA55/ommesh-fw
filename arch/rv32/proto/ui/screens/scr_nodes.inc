@@ -36,8 +36,10 @@
 /* --- Large Surfaces (TFT 240x135 / EPD 200x200 & 250x122) --- */
 .Llg_nb:
     lw      t0, NODE_OFF_NEIGHBOR_COUNT(s1); bnez t0, 1f
-    srli    a1, s9, 1; addi a2, s10, 10; srli a2, a2, 1
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    srli    a1, s9, 1; addi a2, s10, 12; srli a2, a2, 1
     mv      a0, s5; la a3, .Ls_pusto; lhu a4, CV_DIM(s5); call _cv_center_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
     j       .Llg_dots
 1:  li      t1, 3; li t2, 170; bltu s10, t2, 2f; li t1, 4
 2:  bleu    t0, t1, 3f; mv t0, t1

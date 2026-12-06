@@ -29,13 +29,13 @@
     movi    a14, 1; xor a14, a7, a14; mov a10, a5; movi a11, 34; movi a12, 56; movi a13, 16; call8 _cv_icon_beacon
     movi    a10, 2; s8i a10, a5, CV_SCALE
     movi    a13, .Ls_adv_flood; beqz a7, 1f; movi a13, .Ls_adv_local
-1:  mov     a10, a5; movi a11, 66; movi a12, 42; call8 _cv_text_fg
-    movi    a10, 1; s8i a10, a5, CV_SCALE
+1:  mov     a10, a5; movi a11, 66; movi a12, 40; call8 _cv_text_fg
     beqz    a7, 3f
     call8   _ui_adv_comp_sub
     mov     a13, a10; j 2f
 3:  movi    a13, .Ls_adv_fsub
-2:  mov     a10, a5; movi a11, 66; movi a12, 62; l16ui a14, a5, CV_DIM; call8 _cv_text_col
+2:  mov     a10, a5; movi a11, 66; movi a12, 60; l16ui a14, a5, CV_DIM; call8 _cv_text_col
+    movi    a10, 1; s8i a10, a5, CV_SCALE
     l16ui   a9, a5, CV_H
     mov     a10, a5; movi a11, 66; addi a12, a9, -38; movi a13, 17; movi a14, .Ls_act_send; call8 _cv_hold_pill
     j       .Llg_dots

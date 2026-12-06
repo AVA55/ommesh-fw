@@ -49,12 +49,12 @@
     li      t0, 1; beq a0, t0, .Llg_gps_fix
 
     li      t0, 2; sb t0, CV_SCALE(s5)
-    mv      a0, s5; li a1, 14; li a2, 40; addi a3, sp, 80; call _cv_text_fg
-    li      t0, 1; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 14; li a2, 38; addi a3, sp, 80; call _cv_text_fg
     lw      t0, 132(sp); li t1, 2
     la      a3, .Ls_gps_wait; bne t0, t1, 1f; la a3, .Ls_gps_pwr_off
-1:  mv      a0, s5; li a1, 14; li a2, 64; lhu a4, CV_DIM(s5); call _cv_text_col
-    mv      a0, s5; li a1, 14; li a2, 80; li a3, 14; call _cv_sat
+1:  mv      a0, s5; li a1, 14; li a2, 58; lhu a4, CV_DIM(s5); call _cv_text_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
+    mv      a0, s5; li a1, 14; li a2, 82; li a3, 14; call _cv_sat
     lw      t0, 132(sp); li t1, 2
     la      a4, .Ls_act_gps; bne t0, t1, 2f; la a4, .Ls_act_gps_on
 2:  mv      a0, s5; addi a1, s9, -96; addi a2, s10, -38; li a3, 17; call _cv_hold_pill

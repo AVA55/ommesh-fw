@@ -35,8 +35,10 @@
 .Llg_nb:
     l16ui   a8, a5, CV_W; l16ui a9, a5, CV_H
     l32i    a10, a3, NODE_OFF_NEIGHBOR_COUNT; bnez a10, 1f
-    srli    a11, a8, 1; addi a12, a9, 10; srli a12, a12, 1
+    movi    a10, 2; s8i a10, a5, CV_SCALE
+    srli    a11, a8, 1; addi a12, a9, 12; srli a12, a12, 1
     mov     a10, a5; movi a13, .Ls_pusto; l16ui a14, a5, CV_DIM; call8 _cv_center_col
+    movi    a10, 1; s8i a10, a5, CV_SCALE
     j       .Llg_dots
 1:  movi    a11, 3; movi a12, 170; bltu a9, a12, 2f; movi a11, 4
 2:  bltu    a10, a11, 3f; mov a10, a11

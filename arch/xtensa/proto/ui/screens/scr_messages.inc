@@ -119,10 +119,12 @@
 
 .Llg_msg_emp:
     l16ui   a8, a5, CV_W; l16ui a9, a5, CV_H
-    addi    a11, a8, -32; srli a11, a11, 1
-    addi    a12, a9, 12;  srli a12, a12, 1; addi a12, a12, -22
-    mov     a10, a5; movi a13, 32; movi a14, 20; movi a15, 0; call8 _cv_icon_env
+    addi    a11, a8, -36; srli a11, a11, 1
+    addi    a12, a9, 26;  srli a12, a12, 1; addi a12, a12, -24
+    mov     a10, a5; movi a13, 36; movi a14, 24; movi a15, 0; call8 _cv_icon_env
     l16ui   a8, a5, CV_W; l16ui a9, a5, CV_H
-    srli    a11, a8, 1; addi a12, a9, 12; srli a12, a12, 1; addi a12, a12, 6
+    movi    a10, 2; s8i a10, a5, CV_SCALE
+    srli    a11, a8, 1; addi a12, a9, 26; srli a12, a12, 1; addi a12, a12, 6
     mov     a10, a5; movi a13, .Ls_no_msgs; l16ui a14, a5, CV_DIM; call8 _cv_center_col
+    movi    a10, 1; s8i a10, a5, CV_SCALE
     j       .Llg_dots

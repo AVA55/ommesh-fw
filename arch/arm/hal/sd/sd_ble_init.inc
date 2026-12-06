@@ -469,12 +469,6 @@ sd_ble_start:
     mov     r7, r3                  /* bonds_len */
     ldr     r8, [sp, #64]           /* is_ota */
 
-    /* Skip T-Echo (RAM starts at 0x20000008 without 16KB SoftDevice reservation) */
-    ldr     r0, =board_config
-    ldrb    r9, [r0, #BCFG_BOARD_ID]
-    cmp     r9, #BOARD_TECHO
-    beq     .Lsbs_fail
-
     bl      sd_present
     cmp     r0, #0
     beq     .Lsbs_fail

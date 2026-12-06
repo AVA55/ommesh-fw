@@ -463,31 +463,33 @@ mc_ui_render_surface:
     ldrh    r0, [r9, #CV_ACC]; str r0, [sp, #0]
     mov     r0, r9; movs r3, #25; bl _cv_hline
 
-    /* Right status cluster: optional Volts + BLE icon on normal Companion pages */
+    /* Right status cluster: optional 2x bold Volts + BLE icon on normal Companion pages */
     ldrh    r0, [r5, #NODE_OFF_BATT_MV]
     str     r0, [sp, #12]           /* save batt_mv */
     cmp     r0, #0; beq 2f
     mov     r1, r0; add r0, sp, #48; movs r2, #0; bl _fmt_volts
+    movs    r0, #2; strb r0, [r9, #CV_SCALE]
     ldrh    r0, [r9, #CV_FG]; str r0, [sp, #0]
-    mov     r0, r9; subs r1, r6, #6; movs r2, #8; add r3, sp, #48; bl _cv_right_col
+    mov     r0, r9; subs r1, r6, #6; movs r2, #4; add r3, sp, #48; bl _cv_right_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
 2:
     cmp     r10, #0; beq 3f
     cmp     r8, #UI_PAGE_OTA_STATUS; bhs 3f
     ldr     r0, [sp, #12]
     cmp     r0, #0
     ite     ne
-    subne   r1, r6, #51
+    subne   r1, r6, #78
     subeq   r1, r6, #20
     mov     r0, r9; movs r2, #3; movs r3, #1; bl _cv_icon_ble
 3:
     mov     r0, r5; mov r1, r10; mov r2, r8; bl _resolve_title
     mov     r3, r0
-    subs    r0, r6, #38
+    subs    r0, r6, #64
     cmp     r10, #0; beq 4f
     cmp     r8, #UI_PAGE_OTA_STATUS; bhs 4f
-    subs    r0, r6, #55
+    subs    r0, r6, #82
 4:  ldr     r1, [sp, #12]
-    cmp     r1, #0; it eq; addeq r0, r0, #32
+    cmp     r1, #0; it eq; addeq r0, r0, #58
     strh    r0, [r9, #CV_XMAX]
     movs    r0, #2; strb r0, [r9, #CV_SCALE]
     mov     r0, r9; movs r1, #6; movs r2, #4; bl _cv_text_fg

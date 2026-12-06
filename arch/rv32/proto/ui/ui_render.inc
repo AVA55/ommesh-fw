@@ -340,19 +340,21 @@ mc_ui_render_surface:
     lhu     t0, NODE_OFF_BATT_MV(s1); sw t0, 140(sp)
     beqz    t0, 4f
     addi    a0, sp, 32; mv a1, t0; li a2, 0; call _fmt_volts
-    mv      a0, s5; addi a1, s9, -6; li a2, 8; addi a3, sp, 32; lhu a4, CV_FG(s5); call _cv_right_col
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    mv      a0, s5; addi a1, s9, -6; li a2, 4; addi a3, sp, 32; lhu a4, CV_FG(s5); call _cv_right_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
 4:  beqz    s7, 5f
     li      t0, UI_PAGE_OTA_STATUS; bgeu s6, t0, 5f
     lw      t0, 140(sp)
-    addi    a1, s9, -20; beqz t0, 41f; addi a1, s9, -51
+    addi    a1, s9, -20; beqz t0, 41f; addi a1, s9, -78
 41: mv      a0, s5; li a2, 3; li a3, 1; call _cv_icon_ble
 5:  mv      a0, s1; mv a1, s7; mv a2, s6; call _resolve_title
     mv      a3, a0
-    addi    t0, s9, -38
+    addi    t0, s9, -64
     beqz    s7, 6f
     li      t1, UI_PAGE_OTA_STATUS; bgeu s6, t1, 6f
-    addi    t0, s9, -55
-6:  lw      t1, 140(sp); bnez t1, 61f; addi t0, t0, 32
+    addi    t0, s9, -82
+6:  lw      t1, 140(sp); bnez t1, 61f; addi t0, t0, 58
 61: sh      t0, CV_XMAX(s5)
     li      t0, 2; sb t0, CV_SCALE(s5)
     mv      a0, s5; li a1, 6; li a2, 4; call _cv_text_fg

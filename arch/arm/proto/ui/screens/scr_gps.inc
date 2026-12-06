@@ -64,16 +64,16 @@
     cmp     r0, #1; beq .Llg_gps_fix
 
     movs    r0, #2; strb r0, [r9, #CV_SCALE]
-    mov     r0, r9; movs r1, #14; movs r2, #40; add r3, sp, #96; bl _cv_text_fg
-    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    mov     r0, r9; movs r1, #14; movs r2, #38; add r3, sp, #96; bl _cv_text_fg
     ldrh    r0, [r9, #CV_DIM]; str r0, [sp, #0]
     ldr     r1, [sp, #148]
     cmp     r1, #2
     ite     eq
     ldreq   r3, =.Ls_gps_pwr_off
     ldrne   r3, =.Ls_gps_wait
-    mov     r0, r9; movs r1, #14; movs r2, #64; bl _cv_text_col
-    mov     r0, r9; movs r1, #14; movs r2, #80; movs r3, #14; bl _cv_sat
+    mov     r0, r9; movs r1, #14; movs r2, #58; bl _cv_text_col
+    movs    r0, #1; strb r0, [r9, #CV_SCALE]
+    mov     r0, r9; movs r1, #14; movs r2, #82; movs r3, #14; bl _cv_sat
     ldr     r1, [sp, #148]
     cmp     r1, #2
     ite     eq

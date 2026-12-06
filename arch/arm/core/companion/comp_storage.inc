@@ -103,9 +103,9 @@ mc_companion_load_mcrs_flash:
     b       .Lmfl_chk_lnt
 
 .Lmfl_brd_techo:
-    /* t-echo QSPI companion @ 0x01000000 (mapped) or 0x0009C000 internal fallback */
+    /* t-echo QSPI companion @ 0x01010000 (1 MB COMPANION_REGION) or 0x0009C000 internal fallback */
     ldr     r0, =0x01010000; str r0, [sp, #36]
-    ldr     r0, =0x00070000; str r0, [sp, #40]
+    ldr     r0, =0x00100000; str r0, [sp, #40]
     movs    r0, #0
     str     r0, [sp, #44]
     str     r0, [sp, #48]

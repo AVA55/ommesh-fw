@@ -106,9 +106,11 @@
     j       .Llg_dots
 
 .Llg_msg_emp:
-    addi    a1, s9, -32; srli a1, a1, 1
-    addi    a2, s10, 12; srli a2, a2, 1; addi a2, a2, -22
-    mv      a0, s5; li a3, 32; li a4, 20; li a5, 0; call _cv_icon_env
-    srli    a1, s9, 1; addi a2, s10, 12; srli a2, a2, 1; addi a2, a2, 6
+    addi    a1, s9, -36; srli a1, a1, 1
+    addi    a2, s10, 26; srli a2, a2, 1; addi a2, a2, -24
+    mv      a0, s5; li a3, 36; li a4, 24; li a5, 0; call _cv_icon_env
+    li      t0, 2; sb t0, CV_SCALE(s5)
+    srli    a1, s9, 1; addi a2, s10, 26; srli a2, a2, 1; addi a2, a2, 6
     mv      a0, s5; la a3, .Ls_no_msgs; lhu a4, CV_DIM(s5); call _cv_center_col
+    li      t0, 1; sb t0, CV_SCALE(s5)
     j       .Llg_dots

@@ -548,12 +548,7 @@ app_main:
     cmp     r0, #BOARD_TECHO
     bne     .Lrbt_chk_rec
     movs    r1, #0
-    ldr     r0, =g_nrf_sim_flash_ptr
-    ldr     r0, [r0]
-    cmp     r0, #0
-    ite     ne
-    ldrne   r6, =0x01008000
-    moveq   r6, #0
+    ldr     r6, =0x01008000
 .Lrbt_chk_rec:
     cmp     r1, #0
     beq     .Lrbt_chk_trial
@@ -671,10 +666,6 @@ app_main:
     ldr     r2, =0x000DA000
     cmp     r0, #BOARD_TECHO
     bne     .Lrptr_do_mcrs_ld
-    ldr     r0, =g_nrf_sim_flash_ptr
-    ldr     r0, [r0]
-    cmp     r0, #0
-    beq     .Lrptr_fallback_log
     ldr     r2, =0x01000000
 .Lrptr_do_mcrs_ld:
     mov     r0, r4
@@ -853,10 +844,6 @@ app_main:
     ldr     r6, =0x000E2000
     cmp     r0, #BOARD_TECHO
     bne     1f
-    ldr     r0, =g_nrf_sim_flash_ptr
-    ldr     r0, [r0]
-    cmp     r0, #0
-    beq     .Lrptr_start_rx
     ldr     r6, =0x01008000
 1:  movw    r0, #256
     str     r0, [sp, #0]
