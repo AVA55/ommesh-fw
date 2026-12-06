@@ -251,6 +251,7 @@ mc_advert_build_packet:
 .Lbld_strlen_done:
 
     /* Encode app_data directly into sign_msg[36..67] */
+    .weak mc_timeserve_is_serving
     lbu     a0, NODE_OFF_ROLE(s0)
     lw      a1, NODE_OFF_LAT(s0)
     lw      a2, NODE_OFF_LON(s0)
@@ -260,6 +261,54 @@ mc_advert_build_packet:
     addi    a6, sp, 36                  /* out32 = &sign_msg[36] */
     call    mc_advert_encode_data
     mv      s2, a0                      /* s2 = app_len (1..32) */
+
+    /* If repeater is serving network time, splice FEAT1_TIME_SERVER (0x4000) into sign_msg[36..] */
+    lbu     t0, NODE_OFF_ROLE(s0)
+    li      t1, MC_ADV_TYPE_REPEATER
+    bne     t0, t1, .Lbld_no_tsrv
+    la      t0, mc_timeserve_is_serving
+    beqz    t0, .Lbld_no_tsrv
+    jalr    ra, t0, 0
+    beqz    a0, .Lbld_no_tsrv
+    addi    t5, sp, 36
+    lbu     t0, 0(t5)                   /* flags */
+    li      t1, 1
+    andi    t2, t0, MC_ADV_LATLON_MASK
+    beqz    t2, 1f
+    li      t1, 9
+1:  sub     t2, s2, t1                  /* tail_len */
+    li      t3, 30
+    sub     t3, t3, t1                  /* max_tail = 32 - (ins + 2) */
+    bleu    t2, t3, 2f
+    mv      t2, t3
+3:  beqz    t2, 2f
+    add     t4, t1, t2
+    add     t4, t5, t4
+    lbu     t4, 0(t4)
+    andi    t4, t4, 0xC0
+    li      t6, 0x80
+    bne     t4, t6, 2f
+    addi    t2, t2, -1
+    j       3b
+2:  mv      t3, t2
+4:  beqz    t3, 5f
+    addi    t3, t3, -1
+    add     t4, t1, t3
+    add     t6, t5, t4
+    lbu     a0, 0(t6)
+    sb      a0, 2(t6)
+    j       4b
+5:  add     t6, t5, t1
+    sb      zero, 0(t6)
+    li      a0, 0x40
+    sb      a0, 1(t6)
+    ori     t0, t0, MC_ADV_FEAT1_MASK
+    bnez    t2, 6f
+    andi    t0, t0, ~MC_ADV_NAME_MASK
+6:  sb      t0, 0(t5)
+    add     s2, t1, t2
+    addi    s2, s2, 2
+.Lbld_no_tsrv:
 
     /* Copy pub_key(32) into sign_msg[0..31] and pkt->payload[0..31] */
     addi    t0, s0, NODE_OFF_PUB_KEY

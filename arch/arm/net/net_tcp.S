@@ -284,8 +284,16 @@ mc_tcp_rx_ip:
     cmp     r1, #TCP_ST_LISTEN; bne .Ltr_me
     mov     r7, r3; b .Ltr_mnx
 .Ltr_me:
-    ldrh    r0, [r12, #TCP_OFF_RPORT]; ldr r1, [sp, #16]; cmp r0, r1; bne .Ltr_mnx
-    ldr     r0, [r12, #TCP_OFF_RIP];   ldr r1, [sp, #12]; cmp r0, r1; bne .Ltr_mnx
+    ldrh    r0, [r12, #TCP_OFF_RPORT]; ldr r1, [sp, #16]; cmp r0, r1; bne .Ltr_reclaim
+    ldr     r0, [r12, #TCP_OFF_RIP];   ldr r1, [sp, #12]; cmp r0, r1; bne .Ltr_reclaim
+    mov     r7, r3; b .Ltr_fd
+.Ltr_reclaim:
+    ldrb    r0, [r12, #TCP_OFF_ROLE]
+    cmp     r0, #TCP_ROLE_COMPANION; bne .Ltr_mnx
+    ldrb    r0, [r5, #47]
+    and     r0, r0, #(TCP_FLG_SYN | TCP_FLG_ACK)
+    cmp     r0, #TCP_FLG_SYN; bne .Ltr_mnx
+    movs    r0, #TCP_ST_LISTEN; strb r0, [r12, #TCP_OFF_STATE]
     mov     r7, r3; b .Ltr_fd
 .Ltr_mnx:
     add     r12, r12, #TCPSOCK_SIZE; adds r3, r3, #1; b .Ltr_m

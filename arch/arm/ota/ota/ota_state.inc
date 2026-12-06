@@ -221,3 +221,6 @@ g_ui_ota_prompt_en: .word 0
 g_ui_ota_ver:       .space 32
     .global g_ui_ota_src
 g_ui_ota_src:       .space 24
+    .balign 4
+    .global g_ota_active_sess
+g_ota_active_sess:  .word 0

@@ -21,6 +21,7 @@
 .weak mc_mcrs_handle_cmd
 .weak mc_telem_handle_sub
 .weak mc_telem_handle_unsub
+.weak mc_ota_dispatch_active
 
 .section .rodata.repeater_admin, "a", @progbits
 .Lrap_ver_nl:       .asciz "v1.19.0-asm\n"
@@ -327,9 +328,23 @@ mc_repeater_rx_admin_pkt:
     sb      t0, (PKT_OFF_PAYLOAD + 1)(s2)
     j       .Lrap_ret1
 
-/* --- Direct ANON_REQ types: REGIONS (0x01), OWNER (0x02), BASIC (0x03) --- */
+/* --- Direct ANON_REQ types: REGIONS (0x01), OWNER (0x02), BASIC (0x03), TIME (0x1E) --- */
+.weak mc_timeserve_handle_req
 .Lrap_anon_type:
-    beqz    s2, .Lrap_ret0
+    li      t1, ANON_REQ_TYPE_TIME
+    bne     t0, t1, 10f
+    la      t2, mc_timeserve_handle_req
+    beqz    t2, .Lrap_ret0
+    mv      a0, s0
+    mv      a1, s1
+    mv      a2, sp
+    mv      a3, s5
+    mv      a4, s4
+    mv      a5, s2
+    jalr    ra, t2, 0
+    beqz    a0, .Lrap_ret0
+    j       .Lrap_ret1
+10: beqz    s2, .Lrap_ret0
     li      t1, ANON_REQ_TYPE_REGIONS
     bltu    t0, t1, .Lrap_ret0
     li      t1, ANON_REQ_TYPE_BASIC
@@ -716,7 +731,11 @@ mc_repeater_rx_admin_pkt:
     li      t1, REQ_TYPE_SUBSCRIBE;       beq t0, t1, .Lrap_rq_sub
     li      t1, REQ_TYPE_UNSUBSCRIBE;     beq t0, t1, .Lrap_rq_unsub
     li      t1, MCRS_OPCODE;              beq t0, t1, .Lrap_rq_mcrs
-    j       .Lrap_ret0
+    li      t1, REQ_TYPE_OTA_BEGIN
+    bltu    t0, t1, .Lrap_ret0
+    li      t1, REQ_TYPE_OTA_MANIFEST
+    bgtu    t0, t1, .Lrap_ret0
+    j       .Lrap_rq_ota
 
 /* REQ_TYPE_GET_ACCESS_LIST (0x05) — admin only */
 .Lrap_rq_acl:
@@ -1041,6 +1060,31 @@ mc_repeater_rx_admin_pkt:
     jalr    ra, t0, 0
     beqz    a0, .Lrap_ret0
     addi    a3, a0, 4
+    j       .Lrap_rq_send
+
+.Lrap_rq_ota:
+    /* Admin-only LoRa OTA (0xF0..0xF6) -> mc_ota_dispatch_active */
+    lw      t0, 384(sp)
+    beqz    t0, .Lrap_ret0
+    lbu     t1, 32(t0)
+    andi    t1, t1, PERM_ACL_ROLE_MASK
+    li      t2, PERM_ACL_ADMIN
+    bne     t1, t2, .Lrap_ret0
+    la      t1, mc_ota_dispatch_active
+    beqz    t1, .Lrap_ret0
+    lbu     a0, 4(s5)
+    addi    a1, s5, 5
+    addi    a2, s4, -5
+    addi    a3, s6, 4
+    li      a4, 140
+    jalr    ra, t1, 0
+    beqz    a0, .Lrap_rq_ota_nr
+    addi    a3, a0, 4
+    j       .Lrap_rq_send
+.Lrap_rq_ota_nr:
+    beqz    s2, .Lrap_ret1
+    sh      zero, PKT_OFF_PAYLOAD_LEN(s2)
+    j       .Lrap_ret1
 
 .Lrap_rq_send:
     sw      zero, 0(s2); sw zero, 4(s2); sw zero, 8(s2)

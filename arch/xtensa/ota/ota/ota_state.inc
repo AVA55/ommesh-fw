@@ -186,6 +186,7 @@
     .global g_ui_ota_prompt_en
     .global g_ui_ota_ver
     .global g_ui_ota_src
+    .global g_ota_active_sess
 g_ui_ota_state:      .word 0
 g_ui_ota_decision:   .word 0
 g_ui_ota_done:       .word 0
@@ -195,5 +196,6 @@ g_ui_ota_prompt_en:  .word 0
 g_ui_ota_ver:        .space 32
 g_ui_ota_src:        .space 24
     .align 4
+g_ota_active_sess:   .word 0
 
     .text

@@ -304,18 +304,9 @@ rep_phase2_boot:
     s32i    a8, a4, BLE_OFF_PRNG
 .Lrpb_prng_ok:
 
-    /* 5. Initial Role-Split Russian OLED UI render (role=2 Repeater) + OTA prompt gate */
-    movi    a4, g_esp_sim_flash_ptr
-    l32i    a4, a4, 0
-    bnez    a4, .Lrpb_no_prompt
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_DISPLAY_TYPE
-    beqz    a8, .Lrpb_no_prompt
-    l8ui    a8, a4, BCFG_OFF_BTN
-    movi    a9, 0xFF
-    beq     a8, a9, .Lrpb_no_prompt
+    /* 5. Initial Role-Split Russian OLED UI render (role=2 Repeater); unattended repeaters do NOT gate OTA on button press */
     movi    a8, g_ui_ota_prompt_en
-    movi    a9, 1
+    movi    a9, 0
     s32i    a9, a8, 0
 .Lrpb_no_prompt:
     movi    a4, g_ui
@@ -931,10 +922,17 @@ app_main:
     s32i    a9, a8, 0
     j       .Lrep_ts_send
 .Lrep_ts_poll:
+    .weak mc_timeserve_poll
     movi    a11, g_rptr_ts_tx_pkt
     beqz    a11, .Lrep_serial_read
     mov     a10, a4
     call8   mc_timesync_poll
+    bnez    a10, .Lrep_ts_send
+    movi    a8, mc_timeserve_poll
+    beqz    a8, .Lrep_serial_read
+    mov     a10, a4
+    movi    a11, g_rptr_ts_tx_pkt
+    callx8  a8
     beqz    a10, .Lrep_serial_read
 .Lrep_ts_send:
     movi    a10, g_rptr_ts_tx_pkt
@@ -950,6 +948,29 @@ app_main:
     s32i    a8, a4, NODE_OFF_TX_COUNT
     .weak   mc_wifi_rt_is_awake
 .Lrep_serial_read:
+    /* Honor remote LoRa/TCP reboot, fw rollback, or OTA commit after reply TX */
+    l16ui   a8, a4, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_REBOOT
+    and     a9, a8, a9
+    bnez    a9, .Lrep_pend_reb
+    movi    a8, g_esp_ota_reboot_req
+    l32i    a9, a8, 0
+    beqz    a9, .Lrep_ser_poll
+    movi    a9, 0
+    s32i    a9, a8, 0
+    j       .Lrep_pend_reb2
+.Lrep_pend_reb:
+    movi    a9, ~NODE_FLAG_REBOOT
+    and     a8, a8, a9
+    s16i    a8, a4, NODE_OFF_FLAGS
+.Lrep_pend_reb2:
+    movi    a8, g_esp_sim_flash_ptr
+    l32i    a8, a8, 0
+    bnez    a8, .Lrep_ser_poll
+    movi    a10, 100
+    call8   hal_delay_ms
+    call8   hal_reboot
+.Lrep_ser_poll:
     call8   hal_serial_read_byte
     bgez    a10, .Lrep_has_serial
     l32i    a8, sp, 4               /* skip waiti if Wi-Fi just processed RX */

@@ -254,8 +254,18 @@ mc_tcp_rx_ip:
     bnei    a13, TCP_ST_LISTEN, .Ltr_me
     mov     a5, a11; j .Ltr_mnx
 .Ltr_me:
-    l16ui   a14, a12, TCP_OFF_RPORT; bne a14, a9, .Ltr_mnx
-    l32i    a14, a12, TCP_OFF_RIP;   bne a14, a8, .Ltr_mnx
+    l16ui   a14, a12, TCP_OFF_RPORT; bne a14, a9, .Ltr_reclaim
+    l32i    a14, a12, TCP_OFF_RIP;   bne a14, a8, .Ltr_reclaim
+    mov     a5, a11; j .Ltr_fd
+.Ltr_reclaim:
+    /* Single-client companion/OTA listener (:5000): fresh SYN reclaims stale socket */
+    l8ui    a14, a12, TCP_OFF_ROLE
+    bnei    a14, TCP_ROLE_COMPANION, .Ltr_mnx
+    l8ui    a14, a3, 47
+    movi    a15, (TCP_FLG_SYN | TCP_FLG_ACK)
+    and     a14, a14, a15
+    bnei    a14, TCP_FLG_SYN, .Ltr_mnx
+    movi    a14, TCP_ST_LISTEN; s8i a14, a12, TCP_OFF_STATE
     mov     a5, a11; j .Ltr_fd
 .Ltr_mnx:
     addi    a12, a12, TCPSOCK_SIZE; addi a11, a11, 1; j .Ltr_m

@@ -718,8 +718,15 @@ mc_timesync_rx_packet:
     call8   mc_timesync_verify_token
     bnei    a10, 1, .Lxtsrx_ret0
 
+    .weak mc_timeserve_on_beacon_heard
     movi    a8, 1; s8i a8, a7, 30
     l32i    a8, a2, NODE_OFF_UPTIME_MS; s32i a8, a7, 32
+    movi    a8, mc_timeserve_on_beacon_heard
+    beqz    a8, 1f
+    mov     a10, a2
+    addi    a11, sp, 19
+    callx8  a8
+1:
     beqi    a4, TIME_MODE_OFF, .Lxtsrx_ret1
 
     mov     a10, a2

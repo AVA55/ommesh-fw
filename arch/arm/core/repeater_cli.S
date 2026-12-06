@@ -7,6 +7,7 @@
 
     .weak mc_v119_cli_ext
     .weak mc_v119_pw_conflict
+    .weak mc_timeserve_cli
 
     .bss
     .align 2
@@ -980,6 +981,23 @@ mc_repeater_cli:
     b       .Lcli_done
 
 .Lchk_time_epoch:
+    /* Gateway TimeServe CLI ("time beacon", "get/set time.{serve,beacon,server}") */
+    ldr     r12, =mc_timeserve_cli
+    cmp     r12, #0
+    beq     1f
+    sub     sp, sp, #8
+    str     r10, [sp, #0]
+    mov     r0, r4
+    mov     r1, r5
+    mov     r2, r6
+    mov     r3, r8
+    blx     r12
+    add     sp, sp, #8
+    cmp     r0, #0
+    beq     1f
+    mov     r9, r0
+    b       .Lcli_done
+1:
     mov     r0, r5
     mov     r1, r6
     ldr     r2, =.Ls_cmd_time_sp

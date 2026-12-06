@@ -33,6 +33,10 @@
 .Lrpk_wifi_en:      .asciz "wifi_enabled="
 .Lrpk_mqtt_iata:    .asciz "mqtt_iata="
 .Lrpk_mqtt_brk:     .asciz "mqtt_brokers="
+.Lrpk_time_sync:    .asciz "time_sync="
+.Lrpk_time_serve:   .asciz "time_serve="
+.Lrpk_time_beacons: .asciz "time_beacons="
+.Lrpk_time_server:  .asciz "time_server="
 
     .weak mc_storage_load_pair_safe
     .weak mc_mcrs_acl_clear
@@ -43,6 +47,9 @@
     .weak mc_timesync_set_mode
     .weak mc_timesync_get_clock_state
     .weak mc_timesync_set_key
+    .weak mc_timeserve_set_enabled
+    .weak mc_timeserve_set_beacons
+    .weak mc_timeserve_set_server
 
     .bss
     .align 4
@@ -368,6 +375,10 @@ mc_repeater_load_mcrs_flash:
     mov a10, a6; movi a11, .Lrpk_wifi_en;   call8 rpk_match_pfx; bnez a10, .Lxrm_k_wen
     mov a10, a6; movi a11, .Lrpk_mqtt_iata; call8 rpk_match_pfx; bnez a10, .Lxrm_k_miata
     mov a10, a6; movi a11, .Lrpk_mqtt_brk;  call8 rpk_match_pfx; bnez a10, .Lxrm_k_mbrk
+    mov a10, a6; movi a11, .Lrpk_time_sync;    call8 rpk_match_pfx; bnez a10, .Lxrm_k_tsync
+    mov a10, a6; movi a11, .Lrpk_time_serve;   call8 rpk_match_pfx; bnez a10, .Lxrm_k_tserve
+    mov a10, a6; movi a11, .Lrpk_time_beacons; call8 rpk_match_pfx; bnez a10, .Lxrm_k_tbeac
+    mov a10, a6; movi a11, .Lrpk_time_server;  call8 rpk_match_pfx; bnez a10, .Lxrm_k_tsrv
     j       .Lxrm_next
 
 .Lxrm_k_name:
@@ -449,7 +460,24 @@ mc_repeater_load_mcrs_flash:
     movi    a11, g_rptr_mqtt_iata; movi a12, 15; call8 rpk_copy_cstr; j .Lxrm_next
 .Lxrm_k_mbrk:
     movi    a11, 1; call8 rpk_parse_scaled
-    movi    a8, g_rptr_mqtt_brokers; s32i a10, a8, 0
+    movi    a8, g_rptr_mqtt_brokers; s32i a10, a8, 0; j .Lxrm_next
+.Lxrm_k_tsync:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, mc_timesync_set_mode; beqz a8, .Lxrm_next; callx8 a8; j .Lxrm_next
+.Lxrm_k_tserve:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, mc_timeserve_set_enabled; beqz a8, .Lxrm_next
+    mov     a11, a10; mov a10, a2; callx8 a8; j .Lxrm_next
+.Lxrm_k_tbeac:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, mc_timeserve_set_beacons; beqz a8, .Lxrm_next; callx8 a8; j .Lxrm_next
+.Lxrm_k_tsrv:
+    movi    a11, 0; movi a12, 63
+1:  bgeu    a11, a12, 2f
+    add     a13, a10, a11; l8ui a13, a13, 0; beqz a13, 2f
+    addi    a11, a11, 1; j 1b
+2:  beqz    a11, .Lxrm_next
+    movi    a8, mc_timeserve_set_server; beqz a8, .Lxrm_next; callx8 a8
 
 .Lxrm_next:
     l32i    a9, sp, 8; s32i a9, sp, 4; j .Lxrm_line

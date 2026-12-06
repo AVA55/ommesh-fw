@@ -197,6 +197,9 @@ g_ui_ota_prompt_en: .word 0
 g_ui_ota_ver:       .space 32
     .globl g_ui_ota_src
 g_ui_ota_src:       .space 24
+    .balign 4
+    .globl g_ota_active_sess
+g_ota_active_sess:  .word 0
 
 /* ============================================================================
  * mc_ota_init(OtaSession *s, const OtaTargetVtable *vt, void *ctx)
@@ -240,5 +243,26 @@ mc_ota_init:
     la   t0, g_ui_ota_total;    sw zero, 0(t0)
     la   t0, g_ui_ota_err;      sw zero, 0(t0)
     la   t0, g_ui_ota_ver;      sb zero, 0(t0)
+    la   t0, g_ota_active_sess; sw a0, 0(t0)
     ret
     .size mc_ota_init, .-mc_ota_init
+
+/* u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) */
+    .section .text.mc_ota_dispatch_active, "ax", @progbits
+    .balign 4
+    .globl mc_ota_dispatch_active
+    .type mc_ota_dispatch_active, @function
+mc_ota_dispatch_active:
+    la   t0, g_ota_active_sess
+    lw   t0, 0(t0)
+    beqz t0, 1f
+    mv   a5, a4
+    mv   a4, a3
+    mv   a3, a2
+    mv   a2, a1
+    mv   a1, a0
+    mv   a0, t0
+    tail mc_ota_handle_req
+1:  li   a0, 0
+    ret
+    .size mc_ota_dispatch_active, .-mc_ota_dispatch_active

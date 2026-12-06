@@ -197,6 +197,7 @@ mc_timesync_apply:
  * ============================================================================ */
     .weak mc_companion_find_pub_by_prefix6
     .weak hal_rng_fill
+    .weak mc_timeserve_on_beacon_heard
 
 #include "proto_consts.inc"
 /* Gateway slot (112B):
@@ -732,6 +733,13 @@ mc_timesync_rx_packet:
     strb    r0, [r9, #30]           /* beacon_heard = 1 */
     ldr     r0, [r4, #NODE_OFF_UPTIME_MS]
     str     r0, [r9, #32]           /* beacon_at_ms */
+    ldr     r12, =mc_timeserve_on_beacon_heard
+    cmp     r12, #0
+    beq     1f
+    mov     r0, r4
+    add     r1, sp, #19
+    blx     r12
+1:
 
     cmp     r8, #TIME_MODE_OFF
     beq     .Ltsrx_ret1

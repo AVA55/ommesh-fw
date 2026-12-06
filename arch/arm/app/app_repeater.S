@@ -804,21 +804,10 @@ app_main:
     ldr     r0, =.Ls_disp_rptr
     movs    r1, #13
     bl      hal_display_status
-    /* Enable interactive OTA confirmation prompt on real display+button boards (not headless QEMU sim) */
-    ldr     r0, =g_nrf_sim_flash_ptr
-    ldr     r0, [r0]
-    cmp     r0, #0
-    bne     1f
-    ldrb    r0, [r5, #BCFG_DISP_TYPE]
-    cmp     r0, #0
-    beq     1f
-    ldrb    r0, [r5, #BCFG_BTN_PIN]
-    cmp     r0, #0xFF
-    beq     1f
+    /* Unattended repeaters do NOT gate signed/admin OTA on a physical button press */
     ldr     r0, =g_ui_ota_prompt_en
-    movs    r1, #1
+    movs    r1, #0
     str     r1, [r0]
-1:
     ldr     r0, =g_rptr_screen_dirty
     movs    r1, #1
     strb    r1, [r0]
@@ -1320,13 +1309,21 @@ app_main:
     bl      hal_serial_write
 
 .Lrptr_chk_reboot:
-    /* Transmit pending TimeSync ANON_REQ (from CLI "time sync" or auto mode) */
+    /* Transmit pending TimeSync ANON_REQ or TimeServe beacon/RESPONSE */
+    .weak mc_timeserve_poll
     ldr     r1, =g_rptr_ts_tx_ready
     ldr     r0, [r1]
     cbnz    r0, 1f
     mov     r0, r4
     ldr     r1, =g_rptr_ts_tx_pkt
     bl      mc_timesync_poll
+    cbnz    r0, 3f
+    ldr     r12, =mc_timeserve_poll
+    cmp     r12, #0
+    beq     2f
+    mov     r0, r4
+    ldr     r1, =g_rptr_ts_tx_pkt
+    blx     r12
     cbz     r0, 2f
     b       3f
 1:  movs    r0, #0
@@ -1340,10 +1337,16 @@ app_main:
     mov     r0, r6
     bl      _rptr_refresh_ui
 4:
+    ldr     r0, =g_ota_apply_len
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     5f
+    bl      _app_apply_ota_if_ready
+5:
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     tst     r0, #0x0200
     beq     .Lrptr_sleep
-    movs    r0, #50
+    movs    r0, #100
     bl      hal_delay_ms
     bl      hal_reboot
 

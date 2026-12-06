@@ -23,6 +23,9 @@
 .weak mc_timesync_set_mode
 .weak mc_timesync_get_clock_state
 .weak mc_timesync_set_key
+.weak mc_timeserve_set_enabled
+.weak mc_timeserve_set_beacons
+.weak mc_timeserve_set_server
 
 .section .rodata.rptr_mcrs, "a", @progbits
 .Lrpk_name:         .asciz "name="
@@ -41,6 +44,10 @@
 .Lrpk_fttl:         .asciz "flood_ttl="
 .Lrpk_ota_root:     .asciz "ota_root="
 .Lrpk_ota_owner:    .asciz "ota_owner="
+.Lrpk_time_sync:    .asciz "time_sync="
+.Lrpk_time_serve:   .asciz "time_serve="
+.Lrpk_time_beacons: .asciz "time_beacons="
+.Lrpk_time_server:  .asciz "time_server="
 
 .section .bss.rptr_ota_pol, "aw", @nobits
 .balign 4
@@ -206,6 +213,10 @@ mc_repeater_load_mcrs_flash:
     la      a1, .Lrpk_fttl;      call .Lrvr_pfx; bnez a0, .Lrvr_k_fttl
     la      a1, .Lrpk_ota_root;  call .Lrvr_pfx; bnez a0, .Lrvr_k_root
     la      a1, .Lrpk_ota_owner; call .Lrvr_pfx; bnez a0, .Lrvr_k_otaown
+    la      a1, .Lrpk_time_sync;    call .Lrvr_pfx; bnez a0, .Lrvr_k_tsync
+    la      a1, .Lrpk_time_serve;   call .Lrvr_pfx; bnez a0, .Lrvr_k_tserve
+    la      a1, .Lrpk_time_beacons; call .Lrvr_pfx; bnez a0, .Lrvr_k_tbeac
+    la      a1, .Lrpk_time_server;  call .Lrvr_pfx; bnez a0, .Lrvr_k_tsrv
     j       .Lrvr_next
 
 .Lrvr_k_name:
@@ -285,6 +296,27 @@ mc_repeater_load_mcrs_flash:
 .Lrvr_k_otaown:
     la      a1, g_rptr_ota_owners; call .Lrvr_fps
     la      t0, g_rptr_ota_policy; sw a0, 12(t0)
+    j       .Lrvr_next
+.Lrvr_k_tsync:
+    li      a1, 1; call .Lrvr_scaled
+    la      t0, mc_timesync_set_mode; beqz t0, .Lrvr_next; jalr ra, t0, 0
+    j       .Lrvr_next
+.Lrvr_k_tserve:
+    li      a1, 1; call .Lrvr_scaled
+    la      t0, mc_timeserve_set_enabled; beqz t0, .Lrvr_next
+    mv      a1, a0; mv a0, s0; jalr ra, t0, 0
+    j       .Lrvr_next
+.Lrvr_k_tbeac:
+    li      a1, 1; call .Lrvr_scaled
+    la      t0, mc_timeserve_set_beacons; beqz t0, .Lrvr_next; jalr ra, t0, 0
+    j       .Lrvr_next
+.Lrvr_k_tsrv:
+    li      a1, 0; li t1, 63
+1:  bgeu    a1, t1, 2f
+    add     t2, a0, a1; lbu t2, 0(t2); beqz t2, 2f
+    addi    a1, a1, 1; j 1b
+2:  beqz    a1, .Lrvr_next
+    la      t0, mc_timeserve_set_server; beqz t0, .Lrvr_next; jalr ra, t0, 0
 
 .Lrvr_next:
     mv      s5, s6

@@ -13,6 +13,7 @@
 
 .weak mc_v119_cli_ext
 .weak mc_v119_pw_conflict
+.weak mc_timeserve_cli
 
 .equ NODE_FLAG_ADVERT_PENDING,  0x0100
 .equ NODE_FLAG_REBOOT_PENDING,  0x0200
@@ -1226,6 +1227,19 @@ mc_repeater_cli:
     j       .Lcli_ret
 
 .Lchk_time_epoch:
+    /* Gateway TimeServe CLI ("time beacon", "get/set time.{serve,beacon,server}") */
+    la      t0, mc_timeserve_cli
+    beqz    t0, 1f
+    mv      a0, s0
+    mv      a1, s1
+    mv      a2, s2
+    mv      a3, s3
+    mv      a4, s5
+    jalr    ra, t0, 0
+    beqz    a0, 1f
+    mv      s4, a0
+    j       .Lcli_ret
+1:
     la      a0, .Lcmd_time_sp
     call    .Lcli_prefix
     beqz    a0, .Lchk_get_tsync

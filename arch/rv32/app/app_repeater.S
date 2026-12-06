@@ -1435,10 +1435,17 @@ app_main:
     sw      zero, 0(t0)
     j       .Lrep_ts_tx
 .Lrep_ts_poll:
+    .weak mc_timeserve_poll
     la      a1, g_rptr_ts_tx_pkt
     beqz    a1, .Lrep_chk_flags_word
     mv      a0, s0
     call    mc_timesync_poll
+    bnez    a0, .Lrep_ts_tx
+    la      t0, mc_timeserve_poll
+    beqz    t0, .Lrep_chk_flags_word
+    mv      a0, s0
+    la      a1, g_rptr_ts_tx_pkt
+    jalr    ra, t0, 0
     beqz    a0, .Lrep_chk_flags_word
 .Lrep_ts_tx:
     la      a0, g_rptr_ts_tx_pkt
@@ -1508,10 +1515,22 @@ app_main:
     call    lr2021_set_rx
 
 .Lrep_chk_reb:
+    la      t0, g_esp_ota_reboot_req
+    lw      t1, 0(t0)
+    beqz    t1, .Lrep_chk_reb_flg
+    sw      zero, 0(t0)
+    la      t0, g_esp_sim_flash_ptr
+    lw      t1, 0(t0)
+    bnez    t1, .Lrep_loop
+    li      a0, 100
+    call    hal_delay_ms
+    call    hal_reboot
+    j       .Lrep_loop
+.Lrep_chk_reb_flg:
     lhu     s5, NODE_OFF_FLAGS(s0)
     andi    t0, s5, NODE_FLAG_REBOOT_PENDING
     beqz    t0, .Lrep_loop
-    li      a0, 50
+    li      a0, 100
     call    hal_delay_ms
     call    hal_reboot
     j       .Lrep_loop

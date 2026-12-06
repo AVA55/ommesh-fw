@@ -944,6 +944,29 @@ mc_ota_init:
     movi    a7, g_ui_ota_total;    s32i a6, a7, 0
     movi    a7, g_ui_ota_err;      s32i a6, a7, 0
     movi    a7, g_ui_ota_ver;      s8i  a6, a7, 0
+    movi    a7, g_ota_active_sess; s32i a2, a7, 0
 
     retw.n
     .size mc_ota_init, .-mc_ota_init
+
+/* u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) */
+    .align 4
+    .literal_position
+    .global mc_ota_dispatch_active
+    .type mc_ota_dispatch_active, @function
+mc_ota_dispatch_active:
+    entry   sp, 32
+    movi    a8, g_ota_active_sess
+    l32i    a10, a8, 0
+    beqz    a10, 1f
+    mov     a11, a2
+    mov     a12, a3
+    mov     a13, a4
+    mov     a14, a5
+    mov     a15, a6
+    call8   mc_ota_handle_req
+    mov     a2, a10
+    retw.n
+1:  movi    a2, 0
+    retw.n
+    .size mc_ota_dispatch_active, .-mc_ota_dispatch_active

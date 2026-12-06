@@ -708,8 +708,15 @@ mc_timesync_rx_packet:
     li      t0, 1
     bne     a0, t0, .Ltsrx_ret0
 
+.weak mc_timeserve_on_beacon_heard
     li      t0, 1; sb t0, 30(s5)
     lw      t0, NODE_OFF_UPTIME_MS(s0); sw t0, 32(s5)
+    la      t0, mc_timeserve_on_beacon_heard
+    beqz    t0, 1f
+    mv      a0, s0
+    addi    a1, sp, 19
+    jalr    ra, t0, 0
+1:
     li      t0, TIME_MODE_OFF
     beq     s2, t0, .Ltsrx_ret1
 

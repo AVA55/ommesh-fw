@@ -234,6 +234,7 @@ mc_advert_build_packet:
     moveq   r3, #0
 
     /* Call mc_advert_encode_data(role, lat, lon, has_loc, name, name_len, &app_data) */
+    .weak mc_timeserve_is_serving
     ldrb    r0, [r4, #NODE_OFF_ROLE]
     str     r6, [sp, #0]            /* name */
     str     r7, [sp, #4]            /* name_len */
@@ -241,6 +242,55 @@ mc_advert_build_packet:
     str     r8, [sp, #8]            /* out32 */
     bl      mc_advert_encode_data
     mov     r9, r0                  /* r9 = app_len */
+
+    /* If repeater is serving network time, splice FEAT1_TIME_SERVER (0x4000) into app_data */
+    ldrb    r0, [r4, #NODE_OFF_ROLE]
+    cmp     r0, #MC_ADV_TYPE_REPEATER
+    bne     .Lab_no_tsrv
+    ldr     r12, =mc_timeserve_is_serving
+    cmp     r12, #0
+    beq     .Lab_no_tsrv
+    blx     r12
+    cbz     r0, .Lab_no_tsrv
+    ldrb    r0, [r8, #0]            /* flags */
+    movs    r1, #1                  /* ins = 1 or 9 */
+    tst     r0, #MC_ADV_LATLON_MASK
+    it      ne
+    movne   r1, #9
+    subs    r2, r9, r1              /* tail_len = app_len - ins */
+    rsb     r3, r1, #30             /* max_tail = 32 - (ins + 2) */
+    cmp     r2, r3
+    bls     1f
+    mov     r2, r3
+2:  cbz     r2, 1f
+    adds    r6, r1, r2
+    ldrb    r7, [r8, r6]
+    and     r7, r7, #0xC0
+    cmp     r7, #0x80
+    bne     1f
+    subs    r2, r2, #1
+    b       2b
+1:  /* Shift tail right by 2 bytes backwards */
+    mov     r3, r2
+3:  cbz     r3, 4f
+    subs    r3, r3, #1
+    adds    r6, r1, r3
+    ldrb    r7, [r8, r6]
+    adds    r6, r6, #2
+    strb    r7, [r8, r6]
+    b       3b
+4:  movs    r6, #0x00
+    strb    r6, [r8, r1]
+    adds    r6, r1, #1
+    movs    r7, #0x40               /* FEAT1_TIME_SERVER = 0x4000 LE */
+    strb    r7, [r8, r6]
+    orr     r0, r0, #MC_ADV_FEAT1_MASK
+    cbnz    r2, 5f
+    bic     r0, r0, #MC_ADV_NAME_MASK
+5:  strb    r0, [r8, #0]
+    adds    r9, r1, r2
+    adds    r9, r9, #2
+.Lab_no_tsrv:
 
     /* Build sign msg at sp+48: pub_key(32) || rtc_sec(4 LE) || app_data(app_len)
      * Also copy pub_key & rtc_sec into pkt->payload[0..35] */

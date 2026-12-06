@@ -12,6 +12,7 @@
     .weak mc_wifi_rt_cli
     .weak mc_v119_cli_ext
     .weak mc_v119_pw_conflict
+    .weak mc_timeserve_cli
     .bss
     .align 4
     .global g_owner_info
@@ -1402,6 +1403,14 @@ mc_repeater_cli:
     mov     a2, a10; retw.n
 
 .Lcli_chk_time_ep:
+    /* Gateway TimeServe CLI ("time beacon", "get/set time.{serve,beacon,server}") */
+    movi    a8, mc_timeserve_cli
+    beqz    a8, 1f
+    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5; mov a14, a6
+    callx8  a8
+    beqz    a10, 1f
+    mov     a2, a10; retw.n
+1:
     mov     a10, a3; mov a11, a4; movi a12, .Lstr_time_sp
     call8   cli_prefix
     beqz    a10, .Lcli_chk_gts

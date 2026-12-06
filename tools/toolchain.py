@@ -281,7 +281,8 @@ def collect_board_sources(board: str, role: str):
     arch = cfg["arch"]
     arch_dir = ROOT / "arch" / arch
     srcs = []
-    for sub in ("crypto", "core", "ota", "ble", "proto", "net", "hal"):
+    subs = ("crypto", "core", "ota", "ble", "proto", "hal") if arch == "arm" else ("crypto", "core", "ota", "ble", "proto", "net", "hal")
+    for sub in subs:
         srcs.extend(list_arch_sources(arch, sub))
     radio_file = arch_dir / "radio" / f"{cfg['radio']}.S"
     if radio_file.exists():

@@ -12,6 +12,7 @@
  *   mc_wifi_rt_get_ip(void) -> u32 (NBO IPv4)
  *   mc_wifi_rt_get_state(void) -> u32 (WIFI_ST_*)
  * ============================================================================ */
+#include "meshcore_consts.inc"
 #include "wifi_consts.inc"
 
     .weak hal_wifi_read_mac
@@ -22,6 +23,7 @@
     .weak hal_wifi_tx_raw
     .weak hal_wifi_deinit
     .weak hal_wifi_diag
+    .weak mc_ota_dispatch_active
 
     .section .bss.wifi_runtime, "aw", @nobits
     .balign 4
@@ -35,13 +37,18 @@ g_wifi_rx802:   .space 1600
 g_wifi_tx802:   .space 1600
 g_wifi_eth_rx:  .space 1536
 g_wifi_eth_tx:  .space 1536
-g_wifi_app_rx:  .space 512
+g_wifi_app_rx:  .space 1536
 g_wifi_app_tx:  .space 512
 g_wifi_active:  .space 4
     .globl g_wifi_rx_cnt
 g_wifi_rx_cnt:  .space 4
     .globl g_wifi_tx_cnt
 g_wifi_tx_cnt:  .space 4
+g_wifi_dns_ms:  .space 4
+g_wifi_tf_rx:   .space 512
+g_wifi_tf_host: .space 64
+g_wifi_comp_rx: .space 512
+g_wifi_comp_rx_len: .space 4
 
     .section .text.mc_wifi_rt_start_sta, "ax", @progbits
     .globl mc_wifi_rt_start_sta
@@ -307,7 +314,43 @@ mc_wifi_rt_poll:
     li      t1, DHCP_ST_DISCOVER
     beq     t0, t1, .Lwrp_dhcp_d
     li      t1, DHCP_ST_REQUEST
+    beq     t0, t1, .Lwrp_dhcp_r
+    li      t1, DHCP_ST_BOUND
     bne     t0, t1, .Lwrp_rx
+    /* DHCP bound -> resolve GW ARP + DNS (nw.ommesh.ru) if needed, then poll HTTP TimeFetch */
+    lw      a1, NET_OFF_GW(t2)
+    beqz    a1, .Lwrp_chk_dns
+    mv      a0, t2
+    call    mc_net_arp_lookup
+    beqz    a0, .Lwrp_need_gwarp
+.Lwrp_chk_dns:
+    la      t2, g_wifi_net
+    lw      t0, NET_OFF_DNS_RESULT(t2)
+    beqz    t0, .Lwrp_need_dns
+    mv      a0, s0
+    call    _wrt_tf_poll
+    j       .Lwrp_rx
+.Lwrp_need_gwarp:
+    la      t3, g_wifi_dns_ms; lw t0, 0(t3); sub t0, s0, t0
+    li      t1, 2000; bltu t0, t1, .Lwrp_rx
+    sw      s0, 0(t3)
+    la      a0, g_wifi_net; lw a1, NET_OFF_GW(a0); la a2, g_wifi_eth_tx
+    call    mc_net_build_arp_req
+    j       .Lwrp_tx_eth
+.Lwrp_need_dns:
+    la      t3, g_wifi_dns_ms; lw t0, 0(t3); sub t0, s0, t0
+    li      t1, 2000; bltu t0, t1, .Lwrp_rx
+    sw      s0, 0(t3)
+    la      a0, g_wifi_net; la a1, .Lwrt_om_host; li a2, 12; la a3, g_wifi_eth_tx
+    call    mc_net_build_dns
+.Lwrp_tx_eth:
+    beqz    a0, .Lwrp_rx
+    mv      a2, a0; mv a0, s1; la a1, g_wifi_eth_tx; la a3, g_wifi_tx802; li a4, 1600
+    call    mc_wifi_wrap_data
+    beqz    a0, .Lwrp_rx
+    mv      a1, a0; la a0, g_wifi_tx802; call hal_wifi_tx_raw
+    j       .Lwrp_rx
+.Lwrp_dhcp_r:
     li      a1, DHCP_MSG_REQUEST
     j       .Lwrp_dhcp_tx
 .Lwrp_dhcp_d:
@@ -403,7 +446,26 @@ mc_wifi_rt_poll:
     call    mc_net_rx_eth
     addi    sp, sp, 16
     mv      s2, a0
-
+    /* For TCP :5000 app data, let _wrt_comp_rx piggyback ACK on its PSH+ACK reply */
+    li      t0, 1
+    bne     s2, t0, .Lwrp_tx_eth2
+    la      t0, g_wifi_app
+    lbu     t1, WAPP_OFF_COMP_LISTEN_SOCK(t0)
+    lw      t2, 16(sp)
+    bne     t1, t2, .Lwrp_tx_eth2
+    mv      a0, t2
+    la      a1, g_wifi_app_rx
+    lw      a2, 12(sp)
+    call    _wrt_comp_rx
+    bnez    a0, .Lwrp_ret_ev
+    lw      a2, 8(sp)
+    beqz    a2, .Lwrp_ret_ev
+    mv      a0, s1; la a1, g_wifi_eth_tx; la a3, g_wifi_tx802; li a4, 1600
+    call    mc_wifi_wrap_data
+    beqz    a0, .Lwrp_ret_ev
+    mv      a1, a0; la a0, g_wifi_tx802; call hal_wifi_tx_raw
+    j       .Lwrp_ret_ev
+.Lwrp_tx_eth2:
     /* Wrap & send any Ethernet TX reply (ARP/ICMP/DHCP/TCP ACK) */
     lw      a2, 8(sp)
     beqz    a2, .Lwrp_app
@@ -418,10 +480,43 @@ mc_wifi_rt_poll:
     call    hal_wifi_tx_raw
 
 .Lwrp_app:
-    /* If TCP app data arrived on HTTP OTA socket -> handle OTA HTTP */
+    /* If TCP close/RST -> re-open companion/OTA port 5000 listener */
+    li      t0, 2
+    bne     s2, t0, .Lwrp_app_d
+    la      t0, g_wifi_app
+    lbu     t1, WAPP_OFF_COMP_LISTEN_SOCK(t0)
+    lw      t2, 16(sp)
+    bne     t1, t2, .Lwrp_ret_ev
+    la      t1, g_wifi_comp_rx_len; sw zero, 0(t1)
+    la      a0, g_wifi_net; li a1, TCP_PORT_COMPANION; li a2, TCP_ROLE_COMPANION
+    call    mc_tcp_listen
+    la      t0, g_wifi_app; sb a0, WAPP_OFF_COMP_LISTEN_SOCK(t0)
+    j       .Lwrp_ret_ev
+.Lwrp_app_d:
+    /* If TCP app data arrived -> dispatch TimeFetch, TCP :5000 OTA, or HTTP OTA socket */
     li      t0, 1
     bne     s2, t0, .Lwrp_ret_ev
     la      t0, g_wifi_app
+    lbu     t1, WAPP_OFF_TF_STATE(t0)
+    li      t2, 3
+    bne     t1, t2, .Lwrp_app_comp
+    lbu     t1, WAPP_OFF_TF_SOCK(t0)
+    lw      t2, 16(sp)
+    bne     t1, t2, .Lwrp_app_comp
+    la      a0, g_wifi_app_rx
+    lw      a1, 12(sp)
+    call    _wrt_tf_rx
+    j       .Lwrp_ret_ev
+.Lwrp_app_comp:
+    lbu     t1, WAPP_OFF_COMP_LISTEN_SOCK(t0)
+    lw      t2, 16(sp)
+    bne     t1, t2, .Lwrp_app_ota
+    mv      a0, t2
+    la      a1, g_wifi_app_rx
+    lw      a2, 12(sp)
+    call    _wrt_comp_rx
+    j       .Lwrp_ret_ev
+.Lwrp_app_ota:
     lbu     t1, WAPP_OFF_OTA_SOCK(t0)
     lw      t2, 16(sp)
     bne     t1, t2, .Lwrp_ret_ev
@@ -488,6 +583,440 @@ mc_wifi_rt_get_state:
     .type mc_wifi_rt_set_node, @function
 mc_wifi_rt_set_node:
     ret
+
+/* ============================================================================
+ * HTTP TimeFetch Client Transport (Tri-ISA Parity with ARM & Xtensa)
+ * ============================================================================ */
+    .section .rodata.wifi_tf, "a", @progbits
+.Lwrt_om_host:
+    .asciz "nw.ommesh.ru"
+
+    .section .text.mc_wifi_rt_timefetch, "ax", @progbits
+    .globl mc_wifi_rt_timefetch_online
+    .type mc_wifi_rt_timefetch_online, @function
+mc_wifi_rt_timefetch_online:
+    la      t0, g_wifi_active; lw t0, 0(t0); beqz t0, .Ltfon_0
+    la      t0, g_wifi_mac; lbu t0, WIFI_OFF_STATE(t0)
+    li      t1, WIFI_ST_CONNECTED; bne t0, t1, .Ltfon_0
+    la      t0, g_wifi_net; lbu t1, NET_OFF_DHCP_STATE(t0)
+    li      t2, DHCP_ST_BOUND; bne t1, t2, .Ltfon_0
+    lw      t1, NET_OFF_DNS_RESULT(t0); beqz t1, .Ltfon_0
+    li      a0, 1; ret
+.Ltfon_0:
+    li      a0, 0; ret
+    .size mc_wifi_rt_timefetch_online, .-mc_wifi_rt_timefetch_online
+
+    .globl mc_wifi_rt_timefetch_start
+    .type mc_wifi_rt_timefetch_start, @function
+mc_wifi_rt_timefetch_start:
+    /* a0=nonce8, a1=server_cstr -> 1 ok, 0 busy/offline */
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    mv      s0, a0
+    mv      s1, a1
+    call    mc_wifi_rt_timefetch_online
+    beqz    a0, .Ltfs_no
+    la      t0, g_wifi_app
+    lbu     t1, WAPP_OFF_TF_STATE(t0)
+    bnez    t1, .Ltfs_no
+    li      t1, 0
+    li      t2, 8
+1:  add     t3, s0, t1; lbu t3, 0(t3)
+    addi    t4, t1, WAPP_OFF_TF_NONCE; add t4, t0, t4; sb t3, 0(t4)
+    addi    t1, t1, 1; bltu t1, t2, 1b
+
+    la      t5, g_wifi_tf_host
+    li      t6, TCP_PORT_HTTP
+    li      t1, 0
+    beqz    s1, .Ltfs_def_h
+2:  li      t2, 63; bgeu t1, t2, .Ltfs_h_end
+    add     t3, s1, t1; lbu t4, 0(t3)
+    beqz    t4, .Ltfs_h_end
+    li      t2, ':'; beq t4, t2, .Ltfs_port
+    add     t2, t5, t1; sb t4, 0(t2)
+    addi    t1, t1, 1; j 2b
+.Ltfs_port:
+    add     t2, t5, t1; sb zero, 0(t2)
+    addi    t3, t3, 1
+    li      a2, 0
+    li      a3, 10
+3:  lbu     t4, 0(t3)
+    addi    t4, t4, -'0'
+    bgeu    t4, a3, 4f
+    mul     a2, a2, a3
+    add     a2, a2, t4
+    addi    t3, t3, 1; j 3b
+4:  beqz    a2, .Ltfs_chk_h
+    li      a3, 65535; bgtu a2, a3, .Ltfs_chk_h
+    mv      t6, a2
+    j       .Ltfs_chk_h
+.Ltfs_h_end:
+    add     t2, t5, t1; sb zero, 0(t2)
+.Ltfs_chk_h:
+    bnez    t1, .Ltfs_go
+.Ltfs_def_h:
+    la      t2, .Lwrt_om_host
+5:  lbu     t3, 0(t2); sb t3, 0(t5); addi t2, t2, 1; addi t5, t5, 1; bnez t3, 5b
+.Ltfs_go:
+    la      t1, g_wifi_net; lw t1, NET_OFF_DNS_RESULT(t1)
+    sw      t1, WAPP_OFF_TF_IP(t0)
+    sw      t6, WAPP_OFF_TF_PORT(t0)
+    li      t1, 0xFF; sb t1, WAPP_OFF_TF_SOCK(t0)
+    sh      zero, WAPP_OFF_TF_RX_LEN(t0)
+    sw      zero, WAPP_OFF_TF_START_MS(t0)
+    li      t1, 1; sb t1, WAPP_OFF_TF_STATE(t0)
+    li      a0, 1
+    j       .Ltfs_ret
+.Ltfs_no:
+    li      a0, 0
+.Ltfs_ret:
+    lw      s1, 20(sp); lw s0, 24(sp); lw ra, 28(sp)
+    addi    sp, sp, 32
+    ret
+    .size mc_wifi_rt_timefetch_start, .-mc_wifi_rt_timefetch_start
+
+    .globl mc_wifi_rt_timefetch_take
+    .type mc_wifi_rt_timefetch_take, @function
+mc_wifi_rt_timefetch_take:
+    la      t0, g_wifi_app
+    lbu     t1, WAPP_OFF_TF_STATE(t0)
+    li      t2, 4; beq t1, t2, .Ltft_ok
+    li      t2, 5; beq t1, t2, .Ltft_err
+    li      a0, 0; ret
+.Ltft_ok:
+    li      t1, 0; li t2, 8
+1:  addi    t3, t1, WAPP_OFF_TF_NONCE; add t3, t0, t3; lbu t3, 0(t3)
+    add     t4, a0, t1; sb t3, 0(t4)
+    addi    t1, t1, 1; bltu t1, t2, 1b
+    li      t1, 0; li t2, 85
+2:  addi    t3, t1, WAPP_OFF_TF_TOKEN; add t3, t0, t3; lbu t3, 0(t3)
+    add     t4, a1, t1; sb t3, 0(t4)
+    addi    t1, t1, 1; bltu t1, t2, 2b
+    sb      zero, WAPP_OFF_TF_STATE(t0)
+    li      a0, 1; ret
+.Ltft_err:
+    li      t1, 0; li t2, 8
+3:  addi    t3, t1, WAPP_OFF_TF_NONCE; add t3, t0, t3; lbu t3, 0(t3)
+    add     t4, a0, t1; sb t3, 0(t4)
+    addi    t1, t1, 1; bltu t1, t2, 3b
+    sb      zero, WAPP_OFF_TF_STATE(t0)
+    li      a0, -1; ret
+    .size mc_wifi_rt_timefetch_take, .-mc_wifi_rt_timefetch_take
+
+    .type _wrt_tf_poll, @function
+_wrt_tf_poll:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    sw      s2, 16(sp)
+    mv      s0, a0                          /* now_ms */
+    la      s1, g_wifi_app
+    lbu     t0, WAPP_OFF_TF_STATE(s1)
+    li      t1, 1; beq t0, t1, .Ltfp_start
+    li      t1, 2; beq t0, t1, .Ltfp_conn
+    li      t1, 3; beq t0, t1, .Ltfp_wait
+    j       .Ltfp_ret0
+
+.Ltfp_start:
+    la      a0, g_wifi_net
+    lw      a1, WAPP_OFF_TF_IP(s1)
+    lw      a2, WAPP_OFF_TF_PORT(s1)
+    li      a3, TCP_ROLE_TIMEFETCH
+    la      a4, g_wifi_eth_tx
+    mv      a5, sp
+    call    mc_tcp_connect
+    bltz    a0, .Ltfp_fail
+    sb      a0, WAPP_OFF_TF_SOCK(s1)
+    sw      s0, WAPP_OFF_TF_START_MS(s1)
+    sh      zero, WAPP_OFF_TF_RX_LEN(s1)
+    li      t0, 2; sb t0, WAPP_OFF_TF_STATE(s1)
+    lw      a2, 0(sp); beqz a2, .Ltfp_ret0
+    la      a0, g_wifi_mac; la a1, g_wifi_eth_tx; la a3, g_wifi_tx802; li a4, 1600
+    call    mc_wifi_wrap_data
+    beqz    a0, .Ltfp_ret0
+    mv      a1, a0; la a0, g_wifi_tx802; call hal_wifi_tx_raw
+    li      a0, 1; j .Ltfp_exit
+
+.Ltfp_conn:
+    lw      t0, WAPP_OFF_TF_START_MS(s1); sub t0, s0, t0
+    li      t1, 8000; bgeu t0, t1, .Ltfp_to
+    lbu     s2, WAPP_OFF_TF_SOCK(s1)
+    slli    t0, s2, 6; addi t0, t0, NET_OFF_SOCKS; la t1, g_wifi_net; add t0, t1, t0
+    lbu     t1, TCP_OFF_STATE(t0)
+    beqz    t1, .Ltfp_fail
+    li      t2, TCP_ST_ESTABLISHED; bne t1, t2, .Ltfp_ret0
+    la      a1, g_wifi_tf_host; li a2, 0
+1:  add     t0, a1, a2; lbu t0, 0(t0); beqz t0, 2f; addi a2, a2, 1; j 1b
+2:  addi    a0, s1, WAPP_OFF_TF_NONCE
+    la      a3, g_wifi_app_tx
+    call    mc_wapp_timefetch_build_req
+    mv      a3, a0
+    la      a0, g_wifi_net; mv a1, s2; la a2, g_wifi_app_tx; la a4, g_wifi_eth_tx
+    call    mc_tcp_send
+    li      t0, 3; sb t0, WAPP_OFF_TF_STATE(s1)
+    beqz    a0, .Ltfp_ret0
+    mv      a2, a0; la a0, g_wifi_mac; la a1, g_wifi_eth_tx; la a3, g_wifi_tx802; li a4, 1600
+    call    mc_wifi_wrap_data
+    beqz    a0, .Ltfp_ret0
+    mv      a1, a0; la a0, g_wifi_tx802; call hal_wifi_tx_raw
+    li      a0, 1; j .Ltfp_exit
+
+.Ltfp_wait:
+    lw      t0, WAPP_OFF_TF_START_MS(s1); sub t0, s0, t0
+    li      t1, 8000; bgeu t0, t1, .Ltfp_to
+    lbu     s2, WAPP_OFF_TF_SOCK(s1)
+    slli    t0, s2, 6; addi t0, t0, NET_OFF_SOCKS; la t1, g_wifi_net; add t0, t1, t0
+    lbu     t1, TCP_OFF_STATE(t0)
+    bnez    t1, .Ltfp_ret0
+    la      a0, g_wifi_tf_rx
+    lhu     a1, WAPP_OFF_TF_RX_LEN(s1)
+    addi    a2, s1, WAPP_OFF_TF_TOKEN
+    call    mc_wapp_timefetch_parse_rsp
+    li      t0, 85; bne a0, t0, .Ltfp_fail
+    li      t0, 4; sb t0, WAPP_OFF_TF_STATE(s1)
+    j       .Ltfp_ret0
+
+.Ltfp_to:
+    lbu     s2, WAPP_OFF_TF_SOCK(s1)
+    li      t0, TCPSOCK_MAX; bgeu s2, t0, .Ltfp_fail
+    slli    t0, s2, 6; addi t0, t0, NET_OFF_SOCKS; la t1, g_wifi_net; add t0, t1, t0
+    sb      zero, TCP_OFF_STATE(t0)
+.Ltfp_fail:
+    li      t0, 5; sb t0, WAPP_OFF_TF_STATE(s1)
+.Ltfp_ret0:
+    li      a0, 0
+.Ltfp_exit:
+    lw      s2, 16(sp); lw s1, 20(sp); lw s0, 24(sp); lw ra, 28(sp)
+    addi    sp, sp, 32
+    ret
+
+    .type _wrt_tf_rx, @function
+_wrt_tf_rx:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    la      s0, g_wifi_app
+    lhu     t0, WAPP_OFF_TF_RX_LEN(s0)
+    li      t1, 512
+    la      t2, g_wifi_tf_rx
+    li      t3, 0
+1:  bgeu    t3, a1, 2f
+    bgeu    t0, t1, 2f
+    add     t4, a0, t3; lbu t4, 0(t4)
+    add     t5, t2, t0; sb t4, 0(t5)
+    addi    t0, t0, 1; addi t3, t3, 1; j 1b
+2:  sh      t0, WAPP_OFF_TF_RX_LEN(s0)
+    mv      a0, t2; mv a1, t0; addi a2, s0, WAPP_OFF_TF_TOKEN
+    call    mc_wapp_timefetch_parse_rsp
+    li      t0, 85; bne a0, t0, 3f
+    lbu     s1, WAPP_OFF_TF_SOCK(s0)
+    li      t0, TCPSOCK_MAX; bgeu s1, t0, 4f
+    slli    t0, s1, 6; addi t0, t0, NET_OFF_SOCKS; la t1, g_wifi_net; add t0, t1, t0
+    lbu     t1, TCP_OFF_STATE(t0)
+    li      t2, TCP_ST_ESTABLISHED; bne t1, t2, 5f
+    la      a0, g_wifi_net; mv a1, s1; la a2, g_wifi_eth_tx
+    call    mc_tcp_close
+    beqz    a0, 5f
+    mv      a2, a0; la a0, g_wifi_mac; la a1, g_wifi_eth_tx; la a3, g_wifi_tx802; li a4, 1600
+    call    mc_wifi_wrap_data
+    beqz    a0, 5f
+    mv      a1, a0; la a0, g_wifi_tx802; call hal_wifi_tx_raw
+5:  slli    t0, s1, 6; addi t0, t0, NET_OFF_SOCKS; la t1, g_wifi_net; add t0, t1, t0
+    sb      zero, TCP_OFF_STATE(t0)
+4:  li      t0, 4; sb t0, WAPP_OFF_TF_STATE(s0)
+3:  lw      s1, 20(sp); lw s0, 24(sp); lw ra, 28(sp)
+    addi    sp, sp, 32
+    ret
+
+/* ============================================================================
+ * TCP :5000 Companion / OTA Stream Framing (< len ... -> > len ...)
+ * ============================================================================ */
+    .section .rodata.wifi_comp, "a", @progbits
+.Lwcr_brand:    .asciz "meshcore-asm"
+.Lwcr_ver:      .ascii "v1.19.0-asm"
+
+    .section .text._wrt_comp_rx, "ax", @progbits
+    .type _wrt_tcp_tx, @function
+_wrt_tcp_tx:
+    /* a0=sock, a1=buf, a2=len */
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    mv      a3, a2
+    mv      a2, a1
+    mv      a1, a0
+    la      a0, g_wifi_net
+    la      a4, g_wifi_eth_tx
+    call    mc_tcp_send
+    beqz    a0, 1f
+    mv      a2, a0
+    la      a0, g_wifi_mac
+    la      a1, g_wifi_eth_tx
+    la      a3, g_wifi_tx802
+    li      a4, 1600
+    call    mc_wifi_wrap_data
+    beqz    a0, 1f
+    mv      a1, a0
+    la      a0, g_wifi_tx802
+    la      t0, hal_wifi_tx_raw
+    beqz    t0, 1f
+    jalr    ra, t0, 0
+1:  lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+    .size _wrt_tcp_tx, .-_wrt_tcp_tx
+
+    .type _wrt_comp_rx, @function
+_wrt_comp_rx:
+    /* a0=sock, a1=data, a2=rem; s0=sock, s1=data, s2=rem, s3=buf, s4=cur, s5=need, s6=flen; 12(sp)=replied */
+    addi    sp, sp, -48
+    sw      ra, 44(sp)
+    sw      s0, 40(sp)
+    sw      s1, 36(sp)
+    sw      s2, 32(sp)
+    sw      s3, 28(sp)
+    sw      s4, 24(sp)
+    sw      s5, 20(sp)
+    sw      s6, 16(sp)
+    sw      zero, 12(sp)
+    mv      s0, a0
+    mv      s1, a1
+    mv      s2, a2
+    la      s3, g_wifi_comp_rx
+.Lwcr_outer:
+    beqz    s2, .Lwcr_done
+    la      t0, g_wifi_comp_rx_len
+    lw      s4, 0(t0)
+    li      t1, 512
+    sub     t1, t1, s4
+    bnez    t1, 1f
+    li      s4, 0
+    li      t1, 512
+1:  bltu    s2, t1, 2f
+    mv      t2, t1
+    j       3f
+2:  mv      t2, s2
+3:  li      t3, 0
+4:  bgeu    t3, t2, 5f
+    add     t4, s1, t3; lbu t4, 0(t4)
+    add     t5, s3, s4; sb  t4, 0(t5)
+    addi    s4, s4, 1; addi t3, t3, 1; j 4b
+5:  add     s1, s1, t2
+    sub     s2, s2, t2
+
+.Lwcr_parse:
+    li      t0, 3
+    bltu    s4, t0, .Lwcr_save
+    lbu     t0, 0(s3)
+    li      t1, COMP_FRAME_IN
+    bne     t0, t1, .Lwcr_sh1
+    lbu     t0, 1(s3)
+    lbu     t1, 2(s3)
+    slli    t1, t1, 8
+    or      s6, t0, t1                      /* flen */
+    beqz    s6, .Lwcr_sh1
+    li      t0, 300
+    bgtu    s6, t0, .Lwcr_sh1
+    addi    s5, s6, 3                       /* need */
+    bltu    s4, s5, .Lwcr_save
+
+    lbu     t0, 3(s3)
+    li      t1, CMD_DEVICE_QUERY
+    bne     t0, t1, .Lwcr_chk_ota
+
+    la      t1, g_wifi_app_tx
+    addi    t1, t1, 3
+    li      t2, 0
+    li      t3, 82
+6:  add     t4, t1, t2; sb zero, 0(t4); addi t2, t2, 1; bltu t2, t3, 6b
+    li      t2, RESP_CODE_DEVICE_INFO; sb t2, 0(t1)
+    li      t2, 14;  sb t2, 1(t1)
+    li      t2, 100; sb t2, 2(t1)
+    li      t2, 8;   sb t2, 3(t1)
+    la      t0, .Lwcr_brand
+    li      t2, 0
+    li      t3, 12
+7:  add     t4, t0, t2; lbu t4, 0(t4)
+    add     t5, t1, t2; sb  t4, 8(t5); sb t4, 20(t5)
+    addi    t2, t2, 1; bltu t2, t3, 7b
+    la      t0, .Lwcr_ver
+    li      t2, 0
+    li      t3, 11
+8:  add     t4, t0, t2; lbu t4, 0(t4)
+    add     t5, t1, t2; sb  t4, 60(t5)
+    addi    t2, t2, 1; bltu t2, t3, 8b
+    la      a1, g_wifi_app_tx
+    li      t2, COMP_FRAME_OUT; sb t2, 0(a1)
+    li      t2, 82; sb t2, 1(a1)
+    sb      zero, 2(a1)
+    mv      a0, s0
+    li      a2, 85
+    call    _wrt_tcp_tx
+    li      t0, 1; sw t0, 12(sp)
+    j       .Lwcr_shift
+
+.Lwcr_chk_ota:
+    li      t1, REQ_TYPE_OTA_BEGIN
+    bltu    t0, t1, .Lwcr_shift
+    li      t1, REQ_TYPE_OTA_MANIFEST
+    bgtu    t0, t1, .Lwcr_shift
+    la      t1, mc_ota_dispatch_active
+    beqz    t1, .Lwcr_shift
+    mv      a0, t0
+    addi    a1, s3, 4
+    addi    a2, s6, -1
+    la      a3, g_wifi_app_tx
+    addi    a3, a3, 4
+    li      a4, 255
+    jalr    ra, t1, 0
+    beqz    a0, .Lwcr_shift
+    la      a1, g_wifi_app_tx
+    li      t1, COMP_FRAME_OUT; sb t1, 0(a1)
+    addi    t1, a0, 1; sb t1, 1(a1)
+    srli    t2, t1, 8; sb t2, 2(a1)
+    lbu     t2, 3(s3); sb t2, 3(a1)
+    addi    a2, a0, 4
+    mv      a0, s0
+    call    _wrt_tcp_tx
+    li      t0, 1; sw t0, 12(sp)
+    j       .Lwcr_shift
+
+.Lwcr_sh1:
+    li      s5, 1
+.Lwcr_shift:
+    sub     t0, s4, s5
+    li      t1, 0
+9:  bgeu    t1, t0, 10f
+    add     t2, s3, s5; add t2, t2, t1; lbu t2, 0(t2)
+    add     t3, s3, t1; sb  t2, 0(t3)
+    addi    t1, t1, 1; j 9b
+10: mv      s4, t0
+    j       .Lwcr_parse
+
+.Lwcr_save:
+    la      t0, g_wifi_comp_rx_len
+    sw      s4, 0(t0)
+    j       .Lwcr_outer
+
+.Lwcr_done:
+    li      t0, TCPSOCK_MAX
+    bgeu    s0, t0, 11f
+    slli    t0, s0, 6; addi t0, t0, NET_OFF_SOCKS; la t1, g_wifi_net; add t0, t1, t0
+    lbu     t1, TCP_OFF_STATE(t0)
+    bnez    t1, 11f
+    la      t0, g_wifi_comp_rx_len; sw zero, 0(t0)
+    la      a0, g_wifi_net; li a1, TCP_PORT_COMPANION; li a2, TCP_ROLE_COMPANION
+    call    mc_tcp_listen
+    la      t0, g_wifi_app; sb a0, WAPP_OFF_COMP_LISTEN_SOCK(t0)
+11: lw      a0, 12(sp)
+    lw      s6, 16(sp); lw s5, 20(sp); lw s4, 24(sp); lw s3, 28(sp)
+    lw      s2, 32(sp); lw s1, 36(sp); lw s0, 40(sp); lw ra, 44(sp)
+    addi    sp, sp, 48
+    ret
+    .size _wrt_comp_rx, .-_wrt_comp_rx
 
 /* --- Small formatting helpers for mc_wifi_rt_cli --- */
     .section .rodata.wifi_cli, "a", @progbits

@@ -744,8 +744,36 @@ mc_ota_init:
     ldr     r4, =g_ui_ota_total;    str  r3, [r4]
     ldr     r4, =g_ui_ota_err;      str  r3, [r4]
     ldr     r4, =g_ui_ota_ver;      strb r3, [r4]
+    ldr     r4, =g_ota_active_sess; str  r0, [r4]
     pop     {r4, pc}
     .size mc_ota_init, . - mc_ota_init
+
+/* u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) */
+    .section .text.mc_ota_dispatch_active, "ax", %progbits
+    .global mc_ota_dispatch_active
+    .thumb_func
+    .type mc_ota_dispatch_active, %function
+mc_ota_dispatch_active:
+    push    {r4, lr}
+    ldr     r4, =g_ota_active_sess
+    ldr     r4, [r4]
+    cmp     r4, #0
+    beq     .Loda_zero
+    ldr     r12, [sp, #8]           /* arg4: out_cap (was [sp+0] before push {r4,lr}) */
+    sub     sp, sp, #8
+    str     r3, [sp, #0]            /* out */
+    str     r12, [sp, #4]           /* out_cap */
+    mov     r3, r2                  /* in_len */
+    mov     r2, r1                  /* in */
+    mov     r1, r0                  /* req_type */
+    mov     r0, r4                  /* s */
+    bl      mc_ota_handle_req
+    add     sp, sp, #8
+    pop     {r4, pc}
+.Loda_zero:
+    movs    r0, #0
+    pop     {r4, pc}
+    .size mc_ota_dispatch_active, . - mc_ota_dispatch_active
 
 /* ============================================================================
  * Session ownership helpers (#47: retain pull session ownership through commit)

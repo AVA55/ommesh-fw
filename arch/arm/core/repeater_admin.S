@@ -11,6 +11,7 @@
     .weak mc_telem_handle_sub
     .weak mc_telem_handle_unsub
     .weak g_rptr_owner_info
+    .weak mc_ota_dispatch_active
 
 /* ============================================================================
  * Over-the-Air Admin Login (ANON_REQ) & Admin CLI / "clock sync" (TXT_MSG)
@@ -369,9 +370,27 @@ mc_repeater_rx_admin_pkt:
     strb    r0, [r6, #(PKT_OFF_PAYLOAD + 1)]
     b       .Lrap_ret1
 
-/* --- Typed ANON_REQ (0x01=REGIONS, 0x02=OWNER, 0x03=BASIC) --- */
+/* --- Typed ANON_REQ (0x01=REGIONS, 0x02=OWNER, 0x03=BASIC, 0x1E=TIME) --- */
+    .weak mc_timeserve_handle_req
 .Lrap_anon_typed:
-    cmp     r0, #ANON_REQ_TYPE_REGIONS
+    cmp     r0, #ANON_REQ_TYPE_TIME
+    bne     10f
+    ldr     r12, =mc_timeserve_handle_req
+    cmp     r12, #0
+    beq     .Lrap_ret0
+    sub     sp, sp, #8
+    str     r9, [sp, #0]            /* plain_len */
+    str     r6, [sp, #4]            /* out_reply_pkt */
+    mov     r0, r4
+    mov     r1, r5
+    add     r2, sp, #8              /* secret32 (was sp before sub #8) */
+    mov     r3, r10                 /* plain */
+    blx     r12
+    add     sp, sp, #8
+    cmp     r0, #0
+    beq     .Lrap_ret0
+    b       .Lrap_ret1
+10: cmp     r0, #ANON_REQ_TYPE_REGIONS
     blo     .Lrap_ret0
     cmp     r0, #ANON_REQ_TYPE_BASIC
     bhi     .Lrap_ret0
@@ -818,7 +837,11 @@ mc_repeater_rx_admin_pkt:
     beq     .Lrap_rq_unsub
     cmp     r0, #MCRS_OPCODE
     beq     .Lrap_rq_mcrs
-    b       .Lrap_ret0
+    cmp     r0, #REQ_TYPE_OTA_BEGIN
+    blo     .Lrap_ret0
+    cmp     r0, #REQ_TYPE_OTA_MANIFEST
+    bhi     .Lrap_ret0
+    b       .Lrap_rq_ota
 
 .Lrap_rq_acl:
     /* Admin-only: acl_slot != NULL, role == ADMIN, dec_len >= 7, plain[5]==0, plain[6]==0 */
@@ -1183,6 +1206,38 @@ mc_repeater_rx_admin_pkt:
     cmp     r0, #0
     beq     .Lrap_ret0
     adds    r3, r0, #4
+    b       .Lrap_rq_send
+
+.Lrap_rq_ota:
+    /* Admin-only LoRa OTA (0xF0..0xF6) -> mc_ota_dispatch_active */
+    cmp     r7, #0
+    beq     .Lrap_ret0
+    ldrb    r1, [r7, #32]
+    and     r1, r1, #PERM_ACL_ROLE_MASK
+    cmp     r1, #PERM_ACL_ADMIN
+    bne     .Lrap_ret0
+    ldr     r12, =mc_ota_dispatch_active
+    cmp     r12, #0
+    beq     .Lrap_ret0
+    sub     sp, sp, #8
+    movs    r1, #140
+    str     r1, [sp, #0]
+    ldrb    r0, [r9, #4]
+    adds    r1, r9, #5
+    subs    r2, r8, #5
+    adds    r3, r10, #4
+    blx     r12
+    add     sp, sp, #8
+    cmp     r0, #0
+    beq     .Lrap_rq_ota_nr
+    adds    r3, r0, #4
+    b       .Lrap_rq_send
+.Lrap_rq_ota_nr:
+    cmp     r6, #0
+    beq     .Lrap_ret1
+    movs    r0, #0
+    strh    r0, [r6, #PKT_OFF_PAYLOAD_LEN]
+    b       .Lrap_ret1
 
 .Lrap_rq_send:
     movs    r0, #0

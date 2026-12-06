@@ -22,6 +22,11 @@ extern u32  mc_advert_build_packet(void *node, void *out_pkt);
 extern u32  mc_advert_verify_packet(const void *pkt);
 extern u32  mc_mesh_route_rx(void *node, void *pkt);
 extern u32  mc_repeater_cli(void *node, const u8 *cmd, u32 len, u8 *out, u32 cap);
+extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *out_reply, void *out_ack);
+extern void mc_timeserve_set_enabled(const void *node, u32 on);
+extern u32  mc_timeserve_is_serving(void);
+extern u32  mc_timeserve_build_beacon(const void *node, const u8 *tok85, void *out_pkt);
+extern u32  mc_timeserve_poll(void *node, void *out_pkt);
 extern u32  mc_companion_handle_frame(void *node, const u8 *in, u32 len, u8 *out, u32 cap);
 extern u8   mc_radio_dynamic_cr(const void *rcfg, i8 snr_x4);
 
@@ -190,6 +195,66 @@ static ALIGN4 u8 g_fg[1024];
 static ALIGN4 u8 g_room[4096];
 static ALIGN4 u8 g_br[1152];
 static ALIGN4 u8 g_fb[1024];
+
+/* Mock HTTP TimeFetch transport for gateway TimeServe end-to-end QEMU test */
+static u32 g_tf_mock_online = 0;
+static u32 g_tf_mock_ready = 0;
+static u8  g_tf_mock_nonce[8];
+static u8  g_tf_mock_tok[85];
+static u8  g_tf_mock_prv[64];
+static u8  g_tf_mock_pub[32];
+static u64 g_tf_mock_unix_ms = 0;
+
+u32 mc_wifi_rt_timefetch_online(void) { return g_tf_mock_online; }
+u32 mc_wifi_rt_timefetch_start(const u8 *nonce8, const char *server) {
+    (void)server;
+    if (!g_tf_mock_online || g_tf_mock_ready) return 0;
+    u8 keyid[32], msg[32];
+    mc_sha256(g_tf_mock_pub, 32, keyid);
+    memcpy(g_tf_mock_nonce, nonce8, 8);
+    g_tf_mock_tok[0] = 1;
+    wr_le32(g_tf_mock_tok + 1, (u32)(g_tf_mock_unix_ms & 0xFFFFFFFFu));
+    wr_le32(g_tf_mock_tok + 5, (u32)(g_tf_mock_unix_ms >> 32));
+    memcpy(g_tf_mock_tok + 9, nonce8, 8);
+    memcpy(g_tf_mock_tok + 17, keyid, 4);
+    memcpy(msg, "meshcore-time/1", 15);
+    memcpy(msg + 15, g_tf_mock_tok, 17);
+    mc_ed25519_sign(g_tf_mock_prv, g_tf_mock_pub, msg, 32, g_tf_mock_tok + 21);
+    g_tf_mock_ready = 1;
+    return 1;
+}
+i32 mc_wifi_rt_timefetch_take(u8 *out_nonce8, u8 *out_tok85) {
+    if (!g_tf_mock_ready) return 0;
+    memcpy(out_nonce8, g_tf_mock_nonce, 8);
+    memcpy(out_tok85, g_tf_mock_tok, 85);
+    g_tf_mock_ready = 0;
+    return 1;
+}
+
+/* Mock active OTA dispatcher for LoRa OTA (0xF0..0xF6) admin dispatch test */
+static u32 g_ota_mock_calls = 0;
+static u8  g_ota_mock_last_req = 0;
+static u32 g_ota_mock_last_len = 0;
+u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
+    (void)in;
+    g_ota_mock_calls++;
+    g_ota_mock_last_req = req_type;
+    g_ota_mock_last_len = in_len;
+    if (req_type == REQ_TYPE_OTA_DATA) return 0u; /* fire-and-forget chunk */
+    if (req_type == REQ_TYPE_OTA_INFO && out_cap >= 7u) {
+        out[0] = 1;
+        wr_le32(out + 1, 0x003F0000u);
+        out[5] = 'v'; out[6] = '1';
+        return 7u;
+    }
+    return 0u;
+}
+
+extern u32  mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts);
+extern u32  mc_repeater_rx_admin_pkt(void *node, const void *rx_pkt, void *reply_pkt, void *ack_pkt);
+extern u32  mc_ed25519_key_exchange(const u8 *prv64, const u8 *pub32, u8 *secret32);
+extern u32  mc_encrypt_then_mac(const u8 *sec32, u8 *out, const u8 *plain, u32 plen);
+extern i32  mc_mac_then_decrypt(const u8 *sec32, u8 *out, const u8 *ct, u32 clen);
 
 /* ---------- Simulated 16KB NOR flash (1->0 only, nWRITE <= 2) ---------- */
 #define SIM_FLASH_SZ 16384u
@@ -555,6 +620,106 @@ int test_main(void) {
     wr_le32(g_nodeA + NODE_OFF_UPTIME_MS, saved_up);
     t_pass("signed_timesync_ed25519_verify");
 
+    /* 7b. Gateway TimeServe: CLI, ADVERT FEAT1_TIME_SERVER, manual "time beacon", ANON_REQ 0x1E -> RESPONSE */
+    {
+        static ALIGN4 u8 gw_node[NODE_STRUCT_SIZE];
+        static ALIGN4 u8 gw_pkt[PKT_STRUCT_SIZE];
+        static ALIGN4 u8 gw_ack[PKT_STRUCT_SIZE];
+        u8 cli_out[128];
+        memset(gw_node, 0, sizeof(gw_node));
+        memcpy(gw_node + NODE_OFF_PRV_KEY, ts_prv, 64);
+        memcpy(gw_node + NODE_OFF_PUB_KEY, ts_pub, 32);
+        gw_node[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+        memcpy(gw_node + NODE_OFF_NAME, "PKIO", 5);
+        wr_le32(gw_node + NODE_OFF_RTC_SEC, 1792670000u);
+        wr_le32(gw_node + NODE_OFF_UPTIME_MS, 5000u);
+
+        memcpy(g_tf_mock_prv, ts_prv, 64);
+        memcpy(g_tf_mock_pub, ts_pub, 32);
+        g_tf_mock_unix_ms = 1792670500000ULL;
+        g_tf_mock_online = 0;
+        g_tf_mock_ready = 0;
+
+        /* CLI: offline "time beacon" fails cleanly */
+        u32 cl = mc_repeater_cli(gw_node, (const u8 *)"time beacon", 11, cli_out, sizeof(cli_out));
+        CHECK(cl > 5 && t_strfind((const char *)cli_out, cl, "Error:") == 0, "tsrv_beacon_offline_err");
+
+        /* CLI: get/set time.serve, time.beacon, time.server */
+        cl = mc_repeater_cli(gw_node, (const u8 *)"get time.serve", 14, cli_out, sizeof(cli_out));
+        CHECK(cl == 5 && memcmp(cli_out, "> off", 5) == 0, "tsrv_get_off");
+        cl = mc_repeater_cli(gw_node, (const u8 *)"set time.serve on", 17, cli_out, sizeof(cli_out));
+        CHECK(cl > 2 && memcmp(cli_out, "OK", 2) == 0, "tsrv_set_on");
+        CHECK_EQ(mc_timeserve_is_serving(), 1u, "tsrv_is_serving");
+        cl = mc_repeater_cli(gw_node, (const u8 *)"set time.beacon 6", 17, cli_out, sizeof(cli_out));
+        CHECK(cl == 2 && memcmp(cli_out, "OK", 2) == 0, "tsrv_set_beacon6");
+        cl = mc_repeater_cli(gw_node, (const u8 *)"get time.beacon", 15, cli_out, sizeof(cli_out));
+        CHECK(cl == 3 && memcmp(cli_out, "> 6", 3) == 0, "tsrv_get_beacon6");
+        cl = mc_repeater_cli(gw_node, (const u8 *)"set time.server time.test:8080", 30, cli_out, sizeof(cli_out));
+        CHECK(cl == 2 && memcmp(cli_out, "OK", 2) == 0, "tsrv_set_server");
+        cl = mc_repeater_cli(gw_node, (const u8 *)"get time.server", 15, cli_out, sizeof(cli_out));
+        CHECK(cl == 16 && memcmp(cli_out, "> time.test:8080", 16) == 0, "tsrv_get_server");
+        cl = mc_repeater_cli(gw_node, (const u8 *)"get time.serve", 14, cli_out, sizeof(cli_out));
+        CHECK(t_strfind((const char *)cli_out, cl, "> on, 6/day from time.test:8080") == 0, "tsrv_get_status");
+
+        /* ADVERT carries FEAT1_TIME_SERVER (0x4000) & verifies Ed25519 signature */
+        memset(gw_pkt, 0, PKT_STRUCT_SIZE);
+        CHECK_EQ(mc_advert_build_packet(gw_node, gw_pkt), 1u, "tsrv_adv_build");
+        CHECK_EQ(mc_advert_verify_packet(gw_pkt), 1u, "tsrv_adv_verify");
+        CHECK((gw_pkt[PKT_OFF_PAYLOAD + 100] & MC_ADV_FEAT1_MASK) != 0, "tsrv_adv_feat1_bit");
+        CHECK_EQ(rd_le16(gw_pkt + PKT_OFF_PAYLOAD + 101), FEAT1_TIME_SERVER, "tsrv_adv_feat1_val");
+
+        /* Immediate manual "time beacon" -> poll starts fetch -> poll emits #time beacon -> client steps clock! */
+        g_tf_mock_online = 1;
+        cl = mc_repeater_cli(gw_node, (const u8 *)"time beacon", 11, cli_out, sizeof(cli_out));
+        CHECK(t_strfind((const char *)cli_out, cl, "OK - fetching time beacon") == 0, "tsrv_manual_beacon_cli");
+        memset(gw_pkt, 0, PKT_STRUCT_SIZE);
+        CHECK_EQ(mc_timeserve_poll(gw_node, gw_pkt), 0u, "tsrv_poll_start_fetch");
+        CHECK_EQ(mc_timeserve_poll(gw_node, gw_pkt), 1u, "tsrv_poll_emit_beacon");
+        CHECK_EQ(gw_pkt[PKT_OFF_HEADER], (u8)((MC_PT_GRP_DATA << 2) | MC_ROUTE_FLOOD), "tsrv_beacon_hdr");
+        CHECK_EQ(gw_pkt[PKT_OFF_PAYLOAD], TIME_CHAN_HASH, "tsrv_beacon_chash");
+        CHECK_EQ(rd_le16(gw_pkt + PKT_OFF_PAYLOAD_LEN), (u16)TIME_BEACON_MIN_RAW_LEN, "tsrv_beacon_len99");
+        CHECK_EQ(rd_le32(gw_node + NODE_OFF_RTC_SEC), 1792670500u, "tsrv_gw_rtc_updated");
+
+        /* Feed emitted #time beacon into client g_nodeA (behind at 1792670000) -> steps forward! */
+        wr_le32(g_nodeA + NODE_OFF_RTC_SEC, 1792670000u);
+        wr_le32(g_nodeA + NODE_OFF_UPTIME_MS, 60000u);
+        mc_timesync_note_set(g_nodeA, TIME_CLOCK_APPROX);
+        CHECK_EQ(mc_timesync_rx_packet(g_nodeA, gw_pkt), 2u, "tsrv_client_rx_beacon_step");
+        CHECK(rd_le32(g_nodeA + NODE_OFF_RTC_SEC) >= 1792670500u, "tsrv_client_rtc_synced");
+
+        /* End-to-end ANON_REQ (0x1E) -> mc_repeater_rx_admin_pkt -> mc_timeserve_poll -> RESPONSE (0x01) -> client! */
+        wr_le32(g_nodeA + NODE_OFF_RTC_SEC, 1792670900u); /* ahead by 400s -> needs backward correction */
+        wr_le32(g_nodeA + NODE_OFF_UPTIME_MS, 95000u);
+        mc_timesync_note_set(g_nodeA, TIME_CLOCK_APPROX);
+        CHECK_EQ(mc_timesync_rx_packet(g_nodeA, gw_pkt), 1u, "tsrv_client_ahead_arms_req");
+        memset(g_pkt2, 0, PKT_STRUCT_SIZE);
+        CHECK_EQ(mc_timesync_poll(g_nodeA, g_pkt2), 1u, "tsrv_client_emits_anon_req");
+
+        /* Gateway receives ANON_REQ (0x1E) via mc_repeater_rx_admin_pkt */
+        memset(gw_pkt, 0, PKT_STRUCT_SIZE);
+        memset(gw_ack, 0, PKT_STRUCT_SIZE);
+        CHECK_EQ(mc_repeater_rx_admin_pkt(gw_node, g_pkt2, gw_pkt, gw_ack), 1u, "tsrv_gw_accepts_anon_req");
+        CHECK_EQ(rd_le16(gw_pkt + PKT_OFF_PAYLOAD_LEN), 0u, "tsrv_gw_async_no_sync_reply");
+
+        /* Gateway poll delivers signed RESPONSE (0x01) with TIME_STATUS_READY + 85B token */
+        CHECK_EQ(mc_timeserve_poll(gw_node, gw_pkt), 1u, "tsrv_gw_poll_emits_resp");
+        CHECK_EQ(gw_pkt[PKT_OFF_HEADER], (u8)((MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT), "tsrv_resp_hdr");
+        CHECK_EQ(rd_le16(gw_pkt + PKT_OFF_PAYLOAD_LEN), 100u, "tsrv_resp_plen100");
+
+        /* Client receives RESPONSE (0x01) -> corrects clock BACKWARD to ~1792670500! */
+        wr_le32(g_nodeA + NODE_OFF_UPTIME_MS, 96000u); /* RTT = 1000 ms */
+        CHECK_EQ(mc_timesync_rx_packet(g_nodeA, gw_pkt), 2u, "tsrv_client_rx_resp_step");
+        u32 synced_rtc = rd_le32(g_nodeA + NODE_OFF_RTC_SEC);
+        CHECK(synced_rtc >= 1792670499u && synced_rtc <= 1792670502u, "tsrv_client_rtc_back_corrected");
+
+        /* Clean up gateway state for remaining tests */
+        mc_timeserve_set_enabled(gw_node, 0);
+        g_tf_mock_online = 0;
+        wr_le32(g_nodeA + NODE_OFF_RTC_SEC, saved_rtc);
+        wr_le32(g_nodeA + NODE_OFF_UPTIME_MS, saved_up);
+        t_pass("timeserve_gateway_beacon_and_anon_req");
+    }
+
     /* 8. Bridge (Fletcher-16 + LVSITANOS wrap/unwrap + anti-loop + tamper reject) */
 #if defined(ARCH_XTENSA)
     CHECK_EQ(mc_bridge_fletcher16((const u8 *)"abcde", 5), 0xC8F0u, "bridge_fletcher16");
@@ -837,6 +1002,64 @@ int test_main(void) {
 #endif
     CHECK(t_popcount_buf(g_fb, sizeof(g_fb)) > 40u, "ui_render_pixels");
     t_pass("ui_button_and_oled_render");
+
+    /* 16. LoRa OTA (MC_PT_REQ 0xF0..0xF6) admin-only dispatch + fire-and-forget DATA */
+    {
+        u8 adm_seed[32], adm_prv[64], adm_pub[32];
+        u8 gst_seed[32], gst_prv[64], gst_pub[32];
+        u8 sec_adm[32], sec_gst[32];
+        for (u32 i = 0; i < 32; i++) { adm_seed[i] = (u8)(0x71 + i); gst_seed[i] = (u8)(0x91 + i); }
+        mc_ed25519_from_seed(adm_seed, adm_prv, adm_pub);
+        mc_ed25519_from_seed(gst_seed, gst_prv, gst_pub);
+        CHECK_EQ(mc_repeater_acl_upsert(adm_pub, PERM_ACL_ADMIN, 100u), 1u, "ota_acl_admin");
+        CHECK_EQ(mc_repeater_acl_upsert(gst_pub, PERM_ACL_GUEST, 100u), 1u, "ota_acl_guest");
+        CHECK_EQ(mc_ed25519_key_exchange(adm_prv, g_nodeA + NODE_OFF_PUB_KEY, sec_adm), 1u, "ota_dh_adm");
+        CHECK_EQ(mc_ed25519_key_exchange(gst_prv, g_nodeA + NODE_OFF_PUB_KEY, sec_gst), 1u, "ota_dh_gst");
+
+        /* Guest peer MUST be rejected on REQ_TYPE_OTA_INFO (0xF5) */
+        u8 plain[32], dec[64];
+        wr_le32(plain, 0x11223344u);
+        plain[4] = REQ_TYPE_OTA_INFO;
+        memset(g_pkt, 0, sizeof(g_pkt));
+        memset(g_pkt2, 0, sizeof(g_pkt2));
+        g_pkt[PKT_OFF_HEADER] = (u8)((MC_PT_REQ << 2) | MC_ROUTE_DIRECT);
+        g_pkt[PKT_OFF_PAYLOAD + 0] = g_nodeA[NODE_OFF_PUB_KEY];
+        g_pkt[PKT_OFF_PAYLOAD + 1] = gst_pub[0];
+        u32 cl = mc_encrypt_then_mac(sec_gst, g_pkt + PKT_OFF_PAYLOAD + 2, plain, 5);
+        wr_le16(g_pkt + PKT_OFF_PAYLOAD_LEN, (u16)(cl + 2));
+        g_ota_mock_calls = 0;
+        CHECK_EQ(mc_repeater_rx_admin_pkt(g_nodeA, g_pkt, g_pkt2, g_out), 0u, "lora_ota_guest_rejected");
+        CHECK_EQ(g_ota_mock_calls, 0u, "lora_ota_guest_not_called");
+
+        /* Admin peer sending REQ_TYPE_OTA_INFO (0xF5) -> encrypted MC_PT_RESPONSE */
+        g_pkt[PKT_OFF_PAYLOAD + 1] = adm_pub[0];
+        cl = mc_encrypt_then_mac(sec_adm, g_pkt + PKT_OFF_PAYLOAD + 2, plain, 5);
+        wr_le16(g_pkt + PKT_OFF_PAYLOAD_LEN, (u16)(cl + 2));
+        memset(g_pkt2, 0, sizeof(g_pkt2));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(g_nodeA, g_pkt, g_pkt2, g_out), 1u, "lora_ota_info_ok");
+        CHECK_EQ(g_ota_mock_calls, 1u, "lora_ota_info_called");
+        CHECK_EQ(g_ota_mock_last_req, (u32)REQ_TYPE_OTA_INFO, "lora_ota_info_type");
+        u16 rlen = rd_le16(g_pkt2 + PKT_OFF_PAYLOAD_LEN);
+        CHECK(rlen >= 20u, "lora_ota_info_reply_len");
+        i32 dl = mc_mac_then_decrypt(sec_adm, dec, g_pkt2 + PKT_OFF_PAYLOAD + 2, (u32)(rlen - 2));
+        CHECK(dl >= 11, "lora_ota_info_dec_ok");
+        CHECK_EQ(rd_le32(dec), 0x11223344u, "lora_ota_info_tag_echo");
+        CHECK_EQ(dec[4], 1u, "lora_ota_info_has_slot");
+        CHECK_EQ(rd_le32(dec + 5), 0x003F0000u, "lora_ota_info_cap");
+        CHECK_EQ(dec[9], (u32)'v', "lora_ota_info_ver");
+
+        /* Admin peer sending REQ_TYPE_OTA_DATA (0xF1) -> handled (1), NO reply (payload_len == 0) */
+        plain[4] = REQ_TYPE_OTA_DATA;
+        plain[5] = 0; plain[6] = 0; plain[7] = 0xAA; plain[8] = 0x55;
+        cl = mc_encrypt_then_mac(sec_adm, g_pkt + PKT_OFF_PAYLOAD + 2, plain, 9);
+        wr_le16(g_pkt + PKT_OFF_PAYLOAD_LEN, (u16)(cl + 2));
+        wr_le16(g_pkt2 + PKT_OFF_PAYLOAD_LEN, 99u);
+        CHECK_EQ(mc_repeater_rx_admin_pkt(g_nodeA, g_pkt, g_pkt2, g_out), 1u, "lora_ota_data_ok");
+        CHECK_EQ(g_ota_mock_last_req, (u32)REQ_TYPE_OTA_DATA, "lora_ota_data_type");
+        CHECK(g_ota_mock_last_len >= 4u, "lora_ota_data_in_len");
+        CHECK_EQ(rd_le16(g_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "lora_ota_data_no_reply");
+        t_pass("lora_ota_admin_dispatch_and_data_noreply");
+    }
 
     t_puts("=== ALL RS-EXT TESTS PASSED ===\n");
     return 0;

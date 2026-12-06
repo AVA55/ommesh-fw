@@ -86,6 +86,60 @@ extern u32  mc_wapp_comp_wrap_tx(const u8 *frame, u32 frame_len, u8 *out);
 extern i32  mc_wapp_comp_unwrap_rx(const u8 *rx, u32 rx_len, u8 *out_frame, u32 out_cap);
 extern u32  mc_wapp_espnow_tx_bridge(const u8 *src_mac6, const u8 *pkt_wire, u32 pkt_len, u8 *out80211);
 extern i32  mc_wapp_espnow_rx_bridge(const u8 *frame80211, u32 len, u8 *out_src6, u8 *out_wire, u32 cap);
+extern u8   g_wifi_mac[];
+extern u8   g_wifi_net[];
+extern u8   g_wifi_app[];
+extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
+extern i32  mc_wifi_rt_poll(u32 now_ms);
+extern u32  mc_wifi_rt_timefetch_online(void);
+extern u32  mc_wifi_rt_timefetch_start(const u8 *nonce8, const char *server);
+extern i32  mc_wifi_rt_timefetch_take(u8 *out_nonce8, u8 *out_tok85);
+
+/* Minimal in-memory 802.11 HAL loop for mc_wifi_rt_poll TimeFetch & TCP OTA loopback */
+static u8  g_hal_tx_buf[1600] ALIGN4;
+static u32 g_hal_tx_len = 0;
+static u8  g_hal_tx_q[4][1600] ALIGN4;
+static u32 g_hal_tx_ql[4];
+static u32 g_hal_tx_qn = 0;
+static u8  g_hal_rx_buf[1600] ALIGN4;
+static u32 g_hal_rx_len = 0;
+static u32 g_wifi_ota_calls = 0;
+u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
+    (void)in; (void)in_len;
+    g_wifi_ota_calls++;
+    if (req_type == 0xF5u && out_cap >= 7u) {
+        out[0] = 1;
+        wr_le32(out + 1, 0x003F0000u);
+        out[5] = 'v'; out[6] = '1';
+        return 7u;
+    }
+    return 0u;
+}
+void hal_wifi_read_mac(u8 *mac6) {
+    mac6[0] = 0x02; mac6[1] = 0x50; mac6[2] = 0x4B; mac6[3] = 0x49; mac6[4] = 0x4F; mac6[5] = 0x01;
+}
+i32  hal_wifi_init(const u8 *mac6) { (void)mac6; return 0; }
+void hal_wifi_set_channel(u32 ch) { (void)ch; }
+void hal_wifi_set_bssid(const u8 *b) { (void)b; }
+i32  hal_wifi_tx_raw(const u8 *frame, u32 len) {
+    if (len <= sizeof(g_hal_tx_buf)) {
+        memcpy(g_hal_tx_buf, frame, len);
+        g_hal_tx_len = len;
+        if (g_hal_tx_qn < 4u) {
+            memcpy(g_hal_tx_q[g_hal_tx_qn], frame, len);
+            g_hal_tx_ql[g_hal_tx_qn] = len;
+            g_hal_tx_qn++;
+        }
+    }
+    return (i32)len;
+}
+u32  hal_wifi_poll_rx(u8 *out, u32 cap) {
+    u32 n = g_hal_rx_len;
+    if (!n || n > cap) return 0;
+    memcpy(out, g_hal_rx_buf, n);
+    g_hal_rx_len = 0;
+    return n;
+}
 
 static void test_wpa2_crypto(void) {
     /* 1. FIPS 180-4 SHA-1("abc") */
@@ -624,6 +678,149 @@ static void test_wifi_apps(void) {
         CHECK_MEM(src, mac, 6, "ESP-NOW bridge src MAC");
         CHECK_MEM(out, br_pkt, 12, "ESP-NOW bridge payload");
         t_pass("TCP Companion Framing + ESP-NOW Bridge Glue");
+    }
+
+    /* 6. Wi-Fi Runtime TimeFetch Transport (full TCP + 2-segment HTTP/1.0 loopback!) */
+    {
+        CHECK_EQ(mc_wifi_rt_timefetch_online(), 0u, "TimeFetch offline before STA+DHCP+DNS");
+        u8 dummy_n[8] = {1,2,3,4,5,6,7,8}, out_n[8], out_t[85];
+        CHECK_EQ(mc_wifi_rt_timefetch_start(dummy_n, "nw.ommesh.ru"), 0u, "TimeFetch start rejected offline");
+        CHECK_EQ((u32)mc_wifi_rt_timefetch_take(out_n, out_t), 0u, "TimeFetch take idle == 0");
+
+        /* Bring up STA (open, no WPA2) + mock AP HTTP server on 192.168.4.1:80 */
+        static u8 ap_mac_st[WIFI_STATE_SIZE] ALIGN4;
+        static u8 ap_net[NET_STATE_SIZE] ALIGN4;
+        static u8 eth_tmp[1536] ALIGN4;
+        static u8 eth_rep[1536] ALIGN4;
+        static u8 app_in[512] ALIGN4;
+        const u8 ap_mac[6]  = { 0x02,0xAA,0xBB,0xCC,0xDD,0x01 };
+        const u8 sta_mac[6] = { 0x02,0x50,0x4B,0x49,0x4F,0x01 };
+
+        g_hal_tx_len = 0; g_hal_rx_len = 0;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"TEST", 4, (const u8 *)"", 0), 0u, "RT start STA");
+        g_hal_tx_len = 0;
+
+        /* Mark STA connected + DHCP bound + GW ARP + DNS resolved to 192.168.4.1 */
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0; /* open data frames */
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_ARP_TBL + ARP_ENT_IP, 0x0104A8C0u);
+        memcpy(g_wifi_net + NET_OFF_ARP_TBL + ARP_ENT_MAC, ap_mac, 6);
+        g_wifi_net[NET_OFF_ARP_TBL + ARP_ENT_VALID] = 1;
+
+        mc_wifi_init(ap_mac_st, ap_mac, WIFI_MODE_AP, (const u8 *)"TEST", 4, (const u8 *)"", 0);
+        ap_mac_st[WIFI_OFF_FLAGS] = 0;
+        memcpy(ap_mac_st + WIFI_OFF_PEER_MAC, sta_mac, 6);
+        mc_net_init(ap_net, ap_mac, 1);
+        wr_le32(ap_net + NET_OFF_ARP_TBL + ARP_ENT_IP, 0x0204A8C0u);
+        memcpy(ap_net + NET_OFF_ARP_TBL + ARP_ENT_MAC, sta_mac, 6);
+        ap_net[NET_OFF_ARP_TBL + ARP_ENT_VALID] = 1;
+        i32 srv_sk = mc_tcp_listen(ap_net, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA);
+        CHECK(srv_sk >= 0, "Mock HTTP time server listen :80");
+
+        CHECK_EQ(mc_wifi_rt_timefetch_online(), 1u, "TimeFetch online when STA+DHCP+DNS");
+        CHECK_EQ(mc_wifi_rt_timefetch_start(dummy_n, "nw.ommesh.ru"), 1u, "TimeFetch start queued");
+
+        /* Poll 1: STA sends TCP SYN -> unwrap -> server replies SYN|ACK -> wrap to STA RX */
+        mc_wifi_rt_poll(1000u);
+        CHECK(g_hal_tx_len > 0, "TimeFetch sent TCP SYN 802.11");
+        i32 el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_buf, g_hal_tx_len, eth_tmp, sizeof(eth_tmp));
+        CHECK(el >= 54, "Server unwrapped TCP SYN eth");
+        u32 tx_l = 0, app_l = 0, app_sk = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1005u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 54u, "Server built SYN|ACK");
+        g_hal_tx_len = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+
+        /* Poll 2: STA RX SYN|ACK -> sends ACK; deliver ACK to server */
+        mc_wifi_rt_poll(1010u);
+        CHECK(g_hal_tx_len > 0, "STA sent TCP ACK");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_buf, g_hal_tx_len, eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1015u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_len = 0;
+
+        /* Poll 3: STA sees ESTABLISHED -> sends GET /time/0102030405060708 HTTP/1.0 */
+        mc_wifi_rt_poll(1020u);
+        CHECK(g_hal_tx_len > 0, "STA sent HTTP GET /time/<nonce>");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_buf, g_hal_tx_len, eth_tmp, sizeof(eth_tmp));
+        i32 sev = mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1025u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ((u32)sev, 1u, "Server RX HTTP GET");
+        CHECK(t_strfind((const char *)app_in, app_l, "GET /time/0102030405060708 HTTP/1.0") == 0, "GET path exact");
+
+        /* Server replies in TWO separate TCP segments (headers first, then 85B body!) */
+        const char *hdr = "HTTP/1.0 200 OK\r\nContent-Length: 85\r\n\r\n";
+        u8 tok_exp[85];
+        for (u32 i = 0; i < 85; i++) tok_exp[i] = (u8)(0xA0 + i);
+        u32 seg1 = mc_tcp_send(ap_net, (u32)srv_sk, (const u8 *)hdr, (u32)strlen(hdr), eth_rep);
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, seg1, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1030u);
+        CHECK_EQ((u32)mc_wifi_rt_timefetch_take(out_n, out_t), 0u, "Partial headers alone not ready yet");
+
+        u32 seg2 = mc_tcp_send(ap_net, (u32)srv_sk, tok_exp, 85, eth_rep);
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, seg2, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1040u);
+
+        CHECK_EQ((u32)mc_wifi_rt_timefetch_take(out_n, out_t), 1u, "TimeFetch take == 1 after 2nd segment");
+        CHECK_MEM(out_n, dummy_n, 8, "TimeFetch returned nonce exact");
+        CHECK_MEM(out_t, tok_exp, 85, "TimeFetch returned 85B token exact");
+        CHECK_EQ(g_wifi_app[WAPP_OFF_TF_STATE], 0u, "TimeFetch returned to IDLE");
+        t_pass("Wi-Fi Runtime TimeFetch Full TCP + 2-Segment HTTP/1.0 Loopback");
+
+        /* 7. Wi-Fi Runtime TCP :5000 Companion / OTA Stream Loopback + FIN auto-relisten */
+        g_wifi_ota_calls = 0;
+        u32 syn_len = 0;
+        i32 cli_sk = mc_tcp_connect(ap_net, 0x0204A8C0u, TCP_PORT_COMPANION, TCP_ROLE_COMPANION, eth_rep, &syn_len);
+        CHECK(cli_sk >= 0 && syn_len == 54u, "TCP :5000 client SYN built");
+        g_hal_tx_qn = 0; g_hal_tx_len = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, syn_len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2000u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "STA replied SYN|ACK on :5000");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        tx_l = 0; app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2005u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 54u, "Client ACK built");
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2010u);
+
+        /* Send TWO pipelined frames in ONE TCP segment: CMD_DEVICE_QUERY + REQ_TYPE_OTA_INFO */
+        const u8 pipe[9] = { '<', 2, 0, 22, 3, '<', 1, 0, 0xF5 };
+        u32 pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe, sizeof(pipe), eth_rep);
+        g_hal_tx_qn = 0; g_hal_tx_len = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2020u);
+        /* Expect 2 TX frames: RESP_DEVICE_INFO (> 52 00 0D ...) + OTA_INFO (> 08 00 F5 01 ...), piggybacking TCP ACK */
+        CHECK_EQ(g_hal_tx_qn, 2u, "STA sent piggybacked DEVICE_INFO + OTA_INFO");
+        CHECK_EQ(g_wifi_ota_calls, 1u, "TCP :5000 invoked mc_ota_dispatch_active");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2025u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(app_l, 85u, "TCP DEVICE_INFO frame len == 85");
+        CHECK_EQ(app_in[0], (u32)'>', "TCP DEVICE_INFO magic");
+        CHECK_EQ(app_in[3], 13u, "TCP RESP_CODE_DEVICE_INFO");
+        CHECK(t_strfind((const char *)app_in, app_l, "v1.19.0-asm") >= 0, "TCP DEVICE_INFO version");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[1], g_hal_tx_ql[1], eth_tmp, sizeof(eth_tmp));
+        app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2026u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(app_l, 11u, "TCP OTA_INFO frame len == 11");
+        CHECK_EQ(app_in[0], (u32)'>', "TCP OTA_INFO magic");
+        CHECK_EQ(app_in[3], 0xF5u, "TCP OTA_INFO cmd echo");
+        CHECK_EQ(app_in[4], 1u, "TCP OTA_INFO has_slot");
+
+        /* Close TCP connection -> STA must auto-reopen :5000 listener in TCP_ST_LISTEN */
+        u32 fseg = mc_tcp_close(ap_net, (u32)cli_sk, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, fseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2030u);
+        u8 lsk = g_wifi_app[WAPP_OFF_COMP_LISTEN_SOCK];
+        CHECK(lsk < TCPSOCK_MAX, "TCP :5000 listener socket valid after FIN");
+        CHECK_EQ(g_wifi_net[NET_OFF_SOCKS + (u32)lsk * TCPSOCK_SIZE + TCP_OFF_STATE],
+                 (u32)TCP_ST_LISTEN, "TCP :5000 auto-reopened in LISTEN");
+        t_pass("Wi-Fi Runtime TCP :5000 Pipelined DEVICE_INFO + OTA_INFO + Auto-Relisten");
     }
 }
 

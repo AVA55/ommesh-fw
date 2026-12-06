@@ -144,6 +144,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 f"arch/{arch}/core/radio_math.S",
                 f"arch/{arch}/proto/bridge_net.S",
                 f"arch/{arch}/proto/timesync.S",
+                f"arch/{arch}/proto/timeserve.S",
                 *net, *crt, "tests/test_wifi.c",
             ]),
         ]

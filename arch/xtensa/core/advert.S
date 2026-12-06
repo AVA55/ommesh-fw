@@ -157,6 +157,51 @@ mc_advert_build_packet:
     call8   mc_advert_encode_data
     mov     a4, a10                 /* a4 = app_len (preserved across call8) */
 
+    /* If repeater is serving network time, splice FEAT1_TIME_SERVER (0x4000) into sp+16 */
+    .weak mc_timeserve_is_serving
+    l8ui    a8, a2, NODE_OFF_ROLE
+    bnei    a8, MC_ADV_TYPE_REPEATER, .Lab_no_tsrv
+    movi    a8, mc_timeserve_is_serving
+    beqz    a8, .Lab_no_tsrv
+    callx8  a8
+    beqz    a10, .Lab_no_tsrv
+    addi    a5, sp, 16              /* app_data ptr */
+    l8ui    a8, a5, 0               /* flags */
+    movi    a9, 1                   /* ins */
+    bbci    a8, 4, 1f               /* MC_ADV_LATLON_MASK = bit 4 */
+    movi    a9, 9
+1:  sub     a10, a4, a9             /* tail_len */
+    movi    a11, 30
+    sub     a11, a11, a9            /* max_tail */
+    bgeu    a11, a10, 2f
+    mov     a10, a11
+3:  beqz    a10, 2f
+    add     a12, a9, a10
+    add     a12, a5, a12
+    l8ui    a12, a12, 0
+    movi    a13, 0xC0; and a12, a12, a13
+    movi    a13, 0x80; bne a12, a13, 2f
+    addi    a10, a10, -1
+    j       3b
+2:  mov     a11, a10
+4:  beqz    a11, 5f
+    addi    a11, a11, -1
+    add     a12, a9, a11
+    add     a12, a5, a12
+    l8ui    a13, a12, 0
+    s8i     a13, a12, 2
+    j       4b
+5:  add     a12, a5, a9
+    movi    a13, 0x00; s8i a13, a12, 0
+    movi    a13, 0x40; s8i a13, a12, 1
+    movi    a13, MC_ADV_FEAT1_MASK; or a8, a8, a13
+    bnez    a10, 6f
+    movi    a13, 0x7F; and a8, a8, a13
+6:  s8i     a8, a5, 0
+    add     a4, a9, a10
+    addi    a4, a4, 2
+.Lab_no_tsrv:
+
     /* Zero Packet header/meta fields */
     movi    a8, (MC_PT_ADVERT << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD
     s8i     a8, a3, PKT_OFF_HEADER

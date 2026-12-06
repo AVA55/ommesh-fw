@@ -20,6 +20,8 @@
     .weak mc_telem_handle_sub
     .weak mc_telem_handle_unsub
     .weak g_rptr_owner_info
+    .weak mc_timeserve_handle_req
+    .weak mc_ota_dispatch_active
 
     .section .rodata
     .align 4
@@ -205,9 +207,17 @@ mc_repeater_rx_admin_pkt:
     mov     a6, a10                 /* save dec_len */
     addi    a7, sp, 32
 
-    /* Direct ANON_REQ_TYPE_REGIONS (1) / OWNER (2) / BASIC (3) */
+    /* Direct ANON_REQ_TYPE_REGIONS (1) / OWNER (2) / BASIC (3) / TIME (0x1E) */
     l8ui    a8, a7, 4
-    movi    a9, ANON_REQ_TYPE_REGIONS; beq a8, a9, .Lxrap_anon_q
+    movi    a9, ANON_REQ_TYPE_TIME
+    bne     a8, a9, 10f
+    movi    a9, mc_timeserve_handle_req
+    beqz    a9, .Lxrap_ret0
+    mov     a10, a2; mov a11, a3; mov a12, sp; mov a13, a7; mov a14, a6; mov a15, a4
+    callx8  a9
+    beqz    a10, .Lxrap_ret0
+    j       .Lxrap_ret1
+10: movi    a9, ANON_REQ_TYPE_REGIONS; beq a8, a9, .Lxrap_anon_q
     movi    a9, ANON_REQ_TYPE_OWNER;   beq a8, a9, .Lxrap_anon_q
     movi    a9, ANON_REQ_TYPE_BASIC;   beq a8, a9, .Lxrap_anon_q
 
@@ -634,7 +644,11 @@ mc_repeater_rx_admin_pkt:
     movi    a10, REQ_TYPE_SUBSCRIBE;       beq a9, a10, .Lxrap_rq_sub
     movi    a10, REQ_TYPE_UNSUBSCRIBE;     beq a9, a10, .Lxrap_rq_unsub
     movi    a10, MCRS_OPCODE;              beq a9, a10, .Lxrap_rq_mcrs
-    j       .Lxrap_ret0
+    movi    a10, REQ_TYPE_OTA_BEGIN
+    bltu    a9, a10, .Lxrap_ret0
+    movi    a10, REQ_TYPE_OTA_MANIFEST
+    bltu    a10, a9, .Lxrap_ret0
+    j       .Lxrap_rq_ota
 
 .Lxrap_rq_acl:
     /* Requires admin ACL entry & dec_len >= 7 && plain[5] == 0 && plain[6] == 0 */
@@ -935,6 +949,33 @@ mc_repeater_rx_admin_pkt:
     callx8  a9
     beqz    a10, .Lxrap_ret0
     addi    a6, a10, 4
+    j       .Lxrap_rq_send
+
+.Lxrap_rq_ota:
+    /* Admin-only LoRa OTA (0xF0..0xF6) -> mc_ota_dispatch_active */
+    l32i    a10, sp, 500
+    l32i    a11, sp, 492
+    bgeu    a10, a11, .Lxrap_ret0
+    l8ui    a10, a7, 32
+    extui   a10, a10, 0, 2
+    movi    a11, PERM_ACL_ADMIN
+    bne     a10, a11, .Lxrap_ret0
+    movi    a9, mc_ota_dispatch_active
+    beqz    a9, .Lxrap_ret0
+    l8ui    a10, sp, 36
+    addi    a11, sp, 37
+    addi    a12, a6, -5
+    movi    a13, 220
+    add     a13, sp, a13
+    movi    a14, 140
+    callx8  a9
+    beqz    a10, .Lxrap_rq_ota_nr
+    addi    a6, a10, 4
+    j       .Lxrap_rq_send
+.Lxrap_rq_ota_nr:
+    beqz    a4, .Lxrap_ret1
+    s16i    a10, a4, PKT_OFF_PAYLOAD_LEN
+    j       .Lxrap_ret1
 
 .Lxrap_rq_send:
     movi    a9, 0; s32i a9, a4, 0; s32i a9, a4, 4; s32i a9, a4, 8

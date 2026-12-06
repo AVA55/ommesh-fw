@@ -358,9 +358,21 @@ mc_tcp_rx_ip:
     j       .Ltr_mnx
 .Ltr_m_est:
     lhu     t4, TCP_OFF_RPORT(t1)
-    bne     t4, s7, .Ltr_mnx
+    bne     t4, s7, .Ltr_reclaim
     lw      t4, TCP_OFF_RIP(t1)
-    bne     t4, s10, .Ltr_mnx
+    bne     t4, s10, .Ltr_reclaim
+    mv      t5, t0
+    j       .Ltr_found
+.Ltr_reclaim:
+    lbu     t4, TCP_OFF_ROLE(t1)
+    li      t6, TCP_ROLE_COMPANION
+    bne     t4, t6, .Ltr_mnx
+    lbu     t4, 47(s1)
+    andi    t4, t4, (TCP_FLG_SYN | TCP_FLG_ACK)
+    li      t6, TCP_FLG_SYN
+    bne     t4, t6, .Ltr_mnx
+    li      t6, TCP_ST_LISTEN
+    sb      t6, TCP_OFF_STATE(t1)
     mv      t5, t0
     j       .Ltr_found
 .Ltr_mnx:

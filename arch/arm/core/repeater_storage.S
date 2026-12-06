@@ -25,6 +25,9 @@
 .Lrpk_ota_owner:    .asciz "ota_owner="
 .Lrpk_time_sync:    .asciz "time_sync="
 .Lrpk_time_key:     .asciz "time_key="
+.Lrpk_time_serve:   .asciz "time_serve="
+.Lrpk_time_beacons: .asciz "time_beacons="
+.Lrpk_time_server:  .asciz "time_server="
 .Lrpk_screen:       .asciz "screen="
 
 /* ============================================================================
@@ -44,6 +47,9 @@
     .weak mc_timesync_set_mode
     .weak mc_timesync_get_clock_state
     .weak mc_timesync_set_key
+    .weak mc_timeserve_set_enabled
+    .weak mc_timeserve_set_beacons
+    .weak mc_timeserve_set_server
 
     .section .bss.rptr_ota_pol, "aw", %nobits
     .balign 4
@@ -237,6 +243,9 @@ mc_repeater_load_mcrs_flash:
     ldr     r1, =.Lrpk_ota_owner; bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_otaown
     ldr     r1, =.Lrpk_time_sync; bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tsync
     ldr     r1, =.Lrpk_time_key;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tkey
+    ldr     r1, =.Lrpk_time_serve;   bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tserve
+    ldr     r1, =.Lrpk_time_beacons; bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tbeac
+    ldr     r1, =.Lrpk_time_server;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tsrv
     ldr     r1, =.Lrpk_screen;    bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_screen
     b       .Lrml_next
 
@@ -331,6 +340,20 @@ mc_repeater_load_mcrs_flash:
     blx     r12
 1:  add     sp, sp, #32
     b       .Lrml_next
+.Lrpk_do_tserve:
+    movs    r1, #1; bl _rpk_scaled
+    ldr     r12, =mc_timeserve_set_enabled; cmp r12, #0; beq .Lrml_next
+    mov     r1, r0; mov r0, r4; blx r12; b .Lrml_next
+.Lrpk_do_tbeac:
+    movs    r1, #1; bl _rpk_scaled
+    ldr     r12, =mc_timeserve_set_beacons; cmp r12, #0; beq .Lrml_next
+    blx     r12; b .Lrml_next
+.Lrpk_do_tsrv:
+    mov     r1, #0
+2:  ldrb    r2, [r0, r1]; cbz r2, 3f; adds r1, r1, #1; cmp r1, #63; blo 2b
+3:  cbz     r1, .Lrml_next
+    ldr     r12, =mc_timeserve_set_server; cmp r12, #0; beq .Lrml_next
+    blx     r12; b .Lrml_next
 .Lrpk_do_screen:
     movs    r1, #1; bl _rpk_scaled
     cmp     r0, #2; it hi; movhi r0, #0
