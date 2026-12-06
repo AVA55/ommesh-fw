@@ -8,7 +8,6 @@
 #endif
 .include "meshcore_consts.inc"
 
-.equ OTA_WORK_BUF_SIZE,         229376
 .equ NVM_ARENA_SIZE,            16384   /* 4 x 4KB sectors */
 .equ OTA_SLOT_SIZE,             16384   /* 4 x 4KB sectors */
 
@@ -40,8 +39,6 @@ g_app_flash_ops:
 g_app_nvm_flash:    .space NVM_ARENA_SIZE
 .globl g_app_ota_slot
 g_app_ota_slot:     .space OTA_SLOT_SIZE
-.globl g_ota_work_buf
-g_ota_work_buf:     .space OTA_WORK_BUF_SIZE
 
 .section .text.app_common, "ax", @progbits
 .balign 4

@@ -178,7 +178,9 @@ mc_companion_load_mcrs_flash:
     li      a1, 3600; call .Lrvc_scaled
     li      t0, 50400; bleu a0, t0, 3f; mv a0, t0
 3:  lw      t6, 8(sp); beqz t6, 4f; neg a0, a0
-4:  la      t0, g_comp_tz_sec; sw a0, 0(t0); j .Lrvc_next
+4:  la      t0, g_comp_tz_sec; sw a0, 0(t0)
+    li      t1, 900; div t1, a0, t1
+    sb      t1, NODE_OFF_TZ_QUARTER_HRS(s0); j .Lrvc_next
 .Lrvc_k_sclk:
     li      a1, 1; call .Lrvc_scaled
     snez    a0, a0

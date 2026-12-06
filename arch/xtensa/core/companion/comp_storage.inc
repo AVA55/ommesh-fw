@@ -201,8 +201,13 @@ mc_companion_load_mcrs_flash:
 2:  s32i    a8, sp, 12
     movi    a11, 3600; call8 cpk_parse_scaled
     movi    a8, 50400; bgeu a8, a10, 3f; mov a10, a8
-3:  l32i    a8, sp, 12; beqz a8, 4f; neg a10, a10
-4:  movi    a8, g_comp_tz_sec; s32i a10, a8, 0; j .Lxcm_next
+3:  s32i    a10, sp, 16
+    movi    a11, 900; call8 xt_udiv32
+    l32i    a8, sp, 12; beqz a8, 4f; neg a10, a10
+4:  movi    a8, NODE_OFF_TZ_QUARTER_HRS; add a8, a2, a8; s8i a10, a8, 0
+    l32i    a10, sp, 16
+    l32i    a8, sp, 12; beqz a8, 5f; neg a10, a10
+5:  movi    a8, g_comp_tz_sec; s32i a10, a8, 0; j .Lxcm_next
 .Lxcm_k_sclk:
     movi    a11, 1; call8 cpk_parse_scaled
     beqz    a10, 1f; movi a10, 1

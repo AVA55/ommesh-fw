@@ -194,11 +194,11 @@ mc_mcrs_meta:
 .Lota_bs40_magic:
     .ascii "BSDIFF40"
 
-/* Static fallback work buffer for inflate/delta when OtaSession.scratch_buf == NULL */
+/* Shared 32 KiB sliding ring buffer for streaming zlib / zlib+bsdiff OTA */
     .section .bss.ota_work, "aw", %nobits
     .weak g_nrf_sim_flash_ptr
     .balign 4
-    .equ OTA_WORK_CAP, 16384
+    .equ OTA_WORK_CAP, 32768
 .Lota_work_buf:
     .space OTA_WORK_CAP
 

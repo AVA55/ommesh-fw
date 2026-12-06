@@ -631,11 +631,6 @@ app_main:
     ldr     r1, =g_app_ota_vt
     mov     r2, r5
     bl      mc_ota_init
-    ldr     r0, =g_ota_sess
-    ldr     r1, =147456
-    str     r1, [r0, #228]          /* OS_SCRATCH_CAP = 144 KB */
-    ldr     r1, =g_ota_work_buf
-    str     r1, [r0, #232]          /* OS_SCRATCH_BUF */
 
     /* Default region (#Europe + wildcard) & 32-slot ACK table */
     ldr     r0, =.Ls_reg_eu

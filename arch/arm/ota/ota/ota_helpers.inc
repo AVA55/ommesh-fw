@@ -49,24 +49,158 @@ ota_bsdiff_offtin:
     bx      lr
     .size ota_bsdiff_offtin, . - ota_bsdiff_offtin
 
+    .equ OSC_S,         0
+    .equ OSC_VT,        4
+    .equ OSC_VCTX,      8
+    .equ OSC_SRC_OFF,   12
+    .equ OSC_SRC_REM,   16
+    .equ OSC_DST_OFF,   20
+    .equ OSC_RAW_SIZE,  24
+    .equ OSC_BASE_LEN,  28
+    .equ OSC_BASE_POS,  32
+    .equ OSC_PSTATE,    36
+    .equ OSC_CTRL_HAV,  40
+    .equ OSC_MIX_REM,   44
+    .equ OSC_COPY_REM,  48
+    .equ OSC_SEEK_LO,   52
+    .equ OSC_SEEK_NEG,  56
+    .equ OSC_WBUF_FIL,  60
+    .equ OSC_ERR,       64
+    .equ OSC_CTRL_BUF,  68
+    .equ OSC_OLD_BUF,   96
+    .equ OSC_WBUF,      160
+    .equ OSC_IN_BUF,    416
+    .equ OSC_SIZE,      672
+
+/* i32 ota_st_read(OtaStreamCtx *c, u8 *buf, u32 max_len) */
     .thumb_func
-    .type ota_wbuf_append, %function
-ota_wbuf_append:
-    /* r0 = frame_sp, r1 = src, r2 = len -> r0 = 1 (ok) or 0 (flash err) */
+    .type ota_st_read, %function
+ota_st_read:
+    push    {r4-r6, lr}
+    mov     r4, r0
+    ldr     r5, [r4, #OSC_SRC_REM]
+    cbz     r5, .Losr_eof
+    cmp     r2, r5
+    it      hi
+    movhi   r2, r5
+    mov     r6, r2                  /* n */
+    ldr     r0, [r4, #OSC_VCTX]
+    mov     r3, r6
+    mov     r2, r1                  /* buf */
+    ldr     r1, [r4, #OSC_SRC_OFF]
+    ldr     r12, [r4, #OSC_VT]
+    ldr     r12, [r12, #VT_READ]
+    blx     r12
+    cbz     r0, .Losr_err
+    ldr     r0, [r4, #OSC_SRC_OFF]
+    adds    r0, r0, r6
+    str     r0, [r4, #OSC_SRC_OFF]
+    subs    r5, r5, r6
+    str     r5, [r4, #OSC_SRC_REM]
+    mov     r0, r6
+    pop     {r4-r6, pc}
+.Losr_eof:
+    movs    r0, #0
+    pop     {r4-r6, pc}
+.Losr_err:
+    movs    r0, #OTA_ERR_FLASH_ERROR
+    str     r0, [r4, #OSC_ERR]
+    mvn     r0, #0
+    pop     {r4-r6, pc}
+    .size ota_st_read, . - ota_st_read
+
+/* i32 ota_st_write_raw(OtaStreamCtx *c, const u8 *buf, u32 len)
+ *   Called at 4096B sector boundaries (plus optional final partial tail). */
+    .thumb_func
+    .type ota_st_write_raw, %function
+ota_st_write_raw:
+    push    {r4-r8, lr}
+    sub     sp, sp, #8              /* [sp,#0]=tail4 (8B aligned: 24+8=32) */
+    mov     r4, r0                  /* c */
+    mov     r5, r1                  /* buf */
+    mov     r6, r2                  /* len */
+    ldr     r7, [r4, #OSC_DST_OFF]
+    ldr     r0, [r4, #OSC_RAW_SIZE]
+    subs    r0, r0, r7
+    cmp     r6, r0
+    bhi     .Loswr_bad
+    /* Erase 4 KiB sector at dst_off (always 4096-aligned) */
+    ldr     r0, [r4, #OSC_VCTX]
+    mov     r1, r7
+    movw    r2, #4096
+    ldr     r12, [r4, #OSC_VT]
+    ldr     r12, [r12, #VT_ERASE]
+    blx     r12
+    cbz     r0, .Loswr_fl
+    /* Write 4-byte aligned prefix */
+    bic     r8, r6, #3
+    cmp     r8, #0
+    beq     .Loswr_tail
+    ldr     r0, [r4, #OSC_VCTX]
+    mov     r1, r7
+    mov     r2, r5
+    mov     r3, r8
+    ldr     r12, [r4, #OSC_VT]
+    ldr     r12, [r12, #VT_WRITE]
+    blx     r12
+    cbz     r0, .Loswr_fl
+.Loswr_tail:
+    subs    r2, r6, r8              /* rem = 0..3 */
+    cbz     r2, .Loswr_ok
+    mvn     r0, #0
+    str     r0, [sp, #0]            /* 0xFFFFFFFF */
+    movs    r1, #0
+1:  adds    r3, r8, r1
+    ldrb    r0, [r5, r3]
+    strb    r0, [sp, r1]
+    adds    r1, r1, #1
+    cmp     r1, r2
+    blo     1b
+    ldr     r0, [r4, #OSC_VCTX]
+    add     r1, r7, r8
+    mov     r2, sp
+    movs    r3, #4
+    ldr     r12, [r4, #OSC_VT]
+    ldr     r12, [r12, #VT_WRITE]
+    blx     r12
+    cbz     r0, .Loswr_fl
+.Loswr_ok:
+    adds    r7, r7, r6
+    str     r7, [r4, #OSC_DST_OFF]
+    movs    r0, #0
+    add     sp, sp, #8
+    pop     {r4-r8, pc}
+.Loswr_bad:
+    movs    r0, #OTA_ERR_BAD_IMAGE
+    str     r0, [r4, #OSC_ERR]
+    b       .Loswr_ret_err
+.Loswr_fl:
+    movs    r0, #OTA_ERR_FLASH_ERROR
+    str     r0, [r4, #OSC_ERR]
+.Loswr_ret_err:
+    mvn     r0, #0
+    add     sp, sp, #8
+    pop     {r4-r8, pc}
+    .size ota_st_write_raw, . - ota_st_write_raw
+
+/* i32 ota_st_wbuf_append(OtaStreamCtx *c, const u8 *src, u32 len) -> 0 ok / -1 err */
+    .thumb_func
+    .type ota_st_wbuf_append, %function
+ota_st_wbuf_append:
     push    {r4-r8, lr}
     mov     r4, r0
     mov     r5, r1
     mov     r6, r2
-    ldr     r7, [r4, #68]           /* wbuf_fill */
-    ldr     r8, [r4, #72]           /* flash_off */
+    ldr     r7, [r4, #OSC_WBUF_FIL]
+    ldr     r8, [r4, #OSC_DST_OFF]
 .Lowba_lp:
     cbz     r6, .Lowba_ok
-    rsb     r0, r7, #256            /* space = 256 - fill */
+    rsb     r0, r7, #256
     cmp     r6, r0
     it      lo
-    movlo   r0, r6                  /* chunk */
-    add     r1, r4, #168
-    add     r1, r1, r7              /* dst */
+    movlo   r0, r6
+    add     r1, r4, #OSC_WBUF
+    add     r1, r1, r7
     mov     r2, r0
 1:  ldrb    r3, [r5], #1
     strb    r3, [r1], #1
@@ -76,11 +210,21 @@ ota_wbuf_append:
     adds    r7, r7, r0
     cmp     r7, #256
     blo     .Lowba_lp
-    ldr     r0, [r4, #8]            /* ctx */
-    mov     r1, r8                  /* flash_off */
-    add     r2, r4, #168            /* wbuf */
+    /* Erase sector when dst_off is 4096-aligned */
+    lsls    r0, r8, #20
+    bne     2f
+    ldr     r0, [r4, #OSC_VCTX]
+    mov     r1, r8
+    movw    r2, #4096
+    ldr     r12, [r4, #OSC_VT]
+    ldr     r12, [r12, #VT_ERASE]
+    blx     r12
+    cbz     r0, .Lowba_err
+2:  ldr     r0, [r4, #OSC_VCTX]
+    mov     r1, r8
+    add     r2, r4, #OSC_WBUF
     movw    r3, #256
-    ldr     r12, [r4, #4]           /* vt */
+    ldr     r12, [r4, #OSC_VT]
     ldr     r12, [r12, #VT_WRITE]
     blx     r12
     cbz     r0, .Lowba_err
@@ -88,382 +232,360 @@ ota_wbuf_append:
     movs    r7, #0
     b       .Lowba_lp
 .Lowba_ok:
-    str     r7, [r4, #68]
-    str     r8, [r4, #72]
-    movs    r0, #1
+    str     r7, [r4, #OSC_WBUF_FIL]
+    str     r8, [r4, #OSC_DST_OFF]
+    movs    r0, #0
     pop     {r4-r8, pc}
 .Lowba_err:
-    movs    r0, #0
+    movs    r0, #OTA_ERR_FLASH_ERROR
+    str     r0, [r4, #OSC_ERR]
+    mvn     r0, #0
     pop     {r4-r8, pc}
-    .size ota_wbuf_append, . - ota_wbuf_append
+    .size ota_st_wbuf_append, . - ota_st_wbuf_append
 
+/* i32 ota_st_write_delta(OtaStreamCtx *c, const u8 *data, u32 len) -> 0 ok / -1 err
+ *   Streaming interleaved bsdiff Patcher (exact parity with meshcore::ota::Patcher). */
     .thumb_func
-    .type ota_bsdiff_stream_slot0, %function
-ota_bsdiff_stream_slot0:
-    /* r0 = OtaSession *s, r1 = patch, r2 = patch_len -> r0 = OTA_ERR_* */
-    push    {r4-r11, lr}            /* 36 bytes */
-    sub     sp, sp, #428            /* 36 + 428 = 464 (8B aligned) */
-    str     r0, [sp, #0]            /* s */
-    ldr     r3, [r0, #OS_VT]
-    cmp     r3, #0
-    beq     .Lobds_fl_err
-    ldr     r12, [r3, #VT_READ_RUNNING]
-    cmp     r12, #0
-    beq     .Lobds_fl_err
-    str     r3, [sp, #4]            /* vt */
-    ldr     r3, [r0, #OS_CTX]
-    str     r3, [sp, #8]            /* ctx */
-    ldr     r3, [r0, #OS_BASE_LEN]
-    str     r3, [sp, #12]           /* old_len */
-    ldr     r3, [r0, #OS_RAW_SIZE]
-    str     r3, [sp, #16]           /* raw_size */
+    .type ota_st_write_delta, %function
+ota_st_write_delta:
+    push    {r4-r10, lr}
+    mov     r4, r0                  /* c */
+    mov     r5, r1                  /* data */
+    mov     r6, r2                  /* len */
+.Loswd_lp:
+    cmp     r6, #0
+    beq     .Loswd_ok
+    ldr     r0, [r4, #OSC_PSTATE]
+    cmp     r0, #0
+    beq     .Loswd_ctrl
+    cmp     r0, #1
+    beq     .Loswd_mix
+    b       .Loswd_copy
 
-    mov     r4, r1                  /* patch */
-    mov     r5, r2                  /* patch_len */
-    cmp     r5, #32
-    blo     .Lobds_raw_hdr
-    ldr     r0, =.Lota_bs40_magic
-    movs    r1, #0
-1:  ldrb    r2, [r4, r1]
-    ldrb    r3, [r0, r1]
-    cmp     r2, r3
-    bne     .Lobds_raw_hdr
-    adds    r1, r1, #1
-    cmp     r1, #8
-    blo     1b
-
-    /* BSDIFF40 32B header */
-    movs    r0, #1
-    str     r0, [sp, #20]           /* is_bs40 = 1 */
-    adds    r0, r4, #8
-    bl      ota_bsdiff_offtin
-    orrs    r1, r1, r2
-    bne     .Lobds_bad_img
-    mov     r6, r0                  /* ctrl_len */
-
-    adds    r0, r4, #16
-    bl      ota_bsdiff_offtin
-    orrs    r1, r1, r2
-    bne     .Lobds_bad_img
-    mov     r7, r0                  /* diff_len */
-
-    adds    r0, r4, #24
-    bl      ota_bsdiff_offtin
-    orrs    r1, r1, r2
-    bne     .Lobds_bad_img
-    ldr     r3, [sp, #16]           /* raw_size */
-    cmp     r0, r3
-    bne     .Lobds_bad_img
-
-    subs    r0, r5, #32
+.Loswd_ctrl:
+    ldr     r7, [r4, #OSC_CTRL_HAV]
+    rsb     r0, r7, #24
     cmp     r6, r0
-    bhi     .Lobds_bad_img
-    subs    r0, r0, r6
-    cmp     r7, r0
-    bhi     .Lobds_bad_img
+    it      lo
+    movlo   r0, r6                  /* n */
+    add     r1, r4, #OSC_CTRL_BUF
+    add     r1, r1, r7
+    mov     r2, r0
+1:  ldrb    r3, [r5], #1
+    strb    r3, [r1], #1
+    subs    r2, r2, #1
+    bne     1b
+    subs    r6, r6, r0
+    adds    r7, r7, r0
+    str     r7, [r4, #OSC_CTRL_HAV]
+    cmp     r7, #24
+    blo     .Loswd_lp
 
-    adds    r0, r4, #32
-    str     r0, [sp, #24]           /* ctrl_start */
-    adds    r1, r0, r6
-    str     r1, [sp, #28]           /* ctrl_end */
-    str     r1, [sp, #32]           /* diff_start */
-    adds    r2, r1, r7
-    str     r2, [sp, #36]           /* diff_end */
-    str     r2, [sp, #40]           /* extra_start */
-    adds    r3, r4, r5
-    str     r3, [sp, #44]           /* extra_end */
-    b       .Lobds_pass0
-
-.Lobds_raw_hdr:
-    movs    r0, #0
-    str     r0, [sp, #20]           /* is_bs40 = 0 */
-    str     r4, [sp, #24]           /* ctrl_start = patch */
-    adds    r0, r4, r5
-    str     r0, [sp, #28]           /* ctrl_end = patch_end */
-    str     r0, [sp, #32]
-    str     r0, [sp, #36]
-    str     r0, [sp, #40]
-    str     r0, [sp, #44]
-
-.Lobds_pass0:
-    /* Dry-run validation pass before erasing staging flash */
-    ldr     r4, [sp, #24]           /* c = ctrl_start */
-    ldr     r5, [sp, #32]           /* d = diff_start */
-    ldr     r6, [sp, #40]           /* e = extra_start */
-    movs    r7, #0                  /* op = 0 */
-    movs    r8, #0                  /* np = 0 */
-.Lobds_p0_lp:
-    ldr     r0, [sp, #20]
-    cbz     r0, 1f
-    ldr     r1, [sp, #16]
-    cmp     r8, r1
-    beq     .Lobds_p0_done
-    b       2f
-1:  ldr     r1, [sp, #28]
-    cmp     r4, r1
-    beq     .Lobds_p0_done
-2:  ldr     r1, [sp, #28]
-    subs    r1, r1, r4
-    cmp     r1, #24
-    blo     .Lobds_bad_img
-
-    mov     r0, r4
+    /* Parse 24-byte control record: mix(u64), copy(u64), seek(i64 sign-mag) */
+    add     r0, r4, #OSC_CTRL_BUF
     bl      ota_bsdiff_offtin
     orrs    r1, r1, r2
-    bne     .Lobds_bad_img
-    mov     r9, r0                  /* mix */
+    bne     .Loswd_bad
+    mov     r8, r0                  /* mix */
 
-    adds    r0, r4, #8
+    add     r0, r4, #(OSC_CTRL_BUF + 8)
     bl      ota_bsdiff_offtin
     orrs    r1, r1, r2
-    bne     .Lobds_bad_img
-    mov     r10, r0                 /* copy */
+    bne     .Loswd_bad
+    mov     r9, r0                  /* copy */
 
-    adds    r0, r4, #16
+    add     r0, r4, #(OSC_CTRL_BUF + 16)
     bl      ota_bsdiff_offtin
     cmp     r1, #0
-    bne     .Lobds_bad_img
-    mov     r11, r0                 /* seek_mag */
-    str     r2, [sp, #88]           /* seek_neg */
-    adds    r4, r4, #24
+    bne     .Loswd_bad
+    str     r0, [r4, #OSC_SEEK_LO]
+    str     r2, [r4, #OSC_SEEK_NEG]
 
-    ldr     r0, [sp, #16]           /* raw_size */
-    subs    r0, r0, r8
-    cmp     r9, r0
-    bhi     .Lobds_bad_img
-    subs    r0, r0, r9
-    cmp     r10, r0
-    bhi     .Lobds_bad_img
-
-    ldr     r0, [sp, #12]           /* old_len */
-    subs    r0, r0, r7
-    cmp     r9, r0
-    bhi     .Lobds_bad_img
-
-    ldr     r0, [sp, #20]
-    cbz     r0, .Lobds_p0_raw
-    ldr     r0, [sp, #36]           /* diff_end */
-    subs    r0, r0, r5
-    cmp     r9, r0
-    bhi     .Lobds_bad_img
-    add     r5, r5, r9
-    ldr     r0, [sp, #44]           /* extra_end */
-    subs    r0, r0, r6
-    cmp     r10, r0
-    bhi     .Lobds_bad_img
-    add     r6, r6, r10
-    b       .Lobds_p0_adv
-.Lobds_p0_raw:
-    ldr     r0, [sp, #28]
-    subs    r0, r0, r4
-    cmp     r9, r0
-    bhi     .Lobds_bad_img
-    subs    r0, r0, r9
-    cmp     r10, r0
-    bhi     .Lobds_bad_img
-    add     r4, r4, r9
-    add     r4, r4, r10
-
-.Lobds_p0_adv:
-    add     r7, r7, r9
-    add     r8, r8, r9
-    add     r8, r8, r10
-
-    ldr     r0, [sp, #20]
-    cbz     r0, 3f
-    ldr     r1, [sp, #16]
+    /* Bounds check: mix + copy <= raw_size - (dst_off + wbuf_fill), base_pos + mix <= base_len */
+    ldr     r0, [r4, #OSC_DST_OFF]
+    ldr     r1, [r4, #OSC_WBUF_FIL]
+    adds    r0, r0, r1
+    ldr     r1, [r4, #OSC_RAW_SIZE]
+    subs    r1, r1, r0              /* room */
     cmp     r8, r1
-    beq     .Lobds_p0_done
-    b       4f
-3:  ldr     r1, [sp, #28]
-    cmp     r4, r1
-    beq     .Lobds_p0_done
-4:  ldr     r2, [sp, #88]           /* seek_neg */
-    cbnz    r2, 5f
-    ldr     r0, [sp, #12]
-    subs    r0, r0, r7
-    cmp     r11, r0
-    bhi     .Lobds_bad_img
-    add     r7, r7, r11
-    b       .Lobds_p0_lp
-5:  cmp     r11, r7
-    bhi     .Lobds_bad_img
-    sub     r7, r7, r11
-    b       .Lobds_p0_lp
+    bhi     .Loswd_bad
+    subs    r1, r1, r8
+    cmp     r9, r1
+    bhi     .Loswd_bad
 
-.Lobds_p0_done:
-    ldr     r0, [sp, #16]
-    cmp     r8, r0
-    bne     .Lobds_bad_img
+    ldr     r0, [r4, #OSC_BASE_POS]
+    ldr     r1, [r4, #OSC_BASE_LEN]
+    subs    r1, r1, r0
+    cmp     r8, r1
+    bhi     .Loswd_bad
 
-    /* Erase staging flash [0, align4096(raw_size)) */
-    movw    r1, #4095
-    adds    r2, r0, r1
-    bic     r2, r2, r1
-    ldr     r0, [sp, #8]            /* ctx */
-    movs    r1, #0
-    ldr     r12, [sp, #4]           /* vt */
-    ldr     r12, [r12, #VT_ERASE]
-    blx     r12
-    cmp     r0, #0
-    beq     .Lobds_fl_err
+    str     r8, [r4, #OSC_MIX_REM]
+    str     r9, [r4, #OSC_COPY_REM]
+    movs    r0, #1
+    str     r0, [r4, #OSC_PSTATE]
+    b       .Loswd_lp
 
-    /* Pass 1: stream reconstruction into wbuf[256] -> VT_WRITE */
-    ldr     r0, [sp, #24]; str r0, [sp, #48] /* ctrl_cur */
-    ldr     r0, [sp, #32]; str r0, [sp, #52] /* diff_cur */
-    ldr     r0, [sp, #40]; str r0, [sp, #56] /* extra_cur */
-    movs    r0, #0
-    str     r0, [sp, #60]           /* old_pos */
-    str     r0, [sp, #64]           /* new_pos */
-    str     r0, [sp, #68]           /* wbuf_fill */
-    str     r0, [sp, #72]           /* flash_off */
-
-.Lobds_p1_lp:
-    ldr     r0, [sp, #20]
-    cbz     r0, 1f
-    ldr     r1, [sp, #64]
-    ldr     r2, [sp, #16]
-    cmp     r1, r2
-    beq     .Lobds_p1_flush
-    b       2f
-1:  ldr     r1, [sp, #48]
-    ldr     r2, [sp, #28]
-    cmp     r1, r2
-    beq     .Lobds_p1_flush
-2:  ldr     r4, [sp, #48]           /* ctrl_cur */
-    mov     r0, r4; bl ota_read_u32; str r0, [sp, #76] /* mix */
-    adds    r0, r4, #8; bl ota_read_u32; str r0, [sp, #80] /* copy */
-    adds    r0, r4, #16; bl ota_bsdiff_offtin
-    str     r0, [sp, #84]           /* seek_lo */
-    str     r2, [sp, #88]           /* seek_neg */
-    adds    r4, r4, #24
-
-    ldr     r0, [sp, #20]
-    cbz     r0, 3f
-    str     r4, [sp, #48]
-    ldr     r5, [sp, #52]; str r5, [sp, #92] /* diff_src */
-    ldr     r0, [sp, #76]; add r5, r5, r0; str r5, [sp, #52]
-    ldr     r6, [sp, #56]; str r6, [sp, #96] /* extra_src */
-    ldr     r0, [sp, #80]; add r6, r6, r0; str r6, [sp, #56]
-    b       4f
-3:  str     r4, [sp, #92]           /* diff_src */
-    ldr     r0, [sp, #76]; add r4, r4, r0
-    str     r4, [sp, #96]           /* extra_src */
-    ldr     r0, [sp, #80]; add r4, r4, r0
-    str     r4, [sp, #48]
-4:
-    /* Mix loop in 64B chunks */
-    ldr     r7, [sp, #76]           /* rem = mix */
-.Lobds_mix_lp:
-    cbz     r7, .Lobds_copy
-    movs    r8, #64
+.Loswd_mix:
+    ldr     r7, [r4, #OSC_MIX_REM]
+    cbnz    r7, 2f
+    movs    r0, #2
+    str     r0, [r4, #OSC_PSTATE]
+    b       .Loswd_lp
+2:  movs    r8, #64
     cmp     r7, r8
     it      lo
-    movlo   r8, r7                  /* n = min(rem, 64) */
+    movlo   r8, r7
+    cmp     r6, r8
+    it      lo
+    movlo   r8, r6                  /* n = min(len, min(64, mix_rem)) */
 
-    ldr     r0, [sp, #8]            /* ctx */
-    ldr     r1, [sp, #60]           /* old_pos */
-    add     r2, sp, #104            /* rbuf */
+    ldr     r0, [r4, #OSC_VCTX]
+    ldr     r1, [r4, #OSC_BASE_POS]
+    add     r2, r4, #OSC_OLD_BUF
     mov     r3, r8
-    ldr     r12, [sp, #4]
+    ldr     r12, [r4, #OSC_VT]
     ldr     r12, [r12, #VT_READ_RUNNING]
     blx     r12
     cmp     r0, #0
-    beq     .Lobds_fl_err
+    beq     .Loswd_fl
 
-    add     r0, sp, #104
-    ldr     r1, [sp, #92]           /* diff_src */
-    mov     r2, r8
-5:  ldrb    r3, [r0]
-    ldrb    r12, [r1], #1
-    adds    r3, r3, r12
-    strb    r3, [r0], #1
-    subs    r2, r2, #1
-    bne     5b
-    str     r1, [sp, #92]
+    add     r0, r4, #OSC_OLD_BUF
+    mov     r1, r8
+3:  ldrb    r2, [r0]
+    ldrb    r3, [r5], #1
+    adds    r2, r2, r3
+    strb    r2, [r0], #1
+    subs    r1, r1, #1
+    bne     3b
 
-    mov     r0, sp
-    add     r1, sp, #104
+    mov     r0, r4
+    add     r1, r4, #OSC_OLD_BUF
     mov     r2, r8
-    bl      ota_wbuf_append
+    bl      ota_st_wbuf_append
     cmp     r0, #0
-    beq     .Lobds_fl_err
+    blt     .Loswd_ret_err
 
-    ldr     r0, [sp, #60]; add r0, r0, r8; str r0, [sp, #60]
-    ldr     r0, [sp, #64]; add r0, r0, r8; str r0, [sp, #64]
+    ldr     r0, [r4, #OSC_BASE_POS]
+    add     r0, r0, r8
+    str     r0, [r4, #OSC_BASE_POS]
     subs    r7, r7, r8
-    b       .Lobds_mix_lp
+    str     r7, [r4, #OSC_MIX_REM]
+    subs    r6, r6, r8
+    cmp     r7, #0
+    bne     .Loswd_lp
+    movs    r0, #2
+    str     r0, [r4, #OSC_PSTATE]
+    b       .Loswd_lp
 
-.Lobds_copy:
-    ldr     r2, [sp, #80]           /* copy */
-    cbz     r2, .Lobds_seek
-    mov     r0, sp
-    ldr     r1, [sp, #96]           /* extra_src */
-    bl      ota_wbuf_append
+.Loswd_copy:
+    ldr     r7, [r4, #OSC_COPY_REM]
+    cbnz    r7, 4f
+    /* Apply seek and return to CTRL state */
+    ldr     r0, [r4, #OSC_BASE_POS]
+    ldr     r1, [r4, #OSC_SEEK_LO]
+    ldr     r2, [r4, #OSC_SEEK_NEG]
+    cbnz    r2, 5f
+    ldr     r3, [r4, #OSC_BASE_LEN]
+    subs    r3, r3, r0
+    cmp     r1, r3
+    bhi     .Loswd_bad
+    adds    r0, r0, r1
+    b       6f
+5:  cmp     r1, r0
+    bhi     .Loswd_bad
+    subs    r0, r0, r1
+6:  str     r0, [r4, #OSC_BASE_POS]
+    movs    r0, #0
+    str     r0, [r4, #OSC_PSTATE]
+    str     r0, [r4, #OSC_CTRL_HAV]
+    b       .Loswd_lp
+
+4:  mov     r8, r7
+    cmp     r6, r8
+    it      lo
+    movlo   r8, r6                  /* n = min(len, copy_rem) */
+    mov     r0, r4
+    mov     r1, r5
+    mov     r2, r8
+    bl      ota_st_wbuf_append
     cmp     r0, #0
-    beq     .Lobds_fl_err
-    ldr     r0, [sp, #64]
-    ldr     r1, [sp, #80]
-    add     r0, r0, r1
-    str     r0, [sp, #64]
+    blt     .Loswd_ret_err
+    add     r5, r5, r8
+    subs    r6, r6, r8
+    subs    r7, r7, r8
+    str     r7, [r4, #OSC_COPY_REM]
+    b       .Loswd_lp
 
-.Lobds_seek:
-    ldr     r0, [sp, #20]
-    cbz     r0, 6f
-    ldr     r1, [sp, #64]
-    ldr     r2, [sp, #16]
-    cmp     r1, r2
-    beq     .Lobds_p1_flush
-    b       7f
-6:  ldr     r1, [sp, #48]
-    ldr     r2, [sp, #28]
-    cmp     r1, r2
-    beq     .Lobds_p1_flush
-7:  ldr     r0, [sp, #60]           /* old_pos */
-    ldr     r1, [sp, #84]           /* seek_lo */
-    ldr     r2, [sp, #88]           /* seek_neg */
-    cbnz    r2, 8f
-    add     r0, r0, r1
-    str     r0, [sp, #60]
-    b       .Lobds_p1_lp
-8:  sub     r0, r0, r1
-    str     r0, [sp, #60]
-    b       .Lobds_p1_lp
+.Loswd_ok:
+    movs    r0, #0
+    pop     {r4-r10, pc}
+.Loswd_bad:
+    movs    r0, #OTA_ERR_BAD_IMAGE
+    str     r0, [r4, #OSC_ERR]
+    b       .Loswd_ret_err
+.Loswd_fl:
+    movs    r0, #OTA_ERR_FLASH_ERROR
+    str     r0, [r4, #OSC_ERR]
+.Loswd_ret_err:
+    mvn     r0, #0
+    pop     {r4-r10, pc}
+    .size ota_st_write_delta, . - ota_st_write_delta
 
-.Lobds_p1_flush:
-    ldr     r7, [sp, #68]           /* wbuf_fill */
-    cbz     r7, .Lobds_ok
-    adds    r8, r7, #3
-    bic     r8, r8, #3              /* align4(fill) */
+/* u32 ota_stage_zlib_stream(OtaSession *s, u8 *ring32k) -> OTA_ERR_*
+ *   Streams zlib (whole image OR bsdiff delta) directly from s->base in flash
+ *   to slot offset [0..raw_size) using ONLY the 32 KiB ring buffer! */
+    .thumb_func
+    .type ota_stage_zlib_stream, %function
+ota_stage_zlib_stream:
+    push    {r4-r7, lr}             /* 20 bytes */
+    sub     sp, sp, #716            /* 20 + 716 = 736 (8B aligned); [0..31]=McZlibStream, [32..703]=OtaStreamCtx */
+    mov     r4, r0                  /* s */
+    mov     r5, r1                  /* ring32k */
+    add     r6, sp, #32             /* c = &OtaStreamCtx */
+
+    /* Zero OtaStreamCtx scalar header (0..95) */
+    movs    r0, #0
+    movs    r1, #0
+1:  str     r0, [r6, r1]
+    adds    r1, r1, #4
+    cmp     r1, #96
+    blo     1b
+
+    ldr     r7, [r4, #OS_VT]
+    cmp     r7, #0
+    beq     .Loszs_fl
+    str     r4, [r6, #OSC_S]
+    str     r7, [r6, #OSC_VT]
+    ldr     r0, [r4, #OS_CTX]
+    str     r0, [r6, #OSC_VCTX]
+    ldr     r0, [r4, #OS_BASE_OFFSET]
+    str     r0, [r6, #OSC_SRC_OFF]
+    ldr     r0, [r4, #OS_SIZE]
+    str     r0, [r6, #OSC_SRC_REM]
+    ldr     r0, [r4, #OS_RAW_SIZE]
+    str     r0, [r6, #OSC_RAW_SIZE]
+    ldr     r0, [r4, #OS_BASE_LEN]
+    str     r0, [r6, #OSC_BASE_LEN]
+
+    ldrb    r0, [r4, #OS_FLAGS]
+    tst     r0, #OTA_FLAG_DELTA
+    bne     .Loszs_prep_delta
+
+    /* Whole-image ZLIB */
+    ldr     r0, =ota_st_write_raw
+    ldr     r1, [r4, #OS_RAW_SIZE]  /* max_out = raw_size */
+    b       .Loszs_run
+
+.Loszs_prep_delta:
+    ldr     r0, [r7, #VT_READ_RUNNING]
+    cmp     r0, #0
+    beq     .Loszs_fl
+    ldr     r0, =ota_st_write_delta
+    movs    r1, #0                  /* max_out = unlimited (Patcher enforces raw_size) */
+
+.Loszs_run:
+    ldr     r2, =ota_st_read
+    str     r2, [sp, #0]            /* st.read_fn */
+    str     r6, [sp, #4]            /* st.read_ctx = c */
+    str     r0, [sp, #8]            /* st.write_fn */
+    str     r6, [sp, #12]           /* st.write_ctx = c */
+    str     r5, [sp, #16]           /* st.ring = ring32k */
+    add     r2, r6, #OSC_IN_BUF
+    str     r2, [sp, #20]           /* st.in_buf */
+    movw    r2, #256
+    str     r2, [sp, #24]           /* st.in_buf_cap */
+    str     r1, [sp, #28]           /* st.max_out */
+
+    mov     r0, sp
+    bl      mc_zlib_inflate_stream
+    cmp     r0, #0
+    blt     .Loszs_err
+
+    ldrb    r1, [r4, #OS_FLAGS]
+    tst     r1, #OTA_FLAG_DELTA
+    bne     .Loszs_fin_delta
+
+    /* Whole-image ZLIB: verify exact raw_size produced */
+    ldr     r1, [r4, #OS_RAW_SIZE]
+    cmp     r0, r1
+    bne     .Loszs_bad
+    ldr     r2, [r6, #OSC_DST_OFF]
+    cmp     r2, r1
+    bne     .Loszs_bad
+    b       .Loszs_ok
+
+.Loszs_fin_delta:
+    /* Check Patcher ended in clean state */
+    ldr     r0, [r6, #OSC_PSTATE]
+    cbz     r0, 2f
+    cmp     r0, #1
+    beq     3f
+    /* pstate == 2: copy_rem must be 0 */
+    ldr     r1, [r6, #OSC_COPY_REM]
+    cbnz    r1, .Loszs_bad
+    b       4f
+2:  /* pstate == 0: ctrl_have must be 0 */
+    ldr     r1, [r6, #OSC_CTRL_HAV]
+    cbnz    r1, .Loszs_bad
+    b       4f
+3:  /* pstate == 1: mix_rem == 0 && copy_rem == 0 */
+    ldr     r1, [r6, #OSC_MIX_REM]
+    ldr     r2, [r6, #OSC_COPY_REM]
+    orrs    r1, r1, r2
+    bne     .Loszs_bad
+4:  /* Flush remaining wbuf */
+    ldr     r5, [r6, #OSC_WBUF_FIL]
+    cbz     r5, 7f
+    ldr     r7, [r6, #OSC_DST_OFF]
+    lsls    r0, r7, #20
+    bne     5f
+    ldr     r0, [r6, #OSC_VCTX]
+    mov     r1, r7
+    movw    r2, #4096
+    ldr     r12, [r6, #OSC_VT]
+    ldr     r12, [r12, #VT_ERASE]
+    blx     r12
+    cbz     r0, .Loszs_fl
+5:  adds    r3, r5, #3
+    bic     r3, r3, #3              /* align4(fill) */
     movs    r0, #0xFF
-    add     r1, sp, #168
-9:  cmp     r7, r8
-    bhs     10f
-    strb    r0, [r1, r7]
-    adds    r7, r7, #1
-    b       9b
-10: ldr     r0, [sp, #8]            /* ctx */
-    ldr     r1, [sp, #72]           /* flash_off */
-    add     r2, sp, #168
-    mov     r3, r8
-    ldr     r12, [sp, #4]
+    add     r1, r6, #OSC_WBUF
+    mov     r2, r5
+6:  cmp     r2, r3
+    bhs     8f
+    strb    r0, [r1, r2]
+    adds    r2, r2, #1
+    b       6b
+8:  ldr     r0, [r6, #OSC_VCTX]
+    mov     r1, r7
+    add     r2, r6, #OSC_WBUF
+    /* r3 = align4(fill) */
+    ldr     r12, [r6, #OSC_VT]
     ldr     r12, [r12, #VT_WRITE]
     blx     r12
-    cbz     r0, .Lobds_fl_err
+    cbz     r0, .Loszs_fl
+    adds    r7, r7, r5
+    str     r7, [r6, #OSC_DST_OFF]
+7:  ldr     r0, [r6, #OSC_DST_OFF]
+    ldr     r1, [r4, #OS_RAW_SIZE]
+    cmp     r0, r1
+    bne     .Loszs_bad
 
-.Lobds_ok:
+.Loszs_ok:
     movs    r0, #OTA_ERR_OK
-    add     sp, sp, #428
-    pop     {r4-r11, pc}
-.Lobds_bad_img:
+    b       .Loszs_ret
+.Loszs_err:
+    ldr     r0, [r6, #OSC_ERR]
+    cbnz    r0, .Loszs_ret
+.Loszs_bad:
     movs    r0, #OTA_ERR_BAD_IMAGE
-    add     sp, sp, #428
-    pop     {r4-r11, pc}
-.Lobds_fl_err:
+    b       .Loszs_ret
+.Loszs_fl:
     movs    r0, #OTA_ERR_FLASH_ERROR
-    add     sp, sp, #428
-    pop     {r4-r11, pc}
-    .size ota_bsdiff_stream_slot0, . - ota_bsdiff_stream_slot0
+.Loszs_ret:
+    add     sp, sp, #716
+    pop     {r4-r7, pc}
+    .size ota_stage_zlib_stream, . - ota_stage_zlib_stream
     .ltorg
 
     .thumb_func

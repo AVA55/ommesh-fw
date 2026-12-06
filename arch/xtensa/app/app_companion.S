@@ -35,7 +35,6 @@
 .equ GPS_STATE_SIZE,            44
 .equ UI_STATE_SIZE,             48
 .equ NVM_STAGE_SIZE,            8192
-.equ OTA_WORK_BUF_SIZE,         196608
 
     .weak g_ui_ota_src
     .weak hal_display_blit_1bit
@@ -89,6 +88,7 @@ g_log_st:       .space LOG_STATE_SIZE
 g_gps:          .space GPS_STATE_SIZE
 g_ui:           .space UI_STATE_SIZE
 g_unix_ms:      .space 8
+g_last_sec_ms:  .space 4
 g_last_tel_ms:  .space 4
 g_last_ui_ms:   .space 4
 g_xt_msg_lit:   .space 4
@@ -170,10 +170,6 @@ comp_phase2_boot:
     movi    a4, g_ota_sess
     movi    a8, 2                   /* MCRS_ROLE_COMPANION */
     s8i     a8, a4, 25
-    movi    a8, g_ota_work_buf
-    s32i    a8, a4, 112
-    movi    a8, OTA_WORK_BUF_SIZE
-    s32i    a8, a4, 116
 
     /* Default RTC epoch before MCRS load */
     movi    a8, 1735689600
@@ -763,12 +759,38 @@ app_main:
     add     a10, a4, a10
     call8   sx1262_init
     call8   hal_esp_ota_confirm
+    call8   hal_millis
+    movi    a8, g_last_sec_ms
+    s32i    a10, a8, 0
 
     /* === Main Companion Loop === */
 .Lcomp_loop:
     call8   hal_wdt_feed
     call8   hal_millis
     s32i    a10, a4, NODE_OFF_UPTIME_MS
+
+    /* 1 Hz RTC tick (catch-up loop handles slow e-paper refreshes > 1s) */
+    movi    a8, g_last_sec_ms
+    l32i    a9, a8, 0
+    movi    a12, 1000
+.Lcomp_1hz:
+    sub     a11, a10, a9
+    bltu    a11, a12, .Lcomp_1hz_done
+    add     a9, a9, a12
+    s32i    a9, a8, 0
+    l32i    a11, a4, NODE_OFF_RTC_SEC
+    addi    a11, a11, 1
+    s32i    a11, a4, NODE_OFF_RTC_SEC
+    movi    a13, g_unix_ms
+    l32i    a14, a13, 0
+    l32i    a15, a13, 4
+    add     a11, a14, a12
+    bgeu    a11, a14, 1f
+    addi    a15, a15, 1
+1:  s32i    a11, a13, 0
+    s32i    a15, a13, 4
+    j       .Lcomp_1hz
+.Lcomp_1hz_done:
     mov     a11, a10
     mov     a10, a4
     call8   comp_poll_ui_gps

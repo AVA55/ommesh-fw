@@ -260,7 +260,7 @@ REQUIRED_LIVE_SYMBOLS = (
     "mc_ed25519_verify",
     "mc_ed25519_key_exchange",
     "mc_ota_handle_req",
-    "mc_zlib_decompress",
+    "mc_zlib_inflate_stream",
     "mc_release_verify_envelope",
     "mc_inplace_build_plan",
     "mc_p256_ecdh",

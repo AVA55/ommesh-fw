@@ -21,8 +21,6 @@ g_plan_buf:     .space 4160
     .global g_fw_st
 g_fw_st:        .space 16
     .balign 4
-    .global g_ota_work_buf
-g_ota_work_buf: .space 147456
     .global g_ota_apply_len
 g_ota_apply_len: .word 0
     .global g_nrf_sim_flash_ptr

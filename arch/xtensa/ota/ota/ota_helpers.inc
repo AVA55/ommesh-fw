@@ -577,42 +577,189 @@
  *                                       u32 patch_len=a4) -> OTA_ERR_*
  *   Validates bsdiff40 / raw bsdiff in RAM, erases staging flash [0..raw_size),
  *   and streams reconstruction directly via VT_OFF_READ_RUN + VT_OFF_WRITE!
+ * Streaming flash-to-flash ZLIB / ZLIB+BSDIFF OTA staging (32 KiB ring only!)
  * ============================================================================ */
-    .section .rodata
-    .align 4
-.Lota_bs40_magic:
-    .ascii "BSDIFF40"
-    .text
+    .equ OSC_S,         0
+    .equ OSC_VT,        4
+    .equ OSC_VCTX,      8
+    .equ OSC_SRC_OFF,   12
+    .equ OSC_SRC_REM,   16
+    .equ OSC_DST_OFF,   20
+    .equ OSC_RAW_SIZE,  24
+    .equ OSC_BASE_LEN,  28
+    .equ OSC_BASE_POS,  32
+    .equ OSC_PSTATE,    36
+    .equ OSC_CTRL_HAV,  40
+    .equ OSC_MIX_REM,   44
+    .equ OSC_COPY_REM,  48
+    .equ OSC_SEEK_LO,   52
+    .equ OSC_SEEK_NEG,  56
+    .equ OSC_WBUF_FIL,  60
+    .equ OSC_ERR,       64
+    .equ OSC_CTRL_BUF,  68
+    .equ OSC_OLD_BUF,   96
+    .equ OSC_WBUF,      160
+    .equ OSC_IN_BUF,    416
+    .equ OSC_SIZE,      672
 
+    .text
+    .literal_position
+
+/* i32 .Lota_st_read(OtaStreamCtx *c, u8 *buf, u32 max_len) */
     .align 4
-    .type .Lota_wbuf_append, @function
-.Lota_wbuf_append:
-    /* a2 = frame_sp, a3 = src, a4 = len -> a2 = 1 (ok) / 0 (err) */
+    .type .Lota_st_read, @function
+.Lota_st_read:
     entry   sp, 32
-    l32i    a5, a2, 16              /* wbuf_fill */
-    l32i    a6, a2, 56              /* flash_off */
+    l32i    a5, a2, OSC_SRC_REM
+    beqz    a5, .Lxsr_eof
+    mov     a6, a4
+    bgeu    a5, a6, 1f
+    mov     a6, a5                  /* n = min(max_len, src_rem) */
+1:  l32i    a10, a2, OSC_VCTX
+    l32i    a11, a2, OSC_SRC_OFF
+    mov     a12, a3                 /* buf */
+    mov     a13, a6
+    l32i    a8, a2, OSC_VT
+    l32i    a8, a8, VT_OFF_READ
+    beqz    a8, .Lxsr_err
+    callx8  a8
+    beqz    a10, .Lxsr_err
+    l32i    a8, a2, OSC_SRC_OFF
+    add     a8, a8, a6
+    s32i    a8, a2, OSC_SRC_OFF
+    sub     a5, a5, a6
+    s32i    a5, a2, OSC_SRC_REM
+    mov     a2, a6
+    retw.n
+.Lxsr_eof:
+    movi    a2, 0
+    retw.n
+.Lxsr_err:
+    movi    a8, OTA_ERR_FLASH_ERROR
+    s32i    a8, a2, OSC_ERR
+    movi    a2, -1
+    retw.n
+    .size .Lota_st_read, .-.Lota_st_read
+
+/* i32 .Lota_st_write_raw(OtaStreamCtx *c, const u8 *buf, u32 len) */
+    .align 4
+    .type .Lota_st_write_raw, @function
+.Lota_st_write_raw:
+    entry   sp, 48                  /* sp+0..3: tail4 (top 32B free for WindowOverflow8) */
+    l32i    a5, a2, OSC_DST_OFF
+    l32i    a8, a2, OSC_RAW_SIZE
+    sub     a8, a8, a5
+    bltu    a8, a4, .Lxswr_bad
+
+    /* Erase 4 KiB sector at dst_off (always 4096-aligned) */
+    l32i    a10, a2, OSC_VCTX
+    mov     a11, a5
+    movi    a12, 4096
+    l32i    a8, a2, OSC_VT
+    l32i    a8, a8, VT_OFF_ERASE
+    beqz    a8, .Lxswr_fl
+    callx8  a8
+    beqz    a10, .Lxswr_fl
+
+    /* Write aligned prefix */
+    movi    a8, -4
+    and     a6, a4, a8              /* aligned = len & ~3 */
+    beqz    a6, .Lxswr_tail
+    l32i    a10, a2, OSC_VCTX
+    mov     a11, a5
+    mov     a12, a3
+    mov     a13, a6
+    l32i    a8, a2, OSC_VT
+    l32i    a8, a8, VT_OFF_WRITE
+    beqz    a8, .Lxswr_fl
+    callx8  a8
+    beqz    a10, .Lxswr_fl
+
+.Lxswr_tail:
+    sub     a7, a4, a6              /* rem = 0..3 */
+    beqz    a7, .Lxswr_ok
+    movi    a8, -1
+    s32i    a8, sp, 0
+    movi    a8, 0
+    add     a9, a3, a6
+1:  add     a10, a9, a8
+    l8ui    a10, a10, 0
+    add     a11, sp, a8
+    s8i     a10, a11, 0
+    addi    a8, a8, 1
+    bltu    a8, a7, 1b
+    l32i    a10, a2, OSC_VCTX
+    add     a11, a5, a6
+    mov     a12, sp
+    movi    a13, 4
+    l32i    a8, a2, OSC_VT
+    l32i    a8, a8, VT_OFF_WRITE
+    beqz    a8, .Lxswr_fl
+    callx8  a8
+    beqz    a10, .Lxswr_fl
+
+.Lxswr_ok:
+    add     a5, a5, a4
+    s32i    a5, a2, OSC_DST_OFF
+    movi    a2, 0
+    retw.n
+.Lxswr_bad:
+    movi    a8, OTA_ERR_BAD_IMAGE
+    s32i    a8, a2, OSC_ERR
+    movi    a2, -1
+    retw.n
+.Lxswr_fl:
+    movi    a8, OTA_ERR_FLASH_ERROR
+    s32i    a8, a2, OSC_ERR
+    movi    a2, -1
+    retw.n
+    .size .Lota_st_write_raw, .-.Lota_st_write_raw
+
+/* i32 .Lota_st_wbuf_append(OtaStreamCtx *c, const u8 *src, u32 len) -> 0/-1 */
+    .align 4
+    .type .Lota_st_wbuf_append, @function
+.Lota_st_wbuf_append:
+    entry   sp, 32
+    l32i    a5, a2, OSC_WBUF_FIL
+    l32i    a6, a2, OSC_DST_OFF
 .Lxwba_lp:
     beqz    a4, .Lxwba_ok
     movi    a7, 256
-    sub     a7, a7, a5              /* space */
-    bgeu    a4, a7, 1f; mov a7, a4
-1:  movi    a8, 176
+    sub     a7, a7, a5
+    bgeu    a4, a7, 1f
+    mov     a7, a4
+1:  movi    a8, OSC_WBUF
     add     a8, a2, a8
-    add     a8, a8, a5              /* dst */
+    add     a8, a8, a5
     mov     a9, a7
-2:  l8ui    a10, a3, 0; s8i a10, a8, 0
-    addi    a3, a3, 1; addi a8, a8, 1; addi a9, a9, -1; bnez a9, 2b
+2:  l8ui    a10, a3, 0
+    s8i     a10, a8, 0
+    addi    a3, a3, 1
+    addi    a8, a8, 1
+    addi    a9, a9, -1
+    bnez    a9, 2b
     sub     a4, a4, a7
     add     a5, a5, a7
     movi    a7, 256
     bltu    a5, a7, .Lxwba_lp
 
-    l32i    a10, a2, 4              /* ctx */
-    mov     a11, a6                 /* flash_off */
-    movi    a12, 176
-    add     a12, a2, a12            /* wbuf */
+    /* Erase sector when dst_off is 4096-aligned */
+    extui   a8, a6, 0, 12
+    bnez    a8, 3f
+    l32i    a10, a2, OSC_VCTX
+    mov     a11, a6
+    movi    a12, 4096
+    l32i    a8, a2, OSC_VT
+    l32i    a8, a8, VT_OFF_ERASE
+    beqz    a8, .Lxwba_err
+    callx8  a8
+    beqz    a10, .Lxwba_err
+3:  l32i    a10, a2, OSC_VCTX
+    mov     a11, a6
+    movi    a12, OSC_WBUF
+    add     a12, a2, a12
     movi    a13, 256
-    l32i    a8, a2, 0               /* vt */
+    l32i    a8, a2, OSC_VT
     l32i    a8, a8, VT_OFF_WRITE
     beqz    a8, .Lxwba_err
     callx8  a8
@@ -621,294 +768,340 @@
     movi    a5, 0
     j       .Lxwba_lp
 .Lxwba_ok:
-    s32i    a5, a2, 16
-    s32i    a6, a2, 56
-    movi    a2, 1
-    retw.n
-.Lxwba_err:
+    s32i    a5, a2, OSC_WBUF_FIL
+    s32i    a6, a2, OSC_DST_OFF
     movi    a2, 0
     retw.n
-    .size .Lota_wbuf_append, .-.Lota_wbuf_append
+.Lxwba_err:
+    movi    a8, OTA_ERR_FLASH_ERROR
+    s32i    a8, a2, OSC_ERR
+    movi    a2, -1
+    retw.n
+    .size .Lota_st_wbuf_append, .-.Lota_st_wbuf_append
 
+/* i32 .Lota_st_write_delta(OtaStreamCtx *c, const u8 *data, u32 len) -> 0/-1 */
     .align 4
-    .type .Lota_bsdiff_stream_run, @function
-.Lota_bsdiff_stream_run:
-    /* sp+0..111 locals, sp+112..175 rbuf[64], sp+176..431 wbuf[256] */
-    entry   sp, 480
-    l32i    a8, a2, OS_OFF_VT
-    beqz    a8, .Lbss_fl_err
-    l32i    a9, a8, VT_OFF_READ_RUN
-    beqz    a9, .Lbss_fl_err
-    l32i    a9, a8, VT_OFF_ERASE
-    beqz    a9, .Lbss_fl_err
-    l32i    a9, a8, VT_OFF_WRITE
-    beqz    a9, .Lbss_fl_err
-    s32i    a8, sp, 0               /* vt */
-    l32i    a9, a2, OS_OFF_CTX
-    s32i    a9, sp, 4               /* ctx */
-    l32i    a9, a2, OS_OFF_BASE_LEN
-    s32i    a9, sp, 8               /* old_len */
-    l32i    a9, a2, OS_OFF_RAW_SIZE
-    s32i    a9, sp, 12              /* raw_size */
+    .literal_position
+    .type .Lota_st_write_delta, @function
+.Lota_st_write_delta:
+    entry   sp, 32
+.Lxswd_lp:
+    beqz    a4, .Lxswd_ok
+    l32i    a8, a2, OSC_PSTATE
+    beqz    a8, .Lxswd_ctrl
+    beqi    a8, 1, .Lxswd_mix
+    j       .Lxswd_copy
 
-    bltui   a4, 32, .Lbss_mode_raw
-    movi    a8, .Lota_bs40_magic
-    movi    a9, 0
-.Lbss_chk_mag:
-    add     a10, a3, a9
-    add     a11, a8, a9
-    l8ui    a10, a10, 0
-    l8ui    a11, a11, 0
-    bne     a10, a11, .Lbss_mode_raw
-    addi    a9, a9, 1
-    bltui   a9, 8, .Lbss_chk_mag
-
-    /* BSDIFF40 32-byte header */
-    addi    a10, a3, 12; call8 .Lota_u32_le; bnez a10, .Lbss_bad_img
-    addi    a10, a3, 8;  call8 .Lota_u32_le; mov  a2, a10       /* ctrl_len */
-    addi    a10, a3, 20; call8 .Lota_u32_le; bnez a10, .Lbss_bad_img
-    addi    a10, a3, 16; call8 .Lota_u32_le; mov  a5, a10       /* diff_len */
-    addi    a10, a3, 28; call8 .Lota_u32_le; bnez a10, .Lbss_bad_img
-    addi    a10, a3, 24; call8 .Lota_u32_le; mov  a7, a10       /* target_new_size */
-
-    l32i    a8, sp, 12              /* raw_size */
-    bne     a7, a8, .Lbss_bad_img
-    addi    a8, a4, -32
-    bltu    a8, a2, .Lbss_bad_img
-    sub     a8, a8, a2
-    bltu    a8, a5, .Lbss_bad_img
-
-    addi    a9, a3, 32
-    s32i    a9, sp, 72              /* ctrl_start */
-    add     a9, a9, a2
-    s32i    a9, sp, 32              /* ctrl_end */
-    s32i    a9, sp, 76              /* diff_start */
-    add     a9, a9, a5
-    s32i    a9, sp, 40              /* diff_end */
-    s32i    a9, sp, 80              /* extra_start */
-    add     a9, a3, a4
-    s32i    a9, sp, 48              /* extra_end */
-    movi    a8, 1
-    s32i    a8, sp, 52              /* is_bsdiff40 = 1 */
-    j       .Lbss_pass0
-
-.Lbss_mode_raw:
-    s32i    a3, sp, 72              /* ctrl_start = patch */
-    add     a8, a3, a4
-    s32i    a8, sp, 32              /* ctrl_end */
-    s32i    a8, sp, 76
-    s32i    a8, sp, 40
-    s32i    a8, sp, 80
-    s32i    a8, sp, 48
-    movi    a8, 0
-    s32i    a8, sp, 52              /* is_bsdiff40 = 0 */
-
-.Lbss_pass0:
-    /* Dry-run validation pass before erasing staging flash */
-    l32i    a4, sp, 72              /* ctrl_cur */
-    l32i    a5, sp, 76              /* diff_cur */
-    l32i    a6, sp, 80              /* extra_cur */
-    movi    a7, 0                   /* old_pos */
-    movi    a2, 0                   /* new_pos */
-.Lbss_p0_lp:
-    l32i    a8, sp, 52
-    beqz    a8, 1f
-    l32i    a9, sp, 12
-    beq     a2, a9, .Lbss_p0_done
-    j       2f
-1:  l32i    a9, sp, 32
-    beq     a4, a9, .Lbss_p0_done
-2:  l32i    a9, sp, 32
-    sub     a9, a9, a4
+.Lxswd_ctrl:
+    l32i    a5, a2, OSC_CTRL_HAV
+    movi    a6, 24
+    sub     a6, a6, a5
+    bgeu    a4, a6, 1f
+    mov     a6, a4
+1:  addi    a8, a2, OSC_CTRL_BUF
+    add     a8, a8, a5
+    mov     a9, a6
+2:  l8ui    a10, a3, 0
+    s8i     a10, a8, 0
+    addi    a3, a3, 1
+    addi    a8, a8, 1
+    addi    a9, a9, -1
+    bnez    a9, 2b
+    sub     a4, a4, a6
+    add     a5, a5, a6
+    s32i    a5, a2, OSC_CTRL_HAV
     movi    a8, 24
-    bltu    a9, a8, .Lbss_bad_img
+    bltu    a5, a8, .Lxswd_lp
 
-    addi    a10, a4, 4;  call8 .Lota_u32_le; bnez a10, .Lbss_bad_img
-    mov     a10, a4;     call8 .Lota_u32_le; s32i a10, sp, 84   /* mix */
-    addi    a10, a4, 12; call8 .Lota_u32_le; bnez a10, .Lbss_bad_img
-    addi    a10, a4, 8;  call8 .Lota_u32_le; s32i a10, sp, 88   /* copy */
-    addi    a10, a4, 20; call8 .Lota_u32_le; s32i a10, sp, 92   /* seek_hi */
-    addi    a10, a4, 16; call8 .Lota_u32_le; s32i a10, sp, 96   /* seek_lo */
-    addi    a4, a4, 24
+    /* Parse 24-byte control record */
+    addi    a10, a2, (OSC_CTRL_BUF + 4)
+    call8   .Lota_u32_le
+    bnez    a10, .Lxswd_bad
+    addi    a10, a2, OSC_CTRL_BUF
+    call8   .Lota_u32_le
+    mov     a5, a10                 /* mix */
 
-    l32i    a8, sp, 84              /* mix */
-    l32i    a9, sp, 88              /* copy */
-    l32i    a10, sp, 12             /* raw_size */
-    sub     a10, a10, a2
-    bltu    a10, a8, .Lbss_bad_img
-    sub     a10, a10, a8
-    bltu    a10, a9, .Lbss_bad_img
+    addi    a10, a2, (OSC_CTRL_BUF + 12)
+    call8   .Lota_u32_le
+    bnez    a10, .Lxswd_bad
+    addi    a10, a2, (OSC_CTRL_BUF + 8)
+    call8   .Lota_u32_le
+    mov     a6, a10                 /* copy */
 
-    l32i    a10, sp, 8              /* old_len */
-    sub     a10, a10, a7
-    bltu    a10, a8, .Lbss_bad_img
+    addi    a10, a2, (OSC_CTRL_BUF + 20)
+    call8   .Lota_u32_le
+    extui   a7, a10, 31, 1          /* seek_neg */
+    slli    a8, a10, 1
+    bnez    a8, .Lxswd_bad          /* seek mag hi32 != 0 */
+    s32i    a7, a2, OSC_SEEK_NEG
 
-    l32i    a10, sp, 52
-    beqz    a10, 3f
-    l32i    a10, sp, 40; sub a10, a10, a5; bltu a10, a8, .Lbss_bad_img; add a5, a5, a8
-    l32i    a10, sp, 48; sub a10, a10, a6; bltu a10, a9, .Lbss_bad_img; add a6, a6, a9
-    j       4f
-3:  l32i    a10, sp, 32; sub a10, a10, a4; bltu a10, a8, .Lbss_bad_img
-    sub     a10, a10, a8; bltu a10, a9, .Lbss_bad_img
-    add     a4, a4, a8; add a4, a4, a9
-4:  add     a7, a7, a8
-    add     a2, a2, a8
-    add     a2, a2, a9
+    addi    a10, a2, (OSC_CTRL_BUF + 16)
+    call8   .Lota_u32_le
+    s32i    a10, a2, OSC_SEEK_LO
 
-    l32i    a10, sp, 52
-    beqz    a10, 5f
-    l32i    a11, sp, 12; beq a2, a11, .Lbss_p0_done; j 6f
-5:  l32i    a11, sp, 32; beq a4, a11, .Lbss_p0_done
-6:  l32i    a10, sp, 92             /* seek_hi */
-    l32i    a11, sp, 96             /* seek_lo */
-    extui   a12, a10, 31, 1
-    slli    a10, a10, 1
-    bnez    a10, .Lbss_bad_img
-    bnez    a12, 7f
-    l32i    a13, sp, 8; sub a13, a13, a7; bltu a13, a11, .Lbss_bad_img
-    add     a7, a7, a11; j .Lbss_p0_lp
-7:  bltu    a7, a11, .Lbss_bad_img
-    sub     a7, a7, a11; j .Lbss_p0_lp
+    /* Bounds check */
+    l32i    a8, a2, OSC_DST_OFF
+    l32i    a9, a2, OSC_WBUF_FIL
+    add     a8, a8, a9
+    l32i    a9, a2, OSC_RAW_SIZE
+    sub     a9, a9, a8              /* room */
+    bltu    a9, a5, .Lxswd_bad
+    sub     a9, a9, a5
+    bltu    a9, a6, .Lxswd_bad
 
-.Lbss_p0_done:
-    l32i    a8, sp, 12
-    bne     a2, a8, .Lbss_bad_img
+    l32i    a8, a2, OSC_BASE_POS
+    l32i    a9, a2, OSC_BASE_LEN
+    sub     a9, a9, a8
+    bltu    a9, a5, .Lxswd_bad
 
-    /* Erase staging flash [0, align4096(raw_size)) */
-    addi    a9, a8, -1
-    srli    a9, a9, 12
-    addi    a9, a9, 1
-    slli    a12, a9, 12
-    l32i    a10, sp, 4              /* ctx */
-    movi    a11, 0
-    l32i    a8, sp, 0
-    l32i    a8, a8, VT_OFF_ERASE
-    callx8  a8
-    beqz    a10, .Lbss_fl_err
+    s32i    a5, a2, OSC_MIX_REM
+    s32i    a6, a2, OSC_COPY_REM
+    movi    a8, 1
+    s32i    a8, a2, OSC_PSTATE
+    j       .Lxswd_lp
 
-    /* Pass 1: stream reconstruction into wbuf[256] -> VT_OFF_WRITE */
-    l32i    a8, sp, 72; s32i a8, sp, 28 /* ctrl_ptr */
-    l32i    a8, sp, 76; s32i a8, sp, 36 /* diff_ptr */
-    l32i    a8, sp, 80; s32i a8, sp, 44 /* extra_ptr */
-    movi    a8, 0
-    s32i    a8, sp, 16              /* wbuf_fill = 0 */
-    s32i    a8, sp, 20              /* old_pos = 0 */
-    s32i    a8, sp, 24              /* new_pos = 0 */
-    s32i    a8, sp, 56              /* flash_off = 0 */
-
-.Lbss_loop:
-    l32i    a4, sp, 28              /* ctrl_ptr */
-    l32i    a5, sp, 32              /* ctrl_end */
-    l32i    a8, sp, 52
-    beqz    a8, 1f
-    l32i    a9, sp, 24
-    l32i    a10, sp, 12
-    beq     a9, a10, .Lbss_flush
-    j       2f
-1:  beq     a4, a5, .Lbss_flush
-2:  mov     a10, a4;     call8 .Lota_u32_le; mov a2, a10        /* a2 = mix */
-    addi    a10, a4, 8;  call8 .Lota_u32_le; mov a3, a10        /* a3 = copy */
-    addi    a10, a4, 20; call8 .Lota_u32_le; mov a6, a10        /* a6 = seek_hi */
-    addi    a10, a4, 16; call8 .Lota_u32_le; mov a7, a10        /* a7 = seek_lo */
-    addi    a4, a4, 24
-
-    l32i    a8, sp, 52
-    beqz    a8, 3f
-    s32i    a4, sp, 28
-    l32i    a10, sp, 36; s32i a10, sp, 60; add a10, a10, a2; s32i a10, sp, 36
-    l32i    a11, sp, 44; s32i a11, sp, 64; add a11, a11, a3; s32i a11, sp, 44
-    j       4f
-3:  s32i    a4, sp, 60              /* diff_src */
-    add     a11, a4, a2; s32i a11, sp, 64 /* extra_src */
-    add     a12, a11, a3; s32i a12, sp, 28
-4:  s32i    a3, sp, 88              /* copy */
-    s32i    a6, sp, 92              /* seek_hi */
-    s32i    a7, sp, 96              /* seek_lo */
-
-.Lbss_mix_outer:
-    beqz    a2, .Lbss_do_copy
-    movi    a5, 64
-    bgeu    a2, a5, 5f; mov a5, a2
-5:  l32i    a10, sp, 4              /* ctx */
-    l32i    a11, sp, 20             /* old_pos */
-    addi    a12, sp, 112            /* rbuf[64] */
-    mov     a13, a5
-    l32i    a8, sp, 0
-    l32i    a8, a8, VT_OFF_READ_RUN
-    callx8  a8
-    beqz    a10, .Lbss_fl_err
-
-    addi    a8, sp, 112
-    l32i    a9, sp, 60              /* diff_src */
-    mov     a10, a5
-6:  l8ui    a11, a8, 0; l8ui a12, a9, 0; add a11, a11, a12; s8i a11, a8, 0
-    addi    a8, a8, 1; addi a9, a9, 1; addi a10, a10, -1; bnez a10, 6b
-    s32i    a9, sp, 60
-
-    mov     a10, sp
-    addi    a11, sp, 112
-    mov     a12, a5
-    call8   .Lota_wbuf_append
-    beqz    a10, .Lbss_fl_err
-
-    l32i    a8, sp, 20; add a8, a8, a5; s32i a8, sp, 20
-    l32i    a8, sp, 24; add a8, a8, a5; s32i a8, sp, 24
-    sub     a2, a2, a5
-    j       .Lbss_mix_outer
-
-.Lbss_do_copy:
-    l32i    a3, sp, 88
-    beqz    a3, .Lbss_do_seek
-    mov     a10, sp
-    l32i    a11, sp, 64
-    mov     a12, a3
-    call8   .Lota_wbuf_append
-    beqz    a10, .Lbss_fl_err
-    l32i    a8, sp, 24; add a8, a8, a3; s32i a8, sp, 24
-
-.Lbss_do_seek:
-    l32i    a8, sp, 52
-    beqz    a8, 7f
-    l32i    a9, sp, 24; l32i a10, sp, 12; beq a9, a10, .Lbss_flush; j 8f
-7:  l32i    a9, sp, 28; l32i a10, sp, 32; beq a9, a10, .Lbss_flush
-8:  l32i    a6, sp, 92
-    l32i    a7, sp, 96
-    l32i    a13, sp, 20
-    extui   a14, a6, 31, 1
-    bnez    a14, 9f
-    add     a13, a13, a7; s32i a13, sp, 20; j .Lbss_loop
-9:  sub     a13, a13, a7; s32i a13, sp, 20; j .Lbss_loop
-
-.Lbss_flush:
-    l32i    a5, sp, 16              /* wbuf_fill */
-    beqz    a5, .Lbss_ok
-    addi    a6, a5, 3
-    movi    a8, -4
-    and     a6, a6, a8              /* align4(fill) */
-    movi    a7, 0xFF
-    movi    a8, 176
-    add     a8, sp, a8
-10: bgeu    a5, a6, 11f
-    add     a9, a8, a5; s8i a7, a9, 0; addi a5, a5, 1; j 10b
-11: l32i    a10, sp, 4              /* ctx */
-    l32i    a11, sp, 56             /* flash_off */
-    mov     a12, a8
+.Lxswd_mix:
+    l32i    a5, a2, OSC_MIX_REM
+    bnez    a5, 3f
+    movi    a8, 2
+    s32i    a8, a2, OSC_PSTATE
+    j       .Lxswd_lp
+3:  movi    a6, 64
+    bgeu    a5, a6, 4f
+    mov     a6, a5
+4:  bgeu    a4, a6, 5f
+    mov     a6, a4                  /* n = min(len, min(64, mix_rem)) */
+5:  l32i    a10, a2, OSC_VCTX
+    l32i    a11, a2, OSC_BASE_POS
+    addi    a12, a2, OSC_OLD_BUF
     mov     a13, a6
-    l32i    a9, sp, 0
-    l32i    a9, a9, VT_OFF_WRITE
-    callx8  a9
-    beqz    a10, .Lbss_fl_err
+    l32i    a8, a2, OSC_VT
+    l32i    a8, a8, VT_OFF_READ_RUN
+    beqz    a8, .Lxswd_fl
+    callx8  a8
+    beqz    a10, .Lxswd_fl
 
-.Lbss_ok:
+    addi    a8, a2, OSC_OLD_BUF
+    mov     a9, a6
+6:  l8ui    a10, a8, 0
+    l8ui    a11, a3, 0
+    add     a10, a10, a11
+    s8i     a10, a8, 0
+    addi    a8, a8, 1
+    addi    a3, a3, 1
+    addi    a9, a9, -1
+    bnez    a9, 6b
+
+    mov     a10, a2
+    addi    a11, a2, OSC_OLD_BUF
+    mov     a12, a6
+    call8   .Lota_st_wbuf_append
+    bltz    a10, .Lxswd_ret_err
+
+    l32i    a8, a2, OSC_BASE_POS
+    add     a8, a8, a6
+    s32i    a8, a2, OSC_BASE_POS
+    sub     a5, a5, a6
+    s32i    a5, a2, OSC_MIX_REM
+    sub     a4, a4, a6
+    bnez    a5, .Lxswd_lp
+    movi    a8, 2
+    s32i    a8, a2, OSC_PSTATE
+    j       .Lxswd_lp
+
+.Lxswd_copy:
+    l32i    a5, a2, OSC_COPY_REM
+    bnez    a5, 7f
+    l32i    a8, a2, OSC_BASE_POS
+    l32i    a9, a2, OSC_SEEK_LO
+    l32i    a10, a2, OSC_SEEK_NEG
+    bnez    a10, 8f
+    l32i    a11, a2, OSC_BASE_LEN
+    sub     a11, a11, a8
+    bltu    a11, a9, .Lxswd_bad
+    add     a8, a8, a9
+    j       9f
+8:  bltu    a8, a9, .Lxswd_bad
+    sub     a8, a8, a9
+9:  s32i    a8, a2, OSC_BASE_POS
+    movi    a8, 0
+    s32i    a8, a2, OSC_PSTATE
+    s32i    a8, a2, OSC_CTRL_HAV
+    j       .Lxswd_lp
+
+7:  mov     a6, a5
+    bgeu    a4, a6, 10f
+    mov     a6, a4
+10: mov     a10, a2
+    mov     a11, a3
+    mov     a12, a6
+    call8   .Lota_st_wbuf_append
+    bltz    a10, .Lxswd_ret_err
+    add     a3, a3, a6
+    sub     a4, a4, a6
+    sub     a5, a5, a6
+    s32i    a5, a2, OSC_COPY_REM
+    j       .Lxswd_lp
+
+.Lxswd_ok:
+    movi    a2, 0
+    retw.n
+.Lxswd_bad:
+    movi    a8, OTA_ERR_BAD_IMAGE
+    s32i    a8, a2, OSC_ERR
+    movi    a2, -1
+    retw.n
+.Lxswd_fl:
+    movi    a8, OTA_ERR_FLASH_ERROR
+    s32i    a8, a2, OSC_ERR
+.Lxswd_ret_err:
+    movi    a2, -1
+    retw.n
+    .size .Lota_st_write_delta, .-.Lota_st_write_delta
+
+/* u32 .Lota_stage_zlib_stream(OtaSession *s, u8 *ring32k) -> OTA_ERR_*
+ *   Stack frame: 752 bytes (sp+0..31 = McZlibStream, sp+32..703 = OtaStreamCtx,
+ *   top 48B free for WindowOverflow8). */
+    .align 4
+    .literal_position
+    .type .Lota_stage_zlib_stream, @function
+.Lota_stage_zlib_stream:
+    entry   sp, 752
+    addi    a4, sp, 32              /* c = &OtaStreamCtx */
+
+    /* Zero OtaStreamCtx scalar header (0..95) */
+    movi    a8, 0
+    mov     a9, a4
+    addi    a10, a4, 96
+1:  s32i    a8, a9, 0
+    addi    a9, a9, 4
+    bltu    a9, a10, 1b
+
+    l32i    a5, a2, OS_OFF_VT
+    beqz    a5, .Lxszs_fl
+    s32i    a2, a4, OSC_S
+    s32i    a5, a4, OSC_VT
+    l32i    a8, a2, OS_OFF_CTX
+    s32i    a8, a4, OSC_VCTX
+    l32i    a8, a2, OS_OFF_BASE
+    s32i    a8, a4, OSC_SRC_OFF
+    l32i    a8, a2, OS_OFF_SIZE
+    s32i    a8, a4, OSC_SRC_REM
+    l32i    a8, a2, OS_OFF_RAW_SIZE
+    s32i    a8, a4, OSC_RAW_SIZE
+    l32i    a8, a2, OS_OFF_BASE_LEN
+    s32i    a8, a4, OSC_BASE_LEN
+
+    l8ui    a8, a2, OS_OFF_FLAGS
+    extui   a8, a8, 1, 1            /* OTA_FLAG_DELTA */
+    bnez    a8, .Lxszs_prep_delta
+
+    movi    a6, .Lota_st_write_raw
+    l32i    a7, a2, OS_OFF_RAW_SIZE
+    j       .Lxszs_run
+
+.Lxszs_prep_delta:
+    l32i    a8, a5, VT_OFF_READ_RUN
+    beqz    a8, .Lxszs_fl
+    movi    a6, .Lota_st_write_delta
+    movi    a7, 0                   /* max_out unlimited */
+
+.Lxszs_run:
+    movi    a8, .Lota_st_read
+    s32i    a8, sp, 0               /* read_fn */
+    s32i    a4, sp, 4               /* read_ctx */
+    s32i    a6, sp, 8               /* write_fn */
+    s32i    a4, sp, 12              /* write_ctx */
+    s32i    a3, sp, 16              /* ring32k */
+    movi    a8, OSC_IN_BUF
+    add     a8, a4, a8
+    s32i    a8, sp, 20              /* in_buf */
+    movi    a8, 256
+    s32i    a8, sp, 24              /* in_buf_cap */
+    s32i    a7, sp, 28              /* max_out */
+
+    mov     a10, sp
+    call8   mc_zlib_inflate_stream
+    bltz    a10, .Lxszs_err
+
+    l8ui    a8, a2, OS_OFF_FLAGS
+    extui   a8, a8, 1, 1
+    bnez    a8, .Lxszs_fin_delta
+
+    /* Whole-image ZLIB: verify exact raw_size */
+    l32i    a8, a2, OS_OFF_RAW_SIZE
+    bne     a10, a8, .Lxszs_bad
+    l32i    a9, a4, OSC_DST_OFF
+    bne     a9, a8, .Lxszs_bad
+    j       .Lxszs_ok
+
+.Lxszs_fin_delta:
+    l32i    a8, a4, OSC_PSTATE
+    beqz    a8, 2f
+    beqi    a8, 1, 3f
+    l32i    a9, a4, OSC_COPY_REM
+    bnez    a9, .Lxszs_bad
+    j       4f
+2:  l32i    a9, a4, OSC_CTRL_HAV
+    bnez    a9, .Lxszs_bad
+    j       4f
+3:  l32i    a9, a4, OSC_MIX_REM
+    l32i    a10, a4, OSC_COPY_REM
+    or      a9, a9, a10
+    bnez    a9, .Lxszs_bad
+4:  l32i    a5, a4, OSC_WBUF_FIL
+    beqz    a5, 7f
+    l32i    a6, a4, OSC_DST_OFF
+    extui   a8, a6, 0, 12
+    bnez    a8, 5f
+    l32i    a10, a4, OSC_VCTX
+    mov     a11, a6
+    movi    a12, 4096
+    l32i    a8, a4, OSC_VT
+    l32i    a8, a8, VT_OFF_ERASE
+    beqz    a8, .Lxszs_fl
+    callx8  a8
+    beqz    a10, .Lxszs_fl
+5:  addi    a7, a5, 3
+    movi    a8, -4
+    and     a7, a7, a8              /* align4(fill) */
+    movi    a8, OSC_WBUF
+    add     a8, a4, a8
+    movi    a9, 0xFF
+    mov     a10, a5
+6:  bgeu    a10, a7, 8f
+    add     a11, a8, a10
+    s8i     a9, a11, 0
+    addi    a10, a10, 1
+    j       6b
+8:  l32i    a10, a4, OSC_VCTX
+    mov     a11, a6
+    mov     a12, a8
+    mov     a13, a7
+    l32i    a9, a4, OSC_VT
+    l32i    a9, a9, VT_OFF_WRITE
+    beqz    a9, .Lxszs_fl
+    callx8  a9
+    beqz    a10, .Lxszs_fl
+    add     a6, a6, a5
+    s32i    a6, a4, OSC_DST_OFF
+7:  l32i    a8, a4, OSC_DST_OFF
+    l32i    a9, a2, OS_OFF_RAW_SIZE
+    bne     a8, a9, .Lxszs_bad
+
+.Lxszs_ok:
     movi    a2, OTA_ERR_OK
     retw.n
-.Lbss_bad_img:
+.Lxszs_err:
+    l32i    a2, a4, OSC_ERR
+    bnez    a2, 9f
+.Lxszs_bad:
     movi    a2, OTA_ERR_BAD_IMAGE
     retw.n
-.Lbss_fl_err:
+.Lxszs_fl:
     movi    a2, OTA_ERR_FLASH_ERROR
-    retw.n
-    .size .Lota_bsdiff_stream_run, .-.Lota_bsdiff_stream_run
+9:  retw.n
+    .size .Lota_stage_zlib_stream, .-.Lota_stage_zlib_stream
 
 
 /* ============================================================================

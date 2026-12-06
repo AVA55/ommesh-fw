@@ -31,7 +31,6 @@
 .equ OTA_POL_ROLE,              145
 .equ OTA_SCRATCH_BUF,           1848
 .equ OTA_SCRATCH_CAP,           1852
-.equ OTA_WORK_BUF_SIZE,         229376
 .equ FWS_SIZE,                  16
 .equ FWS_TRIAL_SLOT,            0
 .equ FWS_NO_TRIAL,              0xFF
@@ -213,12 +212,6 @@ g_ui_gps_valid:     .byte 0
     la      t0, .Lcmp_ota_sess
     li      t1, MCRS_ROLE_COMPANION
     sb      t1, OTA_POL_ROLE(t0)
-    la      t1, g_ota_work_buf
-    li      t2, 1848
-    add     t3, t0, t2
-    sw      t1, 0(t3)
-    li      t1, OTA_WORK_BUF_SIZE
-    sw      t1, 4(t3)
 
     /* Load MCRS blobs + MCLG contacts from ESP32 companion partition */
     la      t0, g_esp_comp_base

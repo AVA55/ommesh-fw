@@ -7,7 +7,7 @@ architectures (`arm` nRF52840, `rv32` ESP32-C6, `xtensa` ESP32-S3) and BOTH role
 (`companion` and `repeater`):
 
   1. Image & Metadata Audit across all 18 firmware targets + 2 standalone installers:
-     - `.mcrs` ELF metadata (`MCRS\\x01`, board ID, role ID, `"v1.18.0-asm"`)
+     - `.mcrs` ELF metadata (`MCRS\\x01`, board ID, role ID, `"v1.19.0-asm"`)
      - nRF52840 `.uf2` & `.bin` (`0x26000` vectors, `MCRS-NRF` SHA-256 trailer, zero-CRC)
      - ESP32-C6 / ESP32-S3 `.bin` (`0xE9`, `chip_id`, `esptool` checksum & SHA-256)
      - Real `ota-sign.exe` `.mcfw` Ed25519 root+owner envelopes & `ota-delta.exe` `bsdiff40` `.mcfd`
@@ -432,7 +432,7 @@ def stage1_build_and_sign_audit(key_dir: Path) -> tuple[Path, str, Path, str]:
             bin_path = ROOT / "dist" / f"{board}-{role}.bin"
             data = bin_path.read_bytes()
             mcrs_idx = data.rfind(bytes([0x4D, 0x43, 0x52, 0x53, 0x03, b_id, r_id, 0x00]))
-            assert mcrs_idx >= 0 and data[mcrs_idx + 16 : mcrs_idx + 28] == b"\x0bv1.18.0-asm", (
+            assert mcrs_idx >= 0 and data[mcrs_idx + 16 : mcrs_idx + 28] == b"\x0bv1.19.0-asm", (
                 f"{bin_path.name}: missing exact .mcrs v3 metadata for board={b_id}, role={r_id}"
             )
             if cfg["pkg"] == "uf2":
@@ -476,7 +476,7 @@ def stage1_build_and_sign_audit(key_dir: Path) -> tuple[Path, str, Path, str]:
             [
                 str(OTA_SIGN), "bundle", str(img),
                 "--board", OTA_SIGN_BOARDS[board], "--role", role,
-                "--counter", "100", "--version", "v1.18.0-asm",
+                "--counter", "100", "--version", "v1.19.0-asm",
                 "-o", str(mcfw),
             ],
             capture_output=True, text=True, check=True,
@@ -830,6 +830,8 @@ hal_gpio_read:
     .global hal_display_off
     .global hal_gpio_cfg_in
     .global hal_gpio_cfg_out
+    .global hal_gpio_write
+    .global hal_read_temp_dC
     .global hal_led_set
     .global hal_radio_gpio_spi_init
     .global hal_serial_init
@@ -855,6 +857,8 @@ hal_display_blit_1bit:
 hal_display_off:
 hal_gpio_cfg_in:
 hal_gpio_cfg_out:
+hal_gpio_write:
+hal_read_temp_dC:
 hal_led_set:
 hal_radio_gpio_spi_init:
 hal_serial_init:
@@ -1200,6 +1204,22 @@ hal_spi_init:
     retw.n
 
     .align 4
+    .global hal_wdt_feed
+    .type hal_wdt_feed, @function
+hal_wdt_feed:
+    entry   sp, 16
+    retw.n
+
+    .align 4
+    .global hal_idle_ms
+    .type hal_idle_ms, @function
+hal_idle_ms:
+    entry   sp, 32
+    movi    a10, 2000
+    call8   hal_delay_ms
+    retw.n
+
+    .align 4
     .global hal_serial_write
     .type hal_serial_write, @function
 hal_serial_write:
@@ -1357,7 +1377,7 @@ def stage3_arm_companion_qemu(root_key: Path, root_fp: str):
     )
     frames = parse_v14_frames(sout)
     dev_info = [f for f in frames if f[0] == 13][0]
-    assert b"Heltec-T096" in dev_info[20:60] and b"v1.18.0-asm" in dev_info[60:80], dev_info
+    assert b"Heltec-T096" in dev_info[20:60] and b"v1.19.0-asm" in dev_info[60:80], dev_info
 
     self_info = [f for f in frames if f[0] == 5][0]
     pub_hex = self_info[4:36].hex()
@@ -1459,7 +1479,7 @@ def stage3_arm_companion_qemu(root_key: Path, root_fp: str):
         [
             str(OTA_SIGN), "bundle", str(v2_p),
             "--board", "promicro", "--role", "companion",
-            "--counter", "5", "--version", "v1.18.1-asm",
+            "--counter", "5", "--version", "v1.19.1-asm",
             "-o", str(mcfw_p),
         ],
         check=True, capture_output=True,
@@ -1583,7 +1603,7 @@ def stage4_arm_repeater_qemu(root_key: Path, root_fp: str):
         [
             str(OTA_SIGN), "bundle", str(v2_p),
             "--board", "promicro", "--role", "repeater",
-            "--counter", "9", "--version", "v1.18.2-asm",
+            "--counter", "9", "--version", "v1.19.2-asm",
             "-o", str(mcfw_p),
         ],
         check=True, capture_output=True,
@@ -1627,7 +1647,7 @@ def stage4_arm_repeater_qemu(root_key: Path, root_fp: str):
 
     vframes = parse_v14_frames(sout)
     dev_f = [f for f in vframes if f[0] == 13][0]
-    assert b"v1.18.0-asm" in dev_f[60:80], dev_f
+    assert b"v1.19.0-asm" in dev_f[60:80], dev_f
     acl_f = [f for f in vframes if f[0] == 0x70 and f[1] == 0x04][0]
     assert acl_f[2] == 2, f"Expected 2 ACL entries migrated, got {acl_f[2]}"
     ota_f = parse_ota_info_frame([f for f in vframes if f[0] == 0xF5][0])
@@ -1732,7 +1752,7 @@ def run_esp32_dual_slot_suite(board: str, chip: str, root_key: Path, root_fp: st
     # by XORing byte[i] ^= 0x01 and byte[i+1] ^= 0x01, the 8-bit XOR checksum is UNCHANGED and we just recompute
     # the trailing 32-byte SHA-256! Let's verify with `verify_all.verify_esp_image`!
     v2_body = bytearray(comp_bin[:-32])
-    idx_s = v2_body.find(b"v1.18.0-asm")
+    idx_s = v2_body.find(b"v1.19.0-asm")
     assert idx_s > 0
     v2_body[idx_s + 2] ^= 0x01  # '1' -> '0'
     v2_body[idx_s + 4] ^= 0x01  # '8' -> '9' (XOR pair preserves ESP32 8-bit segment checksum!)
@@ -1753,7 +1773,7 @@ def run_esp32_dual_slot_suite(board: str, chip: str, root_key: Path, root_fp: st
         [
             str(OTA_SIGN), "bundle", str(v2_p),
             "--board", OTA_SIGN_BOARDS[board], "--role", "companion",
-            "--counter", "12", "--version", "v1.18.1-asm",
+            "--counter", "12", "--version", "v1.19.1-asm",
             "-o", str(mcfw_p),
         ],
         check=True, capture_output=True,

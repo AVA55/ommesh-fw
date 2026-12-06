@@ -924,6 +924,9 @@ _mfl_apply_prefs:
     bl      _mfl_parse_tz_sec
     ldr     r1, =g_comp_tz_sec
     str     r0, [r1]
+    movw    r1, #900
+    sdiv    r0, r0, r1
+    strb    r0, [r4, #NODE_OFF_TZ_QUARTER_HRS]
     b       .Lmfl_next_line
 
 .Lmfl_k_show_clk:

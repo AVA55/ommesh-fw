@@ -128,14 +128,88 @@ mc_crc32:
 
 
 /* ============================================================================
+ * Internal: void .Lbr_refill_stream(BitReader *br)
+ *   br+64 = stream_ptr, br+68 = io_eof (0=ok, 1=EOF, 2=err)
+ *   Refills br+8 (in_ptr) and br+12 (in_end) via st->read_fn.
+ * ============================================================================ */
+    .align 4
+    .type .Lbr_refill_stream, @function
+.Lbr_refill_stream:
+    entry   sp, 32
+    l32i    a4, a2, 68              /* io_eof */
+    bnez    a4, .Lbrs_ret
+    l32i    a3, a2, 64              /* stream_ptr */
+    beqz    a3, .Lbrs_ret
+    l32i    a8, a3, 0               /* read_fn */
+    l32i    a10, a3, 4              /* read_ctx */
+    l32i    a11, a3, 20             /* in_buf */
+    l32i    a12, a3, 24             /* in_buf_cap */
+    callx8  a8
+    bltz    a10, .Lbrs_err
+    bnez    a10, .Lbrs_got
+    movi    a4, 1                   /* EOF */
+    s32i    a4, a2, 68
+    retw.n
+.Lbrs_err:
+    movi    a4, 2                   /* read_fn error */
+    s32i    a4, a2, 68
+    retw.n
+.Lbrs_got:
+    l32i    a4, a3, 20              /* in_buf */
+    s32i    a4, a2, 8               /* in_ptr */
+    add     a5, a4, a10
+    s32i    a5, a2, 12              /* in_end */
+.Lbrs_ret:
+    retw.n
+    .size .Lbr_refill_stream, .-.Lbr_refill_stream
+
+
+/* ============================================================================
+ * Internal: i32 .Linf_flush_stream(BitReader *br, u32 out_pos)
+ *   Flushes ring[flushed..out_pos) into running Adler-32 + st->write_fn.
+ *   Returns 0 on success, -1 on error.
+ * ============================================================================ */
+    .align 4
+    .type .Linf_flush_stream, @function
+.Linf_flush_stream:
+    entry   sp, 32
+    l32i    a4, a2, 76              /* flushed */
+    sub     a5, a3, a4              /* chunk_len */
+    beqz    a5, .Lifs_ok
+    extui   a6, a4, 0, 15           /* flushed & 0x7FFF */
+    l32i    a7, a2, 20              /* ring */
+    add     a6, a7, a6              /* chunk_ptr */
+    l32i    a10, a2, 72             /* adler */
+    mov     a11, a6
+    mov     a12, a5
+    call8   mc_adler32
+    s32i    a10, a2, 72
+    l32i    a7, a2, 64              /* stream_ptr */
+    l32i    a8, a7, 8               /* write_fn */
+    l32i    a10, a7, 12             /* write_ctx */
+    mov     a11, a6
+    mov     a12, a5
+    callx8  a8
+    bltz    a10, .Lifs_err
+    s32i    a3, a2, 76              /* flushed = out_pos */
+.Lifs_ok:
+    movi    a2, 0
+    retw.n
+.Lifs_err:
+    movi    a2, -1
+    retw.n
+    .size .Linf_flush_stream, .-.Linf_flush_stream
+
+
+/* ============================================================================
  * Internal: i32 .Lbr_take(BitReader *br, u32 n)
- *   br layout: +0 bitbuf, +4 bitcnt, +8 in_ptr, +12 in_end
+ *   br layout: +0 bitbuf, +4 bitcnt, +8 in_ptr, +12 in_end (+64 stream, +68 eof)
  *   n in 0..16. Returns extracted value in a2, or -1 if truncated.
  * ============================================================================ */
     .align 4
     .type .Lbr_take, @function
 .Lbr_take:
-    entry   sp, 16
+    entry   sp, 32
 
     beqz    a3, .Lbt_zero
 
@@ -147,7 +221,16 @@ mc_crc32:
     movi    a10, 24
 .Lbt_refill:
     bltu    a10, a5, .Lbt_refill_done   /* while bitcnt <= 24 */
-    bgeu    a6, a7, .Lbt_refill_done    /* && in_ptr < in_end */
+    bltu    a6, a7, .Lbt_load           /* && in_ptr < in_end */
+    l32i    a11, a2, 64                 /* stream_ptr */
+    beqz    a11, .Lbt_refill_done
+    mov     a10, a2
+    call8   .Lbr_refill_stream
+    l32i    a6, a2, 8
+    l32i    a7, a2, 12
+    movi    a10, 24
+    bgeu    a6, a7, .Lbt_refill_done
+.Lbt_load:
     l8ui    a8, a6, 0
     ssl     a5
     sll     a8, a8
@@ -311,7 +394,7 @@ mc_crc32:
     .align 4
     .type .Lhuff_decode, @function
 .Lhuff_decode:
-    entry   sp, 16
+    entry   sp, 32
 
     beqz    a5, .Lhd_err
 
@@ -323,7 +406,16 @@ mc_crc32:
     movi    a10, 24
 .Lhd_refill:
     bltu    a10, a7, .Lhd_refill_done
+    bltu    a8, a9, .Lhd_load
+    l32i    a11, a2, 64             /* stream_ptr */
+    beqz    a11, .Lhd_refill_done
+    mov     a10, a2
+    call8   .Lbr_refill_stream
+    l32i    a8, a2, 8
+    l32i    a9, a2, 12
+    movi    a10, 24
     bgeu    a8, a9, .Lhd_refill_done
+.Lhd_load:
     l8ui    a11, a8, 0
     ssl     a7
     sll     a11, a11
@@ -379,16 +471,17 @@ mc_crc32:
 
 /* ============================================================================
  * Internal: i32 .Linflate_core(const u8 *in, u32 in_len, u8 *out,
- *                              u32 out_cap, u32 *out_consumed_or_null)
- *   a2 = in, a3 = in_len, a4 = out, a5 = out_cap, a6 = out_consumed_ptr
- *   Full RFC 1951 DEFLATE (stored, fixed, dynamic including zopfli 0/1 dist).
+ *                              u32 out_cap, u32 *out_consumed_or_null,
+ *                              const McZlibStream *stream_or_null)
+ *   a2 = in, a3 = in_len, a4 = out, a5 = out_cap, a6 = out_consumed_ptr, a7 = stream
+ *   Full RFC 1951 DEFLATE (+ RFC 1950 header & Adler-32 when stream != NULL).
  *   Returns decompressed length in a2, or -1 on error.
  *
- * Stack frame (1120 bytes):
+ * Stack frame (1136 bytes):
  *   sp+0..15   : BitReader (bitbuf, bitcnt, in_ptr, in_end)
  *   sp+16      : in_start
- *   sp+20      : out_start
- *   sp+24      : out_cap
+ *   sp+20      : out_start / ring
+ *   sp+24      : out_cap / max_out
  *   sp+28      : out_consumed_ptr
  *   sp+32      : bfinal
  *   sp+36      : lit_max
@@ -398,16 +491,20 @@ mc_crc32:
  *   sp+52      : hclen
  *   sp+56      : out_pos
  *   sp+60      : scratch (match_len / rle_val)
- *   sp+64..95  : lit_counts[16]  (32B)
- *   sp+96..127 : dist_counts[16] (32B)
- *   sp+128..703: lit_syms[288]   (576B)
- *   sp+704..767: dist_syms[32]   (64B)
- *   sp+768..1087: code_lengths[320] (320B)
+ *   sp+64      : stream_ptr (const McZlibStream * or 0)
+ *   sp+68      : io_eof (0=ok, 1=EOF, 2=read_fn err)
+ *   sp+72      : adler (running Adler-32, init 1)
+ *   sp+76      : flushed (flushed output bytes)
+ *   sp+80..111 : lit_counts[16]  (32B)
+ *   sp+112..143: dist_counts[16] (32B)
+ *   sp+144..719: lit_syms[288]   (576B)
+ *   sp+720..783: dist_syms[32]   (64B)
+ *   sp+784..1103: code_lengths[320] (320B)
  * ============================================================================ */
     .align 4
     .type .Linflate_core, @function
 .Linflate_core:
-    entry   sp, 1120
+    entry   sp, 1136
 
     /* Initialize BitReader & scalars */
     movi    a8, 0
@@ -417,10 +514,46 @@ mc_crc32:
     add     a9, a2, a3
     s32i    a9, sp, 12              /* in_end = in + in_len */
     s32i    a2, sp, 16              /* in_start */
-    s32i    a4, sp, 20              /* out_start */
-    s32i    a5, sp, 24              /* out_cap */
+    s32i    a4, sp, 20              /* out_start / ring */
+    s32i    a5, sp, 24              /* out_cap / max_out */
     s32i    a6, sp, 28              /* out_consumed_ptr */
     s32i    a8, sp, 56              /* out_pos = 0 */
+    s32i    a7, sp, 64              /* stream_ptr */
+    s32i    a8, sp, 68              /* io_eof = 0 */
+    s32i    a8, sp, 76              /* flushed = 0 */
+    movi    a8, 1
+    s32i    a8, sp, 72              /* adler = 1 */
+
+    /* If streaming zlib mode, read & validate RFC 1950 2-byte header */
+    beqz    a7, .Linf_block
+    mov     a10, sp
+    movi    a11, 16
+    call8   .Lbr_take
+    bltz    a10, .Linf_err
+    extui   a6, a10, 0, 8           /* CMF */
+    extui   a7, a10, 8, 8           /* FLG */
+    extui   a8, a6, 0, 4
+    bnei    a8, 8, .Linf_err        /* CM != 8 */
+    extui   a8, a6, 4, 4
+    bgeui   a8, 8, .Linf_err        /* CINFO > 7 */
+    extui   a8, a7, 5, 1
+    bnez    a8, .Linf_err           /* FDICT != 0 */
+    /* FCHECK: ((CMF << 8) | FLG) % 31 == 0 (no remu!) */
+    slli    a8, a6, 8
+    or      a8, a8, a7
+    movi    a9, 31
+    movi    a10, 0
+    movi    a11, 16
+.Linf_st_mod31:
+    extui   a12, a8, 15, 1
+    slli    a8, a8, 1
+    slli    a10, a10, 1
+    or      a10, a10, a12
+    bltu    a10, a9, 1f
+    sub     a10, a10, a9
+1:  addi    a11, a11, -1
+    bnez    a11, .Linf_st_mod31
+    bnez    a10, .Linf_err
 
 .Linf_block:
     mov     a10, sp
@@ -470,6 +603,9 @@ mc_crc32:
     sub     a8, a6, a5              /* remaining room */
     bltu    a8, a4, .Linf_err
 
+    l32i    a8, sp, 64              /* stream_ptr */
+    bnez    a8, .Linf_st_copy_stream
+
     l32i    a6, sp, 20              /* out_start */
     add     a6, a6, a5              /* dst = out_start + out_pos */
     add     a5, a5, a4
@@ -486,9 +622,33 @@ mc_crc32:
     addi    a4, a4, -1
     j       .Linf_st_copy
 
+.Linf_st_copy_stream:
+    l32i    a6, sp, 20              /* ring */
+.Linf_st_cs_lp:
+    beqz    a4, .Linf_st_cs_done
+    mov     a10, sp
+    movi    a11, 8
+    call8   .Lbr_take
+    bltz    a10, .Linf_err
+    extui   a8, a5, 0, 15
+    add     a8, a6, a8
+    s8i     a10, a8, 0
+    addi    a5, a5, 1
+    extui   a8, a5, 0, 12
+    bnez    a8, 1f
+    mov     a10, sp
+    mov     a11, a5
+    call8   .Linf_flush_stream
+    bltz    a10, .Linf_err
+1:  addi    a4, a4, -1
+    j       .Linf_st_cs_lp
+.Linf_st_cs_done:
+    s32i    a5, sp, 56
+    j       .Linf_block_end
+
 /* --- BTYPE = 01: Fixed Huffman block --- */
 .Linf_fixed:
-    INF_LEA_SP a4, 768              /* code_lengths */
+    INF_LEA_SP a4, 784              /* code_lengths */
     movi    a5, 0
     movi    a8, 8
     movi    a9, 144
@@ -522,17 +682,17 @@ mc_crc32:
     addi    a5, a5, 1
     bltu    a5, a9, .Linf_fx4
 
-    INF_LEA_SP a10, 768             /* lengths */
+    INF_LEA_SP a10, 784             /* lengths */
     movi    a11, 288
-    INF_LEA_SP a12, 64              /* lit_counts */
-    INF_LEA_SP a13, 128             /* lit_syms */
+    INF_LEA_SP a12, 80              /* lit_counts */
+    INF_LEA_SP a13, 144             /* lit_syms */
     movi    a14, 0                  /* mode=0 */
     call8   .Lhuff_build
     bltz    a10, .Linf_err
     s32i    a10, sp, 36             /* lit_max */
 
     /* Fixed dist: 32 symbols of length 5 */
-    INF_LEA_SP a4, 768
+    INF_LEA_SP a4, 784
     movi    a5, 32
     movi    a8, 5
 .Linf_fxd:
@@ -541,10 +701,10 @@ mc_crc32:
     addi    a5, a5, -1
     bnez    a5, .Linf_fxd
 
-    INF_LEA_SP a10, 768
+    INF_LEA_SP a10, 784
     movi    a11, 32
-    INF_LEA_SP a12, 96              /* dist_counts */
-    INF_LEA_SP a13, 704             /* dist_syms */
+    INF_LEA_SP a12, 112             /* dist_counts */
+    INF_LEA_SP a13, 720             /* dist_syms */
     movi    a14, 0                  /* mode=0 */
     call8   .Lhuff_build
     bltz    a10, .Linf_err
@@ -576,7 +736,7 @@ mc_crc32:
     s32i    a6, sp, 52              /* hclen */
 
     /* Zero code_lengths[0..19] (20 bytes = 5 words) */
-    INF_LEA_SP a8, 768
+    INF_LEA_SP a8, 784
     movi    a9, 0
     s32i    a9, a8, 0
     s32i    a9, a8, 4
@@ -588,7 +748,7 @@ mc_crc32:
     movi    a4, 0                   /* i = 0 */
     mov     a5, a6                  /* hclen */
     movi    a6, .Lcl_order
-    INF_LEA_SP a7, 768              /* code_lengths base */
+    INF_LEA_SP a7, 784              /* code_lengths base */
 .Linf_cl_loop:
     bgeu    a4, a5, .Linf_cl_done
     mov     a10, sp
@@ -604,10 +764,10 @@ mc_crc32:
 
 .Linf_cl_done:
     /* Build code-length tree into lit_counts/lit_syms */
-    INF_LEA_SP a10, 768
+    INF_LEA_SP a10, 784
     movi    a11, 19
-    INF_LEA_SP a12, 64              /* lit_counts */
-    INF_LEA_SP a13, 128             /* lit_syms */
+    INF_LEA_SP a12, 80              /* lit_counts */
+    INF_LEA_SP a13, 144             /* lit_syms */
     movi    a14, 0                  /* mode=0 */
     call8   .Lhuff_build
     bltz    a10, .Linf_err
@@ -618,13 +778,13 @@ mc_crc32:
     l32i    a8, sp, 48
     add     a5, a5, a8              /* a5 = total */
     movi    a6, 0                   /* a6 = idx */
-    INF_LEA_SP a7, 768              /* a7 = code_lengths */
+    INF_LEA_SP a7, 784              /* a7 = code_lengths */
 
 .Linf_tr_loop:
     bgeu    a6, a5, .Linf_tr_done
     mov     a10, sp
-    INF_LEA_SP a11, 64              /* lit_counts */
-    INF_LEA_SP a12, 128             /* lit_syms */
+    INF_LEA_SP a11, 80              /* lit_counts */
+    INF_LEA_SP a12, 144             /* lit_syms */
     mov     a13, a4                 /* cl_max */
     call8   .Lhuff_decode
     bltz    a10, .Linf_err
@@ -699,8 +859,8 @@ mc_crc32:
     /* Build lit/len tree (mode=1: allow single 1-bit code) */
     mov     a10, a7                 /* code_lengths[0..hlit] */
     l32i    a11, sp, 44             /* hlit */
-    INF_LEA_SP a12, 64              /* lit_counts */
-    INF_LEA_SP a13, 128             /* lit_syms */
+    INF_LEA_SP a12, 80              /* lit_counts */
+    INF_LEA_SP a13, 144             /* lit_syms */
     movi    a14, 1                  /* mode=1 */
     call8   .Lhuff_build
     bltz    a10, .Linf_err
@@ -710,8 +870,8 @@ mc_crc32:
     l32i    a8, sp, 44              /* hlit */
     add     a10, a7, a8             /* code_lengths + hlit */
     l32i    a11, sp, 48             /* hdist */
-    INF_LEA_SP a12, 96              /* dist_counts */
-    INF_LEA_SP a13, 704             /* dist_syms */
+    INF_LEA_SP a12, 112             /* dist_counts */
+    INF_LEA_SP a13, 720             /* dist_syms */
     movi    a14, 2                  /* mode=2 */
     call8   .Lhuff_build
     bltz    a10, .Linf_err
@@ -720,13 +880,13 @@ mc_crc32:
 /* --- Main Huffman Decode Loop --- */
 .Linf_decode_loop:
     l32i    a4, sp, 56              /* a4 = out_pos */
-    l32i    a5, sp, 20              /* a5 = out_start */
-    l32i    a6, sp, 24              /* a6 = out_cap */
+    l32i    a5, sp, 20              /* a5 = out_start / ring */
+    l32i    a6, sp, 24              /* a6 = out_cap / max_out */
 
 .Linf_dec_next:
     mov     a10, sp
-    INF_LEA_SP a11, 64              /* lit_counts */
-    INF_LEA_SP a12, 128             /* lit_syms */
+    INF_LEA_SP a11, 80              /* lit_counts */
+    INF_LEA_SP a12, 144             /* lit_syms */
     l32i    a13, sp, 36             /* lit_max */
     call8   .Lhuff_decode
     bltz    a10, .Linf_err
@@ -736,9 +896,24 @@ mc_crc32:
 
     /* Literal byte (sym < 256) */
     bgeu    a4, a6, .Linf_err       /* out_pos >= out_cap */
+    l32i    a8, sp, 64              /* stream_ptr */
+    bnez    a8, .Linf_lit_stream
     add     a8, a5, a4
     s8i     a10, a8, 0
     addi    a4, a4, 1
+    j       .Linf_dec_next
+
+.Linf_lit_stream:
+    extui   a8, a4, 0, 15
+    add     a8, a5, a8
+    s8i     a10, a8, 0
+    addi    a4, a4, 1
+    extui   a8, a4, 0, 12
+    bnez    a8, .Linf_dec_next
+    mov     a10, sp
+    mov     a11, a4
+    call8   .Linf_flush_stream
+    bltz    a10, .Linf_err
     j       .Linf_dec_next
 
 .Linf_dec_not_lit:
@@ -784,8 +959,8 @@ mc_crc32:
 
     /* Decode distance symbol */
     mov     a10, sp
-    INF_LEA_SP a11, 96              /* dist_counts */
-    INF_LEA_SP a12, 704             /* dist_syms */
+    INF_LEA_SP a11, 112             /* dist_counts */
+    INF_LEA_SP a12, 720             /* dist_syms */
     l32i    a13, sp, 40             /* dist_max */
     call8   .Lhuff_decode
     bltz    a10, .Linf_err
@@ -814,12 +989,17 @@ mc_crc32:
     add     a7, a7, a10             /* a7 = dist */
 
 .Linf_dist_ready:
-    /* Validate dist in 1..out_pos and out_pos + match_len <= out_cap */
+    /* Validate dist in 1..out_pos, dist <= 32768, and out_pos + match_len <= out_cap */
     beqz    a7, .Linf_err
     bltu    a4, a7, .Linf_err       /* dist > out_pos */
+    movi    a8, 32768
+    bltu    a8, a7, .Linf_err       /* dist > 32 KiB */
     l32i    a8, sp, 60              /* match_len */
     sub     a9, a6, a4              /* out_cap - out_pos */
     bltu    a9, a8, .Linf_err       /* match_len > remaining room */
+
+    l32i    a9, sp, 64              /* stream_ptr */
+    bnez    a9, .Linf_copy_stream
 
     /* Byte-by-byte copy (handles RLE overlap dist < match_len) */
     add     a9, a5, a4              /* dst = out_start + out_pos */
@@ -834,11 +1014,83 @@ mc_crc32:
     bnez    a8, .Linf_copy_loop
     j       .Linf_dec_next
 
+.Linf_copy_stream:
+    sub     a7, a4, a7              /* a7 = src_idx (preserved across call8!) */
+.Linf_cs_loop:
+    extui   a9, a7, 0, 15
+    add     a9, a5, a9
+    l8ui    a10, a9, 0
+    extui   a9, a4, 0, 15
+    add     a9, a5, a9
+    s8i     a10, a9, 0
+    addi    a7, a7, 1
+    addi    a4, a4, 1
+    extui   a9, a4, 0, 12
+    bnez    a9, 1f
+    s32i    a8, sp, 60              /* save remaining match_len across call8 */
+    mov     a10, sp
+    mov     a11, a4
+    call8   .Linf_flush_stream
+    bltz    a10, .Linf_err
+    l32i    a8, sp, 60
+1:  addi    a8, a8, -1
+    bnez    a8, .Linf_cs_loop
+    j       .Linf_dec_next
+
 /* --- End of block --- */
 .Linf_block_end:
     l32i    a8, sp, 32              /* bfinal */
     beqz    a8, .Linf_block
 
+    l32i    a8, sp, 64              /* stream_ptr */
+    beqz    a8, .Linf_linear_end
+
+    /* Streaming zlib finish: flush tail, check I/O err, verify 4-byte BE Adler-32 */
+    mov     a10, sp
+    l32i    a11, sp, 56             /* out_pos */
+    call8   .Linf_flush_stream
+    bltz    a10, .Linf_err
+    l32i    a8, sp, 68              /* io_eof */
+    beqi    a8, 2, .Linf_err
+
+    /* Byte-align bitbuf */
+    l32i    a8, sp, 0
+    l32i    a9, sp, 4
+    extui   a10, a9, 0, 3
+    beqz    a10, 1f
+    ssr     a10
+    srl     a8, a8
+    sub     a9, a9, a10
+    s32i    a8, sp, 0
+    s32i    a9, sp, 4
+1:  /* Read 4-byte big-endian Adler-32 via two 16-bit takes */
+    mov     a10, sp
+    movi    a11, 16
+    call8   .Lbr_take
+    bltz    a10, .Linf_err
+    extui   a4, a10, 0, 8
+    slli    a4, a4, 24
+    extui   a8, a10, 8, 8
+    slli    a8, a8, 16
+    or      a4, a4, a8
+
+    mov     a10, sp
+    movi    a11, 16
+    call8   .Lbr_take
+    bltz    a10, .Linf_err
+    extui   a8, a10, 0, 8
+    slli    a8, a8, 8
+    extui   a9, a10, 8, 8
+    or      a8, a8, a9
+    or      a4, a4, a8              /* expected Adler-32 */
+
+    l32i    a8, sp, 68              /* io_eof */
+    beqi    a8, 2, .Linf_err
+    l32i    a8, sp, 72              /* actual Adler-32 */
+    bne     a4, a8, .Linf_err
+    j       .Linf_ret_ok
+
+.Linf_linear_end:
     /* Done! Compute byte-aligned consumed input length if requested */
     l32i    a8, sp, 28              /* out_consumed_ptr */
     beqz    a8, .Linf_ret_ok
@@ -876,10 +1128,49 @@ mc_inflate_raw:
     mov     a12, a4
     mov     a13, a5
     movi    a14, 0                  /* out_consumed = NULL */
+    movi    a15, 0                  /* stream = NULL */
     call8   .Linflate_core
     mov     a2, a10
     retw.n
     .size mc_inflate_raw, .-mc_inflate_raw
+
+
+/* ============================================================================
+ * i32 mc_zlib_inflate_stream(const McZlibStream *st)
+ *   a2 = st (32B struct: read_fn, read_ctx, write_fn, write_ctx, ring, in_buf,
+ *            in_buf_cap, max_out)
+ *   Returns total decompressed bytes >= 0 on success, or -1 on error.
+ * ============================================================================ */
+    .align 4
+    .global mc_zlib_inflate_stream
+    .type mc_zlib_inflate_stream, @function
+mc_zlib_inflate_stream:
+    entry   sp, 32
+    beqz    a2, .Lzis_err
+    l32i    a8, a2, 0               /* read_fn */
+    beqz    a8, .Lzis_err
+    l32i    a8, a2, 8               /* write_fn */
+    beqz    a8, .Lzis_err
+    l32i    a12, a2, 16             /* ring */
+    beqz    a12, .Lzis_err
+    l32i    a10, a2, 20             /* in_buf */
+    beqz    a10, .Lzis_err
+    l32i    a8, a2, 24              /* in_buf_cap */
+    beqz    a8, .Lzis_err
+    l32i    a13, a2, 28             /* max_out */
+    bnez    a13, 1f
+    movi    a13, 0x7FFFFFFF
+1:  bltz    a13, .Lzis_err
+    movi    a11, 0                  /* in_len = 0 */
+    movi    a14, 0                  /* out_consumed = NULL */
+    mov     a15, a2                 /* stream = st */
+    call8   .Linflate_core
+    mov     a2, a10
+    retw.n
+.Lzis_err:
+    movi    a2, -1
+    retw.n
+    .size mc_zlib_inflate_stream, .-mc_zlib_inflate_stream
 
 
 /* ============================================================================
@@ -937,6 +1228,7 @@ mc_zlib_decompress:
     mov     a12, a4
     mov     a13, a5
     mov     a14, sp                 /* &consumed */
+    movi    a15, 0                  /* stream = NULL */
     call8   .Linflate_core
     bltz    a10, .Lzlib_err
     mov     a6, a10                 /* a6 = out_len */

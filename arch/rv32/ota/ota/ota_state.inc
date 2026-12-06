@@ -126,7 +126,7 @@
     .equ OTA_MAX_SECTORS,   512
     .set OTA_ERR_NO_ROLLBACK_SPACE, 18
     .equ OTA_FLAG_STAGED_OK, (1 << 16)
-    .equ OTA_DEFAULT_SCRATCH_SZ, 65536
+    .equ OTA_DEFAULT_SCRATCH_SZ, 32768
 
     /* FwState offsets */
     .equ FWS_TRIAL_SLOT,    0

@@ -328,7 +328,11 @@ inflate_decode_sym:
     .equ INF_OFF_DIST_SYM,    112
     .equ INF_OFF_LIT_SYM,     176
     .equ INF_OFF_CODELEN,     752
-    .equ INF_FRAME_SIZE,      1084
+    .equ INF_OFF_STREAM,      1072
+    .equ INF_OFF_ADLER,       1076
+    .equ INF_OFF_FLUSHED,     1080
+    .equ INF_OFF_IO_EOF,      1084
+    .equ INF_FRAME_SIZE,      1100
 
     .section .text.mc_inflate_raw_ex, "ax", %progbits
     .thumb_func
@@ -336,13 +340,20 @@ inflate_decode_sym:
 mc_inflate_raw_ex:
     push    {r4-r11, lr}
     ldr     r12, [sp, #36]          /* out_consumed */
+    ldr     r4,  [sp, #40]          /* stream_ptr (or NULL) */
     sub     sp, sp, #INF_FRAME_SIZE
     str     r12, [sp, #INF_OFF_CONSUMED]
+    str     r4,  [sp, #INF_OFF_STREAM]
+    movs    r5, #1
+    str     r5,  [sp, #INF_OFF_ADLER]
+    movs    r5, #0
+    str     r5,  [sp, #INF_OFF_FLUSHED]
+    str     r5,  [sp, #INF_OFF_IO_EOF]
 
     mov     r8, r0                  /* in_ptr */
     mov     r9, r1                  /* in_len */
-    mov     r10, r2                 /* out_ptr */
-    mov     r11, r3                 /* out_cap */
+    mov     r10, r2                 /* out_ptr / ring */
+    mov     r11, r3                 /* out_cap / max_out */
     movs    r4, #0                  /* bitbuf */
     movs    r5, #0                  /* bitcnt */
     movs    r6, #0                  /* in_pos */
@@ -354,7 +365,15 @@ mc_inflate_raw_ex:
     cmp     r5, #24
     bhi     91f
     cmp     r6, r9
+    blo     93f
+    ldr     r12, [sp, #INF_OFF_STREAM]
+    cmp     r12, #0
+    beq     91f
+    mov     r12, sp
+    bl      .Linf_refill_stream
+    cmp     r6, r9
     bhs     91f
+93:
     ldrb    r12, [r8, r6]
     adds    r6, r6, #1
     lsl     r12, r12, r5
@@ -363,6 +382,31 @@ mc_inflate_raw_ex:
     b       90b
 91:
 .endm
+
+    /* If streaming zlib mode, read & validate RFC 1950 2-byte header */
+    ldr     r0, [sp, #INF_OFF_STREAM]
+    cbz     r0, .Linf_block
+    INF_REFILL
+    cmp     r5, #16
+    blo     .Linf_fail
+    and     r0, r4, #0xFF           /* CMF */
+    ubfx    r1, r4, #8, #8          /* FLG */
+    lsrs    r4, r4, #16
+    subs    r5, r5, #16
+    and     r2, r0, #0x0F
+    cmp     r2, #8
+    bne     .Linf_fail              /* CM != 8 */
+    lsrs    r2, r0, #4
+    cmp     r2, #7
+    bhi     .Linf_fail              /* CINFO > 7 */
+    tst     r1, #0x20
+    bne     .Linf_fail              /* FDICT != 0 */
+    orr     r2, r1, r0, lsl #8
+    movs    r3, #31
+    udiv    r12, r2, r3
+    mls     r12, r12, r3, r2
+    cmp     r12, #0
+    bne     .Linf_fail              /* FCHECK % 31 != 0 */
 
 /* ---- Block loop ---- */
 .Linf_block:
@@ -423,8 +467,24 @@ mc_inflate_raw_ex:
     and     r0, r4, #0xFF
     lsrs    r4, r4, #8
     subs    r5, r5, #8
+    ldr     r12, [sp, #INF_OFF_STREAM]
+    cmp     r12, #0
+    bne     .Linf_stored_st
     strb    r0, [r10, r7]
     adds    r7, r7, #1
+    subs    r2, r2, #1
+    b       .Linf_stored_copy
+.Linf_stored_st:
+    ubfx    r1, r7, #0, #15
+    strb    r0, [r10, r1]
+    adds    r7, r7, #1
+    lsls    r1, r7, #20
+    bne     1f
+    mov     r12, sp
+    bl      .Linf_flush_stream
+    cmp     r0, #0
+    blt     .Linf_fail
+1:
     subs    r2, r2, #1
     b       .Linf_stored_copy
 
@@ -777,7 +837,8 @@ mc_inflate_raw_ex:
     adds    r3, r3, r0              /* dist = base + extra_val */
 .Linf_dist_ready:
     /* Validate 1 <= dist <= out_pos && dist <= 32768 */
-    cbz     r3, .Linf_fail
+    cmp     r3, #0
+    beq     .Linf_fail
     cmp     r3, r7
     bhi     .Linf_fail
     cmp     r3, #32768
@@ -791,6 +852,9 @@ mc_inflate_raw_ex:
 
     /* Byte-by-byte LZ77 copy (handles overlapping RLE when dist < match_len) */
     subs    r1, r7, r3              /* src_idx = out_pos - dist */
+    ldr     r12, [sp, #INF_OFF_STREAM]
+    cmp     r12, #0
+    bne     .Linf_copy_stream
 .Linf_copy_loop:
     ldrb    r0, [r10, r1]
     strb    r0, [r10, r7]
@@ -800,11 +864,43 @@ mc_inflate_raw_ex:
     bne     .Linf_copy_loop
     b       .Linf_decode
 
+.Linf_copy_stream:
+    ubfx    r0, r1, #0, #15
+    ldrb    r0, [r10, r0]
+    ubfx    r3, r7, #0, #15
+    strb    r0, [r10, r3]
+    adds    r1, r1, #1
+    adds    r7, r7, #1
+    lsls    r0, r7, #20
+    bne     1f
+    mov     r12, sp
+    bl      .Linf_flush_stream
+    cmp     r0, #0
+    blt     .Linf_fail
+1:
+    subs    r2, r2, #1
+    bne     .Linf_copy_stream
+    b       .Linf_decode
+
 .Linf_emit_lit:
     cmp     r7, r11
     bhs     .Linf_fail
+    ldr     r12, [sp, #INF_OFF_STREAM]
+    cmp     r12, #0
+    bne     .Linf_emit_lit_st
     strb    r0, [r10, r7]
     adds    r7, r7, #1
+    b       .Linf_decode
+.Linf_emit_lit_st:
+    ubfx    r1, r7, #0, #15
+    strb    r0, [r10, r1]
+    adds    r7, r7, #1
+    lsls    r1, r7, #20
+    bne     .Linf_decode
+    mov     r12, sp
+    bl      .Linf_flush_stream
+    cmp     r0, #0
+    blt     .Linf_fail
     b       .Linf_decode
 
 .Linf_block_end:
@@ -812,6 +908,47 @@ mc_inflate_raw_ex:
     cmp     r0, #0
     beq     .Linf_block
 
+    ldr     r12, [sp, #INF_OFF_STREAM]
+    cmp     r12, #0
+    beq     .Linf_linear_done
+
+    /* Streaming zlib finish: flush tail, check I/O err, verify 4-byte BE Adler-32 */
+    mov     r12, sp
+    bl      .Linf_flush_stream
+    cmp     r0, #0
+    blt     .Linf_fail
+    ldr     r0, [sp, #INF_OFF_IO_EOF]
+    cmp     r0, #2
+    beq     .Linf_fail
+
+    /* Byte-align bitbuf */
+    and     r0, r5, #7
+    lsr     r4, r4, r0
+    subs    r5, r5, r0
+
+    movs    r2, #0
+    movs    r3, #4
+.Linf_st_adler:
+    INF_REFILL
+    cmp     r5, #8
+    blo     .Linf_fail
+    and     r0, r4, #0xFF
+    lsrs    r4, r4, #8
+    subs    r5, r5, #8
+    lsls    r2, r2, #8
+    orr     r2, r2, r0
+    subs    r3, r3, #1
+    bne     .Linf_st_adler
+
+    ldr     r0, [sp, #INF_OFF_IO_EOF]
+    cmp     r0, #2
+    beq     .Linf_fail
+    ldr     r0, [sp, #INF_OFF_ADLER]
+    cmp     r0, r2
+    bne     .Linf_fail
+    b       .Linf_ok
+
+.Linf_linear_done:
     /* Done! Compute exact consumed input bytes (discard partial byte bits,
      * rewind whole unread bytes still buffered in bitbuf). */
     ldr     r1, [sp, #INF_OFF_CONSUMED]
@@ -829,6 +966,63 @@ mc_inflate_raw_ex:
 .Linf_ret:
     add     sp, sp, #INF_FRAME_SIZE
     pop     {r4-r11, pc}
+
+/* Internal helper: refill streaming input via st->read_fn (r12 = caller sp).
+ * Preserves r0-r5, r7, r10-r11; updates r6=0, r8=in_buf, r9=bytes_read. */
+.Linf_refill_stream:
+    push    {r0-r4, lr}
+    mov     r4, r12
+    ldr     r0, [r4, #INF_OFF_IO_EOF]
+    cbnz    r0, 1f
+    ldr     r3, [r4, #INF_OFF_STREAM]
+    ldr     r0, [r3, #4]            /* read_ctx */
+    ldr     r1, [r3, #20]           /* in_buf */
+    ldr     r2, [r3, #24]           /* in_buf_cap */
+    ldr     r12, [r3, #0]           /* read_fn */
+    blx     r12
+    cmp     r0, #0
+    bgt     2f
+    movs    r1, #1
+    it      lt
+    movlt   r1, #2
+    str     r1, [r4, #INF_OFF_IO_EOF]
+    b       1f
+2:
+    ldr     r3, [r4, #INF_OFF_STREAM]
+    ldr     r8, [r3, #20]           /* in_ptr = in_buf */
+    mov     r9, r0                  /* in_len = n */
+    movs    r6, #0                  /* in_pos = 0 */
+1:
+    pop     {r0-r4, pc}
+
+/* Internal helper: flush ring[flushed..out_pos) to Adler-32 + st->write_fn
+ * (r12 = caller sp). Preserves r1-r11; returns r0 = 0 (ok) or -1 (err). */
+.Linf_flush_stream:
+    push    {r1-r5, lr}
+    mov     r4, r12
+    ldr     r5, [r4, #INF_OFF_FLUSHED]
+    subs    r2, r7, r5
+    beq     .Lfs_ok
+    ubfx    r1, r5, #0, #15
+    adds    r1, r10, r1             /* chunk_ptr */
+    push    {r1, r2}
+    ldr     r0, [r4, #INF_OFF_ADLER]
+    bl      mc_adler32
+    str     r0, [r4, #INF_OFF_ADLER]
+    pop     {r1, r2}
+    ldr     r3, [r4, #INF_OFF_STREAM]
+    ldr     r0, [r3, #12]           /* write_ctx */
+    ldr     r12, [r3, #8]           /* write_fn */
+    blx     r12
+    cmp     r0, #0
+    blt     .Lfs_err
+    str     r7, [r4, #INF_OFF_FLUSHED]
+.Lfs_ok:
+    movs    r0, #0
+    pop     {r1-r5, pc}
+.Lfs_err:
+    mvn     r0, #0
+    pop     {r1-r5, pc}
     .size mc_inflate_raw_ex, . - mc_inflate_raw_ex
 
 /* ============================================================================
@@ -843,10 +1037,57 @@ mc_inflate_raw:
     sub     sp, sp, #12             /* 8B aligned (4+12=16) */
     movs    r12, #0
     str     r12, [sp, #0]           /* out_consumed = NULL */
+    str     r12, [sp, #4]           /* stream = NULL */
     bl      mc_inflate_raw_ex
     add     sp, sp, #12
     pop     {pc}
     .size mc_inflate_raw, . - mc_inflate_raw
+
+/* ============================================================================
+ * i32 mc_zlib_inflate_stream(const McZlibStream *st)
+ *   Streaming RFC 1950 + RFC 1951 decompressor using a 32 KiB sliding ring
+ *   buffer, chunked read callback, and 4 KiB sector write callback.
+ *   Returns total decompressed bytes >= 0 on success, or -1 on error.
+ * ============================================================================ */
+    .section .text.mc_zlib_inflate_stream, "ax", %progbits
+    .global mc_zlib_inflate_stream
+    .thumb_func
+    .type mc_zlib_inflate_stream, %function
+mc_zlib_inflate_stream:
+    push    {r4, lr}
+    sub     sp, sp, #8              /* 8B aligned (8+8=16) */
+    cbz     r0, .Lzis_err
+    ldr     r1, [r0, #0]            /* read_fn */
+    cbz     r1, .Lzis_err
+    ldr     r1, [r0, #8]            /* write_fn */
+    cbz     r1, .Lzis_err
+    ldr     r2, [r0, #16]           /* ring (32 KiB) */
+    cbz     r2, .Lzis_err
+    ldr     r4, [r0, #20]           /* in_buf */
+    cbz     r4, .Lzis_err
+    ldr     r1, [r0, #24]           /* in_buf_cap */
+    cbz     r1, .Lzis_err
+    ldr     r3, [r0, #28]           /* max_out (0 = unlimited 0x7FFFFFFF) */
+    cmp     r3, #0
+    bne     1f
+    mvn     r3, #0x80000000         /* 0x7FFFFFFF */
+1:  cmp     r3, #0
+    blt     .Lzis_err
+
+    movs    r12, #0
+    str     r12, [sp, #0]           /* out_consumed = NULL */
+    str     r0,  [sp, #4]           /* stream = st */
+    mov     r0, r4                  /* in = in_buf */
+    movs    r1, #0                  /* in_len = 0 (force refill) */
+    /* r2 = ring, r3 = max_out */
+    bl      mc_inflate_raw_ex
+    add     sp, sp, #8
+    pop     {r4, pc}
+.Lzis_err:
+    mvn     r0, #0
+    add     sp, sp, #8
+    pop     {r4, pc}
+    .size mc_zlib_inflate_stream, . - mc_zlib_inflate_stream
 
 /* ============================================================================
  * i32 mc_zlib_decompress(const u8 *in, u32 in_len, u8 *out, u32 out_cap)
@@ -888,18 +1129,20 @@ mc_zlib_decompress:
     mov     r5, r1
     mov     r6, r2
 
-    /* Call mc_inflate_raw_ex(in + 2, in_len - 2, out, out_cap, &consumed) */
+    /* Call mc_inflate_raw_ex(in + 2, in_len - 2, out, out_cap, &consumed, NULL) */
     adds    r0, r0, #2
     subs    r1, r1, #2
-    add     r7, sp, #4
+    add     r7, sp, #8
     str     r7, [sp, #0]
+    movs    r7, #0
+    str     r7, [sp, #4]            /* stream = NULL */
     bl      mc_inflate_raw_ex
     cmp     r0, #0
     blt     .Lzlib_err
     mov     r7, r0                  /* out_len */
 
     /* Verify 4-byte Adler-32 trailer fits within in_len */
-    ldr     r1, [sp, #4]            /* consumed */
+    ldr     r1, [sp, #8]            /* consumed */
     adds    r1, r1, #2              /* trailer offset in `in` */
     adds    r2, r1, #4
     cmp     r2, r5

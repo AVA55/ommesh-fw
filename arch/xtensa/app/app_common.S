@@ -10,7 +10,6 @@
 #include "meshcore_consts.inc"
 
 .equ NVM_STAGE_SIZE,            8192
-.equ OTA_WORK_BUF_SIZE,         196608
 
     .weak hal_display_blit_1bit
 
@@ -29,8 +28,6 @@ g_app_flash_ops:
 g_oled_fb:      .space 1024
     .global g_nvm_stage
 g_nvm_stage:    .space NVM_STAGE_SIZE
-    .global g_ota_work_buf
-g_ota_work_buf: .space OTA_WORK_BUF_SIZE
 
     .text
 

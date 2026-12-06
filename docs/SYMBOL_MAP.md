@@ -28,12 +28,12 @@
 | `core` | `repeater_storage.S` | 469 | 436 | 521 |
 | `core` | `telem_push.S` | 696 | 530 | 542 |
 | `core` | `v119_cli.S` | 994 | 911 | 1033 |
-| `ota` | `inflate.S` | 1218 | 1239 | 1281 |
+| `ota` | `inflate.S` | 1461 | 1461 | 1573 |
 | `ota` | `inplace.S` | 1153 | 1133 | 1312 |
 | `ota` | `ota.S` | 9 | 9 | 9 |
 | `ota` | `ota/ota_fwstate.inc` | 99 | 149 | 163 |
-| `ota` | `ota/ota_helpers.inc` | 1093 | 1017 | 972 |
-| `ota` | `ota/ota_req.inc` | 1108 | 991 | 1240 |
+| `ota` | `ota/ota_helpers.inc` | 1215 | 1272 | 1165 |
+| `ota` | `ota/ota_req.inc` | 1004 | 991 | 1174 |
 | `ota` | `ota/ota_state.inc` | 226 | 268 | 201 |
 | `ota` | `release.S` | 408 | 492 | 438 |
 | `ble` | `att.S` | 1328 | 1240 | 1386 |
@@ -83,9 +83,9 @@
 | `hal` | `wdt_clk.S` | — | 210 | 434 |
 | `hal` | `wifi_c6.S` | — | 1199 | — |
 | `hal` | `wifi_s3.S` | — | — | 1473 |
-| `app` | `app_common.S` | 569 | 237 | 237 |
-| `app` | `app_companion.S` | 1576 | 1310 | 1248 |
-| `app` | `app_repeater.S` | 1380 | 1537 | 1377 |
+| `app` | `app_common.S` | 567 | 234 | 234 |
+| `app` | `app_companion.S` | 1571 | 1303 | 1243 |
+| `app` | `app_repeater.S` | 1364 | 1530 | 1363 |
 
 ## Global Symbols by Subsystem
 
@@ -231,12 +231,12 @@
 | `g_ui_ota_total` | data | `ota/ota_state.inc:L215` | `ota/ota_state.inc:L191` | `ota/ota_state.inc:L193` |
 | `g_ui_ota_ver` | data | `ota/ota_state.inc:L221` | `ota/ota_state.inc:L197` | `ota/ota_state.inc:L196` |
 | `mc_adler32` | func | `inflate.S:L42-L69` (28L) | `inflate.S:L46-L71` (26L) | `inflate.S:L55-L88` (34L) |
-| `mc_bsdiff_apply` | func | `inflate.S:L983-L1218` (236L) | `inflate.S:L888-L1239` (352L) | `inflate.S:L1016-L1281` (266L) |
+| `mc_bsdiff_apply` | func | `inflate.S:L1226-L1461` (236L) | `inflate.S:L1110-L1461` (352L) | `inflate.S:L1308-L1573` (266L) |
 | `mc_crc32` | func | `inflate.S:L80-L101` (22L) | `inflate.S:L84-L106` (23L) | `inflate.S:L99-L127` (29L) |
 | `mc_fwpull_next_backoff_ms` | func | `ota/ota_fwstate.inc:L67-L99` (33L) | `ota/ota_fwstate.inc:L116-L149` (34L) | `ota/ota_fwstate.inc:L108-L143` (36L) |
 | `mc_fwstate_boot_trial` | func | `ota/ota_fwstate.inc:L13-L37` (25L) | `ota/ota_fwstate.inc:L13-L77` (65L) | `ota/ota_fwstate.inc:L14-L72` (59L) |
 | `mc_fwstate_confirm` | func | `ota/ota_fwstate.inc:L46-L54` (9L) | `ota/ota_fwstate.inc:L88-L101` (14L) | `ota/ota_fwstate.inc:L83-L94` (12L) |
-| `mc_inflate_raw` | func | `inflate.S:L841-L849` (9L) | `inflate.S:L857-L860` (4L) | `inflate.S:L871-L882` (12L) |
+| `mc_inflate_raw` | func | `inflate.S:L1035-L1044` (10L) | `inflate.S:L1044-L1048` (5L) | `inflate.S:L1123-L1135` (13L) |
 | `mc_inplace_build_plan` | func | `inplace.S:L498-L794` (297L) | `inplace.S:L421-L765` (345L) | `inplace.S:L730-L953` (224L) |
 | `mc_inplace_install_one_step` | func | `inplace.S:L865-L1123` (259L) | — | — |
 | `mc_inplace_install_step` | func | `inplace.S:L1134-L1153` (20L) | `inplace.S:L826-L1115` (290L) | `inplace.S:L1045-L1312` (268L) |
@@ -246,14 +246,15 @@
 | `mc_inplace_reverse_plan` | func | `inplace.S:L806-L815` (10L) | `inplace.S:L777-L785` (9L) | `inplace.S:L965-L978` (14L) |
 | `mc_mcrs_elf_meta` | data | `ota/ota_state.inc:L163` | — | `ota/ota_fwstate.inc:L153` |
 | `mc_mcrs_meta` | data | `ota/ota_state.inc:L178` | `ota/ota_state.inc:L153-L169` (17L) | — |
-| `mc_ota_claim_owner` | func | `ota/ota_helpers.inc:L787-L798` (12L) | — | — |
-| `mc_ota_dispatch_active` | func | `ota/ota_helpers.inc:L756-L776` (21L) | `ota/ota_state.inc:L255-L268` (14L) | `ota/ota_helpers.inc:L957-L972` (16L) |
-| `mc_ota_handle_req` | func | `ota/ota_req.inc:L10-L1108` (1099L) | `ota/ota_req.inc:L12-L991` (980L) | `ota/ota_req.inc:L11-L1240` (1230L) |
-| `mc_ota_init` | func | `ota/ota_helpers.inc:L725-L749` (25L) | `ota/ota_state.inc:L211-L248` (38L) | `ota/ota_helpers.inc:L921-L950` (30L) |
-| `mc_ota_owns_session` | func | `ota/ota_helpers.inc:L803-L819` (17L) | — | — |
+| `mc_ota_claim_owner` | func | `ota/ota_helpers.inc:L909-L920` (12L) | — | — |
+| `mc_ota_dispatch_active` | func | `ota/ota_helpers.inc:L878-L898` (21L) | `ota/ota_state.inc:L255-L268` (14L) | `ota/ota_helpers.inc:L1150-L1165` (16L) |
+| `mc_ota_handle_req` | func | `ota/ota_req.inc:L10-L1004` (995L) | `ota/ota_req.inc:L12-L991` (980L) | `ota/ota_req.inc:L11-L1174` (1164L) |
+| `mc_ota_init` | func | `ota/ota_helpers.inc:L847-L871` (25L) | `ota/ota_state.inc:L211-L248` (38L) | `ota/ota_helpers.inc:L1114-L1143` (30L) |
+| `mc_ota_owns_session` | func | `ota/ota_helpers.inc:L925-L941` (17L) | — | — |
 | `mc_release_parse_manifest` | func | `release.S:L125-L227` (103L) | `release.S:L73-L271` (199L) | `release.S:L149-L246` (98L) |
 | `mc_release_verify_envelope` | func | `release.S:L245-L408` (164L) | `release.S:L296-L492` (197L) | `release.S:L279-L438` (160L) |
-| `mc_zlib_decompress` | func | `inflate.S:L859-L934` (76L) | `inflate.S:L869-L872` (4L) | `inflate.S:L895-L975` (81L) |
+| `mc_zlib_decompress` | func | `inflate.S:L1100-L1177` (78L) | `inflate.S:L1057-L1061` (5L) | `inflate.S:L1186-L1267` (82L) |
+| `mc_zlib_inflate_stream` | func | `inflate.S:L1056-L1090` (35L) | `inflate.S:L1070-L1094` (25L) | `inflate.S:L1147-L1173` (27L) |
 
 ### `ble/`
 
@@ -568,56 +569,55 @@
 
 | Symbol | Kind | ARM | RV32 | Xtensa |
 |---|---|---|---|---|
-| `HardFault_Handler` | func | `app_common.S:L567-L569` (3L) | — | — |
-| `_app_apply_ota_if_ready` | func | `app_common.S:L400-L470` (71L) | — | — |
-| `_app_fl_erase` | func | `app_common.S:L139-L179` (41L) | — | — |
-| `_app_fl_read` | func | `app_common.S:L65-L101` (37L) | — | — |
-| `_app_fl_write` | func | `app_common.S:L102-L138` (37L) | — | — |
-| `_app_ota_activate` | func | `app_common.S:L241-L301` (61L) | — | — |
-| `_app_ota_cap` | func | `app_common.S:L180-L186` (7L) | — | — |
-| `_app_ota_erase` | func | `app_common.S:L187-L204` (18L) | — | — |
-| `_app_ota_fmt` | func | `app_common.S:L334-L343` (10L) | — | — |
-| `_app_ota_read` | func | `app_common.S:L223-L240` (18L) | — | — |
-| `_app_ota_run_cap` | func | `app_common.S:L302-L321` (20L) | — | — |
-| `_app_ota_run_read` | func | `app_common.S:L322-L333` (12L) | — | — |
-| `_app_ota_write` | func | `app_common.S:L205-L222` (18L) | — | — |
-| `_sram_nvmc_apply_app` | func | `app_common.S:L344-L394` (51L) | — | — |
-| `app_blit_ui` | func | — | — | `app_common.S:L179-L186` (8L) |
-| `app_fops_erase` | func | — | `app_common.S:L123-L143` (21L) | — |
-| `app_fops_read` | func | — | `app_common.S:L81-L101` (21L) | — |
-| `app_fops_write` | func | — | `app_common.S:L102-L122` (21L) | — |
-| `app_main` | func | `app_companion.S:L465-L1565` (1101L) | `app_companion.S:L679-L1310` (632L) | `app_companion.S:L688-L1248` (561L) |
-| `app_memcpy` | func | — | `app_common.S:L67-L80` (14L) | — |
-| `app_nvm_erase` | func | — | — | `app_common.S:L92-L111` (20L) |
-| `app_nvm_read` | func | — | — | `app_common.S:L40-L60` (21L) |
-| `app_nvm_write` | func | — | — | `app_common.S:L65-L87` (23L) |
-| `app_off_ui` | func | — | — | `app_common.S:L191-L197` (7L) |
-| `app_ota_cap` | func | — | — | `app_common.S:L116-L120` (5L) |
-| `app_ota_erase` | func | — | — | `app_common.S:L125-L131` (7L) |
-| `app_ota_read` | func | — | — | `app_common.S:L147-L153` (7L) |
-| `app_ota_read_run` | func | — | — | `app_common.S:L158-L173` (16L) |
-| `app_ota_write` | func | — | — | `app_common.S:L136-L142` (7L) |
-| `app_poll_button` | func | `app_common.S:L471-L555` (85L) | `app_common.S:L217-L237` (21L) | `app_common.S:L210-L237` (28L) |
-| `app_strcpy` | func | — | `app_common.S:L51-L66` (16L) | — |
-| `app_vt_activate` | func | — | `app_common.S:L150-L153` (4L) | — |
-| `app_vt_cap` | func | — | `app_common.S:L144-L145` (2L) | — |
-| `app_vt_erase` | func | — | `app_common.S:L154-L167` (14L) | — |
-| `app_vt_read` | func | — | `app_common.S:L184-L185` (2L) | — |
-| `app_vt_readrun` | func | — | `app_common.S:L186-L216` (31L) | — |
-| `app_vt_runcap` | func | — | `app_common.S:L146-L149` (4L) | — |
-| `app_vt_write` | func | — | `app_common.S:L168-L183` (16L) | — |
-| `g_app_flash_ops` | data | `app_common.S:L37` | `app_common.S:L31` | `app_common.S:L20` |
-| `g_app_nvm_flash` | data | — | `app_common.S:L40` | — |
-| `g_app_ota_slot` | data | — | `app_common.S:L42` | — |
-| `g_app_ota_vt` | data | `app_common.S:L41` | `app_common.S:L18` | — |
+| `HardFault_Handler` | func | `app_common.S:L565-L567` (3L) | — | — |
+| `_app_apply_ota_if_ready` | func | `app_common.S:L398-L468` (71L) | — | — |
+| `_app_fl_erase` | func | `app_common.S:L137-L177` (41L) | — | — |
+| `_app_fl_read` | func | `app_common.S:L63-L99` (37L) | — | — |
+| `_app_fl_write` | func | `app_common.S:L100-L136` (37L) | — | — |
+| `_app_ota_activate` | func | `app_common.S:L239-L299` (61L) | — | — |
+| `_app_ota_cap` | func | `app_common.S:L178-L184` (7L) | — | — |
+| `_app_ota_erase` | func | `app_common.S:L185-L202` (18L) | — | — |
+| `_app_ota_fmt` | func | `app_common.S:L332-L341` (10L) | — | — |
+| `_app_ota_read` | func | `app_common.S:L221-L238` (18L) | — | — |
+| `_app_ota_run_cap` | func | `app_common.S:L300-L319` (20L) | — | — |
+| `_app_ota_run_read` | func | `app_common.S:L320-L331` (12L) | — | — |
+| `_app_ota_write` | func | `app_common.S:L203-L220` (18L) | — | — |
+| `_sram_nvmc_apply_app` | func | `app_common.S:L342-L392` (51L) | — | — |
+| `app_blit_ui` | func | — | — | `app_common.S:L176-L183` (8L) |
+| `app_fops_erase` | func | — | `app_common.S:L120-L140` (21L) | — |
+| `app_fops_read` | func | — | `app_common.S:L78-L98` (21L) | — |
+| `app_fops_write` | func | — | `app_common.S:L99-L119` (21L) | — |
+| `app_main` | func | `app_companion.S:L465-L1560` (1096L) | `app_companion.S:L672-L1303` (632L) | `app_companion.S:L683-L1243` (561L) |
+| `app_memcpy` | func | — | `app_common.S:L64-L77` (14L) | — |
+| `app_nvm_erase` | func | — | — | `app_common.S:L89-L108` (20L) |
+| `app_nvm_read` | func | — | — | `app_common.S:L37-L57` (21L) |
+| `app_nvm_write` | func | — | — | `app_common.S:L62-L84` (23L) |
+| `app_off_ui` | func | — | — | `app_common.S:L188-L194` (7L) |
+| `app_ota_cap` | func | — | — | `app_common.S:L113-L117` (5L) |
+| `app_ota_erase` | func | — | — | `app_common.S:L122-L128` (7L) |
+| `app_ota_read` | func | — | — | `app_common.S:L144-L150` (7L) |
+| `app_ota_read_run` | func | — | — | `app_common.S:L155-L170` (16L) |
+| `app_ota_write` | func | — | — | `app_common.S:L133-L139` (7L) |
+| `app_poll_button` | func | `app_common.S:L469-L553` (85L) | `app_common.S:L214-L234` (21L) | `app_common.S:L207-L234` (28L) |
+| `app_strcpy` | func | — | `app_common.S:L48-L63` (16L) | — |
+| `app_vt_activate` | func | — | `app_common.S:L147-L150` (4L) | — |
+| `app_vt_cap` | func | — | `app_common.S:L141-L142` (2L) | — |
+| `app_vt_erase` | func | — | `app_common.S:L151-L164` (14L) | — |
+| `app_vt_read` | func | — | `app_common.S:L181-L182` (2L) | — |
+| `app_vt_readrun` | func | — | `app_common.S:L183-L213` (31L) | — |
+| `app_vt_runcap` | func | — | `app_common.S:L143-L146` (4L) | — |
+| `app_vt_write` | func | — | `app_common.S:L165-L180` (16L) | — |
+| `g_app_flash_ops` | data | `app_common.S:L35` | `app_common.S:L30` | `app_common.S:L19` |
+| `g_app_nvm_flash` | data | — | `app_common.S:L39` | — |
+| `g_app_ota_slot` | data | — | `app_common.S:L41` | — |
+| `g_app_ota_vt` | data | `app_common.S:L39` | `app_common.S:L17` | — |
 | `g_fw_st` | data | `app_common.S:L22` | — | — |
 | `g_node_state` | data | `app_companion.S:L49` | — | — |
-| `g_nrf_sim_flash_ptr` | data | `app_common.S:L29` | — | — |
-| `g_nrf_sim_rebooted` | data | `app_common.S:L31` | — | — |
-| `g_nvm_stage` | data | — | — | `app_common.S:L31` |
-| `g_oled_fb` | data | — | — | `app_common.S:L29` |
-| `g_ota_apply_len` | data | `app_common.S:L27` | — | — |
+| `g_nrf_sim_flash_ptr` | data | `app_common.S:L27` | — | — |
+| `g_nrf_sim_rebooted` | data | `app_common.S:L29` | — | — |
+| `g_nvm_stage` | data | — | — | `app_common.S:L30` |
+| `g_oled_fb` | data | — | — | `app_common.S:L28` |
+| `g_ota_apply_len` | data | `app_common.S:L25` | — | — |
 | `g_ota_sess` | data | `app_common.S:L18` | — | — |
-| `g_ota_work_buf` | data | `app_common.S:L25` | `app_common.S:L44` | `app_common.S:L33` |
 | `g_plan_buf` | data | `app_common.S:L20` | — | — |
-| `g_ui_gps_valid` | data | `app_companion.S:L82` | `app_companion.S:L79` | `app_companion.S:L100` |
+| `g_ui_gps_valid` | data | `app_companion.S:L82` | `app_companion.S:L78` | `app_companion.S:L99` |

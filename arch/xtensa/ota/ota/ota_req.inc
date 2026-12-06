@@ -892,86 +892,20 @@ mc_ota_handle_req:
     extui   a9, a8, 0, 1
     beqz    a9, .Lcom_verify
 
-    /* Locate scratch buffer (caller work_buf or 32KB .bss fallback) */
+    /* Locate 32 KiB sliding ring buffer (caller work_buf if >=32 KiB, else shared 32 KiB .bss) */
     l32i    a4, a2, OS_OFF_WORK_BUF
     l32i    a5, a2, OS_OFF_WORK_CAP
     bnez    a4, .Lcom_scr_ok
     movi    a4, .Lg_ota_scratch
     movi    a5, OTA_DEFAULT_SCRATCH_SZ
 .Lcom_scr_ok:
-    s32i    a4, sp, 60              /* scratch_buf */
-    s32i    a5, sp, 64              /* scratch_cap */
+    movi    a8, 32768
+    bltu    a5, a8, .Lcom_too_large
 
-    /* comp_sz = align4(s->size) */
-    l32i    a6, a2, OS_OFF_SIZE
-    addi    a7, a6, 3
-    movi    a8, -4
-    and     a7, a7, a8              /* comp_sz */
-    bltu    a5, a7, .Lcom_too_large
-    s32i    a7, sp, 68              /* comp_sz */
-
-    /* Read compressed payload from target at s->base into scratch_buf */
-    l32i    a10, a2, OS_OFF_CTX
-    l32i    a11, a2, OS_OFF_BASE
-    mov     a12, a4
-    mov     a13, a6
-    l32i    a8, a3, VT_OFF_READ
-    callx8  a8
-    beqz    a10, .Lcom_flash_err
-
-    l32i    a2, sp, 32
-    l8ui    a8, a2, OS_OFF_FLAGS
-    extui   a8, a8, 1, 1            /* OTA_FLAG_DELTA */
-    bnez    a8, .Lcom_delta
-
-    /* ZLIB only: decompress comp_buf -> raw_buf */
-    l32i    a4, sp, 60              /* comp_buf */
-    l32i    a5, sp, 64              /* scratch_cap */
-    l32i    a7, sp, 68              /* comp_sz */
-    l32i    a6, a2, OS_OFF_RAW_SIZE
-    sub     a8, a5, a7
-    bltu    a8, a6, .Lcom_too_large
-
-    add     a3, a4, a7              /* raw_buf = comp_buf + comp_sz */
-    mov     a10, a4                 /* in = comp_buf */
-    l32i    a11, a2, OS_OFF_SIZE    /* in_len */
-    mov     a12, a3                 /* out = raw_buf */
-    mov     a13, a6                 /* out_cap = raw_size */
-    call8   mc_zlib_decompress
-    bne     a10, a6, .Lcom_bad_img
-
-    /* Write decompressed image to target offset 0 */
-    l32i    a10, a2, OS_OFF_VT
-    l32i    a11, a2, OS_OFF_CTX
-    mov     a12, a3
-    mov     a13, a6
-    call8   .Lota_write_fresh_buf
-    beqz    a10, .Lcom_flash_err
-    j       .Lcom_verify
-
-.Lcom_delta:
-    /* ZLIB + DELTA (zero-extra-RAM streaming reconstruction):
-     *   1) Inflate comp_buf into comp_buf + comp_sz (using all remaining scratch).
-     *   2) Stream bsdiff40 / raw bsdiff directly into staging flash [0..raw_size)! */
-    l32i    a4, sp, 60              /* scratch_buf / comp_buf */
-    l32i    a5, sp, 64              /* scratch_cap */
-    l32i    a7, sp, 68              /* comp_sz */
-    bgeu    a7, a5, .Lcom_too_large
-
-    add     a12, a4, a7             /* patch_buf = scratch_buf + comp_sz */
-    sub     a13, a5, a7             /* patch_cap = scratch_cap - comp_sz */
-    s32i    a12, sp, 80
-
-    mov     a10, a4                 /* comp_buf */
-    l32i    a11, a2, OS_OFF_SIZE
-    call8   mc_zlib_decompress
-    bltz    a10, .Lcom_bad_img
-
-    l32i    a2, sp, 32
-    mov     a12, a10                /* patch_len */
-    l32i    a11, sp, 80             /* patch_buf */
+    /* Stream flash-to-flash zlib (or zlib+bsdiff delta) directly into slot [0..raw_size) */
     mov     a10, a2                 /* s */
-    call8   .Lota_bsdiff_stream_run
+    mov     a11, a4                 /* ring32k */
+    call8   .Lota_stage_zlib_stream
     mov     a4, a10
     bnez    a4, .Lcom_reply
 

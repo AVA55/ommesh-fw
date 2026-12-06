@@ -278,8 +278,12 @@ inflate_build_tree:
     .equ INF_CODE_LENS,   704
     .equ INF_HLIT,        1024
     .equ INF_HDIST,       1028
-    .equ INF_SAVED,       1032
-    .equ INF_FRAME,       1088
+    .equ INF_STREAM,      1032
+    .equ INF_ADLER,       1036
+    .equ INF_FLUSHED,     1040
+    .equ INF_IO_EOF,      1044
+    .equ INF_SAVED,       1048
+    .equ INF_FRAME,       1104
 
     .balign 4
     .type inflate_core, @function
@@ -298,6 +302,12 @@ inflate_core:
     sw   s9,  (INF_SAVED + 40)(sp)
     sw   s10, (INF_SAVED + 44)(sp)
     sw   s11, (INF_SAVED + 48)(sp)
+
+    sw   a5, INF_STREAM(sp)
+    li   t0, 1
+    sw   t0, INF_ADLER(sp)
+    sw   zero, INF_FLUSHED(sp)
+    sw   zero, INF_IO_EOF(sp)
 
     mv   s0, a0                 /* in_ptr */
     add  s1, a0, a1             /* in_end */
@@ -374,9 +384,25 @@ inflate_core:
     li   a0, 8
     jal  ra, .Ltake_bits
     bltz a0, .Linf_fail
+    lw   t1, INF_STREAM(sp)
+    bnez t1, .Linf_stored_st
     add  t0, s2, s3
     sb   a0, 0(t0)
     addi s3, s3, 1
+    addi s11, s11, -1
+    bnez s11, .Linf_stored_copy
+    j    .Linf_block_end
+.Linf_stored_st:
+    li   t0, 0x7FFF
+    and  t0, s3, t0
+    add  t0, s2, t0
+    sb   a0, 0(t0)
+    addi s3, s3, 1
+    slli t0, s3, 20
+    bnez t0, 1f
+    jal  ra, .Linf_flush_stream
+    bltz a0, .Linf_fail
+1:
     addi s11, s11, -1
     bnez s11, .Linf_stored_copy
     j    .Linf_block_end
@@ -680,6 +706,8 @@ inflate_core:
     bgtu s11, t1, .Linf_fail    /* match overflows out_cap */
 
     /* Byte-by-byte LZ77 copy (supports overlapping RLE dist < len) */
+    lw   t1, INF_STREAM(sp)
+    bnez t1, .Linf_lz_stream
     add  t1, s2, s3             /* dst = out + out_pos */
     sub  t2, t1, t0             /* src = dst - dist */
     add  s3, s3, s11            /* out_pos += match_len */
@@ -692,11 +720,45 @@ inflate_core:
     bnez s11, .Linf_lz_loop
     j    .Linf_decode_loop
 
+.Linf_lz_stream:
+    sub  t2, s3, t0             /* src_idx = out_pos - dist */
+    li   t4, 0x7FFF
+.Linf_lz_st_loop:
+    and  t5, t2, t4
+    add  t5, s2, t5
+    lbu  t3, 0(t5)
+    and  t5, s3, t4
+    add  t5, s2, t5
+    sb   t3, 0(t5)
+    addi t2, t2, 1
+    addi s3, s3, 1
+    slli t5, s3, 20
+    bnez t5, 1f
+    jal  ra, .Linf_flush_stream
+    bltz a0, .Linf_fail
+1:
+    addi s11, s11, -1
+    bnez s11, .Linf_lz_st_loop
+    j    .Linf_decode_loop
+
 .Linf_emit_lit:
     bgeu s3, s4, .Linf_fail     /* output buffer full */
+    lw   t1, INF_STREAM(sp)
+    bnez t1, .Linf_emit_lit_st
     add  t0, s2, s3
     sb   a0, 0(t0)
     addi s3, s3, 1
+    j    .Linf_decode_loop
+.Linf_emit_lit_st:
+    li   t0, 0x7FFF
+    and  t0, s3, t0
+    add  t0, s2, t0
+    sb   a0, 0(t0)
+    addi s3, s3, 1
+    slli t0, s3, 20
+    bnez t0, .Linf_decode_loop
+    jal  ra, .Linf_flush_stream
+    bltz a0, .Linf_fail
     j    .Linf_decode_loop
 
 .Linf_block_end:
@@ -705,6 +767,16 @@ inflate_core:
     /* Stream finished! If zlib mode, verify trailing big-endian Adler-32 */
     beqz s9, .Linf_done_ok
 
+    /* If streaming mode, flush final partial page before checking Adler-32 */
+    lw   t0, INF_STREAM(sp)
+    beqz t0, .Linf_adler_align
+    jal  ra, .Linf_flush_stream
+    bltz a0, .Linf_fail
+    lw   t0, INF_IO_EOF(sp)
+    li   t1, 2
+    beq  t0, t1, .Linf_fail
+
+.Linf_adler_align:
     /* Align bit stream to byte boundary */
     andi t0, s6, 7
     srl  s5, s5, t0
@@ -730,6 +802,16 @@ inflate_core:
     or   t0, t0, t1
     or   s11, s11, t0           /* expected Adler-32 */
 
+    lw   t0, INF_STREAM(sp)
+    beqz t0, .Linf_adler_linear
+    lw   t0, INF_IO_EOF(sp)
+    li   t1, 2
+    beq  t0, t1, .Linf_fail
+    lw   a0, INF_ADLER(sp)
+    bne  a0, s11, .Linf_fail
+    j    .Linf_done_ok
+
+.Linf_adler_linear:
     li   a0, 1
     mv   a1, s2                 /* out_base */
     mv   a2, s3                 /* out_pos */
@@ -765,11 +847,18 @@ inflate_core:
  * Uses ONLY t0..t3 (PRESERVES t4..t6, s0..s11).
  * ---------------------------------------------------------------------------- */
 .Ltake_bits:
-    /* Refill while bitcnt <= 24 && in_ptr < in_end */
+    /* Refill while bitcnt <= 24 && (in_ptr < in_end || stream_refill) */
     li   t0, 24
 .Ltb_refill:
     bgtu s6, t0, .Ltb_ready
+    bltu s0, s1, .Ltb_load
+    lw   t1, INF_STREAM(sp)
+    beqz t1, .Ltb_ready
+    mv   t1, ra
+    jal  ra, .Linf_refill_stream
+    mv   ra, t1
     bgeu s0, s1, .Ltb_ready
+.Ltb_load:
     lbu  t1, 0(s0)
     addi s0, s0, 1
     sll  t1, t1, s6
@@ -796,11 +885,18 @@ inflate_core:
  * ---------------------------------------------------------------------------- */
 .Ldecode_sym:
     beqz a2, .Lds_err           /* empty tree (e.g. zopfli empty dist tree) */
-    /* Refill while bitcnt <= 24 && in_ptr < in_end */
+    /* Refill while bitcnt <= 24 && (in_ptr < in_end || stream_refill) */
     li   t0, 24
 .Lds_refill:
     bgtu s6, t0, .Lds_go
+    bltu s0, s1, .Lds_load
+    lw   t1, INF_STREAM(sp)
+    beqz t1, .Lds_go
+    mv   t1, ra
+    jal  ra, .Linf_refill_stream
+    mv   ra, t1
     bgeu s0, s1, .Lds_go
+.Lds_load:
     lbu  t1, 0(s0)
     addi s0, s0, 1
     sll  t1, t1, s6
@@ -845,6 +941,97 @@ inflate_core:
 .Lds_err:
     li   a0, -1
     ret
+
+/* ----------------------------------------------------------------------------
+ * Internal helper: .Linf_refill_stream (called from .Ltake_bits / .Ldecode_sym)
+ *   Preserves a0..a2, t0, t1 (caller ra!), t4..t6, and s2..s11.
+ *   Updates s0 = in_buf, s1 = in_buf + n (or sets INF_IO_EOF = 1/2).
+ * ---------------------------------------------------------------------------- */
+.Linf_refill_stream:
+    addi sp, sp, -48
+    sw   ra,  0(sp)
+    sw   a0,  4(sp)
+    sw   a1,  8(sp)
+    sw   a2, 12(sp)
+    sw   t0, 16(sp)
+    sw   t1, 20(sp)
+    sw   t4, 24(sp)
+    sw   t5, 28(sp)
+    sw   t6, 32(sp)
+
+    lw   t2, (INF_IO_EOF + 48)(sp)
+    bnez t2, .Lirs_ret
+    lw   t2, (INF_STREAM + 48)(sp)
+    lw   t3, 0(t2)              /* read_fn */
+    lw   a0, 4(t2)              /* read_ctx */
+    lw   a1, 20(t2)             /* in_buf */
+    lw   a2, 24(t2)             /* in_buf_cap */
+    jalr ra, t3, 0
+    bgtz a0, .Lirs_got
+    li   t2, 1
+    bgez a0, 1f
+    li   t2, 2
+1:  sw   t2, (INF_IO_EOF + 48)(sp)
+    j    .Lirs_ret
+.Lirs_got:
+    lw   t2, (INF_STREAM + 48)(sp)
+    lw   s0, 20(t2)             /* in_ptr = in_buf */
+    add  s1, s0, a0             /* in_end = in_buf + n */
+.Lirs_ret:
+    lw   ra,  0(sp)
+    lw   a0,  4(sp)
+    lw   a1,  8(sp)
+    lw   a2, 12(sp)
+    lw   t0, 16(sp)
+    lw   t1, 20(sp)
+    lw   t4, 24(sp)
+    lw   t5, 28(sp)
+    lw   t6, 32(sp)
+    addi sp, sp, 48
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Internal helper: .Linf_flush_stream
+ *   Flushes ring[flushed..s3) to Adler-32 + st->write_fn.
+ *   Preserves t2, t4, and s0..s11. Returns a0 = 0 (ok) or -1 (err).
+ * ---------------------------------------------------------------------------- */
+.Linf_flush_stream:
+    addi sp, sp, -32
+    sw   ra,  0(sp)
+    sw   t2,  4(sp)
+    sw   t4,  8(sp)
+    lw   t0, (INF_FLUSHED + 32)(sp)
+    sub  t1, s3, t0             /* chunk_len */
+    beqz t1, .Lifs_ok
+    li   t3, 0x7FFF
+    and  t0, t0, t3
+    add  t0, s2, t0             /* chunk_ptr */
+    sw   t0, 12(sp)
+    sw   t1, 16(sp)
+    lw   a0, (INF_ADLER + 32)(sp)
+    mv   a1, t0
+    mv   a2, t1
+    call mc_adler32
+    sw   a0, (INF_ADLER + 32)(sp)
+    lw   t2, (INF_STREAM + 32)(sp)
+    lw   t3, 8(t2)              /* write_fn */
+    lw   a0, 12(t2)             /* write_ctx */
+    lw   a1, 12(sp)             /* chunk_ptr */
+    lw   a2, 16(sp)             /* chunk_len */
+    jalr ra, t3, 0
+    bltz a0, .Lifs_err
+    sw   s3, (INF_FLUSHED + 32)(sp)
+.Lifs_ok:
+    li   a0, 0
+    j    .Lifs_ret
+.Lifs_err:
+    li   a0, -1
+.Lifs_ret:
+    lw   ra,  0(sp)
+    lw   t2,  4(sp)
+    lw   t4,  8(sp)
+    addi sp, sp, 32
+    ret
     .size inflate_core, .-inflate_core
 
 /* ============================================================================
@@ -856,6 +1043,7 @@ inflate_core:
     .type mc_inflate_raw, @function
 mc_inflate_raw:
     li   a4, 0
+    li   a5, 0
     tail inflate_core
     .size mc_inflate_raw, .-mc_inflate_raw
 
@@ -868,8 +1056,42 @@ mc_inflate_raw:
     .type mc_zlib_decompress, @function
 mc_zlib_decompress:
     li   a4, 1
+    li   a5, 0
     tail inflate_core
     .size mc_zlib_decompress, .-mc_zlib_decompress
+
+/* ============================================================================
+ * mc_zlib_inflate_stream(const McZlibStream *st) -> i32 total_out_or_neg1
+ * ============================================================================ */
+    .section .text.mc_zlib_inflate_stream, "ax", @progbits
+    .balign 4
+    .globl mc_zlib_inflate_stream
+    .type mc_zlib_inflate_stream, @function
+mc_zlib_inflate_stream:
+    beqz a0, .Lzis_err
+    lw   t0, 0(a0)              /* read_fn */
+    beqz t0, .Lzis_err
+    lw   t0, 8(a0)              /* write_fn */
+    beqz t0, .Lzis_err
+    lw   a2, 16(a0)             /* ring (32 KiB) */
+    beqz a2, .Lzis_err
+    lw   t1, 20(a0)             /* in_buf */
+    beqz t1, .Lzis_err
+    lw   t0, 24(a0)             /* in_buf_cap */
+    beqz t0, .Lzis_err
+    lw   a3, 28(a0)             /* max_out */
+    bnez a3, 1f
+    li   a3, 0x7FFFFFFF
+1:  bltz a3, .Lzis_err
+    mv   a5, a0                 /* stream = st */
+    mv   a0, t1                 /* in = in_buf */
+    li   a1, 0                  /* in_len = 0 (force refill) */
+    li   a4, 1                  /* zlib_flag = 1 */
+    tail inflate_core
+.Lzis_err:
+    li   a0, -1
+    ret
+    .size mc_zlib_inflate_stream, .-mc_zlib_inflate_stream
 
 /* ============================================================================
  * mc_bsdiff_apply(const u8 *old, u32 old_len, const u8 *patch, u32 patch_len,

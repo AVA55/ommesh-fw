@@ -891,127 +891,23 @@ mc_ota_handle_req:
     tst     r0, #OTA_FLAG_ZLIB
     beq     .Lcm_verify
 
-    /* Locate scratch buffer (external if provided, else static 16KB .bss) */
+    /* Locate 32 KiB sliding ring buffer (caller scratch if >=32 KiB, else shared 32 KiB .bss) */
     ldr     r5, [r4, #OS_SCRATCH_BUF]
     ldr     r6, [r4, #OS_SCRATCH_CAP]
-    cbnz    r5, .Lcm_buf_ok
+    cbnz    r5, .Lcm_chk_ring
     ldr     r5, =.Lota_work_buf
     movw    r6, #OTA_WORK_CAP
-.Lcm_buf_ok:
+.Lcm_chk_ring:
+    movw    r1, #32768
+    cmp     r6, r1
+    blo     .Lcm_too_large
 
-    /* Read compressed bytes from slot base_offset into scratch[0..size] */
-    ldr     r11, [r4, #OS_SIZE]
-    adds    r1, r11, #3
-    bic     r1, r1, #3              /* aligned comp_size */
-    cmp     r1, r6
-    bhi     .Lcm_too_large
-
-    push    {r1, r12}
-    ldr     r0, [r4, #OS_CTX]
-    ldr     r1, [r4, #OS_BASE_OFFSET]
-    mov     r2, r5
-    mov     r3, r11
-    ldr     r12, [r10, #VT_READ]
-    blx     r12
-    pop     {r1, r12}
-    cmp     r0, #0
-    beq     .Lcm_flash_err
-
-    ldrb    r0, [r4, #OS_FLAGS]
-    tst     r0, #OTA_FLAG_DELTA
-    bne     .Lcm_zlib_delta
-
-    /* --- ZLIB-only decompress into scratch + aligned(size) --- */
-    ldr     r3, [r4, #OS_RAW_SIZE]
-    adds    r2, r1, r3
-    cmp     r2, r6
-    bhi     .Lcm_too_large
-
-    adds    r2, r5, r1              /* decomp_out */
-    push    {r2, r12}
-    mov     r0, r5                  /* comp_in */
-    mov     r1, r11                 /* comp_len */
-    /* r2 = decomp_out, r3 = raw_size */
-    bl      mc_zlib_decompress
-    pop     {r2, r12}
-    ldr     r3, [r4, #OS_RAW_SIZE]
-    cmp     r0, r3
-    bne     .Lcm_bad_image
-    mov     r5, r2                  /* final image ptr */
-    b       .Lcm_write_final
-
-.Lcm_zlib_delta:
-    /* --- ZLIB + bsdiff delta (zero-extra-RAM streaming reconstruction) ---
-     * Step 1: inflate comp_buf (r5[0..r11], aligned r1) into r5 + r1 (cap = r6 - r1)
-     * Step 2: stream bsdiff40 / raw bsdiff directly into staging flash [0..raw_size) */
-    cmp     r1, r6
-    bhs     .Lcm_too_large
-    subs    r3, r6, r1              /* inflate_cap */
-    adds    r2, r5, r1              /* patch_buf */
-    push    {r2, r12}
-    mov     r0, r5
-    mov     r1, r11
-    bl      mc_zlib_decompress
-    pop     {r2, r12}
-    cmp     r0, #0
-    blt     .Lcm_bad_image
-
-    mov     r1, r2                  /* patch_buf */
-    mov     r2, r0                  /* patch_len */
-    mov     r0, r4                  /* OtaSession *s */
-    bl      ota_bsdiff_stream_slot0
+    /* Stream flash-to-flash zlib (or zlib+bsdiff delta) directly into slot [0..raw_size) */
+    mov     r0, r4
+    mov     r1, r5
+    bl      ota_stage_zlib_stream
     cmp     r0, #OTA_ERR_OK
     bne     .Lcm_reply
-    b       .Lcm_verify
-
-.Lcm_write_final:
-    /* Erase sectors [0, align4096(raw_size)) and write image to slot offset 0 */
-    ldr     r3, [r4, #OS_RAW_SIZE]
-    movw    r1, #4095
-    adds    r2, r3, r1
-    bic     r2, r2, r1              /* erase_len */
-    ldr     r0, [r4, #OS_CTX]
-    movs    r1, #0
-    ldr     r12, [r10, #VT_ERASE]
-    blx     r12
-    cmp     r0, #0
-    beq     .Lcm_flash_err
-
-    /* Pad tail to 4-byte multiple if needed and write in whole words */
-    ldr     r3, [r4, #OS_RAW_SIZE]
-    bic     r11, r3, #3             /* aligned prefix */
-    cmp     r11, #0
-    beq     .Lcm_wr_tail
-    ldr     r0, [r4, #OS_CTX]
-    movs    r1, #0
-    mov     r2, r5
-    mov     r3, r11
-    ldr     r12, [r10, #VT_WRITE]
-    blx     r12
-    cmp     r0, #0
-    beq     .Lcm_flash_err
-.Lcm_wr_tail:
-    ldr     r3, [r4, #OS_RAW_SIZE]
-    subs    r2, r3, r11             /* rem = 0..3 */
-    cbz     r2, .Lcm_verify
-    mvn     r0, #0
-    str     r0, [sp, #40]           /* 0xFFFFFFFF */
-    movs    r1, #0
-1:  adds    r12, r11, r1
-    ldrb    r0, [r5, r12]
-    add     r12, sp, #40
-    strb    r0, [r12, r1]
-    adds    r1, r1, #1
-    cmp     r1, r2
-    blo     1b
-    ldr     r0, [r4, #OS_CTX]
-    mov     r1, r11
-    add     r2, sp, #40
-    movs    r3, #4
-    ldr     r12, [r10, #VT_WRITE]
-    blx     r12
-    cmp     r0, #0
-    beq     .Lcm_flash_err
 
 .Lcm_verify:
     /* Verify image in slot [0..raw_size) */
