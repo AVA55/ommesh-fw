@@ -1085,7 +1085,41 @@ mc_wifi_handle_rx:
     beq     t3, t4, .Lhr_sta_auth
     li      t4, WIFI_ST_ASSOC
     beq     t3, t4, .Lhr_sta_assoc
+    li      t4, WIFI_ST_CONNECTED
+    beq     t3, t4, .Lhr_sta_conn_mgmt
     j       .Lhr_none
+
+.Lhr_sta_conn_mgmt:
+    /* Handle AP DEAUTH (0xC0) or DISASSOC (0xA0) addressed to our STA MAC -> auto re-auth! */
+    li      t1, 0xC0
+    beq     t0, t1, .Lhr_deauth
+    li      t1, 0xA0
+    bne     t0, t1, .Lhr_none
+.Lhr_deauth:
+    li      t1, 26
+    bltu    s2, t1, .Lhr_none
+    addi    a0, s1, 4
+    addi    a1, s0, WIFI_OFF_MAC
+    li      a2, 6
+    call    _wmac_memcmp
+    bnez    a0, .Lhr_none
+    addi    a0, s1, 16
+    addi    a1, s0, WIFI_OFF_BSSID
+    li      a2, 6
+    call    _wmac_memcmp
+    bnez    a0, .Lhr_none
+    lbu     t0, WIFI_OFF_FLAGS(s0)
+    andi    t0, t0, ~WIFI_FLG_PTK_VALID
+    sb      t0, WIFI_OFF_FLAGS(s0)
+    li      t0, WIFI_ST_AUTH
+    sb      t0, WIFI_OFF_STATE(s0)
+    mv      a0, s0
+    li      a1, WLAN_SUB_AUTH
+    mv      a2, s3
+    call    mc_wifi_build_mgmt
+    sw      a0, 0(s4)
+    li      a0, 3
+    j       .Lhr_ret
 
 .Lhr_sta_scan:
     li      t1, WLAN_SUB_BEACON

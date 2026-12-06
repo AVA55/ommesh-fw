@@ -879,7 +879,8 @@ static void test_wifi_apps(void) {
         jl = mc_mqtt_format_status_json(mq_node, (const u8 *)"Heltec V4", -115, 1, mq_buf, sizeof(mq_buf));
         CHECK(jl > 250 && jl < 600, "MQTT status online JSON len");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"status\":\"online\",\"timestamp\":\"2025-06-15T15:06:40.000000\"") >= 0, "status online ts");
-        CHECK(t_strfind((const char *)mq_buf, jl, "\"model\":\"Heltec V4\",\"firmware_version\":\"ommesh-fw 1\"") >= 0, "status model+fw");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"model\":\"Heltec V4\",\"firmware_version\":\"ommesh-fw #1\"") >= 0, "status model+fw");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"client_version\":\"") >= 0, "status client_version commit");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"radio\":\"868.731000,62.5,7,7\"") >= 0, "status radio string");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"stats\":{\"battery_mv\":4120,\"uptime_secs\":123,\"errors\":2,\"queue_len\":0,\"noise_floor\":-115,\"tx_air_secs\":0,\"rx_air_secs\":0,\"recv_errors\":2}}") >= 0, "status stats block");
 
@@ -941,22 +942,33 @@ static void test_wifi_apps(void) {
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
         mc_wifi_rt_poll(3040u);
         CHECK_EQ(g_hal_tx_qn, 1u, "STA auto-published online status after CONNACK");
+        /* Simulate 1st status frame lost in Wi-Fi air -> push LoRa pkt -> ARQ must hold pkt & retransmit status at +650ms! */
+        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_rx, 5, rx_meta), 1u, "LoRa RX packet queued for MQTT");
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(3200u);
+        CHECK_EQ(g_hal_tx_qn, 0u, "ARQ holds next packet until TCP ACK arrives");
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(3700u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "ARQ retransmitted unacked status with exact same TCP SEQ");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
-        app_l = 0;
-        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 3045u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        tx_l = 0; app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 3705u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
         CHECK(app_l > 300u && mq_rx_app[0] == 0x33u, "MQTT PUBLISH status QoS1+Retain (0x33)");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "/status") >= 0, "Status topic /status");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"status\":\"online\"") >= 0, "Status online payload");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"battery_mv\":4120") >= 0, "Status battery_mv");
+        CHECK_EQ(tx_l, 54u, "Mock broker built TCP ACK for status");
 
-        /* Push a received LoRa packet into MQTT queue and poll after 50ms pacing */
-        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_rx, 5, rx_meta), 1u, "LoRa RX packet queued for MQTT");
+        /* Feed broker TCP ACK back to STA -> clears ARQ and allows queued LoRa packet to send */
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(3710u);
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
-        mc_wifi_rt_poll(3100u);
-        CHECK_EQ(g_hal_tx_qn, 1u, "STA published queued LoRa packet");
+        mc_wifi_rt_poll(3760u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "STA published queued LoRa packet after status TCP ACK");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
-        app_l = 0;
-        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 3105u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        tx_l = 0; app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 3765u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
         CHECK(app_l > 280u && mq_rx_app[0] == 0x32u, "MQTT PUBLISH packet QoS1 (0x32)");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "/packets") >= 0, "Packet topic /packets");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"raw\":\"1122334455\"") >= 0, "Packet raw hex");
@@ -967,16 +979,16 @@ static void test_wifi_apps(void) {
         u32 bfseg = mc_tcp_close(ap_net, (u32)brk_sk, eth_rep);
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, bfseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
-        mc_wifi_rt_poll(3200u);
+        mc_wifi_rt_poll(3800u);
         /* Within backoff (+5s): must NOT reconnect yet */
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
-        mc_wifi_rt_poll(8000u);
+        mc_wifi_rt_poll(8800u);
         CHECK_EQ(g_hal_tx_qn, 0u, "MQTT honors 10s reconnect backoff");
         /* After backoff (+11s): must dial fresh TCP SYN */
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
-        mc_wifi_rt_poll(14000u);
+        mc_wifi_rt_poll(14800u);
         CHECK_EQ(g_hal_tx_qn, 1u, "MQTT reconnects with fresh TCP SYN after backoff");
-        t_pass("Wi-Fi Runtime End-to-End MQTT Publisher Loopback (CONNECT/status/packets/reconnect)");
+        t_pass("Wi-Fi Runtime End-to-End MQTT Publisher + TCP ARQ Retransmit Loopback");
     }
 }
 

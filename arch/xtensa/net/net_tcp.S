@@ -340,6 +340,14 @@ mc_tcp_rx_ip:
     movi    a8, 0; s8i a8, a5, TCP_OFF_STATE; movi a2, 2; retw.n
 
 .Ltr_ed:
+    /* Reject duplicate/retransmitted or out-of-order TCP data: re-ACK current RCV_NXT! */
+    l32i    a9, sp, 20                      /* rx_seq */
+    l32i    a10, a5, TCP_OFF_RCV_NXT
+    beq     a9, a10, .Ltr_ed_ok
+    mov     a10, a2; mov a11, a5; movi a12, TCP_FLG_ACK
+    movi    a13, 0;  movi a14, 0; mov a15, a6
+    call8   _tcp_build_seg; s32i a10, a7, 0; movi a2, 0; retw.n
+.Ltr_ed_ok:
     l32i    a9, sp, 32                      /* pay_len */
     l32i    a10, sp, 36                     /* pay_ptr */
     l32i    a11, sp, 0                      /* app_out */

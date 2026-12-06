@@ -67,6 +67,11 @@ g_wifi_mqtt_st_due:  .space 4
     .globl g_wifi_mqtt_pub_cnt
 g_wifi_mqtt_pub_cnt: .space 4
 g_wifi_mqtt_nf:      .space 4
+g_wifi_mqtt_rtx_len: .space 4
+g_wifi_mqtt_rtx_seq: .space 4
+g_wifi_mqtt_rtx_try: .space 4
+g_wifi_mqtt_syn_fails:.space 4
+g_wifi_mqtt_rtx:     .space 1280
 g_wifi_mqtt_topic:   .space 96
 g_wifi_mqtt_json:    .space 1152
 g_mqtt_q_head:       .space 4
@@ -147,9 +152,10 @@ _wrt_ps_wake:
     callx8  a8
 1:  movi    a10, 0                          /* Null-Data PM=0 -> flush AP buffer */
     call8   _wrt_send_null
-    mov     a8, a2
+    movi    a8, hal_delay_ms; beqz a8, 11f; movi a10, 4; callx8 a8
+11: mov     a8, a2
     beqz    a3, 2f
-    addi    a8, a2, -100                    /* 50ms quick listen if no data arrives */
+    addi    a8, a2, -200                    /* 50ms quick listen (dwell=250ms) if no data arrives */
 2:  movi    a9, g_wifi_ps_ms
     s32i    a8, a9, 0
     retw.n
@@ -201,6 +207,8 @@ mc_wifi_rt_start_sta:
     movi    a8, g_wifi_mqtt_backoff; s32i a9, a8, 0
     movi    a8, g_wifi_mqtt_st_due;  s32i a9, a8, 0
     movi    a8, g_wifi_mqtt_pub_cnt; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_rtx_len; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_syn_fails; s32i a9, a8, 0
     movi    a8, g_mqtt_q_head;       s32i a9, a8, 0
     movi    a8, g_mqtt_q_tail;       s32i a9, a8, 0
     movi    a8, g_wifi_mqtt_nf; movi a10, -115; s32i a10, a8, 0
@@ -315,7 +323,7 @@ mc_wifi_rt_poll:
     j       .Lwrp_active_poll
 .Lwrp_slp_chk:
     movi    a9, g_wifi_ps_ms; l32i a8, a9, 0; sub a8, a2, a8
-    movi    a10, 1500; bltu a8, a10, .Lwrp_z_raw
+    movi    a10, 400; bltu a8, a10, .Lwrp_z_raw
     mov     a10, a2; movi a11, 1; call8 _wrt_ps_wake
     j       .Lwrp_rx
 
@@ -488,7 +496,18 @@ mc_wifi_rt_poll:
     movi    a11, g_wifi_mqtt_ms; l32i a12, a11, 0; sub a12, a2, a12
     movi    a13, 5000; bltu a12, a13, .Lwrp_rx
 .Lwrp_mq_est_drop:
-    mov     a10, a2; movi a11, 10000; call8 _wrt_mqtt_drop
+    mov     a10, a2; movi a11, 5000; call8 _wrt_mqtt_drop
+    /* If 3 consecutive TCP SYN timeouts occur, AP likely dropped STA -> force Wi-Fi re-auth */
+    movi    a8, g_wifi_mqtt_syn_fails
+    l32i    a9, a8, 0
+    addi    a9, a9, 1
+    s32i    a9, a8, 0
+    bltui   a9, 3, .Lwrp_rx
+    movi    a9, 0; s32i a9, a8, 0
+    l8ui    a9, a3, WIFI_OFF_FLAGS
+    movi    a10, ~WIFI_FLG_PTK_VALID; and a9, a9, a10
+    s8i     a9, a3, WIFI_OFF_FLAGS
+    movi    a9, WIFI_ST_AUTH; s8i a9, a3, WIFI_OFF_STATE
     j       .Lwrp_rx
 .Lwrp_mq_send_conn:
     /* Build client_id="mqtt_ommesh-<6hex>" (18B) & user="v1_<64hex>" (67B) */
@@ -684,6 +703,7 @@ mc_wifi_rt_poll:
     movi    a8, g_wifi_mqtt_ms;      s32i a2, a8, 0
     movi    a8, g_wifi_mqtt_tx_ms;   movi a9, 0; s32i a9, a8, 0
     movi    a8, g_wifi_mqtt_backoff; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_syn_fails; s32i a9, a8, 0
     movi    a8, g_wifi_mqtt_st_due;  movi a9, 1; s32i a9, a8, 0
     movi    a8, g_wifi_mqtt_pkt_id;  s32i a9, a8, 0
     j       .Lwrp_ret
@@ -767,11 +787,12 @@ mc_wifi_rt_poll:
     movi    a9, g_mqtt_q_tail; l32i a9, a9, 0
     bne     a8, a9, .Lwrp_z_raw
     movi    a8, g_wifi_mqtt_st_due; l32i a8, a8, 0; bnez a8, .Lwrp_z_raw
+    movi    a8, g_wifi_mqtt_rtx_len; l32i a8, a8, 0; bnez a8, .Lwrp_z_raw
     movi    a9, g_wifi_ps_ms; l32i a8, a9, 0
     bnez    a8, 1f
     s32i    a2, a9, 0; j .Lwrp_z_raw
 1:  sub     a8, a2, a8
-    movi    a10, 60; bltu a8, a10, .Lwrp_z_raw
+    movi    a10, 250; bltu a8, a10, .Lwrp_z_raw
     /* Notify AP (Null-Data PM=1), allow HW TX+ACK (6ms), then power down RF/PHY/WMAC */
     movi    a10, 1; call8 _wrt_send_null
     movi    a8, hal_delay_ms; beqz a8, 2f; movi a10, 6; callx8 a8
@@ -1377,6 +1398,8 @@ _wrt_mqtt_drop:
 1:  movi    a8, g_wifi_mqtt_st
     movi    a9, 0
     s32i    a9, a8, 0
+    movi    a8, g_wifi_mqtt_rtx_len
+    s32i    a9, a8, 0
     movi    a8, g_wifi_mqtt_ms
     s32i    a2, a8, 0
     movi    a8, g_wifi_mqtt_backoff
@@ -1415,13 +1438,22 @@ _wrt_mqtt_publish:
     movi    a10, g_wifi_mqtt_topic
     mov     a12, a4
     mov     a13, a5
-    movi    a15, g_wifi_app_tx
+    movi    a15, g_wifi_mqtt_rtx
     call8   mc_mqtt_encode_publish
     beqz    a10, .Lmp_fail
     mov     a12, a10
+    /* Record SEQ & length for stop-and-wait TCP ARQ */
     movi    a8, g_wifi_mqtt_sk
     l32i    a10, a8, 0
-    movi    a11, g_wifi_app_tx
+    slli    a8, a10, 6
+    addi    a8, a8, NET_OFF_SOCKS
+    movi    a9, g_wifi_net
+    add     a8, a9, a8
+    l32i    a9, a8, TCP_OFF_SND_NXT
+    movi    a8, g_wifi_mqtt_rtx_seq; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_rtx_len; s32i a12, a8, 0
+    movi    a8, g_wifi_mqtt_rtx_try; movi a9, 0; s32i a9, a8, 0
+    movi    a11, g_wifi_mqtt_rtx
     call8   _wrt_tcp_tx
     movi    a8, g_wifi_mqtt_pub_cnt
     l32i    a9, a8, 0
@@ -1447,14 +1479,52 @@ _wrt_mqtt_up_poll:
     movi    a8, g_wifi_mqtt_sk
     l32i    a4, a8, 0
     bgeui   a4, TCPSOCK_MAX, .Lmup_drop
-    slli    a9, a4, 6
-    addi    a9, a9, NET_OFF_SOCKS
+    slli    a5, a4, 6
+    addi    a5, a5, NET_OFF_SOCKS
     movi    a10, g_wifi_net
-    add     a9, a10, a9
-    l8ui    a8, a9, TCP_OFF_STATE
+    add     a5, a10, a5                     /* a5 = sock ptr (callee-saved!) */
+    l8ui    a8, a5, TCP_OFF_STATE
     bnei    a8, TCP_ST_ESTABLISHED, .Lmup_drop
 
-    /* 2. Check silent timeout (65s without CONNACK/PUBACK/PINGRESP) */
+    /* 1b. Stop-and-Wait TCP ARQ: wait for TCP ACK (SND_UNA == SND_NXT), retransmit every 600ms */
+    movi    a6, g_wifi_mqtt_rtx_len
+    l32i    a7, a6, 0
+    beqz    a7, .Lmup_arq_ok
+    l32i    a8, a5, TCP_OFF_SND_UNA
+    l32i    a9, a5, TCP_OFF_SND_NXT
+    bne     a8, a9, .Lmup_arq_wait
+    /* Confirmed by TCP ACK! */
+    movi    a8, 0
+    s32i    a8, a6, 0
+    movi    a8, g_wifi_mqtt_rx_ms
+    s32i    a3, a8, 0
+    j       .Lmup_arq_ok
+.Lmup_arq_wait:
+    movi    a8, g_wifi_mqtt_tx_ms
+    l32i    a9, a8, 0
+    sub     a9, a3, a9
+    movi    a10, 600
+    bltu    a9, a10, .Lmup_done
+    movi    a8, g_wifi_mqtt_rtx_try
+    l32i    a9, a8, 0
+    addi    a9, a9, 1
+    s32i    a9, a8, 0
+    movi    a10, 6
+    bgeu    a9, a10, .Lmup_close_drop
+    /* Retransmit exact same TCP SEQ from g_wifi_mqtt_rtx */
+    movi    a8, g_wifi_mqtt_rtx_seq
+    l32i    a9, a8, 0
+    s32i    a9, a5, TCP_OFF_SND_NXT
+    mov     a10, a4
+    movi    a11, g_wifi_mqtt_rtx
+    mov     a12, a7
+    call8   _wrt_tcp_tx
+    movi    a8, g_wifi_mqtt_tx_ms; s32i a3, a8, 0
+    movi    a8, g_wifi_ps_ms;      s32i a3, a8, 0
+    retw.n
+.Lmup_arq_ok:
+
+    /* 2. Check silent timeout (65s without CONNACK/ACK/PUBACK/PINGRESP) */
     movi    a8, g_wifi_mqtt_rx_ms
     l32i    a9, a8, 0
     sub     a9, a3, a9
@@ -1502,26 +1572,26 @@ _wrt_mqtt_up_poll:
 
 .Lmup_chk_q:
     /* 5. Drain 1 queued LoRa packet per poll (pace >= 40ms between TCP segments) */
-    movi    a5, g_mqtt_q_head
-    l32i    a6, a5, 0
-    movi    a8, g_mqtt_q_tail
-    l32i    a9, a8, 0
-    beq     a6, a9, .Lmup_chk_ping
-    movi    a8, g_wifi_mqtt_tx_ms
-    l32i    a9, a8, 0
-    beqz    a9, .Lmup_pop
-    sub     a9, a3, a9
-    movi    a10, 40
-    bltu    a9, a10, .Lmup_done
+    movi    a8, g_mqtt_q_head
+    l32i    a6, a8, 0
+    movi    a9, g_mqtt_q_tail
+    l32i    a10, a9, 0
+    beq     a6, a10, .Lmup_chk_ping
+    movi    a9, g_wifi_mqtt_tx_ms
+    l32i    a10, a9, 0
+    beqz    a10, .Lmup_pop
+    sub     a10, a3, a10
+    movi    a11, 40
+    bltu    a10, a11, .Lmup_done
 .Lmup_pop:
     slli    a7, a6, 8
-    slli    a8, a6, 3
-    add     a7, a7, a8
-    movi    a8, g_mqtt_q
-    add     a7, a8, a7                      /* a7 = slot ptr */
+    slli    a9, a6, 3
+    add     a7, a7, a9
+    movi    a9, g_mqtt_q
+    add     a7, a9, a7                      /* a7 = slot ptr */
     addi    a6, a6, 1
     extui   a6, a6, 0, 3
-    s32i    a6, a5, 0
+    s32i    a6, a8, 0
     mov     a10, a2
     addi    a11, a7, 8                      /* raw */
     l16ui   a12, a7, 0                      /* raw_len */
@@ -1539,21 +1609,25 @@ _wrt_mqtt_up_poll:
     retw.n
 
 .Lmup_chk_ping:
-    /* 6. Keepalive PINGREQ every 22s (keepalive=30s) */
+    /* 6. Keepalive PINGREQ every 22s (keepalive=30s, tracked by TCP ARQ!) */
     movi    a8, g_wifi_mqtt_ms
     l32i    a9, a8, 0
     sub     a9, a3, a9
     movi    a10, 22000
     bltu    a9, a10, .Lmup_done
     s32i    a3, a8, 0
-    movi    a10, g_wifi_app_tx
+    movi    a10, g_wifi_mqtt_rtx
     call8   mc_wapp_mqtt_build_pingreq
     mov     a12, a10
+    l32i    a9, a5, TCP_OFF_SND_NXT
+    movi    a8, g_wifi_mqtt_rtx_seq; s32i a9, a8, 0
+    movi    a8, g_wifi_mqtt_rtx_len; s32i a12, a8, 0
+    movi    a8, g_wifi_mqtt_rtx_try; movi a9, 0; s32i a9, a8, 0
     mov     a10, a4
-    movi    a11, g_wifi_app_tx
+    movi    a11, g_wifi_mqtt_rtx
     call8   _wrt_tcp_tx
-    movi    a8, g_wifi_ps_ms
-    s32i    a3, a8, 0
+    movi    a8, g_wifi_mqtt_tx_ms; s32i a3, a8, 0
+    movi    a8, g_wifi_ps_ms;      s32i a3, a8, 0
 .Lmup_done:
     retw.n
 

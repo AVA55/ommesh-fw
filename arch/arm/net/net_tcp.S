@@ -370,6 +370,15 @@ mc_tcp_rx_ip:
     movs    r0, #2; b .Ltr_ret
 
 .Ltr_ed:
+    /* Reject duplicate/retransmitted or out-of-order TCP data: re-ACK current RCV_NXT! */
+    ldr     r1, [sp, #20]                   /* rx_seq */
+    ldr     r2, [r7, #TCP_OFF_RCV_NXT]
+    cmp     r1, r2
+    beq     .Ltr_ed_ok
+    movs    r0, #0; str r0, [sp, #0]; str r8, [sp, #4]
+    mov     r0, r4; mov r1, r7; movs r2, #TCP_FLG_ACK; movs r3, #0
+    bl      _tcp_build_seg; str r0, [r9]; movs r0, #0; b .Ltr_ret
+.Ltr_ed_ok:
     movs    r1, #0
 .Ltr_cp:
     cmp     r1, r6; bhs .Ltr_ak

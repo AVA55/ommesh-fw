@@ -134,10 +134,30 @@ def compile_c(arch: str, src: Path, obj: Path, defines=None):
     run(cmd)
 
 
+_BUILD_COMMIT = None
+
+
+def _get_build_commit() -> str:
+    global _BUILD_COMMIT
+    if _BUILD_COMMIT is None:
+        try:
+            sha = subprocess.check_output(
+                ["git", "rev-parse", "--short=7", "HEAD"],
+                cwd=str(ROOT),
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            _BUILD_COMMIT = sha if sha else "dev"
+        except Exception:
+            _BUILD_COMMIT = "dev"
+    return _BUILD_COMMIT
+
+
 def assemble(arch: str, src: Path, obj: Path, defines=None):
     obj.parent.mkdir(parents=True, exist_ok=True)
     inc = [f"-I{ROOT / 'include'}", f"-I{src.parent}"]
-    defs = [f"-D{d}" for d in (defines or [])]
+    defs = [f'-DOMMESH_BUILD_COMMIT="{_get_build_commit()}"']
+    defs += [f"-D{d}" for d in (defines or [])]
     if arch == "arm":
         cmd = [
             LLVM_CLANG,

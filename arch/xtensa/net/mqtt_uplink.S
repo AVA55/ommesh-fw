@@ -12,6 +12,10 @@
 #undef BOARD_T3S3
 #include "meshcore_consts.inc"
 
+#ifndef OMMESH_BUILD_COMMIT
+#define OMMESH_BUILD_COMMIT "dev"
+#endif
+
     .section .rodata.mqtt_uplink, "a", @progbits
     .align 4
 .Lmqu_hex:      .ascii "0123456789ABCDEF"
@@ -39,8 +43,11 @@
 .Lmqu_s_off:    .asciz "{\"status\":\"offline\",\"timestamp\":\""
 .Lmqu_s_orig:   .asciz "\",\"origin\":\""
 .Lmqu_s_mod:    .asciz "\",\"model\":\""
-.Lmqu_s_fw:     .asciz "\",\"firmware_version\":\"ommesh-fw 1\",\"radio\":\""
-.Lmqu_s_cli:    .asciz "\",\"client_version\":\"ommesh-fw\""
+.Lmqu_s_fw:     .asciz "\",\"firmware_version\":\"ommesh-fw #1\",\"radio\":\""
+.Lmqu_s_cli:
+    .ascii "\",\"client_version\":\""
+    .ascii OMMESH_BUILD_COMMIT
+    .asciz "\""
 .Lmqu_s_st1:    .asciz ",\"stats\":{\"battery_mv\":"
 .Lmqu_s_st2:    .asciz ",\"uptime_secs\":"
 .Lmqu_s_st3:    .asciz ",\"errors\":"

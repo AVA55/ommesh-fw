@@ -192,6 +192,14 @@ mc_net_init:
     .type mc_net_arp_update, %function
 mc_net_arp_update:
     push    {r4-r7, lr}
+    /* Always pin default gateway (NET_OFF_GW) in slot 0 so LAN broadcasts never evict it */
+    ldr     r3, [r0, #NET_OFF_GW]
+    cbz     r3, .Lau_scan_init
+    cmp     r1, r3
+    bne     .Lau_scan_init
+    add     r4, r0, #NET_OFF_ARP_TBL
+    b       .Lau_hit
+.Lau_scan_init:
     add     r4, r0, #NET_OFF_ARP_TBL
     movs    r5, #0
     mov     r6, #-1

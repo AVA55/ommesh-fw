@@ -811,10 +811,30 @@ mc_wifi_handle_rx:
     beqi    a9, WIFI_MODE_AP, .Lhr_ap_mgmt
 
     l8ui    a9, a2, WIFI_OFF_STATE
-    beqi    a9, WIFI_ST_SCAN,  .Lhr_sta_scan
-    beqi    a9, WIFI_ST_AUTH,  .Lhr_sta_auth
-    beqi    a9, WIFI_ST_ASSOC, .Lhr_sta_assoc
+    beqi    a9, WIFI_ST_SCAN,      .Lhr_sta_scan
+    beqi    a9, WIFI_ST_AUTH,      .Lhr_sta_auth
+    beqi    a9, WIFI_ST_ASSOC,     .Lhr_sta_assoc
+    beqi    a9, WIFI_ST_CONNECTED, .Lhr_sta_conn_mgmt
     j       .Lhr_none
+
+.Lhr_sta_conn_mgmt:
+    /* Handle AP DEAUTH (0xC0) or DISASSOC (0xA0) addressed to our STA MAC -> auto re-auth! */
+    movi    a9, 0xC0; beq a8, a9, .Lhr_deauth
+    movi    a9, 0xA0; bne a8, a9, .Lhr_none
+.Lhr_deauth:
+    movi    a9, 26; bltu a4, a9, .Lhr_none
+    addi    a10, a3, 4;  addi a11, a2, WIFI_OFF_MAC;   movi a12, 6; call8 _wmac_memcmp
+    bnez    a10, .Lhr_none
+    addi    a10, a3, 16; addi a11, a2, WIFI_OFF_BSSID; movi a12, 6; call8 _wmac_memcmp
+    bnez    a10, .Lhr_none
+    l8ui    a8, a2, WIFI_OFF_FLAGS
+    movi    a9, ~WIFI_FLG_PTK_VALID; and a8, a8, a9
+    s8i     a8, a2, WIFI_OFF_FLAGS
+    movi    a8, WIFI_ST_AUTH; s8i a8, a2, WIFI_OFF_STATE
+    mov     a10, a2; movi a11, WLAN_SUB_AUTH; mov a12, a5; call8 mc_wifi_build_mgmt
+    s32i    a10, a6, 0
+    movi    a2, 3
+    retw.n
 
 .Lhr_sta_scan:
     movi    a9, WLAN_SUB_BEACON;     beq a8, a9, .Lhr_sc_ie

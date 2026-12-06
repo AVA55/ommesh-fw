@@ -876,10 +876,45 @@ mc_wifi_handle_rx:
     beq     .Lhr_ap_mgmt
 
     ldrb    r0, [r4, #WIFI_OFF_STATE]
-    cmp     r0, #WIFI_ST_SCAN;  beq .Lhr_sta_scan
-    cmp     r0, #WIFI_ST_AUTH;  beq .Lhr_sta_auth
-    cmp     r0, #WIFI_ST_ASSOC; beq .Lhr_sta_assoc
+    cmp     r0, #WIFI_ST_SCAN;      beq .Lhr_sta_scan
+    cmp     r0, #WIFI_ST_AUTH;      beq .Lhr_sta_auth
+    cmp     r0, #WIFI_ST_ASSOC;     beq .Lhr_sta_assoc
+    cmp     r0, #WIFI_ST_CONNECTED; beq .Lhr_sta_conn_mgmt
     b       .Lhr_none
+
+.Lhr_sta_conn_mgmt:
+    /* Handle AP DEAUTH (0xC0) or DISASSOC (0xA0) addressed to our STA MAC -> auto re-auth! */
+    cmp     r11, #0xC0
+    beq     .Lhr_deauth
+    cmp     r11, #0xA0
+    bne     .Lhr_none
+.Lhr_deauth:
+    cmp     r6, #26
+    blo     .Lhr_none
+    add     r0, r5, #4
+    add     r1, r4, #WIFI_OFF_MAC
+    movs    r2, #6
+    bl      _wmac_memcmp
+    cmp     r0, #0
+    bne     .Lhr_none
+    add     r0, r5, #16
+    add     r1, r4, #WIFI_OFF_BSSID
+    movs    r2, #6
+    bl      _wmac_memcmp
+    cmp     r0, #0
+    bne     .Lhr_none
+    ldrb    r0, [r4, #WIFI_OFF_FLAGS]
+    bic     r0, r0, #WIFI_FLG_PTK_VALID
+    strb    r0, [r4, #WIFI_OFF_FLAGS]
+    movs    r0, #WIFI_ST_AUTH
+    strb    r0, [r4, #WIFI_OFF_STATE]
+    mov     r0, r4
+    movs    r1, #WLAN_SUB_AUTH
+    mov     r2, r7
+    bl      mc_wifi_build_mgmt
+    str     r0, [r8]
+    movs    r0, #3
+    b       .Lhr_ret
 
 .Lhr_sta_scan:
     cmp     r11, #WLAN_SUB_BEACON;     beq .Lhr_sc_ie

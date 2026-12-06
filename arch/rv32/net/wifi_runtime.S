@@ -62,6 +62,10 @@ g_wifi_mqtt_st_due:  .space 4
     .globl g_wifi_mqtt_pub_cnt
 g_wifi_mqtt_pub_cnt: .space 4
 g_wifi_mqtt_nf:      .space 4
+g_wifi_mqtt_rtx_len: .space 4
+g_wifi_mqtt_rtx_seq: .space 4
+g_wifi_mqtt_rtx_try: .space 4
+g_wifi_mqtt_rtx:     .space 1280
 g_wifi_mqtt_topic:   .space 96
 g_wifi_mqtt_json:    .space 1152
 g_mqtt_q_head:       .space 4
@@ -134,6 +138,7 @@ mc_wifi_rt_start_sta:
     la      t0, g_wifi_mqtt_backoff; sw zero, 0(t0)
     la      t0, g_wifi_mqtt_st_due;  sw zero, 0(t0)
     la      t0, g_wifi_mqtt_pub_cnt; sw zero, 0(t0)
+    la      t0, g_wifi_mqtt_rtx_len; sw zero, 0(t0)
     la      t0, g_mqtt_q_head;       sw zero, 0(t0)
     la      t0, g_mqtt_q_tail;       sw zero, 0(t0)
     la      t0, g_wifi_mqtt_nf; li t1, -115; sw t1, 0(t0)
@@ -208,6 +213,7 @@ mc_wifi_rt_start_ap_ota:
     la      t0, g_wifi_mqtt_backoff; sw zero, 0(t0)
     la      t0, g_wifi_mqtt_st_due;  sw zero, 0(t0)
     la      t0, g_wifi_mqtt_pub_cnt; sw zero, 0(t0)
+    la      t0, g_wifi_mqtt_rtx_len; sw zero, 0(t0)
     la      t0, g_mqtt_q_head;       sw zero, 0(t0)
     la      t0, g_mqtt_q_tail;       sw zero, 0(t0)
     la      t0, g_wifi_mqtt_nf; li t1, -115; sw t1, 0(t0)
@@ -769,6 +775,7 @@ _wrt_mqtt_drop:
     slli    t1, t1, 6; addi t1, t1, NET_OFF_SOCKS; la t2, g_wifi_net; add t1, t2, t1
     sb      zero, TCP_OFF_STATE(t1)
 1:  la      t0, g_wifi_mqtt_st;      sw zero, 0(t0)
+    la      t0, g_wifi_mqtt_rtx_len; sw zero, 0(t0)
     la      t0, g_wifi_mqtt_ms;      sw a0, 0(t0)
     la      t0, g_wifi_mqtt_backoff; sw a1, 0(t0)
     ret
@@ -800,13 +807,18 @@ _wrt_mqtt_publish:
     la      a0, g_wifi_mqtt_topic
     mv      a2, s0
     mv      a3, s1
-    la      a5, g_wifi_app_tx
+    la      a5, g_wifi_mqtt_rtx
     li      a6, 1280
     call    mc_mqtt_encode_publish
     beqz    a0, .Lmp_fail
     mv      a2, a0
     la      t0, g_wifi_mqtt_sk; lw a0, 0(t0)
-    la      a1, g_wifi_app_tx
+    slli    t1, a0, 6; addi t1, t1, NET_OFF_SOCKS; la t2, g_wifi_net; add t1, t2, t1
+    lw      t2, TCP_OFF_SND_NXT(t1)
+    la      t3, g_wifi_mqtt_rtx_seq; sw t2, 0(t3)
+    la      t3, g_wifi_mqtt_rtx_len; sw a2, 0(t3)
+    la      t3, g_wifi_mqtt_rtx_try; sw zero, 0(t3)
+    la      a1, g_wifi_mqtt_rtx
     call    _wrt_tcp_tx
     la      t0, g_wifi_mqtt_pub_cnt; lw t1, 0(t0); addi t1, t1, 1; sw t1, 0(t0)
     la      t0, g_wifi_mqtt_ms;    sw s3, 0(t0)
@@ -920,6 +932,25 @@ _wrt_mqtt_poll:
     slli    t1, s3, 6; addi t1, t1, NET_OFF_SOCKS; la t2, g_wifi_net; add t1, t2, t1
     lbu     t0, TCP_OFF_STATE(t1)
     li      t2, TCP_ST_ESTABLISHED; bne t0, t2, .Lmpo_drop10
+    /* Stop-and-Wait TCP ARQ */
+    la      t3, g_wifi_mqtt_rtx_len; lw t4, 0(t3)
+    beqz    t4, .Lmpo_arq_ok
+    lw      t5, TCP_OFF_SND_UNA(t1)
+    lw      t6, TCP_OFF_SND_NXT(t1)
+    bne     t5, t6, .Lmpo_arq_wait
+    sw      zero, 0(t3)
+    la      t3, g_wifi_mqtt_rx_ms; sw s1, 0(t3)
+    j       .Lmpo_arq_ok
+.Lmpo_arq_wait:
+    la      t3, g_wifi_mqtt_tx_ms; lw t5, 0(t3); sub t5, s1, t5
+    li      t6, 600; bltu t5, t6, .Lmpo_ret
+    la      t3, g_wifi_mqtt_rtx_try; lw t5, 0(t3); addi t5, t5, 1; sw t5, 0(t3)
+    li      t6, 6; bgeu t5, t6, .Lmpo_cl_drop
+    la      t3, g_wifi_mqtt_rtx_seq; lw t5, 0(t3); sw t5, TCP_OFF_SND_NXT(t1)
+    mv      a0, s3; la a1, g_wifi_mqtt_rtx; mv a2, t4; call _wrt_tcp_tx
+    la      t3, g_wifi_mqtt_tx_ms; sw s1, 0(t3)
+    j       .Lmpo_ret
+.Lmpo_arq_ok:
     /* 65s silent timeout */
     la      t0, g_wifi_mqtt_rx_ms; lw t1, 0(t0); sub t1, s1, t1
     li      t2, 65000; bgeu t1, t2, .Lmpo_cl_drop
@@ -969,8 +1000,15 @@ _wrt_mqtt_poll:
     la      t0, g_wifi_mqtt_ms; lw t1, 0(t0); sub t1, s1, t1
     li      t2, 22000; bltu t1, t2, .Lmpo_ret
     sw      s1, 0(t0)
-    la      a0, g_wifi_app_tx; call mc_wapp_mqtt_build_pingreq
-    mv      a2, a0; mv a0, s3; la a1, g_wifi_app_tx; call _wrt_tcp_tx
+    la      a0, g_wifi_mqtt_rtx; call mc_wapp_mqtt_build_pingreq
+    mv      a2, a0
+    slli    t1, s3, 6; addi t1, t1, NET_OFF_SOCKS; la t2, g_wifi_net; add t1, t2, t1
+    lw      t2, TCP_OFF_SND_NXT(t1)
+    la      t3, g_wifi_mqtt_rtx_seq; sw t2, 0(t3)
+    la      t3, g_wifi_mqtt_rtx_len; sw a2, 0(t3)
+    la      t3, g_wifi_mqtt_rtx_try; sw zero, 0(t3)
+    mv      a0, s3; la a1, g_wifi_mqtt_rtx; call _wrt_tcp_tx
+    la      t3, g_wifi_mqtt_tx_ms; sw s1, 0(t3)
     j       .Lmpo_ret
 .Lmpo_refresh:
     la      a0, g_wifi_net; mv a1, s3; la a2, g_wifi_eth_tx; call mc_tcp_close

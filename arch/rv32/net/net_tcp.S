@@ -485,6 +485,16 @@ mc_tcp_rx_ip:
     j       .Ltr_ret
 
 .Ltr_estab_data:
+    /* Reject duplicate/retransmitted or out-of-order TCP data: re-ACK current RCV_NXT! */
+    lw      t0, TCP_OFF_RCV_NXT(s8)
+    beq     t4, t0, .Ltr_ed_ok
+    mv      a0, s0; mv a1, s8; li a2, TCP_FLG_ACK
+    li      a3, 0;  li a4, 0;  mv a5, s3
+    call    _tcp_build_seg
+    sw      a0, 0(s4)
+    li      a0, 0
+    j       .Ltr_ret
+.Ltr_ed_ok:
     /* Copy payload to app_out, advance RCV_NXT, ACK */
     li      t0, 0
 .Ltr_cpd:
