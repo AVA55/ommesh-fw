@@ -87,7 +87,11 @@ g_s3_tx_buf:
     .space 1600
 g_s3_rx_idx:
     .space 4
+    .globl g_s3_wifi_up
+    .globl g_s3_wifi_ch
 g_s3_wifi_up:
+    .space 4
+g_s3_wifi_ch:
     .space 4
     .globl g_s3_phy_funs
     .globl g_s3_phy_param
@@ -362,6 +366,8 @@ hal_wifi_set_channel:
     mov     a2, a3
 .Ls3c_ok:
     mov     a3, a2                          /* a3 = ch */
+    movi    a4, g_s3_wifi_ch
+    s32i    a3, a4, 0
     /* freq_mhz = 2407 + 5*ch; num = freq_mhz * 4000 - 3840000 (40MHz XTAL) */
     slli    a4, a3, 2
     add     a4, a4, a3                      /* 5*ch */
@@ -1457,7 +1463,15 @@ hal_wifi_rf_wake:
     movi    a10, 1;  movi a8, ROM_S3_OPEN_I2C_XPD; callx8 a8
     /* Restore all RF/RFPLL/BBTOP I2C registers + bias_reg_set(1) + XPD ON */
     call8   _s3_wifi_i2c_rf_cfg
-    movi    a4, 0x600061C0
+    /* Ensure Wi-Fi PHY route is enabled when BLE is not active */
+    movi    a4, g_s3_ble_running
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    bnez    a4, 3f
+2:  movi    a4, 0x6002600C
+    l32i    a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
+    memw
+3:  movi    a4, 0x600061C0
     l32i    a5, a4, 0; movi a6, 0xFFFF0000; and a5, a5, a6; s32i a5, a4, 0
     memw
     movi    a10, 50; movi a8, ROM_S3_ETS_DELAY_US; callx8 a8

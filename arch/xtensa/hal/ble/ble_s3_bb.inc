@@ -258,8 +258,16 @@ s3_bt_power_clocks_init:
     s32i    a5, a4, 0
     memw
 
-    /* 3. Bring up shared 2.4 GHz RF/PHY/BBPLL/PBUS/AGC (80 MHz PLL) */
-    call8   hal_s3_phy_bringup
+    /* 3. Wake RF rails if Wi-Fi was in Modem-Sleep, then bring up 2.4 GHz RF/PHY */
+    movi    a4, g_s3_wifi_up
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    beqz    a4, 1f
+    movi    a8, hal_wifi_rf_wake
+    beqz    a8, 1f
+    movi    a10, 1
+    callx8  a8
+1:  call8   hal_s3_phy_bringup
 
     /* 4. Ensure Wi-Fi + BT/BLE modem clocks are enabled in APB_CTRL_WIFI_CLK_EN */
     movi    a4, 0x60026014

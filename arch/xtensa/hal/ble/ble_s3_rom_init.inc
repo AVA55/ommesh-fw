@@ -1238,14 +1238,36 @@ s3_ble_ctrl_stop:
     beqz    a5, 1f
     call8   s3_intc_disable
     call8   s3_rwble_hw_disable
-    /* Release forced BT coex RF arbiter grant so Wi-Fi can reclaim 2.4 GHz RF */
+    movi    a4, g_s3_ble_running;    movi a5, 0; s32i a5, a4, 0
+    movi    a4, g_s3_ble_adv_active;             s32i a5, a4, 0
+    /* Disable BT HW auto-frequency hopping so Wi-Fi I2C RFPLL reg writes take effect */
+    movi    a4, 0x6000E0C4
+    l32i    a5, a4, 0
+    movi    a6, 0xBEFFFFFF          /* clear bit 24 (en) & bit 30 */
+    and     a5, a5, a6
+    movi    a6, 0x02000000          /* set bit 25 (disable) */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    /* Release forced BT coex RF arbiter grant & restore Wi-Fi PHY route */
     movi    a4, 0x600350B0
     l32i    a5, a4, 0; movi a6, 0x20FFFFFF; and a5, a5, a6; s32i a5, a4, 0
     movi    a4, 0x60035100
     l32i    a5, a4, 0; and a5, a5, a6; s32i a5, a4, 0
+    movi    a4, 0x6002600C
+    l32i    a5, a4, 0; movi a6, 2; or a5, a5, a6; s32i a5, a4, 0
     memw
-    movi    a4, g_s3_ble_running;    movi a5, 0; s32i a5, a4, 0
-    movi    a4, g_s3_ble_adv_active;             s32i a5, a4, 0
+    /* If Wi-Fi STA was active before BLE, immediately re-tune RFPLL & wake WMAC! */
+    movi    a4, g_s3_wifi_up
+    beqz    a4, 1f
+    l32i    a5, a4, 0
+    beqz    a5, 1f
+    movi    a8, hal_wifi_rf_wake
+    beqz    a8, 1f
+    movi    a4, g_s3_wifi_ch
+    l32i    a10, a4, 0
+    bnez    a10, 2f
+    movi    a10, 1
+2:  callx8  a8
 1:  retw.n
     .size s3_ble_ctrl_stop, .-s3_ble_ctrl_stop
 

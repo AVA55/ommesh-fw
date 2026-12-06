@@ -19,6 +19,10 @@
 #undef BOARD_T3S3
 #include "ble_consts.inc"
 
+    .weak g_s3_wifi_up
+    .weak g_s3_wifi_ch
+    .weak hal_wifi_rf_wake
+
 #include "ble/ble_s3_rom_tbl.inc"
 #include "ble/ble_s3_bb.inc"
 #include "ble/ble_s3_rf_freq.inc"
