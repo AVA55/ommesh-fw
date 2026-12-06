@@ -87,6 +87,11 @@ g_ui_gps_valid:     .byte 0
 .Lcmp_nmea_len:     .space 4
 .Lcmp_boot_act:     .space 4
 .Lcmp_ble_ntf:      .space 260
+.Lcmp_ble_rx_frame: .space 264
+.Lcmp_ble_tx_frame: .space 264
+.Lcmp_ble_last_pin: .space 4
+.Lcmp_ble_last_name:.space 32
+.Lcmp_ble_bonds_buf:.space 204
 
 .align 2
 .Lcmp_fw_state:     .space FWS_SIZE
@@ -680,12 +685,198 @@ g_ui_gps_valid:     .byte 0
     mv      a1, a0
     la      a0, .Lcmp_out_frame
     call    hal_serial_write
+    mv      a0, s0
+    call    .Lcmp_sync_ble_cfg
 
 .Lcdf_done:
     lw      ra, 28(sp)
     lw      s0, 24(sp)
     lw      s1, 20(sp)
     lw      s2, 16(sp)
+    addi    sp, sp, 32
+    ret
+
+/* ----------------------------------------------------------------------------
+ * Native ESP32-C6 BLE Config Sync & NUS Frame Dispatcher (Companion)
+ *   void .Lcmp_sync_ble_cfg(Node *node=a0)
+ *   void .Lcmp_poll_ble(Node *node=a0, u32 now_ms=a1)
+ * ---------------------------------------------------------------------------- */
+.balign 4
+.Lcmp_sync_ble_cfg:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    mv      s0, a0
+
+    /* Sync PIN changes (CMD_SET_DEVICE_PIN) */
+    la      t0, g_comp_ble_pin
+    lw      t1, 0(t0)
+    bnez    t1, 1f
+    li      t1, 123456
+1:  la      t2, .Lcmp_ble_last_pin
+    lw      t3, 0(t2)
+    beq     t1, t3, 2f
+    sw      t1, 0(t2)
+    mv      a0, t1
+    call    hal_ble_set_pin
+
+2:  /* Sync advertising name changes (set name / set ble.name) */
+    la      t0, g_comp_ble_name
+    lbu     t1, 0(t0)
+    bnez    t1, 3f
+    addi    t0, s0, NODE_OFF_NAME
+3:  la      t2, .Lcmp_ble_last_name
+    li      t3, 0
+4:  add     t4, t0, t3
+    lbu     t4, 0(t4)
+    add     t5, t2, t3
+    lbu     t5, 0(t5)
+    bne     t4, t5, 5f
+    beqz    t4, .Lcsbc_ret
+    addi    t3, t3, 1
+    li      t6, 31
+    bltu    t3, t6, 4b
+    j       .Lcsbc_ret
+5:  li      t3, 0
+6:  add     t4, t0, t3
+    lbu     t4, 0(t4)
+    add     t5, t2, t3
+    sb      t4, 0(t5)
+    beqz    t4, 7f
+    addi    t3, t3, 1
+    li      t6, 31
+    bltu    t3, t6, 6b
+    sb      zero, 31(t2)
+7:  addi    a0, s0, NODE_OFF_NAME
+    li      a1, 0
+    call    hal_ble_update_name
+.Lcsbc_ret:
+    lw      s0, 8(sp)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+
+.balign 4
+.Lcmp_poll_ble:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    sw      s2, 16(sp)
+    mv      s0, a0                      /* node */
+    mv      s1, a1                      /* now_ms */
+
+    mv      a0, s1
+    call    hal_ble_poll
+
+    /* Persist newly paired/updated BLE LESC bonds to g_esp_comp_base + 0x8000/+0x9000 */
+    addi    a0, sp, 0                   /* const u8 *ptr out */
+    call    hal_ble_take_bonds_dirty
+    beqz    a0, .Lcpbl_rx
+    mv      s2, a0                      /* byte_len */
+    la      t0, g_esp_sim_flash_ptr
+    lw      t0, 0(t0)
+    bnez    t0, .Lcpbl_rx
+    la      t0, g_esp_comp_base
+    lw      t1, 0(t0)
+    beqz    t1, .Lcpbl_rx
+    la      t0, g_esp_comp_size
+    lw      t2, 0(t0)
+    li      t3, 0xA000
+    bltu    t2, t3, .Lcpbl_rx
+    la      a0, g_esp_flash_ops
+    li      t3, 0x8000
+    add     a1, t1, t3
+    li      t3, 0x9000
+    add     a2, t1, t3
+    lw      a3, 0(sp)                   /* exported bonds ptr */
+    mv      a4, s2                      /* byte_len */
+    call    mc_storage_save_pair_safe
+
+.Lcpbl_rx:
+    la      a0, .Lcmp_ble_rx_frame
+    li      a1, 256
+    call    hal_ble_recv_frame
+    beqz    a0, .Lcpbl_ret
+    mv      s2, a0                      /* payload len */
+    la      t0, .Lcmp_ble_rx_frame
+    lbu     t1, 0(t0)                   /* opcode */
+
+    /* 1. Binary OTA 0xF0..0xF6 -> mc_ota_handle_req */
+    li      t2, REQ_TYPE_OTA_BEGIN
+    bltu    t1, t2, .Lcpbl_mcrs
+    li      t2, REQ_TYPE_OTA_MANIFEST
+    bgtu    t1, t2, .Lcpbl_mcrs
+    la      t2, .Lcmp_ble_tx_frame
+    sb      t1, 0(t2)
+    la      a0, .Lcmp_ota_sess
+    mv      a1, t1
+    addi    a2, t0, 1
+    addi    a3, s2, -1
+    addi    a4, t2, 1
+    li      a5, 255
+    call    mc_ota_handle_req
+    beqz    a0, .Lcpbl_rx
+    addi    a1, a0, 1
+    la      a0, .Lcmp_ble_tx_frame
+    call    hal_ble_send_frame
+    j       .Lcpbl_rx
+
+.Lcpbl_mcrs:
+    /* 2. MCRS v3 (0x70) -> mc_mcrs_handle_cmd */
+    li      t2, MCRS_OPCODE
+    bne     t1, t2, .Lcpbl_std
+    mv      a0, s0
+    mv      a1, t0
+    mv      a2, s2
+    la      a3, .Lcmp_ble_tx_frame
+    li      a4, 256
+    call    mc_mcrs_handle_cmd
+    beqz    a0, .Lcpbl_rx
+    mv      a1, a0
+    la      a0, .Lcmp_ble_tx_frame
+    call    hal_ble_send_frame
+    j       .Lcpbl_rx
+
+.Lcpbl_std:
+    /* 3. Standard Companion v14 frame: wrap raw NUS body with '<' len_lo len_hi */
+    li      t2, COMP_MAX_FRAME_SIZE
+    bgtu    s2, t2, .Lcpbl_rx
+    la      t2, .Lcmp_in_frame
+    li      t3, COMP_FRAME_IN
+    sb      t3, 0(t2)
+    sb      s2, 1(t2)
+    srli    t3, s2, 8
+    sb      t3, 2(t2)
+    li      t3, 0
+1:  bgeu    t3, s2, 2f
+    add     t4, t0, t3
+    lbu     t4, 0(t4)
+    add     t5, t2, t3
+    sb      t4, 3(t5)
+    addi    t3, t3, 1
+    j       1b
+2:  mv      a0, s0
+    mv      a1, t2
+    addi    a2, s2, 3
+    la      a3, .Lcmp_out_frame
+    li      a4, 260
+    call    mc_companion_handle_frame
+    li      t0, 4
+    bltu    a0, t0, .Lcpbl_post
+    addi    a1, a0, -3
+    la      a0, (.Lcmp_out_frame + 3)
+    call    hal_ble_send_frame
+.Lcpbl_post:
+    mv      a0, s0
+    call    .Lcmp_sync_ble_cfg
+    j       .Lcpbl_rx
+
+.Lcpbl_ret:
+    lw      s2, 16(sp)
+    lw      s1, 20(sp)
+    lw      s0, 24(sp)
+    lw      ra, 28(sp)
     addi    sp, sp, 32
     ret
 
@@ -785,12 +976,72 @@ app_main:
     mv      a0, s0
     call    .Lcmp_phase2_post_init
 
+    /* Load persisted BLE LESC bonds (CompBlob::Bonds at +0x8000/+0x9000) & auto-start native C6 BLE */
+    li      s6, 0                       /* bonds_len = 0 */
+    la      t0, g_esp_sim_flash_ptr
+    lw      t0, 0(t0)
+    bnez    t0, .Lcmp_ble_start
+    la      t0, g_esp_comp_base
+    lw      t1, 0(t0)
+    beqz    t1, .Lcmp_ble_start
+    la      t0, g_esp_comp_size
+    lw      t2, 0(t0)
+    li      t3, 0xA000
+    bltu    t2, t3, .Lcmp_ble_start
+    la      a0, g_esp_flash_ops
+    li      t3, 0x8000
+    add     a1, t1, t3
+    li      t3, 0x9000
+    add     a2, t1, t3
+    la      a3, .Lcmp_ble_bonds_buf
+    li      a4, 200
+    call    mc_storage_load_pair_safe
+    li      t0, 50
+    blt     a0, t0, .Lcmp_ble_start
+    li      t0, 200
+    bleu    a0, t0, 1f
+    mv      a0, t0
+1:  mv      s6, a0
+.Lcmp_ble_start:
+    la      t0, g_comp_ble_pin
+    lw      a1, 0(t0)
+    bnez    a1, 2f
+    li      a1, 123456
+2:  la      t0, .Lcmp_ble_last_pin
+    sw      a1, 0(t0)
+    /* Seed .Lcmp_ble_last_name so boot does not trigger a redundant update_name */
+    la      t0, g_comp_ble_name
+    lbu     t1, 0(t0)
+    bnez    t1, 3f
+    addi    t0, s0, NODE_OFF_NAME
+3:  la      t2, .Lcmp_ble_last_name
+    li      t3, 0
+4:  add     t4, t0, t3
+    lbu     t4, 0(t4)
+    add     t5, t2, t3
+    sb      t4, 0(t5)
+    beqz    t4, 5f
+    addi    t3, t3, 1
+    li      t6, 31
+    bltu    t3, t6, 4b
+    sb      zero, 31(t2)
+5:  addi    a0, s0, NODE_OFF_NAME
+    la      a2, .Lcmp_ble_bonds_buf
+    mv      a3, s6
+    bnez    s6, 6f
+    li      a2, 0
+6:  li      a4, 0                       /* is_ota = 0 -> "MeshCore-<name>" */
+    call    hal_ble_start
+
     /* ---- Main Event Loop ---- */
 .Lcmp_loop:
-    /* 1. Maintain uptime_ms, UI button polling & 1-second RTC/LPP/UI tick */
+    /* 1. Maintain uptime_ms, Wi-Fi/BLE poll, UI button polling & 1-second RTC/LPP/UI tick */
     call    hal_millis
     sw      a0, NODE_OFF_UPTIME_MS(s0)
     call    mc_wifi_rt_poll
+    mv      a0, s0
+    lw      a1, NODE_OFF_UPTIME_MS(s0)
+    call    .Lcmp_poll_ble
     lw      a0, NODE_OFF_UPTIME_MS(s0)
 
     mv      a1, a0
@@ -1008,6 +1259,9 @@ app_main:
     mv      a0, t2
     addi    a1, s6, 6
     call    hal_serial_write
+    la      a0, (.Lcmp_out_frame + 3)
+    addi    a1, s6, 3
+    call    hal_ble_send_frame
 
 .Lcmp_parse_rx:
     mv      a1, s6
@@ -1058,6 +1312,14 @@ app_main:
     la      a0, .Lcmp_out_frame
     call    hal_serial_write
     la      t0, .Lcmp_out_frame
+    lbu     a1, 1(t0)
+    lbu     t1, 2(t0)
+    slli    t1, t1, 8
+    or      a1, a1, t1
+    beqz    a1, 1f
+    addi    a0, t0, 3
+    call    hal_ble_send_frame
+1:  la      t0, .Lcmp_out_frame
     lbu     t0, 3(t0)
     li      t1, PUSH_CODE_MSG_WAITING
     bne     t0, t1, .Lcmp_chk_rx_ack
@@ -1325,13 +1587,25 @@ app_main:
     call    lr2021_set_rx
 
 .Lcmp_chk_reb:
-    /* Stream pending CMD_GET_CONTACTS frames if active */
-    la      a0, .Lcmp_out_frame
+    /* Stream pending CMD_GET_CONTACTS frames when BLE TX ready (or disconnected) */
+    call    hal_ble_is_connected
+    beqz    a0, 1f
+    call    hal_ble_tx_has_room
+    beqz    a0, .Lcmp_chk_reb_flag
+1:  la      a0, .Lcmp_out_frame
     call    mc_companion_poll_iter_frame
     blez    a0, .Lcmp_chk_reb_flag
     mv      a1, a0
     la      a0, .Lcmp_out_frame
     call    hal_serial_write
+    la      t0, .Lcmp_out_frame
+    lbu     a1, 1(t0)
+    lbu     t1, 2(t0)
+    slli    t1, t1, 8
+    or      a1, a1, t1
+    beqz    a1, .Lcmp_chk_reb_flag
+    addi    a0, t0, 3
+    call    hal_ble_send_frame
 
 .Lcmp_chk_reb_flag:
     lhu     s6, NODE_OFF_FLAGS(s0)

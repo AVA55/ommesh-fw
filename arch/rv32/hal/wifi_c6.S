@@ -107,9 +107,22 @@ g_c6_rx_idx:
     .space 4
 g_c6_last_bfl:
     .space 4
+    .weak g_c6_ble_up
+
+    .globl g_c6_wifi_up
 g_c6_wifi_up:
     .space 4
+    .globl g_c6_wifi_ch
+g_c6_wifi_ch:
+    .space 4
+    .globl g_c6_phy_up
+g_c6_phy_up:
+    .space 4
+    .globl g_c6_phy_funcs
+g_c6_phy_funcs:
+    .space 4
     .balign 16
+    .globl g_c6_phy_param
 g_c6_phy_param:
     .space 1024
 
@@ -166,7 +179,9 @@ hal_wifi_set_channel:
     addi    sp, sp, -16
     sw      ra, 12(sp)
     sw      s0, 8(sp)
-    mv      s0, a0                          /* ch (1..13) */
+    mv      s0, a0
+    la      t0, g_c6_wifi_ch
+    sw      s0, 0(t0)                          /* ch (1..13) */
     li      t0, 1
     bgeu    s0, t0, .Lc6c_hi
     li      s0, 1
@@ -239,6 +254,17 @@ hal_wifi_set_channel:
     li      a0, 0
     li      t0, ROM_C6_PHY_BBPLL_CAL
     jalr    t0
+    /* If BLE is active, keep HW RFPLL frequency auto-sequencer enabled (bit 26 = 0) */
+    la      t0, g_c6_ble_up
+    beqz    t0, .Lc6c_no_ble_hwf
+    lw      t0, 0(t0)
+    beqz    t0, .Lc6c_no_ble_hwf
+    li      t0, 0x600A00C0
+    lw      t1, 0(t0)
+    li      t2, 0xFBFFFFFF
+    and     t1, t1, t2
+    sw      t1, 0(t0)
+.Lc6c_no_ble_hwf:
     li      a0, 0
     call    _c6_force_txrx_off
     li      t0, ROM_C6_ENABLE_AGC
@@ -361,23 +387,24 @@ _c6_force_txrx_off:
     .byte 0x4C,0x4C,0x4C,0x4C,0x00,0x00,0x28,0xFF, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF
 
 /* ============================================================================
- * i32 hal_wifi_init(const u8 *mac6)
- *   100% pure-RV32 ZERO-blob ESP32-C6 PHY + WMAC bring-up:
- *   1. Enables PMU ICG maps, MODEM_LPCON & MODEM_SYSCON clocks.
- *   2. Initializes phy_param, powers on PMU analog I2C rails, configures RFPLL/
- *      BBPLL/BIAS/LPF via Mask ROM rom_chip_i2c_writeReg, runs Mask ROM FE/BB/
- *      AGC/gain-RAM/RFPLL cap calibration.
- *   3. Brings up ESP32-C6 WMAC DMA & tunes default channel 1.
+ * void hal_c6_phy_init(void)
+ *   Shared idempotent ESP32-C6 2.4 GHz PHY + PMU + I2C + PBUS + Gain RAM init.
+ *   Used by both Wi-Fi (hal_wifi_init) and BLE (ble_c6_bb.inc) so they share
+ *   the 2.4 GHz RF front-end without clobbering each other.
  * ============================================================================ */
-    .section .text.hal_wifi_init, "ax", @progbits
-    .globl hal_wifi_init
-    .type hal_wifi_init, @function
-hal_wifi_init:
+    .section .text.hal_c6_phy_init, "ax", @progbits
+    .globl hal_c6_phy_init
+    .type hal_c6_phy_init, @function
+hal_c6_phy_init:
+    la      t0, g_c6_phy_up
+    lw      t1, 0(t0)
+    beqz    t1, .Lc6p_do
+    ret
+.Lc6p_do:
     addi    sp, sp, -32
     sw      ra, 28(sp)
     sw      s0, 24(sp)
     sw      s1, 20(sp)
-    mv      s0, a0                          /* mac6 */
 
     /* 1. Enable PMU ICG non-gating maps + MODEM_LPCON + MODEM_SYSCON clocks */
     li      t0, C6_MODEM_SYSCON
@@ -434,8 +461,11 @@ hal_wifi_init:
     jalr    t0
     li      t0, ROM_C6_PHY_GET_ROMFUNCS
     jalr    t0
-    /* Patch NULL slots in ROM phyFuns table (0..95 words) + install C6 I2C master hooks! */
+    la      t1, g_c6_phy_funcs
+    sw      a0, 0(t1)
+    /* Patch NULL slots in ROM phyFuns table (0..95 words) + install C6 I2C & RFPLL SDM hooks! */
     beqz    a0, .Lc6i_nofn
+    la      t1, .Lc6_rfpll_calc_sdm; sw t1, 0x30(a0)
     la      t1, .Lc6_i2c_read_mask; sw t1, 0x3C(a0)
     la      t1, .Lc6_i2c_mst0_mask; sw t1, 0x40(a0)
     la      t1, .Lc6_i2c_hostid;    sw t1, 0x44(a0)
@@ -513,6 +543,22 @@ hal_wifi_init:
     srli    a0, a0, 16
     andi    a0, a0, 0xFF
     ret
+.Lc6_rfpll_calc_sdm:
+    /* void (u32 freq_mhz, u32 xtal_id, u32 offset, u8 *sdm_out) — 40 MHz XTAL bit-exact SDM */
+    li      t1, 60
+    divu    t2, a0, t1                      /* q = freq / 60 */
+    remu    t3, a0, t1                      /* r = freq % 60 */
+    addi    t2, t2, -32                     /* sdm3 = q - 32 */
+    slli    t3, t3, 19
+    divu    t3, t3, t1                      /* frac19 = (r << 19) / 60 */
+    andi    t4, t3, 7
+    sb      t4, 0(a3)                       /* sdm[0] */
+    srli    t4, t3, 3
+    sb      t4, 1(a3)                       /* sdm[1] */
+    srli    t4, t3, 11
+    sb      t4, 2(a3)                       /* sdm[2] */
+    sb      t2, 3(a3)                       /* sdm[3] */
+    ret
 .Lc6i_nop:
     li      a0, 0
     ret
@@ -576,6 +622,7 @@ hal_wifi_init:
     li      t0, ROM_C6_WIFI_AGC_SAT;   jalr t0
     li      t0, ROM_C6_PHY_ANT_INIT;   jalr t0
     li      t0, ROM_C6_FE_ADC_ON;      jalr t0
+    li      a0, 1
     li      t0, ROM_C6_MAC_ENABLE_BB;  jalr t0
     li      t0, ROM_C6_FE_TXRX_RESET;  jalr t0
     li      t0, ROM_C6_PHY_BBFREQ_INIT; jalr t0
@@ -719,9 +766,38 @@ hal_wifi_init:
     li      t1, 0x09AC3350
     sw      t1, 0(t0)
 
+    li      a0, 0
+    li      t0, ROM_C6_PHY_BBPLL_CAL;  jalr t0
     li      t0, ROM_C6_PBUS_WORKMODE;  jalr t0
     li      t0, ROM_C6_ENABLE_AGC;     jalr t0
     li      t0, ROM_C6_ENABLE_CCA;     jalr t0
+
+    /* Ensure ESP32-C6 APM filters are disabled so Wi-Fi & BLE DMA can access HP SRAM */
+    li      t0, 0x600990C4; sw zero, 0(t0)  /* HP_APM_FUNC_CTRL */
+    li      t0, 0x600998C4; sw zero, 0(t0)  /* LP_APM0_FUNC_CTRL */
+    li      t0, 0x600B38C4; sw zero, 0(t0)  /* LP_APM_FUNC_CTRL */
+
+    la      t0, g_c6_phy_up
+    li      t1, 1
+    sw      t1, 0(t0)
+
+    lw      s1, 20(sp)
+    lw      s0, 24(sp)
+    lw      ra, 28(sp)
+    addi    sp, sp, 32
+    ret
+    .size hal_c6_phy_init, .-hal_c6_phy_init
+
+    .section .text.hal_wifi_init, "ax", @progbits
+    .globl hal_wifi_init
+    .type hal_wifi_init, @function
+hal_wifi_init:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    mv      s0, a0                          /* mac6 */
+
+    call    hal_c6_phy_init
 
     /* 7. Wake ESP32-C6 WMAC & program full hal_init/mac_txrx_init/hal_he_init */
     mv      a0, s0
@@ -732,10 +808,9 @@ hal_wifi_init:
     call    hal_wifi_set_channel
 
     li      a0, 0
-    lw      s1, 20(sp)
-    lw      s0, 24(sp)
-    lw      ra, 28(sp)
-    addi    sp, sp, 32
+    lw      s0, 8(sp)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
     ret
     .size hal_wifi_init, .-hal_wifi_init
 
@@ -1163,8 +1238,17 @@ hal_wifi_deinit:
     li      t2, 0x7FFFFFFF                  /* hal_mac_rx_disable: clear bit 31 */
     and     t1, t1, t2
     sw      t1, C6_WMAC_RX_CTRL(t0)
+    /* Do not close shared 2.4 GHz PA if BLE is still active! */
+    la      t0, g_c6_ble_up
+    beqz    t0, .Lc6d_close_pa
+    lw      t0, 0(t0)
+    bnez    t0, .Lc6d_skip_pa
+.Lc6d_close_pa:
     li      t0, ROM_C6_PHY_CLOSE_PA
     jalr    t0
+    la      t0, g_c6_phy_up
+    sw      zero, 0(t0)
+.Lc6d_skip_pa:
     la      t0, g_c6_wifi_up
     sw      zero, 0(t0)
     lw      ra, 12(sp)

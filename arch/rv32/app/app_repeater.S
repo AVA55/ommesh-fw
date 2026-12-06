@@ -82,11 +82,17 @@
 .Lrep_cmd_room_dot: .ascii "room."
 .Lrep_cmd_room_sp:  .ascii "room "
 .Lrep_cmd_fw_ble:   .ascii "fw ble"
+.Lrep_cmd_fw_ble_open: .ascii "fw ble open"
+.Lrep_cmd_fw_ble_stop: .ascii "fw ble stop"
+.Lrep_cmd_ble_diag: .ascii "ble diag"
 .Lrep_cmd_fw_pull:  .ascii "fw pull"
 .Lrep_cmd_uplink:   .ascii "uplink"
 .Lrep_cmd_nmea_pfx: .ascii "$G"
 .Lrep_ble_msg:      .ascii "> BLE OTA window active\r\n"
 .Lrep_ble_msg_end:
+.Lrep_ble_stop_msg: .ascii "> BLE stopped\r\n"
+.Lrep_ble_stop_end:
+.Lrep_hex_dig:      .ascii "0123456789ABCDEF"
 .Lrep_pull_msg:     .ascii "> OTA plan & backoff ready\r\n"
 .Lrep_pull_msg_end:
 .Lrep_up_msg:       .ascii "> Uplink frame encoded\r\n"
@@ -114,6 +120,9 @@
 .Lrep_bin_len:      .space 4
 .Lrep_bin_exp:      .space 4
 .Lrep_ble_active:   .space 4
+.Lrep_ble_until:    .space 4
+.Lrep_ble_rx_frame: .space 264
+.Lrep_ble_tx_frame: .space 264
 .Lrep_boot_act:     .space 4
 .Lrep_sensor_flags: .space 4            /* bit0=ina226, bit1=bme280, bit2=ds3231 */
 .Lrep_uplink_en:    .space 4
@@ -154,6 +163,119 @@
  * Small helpers + Board FlashOps & OtaTargetVtable backends
  * ============================================================================ */
 .section .text.app_repeater_helpers, "ax", @progbits
+
+/* Format 32-bit hex word a1 into dst=a0 (8 chars, returns dst+8) */
+.Lrep_put_hex8:
+    la      t0, .Lrep_hex_dig
+    li      t1, 28
+1:  srl     t2, a1, t1
+    andi    t2, t2, 0x0F
+    add     t2, t0, t2
+    lbu     t2, 0(t2)
+    sb      t2, 0(a0)
+    addi    a0, a0, 1
+    addi    t1, t1, -4
+    bgez    t1, 1b
+    ret
+
+/* Native ESP32-C6 BLE Poll & NUS Frame Dispatcher (a0=node, a1=now_ms) */
+.Lrep_poll_ble:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    mv      s0, a0                          /* node */
+    mv      s1, a1                          /* now_ms */
+
+    mv      a0, s1
+    call    hal_ble_poll
+
+    la      t0, .Lrep_ble_active
+    lw      t1, 0(t0)
+    beqz    t1, .Lrpb_ret
+
+    /* Auto-close 300s BLE OTA window if expired and disconnected */
+    la      t2, .Lrep_ble_until
+    lw      t3, 0(t2)
+    beqz    t3, .Lrpb_rx_loop
+    sub     t4, s1, t3
+    bltz    t4, .Lrpb_rx_loop
+    call    hal_ble_is_connected
+    bnez    a0, .Lrpb_rx_loop
+    call    hal_ble_stop
+    la      t0, .Lrep_ble_active
+    sw      zero, 0(t0)
+    la      t2, .Lrep_ble_until
+    sw      zero, 0(t2)
+    j       .Lrpb_ret
+
+.Lrpb_rx_loop:
+    la      a0, .Lrep_ble_rx_frame
+    li      a1, 256
+    call    hal_ble_recv_frame
+    beqz    a0, .Lrpb_ret
+    mv      t6, a0                          /* frame len */
+    la      t5, .Lrep_ble_rx_frame
+    lbu     t4, 0(t5)
+
+    /* Binary OTA 0xF0..0xF6 -> mc_ota_handle_req */
+    li      t0, REQ_TYPE_OTA_BEGIN
+    bltu    t4, t0, .Lrpb_cli
+    li      t0, REQ_TYPE_OTA_MANIFEST
+    bltu    t0, t4, .Lrpb_cli
+    la      a0, .Lrep_ota_sess
+    mv      a1, t5
+    mv      a2, t6
+    la      a3, .Lrep_ble_tx_frame
+    li      a4, 256
+    call    mc_ota_handle_req
+    blez    a0, .Lrpb_rx_loop
+    mv      a1, a0
+    la      a0, .Lrep_ble_tx_frame
+    call    hal_ble_send_frame
+    j       .Lrpb_rx_loop
+
+.Lrpb_cli:
+    /* Strip trailing \r / \n from text CLI over BLE NUS */
+1:  beqz    t6, .Lrpb_rx_loop
+    addi    t0, t6, -1
+    add     t1, t5, t0
+    lbu     t2, 0(t1)
+    li      t3, 10
+    beq     t2, t3, 2f
+    li      t3, 13
+    bne     t2, t3, 3f
+2:  mv      t6, t0
+    j       1b
+3:
+    /* Try Wi-Fi CLI first, then core Repeater CLI */
+    mv      a0, t5
+    mv      a1, t6
+    mv      a2, s1
+    la      a3, .Lrep_ble_tx_frame
+    li      a4, 256
+    call    mc_wifi_rt_cli
+    bnez    a0, .Lrpb_send_tx
+
+    mv      a0, s0
+    la      a1, .Lrep_ble_rx_frame
+    mv      a2, t6
+    la      a3, .Lrep_ble_tx_frame
+    li      a4, 256
+    call    mc_repeater_cli
+    blez    a0, .Lrpb_rx_loop
+.Lrpb_send_tx:
+    mv      a1, a0
+    la      a0, .Lrep_ble_tx_frame
+    call    hal_ble_send_frame
+    j       .Lrpb_rx_loop
+
+.Lrpb_ret:
+    lw      s1, 20(sp)
+    lw      s0, 24(sp)
+    lw      ra, 28(sp)
+    addi    sp, sp, 32
+    ret
 
 /* Compare prefix a0 (len a1) with pfx a2 (len a3) -> 1 if match, 0 else */
 .Lrep_has_pfx:
@@ -1096,6 +1218,10 @@ app_main:
     addi    s5, s5, -1
     bnez    s5, .Lrep_wpoll
 .Lrep_wpoll_done:
+    /* 1c. Poll native pure-ASM ESP32-C6 BLE 5.3 controller & NUS dispatcher */
+    mv      a0, s0
+    lw      a1, NODE_OFF_UPTIME_MS(s0)
+    call    .Lrep_poll_ble
 
     /* 2. Poll LR2021 radio RX */
     mv      a0, s2                      /* raw_buf */
@@ -1375,15 +1501,89 @@ app_main:
     j       .Lrep_cli_print
 
 .Lrep_cli_chk_ble:
-    /* 3c. "fw ble" -> activate BLE OTA window */
+    /* 3c0. "ble diag" -> print live ESP32-C6 BLE 5.3 HW MAC diagnostic words */
+    la      a0, .Lrep_cli_in
+    mv      a1, s3
+    la      a2, .Lrep_cmd_ble_diag
+    li      a3, 8
+    call    .Lrep_has_pfx
+    beqz    a0, .Lrep_cli_chk_ble_open
+    la      a0, .Lrep_bin_out
+    call    hal_ble_diag
+    la      t6, .Lrep_cli_out
+    li      t0, 'B'; sb t0, 0(t6)
+    li      t0, 'L'; sb t0, 1(t6)
+    li      t0, 'E'; sb t0, 2(t6)
+    li      t0, ' '; sb t0, 3(t6)
+    addi    a0, t6, 4
+    la      t5, .Lrep_bin_out
+    lw      a1, 0(t5);  call .Lrep_put_hex8
+    li      t0, ' '; sb t0, 0(a0); addi a0, a0, 1
+    lw      a1, 4(t5);  call .Lrep_put_hex8
+    li      t0, ' '; sb t0, 0(a0); addi a0, a0, 1
+    lw      a1, 8(t5);  call .Lrep_put_hex8
+    li      t0, ' '; sb t0, 0(a0); addi a0, a0, 1
+    lw      a1, 12(t5); call .Lrep_put_hex8
+    la      t6, .Lrep_cli_out
+    sub     a1, a0, t6
+    mv      a0, t6
+    call    hal_serial_write
+    la      a0, .Lrep_crlf
+    li      a1, 2
+    call    hal_serial_write
+    j       .Lrep_cli_clr
+
+.Lrep_cli_chk_ble_open:
+    /* 3c1. "fw ble open" -> start native BLE OTA window with pin=0 */
+    la      a0, .Lrep_cli_in
+    mv      a1, s3
+    la      a2, .Lrep_cmd_fw_ble_open
+    li      a3, 11
+    call    .Lrep_has_pfx
+    beqz    a0, .Lrep_cli_chk_ble_stop
+    li      a1, 0                           /* pin = 0 (open NUS) */
+    j       .Lrep_do_fw_ble
+
+.Lrep_cli_chk_ble_stop:
+    /* 3c2. "fw ble stop" -> stop native BLE controller */
+    la      a0, .Lrep_cli_in
+    mv      a1, s3
+    la      a2, .Lrep_cmd_fw_ble_stop
+    li      a3, 11
+    call    .Lrep_has_pfx
+    beqz    a0, .Lrep_cli_chk_ble6
+    call    hal_ble_stop
+    la      t0, .Lrep_ble_active
+    sw      zero, 0(t0)
+    la      t0, .Lrep_ble_until
+    sw      zero, 0(t0)
+    la      a0, .Lrep_ble_stop_msg
+    li      a1, (.Lrep_ble_stop_end - .Lrep_ble_stop_msg)
+    call    hal_serial_write
+    j       .Lrep_cli_clr
+
+.Lrep_cli_chk_ble6:
+    /* 3c3. "fw ble" -> activate native BLE OTA window (pin=123456, 300s timeout) */
     la      a0, .Lrep_cli_in
     mv      a1, s3
     la      a2, .Lrep_cmd_fw_ble
     li      a3, 6
     call    .Lrep_has_pfx
     beqz    a0, .Lrep_cli_chk_pull
+    li      a1, 123456
+.Lrep_do_fw_ble:
+    addi    a0, s0, NODE_OFF_NAME
+    li      a2, 0
+    li      a3, 0
+    li      a4, 1                           /* is_ota = 1 -> "MeshCore-OTA-<name>" */
+    call    hal_ble_start
     la      t0, .Lrep_ble_active
     li      t1, 1
+    sw      t1, 0(t0)
+    lw      t1, NODE_OFF_UPTIME_MS(s0)
+    li      t2, 300000
+    add     t1, t1, t2
+    la      t0, .Lrep_ble_until
     sw      t1, 0(t0)
     la      a0, .Lrep_ble_msg
     li      a1, (.Lrep_ble_msg_end - .Lrep_ble_msg)
