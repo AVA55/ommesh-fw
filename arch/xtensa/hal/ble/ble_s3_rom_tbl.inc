@@ -640,7 +640,7 @@ g_s3_ip_funcs:
     .word 0x40004ab8                   /* +0x4d8 r_llm_is_dev_connected */
     .word 0x40004ac4                   /* +0x4dc r_llm_is_dev_synced */
     .word 0x40004ae8                   /* +0x4e0 r_llm_le_evt_mask_check */
-    .word 0x40004af4                   /* +0x4e4 r_llm_le_features_get */
+    .word s3_llm_le_features_get       /* +0x4e4 r_llm_le_features_get (BLE 4.2 1M PHY) */
     .word 0x40004b00                   /* +0x4e8 r_llm_link_disc */
     .word 0x40004b0c                   /* +0x4ec r_llm_master_ch_map_get */
     .word 0x40004b3c                   /* +0x4f0 r_llm_plan_elt_get */
@@ -907,7 +907,7 @@ g_s3_ip_funcs:
     .word 0x40004f8c                   /* +0x904 r_sch_prog_end_isr_handler */
     .word s3_ret0                      /* +0x908 r_sch_plan_conflict_check (stub) */
     .word s3_ret0                      /* +0x90c r_rwble_isr_hw_fixed (stub) */
-    .word s3_ret0                      /* +0x910 r_llc_enc_state_get (stub) */
+    .word s3_llc_enc_state_get         /* +0x910 r_llc_enc_state_get */
     .word s3_ret0                      /* +0x914 r_ble_ll_qa_config_get (stub) */
     .word s3_ret0                      /* +0x918 r_ble_isr_error_state_get (stub) */
     .word s3_ret0                      /* +0x91c r_lld_con_cntl_pkt_info_get (stub) */

@@ -644,7 +644,9 @@ mc_ble_handle_smp:
     movi    a12, 6
     call8   mc_ble_as_memcpy
 
-    /* Build smp_rsp[0..5] = [0x00, 0x00, 0x0D, 16, init_keys&2, resp_keys&2] */
+    /* Build smp_rsp[0..5] = [0x00, 0x00, 0x0D, 16, init_keys&2, 0]
+     * Responder uses a fixed Public BD_ADDR so responder_key_distribution = 0
+     * (prevents 30s SMP Key Distribution timeout waiting for responder IRK). */
     movi    a8, 0
     s8i     a8, a2, BLE_OFF_SMP_RSP + 0
     s8i     a8, a2, BLE_OFF_SMP_RSP + 1
@@ -657,8 +659,7 @@ mc_ble_handle_smp:
     movi    a9, 2
     and     a8, a8, a9
     s8i     a8, a2, BLE_OFF_SMP_RSP + 4
-    l8ui    a8, a4, 6
-    and     a8, a8, a9
+    movi    a8, 0
     s8i     a8, a2, BLE_OFF_SMP_RSP + 5
 
     movi    a8, SMP_STAGE_PUBKEY

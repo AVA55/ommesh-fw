@@ -11,6 +11,10 @@
 #undef BOARD_T3S3
 #include "meshcore_consts.inc"
 
+    .weak hal_ble_poll
+    .weak hal_millis
+    .weak hal_wdt_feed
+
     .bss
     .align 4
 sx_cfg:         .space RCFG_STRUCT_SIZE     /* 16B copy of RadioParams */
@@ -857,7 +861,18 @@ sx1262_tx:
     movi    a8, SX1262_IRQ_TX_DONE | SX1262_IRQ_TIMEOUT
     and     a8, a6, a8
     bnez    a8, .Lsxtx_done
-    movi    a10, 1
+    movi    a8, hal_wdt_feed
+    beqz    a8, 1f
+    callx8  a8
+1:  movi    a8, hal_ble_poll
+    beqz    a8, 2f
+    movi    a10, 0
+    movi    a9, hal_millis
+    beqz    a9, 3f
+    callx8  a9
+3:  movi    a8, hal_ble_poll
+    callx8  a8
+2:  movi    a10, 1
     call8   hal_delay_ms
     addi    a5, a5, -1
     bnez    a5, .Lsxtx_poll

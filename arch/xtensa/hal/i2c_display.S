@@ -16,6 +16,7 @@
 
     .weak mc_ui_render_last_band
     .weak hal_wdt_feed
+    .weak hal_ble_poll
     .weak g_esp_sim_flash_ptr
 
 .equ I2C0_BASE,                 0x60013000
@@ -506,10 +507,15 @@ epd_wait_idle:
     beqz    a8, 2f
     callx8  a8
 2:  call8   hal_millis
+    mov     a9, a10                     /* preserve now_ms for hal_ble_poll */
     sub     a8, a10, a7
-    movi    a9, 5000
-    bgeu    a8, a9, .Lepd_wi_done
-    movi    a10, 5
+    movi    a11, 5000
+    bgeu    a8, a11, .Lepd_wi_done
+    movi    a8, hal_ble_poll
+    beqz    a8, 3f
+    mov     a10, a9
+    callx8  a8
+3:  movi    a10, 2
     call8   hal_delay_ms
     j       .Lepd_wi_lp
 .Lepd_wi_done:

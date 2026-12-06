@@ -1737,6 +1737,39 @@ mc_companion_handle_frame:
 4:  movi    a11, .Lcli_ok; j .Lrcli_emit
 
 .Lrcli_chk_v119:
+    /* "ble diag" -> 4 hex u32 words from hal_ble_diag (if present) */
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 8; bne a9, a12, .Lrcli_do_v119
+    mov     a10, a8; movi a11, .Lcli_ble_diag; call8 comp_memeq
+    beqz    a10, .Lrcli_do_v119
+    movi    a8, hal_ble_diag
+    beqz    a8, .Lrcli_do_v119
+    XLEA    a10, sp, 360
+    callx8  a8
+    XLEA    a11, sp, 340; l32i a10, a11, 8      /* out_pos */
+    movi    a8, 0                                /* word idx 0..3 */
+.Lbd_wlp:
+    bgeui   a8, 4, .Lbd_done
+    beqz    a8, 1f
+    add     a9, a7, a10; movi a11, ' '; s8i a11, a9, 0; addi a10, a10, 1
+1:  slli    a9, a8, 2
+    XLEA    a11, sp, 360; add a11, a11, a9; l32i a12, a11, 0
+    movi    a13, 28
+.Lbd_nlp:
+    ssr     a13; srl a14, a12; extui a14, a14, 0, 4
+    movi    a15, 10; bltu a14, a15, 2f; addi a14, a14, 7
+2:  addi    a14, a14, '0'
+    add     a9, a7, a10; s8i a14, a9, 0; addi a10, a10, 1
+    beqz    a13, 3f
+    addi    a13, a13, -4
+    j       .Lbd_nlp
+3:  addi    a8, a8, 1
+    j       .Lbd_wlp
+.Lbd_done:
+    mov     a4, a10
+    j       .Lcf_finish
+
+.Lrcli_do_v119:
     /* v1.19 common CLI extensions + mc_cli_ext */
     movi    a8, mc_v119_cli_ext
     beqz    a8, 41f

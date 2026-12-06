@@ -80,7 +80,7 @@
 .equ ROM_LLC_START,             0x40003F6C  /* r_llc_start */
 .equ ROM_LLC_CLEANUP,           0x40003C0C  /* r_llc_cleanup */
 .equ ROM_LLC_HCI_TAB_GET,       0x40003CA8  /* r_llc_hci_cmd_handler_tab_p_get */
-.equ ROM_LLC_LLCP_TAB_GET,      0x40003E10  /* r_llc_llcp_pdu_handler_tab_p_get */
+.equ ROM_LLC_LLCP_TAB_GET,      0x40003F9C  /* r_llcp_pdu_handler_tab_p_get */
 .equ ROM_LLM_ACT_FREE_GET,      0x400049BC  /* r_llm_activity_free_get */
 .equ ROM_RWIP_PREVENT_SLP_SET,  0x40004DC4  /* r_rwip_prevent_sleep_set */
 .equ ROM_RWIP_TIME_GET,         0x40004E00  /* r_rwip_time_get */
@@ -94,7 +94,7 @@ g_s3_ble_heap:          .space 12288        /* 12 KB static allocator for ROM st
 g_s3_ble_heap_pos:      .space 4
     .align 16
 g_s3_ke_heap_env:       .space 2560         /* KE_MEM_ENV (2.5 KB) */
-g_s3_ke_heap_msg:       .space 4096         /* KE_MEM_KE_MSG (4 KB) */
+g_s3_ke_heap_msg:       .space 8192         /* KE_MEM_KE_MSG (8 KB) */
 g_s3_ke_heap_nonret:    .space 2048         /* KE_MEM_NON_RETENTION (2 KB) */
     .align 4
 g_s3_btdm_env:          .space 44           /* btdm_env_t (40B) */
@@ -115,6 +115,7 @@ g_s3_ble_diag_stage:    .space 4            /* boot progress diagnostic word */
 g_s3_coex_last_us:      .space 4            /* last TDM phase switch (ms) */
 g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi phase (37ms), 1 = BT phase (53ms) */
 g_s3_coex_bt_boost_ms:  .space 4            /* hold BT phase until this ms (1.5s conn setup) */
+g_s3_llc_enc_state:     .space 4            /* 4B LLC encryption state bitmap for ROM */
     .globl g_s3_ble_running
 g_s3_ble_running:       .space 4
 
@@ -122,11 +123,13 @@ g_s3_ble_running:       .space 4
     .section .rodata.s3_ble_cfg, "a", @progbits
     .align 4
 
-/* Default HCI event masks (matches hci.o) */
+/* Default HCI event masks (matches hci.o) & BLE 4.2 local features (1M PHY + LE Enc + DLE) */
 g_s3_hci_def_evt_mask:
     .byte 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x3F
 g_s3_hci_le_def_evt_mask:
     .byte 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x07, 0x00, 0x00
+g_s3_le_feats_42:
+    .byte 0x2D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 
 /* esp_bt_controller_config_t (72 bytes, BLE-only VHCI, max_act=2, no sleep) */
     .align 4
@@ -140,7 +143,7 @@ g_s3_bt_cfg:
     .byte 2                         /* +13 ble_max_act = 2 (1 adv + 1 conn) */
     .byte 0                         /* +14 sleep_mode = 0 (disabled) */
     .byte 0                         /* +15 sleep_clock = 0 */
-    .byte 4                         /* +16 ble_st_acl_tx_buf_nb = 4 */
+    .byte 12                        /* +16 ble_st_acl_tx_buf_nb = 12 (matches EM pool) */
     .byte 0                         /* +17 ble_hw_cca_check = 0 */
     .hword 30                       /* +18 ble_adv_dup_filt_max */
     .byte 0                         /* +20 coex_param_en = false */
@@ -501,6 +504,19 @@ s3_llc_llcp_pdu_get_ow:
     retw.n
 
     .align 4
+s3_llc_enc_state_get:
+    entry   sp, 16
+    movi    a2, g_s3_llc_enc_state
+    retw.n
+
+    .align 4
+s3_llm_le_features_get:
+    /* Return BLE 4.2 local LE features (1M PHY + LE Encryption + DLE, no 2M/Coded PHY) */
+    entry   sp, 16
+    movi    a2, g_s3_le_feats_42
+    retw.n
+
+    .align 4
 s3_llm_hci_cmd_tab_get:
     entry   sp, 16
     movi    a2, 0
@@ -658,8 +674,8 @@ s3_ble_util_buf_init:
     movi    a7, 0x1BA
     add     a7, a5, a7
     s8i     a6, a7, 0               /* rx_buf_nb = 9 */
-    movi    a6, 4
-    s8i     a6, a7, 1               /* acl_tx_buf_nb = 4 */
+    movi    a6, 12
+    s8i     a6, a7, 1               /* acl_tx_buf_nb = 12 (matches 12 EM TX bufs) */
     addi    a7, a7, -2
     movi    a6, 0x110
     s16i    a6, a7, 0               /* rx_buf_size = 0x110 (+0x1B8) */
@@ -967,7 +983,7 @@ s3_llm_init:
     s8i     a8, a5, 34              /* le_ext_adv_mode = legacy */
     movi    a7, 0x0148001B          /* suggested_max_tx_octets=27, time=328us */
     s32i    a7, a5, 156
-    movi    a7, 0x0707              /* tx_phys=7, rx_phys=7 */
+    movi    a7, 0x0101              /* tx_phys=1M, rx_phys=1M (stay on 1M PHY) */
     s16i    a7, a5, 162
     movi    a7, 0x0384              /* rpa_renew_to = 900s */
     s16i    a7, a5, 196
@@ -1104,7 +1120,7 @@ s3_rwip_init:
     /* 2. Init KE kernel + 3 static KE heaps (ENV=0, MSG=2, NON_RET=3) */
     movi    a8, ROM_KE_INIT; callx8 a8
     movi    a10, 0; movi a11, g_s3_ke_heap_env;    movi a12, 2560; movi a8, ROM_KE_MEM_INIT; callx8 a8
-    movi    a10, 2; movi a11, g_s3_ke_heap_msg;    movi a12, 4096; movi a8, ROM_KE_MEM_INIT; callx8 a8
+    movi    a10, 2; movi a11, g_s3_ke_heap_msg;    movi a12, 8192; movi a8, ROM_KE_MEM_INIT; callx8 a8
     movi    a10, 3; movi a11, g_s3_ke_heap_nonret; movi a12, 2048; movi a8, ROM_KE_MEM_INIT; callx8 a8
     /* 3. Init crypto, VSHCI, RMA/RTP, RF, VHCI, MISC, HCI, RWBLE, Driver */
     movi    a10, 0; movi a8, ROM_RW_CRYPTO_AES_INIT; callx8 a8
@@ -1142,6 +1158,9 @@ s3_ble_ctrl_start:
     movi    a4, g_s3_int_nest_sp;              s32i a5, a4, 0
     movi    a4, g_s3_ble_sched_pend;           s32i a5, a4, 0
     movi    a4, g_s3_ble_adv_active;           s32i a5, a4, 0
+    movi    a4, g_s3_ble_adv_em_buf;           s32i a5, a4, 0
+    movi    a4, g_s3_ble_srsp_em_buf;          s32i a5, a4, 0
+    movi    a4, g_s3_llc_enc_state;            s32i a5, a4, 0
     movi    a4, g_s3_ble_diag_stage; movi a5, 1; s32i a5, a4, 0
 
     /* Read our 6-byte LE public BD_ADDR (reverse of big-endian eFuse MAC + 2) */
@@ -1209,7 +1228,7 @@ s3_ble_ctrl_start:
     movi    a5, g_s3_ke_heap_env;    s32i a5, a4, 0
     movi    a5, 2560;                s16i a5, a4, 4
     movi    a5, g_s3_ke_heap_msg;    s32i a5, a4, 8
-    movi    a5, 4096;                s16i a5, a4, 12
+    movi    a5, 8192;                s16i a5, a4, 12
     movi    a5, g_s3_ke_heap_nonret; s32i a5, a4, 16
     movi    a5, 2048;                s16i a5, a4, 20
     movi    a5, 0;                   s32i a5, a4, 24
@@ -1477,12 +1496,15 @@ s3_ble_ctrl_start_adv:
     movi    a4, g_s3_ble_adv_active; movi a5, 0; s32i a5, a4, 0
     call8   s3_ble_ctrl_poll
 1:
-    /* Allocate & copy ADV data into Exchange Memory (r_ble_util_buf_adv_tx_alloc(size=32)) */
+    /* Allocate (once) & copy ADV data into Exchange Memory (reuse across reconnects to avoid 10-buf pool leak!) */
+    movi    a5, g_s3_ble_adv_em_buf
+    l32i    a4, a5, 0
+    bnez    a4, 10f
     movi    a10, 32
     movi    a8, ROM_BLE_UTIL_BUF_ADV_ALLOC; callx8 a8
     mov     a4, a10                 /* adv EM offset */
-    movi    a5, g_s3_ble_adv_em_buf; s32i a4, a5, 0
-    mov     a10, a4
+    s32i    a4, a5, 0
+10: mov     a10, a4
     movi    a8, ROM_EMI_GET_ADDR_BY_OFF; callx8 a8
     movi    a8, 0
 2:  bgeu    a8, a7, 3f
@@ -1491,12 +1513,16 @@ s3_ble_ctrl_start_adv:
     addi    a8, a8, 1
     j       2b
 3:
-    /* Allocate & copy SCAN_RSP data into Exchange Memory (r_ble_util_buf_adv_tx_alloc(size=32)) */
+    /* Allocate (once) & copy SCAN_RSP data into Exchange Memory */
+    movi    a8, g_s3_ble_srsp_em_buf
+    l32i    a5, a8, 0
+    bnez    a5, 11f
     movi    a10, 32
     movi    a8, ROM_BLE_UTIL_BUF_ADV_ALLOC; callx8 a8
     mov     a5, a10                 /* srsp EM offset */
-    movi    a8, g_s3_ble_srsp_em_buf; s32i a5, a8, 0
-    mov     a10, a5
+    movi    a8, g_s3_ble_srsp_em_buf
+    s32i    a5, a8, 0
+11: mov     a10, a5
     movi    a8, ROM_EMI_GET_ADDR_BY_OFF; callx8 a8
     l32i    a6, sp, 48              /* scan_rsp */
     l32i    a9, sp, 52              /* scan_rsp_len */

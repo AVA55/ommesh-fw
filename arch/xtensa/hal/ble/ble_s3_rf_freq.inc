@@ -302,47 +302,33 @@ s3_bt_rf_hw_freq_init:
     movi    a8, 0x80
     or      a3, a3, a8                  /* a3 = reg6_lo | 0x80 */
 
-    /* 5. Measure 9-bit VCO cap at 2400 MHz (cap0) and 2464 MHz (cap1) */
-    movi    a10, 2400
-    call8   s3_rf_tune_read_cap
-    mov     a4, a10                     /* a4 = cap0 */
-    movi    a10, 2464
-    call8   s3_rf_tune_read_cap
-    sub     a5, a10, a4                 /* a5 = dcap = cap1 - cap0 */
-
-    /* 6. Populate 85-channel hardware RFPLL LUT (ch = 0..84 -> 2400..2484 MHz) */
-    movi    a6, 0                       /* ch = 0 */
-    movi    a7, 0                       /* acc = ch * dcap */
+    /* 5-6. Measure exact 9-bit VCO cap & populate 85-channel hardware RFPLL LUT (2400..2484 MHz).
+     * Per-channel hardware calibration (~8 ms total) eliminates band-edge VCO drift
+     * across BLE adv channels 37 (2402 MHz), 38 (2426 MHz), and 39 (2480 MHz). */
+    movi    a6, 0                       /* ch = 0..84 */
 .Llut_lp:
+    movi    a10, 2400
+    add     a10, a10, a6
+    call8   s3_rf_tune_read_cap
+    mov     a4, a10                     /* exact 9-bit VCO cap (0..511), preserved across call8 */
+
     movi    a10, 2400
     add     a10, a10, a6
     call8   s3_rf_calc_sdm24
     mov     a12, a10                    /* w1 = (sdm0<<16)|(sdm1<<8)|sdm2 */
 
-    /* cap = clamp(cap0 + trunc_div64(acc), 0, 511) */
-    addi    a8, a7, 63
-    movgez  a8, a7, a7
-    srai    a8, a8, 6
-    add     a8, a4, a8
-    bgez    a8, 1f
-    movi    a8, 0
-1:  movi    a9, 511
-    bge     a9, a8, 2f
-    mov     a8, a9
-2:
     /* w0 = (((((cap >> 8) << 4) | reg6_hi) & 0xFF) << 8) | (cap & 0xFF) */
-    srai    a9, a8, 8
+    srai    a9, a4, 8
     slli    a9, a9, 4
     or      a9, a9, a3
     extui   a9, a9, 0, 8
     slli    a9, a9, 8
-    extui   a8, a8, 0, 8
+    extui   a8, a4, 0, 8
     or      a11, a9, a8                 /* w0 */
     mov     a10, a6                     /* ch */
     movi    a13, 0                      /* w2 = 0 */
     call8   s3_wr_rf_freq_mem
 
-    add     a7, a7, a5                  /* acc += dcap */
     addi    a6, a6, 1
     movi    a8, 85
     bltu    a6, a8, .Llut_lp

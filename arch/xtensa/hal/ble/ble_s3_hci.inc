@@ -24,8 +24,6 @@
 
     .weak g_comp_ble_name
     .weak g_esp_sim_flash_ptr
-    .weak g_ui_ble_pin
-    .weak g_ui_ble_pin_active
 
 /* Internal Xtensa BleHost offsets (matching arch/xtensa/ble/att.S) */
 .equ S3_BLE_OFF_PRNG,           24
@@ -74,6 +72,12 @@ g_s3_bonds_dirty:       .space 4        /* 1 -> new/updated bond ready to persis
 g_s3_hci_rx_cnt:        .space 4        /* Diagnostic counter: C2H packets seen */
 g_s3_hci_last_evt:      .space 4        /* Diagnostic: last [type,evt,subevt,status] */
 g_s3_ble_last_adv_rc:   .space 4        /* Diagnostic: return code of start_adv */
+g_s3_last_disc_reason:  .space 4        /* Persistent last HCI Disconnect reason byte */
+g_s3_smp_trace:         .space 4        /* Diagnostic: [smp_rx|smp_tx<<8|flags<<16] */
+    .globl g_ui_ble_pin
+g_ui_ble_pin:           .space 4        /* Live 6-digit passkey for scr_ble_pin */
+    .globl g_ui_ble_pin_active
+g_ui_ble_pin_active:    .space 4        /* 1 while BLE passkey modal screen is active */
 
 /* Scan Response buffer (AD Complete Local Name, up to 31B) */
 g_s3_srsp_buf:          .space 32
@@ -385,8 +389,22 @@ s3_hci_on_rx_from_ctrl:
     movi    a9, 0x3E; beq a5, a9, .Lhrx_le_meta
     beqi    a5, 0x05, .Lhrx_disconn
     beqi    a5, 0x08, .Lhrx_enc_chg
+    movi    a9, 0x0E; beq a5, a9, .Lhrx_cmd_cmp
     movi    a9, 0x30; beq a5, a9, .Lhrx_key_ref
     movi    a9, 0x13; beq a5, a9, .Lhrx_num_comp
+    retw.n
+
+/* Command Complete (0x0E): trace LTK_Request_Reply (0x201A) status into g_s3_smp_trace[15:8] */
+.Lhrx_cmd_cmp:
+    bltui   a3, 7, .Lhrx_ret
+    l8ui    a8, a2, 4
+    movi    a9, 0x1A; bne a8, a9, .Lhrx_ret
+    l8ui    a8, a2, 5
+    movi    a9, 0x20; bne a8, a9, .Lhrx_ret
+    l8ui    a8, a2, 6               /* status (0=OK) */
+    movi    a9, 0x80; or a8, a8, a9
+    slli    a8, a8, 8
+    movi    a9, g_s3_smp_trace; l32i a10, a9, 0; movi a11, 0xFFFF00FF; and a10, a10, a11; or a10, a10, a8; s32i a10, a9, 0
     retw.n
 
 .Lhrx_le_meta:
@@ -394,6 +412,31 @@ s3_hci_on_rx_from_ctrl:
     beqi    a6, 0x01, .Lhrx_le_conn
     beqi    a6, 0x0A, .Lhrx_le_conn
     beqi    a6, 0x05, .Lhrx_ltk_req
+    beqi    a6, 0x06, .Lhrx_conn_param_req
+    retw.n
+
+/* LE Remote Connection Parameter Request (subevt 0x06): accept peer parameters via 0x2020 */
+.Lhrx_conn_param_req:
+    movi    a9, 14
+    bltu    a3, a9, .Lhrx_ret
+    movi    a8, g_s3_hci_pkt_buf
+    movi    a9, 0x01; s8i a9, a8, 0
+    movi    a9, 0x20; s8i a9, a8, 1
+    s8i     a9, a8, 2               /* opcode = 0x2020 */
+    movi    a9, 14;   s8i a9, a8, 3 /* param_len = 14 */
+    addi    a10, a8, 4
+    addi    a11, a2, 4
+    movi    a12, 10                 /* handle + intv_min + intv_max + latency + timeout */
+    call8   _s3_memcpy
+    movi    a8, g_s3_hci_pkt_buf
+    movi    a9, 0
+    s8i     a9, a8, 14              /* min_ce_len = 0 */
+    s8i     a9, a8, 15
+    s8i     a9, a8, 16              /* max_ce_len = 0 */
+    s8i     a9, a8, 17
+    mov     a10, a8
+    movi    a11, 18
+    call8   s3_ble_ctrl_send_hci
     retw.n
 
 /* LE Connection Complete (0x01) / LE Enhanced Connection Complete (0x0A) */
@@ -411,6 +454,8 @@ s3_hci_on_rx_from_ctrl:
     movi    a6, g_s3_hci_conn_handle; s32i a5, a6, 0
     movi    a5, 1
     movi    a6, g_s3_hci_conn_valid;  s32i a5, a6, 0
+    /* Trace bit0 = LE Connection Complete seen */
+    movi    a6, g_s3_smp_trace; movi a5, 0x00010000; s32i a5, a6, 0
     /* Boost BLE TDM (160ms BT / 25ms Wi-Fi) for up to 3.5s on fresh connection for instant
      * LL + MTU + GATT discovery (cleared early once CCCD is subscribed; Wi-Fi stays alive!) */
     movi    a6, g_s3_ble_now_ms; l32i a5, a6, 0
@@ -422,7 +467,7 @@ s3_hci_on_rx_from_ctrl:
     movi    a6, g_s3_adv_restart_pend; s32i a5, a6, 0
     movi    a6, g_s3_l2_rx_need;      s32i a5, a6, 0
     movi    a6, g_s3_l2_rx_pos;       s32i a5, a6, 0
-    movi    a5, 4
+    movi    a5, 12
     movi    a6, g_s3_hci_tx_credits;  s32i a5, a6, 0
 
     /* Reset per-connection ATT/SMP fields */
@@ -456,6 +501,7 @@ s3_hci_on_rx_from_ctrl:
 /* LE Long Term Key Request (subevt 0x05): reply with fresh or bonded LTK */
 .Lhrx_ltk_req:
     bltui   a3, 16, .Lhrx_ret
+    movi    a6, g_s3_smp_trace; l32i a7, a6, 0; movi a8, 0x00020000; or a7, a7, a8; s32i a7, a6, 0
     l8ui    a4, a2, 4               /* handle_lo */
     l8ui    a5, a2, 5               /* handle_hi */
     movi    a6, g_s3_ble_host
@@ -482,6 +528,7 @@ s3_hci_on_rx_from_ctrl:
     addi    a7, a7, BOND_OFF_LTK
 
 .Lltk_have:
+    movi    a8, g_s3_smp_trace; l32i a9, a8, 0; movi a10, 0x00040000; or a9, a9, a10; s32i a9, a8, 0
     /* Build HCI_LE_LTK_Request_Reply (0x201A, 22 bytes) */
     movi    a8, g_s3_hci_pkt_buf
     movi    a9, 0x01; s8i a9, a8, 0
@@ -500,6 +547,7 @@ s3_hci_on_rx_from_ctrl:
     retw.n
 
 .Lltk_neg:
+    movi    a8, g_s3_smp_trace; l32i a9, a8, 0; movi a10, 0x00080000; or a9, a9, a10; s32i a9, a8, 0
     /* Build HCI_LE_LTK_Request_Negative_Reply (0x201B, 6 bytes) */
     movi    a8, g_s3_hci_pkt_buf
     movi    a9, 0x01; s8i a9, a8, 0
@@ -515,7 +563,14 @@ s3_hci_on_rx_from_ctrl:
 
 /* Disconnection Complete (0x05) */
 .Lhrx_disconn:
-    movi    a4, 0
+    /* Save exact disconnect reason (a2[6]) in g_s3_hci_last_evt[31:24] and g_s3_last_disc_reason */
+    bltui   a3, 7, 10f
+    l8ui    a5, a2, 6
+    movi    a6, g_s3_last_disc_reason; s32i a5, a6, 0
+    slli    a5, a5, 24
+    movi    a6, g_s3_hci_last_evt; l32i a7, a6, 0; movi a8, 0x00FFFFFF; and a7, a7, a8; or a7, a7, a5; s32i a7, a6, 0
+10: movi    a4, 0
+    movi    a5, g_s3_llc_enc_state;   s32i a4, a5, 0
     movi    a5, g_s3_hci_conn_valid;  s32i a4, a5, 0
     movi    a5, g_s3_hci_encrypted;   s32i a4, a5, 0
     movi    a5, g_s3_l2_rx_need;      s32i a4, a5, 0
@@ -525,7 +580,7 @@ s3_hci_on_rx_from_ctrl:
     movi    a5, g_s3_txq_tail;        s32i a4, a5, 0
     movi    a5, 0xFFFF
     movi    a6, g_s3_hci_conn_handle; s32i a5, a6, 0
-    movi    a5, 4
+    movi    a5, 12
     movi    a6, g_s3_hci_tx_credits;  s32i a5, a6, 0
 
     movi    a5, g_s3_ble_host
@@ -564,6 +619,7 @@ s3_hci_on_rx_from_ctrl:
     s8i     a7, a6, BLE_OFF_AUTH
     movi    a7, 0
     s8i     a7, a6, BLE_OFF_KEYED
+    movi    a6, g_s3_smp_trace; l32i a8, a6, 0; movi a9, 0x00100000; or a8, a8, a9; s32i a8, a6, 0
     movi    a6, g_ui_ble_pin_active
     beqz    a6, 1f
     s32i    a7, a6, 0
@@ -594,8 +650,9 @@ s3_hci_on_rx_from_ctrl:
     movi    a6, g_s3_hci_tx_credits
     l32i    a7, a6, 0
     add     a7, a7, a5
-    bltui   a7, 5, 1f
-    movi    a7, 4
+    movi    a8, 12
+    bgeu    a8, a7, 1f
+    movi    a7, 12
 1:  s32i    a7, a6, 0
     retw.n
 
@@ -613,7 +670,7 @@ s3_hci_on_rx_from_ctrl:
     or      a4, a4, a5
     movi    a9, g_s3_hci_conn_handle; s32i a4, a9, 0
     movi    a9, 1; s32i a9, a8, 0
-    movi    a9, 4; movi a8, g_s3_hci_tx_credits; s32i a9, a8, 0
+    movi    a9, 12; movi a8, g_s3_hci_tx_credits; s32i a9, a8, 0
     movi    a8, g_s3_ble_host
     movi    a9, ATT_MTU_DEFAULT; s16i a9, a8, BLE_OFF_MTU
     movi    a9, g_s3_ble_open_mode; l32i a9, a9, 0
@@ -736,18 +793,24 @@ s3_hci_on_rx_from_ctrl:
 
 /* L2CAP CID 0x0006: SMP LESC Passkey (mc_ble_handle_smp) */
 .Ll2_smp:
-    /* On PAIRING_REQ (0x01), publish passkey to UI screen (scr_ble_pin) */
+    /* Record last SMP RX opcode in g_s3_smp_trace[7:0] */
     movi    a7, g_s3_l2_rx_buf
     l8ui    a8, a7, 0
-    bnei    a8, 0x01, .Ll2_smp_run
+    movi    a9, g_s3_smp_trace; l32i a10, a9, 0; movi a11, 0xFFFFFF00; and a10, a10, a11; or a10, a10, a8; s32i a10, a9, 0
+    /* On PAIRING_REQ (0x01), publish passkey to UI screen (scr_ble_pin) */
+    bnei    a8, 0x01, .Ll2_smp_chk_fail
     movi    a7, g_s3_ble_host
     l32i    a8, a7, BLE_OFF_PASSKEY
     movi    a9, g_ui_ble_pin
-    beqz    a9, .Ll2_smp_run
     s32i    a8, a9, 0
     movi    a9, g_ui_ble_pin_active
-    beqz    a9, .Ll2_smp_run
     movi    a8, 1
+    s32i    a8, a9, 0
+    j       .Ll2_smp_run
+.Ll2_smp_chk_fail:
+    bnei    a8, 0x05, .Ll2_smp_run
+    movi    a9, g_ui_ble_pin_active
+    movi    a8, 0
     s32i    a8, a9, 0
 .Ll2_smp_run:
     movi    a7, g_s3_ble_host
@@ -761,14 +824,25 @@ s3_hci_on_rx_from_ctrl:
     movi    a15, 256
     call8   mc_ble_handle_smp
 
-    /* Detect bond table change */
+    /* Detect bond table change (new slot, in-place LTK update on DHKEY_CHECK, or ID_ADDR) */
     l8ui    a8, a7, S3_BLE_OFF_BOND_COUNT
     bne     a8, a5, 1f
-    bnei    a6, 6, 2f               /* SMP_STAGE_ID_ADDR == 6 */
+    beqi    a6, 6, 1f               /* SMP_STAGE_ID_ADDR == 6 */
+    bnei    a6, 4, 2f               /* SMP_STAGE_DHKEY == 4 */
+    l8ui    a8, a7, BLE_OFF_AUTH
+    beqz    a8, 2f
 1:  movi    a8, 1
     movi    a9, g_s3_bonds_dirty
     s32i    a8, a9, 0
 2:
+    /* Record last SMP TX opcode in g_s3_smp_trace[15:8]; clear PIN modal on PAIRING_FAILED */
+    movi    a8, 0xFE
+    beqz    a10, 3f
+    movi    a9, g_s3_l2_tx_buf; l8ui a8, a9, 0
+    bnei    a8, 0x05, 3f
+    movi    a9, g_ui_ble_pin_active; movi a11, 0; s32i a11, a9, 0
+3:  slli    a8, a8, 8
+    movi    a9, g_s3_smp_trace; l32i a11, a9, 0; movi a12, 0xFFFF00FF; and a11, a11, a12; or a11, a11, a8; s32i a11, a9, 0
     beqz    a10, .Lhrx_ret
     mov     a12, a10
     movi    a10, 6                  /* CID = SMP */
@@ -820,14 +894,26 @@ _s3_txq_drain:
 .Ltxd_loop:
     movi    a4, g_s3_txq_count; l32i a5, a4, 0
     beqz    a5, .Ltxd_done
-    movi    a6, g_s3_hci_tx_credits; l32i a7, a6, 0
-    beqz    a7, .Ltxd_done
-
     movi    a6, g_s3_txq_tail; l32i a7, a6, 0
     slli    a8, a7, 8
     movi    a9, g_s3_txq_buf
     add     a8, a9, a8              /* slot ptr */
     l16ui   a12, a8, 0              /* frame len */
+
+    /* Require enough HCI ACL TX credits for ALL fragments of this ATT Notify:
+     * total L2CAP bytes = frame_len + 3 (ATT Notify hdr) + 4 (L2CAP hdr) = frame_len + 7;
+     * frags = ceil((frame_len + 7) / 27) (keeps 2 credits headroom for ATT/SMP replies!) */
+    addi    a9, a12, 7
+    movi    a10, 2                  /* +2 headroom for ATT/SMP responses */
+    movi    a11, 0
+1:  addi    a10, a10, 1
+    addi    a9, a9, -27
+    blt     a11, a9, 1b
+    movi    a11, 12
+    bgeu    a11, a10, 2f
+    mov     a10, a11
+2:  movi    a9, g_s3_hci_tx_credits; l32i a9, a9, 0
+    bltu    a9, a10, .Ltxd_done
 
     /* Advance tail & count BEFORE sending */
     addi    a7, a7, 1
@@ -848,6 +934,7 @@ _s3_txq_drain:
     movi    a10, 4                  /* CID = ATT */
     movi    a11, g_s3_l2_tx_buf
     call8   s3_hci_send_l2cap
+    call8   s3_ble_ctrl_poll
     j       .Ltxd_loop
 
 .Ltxd_done:
@@ -893,9 +980,12 @@ hal_ble_start:
     movi    a8, g_s3_txq_count;       s32i a7, a8, 0
     movi    a8, g_s3_hci_rx_cnt;      s32i a7, a8, 0
     movi    a8, g_s3_hci_last_evt;    s32i a7, a8, 0
+    movi    a8, g_s3_last_disc_reason; s32i a7, a8, 0
+    movi    a8, g_ui_ble_pin;         s32i a7, a8, 0
+    movi    a8, g_ui_ble_pin_active;  s32i a7, a8, 0
     movi    a7, 0xFFFF
     movi    a8, g_s3_hci_conn_handle; s32i a7, a8, 0
-    movi    a7, 4
+    movi    a7, 12
     movi    a8, g_s3_hci_tx_credits;  s32i a7, a8, 0
 
     /* 1. Start ESP32-S3 Mask ROM BLE 5.0 Link Layer */
@@ -1272,11 +1362,14 @@ hal_ble_diag:
     /* out[0] = RWBLECNTL (0x60031000) or diag_stage if not running */
     movi    a4, g_s3_ble_running; l32i a5, a4, 0
     beqz    a5, 1f
-    movi    a4, g_s3_ble_diag_stage; l32i a5, a4, 0; s32i a5, a2, 0
+    movi    a4, g_s3_ble_diag_stage; l32i a5, a4, 0
+    movi    a4, g_s3_smp_trace; l32i a6, a4, 0; slli a6, a6, 8; or a5, a5, a6
+    s32i    a5, a2, 0
     movi    a4, g_s3_ble_adv_active; l32i a5, a4, 0
     movi    a4, g_s3_hci_conn_valid; l32i a6, a4, 0; slli a6, a6, 8; or a5, a5, a6
     movi    a4, g_s3_hci_encrypted;  l32i a6, a4, 0; slli a6, a6, 16; or a5, a5, a6
-    movi    a4, g_s3_ble_last_adv_rc; l32i a6, a4, 0; slli a6, a6, 24; or a5, a5, a6
+    movi    a4, g_s3_ble_last_adv_rc; l32i a6, a4, 0; extui a6, a6, 0, 4; slli a6, a6, 20; or a5, a5, a6
+    movi    a4, g_s3_last_disc_reason; l32i a6, a4, 0; extui a6, a6, 0, 8; slli a6, a6, 24; or a5, a5, a6
     s32i    a5, a2, 4
     movi    a4, g_s3_hci_rx_cnt;     l32i a5, a4, 0
     slli    a5, a5, 16

@@ -209,6 +209,7 @@ g_comp_gps_en:          .byte 1
 .Lcli_set_sclk:         .asciz "set ui.show_clock "
 .Lcli_get_scr:          .asciz "get screen"
 .Lcli_set_scr:          .asciz "set screen "
+.Lcli_ble_diag:         .asciz "ble diag"
 .Lcli_ts_asking:        .asciz "OK - asking gateway"
 .Lcli_ts_nogw:          .asciz "Error: no gateway heard yet"
 .Lcli_gt_off:           .asciz "> off"

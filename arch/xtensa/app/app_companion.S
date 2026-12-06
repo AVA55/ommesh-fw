@@ -38,6 +38,7 @@
 
     .weak g_ui_ota_src
     .weak hal_display_blit_1bit
+    .weak g_ui_ble_pin_active
 
     .section .rodata
     .align 4
@@ -98,6 +99,8 @@ g_ble_rx_frame: .space 264
 g_ble_tx_frame: .space 264
 g_ble_last_pin: .space 4
 g_ble_last_name:.space 32
+g_ble_bonds_buf:.space 204
+g_ble_pin_ui_prev: .space 4
 g_nmea_buf:     .space 96
 g_nmea_len:     .space 4
     .global g_ui_gps_valid
@@ -506,7 +509,15 @@ comp_poll_ui_gps:
 .Lcpg_ui_tick:
     mov     a10, a2
     call8   mc_companion_ota_check_poll
-    movi    a4, g_comp_screen_dirty
+    movi    a4, g_ui_ble_pin_active
+    beqz    a4, 0f
+    l32i    a5, a4, 0
+    movi    a4, g_ble_pin_ui_prev
+    l32i    a6, a4, 0
+    beq     a5, a6, 0f
+    s32i    a5, a4, 0
+    j       .Lcpg_do_tick
+0:  movi    a4, g_comp_screen_dirty
     l8ui    a5, a4, 0
     bnez    a5, .Lcpg_do_tick
     movi    a4, g_comp_ts_dirty
@@ -528,10 +539,14 @@ comp_poll_ui_gps:
     call8   comp_refresh_ui
 
 .Lcpg_gps:
-    /* Persist UI/GPS/TZ preferences ("MCUI" v2) if dirty */
+    /* Persist UI/GPS/TZ preferences ("MCUI" v2) if dirty (defer while BLE connected:
+     * SPI flash erase runs rsil 15 for ~50-100ms which would stall active BLE link!) */
     movi    a4, g_comp_gps_dirty
     l8ui    a5, a4, 0
     beqz    a5, .Lcpg_nmea
+    call8   hal_ble_is_connected
+    bnez    a10, .Lcpg_nmea
+    movi    a4, g_comp_gps_dirty
     movi    a5, 0
     s8i     a5, a4, 0
     movi    a4, g_esp_sim_flash_ptr
@@ -780,6 +795,34 @@ comp_poll_ble:
     mov     a10, a3
     call8   hal_ble_poll
 
+    /* Persist newly paired/updated BLE LESC bonds ONLY when disconnected!
+     * (ESP32-S3 SPI flash erase masks all IRQs via rsil 15 for ~50-100ms,
+     * which would stall RW-BLE link events if executed mid-connection.) */
+    call8   hal_ble_is_connected
+    bnez    a10, .Lcpbl_rx
+    addi    a10, sp, 0              /* const u8 *ptr out */
+    call8   hal_ble_take_bonds_dirty
+    beqz    a10, .Lcpbl_rx
+    mov     a6, a10                 /* byte_len */
+    movi    a4, g_esp_sim_flash_ptr
+    l32i    a4, a4, 0
+    bnez    a4, .Lcpbl_rx
+    movi    a4, g_esp_comp_base
+    l32i    a5, a4, 0
+    beqz    a5, .Lcpbl_rx
+    movi    a4, g_esp_comp_size
+    l32i    a4, a4, 0
+    movi    a8, 0xA000
+    bltu    a4, a8, .Lcpbl_rx
+    movi    a10, g_esp_flash_ops
+    movi    a8, 0x8000
+    add     a11, a5, a8
+    movi    a8, 0x9000
+    add     a12, a5, a8
+    l32i    a13, sp, 0              /* ptr to exported bonds */
+    mov     a14, a6                 /* byte_len */
+    call8   mc_storage_save_pair_safe
+
 .Lcpbl_rx:
     movi    a10, g_ble_rx_frame
     movi    a11, 256
@@ -970,19 +1013,61 @@ app_main:
     call8   sx1262_init
     call8   hal_esp_ota_confirm
 
+    /* Load persisted BLE LESC bonds (CompBlob::Bonds at +0x8000/+0x9000) before hal_ble_start */
+    movi    a6, 0                   /* bonds_len = 0 */
+    movi    a8, g_esp_sim_flash_ptr
+    l32i    a8, a8, 0
+    bnez    a8, .Lcm_ble_go
+    movi    a8, g_esp_comp_base
+    l32i    a7, a8, 0
+    beqz    a7, .Lcm_ble_go
+    movi    a8, g_esp_comp_size
+    l32i    a8, a8, 0
+    movi    a9, 0xA000
+    bltu    a8, a9, .Lcm_ble_go
+    movi    a10, g_esp_flash_ops
+    movi    a8, 0x8000
+    add     a11, a7, a8
+    movi    a8, 0x9000
+    add     a12, a7, a8
+    movi    a13, g_ble_bonds_buf
+    movi    a14, 200
+    call8   mc_storage_load_pair_safe
+    movi    a8, 50
+    blt     a10, a8, .Lcm_ble_go
+    movi    a8, 200
+    bgeu    a8, a10, 0f
+    mov     a10, a8
+0:  mov     a6, a10
+
+.Lcm_ble_go:
     movi    a8, g_comp_pin
     l32i    a11, a8, 0
     bnez    a11, 1f
     movi    a11, 123456
 1:  movi    a8, g_ble_last_pin
     s32i    a11, a8, 0
-    addi    a10, a4, NODE_OFF_NAME
+    /* Seed g_ble_last_name so boot does not trigger a redundant start_adv in comp_sync_ble_cfg */
+    movi    a8, g_comp_ble_name
+    l8ui    a9, a8, 0
+    bnez    a9, 2f
+    addi    a8, a4, NODE_OFF_NAME
+2:  movi    a9, g_ble_last_name
+    movi    a10, 0
+3:  add     a12, a8, a10; l8ui a12, a12, 0
+    add     a13, a9, a10; s8i  a12, a13, 0
+    beqz    a12, 4f
+    addi    a10, a10, 1
+    movi    a12, 31
+    bltu    a10, a12, 3b
+    movi    a12, 0; s8i a12, a9, 31
+4:  addi    a10, a4, NODE_OFF_NAME
+    movi    a12, g_ble_bonds_buf
+    mov     a13, a6
+    bnez    a6, 5f
     movi    a12, 0
-    movi    a13, 0
-    movi    a14, 0                  /* is_ota = 0 -> "MeshCore-<name>" */
+5:  movi    a14, 0                  /* is_ota = 0 -> "MeshCore-<name>" */
     call8   hal_ble_start
-    mov     a10, a4
-    call8   comp_sync_ble_cfg
 
     call8   hal_millis
     movi    a8, g_last_sec_ms
