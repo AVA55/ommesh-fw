@@ -37,6 +37,10 @@
 .Lrpk_time_serve:   .asciz "time_serve="
 .Lrpk_time_beacons: .asciz "time_beacons="
 .Lrpk_time_server:  .asciz "time_server="
+.Lrpk_lat:          .asciz "lat="
+.Lrpk_lon:          .asciz "lon="
+.Lrpk_adc_mult:     .asciz "adc_mult="
+.Lrpk_adv_loc:      .asciz "advert_loc_policy="
 
     .weak mc_storage_load_pair_safe
     .weak mc_mcrs_acl_clear
@@ -382,6 +386,10 @@ mc_repeater_load_mcrs_flash:
     mov a10, a6; movi a11, .Lrpk_time_serve;   call8 rpk_match_pfx; bnez a10, .Lxrm_k_tserve
     mov a10, a6; movi a11, .Lrpk_time_beacons; call8 rpk_match_pfx; bnez a10, .Lxrm_k_tbeac
     mov a10, a6; movi a11, .Lrpk_time_server;  call8 rpk_match_pfx; bnez a10, .Lxrm_k_tsrv
+    mov a10, a6; movi a11, .Lrpk_lat;          call8 rpk_match_pfx; bnez a10, .Lxrm_k_lat
+    mov a10, a6; movi a11, .Lrpk_lon;          call8 rpk_match_pfx; bnez a10, .Lxrm_k_lon
+    mov a10, a6; movi a11, .Lrpk_adc_mult;     call8 rpk_match_pfx; bnez a10, .Lxrm_k_adcm
+    mov a10, a6; movi a11, .Lrpk_adv_loc;      call8 rpk_match_pfx; bnez a10, .Lxrm_k_aloc
     j       .Lxrm_next
 
 .Lxrm_k_name:
@@ -467,6 +475,26 @@ mc_repeater_load_mcrs_flash:
 .Lxrm_k_tsync:
     movi    a11, 1; call8 rpk_parse_scaled
     movi    a8, mc_timesync_set_mode; beqz a8, .Lxrm_next; callx8 a8; j .Lxrm_next
+.Lxrm_k_lat:
+    movi    a7, 0
+    l8ui    a8, a10, 0; movi a9, '-'; bne a8, a9, 1f; movi a7, 1; addi a10, a10, 1
+1:  movi    a11, 1000000; call8 rpk_parse_scaled
+    beqz    a7, 2f; neg a10, a10
+2:  movi    a8, NODE_OFF_LAT; add a8, a2, a8; s32i a10, a8, 0; j .Lxrm_next
+.Lxrm_k_lon:
+    movi    a7, 0
+    l8ui    a8, a10, 0; movi a9, '-'; bne a8, a9, 1f; movi a7, 1; addi a10, a10, 1
+1:  movi    a11, 1000000; call8 rpk_parse_scaled
+    beqz    a7, 2f; neg a10, a10
+2:  movi    a8, NODE_OFF_LON; add a8, a2, a8; s32i a10, a8, 0; j .Lxrm_next
+.Lxrm_k_adcm:
+    movi    a11, 1000; call8 rpk_parse_scaled
+    movi    a8, 10000; bltu a8, a10, .Lxrm_next
+    movi    a8, NODE_OFF_ADC_MULT_X1000; add a8, a2, a8; s16i a10, a8, 0; j .Lxrm_next
+.Lxrm_k_aloc:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, 2; bltu a8, a10, .Lxrm_next
+    movi    a8, NODE_OFF_ADVERT_LOC_POLICY; add a8, a2, a8; s8i a10, a8, 0; j .Lxrm_next
 .Lxrm_k_tserve:
     movi    a11, 1; call8 rpk_parse_scaled
     movi    a8, mc_timeserve_set_enabled; beqz a8, .Lxrm_next

@@ -1035,19 +1035,27 @@ mc_repeater_rx_admin_pkt:
     j       .Lrap_rq_send
 
 .Lrap_rq_telem:
+    .weak hal_sensors_poll_lpp
     li      t0, 1;   sb t0, 4(s6)
     li      t0, 116; sb t0, 5(s6)
     lhu     t0, NODE_OFF_BATT_MV(s0); addi t0, t0, 5; li t1, 10; divu t0, t0, t1
     srli    t1, t0, 8; sb t1, 6(s6); sb t0, 7(s6)
     li      a3, 8
     lbu     t0, NODE_OFF_TEMP_VALID(s0)
-    beqz    t0, .Lrap_rq_send
+    beqz    t0, 1f
     li      t0, 1;               sb t0, 8(s6)
     li      t0, LPP_TEMPERATURE; sb t0, 9(s6)
     lhu     t0, NODE_OFF_TEMP_DC(s0)
     srli    t1, t0, 8;           sb t1, 10(s6)
     sb      t0, 11(s6)
     li      a3, 12
+1:  la      t0, hal_sensors_poll_lpp
+    beqz    t0, .Lrap_rq_send
+    addi    a0, s6, 4
+    li      a1, 140
+    addi    a2, a3, -4
+    jalr    ra, t0, 0
+    addi    a3, a0, 4
     j       .Lrap_rq_send
 
 .Lrap_rq_mcrs:

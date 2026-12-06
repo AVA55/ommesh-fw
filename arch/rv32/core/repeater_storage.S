@@ -43,6 +43,10 @@
 .Lrpk_seen:         .asciz "seen_size="
 .Lrpk_fttl:         .asciz "flood_ttl="
 .Lrpk_ota_root:     .asciz "ota_root="
+.Lrpk_lat:          .asciz "lat="
+.Lrpk_lon:          .asciz "lon="
+.Lrpk_adc_mult:     .asciz "adc_mult="
+.Lrpk_adv_loc:      .asciz "advert_loc_policy="
 .Lrpk_ota_owner:    .asciz "ota_owner="
 .Lrpk_wifi_ssid:    .asciz "wifi_ssid="
 .Lrpk_wifi_pwd:     .asciz "wifi_pwd="
@@ -239,6 +243,10 @@ mc_repeater_load_mcrs_flash:
     la      a1, .Lrpk_time_serve;   call .Lrvr_pfx; bnez a0, .Lrvr_k_tserve
     la      a1, .Lrpk_time_beacons; call .Lrvr_pfx; bnez a0, .Lrvr_k_tbeac
     la      a1, .Lrpk_time_server;  call .Lrvr_pfx; bnez a0, .Lrvr_k_tsrv
+    la      a1, .Lrpk_lat;          call .Lrvr_pfx; bnez a0, .Lrvr_k_lat
+    la      a1, .Lrpk_lon;          call .Lrvr_pfx; bnez a0, .Lrvr_k_lon
+    la      a1, .Lrpk_adc_mult;     call .Lrvr_pfx; bnez a0, .Lrvr_k_adcm
+    la      a1, .Lrpk_adv_loc;      call .Lrvr_pfx; bnez a0, .Lrvr_k_aloc
     j       .Lrvr_next
 
 .Lrvr_k_name:
@@ -335,6 +343,26 @@ mc_repeater_load_mcrs_flash:
     li      a1, 1; call .Lrvr_scaled
     la      t0, mc_timesync_set_mode; beqz t0, .Lrvr_next; jalr ra, t0, 0
     j       .Lrvr_next
+.Lrvr_k_lat:
+    li      t2, 0
+    lbu     t0, 0(a0); li t1, '-'; bne t0, t1, 1f; li t2, 1; addi a0, a0, 1
+1:  sw      t2, 12(sp); li a1, 1000000; call .Lrvr_scaled; lw t2, 12(sp)
+    beqz    t2, 2f; neg a0, a0
+2:  sw      a0, NODE_OFF_LAT(s0); j .Lrvr_next
+.Lrvr_k_lon:
+    li      t2, 0
+    lbu     t0, 0(a0); li t1, '-'; bne t0, t1, 1f; li t2, 1; addi a0, a0, 1
+1:  sw      t2, 12(sp); li a1, 1000000; call .Lrvr_scaled; lw t2, 12(sp)
+    beqz    t2, 2f; neg a0, a0
+2:  sw      a0, NODE_OFF_LON(s0); j .Lrvr_next
+.Lrvr_k_adcm:
+    li      a1, 1000; call .Lrvr_scaled
+    li      t0, 10000; bgtu a0, t0, .Lrvr_next
+    sh      a0, NODE_OFF_ADC_MULT_X1000(s0); j .Lrvr_next
+.Lrvr_k_aloc:
+    li      a1, 1; call .Lrvr_scaled
+    li      t0, 2; bgtu a0, t0, .Lrvr_next
+    sb      a0, NODE_OFF_ADVERT_LOC_POLICY(s0); j .Lrvr_next
 .Lrvr_k_tserve:
     li      a1, 1; call .Lrvr_scaled
     la      t0, mc_timeserve_set_enabled; beqz t0, .Lrvr_next

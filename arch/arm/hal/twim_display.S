@@ -12,6 +12,7 @@
     .include "meshcore_consts.inc"
 
     .equ NRF_TWIM0_BASE,        0x40003000
+    .equ TWIM_TASKS_STARTRX,    0x000
     .equ TWIM_TASKS_STARTTX,    0x008
     .equ TWIM_TASKS_STOP,       0x014
     .equ TWIM_EVENTS_STOPPED,   0x104
@@ -22,10 +23,23 @@
     .equ TWIM_PSEL_SCL,         0x508
     .equ TWIM_PSEL_SDA,         0x50C
     .equ TWIM_FREQUENCY,        0x524
+    .equ TWIM_RXD_PTR,          0x534
+    .equ TWIM_RXD_MAXCNT,       0x538
+    .equ TWIM_RXD_AMOUNT,       0x53C
     .equ TWIM_TXD_PTR,          0x544
     .equ TWIM_TXD_MAXCNT,       0x548
     .equ TWIM_ADDRESS,          0x588
+    .equ TWIM_FREQ_100K,        0x01980000
     .equ TWIM_FREQ_400K,        0x06400000
+
+    .equ NRF_P0_BASE,           0x50000000
+    .equ NRF_P1_BASE,           0x50000300
+    .equ GPIO_OUTSET,           0x508
+    .equ GPIO_OUTCLR,           0x50C
+    .equ GPIO_IN,               0x510
+    .equ GPIO_PIN_CNF,          0x700
+    .equ PIN_CNF_I2C_S0D1,      0x0000060C  /* Input, Connect, PullUp, S0D1 */
+    .equ PIN_CNF_I2C_OUT_S0D1,  0x0000060D  /* Output, Connect, PullUp, S0D1 (bus clear) */
 
     .equ NRF_SPIM1_BASE,        0x40004000
     .equ SPIM_TASKS_START,      0x010
@@ -59,6 +73,10 @@
     .align 2
 disp_dma_buf:
     .space 488
+twim_rx_bounce:
+    .space 64
+twim0_inited:
+    .word 0
 disp_on_flag:
     .word 0
 disp_last_hash:
@@ -66,37 +84,151 @@ disp_last_hash:
 
     .text
 
+/* Internal helper: _twim_cfg_pin(u32 pin=r0, u32 cnf=r1) */
+    .type _twim_cfg_pin, %function
+    .thumb_func
+_twim_cfg_pin:
+    cmp     r0, #0xFF
+    beq     2f
+    cmp     r0, #32
+    bhs     1f
+    ldr     r2, =NRF_P0_BASE
+    mov     r3, r0
+    b       3f
+1:
+    ldr     r2, =NRF_P1_BASE
+    subs    r3, r0, #32
+3:
+    add     r2, r2, #GPIO_PIN_CNF
+    str     r1, [r2, r3, lsl #2]
+2:
+    bx      lr
+
+/* Internal helper: _twim_wait_done(r3=NRF_TWIM0_BASE) -> r0: 0=ok, err=errorsrc|0x100, timeout=0x200 */
+    .type _twim_wait_done, %function
+    .thumb_func
+_twim_wait_done:
+    ldr     r2, =200000
+1:
+    ldr     r0, [r3, #TWIM_EVENTS_STOPPED]
+    cmp     r0, #0
+    bne     .Ltwd_ok
+    ldr     r0, [r3, #TWIM_EVENTS_ERROR]
+    cmp     r0, #0
+    bne     .Ltwd_err
+    subs    r2, r2, #1
+    bne     1b
+    /* Timeout: force STOP and wait briefly */
+    movs    r0, #0
+    str     r0, [r3, #TWIM_EVENTS_STOPPED]
+    movs    r0, #1
+    str     r0, [r3, #TWIM_TASKS_STOP]
+    ldr     r2, =40000
+2:
+    ldr     r0, [r3, #TWIM_EVENTS_STOPPED]
+    cmp     r0, #0
+    bne     3f
+    subs    r2, r2, #1
+    bne     2b
+3:
+    mov     r0, #0x200
+    bx      lr
+.Ltwd_err:
+    ldr     r1, [r3, #TWIM_ERRORSRC]
+    str     r1, [r3, #TWIM_ERRORSRC]        /* W1C */
+    movs    r0, #0
+    str     r0, [r3, #TWIM_EVENTS_ERROR]
+    str     r0, [r3, #TWIM_EVENTS_STOPPED]
+    movs    r0, #1
+    str     r0, [r3, #TWIM_TASKS_STOP]
+    ldr     r2, =40000
+4:
+    ldr     r0, [r3, #TWIM_EVENTS_STOPPED]
+    cmp     r0, #0
+    bne     5f
+    subs    r2, r2, #1
+    bne     4b
+5:
+    orr     r0, r1, #0x100
+    bx      lr
+.Ltwd_ok:
+    movs    r0, #0
+    bx      lr
+
 /* ----------------------------------------------------------------------------
  * void hal_twim_init()
- * Initializes TWIM0 I2C master at 400 kHz using board_config SDA/SCL pins.
+ * Initializes TWIM0 I2C master at 100 kHz with S0D1 pull-up open-drain pins
+ * and 9-clock bus recovery if SDA is held low by a slave. Idempotent.
  * ---------------------------------------------------------------------------- */
     .global hal_twim_init
     .type hal_twim_init, %function
     .thumb_func
 hal_twim_init:
-    push    {r4-r5, lr}
-    ldr     r4, =board_config
-    ldrb    r0, [r4, #BCFG_I2C_SDA]
-    cmp     r0, #0xFF
-    beq     1f
-    /* Input pull-up S0D1 drive for I2C */
-    movs    r1, #3
-    bl      hal_gpio_cfg_in
-    ldrb    r0, [r4, #BCFG_I2C_SCL]
-    movs    r1, #3
-    bl      hal_gpio_cfg_in
+    push    {r4-r6, lr}
+    ldr     r0, =twim0_inited
+    ldr     r1, [r0]
+    cmp     r1, #0
+    bne     .Lti_done
 
-    ldr     r5, =NRF_TWIM0_BASE
+    ldr     r4, =board_config
+    ldrb    r5, [r4, #BCFG_I2C_SDA]
+    cmp     r5, #0xFF
+    beq     .Lti_done
+    ldrb    r6, [r4, #BCFG_I2C_SCL]
+    cmp     r6, #0xFF
+    beq     .Lti_done
+
+    ldr     r3, =NRF_TWIM0_BASE
     movs    r0, #0
-    str     r0, [r5, #TWIM_ENABLE]
-    ldrb    r0, [r4, #BCFG_I2C_SCL]; str r0, [r5, #TWIM_PSEL_SCL]
-    ldrb    r0, [r4, #BCFG_I2C_SDA]; str r0, [r5, #TWIM_PSEL_SDA]
-    ldr     r0, =TWIM_FREQ_400K
-    str     r0, [r5, #TWIM_FREQUENCY]
+    str     r0, [r3, #TWIM_ENABLE]
+
+    /* Configure SDA & SCL as S0D1 input + pull-up */
+    mov     r0, r5
+    ldr     r1, =PIN_CNF_I2C_S0D1
+    bl      _twim_cfg_pin
+    mov     r0, r6
+    ldr     r1, =PIN_CNF_I2C_S0D1
+    bl      _twim_cfg_pin
+
+    /* If SDA is stuck low, clock SCL 9 times in open-drain S0D1 to release bus */
+    mov     r0, r5
+    bl      hal_gpio_read
+    cmp     r0, #0
+    bne     .Lti_enable
+    mov     r0, r6
+    movs    r1, #1
+    bl      hal_gpio_write
+    mov     r0, r6
+    ldr     r1, =PIN_CNF_I2C_OUT_S0D1
+    bl      _twim_cfg_pin
+    movs    r4, #9
+.Lti_rec_lp:
+    mov     r0, r6; movs r1, #0; bl hal_gpio_write
+    movs    r2, #200
+1:  subs    r2, r2, #1; bne 1b
+    mov     r0, r6; movs r1, #1; bl hal_gpio_write
+    movs    r2, #200
+2:  subs    r2, r2, #1; bne 2b
+    subs    r4, r4, #1
+    bne     .Lti_rec_lp
+    mov     r0, r6
+    ldr     r1, =PIN_CNF_I2C_S0D1
+    bl      _twim_cfg_pin
+
+.Lti_enable:
+    ldr     r3, =NRF_TWIM0_BASE
+    str     r6, [r3, #TWIM_PSEL_SCL]
+    str     r5, [r3, #TWIM_PSEL_SDA]
+    ldr     r0, =TWIM_FREQ_100K
+    str     r0, [r3, #TWIM_FREQUENCY]
     movs    r0, #6                  /* Enable TWIM0 */
-    str     r0, [r5, #TWIM_ENABLE]
-1:
-    pop     {r4-r5, pc}
+    str     r0, [r3, #TWIM_ENABLE]
+    ldr     r0, =twim0_inited
+    movs    r1, #1
+    str     r1, [r0]
+.Lti_done:
+    pop     {r4-r6, pc}
+    .size hal_twim_init, . - hal_twim_init
 
 /* u32 hal_twim_write(u32 addr7, const u8 *buf, u32 len) -> 0=ok, 1=err */
     .global hal_twim_write
@@ -136,23 +268,176 @@ hal_twim_write:
     movs    r0, #1
     str     r0, [r3, #TWIM_TASKS_STARTTX]
 
-    ldr     r2, =100000
-2:
-    ldr     r0, [r3, #TWIM_EVENTS_STOPPED]
-    cmp     r0, #0
-    bne     .Ltw_ok
-    ldr     r0, [r3, #TWIM_EVENTS_ERROR]
+    bl      _twim_wait_done
     cmp     r0, #0
     bne     .Ltw_err
-    subs    r2, r2, #1
-    bne     2b
-.Ltw_err:
-    movs    r0, #1
-    str     r0, [r3, #TWIM_TASKS_STOP]
-    pop     {r4-r6, pc}
 .Ltw_ok:
     movs    r0, #0
     pop     {r4-r6, pc}
+.Ltw_err:
+    movs    r0, #1
+    pop     {r4-r6, pc}
+    .size hal_twim_write, . - hal_twim_write
+
+/* u32 hal_twim_read(u32 addr7, u8 *rx_buf, u32 rx_len) -> 0=ok, 1=err */
+    .global hal_twim_read
+    .type hal_twim_read, %function
+    .thumb_func
+hal_twim_read:
+    push    {r4-r7, lr}
+    mov     r4, r0                  /* addr7 */
+    mov     r5, r1                  /* rx_buf */
+    mov     r6, r2                  /* rx_len */
+    cmp     r6, #0
+    beq     .Ltr_ok
+    cmp     r6, #64
+    it      hi
+    movhi   r6, #64
+
+    ldr     r7, =twim_rx_bounce
+    ldr     r3, =NRF_TWIM0_BASE
+    str     r4, [r3, #TWIM_ADDRESS]
+    str     r7, [r3, #TWIM_RXD_PTR]
+    str     r6, [r3, #TWIM_RXD_MAXCNT]
+    mov     r0, #(1 << 12)          /* SHORTS: LASTRX_STOP */
+    str     r0, [r3, #TWIM_SHORTS]
+    movs    r0, #0
+    str     r0, [r3, #TWIM_EVENTS_STOPPED]
+    str     r0, [r3, #TWIM_EVENTS_ERROR]
+    movs    r0, #7
+    str     r0, [r3, #TWIM_ERRORSRC]
+    movs    r0, #1
+    str     r0, [r3, #TWIM_TASKS_STARTRX]
+
+    bl      _twim_wait_done
+    cmp     r0, #0
+    bne     .Ltr_err
+
+    movs    r0, #0
+1:
+    ldrb    r1, [r7, r0]
+    strb    r1, [r5, r0]
+    adds    r0, r0, #1
+    cmp     r0, r6
+    blo     1b
+.Ltr_ok:
+    movs    r0, #0
+    pop     {r4-r7, pc}
+.Ltr_err:
+    movs    r0, #1
+    pop     {r4-r7, pc}
+    .size hal_twim_read, . - hal_twim_read
+
+/* u32 hal_twim_write_read(u32 addr7=r0, const u8 *tx=r1, u32 tx_len=r2,
+ *                         u8 *rx=r3, [sp+0]=rx_len) -> 0=ok, 1=err */
+    .global hal_twim_write_read
+    .type hal_twim_write_read, %function
+    .thumb_func
+hal_twim_write_read:
+    push    {r4-r8, lr}             /* 24 bytes; rx_len at [sp, #24] */
+    mov     r4, r0                  /* addr7 */
+    mov     r5, r2                  /* tx_len */
+    mov     r6, r3                  /* rx_buf */
+    ldr     r7, [sp, #24]           /* rx_len */
+    cmp     r5, #0
+    beq     .Ltwr_err
+    cmp     r7, #0
+    beq     .Ltwr_err
+    cmp     r5, #144
+    it      hi
+    movhi   r5, #144
+    cmp     r7, #64
+    it      hi
+    movhi   r7, #64
+
+    /* Copy TX to EasyDMA RAM bounce */
+    ldr     r8, =disp_dma_buf
+    movs    r0, #0
+1:
+    ldrb    r2, [r1, r0]
+    strb    r2, [r8, r0]
+    adds    r0, r0, #1
+    cmp     r0, r5
+    blo     1b
+
+    ldr     r1, =twim_rx_bounce
+    ldr     r3, =NRF_TWIM0_BASE
+    str     r4, [r3, #TWIM_ADDRESS]
+    str     r8, [r3, #TWIM_TXD_PTR]
+    str     r5, [r3, #TWIM_TXD_MAXCNT]
+    str     r1, [r3, #TWIM_RXD_PTR]
+    str     r7, [r3, #TWIM_RXD_MAXCNT]
+    movw    r0, #((1 << 7) | (1 << 12)) /* SHORTS: LASTTX_STARTRX | LASTRX_STOP */
+    str     r0, [r3, #TWIM_SHORTS]
+    movs    r0, #0
+    str     r0, [r3, #TWIM_EVENTS_STOPPED]
+    str     r0, [r3, #TWIM_EVENTS_ERROR]
+    movs    r0, #7
+    str     r0, [r3, #TWIM_ERRORSRC]
+    movs    r0, #1
+    str     r0, [r3, #TWIM_TASKS_STARTTX]
+
+    bl      _twim_wait_done
+    cmp     r0, #0
+    bne     .Ltwr_err
+
+    ldr     r1, =twim_rx_bounce
+    movs    r0, #0
+2:
+    ldrb    r2, [r1, r0]
+    strb    r2, [r6, r0]
+    adds    r0, r0, #1
+    cmp     r0, r7
+    blo     2b
+    movs    r0, #0
+    pop     {r4-r8, pc}
+.Ltwr_err:
+    movs    r0, #1
+    pop     {r4-r8, pc}
+    .size hal_twim_write_read, . - hal_twim_write_read
+
+/* u32 hal_twim_probe(u32 addr7=r0) -> 0=ACK, 1=ANACK (absent), 2=stuck/timeout */
+    .global hal_twim_probe
+    .type hal_twim_probe, %function
+    .thumb_func
+hal_twim_probe:
+    push    {r4, lr}
+    mov     r4, r0
+    ldr     r1, =disp_dma_buf
+    movs    r0, #0
+    strb    r0, [r1, #0]
+    ldr     r3, =NRF_TWIM0_BASE
+    str     r4, [r3, #TWIM_ADDRESS]
+    str     r1, [r3, #TWIM_TXD_PTR]
+    movs    r0, #1
+    str     r0, [r3, #TWIM_TXD_MAXCNT]
+    mov     r0, #(1 << 9)           /* LASTTX_STOP */
+    str     r0, [r3, #TWIM_SHORTS]
+    movs    r0, #0
+    str     r0, [r3, #TWIM_EVENTS_STOPPED]
+    str     r0, [r3, #TWIM_EVENTS_ERROR]
+    movs    r0, #7
+    str     r0, [r3, #TWIM_ERRORSRC]
+    movs    r0, #1
+    str     r0, [r3, #TWIM_TASKS_STARTTX]
+
+    bl      _twim_wait_done
+    cmp     r0, #0
+    beq     .Ltp_ack
+    tst     r0, #0x200
+    bne     .Ltp_stuck
+    tst     r0, #0x02               /* ERRORSRC.ANACK = bit 1 */
+    bne     .Ltp_nack
+.Ltp_ack:
+    movs    r0, #0
+    pop     {r4, pc}
+.Ltp_nack:
+    movs    r0, #1
+    pop     {r4, pc}
+.Ltp_stuck:
+    movs    r0, #2
+    pop     {r4, pc}
+    .size hal_twim_probe, . - hal_twim_probe
 
 
 /* Internal: SPIM1 display SPI init & command helper */

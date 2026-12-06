@@ -62,6 +62,13 @@ g_rptr_screen_dirty:.space 1
 .Lstr_get_tstat:    .asciz "get time.status"
 .Lstr_get_scr:      .asciz "get screen"
 .Lstr_set_scr:      .asciz "set screen "
+.Lstr_sscan:        .asciz "sensor scan"
+.Lstr_sensors:      .asciz "sensors"
+.Lstr_slist:        .asciz "sensor list"
+.Lstr_telem:        .asciz "telemetry"
+.Lstr_no_i2c:       .asciz "no i2c sensors"
+.Lstr_batt_pfx:     .asciz "batt="
+.Lstr_mv_sfx:       .asciz "mV"
 .Lstr_scr_manual:   .asciz "manual"
 .Lstr_clk_set_ok:   .asciz "OK - clock set: "
 .Lstr_clk_back_err: .asciz "ERR: clock cannot go backwards"
@@ -1494,7 +1501,7 @@ mc_repeater_cli:
 .Lcli_chk_sscr:
     mov     a10, a3; mov a11, a4; movi a12, .Lstr_set_scr
     call8   cli_prefix
-    beqz    a10, .Lcli_unknown
+    beqz    a10, .Lcli_chk_sscan
     add     a8, a3, a10; sub a9, a4, a10
     beqz    a9, .Lcli_unknown
     l8ui    a11, a8, 0
@@ -1512,6 +1519,31 @@ mc_repeater_cli:
 2:  movi    a8, g_rptr_screen_mode;  s8i a10, a8, 0
     movi    a8, g_rptr_screen_dirty; movi a9, 1; s8i a9, a8, 0
     j       .Lcli_ret_ok
+
+.Lcli_chk_sscan:
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_sscan; call8 cli_eq
+    beqz    a10, .Lcli_chk_sensors
+    mov     a10, a5; mov a11, a6; movi a12, 0; movi a13, .Lstr_gt_sp; call8 cli_append_cstr
+    mov     a7, a10
+    movi    a8, hal_sensors_format_scan; beqz a8, 1f
+    add     a10, a5, a7; sub a11, a6, a7; callx8 a8
+    beqz    a10, 1f; add a2, a7, a10; retw.n
+1:  mov     a10, a5; mov a11, a6; mov a12, a7; movi a13, .Lstr_no_i2c; call8 cli_append_cstr
+    mov     a2, a10; retw.n
+
+.Lcli_chk_sensors:
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_sensors; call8 cli_eq; bnez a10, 1f
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_slist;   call8 cli_eq; bnez a10, 1f
+    mov     a10, a3; mov a11, a4; movi a12, .Lstr_telem;   call8 cli_eq; beqz a10, .Lcli_unknown
+1:  mov     a10, a5; mov a11, a6; movi a12, 0; movi a13, .Lstr_gt_sp; call8 cli_append_cstr
+    mov     a7, a10
+    movi    a8, hal_sensors_format_readings; beqz a8, 2f
+    mov     a10, a2; add a11, a5, a7; sub a12, a6, a7; callx8 a8
+    beqz    a10, 2f; add a2, a7, a10; retw.n
+2:  mov     a10, a5; mov a11, a6; mov a12, a7; movi a13, .Lstr_batt_pfx; call8 cli_append_cstr
+    mov     a12, a10; mov a10, a5; mov a11, a6; l16ui a13, a2, NODE_OFF_BATT_MV; call8 cli_append_u32
+    mov     a12, a10; mov a10, a5; mov a11, a6; movi a13, .Lstr_mv_sfx; call8 cli_append_cstr
+    mov     a2, a10; retw.n
 
 .Lcli_ret_ok:
     mov     a10, a5
@@ -1565,3 +1597,5 @@ mc_repeater_cli:
     .weak mc_timesync_set_mode
     .weak mc_timesync_get_clock_state
     .weak mc_timesync_set_key
+    .weak hal_sensors_format_scan
+    .weak hal_sensors_format_readings

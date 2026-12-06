@@ -1173,6 +1173,7 @@ mc_repeater_rx_admin_pkt:
     b       .Lrap_rq_send
 
 .Lrap_rq_telem:
+    .weak hal_sensors_poll_lpp
     movs    r0, #1;   strb r0, [r10, #4]
     movs    r0, #116; strb r0, [r10, #5]
     ldrh    r0, [r4, #NODE_OFF_BATT_MV]
@@ -1182,13 +1183,21 @@ mc_repeater_rx_admin_pkt:
     movs    r3, #8
     ldrb    r0, [r4, #NODE_OFF_TEMP_VALID]
     cmp     r0, #0
-    beq     .Lrap_rq_send
+    beq     1f
     movs    r0, #1;               strb r0, [r10, #8]
     movs    r0, #LPP_TEMPERATURE; strb r0, [r10, #9]
     ldrh    r0, [r4, #NODE_OFF_TEMP_DC]
     lsrs    r1, r0, #8;           strb r1, [r10, #10]
     strb    r0, [r10, #11]
     movs    r3, #12
+1:  ldr     r12, =hal_sensors_poll_lpp
+    cmp     r12, #0
+    beq     .Lrap_rq_send
+    adds    r0, r10, #4
+    movs    r1, #140
+    subs    r2, r3, #4
+    blx     r12
+    adds    r3, r0, #4
     b       .Lrap_rq_send
 
 .Lrap_rq_mcrs:

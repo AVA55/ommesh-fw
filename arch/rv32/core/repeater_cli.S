@@ -80,6 +80,13 @@ g_rptr_admin_acl:   .space (16 * 40)
 .Lcmd_get_tstat:    .asciz "get time.status"
 .Lcmd_get_scr:      .asciz "get screen"
 .Lcmd_set_scr:      .asciz "set screen "
+.Lcmd_sscan:        .asciz "sensor scan"
+.Lcmd_sensors:      .asciz "sensors"
+.Lcmd_slist:        .asciz "sensor list"
+.Lcmd_telem:        .asciz "telemetry"
+.Lstr_no_i2c:       .asciz "no i2c sensors"
+.Lstr_batt_pfx:     .asciz "batt="
+.Lstr_mv_sfx:       .asciz "mV"
 .Lstr_scr_manual:   .asciz "manual"
 .Lstr_clk_set_ok:   .asciz "OK - clock set: "
 .Lstr_clk_back_err: .asciz "ERR: clock cannot go backwards"
@@ -1318,7 +1325,7 @@ mc_repeater_cli:
 .Lchk_set_scr:
     la      a0, .Lcmd_set_scr
     call    .Lcli_prefix
-    beqz    a0, .Lcli_unknown
+    beqz    a0, .Lchk_sscan
     beqz    a2, .Lcli_unknown
     lbu     t0, 0(a1)
     li      t2, 0
@@ -1336,6 +1343,27 @@ mc_repeater_cli:
     la      t0, g_rptr_screen_dirty; li t1, 1; sb t1, 0(t0)
     la      a0, .Lstr_ok; call .Lcli_puts
     j       .Lcli_ret
+
+.Lchk_sscan:
+    la      a0, .Lcmd_sscan; call .Lcli_eq
+    beqz    a0, .Lchk_sensors
+    la      a0, .Lstr_prompt; call .Lcli_puts
+    la      t0, hal_sensors_format_scan; beqz t0, 1f
+    add     a0, s3, s4; sub a1, s5, s4; jalr ra, t0, 0
+    beqz    a0, 1f; add s4, s4, a0; j .Lcli_ret
+1:  la      a0, .Lstr_no_i2c; call .Lcli_puts; j .Lcli_ret
+
+.Lchk_sensors:
+    la      a0, .Lcmd_sensors; call .Lcli_eq; bnez a0, 1f
+    la      a0, .Lcmd_slist;   call .Lcli_eq; bnez a0, 1f
+    la      a0, .Lcmd_telem;   call .Lcli_eq; beqz a0, .Lcli_unknown
+1:  la      a0, .Lstr_prompt; call .Lcli_puts
+    la      t0, hal_sensors_format_readings; beqz t0, 2f
+    mv      a0, s0; add a1, s3, s4; sub a2, s5, s4; jalr ra, t0, 0
+    beqz    a0, 2f; add s4, s4, a0; j .Lcli_ret
+2:  la      a0, .Lstr_batt_pfx; call .Lcli_puts
+    lhu     a0, NODE_OFF_BATT_MV(s0); call .Lcli_put_u32
+    la      a0, .Lstr_mv_sfx; call .Lcli_puts; j .Lcli_ret
 
 .Lcli_out_range:
     la      a0, .Lstr_err_range
@@ -1389,3 +1417,5 @@ mc_repeater_cli:
 .weak mc_timesync_set_mode
 .weak mc_timesync_get_clock_state
 .weak mc_timesync_set_key
+.weak hal_sensors_format_scan
+.weak hal_sensors_format_readings

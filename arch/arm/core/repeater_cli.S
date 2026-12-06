@@ -8,6 +8,8 @@
     .weak mc_v119_cli_ext
     .weak mc_v119_pw_conflict
     .weak mc_timeserve_cli
+    .weak hal_sensors_format_scan
+    .weak hal_sensors_format_readings
 
     .bss
     .align 2
@@ -1127,10 +1129,11 @@ mc_repeater_cli:
     mov     r1, r6
     ldr     r2, =.Ls_cmd_set_scr
     bl      _cli_starts
-    cbz     r0, .Lcli_unknown
+    cbz     r0, .Lchk_sensor_scan
     add     r1, r5, r0
     sub     r2, r6, r0
-    cbz     r2, .Lcli_unknown
+    cmp     r2, #0
+    beq     .Lcli_unknown
     ldrb    r3, [r1, #0]
     movs    r0, #0
     cmp     r3, #'a'; beq 3f
@@ -1147,6 +1150,44 @@ mc_repeater_cli:
     ldr     r1, =g_rptr_screen_dirty; movs r0, #1; strb r0, [r1]
     ldr     r0, =.Ls_ok
     bl      _cli_puts
+    b       .Lcli_done
+
+    /* 25. "sensor scan" */
+.Lchk_sensor_scan:
+    mov     r0, r5; mov r1, r6; ldr r2, =.Ls_cmd_sscan; bl _cli_eq
+    cbz     r0, .Lchk_sensors
+    ldr     r0, =.Ls_gt; bl _cli_puts
+    ldr     r12, =hal_sensors_format_scan
+    cmp     r12, #0
+    beq     1f
+    add     r0, r8, r9
+    subs    r1, r10, r9
+    blx     r12
+    cbz     r0, 1f
+    add     r9, r9, r0
+    b       .Lcli_done
+1:  ldr     r0, =.Ls_no_i2c; bl _cli_puts
+    b       .Lcli_done
+
+    /* 26. "sensors" / "sensor list" / "telemetry" */
+.Lchk_sensors:
+    mov     r0, r5; mov r1, r6; ldr r2, =.Ls_cmd_sensors; bl _cli_eq; cbnz r0, 1f
+    mov     r0, r5; mov r1, r6; ldr r2, =.Ls_cmd_slist;   bl _cli_eq; cbnz r0, 1f
+    mov     r0, r5; mov r1, r6; ldr r2, =.Ls_cmd_telem;   bl _cli_eq; cmp  r0, #0; beq .Lcli_unknown
+1:  ldr     r0, =.Ls_gt; bl _cli_puts
+    ldr     r12, =hal_sensors_format_readings
+    cmp     r12, #0
+    beq     2f
+    mov     r0, r4
+    add     r1, r8, r9
+    subs    r2, r10, r9
+    blx     r12
+    cbz     r0, 2f
+    add     r9, r9, r0
+    b       .Lcli_done
+2:  ldr     r0, =.Ls_batt_pfx; bl _cli_puts
+    ldrh    r0, [r4, #NODE_OFF_BATT_MV]; bl _cli_put_u32
+    ldr     r0, =.Ls_mv_sfx; bl _cli_puts
     b       .Lcli_done
 
 .Lcli_unknown:
@@ -1194,6 +1235,13 @@ mc_repeater_cli:
 .Ls_cmd_get_tstat:  .asciz "get time.status"
 .Ls_cmd_get_scr:    .asciz "get screen"
 .Ls_cmd_set_scr:    .asciz "set screen "
+.Ls_cmd_sscan:      .asciz "sensor scan"
+.Ls_cmd_sensors:    .asciz "sensors"
+.Ls_cmd_slist:      .asciz "sensor list"
+.Ls_cmd_telem:      .asciz "telemetry"
+.Ls_no_i2c:         .asciz "no i2c sensors"
+.Ls_batt_pfx:       .asciz "batt="
+.Ls_mv_sfx:         .asciz "mV"
 .Ls_manual:         .asciz "manual"
 .Ls_ts_asking:      .asciz "OK - asking gateway"
 .Ls_ts_nogw:        .asciz "Error: no gateway heard yet"

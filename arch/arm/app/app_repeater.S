@@ -179,28 +179,13 @@ _rptr_telemetry_step:
     movne   r5, r0
 .Lrt_no_temp:
 
-    /* Decode onboard I2C sensor snapshots & RTC calendar if present */
-    ldr     r0, =g_sensor_raw
-    movw    r1, #0x2260
-    movw    r2, #0x4523
-    add     r3, sp, #8
-    bl      mc_sensor_decode_ina226
+    /* Poll live I2C sensors into CayenneLPP channels 2+ (BMP280, INA219, etc.) */
+    ldr     r0, =g_telem_buf
+    movs    r1, #128
+    mov     r2, r5
+    bl      hal_sensors_poll_lpp
+    mov     r5, r0
 
-    ldr     r0, =g_sensor_raw + 12
-    ldr     r1, =g_sensor_raw + 40
-    add     r2, sp, #8
-    bl      mc_sensor_decode_bme280
-
-    ldr     r0, =g_sensor_raw
-    movs    r1, #0x80               /* OSF/EOSC guarded when unset */
-    movs    r2, #0x80
-    add     r3, sp, #8
-    bl      mc_sensor_decode_ds3231
-    cmp     r0, #0
-    beq     1f
-    ldr     r0, [sp, #8]
-    str     r0, [r4, #NODE_OFF_RTC_SEC]
-1:
     /* If fresh coherent GPS UTC available, keep NodeState lat/lon/rtc_sec synced */
     bl      hal_millis
     mov     r1, r0
@@ -418,13 +403,19 @@ _rptr_dispatch_frame:
     b       .Ldf_send
 
 .Ldf_chk_ble:
-    /* BLE OTA / ATT / SMP tunnel frames (0xB0 = ATT, 0xB1 = SMP) when BLE window active */
-    bl      hal_millis
+    /* BLE OTA / ATT / SMP tunnel frames (0xB0 = ATT, 0xB1 = SMP) when BLE active */
     ldr     r1, =g_ble_ota_until
     ldr     r1, [r1]
+    cmp     r1, #0
+    beq     .Ldf_chk_ble_cli
+    adds    r2, r1, #1
+    beq     1f
+    push    {r1, r2}
+    bl      hal_millis
+    pop     {r1, r2}
     cmp     r0, r1
-    bhs     .Ldf_err
-    cmp     r7, #0xB0
+    bhs     .Ldf_chk_ble_cli
+1:  cmp     r7, #0xB0
     bne     .Ldf_chk_smp
     movw    r0, #251
     str     r0, [sp, #0]
@@ -437,7 +428,7 @@ _rptr_dispatch_frame:
 
 .Ldf_chk_smp:
     cmp     r7, #0xB1
-    bne     .Ldf_err
+    bne     .Ldf_chk_ble_cli
     bl      hal_millis
     mov     r1, r0                  /* now_ms */
     adds    r0, r5, #3
@@ -448,6 +439,31 @@ _rptr_dispatch_frame:
     adds    r2, r4, #4
     subs    r3, r6, #1
     bl      mc_ble_handle_smp
+    b       .Ldf_send
+
+.Ldf_chk_ble_cli:
+    /* Text CLI over BLE NUS: printable ASCII frames dispatch to mc_repeater_cli */
+    ldr     r2, =g_rptr_reply_link
+    ldr     r2, [r2]
+    cmp     r2, #0
+    beq     .Ldf_err
+    cmp     r7, #0x20
+    blo     .Ldf_err
+    cmp     r7, #0x7E
+    bhi     .Ldf_err
+    movs    r0, #238
+    str     r0, [sp, #0]
+    ldr     r0, =g_node_state
+    adds    r1, r4, #3
+    mov     r2, r6
+    adds    r3, r5, #3
+    bl      mc_repeater_cli
+    cmp     r0, #0
+    beq     .Ldf_done
+    /* Append CRLF for BLE UART terminal readability */
+    adds    r1, r5, #3
+    movs    r2, #'\r'; strb r2, [r1, r0]; adds r0, r0, #1
+    movs    r2, #'\n'; strb r2, [r1, r0]; adds r0, r0, #1
     b       .Ldf_send
 
 .Ldf_err:
@@ -796,6 +812,8 @@ app_main:
     strb    r1, [r4, #NODE_OFF_TEMP_VALID]
 .Lrptr_boot_notemp:
     bl      hal_display_init
+    mov     r0, r4
+    bl      hal_sensors_init
     ldr     r0, =.Ls_disp_rptr
     movs    r1, #13
     bl      hal_display_status
@@ -861,6 +879,22 @@ app_main:
     ldr     r0, =g_pkt
     bl      _app_tx_packet
 
+    /* Start BLE peripheral at boot if SoftDevice S140 is present (always ready for CLI/OTA) */
+    sub     sp, sp, #8
+    movs    r0, #0
+    str     r0, [sp, #0]            /* is_ota = 0 ("MeshCore-<node_name>") */
+    add     r0, r4, #NODE_OFF_NAME
+    ldr     r1, =123456
+    movs    r2, #0
+    movs    r3, #0
+    bl      sd_ble_start
+    add     sp, sp, #8
+    cmp     r0, #0
+    beq     1f
+    ldr     r1, =g_ble_ota_until
+    mvn     r0, #0                  /* 0xFFFFFFFF = persistent always-on until "ble off" */
+    str     r0, [r1]
+1:
     bl      hal_millis
     ldr     r1, =g_last_sec_ms; str r0, [r1]
     ldr     r1, =g_last_adv_ms; str r0, [r1]
@@ -874,11 +908,13 @@ app_main:
     mov     r6, r0
     str     r6, [r4, #NODE_OFF_UPTIME_MS]
 
-    /* Poll BLE OTA window if active; auto-close when 300s window expires */
+    /* Poll BLE if active (0=off, 0xFFFFFFFF=always-on, else timed window) */
     ldr     r1, =g_ble_ota_until
     ldr     r2, [r1]
     cmp     r2, #0
     beq     .Lrptr_after_ble
+    adds    r3, r2, #1
+    beq     1f
     subs    r3, r2, r6
     cmp     r3, #0
     bgt     1f
@@ -1231,17 +1267,18 @@ app_main:
     b       .Lrptr_poll_cli
 
 .Lrptr_chk_room_cli:
-    /* Check "fw ble" (6B) and "fw confirm" (10B) */
+    /* Check BLE commands: "fw ble" (6B), "ble" (3B), "ble on" (6B), "ble off" (7B), "ble status" (10B) */
     cmp     r7, #6
-    bne     1f
+    bne     .Lrc_chk_ble3
     ldr     r0, [r1, #0]
     ldr     r2, =0x62207766         /* "fw b" */
     cmp     r0, r2
-    bne     1f
+    bne     .Lrc_chk_ble_on
     ldrh    r0, [r1, #4]
     movw    r2, #0x656C             /* "le" */
     cmp     r0, r2
-    bne     1f
+    bne     .Lrc_chk_ble_on
+.Lrc_do_ble300:
     sub     sp, sp, #8
     movs    r0, #1; str r0, [sp, #0]
     add     r0, r4, #NODE_OFF_NAME
@@ -1255,7 +1292,91 @@ app_main:
     ldr     r1, =g_ble_ota_until
     str     r0, [r1]
     ldr     r0, =.Ls_ble_open
+    movs    r1, #25
+    bl      hal_serial_write
+    b       .Lrptr_chk_reboot
+
+.Lrc_chk_ble_on:
+    ldr     r0, [r1, #0]
+    ldr     r2, =0x20656C62         /* "ble " */
+    cmp     r0, r2
+    bne     .Lrc_chk_ble3
+    ldrh    r0, [r1, #4]
+    movw    r2, #0x6E6F             /* "on" */
+    cmp     r0, r2
+    bne     .Lrc_chk_ble3
+    sub     sp, sp, #8
+    movs    r0, #0; str r0, [sp, #0]
+    add     r0, r4, #NODE_OFF_NAME
+    ldr     r1, =123456
+    movs    r2, #0
+    movs    r3, #0
+    bl      sd_ble_start
+    add     sp, sp, #8
+    ldr     r1, =g_ble_ota_until
+    mvn     r0, #0
+    str     r0, [r1]
+    ldr     r0, =.Ls_ble_on
     movs    r1, #24
+    bl      hal_serial_write
+    b       .Lrptr_chk_reboot
+
+.Lrc_chk_ble3:
+    cmp     r7, #3
+    bne     .Lrc_chk_ble_off
+    ldrb    r0, [r1, #0]; cmp r0, #'b'; bne .Lrc_chk_ble_off
+    ldrb    r0, [r1, #1]; cmp r0, #'l'; bne .Lrc_chk_ble_off
+    ldrb    r0, [r1, #2]; cmp r0, #'e'; beq .Lrc_do_ble300
+
+.Lrc_chk_ble_off:
+    cmp     r7, #7
+    bne     .Lrc_chk_ble_st
+    ldr     r0, [r1, #0]
+    ldr     r2, =0x20656C62         /* "ble " */
+    cmp     r0, r2
+    bne     .Lrc_chk_ble_st
+    ldrb    r0, [r1, #4]; cmp r0, #'o'; bne .Lrc_chk_ble_st
+    ldrb    r0, [r1, #5]; cmp r0, #'f'; bne .Lrc_chk_ble_st
+    ldrb    r0, [r1, #6]; cmp r0, #'f'; bne .Lrc_chk_ble_st
+    ldr     r1, =g_ble_ota_until
+    movs    r0, #0
+    str     r0, [r1]
+    bl      sd_ble_stop
+    ldr     r0, =.Ls_ble_off
+    movs    r1, #12
+    bl      hal_serial_write
+    b       .Lrptr_chk_reboot
+
+.Lrc_chk_ble_st:
+    cmp     r7, #10
+    bne     1f
+    ldr     r0, [r1, #0]
+    ldr     r2, =0x20656C62         /* "ble " */
+    cmp     r0, r2
+    bne     1f
+    ldr     r0, [r1, #4]
+    ldr     r2, =0x74617473         /* "stat" */
+    cmp     r0, r2
+    bne     1f
+    ldr     r0, =g_ble_ota_until
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     .Lrc_bst_off
+    bl      sd_ble_is_connected
+    cmp     r0, #0
+    bne     .Lrc_bst_conn
+    ldr     r0, =.Ls_ble_st_adv
+    movs    r1, #35
+    bl      hal_serial_write
+    b       .Lrptr_chk_reboot
+.Lrc_bst_conn:
+    ldr     r0, =.Ls_ble_st_conn
+    movs    r1, #33
+    bl      hal_serial_write
+    b       .Lrptr_chk_reboot
+.Lrc_bst_off:
+    ldr     r0, =.Ls_ble_st_off
+    movs    r1, #11
     bl      hal_serial_write
     b       .Lrptr_chk_reboot
 1:
@@ -1268,7 +1389,7 @@ app_main:
     ldr     r0, =g_fw_st
     bl      mc_fwstate_confirm
     ldr     r0, =.Ls_fw_conf
-    movs    r1, #14
+    movs    r1, #15
     bl      hal_serial_write
     b       .Lrptr_chk_reboot
 2:
@@ -1359,6 +1480,11 @@ app_main:
 .Ls_disp_rptr:   .asciz "MeshCore Rptr"
 .Ls_ver_rptr:    .asciz "ommesh-fw 1"
 .Ls_banner_rptr: .ascii "ommesh-fw 1 Repeater\r\n"
-.Ls_ble_open:    .ascii "OK BLE 300s PIN: 123456\n"
-.Ls_fw_conf:     .ascii "OK FW CONFIRM\n"
+.Ls_ble_open:    .ascii "OK BLE 300s PIN: 123456\r\n"
+.Ls_ble_on:      .ascii "OK BLE ON  PIN: 123456\r\n"
+.Ls_ble_off:     .ascii "OK BLE OFF\r\n"
+.Ls_ble_st_adv:  .ascii "> ble=on (advertising) pin=123456\r\n"
+.Ls_ble_st_conn: .ascii "> ble=on (connected) pin=123456\r\n"
+.Ls_ble_st_off:  .ascii "> ble=off\r\n"
+.Ls_fw_conf:     .ascii "OK FW CONFIRM\r\n"
 .Ls_crlf:        .ascii "\r\n"

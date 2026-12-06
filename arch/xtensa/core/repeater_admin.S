@@ -924,6 +924,7 @@ mc_repeater_rx_admin_pkt:
     j       .Lxrap_rq_send
 
 .Lxrap_rq_tl:
+    .weak hal_sensors_poll_lpp
     movi    a9, 1;           s8i a9, a8, 4
     movi    a9, LPP_VOLTAGE; s8i a9, a8, 5
     l16ui   a10, a2, NODE_OFF_BATT_MV; addi a10, a10, 5; movi a11, 10; call8 xt_udiv32
@@ -933,7 +934,7 @@ mc_repeater_rx_admin_pkt:
     movi    a9, NODE_OFF_TEMP_VALID
     add     a9, a2, a9
     l8ui    a9, a9, 0
-    beqz    a9, .Lxrap_rq_send
+    beqz    a9, 1f
     movi    a9, 1;               s8i a9, a8, 8
     movi    a9, LPP_TEMPERATURE; s8i a9, a8, 9
     movi    a9, NODE_OFF_TEMP_DC
@@ -941,6 +942,13 @@ mc_repeater_rx_admin_pkt:
     l16ui   a10, a9, 0
     extui   a9, a10, 8, 8; s8i a9, a8, 10; s8i a10, a8, 11
     movi    a6, 12
+1:  movi    a9, hal_sensors_poll_lpp
+    beqz    a9, .Lxrap_rq_send
+    addi    a10, a8, 4
+    movi    a11, 140
+    addi    a12, a6, -4
+    callx8  a9
+    addi    a6, a10, 4
     j       .Lxrap_rq_send
 
 .Lxrap_rq_mcrs:

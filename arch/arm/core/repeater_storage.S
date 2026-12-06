@@ -29,6 +29,10 @@
 .Lrpk_time_beacons: .asciz "time_beacons="
 .Lrpk_time_server:  .asciz "time_server="
 .Lrpk_screen:       .asciz "screen="
+.Lrpk_lat:          .asciz "lat="
+.Lrpk_lon:          .asciz "lon="
+.Lrpk_adc_mult:     .asciz "adc_mult="
+.Lrpk_adv_loc:      .asciz "advert_loc_policy="
 
 /* ============================================================================
  * Read-Only MCRS Repeater Blob Loader (DATA_REGION: 0xDA000 / QSPI / meshcore)
@@ -247,6 +251,10 @@ mc_repeater_load_mcrs_flash:
     ldr     r1, =.Lrpk_time_beacons; bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tbeac
     ldr     r1, =.Lrpk_time_server;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_tsrv
     ldr     r1, =.Lrpk_screen;    bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_screen
+    ldr     r1, =.Lrpk_lat;       bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_lat
+    ldr     r1, =.Lrpk_lon;       bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_lon
+    ldr     r1, =.Lrpk_adc_mult;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_adcm
+    ldr     r1, =.Lrpk_adv_loc;   bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_aloc
     b       .Lrml_next
 
 .Lrpk_do_name:
@@ -351,7 +359,8 @@ mc_repeater_load_mcrs_flash:
 .Lrpk_do_tsrv:
     mov     r1, #0
 2:  ldrb    r2, [r0, r1]; cbz r2, 3f; adds r1, r1, #1; cmp r1, #63; blo 2b
-3:  cbz     r1, .Lrml_next
+3:  cmp     r1, #0
+    beq     .Lrml_next
     ldr     r12, =mc_timeserve_set_server; cmp r12, #0; beq .Lrml_next
     blx     r12; b .Lrml_next
 .Lrpk_do_screen:
@@ -359,6 +368,27 @@ mc_repeater_load_mcrs_flash:
     cmp     r0, #2; it hi; movhi r0, #0
     ldr     r1, =g_rptr_screen_mode; strb r0, [r1]
     ldr     r1, =g_rptr_screen_dirty; movs r0, #1; strb r0, [r1]
+    b       .Lrml_next
+.Lrpk_do_lat:
+    movs    r2, #0
+    ldrb    r3, [r0]; cmp r3, #'-'; bne 1f; movs r2, #1; adds r0, r0, #1
+1:  push    {r2, r3}; ldr r1, =1000000; bl _rpk_scaled; pop {r2, r3}
+    cbz     r2, 2f; rsbs r0, r0, #0
+2:  str     r0, [r4, #NODE_OFF_LAT]; b .Lrml_next
+.Lrpk_do_lon:
+    movs    r2, #0
+    ldrb    r3, [r0]; cmp r3, #'-'; bne 1f; movs r2, #1; adds r0, r0, #1
+1:  push    {r2, r3}; ldr r1, =1000000; bl _rpk_scaled; pop {r2, r3}
+    cbz     r2, 2f; rsbs r0, r0, #0
+2:  str     r0, [r4, #NODE_OFF_LON]; b .Lrml_next
+.Lrpk_do_adcm:
+    movw    r1, #1000; bl _rpk_scaled
+    movw    r1, #10000; cmp r0, r1; bhi .Lrml_next
+    strh    r0, [r4, #NODE_OFF_ADC_MULT_X1000]; b .Lrml_next
+.Lrpk_do_aloc:
+    movs    r1, #1; bl _rpk_scaled
+    cmp     r0, #2; bhi .Lrml_next
+    strb    r0, [r4, #NODE_OFF_ADVERT_LOC_POLICY]
 
 .Lrml_next:
     mov     r9, r11

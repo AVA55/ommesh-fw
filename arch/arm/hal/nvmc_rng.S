@@ -386,12 +386,21 @@ hal_read_batt_mv:
     movs    r1, #0
     bl      hal_gpio_write
 9:
+    .weak   g_node_state
     ldr     r0, =saadc_sample_buf
     ldrsh   r0, [r0]
     cmp     r0, #0
     it      lt
     movlt   r0, #0
     ldrh    r1, [r4, #BCFG_BATT_MV_X1000]
+    ldr     r2, =g_node_state
+    cmp     r2, #0
+    beq     10f
+    ldrh    r3, [r2, #NODE_OFF_ADC_MULT_X1000]
+    cmp     r3, #0
+    it      ne
+    movne   r1, r3
+10:
     mul     r0, r0, r1
     movw    r1, #1000
     udiv    r0, r0, r1
