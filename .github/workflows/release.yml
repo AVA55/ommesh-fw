@@ -3,16 +3,17 @@ name: Release Firmware
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: "Release version (e.g. 1, 2-dev.1, 2)"
-        required: true
       channel:
-        description: "Release channel: dev (prerelease) or stable (latest)"
+        description: "Release channel: dev (tag D<N>, prerelease) or stable (tag S<N> or version, latest)"
         type: choice
         options: [dev, stable]
         default: dev
       counter:
-        description: "Monotonic build counter (leave empty for last + 1; e.g. 300)"
+        description: "Build number N (leave empty for last + 1; e.g. 1 -> tag D1)"
+        required: false
+        default: ""
+      version:
+        description: "Optional custom version/tag override (leave empty for D<N> on dev, S<N> on stable)"
         required: false
         default: ""
       allow_unchanged:
@@ -35,9 +36,13 @@ concurrency:
 env:
   MCFW_RELEASE_ROOT: 7da3cdc4aca52140a5e650646d58df737625536027bd16e78fa50f1b88a012ea
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build-and-sign:
-    name: Clean Build, Verify & Sign (${{ inputs.version }}, ${{ inputs.channel }})
+    name: Clean Build, Verify & Sign (${{ inputs.channel }})
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2
@@ -70,19 +75,9 @@ jobs:
         id: counter
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_VERSION: ${{ inputs.version }}
           INPUT_COUNTER: ${{ inputs.counter }}
         run: |
           set -euo pipefail
-          [[ "$INPUT_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.+-]*$ ]] || {
-            echo "::error::Invalid version '$INPUT_VERSION': letters, digits, '.', '+' and '-' only"
-            exit 1
-          }
-          full_ver="ommesh-fw $INPUT_VERSION"
-          if [[ "${#full_ver}" -gt 31 ]]; then
-            echo "::error::Version string '$full_ver' exceeds 31 bytes"
-            exit 1
-          fi
           python3 tools/release_ops.py check-counter \
             --repo "${{ github.repository }}" \
             --counter "$INPUT_COUNTER" \
@@ -91,12 +86,34 @@ jobs:
 
       - name: Compute release metadata
         id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
         run: |
           set -euo pipefail
-          ver="${{ inputs.version }}"
           ctr="${{ steps.counter.outputs.counter }}"
-          ch="${{ inputs.channel }}"
-          tag="v${ver}-r${ctr}"
+          ch="$INPUT_CHANNEL"
+          if [[ -n "$INPUT_VERSION" ]]; then
+            ver="$INPUT_VERSION"
+          elif [[ "$ch" == "dev" ]]; then
+            ver="D${ctr}"
+          else
+            ver="S${ctr}"
+          fi
+          [[ "$ver" =~ ^[0-9A-Za-z][0-9A-Za-z.+-]*$ ]] || {
+            echo "::error::Invalid version '$ver': letters, digits, '.', '+' and '-' only"
+            exit 1
+          }
+          full_ver="ommesh-fw $ver"
+          if [[ "${#full_ver}" -gt 31 ]]; then
+            echo "::error::Version string '$full_ver' exceeds 31 bytes"
+            exit 1
+          fi
+          if [[ "$ver" =~ ^[DS][0-9]+$ ]]; then
+            tag="$ver"
+          else
+            tag="v${ver}-r${ctr}"
+          fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "channel=$ch" >> "$GITHUB_OUTPUT"
           echo "tag_name=$tag" >> "$GITHUB_OUTPUT"

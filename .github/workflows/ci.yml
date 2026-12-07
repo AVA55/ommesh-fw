@@ -17,6 +17,10 @@ concurrency:
 env:
   CI_IMAGE: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   verify:
     name: Verify (QEMU + Purity + 20 Binaries + Delta Forecast)

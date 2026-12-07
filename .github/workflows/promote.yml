@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Dev release tag to promote (e.g. v2-dev.1-r12)"
+        description: "Dev release tag to promote (e.g. D1, D12)"
         required: true
       version:
-        description: "Stable version name (optional; defaults to dev version without -dev.N)"
+        description: "Stable version/tag (optional; defaults to S<N>)"
         required: false
         default: ""
 
@@ -24,6 +24,10 @@ concurrency:
 
 env:
   MCFW_RELEASE_ROOT: 7da3cdc4aca52140a5e650646d58df737625536027bd16e78fa50f1b88a012ea
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   promote:

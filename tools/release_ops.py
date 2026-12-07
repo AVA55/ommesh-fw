@@ -26,7 +26,15 @@ import ota_sign  # noqa: E402
 import package_release  # noqa: E402
 import toolchain  # noqa: E402
 
-COUNTER_TAG_RE = re.compile(r"-r(\d+)$")
+COUNTER_TAG_RE = re.compile(r"(?:-r(\d+)|^[DSv]?(\d+))$")
+
+
+def _parse_tag_counter(tag: str) -> int | None:
+    m = COUNTER_TAG_RE.search(tag)
+    if not m:
+        return None
+    raw = m.group(1) or m.group(2)
+    return int(raw) if raw else None
 
 
 def _sha256_file(p: Path) -> str:
@@ -70,9 +78,9 @@ def _list_signed_releases(repo: str | None, limit: int = 30) -> list[dict]:
         return []
     out = []
     for r in rels:
-        m = COUNTER_TAG_RE.search(r["tagName"])
-        if m:
-            r["counter"] = int(m.group(1))
+        ctr = _parse_tag_counter(r["tagName"])
+        if ctr is not None:
+            r["counter"] = ctr
             out.append(r)
     return out
 
@@ -339,12 +347,17 @@ def cmd_promote(args: argparse.Namespace) -> int:
         first_env, _ = ota_sign._open_mcfw(dev_mcfws[0])
         counter = first_env.manifest.counter
         dev_version = first_env.manifest.version
-        stable_version = args.version.strip() if args.version else re.sub(r"-dev\.\d+$", "", dev_version)
+        if args.version and args.version.strip():
+            stable_version = args.version.strip()
+        elif re.match(r"^D(\d+)$", dev_version):
+            stable_version = f"S{counter}"
+        else:
+            stable_version = re.sub(r"-dev\.\d+$", "", dev_version)
         if not stable_version or stable_version == dev_version:
             raise ValueError(
                 f"Stable version '{stable_version}' matches dev version '{dev_version}' — pass --version explicitly"
             )
-        stable_tag = f"v{stable_version}-r{counter}"
+        stable_tag = stable_version if re.match(r"^[SR]?\d+$", stable_version) else f"v{stable_version}-r{counter}"
 
         # Re-sign every .mcfw for channel=stable with the exact same image bytes & counter
         staged: list[Path] = []
