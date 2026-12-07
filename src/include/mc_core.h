@@ -155,9 +155,9 @@ _Static_assert(sizeof(NodeState)                       == NODE_STRUCT_SIZE,     
 
 /* Crypto (ASM) */
 void mc_sha256(const u8 *data, u32 len, u8 *out32);
-void mc_sha256_init(u8 *ctx108);
-void mc_sha256_update(u8 *ctx108, const u8 *data, u32 len);
-void mc_sha256_final(u8 *ctx108, u8 *out32);
+void mc_sha256_init(void *ctx);
+void mc_sha256_update(void *ctx, const u8 *data, u32 len);
+void mc_sha256_final(void *ctx, u8 *out32);
 void mc_hmac_sha256(const u8 *key, u32 key_len, const u8 *msg, u32 msg_len, u8 *out, u32 out_len);
 u32  mc_encrypt_then_mac(const u8 *secret32, u8 *dest, const u8 *src, u32 src_len);
 i32  mc_mac_then_decrypt(const u8 *secret32, u8 *dest, const u8 *src, u32 src_len);
