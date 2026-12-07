@@ -81,7 +81,7 @@ def _emu_sources(arch: str, role: str) -> list[str]:
         "tests/emu_hal.c",
     ]
     if role == "repeater":
-        common.append(f"arch/{arch}/hal/i2c_sensors.S")
+        common.append(str(toolchain.resolve_module_source(arch, "hal", "i2c_sensors").relative_to(ROOT).as_posix()))
         common.append("tests/emu_repeater.c")
     elif role == "companion":
         common.append("tests/emu_companion.c")
