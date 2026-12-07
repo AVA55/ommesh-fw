@@ -1,0 +1,1237 @@
+/* ============================================================================
+ * MeshCore Freestanding C — Unified Wi-Fi Runtime Coordinator
+ * Replaces arch/{arm,rv32,xtensa}/net/wifi_runtime.S.
+ * Connects optional .weak hal_wifi_* <-> wifi_mac <-> net_ip <-> net_tcp <-> wifi_apps.
+ * ============================================================================ */
+#include "mc_core.h"
+#include "mc_net.h"
+
+/* Optional weak HAL / app symbols */
+extern void hal_wifi_read_mac(u8 *mac6)                __attribute__((weak));
+extern i32  hal_wifi_init(const u8 *mac6)              __attribute__((weak));
+extern void hal_wifi_set_channel(u32 ch)               __attribute__((weak));
+extern void hal_wifi_set_bssid(const u8 *bssid6)       __attribute__((weak));
+extern u32  hal_wifi_poll_rx(u8 *out, u32 cap)         __attribute__((weak));
+extern i32  hal_wifi_tx_raw(const u8 *frame, u32 len)  __attribute__((weak));
+extern void hal_wifi_deinit(void)                      __attribute__((weak));
+extern void hal_wifi_rf_sleep(void)                    __attribute__((weak));
+extern void hal_wifi_rf_wake(u32 ch)                   __attribute__((weak));
+extern void hal_wifi_diag(u32 *out6)                   __attribute__((weak));
+extern void hal_delay_ms(u32 ms)                       __attribute__((weak));
+extern void hal_esp_ota_select_slot(u32 slot, u32 st)  __attribute__((weak));
+extern u32  mc_ota_dispatch_active(u8 req, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
+extern u32  mc_mcrs_handle_cmd(void *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
+extern void mc_timesync_note_set(void *node, u32 trust) __attribute__((weak));
+
+extern NodeState g_node_state        __attribute__((weak));
+extern u8        g_rptr_mqtt_iata[]  __attribute__((weak));
+extern u32       g_rptr_mqtt_brokers __attribute__((weak));
+extern u32       g_board_cfg[]       __attribute__((weak));
+extern PowerSaveState g_ps_state     __attribute__((weak));
+extern u32       g_s3_ble_running    __attribute__((weak));
+extern u32       g_esp_booted_slot   __attribute__((weak));
+
+/* Exported Wi-Fi runtime state */
+WifiMacState g_wifi_mac;
+NetState     g_wifi_net;
+WifiAppState g_wifi_app;
+u32          g_wifi_rx_cnt;
+u32          g_wifi_tx_cnt;
+u32          g_wifi_mqtt_pub_cnt;
+
+/* Internal packet buffers & FSM state */
+static u8  g_wifi_rx802[1600]  __attribute__((aligned(4)));
+static u8  g_wifi_tx802[1600]  __attribute__((aligned(4)));
+static u8  g_wifi_eth_rx[1536] __attribute__((aligned(4)));
+static u8  g_wifi_eth_tx[1536] __attribute__((aligned(4)));
+static u8  g_wifi_app_rx[1536] __attribute__((aligned(4)));
+static u8  g_wifi_app_tx[1280] __attribute__((aligned(4)));
+
+static u32        g_wifi_active;
+static u32        g_wifi_eth_cnt;
+static u32        g_wifi_scan_ms;
+static u32        g_wifi_scan_ch;
+static NodeState *g_wifi_node_ptr;
+static u32        g_wifi_dns_ms;
+static u32        g_wifi_sntp_applied;
+static u32        g_wifi_sntp_ms;
+static u32        g_wifi_hs_tries;
+
+/* MQTT Observer FSM + Stop-and-Wait TCP ARQ + 8-slot LoRa packet queue */
+static u32 g_wifi_mqtt_ms;
+static u32 g_wifi_mqtt_st;
+static u32 g_wifi_mqtt_sk;
+static u32 g_wifi_mqtt_rx_ms;
+static u32 g_wifi_mqtt_conn_ms;
+static u32 g_wifi_mqtt_st_ms;
+static u32 g_wifi_mqtt_tx_ms;
+static u32 g_wifi_mqtt_backoff;
+static u32 g_wifi_mqtt_pkt_id;
+static u32 g_wifi_mqtt_st_due;
+static i32 g_wifi_mqtt_nf;
+static u32 g_wifi_mqtt_rtx_len;
+static u32 g_wifi_mqtt_rtx_seq;
+static u32 g_wifi_mqtt_rtx_try;
+static u32 g_wifi_mqtt_syn_fails;
+static u8  g_wifi_mqtt_rtx[1280];
+static u8  g_wifi_mqtt_topic[96];
+static u8  g_wifi_mqtt_json[1152];
+
+typedef struct {
+    u16 len;
+    u16 _pad;
+    u32 meta;
+    u8  raw[256];
+} MqttQueueSlot;
+
+static u32           g_mqtt_q_head;
+static u32           g_mqtt_q_tail;
+static MqttQueueSlot g_mqtt_q[8];
+
+static u8  g_wifi_cid_buf[24];
+static u8  g_wifi_usr_buf[72];
+
+/* Modem-sleep state (active only when hal_wifi_rf_sleep is linked) */
+static u32 g_wifi_ps_en;
+static u32 g_wifi_ps_asleep;
+static u32 g_wifi_ps_ms;
+static u32 g_wifi_ps_cnt;
+
+/* TimeFetch & TCP :5000 Companion stream state */
+static u8  g_wifi_tf_rx[512];
+static u8  g_wifi_tf_host[64];
+static u8  g_wifi_comp_rx[512];
+static u32 g_wifi_comp_rx_len;
+static u32 g_wifi_tcp_ota_until;
+
+static const char k_om_host[]   = "nw.ommesh.ru";
+static const char k_hex_upper[] = "0123456789ABCDEF";
+static const char k_fw_brand[]  = "ommesh-fw";
+static const char k_fw_ver[]    = "ommesh-fw 1-rs";
+
+static void wrt_tx_raw(const u8 *frame, u32 len) {
+    i32 (*fn)(const u8 *, u32) = (i32 (*)(const u8 *, u32))mc_weak_ptr(hal_wifi_tx_raw);
+    if (fn && len > 0u) fn(frame, len);
+}
+
+static void wrt_wrap_and_tx(const u8 *eth, u32 eth_len) {
+    if (eth_len == 0u) return;
+    u32 wlen = mc_wifi_wrap_data(&g_wifi_mac, eth, eth_len, g_wifi_tx802, sizeof(g_wifi_tx802));
+    if (wlen > 0u) {
+        g_wifi_tx_cnt++;
+        wrt_tx_raw(g_wifi_tx802, wlen);
+    }
+}
+
+static void wrt_tcp_tx(u32 sock, const u8 *buf, u32 len) {
+    u32 elen = mc_tcp_send(&g_wifi_net, sock, buf, len, g_wifi_eth_tx);
+    if (elen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+}
+
+static void wrt_send_null(u32 pm_bit) {
+    u8 *f = g_wifi_tx802;
+    f[0] = 0x48u;
+    f[1] = pm_bit ? 0x11u : 0x01u;
+    f[2] = 0x3Au;
+    f[3] = 0x01u;
+    memcpy(f + 4u,  g_wifi_mac.bssid, 6u);
+    memcpy(f + 10u, g_wifi_mac.mac,   6u);
+    memcpy(f + 16u, g_wifi_mac.bssid, 6u);
+    u16 seq = g_wifi_mac.seq++;
+    u16 sc  = (u16)(seq << 4);
+    f[22] = (u8)(sc & 0xFFu);
+    f[23] = (u8)(sc >> 8);
+    wrt_tx_raw(f, 24u);
+}
+
+static void wrt_ps_wake(u32 now_ms, u32 listen_only) {
+    if (g_wifi_ps_asleep) {
+        g_wifi_ps_asleep = 0u;
+        void (*wake)(u32) = (void (*)(u32))mc_weak_ptr(hal_wifi_rf_wake);
+        if (wake) wake(g_wifi_scan_ch);
+        wrt_send_null(0u);
+        void (*dly)(u32) = (void (*)(u32))mc_weak_ptr(hal_delay_ms);
+        if (dly) dly(4u);
+        g_wifi_ps_ms = listen_only ? (now_ms - 200u) : now_ms;
+    } else if (!listen_only) {
+        g_wifi_ps_ms = now_ms;
+    }
+}
+
+void mc_wifi_rt_wake_now(void) {
+    if (g_wifi_ps_asleep) wrt_ps_wake(0u, 0u);
+}
+
+u32 mc_wifi_rt_is_awake(void) {
+    return (g_wifi_active != 0u && g_wifi_ps_asleep == 0u) ? 1u : 0u;
+}
+
+static void wrt_reset_session_vars(u32 ps_enable) {
+    g_wifi_scan_ch        = 1u;
+    g_wifi_scan_ms        = 0u;
+    g_wifi_sntp_applied   = 0u;
+    g_wifi_sntp_ms        = 0u;
+    g_wifi_hs_tries       = 0u;
+    g_wifi_mqtt_st        = 0u;
+    g_wifi_mqtt_ms        = 0u;
+    g_wifi_mqtt_backoff   = 0u;
+    g_wifi_mqtt_st_due    = 0u;
+    g_wifi_mqtt_pub_cnt   = 0u;
+    g_wifi_mqtt_rtx_len   = 0u;
+    g_wifi_mqtt_syn_fails = 0u;
+    g_mqtt_q_head         = 0u;
+    g_mqtt_q_tail         = 0u;
+    g_wifi_mqtt_nf        = -115;
+    g_wifi_ps_en          = ps_enable;
+    g_wifi_ps_asleep      = 0u;
+    g_wifi_ps_ms          = 0u;
+    g_wifi_ps_cnt         = 0u;
+    g_wifi_comp_rx_len    = 0u;
+    g_wifi_tcp_ota_until  = 0u;
+}
+
+/* ============================================================================
+ * Startup & ESP-NOW
+ * ============================================================================ */
+i32 mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len) {
+    void (*read_mac)(u8 *)   = (void (*)(u8 *))mc_weak_ptr(hal_wifi_read_mac);
+    i32  (*hw_init)(const u8 *) = (i32 (*)(const u8 *))mc_weak_ptr(hal_wifi_init);
+    if (!read_mac || !hw_init) return -1;
+
+    u8 mac[6];
+    read_mac(mac);
+    if (hw_init(mac) != 0) return -1;
+
+    mc_wifi_init(&g_wifi_mac, mac, WIFI_MODE_STA, ssid, ssid_len, pwd, pwd_len);
+    mc_net_init(&g_wifi_net, mac, 0u);
+    mc_wapp_init(&g_wifi_app);
+
+    i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
+    g_wifi_app.comp_listen_sock = (u8)lsk;
+
+    u32 plen = mc_wifi_build_mgmt(&g_wifi_mac, WLAN_SUB_PROBE_REQ, g_wifi_tx802);
+    wrt_tx_raw(g_wifi_tx802, plen);
+
+    wrt_reset_session_vars(1u);
+    g_wifi_active = 1u;
+    return 0;
+}
+
+i32 mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
+                            u32 ota_code, u32 now_ms) {
+    void (*read_mac)(u8 *)      = (void (*)(u8 *))mc_weak_ptr(hal_wifi_read_mac);
+    i32  (*hw_init)(const u8 *) = (i32 (*)(const u8 *))mc_weak_ptr(hal_wifi_init);
+    void (*set_ch)(u32)         = (void (*)(u32))mc_weak_ptr(hal_wifi_set_channel);
+    if (!read_mac || !hw_init) return -1;
+
+    u8 mac[6];
+    read_mac(mac);
+    if (hw_init(mac) != 0) return -1;
+    if (set_ch) set_ch(6u);
+
+    mc_wifi_init(&g_wifi_mac, mac, WIFI_MODE_AP, ssid, ssid_len, pwd, pwd_len);
+    mc_net_init(&g_wifi_net, mac, 1u);
+    mc_wapp_init(&g_wifi_app);
+
+    i32 osk = mc_tcp_listen(&g_wifi_net, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA);
+    g_wifi_app.ota_sock = (u8)osk;
+    mc_wapp_ota_start(&g_wifi_app, ota_code, now_ms);
+
+    wrt_reset_session_vars(0u);
+    g_wifi_active = 1u;
+    return 0;
+}
+
+i32 mc_wifi_rt_send_espnow(const u8 *pkt_wire, u32 pkt_len) {
+    if (!g_wifi_active) return -1;
+    wrt_ps_wake(0u, 0u);
+    u32 flen = mc_wapp_espnow_tx_bridge(g_wifi_mac.mac, pkt_wire, pkt_len, g_wifi_tx802);
+    i32 (*tx_fn)(const u8 *, u32) = (i32 (*)(const u8 *, u32))mc_weak_ptr(hal_wifi_tx_raw);
+    i32 rc = tx_fn ? tx_fn(g_wifi_tx802, flen) : 0;
+    g_wifi_app.espnow_tx++;
+    return rc;
+}
+
+u32  mc_wifi_rt_get_ip(void)    { return g_wifi_net.ip; }
+u32  mc_wifi_rt_get_state(void) { return g_wifi_mac.state; }
+void mc_wifi_rt_set_node(void *node) { g_wifi_node_ptr = (NodeState *)node; }
+
+/* ============================================================================
+ * MQTT Observer Publisher Queue & Session FSM (nw.ommesh.ru)
+ * ============================================================================ */
+i32 mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta) {
+    if (!g_wifi_active || !raw || raw_len == 0u || raw_len > 255u) return 0;
+    u32 tail = g_mqtt_q_tail;
+    u32 next = (tail + 1u) & 7u;
+    if (next == g_mqtt_q_head) return 0;
+    g_mqtt_q[tail].len  = (u16)raw_len;
+    g_mqtt_q[tail].meta = rx_meta;
+    memcpy(g_mqtt_q[tail].raw, raw, raw_len);
+    g_mqtt_q_tail = next;
+    return 1;
+}
+
+void mc_wifi_rt_mqtt_request_status(void) { g_wifi_mqtt_st_due = 1u; }
+void mc_wifi_rt_set_noise_floor(i32 nf)   { g_wifi_mqtt_nf = nf; }
+
+static u32 wrt_mqtt_enabled(void) {
+    const u32 *brk = (const u32 *)mc_weak_ptr(&g_rptr_mqtt_brokers);
+    if (brk && ((*brk & 0x08u) == 0u)) return 0u;
+    const u8 *iata = (const u8 *)mc_weak_ptr(g_rptr_mqtt_iata);
+    if (iata &&
+        iata[0] == 'U' && iata[1] == 'N' && iata[2] == 'S' &&
+        iata[3] == 'E' && iata[4] == 'T' && iata[5] == 0u) {
+        return 0u;
+    }
+    return 1u;
+}
+
+static void wrt_mqtt_drop(u32 now_ms, u32 backoff_ms) {
+    if (g_wifi_mqtt_sk < TCPSOCK_MAX) {
+        g_wifi_net.socks[g_wifi_mqtt_sk].state = TCP_ST_CLOSED;
+    }
+    g_wifi_mqtt_st      = 0u;
+    g_wifi_mqtt_rtx_len = 0u;
+    g_wifi_mqtt_ms      = now_ms;
+    g_wifi_mqtt_backoff = backoff_ms;
+}
+
+static void wrt_mqtt_close_and_drop(u32 now_ms, u32 backoff_ms) {
+    if (g_wifi_mqtt_sk < TCPSOCK_MAX) {
+        u32 elen = mc_tcp_close(&g_wifi_net, g_wifi_mqtt_sk, g_wifi_eth_tx);
+        if (elen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+    }
+    wrt_mqtt_drop(now_ms, backoff_ms);
+}
+
+static u32 wrt_mqtt_publish(const NodeState *node, const char *leaf,
+                            const u8 *json, u32 json_len, u8 retain, u32 now_ms) {
+    if (json_len == 0u) return 0u;
+    const u8 *iata = (const u8 *)mc_weak_ptr(g_rptr_mqtt_iata);
+    u32 tlen = mc_mqtt_format_topic(iata, node->pub_key, (const u8 *)leaf,
+                                    g_wifi_mqtt_topic, sizeof(g_wifi_mqtt_topic));
+    if (tlen == 0u) return 0u;
+
+    u32 pid = (g_wifi_mqtt_pkt_id + 1u) & 0xFFFFu;
+    if (pid == 0u) pid = 1u;
+    g_wifi_mqtt_pkt_id = pid;
+
+    u32 mlen = mc_net_mqtt_publish(g_wifi_mqtt_topic, tlen, json, json_len,
+                                   1u, retain, (u16)pid,
+                                   g_wifi_mqtt_rtx, sizeof(g_wifi_mqtt_rtx));
+    if (mlen == 0u) return 0u;
+
+    u32 sk = g_wifi_mqtt_sk;
+    g_wifi_mqtt_rtx_seq = g_wifi_net.socks[sk].snd_nxt;
+    g_wifi_mqtt_rtx_len = mlen;
+    g_wifi_mqtt_rtx_try = 0u;
+    wrt_tcp_tx(sk, g_wifi_mqtt_rtx, mlen);
+
+    g_wifi_mqtt_pub_cnt++;
+    g_wifi_mqtt_ms    = now_ms;
+    g_wifi_mqtt_tx_ms = now_ms;
+    g_wifi_ps_ms      = now_ms;
+    return 1u;
+}
+
+static const u8 *wrt_board_model_cstr(void) {
+#if defined(ARCH_RV32)
+    return (const u8 *)"XIAO C6";
+#elif defined(ARCH_XTENSA)
+    const u32 *bcfg = (const u32 *)mc_weak_ptr(g_board_cfg);
+    if (bcfg) return (const u8 *)(uintptr_t)bcfg[7];
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+static void wrt_mqtt_poll(const NodeState *node, u32 now_ms) {
+    if (!wrt_mqtt_enabled()) return;
+
+    if (g_wifi_mqtt_st == 0u) {
+        if (g_wifi_mqtt_backoff != 0u &&
+            (u32)(now_ms - g_wifi_mqtt_ms) < g_wifi_mqtt_backoff) {
+            return;
+        }
+        u32 eth_len = 0;
+        i32 sk = mc_tcp_connect(&g_wifi_net, g_wifi_net.dns_result,
+                                TCP_PORT_MQTT, TCP_ROLE_MQTT1, g_wifi_eth_tx, &eth_len);
+        if (sk < 0) return;
+        g_wifi_mqtt_sk = (u32)sk;
+        g_wifi_mqtt_st = 1u;
+        g_wifi_mqtt_ms = now_ms;
+        if (eth_len > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, eth_len);
+        return;
+    }
+
+    if (g_wifi_mqtt_st == 1u) {
+        u32 sk = g_wifi_mqtt_sk;
+        u8 tst = g_wifi_net.socks[sk].state;
+        if (tst == TCP_ST_ESTABLISHED) {
+            memcpy(g_wifi_cid_buf, "mqtt_ommesh-", 12u);
+            for (u32 i = 0; i < 3u; i++) {
+                u8 b = node->pub_key[i];
+                g_wifi_cid_buf[12u + i * 2u]     = (u8)k_hex_upper[b >> 4];
+                g_wifi_cid_buf[12u + i * 2u + 1] = (u8)k_hex_upper[b & 0x0Fu];
+            }
+            g_wifi_cid_buf[18] = 0u;
+
+            memcpy(g_wifi_usr_buf, "v1_", 3u);
+            for (u32 i = 0; i < 32u; i++) {
+                u8 b = node->pub_key[i];
+                g_wifi_usr_buf[3u + i * 2u]     = (u8)k_hex_upper[b >> 4];
+                g_wifi_usr_buf[3u + i * 2u + 1] = (u8)k_hex_upper[b & 0x0Fu];
+            }
+            g_wifi_usr_buf[67] = 0u;
+
+            u32 jlen = mc_net_jwt_build(node->prv_key, node->pub_key,
+                                        (const u8 *)k_om_host, 12u,
+                                        node->rtc_sec, g_wifi_app_rx, 444u);
+            if (jlen == 0u) return;
+            g_wifi_app_rx[jlen] = 0u;
+
+            u32 clen = mc_net_mqtt_connect(g_wifi_cid_buf, 18u,
+                                           g_wifi_usr_buf, 67u,
+                                           g_wifi_app_rx, jlen,
+                                           30u, g_wifi_app_tx, sizeof(g_wifi_app_tx));
+            if (clen == 0u) return;
+            wrt_tcp_tx(sk, g_wifi_app_tx, clen);
+            g_wifi_mqtt_st = 2u;
+            g_wifi_mqtt_ms = now_ms;
+            return;
+        }
+        if (tst == TCP_ST_CLOSED || (u32)(now_ms - g_wifi_mqtt_ms) >= 5000u) {
+#if defined(ARCH_XTENSA)
+            wrt_mqtt_drop(now_ms, 5000u);
+            if (++g_wifi_mqtt_syn_fails >= 3u) {
+                g_wifi_mqtt_syn_fails = 0u;
+                g_wifi_mac.flags &= (u8)~WIFI_FLG_PTK_VALID;
+                g_wifi_mac.state = WIFI_ST_AUTH;
+            }
+#else
+            wrt_mqtt_drop(now_ms, 10000u);
+#endif
+        }
+        return;
+    }
+
+    if (g_wifi_mqtt_st == 2u) {
+        if ((u32)(now_ms - g_wifi_mqtt_ms) >= 8000u) wrt_mqtt_drop(now_ms, 10000u);
+        return;
+    }
+
+    if (g_wifi_mqtt_st != 3u) return;
+
+    /* State 3: ESTABLISHED MQTT session */
+    u32 sk = g_wifi_mqtt_sk;
+    if (sk >= TCPSOCK_MAX || g_wifi_net.socks[sk].state != TCP_ST_ESTABLISHED) {
+        wrt_mqtt_drop(now_ms, 10000u);
+        return;
+    }
+    TcpSock *s = &g_wifi_net.socks[sk];
+
+    /* Stop-and-Wait TCP ARQ */
+    if (g_wifi_mqtt_rtx_len != 0u) {
+        if (s->snd_una == s->snd_nxt) {
+            g_wifi_mqtt_rtx_len = 0u;
+            g_wifi_mqtt_rx_ms   = now_ms;
+        } else {
+            if ((u32)(now_ms - g_wifi_mqtt_tx_ms) < 600u) return;
+            if (++g_wifi_mqtt_rtx_try >= 6u) {
+                wrt_mqtt_close_and_drop(now_ms, 10000u);
+                return;
+            }
+            s->snd_nxt = g_wifi_mqtt_rtx_seq;
+            wrt_tcp_tx(sk, g_wifi_mqtt_rtx, g_wifi_mqtt_rtx_len);
+            g_wifi_mqtt_tx_ms = now_ms;
+            g_wifi_ps_ms      = now_ms;
+            return;
+        }
+    }
+
+    /* 65s silent timeout */
+    if ((u32)(now_ms - g_wifi_mqtt_rx_ms) >= 65000u) {
+        wrt_mqtt_close_and_drop(now_ms, 10000u);
+        return;
+    }
+    /* 50 min JWT refresh */
+    if ((u32)(now_ms - g_wifi_mqtt_conn_ms) >= 3000000u) {
+        wrt_mqtt_close_and_drop(now_ms, 0u);
+        return;
+    }
+
+    /* Status publish (immediate or every 300s) */
+    if (g_wifi_mqtt_st_due != 0u || (u32)(now_ms - g_wifi_mqtt_st_ms) >= 300000u) {
+        g_wifi_mqtt_st_due = 0u;
+        g_wifi_mqtt_st_ms  = now_ms;
+        u32 jlen = mc_mqtt_format_status_json(node, wrt_board_model_cstr(),
+                                              g_wifi_mqtt_nf, 1u,
+                                              g_wifi_mqtt_json, sizeof(g_wifi_mqtt_json));
+        wrt_mqtt_publish(node, "status", g_wifi_mqtt_json, jlen, 1u, now_ms);
+        return;
+    }
+
+    /* Drain 1 queued LoRa packet per poll (paced >= 40ms) */
+    if (g_mqtt_q_head != g_mqtt_q_tail) {
+        if (g_wifi_mqtt_tx_ms != 0u && (u32)(now_ms - g_wifi_mqtt_tx_ms) < 40u) return;
+        u32 idx = g_mqtt_q_head;
+        g_mqtt_q_head = (idx + 1u) & 7u;
+        const MqttQueueSlot *slot = &g_mqtt_q[idx];
+        u32 jlen = mc_mqtt_format_packet_json(node, slot->raw, slot->len, slot->meta,
+                                              g_wifi_mqtt_json, sizeof(g_wifi_mqtt_json));
+        wrt_mqtt_publish(node, "packets", g_wifi_mqtt_json, jlen, 0u, now_ms);
+        return;
+    }
+
+    /* Keepalive PINGREQ every 22s */
+    if ((u32)(now_ms - g_wifi_mqtt_ms) >= 22000u) {
+        g_wifi_mqtt_ms = now_ms;
+        u32 plen = mc_wapp_mqtt_build_pingreq(g_wifi_mqtt_rtx);
+        g_wifi_mqtt_rtx_seq = s->snd_nxt;
+        g_wifi_mqtt_rtx_len = plen;
+        g_wifi_mqtt_rtx_try = 0u;
+        wrt_tcp_tx(sk, g_wifi_mqtt_rtx, plen);
+        g_wifi_mqtt_tx_ms = now_ms;
+        g_wifi_ps_ms      = now_ms;
+    }
+}
+
+/* ============================================================================
+ * HTTP TimeFetch Client Transport (used by src/proto/timeserve.c)
+ * ============================================================================ */
+u32 mc_wifi_rt_timefetch_online(void) {
+    if (!g_wifi_active) return 0u;
+    if (g_wifi_mac.state != WIFI_ST_CONNECTED) return 0u;
+    if (g_wifi_net.dhcp_state != DHCP_ST_BOUND) return 0u;
+    if (g_wifi_net.dns_result == 0u) return 0u;
+    return 1u;
+}
+
+u32 mc_wifi_rt_timefetch_start(const u8 *nonce8, const char *server_cstr) {
+    if (!mc_wifi_rt_timefetch_online() || g_wifi_app.tf_state != 0u) return 0u;
+    memcpy(g_wifi_app.tf_nonce, nonce8, 8u);
+
+    u32 port = TCP_PORT_HTTP;
+    u32 hlen = 0u;
+    if (server_cstr) {
+        while (hlen < 63u && server_cstr[hlen] != 0 && server_cstr[hlen] != ':') {
+            g_wifi_tf_host[hlen] = (u8)server_cstr[hlen];
+            hlen++;
+        }
+        g_wifi_tf_host[hlen] = 0u;
+        if (server_cstr[hlen] == ':') {
+            const char *p = server_cstr + hlen + 1u;
+            u32 v = 0;
+            while (*p >= '0' && *p <= '9') { v = v * 10u + (u32)(*p - '0'); p++; }
+            if (v > 0u && v <= 65535u) port = v;
+        }
+    }
+    if (hlen == 0u) {
+        memcpy(g_wifi_tf_host, k_om_host, sizeof(k_om_host));
+    }
+
+    g_wifi_app.tf_ip       = g_wifi_net.dns_result;
+    g_wifi_app.tf_port     = port;
+    g_wifi_app.tf_sock     = 0xFFu;
+    g_wifi_app.tf_rx_len   = 0u;
+    g_wifi_app.tf_start_ms = 0u;
+    g_wifi_app.tf_state    = 1u;
+    return 1u;
+}
+
+i32 mc_wifi_rt_timefetch_take(u8 *out_nonce8, u8 *out_tok85) {
+    if (g_wifi_app.tf_state == 4u) {
+        memcpy(out_nonce8, g_wifi_app.tf_nonce, 8u);
+        memcpy(out_tok85,  g_wifi_app.tf_token, 85u);
+        g_wifi_app.tf_state = 0u;
+        return 1;
+    }
+    if (g_wifi_app.tf_state == 5u) {
+        memcpy(out_nonce8, g_wifi_app.tf_nonce, 8u);
+        g_wifi_app.tf_state = 0u;
+        return -1;
+    }
+    return 0;
+}
+
+static u32 wrt_tf_poll(u32 now_ms) {
+    u8 st = g_wifi_app.tf_state;
+    if (st == 1u) {
+        u32 eth_len = 0;
+        i32 sk = mc_tcp_connect(&g_wifi_net, g_wifi_app.tf_ip, g_wifi_app.tf_port,
+                                TCP_ROLE_TIMEFETCH, g_wifi_eth_tx, &eth_len);
+        if (sk < 0) { g_wifi_app.tf_state = 5u; return 0u; }
+        g_wifi_app.tf_sock     = (u8)sk;
+        g_wifi_app.tf_start_ms = now_ms;
+        g_wifi_app.tf_rx_len   = 0u;
+        g_wifi_app.tf_state    = 2u;
+        if (eth_len > 0u) {
+            wrt_wrap_and_tx(g_wifi_eth_tx, eth_len);
+            return 1u;
+        }
+        return 0u;
+    }
+    if (st == 2u) {
+        if ((u32)(now_ms - g_wifi_app.tf_start_ms) >= 8000u) {
+            if (g_wifi_app.tf_sock < TCPSOCK_MAX) g_wifi_net.socks[g_wifi_app.tf_sock].state = 0u;
+            g_wifi_app.tf_state = 5u;
+            return 0u;
+        }
+        u8 sk  = g_wifi_app.tf_sock;
+        u8 tst = g_wifi_net.socks[sk].state;
+        if (tst == 0u) { g_wifi_app.tf_state = 5u; return 0u; }
+        if (tst != TCP_ST_ESTABLISHED) return 0u;
+
+        u32 hlen = 0;
+        while (g_wifi_tf_host[hlen] != 0u) hlen++;
+        u32 rlen = mc_wapp_timefetch_build_req(g_wifi_app.tf_nonce, g_wifi_tf_host, hlen, g_wifi_app_tx);
+        u32 elen = mc_tcp_send(&g_wifi_net, sk, g_wifi_app_tx, rlen, g_wifi_eth_tx);
+        g_wifi_app.tf_state = 3u;
+        if (elen > 0u) {
+            wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+            return 1u;
+        }
+        return 0u;
+    }
+    if (st == 3u) {
+        if ((u32)(now_ms - g_wifi_app.tf_start_ms) >= 8000u) {
+            if (g_wifi_app.tf_sock < TCPSOCK_MAX) g_wifi_net.socks[g_wifi_app.tf_sock].state = 0u;
+            g_wifi_app.tf_state = 5u;
+            return 0u;
+        }
+        u8 sk = g_wifi_app.tf_sock;
+        if (g_wifi_net.socks[sk].state != 0u) return 0u;
+        i32 n = mc_wapp_timefetch_parse_rsp(g_wifi_tf_rx, g_wifi_app.tf_rx_len, g_wifi_app.tf_token);
+        g_wifi_app.tf_state = (n == 85) ? 4u : 5u;
+    }
+    return 0u;
+}
+
+static void wrt_tf_rx(const u8 *data, u32 len) {
+    u32 cur = g_wifi_app.tf_rx_len;
+    for (u32 i = 0; i < len && cur < sizeof(g_wifi_tf_rx); i++) {
+        g_wifi_tf_rx[cur++] = data[i];
+    }
+    g_wifi_app.tf_rx_len = (u16)cur;
+    if (mc_wapp_timefetch_parse_rsp(g_wifi_tf_rx, cur, g_wifi_app.tf_token) == 85) {
+        u8 sk = g_wifi_app.tf_sock;
+        if (sk < TCPSOCK_MAX) {
+            if (g_wifi_net.socks[sk].state == TCP_ST_ESTABLISHED) {
+                u32 elen = mc_tcp_close(&g_wifi_net, sk, g_wifi_eth_tx);
+                if (elen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+            }
+            g_wifi_net.socks[sk].state = 0u;
+        }
+        g_wifi_app.tf_state = 4u;
+    }
+}
+
+/* ============================================================================
+ * TCP :5000 Companion / OTA Stream Framing (< len ... -> > len ...)
+ * ============================================================================ */
+static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
+    u32 replied = 0u;
+    while (rem > 0u) {
+        u32 cur = g_wifi_comp_rx_len;
+        u32 space = (u32)sizeof(g_wifi_comp_rx) - cur;
+        if (space == 0u) { cur = 0u; space = (u32)sizeof(g_wifi_comp_rx); }
+        u32 take = (rem < space) ? rem : space;
+        memcpy(g_wifi_comp_rx + cur, data, take);
+        cur  += take;
+        data += take;
+        rem  -= take;
+
+        for (;;) {
+            if (cur < 3u) break;
+            u32 need = 1u;
+            if (g_wifi_comp_rx[0] == COMP_FRAME_IN) {
+                u32 flen = (u32)g_wifi_comp_rx[1] | ((u32)g_wifi_comp_rx[2] << 8);
+                if (flen > 0u && flen <= 300u) {
+                    need = flen + 3u;
+                    if (cur < need) break;
+
+                    u8 cmd = g_wifi_comp_rx[3];
+                    if (cmd == CMD_DEVICE_QUERY) {
+                        u8 *body = g_wifi_app_tx + 3u;
+                        memset(body, 0, 82u);
+                        body[0] = RESP_CODE_DEVICE_INFO;
+                        body[1] = 14u;
+                        body[2] = 100u;
+                        body[3] = 8u;
+                        memcpy(body + 8u, k_fw_brand, 9u);
+                        const char *mname = k_fw_brand;
+#if defined(ARCH_XTENSA)
+                        const u32 *bcfg = (const u32 *)mc_weak_ptr(g_board_cfg);
+                        if (bcfg && bcfg[7] != 0u) mname = (const char *)(uintptr_t)bcfg[7];
+#endif
+                        for (u32 k = 0; k < 39u && mname[k] != 0; k++) body[20u + k] = (u8)mname[k];
+                        memcpy(body + 60u, k_fw_ver, 14u);
+                        g_wifi_app_tx[0] = COMP_FRAME_OUT;
+                        g_wifi_app_tx[1] = 82u;
+                        g_wifi_app_tx[2] = 0u;
+                        wrt_tcp_tx(sock, g_wifi_app_tx, 85u);
+                        replied = 1u;
+                    } else if (cmd == MCRS_OPCODE) {
+                        u32 (*mcrs_fn)(void *, const u8 *, u32, u8 *, u32) =
+                            (u32 (*)(void *, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_mcrs_handle_cmd);
+                        NodeState *nd = g_wifi_node_ptr ? g_wifi_node_ptr
+                                                        : (NodeState *)mc_weak_ptr(&g_node_state);
+                        if (mcrs_fn && nd && flen >= 2u && g_wifi_comp_rx[4] == MCRS_SUB_INFO) {
+                            u32 rlen = mcrs_fn(nd, g_wifi_comp_rx + 3u, flen, g_wifi_app_tx + 3u, 255u);
+                            if (rlen > 0u) {
+                                g_wifi_app_tx[0] = COMP_FRAME_OUT;
+                                g_wifi_app_tx[1] = (u8)(rlen & 0xFFu);
+                                g_wifi_app_tx[2] = (u8)(rlen >> 8);
+                                wrt_tcp_tx(sock, g_wifi_app_tx, rlen + 3u);
+                                replied = 1u;
+                            }
+                        }
+                    } else if (cmd >= REQ_TYPE_OTA_BEGIN && cmd <= REQ_TYPE_OTA_MANIFEST) {
+                        u32 (*ota_fn)(u8, const u8 *, u32, u8 *, u32) =
+                            (u32 (*)(u8, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_ota_dispatch_active);
+                        if (ota_fn) {
+                            u32 rlen = ota_fn(cmd, g_wifi_comp_rx + 4u, flen - 1u, g_wifi_app_tx + 4u, 255u);
+                            if (rlen > 0u) {
+                                u32 tot = rlen + 1u;
+                                g_wifi_app_tx[0] = COMP_FRAME_OUT;
+                                g_wifi_app_tx[1] = (u8)(tot & 0xFFu);
+                                g_wifi_app_tx[2] = (u8)(tot >> 8);
+                                g_wifi_app_tx[3] = cmd;
+                                wrt_tcp_tx(sock, g_wifi_app_tx, rlen + 4u);
+                                replied = 1u;
+                            }
+                        }
+                    }
+                }
+            }
+            u32 left = cur - need;
+            if (left > 0u) memmove(g_wifi_comp_rx, g_wifi_comp_rx + need, left);
+            cur = left;
+        }
+        g_wifi_comp_rx_len = cur;
+    }
+
+    if (sock < TCPSOCK_MAX && g_wifi_net.socks[sock].state == TCP_ST_CLOSED) {
+        g_wifi_comp_rx_len = 0u;
+        i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
+        g_wifi_app.comp_listen_sock = (u8)lsk;
+    }
+    return replied;
+}
+
+/* ============================================================================
+ * Main Wi-Fi Runtime Poll Loop
+ * ============================================================================ */
+i32 mc_wifi_rt_poll(u32 now_ms) {
+    if (!g_wifi_active) return 0;
+
+    /* 0. Modem-Sleep wake gate (Xtensa / targets providing hal_wifi_rf_sleep) */
+    if (g_wifi_ps_asleep) {
+        if (g_wifi_app.tf_state != 0u && g_wifi_app.tf_state < 4u) {
+            wrt_ps_wake(now_ms, 0u);
+        } else if (g_mqtt_q_head != g_mqtt_q_tail ||
+                   g_wifi_mqtt_st_due != 0u ||
+                   (u32)(now_ms - g_wifi_mqtt_st_ms) >= 300000u ||
+                   (u32)(now_ms - g_wifi_mqtt_ms) >= 22000u) {
+            wrt_ps_wake(now_ms, 0u);
+        } else {
+            if ((u32)(now_ms - g_wifi_ps_ms) < 400u) return 0;
+            wrt_ps_wake(now_ms, 1u);
+            goto rx_poll;
+        }
+    }
+
+    /* 1. Periodic AP Beacon or STA scan/handshake/DHCP/ARP/DNS/SNTP/TimeFetch/MQTT */
+    if (g_wifi_mac.mode == WIFI_MODE_AP) {
+        if ((u32)(now_ms - g_wifi_mac.beacon_ms) >= 100u) {
+            g_wifi_mac.beacon_ms = now_ms;
+            u32 blen = mc_wifi_build_mgmt(&g_wifi_mac, WLAN_SUB_BEACON, g_wifi_tx802);
+            wrt_tx_raw(g_wifi_tx802, blen);
+        }
+    } else if (g_wifi_mac.state == WIFI_ST_SCAN) {
+#if !defined(ARCH_ARM)
+        u32 scan_iv =
+#if defined(ARCH_RV32)
+            350u;
+#else
+            250u;
+#endif
+        if ((u32)(now_ms - g_wifi_scan_ms) >= scan_iv) {
+            g_wifi_scan_ms = now_ms;
+            u32 ch = g_wifi_scan_ch + 1u;
+            if (ch >= 14u) ch = 1u;
+            g_wifi_scan_ch = ch;
+            g_wifi_mac.channel = (u8)ch;
+            void (*set_ch)(u32) = (void (*)(u32))mc_weak_ptr(hal_wifi_set_channel);
+            if (set_ch) set_ch(ch);
+            u32 plen = mc_wifi_build_mgmt(&g_wifi_mac, WLAN_SUB_PROBE_REQ, g_wifi_tx802);
+            wrt_tx_raw(g_wifi_tx802, plen);
+        }
+#endif
+    } else if (g_wifi_mac.state != WIFI_ST_CONNECTED) {
+        if (g_wifi_mqtt_st != 0u) wrt_mqtt_drop(now_ms, 0u);
+#if !defined(ARCH_ARM)
+        u8 st = g_wifi_mac.state;
+        u32 retry_sub = 0xFFu;
+        if (st == WIFI_ST_EAPOL_M1 || st == WIFI_ST_EAPOL_M3) {
+            if ((u32)(now_ms - g_wifi_scan_ms) >= 4000u) {
+                g_wifi_scan_ms = now_ms;
+                g_wifi_mac.flags &= (u8)~WIFI_FLG_PTK_VALID;
+                g_wifi_mac.state  = WIFI_ST_AUTH;
+                retry_sub = WLAN_SUB_AUTH;
+            }
+        } else if (st == WIFI_ST_AUTH || st == WIFI_ST_ASSOC) {
+            if ((u32)(now_ms - g_wifi_scan_ms) >= 600u) {
+                g_wifi_scan_ms = now_ms;
+                retry_sub = (st == WIFI_ST_AUTH) ? WLAN_SUB_AUTH : WLAN_SUB_ASSOC_REQ;
+            }
+        }
+        if (retry_sub != 0xFFu) {
+            if (++g_wifi_hs_tries >= 20u) {
+                g_wifi_hs_tries  = 0u;
+                g_wifi_mac.state = WIFI_ST_SCAN;
+            } else {
+                u32 mlen = mc_wifi_build_mgmt(&g_wifi_mac, retry_sub, g_wifi_tx802);
+                wrt_tx_raw(g_wifi_tx802, mlen);
+            }
+        }
+#endif
+    } else {
+        /* WIFI_ST_CONNECTED */
+        g_wifi_hs_tries = 0u;
+        u8 dst = g_wifi_net.dhcp_state;
+        if (dst == DHCP_ST_DISCOVER || dst == DHCP_ST_REQUEST) {
+            if ((u32)(now_ms - g_wifi_net.dhcp_ms) >= 2000u) {
+                g_wifi_net.dhcp_ms = now_ms;
+                u32 mtype = (dst == DHCP_ST_DISCOVER) ? DHCP_MSG_DISCOVER : DHCP_MSG_REQUEST;
+                u32 elen = mc_net_build_dhcp(&g_wifi_net, mtype, g_wifi_eth_tx);
+                wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+            }
+        } else if (dst == DHCP_ST_BOUND) {
+            NodeState *nd = g_wifi_node_ptr;
+            if (nd && g_wifi_net.sntp_epoch != 0u &&
+                g_wifi_net.sntp_epoch != g_wifi_sntp_applied) {
+                g_wifi_sntp_applied = g_wifi_net.sntp_epoch;
+                nd->rtc_sec         = g_wifi_net.sntp_epoch;
+                g_wifi_sntp_ms      = now_ms;
+                void (*ts_fn)(void *, u32) = (void (*)(void *, u32))mc_weak_ptr(mc_timesync_note_set);
+                if (ts_fn) ts_fn(nd, TIME_CLOCK_TRUSTED);
+            }
+
+            if (g_wifi_net.gw != 0u && !mc_net_arp_lookup(&g_wifi_net, g_wifi_net.gw)) {
+                if ((u32)(now_ms - g_wifi_dns_ms) >= 2000u) {
+                    g_wifi_dns_ms = now_ms;
+                    u32 elen = mc_net_build_arp_req(&g_wifi_net, g_wifi_net.gw, g_wifi_eth_tx);
+                    wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                }
+            } else if (g_wifi_net.dns_result == 0u) {
+#if !defined(ARCH_ARM)
+                if ((u32)(now_ms - g_wifi_dns_ms) >= 2000u) {
+                    g_wifi_dns_ms = now_ms;
+                    u32 elen = mc_net_build_dns(&g_wifi_net, (const u8 *)k_om_host, 12u, g_wifi_eth_tx);
+                    wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                }
+#endif
+            } else if (!wrt_tf_poll(now_ms) && nd) {
+                if (g_wifi_net.sntp_epoch == 0u) {
+#if !defined(ARCH_ARM)
+                    if ((u32)(now_ms - g_wifi_dns_ms) >= 2000u) {
+                        g_wifi_dns_ms = now_ms;
+                        u32 elen = mc_net_build_sntp(&g_wifi_net, 0x0023EFD8u, g_wifi_eth_tx);
+                        wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                    }
+#endif
+                } else {
+#if !defined(ARCH_ARM)
+                    if ((u32)(now_ms - g_wifi_sntp_ms) >= 21600000u) {
+                        g_wifi_sntp_ms = now_ms;
+                        u32 elen = mc_net_build_sntp(&g_wifi_net, 0x0023EFD8u, g_wifi_eth_tx);
+                        wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                    } else
+#endif
+                    {
+                        wrt_mqtt_poll(nd, now_ms);
+                    }
+                }
+            }
+        }
+    }
+
+rx_poll:;
+    /* 2. Poll raw 802.11 RX frame */
+    u32 (*poll_rx)(u8 *, u32) = (u32 (*)(u8 *, u32))mc_weak_ptr(hal_wifi_poll_rx);
+    u32 rx_len = poll_rx ? poll_rx(g_wifi_rx802, sizeof(g_wifi_rx802)) : 0u;
+    if (rx_len == 0u) {
+        /* Idle RX: enter Modem-Sleep when eligible (only if hal_wifi_rf_sleep is linked) */
+        void (*rf_sleep)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_rf_sleep);
+        if (!rf_sleep || !g_wifi_ps_en || g_wifi_ps_asleep) return 0;
+        if (g_wifi_app.tf_state != 0u && g_wifi_app.tf_state < 4u) return 0;
+        if (g_wifi_tcp_ota_until != 0u) {
+            if ((i32)(now_ms - g_wifi_tcp_ota_until) < 0) return 0;
+            g_wifi_tcp_ota_until = 0u;
+        }
+        if (g_wifi_app.comp_listen_sock < TCPSOCK_MAX &&
+            g_wifi_net.socks[g_wifi_app.comp_listen_sock].state >= TCP_ST_SYN_SENT) {
+            return 0;
+        }
+        const u32 *ble_run = (const u32 *)mc_weak_ptr(&g_s3_ble_running);
+        if (ble_run && *ble_run != 0u) return 0;
+        if (g_wifi_mac.mode != WIFI_MODE_STA ||
+            g_wifi_mac.state != WIFI_ST_CONNECTED ||
+            g_wifi_net.dhcp_state != DHCP_ST_BOUND ||
+            g_wifi_mqtt_st != 3u) {
+            return 0;
+        }
+        if (g_mqtt_q_head != g_mqtt_q_tail ||
+            g_wifi_mqtt_st_due != 0u ||
+            g_wifi_mqtt_rtx_len != 0u) {
+            return 0;
+        }
+        if (g_wifi_ps_ms == 0u) { g_wifi_ps_ms = now_ms; return 0; }
+        if ((u32)(now_ms - g_wifi_ps_ms) < 250u) return 0;
+
+        wrt_send_null(1u);
+        void (*dly)(u32) = (void (*)(u32))mc_weak_ptr(hal_delay_ms);
+        if (dly) dly(6u);
+        rf_sleep();
+        g_wifi_ps_asleep = 1u;
+        g_wifi_ps_ms     = now_ms;
+        g_wifi_ps_cnt++;
+        return 0;
+    }
+
+    g_wifi_rx_cnt++;
+    u32 tx_len = 0, eth_len = 0;
+    i32 ev = mc_wifi_handle_rx(&g_wifi_mac, g_wifi_rx802, rx_len,
+                               g_wifi_tx802, &tx_len, g_wifi_eth_rx, &eth_len);
+    if (ev == 3) g_wifi_scan_ms = now_ms;
+
+    if (g_wifi_mac.state != WIFI_ST_SCAN && g_wifi_mac.channel != 0u &&
+        (u32)g_wifi_mac.channel != g_wifi_scan_ch) {
+        g_wifi_scan_ch = g_wifi_mac.channel;
+        void (*set_ch)(u32) = (void (*)(u32))mc_weak_ptr(hal_wifi_set_channel);
+        if (set_ch) set_ch(g_wifi_scan_ch);
+    }
+
+    if (tx_len > 0u) {
+        g_wifi_tx_cnt++;
+        wrt_tx_raw(g_wifi_tx802, tx_len);
+        if (g_wifi_mac.state == WIFI_ST_CONNECTED && g_wifi_net.dhcp_ms == 0u) {
+            u32 t = now_ms - 1700u;
+            g_wifi_net.dhcp_ms = (t != 0u) ? t : 1u;
+        }
+    }
+
+    if (ev == 1) {
+        g_wifi_eth_cnt++;
+        u32 net_tx_len = 0, app_len = 0, app_sock = 0;
+        ev = mc_net_rx_eth(&g_wifi_net, g_wifi_eth_rx, eth_len, now_ms,
+                           g_wifi_eth_tx, &net_tx_len, g_wifi_app_rx, &app_len, &app_sock);
+        if (ev != 0 || net_tx_len != 0u) g_wifi_ps_ms = now_ms;
+
+        /* Piggyback TCP ACK on TCP :5000 Companion/OTA reply */
+        if (ev == 1 && app_sock == (u32)g_wifi_app.comp_listen_sock) {
+            if (!wrt_comp_rx(app_sock, g_wifi_app_rx, app_len) && net_tx_len > 0u) {
+                wrt_wrap_and_tx(g_wifi_eth_tx, net_tx_len);
+            }
+            return ev;
+        }
+
+        if (net_tx_len > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, net_tx_len);
+
+        if (ev == 3 && app_sock == (u32)g_wifi_app.comp_listen_sock) {
+            g_wifi_comp_rx_len = 0u;
+        } else if (ev == 2) {
+            if (g_wifi_mqtt_st != 0u && app_sock == g_wifi_mqtt_sk) {
+                wrt_mqtt_drop(now_ms, 10000u);
+            } else if (app_sock == (u32)g_wifi_app.comp_listen_sock) {
+                g_wifi_comp_rx_len = 0u;
+                i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
+                g_wifi_app.comp_listen_sock = (u8)lsk;
+            }
+        } else if (ev == 1) {
+            if (g_wifi_mqtt_st != 0u && app_sock == g_wifi_mqtt_sk) {
+                if (g_wifi_mqtt_st == 3u) {
+                    g_wifi_mqtt_rx_ms = now_ms;
+                } else if (g_wifi_mqtt_st == 2u) {
+                    if (mc_wapp_mqtt_check_connack(g_wifi_app_rx, app_len)) {
+                        g_wifi_mqtt_st        = 3u;
+                        g_wifi_mqtt_rx_ms     = now_ms;
+                        g_wifi_mqtt_conn_ms   = now_ms;
+                        g_wifi_mqtt_st_ms     = now_ms;
+                        g_wifi_mqtt_ms        = now_ms;
+                        g_wifi_mqtt_tx_ms     = 0u;
+                        g_wifi_mqtt_backoff   = 0u;
+                        g_wifi_mqtt_syn_fails = 0u;
+                        g_wifi_mqtt_st_due    = 1u;
+                        g_wifi_mqtt_pkt_id    = 1u;
+                    } else {
+                        wrt_mqtt_drop(now_ms, 10000u);
+                    }
+                }
+            } else if (g_wifi_app.tf_state == 3u && app_sock == (u32)g_wifi_app.tf_sock) {
+                wrt_tf_rx(g_wifi_app_rx, app_len);
+            } else if (app_sock == (u32)g_wifi_app.comp_listen_sock) {
+                wrt_comp_rx(app_sock, g_wifi_app_rx, app_len);
+            } else if (app_sock == (u32)g_wifi_app.ota_sock) {
+                u32 rsp_len = 0, chunk_len = 0;
+                mc_wapp_ota_handle_http(&g_wifi_app, g_wifi_app_rx, app_len, now_ms,
+                                        g_wifi_app_tx, &rsp_len, g_wifi_eth_rx, &chunk_len);
+                if (rsp_len > 0u) wrt_tcp_tx(app_sock, g_wifi_app_tx, rsp_len);
+            }
+        }
+    } else if (ev == 2) {
+        g_wifi_app.espnow_rx++;
+    }
+    return ev;
+}
+
+/* ============================================================================
+ * CLI Handler (stub on ARM nRF52840, full CLI on RV32 & Xtensa)
+ * ============================================================================ */
+#if defined(ARCH_ARM)
+u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap) {
+    (void)cmd; (void)cmd_len; (void)now_ms; (void)out; (void)out_cap;
+    return 0u;
+}
+#else
+static u32 wcli_pfx(const u8 *buf, u32 len, const char *pfx, u32 plen) {
+    if (len < plen) return 0u;
+    for (u32 i = 0; i < plen; i++) {
+        if (buf[i] != (u8)pfx[i]) return 0u;
+    }
+    return 1u;
+}
+
+static u8 *wcli_cp(u8 *dst, const char *src, u32 len) {
+    memcpy(dst, src, len);
+    return dst + len;
+}
+
+static u8 *wcli_u32(u8 *dst, u32 val) {
+    if (val == 0u) { *dst++ = (u8)'0'; return dst; }
+    u8 tmp[12];
+    u32 n = 0;
+    while (val != 0u) {
+        u32 rem = 0;
+        val = mc_udivmod32(val, 10u, &rem);
+        tmp[n++] = (u8)('0' + rem);
+    }
+    while (n > 0u) *dst++ = tmp[--n];
+    return dst;
+}
+
+u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap) {
+    (void)out_cap;
+    u8 *p = out;
+
+    /* 1. "start ota" */
+    if (wcli_pfx(cmd, cmd_len, "start ota", 9u)) {
+        if (mc_wifi_rt_start_ap_ota((const u8 *)"MeshCore-OTA", 12u,
+                                    (const u8 *)"meshcore1", 9u, 123456u, now_ms) != 0) {
+            return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
+        }
+        return (u32)(wcli_cp(p, "OK OTA AP MeshCore-OTA 192.168.4.1 code=123456", 46u) - out);
+    }
+
+    /* 2. "wifi sta <ssid> [pwd]" */
+    if (wcli_pfx(cmd, cmd_len, "wifi sta ", 9u)) {
+        const u8 *s = cmd + 9u;
+        u32 rem = cmd_len - 9u, sp = 0;
+        while (sp < rem && s[sp] != (u8)' ') sp++;
+        const u8 *pwd = (sp < rem) ? (s + sp + 1u) : s;
+        u32 plen      = (sp < rem) ? (rem - sp - 1u) : 0u;
+        if (mc_wifi_rt_start_sta(s, sp, pwd, plen) != 0) {
+            return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
+        }
+        return (u32)(wcli_cp(p, "OK WIFI STA", 11u) - out);
+    }
+
+    /* 3. "wifi espnow" */
+    if (wcli_pfx(cmd, cmd_len, "wifi espnow", 11u)) {
+        if (mc_wifi_rt_start_sta((const u8 *)"", 0u, (const u8 *)"", 0u) != 0) {
+            return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
+        }
+        u8 *ps = (u8 *)mc_weak_ptr(&g_ps_state);
+        if (ps) ps[PS_OFF_BRIDGE_ACTIVE] = 1u;
+        if (g_wifi_node_ptr) g_wifi_node_ptr->flags &= (u16)~NODE_FLAG_POWERSAVING;
+        return (u32)(wcli_cp(p, "OK WIFI ESPNOW", 14u) - out);
+    }
+
+    /* 4. "wifi stop" */
+    if (wcli_pfx(cmd, cmd_len, "wifi stop", 9u)) {
+        g_wifi_ps_asleep = 0u;
+        g_wifi_active    = 0u;
+        void (*deinit)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_deinit);
+        if (deinit) deinit();
+        return (u32)(wcli_cp(p, "OK WIFI OFF", 11u) - out);
+    }
+
+    /* 4a. "wifi ps 0|1" */
+    if (wcli_pfx(cmd, cmd_len, "wifi ps ", 8u)) {
+        if (cmd_len < 9u) return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
+        if (cmd[8] == (u8)'0') {
+            g_wifi_ps_en = 0u;
+            wrt_ps_wake(now_ms, 0u);
+            return (u32)(wcli_cp(p, "OK WIFI PS OFF", 14u) - out);
+        }
+        g_wifi_ps_en = 1u;
+        g_wifi_ps_ms = now_ms;
+        return (u32)(wcli_cp(p, "OK WIFI PS ON", 13u) - out);
+    }
+
+    /* 4b. "fw rollback" */
+    if (wcli_pfx(cmd, cmd_len, "fw rollback", 11u)) {
+        const u32 *booted = (const u32 *)mc_weak_ptr(&g_esp_booted_slot);
+        void (*sel)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr(hal_esp_ota_select_slot);
+        if (!booted || !sel) return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
+        sel((*booted) ^ 1u, 2u);
+        if (g_wifi_node_ptr) g_wifi_node_ptr->flags |= 0x0200u;
+        return (u32)(wcli_cp(p, "OK rollback", 11u) - out);
+    }
+
+    /* 4b2. "fw tcp" */
+    if (wcli_pfx(cmd, cmd_len, "fw tcp", 6u)) {
+        g_wifi_tcp_ota_until = (now_ms + 900000u) | 1u;
+        wrt_ps_wake(now_ms, 0u);
+        return (u32)(wcli_cp(p, "OK TCP OTA :5000 15m", 20u) - out);
+    }
+
+    /* 4c. "wifi diag" */
+    if (wcli_pfx(cmd, cmd_len, "wifi diag", 9u)) {
+        u32 w[6];
+        void (*diag)(u32 *) = (void (*)(u32 *))mc_weak_ptr(hal_wifi_diag);
+        if (diag) {
+            diag(w);
+        } else {
+            const u8 *nb = (const u8 *)&g_wifi_net;
+            w[0] = g_wifi_net.dns_result;
+            w[1] = g_wifi_net.sntp_epoch;
+            w[2] = mc_rd_le32(nb + NET_OFF_ARP_TBL + 12u);
+            w[3] = mc_rd_le32(nb + NET_OFF_SOCKS + 64u);
+            w[4] = mc_rd_le32(nb + NET_OFF_SOCKS + 72u);
+            w[5] = mc_rd_le32(nb + NET_OFF_SOCKS + 84u);
+        }
+        for (u32 i = 0; i < 6u; i++) {
+            for (i32 sh = 28; sh >= 0; sh -= 4) {
+                *p++ = (u8)k_hex_upper[(w[i] >> (u32)sh) & 0x0Fu];
+            }
+            *p++ = (u8)' ';
+        }
+        return (u32)(p - out);
+    }
+
+    /* 5. "wifi status" */
+    if (wcli_pfx(cmd, cmd_len, "wifi status", 11u)) {
+        u8 mac[6];
+        memset(mac, 0, 6u);
+        void (*read_mac)(u8 *) = (void (*)(u8 *))mc_weak_ptr(hal_wifi_read_mac);
+        if (read_mac) read_mac(mac);
+        p = wcli_cp(p, "WIFI MAC=", 9u);
+        for (u32 i = 0; i < 6u; i++) {
+            *p++ = (u8)k_hex_upper[mac[i] >> 4];
+            *p++ = (u8)k_hex_upper[mac[i] & 0x0Fu];
+            if (i < 5u) *p++ = (u8)':';
+        }
+        p = wcli_cp(p, " st=", 4u);  p = wcli_u32(p, g_wifi_mac.state);
+        p = wcli_cp(p, " ip=", 4u);
+        const u8 *ipb = (const u8 *)&g_wifi_net.ip;
+        p = wcli_u32(p, ipb[0]); *p++ = (u8)'.';
+        p = wcli_u32(p, ipb[1]); *p++ = (u8)'.';
+        p = wcli_u32(p, ipb[2]); *p++ = (u8)'.';
+        p = wcli_u32(p, ipb[3]);
+        p = wcli_cp(p, " rx=", 4u);  p = wcli_u32(p, g_wifi_rx_cnt);
+        p = wcli_cp(p, " ch=", 4u);  p = wcli_u32(p, g_wifi_scan_ch ? g_wifi_scan_ch : g_wifi_mac.channel);
+        p = wcli_cp(p, " mq=", 4u);  p = wcli_u32(p, g_wifi_mqtt_st);
+        p = wcli_cp(p, " pub=", 5u); p = wcli_u32(p, g_wifi_mqtt_pub_cnt);
+#if defined(ARCH_XTENSA)
+        p = wcli_cp(p, " slp=", 5u); p = wcli_u32(p, g_wifi_ps_cnt);
+#endif
+        return (u32)(p - out);
+    }
+
+    /* 6. "mqtt.status" */
+    if (wcli_pfx(cmd, cmd_len, "mqtt.status", 11u)) {
+        mc_wifi_rt_mqtt_request_status();
+        return (u32)(wcli_cp(p, "OK mqtt status queued", 21u) - out);
+    }
+
+    /* 7. "get mqtt.status" */
+    if (wcli_pfx(cmd, cmd_len, "get mqtt.status", 15u)) {
+        p = wcli_cp(p, "wifi:", 5u);
+        p = (g_wifi_mac.state == WIFI_ST_CONNECTED) ? wcli_cp(p, "up", 2u) : wcli_cp(p, "off", 3u);
+        p = wcli_cp(p, " ntp:", 5u);
+        p = (g_wifi_net.sntp_epoch != 0u) ? wcli_cp(p, "ok", 2u) : wcli_cp(p, "no", 2u);
+#if defined(ARCH_XTENSA)
+        p = wcli_cp(p, " iata:", 6u);
+        const u8 *iata = (const u8 *)mc_weak_ptr(g_rptr_mqtt_iata);
+        if (iata && iata[0] != 0u) {
+            u32 n = 0; while (n < 7u && iata[n] != 0u) n++;
+            p = wcli_cp(p, (const char *)iata, n);
+        } else {
+            p = wcli_cp(p, "OMS", 3u);
+        }
+#endif
+        p = wcli_cp(p, " ommesh:", 8u);
+        if (g_wifi_mqtt_st == 3u)      p = wcli_cp(p, "up", 2u);
+        else if (g_wifi_mqtt_st == 0u) p = wcli_cp(p, "wait", 4u);
+        else                           p = wcli_cp(p, "conn", 4u);
+        p = wcli_cp(p, " pub=", 5u);
+        p = wcli_u32(p, g_wifi_mqtt_pub_cnt);
+        return (u32)(p - out);
+    }
+
+    /* 8. "get mqtt.iata" */
+    if (wcli_pfx(cmd, cmd_len, "get mqtt.iata", 13u)) {
+        p = wcli_cp(p, "> ", 2u);
+        const u8 *iata = (const u8 *)mc_weak_ptr(g_rptr_mqtt_iata);
+        if (iata && iata[0] != 0u) {
+            u32 n = 0; while (n < 7u && iata[n] != 0u) n++;
+            p = wcli_cp(p, (const char *)iata, n);
+        } else {
+            p = wcli_cp(p, "OMS", 3u);
+        }
+        return (u32)(p - out);
+    }
+
+    /* 9. "set mqtt.iata <X>" */
+    if (wcli_pfx(cmd, cmd_len, "set mqtt.iata ", 14u)) {
+        u8 *iata = (u8 *)mc_weak_ptr(g_rptr_mqtt_iata);
+        if (!iata) return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
+        u32 n = cmd_len - 14u;
+        if (n > 7u) n = 7u;
+        for (u32 i = 0; i < n; i++) {
+            u8 c = cmd[14u + i];
+            if (c >= (u8)'a' && c <= (u8)'z') c = (u8)(c - 32u);
+            iata[i] = c;
+        }
+        iata[n] = 0u;
+        return (u32)(wcli_cp(p, "OK", 2u) - out);
+    }
+
+    /* 10. "get mqtt.ommesh" */
+    if (wcli_pfx(cmd, cmd_len, "get mqtt.ommesh", 15u)) {
+        return wrt_mqtt_enabled()
+            ? (u32)(wcli_cp(p, "> on", 4u) - out)
+            : (u32)(wcli_cp(p, "> off", 5u) - out);
+    }
+
+    /* 11. "set mqtt.ommesh on|off" */
+    if (wcli_pfx(cmd, cmd_len, "set mqtt.ommesh ", 16u)) {
+        u32 *brk = (u32 *)mc_weak_ptr(&g_rptr_mqtt_brokers);
+        if (!brk || cmd_len < 17u) return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
+        u8 c0 = cmd[16];
+        u32 off = (c0 == (u8)'0') || (c0 == (u8)'o' && cmd_len >= 18u && cmd[17] == (u8)'f');
+        if (off) {
+            *brk &= ~0x08u;
+            wrt_mqtt_drop(now_ms, 0u);
+        } else {
+            *brk |= 0x08u;
+        }
+        return (u32)(wcli_cp(p, "OK", 2u) - out);
+    }
+
+    return 0u;
+}
+#endif

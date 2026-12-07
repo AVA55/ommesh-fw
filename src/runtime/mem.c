@@ -57,6 +57,16 @@ int memcmp(const void *a, const void *b, size_t n) {
     return 0;
 }
 
+__attribute__((weak))
+u32 __bswapsi2(u32 x) {
+    u32 b0 = (x & 0x000000FFu) << 24;
+    u32 b1 = (x & 0x0000FF00u) << 8;
+    u32 b2 = (x & 0x00FF0000u) >> 8;
+    u32 b3 = (x & 0xFF000000u) >> 24;
+    __asm__("" : "+r"(b0));
+    return b0 | b1 | b2 | b3;
+}
+
 #if defined(ARCH_ARM)
 __attribute__((weak)) void __aeabi_memcpy(void *d, const void *s, size_t n)  { memcpy(d, s, n); }
 __attribute__((weak)) void __aeabi_memcpy4(void *d, const void *s, size_t n) { memcpy(d, s, n); }
