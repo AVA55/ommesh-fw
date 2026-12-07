@@ -1,0 +1,32 @@
+/* ============================================================================
+ * MeshCore Shared Freestanding C — LoRa Radio Driver Declarations
+ * ============================================================================ */
+#ifndef MC_RADIO_H
+#define MC_RADIO_H
+
+#include "mc_core.h"
+
+/* HAL callbacks implemented per MCU in arch/<isa>/hal/ (or tests/mock_hal.c) */
+extern void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len);
+extern void hal_radio_reset(u32 level);
+extern u32  hal_radio_busy(void);
+extern void hal_radio_fem_mode(u32 mode);
+extern void hal_delay_ms(u32 ms);
+
+/* SX1262 Driver (ARM nRF52840 & Xtensa ESP32-S3) */
+u32 sx1262_init(const RadioParams *cfg);
+u32 sx1262_set_rx(void);
+u32 sx1262_tx(const u8 *buf, u32 len);
+i32 sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
+u32 sx1262_cad(void);
+u32 sx1262_cad_timeout_ms(const RadioParams *cfg);
+
+/* LR2021 Driver (RV32 ESP32-C6) */
+u32 lr2021_init(const RadioParams *cfg);
+u32 lr2021_set_rx(void);
+u32 lr2021_tx(const u8 *buf, u32 len);
+i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
+u32 lr2021_cad(void);
+u32 lr2021_cad_timeout_ms(const RadioParams *cfg);
+
+#endif /* MC_RADIO_H */
