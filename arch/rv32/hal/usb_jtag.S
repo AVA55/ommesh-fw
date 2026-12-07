@@ -12,12 +12,18 @@
  *   hal_serial_read_byte() -> i32 (0..255 or -1 if no byte available)
  * ============================================================================ */
 
+.include "meshcore_consts.inc"
+
+.weak g_esp_sim_flash_ptr
+.weak g_ps_state
+
 .equ PCR_BASE,                  0x60096000
 .equ PCR_USB_DEVICE_CONF,       0x8C
 
 .equ USB_JTAG_BASE,             0x6000F000
 .equ USB_EP1,                   0x00
 .equ USB_EP1_CONF,              0x04
+.equ USB_FRAM_NUM,              0x24
 
 .equ USB_CONF_WR_DONE,          (1 << 0)
 .equ USB_CONF_TX_FREE,          (1 << 1)
@@ -109,3 +115,61 @@ hal_serial_read_byte:
     li      a0, -1
     ret
 .size hal_serial_read_byte, .-hal_serial_read_byte
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_usb_host_active(void) -> 1 if USB host SOF seen within last 3000 ms
+ *   Reads USB_DEVICE.FRAM_NUM (0x6000F024) & 0x7FF and updates g_ps_state.
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_usb_host_active, "ax", @progbits
+.balign 4
+.globl hal_usb_host_active
+.type hal_usb_host_active, @function
+hal_usb_host_active:
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Luha_zero
+1:  la      t0, g_ps_state
+    beqz    t0, .Luha_zero
+
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    sw      s1, 4(sp)
+
+    mv      s0, t0
+    li      t0, USB_JTAG_BASE
+    lw      s1, USB_FRAM_NUM(t0)
+    andi    s1, s1, 0x7FF
+
+    call    hal_millis                  /* a0 = now_ms */
+    lhu     t1, PS_OFF_LAST_SOF_NUM(s0)
+    beq     s1, t1, .Luha_same
+    sh      s1, PS_OFF_LAST_SOF_NUM(s0)
+    bnez    a0, 2f
+    li      a0, 1                       /* avoid 0 sentinel at boot ms=0 */
+2:  sw      a0, PS_OFF_LAST_SOF_MS(s0)
+    li      t2, 1
+    j       .Luha_store
+
+.Luha_same:
+    lw      t1, PS_OFF_LAST_SOF_MS(s0)
+    li      t2, 0
+    beqz    t1, .Luha_store
+    sub     t3, a0, t1
+    li      t4, 3000
+    bgeu    t3, t4, .Luha_store
+    li      t2, 1
+
+.Luha_store:
+    sb      t2, PS_OFF_USB_ACTIVE(s0)
+    mv      a0, t2
+    lw      s1, 4(sp)
+    lw      s0, 8(sp)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+.Luha_zero:
+    li      a0, 0
+    ret
+.size hal_usb_host_active, .-hal_usb_host_active

@@ -44,6 +44,7 @@
     .weak hal_radio_irq
     .weak g_rptr_ts_tx_ready
     .weak g_rptr_ts_tx_pkt
+    .weak g_s3_ble_running
 
     .section .rodata
     .align 4
@@ -51,7 +52,8 @@
 .equ REP_BANNER_LEN, . - .Lrep_banner
 .Lrep_crlf:     .ascii "\r\n"
 .Lrep_fw_brand: .asciz "ommesh-fw"
-.Lrep_fw_ver:   .asciz "ommesh-fw 1"
+.Lrep_build_dt: .asciz "2026-12-06"
+.Lrep_fw_ver:   .asciz "ommesh-fw 1-rs"
 .Lrep_jwt_aud:  .asciz "mqtt.letsmesh.net"
 .Lrep_mq_topic: .ascii "meshcore/status"
 .Lrep_fw_ble:   .ascii "fw ble"
@@ -399,6 +401,11 @@ rep_poll_telemetry_ui:
     mov     a11, a3
     call8   app_poll_button
     beqz    a10, .Lrpt_ui_tick
+    mov     a6, a10
+    mov     a10, a3
+    movi    a11, 3000
+    call8   mc_powersave_note_activity
+    mov     a10, a6
     bltz    a10, .Lrpt_btn_draw
     mov     a11, a10
     movi    a10, g_ui
@@ -838,6 +845,7 @@ app_main:
     call8   hal_millis
     movi    a8, g_last_sec_ms
     s32i    a10, a8, 0
+    call8   mc_powersave_init
 
     /* === Main Repeater Loop === */
 .Lrep_loop:
@@ -936,6 +944,9 @@ app_main:
     call8   sx1262_poll_rx
     blti    a10, 1, .Lrep_poll_cli
     mov     a7, a10                 /* rx_len */
+    l32i    a10, a4, NODE_OFF_UPTIME_MS
+    movi    a11, 2000
+    call8   mc_powersave_note_activity
 
     /* Update noise floor tracker with signed RSSI (-rssi_abs dBm) */
     l8ui    a11, sp, 1
@@ -1177,10 +1188,106 @@ app_main:
     call8   hal_delay_ms
     call8   hal_reboot
 .Lrep_ser_poll:
+    /* Persist dirty powersaving toggle to Blob::Prefs when BLE is not connected */
+    movi    a8, g_ps_state
+    l8ui    a9, a8, PS_OFF_PREFS_DIRTY
+    beqz    a9, .Lrep_ser_rd
+    call8   hal_ble_is_connected
+    bnez    a10, .Lrep_ser_rd
+    movi    a8, g_ps_state
+    movi    a9, 0
+    s8i     a9, a8, PS_OFF_PREFS_DIRTY
+    movi    a8, g_esp_sim_flash_ptr
+    l32i    a8, a8, 0
+    bnez    a8, .Lrep_ser_rd
+    movi    a8, g_esp_mc_base
+    l32i    a12, a8, 0
+    beqz    a12, .Lrep_ser_rd
+    mov     a10, a4
+    movi    a11, g_esp_flash_ops
+    movi    a13, g_nvm_stage
+    call8   mc_repeater_save_powersaving
+
+.Lrep_ser_rd:
     call8   hal_serial_read_byte
     bgez    a10, .Lrep_has_serial
-    l32i    a8, sp, 4               /* skip waiti if Wi-Fi just processed RX */
+    l32i    a8, sp, 4               /* skip waiti if Wi-Fi/BLE just processed RX */
     bnez    a8, .Lrep_loop
+
+    /* Power Saving idle policy (when NODE_FLAG_POWERSAVING is set and idle) */
+    l16ui   a8, a4, NODE_OFF_FLAGS
+    bbci    a8, 1, .Lrep_std_idle
+    movi    a8, g_bin_len
+    l32i    a8, a8, 0
+    bnez    a8, .Lrep_std_idle
+    movi    a8, g_cli_pos
+    l32i    a8, a8, 0
+    bnez    a8, .Lrep_std_idle
+    movi    a8, g_ui_ota_state
+    l32i    a8, a8, 0
+    bnez    a8, .Lrep_std_idle
+    movi    a8, g_ui
+    l8ui    a9, a8, 4               /* UI_OFF_IS_DOWN */
+    bnez    a9, .Lrep_std_idle
+    l8ui    a9, a8, 6               /* UI_OFF_CLICKS */
+    bnez    a9, .Lrep_std_idle
+    l32i    a8, a4, NODE_OFF_UPTIME_MS
+    movi    a9, g_ps_state
+    l32i    a9, a9, PS_OFF_AWAKE_UNTIL_MS
+    sub     a8, a8, a9
+    bltz    a8, .Lrep_std_idle
+    movi    a8, mc_wifi_rt_is_awake
+    beqz    a8, .Lrep_ps_chk_ble
+    callx8  a8
+    bnez    a10, .Lrep_std_idle
+
+.Lrep_ps_chk_ble:
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Lrep_ps_xtal10
+    l32i    a8, a8, 0
+    bnez    a8, .Lrep_ps_ble
+
+.Lrep_ps_xtal10:
+    /* No BLE & no Wi-Fi awake: drop to 10 MHz XTAL, sleep with DIO1/BTN wake, restore 40 MHz */
+    call8   hal_usb_host_active
+    movi    a7, 250
+    bnez    a10, 1f
+    l32i    a8, a4, NODE_OFF_UPTIME_MS
+    movi    a9, 120000
+    movi    a7, 1000
+    bltu    a8, a9, 1f
+    movi    a7, 2000
+1:
+    call8   hal_cpu_set_xtal10
+    mov     a10, a7
+    call8   hal_idle_sleep_ms
+    mov     a7, a10
+    call8   hal_cpu_set_xtal40
+    beqz    a7, .Lrep_loop
+    call8   hal_millis
+    mov     a11, a10
+    mov     a10, a7
+    call8   mc_powersave_record
+    j       .Lrep_loop
+
+.Lrep_ps_ble:
+    /* BLE running: stay at 40 MHz XTAL (never touch divider during BLE), sleep 15/100 ms */
+    call8   hal_ble_is_connected
+    mov     a8, a10
+    movi    a10, 100
+    beqz    a8, 1f
+    movi    a10, 15
+1:
+    call8   hal_idle_sleep_ms
+    mov     a7, a10
+    beqz    a7, .Lrep_loop
+    call8   hal_millis
+    mov     a11, a10
+    mov     a10, a7
+    call8   mc_powersave_record
+    j       .Lrep_loop
+
+.Lrep_std_idle:
     movi    a10, 20
     movi    a8, mc_wifi_rt_is_awake
     beqz    a8, 2f
@@ -1192,6 +1299,11 @@ app_main:
 2:  call8   hal_idle_ms
     j       .Lrep_loop
 .Lrep_has_serial:
+    mov     a7, a10
+    l32i    a10, a4, NODE_OFF_UPTIME_MS
+    movi    a11, 3000
+    call8   mc_powersave_note_activity
+    mov     a10, a7
 
     /* Check active '<' binary frame state first */
     movi    a8, g_bin_len
@@ -1333,16 +1445,19 @@ app_main:
     s8i     a8, a7, 2
     movi    a8, 8
     s8i     a8, a7, 3
-    /* Copy "meshcore-asm" at +8 */
-    movi    a8, .Lrep_fw_brand
+    /* Copy build_date at +8 (NUL-terminated, max 12 bytes) */
+    movi    a8, .Lrep_build_dt
     addi    a9, a7, 8
     movi    a10, 12
-2:  l8ui    a11, a8, 0
+2:  beqz    a10, 21f
+    l8ui    a11, a8, 0
+    beqz    a11, 21f
     s8i     a11, a9, 0
     addi    a8, a8, 1
     addi    a9, a9, 1
     addi    a10, a10, -1
-    bnez    a10, 2b
+    j       2b
+21:
     /* Copy board name at +20 */
     l32i    a8, a5, BCFG_OFF_NAME_PTR
     addi    a9, a7, 20
@@ -1355,16 +1470,19 @@ app_main:
     addi    a9, a9, 1
     addi    a10, a10, -1
     j       3b
-4:  /* Copy "ommesh-fw 1" at +60 */
+4:  /* Copy "ommesh-fw 1-rs" at +60 (NUL-terminated, max 20 bytes) */
     movi    a8, .Lrep_fw_ver
     addi    a9, a7, 60
-    movi    a10, 11
-5:  l8ui    a11, a8, 0
+    movi    a10, 20
+5:  beqz    a10, 51f
+    l8ui    a11, a8, 0
+    beqz    a11, 51f
     s8i     a11, a9, 0
     addi    a8, a8, 1
     addi    a9, a9, 1
     addi    a10, a10, -1
-    bnez    a10, 5b
+    j       5b
+51:
     movi    a10, 82
 
 .Lrep_bin_emit:
@@ -1429,9 +1547,13 @@ app_main:
     j       .Lrep_loop
 
 .Lrep_chk_mcrs:
-    /* Dispatch 0x70 MCRS v3 -> mc_mcrs_handle_cmd */
+    /* Dispatch raw 0x70 MCRS v3 ONLY when byte 1 is a binary subcmd (0x00..0x04),
+     * NOT printable ASCII like "powersaving" ('p'=0x70, 'o'=0x6F)! */
     movi    a10, MCRS_OPCODE
     bne     a8, a10, .Lrep_chk_ble_pdu
+    bltui   a7, 2, .Lrep_chk_ble_pdu
+    l8ui    a10, a9, 1
+    bgeui   a10, 0x05, .Lrep_chk_ble_pdu
     mov     a10, a4
     mov     a11, a9
     mov     a12, a7

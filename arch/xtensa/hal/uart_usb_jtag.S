@@ -6,6 +6,12 @@
  * Windowed ABI, dc232b + ESP32-S3 compatible.
  * ============================================================================ */
 
+#undef BOARD_HELTEC_V4
+#undef BOARD_HELTEC_V3
+#undef BOARD_HELTEC_PAPER
+#undef BOARD_T3S3
+#include "meshcore_consts.inc"
+
 .equ UART0_BASE,                0x60000000
 .equ UART_FIFO_OFF,             0x00
 .equ UART_CLKDIV_OFF,           0x14
@@ -16,8 +22,12 @@
 .equ USB_JTAG_BASE,             0x60038000
 .equ USB_JTAG_EP1_OFF,          0x00
 .equ USB_JTAG_EP1_CONF_OFF,     0x04
+.equ USB_JTAG_FRAM_NUM_OFF,     0x24
 
 .equ BCFG_OFF_SERIAL_TYPE,      1
+
+    .weak g_ps_state
+    .weak g_esp_sim_flash_ptr
 
     .text
 
@@ -174,3 +184,62 @@ hal_dbg_ch:
     memw
     retw.n
     .size hal_dbg_ch, .-hal_dbg_ch
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_usb_host_active(void) -> 1 if USB-Serial/JTAG host active, else 0
+ *   Always returns 0 on UART0 CP2102 boards (Heltec V3, Heltec Paper) and QEMU.
+ *   On native USB-Serial/JTAG boards (Heltec V4, T3-S3), tracks SOF counter
+ *   changes in USB_SERIAL_JTAG_FRAM_NUM (0x60038024) within 3000 ms window.
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_usb_host_active, "ax", @progbits
+    .align 4
+    .global hal_usb_host_active
+    .type hal_usb_host_active, @function
+hal_usb_host_active:
+    entry   sp, 32
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Luha_no
+1:
+    movi    a4, g_board_cfg
+    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    bnez    a8, .Luha_no
+
+    movi    a4, USB_JTAG_BASE
+    l32i    a4, a4, USB_JTAG_FRAM_NUM_OFF
+    extui   a4, a4, 0, 11           /* FRAM_NUM[10:0] */
+    call8   hal_millis
+    mov     a5, a10                 /* now_ms */
+
+    movi    a6, g_ps_state
+    beqz    a6, .Luha_no
+    l16ui   a8, a6, PS_OFF_LAST_SOF_NUM
+    beq     a4, a8, .Luha_same
+    s16i    a4, a6, PS_OFF_LAST_SOF_NUM
+    s32i    a5, a6, PS_OFF_LAST_SOF_MS
+    movi    a8, 1
+    s8i     a8, a6, PS_OFF_USB_ACTIVE
+    movi    a2, 1
+    retw.n
+
+.Luha_same:
+    l32i    a8, a6, PS_OFF_LAST_SOF_MS
+    bnez    a8, 2f
+    beqz    a4, .Luha_clear
+2:
+    sub     a9, a5, a8
+    movi    a10, 3000
+    bgeu    a9, a10, .Luha_clear
+    movi    a8, 1
+    s8i     a8, a6, PS_OFF_USB_ACTIVE
+    movi    a2, 1
+    retw.n
+
+.Luha_clear:
+    movi    a8, 0
+    s8i     a8, a6, PS_OFF_USB_ACTIVE
+.Luha_no:
+    movi    a2, 0
+    retw.n
+    .size hal_usb_host_active, .-hal_usb_host_active

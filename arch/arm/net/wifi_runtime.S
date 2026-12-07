@@ -26,6 +26,8 @@
     .weak hal_wifi_tx_raw
     .weak hal_wifi_deinit
     .weak mc_ota_dispatch_active
+    .weak mc_mcrs_handle_cmd
+    .weak g_node_state
     .weak g_rptr_mqtt_iata
     .weak g_rptr_mqtt_brokers
 
@@ -1247,7 +1249,7 @@ _wrt_tf_rx:
  * ============================================================================ */
     .section .rodata.wifi_comp, "a", %progbits
 .Lwcr_brand:    .asciz "ommesh-fw"
-.Lwcr_ver:      .ascii "ommesh-fw 1"
+.Lwcr_ver:      .ascii "ommesh-fw 1-rs"
 
     .section .text._wrt_comp_rx, "ax", %progbits
     .thumb_func
@@ -1358,7 +1360,7 @@ _wrt_comp_rx:
     ldr     r0, =.Lwcr_ver
     movs    r2, #0
 6:  ldrb    r3, [r0, r2]; adds r12, r2, #60; strb r3, [r1, r12]
-    adds    r2, r2, #1; cmp r2, #11; blo 6b
+    adds    r2, r2, #1; cmp r2, #14; blo 6b
     ldr     r1, =g_wifi_app_tx
     movs    r2, #COMP_FRAME_OUT; strb r2, [r1, #0]
     movs    r2, #82; strb r2, [r1, #1]
@@ -1371,6 +1373,38 @@ _wrt_comp_rx:
     b       .Lwcr_shift
 
 .Lwcr_chk_ota:
+    cmp     r0, #MCRS_OPCODE
+    bne     .Lwcr_chk_ota_range
+    cmp     r10, #2
+    blo     .Lwcr_shift
+    ldrb    r1, [r7, #4]
+    cmp     r1, #MCRS_SUB_INFO
+    bne     .Lwcr_shift
+    ldr     r12, =mc_mcrs_handle_cmd
+    cmp     r12, #0
+    beq     .Lwcr_shift
+    movs    r1, #255
+    str     r1, [sp, #0]
+    ldr     r0, =g_node_state
+    adds    r1, r7, #3
+    mov     r2, r10
+    ldr     r3, =g_wifi_app_tx
+    adds    r3, r3, #3
+    blx     r12
+    cmp     r0, #0
+    beq     .Lwcr_shift
+    ldr     r1, =g_wifi_app_tx
+    movs    r2, #COMP_FRAME_OUT; strb r2, [r1, #0]
+    strb    r0, [r1, #1]
+    lsrs    r3, r0, #8; strb r3, [r1, #2]
+    adds    r2, r0, #3
+    mov     r0, r4
+    bl      _wrt_tcp_tx
+    movs    r0, #1
+    str     r0, [sp, #4]
+    b       .Lwcr_shift
+
+.Lwcr_chk_ota_range:
     cmp     r0, #REQ_TYPE_OTA_BEGIN
     blo     .Lwcr_shift
     cmp     r0, #REQ_TYPE_OTA_MANIFEST

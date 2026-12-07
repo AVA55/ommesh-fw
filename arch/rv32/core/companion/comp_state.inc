@@ -168,7 +168,7 @@ g_comp_autoadd_hops:    .byte 64
 #else
 .Lcomp_mfr:         .asciz "XIAO ESP32-C6 LR2021"
 #endif
-.Lcomp_fw_ver:      .asciz "ommesh-fw 1"
+.Lcomp_fw_ver:      .asciz "ommesh-fw 1-rs"
 .Lcomp_reboot_kw:   .ascii "reboot"
 .Lcomp_pub_name:    .asciz "Public"
 .Lcomp_pub_psk:     .byte 0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a

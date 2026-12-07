@@ -91,6 +91,7 @@
     .weak g_comp_tx_pkt
     .weak mc_packet_hash
     .weak mc_seen_check_add
+    .weak g_board_cfg
 
     .section .rodata
     .align 4
@@ -215,12 +216,17 @@ mc_mcrs_push_peer_data:
 
     movi    a4, g_pdq_count
     l32i    a5, a4, 0
-    movi    a8, PDQ_SLOTS
-    bgeu    a5, a8, .Lqpd_fail
-
     movi    a6, g_pdq_head
-    l32i    a6, a6, 0
-    add     a6, a6, a5
+    l32i    a7, a6, 0
+    movi    a8, PDQ_SLOTS
+    bltu    a5, a8, .Lqpd_not_full
+    /* Queue full: drop oldest slot to make room */
+    addi    a7, a7, 1
+    extui   a7, a7, 0, 3
+    s32i    a7, a6, 0
+    addi    a5, a5, -1
+.Lqpd_not_full:
+    add     a6, a7, a5
     extui   a6, a6, 0, 3            /* tail = (head + count) & 7 */
 
     movi    a8, PDQ_STRIDE
@@ -437,34 +443,72 @@ mc_mcrs_handle_cmd:
     movi    a8, MCRS_VERSION        /* 3 */
     s8i     a8, a5, 2
 
+    /* Wire board_id (fallback to g_board_cfg[0] when node==0 or node->board_id==0) */
+    movi    a10, 0
+    beqz    a2, 1f
     l8ui    a10, a2, NODE_OFF_BOARD_ID
-    call8   mcrs_map_board
-    s8i     a10, a5, 3              /* wire board_id */
+1:  bnez    a10, 2f
+    movi    a8, g_board_cfg
+    beqz    a8, 2f
+    l8ui    a10, a8, 0
+2:  call8   mcrs_map_board
+    mov     a7, a10                 /* a7 = wire board_id */
+    s8i     a7, a5, 3               /* wire board_id */
 
-    l8ui    a8, a2, NODE_OFF_ROLE
-    movi    a9, MCRS_ROLE_COMPANION
-    movi    a10, MC_ADV_TYPE_CHAT
-    beq     a8, a10, .Lsi_role
     movi    a9, MCRS_ROLE_REPEATER
+    beqz    a2, .Lsi_role
+    l8ui    a8, a2, NODE_OFF_ROLE
+    movi    a10, MC_ADV_TYPE_CHAT
+    bne     a8, a10, .Lsi_role
+    movi    a9, MCRS_ROLE_COMPANION
 .Lsi_role:
     s8i     a9, a5, 4               /* wire role */
 
-    /* Release counter = 28 (u32 LE) at out[5..8] */
-    movi    a8, 28
-    s8i     a8, a5, 5
+    /* Release counter = 0 (local build, u32 LE) at out[5..8] */
     movi    a8, 0
+    s8i     a8, a5, 5
     s8i     a8, a5, 6
     s8i     a8, a5, 7
     s8i     a8, a5, 8
 
-    /* Caps bitmask = 0x0003FFFF (bits 0..17, all MCRS v3 caps) at out[9..12] */
-    movi    a8, 0xFF
+    /* Per-board & per-role MCRS_CAP_* bitmask at out[9..12]
+     * Xtensa common HW: SCREEN|LED|WIFI|ADC_MULT|SENSORS (0x0453)
+     * Heltec V4 adds FEM_LNA (0x0020)
+     * Companion adds OTA|ROLLBACK|TIMESYNC|POWERSAVING|PEER_DATA (0x14380)
+     * Repeater adds OTA|ROLLBACK|TIMESYNC|POWERSAVING|ACL_PAGES|MQTT|WIFI_OTA|BLE_OTA (0x2F380)
+     *   + ROOM (0x0800) if room mode enabled (node->flags bit 2 or role == ROOM) */
+    movi    a8, (MCRS_CAP_SCREEN | MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_ADC_MULT | MCRS_CAP_SENSORS | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_TIMESYNC | MCRS_CAP_POWERSAVING)
+    movi    a10, MCRS_BOARD_HELTEC_V4
+    bne     a7, a10, .Lsi_cap_role
+    movi    a10, MCRS_CAP_FEM_LNA
+    or      a8, a8, a10
+.Lsi_cap_role:
+    movi    a10, MCRS_ROLE_COMPANION
+    bne     a9, a10, .Lsi_cap_rptr
+    movi    a10, MCRS_CAP_PEER_DATA
+    or      a8, a8, a10
+    j       .Lsi_cap_wr
+.Lsi_cap_rptr:
+    movi    a10, (MCRS_CAP_ACL_PAGES | MCRS_CAP_MQTT | MCRS_CAP_WIFI_OTA | MCRS_CAP_BLE_OTA)
+    or      a8, a8, a10
+    beqz    a2, .Lsi_cap_wr
+    l16ui   a10, a2, NODE_OFF_FLAGS
+    extui   a10, a10, 2, 1
+    bnez    a10, .Lsi_cap_room
+    l8ui    a10, a2, NODE_OFF_ROLE
+    movi    a11, MC_ADV_TYPE_ROOM
+    bne     a10, a11, .Lsi_cap_wr
+.Lsi_cap_room:
+    movi    a10, MCRS_CAP_ROOM
+    or      a8, a8, a10
+.Lsi_cap_wr:
     s8i     a8, a5, 9
-    s8i     a8, a5, 10
-    movi    a8, 0x03
-    s8i     a8, a5, 11
-    movi    a8, 0x00
-    s8i     a8, a5, 12
+    extui   a10, a8, 8, 8
+    s8i     a10, a5, 10
+    extui   a10, a8, 16, 8
+    s8i     a10, a5, 11
+    extui   a10, a8, 24, 8
+    s8i     a10, a5, 12
 
     /* Version length + string at out[13..] */
     movi    a8, MCRS_VER_LEN

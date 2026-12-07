@@ -1059,15 +1059,123 @@ mc_repeater_rx_admin_pkt:
     j       .Lrap_rq_send
 
 .Lrap_rq_mcrs:
-    la      t0, mc_mcrs_handle_cmd; beqz t0, .Lrap_ret0
+    /* Require dec_len >= 6: [ts(4), 0x70, subcmd, ...] */
+    li      t0, 6
+    bltu    s4, t0, .Lrap_ret0
+    lbu     t0, 5(s5)
+    li      t1, MCRS_SUB_INFO
+    beq     t0, t1, .Lrap_mcrs_info
+    li      t1, MCRS_SUB_ACL_PAGE
+    beq     t0, t1, .Lrap_mcrs_acl
+    j       .Lrap_ret0
+
+.Lrap_mcrs_info:
+    la      t0, mc_mcrs_handle_cmd
+    beqz    t0, .Lrap_ret0
     mv      a0, s0
     addi    a1, s5, 4
-    addi    a2, s4, -4
+    li      a2, 2
     addi    a3, s6, 4
     li      a4, 120
     jalr    ra, t0, 0
-    beqz    a0, .Lrap_ret0
-    addi    a3, a0, 4
+    li      t0, 2
+    bltu    a0, t0, .Lrap_ret0
+    lbu     t0, 4(s6)
+    li      t1, MCRS_OPCODE
+    bne     t0, t1, .Lrap_ret0
+    /* Strip leading 0x70: reply = [sender_ts(4 LE), subcmd, ...body] */
+    addi    t2, a0, -1
+    li      t3, 0
+1:  bgeu    t3, t2, 2f
+    addi    t4, s6, 5
+    add     t4, t4, t3
+    lbu     t5, 0(t4)
+    addi    t4, s6, 4
+    add     t4, t4, t3
+    sb      t5, 0(t4)
+    addi    t3, t3, 1
+    j       1b
+2:  addi    a3, t2, 4
+    j       .Lrap_rq_send
+
+.Lrap_mcrs_acl:
+    /* Admin-only SUB_ACL_PAGE served directly from g_rptr_admin_acl (40B stride) */
+    lw      t0, 384(sp)
+    beqz    t0, .Lrap_ret0
+    lbu     t1, 32(t0)
+    andi    t1, t1, PERM_ACL_ROLE_MASK
+    li      t2, PERM_ACL_ADMIN
+    bne     t1, t2, .Lrap_ret0
+
+    li      a5, 0                       /* offset = 0 default */
+    li      t0, 7
+    bltu    s4, t0, 1f
+    lbu     a5, 6(s5)
+1:  /* Flood-safe max_rows (cap 20) */
+    li      a6, 20
+    lbu     t0, PKT_OFF_HEADER(s1)
+    andi    t0, t0, MC_PH_ROUTE_MASK
+    li      t1, 1
+    bgtu    t0, t1, 2f
+    lbu     t0, PKT_OFF_PATH_LEN(s1)
+    srli    t1, t0, 6
+    li      t2, 3
+    beq     t1, t2, 2f
+    addi    t1, t1, 1
+    andi    t2, t0, MC_PATH_HASH_COUNT_MASK
+    mul     t1, t1, t2                  /* path_bytes */
+    li      t2, 149                     /* 156 - 7B header */
+    li      a6, 0
+    bgeu    t1, t2, 2f
+    sub     t2, t2, t1
+    li      t3, 7
+    divu    a6, t2, t3
+    li      t3, 20
+    bleu    a6, t3, 2f
+    mv      a6, t3
+2:  la      t0, g_rptr_admin_cnt
+    lw      t1, 0(t0)
+    li      t2, 16
+    bleu    t1, t2, 3f
+    mv      t1, t2
+3:  la      t2, g_rptr_admin_acl
+    li      t3, 0                       /* i */
+    li      a4, 0                       /* total visible */
+    li      a7, 0                       /* returned */
+    li      a3, 7                       /* cursor in s6 */
+    li      t0, MCRS_SUB_ACL_PAGE
+    sb      t0, 4(s6)
+.Lrmc_acl_lp:
+    bgeu    t3, t1, .Lrmc_acl_dn
+    lbu     t4, 32(t2)
+    beqz    t4, .Lrmc_acl_nx
+    bltu    a4, a5, .Lrmc_acl_it
+    bgeu    a7, a6, .Lrmc_acl_it
+    add     t6, s6, a3
+    lbu     t5, 0(t2)
+    sb      t5, 0(t6)
+    lbu     t5, 1(t2)
+    sb      t5, 1(t6)
+    lbu     t5, 2(t2)
+    sb      t5, 2(t6)
+    lbu     t5, 3(t2)
+    sb      t5, 3(t6)
+    lbu     t5, 4(t2)
+    sb      t5, 4(t6)
+    lbu     t5, 5(t2)
+    sb      t5, 5(t6)
+    sb      t4, 6(t6)
+    addi    a3, a3, 7
+    addi    a7, a7, 1
+.Lrmc_acl_it:
+    addi    a4, a4, 1
+.Lrmc_acl_nx:
+    addi    t2, t2, 40
+    addi    t3, t3, 1
+    j       .Lrmc_acl_lp
+.Lrmc_acl_dn:
+    sb      a4, 5(s6)                   /* total */
+    sb      a7, 6(s6)                   /* returned */
     j       .Lrap_rq_send
 
 .Lrap_rq_ota:

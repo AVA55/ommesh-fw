@@ -161,7 +161,11 @@ mc_mcrs_meta:
 #endif
     .byte 0                     /* reserved */
     .word 0                     /* release counter (0 = local) */
-    .word (MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_WIFI_OTA | MCRS_CAP_MQTT | MCRS_CAP_TIMESYNC | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
+#ifdef ROLE_COMPANION
+    .word (MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_POWERSAVING | MCRS_CAP_PEER_DATA)
+#else
+    .word (MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_BLE_OTA | MCRS_CAP_WIFI_OTA | MCRS_CAP_POWERSAVING | MCRS_CAP_MQTT | MCRS_CAP_ACL_PAGES)
+#endif
     .byte 11
     .ascii "ommesh-fw 1"
     .byte 0

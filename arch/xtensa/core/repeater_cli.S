@@ -46,7 +46,7 @@ g_rptr_screen_dirty:.space 1
     .section .rodata
     .align 4
 .Lstr_ver:          .asciz "ver"
-.Lstr_ver_resp:     .asciz "ommesh-fw 1"
+.Lstr_ver_resp:     .asciz "ommesh-fw 1-rs"
 .Lstr_get_name:     .asciz "get name"
 .Lstr_set_name:     .asciz "set name "
 .Lstr_get_radio:    .asciz "get radio"
@@ -1025,7 +1025,7 @@ _mc_repeater_cli_inner:
     mov     a11, a4
     movi    a12, .Lstr_clkreboot
     call8   cli_eq
-    beqz    a10, .Lcli_chk_mcrs
+    beqz    a10, .Lcli_chk_fw
     movi    a8, 1715806200
     s32i    a8, a2, NODE_OFF_RTC_SEC
     movi    a8, mc_timesync_note_set
@@ -1041,21 +1041,6 @@ _mc_repeater_cli_inner:
     mov     a11, a6
     movi    a12, 0
     movi    a13, .Lstr_reb_ok
-    call8   cli_append_cstr
-    mov     a2, a10
-    retw.n
-
-.Lcli_chk_mcrs:
-    /* 13. "mcrs" */
-    mov     a10, a3
-    mov     a11, a4
-    movi    a12, .Lstr_mcrs
-    call8   cli_eq
-    beqz    a10, .Lcli_chk_fw
-    mov     a10, a5
-    mov     a11, a6
-    movi    a12, 0
-    movi    a13, .Lstr_mcrs_resp
     call8   cli_append_cstr
     mov     a2, a10
     retw.n

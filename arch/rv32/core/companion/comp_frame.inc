@@ -1299,7 +1299,7 @@ mc_companion_handle_frame:
     lbu     t0, 0(s1); li t1, ' '; bne t0, t1, .Lccli_disp; addi s1, s1, 1; addi s2, s2, -1; j 5b
 .Lccli_disp:
     la      a1, .Ls_ccli_ver; call _ccli_eq; beqz a0, 1f
-    la      a0, .Lcomp_fw_ver; li a1, 11; call .Lcomp_put_bytes; j .Lcomp_finalize
+    la      a0, .Lcomp_fw_ver; li a1, 14; call .Lcomp_put_bytes; j .Lcomp_finalize
 1:  la      a1, .Ls_ccli_board; call _ccli_eq; beqz a0, 2f
     la      a0, .Lcomp_mfr; li a1, 20; call .Lcomp_put_bytes; j .Lcomp_finalize
 2:  la      a1, .Ls_ccli_gfg; call _ccli_eq; beqz a0, 3f

@@ -164,11 +164,20 @@ mc_companion_rx_packet:
     li      t1, 0; bgeu t0, s8, 1f; addi t2, sp, 64; add t2, t2, t0; lbu t1, 0(t2)
 1:  sw      t1, 484(sp)
     lw      t2, 472(sp); beqz t2, 2f; lw t3, NODE_OFF_RTC_SEC(s0); sw t3, 136(t2)
-2:  la      t0, g_comp_fg_en; lbu t0, 0(t0); beqz t0, .Lrx_pd_q
-    la      t0, mc_flood_guard_peer_dup; beqz t0, .Lrx_pd_q
-    la      a0, g_comp_fg_state; addi a1, sp, 32; lw a2, 476(sp); mv a3, s9; addi a4, sp, (64 + 8); mv a5, s10
+2:  la      t0, mc_flood_guard_peer_dup
+    beqz    t0, .Lrx_pd_not_dup
+    la      a0, g_comp_fg_state
+    addi    a1, sp, 32
+    lw      a2, 476(sp)
+    mv      a3, s9
+    addi    a4, sp, (64 + 8)
+    mv      a5, s10
     jalr    ra, t0, 0
-    bnez    a0, .Lrx_pd_ack
+    beqz    a0, .Lrx_pd_not_dup
+    li      s9, 1
+    j       .Lrx_pd_ack
+.Lrx_pd_not_dup:
+    li      s9, 0
 .Lrx_pd_q:
     addi    s7, sp, 248
     li      t0, MCRS_OPCODE;             sb t0, 0(s7)
@@ -187,12 +196,28 @@ mc_companion_rx_packet:
 7:  la      t0, mc_mcrs_push_peer_data; beqz t0, .Lrx_pd_ack
     mv      a0, s7; addi a1, s10, 17; jalr ra, t0, 0
 .Lrx_pd_ack:
+    .weak hal_rng_fill
     addi    a0, sp, 488; call mc_sha256_init
     addi    a0, sp, 488; addi a1, sp, 64; addi a2, s10, 8; call mc_sha256_update
     addi    a0, sp, 488; addi a1, sp, 484; li a2, 1; call mc_sha256_update
     addi    a0, sp, 488; addi a1, sp, 32; li a2, 32; call mc_sha256_update
     addi    a0, sp, 488; addi a1, sp, 248; call mc_sha256_final
-    mv      a0, sp; li a1, MC_PT_ACK; addi a2, sp, 248; li a3, 4; call _rx_build_return_pkt
+    /* Build 6-byte auto-ACK: [ack4, ext_attempt, rand1] */
+    lbu     t0, 484(sp)
+    sb      t0, 252(sp)
+    la      t0, hal_rng_fill
+    beqz    t0, 1f
+    addi    a0, sp, 253
+    li      a1, 1
+    jalr    ra, t0, 0
+    j       2f
+1:  lw      t0, NODE_OFF_UPTIME_MS(s0)
+    lbu     t1, 253(sp)
+    xor     t0, t0, t1
+    sb      t0, 253(sp)
+2:  mv      a0, sp; li a1, MC_PT_ACK; addi a2, sp, 248; li a3, 6; call _rx_build_return_pkt
+    /* Skip PUSH_MCRS on FloodGuard duplicate (still sent auto-ACK!) */
+    bnez    s9, .Lrx_none
     lw      t0, 432(sp); beqz t0, .Lrx_none
     li      t1, COMP_FRAME_OUT;            sb t1, 0(t0)
     li      t1, 2;                         sb t1, 1(t0)
@@ -367,13 +392,44 @@ mc_companion_rx_packet:
 3:  mv      a0, sp; li a1, MC_PT_RESPONSE; mv a2, s6; call _rx_build_return_pkt
     j       .Lrx_none
 .Lrx_rq_mcrs:
-    li      t0, 6; bltu s8, t0, .Lrx_none
-    lbu     t0, 5(s7); li t1, MCRS_SUB_INFO; bne t0, t1, .Lrx_none
-    la      t0, mc_mcrs_handle_cmd; beqz t0, .Lrx_none
-    addi    s6, sp, 248; lw t1, 0(s7); sw t1, 0(s6)
-    mv      a0, s0; addi a1, s7, 4; li a2, 2; addi a3, s6, 4; li a4, 64; jalr ra, t0, 0
-    beqz    a0, .Lrx_none
-    addi    a3, a0, 4; mv a0, sp; li a1, MC_PT_RESPONSE; mv a2, s6; call _rx_build_return_pkt
+    li      t0, 6
+    bltu    s8, t0, .Lrx_none
+    lbu     t0, 5(s7)
+    li      t1, MCRS_SUB_INFO
+    bne     t0, t1, .Lrx_none
+    la      t0, mc_mcrs_handle_cmd
+    beqz    t0, .Lrx_none
+    addi    s6, sp, 248
+    lw      t1, 0(s7)
+    sw      t1, 0(s6)
+    mv      a0, s0
+    addi    a1, s7, 4
+    li      a2, 2
+    addi    a3, s6, 4
+    li      a4, 64
+    jalr    ra, t0, 0
+    li      t0, 2
+    bltu    a0, t0, .Lrx_none
+    lbu     t0, 4(s6)
+    li      t1, MCRS_OPCODE
+    bne     t0, t1, .Lrx_none
+    /* Strip leading 0x70 opcode byte: reply = [sender_ts(4 LE), subcmd, ...body] */
+    addi    t2, a0, -1
+    li      t3, 0
+1:  bgeu    t3, t2, 2f
+    addi    t4, s6, 5
+    add     t4, t4, t3
+    lbu     t5, 0(t4)
+    addi    t4, s6, 4
+    add     t4, t4, t3
+    sb      t5, 0(t4)
+    addi    t3, t3, 1
+    j       1b
+2:  addi    a3, t2, 4
+    mv      a0, sp
+    li      a1, MC_PT_RESPONSE
+    mv      a2, s6
+    call    _rx_build_return_pkt
     j       .Lrx_none
 
 /* --- RESPONSE (0x01) --- */
@@ -700,8 +756,16 @@ _rx_build_return_pkt:
 .Lrbr_non_path:
     li      t0, MC_PT_ACK; bne s3, t0, .Lrbr_rsp
     li      t0, (MC_PT_ACK << 2); sb t0, PKT_OFF_HEADER(s6)
-    li      t0, 4; sh t0, PKT_OFF_PAYLOAD_LEN(s6)
-    mv      a0, s4; call .Lcomp_get32_le; sw a0, PKT_OFF_PAYLOAD(s6); j .Lrbr_route
+    sh      s5, PKT_OFF_PAYLOAD_LEN(s6)
+    li      t0, 0
+1:  bgeu    t0, s5, .Lrbr_route
+    add     t1, s4, t0
+    lbu     t1, 0(t1)
+    addi    t2, s6, PKT_OFF_PAYLOAD
+    add     t2, t2, t0
+    sb      t1, 0(t2)
+    addi    t0, t0, 1
+    j       1b
 .Lrbr_rsp:
     li      t0, (MC_PT_RESPONSE << 2); sb t0, PKT_OFF_HEADER(s6)
     lbu     t0, 32(s2); sb t0, (PKT_OFF_PAYLOAD + 0)(s6)

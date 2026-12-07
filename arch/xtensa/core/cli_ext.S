@@ -16,6 +16,8 @@
     .weak g_rptr_admin_acl
     .weak mc_repeater_acl_upsert
     .weak g_comp_led_en
+    .weak mc_mcrs_handle_cmd
+    .weak mc_powersave_cli
 
     .section .rodata
     .align 4
@@ -46,6 +48,20 @@
     .word .Lce_brd_8
     .word .Lce_brd_9
     .word .Lce_brd_10
+
+    .align 4
+.Lce_mcrs_brd_tbl:
+    .word .Lce_brd_def              /* 0 */
+    .word .Lce_brd_7                /* 1 = heltec-v4 */
+    .word .Lce_brd_8                /* 2 = heltec-v3 */
+    .word .Lce_brd_6                /* 3 = xiao-c6 */
+    .word .Lce_brd_2                /* 4 = t-echo */
+    .word .Lce_brd_1                /* 5 = promicro */
+    .word .Lce_brd_9                /* 6 = heltec-paper */
+    .word .Lce_brd_3                /* 7 = t114 */
+    .word .Lce_brd_10               /* 8 = t3s3 */
+    .word .Lce_brd_4                /* 9 = t096 */
+    .word .Lce_brd_5                /* 10 = mesh-pocket */
 
 /* Command literals */
 .Lce_cmd_board:     .asciz "board"
@@ -100,6 +116,13 @@
 .Lce_pwr_ok:        .asciz "OK - powering off"
 .Lce_reb_ok:        .asciz "OK - rebooting"
 .Lce_mcrs_resp:     .asciz "> MCRS v3 (ommesh-fw 1)"
+.Lce_mcrs_pfx:      .asciz "> MCRS v"
+.Lce_mcrs_lp:       .asciz " ("
+.Lce_mcrs_loc:      .asciz " local, "
+.Lce_mcrs_caps:     .asciz ", caps 0x"
+.Lce_role_comp:     .asciz "companion"
+.Lce_role_rptr:     .asciz "repeater"
+.Lce_hex_lo:        .ascii "0123456789abcdef"
 .Lce_fw_resp:       .asciz "> ommesh-fw 1 (no pending update)"
 .Lce_acl_empty:     .asciz "ACL: empty"
 .Lce_hex_up:        .ascii "0123456789ABCDEF"
@@ -1326,13 +1349,156 @@ mc_cli_ext:
     movi    a13, .Lce_reb_ok
     j       .Lce_ret_cstr
 
-    /* 24. "mcrs" */
+    /* 24. "mcrs" — format real board name, role & caps from mc_mcrs_handle_cmd(SUB_INFO) */
 .Lce_24_mcrs:
     mov     a10, a3
     mov     a11, a4
     movi    a12, .Lce_cmd_mcrs
     call8   ce_eq
     beqz    a10, .Lce_25_fw
+    movi    a8, mc_mcrs_handle_cmd
+    beqz    a8, .Lce_mcrs_fb
+    movi    a9, MCRS_OPCODE
+    s8i     a9, sp, 60
+    movi    a9, MCRS_SUB_INFO
+    s8i     a9, sp, 61
+    mov     a10, a2
+    addi    a11, sp, 60
+    movi    a12, 2
+    mov     a13, sp
+    movi    a14, 48
+    callx8  a8
+    movi    a9, 15
+    bltu    a10, a9, .Lce_mcrs_fb
+
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lce_mcrs_pfx
+    call8   ce_puts
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    l8ui    a13, sp, 2              /* ver */
+    call8   ce_put_u32
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, .Lce_mcrs_lp
+    call8   ce_puts
+    mov     a7, a10
+
+    /* Copy product_version (vlen at sp+13, chars at sp+14..) */
+    l8ui    a8, sp, 13
+    movi    a9, 31
+    bgeu    a9, a8, 1f
+    mov     a8, a9
+1:  s32i    a8, sp, 64              /* vlen */
+    movi    a8, 0
+    s32i    a8, sp, 68              /* i */
+2:  l32i    a8, sp, 68
+    l32i    a9, sp, 64
+    bgeu    a8, a9, 3f
+    addi    a10, sp, 14
+    add     a10, a10, a8
+    l8ui    a13, a10, 0
+    mov     a10, a5
+    mov     a11, a6
+    mov     a12, a7
+    call8   ce_putc
+    mov     a7, a10
+    l32i    a8, sp, 68
+    addi    a8, a8, 1
+    s32i    a8, sp, 68
+    j       2b
+3:  mov     a10, a5
+    mov     a11, a6
+    mov     a12, a7
+    movi    a13, .Lce_mcrs_loc
+    call8   ce_puts
+    mov     a12, a10
+    l8ui    a8, sp, 3               /* wire board_id */
+    movi    a9, 10
+    bgeu    a9, a8, 4f
+    movi    a8, 0
+4:  slli    a8, a8, 2
+    movi    a9, .Lce_mcrs_brd_tbl
+    add     a9, a9, a8
+    l32i    a13, a9, 0
+    mov     a10, a5
+    mov     a11, a6
+    call8   ce_puts
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, '/'
+    call8   ce_putc
+    mov     a12, a10
+    l8ui    a8, sp, 4               /* wire role */
+    movi    a9, MCRS_ROLE_COMPANION
+    movi    a13, .Lce_role_comp
+    beq     a8, a9, 5f
+    movi    a13, .Lce_role_rptr
+5:  mov     a10, a5
+    mov     a11, a6
+    call8   ce_puts
+    mov     a12, a10
+    mov     a10, a5
+    mov     a11, a6
+    movi    a13, .Lce_mcrs_caps
+    call8   ce_puts
+    mov     a7, a10
+
+    /* Format u32 LE caps at sp+9..12 as lowercase hex (no leading zeros) */
+    l8ui    a8, sp, 9
+    l8ui    a9, sp, 10
+    slli    a9, a9, 8
+    or      a8, a8, a9
+    l8ui    a9, sp, 11
+    slli    a9, a9, 16
+    or      a8, a8, a9
+    l8ui    a9, sp, 12
+    slli    a9, a9, 24
+    or      a8, a8, a9
+    s32i    a8, sp, 64              /* caps */
+    movi    a8, 28
+    s32i    a8, sp, 68              /* shift */
+    movi    a8, 0
+    s32i    a8, sp, 72              /* started */
+6:  l32i    a8, sp, 64
+    l32i    a9, sp, 68
+    ssr     a9
+    srl     a10, a8
+    extui   a10, a10, 0, 4
+    bnez    a10, 7f
+    l32i    a11, sp, 72
+    bnez    a11, 7f
+    beqz    a9, 7f
+    j       8f
+7:  movi    a11, 1
+    s32i    a11, sp, 72
+    movi    a11, .Lce_hex_lo
+    add     a11, a11, a10
+    l8ui    a13, a11, 0
+    mov     a10, a5
+    mov     a11, a6
+    mov     a12, a7
+    call8   ce_putc
+    mov     a7, a10
+8:  l32i    a9, sp, 68
+    beqz    a9, 9f
+    addi    a9, a9, -4
+    s32i    a9, sp, 68
+    j       6b
+9:  mov     a10, a5
+    mov     a11, a6
+    mov     a12, a7
+    movi    a13, ')'
+    call8   ce_putc
+    mov     a2, a10
+    retw.n
+
+.Lce_mcrs_fb:
     movi    a13, .Lce_mcrs_resp
     j       .Lce_ret_cstr
 
@@ -1561,7 +1727,7 @@ mc_cli_ext:
     mov     a11, a4
     movi    a12, .Lce_cmd_gacl
     call8   ce_eq
-    beqz    a10, .Lce_ret0
+    beqz    a10, .Lce_30_powersave
 
     movi    a8, g_rptr_admin_cnt
     beqz    a8, .Lce_acl_none
@@ -1626,6 +1792,19 @@ mc_cli_ext:
 .Lce_acl_none:
     movi    a13, .Lce_acl_empty
     j       .Lce_ret_cstr
+
+    /* 30. "powersaving ..." & "set bridge.enabled ..." */
+.Lce_30_powersave:
+    movi    a8, mc_powersave_cli
+    beqz    a8, .Lce_ret0
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    mov     a13, a5
+    mov     a14, a6
+    callx8  a8
+    mov     a2, a10
+    retw.n
 
 /* Common reply exits */
 .Lce_ret_ok:

@@ -960,14 +960,14 @@ c6_ble_hw_init:
     li      t1, 1
     sw      t1, 0x10(t0)                    /* CORE0_BT_MAC_INTR_MAP_REG = 1 */
     li      t0, C6_PLIC_MX_BASE
-    sw      zero, 0x00(t0)                  /* mask all other PLIC IRQs first! */
     li      t1, 1
     sw      t1, 0x14(t0)                    /* PLIC_MXINT1_PRI_REG = 1 */
     sw      zero, 0x90(t0)                  /* PLIC_MXINT_THRESH_REG = 0 */
     lw      t1, 0x04(t0)                    /* PLIC_MXINT_TYPE_REG: bit1=0 (level) */
     andi    t1, t1, -3
     sw      t1, 0x04(t0)
-    li      t1, 2                           /* enable ONLY PLIC IRQ 1 */
+    lw      t1, 0x00(t0)                    /* RMW: preserve SYSTIMER/GPIO bits 2 & 3! */
+    ori     t1, t1, 2
     sw      t1, 0x00(t0)
 
     /* Enable machine global interrupts (mstatus.MIE = bit 3) */

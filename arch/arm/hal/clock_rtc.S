@@ -7,10 +7,12 @@
 
     .equ NRF_CLOCK_BASE,        0x40000000
     .equ CLK_TASKS_HFCLKSTART,  0x000
+    .equ CLK_TASKS_HFCLKSTOP,   0x004
     .equ CLK_TASKS_LFCLKSTART,  0x008
     .equ CLK_TASKS_LFCLKSTOP,   0x00C
     .equ CLK_EVENTS_HFSTARTED,  0x100
     .equ CLK_EVENTS_LFSTARTED,  0x104
+    .equ POWER_USBREGSTATUS,    0x438
     .equ CLK_LFCLKSRC,          0x518
     .equ PWR_DCDCEN,            0x578
 
@@ -59,7 +61,11 @@ hal_clock_init:
     /* Keep REG1 in safe LDO mode (matching embassy-nrf Config::default / t096) —
      * enabling DCDCEN=1 on boards without an external DCC inductor drops DEC4! */
 
-    /* Start 32 MHz HFCLK crystal */
+    /* Start 32 MHz HFCLK crystal ONLY when USB VBUS is present (bit 0 of POWER->USBREGSTATUS);
+     * on battery, keep HFINT (auto-off in WFE -> ~2-3 uA) and let SoftDevice manage HFXO! */
+    ldr     r0, [r4, #POWER_USBREGSTATUS]
+    tst     r0, #1
+    beq     2f
     movs    r0, #0
     str     r0, [r4, #CLK_EVENTS_HFSTARTED]
     movs    r0, #1
@@ -242,3 +248,75 @@ hal_sleep_wfe:
     wfe
     bx      lr
     .size hal_sleep_wfe, . - hal_sleep_wfe
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_sleep_wfe_ms(u32 max_ms)
+ * Dynamic RTC1 System ON WFE sleep:
+ *   - Feeds WDT, clamps max_ms <= 2000 ms (well below WDT timeout)
+ *   - Programs RTC1->CC0 = (COUNTER + max(2, (max_ms * 1024) / 1000)) & 0xFFFFFF
+ *   - Runs nRF52840 Errata 87 FPU clear + WFE (USB IRQ 39, SoftDevice BLE,
+ *     GPIOTE DIO1 & BTN remain 100% live and wake in <5 us!)
+ *   - Re-arms default 10ms RTC1->CC0 on exit so normal hal_sleep_wfe never stalls
+ *   - Returns elapsed ms slept
+ * ---------------------------------------------------------------------------- */
+    .global hal_sleep_wfe_ms
+    .type hal_sleep_wfe_ms, %function
+    .thumb_func
+hal_sleep_wfe_ms:
+    push    {r4-r6, lr}
+    mov     r5, r0                  /* max_ms */
+    bl      hal_wdt_feed
+    cmp     r5, #0
+    beq     .Lsms_zero
+    movw    r1, #2000
+    cmp     r5, r1
+    it      hi
+    movhi   r5, r1
+
+    bl      hal_millis
+    mov     r4, r0                  /* t0 */
+
+    /* ticks = max(2, (max_ms * 1024) / 1000) */
+    lsls    r1, r5, #10
+    movw    r2, #1000
+    udiv    r1, r1, r2
+    cmp     r1, #2
+    it      lo
+    movlo   r1, #2
+
+    /* Program dynamic RTC1->CC0 */
+    ldr     r6, =NRF_RTC1_BASE
+    movs    r0, #0
+    str     r0, [r6, #RTC_EVENTS_COMPARE0]
+    ldr     r2, [r6, #RTC_COUNTER]
+    adds    r2, r2, r1
+    bic     r2, r2, #0xFF000000
+    str     r2, [r6, #RTC_CC0]
+    dsb
+    /* Clear latched ARM Cortex-M4 event register (from prior IRQ returns)
+     * so the subsequent WFE genuinely sleeps until RTC1 / USBD / BLE / DIO1! */
+    sev
+    wfe
+
+    /* Enter System ON WFE with Errata 87 FPU pending clear */
+    bl      hal_sleep_wfe
+
+    /* Restore default ~10ms RTC1->CC0 cadence after wake */
+    movs    r0, #0
+    str     r0, [r6, #RTC_EVENTS_COMPARE0]
+    ldr     r2, [r6, #RTC_COUNTER]
+    adds    r2, r2, #10
+    bic     r2, r2, #0xFF000000
+    str     r2, [r6, #RTC_CC0]
+    dsb
+
+    bl      hal_wdt_feed
+    bl      hal_millis
+    subs    r0, r0, r4
+    pop     {r4-r6, pc}
+
+.Lsms_zero:
+    movs    r0, #0
+    pop     {r4-r6, pc}
+    .ltorg
+    .size hal_sleep_wfe_ms, . - hal_sleep_wfe_ms

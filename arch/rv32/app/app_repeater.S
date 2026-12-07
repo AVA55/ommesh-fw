@@ -21,6 +21,9 @@
 .weak g_rptr_ts_tx_pkt
 .weak g_rptr_af
 .weak g_rptr_af_set
+.weak g_c6_ble_up
+.weak g_c6_wifi_up
+.weak g_ps_state
 
 .equ DEFAULT_FREQ_HZ,           869618000
 .equ DEFAULT_BW_HZ,             62500
@@ -75,8 +78,9 @@
 .Lrep_default_name: .asciz "XIAO-C6-Rptr"
 .Lrep_admin_pass:   .asciz "password"
 .Lrep_fw_brand:     .asciz "ommesh-fw"
+.Lrep_build_date:   .asciz "2026-12-06"
 .Lrep_model_str:    .asciz "Xiao-C6"
-.Lrep_ver_str:      .asciz "ommesh-fw 1"
+.Lrep_ver_str:      .asciz "ommesh-fw 1-rs"
 .Lrep_crlf:         .ascii "\r\n"
 
 .Lrep_cmd_room_dot: .ascii "room."
@@ -912,9 +916,9 @@
     li      t0, 8
     sb      t0, 3(t4)
     addi    a0, t4, 8
-    la      a1, .Lrep_fw_brand
+    la      a1, .Lrep_build_date
     li      a2, 12
-    call    app_memcpy
+    call    app_strcpy
     la      a0, (.Lrep_bin_out + 3 + 20)
     la      a1, .Lrep_model_str
     li      a2, 40
@@ -1118,6 +1122,8 @@ app_main:
     call    .Lrep_phase2_post_init
     mv      a0, s0
     call    mc_wifi_rt_set_node
+    call    hal_millis
+    call    mc_powersave_init
 
     /* ---- Main Event Loop ---- */
 .Lrep_loop:
@@ -1130,6 +1136,9 @@ app_main:
     la      a0, .Lrep_ui_state
     call    app_poll_button
     beqz    a0, .Lrep_chk_sec
+    lw      a0, NODE_OFF_UPTIME_MS(s0)
+    li      a1, 3000
+    call    mc_powersave_note_activity
     la      a0, .Lrep_ui_state
     mv      a1, s0
     la      a2, .Lrep_fb1024
@@ -1208,6 +1217,9 @@ app_main:
     call    lr2021_poll_rx
     blez    a0, .Lrep_serial_poll
     mv      s5, a0                          /* preserve raw_len */
+    lw      a0, NODE_OFF_UPTIME_MS(s0)
+    li      a1, 1000
+    call    mc_powersave_note_activity
 
     /* Parse received packet */
     mv      a1, s5                          /* raw_len */
@@ -1359,6 +1371,11 @@ app_main:
 .Lrep_serial_poll:
     call    hal_serial_read_byte
     bltz    a0, .Lrep_flags_check
+    mv      s5, a0
+    lw      a0, NODE_OFF_UPTIME_MS(s0)
+    li      a1, 3000
+    call    mc_powersave_note_activity
+    mv      a0, s5
 
     la      t0, .Lrep_bin_len
     lw      t1, 0(t0)
@@ -1732,9 +1749,107 @@ app_main:
 .Lrep_chk_reb_flg:
     lhu     s5, NODE_OFF_FLAGS(s0)
     andi    t0, s5, NODE_FLAG_REBOOT_PENDING
-    beqz    t0, .Lrep_loop
+    beqz    t0, .Lrep_ps_persist
     li      a0, 100
     call    hal_delay_ms
     call    hal_reboot
+    j       .Lrep_loop
+
+.Lrep_ps_persist:
+    /* Persist powersaving toggle into Blob::Prefs if dirty */
+    la      t0, g_ps_state
+    beqz    t0, .Lrep_idle_sleep
+    lbu     t1, PS_OFF_PREFS_DIRTY(t0)
+    beqz    t1, .Lrep_idle_sleep
+    sb      zero, PS_OFF_PREFS_DIRTY(t0)
+    la      t1, g_esp_sim_flash_ptr
+    lw      t1, 0(t1)
+    bnez    t1, .Lrep_idle_sleep
+    la      t1, g_esp_mc_base
+    lw      a2, 0(t1)
+    beqz    a2, .Lrep_idle_sleep
+    mv      a0, s0
+    la      a1, g_esp_flash_ops
+    la      a3, g_app_ota_slot
+    call    mc_repeater_save_powersaving
+
+.Lrep_idle_sleep:
+    /* Skip sleep if mid-line CLI or binary serial frame is being received */
+    bnez    s3, .Lrep_loop
+    la      t0, .Lrep_bin_len
+    lw      t0, 0(t0)
+    bnez    t0, .Lrep_loop
+
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    andi    t0, t0, NODE_FLAG_POWERSAVING
+    beqz    t0, .Lrep_sleep_base
+
+    /* Powersaving ON: respect activity/boot grace deadline */
+    call    hal_millis
+    la      t0, g_ps_state
+    lw      t1, PS_OFF_AWAKE_UNTIL_MS(t0)
+    sub     t2, a0, t1
+    bltz    t2, .Lrep_sleep_grace
+
+    /* Keep SPLL 160 MHz when Wi-Fi is active */
+    la      t0, g_c6_wifi_up
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Lrep_sleep_wifi
+1:  /* Keep SPLL 160 MHz when BLE is active (IRQ 1 wakes WFI instantly) */
+    la      t0, g_c6_ble_up
+    beqz    t0, 2f
+    lw      t0, 0(t0)
+    bnez    t0, .Lrep_sleep_ble
+2:  /* Radio-only idle: scale to XTAL 20 MHz + WFI up to 250ms(USB)/1000ms(batt) */
+    call    hal_usb_host_active
+    li      s5, 1000
+    beqz    a0, 3f
+    li      s5, 250
+3:  call    hal_cpu_set_xtal20
+    mv      a0, s5
+    call    hal_idle_sleep_ms
+    mv      s5, a0
+    call    hal_cpu_set_pll160
+    beqz    s5, .Lrep_loop
+    call    hal_millis
+    mv      a1, a0
+    mv      a0, s5
+    call    mc_powersave_record
+    j       .Lrep_loop
+
+.Lrep_sleep_ble:
+    call    hal_ble_is_connected
+    li      s5, 100
+    beqz    a0, 1f
+    li      s5, 15
+1:  mv      a0, s5
+    call    hal_idle_sleep_ms
+    beqz    a0, .Lrep_loop
+    mv      s5, a0
+    call    hal_millis
+    mv      a1, a0
+    mv      a0, s5
+    call    mc_powersave_record
+    j       .Lrep_loop
+
+.Lrep_sleep_wifi:
+    li      a0, 5
+    call    hal_idle_sleep_ms
+    j       .Lrep_loop
+
+.Lrep_sleep_grace:
+    li      a0, 2
+    call    hal_idle_sleep_ms
+    j       .Lrep_loop
+
+.Lrep_sleep_base:
+    /* Powersaving OFF: baseline WFI sleep (eliminates 100% CPU busy-spin) */
+    call    hal_ble_is_connected
+    li      t0, 10
+    beqz    a0, 1f
+    li      t0, 2
+1:  mv      a0, t0
+    call    hal_idle_sleep_ms
     j       .Lrep_loop
 .size app_main, .-app_main

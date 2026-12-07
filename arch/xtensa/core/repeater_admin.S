@@ -952,11 +952,145 @@ mc_repeater_rx_admin_pkt:
     j       .Lxrap_rq_send
 
 .Lxrap_rq_mcrs:
-    movi    a9, mc_mcrs_handle_cmd; beqz a9, .Lxrap_ret0
-    mov     a10, a2; addi a11, sp, 36; addi a12, a6, -4; addi a13, a8, 4; movi a14, 120
+    /* LoRa REQ_TYPE_MCRS (0x70): NO leading 0x70 in reply!
+     * Allow ONLY SUB_INFO (0x00, any client) and SUB_ACL_PAGE (0x04, admin-only). */
+    movi    a9, 6
+    bltu    a6, a9, .Lxrap_ret0
+    l8ui    a9, sp, 37              /* subcmd = plain[5] */
+    beqz    a9, .Lxrap_rq_mcrs_info
+    movi    a10, MCRS_SUB_ACL_PAGE
+    beq     a9, a10, .Lxrap_rq_mcrs_acl
+    j       .Lxrap_ret0
+
+.Lxrap_rq_mcrs_info:
+    movi    a9, mc_mcrs_handle_cmd
+    beqz    a9, .Lxrap_ret0
+    mov     a10, a2
+    addi    a11, sp, 36
+    addi    a12, a6, -4
+    addi    a13, a8, 4
+    movi    a14, 120
     callx8  a9
-    beqz    a10, .Lxrap_ret0
-    addi    a6, a10, 4
+    movi    a8, 216
+    add     a8, sp, a8
+    movi    a9, 2
+    bltu    a10, a9, .Lxrap_ret0
+    l8ui    a9, a8, 4
+    movi    a11, MCRS_OPCODE
+    bne     a9, a11, .Lxrap_ret0
+    /* Strip leading 0x70: shift a8[5..4+n-1] -> a8[4..4+n-2] */
+    addi    a11, a10, -1
+    movi    a12, 0
+1:  bgeu    a12, a11, 2f
+    add     a13, a8, a12
+    l8ui    a14, a13, 5
+    s8i     a14, a13, 4
+    addi    a12, a12, 1
+    j       1b
+2:  addi    a6, a11, 4
+    j       .Lxrap_rq_send
+
+.Lxrap_rq_mcrs_acl:
+    /* Admin-only check: idx < admin_cnt && (perm & 3) == PERM_ACL_ADMIN */
+    l32i    a9, sp, 500             /* idx */
+    l32i    a10, sp, 492            /* admin_cnt */
+    bgeu    a9, a10, .Lxrap_ret0
+    l8ui    a9, a7, 32              /* acl->perm */
+    extui   a9, a9, 0, 2
+    movi    a10, PERM_ACL_ADMIN
+    bne     a9, a10, .Lxrap_ret0
+
+    /* offset = (dec_len >= 7) ? plain[6] : 0 */
+    movi    a9, 0
+    movi    a10, 7
+    bltu    a6, a10, 1f
+    l8ui    a9, sp, 38
+1:  s32i    a9, sp, 508             /* [508] = offset */
+
+    /* Compute flood-safe max_bytes = 144 (or 156 - path_bytes when flood) */
+    movi    a14, 144
+    l8ui    a10, a3, PKT_OFF_HEADER
+    extui   a10, a10, 0, 2
+    movi    a11, 1
+    bltu    a11, a10, 2f
+    l8ui    a10, a3, PKT_OFF_PATH_LEN
+    extui   a11, a10, 6, 2
+    movi    a12, 3
+    beq     a11, a12, 2f
+    addi    a11, a11, 1
+    extui   a10, a10, 0, 6
+    mull    a10, a11, a10           /* path_bytes */
+    movi    a11, 156
+    bgeu    a10, a11, 2f
+    sub     a11, a11, a10
+    bgeu    a11, a14, 2f
+    mov     a14, a11
+    movi    a11, 14                 /* at least 1 row (7+7) */
+    bgeu    a14, a11, 2f
+    mov     a14, a11
+2:  s32i    a14, sp, 512            /* [512] = max_bytes */
+
+    /* Serve directly from g_rptr_admin_acl (40B stride, perm != 0) */
+    movi    a9, g_rptr_admin_cnt
+    l32i    a9, a9, 0
+    movi    a10, 16
+    bgeu    a10, a9, 3f
+    mov     a9, a10
+3:  s32i    a9, sp, 516             /* [516] = cnt */
+
+    movi    a10, g_rptr_admin_acl   /* slot ptr */
+    movi    a11, 0                  /* i */
+    movi    a6, 7                   /* reply_len (4B ts + 3B hdr) */
+    movi    a12, 0                  /* total visible */
+    movi    a13, 0                  /* returned */
+    s32i    a12, sp, 488            /* [488] = total */
+    s32i    a13, sp, 496            /* [496] = returned */
+
+.Lxra_macl_lp:
+    l32i    a9, sp, 516
+    bgeu    a11, a9, .Lxra_macl_done
+    l8ui    a12, a10, 32            /* perm */
+    beqz    a12, .Lxra_macl_nx
+    /* Room filter: if room mode enabled (flags bit 2), show admins only */
+    l16ui   a13, a2, NODE_OFF_FLAGS
+    extui   a13, a13, 2, 1
+    beqz    a13, 4f
+    extui   a14, a12, 0, 2
+    movi    a15, PERM_ACL_ADMIN
+    bne     a14, a15, .Lxra_macl_nx
+4:  l32i    a13, sp, 488            /* total */
+    l32i    a14, sp, 508            /* offset */
+    bltu    a13, a14, 6f
+    addi    a14, a6, 7
+    l32i    a15, sp, 512            /* max_bytes */
+    bltu    a15, a14, 6f
+    /* Emit 6B pub + 1B perm at a8 + a6 */
+    add     a15, a8, a6
+    l8ui    a14, a10, 0; s8i a14, a15, 0
+    l8ui    a14, a10, 1; s8i a14, a15, 1
+    l8ui    a14, a10, 2; s8i a14, a15, 2
+    l8ui    a14, a10, 3; s8i a14, a15, 3
+    l8ui    a14, a10, 4; s8i a14, a15, 4
+    l8ui    a14, a10, 5; s8i a14, a15, 5
+    s8i     a12, a15, 6
+    addi    a6, a6, 7
+    l32i    a14, sp, 496
+    addi    a14, a14, 1
+    s32i    a14, sp, 496            /* returned++ */
+6:  addi    a13, a13, 1
+    s32i    a13, sp, 488            /* total++ */
+.Lxra_macl_nx:
+    addi    a10, a10, 40
+    addi    a11, a11, 1
+    j       .Lxra_macl_lp
+
+.Lxra_macl_done:
+    movi    a9, MCRS_SUB_ACL_PAGE
+    s8i     a9, a8, 4
+    l32i    a9, sp, 488
+    s8i     a9, a8, 5               /* total */
+    l32i    a9, sp, 496
+    s8i     a9, a8, 6               /* returned */
     j       .Lxrap_rq_send
 
 .Lxrap_rq_ota:

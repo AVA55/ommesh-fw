@@ -783,7 +783,12 @@ app_main:
     ubfx    r1, r0, #1, #1
     ldr     r12, =g_comp_ui_show_clock
     strb    r1, [r12]
-    ubfx    r1, r0, #2, #2
+    tst     r0, #0x10               /* bit4 = powersaving_en */
+    beq     11f
+    ldrh    r1, [r4, #NODE_OFF_FLAGS]
+    orr     r1, r1, #NODE_FLAG_POWERSAVING
+    strh    r1, [r4, #NODE_OFF_FLAGS]
+11: ubfx    r1, r0, #2, #2
     cmp     r1, #2
     bhi     2f
     ldr     r12, =g_comp_screen_mode
@@ -996,6 +1001,7 @@ app_main:
     str     r0, [r1]
     ldr     r1, =g_last_batt_ms
     str     r0, [r1]
+    bl      mc_powersave_init
 
 /* --- Main Event Loop --- */
 .Lcomp_loop:
@@ -1052,8 +1058,17 @@ app_main:
     bl      mc_storage_save_pair_safe
 2:  add     sp, sp, #16
 
-    /* Persist UI/GPS/TZ preferences ("MCUI" v2) to non-destructive flash pair 0x8C000/0x8D000 */
+    /* Persist UI/GPS/TZ/Powersaving preferences ("MCUI" v2) to non-destructive flash pair 0x8C000/0x8D000 */
+    ldr     r1, =g_ps_state
+    ldrb    r2, [r1, #PS_OFF_PREFS_DIRTY]
+    cmp     r2, #0
+    beq     11f
+    movs    r2, #0
+    strb    r2, [r1, #PS_OFF_PREFS_DIRTY]
     ldr     r0, =g_comp_gps_dirty
+    movs    r2, #1
+    strb    r2, [r0]
+11: ldr     r0, =g_comp_gps_dirty
     ldrb    r1, [r0]
     cmp     r1, #0
     beq     .Lcomp_after_gps_save
@@ -1079,6 +1094,10 @@ app_main:
     ldrb    r2, [r1]
     ands    r2, r2, #3
     orr     r0, r0, r2, lsl #2
+    ldrh    r2, [r4, #NODE_OFF_FLAGS]
+    tst     r2, #NODE_FLAG_POWERSAVING
+    it      ne
+    orrne   r0, r0, #0x10           /* bit4 = powersaving_en */
     strb    r0, [sp, #13]
     ldrb    r0, [r4, #NODE_OFF_TZ_QUARTER_HRS]
     strb    r0, [sp, #14]
@@ -1120,6 +1139,12 @@ app_main:
     bl      app_poll_button
     cmp     r0, #0
     beq     .Lcomp_1hz
+    push    {r0, r1}
+    mov     r0, r6
+    movw    r1, #3000
+    bl      mc_powersave_note_activity
+    pop     {r0, r1}
+    cmp     r0, #0
     bgt     .Lcomp_btn_act
     mov     r0, r6
     bl      _comp_refresh_ui
@@ -1268,6 +1293,9 @@ app_main:
     ble     .Lcomp_poll_ser
 
     mov     r7, r0
+    mov     r0, r6
+    movw    r1, #1500
+    bl      mc_powersave_note_activity
     ldrb    r1, [sp, #100]
     rsbs    r1, r1, #0
     ldr     r0, =g_nf_st
@@ -1402,6 +1430,9 @@ app_main:
     movs    r0, #1
     str     r0, [r1]
     bl      _comp_dispatch_frame
+    mov     r0, r6
+    movw    r1, #1500
+    bl      mc_powersave_note_activity
     b       .Lcomp_poll_ser
 
 .Lcomp_poll_usb_ser:
@@ -1427,6 +1458,11 @@ app_main:
     b       .Lcomp_flags
 
 .Lcomp_ser_got_byte:
+    push    {r0, r1}
+    mov     r0, r6
+    movw    r1, #2000
+    bl      mc_powersave_note_activity
+    pop     {r0, r1}
     ldr     r1, =g_frm_last_ms
     str     r6, [r1]
 
@@ -1595,6 +1631,55 @@ app_main:
     bl      hal_reboot
 
 .Lcomp_sleep:
+    /* Power saving sleep policy:
+     *   - powersaving OFF or busy/in-grace -> normal hal_sleep_wfe (10ms tick)
+     *   - powersaving ON & idle -> hal_sleep_wfe_ms(g_ble_connected ? 100 : 1000)
+     *     (BLE SWI2, USBD IRQ 39, GPIOTE DIO1 & BTN remain 100% live!) */
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    tst     r0, #NODE_FLAG_POWERSAVING
+    beq     .Lcomp_sleep_std
+    movw    r1, #(NODE_FLAG_TX_PENDING | NODE_FLAG_ADVERT | NODE_FLAG_RADIO_DIRTY)
+    tst     r0, r1
+    bne     .Lcomp_sleep_std
+    ldr     r0, =g_ps_state
+    ldr     r1, [r0, #PS_OFF_AWAKE_UNTIL_MS]
+    subs    r1, r6, r1
+    cmp     r1, #0
+    blt     .Lcomp_sleep_std
+    ldr     r0, =g_frm_state
+    ldr     r0, [r0]
+    ldr     r1, =g_line_len
+    ldr     r1, [r1]
+    orrs    r0, r0, r1
+    bne     .Lcomp_sleep_std
+    ldr     r0, =g_comp_contact_iter
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lcomp_sleep_std
+    ldr     r0, =g_ui_ota_state
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lcomp_sleep_std
+
+    bl      sd_ble_is_connected
+    cmp     r0, #0
+    ite     ne
+    movne   r7, #100
+    movweq  r7, #1000
+    movs    r0, #1
+    bl      hal_btn_wake_arm
+    mov     r0, r7
+    bl      hal_sleep_wfe_ms
+    mov     r7, r0
+    movs    r0, #0
+    bl      hal_btn_wake_arm
+    bl      hal_millis
+    mov     r1, r0
+    mov     r0, r7
+    bl      mc_powersave_record
+    b       .Lcomp_loop
+
+.Lcomp_sleep_std:
     bl      hal_sleep_wfe
     b       .Lcomp_loop
     .size app_main, . - app_main

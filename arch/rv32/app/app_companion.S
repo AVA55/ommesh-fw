@@ -16,6 +16,9 @@
 .equ NODE_FLAG_RADIO_DIRTY,     0x0400
 
 .weak g_ui_ota_src
+.weak g_c6_ble_up
+.weak g_c6_wifi_up
+.weak g_ps_state
 
 .equ DEFAULT_FREQ_HZ,           869618000
 .equ DEFAULT_BW_HZ,             62500
@@ -289,7 +292,14 @@ g_ui_gps_valid:     .byte 0
     la      t2, g_comp_screen_dirty
     li      t3, 1
     sb      t3, 0(t2)
-2:  lb      t0, 6(t1)               /* tz_quarter_hrs (i8, -48..+56) */
+2:  /* Restore bit 4 (0x10) of MCUI[5] -> NODE_FLAG_POWERSAVING */
+    lhu     t2, NODE_OFF_FLAGS(s0)
+    andi    t2, t2, ~NODE_FLAG_POWERSAVING
+    andi    t0, t6, 0x10
+    beqz    t0, 3f
+    ori     t2, t2, NODE_FLAG_POWERSAVING
+3:  sh      t2, NODE_OFF_FLAGS(s0)
+    lb      t0, 6(t1)               /* tz_quarter_hrs (i8, -48..+56) */
     li      t2, -48
     blt     t0, t2, .Lcp_after_gps_nv
     li      t2, 56
@@ -532,6 +542,43 @@ g_ui_gps_valid:     .byte 0
     ret
 
 /* ----------------------------------------------------------------------------
+ * Helper: flush pending g_comp_tx_pkt over LR2021 radio if NODE_FLAG_TX_PENDING
+ *   a0 = node
+ * ---------------------------------------------------------------------------- */
+.Lcmp_flush_pending_tx:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    sw      s1, 4(sp)
+    mv      s0, a0
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    li      t1, NODE_FLAG_TX_PENDING
+    and     t1, t0, t1
+    beqz    t1, .Lcft_ret
+    li      t1, ~NODE_FLAG_TX_PENDING
+    and     t0, t0, t1
+    sh      t0, NODE_OFF_FLAGS(s0)
+    la      a0, g_comp_tx_pkt
+    la      a1, .Lcmp_raw
+    call    mc_packet_encode
+    blez    a0, .Lcft_ret
+    mv      s1, a0
+    la      a0, .Lcmp_raw
+    mv      a1, s1
+    call    lr2021_tx
+    bnez    a0, 1f
+    lw      t0, NODE_OFF_TX_COUNT(s0)
+    addi    t0, t0, 1
+    sw      t0, NODE_OFF_TX_COUNT(s0)
+1:  call    lr2021_set_rx
+.Lcft_ret:
+    lw      s1, 4(sp)
+    lw      s0, 8(sp)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+
+/* ----------------------------------------------------------------------------
  * Dispatch complete v14 frame in .Lcmp_in_frame (len a1)
  * ---------------------------------------------------------------------------- */
 .Lcmp_dispatch_frame:
@@ -544,26 +591,8 @@ g_ui_gps_valid:     .byte 0
     mv      s1, a1                      /* total_frame_len (3 + plen) */
 
     /* Flush any pending g_comp_tx_pkt before dispatching a new command */
-    lhu     t0, NODE_OFF_FLAGS(s0)
-    li      t1, NODE_FLAG_TX_PENDING
-    and     t1, t0, t1
-    beqz    t1, .Lcdf_after_flush
-    li      t1, ~NODE_FLAG_TX_PENDING
-    and     t0, t0, t1
-    sh      t0, NODE_OFF_FLAGS(s0)
-    la      a0, g_comp_tx_pkt
-    la      a1, .Lcmp_raw
-    call    mc_packet_encode
-    blez    a0, .Lcdf_after_flush
-    mv      s2, a0
-    la      a0, .Lcmp_raw
-    mv      a1, s2
-    call    lr2021_tx
-    bnez    a0, 1f
-    lw      t0, NODE_OFF_TX_COUNT(s0)
-    addi    t0, t0, 1
-    sw      t0, NODE_OFF_TX_COUNT(s0)
-1:  call    lr2021_set_rx
+    mv      a0, s0
+    call    .Lcmp_flush_pending_tx
 
 .Lcdf_after_flush:
     la      t0, .Lcmp_in_frame
@@ -799,6 +828,9 @@ g_ui_gps_valid:     .byte 0
     call    hal_ble_recv_frame
     beqz    a0, .Lcpbl_ret
     mv      s2, a0                      /* payload len */
+    lw      a0, NODE_OFF_UPTIME_MS(s0)
+    li      a1, 2000
+    call    mc_powersave_note_activity
     la      t0, .Lcmp_ble_rx_frame
     lbu     t1, 0(t0)                   /* opcode */
 
@@ -823,25 +855,33 @@ g_ui_gps_valid:     .byte 0
     j       .Lcpbl_rx
 
 .Lcpbl_mcrs:
-    /* 2. MCRS v3 (0x70) -> mc_mcrs_handle_cmd */
+    /* 2. MCRS v3 (0x70) -> mc_mcrs_handle_cmd (flush any pending TX first!) */
     li      t2, MCRS_OPCODE
     bne     t1, t2, .Lcpbl_std
     mv      a0, s0
-    mv      a1, t0
+    call    .Lcmp_flush_pending_tx
+    mv      a0, s0
+    la      a1, .Lcmp_ble_rx_frame
     mv      a2, s2
     la      a3, .Lcmp_ble_tx_frame
     li      a4, 256
     call    mc_mcrs_handle_cmd
-    beqz    a0, .Lcpbl_rx
+    beqz    a0, .Lcpbl_mcrs_post
     mv      a1, a0
     la      a0, .Lcmp_ble_tx_frame
     call    hal_ble_send_frame
+.Lcpbl_mcrs_post:
+    mv      a0, s0
+    call    .Lcmp_flush_pending_tx
     j       .Lcpbl_rx
 
 .Lcpbl_std:
     /* 3. Standard Companion v14 frame: wrap raw NUS body with '<' len_lo len_hi */
     li      t2, COMP_MAX_FRAME_SIZE
     bgtu    s2, t2, .Lcpbl_rx
+    mv      a0, s0
+    call    .Lcmp_flush_pending_tx
+    la      t0, .Lcmp_ble_rx_frame
     la      t2, .Lcmp_in_frame
     li      t3, COMP_FRAME_IN
     sb      t3, 0(t2)
@@ -870,6 +910,8 @@ g_ui_gps_valid:     .byte 0
 .Lcpbl_post:
     mv      a0, s0
     call    .Lcmp_sync_ble_cfg
+    mv      a0, s0
+    call    .Lcmp_flush_pending_tx
     j       .Lcpbl_rx
 
 .Lcpbl_ret:
@@ -1034,6 +1076,8 @@ app_main:
     li      a2, 0
 6:  li      a4, 0                       /* is_ota = 0 -> "MeshCore-<name>" */
     call    hal_ble_start
+    call    hal_millis
+    call    mc_powersave_init
 
     /* ---- Main Event Loop ---- */
 .Lcmp_loop:
@@ -1050,6 +1094,11 @@ app_main:
     la      a0, .Lcmp_ui_state
     call    app_poll_button
     beqz    a0, .Lcmp_chk_sec
+    mv      s6, a0
+    lw      a0, NODE_OFF_UPTIME_MS(s0)
+    li      a1, 3000
+    call    mc_powersave_note_activity
+    mv      a0, s6
     li      t0, 3
     bne     a0, t0, 2f
     la      t1, .Lcmp_ui_state
@@ -1103,7 +1152,15 @@ app_main:
     call    mc_ui_render
 
 .Lcmp_chk_sec:
-    /* Persist UI/GPS/TZ preferences ("MCUI" v2) if dirty */
+    /* Sync powersave prefs_dirty -> g_comp_gps_dirty ("MCUI" v2 bit 4) */
+    la      t0, g_ps_state
+    beqz    t0, 1f
+    lbu     t1, PS_OFF_PREFS_DIRTY(t0)
+    beqz    t1, 1f
+    sb      zero, PS_OFF_PREFS_DIRTY(t0)
+    la      t2, g_comp_gps_dirty
+    sb      t1, 0(t2)
+1:  /* Persist UI/GPS/TZ preferences ("MCUI" v2) if dirty */
     la      t0, g_comp_gps_dirty
     lbu     t1, 0(t0)
     beqz    t1, .Lcmp_after_gps_save
@@ -1136,7 +1193,12 @@ app_main:
     andi    t3, t3, 3
     slli    t3, t3, 2
     or      t0, t0, t3
-    sb      t0, 5(a3)
+    /* Bit 4 (0x10) of MCUI[5] = NODE_FLAG_POWERSAVING */
+    lhu     t3, NODE_OFF_FLAGS(s0)
+    andi    t3, t3, NODE_FLAG_POWERSAVING
+    beqz    t3, 1f
+    ori     t0, t0, 0x10
+1:  sb      t0, 5(a3)
     lbu     t0, NODE_OFF_TZ_QUARTER_HRS(s0)
     sb      t0, 6(a3)
     sb      zero, 7(a3)
@@ -1266,6 +1328,9 @@ app_main:
     call    hal_ble_send_frame
 
 .Lcmp_parse_rx:
+    lw      a0, NODE_OFF_UPTIME_MS(s0)
+    li      a1, 1000
+    call    mc_powersave_note_activity
     mv      a1, s6
     mv      a0, s2
     mv      a2, s1
@@ -1402,6 +1467,11 @@ app_main:
     j       .Lcmp_flags_check
 
 .Lcmp_ser_got:
+    mv      s6, a0
+    lw      a0, NODE_OFF_UPTIME_MS(s0)
+    li      a1, 3000
+    call    mc_powersave_note_activity
+    mv      a0, s6
     lw      t2, NODE_OFF_UPTIME_MS(s0)
     la      t3, .Lcmp_rx_last_ms
     sw      t2, 0(t3)
@@ -1612,9 +1682,89 @@ app_main:
 .Lcmp_chk_reb_flag:
     lhu     s6, NODE_OFF_FLAGS(s0)
     andi    t0, s6, NODE_FLAG_REBOOT_PENDING
-    beqz    t0, .Lcmp_loop
+    beqz    t0, .Lcmp_idle_sleep
     li      a0, 50
     call    hal_delay_ms
     call    hal_reboot
+    j       .Lcmp_loop
+
+.Lcmp_idle_sleep:
+    /* Skip sleep if mid-frame USB serial or NMEA RX is in progress */
+    bnez    s3, .Lcmp_loop
+    la      t0, .Lcmp_nmea_len
+    lw      t0, 0(t0)
+    bnez    t0, .Lcmp_loop
+
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    andi    t0, t0, NODE_FLAG_POWERSAVING
+    beqz    t0, .Lcmp_sleep_base
+
+    /* Powersaving ON: respect activity/boot grace deadline */
+    call    hal_millis
+    la      t0, g_ps_state
+    lw      t1, PS_OFF_AWAKE_UNTIL_MS(t0)
+    sub     t2, a0, t1
+    bltz    t2, .Lcmp_sleep_grace
+
+    /* Keep SPLL 160 MHz when Wi-Fi is active */
+    la      t0, g_c6_wifi_up
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Lcmp_sleep_wifi
+1:  /* Keep SPLL 160 MHz when BLE is active (IRQ 1 wakes WFI instantly) */
+    la      t0, g_c6_ble_up
+    beqz    t0, 2f
+    lw      t0, 0(t0)
+    bnez    t0, .Lcmp_sleep_ble
+2:  /* Radio-only idle: scale to XTAL 20 MHz + WFI up to 250ms(USB)/1000ms(batt) */
+    call    hal_usb_host_active
+    li      s6, 1000
+    beqz    a0, 3f
+    li      s6, 250
+3:  call    hal_cpu_set_xtal20
+    mv      a0, s6
+    call    hal_idle_sleep_ms
+    mv      s6, a0
+    call    hal_cpu_set_pll160
+    beqz    s6, .Lcmp_loop
+    call    hal_millis
+    mv      a1, a0
+    mv      a0, s6
+    call    mc_powersave_record
+    j       .Lcmp_loop
+
+.Lcmp_sleep_ble:
+    call    hal_ble_is_connected
+    li      s6, 100
+    beqz    a0, 1f
+    li      s6, 15
+1:  mv      a0, s6
+    call    hal_idle_sleep_ms
+    beqz    a0, .Lcmp_loop
+    mv      s6, a0
+    call    hal_millis
+    mv      a1, a0
+    mv      a0, s6
+    call    mc_powersave_record
+    j       .Lcmp_loop
+
+.Lcmp_sleep_wifi:
+    li      a0, 5
+    call    hal_idle_sleep_ms
+    j       .Lcmp_loop
+
+.Lcmp_sleep_grace:
+    li      a0, 2
+    call    hal_idle_sleep_ms
+    j       .Lcmp_loop
+
+.Lcmp_sleep_base:
+    /* Powersaving OFF: baseline WFI sleep (eliminates 100% CPU busy-spin) */
+    call    hal_ble_is_connected
+    li      t0, 10
+    beqz    a0, 1f
+    li      t0, 2
+1:  mv      a0, t0
+    call    hal_idle_sleep_ms
     j       .Lcmp_loop
 .size app_main, .-app_main

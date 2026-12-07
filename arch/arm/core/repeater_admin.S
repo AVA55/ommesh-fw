@@ -1201,20 +1201,122 @@ mc_repeater_rx_admin_pkt:
     b       .Lrap_rq_send
 
 .Lrap_rq_mcrs:
+    /* Require dec_len >= 6: [sender_ts(4), 0x70, subcmd, ...] */
+    cmp     r8, #6
+    blo     .Lrap_ret0
+    ldrb    r0, [r9, #5]            /* subcmd */
+    cmp     r0, #MCRS_SUB_INFO
+    beq     .Lrap_rq_mcrs_info
+    cmp     r0, #MCRS_SUB_ACL_PAGE
+    beq     .Lrap_rq_mcrs_acl
+    b       .Lrap_ret0              /* silent drop for any other subcmd */
+
+.Lrap_rq_mcrs_info:
     ldr     r12, =mc_mcrs_handle_cmd
     cmp     r12, #0
     beq     .Lrap_ret0
     sub     sp, sp, #8
-    movs    r0, #120; str r0, [sp, #0]
+    movs    r0, #120
+    str     r0, [sp, #0]
     mov     r0, r4
     adds    r1, r9, #4
-    subs    r2, r8, #4
+    movs    r2, #2                  /* [0x70, 0x00] */
     adds    r3, r10, #4
     blx     r12
     add     sp, sp, #8
-    cmp     r0, #0
+    cmp     r0, #2
+    blo     .Lrap_ret0
+    ldrb    r1, [r10, #4]
+    cmp     r1, #MCRS_OPCODE
+    bne     .Lrap_ret0
+    /* Strip leading 0x70: LoRa reply plaintext is [sender_ts(4), 0x00, ...body] */
+    subs    r1, r0, #1
+    movs    r2, #0
+1:  cmp     r2, r1
+    bhs     2f
+    adds    r3, r2, #5
+    ldrb    r3, [r10, r3]
+    adds    r12, r2, #4
+    strb    r3, [r10, r12]
+    adds    r2, r2, #1
+    b       1b
+2:  adds    r3, r1, #4
+    b       .Lrap_rq_send
+
+.Lrap_rq_mcrs_acl:
+    /* Admin-only SUB_ACL_PAGE (0x04) served directly from g_rptr_admin_acl:
+     * reply plaintext = [sender_ts(4), 0x04, total(u8), returned(u8), (pub6+perm)*returned] */
+    cmp     r7, #0
     beq     .Lrap_ret0
-    adds    r3, r0, #4
+    ldrb    r0, [r7, #32]
+    and     r0, r0, #PERM_ACL_ROLE_MASK
+    cmp     r0, #PERM_ACL_ADMIN
+    bne     .Lrap_ret0
+
+    movs    r12, #0                 /* offset = (dec_len >= 7) ? plain[6] : 0 */
+    cmp     r8, #7
+    it      hs
+    ldrbhs  r12, [r9, #6]
+
+    ldr     r0, =g_rptr_admin_cnt
+    ldr     r1, [r0]
+    cmp     r1, #16
+    it      hi
+    movhi   r1, #16                 /* r1 = slot count (<=16) */
+
+    /* First pass: count total active entries (perm != 0) */
+    ldr     r2, =g_rptr_admin_acl
+    movs    r0, #0                  /* total */
+    movs    r3, #0                  /* slot idx */
+1:  cmp     r3, r1
+    bhs     2f
+    ldrb    r7, [r2, #32]
+    cmp     r7, #0
+    it      ne
+    addne   r0, r0, #1
+    adds    r2, r2, #40
+    adds    r3, r3, #1
+    b       1b
+2:  movs    r7, #MCRS_SUB_ACL_PAGE
+    strb    r7, [r10, #4]
+    strb    r0, [r10, #5]           /* total */
+
+    /* Second pass: skip 'offset' active rows, emit (pub6 + perm) up to 144B reply cap */
+    ldr     r2, =g_rptr_admin_acl
+    movs    r3, #7                  /* reply_len (4B ts + 3B hdr) */
+    movs    r7, #0                  /* returned */
+    movs    r8, #0                  /* active_seen */
+    movs    r9, #0                  /* slot idx */
+3:  cmp     r9, r1
+    bhs     6f
+    ldrb    r0, [r2, #32]           /* perm */
+    cmp     r0, #0
+    beq     5f
+    cmp     r8, r12                 /* active_seen < offset? */
+    blo     4f
+    adds    r0, r3, #7
+    cmp     r0, #144
+    bhi     6f
+    /* Copy 6B pubkey + 1B perm */
+    push    {r1, r8}
+    movs    r1, #0
+7:  ldrb    r8, [r2, r1]
+    adds    r0, r3, r1
+    strb    r8, [r10, r0]
+    adds    r1, r1, #1
+    cmp     r1, #6
+    blo     7b
+    ldrb    r8, [r2, #32]
+    adds    r0, r3, #6
+    strb    r8, [r10, r0]
+    pop     {r1, r8}
+    adds    r3, r3, #7
+    adds    r7, r7, #1
+4:  adds    r8, r8, #1
+5:  adds    r2, r2, #40
+    adds    r9, r9, #1
+    b       3b
+6:  strb    r7, [r10, #6]           /* returned */
     b       .Lrap_rq_send
 
 .Lrap_rq_ota:

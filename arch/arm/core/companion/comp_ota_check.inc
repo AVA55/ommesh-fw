@@ -597,7 +597,7 @@ mc_companion_ota_check_rx:
 #else
 .Ls_cmp_mfr:    .asciz "ommesh-fw"
 #endif
-.Ls_cmp_fw:     .asciz "ommesh-fw 1"
+.Ls_cmp_fw:     .asciz "ommesh-fw 1-rs"
 .Ls_pub_name:   .asciz "Public"
 .Lb_pub_psk:    .byte 0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a
                 .byte 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72

@@ -39,6 +39,8 @@
     .weak g_ui_ota_src
     .weak hal_display_blit_1bit
     .weak g_ui_ble_pin_active
+    .weak g_s3_ble_running
+    .weak mc_wifi_rt_is_awake
 
     .section .rodata
     .align 4
@@ -245,7 +247,16 @@ comp_phase2_boot:
     bltu    a10, a9, 2f
     movi    a10, g_comp_screen_mode
     s8i     a9, a10, 0
-2:  l8ui    a8, a4, 6               /* tz_quarter_hrs (i8, -48..+56) */
+2:  /* Restore bit 4 (0x10) -> NODE_FLAG_POWERSAVING */
+    extui   a9, a8, 4, 1
+    l16ui   a10, a2, NODE_OFF_FLAGS
+    movi    a11, ~NODE_FLAG_POWERSAVING
+    and     a10, a10, a11
+    beqz    a9, 21f
+    movi    a11, NODE_FLAG_POWERSAVING
+    or      a10, a10, a11
+21: s16i    a10, a2, NODE_OFF_FLAGS
+    l8ui    a8, a4, 6               /* tz_quarter_hrs (i8, -48..+56) */
     slli    a8, a8, 24
     srai    a8, a8, 24
     movi    a9, -48
@@ -447,6 +458,11 @@ comp_poll_ui_gps:
     mov     a11, a3
     call8   app_poll_button
     beqz    a10, .Lcpg_ui_tick
+    mov     a6, a10
+    mov     a10, a3
+    movi    a11, 3000
+    call8   mc_powersave_note_activity
+    mov     a10, a6
     bgez    a10, .Lcpg_btn_act      /* >0 -> UI action; -1 -> wake redraw */
     mov     a10, a2
     mov     a11, a3
@@ -549,6 +565,8 @@ comp_poll_ui_gps:
     movi    a4, g_comp_gps_dirty
     movi    a5, 0
     s8i     a5, a4, 0
+    movi    a4, g_ps_state
+    s8i     a5, a4, PS_OFF_PREFS_DIRTY
     movi    a4, g_esp_sim_flash_ptr
     l32i    a4, a4, 0
     bnez    a4, .Lcpg_nmea
@@ -576,6 +594,11 @@ comp_poll_ui_gps:
     l8ui    a9, a9, 0
     extui   a9, a9, 0, 2
     slli    a9, a9, 2
+    or      a8, a8, a9
+    /* Save NODE_FLAG_POWERSAVING into bit 4 (0x10) of MCUI[5] */
+    l16ui   a9, a2, NODE_OFF_FLAGS
+    extui   a9, a9, 1, 1
+    slli    a9, a9, 4
     or      a8, a8, a9
     s8i     a8, a4, 5
     movi    a9, NODE_OFF_TZ_QUARTER_HRS
@@ -829,6 +852,9 @@ comp_poll_ble:
     call8   hal_ble_recv_frame
     beqz    a10, .Lcpbl_done
     mov     a7, a10                 /* payload len */
+    mov     a10, a3
+    movi    a11, 3000
+    call8   mc_powersave_note_activity
     movi    a6, g_ble_rx_frame
     l8ui    a8, a6, 0               /* opcode */
 
@@ -871,10 +897,12 @@ comp_poll_ble:
     movi    a13, g_ble_tx_frame
     movi    a14, 256
     call8   mc_mcrs_handle_cmd
-    beqz    a10, .Lcpbl_rx
+    beqz    a10, .Lcpbl_mcrs_fl
     mov     a11, a10
     movi    a10, g_ble_tx_frame
     call8   hal_ble_send_frame
+.Lcpbl_mcrs_fl:
+    call8   comp_flush_pending_tx
     j       .Lcpbl_rx
 
 .Lcpbl_std:
@@ -1072,6 +1100,7 @@ app_main:
     call8   hal_millis
     movi    a8, g_last_sec_ms
     s32i    a10, a8, 0
+    call8   mc_powersave_init
 
     /* === Main Companion Loop === */
 .Lcomp_loop:
@@ -1118,6 +1147,9 @@ app_main:
     call8   sx1262_poll_rx
     blti    a10, 1, .Lcomp_poll_host
     mov     a6, a10                     /* save raw_len */
+    l32i    a10, a4, NODE_OFF_UPTIME_MS
+    movi    a11, 2000
+    call8   mc_powersave_note_activity
 
     /* Emit PUSH_CODE_LOG_RX_DATA (0x88) before SeenTable filter so repeater echoes reach app */
     movi    a8, 173
@@ -1344,6 +1376,76 @@ app_main:
     call8   hal_ble_send_frame
     j       .Lcomp_loop
 .Lcomp_do_idle:
+    /* Power Saving idle policy (when NODE_FLAG_POWERSAVING is set and idle) */
+    l16ui   a8, a4, NODE_OFF_FLAGS
+    bbci    a8, 1, .Lcomp_std_idle
+    movi    a8, g_rx_state
+    l32i    a8, a8, 0
+    bnez    a8, .Lcomp_std_idle
+    movi    a8, g_ui_ota_state
+    l32i    a8, a8, 0
+    bnez    a8, .Lcomp_std_idle
+    movi    a8, g_ui
+    l8ui    a9, a8, 4               /* UI_OFF_IS_DOWN */
+    bnez    a9, .Lcomp_std_idle
+    l8ui    a9, a8, 6               /* UI_OFF_CLICKS */
+    bnez    a9, .Lcomp_std_idle
+    l32i    a8, a4, NODE_OFF_UPTIME_MS
+    movi    a9, g_ps_state
+    l32i    a9, a9, PS_OFF_AWAKE_UNTIL_MS
+    sub     a8, a8, a9
+    bltz    a8, .Lcomp_std_idle
+    movi    a8, mc_wifi_rt_is_awake
+    beqz    a8, .Lcomp_ps_chk_ble
+    callx8  a8
+    bnez    a10, .Lcomp_std_idle
+
+.Lcomp_ps_chk_ble:
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Lcomp_ps_xtal10
+    l32i    a8, a8, 0
+    bnez    a8, .Lcomp_ps_ble
+
+.Lcomp_ps_xtal10:
+    call8   hal_usb_host_active
+    movi    a7, 250
+    bnez    a10, 1f
+    l32i    a8, a4, NODE_OFF_UPTIME_MS
+    movi    a9, 120000
+    movi    a7, 1000
+    bltu    a8, a9, 1f
+    movi    a7, 2000
+1:
+    call8   hal_cpu_set_xtal10
+    mov     a10, a7
+    call8   hal_idle_sleep_ms
+    mov     a7, a10
+    call8   hal_cpu_set_xtal40
+    beqz    a7, .Lcomp_loop
+    call8   hal_millis
+    mov     a11, a10
+    mov     a10, a7
+    call8   mc_powersave_record
+    j       .Lcomp_loop
+
+.Lcomp_ps_ble:
+    /* BLE active: keep 40 MHz XTAL, sleep 15/100 ms with instant BLE/DIO1/BTN wake */
+    call8   hal_ble_is_connected
+    mov     a8, a10
+    movi    a10, 100
+    beqz    a8, 1f
+    movi    a10, 15
+1:
+    call8   hal_idle_sleep_ms
+    mov     a7, a10
+    beqz    a7, .Lcomp_loop
+    call8   hal_millis
+    mov     a11, a10
+    mov     a10, a7
+    call8   mc_powersave_record
+    j       .Lcomp_loop
+
+.Lcomp_std_idle:
     call8   hal_ble_is_connected
     beqz    a10, 2f
     movi    a10, 2
@@ -1353,6 +1455,11 @@ app_main:
     j       .Lcomp_loop
 
 .Lcomp_got_byte:
+    mov     a7, a10
+    l32i    a10, a4, NODE_OFF_UPTIME_MS
+    movi    a11, 3000
+    call8   mc_powersave_note_activity
+    mov     a10, a7
     l32i    a8, a4, NODE_OFF_UPTIME_MS
     movi    a9, g_rx_last_ms
     s32i    a8, a9, 0

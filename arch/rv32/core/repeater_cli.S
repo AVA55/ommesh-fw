@@ -14,6 +14,7 @@
 .weak mc_v119_cli_ext
 .weak mc_v119_pw_conflict
 .weak mc_timeserve_cli
+.weak mc_cli_format_mcrs
 
 .equ NODE_FLAG_ADVERT_PENDING,  0x0100
 .equ NODE_FLAG_REBOOT_PENDING,  0x0200
@@ -48,7 +49,7 @@ g_rptr_admin_cnt:   .space 4
 g_rptr_admin_acl:   .space (16 * 40)
 
 .section .rodata.repeater_cli, "a", @progbits
-.Lstr_ver:          .asciz "ommesh-fw 1"
+.Lstr_ver:          .asciz "ommesh-fw 1-rs"
 .Lstr_ok:           .asciz "OK"
 .Lstr_ok_advert:    .asciz "OK - Advert sent"
 .Lstr_ok_reboot:    .asciz "OK - rebooting"
@@ -125,7 +126,7 @@ g_rptr_admin_acl:   .space (16 * 40)
 .Lcmd_get_dc:       .asciz "get dutycycle"
 .Lcmd_set_dc:       .asciz "set dutycycle "
 .Lstr_dc_err:       .asciz "ERROR: dutycycle must be 1-100"
-.Lstr_mcrs_info:    .asciz "> MCRS v3 (ommesh-fw 1 local, xiao-c6/repeater, caps 0x38ea2)"
+.Lstr_mcrs_info:    .asciz "> MCRS v3 (ommesh-fw 1)"
 .Lstr_fw_info:      .asciz "> fw ommesh-fw 1 (xiao-c6/repeater)"
 .Lstr_ok_seen:      .asciz "OK - seen table size "
 .Lstr_ok_fttl_off:  .asciz "OK - flood ttl off"
@@ -949,7 +950,15 @@ _mc_repeater_cli_inner:
     la      a0, .Lcmd_mcrs
     call    .Lcli_eq
     beqz    a0, .Lchk_fw
-    la      a0, .Lstr_mcrs_info
+    la      t0, mc_cli_format_mcrs
+    beqz    t0, 1f
+    mv      a0, s0
+    mv      a1, s3
+    mv      a2, s5
+    jalr    ra, t0, 0
+    mv      s4, a0
+    j       .Lcli_ret
+1:  la      a0, .Lstr_mcrs_info
     call    .Lcli_puts
     j       .Lcli_ret
 

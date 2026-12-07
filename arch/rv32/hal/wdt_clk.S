@@ -22,14 +22,54 @@
 
 .equ WDT_WKEY,                  0x50D83AA1
 
+.weak g_esp_sim_flash_ptr
+.weak g_c6_ble_up
+.weak g_c6_wifi_up
+
 .equ PCR_BASE,                  0x60096000
 .equ PCR_SYSTIMER_CONF,         0x54
+.equ PCR_INTMTX_CONF,           0x90
+.equ PCR_SYSCLK_CONF,           0x110
+.equ PCR_CPU_WAITI_CONF,        0x114
+.equ PCR_CPU_FREQ_CONF,         0x118
+.equ PCR_AHB_FREQ_CONF,         0x11C
 
 .equ SYSTIMER_BASE,             0x6000A000
 .equ SYSTIMER_CONF,             0x00
 .equ SYSTIMER_UNIT0_OP,         0x04
+.equ SYSTIMER_TRGT0_HI,         0x1C
+.equ SYSTIMER_TRGT0_LO,         0x20
+.equ SYSTIMER_TARGET0_CONF,     0x34
 .equ SYSTIMER_UNIT0_HI,         0x40
 .equ SYSTIMER_UNIT0_LO,         0x44
+.equ SYSTIMER_COMP0_LOAD,       0x50
+.equ SYSTIMER_INT_ENA,          0x64
+.equ SYSTIMER_INT_CLR,          0x6C
+
+.equ INTMTX_BASE,               0x60010000
+.equ INTMTX_GPIO_MAP,           0x78    /* source 30 (GPIO) -> CPU IRQ 5 */
+.equ INTMTX_USB_MAP,            0xC0    /* source 48 (USB_DEVICE) -> CPU IRQ 6 */
+.equ INTMTX_SYSTIMER_T0_MAP,    0xE4    /* source 57 (SYSTIMER_TARGET0) -> CPU IRQ 2 */
+
+.equ PLIC_MX_BASE,              0x20001000
+.equ PLIC_ENABLE,               0x00
+.equ PLIC_TYPE,                 0x04
+.equ PLIC_PRI2,                 0x18    /* CPU IRQ 2 (SYSTIMER_TARGET0) */
+.equ PLIC_PRI5,                 0x24    /* CPU IRQ 5 (GPIO — IRQ 3/4 are reserved!) */
+.equ PLIC_PRI6,                 0x28    /* CPU IRQ 6 (USB_DEVICE) */
+.equ PLIC_THRESH,               0x90
+.equ PLIC_WAKE_MASK,            ((1 << 2) | (1 << 5) | (1 << 6))
+
+.equ GPIO_BASE,                 0x60091000
+.equ GPIO_IN,                   0x3C
+.equ GPIO_STATUS_W1TC,          0x4C
+.equ GPIO_PIN1,                 0x78
+.equ GPIO_PIN9,                 0x98
+
+.equ USB_JTAG_BASE_WDT,         0x6000F000
+.equ USB_EP1_CONF_WDT,          0x04
+.equ USB_INT_ENA_WDT,           0x10
+.equ USB_INT_CLR_WDT,           0x14
 
 .equ LP_AON_BASE,               0x600B1000
 .equ LP_AON_SYS_CFG,            0x34
@@ -90,11 +130,13 @@ hal_systimer_init:
     andi    t1, t1, ~2                  /* clear SYSTIMER_RST_EN */
     sw      t1, PCR_SYSTIMER_CONF(t0)
 
-    /* Enable UNIT0 work + register clock in SYSTIMER.CONF */
+    /* Enable UNIT0 work + register clock + SYSTIMER_CLK_FO, clear UNIT0 stall */
     li      t0, SYSTIMER_BASE
     lw      t1, SYSTIMER_CONF(t0)
-    li      t2, ((1 << 31) | (1 << 30))
+    li      t2, ((1 << 31) | (1 << 30) | 1)
     or      t1, t1, t2
+    li      t2, ~(1 << 28)
+    and     t1, t1, t2
     sw      t1, SYSTIMER_CONF(t0)
     ret
 .size hal_systimer_init, .-hal_systimer_init
@@ -208,3 +250,322 @@ hal_reboot:
 .Lreb_halt:
     j       .Lreb_halt
 .size hal_reboot, .-hal_reboot
+
+/* ----------------------------------------------------------------------------
+ * void hal_cpu_power_init(void)
+ *   Clears CPU_WAIT_MODE_FORCE_ON & CPU_WAITI_DELAY_NUM so WFI gates CPU clk,
+ *   routes INTMTX SYSTIMER_TARGET0 (57) -> PLIC IRQ 2 & GPIO (30) -> PLIC IRQ 3,
+ *   configures PLIC priorities=1, level type, threshold=0.
+ *   Guarded by g_esp_sim_flash_ptr == 0 (QEMU virt safety).
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_cpu_power_init, "ax", @progbits
+.balign 4
+.globl hal_cpu_power_init
+.type hal_cpu_power_init, @function
+hal_cpu_power_init:
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Lpi_ret
+1:  /* Ensure INTMTX clock is enabled, clear CPU_WAIT_MODE_FORCE_ON & WAIT delay */
+    li      t0, PCR_BASE
+    li      t1, 1
+    sw      t1, PCR_INTMTX_CONF(t0)
+    lw      t1, PCR_CPU_WAITI_CONF(t0)
+    andi    t1, t1, ~0xF8
+    sw      t1, PCR_CPU_WAITI_CONF(t0)
+
+    /* Route INTMTX: SYSTIMER_T0 (57)->IRQ2, GPIO (30)->IRQ5, USB_DEVICE (48)->IRQ6 */
+    li      t0, INTMTX_BASE
+    li      t1, 2
+    sw      t1, INTMTX_SYSTIMER_T0_MAP(t0)
+    li      t1, 5
+    sw      t1, INTMTX_GPIO_MAP(t0)
+    li      t1, 6
+    sw      t1, INTMTX_USB_MAP(t0)
+
+    /* Configure PLIC IRQ 2, 5, 6 priorities = 1, level-triggered, threshold = 0 */
+    li      t0, PLIC_MX_BASE
+    li      t1, 1
+    sw      t1, PLIC_PRI2(t0)
+    sw      t1, PLIC_PRI5(t0)
+    sw      t1, PLIC_PRI6(t0)
+    lw      t1, PLIC_TYPE(t0)
+    andi    t1, t1, ~PLIC_WAKE_MASK
+    sw      t1, PLIC_TYPE(t0)
+    sw      zero, PLIC_THRESH(t0)
+.Lpi_ret:
+    ret
+.size hal_cpu_power_init, .-hal_cpu_power_init
+
+/* ----------------------------------------------------------------------------
+ * void hal_cpu_set_xtal40(void)
+ *   Switches CPU & AHB to XTAL 40 MHz when neither BLE nor Wi-Fi is active.
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_cpu_set_xtal40, "ax", @progbits
+.balign 4
+.globl hal_cpu_set_xtal40
+.type hal_cpu_set_xtal40, @function
+hal_cpu_set_xtal40:
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Lx40_ret
+1:  la      t0, g_c6_ble_up
+    beqz    t0, 2f
+    lw      t0, 0(t0)
+    bnez    t0, .Lx40_ret
+2:  la      t0, g_c6_wifi_up
+    beqz    t0, 3f
+    lw      t0, 0(t0)
+    bnez    t0, .Lx40_ret
+3:  li      t0, PCR_BASE
+    lw      t1, PCR_CPU_FREQ_CONF(t0)
+    andi    t1, t1, ~0xFF
+    sw      t1, PCR_CPU_FREQ_CONF(t0)
+    lw      t1, PCR_AHB_FREQ_CONF(t0)
+    andi    t1, t1, ~0xFF
+    sw      t1, PCR_AHB_FREQ_CONF(t0)
+    lw      t1, PCR_SYSCLK_CONF(t0)
+    li      t2, ~(3 << 16)
+    and     t1, t1, t2
+    sw      t1, PCR_SYSCLK_CONF(t0)
+.Lx40_ret:
+    ret
+.size hal_cpu_set_xtal40, .-hal_cpu_set_xtal40
+
+/* ----------------------------------------------------------------------------
+ * void hal_cpu_set_xtal20(void)
+ *   Switches CPU & AHB to XTAL / 2 = 20 MHz when neither BLE nor Wi-Fi is up.
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_cpu_set_xtal20, "ax", @progbits
+.balign 4
+.globl hal_cpu_set_xtal20
+.type hal_cpu_set_xtal20, @function
+hal_cpu_set_xtal20:
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Lx20_ret
+1:  la      t0, g_c6_ble_up
+    beqz    t0, 2f
+    lw      t0, 0(t0)
+    bnez    t0, .Lx20_ret
+2:  la      t0, g_c6_wifi_up
+    beqz    t0, 3f
+    lw      t0, 0(t0)
+    bnez    t0, .Lx20_ret
+3:  li      t0, PCR_BASE
+    lw      t1, PCR_SYSCLK_CONF(t0)
+    li      t2, ~(3 << 16)
+    and     t1, t1, t2
+    sw      t1, PCR_SYSCLK_CONF(t0)
+    lw      t1, PCR_CPU_FREQ_CONF(t0)
+    andi    t1, t1, ~0xFF
+    ori     t1, t1, 1                   /* CPU_LS_DIV_NUM = 1 -> 20 MHz */
+    sw      t1, PCR_CPU_FREQ_CONF(t0)
+    lw      t1, PCR_AHB_FREQ_CONF(t0)
+    andi    t1, t1, ~0xFF
+    ori     t1, t1, 1                   /* AHB_LS_DIV_NUM = 1 -> 20 MHz */
+    sw      t1, PCR_AHB_FREQ_CONF(t0)
+.Lx20_ret:
+    ret
+.size hal_cpu_set_xtal20, .-hal_cpu_set_xtal20
+
+/* ----------------------------------------------------------------------------
+ * void hal_cpu_set_pll160(void)
+ *   Restores CPU & AHB to SPLL 160 MHz.
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_cpu_set_pll160, "ax", @progbits
+.balign 4
+.globl hal_cpu_set_pll160
+.type hal_cpu_set_pll160, @function
+hal_cpu_set_pll160:
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Lp160_ret
+1:  li      t0, PCR_BASE
+    lw      t1, PCR_CPU_FREQ_CONF(t0)
+    andi    t1, t1, ~0xFF
+    sw      t1, PCR_CPU_FREQ_CONF(t0)
+    lw      t1, PCR_AHB_FREQ_CONF(t0)
+    andi    t1, t1, ~0xFF
+    sw      t1, PCR_AHB_FREQ_CONF(t0)
+    lw      t1, PCR_SYSCLK_CONF(t0)
+    li      t2, ~(3 << 16)
+    and     t1, t1, t2
+    li      t2, (1 << 16)               /* SOC_CLK_SEL = 1 (SPLL) */
+    or      t1, t1, t2
+    sw      t1, PCR_SYSCLK_CONF(t0)
+.Lp160_ret:
+    ret
+.size hal_cpu_set_pll160, .-hal_cpu_set_pll160
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_idle_sleep_ms(u32 ms) -> u32 slept_ms
+ *   Sleeps CPU via WFI up to ms (clamped <= 2000), waking instantaneously on:
+ *     - SYSTIMER COMP0 timeout (PLIC IRQ 2)
+ *     - LR2021 DIO11 HIGH on GPIO1 or BOOT BTN LOW on GPIO9 (PLIC IRQ 3)
+ *     - Native BLE MAC IRQ 1 (when BLE is running)
+ *   Guarded by g_esp_sim_flash_ptr == 0 (returns 0 immediately under QEMU).
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_idle_sleep_ms, "ax", @progbits
+.balign 4
+.globl hal_idle_sleep_ms
+.type hal_idle_sleep_ms, @function
+hal_idle_sleep_ms:
+    beqz    a0, .Lslp_zero
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Lslp_zero
+1:  /* Immediate wake checks before arming IRQs: DIO11==1, BOOT==0, or USB RX avail */
+    li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    andi    t2, t1, (1 << 1)
+    bnez    t2, .Lslp_zero
+    andi    t2, t1, (1 << 9)
+    beqz    t2, .Lslp_zero
+    li      t0, USB_JTAG_BASE_WDT
+    lw      t1, USB_EP1_CONF_WDT(t0)
+    andi    t1, t1, (1 << 2)
+    bnez    t1, .Lslp_zero
+
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    sw      s2, 16(sp)
+
+    li      t0, 2000
+    bleu    a0, t0, 2f
+    mv      a0, t0
+2:  mv      s0, a0                      /* clamped ms */
+
+    call    hal_millis
+    mv      s1, a0                      /* t0_ms */
+
+    /* Save mstatus.MIE and briefly mask while arming wake sources */
+    csrr    s2, mstatus
+    csrci   mstatus, 8
+
+    /* Read 52-bit SYSTIMER UNIT0 (16 MHz) */
+    li      t0, SYSTIMER_BASE
+    li      t1, (1 << 30)
+    sw      t1, SYSTIMER_UNIT0_OP(t0)
+    li      t2, (1 << 29)
+3:  lw      t1, SYSTIMER_UNIT0_OP(t0)
+    and     t1, t1, t2
+    beqz    t1, 3b
+    lw      t3, SYSTIMER_UNIT0_HI(t0)
+    lw      t4, SYSTIMER_UNIT0_LO(t0)
+    li      t5, 0x000FFFFF
+    and     t3, t3, t5
+
+    /* Disable TARGET0_WORK_EN before reloading TRGT0, then re-enable & arm INT_ENA */
+    lw      t2, SYSTIMER_CONF(t0)
+    li      t6, ~(1 << 24)
+    and     t2, t2, t6
+    sw      t2, SYSTIMER_CONF(t0)
+
+    /* Add s0 * 16000 (64-bit) -> TRGT0_HI:TRGT0_LO */
+    li      t6, 16000
+    mul     t6, s0, t6
+    add     t1, t4, t6
+    sltu    t2, t1, t4
+    add     t3, t3, t2
+    and     t3, t3, t5
+    sw      t3, SYSTIMER_TRGT0_HI(t0)
+    sw      t1, SYSTIMER_TRGT0_LO(t0)
+    sw      zero, SYSTIMER_TARGET0_CONF(t0)
+    li      t1, 1
+    sw      t1, SYSTIMER_COMP0_LOAD(t0)
+    lw      t2, SYSTIMER_CONF(t0)
+    li      t3, (1 << 24)               /* TARGET0_WORK_EN */
+    or      t2, t2, t3
+    sw      t2, SYSTIMER_CONF(t0)
+    sw      t1, SYSTIMER_INT_CLR(t0)
+    sw      t1, SYSTIMER_INT_ENA(t0)
+
+    /* Arm GPIO1 (LR2021 DIO11, high level) & GPIO9 (BOOT BTN, low level) */
+    li      t0, GPIO_BASE
+    li      t1, ((1 << 1) | (1 << 9))
+    sw      t1, GPIO_STATUS_W1TC(t0)
+    li      t1, ((5 << 7) | (1 << 13))
+    sw      t1, GPIO_PIN1(t0)
+    li      t1, ((4 << 7) | (1 << 13))
+    sw      t1, GPIO_PIN9(t0)
+
+    /* Arm USB_DEVICE RX wakeup (SERIAL_OUT_RECV_PKT_INT = bit 2) */
+    li      t0, USB_JTAG_BASE_WDT
+    li      t1, (1 << 2)
+    sw      t1, USB_INT_CLR_WDT(t0)
+    sw      t1, USB_INT_ENA_WDT(t0)
+
+    /* Final race check: bail before WFI if DIO11/BOOT/USB just triggered */
+    li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    andi    t2, t1, (1 << 1)
+    bnez    t2, .Lslp_cleanup
+    andi    t2, t1, (1 << 9)
+    beqz    t2, .Lslp_cleanup
+    li      t0, USB_JTAG_BASE_WDT
+    lw      t1, USB_EP1_CONF_WDT(t0)
+    andi    t1, t1, (1 << 2)
+    bnez    t1, .Lslp_cleanup
+
+    /* Enable PLIC bits 2, 5, 6 (RMW!) and sleep in WFI */
+    li      t0, PLIC_MX_BASE
+    lw      t1, PLIC_ENABLE(t0)
+    ori     t1, t1, PLIC_WAKE_MASK
+    sw      t1, PLIC_ENABLE(t0)
+    fence
+
+    csrsi   mstatus, 8
+    wfi
+
+.Lslp_cleanup:
+    csrci   mstatus, 8
+    /* Disable PLIC bits 2, 5, 6 (RMW!) */
+    li      t0, PLIC_MX_BASE
+    lw      t1, PLIC_ENABLE(t0)
+    andi    t1, t1, ~PLIC_WAKE_MASK
+    sw      t1, PLIC_ENABLE(t0)
+
+    /* Clear USB_DEVICE RX IRQ enable */
+    li      t0, USB_JTAG_BASE_WDT
+    sw      zero, USB_INT_ENA_WDT(t0)
+    li      t1, (1 << 2)
+    sw      t1, USB_INT_CLR_WDT(t0)
+
+    /* Clear SYSTIMER INT_ENA & INT_CLR */
+    li      t0, SYSTIMER_BASE
+    sw      zero, SYSTIMER_INT_ENA(t0)
+    li      t1, 1
+    sw      t1, SYSTIMER_INT_CLR(t0)
+
+    /* Clear GPIO wakeups */
+    li      t0, GPIO_BASE
+    sw      zero, GPIO_PIN1(t0)
+    sw      zero, GPIO_PIN9(t0)
+    li      t1, ((1 << 1) | (1 << 9))
+    sw      t1, GPIO_STATUS_W1TC(t0)
+
+    /* Restore original mstatus.MIE state (preserves BLE IRQ 1!) */
+    andi    t0, s2, 8
+    beqz    t0, 4f
+    csrsi   mstatus, 8
+4:  call    hal_millis
+    sub     a0, a0, s1
+
+    lw      s2, 16(sp)
+    lw      s1, 20(sp)
+    lw      s0, 24(sp)
+    lw      ra, 28(sp)
+    addi    sp, sp, 32
+    ret
+.Lslp_zero:
+    li      a0, 0
+    ret
+.size hal_idle_sleep_ms, .-hal_idle_sleep_ms

@@ -6,6 +6,7 @@
     .include "meshcore_consts.inc"
 
     .weak mc_v119_cli_ext
+    .weak mc_mcrs_format_cli
     .weak mc_v119_pw_conflict
     .weak mc_timeserve_cli
     .weak hal_sensors_format_scan
@@ -724,7 +725,17 @@ _mc_repeater_cli_inner:
     ldr     r2, =.Ls_cmd_mcrs
     bl      _cli_eq
     cbz     r0, .Lchk_fw
-    ldr     r0, =.Ls_mcrs_resp
+    ldr     r12, =mc_mcrs_format_cli
+    cmp     r12, #0
+    beq     1f
+    mov     r0, r4
+    add     r1, r8, r9
+    subs    r2, r10, r9
+    blx     r12
+    cbz     r0, 1f
+    add     r9, r9, r0
+    b       .Lcli_done
+1:  ldr     r0, =.Ls_mcrs_resp
     bl      _cli_puts
     b       .Lcli_done
 
@@ -1295,7 +1306,7 @@ _mc_repeater_cli_inner:
 
     .section .rodata
 .Ls_cmd_ver:        .asciz "ver"
-.Ls_ver_resp:       .asciz "ommesh-fw 1"
+.Ls_ver_resp:       .asciz "ommesh-fw 1-rs"
 .Ls_cmd_get_name:   .asciz "get name"
 .Ls_cmd_set_name:   .asciz "set name "
 .Ls_cmd_get_radio:  .asciz "get radio"

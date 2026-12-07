@@ -33,6 +33,9 @@
 .Lrpk_lon:          .asciz "lon="
 .Lrpk_adc_mult:     .asciz "adc_mult="
 .Lrpk_adv_loc:      .asciz "advert_loc_policy="
+.Lrpk_powersav:     .asciz "powersaving="
+.Lrpk_ps_on_line:   .ascii "powersaving=on\n"
+.Lrpk_ps_off_line:  .ascii "powersaving=off\n"
 
 /* ============================================================================
  * Read-Only MCRS Repeater Blob Loader (DATA_REGION: 0xDA000 / QSPI / meshcore)
@@ -42,6 +45,7 @@
  * Populates g_rptr_ota_policy (roots/owners) and returns 1 if Identity loaded.
  * ============================================================================ */
     .weak mc_storage_load_pair_safe
+    .weak mc_storage_save_pair_safe
     .weak mc_acl_clear
     .weak mc_acl_add
     .weak mc_pass_throttle_check
@@ -255,6 +259,7 @@ mc_repeater_load_mcrs_flash:
     ldr     r1, =.Lrpk_lon;       bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_lon
     ldr     r1, =.Lrpk_adc_mult;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_adcm
     ldr     r1, =.Lrpk_adv_loc;   bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_aloc
+    ldr     r1, =.Lrpk_powersav;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_powersav
     b       .Lrml_next
 
 .Lrpk_do_name:
@@ -389,6 +394,32 @@ mc_repeater_load_mcrs_flash:
     movs    r1, #1; bl _rpk_scaled
     cmp     r0, #2; bhi .Lrml_next
     strb    r0, [r4, #NODE_OFF_ADVERT_LOC_POLICY]
+    b       .Lrml_next
+.Lrpk_do_powersav:
+    ldrb    r1, [r0, #0]
+    ldrh    r2, [r4, #NODE_OFF_FLAGS]
+    cmp     r1, #'1'; beq .Lrpk_ps_set
+    cmp     r1, #'t'; beq .Lrpk_ps_set
+    cmp     r1, #'T'; beq .Lrpk_ps_set
+    cmp     r1, #'0'; beq .Lrpk_ps_clr
+    cmp     r1, #'f'; beq .Lrpk_ps_clr
+    cmp     r1, #'F'; beq .Lrpk_ps_clr
+    orr     r1, r1, #0x20
+    cmp     r1, #'o'
+    bne     .Lrml_next
+    ldrb    r1, [r0, #1]
+    orr     r1, r1, #0x20
+    cmp     r1, #'n'
+    beq     .Lrpk_ps_set
+    cmp     r1, #'f'
+    bne     .Lrml_next
+.Lrpk_ps_clr:
+    bic     r2, r2, #NODE_FLAG_POWERSAVING
+    strh    r2, [r4, #NODE_OFF_FLAGS]
+    b       .Lrml_next
+.Lrpk_ps_set:
+    orr     r2, r2, #NODE_FLAG_POWERSAVING
+    strh    r2, [r4, #NODE_OFF_FLAGS]
 
 .Lrml_next:
     mov     r9, r11
@@ -497,3 +528,139 @@ _rpk_nib:
 1:  mov     r0, r1; bx lr
 2:  mov     r0, #-1; bx lr
     .size mc_repeater_load_mcrs_flash, . - mc_repeater_load_mcrs_flash
+
+/* ============================================================================
+ * u32 mc_repeater_save_powersaving(NodeState *node, const FlashOps *fl,
+ *                                  u32 data_base, u8 *scratch_4k)
+ * Reads existing Blob::Prefs (data_base + 0x2000/+0x3000), strips any old
+ * "powersaving=..." line while preserving all other lines verbatim, appends
+ * "powersaving=on\n" or "powersaving=off\n", and saves via mc_storage_save_pair_safe.
+ * ============================================================================ */
+    .section .text.mc_repeater_save_powersaving, "ax", %progbits
+    .balign 4
+    .global mc_repeater_save_powersaving
+    .type mc_repeater_save_powersaving, %function
+    .thumb_func
+mc_repeater_save_powersaving:
+    push    {r4-r10, lr}
+    sub     sp, sp, #8
+    mov     r4, r0                  /* node */
+    mov     r5, r1                  /* fl */
+    mov     r6, r2                  /* data_base */
+    mov     r7, r3                  /* scratch_4k */
+
+    ldr     r12, =mc_storage_load_pair_safe
+    cmp     r12, #0
+    beq     .Lrsp_fail
+    ldr     r12, =mc_storage_save_pair_safe
+    cmp     r12, #0
+    beq     .Lrsp_fail
+    cmp     r4, #0
+    beq     .Lrsp_fail
+    cmp     r5, #0
+    beq     .Lrsp_fail
+    cmp     r7, #0
+    beq     .Lrsp_fail
+
+    /* 1. Load existing Blob::Prefs (up to 3040 bytes to leave room for new line) */
+    movw    r0, #3040
+    str     r0, [sp, #0]
+    mov     r0, r5
+    add     r1, r6, #0x2000
+    add     r2, r6, #0x3000
+    mov     r3, r7
+    bl      mc_storage_load_pair_safe
+    cmp     r0, #0
+    it      lt
+    movlt   r0, #0
+    mov     r8, r0                  /* r8 = src_len */
+
+    /* 2. Filter out existing "powersaving=" lines in-place (dst <= src) */
+    movs    r9, #0                  /* r9 = src_idx */
+    movs    r10, #0                 /* r10 = dst_idx */
+.Lrsp_line:
+    cmp     r9, r8
+    bhs     .Lrsp_append
+    /* Find end of current line (include trailing '\n' if present) */
+    mov     r0, r9
+1:  cmp     r0, r8
+    bhs     2f
+    ldrb    r1, [r7, r0]
+    adds    r0, r0, #1
+    cmp     r1, #'\n'
+    bne     1b
+2:  mov     r3, r0                  /* r3 = line_end */
+    subs    r2, r3, r9              /* r2 = line_len */
+    cmp     r2, #12
+    blo     .Lrsp_keep
+    /* Compare line start against "powersaving=" (12 bytes) */
+    ldr     r12, =.Lrpk_powersav
+    movs    r0, #0
+3:  ldrb    r1, [r12, r0]
+    add     r2, r9, r0
+    ldrb    r2, [r7, r2]
+    cmp     r1, r2
+    bne     .Lrsp_keep
+    adds    r0, r0, #1
+    cmp     r0, #12
+    blo     3b
+    /* Matched "powersaving=" -> drop this line */
+    mov     r9, r3
+    b       .Lrsp_line
+
+.Lrsp_keep:
+    /* Copy [r9..r3) -> [r10..) */
+4:  cmp     r9, r3
+    bhs     .Lrsp_line
+    ldrb    r0, [r7, r9]
+    strb    r0, [r7, r10]
+    adds    r9, r9, #1
+    adds    r10, r10, #1
+    b       4b
+
+.Lrsp_append:
+    /* 3. Ensure trailing '\n' if buffer non-empty */
+    cmp     r10, #0
+    beq     5f
+    sub     r0, r10, #1
+    ldrb    r1, [r7, r0]
+    cmp     r1, #'\n'
+    beq     5f
+    movs    r1, #'\n'
+    strb    r1, [r7, r10]
+    adds    r10, r10, #1
+5:
+    /* Append "powersaving=on\n" (15B) or "powersaving=off\n" (16B) */
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    tst     r0, #NODE_FLAG_POWERSAVING
+    bne     6f
+    ldr     r1, =.Lrpk_ps_off_line
+    movs    r2, #16
+    b       7f
+6:  ldr     r1, =.Lrpk_ps_on_line
+    movs    r2, #15
+7:  movs    r0, #0
+8:  cmp     r0, r2
+    bhs     9f
+    ldrb    r3, [r1, r0]
+    strb    r3, [r7, r10]
+    adds    r10, r10, #1
+    adds    r0, r0, #1
+    b       8b
+9:
+    /* 4. Write back to Blob::Prefs (data_base + 0x2000/+0x3000) */
+    str     r10, [sp, #0]
+    mov     r0, r5
+    add     r1, r6, #0x2000
+    add     r2, r6, #0x3000
+    mov     r3, r7
+    bl      mc_storage_save_pair_safe
+    b       .Lrsp_ret
+
+.Lrsp_fail:
+    movs    r0, #0
+.Lrsp_ret:
+    add     sp, sp, #8
+    pop     {r4-r10, pc}
+    .ltorg
+    .size mc_repeater_save_powersaving, . - mc_repeater_save_powersaving

@@ -32,8 +32,9 @@
 .equ MCRS_ERR_NOT_FOUND,        2
 .equ MCRS_ERR_ILLEGAL_ARG,      6
 
-/* Default XIAO ESP32-C6 capabilities bitmask */
-.equ MCRS_XIAO_C6_CAPS, (MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_ROOM | MCRS_CAP_WIFI_OTA | MCRS_CAP_POWERSAVING | MCRS_CAP_MQTT | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
+/* Accurate per-role XIAO ESP32-C6 capabilities bitmasks (NO SCREEN!) */
+.equ MCRS_XIAO_C6_COMP_CAPS, (MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_POWERSAVING | MCRS_CAP_PEER_DATA)
+.equ MCRS_XIAO_C6_RPTR_CAPS, (MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_BLE_OTA | MCRS_CAP_WIFI_OTA | MCRS_CAP_POWERSAVING | MCRS_CAP_MQTT | MCRS_CAP_ACL_PAGES)
 
 /* NodeState._pad offsets for password throttle (996..1001) */
 #include "proto_consts.inc"
@@ -62,8 +63,8 @@
 .equ FG_PEER_OFF,               656
 .equ FG_STRUCT_SIZE,            912
 
-/* Peer-data offline queue: 4 slots x 180 bytes (4B len + 176B frame) */
-.equ PEER_Q_SLOTS,              4
+/* Peer-data offline queue: PDQ_SLOTS (8) slots x 180 bytes (4B len + 176B frame) */
+.equ PEER_Q_SLOTS,              PDQ_SLOTS
 .equ PEER_Q_STRIDE,             180
 
 /* Duty cycle window: 3,600,000 ms (1 hour) */
@@ -125,13 +126,18 @@ mc_mcrs_queue_peer_data:
 
     la      t0, .Lpeer_q_count
     lw      t1, 0(t0)
-    li      t2, PEER_Q_SLOTS
-    bgeu    t1, t2, .Lpq_fail
-
     la      t2, .Lpeer_q_head
-    lw      t2, 0(t2)
-    add     t3, t2, t1
-    andi    t3, t3, (PEER_Q_SLOTS - 1)  /* tail = (head + count) % 4 */
+    lw      t3, 0(t2)
+    li      t4, PEER_Q_SLOTS
+    bltu    t1, t4, .Lpq_room
+    /* Queue full: drop oldest entry (advance head, keep count = PEER_Q_SLOTS - 1) */
+    addi    t3, t3, 1
+    andi    t3, t3, (PEER_Q_SLOTS - 1)
+    sw      t3, 0(t2)
+    addi    t1, t4, -1
+.Lpq_room:
+    add     t3, t3, t1
+    andi    t3, t3, (PEER_Q_SLOTS - 1)  /* tail = (head + count) % PDQ_SLOTS */
     li      t4, PEER_Q_STRIDE
     mul     t3, t3, t4
     la      t4, .Lpeer_q_buf
@@ -171,8 +177,15 @@ mc_mcrs_handle_cmd:
     beqz    a1, .Lmhc_zero
     beqz    a3, .Lmhc_zero
     li      t0, 2
-    bltu    a2, t0, .Lmhc_zero
     bltu    a4, t0, .Lmhc_zero
+    bgeu    a2, t0, .Lmhc_len_ok
+    li      t0, RESP_CODE_ERR
+    sb      t0, 0(a3)
+    li      t0, MCRS_ERR_ILLEGAL_ARG
+    sb      t0, 1(a3)
+    li      a0, 2
+    ret
+.Lmhc_len_ok:
 
     lbu     t0, 0(a1)
     li      t1, MCRS_OPCODE
@@ -257,8 +270,23 @@ mc_mcrs_handle_cmd:
     sb      zero, 7(s3)
     sb      zero, 8(s3)
 
-    /* caps u32 LE at out[9..12] */
-    li      t0, MCRS_XIAO_C6_CAPS
+    /* caps u32 LE at out[9..12] — per-role accurate bitmask for xiao-c6 */
+    li      t1, MCRS_ROLE_COMPANION
+    bne     t2, t1, .Lsi_rptr_caps
+    li      t0, MCRS_XIAO_C6_COMP_CAPS
+    j       .Lsi_caps_wr
+.Lsi_rptr_caps:
+    li      t0, MCRS_XIAO_C6_RPTR_CAPS
+    lhu     t1, NODE_OFF_FLAGS(s0)
+    andi    t1, t1, 0x0004
+    bnez    t1, .Lsi_add_room
+    lbu     t1, NODE_OFF_ROLE(s0)
+    li      t3, MC_ADV_TYPE_ROOM
+    bne     t1, t3, .Lsi_caps_wr
+.Lsi_add_room:
+    li      t1, MCRS_CAP_ROOM
+    or      t0, t0, t1
+.Lsi_caps_wr:
     sb      t0, 9(s3)
     srli    t1, t0, 8
     sb      t1, 10(s3)

@@ -413,6 +413,25 @@ sd_ensure_usb_hfclk:
     pop     {r4, pc}
     .size sd_ensure_usb_hfclk, . - sd_ensure_usb_hfclk
 
+/* void sd_release_usb_hfclk() — releases 32 MHz crystal when USB VBUS is removed */
+    .global sd_release_usb_hfclk
+    .type sd_release_usb_hfclk, %function
+    .thumb_func
+sd_release_usb_hfclk:
+    ldr     r0, =sd_enabled_flag
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     1f
+    ldr     r1, =sd_usb_hfclk
+    ldr     r0, [r1]
+    cmp     r0, #0
+    beq     1f
+    movs    r0, #0
+    str     r0, [r1]
+    svc     #SVC_SD_HFCLK_REL
+1:  bx      lr
+    .size sd_release_usb_hfclk, . - sd_release_usb_hfclk
+
 /* void sd_disable_if_enabled() — clean teardown before UF2 reset or SRAM OTA */
     .section .text.sd_disable_if_enabled, "ax", %progbits
     .balign 4
@@ -446,8 +465,11 @@ sd_disable_if_enabled:
     dsb
     isb
 
-    /* Re-start 32 MHz HFCLK directly in case USB or radio needs it */
+    /* Re-start 32 MHz HFCLK directly ONLY if USB VBUS is present */
     ldr     r1, =NRF_POWER_BASE
+    ldr     r0, [r1, #POWER_USBREGSTATUS]
+    tst     r0, #1
+    beq     2f
     movs    r0, #0
     str     r0, [r1, #CLK_EVENTS_HFSTARTED]
     movs    r0, #1

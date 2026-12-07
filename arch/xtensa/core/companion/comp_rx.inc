@@ -270,8 +270,8 @@ rx_build_return_pkt:
 .Lrbr_no_path:
     movi    a8, MC_PT_ACK; bne a3, a8, .Lrbr_resp
     movi    a8, ((MC_PT_ACK << 2) | MC_ROUTE_FLOOD); s8i a8, a6, PKT_OFF_HEADER
-    movi    a8, 4; s16i a8, a6, PKT_OFF_PAYLOAD_LEN
-    addi    a10, a6, PKT_OFF_PAYLOAD; mov a11, a4; movi a12, 4; call8 comp_memcpy
+    s16i    a5, a6, PKT_OFF_PAYLOAD_LEN
+    addi    a10, a6, PKT_OFF_PAYLOAD; mov a11, a4; mov a12, a5; call8 comp_memcpy
     retw.n
 
 .Lrbr_resp:
@@ -519,7 +519,10 @@ mc_companion_rx_packet:
     XLEA    a8, sp, 472; l32i a8, a8, 0
     beqz    a8, 2f
     l32i    a11, a2, NODE_OFF_RTC_SEC; XLEA a10, a8, 135; call8 comp_write_u32_le
-2:  movi    a8, g_comp_fg_en; l8ui a8, a8, 0; beqz a8, .Lrx_pd_q
+2:  XLEA    a8, sp, 488
+    movi    a9, 0
+    s32i    a9, a8, 0               /* [488] = is_dup = 0 */
+    movi    a8, g_comp_fg_en; l8ui a8, a8, 0; beqz a8, .Lrx_pd_q
     movi    a8, mc_flood_guard_check; beqz a8, .Lrx_pd_q
     movi    a10, g_comp_fg_state
     movi    a11, 0                  /* op = 0 (PEER_DATA dedup) */
@@ -528,7 +531,11 @@ mc_companion_rx_packet:
     addi    a14, sp, 72
     slli    a15, a6, 16; or a15, a15, a7
     callx8  a8
-    bnez    a10, .Lrx_pd_ack
+    beqz    a10, .Lrx_pd_q
+    XLEA    a8, sp, 488
+    movi    a9, 1
+    s32i    a9, a8, 0               /* [488] = is_dup = 1 */
+    j       .Lrx_pd_ack
 
 .Lrx_pd_q:
     XLEA    a4, sp, 248
@@ -551,8 +558,24 @@ mc_companion_rx_packet:
     XLEA    a10, sp, 504; XLEA a11, sp, 484; movi a12, 1; call8 mc_sha256_update
     XLEA    a10, sp, 504; addi a11, sp, 32; movi a12, 32; call8 mc_sha256_update
     XLEA    a10, sp, 504; XLEA a11, sp, 248; call8 mc_sha256_final
-    mov     a10, sp; movi a11, MC_PT_ACK; XLEA a12, sp, 248; movi a13, 4
+    /* Build 6-byte auto-ACK: [ack4, ext_attempt, rand1] */
+    XLEA    a11, sp, 248
+    l8ui    a9, a11, 4
+    l32i    a10, a2, NODE_OFF_UPTIME_MS
+    xor     a9, a9, a10
+    l32i    a10, a2, NODE_OFF_RX_COUNT
+    xor     a9, a9, a10
+    XLEA    a10, sp, 484
+    l8ui    a8, a10, 0
+    s8i     a8, a11, 4
+    s8i     a9, a11, 5
+    mov     a10, sp; movi a11, MC_PT_ACK; XLEA a12, sp, 248; movi a13, 6
     call8   rx_build_return_pkt
+
+    /* Do NOT emit PUSH_MCRS on FloodGuard duplicate */
+    XLEA    a8, sp, 488
+    l32i    a8, a8, 0
+    bnez    a8, .Lrx_none
 
     XLEA    a8, sp, 432; l32i a8, a8, 0; beqz a8, .Lrx_none
     movi    a9, COMP_FRAME_OUT;             s8i a9, a8, 0
@@ -699,6 +722,7 @@ mc_companion_rx_packet:
     mov     a10, a2; mov a11, a3; mov a12, sp; addi a13, sp, 32; addi a14, sp, 64; XLEA a15, sp, 440
     call8   rx_decrypt_from_peer
     movi    a8, 5; blt a10, a8, .Lrx_none
+    mov     a6, a10                 /* dec_len */
     XLEA    a10, sp, 248; movi a11, 64; call8 comp_memzero
     XLEA    a5, sp, 248
     addi    a10, a5, 0; addi a11, sp, 64; movi a12, 4; call8 comp_memcpy
@@ -706,7 +730,38 @@ mc_companion_rx_packet:
     movi    a9, REQ_TYPE_GET_STATUS;    beq a8, a9, .Lrx_req_st
     movi    a9, REQ_TYPE_GET_TELEMETRY; beq a8, a9, .Lrx_req_tl
     movi    a9, REQ_TYPE_KEEP_ALIVE;    beq a8, a9, .Lrx_req_ka
+    movi    a9, MCRS_OPCODE;            beq a8, a9, .Lrx_req_mcrs
     j       .Lrx_none
+.Lrx_req_mcrs:
+    /* Companion LoRa REQ_TYPE_MCRS: SUB_INFO (0x00) only, NO leading 0x70! */
+    movi    a8, 6
+    bltu    a6, a8, .Lrx_none
+    l8ui    a8, sp, 69
+    bnez    a8, .Lrx_none
+    movi    a8, mc_mcrs_handle_cmd
+    beqz    a8, .Lrx_none
+    mov     a10, a2
+    addi    a11, sp, 68
+    addi    a12, a6, -4
+    addi    a13, a5, 4
+    movi    a14, 120
+    callx8  a8
+    movi    a8, 2
+    bltu    a10, a8, .Lrx_none
+    l8ui    a8, a5, 4
+    movi    a9, MCRS_OPCODE
+    bne     a8, a9, .Lrx_none
+    /* Strip leading 0x70: shift a5[5..4+n-1] -> a5[4..4+n-2] */
+    addi    a11, a10, -1
+    movi    a12, 0
+1:  bgeu    a12, a11, 2f
+    add     a8, a5, a12
+    l8ui    a9, a8, 5
+    s8i     a9, a8, 4
+    addi    a12, a12, 1
+    j       1b
+2:  addi    a13, a11, 4
+    j       .Lrx_req_send
 .Lrx_req_st:
     l16ui   a8, a2, NODE_OFF_BATT_MV; s8i a8, a5, 4; extui a9, a8, 8, 8; s8i a9, a5, 5
     addi    a10, a5, 12; l32i a11, a2, NODE_OFF_RX_COUNT; call8 comp_write_u32_le

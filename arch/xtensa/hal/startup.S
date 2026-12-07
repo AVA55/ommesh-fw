@@ -138,21 +138,29 @@ g_xt_irq_cnt:   .space 4            /* Diagnostic: BLE IRQ count */
     .align 4
     .literal_position
 _xt_level1_handler:
-    /* Fast path: save a2 to excsave1, a3 to misc0; check if ONLY TIMER0 (bit 6) fired */
+    /* Fast path: save a2 to excsave1, a3 to misc0; check if ONLY TIMER0 (bit 6)
+     * and/or GPIO wakeup (bit 14) fired (preserving BLE IRQs 12/13!). */
     wsr     a2, excsave1
     wsr     a3, misc0
     rsr     a2, interrupt
     rsr     a3, intenable
     and     a2, a2, a3
-    movi    a3, (1 << 6)
-    bne     a2, a3, .Lxt_irq_full
-    /* TIMER0-only wakeup for waiti 0: clear ccompare0 & bit 6 of intenable */
+    beqz    a2, .Lxt_irq_full
+    movi    a3, ~((1 << 6) | (1 << 14))
+    and     a3, a2, a3
+    bnez    a3, .Lxt_irq_full
+    /* TIMER0 / GPIO wakeup fast-path for waiti 0 */
     rsr     a2, intenable
-    movi    a3, ~(1 << 6)
+    movi    a3, ~((1 << 6) | (1 << 14))
     and     a2, a2, a3
     wsr     a2, intenable
     movi    a2, 0
     wsr     a2, ccompare0
+    movi    a2, 0x60004000          /* GPIO_BASE */
+    movi    a3, -1                  /* 0xFFFFFFFF */
+    s32i    a3, a2, 0x4C            /* GPIO_STATUS_W1TC */
+    s32i    a3, a2, 0x58            /* GPIO_STATUS1_W1TC */
+    memw
     rsync
     rsr     a3, misc0
     rsr     a2, excsave1
@@ -285,6 +293,18 @@ _xt_irq_dispatch_c:
     wsr     a5, ccompare0
     rsync
 1:
+    /* GPIO wakeup (bit 14) if also pending alongside BLE IRQ */
+    bbci    a4, 14, 15f
+    movi    a5, ~(1 << 14)
+    and     a3, a3, a5
+    wsr     a3, intenable
+    movi    a5, 0x60004000
+    movi    a6, -1
+    s32i    a6, a5, 0x4C            /* GPIO_STATUS_W1TC */
+    s32i    a6, a5, 0x58            /* GPIO_STATUS1_W1TC */
+    memw
+    rsync
+15:
     /* CPU IRQ 13: RWBLE (peripheral source 8) */
     bbci    a4, 13, 2f
     movi    a5, g_xt_irq_cnt

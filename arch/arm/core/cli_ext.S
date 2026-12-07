@@ -12,6 +12,8 @@
     .weak g_rptr_af_set
     .weak g_rptr_admin_cnt
     .weak g_rptr_admin_acl
+    .weak mc_mcrs_format_cli
+    .weak mc_powersave_cli
     .weak mc_repeater_acl_upsert
     .weak g_comp_led_en
 
@@ -1410,7 +1412,17 @@ mc_cli_ext:
     ldr     r2, =.Ls_ce_mcrs
     bl      _ce_eq
     cbz     r0, .Lce_fw
-    ldr     r0, =.Ls_ce_mcrs_resp
+    ldr     r12, =mc_mcrs_format_cli
+    cmp     r12, #0
+    beq     1f
+    mov     r0, r4
+    add     r1, r8, r9
+    subs    r2, r10, r9
+    blx     r12
+    cbz     r0, 1f
+    add     r9, r9, r0
+    b       .Lce_ret
+1:  ldr     r0, =.Ls_ce_mcrs_resp
     bl      _ce_puts
     b       .Lce_ret
 
@@ -1520,8 +1532,24 @@ mc_cli_ext:
     mov     r1, r6
     ldr     r2, =.Ls_ce_get_acl
     bl      _ce_eq
-    cbz     r0, .Lce_unhandled
+    cbz     r0, .Lce_powersave
     bl      _ce_cmd_get_acl
+    b       .Lce_ret
+
+    /* 30. "powersaving" / "powersaving on|off|stats" / "set bridge.enabled on|off" */
+.Lce_powersave:
+    ldr     r12, =mc_powersave_cli
+    cmp     r12, #0
+    beq     .Lce_unhandled
+    str     r10, [sp, #0]
+    mov     r0, r4
+    mov     r1, r5
+    mov     r2, r6
+    mov     r3, r8
+    blx     r12
+    cmp     r0, #0
+    beq     .Lce_unhandled
+    mov     r9, r0
     b       .Lce_ret
 
 .Lce_err_rng:

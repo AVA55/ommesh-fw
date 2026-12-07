@@ -26,22 +26,40 @@ g_esp_app_desc:
     .space 80                       /* min/max efuse + reserv2 */
 
     .weak c6_ble_mac_isr
+    .weak hal_cpu_power_init
 
 .section .trap, "ax", @progbits
 .align 8                                /* 256-byte alignment required for mtvec */
+.option push
+.option norelax
+.option norvc                           /* EVERY vector entry MUST be exactly 4 bytes! */
 .globl _trap_vector
 .type _trap_vector, @function
 _trap_vector:
-    /* Save t0/t1 on stack to inspect mcause without clobbering state */
+    j       .Ltrap_exc_halt             /* 0:  synchronous exceptions */
+    j       .Ltrap_irq_ble              /* 1:  PLIC IRQ 1 (BT_MAC / BLE) */
+    j       .Ltrap_irq_systimer         /* 2:  PLIC IRQ 2 (SYSTIMER_TARGET0) */
+    j       .Ltrap_irq_nop              /* 3:  reserved (CLINT MSIP) */
+    j       .Ltrap_irq_nop              /* 4:  reserved */
+    j       .Ltrap_irq_gpio             /* 5:  PLIC IRQ 5 (GPIO wake: DIO11/BOOT) */
+    j       .Ltrap_irq_usb              /* 6:  PLIC IRQ 6 (USB_DEVICE RX wake) */
+    j       .Ltrap_irq_nop              /* 7:  reserved (CLINT MTIMECMP) */
+    .rept   24
+    j       .Ltrap_irq_nop              /* 8..31: unused */
+    .endr
+.option pop
+
+.Ltrap_exc_halt:
+    j       .Ltrap_exc_halt             /* synchronous exception: halt for debug */
+
+.Ltrap_irq_nop:
+    mret
+
+.Ltrap_irq_ble:
+    /* Save all caller-saved registers (RV32I ABI) for IRQ 1 (BLE MAC) */
     addi    sp, sp, -64
     sw      t0, 0(sp)
     sw      t1, 4(sp)
-    csrr    t0, mcause
-    bltz    t0, .Ltrap_irq              /* bit 31 = 1 -> asynchronous interrupt */
-.Ltrap_exc_halt:
-    j       .Ltrap_exc_halt             /* synchronous exception: halt for debug */
-.Ltrap_irq:
-    /* Save remaining caller-saved registers (RV32I ABI) */
     sw      ra, 8(sp)
     sw      t2, 12(sp)
     sw      t3, 16(sp)
@@ -80,6 +98,46 @@ _trap_vector:
     lw      t1, 4(sp)
     addi    sp, sp, 64
     mret
+
+.Ltrap_irq_systimer:
+    addi    sp, sp, -16
+    sw      t0, 0(sp)
+    sw      t1, 4(sp)
+    li      t0, 0x6000A000              /* SYSTIMER_BASE */
+    li      t1, 1
+    sw      t1, 0x6C(t0)                /* INT_CLR = TARGET0 */
+    sw      zero, 0x64(t0)              /* INT_ENA = 0 */
+    lw      t0, 0(sp)
+    lw      t1, 4(sp)
+    addi    sp, sp, 16
+    mret
+
+.Ltrap_irq_gpio:
+    addi    sp, sp, -16
+    sw      t0, 0(sp)
+    sw      t1, 4(sp)
+    li      t0, 0x60091000              /* GPIO_BASE */
+    li      t1, ((1 << 1) | (1 << 9))
+    sw      t1, 0x4C(t0)                /* GPIO_STATUS_W1TC = DIO11 | BOOT */
+    sw      zero, 0x78(t0)              /* GPIO_PIN[1] disable INT */
+    sw      zero, 0x98(t0)              /* GPIO_PIN[9] disable INT */
+    lw      t0, 0(sp)
+    lw      t1, 4(sp)
+    addi    sp, sp, 16
+    mret
+
+.Ltrap_irq_usb:
+    addi    sp, sp, -16
+    sw      t0, 0(sp)
+    sw      t1, 4(sp)
+    li      t0, 0x6000F000              /* USB_DEVICE_BASE */
+    sw      zero, 0x10(t0)              /* INT_ENA = 0 */
+    li      t1, (1 << 2)
+    sw      t1, 0x14(t0)                /* INT_CLR = SERIAL_OUT_RECV_PKT */
+    lw      t0, 0(sp)
+    lw      t1, 4(sp)
+    addi    sp, sp, 16
+    mret
 .size _trap_vector, .-_trap_vector
 
 .section .init, "ax", @progbits
@@ -87,9 +145,10 @@ _trap_vector:
 .globl _start
 .type _start, @function
 _start:
-    /* Mask all machine interrupts during boot */
-    csrw    mie, zero
+    /* Mask global MIE during boot; enable mie CSR bits for PLIC IRQs 1,2,5,6 + MEIE(11) */
     csrw    mstatus, zero
+    li      t0, ((1 << 1) | (1 << 2) | (1 << 5) | (1 << 6) | (1 << 11))
+    csrw    mie, t0
 
     /* Initialize global pointer (norelax prevents relaxing la gp relative to gp) */
 .option push
@@ -101,8 +160,9 @@ _start:
     la      sp, _stack_top
     andi    sp, sp, -16
 
-    /* Install machine trap vector (direct mode, bit0 = 0) */
+    /* Install machine trap vector in Vectored mode (bit0 = 1, required by ESP32-C6 PLIC) */
     la      t0, _trap_vector
+    ori     t0, t0, 1
     csrw    mtvec, t0
 
     /* Clear .bss section (_bss_start .. _bss_end) */
@@ -128,6 +188,12 @@ _start:
 
     /* Start SYSTIMER unit0 (16 MHz monotonic clock) */
     call    hal_systimer_init
+
+    /* Enable WFI CPU clock-gating & configure SYSTIMER/GPIO wakeup IRQs */
+    la      t0, hal_cpu_power_init
+    beqz    t0, 1f
+    jalr    ra, t0, 0
+1:
 
     /* Board-specific peripheral bring-up (GPIO, SPI2, USB Serial/JTAG) */
     call    board_init

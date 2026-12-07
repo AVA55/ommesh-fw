@@ -48,6 +48,13 @@ extern void mc_companion_note_advert(const void *node);
 extern u32  mc_companion_ota_check_trigger(void *node, void *ota_sess, void *out_pkt);
 extern u32  mc_companion_ota_check_poll(void *node);
 extern u32  mc_companion_ota_check_rx(void *node, const void *pkt);
+extern void mc_powersave_init(u32 now_ms);
+extern void mc_powersave_note_activity(u32 now_ms, u32 grace_ms);
+extern void mc_powersave_record(u32 slept_ms, u32 now_ms);
+extern u32  mc_powersave_format_stats(u32 now_ms, u8 *out, u32 cap);
+
+extern u8   g_ps_state[];
+extern u8   g_ui_sleep_pct;
 
 extern u8  g_comp_tx_pkt[];
 extern u8  g_comp_contacts[];
@@ -1828,6 +1835,179 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     t_pass("cmd_parity_and_remote_reqs");
 }
 
+/* ============================================================================
+ * TEST 14: MCRS v2/v3 Wire Parity + Tri-ISA Power Saving
+ * ============================================================================ */
+static void test_14_mcrs_v2_v3_and_powersaving(void) {
+    /* 1. RESP_DEVICE_INFO firmware_version ends with "-rs" (meshnet MCRS v2 gate) */
+    u8 cmd[32];
+    cmd[0] = CMD_DEVICE_QUERY;
+    cmd[1] = 3;
+    u32 dlen = send_cmd(t_node_a, cmd, 2);
+    CHECK(dlen >= 83u && t_out[3] == RESP_CODE_DEVICE_INFO, "t14_dev_info");
+    const char *fw = (const char *)(t_out + 3 + 60);
+    u32 fwlen = 0;
+    while (fwlen < 20u && fw[fwlen] != '\0') fwlen++;
+    CHECK(fwlen >= 3u && fw[fwlen - 3] == '-' && fw[fwlen - 2] == 'r' && fw[fwlen - 1] == 's',
+          "t14_dev_info_rs_suffix");
+
+    /* 2. MCRS SUB_INFO exposes MCRS_CAP_POWERSAVING & MCRS_CAP_PEER_DATA */
+    cmd[0] = MCRS_OPCODE;
+    cmd[1] = MCRS_SUB_INFO;
+    u32 mlen = send_cmd(t_node_a, cmd, 2);
+    CHECK(mlen >= 18u && t_out[3] == MCRS_OPCODE && t_out[4] == MCRS_SUB_INFO, "t14_mcrs_info");
+    CHECK_EQ(t_out[5], MCRS_VERSION, "t14_mcrs_ver");
+    u32 caps = rd_le32(t_out + 3 + 9);
+    CHECK((caps & MCRS_CAP_POWERSAVING) != 0u, "t14_cap_powersaving");
+    CHECK((caps & MCRS_CAP_PEER_DATA) != 0u, "t14_cap_peer_data");
+
+    /* 3. Duplicate TXT_TYPE_PEER_DATA suppresses PUSH_MCRS [0xE0,0x03], still sends 6B ACK */
+    add_contact_cmd(t_node_a, t_node_b, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
+    add_contact_cmd(t_node_b, t_node_a, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
+    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 1;
+    wr_le32(cmd + 3, 1760009999u);
+    memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
+    cmd[13] = 0x34; cmd[14] = 0x12;
+    memcpy(cmd + 15, "DUP!", 4);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 19), 14u, "t14_pd_send");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 5u, "t14_pd_first_push");
+    CHECK_EQ(t_push[3], MCRS_PUSH_OPCODE, "t14_pd_first_op");
+    CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 6u, "t14_pd_ack_6b");
+    /* Replay exact same packet -> duplicate: no PUSH_MCRS (returns 0), still emits 6B ACK */
+    memset(t_pkt2, 0, PKT_STRUCT_SIZE);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t14_pd_dup_no_push");
+    CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 6u, "t14_pd_dup_still_acks");
+    /* Drain the one queued frame */
+    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SYNC_PEER_DATA;
+    CHECK(send_cmd(t_node_b, cmd, 2) >= 24u, "t14_pd_drain_1");
+    CHECK_EQ(send_cmd(t_node_b, cmd, 2), 5u, "t14_pd_drain_empty");
+
+    /* 4. Remote LoRa REQ_TYPE_MCRS SUB_INFO (Companion & Repeater): NO leading 0x70! */
+    u8 sh_ab[32], sh_ar[32], sh_br[32], req_pl[16], dec[184];
+    mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_b + NODE_OFF_PUB_KEY, sh_ab);
+    mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, sh_ar);
+    mc_ed25519_key_exchange(t_node_b + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, sh_br);
+
+    /* 4a. Companion LoRa REQ_TYPE_MCRS SUB_INFO */
+    wr_le32(req_pl, 0x55667788u);
+    req_pl[4] = MCRS_OPCODE;
+    req_pl[5] = MCRS_SUB_INFO;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_b[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    u32 en = mc_encrypt_then_mac(sh_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 6u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2);
+    u32 rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    CHECK(rp > 16u, "t14_comp_lora_mcrs_reply");
+    i32 dl = mc_mac_then_decrypt(sh_ab, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK(dl >= 17, "t14_comp_lora_mcrs_dlen");
+    CHECK_EQ(rd_le32(dec), 0x55667788u, "t14_comp_lora_mcrs_tag");
+    CHECK_EQ(dec[4], MCRS_SUB_INFO, "t14_comp_lora_mcrs_no_0x70");
+    CHECK_EQ(dec[5], MCRS_VERSION, "t14_comp_lora_mcrs_ver");
+
+    /* 4b. Repeater LoRa REQ_TYPE_MCRS SUB_INFO & SUB_ACL_PAGE (admin only, NO 0x70!) */
+    g_rptr_admin_cnt = 0;
+    memset(g_rptr_admin_acl, 0, 16u * 40u);
+    CHECK_EQ(mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 100u), 1u, "t14_acl_a");
+    CHECK_EQ(mc_repeater_acl_upsert(t_node_b + NODE_OFF_PUB_KEY, PERM_ACL_RO, 200u), 1u, "t14_acl_b");
+
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_b[NODE_OFF_PUB_KEY]; /* RO client */
+    en = mc_encrypt_then_mac(sh_br, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 6u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t14_rptr_sub_info_ro");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dl = mc_mac_then_decrypt(sh_br, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK(dl >= 17, "t14_rptr_sub_info_dlen");
+    CHECK_EQ(dec[4], MCRS_SUB_INFO, "t14_rptr_sub_info_no_0x70");
+    CHECK_EQ(dec[5], MCRS_VERSION, "t14_rptr_sub_info_ver");
+
+    /* SUB_ACL_PAGE: RO client silently rejected */
+    req_pl[5] = MCRS_SUB_ACL_PAGE;
+    req_pl[6] = 0u;
+    en = mc_encrypt_then_mac(sh_br, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 7u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "t14_rptr_acl_page_ro_denied");
+
+    /* SUB_ACL_PAGE: Admin succeeds with NO leading 0x70 */
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    en = mc_encrypt_then_mac(sh_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 7u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t14_rptr_acl_page_admin");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dl = mc_mac_then_decrypt(sh_ar, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK(dl >= 7 + 14, "t14_rptr_acl_page_dlen");
+    CHECK_EQ(dec[4], MCRS_SUB_ACL_PAGE, "t14_rptr_acl_page_no_0x70");
+    CHECK_EQ(dec[5], 2u, "t14_rptr_acl_total");
+    CHECK_EQ(dec[6], 2u, "t14_rptr_acl_returned");
+    CHECK_MEM(dec + 7, t_node_a + NODE_OFF_PUB_KEY, 6, "t14_rptr_acl_row0");
+    CHECK_EQ(dec[13], PERM_ACL_ADMIN, "t14_rptr_acl_perm0");
+
+    /* Unknown MCRS subcmd -> silent drop */
+    req_pl[5] = 0x7Fu;
+    en = mc_encrypt_then_mac(sh_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 6u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "t14_rptr_mcrs_unk_silent");
+
+    /* 5. Tri-ISA Power Saving CLI, Guards, Stats & Companion CLI (66) */
+    mc_powersave_init(0u);
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u); /* repeat on, powersaving off */
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 0u);
+
+    u32 n = mc_repeater_cli(t_node_r, (const u8 *)"powersaving", 11u, t_out, 160u);
+    CHECK_EQ(n, 3u, "t14_ps_def_len");
+    CHECK_MEM(t_out, "off", 3, "t14_ps_def_off");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"powersaving stats", 17u, t_out, 160u);
+    CHECK_EQ(n, 14u, "t14_ps_nosleep_len");
+    CHECK_MEM(t_out, "> no sleep yet", 14, "t14_ps_nosleep");
+
+    /* Board not supported guard */
+    g_ps_state[PS_OFF_SUPPORTED] = 0u;
+    n = mc_repeater_cli(t_node_r, (const u8 *)"powersaving on", 14u, t_out, 160u);
+    CHECK_MEM(t_out, "Board not supported", 19, "t14_ps_board_unsup");
+    CHECK((rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_POWERSAVING) == 0u, "t14_ps_unsup_flag");
+    g_ps_state[PS_OFF_SUPPORTED] = 1u;
+
+    /* Bridge active guard */
+    g_ps_state[PS_OFF_BRIDGE_ACTIVE] = 1u;
+    n = mc_repeater_cli(t_node_r, (const u8 *)"powersaving on", 14u, t_out, 160u);
+    CHECK_MEM(t_out, "Bridge not supported", 20, "t14_ps_bridge_unsup");
+    g_ps_state[PS_OFF_BRIDGE_ACTIVE] = 0u;
+
+    /* Normal enable + stats accounting + UI sleep_pct sync */
+    n = mc_repeater_cli(t_node_r, (const u8 *)"powersaving on", 14u, t_out, 160u);
+    CHECK_MEM(t_out, "on - After 2 minutes", 20, "t14_ps_on_msg");
+    CHECK((rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_POWERSAVING) != 0u, "t14_ps_on_flag");
+    CHECK_EQ(g_ps_state[PS_OFF_PREFS_DIRTY], 1u, "t14_ps_dirty");
+
+    mc_powersave_record(30000u, 60000u);
+    CHECK_EQ(g_ui_sleep_pct, 50u, "t14_ps_ui_pct");
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 60000u);
+    n = mc_repeater_cli(t_node_r, (const u8 *)"powersaving stats", 17u, t_out, 160u);
+    CHECK_MEM(t_out, "> asleep 50% of 1 min (1 sleeps)", 32, "t14_ps_stats_fmt");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"powersaving off", 15u, t_out, 160u);
+    CHECK_MEM(t_out, "off", 3, "t14_ps_off_msg");
+    CHECK((rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_POWERSAVING) == 0u, "t14_ps_off_flag");
+
+    /* Companion CMD_RUN_CLI_COMMAND (66) -> powersaving on / query / off */
+    u8 cres[128];
+    n = run_comp_cli(t_node_a, "powersaving on", cres, sizeof(cres));
+    CHECK_MEM(cres, "on - After 2 minutes", 20, "t14_comp_ps_on");
+    n = run_comp_cli(t_node_a, "powersaving", cres, sizeof(cres));
+    CHECK_MEM(cres, "on", 2, "t14_comp_ps_q");
+    n = run_comp_cli(t_node_a, "powersaving off", cres, sizeof(cres));
+    CHECK_MEM(cres, "off", 3, "t14_comp_ps_off");
+
+    t_pass("mcrs_v2_v3_and_powersaving");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -1843,6 +2023,7 @@ int test_main(void) {
     test_11_v119_packet3_cli_and_tz();
     test_12_v119_packet4_telem_push_and_gps();
     test_13_cmd_parity_and_remote_reqs();
+    test_14_mcrs_v2_v3_and_powersaving();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

@@ -51,6 +51,7 @@
     .equ BCFG_FEM_CTX,          16
     .equ BCFG_LED_PIN,          18
     .equ BCFG_LED_ACT_LOW,      19
+    .equ BCFG_BTN_PIN,          20
 
     .bss
     .align 2
@@ -240,6 +241,40 @@ hal_radio_gpio_spi_init:
 1:
     pop     {r4-r5, pc}
     .size hal_radio_gpio_spi_init, . - hal_radio_gpio_spi_init
+
+/* ----------------------------------------------------------------------------
+ * void hal_btn_wake_arm(u32 enable)
+ * Arms/disarms GPIOTE PORT SENSE=Low (3 << 16) on board_config[BCFG_BTN_PIN]
+ * ONLY while the button currently reads HIGH (prevents PORT IRQ storm if held).
+ * ---------------------------------------------------------------------------- */
+    .global hal_btn_wake_arm
+    .type hal_btn_wake_arm, %function
+    .thumb_func
+hal_btn_wake_arm:
+    push    {r4, lr}
+    mov     r4, r0                  /* enable */
+    ldr     r0, =board_config
+    ldrb    r0, [r0, #BCFG_BTN_PIN]
+    bl      _gpio_resolve
+    cmp     r1, #0
+    beq     2f
+    add     r0, r1, #GPIO_PIN_CNF
+    ldr     r3, [r0, r2, lsl #2]
+    bic     r3, r3, #(3 << 16)      /* clear SENSE bits */
+    cmp     r4, #0
+    beq     1f
+    ldr     r12, [r1, #GPIO_IN]
+    lsr     r12, r12, r2
+    tst     r12, #1                 /* only arm SENSE=Low while pin reads HIGH */
+    it      ne
+    orrne   r3, r3, #(3 << 16)
+1:  str     r3, [r0, r2, lsl #2]
+    ldr     r1, =NRF_GPIOTE_BASE
+    movs    r0, #0
+    str     r0, [r1, #GPIOTE_EVENTS_PORT]
+    dsb
+2:  pop     {r4, pc}
+    .size hal_btn_wake_arm, . - hal_btn_wake_arm
 
 
 /* ----------------------------------------------------------------------------

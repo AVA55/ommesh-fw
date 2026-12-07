@@ -28,6 +28,8 @@
     .weak g_board_cfg
     .weak g_rptr_mqtt_iata
     .weak g_rptr_mqtt_brokers
+    .weak mc_mcrs_handle_cmd
+    .weak g_ps_state
 
     .section .bss.wifi_runtime, "aw", @nobits
     .align 4
@@ -1181,7 +1183,7 @@ _wrt_comp_rx:
     /* Complete frame at a5+3, len=a8 */
     l8ui    a9, a5, 3
     movi    a10, CMD_DEVICE_QUERY
-    bne     a9, a10, .Lwcr_chk_ota
+    bne     a9, a10, .Lwcr_chk_mcrs
 
     /* Build 82-byte RESP_CODE_DEVICE_INFO at g_wifi_app_tx+3 */
     movi    a10, g_wifi_app_tx + 3
@@ -1212,7 +1214,7 @@ _wrt_comp_rx:
     s8i     a14, a12, 0; addi a11, a11, 1; addi a12, a12, 1; addi a13, a13, -1; j 10b
 11: movi    a11, .Lwcli_fw_ver
     addi    a12, a10, 60
-    movi    a13, 11
+    movi    a13, 14
 12: l8ui    a14, a11, 0; s8i a14, a12, 0; addi a11, a11, 1; addi a12, a12, 1; addi a13, a13, -1; bnez a13, 12b
     movi    a11, g_wifi_app_tx
     movi    a12, COMP_FRAME_OUT; s8i a12, a11, 0
@@ -1221,6 +1223,36 @@ _wrt_comp_rx:
     mov     a10, a2; movi a12, 85
     call8   _wrt_tcp_tx
     movi    a8, 1; s32i a8, sp, 0
+    j       .Lwcr_shift
+
+.Lwcr_chk_mcrs:
+    movi    a10, MCRS_OPCODE
+    bne     a9, a10, .Lwcr_chk_ota
+    movi    a10, 2
+    bltu    a8, a10, .Lwcr_shift
+    l8ui    a10, a5, 4
+    bnez    a10, .Lwcr_shift
+    movi    a9, mc_mcrs_handle_cmd
+    beqz    a9, .Lwcr_shift
+    movi    a10, g_wifi_node_ptr
+    l32i    a10, a10, 0
+    addi    a11, a5, 3
+    mov     a12, a8
+    movi    a13, g_wifi_app_tx + 3
+    movi    a14, 255
+    callx8  a9
+    beqz    a10, .Lwcr_shift
+    movi    a11, g_wifi_app_tx
+    movi    a12, COMP_FRAME_OUT
+    s8i     a12, a11, 0
+    s8i     a10, a11, 1
+    srli    a12, a10, 8
+    s8i     a12, a11, 2
+    addi    a12, a10, 3
+    mov     a10, a2
+    call8   _wrt_tcp_tx
+    movi    a8, 1
+    s32i    a8, sp, 0
     j       .Lwcr_shift
 
 .Lwcr_chk_ota:
@@ -1689,7 +1721,7 @@ _wrt_mqtt_up_poll:
 .Lwcli_r_rb:    .ascii "OK rollback"
 .Lwcli_r_tcp:   .ascii "OK TCP OTA :5000 15m"
 .Lwcli_fw_brand: .asciz "ommesh-fw"
-.Lwcli_fw_ver:   .ascii "ommesh-fw 1"
+.Lwcli_fw_ver:   .ascii "ommesh-fw 1-rs"
 .Lwcli_ap_ssid: .ascii "MeshCore-OTA"
 .Lwcli_ap_pwd:  .ascii "meshcore1"
 .Lwcli_ap_code: .ascii "123456"
@@ -1881,7 +1913,18 @@ mc_wifi_rt_cli:
     movi    a12, .Lwcli_ap_pwd;  movi a13, 0
     call8   mc_wifi_rt_start_sta
     bnez    a10, .Lwcli_err
-    mov     a10, a5; movi a11, .Lwcli_r_en; movi a12, 14
+    movi    a8, g_ps_state
+    beqz    a8, 1f
+    movi    a9, 1
+    s8i     a9, a8, PS_OFF_BRIDGE_ACTIVE
+1:  movi    a8, g_wifi_node_ptr
+    l32i    a8, a8, 0
+    beqz    a8, 2f
+    l16ui   a9, a8, NODE_OFF_FLAGS
+    movi    a10, ~NODE_FLAG_POWERSAVING
+    and     a9, a9, a10
+    s16i    a9, a8, NODE_OFF_FLAGS
+2:  mov     a10, a5; movi a11, .Lwcli_r_en; movi a12, 14
     call8   _wcli_cp
     sub     a2, a10, a5
     retw.n

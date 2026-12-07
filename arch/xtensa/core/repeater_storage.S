@@ -41,8 +41,12 @@
 .Lrpk_lon:          .asciz "lon="
 .Lrpk_adc_mult:     .asciz "adc_mult="
 .Lrpk_adv_loc:      .asciz "advert_loc_policy="
+.Lrpk_powersav:     .asciz "powersaving="
+.Lrpk_ps_on_line:   .asciz "powersaving=on\n"
+.Lrpk_ps_off_line:  .asciz "powersaving=off\n"
 
     .weak mc_storage_load_pair_safe
+    .weak mc_storage_save_pair_safe
     .weak mc_mcrs_acl_clear
     .weak mc_mcrs_acl_add
     .weak mc_timesync_note_set
@@ -390,6 +394,7 @@ mc_repeater_load_mcrs_flash:
     mov a10, a6; movi a11, .Lrpk_lon;          call8 rpk_match_pfx; bnez a10, .Lxrm_k_lon
     mov a10, a6; movi a11, .Lrpk_adc_mult;     call8 rpk_match_pfx; bnez a10, .Lxrm_k_adcm
     mov a10, a6; movi a11, .Lrpk_adv_loc;      call8 rpk_match_pfx; bnez a10, .Lxrm_k_aloc
+    mov a10, a6; movi a11, .Lrpk_powersav;     call8 rpk_match_pfx; bnez a10, .Lxrm_k_ps
     j       .Lxrm_next
 
 .Lxrm_k_name:
@@ -495,6 +500,31 @@ mc_repeater_load_mcrs_flash:
     movi    a11, 1; call8 rpk_parse_scaled
     movi    a8, 2; bltu a8, a10, .Lxrm_next
     movi    a8, NODE_OFF_ADVERT_LOC_POLICY; add a8, a2, a8; s8i a10, a8, 0; j .Lxrm_next
+.Lxrm_k_ps:
+    l8ui    a8, a10, 0
+    movi    a9, '1'; beq a8, a9, 1f
+    movi    a9, 't'; beq a8, a9, 1f
+    movi    a9, 'T'; beq a8, a9, 1f
+    movi    a9, '0'; beq a8, a9, 2f
+    movi    a9, 'f'; beq a8, a9, 2f
+    movi    a9, 'F'; beq a8, a9, 2f
+    movi    a9, 'o'; beq a8, a9, 3f
+    movi    a9, 'O'; bne a8, a9, .Lxrm_next
+3:  l8ui    a8, a10, 1
+    movi    a9, 'n'; beq a8, a9, 1f
+    movi    a9, 'N'; beq a8, a9, 1f
+    movi    a9, 'f'; beq a8, a9, 2f
+    movi    a9, 'F'; bne a8, a9, .Lxrm_next
+2:  l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, ~NODE_FLAG_POWERSAVING
+    and     a8, a8, a9
+    s16i    a8, a2, NODE_OFF_FLAGS
+    j       .Lxrm_next
+1:  l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_POWERSAVING
+    or      a8, a8, a9
+    s16i    a8, a2, NODE_OFF_FLAGS
+    j       .Lxrm_next
 .Lxrm_k_tserve:
     movi    a11, 1; call8 rpk_parse_scaled
     movi    a8, mc_timeserve_set_enabled; beqz a8, .Lxrm_next
@@ -550,3 +580,158 @@ mc_repeater_load_mcrs_flash:
     l32i    a2, sp, 0
     retw.n
     .size mc_repeater_load_mcrs_flash, .-mc_repeater_load_mcrs_flash
+
+/* ============================================================================
+ * u32 mc_repeater_save_powersaving(NodeState *node, const FlashOps *fl,
+ *                                  u32 data_base, u8 *scratch_4k) -> 1/0
+ *   a2=node, a3=fl, a4=data_base, a5=scratch_4k
+ *   Preserves all other lines in Blob::Prefs (+0x2000/+0x3000) while updating
+ *   or appending "powersaving=on\n" / "powersaving=off\n".
+ * ============================================================================ */
+    .section .text.mc_repeater_save_powersaving, "ax", @progbits
+    .align 4
+    .global mc_repeater_save_powersaving
+    .type mc_repeater_save_powersaving, @function
+mc_repeater_save_powersaving:
+    entry   sp, 48
+    beqz    a2, .Lsps_fail
+    beqz    a3, .Lsps_fail
+    beqz    a5, .Lsps_fail
+
+    movi    a8, mc_storage_load_pair_safe
+    beqz    a8, .Lsps_fail
+    movi    a9, mc_storage_save_pair_safe
+    beqz    a9, .Lsps_fail
+
+    /* Load existing Blob::Prefs into scratch_4k[0..1999] */
+    mov     a10, a3
+    movi    a9, 0x2000
+    add     a11, a4, a9
+    movi    a9, 0x3000
+    add     a12, a4, a9
+    mov     a13, a5
+    movi    a14, 2000
+    callx8  a8
+    bgez    a10, 1f
+    movi    a10, 0
+1:
+    movi    a8, 2000
+    bgeu    a8, a10, 2f
+    mov     a10, a8
+2:
+    add     a8, a5, a10
+    movi    a9, 0
+    s8i     a9, a8, 0               /* NUL-terminate loaded prefs */
+
+    /* Copy all non-powersaving lines from scratch_4k[0..] into scratch_4k[2048..] */
+    movi    a8, 2048
+    add     a6, a5, a8              /* dst_base = scratch_4k + 2048 */
+    movi    a7, 0                   /* out_len = 0 */
+    s32i    a5, sp, 0               /* cur_ptr = scratch_4k */
+
+.Lsps_line:
+    l32i    a8, sp, 0
+    l8ui    a9, a8, 0
+    beqz    a9, .Lsps_append
+    movi    a10, '\r'
+    beq     a9, a10, .Lsps_skip1
+    movi    a10, '\n'
+    beq     a9, a10, .Lsps_skip1
+
+    /* Find end of current line */
+    mov     a9, a8
+3:
+    l8ui    a10, a9, 0
+    beqz    a10, 4f
+    movi    a11, '\r'
+    beq     a10, a11, 4f
+    movi    a11, '\n'
+    beq     a10, a11, 4f
+    addi    a9, a9, 1
+    j       3b
+4:
+    mov     a11, a9                 /* next_ptr */
+    beqz    a10, 5f
+    movi    a12, 0
+    s8i     a12, a9, 0              /* terminate line for prefix check */
+    addi    a11, a9, 1
+5:
+    s32i    a11, sp, 4              /* save next_ptr */
+    s32i    a8, sp, 8               /* save line_start */
+    sub     a12, a9, a8             /* line_len */
+    s32i    a12, sp, 12             /* save line_len */
+
+    /* Skip if line starts with "powersaving=" */
+    mov     a10, a8
+    movi    a11, .Lrpk_powersav
+    call8   rpk_match_pfx
+    bnez    a10, .Lsps_next
+
+    /* Copy line_len bytes + '\n' if space remains (<= 1980 bytes) */
+    l32i    a8, sp, 8               /* src */
+    l32i    a9, sp, 12              /* len */
+    add     a10, a7, a9
+    addi    a10, a10, 1
+    movi    a11, 1980
+    bltu    a11, a10, .Lsps_next
+    movi    a12, 0
+6:
+    bgeu    a12, a9, 7f
+    add     a13, a8, a12
+    l8ui    a13, a13, 0
+    add     a14, a6, a7
+    s8i     a13, a14, 0
+    addi    a7, a7, 1
+    addi    a12, a12, 1
+    j       6b
+7:
+    add     a14, a6, a7
+    movi    a13, '\n'
+    s8i     a13, a14, 0
+    addi    a7, a7, 1
+
+.Lsps_next:
+    l32i    a8, sp, 4
+    s32i    a8, sp, 0
+    j       .Lsps_line
+
+.Lsps_skip1:
+    addi    a8, a8, 1
+    s32i    a8, sp, 0
+    j       .Lsps_line
+
+.Lsps_append:
+    l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, NODE_FLAG_POWERSAVING
+    and     a8, a8, a9
+    movi    a9, .Lrpk_ps_on_line
+    bnez    a8, 8f
+    movi    a9, .Lrpk_ps_off_line
+8:
+    l8ui    a10, a9, 0
+    beqz    a10, .Lsps_save
+    movi    a11, 2000
+    bgeu    a7, a11, .Lsps_save
+    add     a12, a6, a7
+    s8i     a10, a12, 0
+    addi    a7, a7, 1
+    addi    a9, a9, 1
+    j       8b
+
+.Lsps_save:
+    movi    a8, mc_storage_save_pair_safe
+    mov     a10, a3
+    movi    a9, 0x2000
+    add     a11, a4, a9
+    movi    a9, 0x3000
+    add     a12, a4, a9
+    mov     a13, a6
+    mov     a14, a7
+    callx8  a8
+    mov     a2, a10
+    retw.n
+
+.Lsps_fail:
+    movi    a2, 0
+    retw.n
+    .size mc_repeater_save_powersaving, .-mc_repeater_save_powersaving

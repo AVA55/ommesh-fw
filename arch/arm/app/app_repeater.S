@@ -898,6 +898,7 @@ app_main:
     bl      hal_millis
     ldr     r1, =g_last_sec_ms; str r0, [r1]
     ldr     r1, =g_last_adv_ms; str r0, [r1]
+    bl      mc_powersave_init
 
 /* --- Main Event Loop --- */
 .Lrptr_loop:
@@ -942,6 +943,9 @@ app_main:
     movs    r0, #1
     str     r0, [r1]
     bl      _rptr_dispatch_frame
+    mov     r0, r6
+    movw    r1, #2000
+    bl      mc_powersave_note_activity
     b       2b
 .Lrptr_after_ble:
 
@@ -953,6 +957,12 @@ app_main:
     bl      app_poll_button
     cmp     r0, #0
     beq     .Lrptr_1hz
+    push    {r0, r1}
+    mov     r0, r6
+    movw    r1, #3000
+    bl      mc_powersave_note_activity
+    pop     {r0, r1}
+    cmp     r0, #0
     bgt     .Lrptr_btn_act
     mov     r0, r6
     bl      _rptr_refresh_ui
@@ -1029,6 +1039,9 @@ app_main:
     ble     .Lrptr_poll_cli
 
     mov     r7, r0                  /* raw_len */
+    mov     r0, r6
+    movw    r1, #1500
+    bl      mc_powersave_note_activity
     /* Update noise floor from packet RSSI (-rssi_abs) */
     ldrb    r1, [sp, #100]
     rsbs    r1, r1, #0
@@ -1175,6 +1188,12 @@ app_main:
     bl      hal_serial_read_byte
     cmp     r0, #0
     blt     .Lrptr_chk_reboot
+
+    push    {r0, r1}
+    mov     r0, r6
+    movw    r1, #2000
+    bl      mc_powersave_note_activity
+    pop     {r0, r1}
 
     /* Multiplexed binary frame ('<' at idle) or NMEA GPS ('$') or text CLI */
     ldr     r1, =g_frm_state
@@ -1478,6 +1497,27 @@ app_main:
     add     r3, sp, #16
     bl      mc_storage_save_pair_safe
 6:
+    /* Persist powersaving=on|off to MCRS Blob::Prefs (+0x2000/+0x3000) when dirty */
+    ldr     r0, =g_ps_state
+    ldrb    r1, [r0, #PS_OFF_PREFS_DIRTY]
+    cmp     r1, #0
+    beq     7f
+    movs    r1, #0
+    strb    r1, [r0, #PS_OFF_PREFS_DIRTY]
+    ldr     r1, =g_nrf_sim_flash_ptr
+    ldr     r1, [r1]
+    cmp     r1, #0
+    bne     7f
+    ldrb    r0, [r5, #BCFG_BOARD_ID]
+    ldr     r2, =0x000DA000
+    cmp     r0, #BOARD_TECHO
+    it      eq
+    ldreq   r2, =0x01000000
+    mov     r0, r4
+    ldr     r1, =g_app_flash_ops
+    ldr     r3, =g_plan_buf
+    bl      mc_repeater_save_powersaving
+7:
     ldrh    r0, [r4, #NODE_OFF_FLAGS]
     tst     r0, #0x0200
     beq     .Lrptr_sleep
@@ -1486,6 +1526,67 @@ app_main:
     bl      hal_reboot
 
 .Lrptr_sleep:
+    /* Power saving sleep policy:
+     *   - powersaving OFF or busy/in-grace -> normal hal_sleep_wfe (10ms tick)
+     *   - powersaving ON & idle -> dynamic RTC1 hal_sleep_wfe_ms(1000..2000)
+     *     (USBD IRQ 39, BLE SWI2, GPIOTE DIO1 & BTN remain 100% live!) */
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    tst     r0, #NODE_FLAG_POWERSAVING
+    beq     .Lrptr_sleep_std
+    ldr     r0, =g_ps_state
+    ldr     r1, [r0, #PS_OFF_AWAKE_UNTIL_MS]
+    subs    r1, r6, r1
+    cmp     r1, #0
+    blt     .Lrptr_sleep_std
+    ldr     r0, =g_cli_len
+    ldr     r0, [r0]
+    ldr     r1, =g_frm_state
+    ldr     r1, [r1]
+    orrs    r0, r0, r1
+    bne     .Lrptr_sleep_std
+    ldr     r0, =g_ui_ota_state
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lrptr_sleep_std
+
+    /* Choose 1000ms default, or 2000ms on battery + BLE disconnected + dark/e-paper screen */
+    movw    r7, #1000
+    bl      sd_usbregstatus_get
+    tst     r0, #1
+    bne     .Lrptr_do_ps_sleep
+    bl      sd_ble_is_connected
+    cmp     r0, #0
+    bne     .Lrptr_do_ps_sleep
+    ldrb    r0, [r5, #BCFG_DISP_TYPE]
+    cmp     r0, #4
+    bhs     1f
+    ldr     r0, =g_ui_st
+    ldrb    r1, [r0, #UI_OFF_MANUAL_OFF]
+    cmp     r1, #0
+    bne     1f
+    ldr     r1, [r0, #UI_OFF_LIT_UNTIL]
+    cmp     r1, #0
+    beq     1f
+    subs    r1, r6, r1
+    cmp     r1, #0
+    blt     .Lrptr_do_ps_sleep
+1:  movw    r7, #2000
+
+.Lrptr_do_ps_sleep:
+    movs    r0, #1
+    bl      hal_btn_wake_arm
+    mov     r0, r7
+    bl      hal_sleep_wfe_ms
+    mov     r7, r0
+    movs    r0, #0
+    bl      hal_btn_wake_arm
+    bl      hal_millis
+    mov     r1, r0
+    mov     r0, r7
+    bl      mc_powersave_record
+    b       .Lrptr_loop
+
+.Lrptr_sleep_std:
     /* nRF52840 Errata 87 FPU sleep fix (dev.16): FPSCR + NVIC FPU pending clear before WFE */
     bl      hal_sleep_wfe
     b       .Lrptr_loop
@@ -1497,7 +1598,7 @@ app_main:
 .Ls_mqtt_aud:    .asciz "agent.ommesh.ru"
 .Ls_mqtt_topic:  .asciz "mesh/telemetry"
 .Ls_disp_rptr:   .asciz "MeshCore Rptr"
-.Ls_ver_rptr:    .asciz "ommesh-fw 1"
+.Ls_ver_rptr:    .asciz "ommesh-fw 1-rs"
 .Ls_banner_rptr: .ascii "ommesh-fw 1 Repeater\r\n"
 .Ls_ble_open:    .ascii "OK BLE 300s PIN: 123456\r\n"
 .Ls_ble_on:      .ascii "OK BLE ON  PIN: 123456\r\n"

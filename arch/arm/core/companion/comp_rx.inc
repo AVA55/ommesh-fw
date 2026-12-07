@@ -292,11 +292,8 @@ mc_companion_rx_packet:
     ldr     r2, [r4, #NODE_OFF_RTC_SEC]
     str     r2, [r3, #136]
 1:
-    /* Optional FloodGuard PEER_DATA dedup when g_comp_fg_en != 0 */
-    ldr     r2, =g_comp_fg_en
-    ldrb    r2, [r2]
-    cmp     r2, #0
-    beq     .Lrx_pd_queue
+    /* MCRS v2 PEER_DATA dedup always runs (prevents duplicate PUSH_MCRS on retries) */
+    movs    r10, #0                 /* r10 = is_dup */
     sub     sp, sp, #16
     add     r2, sp, #(16 + 64 + 8)
     str     r2, [sp, #0]
@@ -308,7 +305,9 @@ mc_companion_rx_packet:
     bl      mc_flood_guard_peer_data
     add     sp, sp, #16
     cmp     r0, #0
-    bne     .Lrx_pd_ack             /* duplicate -> still ACK, skip re-queueing! */
+    beq     .Lrx_pd_queue
+    movs    r10, #1                 /* duplicate -> still ACK, skip re-queueing & PUSH_MCRS! */
+    b       .Lrx_pd_ack
 
 .Lrx_pd_queue:
     /* Build 17 + pay_len SUB_SYNC_PEER_DATA frame in sp+248 */
@@ -366,12 +365,25 @@ mc_companion_rx_packet:
     bl      mc_sha256_final
     add     sp, sp, #112
 
+    /* Build 6-byte auto-ACK: [ack4, ext_attempt, rand1] */
+    ldrb    r0, [sp, #484]
+    strb    r0, [sp, #252]
+    ldrb    r0, [sp, #254]
+    ldr     r1, [r4, #NODE_OFF_UPTIME_MS]
+    eors    r0, r0, r1
+    ldr     r1, [r4, #NODE_OFF_RX_COUNT]
+    eors    r0, r0, r1
+    strb    r0, [sp, #253]
+
     mov     r0, sp
     movs    r1, #MC_PT_ACK
     add     r2, sp, #248
-    movs    r3, #4
+    movs    r3, #6
     bl      _rx_build_return_pkt
 
+    /* Do NOT emit PUSH_MCRS [0xE0, 0x03] on FloodGuard duplicate */
+    cmp     r10, #0
+    bne     .Lrx_none
     ldr     r0, [sp, #432]
     cmp     r0, #0
     beq     .Lrx_none
@@ -778,9 +790,23 @@ mc_companion_rx_packet:
     adds    r3, r6, #4
     bl      mc_mcrs_handle_cmd
     add     sp, sp, #8
-    cmp     r0, #0
-    beq     .Lrx_none
-    adds    r3, r0, #4
+    cmp     r0, #2
+    blo     .Lrx_none
+    ldrb    r1, [r6, #4]
+    cmp     r1, #MCRS_OPCODE
+    bne     .Lrx_none
+    /* Strip leading 0x70: LoRa reply plaintext is [sender_ts(4), subcmd, ...body] */
+    subs    r1, r0, #1
+    movs    r2, #0
+1:  cmp     r2, r1
+    bhs     2f
+    adds    r3, r2, #5
+    ldrb    r3, [r6, r3]
+    adds    r12, r2, #4
+    strb    r3, [r6, r12]
+    adds    r2, r2, #1
+    b       1b
+2:  adds    r3, r1, #4
     mov     r0, sp
     movs    r1, #MC_PT_RESPONSE
     mov     r2, r6
@@ -1396,11 +1422,15 @@ _rx_build_return_pkt:
     bne     .Lrbr_resp_dg
     movs    r0, #(MC_PT_ACK << 2)
     strb    r0, [r10, #PKT_OFF_HEADER]
-    movs    r0, #4
-    strh    r0, [r10, #PKT_OFF_PAYLOAD_LEN]
-    mov     r0, r8; bl _cmp_get_u32
-    str     r0, [r10, #PKT_OFF_PAYLOAD]
-    b       .Lrbr_route_slot
+    strh    r9, [r10, #PKT_OFF_PAYLOAD_LEN]
+    movs    r0, #0
+1:  cmp     r0, r9
+    bhs     .Lrbr_route_slot
+    ldrb    r1, [r8, r0]
+    add     r2, r10, #PKT_OFF_PAYLOAD
+    strb    r1, [r2, r0]
+    adds    r0, r0, #1
+    b       1b
 
 .Lrbr_resp_dg:
     movs    r0, #(MC_PT_RESPONSE << 2)

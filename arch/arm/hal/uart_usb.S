@@ -20,6 +20,9 @@
 
     /* POWER / CLOCK peripheral (0x40000000) */
     .equ NRF_POWER_BASE,            0x40000000
+    .equ CLK_TASKS_HFCLKSTART,      0x000
+    .equ CLK_TASKS_HFCLKSTOP,       0x004
+    .equ CLK_EVENTS_HFSTARTED,      0x100
     .equ POWER_USBREGSTATUS,        0x438
     .equ POWER_GPREGRET,            0x51C
     .equ DFU_MAGIC_UF2_RESET,       0x57
@@ -181,7 +184,23 @@ _usbd_enable:
     bl      sd_usbregstatus_get
     tst     r0, #1
     beq     .Lue_done
-    bl      sd_ensure_usb_hfclk
+    bl      sd_is_enabled
+    cmp     r0, #0
+    bne     1f
+    /* Bare-metal (no SoftDevice): ensure 32 MHz HFXO is running for USBD */
+    movs    r0, #0
+    str     r0, [r5, #CLK_EVENTS_HFSTARTED]
+    movs    r0, #1
+    str     r0, [r5, #CLK_TASKS_HFCLKSTART]
+    ldr     r1, =200000
+0:  ldr     r0, [r5, #CLK_EVENTS_HFSTARTED]
+    cmp     r0, #0
+    bne     2f
+    subs    r1, r1, #1
+    bne     0b
+    b       2f
+1:  bl      sd_ensure_usb_hfclk
+2:
 
     /* 2. Mask USBD NVIC IRQ first */
     ldr     r0, =NVIC_ICER1
@@ -894,16 +913,46 @@ hal_usbd_poll:
     str     r1, [r0]
     bl      hal_enter_uf2_bootloader
 1:
-    /* Hot-plug support: if booted on battery and USB is now plugged in, attach! */
-    ldr     r0, =usbd_active
-    ldr     r1, [r0]
+    /* Hot-plug & clean unplug support:
+     *   - Booted on battery & USB plugged in -> attach USBD + HFXO
+     *   - USB unplugged while active -> disable USBD, mask IRQ 39, release HFXO! */
+    ldr     r4, =usbd_active
+    ldr     r1, [r4]
     cmp     r1, #0
     bne     2f
     bl      sd_usbregstatus_get
     tst     r0, #1
-    beq     2f
+    beq     3f
     bl      _usbd_enable
+    b       3f
 2:
+    bl      sd_usbregstatus_get
+    tst     r0, #1
+    bne     3f
+    ldr     r0, =NRF_USBD_BASE
+    ldr     r1, =USBD_INTEN_MASK
+    str     r1, [r0, #USBD_INTENCLR]
+    movs    r1, #0
+    str     r1, [r0, #USBD_USBPULLUP]
+    str     r1, [r0, #USBD_ENABLE]
+    ldr     r0, =NVIC_ICER1
+    movs    r1, #USBD_IRQ_BIT
+    str     r1, [r0]
+    ldr     r0, =NVIC_ICPR1
+    str     r1, [r0]
+    movs    r1, #0
+    str     r1, [r4]                /* usbd_active = 0 */
+    ldr     r0, =usbd_configured; str r1, [r0]
+    ldr     r0, =usbd_dtr;        str r1, [r0]
+    bl      sd_is_enabled
+    cmp     r0, #0
+    beq     21f
+    bl      sd_release_usb_hfclk
+    b       3f
+21: ldr     r0, =NRF_POWER_BASE
+    movs    r1, #1
+    str     r1, [r0, #CLK_TASKS_HFCLKSTOP]
+3:
     pop     {r4, pc}
     .size hal_usbd_poll, . - hal_usbd_poll
 

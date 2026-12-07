@@ -58,6 +58,7 @@
 
     /* MCRS ACL table (32 slots x 8B: +0 pub6(6), +6 perm(1), +7 pad(1)) */
     .equ ACL_MAX_SLOTS,         32
+    .weak board_config
     .equ ACL_SLOT_STRIDE,       8
     .equ ACL_MAX_PER_PAGE,      21
 
@@ -378,17 +379,24 @@ mc_mcrs_handle_cmd:
     movs    r0, #MCRS_SUB_INFO; strb r0, [r7, #1]
     movs    r0, #MCRS_VERSION; strb r0, [r7, #2]
 
-    /* Map board_id -> MCRS_BOARD_* */
-    movs    r0, #MCRS_BOARD_PROMICRO
+    /* Map board_id (from node->board_id, falling back to board_config[0]) -> MCRS_BOARD_* */
+    movs    r1, #0
     cmp     r4, #0
-    beq     .Lsi_board_done
+    beq     1f
     ldrb    r1, [r4, #NODE_OFF_BOARD_ID]
+1:  cmp     r1, #0
+    bne     2f
+    ldr     r2, =board_config
+    cmp     r2, #0
+    it      ne
+    ldrbne  r1, [r2, #0]
+2:  movs    r0, #MCRS_BOARD_PROMICRO
     cmp     r1, #BOARD_PROMICRO;   it eq; moveq r0, #MCRS_BOARD_PROMICRO
     cmp     r1, #BOARD_TECHO;      it eq; moveq r0, #MCRS_BOARD_T_ECHO
     cmp     r1, #BOARD_T114;       it eq; moveq r0, #MCRS_BOARD_HELTEC_T114
     cmp     r1, #BOARD_T096;       it eq; moveq r0, #MCRS_BOARD_HELTEC_T096
     cmp     r1, #BOARD_MESHPOCKET; it eq; moveq r0, #MCRS_BOARD_HELTEC_MESH_POCKET
-.Lsi_board_done:
+    mov     r9, r0                  /* save mcrs_board in r9 */
     strb    r0, [r7, #3]
 
     /* Map node->role -> MCRS_ROLE_* */
@@ -400,6 +408,7 @@ mc_mcrs_handle_cmd:
     it      eq
     moveq   r0, #MCRS_ROLE_COMPANION
 .Lsi_role_done:
+    mov     r10, r0                 /* save mcrs_role in r10 */
     strb    r0, [r7, #4]
 
     /* Release counter (u32 LE = 0 for local build) at +5..+8 */
@@ -409,8 +418,36 @@ mc_mcrs_handle_cmd:
     strb    r0, [r7, #7]
     strb    r0, [r7, #8]
 
-    /* Caps bitmask (u32 LE) at +9..+12 */
-    ldr     r0, =(MCRS_CAP_SCREEN | MCRS_CAP_LED | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_ROOM | MCRS_CAP_BLE_OTA | MCRS_CAP_POWERSAVING | MCRS_CAP_PEER_DATA | MCRS_CAP_ACL_PAGES)
+    /* Accurate per-board & per-role MCRS_CAP_* bitmask (u32 LE) at +9..+12 */
+    ldr     r0, =(MCRS_CAP_SCREEN | MCRS_CAP_LED | MCRS_CAP_ADC_MULT | MCRS_CAP_SENSORS)
+    cmp     r9, #MCRS_BOARD_T_ECHO
+    it      eq
+    orreq   r0, r0, #MCRS_CAP_GPS
+    cmp     r9, #MCRS_BOARD_HELTEC_T114
+    it      eq
+    orreq   r0, r0, #MCRS_CAP_GPS
+    cmp     r9, #MCRS_BOARD_HELTEC_T096
+    it      eq
+    orreq   r0, r0, #MCRS_CAP_FEM_LNA
+    cmp     r10, #MCRS_ROLE_COMPANION
+    beq     .Lsi_caps_comp
+    ldr     r1, =(MCRS_CAP_TIMESYNC | MCRS_CAP_ACL_PAGES | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_POWERSAVING | MCRS_CAP_BLE_OTA)
+    orr     r0, r0, r1
+    cmp     r4, #0
+    beq     .Lsi_caps_store
+    ldrh    r1, [r4, #NODE_OFF_FLAGS]
+    tst     r1, #0x0004             /* bit2: room_enabled */
+    it      ne
+    orrne   r0, r0, #MCRS_CAP_ROOM
+    ldrb    r1, [r4, #NODE_OFF_ROLE]
+    cmp     r1, #MC_ADV_TYPE_ROOM
+    it      eq
+    orreq   r0, r0, #MCRS_CAP_ROOM
+    b       .Lsi_caps_store
+.Lsi_caps_comp:
+    ldr     r1, =(MCRS_CAP_TIMESYNC | MCRS_CAP_PEER_DATA | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_POWERSAVING)
+    orr     r0, r0, r1
+.Lsi_caps_store:
     strb    r0, [r7, #9]
     lsrs    r1, r0, #8;  strb r1, [r7, #10]
     lsrs    r1, r0, #16; strb r1, [r7, #11]
@@ -556,11 +593,7 @@ mc_mcrs_handle_cmd:
     ldrb    r0, [r5, #6]; strb r0, [sp, #3]
     ldrb    r10, [r5, #2]           /* r10 = attempt */
     and     r0, r10, #3
-    ldrb    r1, [sp, #264]
-    cmp     r1, #0
-    ite     ne
-    orrne   r0, r0, #(MC_TXT_TYPE_PEER_DATA << 2)
-    orreq   r0, r0, #MC_TXT_TYPE_PEER_DATA
+    orr     r0, r0, #(MC_TXT_TYPE_PEER_DATA << 2)
     strb    r0, [sp, #4]
     ldrb    r0, [r5, #13]; strb r0, [sp, #5]
     ldrb    r0, [r5, #14]; strb r0, [sp, #6]
@@ -630,27 +663,11 @@ mc_mcrs_handle_cmd:
     adds    r3, r5, #7              /* dst_pub6 */
     bl      mc_ack_table_add
 
-    /* Also populate real radio packet g_comp_tx_pkt with wire 0xE0 | (attempt & 3) */
+    /* Also populate real radio packet g_comp_tx_pkt (sp+4 already has 0xE0 | (attempt & 3)) */
     movs    r6, #1                  /* default sent_flag = 1 (FLOOD) */
     ldr     r1, =g_comp_tx_pkt
     cmp     r1, #0
     beq     .Lspd_reply
-    and     r0, r10, #3
-    orr     r0, r0, #(MC_TXT_TYPE_PEER_DATA << 2)
-    strb    r0, [sp, #4]
-
-    /* If neighbor-only path was used above, also record the 0xE0 wire ACK in AckTable */
-    ldrb    r0, [sp, #264]
-    cbnz    r0, .Lspd_build_pkt
-    adds    r1, r9, #(9 + MC_PUB_KEY_SIZE)
-    mov     r0, sp
-    add     r2, sp, #272
-    bl      mc_sha256
-    ldr     r1, [sp, #272]
-    ldr     r2, [r4, #NODE_OFF_UPTIME_MS]
-    movs    r0, #0
-    adds    r3, r5, #7
-    bl      mc_ack_table_add
 
 .Lspd_build_pkt:
     ldr     r1, =g_comp_tx_pkt
@@ -864,22 +881,10 @@ mc_mcrs_handle_cmd:
     pop     {r4-r10, pc}
 
 .Lmcrs_err_arg:
-    movs    r0, #RESP_CODE_ERR; strb r0, [r7, #0]
+    movs    r0, #RESP_CODE_ERR
+    strb    r0, [r7, #0]
     movs    r0, #ERR_CODE_ILLEGAL_ARG
-    ldr     r1, =g_comp_app_ver
-    cmp     r1, #0
-    beq     1f
-    ldr     r1, [r1]
-    cmp     r1, #0
-    bne     2f
-1:  ldr     r1, =g_comp_contact_cnt
-    cmp     r1, #0
-    beq     11f
-    ldr     r1, [r1]
-    cmp     r1, #0
-    bne     2f
-11: movs    r0, #2                  /* preserve standalone test_rs_ext expectation */
-2:  strb    r0, [r7, #1]
+    strb    r0, [r7, #1]
     movs    r0, #2
     pop     {r4-r10, pc}
 
@@ -1327,5 +1332,142 @@ mc_dutycycle_allow:
     pop     {r4-r9, pc}
     .size mc_dutycycle_allow, . - mc_dutycycle_allow
 
+/* ============================================================================
+ * u32 mc_mcrs_format_cli(NodeState *node, u8 *out, u32 cap)
+ * Formats "> MCRS v3 (ommesh-fw 1, <board>/<role>, caps 0x<hex>)" dynamically
+ * from mc_mcrs_handle_cmd(SUB_INFO).
+ * ============================================================================ */
+    .section .text.mc_mcrs_format_cli, "ax", %progbits
+    .balign 4
+    .global mc_mcrs_format_cli
+    .type mc_mcrs_format_cli, %function
+    .thumb_func
+mc_mcrs_format_cli:
+    push    {r4-r8, lr}
+    sub     sp, sp, #48             /* sp+0: cap arg, sp+4..5: cmd, sp+8..47: info_buf(40B) */
+    mov     r4, r1                  /* out */
+    mov     r5, r2                  /* cap */
+    movs    r6, #0                  /* pos */
+    cmp     r4, #0
+    beq     .Lmfc_ret
+    cmp     r5, #16
+    blo     .Lmfc_ret
+
+    movs    r1, #MCRS_OPCODE
+    strb    r1, [sp, #4]
+    movs    r1, #MCRS_SUB_INFO
+    strb    r1, [sp, #5]
+    movs    r1, #40
+    str     r1, [sp, #0]
+    add     r1, sp, #4
+    movs    r2, #2
+    add     r3, sp, #8
+    bl      mc_mcrs_handle_cmd
+    cmp     r0, #14
+    blo     .Lmfc_ret
+
+    /* "> MCRS v3 (" */
+    ldr     r1, =.Ls_mfc_pfx
+    bl      _mfc_puts
+    /* product_version from info[14..14+vlen] */
+    ldrb    r7, [sp, #(8 + 13)]
+    cmp     r7, #24
+    it      hi
+    movhi   r7, #24
+    movs    r2, #0
+1:  cmp     r2, r7
+    bhs     2f
+    cmp     r6, r5
+    bhs     2f
+    adds    r3, r2, #(8 + 14)
+    ldrb    r0, [sp, r3]
+    strb    r0, [r4, r6]
+    adds    r6, r6, #1
+    adds    r2, r2, #1
+    b       1b
+2:  ldr     r1, =.Ls_mfc_sep
+    bl      _mfc_puts
+
+    /* board name from info[3] */
+    ldrb    r0, [sp, #(8 + 3)]
+    ldr     r1, =.Ls_mfc_promicro
+    cmp     r0, #MCRS_BOARD_T_ECHO;             it eq; ldreq r1, =.Ls_mfc_techo
+    cmp     r0, #MCRS_BOARD_HELTEC_T114;        it eq; ldreq r1, =.Ls_mfc_t114
+    cmp     r0, #MCRS_BOARD_HELTEC_T096;        it eq; ldreq r1, =.Ls_mfc_t096
+    cmp     r0, #MCRS_BOARD_HELTEC_MESH_POCKET; it eq; ldreq r1, =.Ls_mfc_mp
+    bl      _mfc_puts
+
+    /* "/" + role */
+    ldrb    r0, [sp, #(8 + 4)]
+    ldr     r1, =.Ls_mfc_rptr
+    cmp     r0, #MCRS_ROLE_COMPANION
+    it      eq
+    ldreq   r1, =.Ls_mfc_comp
+    bl      _mfc_puts
+
+    /* ", caps 0x" */
+    ldr     r1, =.Ls_mfc_caps
+    bl      _mfc_puts
+
+    /* Load caps u32 LE from info[9..12] */
+    ldrb    r7, [sp, #(8 + 9)]
+    ldrb    r0, [sp, #(8 + 10)]; orr r7, r7, r0, lsl #8
+    ldrb    r0, [sp, #(8 + 11)]; orr r7, r7, r0, lsl #16
+    ldrb    r0, [sp, #(8 + 12)]; orr r7, r7, r0, lsl #24
+    /* Print lowercase hex without leading zeros (at least 1 digit) */
+    movs    r8, #0                  /* started flag */
+    movs    r2, #28                 /* shift */
+    ldr     r3, =.Ls_mfc_hex
+3:  lsr     r0, r7, r2
+    ands    r0, r0, #0xF
+    cmp     r8, #0
+    bne     4f
+    cmp     r0, #0
+    bne     4f
+    cmp     r2, #0
+    bne     5f
+4:  movs    r8, #1
+    cmp     r6, r5
+    bhs     5f
+    ldrb    r0, [r3, r0]
+    strb    r0, [r4, r6]
+    adds    r6, r6, #1
+5:  subs    r2, r2, #4
+    bpl     3b
+
+    cmp     r6, r5
+    bhs     .Lmfc_ret
+    movs    r0, #')'
+    strb    r0, [r4, r6]
+    adds    r6, r6, #1
+
+.Lmfc_ret:
+    mov     r0, r6
+    add     sp, sp, #48
+    pop     {r4-r8, pc}
+
+_mfc_puts:
+1:  ldrb    r0, [r1], #1
+    cbz     r0, 2f
+    cmp     r6, r5
+    bhs     2f
+    strb    r0, [r4, r6]
+    adds    r6, r6, #1
+    b       1b
+2:  bx      lr
+    .ltorg
+    .size mc_mcrs_format_cli, . - mc_mcrs_format_cli
+
     .section .rodata
-.Ls_mcrs_ver:   .ascii "ommesh-fw 1"
+.Ls_mcrs_ver:       .ascii "ommesh-fw 1"
+.Ls_mfc_pfx:        .asciz "> MCRS v3 ("
+.Ls_mfc_sep:        .asciz ", "
+.Ls_mfc_promicro:   .asciz "promicro"
+.Ls_mfc_techo:      .asciz "t-echo"
+.Ls_mfc_t114:       .asciz "t114"
+.Ls_mfc_t096:       .asciz "t096"
+.Ls_mfc_mp:         .asciz "mesh-pocket"
+.Ls_mfc_rptr:       .asciz "/repeater"
+.Ls_mfc_comp:       .asciz "/companion"
+.Ls_mfc_caps:       .asciz ", caps 0x"
+.Ls_mfc_hex:        .ascii "0123456789abcdef"

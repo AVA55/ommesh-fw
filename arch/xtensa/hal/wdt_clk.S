@@ -41,8 +41,18 @@
 .equ SPI1_CLK_GATE_REG,         0x600020E8
 .equ ROM_ETS_GET_CPU_FREQ,      0x40001A40
 .equ ROM_ETS_UPDATE_CPU_FREQ,   0x40001A4C
+.equ GPIO_BASE_CLK,             0x60004000
+.equ GPIO_IN_OFF_CLK,           0x3C
+.equ GPIO_IN1_OFF_CLK,          0x40
+.equ GPIO_STATUS_W1TC_OFF,      0x4C
+.equ GPIO_STATUS1_W1TC_OFF,     0x58
+.equ GPIO_PIN0_OFF_CLK,         0x74
+.equ INTR_CORE0_GPIO_PRO_MAP,   0x600C2040
 
     .weak g_esp_sim_flash_ptr
+    .weak g_s3_ble_running
+    .weak mc_wifi_rt_is_awake
+    .weak g_board_cfg
 
     .text
 
@@ -393,6 +403,12 @@ hal_cpu_power_init:
 
     /* Drop CPU/APB to 40 MHz XTAL until Wi-Fi activates */
     call8   hal_cpu_set_xtal40
+
+    /* Route GPIO interrupt (source 16) -> PRO CPU level-1 IRQ 14 for waiti wakeup */
+    movi    a4, INTR_CORE0_GPIO_PRO_MAP
+    movi    a5, 14
+    s32i    a5, a4, 0
+    memw
 .Lcpup_done:
     retw.n
     .size hal_cpu_power_init, .-hal_cpu_power_init
@@ -434,3 +450,222 @@ hal_idle_ms:
 .Lidle_done:
     retw.n
     .size hal_idle_ms, .-hal_idle_ms
+
+/* ----------------------------------------------------------------------------
+ * void hal_cpu_set_xtal10(void)
+ *   Drops CPU/APB to 10 MHz XTAL (40 MHz / 4) for deep idle power saving.
+ *   Safety-guarded: ONLY runs when !g_esp_sim_flash_ptr && !g_s3_ble_running
+ *   && !mc_wifi_rt_is_awake(). Restore with hal_cpu_set_xtal40() on wake!
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_cpu_set_xtal10, "ax", @progbits
+    .align 4
+    .global hal_cpu_set_xtal10
+    .type hal_cpu_set_xtal10, @function
+hal_cpu_set_xtal10:
+    entry   sp, 32
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Lxt10_done
+1:
+    movi    a4, g_s3_ble_running
+    beqz    a4, 2f
+    l32i    a4, a4, 0
+    bnez    a4, .Lxt10_done
+2:
+    movi    a8, mc_wifi_rt_is_awake
+    beqz    a8, 3f
+    callx8  a8
+    bnez    a10, .Lxt10_done
+3:
+    /* SOC_CLK_SEL[11:10] = 0 (XTAL), PRE_DIV_CNT[9:0] = 3 -> 40 MHz / 4 = 10 MHz */
+    movi    a4, SYSTEM_BASE_CLK
+    l32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    movi    a6, ~0x0FFF
+    and     a5, a5, a6
+    movi    a6, 3
+    or      a5, a5, a6
+    s32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
+    memw
+
+    movi    a10, 10
+    movi    a8, ROM_ETS_UPDATE_CPU_FREQ
+    callx8  a8
+.Lxt10_done:
+    retw.n
+    .size hal_cpu_set_xtal10, .-hal_cpu_set_xtal10
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_idle_sleep_ms(u32 ms) -> actual slept ms
+ *   a2 = max sleep duration in ms (clamped to 2000 ms).
+ *   Arms TIMER0 (IRQ 6) + instant level-triggered GPIO wakeup (IRQ 14) on
+ *   SX1262 DIO1 (HIGH, supports bank 1 pin >= 32 such as T3-S3 GPIO33!) and
+ *   board PRG/BOOT button (LOW), preserves BLE IRQs 12/13, executes waiti 0,
+ *   cleans up GPIO interrupt enables, and returns actual elapsed ms.
+ *   No-op returning 0 under QEMU (g_esp_sim_flash_ptr != 0).
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_idle_sleep_ms, "ax", @progbits
+    .align 4
+    .global hal_idle_sleep_ms
+    .type hal_idle_sleep_ms, @function
+hal_idle_sleep_ms:
+    entry   sp, 48
+    beqz    a2, .Lism_zero
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Lism_zero
+1:
+    movi    a8, 2000
+    bgeu    a8, a2, 2f
+    mov     a2, a8
+2:
+    call8   hal_wdt_feed
+
+    /* Ensure GPIO interrupt source 16 -> PRO CPU level-1 IRQ 14 */
+    movi    a8, INTR_CORE0_GPIO_PRO_MAP
+    movi    a9, 14
+    s32i    a9, a8, 0
+
+    /* Load board DIO1 (+11) and BTN (+18) pins; 0xFF if unavailable */
+    movi    a4, 0xFF                /* dio1_pin */
+    movi    a5, 0xFF                /* btn_pin */
+    movi    a8, g_board_cfg
+    beqz    a8, .Lism_arm
+    l8ui    a4, a8, 11              /* pin_radio_dio1 */
+    l8ui    a5, a8, 18              /* pin_btn */
+
+    movi    a7, GPIO_BASE_CLK
+    /* If DIO1 is already HIGH -> return 0 immediately (handle pin >= 32 bank 1!) */
+    movi    a9, 49
+    bgeu    a4, a9, .Lism_chk_btn
+    movi    a9, 32
+    bgeu    a4, a9, .Lism_dio1_hi
+    l32i    a8, a7, GPIO_IN_OFF_CLK
+    ssr     a4
+    srl     a8, a8
+    bbsi    a8, 0, .Lism_zero
+    j       .Lism_chk_btn
+.Lism_dio1_hi:
+    l32i    a8, a7, GPIO_IN1_OFF_CLK
+    addi    a9, a4, -32
+    ssr     a9
+    srl     a8, a8
+    bbsi    a8, 0, .Lism_zero
+
+.Lism_chk_btn:
+    /* If BTN is already LOW (pressed) -> return 0 immediately */
+    movi    a9, 49
+    bgeu    a5, a9, .Lism_arm
+    movi    a9, 32
+    bgeu    a5, a9, .Lism_btn_hi
+    l32i    a8, a7, GPIO_IN_OFF_CLK
+    ssr     a5
+    srl     a8, a8
+    bbci    a8, 0, .Lism_zero
+    j       .Lism_arm
+.Lism_btn_hi:
+    l32i    a8, a7, GPIO_IN1_OFF_CLK
+    addi    a9, a5, -32
+    ssr     a9
+    srl     a8, a8
+    bbci    a8, 0, .Lism_zero
+
+.Lism_arm:
+    movi    a7, GPIO_BASE_CLK
+    movi    a9, 49
+    /* Arm DIO1: INT_TYPE=5 (high level, bits 9:7) | INT_ENA=bit13 (PRO CPU) */
+    bgeu    a4, a9, 3f
+    slli    a8, a4, 2
+    movi    a10, (GPIO_BASE_CLK + GPIO_PIN0_OFF_CLK)
+    add     a10, a10, a8
+    l32i    a11, a10, 0
+    movi    a12, ~0x0003FF80
+    and     a11, a11, a12
+    movi    a12, ((5 << 7) | (1 << 13))
+    or      a11, a11, a12
+    s32i    a11, a10, 0
+3:
+    /* Arm BTN: INT_TYPE=4 (low level, bits 9:7) | INT_ENA=bit13 (PRO CPU) */
+    bgeu    a5, a9, 4f
+    slli    a8, a5, 2
+    movi    a10, (GPIO_BASE_CLK + GPIO_PIN0_OFF_CLK)
+    add     a10, a10, a8
+    l32i    a11, a10, 0
+    movi    a12, ~0x0003FF80
+    and     a11, a11, a12
+    movi    a12, ((4 << 7) | (1 << 13))
+    or      a11, a11, a12
+    s32i    a11, a10, 0
+4:
+    movi    a8, -1
+    s32i    a8, a7, GPIO_STATUS_W1TC_OFF
+    s32i    a8, a7, GPIO_STATUS1_W1TC_OFF
+    memw
+
+    /* Record t0 = hal_millis() in a6 */
+    call8   hal_millis
+    mov     a6, a10
+
+    /* Program CCOMPARE0 for ms at current CPU MHz */
+    movi    a8, ROM_ETS_GET_CPU_FREQ
+    callx8  a8
+    bnez    a10, 5f
+    movi    a10, 40
+5:
+    movi    a8, 1000
+    mull    a9, a10, a8
+    mull    a9, a9, a2
+    rsr     a8, ccount
+    add     a8, a8, a9
+    wsr     a8, ccompare0
+
+    /* Enable TIMER0 (bit 6) and GPIO (bit 14), preserving BLE IRQs 12/13! */
+    rsr     a8, intenable
+    movi    a9, ((1 << 6) | (1 << 14))
+    or      a8, a8, a9
+    wsr     a8, intenable
+    rsync
+    waiti   0
+
+    /* Cleanup immediately on wake */
+    rsr     a8, intenable
+    movi    a9, ~((1 << 6) | (1 << 14))
+    and     a8, a8, a9
+    wsr     a8, intenable
+    movi    a8, 0
+    wsr     a8, ccompare0
+    rsync
+
+    movi    a7, GPIO_BASE_CLK
+    movi    a9, 49
+    movi    a12, ~0x0003FF80
+    bgeu    a4, a9, 6f
+    slli    a8, a4, 2
+    movi    a10, (GPIO_BASE_CLK + GPIO_PIN0_OFF_CLK)
+    add     a10, a10, a8
+    l32i    a11, a10, 0
+    and     a11, a11, a12
+    s32i    a11, a10, 0
+6:
+    bgeu    a5, a9, 7f
+    slli    a8, a5, 2
+    movi    a10, (GPIO_BASE_CLK + GPIO_PIN0_OFF_CLK)
+    add     a10, a10, a8
+    l32i    a11, a10, 0
+    and     a11, a11, a12
+    s32i    a11, a10, 0
+7:
+    movi    a8, -1
+    s32i    a8, a7, GPIO_STATUS_W1TC_OFF
+    s32i    a8, a7, GPIO_STATUS1_W1TC_OFF
+    memw
+
+    call8   hal_millis
+    sub     a2, a10, a6
+    retw.n
+
+.Lism_zero:
+    movi    a2, 0
+    retw.n
+    .size hal_idle_sleep_ms, .-hal_idle_sleep_ms

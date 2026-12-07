@@ -17,6 +17,7 @@
 .weak g_rptr_af
 .weak g_rptr_af_set
 .weak mc_storage_load_pair_safe
+.weak mc_storage_save_pair_safe
 .weak mc_timesync_note_set
 .weak mc_timesync_build_req
 .weak mc_timesync_get_mode
@@ -57,6 +58,9 @@
 .Lrpk_time_serve:   .asciz "time_serve="
 .Lrpk_time_beacons: .asciz "time_beacons="
 .Lrpk_time_server:  .asciz "time_server="
+.Lrpk_powersav:     .asciz "powersaving="
+.Lrps_ps_on:        .asciz "powersaving=on\n"
+.Lrps_ps_off:       .asciz "powersaving=off\n"
 
 .section .bss.rptr_ota_pol, "aw", @nobits
 .balign 4
@@ -247,6 +251,7 @@ mc_repeater_load_mcrs_flash:
     la      a1, .Lrpk_lon;          call .Lrvr_pfx; bnez a0, .Lrvr_k_lon
     la      a1, .Lrpk_adc_mult;     call .Lrvr_pfx; bnez a0, .Lrvr_k_adcm
     la      a1, .Lrpk_adv_loc;      call .Lrvr_pfx; bnez a0, .Lrvr_k_aloc
+    la      a1, .Lrpk_powersav;     call .Lrvr_pfx; bnez a0, .Lrvr_k_powersav
     j       .Lrvr_next
 
 .Lrvr_k_name:
@@ -363,6 +368,36 @@ mc_repeater_load_mcrs_flash:
     li      a1, 1; call .Lrvr_scaled
     li      t0, 2; bgtu a0, t0, .Lrvr_next
     sb      a0, NODE_OFF_ADVERT_LOC_POLICY(s0); j .Lrvr_next
+.Lrvr_k_powersav:
+    lbu     t0, 0(a0)
+    li      t1, '1'
+    beq     t0, t1, .Lrvr_ps_set
+    li      t1, 't'
+    beq     t0, t1, .Lrvr_ps_set
+    li      t1, 'o'
+    bne     t0, t1, .Lrvr_ps_chk_off
+    lbu     t2, 1(a0)
+    li      t1, 'n'
+    beq     t2, t1, .Lrvr_ps_set
+    li      t1, 'f'
+    beq     t2, t1, .Lrvr_ps_clr
+    j       .Lrvr_next
+.Lrvr_ps_chk_off:
+    li      t1, '0'
+    beq     t0, t1, .Lrvr_ps_clr
+    li      t1, 'f'
+    beq     t0, t1, .Lrvr_ps_clr
+    j       .Lrvr_next
+.Lrvr_ps_set:
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    ori     t0, t0, NODE_FLAG_POWERSAVING
+    sh      t0, NODE_OFF_FLAGS(s0)
+    j       .Lrvr_next
+.Lrvr_ps_clr:
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    andi    t0, t0, ~NODE_FLAG_POWERSAVING
+    sh      t0, NODE_OFF_FLAGS(s0)
+    j       .Lrvr_next
 .Lrvr_k_tserve:
     li      a1, 1; call .Lrvr_scaled
     la      t0, mc_timeserve_set_enabled; beqz t0, .Lrvr_next
@@ -496,3 +531,167 @@ mc_repeater_load_mcrs_flash:
 1:  mv      a0, t4; ret
 2:  li      a0, -1; ret
 .size mc_repeater_load_mcrs_flash, .-mc_repeater_load_mcrs_flash
+
+/* ============================================================================
+ * u32 mc_repeater_save_powersaving(NodeState *node, const FlashOps *fl,
+ *                                  u32 data_base, u8 *scratch_4k) -> 1=ok, 0=err
+ *   Loads Blob::Prefs (+0x2000/+0x3000), preserves all lines except any
+ *   existing "powersaving=..." line, appends "powersaving=on\n" or
+ *   "powersaving=off\n", and saves back via mc_storage_save_pair_safe.
+ * ============================================================================ */
+.section .text.mc_repeater_save_powersaving, "ax", @progbits
+.balign 4
+.globl mc_repeater_save_powersaving
+.type mc_repeater_save_powersaving, @function
+mc_repeater_save_powersaving:
+    beqz    a0, .Lrsp_zero
+    beqz    a1, .Lrsp_zero
+    beqz    a3, .Lrsp_zero
+
+    addi    sp, sp, -48
+    sw      ra, 44(sp)
+    sw      s0, 40(sp)
+    sw      s1, 36(sp)
+    sw      s2, 32(sp)
+    sw      s3, 28(sp)
+    sw      s4, 24(sp)
+    sw      s5, 20(sp)
+    sw      s6, 16(sp)
+
+    mv      s0, a0                      /* node */
+    mv      s1, a1                      /* fl */
+    mv      s2, a2                      /* data_base */
+    mv      s3, a3                      /* scratch_4k: [0..2047]=in, [2048..4095]=out */
+
+    la      t0, mc_storage_load_pair_safe
+    beqz    t0, .Lrsp_fail
+    la      t1, mc_storage_save_pair_safe
+    beqz    t1, .Lrsp_fail
+
+    /* 1. Read existing Blob::Prefs into scratch_4k[0..1999] */
+    mv      a0, s1
+    li      t2, 0x2000
+    add     a1, s2, t2
+    li      t2, 0x3000
+    add     a2, s2, t2
+    mv      a3, s3
+    li      a4, 2000
+    jalr    ra, t0, 0
+    mv      s4, a0                      /* in_len */
+    bgez    s4, 1f
+    li      s4, 0
+1:  li      t0, 2000
+    bleu    s4, t0, 2f
+    mv      s4, t0
+2:
+    /* 2. Filter lines from in_buf (s3, len s4) -> out_buf (s3 + 2048, pos s5) */
+    li      s5, 0                       /* out_pos */
+    li      s6, 0                       /* in_pos */
+    li      t6, 2048
+    add     t6, s3, t6                  /* out_buf */
+
+.Lrsp_line:
+    bgeu    s6, s4, .Lrsp_append
+    /* Find line end (index of '\n' + 1, or s4) */
+    mv      t0, s6
+.Lrsp_scan:
+    bgeu    t0, s4, .Lrsp_scan_done
+    add     t1, s3, t0
+    lbu     t1, 0(t1)
+    addi    t0, t0, 1
+    li      t2, '\n'
+    bne     t1, t2, .Lrsp_scan
+.Lrsp_scan_done:
+    /* Line is [s6 .. t0). Check if it starts with "powersaving=" (12 bytes) */
+    sub     t3, t0, s6                  /* line_len */
+    li      t4, 12
+    bltu    t3, t4, .Lrsp_keep
+    la      t5, .Lrpk_powersav
+    li      a4, 0
+.Lrsp_cmp:
+    bgeu    a4, t4, .Lrsp_skip          /* matched all 12 bytes -> skip line */
+    add     a5, s3, s6
+    add     a5, a5, a4
+    lbu     a5, 0(a5)
+    add     a6, t5, a4
+    lbu     a6, 0(a6)
+    bne     a5, a6, .Lrsp_keep
+    addi    a4, a4, 1
+    j       .Lrsp_cmp
+
+.Lrsp_keep:
+    /* Copy [s6 .. t0) into out_buf while s5 < 1980 */
+    mv      a4, s6
+    li      t4, 1980
+.Lrsp_cp:
+    bgeu    a4, t0, .Lrsp_skip
+    bgeu    s5, t4, .Lrsp_skip
+    add     a5, s3, a4
+    lbu     a5, 0(a5)
+    add     a6, t6, s5
+    sb      a5, 0(a6)
+    addi    s5, s5, 1
+    addi    a4, a4, 1
+    j       .Lrsp_cp
+
+.Lrsp_skip:
+    mv      s6, t0
+    j       .Lrsp_line
+
+.Lrsp_append:
+    /* 3. Ensure trailing '\n' if out_pos > 0 and last byte != '\n' */
+    beqz    s5, .Lrsp_put_ps
+    addi    t0, s5, -1
+    add     t0, t6, t0
+    lbu     t0, 0(t0)
+    li      t1, '\n'
+    beq     t0, t1, .Lrsp_put_ps
+    add     t0, t6, s5
+    sb      t1, 0(t0)
+    addi    s5, s5, 1
+
+.Lrsp_put_ps:
+    /* 4. Append "powersaving=on\n" or "powersaving=off\n" */
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    andi    t0, t0, NODE_FLAG_POWERSAVING
+    la      t1, .Lrps_ps_off
+    beqz    t0, 1f
+    la      t1, .Lrps_ps_on
+1:  lbu     t2, 0(t1)
+    beqz    t2, .Lrsp_save
+    add     t3, t6, s5
+    sb      t2, 0(t3)
+    addi    s5, s5, 1
+    addi    t1, t1, 1
+    j       1b
+
+.Lrsp_save:
+    /* 5. Save out_buf (t6, len s5) to Blob::Prefs (+0x2000/+0x3000) */
+    mv      a0, s1
+    li      t0, 0x2000
+    add     a1, s2, t0
+    li      t0, 0x3000
+    add     a2, s2, t0
+    mv      a3, t6
+    mv      a4, s5
+    la      t0, mc_storage_save_pair_safe
+    jalr    ra, t0, 0
+    j       .Lrsp_ret
+
+.Lrsp_fail:
+    li      a0, 0
+.Lrsp_ret:
+    lw      s6, 16(sp)
+    lw      s5, 20(sp)
+    lw      s4, 24(sp)
+    lw      s3, 28(sp)
+    lw      s2, 32(sp)
+    lw      s1, 36(sp)
+    lw      s0, 40(sp)
+    lw      ra, 44(sp)
+    addi    sp, sp, 48
+    ret
+.Lrsp_zero:
+    li      a0, 0
+    ret
+.size mc_repeater_save_powersaving, .-mc_repeater_save_powersaving

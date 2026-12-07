@@ -13,6 +13,9 @@
 .weak g_rptr_admin_acl
 .weak mc_repeater_acl_upsert
 .weak g_comp_led_en
+.weak mc_mcrs_handle_cmd
+.weak mc_powersave_cli
+.weak g_ps_state
 
 .section .rodata.cli_ext, "a", @progbits
 .Lce_gt:            .asciz "> "
@@ -33,9 +36,31 @@
 .Lce_ok_pwroff:     .asciz "OK - powering off"
 .Lce_ok_reboot:     .asciz "OK - rebooting"
 .Lce_mcrs_resp:     .asciz "> MCRS v3 (ommesh-fw 1)"
+.Lce_mcrs_pfx:      .asciz "> MCRS v"
+.Lce_mcrs_mid1:     .asciz " ("
+.Lce_mcrs_mid2:     .asciz " local, "
+.Lce_mcrs_mid3:     .asciz ", caps 0x"
+.Lce_role_rptr:     .asciz "repeater"
+.Lce_role_comp:     .asciz "companion"
+.Lce_hex_lo:        .ascii "0123456789abcdef"
 .Lce_fw_resp:       .asciz "> ommesh-fw 1 (no pending update)"
 .Lce_acl_empty:     .asciz "ACL: empty"
 .Lce_hex:           .ascii "0123456789ABCDEF"
+
+/* MCRS wire board names (MCRS_BOARD_* 1..10) */
+.balign 4
+.Lce_mcrs_brd_tbl:
+    .word .Lce_brd_def
+    .word .Lce_brd_7                    /* 1: heltec-v4 */
+    .word .Lce_brd_8                    /* 2: heltec-v3 */
+    .word .Lce_brd_6                    /* 3: xiao-c6 */
+    .word .Lce_brd_2                    /* 4: t-echo */
+    .word .Lce_brd_1                    /* 5: promicro */
+    .word .Lce_brd_9                    /* 6: heltec-paper */
+    .word .Lce_brd_3                    /* 7: t114 */
+    .word .Lce_brd_10                   /* 8: t3s3 */
+    .word .Lce_brd_4                    /* 9: t096 */
+    .word .Lce_brd_5                    /* 10: mesh-pocket */
 
 /* Board names for board_id 1..10 + fallback */
 .Lce_brd_def:       .asciz "ommesh-fw"
@@ -98,6 +123,7 @@
 .Lce_cmd_sled:      .asciz "set led "
 .Lce_cmd_sperm:     .asciz "setperm "
 .Lce_cmd_gacl:      .asciz "get acl"
+.Lce_cmd_sbridge:   .asciz "set bridge.enabled "
 
 .section .text.mc_cli_ext, "ax", @progbits
 .balign 4
@@ -1181,8 +1207,11 @@ mc_cli_ext:
     la      a2, .Lce_cmd_mcrs
     call    .Lce_eq
     beqz    a0, .Lce_fw
-    la      a0, .Lce_mcrs_resp
-    call    .Lce_puts
+    mv      a0, s0
+    mv      a1, s3
+    mv      a2, s5
+    call    mc_cli_format_mcrs
+    mv      s4, a0
     j       .Lce_ret
 
     /* 25. "fw" / "fw ..." */
@@ -1390,7 +1419,7 @@ mc_cli_ext:
     mv      a1, s2
     la      a2, .Lce_cmd_gacl
     call    .Lce_eq
-    beqz    a0, .Lce_unhandled
+    beqz    a0, .Lce_sbridge
     la      t0, g_rptr_admin_cnt
     beqz    t0, .Lce_gacl_empty
     lw      s6, 0(t0)
@@ -1422,6 +1451,65 @@ mc_cli_ext:
 .Lce_gacl_empty:
     la      a0, .Lce_acl_empty
     call    .Lce_puts
+    j       .Lce_ret
+
+    /* 30. "set bridge.enabled <on|off|1|0>" — mutual exclusion with powersaving */
+.Lce_sbridge:
+    mv      a0, s1
+    mv      a1, s2
+    la      a2, .Lce_cmd_sbridge
+    call    .Lce_starts
+    beqz    a0, .Lce_powersave
+    add     s6, s1, a0
+    sub     s7, s2, a0
+    mv      a0, s6
+    mv      a1, s7
+    la      a2, .Lce_on
+    call    .Lce_eq
+    bnez    a0, .Lce_br_on
+    mv      a0, s6
+    mv      a1, s7
+    la      a2, .Lce_1
+    call    .Lce_eq
+    bnez    a0, .Lce_br_on
+    mv      a0, s6
+    mv      a1, s7
+    la      a2, .Lce_off
+    call    .Lce_eq
+    bnez    a0, .Lce_br_off
+    mv      a0, s6
+    mv      a1, s7
+    la      a2, .Lce_0
+    call    .Lce_eq
+    bnez    a0, .Lce_br_off
+    j       .Lce_bad_param
+.Lce_br_on:
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    andi    t0, t0, ~NODE_FLAG_POWERSAVING
+    sh      t0, NODE_OFF_FLAGS(s0)
+    la      t0, g_ps_state
+    beqz    t0, .Lce_ret_ok
+    li      t1, 1
+    sb      t1, PS_OFF_BRIDGE_ACTIVE(t0)
+    j       .Lce_ret_ok
+.Lce_br_off:
+    la      t0, g_ps_state
+    beqz    t0, .Lce_ret_ok
+    sb      zero, PS_OFF_BRIDGE_ACTIVE(t0)
+    j       .Lce_ret_ok
+
+    /* 31. Power saving CLI ("powersaving", "powersaving on|off|stats") */
+.Lce_powersave:
+    la      t0, mc_powersave_cli
+    beqz    t0, .Lce_unhandled
+    mv      a0, s0
+    mv      a1, s1
+    mv      a2, s2
+    mv      a3, s3
+    mv      a4, s5
+    jalr    ra, t0, 0
+    beqz    a0, .Lce_unhandled
+    mv      s4, a0
     j       .Lce_ret
 
 .Lce_ret_ok:
@@ -1462,3 +1550,144 @@ mc_cli_ext:
     addi    sp, sp, 112
     ret
 .size mc_cli_ext, .-mc_cli_ext
+
+/* ============================================================================
+ * u32 mc_cli_format_mcrs(NodeState *node, u8 *resp, u32 cap) -> u32 len
+ *   Queries mc_mcrs_handle_cmd(SUB_INFO) and formats:
+ *     "> MCRS v<ver> (<prod_ver> local, <board>/<role>, caps 0x<hex>)"
+ * ============================================================================ */
+.section .text.mc_cli_format_mcrs, "ax", @progbits
+.balign 4
+.globl mc_cli_format_mcrs
+.type mc_cli_format_mcrs, @function
+mc_cli_format_mcrs:
+    addi    sp, sp, -96
+    sw      ra, 92(sp)
+    sw      s0, 88(sp)
+    sw      s3, 84(sp)
+    sw      s4, 80(sp)
+    sw      s5, 76(sp)
+    sw      s6, 72(sp)
+    sw      s7, 68(sp)
+
+    mv      s0, a0                      /* node */
+    mv      s3, a1                      /* resp */
+    li      s4, 0                       /* pos */
+    mv      s5, a2                      /* cap */
+
+    la      t0, mc_mcrs_handle_cmd
+    beqz    t0, .Lcfm_fallback
+    li      t1, MCRS_OPCODE
+    sb      t1, 0(sp)
+    li      t1, MCRS_SUB_INFO
+    sb      t1, 1(sp)
+    mv      a0, s0
+    mv      a1, sp
+    li      a2, 2
+    addi    a3, sp, 8
+    li      a4, 56
+    jalr    ra, t0, 0
+    li      t0, 15
+    bltu    a0, t0, .Lcfm_fallback
+    lbu     t0, 8(sp)
+    li      t1, MCRS_OPCODE
+    bne     t0, t1, .Lcfm_fallback
+    lbu     t0, 9(sp)
+    li      t1, MCRS_SUB_INFO
+    bne     t0, t1, .Lcfm_fallback
+
+    /* "> MCRS v<ver> (" */
+    la      a0, .Lce_mcrs_pfx
+    call    .Lce_puts
+    lbu     a0, 10(sp)
+    call    .Lce_put_u32
+    la      a0, .Lce_mcrs_mid1
+    call    .Lce_puts
+
+    /* product_version */
+    lbu     s6, 21(sp)
+    li      t0, 31
+    bleu    s6, t0, 1f
+    mv      s6, t0
+1:  li      s7, 0
+2:  bgeu    s7, s6, 3f
+    addi    t0, sp, 22
+    add     t0, t0, s7
+    lbu     a0, 0(t0)
+    call    .Lce_putc
+    addi    s7, s7, 1
+    j       2b
+
+3:  /* " local, <board>/<role>, caps 0x<hex>)" */
+    la      a0, .Lce_mcrs_mid2
+    call    .Lce_puts
+    lbu     t0, 11(sp)
+    li      t1, 10
+    bleu    t0, t1, 4f
+    li      t0, 0
+4:  slli    t0, t0, 2
+    la      t1, .Lce_mcrs_brd_tbl
+    add     t1, t1, t0
+    lw      a0, 0(t1)
+    call    .Lce_puts
+    li      a0, '/'
+    call    .Lce_putc
+    lbu     t0, 12(sp)
+    li      t1, MCRS_ROLE_COMPANION
+    la      a0, .Lce_role_rptr
+    bne     t0, t1, 5f
+    la      a0, .Lce_role_comp
+5:  call    .Lce_puts
+
+    la      a0, .Lce_mcrs_mid3
+    call    .Lce_puts
+
+    /* Read caps u32 LE at sp+17..20 */
+    lbu     s6, 17(sp)
+    lbu     t0, 18(sp)
+    slli    t0, t0, 8
+    or      s6, s6, t0
+    lbu     t0, 19(sp)
+    slli    t0, t0, 16
+    or      s6, s6, t0
+    lbu     t0, 20(sp)
+    slli    t0, t0, 24
+    or      s6, s6, t0
+
+    /* Print lowercase hex without leading zeros */
+    li      s7, 28
+    li      t4, 0                       /* started */
+6:  srl     t0, s6, s7
+    andi    t0, t0, 0x0F
+    bnez    t4, 7f
+    bnez    t0, 7f
+    bnez    s7, 8f
+7:  li      t4, 1
+    la      t1, .Lce_hex_lo
+    add     t1, t1, t0
+    lbu     a0, 0(t1)
+    sw      t4, 4(sp)
+    call    .Lce_putc
+    lw      t4, 4(sp)
+8:  beqz    s7, 9f
+    addi    s7, s7, -4
+    j       6b
+9:  li      a0, ')'
+    call    .Lce_putc
+    j       .Lcfm_ret
+
+.Lcfm_fallback:
+    la      a0, .Lce_mcrs_resp
+    call    .Lce_puts
+.Lcfm_ret:
+    mv      a0, s4
+    lw      s7, 68(sp)
+    lw      s6, 72(sp)
+    lw      s5, 76(sp)
+    lw      s4, 80(sp)
+    lw      s3, 84(sp)
+    lw      s0, 88(sp)
+    lw      ra, 92(sp)
+    addi    sp, sp, 96
+    ret
+.size mc_cli_format_mcrs, .-mc_cli_format_mcrs
