@@ -6,20 +6,11 @@
 /* Optional cross-module symbols (weak so minimal QEMU suites link cleanly) */
 extern i32  mc_storage_load_pair_safe(const FlashOps *fl, u32 a0, u32 a1, u8 *buf, u32 cap) __attribute__((weak));
 extern u32  mc_storage_save_pair_safe(const FlashOps *fl, u32 a0, u32 a1, const u8 *buf, u32 len) __attribute__((weak));
-extern void mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 ts) __attribute__((weak));
 extern void mc_timesync_set_mode(u32 mode) __attribute__((weak));
 extern void mc_timesync_set_key(const u8 *key32) __attribute__((weak));
 extern void mc_timeserve_set_enabled(NodeState *node, u32 en) __attribute__((weak));
 extern void mc_timeserve_set_beacons(u32 en) __attribute__((weak));
 extern void mc_timeserve_set_server(const u8 *host, u32 len) __attribute__((weak));
-
-extern u8  g_rptr_owner_info[] __attribute__((weak));
-extern u32 g_rptr_seen_size    __attribute__((weak));
-extern u32 g_rptr_flood_ttl    __attribute__((weak));
-extern u32 g_rptr_af           __attribute__((weak));
-extern u32 g_rptr_af_set       __attribute__((weak));
-extern u8  g_rptr_screen_mode  __attribute__((weak));
-extern u8  g_rptr_screen_dirty __attribute__((weak));
 
 OtaPolicy g_rptr_ota_policy;
 u8  g_rptr_ota_roots[128];
@@ -202,13 +193,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
             } else if ((v = match_pfx(cur, "guest_password=")) != NULL) {
                 copy_cstr(v, node->guest_pass, 15u);
             } else if ((v = match_pfx(cur, "owner_info=")) != NULL) {
-                if (g_rptr_owner_info) {
-#if defined(ARCH_RV32)
-                    copy_cstr(v, g_rptr_owner_info, 63u);
-#else
-                    copy_cstr(v, g_rptr_owner_info, 120u);
-#endif
-                }
+                copy_cstr(v, g_rptr_owner_info, 120u);
             } else if ((v = match_pfx(cur, "freq=")) != NULL) {
                 u32 f = parse_scaled(v, 1000000u);
                 if (f >= 150000000u && f <= 2500000000u) node->radio.freq_hz = f;
@@ -237,7 +222,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 else     node->flags &= (u16)~1u;
             } else if ((v = match_pfx(cur, "af=")) != NULL) {
                 u32 af = parse_scaled(v, 1u);
-                if (af <= 99u && &g_rptr_af && &g_rptr_af_set) {
+                if (af <= 99u) {
                     g_rptr_af     = af;
                     g_rptr_af_set = 1u;
                 }
@@ -245,13 +230,13 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 u32 ss = parse_scaled(v, 1u);
                 if (ss >= RPTR_SEEN_MIN && ss <= RPTR_SEEN_MAX) {
                     node->seen_size = (u16)ss;
-                    if (&g_rptr_seen_size) g_rptr_seen_size = ss;
+                    g_rptr_seen_size = ss;
                 }
             } else if ((v = match_pfx(cur, "flood_ttl=")) != NULL) {
                 u32 ft = parse_scaled(v, 1u);
                 if (ft <= 60u) {
                     node->flood_ttl = (u8)ft;
-                    if (&g_rptr_flood_ttl) g_rptr_flood_ttl = ft;
+                    g_rptr_flood_ttl = ft;
                 }
             } else if ((v = match_pfx(cur, "ota_root=")) != NULL) {
                 g_rptr_ota_policy.root_cnt = parse_fps(v, g_rptr_ota_roots);
@@ -288,8 +273,8 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
             } else if ((v = match_pfx(cur, "screen=")) != NULL) {
                 u32 sm = parse_scaled(v, 1u);
                 if (sm > 2u) sm = 0u;
-                if (&g_rptr_screen_mode)  g_rptr_screen_mode  = (u8)sm;
-                if (&g_rptr_screen_dirty) g_rptr_screen_dirty = 1u;
+                g_rptr_screen_mode  = (u8)sm;
+                g_rptr_screen_dirty = 1u;
             } else if ((v = match_pfx(cur, "lat=")) != NULL) {
                 bool neg = (*v == '-');
                 if (neg) v++;
@@ -337,9 +322,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
             memset(nb, 0, sizeof(*nb));
             memcpy(nb->pub_key, rec, 32u);
             nb->flags = perm;
-            if (mc_repeater_acl_upsert) {
-                mc_repeater_acl_upsert(nb->pub_key, perm, 0u);
-            }
+            mc_repeater_acl_upsert(nb->pub_key, perm, 0u);
             nbr_cnt++;
         }
         node->neighbor_count = nbr_cnt;

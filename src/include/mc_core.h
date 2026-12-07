@@ -155,8 +155,14 @@ _Static_assert(sizeof(NodeState)                       == NODE_STRUCT_SIZE,     
 
 /* Crypto (ASM) */
 void mc_sha256(const u8 *data, u32 len, u8 *out32);
+void mc_sha256_init(u8 *ctx108);
+void mc_sha256_update(u8 *ctx108, const u8 *data, u32 len);
+void mc_sha256_final(u8 *ctx108, u8 *out32);
+u32  mc_encrypt_then_mac(const u8 *secret32, u8 *dest, const u8 *src, u32 src_len);
+i32  mc_mac_then_decrypt(const u8 *secret32, u8 *dest, const u8 *src, u32 src_len);
 void mc_ed25519_sign(const u8 *prv64, const u8 *pub32, const u8 *msg, u32 msg_len, u8 *sig64);
 u32  mc_ed25519_verify(const u8 *pub32, const u8 *msg, u32 msg_len, const u8 *sig64);
+u32  mc_ed25519_key_exchange(const u8 *prv64, const u8 *other_pub32, u8 *shared32);
 
 /* Radio math */
 u32 mc_radio_airtime_ms(const RadioParams *cfg, u32 pkt_len);
@@ -304,5 +310,38 @@ extern u8 g_comp_ble_name[32];
 
 u32 mc_v119_pw_conflict(const NodeState *node, const u8 *pw, u32 pw_len, u32 kind);
 u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
+
+/* Repeater CLI, extended CLI & admin ACL */
+typedef struct {
+    u8  pub32[MC_PUB_KEY_SIZE];
+    u8  perm;
+    u8  shared_login;
+    u8  _pad[2];
+    u32 last_ts;
+} AdminAclEntry;
+
+_Static_assert(sizeof(AdminAclEntry) == 40, "AdminAclEntry size");
+
+extern u8            g_rptr_owner_info[128];
+extern u32           g_rptr_seen_size;
+extern u32           g_rptr_flood_ttl;
+extern u32           g_rptr_af;
+extern u32           g_rptr_af_set;
+extern u32           g_rptr_cli_sender_ts;
+extern Packet        g_rptr_ts_tx_pkt;
+extern u32           g_rptr_ts_tx_ready;
+extern u32           g_rptr_admin_cnt;
+extern AdminAclEntry g_rptr_admin_acl[16];
+extern u8            g_rptr_screen_mode;
+extern u8            g_rptr_screen_dirty;
+extern u8            g_rptr_hash_dirty;
+
+u32 mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
+u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
+u32 mc_cli_format_mcrs(NodeState *node, u8 *resp, u32 cap);
+u32 mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts);
+u32 mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_login);
+u32 mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,
+                             Packet *out_reply_pkt, Packet *out_ack_pkt);
 
 #endif /* MC_CORE_H */
