@@ -9,6 +9,7 @@ extern u32  mc_wifi_rt_get_ip(void)              __attribute__((weak));
 extern u32  mc_wifi_rt_get_state(void)           __attribute__((weak));
 extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                                     u32 ota_code, u32 now_ms) __attribute__((weak));
+extern void app_start_ble_ota(u32 pin, u32 now_ms) __attribute__((weak));
 extern void hal_esp_ota_select_slot(u32 slot, u32 st) __attribute__((weak));
 extern u32  g_esp_booted_slot __attribute__((weak));
 extern void *g_ota_active_sess __attribute__((weak));
@@ -434,11 +435,15 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
     u32 pos = 0u;
     u32 pfx;
 
-    /* start ota ble / fw ble */
-    if (!is_comp && (mc_str_eq(cmd, len, "fw ble") || mc_str_starts(cmd, len, "start ota ble") != 0u)) {
+    /* start ota ble / fw ble / fw ble open */
+    if (!is_comp && (mc_str_eq(cmd, len, "fw ble") || mc_str_eq(cmd, len, "fw ble open")
+                     || mc_str_starts(cmd, len, "start ota ble") != 0u)) {
+        u32 pin = mc_str_eq(cmd, len, "fw ble open") ? 0u : 123456u;
+        void (*start_ble)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr((void *)app_start_ble_ota);
+        if (start_ble) start_ble(pin, node->uptime_ms);
         mc_buf_puts(resp, cap, &pos, "Started: BLE '");
         mc_buf_puts(resp, cap, &pos, (const char *)node->node_name);
-        mc_buf_puts(resp, cap, &pos, "' PIN 123456 for 15 min");
+        mc_buf_puts(resp, cap, &pos, (pin == 0u) ? "' open for 15 min" : "' PIN 123456 for 15 min");
         return pos;
     }
     /* start ota / fw wifi */

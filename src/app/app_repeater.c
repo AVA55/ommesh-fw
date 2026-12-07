@@ -845,6 +845,17 @@ static void rep_dispatch_bin_frame(u32 plen, u32 now_ms) {
 /* ============================================================================
  * Native BLE Poll (ARM SoftDevice / ESP32-C6 / ESP32-S3)
  * ============================================================================ */
+void app_start_ble_ota(u32 pin, u32 now_ms) {
+#if defined(ARCH_ARM)
+    sd_ble_start(g_node_state.node_name, pin, NULL, 0u, 1u);
+    g_ble_ota_until = now_ms + 900000u;
+#else
+    hal_ble_start(g_node_state.node_name, pin, NULL, 0u, 1u);
+    g_ble_active = 1u;
+    g_ble_ota_until = now_ms + 900000u;
+#endif
+}
+
 static u32 rep_poll_ble(u32 now_ms) {
 #if defined(ARCH_ARM)
     if (g_ble_ota_until == 0u) return 0u;
@@ -2074,7 +2085,13 @@ void app_main(void) {
         if (g_esp_ota_reboot_req != 0u) {
             g_esp_ota_reboot_req = 0u;
             if (g_esp_sim_flash_ptr == 0u) {
-                hal_delay_ms(100u);
+                /* Flush queued BLE GATT notify / TCP FIN before resetting */
+                u32 t_end = hal_millis() + 250u;
+                while ((i32)(t_end - hal_millis()) > 0) {
+                    hal_ble_poll(hal_millis());
+                    mc_wifi_rt_poll(hal_millis());
+                    hal_delay_ms(5u);
+                }
                 hal_reboot();
             }
         }
