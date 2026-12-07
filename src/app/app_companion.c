@@ -1,0 +1,1804 @@
+/* ============================================================================
+ * MeshCore Shared Freestanding C — Companion Application (`app_main`)
+ * Replaces arch/{arm,rv32,xtensa}/app/app_companion.S across all 10 boards:
+ *   - ARM Cortex-M4 (nRF52840): ProMicro, T-Echo, T114, T096, Mesh-Pocket
+ *   - RV32IMAC (ESP32-C6):      XIAO ESP32-C6 (LR2021 + native BLE + Wi-Fi)
+ *   - Xtensa LX7 (ESP32-S3):    Heltec V4/V3/Paper, LilyGo T3-S3 (SX1262 + BLE + Wi-Fi)
+ * ============================================================================ */
+#include "mc_core.h"
+#include "mc_comp.h"
+#include "mc_ota.h"
+#include "mc_ble.h"
+#include "mc_radio.h"
+
+/* ============================================================================
+ * Cross-module & HAL Declarations
+ * ============================================================================ */
+#define UI_PREFS_MAGIC          0x4955434Du /* "MCUI" LE */
+#define UI_SCREEN_TIMEOUT_MS    60000u
+#define BATT_POLL_INTERVAL_MS   60000u
+#define DEFAULT_FREQ_HZ         869618000u
+#define DEFAULT_BW_HZ           62500u
+#define DEFAULT_SF              8u
+#define DEFAULT_CR              5u
+
+/* Shared C subsystem prototypes (src/proto/, src/core/, src/net/) */
+extern void mc_ack_table_init(void *tbl);
+extern u32  mc_dutycycle_allow(void *d, u32 now_ms, u32 airtime_ms, u32 factor);
+extern u16  mc_region_transport_code(const u8 *name, u32 len);
+extern u32  mc_storage_save_pair_safe(const void *ops, u32 a0, u32 a1, const u8 *data, u32 len);
+extern u32  mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64);
+extern u32  mc_gps_parse_nmea(void *g, const u8 *line, u32 len, u32 now_ms);
+extern u32  mc_gps_get_fresh_utc(const void *g, u32 now_ms);
+extern u32  mc_timesync_poll(const NodeState *node, Packet *out_pkt);
+extern u32  mc_fwstate_boot_trial(void *st);
+extern void mc_fwstate_confirm(void *st);
+extern u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
+extern void mc_powersave_init(u32 now_ms);
+extern void mc_powersave_note_activity(u32 now_ms, u32 grace_ms);
+extern void mc_powersave_record(u32 slept_ms, u32 now_ms);
+extern u8   g_comp_ble_name[32];
+
+/* Shared UI/OTA globals (defined in src/ota/ota.c) */
+extern u32  g_ui_ota_state;
+extern u32  g_ui_ota_prompt_en;
+
+/* Common HAL (arch/<isa>/hal/) */
+extern u32  hal_millis(void);
+extern void hal_delay_ms(u32 ms);
+extern void hal_rng_fill(u8 *dst, u32 len);
+extern u32  hal_read_batt_mv(void);
+extern i32  hal_read_temp_dC(void);
+extern void hal_serial_write(const u8 *buf, u32 len);
+extern i32  hal_serial_read_byte(void);
+extern void hal_reboot(void);
+extern void hal_sensors_init(NodeState *node) __attribute__((weak));
+
+#if defined(ARCH_ARM)
+/* --- ARM Cortex-M4 (nRF52840) HAL & app_common --- */
+#define BCFG_BOARD_ID           0u
+#define BCFG_RADIO_FLAGS        1u
+#define BCFG_TX_POWER           2u
+#define BCFG_DISP_TYPE          3u
+#define BCFG_BTN_PIN            20u
+#define BCFG_FLASH_ADDR         48u
+#define BCFG_FLASH_SIZE         52u
+
+#define LFS_UPSTREAM_ADDR       0x000ED000u
+#define LFS_UPSTREAM_SIZE       0x00007000u
+#define UI_PREFS_FLASH_A        0x0008C000u
+#define UI_PREFS_FLASH_B        0x0008D000u
+#define BLE_BONDS_FLASH_A       0x0008A000u
+#define BLE_BONDS_FLASH_B       0x0008B000u
+
+extern const u8 board_config[];
+extern u32  g_fem_lna_en;
+extern u32  g_nrf_sim_flash_ptr;
+extern u32  g_ui_ble_redraw;
+extern u8   g_ota_sess[4096];
+extern u8   g_plan_buf[4160];
+extern u8   g_fw_st[16];
+extern u8   g_app_flash_ops[24];
+extern const OtaTargetVtable g_app_ota_vt;
+
+extern void hal_wdt_feed(void);
+extern void hal_usbd_poll(void);
+extern void hal_serial_init(void);
+extern void hal_led_set(u32 on);
+extern void hal_display_init(void);
+extern void hal_display_status(const u8 *s, u32 len);
+extern void hal_display_blit_1bit(const u8 *fb);
+extern void hal_display_off(void);
+extern void hal_sleep_wfe(void);
+extern u32  hal_sleep_wfe_ms(u32 max_ms);
+extern void hal_btn_wake_arm(u32 enable);
+extern void sd_ble_start(const u8 *name, u32 pin, const u8 *bonds, u32 bonds_len, u32 is_ota);
+extern void sd_ble_stop(void);
+extern void sd_ble_poll(u32 now_ms);
+extern u32  sd_ble_send_frame(const u8 *buf, u32 len);
+extern u32  sd_ble_recv_frame(u8 *dst, u32 cap);
+extern u32  sd_ble_is_connected(void);
+extern u32  sd_ble_tx_has_room(void);
+extern void sd_ble_set_pin(u32 pin);
+extern void sd_ble_update_name(const u8 *name, u32 is_ota);
+extern u32  sd_ble_take_bonds_dirty(const u8 **out_ptr);
+
+extern u32  _app_fl_read(void *ctx, u32 addr, u8 *dst, u32 len);
+extern u32  _app_fl_erase(void *ctx, u32 addr, u32 len);
+extern void _app_apply_ota_if_ready(void);
+extern i32  app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms);
+
+extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 p0, u32 p1, u32 p2);
+extern u32  mc_crash_format(const void *rec, u8 *out, u32 cap);
+extern u32  mc_log_append_safe(const void *fl, void *st, const u8 *data, u32 len);
+extern i32  mc_log_read_latest(const void *fl, u8 *out, u32 cap);
+extern u32  mc_noise_floor_update(void *nf, i16 rssi_dbm);
+extern u32  mc_lpp_add_volt(u8 *b, u32 cap, u32 pos, u8 ch, i32 mv);
+extern u32  mc_lpp_add_temp(u8 *b, u32 cap, u32 pos, u8 ch, i32 t10);
+extern u32  mc_ui_handle_intent(void *ui, u32 intent, u32 role, u32 now_ms);
+extern u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
+
+#elif defined(ARCH_RV32)
+/* --- RV32IMAC (ESP32-C6) HAL & app_common --- */
+#define NVM_ARENA_SIZE          16384u
+#define OTA_SLOT_SIZE           16384u
+#define INPLACE_PLAN_CAP        8192u
+
+extern u32  g_esp_sim_flash_ptr;
+extern u32  g_esp_comp_base;
+extern u32  g_esp_comp_size;
+extern u32  g_esp_ota_reboot_req;
+extern const FlashOps        g_esp_flash_ops;
+extern const OtaTargetVtable g_esp_ota_vt;
+extern const FlashOps        g_app_flash_ops;
+extern u8   g_app_nvm_flash[NVM_ARENA_SIZE];
+extern u8   g_app_ota_slot[OTA_SLOT_SIZE];
+extern u32  g_c6_ble_up  __attribute__((weak));
+extern u32  g_c6_wifi_up __attribute__((weak));
+
+extern void hal_led_set(u32 on);
+extern void hal_esp_ota_init(void);
+extern u32  hal_esp_ota_boot_trial(void);
+extern void hal_esp_ota_confirm(void);
+extern void hal_ble_start(const u8 *name, u32 pin, const u8 *bonds, u32 bonds_len, u32 is_ota);
+extern void hal_ble_poll(u32 now_ms);
+extern u32  hal_ble_send_frame(const u8 *buf, u32 len);
+extern u32  hal_ble_recv_frame(u8 *dst, u32 cap);
+extern u32  hal_ble_is_connected(void);
+extern u32  hal_ble_tx_has_room(void);
+extern void hal_ble_set_pin(u32 pin);
+extern void hal_ble_update_name(const u8 *name, u32 is_ota);
+extern u32  hal_ble_take_bonds_dirty(const u8 **out_ptr);
+extern u32  hal_usb_host_active(void);
+extern void hal_cpu_set_xtal20(void);
+extern void hal_cpu_set_pll160(void);
+extern u32  hal_idle_sleep_ms(u32 max_ms);
+extern u32  app_poll_button(void *ui_state, u32 now_ms);
+extern i32  mc_wifi_rt_poll(u32 now_ms);
+
+extern void mc_flood_guard_init(void *fg);
+extern void mc_crash_record(void *log, u32 code, u32 pc, u32 lr, u32 detail);
+extern u32  mc_crash_format(const void *log, u8 *out, u32 cap);
+extern u32  mc_log_append_safe(void *st, const void *ops, const u8 *data, u32 len);
+extern u32  mc_lpp_add_volt(u8 *b, u32 cap, u8 ch, i32 cv);
+extern u32  mc_lpp_add_temp(u8 *b, u32 cap, u8 ch, i32 t10);
+extern u32  mc_ui_render(void *ui, const NodeState *node, u8 *fb);
+
+#else /* ARCH_XTENSA (ESP32-S3) */
+#define BCFG_OFF_BOARD_ID       0u
+#define BCFG_OFF_DISPLAY_TYPE   2u
+#define BCFG_OFF_RADIO_FLAGS    3u
+#define BCFG_OFF_TX_DBM         4u
+#define BCFG_OFF_LED            17u
+#define BCFG_OFF_BTN            18u
+#define BCFG_OFF_NAME_PTR       28u
+#define NVM_STAGE_SIZE          8192u
+
+extern const u8 g_board_cfg[];
+extern u32  g_esp_sim_flash_ptr;
+extern u32  g_esp_comp_base;
+extern u32  g_esp_comp_size;
+extern u32  g_esp_ota_reboot_req;
+extern const FlashOps        g_esp_flash_ops;
+extern const OtaTargetVtable g_esp_ota_vt;
+extern const FlashOps        g_app_flash_ops;
+extern u8   g_oled_fb[1024];
+extern u8   g_nvm_stage[NVM_STAGE_SIZE];
+extern u32  g_ui_ble_pin_active __attribute__((weak));
+extern u32  g_s3_ble_running    __attribute__((weak));
+extern u32  mc_wifi_rt_is_awake(void) __attribute__((weak));
+
+extern void hal_wdt_feed(void);
+extern void hal_gpio_write(u32 pin, u32 val);
+extern void hal_esp_ota_init(void);
+extern u32  hal_esp_ota_boot_trial(void);
+extern void hal_esp_ota_confirm(void);
+extern void hal_ble_start(const u8 *name, u32 pin, const u8 *bonds, u32 bonds_len, u32 is_ota);
+extern void hal_ble_poll(u32 now_ms);
+extern u32  hal_ble_send_frame(const u8 *buf, u32 len);
+extern u32  hal_ble_recv_frame(u8 *dst, u32 cap);
+extern u32  hal_ble_is_connected(void);
+extern u32  hal_ble_tx_has_room(void);
+extern void hal_ble_set_pin(u32 pin);
+extern void hal_ble_update_name(const u8 *name, u32 is_ota);
+extern u32  hal_ble_take_bonds_dirty(const u8 **out_ptr);
+extern u32  hal_usb_host_active(void);
+extern void hal_cpu_set_xtal10(void);
+extern void hal_cpu_set_xtal40(void);
+extern u32  hal_idle_sleep_ms(u32 max_ms);
+extern void hal_idle_ms(u32 ms);
+extern u32  app_nvm_erase(void *ctx, u32 off, u32 len);
+extern void app_blit_ui(void);
+extern void app_off_ui(void);
+extern i32  app_poll_button(void *ui_state, u32 now_ms);
+extern i32  mc_wifi_rt_poll(u32 now_ms);
+
+extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 extra, u32 release);
+extern u32  mc_log_append_safe(const void *ops, void *st, const u8 *data, u32 len);
+extern u32  mc_room_handle_post(void *r, const u8 *author32, u32 ts, const u8 *text, u32 text_len);
+extern u32  mc_lpp_add_volt(u8 *b, u32 pos, u32 cap, u8 ch, i32 cv);
+extern u32  mc_lpp_add_temp(u8 *b, u32 pos, u32 cap, u8 ch, i32 t10);
+extern u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
+#endif
+
+/* ============================================================================
+ * Companion Application State (BSS / Data)
+ * ============================================================================ */
+NodeState g_node_state __attribute__((aligned(8)));
+u8        g_ui_gps_valid;
+
+static Packet  g_pkt        __attribute__((aligned(4)));
+static Packet  g_ack_pkt    __attribute__((aligned(4)));
+static u8      g_radio_buf[264] __attribute__((aligned(4)));
+static u8      g_frm_in[264]    __attribute__((aligned(4)));
+static u8      g_frm_out[264]   __attribute__((aligned(4)));
+static u8      g_line_buf[128]  __attribute__((aligned(4)));
+
+static u32     g_frm_state;     /* 0=idle, 1=len_lo, 2=len_hi, 3=body */
+static u32     g_frm_need;
+static u32     g_frm_pos;
+static u32     g_frm_last_ms;
+static u32     g_line_len;
+static u32     g_last_sec_ms;
+static u64     g_unix_ms;
+
+static BleHost g_ble_host    __attribute__((aligned(4)));
+#if !defined(ARCH_ARM)
+static u8      g_flood_guard[912] __attribute__((aligned(4)));
+#endif
+static u8      g_log_st[32]  __attribute__((aligned(4)));
+static u8      g_gps_st[48]  __attribute__((aligned(4)));
+static u8      g_telem_buf[128] __attribute__((aligned(4)));
+
+#if defined(ARCH_ARM)
+static u8      g_ui_fb[1024] __attribute__((aligned(4)));
+static u8      g_rtbl[136]   __attribute__((aligned(4)));
+static u8      g_duty_st[16] __attribute__((aligned(4)));
+static u8      g_nf_st[16]   __attribute__((aligned(4)));
+static u8      g_ui_btn[16]  __attribute__((aligned(4)));
+static u8      g_ui_st[24]   __attribute__((aligned(4)));
+static u32     g_last_batt_ms;
+static u32     g_trial_boot;
+static u32     g_comp_reply_link; /* 0 = USB serial, 1 = BLE NUS */
+static u32     g_comp_msg_lit;
+static u32     g_comp_af = 1u;
+#elif defined(ARCH_RV32)
+static u8      g_ota_sess[1872]   __attribute__((aligned(4)));
+static u8      g_fw_st[16]        __attribute__((aligned(4)));
+static u8      g_crash_log[24]    __attribute__((aligned(4)));
+static u8      g_ack_table[1416]  __attribute__((aligned(4)));
+static u8      g_ui_st[32]        __attribute__((aligned(4)));
+static u8      g_ui_fb[1024]      __attribute__((aligned(4)));
+static u8      g_inplace_plan[INPLACE_PLAN_CAP] __attribute__((aligned(4)));
+static u8      g_ble_ntf[260]     __attribute__((aligned(4)));
+static u8      g_ble_rx_frame[264] __attribute__((aligned(4)));
+static u8      g_ble_tx_frame[264] __attribute__((aligned(4)));
+static u8      g_ble_bonds_buf[204] __attribute__((aligned(4)));
+static u32     g_ble_last_pin;
+static u8      g_ble_last_name[32];
+static u32     g_boot_act;
+#else /* ARCH_XTENSA */
+static u8      g_ota_sess[1824]   __attribute__((aligned(4)));
+static u8      g_fw_st[16]        __attribute__((aligned(4)));
+static u8      g_crash_log[24]    __attribute__((aligned(4)));
+static u8      g_room[2872]       __attribute__((aligned(4)));
+static u8      g_ui_st[48]        __attribute__((aligned(4)));
+static u8      g_ble_rx_frame[264] __attribute__((aligned(4)));
+static u8      g_ble_tx_frame[264] __attribute__((aligned(4)));
+static u8      g_ble_bonds_buf[204] __attribute__((aligned(4)));
+static u32     g_ble_last_pin;
+static u8      g_ble_last_name[32];
+static u32     g_ble_pin_ui_prev;
+static u32     g_last_tel_ms;
+static u32     g_last_ui_ms;
+static u32     g_xt_msg_lit;
+#endif
+
+/* ============================================================================
+ * Small Platform Adapters
+ * ============================================================================ */
+static void comp_strlcpy(u8 *dst, const char *src, u32 cap) {
+    if (cap == 0u) return;
+    u32 i = 0u;
+    if (src) {
+        while (i + 1u < cap && src[i] != '\0') {
+            dst[i] = (u8)src[i];
+            i++;
+        }
+    }
+    dst[i] = 0u;
+}
+
+static inline u64 sec_to_ms64(u32 sec) {
+    u64 s = (u64)sec;
+    /* 1000 = 1024 - 16 - 8 (avoids 64-bit mul helper on Xtensa dc232b) */
+    return (s << 10) - (s << 4) - (s << 3);
+}
+
+static inline void app_led_set(u32 on) {
+#if defined(ARCH_XTENSA)
+    hal_gpio_write(g_board_cfg[BCFG_OFF_LED], on);
+#else
+    hal_led_set(on);
+#endif
+}
+
+static inline u32 radio_init_hw(const RadioParams *cfg) {
+#if defined(ARCH_RV32)
+    return lr2021_init(cfg);
+#else
+    return sx1262_init(cfg);
+#endif
+}
+
+static inline void radio_set_rx_hw(void) {
+#if defined(ARCH_RV32)
+    lr2021_set_rx();
+#elif defined(ARCH_ARM)
+    sx1262_set_rx();
+#else
+    /* Xtensa sx1262_tx returns to RX internally */
+#endif
+}
+
+static inline u32 radio_tx_hw(const u8 *buf, u32 len) {
+#if defined(ARCH_RV32)
+    return lr2021_tx(buf, len);
+#else
+    return sx1262_tx(buf, len);
+#endif
+}
+
+static inline i32 radio_poll_rx_hw(u8 *buf, u32 cap, i8 *snr, u8 *rssi) {
+#if defined(ARCH_RV32)
+    return lr2021_poll_rx(buf, cap, snr, rssi);
+#else
+    return sx1262_poll_rx(buf, cap, snr, rssi);
+#endif
+}
+
+static void comp_set_ota_src(const char *s) {
+    u8 *dst = (u8 *)mc_weak_ptr(g_ui_ota_src);
+    if (!dst) return;
+    u32 i = 0u;
+    while (s[i] != '\0' && i < 15u) {
+        dst[i] = (u8)s[i];
+        i++;
+    }
+    dst[i] = 0u;
+}
+
+/* ============================================================================
+ * Radio TX Helpers
+ * ============================================================================ */
+static void comp_tx_packet(const Packet *pkt) {
+    i32 n = mc_packet_encode(pkt, g_radio_buf);
+    if (n <= 0) return;
+    u32 len = (u32)n;
+
+#if defined(ARCH_ARM)
+    mc_radio_dynamic_cr(&g_node_state.radio, g_node_state.neighbors[0].snr);
+    u32 air = mc_radio_airtime_ms(&g_node_state.radio, len);
+    mc_dutycycle_allow(g_duty_st, hal_millis(), air, g_comp_af);
+
+    app_led_set(1u);
+    for (u32 tries = 3u; tries > 0u; tries--) {
+        if (sx1262_cad() == 0u) break;
+        hal_delay_ms(20u);
+    }
+    if (radio_tx_hw(g_radio_buf, len) == 0u) {
+        g_node_state.tx_count++;
+    }
+    radio_set_rx_hw();
+    app_led_set(0u);
+#else
+    app_led_set(1u);
+    u32 rc = radio_tx_hw(g_radio_buf, len);
+#if defined(ARCH_RV32)
+    if (rc == 0u) g_node_state.tx_count++;
+    app_led_set(0u);
+    radio_set_rx_hw();
+#else
+    (void)rc;
+    app_led_set(0u);
+    g_node_state.tx_count++;
+#endif
+#endif
+}
+
+static void comp_flush_pending_tx(void) {
+    if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u) return;
+    g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_TX_PENDING);
+    comp_tx_packet(&g_comp_tx_pkt);
+}
+
+static void comp_send_advert(void) {
+    u16 fl = g_node_state.flags;
+    if ((fl & NODE_FLAG_ADVERT) == 0u) return;
+    g_node_state.flags = (u16)(fl & (u16)~(NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD));
+
+    if (!mc_advert_build_packet(&g_node_state, &g_pkt)) return;
+
+#if defined(ARCH_ARM)
+    u8 h[8];
+    mc_packet_hash(&g_pkt, h);
+    mc_seen_check_add(&g_node_state.seen, h);
+#else
+    if ((fl & NODE_FLAG_ADVERT_FLOOD) == 0u) {
+        g_pkt.header = (u8)((g_pkt.header & (u8)~MC_PH_ROUTE_MASK) | MC_ROUTE_DIRECT);
+    }
+#endif
+    comp_tx_packet(&g_pkt);
+}
+
+/* ============================================================================
+ * Host / BLE Framing Helpers
+ * ============================================================================ */
+static void comp_send_reply(const u8 *frame, u32 total_len) {
+#if defined(ARCH_ARM)
+    if (g_comp_reply_link != 0u) {
+        if (total_len > 3u) sd_ble_send_frame(frame + 3, total_len - 3u);
+    } else {
+        hal_serial_write(frame, total_len);
+    }
+#else
+    hal_serial_write(frame, total_len);
+#endif
+}
+
+static void comp_send_push(const u8 *frame, u32 total_len) {
+#if defined(ARCH_ARM)
+    if (total_len > 3u) sd_ble_send_frame(frame + 3, total_len - 3u);
+    hal_serial_write(frame, total_len);
+#else
+    hal_serial_write(frame, total_len);
+    if (total_len > 3u) hal_ble_send_frame(frame + 3, total_len - 3u);
+#endif
+}
+
+static void comp_wrap_and_reply(u32 body_len) {
+    if (body_len == 0u) return;
+    g_frm_out[0] = COMP_FRAME_OUT;
+    g_frm_out[1] = (u8)(body_len & 0xFFu);
+    g_frm_out[2] = (u8)(body_len >> 8);
+    comp_send_reply(g_frm_out, body_len + 3u);
+}
+
+/* ============================================================================
+ * UI Screen Mode Sync & Render
+ * ============================================================================ */
+static void comp_refresh_ui(u32 now_ms) {
+#if defined(ARCH_ARM)
+    if (g_comp_screen_dirty != 0u) {
+        g_comp_screen_dirty = 0u;
+        u8 sm = g_comp_screen_mode;
+        u8 dt = board_config[BCFG_DISP_TYPE];
+        if (sm == 2u) {
+            g_ui_st[0] = 2u; /* mode = OFF */
+            mc_wr_le32(g_ui_st + 8u, 0u);
+        } else if (sm == 1u) {
+            g_ui_st[0] = 1u; /* mode = MANUAL */
+            g_ui_st[16] = 1u; /* manual_off */
+            g_ui_st[2] = 0u; /* waking */
+            mc_wr_le32(g_ui_st + 8u, 0u);
+        } else if (dt >= 4u) {
+            /* Auto on E-Paper: always on */
+            g_ui_st[0] = 1u;
+            g_ui_st[16] = 0u;
+            mc_wr_le32(g_ui_st + 8u, 0u);
+        } else {
+            /* Auto on OLED/TFT: wake 60s */
+            g_ui_st[0] = 0u;
+            g_ui_st[16] = 0u;
+            g_ui_st[2] = 0u;
+            mc_wr_le32(g_ui_st + 8u, now_ms + UI_SCREEN_TIMEOUT_MS);
+        }
+    }
+    if (g_ui_msg_count != g_comp_msg_lit) {
+        g_comp_msg_lit = g_ui_msg_count;
+        if (g_comp_screen_mode == 0u && g_ui_st[0] == 0u) {
+            mc_wr_le32(g_ui_st + 8u, now_ms + UI_SCREEN_TIMEOUT_MS);
+        }
+    }
+    if (mc_ui_render(g_ui_st, &g_node_state, now_ms, g_ui_fb) != 0u) {
+        hal_display_blit_1bit(g_ui_fb);
+    } else {
+        hal_display_off();
+    }
+#elif defined(ARCH_RV32)
+    if (g_comp_screen_dirty != 0u) {
+        g_comp_screen_dirty = 0u;
+        u8 sm = g_comp_screen_mode;
+        g_ui_st[20] = sm; /* UI_SCREEN_MODE */
+        if (sm == 1u) {
+            g_ui_st[30] = 1u; /* UI_MANUAL_OFF */
+            mc_wr_le32(g_ui_st + 8u, 0u);
+        } else {
+            g_ui_st[30] = 0u;
+            u32 lit = now_ms + UI_SCREEN_TIMEOUT_MS;
+            if (lit == 0u) lit = 1u;
+            mc_wr_le32(g_ui_st + 8u, lit);
+        }
+    }
+    mc_ui_render(g_ui_st, &g_node_state, g_ui_fb);
+#else /* ARCH_XTENSA */
+    if (g_comp_screen_dirty != 0u) {
+        g_comp_screen_dirty = 0u;
+        u8 sm = g_comp_screen_mode;
+        u8 dt = g_board_cfg[BCFG_OFF_DISPLAY_TYPE];
+        if (sm == 2u) {
+            mc_wr_le32(g_ui_st + 20u, 2u);
+            mc_wr_le32(g_ui_st + 24u, 0u);
+        } else if (sm == 1u) {
+            mc_wr_le32(g_ui_st + 20u, 1u);
+            g_ui_st[38] = 1u; /* manual_off */
+            mc_wr_le32(g_ui_st + 24u, 0u);
+            g_ui_st[7] = 0u;  /* waking */
+        } else if (dt == 2u) {
+            /* E-Paper auto -> always on */
+            mc_wr_le32(g_ui_st + 20u, 1u);
+            g_ui_st[38] = 0u;
+            mc_wr_le32(g_ui_st + 24u, 0u);
+        } else {
+            mc_wr_le32(g_ui_st + 20u, 0u);
+            g_ui_st[38] = 0u;
+            g_ui_st[7] = 0u;
+            u32 lit = now_ms + UI_SCREEN_TIMEOUT_MS;
+            if (lit == 0u) lit = 1u;
+            mc_wr_le32(g_ui_st + 24u, lit);
+        }
+    }
+    if (g_ui_msg_count != g_xt_msg_lit) {
+        g_xt_msg_lit = g_ui_msg_count;
+        if (g_comp_screen_mode == 0u && mc_rd_le32(g_ui_st + 20u) == 0u) {
+            u32 lit = now_ms + UI_SCREEN_TIMEOUT_MS;
+            if (lit == 0u) lit = 1u;
+            mc_wr_le32(g_ui_st + 24u, lit);
+        }
+    }
+    if (mc_ui_render(g_ui_st, &g_node_state, now_ms, g_oled_fb) != 0u) {
+        app_blit_ui();
+    } else {
+        app_off_ui();
+    }
+#endif
+}
+
+/* ============================================================================
+ * Persisted "MCUI" v1/v2 Preferences (GPS, Clock, ScreenMode, Powersaving, TZ)
+ * ============================================================================ */
+static void comp_mcui_load(void) {
+    u8 buf[8];
+    i32 n = 0;
+#if defined(ARCH_ARM)
+    if (g_nrf_sim_flash_ptr != 0u) return;
+    n = mc_storage_load_pair_safe((const FlashOps *)g_app_flash_ops, UI_PREFS_FLASH_A, UI_PREFS_FLASH_B, buf, 8u);
+#else
+    if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u || g_esp_comp_size < 0xE000u) return;
+    n = mc_storage_load_pair_safe(&g_esp_flash_ops,
+                                  g_esp_comp_base + 0xC000u,
+                                  g_esp_comp_base + 0xD000u, buf, 8u);
+#endif
+    if (n < 6) return;
+    if (mc_rd_le32(buf) != UI_PREFS_MAGIC) return;
+    u8 ver = buf[4];
+    if (ver < 1u || ver > 2u) return;
+
+    u8 flags = buf[5];
+    u8 gps_en = (u8)(flags & 1u);
+    g_comp_gps_en = gps_en;
+    g_ui_gps_valid = gps_en ? 0u : 0xFFu;
+
+    if (ver < 2u || n < 7) return;
+    g_comp_ui_show_clock = (u8)((flags >> 1) & 1u);
+    u8 sm = (u8)((flags >> 2) & 3u);
+    if (sm <= 2u) {
+        g_comp_screen_mode = sm;
+        g_comp_screen_dirty = 1u;
+    }
+    if (flags & 0x10u) {
+        g_node_state.flags |= NODE_FLAG_POWERSAVING;
+    } else {
+        g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_POWERSAVING);
+    }
+    i8 tz_q = (i8)buf[6];
+    if (tz_q >= -48 && tz_q <= 56) {
+        g_node_state.tz_quarter_hrs = tz_q;
+        g_comp_tz_sec = (i32)tz_q * 900;
+    }
+}
+
+static void comp_mcui_poll_save(void) {
+    PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
+    if (ps && ps->prefs_dirty != 0u) {
+        ps->prefs_dirty = 0u;
+        g_comp_gps_dirty = 1u;
+    }
+    if (g_comp_gps_dirty == 0u) return;
+#if defined(ARCH_XTENSA)
+    /* Defer ESP32-S3 SPI flash erase while BLE is connected (rsil 15 would stall link) */
+    if (hal_ble_is_connected() != 0u) return;
+#endif
+    g_comp_gps_dirty = 0u;
+
+    u8 buf[8];
+    mc_wr_le32(buf, UI_PREFS_MAGIC);
+    buf[4] = 2u;
+    u8 f = (u8)((g_comp_gps_en & 1u)
+              | ((g_comp_ui_show_clock & 1u) << 1)
+              | ((g_comp_screen_mode & 3u) << 2)
+              | ((g_node_state.flags & NODE_FLAG_POWERSAVING) ? 0x10u : 0u));
+    buf[5] = f;
+    buf[6] = (u8)g_node_state.tz_quarter_hrs;
+    buf[7] = 0u;
+
+#if defined(ARCH_ARM)
+    if (g_nrf_sim_flash_ptr != 0u) return;
+    mc_storage_save_pair_safe(g_app_flash_ops, UI_PREFS_FLASH_A, UI_PREFS_FLASH_B, buf, 8u);
+#else
+    if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u || g_esp_comp_size < 0xE000u) return;
+    mc_storage_save_pair_safe(&g_esp_flash_ops,
+                              g_esp_comp_base + 0xC000u,
+                              g_esp_comp_base + 0xD000u, buf, 8u);
+#endif
+}
+
+/* ============================================================================
+ * Native BLE Config Sync & Poll
+ * ============================================================================ */
+static void comp_sync_ble_cfg(void) {
+#if defined(ARCH_ARM)
+    if (g_comp_pin_dirty != 0u) {
+        g_comp_pin_dirty = 0u;
+        u32 pin = g_comp_ble_pin;
+        if (pin == 0u && g_node_state.board_id == BOARD_PROMICRO) pin = 123456u;
+        sd_ble_set_pin(pin);
+    }
+    if (g_comp_name_dirty != 0u) {
+        g_comp_name_dirty = 0u;
+        sd_ble_update_name(g_node_state.node_name, 0u);
+    }
+#else
+    u32 pin = g_comp_ble_pin;
+    if (pin == 0u) pin = 123456u;
+    if (pin != g_ble_last_pin) {
+        g_ble_last_pin = pin;
+        hal_ble_set_pin(pin);
+    }
+    const u8 *nm = (g_comp_ble_name[0] != 0u) ? g_comp_ble_name : g_node_state.node_name;
+    u32 diff = 0u;
+    for (u32 i = 0u; i < 31u; i++) {
+        if (nm[i] != g_ble_last_name[i]) { diff = 1u; break; }
+        if (nm[i] == 0u) break;
+    }
+    if (diff) {
+        u32 i = 0u;
+        for (; i < 31u && nm[i] != 0u; i++) g_ble_last_name[i] = nm[i];
+        g_ble_last_name[i] = 0u;
+        hal_ble_update_name(g_node_state.node_name, 0u);
+    }
+#endif
+}
+
+/* ============================================================================
+ * OTA Request Post-Processing & Activation
+ * ============================================================================ */
+static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
+#if defined(ARCH_ARM)
+    if (req_type != REQ_TYPE_OTA_DATA || (mc_rd_le32(g_ota_sess + 44u) & 15u) == 0u) {
+        comp_refresh_ui(now_ms);
+    }
+#elif defined(ARCH_RV32)
+    (void)req_type;
+    comp_refresh_ui(now_ms);
+    if (mc_rd_le32(g_ota_sess + 12u) != 0u) {
+        mc_fwpull_next_backoff_ms(0u, 200u);
+        mc_inplace_build_plan(g_app_ota_slot, 4096u, g_app_ota_slot, 4096u, 4096u,
+                              g_inplace_plan, INPLACE_PLAN_CAP);
+        if (g_esp_ota_reboot_req != 0u) {
+            g_esp_ota_reboot_req = 0u;
+            if (g_esp_sim_flash_ptr == 0u) {
+                hal_delay_ms(100u);
+                hal_reboot();
+            }
+        }
+    }
+#else /* ARCH_XTENSA */
+    if (req_type != REQ_TYPE_OTA_DATA || (mc_rd_le32(g_ota_sess + 64u) & 15u) == 0u) {
+        comp_refresh_ui(now_ms);
+    }
+    if (g_ota_sess[33] != 0u) {
+        u32 img_len = mc_rd_le32(g_ota_sess + 48u);
+        if (img_len > 0u && img_len <= 4096u) {
+            mc_inplace_build_plan((const u8 *)(uintptr_t)0x3C000020u, img_len,
+                                  g_nvm_stage, img_len, 0u, g_ble_tx_frame, 256u);
+            mc_fwpull_next_backoff_ms(0u, 1000u);
+        }
+    }
+    if (g_esp_ota_reboot_req != 0u) {
+        g_esp_ota_reboot_req = 0u;
+        if (g_esp_sim_flash_ptr == 0u) {
+            hal_delay_ms(100u);
+            hal_reboot();
+        }
+    }
+#endif
+}
+
+/* ============================================================================
+ * Binary Frame Dispatcher (USB / ARM BLE NUS)
+ *   g_frm_in[0..plen+3): '<', len_lo, len_hi, body[0..plen-1]
+ * ============================================================================ */
+static void comp_dispatch_frame(u32 plen, u32 now_ms) {
+    if (plen == 0u) return;
+    comp_flush_pending_tx();
+
+    const u8 *body = g_frm_in + 3;
+    u8 op = body[0];
+
+    /* 1. Binary OTA (0xF0..0xF6) — reply prefixed with req_type byte */
+    if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
+#if defined(ARCH_ARM)
+        comp_set_ota_src(g_comp_reply_link ? "BLE" : "USB");
+#else
+        comp_set_ota_src("USB");
+#endif
+        g_frm_out[3] = op;
+        u32 n = mc_ota_handle_req(g_ota_sess, op, body + 1, plen - 1u, g_frm_out + 4, 255u);
+        if (n > 0u) comp_wrap_and_reply(n + 1u);
+        comp_ota_post_handle(op, now_ms);
+#if defined(ARCH_ARM)
+        if (n > 0u) _app_apply_ota_if_ready();
+#endif
+        return;
+    }
+
+    /* 2. Platform-specific BLE ATT/SMP tunnel + MCRS v3 direct opcodes */
+#if defined(ARCH_ARM)
+    if (op == 0xB0u) {
+        u32 n = mc_ble_handle_att(&g_ble_host, body + 1, plen - 1u, g_frm_out + 3, 251u);
+        comp_wrap_and_reply(n);
+        return;
+    }
+    if (op == 0xB1u) {
+        u32 n = mc_ble_handle_smp(&g_ble_host, hal_millis(), body + 1, plen - 1u, g_frm_out + 3, 128u);
+        comp_wrap_and_reply(n);
+        return;
+    }
+#elif defined(ARCH_RV32)
+    if (op == MCRS_OPCODE) {
+        u32 n = mc_mcrs_handle_cmd(&g_node_state, body, plen, g_frm_out + 3, 256u);
+        comp_wrap_and_reply(n);
+        return;
+    }
+    if (op == 'A') {
+        comp_set_ota_src("BLE");
+        u32 n = mc_ble_handle_att(&g_ble_host, body + 1, plen - 1u, g_frm_out + 3, 256u);
+        comp_wrap_and_reply(n);
+        if (g_ble_host.rx_len != 0u) {
+            u32 rlen = g_ble_host.rx_len;
+            g_ble_host.rx_len = 0u;
+            mc_ble_build_notify(&g_ble_host, g_ble_host.rx_buf, rlen, g_ble_ntf, 260u);
+        }
+        return;
+    }
+    if (op == 'S') {
+        u32 n = mc_ble_handle_smp(&g_ble_host, now_ms, body + 1, plen - 1u, g_frm_out + 3, 256u);
+        comp_wrap_and_reply(n);
+        return;
+    }
+#else /* ARCH_XTENSA */
+    if (op == 0xE4u) {
+        comp_set_ota_src("BLE");
+        u32 n = mc_ble_handle_att(&g_ble_host, body + 1, plen - 1u, g_frm_out + 3, 256u);
+        comp_wrap_and_reply(n);
+        comp_flush_pending_tx();
+        return;
+    }
+    if (op == 0xE6u) {
+        u32 n = mc_ble_handle_smp(&g_ble_host, now_ms, body + 1, plen - 1u, g_frm_out + 3, 256u);
+        comp_wrap_and_reply(n);
+        comp_flush_pending_tx();
+        return;
+    }
+    if (op == 0xE7u) {
+        g_frm_out[3] = (u8)mc_ble_match_rpa(&g_ble_host, body + 1);
+        comp_wrap_and_reply(1u);
+        comp_flush_pending_tx();
+        return;
+    }
+    if (op == MCRS_OPCODE) {
+        u32 n = mc_mcrs_handle_cmd(&g_node_state, body, plen, g_frm_out + 3, 256u);
+        comp_wrap_and_reply(n);
+        comp_flush_pending_tx();
+        return;
+    }
+#endif
+
+    /* 3. Standard Companion v14 (+ MCRS v3 on ARM) */
+    u32 out_len = mc_companion_handle_frame(&g_node_state, g_frm_in, plen + 3u, g_frm_out, 260u);
+    if (out_len > 0u) {
+        comp_send_reply(g_frm_out, out_len);
+        comp_sync_ble_cfg();
+#if defined(ARCH_ARM)
+        if (g_comp_screen_dirty != 0u) comp_refresh_ui(hal_millis());
+#elif defined(ARCH_XTENSA)
+        comp_flush_pending_tx();
+        if (g_node_state.flags & NODE_FLAG_RADIO_DIRTY) {
+            g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_RADIO_DIRTY);
+            radio_init_hw(&g_node_state.radio);
+        }
+        if (g_node_state.flags & NODE_FLAG_ADVERT) comp_send_advert();
+        if (g_node_state.flags & NODE_FLAG_REBOOT) {
+            hal_delay_ms(50u);
+            hal_reboot();
+        }
+#endif
+    }
+}
+
+/* ============================================================================
+ * Native BLE Polling (ARM SoftDevice / ESP32-C6 / ESP32-S3)
+ * ============================================================================ */
+static void comp_poll_ble(u32 now_ms) {
+#if defined(ARCH_ARM)
+    sd_ble_poll(now_ms);
+    if (g_ui_ble_redraw != 0u) {
+        g_ui_ble_redraw = 0u;
+        comp_refresh_ui(now_ms);
+    }
+
+    const u8 *bptr = NULL;
+    u32 blen = sd_ble_take_bonds_dirty(&bptr);
+    if (blen > 0u && bptr != NULL) {
+        if (g_nrf_sim_flash_ptr == 0u) {
+            mc_storage_save_pair_safe(g_app_flash_ops, BLE_BONDS_FLASH_A, BLE_BONDS_FLASH_B, bptr, blen);
+        }
+        if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
+            mc_storage_save_pair_safe(g_app_flash_ops,
+                                      g_comp_mcrs_base + 0x8000u,
+                                      g_comp_mcrs_base + 0x9000u, bptr, blen);
+        }
+    }
+
+    for (;;) {
+        u32 n = sd_ble_recv_frame(g_frm_in + 3, 244u);
+        if (n == 0u) break;
+        g_frm_in[0] = COMP_FRAME_IN;
+        g_frm_in[1] = (u8)(n & 0xFFu);
+        g_frm_in[2] = (u8)(n >> 8);
+        g_comp_reply_link = 1u;
+        comp_dispatch_frame(n, now_ms);
+        mc_powersave_note_activity(now_ms, 1500u);
+    }
+#else
+    hal_ble_poll(now_ms);
+
+    /* Persist BLE LESC bonds (deferred while connected on ESP32-S3) */
+#if defined(ARCH_XTENSA)
+    if (hal_ble_is_connected() == 0u)
+#endif
+    {
+        const u8 *bptr = NULL;
+        u32 blen = hal_ble_take_bonds_dirty(&bptr);
+        if (blen > 0u && bptr != NULL && g_esp_sim_flash_ptr == 0u
+            && g_esp_comp_base != 0u && g_esp_comp_size >= 0xA000u) {
+            mc_storage_save_pair_safe(&g_esp_flash_ops,
+                                      g_esp_comp_base + 0x8000u,
+                                      g_esp_comp_base + 0x9000u, bptr, blen);
+        }
+    }
+
+    for (;;) {
+        u32 plen = hal_ble_recv_frame(g_ble_rx_frame, 256u);
+        if (plen == 0u) break;
+        mc_powersave_note_activity(now_ms, 3000u);
+        u8 op = g_ble_rx_frame[0];
+
+        if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
+            comp_set_ota_src("BLE");
+            g_ble_tx_frame[0] = op;
+            u32 n = mc_ota_handle_req(g_ota_sess, op, g_ble_rx_frame + 1, plen - 1u, g_ble_tx_frame + 1, 255u);
+            if (n > 0u) hal_ble_send_frame(g_ble_tx_frame, n + 1u);
+#if defined(ARCH_XTENSA)
+            comp_refresh_ui(now_ms);
+#endif
+        } else if (op == MCRS_OPCODE) {
+            comp_flush_pending_tx();
+            u32 n = mc_mcrs_handle_cmd(&g_node_state, g_ble_rx_frame, plen, g_ble_tx_frame, 256u);
+            if (n > 0u) hal_ble_send_frame(g_ble_tx_frame, n);
+            comp_flush_pending_tx();
+        } else if (plen <= COMP_MAX_FRAME_SIZE) {
+            comp_flush_pending_tx();
+            g_frm_in[0] = COMP_FRAME_IN;
+            g_frm_in[1] = (u8)(plen & 0xFFu);
+            g_frm_in[2] = (u8)(plen >> 8);
+            memcpy(g_frm_in + 3, g_ble_rx_frame, plen);
+            u32 n = mc_companion_handle_frame(&g_node_state, g_frm_in, plen + 3u, g_frm_out, 260u);
+            if (n >= 4u) hal_ble_send_frame(g_frm_out + 3, n - 3u);
+            comp_sync_ble_cfg();
+            comp_flush_pending_tx();
+#if defined(ARCH_XTENSA)
+            if (g_node_state.flags & NODE_FLAG_RADIO_DIRTY) {
+                g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_RADIO_DIRTY);
+                radio_init_hw(&g_node_state.radio);
+            }
+            if (g_node_state.flags & NODE_FLAG_ADVERT) comp_send_advert();
+#endif
+        }
+    }
+#endif
+}
+
+/* ============================================================================
+ * Telemetry Refresh (Battery mV + Internal Die Temp + CayenneLPP)
+ * ============================================================================ */
+static void comp_sample_telemetry(u32 sample_temp) {
+    u32 mv = hal_read_batt_mv();
+    g_node_state.batt_mv = (u16)mv;
+#if defined(ARCH_ARM)
+    u32 pos = mc_lpp_add_volt(g_telem_buf, 128u, 0u, 1u, (i32)mv);
+    if (sample_temp) {
+        i32 t = hal_read_temp_dC();
+        if (t != (i32)MC_TEMP_INVALID) {
+            g_node_state.temp_dc = (i16)t;
+            g_node_state.temp_valid = 1u;
+            mc_lpp_add_temp(g_telem_buf, 128u, pos, 1u, t);
+        }
+    }
+#elif defined(ARCH_RV32)
+    mc_lpp_add_volt(g_telem_buf, 64u, 1u, (i32)mc_udiv32(mv, 10u));
+    if (sample_temp) {
+        i32 t = hal_read_temp_dC();
+        if (t != (i32)MC_TEMP_INVALID) {
+            g_node_state.temp_dc = (i16)t;
+            g_node_state.temp_valid = 1u;
+        }
+    }
+    if (g_node_state.temp_valid != 0u) {
+        mc_lpp_add_temp(g_telem_buf + 4, 60u, 1u, (i32)g_node_state.temp_dc);
+    }
+#else /* ARCH_XTENSA */
+    u32 pos = mc_lpp_add_volt(g_telem_buf, 0u, 64u, 1u, (i32)mc_udiv32(mv, 10u));
+    if (sample_temp) {
+        i32 t = hal_read_temp_dC();
+        if (t != (i32)MC_TEMP_INVALID) {
+            g_node_state.temp_dc = (i16)t;
+            g_node_state.temp_valid = 1u;
+            mc_lpp_add_temp(g_telem_buf, pos, 64u, 1u, t);
+        }
+    }
+#endif
+}
+
+/* ============================================================================
+ * Button Action Handler (GPS Toggle / OTA Check-Reboot / Self-Advert)
+ * ============================================================================ */
+static void comp_toggle_gps(void) {
+    if (g_ui_gps_valid == 0xFFu) {
+        g_ui_gps_valid = 0u;
+        g_comp_gps_en = 1u;
+    } else {
+        g_ui_gps_valid = 0xFFu;
+        g_comp_gps_en = 0u;
+    }
+    g_comp_gps_dirty = 1u;
+}
+
+static void comp_poll_button(u32 now_ms) {
+#if defined(ARCH_ARM)
+    i32 ev = app_poll_button(board_config, g_ui_btn, g_ui_st, now_ms);
+    if (ev == 0) return;
+    mc_powersave_note_activity(now_ms, 3000u);
+    if (ev > 0) {
+        u32 act = mc_ui_handle_intent(g_ui_st, (u32)ev, MC_ADV_TYPE_CHAT, now_ms);
+        if (act == 5u) {
+            comp_toggle_gps();
+        } else if (act == 6u) {
+            _app_apply_ota_if_ready();
+            mc_companion_ota_check_trigger(&g_node_state, g_ota_sess, &g_comp_tx_pkt);
+        } else if (act == 7u) {
+            g_node_state.flags |= NODE_FLAG_ADVERT;
+            mc_companion_note_advert(&g_node_state);
+        }
+    }
+    comp_refresh_ui(now_ms);
+#elif defined(ARCH_RV32)
+    u32 ev = app_poll_button(g_ui_st, now_ms);
+    if (ev == 0u) return;
+    mc_powersave_note_activity(now_ms, 3000u);
+    if (ev == 3u) {
+        u8 page = g_ui_st[21]; /* UI_PAGE_IDX */
+        if (page == 4u) {
+            comp_toggle_gps();
+        } else if (page == 5u) {
+            if ((u8)g_ui_ota_state == OTA_UI_READY) {
+                g_node_state.flags |= NODE_FLAG_REBOOT;
+            } else {
+                mc_companion_ota_check_trigger(&g_node_state, g_ota_sess, &g_comp_tx_pkt);
+            }
+        } else if (page == 6u) {
+            g_node_state.flags |= NODE_FLAG_ADVERT;
+            mc_companion_note_advert(&g_node_state);
+        }
+    }
+    comp_refresh_ui(now_ms);
+#else /* ARCH_XTENSA */
+    i32 ev = app_poll_button(g_ui_st, now_ms);
+    if (ev != 0) {
+        mc_powersave_note_activity(now_ms, 3000u);
+        if (ev > 0) {
+            u32 act = mc_rd_le32(g_ui_st + 44u); /* UI_OFF_ACTION */
+            if (act == 0x15u) {
+                mc_wr_le32(g_ui_st + 44u, 0u);
+                comp_toggle_gps();
+            } else if (act == 0x16u) {
+                mc_wr_le32(g_ui_st + 44u, 0u);
+                if ((u8)g_ui_ota_state == OTA_UI_READY) {
+                    g_esp_ota_reboot_req = 1u;
+                } else {
+                    mc_companion_ota_check_trigger(&g_node_state, g_ota_sess, &g_comp_tx_pkt);
+                }
+            } else if (act == 0x17u) {
+                mc_wr_le32(g_ui_st + 44u, 0u);
+                g_node_state.flags |= (NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD);
+                mc_companion_note_advert(&g_node_state);
+            }
+        }
+        comp_refresh_ui(now_ms);
+        return;
+    }
+
+    mc_companion_ota_check_poll(&g_node_state);
+    u32 need_ui = 0u;
+    u32 *pin_act = (u32 *)mc_weak_ptr(&g_ui_ble_pin_active);
+    if (pin_act && *pin_act != g_ble_pin_ui_prev) {
+        g_ble_pin_ui_prev = *pin_act;
+        need_ui = 1u;
+    } else if (g_comp_screen_dirty != 0u) {
+        need_ui = 1u;
+    } else if (g_comp_ts_dirty != 0u) {
+        g_comp_ts_dirty = 0u;
+        need_ui = 1u;
+    } else if ((now_ms - g_last_ui_ms) >= 1000u) {
+        need_ui = 1u;
+    }
+    if (need_ui) {
+        g_last_ui_ms = now_ms;
+        comp_refresh_ui(now_ms);
+    }
+#endif
+}
+
+/* ============================================================================
+ * LoRa Radio RX Pipeline
+ * ============================================================================ */
+static void comp_poll_radio_rx(u32 now_ms) {
+    i8 snr = 0;
+    u8 rssi = 0;
+    i32 n = radio_poll_rx_hw(g_radio_buf, 255u, &snr, &rssi);
+    if (n <= 0) return;
+    u32 raw_len = (u32)n;
+
+    mc_powersave_note_activity(now_ms, 1500u);
+#if defined(ARCH_ARM)
+    mc_noise_floor_update(g_nf_st, (i16)(-(i32)rssi));
+#endif
+
+    /* Emit PUSH_CODE_LOG_RX_DATA (0x88) BEFORE SeenTable dedup so repeater echoes reach app */
+    if (raw_len <= 173u) {
+        g_frm_out[0] = COMP_FRAME_OUT;
+        g_frm_out[1] = (u8)(raw_len + 3u);
+        g_frm_out[2] = 0u;
+        g_frm_out[3] = PUSH_CODE_LOG_RX_DATA;
+        g_frm_out[4] = (u8)snr;
+        g_frm_out[5] = (u8)(-(i32)rssi);
+        memcpy(g_frm_out + 6, g_radio_buf, raw_len);
+        comp_send_push(g_frm_out, raw_len + 6u);
+    }
+
+    if (!mc_packet_parse(g_radio_buf, raw_len, &g_pkt)) return;
+    g_pkt.snr = snr;
+    g_pkt.rssi = rssi;
+
+    /* Preserve incoming path_len before mc_mesh_route_rx appends our hop (client_repeat) */
+    u8 orig_plen = g_pkt.path_len;
+    u32 route_act = mc_mesh_route_rx(&g_node_state, &g_pkt);
+    if (route_act == ROUTE_DROP) return;
+    u8 fwd_plen = g_pkt.path_len;
+    g_pkt.path_len = orig_plen;
+
+    u32 ui_dirty = 0u;
+    u32 consumed = 0u;
+
+#if !defined(ARCH_ARM)
+    u8 ptype = (u8)((g_pkt.header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+    u32 ts_res = mc_timesync_rx_packet(&g_node_state, &g_pkt);
+    if (ts_res != 0u) {
+        if (ts_res == 2u) ui_dirty = 1u;
+        if (ptype == MC_PT_GRP_DATA || ptype == MC_PT_RESPONSE || ptype == MC_PT_PATH) {
+            consumed = 1u;
+        }
+    }
+    if (!consumed) {
+        if (ptype == MC_PT_TXT_MSG && g_pkt.payload_len >= 6u) {
+            mc_flood_guard_check(g_flood_guard, 1u, g_pkt.payload, now_ms, NULL, 0u);
+#if defined(ARCH_XTENSA)
+            mc_room_handle_post(g_room, g_node_state.pub_key, g_node_state.rtc_sec,
+                                g_pkt.payload, g_pkt.payload_len);
+#endif
+        } else if (ptype == MC_PT_RAW_CUSTOM && g_pkt.payload_len > 0u) {
+            u8 op = g_pkt.payload[0];
+            if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
+                comp_set_ota_src("LoRa");
+                g_frm_out[3] = op;
+                u32 rn = mc_ota_handle_req(g_ota_sess, op, g_pkt.payload + 1,
+                                           (u32)g_pkt.payload_len - 1u, g_frm_out + 4, 255u);
+                if (rn > 0u) comp_wrap_and_reply(rn + 1u);
+#if defined(ARCH_RV32)
+                if (mc_rd_le32(g_ota_sess + 12u) != 0u) {
+                    mc_fwpull_next_backoff_ms(0u, 200u);
+                    mc_inplace_build_plan(g_app_ota_slot, 4096u, g_app_ota_slot, 4096u, 4096u,
+                                          g_inplace_plan, INPLACE_PLAN_CAP);
+                }
+#endif
+                ui_dirty = 1u;
+                consumed = 1u;
+            }
+        }
+    }
+#endif
+
+    if (!consumed) {
+        u32 push_len = mc_companion_rx_packet(&g_node_state, &g_pkt, g_frm_out, &g_ack_pkt);
+        if (push_len > 0u) {
+            comp_send_push(g_frm_out, push_len);
+            ui_dirty = 1u;
+        } else if (g_comp_ts_dirty != 0u) {
+            g_comp_ts_dirty = 0u;
+            ui_dirty = 1u;
+        }
+
+        if (g_ack_pkt.payload_len != 0u) {
+#if defined(ARCH_ARM)
+            hal_delay_ms(200u);
+#endif
+            comp_tx_packet(&g_ack_pkt);
+        }
+    }
+
+    if (route_act >= ROUTE_FORWARD_FLOOD) {
+        g_pkt.path_len = fwd_plen;
+#if defined(ARCH_ARM)
+        hal_delay_ms(50u);
+#endif
+        comp_tx_packet(&g_pkt);
+    }
+
+    if (ui_dirty) {
+        comp_refresh_ui(hal_millis());
+    }
+}
+
+/* ============================================================================
+ * USB Serial v14 Binary Frame + NMEA Parser (400 ms inter-byte timeout)
+ * ============================================================================ */
+static void comp_poll_serial(u32 now_ms) {
+    for (;;) {
+        i32 ch = hal_serial_read_byte();
+        if (ch < 0) {
+            if ((g_frm_state != 0u || g_line_len != 0u) && (now_ms - g_frm_last_ms) >= 400u) {
+                g_frm_state = 0u;
+                g_line_len = 0u;
+            }
+            return;
+        }
+        u8 b = (u8)ch;
+        mc_powersave_note_activity(now_ms, 2000u);
+        g_frm_last_ms = now_ms;
+
+        if (g_frm_state == 0u) {
+            if (g_line_len != 0u) {
+                if (b == '\r' || b == '\n') {
+                    u32 n = g_line_len;
+                    g_line_len = 0u;
+                    if (n > 0u && g_line_buf[0] == '$') {
+                        u32 ok = mc_gps_parse_nmea(g_gps_st, g_line_buf, n, now_ms);
+#if defined(ARCH_RV32)
+                        if (ok && g_gps_st[26] != 0u) {
+                            g_node_state.rtc_sec = mc_rd_le32(g_gps_st + 12u);
+                            mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
+                        }
+#else
+                        (void)ok;
+#endif
+                    }
+                    return;
+                } else if (g_line_len < 126u) {
+                    g_line_buf[g_line_len++] = b;
+                } else {
+                    g_line_len = 0u;
+                }
+                continue;
+            }
+            if (b == COMP_FRAME_IN) {
+                g_frm_in[0] = b;
+                g_frm_state = 1u;
+                continue;
+            }
+            if (b == '$') {
+                g_line_buf[0] = b;
+                g_line_len = 1u;
+                continue;
+            }
+            continue;
+        }
+
+        if (g_frm_state == 1u) {
+            g_frm_in[1] = b;
+            g_frm_need = b;
+            g_frm_state = 2u;
+        } else if (g_frm_state == 2u) {
+            g_frm_in[2] = b;
+            g_frm_need |= ((u32)b << 8);
+            if (g_frm_need == 0u || g_frm_need > COMP_MAX_FRAME_SIZE) {
+                g_frm_state = 0u;
+            } else {
+                g_frm_pos = 3u;
+                g_frm_state = 3u;
+            }
+        } else {
+            g_frm_in[g_frm_pos++] = b;
+            if (g_frm_pos >= g_frm_need + 3u) {
+                u32 need = g_frm_need;
+                g_frm_state = 0u;
+#if defined(ARCH_ARM)
+                g_comp_reply_link = 0u;
+#endif
+                comp_dispatch_frame(need, now_ms);
+                return;
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * Power-Saving Idle Sleep Policy
+ * ============================================================================ */
+static void comp_idle_sleep(u32 now_ms) {
+    u32 ps_on = (g_node_state.flags & NODE_FLAG_POWERSAVING) != 0u;
+    u32 busy = (g_frm_state != 0u) || (g_line_len != 0u) || (g_ui_ota_state != 0u)
+             || ((g_node_state.flags & (NODE_FLAG_TX_PENDING | NODE_FLAG_ADVERT | NODE_FLAG_RADIO_DIRTY)) != 0u);
+    PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
+    if (ps && (i32)(now_ms - ps->awake_until_ms) < 0) busy = 1u;
+
+#if defined(ARCH_ARM)
+    if (ps_on && !busy && g_comp_contact_iter == 0u) {
+        u32 ms = sd_ble_is_connected() ? 100u : 1000u;
+        hal_btn_wake_arm(1u);
+        u32 slept = hal_sleep_wfe_ms(ms);
+        hal_btn_wake_arm(0u);
+        mc_powersave_record(slept, hal_millis());
+    } else {
+        hal_sleep_wfe();
+    }
+#elif defined(ARCH_RV32)
+    if (g_frm_state != 0u || g_line_len != 0u) return;
+    if (!ps_on) {
+        hal_idle_sleep_ms(hal_ble_is_connected() ? 2u : 10u);
+        return;
+    }
+    if (busy) {
+        hal_idle_sleep_ms(2u);
+        return;
+    }
+    u32 *wifi_up = (u32 *)mc_weak_ptr(&g_c6_wifi_up);
+    if (wifi_up && *wifi_up != 0u) {
+        hal_idle_sleep_ms(5u);
+        return;
+    }
+    u32 *ble_up = (u32 *)mc_weak_ptr(&g_c6_ble_up);
+    if (ble_up && *ble_up != 0u) {
+        u32 slept = hal_idle_sleep_ms(hal_ble_is_connected() ? 15u : 100u);
+        if (slept > 0u) mc_powersave_record(slept, hal_millis());
+        return;
+    }
+    u32 dur = hal_usb_host_active() ? 250u : 1000u;
+    hal_cpu_set_xtal20();
+    u32 slept = hal_idle_sleep_ms(dur);
+    hal_cpu_set_pll160();
+    if (slept > 0u) mc_powersave_record(slept, hal_millis());
+#else /* ARCH_XTENSA */
+    if (!busy) {
+        if (g_ui_st[4] != 0u || g_ui_st[6] != 0u) busy = 1u; /* is_down / clicks */
+        u32 (*wifi_awake)(void) = (u32 (*)(void))mc_weak_ptr(mc_wifi_rt_is_awake);
+        if (wifi_awake && wifi_awake() != 0u) busy = 1u;
+    }
+    if (!ps_on || busy) {
+        hal_idle_ms(hal_ble_is_connected() ? 2u : 8u);
+        return;
+    }
+    u32 *ble_run = (u32 *)mc_weak_ptr(&g_s3_ble_running);
+    if (ble_run && *ble_run != 0u) {
+        u32 slept = hal_idle_sleep_ms(hal_ble_is_connected() ? 15u : 100u);
+        if (slept > 0u) mc_powersave_record(slept, hal_millis());
+        return;
+    }
+    u32 dur = hal_usb_host_active() ? 250u : ((now_ms < 120000u) ? 1000u : 2000u);
+    hal_cpu_set_xtal10();
+    u32 slept = hal_idle_sleep_ms(dur);
+    hal_cpu_set_xtal40();
+    if (slept > 0u) mc_powersave_record(slept, hal_millis());
+#endif
+}
+
+/* ============================================================================
+ * Boot Initialization Helpers (per-ISA Storage / Trial Rollback / BLE Start)
+ * ============================================================================ */
+#if defined(ARCH_ARM)
+static u32 arm_trial_sector(u8 board_id) {
+    if (board_id == BOARD_T096 || board_id == BOARD_MESHPOCKET) return 0x00090000u;
+    if (board_id == BOARD_TECHO) return 0x01008000u;
+    return 0x000E2000u;
+}
+
+static void comp_boot_init(void) {
+    memset(&g_node_state, 0, sizeof(g_node_state));
+
+    u8 bid = board_config[BCFG_BOARD_ID];
+    g_node_state.board_id = bid;
+    g_node_state.role = MC_ADV_TYPE_CHAT;
+    g_node_state.max_hops = 64u;
+    g_node_state.tx_delay_factor = 10u;
+    g_node_state.rtc_sec = 1700000000u;
+    g_unix_ms = sec_to_ms64(g_node_state.rtc_sec);
+
+    g_node_state.radio.freq_hz = DEFAULT_FREQ_HZ;
+    g_node_state.radio.bw_hz = DEFAULT_BW_HZ;
+    g_node_state.radio.sf = DEFAULT_SF;
+    g_node_state.radio.cr = DEFAULT_CR;
+    g_node_state.radio.tx_power = (i8)board_config[BCFG_TX_POWER];
+    g_node_state.radio.flags = board_config[BCFG_RADIO_FLAGS];
+    g_node_state.radio.preamble_len = 32u;
+    g_node_state.radio.sync_word_hi = 0x14u;
+    g_node_state.radio.sync_word_lo = 0x24u;
+
+    const char *def_name = (bid == BOARD_T096) ? "ommesh-T096" : "MeshCore-Comp";
+    comp_strlcpy(g_node_state.node_name, def_name, sizeof(g_node_state.node_name));
+
+    hal_serial_init();
+
+    /* Configure FlashOps base from board_config[48] */
+    u32 flash_base = mc_rd_le32(board_config + BCFG_FLASH_ADDR);
+    mc_wr_le32(g_app_flash_ops + 16u, flash_base);
+
+    /* Clear residual meshcore-rs installer RECORD page */
+    u32 rec_addr = 0x000D9000u;
+    if (bid == BOARD_T096 || bid == BOARD_MESHPOCKET) rec_addr = 0x0008F000u;
+    else if (bid == BOARD_TECHO) rec_addr = 0u;
+    if (rec_addr != 0u) {
+        u8 tmp4[4];
+        _app_fl_read(NULL, rec_addr, tmp4, 4u);
+        if (mc_rd_le32(tmp4) != 0xFFFFFFFFu) {
+            _app_fl_erase(NULL, rec_addr, OTA_SECTOR_SIZE);
+        }
+    }
+
+    /* Check flash Blob::OtaTrial (3-boot rollback FSM #29) */
+    u32 trial_sec = arm_trial_sector(bid);
+    u32 rb_hit = 0u;
+    i32 tlen = mc_storage_load_pair_safe((const FlashOps *)g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, 256u);
+    if (tlen >= 1 && g_plan_buf[0] != 0xFFu) {
+        if (g_plan_buf[0] >= 3u) {
+            g_trial_boot = 2u;
+            rb_hit = 1u;
+        } else {
+            g_plan_buf[0]++;
+            u32 wlen = (tlen < 3) ? 3u : (u32)tlen;
+            mc_storage_save_pair_safe(g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, wlen);
+            g_fw_st[0] = 1u;
+        }
+    }
+    if (!rb_hit) {
+        g_trial_boot = mc_fwstate_boot_trial(g_fw_st);
+    }
+    if (g_trial_boot == 2u) {
+        mc_crash_record(NULL, CRASH_OTA_ROLLBACK, (u32)(uintptr_t)&comp_boot_init, 0u, 0u, 0u, 0u);
+    }
+    u32 clen = mc_crash_format(NULL, g_frm_out, 128u);
+    if (clen > 0u) hal_serial_write(g_frm_out, clen);
+
+    mc_ota_init(g_ota_sess, &g_app_ota_vt, (void *)(uintptr_t)board_config);
+
+    u16 eu = mc_region_transport_code((const u8 *)"#Europe", 7u);
+    mc_wr_le16(g_rtbl + 8u, eu);
+    mc_wr_le32(g_rtbl, 1u);
+    mc_ack_table_init(NULL);
+
+    /* Load MCRS CompBlob + MCLG contacts */
+    u32 loaded = mc_companion_load_mcrs_flash(&g_node_state, (const FlashOps *)g_app_flash_ops, g_plan_buf, &g_fem_lna_en);
+    g_comp_ota_policy.board_id = g_ota_sess[58];
+    *(const void **)(g_ota_sess + 8u) = &g_comp_ota_policy;
+    g_unix_ms = sec_to_ms64(g_node_state.rtc_sec);
+
+    if (loaded != 1u) {
+        u8 id_buf[96];
+        if (mc_log_read_latest(g_app_flash_ops, id_buf, 96u) == 96) {
+            memcpy(g_node_state.pub_key, id_buf, 32u);
+            memcpy(g_node_state.prv_key, id_buf + 32u, 64u);
+        } else {
+            if (mc_lfs_read_upstream_key((const u8 *)(uintptr_t)LFS_UPSTREAM_ADDR,
+                                         LFS_UPSTREAM_SIZE,
+                                         g_node_state.pub_key, g_node_state.prv_key) != 1u) {
+                u8 seed[MC_SEED_SIZE];
+                hal_rng_fill(seed, MC_SEED_SIZE);
+                mc_ed25519_from_seed(seed, g_node_state.prv_key, g_node_state.pub_key);
+            }
+            memcpy(id_buf, g_node_state.pub_key, 32u);
+            memcpy(id_buf + 32u, g_node_state.prv_key, 64u);
+            if (flash_base != 0u && *(const volatile u32 *)(uintptr_t)flash_base == 0xFFFFFFFFu) {
+                mc_storage_save_pair_safe(g_app_flash_ops, flash_base + 8192u, flash_base + 12288u, id_buf, 96u);
+                mc_log_append_safe(g_app_flash_ops, g_log_st, id_buf, 96u);
+            }
+        }
+    }
+
+    comp_mcui_load();
+
+    /* Start SoftDevice S140 BLE (skip in QEMU sim) */
+    if (g_nrf_sim_flash_ptr == 0u) {
+        i32 bl = mc_storage_load_pair_safe((const FlashOps *)g_app_flash_ops, BLE_BONDS_FLASH_A, BLE_BONDS_FLASH_B, g_plan_buf, 256u);
+        if (bl >= 50) {
+            if (bl > 200) bl = 200;
+            g_comp_bonds_len = (u32)bl;
+            memcpy(g_comp_bonds_buf, g_plan_buf, (u32)bl);
+        }
+        u32 pin = g_comp_ble_pin;
+        if (pin == 0u && bid == BOARD_PROMICRO) pin = 123456u;
+        sd_ble_start(g_node_state.node_name, pin, g_comp_bonds_buf, g_comp_bonds_len, 0u);
+    }
+
+    /* Init BLE ATT/SMP tunnel host + TRNG PRNG seed */
+    u8 rnd[8];
+    hal_rng_fill(rnd, 8u);
+    mc_ble_init(&g_ble_host, g_node_state.pub_key, mc_umod32(mc_rd_le32(rnd), 1000000u));
+    hal_rng_fill((u8 *)&g_ble_host.prng_state, 4u);
+    if (g_ble_host.prng_state == 0u) g_ble_host.prng_state = 1u;
+    mc_ble_find_bond(&g_ble_host, 1u, g_node_state.pub_key);
+
+    comp_sample_telemetry(1u);
+    hal_display_init();
+    void (*sinit)(NodeState *) = (void (*)(NodeState *))mc_weak_ptr(hal_sensors_init);
+    if (sinit) sinit(&g_node_state);
+    hal_display_status((const u8 *)"ommesh-fw 1", 11u);
+
+    if (g_nrf_sim_flash_ptr == 0u && board_config[BCFG_DISP_TYPE] != 0u && board_config[BCFG_BTN_PIN] != 0xFFu) {
+        g_ui_ota_prompt_en = 1u;
+    }
+    g_comp_screen_dirty = 1u;
+    comp_refresh_ui(hal_millis());
+
+    if (radio_init_hw(&g_node_state.radio) == 0u && g_trial_boot == 1u) {
+        mc_fwstate_confirm(g_fw_st);
+        i32 tl = mc_storage_load_pair_safe((const FlashOps *)g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, 256u);
+        if (tl < 3) {
+            g_plan_buf[1] = 0u;
+            g_plan_buf[2] = 0u;
+            tl = 3;
+        }
+        g_plan_buf[0] = 0xFFu;
+        mc_storage_save_pair_safe(g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, (u32)tl);
+    }
+    radio_set_rx_hw();
+
+    u32 now = hal_millis();
+    g_last_sec_ms = now;
+    g_last_batt_ms = now;
+    mc_powersave_init(now);
+}
+
+#else /* ARCH_RV32 or ARCH_XTENSA */
+
+static void comp_esp_start_ble(void) {
+    u32 blen = 0u;
+    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0xA000u) {
+        i32 n = mc_storage_load_pair_safe(&g_esp_flash_ops,
+                                          g_esp_comp_base + 0x8000u,
+                                          g_esp_comp_base + 0x9000u,
+                                          g_ble_bonds_buf, 200u);
+        if (n >= 50) {
+            if (n > 200) n = 200;
+            blen = (u32)n;
+        }
+    }
+    u32 pin = g_comp_ble_pin;
+    if (pin == 0u) pin = 123456u;
+    g_ble_last_pin = pin;
+
+    const u8 *nm = (g_comp_ble_name[0] != 0u) ? g_comp_ble_name : g_node_state.node_name;
+    comp_strlcpy(g_ble_last_name, (const char *)nm, sizeof(g_ble_last_name));
+    hal_ble_start(g_node_state.node_name, pin, blen ? g_ble_bonds_buf : NULL, blen, 0u);
+}
+
+static void comp_boot_init(void) {
+    memset(&g_node_state, 0, sizeof(g_node_state));
+
+#if defined(ARCH_RV32)
+    comp_strlcpy(g_node_state.node_name, "XIAO-C6-Comp", sizeof(g_node_state.node_name));
+    g_node_state.board_id = BOARD_XIAO_C6;
+    g_node_state.radio.tx_power = 22;
+    g_node_state.radio.flags = 0x01u;
+    g_node_state.radio.sync_word_hi = 0x12u;
+    g_node_state.radio.sync_word_lo = 0x00u;
+    g_node_state.tx_delay_factor = 10u;
+#else /* ARCH_XTENSA */
+    const char *bname = *(const char * const *)(g_board_cfg + BCFG_OFF_NAME_PTR);
+    comp_strlcpy(g_node_state.node_name, bname ? bname : "ESP32S3-Comp", sizeof(g_node_state.node_name));
+    g_node_state.board_id = g_board_cfg[BCFG_OFF_BOARD_ID];
+    g_node_state.radio.tx_power = (i8)g_board_cfg[BCFG_OFF_TX_DBM];
+    g_node_state.radio.flags = g_board_cfg[BCFG_OFF_RADIO_FLAGS];
+    g_node_state.radio.sync_word_hi = 0x14u;
+    g_node_state.radio.sync_word_lo = 0x24u;
+#endif
+    g_node_state.radio.freq_hz = DEFAULT_FREQ_HZ;
+    g_node_state.radio.bw_hz = DEFAULT_BW_HZ;
+    g_node_state.radio.sf = DEFAULT_SF;
+    g_node_state.radio.cr = DEFAULT_CR;
+    g_node_state.radio.preamble_len = 32u;
+    g_node_state.role = MC_ADV_TYPE_CHAT;
+    g_node_state.max_hops = RPTR_MAX_FLOOD_HOPS;
+    g_node_state.rtc_sec = 1735689600u;
+    g_unix_ms = sec_to_ms64(g_node_state.rtc_sec);
+
+    /* Trial rollback FSM + ESP32 otadata init */
+    hal_esp_ota_init();
+    if (hal_esp_ota_boot_trial() == 2u) {
+#if defined(ARCH_RV32)
+        mc_crash_record(g_crash_log, CRASH_OTA_ROLLBACK, 0u, 0u, 2u);
+#else
+        mc_crash_record(g_crash_log, CRASH_OTA_ROLLBACK, 0u, 0u, 2u, 1u);
+#endif
+    }
+
+#if defined(ARCH_RV32)
+    if (mc_storage_load_pair_safe(&g_app_flash_ops, 0x0000u, 0x1000u, g_fw_st, 16u) <= 0) {
+        g_fw_st[0] = 0xFFu;
+    }
+    g_boot_act = mc_fwstate_boot_trial(g_fw_st);
+    if (g_boot_act == 2u) {
+        mc_crash_record(g_crash_log, CRASH_OTA_ROLLBACK, 0u, 0u, 2u);
+    }
+    mc_storage_save_pair_safe(&g_app_flash_ops, 0x0000u, 0x1000u, g_fw_st, 16u);
+    mc_crash_format(g_crash_log, g_frm_out, 256u);
+
+    mc_ota_init(g_ota_sess, &g_esp_ota_vt, NULL);
+    g_ota_sess[145] = MCRS_ROLE_COMPANION;
+#else
+    mc_fwstate_boot_trial(g_fw_st);
+    mc_crash_record(g_crash_log, 8u, 0u, 0u, 1u, 28u);
+    mc_ota_init(g_ota_sess, &g_esp_ota_vt, NULL);
+    g_ota_sess[25] = MCRS_ROLE_COMPANION;
+#endif
+
+    /* Load MCRS blobs + MCLG contacts from companion partition */
+#if defined(ARCH_RV32)
+    u32 loaded = mc_companion_load_mcrs_flash(&g_node_state, &g_esp_flash_ops,
+                                              g_esp_comp_base, g_esp_comp_size, g_app_ota_slot);
+#else
+    u32 loaded = mc_companion_load_mcrs_flash(&g_node_state, &g_esp_flash_ops,
+                                              g_esp_comp_base, g_esp_comp_size, g_nvm_stage);
+#endif
+    comp_mcui_load();
+
+    if (loaded != 0u) {
+#if defined(ARCH_RV32)
+        memcpy(g_ota_sess + 128u, &g_comp_ota_policy, 16u);
+#else
+        memcpy(g_ota_sess + 8u, &g_comp_ota_policy, 16u);
+#endif
+    } else {
+        u32 migrated = 0u;
+#if defined(ARCH_RV32)
+        migrated = mc_lfs_read_upstream_key(g_app_nvm_flash, NVM_ARENA_SIZE,
+                                            g_node_state.pub_key, g_node_state.prv_key);
+#else
+        if (g_esp_sim_flash_ptr == 0u) {
+            migrated = mc_lfs_read_upstream_key((const u8 *)(uintptr_t)0x3C000020u, 1024u,
+                                                g_node_state.pub_key, g_node_state.prv_key);
+        }
+#endif
+        if (!migrated) {
+            u8 seed[MC_SEED_SIZE];
+            hal_rng_fill(seed, MC_SEED_SIZE);
+            mc_ed25519_from_seed(seed, g_node_state.prv_key, g_node_state.pub_key);
+        }
+    }
+
+    /* Sample initial telemetry + I2C sensors + radio init */
+    g_node_state.batt_mv = (u16)hal_read_batt_mv();
+    i32 t0 = hal_read_temp_dC();
+    if (t0 != (i32)MC_TEMP_INVALID) {
+        g_node_state.temp_dc = (i16)t0;
+        g_node_state.temp_valid = 1u;
+    }
+    void (*sinit)(NodeState *) = (void (*)(NodeState *))mc_weak_ptr(hal_sensors_init);
+    if (sinit) sinit(&g_node_state);
+    radio_init_hw(&g_node_state.radio);
+
+    /* Init BLE tunnel host + TRNG seed + logs + UI */
+#if defined(ARCH_RV32)
+    u8 addr[6];
+    memcpy(addr, g_node_state.pub_key, 6u);
+    addr[5] |= 0xC0u;
+    u8 r4[4];
+    hal_rng_fill(r4, 4u);
+    mc_ble_init(&g_ble_host, addr, mc_umod32(mc_rd_le32(r4), 1000000u));
+    hal_rng_fill((u8 *)&g_ble_host.prng_state, 8u);
+    g_ble_host.prng_state |= 1u;
+    hal_rng_fill(g_ble_host.local_irk, 16u);
+
+    mc_ack_table_init(g_ack_table);
+    mc_flood_guard_init(g_flood_guard);
+    mc_wr_le32(g_log_st + 0u, 0x2000u);
+    mc_wr_le32(g_log_st + 4u, 0x4000u);
+    mc_log_append_safe(g_log_st, &g_app_flash_ops, g_node_state.pub_key, MC_PUB_KEY_SIZE);
+
+    if (g_boot_act == 1u) {
+        mc_fwstate_confirm(g_fw_st);
+        mc_storage_save_pair_safe(&g_app_flash_ops, 0x0000u, 0x1000u, g_fw_st, 16u);
+    }
+    hal_esp_ota_confirm();
+
+    mc_wr_le32(g_ui_st + 8u, UI_SCREEN_TIMEOUT_MS);
+    mc_wr_le32(g_ui_st + 12u, UI_SCREEN_TIMEOUT_MS);
+    g_ui_st[22] = 7u; /* UI_PAGE_CNT */
+    g_ui_st[23] = MC_ADV_TYPE_CHAT;
+    comp_refresh_ui(0u);
+#else /* ARCH_XTENSA */
+    app_nvm_erase(g_nvm_stage, 0u, NVM_STAGE_SIZE);
+    mc_storage_save_pair_safe(&g_app_flash_ops, 0u, 4096u, g_node_state.prv_key, 96u);
+    mc_wr_le32(g_log_st + 0u, 0u);
+    mc_wr_le32(g_log_st + 4u, 4096u);
+    mc_log_append_safe(&g_app_flash_ops, g_log_st, g_node_state.pub_key, MC_PUB_KEY_SIZE);
+
+    mc_ble_init(&g_ble_host, g_node_state.pub_key, 123456u);
+    hal_rng_fill((u8 *)&g_ble_host.prng_state, 4u);
+    if (g_ble_host.prng_state == 0u) g_ble_host.prng_state = 0x5A3C9617u;
+
+    if (g_esp_sim_flash_ptr == 0u && g_board_cfg[BCFG_OFF_DISPLAY_TYPE] != 0u
+        && g_board_cfg[BCFG_OFF_BTN] != 0xFFu) {
+        g_ui_ota_prompt_en = 1u;
+    }
+    mc_wr_le32(g_ui_st + 16u, 7u); /* page_count */
+    mc_wr_le32(g_ui_st + 32u, 1u); /* role = Companion */
+    mc_wr_le32(g_ui_st + 40u, g_node_state.batt_mv);
+    g_comp_screen_dirty = 1u;
+    comp_refresh_ui(0u);
+    mc_fwstate_confirm(g_fw_st);
+    hal_esp_ota_confirm();
+#endif
+
+    comp_esp_start_ble();
+    u32 now = hal_millis();
+    g_last_sec_ms = now;
+    mc_powersave_init(now);
+}
+#endif
+
+/* ============================================================================
+ * app_main — Companion Application Entrypoint
+ * ============================================================================ */
+void app_main(void) {
+    comp_boot_init();
+
+    for (;;) {
+#if defined(ARCH_ARM)
+        hal_wdt_feed();
+        hal_usbd_poll();
+#elif defined(ARCH_XTENSA)
+        hal_wdt_feed();
+#endif
+        u32 now_ms = hal_millis();
+        g_node_state.uptime_ms = now_ms;
+
+#if !defined(ARCH_ARM)
+        mc_wifi_rt_poll(now_ms);
+#endif
+        comp_poll_ble(now_ms);
+        comp_mcui_poll_save();
+
+        /* Stream next CMD_GET_CONTACTS iterator frame (paced to BLE TX room) */
+#if defined(ARCH_ARM)
+        if (g_comp_reply_link == 0u || sd_ble_tx_has_room() != 0u) {
+            u32 n = mc_companion_poll_iter_frame(g_frm_out);
+            if (n > 0u) comp_send_reply(g_frm_out, n);
+        }
+#else
+        if (hal_ble_is_connected() == 0u || hal_ble_tx_has_room() != 0u) {
+            u32 n = mc_companion_poll_iter_frame(g_frm_out);
+            if (n > 0u) comp_send_push(g_frm_out, n);
+        }
+#endif
+
+        comp_poll_button(now_ms);
+
+        /* 1 Hz RTC / GPS / Telemetry / UI Tick */
+        while ((now_ms - g_last_sec_ms) >= 1000u) {
+            g_last_sec_ms += 1000u;
+            g_node_state.rtc_sec++;
+            g_unix_ms += 1000u;
+#if defined(ARCH_ARM)
+            if ((now_ms - g_last_batt_ms) >= BATT_POLL_INTERVAL_MS) {
+                g_last_batt_ms = now_ms;
+                comp_sample_telemetry(1u);
+            }
+            if (g_ui_gps_valid != 0xFFu) {
+                u32 utc = mc_gps_get_fresh_utc(g_gps_st, now_ms);
+                if (utc != 0u) {
+                    g_ui_gps_valid = 1u;
+                    g_node_state.rtc_sec = utc;
+                    mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
+                    g_node_state.lat_udeg = (i32)mc_rd_le32(g_gps_st + 0u);
+                    g_node_state.lon_udeg = (i32)mc_rd_le32(g_gps_st + 4u);
+                } else {
+                    g_ui_gps_valid = 0u;
+                }
+            }
+            comp_refresh_ui(now_ms);
+#elif defined(ARCH_RV32)
+            comp_sample_telemetry(mc_umod32(g_node_state.rtc_sec, 60u) == 0u);
+            comp_refresh_ui(now_ms);
+#endif
+        }
+
+#if defined(ARCH_XTENSA)
+        if ((now_ms - g_last_tel_ms) >= BATT_POLL_INTERVAL_MS) {
+            g_last_tel_ms = now_ms;
+            comp_sample_telemetry(1u);
+        }
+#endif
+
+        /* Poll LoRa Radio RX & USB Serial */
+        comp_poll_radio_rx(now_ms);
+        comp_poll_serial(now_ms);
+
+        /* Poll Companion OTA check, TimeSync auto-request & pending flags */
+        mc_companion_ota_check_poll(&g_node_state);
+        if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u) {
+            if (mc_timesync_poll(&g_node_state, &g_comp_tx_pkt) != 0u) {
+                g_node_state.flags |= NODE_FLAG_TX_PENDING;
+            }
+        }
+        if (g_comp_ts_dirty != 0u || g_comp_screen_dirty != 0u) {
+            g_comp_ts_dirty = 0u;
+            comp_refresh_ui(now_ms);
+        }
+        if (g_node_state.flags & NODE_FLAG_RADIO_DIRTY) {
+            g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_RADIO_DIRTY);
+            radio_init_hw(&g_node_state.radio);
+            radio_set_rx_hw();
+        }
+        comp_flush_pending_tx();
+        comp_send_advert();
+
+#if !defined(ARCH_ARM)
+        if (g_esp_ota_reboot_req != 0u) {
+            g_esp_ota_reboot_req = 0u;
+            if (g_esp_sim_flash_ptr == 0u) {
+                hal_delay_ms(100u);
+                hal_reboot();
+            }
+        }
+#endif
+        if (g_node_state.flags & NODE_FLAG_REBOOT) {
+#if defined(ARCH_ARM)
+            sd_ble_stop();
+#else
+            hal_delay_ms(50u);
+#endif
+            hal_reboot();
+        }
+
+        comp_idle_sleep(now_ms);
+    }
+}

@@ -259,7 +259,7 @@ extern void mc_timesync_set_mode(u32 mode) __attribute__((weak));
 extern u32  mc_timesync_get_clock_state(void) __attribute__((weak));
 extern void mc_timesync_set_key(const u8 *key32) __attribute__((weak));
 extern void mc_timesync_learn_pub(const u8 *pub32, u8 adv_type) __attribute__((weak));
-extern u32  mc_ota_handle_req(void *sess, u32 req_type, const u8 *req, u32 req_len, u8 *resp, u32 resp_cap) __attribute__((weak));
+extern u32  mc_ota_handle_req(void *sess, u8 req_type, const u8 *req, u32 req_len, u8 *resp, u32 resp_cap) __attribute__((weak));
 extern u32  hal_sensors_poll_lpp(u8 *out, u32 cap, u32 cur_len) __attribute__((weak));
 extern u32  mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) __attribute__((weak));
 extern u32  mc_flood_guard_peer_data(void *fg, const u8 *pub32, u32 ts, u32 app_id, const u8 *pay, u32 plen) __attribute__((weak));

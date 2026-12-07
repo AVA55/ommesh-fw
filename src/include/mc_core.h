@@ -165,6 +165,7 @@ void mc_ed25519_sign(const u8 *prv64, const u8 *pub32, const u8 *msg, u32 msg_le
 u32  mc_ed25519_verify(const u8 *pub32, const u8 *msg, u32 msg_len, const u8 *sig64);
 u32  mc_ed25519_key_exchange(const u8 *prv64, const u8 *other_pub32, u8 *shared32);
 void mc_ed25519_derive_pub(const u8 *prv64, u8 *pub32);
+void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
 
 /* Radio math */
 u32 mc_radio_airtime_ms(const RadioParams *cfg, u32 pkt_len);
