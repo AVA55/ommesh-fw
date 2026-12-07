@@ -723,7 +723,8 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
                             (u32 (*)(void *, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_mcrs_handle_cmd);
                         NodeState *nd = g_wifi_node_ptr ? g_wifi_node_ptr
                                                         : (NodeState *)mc_weak_ptr(&g_node_state);
-                        if (mcrs_fn && nd && flen >= 2u && g_wifi_comp_rx[4] == MCRS_SUB_INFO) {
+                        if (mcrs_fn && nd && flen >= 2u
+                            && (g_wifi_comp_rx[4] == MCRS_SUB_INFO || g_wifi_comp_rx[4] == MCRS_SUB_SCREEN)) {
                             u32 rlen = mcrs_fn(nd, g_wifi_comp_rx + 3u, flen, g_wifi_app_tx + 3u, 255u);
                             if (rlen > 0u) {
                                 g_wifi_app_tx[0] = COMP_FRAME_OUT;

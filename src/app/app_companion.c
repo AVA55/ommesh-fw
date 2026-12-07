@@ -53,6 +53,9 @@ extern void hal_serial_write(const u8 *buf, u32 len);
 extern i32  hal_serial_read_byte(void);
 extern void hal_reboot(void);
 extern void hal_sensors_init(NodeState *node) __attribute__((weak));
+extern i32  sx1262_get_rssi_inst(void) __attribute__((weak));
+extern i16  g_ui_noise_dbm __attribute__((weak));
+extern i16  g_ui_last_rssi __attribute__((weak));
 
 #if defined(ARCH_ARM)
 /* --- ARM Cortex-M4 (nRF52840) HAL & app_common --- */
@@ -669,6 +672,10 @@ static void comp_mcui_poll_save(void) {
 /* ============================================================================
  * Native BLE Config Sync & Poll
  * ============================================================================ */
+void app_ui_mark_dirty(void) {
+    comp_refresh_ui(hal_millis());
+}
+
 static void comp_sync_ble_cfg(void) {
 #if defined(ARCH_ARM)
     if (g_comp_pin_dirty != 0u) {
@@ -1104,6 +1111,10 @@ static void comp_poll_radio_rx(u32 now_ms) {
     u32 raw_len = (u32)n;
 
     mc_powersave_note_activity(now_ms, 1500u);
+    {
+        i16 *lr = (i16 *)mc_weak_ptr((void *)&g_ui_last_rssi);
+        if (lr && rssi != 0u) *lr = (i16)(-(i32)rssi);
+    }
 #if defined(ARCH_ARM)
     mc_noise_floor_update(g_nf_st, (i16)(-(i32)rssi));
 #endif
@@ -1788,10 +1799,28 @@ void app_main(void) {
                     g_ui_gps_valid = 0u;
                 }
             }
+            {
+                i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)sx1262_get_rssi_inst);
+                if (rssi_fn) {
+                    i32 inst = rssi_fn();
+                    if (inst < 0) mc_noise_floor_update(g_nf_st, (i16)inst);
+                }
+            }
             comp_refresh_ui(now_ms);
 #elif defined(ARCH_RV32)
             comp_sample_telemetry(mc_umod32(g_node_state.rtc_sec, 60u) == 0u);
             comp_refresh_ui(now_ms);
+#else
+            {
+                i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)sx1262_get_rssi_inst);
+                if (rssi_fn) {
+                    i32 inst = rssi_fn();
+                    if (inst < 0) {
+                        i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
+                        if (np) *np = (i16)(inst < -120 ? -120 : inst);
+                    }
+                }
+            }
 #endif
         }
 

@@ -32,7 +32,7 @@
 | `hal` | `rng_flash.S` | — | 1433 | 1920 |
 | `hal` | `sd/sd_ble_init.inc` | 758 | — | — |
 | `hal` | `sd/sd_ble_poll.inc` | 813 | — | — |
-| `hal` | `sd/sd_soc.inc` | 629 | — | — |
+| `hal` | `sd/sd_soc.inc` | 647 | — | — |
 | `hal` | `softdevice_svc.S` | 9 | — | — |
 | `hal` | `startup.S` | 195 | 208 | 412 |
 | `hal` | `twim_display.S` | 1291 | — | — |
@@ -253,7 +253,7 @@
 | `sd_flash_erase_sync` | func | `sd/sd_soc.inc:L561-L581` (21L) | — | — |
 | `sd_flash_page_erase` | func | `sd/sd_soc.inc:L286-L292` (7L) | — | — |
 | `sd_flash_write` | func | `sd/sd_soc.inc:L293-L299` (7L) | — | — |
-| `sd_flash_write_sync` | func | `sd/sd_soc.inc:L587-L627` (41L) | — | — |
+| `sd_flash_write_sync` | func | `sd/sd_soc.inc:L588-L645` (58L) | — | — |
 | `sd_is_enabled` | func | `sd/sd_soc.inc:L256-L260` (5L) | — | — |
 | `sd_power_system_off` | func | `sd/sd_soc.inc:L307-L313` (7L) | — | — |
 | `sd_rand_application_vector_get` | func | `sd/sd_soc.inc:L300-L306` (7L) | — | — |

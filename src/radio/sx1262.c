@@ -378,3 +378,10 @@ u32 sx1262_cad(void) {
     sx1262_set_rx();
     return ((irq & SX1262_IRQ_CAD_DONE) && !(irq & SX1262_IRQ_CAD_DETECTED)) ? 0u : 1u;
 }
+
+i32 sx1262_get_rssi_inst(void) {
+    u8 raw = 0u;
+    if (sx_cmd_read(SX1262_CMD_GET_RSSI_INST, 0, 0u, &raw, 1u) != 0u) return 0;
+    if (raw == 0u || raw == 0xFFu) return 0;
+    return -(i32)(raw >> 1);
+}

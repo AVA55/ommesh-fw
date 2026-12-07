@@ -25,6 +25,7 @@ __attribute__((weak)) extern Packet g_comp_tx_pkt;
 __attribute__((weak)) void mc_companion_apply_flood_scope(Packet *pkt);
 __attribute__((weak)) void mc_packet_hash(const Packet *pkt, u8 *out8);
 __attribute__((weak)) u32  mc_seen_check_add(SeenTable *tbl, const u8 *hash8);
+__attribute__((weak)) u32  mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 
 /* ============================================================================
  * 1. 32-Slot Expected ACK Table (8 primary + 24 overflow)
@@ -621,6 +622,19 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         }
         return 4u + ret * 7u;
 #endif
+    }
+
+    /* --- 0x70 0x05 SUB_SCREEN (remote UI state & live framebuffer dump) --- */
+    if (sub == MCRS_SUB_SCREEN) {
+        u32 (*scr_fn)(const NodeState *, const u8 *, u32, u8 *, u32) =
+            (u32 (*)(const NodeState *, const u8 *, u32, u8 *, u32))mc_weak_ptr((void *)mc_ui_handle_screen_bin);
+        if (scr_fn) {
+            u32 n = scr_fn(node, in, in_len, out, out_cap);
+            if (n > 0u) return n;
+        }
+        out[0] = RESP_CODE_ERR;
+        out[1] = MCRS_ERR_UNSUPPORTED;
+        return 2u;
     }
 
     out[0] = RESP_CODE_ERR;

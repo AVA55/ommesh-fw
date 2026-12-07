@@ -13,10 +13,14 @@
 static void *g_ui_last_st;
 static const NodeState *g_ui_last_node;
 static u32 g_ui_last_ms;
+static u32 g_ui_ota_err_since_ms;
 #if defined(ARCH_RV32)
 static u32 g_rv_last_press_ms;
 #endif
 __attribute__((weak)) u32 g_ui_msg_seen;
+i16 g_ui_noise_dbm;
+i16 g_ui_last_rssi;
+__attribute__((weak)) extern void app_ui_mark_dirty(void);
 
 #if defined(ARCH_ARM)
 typedef struct {
@@ -1136,6 +1140,21 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
 
     u8 *os_p = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
     u32 ota_state = os_p ? (u32)(*os_p) : 0u;
+    /* Auto-clear transient OTA_UI_ERROR overlay after 15 s so screen never stays stuck */
+    if (ota_state == OTA_UI_ERROR) {
+        if (g_ui_ota_err_since_ms == 0u) {
+            g_ui_ota_err_since_ms = now_ms ? now_ms : 1u;
+        } else if (now_ms != 0u && (u32)(now_ms - g_ui_ota_err_since_ms) >= 15000u) {
+            u32 *os32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_state);
+            u32 *er32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_err);
+            if (os32) *os32 = OTA_UI_IDLE;
+            if (er32) *er32 = 0u;
+            g_ui_ota_err_since_ms = 0u;
+            ota_state = OTA_UI_IDLE;
+        }
+    } else {
+        g_ui_ota_err_since_ms = 0u;
+    }
     if (ota_state == OTA_UI_PROMPT) {
         u8 *dec_p = (u8 *)mc_weak_ptr((void *)&g_ui_ota_decision);
         if (dec_p && *dec_p == OTA_DECISION_ACCEPT) ota_state = OTA_UI_RECEIVING;
@@ -1338,6 +1357,148 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
 u32 mc_ui_render_last_band(u32 mode, u32 band_y0, u32 band_h, u8 *buf) {
     u32 mab = (mode & 0xFFu) | ((band_y0 & 0xFFFu) << 8) | ((band_h & 0xFFFu) << 20);
     return mc_ui_render_surface(g_ui_last_st, g_ui_last_node, g_ui_last_ms, buf, mab);
+}
+
+void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
+    memset(out, 0, sizeof(*out));
+    const NodeState *nd = node ? node : g_ui_last_node;
+    void *ui = g_ui_last_st;
+    u32 now_ms = nd ? nd->uptime_ms : g_ui_last_ms;
+    if (now_ms == 0u) now_ms = g_ui_last_ms;
+    out->now_ms = now_ms;
+
+    u32 is_comp = (nd && nd->role == MC_ADV_TYPE_CHAT) ? 1u : 0u;
+    u32 pcnt = is_comp ? UI_COMP_PAGES : UI_RPTR_PAGES;
+    out->is_comp  = (u8)is_comp;
+    out->page_cnt = (u8)pcnt;
+
+    const u8  *os_p  = (const u8  *)mc_weak_ptr((void *)&g_ui_ota_state);
+    const u32 *er_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_err);
+    const u32 *dn_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_done);
+    const u32 *tt_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_total);
+    const u8  *ck_p  = (const u8  *)mc_weak_ptr((void *)&g_ui_ota_chk);
+    const u32 *pa_p  = (const u32 *)mc_weak_ptr((void *)&g_ui_ble_pin_active);
+    u32 ota_st = os_p ? (u32)(*os_p) : 0u;
+    u32 pin_act = (pa_p && *pa_p != 0u) ? 1u : 0u;
+
+    out->ota_state = (u8)ota_st;
+    out->ota_err   = er_p ? (u8)(*er_p) : 0u;
+    out->ota_chk   = ck_p ? *ck_p : 0u;
+    out->ota_done  = dn_p ? *dn_p : 0u;
+    out->ota_total = tt_p ? *tt_p : 0u;
+    out->pin_act   = (u8)pin_act;
+
+    u32 page = 0u;
+    u32 on = 1u;
+    if (ui) {
+        out->has_st  = 1u;
+        out->ui_mode = ui_get_mode(ui);
+        out->unread  = ui_get_unread(ui);
+        page         = ui_get_page(ui);
+        if (!pin_act && ota_st == OTA_UI_IDLE) {
+            if (out->ui_mode == UI_MODE_OFF) {
+                on = 0u;
+            } else if (out->ui_mode == UI_MODE_MANUAL) {
+                u32 lit = ui_get_lit(ui);
+                if (ui_get_manoff(ui) || (lit != 0u && now_ms >= lit)) on = 0u;
+            } else {
+                if (now_ms >= ui_get_lit(ui)) on = 0u;
+            }
+        }
+    }
+    if (pin_act) page = UI_PAGE_BLE_PIN;
+    else if (ota_st == OTA_UI_PROMPT) page = UI_PAGE_OTA_PROMPT;
+    else if (ota_st != OTA_UI_IDLE || (ui && ui_get_alert(ui) == 0xFEu)) page = UI_PAGE_OTA_STATUS;
+    else if (page >= pcnt) page = 0u;
+
+    out->page      = (u8)page;
+    out->screen_on = (u8)on;
+}
+
+u32 mc_ui_remote_render_band(const NodeState *node, u32 mode, u32 band_y0, u32 band_h, u8 *buf) {
+    const NodeState *nd = node ? node : g_ui_last_node;
+    if (!nd || !buf) return 0u;
+    u8 tmp_st[48];
+    void *ui = g_ui_last_st;
+    u32 now_ms = nd->uptime_ms ? nd->uptime_ms : g_ui_last_ms;
+    u32 saved_lit = 0u;
+    u8  saved_mo  = 0u;
+    u8  saved_md  = 0u;
+    if (!ui) {
+        memset(tmp_st, 0, sizeof(tmp_st));
+        ui = tmp_st;
+        ui_set_lit(ui, now_ms + UI_DEFAULT_TIMEOUT_MS);
+    } else {
+        /* Temporarily force-lit during remote snapshot without mutating live sleep timer */
+        saved_lit = ui_get_lit(ui);
+        saved_mo  = ui_get_manoff(ui);
+        saved_md  = ui_get_mode(ui);
+        if (saved_md == UI_MODE_OFF) {
+            /* Leave mode temporarily auto for capture */
+#if defined(ARCH_ARM)
+            ((UiStateArm *)ui)->mode = UI_MODE_AUTO;
+#elif defined(ARCH_RV32)
+            ((UiStateRv32 *)ui)->screen_mode = UI_MODE_AUTO;
+#else
+            ((UiStateXt *)ui)->screen_mode = UI_MODE_AUTO;
+#endif
+        }
+        ui_set_manoff(ui, 0u);
+        ui_set_lit(ui, now_ms + UI_DEFAULT_TIMEOUT_MS);
+    }
+    u32 mab = (mode & 0xFFu) | ((band_y0 & 0xFFFu) << 8) | ((band_h & 0xFFFu) << 20);
+    u32 r = mc_ui_render_surface(ui, nd, now_ms, buf, mab);
+    if (ui == g_ui_last_st) {
+#if defined(ARCH_ARM)
+        ((UiStateArm *)ui)->mode = saved_md;
+#elif defined(ARCH_RV32)
+        ((UiStateRv32 *)ui)->screen_mode = saved_md;
+#else
+        ((UiStateXt *)ui)->screen_mode = saved_md;
+#endif
+        ui_set_manoff(ui, saved_mo);
+        ui_set_lit(ui, saved_lit);
+    }
+    return r;
+}
+
+void mc_ui_remote_ctl_action(const NodeState *node, u32 action, u32 arg) {
+    void *ui = g_ui_last_st;
+    const NodeState *nd = node ? node : g_ui_last_node;
+    u32 now_ms = nd ? nd->uptime_ms : g_ui_last_ms;
+    u32 is_comp = (nd && nd->role == MC_ADV_TYPE_CHAT) ? 1u : 0u;
+    u32 pcnt = is_comp ? UI_COMP_PAGES : UI_RPTR_PAGES;
+
+    if (action == 3u) { /* clear OTA error/overlay */
+        u32 *os32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_state);
+        u32 *er32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_err);
+        u32 *dc32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_decision);
+        if (os32) *os32 = OTA_UI_IDLE;
+        if (er32) *er32 = 0u;
+        if (dc32) *dc32 = 0u;
+        g_ui_ota_err_since_ms = 0u;
+    }
+    if (ui) {
+        u32 timeout = ui_get_timeout(ui);
+        if (action == 1u) { /* next page */
+            u8 p = (u8)(ui_get_page(ui) + 1u);
+            if (p >= pcnt) p = 0u;
+            ui_set_page(ui, p);
+        } else if (action == 2u) { /* prev page */
+            u8 cur = ui_get_page(ui);
+            u8 p = (u8)((cur == 0u) ? (pcnt - 1u) : (cur - 1u));
+            ui_set_page(ui, p);
+        } else if (action == 4u && arg < pcnt) { /* set page */
+            ui_set_page(ui, (u8)arg);
+        }
+        /* Wake display so physical screen reflects remote action */
+        ui_set_manoff(ui, 0u);
+        ui_set_waking(ui, 0u);
+        ui_set_lit(ui, now_ms + timeout);
+        ui_set_last_press(ui, now_ms);
+    }
+    void (*dirty_fn)(void) = (void (*)(void))mc_weak_ptr((void *)app_ui_mark_dirty);
+    if (dirty_fn) dirty_fn();
 }
 
 #if defined(ARCH_RV32)

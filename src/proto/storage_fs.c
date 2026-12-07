@@ -891,6 +891,13 @@ typedef struct {
     u32 rejected;
 } NoiseFloorArm;
 
+__attribute__((weak)) extern i16 g_ui_noise_dbm;
+
+static void nf_publish_ui(i32 floor_dbm) {
+    i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
+    if (np && floor_dbm < 0 && floor_dbm >= -140) *np = (i16)floor_dbm;
+}
+
 u32 mc_noise_floor_update(void *nf_ptr, i16 rssi_dbm) {
     NoiseFloorArm *nf = (NoiseFloorArm *)nf_ptr;
     i32 rssi = (i32)rssi_dbm;
@@ -906,6 +913,9 @@ u32 mc_noise_floor_update(void *nf_ptr, i16 rssi_dbm) {
     }
     nf->sum += rssi;
     nf->samples++;
+    if (nf->state == 0u && nf->floor == 0 && rssi < 0) {
+        nf_publish_ui(rssi < -120 ? -120 : rssi);
+    }
     if (nf->samples < 64u) return 0;
 
     i32 sum = nf->sum;
@@ -918,6 +928,7 @@ u32 mc_noise_floor_update(void *nf_ptr, i16 rssi_dbm) {
     if (avg < -120) avg = -120;
     nf->floor = (i16)avg;
     nf->state = 1u;
+    nf_publish_ui(avg);
     return 1;
 }
 #elif defined(ARCH_RV32)
@@ -929,6 +940,13 @@ typedef struct {
     u8  open;
     u8  _pad[6];
 } NoiseFloorRv32;
+
+__attribute__((weak)) extern i16 g_ui_noise_dbm;
+
+static void nf_publish_ui(i32 floor_dbm) {
+    i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
+    if (np && floor_dbm < 0 && floor_dbm >= -140) *np = (i16)floor_dbm;
+}
 
 i32 mc_noise_floor_update(void *nf_ptr, i32 rssi_sample) {
     NoiseFloorRv32 *nf = (NoiseFloorRv32 *)nf_ptr;
@@ -943,6 +961,7 @@ i32 mc_noise_floor_update(void *nf_ptr, i32 rssi_sample) {
         nf->ewma_x256 = s << 8;
         nf->initialized = 1;
         nf->open = 0;
+        nf_publish_ui(s);
         return s;
     }
     if (nf->open) {
@@ -950,6 +969,7 @@ i32 mc_noise_floor_update(void *nf_ptr, i32 rssi_sample) {
         nf->rejects = 0;
         nf->ewma_x256 = s << 8;
         nf->open = 0;
+        nf_publish_ui(s);
         return s;
     }
     if (s >= (i32)nf->floor + 14) {
@@ -965,6 +985,7 @@ i32 mc_noise_floor_update(void *nf_ptr, i32 rssi_sample) {
     i32 fl = (nf->ewma_x256 + 128) >> 8;
     if (fl < -120) fl = -120;
     nf->floor = (i16)fl;
+    nf_publish_ui(fl);
     return fl;
 }
 #else /* ARCH_XTENSA */
@@ -974,6 +995,13 @@ typedef struct {
     i32 sum;
     u32 state; /* bit 0 = closed, bits 16..31 = burst_count */
 } NoiseFloorXt;
+
+__attribute__((weak)) extern i16 g_ui_noise_dbm;
+
+static void nf_publish_ui(i32 floor_dbm) {
+    i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
+    if (np && floor_dbm < 0 && floor_dbm >= -140) *np = (i16)floor_dbm;
+}
 
 u32 mc_noise_floor_update(void *nf_ptr, i32 rssi_dbm) {
     NoiseFloorXt *nf = (NoiseFloorXt *)nf_ptr;
@@ -992,6 +1020,9 @@ u32 mc_noise_floor_update(void *nf_ptr, i32 rssi_dbm) {
     }
     nf->samples++;
     nf->sum += rssi_dbm;
+    if (!closed && nf->floor == 0 && rssi_dbm < 0) {
+        nf_publish_ui(rssi_dbm < -120 ? -120 : rssi_dbm);
+    }
     if (nf->samples < 64u) {
         nf->state = (burst << 16) | closed;
         return 0;
@@ -1007,6 +1038,7 @@ u32 mc_noise_floor_update(void *nf_ptr, i32 rssi_dbm) {
     if (avg < -120) avg = -120;
     nf->floor = avg;
     nf->state = 1u;
+    nf_publish_ui(avg);
     return 1;
 }
 #endif

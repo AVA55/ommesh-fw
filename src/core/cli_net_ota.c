@@ -10,6 +10,7 @@ extern u32  mc_wifi_rt_get_state(void)           __attribute__((weak));
 extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                                     u32 ota_code, u32 now_ms) __attribute__((weak));
 extern void app_start_ble_ota(u32 pin, u32 now_ms) __attribute__((weak));
+extern u32  mc_ui_cli_screen(const NodeState *node, const u8 *arg, u32 arg_len, u8 *out, u32 cap) __attribute__((weak));
 extern void hal_esp_ota_select_slot(u32 slot, u32 st) __attribute__((weak));
 extern u32  g_esp_booted_slot __attribute__((weak));
 extern void *g_ota_active_sess __attribute__((weak));
@@ -435,6 +436,20 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
     u32 pos = 0u;
     u32 pfx;
 
+    /* screen / ui — inspect live display state or control page/OTA overlay remotely */
+    if (mc_str_eq(cmd, len, "screen") || mc_str_eq(cmd, len, "ui")
+        || mc_str_starts(cmd, len, "screen ") != 0u) {
+        u32 (*scr_cli)(const NodeState *, const u8 *, u32, u8 *, u32) =
+            (u32 (*)(const NodeState *, const u8 *, u32, u8 *, u32))mc_weak_ptr((void *)mc_ui_cli_screen);
+        if (scr_cli) {
+            u32 off = (mc_str_starts(cmd, len, "screen ") != 0u) ? 7u : len;
+            u32 n = scr_cli(node, cmd + off, len - off, resp, cap);
+            if (n > 0u) return n;
+        }
+        mc_buf_puts(resp, cap, &pos, "Error: no display UI");
+        return pos;
+    }
+
     /* start ota ble / fw ble / fw ble open */
     if (!is_comp && (mc_str_eq(cmd, len, "fw ble") || mc_str_eq(cmd, len, "fw ble open")
                      || mc_str_starts(cmd, len, "start ota ble") != 0u)) {
@@ -528,11 +543,21 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
 
     /* get/set fw.root */
     if (mc_str_eq(cmd, len, "get fw.root")) {
+        const u8 *roots_ptr = g_rptr_ota_roots;
+        u32 roots_cnt = cp->fw_root_cnt;
+        if (is_comp) {
+            const OtaPolicy *cpol = (const OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
+            const u8 *crts = (const u8 *)mc_weak_ptr((void *)g_comp_ota_roots);
+            if (cpol && crts && cpol->root_cnt > 0u) {
+                roots_ptr = crts;
+                roots_cnt = cpol->root_cnt;
+            }
+        }
         mc_buf_puts(resp, cap, &pos, "> ");
-        if (cp->fw_root_cnt == 0u) {
+        if (roots_cnt == 0u) {
             mc_buf_puts(resp, cap, &pos, "none, unsigned updates accepted over BLE, Wi-Fi and USB, none over LoRa");
         } else {
-            put_fp_list(resp, cap, &pos, g_rptr_ota_roots, cp->fw_root_cnt);
+            put_fp_list(resp, cap, &pos, roots_ptr, roots_cnt);
         }
         return pos;
     }
@@ -570,11 +595,21 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
 
     /* get/set fw.owner */
     if (mc_str_eq(cmd, len, "get fw.owner")) {
+        const u8 *own_ptr = g_rptr_ota_owners;
+        u32 own_cnt = cp->fw_owner_cnt;
+        if (is_comp) {
+            const OtaPolicy *cpol = (const OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
+            const u8 *cown = (const u8 *)mc_weak_ptr((void *)g_comp_ota_owners);
+            if (cpol && cown && cpol->owner_cnt > 0u) {
+                own_ptr = cown;
+                own_cnt = cpol->owner_cnt;
+            }
+        }
         mc_buf_puts(resp, cap, &pos, "> ");
-        if (cp->fw_owner_cnt == 0u) {
+        if (own_cnt == 0u) {
             mc_buf_puts(resp, cap, &pos, "none, the root's signature is enough");
         } else {
-            put_fp_list(resp, cap, &pos, g_rptr_ota_owners, cp->fw_owner_cnt);
+            put_fp_list(resp, cap, &pos, own_ptr, own_cnt);
         }
         return pos;
     }

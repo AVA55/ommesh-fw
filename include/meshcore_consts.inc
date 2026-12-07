@@ -492,6 +492,7 @@
 .equ MCRS_SUB_SYNC_PEER_DATA,       0x02
 .equ MCRS_SUB_PEER_DATA_WAITING,    0x03
 .equ MCRS_SUB_ACL_PAGE,             0x04
+.equ MCRS_SUB_SCREEN,               0x05
 .equ MCRS_MAX_PEER_DATA_LEN,        150
 .equ MC_TXT_TYPE_PEER_DATA,         0x38
 

@@ -385,6 +385,7 @@
 #define MCRS_SUB_SYNC_PEER_DATA          (0x02)
 #define MCRS_SUB_PEER_DATA_WAITING       (0x03)
 #define MCRS_SUB_ACL_PAGE                (0x04)
+#define MCRS_SUB_SCREEN                  (0x05)
 #define MCRS_MAX_PEER_DATA_LEN           (150)
 #define MC_TXT_TYPE_PEER_DATA            (0x38)
 #define MCRS_CAP_SCREEN                  ((1 << 0))

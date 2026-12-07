@@ -65,6 +65,8 @@ extern void hal_serial_write(const u8 *buf, u32 len);
 extern i32  hal_serial_read_byte(void);
 extern void hal_reboot(void);
 extern void hal_sensors_init(NodeState *node) __attribute__((weak));
+extern i32  sx1262_get_rssi_inst(void) __attribute__((weak));
+extern i16  g_ui_last_rssi __attribute__((weak));
 extern u32  hal_sensors_poll_lpp(u8 *out, u32 cap, u32 cur_len) __attribute__((weak));
 
 #if defined(ARCH_ARM)
@@ -845,6 +847,10 @@ static void rep_dispatch_bin_frame(u32 plen, u32 now_ms) {
 /* ============================================================================
  * Native BLE Poll (ARM SoftDevice / ESP32-C6 / ESP32-S3)
  * ============================================================================ */
+void app_ui_mark_dirty(void) {
+    rep_refresh_ui(hal_millis());
+}
+
 void app_start_ble_ota(u32 pin, u32 now_ms) {
 #if defined(ARCH_ARM)
     sd_ble_start(g_node_state.node_name, pin, NULL, 0u, 1u);
@@ -1169,6 +1175,10 @@ static void rep_poll_radio_rx(u32 now_ms) {
     u32 raw_len = (u32)n;
 
     mc_powersave_note_activity(now_ms, 1500u);
+    {
+        i16 *lr = (i16 *)mc_weak_ptr((void *)&g_ui_last_rssi);
+        if (lr && rssi != 0u) *lr = (i16)(-(i32)rssi);
+    }
 
     /* Update noise floor from signed RSSI (-rssi_abs dBm) */
 #if defined(ARCH_ARM)
@@ -1824,6 +1834,13 @@ void app_main(void) {
             g_last_sec_ms += 1000u;
             g_node_state.rtc_sec++;
 #if defined(ARCH_ARM)
+            {
+                i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)sx1262_get_rssi_inst);
+                if (rssi_fn) {
+                    i32 inst = rssi_fn();
+                    if (inst < 0) mc_noise_floor_update(g_nf_st, (i16)inst);
+                }
+            }
             rep_refresh_ui(now_ms);
 #elif defined(ARCH_RV32)
             rep_telemetry_step(mc_umod32(g_node_state.rtc_sec, 60u) == 0u);
@@ -1831,6 +1848,17 @@ void app_main(void) {
 #else
             g_adv_last_rtc++;
             g_unix_ms += 1000u;
+            {
+                i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)sx1262_get_rssi_inst);
+                if (rssi_fn) {
+                    i32 inst = rssi_fn();
+                    if (inst < 0) {
+                        mc_noise_floor_update(g_nf_st, inst);
+                        i32 nf = (i32)mc_rd_le32(g_nf_st);
+                        mc_wifi_rt_set_noise_floor(nf != 0 ? nf : inst);
+                    }
+                }
+            }
 #endif
         }
 

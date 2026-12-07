@@ -66,8 +66,8 @@ __attribute__((weak)) extern u8  g_ui_ota_chk;
 __attribute__((weak)) extern u8  g_ui_adv_feedback;
 __attribute__((weak)) extern u32 g_ui_ble_pin;
 __attribute__((weak)) extern u32 g_ui_ble_pin_active;
-__attribute__((weak)) extern i32 g_ui_noise_dbm;
-__attribute__((weak)) extern i32 g_ui_last_rssi;
+__attribute__((weak)) extern i16 g_ui_noise_dbm;
+__attribute__((weak)) extern i16 g_ui_last_rssi;
 __attribute__((weak)) extern i32 g_ui_last_snr_x4;
 __attribute__((weak)) extern u8  g_ui_gps_sats;
 __attribute__((weak)) extern u8  g_ui_gps_valid;
@@ -131,5 +131,31 @@ const char *ui_adv_comp_sub(void);
 char *ui_fmt_ota_right(char *p, u32 ota_state, u32 done, u32 total);
 const char *ui_resolve_title(const NodeState *node, u32 is_comp, u32 page_idx);
 void  ui_fmt_home_clock(char *dst, const NodeState *node);
+
+/* Remote screen state inspection & live framebuffer dump (ui_engine.c / ui_remote.c) */
+typedef struct {
+    u8  has_st;
+    u8  screen_on;
+    u8  ui_mode;
+    u8  page;
+    u8  page_cnt;
+    u8  ota_state;
+    u8  ota_err;
+    u8  ota_chk;
+    u8  pin_act;
+    u8  is_comp;
+    u8  unread;
+    u8  _pad;
+    u32 ota_done;
+    u32 ota_total;
+    u32 now_ms;
+} UiScreenSnapshot;
+
+void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out);
+u32  mc_ui_remote_render_band(const NodeState *node, u32 mode, u32 band_y0, u32 band_h, u8 *buf);
+void mc_ui_remote_ctl_action(const NodeState *node, u32 action, u32 arg);
+u32  mc_ui_format_state(const NodeState *node, u8 *out, u32 cap);
+u32  mc_ui_cli_screen(const NodeState *node, const u8 *arg, u32 arg_len, u8 *out, u32 cap);
+u32  mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 
 #endif /* MC_UI_H */
