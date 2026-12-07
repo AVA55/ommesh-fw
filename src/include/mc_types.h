@@ -59,6 +59,43 @@ static inline void mc_wr_le32(u8 *p, u32 v) {
     p[3] = (u8)((v >> 24) & 0xFFu);
 }
 
+static inline u16 mc_rd_be16(const u8 *p) {
+    return (u16)(((u16)p[0] << 8) | (u16)p[1]);
+}
+
+static inline void mc_wr_be16(u8 *p, u16 v) {
+    p[0] = (u8)((v >> 8) & 0xFFu);
+    p[1] = (u8)(v & 0xFFu);
+}
+
+static inline u32 mc_rd_be32(const u8 *p) {
+    return ((u32)p[0] << 24)
+         | ((u32)p[1] << 16)
+         | ((u32)p[2] << 8)
+         | (u32)p[3];
+}
+
+static inline void mc_wr_be32(u8 *p, u32 v) {
+    p[0] = (u8)((v >> 24) & 0xFFu);
+    p[1] = (u8)((v >> 16) & 0xFFu);
+    p[2] = (u8)((v >> 8) & 0xFFu);
+    p[3] = (u8)(v & 0xFFu);
+}
+
+/* FlashOps return convention (Xtensa uses 1=ok/0=err, ARM/RV32 use 0=ok/nonzero=err) */
+#if defined(ARCH_XTENSA)
+#define MC_FL_OK  1
+#define MC_FL_ERR 0
+#else
+#define MC_FL_OK  0
+#define MC_FL_ERR 1
+#endif
+
+static inline void *mc_weak_ptr(void *p) {
+    __asm__("" : "+r"(p));
+    return p;
+}
+
 /* ============================================================================
  * Cross-ISA Safe Unsigned Division (avoids quou/remu/muluh on Xtensa dc232b
  * and avoids libgcc __aeabi_uldivmod / __udivdi3 on ARM & RV32).

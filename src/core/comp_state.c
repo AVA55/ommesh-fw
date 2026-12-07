@@ -1,0 +1,443 @@
+/* ============================================================================
+ * MeshCore Freestanding C — Companion State, Buffers, Channels, Contacts & Queue
+ * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_state.inc.
+ * ============================================================================ */
+#include "mc_comp.h"
+
+u8           g_comp_scope_name[32];
+u8           g_comp_scope_key[16];
+u8           g_comp_send_scope[16];
+u8           g_comp_send_unscoped;
+u8           g_comp_hash_mode;
+u32          g_comp_app_ver;
+u32          g_comp_ch_inited;
+CompChannel  g_comp_channels[COMP_MAX_CHANNELS];
+
+u32          g_comp_contact_cnt;
+u32          g_comp_contact_iter;
+u32          g_comp_contact_since;
+u32          g_comp_contact_max_ts;
+CompContact  g_comp_contacts[COMP_MAX_CONTACTS];
+
+u32          g_msgq_head;
+u32          g_msgq_count;
+CompMsgQSlot g_msgq_slots[COMP_MSGQ_SLOTS];
+
+Packet       g_comp_tx_pkt;
+
+u32          g_ui_msg_count;
+CompUiMsg    g_ui_msg_ring[UI_MSG_RING_SLOTS];
+u8           g_last_msg_from[32];
+u8           g_last_msg_text[68];
+u32          g_last_msg_ts;
+
+u32          g_comp_last_unique_ts;
+u32          g_comp_rx_delay_ms;
+u32          g_comp_airtime_milli;
+u32          g_comp_pending_login;
+u32          g_comp_pending_status;
+u32          g_comp_pending_telem;
+u32          g_comp_pending_disc;
+u32          g_comp_pending_req;
+u32          g_comp_conn_cnt;
+CompConn     g_comp_conns[COMP_MAX_CONNS];
+u32          g_comp_adv_path_cnt;
+CompAdvPath  g_comp_adv_paths[COMP_MAX_ADV_PATHS];
+u32          g_comp_blob_cnt;
+CompBlob     g_comp_blobs[COMP_MAX_BLOBS];
+u32          g_comp_sign_len;
+u8           g_comp_sign_buf[COMP_MAX_SIGN_LEN];
+u8           g_comp_fg_state[912] __attribute__((aligned(4)));
+u8           g_comp_sign_active;
+u8           g_comp_manual_add;
+u8           g_comp_telem_modes  = 0x02u;
+u8           g_comp_led_en       = 1u;
+u8           g_comp_buzzer_en    = 1u;
+u8           g_comp_gps_en       = 1u;
+u8           g_comp_screen_mode  = 0u;
+u8           g_comp_autoadd_hops = 64u;
+u8           g_comp_screen_dirty;
+u8           g_comp_loc_policy;
+u8           g_comp_multi_acks;
+u8           g_comp_fg_en;
+u8           g_comp_fw_auto;
+u8           g_comp_fw_chan;
+u8           g_ui_ota_chk;
+u8           g_ui_adv_feedback;
+u8           g_ota_chk_ctx[64] __attribute__((aligned(4)));
+
+u32          g_comp_ble_pin;
+extern u32   g_comp_pin __attribute__((alias("g_comp_ble_pin")));
+u32          g_comp_pin_dirty;
+u32          g_comp_name_dirty;
+u32          g_comp_mcrs_base;
+u32          g_comp_mcrs_lent;
+u32          g_comp_bonds_len;
+u8           g_comp_bonds_buf[200];
+u8           g_comp_autoadd_cfg;
+u8           g_comp_ui_show_clock;
+u8           g_comp_ts_dirty;
+u8           g_comp_gps_dirty;
+i32          g_comp_tz_sec;
+
+static const u8 k_pub_psk[16] = {
+    0x8Bu, 0x33u, 0x87u, 0xE9u, 0xC5u, 0xCDu, 0xEAu, 0x6Au,
+    0xC9u, 0xE5u, 0xEDu, 0xBAu, 0xA1u, 0x15u, 0xCDu, 0x72u
+};
+
+/* ---- Writer helpers ---- */
+void cmp_put8(CompWriter *w, u8 b) {
+    if (w->pos < w->cap) w->buf[w->pos++] = b;
+}
+
+void cmp_put16(CompWriter *w, u16 v) {
+    cmp_put8(w, (u8)(v & 0xFFu));
+    cmp_put8(w, (u8)((v >> 8) & 0xFFu));
+}
+
+void cmp_put32(CompWriter *w, u32 v) {
+    cmp_put8(w, (u8)(v & 0xFFu));
+    cmp_put8(w, (u8)((v >> 8) & 0xFFu));
+    cmp_put8(w, (u8)((v >> 16) & 0xFFu));
+    cmp_put8(w, (u8)((v >> 24) & 0xFFu));
+}
+
+void cmp_put_bytes(CompWriter *w, const u8 *src, u32 len) {
+    for (u32 i = 0; i < len; i++) cmp_put8(w, src[i]);
+}
+
+void cmp_put_padded(CompWriter *w, const u8 *src, u32 total_len) {
+    u32 i = 0;
+    while (i < total_len && src[i] != 0u) {
+        cmp_put8(w, src[i++]);
+    }
+    while (i < total_len) {
+        cmp_put8(w, 0u);
+        i++;
+    }
+}
+
+void cmp_put_str_padded(CompWriter *w, const char *s, u32 total_len) {
+    cmp_put_padded(w, (const u8 *)s, total_len);
+}
+
+void cmp_put_dec_u32(CompWriter *w, u32 v) {
+    mc_buf_put_u32(w->buf, w->cap, &w->pos, v);
+}
+
+/* ---- Path length decoder: (hash_sz_bits << 6) | hop_cnt ---- */
+u32 cmp_path_bytes(u8 path_len, u32 *valid_out) {
+    u32 hbits = (u32)(path_len >> 6);
+    u32 hops  = (u32)(path_len & 0x3Fu);
+    if (hbits >= 3u) {
+        if (valid_out) *valid_out = 0u;
+        return 0u;
+    }
+    u32 bytes = hops << hbits;
+    if (bytes > MC_MAX_PATH_SIZE) {
+        if (valid_out) *valid_out = 0u;
+        return 0u;
+    }
+    if (valid_out) *valid_out = 1u;
+    return bytes;
+}
+
+/* ---- Monotonic unique timestamp ---- */
+u32 cmp_unique_ts(const NodeState *node) {
+    u32 ts = node->rtc_sec;
+    if (ts <= g_comp_last_unique_ts) ts = g_comp_last_unique_ts + 1u;
+    g_comp_last_unique_ts = ts;
+    return ts;
+}
+
+void cmp_clear_pending_reqs(void) {
+    g_comp_pending_login  = 0u;
+    g_comp_pending_status = 0u;
+    g_comp_pending_telem  = 0u;
+    g_comp_pending_disc   = 0u;
+    g_comp_pending_req    = 0u;
+}
+
+void cmp_fmt_short_hex(const u8 *pub2, u8 *dst32) {
+    static const char hex[] = "0123456789ABCDEF";
+    dst32[0] = '#';
+    dst32[1] = (u8)hex[pub2[0] >> 4];
+    dst32[2] = (u8)hex[pub2[0] & 0xFu];
+    dst32[3] = (u8)hex[pub2[1] >> 4];
+    dst32[4] = (u8)hex[pub2[1] & 0xFu];
+    dst32[5] = 0u;
+}
+
+void mc_companion_record_ui_msg(u32 ts, const u8 *from_cstr,
+                                const u8 *text_ptr, u32 text_len) {
+    g_last_msg_ts = ts;
+    u32 cnt = g_ui_msg_count;
+    CompUiMsg *slot = &g_ui_msg_ring[cnt & (UI_MSG_RING_SLOTS - 1u)];
+    memset(slot, 0, sizeof(*slot));
+    slot->ts = ts;
+
+    u32 i = 0;
+    if (from_cstr) {
+        while (i < 31u && from_cstr[i] != 0u) {
+            g_last_msg_from[i] = from_cstr[i];
+            slot->from[i]      = from_cstr[i];
+            i++;
+        }
+    }
+    g_last_msg_from[i] = 0u;
+    slot->from[i]      = 0u;
+
+    i = 0;
+    if (text_ptr) {
+        while (i < text_len && i < 67u && text_ptr[i] != 0u) {
+            slot->text[i] = text_ptr[i];
+            if (i < 63u) g_last_msg_text[i] = text_ptr[i];
+            i++;
+        }
+    }
+    slot->text[i] = 0u;
+    g_last_msg_text[i < 63u ? i : 63u] = 0u;
+
+    g_ui_msg_count = cnt + 1u;
+}
+
+void cmp_mark_own_pkt(NodeState *node, const Packet *pkt) {
+    u8 h8[8];
+    mc_packet_hash(pkt, h8);
+    mc_seen_check_add(&node->seen, h8);
+}
+
+void mc_companion_apply_flood_scope(Packet *pkt) {
+    pkt->path_len = (u8)(g_comp_hash_mode << 6);
+    if (g_comp_send_unscoped) return;
+
+    const u8 *key = 0;
+    u32 acc = 0;
+    for (u32 i = 0; i < 16u; i++) acc |= g_comp_send_scope[i];
+    if (acc != 0u) {
+        key = g_comp_send_scope;
+    } else {
+        for (u32 i = 0; i < 16u; i++) acc |= g_comp_scope_key[i];
+        if (acc != 0u) key = g_comp_scope_key;
+    }
+    if (!key) return;
+
+    u32 plen = pkt->payload_len;
+    if (plen > MC_MAX_PACKET_PAYLOAD) plen = MC_MAX_PACKET_PAYLOAD;
+    u8 msg[1u + MC_MAX_PACKET_PAYLOAD];
+    msg[0] = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+    if (plen > 0u) memcpy(msg + 1u, pkt->payload, plen);
+
+    u8 mac[2];
+    mc_hmac_sha256(key, 16u, msg, plen + 1u, mac, 2u);
+    u16 tc = mc_rd_le16(mac);
+    if (tc == 0u) tc = 1u;
+    else if (tc == 0xFFFFu) tc = 0xFFFEu;
+
+    pkt->tc0 = tc;
+    pkt->tc1 = 0u;
+    pkt->header &= (u8)(~MC_PH_ROUTE_MASK); /* MC_ROUTE_TRANSPORT_FLOOD = 0 */
+}
+
+void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_len) {
+    if (idx >= COMP_MAX_CHANNELS) return;
+    CompChannel *slot = &g_comp_channels[idx];
+    memset(slot, 0, sizeof(*slot));
+    if (!name) return;
+
+    u32 nlen = 0;
+    while (nlen < 31u && name[nlen] != 0u) {
+        slot->name[nlen] = name[nlen];
+        nlen++;
+    }
+    if (nlen == 0u) return;
+
+    if (key_len > 32u) key_len = 32u;
+    if (key && key_len > 0u) memcpy(slot->secret, key, key_len);
+
+    u32 hi_or = 0;
+    for (u32 i = 16u; i < 32u; i++) hi_or |= slot->secret[i];
+    u8 digest[32];
+    mc_sha256(slot->secret, hi_or == 0u ? 16u : 32u, digest);
+    slot->hash = digest[0];
+    slot->used = 1u;
+}
+
+void mc_companion_init_channels(void) {
+    if (g_comp_ch_inited) return;
+    g_comp_ch_inited = 1u;
+    mc_companion_set_channel(0u, (const u8 *)"Public", k_pub_psk, 16u);
+}
+
+void mc_companion_push_msg(const u8 *body, u32 body_len) {
+    if (body_len == 0u) return;
+    if (body_len > COMP_MAX_FRAME_SIZE) body_len = COMP_MAX_FRAME_SIZE;
+
+    u32 head = g_msgq_head;
+    u32 cnt  = g_msgq_count;
+    if (cnt >= COMP_MSGQ_SLOTS) {
+        head = (head + 1u) & (COMP_MSGQ_SLOTS - 1u);
+        g_msgq_head = head;
+        cnt--;
+    }
+    u32 idx = (head + cnt) & (COMP_MSGQ_SLOTS - 1u);
+    g_msgq_count = cnt + 1u;
+    g_msgq_slots[idx].len = (u16)body_len;
+    memcpy(g_msgq_slots[idx].data, body, body_len);
+}
+
+u32 mc_companion_pop_msg(u8 *out_body) {
+    u32 cnt = g_msgq_count;
+    if (cnt == 0u) return 0u;
+    u32 head = g_msgq_head;
+    CompMsgQSlot *s = &g_msgq_slots[head];
+    g_msgq_head  = (head + 1u) & (COMP_MSGQ_SLOTS - 1u);
+    g_msgq_count = cnt - 1u;
+    u32 len = s->len;
+    if (len > COMP_MAX_FRAME_SIZE) len = COMP_MAX_FRAME_SIZE;
+    memcpy(out_body, s->data, len);
+    return len;
+}
+
+i32 cmp_lookup_peer_slot(const NodeState *node, const u8 *pfx, u32 pfx_len,
+                         u8 *out_pub32, u8 *out_name32, CompContact **out_slot) {
+    if (out_slot) *out_slot = 0;
+
+    u32 cnt = g_comp_contact_cnt;
+    if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
+    for (u32 i = 0; i < cnt; i++) {
+        CompContact *c = &g_comp_contacts[i];
+        if (memcmp(c->pub_key, pfx, pfx_len) != 0) continue;
+        u32 nz = 0;
+        for (u32 k = 0; k < 32u; k++) nz |= c->pub_key[k];
+        if (nz == 0u) continue; /* v1.19 (#3639): skip empty/all-zero pub_key */
+        memcpy(out_pub32, c->pub_key, 32u);
+        if (out_slot) *out_slot = c;
+        if (out_name32) {
+            if (c->name[0] != 0u) memcpy(out_name32, c->name, 32u);
+            else cmp_fmt_short_hex(out_pub32, out_name32);
+        }
+        return 1;
+    }
+
+    u32 ncnt = node->neighbor_count;
+    if (ncnt > NEIGHBOR_MAX) ncnt = NEIGHBOR_MAX;
+    for (u32 i = 0; i < ncnt; i++) {
+        const Neighbor *nb = &node->neighbors[i];
+        if (memcmp(nb->pub_key, pfx, pfx_len) != 0) continue;
+        u32 nz = 0;
+        for (u32 k = 0; k < 32u; k++) nz |= nb->pub_key[k];
+        if (nz == 0u) continue;
+        memcpy(out_pub32, nb->pub_key, 32u);
+        if (out_name32) cmp_fmt_short_hex(out_pub32, out_name32);
+        return 2;
+    }
+    return 0;
+}
+
+u32 cmp_route_to_contact(NodeState *node, Packet *pkt, const CompContact *slot) {
+    u32 sent_flag = 1u;
+    if (slot && slot->out_path_len != OUT_PATH_UNKNOWN) {
+        u32 valid = 0;
+        u32 pbytes = cmp_path_bytes(slot->out_path_len, &valid);
+        if (valid) {
+            pkt->header = (u8)((pkt->header & ~MC_PH_ROUTE_MASK) | MC_ROUTE_DIRECT);
+            pkt->path_len = slot->out_path_len;
+            if (pbytes > 0u) memcpy(pkt->path, slot->out_path, pbytes);
+            sent_flag = 0u;
+        }
+    }
+    if (sent_flag != 0u) {
+        pkt->header = (u8)((pkt->header & ~MC_PH_ROUTE_MASK) | MC_ROUTE_FLOOD);
+        pkt->path_len = 0u;
+        mc_companion_apply_flood_scope(pkt);
+    }
+    cmp_mark_own_pkt(node, pkt);
+    node->flags |= NODE_FLAG_TX_PENDING;
+    return sent_flag;
+}
+
+void cmp_blob_put(const u8 *pub32, const u8 *raw, u32 raw_len) {
+    if (raw_len == 0u) return;
+    if (raw_len > 226u) raw_len = 226u;
+    u32 cnt = g_comp_blob_cnt;
+    if (cnt > COMP_MAX_BLOBS) cnt = COMP_MAX_BLOBS;
+    CompBlob *dst = 0;
+    for (u32 i = 0; i < cnt; i++) {
+        if (memcmp(g_comp_blobs[i].pub_key, pub32, 32u) == 0) {
+            dst = &g_comp_blobs[i];
+            break;
+        }
+    }
+    if (!dst) {
+        if (cnt < COMP_MAX_BLOBS) {
+            dst = &g_comp_blobs[cnt];
+            g_comp_blob_cnt = cnt + 1u;
+        } else {
+            dst = &g_comp_blobs[0];
+        }
+        memcpy(dst->pub_key, pub32, 32u);
+    }
+    dst->len = (u16)raw_len;
+    memcpy(dst->raw, raw, raw_len);
+}
+
+u32 cmp_blob_get(const u8 *pub32, const u8 **out_raw) {
+    u32 cnt = g_comp_blob_cnt;
+    if (cnt > COMP_MAX_BLOBS) cnt = COMP_MAX_BLOBS;
+    for (u32 i = 0; i < cnt; i++) {
+        if (memcmp(g_comp_blobs[i].pub_key, pub32, 32u) == 0) {
+            *out_raw = g_comp_blobs[i].raw;
+            return g_comp_blobs[i].len;
+        }
+    }
+    return 0u;
+}
+
+void cmp_conn_upsert(const u8 *pub32, u32 ts) {
+    u32 cnt = g_comp_conn_cnt;
+    if (cnt > COMP_MAX_CONNS) cnt = COMP_MAX_CONNS;
+    for (u32 i = 0; i < cnt; i++) {
+        if (memcmp(g_comp_conns[i].pub_key, pub32, 32u) == 0) {
+            g_comp_conns[i].last_act = ts;
+            return;
+        }
+    }
+    CompConn *slot;
+    if (cnt < COMP_MAX_CONNS) {
+        slot = &g_comp_conns[cnt];
+        g_comp_conn_cnt = cnt + 1u;
+    } else {
+        slot = &g_comp_conns[0];
+    }
+    memcpy(slot->pub_key, pub32, 32u);
+    slot->last_act = ts;
+}
+
+void cmp_adv_path_save(const u8 *pub7, u8 path_len, u32 ts, const u8 *path) {
+    u32 valid = 0;
+    u32 pbytes = cmp_path_bytes(path_len, &valid);
+    if (!valid) pbytes = 0u;
+    u32 cnt = g_comp_adv_path_cnt;
+    if (cnt > COMP_MAX_ADV_PATHS) cnt = COMP_MAX_ADV_PATHS;
+    CompAdvPath *slot = 0;
+    for (u32 i = 0; i < cnt; i++) {
+        if (memcmp(g_comp_adv_paths[i].pub7, pub7, 7u) == 0) {
+            slot = &g_comp_adv_paths[i];
+            break;
+        }
+    }
+    if (!slot) {
+        if (cnt < COMP_MAX_ADV_PATHS) {
+            slot = &g_comp_adv_paths[cnt];
+            g_comp_adv_path_cnt = cnt + 1u;
+        } else {
+            slot = &g_comp_adv_paths[0];
+        }
+        memcpy(slot->pub7, pub7, 7u);
+    }
+    slot->path_len = path_len;
+    slot->recv_ts  = ts;
+    memset(slot->path, 0, 64u);
+    if (pbytes > 0u) memcpy(slot->path, path, pbytes);
+}

@@ -1,0 +1,1227 @@
+/* ============================================================================
+ * MeshCore Freestanding C — Companion Binary Protocol v14 Command Dispatcher
+ * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_frame.inc.
+ * ============================================================================ */
+#include "mc_comp.h"
+
+static const char k_cmp_build[] = "2026-12-04";
+static const char k_cmp_fw[]    = "ommesh-fw 1-rs";
+#if defined(TARGET_BOARD_PROMICRO)
+static const char k_cmp_mfr[]   = "ProMicro (ommesh-fw)";
+#elif defined(TARGET_BOARD_T_ECHO)
+static const char k_cmp_mfr[]   = "T-Echo (ommesh-fw)";
+#elif defined(TARGET_BOARD_T096)
+static const char k_cmp_mfr[]   = "Heltec-T096 (ommesh-fw)";
+#elif defined(TARGET_BOARD_T114)
+static const char k_cmp_mfr[]   = "Heltec-T114 (ommesh-fw)";
+#elif defined(TARGET_BOARD_MESH_POCKET)
+static const char k_cmp_mfr[]   = "MeshPocket (ommesh-fw)";
+#elif defined(TARGET_BOARD_XIAO_C6) || defined(ARCH_RV32)
+static const char k_cmp_mfr[]   = "XIAO ESP32-C6 LR2021";
+#elif defined(ARCH_XTENSA)
+static const char k_cmp_mfr[]   = "ommesh-fw ESP32-S3";
+#else
+static const char k_cmp_mfr[]   = "ommesh-fw";
+#endif
+
+static void put_cstr(CompWriter *w, const char *s) {
+    while (*s) cmp_put8(w, (u8)*s++);
+}
+
+static u32 wrap_frame(u8 *out_frame, u32 body_len) {
+    out_frame[0] = COMP_FRAME_OUT;
+    out_frame[1] = (u8)(body_len & 0xFFu);
+    out_frame[2] = (u8)((body_len >> 8) & 0xFFu);
+    return body_len + 3u;
+}
+
+static u32 finish_ok(u8 *out_frame, CompWriter *w) {
+    cmp_put8(w, RESP_CODE_OK);
+    return wrap_frame(out_frame, w->pos);
+}
+
+static u32 finish_err(u8 *out_frame, CompWriter *w, u8 code) {
+    cmp_put8(w, RESP_CODE_ERR);
+    cmp_put8(w, code);
+    return wrap_frame(out_frame, w->pos);
+}
+
+static void emit_contact_record(CompWriter *w, const CompContact *c) {
+    cmp_put8(w, RESP_CODE_CONTACT);
+    cmp_put_bytes(w, c->pub_key, 32u);
+    cmp_put8(w, c->type);
+    cmp_put8(w, c->flags);
+    cmp_put8(w, c->out_path_len);
+    cmp_put_bytes(w, c->out_path, 64u);
+    cmp_put_bytes(w, c->name, 32u);
+    cmp_put32(w, c->last_advert_ts);
+    cmp_put32(w, (u32)c->out_lat);
+    cmp_put32(w, (u32)c->out_lon);
+    cmp_put32(w, c->lastmod);
+}
+
+static u32 handle_anon_common(NodeState *node, const u8 *in, u32 plen,
+                              u8 *out_frame, CompWriter *w, int is_login) {
+    u8 peer_pub[32], secret32[32], plain[168];
+    CompContact *slot = 0;
+    if (!cmp_lookup_peer_slot(node, in + 1u, 32u, peer_pub, 0, &slot)) {
+        if (is_login) return finish_err(out_frame, w, ERR_CODE_NOT_FOUND);
+        memcpy(peer_pub, in + 1u, 32u);
+        slot = 0;
+    }
+    if (!mc_ed25519_key_exchange(node->prv_key, peer_pub, secret32)) {
+        return finish_err(out_frame, w, ERR_CODE_TABLE_FULL);
+    }
+
+    u32 ts = cmp_unique_ts(node);
+    mc_wr_le32(plain, ts);
+    u32 extra_len = plen - 33u;
+    u32 n = 0;
+    while (n < extra_len) {
+        u8 b = in[33u + n];
+        if (is_login && b == 0u) break;
+        plain[4u + n] = b;
+        n++;
+    }
+    u32 plain_len = 4u + n;
+
+    memset(&g_comp_tx_pkt, 0, 12u);
+    g_comp_tx_pkt.header = (u8)(MC_PT_ANON_REQ << 2);
+    g_comp_tx_pkt.payload[0] = peer_pub[0];
+    memcpy(g_comp_tx_pkt.payload + 1u, node->pub_key, 32u);
+    u32 elen = mc_encrypt_then_mac(secret32, g_comp_tx_pkt.payload + 33u, plain, plain_len);
+    g_comp_tx_pkt.payload_len = (u16)(elen + 33u);
+
+    u32 sent_flag;
+    if (!slot && !is_login) {
+        g_comp_tx_pkt.header = (u8)((MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT);
+        g_comp_tx_pkt.path_len = 0u;
+        cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+        node->flags |= NODE_FLAG_TX_PENDING;
+        sent_flag = 0u;
+    } else {
+        sent_flag = cmp_route_to_contact(node, &g_comp_tx_pkt, slot);
+    }
+
+    cmp_clear_pending_reqs();
+    u32 tag;
+    if (is_login) {
+        tag = mc_rd_le32(peer_pub);
+        g_comp_pending_login = tag;
+    } else {
+        tag = ts;
+        g_comp_pending_req = tag;
+    }
+    cmp_put8(w, RESP_CODE_SENT);
+    cmp_put8(w, (u8)sent_flag);
+    cmp_put32(w, tag);
+    cmp_put32(w, 5000u);
+    return wrap_frame(out_frame, w->pos);
+}
+
+static u32 handle_sreq_common(NodeState *node, const u8 *in, u32 plen,
+                              const u8 *pub_in, u32 kind,
+                              u8 *out_frame, CompWriter *w) {
+    u8 peer_pub[32], secret32[32], plain[172];
+    CompContact *slot = 0;
+    if (!cmp_lookup_peer_slot(node, pub_in, 32u, peer_pub, 0, &slot)) {
+        return finish_err(out_frame, w, ERR_CODE_NOT_FOUND);
+    }
+    if (!mc_ed25519_key_exchange(node->prv_key, peer_pub, secret32)) {
+        return finish_err(out_frame, w, ERR_CODE_TABLE_FULL);
+    }
+
+    u32 ts = cmp_unique_ts(node);
+    mc_wr_le32(plain, ts);
+    u32 plain_len;
+    if (kind == 1u) {
+        plain[4] = REQ_TYPE_GET_STATUS;
+        mc_wr_le32(plain + 5u, ts ^ 0xA5u);
+        plain_len = 9u;
+    } else if (kind == 2u) {
+        plain[4] = REQ_TYPE_GET_TELEMETRY;
+        memset(plain + 5u, 0, 4u);
+        mc_wr_le32(plain + 9u, ts ^ 0x3Cu);
+        plain_len = 13u;
+    } else if (kind == 3u) {
+        u32 dlen = plen - 33u;
+        memcpy(plain + 4u, in + 33u, dlen);
+        plain_len = 4u + dlen;
+    } else {
+        plain[4] = REQ_TYPE_GET_TELEMETRY;
+        plain[5] = 0xFEu;
+        plain[6] = 0u; plain[7] = 0u; plain[8] = 0u;
+        mc_wr_le32(plain + 9u, ts ^ 0x5Au);
+        plain_len = 13u;
+    }
+
+    memset(&g_comp_tx_pkt, 0, 12u);
+    g_comp_tx_pkt.header = (u8)(MC_PT_REQ << 2);
+    g_comp_tx_pkt.payload[0] = peer_pub[0];
+    g_comp_tx_pkt.payload[1] = node->pub_key[0];
+    u32 elen = mc_encrypt_then_mac(secret32, g_comp_tx_pkt.payload + 2u, plain, plain_len);
+    g_comp_tx_pkt.payload_len = (u16)(elen + 2u);
+
+    u32 sent_flag = cmp_route_to_contact(node, &g_comp_tx_pkt, (kind == 4u) ? 0 : slot);
+
+    cmp_clear_pending_reqs();
+    if (kind == 1u)      g_comp_pending_status = mc_rd_le32(peer_pub);
+    else if (kind == 2u) g_comp_pending_telem  = ts;
+    else if (kind == 3u) g_comp_pending_req    = ts;
+    else                 g_comp_pending_disc   = ts;
+
+    cmp_put8(w, RESP_CODE_SENT);
+    cmp_put8(w, (u8)sent_flag);
+    cmp_put32(w, ts);
+    cmp_put32(w, 5000u);
+    return wrap_frame(out_frame, w->pos);
+}
+
+static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
+                          u8 *out_frame, CompWriter *w) {
+    cmp_put8(w, RESP_CODE_CLI_REPLY);
+    if (plen < 2u) { put_cstr(w, "OK"); return wrap_frame(out_frame, w->pos); }
+
+    const u8 *s = in + 1u;
+    u32 n = plen - 1u;
+    while (n > 0u && *s == ' ') { s++; n--; }
+    while (n > 0u && (s[n - 1u] == 0u || s[n - 1u] == '\r' || s[n - 1u] == '\n' || s[n - 1u] == ' ')) {
+        n--;
+    }
+    if (n == 0u) { put_cstr(w, "OK"); return wrap_frame(out_frame, w->pos); }
+
+    /* Companion CLI prefix protocol: if len > 4 && cmd[2] == '|', echo cmd[0..3] & strip */
+    if (n > 4u && s[2] == '|') {
+        cmp_put8(w, s[0]);
+        cmp_put8(w, s[1]);
+        cmp_put8(w, '|');
+        s += 3u;
+        n -= 3u;
+        while (n > 0u && *s == ' ') { s++; n--; }
+        if (n == 0u) { put_cstr(w, "OK"); return wrap_frame(out_frame, w->pos); }
+    }
+
+    u32 pfx;
+    if (mc_str_eq(s, n, "ver")) {
+        put_cstr(w, k_cmp_fw);
+    } else if (mc_str_eq(s, n, "board")) {
+        put_cstr(w, k_cmp_mfr);
+    } else if (mc_str_eq(s, n, "get flood.guard")) {
+        put_cstr(w, g_comp_fg_en ? "> on" : "> off");
+    } else if ((pfx = mc_str_starts(s, n, "set flood.guard ")) != 0u) {
+        const u8 *v = s + pfx;
+        u32 vn = n - pfx;
+        u8 en = 0u;
+        if (vn >= 1u && v[0] == '1') en = 1u;
+        else if (vn >= 2u && v[0] == 'o' && v[1] == 'n') en = 1u;
+        g_comp_fg_en = en;
+        put_cstr(w, "OK");
+    } else if (mc_str_eq(s, n, "time sync")) {
+        if (mc_timesync_build_req && mc_timesync_build_req(node, &g_comp_tx_pkt)) {
+            cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+            node->flags |= NODE_FLAG_TX_PENDING;
+            put_cstr(w, "OK - asking gateway");
+        } else {
+            put_cstr(w, "Error: no gateway heard yet");
+        }
+    } else if (mc_str_eq(s, n, "get time.sync")) {
+        u32 m = mc_timesync_get_mode ? mc_timesync_get_mode() : TIME_MODE_LISTEN;
+        put_cstr(w, "> ");
+        if (m == TIME_MODE_OFF) put_cstr(w, "off");
+        else if (m == TIME_MODE_AUTO) put_cstr(w, "auto");
+        else put_cstr(w, "listen");
+    } else if ((pfx = mc_str_starts(s, n, "set time.sync ")) != 0u) {
+        const u8 *v = s + pfx;
+        u32 vn = n - pfx;
+        u32 m = TIME_MODE_LISTEN;
+        if (vn >= 1u && (v[0] == '0' || (vn >= 2u && v[0] == 'o' && v[1] == 'f'))) m = TIME_MODE_OFF;
+        else if (vn >= 1u && (v[0] == '2' || v[0] == 'a')) m = TIME_MODE_AUTO;
+        if (mc_timesync_set_mode) mc_timesync_set_mode(m);
+        put_cstr(w, "OK");
+    } else if (mc_str_eq(s, n, "get time.status")) {
+        u32 st = mc_timesync_get_clock_state ? mc_timesync_get_clock_state() : TIME_CLOCK_UNKNOWN;
+        put_cstr(w, "> ");
+        if (st == TIME_CLOCK_TRUSTED) put_cstr(w, "trusted ");
+        else if (st == TIME_CLOCK_APPROX) put_cstr(w, "approximate ");
+        else put_cstr(w, "unknown ");
+        cmp_put_dec_u32(w, node->rtc_sec);
+    } else if (mc_str_eq(s, n, "get ui.show_clock")) {
+        put_cstr(w, "> ");
+        cmp_put8(w, (u8)('0' + (g_comp_ui_show_clock ? 1u : 0u)));
+    } else if ((pfx = mc_str_starts(s, n, "set ui.show_clock ")) != 0u) {
+        u8 v = (n > pfx && s[pfx] != '0') ? 1u : 0u;
+        g_comp_ui_show_clock = v;
+        g_comp_ts_dirty  = 1u;
+        g_comp_gps_dirty = 1u;
+        put_cstr(w, "> now ");
+        cmp_put8(w, (u8)('0' + v));
+    } else if (mc_str_eq(s, n, "get screen")) {
+        put_cstr(w, "> ");
+        if (g_comp_screen_mode == 1u) put_cstr(w, "manual");
+        else if (g_comp_screen_mode == 2u) put_cstr(w, "off");
+        else put_cstr(w, "auto");
+    } else if ((pfx = mc_str_starts(s, n, "set screen ")) != 0u) {
+        const u8 *v = s + pfx;
+        u32 vn = n - pfx;
+        if (vn >= 1u) {
+            u8 m = 0xFFu;
+            if (v[0] == 'a' || v[0] == '1') m = 0u;
+            else if (v[0] == 'm') m = 1u;
+            else if (v[0] == '0') m = 2u;
+            else if (v[0] == 'o') m = (vn >= 2u && v[1] == 'n') ? 0u : 2u;
+            if (m != 0xFFu) {
+                g_comp_screen_mode  = m;
+                g_comp_screen_dirty = 1u;
+                g_comp_gps_dirty    = 1u;
+            }
+        }
+        put_cstr(w, "OK");
+    } else if (mc_str_eq(s, n, "get path.hash.mode")) {
+        put_cstr(w, "> ");
+        cmp_put8(w, (u8)('0' + g_comp_hash_mode));
+    } else if ((pfx = mc_str_starts(s, n, "set path.hash.mode ")) != 0u) {
+        if (n == 20u && s[pfx] >= '0' && s[pfx] <= '2') {
+            u8 hm = (u8)(s[pfx] - '0');
+            g_comp_hash_mode = hm;
+            node->flags = (u16)((node->flags & ~NODE_FLAG_HASH_MODE_MASK) |
+                                ((u16)hm << NODE_FLAG_HASH_MODE_SHIFT));
+            g_comp_gps_dirty = 1u;
+            put_cstr(w, "OK");
+        } else {
+            put_cstr(w, "Error, must be 0,1, or 2");
+        }
+    } else if (mc_v119_cli_ext && w->pos < w->cap) {
+        u32 r = mc_v119_cli_ext(node, s, n, w->buf + w->pos, w->cap - w->pos);
+        if (r > 0u) w->pos += r;
+        else put_cstr(w, "OK");
+    } else {
+        put_cstr(w, "OK");
+    }
+    return wrap_frame(out_frame, w->pos);
+}
+
+u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
+                              u8 *out_frame, u32 out_cap) {
+    if (in_len < 4u || out_cap < 4u) return 0u;
+    if (in_frame[0] != COMP_FRAME_IN) return 0u;
+    u32 plen = mc_rd_le16(in_frame + 1u);
+    if (plen == 0u || plen > COMP_MAX_FRAME_SIZE || plen + 3u > in_len) return 0u;
+
+    const u8 *in = in_frame + 3u;
+    mc_companion_init_channels();
+
+    CompWriter w = { out_frame + 3u, 0u, out_cap - 3u };
+    u8 cmd = in[0];
+
+    switch (cmd) {
+    case CMD_DEVICE_QUERY: {
+        if (plen >= 2u) g_comp_app_ver = in[1];
+        cmp_put8(&w, RESP_CODE_DEVICE_INFO);
+        cmp_put8(&w, COMP_FW_VER_CODE);
+        cmp_put8(&w, (u8)(COMP_MAX_CONTACTS / 2u));
+        cmp_put8(&w, COMP_MAX_CHANNELS);
+        u32 pin = g_comp_ble_pin;
+        if (pin == 0u && node->board_id == BOARD_PROMICRO) pin = 123456u;
+        cmp_put32(&w, pin);
+        cmp_put_str_padded(&w, k_cmp_build, 12u);
+        cmp_put_str_padded(&w, k_cmp_mfr,   40u);
+        cmp_put_str_padded(&w, k_cmp_fw,    20u);
+        cmp_put8(&w, (u8)(node->flags & 1u));
+        cmp_put8(&w, g_comp_hash_mode);
+        return wrap_frame(out_frame, w.pos);
+    }
+
+    case CMD_APP_START: {
+        g_comp_contact_iter = 0u;
+        cmp_put8(&w, RESP_CODE_SELF_INFO);
+        cmp_put8(&w, node->role ? node->role : MC_ADV_TYPE_CHAT);
+        cmp_put8(&w, (u8)node->radio.tx_power);
+        cmp_put8(&w, 22u);
+        cmp_put_bytes(&w, node->pub_key, MC_PUB_KEY_SIZE);
+        cmp_put32(&w, (u32)node->lat_udeg);
+        cmp_put32(&w, (u32)node->lon_udeg);
+        cmp_put8(&w, g_comp_multi_acks);
+        cmp_put8(&w, g_comp_loc_policy);
+        cmp_put8(&w, g_comp_telem_modes);
+        cmp_put8(&w, g_comp_manual_add);
+        cmp_put32(&w, mc_udiv32(node->radio.freq_hz, 1000u));
+        cmp_put32(&w, node->radio.bw_hz);
+        cmp_put8(&w, node->radio.sf);
+        cmp_put8(&w, node->radio.cr);
+        for (u32 i = 0; i < 31u && node->node_name[i] != 0u; i++) {
+            cmp_put8(&w, node->node_name[i]);
+        }
+        return wrap_frame(out_frame, w.pos);
+    }
+
+    case CMD_GET_CHANNEL: {
+        if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u8 idx = in[1];
+        if (idx >= COMP_MAX_CHANNELS) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        const CompChannel *ch = &g_comp_channels[idx];
+        cmp_put8(&w, RESP_CODE_CHANNEL_INFO);
+        cmp_put8(&w, idx);
+        cmp_put_padded(&w, ch->name, 32u);
+        cmp_put_bytes(&w, ch->secret, 16u);
+        return wrap_frame(out_frame, w.pos);
+    }
+
+    case CMD_SET_CHANNEL: {
+        if (plen >= 66u) return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
+        if (plen < 50u)  return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if (in[1] >= COMP_MAX_CHANNELS) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        mc_companion_set_channel(in[1], in + 2u, in + 34u, 16u);
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_SEND_CHANNEL_TXT_MSG: {
+        if (plen < 7u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if (in[1] != 0u) return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
+        u8 idx = in[2];
+        if (idx >= COMP_MAX_CHANNELS || !g_comp_channels[idx].used) {
+            return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        }
+        const CompChannel *ch = &g_comp_channels[idx];
+        u8 plain[184];
+        u32 ts = mc_rd_le32(in + 3u);
+        if (ts == 0u) ts = node->rtc_sec;
+        mc_wr_le32(plain, ts);
+        plain[4] = 0u;
+        u32 pos = 5u;
+        for (u32 i = 0; i < 31u && node->node_name[i] != 0u; i++) plain[pos++] = node->node_name[i];
+        plain[pos++] = ':';
+        plain[pos++] = ' ';
+        for (u32 i = 7u; i < plen && pos < 165u && in[i] != 0u; i++) plain[pos++] = in[i];
+
+        memset(&g_comp_tx_pkt, 0, 12u);
+        g_comp_tx_pkt.header = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD);
+        g_comp_tx_pkt.path_len = 0u;
+        g_comp_tx_pkt.payload[0] = ch->hash;
+        u32 elen = mc_encrypt_then_mac(ch->secret, g_comp_tx_pkt.payload + 1u, plain, pos);
+        g_comp_tx_pkt.payload_len = (u16)(elen + 1u);
+        mc_companion_apply_flood_scope(&g_comp_tx_pkt);
+        cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+        node->flags |= NODE_FLAG_TX_PENDING;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_SEND_CHANNEL_DATA: {
+        if (plen < 5u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        u8 idx = in[1];
+        u8 path_len = in[2];
+        u32 pbytes = 0u;
+        if (path_len != OUT_PATH_UNKNOWN) {
+            u32 valid = 0u;
+            pbytes = cmp_path_bytes(path_len, &valid);
+            if (!valid) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        }
+        if (plen < pbytes + 5u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        u16 dt = mc_rd_le16(in + 3u + pbytes);
+        if (dt == 0u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        u32 dlen = plen - (pbytes + 5u);
+        if (dlen > MAX_GROUP_DATA_LENGTH) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        if (idx >= COMP_MAX_CHANNELS || !g_comp_channels[idx].used) {
+            return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        }
+        const CompChannel *ch = &g_comp_channels[idx];
+        u8 plain[184];
+        mc_wr_le16(plain, dt);
+        plain[2] = (u8)dlen;
+        if (dlen > 0u) memcpy(plain + 3u, in + 5u + pbytes, dlen);
+
+        memset(&g_comp_tx_pkt, 0, 12u);
+        g_comp_tx_pkt.payload[0] = ch->hash;
+        u32 elen = mc_encrypt_then_mac(ch->secret, g_comp_tx_pkt.payload + 1u, plain, dlen + 3u);
+        g_comp_tx_pkt.payload_len = (u16)(elen + 1u);
+        if (path_len == OUT_PATH_UNKNOWN) {
+            g_comp_tx_pkt.header = (u8)((MC_PT_GRP_DATA << 2) | MC_ROUTE_FLOOD);
+            g_comp_tx_pkt.path_len = 0u;
+            mc_companion_apply_flood_scope(&g_comp_tx_pkt);
+        } else {
+            g_comp_tx_pkt.header = (u8)((MC_PT_GRP_DATA << 2) | MC_ROUTE_DIRECT);
+            g_comp_tx_pkt.path_len = path_len;
+            if (pbytes > 0u) memcpy(g_comp_tx_pkt.path, in + 3u, pbytes);
+        }
+        cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+        node->flags |= NODE_FLAG_TX_PENDING;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_SEND_TXT_MSG: {
+        if (plen < 14u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u8 txt_type = in[1];
+        if (txt_type != 0u && txt_type != 1u && txt_type != 3u) {
+            return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
+        }
+        u8 attempt = in[2];
+        u8 peer_pub[32], secret32[32], temp[184];
+        CompContact *slot = 0;
+        if (!cmp_lookup_peer_slot(node, in + 7u, 6u, peer_pub, 0, &slot)) {
+            return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        }
+        u32 tlen = 0;
+        while (13u + tlen < plen && in[13u + tlen] != 0u) tlen++;
+        if (tlen > 160u || (txt_type == 0u && attempt > 3u && tlen > 158u)) {
+            return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
+        }
+        if (!mc_ed25519_key_exchange(node->prv_key, peer_pub, secret32)) {
+            return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
+        }
+        u32 ts;
+        if (txt_type == 0u) {
+            ts = mc_rd_le32(in + 3u);
+            if (ts == 0u) ts = node->rtc_sec;
+        } else {
+            ts = cmp_unique_ts(node);
+        }
+        mc_wr_le32(temp, ts);
+        temp[4] = (u8)((txt_type << 2) | (attempt & 3u));
+        if (tlen > 0u) memcpy(temp + 5u, in + 13u, tlen);
+        u32 temp_len = 5u + tlen;
+
+        u32 expected_ack = 0u;
+        if (txt_type == 0u) {
+            u8 sha_ctx[108], hash[32];
+            mc_sha256_init(sha_ctx);
+            mc_sha256_update(sha_ctx, temp, temp_len);
+            mc_sha256_update(sha_ctx, node->pub_key, 32u);
+            mc_sha256_final(sha_ctx, hash);
+            if (attempt > 3u) {
+                temp[temp_len++] = 0u;
+                temp[temp_len++] = attempt;
+            }
+            expected_ack = mc_rd_le32(hash);
+            if (mc_ack_table_add) mc_ack_table_add(0, expected_ack, node->uptime_ms, peer_pub);
+        }
+
+        memset(&g_comp_tx_pkt, 0, 12u);
+        g_comp_tx_pkt.header = (u8)(MC_PT_TXT_MSG << 2);
+        g_comp_tx_pkt.payload[0] = peer_pub[0];
+        g_comp_tx_pkt.payload[1] = node->pub_key[0];
+        u32 elen = mc_encrypt_then_mac(secret32, g_comp_tx_pkt.payload + 2u, temp, temp_len);
+        g_comp_tx_pkt.payload_len = (u16)(elen + 2u);
+        u32 sent_flag = cmp_route_to_contact(node, &g_comp_tx_pkt, slot);
+
+        cmp_put8(&w, RESP_CODE_SENT);
+        cmp_put8(&w, (u8)sent_flag);
+        cmp_put32(&w, expected_ack);
+        cmp_put32(&w, 5000u);
+        return wrap_frame(out_frame, w.pos);
+    }
+
+    case CMD_GET_DEVICE_TIME:
+        cmp_put8(&w, RESP_CODE_CURR_TIME);
+        cmp_put32(&w, node->rtc_sec);
+        return wrap_frame(out_frame, w.pos);
+
+    case CMD_SET_DEVICE_TIME:
+        if (plen < 5u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        node->rtc_sec = mc_rd_le32(in + 1u);
+        if (mc_timesync_note_set) mc_timesync_note_set(node, TIME_CLOCK_APPROX);
+        g_comp_ts_dirty = 1u;
+        return finish_ok(out_frame, &w);
+
+    case CMD_SET_ADVERT_LATLON:
+        if (plen < 9u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        node->lat_udeg = (i32)mc_rd_le32(in + 1u);
+        node->lon_udeg = (i32)mc_rd_le32(in + 5u);
+        return finish_ok(out_frame, &w);
+
+    case CMD_SET_ADVERT_NAME: {
+        if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u32 nlen = plen - 1u;
+        if (nlen > 31u) nlen = 31u;
+        u32 i = 0;
+        while (i < nlen && in[1u + i] != 0u) {
+            node->node_name[i] = in[1u + i];
+            i++;
+        }
+        node->node_name[i] = 0u;
+        g_comp_name_dirty = 1u;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_SET_RADIO_PARAMS: {
+        if (plen < 11u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u32 fkhz = mc_rd_le32(in + 1u);
+        u32 bw   = mc_rd_le32(in + 5u);
+        u8  sf   = in[9];
+        u8  cr   = in[10];
+        if (fkhz < 150000u || fkhz > 2500000u || bw < 7000u || bw > 500000u ||
+            sf < 5u || sf > 12u || cr < 5u || cr > 8u) {
+            return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        }
+        node->radio.freq_hz      = fkhz * 1000u;
+        node->radio.bw_hz        = bw;
+        node->radio.sf           = sf;
+        node->radio.cr           = cr;
+        node->radio.preamble_len = (sf <= 8u) ? 32u : 16u;
+        node->flags |= NODE_FLAG_RADIO_DIRTY;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_SET_RADIO_TX_POWER: {
+        if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        i8 tx = (i8)in[1];
+        if (tx < -9 || tx > 22) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        node->radio.tx_power = tx;
+        node->flags |= NODE_FLAG_RADIO_DIRTY;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_SEND_SELF_ADVERT: {
+        u32 is_flood = (plen >= 2u && in[1] == 1u) ? 1u : 0u;
+        mc_advert_build_packet(node, &g_comp_tx_pkt);
+        if (is_flood) {
+            g_comp_tx_pkt.header   = (u8)((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD);
+            g_comp_tx_pkt.path_len = 0u;
+            mc_companion_apply_flood_scope(&g_comp_tx_pkt);
+        } else {
+            g_comp_tx_pkt.header   = (u8)((MC_PT_ADVERT << 2) | MC_ROUTE_DIRECT);
+            g_comp_tx_pkt.path_len = 0u;
+            g_comp_tx_pkt.tc0      = 0u;
+            g_comp_tx_pkt.tc1      = 0u;
+        }
+        cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+        node->flags |= NODE_FLAG_TX_PENDING;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_GET_CONTACTS:
+        g_comp_contact_since  = (plen >= 5u) ? mc_rd_le32(in + 1u) : 0u;
+        g_comp_contact_max_ts = 0u;
+        g_comp_contact_iter   = 1u;
+        cmp_put8(&w, RESP_CODE_CONTACTS_START);
+        cmp_put32(&w, g_comp_contact_cnt);
+        return wrap_frame(out_frame, w.pos);
+
+    case CMD_ADD_UPDATE_CONTACT: {
+        if (plen < 36u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u32 cnt = g_comp_contact_cnt;
+        if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
+        CompContact *slot = 0;
+        for (u32 i = 0; i < cnt; i++) {
+            if (memcmp(g_comp_contacts[i].pub_key, in + 1u, 32u) == 0) {
+                slot = &g_comp_contacts[i];
+                break;
+            }
+        }
+        if (!slot) {
+            if (cnt < COMP_MAX_CONTACTS) {
+                slot = &g_comp_contacts[cnt];
+                g_comp_contact_cnt = cnt + 1u;
+            } else {
+                slot = &g_comp_contacts[COMP_MAX_CONTACTS - 1u];
+            }
+            memset(slot, 0, sizeof(*slot));
+        }
+        memcpy(slot->pub_key, in + 1u, 32u);
+        slot->type         = in[33];
+        slot->flags        = in[34];
+        slot->out_path_len = in[35];
+        if (plen >= 100u) memcpy(slot->out_path, in + 36u, 64u);
+        if (plen >= 132u) {
+            memcpy(slot->name, in + 100u, 31u);
+            slot->name[31] = 0u;
+        }
+        slot->lastmod = node->rtc_sec;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_REMOVE_CONTACT: {
+        if (plen < 33u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u32 cnt = g_comp_contact_cnt;
+        if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
+        for (u32 i = 0; i < cnt; i++) {
+            if (memcmp(g_comp_contacts[i].pub_key, in + 1u, 32u) == 0) {
+                cnt--;
+                g_comp_contact_cnt = cnt;
+                if (i < cnt) {
+                    memmove(&g_comp_contacts[i], &g_comp_contacts[i + 1u],
+                            (cnt - i) * sizeof(CompContact));
+                }
+                return finish_ok(out_frame, &w);
+            }
+        }
+        return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+    }
+
+    case CMD_GET_CONTACT_BY_KEY: {
+        if (plen < 33u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u32 cnt = g_comp_contact_cnt;
+        if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
+        for (u32 i = 0; i < cnt; i++) {
+            if (memcmp(g_comp_contacts[i].pub_key, in + 1u, 32u) == 0) {
+                emit_contact_record(&w, &g_comp_contacts[i]);
+                return wrap_frame(out_frame, w.pos);
+            }
+        }
+        return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+    }
+
+    case CMD_SYNC_NEXT_MESSAGE: {
+        u32 mlen = mc_companion_pop_msg(w.buf);
+        if (mlen > 0u) return wrap_frame(out_frame, mlen);
+        cmp_put8(&w, RESP_CODE_NO_MORE_MSGS);
+        return wrap_frame(out_frame, w.pos);
+    }
+
+    case CMD_GET_BATT_AND_STORAGE:
+        cmp_put8(&w, RESP_CODE_BATT_STORAGE);
+        cmp_put16(&w, node->batt_mv);
+        cmp_put32(&w, 4u);
+        cmp_put32(&w, 64u);
+        return wrap_frame(out_frame, w.pos);
+
+    case CMD_EXPORT_PRIVATE_KEY:
+        cmp_put8(&w, RESP_CODE_PRIVATE_KEY);
+        cmp_put_bytes(&w, node->prv_key, MC_PRV_KEY_SIZE);
+        return wrap_frame(out_frame, w.pos);
+
+    case CMD_REBOOT:
+        node->flags |= NODE_FLAG_REBOOT;
+        return finish_ok(out_frame, &w);
+
+    case CMD_SET_DEFAULT_FLOOD_SCOPE: {
+        if (plen == 1u) {
+            g_comp_scope_name[0] = 0u;
+            memset(g_comp_scope_key, 0, 16u);
+            return finish_ok(out_frame, &w);
+        }
+        if (plen < 48u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u32 nlen = 0;
+        while (nlen < 31u && in[1u + nlen] != 0u) nlen++;
+        if (nlen == 0u || nlen >= 31u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        memcpy(g_comp_scope_name, in + 1u, nlen);
+        g_comp_scope_name[nlen] = 0u;
+        memcpy(g_comp_scope_key, in + 32u, 16u);
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_GET_DEFAULT_FLOOD_SCOPE:
+        cmp_put8(&w, RESP_CODE_DEFAULT_FLOOD_SCOPE);
+        if (g_comp_scope_name[0] != 0u) {
+            cmp_put_padded(&w, g_comp_scope_name, 31u);
+            cmp_put_bytes(&w, g_comp_scope_key, 16u);
+        }
+        return wrap_frame(out_frame, w.pos);
+
+    case CMD_RESET_PATH: {
+        if (plen < 33u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u32 cnt = g_comp_contact_cnt;
+        if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
+        for (u32 i = 0; i < cnt; i++) {
+            if (memcmp(g_comp_contacts[i].pub_key, in + 1u, 32u) == 0) {
+                g_comp_contacts[i].out_path_len = OUT_PATH_UNKNOWN;
+                break;
+            }
+        }
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_SET_DEVICE_PIN: {
+        if (plen < 5u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u32 pin = mc_rd_le32(in + 1u);
+        if (pin != 0u && (pin < 100000u || pin > 999999u)) {
+            return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        }
+        g_comp_ble_pin   = pin;
+        g_comp_pin_dirty = 1u;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_GET_CUSTOM_VARS: {
+        cmp_put8(&w, RESP_CODE_CUSTOM_VARS);
+        put_cstr(&w, "gps:");
+        cmp_put8(&w, (u8)('0' + g_comp_gps_en));
+        put_cstr(&w, ",screen:");
+        if (g_comp_screen_mode == 0u) put_cstr(&w, "auto");
+        else if (g_comp_screen_mode == 2u) put_cstr(&w, "off");
+        else put_cstr(&w, "manual");
+        put_cstr(&w, ",led:");
+        cmp_put8(&w, (u8)('0' + g_comp_led_en));
+        put_cstr(&w, ",flood_guard:");
+        cmp_put8(&w, (u8)('0' + g_comp_fg_en));
+        put_cstr(&w, ",time_sync:");
+        u32 tm = mc_timesync_get_mode ? mc_timesync_get_mode() : TIME_MODE_LISTEN;
+        if (tm == TIME_MODE_OFF) put_cstr(&w, "off");
+        else if (tm == TIME_MODE_AUTO) put_cstr(&w, "auto");
+        else put_cstr(&w, "listen");
+        return wrap_frame(out_frame, w.pos);
+    }
+
+    case CMD_SET_CUSTOM_VAR: {
+        if (plen < 4u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        const u8 *k = in + 1u;
+        u32 total = plen - 1u;
+        u32 colon = 0;
+        while (colon < total && k[colon] != ':') colon++;
+        if (colon >= total) return finish_ok(out_frame, &w);
+        const u8 *v = k + colon + 1u;
+        u32 vn = total - colon - 1u;
+        while (vn > 0u && (v[vn - 1u] == 0u || v[vn - 1u] == ' ')) vn--;
+
+        if (colon == 3u && k[0] == 'g' && k[1] == 'p' && k[2] == 's') {
+            u8 en = 0u;
+            if (vn >= 1u && v[0] == '1') en = 1u;
+            else if (vn >= 2u && v[0] == 'o' && v[1] == 'n') en = 1u;
+            g_comp_gps_en = en;
+            u8 *gps_v = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
+            if (gps_v) *gps_v = en ? 0u : 0xFFu;
+            g_comp_ts_dirty  = 1u;
+            g_comp_gps_dirty = 1u;
+            return finish_ok(out_frame, &w);
+        }
+        if (colon == 3u && k[0] == 'l' && k[1] == 'e' && k[2] == 'd') {
+            if (vn == 0u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            if (v[0] == '1' || (vn >= 2u && v[0] == 'o' && v[1] == 'n')) g_comp_led_en = 1u;
+            else if (v[0] == '0' || (vn >= 2u && v[0] == 'o' && v[1] == 'f')) g_comp_led_en = 0u;
+            else return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            return finish_ok(out_frame, &w);
+        }
+        if (colon == 6u && k[0] == 's' && k[1] == 'c') {
+            if (vn == 0u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            u8 m;
+            if (v[0] == 'a' || v[0] == '1' || (vn >= 2u && v[0] == 'o' && v[1] == 'n')) m = 0u;
+            else if (v[0] == 'm') m = 1u;
+            else if (v[0] == '0' || (vn >= 2u && v[0] == 'o' && v[1] == 'f')) m = 2u;
+            else return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            g_comp_screen_mode  = m;
+            g_comp_screen_dirty = 1u;
+            g_comp_gps_dirty    = 1u;
+            return finish_ok(out_frame, &w);
+        }
+        if (colon == 11u && k[0] == 'f' && k[6] == 'g') {
+            if (vn == 0u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            if (v[0] == '1' || (vn >= 2u && v[0] == 'o' && v[1] == 'n')) g_comp_fg_en = 1u;
+            else if (v[0] == '0' || (vn >= 2u && v[0] == 'o' && v[1] == 'f')) g_comp_fg_en = 0u;
+            else return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            return finish_ok(out_frame, &w);
+        }
+        if (colon == 9u && k[0] == 't' && k[4] == '_') {
+            if (vn == 3u && v[0] == 'n' && v[1] == 'o' && v[2] == 'w') {
+                if (mc_timesync_build_req && mc_timesync_build_req(node, &g_comp_tx_pkt)) {
+                    cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+                    node->flags |= NODE_FLAG_TX_PENDING;
+                }
+                return finish_ok(out_frame, &w);
+            }
+            if (vn == 0u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            u32 tm = TIME_MODE_LISTEN;
+            if (v[0] == '0' || (vn == 3u && v[0] == 'o' && v[1] == 'f')) tm = TIME_MODE_OFF;
+            else if (v[0] == '2' || v[0] == 'a') tm = TIME_MODE_AUTO;
+            if (mc_timesync_set_mode) mc_timesync_set_mode(tm);
+            return finish_ok(out_frame, &w);
+        }
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_SET_TUNING_PARAMS:
+        if (plen < 9u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        g_comp_rx_delay_ms   = mc_rd_le32(in + 1u);
+        g_comp_airtime_milli = mc_rd_le32(in + 5u);
+        return finish_ok(out_frame, &w);
+
+    case CMD_GET_TUNING_PARAMS:
+        cmp_put8(&w, RESP_CODE_TUNING_PARAMS);
+        cmp_put32(&w, g_comp_rx_delay_ms);
+        cmp_put32(&w, g_comp_airtime_milli);
+        return wrap_frame(out_frame, w.pos);
+
+    case CMD_SET_OTHER_PARAMS:
+        if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        g_comp_manual_add = in[1] & 1u;
+        if (plen >= 3u) g_comp_telem_modes = in[2];
+        if (plen >= 4u) g_comp_loc_policy  = in[3];
+        if (plen >= 5u) g_comp_multi_acks  = in[4] & 1u;
+        return finish_ok(out_frame, &w);
+
+    case CMD_GET_STATS: {
+        if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u8 st = in[1];
+        if (st > 2u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        cmp_put8(&w, RESP_CODE_STATS_V14);
+        cmp_put8(&w, st);
+        if (st == 0u) {
+            cmp_put16(&w, node->batt_mv);
+            cmp_put32(&w, mc_udiv32(node->uptime_ms, 1000u));
+            cmp_put16(&w, 0u);
+            cmp_put8(&w, 0u);
+        } else if (st == 1u) {
+            cmp_put16(&w, 0xFF90u);
+            cmp_put8(&w, 0xAAu);
+            cmp_put8(&w, (u8)node->neighbors[0].snr);
+            cmp_put32(&w, 0u);
+            cmp_put32(&w, 0u);
+        } else {
+            cmp_put32(&w, node->rx_count);
+            cmp_put32(&w, node->tx_count);
+            cmp_put32(&w, node->tx_count);
+            cmp_put32(&w, 0u);
+            cmp_put32(&w, node->rx_count);
+            cmp_put32(&w, 0u);
+            cmp_put32(&w, node->err_count);
+        }
+        return wrap_frame(out_frame, w.pos);
+    }
+
+    case CMD_SET_AUTOADD_CONFIG:
+        if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        g_comp_autoadd_cfg = in[1];
+        if (plen >= 3u) g_comp_autoadd_hops = (in[2] > 64u) ? 64u : in[2];
+        return finish_ok(out_frame, &w);
+
+    case CMD_GET_AUTOADD_CONFIG:
+        cmp_put8(&w, RESP_CODE_AUTOADD_CFG);
+        cmp_put8(&w, g_comp_autoadd_cfg);
+        cmp_put8(&w, g_comp_autoadd_hops);
+        return wrap_frame(out_frame, w.pos);
+
+    case CMD_GET_ALLOWED_REPEAT_FREQ:
+        cmp_put8(&w, RESP_CODE_REPEAT_FREQ);
+        cmp_put32(&w, 433000u); cmp_put32(&w, 435000u);
+        cmp_put32(&w, 868000u); cmp_put32(&w, 870000u);
+        cmp_put32(&w, 902000u); cmp_put32(&w, 928000u);
+        return wrap_frame(out_frame, w.pos);
+
+    case CMD_SET_FLOOD_SCOPE_KEY:
+        if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if (in[1] == 1u) {
+            g_comp_send_unscoped = 1u;
+            return finish_ok(out_frame, &w);
+        }
+        if (in[1] != 0u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        g_comp_send_unscoped = 0u;
+        if (plen >= 18u) memcpy(g_comp_send_scope, in + 2u, 16u);
+        else             memset(g_comp_send_scope, 0, 16u);
+        return finish_ok(out_frame, &w);
+
+    case CMD_SET_PATH_HASH_MODE:
+        if (plen < 3u || in[1] != 0u || in[2] >= 3u) {
+            return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        }
+        g_comp_hash_mode = in[2];
+        node->flags = (u16)((node->flags & ~NODE_FLAG_HASH_MODE_MASK) |
+                            ((u16)in[2] << NODE_FLAG_HASH_MODE_SHIFT));
+        return finish_ok(out_frame, &w);
+
+    case CMD_SHARE_CONTACT: {
+        if (plen < 33u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        const u8 *raw = 0;
+        u32 rlen = cmp_blob_get(in + 1u, &raw);
+        if (rlen == 0u || !mc_packet_parse(raw, rlen, &g_comp_tx_pkt)) {
+            return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        }
+        g_comp_tx_pkt.header   = (u8)((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD);
+        g_comp_tx_pkt.path_len = 0u;
+        g_comp_tx_pkt.tc0      = 0u;
+        g_comp_tx_pkt.tc1      = 0u;
+        mc_companion_apply_flood_scope(&g_comp_tx_pkt);
+        cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+        node->flags |= NODE_FLAG_TX_PENDING;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_EXPORT_CONTACT: {
+        if (plen >= 33u) {
+            const u8 *raw = 0;
+            u32 rlen = cmp_blob_get(in + 1u, &raw);
+            if (rlen == 0u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+            cmp_put8(&w, RESP_CODE_EXPORT_CONTACT);
+            cmp_put_bytes(&w, raw, rlen);
+            return wrap_frame(out_frame, w.pos);
+        }
+        Packet self_pkt;
+        u8 raw_buf[256];
+        mc_advert_build_packet(node, &self_pkt);
+        i32 rlen = mc_packet_encode(&self_pkt, raw_buf);
+        if (rlen <= 0) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        cmp_put8(&w, RESP_CODE_EXPORT_CONTACT);
+        cmp_put_bytes(&w, raw_buf, (u32)rlen);
+        return wrap_frame(out_frame, w.pos);
+    }
+
+    case CMD_IMPORT_CONTACT: {
+        if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        Packet pkt;
+        if (!mc_packet_parse(in + 1u, plen - 1u, &pkt)) {
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        }
+        if (((pkt.header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK) != MC_PT_ADVERT ||
+            mc_advert_verify_packet(&pkt) != 1u) {
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        }
+        pkt.header   = (u8)((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD);
+        pkt.path_len = 0u;
+        pkt.tc0      = 0u;
+        pkt.tc1      = 0u;
+        u8 canon[256];
+        i32 clen = mc_packet_encode(&pkt, canon);
+        if (clen > 0) cmp_blob_put(pkt.payload, canon, (u32)clen);
+        mc_companion_upsert_advert(node, &pkt);
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_IMPORT_PRIVATE_KEY:
+        if (plen < 65u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if ((in[1] & 7u) != 0u || (in[32] & 0xC0u) != 0x40u) {
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        }
+        memcpy(node->prv_key, in + 1u, 64u);
+        mc_ed25519_derive_pub(node->prv_key, node->pub_key);
+        return finish_ok(out_frame, &w);
+
+    case CMD_SEND_RAW_DATA: {
+        if (plen < 6u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        u8 path_len = in[1];
+        u32 valid = 0u;
+        u32 pbytes = cmp_path_bytes(path_len, &valid);
+        if (!valid) return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
+        u32 pay_off = pbytes + 2u;
+        if (plen < pay_off + 4u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        u32 dlen = plen - pay_off;
+        if (dlen > MC_MAX_PACKET_PAYLOAD) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
+        memset(&g_comp_tx_pkt, 0, 12u);
+        g_comp_tx_pkt.header      = (u8)((MC_PT_RAW_CUSTOM << 2) | MC_ROUTE_DIRECT);
+        g_comp_tx_pkt.path_len    = path_len;
+        g_comp_tx_pkt.payload_len = (u16)dlen;
+        if (pbytes > 0u) memcpy(g_comp_tx_pkt.path, in + 2u, pbytes);
+        memcpy(g_comp_tx_pkt.payload, in + pay_off, dlen);
+        cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+        node->flags |= NODE_FLAG_TX_PENDING;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_HAS_CONNECTION: {
+        if (plen < 33u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u32 cnt = g_comp_conn_cnt;
+        if (cnt > COMP_MAX_CONNS) cnt = COMP_MAX_CONNS;
+        for (u32 i = 0; i < cnt; i++) {
+            if (memcmp(g_comp_conns[i].pub_key, in + 1u, 32u) == 0) {
+                return finish_ok(out_frame, &w);
+            }
+        }
+        return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+    }
+
+    case CMD_LOGOUT: {
+        if (plen < 33u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u32 cnt = g_comp_conn_cnt;
+        if (cnt > COMP_MAX_CONNS) cnt = COMP_MAX_CONNS;
+        for (u32 i = 0; i < cnt; i++) {
+            if (memcmp(g_comp_conns[i].pub_key, in + 1u, 32u) == 0) {
+                cnt--;
+                g_comp_conn_cnt = cnt;
+                if (i < cnt) {
+                    memmove(&g_comp_conns[i], &g_comp_conns[i + 1u],
+                            (cnt - i) * sizeof(CompConn));
+                }
+                break;
+            }
+        }
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_SEND_LOGIN:
+        if (plen < 33u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if (plen - 33u > 15u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        return handle_anon_common(node, in, plen, out_frame, &w, 1);
+
+    case CMD_SEND_ANON_REQ:
+        if (plen < 34u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if (plen - 33u > 130u) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
+        return handle_anon_common(node, in, plen, out_frame, &w, 0);
+
+    case CMD_SEND_STATUS_REQ:
+        if (plen < 33u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        return handle_sreq_common(node, in, plen, in + 1u, 1u, out_frame, &w);
+
+    case CMD_SEND_TELEMETRY_REQ:
+        if (plen == 4u) {
+            cmp_put8(&w, PUSH_CODE_TELEM_RESP);
+            cmp_put8(&w, 0u);
+            cmp_put_bytes(&w, node->pub_key, 6u);
+            cmp_put8(&w, 1u);
+            cmp_put8(&w, 116u);
+            u32 mv10 = mc_udiv32((u32)node->batt_mv + 5u, 10u);
+            cmp_put8(&w, (u8)(mv10 >> 8));
+            cmp_put8(&w, (u8)(mv10 & 0xFFu));
+            if (node->temp_valid) {
+                cmp_put8(&w, 1u);
+                cmp_put8(&w, LPP_TEMPERATURE);
+                cmp_put8(&w, (u8)((u16)node->temp_dc >> 8));
+                cmp_put8(&w, (u8)((u16)node->temp_dc & 0xFFu));
+            }
+            if (hal_sensors_poll_lpp && w.cap >= 12u) {
+                w.pos = hal_sensors_poll_lpp(w.buf + 8u, w.cap - 8u, w.pos - 8u) + 8u;
+            }
+            return wrap_frame(out_frame, w.pos);
+        }
+        if (plen < 36u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        return handle_sreq_common(node, in, plen, in + 4u, 2u, out_frame, &w);
+
+    case CMD_SEND_BINARY_REQ:
+        if (plen < 34u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if (plen - 33u > 160u) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
+        return handle_sreq_common(node, in, plen, in + 1u, 3u, out_frame, &w);
+
+    case CMD_SEND_PATH_DISCOVERY_REQ:
+        if (plen < 34u || in[1] != 0u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        return handle_sreq_common(node, in, plen, in + 2u, 4u, out_frame, &w);
+
+    case CMD_SIGN_START:
+        g_comp_sign_len    = 0u;
+        g_comp_sign_active = 1u;
+        cmp_put8(&w, RESP_CODE_SIGN_START);
+        cmp_put8(&w, 0u);
+        cmp_put32(&w, COMP_MAX_SIGN_LEN);
+        return wrap_frame(out_frame, w.pos);
+
+    case CMD_SIGN_DATA: {
+        if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if (!g_comp_sign_active) return finish_err(out_frame, &w, ERR_CODE_BAD_STATE);
+        u32 dlen = plen - 1u;
+        if (g_comp_sign_len + dlen > COMP_MAX_SIGN_LEN) {
+            return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
+        }
+        memcpy(g_comp_sign_buf + g_comp_sign_len, in + 1u, dlen);
+        g_comp_sign_len += dlen;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_SIGN_FINISH: {
+        if (!g_comp_sign_active) return finish_err(out_frame, &w, ERR_CODE_BAD_STATE);
+        g_comp_sign_active = 0u;
+        u8 sig64[64];
+        mc_ed25519_sign(node->prv_key, node->pub_key, g_comp_sign_buf, g_comp_sign_len, sig64);
+        cmp_put8(&w, RESP_CODE_SIGNATURE);
+        cmp_put_bytes(&w, sig64, 64u);
+        return wrap_frame(out_frame, w.pos);
+    }
+
+    case CMD_SEND_TRACE_PATH: {
+        if (plen < 11u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        u32 pbytes = plen - 10u;
+        if (pbytes > MC_MAX_PACKET_PAYLOAD - 9u) {
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        }
+        u32 psz = in[9] & 3u;
+        u32 hsz = 1u << psz;
+        if ((pbytes & (hsz - 1u)) != 0u || (pbytes >> psz) > 63u) {
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        }
+        u32 tag4 = mc_rd_le32(in + 1u);
+        memset(&g_comp_tx_pkt, 0, 12u);
+        g_comp_tx_pkt.header      = (u8)((MC_PT_TRACE << 2) | MC_ROUTE_DIRECT);
+        g_comp_tx_pkt.path_len    = 0u;
+        g_comp_tx_pkt.payload_len = (u16)(plen - 1u);
+        memcpy(g_comp_tx_pkt.payload, in + 1u, plen - 1u);
+        cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+        node->flags |= NODE_FLAG_TX_PENDING;
+        cmp_put8(&w, RESP_CODE_SENT);
+        cmp_put8(&w, 0u);
+        cmp_put32(&w, tag4);
+        cmp_put32(&w, 5000u);
+        return wrap_frame(out_frame, w.pos);
+    }
+
+    case CMD_GET_ADVERT_PATH: {
+        if (plen < 34u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        u32 cnt = g_comp_adv_path_cnt;
+        if (cnt > COMP_MAX_ADV_PATHS) cnt = COMP_MAX_ADV_PATHS;
+        for (u32 i = 0; i < cnt; i++) {
+            const CompAdvPath *ap = &g_comp_adv_paths[i];
+            if (memcmp(ap->pub7, in + 2u, 7u) == 0) {
+                cmp_put8(&w, RESP_CODE_ADVERT_PATH);
+                cmp_put32(&w, ap->recv_ts);
+                cmp_put8(&w, ap->path_len);
+                u32 pb = cmp_path_bytes(ap->path_len, 0);
+                cmp_put_bytes(&w, ap->path, pb);
+                return wrap_frame(out_frame, w.pos);
+            }
+        }
+        return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+    }
+
+    case CMD_FACTORY_RESET:
+        if (plen < 6u || memcmp(in + 1u, "reset", 5u) != 0) {
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        }
+        g_comp_contact_cnt = 0u;
+        g_msgq_count       = 0u;
+        g_msgq_head        = 0u;
+        g_comp_conn_cnt    = 0u;
+        g_comp_ch_inited   = 0u;
+        mc_companion_init_channels();
+        node->flags |= NODE_FLAG_REBOOT;
+        return finish_ok(out_frame, &w);
+
+    case CMD_SEND_CONTROL_DATA: {
+        if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        if ((in[1] & 0x80u) == 0u) return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
+        u32 dlen = plen - 1u;
+        if (dlen > MC_MAX_PACKET_PAYLOAD) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
+        memset(&g_comp_tx_pkt, 0, 12u);
+        g_comp_tx_pkt.header      = (u8)((MC_PT_CONTROL << 2) | MC_ROUTE_DIRECT);
+        g_comp_tx_pkt.path_len    = 0u;
+        g_comp_tx_pkt.payload_len = (u16)dlen;
+        memcpy(g_comp_tx_pkt.payload, in + 1u, dlen);
+        cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+        node->flags |= NODE_FLAG_TX_PENDING;
+        return finish_ok(out_frame, &w);
+    }
+
+    case CMD_SEND_RAW_PACKET:
+        if (plen < 4u || !mc_packet_parse(in + 2u, plen - 2u, &g_comp_tx_pkt)) {
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        }
+        cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+        node->flags |= NODE_FLAG_TX_PENDING;
+        return finish_ok(out_frame, &w);
+
+    case CMD_RUN_CLI_COMMAND:
+        return handle_cli_cmd(node, in, plen, out_frame, &w);
+
+    case MCRS_OPCODE: {
+        if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        if (in[1] == MCRS_SUB_SEND_PEER_DATA) {
+            if (plen < 15u || plen > 15u + MCRS_MAX_PEER_DATA_LEN ||
+                (in[13] | in[14]) == 0u) {
+                return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            }
+        }
+        u32 mlen = mc_mcrs_handle_cmd ? mc_mcrs_handle_cmd(node, in, plen, w.buf, w.cap) : 0u;
+        if (mlen == 0u) return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
+        return wrap_frame(out_frame, mlen);
+    }
+
+    default:
+        return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
+    }
+}
+
+u32 mc_companion_poll_iter_frame(u8 *out_frame) {
+    u32 it = g_comp_contact_iter;
+    if (it == 0u) return 0u;
+
+    CompWriter w = { out_frame + 3u, 0u, 200u };
+    u32 idx = it - 1u;
+    u32 cnt = g_comp_contact_cnt;
+    if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
+
+    while (idx < cnt) {
+        const CompContact *c = &g_comp_contacts[idx];
+        if (c->lastmod > g_comp_contact_since || (c->lastmod == 0u && g_comp_contact_since == 0u)) {
+            g_comp_contact_iter = idx + 2u;
+            if (c->lastmod > g_comp_contact_max_ts) g_comp_contact_max_ts = c->lastmod;
+            emit_contact_record(&w, c);
+            return wrap_frame(out_frame, w.pos);
+        }
+        idx++;
+    }
+
+    g_comp_contact_iter = 0u;
+    cmp_put8(&w, RESP_CODE_END_OF_CONTACTS);
+    cmp_put32(&w, g_comp_contact_max_ts);
+    return wrap_frame(out_frame, w.pos);
+}

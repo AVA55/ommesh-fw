@@ -158,11 +158,13 @@ void mc_sha256(const u8 *data, u32 len, u8 *out32);
 void mc_sha256_init(u8 *ctx108);
 void mc_sha256_update(u8 *ctx108, const u8 *data, u32 len);
 void mc_sha256_final(u8 *ctx108, u8 *out32);
+void mc_hmac_sha256(const u8 *key, u32 key_len, const u8 *msg, u32 msg_len, u8 *out, u32 out_len);
 u32  mc_encrypt_then_mac(const u8 *secret32, u8 *dest, const u8 *src, u32 src_len);
 i32  mc_mac_then_decrypt(const u8 *secret32, u8 *dest, const u8 *src, u32 src_len);
 void mc_ed25519_sign(const u8 *prv64, const u8 *pub32, const u8 *msg, u32 msg_len, u8 *sig64);
 u32  mc_ed25519_verify(const u8 *pub32, const u8 *msg, u32 msg_len, const u8 *sig64);
 u32  mc_ed25519_key_exchange(const u8 *prv64, const u8 *other_pub32, u8 *shared32);
+void mc_ed25519_derive_pub(const u8 *prv64, u8 *pub32);
 
 /* Radio math */
 u32 mc_radio_airtime_ms(const RadioParams *cfg, u32 pkt_len);
