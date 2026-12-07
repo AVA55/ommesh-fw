@@ -104,9 +104,47 @@ void mc_hmac_sha1(const u8 *key, u32 key_len, const u8 *msg, u32 msg_len, u8 *ou
     sha1_final(&c, out20);
 }
 
+static void sha1_hmac_20_fast(const u32 ipad_st[5], const u32 opad_st[5],
+                              const u8 in20[20], u8 out20[20]) {
+    u32 st[5];
+    u8 blk[64];
+    for (u32 i = 0; i < 5u; i++) st[i] = ipad_st[i];
+    memcpy(blk, in20, 20u);
+    blk[20] = 0x80u;
+    memset(blk + 21u, 0, 41u);
+    blk[62] = 0x02u; /* (64 + 20) * 8 = 672 = 0x02A0 */
+    blk[63] = 0xA0u;
+    sha1_transform(st, blk);
+
+    for (u32 i = 0; i < 5u; i++) mc_wr_be32(blk + i * 4u, st[i]);
+    for (u32 i = 0; i < 5u; i++) st[i] = opad_st[i];
+    sha1_transform(st, blk);
+    for (u32 i = 0; i < 5u; i++) mc_wr_be32(out20 + i * 4u, st[i]);
+}
+
 void mc_pbkdf2_sha1(const u8 *pass, u32 pass_len, const u8 *salt, u32 salt_len,
                     u32 iter, u8 *out32) {
     if (salt_len > 60u) salt_len = 60u;
+
+    /* Precompute SHA-1 states after ipad and opad blocks once (halves SHA-1 calls) */
+    u8 kpad[64];
+    memset(kpad, 0, sizeof(kpad));
+    if (pass_len > 64u) mc_sha1(pass, pass_len, kpad);
+    else                memcpy(kpad, pass, pass_len);
+
+    Sha1Ctx c;
+    for (u32 i = 0; i < 64u; i++) kpad[i] ^= 0x36u;
+    sha1_init(&c);
+    sha1_transform(c.state, kpad);
+    u32 ipad_st[5];
+    for (u32 i = 0; i < 5u; i++) ipad_st[i] = c.state[i];
+
+    for (u32 i = 0; i < 64u; i++) kpad[i] ^= 0x6Au; /* 0x36 ^ 0x5C */
+    sha1_init(&c);
+    sha1_transform(c.state, kpad);
+    u32 opad_st[5];
+    for (u32 i = 0; i < 5u; i++) opad_st[i] = c.state[i];
+
     u8 sblk[64], u[20], t[20];
     memcpy(sblk, salt, salt_len);
 
@@ -114,8 +152,8 @@ void mc_pbkdf2_sha1(const u8 *pass, u32 pass_len, const u8 *salt, u32 salt_len,
         mc_wr_be32(sblk + salt_len, blk);
         mc_hmac_sha1(pass, pass_len, sblk, salt_len + 4u, u);
         memcpy(t, u, 20u);
-        for (u32 c = 1u; c < iter; c++) {
-            mc_hmac_sha1(pass, pass_len, u, 20u, u);
+        for (u32 it = 1u; it < iter; it++) {
+            sha1_hmac_20_fast(ipad_st, opad_st, u, u);
             for (u32 i = 0; i < 20u; i++) t[i] ^= u[i];
         }
         if (blk == 1u) memcpy(out32, t, 20u);

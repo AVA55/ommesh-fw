@@ -20,6 +20,19 @@ static const char *const k_board_names[10] = {
     "t3s3",
 };
 
+static const char *const k_mcrs_board_names[10] = {
+    "heltec-v4",
+    "heltec-v3",
+    "xiao-c6",
+    "t-echo",
+    "promicro",
+    "heltec-paper",
+    "t114",
+    "t3s3",
+    "t096",
+    "mesh-pocket",
+};
+
 static bool parse_u32_trim(const u8 *s, u32 len, u32 *out) {
     while (len > 0u && *s == ' ') { s++; len--; }
     while (len > 0u && s[len - 1u] == ' ') { len--; }
@@ -157,7 +170,7 @@ u32 mc_cli_format_mcrs(NodeState *node, u8 *resp, u32 cap) {
             }
             mc_buf_puts(resp, cap, &pos, " local, ");
             u8 bid = buf[3];
-            mc_buf_puts(resp, cap, &pos, (bid >= 1u && bid <= 10u) ? k_board_names[bid - 1u] : "ommesh-fw");
+            mc_buf_puts(resp, cap, &pos, (bid >= 1u && bid <= 10u) ? k_mcrs_board_names[bid - 1u] : "ommesh-fw");
             mc_buf_putc(resp, cap, &pos, '/');
             mc_buf_puts(resp, cap, &pos, (buf[4] == MCRS_ROLE_COMPANION) ? "companion" : "repeater");
             mc_buf_puts(resp, cap, &pos, ", caps 0x");

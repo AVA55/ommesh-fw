@@ -311,6 +311,9 @@ def verify_xtensa_disasm(board: str, role: str):
         )
         bad = re.findall(r"\t(muluh|mulsh|quou|remu)\b", res.stdout)
         assert not bad, f"{obj}: forbidden Xtensa opcodes found: {set(bad)}"
+        if obj.name == "mem.o":
+            calls = re.findall(r"\t(call(?:0|4|8|12|x0|x4|x8|x12))\b", res.stdout)
+            assert not calls, f"{obj}: unexpected call instruction in freestanding runtime primitive: {set(calls)}"
         if use_cache:
             _XTENSA_DISASM_VERIFIED.add(sig)
 

@@ -57,15 +57,42 @@ int memcmp(const void *a, const void *b, size_t n) {
     return 0;
 }
 
+#if defined(ARCH_XTENSA)
 __attribute__((weak))
 u32 __bswapsi2(u32 x) {
-    u32 b0 = (x & 0x000000FFu) << 24;
-    u32 b1 = (x & 0x0000FF00u) << 8;
-    u32 b2 = (x & 0x00FF0000u) >> 8;
-    u32 b3 = (x & 0xFF000000u) >> 24;
-    __asm__("" : "+r"(b0));
+    u32 r, t;
+    __asm__(
+        "slli  %0, %2, 24\n\t"
+        "extui %1, %2, 8, 8\n\t"
+        "slli  %1, %1, 16\n\t"
+        "or    %0, %0, %1\n\t"
+        "extui %1, %2, 16, 8\n\t"
+        "slli  %1, %1, 8\n\t"
+        "or    %0, %0, %1\n\t"
+        "srli  %1, %2, 24\n\t"
+        "or    %0, %0, %1\n\t"
+        : "=&r"(r), "=&r"(t)
+        : "r"(x)
+    );
+    return r;
+}
+#elif defined(ARCH_ARM)
+__attribute__((weak))
+u32 __bswapsi2(u32 x) {
+    u32 r;
+    __asm__("rev %0, %1" : "=r"(r) : "r"(x));
+    return r;
+}
+#else
+__attribute__((weak))
+u32 __bswapsi2(u32 x) {
+    u32 b0 = (x & 0x000000FFu) << 24; __asm__("" : "+r"(b0));
+    u32 b1 = (x & 0x0000FF00u) << 8;  __asm__("" : "+r"(b1));
+    u32 b2 = (x & 0x00FF0000u) >> 8;  __asm__("" : "+r"(b2));
+    u32 b3 = (x & 0xFF000000u) >> 24; __asm__("" : "+r"(b3));
     return b0 | b1 | b2 | b3;
 }
+#endif
 
 #if defined(ARCH_ARM)
 __attribute__((weak)) void __aeabi_memcpy(void *d, const void *s, size_t n)  { memcpy(d, s, n); }

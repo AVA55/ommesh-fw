@@ -1875,10 +1875,11 @@ void app_main(void) {
 #if defined(ARCH_ARM)
         if ((g_node_state.flags & NODE_FLAG_ADVERT) != 0u
             || (now_ms - g_last_adv_ms) >= ADVERT_INTERVAL_MS) {
-            g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_ADVERT);
+            u32 is_zh = (g_node_state.flags & NODE_FLAG_ADVERT_ZEROHOP) != 0u;
+            g_node_state.flags = (u16)(g_node_state.flags & (u16)~(NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD | NODE_FLAG_ADVERT_ZEROHOP));
             g_last_adv_ms = now_ms;
             rep_telemetry_step(1u);
-            rep_send_advert(0u);
+            rep_send_advert(is_zh);
         }
         if (g_rptr_screen_dirty != 0u) rep_refresh_ui(now_ms);
         if (g_ota_apply_len != 0u) _app_apply_ota_if_ready();
@@ -1894,25 +1895,31 @@ void app_main(void) {
 #elif defined(ARCH_RV32)
         if (g_rptr_screen_dirty != 0u) rep_refresh_ui(now_ms);
         if (g_node_state.flags & NODE_FLAG_ADVERT) {
-            u32 is_flood = (g_node_state.flags & NODE_FLAG_ADVERT_FLOOD) != 0u;
-            g_node_state.flags = (u16)(g_node_state.flags & (u16)~(NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD));
-            rep_send_advert(!is_flood);
+            u32 is_zh = (g_node_state.flags & NODE_FLAG_ADVERT_ZEROHOP) != 0u;
+            g_node_state.flags = (u16)(g_node_state.flags & (u16)~(NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD | NODE_FLAG_ADVERT_ZEROHOP));
+            rep_send_advert(is_zh);
         }
 #else /* ARCH_XTENSA */
         {
-            i32 rtc_diff = (i32)(g_node_state.rtc_sec - g_adv_last_rtc);
-            if (rtc_diff < 0) rtc_diff = -rtc_diff;
-            u32 do_adv = 0u, save_clk = 0u;
-            if ((u32)rtc_diff >= 60u) {
-                do_adv = 1u; save_clk = 1u;
-            } else if (g_adv_sent_boot == 0u) {
-                if (mc_timesync_get_clock_state() == TIME_CLOCK_TRUSTED) {
+            u32 do_adv = 0u, save_clk = 0u, is_zh = 0u;
+            if (g_node_state.flags & NODE_FLAG_ADVERT) {
+                is_zh = (g_node_state.flags & NODE_FLAG_ADVERT_ZEROHOP) != 0u;
+                g_node_state.flags = (u16)(g_node_state.flags & (u16)~(NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD | NODE_FLAG_ADVERT_ZEROHOP));
+                do_adv = 1u;
+            } else {
+                i32 rtc_diff = (i32)(g_node_state.rtc_sec - g_adv_last_rtc);
+                if (rtc_diff < 0) rtc_diff = -rtc_diff;
+                if ((u32)rtc_diff >= 60u) {
                     do_adv = 1u; save_clk = 1u;
-                } else if ((now_ms - g_adv_last_ms) >= 15000u) {
-                    do_adv = 1u;
+                } else if (g_adv_sent_boot == 0u) {
+                    if (mc_timesync_get_clock_state() == TIME_CLOCK_TRUSTED) {
+                        do_adv = 1u; save_clk = 1u;
+                    } else if ((now_ms - g_adv_last_ms) >= 15000u) {
+                        do_adv = 1u;
+                    }
+                } else if ((now_ms - g_adv_last_ms) >= 21600000u) {
+                    do_adv = 1u; save_clk = 1u;
                 }
-            } else if ((now_ms - g_adv_last_ms) >= 21600000u) {
-                do_adv = 1u; save_clk = 1u;
             }
             if (do_adv) {
                 if (save_clk && hal_ble_is_connected() == 0u
@@ -1922,7 +1929,7 @@ void app_main(void) {
                 g_adv_sent_boot = 1u;
                 g_adv_last_ms = now_ms;
                 g_adv_last_rtc = g_node_state.rtc_sec;
-                rep_send_advert(0u);
+                rep_send_advert(is_zh);
             }
         }
 #endif
