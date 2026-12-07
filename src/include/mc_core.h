@@ -102,7 +102,9 @@ typedef struct {
     u32         last_admin_ts;
     u32         neighbor_count;
     Neighbor    neighbors[NEIGHBOR_MAX];
-    u8          _pad0[9];
+    u8          _pad0[6];
+    u16         seen_size;
+    u8          flood_ttl;
     u8          temp_valid;
     u8          flood_max_unscoped;
     u8          flood_max_advert;
@@ -138,6 +140,8 @@ _Static_assert(offsetof(NodeState, flags)              == NODE_OFF_FLAGS,       
 _Static_assert(offsetof(NodeState, last_admin_ts)      == NODE_OFF_LAST_ADMIN_TS,      "NODE_OFF_LAST_ADMIN_TS");
 _Static_assert(offsetof(NodeState, neighbor_count)     == NODE_OFF_NEIGHBOR_COUNT,     "NODE_OFF_NEIGHBOR_COUNT");
 _Static_assert(offsetof(NodeState, neighbors)          == NODE_OFF_NEIGHBORS,          "NODE_OFF_NEIGHBORS");
+_Static_assert(offsetof(NodeState, seen_size)          == 1002,                       "NODE_OFF_SEEN_SIZE");
+_Static_assert(offsetof(NodeState, flood_ttl)          == 1004,                       "NODE_OFF_FLOOD_TTL");
 _Static_assert(offsetof(NodeState, temp_valid)         == NODE_OFF_TEMP_VALID,         "NODE_OFF_TEMP_VALID");
 _Static_assert(offsetof(NodeState, flood_max_unscoped) == NODE_OFF_FLOOD_MAX_UNSCOPED, "NODE_OFF_FLOOD_MAX_UNSCOPED");
 _Static_assert(offsetof(NodeState, flood_max_advert)   == NODE_OFF_FLOOD_MAX_ADVERT,   "NODE_OFF_FLOOD_MAX_ADVERT");
@@ -256,5 +260,49 @@ u32  mc_telem_handle_sub(NodeState *node, const u8 *acl_slot, const u8 *payload,
 u32  mc_telem_handle_unsub(NodeState *node, const u8 *acl_slot, u8 *reply_after_ts);
 u32  mc_telem_push_check(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
                          u8 *out_pub32, u8 *out_resp, u32 out_cap);
+
+/* Flash HAL vtable (used by storage_fs, ota, repeater_storage, companion) */
+typedef struct {
+    i32  (*read)(void *ctx, u32 addr, u8 *buf, u32 len);
+    i32  (*write)(void *ctx, u32 addr, const u8 *buf, u32 len);
+    i32  (*erase)(void *ctx, u32 addr, u32 len);
+    void *ctx;
+} FlashOps;
+
+_Static_assert(sizeof(FlashOps) == 16, "FlashOps size");
+
+typedef struct {
+    const u8 *roots;
+    u32       root_cnt;
+    const u8 *owners;
+    u32       owner_cnt;
+    u8        board_id;
+    u8        role_id;
+    u16       _pad;
+    u32       min_build;
+} OtaPolicy;
+
+_Static_assert(sizeof(OtaPolicy) == 24, "OtaPolicy size");
+
+/* Repeater MCRS storage */
+extern OtaPolicy g_rptr_ota_policy;
+extern u8  g_rptr_ota_roots[128];
+extern u8  g_rptr_ota_owners[128];
+extern u8  g_rptr_wifi_ssid[36];
+extern u8  g_rptr_wifi_pwd[68];
+extern u32 g_rptr_wifi_en;
+extern u8  g_rptr_mqtt_iata[16];
+extern u32 g_rptr_mqtt_brokers;
+
+u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_base, u8 *scratch_4k);
+u32 mc_repeater_save_powersaving(NodeState *node, const FlashOps *fl, u32 data_base, u8 *scratch_4k);
+u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base);
+
+/* v1.19 CLI extensions */
+extern u8 g_rptr_ro_pass[16];
+extern u8 g_comp_ble_name[32];
+
+u32 mc_v119_pw_conflict(const NodeState *node, const u8 *pw, u32 pw_len, u32 kind);
+u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
 
 #endif /* MC_CORE_H */
