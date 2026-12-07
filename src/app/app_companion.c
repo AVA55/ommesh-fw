@@ -614,11 +614,28 @@ static void comp_mcui_poll_save(void) {
         ps->prefs_dirty = 0u;
         g_comp_gps_dirty = 1u;
     }
-    if (g_comp_gps_dirty == 0u) return;
+    if (g_comp_gps_dirty == 0u && g_cli_prefs.prefs_dirty == 0u) return;
 #if defined(ARCH_XTENSA)
     /* Defer ESP32-S3 SPI flash erase while BLE is connected (rsil 15 would stall link) */
     if (hal_ble_is_connected() != 0u) return;
 #endif
+    if (g_cli_prefs.prefs_dirty != 0u) {
+        g_cli_prefs.prefs_dirty = 0u;
+#if defined(ARCH_ARM)
+        if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
+            mc_companion_save_prefs(&g_node_state, (const FlashOps *)g_app_flash_ops, g_comp_mcrs_base, g_plan_buf);
+        }
+#elif defined(ARCH_RV32)
+        if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u) {
+            mc_companion_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_comp_base, g_app_ota_slot);
+        }
+#else
+        if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u) {
+            mc_companion_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_comp_base, g_nvm_stage);
+        }
+#endif
+    }
+    if (g_comp_gps_dirty == 0u) return;
     g_comp_gps_dirty = 0u;
 
     u8 buf[8];

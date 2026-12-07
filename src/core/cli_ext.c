@@ -321,9 +321,14 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "set name ")) != 0u) {
+        const u8 *nm = cmd + pfx;
         u32 n = cmd_len - pfx;
+        if (!mc_cli_is_valid_name(nm, n)) {
+            mc_buf_puts(resp, resp_cap, &pos, "Error, bad chars");
+            return pos;
+        }
         if (n > 31u) n = 31u;
-        memcpy(node->node_name, cmd + pfx, n);
+        memcpy(node->node_name, nm, n);
         node->node_name[n] = 0u;
         mc_buf_puts(resp, resp_cap, &pos, "OK");
         return pos;
@@ -443,10 +448,10 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         u32 alen = cmd_len - pfx;
         if (mc_str_eq(a, alen, "on")) {
             node->flags |= 1u;
-            mc_buf_puts(resp, resp_cap, &pos, "OK");
+            mc_buf_puts(resp, resp_cap, &pos, "OK - repeat is now ON");
         } else if (mc_str_eq(a, alen, "off")) {
             node->flags &= (u16)~1u;
-            mc_buf_puts(resp, resp_cap, &pos, "OK");
+            mc_buf_puts(resp, resp_cap, &pos, "OK - repeat is now OFF");
         } else {
             mc_buf_puts(resp, resp_cap, &pos, "Err - bad params");
         }
@@ -493,8 +498,8 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "set flood.max ")) != 0u) {
         u32 v = 0u;
-        if (!parse_u32_trim(cmd + pfx, cmd_len - pfx, &v) || v < 1u || v > 64u) {
-            mc_buf_puts(resp, resp_cap, &pos, "Err - out of range");
+        if (!parse_u32_trim(cmd + pfx, cmd_len - pfx, &v) || v > 64u) {
+            mc_buf_puts(resp, resp_cap, &pos, "Error, max 64");
             return pos;
         }
         node->max_hops = (u8)v;
@@ -516,7 +521,7 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         node->fwd_count      = 0u;
         node->dup_drop_count = 0u;
         node->err_count      = 0u;
-        mc_buf_puts(resp, resp_cap, &pos, "OK");
+        mc_buf_puts(resp, resp_cap, &pos, "(OK - stats reset)");
         return pos;
     }
 
@@ -577,8 +582,12 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         return pos;
     }
 
-    /* 29. get acl */
+    /* 29. get acl (serial-only!) */
     if (mc_str_eq(cmd, cmd_len, "get acl")) {
+        if (g_rptr_cli_sender_ts != 0u) {
+            mc_buf_puts(resp, resp_cap, &pos, "Unknown command");
+            return pos;
+        }
         u32 cnt = g_rptr_admin_cnt;
         if (cnt > 16u) cnt = 16u;
         u32 emitted = 0u;

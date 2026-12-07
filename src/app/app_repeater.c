@@ -1864,6 +1864,32 @@ void app_main(void) {
             }
         }
 
+        /* Temporary radio params (tempradio apply / auto-revert) & AGC reset */
+        mc_cli_tempradio_tick(&g_node_state, now_ms);
+        if (g_cli_prefs.agc_reset_s != 0u) {
+            static u32 s_last_agc_ms = 0u;
+            u32 period_ms = (u32)g_cli_prefs.agc_reset_s * 1000u;
+            if ((now_ms - s_last_agc_ms) >= period_ms) {
+                s_last_agc_ms = now_ms;
+                rep_radio_set_rx();
+            }
+        }
+
+        /* Neighbor discovery zero-hop control packet */
+        if (g_cli_prefs.discover_req != 0u) {
+            g_cli_prefs.discover_req = 0u;
+            Packet disc_pkt;
+            u32 tag = now_ms ^ (g_node_state.rtc_sec * 2654435761u);
+            if (tag == 0u) tag = 1u;
+            if (mc_cli_build_discover_pkt(&g_node_state, tag, &disc_pkt)) {
+#if defined(ARCH_ARM)
+                rep_tx_packet_raw(&disc_pkt, 1u, 1u);
+#else
+                rep_tx_packet_raw(&disc_pkt, 0u, 0u);
+#endif
+            }
+        }
+
         /* Pending Radio Retune */
         if (g_node_state.flags & NODE_FLAG_RADIO_DIRTY) {
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_RADIO_DIRTY);
@@ -1934,29 +1960,72 @@ void app_main(void) {
         }
 #endif
 
-        /* Persist dirty powersaving / path.hash.mode to Blob::Prefs */
+        /* Periodic zero-hop local advert when set advert.interval > 0 */
+        if (g_cli_prefs.advert_interval_2m != 0u) {
+            static u32 s_last_local_adv_ms = 0u;
+            u32 local_period_ms = (u32)g_cli_prefs.advert_interval_2m * 120000u;
+            if ((now_ms - s_last_local_adv_ms) >= local_period_ms) {
+                s_last_local_adv_ms = now_ms;
+                rep_send_advert(1u);
+            }
+        }
+
+        /* Persist dirty prefs / regions / identity & handle CLI `erase` */
         {
             PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
             u8 pd = ps ? ps->prefs_dirty : 0u;
-            if ((pd | g_rptr_hash_dirty) != 0u) {
+            u8 any_dirty = pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty |
+                           g_cli_prefs.regions_dirty | g_cli_prefs.identity_dirty |
+                           g_cli_prefs.erase_req;
+            if (any_dirty != 0u) {
 #if defined(ARCH_XTENSA)
                 if (hal_ble_is_connected() == 0u)
 #endif
                 {
+                    u8 do_prefs  = pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty;
+                    u8 do_reg    = g_cli_prefs.regions_dirty;
+                    u8 do_id     = g_cli_prefs.identity_dirty;
+                    u8 do_erase  = g_cli_prefs.erase_req;
                     if (ps) ps->prefs_dirty = 0u;
-                    g_rptr_hash_dirty = 0u;
+                    g_rptr_hash_dirty          = 0u;
+                    g_cli_prefs.prefs_dirty    = 0u;
+                    g_cli_prefs.regions_dirty  = 0u;
+                    g_cli_prefs.identity_dirty = 0u;
+                    g_cli_prefs.erase_req      = 0u;
 #if defined(ARCH_ARM)
                     if (g_nrf_sim_flash_ptr == 0u) {
                         u32 mcrs_base = (board_config[BCFG_BOARD_ID] == BOARD_TECHO) ? 0x01000000u : 0x000DA000u;
-                        mc_repeater_save_powersaving(&g_node_state, (const FlashOps *)g_app_flash_ops, mcrs_base, g_plan_buf);
+                        const FlashOps *fl = (const FlashOps *)g_app_flash_ops;
+                        if (do_erase) {
+                            mc_repeater_erase_storage(fl, mcrs_base);
+                            g_node_state.flags |= NODE_FLAG_REBOOT;
+                        } else {
+                            if (do_prefs) mc_repeater_save_prefs(&g_node_state, fl, mcrs_base, g_plan_buf);
+                            if (do_reg)   mc_repeater_save_regions(fl, mcrs_base, g_plan_buf);
+                            if (do_id)    mc_repeater_save_identity(&g_node_state, fl, mcrs_base);
+                        }
                     }
 #elif defined(ARCH_RV32)
                     if (g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
-                        mc_repeater_save_powersaving(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot);
+                        if (do_erase) {
+                            mc_repeater_erase_storage(&g_esp_flash_ops, g_esp_mc_base);
+                            g_node_state.flags |= NODE_FLAG_REBOOT;
+                        } else {
+                            if (do_prefs) mc_repeater_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot);
+                            if (do_reg)   mc_repeater_save_regions(&g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot);
+                            if (do_id)    mc_repeater_save_identity(&g_node_state, &g_esp_flash_ops, g_esp_mc_base);
+                        }
                     }
 #else
                     if (g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
-                        mc_repeater_save_powersaving(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_nvm_stage);
+                        if (do_erase) {
+                            mc_repeater_erase_storage(&g_esp_flash_ops, g_esp_mc_base);
+                            g_node_state.flags |= NODE_FLAG_REBOOT;
+                        } else {
+                            if (do_prefs) mc_repeater_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_nvm_stage);
+                            if (do_reg)   mc_repeater_save_regions(&g_esp_flash_ops, g_esp_mc_base, g_nvm_stage);
+                            if (do_id)    mc_repeater_save_identity(&g_node_state, &g_esp_flash_ops, g_esp_mc_base);
+                        }
                     }
 #endif
                 }

@@ -144,6 +144,11 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
         return ROUTE_LOCAL;
     }
 
+    /* RegionMap flood scope filtering (wildcard '*' and scoped '#region' transport codes) */
+    if (!mc_cli_region_allows_flood(pkt)) {
+        return ROUTE_LOCAL;
+    }
+
     u8 path_len = pkt->path_len;
     u32 hash_size_m1 = (u32)(path_len >> 6);
     if (hash_size_m1 == 3u) {
@@ -178,10 +183,25 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
         return ROUTE_DROP;
     }
 
-    /* Loop detection */
-    for (u32 k = 0u; k < hash_count; k++) {
-        if (memcmp(&pkt->path[k * hash_size], node->pub_key, hash_size) == 0) {
-            return ROUTE_DROP;
+    /* Loop detection (off / minimal / moderate / strict) */
+    {
+        u8 ld = g_cli_prefs.loop_detect;
+        if (ld != 0u) {
+            static const u8 k_loop_max[3][4] = {
+                { 0u, 4u, 2u, 1u }, /* 1 = minimal */
+                { 0u, 2u, 1u, 1u }, /* 2 = moderate */
+                { 0u, 1u, 1u, 1u }, /* 3 = strict */
+            };
+            u32 lim = k_loop_max[(ld <= 3u) ? (ld - 1u) : 2u][hash_size];
+            u32 matches = 0u;
+            for (u32 k = 0u; k < hash_count; k++) {
+                if (memcmp(&pkt->path[k * hash_size], node->pub_key, hash_size) == 0) {
+                    matches++;
+                    if (matches >= lim) {
+                        return ROUTE_DROP;
+                    }
+                }
+            }
         }
     }
 

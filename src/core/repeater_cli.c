@@ -1,5 +1,6 @@
 /* ============================================================================
  * MeshCore Core — Repeater Text CLI Parser & Command Handler
+ * Full parity with upstream MeshCore C++ (CommonCLI + MyMesh) & meshcore-rs.
  * ============================================================================ */
 #include "mc_core.h"
 
@@ -29,22 +30,12 @@ u8            g_rptr_screen_dirty;
 u8            g_rptr_hash_dirty;
 
 static bool parse_i32_prefix(const u8 *s, u32 len, i32 *out) {
-    while (len > 0u && *s == ' ') {
-        s++;
-        len--;
-    }
+    while (len > 0u && *s == ' ') { s++; len--; }
     if (len == 0u) return false;
     bool neg = false;
-    if (*s == '-') {
-        neg = true;
-        s++;
-        len--;
-    } else if (*s == '+') {
-        s++;
-        len--;
-    }
-    u32 acc = 0u;
-    u32 digits = 0u;
+    if (*s == '-') { neg = true; s++; len--; }
+    else if (*s == '+') { s++; len--; }
+    u32 acc = 0u, digits = 0u;
     while (len > 0u) {
         u8 c = *s++;
         len--;
@@ -57,123 +48,179 @@ static bool parse_i32_prefix(const u8 *s, u32 len, i32 *out) {
     return true;
 }
 
-static void put_freq_mhz(u8 *out, u32 cap, u32 *pos, u32 freq_hz) {
-    u32 rem_hz = 0u;
-    u32 mhz = mc_udivmod32(freq_hz, 1000000u, &rem_hz);
-    mc_buf_put_u32(out, cap, pos, mhz);
-    mc_buf_putc(out, cap, pos, '.');
-    mc_buf_put_3dig(out, cap, pos, mc_udiv32(rem_hz, 1000u));
+static bool validate_ed25519_prv(const u8 *prv64) {
+    /* Clamped Ed25519 expanded scalar check: bits 0..2 == 0, bit 254 == 1, bit 255 == 0 */
+    if ((prv64[0] & 0x07u) != 0u) return false;
+    if ((prv64[31] & 0xC0u) != 0x40u) return false;
+    return true;
+}
+
+static u32 fmt_neighbors(const NodeState *node, u8 *resp, u32 cap) {
+    u32 cnt = node->neighbor_count;
+    if (cnt > NEIGHBOR_MAX) cnt = NEIGHBOR_MAX;
+    u8 idx[NEIGHBOR_MAX];
+    u32 n_valid = 0u;
+    for (u32 i = 0u; i < cnt; i++) {
+        idx[n_valid++] = (u8)i;
+    }
+    /* Insertion sort descending by last_seen (most recent first) */
+    for (u32 i = 1u; i < n_valid; i++) {
+        u8 key = idx[i];
+        u32 key_ts = node->neighbors[key].last_seen;
+        u32 j = i;
+        while (j > 0u && node->neighbors[idx[j - 1u]].last_seen < key_ts) {
+            idx[j] = idx[j - 1u];
+            j--;
+        }
+        idx[j] = key;
+    }
+    u32 pos = 0u;
+    if (n_valid == 0u) {
+        mc_buf_puts(resp, cap, &pos, "-none-");
+        return pos;
+    }
+    u32 now = node->rtc_sec;
+    for (u32 i = 0u; i < n_valid; i++) {
+        if (pos >= 134u) break;
+        if (i > 0u) mc_buf_putc(resp, cap, &pos, '\n');
+        const Neighbor *nb = &node->neighbors[idx[i]];
+        mc_buf_put_hex(resp, cap, &pos, nb->pub_key, 4u);
+        mc_buf_putc(resp, cap, &pos, ':');
+        mc_buf_put_u32(resp, cap, &pos, now - nb->last_seen);
+        mc_buf_putc(resp, cap, &pos, ':');
+        mc_buf_put_i32(resp, cap, &pos, (i32)nb->snr);
+    }
+    return pos;
+}
+
+static u32 cmd_neighbor_remove(NodeState *node, const u8 *hex, u32 hlen, u8 *resp, u32 cap) {
+    while (hlen > 0u && *hex == ' ') { hex++; hlen--; }
+    while (hlen > 0u && hex[hlen - 1u] == ' ') hlen--;
+    u32 pos = 0u;
+    u32 nbytes = hlen >> 1;
+    if (nbytes > MC_PUB_KEY_SIZE) nbytes = MC_PUB_KEY_SIZE;
+    u8 pfx[MC_PUB_KEY_SIZE];
+    for (u32 i = 0u; i < nbytes; i++) {
+        i32 hi = mc_hex_nibble(hex[i * 2u]);
+        i32 lo = mc_hex_nibble(hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) {
+            mc_buf_puts(resp, cap, &pos, "ERR: bad pubkey");
+            return pos;
+        }
+        pfx[i] = (u8)((hi << 4) | lo);
+    }
+    if (hlen == 1u && mc_hex_nibble(hex[0]) < 0) {
+        mc_buf_puts(resp, cap, &pos, "ERR: bad pubkey");
+        return pos;
+    }
+    u32 cnt = node->neighbor_count;
+    if (cnt > NEIGHBOR_MAX) cnt = NEIGHBOR_MAX;
+    u32 dst = 0u;
+    for (u32 i = 0u; i < cnt; i++) {
+        bool match = (nbytes == 0u) || (memcmp(node->neighbors[i].pub_key, pfx, nbytes) == 0);
+        if (!match) {
+            if (dst != i) node->neighbors[dst] = node->neighbors[i];
+            dst++;
+        }
+    }
+    node->neighbor_count = dst;
+    mc_buf_puts(resp, cap, &pos, "OK");
+    return pos;
 }
 
 static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) {
-    while (cmd_len > 0u && cmd[0] == ' ') {
-        cmd++;
-        cmd_len--;
-    }
+    while (cmd_len > 0u && cmd[0] == ' ') { cmd++; cmd_len--; }
     while (cmd_len > 0u) {
         u8 c = cmd[cmd_len - 1u];
-        if (c == '\r' || c == '\n' || c == ' ') {
-            cmd_len--;
-        } else {
-            break;
-        }
+        if (c == '\r' || c == '\n' || c == ' ') cmd_len--;
+        else break;
     }
-    if (cmd_len == 0u) {
-        return 0u;
-    }
+    if (cmd_len == 0u) return 0u;
 
-    /* 0. Optional Wi-Fi runtime CLI */
-    if (mc_wifi_rt_cli) {
-        u32 r = mc_wifi_rt_cli(cmd, cmd_len, node->uptime_ms, resp, cap);
-        if (r != 0u) return r;
-    }
-
+    mc_cli_prefs_ensure_init();
+    CliPrefs *cp = &g_cli_prefs;
+    u32 serial = (g_rptr_cli_sender_ts == 0u) ? 1u : 0u;
     u32 pos = 0u;
     u32 pfx;
+    u32 r;
 
-    /* 1. ver */
+    /* 0. Shared modular handlers (Radio/Routing Prefs, Regions, Bridge, WiFi/MQTT, FW/OTA) */
+    if ((r = mc_cli_radio_prefs(node, serial, 0u, cmd, cmd_len, resp, cap)) != 0u) return r;
+    if ((r = mc_cli_region_cmd(node, cmd, cmd_len, resp, cap)) != 0u) return r;
+    if (mc_cli_region_is_loading()) return 0u; /* `region load` returns empty reply */
+    if ((r = mc_cli_bridge_cmd(node, cmd, cmd_len, resp, cap)) != 0u) return r;
+    if ((r = mc_cli_wifi_mqtt_cmd(node, 0u, cmd, cmd_len, resp, cap)) != 0u) return r;
+    if ((r = mc_cli_fw_ota_cmd(node, serial, 0u, cmd, cmd_len, resp, cap)) != 0u) return r;
+
+    /* 0b. Custom Wi-Fi runtime debug CLI (wifi sta/espnow/stop/ps/diag/status, fw tcp, mqtt.status) */
+    if (mc_wifi_rt_cli) {
+        if ((r = mc_wifi_rt_cli(cmd, cmd_len, node->uptime_ms, resp, cap)) != 0u) return r;
+    }
+
+    /* 1. ver / power / get role / erase */
     if (mc_str_eq(cmd, cmd_len, "ver")) {
         mc_buf_puts(resp, cap, &pos, "ommesh-fw 1-rs");
         return pos;
     }
+    if (mc_str_eq(cmd, cmd_len, "power")) {
+        mc_buf_puts(resp, cap, &pos, "batt:");
+        mc_buf_put_u32(resp, cap, &pos, node->batt_mv);
+        mc_buf_puts(resp, cap, &pos, " mV usb:n/a solar_chg:n/a ext:no charger:no");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "get role")) {
+        mc_buf_puts(resp, cap, &pos, (node->role == MC_ADV_TYPE_ROOM) ? "> room_server" : "> repeater");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "erase")) {
+        if (!serial) {
+            mc_buf_puts(resp, cap, &pos, "Unknown command");
+            return pos;
+        }
+        cp->erase_req = 1u;
+        mc_buf_puts(resp, cap, &pos, "File system erase: OK");
+        return pos;
+    }
 
-    /* 2-3. get/set name */
+    /* 2-3. get/set name (with invalid-char validation) */
     if (mc_str_eq(cmd, cmd_len, "get name")) {
         mc_buf_puts(resp, cap, &pos, "> ");
         mc_buf_puts(resp, cap, &pos, (const char *)node->node_name);
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "set name ")) != 0u) {
+        const u8 *nm = cmd + pfx;
         u32 n = cmd_len - pfx;
+        if (!mc_cli_is_valid_name(nm, n)) {
+            mc_buf_puts(resp, cap, &pos, "Error, bad chars");
+            return pos;
+        }
         if (n > 31u) n = 31u;
-        memcpy(node->node_name, cmd + pfx, n);
+        memcpy(node->node_name, nm, n);
         node->node_name[n] = 0u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
 
-    /* 4. get radio */
-    if (mc_str_eq(cmd, cmd_len, "get radio")) {
-        mc_buf_puts(resp, cap, &pos, "> ");
-        put_freq_mhz(resp, cap, &pos, node->radio.freq_hz);
-        mc_buf_putc(resp, cap, &pos, ',');
-        u32 bw_rem = 0u;
-        u32 bw_khz = mc_udivmod32(node->radio.bw_hz, 1000u, &bw_rem);
-        mc_buf_put_u32(resp, cap, &pos, bw_khz);
-        mc_buf_putc(resp, cap, &pos, '.');
-        mc_buf_put_u32(resp, cap, &pos, mc_udiv32(bw_rem, 100u));
-        mc_buf_putc(resp, cap, &pos, ',');
-        mc_buf_put_u32(resp, cap, &pos, node->radio.sf);
-        mc_buf_putc(resp, cap, &pos, ',');
-        mc_buf_put_u32(resp, cap, &pos, node->radio.cr);
-        return pos;
-    }
-
-    /* 5. set/get tx */
-    if ((pfx = mc_str_starts(cmd, cmd_len, "set tx ")) != 0u) {
-        i32 tx = 0;
-        if (!parse_i32_prefix(cmd + pfx, cmd_len - pfx, &tx) || tx < -9 || tx > 22) {
-            mc_buf_puts(resp, cap, &pos, "Error: out of range");
-            return pos;
-        }
-        node->radio.tx_power = (i8)tx;
-        mc_buf_puts(resp, cap, &pos, "OK");
-        return pos;
-    }
-    if (mc_str_eq(cmd, cmd_len, "get tx")) {
-        mc_buf_puts(resp, cap, &pos, "> ");
-        mc_buf_put_i32(resp, cap, &pos, (i32)node->radio.tx_power);
-        return pos;
-    }
-
-    /* 6. get freq */
-    if (mc_str_eq(cmd, cmd_len, "get freq")) {
-        mc_buf_puts(resp, cap, &pos, "> ");
-        put_freq_mhz(resp, cap, &pos, node->radio.freq_hz);
-        return pos;
-    }
-
-    /* 7. clock sync / clock */
+    /* 4. clock sync / clock */
     if (mc_str_starts(cmd, cmd_len, "clock sync") != 0u) {
         if (g_rptr_cli_sender_ts <= node->rtc_sec) {
             mc_buf_puts(resp, cap, &pos, "ERR: clock cannot go backwards");
             return pos;
         }
         node->rtc_sec = g_rptr_cli_sender_ts + 1u;
-        node->flags  |= 0x0800u; /* persist clock to flash */
-        if (mc_timesync_note_set) {
-            mc_timesync_note_set(node, TIME_CLOCK_APPROX);
-        }
+        node->flags  |= 0x0800u;
+        if (mc_timesync_note_set) mc_timesync_note_set(node, TIME_CLOCK_APPROX);
         mc_buf_puts(resp, cap, &pos, "OK - clock set: ");
-        mc_buf_put_u32(resp, cap, &pos, node->rtc_sec);
+        mc_cli_fmt_utc(node->rtc_sec, resp, cap, &pos);
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "clock")) {
-        mc_buf_put_u32(resp, cap, &pos, node->rtc_sec);
+        mc_cli_fmt_utc(node->rtc_sec, resp, cap, &pos);
         return pos;
     }
 
-    /* 8. stats */
+    /* 5. stats / stats-core / stats-radio / stats-packets / log */
     if (mc_str_eq(cmd, cmd_len, "stats")) {
         mc_buf_puts(resp, cap, &pos, "rx=");
         mc_buf_put_u32(resp, cap, &pos, node->rx_count);
@@ -187,35 +234,108 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         mc_buf_put_u32(resp, cap, &pos, node->err_count);
         return pos;
     }
-
-    /* 9. neighbors */
-    if (mc_str_eq(cmd, cmd_len, "neighbors")) {
-        u32 cnt = node->neighbor_count;
-        if (cnt == 0u) {
-            mc_buf_puts(resp, cap, &pos, "none");
-            return pos;
-        }
-        if (cnt > NEIGHBOR_MAX) cnt = NEIGHBOR_MAX;
-        for (u32 i = 0u; i < cnt; i++) {
-            if (i > 0u) mc_buf_putc(resp, cap, &pos, '\n');
-            mc_buf_put_hex(resp, cap, &pos, node->neighbors[i].pub_key, 4u);
-            mc_buf_putc(resp, cap, &pos, ':');
-            mc_buf_put_i32(resp, cap, &pos, (i32)node->neighbors[i].snr);
-        }
+    if (serial && (mc_str_eq(cmd, cmd_len, "stats-core") || mc_str_starts(cmd, cmd_len, "stats-core ") != 0u)) {
+        mc_buf_puts(resp, cap, &pos, "{\"battery_mv\":");
+        mc_buf_put_u32(resp, cap, &pos, node->batt_mv);
+        mc_buf_puts(resp, cap, &pos, ",\"uptime_secs\":");
+        mc_buf_put_u32(resp, cap, &pos, mc_udiv32(node->uptime_ms, 1000u));
+        mc_buf_puts(resp, cap, &pos, ",\"errors\":");
+        mc_buf_put_u32(resp, cap, &pos, node->err_count);
+        mc_buf_puts(resp, cap, &pos, ",\"queue_len\":0}");
+        return pos;
+    }
+    if (serial && (mc_str_eq(cmd, cmd_len, "stats-radio") || mc_str_starts(cmd, cmd_len, "stats-radio ") != 0u)) {
+        mc_buf_puts(resp, cap, &pos, "{\"noise_floor\":-115,\"last_rssi\":0,\"last_snr\":0.00,\"tx_air_secs\":0,\"rx_air_secs\":0}");
+        return pos;
+    }
+    if (serial && (mc_str_eq(cmd, cmd_len, "stats-packets") || mc_str_starts(cmd, cmd_len, "stats-packets ") != 0u)) {
+        mc_buf_puts(resp, cap, &pos, "{\"recv\":");
+        mc_buf_put_u32(resp, cap, &pos, node->rx_count);
+        mc_buf_puts(resp, cap, &pos, ",\"sent\":");
+        mc_buf_put_u32(resp, cap, &pos, node->tx_count);
+        mc_buf_puts(resp, cap, &pos, ",\"flood_tx\":");
+        mc_buf_put_u32(resp, cap, &pos, node->fwd_count);
+        mc_buf_puts(resp, cap, &pos, ",\"direct_tx\":0,\"flood_rx\":");
+        mc_buf_put_u32(resp, cap, &pos, node->rx_count);
+        mc_buf_puts(resp, cap, &pos, ",\"direct_rx\":0,\"recv_errors\":");
+        mc_buf_put_u32(resp, cap, &pos, node->err_count);
+        mc_buf_puts(resp, cap, &pos, ",\"flood_expired\":0}");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "log start")) {
+        cp->logging = 1u;
+        mc_buf_puts(resp, cap, &pos, "   logging on");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "log stop")) {
+        cp->logging = 0u;
+        mc_buf_puts(resp, cap, &pos, "   logging off");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "log erase")) {
+        mc_buf_puts(resp, cap, &pos, "   log erased");
+        return pos;
+    }
+    if (serial && mc_str_eq(cmd, cmd_len, "log")) {
+        mc_buf_puts(resp, cap, &pos, "   EOF");
         return pos;
     }
 
-    /* 10. advert */
+    /* 6. neighbors / neighbor.remove / discover.neighbors */
+    if (mc_str_eq(cmd, cmd_len, "neighbors")) {
+        return fmt_neighbors(node, resp, cap);
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "neighbor.remove ")) != 0u) {
+        return cmd_neighbor_remove(node, cmd + pfx, cmd_len - pfx, resp, cap);
+    }
+    if (mc_str_eq(cmd, cmd_len, "discover.neighbors")) {
+        cp->discover_req = 1u;
+        mc_buf_puts(resp, cap, &pos, "OK - Discover sent");
+        return pos;
+    }
+    if (mc_str_starts(cmd, cmd_len, "discover.neighbors ") != 0u) {
+        mc_buf_puts(resp, cap, &pos, "Err - discover.neighbors has no options");
+        return pos;
+    }
+
+    /* 7. advert */
     if (mc_str_eq(cmd, cmd_len, "advert")) {
         node->flags |= 0x0100u;
         mc_buf_puts(resp, cap, &pos, "OK - Advert sent");
         return pos;
     }
 
-    /* 11. get prv.key / get public.key */
+    /* 8. Identity: get prv.key (serial-only!), set prv.key, get public.key */
     if (mc_str_eq(cmd, cmd_len, "get prv.key")) {
+        if (!serial) {
+            mc_buf_puts(resp, cap, &pos, "??: prv.key");
+            return pos;
+        }
         mc_buf_puts(resp, cap, &pos, "> ");
         mc_buf_put_hex(resp, cap, &pos, node->prv_key, MC_PRV_KEY_SIZE);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "set prv.key ")) != 0u) {
+        const u8 *hex = cmd + pfx;
+        u32 hlen = cmd_len - pfx;
+        u8 new_prv[64], new_pub[32];
+        bool ok = (hlen == 128u);
+        for (u32 i = 0u; ok && i < 64u; i++) {
+            i32 hi = mc_hex_nibble(hex[i * 2u]);
+            i32 lo = mc_hex_nibble(hex[i * 2u + 1u]);
+            if (hi < 0 || lo < 0) ok = false;
+            else new_prv[i] = (u8)((hi << 4) | lo);
+        }
+        if (ok && validate_ed25519_prv(new_prv)) {
+            mc_ed25519_derive_pub(new_prv, new_pub);
+            memcpy(node->prv_key, new_prv, 64u);
+            memcpy(node->pub_key, new_pub, 32u);
+            cp->identity_dirty = 1u;
+            mc_buf_puts(resp, cap, &pos, "OK, reboot to apply! New pubkey: ");
+            mc_buf_put_hex(resp, cap, &pos, new_pub, 32u);
+        } else {
+            mc_buf_puts(resp, cap, &pos, "Error, bad key");
+        }
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "get public.key")) {
@@ -224,7 +344,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
 
-    /* 12. reboot / clkreboot */
+    /* 9. reboot / clkreboot */
     if (mc_str_eq(cmd, cmd_len, "reboot")) {
         node->flags |= 0x0200u;
         mc_buf_puts(resp, cap, &pos, "OK - rebooting");
@@ -232,15 +352,13 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
     }
     if (mc_str_eq(cmd, cmd_len, "clkreboot")) {
         node->rtc_sec = 1715806200u;
-        if (mc_timesync_note_set) {
-            mc_timesync_note_set(node, TIME_CLOCK_UNKNOWN);
-        }
+        if (mc_timesync_note_set) mc_timesync_note_set(node, TIME_CLOCK_UNKNOWN);
         node->flags |= 0x0A00u;
         mc_buf_puts(resp, cap, &pos, "OK - rebooting");
         return pos;
     }
 
-    /* 13. mcrs */
+    /* 10. mcrs */
     if (mc_str_eq(cmd, cmd_len, "mcrs")) {
         if (mc_mcrs_format_cli) {
             u32 n = mc_mcrs_format_cli(node, resp, cap);
@@ -249,13 +367,78 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return mc_cli_format_mcrs(node, resp, cap);
     }
 
-    /* 14. fw */
-    if (mc_str_eq(cmd, cmd_len, "fw")) {
-        mc_buf_puts(resp, cap, &pos, "> ommesh-fw 1 (no pending update)");
+    /* 11. allow.read.only, loop.detect, room, bootloader.ver, pwrmgt.*, buzzer */
+    if (mc_str_eq(cmd, cmd_len, "get allow.read.only")) {
+        mc_buf_puts(resp, cap, &pos, cp->allow_read_only ? "> on" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "set allow.read.only ")) != 0u) {
+        cp->allow_read_only = (mc_str_starts(cmd + pfx, cmd_len - pfx, "on") != 0u) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "get loop.detect")) {
+        const char *m = (cp->loop_detect == 0u) ? "> off"
+                      : (cp->loop_detect == 1u) ? "> minimal"
+                      : (cp->loop_detect == 2u) ? "> moderate" : "> strict";
+        mc_buf_puts(resp, cap, &pos, m);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "set loop.detect ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = cmd_len - pfx;
+        if (mc_str_eq(a, alen, "off"))           cp->loop_detect = 0u;
+        else if (mc_str_eq(a, alen, "minimal"))  cp->loop_detect = 1u;
+        else if (mc_str_eq(a, alen, "moderate")) cp->loop_detect = 2u;
+        else if (mc_str_eq(a, alen, "strict"))   cp->loop_detect = 3u;
+        else {
+            mc_buf_puts(resp, cap, &pos, "Error, must be: off, minimal, moderate, or strict");
+            return pos;
+        }
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "get room")) {
+        mc_buf_puts(resp, cap, &pos, cp->hosted_room ? "> on" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "set room ")) != 0u) {
+        cp->hosted_room = (mc_str_starts(cmd + pfx, cmd_len - pfx, "on") != 0u) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, cp->hosted_room
+                    ? "OK - room server on, reboot to apply"
+                    : "OK - room server off, reboot to apply");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "get bootloader.ver")) {
+#if defined(ARCH_ARM)
+        mc_buf_puts(resp, cap, &pos, "> unknown");
+#else
+        mc_buf_puts(resp, cap, &pos, "Error: unsupported");
+#endif
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "get pwrmgt.support")) {
+        mc_buf_puts(resp, cap, &pos, "> unsupported");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "get pwrmgt.source") || mc_str_eq(cmd, cmd_len, "get pwrmgt.bootmv")) {
+        mc_buf_puts(resp, cap, &pos, "ERROR: Power management not supported");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "get pwrmgt.bootreason")) {
+        mc_buf_puts(resp, cap, &pos, "> Reset: Not available; Shutdown: Not available");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "get buzzer")) {
+        mc_buf_puts(resp, cap, &pos, "Error: unsupported");
+        return pos;
+    }
+    if (mc_str_starts(cmd, cmd_len, "set buzzer ") != 0u) {
+        mc_buf_puts(resp, cap, &pos, "Error: this board has no speaker");
         return pos;
     }
 
-    /* 15-16. get/set guest.password */
+    /* 12-13. get/set guest.password */
     if (mc_str_eq(cmd, cmd_len, "get guest.password")) {
         mc_buf_puts(resp, cap, &pos, "> ");
         mc_buf_puts(resp, cap, &pos, (const char *)node->guest_pass);
@@ -280,10 +463,13 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
 
-    /* 17-18. get/set owner.info */
+    /* 14-15. get/set owner.info (translates '|' <-> '\n') */
     if (mc_str_eq(cmd, cmd_len, "get owner.info")) {
         mc_buf_puts(resp, cap, &pos, "> ");
-        mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_owner_info);
+        for (u32 i = 0u; i < 127u && g_rptr_owner_info[i] != 0u; i++) {
+            u8 c = g_rptr_owner_info[i];
+            mc_buf_putc(resp, cap, &pos, (c == '\n') ? '|' : c);
+        }
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "set owner.info")) {
@@ -294,13 +480,16 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
     if ((pfx = mc_str_starts(cmd, cmd_len, "set owner.info ")) != 0u) {
         u32 n = cmd_len - pfx;
         if (n > 120u) n = 120u;
-        memcpy(g_rptr_owner_info, cmd + pfx, n);
+        for (u32 i = 0u; i < n; i++) {
+            u8 c = cmd[pfx + i];
+            g_rptr_owner_info[i] = (c == '|') ? '\n' : c;
+        }
         g_rptr_owner_info[n] = 0u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
 
-    /* 19-20. get/set seen.size */
+    /* 16-17. get/set seen.size (supports "default" -> 160) */
     if (mc_str_eq(cmd, cmd_len, "get seen.size")) {
         mc_buf_puts(resp, cap, &pos, "> ");
         u32 ss = g_rptr_seen_size ? g_rptr_seen_size : (node->seen_size ? node->seen_size : RPTR_SEEN_MIN);
@@ -308,8 +497,12 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "set seen.size ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = cmd_len - pfx;
         i32 ss = 0;
-        if (!parse_i32_prefix(cmd + pfx, cmd_len - pfx, &ss) || ss < RPTR_SEEN_MIN || ss > RPTR_SEEN_MAX) {
+        if (mc_str_eq(a, alen, "default")) {
+            ss = (i32)RPTR_SEEN_MIN;
+        } else if (!parse_i32_prefix(a, alen, &ss) || ss < (i32)RPTR_SEEN_MIN || ss > (i32)RPTR_SEEN_MAX) {
             mc_buf_puts(resp, cap, &pos, "Error: range is 160-512");
             return pos;
         }
@@ -320,7 +513,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
 
-    /* 21-22. get/set flood.ttl */
+    /* 18-19. get/set flood.ttl */
     if (mc_str_eq(cmd, cmd_len, "get flood.ttl")) {
         mc_buf_puts(resp, cap, &pos, "> ");
         mc_buf_put_u32(resp, cap, &pos, g_rptr_flood_ttl);
@@ -358,7 +551,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
 
-    /* 22b. get/set path.hash.mode */
+    /* 20. get/set path.hash.mode */
     if (mc_str_eq(cmd, cmd_len, "get path.hash.mode")) {
         mc_buf_puts(resp, cap, &pos, "> ");
         mc_buf_put_u32(resp, cap, &pos, (node->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u);
@@ -377,27 +570,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
 
-    /* 23. get/set dutycycle */
-    if (mc_str_eq(cmd, cmd_len, "get dutycycle")) {
-        mc_buf_puts(resp, cap, &pos, "> ");
-        u32 af = g_rptr_af_set ? g_rptr_af : 1u;
-        mc_buf_put_u32(resp, cap, &pos, mc_udiv32(100u, af + 1u));
-        mc_buf_putc(resp, cap, &pos, '%');
-        return pos;
-    }
-    if ((pfx = mc_str_starts(cmd, cmd_len, "set dutycycle ")) != 0u) {
-        i32 dc = 0;
-        if (!parse_i32_prefix(cmd + pfx, cmd_len - pfx, &dc) || dc < 1 || dc > 100) {
-            mc_buf_puts(resp, cap, &pos, "ERROR: dutycycle must be 1-100");
-            return pos;
-        }
-        g_rptr_af     = mc_udiv32(100u, (u32)dc) - 1u;
-        g_rptr_af_set = 1u;
-        mc_buf_puts(resp, cap, &pos, "OK");
-        return pos;
-    }
-
-    /* 24. TimeSync / TimeServe CLI */
+    /* 21. TimeSync / TimeServe CLI */
     if (mc_str_eq(cmd, cmd_len, "time sync")) {
         if (mc_timesync_build_req && mc_timesync_build_req(node, &g_rptr_ts_tx_pkt)) {
             g_rptr_ts_tx_ready = 1u;
@@ -408,8 +581,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
     if (mc_timeserve_cli) {
-        u32 r = mc_timeserve_cli(node, cmd, cmd_len, resp, cap);
-        if (r != 0u) return r;
+        if ((r = mc_timeserve_cli(node, cmd, cmd_len, resp, cap)) != 0u) return r;
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "time ")) != 0u) {
         i32 secs_i = 0;
@@ -418,17 +590,15 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
             return pos;
         }
         u32 secs = (u32)secs_i;
-        if (secs <= node->rtc_sec && !(g_rptr_cli_sender_ts == 0u && secs > 1715806200u)) {
+        if (secs <= node->rtc_sec && !(serial && secs > 1715806200u)) {
             mc_buf_puts(resp, cap, &pos, "(ERR: clock cannot go backwards)");
             return pos;
         }
         node->rtc_sec = secs;
         node->flags  |= 0x0800u;
-        if (mc_timesync_note_set) {
-            mc_timesync_note_set(node, TIME_CLOCK_APPROX);
-        }
+        if (mc_timesync_note_set) mc_timesync_note_set(node, TIME_CLOCK_APPROX);
         mc_buf_puts(resp, cap, &pos, "OK - clock set: ");
-        mc_buf_put_u32(resp, cap, &pos, secs);
+        mc_cli_fmt_utc(secs, resp, cap, &pos);
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "get time.sync")) {
@@ -436,17 +606,19 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         u32 m = mc_timesync_get_mode ? mc_timesync_get_mode() : TIME_MODE_LISTEN;
         mc_buf_puts(resp, cap, &pos,
                     (m == TIME_MODE_OFF)  ? "off"
-                  : (m == TIME_MODE_AUTO) ? "auto"
-                                          : "listen");
+                  : (m == TIME_MODE_AUTO) ? "auto" : "listen");
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "set time.sync ")) != 0u) {
         const u8 *a = cmd + pfx;
         u32 alen = cmd_len - pfx;
-        u32 m = TIME_MODE_LISTEN;
-        if (alen > 0u) {
-            if (a[0] == '0' || (alen >= 3u && a[0] == 'o' && a[1] == 'f')) m = TIME_MODE_OFF;
-            else if (a[0] == '2' || a[0] == 'a') m = TIME_MODE_AUTO;
+        u32 m;
+        if (mc_str_eq(a, alen, "off") || mc_str_eq(a, alen, "0"))         m = TIME_MODE_OFF;
+        else if (mc_str_eq(a, alen, "listen") || mc_str_eq(a, alen, "1")) m = TIME_MODE_LISTEN;
+        else if (mc_str_eq(a, alen, "auto") || mc_str_eq(a, alen, "2"))   m = TIME_MODE_AUTO;
+        else {
+            mc_buf_puts(resp, cap, &pos, "Error: off, listen or auto");
+            return pos;
         }
         if (mc_timesync_set_mode) mc_timesync_set_mode(m);
         mc_buf_puts(resp, cap, &pos, "OK");
@@ -457,19 +629,17 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         u32 st = mc_timesync_get_clock_state ? mc_timesync_get_clock_state() : TIME_CLOCK_UNKNOWN;
         mc_buf_puts(resp, cap, &pos,
                     (st == TIME_CLOCK_TRUSTED) ? "trusted "
-                  : (st == TIME_CLOCK_APPROX)  ? "approximate "
-                                               : "unknown ");
+                  : (st == TIME_CLOCK_APPROX)  ? "approximate " : "unknown ");
         mc_buf_put_u32(resp, cap, &pos, node->rtc_sec);
         return pos;
     }
 
-    /* get/set screen */
+    /* 22. get/set screen */
     if (mc_str_eq(cmd, cmd_len, "get screen")) {
         mc_buf_puts(resp, cap, &pos, "> ");
         mc_buf_puts(resp, cap, &pos,
                     (g_rptr_screen_mode == 1u) ? "manual"
-                  : (g_rptr_screen_mode == 2u) ? "off"
-                                               : "auto");
+                  : (g_rptr_screen_mode == 2u) ? "off" : "auto");
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "set screen ")) != 0u) {
@@ -493,7 +663,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         }
     }
 
-    /* 25. sensor scan */
+    /* 23. Sensors & GPS extended CLI */
     if (mc_str_eq(cmd, cmd_len, "sensor scan")) {
         mc_buf_puts(resp, cap, &pos, "> ");
         if (hal_sensors_format_scan) {
@@ -503,10 +673,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         mc_buf_puts(resp, cap, &pos, "no i2c sensors");
         return pos;
     }
-
-    /* 26. sensors / sensor list / telemetry */
     if (mc_str_eq(cmd, cmd_len, "sensors") ||
-        mc_str_eq(cmd, cmd_len, "sensor list") ||
         mc_str_eq(cmd, cmd_len, "telemetry")) {
         mc_buf_puts(resp, cap, &pos, "> ");
         if (hal_sensors_format_readings) {
@@ -518,26 +685,54 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         mc_buf_puts(resp, cap, &pos, "mV");
         return pos;
     }
+    if ((r = mc_cli_sensor_ext(node, cmd, cmd_len, resp, cap)) != 0u) return r;
+    if ((r = mc_cli_gps_ext(node, 0u, cmd, cmd_len, resp, cap)) != 0u) return r;
 
-    /* Fallback to v1.19 + extended CLI */
-    u32 r = mc_v119_cli_ext(node, cmd, cmd_len, resp, cap);
-    if (r != 0u) return r;
+    /* 24. Fallback to v1.19 + cli_ext + powersave */
+    if ((r = mc_v119_cli_ext(node, cmd, cmd_len, resp, cap)) != 0u) return r;
 
     mc_buf_puts(resp, cap, &pos, "Unknown command");
     return pos;
 }
 
-u32 mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) {
-    while (cmd_len > 0u && cmd[0] == ' ') {
-        cmd++;
-        cmd_len--;
+static void mark_cli_dirty_if_mutated(const u8 *cmd, u32 cmd_len, const u8 *resp, u32 rlen) {
+    if (rlen == 0u) return;
+    /* Ignore errors / unknown commands */
+    if (mc_str_starts(resp, rlen, "Err") || mc_str_starts(resp, rlen, "err") ||
+        mc_str_starts(resp, rlen, "ERR") || mc_str_starts(resp, rlen, "??") ||
+        mc_str_starts(resp, rlen, "Unknown") || mc_str_starts(resp, rlen, "not found")) {
+        return;
     }
+    if (mc_str_starts(cmd, cmd_len, "set prv.key ")) {
+        return; /* handled by identity_dirty */
+    }
+    if (mc_str_starts(cmd, cmd_len, "set ") ||
+        mc_str_starts(cmd, cmd_len, "password ") ||
+        mc_str_starts(cmd, cmd_len, "gps ") ||
+        mc_str_starts(cmd, cmd_len, "sensor add ") ||
+        mc_str_starts(cmd, cmd_len, "sensor del ")) {
+        g_cli_prefs.prefs_dirty = 1u;
+    }
+}
+
+u32 mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) {
+    /* Interactive `region load` preserves leading indentation & accepts blank line */
+    if (mc_cli_region_is_loading()) {
+        return mc_cli_region_load_line(cmd, cmd_len, resp, resp_cap);
+    }
+    while (cmd_len > 0u && cmd[0] == ' ') { cmd++; cmd_len--; }
     if (cmd_len >= 5u && cmd[2] == '|' && resp_cap >= 3u) {
         resp[0] = cmd[0];
         resp[1] = cmd[1];
         resp[2] = '|';
-        u32 n = repeater_cli_inner(node, cmd + 3u, cmd_len - 3u, resp + 3u, resp_cap - 3u);
+        const u8 *sub = cmd + 3u;
+        u32 sub_len = cmd_len - 3u;
+        while (sub_len > 0u && sub[0] == ' ') { sub++; sub_len--; }
+        u32 n = repeater_cli_inner(node, sub, sub_len, resp + 3u, resp_cap - 3u);
+        mark_cli_dirty_if_mutated(sub, sub_len, resp + 3u, n);
         return n ? (n + 3u) : 0u;
     }
-    return repeater_cli_inner(node, cmd, cmd_len, resp, resp_cap);
+    u32 n = repeater_cli_inner(node, cmd, cmd_len, resp, resp_cap);
+    mark_cli_dirty_if_mutated(cmd, cmd_len, resp, n);
+    return n;
 }

@@ -1,0 +1,717 @@
+/* ============================================================================
+ * MeshCore Core — Bridge, Wi-Fi / MQTT Observer, Firmware OTA Policy & TimeKey CLI
+ * Shared across all 3 ISAs (ARM, RV32, Xtensa) & both Repeater and Companion.
+ * ============================================================================ */
+#include "mc_core.h"
+
+extern void mc_wifi_rt_mqtt_request_status(void) __attribute__((weak));
+extern u32  mc_wifi_rt_get_ip(void)              __attribute__((weak));
+extern u32  mc_wifi_rt_get_state(void)           __attribute__((weak));
+extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
+                                    u32 ota_code, u32 now_ms) __attribute__((weak));
+extern void hal_esp_ota_select_slot(u32 slot, u32 st) __attribute__((weak));
+extern u32  g_esp_booted_slot __attribute__((weak));
+
+static bool parse_hex_bytes(const u8 *s, u32 len, u8 *dst, u32 expected_bytes) {
+    if (len != expected_bytes * 2u) return false;
+    for (u32 i = 0u; i < expected_bytes; i++) {
+        i32 hi = mc_hex_nibble(s[i * 2u]);
+        i32 lo = mc_hex_nibble(s[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        dst[i] = (u8)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static bool parse_fp_list(const u8 *s, u32 len, u8 *dst128, u8 *out_cnt) {
+    while (len > 0u && *s == ' ') { s++; len--; }
+    while (len > 0u && s[len - 1u] == ' ') { len--; }
+    if (mc_str_eq(s, len, "off")) {
+        *out_cnt = 0u;
+        return true;
+    }
+    u32 cnt = 0u, i = 0u;
+    while (i < len) {
+        if (cnt >= 4u) return false;
+        u32 st = i;
+        while (i < len && s[i] != ',' && s[i] != ' ') i++;
+        if (!parse_hex_bytes(s + st, i - st, dst128 + cnt * 32u, 32u)) return false;
+        cnt++;
+        while (i < len && (s[i] == ',' || s[i] == ' ')) i++;
+    }
+    if (cnt == 0u) return false;
+    *out_cnt = (u8)cnt;
+    return true;
+}
+
+static void put_fp_list(u8 *out, u32 cap, u32 *pos, const u8 *fps, u32 cnt) {
+    for (u32 i = 0u; i < cnt && i < 4u; i++) {
+        if (i > 0u) mc_buf_puts(out, cap, pos, ", ");
+        mc_buf_put_hex(out, cap, pos, fps + i * 32u, 32u);
+    }
+}
+
+/* ============================================================================
+ * 1. Bridge CLI (`get/set bridge.*`)
+ * ============================================================================ */
+u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap) {
+    mc_cli_prefs_ensure_init();
+    CliPrefs *cp = &g_cli_prefs;
+    u32 pos = 0u;
+    u32 pfx;
+
+    if (mc_str_eq(cmd, len, "get bridge.type")) {
+#if defined(ARCH_ARM)
+        mc_buf_puts(resp, cap, &pos, "> none");
+#else
+        mc_buf_puts(resp, cap, &pos, "> espnow");
+#endif
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get bridge.enabled")) {
+        mc_buf_puts(resp, cap, &pos, g_ps_state.bridge_active ? "> on" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set bridge.enabled ")) != 0u) {
+        bool on = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u);
+        g_ps_state.bridge_active = on ? 1u : 0u;
+        if (on) node->flags &= (u16)~NODE_FLAG_POWERSAVING;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get bridge.delay")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, cp->bridge_delay_ms);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set bridge.delay ")) != 0u) {
+        u32 ms = 0u;
+        if (!mc_cli_parse_u32(cmd + pfx, len - pfx, &ms) || ms > 10000u) {
+            mc_buf_puts(resp, cap, &pos, "Error: delay must be between 0-10000 ms");
+            return pos;
+        }
+        cp->bridge_delay_ms = (u16)ms;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get bridge.source")) {
+        mc_buf_puts(resp, cap, &pos, cp->bridge_source_rx ? "> logRx" : "> logTx");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set bridge.source ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        cp->bridge_source_rx = (mc_str_eq(a, alen, "rx") || mc_str_eq(a, alen, "logRx") ||
+                                mc_str_eq(a, alen, "logrx")) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get bridge.channel")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, cp->bridge_channel);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set bridge.channel ")) != 0u) {
+        u32 ch = 0u;
+        if (!mc_cli_parse_u32(cmd + pfx, len - pfx, &ch) || ch < 1u || ch > 14u) {
+            mc_buf_puts(resp, cap, &pos, "Error: channel must be between 1-14");
+            return pos;
+        }
+        cp->bridge_channel = (u8)ch;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get bridge.secret")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_puts(resp, cap, &pos, cp->bridge_secret);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set bridge.secret ")) != 0u) {
+        u32 n = len - pfx;
+        if (n > 15u) n = 15u;
+        memcpy(cp->bridge_secret, cmd + pfx, n);
+        cp->bridge_secret[n] = '\0';
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get bridge.baud")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, cp->bridge_baud);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set bridge.baud ")) != 0u) {
+        u32 baud = 0u;
+        if (!mc_cli_parse_u32(cmd + pfx, len - pfx, &baud) || baud < 9600u || baud > 115200u) {
+            mc_buf_puts(resp, cap, &pos, "Error: baud rate must be between 9600-115200");
+            return pos;
+        }
+        cp->bridge_baud = baud;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    return 0u;
+}
+
+/* ============================================================================
+ * 2. Wi-Fi & MQTT Observer CLI (Repeater & Companion)
+ * ============================================================================ */
+static void put_ipv4(u8 *out, u32 cap, u32 *pos, u32 ip) {
+    mc_buf_put_u32(out, cap, pos, ip & 0xFFu);        mc_buf_putc(out, cap, pos, '.');
+    mc_buf_put_u32(out, cap, pos, (ip >> 8) & 0xFFu); mc_buf_putc(out, cap, pos, '.');
+    mc_buf_put_u32(out, cap, pos, (ip >> 16) & 0xFFu);mc_buf_putc(out, cap, pos, '.');
+    mc_buf_put_u32(out, cap, pos, (ip >> 24) & 0xFFu);
+}
+
+u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
+                         const u8 *cmd, u32 len, u8 *resp, u32 cap) {
+    (void)node;
+    mc_cli_prefs_ensure_init();
+    CliPrefs *cp = &g_cli_prefs;
+    u32 pos = 0u;
+    u32 pfx;
+
+    /* Wi-Fi SSID / PWD / Clear / Enabled / Status / IP */
+    if (mc_str_eq(cmd, len, "get wifi.ssid")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        if (g_rptr_wifi_ssid[0] != 0u) {
+            mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_wifi_ssid);
+        } else if (is_comp) {
+            mc_buf_puts(resp, cap, &pos, "(not set)");
+        }
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set wifi.ssid ")) != 0u) {
+        u32 n = len - pfx;
+        if (n > 32u) n = 32u;
+        memcpy(g_rptr_wifi_ssid, cmd + pfx, n);
+        g_rptr_wifi_ssid[n] = 0u;
+        if (is_comp) {
+            mc_buf_puts(resp, cap, &pos, "> wifi.ssid is now ");
+            mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_wifi_ssid);
+            mc_buf_puts(resp, cap, &pos, " (set wifi.pwd too, then reboot)");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
+        }
+        return pos;
+    }
+    if (is_comp && mc_str_eq(cmd, len, "get wifi.pwd")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_wifi_pwd);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set wifi.pwd ")) != 0u) {
+        u32 n = len - pfx;
+        if (n > 64u) n = 64u;
+        memcpy(g_rptr_wifi_pwd, cmd + pfx, n);
+        g_rptr_wifi_pwd[n] = 0u;
+        mc_buf_puts(resp, cap, &pos, is_comp ? "> wifi.pwd updated (reboot to apply)"
+                                             : "OK - rebooting to apply");
+        return pos;
+    }
+    if (is_comp && mc_str_eq(cmd, len, "set wifi.clear")) {
+        g_rptr_wifi_ssid[0] = 0u;
+        g_rptr_wifi_pwd[0]  = 0u;
+        mc_buf_puts(resp, cap, &pos, "> wifi config cleared (reboot to apply)");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get wifi.enabled")) {
+        if (is_comp) {
+            mc_buf_puts(resp, cap, &pos, g_rptr_wifi_en ? "> 1" : "> 0");
+        } else {
+            mc_buf_puts(resp, cap, &pos, g_rptr_wifi_en ? "> on" : "> off");
+        }
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set wifi.enabled ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        if (is_comp) {
+            u32 v = 0u;
+            (void)mc_cli_parse_u32(a, alen, &v);
+            g_rptr_wifi_en = (v != 0u || mc_str_eq(a, alen, "on")) ? 1u : 0u;
+            mc_buf_puts(resp, cap, &pos, g_rptr_wifi_en
+                        ? "> wifi.enabled is now 1 (reboot to apply)"
+                        : "> wifi.enabled is now 0 (reboot to apply)");
+        } else {
+            if (mc_str_eq(a, alen, "on") || mc_str_eq(a, alen, "1")) g_rptr_wifi_en = 1u;
+            else if (mc_str_eq(a, alen, "off") || mc_str_eq(a, alen, "0")) g_rptr_wifi_en = 0u;
+            else {
+                mc_buf_puts(resp, cap, &pos, "Err - on or off");
+                return pos;
+            }
+            mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
+        }
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get wifi.status")) {
+        u32 (*get_ip)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_ip);
+        u32 ip = get_ip ? get_ip() : 0u;
+        if (is_comp) {
+            mc_buf_puts(resp, cap, &pos, (ip != 0u) ? "> connected" : "> disconnected");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "> ssid:");
+            mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_wifi_ssid);
+            mc_buf_puts(resp, cap, &pos, (ip != 0u) ? " status:connected ip:" : " status:disconnected ip:");
+            if (ip != 0u) put_ipv4(resp, cap, &pos, ip);
+            else          mc_buf_putc(resp, cap, &pos, '-');
+        }
+        return pos;
+    }
+    if (is_comp && mc_str_eq(cmd, len, "get wifi.ip")) {
+        u32 (*get_ip)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_ip);
+        u32 ip = get_ip ? get_ip() : 0u;
+        mc_buf_puts(resp, cap, &pos, "> ");
+        if (ip != 0u) put_ipv4(resp, cap, &pos, ip);
+        else          mc_buf_puts(resp, cap, &pos, "(not connected)");
+        return pos;
+    }
+
+    if (is_comp) return 0u;
+
+    /* Repeater MQTT Observer CLI */
+    if (mc_str_eq(cmd, len, "send mqtt.status")) {
+        void (*req)(void) = (void (*)(void))mc_weak_ptr((void *)mc_wifi_rt_mqtt_request_status);
+        if (req) req();
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get mqtt.status")) {
+        u32 (*get_st)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_state);
+        bool up = get_st && (get_st() == 4u);
+        mc_buf_puts(resp, cap, &pos, "> wifi:");
+        mc_buf_puts(resp, cap, &pos, up ? "up" : "down");
+        mc_buf_puts(resp, cap, &pos, " iata:");
+        mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_mqtt_iata);
+        mc_buf_puts(resp, cap, &pos, " ommesh:");
+        mc_buf_puts(resp, cap, &pos, (g_rptr_mqtt_brokers & 0x08u) ? "on" : "off");
+        mc_buf_puts(resp, cap, &pos, " status:");
+        mc_buf_puts(resp, cap, &pos, cp->mqtt_status_cfg ? "on" : "off");
+        mc_buf_puts(resp, cap, &pos, " tx:");
+        mc_buf_puts(resp, cap, &pos, cp->mqtt_tx ? "on" : "off");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get mqtt.iata")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_mqtt_iata);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set mqtt.iata ")) != 0u) {
+        u32 n = len - pfx;
+        if (n > 7u) n = 7u;
+        u32 out_n = 0u;
+        for (u32 i = 0u; i < n; i++) {
+            u8 c = cmd[pfx + i];
+            if (c >= 'a' && c <= 'z') c = (u8)(c - 32u);
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                g_rptr_mqtt_iata[out_n++] = c;
+            }
+        }
+        if (out_n == 0u) { memcpy(g_rptr_mqtt_iata, "UNSET", 6u); }
+        else             { g_rptr_mqtt_iata[out_n] = 0u; }
+        mc_buf_puts(resp, cap, &pos, "OK - iata ");
+        mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_mqtt_iata);
+        mc_buf_puts(resp, cap, &pos, ", rebooting to apply");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get mqtt.statuscfg")) {
+        mc_buf_puts(resp, cap, &pos, cp->mqtt_status_cfg ? "> on" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set mqtt.status ")) != 0u) {
+        cp->mqtt_status_cfg = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get mqtt.packets")) {
+        mc_buf_puts(resp, cap, &pos, cp->mqtt_packets ? "> on" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set mqtt.packets ")) != 0u) {
+        cp->mqtt_packets = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get mqtt.tx")) {
+        mc_buf_puts(resp, cap, &pos, cp->mqtt_tx ? "> on" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set mqtt.tx ")) != 0u) {
+        cp->mqtt_tx = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get mqtt.raw")) {
+        mc_buf_puts(resp, cap, &pos, cp->mqtt_raw ? "> on" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set mqtt.raw ")) != 0u) {
+        cp->mqtt_raw = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get mqtt.owner")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_puts(resp, cap, &pos, cp->mqtt_owner);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set mqtt.owner ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        while (alen > 0u && *a == ' ') { a++; alen--; }
+        if (alen == 0u) {
+            cp->mqtt_owner[0] = '\0';
+            mc_buf_puts(resp, cap, &pos, "OK");
+            return pos;
+        }
+        u8 tmp[32];
+        if (!parse_hex_bytes(a, alen, tmp, 32u)) {
+            mc_buf_puts(resp, cap, &pos, "Err - owner must be 64 hex chars");
+            return pos;
+        }
+        for (u32 i = 0u; i < 64u; i++) {
+            u8 c = a[i];
+            if (c >= 'a' && c <= 'f') c = (u8)(c - 32u);
+            cp->mqtt_owner[i] = (char)c;
+        }
+        cp->mqtt_owner[64] = '\0';
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get mqtt.email")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_puts(resp, cap, &pos, cp->mqtt_email);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set mqtt.email ")) != 0u) {
+        u32 n = len - pfx;
+        if (n > 96u) n = 96u;
+        memcpy(cp->mqtt_email, cmd + pfx, n);
+        cp->mqtt_email[n] = '\0';
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get mqtt.client_version")) {
+        mc_buf_puts(resp, cap, &pos, "> ommesh-fw 1-rs");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get mqtt.ommesh")) {
+        mc_buf_puts(resp, cap, &pos, (g_rptr_mqtt_brokers & 0x08u) ? "> on" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set mqtt.ommesh ")) != 0u) {
+        if (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) g_rptr_mqtt_brokers |= 0x08u;
+        else                                                 g_rptr_mqtt_brokers &= ~0x08u;
+        mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get mqtt.meshcoretel")) {
+        mc_buf_puts(resp, cap, &pos, (g_rptr_mqtt_brokers & 0x01u) ? "> on" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set mqtt.meshcoretel ")) != 0u) {
+        if (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) g_rptr_mqtt_brokers |= 0x01u;
+        else                                                 g_rptr_mqtt_brokers &= ~0x01u;
+        mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
+        return pos;
+    }
+    return 0u;
+}
+
+/* ============================================================================
+ * 3. Firmware Auto-Update, OTA Policy & Time Key CLI
+ * ============================================================================ */
+u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
+                      const u8 *cmd, u32 len, u8 *resp, u32 cap) {
+    mc_cli_prefs_ensure_init();
+    CliPrefs *cp = &g_cli_prefs;
+    u32 pos = 0u;
+    u32 pfx;
+
+    /* start ota ble / fw ble */
+    if (!is_comp && (mc_str_eq(cmd, len, "fw ble") || mc_str_starts(cmd, len, "start ota ble") != 0u)) {
+        mc_buf_puts(resp, cap, &pos, "Started: BLE '");
+        mc_buf_puts(resp, cap, &pos, (const char *)node->node_name);
+        mc_buf_puts(resp, cap, &pos, "' PIN 123456 for 15 min");
+        return pos;
+    }
+    /* start ota / fw wifi */
+    if (!is_comp && (mc_str_eq(cmd, len, "fw wifi") || mc_str_starts(cmd, len, "start ota") != 0u)) {
+        i32 (*start_ap)(const u8 *, u32, const u8 *, u32, u32, u32) =
+            (i32 (*)(const u8 *, u32, const u8 *, u32, u32, u32))mc_weak_ptr((void *)mc_wifi_rt_start_ap_ota);
+        if (start_ap && start_ap((const u8 *)"MeshCore-OTA", 12u, (const u8 *)"meshcore1", 9u, 123456u, node->uptime_ms) == 0) {
+            mc_buf_puts(resp, cap, &pos, "Started: http://192.168.4.1/update (Wi-Fi 'MeshCore-OTA') code 123456");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "Error: no Wi-Fi update page on this board");
+        }
+        return pos;
+    }
+
+    /* fw / fw check / fw update / fw install / fw rollback */
+    if (mc_str_eq(cmd, len, "fw")) {
+        mc_buf_puts(resp, cap, &pos, "> ommesh-fw 1 (");
+        mc_buf_puts(resp, cap, &pos, cp->fw_channel ? "dev" : "stable");
+        mc_buf_puts(resp, cap, &pos, ", ");
+        mc_buf_puts(resp, cap, &pos, (cp->fw_mode == 2u) ? "install"
+                                   : (cp->fw_mode == 1u) ? "download" : "off");
+        mc_buf_puts(resp, cap, &pos, ")");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "fw check")) {
+        if (cp->fw_root_cnt == 0u) {
+            mc_buf_puts(resp, cap, &pos, "Error: no root key pinned (set fw.root)");
+        } else {
+            cp->fw_action_req = 1u;
+            mc_buf_puts(resp, cap, &pos, "OK - asking ");
+            mc_buf_puts(resp, cap, &pos, cp->fw_server);
+            mc_buf_puts(resp, cap, &pos, ", see fw");
+        }
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "fw update")) {
+        if (cp->fw_root_cnt == 0u) {
+            mc_buf_puts(resp, cap, &pos, "Error: no root key pinned (set fw.root)");
+        } else {
+            cp->fw_action_req = 2u;
+            mc_buf_puts(resp, cap, &pos, "OK - asking ");
+            mc_buf_puts(resp, cap, &pos, cp->fw_server);
+            mc_buf_puts(resp, cap, &pos, "; if there is an update the node installs it");
+        }
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "fw install")) {
+        mc_buf_puts(resp, cap, &pos, "Error: nothing downloaded: fw check first");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "fw rollback")) {
+        const u32 *booted = (const u32 *)mc_weak_ptr((void *)&g_esp_booted_slot);
+        void (*sel)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr((void *)hal_esp_ota_select_slot);
+        if (booted && sel) {
+            sel((*booted) ^ 1u, 2u);
+            node->flags |= NODE_FLAG_REBOOT;
+            mc_buf_puts(resp, cap, &pos, "OK - back to the previous firmware: restarting");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "Error: no previous firmware on this node");
+        }
+        return pos;
+    }
+
+    /* get/set fw.root */
+    if (mc_str_eq(cmd, len, "get fw.root")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        if (cp->fw_root_cnt == 0u) {
+            mc_buf_puts(resp, cap, &pos, "none, unsigned updates accepted over BLE, Wi-Fi and USB, none over LoRa");
+        } else {
+            put_fp_list(resp, cap, &pos, g_rptr_ota_roots, cp->fw_root_cnt);
+        }
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set fw.root ")) != 0u) {
+        u8 tmp[128];
+        u8 cnt = 0u;
+        if (!parse_fp_list(cmd + pfx, len - pfx, tmp, &cnt)) {
+            mc_buf_puts(resp, cap, &pos, "Error: up to 4 fingerprints of 64 hex digits, or off");
+            return pos;
+        }
+        if (cp->fw_root_cnt > 0u && !serial) {
+            mc_buf_puts(resp, cap, &pos, "Error: a pinned root can only be changed on the serial console");
+            return pos;
+        }
+        if (cnt > 0u) memcpy(g_rptr_ota_roots, tmp, (u32)cnt * 32u);
+        cp->fw_root_cnt             = cnt;
+        g_rptr_ota_policy.roots     = g_rptr_ota_roots;
+        g_rptr_ota_policy.root_cnt  = cnt;
+        if (cnt == 0u) {
+            mc_buf_puts(resp, cap, &pos, "OK - unsigned updates accepted over BLE, Wi-Fi and USB, none over LoRa");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "OK - only signed releases are installed");
+        }
+        return pos;
+    }
+
+    /* get/set fw.owner */
+    if (mc_str_eq(cmd, len, "get fw.owner")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        if (cp->fw_owner_cnt == 0u) {
+            mc_buf_puts(resp, cap, &pos, "none, the root's signature is enough");
+        } else {
+            put_fp_list(resp, cap, &pos, g_rptr_ota_owners, cp->fw_owner_cnt);
+        }
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set fw.owner ")) != 0u) {
+        u8 tmp[128];
+        u8 cnt = 0u;
+        if (!parse_fp_list(cmd + pfx, len - pfx, tmp, &cnt)) {
+            mc_buf_puts(resp, cap, &pos, "Error: up to 4 fingerprints of 64 hex digits, or off");
+            return pos;
+        }
+        if (cnt > 0u && cp->fw_root_cnt == 0u) {
+            mc_buf_puts(resp, cap, &pos, "Error: pin the root key first (set fw.root)");
+            return pos;
+        }
+        if (cp->fw_owner_cnt > 0u && !serial) {
+            mc_buf_puts(resp, cap, &pos, "Error: a pinned owner key can only be changed on the serial console");
+            return pos;
+        }
+        if (cnt > 0u) memcpy(g_rptr_ota_owners, tmp, (u32)cnt * 32u);
+        cp->fw_owner_cnt            = cnt;
+        g_rptr_ota_policy.owners    = g_rptr_ota_owners;
+        g_rptr_ota_policy.owner_cnt = cnt;
+        mc_buf_puts(resp, cap, &pos, cnt ? "OK - owner key pinned" : "OK - the root's signature is enough");
+        return pos;
+    }
+
+    /* get/set fw.auto */
+    if (mc_str_eq(cmd, len, "get fw.auto")) {
+        mc_buf_puts(resp, cap, &pos, (cp->fw_mode == 2u) ? "> install"
+                                   : (cp->fw_mode == 1u) ? "> download" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set fw.auto ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        if (mc_str_eq(a, alen, "off"))           cp->fw_mode = 0u;
+        else if (mc_str_eq(a, alen, "download")) cp->fw_mode = 1u;
+        else if (mc_str_eq(a, alen, "install"))  cp->fw_mode = 2u;
+        else {
+            mc_buf_puts(resp, cap, &pos, "Error: off, download or install");
+            return pos;
+        }
+        mc_buf_puts(resp, cap, &pos, (cp->fw_mode == 0u) ? "OK - no updates by itself"
+                                   : (cp->fw_mode == 1u) ? "OK - downloads releases by itself"
+                                                         : "OK - installs releases by itself");
+        return pos;
+    }
+
+    /* get/set fw.channel */
+    if (mc_str_eq(cmd, len, "get fw.channel")) {
+        mc_buf_puts(resp, cap, &pos, cp->fw_channel ? "> dev" : "> stable");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set fw.channel ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        if (mc_str_eq(a, alen, "stable"))   cp->fw_channel = 0u;
+        else if (mc_str_eq(a, alen, "dev")) cp->fw_channel = 1u;
+        else {
+            mc_buf_puts(resp, cap, &pos, "Error: stable or dev");
+            return pos;
+        }
+        mc_buf_puts(resp, cap, &pos, cp->fw_channel ? "OK - following dev releases"
+                                                    : "OK - following stable releases");
+        return pos;
+    }
+
+    /* get/set fw.source */
+    if (mc_str_eq(cmd, len, "get fw.source")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        if (cp->fw_source_len == 0u) {
+            mc_buf_puts(resp, cap, &pos, "auto");
+        } else {
+            u32 show = (cp->fw_source_len > 4u) ? 4u : cp->fw_source_len;
+            mc_buf_put_hex(resp, cap, &pos, cp->fw_source, show);
+        }
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set fw.source ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        if (mc_str_eq(a, alen, "auto")) {
+            cp->fw_source_len = 0u;
+            mc_buf_puts(resp, cap, &pos, "OK - updates from release server or best neighbour");
+            return pos;
+        }
+        if (alen >= 8u && alen <= 64u && (alen & 1u) == 0u) {
+            u32 nb = alen >> 1;
+            if (parse_hex_bytes(a, alen, cp->fw_source, nb)) {
+                cp->fw_source_len = (u8)nb;
+                mc_buf_puts(resp, cap, &pos, "OK - updates from ");
+                mc_buf_put_hex(resp, cap, &pos, cp->fw_source, (nb > 4u) ? 4u : nb);
+                return pos;
+            }
+        }
+        mc_buf_puts(resp, cap, &pos, "Error: a name, 8+ hex digits or auto");
+        return pos;
+    }
+
+    /* get/set fw.serve (Repeater) */
+    if (!is_comp && mc_str_eq(cmd, len, "get fw.serve")) {
+        mc_buf_puts(resp, cap, &pos, cp->fw_serve ? "> on" : "> off");
+        return pos;
+    }
+    if (!is_comp && (pfx = mc_str_starts(cmd, len, "set fw.serve ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        if (mc_str_eq(a, alen, "on"))       cp->fw_serve = 1u;
+        else if (mc_str_eq(a, alen, "off")) cp->fw_serve = 0u;
+        else {
+            mc_buf_puts(resp, cap, &pos, "Error: on or off");
+            return pos;
+        }
+        mc_buf_puts(resp, cap, &pos, cp->fw_serve ? "OK - updates handed on to neighbours"
+                                                  : "OK - updates not handed on");
+        return pos;
+    }
+
+    /* get/set fw.server */
+    if (mc_str_eq(cmd, len, "get fw.server")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_puts(resp, cap, &pos, cp->fw_server);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set fw.server ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        if (alen == 0u || alen > 63u) {
+            mc_buf_puts(resp, cap, &pos, "Error: a host name, or host:port");
+            return pos;
+        }
+        for (u32 i = 0u; i < alen; i++) {
+            if (a[i] <= ' ') {
+                mc_buf_puts(resp, cap, &pos, "Error: a host name, or host:port");
+                return pos;
+            }
+        }
+        memcpy(cp->fw_server, a, alen);
+        cp->fw_server[alen] = '\0';
+        mc_buf_puts(resp, cap, &pos, "OK - release server ");
+        mc_buf_puts(resp, cap, &pos, cp->fw_server);
+        return pos;
+    }
+
+    /* get/set time.key (Repeater; serial-only for set) */
+    if (!is_comp && mc_str_eq(cmd, len, "get time.key")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        if (!cp->time_key_custom) {
+            mc_buf_puts(resp, cap, &pos, "built in (nw.ommesh.ru)");
+        } else {
+            u8 hash[32];
+            mc_sha256(cp->time_key_pub, 32u, hash);
+            mc_buf_put_hex(resp, cap, &pos, hash, 4u);
+            mc_buf_puts(resp, cap, &pos, " (set by hand)");
+        }
+        return pos;
+    }
+    if (!is_comp && (pfx = mc_str_starts(cmd, len, "set time.key ")) != 0u) {
+        if (!serial) {
+            mc_buf_puts(resp, cap, &pos, "Error: the time server's key is changed on the serial console only");
+            return pos;
+        }
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        if (mc_str_eq(a, alen, "default")) {
+            cp->time_key_custom = 0u;
+            mc_buf_puts(resp, cap, &pos, "OK - the built-in key");
+            return pos;
+        }
+        if (parse_hex_bytes(a, alen, cp->time_key_pub, 32u)) {
+            cp->time_key_custom = 1u;
+            mc_buf_puts(resp, cap, &pos, "OK - time server key set");
+            return pos;
+        }
+        mc_buf_puts(resp, cap, &pos, "Error: default, or public key (64 hex digits)");
+        return pos;
+    }
+
+    return 0u;
+}

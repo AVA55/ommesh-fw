@@ -305,7 +305,13 @@ extern u32 g_rptr_mqtt_brokers;
 
 u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_base, u8 *scratch_4k);
 u32 mc_repeater_save_powersaving(NodeState *node, const FlashOps *fl, u32 data_base, u8 *scratch_4k);
+u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u8 *scratch_4k);
+u32 mc_repeater_save_regions(const FlashOps *fl, u32 data_base, u8 *scratch_4k);
+u32 mc_repeater_save_identity(const NodeState *node, const FlashOps *fl, u32 data_base);
+u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base);
 u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base);
+u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
+u32 mc_companion_load_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
 
 /* v1.19 CLI extensions */
 extern u8 g_rptr_ro_pass[16];
@@ -346,5 +352,101 @@ u32 mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts);
 u32 mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_login);
 u32 mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,
                              Packet *out_reply_pkt, Packet *out_ack_pkt);
+
+/* Full Console API shared state & modular CLI handlers */
+typedef struct {
+    u8  inited;
+    u8  int_thresh;
+    u8  cad_enabled;
+    u8  rx_boosted_gain;
+    u8  fem_rxgain;
+    u8  fem_txgain;
+    u8  multi_acks;
+    u8  dyncr;
+    u8  loop_detect;           /* 0=off, 1=minimal, 2=moderate, 3=strict */
+    u8  advert_interval_2m;    /* minutes / 2 */
+    u8  flood_advert_interval; /* hours */
+    u8  allow_read_only;
+    u8  logging;
+    u8  buzzer_quiet;
+    u8  hosted_room;
+    u8  rtpath;
+    u8  gps_interval_h;
+    u8  bridge_source_rx;
+    u8  bridge_channel;
+    u8  fw_mode;               /* 0=off, 1=download, 2=install */
+    u8  fw_channel;            /* 0=stable, 1=dev */
+    u8  fw_serve;
+    u8  fw_root_cnt;
+    u8  fw_owner_cnt;
+    u8  mqtt_status_cfg;
+    u8  mqtt_packets;
+    u8  mqtt_tx;
+    u8  mqtt_raw;
+    u8  time_key_custom;
+    u8  erase_req;
+    u8  discover_req;
+    u8  fw_action_req;         /* 1=check, 2=update, 3=install, 4=rollback */
+    u16 agc_reset_s;
+    u16 rx_delay_x1000;        /* 0..20000 */
+    u16 tx_delay_x1000;        /* 0..2000 */
+    u16 direct_tx_delay_x1000; /* 0..2000 */
+    u16 bridge_delay_ms;       /* 0..10000 */
+    u32 af_x1000;              /* 0..99000 (default 1000 = 1.0 -> 50.0%) */
+    u32 bridge_baud;           /* default 115200 */
+    u32 ble_pin;               /* 0 or 100000..999999 */
+    u32 temp_radio_freq_hz;
+    u32 temp_radio_bw_hz;
+    u8  temp_radio_sf;
+    u8  temp_radio_cr;
+    u16 temp_radio_mins;
+    u8  fw_source_len;
+    u8  fw_source[32];
+    char bridge_secret[16];
+    char fw_server[64];
+    char mqtt_owner[65];
+    char mqtt_email[97];
+    u8  time_key_pub[32];
+    char sensor_descs[8][96];
+    u8  sensor_desc_cnt;
+    u8  prefs_dirty;
+    u8  regions_dirty;
+    u8  identity_dirty;
+    u8  temp_radio_state;      /* 0=idle, 1=pending_apply, 2=active_revert */
+    u32 temp_radio_deadline_ms;
+    RadioParams saved_radio;
+} CliPrefs;
+
+extern CliPrefs g_cli_prefs;
+
+void mc_cli_prefs_ensure_init(void);
+void mc_cli_prefs_reset(void);
+bool mc_cli_is_valid_name(const u8 *s, u32 len);
+void mc_cli_fmt_utc(u32 epoch_sec, u8 *out, u32 cap, u32 *pos);
+bool mc_cli_parse_u32(const u8 *s, u32 len, u32 *out);
+bool mc_cli_parse_i32(const u8 *s, u32 len, i32 *out);
+bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out);
+void mc_cli_put_fixed(u8 *out, u32 cap, u32 *pos, u32 val, u32 scale, u32 min_dec);
+u32  mc_cli_tempradio_tick(NodeState *node, u32 now_ms);
+u32  mc_cli_build_discover_pkt(const NodeState *node, u32 tag, Packet *out_pkt);
+u32  mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
+                        const u8 *cmd, u32 len, u8 *resp, u32 cap);
+u32  mc_cli_gps_ext(NodeState *node, u32 is_comp,
+                    const u8 *cmd, u32 len, u8 *resp, u32 cap);
+u32  mc_cli_sensor_ext(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap);
+
+bool mc_cli_region_is_loading(void);
+u32  mc_cli_region_load_line(const u8 *line, u32 len, u8 *resp, u32 cap);
+u32  mc_cli_region_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap);
+u32  mc_cli_region_serialize(u8 *out, u32 cap);
+u32  mc_cli_region_deserialize(const u8 *in, u32 len);
+void mc_cli_region_reset(void);
+u32  mc_cli_region_allows_flood(const Packet *pkt);
+
+u32  mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap);
+u32  mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
+                          const u8 *cmd, u32 len, u8 *resp, u32 cap);
+u32  mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
+                       const u8 *cmd, u32 len, u8 *resp, u32 cap);
 
 #endif /* MC_CORE_H */

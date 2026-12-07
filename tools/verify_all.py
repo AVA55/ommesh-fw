@@ -187,6 +187,10 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 *crypto, *core, *proto_no_ui, *ota, radio,
                 *crt, "tests/mock_hal.c", "tests/test_proto_parity.c",
             ]),
+            ("console-api", f"{arch}-console-api", arch, [
+                *crypto, *core, *proto_no_ui, *ota, *net, radio,
+                *crt, "tests/mock_hal.c", "tests/test_console_api.c",
+            ]),
             ("ui-ota", f"{arch}-ui-ota", arch, [*xt_div, *proto_ui, *crt, "tests/test_ui_ota.c"]),
             ("wifi", f"{arch}-wifi", arch, [
                 *crypto,

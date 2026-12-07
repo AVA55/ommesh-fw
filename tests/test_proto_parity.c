@@ -1545,7 +1545,7 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     n = mc_repeater_cli(t_node_r, (const u8 *)"get af", 6, t_out, 160);
     CHECK_MEM(t_out, "> 4", 3, "t13_get_af");
     n = mc_repeater_cli(t_node_r, (const u8 *)"get dutycycle", 13, t_out, 160);
-    CHECK_MEM(t_out, "> 20%", 5, "t13_get_dc_from_af");
+    CHECK_MEM(t_out, "> 20.0%", 7, "t13_get_dc_from_af");
     n = mc_repeater_cli(t_node_r, (const u8 *)"set dutycycle 50", 16, t_out, 160);
     CHECK_MEM(t_out, "OK", 2, "t13_set_dc");
     n = mc_repeater_cli(t_node_r, (const u8 *)"get af", 6, t_out, 160);
@@ -1613,7 +1613,7 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     wr_le32(t_node_r + NODE_OFF_TX_COUNT, 17u);
     wr_le32(t_node_r + NODE_OFF_ERR_COUNT, 3u);
     n = mc_repeater_cli(t_node_r, (const u8 *)"clear stats", 11, t_out, 160);
-    CHECK_MEM(t_out, "OK", 2, "t13_clr_stats");
+    CHECK_MEM(t_out, "(OK - stats reset)", 18, "t13_clr_stats");
     CHECK_EQ(rd_le32(t_node_r + NODE_OFF_RX_COUNT), 0u, "t13_rx_zero");
     CHECK_EQ(rd_le32(t_node_r + NODE_OFF_TX_COUNT), 0u, "t13_tx_zero");
     CHECK_EQ(rd_le32(t_node_r + NODE_OFF_ERR_COUNT), 0u, "t13_err_zero");

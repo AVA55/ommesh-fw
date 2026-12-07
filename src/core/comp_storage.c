@@ -4,6 +4,8 @@
  * ============================================================================ */
 #include "mc_comp.h"
 
+extern u32 mc_storage_save_pair_safe(const FlashOps *fl, u32 a, u32 b, const u8 *in, u32 len) __attribute__((weak));
+
 OtaPolicy g_comp_ota_policy;
 u8        g_comp_ota_roots[128];
 u8        g_comp_ota_owners[128];
@@ -87,7 +89,18 @@ static void apply_channels(const u8 *buf, u32 len) {
     }
 }
 
+static void copy_cstr_lim(const char *src, u8 *dst, u32 max_chars) {
+    u32 i = 0u;
+    while (i < max_chars && src[i] != '\0') {
+        dst[i] = (u8)src[i];
+        i++;
+    }
+    dst[i] = 0u;
+}
+
 static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
+    mc_cli_prefs_ensure_init();
+    CliPrefs *cp = &g_cli_prefs;
     buf[len] = 0u;
     char *p = (char *)buf;
     while (*p) {
@@ -99,14 +112,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
 
         const char *v;
         if ((v = match_pfx(p, "name=")) != 0) {
-            if (*v != '\0') {
-                u32 i = 0;
-                while (i < 31u && v[i] != '\0') {
-                    node->node_name[i] = (u8)v[i];
-                    i++;
-                }
-                node->node_name[i] = 0u;
-            }
+            if (*v != '\0') copy_cstr_lim(v, node->node_name, 31u);
         } else if ((v = match_pfx(p, "freq=")) != 0) {
             u32 f = parse_scaled(v, 1000000u);
             if (f >= 150000000u && f <= 2500000000u) node->radio.freq_hz = f;
@@ -127,24 +133,103 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             if (tx >= -9 && tx <= 22) node->radio.tx_power = (i8)tx;
         } else if ((v = match_pfx(p, "rxgain=")) != 0) {
             u32 g = parse_scaled(v, 1u);
+            cp->rx_boosted_gain = g ? 1u : 0u;
             if (g) node->radio.flags |= 1u;
             else   node->radio.flags &= (u8)~1u;
         } else if ((v = match_pfx(p, "fem_rxgain=")) != 0) {
             u32 g = parse_scaled(v, 1u);
+            cp->fem_rxgain = g ? 1u : 0u;
             if (out_fem_lna) *out_fem_lna = g & 1u;
+        } else if ((v = match_pfx(p, "fem_txgain=")) != 0) {
+            cp->fem_txgain = parse_scaled(v, 1u) ? 1u : 0u;
         } else if ((v = match_pfx(p, "pin=")) != 0) {
             u32 pin = parse_scaled(v, 1u);
-            if (pin <= 999999u) g_comp_ble_pin = pin;
+            if (pin <= 999999u) {
+                g_comp_ble_pin = pin;
+                cp->ble_pin    = pin;
+            }
+        } else if ((v = match_pfx(p, "ble_name=")) != 0) {
+            copy_cstr_lim(v, g_comp_ble_name, 31u);
+        } else if ((v = match_pfx(p, "rtpath=")) != 0) {
+            cp->rtpath = parse_scaled(v, 1u) ? 1u : 0u;
+        } else if ((v = match_pfx(p, "flood_guard=")) != 0) {
+            g_comp_fg_en = parse_scaled(v, 1u) ? 1u : 0u;
+        } else if ((v = match_pfx(p, "advert_interval=")) != 0) {
+            u32 ai = parse_scaled(v, 1u);
+            if (ai <= 120u) cp->advert_interval_2m = (u8)ai;
+        } else if ((v = match_pfx(p, "flood_advert_interval=")) != 0) {
+            u32 fai = parse_scaled(v, 1u);
+            if (fai <= 168u) cp->flood_advert_interval = (u8)fai;
+        } else if ((v = match_pfx(p, "int_thresh=")) != 0) {
+            u32 it = parse_scaled(v, 1u);
+            if (it <= 255u) cp->int_thresh = (u8)it;
+        } else if ((v = match_pfx(p, "cad=")) != 0) {
+            cp->cad_enabled = parse_scaled(v, 1u) ? 1u : 0u;
+        } else if ((v = match_pfx(p, "rxdelay=")) != 0) {
+            u32 rd = parse_scaled(v, 1000u);
+            if (rd <= 20000u) cp->rx_delay_x1000 = (u16)rd;
+        } else if ((v = match_pfx(p, "txdelay=")) != 0) {
+            u32 td = parse_scaled(v, 1000u);
+            if (td <= 2000u) cp->tx_delay_x1000 = (u16)td;
+        } else if ((v = match_pfx(p, "direct_txdelay=")) != 0) {
+            u32 dtd = parse_scaled(v, 1000u);
+            if (dtd <= 2000u) cp->direct_tx_delay_x1000 = (u16)dtd;
+        } else if ((v = match_pfx(p, "agc_reset_interval=")) != 0) {
+            u32 agc = parse_scaled(v, 1u);
+            if (agc <= 1020u) cp->agc_reset_s = (u16)agc;
+        } else if ((v = match_pfx(p, "multi_acks=")) != 0) {
+            u32 ma = parse_scaled(v, 1u);
+            if (ma <= 1u) cp->multi_acks = (u8)ma;
+        } else if ((v = match_pfx(p, "gps_interval=")) != 0) {
+            u32 gi = parse_scaled(v, 1u);
+            if (gi >= 1u && gi <= 168u) cp->gps_interval_h = (u8)gi;
+        } else if ((v = match_pfx(p, "led=")) != 0) {
+            if (parse_scaled(v, 1u)) node->flags &= (u16)~NODE_FLAG_LED_OFF;
+            else                     node->flags |= NODE_FLAG_LED_OFF;
+        } else if ((v = match_pfx(p, "lat=")) != 0) {
+            int neg = (*v == '-');
+            if (neg) v++;
+            u32 mag = parse_scaled(v, 1000000u);
+            node->lat_udeg = neg ? -(i32)mag : (i32)mag;
+        } else if ((v = match_pfx(p, "lon=")) != 0) {
+            int neg = (*v == '-');
+            if (neg) v++;
+            u32 mag = parse_scaled(v, 1000000u);
+            node->lon_udeg = neg ? -(i32)mag : (i32)mag;
+        } else if ((v = match_pfx(p, "adc_mult=")) != 0) {
+            u32 am = parse_scaled(v, 1000u);
+            if (am <= 10000u) node->adc_mult_x1000 = (u16)am;
+        } else if ((v = match_pfx(p, "advert_loc_policy=")) != 0) {
+            u32 ap = parse_scaled(v, 1u);
+            if (ap <= 2u) node->advert_loc_policy = (u8)ap;
+        } else if ((v = match_pfx(p, "wifi_ssid=")) != 0) {
+            copy_cstr_lim(v, g_rptr_wifi_ssid, 32u);
+        } else if ((v = match_pfx(p, "wifi_pwd=")) != 0) {
+            copy_cstr_lim(v, g_rptr_wifi_pwd, 64u);
+        } else if ((v = match_pfx(p, "wifi_enabled=")) != 0) {
+            g_rptr_wifi_en = parse_scaled(v, 1u);
+        } else if ((v = match_pfx(p, "fw_auto=")) != 0) {
+            u32 fa = parse_scaled(v, 1u);
+            if (fa <= 2u) cp->fw_mode = (u8)fa;
+        } else if ((v = match_pfx(p, "fw_channel=")) != 0) {
+            cp->fw_channel = parse_scaled(v, 1u) ? 1u : 0u;
+        } else if ((v = match_pfx(p, "fw_server=")) != 0) {
+            copy_cstr_lim(v, (u8 *)cp->fw_server, 63u);
+        } else if ((v = match_pfx(p, "fw_source=")) != 0) {
+            u32 sl = 0u;
+            while (sl < 32u) {
+                i32 hi = mc_hex_nibble((u8)v[sl * 2u]);
+                if (hi < 0) break;
+                i32 lo = mc_hex_nibble((u8)v[sl * 2u + 1u]);
+                if (lo < 0) break;
+                cp->fw_source[sl++] = (u8)((hi << 4) | lo);
+            }
+            cp->fw_source_len = (u8)sl;
         } else if ((v = match_pfx(p, "hash_mode=")) != 0) {
             u32 hm = parse_scaled(v, 1u);
             if (hm <= 2u) g_comp_hash_mode = (u8)hm;
         } else if ((v = match_pfx(p, "defs_nm=")) != 0) {
-            u32 i = 0;
-            while (i < 31u && v[i] != '\0') {
-                g_comp_scope_name[i] = (u8)v[i];
-                i++;
-            }
-            g_comp_scope_name[i] = 0u;
+            copy_cstr_lim(v, g_comp_scope_name, 31u);
         } else if ((v = match_pfx(p, "defs_key=")) != 0) {
             for (u32 i = 0; i < 16u; i++) {
                 i32 hi = mc_hex_nibble((u8)v[0]);
@@ -154,9 +239,13 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 v += 2;
             }
         } else if ((v = match_pfx(p, "ota_root=")) != 0) {
-            g_comp_ota_policy.root_cnt = parse_fps(v, g_comp_ota_roots);
+            u32 rc = parse_fps(v, g_comp_ota_roots);
+            g_comp_ota_policy.root_cnt = rc;
+            cp->fw_root_cnt = (u8)rc;
         } else if ((v = match_pfx(p, "ota_owner=")) != 0) {
-            g_comp_ota_policy.owner_cnt = parse_fps(v, g_comp_ota_owners);
+            u32 oc = parse_fps(v, g_comp_ota_owners);
+            g_comp_ota_policy.owner_cnt = oc;
+            cp->fw_owner_cnt = (u8)oc;
         } else if ((v = match_pfx(p, "tz_offset=")) != 0) {
             int neg = 0;
             if (*v == '-') { neg = 1; v++; }
@@ -186,7 +275,11 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 key32[i] = (u8)((hi << 4) | lo);
                 v += 2;
             }
-            if (ok && mc_timesync_set_key) mc_timesync_set_key(key32);
+            if (ok) {
+                memcpy(cp->time_key_pub, key32, 32u);
+                cp->time_key_custom = 1u;
+                if (mc_timesync_set_key) mc_timesync_set_key(key32);
+            }
         }
         p = next;
     }
@@ -497,6 +590,131 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
 }
 
 #endif
+
+u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k) {
+    if (!node || !fl || !scratch_4k || !mc_storage_save_pair_safe) return 0u;
+    mc_cli_prefs_ensure_init();
+    const CliPrefs *cp = &g_cli_prefs;
+
+    const u32 cap = 3584u;
+    u32 pos = 0u;
+
+    if (node->node_name[0]) {
+        mc_buf_puts(scratch_4k, cap, &pos, "name=");
+        mc_buf_puts(scratch_4k, cap, &pos, (const char *)node->node_name);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+
+    u32 freq_rem = 0u;
+    u32 freq_mhz = mc_udivmod32(node->radio.freq_hz, 1000000u, &freq_rem);
+    mc_buf_puts(scratch_4k, cap, &pos, "freq=");
+    mc_buf_put_u32(scratch_4k, cap, &pos, freq_mhz);
+    mc_buf_putc(scratch_4k, cap, &pos, '.');
+    mc_buf_put_3dig(scratch_4k, cap, &pos, mc_udiv32(freq_rem, 1000u));
+    mc_buf_putc(scratch_4k, cap, &pos, '\n');
+
+    mc_buf_puts(scratch_4k, cap, &pos, "bw=");
+    mc_cli_put_fixed(scratch_4k, cap, &pos, node->radio.bw_hz, 1000u, 1u);
+    mc_buf_putc(scratch_4k, cap, &pos, '\n');
+
+    mc_buf_puts(scratch_4k, cap, &pos, "sf="); mc_buf_put_u32(scratch_4k, cap, &pos, node->radio.sf); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "cr="); mc_buf_put_u32(scratch_4k, cap, &pos, node->radio.cr); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "tx="); mc_buf_put_i32(scratch_4k, cap, &pos, (i32)node->radio.tx_power); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "rxgain="); mc_buf_put_u32(scratch_4k, cap, &pos, (node->radio.flags & 1u) ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "fem_rxgain="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fem_rxgain); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "fem_txgain="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fem_txgain); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "pin="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_ble_pin); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    if (g_comp_ble_name[0]) {
+        mc_buf_puts(scratch_4k, cap, &pos, "ble_name=");
+        mc_buf_puts(scratch_4k, cap, &pos, (const char *)g_comp_ble_name);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    mc_buf_puts(scratch_4k, cap, &pos, "rtpath="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->rtpath); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "flood_guard="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_fg_en); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "hash_mode="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_hash_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "advert_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->advert_interval_2m); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "flood_advert_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->flood_advert_interval); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "int_thresh="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->int_thresh); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "cad="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->cad_enabled); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "rxdelay="); mc_cli_put_fixed(scratch_4k, cap, &pos, cp->rx_delay_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "txdelay="); mc_cli_put_fixed(scratch_4k, cap, &pos, cp->tx_delay_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "direct_txdelay="); mc_cli_put_fixed(scratch_4k, cap, &pos, cp->direct_tx_delay_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "agc_reset_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->agc_reset_s); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "multi_acks="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->multi_acks); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "gps_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->gps_interval_h); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "led="); mc_buf_put_u32(scratch_4k, cap, &pos, (node->flags & NODE_FLAG_LED_OFF) ? 0u : 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "ui_show_clock="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_ui_show_clock ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "screen="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_screen_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "adc_mult="); mc_cli_put_fixed(scratch_4k, cap, &pos, node->adc_mult_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "advert_loc_policy="); mc_buf_put_u32(scratch_4k, cap, &pos, node->advert_loc_policy); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    if (g_comp_scope_name[0]) {
+        mc_buf_puts(scratch_4k, cap, &pos, "defs_nm=");
+        mc_buf_puts(scratch_4k, cap, &pos, (const char *)g_comp_scope_name);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+        mc_buf_puts(scratch_4k, cap, &pos, "defs_key=");
+        mc_buf_put_hex(scratch_4k, cap, &pos, g_comp_scope_key, 16u);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if (g_rptr_wifi_ssid[0]) {
+        mc_buf_puts(scratch_4k, cap, &pos, "wifi_ssid=");
+        mc_buf_puts(scratch_4k, cap, &pos, (const char *)g_rptr_wifi_ssid);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if (g_rptr_wifi_pwd[0]) {
+        mc_buf_puts(scratch_4k, cap, &pos, "wifi_pwd=");
+        mc_buf_puts(scratch_4k, cap, &pos, (const char *)g_rptr_wifi_pwd);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    mc_buf_puts(scratch_4k, cap, &pos, "wifi_enabled="); mc_buf_put_u32(scratch_4k, cap, &pos, g_rptr_wifi_en); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "fw_auto="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fw_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "fw_channel="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fw_channel); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    if (cp->fw_server[0]) {
+        mc_buf_puts(scratch_4k, cap, &pos, "fw_server=");
+        mc_buf_puts(scratch_4k, cap, &pos, cp->fw_server);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if (cp->fw_source_len > 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "fw_source=");
+        mc_buf_put_hex(scratch_4k, cap, &pos, cp->fw_source, cp->fw_source_len);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if (mc_timesync_get_mode) {
+        mc_buf_puts(scratch_4k, cap, &pos, "time_sync=");
+        mc_buf_put_u32(scratch_4k, cap, &pos, mc_timesync_get_mode());
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if (cp->time_key_custom) {
+        mc_buf_puts(scratch_4k, cap, &pos, "time_key=");
+        mc_buf_put_hex(scratch_4k, cap, &pos, cp->time_key_pub, 32u);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if (g_comp_ota_policy.root_cnt > 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "ota_root=");
+        for (u32 i = 0u; i < g_comp_ota_policy.root_cnt && i < 4u; i++) {
+            if (i > 0u) mc_buf_putc(scratch_4k, cap, &pos, ',');
+            mc_buf_put_hex(scratch_4k, cap, &pos, g_comp_ota_roots + i * 32u, 32u);
+        }
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if (g_comp_ota_policy.owner_cnt > 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "ota_owner=");
+        for (u32 i = 0u; i < g_comp_ota_policy.owner_cnt && i < 4u; i++) {
+            if (i > 0u) mc_buf_putc(scratch_4k, cap, &pos, ',');
+            mc_buf_put_hex(scratch_4k, cap, &pos, g_comp_ota_owners + i * 32u, 32u);
+        }
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+
+    return mc_storage_save_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, pos);
+}
+
+u32 mc_companion_load_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k) {
+    if (!node || !fl || !scratch_4k || !mc_storage_load_pair_safe) return 0u;
+    i32 n = mc_storage_load_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, 3584u);
+    if (n <= 0) return 0u;
+    apply_prefs(node, scratch_4k, (u32)n, 0);
+    return 1u;
+}
 
 u32 mc_companion_find_pub_by_prefix6(const u8 *prefix6, u8 *out_pub32) {
     u32 cnt = g_comp_contact_cnt;

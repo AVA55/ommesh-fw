@@ -6,6 +6,7 @@
 /* Optional cross-module symbols (weak so minimal QEMU suites link cleanly) */
 extern i32  mc_storage_load_pair_safe(const FlashOps *fl, u32 a0, u32 a1, u8 *buf, u32 cap) __attribute__((weak));
 extern u32  mc_storage_save_pair_safe(const FlashOps *fl, u32 a0, u32 a1, const u8 *buf, u32 len) __attribute__((weak));
+extern u32  mc_timesync_get_mode(void) __attribute__((weak));
 extern void mc_timesync_set_mode(u32 mode) __attribute__((weak));
 extern void mc_timesync_set_key(const u8 *key32) __attribute__((weak));
 extern void mc_timeserve_set_enabled(NodeState *node, u32 en) __attribute__((weak));
@@ -164,6 +165,8 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     }
 
     /* 3. Blob::Prefs (+0x2000 / +0x3000) */
+    mc_cli_prefs_ensure_init();
+    CliPrefs *cp = &g_cli_prefs;
     g_rptr_wifi_en      = 1u;
     g_rptr_mqtt_brokers = 0x08u;
 
@@ -193,8 +196,15 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 if (*v) copy_cstr(v, node->admin_pass, 15u);
             } else if ((v = match_pfx(cur, "guest_password=")) != NULL) {
                 copy_cstr(v, node->guest_pass, 15u);
+            } else if ((v = match_pfx(cur, "ro_password=")) != NULL) {
+                copy_cstr(v, g_rptr_ro_pass, 15u);
             } else if ((v = match_pfx(cur, "owner_info=")) != NULL) {
-                copy_cstr(v, g_rptr_owner_info, 120u);
+                u32 oi = 0u;
+                while (oi < 120u && v[oi] != 0u) {
+                    g_rptr_owner_info[oi] = (v[oi] == '|') ? '\n' : v[oi];
+                    oi++;
+                }
+                g_rptr_owner_info[oi] = 0u;
             } else if ((v = match_pfx(cur, "freq=")) != NULL) {
                 u32 f = parse_scaled(v, 1000000u);
                 if (f >= 150000000u && f <= 2500000000u) node->radio.freq_hz = f;
@@ -215,16 +225,22 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 if (tx >= -9 && tx <= 22) node->radio.tx_power = (i8)tx;
             } else if ((v = match_pfx(cur, "rxgain=")) != NULL) {
                 u32 rg = parse_scaled(v, 1u);
+                cp->rx_boosted_gain = rg ? 1u : 0u;
                 if (rg) node->radio.flags |= 1u;
                 else    node->radio.flags &= (u8)~1u;
+            } else if ((v = match_pfx(cur, "fem_rxgain=")) != NULL) {
+                cp->fem_rxgain = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "fem_txgain=")) != NULL) {
+                cp->fem_txgain = parse_scaled(v, 1u) ? 1u : 0u;
             } else if ((v = match_pfx(cur, "disable_fwd=")) != NULL) {
                 u32 df = parse_scaled(v, 1u);
                 if (!df) node->flags |= 1u;
                 else     node->flags &= (u16)~1u;
             } else if ((v = match_pfx(cur, "af=")) != NULL) {
-                u32 af = parse_scaled(v, 1u);
-                if (af <= 99u) {
-                    g_rptr_af     = af;
+                u32 af_x1000 = parse_scaled(v, 1000u);
+                if (af_x1000 <= 99000u) {
+                    cp->af_x1000  = af_x1000;
+                    g_rptr_af     = mc_udiv32(af_x1000, 1000u);
                     g_rptr_af_set = 1u;
                 }
             } else if ((v = match_pfx(cur, "seen_size=")) != NULL) {
@@ -239,10 +255,101 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                     node->flood_ttl = (u8)ft;
                     g_rptr_flood_ttl = ft;
                 }
+            } else if ((v = match_pfx(cur, "flood_max=")) != NULL) {
+                u32 fm = parse_scaled(v, 1u);
+                if (fm <= 64u) node->max_hops = (u8)fm;
+            } else if ((v = match_pfx(cur, "flood_max_unscoped=")) != NULL) {
+                u32 fmu = parse_scaled(v, 1u);
+                if (fmu <= 64u) node->flood_max_unscoped = (u8)fmu;
+            } else if ((v = match_pfx(cur, "flood_max_advert=")) != NULL) {
+                u32 fma = parse_scaled(v, 1u);
+                if (fma <= 64u) node->flood_max_advert = (u8)fma;
+            } else if ((v = match_pfx(cur, "allow_read_only=")) != NULL) {
+                cp->allow_read_only = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "loop_detect=")) != NULL) {
+                u32 ld = parse_scaled(v, 1u);
+                if (ld <= 3u) cp->loop_detect = (u8)ld;
+            } else if ((v = match_pfx(cur, "advert_interval=")) != NULL) {
+                u32 ai = parse_scaled(v, 1u);
+                if (ai <= 120u) cp->advert_interval_2m = (u8)ai;
+            } else if ((v = match_pfx(cur, "flood_advert_interval=")) != NULL) {
+                u32 fai = parse_scaled(v, 1u);
+                if (fai <= 168u) cp->flood_advert_interval = (u8)fai;
+            } else if ((v = match_pfx(cur, "int_thresh=")) != NULL) {
+                u32 it = parse_scaled(v, 1u);
+                if (it <= 255u) cp->int_thresh = (u8)it;
+            } else if ((v = match_pfx(cur, "cad=")) != NULL) {
+                cp->cad_enabled = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "rxdelay=")) != NULL) {
+                u32 rd = parse_scaled(v, 1000u);
+                if (rd <= 20000u) cp->rx_delay_x1000 = (u16)rd;
+            } else if ((v = match_pfx(cur, "txdelay=")) != NULL) {
+                u32 td = parse_scaled(v, 1000u);
+                if (td <= 2000u) cp->tx_delay_x1000 = (u16)td;
+            } else if ((v = match_pfx(cur, "direct_txdelay=")) != NULL) {
+                u32 dtd = parse_scaled(v, 1000u);
+                if (dtd <= 2000u) cp->direct_tx_delay_x1000 = (u16)dtd;
+            } else if ((v = match_pfx(cur, "agc_reset_interval=")) != NULL) {
+                u32 agc = parse_scaled(v, 1u);
+                if (agc <= 1020u) cp->agc_reset_s = (u16)agc;
+            } else if ((v = match_pfx(cur, "multi_acks=")) != NULL) {
+                u32 ma = parse_scaled(v, 1u);
+                if (ma <= 1u) cp->multi_acks = (u8)ma;
+            } else if ((v = match_pfx(cur, "dyncr=")) != NULL) {
+                cp->dyncr = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "room=")) != NULL) {
+                cp->hosted_room = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "buzzer_quiet=")) != NULL) {
+                cp->buzzer_quiet = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "gps_interval=")) != NULL) {
+                u32 gi = parse_scaled(v, 1u);
+                if (gi >= 1u && gi <= 168u) cp->gps_interval_h = (u8)gi;
+            } else if ((v = match_pfx(cur, "led=")) != NULL) {
+                u32 le = parse_scaled(v, 1u);
+                if (le) node->flags &= (u16)~NODE_FLAG_LED_OFF;
+                else    node->flags |= NODE_FLAG_LED_OFF;
+            } else if ((v = match_pfx(cur, "bridge_enabled=")) != NULL) {
+                g_ps_state.bridge_active = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "bridge_delay=")) != NULL) {
+                u32 bd = parse_scaled(v, 1u);
+                if (bd <= 10000u) cp->bridge_delay_ms = (u16)bd;
+            } else if ((v = match_pfx(cur, "bridge_source=")) != NULL) {
+                cp->bridge_source_rx = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "bridge_channel=")) != NULL) {
+                u32 bc = parse_scaled(v, 1u);
+                if (bc >= 1u && bc <= 14u) cp->bridge_channel = (u8)bc;
+            } else if ((v = match_pfx(cur, "bridge_secret=")) != NULL) {
+                copy_cstr(v, (u8 *)cp->bridge_secret, 15u);
+            } else if ((v = match_pfx(cur, "bridge_baud=")) != NULL) {
+                u32 bb = parse_scaled(v, 1u);
+                if (bb >= 9600u && bb <= 115200u) cp->bridge_baud = bb;
             } else if ((v = match_pfx(cur, "ota_root=")) != NULL) {
-                g_rptr_ota_policy.root_cnt = parse_fps(v, g_rptr_ota_roots);
+                u32 rc = parse_fps(v, g_rptr_ota_roots);
+                g_rptr_ota_policy.root_cnt = rc;
+                cp->fw_root_cnt = (u8)rc;
             } else if ((v = match_pfx(cur, "ota_owner=")) != NULL) {
-                g_rptr_ota_policy.owner_cnt = parse_fps(v, g_rptr_ota_owners);
+                u32 oc = parse_fps(v, g_rptr_ota_owners);
+                g_rptr_ota_policy.owner_cnt = oc;
+                cp->fw_owner_cnt = (u8)oc;
+            } else if ((v = match_pfx(cur, "fw_auto=")) != NULL) {
+                u32 fa = parse_scaled(v, 1u);
+                if (fa <= 2u) cp->fw_mode = (u8)fa;
+            } else if ((v = match_pfx(cur, "fw_channel=")) != NULL) {
+                cp->fw_channel = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "fw_serve=")) != NULL) {
+                cp->fw_serve = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "fw_server=")) != NULL) {
+                copy_cstr(v, (u8 *)cp->fw_server, 63u);
+            } else if ((v = match_pfx(cur, "fw_source=")) != NULL) {
+                u32 sl = 0u;
+                while (sl < 32u) {
+                    i32 hi = hex_nib(v[sl * 2u]);
+                    if (hi < 0) break;
+                    i32 lo = hex_nib(v[sl * 2u + 1u]);
+                    if (lo < 0) break;
+                    cp->fw_source[sl++] = (u8)((hi << 4) | lo);
+                }
+                cp->fw_source_len = (u8)sl;
             } else if ((v = match_pfx(cur, "wifi_ssid=")) != NULL) {
                 copy_cstr(v, g_rptr_wifi_ssid, 32u);
             } else if ((v = match_pfx(cur, "wifi_pwd=")) != NULL) {
@@ -253,13 +360,32 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 copy_cstr(v, g_rptr_mqtt_iata, 15u);
             } else if ((v = match_pfx(cur, "mqtt_brokers=")) != NULL) {
                 g_rptr_mqtt_brokers = parse_scaled(v, 1u);
+            } else if ((v = match_pfx(cur, "mqtt_status=")) != NULL) {
+                cp->mqtt_status_cfg = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "mqtt_packets=")) != NULL) {
+                cp->mqtt_packets = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "mqtt_tx=")) != NULL) {
+                cp->mqtt_tx = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "mqtt_raw=")) != NULL) {
+                cp->mqtt_raw = parse_scaled(v, 1u) ? 1u : 0u;
+            } else if ((v = match_pfx(cur, "mqtt_owner=")) != NULL) {
+                copy_cstr(v, (u8 *)cp->mqtt_owner, 64u);
+            } else if ((v = match_pfx(cur, "mqtt_email=")) != NULL) {
+                copy_cstr(v, (u8 *)cp->mqtt_email, 96u);
+            } else if ((v = match_pfx(cur, "sensor_desc=")) != NULL) {
+                if (cp->sensor_desc_cnt < 8u && *v) {
+                    copy_cstr(v, (u8 *)cp->sensor_descs[cp->sensor_desc_cnt], 95u);
+                    cp->sensor_desc_cnt++;
+                }
             } else if ((v = match_pfx(cur, "time_sync=")) != NULL) {
                 u32 m = parse_scaled(v, 1u);
                 if (mc_timesync_set_mode) mc_timesync_set_mode(m);
             } else if ((v = match_pfx(cur, "time_key=")) != NULL) {
                 u8 key[128];
-                if (parse_fps(v, key) > 0u && mc_timesync_set_key) {
-                    mc_timesync_set_key(key);
+                if (parse_fps(v, key) > 0u) {
+                    memcpy(cp->time_key_pub, key, 32u);
+                    cp->time_key_custom = 1u;
+                    if (mc_timesync_set_key) mc_timesync_set_key(key);
                 }
             } else if ((v = match_pfx(cur, "time_serve=")) != NULL) {
                 u32 en = parse_scaled(v, 1u);
@@ -331,54 +457,229 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
         node->neighbor_count = nbr_cnt;
     }
 
+    /* 5. Blob::Regions (+0xA000 / +0xB000): meshcore-rs text RegionMap */
+    i32 reg_len = mc_storage_load_pair_safe(fl, data_base + 0xA000u, data_base + 0xB000u, scratch_4k, 3072u);
+    if (reg_len > 0) {
+        mc_cli_region_deserialize(scratch_4k, (u32)reg_len);
+    }
+
     return got_id;
 }
 
-u32 mc_repeater_save_powersaving(NodeState *node, const FlashOps *fl, u32 data_base, u8 *scratch_4k) {
-    if (!node || !fl || !scratch_4k || !mc_storage_load_pair_safe || !mc_storage_save_pair_safe) {
+static void kv_str(u8 *out, u32 cap, u32 *pos, const char *k, const char *v) {
+    if (!v || !v[0]) return;
+    mc_buf_puts(out, cap, pos, k);
+    mc_buf_putc(out, cap, pos, '=');
+    mc_buf_puts(out, cap, pos, v);
+    mc_buf_putc(out, cap, pos, '\n');
+}
+
+static void kv_u32(u8 *out, u32 cap, u32 *pos, const char *k, u32 v) {
+    mc_buf_puts(out, cap, pos, k);
+    mc_buf_putc(out, cap, pos, '=');
+    mc_buf_put_u32(out, cap, pos, v);
+    mc_buf_putc(out, cap, pos, '\n');
+}
+
+static void kv_i32(u8 *out, u32 cap, u32 *pos, const char *k, i32 v) {
+    mc_buf_puts(out, cap, pos, k);
+    mc_buf_putc(out, cap, pos, '=');
+    mc_buf_put_i32(out, cap, pos, v);
+    mc_buf_putc(out, cap, pos, '\n');
+}
+
+static void kv_fixed(u8 *out, u32 cap, u32 *pos, const char *k, u32 v, u32 scale) {
+    mc_buf_puts(out, cap, pos, k);
+    mc_buf_putc(out, cap, pos, '=');
+    mc_cli_put_fixed(out, cap, pos, v, scale, 1u);
+    mc_buf_putc(out, cap, pos, '\n');
+}
+
+static void kv_udeg(u8 *out, u32 cap, u32 *pos, const char *k, i32 udeg) {
+    mc_buf_puts(out, cap, pos, k);
+    mc_buf_putc(out, cap, pos, '=');
+    if (udeg < 0) {
+        mc_buf_putc(out, cap, pos, '-');
+        udeg = -udeg;
+    }
+    u32 rem = 0u;
+    u32 deg = mc_udivmod32((u32)udeg, 1000000u, &rem);
+    mc_buf_put_u32(out, cap, pos, deg);
+    mc_buf_putc(out, cap, pos, '.');
+    u32 lo = 0u;
+    u32 hi = mc_udivmod32(rem, 1000u, &lo);
+    mc_buf_put_3dig(out, cap, pos, hi);
+    mc_buf_put_3dig(out, cap, pos, lo);
+    mc_buf_putc(out, cap, pos, '\n');
+}
+
+static void kv_fps(u8 *out, u32 cap, u32 *pos, const char *k, const u8 *fps, u32 cnt) {
+    if (cnt == 0u) return;
+    if (cnt > 4u) cnt = 4u;
+    mc_buf_puts(out, cap, pos, k);
+    mc_buf_putc(out, cap, pos, '=');
+    for (u32 i = 0u; i < cnt; i++) {
+        if (i > 0u) mc_buf_putc(out, cap, pos, ',');
+        mc_buf_put_hex(out, cap, pos, fps + i * 32u, 32u);
+    }
+    mc_buf_putc(out, cap, pos, '\n');
+}
+
+u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u8 *scratch_4k) {
+    if (!node || !fl || !scratch_4k || !mc_storage_save_pair_safe) {
         return 0u;
     }
+    mc_cli_prefs_ensure_init();
+    const CliPrefs *cp = &g_cli_prefs;
 
-    i32 in_len_i = mc_storage_load_pair_safe(fl, data_base + 0x2000u, data_base + 0x3000u, scratch_4k, 2000u);
-    u32 in_len = (in_len_i > 0) ? (u32)in_len_i : 0u;
-    if (in_len > 2000u) in_len = 2000u;
+    const u32 cap = 3584u;
+    u32 pos = 0u;
 
-    u8 *out = scratch_4k + 2048u;
-    u32 out_pos = 0u;
-    u32 in_pos = 0u;
-
-    while (in_pos < in_len) {
-        u32 end = in_pos;
-        while (end < in_len && scratch_4k[end] != '\n') {
-            end++;
+    kv_str(scratch_4k, cap, &pos, "name", (const char *)node->node_name);
+    kv_str(scratch_4k, cap, &pos, "password", (const char *)node->admin_pass);
+    kv_str(scratch_4k, cap, &pos, "guest_password", (const char *)node->guest_pass);
+    kv_str(scratch_4k, cap, &pos, "ro_password", (const char *)g_rptr_ro_pass);
+    if (g_rptr_owner_info[0]) {
+        mc_buf_puts(scratch_4k, cap, &pos, "owner_info=");
+        for (u32 i = 0u; i < 120u && g_rptr_owner_info[i] != 0u; i++) {
+            mc_buf_putc(scratch_4k, cap, &pos, (g_rptr_owner_info[i] == '\n') ? '|' : g_rptr_owner_info[i]);
         }
-        if (end < in_len) end++; /* include '\n' */
-
-        u32 line_len = end - in_pos;
-        const u8 *line = &scratch_4k[in_pos];
-        bool drop = (mc_str_starts(line, line_len, "powersaving=") != 0u) ||
-                    (mc_str_starts(line, line_len, "hash_mode=") != 0u);
-        if (!drop) {
-            for (u32 k = 0u; k < line_len && out_pos < 1980u; k++) {
-                out[out_pos++] = line[k];
-            }
-        }
-        in_pos = end;
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
 
-    if (out_pos > 0u && out[out_pos - 1u] != '\n') {
-        out[out_pos++] = '\n';
+    /* Radio */
+    u32 freq_rem = 0u;
+    u32 freq_mhz = mc_udivmod32(node->radio.freq_hz, 1000000u, &freq_rem);
+    mc_buf_puts(scratch_4k, cap, &pos, "freq=");
+    mc_buf_put_u32(scratch_4k, cap, &pos, freq_mhz);
+    mc_buf_putc(scratch_4k, cap, &pos, '.');
+    mc_buf_put_3dig(scratch_4k, cap, &pos, mc_udiv32(freq_rem, 1000u));
+    mc_buf_putc(scratch_4k, cap, &pos, '\n');
+
+    kv_fixed(scratch_4k, cap, &pos, "bw", node->radio.bw_hz, 1000u);
+    kv_u32(scratch_4k, cap, &pos, "sf", node->radio.sf);
+    kv_u32(scratch_4k, cap, &pos, "cr", node->radio.cr);
+    kv_i32(scratch_4k, cap, &pos, "tx", (i32)node->radio.tx_power);
+    kv_u32(scratch_4k, cap, &pos, "rxgain", (node->radio.flags & 1u) ? 1u : 0u);
+    kv_u32(scratch_4k, cap, &pos, "fem_rxgain", cp->fem_rxgain);
+    kv_u32(scratch_4k, cap, &pos, "fem_txgain", cp->fem_txgain);
+
+    /* Routing & timing */
+    kv_u32(scratch_4k, cap, &pos, "disable_fwd", (node->flags & 1u) ? 0u : 1u);
+    kv_fixed(scratch_4k, cap, &pos, "af", cp->af_x1000, 1000u);
+    if (node->seen_size >= RPTR_SEEN_MIN) kv_u32(scratch_4k, cap, &pos, "seen_size", node->seen_size);
+    kv_u32(scratch_4k, cap, &pos, "flood_ttl", node->flood_ttl);
+    kv_u32(scratch_4k, cap, &pos, "flood_max", node->max_hops);
+    kv_u32(scratch_4k, cap, &pos, "flood_max_unscoped", node->flood_max_unscoped);
+    kv_u32(scratch_4k, cap, &pos, "flood_max_advert", node->flood_max_advert);
+    kv_u32(scratch_4k, cap, &pos, "allow_read_only", cp->allow_read_only);
+    kv_u32(scratch_4k, cap, &pos, "loop_detect", cp->loop_detect);
+    kv_u32(scratch_4k, cap, &pos, "advert_interval", cp->advert_interval_2m);
+    kv_u32(scratch_4k, cap, &pos, "flood_advert_interval", cp->flood_advert_interval);
+    kv_u32(scratch_4k, cap, &pos, "int_thresh", cp->int_thresh);
+    kv_u32(scratch_4k, cap, &pos, "cad", cp->cad_enabled);
+    kv_fixed(scratch_4k, cap, &pos, "rxdelay", cp->rx_delay_x1000, 1000u);
+    kv_fixed(scratch_4k, cap, &pos, "txdelay", cp->tx_delay_x1000, 1000u);
+    kv_fixed(scratch_4k, cap, &pos, "direct_txdelay", cp->direct_tx_delay_x1000, 1000u);
+    kv_u32(scratch_4k, cap, &pos, "agc_reset_interval", cp->agc_reset_s);
+    kv_u32(scratch_4k, cap, &pos, "multi_acks", cp->multi_acks);
+    kv_u32(scratch_4k, cap, &pos, "dyncr", cp->dyncr);
+    kv_u32(scratch_4k, cap, &pos, "room", cp->hosted_room);
+    kv_u32(scratch_4k, cap, &pos, "buzzer_quiet", cp->buzzer_quiet);
+    kv_u32(scratch_4k, cap, &pos, "gps_interval", cp->gps_interval_h);
+    kv_u32(scratch_4k, cap, &pos, "led", (node->flags & NODE_FLAG_LED_OFF) ? 0u : 1u);
+    kv_u32(scratch_4k, cap, &pos, "screen", g_rptr_screen_mode);
+    kv_udeg(scratch_4k, cap, &pos, "lat", node->lat_udeg);
+    kv_udeg(scratch_4k, cap, &pos, "lon", node->lon_udeg);
+    kv_fixed(scratch_4k, cap, &pos, "adc_mult", node->adc_mult_x1000, 1000u);
+    kv_u32(scratch_4k, cap, &pos, "advert_loc_policy", node->advert_loc_policy);
+
+    /* Bridge */
+    kv_u32(scratch_4k, cap, &pos, "bridge_enabled", g_ps_state.bridge_active ? 1u : 0u);
+    kv_u32(scratch_4k, cap, &pos, "bridge_delay", cp->bridge_delay_ms);
+    kv_u32(scratch_4k, cap, &pos, "bridge_source", cp->bridge_source_rx);
+    kv_u32(scratch_4k, cap, &pos, "bridge_channel", cp->bridge_channel);
+    kv_str(scratch_4k, cap, &pos, "bridge_secret", cp->bridge_secret);
+    kv_u32(scratch_4k, cap, &pos, "bridge_baud", cp->bridge_baud);
+
+    /* WiFi / MQTT */
+    kv_str(scratch_4k, cap, &pos, "wifi_ssid", (const char *)g_rptr_wifi_ssid);
+    kv_str(scratch_4k, cap, &pos, "wifi_pwd", (const char *)g_rptr_wifi_pwd);
+    kv_u32(scratch_4k, cap, &pos, "wifi_enabled", g_rptr_wifi_en);
+    kv_str(scratch_4k, cap, &pos, "mqtt_iata", (const char *)g_rptr_mqtt_iata);
+    kv_u32(scratch_4k, cap, &pos, "mqtt_brokers", g_rptr_mqtt_brokers);
+    kv_u32(scratch_4k, cap, &pos, "mqtt_status", cp->mqtt_status_cfg);
+    kv_u32(scratch_4k, cap, &pos, "mqtt_packets", cp->mqtt_packets);
+    kv_u32(scratch_4k, cap, &pos, "mqtt_tx", cp->mqtt_tx);
+    kv_u32(scratch_4k, cap, &pos, "mqtt_raw", cp->mqtt_raw);
+    kv_str(scratch_4k, cap, &pos, "mqtt_owner", cp->mqtt_owner);
+    kv_str(scratch_4k, cap, &pos, "mqtt_email", cp->mqtt_email);
+
+    /* OTA / Time */
+    kv_fps(scratch_4k, cap, &pos, "ota_root", g_rptr_ota_roots, g_rptr_ota_policy.root_cnt);
+    kv_fps(scratch_4k, cap, &pos, "ota_owner", g_rptr_ota_owners, g_rptr_ota_policy.owner_cnt);
+    kv_u32(scratch_4k, cap, &pos, "fw_auto", cp->fw_mode);
+    kv_u32(scratch_4k, cap, &pos, "fw_channel", cp->fw_channel);
+    kv_u32(scratch_4k, cap, &pos, "fw_serve", cp->fw_serve);
+    kv_str(scratch_4k, cap, &pos, "fw_server", cp->fw_server);
+    if (cp->fw_source_len > 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "fw_source=");
+        mc_buf_put_hex(scratch_4k, cap, &pos, cp->fw_source, cp->fw_source_len);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if (mc_timesync_get_mode) {
+        kv_u32(scratch_4k, cap, &pos, "time_sync", mc_timesync_get_mode());
+    }
+    if (cp->time_key_custom) {
+        mc_buf_puts(scratch_4k, cap, &pos, "time_key=");
+        mc_buf_put_hex(scratch_4k, cap, &pos, cp->time_key_pub, 32u);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
 
-    mc_buf_puts(out, 2048u, &out_pos,
+    /* Sensors */
+    for (u32 i = 0u; i < cp->sensor_desc_cnt && i < 8u; i++) {
+        kv_str(scratch_4k, cap, &pos, "sensor_desc", cp->sensor_descs[i]);
+    }
+
+    /* Powersaving & hash_mode */
+    mc_buf_puts(scratch_4k, cap, &pos,
                 (node->flags & NODE_FLAG_POWERSAVING) ? "powersaving=on\n" : "powersaving=off\n");
-    mc_buf_puts(out, 2048u, &out_pos, "hash_mode=");
     u32 hm = (node->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u;
     if (hm > 2u) hm = 0u;
-    mc_buf_putc(out, 2048u, &out_pos, (u8)('0' + hm));
-    mc_buf_putc(out, 2048u, &out_pos, '\n');
+    kv_u32(scratch_4k, cap, &pos, "hash_mode", hm);
 
-    return mc_storage_save_pair_safe(fl, data_base + 0x2000u, data_base + 0x3000u, out, out_pos);
+    return mc_storage_save_pair_safe(fl, data_base + 0x2000u, data_base + 0x3000u, scratch_4k, pos);
+}
+
+u32 mc_repeater_save_powersaving(NodeState *node, const FlashOps *fl, u32 data_base, u8 *scratch_4k) {
+    return mc_repeater_save_prefs(node, fl, data_base, scratch_4k);
+}
+
+u32 mc_repeater_save_regions(const FlashOps *fl, u32 data_base, u8 *scratch_4k) {
+    if (!fl || !scratch_4k || !mc_storage_save_pair_safe) return 0u;
+    u32 len = mc_cli_region_serialize(scratch_4k, 3584u);
+    if (len == 0u) return 0u;
+    return mc_storage_save_pair_safe(fl, data_base + 0xA000u, data_base + 0xB000u, scratch_4k, len);
+}
+
+u32 mc_repeater_save_identity(const NodeState *node, const FlashOps *fl, u32 data_base) {
+    if (!node || !fl || !mc_storage_save_pair_safe) return 0u;
+    u8 id96[96];
+    memcpy(&id96[0],  node->prv_key, 64u);
+    memcpy(&id96[64], node->pub_key, 32u);
+    return mc_storage_save_pair_safe(fl, data_base, data_base + 0x1000u, id96, 96u);
+}
+
+u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base) {
+    if (!fl || !fl->erase) return 0u;
+    for (u32 off = 0u; off < 0x10000u; off += 0x1000u) {
+#if defined(ARCH_RV32)
+        ((i32 (*)(void *, u32))(void *)fl->erase)(fl->ctx, data_base + off);
+#else
+        fl->erase(fl->ctx, data_base + off, 0x1000u);
+#endif
+    }
+    return 1u;
 }
 
 u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base) {

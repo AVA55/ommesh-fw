@@ -1,0 +1,1835 @@
+/* ============================================================================
+ * Comprehensive Console API (CLI) Test Suite (ARM, RV32, Xtensa)
+ *
+ * Covers EVERY console command across:
+ *   - Original MeshCore C++ (CommonCLI, CommonRadioPrefs, Repeater, Room, Companion)
+ *   - meshcore-rs 0.9.0-dev.29 (Repeater, Hosted Room, Companion CLI, Net/OTA/TimeSync)
+ *   - v1.19 CLI extensions (ro.password, advert.loc, ble.name, fractional tz, gps periodic)
+ *
+ * Non-aborting runner: executes ALL checks and prints a full PASS/FAIL matrix
+ * plus per-section summary so missing/divergent commands are visible at once.
+ * ============================================================================ */
+#include "test_harness.h"
+
+/* Core & Proto prototypes */
+extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
+extern u32  mc_repeater_cli(void *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
+extern u32  mc_companion_handle_frame(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+extern void mc_powersave_init(u32 now_ms);
+extern u32  mc_mesh_route_rx(void *node, void *pkt);
+extern u32  mc_repeater_load_mcrs_flash(void *node, const void *fl, u32 data_base, u8 *scratch_4k);
+extern u32  mc_repeater_save_prefs(void *node, const void *fl, u32 data_base, u8 *scratch_4k);
+extern u32  mc_repeater_save_regions(const void *fl, u32 data_base, u8 *scratch_4k);
+extern u32  mc_repeater_save_identity(const void *node, const void *fl, u32 data_base);
+extern u32  mc_repeater_erase_storage(const void *fl, u32 data_base);
+extern u32  mc_companion_save_prefs(void *node, const void *fl, u32 comp_base, u8 *scratch_4k);
+extern u32  mc_companion_load_prefs(void *node, const void *fl, u32 comp_base, u8 *scratch_4k);
+extern void mc_cli_region_reset(void);
+extern void mc_cli_prefs_reset(void);
+extern u32  mc_cli_tempradio_tick(void *node, u32 now_ms);
+extern u32  mc_cli_build_discover_pkt(const void *node, u32 tag, void *out_pkt);
+extern void mc_region_transport_key(const u8 *name, u32 len, u8 *key16);
+extern u16  mc_region_pkt_code(const u8 *key16, const void *pkt);
+extern u32  g_comp_ble_pin;
+extern u8   g_comp_hash_mode;
+extern u8   g_comp_fg_en;
+extern u8   g_cli_prefs[];
+
+#if defined(ARCH_RV32)
+extern u32  mc_room_cli(void *room, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
+#else
+extern u32  mc_room_cli(void *room, u32 now_sec, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
+#endif
+
+/* Shared CLI globals */
+extern u32 g_rptr_cli_sender_ts;
+extern u8  g_rptr_admin_acl[];
+extern u32 g_rptr_admin_cnt;
+extern u8  g_rptr_owner_info[];
+extern u8  g_rptr_ro_pass[];
+extern u8  g_comp_ble_name[];
+extern u8  g_gps_cli_cfg[];
+extern u8  g_ps_state[];
+extern u8  g_rptr_mqtt_iata[];
+extern u32 g_rptr_mqtt_brokers;
+
+/* Aligned test state */
+static ALIGN4 u8 t_node_r[NODE_STRUCT_SIZE];
+static ALIGN4 u8 t_node_c[NODE_STRUCT_SIZE];
+static ALIGN4 u8 t_room[6700];
+static ALIGN4 u8 t_in[256];
+static ALIGN4 u8 t_out[280];
+static ALIGN4 u8 t_resp[280];
+
+static u32 g_total_pass = 0;
+static u32 g_total_fail = 0;
+static u32 g_sec_pass   = 0;
+static u32 g_sec_fail   = 0;
+static const char *g_sec_name = "";
+
+static const u8 SEED_R[32] = {
+    0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F,0x20,
+    0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2A,0x2B,0x2C,0x2D,0x2E,0x2F,0x30
+};
+static const u8 SEED_C[32] = {
+    0x41,0x42,0x43,0x44,0x45,0x46,0x47,0x48,0x49,0x4A,0x4B,0x4C,0x4D,0x4E,0x4F,0x50,
+    0x51,0x52,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5A,0x5B,0x5C,0x5D,0x5E,0x5F,0x60
+};
+static const u8 SEED_NEW[32] = {
+    0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9A,0x9B,0x9C,0x9D,0x9E,0x9F,0xA0,
+    0xA1,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8,0xA9,0xAA,0xAB,0xAC,0xAD,0xAE,0xAF,0xB0
+};
+
+/* ---------- Output & Assertion Helpers (non-aborting) ---------- */
+
+static void t_put_n(const u8 *buf, u32 len) {
+    u32 n = len > 96u ? 96u : len;
+    for (u32 i = 0; i < n; i++) {
+        u8 c = buf[i];
+        if (c == '\n') { t_puts("\\n"); }
+        else if (c == '\r') { t_puts("\\r"); }
+        else if (c < 0x20u || c >= 0x7Fu) { t_puts("?"); }
+        else { sys_write(&c, 1u); }
+    }
+    if (len > n) t_puts("...");
+}
+
+static void sec_begin(const char *title) {
+    g_sec_name = title;
+    g_sec_pass = 0;
+    g_sec_fail = 0;
+    t_puts("\n--- ");
+    t_puts(title);
+    t_puts(" ---\n");
+}
+
+static void sec_end(void) {
+    t_puts("  >> ");
+    t_puts(g_sec_name);
+    t_puts(": PASS=");
+    t_put_u32(g_sec_pass);
+    t_puts(" FAIL=");
+    t_put_u32(g_sec_fail);
+    t_puts("\n");
+}
+
+static void rec_pass(const char *name) {
+    g_total_pass++;
+    g_sec_pass++;
+    t_puts("  [PASS] ");
+    t_puts(name);
+    t_puts("\n");
+}
+
+static void rec_fail(const char *name, const u8 *got, u32 got_len, const char *exp) {
+    g_total_fail++;
+    g_sec_fail++;
+    t_puts("  [FAIL] ");
+    t_puts(name);
+    t_puts(" | got=\"");
+    t_put_n(got, got_len);
+    t_puts("\" exp=\"");
+    t_puts(exp);
+    t_puts("\"\n");
+}
+
+static int str_eq_n(const u8 *buf, u32 len, const char *s) {
+    u32 sl = (u32)strlen(s);
+    if (len != sl) return 0;
+    return memcmp(buf, s, sl) == 0;
+}
+
+static int str_pfx_n(const u8 *buf, u32 len, const char *pfx) {
+    u32 pl = (u32)strlen(pfx);
+    if (len < pl) return 0;
+    return memcmp(buf, pfx, pl) == 0;
+}
+
+static int is_unknown_reply(const u8 *buf, u32 len) {
+    if (len == 0u) return 1;
+    if (str_eq_n(buf, len, "Unknown command")) return 1;
+    if (str_pfx_n(buf, len, "??: ")) return 1;
+    if (str_pfx_n(buf, len, "unknown config: ")) return 1;
+    return 0;
+}
+
+static void expect_eq(const char *name, const u8 *got, u32 len, const char *exp) {
+    if (str_eq_n(got, len, exp)) rec_pass(name);
+    else rec_fail(name, got, len, exp);
+}
+
+static void expect_pfx(const char *name, const u8 *got, u32 len, const char *pfx) {
+    if (str_pfx_n(got, len, pfx)) rec_pass(name);
+    else rec_fail(name, got, len, pfx);
+}
+
+static void expect_has(const char *name, const u8 *got, u32 len, const char *sub) {
+    if (t_strfind((const char *)got, len, sub) >= 0) rec_pass(name);
+    else rec_fail(name, got, len, sub);
+}
+
+static void expect_known(const char *name, const u8 *got, u32 len, const char *desc) {
+    if (!is_unknown_reply(got, len)) rec_pass(name);
+    else rec_fail(name, got, len, desc);
+}
+
+static void expect_rejected(const char *name, const u8 *got, u32 len) {
+    if (str_eq_n(got, len, "Unknown command") || str_pfx_n(got, len, "??: ") ||
+        str_pfx_n(got, len, "unknown config: ") || str_pfx_n(got, len, "Error")) {
+        rec_pass(name);
+    } else {
+        rec_fail(name, got, len, "Unknown command / Error / ??:");
+    }
+}
+
+static void expect_cond(const char *name, int cond, const char *desc) {
+    if (cond) rec_pass(name);
+    else rec_fail(name, (const u8 *)"false", 5u, desc);
+}
+
+static void to_hex_lower(const u8 *src, u32 n, char *dst) {
+    static const char hx[] = "0123456789abcdef";
+    for (u32 i = 0; i < n; i++) {
+        dst[i * 2u]      = hx[src[i] >> 4];
+        dst[i * 2u + 1u] = hx[src[i] & 0x0Fu];
+    }
+    dst[n * 2u] = 0;
+}
+
+/* ---------- Command Invokers ---------- */
+
+static u32 rptr_cmd(const char *cmd) {
+    g_rptr_cli_sender_ts = 0u;
+    memset(t_resp, 0, sizeof(t_resp));
+    u32 n = mc_repeater_cli(t_node_r, (const u8 *)cmd, (u32)strlen(cmd), t_resp, sizeof(t_resp) - 1u);
+    t_resp[n] = 0;
+    return n;
+}
+
+static u32 rptr_cmd_remote(u32 sender_ts, const char *cmd) {
+    g_rptr_cli_sender_ts = sender_ts;
+    memset(t_resp, 0, sizeof(t_resp));
+    u32 n = mc_repeater_cli(t_node_r, (const u8 *)cmd, (u32)strlen(cmd), t_resp, sizeof(t_resp) - 1u);
+    g_rptr_cli_sender_ts = 0u;
+    t_resp[n] = 0;
+    return n;
+}
+
+static u32 room_cmd(const char *cmd) {
+    memset(t_resp, 0, sizeof(t_resp));
+#if defined(ARCH_RV32)
+    u32 n = mc_room_cli(t_room, (const u8 *)cmd, (u32)strlen(cmd), t_resp, sizeof(t_resp) - 1u);
+#else
+    u32 n = mc_room_cli(t_room, 1770000000u, (const u8 *)cmd, (u32)strlen(cmd), t_resp, sizeof(t_resp) - 1u);
+#endif
+    t_resp[n] = 0;
+    return n;
+}
+
+static u32 comp_cmd(const char *cmd) {
+    u32 clen = (u32)strlen(cmd);
+    u32 plen = 1u + clen;
+    t_in[0] = COMP_FRAME_IN;
+    wr_le16(t_in + 1u, (u16)plen);
+    t_in[3] = CMD_RUN_CLI_COMMAND;
+    memcpy(t_in + 4u, cmd, clen);
+
+    memset(t_out, 0, sizeof(t_out));
+    memset(t_resp, 0, sizeof(t_resp));
+    u32 flen = mc_companion_handle_frame(t_node_c, t_in, 3u + plen, t_out, sizeof(t_out));
+    if (flen < 4u || t_out[0] != COMP_FRAME_OUT || t_out[3] != RESP_CODE_CLI_REPLY) {
+        return 0u;
+    }
+    u32 rplen = rd_le16(t_out + 1u);
+    if (rplen < 1u) return 0u;
+    u32 tlen = rplen - 1u;
+    if (tlen >= sizeof(t_resp)) tlen = sizeof(t_resp) - 1u;
+    memcpy(t_resp, t_out + 4u, tlen);
+    t_resp[tlen] = 0;
+    return tlen;
+}
+
+/* ---------- Node Initialization ---------- */
+
+static void init_nodes(void) {
+    memset(t_node_r, 0, sizeof(t_node_r));
+    memset(t_node_c, 0, sizeof(t_node_c));
+    memset(t_room, 0, sizeof(t_room));
+
+    mc_ed25519_from_seed(SEED_R, t_node_r + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY);
+    strcpy((char *)(t_node_r + NODE_OFF_NAME), "TestRepeater");
+    strcpy((char *)(t_node_r + NODE_OFF_ADMIN_PASS), "password");
+    wr_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ, 869618000u);
+    wr_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_BW_HZ, 62500u);
+    t_node_r[NODE_OFF_RADIO + RCFG_OFF_SF] = 8;
+    t_node_r[NODE_OFF_RADIO + RCFG_OFF_CR] = 5;
+    t_node_r[NODE_OFF_RADIO + RCFG_OFF_TX_POWER] = 20;
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770000000u);
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 123000u);
+    t_node_r[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    t_node_r[NODE_OFF_MAX_HOPS] = 64;
+    t_node_r[NODE_OFF_BOARD_ID] = 1; /* promicro */
+    wr_le16(t_node_r + NODE_OFF_BATT_MV, 3950u);
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u); /* repeat ON */
+    t_node_r[NODE_OFF_FLOOD_MAX_UNSCOPED] = 64;
+    t_node_r[NODE_OFF_FLOOD_MAX_ADVERT] = 8;
+    t_node_r[NODE_OFF_ADVERT_LOC_POLICY] = ADVERT_LOC_PREFS;
+
+    mc_ed25519_from_seed(SEED_C, t_node_c + NODE_OFF_PRV_KEY, t_node_c + NODE_OFF_PUB_KEY);
+    strcpy((char *)(t_node_c + NODE_OFF_NAME), "TestCompanion");
+    wr_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ, 869618000u);
+    wr_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_BW_HZ, 62500u);
+    t_node_c[NODE_OFF_RADIO + RCFG_OFF_SF] = 8;
+    t_node_c[NODE_OFF_RADIO + RCFG_OFF_CR] = 5;
+    t_node_c[NODE_OFF_RADIO + RCFG_OFF_TX_POWER] = 20;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, 1770000000u);
+    t_node_c[NODE_OFF_ROLE] = MC_ADV_TYPE_CHAT;
+    t_node_c[NODE_OFF_BOARD_ID] = 1;
+    wr_le16(t_node_c + NODE_OFF_BATT_MV, 4050u);
+
+    mc_powersave_init(1000u);
+}
+
+/* ============================================================================
+ * 1. Operational & Framing
+ * ============================================================================ */
+static void test_sec01_operational(void) {
+    sec_begin("01. Operational & Framing");
+    u32 n;
+
+    n = rptr_cmd("01|ver");
+    expect_pfx("rptr: XX| prefix echo", t_resp, n, "01|");
+
+    n = rptr_cmd("reboot");
+    expect_eq("rptr: reboot", t_resp, n, "OK - rebooting");
+
+    n = rptr_cmd("poweroff");
+    expect_eq("rptr: poweroff", t_resp, n, "OK - powering off");
+
+    n = rptr_cmd("shutdown");
+    expect_eq("rptr: shutdown", t_resp, n, "OK - powering off");
+
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770000000u);
+    n = rptr_cmd("clkreboot");
+    expect_eq("rptr: clkreboot reply", t_resp, n, "OK - rebooting");
+    expect_cond("rptr: clkreboot resets rtc", rd_le32(t_node_r + NODE_OFF_RTC_SEC) < 1770000000u, "rtc reset");
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770000000u);
+
+    n = rptr_cmd("erase");
+    expect_eq("rptr: erase (serial)", t_resp, n, "File system erase: OK");
+
+    n = rptr_cmd_remote(1770000100u, "erase");
+    expect_eq("rptr: erase (remote rejected)", t_resp, n, "Unknown command");
+
+    n = rptr_cmd("advert");
+    expect_eq("rptr: advert", t_resp, n, "OK - Advert sent");
+
+    n = rptr_cmd("advert.zerohop");
+    expect_eq("rptr: advert.zerohop", t_resp, n, "OK - zerohop advert sent");
+
+    n = rptr_cmd("start ota");
+    expect_known("rptr: start ota", t_resp, n, "Started: / OK OTA / Error: no Wi-Fi");
+
+    n = rptr_cmd("fw wifi");
+    expect_known("rptr: fw wifi", t_resp, n, "Started: / OK OTA / Error: no Wi-Fi");
+
+    n = rptr_cmd("start ota ble");
+    expect_known("rptr: start ota ble", t_resp, n, "Started: BLE / OK / Error: no Bluetooth");
+
+    n = rptr_cmd("fw ble");
+    expect_known("rptr: fw ble", t_resp, n, "Started: BLE / OK / Error: no Bluetooth");
+
+    n = rptr_cmd("nonexistent_cmd_xyz");
+    expect_eq("rptr: unknown command", t_resp, n, "Unknown command");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 2. Time & Clock
+ * ============================================================================ */
+static void test_sec02_time_clock(void) {
+    sec_begin("02. Time & Clock");
+    u32 n;
+
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770000000u);
+    n = rptr_cmd("clock");
+    expect_has("rptr: clock UTC format", t_resp, n, " UTC");
+
+    n = rptr_cmd_remote(1770000500u, "clock sync");
+    expect_pfx("rptr: clock sync forward", t_resp, n, "OK - clock set: ");
+    expect_has("rptr: clock sync UTC format", t_resp, n, " UTC");
+
+    n = rptr_cmd_remote(1770000100u, "clock sync");
+    expect_eq("rptr: clock sync backwards rejected", t_resp, n, "ERR: clock cannot go backwards");
+
+    n = rptr_cmd("time 1770001000");
+    expect_pfx("rptr: time forward", t_resp, n, "OK - clock set: ");
+    expect_has("rptr: time UTC format", t_resp, n, " UTC");
+
+    n = rptr_cmd_remote(1770001001u, "time 1770000500");
+    expect_eq("rptr: time backwards remote rejected", t_resp, n, "(ERR: clock cannot go backwards)");
+
+    n = rptr_cmd("time 1770000800");
+    expect_pfx("rptr: time serial override > default", t_resp, n, "OK - clock set: ");
+
+    n = rptr_cmd("time sync");
+    expect_known("rptr: time sync", t_resp, n, "OK - / Error: no gateway");
+
+    n = rptr_cmd("get time.status");
+    expect_pfx("rptr: get time.status", t_resp, n, "> ");
+
+    n = rptr_cmd("set time.sync auto");
+    expect_pfx("rptr: set time.sync auto", t_resp, n, "OK");
+    n = rptr_cmd("get time.sync");
+    expect_eq("rptr: get time.sync -> auto", t_resp, n, "> auto");
+
+    n = rptr_cmd("set time.sync bogus");
+    expect_pfx("rptr: set time.sync invalid rejected", t_resp, n, "Error:");
+
+    n = rptr_cmd("get time.key");
+    expect_pfx("rptr: get time.key", t_resp, n, "> ");
+    n = rptr_cmd("set time.key default");
+    expect_pfx("rptr: set time.key default (serial)", t_resp, n, "OK");
+    n = rptr_cmd_remote(1770002000u, "set time.key default");
+    expect_pfx("rptr: set time.key (remote rejected)", t_resp, n, "Error:");
+
+    n = rptr_cmd("set time.serve on");
+    expect_pfx("rptr: set time.serve on", t_resp, n, "OK");
+    n = rptr_cmd("get time.serve");
+    expect_pfx("rptr: get time.serve", t_resp, n, "> on");
+    n = rptr_cmd("set time.serve off");
+    expect_pfx("rptr: set time.serve off", t_resp, n, "OK");
+
+    n = rptr_cmd("set time.server time.example.org");
+    expect_pfx("rptr: set time.server", t_resp, n, "OK");
+    n = rptr_cmd("get time.server");
+    expect_eq("rptr: get time.server", t_resp, n, "> time.example.org");
+
+    n = rptr_cmd("set time.beacon 6");
+    expect_pfx("rptr: set time.beacon 6", t_resp, n, "OK");
+    n = rptr_cmd("get time.beacon");
+    expect_eq("rptr: get time.beacon -> 6", t_resp, n, "> 6");
+    n = rptr_cmd("set time.beacon 25");
+    expect_pfx("rptr: set time.beacon 25 rejected", t_resp, n, "Error:");
+
+    n = rptr_cmd("time beacon");
+    expect_known("rptr: time beacon", t_resp, n, "OK / Error:");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 3. Info, Identity, Passwords & ACL
+ * ============================================================================ */
+static void test_sec03_info_identity_acl(void) {
+    sec_begin("03. Info, Identity, Passwords & ACL");
+    u32 n;
+
+    n = rptr_cmd("ver");
+    expect_known("rptr: ver", t_resp, n, "version string");
+
+    n = rptr_cmd("board");
+    expect_eq("rptr: board", t_resp, n, "promicro");
+
+    n = rptr_cmd("mcrs");
+    expect_pfx("rptr: mcrs", t_resp, n, "> MCRS v3");
+
+    n = rptr_cmd("power");
+    expect_has("rptr: power", t_resp, n, "batt:");
+
+    n = rptr_cmd("get role");
+    expect_eq("rptr: get role", t_resp, n, "> repeater");
+
+    n = rptr_cmd("get public.key");
+    expect_cond("rptr: get public.key (66 bytes)", n == 66u && str_pfx_n(t_resp, n, "> "), "> <64 hex>");
+
+    n = rptr_cmd("get prv.key");
+    expect_cond("rptr: get prv.key (serial, 130 bytes)", n == 130u && str_pfx_n(t_resp, n, "> "), "> <128 hex>");
+
+    n = rptr_cmd_remote(1770003000u, "get prv.key");
+    expect_rejected("rptr: get prv.key (remote MUST be rejected)", t_resp, n);
+
+    /* set prv.key */
+    u8 new_prv[64], new_pub[32];
+    mc_ed25519_from_seed(SEED_NEW, new_prv, new_pub);
+    char cmd_prv[160];
+    strcpy(cmd_prv, "set prv.key ");
+    to_hex_lower(new_prv, 64u, cmd_prv + 12u);
+    n = rptr_cmd(cmd_prv);
+    expect_pfx("rptr: set prv.key valid", t_resp, n, "OK, reboot to apply! New pubkey: ");
+    n = rptr_cmd("set prv.key deadbeef");
+    expect_eq("rptr: set prv.key invalid", t_resp, n, "Error, bad key");
+    /* restore SEED_R */
+    mc_ed25519_from_seed(SEED_R, t_node_r + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY);
+
+    /* passwords */
+    n = rptr_cmd("password adminpw1");
+    expect_eq("rptr: password", t_resp, n, "password now: adminpw1");
+
+    n = rptr_cmd("set guest.password guestpw1");
+    expect_eq("rptr: set guest.password", t_resp, n, "OK");
+    n = rptr_cmd("get guest.password");
+    expect_eq("rptr: get guest.password", t_resp, n, "> guestpw1");
+    n = rptr_cmd("set guest.password");
+    expect_eq("rptr: set guest.password (clear #22)", t_resp, n, "OK");
+    n = rptr_cmd("get guest.password");
+    expect_eq("rptr: get guest.password -> empty", t_resp, n, "> ");
+
+    n = rptr_cmd("set ro.password ropw1");
+    expect_eq("rptr: set ro.password", t_resp, n, "OK");
+    n = rptr_cmd("get ro.password");
+    expect_eq("rptr: get ro.password", t_resp, n, "> ropw1");
+    n = rptr_cmd("set ro.password");
+    expect_eq("rptr: set ro.password (clear)", t_resp, n, "OK");
+
+    n = rptr_cmd("set allow.read.only on");
+    expect_eq("rptr: set allow.read.only on", t_resp, n, "OK");
+    n = rptr_cmd("get allow.read.only");
+    expect_eq("rptr: get allow.read.only -> on", t_resp, n, "> on");
+    n = rptr_cmd("set allow.read.only off");
+    expect_eq("rptr: set allow.read.only off", t_resp, n, "OK");
+
+    /* name & invalid chars */
+    n = rptr_cmd("set name HillTop1");
+    expect_eq("rptr: set name valid", t_resp, n, "OK");
+    n = rptr_cmd("get name");
+    expect_eq("rptr: get name", t_resp, n, "> HillTop1");
+    n = rptr_cmd("set name Bad:Name*");
+    expect_eq("rptr: set name bad chars rejected", t_resp, n, "Error, bad chars");
+
+    /* owner.info */
+    n = rptr_cmd("set owner.info Line1|Line2");
+    expect_eq("rptr: set owner.info", t_resp, n, "OK");
+    n = rptr_cmd("get owner.info");
+    expect_eq("rptr: get owner.info", t_resp, n, "> Line1|Line2");
+    n = rptr_cmd("set owner.info");
+    expect_eq("rptr: set owner.info (clear #22)", t_resp, n, "OK");
+
+    /* setperm & get acl */
+    char cmd_perm[96];
+    strcpy(cmd_perm, "setperm ");
+    to_hex_lower(new_pub, 32u, cmd_perm + 8u);
+    strcpy(cmd_perm + 72u, " 3");
+    n = rptr_cmd(cmd_perm);
+    expect_eq("rptr: setperm add admin", t_resp, n, "OK");
+
+    n = rptr_cmd("get acl");
+    expect_known("rptr: get acl (serial)", t_resp, n, "ACL dump");
+    n = rptr_cmd_remote(1770003100u, "get acl");
+    expect_rejected("rptr: get acl (remote MUST be rejected)", t_resp, n);
+
+    strcpy(cmd_perm, "setperm ");
+    to_hex_lower(new_pub, 6u, cmd_perm + 8u);
+    strcpy(cmd_perm + 20u, " 0");
+    n = rptr_cmd(cmd_perm);
+    expect_eq("rptr: setperm remove by prefix", t_resp, n, "OK");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 4. Radio & RF Parameters
+ * ============================================================================ */
+static void test_sec04_radio(void) {
+    sec_begin("04. Radio & RF Parameters");
+    u32 n;
+
+    n = rptr_cmd("get radio");
+    expect_pfx("rptr: get radio", t_resp, n, "> 869.618,");
+    n = rptr_cmd("set radio 869.525,125,9,5");
+    expect_eq("rptr: set radio valid", t_resp, n, "OK - reboot to apply");
+    n = rptr_cmd("set radio 2400.0,250,7,5");
+    expect_eq("rptr: set radio 2.4GHz valid", t_resp, n, "OK - reboot to apply");
+    n = rptr_cmd("set radio 50.0,125,9,5");
+    expect_eq("rptr: set radio invalid", t_resp, n, "Error, invalid radio params");
+    /* restore */
+    rptr_cmd("set radio 869.618,62.5,8,5");
+
+    n = rptr_cmd("tempradio 868.5,125,9,5,5");
+    expect_eq("rptr: tempradio valid", t_resp, n, "OK - temp params for 5 mins");
+    n = rptr_cmd("tempradio 50.0,125,9,5,0");
+    expect_eq("rptr: tempradio invalid", t_resp, n, "Error, invalid params");
+
+    n = rptr_cmd("get freq");
+    expect_eq("rptr: get freq", t_resp, n, "> 869.618");
+    n = rptr_cmd("set freq 869.525");
+    expect_pfx("rptr: set freq (serial)", t_resp, n, "OK");
+    n = rptr_cmd_remote(1770004000u, "set freq 869.618");
+    expect_rejected("rptr: set freq (remote rejected)", t_resp, n);
+
+    n = rptr_cmd("set tx 14");
+    expect_eq("rptr: set tx 14", t_resp, n, "OK");
+    n = rptr_cmd("get tx");
+    expect_eq("rptr: get tx -> 14", t_resp, n, "> 14");
+    n = rptr_cmd("set tx 99");
+    expect_pfx("rptr: set tx 99 rejected", t_resp, n, "Err");
+
+    n = rptr_cmd("set af 2");
+    expect_eq("rptr: set af 2", t_resp, n, "OK");
+    n = rptr_cmd("get af");
+    expect_pfx("rptr: get af -> 2", t_resp, n, "> 2");
+    n = rptr_cmd("set af 0.5");
+    expect_eq("rptr: set af 0.5 (fractional)", t_resp, n, "OK");
+    n = rptr_cmd("set af 10");
+    expect_pfx("rptr: set af 10 rejected", t_resp, n, "ERROR:");
+
+    n = rptr_cmd("set dutycycle 10");
+    expect_eq("rptr: set dutycycle 10", t_resp, n, "OK - 10.0%");
+    n = rptr_cmd("get dutycycle");
+    expect_eq("rptr: get dutycycle -> 10.0%", t_resp, n, "> 10.0%");
+    n = rptr_cmd("set dutycycle 0");
+    expect_eq("rptr: set dutycycle 0 rejected", t_resp, n, "ERROR: dutycycle must be 1-100");
+
+    n = rptr_cmd("set int.thresh 14");
+    expect_eq("rptr: set int.thresh 14", t_resp, n, "OK");
+    n = rptr_cmd("get int.thresh");
+    expect_eq("rptr: get int.thresh -> 14", t_resp, n, "> 14");
+
+    n = rptr_cmd("set cad on");
+    expect_eq("rptr: set cad on", t_resp, n, "OK");
+    n = rptr_cmd("get cad");
+    expect_eq("rptr: get cad -> on", t_resp, n, "> on");
+    n = rptr_cmd("set cad off");
+    expect_eq("rptr: set cad off", t_resp, n, "OK");
+
+    n = rptr_cmd("set radio.rxgain on");
+    expect_eq("rptr: set radio.rxgain on", t_resp, n, "OK");
+    n = rptr_cmd("get radio.rxgain");
+    expect_eq("rptr: get radio.rxgain -> on", t_resp, n, "> on");
+
+    n = rptr_cmd("get radio.fem.rxgain");
+    expect_known("rptr: get radio.fem.rxgain", t_resp, n, "> on|off / Error: unsupported");
+    n = rptr_cmd("set radio.fem.rxgain on");
+    expect_known("rptr: set radio.fem.rxgain on", t_resp, n, "OK - / Error: unsupported");
+
+    n = rptr_cmd("get radio.fem.txgain");
+    expect_known("rptr: get radio.fem.txgain", t_resp, n, "> on|off / Error: unsupported");
+    n = rptr_cmd("set radio.fem.txgain on");
+    expect_known("rptr: set radio.fem.txgain on", t_resp, n, "OK / Error: unsupported");
+
+    n = rptr_cmd("set rxdelay 2.5");
+    expect_eq("rptr: set rxdelay 2.5", t_resp, n, "OK");
+    n = rptr_cmd("get rxdelay");
+    expect_pfx("rptr: get rxdelay", t_resp, n, "> 2.5");
+    n = rptr_cmd("set rxdelay 25");
+    expect_eq("rptr: set rxdelay 25 rejected", t_resp, n, "Error, must be 0-20");
+
+    n = rptr_cmd("set txdelay 0.5");
+    expect_eq("rptr: set txdelay 0.5", t_resp, n, "OK");
+    n = rptr_cmd("get txdelay");
+    expect_pfx("rptr: get txdelay", t_resp, n, "> 0.5");
+    n = rptr_cmd("set txdelay 3");
+    expect_eq("rptr: set txdelay 3 rejected", t_resp, n, "Error, must be 0-2");
+
+    n = rptr_cmd("set direct.txdelay 0.2");
+    expect_eq("rptr: set direct.txdelay 0.2", t_resp, n, "OK");
+    n = rptr_cmd("get direct.txdelay");
+    expect_pfx("rptr: get direct.txdelay", t_resp, n, "> 0.2");
+    n = rptr_cmd("set direct.txdelay 3");
+    expect_eq("rptr: set direct.txdelay 3 rejected", t_resp, n, "Error, must be 0-2");
+
+    n = rptr_cmd("set agc.reset.interval 17");
+    expect_eq("rptr: set agc.reset.interval 17", t_resp, n, "OK - interval rounded to 16");
+    n = rptr_cmd("get agc.reset.interval");
+    expect_eq("rptr: get agc.reset.interval -> 16", t_resp, n, "> 16");
+
+    n = rptr_cmd("set path.hash.mode 1");
+    expect_eq("rptr: set path.hash.mode 1", t_resp, n, "OK");
+    n = rptr_cmd("get path.hash.mode");
+    expect_eq("rptr: get path.hash.mode -> 1", t_resp, n, "> 1");
+    n = rptr_cmd("set path.hash.mode 3");
+    expect_eq("rptr: set path.hash.mode 3 rejected", t_resp, n, "Error, must be 0,1, or 2");
+
+    n = rptr_cmd("set multi.acks 1");
+    expect_eq("rptr: set multi.acks 1", t_resp, n, "OK");
+    n = rptr_cmd("get multi.acks");
+    expect_eq("rptr: get multi.acks -> 1", t_resp, n, "> 1");
+
+    n = rptr_cmd("set dyncr on");
+    expect_eq("rptr: set dyncr on", t_resp, n, "OK - dynamic coding rate on");
+    n = rptr_cmd("get dyncr");
+    expect_eq("rptr: get dyncr -> on", t_resp, n, "> on");
+
+    n = rptr_cmd("get extra.sf");
+    expect_known("rptr: get extra.sf", t_resp, n, "No extra SF configured / SFs");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 5. Routing, Adverts & Flood Control
+ * ============================================================================ */
+static void test_sec05_routing_flood(void) {
+    sec_begin("05. Routing, Adverts & Flood Control");
+    u32 n;
+
+    n = rptr_cmd("set repeat off");
+    expect_eq("rptr: set repeat off", t_resp, n, "OK - repeat is now OFF");
+    n = rptr_cmd("get repeat");
+    expect_eq("rptr: get repeat -> off", t_resp, n, "> off");
+    n = rptr_cmd("set repeat on");
+    expect_eq("rptr: set repeat on", t_resp, n, "OK - repeat is now ON");
+
+    n = rptr_cmd("set loop.detect moderate");
+    expect_eq("rptr: set loop.detect moderate", t_resp, n, "OK");
+    n = rptr_cmd("get loop.detect");
+    expect_eq("rptr: get loop.detect -> moderate", t_resp, n, "> moderate");
+    n = rptr_cmd("set loop.detect bogus");
+    expect_eq("rptr: set loop.detect invalid", t_resp, n, "Error, must be: off, minimal, moderate, or strict");
+
+    n = rptr_cmd("set advert.interval 120");
+    expect_eq("rptr: set advert.interval 120", t_resp, n, "OK");
+    n = rptr_cmd("get advert.interval");
+    expect_eq("rptr: get advert.interval -> 120", t_resp, n, "> 120");
+    n = rptr_cmd("set advert.interval 30");
+    expect_eq("rptr: set advert.interval 30 rejected", t_resp, n, "Error: interval range is 60-240 minutes");
+    n = rptr_cmd("set advert.interval 0");
+    expect_eq("rptr: set advert.interval 0 (off)", t_resp, n, "OK");
+
+    n = rptr_cmd("set flood.advert.interval 12");
+    expect_eq("rptr: set flood.advert.interval 12", t_resp, n, "OK");
+    n = rptr_cmd("get flood.advert.interval");
+    expect_eq("rptr: get flood.advert.interval -> 12", t_resp, n, "> 12");
+    n = rptr_cmd("set flood.advert.interval 2");
+    expect_eq("rptr: set flood.advert.interval 2 rejected", t_resp, n, "Error: interval range is 3-168 hours");
+
+    n = rptr_cmd("set flood.max 0");
+    expect_eq("rptr: set flood.max 0 (allowed)", t_resp, n, "OK");
+    n = rptr_cmd("set flood.max 16");
+    expect_eq("rptr: set flood.max 16", t_resp, n, "OK");
+    n = rptr_cmd("get flood.max");
+    expect_eq("rptr: get flood.max -> 16", t_resp, n, "> 16");
+
+    n = rptr_cmd("set flood.max.unscoped 3");
+    expect_eq("rptr: set flood.max.unscoped 3", t_resp, n, "OK");
+    n = rptr_cmd("get flood.max.unscoped");
+    expect_eq("rptr: get flood.max.unscoped -> 3", t_resp, n, "> 3");
+
+    n = rptr_cmd("set flood.max.advert 5");
+    expect_eq("rptr: set flood.max.advert 5", t_resp, n, "OK");
+    n = rptr_cmd("get flood.max.advert");
+    expect_eq("rptr: get flood.max.advert -> 5", t_resp, n, "> 5");
+
+    n = rptr_cmd("set seen.size 256");
+    expect_eq("rptr: set seen.size 256", t_resp, n, "OK - seen table size 256");
+    n = rptr_cmd("get seen.size");
+    expect_eq("rptr: get seen.size -> 256", t_resp, n, "> 256");
+    n = rptr_cmd("set seen.size default");
+    expect_eq("rptr: set seen.size default", t_resp, n, "OK - seen table size 160");
+
+    n = rptr_cmd("set flood.ttl 20");
+    expect_eq("rptr: set flood.ttl 20", t_resp, n, "OK - flood ttl 20s");
+    n = rptr_cmd("get flood.ttl");
+    expect_eq("rptr: get flood.ttl -> 20", t_resp, n, "> 20");
+    n = rptr_cmd("set flood.ttl off");
+    expect_eq("rptr: set flood.ttl off", t_resp, n, "OK - flood ttl off");
+
+    n = rptr_cmd("set advert.loc share");
+    expect_eq("rptr: set advert.loc share", t_resp, n, "OK");
+    n = rptr_cmd("get advert.loc");
+    expect_eq("rptr: get advert.loc -> share", t_resp, n, "> share");
+
+    n = rptr_cmd("set lat 54.987654");
+    expect_eq("rptr: set lat", t_resp, n, "OK");
+    n = rptr_cmd("get lat");
+    expect_eq("rptr: get lat", t_resp, n, "> 54.987654");
+    n = rptr_cmd("set lon 73.321098");
+    expect_eq("rptr: set lon", t_resp, n, "OK");
+    n = rptr_cmd("get lon");
+    expect_eq("rptr: get lon", t_resp, n, "> 73.321098");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 6. Neighbors
+ * ============================================================================ */
+static void test_sec06_neighbors(void) {
+    sec_begin("06. Neighbors");
+    u32 n;
+
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, 0u);
+    n = rptr_cmd("neighbors");
+    expect_eq("rptr: neighbors empty -> -none-", t_resp, n, "-none-");
+
+    /* Seed 1 neighbor: pubkey starts with AA BB CC DD, heard 10s ago, snr=24 */
+    u8 *nb = t_node_r + NODE_OFF_NEIGHBORS;
+    memset(nb, 0, NEIGHBOR_STRIDE);
+    nb[0] = 0xAA; nb[1] = 0xBB; nb[2] = 0xCC; nb[3] = 0xDD;
+    wr_le32(nb + 32u, rd_le32(t_node_r + NODE_OFF_RTC_SEC) - 10u);
+    nb[36] = 24;
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, 1u);
+
+    n = rptr_cmd("neighbors");
+    expect_has("rptr: neighbors format hex8:age:snr", t_resp, n, ":10:24");
+
+    n = rptr_cmd("neighbor.remove aabb");
+    expect_eq("rptr: neighbor.remove valid", t_resp, n, "OK");
+    n = rptr_cmd("neighbor.remove zzzz");
+    expect_eq("rptr: neighbor.remove bad hex", t_resp, n, "ERR: bad pubkey");
+
+    n = rptr_cmd("discover.neighbors");
+    expect_eq("rptr: discover.neighbors", t_resp, n, "OK - Discover sent");
+    n = rptr_cmd("discover.neighbors extra");
+    expect_eq("rptr: discover.neighbors rejects opts", t_resp, n, "Err - discover.neighbors has no options");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 7. Statistics & Logging
+ * ============================================================================ */
+static void test_sec07_stats_logging(void) {
+    sec_begin("07. Statistics & Logging");
+    u32 n;
+
+    wr_le32(t_node_r + NODE_OFF_RX_COUNT, 7u);
+    wr_le32(t_node_r + NODE_OFF_TX_COUNT, 3u);
+
+    n = rptr_cmd("stats");
+    expect_has("rptr: stats (custom summary)", t_resp, n, "rx=7");
+
+    n = rptr_cmd("stats-core");
+    expect_has("rptr: stats-core JSON (serial)", t_resp, n, "\"battery_mv\":");
+    n = rptr_cmd_remote(1770005000u, "stats-core");
+    expect_eq("rptr: stats-core (remote rejected)", t_resp, n, "Unknown command");
+
+    n = rptr_cmd("stats-radio");
+    expect_has("rptr: stats-radio JSON (serial)", t_resp, n, "\"noise_floor\":");
+    n = rptr_cmd_remote(1770005001u, "stats-radio");
+    expect_eq("rptr: stats-radio (remote rejected)", t_resp, n, "Unknown command");
+
+    n = rptr_cmd("stats-packets");
+    expect_has("rptr: stats-packets JSON (serial)", t_resp, n, "\"recv\":");
+    n = rptr_cmd_remote(1770005002u, "stats-packets");
+    expect_eq("rptr: stats-packets (remote rejected)", t_resp, n, "Unknown command");
+
+    n = rptr_cmd("clear stats");
+    expect_eq("rptr: clear stats", t_resp, n, "(OK - stats reset)");
+    expect_cond("rptr: clear stats zeroes rx_count", rd_le32(t_node_r + NODE_OFF_RX_COUNT) == 0u, "rx==0");
+
+    n = rptr_cmd("log start");
+    expect_eq("rptr: log start", t_resp, n, "   logging on");
+    n = rptr_cmd("log stop");
+    expect_eq("rptr: log stop", t_resp, n, "   logging off");
+    n = rptr_cmd("log erase");
+    expect_eq("rptr: log erase", t_resp, n, "   log erased");
+    n = rptr_cmd("log");
+    expect_eq("rptr: log (serial)", t_resp, n, "   EOF");
+    n = rptr_cmd_remote(1770005003u, "log");
+    expect_eq("rptr: log (remote rejected)", t_resp, n, "Unknown command");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 8. Region Management
+ * ============================================================================ */
+static void test_sec08_regions(void) {
+    sec_begin("08. Region Management");
+    u32 n;
+
+    n = rptr_cmd("region");
+    expect_has("rptr: region dump", t_resp, n, "*");
+
+    n = rptr_cmd("region put #eu");
+    expect_eq("rptr: region put #eu", t_resp, n, "OK - (flood allowed)");
+
+    n = rptr_cmd("region put #ru #eu");
+    expect_eq("rptr: region put #ru #eu", t_resp, n, "OK - (flood allowed)");
+
+    n = rptr_cmd("region get #ru");
+    expect_eq("rptr: region get #ru", t_resp, n, " #ru (#eu) F");
+
+    n = rptr_cmd("region denyf #ru");
+    expect_eq("rptr: region denyf #ru", t_resp, n, "OK");
+
+    n = rptr_cmd("region list denied");
+    expect_has("rptr: region list denied", t_resp, n, "#ru");
+
+    n = rptr_cmd("region allowf #ru");
+    expect_eq("rptr: region allowf #ru", t_resp, n, "OK");
+
+    n = rptr_cmd("region list allowed");
+    expect_has("rptr: region list allowed", t_resp, n, "#ru");
+
+    n = rptr_cmd("region home #ru");
+    expect_eq("rptr: region home #ru", t_resp, n, " home is now #ru");
+    n = rptr_cmd("region home");
+    expect_eq("rptr: region home query", t_resp, n, " home is #ru");
+
+    n = rptr_cmd("region default #eu");
+    expect_eq("rptr: region default #eu", t_resp, n, " default scope is now #eu");
+    n = rptr_cmd("region default");
+    expect_eq("rptr: region default query", t_resp, n, " default scope is #eu");
+    n = rptr_cmd("region default <null>");
+    expect_eq("rptr: region default <null>", t_resp, n, " default scope is now <null>");
+
+    n = rptr_cmd("region remove #eu");
+    expect_eq("rptr: region remove non-empty", t_resp, n, "Err - not empty");
+    n = rptr_cmd("region remove #ru");
+    expect_eq("rptr: region remove #ru", t_resp, n, "OK");
+    n = rptr_cmd("region remove #eu");
+    expect_eq("rptr: region remove #eu", t_resp, n, "OK");
+
+    n = rptr_cmd("region def #a #b|#a #c");
+    expect_has("rptr: region def tree", t_resp, n, "#c");
+
+    n = rptr_cmd("region save");
+    expect_eq("rptr: region save", t_resp, n, "OK");
+
+    /* region load interactive sequence */
+    rptr_cmd("region load");
+    rptr_cmd(" #west F");
+    rptr_cmd("  #city");
+    n = rptr_cmd("");
+    expect_pfx("rptr: region load commit", t_resp, n, "OK - loaded ");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 9. GPS
+ * ============================================================================ */
+static void test_sec09_gps(void) {
+    sec_begin("09. GPS");
+    u32 n;
+
+    n = rptr_cmd("gps");
+    expect_known("rptr: gps status", t_resp, n, "off / on ...");
+    n = rptr_cmd("gps on");
+    expect_known("rptr: gps on", t_resp, n, "OK / ok");
+    n = rptr_cmd("gps off");
+    expect_known("rptr: gps off", t_resp, n, "OK / ok");
+    n = rptr_cmd("gps sync");
+    expect_known("rptr: gps sync", t_resp, n, "OK / ok / no fix");
+
+    n = rptr_cmd("gps setloc");
+    expect_known("rptr: gps setloc", t_resp, n, "ok / no fix / Can't find GPS");
+
+    n = rptr_cmd("gps diag");
+    expect_known("rptr: gps diag", t_resp, n, "req:... / Can't find GPS");
+
+    n = rptr_cmd("gps advert prefs");
+    expect_eq("rptr: gps advert prefs", t_resp, n, "ok");
+    n = rptr_cmd("gps advert");
+    expect_eq("rptr: gps advert query", t_resp, n, "> prefs");
+
+    n = rptr_cmd("gps interval 6");
+    expect_known("rptr: gps interval 6", t_resp, n, "OK - 6 h / Can't find GPS");
+    n = rptr_cmd("gps interval");
+    expect_known("rptr: gps interval query", t_resp, n, "> 6 h / Can't find GPS");
+
+    /* v1.19 periodic GPS commands */
+    n = rptr_cmd("gps period 5m");
+    expect_eq("rptr: gps period 5m (v1.19)", t_resp, n, "OK");
+    n = rptr_cmd("gps period");
+    expect_eq("rptr: gps period query (v1.19)", t_resp, n, "> 300s");
+    n = rptr_cmd("gps firstfix 180s");
+    expect_eq("rptr: gps firstfix 180s (v1.19)", t_resp, n, "OK");
+    n = rptr_cmd("gps firstfix");
+    expect_eq("rptr: gps firstfix query (v1.19)", t_resp, n, "> 180s");
+    n = rptr_cmd("gps once");
+    expect_pfx("rptr: gps once (v1.19)", t_resp, n, "OK - ");
+    n = rptr_cmd("gps once -s");
+    expect_pfx("rptr: gps once -s (v1.19)", t_resp, n, "OK - ");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 10. Sensors
+ * ============================================================================ */
+static void test_sec10_sensors(void) {
+    sec_begin("10. Sensors");
+    u32 n;
+
+    n = rptr_cmd("sensor scan");
+    expect_known("rptr: sensor scan", t_resp, n, "scan reply");
+
+    n = rptr_cmd("sensor list");
+    expect_known("rptr: sensor list", t_resp, n, "sensor list");
+
+    n = rptr_cmd("sensor add temp0 0x48 0x00 u16be 0.0625 0 temp");
+    expect_known("rptr: sensor add", t_resp, n, "OK / err:");
+
+    n = rptr_cmd("sensor del nonexistent_s");
+    expect_eq("rptr: sensor del missing", t_resp, n, "not found");
+
+    n = rptr_cmd("sensor get custom_foo");
+    expect_eq("rptr: sensor get unknown", t_resp, n, "null");
+
+    n = rptr_cmd("sensor set custom_foo 1");
+    expect_eq("rptr: sensor set unknown", t_resp, n, "can't find custom var");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 11. Power Saving, Hardware & Power Management
+ * ============================================================================ */
+static void test_sec11_power_hw(void) {
+    sec_begin("11. Power Saving, Hardware & Power Mgmt");
+    u32 n;
+
+    n = rptr_cmd("powersaving");
+    expect_eq("rptr: powersaving -> off", t_resp, n, "off");
+    n = rptr_cmd("powersaving on");
+    expect_eq("rptr: powersaving on", t_resp, n, "on - After 2 minutes");
+    n = rptr_cmd("powersaving stats");
+    expect_pfx("rptr: powersaving stats", t_resp, n, "> ");
+    n = rptr_cmd("powersaving off");
+    expect_eq("rptr: powersaving off", t_resp, n, "off");
+
+    n = rptr_cmd("set adc.multiplier 1.250");
+    expect_eq("rptr: set adc.multiplier 1.250", t_resp, n, "OK - multiplier set to 1.250");
+    n = rptr_cmd("get adc.multiplier");
+    expect_eq("rptr: get adc.multiplier", t_resp, n, "> 1.250");
+
+    n = rptr_cmd("get bootloader.ver");
+    expect_known("rptr: get bootloader.ver", t_resp, n, "> <ver> / Error: unsupported");
+
+    n = rptr_cmd("get pwrmgt.support");
+    expect_pfx("rptr: get pwrmgt.support", t_resp, n, "> ");
+    n = rptr_cmd("get pwrmgt.source");
+    expect_known("rptr: get pwrmgt.source", t_resp, n, "> external|battery / ERROR:");
+    n = rptr_cmd("get pwrmgt.bootreason");
+    expect_pfx("rptr: get pwrmgt.bootreason", t_resp, n, "> Reset:");
+    n = rptr_cmd("get pwrmgt.bootmv");
+    expect_known("rptr: get pwrmgt.bootmv", t_resp, n, "> N mV / ERROR:");
+
+    n = rptr_cmd("set screen manual");
+    expect_pfx("rptr: set screen manual", t_resp, n, "OK");
+    n = rptr_cmd("get screen");
+    expect_eq("rptr: get screen -> manual", t_resp, n, "> manual");
+    n = rptr_cmd("set screen auto");
+    expect_pfx("rptr: set screen auto", t_resp, n, "OK");
+
+    n = rptr_cmd("set led off");
+    expect_pfx("rptr: set led off", t_resp, n, "OK");
+    n = rptr_cmd("get led");
+    expect_eq("rptr: get led -> off", t_resp, n, "> off");
+    n = rptr_cmd("set led on");
+    expect_pfx("rptr: set led on", t_resp, n, "OK");
+
+    n = rptr_cmd("get buzzer");
+    expect_known("rptr: get buzzer", t_resp, n, "> on|off / Error: unsupported");
+    n = rptr_cmd("set buzzer off");
+    expect_known("rptr: set buzzer off", t_resp, n, "OK - / Error: this board has no speaker");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 12. Bridge
+ * ============================================================================ */
+static void test_sec12_bridge(void) {
+    sec_begin("12. Bridge");
+    u32 n;
+
+    n = rptr_cmd("get bridge.type");
+    expect_pfx("rptr: get bridge.type", t_resp, n, "> ");
+
+    n = rptr_cmd("set bridge.enabled on");
+    expect_pfx("rptr: set bridge.enabled on", t_resp, n, "OK");
+    n = rptr_cmd("get bridge.enabled");
+    expect_eq("rptr: get bridge.enabled -> on", t_resp, n, "> on");
+    n = rptr_cmd("set bridge.enabled off");
+    expect_pfx("rptr: set bridge.enabled off", t_resp, n, "OK");
+
+    n = rptr_cmd("set bridge.delay 250");
+    expect_eq("rptr: set bridge.delay 250", t_resp, n, "OK");
+    n = rptr_cmd("get bridge.delay");
+    expect_eq("rptr: get bridge.delay -> 250", t_resp, n, "> 250");
+    n = rptr_cmd("set bridge.delay 15000");
+    expect_pfx("rptr: set bridge.delay 15000 rejected", t_resp, n, "Error:");
+
+    n = rptr_cmd("set bridge.source rx");
+    expect_eq("rptr: set bridge.source rx", t_resp, n, "OK");
+    n = rptr_cmd("get bridge.source");
+    expect_eq("rptr: get bridge.source -> logRx", t_resp, n, "> logRx");
+
+    n = rptr_cmd("set bridge.channel 6");
+    expect_pfx("rptr: set bridge.channel 6", t_resp, n, "OK");
+    n = rptr_cmd("get bridge.channel");
+    expect_eq("rptr: get bridge.channel -> 6", t_resp, n, "> 6");
+    n = rptr_cmd("set bridge.channel 15");
+    expect_pfx("rptr: set bridge.channel 15 rejected", t_resp, n, "Error:");
+
+    n = rptr_cmd("set bridge.secret TESTSEC");
+    expect_eq("rptr: set bridge.secret", t_resp, n, "OK");
+    n = rptr_cmd("get bridge.secret");
+    expect_eq("rptr: get bridge.secret -> TESTSEC", t_resp, n, "> TESTSEC");
+
+    n = rptr_cmd("get bridge.baud");
+    expect_known("rptr: get bridge.baud", t_resp, n, "> <baud>");
+    n = rptr_cmd("set bridge.baud 115200");
+    expect_known("rptr: set bridge.baud 115200", t_resp, n, "OK");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 13. Wi-Fi & MQTT Observer (Repeater)
+ * ============================================================================ */
+static void test_sec13_wifi_mqtt(void) {
+    sec_begin("13. Wi-Fi & MQTT Observer (Repeater)");
+    u32 n;
+
+    n = rptr_cmd("set wifi.ssid MeshNetAP");
+    expect_pfx("rptr: set wifi.ssid", t_resp, n, "OK");
+    n = rptr_cmd("get wifi.ssid");
+    expect_eq("rptr: get wifi.ssid", t_resp, n, "> MeshNetAP");
+
+    n = rptr_cmd("set wifi.pwd SuperSecret");
+    expect_pfx("rptr: set wifi.pwd", t_resp, n, "OK");
+
+    n = rptr_cmd("set wifi.enabled on");
+    expect_pfx("rptr: set wifi.enabled on", t_resp, n, "OK");
+    n = rptr_cmd("get wifi.enabled");
+    expect_eq("rptr: get wifi.enabled -> on", t_resp, n, "> on");
+
+    n = rptr_cmd("get wifi.status");
+    expect_pfx("rptr: get wifi.status", t_resp, n, "> ");
+
+    n = rptr_cmd("get mqtt.status");
+    expect_pfx("rptr: get mqtt.status", t_resp, n, "> ");
+    n = rptr_cmd("send mqtt.status");
+    expect_eq("rptr: send mqtt.status", t_resp, n, "OK");
+
+    n = rptr_cmd("set mqtt.iata oms");
+    expect_pfx("rptr: set mqtt.iata", t_resp, n, "OK");
+    n = rptr_cmd("get mqtt.iata");
+    expect_eq("rptr: get mqtt.iata -> OMS", t_resp, n, "> OMS");
+
+    n = rptr_cmd("set mqtt.status on");
+    expect_eq("rptr: set mqtt.status on", t_resp, n, "OK");
+    n = rptr_cmd("get mqtt.statuscfg");
+    expect_eq("rptr: get mqtt.statuscfg -> on", t_resp, n, "> on");
+
+    n = rptr_cmd("set mqtt.packets on");
+    expect_eq("rptr: set mqtt.packets on", t_resp, n, "OK");
+    n = rptr_cmd("get mqtt.packets");
+    expect_eq("rptr: get mqtt.packets -> on", t_resp, n, "> on");
+
+    n = rptr_cmd("set mqtt.tx on");
+    expect_eq("rptr: set mqtt.tx on", t_resp, n, "OK");
+    n = rptr_cmd("get mqtt.tx");
+    expect_eq("rptr: get mqtt.tx -> on", t_resp, n, "> on");
+
+    n = rptr_cmd("set mqtt.raw on");
+    expect_eq("rptr: set mqtt.raw on", t_resp, n, "OK");
+    n = rptr_cmd("get mqtt.raw");
+    expect_eq("rptr: get mqtt.raw -> on", t_resp, n, "> on");
+
+    n = rptr_cmd("set mqtt.owner 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    expect_eq("rptr: set mqtt.owner valid", t_resp, n, "OK");
+    n = rptr_cmd("get mqtt.owner");
+    expect_eq("rptr: get mqtt.owner", t_resp, n, "> 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF");
+
+    n = rptr_cmd("set mqtt.email ops@ommesh.ru");
+    expect_eq("rptr: set mqtt.email", t_resp, n, "OK");
+    n = rptr_cmd("get mqtt.email");
+    expect_eq("rptr: get mqtt.email", t_resp, n, "> ops@ommesh.ru");
+
+    n = rptr_cmd("get mqtt.client_version");
+    expect_pfx("rptr: get mqtt.client_version", t_resp, n, "> ");
+
+    n = rptr_cmd("set mqtt.ommesh on");
+    expect_pfx("rptr: set mqtt.ommesh on", t_resp, n, "OK");
+    n = rptr_cmd("get mqtt.ommesh");
+    expect_eq("rptr: get mqtt.ommesh -> on", t_resp, n, "> on");
+
+    n = rptr_cmd("set mqtt.meshcoretel on");
+    expect_pfx("rptr: set mqtt.meshcoretel on", t_resp, n, "OK");
+    n = rptr_cmd("get mqtt.meshcoretel");
+    expect_eq("rptr: get mqtt.meshcoretel -> on", t_resp, n, "> on");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 14. Firmware Auto-Update & OTA Policy (Repeater)
+ * ============================================================================ */
+static void test_sec14_fw_ota(void) {
+    sec_begin("14. Firmware Auto-Update & OTA Policy");
+    u32 n;
+
+    n = rptr_cmd("fw");
+    expect_known("rptr: fw status", t_resp, n, "fw summary");
+    n = rptr_cmd("fw check");
+    expect_known("rptr: fw check", t_resp, n, "OK - / Error:");
+    n = rptr_cmd("fw update");
+    expect_known("rptr: fw update", t_resp, n, "OK - / Error:");
+    n = rptr_cmd("fw install");
+    expect_known("rptr: fw install", t_resp, n, "OK - / Error: nothing downloaded");
+    n = rptr_cmd("fw rollback");
+    expect_known("rptr: fw rollback", t_resp, n, "OK - / Error: no previous firmware");
+
+    n = rptr_cmd("get fw.root");
+    expect_pfx("rptr: get fw.root", t_resp, n, "> ");
+    /* owner before root must fail */
+    n = rptr_cmd("set fw.owner 1111111111111111111111111111111111111111111111111111111111111111");
+    expect_pfx("rptr: set fw.owner without root rejected", t_resp, n, "Error:");
+
+    n = rptr_cmd("set fw.root aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    expect_pfx("rptr: set fw.root pin", t_resp, n, "OK");
+    n = rptr_cmd_remote(1770006000u, "set fw.root off");
+    expect_pfx("rptr: set fw.root change remote rejected", t_resp, n, "Error:");
+
+    n = rptr_cmd("set fw.owner bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    expect_pfx("rptr: set fw.owner pin", t_resp, n, "OK");
+    n = rptr_cmd("get fw.owner");
+    expect_pfx("rptr: get fw.owner", t_resp, n, "> ");
+    n = rptr_cmd("set fw.owner off");
+    expect_pfx("rptr: set fw.owner off (serial)", t_resp, n, "OK");
+    n = rptr_cmd("set fw.root off");
+    expect_pfx("rptr: set fw.root off (serial)", t_resp, n, "OK");
+
+    n = rptr_cmd("set fw.auto download");
+    expect_pfx("rptr: set fw.auto download", t_resp, n, "OK");
+    n = rptr_cmd("get fw.auto");
+    expect_eq("rptr: get fw.auto -> download", t_resp, n, "> download");
+    n = rptr_cmd("set fw.auto off");
+    expect_pfx("rptr: set fw.auto off", t_resp, n, "OK");
+
+    n = rptr_cmd("set fw.channel dev");
+    expect_pfx("rptr: set fw.channel dev", t_resp, n, "OK");
+    n = rptr_cmd("get fw.channel");
+    expect_eq("rptr: get fw.channel -> dev", t_resp, n, "> dev");
+
+    n = rptr_cmd("set fw.source auto");
+    expect_pfx("rptr: set fw.source auto", t_resp, n, "OK");
+    n = rptr_cmd("get fw.source");
+    expect_eq("rptr: get fw.source -> auto", t_resp, n, "> auto");
+
+    n = rptr_cmd("set fw.serve on");
+    expect_pfx("rptr: set fw.serve on", t_resp, n, "OK");
+    n = rptr_cmd("get fw.serve");
+    expect_eq("rptr: get fw.serve -> on", t_resp, n, "> on");
+
+    n = rptr_cmd("set fw.server fw.ommesh.ru");
+    expect_pfx("rptr: set fw.server", t_resp, n, "OK");
+    n = rptr_cmd("get fw.server");
+    expect_eq("rptr: get fw.server", t_resp, n, "> fw.ommesh.ru");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 15. Room Server
+ * ============================================================================ */
+static void test_sec15_room_server(void) {
+    sec_begin("15. Room Server");
+    u32 n;
+
+    n = rptr_cmd("set room on");
+    expect_pfx("rptr: set room on", t_resp, n, "OK - room server on");
+    n = rptr_cmd("get room");
+    expect_eq("rptr: get room -> on", t_resp, n, "> on");
+    n = rptr_cmd("set room off");
+    expect_pfx("rptr: set room off", t_resp, n, "OK - room server off");
+
+    n = room_cmd("room.post Maintenance at 5");
+    expect_eq("room: room.post message", t_resp, n, "OK");
+    n = room_cmd("room.post");
+    expect_eq("room: room.post empty", t_resp, n, "ERR empty message");
+    n = room_cmd("get role");
+    expect_eq("room: get role -> room_server", t_resp, n, "> room_server");
+    n = room_cmd("set repeat on");
+    expect_eq("room: set repeat on deprecated", t_resp, n, "ERR - repeat now deprecated");
+    n = room_cmd("neighbors");
+    expect_eq("room: neighbors not supported", t_resp, n, "not supported");
+    n = room_cmd("discover.neighbors");
+    expect_eq("room: discover.neighbors unknown", t_resp, n, "Unknown command");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 16. Companion CLI (CMD_RUN_CLI_COMMAND = 66)
+ * ============================================================================ */
+static void test_sec16_companion_cli(void) {
+    sec_begin("16. Companion CLI (CMD_RUN_CLI_COMMAND)");
+    u32 n;
+
+    n = comp_cmd("no_such_comp_cmd");
+    expect_eq("comp: unknown command reply", t_resp, n, "Unknown command");
+
+    n = comp_cmd("01|ver");
+    expect_pfx("comp: XX| prefix echo", t_resp, n, "01|");
+
+    n = comp_cmd("ver");
+    expect_known("comp: ver", t_resp, n, "version");
+    n = comp_cmd("board");
+    expect_known("comp: board", t_resp, n, "board");
+    n = comp_cmd("mcrs");
+    expect_pfx("comp: mcrs", t_resp, n, "> MCRS v3");
+    n = comp_cmd("sensor scan");
+    expect_cond("comp: sensor scan (not bare OK)", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "scan reply");
+    n = comp_cmd("log");
+    expect_cond("comp: log (not bare OK)", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "boot log");
+
+    n = comp_cmd("set name MyPhone");
+    expect_eq("comp: set name valid", t_resp, n, "OK");
+    n = comp_cmd("get name");
+    expect_eq("comp: get name", t_resp, n, "> MyPhone");
+    n = comp_cmd("set name Bad[Name]");
+    expect_eq("comp: set name bad chars rejected", t_resp, n, "Error, bad chars");
+
+    n = comp_cmd("set pin 123456");
+    expect_eq("comp: set pin 123456", t_resp, n, "> pin is now 123456");
+    n = comp_cmd("set pin 42");
+    expect_pfx("comp: set pin 42 rejected", t_resp, n, "Error");
+
+    n = comp_cmd("set rtpath on");
+    expect_eq("comp: set rtpath on", t_resp, n, "OK");
+    n = comp_cmd("get rtpath");
+    expect_eq("comp: get rtpath -> on", t_resp, n, "> on");
+
+    n = comp_cmd("set flood.guard on");
+    expect_eq("comp: set flood.guard on", t_resp, n, "OK");
+    n = comp_cmd("get flood.guard");
+    expect_eq("comp: get flood.guard -> on", t_resp, n, "> on");
+
+    n = comp_cmd("set ui.show_clock 1");
+    expect_eq("comp: set ui.show_clock 1", t_resp, n, "> now 1");
+    n = comp_cmd("get ui.show_clock");
+    expect_eq("comp: get ui.show_clock -> 1", t_resp, n, "> 1");
+
+    n = comp_cmd("set tz.offset 5.75");
+    expect_eq("comp: set tz.offset 5.75", t_resp, n, "OK");
+    n = comp_cmd("get tz.offset");
+    expect_eq("comp: get tz.offset -> 5.75", t_resp, n, "> 5.75");
+    n = comp_cmd("set tz.offset 20");
+    expect_eq("comp: set tz.offset 20 rejected", t_resp, n, "Error, must be from -12 to +14");
+
+    n = comp_cmd("set ble.name MyBLE");
+    expect_has("comp: set ble.name", t_resp, n, "MyBLE");
+    n = comp_cmd("get ble.name");
+    expect_eq("comp: get ble.name", t_resp, n, "> MyBLE");
+
+    n = comp_cmd("set screen off");
+    expect_pfx("comp: set screen off", t_resp, n, "OK");
+    n = comp_cmd("get screen");
+    expect_eq("comp: get screen -> off", t_resp, n, "> off");
+
+    n = comp_cmd("set led off");
+    expect_pfx("comp: set led off", t_resp, n, "OK");
+    n = comp_cmd("get led");
+    expect_eq("comp: get led -> off", t_resp, n, "> off");
+
+    n = comp_cmd("set adc.multiplier 1.500");
+    expect_eq("comp: set adc.multiplier", t_resp, n, "OK - multiplier set to 1.500");
+    n = comp_cmd("get adc.multiplier");
+    expect_eq("comp: get adc.multiplier", t_resp, n, "> 1.500");
+
+    /* Periodic adverts on companion */
+    n = comp_cmd("set advert.interval 120");
+    expect_eq("comp: set advert.interval 120", t_resp, n, "OK");
+    n = comp_cmd("get advert.interval");
+    expect_eq("comp: get advert.interval -> 120", t_resp, n, "> 120");
+    n = comp_cmd("set flood.advert.interval 24");
+    expect_eq("comp: set flood.advert.interval 24", t_resp, n, "OK");
+    n = comp_cmd("get flood.advert.interval");
+    expect_eq("comp: get flood.advert.interval -> 24", t_resp, n, "> 24");
+
+    /* TimeSync on companion */
+    n = comp_cmd("time sync");
+    expect_cond("comp: time sync", str_pfx_n(t_resp, n, "OK - ") || str_pfx_n(t_resp, n, "Error:"), "OK - / Error:");
+    n = comp_cmd("get time.status");
+    expect_pfx("comp: get time.status", t_resp, n, "> ");
+    n = comp_cmd("set time.sync listen");
+    expect_pfx("comp: set time.sync listen", t_resp, n, "OK");
+    n = comp_cmd("get time.sync");
+    expect_eq("comp: get time.sync -> listen", t_resp, n, "> listen");
+
+    /* GPS on companion */
+    n = comp_cmd("gps");
+    expect_cond("comp: gps", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "off / on");
+    n = comp_cmd("gps advert share");
+    expect_eq("comp: gps advert share", t_resp, n, "ok");
+    n = comp_cmd("gps setloc");
+    expect_cond("comp: gps setloc", str_eq_n(t_resp, n, "ok") || str_eq_n(t_resp, n, "no fix") || str_eq_n(t_resp, n, "Can't find GPS"), "ok / no fix / Can't find GPS");
+    n = comp_cmd("gps diag");
+    expect_cond("comp: gps diag", str_pfx_n(t_resp, n, "req:") || str_eq_n(t_resp, n, "Can't find GPS"), "req: / Can't find GPS");
+
+    /* Radio prefs on companion */
+    n = comp_cmd("get radio");
+    expect_pfx("comp: get radio", t_resp, n, "> 869.618,");
+    n = comp_cmd("get freq");
+    expect_eq("comp: get freq", t_resp, n, "> 869.618");
+    n = comp_cmd("set tx 15");
+    expect_eq("comp: set tx 15", t_resp, n, "OK");
+    n = comp_cmd("get tx");
+    expect_eq("comp: get tx -> 15", t_resp, n, "> 15");
+    n = comp_cmd("set cad on");
+    expect_eq("comp: set cad on", t_resp, n, "OK");
+    n = comp_cmd("get cad");
+    expect_eq("comp: get cad -> on", t_resp, n, "> on");
+    n = comp_cmd("set int.thresh 12");
+    expect_eq("comp: set int.thresh 12", t_resp, n, "OK");
+    n = comp_cmd("get int.thresh");
+    expect_eq("comp: get int.thresh -> 12", t_resp, n, "> 12");
+    n = comp_cmd("set radio.rxgain on");
+    expect_eq("comp: set radio.rxgain on", t_resp, n, "OK");
+    n = comp_cmd("get radio.rxgain");
+    expect_eq("comp: get radio.rxgain -> on", t_resp, n, "> on");
+    n = comp_cmd("get radio.fem.rxgain");
+    expect_cond("comp: get radio.fem.rxgain", str_pfx_n(t_resp, n, "> ") || str_eq_n(t_resp, n, "Error: unsupported"), "> on|off / Error: unsupported");
+    n = comp_cmd("set rxdelay 1.5");
+    expect_eq("comp: set rxdelay 1.5", t_resp, n, "OK");
+    n = comp_cmd("get rxdelay");
+    expect_pfx("comp: get rxdelay -> 1.5", t_resp, n, "> 1.5");
+    n = comp_cmd("set txdelay 0.4");
+    expect_eq("comp: set txdelay 0.4", t_resp, n, "OK");
+    n = comp_cmd("get txdelay");
+    expect_pfx("comp: get txdelay -> 0.4", t_resp, n, "> 0.4");
+    n = comp_cmd("set direct.txdelay 0.2");
+    expect_eq("comp: set direct.txdelay 0.2", t_resp, n, "OK");
+    n = comp_cmd("get direct.txdelay");
+    expect_pfx("comp: get direct.txdelay -> 0.2", t_resp, n, "> 0.2");
+    n = comp_cmd("set agc.reset.interval 20");
+    expect_eq("comp: set agc.reset.interval 20", t_resp, n, "OK - interval rounded to 20");
+    n = comp_cmd("get agc.reset.interval");
+    expect_eq("comp: get agc.reset.interval -> 20", t_resp, n, "> 20");
+    n = comp_cmd("set multi.acks 1");
+    expect_eq("comp: set multi.acks 1", t_resp, n, "OK");
+    n = comp_cmd("get multi.acks");
+    expect_eq("comp: get multi.acks -> 1", t_resp, n, "> 1");
+    n = comp_cmd("set path.hash.mode 2");
+    expect_eq("comp: set path.hash.mode 2", t_resp, n, "OK");
+    n = comp_cmd("get path.hash.mode");
+    expect_eq("comp: get path.hash.mode -> 2", t_resp, n, "> 2");
+
+    /* Wi-Fi CLI on companion */
+    n = comp_cmd("set wifi.ssid HomeWifi");
+    expect_pfx("comp: set wifi.ssid", t_resp, n, "> wifi.ssid is now HomeWifi");
+    n = comp_cmd("get wifi.ssid");
+    expect_eq("comp: get wifi.ssid", t_resp, n, "> HomeWifi");
+    n = comp_cmd("set wifi.pwd pass1234");
+    expect_eq("comp: set wifi.pwd", t_resp, n, "> wifi.pwd updated (reboot to apply)");
+    n = comp_cmd("get wifi.pwd");
+    expect_eq("comp: get wifi.pwd", t_resp, n, "> pass1234");
+    n = comp_cmd("set wifi.enabled 1");
+    expect_eq("comp: set wifi.enabled 1", t_resp, n, "> wifi.enabled is now 1 (reboot to apply)");
+    n = comp_cmd("get wifi.enabled");
+    expect_eq("comp: get wifi.enabled -> 1", t_resp, n, "> 1");
+    n = comp_cmd("get wifi.status");
+    expect_pfx("comp: get wifi.status", t_resp, n, "> ");
+    n = comp_cmd("get wifi.ip");
+    expect_pfx("comp: get wifi.ip", t_resp, n, "> ");
+    n = comp_cmd("set wifi.clear");
+    expect_eq("comp: set wifi.clear", t_resp, n, "> wifi config cleared (reboot to apply)");
+
+    /* Firmware CLI on companion */
+    n = comp_cmd("fw");
+    expect_cond("comp: fw", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "fw summary");
+    n = comp_cmd("fw check");
+    expect_cond("comp: fw check", str_pfx_n(t_resp, n, "OK - ") || str_pfx_n(t_resp, n, "Error:"), "OK - / Error:");
+    n = comp_cmd("fw update");
+    expect_cond("comp: fw update", str_pfx_n(t_resp, n, "OK - ") || str_pfx_n(t_resp, n, "Error:"), "OK - / Error:");
+    n = comp_cmd("fw install");
+    expect_cond("comp: fw install", str_pfx_n(t_resp, n, "OK - ") || str_pfx_n(t_resp, n, "Error:"), "OK - / Error:");
+    n = comp_cmd("fw rollback");
+    expect_cond("comp: fw rollback", str_pfx_n(t_resp, n, "OK - ") || str_pfx_n(t_resp, n, "Error:"), "OK - / Error:");
+    n = comp_cmd("get fw.root");
+    expect_pfx("comp: get fw.root", t_resp, n, "> ");
+    n = comp_cmd("get fw.owner");
+    expect_pfx("comp: get fw.owner", t_resp, n, "> ");
+    n = comp_cmd("get fw.auto");
+    expect_pfx("comp: get fw.auto", t_resp, n, "> ");
+    n = comp_cmd("get fw.channel");
+    expect_pfx("comp: get fw.channel", t_resp, n, "> ");
+    n = comp_cmd("get fw.source");
+    expect_pfx("comp: get fw.source", t_resp, n, "> ");
+    n = comp_cmd("get fw.server");
+    expect_pfx("comp: get fw.server", t_resp, n, "> ");
+
+    /* Reboot / poweroff on companion */
+    n = comp_cmd("reboot");
+    expect_cond("comp: reboot sets flag", (rd_le16(t_node_c + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) != 0u, "NODE_FLAG_REBOOT");
+    n = comp_cmd("poweroff");
+    expect_cond("comp: poweroff sets flag", (rd_le16(t_node_c + NODE_OFF_FLAGS) & NODE_FLAG_POWEROFF) != 0u, "NODE_FLAG_POWEROFF");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 17. Flash Persistence Roundtrip (Repeater Prefs/Regions/Identity + Companion)
+ * ============================================================================ */
+#define CON_SIM_FLASH_SIZE 0x10000u
+static ALIGN4 u8 g_con_flash[CON_SIM_FLASH_SIZE];
+static ALIGN4 u8 g_con_scratch[4096];
+
+#if defined(ARCH_XTENSA)
+#define CFL_OK  1u
+#define CFL_ERR 0u
+#else
+#define CFL_OK  0u
+#define CFL_ERR 1u
+#endif
+
+static u32 cfl_read(void *ctx, u32 addr, u8 *dst, u32 len) {
+    (void)ctx;
+    if (addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
+    memcpy(dst, g_con_flash + addr, len);
+    return CFL_OK;
+}
+static u32 cfl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
+    (void)ctx;
+    if (addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
+    for (u32 i = 0; i < len; i++) g_con_flash[addr + i] &= src[i];
+    return CFL_OK;
+}
+#if defined(ARCH_RV32)
+static u32 cfl_erase(void *ctx, u32 addr) {
+    (void)ctx;
+    if ((addr & 4095u) || addr + 4096u > CON_SIM_FLASH_SIZE) return CFL_ERR;
+    memset(g_con_flash + addr, 0xFF, 4096u);
+    return CFL_OK;
+}
+typedef struct {
+    u32 (*read)(void *, u32, u8 *, u32);
+    u32 (*write)(void *, u32, const u8 *, u32);
+    u32 (*erase)(void *, u32);
+    void *ctx;
+} ConFlashOps;
+static const ConFlashOps k_con_fl = { cfl_read, cfl_write, cfl_erase, 0 };
+#else
+static u32 cfl_erase(void *ctx, u32 addr, u32 len) {
+    (void)ctx;
+    if ((addr & 4095u) || addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
+    memset(g_con_flash + addr, 0xFF, len);
+    return CFL_OK;
+}
+typedef struct {
+    u32 (*read)(void *, u32, u8 *, u32);
+    u32 (*write)(void *, u32, const u8 *, u32);
+    u32 (*erase)(void *, u32, u32);
+    void *ctx;
+} ConFlashOps;
+static const ConFlashOps k_con_fl = { cfl_read, cfl_write, cfl_erase, 0 };
+#endif
+
+static void test_sec17_persistence(void) {
+    sec_begin("17. Flash Persistence Roundtrip");
+    u32 n;
+
+    /* --- 17A. Repeater full prefs + regions + identity save -> reboot -> load --- */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    init_nodes();
+    mc_cli_prefs_reset();
+    mc_cli_region_reset();
+
+    rptr_cmd("set name PersistedNode");
+    rptr_cmd("set ro.password readonly9");
+    rptr_cmd("set allow.read.only on");
+    rptr_cmd("set owner.info Line1|Line2");
+    rptr_cmd("set radio 868.525,62.5,9,6");
+    rptr_cmd("set tx 17");
+    rptr_cmd("set af 2.5");
+    rptr_cmd("set loop.detect moderate");
+    rptr_cmd("set advert.interval 90");
+    rptr_cmd("set flood.advert.interval 12");
+    rptr_cmd("set flood.max 16");
+    rptr_cmd("set flood.max.unscoped 3");
+    rptr_cmd("set flood.max.advert 2");
+    rptr_cmd("set int.thresh 14");
+    rptr_cmd("set cad on");
+    rptr_cmd("set rxdelay 1.5");
+    rptr_cmd("set txdelay 0.75");
+    rptr_cmd("set direct.txdelay 0.25");
+    rptr_cmd("set agc.reset.interval 60");
+    rptr_cmd("set multi.acks 1");
+    rptr_cmd("set dyncr on");
+    rptr_cmd("set room on");
+    rptr_cmd("set led off");
+    rptr_cmd("set bridge.enabled on");
+    rptr_cmd("set bridge.delay 750");
+    rptr_cmd("set bridge.secret MYSECRET");
+    rptr_cmd("set bridge.baud 57600");
+    rptr_cmd("set mqtt.iata OMS");
+    rptr_cmd("set mqtt.owner AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899");
+    rptr_cmd("set mqtt.email a@b.c");
+    rptr_cmd("set mqtt.raw on");
+    rptr_cmd("set fw.auto download");
+    rptr_cmd("set fw.channel dev");
+    rptr_cmd("set fw.serve on");
+    rptr_cmd("set fw.server ota.test");
+    rptr_cmd("sensor add temp0 0x48 0x00 u16be 0.0625 0 temp");
+    rptr_cmd("region put #eu");
+    rptr_cmd("region put #ru");
+    rptr_cmd("region denyf #ru");
+    rptr_cmd("region home #eu");
+    rptr_cmd("region default #eu");
+    rptr_cmd("region save");
+
+    u8 saved_pub[32];
+    memcpy(saved_pub, t_node_r + NODE_OFF_PUB_KEY, 32u);
+
+    expect_cond("persist: save_identity", mc_repeater_save_identity(t_node_r, &k_con_fl, 0u) == 1u, "ok");
+    expect_cond("persist: save_prefs",    mc_repeater_save_prefs(t_node_r, &k_con_fl, 0u, g_con_scratch) == 1u, "ok");
+    expect_cond("persist: save_regions",  mc_repeater_save_regions(&k_con_fl, 0u, g_con_scratch) == 1u, "ok");
+
+    /* Simulate cold reboot: wipe RAM state */
+    memset(t_node_r, 0, sizeof(t_node_r));
+    t_node_r[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    memset(g_rptr_ro_pass, 0, 16u);
+    memset(g_rptr_owner_info, 0, 128u);
+    memset(g_rptr_mqtt_iata, 0, 16u);
+    mc_cli_prefs_reset();
+    mc_cli_region_reset();
+
+    expect_cond("persist: load_mcrs_flash", mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch) == 1u, "got_id");
+    expect_cond("persist: pubkey restored", memcmp(t_node_r + NODE_OFF_PUB_KEY, saved_pub, 32u) == 0, "pub32");
+
+    n = rptr_cmd("get name");                  expect_eq("persist: name", t_resp, n, "> PersistedNode");
+    n = rptr_cmd("get allow.read.only");       expect_eq("persist: allow.read.only", t_resp, n, "> on");
+    n = rptr_cmd("get owner.info");            expect_eq("persist: owner.info", t_resp, n, "> Line1|Line2");
+    n = rptr_cmd("get radio");                 expect_eq("persist: radio", t_resp, n, "> 868.525,62.5,9,6");
+    n = rptr_cmd("get tx");                    expect_eq("persist: tx", t_resp, n, "> 17");
+    n = rptr_cmd("get af");                    expect_eq("persist: af", t_resp, n, "> 2.5");
+    n = rptr_cmd("get loop.detect");           expect_eq("persist: loop.detect", t_resp, n, "> moderate");
+    n = rptr_cmd("get advert.interval");       expect_eq("persist: advert.interval", t_resp, n, "> 90");
+    n = rptr_cmd("get flood.advert.interval"); expect_eq("persist: flood.advert.interval", t_resp, n, "> 12");
+    n = rptr_cmd("get flood.max");             expect_eq("persist: flood.max", t_resp, n, "> 16");
+    n = rptr_cmd("get flood.max.unscoped");    expect_eq("persist: flood.max.unscoped", t_resp, n, "> 3");
+    n = rptr_cmd("get flood.max.advert");      expect_eq("persist: flood.max.advert", t_resp, n, "> 2");
+    n = rptr_cmd("get int.thresh");            expect_eq("persist: int.thresh", t_resp, n, "> 14");
+    n = rptr_cmd("get cad");                   expect_eq("persist: cad", t_resp, n, "> on");
+    n = rptr_cmd("get rxdelay");               expect_eq("persist: rxdelay", t_resp, n, "> 1.5");
+    n = rptr_cmd("get txdelay");               expect_eq("persist: txdelay", t_resp, n, "> 0.75");
+    n = rptr_cmd("get direct.txdelay");        expect_eq("persist: direct.txdelay", t_resp, n, "> 0.25");
+    n = rptr_cmd("get agc.reset.interval");    expect_eq("persist: agc.reset.interval", t_resp, n, "> 60");
+    n = rptr_cmd("get multi.acks");            expect_eq("persist: multi.acks", t_resp, n, "> 1");
+    n = rptr_cmd("get dyncr");                 expect_eq("persist: dyncr", t_resp, n, "> on");
+    n = rptr_cmd("get room");                  expect_eq("persist: room", t_resp, n, "> on");
+    n = rptr_cmd("get led");                   expect_eq("persist: led", t_resp, n, "> off");
+    n = rptr_cmd("get bridge.enabled");        expect_eq("persist: bridge.enabled", t_resp, n, "> on");
+    n = rptr_cmd("get bridge.delay");          expect_eq("persist: bridge.delay", t_resp, n, "> 750");
+    n = rptr_cmd("get bridge.secret");         expect_eq("persist: bridge.secret", t_resp, n, "> MYSECRET");
+    n = rptr_cmd("get bridge.baud");           expect_eq("persist: bridge.baud", t_resp, n, "> 57600");
+    n = rptr_cmd("get mqtt.iata");             expect_eq("persist: mqtt.iata", t_resp, n, "> OMS");
+    n = rptr_cmd("get mqtt.owner");            expect_eq("persist: mqtt.owner", t_resp, n, "> AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899");
+    n = rptr_cmd("get mqtt.email");            expect_eq("persist: mqtt.email", t_resp, n, "> a@b.c");
+    n = rptr_cmd("get mqtt.raw");              expect_eq("persist: mqtt.raw", t_resp, n, "> on");
+    n = rptr_cmd("get fw.auto");               expect_eq("persist: fw.auto", t_resp, n, "> download");
+    n = rptr_cmd("get fw.channel");            expect_eq("persist: fw.channel", t_resp, n, "> dev");
+    n = rptr_cmd("get fw.serve");              expect_eq("persist: fw.serve", t_resp, n, "> on");
+    n = rptr_cmd("get fw.server");             expect_eq("persist: fw.server", t_resp, n, "> ota.test");
+    n = rptr_cmd("sensor list");               expect_has("persist: sensor_desc", t_resp, n, "temp0");
+    n = rptr_cmd("region home");               expect_eq("persist: region home", t_resp, n, " home is #eu");
+    n = rptr_cmd("region default");            expect_eq("persist: region default", t_resp, n, " default scope is #eu");
+    n = rptr_cmd("region list denied");        expect_eq("persist: region denied", t_resp, n, "#ru");
+
+    /* Erase storage wipes flash cleanly */
+    expect_cond("persist: erase_storage", mc_repeater_erase_storage(&k_con_fl, 0u) == 1u, "ok");
+    expect_cond("persist: reload after erase == 0",
+                mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch) == 0u, "erased");
+
+    /* --- 17B. Companion prefs save -> reboot -> load --- */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    init_nodes();
+    mc_cli_prefs_reset();
+    comp_cmd("set pin 654321");
+    comp_cmd("set rtpath on");
+    comp_cmd("set flood.guard on");
+    comp_cmd("set path.hash.mode 2");
+    comp_cmd("set ble.name MyComp");
+    comp_cmd("set int.thresh 12");
+    comp_cmd("set cad on");
+    comp_cmd("set rxdelay 2.0");
+    comp_cmd("set txdelay 0.8");
+    comp_cmd("set agc.reset.interval 120");
+    comp_cmd("set fw.auto install");
+    comp_cmd("set fw.channel dev");
+    comp_cmd("set fw.server comp.ota");
+
+    expect_cond("persist: comp pin synced", g_comp_ble_pin == 654321u, "654321");
+    expect_cond("persist: comp save_prefs", mc_companion_save_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u, "ok");
+
+    /* Wipe Companion RAM state & reload */
+    g_comp_ble_pin = 0u;
+    g_comp_hash_mode = 0u;
+    g_comp_fg_en = 0u;
+    memset(g_comp_ble_name, 0, 32u);
+    mc_cli_prefs_reset();
+
+    expect_cond("persist: comp load_prefs", mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u, "ok");
+    expect_cond("persist: comp pin restored", g_comp_ble_pin == 654321u, "654321");
+    n = comp_cmd("get rtpath");             expect_eq("persist: comp rtpath", t_resp, n, "> on");
+    n = comp_cmd("get flood.guard");        expect_eq("persist: comp flood.guard", t_resp, n, "> on");
+    n = comp_cmd("get path.hash.mode");     expect_eq("persist: comp hash_mode", t_resp, n, "> 2");
+    n = comp_cmd("get ble.name");           expect_eq("persist: comp ble.name", t_resp, n, "> MyComp");
+    n = comp_cmd("get int.thresh");         expect_eq("persist: comp int.thresh", t_resp, n, "> 12");
+    n = comp_cmd("get cad");                expect_eq("persist: comp cad", t_resp, n, "> on");
+    n = comp_cmd("get rxdelay");            expect_eq("persist: comp rxdelay", t_resp, n, "> 2.0");
+    n = comp_cmd("get txdelay");            expect_eq("persist: comp txdelay", t_resp, n, "> 0.8");
+    n = comp_cmd("get agc.reset.interval"); expect_eq("persist: comp agc", t_resp, n, "> 120");
+    n = comp_cmd("get fw.auto");            expect_eq("persist: comp fw.auto", t_resp, n, "> install");
+    n = comp_cmd("get fw.channel");         expect_eq("persist: comp fw.channel", t_resp, n, "> dev");
+    n = comp_cmd("get fw.server");          expect_eq("persist: comp fw.server", t_resp, n, "> comp.ota");
+
+    sec_end();
+}
+
+/* ============================================================================
+ * 18. Live Runtime Behavior (loop.detect, RegionMap, tempradio FSM, discover)
+ * ============================================================================ */
+static ALIGN4 u8 t_pkt[PKT_STRUCT_SIZE];
+
+static void make_loop_pkt(u8 *pkt, u8 seq, u32 hash_size, u32 own_reps, const u8 *own_pub) {
+    memset(pkt, 0, PKT_STRUCT_SIZE);
+    pkt[PKT_OFF_HEADER]   = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD);
+    pkt[PKT_OFF_PATH_LEN] = (u8)(((hash_size - 1u) << 6) | own_reps);
+    for (u32 k = 0u; k < own_reps; k++) {
+        memcpy(pkt + PKT_OFF_PATH + k * hash_size, own_pub, hash_size);
+    }
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 4u);
+    pkt[PKT_OFF_PAYLOAD + 0] = 0xAAu;
+    pkt[PKT_OFF_PAYLOAD + 1] = seq;
+}
+
+static void test_sec18_runtime(void) {
+    sec_begin("18. Live Runtime Behavior");
+    init_nodes();
+    mc_cli_region_reset();
+    const u8 *pub = t_node_r + NODE_OFF_PUB_KEY;
+
+    /* 18A. loop.detect modes */
+    rptr_cmd("set loop.detect off");
+    make_loop_pkt(t_pkt, 1u, 1u, 4u, pub);
+    expect_cond("rt: loop.detect off forwards 4x 1B", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_FORWARD_FLOOD, "fwd");
+
+    rptr_cmd("set loop.detect strict");
+    make_loop_pkt(t_pkt, 2u, 1u, 1u, pub);
+    expect_cond("rt: loop.detect strict drops 1x 1B", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_DROP, "drop");
+
+    rptr_cmd("set loop.detect moderate");
+    make_loop_pkt(t_pkt, 3u, 1u, 1u, pub);
+    expect_cond("rt: loop.detect moderate forwards 1x 1B", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_FORWARD_FLOOD, "fwd");
+    make_loop_pkt(t_pkt, 4u, 1u, 2u, pub);
+    expect_cond("rt: loop.detect moderate drops 2x 1B", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_DROP, "drop");
+    make_loop_pkt(t_pkt, 5u, 2u, 1u, pub);
+    expect_cond("rt: loop.detect moderate drops 1x 2B", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_DROP, "drop");
+
+    rptr_cmd("set loop.detect minimal");
+    make_loop_pkt(t_pkt, 6u, 1u, 3u, pub);
+    expect_cond("rt: loop.detect minimal forwards 3x 1B", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_FORWARD_FLOOD, "fwd");
+    make_loop_pkt(t_pkt, 7u, 1u, 4u, pub);
+    expect_cond("rt: loop.detect minimal drops 4x 1B", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_DROP, "drop");
+    make_loop_pkt(t_pkt, 8u, 2u, 1u, pub);
+    expect_cond("rt: loop.detect minimal forwards 1x 2B", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_FORWARD_FLOOD, "fwd");
+    make_loop_pkt(t_pkt, 9u, 2u, 2u, pub);
+    expect_cond("rt: loop.detect minimal drops 2x 2B", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_DROP, "drop");
+    make_loop_pkt(t_pkt, 10u, 3u, 1u, pub);
+    expect_cond("rt: loop.detect minimal drops 1x 3B", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_DROP, "drop");
+    rptr_cmd("set loop.detect off");
+
+    /* 18B. RegionMap flood filtering in mc_mesh_route_rx */
+    rptr_cmd("region denyf *");
+    make_loop_pkt(t_pkt, 20u, 1u, 0u, pub);
+    expect_cond("rt: region denyf * blocks unscoped flood", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_LOCAL, "local");
+
+    rptr_cmd("region allowf *");
+    make_loop_pkt(t_pkt, 21u, 1u, 0u, pub);
+    expect_cond("rt: region allowf * forwards unscoped flood", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_FORWARD_FLOOD, "fwd");
+
+    rptr_cmd("region put #eu");
+    rptr_cmd("region put #ru");
+    rptr_cmd("region denyf #ru");
+
+    u8 key_eu[16], key_ru[16];
+    mc_region_transport_key((const u8 *)"#eu", 3u, key_eu);
+    mc_region_transport_key((const u8 *)"#ru", 3u, key_ru);
+
+    /* Allowed #eu scoped flood -> FORWARD */
+    memset(t_pkt, 0, PKT_STRUCT_SIZE);
+    t_pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_TRANSPORT_FLOOD);
+    wr_le16(t_pkt + PKT_OFF_PAYLOAD_LEN, 4u);
+    t_pkt[PKT_OFF_PAYLOAD] = 0x31u;
+    wr_le16(t_pkt + PKT_OFF_TC0, mc_region_pkt_code(key_eu, t_pkt));
+    expect_cond("rt: region #eu allowed -> fwd", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_FORWARD_FLOOD, "fwd");
+
+    /* Denied #ru scoped flood -> LOCAL */
+    memset(t_pkt, 0, PKT_STRUCT_SIZE);
+    t_pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_TRANSPORT_FLOOD);
+    wr_le16(t_pkt + PKT_OFF_PAYLOAD_LEN, 4u);
+    t_pkt[PKT_OFF_PAYLOAD] = 0x32u;
+    wr_le16(t_pkt + PKT_OFF_TC0, mc_region_pkt_code(key_ru, t_pkt));
+    expect_cond("rt: region #ru denied -> local", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_LOCAL, "local");
+
+    /* Unknown region transport code -> LOCAL */
+    memset(t_pkt, 0, PKT_STRUCT_SIZE);
+    t_pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_TRANSPORT_FLOOD);
+    wr_le16(t_pkt + PKT_OFF_PAYLOAD_LEN, 4u);
+    t_pkt[PKT_OFF_PAYLOAD] = 0x33u;
+    wr_le16(t_pkt + PKT_OFF_TC0, 0x55AAu);
+    expect_cond("rt: region unknown tc0 -> local", mc_mesh_route_rx(t_node_r, t_pkt) == ROUTE_LOCAL, "local");
+
+    mc_cli_region_reset();
+
+    /* 18C. tempradio FSM apply & auto-revert */
+    wr_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ, 869618000u);
+    wr_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_BW_HZ, 62500u);
+    t_node_r[NODE_OFF_RADIO + RCFG_OFF_SF] = 8u;
+    t_node_r[NODE_OFF_RADIO + RCFG_OFF_CR] = 8u;
+    rptr_cmd("tempradio 915.0,125,9,5,2");
+
+    expect_cond("rt: tempradio arm at t=1000", mc_cli_tempradio_tick(t_node_r, 1000u) == 0u, "arm");
+    expect_cond("rt: tempradio wait at t=2500", mc_cli_tempradio_tick(t_node_r, 2500u) == 0u, "wait");
+    expect_cond("rt: tempradio apply at t=3000", mc_cli_tempradio_tick(t_node_r, 3000u) == 1u, "apply");
+    expect_cond("rt: tempradio freq=915MHz", rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 915000000u, "915MHz");
+    expect_cond("rt: tempradio bw=125kHz",   rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_BW_HZ) == 125000u, "125kHz");
+    expect_cond("rt: tempradio sf=9 cr=5",   t_node_r[NODE_OFF_RADIO + RCFG_OFF_SF] == 9u && t_node_r[NODE_OFF_RADIO + RCFG_OFF_CR] == 5u, "sf9cr5");
+    expect_cond("rt: tempradio hold at +60s", mc_cli_tempradio_tick(t_node_r, 63000u) == 0u, "hold");
+    expect_cond("rt: tempradio revert at +120s", mc_cli_tempradio_tick(t_node_r, 123000u) == 2u, "revert");
+    expect_cond("rt: tempradio freq restored", rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 869618000u, "869.618MHz");
+    expect_cond("rt: tempradio sf=8 cr=8 restored", t_node_r[NODE_OFF_RADIO + RCFG_OFF_SF] == 8u && t_node_r[NODE_OFF_RADIO + RCFG_OFF_CR] == 8u, "sf8cr8");
+
+    /* 18D. discover.neighbors control packet builder */
+    expect_cond("rt: build discover pkt", mc_cli_build_discover_pkt(t_node_r, 0xCAFEBABEu, t_pkt) == 1u, "ok");
+    expect_cond("rt: discover header CONTROL|DIRECT", t_pkt[PKT_OFF_HEADER] == (u8)((MC_PT_CONTROL << 2) | MC_ROUTE_DIRECT), "hdr");
+    expect_cond("rt: discover zero-hop", t_pkt[PKT_OFF_PATH_LEN] == 0u, "0hop");
+    expect_cond("rt: discover payload_len=10", rd_le16(t_pkt + PKT_OFF_PAYLOAD_LEN) == 10u, "len10");
+    expect_cond("rt: discover opcode=0x80 filter=0x04", t_pkt[PKT_OFF_PAYLOAD + 0] == 0x80u && t_pkt[PKT_OFF_PAYLOAD + 1] == 0x04u, "op");
+    expect_cond("rt: discover tag=0xCAFEBABE", rd_le32(t_pkt + PKT_OFF_PAYLOAD + 2) == 0xCAFEBABEu, "tag");
+
+    sec_end();
+}
+
+void test_main(void) {
+    t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
+    init_nodes();
+
+    test_sec01_operational();
+    test_sec02_time_clock();
+    test_sec03_info_identity_acl();
+    test_sec04_radio();
+    test_sec05_routing_flood();
+    test_sec06_neighbors();
+    test_sec07_stats_logging();
+    test_sec08_regions();
+    test_sec09_gps();
+    test_sec10_sensors();
+    test_sec11_power_hw();
+    test_sec12_bridge();
+    test_sec13_wifi_mqtt();
+    test_sec14_fw_ota();
+    test_sec15_room_server();
+    test_sec16_companion_cli();
+    test_sec17_persistence();
+    test_sec18_runtime();
+
+    t_puts("\n=== CONSOLE API SUMMARY: PASS=");
+    t_put_u32(g_total_pass);
+    t_puts(" FAIL=");
+    t_put_u32(g_total_fail);
+    t_puts(" TOTAL=");
+    t_put_u32(g_total_pass + g_total_fail);
+    t_puts(" ===\n");
+
+    sys_exit(g_total_fail == 0u ? 0 : 1);
+}

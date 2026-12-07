@@ -1,0 +1,827 @@
+/* ============================================================================
+ * MeshCore Core — Shared Console API Helpers, Radio Prefs, GPS & Sensors CLI
+ * Used by both Repeater (mc_repeater_cli) and Companion (CMD_RUN_CLI_COMMAND).
+ * Zero libc/libgcc/FPU; Xtensa dc232b safe (uses mc_udiv32/mc_udivmod32 only).
+ * ============================================================================ */
+#include "mc_core.h"
+
+extern u8 g_ui_gps_valid __attribute__((weak));
+
+CliPrefs g_cli_prefs;
+
+void mc_cli_prefs_reset(void) {
+    memset(&g_cli_prefs, 0, sizeof(g_cli_prefs));
+}
+
+void mc_cli_prefs_ensure_init(void) {
+    if (g_cli_prefs.inited) return;
+    g_cli_prefs.inited                = 1u;
+    g_cli_prefs.rx_boosted_gain       = 1u;
+    g_cli_prefs.fem_rxgain            = 1u;
+    g_cli_prefs.tx_delay_x1000        = 500u;
+    g_cli_prefs.direct_tx_delay_x1000 = 300u;
+    g_cli_prefs.af_x1000              = 1000u; /* 50.0% dutycycle */
+    g_cli_prefs.flood_advert_interval = 47u;
+    g_cli_prefs.gps_interval_h        = 6u;
+    g_cli_prefs.bridge_delay_ms       = 500u;
+    g_cli_prefs.bridge_channel        = 1u;
+    g_cli_prefs.bridge_baud           = 115200u;
+    memcpy(g_cli_prefs.bridge_secret, "LVSITANOS", 10u);
+    memcpy(g_cli_prefs.fw_server, "nw.ommesh.ru", 13u);
+    g_cli_prefs.mqtt_status_cfg       = 1u;
+    g_cli_prefs.mqtt_packets          = 1u;
+    g_cli_prefs.mqtt_tx               = 1u;
+    if (g_rptr_mqtt_iata[0] == 0u) {
+        memcpy(g_rptr_mqtt_iata, "UNSET", 6u);
+    }
+}
+
+bool mc_cli_is_valid_name(const u8 *s, u32 len) {
+    if (len == 0u) return false;
+    for (u32 i = 0u; i < len; i++) {
+        u8 c = s[i];
+        if (c == '[' || c == ']' || c == '\\' || c == ':' ||
+            c == ',' || c == '?' || c == '*' || c < 0x20u || c == 0x7Fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void put_2dig(u8 *out, u32 cap, u32 *pos, u32 v) {
+    u32 lo = 0u;
+    u32 hi = mc_udivmod32(v, 10u, &lo);
+    mc_buf_putc(out, cap, pos, (u8)('0' + hi));
+    mc_buf_putc(out, cap, pos, (u8)('0' + lo));
+}
+
+void mc_cli_fmt_utc(u32 epoch_sec, u8 *out, u32 cap, u32 *pos) {
+    u32 rem_day = 0u, rem_hr = 0u;
+    u32 days = mc_udivmod32(epoch_sec, 86400u, &rem_day);
+    u32 hr   = mc_udivmod32(rem_day, 3600u, &rem_hr);
+    u32 min  = mc_udiv32(rem_hr, 60u);
+
+    /* Civil date from days since 1970-01-01 (Howard Hinnant, pure u32) */
+    u32 z = days + 719468u;
+    u32 doe = 0u;
+    u32 era = mc_udivmod32(z, 146097u, &doe);
+    u32 yoe = mc_udiv32(doe - mc_udiv32(doe, 1460u) + mc_udiv32(doe, 36524u)
+                        - (doe == 146096u ? 1u : 0u), 365u);
+    u32 y   = yoe + era * 400u;
+    u32 doy = doe - (365u * yoe + (yoe >> 2) - mc_udiv32(yoe, 100u));
+    u32 mp  = mc_udiv32(5u * doy + 2u, 153u);
+    u32 d   = doy - mc_udiv32(153u * mp + 2u, 5u) + 1u;
+    u32 m   = (mp < 10u) ? (mp + 3u) : (mp - 9u);
+    if (m <= 2u) y += 1u;
+
+    put_2dig(out, cap, pos, hr);
+    mc_buf_putc(out, cap, pos, ':');
+    put_2dig(out, cap, pos, min);
+    mc_buf_puts(out, cap, pos, " - ");
+    mc_buf_put_u32(out, cap, pos, d);
+    mc_buf_putc(out, cap, pos, '/');
+    mc_buf_put_u32(out, cap, pos, m);
+    mc_buf_putc(out, cap, pos, '/');
+    mc_buf_put_u32(out, cap, pos, y);
+    mc_buf_puts(out, cap, pos, " UTC");
+}
+
+bool mc_cli_parse_u32(const u8 *s, u32 len, u32 *out) {
+    while (len > 0u && *s == ' ') { s++; len--; }
+    while (len > 0u && s[len - 1u] == ' ') { len--; }
+    if (len == 0u) return false;
+    u32 acc = 0u;
+    for (u32 i = 0u; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        u32 d = (u32)(s[i] - '0');
+        if (acc > 429496729u || (acc == 429496729u && d > 5u)) return false;
+        acc = acc * 10u + d;
+    }
+    *out = acc;
+    return true;
+}
+
+bool mc_cli_parse_i32(const u8 *s, u32 len, i32 *out) {
+    while (len > 0u && *s == ' ') { s++; len--; }
+    if (len == 0u) return false;
+    bool neg = false;
+    if (*s == '-') { neg = true; s++; len--; }
+    else if (*s == '+') { s++; len--; }
+    u32 mag = 0u;
+    if (!mc_cli_parse_u32(s, len, &mag)) return false;
+    if (mag > 0x7FFFFFFFu) mag = 0x7FFFFFFFu;
+    *out = neg ? -(i32)mag : (i32)mag;
+    return true;
+}
+
+bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out) {
+    while (len > 0u && *s == ' ') { s++; len--; }
+    while (len > 0u && s[len - 1u] == ' ') { len--; }
+    if (len == 0u) return false;
+
+    u32 whole = 0u;
+    u32 i = 0u;
+    bool saw = false;
+    bool ovf = false;
+    while (i < len && s[i] != '.') {
+        if (s[i] < '0' || s[i] > '9') return false;
+        saw = true;
+        u32 d = (u32)(s[i] - '0');
+        if (!ovf) {
+            if (whole > 429496729u || (whole == 429496729u && d > 5u)) ovf = true;
+            else whole = whole * 10u + d;
+        }
+        i++;
+    }
+    if (!ovf) {
+        u32 max_w = mc_udiv32(0xFFFFFFFFu, scale);
+        if (whole > max_w) ovf = true;
+        else whole *= scale;
+    }
+    if (i < len && s[i] == '.') {
+        i++;
+        u32 wt = mc_udiv32(scale, 10u);
+        while (i < len) {
+            if (s[i] < '0' || s[i] > '9') return false;
+            saw = true;
+            u32 d = (u32)(s[i] - '0');
+            if (!ovf && wt > 0u) {
+                u32 add = d * wt;
+                if (whole > 0xFFFFFFFFu - add) ovf = true;
+                else whole += add;
+                wt = mc_udiv32(wt, 10u);
+            }
+            i++;
+        }
+    }
+    if (!saw) return false;
+    *out = ovf ? 0xFFFFFFFFu : whole;
+    return true;
+}
+
+void mc_cli_put_fixed(u8 *out, u32 cap, u32 *pos, u32 val, u32 scale, u32 min_dec) {
+    u32 frac = 0u;
+    u32 whole = mc_udivmod32(val, scale, &frac);
+    mc_buf_put_u32(out, cap, pos, whole);
+    if (scale == 10u) {
+        if (min_dec > 0u || frac != 0u) {
+            mc_buf_putc(out, cap, pos, '.');
+            mc_buf_putc(out, cap, pos, (u8)('0' + frac));
+        }
+        return;
+    }
+    /* scale == 1000u */
+    u32 r1 = 0u, d2 = 0u;
+    u32 d0 = mc_udivmod32(frac, 100u, &r1);
+    u32 d1 = mc_udivmod32(r1, 10u, &d2);
+    u32 ndec = 3u;
+    if (d2 == 0u) {
+        ndec = 2u;
+        if (d1 == 0u) {
+            ndec = 1u;
+            if (d0 == 0u && min_dec == 0u) ndec = 0u;
+        }
+    }
+    if (ndec < min_dec) ndec = min_dec;
+    if (ndec > 0u) {
+        mc_buf_putc(out, cap, pos, '.');
+        mc_buf_putc(out, cap, pos, (u8)('0' + d0));
+        if (ndec >= 2u) mc_buf_putc(out, cap, pos, (u8)('0' + d1));
+        if (ndec >= 3u) mc_buf_putc(out, cap, pos, (u8)('0' + d2));
+    }
+}
+
+static void put_freq_mhz(u8 *out, u32 cap, u32 *pos, u32 freq_hz) {
+    u32 rem = 0u;
+    u32 mhz = mc_udivmod32(freq_hz, 1000000u, &rem);
+    mc_buf_put_u32(out, cap, pos, mhz);
+    mc_buf_putc(out, cap, pos, '.');
+    mc_buf_put_3dig(out, cap, pos, mc_udiv32(rem, 1000u));
+}
+
+static void put_dc_pct_x10(u8 *out, u32 cap, u32 *pos, u32 af_x1000) {
+    u32 denom = af_x1000 + 1000u;
+    u32 dc_x10 = mc_udiv32(1000000u + (denom >> 1), denom);
+    if (dc_x10 > 1000u) dc_x10 = 1000u;
+    mc_cli_put_fixed(out, cap, pos, dc_x10, 10u, 1u);
+    mc_buf_putc(out, cap, pos, '%');
+}
+
+static u32 split_csv(const u8 *s, u32 len, const u8 **parts, u32 *plens, u32 max_p) {
+    u32 cnt = 0u, cur = 0u;
+    while (cnt < max_p) {
+        u32 start = cur;
+        while (cur < len && s[cur] != ',') cur++;
+        parts[cnt] = s + start;
+        plens[cnt] = cur - start;
+        cnt++;
+        if (cur >= len) break;
+        cur++;
+    }
+    return cnt;
+}
+
+static bool parse_onoff(const u8 *a, u32 alen, u8 *out) {
+    while (alen > 0u && *a == ' ') { a++; alen--; }
+    while (alen > 0u && a[alen - 1u] == ' ') { alen--; }
+    if (mc_str_eq(a, alen, "on") || mc_str_eq(a, alen, "1")) { *out = 1u; return true; }
+    if (mc_str_eq(a, alen, "off") || mc_str_eq(a, alen, "0")) { *out = 0u; return true; }
+    return false;
+}
+
+/* ============================================================================
+ * Common Radio, Routing-Interval & Board FEM CLI (Repeater + Companion)
+ * ============================================================================ */
+u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
+                       const u8 *cmd, u32 len, u8 *resp, u32 cap) {
+    mc_cli_prefs_ensure_init();
+    CliPrefs *cp = &g_cli_prefs;
+    u32 pos = 0u;
+    u32 pfx;
+
+    /* get/set radio */
+    if (mc_str_eq(cmd, len, "get radio")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        put_freq_mhz(resp, cap, &pos, node->radio.freq_hz);
+        mc_buf_putc(resp, cap, &pos, ',');
+        mc_cli_put_fixed(resp, cap, &pos, node->radio.bw_hz, 1000u, 1u);
+        mc_buf_putc(resp, cap, &pos, ',');
+        mc_buf_put_u32(resp, cap, &pos, node->radio.sf);
+        mc_buf_putc(resp, cap, &pos, ',');
+        mc_buf_put_u32(resp, cap, &pos, node->radio.cr);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set radio ")) != 0u) {
+        const u8 *f[4];
+        u32 fl[4];
+        u32 nf = split_csv(cmd + pfx, len - pfx, f, fl, 4u);
+        u32 freq_hz = 0u, bw_hz = 0u, sf = 0u, cr = 0u;
+        if (nf < 4u ||
+            !mc_cli_parse_scaled(f[0], fl[0], 1000000u, &freq_hz) ||
+            !mc_cli_parse_scaled(f[1], fl[1], 1000u, &bw_hz) ||
+            !mc_cli_parse_u32(f[2], fl[2], &sf) ||
+            !mc_cli_parse_u32(f[3], fl[3], &cr) ||
+            freq_hz < 150000000u || freq_hz > 2500000000u ||
+            bw_hz < 7000u || bw_hz > 500000u ||
+            sf < 5u || sf > 12u || cr < 5u || cr > 8u) {
+            mc_buf_puts(resp, cap, &pos, "Error, invalid radio params");
+            return pos;
+        }
+        node->radio.freq_hz = freq_hz;
+        node->radio.bw_hz   = bw_hz;
+        node->radio.sf      = (u8)sf;
+        node->radio.cr      = (u8)cr;
+        node->flags        |= NODE_FLAG_RADIO_DIRTY;
+        mc_buf_puts(resp, cap, &pos, "OK - reboot to apply");
+        return pos;
+    }
+
+    /* tempradio <freq>,<bw>,<sf>,<cr>,<mins> (Repeater only) */
+    if (!is_comp && (pfx = mc_str_starts(cmd, len, "tempradio ")) != 0u) {
+        const u8 *f[5];
+        u32 fl[5];
+        u32 nf = split_csv(cmd + pfx, len - pfx, f, fl, 5u);
+        u32 freq_hz = 0u, bw_hz = 0u, sf = 0u, cr = 0u, mins = 0u;
+        if (nf < 5u ||
+            !mc_cli_parse_scaled(f[0], fl[0], 1000000u, &freq_hz) ||
+            !mc_cli_parse_scaled(f[1], fl[1], 1000u, &bw_hz) ||
+            !mc_cli_parse_u32(f[2], fl[2], &sf) ||
+            !mc_cli_parse_u32(f[3], fl[3], &cr) ||
+            !mc_cli_parse_u32(f[4], fl[4], &mins) ||
+            freq_hz < 150000000u || freq_hz > 2500000000u ||
+            bw_hz < 7000u || bw_hz > 500000u ||
+            sf < 5u || sf > 12u || cr < 5u || cr > 8u || mins == 0u) {
+            mc_buf_puts(resp, cap, &pos, "Error, invalid params");
+            return pos;
+        }
+        cp->temp_radio_freq_hz = freq_hz;
+        cp->temp_radio_bw_hz   = bw_hz;
+        cp->temp_radio_sf      = (u8)sf;
+        cp->temp_radio_cr      = (u8)cr;
+        cp->temp_radio_mins    = (mins > 0xFFFFu) ? 0xFFFFu : (u16)mins;
+        cp->temp_radio_state   = 1u;
+        cp->temp_radio_deadline_ms = 0u;
+        mc_buf_puts(resp, cap, &pos, "OK - temp params for ");
+        mc_buf_put_u32(resp, cap, &pos, mins);
+        mc_buf_puts(resp, cap, &pos, " mins");
+        return pos;
+    }
+
+    /* get/set freq (set freq is serial-only on repeater) */
+    if (mc_str_eq(cmd, len, "get freq")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        put_freq_mhz(resp, cap, &pos, node->radio.freq_hz);
+        return pos;
+    }
+    if (!is_comp && (pfx = mc_str_starts(cmd, len, "set freq ")) != 0u) {
+        if (!serial) {
+            mc_buf_puts(resp, cap, &pos, "unknown config: freq");
+            return pos;
+        }
+        u32 f = 0u;
+        if (!mc_cli_parse_scaled(cmd + pfx, len - pfx, 1000000u, &f) ||
+            f < 150000000u || f > 2500000000u) {
+            mc_buf_puts(resp, cap, &pos, "Err - out of range");
+            return pos;
+        }
+        node->radio.freq_hz = f;
+        node->flags        |= NODE_FLAG_RADIO_DIRTY;
+        mc_buf_puts(resp, cap, &pos, "OK - reboot to apply");
+        return pos;
+    }
+
+    /* get/set tx */
+    if (mc_str_eq(cmd, len, "get tx") || mc_str_starts(cmd, len, "get tx ") != 0u) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_i32(resp, cap, &pos, (i32)node->radio.tx_power);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set tx ")) != 0u) {
+        i32 tx = 0;
+        if (!mc_cli_parse_i32(cmd + pfx, len - pfx, &tx) || tx < -9 || tx > 22) {
+            mc_buf_puts(resp, cap, &pos, "Error: out of range");
+            return pos;
+        }
+        node->radio.tx_power = (i8)tx;
+        node->flags         |= NODE_FLAG_RADIO_DIRTY;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set af (0..9, supports decimals like 0.5) */
+    if (mc_str_eq(cmd, len, "get af")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_cli_put_fixed(resp, cap, &pos, cp->af_x1000, 1000u, 0u);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set af ")) != 0u) {
+        u32 af_x1000 = 0u;
+        if (!mc_cli_parse_scaled(cmd + pfx, len - pfx, 1000u, &af_x1000) || af_x1000 > 9000u) {
+            mc_buf_puts(resp, cap, &pos, "ERROR: af must be 0-9");
+            return pos;
+        }
+        cp->af_x1000  = af_x1000;
+        g_rptr_af     = mc_udiv32(af_x1000 + 500u, 1000u);
+        g_rptr_af_set = 1u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set dutycycle (1..100%) */
+    if (mc_str_eq(cmd, len, "get dutycycle")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        put_dc_pct_x10(resp, cap, &pos, cp->af_x1000);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set dutycycle ")) != 0u) {
+        u32 dc_x10 = 0u;
+        if (!mc_cli_parse_scaled(cmd + pfx, len - pfx, 10u, &dc_x10) ||
+            dc_x10 < 10u || dc_x10 > 1000u) {
+            mc_buf_puts(resp, cap, &pos, "ERROR: dutycycle must be 1-100");
+            return pos;
+        }
+        u32 af_x1000 = mc_udiv32(1000000u + (dc_x10 >> 1), dc_x10);
+        af_x1000 = (af_x1000 > 1000u) ? (af_x1000 - 1000u) : 0u;
+        cp->af_x1000  = af_x1000;
+        g_rptr_af     = mc_udiv32(af_x1000 + 500u, 1000u);
+        g_rptr_af_set = 1u;
+        mc_buf_puts(resp, cap, &pos, "OK - ");
+        put_dc_pct_x10(resp, cap, &pos, cp->af_x1000);
+        return pos;
+    }
+
+    /* get/set int.thresh */
+    if (mc_str_eq(cmd, len, "get int.thresh")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, cp->int_thresh);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set int.thresh ")) != 0u) {
+        u32 v = 0u;
+        if (!mc_cli_parse_u32(cmd + pfx, len - pfx, &v)) v = 0u;
+        cp->int_thresh = (u8)v;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set cad */
+    if (mc_str_eq(cmd, len, "get cad")) {
+        mc_buf_puts(resp, cap, &pos, cp->cad_enabled ? "> on" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set cad ")) != 0u) {
+        cp->cad_enabled = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set radio.rxgain */
+    if (mc_str_eq(cmd, len, "get radio.rxgain")) {
+        mc_buf_puts(resp, cap, &pos, cp->rx_boosted_gain ? "> on" : "> off");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set radio.rxgain ")) != 0u) {
+        cp->rx_boosted_gain = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set radio.fem.rxgain (Heltec V4 & T096 have controllable FEM LNA) */
+    if (mc_str_eq(cmd, len, "get radio.fem.rxgain")) {
+        bool has_fem = (node->board_id == BOARD_HELTEC_V4 || node->board_id == BOARD_T096);
+        if (!has_fem) {
+            mc_buf_puts(resp, cap, &pos, "Error: unsupported");
+        } else {
+            mc_buf_puts(resp, cap, &pos, cp->fem_rxgain ? "> on" : "> off");
+        }
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set radio.fem.rxgain ")) != 0u) {
+        bool has_fem = (node->board_id == BOARD_HELTEC_V4 || node->board_id == BOARD_T096);
+        if (!has_fem) {
+            mc_buf_puts(resp, cap, &pos, "Error: unsupported");
+            return pos;
+        }
+        u8 on = 0u;
+        if (!parse_onoff(cmd + pfx, len - pfx, &on)) {
+            mc_buf_puts(resp, cap, &pos, "Error: state must be on or off");
+            return pos;
+        }
+        cp->fem_rxgain = on;
+        mc_buf_puts(resp, cap, &pos, on ? "OK - LoRa FEM RX gain on" : "OK - LoRa FEM RX gain off");
+        return pos;
+    }
+
+    /* get/set radio.fem.txgain */
+    if (mc_str_eq(cmd, len, "get radio.fem.txgain")) {
+        mc_buf_puts(resp, cap, &pos, "Error: unsupported");
+        return pos;
+    }
+    if (mc_str_starts(cmd, len, "set radio.fem.txgain ") != 0u) {
+        mc_buf_puts(resp, cap, &pos, "Error: unsupported");
+        return pos;
+    }
+
+    /* get/set rxdelay (0..20) */
+    if (mc_str_eq(cmd, len, "get rxdelay")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_cli_put_fixed(resp, cap, &pos, cp->rx_delay_x1000, 1000u, 1u);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set rxdelay ")) != 0u) {
+        u32 v = 0u;
+        if (!mc_cli_parse_scaled(cmd + pfx, len - pfx, 1000u, &v) || v > 20000u) {
+            mc_buf_puts(resp, cap, &pos, "Error, must be 0-20");
+            return pos;
+        }
+        cp->rx_delay_x1000 = (u16)v;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set txdelay (0..2) */
+    if (mc_str_eq(cmd, len, "get txdelay")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_cli_put_fixed(resp, cap, &pos, cp->tx_delay_x1000, 1000u, 1u);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set txdelay ")) != 0u) {
+        u32 v = 0u;
+        if (!mc_cli_parse_scaled(cmd + pfx, len - pfx, 1000u, &v) || v > 2000u) {
+            mc_buf_puts(resp, cap, &pos, "Error, must be 0-2");
+            return pos;
+        }
+        cp->tx_delay_x1000 = (u16)v;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set direct.txdelay (0..2) */
+    if (mc_str_eq(cmd, len, "get direct.txdelay")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_cli_put_fixed(resp, cap, &pos, cp->direct_tx_delay_x1000, 1000u, 1u);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set direct.txdelay ")) != 0u) {
+        u32 v = 0u;
+        if (!mc_cli_parse_scaled(cmd + pfx, len - pfx, 1000u, &v) || v > 2000u) {
+            mc_buf_puts(resp, cap, &pos, "Error, must be 0-2");
+            return pos;
+        }
+        cp->direct_tx_delay_x1000 = (u16)v;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set agc.reset.interval (0..1020s, rounded down to multiple of 4) */
+    if (mc_str_eq(cmd, len, "get agc.reset.interval")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, cp->agc_reset_s);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set agc.reset.interval ")) != 0u) {
+        i32 secs = 0;
+        if (!mc_cli_parse_i32(cmd + pfx, len - pfx, &secs) || secs < 0) secs = 0;
+        if (secs > 1020) secs = 1020;
+        u32 rounded = ((u32)secs) & ~3u;
+        cp->agc_reset_s = (u16)rounded;
+        mc_buf_puts(resp, cap, &pos, "OK - interval rounded to ");
+        mc_buf_put_u32(resp, cap, &pos, rounded);
+        return pos;
+    }
+
+    /* get/set multi.acks (0|1) */
+    if (mc_str_eq(cmd, len, "get multi.acks")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, cp->multi_acks);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set multi.acks ")) != 0u) {
+        u32 v = 0u;
+        (void)mc_cli_parse_u32(cmd + pfx, len - pfx, &v);
+        cp->multi_acks = (v > 0u) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set advert.interval (0 or 60..240 minutes, stored as mins/2) */
+    if (mc_str_eq(cmd, len, "get advert.interval")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, (u32)cp->advert_interval_2m * 2u);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set advert.interval ")) != 0u) {
+        u32 mins = 0u;
+        if (!mc_cli_parse_u32(cmd + pfx, len - pfx, &mins) ||
+            (mins > 0u && mins < 60u) || mins > 240u) {
+            mc_buf_puts(resp, cap, &pos, "Error: interval range is 60-240 minutes");
+            return pos;
+        }
+        cp->advert_interval_2m = (u8)(mins >> 1);
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set flood.advert.interval (0 or 3..168 hours) */
+    if (mc_str_eq(cmd, len, "get flood.advert.interval")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, cp->flood_advert_interval);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set flood.advert.interval ")) != 0u) {
+        u32 hrs = 0u;
+        if (!mc_cli_parse_u32(cmd + pfx, len - pfx, &hrs) ||
+            (hrs > 0u && hrs < 3u) || hrs > 168u) {
+            mc_buf_puts(resp, cap, &pos, "Error: interval range is 3-168 hours");
+            return pos;
+        }
+        cp->flood_advert_interval = (u8)hrs;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set dyncr (Repeater) */
+    if (!is_comp && mc_str_eq(cmd, len, "get dyncr")) {
+        mc_buf_puts(resp, cap, &pos, cp->dyncr ? "> on" : "> off");
+        return pos;
+    }
+    if (!is_comp && (pfx = mc_str_starts(cmd, len, "set dyncr ")) != 0u) {
+        cp->dyncr = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, cp->dyncr ? "OK - dynamic coding rate on" : "OK - dynamic coding rate off");
+        return pos;
+    }
+
+    /* get extra.sf */
+    if (!is_comp && mc_str_eq(cmd, len, "get extra.sf")) {
+        mc_buf_puts(resp, cap, &pos, "No extra SF configured");
+        return pos;
+    }
+
+    return 0u;
+}
+
+/* ============================================================================
+ * Extended GPS CLI (gps advert / setloc / diag / interval)
+ * ============================================================================ */
+u32 mc_cli_gps_ext(NodeState *node, u32 is_comp,
+                   const u8 *cmd, u32 len, u8 *resp, u32 cap) {
+    mc_cli_prefs_ensure_init();
+    CliPrefs *cp = &g_cli_prefs;
+    u32 pos = 0u;
+    u32 pfx;
+
+    /* gps advert [none|share|prefs] */
+    if (mc_str_eq(cmd, len, "gps advert")) {
+        const char *s = (node->advert_loc_policy == ADVERT_LOC_NONE)  ? "> none"
+                      : (node->advert_loc_policy == ADVERT_LOC_SHARE) ? "> share"
+                                                                      : "> prefs";
+        mc_buf_puts(resp, cap, &pos, s);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "gps advert ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        if (mc_str_eq(a, alen, "none"))       node->advert_loc_policy = ADVERT_LOC_NONE;
+        else if (mc_str_eq(a, alen, "share")) node->advert_loc_policy = ADVERT_LOC_SHARE;
+        else if (mc_str_eq(a, alen, "prefs")) node->advert_loc_policy = ADVERT_LOC_PREFS;
+        else {
+            mc_buf_puts(resp, cap, &pos, "error");
+            return pos;
+        }
+        mc_buf_puts(resp, cap, &pos, "ok");
+        return pos;
+    }
+
+    /* gps setloc */
+    if (mc_str_eq(cmd, len, "gps setloc")) {
+        u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
+        if (gv && *gv) {
+            mc_buf_puts(resp, cap, &pos, "ok");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "no fix");
+        }
+        return pos;
+    }
+
+    /* gps diag */
+    if (mc_str_eq(cmd, len, "gps diag")) {
+        u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
+        mc_buf_puts(resp, cap, &pos, "req:");
+        mc_buf_putc(resp, cap, &pos, g_gps_cli_cfg.enabled ? '1' : '0');
+        mc_buf_puts(resp, cap, &pos, " fix:");
+        mc_buf_putc(resp, cap, &pos, (gv && *gv) ? '1' : '0');
+        mc_buf_puts(resp, cap, &pos, " sats:0");
+        return pos;
+    }
+
+    /* gps interval [1..24] (meshcore-rs periodic GPS) */
+    if (!is_comp && mc_str_eq(cmd, len, "gps interval")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, cp->gps_interval_h);
+        mc_buf_puts(resp, cap, &pos, " h");
+        return pos;
+    }
+    if (!is_comp && (pfx = mc_str_starts(cmd, len, "gps interval ")) != 0u) {
+        u32 hrs = 0u;
+        if (!mc_cli_parse_u32(cmd + pfx, len - pfx, &hrs) || hrs < 1u || hrs > 24u) {
+            mc_buf_puts(resp, cap, &pos, "Error: GPS interval must be 1-24 hours");
+            return pos;
+        }
+        cp->gps_interval_h = (u8)hrs;
+        mc_buf_puts(resp, cap, &pos, "OK - ");
+        mc_buf_put_u32(resp, cap, &pos, hrs);
+        mc_buf_puts(resp, cap, &pos, " h");
+        return pos;
+    }
+
+    return 0u;
+}
+
+/* ============================================================================
+ * Extended Sensor CLI (sensor add / del / get / set)
+ * ============================================================================ */
+static u32 first_tok_len(const char *s) {
+    u32 n = 0u;
+    while (s[n] != '\0' && s[n] != ' ') n++;
+    return n;
+}
+
+u32 mc_cli_sensor_ext(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap) {
+    (void)node;
+    mc_cli_prefs_ensure_init();
+    CliPrefs *cp = &g_cli_prefs;
+    u32 pos = 0u;
+    u32 pfx;
+
+    if (mc_str_eq(cmd, len, "sensor list")) {
+        if (cp->sensor_desc_cnt == 0u) {
+            mc_buf_puts(resp, cap, &pos, "(none)");
+            return pos;
+        }
+        for (u32 i = 0u; i < cp->sensor_desc_cnt; i++) {
+            if (i > 0u) mc_buf_putc(resp, cap, &pos, '\n');
+            mc_buf_puts(resp, cap, &pos, cp->sensor_descs[i]);
+        }
+        return pos;
+    }
+
+    if ((pfx = mc_str_starts(cmd, len, "sensor add ")) != 0u) {
+        const u8 *line = cmd + pfx;
+        u32 llen = len - pfx;
+        if (llen == 0u || llen >= 96u) {
+            mc_buf_puts(resp, cap, &pos, "err: bad descriptor");
+            return pos;
+        }
+        u32 name_len = 0u;
+        while (name_len < llen && line[name_len] != ' ') name_len++;
+        if (name_len == 0u || name_len >= llen) {
+            mc_buf_puts(resp, cap, &pos, "err: bad descriptor");
+            return pos;
+        }
+        /* Replace existing descriptor with same name, or append up to 8 */
+        u32 slot = cp->sensor_desc_cnt;
+        for (u32 i = 0u; i < cp->sensor_desc_cnt; i++) {
+            u32 el = first_tok_len(cp->sensor_descs[i]);
+            if (el == name_len && memcmp(cp->sensor_descs[i], line, name_len) == 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot >= 8u) {
+            mc_buf_puts(resp, cap, &pos, "err: too many sensors");
+            return pos;
+        }
+        memcpy(cp->sensor_descs[slot], line, llen);
+        cp->sensor_descs[slot][llen] = '\0';
+        if (slot == cp->sensor_desc_cnt) cp->sensor_desc_cnt++;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    if ((pfx = mc_str_starts(cmd, len, "sensor del ")) != 0u) {
+        const u8 *nm = cmd + pfx;
+        u32 nlen = len - pfx;
+        for (u32 i = 0u; i < cp->sensor_desc_cnt; i++) {
+            u32 el = first_tok_len(cp->sensor_descs[i]);
+            if (el == nlen && memcmp(cp->sensor_descs[i], nm, nlen) == 0) {
+                for (u32 j = i; j + 1u < cp->sensor_desc_cnt; j++) {
+                    memcpy(cp->sensor_descs[j], cp->sensor_descs[j + 1u], 96u);
+                }
+                cp->sensor_desc_cnt--;
+                mc_buf_puts(resp, cap, &pos, "OK");
+                return pos;
+            }
+        }
+        mc_buf_puts(resp, cap, &pos, "not found");
+        return pos;
+    }
+
+    if (mc_str_starts(cmd, len, "sensor get ") != 0u) {
+        mc_buf_puts(resp, cap, &pos, "null");
+        return pos;
+    }
+
+    if (mc_str_starts(cmd, len, "sensor set ") != 0u) {
+        mc_buf_puts(resp, cap, &pos, "can't find custom var");
+        return pos;
+    }
+
+    return 0u;
+}
+
+/* ============================================================================
+ * Runtime Helpers: tempradio FSM & discover.neighbors Packet Builder
+ * ============================================================================ */
+u32 mc_cli_tempradio_tick(NodeState *node, u32 now_ms) {
+    CliPrefs *cp = &g_cli_prefs;
+    if (!node || cp->temp_radio_state == 0u) return 0u;
+
+    if (cp->temp_radio_state == 1u) {
+        if (cp->temp_radio_deadline_ms == 0u) {
+            cp->temp_radio_deadline_ms = now_ms + 2000u;
+            if (cp->temp_radio_deadline_ms == 0u) cp->temp_radio_deadline_ms = 1u;
+            return 0u;
+        }
+        if ((i32)(now_ms - cp->temp_radio_deadline_ms) < 0) return 0u;
+
+        /* Save original radio params and apply temporary ones */
+        cp->saved_radio        = node->radio;
+        node->radio.freq_hz    = cp->temp_radio_freq_hz;
+        node->radio.bw_hz      = cp->temp_radio_bw_hz;
+        node->radio.sf         = cp->temp_radio_sf;
+        node->radio.cr         = cp->temp_radio_cr;
+        node->radio.preamble_len = (cp->temp_radio_sf <= 8u) ? 32u : 16u;
+        node->flags           |= NODE_FLAG_RADIO_DIRTY;
+
+        u32 dur_ms = (u32)cp->temp_radio_mins * 60000u;
+        cp->temp_radio_deadline_ms = now_ms + dur_ms;
+        cp->temp_radio_state       = 2u;
+        return 1u; /* applied */
+    }
+
+    if (cp->temp_radio_state == 2u) {
+        if ((i32)(now_ms - cp->temp_radio_deadline_ms) < 0) return 0u;
+
+        /* Revert to saved radio params */
+        node->radio          = cp->saved_radio;
+        node->flags         |= NODE_FLAG_RADIO_DIRTY;
+        cp->temp_radio_state = 0u;
+        cp->temp_radio_deadline_ms = 0u;
+        return 2u; /* reverted */
+    }
+
+    return 0u;
+}
+
+u32 mc_cli_build_discover_pkt(const NodeState *node, u32 tag, Packet *out_pkt) {
+    if (!node || !out_pkt) return 0u;
+    memset(out_pkt, 0, sizeof(*out_pkt));
+    out_pkt->header      = (u8)((MC_PT_CONTROL << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    out_pkt->path_len    = 0u;
+    out_pkt->payload[0]  = 0x80u; /* CTL_TYPE_NODE_DISCOVER_REQ, prefix_only = 0 */
+    out_pkt->payload[1]  = (u8)(1u << MC_ADV_TYPE_REPEATER);
+    mc_wr_le32(&out_pkt->payload[2], tag);
+    mc_wr_le32(&out_pkt->payload[6], 0u);
+    out_pkt->payload_len = 10u;
+    return 1u;
+}

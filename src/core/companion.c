@@ -202,10 +202,40 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
     }
 
     u32 pfx;
+    u32 r;
+    mc_cli_prefs_ensure_init();
     if (mc_str_eq(s, n, "ver")) {
         put_cstr(w, k_cmp_fw);
     } else if (mc_str_eq(s, n, "board")) {
         put_cstr(w, k_cmp_mfr);
+    } else if (mc_str_eq(s, n, "sensor scan")) {
+        put_cstr(w, "> no i2c sensors");
+    } else if (mc_str_eq(s, n, "log")) {
+        put_cstr(w, "boot: ok");
+    } else if (mc_str_eq(s, n, "get rtpath")) {
+        put_cstr(w, g_cli_prefs.rtpath ? "> on" : "> off");
+    } else if ((pfx = mc_str_starts(s, n, "set rtpath ")) != 0u) {
+        g_cli_prefs.rtpath = (mc_str_starts(s + pfx, n - pfx, "on") != 0u) ? 1u : 0u;
+        put_cstr(w, "OK");
+    } else if ((pfx = mc_str_starts(s, n, "set pin ")) != 0u) {
+        u32 pin = 0u;
+        if (mc_cli_parse_u32(s + pfx, n - pfx, &pin) &&
+            (pin == 0u || (pin >= 100000u && pin <= 999999u))) {
+            g_cli_prefs.ble_pin = pin;
+            g_comp_ble_pin      = pin;
+            g_comp_pin_dirty    = 1u;
+            g_cli_prefs.prefs_dirty = 1u;
+            put_cstr(w, "> pin is now ");
+            u32 hi = 0u, lo = 0u;
+            hi = mc_udivmod32(pin, 1000u, &lo);
+            u32 p2 = 0u;
+            u8 d6[6];
+            mc_buf_put_3dig(d6, 6u, &p2, hi);
+            mc_buf_put_3dig(d6, 6u, &p2, lo);
+            for (u32 k = 0u; k < 6u; k++) cmp_put8(w, d6[k]);
+        } else {
+            put_cstr(w, "Error, the PIN is 0 or 6 digits");
+        }
     } else if (mc_str_eq(s, n, "get flood.guard")) {
         put_cstr(w, g_comp_fg_en ? "> on" : "> off");
     } else if ((pfx = mc_str_starts(s, n, "set flood.guard ")) != 0u) {
@@ -290,12 +320,29 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         } else {
             put_cstr(w, "Error, must be 0,1, or 2");
         }
+    } else if (w->pos < w->cap && (r = mc_cli_radio_prefs(node, 1u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
+        w->pos += r;
+    } else if (w->pos < w->cap && (r = mc_cli_wifi_mqtt_cmd(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
+        w->pos += r;
+    } else if (w->pos < w->cap && (r = mc_cli_fw_ota_cmd(node, 1u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
+        w->pos += r;
+    } else if (w->pos < w->cap && (r = mc_cli_gps_ext(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
+        w->pos += r;
     } else if (mc_v119_cli_ext && w->pos < w->cap) {
-        u32 r = mc_v119_cli_ext(node, s, n, w->buf + w->pos, w->cap - w->pos);
+        r = mc_v119_cli_ext(node, s, n, w->buf + w->pos, w->cap - w->pos);
         if (r > 0u) w->pos += r;
-        else put_cstr(w, "OK");
+        else put_cstr(w, "Unknown command");
     } else {
-        put_cstr(w, "OK");
+        put_cstr(w, "Unknown command");
+    }
+    if (mc_str_starts(s, n, "set ") || mc_str_starts(s, n, "gps ")) {
+        const u8 *rb = w->buf + 1u;
+        u32 rl = (w->pos > 1u) ? (w->pos - 1u) : 0u;
+        if (rl >= 3u && rb[2] == '|') { rb += 3u; rl -= 3u; }
+        if (rl > 0u && !mc_str_starts(rb, rl, "Err") && !mc_str_starts(rb, rl, "err") &&
+            !mc_str_starts(rb, rl, "Unknown") && !mc_str_starts(rb, rl, "??")) {
+            g_cli_prefs.prefs_dirty = 1u;
+        }
     }
     return wrap_frame(out_frame, w->pos);
 }
