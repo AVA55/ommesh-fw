@@ -363,3 +363,10 @@ u32 lr2021_cad(void) {
     lr2021_set_rx();
     return ((irq & LR_IRQ_CAD_DONE) && !(irq & LR_IRQ_CAD_DETECTED)) ? 0u : 1u;
 }
+
+u32 lr2021_sleep(void) {
+    (void)lr_standby();
+    (void)lr_clear_irq(0xFFFFFFFFu);
+    u8 cfg = 0x00u; /* cold sleep, no retention, no RTC wake */
+    return lr_write(LR2021_CMD_SET_SLEEP, &cfg, 1u);
+}

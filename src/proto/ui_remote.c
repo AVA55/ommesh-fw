@@ -99,6 +99,8 @@ u32 mc_ui_format_state(const NodeState *node, u8 *out, u32 cap) {
         put_u(out, cap, &pos, snap.page);
         put_s(out, cap, &pos, "/");
         put_u(out, cap, &pos, snap.page_cnt);
+    } else if (snap.page == UI_PAGE_POWEROFF) {
+        put_s(out, cap, &pos, "POWEROFF");
     } else if (snap.page == UI_PAGE_OTA_PROMPT) {
         put_s(out, cap, &pos, "OTA_PROMPT");
     } else if (snap.page == UI_PAGE_BLE_PIN) {

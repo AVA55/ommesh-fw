@@ -11,7 +11,15 @@
     .equ GPIO_OUTSET,           0x508
     .equ GPIO_OUTCLR,           0x50C
     .equ GPIO_IN,               0x510
+    .equ GPIO_LATCH,            0x520
     .equ GPIO_PIN_CNF,          0x700
+
+    .equ NRF_POWER_BASE,        0x40000000
+    .equ POWER_SYSTEMOFF,       0x500
+    .equ NRF_RTC1_BASE_GP,      0x40011000
+    .equ NRF_USBD_BASE_GP,      0x40027000
+    .equ USBD_ENABLE_OFF,       0x500
+    .equ USBD_USBPULLUP_OFF,    0x504
 
     .equ NRF_SPIM2_BASE,        0x40023000
     .equ SPIM_TASKS_START,      0x010
@@ -39,6 +47,7 @@
     .equ NVIC_IPR_GPIOTE,       0xE000E406  /* IRQ 6 priority byte (P6 = 0xC0, SoftDevice-safe) */
     .equ GPIOTE_IRQ_BIT,        (1 << 6)
 
+    .equ BCFG_BOARD_ID_GP,      0
     .equ BCFG_RADIO_SCK,        4
     .equ BCFG_RADIO_MOSI,       5
     .equ BCFG_RADIO_MISO,       6
@@ -47,11 +56,18 @@
     .equ BCFG_RADIO_DIO1,       9
     .equ BCFG_RADIO_BUSY,       10
     .equ BCFG_RADIO_RXEN,       11
+    .equ BCFG_RADIO_PWR,        12
+    .equ BCFG_TCXO_PWR,         13
+    .equ BCFG_FEM_PWR,          14
     .equ BCFG_FEM_CSD,          15
     .equ BCFG_FEM_CTX,          16
+    .equ BCFG_VEXT_PIN,         17
     .equ BCFG_LED_PIN,          18
     .equ BCFG_LED_ACT_LOW,      19
     .equ BCFG_BTN_PIN,          20
+    .equ BCFG_BATT_EN,          22
+
+    .weak g_nrf_sim_flash_ptr
 
     .bss
     .align 2
@@ -275,6 +291,133 @@ hal_btn_wake_arm:
     dsb
 2:  pop     {r4, pc}
     .size hal_btn_wake_arm, . - hal_btn_wake_arm
+
+/* ----------------------------------------------------------------------------
+ * void hal_power_off(void)
+ * Cuts all board peripheral rails, disarms DIO1 SENSE, waits for BTN release,
+ * arms BTN SENSE=Low wake, and enters nRF52840 System OFF (~0.5 uA).
+ * No-op under QEMU simulation (g_nrf_sim_flash_ptr != 0).
+ * Register map: r4=board_config, r5=btn_pin, r6=loop_cnt
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_power_off, "ax", %progbits
+    .global hal_power_off
+    .type hal_power_off, %function
+    .thumb_func
+hal_power_off:
+    push    {r4-r6, lr}
+    ldr     r0, =g_nrf_sim_flash_ptr
+    cmp     r0, #0
+    beq     1f
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lpwr_ret
+1:
+    ldr     r4, =board_config
+
+    /* 1. Disable SPIM2 and clear DIO1 SENSE so radio cannot wake System OFF */
+    ldr     r0, =NRF_SPIM2_BASE
+    movs    r1, #0
+    str     r1, [r0, #SPIM_ENABLE]
+    ldrb    r0, [r4, #BCFG_RADIO_DIO1]
+    bl      _gpio_resolve
+    cmp     r1, #0
+    beq     2f
+    add     r0, r1, #GPIO_PIN_CNF
+    movs    r3, #2                  /* INPUT=Disconnect, SENSE=Disabled */
+    str     r3, [r0, r2, lsl #2]
+2:
+    /* 2. Turn off LEDs and all board peripheral power rails */
+    movs    r0, #0
+    bl      hal_led_set
+    ldrb    r0, [r4, #BCFG_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_FEM_CSD];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_FEM_CTX];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_FEM_PWR];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_TCXO_PWR];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_RADIO_PWR];  movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_VEXT_PIN];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_BATT_EN];    movs r1, #0; bl hal_gpio_write
+
+    /* T-Echo extra pins: RGB LEDs P0.13/14/15 off (high), GPS P1.02/05 & BL P1.11 off (low) */
+    ldrb    r0, [r4, #BCFG_BOARD_ID_GP]
+    cmp     r0, #BOARD_TECHO
+    bne     3f
+    movs    r0, #13;        movs r1, #1; bl hal_gpio_write
+    movs    r0, #14;        movs r1, #1; bl hal_gpio_write
+    movs    r0, #15;        movs r1, #1; bl hal_gpio_write
+    movs    r0, #(32 + 2);  movs r1, #0; bl hal_gpio_write
+    movs    r0, #(32 + 5);  movs r1, #0; bl hal_gpio_write
+    movs    r0, #(32 + 11); movs r1, #0; bl hal_gpio_write
+3:
+    /* 3. Wait until user releases BTN (HIGH), bounded to 5s, + 80ms debounce */
+    ldrb    r5, [r4, #BCFG_BTN_PIN]
+    cmp     r5, #0xFF
+    beq     5f
+    movw    r6, #500
+4:  bl      hal_wdt_feed
+    mov     r0, r5
+    bl      hal_gpio_read
+    cmp     r0, #0
+    bne     41f
+    movs    r0, #10
+    bl      hal_delay_ms
+    subs    r6, r6, #1
+    bne     4b
+41: movs    r0, #80
+    bl      hal_delay_ms
+    bl      hal_wdt_feed
+5:
+    /* 4. Stop RTC1 and drop USB pull-up before System OFF */
+    ldr     r0, =NRF_RTC1_BASE_GP
+    movs    r1, #1
+    str     r1, [r0, #0x004]        /* TASKS_STOP */
+    ldr     r0, =NRF_USBD_BASE_GP
+    movs    r1, #0
+    str     r1, [r0, #USBD_USBPULLUP_OFF]
+    str     r1, [r0, #USBD_ENABLE_OFF]
+
+    /* 5. Clear GPIO LATCH & GPIOTE EVENTS_PORT, then arm BTN SENSE=Low */
+    ldr     r0, =NRF_P0_BASE
+    mvn     r1, #0
+    str     r1, [r0, #GPIO_LATCH]
+    ldr     r0, =NRF_P1_BASE
+    str     r1, [r0, #GPIO_LATCH]
+
+    mov     r0, r5
+    bl      _gpio_resolve
+    cmp     r1, #0
+    beq     6f
+    add     r0, r1, #GPIO_PIN_CNF
+    ldr     r3, =0x0003000C         /* DIR=In, INPUT=Connect, PULL=Pullup, SENSE=Low */
+    str     r3, [r0, r2, lsl #2]
+6:  ldr     r0, =NRF_GPIOTE_BASE
+    movs    r1, #0
+    str     r1, [r0, #GPIOTE_EVENTS_PORT]
+    dsb
+
+    /* 6. Enter nRF52840 System OFF (wakes via hardware reset on BTN press) */
+    ldr     r0, =NRF_POWER_BASE
+    movs    r1, #1
+    str     r1, [r0, #POWER_SYSTEMOFF]
+    dsb
+
+    /* Fallback loop for SWD Emulated System OFF: reboot on next BTN press */
+7:  wfe
+    cmp     r5, #0xFF
+    beq     7b
+    mov     r0, r5
+    bl      hal_gpio_read
+    cmp     r0, #0
+    bne     7b
+    bl      hal_reboot
+    b       7b
+
+.Lpwr_ret:
+    pop     {r4-r6, pc}
+    .ltorg
+    .size hal_power_off, . - hal_power_off
+
+    .text
 
 
 /* ----------------------------------------------------------------------------

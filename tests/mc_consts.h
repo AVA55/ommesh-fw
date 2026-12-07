@@ -574,6 +574,7 @@
 #define UI_PAGE_OTA_STATUS               (7)
 #define UI_PAGE_BLE_PIN                  (8)
 #define UI_PAGE_OTA_PROMPT               (9)
+#define UI_PAGE_POWEROFF                 (10)
 #define UI_ACTION_OTA_ACCEPT             (0x81)
 #define UI_ACTION_OTA_REJECT             (0x82)
 #define UI_HOME_AFTER_MS                 (60000)

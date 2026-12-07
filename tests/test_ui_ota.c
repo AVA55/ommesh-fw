@@ -425,6 +425,38 @@ int test_main(void) {
 
     t_pass("ui_comp_home_vertical_big_clock_and_4digit_unread");
 
+    /* 8. Home Screen Long-Press Power-Off (Companion + Repeater + UI_PAGE_POWEROFF on all 5 surfaces) */
+    reset_all();
+    ui_set_mode(t_ui, 0); /* AUTO */
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    ui_set_page(t_ui, 0);
+    /* Holding while screen is dark (expired lit_until) must only wake, NOT power off */
+    CHECK_EQ(ui_call_btn(t_ui, 3, MC_ADV_TYPE_CHAT, 70000), 0u, "home_hold_dark_wakes_only");
+    /* Holding while screen is lit on Home returns action 1 (poweroff) */
+    CHECK_EQ(ui_call_btn(t_ui, 3, MC_ADV_TYPE_CHAT, 70500), 1u, "comp_home_hold_poweroff_act1");
+
+    reset_all();
+    ui_set_mode(t_ui, 1); /* MANUAL lit */
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_REPEATER);
+    ui_set_page(t_ui, 0);
+    CHECK_EQ(ui_call_btn(t_ui, 3, MC_ADV_TYPE_REPEATER, 1000), 1u, "rptr_home_hold_poweroff_act1");
+
+    /* Setting NODE_FLAG_POWEROFF auto-wakes even from UI_MODE_OFF & renders distinct screen on all 5 surfaces */
+    reset_all();
+    ui_set_mode(t_ui, 2); /* UI_MODE_OFF */
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    ui_set_page(t_ui, 0);
+    CHECK_EQ(ui_call_render(t_ui, t_node, 5000, t_fb1), 0u, "poweroff_pre_mode_off_dark");
+    wr_le16(t_node + NODE_OFF_FLAGS, NODE_FLAG_POWEROFF);
+    CHECK(ui_call_render(t_ui, t_node, 5000, t_fb1) != 0u, "poweroff_autowake_oled");
+    CHECK(t_popcount_buf(t_fb1, 1024) >= 120u, "poweroff_oled_pixels");
+    for (u32 m = 0; m < 5u; m++) {
+        CHECK(ui_call_surface(t_ui, t_node, 5000, t_surf, m) != 0u, "poweroff_all_5_surfaces");
+    }
+    wr_le16(t_node + NODE_OFF_FLAGS, 0u);
+    CHECK_EQ(ui_call_render(t_ui, t_node, 5000, t_fb2), 0u, "poweroff_cleared_back_to_off");
+    t_pass("ui_home_long_press_and_poweroff_screen");
+
     t_puts("=== ALL UI + OTA TESTS PASSED ===\n");
     return 0;
 }

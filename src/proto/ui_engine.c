@@ -445,6 +445,11 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
     char b1[48], b2[48];
 
     /* --- Modal screens --- */
+    if (page == UI_PAGE_POWEROFF) {
+        ui_cv_center_col(ctx, 64, 24, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB.", 1);
+        ui_cv_center_col(ctx, 64, 40, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC. \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD0\xBA\xD0\xBB.", 1);
+        return;
+    }
     if (page == UI_PAGE_OTA_PROMPT) {
         u32 done = 0, total = 0;
         const char *ver = NULL;
@@ -650,6 +655,11 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                              u32 page, u32 ota_state, u32 unread) {
     char b1[48], b2[48];
 
+    if (page == UI_PAGE_POWEROFF) {
+        ui_cv_center_col(ctx, 80, 31, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB.", ctx->acc);
+        ui_cv_center_col(ctx, 80, 49, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC. \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD0\xBA\xD0\xBB.", ctx->dim);
+        return;
+    }
     if (page == UI_PAGE_OTA_PROMPT) {
         u32 done = 0, total = 0;
         const char *ver = NULL;
@@ -849,6 +859,13 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
     i32 H = (i32)ctx->h;
     u32 sq = (H >= 170);
 
+    if (page == UI_PAGE_POWEROFF) {
+        ctx->scale = 2;
+        ui_cv_center_col(ctx, W >> 1, sq ? 84 : 56, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB.", ctx->acc);
+        ctx->scale = 1;
+        ui_cv_center_col(ctx, W >> 1, sq ? 116 : 84, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC. \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD0\xBA\xD0\xBB.", ctx->dim);
+        return;
+    }
     if (page == UI_PAGE_OTA_PROMPT) {
         u32 done = 0, total = 0;
         const char *ver = NULL;
@@ -1194,10 +1211,11 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         memset(buf, 0xFF, band_rows * ctx.stride);
     }
 
-    /* Check screen lit state (BLE PIN or OTA auto-wakes) */
+    /* Check screen lit state (Power-Off, BLE PIN or OTA auto-wakes) */
+    u32 pwroff = (node->flags & NODE_FLAG_POWEROFF) ? 1u : 0u;
     const u32 *pin_act_p = (const u32 *)mc_weak_ptr((void *)&g_ui_ble_pin_active);
     u32 pin_act = pin_act_p ? *pin_act_p : 0u;
-    if (!pin_act && ota_state == OTA_UI_IDLE) {
+    if (!pwroff && !pin_act && ota_state == OTA_UI_IDLE) {
         u8 smode = ui_get_mode(ui);
         if (smode == UI_MODE_OFF) return 0;
         if (smode == UI_MODE_MANUAL) {
@@ -1225,7 +1243,9 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
     u32 is_comp = (node->role == MC_ADV_TYPE_CHAT) ? 1u : 0u;
     u32 pcnt = is_comp ? UI_COMP_PAGES : UI_RPTR_PAGES;
 
-    if (pin_act) {
+    if (pwroff) {
+        page = UI_PAGE_POWEROFF;
+    } else if (pin_act) {
         page = UI_PAGE_BLE_PIN;
     } else if (ota_state == OTA_UI_PROMPT) {
         page = UI_PAGE_OTA_PROMPT;
@@ -1261,6 +1281,8 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         ctx.acc = is_comp ? COL_TFT_COMP : COL_TFT_RPTR;
         if (page == UI_PAGE_OTA_STATUS || page == UI_PAGE_OTA_PROMPT) {
             ctx.acc = (ota_state == OTA_UI_ERROR) ? COL_TFT_RED : COL_TFT_AMBER;
+        } else if (page == UI_PAGE_POWEROFF) {
+            ctx.acc = COL_TFT_RED;
         }
         ui_cv_fill_rect(&ctx, 0, 0, ctx.w, ctx.h, COL_TFT_BG);
     } else {
@@ -1390,12 +1412,13 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
 
     u32 page = 0u;
     u32 on = 1u;
+    u32 pwroff = (nd && (nd->flags & NODE_FLAG_POWEROFF)) ? 1u : 0u;
     if (ui) {
         out->has_st  = 1u;
         out->ui_mode = ui_get_mode(ui);
         out->unread  = ui_get_unread(ui);
         page         = ui_get_page(ui);
-        if (!pin_act && ota_st == OTA_UI_IDLE) {
+        if (!pwroff && !pin_act && ota_st == OTA_UI_IDLE) {
             if (out->ui_mode == UI_MODE_OFF) {
                 on = 0u;
             } else if (out->ui_mode == UI_MODE_MANUAL) {
@@ -1406,7 +1429,8 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
             }
         }
     }
-    if (pin_act) page = UI_PAGE_BLE_PIN;
+    if (pwroff) page = UI_PAGE_POWEROFF;
+    else if (pin_act) page = UI_PAGE_BLE_PIN;
     else if (ota_st == OTA_UI_PROMPT) page = UI_PAGE_OTA_PROMPT;
     else if (ota_st != OTA_UI_IDLE || (ui && ui_get_alert(ui) == 0xFEu)) page = UI_PAGE_OTA_STATUS;
     else if (page >= pcnt) page = 0u;

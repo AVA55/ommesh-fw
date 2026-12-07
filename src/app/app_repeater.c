@@ -64,6 +64,7 @@ extern i32  hal_read_temp_dC(void);
 extern void hal_serial_write(const u8 *buf, u32 len);
 extern i32  hal_serial_read_byte(void);
 extern void hal_reboot(void);
+extern void hal_power_off(void) __attribute__((weak));
 extern void hal_sensors_init(NodeState *node) __attribute__((weak));
 extern i32  sx1262_get_rssi_inst(void) __attribute__((weak));
 extern i16  g_ui_last_rssi __attribute__((weak));
@@ -155,6 +156,7 @@ extern u32  hal_esp_ota_boot_trial(void);
 extern void hal_esp_ota_confirm(void);
 extern void hal_ble_start(const u8 *name, u32 pin, const u8 *bonds, u32 bonds_len, u32 is_ota);
 extern void hal_ble_stop(void);
+extern void hal_wifi_rf_sleep(void) __attribute__((weak));
 extern void hal_ble_poll(u32 now_ms);
 extern u32  hal_ble_send_frame(const u8 *buf, u32 len);
 extern u32  hal_ble_recv_frame(u8 *dst, u32 cap);
@@ -226,6 +228,7 @@ extern u32  hal_esp_ota_boot_trial(void);
 extern void hal_esp_ota_confirm(void);
 extern void hal_ble_start(const u8 *name, u32 pin, const u8 *bonds, u32 bonds_len, u32 is_ota);
 extern void hal_ble_stop(void);
+extern void hal_wifi_rf_sleep(void) __attribute__((weak));
 extern void hal_ble_poll(u32 now_ms);
 extern u32  hal_ble_send_frame(const u8 *buf, u32 len);
 extern u32  hal_ble_recv_frame(u8 *dst, u32 cap);
@@ -426,6 +429,14 @@ static inline i32 rep_radio_poll_rx(u8 *buf, u32 cap, i8 *snr, u8 *rssi) {
     return lr2021_poll_rx(buf, cap, snr, rssi);
 #else
     return sx1262_poll_rx(buf, cap, snr, rssi);
+#endif
+}
+
+static inline void rep_radio_sleep(void) {
+#if defined(ARCH_RV32)
+    (void)lr2021_sleep();
+#else
+    (void)sx1262_sleep();
 #endif
 }
 
@@ -1356,15 +1367,21 @@ static void rep_poll_button(u32 now_ms) {
     mc_powersave_note_activity(now_ms, 3000u);
     if (ev > 0) {
         u32 act = mc_ui_handle_intent(g_ui_st, (u32)ev, MC_ADV_TYPE_REPEATER, now_ms);
-        if (act == 5u) {
+        if (act == 1u) {
+            g_node_state.flags |= NODE_FLAG_POWEROFF;
+        } else if (act == 5u) {
             sd_ble_start(g_node_state.node_name, 123456u, NULL, 0u, 1u);
             g_ble_ota_until = now_ms + 300000u;
         }
     }
     rep_refresh_ui(now_ms);
 #elif defined(ARCH_RV32)
-    if (app_poll_button(g_ui_st, now_ms) != 0u) {
+    u32 ev = app_poll_button(g_ui_st, now_ms);
+    if (ev != 0u) {
         mc_powersave_note_activity(now_ms, 3000u);
+        if (ev == 3u && g_ui_st[21] == 0u) {
+            g_node_state.flags |= NODE_FLAG_POWEROFF;
+        }
         rep_refresh_ui(now_ms);
     }
 #else /* ARCH_XTENSA */
@@ -1372,8 +1389,12 @@ static void rep_poll_button(u32 now_ms) {
     if (ev != 0) {
         mc_powersave_note_activity(now_ms, 3000u);
         if (ev > 0) {
-            u32 act = mc_ui_handle_intent(g_ui_st, (u32)ev, MC_ADV_TYPE_REPEATER, now_ms);
-            if (act == 5u) {
+            u32 act = mc_rd_le32(g_ui_st + 44u); /* UI_OFF_ACTION */
+            if (act == 0x21u) {
+                mc_wr_le32(g_ui_st + 44u, 0u);
+                g_node_state.flags |= NODE_FLAG_POWEROFF;
+            } else if (act == 0x25u) {
+                mc_wr_le32(g_ui_st + 44u, 0u);
                 hal_ble_start(g_node_state.node_name, 123456u, NULL, 0u, 1u);
                 g_ble_active = 1u;
                 g_ble_ota_until = now_ms + 300000u;
@@ -2124,6 +2145,39 @@ void app_main(void) {
             }
         }
 #endif
+        if (g_node_state.flags & NODE_FLAG_POWEROFF) {
+            rep_refresh_ui(now_ms);
+            g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_POWEROFF);
+#if defined(ARCH_ARM)
+            if (g_nrf_sim_flash_ptr == 0u) {
+                for (u32 i = 0u; i < 50u; i++) {
+                    hal_wdt_feed();
+                    hal_usbd_poll();
+                    hal_delay_ms(10u);
+                }
+                rep_radio_sleep();
+                sd_ble_stop();
+                hal_display_off();
+                hal_delay_ms(10u);
+                void (*pwr)(void) = (void (*)(void))mc_weak_ptr((void *)hal_power_off);
+                if (pwr) pwr();
+            }
+#else
+            if (g_esp_sim_flash_ptr == 0u) {
+                hal_delay_ms(500u);
+                rep_radio_sleep();
+                hal_ble_stop();
+#if defined(ARCH_XTENSA)
+                void (*wslp)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wifi_rf_sleep);
+                if (wslp) wslp();
+                app_off_ui();
+                hal_delay_ms(10u);
+#endif
+                void (*pwr)(void) = (void (*)(void))mc_weak_ptr((void *)hal_power_off);
+                if (pwr) pwr();
+            }
+#endif
+        }
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
 #if !defined(ARCH_ARM)

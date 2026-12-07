@@ -569,3 +569,95 @@ hal_idle_sleep_ms:
     li      a0, 0
     ret
 .size hal_idle_sleep_ms, .-hal_idle_sleep_ms
+
+/* ----------------------------------------------------------------------------
+ * void hal_power_off(void)
+ *   Disables watchdogs, LED, and all wake sources except GPIO9 (BOOT button),
+ *   waits for GPIO9 release, enters quiet WFI power-off state, and on the next
+ *   GPIO9 press waits for release (avoiding ROM download strapping!) and reboots.
+ *   No-op under QEMU simulation (g_esp_sim_flash_ptr != 0).
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_power_off, "ax", @progbits
+.balign 4
+.globl hal_power_off
+.type hal_power_off, @function
+hal_power_off:
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Lrpo_ret
+1:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+
+    call    hal_wdt_disable
+    li      a0, 0
+    call    hal_led_set
+
+    /* Wait until GPIO9 (BOOT) is released (HIGH), bounded to 5s, + 80ms debounce */
+    li      s0, 500
+2:  li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    andi    t1, t1, (1 << 9)
+    bnez    t1, 3f
+    li      a0, 10
+    call    hal_delay_ms
+    addi    s0, s0, -1
+    bnez    s0, 2b
+3:  li      a0, 80
+    call    hal_delay_ms
+
+    /* Mask IRQs and disable SYSTIMER, USB, DIO11 wake sources */
+    csrci   mstatus, 8
+    li      t0, SYSTIMER_BASE
+    sw      zero, SYSTIMER_INT_ENA(t0)
+    li      t1, 1
+    sw      t1, SYSTIMER_INT_CLR(t0)
+    li      t0, USB_JTAG_BASE_WDT
+    sw      zero, USB_INT_ENA_WDT(t0)
+    li      t1, (1 << 2)
+    sw      t1, USB_INT_CLR_WDT(t0)
+
+    /* Arm ONLY GPIO9 (BOOT, low-level IRQ -> PLIC IRQ 5) */
+    li      t0, GPIO_BASE
+    sw      zero, GPIO_PIN1(t0)
+    li      t1, ((1 << 1) | (1 << 9))
+    sw      t1, GPIO_STATUS_W1TC(t0)
+    li      t1, ((4 << 7) | (1 << 13))
+    sw      t1, GPIO_PIN9(t0)
+
+    li      t0, PLIC_MX_BASE
+    li      t1, (1 << 5)
+    sw      t1, PLIC_ENABLE(t0)
+    fence
+
+    /* Sleep in WFI until GPIO9 is pressed LOW */
+4:  csrsi   mstatus, 8
+    wfi
+    csrci   mstatus, 8
+    li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    andi    t1, t1, (1 << 9)
+    bnez    t1, 4b
+
+    /* Disarm GPIO9 IRQ and wait for GPIO9 release BEFORE reboot (avoids download mode!) */
+    sw      zero, GPIO_PIN9(t0)
+    li      t1, (1 << 9)
+    sw      t1, GPIO_STATUS_W1TC(t0)
+    li      t0, PLIC_MX_BASE
+    sw      zero, PLIC_ENABLE(t0)
+5:  li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    andi    t1, t1, (1 << 9)
+    beqz    t1, 5b
+    li      a0, 50
+    call    hal_delay_ms
+    call    hal_reboot
+
+    lw      s0, 8(sp)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+.Lrpo_ret:
+    ret
+.size hal_power_off, .-hal_power_off

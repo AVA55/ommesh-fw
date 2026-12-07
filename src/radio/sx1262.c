@@ -385,3 +385,11 @@ i32 sx1262_get_rssi_inst(void) {
     if (raw == 0u || raw == 0xFFu) return 0;
     return -(i32)(raw >> 1);
 }
+
+u32 sx1262_sleep(void) {
+    hal_radio_fem_mode(0u);
+    (void)sx_set_standby();
+    (void)sx_clear_irq(SX1262_IRQ_ALL);
+    u8 cfg = 0x00u; /* cold-start sleep, RTC wakeup disabled (~160 nA) */
+    return sx_cmd(SX1262_CMD_SET_SLEEP, &cfg, 1u);
+}
