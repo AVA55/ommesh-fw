@@ -8,85 +8,37 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  XTENSA_RELEASE: esp-15.2.0_20250920
-  XTENSA_ARCHIVE: xtensa-esp-elf-15.2.0_20250920-x86_64-linux-gnu.tar.xz
-  XTENSA_SHA256: e3d77ad14544814527bbe7a2d0f79ec4592a4e23392c51c7388c0e686b6a6977
-  ESPTOOL_VERSION: 4.8.1
+  CI_IMAGE: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2
 
 jobs:
   verify:
     name: Verify (QEMU + Purity + 20 Binaries + Delta Forecast)
     runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 20
 
-      - name: Install LLVM 22, QEMU, and Python tooling
-        run: |
-          set -euo pipefail
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-22 \
-            lld-22 \
-            llvm-22 \
-            qemu-user-static \
-            python3-venv \
-            xz-utils
-          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
-          echo "LLVM_BIN=/usr/lib/llvm-22/bin" >> "$GITHUB_ENV"
-          python3 -m venv "$HOME/.venv-ci"
-          "$HOME/.venv-ci/bin/pip" install --no-cache-dir \
-            "esptool==${ESPTOOL_VERSION}" \
-            "cryptography>=43,<45" \
-            "zopfli>=0.2.3"
-          echo "$HOME/.venv-ci/bin" >> "$GITHUB_PATH"
-
-      - name: Restore cached Xtensa ESP-ELF toolchain
-        id: cache-xtensa
-        uses: actions/cache@v4
-        with:
-          path: ~/.toolchains/xtensa-esp-elf
-          key: xtensa-esp-elf-${{ env.XTENSA_RELEASE }}-linux-x86_64
-
-      - name: Download Xtensa ESP-ELF toolchain
-        if: steps.cache-xtensa.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.toolchains"
-          url="https://github.com/espressif/crosstool-NG/releases/download/${XTENSA_RELEASE}/${XTENSA_ARCHIVE}"
-          curl -fsSL --retry 4 "$url" -o "/tmp/${XTENSA_ARCHIVE}"
-          echo "${XTENSA_SHA256}  /tmp/${XTENSA_ARCHIVE}" | sha256sum -c -
-          tar -xJf "/tmp/${XTENSA_ARCHIVE}" -C "$HOME/.toolchains"
-          rm -f "/tmp/${XTENSA_ARCHIVE}"
-
-      - name: Configure Xtensa toolchain in PATH
-        run: |
-          set -euo pipefail
-          xt_bin="$HOME/.toolchains/xtensa-esp-elf/bin"
-          test -x "$xt_bin/xtensa-esp32s3-elf-gcc"
-          test -x "$xt_bin/xtensa-esp32-elf-gcc"
-          echo "$xt_bin" >> "$GITHUB_PATH"
-          echo "XTENSA_BIN=$xt_bin" >> "$GITHUB_ENV"
-
       - name: Restore incremental object cache
         uses: actions/cache@v4
         with:
           path: build/.objcache
-          key: objcache-${{ env.XTENSA_RELEASE }}-${{ hashFiles('src/**', 'arch/**', 'boards/**', 'include/**', 'tools/toolchain.py') }}
+          key: objcache-${{ env.CI_IMAGE }}-${{ hashFiles('src/**', 'arch/**', 'boards/**', 'include/**', 'tools/toolchain.py') }}
           restore-keys: |
-            objcache-${{ env.XTENSA_RELEASE }}-
+            objcache-${{ env.CI_IMAGE }}-
 
       - name: Test autonomous ota_sign.py
         run: python3 -m unittest discover -s tools -p "test_ota_sign.py" -v
@@ -94,8 +46,7 @@ jobs:
       - name: Run full verification suite & build all firmware images
         env:
           MCFW_ROOT: nw
-        run: |
-          python3 tools/verify_all.py --json-out build/verify-report.json
+        run: python3 tools/verify_all.py --json-out build/verify-report.json
 
       - name: Forecast .mcfd delta sizes against latest releases
         env:

@@ -26,6 +26,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: ommesh-fw-release
@@ -33,17 +34,19 @@ concurrency:
 
 env:
   MCFW_RELEASE_ROOT: 7da3cdc4aca52140a5e650646d58df737625536027bd16e78fa50f1b88a012ea
-  XTENSA_RELEASE: esp-15.2.0_20250920
-  XTENSA_ARCHIVE: xtensa-esp-elf-15.2.0_20250920-x86_64-linux-gnu.tar.xz
-  XTENSA_SHA256: e3d77ad14544814527bbe7a2d0f79ec4592a4e23392c51c7388c0e686b6a6977
-  ESPTOOL_VERSION: 4.8.1
 
 jobs:
   build-and-sign:
     name: Clean Build, Verify & Sign (${{ inputs.version }}, ${{ inputs.channel }})
     runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     permissions:
       contents: read
+      packages: read
     outputs:
       tag_name: ${{ steps.meta.outputs.tag_name }}
       version: ${{ steps.meta.outputs.version }}
@@ -99,45 +102,6 @@ jobs:
           echo "tag_name=$tag" >> "$GITHUB_OUTPUT"
           echo "Resolved signed release: tag=$tag version=$ver counter=$ctr channel=$ch"
 
-      - name: Install LLVM 22, QEMU, and Python tooling (clean, no cache)
-        run: |
-          set -euo pipefail
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-22 \
-            lld-22 \
-            llvm-22 \
-            qemu-user-static \
-            python3-venv \
-            xz-utils
-          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
-          echo "LLVM_BIN=/usr/lib/llvm-22/bin" >> "$GITHUB_ENV"
-          python3 -m venv "$HOME/.venv-ci"
-          "$HOME/.venv-ci/bin/pip" install --no-cache-dir \
-            "esptool==${ESPTOOL_VERSION}" \
-            "cryptography>=43,<45" \
-            "zopfli>=0.2.3"
-          echo "$HOME/.venv-ci/bin" >> "$GITHUB_PATH"
-
-      - name: Download Xtensa ESP-ELF toolchain (verified SHA-256)
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.toolchains"
-          url="https://github.com/espressif/crosstool-NG/releases/download/${XTENSA_RELEASE}/${XTENSA_ARCHIVE}"
-          curl -fsSL --retry 4 "$url" -o "/tmp/${XTENSA_ARCHIVE}"
-          echo "${XTENSA_SHA256}  /tmp/${XTENSA_ARCHIVE}" | sha256sum -c -
-          tar -xJf "/tmp/${XTENSA_ARCHIVE}" -C "$HOME/.toolchains"
-          rm -f "/tmp/${XTENSA_ARCHIVE}"
-          xt_bin="$HOME/.toolchains/xtensa-esp-elf/bin"
-          test -x "$xt_bin/xtensa-esp32s3-elf-gcc"
-          test -x "$xt_bin/xtensa-esp32-elf-gcc"
-          echo "$xt_bin" >> "$GITHUB_PATH"
-          echo "XTENSA_BIN=$xt_bin" >> "$GITHUB_ENV"
-
       - name: Verify signing key secret before building
         env:
           MCFW_ROOT_KEY: ${{ secrets.MCFW_ROOT_KEY }}
@@ -181,8 +145,7 @@ jobs:
           MCFW_VERSION: ${{ steps.meta.outputs.version }}
           MCFW_COUNTER: ${{ steps.counter.outputs.counter }}
           MCFW_ROOT: ${{ env.MCFW_RELEASE_ROOT }}
-        run: |
-          python3 tools/verify_all.py --no-cache --json-out build/verify-report.json
+        run: python3 tools/verify_all.py --no-cache --json-out build/verify-report.json
 
       - name: Fetch previous ommesh-fw releases for .mcfd deltas
         env:

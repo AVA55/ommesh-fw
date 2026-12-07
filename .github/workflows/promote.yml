@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: write
+  packages: read
 
 concurrency:
   group: ommesh-fw-release
@@ -28,20 +29,16 @@ jobs:
   promote:
     name: Promote ${{ inputs.tag }} to stable
     runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/cm4ker/ommesh-fw-ci:llvm22-xtensa15.2
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
-
-      - name: Install Python signing & zopfli tooling
-        run: |
-          set -euo pipefail
-          python3 -m venv "$HOME/.venv-promote"
-          "$HOME/.venv-promote/bin/pip" install --no-cache-dir \
-            "cryptography>=43,<45" \
-            "zopfli>=0.2.3"
-          echo "$HOME/.venv-promote/bin" >> "$GITHUB_PATH"
 
       - name: Re-sign dev images as stable and build deltas
         id: promote
