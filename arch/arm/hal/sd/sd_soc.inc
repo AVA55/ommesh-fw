@@ -580,12 +580,14 @@ sd_flash_erase_sync:
     pop     {r4-r5, pc}
     .size sd_flash_erase_sync, . - sd_flash_erase_sync
 
-/* u32 sd_flash_write_sync(u32 addr, const u8 *src, u32 word_cnt) -> 1=ok, 0=err */
+/* u32 sd_flash_write_sync(u32 addr, const u8 *src, u32 word_cnt) -> 1=ok, 0=err
+ * Handles both 4-byte-aligned and unaligned src (S140 SVC 0x29 requires word-aligned p_src!). */
     .global sd_flash_write_sync
     .type sd_flash_write_sync, %function
     .thumb_func
 sd_flash_write_sync:
-    push    {r4-r8, lr}
+    push    {r4-r9, lr}
+    sub     sp, sp, #256            /* 64-word aligned bounce buffer for unaligned src */
     mov     r4, r0                  /* dst */
     mov     r5, r1                  /* src */
     mov     r6, r2                  /* rem_words */
@@ -600,9 +602,23 @@ sd_flash_write_sync:
     it      hi
     movhi   r7, r6                  /* chunk_words */
 
+    /* If src is not 4-byte aligned, bounce up to 64 words through aligned stack buffer */
+    mov     r9, r5                  /* aligned_src = src */
+    tst     r5, #3
+    beq     .Lfws_send
+    cmp     r7, #64
+    it      hi
+    movhi   r7, #64
+    mov     r0, sp
+    mov     r1, r5
+    lsls    r2, r7, #2
+    bl      _sd_memcpy
+    mov     r9, sp
+
+.Lfws_send:
     movs    r8, #8
 1:  mov     r0, r4
-    mov     r1, r5
+    mov     r1, r9
     mov     r2, r7
     svc     #SVC_SD_FLASH_WRITE
     cmp     r0, #0
@@ -616,14 +632,16 @@ sd_flash_write_sync:
     subs    r8, r8, #1
     bne     1b
     movs    r0, #0
-    pop     {r4-r8, pc}
+    add     sp, sp, #256
+    pop     {r4-r9, pc}
 3:  add     r4, r4, r7, lsl #2
     add     r5, r5, r7, lsl #2
     subs    r6, r6, r7
     b       .Lfws_chunk
 .Lfws_ok:
     movs    r0, #1
-    pop     {r4-r8, pc}
+    add     sp, sp, #256
+    pop     {r4-r9, pc}
     .size sd_flash_write_sync, . - sd_flash_write_sync
 
     .ltorg

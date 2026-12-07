@@ -340,8 +340,8 @@ typedef struct {
     u32                    err;
     u8                     ctrl_buf[24];
     u8                     old_buf[64];
-    u8                     wbuf[256];
-    u8                     in_buf[256];
+    u8                     wbuf[256] __attribute__((aligned(4)));
+    u8                     in_buf[256] __attribute__((aligned(4)));
 } OtaStreamCtx;
 
 static i32 ota_st_read(void *ctx, u8 *buf, u32 max_len) {
@@ -998,12 +998,12 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
 
         const u8 *wptr = in + 2u;
         u32 wlen = exp_len;
-        u8 pad_buf[160];
-        if ((wlen & 3u) != 0u) {
-            if (wlen > 156u) return 0u;
+        u8 pad_buf[260] __attribute__((aligned(4)));
+        if (((wlen & 3u) != 0u) || (((uintptr_t)wptr & 3u) != 0u)) {
+            if (wlen > 256u) return 0u;
             u32 a4 = (wlen + 3u) & ~3u;
             memcpy(pad_buf, wptr, wlen);
-            memset(pad_buf + wlen, 0xFF, a4 - wlen);
+            if (a4 > wlen) memset(pad_buf + wlen, 0xFF, a4 - wlen);
             wptr = pad_buf;
             wlen = a4;
         }
