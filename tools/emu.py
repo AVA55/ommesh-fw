@@ -68,12 +68,14 @@ def _emu_sources(arch: str, role: str) -> list[str]:
     proto_all = rel("proto")
     proto_no_ui = [p for p in proto_all if not Path(p).name.startswith(("sensors_gps_ui", "ui_"))]
 
+    rt_c = [str(p.relative_to(ROOT).as_posix()) for p in sorted((ROOT / "src" / "runtime").glob("*.c"))] if (ROOT / "src" / "runtime").exists() else []
     common = [
         *crypto,
         *core,
         *proto_no_ui,
         *ota,
         *ble,
+        *rt_c,
         f"tests/emu_crt0_{arch}.S",
         "tests/test_runtime.c",
         "tests/emu_hal.c",

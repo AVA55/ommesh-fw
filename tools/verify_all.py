@@ -160,7 +160,8 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
     target_arches = [a for a in ("arm", "rv32", "xtensa") if not arches or a in arches]
     for arch in target_arches:
         radio = _rel_mod(arch, "radio", "lr2021" if arch == "rv32" else "sx1262")
-        crt = [f"tests/crt0_{arch}.S", "tests/test_runtime.c"]
+        rt_c = [str(p.relative_to(ROOT).as_posix()) for p in sorted((ROOT / "src" / "runtime").glob("*.c"))] if (ROOT / "src" / "runtime").exists() else []
+        crt = [f"tests/crt0_{arch}.S", "tests/test_runtime.c", *rt_c]
         xt_div = ["arch/xtensa/core/xt_div.S"] if (arch == "xtensa" and (ROOT / "arch" / "xtensa" / "core" / "xt_div.S").exists()) else []
         crypto = _rel_arch_srcs(arch, "crypto")
         core = _rel_arch_srcs(arch, "core")

@@ -24,6 +24,13 @@ void *memset(void *dst, int v, size_t n);
 void *memmove(void *dst, const void *src, size_t n);
 int   memcmp(const void *a, const void *b, size_t n);
 
+/* Shared compact buffer & string helpers (src/runtime/str.c) */
+void mc_buf_putc(u8 *out, u32 cap, u32 *pos, u8 ch);
+void mc_buf_puts(u8 *out, u32 cap, u32 *pos, const char *s);
+void mc_buf_put_u32(u8 *out, u32 cap, u32 *pos, u32 v);
+bool mc_str_eq(const u8 *buf, u32 len, const char *lit);
+u32  mc_str_starts(const u8 *buf, u32 len, const char *prefix);
+
 static inline u16 mc_rd_le16(const u8 *p) {
     return (u16)((u16)p[0] | ((u16)p[1] << 8));
 }

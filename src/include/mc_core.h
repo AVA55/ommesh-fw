@@ -65,17 +65,196 @@ _Static_assert(offsetof(SeenTable, count)   == SEEN_OFF_COUNT,   "SEEN_OFF_COUNT
 _Static_assert(offsetof(SeenTable, entries) == SEEN_OFF_ENTRIES, "SEEN_OFF_ENTRIES mismatch");
 _Static_assert(sizeof(SeenTable)            == SEEN_STRUCT_SIZE, "SEEN_STRUCT_SIZE mismatch");
 
+typedef struct {
+    u8  pub_key[MC_PUB_KEY_SIZE];
+    u32 last_seen;
+    i8  snr;
+    i8  rssi;
+    u8  hops;
+    u8  flags;
+    u8  reserved[8];
+} Neighbor;
+
+_Static_assert(sizeof(Neighbor) == NEIGHBOR_STRIDE, "NEIGHBOR_STRIDE mismatch");
+
+typedef struct {
+    u8          prv_key[64];
+    u8          pub_key[MC_PUB_KEY_SIZE];
+    u8          node_name[32];
+    u8          admin_pass[16];
+    u8          guest_pass[16];
+    RadioParams radio;
+    i32         lat_udeg;
+    i32         lon_udeg;
+    u32         rtc_sec;
+    u32         uptime_ms;
+    u32         rx_count;
+    u32         tx_count;
+    u32         fwd_count;
+    u32         dup_drop_count;
+    u32         err_count;
+    u8          role;
+    u8          max_hops;
+    u8          tx_delay_factor;
+    u8          board_id;
+    u16         batt_mv;
+    u16         flags;
+    u32         last_admin_ts;
+    u32         neighbor_count;
+    Neighbor    neighbors[NEIGHBOR_MAX];
+    u8          _pad0[9];
+    u8          temp_valid;
+    u8          flood_max_unscoped;
+    u8          flood_max_advert;
+    u8          advert_loc_policy;
+    i8          tz_quarter_hrs;
+    u16         adc_mult_x1000;
+    u16         gps_period_s;
+    i16         temp_dc;
+    SeenTable   seen;
+} NodeState;
+
+_Static_assert(offsetof(NodeState, prv_key)            == NODE_OFF_PRV_KEY,            "NODE_OFF_PRV_KEY");
+_Static_assert(offsetof(NodeState, pub_key)            == NODE_OFF_PUB_KEY,            "NODE_OFF_PUB_KEY");
+_Static_assert(offsetof(NodeState, node_name)          == NODE_OFF_NAME,               "NODE_OFF_NAME");
+_Static_assert(offsetof(NodeState, admin_pass)         == NODE_OFF_ADMIN_PASS,         "NODE_OFF_ADMIN_PASS");
+_Static_assert(offsetof(NodeState, guest_pass)         == NODE_OFF_GUEST_PASS,         "NODE_OFF_GUEST_PASS");
+_Static_assert(offsetof(NodeState, radio)              == NODE_OFF_RADIO,              "NODE_OFF_RADIO");
+_Static_assert(offsetof(NodeState, lat_udeg)           == NODE_OFF_LAT,                "NODE_OFF_LAT");
+_Static_assert(offsetof(NodeState, lon_udeg)           == NODE_OFF_LON,                "NODE_OFF_LON");
+_Static_assert(offsetof(NodeState, rtc_sec)            == NODE_OFF_RTC_SEC,            "NODE_OFF_RTC_SEC");
+_Static_assert(offsetof(NodeState, uptime_ms)          == NODE_OFF_UPTIME_MS,          "NODE_OFF_UPTIME_MS");
+_Static_assert(offsetof(NodeState, rx_count)           == NODE_OFF_RX_COUNT,           "NODE_OFF_RX_COUNT");
+_Static_assert(offsetof(NodeState, tx_count)           == NODE_OFF_TX_COUNT,           "NODE_OFF_TX_COUNT");
+_Static_assert(offsetof(NodeState, fwd_count)          == NODE_OFF_FWD_COUNT,          "NODE_OFF_FWD_COUNT");
+_Static_assert(offsetof(NodeState, dup_drop_count)     == NODE_OFF_DUP_COUNT,          "NODE_OFF_DUP_COUNT");
+_Static_assert(offsetof(NodeState, err_count)          == NODE_OFF_ERR_COUNT,          "NODE_OFF_ERR_COUNT");
+_Static_assert(offsetof(NodeState, role)               == NODE_OFF_ROLE,               "NODE_OFF_ROLE");
+_Static_assert(offsetof(NodeState, max_hops)           == NODE_OFF_MAX_HOPS,           "NODE_OFF_MAX_HOPS");
+_Static_assert(offsetof(NodeState, tx_delay_factor)    == NODE_OFF_TX_DELAY,           "NODE_OFF_TX_DELAY");
+_Static_assert(offsetof(NodeState, board_id)           == NODE_OFF_BOARD_ID,           "NODE_OFF_BOARD_ID");
+_Static_assert(offsetof(NodeState, batt_mv)            == NODE_OFF_BATT_MV,            "NODE_OFF_BATT_MV");
+_Static_assert(offsetof(NodeState, flags)              == NODE_OFF_FLAGS,              "NODE_OFF_FLAGS");
+_Static_assert(offsetof(NodeState, last_admin_ts)      == NODE_OFF_LAST_ADMIN_TS,      "NODE_OFF_LAST_ADMIN_TS");
+_Static_assert(offsetof(NodeState, neighbor_count)     == NODE_OFF_NEIGHBOR_COUNT,     "NODE_OFF_NEIGHBOR_COUNT");
+_Static_assert(offsetof(NodeState, neighbors)          == NODE_OFF_NEIGHBORS,          "NODE_OFF_NEIGHBORS");
+_Static_assert(offsetof(NodeState, temp_valid)         == NODE_OFF_TEMP_VALID,         "NODE_OFF_TEMP_VALID");
+_Static_assert(offsetof(NodeState, flood_max_unscoped) == NODE_OFF_FLOOD_MAX_UNSCOPED, "NODE_OFF_FLOOD_MAX_UNSCOPED");
+_Static_assert(offsetof(NodeState, flood_max_advert)   == NODE_OFF_FLOOD_MAX_ADVERT,   "NODE_OFF_FLOOD_MAX_ADVERT");
+_Static_assert(offsetof(NodeState, advert_loc_policy)  == NODE_OFF_ADVERT_LOC_POLICY,  "NODE_OFF_ADVERT_LOC_POLICY");
+_Static_assert(offsetof(NodeState, tz_quarter_hrs)     == NODE_OFF_TZ_QUARTER_HRS,     "NODE_OFF_TZ_QUARTER_HRS");
+_Static_assert(offsetof(NodeState, adc_mult_x1000)     == NODE_OFF_ADC_MULT_X1000,     "NODE_OFF_ADC_MULT_X1000");
+_Static_assert(offsetof(NodeState, gps_period_s)       == NODE_OFF_GPS_PERIOD_S,       "NODE_OFF_GPS_PERIOD_S");
+_Static_assert(offsetof(NodeState, temp_dc)            == NODE_OFF_TEMP_DC,            "NODE_OFF_TEMP_DC");
+_Static_assert(offsetof(NodeState, seen)               == NODE_OFF_SEEN,               "NODE_OFF_SEEN");
+_Static_assert(sizeof(NodeState)                       == NODE_STRUCT_SIZE,            "NODE_STRUCT_SIZE");
+
 /* Crypto (ASM) */
 void mc_sha256(const u8 *data, u32 len, u8 *out32);
+void mc_ed25519_sign(const u8 *prv64, const u8 *pub32, const u8 *msg, u32 msg_len, u8 *sig64);
+u32  mc_ed25519_verify(const u8 *pub32, const u8 *msg, u32 msg_len, const u8 *sig64);
 
 /* Radio math */
 u32 mc_radio_airtime_ms(const RadioParams *cfg, u32 pkt_len);
 u8  mc_radio_dynamic_cr(const RadioParams *cfg, i8 snr_x4);
 
 /* Packet wire codec, hash & seen filter */
-u32 mc_packet_parse(const u8 *raw, u32 raw_len, Packet *pkt);
-i32 mc_packet_encode(const Packet *pkt, u8 *raw255);
+u32  mc_packet_parse(const u8 *raw, u32 raw_len, Packet *pkt);
+i32  mc_packet_encode(const Packet *pkt, u8 *raw255);
 void mc_packet_hash(const Packet *pkt, u8 *hash8);
-u32 mc_seen_check_add(SeenTable *tbl, const u8 *hash8);
+u32  mc_seen_check_add(SeenTable *tbl, const u8 *hash8);
+
+/* Advertisements */
+u32 mc_advert_encode_data(u8 adv_type, i32 lat_udeg, i32 lon_udeg, u32 has_loc,
+                          const u8 *name, u32 name_len, u8 *out32);
+u32 mc_advert_build_packet(const NodeState *node, Packet *pkt);
+u32 mc_advert_verify_packet(const Packet *pkt);
+
+/* Mesh router */
+u32 mc_mesh_route_rx(NodeState *node, Packet *pkt);
+
+/* Power saving */
+typedef struct {
+    u32 sleep_ms_lo;
+    u32 sleep_ms_hi;
+    u32 wake_count;
+    u32 started_ms;
+    u32 awake_until_ms;
+    u32 last_sof_ms;
+    u16 last_sof_num;
+    u8  bridge_active;
+    u8  prefs_dirty;
+    u8  supported;
+    u8  usb_active;
+    u8  sleep_pct;
+    u8  flags;
+} PowerSaveState;
+
+_Static_assert(offsetof(PowerSaveState, sleep_ms_lo)    == PS_OFF_SLEEP_MS_LO,    "PS_OFF_SLEEP_MS_LO");
+_Static_assert(offsetof(PowerSaveState, sleep_ms_hi)    == PS_OFF_SLEEP_MS_HI,    "PS_OFF_SLEEP_MS_HI");
+_Static_assert(offsetof(PowerSaveState, wake_count)     == PS_OFF_WAKE_COUNT,     "PS_OFF_WAKE_COUNT");
+_Static_assert(offsetof(PowerSaveState, started_ms)     == PS_OFF_STARTED_MS,     "PS_OFF_STARTED_MS");
+_Static_assert(offsetof(PowerSaveState, awake_until_ms) == PS_OFF_AWAKE_UNTIL_MS, "PS_OFF_AWAKE_UNTIL_MS");
+_Static_assert(offsetof(PowerSaveState, last_sof_ms)    == PS_OFF_LAST_SOF_MS,    "PS_OFF_LAST_SOF_MS");
+_Static_assert(offsetof(PowerSaveState, last_sof_num)   == PS_OFF_LAST_SOF_NUM,   "PS_OFF_LAST_SOF_NUM");
+_Static_assert(offsetof(PowerSaveState, bridge_active)  == PS_OFF_BRIDGE_ACTIVE,  "PS_OFF_BRIDGE_ACTIVE");
+_Static_assert(offsetof(PowerSaveState, prefs_dirty)    == PS_OFF_PREFS_DIRTY,    "PS_OFF_PREFS_DIRTY");
+_Static_assert(offsetof(PowerSaveState, supported)      == PS_OFF_SUPPORTED,      "PS_OFF_SUPPORTED");
+_Static_assert(offsetof(PowerSaveState, usb_active)     == PS_OFF_USB_ACTIVE,     "PS_OFF_USB_ACTIVE");
+_Static_assert(offsetof(PowerSaveState, sleep_pct)      == PS_OFF_SLEEP_PCT,      "PS_OFF_SLEEP_PCT");
+_Static_assert(offsetof(PowerSaveState, flags)          == PS_OFF_FLAGS,          "PS_OFF_FLAGS");
+_Static_assert(sizeof(PowerSaveState)                   == 32,                    "PowerSaveState size");
+
+extern PowerSaveState g_ps_state;
+extern u8 g_ui_sleep_pct;
+
+void mc_powersave_init(u32 now_ms);
+void mc_powersave_note_activity(u32 now_ms, u32 grace_ms);
+void mc_powersave_record(u32 slept_ms, u32 now_ms);
+u32  mc_powersave_format_stats(u32 now_ms, u8 *out, u32 cap);
+u32  mc_powersave_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap);
+
+/* Periodic GPS FSM & CLI (v1.19) */
+typedef struct {
+    u8  enabled;
+    u8  hw_on;
+    u8  flags;       /* bit0=first_fix_done, bit1=once_active, bit2=sync_needed, bit3=firstfix_set */
+    u8  _pad;
+    u32 period_s;
+    u32 firstfix_s;
+    u32 win_start_ms;
+    u32 fix_at_ms;
+    u32 acq_count;
+} GpsCliCfg;
+
+_Static_assert(sizeof(GpsCliCfg) == 24, "GpsCliCfg size");
+
+extern GpsCliCfg g_gps_cli_cfg;
+
+u32 mc_gps_periodic_tick(u32 now_ms, u32 has_valid_fix, u32 time_synced);
+u32 mc_v119_gps_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
+
+/* Telemetry push subscriptions (v1.19) */
+typedef struct {
+    u8  pub32[MC_PUB_KEY_SIZE];
+    u32 push_tag;
+    u32 expiry_sec;
+    u8  min_deltas_len;
+    u8  shared_login;
+    u8  _pad[2];
+    u8  min_deltas[24];
+    u8  prev_telem[24];
+    u32 push_count;
+} TelemSub;
+
+_Static_assert(sizeof(TelemSub) == TELEM_SUB_STRIDE, "TelemSub size");
+
+extern TelemSub g_telem_subs[TELEM_SUB_MAX];
+
+void mc_telem_sub_reset(void);
+u32  mc_telem_handle_sub(NodeState *node, const u8 *acl_slot, const u8 *payload, u32 pay_len, u8 *reply_after_ts);
+u32  mc_telem_handle_unsub(NodeState *node, const u8 *acl_slot, u8 *reply_after_ts);
+u32  mc_telem_push_check(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
+                         u8 *out_pub32, u8 *out_resp, u32 out_cap);
 
 #endif /* MC_CORE_H */
