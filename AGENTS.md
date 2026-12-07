@@ -58,15 +58,25 @@ python tools/verify_all.py --only-qemu --arch arm --suite protocol
 # Build & validate specific board(s) only:
 python tools/verify_all.py --only-build --board promicro,xiao-c6,heltec-v4
 
-# Full end-to-end verification (purity + 21 QEMU suites + 18 firmware images + 2 installers):
+# Full end-to-end verification (purity + 30 QEMU suites + 18 firmware images + 2 installers, cached in build/.objcache/):
 python tools/verify_all.py
+
+# Interactive pure-ASM QEMU emulator (Companion TCP bridge / Repeater CLI / Tri-ISA virtual LoRa mesh):
+python tools/emu.py --arch arm --role companion --tcp 5555
+python tools/emu.py --arch xtensa --role repeater
+python tools/emu.py --mesh-demo
+
+# End-to-end meshnet/MCRS v2/v3 & powersaving protocol conformance (emulator OR live USB boards):
+python tools/proto_conformance.py --emu all
+python tools/proto_conformance.py --emu-mesh
+python tools/proto_conformance.py --port auto
 ```
 
 Key flags on `tools/verify_all.py`:
 - `--arch arm,rv32,xtensa` — restrict architectures
-- `--suite crypto|protocol|ota|ble|rs-ext|proto-parity|ui-ota` (or `<arch>-<suite>`)
+- `--suite crypto|protocol|ota|ble|rs-ext|proto-parity|ui-ota|wifi|sensors|ble-drv` (or `<arch>-<suite>`)
 - `--board <name>` — restrict board firmware builds
-- `--only-qemu` / `--only-build` / `--skip-purity`
+- `--only-qemu` / `--only-build` / `--skip-purity` / `--no-cache`
 - `-j N` — parallel worker count (default `min(6, cpu_count)`; use `-j 1` for sequential logs)
 
 ---

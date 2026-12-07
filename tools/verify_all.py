@@ -99,8 +99,12 @@ def _parse_filter_list(values):
 def _run_one_qemu_suite(name: str, arch: str, srcs):
     t0 = time.monotonic()
     out_elf = ROOT / "build" / "verify_all" / name / f"{name}.elf"
-    cmd = [sys.executable, str(ROOT / "tools" / "toolchain.py"), "qemu", arch, *srcs, "--out", str(out_elf)]
-    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    try:
+        toolchain.build_qemu_elf(arch, srcs, out_elf)
+    except SystemExit as exc:
+        dt = time.monotonic() - t0
+        raise RuntimeError(f"=== FAILED BUILD {name} (rc={exc.code}, {dt:.1f}s) ===") from exc
+    res = toolchain.run_qemu_capture(arch, out_elf)
     dt = time.monotonic() - t0
     if res.returncode != 0:
         msg = f"=== FAILED {name} (rc={res.returncode}, {dt:.1f}s) ===\n{res.stdout}\n{res.stderr}"
@@ -244,16 +248,26 @@ def verify_esp_image(chip: str, bin_path: Path):
     return m_entry.group(1) if m_entry else "valid"
 
 
+_XTENSA_DISASM_VERIFIED: set[tuple[int, int, int]] = set()
+
+
 def verify_xtensa_disasm(board: str, role: str):
     objdump = toolchain.XTENSA_OBJDUMP
     obj_root = ROOT / "build" / f"{board}-{role}" / "obj"
+    use_cache = toolchain.is_cache_enabled()
     for obj in sorted(obj_root.rglob("*.o")):
+        st = obj.stat()
+        sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+        if use_cache and sig in _XTENSA_DISASM_VERIFIED:
+            continue
         res = subprocess.run(
             [str(objdump), "-d", "-j", ".text", "-j", ".iram0.text", str(obj)],
             capture_output=True, text=True,
         )
         bad = re.findall(r"\t(muluh|mulsh|quou|remu)\b", res.stdout)
         assert not bad, f"{obj}: forbidden Xtensa opcodes found: {set(bad)}"
+        if use_cache:
+            _XTENSA_DISASM_VERIFIED.add(sig)
 
 
 def verify_installer(board: str, expected_base: int, quiet: bool = False):
@@ -338,25 +352,36 @@ def main():
     ap.add_argument("--only-qemu", action="store_true", help="Run purity + QEMU suites only (skip firmware builds)")
     ap.add_argument("--only-build", action="store_true", help="Run purity + firmware builds only (skip QEMU suites)")
     ap.add_argument("--skip-purity", action="store_true", help="Skip firmware purity scan")
+    ap.add_argument("--no-cache", action="store_true", help="Disable incremental .o object cache")
     ap.add_argument("--json-out", type=Path, help="Write structured JSON verification report to path")
     ap.add_argument("-j", "--jobs", type=int, default=min(6, os.cpu_count() or 4), help="Parallel workers (default: min(6, cpu_count); use 1 for sequential)")
     args = ap.parse_args()
+
+    if args.no_cache:
+        toolchain.set_cache_enabled(False)
+    toolchain.reset_cache_stats()
 
     arches = _parse_filter_list(args.arch)
     suite_filter = _parse_filter_list(args.suite)
     board_filter = _parse_filter_list(args.board)
     t_start = time.monotonic()
-    report = {"purity": None, "qemu": None, "binaries": []}
+    report = {"purity": None, "qemu": None, "binaries": [], "cache": None}
 
     if not args.skip_purity:
         report["purity"] = check_source_purity()
     if not args.only_build:
         report["qemu"] = run_qemu_suites(arches=arches, suite_filter=suite_filter, jobs=args.jobs)
     if args.only_qemu:
+        cstats = toolchain.get_cache_stats()
+        report["cache"] = cstats
         report["elapsed_seconds"] = round(time.monotonic() - t_start, 2)
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        if toolchain.is_cache_enabled():
+            tot_c = cstats["hits"] + cstats["misses"]
+            pct = (100 * cstats["hits"] // tot_c) if tot_c else 0
+            print(f"[CACHE] {cstats['hits']} hits, {cstats['misses']} misses ({pct}% hit rate)")
         print(f"\n[DONE] QEMU verification finished in {time.monotonic() - t_start:.1f}s")
         return
 
@@ -412,10 +437,16 @@ def main():
             "bin_size": sz,
             "status": det,
         })
+    cstats = toolchain.get_cache_stats()
+    report["cache"] = cstats
     report["elapsed_seconds"] = round(time.monotonic() - t_start, 2)
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if toolchain.is_cache_enabled():
+        tot_c = cstats["hits"] + cstats["misses"]
+        pct = (100 * cstats["hits"] // tot_c) if tot_c else 0
+        print(f"[CACHE] {cstats['hits']} hits, {cstats['misses']} misses ({pct}% hit rate)")
     print(f"\nALL {len(rows)} BINARIES BUILT, PACKAGED, AND VERIFIED!")
 
 

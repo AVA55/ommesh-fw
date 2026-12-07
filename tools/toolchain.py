@@ -3,15 +3,47 @@
 Supports all 3 architectures (ARM Thumb-2, RISC-V RV32IMAC, Xtensa ESP32-S3) and all 10 boards.
 """
 import argparse
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 IS_WINDOWS = os.name == "nt"
 EXE = ".exe" if IS_WINDOWS else ""
+CACHE_DIR = Path(os.environ.get("MESHCORE_OBJCACHE_DIR") or (ROOT / "build" / ".objcache"))
+_CACHE_ENABLED = os.environ.get("MESHCORE_NO_CACHE", "").lower() not in ("1", "true", "yes")
+_CACHE_VERSION = "v1"
+_INC_RE = re.compile(r'^\s*(?:#\s*include|\.include|\.incbin)\s*["<]([^">]+)[">]', re.MULTILINE)
+
+_CACHE_LOCK = threading.Lock()
+_FILE_META_CACHE: dict[tuple[str, int, int], tuple[str, tuple[str, ...], bool, bool, bool]] = {}
+_TOOL_SIG_CACHE: dict[str, str] = {}
+_CACHE_STATS = {"hits": 0, "misses": 0}
+
+
+def set_cache_enabled(enabled: bool):
+    global _CACHE_ENABLED
+    _CACHE_ENABLED = bool(enabled)
+
+
+def is_cache_enabled() -> bool:
+    return _CACHE_ENABLED
+
+
+def reset_cache_stats():
+    with _CACHE_LOCK:
+        _CACHE_STATS["hits"] = 0
+        _CACHE_STATS["misses"] = 0
+
+
+def get_cache_stats() -> dict[str, int]:
+    with _CACHE_LOCK:
+        return dict(_CACHE_STATS)
 
 
 def _resolve_tool(name: str, env_dir: str, win_fallback: Path | None = None, aliases=()) -> Path:
@@ -78,11 +110,201 @@ def win_to_wsl(p: Path) -> str:
     return f"/mnt/{drive}{rest}"
 
 
+def _tool_signature(tool: Path) -> str:
+    key = str(tool)
+    with _CACHE_LOCK:
+        sig = _TOOL_SIG_CACHE.get(key)
+    if sig is not None:
+        return sig
+    try:
+        st = tool.stat()
+        sig = f"{tool.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        sig = str(tool)
+    with _CACHE_LOCK:
+        _TOOL_SIG_CACHE[key] = sig
+    return sig
+
+
+def _file_meta(p: Path):
+    """Return (sha256_hex, tuple_of_includes, uses_board, uses_role, uses_commit) for a file."""
+    rp = p.resolve()
+    st = rp.stat()
+    ckey = (str(rp), st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        cached = _FILE_META_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+    raw = rp.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    text = raw.decode("utf-8", errors="ignore")
+    incs = tuple(_INC_RE.findall(text))
+    uses_board = "TARGET_BOARD_" in text
+    uses_role = "ROLE_" in text
+    uses_commit = "OMMESH_BUILD_COMMIT" in text
+    meta = (digest, incs, uses_board, uses_role, uses_commit)
+    with _CACHE_LOCK:
+        _FILE_META_CACHE[ckey] = meta
+    return meta
+
+
+def _collect_deps(src: Path, include_dirs: list[Path]):
+    """Walk transitive #include / .include / .incbin dependencies of `src`.
+
+    Returns (sorted_deps_list_of_(rel_or_abs, sha256), uses_board, uses_role, uses_commit).
+    """
+    visited: dict[Path, str] = {}
+    uses_board = False
+    uses_role = False
+    uses_commit = False
+    stack = [src.resolve()]
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        if not cur.exists():
+            continue
+        digest, incs, ub, ur, uc = _file_meta(cur)
+        visited[cur] = digest
+        uses_board |= ub
+        uses_role |= ur
+        uses_commit |= uc
+        search_dirs = [cur.parent, *include_dirs]
+        for inc_name in incs:
+            for d in search_dirs:
+                cand = (d / inc_name).resolve()
+                if cand.is_file():
+                    if cand not in visited:
+                        stack.append(cand)
+                    break
+    items = []
+    for p, dig in visited.items():
+        try:
+            rel = p.relative_to(ROOT).as_posix()
+        except ValueError:
+            rel = str(p)
+        items.append((rel, dig))
+    items.sort()
+    return items, uses_board, uses_role, uses_commit
+
+
+_KEY_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_key_lock(cache_key: str) -> threading.Lock:
+    with _CACHE_LOCK:
+        lk = _KEY_LOCKS.get(cache_key)
+        if lk is None:
+            lk = threading.Lock()
+            _KEY_LOCKS[cache_key] = lk
+        return lk
+
+
+def _materialize_obj(cached_obj: Path, dst_obj: Path):
+    dst_obj.parent.mkdir(parents=True, exist_ok=True)
+    if dst_obj.exists():
+        try:
+            dst_obj.unlink()
+        except OSError:
+            pass
+    try:
+        os.link(cached_obj, dst_obj)
+    except OSError:
+        shutil.copyfile(cached_obj, dst_obj)
+
+
+def _compute_obj_cache_key(
+    kind: str,
+    arch: str,
+    tool: Path,
+    flags: list[str],
+    defines: list[str],
+    src: Path,
+    include_dirs: list[Path],
+) -> str:
+    deps, uses_board, uses_role, uses_commit = _collect_deps(src, include_dirs)
+    rel_defs = []
+    for d in defines:
+        name = d.split("=", 1)[0]
+        if name == "OMMESH_BUILD_COMMIT":
+            if uses_commit:
+                rel_defs.append(d)
+        elif name.startswith("TARGET_BOARD_"):
+            if uses_board:
+                rel_defs.append(d)
+        elif name.startswith("ROLE_"):
+            if uses_role:
+                rel_defs.append(d)
+        else:
+            rel_defs.append(d)
+    rel_defs.sort()
+
+    h = hashlib.sha256()
+    h.update(f"{_CACHE_VERSION}|{kind}|{arch}|{_tool_signature(tool)}\n".encode("utf-8"))
+    h.update(("F:" + "|".join(flags) + "\n").encode("utf-8"))
+    h.update(("D:" + "|".join(rel_defs) + "\n").encode("utf-8"))
+    for rel, dig in deps:
+        h.update(f"{rel}={dig}\n".encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
+def _cached_compile_or_asm(
+    kind: str,
+    arch: str,
+    tool: Path,
+    flags: list[str],
+    defines: list[str],
+    src: Path,
+    obj: Path,
+    include_dirs: list[Path],
+    cmd_builder,
+):
+    obj.parent.mkdir(parents=True, exist_ok=True)
+    if not _CACHE_ENABLED:
+        run(cmd_builder(obj))
+        return
+
+    cache_key = _compute_obj_cache_key(kind, arch, tool, flags, defines, src, include_dirs)
+    cached_obj = CACHE_DIR / f"{arch}_{kind}_{cache_key}.o"
+    if cached_obj.is_file():
+        with _CACHE_LOCK:
+            _CACHE_STATS["hits"] += 1
+        _materialize_obj(cached_obj, obj)
+        return
+
+    key_lock = _get_key_lock(cache_key)
+    with key_lock:
+        if cached_obj.is_file():
+            with _CACHE_LOCK:
+                _CACHE_STATS["hits"] += 1
+            _materialize_obj(cached_obj, obj)
+            return
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_obj = CACHE_DIR / f".tmp_{os.getpid()}_{threading.get_ident()}_{cache_key}.o"
+        try:
+            run(cmd_builder(tmp_obj))
+            try:
+                os.replace(tmp_obj, cached_obj)
+            except OSError:
+                if not cached_obj.is_file():
+                    shutil.copyfile(tmp_obj, cached_obj)
+                if tmp_obj.exists():
+                    tmp_obj.unlink(missing_ok=True)
+        except BaseException:
+            if tmp_obj.exists():
+                tmp_obj.unlink(missing_ok=True)
+            raise
+        with _CACHE_LOCK:
+            _CACHE_STATS["misses"] += 1
+        _materialize_obj(cached_obj, obj)
+
+
 def compile_c(arch: str, src: Path, obj: Path, defines=None):
     """Compile a freestanding C test harness source for QEMU verification."""
-    obj.parent.mkdir(parents=True, exist_ok=True)
-    inc = [f"-I{ROOT / 'include'}", f"-I{ROOT / 'tests'}"]
-    common = [
+    inc_dirs = [ROOT / "include", ROOT / "tests"]
+    inc = [f"-I{d}" for d in inc_dirs]
+    def_list = [f"ARCH_{arch.upper()}=1", *(defines or [])]
+    common_flags = [
         "-ffreestanding",
         "-nostdlib",
         "-fno-builtin",
@@ -90,48 +312,34 @@ def compile_c(arch: str, src: Path, obj: Path, defines=None):
         "-ffunction-sections",
         "-fdata-sections",
         "-Os",
-        f"-DARCH_{arch.upper()}=1",
-        *inc,
-        *[f"-D{d}" for d in (defines or [])],
     ]
     if arch == "arm":
-        cmd = [
-            LLVM_CLANG,
-            "--target=thumbv7em-none-eabihf",
-            "-mcpu=cortex-m4",
-            "-mthumb",
-            *common,
-            "-c",
-            src,
-            "-o",
-            obj,
-        ]
+        tool = LLVM_CLANG
+        arch_flags = ["--target=thumbv7em-none-eabihf", "-mcpu=cortex-m4", "-mthumb"]
     elif arch == "rv32":
-        cmd = [
-            LLVM_CLANG,
-            "--target=riscv32-unknown-none-elf",
-            "-march=rv32imac",
-            "-mabi=ilp32",
-            *common,
-            "-c",
-            src,
-            "-o",
-            obj,
-        ]
+        tool = LLVM_CLANG
+        arch_flags = ["--target=riscv32-unknown-none-elf", "-march=rv32imac", "-mabi=ilp32"]
     elif arch == "xtensa":
         # Use LX6 (esp32) GCC for QEMU C test harness so compiler never emits
         # ESP32-S3-only opcodes (e.g. salt/saltu) absent on qemu-xtensa dc232b.
-        cmd = [
-            XTENSA_ESP32_GCC,
-            *common,
-            "-c",
-            src,
-            "-o",
-            obj,
-        ]
+        tool = XTENSA_ESP32_GCC
+        arch_flags = []
     else:
         raise ValueError(f"Unknown arch: {arch}")
-    run(cmd)
+
+    all_flags = [*arch_flags, *common_flags]
+    def_args = [f"-D{d}" for d in def_list]
+    _cached_compile_or_asm(
+        "cc",
+        arch,
+        tool,
+        all_flags,
+        def_list,
+        src,
+        obj,
+        inc_dirs,
+        lambda out_o: [tool, *all_flags, *inc, *def_args, "-c", src, "-o", out_o],
+    )
 
 
 _BUILD_COMMIT = None
@@ -154,49 +362,33 @@ def _get_build_commit() -> str:
 
 
 def assemble(arch: str, src: Path, obj: Path, defines=None):
-    obj.parent.mkdir(parents=True, exist_ok=True)
-    inc = [f"-I{ROOT / 'include'}", f"-I{src.parent}"]
-    defs = [f'-DOMMESH_BUILD_COMMIT="{_get_build_commit()}"']
-    defs += [f"-D{d}" for d in (defines or [])]
+    inc_dirs = [ROOT / "include", src.parent]
+    inc = [f"-I{d}" for d in inc_dirs]
+    def_list = [f'OMMESH_BUILD_COMMIT="{_get_build_commit()}"', *(defines or [])]
     if arch == "arm":
-        cmd = [
-            LLVM_CLANG,
-            "--target=thumbv7em-none-eabihf",
-            "-mcpu=cortex-m4",
-            "-mthumb",
-            *inc,
-            *defs,
-            "-c",
-            src,
-            "-o",
-            obj,
-        ]
+        tool = LLVM_CLANG
+        arch_flags = ["--target=thumbv7em-none-eabihf", "-mcpu=cortex-m4", "-mthumb"]
     elif arch == "rv32":
-        cmd = [
-            LLVM_CLANG,
-            "--target=riscv32-unknown-none-elf",
-            "-march=rv32imac",
-            "-mabi=ilp32",
-            *inc,
-            *defs,
-            "-c",
-            src,
-            "-o",
-            obj,
-        ]
+        tool = LLVM_CLANG
+        arch_flags = ["--target=riscv32-unknown-none-elf", "-march=rv32imac", "-mabi=ilp32"]
     elif arch == "xtensa":
-        cmd = [
-            XTENSA_GCC,
-            *inc,
-            *defs,
-            "-c",
-            src,
-            "-o",
-            obj,
-        ]
+        tool = XTENSA_GCC
+        arch_flags = []
     else:
         raise ValueError(f"Unknown arch: {arch}")
-    run(cmd)
+
+    def_args = [f"-D{d}" for d in def_list]
+    _cached_compile_or_asm(
+        "asm",
+        arch,
+        tool,
+        arch_flags,
+        def_list,
+        src,
+        obj,
+        inc_dirs,
+        lambda out_o: [tool, *arch_flags, *inc, *def_args, "-c", src, "-o", out_o],
+    )
 
 
 def link_elf(arch: str, objs, elf: Path, ld_script: Path = None, entry: str = None):
@@ -225,28 +417,81 @@ def _qemu_bin(target: str) -> str:
     return shutil.which(f"qemu-{target}-static") or shutil.which(f"qemu-{target}") or f"qemu-{target}-static"
 
 
-def run_qemu(arch: str, elf: Path) -> int:
+def qemu_cmd(arch: str, elf: Path) -> list[str]:
     if IS_WINDOWS:
         wsl_elf = win_to_wsl(elf)
         if arch == "arm":
-            qcmd = ["wsl", "-d", "Ubuntu", "--", "qemu-arm-static", wsl_elf]
+            return ["wsl", "-d", "Ubuntu", "--", "qemu-arm-static", wsl_elf]
         elif arch == "rv32":
-            qcmd = ["wsl", "-d", "Ubuntu", "--", "qemu-riscv32-static", wsl_elf]
+            return ["wsl", "-d", "Ubuntu", "--", "qemu-riscv32-static", wsl_elf]
         elif arch == "xtensa":
-            qcmd = ["wsl", "-d", "Ubuntu", "--", "qemu-xtensa-static", "-cpu", "dc232b", wsl_elf]
+            return ["wsl", "-d", "Ubuntu", "--", "qemu-xtensa-static", "-cpu", "dc232b", wsl_elf]
         else:
             raise ValueError(f"Unknown arch: {arch}")
     else:
         elf_str = str(elf.resolve())
         if arch == "arm":
-            qcmd = [_qemu_bin("arm"), elf_str]
+            return [_qemu_bin("arm"), elf_str]
         elif arch == "rv32":
-            qcmd = [_qemu_bin("riscv32"), elf_str]
+            return [_qemu_bin("riscv32"), elf_str]
         elif arch == "xtensa":
-            qcmd = [_qemu_bin("xtensa"), "-cpu", "dc232b", elf_str]
+            return [_qemu_bin("xtensa"), "-cpu", "dc232b", elf_str]
         else:
             raise ValueError(f"Unknown arch: {arch}")
-    return run(qcmd, check=False)
+
+
+def run_qemu(arch: str, elf: Path) -> int:
+    return run(qemu_cmd(arch, elf), check=False)
+
+
+_WSL_LAUNCH_LOCK = threading.Lock()
+_WSL_SEM = threading.Semaphore(3)
+
+
+def _is_wsl_transient_error(res: subprocess.CompletedProcess) -> bool:
+    if not IS_WINDOWS or res.returncode == 0:
+        return False
+    raw = (res.stdout or "") + "\n" + (res.stderr or "")
+    cleaned = raw.replace("\x00", "")
+    return "Wsl/Service" in cleaned or "E_UNEXPECTED" in cleaned or res.returncode in (-1, 4294967295)
+
+
+def run_qemu_capture(arch: str, elf: Path) -> subprocess.CompletedProcess:
+    cmd = qemu_cmd(arch, elf)
+    if not IS_WINDOWS:
+        return subprocess.run(cmd, capture_output=True, text=True)
+    # Windows WSL service can return transient E_UNEXPECTED if too many wsl.exe
+    # instances cold-launch on the exact same millisecond. Limit concurrency & retry.
+    import time
+    last_res = None
+    for attempt in range(3):
+        with _WSL_SEM:
+            with _WSL_LAUNCH_LOCK:
+                time.sleep(0.03)
+            res = subprocess.run(cmd, capture_output=True, text=True)
+        last_res = res
+        if not _is_wsl_transient_error(res):
+            return res
+        time.sleep(0.25 * (attempt + 1))
+    return last_res
+
+
+def build_qemu_elf(arch: str, sources, elf: Path, defines=None) -> Path:
+    out_dir = elf.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    objs = []
+    for idx, s in enumerate(sources):
+        src_path = Path(s)
+        if not src_path.is_absolute():
+            src_path = (ROOT / src_path).resolve()
+        obj = out_dir / f"{idx}_{src_path.stem}.o"
+        if src_path.suffix.lower() == ".c":
+            compile_c(arch, src_path, obj, defines=defines)
+        else:
+            assemble(arch, src_path, obj, defines=defines)
+        objs.append(obj)
+    link_elf(arch, objs, elf, entry="_start")
+    return elf
 
 
 def size_elf(arch: str, elf: Path) -> str:
@@ -383,18 +628,23 @@ def build_board(board: str, role: str, quiet: bool = False):
 
 def main():
     ap = argparse.ArgumentParser(description="ommesh-fw build & QEMU runner")
+    ap.add_argument("--no-cache", action="store_true", help="Disable incremental .o object cache")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_build = sub.add_parser("build", help="Build one or all board images")
     p_build.add_argument("--board", default="all", help="Board name or 'all'")
     p_build.add_argument("--role", default="all", help="repeater, companion, or 'all'")
+    p_build.add_argument("--no-cache", action="store_true", help="Disable incremental .o object cache")
 
     p_qemu = sub.add_parser("qemu", help="Assemble, link and run a QEMU test ELF")
     p_qemu.add_argument("arch", choices=["arm", "rv32", "xtensa"])
     p_qemu.add_argument("sources", nargs="+", type=Path)
     p_qemu.add_argument("--out", type=Path, default=None)
+    p_qemu.add_argument("--no-cache", action="store_true", help="Disable incremental .o object cache")
 
     args = ap.parse_args()
+    if getattr(args, "no_cache", False):
+        set_cache_enabled(False)
     if args.cmd == "build":
         targets = list(BOARDS.keys()) if args.board == "all" else [args.board]
         for b in targets:
@@ -407,18 +657,8 @@ def main():
                 build_installer(inst_board)
     elif args.cmd == "qemu":
         out_dir = args.out.parent if args.out else (ROOT / "build" / f"test_{args.arch}_{os.getpid()}")
-        out_dir.mkdir(parents=True, exist_ok=True)
-        objs = []
-        for idx, s in enumerate(args.sources):
-            src_path = s.resolve()
-            obj = out_dir / f"{idx}_{s.stem}.o"
-            if src_path.suffix.lower() == ".c":
-                compile_c(args.arch, src_path, obj)
-            else:
-                assemble(args.arch, src_path, obj)
-            objs.append(obj)
         elf = args.out or (out_dir / "test.elf")
-        link_elf(args.arch, objs, elf, entry="_start")
+        build_qemu_elf(args.arch, args.sources, elf)
         rc = run_qemu(args.arch, elf)
         sys.exit(rc)
 
