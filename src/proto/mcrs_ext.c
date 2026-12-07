@@ -390,7 +390,10 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         out[2] = MCRS_VERSION;
         out[3] = wb;
         out[4] = wr;
-        mc_wr_le32(out + 5, 0u);
+#ifndef MCFW_COUNTER
+#define MCFW_COUNTER 0u
+#endif
+        mc_wr_le32(out + 5, (u32)(MCFW_COUNTER));
         mc_wr_le32(out + 9, caps);
         out[13] = 11u;
         memcpy(out + 14, k_mcrs_ver, 11u);
@@ -974,24 +977,24 @@ u32 mc_flood_guard_check(void *fg_ptr, u32 op, const u8 *peer6,
 
 u32 mc_pass_throttle_check(NodeState *n, u32 now_ms, u32 failed) {
     u8 *base = (u8 *)n;
-    u32 fails = mc_rd_le32(base + NODE_OFF_PASS_FAILS);
+    u32 fails = (u32)mc_rd_le16(base + NODE_OFF_PASS_FAILS);
     u32 win_ms = mc_rd_le32(base + NODE_OFF_PASS_WIN_MS);
 
-    if (fails > 0) {
+    if (fails > 0u) {
         if ((now_ms - win_ms) >= RPTR_PASS_LOCKOUT_MS) {
-            fails = 0;
-            mc_wr_le32(base + NODE_OFF_PASS_FAILS, 0u);
+            fails = 0u;
+            mc_wr_le16(base + NODE_OFF_PASS_FAILS, 0u);
         } else if (fails >= RPTR_PASS_MAX_FAILS) {
-            return 0;
+            return 0u;
         }
     }
     if (failed) {
-        if (fails == 0) {
+        if (fails == 0u) {
             mc_wr_le32(base + NODE_OFF_PASS_WIN_MS, now_ms);
         }
-        mc_wr_le32(base + NODE_OFF_PASS_FAILS, fails + 1u);
+        mc_wr_le16(base + NODE_OFF_PASS_FAILS, (u16)(fails + 1u));
     }
-    return 1;
+    return 1u;
 }
 
 typedef struct {

@@ -82,9 +82,13 @@ typedef struct __attribute__((packed)) {
     u8  ver[12];
 } McrsMetaRecord;
 
+#ifndef MCFW_COUNTER
+#define MCFW_COUNTER 0u
+#endif
+
 #define MCRS_META_INIT { \
     {'M','C','R','S'}, (u8)MCRS_VERSION, (u8)MCRS_META_BOARD, (u8)MCRS_META_ROLE, 0u, \
-    0u, (u32)(MCRS_META_CAPS), 11u, "ommesh-fw 1" \
+    (u32)(MCFW_COUNTER), (u32)(MCRS_META_CAPS), 11u, "ommesh-fw 1" \
 }
 
 __attribute__((section(".mcrs"), used, aligned(4)))
@@ -646,19 +650,22 @@ void mc_ota_init(void *sess, const OtaTargetVtable *vt, void *ctx) {
     s->vt  = vt;
     s->ctx = ctx;
 #if defined(ARCH_ARM)
-    s->board = (u8)MCRS_META_BOARD;
-    s->role  = (u8)MCRS_META_ROLE;
+    s->board   = (u8)MCRS_META_BOARD;
+    s->role    = (u8)MCRS_META_ROLE;
+    s->counter = (u32)(MCFW_COUNTER);
 #elif defined(ARCH_RV32)
-    s->policy.board = (u8)MCRS_META_BOARD;
-    s->policy.role  = (u8)MCRS_META_ROLE;
-    s->scratch_buf  = g_ota_work_buf;
-    s->scratch_cap  = sizeof(g_ota_work_buf);
-    s->fw_version   = k_ota_default_ver;
+    s->policy.board       = (u8)MCRS_META_BOARD;
+    s->policy.role        = (u8)MCRS_META_ROLE;
+    s->policy.min_counter = (u32)(MCFW_COUNTER);
+    s->scratch_buf        = g_ota_work_buf;
+    s->scratch_cap        = sizeof(g_ota_work_buf);
+    s->fw_version         = k_ota_default_ver;
 #else
-    s->policy.board = (u8)MCRS_META_BOARD;
-    s->policy.role  = (u8)MCRS_META_ROLE;
-    s->scratch_buf  = g_ota_work_buf;
-    s->scratch_cap  = sizeof(g_ota_work_buf);
+    s->policy.board       = (u8)MCRS_META_BOARD;
+    s->policy.role        = (u8)MCRS_META_ROLE;
+    s->policy.min_counter = (u32)(MCFW_COUNTER);
+    s->scratch_buf        = g_ota_work_buf;
+    s->scratch_cap        = sizeof(g_ota_work_buf);
 #endif
     g_ui_ota_state    = 0u;
     g_ui_ota_decision = 0u;

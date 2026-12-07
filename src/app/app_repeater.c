@@ -107,6 +107,7 @@ extern u32  sd_ble_is_connected(void);
 extern u32  _app_fl_read(void *ctx, u32 addr, u8 *dst, u32 len);
 extern u32  _app_fl_erase(void *ctx, u32 addr, u32 len);
 extern void _app_apply_ota_if_ready(void);
+extern u32  app_techo_rollback(void);
 extern i32  app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms);
 
 extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 p0, u32 p1, u32 p2);
@@ -1241,6 +1242,7 @@ static void rep_poll_radio_rx(u32 now_ms) {
             hal_delay_ms(200u);
             rep_tx_packet_raw(&g_ack_pkt, 1u, 1u);
 #else
+            if (g_esp_sim_flash_ptr == 0u) hal_delay_ms(150u);
             rep_tx_packet_raw(&g_ack_pkt, 0u, 0u);
 #endif
             g_ack_pkt.payload_len = 0u;
@@ -1250,6 +1252,7 @@ static void rep_poll_radio_rx(u32 now_ms) {
             hal_delay_ms(300u);
             rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);
 #else
+            if (g_esp_sim_flash_ptr == 0u) hal_delay_ms(200u);
             rep_tx_packet_raw(&g_reply_pkt, 0u, 0u);
 #endif
             g_reply_pkt.payload_len = 0u;
@@ -1465,7 +1468,7 @@ static void rep_boot_init(void) {
     u32 flash_base = mc_rd_le32(board_config + BCFG_FLASH_ADDR);
     mc_wr_le32(g_app_flash_ops + 16u, flash_base);
 
-    u32 rec_addr  = (bid == BOARD_TECHO) ? 0u : 0x000D9000u;
+    u32 rec_addr  = (bid == BOARD_TECHO) ? 0x011FF000u : 0x000D9000u;
     u32 trial_sec = (bid == BOARD_TECHO) ? 0x01008000u : 0x000E2000u;
     u32 mcrs_base = (bid == BOARD_TECHO) ? 0x01000000u : 0x000DA000u;
 
@@ -1479,7 +1482,7 @@ static void rep_boot_init(void) {
 
     u32 rb_hit = 0u;
     i32 tlen = mc_storage_load_pair_safe(g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, 256u);
-    if (tlen >= 1 && g_plan_buf[0] != 0xFFu) {
+    if (tlen >= 1 && g_plan_buf[0] < 0xFEu) {
         if (g_plan_buf[0] >= 3u) {
             g_rptr_trial = 2u;
             rb_hit = 1u;
@@ -1493,6 +1496,9 @@ static void rep_boot_init(void) {
     if (!rb_hit) g_rptr_trial = mc_fwstate_boot_trial(g_fw_st);
     if (g_rptr_trial == 2u) {
         mc_crash_record(NULL, CRASH_OTA_ROLLBACK, (u32)(uintptr_t)&rep_boot_init, 0u, 0u, 0u, 0u);
+        if (bid == BOARD_TECHO) {
+            app_techo_rollback();
+        }
     }
     u32 clen = mc_crash_format(NULL, g_cli_resp, 128u);
     if (clen > 0u) hal_serial_write(g_cli_resp, clen);
@@ -1652,13 +1658,12 @@ static void rep_boot_init(void) {
 
     u8 seed[MC_SEED_SIZE];
     memset(seed, 0, sizeof(seed));
-    if (loaded != 0u) {
 #if defined(ARCH_RV32)
-        memcpy(g_ota_sess + 128u, &g_rptr_ota_policy, 16u);
+    memcpy(g_ota_sess + 128u, &g_rptr_ota_policy, 16u);
 #else
-        memcpy(g_ota_sess + 8u, &g_rptr_ota_policy, 16u);
+    memcpy(g_ota_sess + 8u, &g_rptr_ota_policy, 16u);
 #endif
-    } else {
+    if (loaded == 0u) {
         u32 migrated = 0u;
 #if defined(ARCH_RV32)
         migrated = mc_lfs_read_upstream_key(g_app_nvm_flash, NVM_ARENA_SIZE,
@@ -2011,7 +2016,10 @@ void app_main(void) {
                             mc_repeater_erase_storage(&g_esp_flash_ops, g_esp_mc_base);
                             g_node_state.flags |= NODE_FLAG_REBOOT;
                         } else {
-                            if (do_prefs) mc_repeater_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot);
+                            if (do_prefs) {
+                                memcpy(g_ota_sess + 128u, &g_rptr_ota_policy, 16u);
+                                mc_repeater_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot);
+                            }
                             if (do_reg)   mc_repeater_save_regions(&g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot);
                             if (do_id)    mc_repeater_save_identity(&g_node_state, &g_esp_flash_ops, g_esp_mc_base);
                         }
@@ -2022,7 +2030,10 @@ void app_main(void) {
                             mc_repeater_erase_storage(&g_esp_flash_ops, g_esp_mc_base);
                             g_node_state.flags |= NODE_FLAG_REBOOT;
                         } else {
-                            if (do_prefs) mc_repeater_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_nvm_stage);
+                            if (do_prefs) {
+                                memcpy(g_ota_sess + 8u, &g_rptr_ota_policy, 16u);
+                                mc_repeater_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_nvm_stage);
+                            }
                             if (do_reg)   mc_repeater_save_regions(&g_esp_flash_ops, g_esp_mc_base, g_nvm_stage);
                             if (do_id)    mc_repeater_save_identity(&g_node_state, &g_esp_flash_ops, g_esp_mc_base);
                         }

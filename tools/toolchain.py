@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -24,6 +25,38 @@ _CACHE_LOCK = threading.Lock()
 _FILE_META_CACHE: dict[tuple[str, int, int], tuple[str, tuple[str, ...], bool, bool, bool]] = {}
 _TOOL_SIG_CACHE: dict[str, str] = {}
 _CACHE_STATS = {"hits": 0, "misses": 0}
+
+# Production root key fingerprint pinned by nw.ommesh.ru / meshcore-rs releases.
+DEFAULT_RELEASE_ROOT = "7da3cdc4aca52140a5e650646d58df737625536027bd16e78fa50f1b88a012ea"
+
+
+def mcfw_defines(mcfw_counter: int | None = None, mcfw_root: str | None = None) -> list[str]:
+    """Build preprocessor -D flags for MCFW_COUNTER and compiled-in MCFW_ROOT."""
+    if mcfw_counter is None:
+        raw_ctr = os.environ.get("MCFW_COUNTER", "").strip()
+        mcfw_counter = int(raw_ctr, 0) if raw_ctr else 0
+    if mcfw_counter < 0 or mcfw_counter > 0xFFFFFFFF:
+        raise ValueError(f"MCFW_COUNTER out of u32 range: {mcfw_counter}")
+
+    if mcfw_root is None:
+        mcfw_root = os.environ.get("MCFW_ROOT", "").strip()
+    else:
+        mcfw_root = mcfw_root.strip()
+    if mcfw_root.lower() in ("nw", "default", "ommesh"):
+        mcfw_root = DEFAULT_RELEASE_ROOT
+
+    defs = [f"MCFW_COUNTER={mcfw_counter}"]
+    if mcfw_root:
+        raw = bytes.fromhex(mcfw_root)
+        if len(raw) != 32:
+            raise ValueError(f"MCFW_ROOT must be 64 hex chars (32 bytes), got {len(raw)} bytes")
+        words = struct.unpack("<8I", raw)
+        defs.append("MCFW_DEFAULT_ROOT_EN=1")
+        for i, w in enumerate(words):
+            defs.append(f"MCFW_ROOT_W{i}=0x{w:08X}u")
+    else:
+        defs.append("MCFW_DEFAULT_ROOT_EN=0")
+    return defs
 
 
 def set_cache_enabled(enabled: bool):
@@ -618,7 +651,8 @@ def build_installer(board: str, quiet: bool = False):
     return bin_path
 
 
-def build_board(board: str, role: str, quiet: bool = False):
+def build_board(board: str, role: str, quiet: bool = False,
+                mcfw_counter: int | None = None, mcfw_root: str | None = None):
     cfg = BOARDS[board]
     arch = cfg["arch"]
     out_dir = ROOT / "build" / f"{board}-{role}"
@@ -631,6 +665,8 @@ def build_board(board: str, role: str, quiet: bool = False):
 
     role_macro = f"ROLE_{role.upper()}=1"
     board_macro = f"TARGET_BOARD_{board.upper().replace('-', '_')}=1"
+    rel_macros = mcfw_defines(mcfw_counter=mcfw_counter, mcfw_root=mcfw_root)
+    asm_rel_macros = [d[:-1] if d.startswith("MCFW_ROOT_W") and d.endswith("u") else d for d in rel_macros]
     obj_root = out_dir / "obj"
     if obj_root.exists():
         shutil.rmtree(obj_root)
@@ -639,9 +675,9 @@ def build_board(board: str, role: str, quiet: bool = False):
         rel = s.relative_to(ROOT).with_suffix(".o")
         obj = obj_root / rel
         if s.suffix.lower() == ".c":
-            compile_c(arch, s, obj, defines=[role_macro, board_macro], firmware=True)
+            compile_c(arch, s, obj, defines=[role_macro, board_macro, *rel_macros], firmware=True)
         else:
-            assemble(arch, s, obj, defines=[role_macro, board_macro])
+            assemble(arch, s, obj, defines=[role_macro, board_macro, *asm_rel_macros])
         objs.append(obj)
 
     ld_script = ROOT / "boards" / board / "linker.ld"
@@ -668,6 +704,10 @@ def main():
     p_build = sub.add_parser("build", help="Build one or all board images")
     p_build.add_argument("--board", default="all", help="Board name or 'all'")
     p_build.add_argument("--role", default="all", help="repeater, companion, or 'all'")
+    p_build.add_argument("--counter", type=lambda s: int(s, 0), default=None,
+                         help="Monotonic release build counter (MCFW_COUNTER, default env or 0)")
+    p_build.add_argument("--root", default=None,
+                         help="Compiled-in default root key fingerprint (64 hex or 'nw', default env or none)")
     p_build.add_argument("--no-cache", action="store_true", help="Disable incremental .o object cache")
 
     p_qemu = sub.add_parser("qemu", help="Assemble, link and run a QEMU test ELF")
@@ -685,7 +725,7 @@ def main():
             roles = BOARDS[b]["roles"] if args.role == "all" else [args.role]
             for r in roles:
                 if r in BOARDS[b]["roles"]:
-                    build_board(b, r)
+                    build_board(b, r, mcfw_counter=args.counter, mcfw_root=args.root)
         if args.board == "all":
             for inst_board in ("promicro", "t-echo"):
                 build_installer(inst_board)

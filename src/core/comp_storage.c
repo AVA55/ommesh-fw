@@ -208,7 +208,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             copy_cstr_lim(v, g_rptr_wifi_pwd, 64u);
         } else if ((v = match_pfx(p, "wifi_enabled=")) != 0) {
             g_rptr_wifi_en = parse_scaled(v, 1u);
-        } else if ((v = match_pfx(p, "fw_auto=")) != 0) {
+        } else if ((v = match_pfx(p, "fw_mode=")) != 0 || (v = match_pfx(p, "fw_auto=")) != 0) {
             u32 fa = parse_scaled(v, 1u);
             if (fa <= 2u) cp->fw_mode = (u8)fa;
         } else if ((v = match_pfx(p, "fw_channel=")) != 0) {
@@ -429,17 +429,40 @@ static void lnt_stream_contacts(const LntView *v, u32 voff, u32 rem, u8 *scratch
     g_comp_contact_cnt = cnt;
 }
 
-u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
-                                 u8 *scratch_4k, u32 *out_fem_lna) {
-    u32 got_id = 0u;
+#ifndef MCFW_COUNTER
+#define MCFW_COUNTER 0u
+#endif
+
+static void comp_init_ota_policy(u8 board_id) {
     g_comp_ota_policy.roots     = g_comp_ota_roots;
     g_comp_ota_policy.root_cnt  = 0u;
     g_comp_ota_policy.owners    = g_comp_ota_owners;
     g_comp_ota_policy.owner_cnt = 0u;
-    g_comp_ota_policy.board_id  = 0u;
+    g_comp_ota_policy.board_id  = board_id;
     g_comp_ota_policy.role_id   = MCRS_ROLE_COMPANION;
     g_comp_ota_policy._pad      = 0u;
-    g_comp_ota_policy.min_build = 0u;
+    g_comp_ota_policy.min_build = (u32)(MCFW_COUNTER);
+
+    mc_cli_prefs_ensure_init();
+#if defined(MCFW_DEFAULT_ROOT_EN) && MCFW_DEFAULT_ROOT_EN
+    {
+        const u32 def_root[8] = {
+            (u32)(MCFW_ROOT_W0), (u32)(MCFW_ROOT_W1), (u32)(MCFW_ROOT_W2), (u32)(MCFW_ROOT_W3),
+            (u32)(MCFW_ROOT_W4), (u32)(MCFW_ROOT_W5), (u32)(MCFW_ROOT_W6), (u32)(MCFW_ROOT_W7),
+        };
+        for (u32 i = 0u; i < 8u; i++) {
+            mc_wr_le32(g_comp_ota_roots + i * 4u, def_root[i]);
+        }
+        g_comp_ota_policy.root_cnt = 1u;
+        g_cli_prefs.fw_root_cnt    = 1u;
+    }
+#endif
+}
+
+u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
+                                 u8 *scratch_4k, u32 *out_fem_lna) {
+    u32 got_id = 0u;
+    comp_init_ota_policy(0u);
     g_comp_ble_pin   = 0u;
     g_comp_bonds_len = 0u;
     g_comp_mcrs_base = 0u;
@@ -548,7 +571,196 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     return got_id;
 }
 
+static u32 crc32_step(u32 crc, u8 byte) {
+    crc ^= (u32)byte;
+    for (u32 b = 0u; b < 8u; b++) {
+        u32 mask = -(crc & 1u);
+        crc = (crc >> 1) ^ (0xEDB88320u & mask);
+    }
+    return crc;
+}
+
+u32 mc_companion_lnt_take_back(NodeState *node, const FlashOps *fl, u8 *scratch_4k) {
+    if (!node || !fl || !scratch_4k) return 0u;
+    if (g_comp_mcrs_lent == 0u || !mc_storage_save_pair_safe) return 0u;
+    if (node->board_id == BOARD_TECHO) return 0u;
+
+    u32 comp_base, comp_size;
+    LntView lv = { fl, 0u, 0u, 0u, 0u };
+    if (node->board_id == BOARD_T096 || node->board_id == BOARD_MESHPOCKET) {
+        comp_base = 0x0009C000u; comp_size = 0x00038000u;
+        lv.a0_base = 0x00092000u; lv.a0_end = 0x0009C000u;
+    } else {
+        comp_base = 0x0008F000u; comp_size = 0x00042000u;
+        lv.a0_base = 0x000D1000u; lv.a0_end = 0x000D6000u;
+        lv.a1_base = 0x000ED000u; lv.a1_end = 0x000F4000u;
+    }
+
+    if (lnt_read(&lv, 0u, scratch_4k, 16u) != 0) return 0u;
+    if (mc_rd_le32(scratch_4k) != 0x5352434Du ||
+        mc_rd_le32(scratch_4k + 4u) != 0x544E4C2Du) {
+        return 0u;
+    }
+
+    /* Step 1: Index newest valid TAG_BLOB (keys 0..4) and TAG_CONTACTS (tag 2) */
+    u32 blob_at[6]  = {0u, 0u, 0u, 0u, 0u, 0u};
+    u32 blob_len[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+    u32 contacts_at = 0u, contacts_len = 0u;
+    u32 vcap = (lv.a0_end - lv.a0_base) + (lv.a1_end - lv.a1_base);
+    u32 at = 16u;
+    while (at + 12u <= vcap) {
+        u8 hdr[12];
+        if (lnt_read(&lv, at, hdr, 12u) != 0) break;
+        if (mc_rd_le32(hdr) != 0x5252434Du) break; /* "MCRR" */
+        u8  tag  = hdr[4];
+        u8  key  = hdr[5];
+        u16 dlen = mc_rd_le16(hdr + 6u);
+        u32 want_crc = mc_rd_le32(hdr + 8u);
+        u32 rec_sz = ((u32)dlen + 15u) & ~3u;
+        if (at + rec_sz > vcap) break;
+        if (lnt_crc32(&lv, at + 12u, dlen, scratch_4k) == want_crc) {
+            if (tag == 1u && key <= 5u && dlen <= 3584u) {
+                blob_at[key]  = at + 12u;
+                blob_len[key] = dlen;
+            } else if (tag == 2u && dlen > 0u) {
+                contacts_at  = at + 12u;
+                contacts_len = dlen;
+            }
+        }
+        at += rec_sz;
+    }
+
+    /* Must have valid CompBlob::Identity (key 0, len 96) before touching COMPANION_REGION */
+    if (blob_at[0] == 0u || blob_len[0] != 96u) return 0u;
+
+    /* Step 2: Erase COMPANION_REGION [comp_base .. comp_base + comp_size) */
+    for (u32 addr = comp_base; addr < comp_base + comp_size; addr += 4096u) {
+        if (fl->erase(fl->ctx, addr, 4096u) != MC_FL_OK) return 0u;
+    }
+
+    /* Step 3: Write CompBlob keys 0..4 (Identity, Prefs, Channels, Clock, Bonds) */
+    for (u32 key = 0u; key < 5u; key++) {
+        if (blob_at[key] == 0u || blob_len[key] == 0u) continue;
+        if (lnt_read(&lv, blob_at[key], scratch_4k, blob_len[key]) != 0) return 0u;
+        u32 sec_a = comp_base + key * 0x2000u;
+        if (mc_storage_save_pair_safe(fl, sec_a, sec_a + 0x1000u, scratch_4k, blob_len[key]) == 0u) {
+            return 0u;
+        }
+    }
+
+    /* Step 4: Write CompBlob::Layout (key=5, +0xA000/+0xB000) = "ring" */
+    {
+        static const u8 ring_tag[4] = { 'r', 'i', 'n', 'g' };
+        if (mc_storage_save_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, ring_tag, 4u) == 0u) {
+            return 0u;
+        }
+    }
+
+    /* Step 5: Stream-unpack TAG_CONTACTS -> MCLG snapshot at comp_base + 0x14000 */
+    if (contacts_at != 0u && comp_size > 0x14000u + 16u) {
+        u32 mclg_base = comp_base + 0x14000u;
+        u32 max_mclg  = comp_size - 0x14000u - 16u;
+        u8 *wbuf = scratch_4k;
+        u8 *rbuf = scratch_4k + 256u;
+
+        /* Pass 1: Measure unpacked_len & CRC32 */
+        u32 unpacked_len = 0u;
+        u32 crc = 0xFFFFFFFFu;
+        u32 expect_run = 0u;
+        u32 cur_at = contacts_at;
+        u32 rem = contacts_len;
+        while (rem > 0u) {
+            u32 ch = (rem > 256u) ? 256u : rem;
+            if (lnt_read(&lv, cur_at, rbuf, ch) != 0) return 0u;
+            cur_at += ch;
+            rem    -= ch;
+            for (u32 i = 0u; i < ch; i++) {
+                u8 b = rbuf[i];
+                if (expect_run) {
+                    expect_run = 0u;
+                    for (u32 z = 0u; z < (u32)b; z++) {
+                        unpacked_len++;
+                        crc = crc32_step(crc, 0u);
+                    }
+                } else if (b == 0u) {
+                    expect_run = 1u;
+                } else {
+                    unpacked_len++;
+                    crc = crc32_step(crc, b);
+                }
+            }
+        }
+        u32 unpacked_crc = ~crc;
+
+        if (unpacked_len > max_mclg) return 0u;
+        if (unpacked_len > 0u) {
+            /* Pass 2: Stream-unpack straight into MCLG body @ mclg_base + 16 */
+            u32 dst_addr = mclg_base + 16u;
+            u32 wfill = 0u;
+            expect_run = 0u;
+            cur_at = contacts_at;
+            rem = contacts_len;
+            while (rem > 0u) {
+                u32 ch = (rem > 256u) ? 256u : rem;
+                if (lnt_read(&lv, cur_at, rbuf, ch) != 0) return 0u;
+                cur_at += ch;
+                rem    -= ch;
+                for (u32 i = 0u; i < ch; i++) {
+                    u8 b = rbuf[i];
+                    if (expect_run) {
+                        expect_run = 0u;
+                        for (u32 z = 0u; z < (u32)b; z++) {
+                            wbuf[wfill++] = 0u;
+                            if (wfill == 256u) {
+                                if (fl->write(fl->ctx, dst_addr, wbuf, 256u) != MC_FL_OK) return 0u;
+                                dst_addr += 256u;
+                                wfill = 0u;
+                            }
+                        }
+                    } else if (b == 0u) {
+                        expect_run = 1u;
+                    } else {
+                        wbuf[wfill++] = b;
+                        if (wfill == 256u) {
+                            if (fl->write(fl->ctx, dst_addr, wbuf, 256u) != MC_FL_OK) return 0u;
+                            dst_addr += 256u;
+                            wfill = 0u;
+                        }
+                    }
+                }
+            }
+            if (wfill > 0u) {
+                u32 a4 = (wfill + 3u) & ~3u;
+                for (u32 i = wfill; i < a4; i++) wbuf[i] = 0xFFu;
+                if (fl->write(fl->ctx, dst_addr, wbuf, a4) != MC_FL_OK) return 0u;
+            }
+
+            /* Commit MCLG header: [seq=1, len, crc] at +4..+15 FIRST, then "MCLG" at +0..+3 LAST */
+            u8 mhdr[16];
+            mc_wr_le32(mhdr + 0u, 0x474C434Du); /* "MCLG" */
+            mc_wr_le32(mhdr + 4u, 1u);
+            mc_wr_le32(mhdr + 8u, unpacked_len);
+            mc_wr_le32(mhdr + 12u, unpacked_crc);
+            if (fl->write(fl->ctx, mclg_base + 4u, mhdr + 4u, 12u) != MC_FL_OK) return 0u;
+            if (fl->write(fl->ctx, mclg_base, mhdr, 4u) != MC_FL_OK) return 0u;
+        }
+    }
+
+    /* Step 6: Retire MCRS-LNT by zeroing 8-byte header magic without erasing */
+    {
+        static const u8 zeros8[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        if (fl->write(fl->ctx, lv.a0_base, zeros8, 8u) != MC_FL_OK) return 0u;
+    }
+    g_comp_mcrs_lent = 0u;
+    g_comp_mcrs_base = comp_base;
+    return 1u;
+}
+
 #else /* RV32 / Xtensa (ESP32-C6 / ESP32-S3) */
+
+#ifndef MCFW_COUNTER
+#define MCFW_COUNTER 0u
+#endif
 
 u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
                                  u32 comp_base, u32 comp_size, u8 *scratch_4k) {
@@ -563,7 +775,22 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
 #endif
     g_comp_ota_policy.role_id   = MCRS_ROLE_COMPANION;
     g_comp_ota_policy._pad      = 0u;
-    g_comp_ota_policy.min_build = 0u;
+    g_comp_ota_policy.min_build = (u32)(MCFW_COUNTER);
+
+    mc_cli_prefs_ensure_init();
+#if defined(MCFW_DEFAULT_ROOT_EN) && MCFW_DEFAULT_ROOT_EN
+    {
+        const u32 def_root[8] = {
+            (u32)(MCFW_ROOT_W0), (u32)(MCFW_ROOT_W1), (u32)(MCFW_ROOT_W2), (u32)(MCFW_ROOT_W3),
+            (u32)(MCFW_ROOT_W4), (u32)(MCFW_ROOT_W5), (u32)(MCFW_ROOT_W6), (u32)(MCFW_ROOT_W7),
+        };
+        for (u32 i = 0u; i < 8u; i++) {
+            mc_wr_le32(g_comp_ota_roots + i * 4u, def_root[i]);
+        }
+        g_comp_ota_policy.root_cnt = 1u;
+        g_cli_prefs.fw_root_cnt    = 1u;
+    }
+#endif
 
     mc_companion_init_channels();
     if (!mc_storage_load_pair_safe) return 0u;
@@ -666,7 +893,7 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
     mc_buf_puts(scratch_4k, cap, &pos, "wifi_enabled="); mc_buf_put_u32(scratch_4k, cap, &pos, g_rptr_wifi_en); mc_buf_putc(scratch_4k, cap, &pos, '\n');
-    mc_buf_puts(scratch_4k, cap, &pos, "fw_auto="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fw_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "fw_mode="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fw_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "fw_channel="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->fw_channel); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     if (cp->fw_server[0]) {
         mc_buf_puts(scratch_4k, cap, &pos, "fw_server=");

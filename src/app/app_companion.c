@@ -106,6 +106,7 @@ extern u32  sd_ble_take_bonds_dirty(const u8 **out_ptr);
 extern u32  _app_fl_read(void *ctx, u32 addr, u8 *dst, u32 len);
 extern u32  _app_fl_erase(void *ctx, u32 addr, u32 len);
 extern void _app_apply_ota_if_ready(void);
+extern u32  app_techo_rollback(void);
 extern i32  app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms);
 
 extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 p0, u32 p1, u32 p2);
@@ -1389,10 +1390,10 @@ static void comp_boot_init(void) {
     u32 flash_base = mc_rd_le32(board_config + BCFG_FLASH_ADDR);
     mc_wr_le32(g_app_flash_ops + 16u, flash_base);
 
-    /* Clear residual meshcore-rs installer RECORD page */
+    /* Clear residual meshcore-rs / T-Echo QSPI installer RECORD page */
     u32 rec_addr = 0x000D9000u;
     if (bid == BOARD_T096 || bid == BOARD_MESHPOCKET) rec_addr = 0x0008F000u;
-    else if (bid == BOARD_TECHO) rec_addr = 0u;
+    else if (bid == BOARD_TECHO) rec_addr = 0x011FF000u;
     if (rec_addr != 0u) {
         u8 tmp4[4];
         _app_fl_read(NULL, rec_addr, tmp4, 4u);
@@ -1405,7 +1406,7 @@ static void comp_boot_init(void) {
     u32 trial_sec = arm_trial_sector(bid);
     u32 rb_hit = 0u;
     i32 tlen = mc_storage_load_pair_safe((const FlashOps *)g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, 256u);
-    if (tlen >= 1 && g_plan_buf[0] != 0xFFu) {
+    if (tlen >= 1 && g_plan_buf[0] < 0xFEu) {
         if (g_plan_buf[0] >= 3u) {
             g_trial_boot = 2u;
             rb_hit = 1u;
@@ -1421,6 +1422,9 @@ static void comp_boot_init(void) {
     }
     if (g_trial_boot == 2u) {
         mc_crash_record(NULL, CRASH_OTA_ROLLBACK, (u32)(uintptr_t)&comp_boot_init, 0u, 0u, 0u, 0u);
+        if (bid == BOARD_TECHO) {
+            app_techo_rollback();
+        }
     }
     u32 clen = mc_crash_format(NULL, g_frm_out, 128u);
     if (clen > 0u) hal_serial_write(g_frm_out, clen);
@@ -1495,16 +1499,21 @@ static void comp_boot_init(void) {
     g_comp_screen_dirty = 1u;
     comp_refresh_ui(hal_millis());
 
-    if (radio_init_hw(&g_node_state.radio) == 0u && g_trial_boot == 1u) {
-        mc_fwstate_confirm(g_fw_st);
-        i32 tl = mc_storage_load_pair_safe((const FlashOps *)g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, 256u);
-        if (tl < 3) {
-            g_plan_buf[1] = 0u;
-            g_plan_buf[2] = 0u;
-            tl = 3;
+    if (radio_init_hw(&g_node_state.radio) == 0u) {
+        if (g_trial_boot == 1u) {
+            mc_fwstate_confirm(g_fw_st);
+            i32 tl = mc_storage_load_pair_safe((const FlashOps *)g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, 256u);
+            if (tl < 3) {
+                g_plan_buf[1] = 0u;
+                g_plan_buf[2] = 0u;
+                tl = 3;
+            }
+            g_plan_buf[0] = 0xFFu;
+            mc_storage_save_pair_safe(g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, (u32)tl);
         }
-        g_plan_buf[0] = 0xFFu;
-        mc_storage_save_pair_safe(g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, (u32)tl);
+        if (g_trial_boot != 2u && g_comp_mcrs_lent != 0u) {
+            mc_companion_lnt_take_back(&g_node_state, (const FlashOps *)g_app_flash_ops, g_plan_buf);
+        }
     }
     radio_set_rx_hw();
 
@@ -1607,13 +1616,12 @@ static void comp_boot_init(void) {
 #endif
     comp_mcui_load();
 
-    if (loaded != 0u) {
 #if defined(ARCH_RV32)
-        memcpy(g_ota_sess + 128u, &g_comp_ota_policy, 16u);
+    memcpy(g_ota_sess + 128u, &g_comp_ota_policy, 16u);
 #else
-        memcpy(g_ota_sess + 8u, &g_comp_ota_policy, 16u);
+    memcpy(g_ota_sess + 8u, &g_comp_ota_policy, 16u);
 #endif
-    } else {
+    if (loaded == 0u) {
         u32 migrated = 0u;
 #if defined(ARCH_RV32)
         migrated = mc_lfs_read_upstream_key(g_app_nvm_flash, NVM_ARENA_SIZE,

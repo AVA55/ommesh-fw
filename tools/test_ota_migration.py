@@ -1559,7 +1559,7 @@ def stage3_arm_companion_qemu(root_key: Path, root_fp: str):
         "companion",
         bytes(pm_flash),
         bytes(sin2),
-        [(0xE2000, 8192)],
+        [(0xE2000, 8192), (0xD1000, 16), (0x8F000, 0x42000)],
         idle_polls=120,
     )
     frames2a = parse_v14_frames(sout2a)
@@ -1576,6 +1576,38 @@ def stage3_arm_companion_qemu(root_key: Path, root_fp: str):
     )
     pm_trial = read_newest_mcrs_pair(dumps2a[0])
     assert pm_trial is not None and pm_trial[0] == 0xFF, f"ProMicro OtaTrial @0xE2000 not confirmed: {pm_trial!r}"
+    # Verify mc_companion_lnt_take_back() retired "MCRS-LNT" magic and restored COMPANION_REGION!
+    assert dumps2a[1][:8] == b"\x00" * 8, f"Expected MCRS-LNT retired (8 zero bytes), got {dumps2a[1][:8]!r}"
+    comp_home = dumps2a[2]
+    assert read_newest_mcrs_pair(comp_home[0x0000:0x2000]) == id_blob, "take_back Identity missing"
+    assert read_newest_mcrs_pair(comp_home[0xA000:0xC000]) == b"ring", "take_back Layout!='ring'"
+    assert comp_home[0x14000:0x14004] == b"MCLG", "take_back MCLG magic missing at +0x14000"
+
+    # Cold 2nd boot from taken-back COMPANION_REGION (with MCRS-LNT retired!)
+    pm_flash_home = bytearray(pm_flash)
+    pm_flash_home[0xD1000:0xD1010] = dumps2a[1]
+    pm_flash_home[0x8F000:0xD1000] = comp_home
+    pm_flash_home[0xE2000:0xE4000] = dumps2a[0]
+    sout2b, _, _ = run_app_main_in_qemu(
+        "promicro_comp_post_takeback",
+        "promicro",
+        "companion",
+        bytes(pm_flash_home),
+        bytes(sin2),
+        [],
+        idle_polls=120,
+    )
+    frames2b = parse_v14_frames(sout2b)
+    sinfo2b = [f for f in frames2b if f[0] == 5][0]
+    assert sinfo2b[58:].split(b"\x00")[0] == b"PM-Comp" and sinfo2b[4:36] == bytes([0x22] * 32)
+    cframes2b = [f for f in frames2b if f[0] == 3]
+    assert len(cframes2b) == 90 and b"LentAlice" in cframes2b[0] and b"LentPeer89" in cframes2b[-1], (
+        f"Post-take_back 2nd boot contacts failed: got {len(cframes2b)}"
+    )
+    pass_check(
+        "arm_promicro_companion_lnt_take_back_roundtrip",
+        "MCRS-LNT retired (0x00*8) -> COMPANION_REGION restored -> 2nd boot loaded 90/90 MCLG contacts",
+    )
 
     sin2_ota = build_ota_serial_frames(
         zdelta,
@@ -1735,6 +1767,107 @@ def stage4_arm_repeater_qemu(root_key: Path, root_fp: str):
     pass_check(
         "arm_promicro_repeater_migration_and_live_ota",
         f"Prefs+Clock+2 ACLs+ota_root loaded, OtaTrial & 0xD9000 cleared, live zlib OTA {len(zimg)}B -> {len(rep_v2)}B OK",
+    )
+
+    # 4B: T-Echo QSPI OTA staging (0x01110000, 896 KiB), MCRS-IN2 swap & 3-boot rollback!
+    te_bin = (ROOT / "dist" / "t-echo-repeater.bin").read_bytes()
+    te_flash = bytearray(b"\xFF" * 0x300000)  # 1MB internal + 2MB QSPI (mapped at +0x100000)
+    te_flash[0x26000 : 0x26000 + len(te_bin)] = te_bin
+    # Residual QSPI RECORD @ QSPI+0x1FF000 -> sim + 0x2FF000
+    te_flash[0x2FF000:0x2FF018] = b"MCRS-IN2" + b"\x33" * 16
+    # QSPI DATA_REGION @ QSPI+0x000000 -> sim + 0x100000 (Blob 0=Identity, 1=Prefs, 4=OtaTrial @ +0x8000)
+    te_prefs = f"name=TEcho-Node\nfreq=869.525\nbw=250\nsf=10\ncr=5\ntx=22\nota_root={root_fp}\n".encode("utf-8")
+    write_mcrs_pair(te_flash, 0x100000, 0, id_blob)
+    write_mcrs_pair(te_flash, 0x100000, 1, te_prefs)
+    write_mcrs_pair(te_flash, 0x100000, 4, b"\x00")
+
+    idx_te = te_bin.rfind(b"MCRS-NRF")
+    te_body2 = bytearray(te_bin[:idx_te])
+    idx_tn = te_body2.find(b"T-Echo")
+    assert idx_tn > 0
+    te_body2[idx_tn : idx_tn + 6] = b"TEcho2"
+    te_sha2 = hashlib.sha256(bytes(te_body2)).digest()
+    te_tr2 = bytearray(64)
+    te_tr2[0:8] = b"MCRS-NRF"
+    struct.pack_into("<III", te_tr2, 8, len(te_body2), 0x26000, 0x52840)
+    te_tr2[32:64] = te_sha2
+    te_v2 = bytes(te_body2) + bytes(te_tr2)
+
+    te_v2_p = tdir / "techo_v2.bin"
+    te_mcfw_p = tdir / "techo_v2.mcfw"
+    te_v2_p.write_bytes(te_v2)
+    subprocess.run(
+        [
+            str(OTA_SIGN), "bundle", str(te_v2_p),
+            "--board", "t-echo", "--role", "repeater",
+            "--counter", "12", "--version", "ommesh-fw 1.2",
+            "-o", str(te_mcfw_p),
+        ],
+        check=True, capture_output=True,
+    )
+    subprocess.run([str(OTA_SIGN), "sign", str(te_mcfw_p), "--key", str(root_key)], check=True, capture_output=True)
+    te_env, _ = extract_mcfw_envelope_and_image(te_mcfw_p.read_bytes())
+    zte = zlib.compress(te_v2, 6)
+
+    te_sin = bytearray()
+    te_sin.extend(v14_frame(bytes([0xF5])))
+    te_sin.extend(
+        build_ota_serial_frames(
+            zte,
+            len(te_v2),
+            hashlib.sha256(te_v2).digest(),
+            flags=0x01 | 0x04,
+            envelope=te_env,
+            chunk_size=128,
+        )
+    )
+    te_sout, te_dumps, te_reb = run_app_main_in_qemu(
+        "techo_rptr_qspi_ota",
+        "t-echo",
+        "repeater",
+        bytes(te_flash),
+        bytes(te_sin),
+        [
+            (0x26000, len(te_v2)),      # [0] new app swapped into 0x26000
+            (0x210000, len(te_bin)),    # [1] old app preserved in QSPI + 0x110000
+            (0x2FF000, 24),             # [2] QSPI MCRS-IN2 RECORD
+            (0x2FE000, 4096),           # [3] QSPI SAVED_FIRST
+            (0x108000, 8192),           # [4] QSPI OtaTrial
+        ],
+        idle_polls=80,
+    )
+    te_frames = parse_v14_frames(te_sout)
+    te_info = parse_ota_info_frame([f for f in te_frames if f[0] == 0xF5][0])
+    assert te_info["capacity"] == 0xE0000, f"Expected T-Echo QSPI 896 KiB cap, got {te_info['capacity']:#x}"
+    assert te_info["board"] == 4 and te_info["roots"] == 1
+    assert te_reb == 1
+    assert te_dumps[0] == te_v2, "T-Echo QSPI swap did not install te_v2 @ 0x26000!"
+    assert te_dumps[1] == te_bin, "T-Echo QSPI swap did not preserve old firmware in QSPI + 0x110000!"
+    assert te_dumps[2][:8] == b"MCRS-IN2", f"Expected MCRS-IN2 QSPI record, got {te_dumps[2][:8]!r}"
+    assert te_dumps[3] == te_bin[:4096], "T-Echo QSPI SAVED_FIRST mismatch!"
+
+    # Simulate 3 failed trial boots on te_v2 -> verify app_techo_rollback swaps te_bin back to 0x26000!
+    te_rb_flash = bytearray(te_flash)
+    te_rb_flash[0x26000 : 0x26000 + len(te_v2)] = te_v2
+    te_rb_flash[0x210000 : 0x210000 + len(te_bin)] = te_bin
+    te_rb_flash[0x2FF000:0x2FF020] = b"\xFF" * 32
+    write_mcrs_pair(te_rb_flash, 0x100000, 4, b"\x03\x00\x00")  # boots == 3 -> trigger rollback!
+    _, te_rb_dumps, te_rb_reb = run_app_main_in_qemu(
+        "techo_rptr_qspi_rollback",
+        "t-echo",
+        "repeater",
+        bytes(te_rb_flash),
+        b"",
+        [(0x26000, len(te_bin)), (0x108000, 8192)],
+        idle_polls=40,
+    )
+    assert te_rb_reb == 1, "T-Echo 3-boot rollback did not trigger swap!"
+    assert te_rb_dumps[0] == te_bin, "T-Echo rollback did not restore previous firmware @ 0x26000!"
+    te_rb_trial = read_newest_mcrs_pair(te_rb_dumps[1])
+    assert te_rb_trial is not None and te_rb_trial[0] == 0xFE, f"Expected OtaTrial=0xFE (FAILED), got {te_rb_trial!r}"
+    pass_check(
+        "arm_techo_qspi_swap_and_3boot_rollback",
+        f"QSPI 896KiB cap, MCRS-IN2 swap ({len(zte)}B -> {len(te_v2)}B) + 3-boot rollback -> restored old image OK",
     )
 
 
@@ -2170,6 +2303,34 @@ def main():
         stage4_arm_repeater_qemu(root_key, root_fp)
         run_esp32_dual_slot_suite("xiao-c6", "esp32c6", root_key, root_fp)
         run_esp32_dual_slot_suite("heltec-v4", "esp32s3", root_key, root_fp)
+
+        # Stage 7: End-to-end package_release.py --sign with real meshcore-rs base images
+        pkg_bases = WORK_DIR / "pkg_bases"
+        pkg_bases.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(RUST_ROOT / "firmware" / "models" / "t096" / "heltec-t096-companion.bin", pkg_bases / "heltec-t096-companion-r291.bin")
+        shutil.copy2(RUST_ROOT / "target" / "xd6500sht-test" / "promicro-repeater.bin", pkg_bases / "promicro-repeater-r291.bin")
+        pkg_out = WORK_DIR / "pkg_signed"
+        subprocess.run(
+            [
+                sys.executable, str(ROOT / "tools" / "package_release.py"),
+                "--dist", str(ROOT / "dist"),
+                "--out", str(pkg_out),
+                "--tag", "0.9.0-ommesh.1",
+                "--counter", "300",
+                "--channel", "dev",
+                "--sign",
+                "--ota-sign", str(OTA_SIGN),
+                "--root-key", str(root_key),
+                "--allow-any-root",
+                "--base-dir", str(pkg_bases),
+            ],
+            check=True,
+        )
+        assert len(list(pkg_out.glob("*.mcfw"))) == 18, "Expected 18 signed .mcfw bundles"
+        assert len(list(pkg_out.glob("*.mcfd"))) == 2, "Expected 2 verified .mcfd deltas"
+        assert (pkg_out / "root.txt").exists() and (pkg_out / "DELTAS.md").exists() and (pkg_out / "migration-manifest.json").exists()
+        pass_check("package_release_signed_mcfw_and_mcfd", "18 .mcfw + 2 .mcfd + root.txt + DELTAS.md + migration-manifest.json OK")
+
         print("\n=== ALL E2E OTA & STORAGE MIGRATION TESTS PASSED (ARM + RV32 + XTENSA, COMPANION + REPEATER) ===")
     finally:
         if WORK_DIR.exists():

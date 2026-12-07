@@ -102,7 +102,8 @@ typedef struct {
     u32         last_admin_ts;
     u32         neighbor_count;
     Neighbor    neighbors[NEIGHBOR_MAX];
-    u8          _pad0[6];
+    u32         pass_win_ms;
+    u16         pass_fails;
     u16         seen_size;
     u8          flood_ttl;
     u8          temp_valid;
@@ -140,6 +141,8 @@ _Static_assert(offsetof(NodeState, flags)              == NODE_OFF_FLAGS,       
 _Static_assert(offsetof(NodeState, last_admin_ts)      == NODE_OFF_LAST_ADMIN_TS,      "NODE_OFF_LAST_ADMIN_TS");
 _Static_assert(offsetof(NodeState, neighbor_count)     == NODE_OFF_NEIGHBOR_COUNT,     "NODE_OFF_NEIGHBOR_COUNT");
 _Static_assert(offsetof(NodeState, neighbors)          == NODE_OFF_NEIGHBORS,          "NODE_OFF_NEIGHBORS");
+_Static_assert(offsetof(NodeState, pass_win_ms)        == NODE_OFF_PASS_WIN_MS,        "NODE_OFF_PASS_WIN_MS");
+_Static_assert(offsetof(NodeState, pass_fails)         == NODE_OFF_PASS_FAILS,         "NODE_OFF_PASS_FAILS");
 _Static_assert(offsetof(NodeState, seen_size)          == 1002,                       "NODE_OFF_SEEN_SIZE");
 _Static_assert(offsetof(NodeState, flood_ttl)          == 1004,                       "NODE_OFF_FLOOD_TTL");
 _Static_assert(offsetof(NodeState, temp_valid)         == NODE_OFF_TEMP_VALID,         "NODE_OFF_TEMP_VALID");

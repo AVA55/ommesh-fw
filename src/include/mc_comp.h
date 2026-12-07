@@ -217,6 +217,7 @@ u32  mc_companion_find_pub_by_prefix6(const u8 *prefix6, u8 *out_pub32);
 #if defined(ARCH_ARM)
 u32  mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
                                   u8 *scratch_4k, u32 *out_fem_lna);
+u32  mc_companion_lnt_take_back(NodeState *node, const FlashOps *fl, u8 *scratch_4k);
 #else
 u32  mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
                                   u32 comp_base, u32 comp_size, u8 *scratch_4k);

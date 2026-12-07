@@ -103,18 +103,38 @@ static u32 parse_fps(const u8 *s, u8 *dst_4x32) {
     return cnt;
 }
 
+#ifndef MCFW_COUNTER
+#define MCFW_COUNTER 0u
+#endif
+
 u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_base, u8 *scratch_4k) {
     u32 got_id = 0u;
 
     memset(&g_rptr_ota_policy, 0, sizeof(g_rptr_ota_policy));
-    g_rptr_ota_policy.roots   = g_rptr_ota_roots;
-    g_rptr_ota_policy.owners  = g_rptr_ota_owners;
+    g_rptr_ota_policy.roots     = g_rptr_ota_roots;
+    g_rptr_ota_policy.owners    = g_rptr_ota_owners;
 #if defined(ARCH_RV32)
-    g_rptr_ota_policy.board_id = MCRS_BOARD_XIAO_C6;
+    g_rptr_ota_policy.board_id  = MCRS_BOARD_XIAO_C6;
 #else
-    g_rptr_ota_policy.board_id = 0u;
+    g_rptr_ota_policy.board_id  = 0u;
 #endif
-    g_rptr_ota_policy.role_id = MCRS_ROLE_REPEATER;
+    g_rptr_ota_policy.role_id   = MCRS_ROLE_REPEATER;
+    g_rptr_ota_policy.min_build = (u32)(MCFW_COUNTER);
+
+    mc_cli_prefs_ensure_init();
+#if defined(MCFW_DEFAULT_ROOT_EN) && MCFW_DEFAULT_ROOT_EN
+    {
+        const u32 def_root[8] = {
+            (u32)(MCFW_ROOT_W0), (u32)(MCFW_ROOT_W1), (u32)(MCFW_ROOT_W2), (u32)(MCFW_ROOT_W3),
+            (u32)(MCFW_ROOT_W4), (u32)(MCFW_ROOT_W5), (u32)(MCFW_ROOT_W6), (u32)(MCFW_ROOT_W7),
+        };
+        for (u32 i = 0u; i < 8u; i++) {
+            mc_wr_le32(g_rptr_ota_roots + i * 4u, def_root[i]);
+        }
+        g_rptr_ota_policy.root_cnt = 1u;
+        g_cli_prefs.fw_root_cnt    = 1u;
+    }
+#endif
 
     if (!mc_storage_load_pair_safe) {
         return 0u;
@@ -331,7 +351,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 u32 oc = parse_fps(v, g_rptr_ota_owners);
                 g_rptr_ota_policy.owner_cnt = oc;
                 cp->fw_owner_cnt = (u8)oc;
-            } else if ((v = match_pfx(cur, "fw_auto=")) != NULL) {
+            } else if ((v = match_pfx(cur, "fw_mode=")) != NULL || (v = match_pfx(cur, "fw_auto=")) != NULL) {
                 u32 fa = parse_scaled(v, 1u);
                 if (fa <= 2u) cp->fw_mode = (u8)fa;
             } else if ((v = match_pfx(cur, "fw_channel=")) != NULL) {
@@ -618,7 +638,7 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     /* OTA / Time */
     kv_fps(scratch_4k, cap, &pos, "ota_root", g_rptr_ota_roots, g_rptr_ota_policy.root_cnt);
     kv_fps(scratch_4k, cap, &pos, "ota_owner", g_rptr_ota_owners, g_rptr_ota_policy.owner_cnt);
-    kv_u32(scratch_4k, cap, &pos, "fw_auto", cp->fw_mode);
+    kv_u32(scratch_4k, cap, &pos, "fw_mode", cp->fw_mode);
     kv_u32(scratch_4k, cap, &pos, "fw_channel", cp->fw_channel);
     kv_u32(scratch_4k, cap, &pos, "fw_serve", cp->fw_serve);
     kv_str(scratch_4k, cap, &pos, "fw_server", cp->fw_server);

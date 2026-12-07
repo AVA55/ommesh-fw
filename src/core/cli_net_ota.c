@@ -485,9 +485,13 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
     if (mc_str_eq(cmd, len, "fw rollback")) {
         const u32 *booted = (const u32 *)mc_weak_ptr((void *)&g_esp_booted_slot);
         void (*sel)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr((void *)hal_esp_ota_select_slot);
+        extern u32 app_techo_rollback(void) __attribute__((weak));
+        u32 (*trb)(void) = (u32 (*)(void))mc_weak_ptr((void *)app_techo_rollback);
         if (booted && sel) {
             sel((*booted) ^ 1u, 2u);
             node->flags |= NODE_FLAG_REBOOT;
+            mc_buf_puts(resp, cap, &pos, "OK - back to the previous firmware: restarting");
+        } else if (trb && trb() != 0u) {
             mc_buf_puts(resp, cap, &pos, "OK - back to the previous firmware: restarting");
         } else {
             mc_buf_puts(resp, cap, &pos, "Error: no previous firmware on this node");
