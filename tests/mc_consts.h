@@ -799,6 +799,7 @@
 #define WPA2_M2_INFO                     (0x010A)
 #define WPA2_M3_INFO                     (0x13CA)
 #define WPA2_M4_INFO                     (0x030A)
+#define WPA2_GM2_INFO                    (0x0302)
 #define WPA2_EAPOL_KEY_FIXED             (99)
 #define WPA2_PMK_LEN                     (32)
 #define WPA2_PTK_LEN                     (48)

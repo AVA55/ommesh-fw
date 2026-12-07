@@ -299,11 +299,16 @@ def _cached_compile_or_asm(
         _materialize_obj(cached_obj, obj)
 
 
-def compile_c(arch: str, src: Path, obj: Path, defines=None):
-    """Compile a freestanding C test harness source for QEMU verification."""
-    inc_dirs = [ROOT / "include", ROOT / "tests"]
+def compile_c(arch: str, src: Path, obj: Path, defines=None, firmware: bool = False):
+    """Compile a freestanding C source (shared firmware in src/ or QEMU test harness)."""
+    inc_dirs = (
+        [ROOT / "src" / "include", ROOT / "include"]
+        if firmware
+        else [ROOT / "src" / "include", ROOT / "include", ROOT / "tests"]
+    )
     inc = [f"-I{d}" for d in inc_dirs]
-    def_list = [f"ARCH_{arch.upper()}=1", *(defines or [])]
+    def_list = [f"ARCH_{arch.upper()}=1", f'OMMESH_BUILD_COMMIT="{_get_build_commit()}"', *(defines or [])]
+    opt_flag = "-Oz" if (firmware and arch in ("arm", "rv32")) else "-Os"
     common_flags = [
         "-ffreestanding",
         "-nostdlib",
@@ -311,8 +316,14 @@ def compile_c(arch: str, src: Path, obj: Path, defines=None):
         "-fno-stack-protector",
         "-ffunction-sections",
         "-fdata-sections",
-        "-Os",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        opt_flag,
     ]
+    if not firmware:
+        # Keep existing test harnesses warning-quiet.
+        common_flags = [f for f in common_flags if not f.startswith("-W")]
     if arch == "arm":
         tool = LLVM_CLANG
         arch_flags = ["--target=thumbv7em-none-eabihf", "-mcpu=cortex-m4", "-mthumb"]
@@ -320,8 +331,8 @@ def compile_c(arch: str, src: Path, obj: Path, defines=None):
         tool = LLVM_CLANG
         arch_flags = ["--target=riscv32-unknown-none-elf", "-march=rv32imac", "-mabi=ilp32"]
     elif arch == "xtensa":
-        # Use LX6 (esp32) GCC for QEMU C test harness so compiler never emits
-        # ESP32-S3-only opcodes (e.g. salt/saltu) absent on qemu-xtensa dc232b.
+        # Use LX6 (esp32) GCC so compiler never emits ESP32-S3-only opcodes
+        # (e.g. salt/saltu) absent on qemu-xtensa dc232b.
         tool = XTENSA_ESP32_GCC
         arch_flags = []
     else:
@@ -330,7 +341,7 @@ def compile_c(arch: str, src: Path, obj: Path, defines=None):
     all_flags = [*arch_flags, *common_flags]
     def_args = [f"-D{d}" for d in def_list]
     _cached_compile_or_asm(
-        "cc",
+        "cc_fw" if firmware else "cc",
         arch,
         tool,
         all_flags,
@@ -486,7 +497,8 @@ def build_qemu_elf(arch: str, sources, elf: Path, defines=None) -> Path:
             src_path = (ROOT / src_path).resolve()
         obj = out_dir / f"{idx}_{src_path.stem}.o"
         if src_path.suffix.lower() == ".c":
-            compile_c(arch, src_path, obj, defines=defines)
+            is_fw = str(src_path).startswith(str((ROOT / "src").resolve()))
+            compile_c(arch, src_path, obj, defines=defines, firmware=is_fw)
         else:
             assemble(arch, src_path, obj, defines=defines)
         objs.append(obj)
@@ -536,26 +548,45 @@ BOARDS = {
 }
 
 
+def resolve_module_source(arch: str, sub: str, name: str) -> Path:
+    """Resolve a module source: prefer shared src/<sub>/<name>.c, else arch/<arch>/<sub>/<name>.S."""
+    c_path = ROOT / "src" / sub / f"{name}.c"
+    if c_path.exists():
+        return c_path
+    return ROOT / "arch" / arch / sub / f"{name}.S"
+
+
 def list_arch_sources(arch: str, sub: str):
-    d = ROOT / "arch" / arch / sub
-    return sorted(d.glob("*.S")) if d.exists() else []
+    """Collect sources for subsystem `sub`: arch/<arch>/<sub>/*.S overlaid with shared src/<sub>/*.c."""
+    by_stem: dict[str, Path] = {}
+    d_arch = ROOT / "arch" / arch / sub
+    if d_arch.exists():
+        for p in sorted(d_arch.glob("*.S")):
+            by_stem[p.stem] = p
+    d_c = ROOT / "src" / sub
+    if d_c.exists():
+        for p in sorted(d_c.glob("*.c")):
+            by_stem[p.stem] = p
+    return [by_stem[k] for k in sorted(by_stem)]
 
 
 def collect_board_sources(board: str, role: str):
     cfg = BOARDS[board]
     arch = cfg["arch"]
-    arch_dir = ROOT / "arch" / arch
     srcs = []
+    rt_dir = ROOT / "src" / "runtime"
+    if rt_dir.exists():
+        srcs.extend(sorted(rt_dir.glob("*.c")))
     subs = ("crypto", "core", "ota", "ble", "proto", "hal") if arch == "arm" else ("crypto", "core", "ota", "ble", "proto", "net", "hal")
     for sub in subs:
         srcs.extend(list_arch_sources(arch, sub))
-    radio_file = arch_dir / "radio" / f"{cfg['radio']}.S"
+    radio_file = resolve_module_source(arch, "radio", cfg["radio"])
     if radio_file.exists():
         srcs.append(radio_file)
-    app_common = arch_dir / "app" / "app_common.S"
+    app_common = resolve_module_source(arch, "app", "app_common")
     if app_common.exists():
         srcs.append(app_common)
-    app_file = arch_dir / "app" / f"app_{role}.S"
+    app_file = resolve_module_source(arch, "app", f"app_{role}")
     if app_file.exists():
         srcs.append(app_file)
     board_dir = ROOT / "boards" / board
@@ -607,7 +638,10 @@ def build_board(board: str, role: str, quiet: bool = False):
     for s in srcs:
         rel = s.relative_to(ROOT).with_suffix(".o")
         obj = obj_root / rel
-        assemble(arch, s, obj, defines=[role_macro, board_macro])
+        if s.suffix.lower() == ".c":
+            compile_c(arch, s, obj, defines=[role_macro, board_macro], firmware=True)
+        else:
+            assemble(arch, s, obj, defines=[role_macro, board_macro])
         objs.append(obj)
 
     ld_script = ROOT / "boards" / board / "linker.ld"

@@ -39,18 +39,32 @@ import elf2uf2  # noqa: E402
 import toolchain  # noqa: E402
 
 
+def _load_baseline():
+    p = ROOT / "tools" / "baseline_asm_sizes.json"
+    if not p.is_file():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
 def check_source_purity():
     bad = []
     asm_files = []
     inc_files = []
     ld_files = []
+    c_files = []
+    h_files = []
     fw_lines = 0
     inc_lines = 0
+    c_lines = 0
+    h_lines = 0
     for base in (ROOT / "arch", ROOT / "boards", ROOT / "include"):
         for p in base.rglob("*"):
             if not p.is_file():
                 continue
-            if p.suffix.lower() in (".c", ".cc", ".cpp", ".h", ".rs"):
+            if p.suffix.lower() in (".c", ".cc", ".cpp", ".h", ".rs", ".a", ".lib"):
                 bad.append(p)
             elif p.suffix == ".S":
                 asm_files.append(p)
@@ -60,20 +74,44 @@ def check_source_purity():
                 inc_lines += sum(1 for _ in p.open("r", encoding="utf-8", errors="ignore"))
             elif p.suffix == ".ld":
                 ld_files.append(p)
+    src_root = ROOT / "src"
+    if src_root.exists():
+        for p in src_root.rglob("*"):
+            if not p.is_file():
+                continue
+            if p.suffix.lower() in (".cc", ".cpp", ".rs", ".a", ".lib", ".o"):
+                bad.append(p)
+            elif p.suffix == ".c":
+                c_files.append(p)
+                c_lines += sum(1 for _ in p.open("r", encoding="utf-8", errors="ignore"))
+            elif p.suffix == ".h":
+                h_files.append(p)
+                h_lines += sum(1 for _ in p.open("r", encoding="utf-8", errors="ignore"))
     if bad:
-        raise RuntimeError(f"Non-assembly source files found in firmware trees: {bad}")
+        raise RuntimeError(f"Disallowed files found in firmware trees: {bad}")
     test_files = [p for p in (ROOT / "tests").rglob("*") if p.is_file() and p.suffix.lower() in (".c", ".h", ".S")]
     test_lines = sum(sum(1 for _ in p.open("r", encoding="utf-8", errors="ignore")) for p in test_files)
+    total_fw = fw_lines + inc_lines + c_lines
+    base = _load_baseline()
+    delta_str = ""
+    if base and base.get("purity"):
+        b_tot = base["purity"]["asm_lines"] + base["purity"]["inc_lines"]
+        diff = total_fw - b_tot
+        delta_str = f" ({diff:+,} lines vs pure-ASM baseline)"
     print(
-        f"[PASS] Firmware purity: {len(asm_files)} pure .S files ({fw_lines:,} lines) "
-        f"+ {len(inc_files)} shared .inc ({inc_lines:,} lines) + {len(ld_files)} .ld, "
-        f"0 C/C++/Rust in firmware | Unified tests: {len(test_files)} files ({test_lines:,} lines)"
+        f"[PASS] Firmware hygiene: {len(asm_files)} .S ({fw_lines:,}L) + {len(inc_files)} .inc ({inc_lines:,}L) "
+        f"+ {len(c_files)} shared .c ({c_lines:,}L) + {len(h_files)} .h ({h_lines:,}L) + {len(ld_files)} .ld"
+        f"{delta_str} | Zero SDK/blobs | Tests: {len(test_files)} files ({test_lines:,}L)"
     )
     return {
         "asm_files": len(asm_files),
         "asm_lines": fw_lines,
         "inc_files": len(inc_files),
         "inc_lines": inc_lines,
+        "c_files": len(c_files),
+        "c_lines": c_lines,
+        "h_files": len(h_files),
+        "h_lines": h_lines,
         "ld_files": len(ld_files),
         "test_files": len(test_files),
         "test_lines": test_lines,
@@ -82,6 +120,10 @@ def check_source_purity():
 
 def _rel_arch_srcs(arch: str, sub: str):
     return [str(p.relative_to(ROOT).as_posix()) for p in toolchain.list_arch_sources(arch, sub)]
+
+
+def _rel_mod(arch: str, sub: str, name: str) -> str:
+    return str(toolchain.resolve_module_source(arch, sub, name).relative_to(ROOT).as_posix())
 
 
 def _parse_filter_list(values):
@@ -117,8 +159,9 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
     suites = []
     target_arches = [a for a in ("arm", "rv32", "xtensa") if not arches or a in arches]
     for arch in target_arches:
-        radio = f"arch/{arch}/radio/lr2021.S" if arch == "rv32" else f"arch/{arch}/radio/sx1262.S"
+        radio = _rel_mod(arch, "radio", "lr2021" if arch == "rv32" else "sx1262")
         crt = [f"tests/crt0_{arch}.S", "tests/test_runtime.c"]
+        xt_div = ["arch/xtensa/core/xt_div.S"] if (arch == "xtensa" and (ROOT / "arch" / "xtensa" / "core" / "xt_div.S").exists()) else []
         crypto = _rel_arch_srcs(arch, "crypto")
         core = _rel_arch_srcs(arch, "core")
         ota = _rel_arch_srcs(arch, "ota")
@@ -127,43 +170,44 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
         proto_all = _rel_arch_srcs(arch, "proto")
         proto_ui = [p for p in proto_all if Path(p).name.startswith(("sensors_gps_ui", "ui_"))]
         proto_no_ui = [p for p in proto_all if p not in proto_ui]
-        ble_crypto = [f"arch/{arch}/crypto/aes128.S"]
+        ble_crypto = [_rel_mod(arch, "crypto", "aes128")]
         if arch == "xtensa":
-            ble_crypto.insert(0, f"arch/{arch}/crypto/sha256.S")
+            ble_crypto.insert(0, _rel_mod(arch, "crypto", "sha256"))
         arch_suites = [
             ("crypto", f"{arch}-crypto", arch, [*crypto, *crt, "tests/test_crypto.c"]),
             ("protocol", f"{arch}-protocol", arch, [
-                *crypto, *core, f"arch/{arch}/proto/mcrs_ext.S", radio,
+                *crypto, *core, _rel_mod(arch, "proto", "mcrs_ext"), radio,
                 *crt, "tests/mock_hal.c", "tests/test_protocol.c",
             ]),
-            ("ota", f"{arch}-ota", arch, [*crypto, *ota, *crt, "tests/test_ota.c"]),
-            ("ble", f"{arch}-ble", arch, [*ble_crypto, *ble, *crt, "tests/test_ble.c"]),
+            ("ota", f"{arch}-ota", arch, [*crypto, *xt_div, *ota, *crt, "tests/test_ota.c"]),
+            ("ble", f"{arch}-ble", arch, [*ble_crypto, *xt_div, *ble, *crt, "tests/test_ble.c"]),
             ("rs-ext", f"{arch}-rs-ext", arch, [*crypto, *core, *proto_all, *crt, "tests/test_rs_ext.c"]),
             ("proto-parity", f"{arch}-proto-parity", arch, [
                 *crypto, *core, *proto_no_ui, *ota, radio,
                 *crt, "tests/mock_hal.c", "tests/test_proto_parity.c",
             ]),
-            ("ui-ota", f"{arch}-ui-ota", arch, [*proto_ui, *crt, "tests/test_ui_ota.c"]),
+            ("ui-ota", f"{arch}-ui-ota", arch, [*xt_div, *proto_ui, *crt, "tests/test_ui_ota.c"]),
             ("wifi", f"{arch}-wifi", arch, [
                 *crypto,
-                f"arch/{arch}/core/packet.S",
-                f"arch/{arch}/core/mesh.S",
-                f"arch/{arch}/core/radio_math.S",
-                f"arch/{arch}/proto/bridge_net.S",
-                f"arch/{arch}/proto/timesync.S",
-                f"arch/{arch}/proto/timeserve.S",
+                *xt_div,
+                _rel_mod(arch, "core", "packet"),
+                _rel_mod(arch, "core", "mesh"),
+                _rel_mod(arch, "core", "radio_math"),
+                _rel_mod(arch, "proto", "bridge_net"),
+                _rel_mod(arch, "proto", "timesync"),
+                _rel_mod(arch, "proto", "timeserve"),
                 *net, *crt, "tests/test_wifi.c",
             ]),
             ("sensors", f"{arch}-sensors", arch, [
                 *crypto, *core,
-                f"arch/{arch}/proto/mcrs_ext.S",
-                f"arch/{arch}/proto/lpp_sensors.S",
-                f"arch/{arch}/proto/storage_fs.S",
-                f"arch/{arch}/hal/i2c_sensors.S",
+                _rel_mod(arch, "proto", "mcrs_ext"),
+                _rel_mod(arch, "proto", "lpp_sensors"),
+                _rel_mod(arch, "proto", "storage_fs"),
+                _rel_mod(arch, "hal", "i2c_sensors"),
                 *crt, "tests/test_sensors.c",
             ]),
             ("ble-drv", f"{arch}-ble-drv", arch, [
-                *ble_crypto, *ble,
+                *ble_crypto, *xt_div, *ble,
                 f"tests/ble_drv_{arch}_wrap.S",
                 *crt, "tests/test_ble_drv.c",
             ]),
@@ -261,7 +305,7 @@ def verify_xtensa_disasm(board: str, role: str):
         if use_cache and sig in _XTENSA_DISASM_VERIFIED:
             continue
         res = subprocess.run(
-            [str(objdump), "-d", "-j", ".text", "-j", ".iram0.text", str(obj)],
+            [str(objdump), "-d", str(obj)],
             capture_output=True, text=True,
         )
         bad = re.findall(r"\t(muluh|mulsh|quou|remu)\b", res.stdout)
@@ -422,11 +466,17 @@ def main():
         t, d, b, sz, det = verify_installer(inst_board, base, quiet=(args.jobs > 1))
         rows.append((f"{inst_board}-installer", "arm", "nvmc", t, d, b, sz, det))
 
-    print(f"\n=== VERIFIED MESHCORE-RS PURE ASM MATRIX ({len(rows)} binaries, {time.monotonic() - t_start:.1f}s) ===")
-    print(f"{'Image':<24} {'Arch':<7} {'Radio':<7} {'text':>7} {'data':>6} {'bss':>6} {'bin':>7}  Status")
-    print("-" * 100)
+    base = _load_baseline()
+    base_bins = {b["image"]: b for b in (base.get("binaries", []) if base else [])}
+
+    print(f"\n=== VERIFIED MESHCORE-RS MATRIX ({len(rows)} binaries, {time.monotonic() - t_start:.1f}s) ===")
+    print(f"{'Image':<24} {'Arch':<7} {'Radio':<7} {'text':>7} {'Δtext':>7} {'data':>6} {'bss':>6} {'bin':>7} {'Δbin':>7}  Status")
+    print("-" * 116)
     for img, arch, radio, t, d, b, sz, det in rows:
-        print(f"{img:<24} {arch:<7} {radio:<7} {t:>7} {d:>6} {b:>6} {sz:>7}  {det}")
+        bb = base_bins.get(img)
+        dt_s = f"{t - bb['text']:+d}" if bb else "—"
+        db_s = f"{sz - bb['bin_size']:+d}" if bb else "—"
+        print(f"{img:<24} {arch:<7} {radio:<7} {t:>7} {dt_s:>7} {d:>6} {b:>6} {sz:>7} {db_s:>7}  {det}")
         report["binaries"].append({
             "image": img,
             "arch": arch,

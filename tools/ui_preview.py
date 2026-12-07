@@ -667,7 +667,10 @@ def run_isa_harness(arch: str, payload_asm: str, expected_bytes: int) -> bytes:
         h_src.write_text(asm_src, encoding="utf-8")
         if arch == "xtensa":
             obj_rm = BUILD_DIR / "rm_xtensa.o"
-            toolchain.assemble("xtensa", ROOT / "arch" / "xtensa" / "core" / "radio_math.S", obj_rm)
+            xt_div_p = ROOT / "arch" / "xtensa" / "core" / "xt_div.S"
+            if not xt_div_p.exists():
+                xt_div_p = ROOT / "arch" / "xtensa" / "core" / "radio_math.S"
+            toolchain.assemble("xtensa", xt_div_p, obj_rm)
             objs.insert(0, obj_rm)
         toolchain.assemble(arch, ROOT / "arch" / arch / "proto" / "ui_engine.S", obj_sgu)
         toolchain.assemble(arch, h_src, obj_har)

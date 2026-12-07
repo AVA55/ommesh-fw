@@ -1,0 +1,219 @@
+{
+  "purity": {
+    "asm_files": 173,
+    "asm_lines": 146560,
+    "inc_files": 94,
+    "inc_lines": 49394,
+    "ld_files": 14,
+    "test_files": 18,
+    "test_lines": 10582
+  },
+  "qemu": null,
+  "binaries": [
+    {
+      "image": "promicro-repeater",
+      "arch": "arm",
+      "radio": "sx1262",
+      "text": 113316,
+      "data": 0,
+      "bss": 110624,
+      "bin_size": 113384,
+      "status": "UF2 443 blks, CRC16=0, MCRS-NRF OK"
+    },
+    {
+      "image": "promicro-companion",
+      "arch": "arm",
+      "radio": "sx1262",
+      "text": 125640,
+      "data": 0,
+      "bss": 108116,
+      "bin_size": 125712,
+      "status": "UF2 492 blks, CRC16=0, MCRS-NRF OK"
+    },
+    {
+      "image": "t-echo-repeater",
+      "arch": "arm",
+      "radio": "sx1262",
+      "text": 113368,
+      "data": 0,
+      "bss": 110624,
+      "bin_size": 113436,
+      "status": "UF2 444 blks, CRC16=0, MCRS-NRF OK"
+    },
+    {
+      "image": "t-echo-companion",
+      "arch": "arm",
+      "radio": "sx1262",
+      "text": 125692,
+      "data": 0,
+      "bss": 108116,
+      "bin_size": 125764,
+      "status": "UF2 492 blks, CRC16=0, MCRS-NRF OK"
+    },
+    {
+      "image": "t114-repeater",
+      "arch": "arm",
+      "radio": "sx1262",
+      "text": 113308,
+      "data": 0,
+      "bss": 110624,
+      "bin_size": 113376,
+      "status": "UF2 443 blks, CRC16=0, MCRS-NRF OK"
+    },
+    {
+      "image": "t114-companion",
+      "arch": "arm",
+      "radio": "sx1262",
+      "text": 125632,
+      "data": 0,
+      "bss": 108116,
+      "bin_size": 125704,
+      "status": "UF2 492 blks, CRC16=0, MCRS-NRF OK"
+    },
+    {
+      "image": "t096-companion",
+      "arch": "arm",
+      "radio": "sx1262",
+      "text": 125672,
+      "data": 0,
+      "bss": 108116,
+      "bin_size": 125744,
+      "status": "UF2 492 blks, CRC16=0, MCRS-NRF OK"
+    },
+    {
+      "image": "mesh-pocket-companion",
+      "arch": "arm",
+      "radio": "sx1262",
+      "text": 125636,
+      "data": 0,
+      "bss": 108116,
+      "bin_size": 125708,
+      "status": "UF2 492 blks, CRC16=0, MCRS-NRF OK"
+    },
+    {
+      "image": "xiao-c6-repeater",
+      "arch": "rv32",
+      "radio": "lr2021",
+      "text": 166808,
+      "data": 36,
+      "bss": 195520,
+      "bin_size": 213872,
+      "status": "ESP esp32c6 entry=valid valid"
+    },
+    {
+      "image": "xiao-c6-companion",
+      "arch": "rv32",
+      "radio": "lr2021",
+      "text": 180524,
+      "data": 36,
+      "bss": 188832,
+      "bin_size": 228432,
+      "status": "ESP esp32c6 entry=valid valid"
+    },
+    {
+      "image": "heltec-v4-repeater",
+      "arch": "xtensa",
+      "radio": "sx1262",
+      "text": 173840,
+      "data": 36,
+      "bss": 287256,
+      "bin_size": 219168,
+      "status": "ESP esp32s3 entry=valid valid"
+    },
+    {
+      "image": "heltec-v4-companion",
+      "arch": "xtensa",
+      "radio": "sx1262",
+      "text": 170464,
+      "data": 36,
+      "bss": 286116,
+      "bin_size": 216384,
+      "status": "ESP esp32s3 entry=valid valid"
+    },
+    {
+      "image": "heltec-v3-repeater",
+      "arch": "xtensa",
+      "radio": "sx1262",
+      "text": 173856,
+      "data": 36,
+      "bss": 287256,
+      "bin_size": 219184,
+      "status": "ESP esp32s3 entry=valid valid"
+    },
+    {
+      "image": "heltec-v3-companion",
+      "arch": "xtensa",
+      "radio": "sx1262",
+      "text": 170480,
+      "data": 36,
+      "bss": 286116,
+      "bin_size": 216400,
+      "status": "ESP esp32s3 entry=valid valid"
+    },
+    {
+      "image": "heltec-paper-repeater",
+      "arch": "xtensa",
+      "radio": "sx1262",
+      "text": 173856,
+      "data": 36,
+      "bss": 287256,
+      "bin_size": 219184,
+      "status": "ESP esp32s3 entry=valid valid"
+    },
+    {
+      "image": "heltec-paper-companion",
+      "arch": "xtensa",
+      "radio": "sx1262",
+      "text": 170480,
+      "data": 36,
+      "bss": 286116,
+      "bin_size": 216400,
+      "status": "ESP esp32s3 entry=valid valid"
+    },
+    {
+      "image": "t3s3-repeater",
+      "arch": "xtensa",
+      "radio": "sx1262",
+      "text": 173840,
+      "data": 36,
+      "bss": 287256,
+      "bin_size": 219168,
+      "status": "ESP esp32s3 entry=valid valid"
+    },
+    {
+      "image": "t3s3-companion",
+      "arch": "xtensa",
+      "radio": "sx1262",
+      "text": 170464,
+      "data": 36,
+      "bss": 286116,
+      "bin_size": 216384,
+      "status": "ESP esp32s3 entry=valid valid"
+    },
+    {
+      "image": "promicro-installer",
+      "arch": "arm",
+      "radio": "nvmc",
+      "text": 2676,
+      "data": 0,
+      "bss": 4240,
+      "bin_size": 2676,
+      "status": "ARM @0xEA000 (2676B / 12KB OK)"
+    },
+    {
+      "image": "t-echo-installer",
+      "arch": "arm",
+      "radio": "nvmc",
+      "text": 2200,
+      "data": 0,
+      "bss": 7984,
+      "bin_size": 2200,
+      "status": "ARM @0xED000 (2200B / 12KB OK)"
+    }
+  ],
+  "cache": {
+    "hits": 916,
+    "misses": 0
+  },
+  "elapsed_seconds": 9.98
+}

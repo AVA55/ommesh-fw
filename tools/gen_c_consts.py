@@ -11,7 +11,10 @@ INC_FILES = [
     "proto_consts.inc",
     "wifi_consts.inc",
 ]
-OUT = ROOT / "tests" / "mc_consts.h"
+OUT_FILES = [
+    ROOT / "src" / "include" / "mc_consts.h",
+    ROOT / "tests" / "mc_consts.h",
+]
 
 
 def main():
@@ -36,8 +39,11 @@ def main():
             lines.append(f"#define {name:<32s} ({val})")
         lines.append("")
     lines.append("#endif /* MC_CONSTS_H */")
-    OUT.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"[OK] Generated {OUT} ({len(seen)} constants)")
+    content = "\n".join(lines) + "\n"
+    for out in OUT_FILES:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(content, encoding="utf-8")
+        print(f"[OK] Generated {out} ({len(seen)} constants)")
 
 
 if __name__ == "__main__":
