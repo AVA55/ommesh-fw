@@ -96,6 +96,13 @@ static inline void *mc_weak_ptr(void *p) {
     return p;
 }
 
+/* Freestanding 64-bit / signed division & calendar helpers (src/runtime/math64.c) */
+i32 mc_sdiv32(i32 num, i32 den);
+u64 mc_u64_mul(u64 a, u64 b);
+u64 mc_u64_div(u64 num, u64 den);
+i64 mc_s64_div(i64 num, i64 den);
+u32 mc_ymd_to_epoch(u32 yy, u32 mon, u32 day, u32 hr, u32 min, u32 sec);
+
 /* ============================================================================
  * Cross-ISA Safe Unsigned Division (avoids quou/remu/muluh on Xtensa dc232b
  * and avoids libgcc __aeabi_uldivmod / __udivdi3 on ARM & RV32).
