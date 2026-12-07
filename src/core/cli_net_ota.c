@@ -11,6 +11,13 @@ extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd,
                                     u32 ota_code, u32 now_ms) __attribute__((weak));
 extern void hal_esp_ota_select_slot(u32 slot, u32 st) __attribute__((weak));
 extern u32  g_esp_booted_slot __attribute__((weak));
+extern void *g_ota_active_sess __attribute__((weak));
+extern u32  mc_fwpull_install_now(void *node, void *ota_sess, u8 *resp, u32 cap) __attribute__((weak));
+extern void mc_fwpull_abort_if_off(void *ota_sess) __attribute__((weak));
+extern u32  mc_fwpull_format_status(u8 *out, u32 cap) __attribute__((weak));
+extern OtaPolicy g_comp_ota_policy __attribute__((weak));
+extern u8   g_comp_ota_roots[128] __attribute__((weak));
+extern u8   g_comp_ota_owners[128] __attribute__((weak));
 
 static bool parse_hex_bytes(const u8 *s, u32 len, u8 *dst, u32 expected_bytes) {
     if (len != expected_bytes * 2u) return false;
@@ -454,6 +461,15 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, (cp->fw_mode == 2u) ? "install"
                                    : (cp->fw_mode == 1u) ? "download" : "off");
         mc_buf_puts(resp, cap, &pos, ")");
+        u32 (*fmt_st)(u8 *, u32) = (u32 (*)(u8 *, u32))mc_weak_ptr((void *)mc_fwpull_format_status);
+        if (fmt_st && pos + 4u < cap) {
+            u8 st_buf[96];
+            u32 sl = fmt_st(st_buf, sizeof(st_buf) - 1u);
+            if (sl > 0u) {
+                mc_buf_puts(resp, cap, &pos, " ");
+                for (u32 i = 0u; i < sl; i++) mc_buf_putc(resp, cap, &pos, st_buf[i]);
+            }
+        }
         return pos;
     }
     if (mc_str_eq(cmd, len, "fw check")) {
@@ -479,6 +495,12 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
     if (mc_str_eq(cmd, len, "fw install")) {
+        u32 (*inst_fn)(void *, void *, u8 *, u32) =
+            (u32 (*)(void *, void *, u8 *, u32))mc_weak_ptr((void *)mc_fwpull_install_now);
+        void **sess_p = (void **)mc_weak_ptr((void *)&g_ota_active_sess);
+        if (inst_fn && sess_p && *sess_p) {
+            return inst_fn(node, *sess_p, resp, cap);
+        }
         mc_buf_puts(resp, cap, &pos, "Error: nothing downloaded: fw check first");
         return pos;
     }
@@ -524,6 +546,15 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         cp->fw_root_cnt             = cnt;
         g_rptr_ota_policy.roots     = g_rptr_ota_roots;
         g_rptr_ota_policy.root_cnt  = cnt;
+        {
+            OtaPolicy *cpol = (OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
+            u8 *crts = (u8 *)mc_weak_ptr((void *)g_comp_ota_roots);
+            if (cpol && crts) {
+                if (cnt > 0u) memcpy(crts, tmp, (u32)cnt * 32u);
+                cpol->roots    = crts;
+                cpol->root_cnt = cnt;
+            }
+        }
         if (cnt == 0u) {
             mc_buf_puts(resp, cap, &pos, "OK - unsigned updates accepted over BLE, Wi-Fi and USB, none over LoRa");
         } else {
@@ -561,6 +592,15 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         cp->fw_owner_cnt            = cnt;
         g_rptr_ota_policy.owners    = g_rptr_ota_owners;
         g_rptr_ota_policy.owner_cnt = cnt;
+        {
+            OtaPolicy *cpol = (OtaPolicy *)mc_weak_ptr((void *)&g_comp_ota_policy);
+            u8 *cown = (u8 *)mc_weak_ptr((void *)g_comp_ota_owners);
+            if (cpol && cown) {
+                if (cnt > 0u) memcpy(cown, tmp, (u32)cnt * 32u);
+                cpol->owners    = cown;
+                cpol->owner_cnt = cnt;
+            }
+        }
         mc_buf_puts(resp, cap, &pos, cnt ? "OK - owner key pinned" : "OK - the root's signature is enough");
         return pos;
     }
@@ -580,6 +620,11 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         else {
             mc_buf_puts(resp, cap, &pos, "Error: off, download or install");
             return pos;
+        }
+        if (cp->fw_mode == 0u) {
+            void (*ab_fn)(void *) = (void (*)(void *))mc_weak_ptr((void *)mc_fwpull_abort_if_off);
+            void **sess_p = (void **)mc_weak_ptr((void *)&g_ota_active_sess);
+            if (ab_fn && sess_p && *sess_p) ab_fn(*sess_p);
         }
         mc_buf_puts(resp, cap, &pos, (cp->fw_mode == 0u) ? "OK - no updates by itself"
                                    : (cp->fw_mode == 1u) ? "OK - downloads releases by itself"
@@ -718,4 +763,9 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
     }
 
     return 0u;
+}
+
+const char *mc_cli_fw_server_str(void) {
+    mc_cli_prefs_ensure_init();
+    return g_cli_prefs.fw_server;
 }

@@ -9,6 +9,8 @@ extern u32  mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *ou
 extern u32  mc_ota_dispatch_active(u8 req_type, const u8 *data, u32 len, u8 *reply, u32 cap) __attribute__((weak));
 extern u32  mc_timeserve_handle_req(NodeState *node, const Packet *pkt, const u8 *secret32,
                                     const u8 *plain, u32 plain_len, Packet *out_reply_pkt) __attribute__((weak));
+extern u32  mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec,
+                              u8 *reply_out, u32 reply_cap) __attribute__((weak));
 extern u32  hal_sensors_poll_lpp(u8 *buf, u32 cap, u32 cur_len) __attribute__((weak));
 
 u32 mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts) {
@@ -127,7 +129,11 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
             if (!mc_timeserve_handle_req) return 0u;
             return mc_timeserve_handle_req(node, pkt, secret, plain, (u32)dec_len, out_reply_pkt) ? 1u : 0u;
         }
-        if (kind < ANON_REQ_TYPE_REGIONS || kind > ANON_REQ_TYPE_BASIC) {
+        u32 is_fw = (kind == ANON_REQ_TYPE_FW_QUERY || kind == ANON_REQ_TYPE_FW_GET) ? 1u : 0u;
+        if (!is_fw && (kind < ANON_REQ_TYPE_REGIONS || kind > ANON_REQ_TYPE_BASIC)) {
+            return 0u;
+        }
+        if (is_fw && (!g_cli_prefs.fw_serve || !mc_fwshare_answer)) {
             return 0u;
         }
         /* Direct packets only */
@@ -143,21 +149,30 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
         }
         if (!out_reply_pkt) return 1u;
 
-        u8 reply[160];
+        u8 reply[172];
         memcpy(&reply[0], &plain[0], 4u);
-        mc_wr_le32(&reply[4], node->rtc_sec);
         u32 rlen;
-        if (kind == ANON_REQ_TYPE_REGIONS) {
-            reply[8] = '*';
-            rlen = 9u;
-        } else if (kind == ANON_REQ_TYPE_OWNER) {
-            rlen = 8u;
-            mc_buf_puts(reply, 150u, &rlen, (const char *)node->node_name);
-            mc_buf_putc(reply, 150u, &rlen, '\n');
-            mc_buf_puts(reply, 150u, &rlen, (const char *)g_rptr_owner_info);
+        if (is_fw) {
+            u32 now_sec = mc_udiv32(node->uptime_ms, 1000u);
+            u32 alen = mc_fwshare_answer(kind, &plain[6u + rpath_bytes],
+                                         (u32)dec_len - (6u + rpath_bytes),
+                                         now_sec, &reply[4], sizeof(reply) - 4u);
+            if (alen == 0u) return 0u;
+            rlen = 4u + alen;
         } else {
-            reply[8] = (node->flags & 1u) ? 0x00u : 0x80u;
-            rlen = 9u;
+            mc_wr_le32(&reply[4], node->rtc_sec);
+            if (kind == ANON_REQ_TYPE_REGIONS) {
+                reply[8] = '*';
+                rlen = 9u;
+            } else if (kind == ANON_REQ_TYPE_OWNER) {
+                rlen = 8u;
+                mc_buf_puts(reply, 150u, &rlen, (const char *)node->node_name);
+                mc_buf_putc(reply, 150u, &rlen, '\n');
+                mc_buf_puts(reply, 150u, &rlen, (const char *)g_rptr_owner_info);
+            } else {
+                reply[8] = (node->flags & 1u) ? 0x00u : 0x80u;
+                rlen = 9u;
+            }
         }
 
         send_encrypted_pkt(node, secret, pkt->payload[1],

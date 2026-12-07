@@ -52,6 +52,18 @@ extern void mc_powersave_init(u32 now_ms);
 extern void mc_powersave_note_activity(u32 now_ms, u32 grace_ms);
 extern void mc_powersave_record(u32 slept_ms, u32 now_ms);
 extern u32  mc_powersave_format_stats(u32 now_ms, u8 *out, u32 cap);
+extern void mc_ed25519_sign(const u8 *prv64, const u8 *pub32, const u8 *msg, u32 msg_len, u8 *sig64);
+extern u32  mc_adler32(u32 state, const u8 *buf, u32 len);
+extern void mc_ota_set_policy(void *s, const void *pol, u8 board, u8 role, u32 counter);
+extern void mc_fwstore_init(const void *flash_ops, u32 region_base, u32 slot_size, u32 num_slots);
+extern void mc_fwstore_sync(u32 online, const char *server, u32 now_sec);
+extern u32  mc_fwstore_take_pending_fetch(void *out);
+extern u32  mc_fwstore_complete_fetch(const void *job, u32 file_len, u32 now_sec);
+extern void mc_fwpull_init(u32 now_ms, u8 is_repeater);
+extern u32  mc_fwpull_trigger(void *node, void *ota_sess, u32 now_ms, u32 install_after);
+extern u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_pkt);
+extern u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
+extern u32  mc_fwpull_format_status(u8 *out, u32 cap);
 
 extern u8   g_ps_state[];
 extern u8   g_ui_sleep_pct;
@@ -2058,6 +2070,265 @@ static void test_15_repeater_path_hash_mode(void) {
     t_pass("repeater_path_hash_mode_and_advert");
 }
 
+/* ============================================================================
+ * TEST 16: Autonomous Mesh LoRa Firmware Distribution (fwshare + fwpull)
+ *   A. Companion (t_node_a) pulls Ed25519-signed .mcfd delta from Repeater (t_node_r) over LoRa 0x1C/0x1D
+ *   B. Repeater (t_node_b) pulls Ed25519-signed .mcfd delta from Repeater (t_node_r) over LoRa 0x1C/0x1D
+ *   C. Tampered Ed25519 signature rejected before patch install
+ * ============================================================================ */
+typedef struct {
+    i32  (*read)(void *ctx, u32 addr, u8 *buf, u32 len);
+    i32  (*write)(void *ctx, u32 addr, const u8 *buf, u32 len);
+    i32  (*erase)(void *ctx, u32 addr, u32 len);
+    void *ctx;
+} T16FlashOps;
+
+typedef struct {
+    const u8 *roots; u32 roots_count;
+    const u8 *owners; u32 owners_count;
+    u8 board; u8 role; u16 _pad; u32 min_counter;
+} T16RelPolicy;
+
+typedef struct {
+    u8 board; u8 role; u8 channel; u8 fresh;
+    u32 counter; u32 base_len;
+    u8 base_sha8[8]; u8 owner8[8]; u32 max_file;
+} T16FwQuery;
+
+typedef struct {
+    T16FwQuery query;
+    u32 slot; u32 flash_addr; u32 slot_cap;
+    char server[64];
+} T16FwFetchJob;
+
+static ALIGN4 u8 t16_fwcache[8192];
+static ALIGN4 u8 t16_running[128];
+static u32       t16_activated_sz;
+
+#if defined(ARCH_XTENSA)
+#define T16_FL_OK  1
+#define T16_FL_ERR 0
+#else
+#define T16_FL_OK  0
+#define T16_FL_ERR -1
+#endif
+static i32 t16_fl_read(void *ctx, u32 addr, u8 *buf, u32 len) {
+    (void)ctx;
+    if (addr + len > sizeof(t16_fwcache)) return T16_FL_ERR;
+    memcpy(buf, t16_fwcache + addr, len);
+    return T16_FL_OK;
+}
+static i32 t16_fl_write(void *ctx, u32 addr, const u8 *buf, u32 len) {
+    (void)ctx;
+    if (addr + len > sizeof(t16_fwcache)) return T16_FL_ERR;
+    memcpy(t16_fwcache + addr, buf, len);
+    return T16_FL_OK;
+}
+static i32 t16_fl_erase(void *ctx, u32 addr, u32 len) {
+    (void)ctx;
+    if (addr + len > sizeof(t16_fwcache)) return T16_FL_ERR;
+    memset(t16_fwcache + addr, 0xFF, len);
+    return T16_FL_OK;
+}
+static const T16FlashOps t16_fl_ops = { t16_fl_read, t16_fl_write, t16_fl_erase, 0 };
+
+static u32 t16_rcap(void *ctx) { (void)ctx; return sizeof(t16_running); }
+static u32 t16_rread(void *ctx, u32 off, u8 *buf, u32 len) {
+    (void)ctx;
+    if (off + len > sizeof(t16_running)) return 0u;
+    memcpy(buf, t16_running + off, len);
+    return 1u;
+}
+static u32 t16_act(void *ctx, u32 sz, u32 allow_no_rb) {
+    (void)ctx; (void)allow_no_rb;
+    t16_activated_sz = sz;
+    return OTA_ERR_OK;
+}
+static const OtaVt t16_ota_vt = {
+    m_ota_cap, m_ota_erase, m_ota_write, m_ota_read, t16_act, t16_rcap, t16_rread,
+#if defined(ARCH_ARM)
+    m_ota_fmt, 0, 0
+#else
+    0u, 0x0009u, 0u, 0
+#endif
+};
+
+static u32 t16_build_mcfd(u8 *out, u8 board, u8 role, u32 ctr,
+                          const u8 *old_img, const u8 *new_img, u32 img_len,
+                          const u8 *prv64, const u8 *pub32, const char *ver) {
+    u8 new_sha[32], old_sha[32], sig[64];
+    mc_sha256(new_img, img_len, new_sha);
+    mc_sha256(old_img, img_len, old_sha);
+
+    /* 1. Signed MCFW envelope */
+    u32 vlen = (u32)strlen(ver);
+    u32 pos = 0u;
+    memcpy(out + pos, "MCFW", 4); pos += 4u;
+    out[pos++] = 1u; /* format_ver */
+    out[pos++] = board;
+    out[pos++] = role;
+    out[pos++] = 0u; /* stable */
+    wr_le32(out + pos, ctr); pos += 4u;
+    wr_le32(out + pos, img_len); pos += 4u;
+    memcpy(out + pos, new_sha, 32u); pos += 32u;
+    wr_le32(out + pos, 1735689600u); pos += 4u;
+    out[pos++] = (u8)vlen;
+    memcpy(out + pos, ver, vlen); pos += vlen;
+    u32 mlen = pos;
+    out[pos++] = 1u; /* 1 root sig */
+    memcpy(out + pos, pub32, 32u); pos += 32u;
+    u8 smsg[96];
+    memcpy(smsg, "MCFW-SIG", 8u);
+    memcpy(smsg + 8u, out, mlen);
+    mc_ed25519_sign(prv64, pub32, smsg, 8u + mlen, sig);
+    memcpy(out + pos, sig, 64u); pos += 64u;
+
+    /* 2. Delta header: base_len + base_sha256 */
+    wr_le32(out + pos, img_len); pos += 4u;
+    memcpy(out + pos, old_sha, 32u); pos += 32u;
+
+    /* 3. Stored-zlib MeshCore interleaved delta stream (1 ctrl triple: mix=img_len, copy=0, seek=0) */
+    u8 raw_bs[24 + 128];
+    memset(raw_bs, 0, sizeof(raw_bs));
+    wr_le32(raw_bs + 0u, img_len);   /* mix_len (LE64) */
+    for (u32 i = 0; i < img_len; i++) {
+        raw_bs[24u + i] = (u8)(new_img[i] - old_img[i]);
+    }
+    u32 raw_len = 24u + img_len;
+    out[pos++] = 0x78u; out[pos++] = 0x01u;
+    out[pos++] = 0x01u;
+    wr_le16(out + pos, (u16)raw_len); pos += 2u;
+    wr_le16(out + pos, (u16)(~raw_len)); pos += 2u;
+    memcpy(out + pos, raw_bs, raw_len); pos += raw_len;
+    wr_be32(out + pos, mc_adler32(1u, raw_bs, raw_len)); pos += 4u;
+    return pos;
+}
+
+static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
+                              const u8 *root_fp, const u8 *mcfd, u32 mcfd_len,
+                              u32 expect_ok) {
+    memset(t_ota_sess, 0, sizeof(t_ota_sess));
+    memset(t_ota_slot, 0xFF, sizeof(t_ota_slot));
+    t16_activated_sz = 0u;
+    g_ui_ota_prompt_en = is_rptr ? 0u : 1u; /* Companion has display push-OTA prompt enabled */
+    g_ui_ota_decision  = 0u;
+
+    mc_ota_init(t_ota_sess, &t16_ota_vt, t_ota_slot);
+    static T16RelPolicy pol;
+    pol.roots = root_fp; pol.roots_count = 1u;
+    pol.owners = 0; pol.owners_count = 0u;
+    pol.board = board; pol.role = role; pol._pad = 0u; pol.min_counter = 300u;
+    mc_ota_set_policy(t_ota_sess, &pol, board, role, 300u);
+
+    /* Ensure repeater serves firmware over LoRa 0x1C/0x1D */
+    mc_repeater_cli(t_node_r, (const u8 *)"set fw.serve on", 15u, t_out, 64u);
+    mc_repeater_cli(t_node_r, (const u8 *)"set fw.auto install", 19u, t_out, 64u);
+    wr_le16(client_node + NODE_OFF_FLAGS, (u16)(rd_le16(client_node + NODE_OFF_FLAGS) & ~0x0200u));
+
+    /* Init Repeater's FlashFwStore (online) and reset client's fwpull */
+    memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+    mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+
+    u32 now_ms = 10000u;
+    mc_fwstore_sync(0u, "nw.ommesh.ru", 10u); /* client has no Wi-Fi -> forces LoRa 0x1C/0x1D */
+    mc_fwpull_init(now_ms, is_rptr);
+    CHECK_EQ(mc_fwpull_trigger(client_node, t_ota_sess, now_ms, 1u), 1u, "t16_trigger");
+
+    /* Simulate LoRa exchange + repeater background HTTP fetch into FlashFwStore */
+    u32 fetched = 0u, lora_pkts = 0u;
+    for (u32 step = 0u; step < 80u; step++) {
+        now_ms += 3000u;
+        wr_le32(t_node_r + NODE_OFF_UPTIME_MS, now_ms);
+        wr_le32(client_node + NODE_OFF_UPTIME_MS, now_ms);
+
+        /* Repeater's simulated Wi-Fi HTTP fetch completes any pending job */
+        mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+        T16FwFetchJob job;
+        if (!fetched && mc_fwstore_take_pending_fetch(&job)) {
+            memcpy(t16_fwcache + job.flash_addr, mcfd, mcfd_len);
+            mc_fwstore_complete_fetch(&job, mcfd_len, t_udivmod(now_ms, 1000u, 0));
+            fetched = 1u;
+        }
+
+        /* Client polls offline (no local Wi-Fi store -> emits LoRa ANON_REQ 0x1C/0x1D) */
+        mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+        if (mc_fwpull_poll(client_node, t_ota_sess, now_ms, t_pkt1)) {
+            lora_pkts++;
+            /* Serving repeater is online and answers 0x1C/0x1D */
+            mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+            if (mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0)) {
+                mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                mc_fwpull_rx_response(client_node, t_ota_sess, t_pkt2, now_ms + 250u);
+            }
+        }
+        if (t16_activated_sz != 0u) break;
+    }
+
+    CHECK(lora_pkts >= 4u, "t16_lora_pkts_exchanged");
+    if (expect_ok) {
+        CHECK_EQ(t16_activated_sz, 128u, "t16_activated_128");
+        CHECK((rd_le16(client_node + NODE_OFF_FLAGS) & 0x0200u) != 0u, "t16_reboot_flag");
+    } else {
+        CHECK_EQ(t16_activated_sz, 0u, "t16_tamper_not_activated");
+        u8 stbuf[64];
+        u32 sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+        CHECK(sl >= 15u && memcmp(stbuf, "release refused", 15u) == 0, "t16_tamper_refused_status");
+    }
+}
+
+static void test_16_mesh_lora_fwpull_end_to_end(void) {
+    u8 root_prv[64], root_pub[32], root_fp[32];
+    mc_ed25519_from_seed(SEED_R, root_prv, root_pub);
+    mc_sha256(root_pub, 32u, root_fp);
+
+    /* Valid 128B ESP32-S3 old & new images (24B hdr + 8B seg_hdr + 48B seg = 80 -> padded 96 + 32B sha = 128) */
+    ALIGN4 u8 new_img[128];
+    memset(t16_running, 0, sizeof(t16_running));
+    t16_running[0] = 0xE9u; t16_running[1] = 1u;
+    t16_running[12] = 0x09u; t16_running[13] = 0x00u;
+    t16_running[23] = 1u;
+    wr_le32(t16_running + 28u, 48u); /* seg_len = 48 -> aligned 96 + 32 = 128 */
+    for (u32 i = 0; i < 48u; i++) t16_running[32u + i] = (u8)(0x10u + i);
+    mc_sha256(t16_running, 96u, t16_running + 96u);
+
+    memcpy(new_img, t16_running, 128u);
+    new_img[40] ^= 0x55u;
+    new_img[60] ^= 0xAAu;
+    mc_sha256(new_img, 96u, new_img + 96u);
+
+    /* Ensure t_node_a (Companion) has t_node_r (Repeater) as 0-hop contact */
+    add_contact_cmd(t_node_a, t_node_r, MC_ADV_TYPE_REPEATER, 0u);
+
+    /* Ensure t_node_b (Repeater) has t_node_r (Repeater) as 0-hop neighbor */
+    memset(t_node_b + NODE_OFF_NEIGHBORS, 0, NEIGHBOR_STRIDE);
+    memcpy(t_node_b + NODE_OFF_NEIGHBORS + 0u, t_node_r + NODE_OFF_PUB_KEY, 32u);
+    t_node_b[NODE_OFF_NEIGHBORS + 36u] = 20u; /* snr */
+    t_node_b[NODE_OFF_NEIGHBORS + 38u] = 0u;  /* hops = 0 */
+    t_node_b[NODE_OFF_NEIGHBORS + 39u] = MC_ADV_TYPE_REPEATER; /* flags */
+    t_node_b[NODE_OFF_NEIGHBOR_COUNT]  = 1u;
+
+    /* Subtest A: Companion (board=10, role=2) <- Repeater over LoRa 0x1C/0x1D */
+    u8 mcfd[600];
+    u32 mcfd_len = t16_build_mcfd(mcfd, 10u, 2u, 301u, t16_running, new_img, 128u,
+                                  root_prv, root_pub, "1-rs-301");
+    t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, 1u);
+    CHECK_MEM(t_ota_slot, new_img, 128u, "t16_comp_flash_matches_new");
+
+    /* Subtest B: Repeater (board=10, role=1) <- Repeater over LoRa 0x1C/0x1D */
+    mcfd_len = t16_build_mcfd(mcfd, 10u, 1u, 301u, t16_running, new_img, 128u,
+                              root_prv, root_pub, "1-rs-301");
+    t16_run_lora_pull(t_node_b, 1u, 10u, 1u, root_fp, mcfd, mcfd_len, 1u);
+    CHECK_MEM(t_ota_slot, new_img, 128u, "t16_rptr_flash_matches_new");
+
+    /* Subtest C: Tampered Ed25519 signature rejected before install */
+    mcfd_len = t16_build_mcfd(mcfd, 10u, 2u, 301u, t16_running, new_img, 128u,
+                              root_prv, root_pub, "1-rs-301");
+    mcfd[120] ^= 0x01u;
+    t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, 0u);
+
+    t_pass("mesh_lora_fwpull_companion_and_repeater");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -2075,6 +2346,7 @@ int test_main(void) {
     test_13_cmd_parity_and_remote_reqs();
     test_14_mcrs_v2_v3_and_powersaving();
     test_15_repeater_path_hash_mode();
+    test_16_mesh_lora_fwpull_end_to_end();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

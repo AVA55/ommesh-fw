@@ -40,6 +40,64 @@ extern u32  mc_fwstate_boot_trial(void *st);
 extern void mc_fwstate_confirm(void *st);
 extern u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
 
+typedef struct {
+    i32  (*read)(void *ctx, u32 addr, u8 *buf, u32 len);
+    i32  (*write)(void *ctx, u32 addr, const u8 *buf, u32 len);
+    i32  (*erase)(void *ctx, u32 addr, u32 len);
+    void *ctx;
+} TestFlashOps;
+
+typedef struct {
+    u8  board; u8 role; u8 channel; u8 fresh;
+    u32 counter; u32 base_len;
+    u8  base_sha8[8]; u8 owner8[8];
+    u32 max_file;
+} TestFwQuery;
+
+typedef struct {
+    TestFwQuery query;
+    u32 slot; u32 flash_addr; u32 slot_cap;
+    char server[64];
+} TestFwFetchJob;
+
+extern u32  mc_fwshare_parse_query(const u8 *data, u32 len, TestFwQuery *out);
+extern u32  mc_fwshare_encode_query(const TestFwQuery *q, u8 *out31);
+extern i32  mc_fwshare_delta_header_size(const u8 *head, u32 len);
+extern void mc_fwstore_init(const void *flash_ops, u32 region_base, u32 slot_size, u32 num_slots);
+extern void mc_fwstore_sync(u32 online, const char *server, u32 now_sec);
+extern u32  mc_fwstore_take_pending_fetch(TestFwFetchJob *out);
+extern u32  mc_fwstore_complete_fetch(const TestFwFetchJob *job, u32 file_len, u32 now_sec);
+extern u32  mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec,
+                              u8 *reply_out, u32 reply_cap);
+
+static ALIGN4 u8 g_fwcache_ram[8192];
+#if defined(ARCH_XTENSA)
+#define TFL_OK  1
+#define TFL_ERR 0
+#else
+#define TFL_OK  0
+#define TFL_ERR -1
+#endif
+static i32 tfl_read(void *ctx, u32 addr, u8 *buf, u32 len) {
+    (void)ctx;
+    if (addr + len > sizeof(g_fwcache_ram)) return TFL_ERR;
+    memcpy(buf, g_fwcache_ram + addr, len);
+    return TFL_OK;
+}
+static i32 tfl_write(void *ctx, u32 addr, const u8 *buf, u32 len) {
+    (void)ctx;
+    if (addr + len > sizeof(g_fwcache_ram)) return TFL_ERR;
+    memcpy(g_fwcache_ram + addr, buf, len);
+    return TFL_OK;
+}
+static i32 tfl_erase(void *ctx, u32 addr, u32 len) {
+    (void)ctx;
+    if (addr + len > sizeof(g_fwcache_ram)) return TFL_ERR;
+    memset(g_fwcache_ram + addr, 0xFF, len);
+    return TFL_OK;
+}
+static const TestFlashOps g_tfl_ops = { tfl_read, tfl_write, tfl_erase, 0 };
+
 /* Golden vectors (from tools/vectors_phase2.json + dev.28 zopfli) */
 static const u8 V_ZLIB_STORED[] = {
     0x78,0x01,0x01,0x12,0x00,0xed,0xff,
@@ -532,6 +590,102 @@ int test_main(void) {
     u32 b2 = mc_fwpull_next_backoff_ms(2, 200);
     CHECK(b0 > 0 && b1 >= b0 && b2 >= b1, "fwpull_backoff_monotonic");
     t_pass("fwstate_trial_rollback_and_backoff");
+
+    /* 8. fwshare 0x1C/0x1D wire codecs + 2-slot FlashFwStore lifecycle */
+    {
+        /* Build a real signed .mcfd delta: MCFW env + base_len + base_sha256 + dummy patch */
+        u8 mcfd[512];
+        u8 base_sha[32];
+        memset(base_sha, 0x3C, 32);
+        u32 d_env_len = build_mcfw_env(mcfd, 10, 2, 301, 4096, img_sha, "1-rs-301", prvA, pubA, 0, 0);
+        wr_le32(mcfd + d_env_len, 4096u);
+        memcpy(mcfd + d_env_len + 4u, base_sha, 32u);
+        for (u32 i = 0; i < 180u; i++) mcfd[d_env_len + 36u + i] = (u8)(i ^ 0xA5u);
+        u32 mcfd_len = d_env_len + 36u + 180u;
+
+        /* Header size check: partial -> 0, full -> d_env_len + 36, non-delta -> -1 */
+        CHECK_EQ(mc_fwshare_delta_header_size(mcfd, 8u), 0, "fws_dhdr_partial");
+        CHECK_EQ(mc_fwshare_delta_header_size(mcfd, mcfd_len), (i32)(d_env_len + 36u), "fws_dhdr_full");
+        u8 bad_hdr[8] = { 'B', 'A', 'D', '!', 0, 0, 0, 0 };
+        CHECK_EQ(mc_fwshare_delta_header_size(bad_hdr, 8u), -1, "fws_dhdr_invalid");
+
+        /* Query encode/parse roundtrip */
+        TestFwQuery qin, qout;
+        memset(&qin, 0, sizeof(qin));
+        qin.board = 10; qin.role = 2; qin.channel = 0; qin.fresh = 1;
+        qin.counter = 300; qin.base_len = 4096;
+        memcpy(qin.base_sha8, base_sha, 8u);
+        qin.max_file = 65536;
+        u8 qwire[32];
+        CHECK_EQ(mc_fwshare_encode_query(&qin, qwire), 31u, "fws_q_enc_len");
+        CHECK_EQ(mc_fwshare_parse_query(qwire, 31u, &qout), 1u, "fws_q_parse_ok");
+        CHECK_EQ(qout.board, 10u, "fws_q_board");
+        CHECK_EQ(qout.role, 2u, "fws_q_role");
+        CHECK_EQ(qout.fresh, 1u, "fws_q_fresh");
+        CHECK_EQ(qout.counter, 300u, "fws_q_ctr");
+        CHECK_EQ(qout.base_len, 4096u, "fws_q_blen");
+        CHECK_MEM(qout.base_sha8, base_sha, 8u, "fws_q_sha8");
+
+        /* FlashFwStore: offline -> UNAVAILABLE, online -> FETCHING -> complete -> READY -> GET */
+        memset(g_fwcache_ram, 0xFF, sizeof(g_fwcache_ram));
+        mc_fwstore_init(&g_tfl_ops, 0u, 4096u, 2u);
+        mc_fwstore_sync(0u, "nw.ommesh.ru", 10u);
+
+        u8 rsp[172];
+        u32 rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 10u, rsp, sizeof(rsp));
+        CHECK(rl >= 1u && rsp[0] == 3u /* UNAVAILABLE */, "fws_offline_unavail");
+
+        mc_fwstore_sync(1u, "nw.ommesh.ru", 11u);
+        rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 12u, rsp, sizeof(rsp));
+        CHECK(rl >= 3u && rsp[0] == 1u /* FETCHING */, "fws_online_fetching");
+
+        TestFwFetchJob job;
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 1u, "fws_take_job");
+        CHECK_EQ(job.query.board, 10u, "fws_job_board");
+        CHECK_EQ(job.query.role, 2u, "fws_job_role");
+        memcpy(g_fwcache_ram + job.flash_addr, mcfd, mcfd_len);
+        CHECK_EQ(mc_fwstore_complete_fetch(&job, mcfd_len, 13u), 1u, "fws_complete_ok");
+
+        /* Now 0x1C returns READY with exact len, id, counter=301, version="1-rs-301" */
+        rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 14u, rsp, sizeof(rsp));
+        CHECK(rl >= 14u && rsp[0] == 0u /* READY */, "fws_ready");
+        CHECK_EQ(rd_le32(rsp + 1u), mcfd_len, "fws_ready_len");
+        u32 fid = rd_le32(rsp + 5u);
+        CHECK_EQ(rd_le32(rsp + 9u), 301u, "fws_ready_ctr");
+        CHECK_EQ(rsp[13], 8u, "fws_ready_vlen");
+        CHECK_MEM(rsp + 14u, "1-rs-301", 8u, "fws_ready_ver");
+
+        /* 0x1D piece reads match mcfd byte-for-byte */
+        u32 got_off = 0u;
+        while (got_off < mcfd_len) {
+            u8 greq[9];
+            wr_le32(greq + 0u, fid);
+            wr_le32(greq + 4u, got_off);
+            greq[8] = 156u;
+            rl = mc_fwshare_answer(0x1Du, greq, 9u, 15u, rsp, sizeof(rsp));
+            CHECK(rl > 5u && rsp[0] == 0u /* READY */, "fws_get_ok");
+            CHECK_EQ(rd_le32(rsp + 1u), got_off, "fws_get_off");
+            u32 plen_got = rl - 5u;
+            CHECK_MEM(rsp + 5u, mcfd + got_off, plen_got, "fws_get_bytes");
+            got_off += plen_got;
+        }
+        CHECK_EQ(got_off, mcfd_len, "fws_get_complete");
+
+        /* Wrong file_id -> CHANGED (4); counter >= 301 -> NONE (2) */
+        u8 bad_greq[9];
+        wr_le32(bad_greq + 0u, fid ^ 0x1234u);
+        wr_le32(bad_greq + 4u, 0u);
+        bad_greq[8] = 156u;
+        rl = mc_fwshare_answer(0x1Du, bad_greq, 9u, 16u, rsp, sizeof(rsp));
+        CHECK(rl >= 1u && rsp[0] == 4u /* CHANGED */, "fws_get_changed");
+
+        qin.counter = 301u;
+        qin.fresh = 0u;
+        mc_fwshare_encode_query(&qin, qwire);
+        rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 17u, rsp, sizeof(rsp));
+        CHECK(rl >= 1u && rsp[0] == 2u /* NONE */, "fws_up_to_date");
+        t_pass("fwshare_codecs_and_flash_store");
+    }
 
     t_puts("=== ALL OTA TESTS PASSED ===\n");
     return 0;

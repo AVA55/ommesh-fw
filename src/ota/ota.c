@@ -676,6 +676,23 @@ void mc_ota_init(void *sess, const OtaTargetVtable *vt, void *ctx) {
     g_ota_active_sess = s;
 }
 
+void mc_ota_set_policy(void *sess, const ReleasePolicy *pol, u8 board, u8 role, u32 counter) {
+    OtaSession *s = (OtaSession *)sess;
+    if (!s) return;
+#if defined(ARCH_ARM)
+    s->policy  = pol;
+    s->board   = board;
+    s->role    = role;
+    s->counter = counter;
+#else
+    if (pol) s->policy = *pol;
+    else memset(&s->policy, 0, sizeof(s->policy));
+    s->policy.board       = board;
+    s->policy.role        = role;
+    s->policy.min_counter = counter;
+#endif
+}
+
 u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
     if (!g_ota_active_sess) return 0u;
     return mc_ota_handle_req(g_ota_active_sess, req_type, in, in_len, out, out_cap);

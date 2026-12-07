@@ -5,6 +5,7 @@
  * ============================================================================ */
 #include "mc_core.h"
 #include "mc_net.h"
+#include "mc_ota.h"
 
 /* Optional weak HAL / app symbols */
 extern void hal_wifi_read_mac(u8 *mac6)                __attribute__((weak));
@@ -30,6 +31,17 @@ extern u32       g_board_cfg[]       __attribute__((weak));
 extern PowerSaveState g_ps_state     __attribute__((weak));
 extern u32       g_s3_ble_running    __attribute__((weak));
 extern u32       g_esp_booted_slot   __attribute__((weak));
+extern const char *mc_cli_fw_server_str(void) __attribute__((weak));
+extern const FlashOps g_esp_flash_ops __attribute__((weak));
+extern void      hal_wdt_feed(void)  __attribute__((weak));
+extern void      mc_fwstore_sync(u32 online, const char *server, u32 now_sec) __attribute__((weak));
+extern u32       mc_fwstore_take_pending_fetch(FwFetchJob *out) __attribute__((weak));
+extern u32       mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) __attribute__((weak));
+extern void      mc_fwstore_record_miss(const FwFetchJob *job, u32 now_sec) __attribute__((weak));
+extern void      mc_fwstore_record_fail(const FwFetchJob *job, u32 now_sec, const char *err) __attribute__((weak));
+extern const char *mc_fwshare_board_name(u8 board) __attribute__((weak));
+extern const char *mc_fwshare_role_name(u8 role) __attribute__((weak));
+extern const char *mc_fwshare_channel_name(u8 ch) __attribute__((weak));
 
 /* Exported Wi-Fi runtime state */
 WifiMacState g_wifi_mac;
@@ -103,6 +115,35 @@ static u8  g_wifi_tf_host[64];
 static u8  g_wifi_comp_rx[512];
 static u32 g_wifi_comp_rx_len;
 static u32 g_wifi_tcp_ota_until;
+
+/* HTTP/1.1 Firmware Fetch Client (TCP_ROLE_FWSTREAM -> FlashFwStore) */
+#define FWF_IDLE    0u
+#define FWF_DNS     1u
+#define FWF_ARP     2u
+#define FWF_CONNECT 3u
+#define FWF_RX      4u
+
+static u8         g_fwf_st;
+static u8         g_fwf_sock;
+static u8         g_fwf_hdr_done;
+static u8         g_fwf_dns_saved;
+static u16        g_fwf_port;
+static u16        g_fwf_hdr_len;
+static u32        g_fwf_ip;
+static u32        g_fwf_saved_dns_ip;
+static u32        g_fwf_ts_ms;
+static u32        g_fwf_tx_ms;
+static u32        g_fwf_content_len;
+static u32        g_fwf_body_rx;
+static u32        g_fwf_flash_written;
+static u32        g_fwf_sec_used;
+static u32        g_fwf_sync_ms;
+static char       g_fwf_host[64];
+static FwFetchJob g_fwf_job;
+static u8         g_fwf_hdr[1024];
+static u8         g_fwf_req[256];
+static u16        g_fwf_req_len;
+static u8         g_fwf_sec[4096] __attribute__((aligned(4)));
 
 static const char k_om_host[]   = "nw.ommesh.ru";
 static const char k_hex_upper[] = "0123456789ABCDEF";
@@ -188,6 +229,11 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_wifi_ps_cnt         = 0u;
     g_wifi_comp_rx_len    = 0u;
     g_wifi_tcp_ota_until  = 0u;
+    g_fwf_st              = FWF_IDLE;
+    g_fwf_sock            = 0xFFu;
+    g_fwf_hdr_done        = 0u;
+    g_fwf_dns_saved       = 0u;
+    g_fwf_sync_ms         = 0u;
 }
 
 /* ============================================================================
@@ -721,6 +767,508 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
 }
 
 /* ============================================================================
+ * HTTP/1.1 Firmware Fetch Client (TCP_ROLE_FWSTREAM -> FlashFwStore)
+ * ============================================================================ */
+static u8 *fwf_put_str(u8 *dst, const char *s) {
+    while (*s != 0) *dst++ = (u8)*s++;
+    return dst;
+}
+
+static u8 *fwf_put_u32(u8 *dst, u32 val) {
+    if (val == 0u) { *dst++ = (u8)'0'; return dst; }
+    u8 tmp[12];
+    u32 n = 0u;
+    while (val != 0u) {
+        u32 rem = 0u;
+        val = mc_udivmod32(val, 10u, &rem);
+        tmp[n++] = (u8)('0' + rem);
+    }
+    while (n > 0u) *dst++ = tmp[--n];
+    return dst;
+}
+
+static u8 *fwf_put_hex_lower(u8 *dst, const u8 *src, u32 n) {
+    static const char hx[] = "0123456789abcdef";
+    for (u32 i = 0u; i < n; i++) {
+        *dst++ = (u8)hx[src[i] >> 4];
+        *dst++ = (u8)hx[src[i] & 0x0Fu];
+    }
+    return dst;
+}
+
+static u32 fwf_parse_ipv4(const char *s, u32 *out_ip_nbo) {
+    u32 ip = 0u;
+    const char *p = s;
+    for (u32 part = 0u; part < 4u; part++) {
+        u32 v = 0u, digs = 0u;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10u + (u32)(*p - '0');
+            if (v > 255u) return 0u;
+            p++;
+            digs++;
+        }
+        if (digs == 0u) return 0u;
+        ip |= (v << (part * 8u));
+        if (part < 3u) {
+            if (*p != '.') return 0u;
+            p++;
+        }
+    }
+    if (*p != 0) return 0u;
+    *out_ip_nbo = ip;
+    return 1u;
+}
+
+static u32 fwf_streq(const char *a, const char *b) {
+    while (*a != 0 && *b != 0) {
+        if (*a++ != *b++) return 0u;
+    }
+    return (*a == 0 && *b == 0) ? 1u : 0u;
+}
+
+static u32 fwf_parse_server(const char *srv, char *host_out, u32 host_cap, u16 *port_out) {
+    const char *p = srv;
+    if (!p || *p == 0) p = k_om_host;
+    if (p[0] == 'h' && p[1] == 't' && p[2] == 't' && p[3] == 'p' &&
+        p[4] == ':' && p[5] == '/' && p[6] == '/') {
+        p += 7u;
+    }
+    u32 n = 0u;
+    while (p[n] != 0 && p[n] != ':' && p[n] != '/') {
+        if (n + 1u < host_cap) host_out[n] = p[n];
+        n++;
+    }
+    if (n == 0u || n + 1u >= host_cap) return 0u;
+    host_out[n] = 0;
+
+    u32 port = 80u;
+    if (p[n] == ':') {
+        const char *q = p + n + 1u;
+        u32 digs = 0u;
+        port = 0u;
+        while (*q >= '0' && *q <= '9') {
+            port = port * 10u + (u32)(*q - '0');
+            if (port > 65535u) return 0u;
+            q++;
+            digs++;
+        }
+        if (digs == 0u || port == 0u) return 0u;
+    }
+    *port_out = (u16)port;
+    return 1u;
+}
+
+static void wrt_fwfetch_restore_dns(void) {
+    if (g_fwf_dns_saved) {
+        g_wifi_net.dns_result = g_fwf_saved_dns_ip;
+        g_wifi_net.dns_status = (g_fwf_saved_dns_ip != 0u) ? 2u : 0u;
+        g_fwf_dns_saved = 0u;
+    }
+}
+
+static void wrt_fwfetch_close_sock(void) {
+    if (g_fwf_sock < TCPSOCK_MAX) {
+        if (g_wifi_net.socks[g_fwf_sock].state == TCP_ST_ESTABLISHED) {
+            u32 elen = mc_tcp_close(&g_wifi_net, g_fwf_sock, g_wifi_eth_tx);
+            if (elen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+        }
+        g_wifi_net.socks[g_fwf_sock].state = TCP_ST_CLOSED;
+        g_fwf_sock = 0xFFu;
+    }
+}
+
+static void wrt_fwfetch_fail(u32 now_ms, const char *err) {
+    wrt_fwfetch_restore_dns();
+    wrt_fwfetch_close_sock();
+    g_fwf_st = FWF_IDLE;
+    void (*fn)(const FwFetchJob *, u32, const char *) =
+        (void (*)(const FwFetchJob *, u32, const char *))mc_weak_ptr(mc_fwstore_record_fail);
+    if (fn) fn(&g_fwf_job, mc_udivmod32(now_ms, 1000u, 0), err);
+}
+
+static void wrt_fwfetch_miss(u32 now_ms) {
+    wrt_fwfetch_restore_dns();
+    wrt_fwfetch_close_sock();
+    g_fwf_st = FWF_IDLE;
+    void (*fn)(const FwFetchJob *, u32) =
+        (void (*)(const FwFetchJob *, u32))mc_weak_ptr(mc_fwstore_record_miss);
+    if (fn) fn(&g_fwf_job, mc_udivmod32(now_ms, 1000u, 0));
+}
+
+static u32 wrt_fwfetch_flush_sector(u32 is_final) {
+    if (g_fwf_sec_used == 0u) return 1u;
+    const FlashOps *fl = (const FlashOps *)mc_weak_ptr((void *)&g_esp_flash_ops);
+    if (!fl || !fl->erase || !fl->write) return 0u;
+    if (g_fwf_flash_written + 4096u > g_fwf_job.slot_cap) return 0u;
+
+    u32 addr = g_fwf_job.flash_addr + g_fwf_flash_written;
+    u32 wlen = g_fwf_sec_used;
+    if (is_final && wlen < 4096u) {
+        u32 pad = (wlen + 3u) & ~3u;
+        for (u32 i = wlen; i < pad; i++) g_fwf_sec[i] = 0xFFu;
+        wlen = pad;
+    }
+
+    void (*wdt)(void) = (void (*)(void))mc_weak_ptr(hal_wdt_feed);
+    if (wdt) wdt();
+    if (fl->erase(fl->ctx, addr, 4096u) != MC_FL_OK) return 0u;
+    if (wdt) wdt();
+    if (fl->write(fl->ctx, addr, g_fwf_sec, wlen) != MC_FL_OK) return 0u;
+    if (wdt) wdt();
+
+    g_fwf_flash_written += 4096u;
+    g_fwf_sec_used = 0u;
+    return 1u;
+}
+
+static void wrt_fwfetch_finish_ok(u32 now_ms) {
+    if (!wrt_fwfetch_flush_sector(1u)) {
+        wrt_fwfetch_fail(now_ms, "flash");
+        return;
+    }
+    wrt_fwfetch_restore_dns();
+    wrt_fwfetch_close_sock();
+    g_fwf_st = FWF_IDLE;
+    u32 (*fn)(const FwFetchJob *, u32, u32) =
+        (u32 (*)(const FwFetchJob *, u32, u32))mc_weak_ptr(mc_fwstore_complete_fetch);
+    if (fn) fn(&g_fwf_job, g_fwf_content_len, mc_udivmod32(now_ms, 1000u, 0));
+}
+
+static void wrt_fwfetch_feed_body(const u8 *data, u32 len, u32 now_ms) {
+    if (g_fwf_st != FWF_RX) return;
+    u32 remain = g_fwf_content_len - g_fwf_body_rx;
+    if (len > remain) len = remain;
+    while (len > 0u) {
+        u32 space = 4096u - g_fwf_sec_used;
+        u32 take  = (len < space) ? len : space;
+        memcpy(g_fwf_sec + g_fwf_sec_used, data, take);
+        g_fwf_sec_used += take;
+        g_fwf_body_rx  += take;
+        data           += take;
+        len            -= take;
+        if (g_fwf_sec_used == 4096u) {
+            if (!wrt_fwfetch_flush_sector(0u)) {
+                wrt_fwfetch_fail(now_ms, "flash");
+                return;
+            }
+        }
+    }
+    if (g_fwf_body_rx >= g_fwf_content_len) {
+        wrt_fwfetch_finish_ok(now_ms);
+    }
+}
+
+static u32 fwf_parse_http_hdr(const u8 *hdr, u32 hlen, u32 *status_out, u32 *clen_out) {
+    /* Status line: "HTTP/1.x NNN ..." */
+    u32 i = 0u;
+    while (i < hlen && hdr[i] != (u8)' ' && hdr[i] != (u8)'\r') i++;
+    if (i >= hlen || hdr[i] != (u8)' ') return 0u;
+    while (i < hlen && hdr[i] == (u8)' ') i++;
+    u32 st = 0u, sd = 0u;
+    while (i < hlen && hdr[i] >= (u8)'0' && hdr[i] <= (u8)'9') {
+        st = st * 10u + (u32)(hdr[i] - (u8)'0');
+        i++; sd++;
+    }
+    if (sd != 3u) return 0u;
+    *status_out = st;
+    *clen_out   = 0u;
+
+    /* Scan header lines for Content-Length */
+    static const char k_cl[] = "content-length:";
+    while (i < hlen) {
+        while (i < hlen && hdr[i] != (u8)'\n') i++;
+        if (i < hlen) i++;
+        if (i + 15u <= hlen) {
+            u32 m = 1u;
+            for (u32 k = 0u; k < 15u; k++) {
+                u8 c = hdr[i + k];
+                if (c >= (u8)'A' && c <= (u8)'Z') c = (u8)(c + 32u);
+                if (c != (u8)k_cl[k]) { m = 0u; break; }
+            }
+            if (m) {
+                u32 j = i + 15u;
+                while (j < hlen && (hdr[j] == (u8)' ' || hdr[j] == (u8)'\t')) j++;
+                u32 cl = 0u, cd = 0u;
+                while (j < hlen && hdr[j] >= (u8)'0' && hdr[j] <= (u8)'9') {
+                    cl = cl * 10u + (u32)(hdr[j] - (u8)'0');
+                    j++; cd++;
+                }
+                if (cd > 0u) *clen_out = cl;
+            }
+        }
+    }
+    return 1u;
+}
+
+static void wrt_fwfetch_rx(const u8 *data, u32 len, u32 now_ms) {
+    if (g_fwf_st != FWF_RX) return;
+    g_fwf_ts_ms = now_ms;
+
+    if (g_fwf_hdr_done) {
+        wrt_fwfetch_feed_body(data, len, now_ms);
+        return;
+    }
+
+    for (u32 i = 0u; i < len; i++) {
+        if (g_fwf_hdr_len >= (u16)sizeof(g_fwf_hdr)) {
+            wrt_fwfetch_fail(now_ms, "hdr");
+            return;
+        }
+        g_fwf_hdr[g_fwf_hdr_len++] = data[i];
+        u32 n = g_fwf_hdr_len;
+        if (n >= 4u &&
+            g_fwf_hdr[n - 4u] == (u8)'\r' && g_fwf_hdr[n - 3u] == (u8)'\n' &&
+            g_fwf_hdr[n - 2u] == (u8)'\r' && g_fwf_hdr[n - 1u] == (u8)'\n') {
+            u32 status = 0u, clen = 0u;
+            if (!fwf_parse_http_hdr(g_fwf_hdr, n, &status, &clen)) {
+                wrt_fwfetch_fail(now_ms, "hdr");
+                return;
+            }
+            if (status == 404u) {
+                wrt_fwfetch_miss(now_ms);
+                return;
+            }
+            if (status != 200u) {
+                wrt_fwfetch_fail(now_ms, "http");
+                return;
+            }
+            if (clen == 0u || clen > g_fwf_job.slot_cap) {
+                wrt_fwfetch_fail(now_ms, "len");
+                return;
+            }
+            g_fwf_hdr_done      = 1u;
+            g_fwf_content_len   = clen;
+            g_fwf_body_rx       = 0u;
+            g_fwf_flash_written = 0u;
+            g_fwf_sec_used      = 0u;
+            if (i + 1u < len) {
+                wrt_fwfetch_feed_body(data + i + 1u, len - (i + 1u), now_ms);
+            }
+            return;
+        }
+    }
+}
+
+static void wrt_fwfetch_closed(u32 now_ms) {
+    if (g_fwf_st != FWF_RX && g_fwf_st != FWF_CONNECT) return;
+    if (g_fwf_st == FWF_RX && g_fwf_hdr_done && g_fwf_body_rx >= g_fwf_content_len) {
+        wrt_fwfetch_finish_ok(now_ms);
+    } else {
+        wrt_fwfetch_fail(now_ms, "eof");
+    }
+}
+
+static u32 wrt_fwfetch_begin_job(u32 now_ms) {
+    if (!fwf_parse_server(g_fwf_job.server, g_fwf_host, sizeof(g_fwf_host), &g_fwf_port)) {
+        wrt_fwfetch_fail(now_ms, "srv");
+        return 0u;
+    }
+    g_fwf_sock      = 0xFFu;
+    g_fwf_hdr_done  = 0u;
+    g_fwf_hdr_len   = 0u;
+    g_fwf_dns_saved = 0u;
+    g_fwf_ts_ms     = now_ms;
+    g_fwf_tx_ms     = now_ms - 5000u;
+
+    u32 ip = 0u;
+    if (fwf_parse_ipv4(g_fwf_host, &ip)) {
+        g_fwf_ip = ip;
+        if (g_wifi_net.mask != 0u &&
+            (ip & g_wifi_net.mask) == (g_wifi_net.ip & g_wifi_net.mask) &&
+            !mc_net_arp_lookup(&g_wifi_net, ip)) {
+            g_fwf_st = FWF_ARP;
+        } else {
+            g_fwf_st = FWF_CONNECT;
+        }
+        return 1u;
+    }
+
+    if (fwf_streq(g_fwf_host, k_om_host)) {
+        if (g_wifi_net.dns_result != 0u) {
+            g_fwf_ip = g_wifi_net.dns_result;
+            g_fwf_st = FWF_CONNECT;
+        } else {
+            g_fwf_st = FWF_DNS;
+        }
+        return 1u;
+    }
+
+    /* Custom hostname: save nw.ommesh.ru DNS result and query DNS */
+    g_fwf_saved_dns_ip    = g_wifi_net.dns_result;
+    g_fwf_dns_saved       = 1u;
+    g_wifi_net.dns_status = 0u;
+    g_fwf_st              = FWF_DNS;
+    return 1u;
+}
+
+static u32 wrt_fwfetch_poll(u32 now_ms) {
+    /* Sync store online state once per second */
+    void (*sync_fn)(u32, const char *, u32) =
+        (void (*)(u32, const char *, u32))mc_weak_ptr(mc_fwstore_sync);
+    if (sync_fn && (g_fwf_sync_ms == 0u || (u32)(now_ms - g_fwf_sync_ms) >= 1000u)) {
+        g_fwf_sync_ms = now_ms ? now_ms : 1u;
+        const char *(*srv_fn)(void) = (const char *(*)(void))mc_weak_ptr(mc_cli_fw_server_str);
+        const char *s = srv_fn ? srv_fn() : 0;
+        const char *srv = (s && s[0] != 0) ? s : k_om_host;
+        sync_fn(1u, srv, mc_udivmod32(now_ms, 1000u, 0));
+    }
+
+    if (g_fwf_st == FWF_IDLE) {
+        u32 (*take_fn)(FwFetchJob *) =
+            (u32 (*)(FwFetchJob *))mc_weak_ptr(mc_fwstore_take_pending_fetch);
+        if (!take_fn || !take_fn(&g_fwf_job)) return 0u;
+        if (!wrt_fwfetch_begin_job(now_ms)) return 0u;
+    }
+
+    if (g_fwf_st == FWF_DNS) {
+        if ((u32)(now_ms - g_fwf_ts_ms) >= 10000u) {
+            wrt_fwfetch_fail(now_ms, "dns");
+            return 0u;
+        }
+        if (g_wifi_net.dns_status == 2u && g_wifi_net.dns_result != 0u) {
+            g_fwf_ip = g_wifi_net.dns_result;
+            wrt_fwfetch_restore_dns();
+            g_fwf_ts_ms = now_ms;
+            if (g_wifi_net.mask != 0u &&
+                (g_fwf_ip & g_wifi_net.mask) == (g_wifi_net.ip & g_wifi_net.mask) &&
+                !mc_net_arp_lookup(&g_wifi_net, g_fwf_ip)) {
+                g_fwf_st = FWF_ARP;
+                g_fwf_tx_ms = now_ms - 5000u;
+            } else {
+                g_fwf_st = FWF_CONNECT;
+            }
+        } else {
+            if ((u32)(now_ms - g_fwf_tx_ms) >= 1500u) {
+                g_fwf_tx_ms = now_ms;
+                u32 hlen = 0u;
+                while (g_fwf_host[hlen] != 0) hlen++;
+                u32 elen = mc_net_build_dns(&g_wifi_net, (const u8 *)g_fwf_host, hlen, g_wifi_eth_tx);
+                wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+            }
+            return 1u;
+        }
+    }
+
+    if (g_fwf_st == FWF_ARP) {
+        if (mc_net_arp_lookup(&g_wifi_net, g_fwf_ip)) {
+            g_fwf_st    = FWF_CONNECT;
+            g_fwf_ts_ms = now_ms;
+        } else {
+            if ((u32)(now_ms - g_fwf_ts_ms) >= 5000u) {
+                wrt_fwfetch_fail(now_ms, "arp");
+                return 0u;
+            }
+            if ((u32)(now_ms - g_fwf_tx_ms) >= 500u) {
+                g_fwf_tx_ms = now_ms;
+                u32 elen = mc_net_build_arp_req(&g_wifi_net, g_fwf_ip, g_wifi_eth_tx);
+                wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+            }
+            return 1u;
+        }
+    }
+
+    if (g_fwf_st == FWF_CONNECT) {
+        if (g_fwf_sock == 0xFFu) {
+            u32 elen = 0u;
+            i32 sk = mc_tcp_connect(&g_wifi_net, g_fwf_ip, g_fwf_port,
+                                    TCP_ROLE_FWSTREAM, g_wifi_eth_tx, &elen);
+            if (sk < 0) {
+                wrt_fwfetch_fail(now_ms, "sock");
+                return 0u;
+            }
+            g_fwf_sock  = (u8)sk;
+            g_fwf_ts_ms = now_ms;
+            if (elen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+            return 1u;
+        }
+        if ((u32)(now_ms - g_fwf_ts_ms) >= 10000u) {
+            wrt_fwfetch_fail(now_ms, "conn");
+            return 0u;
+        }
+        u8 tst = g_wifi_net.socks[g_fwf_sock].state;
+        if (tst == TCP_ST_CLOSED) {
+            wrt_fwfetch_fail(now_ms, "rst");
+            return 0u;
+        }
+        if (tst != TCP_ST_ESTABLISHED) return 0u;
+
+        /* Build HTTP/1.1 GET /fw/next/<board>/<role>/<sha8>?counter=<c>&channel=<ch>[&owner=<o8>] */
+        const char *(*bname_fn)(u8) = (const char *(*)(u8))mc_weak_ptr(mc_fwshare_board_name);
+        const char *(*rname_fn)(u8) = (const char *(*)(u8))mc_weak_ptr(mc_fwshare_role_name);
+        const char *(*cname_fn)(u8) = (const char *(*)(u8))mc_weak_ptr(mc_fwshare_channel_name);
+        if (!bname_fn || !rname_fn || !cname_fn) {
+            wrt_fwfetch_fail(now_ms, "sym");
+            return 0u;
+        }
+        u8 *p = g_wifi_app_tx;
+        p = fwf_put_str(p, "GET /fw/next/");
+        p = fwf_put_str(p, bname_fn(g_fwf_job.query.board));
+        *p++ = (u8)'/';
+        p = fwf_put_str(p, rname_fn(g_fwf_job.query.role));
+        *p++ = (u8)'/';
+        p = fwf_put_hex_lower(p, g_fwf_job.query.base_sha8, 8u);
+        p = fwf_put_str(p, "?counter=");
+        p = fwf_put_u32(p, g_fwf_job.query.counter);
+        p = fwf_put_str(p, "&channel=");
+        p = fwf_put_str(p, cname_fn(g_fwf_job.query.channel));
+        u32 has_owner = 0u;
+        for (u32 i = 0u; i < 8u; i++) {
+            if (g_fwf_job.query.owner8[i] != 0u) { has_owner = 1u; break; }
+        }
+        if (has_owner) {
+            p = fwf_put_str(p, "&owner=");
+            p = fwf_put_hex_lower(p, g_fwf_job.query.owner8, 8u);
+        }
+        p = fwf_put_str(p, " HTTP/1.1\r\nHost: ");
+        p = fwf_put_str(p, g_fwf_host);
+        if (g_fwf_port != 80u) {
+            *p++ = (u8)':';
+            p = fwf_put_u32(p, g_fwf_port);
+        }
+        p = fwf_put_str(p, "\r\nUser-Agent: ommesh-fw\r\nConnection: close\r\n\r\n");
+
+        u32 rlen = (u32)(p - g_wifi_app_tx);
+        if (rlen > sizeof(g_fwf_req)) rlen = sizeof(g_fwf_req);
+        memcpy(g_fwf_req, g_wifi_app_tx, rlen);
+        g_fwf_req_len = (u16)rlen;
+        u32 elen = mc_tcp_send(&g_wifi_net, g_fwf_sock, g_fwf_req, rlen, g_wifi_eth_tx);
+        g_fwf_st    = FWF_RX;
+        g_fwf_ts_ms = now_ms;
+        g_fwf_tx_ms = now_ms;
+        if (elen > 0u) {
+            wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+            return 1u;
+        }
+        return 0u;
+    }
+
+    if (g_fwf_st == FWF_RX) {
+        if ((u32)(now_ms - g_fwf_ts_ms) >= 30000u) {
+            wrt_fwfetch_fail(now_ms, "timeout");
+            return 0u;
+        }
+        if (g_fwf_sock < TCPSOCK_MAX) {
+            TcpSock *sk = &g_wifi_net.socks[g_fwf_sock];
+            if (sk->state == TCP_ST_CLOSED) {
+                wrt_fwfetch_closed(now_ms);
+            } else if (sk->state == TCP_ST_ESTABLISHED &&
+                       g_fwf_hdr_len == 0u && !g_fwf_hdr_done && g_fwf_req_len > 0u &&
+                       sk->snd_una != sk->snd_nxt &&
+                       (u32)(now_ms - g_fwf_tx_ms) >= 3000u) {
+                g_fwf_tx_ms = now_ms;
+                sk->snd_nxt = sk->snd_una;
+                u32 elen = mc_tcp_send(&g_wifi_net, g_fwf_sock, g_fwf_req, g_fwf_req_len, g_wifi_eth_tx);
+                if (elen > 0u) {
+                    wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                    return 1u;
+                }
+            }
+        }
+    }
+    return 0u;
+}
+
+/* ============================================================================
  * Main Wi-Fi Runtime Poll Loop
  * ============================================================================ */
 i32 mc_wifi_rt_poll(u32 now_ms) {
@@ -728,17 +1276,26 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
 
     /* 0. Modem-Sleep wake gate (Xtensa / targets providing hal_wifi_rf_sleep) */
     if (g_wifi_ps_asleep) {
-        if (g_wifi_app.tf_state != 0u && g_wifi_app.tf_state < 4u) {
+        if (g_fwf_st != FWF_IDLE) {
             wrt_ps_wake(now_ms, 0u);
-        } else if (g_mqtt_q_head != g_mqtt_q_tail ||
-                   g_wifi_mqtt_st_due != 0u ||
-                   (u32)(now_ms - g_wifi_mqtt_st_ms) >= 300000u ||
-                   (u32)(now_ms - g_wifi_mqtt_ms) >= 22000u) {
+        } else if (g_wifi_app.tf_state != 0u && g_wifi_app.tf_state < 4u) {
             wrt_ps_wake(now_ms, 0u);
         } else {
-            if ((u32)(now_ms - g_wifi_ps_ms) < 400u) return 0;
-            wrt_ps_wake(now_ms, 1u);
-            goto rx_poll;
+            u32 (*take_fn)(FwFetchJob *) =
+                (u32 (*)(FwFetchJob *))mc_weak_ptr(mc_fwstore_take_pending_fetch);
+            if (take_fn && take_fn(&g_fwf_job)) {
+                wrt_fwfetch_begin_job(now_ms);
+                wrt_ps_wake(now_ms, 0u);
+            } else if (g_mqtt_q_head != g_mqtt_q_tail ||
+                       g_wifi_mqtt_st_due != 0u ||
+                       (u32)(now_ms - g_wifi_mqtt_st_ms) >= 300000u ||
+                       (u32)(now_ms - g_wifi_mqtt_ms) >= 22000u) {
+                wrt_ps_wake(now_ms, 0u);
+            } else {
+                if ((u32)(now_ms - g_wifi_ps_ms) < 400u) return 0;
+                wrt_ps_wake(now_ms, 1u);
+                goto rx_poll;
+            }
         }
     }
 
@@ -771,6 +1328,10 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
 #endif
     } else if (g_wifi_mac.state != WIFI_ST_CONNECTED) {
         if (g_wifi_mqtt_st != 0u) wrt_mqtt_drop(now_ms, 0u);
+        if (g_fwf_st != FWF_IDLE) wrt_fwfetch_fail(now_ms, "wifi");
+        void (*sync_fn)(u32, const char *, u32) =
+            (void (*)(u32, const char *, u32))mc_weak_ptr(mc_fwstore_sync);
+        if (sync_fn) sync_fn(0u, k_om_host, mc_udivmod32(now_ms, 1000u, 0));
 #if !defined(ARCH_ARM)
         u8 st = g_wifi_mac.state;
         u32 retry_sub = 0xFFu;
@@ -825,6 +1386,8 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                     u32 elen = mc_net_build_arp_req(&g_wifi_net, g_wifi_net.gw, g_wifi_eth_tx);
                     wrt_wrap_and_tx(g_wifi_eth_tx, elen);
                 }
+            } else if (wrt_fwfetch_poll(now_ms)) {
+                /* Firmware HTTP fetch sent a frame or owns DNS */
             } else if (g_wifi_net.dns_result == 0u) {
 #if !defined(ARCH_ARM)
                 if ((u32)(now_ms - g_wifi_dns_ms) >= 2000u) {
@@ -866,6 +1429,7 @@ rx_poll:;
         /* Idle RX: enter Modem-Sleep when eligible (only if hal_wifi_rf_sleep is linked) */
         void (*rf_sleep)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_rf_sleep);
         if (!rf_sleep || !g_wifi_ps_en || g_wifi_ps_asleep) return 0;
+        if (g_fwf_st != FWF_IDLE) return 0;
         if (g_wifi_app.tf_state != 0u && g_wifi_app.tf_state < 4u) return 0;
         if (g_wifi_tcp_ota_until != 0u) {
             if ((i32)(now_ms - g_wifi_tcp_ota_until) < 0) return 0;
@@ -945,6 +1509,8 @@ rx_poll:;
         } else if (ev == 2) {
             if (g_wifi_mqtt_st != 0u && app_sock == g_wifi_mqtt_sk) {
                 wrt_mqtt_drop(now_ms, 10000u);
+            } else if (g_fwf_st != FWF_IDLE && app_sock == (u32)g_fwf_sock) {
+                wrt_fwfetch_closed(now_ms);
             } else if (app_sock == (u32)g_wifi_app.comp_listen_sock) {
                 g_wifi_comp_rx_len = 0u;
                 i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
@@ -970,6 +1536,8 @@ rx_poll:;
                         wrt_mqtt_drop(now_ms, 10000u);
                     }
                 }
+            } else if (g_fwf_st == FWF_RX && app_sock == (u32)g_fwf_sock) {
+                wrt_fwfetch_rx(g_wifi_app_rx, app_len, now_ms);
             } else if (g_wifi_app.tf_state == 3u && app_sock == (u32)g_wifi_app.tf_sock) {
                 wrt_tf_rx(g_wifi_app_rx, app_len);
             } else if (app_sock == (u32)g_wifi_app.comp_listen_sock) {
@@ -1061,6 +1629,10 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
 
     /* 4. "wifi stop" */
     if (wcli_pfx(cmd, cmd_len, "wifi stop", 9u)) {
+        if (g_fwf_st != FWF_IDLE) wrt_fwfetch_fail(now_ms, "stop");
+        void (*sync_fn)(u32, const char *, u32) =
+            (void (*)(u32, const char *, u32))mc_weak_ptr(mc_fwstore_sync);
+        if (sync_fn) sync_fn(0u, k_om_host, mc_udivmod32(now_ms, 1000u, 0));
         g_wifi_ps_asleep = 0u;
         g_wifi_active    = 0u;
         void (*deinit)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_deinit);

@@ -135,6 +135,8 @@ extern u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
 #define INPLACE_PLAN_CAP        8192u
 
 extern u32  g_esp_sim_flash_ptr;
+extern u32  g_esp_run_base;
+extern u32  g_esp_run_size;
 extern u32  g_esp_mc_base;
 extern u32  g_esp_ota_reboot_req;
 extern const FlashOps        g_esp_flash_ops;
@@ -202,6 +204,8 @@ extern u32  mc_ui_render(void *ui, const NodeState *node, u8 *fb);
 
 extern const u8 g_board_cfg[];
 extern u32  g_esp_sim_flash_ptr;
+extern u32  g_esp_run_base;
+extern u32  g_esp_run_size;
 extern u32  g_esp_mc_base;
 extern u32  g_esp_ota_reboot_req;
 extern const FlashOps        g_esp_flash_ops;
@@ -1062,9 +1066,8 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
         rep_serial_puts("\r\n");
 #if defined(ARCH_XTENSA)
         if (n >= 10u && g_cli_resp[0] == 'O') {
-            if (g_cli_resp[5] == 'r') {
-                hal_delay_ms(50u);
-                hal_reboot();
+            if (n >= 11u && memcmp(g_cli_resp, "OK - reboot", 11u) == 0) {
+                g_node_state.flags |= NODE_FLAG_REBOOT;
             } else if (g_cli_resp[5] == 'A') {
                 g_adv_sent_boot = 1u;
                 g_adv_last_ms = now_ms;
@@ -1233,7 +1236,12 @@ static void rep_poll_radio_rx(u32 now_ms) {
     }
 #endif
 
-    /* 3. Over-the-Air Admin Login, CLI, Status/Telemetry/MCRS REQ & Node Discover */
+    /* 3. Autonomous Mesh Firmware Puller (0x1C/0x1D direct response) */
+    if (mc_fwpull_rx_response(&g_node_state, g_ota_sess, &g_pkt, now_ms) != 0u) {
+        return;
+    }
+
+    /* 3b. Over-the-Air Admin Login, CLI, Status/Telemetry/MCRS REQ & Node Discover */
     g_reply_pkt.payload_len = 0u;
     g_ack_pkt.payload_len = 0u;
     if (mc_repeater_rx_admin_pkt(&g_node_state, &g_pkt, &g_reply_pkt, &g_ack_pkt) != 0u) {
@@ -1582,6 +1590,7 @@ static void rep_boot_init(void) {
     u32 now = hal_millis();
     g_last_sec_ms = now;
     g_last_adv_ms = now;
+    mc_fwpull_init(now, 1u);
     mc_powersave_init(now);
 }
 
@@ -1769,6 +1778,14 @@ static void rep_boot_init(void) {
 
     u32 now = hal_millis();
     g_last_sec_ms = now;
+    if (g_esp_run_size >= 0xC0000u) {
+        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - 0x80000u,
+                        FWSHARE_SLOT_SIZE, 2u);
+    } else if (g_esp_run_size >= 0x80000u) {
+        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - 0x40000u,
+                        FWSHARE_SLOT_SIZE, 1u);
+    }
+    mc_fwpull_init(now, 1u);
     mc_powersave_init(now);
 }
 #endif
@@ -1842,6 +1859,15 @@ void app_main(void) {
         /* Poll LoRa Radio RX & Serial Console */
         rep_poll_radio_rx(now_ms);
         rep_poll_serial(now_ms);
+
+        /* Autonomous Mesh Firmware Puller (local Wi-Fi FwStore + LoRa 0x1C/0x1D) */
+        if (mc_fwpull_poll(&g_node_state, g_ota_sess, now_ms, &g_reply_pkt) != 0u) {
+#if defined(ARCH_ARM)
+            rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);
+#else
+            rep_tx_packet_raw(&g_reply_pkt, 0u, 0u);
+#endif
+        }
 
         /* Pending TimeSync / TimeServe outbound TX */
         {

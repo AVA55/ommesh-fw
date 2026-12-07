@@ -78,6 +78,7 @@ extern u32  g_ui_ble_redraw;
 extern u8   g_ota_sess[4096];
 extern u8   g_plan_buf[4160];
 extern u8   g_fw_st[16];
+extern u32  g_ota_apply_len;
 extern u8   g_app_flash_ops[24];
 extern const OtaTargetVtable g_app_ota_vt;
 
@@ -126,6 +127,8 @@ extern u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
 #define INPLACE_PLAN_CAP        8192u
 
 extern u32  g_esp_sim_flash_ptr;
+extern u32  g_esp_run_base;
+extern u32  g_esp_run_size;
 extern u32  g_esp_comp_base;
 extern u32  g_esp_comp_size;
 extern u32  g_esp_ota_reboot_req;
@@ -177,6 +180,8 @@ extern u32  mc_ui_render(void *ui, const NodeState *node, u8 *fb);
 
 extern const u8 g_board_cfg[];
 extern u32  g_esp_sim_flash_ptr;
+extern u32  g_esp_run_base;
+extern u32  g_esp_run_size;
 extern u32  g_esp_comp_base;
 extern u32  g_esp_comp_size;
 extern u32  g_esp_ota_reboot_req;
@@ -1014,7 +1019,7 @@ static void comp_poll_button(u32 now_ms) {
             comp_toggle_gps();
         } else if (act == 6u) {
             _app_apply_ota_if_ready();
-            mc_companion_ota_check_trigger(&g_node_state, g_ota_sess, &g_comp_tx_pkt);
+            mc_fwpull_trigger(&g_node_state, g_ota_sess, now_ms, 1u);
         } else if (act == 7u) {
             g_node_state.flags |= NODE_FLAG_ADVERT;
             mc_companion_note_advert(&g_node_state);
@@ -1033,7 +1038,7 @@ static void comp_poll_button(u32 now_ms) {
             if ((u8)g_ui_ota_state == OTA_UI_READY) {
                 g_node_state.flags |= NODE_FLAG_REBOOT;
             } else {
-                mc_companion_ota_check_trigger(&g_node_state, g_ota_sess, &g_comp_tx_pkt);
+                mc_fwpull_trigger(&g_node_state, g_ota_sess, now_ms, 1u);
             }
         } else if (page == 6u) {
             g_node_state.flags |= NODE_FLAG_ADVERT;
@@ -1055,7 +1060,7 @@ static void comp_poll_button(u32 now_ms) {
                 if ((u8)g_ui_ota_state == OTA_UI_READY) {
                     g_esp_ota_reboot_req = 1u;
                 } else {
-                    mc_companion_ota_check_trigger(&g_node_state, g_ota_sess, &g_comp_tx_pkt);
+                    mc_fwpull_trigger(&g_node_state, g_ota_sess, now_ms, 1u);
                 }
             } else if (act == 0x17u) {
                 mc_wr_le32(g_ui_st + 44u, 0u);
@@ -1129,9 +1134,14 @@ static void comp_poll_radio_rx(u32 now_ms) {
     u32 ui_dirty = 0u;
     u32 consumed = 0u;
 
+    if (mc_fwpull_rx_response(&g_node_state, g_ota_sess, &g_pkt, now_ms) != 0u) {
+        ui_dirty = 1u;
+        consumed = 1u;
+    }
+
 #if !defined(ARCH_ARM)
     u8 ptype = (u8)((g_pkt.header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
-    u32 ts_res = mc_timesync_rx_packet(&g_node_state, &g_pkt);
+    u32 ts_res = consumed ? 0u : mc_timesync_rx_packet(&g_node_state, &g_pkt);
     if (ts_res != 0u) {
         if (ts_res == 2u) ui_dirty = 1u;
         if (ptype == MC_PT_GRP_DATA || ptype == MC_PT_RESPONSE || ptype == MC_PT_PATH) {
@@ -1520,6 +1530,7 @@ static void comp_boot_init(void) {
     u32 now = hal_millis();
     g_last_sec_ms = now;
     g_last_batt_ms = now;
+    mc_fwpull_init(now, 0u);
     mc_powersave_init(now);
 }
 
@@ -1706,6 +1717,14 @@ static void comp_boot_init(void) {
     comp_esp_start_ble();
     u32 now = hal_millis();
     g_last_sec_ms = now;
+    if (g_esp_run_size >= 0xC0000u) {
+        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - 0x80000u,
+                        FWSHARE_SLOT_SIZE, 2u);
+    } else if (g_esp_run_size >= 0x80000u) {
+        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - 0x40000u,
+                        FWSHARE_SLOT_SIZE, 1u);
+    }
+    mc_fwpull_init(now, 0u);
     mc_powersave_init(now);
 }
 #endif
@@ -1787,13 +1806,18 @@ void app_main(void) {
         comp_poll_radio_rx(now_ms);
         comp_poll_serial(now_ms);
 
-        /* Poll Companion OTA check, TimeSync auto-request & pending flags */
+        /* Poll Companion OTA check, fwpull, TimeSync auto-request & pending flags */
         mc_companion_ota_check_poll(&g_node_state);
         if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u) {
-            if (mc_timesync_poll(&g_node_state, &g_comp_tx_pkt) != 0u) {
+            if (mc_fwpull_poll(&g_node_state, g_ota_sess, now_ms, &g_comp_tx_pkt) != 0u) {
+                g_node_state.flags |= NODE_FLAG_TX_PENDING;
+            } else if (mc_timesync_poll(&g_node_state, &g_comp_tx_pkt) != 0u) {
                 g_node_state.flags |= NODE_FLAG_TX_PENDING;
             }
         }
+#if defined(ARCH_ARM)
+        if (g_ota_apply_len != 0u) _app_apply_ota_if_ready();
+#endif
         if (g_comp_ts_dirty != 0u || g_comp_screen_dirty != 0u) {
             g_comp_ts_dirty = 0u;
             comp_refresh_ui(now_ms);
@@ -1816,12 +1840,16 @@ void app_main(void) {
         }
 #endif
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
+            g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
 #if defined(ARCH_ARM)
             sd_ble_stop();
-#else
-            hal_delay_ms(50u);
-#endif
             hal_reboot();
+#else
+            if (g_esp_sim_flash_ptr == 0u) {
+                hal_delay_ms(50u);
+                hal_reboot();
+            }
+#endif
         }
 
         comp_idle_sleep(now_ms);
