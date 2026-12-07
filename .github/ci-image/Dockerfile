@@ -68,7 +68,7 @@ ENV PATH="/opt/venv-ci/bin:/opt/xtensa-esp-elf/bin:/usr/lib/llvm-22/bin:${PATH}"
 RUN clang --version | head -n 1 \
     && ld.lld --version | head -n 1 \
     && xtensa-esp32s3-elf-gcc --version | head -n 1 \
-    && esptool version \
+    && (esptool version || esptool.py version) \
     && qemu-arm-static --version | head -n 1 \
     && qemu-riscv32-static --version | head -n 1 \
     && qemu-xtensa-static --version | head -n 1 \
