@@ -238,6 +238,7 @@ u32  mc_acl_add(const u8 *pub6, u8 perm) { return acl_add_impl(pub6, perm); }
 #else
 void mc_mcrs_acl_clear(void) { acl_clear_impl(); }
 u32  mc_mcrs_acl_add(const u8 *pub6, u8 perm) { return acl_add_impl(pub6, perm); }
+u32  mc_acl_add(const u8 *pub6, u8 perm) { return acl_add_impl(pub6, perm); }
 #endif
 #endif
 

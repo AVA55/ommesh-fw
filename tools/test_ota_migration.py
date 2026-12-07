@@ -408,7 +408,7 @@ def stage1_build_and_sign_audit(key_dir: Path) -> tuple[Path, str, Path, str]:
     force_rebuild = "--rebuild" in sys.argv
     newest_src = max(
         p.stat().st_mtime
-        for sub in ("arch", "boards", "include")
+        for sub in ("arch", "boards", "include", "src")
         for p in (ROOT / sub).rglob("*")
         if p.is_file()
     )
@@ -689,14 +689,19 @@ fail5: movs r0, #15; movs r7, #1; svc #0
             encoding="utf-8",
         )
         objs = []
-        for idx, s in enumerate([
+        stage2_srcs = [
             ROOT / "arch/arm/crypto/sha256.S",
-            ROOT / "arch/arm/ota/inflate.S",
-            ROOT / "arch/arm/ota/inplace.S",
+            toolchain.resolve_module_source("arm", "ota", "inflate"),
+            toolchain.resolve_module_source("arm", "ota", "inplace"),
+            *sorted((ROOT / "src" / "runtime").glob("*.c")),
             asm_src,
-        ]):
+        ]
+        for idx, s in enumerate(stage2_srcs):
             o = tdir / f"{idx}.o"
-            toolchain.assemble("arm", s, o)
+            if s.suffix == ".c":
+                toolchain.compile_c("arm", s, o, firmware=True)
+            else:
+                toolchain.assemble("arm", s, o)
             objs.append(o)
         elf = tdir / "run_ip.elf"
         toolchain.link_elf("arm", objs, elf, entry="_start")
@@ -823,61 +828,42 @@ hal_gpio_read:
     movs    r0, #1
     bx      lr
 
+    .macro _arm_stub0 sym
     .thumb_func
-    .global hal_display_init
-    .global hal_display_status
-    .global hal_display_blit_1bit
-    .global hal_display_off
-    .global hal_gpio_cfg_in
-    .global hal_gpio_cfg_out
-    .global hal_gpio_write
-    .global hal_read_temp_dC
-    .global hal_led_set
-    .global hal_radio_gpio_spi_init
-    .global hal_serial_init
-    .global hal_sleep_wfe
-    .global hal_usbd_poll
-    .global hal_wdt_feed
-    .global sd_ble_init_hook
-    .global sd_ble_start
-    .global sd_ble_stop
-    .global sd_ble_poll
-    .global sd_ble_recv_frame
-    .global sd_ble_send_frame
-    .global sd_ble_set_pin
-    .global sd_ble_update_name
-    .global sd_ble_take_bonds_dirty
-    .global sd_disable_if_enabled
-    .global hal_flash_read
-    .global hal_flash_write
-    .global hal_flash_erase_page
-hal_display_init:
-hal_display_status:
-hal_display_blit_1bit:
-hal_display_off:
-hal_gpio_cfg_in:
-hal_gpio_cfg_out:
-hal_gpio_write:
-hal_read_temp_dC:
-hal_led_set:
-hal_radio_gpio_spi_init:
-hal_serial_init:
-hal_sleep_wfe:
-hal_usbd_poll:
-hal_wdt_feed:
-sd_ble_init_hook:
-sd_ble_start:
-sd_ble_stop:
-sd_ble_poll:
-sd_ble_recv_frame:
-sd_ble_send_frame:
-sd_ble_set_pin:
-sd_ble_update_name:
-sd_ble_take_bonds_dirty:
-sd_disable_if_enabled:
-hal_flash_read:
-hal_flash_write:
-hal_flash_erase_page:
+    .global \\sym
+\\sym:
+    .endm
+    _arm_stub0 hal_display_init
+    _arm_stub0 hal_display_status
+    _arm_stub0 hal_display_blit_1bit
+    _arm_stub0 hal_display_off
+    _arm_stub0 hal_gpio_cfg_in
+    _arm_stub0 hal_gpio_cfg_out
+    _arm_stub0 hal_gpio_write
+    _arm_stub0 hal_read_temp_dC
+    _arm_stub0 hal_led_set
+    _arm_stub0 hal_radio_gpio_spi_init
+    _arm_stub0 hal_serial_init
+    _arm_stub0 hal_sleep_wfe
+    _arm_stub0 hal_sleep_wfe_ms
+    _arm_stub0 hal_btn_wake_arm
+    _arm_stub0 hal_usbd_poll
+    _arm_stub0 hal_wdt_feed
+    _arm_stub0 sd_ble_init_hook
+    _arm_stub0 sd_ble_start
+    _arm_stub0 sd_ble_stop
+    _arm_stub0 sd_ble_poll
+    _arm_stub0 sd_ble_recv_frame
+    _arm_stub0 sd_ble_send_frame
+    _arm_stub0 sd_ble_set_pin
+    _arm_stub0 sd_ble_update_name
+    _arm_stub0 sd_ble_take_bonds_dirty
+    _arm_stub0 sd_ble_is_connected
+    _arm_stub0 sd_usbregstatus_get
+    _arm_stub0 sd_disable_if_enabled
+    _arm_stub0 hal_flash_read
+    _arm_stub0 hal_flash_write
+    _arm_stub0 hal_flash_erase_page
     movs    r0, #0
     bx      lr
 
@@ -1004,6 +990,20 @@ hal_millis:
     .globl hal_radio_fem_mode
     .globl hal_radio_reset
     .globl hal_serial_init
+    .globl hal_ble_start
+    .globl hal_ble_stop
+    .globl hal_ble_poll
+    .globl hal_ble_send_frame
+    .globl hal_ble_recv_frame
+    .globl hal_ble_is_connected
+    .globl hal_ble_set_pin
+    .globl hal_ble_update_name
+    .globl hal_ble_take_bonds_dirty
+    .globl hal_ble_diag
+    .globl hal_usb_host_active
+    .globl hal_cpu_set_xtal20
+    .globl hal_cpu_set_pll160
+    .globl hal_idle_sleep_ms
 hal_delay_ms:
 hal_gpio_spi2_init:
 hal_led_set:
@@ -1011,7 +1011,26 @@ hal_radio_busy:
 hal_radio_fem_mode:
 hal_radio_reset:
 hal_serial_init:
+hal_ble_start:
+hal_ble_stop:
+hal_ble_poll:
+hal_ble_send_frame:
+hal_ble_recv_frame:
+hal_ble_is_connected:
+hal_ble_set_pin:
+hal_ble_update_name:
+hal_ble_take_bonds_dirty:
+hal_ble_diag:
+hal_usb_host_active:
+hal_cpu_set_xtal20:
+hal_cpu_set_pll160:
+hal_idle_sleep_ms:
     li      a0, 0
+    ret
+
+    .globl hal_ble_tx_has_room
+hal_ble_tx_has_room:
+    li      a0, 1
     ret
 
     .globl hal_spi_xfer
@@ -1138,9 +1157,45 @@ status_word:    .space 4
     .align 4
     .global hal_display_init
     .type hal_display_init, @function
+    .global hal_ble_start
+    .global hal_ble_stop
+    .global hal_ble_poll
+    .global hal_ble_send_frame
+    .global hal_ble_recv_frame
+    .global hal_ble_is_connected
+    .global hal_ble_set_pin
+    .global hal_ble_update_name
+    .global hal_ble_take_bonds_dirty
+    .global hal_ble_diag
+    .global hal_usb_host_active
+    .global hal_cpu_set_xtal10
+    .global hal_cpu_set_xtal40
+    .global hal_idle_sleep_ms
 hal_display_init:
+hal_ble_start:
+hal_ble_stop:
+hal_ble_poll:
+hal_ble_send_frame:
+hal_ble_recv_frame:
+hal_ble_is_connected:
+hal_ble_set_pin:
+hal_ble_update_name:
+hal_ble_take_bonds_dirty:
+hal_ble_diag:
+hal_usb_host_active:
+hal_cpu_set_xtal10:
+hal_cpu_set_xtal40:
+hal_idle_sleep_ms:
     entry   sp, 16
     movi    a2, 0
+    retw.n
+
+    .align 4
+    .global hal_ble_tx_has_room
+    .type hal_ble_tx_has_room, @function
+hal_ble_tx_has_room:
+    entry   sp, 16
+    movi    a2, 1
     retw.n
 
     .align 4
@@ -1898,7 +1953,7 @@ def run_esp32_dual_slot_suite(board: str, chip: str, root_key: Path, root_fp: st
     assert f"{board.upper()}-Rptr" in rtxt, f"Missing repeater name in {rtxt!r}"
     assert ("77" * 32) in rtxt.lower(), f"Missing repeater pubkey in {rtxt!r}"
     rf = parse_v14_frames(sout_r)
-    assert any(f[0] == 13 and b"meshcore-asm" in f[8:20] for f in rf), "Missing Repeater DEVICE_INFO"
+    assert any(f[0] == 13 and b"ommesh-fw 1" in f[60:80] for f in rf), "Missing Repeater DEVICE_INFO"
     acl_rf = [f for f in rf if f[0] == 0x70 and f[1] == 0x04][0]
     assert acl_rf[2] == 1, f"Expected 1 ACL peer on {board} repeater, got {acl_rf[2]}"
     oi_r = parse_ota_info_frame([f for f in rf if f[0] == 0xF5][0])
@@ -2072,21 +2127,28 @@ fail5: movi a2, 118; movi a6, 25; syscall
     rb_src.write_text(rb_s, encoding="utf-8")
     rb_o = rb_dir / "rb.o"
     toolchain.assemble(arch, rb_src, rb_o)
-    rng_o = ROOT / "build" / f"{board}-repeater" / "obj" / "arch" / arch / "hal" / "rng_flash.o"
-    st_o = ROOT / "build" / f"{board}-repeater" / "obj" / "arch" / arch / "proto" / "storage_fs.o"
-    extra_rb = [rng_o, st_o, rb_o]
+    rep_obj = ROOT / "build" / f"{board}-repeater" / "obj"
+    def _find_obj(name: str) -> Path:
+        hits = list(rep_obj.rglob(name))
+        assert hits, f"Missing {name} under {rep_obj}"
+        return hits[0]
+
+    rng_o = _find_obj("rng_flash.o")
+    st_o = _find_obj("storage_fs.o")
+    rt_objs = sorted((rep_obj / "src" / "runtime").glob("*.o")) if (rep_obj / "src" / "runtime").exists() else []
+    extra_rb = [rng_o, st_o, *rt_objs, rb_o]
     if arch == "xtensa":
-        rep_obj = ROOT / "build" / f"{board}-repeater" / "obj"
         extra_rb = [
-            rep_obj / "boards" / board / "board.o",
-            rep_obj / "arch" / arch / "crypto" / "sha256.o",
-            rep_obj / "arch" / arch / "crypto" / "aes128.o",
-            rep_obj / "arch" / arch / "crypto" / "sha512.o",
-            rep_obj / "arch" / arch / "crypto" / "ed25519.o",
-            rep_obj / "arch" / arch / "core" / "packet.o",
-            rep_obj / "arch" / arch / "core" / "mesh.o",
+            _find_obj("board.o"),
+            _find_obj("sha256.o"),
+            _find_obj("aes128.o"),
+            _find_obj("sha512.o"),
+            _find_obj("ed25519.o"),
+            _find_obj("packet.o"),
+            _find_obj("mesh.o"),
             rng_o,
             st_o,
+            *rt_objs,
             rb_o,
         ]
     rb_elf = rb_dir / "rb.elf"

@@ -11,6 +11,7 @@ extern void mc_timesync_set_key(const u8 *key32) __attribute__((weak));
 extern void mc_timeserve_set_enabled(NodeState *node, u32 en) __attribute__((weak));
 extern void mc_timeserve_set_beacons(u32 en) __attribute__((weak));
 extern void mc_timeserve_set_server(const u8 *host, u32 len) __attribute__((weak));
+extern u32  mc_acl_add(const u8 *pub6, u8 perm) __attribute__((weak));
 
 OtaPolicy g_rptr_ota_policy;
 u8  g_rptr_ota_roots[128];
@@ -323,6 +324,8 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
             memcpy(nb->pub_key, rec, 32u);
             nb->flags = perm;
             mc_repeater_acl_upsert(nb->pub_key, perm, 0u);
+            u32 (*acl_add)(const u8 *, u8) = (u32 (*)(const u8 *, u8))mc_weak_ptr(mc_acl_add);
+            if (acl_add) acl_add(nb->pub_key, perm);
             nbr_cnt++;
         }
         node->neighbor_count = nbr_cnt;
