@@ -1494,6 +1494,10 @@ mc_companion_handle_frame:
     l8ui    a8, a3, 1; bnez a8, .Lcmd_err_arg
     l8ui    a8, a3, 2; movi a9, 2; bltu a9, a8, .Lcmd_err_arg
     movi    a9, g_comp_hash_mode; s8i a8, a9, 0
+    l16ui   a9, a2, NODE_OFF_FLAGS
+    movi    a10, ~NODE_FLAG_HASH_MODE_MASK; and a9, a9, a10
+    slli    a8, a8, NODE_FLAG_HASH_MODE_SHIFT; or a9, a9, a8
+    s16i    a9, a2, NODE_OFF_FLAGS
     j       .Lcmd_ok
 
 /* --- 63 & 64. CMD_SET/GET_DEFAULT_FLOOD_SCOPE --- */
@@ -1715,9 +1719,9 @@ mc_companion_handle_frame:
 .Lrcli_chk_sscr:
     /* "set screen <auto|manual|off>" */
     XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
-    movi    a12, 12; bltu a9, a12, .Lrcli_chk_v119
+    movi    a12, 12; bltu a9, a12, .Lrcli_chk_gphm
     mov     a10, a8; movi a11, .Lcli_set_scr; movi a12, 11; call8 comp_memeq
-    beqz    a10, .Lrcli_chk_v119
+    beqz    a10, .Lrcli_chk_gphm
     XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
     l8ui    a12, a8, 11
     movi    a10, 0
@@ -1735,6 +1739,38 @@ mc_companion_handle_frame:
     movi    a8, g_comp_screen_dirty; movi a9, 1; s8i a9, a8, 0
     movi    a8, g_comp_gps_dirty; s8i a9, a8, 0
 4:  movi    a11, .Lcli_ok; j .Lrcli_emit
+
+.Lrcli_chk_gphm:
+    /* "get path.hash.mode" -> "> 0|1|2" */
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 18; bne a9, a12, .Lrcli_chk_sphm
+    mov     a10, a8; movi a11, .Lcli_get_phm; call8 comp_memeq
+    beqz    a10, .Lrcli_chk_sphm
+    movi    a8, g_comp_hash_mode; l8ui a8, a8, 0
+    movi    a11, .Lcli_gt_0; beqz a8, .Lrcli_emit
+    movi    a11, .Lcli_gt_1; movi a9, 1; beq a8, a9, .Lrcli_emit
+    movi    a11, .Lcli_gt_2; j .Lrcli_emit
+
+.Lrcli_chk_sphm:
+    /* "set path.hash.mode <0|1|2>" */
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 20; bltu a9, a12, .Lrcli_chk_v119
+    mov     a10, a8; movi a11, .Lcli_set_phm; movi a12, 19; call8 comp_memeq
+    beqz    a10, .Lrcli_chk_v119
+    XLEA    a11, sp, 340; l32i a8, a11, 0; l32i a9, a11, 4
+    movi    a12, 20; bne a9, a12, .Lrcli_phm_err
+    l8ui    a10, a8, 19
+    addi    a10, a10, -'0'
+    movi    a12, 2; bltu a12, a10, .Lrcli_phm_err
+    movi    a8, g_comp_hash_mode; s8i a10, a8, 0
+    l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, ~NODE_FLAG_HASH_MODE_MASK; and a8, a8, a9
+    slli    a10, a10, NODE_FLAG_HASH_MODE_SHIFT; or a8, a8, a10
+    s16i    a8, a2, NODE_OFF_FLAGS
+    movi    a8, g_comp_gps_dirty; movi a9, 1; s8i a9, a8, 0
+    movi    a11, .Lcli_ok; j .Lrcli_emit
+.Lrcli_phm_err:
+    movi    a11, .Lcli_err_phm; j .Lrcli_emit
 
 .Lrcli_chk_v119:
     /* "ble diag" (4 words) or "ble log" (16 words) */

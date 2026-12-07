@@ -212,6 +212,13 @@ mc_advert_build_packet:
     str     r0, [r5, #8]
     movs    r0, #((MC_PT_ADVERT << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD)
     strb    r0, [r5, #PKT_OFF_HEADER]
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    ubfx    r0, r0, #NODE_FLAG_HASH_MODE_SHIFT, #2
+    cmp     r0, #2
+    it      hi
+    movhi   r0, #0
+    lsls    r0, r0, #6
+    strb    r0, [r5, #PKT_OFF_PATH_LEN]
 
     /* Compute name_len (NUL-terminated, max 31) */
     add     r6, r4, #NODE_OFF_NAME

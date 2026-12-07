@@ -37,10 +37,12 @@ g_rptr_ts_tx_ready: .space 4
     .global g_rptr_admin_acl
     .global g_rptr_screen_mode
     .global g_rptr_screen_dirty
+    .global g_rptr_hash_dirty
 g_rptr_admin_cnt:   .space 4
 g_rptr_admin_acl:   .space (16 * 40)
 g_rptr_screen_mode: .space 1
 g_rptr_screen_dirty:.space 1
+g_rptr_hash_dirty:  .space 1
     .align 4
 
     .section .rodata
@@ -99,6 +101,9 @@ g_rptr_screen_dirty:.space 1
 .Lstr_get_seen:     .asciz "get seen.size"
 .Lstr_set_fttl:     .asciz "set flood.ttl "
 .Lstr_get_fttl:     .asciz "get flood.ttl"
+.Lstr_get_phm:      .asciz "get path.hash.mode"
+.Lstr_set_phm:      .asciz "set path.hash.mode "
+.Lstr_err_phm:      .asciz "Error, must be 0,1, or 2"
 .Lstr_set_af:       .asciz "set af "
 .Lstr_get_af:       .asciz "get af"
 .Lstr_get_dc:       .asciz "get dutycycle"
@@ -1292,7 +1297,7 @@ _mc_repeater_cli_inner:
     mov     a11, a4
     movi    a12, .Lstr_get_fttl
     call8   cli_eq
-    beqz    a10, .Lcli_chk_set_af
+    beqz    a10, .Lcli_chk_get_phm
     mov     a10, a5
     mov     a11, a6
     movi    a12, 0
@@ -1304,6 +1309,62 @@ _mc_repeater_cli_inner:
     mov     a10, a5
     mov     a11, a6
     call8   cli_append_u32
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_get_phm:
+    /* 24b. "get path.hash.mode" -> "> 0|1|2" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_get_phm
+    call8   cli_eq
+    beqz    a10, .Lcli_chk_set_phm
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_gt_sp
+    call8   cli_append_cstr
+    mov     a12, a10
+    l16ui   a13, a2, NODE_OFF_FLAGS
+    extui   a13, a13, NODE_FLAG_HASH_MODE_SHIFT, 2
+    mov     a10, a5
+    mov     a11, a6
+    call8   cli_append_u32
+    mov     a2, a10
+    retw.n
+
+.Lcli_chk_set_phm:
+    /* 24c. "set path.hash.mode <0|1|2>" */
+    mov     a10, a3
+    mov     a11, a4
+    movi    a12, .Lstr_set_phm
+    call8   cli_prefix
+    beqz    a10, .Lcli_chk_set_af
+    add     a12, a3, a10
+    sub     a13, a4, a10
+    mov     a10, a12
+    mov     a11, a13
+    call8   cli_parse_i32
+    beqz    a11, .Lcli_err_phm
+    bltz    a10, .Lcli_err_phm
+    movi    a8, 2
+    blt     a8, a10, .Lcli_err_phm
+    l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, ~NODE_FLAG_HASH_MODE_MASK
+    and     a8, a8, a9
+    slli    a10, a10, NODE_FLAG_HASH_MODE_SHIFT
+    or      a8, a8, a10
+    s16i    a8, a2, NODE_OFF_FLAGS
+    movi    a8, g_rptr_hash_dirty
+    movi    a9, 1
+    s8i     a9, a8, 0
+    j       .Lcli_ret_ok
+.Lcli_err_phm:
+    mov     a10, a5
+    mov     a11, a6
+    movi    a12, 0
+    movi    a13, .Lstr_err_phm
+    call8   cli_append_cstr
     mov     a2, a10
     retw.n
 

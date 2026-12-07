@@ -36,6 +36,8 @@ g_rptr_af_set:       .space 4
 g_rptr_screen_mode: .space 1
 .globl g_rptr_screen_dirty
 g_rptr_screen_dirty:.space 1
+.globl g_rptr_hash_dirty
+g_rptr_hash_dirty:  .space 1
 .align 2
 .globl g_rptr_cli_sender_ts
 g_rptr_cli_sender_ts: .space 4
@@ -121,6 +123,9 @@ g_rptr_admin_acl:   .space (16 * 40)
 .Lcmd_get_seen:     .asciz "get seen.size"
 .Lcmd_set_fttl:     .asciz "set flood.ttl "
 .Lcmd_get_fttl:     .asciz "get flood.ttl"
+.Lcmd_get_phm:      .asciz "get path.hash.mode"
+.Lcmd_set_phm:      .asciz "set path.hash.mode "
+.Lstr_err_phm:      .asciz "Error, must be 0,1, or 2"
 .Lcmd_set_af:       .asciz "set af "
 .Lcmd_get_af:       .asciz "get af"
 .Lcmd_get_dc:       .asciz "get dutycycle"
@@ -1179,11 +1184,50 @@ _mc_repeater_cli_inner:
 .Lchk_get_fttl:
     la      a0, .Lcmd_get_fttl
     call    .Lcli_eq
-    beqz    a0, .Lchk_set_af
+    beqz    a0, .Lchk_get_phm
     la      a0, .Lstr_prompt
     call    .Lcli_puts
     lbu     a0, NODE_OFF_FLOOD_TTL(s0)
     call    .Lcli_put_u32
+    j       .Lcli_ret
+
+    /* 18b. "get path.hash.mode" / "set path.hash.mode <0|1|2>" */
+.Lchk_get_phm:
+    la      a0, .Lcmd_get_phm
+    call    .Lcli_eq
+    beqz    a0, .Lchk_set_phm
+    la      a0, .Lstr_prompt
+    call    .Lcli_puts
+    lhu     a0, NODE_OFF_FLAGS(s0)
+    srli    a0, a0, NODE_FLAG_HASH_MODE_SHIFT
+    andi    a0, a0, 3
+    call    .Lcli_put_u32
+    j       .Lcli_ret
+
+.Lchk_set_phm:
+    la      a0, .Lcmd_set_phm
+    call    .Lcli_prefix
+    beqz    a0, .Lchk_set_af
+    mv      a0, a1
+    mv      a1, a2
+    call    .Lcli_parse_u32
+    beqz    a1, .Lphm_err
+    li      t1, 2
+    bgtu    a0, t1, .Lphm_err
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    andi    t0, t0, ~NODE_FLAG_HASH_MODE_MASK
+    slli    a0, a0, NODE_FLAG_HASH_MODE_SHIFT
+    or      t0, t0, a0
+    sh      t0, NODE_OFF_FLAGS(s0)
+    la      t0, g_rptr_hash_dirty
+    li      t1, 1
+    sb      t1, 0(t0)
+    la      a0, .Lstr_ok
+    call    .Lcli_puts
+    j       .Lcli_ret
+.Lphm_err:
+    la      a0, .Lstr_err_phm
+    call    .Lcli_puts
     j       .Lcli_ret
 
     /* 19. FIX #23/#28: "set af <0..99>" / "get af" & "get/set dutycycle" */

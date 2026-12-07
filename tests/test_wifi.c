@@ -990,6 +990,39 @@ static void test_wifi_apps(void) {
         CHECK_EQ(g_hal_tx_qn, 1u, "MQTT reconnects with fresh TCP SYN after backoff");
         t_pass("Wi-Fi Runtime End-to-End MQTT Publisher + TCP ARQ Retransmit Loopback");
     }
+
+    /* 7. WPA2 DEAUTH recovery from stuck EAPOL_M3 (st=5) + Group Key Rekey (GM2=0x0302) */
+    {
+        static u8 sta_st[WIFI_STATE_SIZE] ALIGN4;
+        static u8 rx_frm[256] ALIGN4, tx_frm[256] ALIGN4, eth_out[256] ALIGN4;
+        const u8 sta_mac[6] = { 0x90, 0x70, 0x69, 0x9C, 0x83, 0xF8 };
+        const u8 ap_bssid[6] = { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01 };
+        u32 tx_l = 0, eth_l = 0;
+
+        mc_wifi_init(sta_st, sta_mac, WIFI_MODE_STA, (const u8 *)"TestAP", 6, (const u8 *)"secret12", 8);
+        memcpy(sta_st + WIFI_OFF_BSSID, ap_bssid, 6);
+        sta_st[WIFI_OFF_STATE] = WIFI_ST_EAPOL_M3;
+
+        /* AP DEAUTH (0xC0) arriving while STA is in WIFI_ST_EAPOL_M3 must NOT be dropped! */
+        memset(rx_frm, 0, 26);
+        rx_frm[0] = 0xC0;
+        memcpy(rx_frm + 4, sta_mac, 6);
+        memcpy(rx_frm + 10, ap_bssid, 6);
+        memcpy(rx_frm + 16, ap_bssid, 6);
+        i32 ev = mc_wifi_handle_rx(sta_st, rx_frm, 26, tx_frm, &tx_l, eth_out, &eth_l);
+        CHECK_EQ((u32)ev, 3u, "DEAUTH in EAPOL_M3 handled");
+        CHECK_EQ(sta_st[WIFI_OFF_STATE], WIFI_ST_AUTH, "DEAUTH in EAPOL_M3 recovers to WIFI_ST_AUTH");
+        CHECK(tx_l >= 30u && tx_frm[0] == WLAN_SUB_AUTH, "DEAUTH recovery sends fresh AUTH");
+
+        /* WPA2 Group Key M2 builder (msg_num=5) produces KeyInfo=0x0302 (Pairwise=0, MIC=1, Secure=1) */
+        sta_st[WIFI_OFF_FLAGS] = WIFI_FLG_WPA2;
+        u32 gml = mc_wifi_build_eapol(sta_st, 5, tx_frm);
+        CHECK(gml >= 120u, "GM2 frame built");
+        /* Unencrypted 802.11 hdr(24) + LLC(8) + EAPOL[5..6] == 0x03 0x02 */
+        CHECK(tx_frm[24 + 8 + 5] == 0x03u && tx_frm[24 + 8 + 6] == 0x02u, "GM2 KeyInfo == 0x0302");
+        CHECK_EQ(tx_frm[24 + 8 + 8], 0u, "GM2 KeyLength == 0");
+        t_pass("WPA2 EAPOL_M3 DEAUTH Recovery + Group Key Rekey GM2 (0x0302)");
+    }
 }
 
 int test_main(void) {

@@ -684,10 +684,11 @@ mc_wifi_build_eapol:
     movi    a6, EAPOL_VER_2;      s8i a6, a5, 0
     movi    a6, EAPOL_TYPE_KEY;   s8i a6, a5, 1
     movi    a6, EAPOL_KEY_DESC_RSN; s8i a6, a5, 4
-    /* IEEE 802.11i: Key Length = 16 for M1/M3 (AP->STA), 0 for M2/M4 (STA->AP) */
+    /* IEEE 802.11i: Key Length = 16 for M1/M3 (AP->STA), 0 for M2/M4/GM2 (STA->AP) */
     movi    a6, 0
     beqi    a3, 2, 1f
     beqi    a3, 4, 1f
+    beqi    a3, 5, 1f
     movi    a6, 16
 1:  s8i     a6, a5, 8
     addi    a10, a5, 9
@@ -698,8 +699,13 @@ mc_wifi_build_eapol:
     beqi    a3, 1, .Lbe_m1
     beqi    a3, 2, .Lbe_m2
     beqi    a3, 3, .Lbe_m3
+    beqi    a3, 5, .Lbe_gm2
     movi    a7, (WPA2_M4_INFO >> 8);   s8i a7, a5, 5
     movi    a7, (WPA2_M4_INFO & 0xFF); s8i a7, a5, 6
+    j       .Lbe_fin
+.Lbe_gm2:
+    movi    a7, (WPA2_GM2_INFO >> 8);   s8i a7, a5, 5
+    movi    a7, (WPA2_GM2_INFO & 0xFF); s8i a7, a5, 6
     j       .Lbe_fin
 
 .Lbe_m1:
@@ -812,9 +818,11 @@ mc_wifi_handle_rx:
 
     l8ui    a9, a2, WIFI_OFF_STATE
     beqi    a9, WIFI_ST_SCAN,      .Lhr_sta_scan
+    /* Handle AP DEAUTH (0xC0) or DISASSOC (0xA0) in ANY post-scan state (incl. EAPOL_M1/M3!) */
+    movi    a10, 0xC0; beq a8, a10, .Lhr_deauth
+    movi    a10, 0xA0; beq a8, a10, .Lhr_deauth
     beqi    a9, WIFI_ST_AUTH,      .Lhr_sta_auth
     beqi    a9, WIFI_ST_ASSOC,     .Lhr_sta_assoc
-    beqi    a9, WIFI_ST_CONNECTED, .Lhr_sta_conn_mgmt
     j       .Lhr_none
 
 .Lhr_sta_conn_mgmt:
@@ -970,10 +978,18 @@ mc_wifi_handle_rx:
     l8ui    a9, a2, WIFI_OFF_MODE
     beqi    a9, WIFI_MODE_AP, .Lhr_ap_eapol
 
+    s32i    a8, sp, 168                     /* preserve key_info across calls */
     bbsi    a8, 8, .Lhr_sta_m3              /* bit8 = WPA2_KEY_INFO_MIC */
 
-    /* STA M1 */
-    movi    a10, WIFI_OFF_REPLAY_CNT; add a10, a2, a10; addi a11, a3, 9;  movi a12, 8;  call8 _wmac_memcpy
+    /* STA M1: if already connected (PTK_VALID set -> AP PTK rekey), cleanly re-auth */
+    l8ui    a9, a2, WIFI_OFF_FLAGS
+    bbci    a9, 1, 1f
+    movi    a10, ~WIFI_FLG_PTK_VALID; and a9, a9, a10
+    s8i     a9, a2, WIFI_OFF_FLAGS
+    movi    a8, WIFI_ST_AUTH; s8i a8, a2, WIFI_OFF_STATE
+    mov     a10, a2; movi a11, WLAN_SUB_AUTH; mov a12, a5; call8 mc_wifi_build_mgmt
+    s32i    a10, a6, 0; movi a2, 3; retw.n
+1:  movi    a10, WIFI_OFF_REPLAY_CNT; add a10, a2, a10; addi a11, a3, 9;  movi a12, 8;  call8 _wmac_memcpy
     movi    a10, WIFI_OFF_ANONCE;     add a10, a2, a10; addi a11, a3, 17; movi a12, 32; call8 _wmac_memcpy
     mov     a10, a2; call8 mc_wifi_derive_ptk
     movi    a8, WIFI_ST_EAPOL_M3; s8i a8, a2, WIFI_OFF_STATE
@@ -1024,7 +1040,12 @@ mc_wifi_handle_rx:
     j       .Lhr_gtk_sc
 
 .Lhr_m3_tx4:
-    mov     a10, a2; movi a11, 4; mov a12, a5; call8 mc_wifi_build_eapol
+    /* Pairwise=1 -> 4-way M4 (msg 4); Pairwise=0 -> Group Key M2 (msg 5, GTK rekey!) */
+    l32i    a8, sp, 168
+    movi    a11, 4
+    bbsi    a8, 3, 1f
+    movi    a11, 5
+1:  mov     a10, a2; mov a12, a5; call8 mc_wifi_build_eapol
     s32i    a10, a6, 0
     l8ui    a8, a2, WIFI_OFF_FLAGS; movi a9, WIFI_FLG_PTK_VALID; or a8, a8, a9; s8i a8, a2, WIFI_OFF_FLAGS
     movi    a8, WIFI_ST_CONNECTED; s8i a8, a2, WIFI_OFF_STATE

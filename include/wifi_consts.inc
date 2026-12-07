@@ -60,6 +60,7 @@
 .equ WPA2_M2_INFO,                 0x010A
 .equ WPA2_M3_INFO,                 0x13CA
 .equ WPA2_M4_INFO,                 0x030A
+.equ WPA2_GM2_INFO,                0x0302
 .equ WPA2_EAPOL_KEY_FIXED,         99
 .equ WPA2_PMK_LEN,                 32
 .equ WPA2_PTK_LEN,                 48

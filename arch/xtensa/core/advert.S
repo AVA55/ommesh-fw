@@ -202,11 +202,17 @@ mc_advert_build_packet:
     addi    a4, a4, 2
 .Lab_no_tsrv:
 
-    /* Zero Packet header/meta fields */
+    /* Zero Packet header/meta fields (encode node path_hash_mode in upper 2 bits of path_len) */
     movi    a8, (MC_PT_ADVERT << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD
     s8i     a8, a3, PKT_OFF_HEADER
+    l16ui   a8, a2, NODE_OFF_FLAGS
+    extui   a8, a8, NODE_FLAG_HASH_MODE_SHIFT, 2
+    movi    a9, 2
+    bgeu    a9, a8, 7f
     movi    a8, 0
+7:  slli    a8, a8, 6
     s8i     a8, a3, PKT_OFF_PATH_LEN
+    movi    a8, 0
     s8i     a8, a3, PKT_OFF_SNR
     s8i     a8, a3, PKT_OFF_RSSI
     s16i    a8, a3, PKT_OFF_TC0

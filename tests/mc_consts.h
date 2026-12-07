@@ -260,6 +260,8 @@
 #define CTL_TYPE_NODE_DISCOVER_REQ       (0x80)
 #define CTL_TYPE_NODE_DISCOVER_RESP      (0x90)
 #define NODE_FLAG_LED_OFF                (0x0008)
+#define NODE_FLAG_HASH_MODE_SHIFT        (4)
+#define NODE_FLAG_HASH_MODE_MASK         (0x0030)
 #define NODE_FLAG_ADVERT                 (0x0100)
 #define NODE_FLAG_REBOOT                 (0x0200)
 #define NODE_FLAG_RADIO_DIRTY            (0x0400)

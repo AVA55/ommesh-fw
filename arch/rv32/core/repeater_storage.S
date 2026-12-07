@@ -61,6 +61,7 @@
 .Lrpk_powersav:     .asciz "powersaving="
 .Lrps_ps_on:        .asciz "powersaving=on\n"
 .Lrps_ps_off:       .asciz "powersaving=off\n"
+.Lrpk_hash_mode:    .asciz "hash_mode="
 
 .section .bss.rptr_ota_pol, "aw", @nobits
 .balign 4
@@ -252,6 +253,7 @@ mc_repeater_load_mcrs_flash:
     la      a1, .Lrpk_adc_mult;     call .Lrvr_pfx; bnez a0, .Lrvr_k_adcm
     la      a1, .Lrpk_adv_loc;      call .Lrvr_pfx; bnez a0, .Lrvr_k_aloc
     la      a1, .Lrpk_powersav;     call .Lrvr_pfx; bnez a0, .Lrvr_k_powersav
+    la      a1, .Lrpk_hash_mode;    call .Lrvr_pfx; bnez a0, .Lrvr_k_hm
     j       .Lrvr_next
 
 .Lrvr_k_name:
@@ -396,6 +398,17 @@ mc_repeater_load_mcrs_flash:
 .Lrvr_ps_clr:
     lhu     t0, NODE_OFF_FLAGS(s0)
     andi    t0, t0, ~NODE_FLAG_POWERSAVING
+    sh      t0, NODE_OFF_FLAGS(s0)
+    j       .Lrvr_next
+.Lrvr_k_hm:
+    li      a1, 1
+    call    .Lrvr_scaled
+    li      t1, 2
+    bgtu    a0, t1, .Lrvr_next
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    andi    t0, t0, ~NODE_FLAG_HASH_MODE_MASK
+    slli    a0, a0, NODE_FLAG_HASH_MODE_SHIFT
+    or      t0, t0, a0
     sh      t0, NODE_OFF_FLAGS(s0)
     j       .Lrvr_next
 .Lrvr_k_tserve:
@@ -602,10 +615,10 @@ mc_repeater_save_powersaving:
     li      t2, '\n'
     bne     t1, t2, .Lrsp_scan
 .Lrsp_scan_done:
-    /* Line is [s6 .. t0). Check if it starts with "powersaving=" (12 bytes) */
+    /* Line is [s6 .. t0). Check if it starts with "powersaving=" (12B) or "hash_mode=" (10B) */
     sub     t3, t0, s6                  /* line_len */
     li      t4, 12
-    bltu    t3, t4, .Lrsp_keep
+    bltu    t3, t4, .Lrsp_chk_hm
     la      t5, .Lrpk_powersav
     li      a4, 0
 .Lrsp_cmp:
@@ -615,9 +628,24 @@ mc_repeater_save_powersaving:
     lbu     a5, 0(a5)
     add     a6, t5, a4
     lbu     a6, 0(a6)
-    bne     a5, a6, .Lrsp_keep
+    bne     a5, a6, .Lrsp_chk_hm
     addi    a4, a4, 1
     j       .Lrsp_cmp
+.Lrsp_chk_hm:
+    li      t4, 10
+    bltu    t3, t4, .Lrsp_keep
+    la      t5, .Lrpk_hash_mode
+    li      a4, 0
+.Lrsp_cmp_hm:
+    bgeu    a4, t4, .Lrsp_skip
+    add     a5, s3, s6
+    add     a5, a5, a4
+    lbu     a5, 0(a5)
+    add     a6, t5, a4
+    lbu     a6, 0(a6)
+    bne     a5, a6, .Lrsp_keep
+    addi    a4, a4, 1
+    j       .Lrsp_cmp_hm
 
 .Lrsp_keep:
     /* Copy [s6 .. t0) into out_buf while s5 < 1980 */
@@ -658,12 +686,34 @@ mc_repeater_save_powersaving:
     beqz    t0, 1f
     la      t1, .Lrps_ps_on
 1:  lbu     t2, 0(t1)
-    beqz    t2, .Lrsp_save
+    beqz    t2, .Lrsp_put_hm
     add     t3, t6, s5
     sb      t2, 0(t3)
     addi    s5, s5, 1
     addi    t1, t1, 1
     j       1b
+
+.Lrsp_put_hm:
+    la      t1, .Lrpk_hash_mode
+2:  lbu     t2, 0(t1)
+    beqz    t2, 3f
+    add     t3, t6, s5
+    sb      t2, 0(t3)
+    addi    s5, s5, 1
+    addi    t1, t1, 1
+    j       2b
+3:  lhu     t0, NODE_OFF_FLAGS(s0)
+    srli    t0, t0, NODE_FLAG_HASH_MODE_SHIFT
+    andi    t0, t0, 3
+    li      t1, 2
+    bleu    t0, t1, 4f
+    li      t0, 0
+4:  addi    t0, t0, '0'
+    add     t3, t6, s5
+    sb      t0, 0(t3)
+    li      t0, '\n'
+    sb      t0, 1(t3)
+    addi    s5, s5, 2
 
 .Lrsp_save:
     /* 5. Save out_buf (t6, len s5) to Blob::Prefs (+0x2000/+0x3000) */
@@ -695,3 +745,34 @@ mc_repeater_save_powersaving:
     li      a0, 0
     ret
 .size mc_repeater_save_powersaving, .-mc_repeater_save_powersaving
+
+.section .text.mc_repeater_save_clock, "ax", @progbits
+.balign 4
+.globl mc_repeater_save_clock
+.type mc_repeater_save_clock, @function
+mc_repeater_save_clock:
+    beqz    a0, .Lsc_zero
+    beqz    a1, .Lsc_zero
+    la      t0, mc_storage_save_pair_safe
+    beqz    t0, .Lsc_zero
+    lw      t1, NODE_OFF_RTC_SEC(a0)
+    li      t2, 1715806200
+    bltu    t1, t2, .Lsc_zero
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      t1, 0(sp)
+    mv      a0, a1
+    li      t1, 0x6000
+    add     a1, a2, t1
+    li      t1, 0x7000
+    add     a2, a2, t1
+    mv      a3, sp
+    li      a4, 4
+    jalr    ra, t0, 0
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+.Lsc_zero:
+    li      a0, 0
+    ret
+.size mc_repeater_save_clock, .-mc_repeater_save_clock

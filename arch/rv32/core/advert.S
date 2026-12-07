@@ -232,10 +232,17 @@ mc_advert_build_packet:
     sw      zero, 4(s1)
     sw      zero, 8(s1)
 
-    /* header = (MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD = 0x11 */
+    /* header = (MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD = 0x11; path_len = (hash_mode << 6) */
     li      t0, ((MC_PT_ADVERT << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD)
     sb      t0, PKT_OFF_HEADER(s1)
-    sb      zero, PKT_OFF_PATH_LEN(s1)
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    srli    t0, t0, NODE_FLAG_HASH_MODE_SHIFT
+    andi    t0, t0, 3
+    li      t1, 2
+    bleu    t0, t1, 1f
+    li      t0, 0
+1:  slli    t0, t0, 6
+    sb      t0, PKT_OFF_PATH_LEN(s1)
 
     /* Measure NUL-terminated node_name length (max 31) */
     addi    t0, s0, NODE_OFF_NAME

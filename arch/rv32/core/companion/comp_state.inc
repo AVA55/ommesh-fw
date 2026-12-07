@@ -221,6 +221,9 @@ g_comp_autoadd_hops:    .byte 64
 .Ls_ccli_ssclk:     .asciz "set ui.show_clock "
 .Ls_ccli_gscr:      .asciz "get screen"
 .Ls_ccli_sscr:      .asciz "set screen "
+.Ls_ccli_gphm:      .asciz "get path.hash.mode"
+.Ls_ccli_sphm:      .asciz "set path.hash.mode "
+.Ls_ccli_ephm:      .asciz "Error, must be 0,1, or 2"
 .Ls_ccli_now:       .asciz "> now "
 .Ls_ccli_stz:       .asciz "set tz.offset "
 

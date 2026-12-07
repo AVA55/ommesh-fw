@@ -1756,12 +1756,16 @@ app_main:
     j       .Lrep_loop
 
 .Lrep_ps_persist:
-    /* Persist powersaving toggle into Blob::Prefs if dirty */
+    /* Persist powersaving toggle or path.hash.mode into Blob::Prefs if dirty */
     la      t0, g_ps_state
     beqz    t0, .Lrep_idle_sleep
     lbu     t1, PS_OFF_PREFS_DIRTY(t0)
+    la      t2, g_rptr_hash_dirty
+    lbu     t3, 0(t2)
+    or      t1, t1, t3
     beqz    t1, .Lrep_idle_sleep
     sb      zero, PS_OFF_PREFS_DIRTY(t0)
+    sb      zero, 0(t2)
     la      t1, g_esp_sim_flash_ptr
     lw      t1, 0(t1)
     bnez    t1, .Lrep_idle_sleep

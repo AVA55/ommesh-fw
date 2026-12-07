@@ -133,6 +133,9 @@ g_bin_in:       .space 264
 g_bin_out:      .space 264
 g_bin_len:      .space 4
 g_bin_exp:      .space 4
+g_adv_sent_boot:.space 4
+g_adv_last_ms:  .space 4
+g_adv_last_rtc: .space 4
     .align 4
 
     .text
@@ -836,15 +839,34 @@ app_main:
     mov     a10, a4
     call8   mc_wifi_rt_set_node
 
-    /* Print startup banner and broadcast initial advert */
+    /* Print startup banner; defer initial advert up to 15s if Wi-Fi STA is enabled so SNTP sets UTC first */
     movi    a10, .Lrep_banner
     movi    a11, REP_BANNER_LEN
     call8   hal_serial_write
 
-    call8   rep_send_advert
     call8   hal_millis
     movi    a8, g_last_sec_ms
     s32i    a10, a8, 0
+    movi    a8, g_adv_last_ms
+    s32i    a10, a8, 0
+    l32i    a9, a4, NODE_OFF_RTC_SEC
+    movi    a8, g_adv_last_rtc
+    s32i    a9, a8, 0
+    movi    a8, g_adv_sent_boot
+    movi    a9, 0
+    s32i    a9, a8, 0
+    movi    a8, g_rptr_wifi_en
+    l32i    a8, a8, 0
+    beqz    a8, .Lrm_boot_adv
+    movi    a8, g_rptr_wifi_ssid
+    l8ui    a8, a8, 0
+    bnez    a8, .Lrm_boot_adv_done
+.Lrm_boot_adv:
+    call8   rep_send_advert
+    movi    a8, g_adv_sent_boot
+    movi    a9, 1
+    s32i    a9, a8, 0
+.Lrm_boot_adv_done:
     call8   mc_powersave_init
 
     /* === Main Repeater Loop === */
@@ -865,6 +887,10 @@ app_main:
     l32i    a11, a4, NODE_OFF_RTC_SEC
     addi    a11, a11, 1
     s32i    a11, a4, NODE_OFF_RTC_SEC
+    movi    a13, g_adv_last_rtc
+    l32i    a14, a13, 0
+    addi    a14, a14, 1
+    s32i    a14, a13, 0
     movi    a13, g_unix_ms
     l32i    a14, a13, 0
     l32i    a15, a13, 4
@@ -1188,15 +1214,79 @@ app_main:
     call8   hal_delay_ms
     call8   hal_reboot
 .Lrep_ser_poll:
-    /* Persist dirty powersaving toggle to Blob::Prefs when BLE is not connected */
+    /* Auto-advert & clock persistence on time-sync jump (>=60s), deferred boot sync, or 6h period */
+    l32i    a8, a4, NODE_OFF_RTC_SEC
+    movi    a9, g_adv_last_rtc
+    l32i    a10, a9, 0
+    sub     a11, a8, a10
+    bgez    a11, 1f
+    neg     a11, a11
+1:  movi    a12, 60
+    bltu    a11, a12, .Lrep_chk_def_adv
+    s32i    a8, a9, 0
+    j       .Lrep_do_auto_adv_clk
+.Lrep_chk_def_adv:
+    movi    a8, g_adv_sent_boot
+    l32i    a9, a8, 0
+    bnez    a9, .Lrep_chk_per_adv
+    /* Deferred boot advert: send immediately once clock is TRUSTED (SNTP/beacon) or after 15s fallback */
+    call8   mc_timesync_get_clock_state
+    movi    a9, TIME_CLOCK_TRUSTED
+    beq     a10, a9, .Lrep_do_auto_adv_clk
+    l32i    a8, a4, NODE_OFF_UPTIME_MS
+    movi    a9, g_adv_last_ms
+    l32i    a9, a9, 0
+    sub     a8, a8, a9
+    movi    a9, 15000
+    bltu    a8, a9, .Lrep_chk_prefs_dirty
+    j       .Lrep_do_auto_adv
+.Lrep_chk_per_adv:
+    l32i    a8, a4, NODE_OFF_UPTIME_MS
+    movi    a9, g_adv_last_ms
+    l32i    a9, a9, 0
+    sub     a8, a8, a9
+    movi    a9, 21600000            /* 6 hours periodic flood advert + clock save */
+    bltu    a8, a9, .Lrep_chk_prefs_dirty
+.Lrep_do_auto_adv_clk:
+    /* Persist synced UTC clock to Blob::Clock (+0x6000/+0x7000) when BLE is idle */
+    call8   hal_ble_is_connected
+    bnez    a10, .Lrep_do_auto_adv
+    movi    a8, g_esp_sim_flash_ptr
+    l32i    a8, a8, 0
+    bnez    a8, .Lrep_do_auto_adv
+    movi    a8, g_esp_mc_base
+    l32i    a12, a8, 0
+    beqz    a12, .Lrep_do_auto_adv
+    mov     a10, a4
+    movi    a11, g_esp_flash_ops
+    call8   mc_repeater_save_clock
+.Lrep_do_auto_adv:
+    movi    a8, g_adv_sent_boot
+    movi    a9, 1
+    s32i    a9, a8, 0
+    l32i    a9, a4, NODE_OFF_UPTIME_MS
+    movi    a8, g_adv_last_ms
+    s32i    a9, a8, 0
+    l32i    a9, a4, NODE_OFF_RTC_SEC
+    movi    a8, g_adv_last_rtc
+    s32i    a9, a8, 0
+    call8   rep_send_advert
+
+.Lrep_chk_prefs_dirty:
+    /* Persist dirty powersaving or path.hash.mode to Blob::Prefs when BLE is not connected */
     movi    a8, g_ps_state
     l8ui    a9, a8, PS_OFF_PREFS_DIRTY
+    movi    a10, g_rptr_hash_dirty
+    l8ui    a10, a10, 0
+    or      a9, a9, a10
     beqz    a9, .Lrep_ser_rd
     call8   hal_ble_is_connected
     bnez    a10, .Lrep_ser_rd
     movi    a8, g_ps_state
     movi    a9, 0
     s8i     a9, a8, PS_OFF_PREFS_DIRTY
+    movi    a8, g_rptr_hash_dirty
+    s8i     a9, a8, 0
     movi    a8, g_esp_sim_flash_ptr
     l32i    a8, a8, 0
     bnez    a8, .Lrep_ser_rd
@@ -1762,6 +1852,12 @@ app_main:
     beq     a8, a10, .Lrep_do_reboot
     movi    a10, 'A'
     bne     a8, a10, .Lrep_loop
+    movi    a8, g_adv_sent_boot
+    movi    a9, 1
+    s32i    a9, a8, 0
+    l32i    a9, a4, NODE_OFF_UPTIME_MS
+    movi    a8, g_adv_last_ms
+    s32i    a9, a8, 0
     call8   rep_send_advert
     j       .Lrep_loop
 

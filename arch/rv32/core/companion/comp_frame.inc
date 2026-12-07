@@ -1142,6 +1142,11 @@ mc_companion_handle_frame:
     lbu     t0, 1(s1); bnez t0, .Lcomp_err_arg
     lbu     t0, 2(s1); li t1, 3; bgeu t0, t1, .Lcomp_err_arg
     la      t1, g_comp_hash_mode; sb t0, 0(t1)
+    lhu     t1, NODE_OFF_FLAGS(s0)
+    andi    t1, t1, ~NODE_FLAG_HASH_MODE_MASK
+    slli    t2, t0, NODE_FLAG_HASH_MODE_SHIFT
+    or      t1, t1, t2
+    sh      t1, NODE_OFF_FLAGS(s0)
     j       .Lcomp_ok
 
 .Lcmd_set_flood_scope:
@@ -1474,7 +1479,7 @@ mc_companion_handle_frame:
 .Lccli_sscr:
     la      a1, .Ls_ccli_sscr
     call    _ccli_pfx
-    beqz    a0, 6f
+    beqz    a0, .Lccli_gphm
     lbu     t0, 0(a0)
     li      t1, 0
     li      t2, 'a'
@@ -1503,6 +1508,47 @@ mc_companion_handle_frame:
     la      t0, g_comp_gps_dirty
     sb      t1, 0(t0)
     j       .Lccli_ok
+
+.Lccli_gphm:
+    la      a1, .Ls_ccli_gphm
+    call    _ccli_eq
+    beqz    a0, .Lccli_sphm
+    li      a0, '>'
+    call    .Lcomp_put8
+    li      a0, ' '
+    call    .Lcomp_put8
+    la      t0, g_comp_hash_mode
+    lbu     a0, 0(t0)
+    addi    a0, a0, '0'
+    call    .Lcomp_put8
+    j       .Lcomp_finalize
+
+.Lccli_sphm:
+    la      a1, .Ls_ccli_sphm
+    call    _ccli_pfx
+    beqz    a0, 6f
+    li      t1, 20
+    bne     s2, t1, .Lccli_phm_err
+    lbu     t0, 0(a0)
+    addi    t0, t0, -'0'
+    li      t1, 2
+    bgtu    t0, t1, .Lccli_phm_err
+    la      t1, g_comp_hash_mode
+    sb      t0, 0(t1)
+    lhu     t1, NODE_OFF_FLAGS(s0)
+    andi    t1, t1, ~NODE_FLAG_HASH_MODE_MASK
+    slli    t2, t0, NODE_FLAG_HASH_MODE_SHIFT
+    or      t1, t1, t2
+    sh      t1, NODE_OFF_FLAGS(s0)
+    la      t1, g_comp_gps_dirty
+    li      t2, 1
+    sb      t2, 0(t1)
+    j       .Lccli_ok
+.Lccli_phm_err:
+    la      a0, .Ls_ccli_ephm
+    li      a1, 24
+    call    .Lcomp_put_bytes
+    j       .Lcomp_finalize
 
 6:  /* v1.19 common CLI extensions: advert.loc, adc.multiplier, ble.name, fractional tz.offset, gps */
     la      t0, mc_v119_cli_ext

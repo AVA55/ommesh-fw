@@ -348,6 +348,8 @@
 .equ CTL_TYPE_NODE_DISCOVER_RESP, 0x90
 
 .equ NODE_FLAG_LED_OFF,         0x0008
+.equ NODE_FLAG_HASH_MODE_SHIFT, 4       /* bits 4..5: path.hash.mode (0=1B, 1=2B, 2=3B hop hash) */
+.equ NODE_FLAG_HASH_MODE_MASK,  0x0030
 .equ NODE_FLAG_ADVERT,          0x0100
 .equ NODE_FLAG_REBOOT,          0x0200
 .equ NODE_FLAG_RADIO_DIRTY,     0x0400

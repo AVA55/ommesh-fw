@@ -303,9 +303,12 @@ mc_timeserve_on_beacon_heard:
 mc_timeserve_build_beacon:
     push    {r4-r6, lr}
     sub     sp, sp, #104            /* 16+104=120 (8B aligned): sp+0..93 plain94 */
-    cbz     r0, .Lbb_fail
-    cbz     r1, .Lbb_fail
-    cbz     r2, .Lbb_fail
+    cmp     r0, #0
+    beq     .Lbb_fail
+    cmp     r1, #0
+    beq     .Lbb_fail
+    cmp     r2, #0
+    beq     .Lbb_fail
     mov     r4, r0                  /* node */
     mov     r5, r1                  /* tok85 */
     mov     r6, r2                  /* out_pkt */
@@ -342,6 +345,13 @@ mc_timeserve_build_beacon:
     str     r0, [r6, #8]
     movs    r0, #((MC_PT_GRP_DATA << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD)
     strb    r0, [r6, #PKT_OFF_HEADER]
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    ubfx    r0, r0, #NODE_FLAG_HASH_MODE_SHIFT, #2
+    cmp     r0, #2
+    it      hi
+    movhi   r0, #0
+    lsls    r0, r0, #6
+    strb    r0, [r6, #PKT_OFF_PATH_LEN]
     movs    r0, #TIME_CHAN_HASH
     strb    r0, [r6, #PKT_OFF_PAYLOAD]
 

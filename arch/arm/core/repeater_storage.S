@@ -36,6 +36,7 @@
 .Lrpk_powersav:     .asciz "powersaving="
 .Lrpk_ps_on_line:   .ascii "powersaving=on\n"
 .Lrpk_ps_off_line:  .ascii "powersaving=off\n"
+.Lrpk_hash_mode:    .asciz "hash_mode="
 
 /* ============================================================================
  * Read-Only MCRS Repeater Blob Loader (DATA_REGION: 0xDA000 / QSPI / meshcore)
@@ -260,6 +261,7 @@ mc_repeater_load_mcrs_flash:
     ldr     r1, =.Lrpk_adc_mult;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_adcm
     ldr     r1, =.Lrpk_adv_loc;   bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_aloc
     ldr     r1, =.Lrpk_powersav;  bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_powersav
+    ldr     r1, =.Lrpk_hash_mode; bl _rpk_pfx; cmp r0, #0; bne .Lrpk_do_hm
     b       .Lrml_next
 
 .Lrpk_do_name:
@@ -419,6 +421,15 @@ mc_repeater_load_mcrs_flash:
     b       .Lrml_next
 .Lrpk_ps_set:
     orr     r2, r2, #NODE_FLAG_POWERSAVING
+    strh    r2, [r4, #NODE_OFF_FLAGS]
+    b       .Lrml_next
+.Lrpk_do_hm:
+    movs    r1, #1; bl _rpk_scaled
+    cmp     r0, #2; bhi .Lrml_next
+    ldrh    r2, [r4, #NODE_OFF_FLAGS]
+    bic     r2, r2, #NODE_FLAG_HASH_MODE_MASK
+    lsls    r0, r0, #NODE_FLAG_HASH_MODE_SHIFT
+    orr     r2, r2, r0
     strh    r2, [r4, #NODE_OFF_FLAGS]
 
 .Lrml_next:
@@ -592,7 +603,7 @@ mc_repeater_save_powersaving:
 2:  mov     r3, r0                  /* r3 = line_end */
     subs    r2, r3, r9              /* r2 = line_len */
     cmp     r2, #12
-    blo     .Lrsp_keep
+    blo     .Lrsp_chk_hm
     /* Compare line start against "powersaving=" (12 bytes) */
     ldr     r12, =.Lrpk_powersav
     movs    r0, #0
@@ -600,11 +611,27 @@ mc_repeater_save_powersaving:
     add     r2, r9, r0
     ldrb    r2, [r7, r2]
     cmp     r1, r2
-    bne     .Lrsp_keep
+    bne     .Lrsp_chk_hm
     adds    r0, r0, #1
     cmp     r0, #12
     blo     3b
     /* Matched "powersaving=" -> drop this line */
+    mov     r9, r3
+    b       .Lrsp_line
+.Lrsp_chk_hm:
+    subs    r2, r3, r9
+    cmp     r2, #10
+    blo     .Lrsp_keep
+    ldr     r12, =.Lrpk_hash_mode
+    movs    r0, #0
+31: ldrb    r1, [r12, r0]
+    add     r2, r9, r0
+    ldrb    r2, [r7, r2]
+    cmp     r1, r2
+    bne     .Lrsp_keep
+    adds    r0, r0, #1
+    cmp     r0, #10
+    blo     31b
     mov     r9, r3
     b       .Lrsp_line
 
@@ -648,6 +675,28 @@ mc_repeater_save_powersaving:
     adds    r0, r0, #1
     b       8b
 9:
+    /* Append "hash_mode=<0|1|2>\n" (12B) */
+    ldr     r1, =.Lrpk_hash_mode
+    movs    r0, #0
+91: cmp     r0, #10
+    bhs     92f
+    ldrb    r3, [r1, r0]
+    strb    r3, [r7, r10]
+    adds    r10, r10, #1
+    adds    r0, r0, #1
+    b       91b
+92: ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    ubfx    r0, r0, #NODE_FLAG_HASH_MODE_SHIFT, #2
+    cmp     r0, #2
+    it      hi
+    movhi   r0, #0
+    adds    r0, r0, #'0'
+    strb    r0, [r7, r10]
+    adds    r10, r10, #1
+    movs    r0, #'\n'
+    strb    r0, [r7, r10]
+    adds    r10, r10, #1
+
     /* 4. Write back to Blob::Prefs (data_base + 0x2000/+0x3000) */
     str     r10, [sp, #0]
     mov     r0, r5
@@ -664,3 +713,39 @@ mc_repeater_save_powersaving:
     pop     {r4-r10, pc}
     .ltorg
     .size mc_repeater_save_powersaving, . - mc_repeater_save_powersaving
+
+    .section .text.mc_repeater_save_clock, "ax", %progbits
+    .balign 4
+    .global mc_repeater_save_clock
+    .type mc_repeater_save_clock, %function
+    .thumb_func
+mc_repeater_save_clock:
+    push    {r4-r6, lr}
+    sub     sp, sp, #8
+    cmp     r0, #0
+    beq     .Lsc_fail
+    cmp     r1, #0
+    beq     .Lsc_fail
+    ldr     r12, =mc_storage_save_pair_safe
+    cmp     r12, #0
+    beq     .Lsc_fail
+    ldr     r3, [r0, #NODE_OFF_RTC_SEC]
+    ldr     r4, =1715806200
+    cmp     r3, r4
+    blo     .Lsc_fail
+    str     r3, [sp, #4]
+    movs    r3, #4
+    str     r3, [sp, #0]
+    mov     r0, r1
+    add     r1, r2, #0x6000
+    add     r2, r2, #0x7000
+    add     r3, sp, #4
+    bl      mc_storage_save_pair_safe
+    add     sp, sp, #8
+    pop     {r4-r6, pc}
+.Lsc_fail:
+    movs    r0, #0
+    add     sp, sp, #8
+    pop     {r4-r6, pc}
+    .ltorg
+    .size mc_repeater_save_clock, . - mc_repeater_save_clock

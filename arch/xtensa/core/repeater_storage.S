@@ -44,6 +44,7 @@
 .Lrpk_powersav:     .asciz "powersaving="
 .Lrpk_ps_on_line:   .asciz "powersaving=on\n"
 .Lrpk_ps_off_line:  .asciz "powersaving=off\n"
+.Lrpk_hash_mode:    .asciz "hash_mode="
 
     .weak mc_storage_load_pair_safe
     .weak mc_storage_save_pair_safe
@@ -395,6 +396,7 @@ mc_repeater_load_mcrs_flash:
     mov a10, a6; movi a11, .Lrpk_adc_mult;     call8 rpk_match_pfx; bnez a10, .Lxrm_k_adcm
     mov a10, a6; movi a11, .Lrpk_adv_loc;      call8 rpk_match_pfx; bnez a10, .Lxrm_k_aloc
     mov a10, a6; movi a11, .Lrpk_powersav;     call8 rpk_match_pfx; bnez a10, .Lxrm_k_ps
+    mov a10, a6; movi a11, .Lrpk_hash_mode;    call8 rpk_match_pfx; bnez a10, .Lxrm_k_hm
     j       .Lxrm_next
 
 .Lxrm_k_name:
@@ -523,6 +525,16 @@ mc_repeater_load_mcrs_flash:
 1:  l16ui   a8, a2, NODE_OFF_FLAGS
     movi    a9, NODE_FLAG_POWERSAVING
     or      a8, a8, a9
+    s16i    a8, a2, NODE_OFF_FLAGS
+    j       .Lxrm_next
+.Lxrm_k_hm:
+    movi    a11, 1; call8 rpk_parse_scaled
+    movi    a8, 2; bltu a8, a10, .Lxrm_next
+    l16ui   a8, a2, NODE_OFF_FLAGS
+    movi    a9, ~NODE_FLAG_HASH_MODE_MASK
+    and     a8, a8, a9
+    slli    a10, a10, NODE_FLAG_HASH_MODE_SHIFT
+    or      a8, a8, a10
     s16i    a8, a2, NODE_OFF_FLAGS
     j       .Lxrm_next
 .Lxrm_k_tserve:
@@ -661,9 +673,13 @@ mc_repeater_save_powersaving:
     sub     a12, a9, a8             /* line_len */
     s32i    a12, sp, 12             /* save line_len */
 
-    /* Skip if line starts with "powersaving=" */
+    /* Skip if line starts with "powersaving=" or "hash_mode=" */
     mov     a10, a8
     movi    a11, .Lrpk_powersav
+    call8   rpk_match_pfx
+    bnez    a10, .Lsps_next
+    l32i    a10, sp, 8
+    movi    a11, .Lrpk_hash_mode
     call8   rpk_match_pfx
     bnez    a10, .Lsps_next
 
@@ -709,14 +725,36 @@ mc_repeater_save_powersaving:
     movi    a9, .Lrpk_ps_off_line
 8:
     l8ui    a10, a9, 0
-    beqz    a10, .Lsps_save
-    movi    a11, 2000
+    beqz    a10, .Lsps_put_hm
+    movi    a11, 1988
     bgeu    a7, a11, .Lsps_save
     add     a12, a6, a7
     s8i     a10, a12, 0
     addi    a7, a7, 1
     addi    a9, a9, 1
     j       8b
+
+.Lsps_put_hm:
+    /* Append "hash_mode=<0|1|2>\n" (12B) */
+    movi    a9, .Lrpk_hash_mode
+9:  l8ui    a10, a9, 0
+    beqz    a10, 10f
+    add     a12, a6, a7
+    s8i     a10, a12, 0
+    addi    a7, a7, 1
+    addi    a9, a9, 1
+    j       9b
+10: l16ui   a10, a2, NODE_OFF_FLAGS
+    extui   a10, a10, NODE_FLAG_HASH_MODE_SHIFT, 2
+    movi    a11, 2
+    bgeu    a11, a10, 11f
+    movi    a10, 0
+11: addi    a10, a10, '0'
+    add     a12, a6, a7
+    s8i     a10, a12, 0
+    movi    a10, '\n'
+    s8i     a10, a12, 1
+    addi    a7, a7, 2
 
 .Lsps_save:
     movi    a8, mc_storage_save_pair_safe
@@ -735,3 +773,37 @@ mc_repeater_save_powersaving:
     movi    a2, 0
     retw.n
     .size mc_repeater_save_powersaving, .-mc_repeater_save_powersaving
+
+/* ============================================================================
+ * u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base)
+ *   a2=node, a3=fl, a4=data_base -> 1/0
+ *   Saves 4B LE rtc_sec to Blob::Clock (+0x6000/+0x7000) via mc_storage_save_pair_safe.
+ * ============================================================================ */
+    .section .text.mc_repeater_save_clock, "ax", @progbits
+    .align 4
+    .global mc_repeater_save_clock
+    .type mc_repeater_save_clock, @function
+mc_repeater_save_clock:
+    entry   sp, 32
+    beqz    a2, .Lsclk_fail
+    beqz    a3, .Lsclk_fail
+    movi    a8, mc_storage_save_pair_safe
+    beqz    a8, .Lsclk_fail
+    l32i    a9, a2, NODE_OFF_RTC_SEC
+    movi    a10, 1715806200
+    bltu    a9, a10, .Lsclk_fail
+    s32i    a9, sp, 0
+    mov     a10, a3
+    movi    a9, 0x6000
+    add     a11, a4, a9
+    movi    a9, 0x7000
+    add     a12, a4, a9
+    mov     a13, sp
+    movi    a14, 4
+    callx8  a8
+    mov     a2, a10
+    retw.n
+.Lsclk_fail:
+    movi    a2, 0
+    retw.n
+    .size mc_repeater_save_clock, .-mc_repeater_save_clock

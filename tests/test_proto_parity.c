@@ -2008,6 +2008,56 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     t_pass("mcrs_v2_v3_and_powersaving");
 }
 
+static void test_15_repeater_path_hash_mode(void) {
+    ALIGN4 u8 pkt[PKT_STRUCT_SIZE];
+    u32 n = mc_repeater_cli(t_node_r, (const u8 *)"get path.hash.mode", 18u, t_out, 160u);
+    CHECK_EQ(n, 3u, "t15_phm_def_len");
+    CHECK_MEM(t_out, "> 0", 3, "t15_phm_def_0");
+
+    /* Reject invalid values */
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set path.hash.mode 3", 20u, t_out, 160u);
+    CHECK_MEM(t_out, "Error, must be 0,1, or 2", 24, "t15_phm_err3");
+
+    /* Set 2-byte mode (1) -> advert carries path_len = 0x40 (hash_mode=1, hops=0) */
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set path.hash.mode 1", 20u, t_out, 160u);
+    CHECK_EQ(n, 2u, "t15_phm_set1_len");
+    CHECK_MEM(t_out, "OK", 2, "t15_phm_set1_ok");
+
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get path.hash.mode", 18u, t_out, 160u);
+    CHECK_MEM(t_out, "> 1", 3, "t15_phm_get1");
+
+    memset(pkt, 0, sizeof(pkt));
+    CHECK_EQ(mc_advert_build_packet(t_node_r, pkt), 1u, "t15_adv_build_m1");
+    CHECK_EQ(pkt[PKT_OFF_PATH_LEN], 0x40u, "t15_adv_plen_2byte");
+
+    /* Set 3-byte mode (2) -> advert carries path_len = 0x80 */
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set path.hash.mode 2", 20u, t_out, 160u);
+    CHECK_MEM(t_out, "OK", 2, "t15_phm_set2_ok");
+    CHECK_EQ(mc_advert_build_packet(t_node_r, pkt), 1u, "t15_adv_build_m2");
+    CHECK_EQ(pkt[PKT_OFF_PATH_LEN], 0x80u, "t15_adv_plen_3byte");
+
+    /* Restore default 0 */
+    mc_repeater_cli(t_node_r, (const u8 *)"set path.hash.mode 0", 20u, t_out, 160u);
+    CHECK_EQ(mc_advert_build_packet(t_node_r, pkt), 1u, "t15_adv_build_m0");
+    CHECK_EQ(pkt[PKT_OFF_PATH_LEN], 0x00u, "t15_adv_plen_1byte");
+
+    /* Companion CMD_RUN_CLI_COMMAND (66) parity: get/set path.hash.mode 0|1|2 */
+    u8 cres[64];
+    n = run_comp_cli(t_node_a, "get path.hash.mode", cres, sizeof(cres));
+    CHECK_MEM(cres, "> 0", 3, "t15_comp_phm_def0");
+    n = run_comp_cli(t_node_a, "set path.hash.mode 3", cres, sizeof(cres));
+    CHECK_MEM(cres, "Error, must be 0,1, or 2", 24, "t15_comp_phm_err3");
+    n = run_comp_cli(t_node_a, "set path.hash.mode 1", cres, sizeof(cres));
+    CHECK_MEM(cres, "OK", 2, "t15_comp_phm_set1");
+    n = run_comp_cli(t_node_a, "get path.hash.mode", cres, sizeof(cres));
+    CHECK_MEM(cres, "> 1", 3, "t15_comp_phm_get1");
+    CHECK_EQ(mc_advert_build_packet(t_node_a, pkt), 1u, "t15_comp_adv_m1");
+    CHECK_EQ(pkt[PKT_OFF_PATH_LEN], 0x40u, "t15_comp_adv_plen_2b");
+    run_comp_cli(t_node_a, "set path.hash.mode 0", cres, sizeof(cres));
+
+    t_pass("repeater_path_hash_mode_and_advert");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -2024,6 +2074,7 @@ int test_main(void) {
     test_12_v119_packet4_telem_push_and_gps();
     test_13_cmd_parity_and_remote_reqs();
     test_14_mcrs_v2_v3_and_powersaving();
+    test_15_repeater_path_hash_mode();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

@@ -916,10 +916,11 @@ mc_wifi_build_eapol:
     li      t0, EAPOL_VER_2;      sb t0, 0(s3)
     li      t0, EAPOL_TYPE_KEY;   sb t0, 1(s3)
     li      t0, EAPOL_KEY_DESC_RSN; sb t0, 4(s3)
-    /* IEEE 802.11i: Key Length = 16 for M1/M3 (AP->STA), 0 for M2/M4 (STA->AP) */
+    /* IEEE 802.11i: Key Length = 16 for M1/M3 (AP->STA), 0 for M2/M4/GM2 (STA->AP) */
     li      t0, 0
     li      t1, 2; beq s1, t1, 1f
     li      t1, 4; beq s1, t1, 1f
+    li      t1, 5; beq s1, t1, 1f
     li      t0, 16
 1:  sb      t0, 8(s3)
 
@@ -933,9 +934,14 @@ mc_wifi_build_eapol:
     li      t0, 1; beq s1, t0, .Lbe_m1
     li      t0, 2; beq s1, t0, .Lbe_m2
     li      t0, 3; beq s1, t0, .Lbe_m3
+    li      t0, 5; beq s1, t0, .Lbe_gm2
     /* Msg 4 */
     li      t0, (WPA2_M4_INFO >> 8); sb t0, 5(s3)
     li      t0, (WPA2_M4_INFO & 0xFF); sb t0, 6(s3)
+    j       .Lbe_finalize
+.Lbe_gm2:
+    li      t0, (WPA2_GM2_INFO >> 8); sb t0, 5(s3)
+    li      t0, (WPA2_GM2_INFO & 0xFF); sb t0, 6(s3)
     j       .Lbe_finalize
 
 .Lbe_m1:
@@ -1081,12 +1087,15 @@ mc_wifi_handle_rx:
     lbu     t3, WIFI_OFF_STATE(s0)
     li      t4, WIFI_ST_SCAN
     beq     t3, t4, .Lhr_sta_scan
+    /* Handle AP DEAUTH (0xC0) or DISASSOC (0xA0) in ANY post-scan state (incl. EAPOL_M1/M3!) */
+    li      t4, 0xC0
+    beq     t0, t4, .Lhr_deauth
+    li      t4, 0xA0
+    beq     t0, t4, .Lhr_deauth
     li      t4, WIFI_ST_AUTH
     beq     t3, t4, .Lhr_sta_auth
     li      t4, WIFI_ST_ASSOC
     beq     t3, t4, .Lhr_sta_assoc
-    li      t4, WIFI_ST_CONNECTED
-    beq     t3, t4, .Lhr_sta_conn_mgmt
     j       .Lhr_none
 
 .Lhr_sta_conn_mgmt:
@@ -1329,8 +1338,22 @@ mc_wifi_handle_rx:
     andi    t0, s7, WPA2_KEY_INFO_MIC
     bnez    t0, .Lhr_sta_m3
 
-    /* STA Msg 1: save replay_cnt, ANonce, derive PTK, send Msg 2 */
-    addi    a0, s0, WIFI_OFF_REPLAY_CNT; addi a1, s1, 9;  li a2, 8;  call _wmac_memcpy
+    /* STA Msg 1: if already connected (PTK_VALID set -> AP PTK rekey), cleanly re-auth */
+    lbu     t0, WIFI_OFF_FLAGS(s0)
+    andi    t1, t0, WIFI_FLG_PTK_VALID
+    beqz    t1, 1f
+    andi    t0, t0, ~WIFI_FLG_PTK_VALID
+    sb      t0, WIFI_OFF_FLAGS(s0)
+    li      t0, WIFI_ST_AUTH
+    sb      t0, WIFI_OFF_STATE(s0)
+    mv      a0, s0
+    li      a1, WLAN_SUB_AUTH
+    mv      a2, s3
+    call    mc_wifi_build_mgmt
+    sw      a0, 0(s4)
+    li      a0, 3
+    j       .Lhr_ret
+1:  addi    a0, s0, WIFI_OFF_REPLAY_CNT; addi a1, s1, 9;  li a2, 8;  call _wmac_memcpy
     addi    a0, s0, WIFI_OFF_ANONCE;     addi a1, s1, 17; li a2, 32; call _wmac_memcpy
     mv      a0, s0
     call    mc_wifi_derive_ptk
@@ -1412,10 +1435,13 @@ mc_wifi_handle_rx:
     j       .Lhr_gtk_scan
 
 .Lhr_m3_tx4:
-    /* Build Msg 4 BEFORE setting PTK_VALID so M4 sends unencrypted, then install PTK! */
+    /* Pairwise=1 -> 4-way M4 (msg 4); Pairwise=0 -> Group Key M2 (msg 5, GTK rekey!) */
     mv      a0, s0
     li      a1, 4
-    mv      a2, s3
+    andi    t0, s7, WPA2_KEY_INFO_PAIRWISE
+    bnez    t0, 1f
+    li      a1, 5
+1:  mv      a2, s3
     call    mc_wifi_build_eapol
     sw      a0, 0(s4)
     lbu     t0, WIFI_OFF_FLAGS(s0)

@@ -38,6 +38,8 @@ g_rptr_admin_acl:   .space (16 * 40) /* 16 slots x 40B: +0 pub32, +32 perm(u8), 
 g_rptr_screen_mode: .byte 0
     .global g_rptr_screen_dirty
 g_rptr_screen_dirty:.byte 0
+    .global g_rptr_hash_dirty
+g_rptr_hash_dirty:  .byte 0
     .align 2
 
     .text
@@ -942,7 +944,7 @@ _mc_repeater_cli_inner:
     mov     r1, r6
     ldr     r2, =.Ls_cmd_set_fttl
     bl      _cli_starts
-    cbz     r0, .Lchk_get_dc
+    cbz     r0, .Lchk_get_phm
     add     r7, r5, r0              /* arg ptr */
     sub     r2, r6, r0              /* arg len */
     /* Check "off" */
@@ -981,6 +983,52 @@ _mc_repeater_cli_inner:
     b       .Lcli_done
 .Lfttl_err:
     ldr     r0, =.Ls_fttl_err
+    bl      _cli_puts
+    b       .Lcli_done
+
+    /* 22b. "get path.hash.mode" / "set path.hash.mode <0|1|2>" */
+.Lchk_get_phm:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_get_phm
+    bl      _cli_eq
+    cbz     r0, .Lchk_set_phm
+    ldr     r0, =.Ls_gt
+    bl      _cli_puts
+    ldrh    r0, [r4, #NODE_OFF_FLAGS]
+    ubfx    r0, r0, #NODE_FLAG_HASH_MODE_SHIFT, #2
+    bl      _cli_put_u32
+    b       .Lcli_done
+
+.Lchk_set_phm:
+    mov     r0, r5
+    mov     r1, r6
+    ldr     r2, =.Ls_cmd_set_phm
+    bl      _cli_starts
+    cbz     r0, .Lchk_get_dc
+    add     r1, r5, r0
+    sub     r2, r6, r0
+    mov     r0, r1
+    mov     r1, r2
+    bl      _cli_parse_i32
+    cbz     r1, .Lphm_err
+    cmp     r0, #0
+    blt     .Lphm_err
+    cmp     r0, #2
+    bgt     .Lphm_err
+    ldrh    r1, [r4, #NODE_OFF_FLAGS]
+    bic     r1, r1, #NODE_FLAG_HASH_MODE_MASK
+    lsls    r0, r0, #NODE_FLAG_HASH_MODE_SHIFT
+    orr     r1, r1, r0
+    strh    r1, [r4, #NODE_OFF_FLAGS]
+    ldr     r1, =g_rptr_hash_dirty
+    movs    r0, #1
+    strb    r0, [r1]
+    ldr     r0, =.Ls_ok
+    bl      _cli_puts
+    b       .Lcli_done
+.Lphm_err:
+    ldr     r0, =.Ls_err_phm
     bl      _cli_puts
     b       .Lcli_done
 
@@ -1364,6 +1412,9 @@ _mc_repeater_cli_inner:
 .Ls_seen_err:       .asciz "Error: range is 160-512"
 .Ls_cmd_get_fttl:   .asciz "get flood.ttl"
 .Ls_cmd_set_fttl:   .asciz "set flood.ttl "
+.Ls_cmd_get_phm:    .asciz "get path.hash.mode"
+.Ls_cmd_set_phm:    .asciz "set path.hash.mode "
+.Ls_err_phm:        .asciz "Error, must be 0,1, or 2"
 .Ls_off:            .asciz "off"
 .Ls_fttl_ok:        .asciz "OK - flood ttl "
 .Ls_fttl_off:       .asciz "OK - flood ttl off"

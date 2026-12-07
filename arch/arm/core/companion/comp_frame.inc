@@ -1624,6 +1624,11 @@ mc_companion_handle_frame:
     bhs     .Lcmp_err_arg
     ldr     r1, =g_comp_hash_mode
     strb    r0, [r1]
+    ldrh    r1, [r4, #NODE_OFF_FLAGS]
+    bic     r1, r1, #NODE_FLAG_HASH_MODE_MASK
+    lsls    r0, r0, #NODE_FLAG_HASH_MODE_SHIFT
+    orr     r1, r1, r0
+    strh    r1, [r4, #NODE_OFF_FLAGS]
     b       .Lcmp_ok
     .ltorg
 
@@ -2723,7 +2728,7 @@ mc_companion_handle_frame:
     ldr     r1, =.Ls_ccli_sscr
     bl      _ccli_pfx
     cmp     r0, #0
-    beq     .Lccli_chk_stz_real
+    beq     .Lccli_chk_gphm
     ldrb    r1, [r0, #0]
     movs    r2, #0
     cmp     r1, #'a'; beq 3f
@@ -2738,6 +2743,47 @@ mc_companion_handle_frame:
     ldr     r1, =g_comp_screen_dirty; movs r0, #1; strb r0, [r1]
     ldr     r1, =g_comp_gps_dirty; strb r0, [r1]
     b       .Lccli_ok
+
+.Lccli_chk_gphm:
+    ldr     r1, =.Ls_ccli_gphm
+    bl      _ccli_eq
+    cmp     r0, #0
+    beq     .Lccli_chk_sphm
+    movs    r0, #'>'; bl _cmp_put8
+    movs    r0, #' '; bl _cmp_put8
+    ldr     r1, =g_comp_hash_mode
+    ldrb    r0, [r1]
+    adds    r0, r0, #'0'
+    bl      _cmp_put8
+    b       .Lcmp_finish
+
+.Lccli_chk_sphm:
+    ldr     r1, =.Ls_ccli_sphm
+    bl      _ccli_pfx
+    cmp     r0, #0
+    beq     .Lccli_chk_stz_real
+    cmp     r6, #20
+    bne     .Lccli_phm_err
+    ldrb    r1, [r0, #0]
+    subs    r1, r1, #'0'
+    cmp     r1, #2
+    bhi     .Lccli_phm_err
+    ldr     r2, =g_comp_hash_mode
+    strb    r1, [r2]
+    ldrh    r2, [r4, #NODE_OFF_FLAGS]
+    bic     r2, r2, #NODE_FLAG_HASH_MODE_MASK
+    lsls    r1, r1, #NODE_FLAG_HASH_MODE_SHIFT
+    orr     r2, r2, r1
+    strh    r2, [r4, #NODE_OFF_FLAGS]
+    ldr     r2, =g_comp_gps_dirty
+    movs    r0, #1
+    strb    r0, [r2]
+    b       .Lccli_ok
+.Lccli_phm_err:
+    ldr     r0, =.Ls_ccli_ephm
+    movs    r1, #24
+    bl      _cmp_put_bytes
+    b       .Lcmp_finish
 
 .Lccli_chk_stz_real:
     /* v1.19 common CLI extensions: advert.loc, adc.multiplier, ble.name, fractional tz.offset, gps */

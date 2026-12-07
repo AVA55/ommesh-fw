@@ -348,6 +348,13 @@ mc_timeserve_build_beacon:
     s32i    a8, a4, 8
     movi    a8, ((MC_PT_GRP_DATA << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD)
     s8i     a8, a4, PKT_OFF_HEADER
+    l16ui   a8, a2, NODE_OFF_FLAGS
+    extui   a8, a8, NODE_FLAG_HASH_MODE_SHIFT, 2
+    movi    a9, 2
+    bgeu    a9, a8, 3f
+    movi    a8, 0
+3:  slli    a8, a8, 6
+    s8i     a8, a4, PKT_OFF_PATH_LEN
     movi    a8, TIME_CHAN_HASH
     s8i     a8, a4, PKT_OFF_PAYLOAD
 

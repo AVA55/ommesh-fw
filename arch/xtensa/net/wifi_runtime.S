@@ -29,6 +29,7 @@
     .weak g_rptr_mqtt_iata
     .weak g_rptr_mqtt_brokers
     .weak mc_mcrs_handle_cmd
+    .weak mc_timesync_note_set
     .weak g_ps_state
 
     .section .bss.wifi_runtime, "aw", @nobits
@@ -56,6 +57,8 @@ g_wifi_scan_ch: .space 4
 g_wifi_node_ptr:.space 4
 g_wifi_dns_ms:  .space 4
 g_wifi_sntp_applied: .space 4
+g_wifi_sntp_ms: .space 4
+g_wifi_hs_tries:.space 4
 g_wifi_mqtt_ms: .space 4
 g_wifi_mqtt_st: .space 4
 g_wifi_mqtt_sk: .space 4
@@ -222,6 +225,8 @@ mc_wifi_rt_start_sta:
     movi    a8, g_wifi_scan_ch; movi a9, 1; s32i a9, a8, 0
     movi    a8, g_wifi_scan_ms; movi a9, 0; s32i a9, a8, 0
     movi    a8, g_wifi_sntp_applied; s32i a9, a8, 0
+    movi    a8, g_wifi_sntp_ms;      s32i a9, a8, 0
+    movi    a8, g_wifi_hs_tries;     s32i a9, a8, 0
     movi    a8, g_wifi_mqtt_st; s32i a9, a8, 0
     movi    a8, g_wifi_mqtt_ms; s32i a9, a8, 0
     movi    a8, g_wifi_mqtt_backoff; s32i a9, a8, 0
@@ -379,11 +384,32 @@ mc_wifi_rt_poll:
     j       .Lwrp_rx
 
 .Lwrp_chk_conn:
-    /* Retransmit AUTH (st=2) or ASSOC_REQ (st=3) every 600ms until AP replies */
+    /* Connected -> reset handshake retry counter and run DHCP/SNTP/TimeFetch/MQTT */
+    bnei    a8, WIFI_ST_CONNECTED, .Lwrp_not_conn
+    movi    a9, g_wifi_hs_tries; movi a10, 0; s32i a10, a9, 0
+    j       .Lwrp_conn_ok
+.Lwrp_not_conn:
+    /* Drop any stale MQTT session while Wi-Fi is not CONNECTED (accurate wifi:off status & clean reconnect) */
+    movi    a9, g_wifi_mqtt_st; l32i a10, a9, 0
+    beqz    a10, 1f
+    mov     a10, a2; movi a11, 0; call8 _wrt_mqtt_drop
+    l8ui    a8, a3, WIFI_OFF_STATE
+1:  /* Retransmit AUTH (st=2) or ASSOC_REQ (st=3) every 600ms; recover stuck EAPOL M1/M3 (st=4/5) after 4s! */
     beqi    a8, WIFI_ST_AUTH,  .Lwrp_retry_auth
     beqi    a8, WIFI_ST_ASSOC, .Lwrp_retry_assoc
-    bnei    a8, WIFI_ST_CONNECTED, .Lwrp_rx
-    j       .Lwrp_conn_ok
+    beqi    a8, WIFI_ST_EAPOL_M1, .Lwrp_eapol_to
+    bnei    a8, WIFI_ST_EAPOL_M3, .Lwrp_rx
+.Lwrp_eapol_to:
+    movi    a4, g_wifi_scan_ms; l32i a8, a4, 0
+    sub     a8, a2, a8
+    movi    a9, 4000; bltu a8, a9, .Lwrp_rx
+    s32i    a2, a4, 0
+    l8ui    a9, a3, WIFI_OFF_FLAGS
+    movi    a10, ~WIFI_FLG_PTK_VALID; and a9, a9, a10
+    s8i     a9, a3, WIFI_OFF_FLAGS
+    movi    a9, WIFI_ST_AUTH; s8i a9, a3, WIFI_OFF_STATE
+    movi    a11, WLAN_SUB_AUTH
+    j       .Lwrp_retry_tx
 .Lwrp_retry_auth:
     movi    a11, WLAN_SUB_AUTH
     j       .Lwrp_retry_mgmt
@@ -394,7 +420,14 @@ mc_wifi_rt_poll:
     sub     a8, a2, a8
     movi    a9, 600; bltu a8, a9, .Lwrp_rx
     s32i    a2, a4, 0
-    mov     a10, a3; movi a12, g_wifi_tx802
+.Lwrp_retry_tx:
+    /* After 20 failed handshake retries (~12s), drop back to WIFI_ST_SCAN to re-discover AP channel */
+    movi    a8, g_wifi_hs_tries; l32i a9, a8, 0; addi a9, a9, 1; s32i a9, a8, 0
+    movi    a10, 20; bltu a9, a10, 2f
+    movi    a9, 0; s32i a9, a8, 0
+    movi    a9, WIFI_ST_SCAN; s8i a9, a3, WIFI_OFF_STATE
+    j       .Lwrp_rx
+2:  mov     a10, a3; movi a12, g_wifi_tx802
     call8   mc_wifi_build_mgmt
     mov     a11, a10; movi a10, g_wifi_tx802; movi a8, hal_wifi_tx_raw; beqz a8, .Lwrp_rx; callx8 a8
     j       .Lwrp_rx
@@ -425,7 +458,7 @@ mc_wifi_rt_poll:
     bnei    a8, DHCP_ST_BOUND, .Lwrp_rx
     movi    a5, g_wifi_node_ptr; l32i a5, a5, 0
     beqz    a5, .Lwrp_chk_gw
-    /* Apply fresh SNTP epoch to NODE_OFF_RTC_SEC once per sync (never freeze 1Hz RTC tick!) */
+    /* Apply fresh SNTP epoch to NODE_OFF_RTC_SEC once per sync and notify TimeSync trusted */
     l32i    a9, a4, NET_OFF_SNTP_EPOCH
     beqz    a9, .Lwrp_chk_gw
     movi    a8, g_wifi_sntp_applied
@@ -433,6 +466,13 @@ mc_wifi_rt_poll:
     beq     a9, a10, .Lwrp_chk_gw
     s32i    a9, a8, 0
     s32i    a9, a5, NODE_OFF_RTC_SEC
+    movi    a8, g_wifi_sntp_ms
+    s32i    a2, a8, 0
+    movi    a8, mc_timesync_note_set
+    beqz    a8, .Lwrp_chk_gw
+    mov     a10, a5
+    movi    a11, TIME_CLOCK_TRUSTED
+    callx8  a8
 .Lwrp_chk_gw:
     /* 1) Ensure default gateway MAC is in ARP table before routing off-LAN! */
     l32i    a11, a4, NET_OFF_GW
@@ -480,7 +520,16 @@ mc_wifi_rt_poll:
     j       .Lwrp_rx
 
 .Lwrp_mq_fsm:
-    call8   _wrt_mqtt_enabled
+    /* Periodic 6-hour SNTP refresh to prevent long-term crystal drift */
+    movi    a8, g_wifi_sntp_ms; l32i a9, a8, 0
+    sub     a9, a2, a9
+    movi    a10, 21600000
+    bltu    a9, a10, 1f
+    s32i    a2, a8, 0
+    mov     a10, a4; movi a11, 0x0023EFD8; movi a12, g_wifi_eth_tx
+    call8   mc_net_build_sntp
+    j       .Lwrp_tx_udp_eth
+1:  call8   _wrt_mqtt_enabled
     beqz    a10, .Lwrp_rx
     l32i    a8, a4, NET_OFF_DNS_RESULT
     movi    a6, g_wifi_mqtt_st; l32i a7, a6, 0
@@ -610,6 +659,9 @@ mc_wifi_rt_poll:
     movi    a13, g_wifi_tx802; addi a14, sp, 16; movi a15, g_wifi_eth_rx
     call8   mc_wifi_handle_rx
     mov     a4, a10                         /* a4 = ev (callee-saved) */
+    bnei    a4, 3, 1f
+    movi    a8, g_wifi_scan_ms; s32i a2, a8, 0  /* reset handshake timer on mgmt/EAPOL progress */
+1:
 
     /* Once Beacon DS-IE transitions out of SCAN, tune to AP's true channel BEFORE TX! */
     l8ui    a8, a3, WIFI_OFF_STATE

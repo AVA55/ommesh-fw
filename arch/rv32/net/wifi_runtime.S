@@ -25,6 +25,7 @@
     .weak hal_wifi_diag
     .weak mc_ota_dispatch_active
     .weak mc_mcrs_handle_cmd
+    .weak mc_timesync_note_set
     .weak g_rptr_mqtt_iata
     .weak g_rptr_mqtt_brokers
 
@@ -50,6 +51,8 @@ g_wifi_tx_cnt:  .space 4
 g_wifi_node_ptr:.space 4
 g_wifi_dns_ms:  .space 4
 g_wifi_sntp_applied: .space 4
+g_wifi_sntp_ms: .space 4
+g_wifi_hs_tries:.space 4
 g_wifi_mqtt_ms: .space 4
 g_wifi_mqtt_st: .space 4
 g_wifi_mqtt_sk: .space 4
@@ -330,14 +333,42 @@ mc_wifi_rt_poll:
     j       .Lwrp_rx
 
 .Lwrp_chk_conn:
-    /* Retransmit AUTH (st=2) or ASSOC_REQ (st=3) every 600ms until AP replies */
+    li      t1, WIFI_ST_CONNECTED
+    bne     t0, t1, .Lwrp_not_conn
+    la      t1, g_wifi_hs_tries
+    sw      zero, 0(t1)
+    j       .Lwrp_conn_ok
+.Lwrp_not_conn:
+    /* Drop any stale MQTT session while Wi-Fi is not CONNECTED */
+    la      t1, g_wifi_mqtt_st
+    lw      t2, 0(t1)
+    beqz    t2, 1f
+    mv      a0, s0
+    li      a1, 0
+    call    _wrt_mqtt_drop
+    lbu     t0, WIFI_OFF_STATE(s1)
+1:  /* Retransmit AUTH (st=2) or ASSOC_REQ (st=3) every 600ms; recover stuck EAPOL M1/M3 (st=4/5) after 4s */
     li      t1, WIFI_ST_AUTH
     beq     t0, t1, .Lwrp_retry_auth
     li      t1, WIFI_ST_ASSOC
     beq     t0, t1, .Lwrp_retry_assoc
-    li      t1, WIFI_ST_CONNECTED
+    li      t1, WIFI_ST_EAPOL_M1
+    beq     t0, t1, .Lwrp_eapol_to
+    li      t1, WIFI_ST_EAPOL_M3
     bne     t0, t1, .Lwrp_rx
-    j       .Lwrp_conn_ok
+.Lwrp_eapol_to:
+    lw      t0, WIFI_OFF_BEACON_MS(s1)
+    sub     t1, s0, t0
+    li      t2, 4000
+    bltu    t1, t2, .Lwrp_rx
+    sw      s0, WIFI_OFF_BEACON_MS(s1)
+    lbu     t0, WIFI_OFF_FLAGS(s1)
+    andi    t0, t0, ~WIFI_FLG_PTK_VALID
+    sb      t0, WIFI_OFF_FLAGS(s1)
+    li      t0, WIFI_ST_AUTH
+    sb      t0, WIFI_OFF_STATE(s1)
+    li      a1, WLAN_SUB_AUTH
+    j       .Lwrp_retry_tx
 .Lwrp_retry_auth:
     li      a1, WLAN_SUB_AUTH
     j       .Lwrp_retry_mgmt
@@ -349,7 +380,18 @@ mc_wifi_rt_poll:
     li      t2, 600
     bltu    t1, t2, .Lwrp_rx
     sw      s0, WIFI_OFF_BEACON_MS(s1)
-    mv      a0, s1
+.Lwrp_retry_tx:
+    la      t0, g_wifi_hs_tries
+    lw      t1, 0(t0)
+    addi    t1, t1, 1
+    sw      t1, 0(t0)
+    li      t2, 20
+    bltu    t1, t2, 2f
+    sw      zero, 0(t0)
+    li      t1, WIFI_ST_SCAN
+    sb      t1, WIFI_OFF_STATE(s1)
+    j       .Lwrp_rx
+2:  mv      a0, s1
     la      a2, g_wifi_tx802
     call    mc_wifi_build_mgmt
     mv      a1, a0
@@ -377,6 +419,14 @@ mc_wifi_rt_poll:
     beq     t0, t5, .Lwrp_chk_gw
     sw      t0, 0(t4)
     sw      t0, NODE_OFF_RTC_SEC(t3)
+    la      t4, g_wifi_sntp_ms
+    sw      s0, 0(t4)
+    la      t4, mc_timesync_note_set
+    beqz    t4, .Lwrp_chk_gw
+    mv      a0, t3
+    li      a1, TIME_CLOCK_TRUSTED
+    jalr    ra, t4, 0
+    la      t2, g_wifi_net
 .Lwrp_chk_gw:
     lw      a1, NET_OFF_GW(t2)
     beqz    a1, .Lwrp_chk_dns
@@ -408,7 +458,19 @@ mc_wifi_rt_poll:
     call    mc_net_build_sntp
     j       .Lwrp_tx_eth
 .Lwrp_mq_poll:
-    mv      a0, t3
+    /* Periodic 6-hour SNTP refresh to prevent long-term crystal drift */
+    la      t0, g_wifi_sntp_ms
+    lw      t1, 0(t0)
+    sub     t1, s0, t1
+    li      t2, 21600000
+    bltu    t1, t2, 1f
+    sw      s0, 0(t0)
+    la      a0, g_wifi_net
+    li      a1, 0x0023EFD8
+    la      a2, g_wifi_eth_tx
+    call    mc_net_build_sntp
+    j       .Lwrp_tx_eth
+1:  mv      a0, t3
     mv      a1, s0
     call    _wrt_mqtt_poll
     j       .Lwrp_rx
@@ -475,6 +537,10 @@ mc_wifi_rt_poll:
     addi    a6, sp, 4                       /* &eth_len */
     call    mc_wifi_handle_rx
     mv      s2, a0                          /* callee-saved ev */
+    li      t0, 3
+    bne     s2, t0, 1f
+    sw      s0, WIFI_OFF_BEACON_MS(s1)      /* reset handshake timer on mgmt/EAPOL progress */
+1:
 
     /* If Beacon DS-IE moved us out of SCAN, tune to AP's true channel BEFORE TX! */
     lbu     t0, WIFI_OFF_STATE(s1)

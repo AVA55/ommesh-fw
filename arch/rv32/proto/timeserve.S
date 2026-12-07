@@ -362,6 +362,14 @@ mc_timeserve_build_beacon:
     sw      zero, 8(s2)
     li      t0, ((MC_PT_GRP_DATA << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD)
     sb      t0, PKT_OFF_HEADER(s2)
+    lhu     t0, NODE_OFF_FLAGS(s0)
+    srli    t0, t0, NODE_FLAG_HASH_MODE_SHIFT
+    andi    t0, t0, 3
+    li      t1, 2
+    bleu    t0, t1, 3f
+    li      t0, 0
+3:  slli    t0, t0, 6
+    sb      t0, PKT_OFF_PATH_LEN(s2)
     li      t0, TIME_CHAN_HASH
     sb      t0, PKT_OFF_PAYLOAD(s2)
 

@@ -1497,13 +1497,16 @@ app_main:
     add     r3, sp, #16
     bl      mc_storage_save_pair_safe
 6:
-    /* Persist powersaving=on|off to MCRS Blob::Prefs (+0x2000/+0x3000) when dirty */
+    /* Persist powersaving=on|off & hash_mode=<N> to MCRS Blob::Prefs (+0x2000/+0x3000) when dirty */
     ldr     r0, =g_ps_state
     ldrb    r1, [r0, #PS_OFF_PREFS_DIRTY]
-    cmp     r1, #0
+    ldr     r2, =g_rptr_hash_dirty
+    ldrb    r3, [r2]
+    orrs    r1, r1, r3
     beq     7f
     movs    r1, #0
     strb    r1, [r0, #PS_OFF_PREFS_DIRTY]
+    strb    r1, [r2]
     ldr     r1, =g_nrf_sim_flash_ptr
     ldr     r1, [r1]
     cmp     r1, #0

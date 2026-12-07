@@ -27,6 +27,7 @@
     .weak hal_wifi_deinit
     .weak mc_ota_dispatch_active
     .weak mc_mcrs_handle_cmd
+    .weak mc_timesync_note_set
     .weak g_node_state
     .weak g_rptr_mqtt_iata
     .weak g_rptr_mqtt_brokers
@@ -330,6 +331,11 @@ mc_wifi_rt_poll:
     beq     .Lwrp_arm_dns
     str     r0, [r1]
     str     r0, [r7, #NODE_OFF_RTC_SEC]
+    ldr     r2, =mc_timesync_note_set
+    cbz     r2, .Lwrp_arm_dns
+    mov     r0, r7
+    movs    r1, #TIME_CLOCK_TRUSTED
+    blx     r2
 .Lwrp_arm_dns:
     ldr     r0, [r6, #NET_OFF_DNS_RESULT]
     cmp     r0, #0
