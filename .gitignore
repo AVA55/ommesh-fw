@@ -4,6 +4,7 @@ backups/
 *.o
 *.elf
 *.bin
+!tools/esp-factory/*.bin
 *.uf2
 *.map
 *.zip
