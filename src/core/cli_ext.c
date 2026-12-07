@@ -188,7 +188,7 @@ u32 mc_cli_format_mcrs(NodeState *node, u8 *resp, u32 cap) {
             return pos;
         }
     }
-    mc_buf_puts(resp, cap, &pos, "> MCRS v3 (ommesh-fw 1)");
+    mc_buf_puts(resp, cap, &pos, "> MCRS v3 (" OMMESH_FW_VER ")");
     return pos;
 }
 
@@ -550,7 +550,7 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
 
     /* 25. fw */
     if (mc_str_eq(cmd, cmd_len, "fw")) {
-        mc_buf_puts(resp, resp_cap, &pos, "> ommesh-fw 1 (no pending update)");
+        mc_buf_puts(resp, resp_cap, &pos, "> " OMMESH_FW_VER " (no pending update)");
         return pos;
     }
 

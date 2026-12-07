@@ -1,0 +1,85 @@
+name: Promote Dev to Stable
+
+# Manual promotion only (no cron schedule): takes an already-published dev release,
+# re-signs its identical image bytes for channel=stable under the same build counter,
+# generates .mcfd deltas from prior releases, and publishes the stable GitHub Release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dev release tag to promote (e.g. v2-dev.1-r12)"
+        required: true
+      version:
+        description: "Stable version name (optional; defaults to dev version without -dev.N)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ommesh-fw-release
+  cancel-in-progress: false
+
+env:
+  MCFW_RELEASE_ROOT: 7da3cdc4aca52140a5e650646d58df737625536027bd16e78fa50f1b88a012ea
+
+jobs:
+  promote:
+    name: Promote ${{ inputs.tag }} to stable
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Python signing & zopfli tooling
+        run: |
+          set -euo pipefail
+          python3 -m venv "$HOME/.venv-promote"
+          "$HOME/.venv-promote/bin/pip" install --no-cache-dir \
+            "cryptography>=43,<45" \
+            "zopfli>=0.2.3"
+          echo "$HOME/.venv-promote/bin" >> "$GITHUB_PATH"
+
+      - name: Re-sign dev images as stable and build deltas
+        id: promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MCFW_ROOT_KEY: ${{ secrets.MCFW_ROOT_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$MCFW_ROOT_KEY" ]]; then
+            echo "::error::Secret MCFW_ROOT_KEY is not configured in repository settings"
+            exit 1
+          fi
+          python3 tools/release_ops.py promote \
+            --repo "${{ github.repository }}" \
+            --tag "${{ inputs.tag }}" \
+            --version "${{ inputs.version }}" \
+            --out build/stable-release \
+            --notes-out build/stable-notes.md \
+            --expected-root "$MCFW_RELEASE_ROOT" \
+            --github-output "$GITHUB_OUTPUT"
+          cat build/stable-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish stable GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STABLE_TAG: ${{ steps.promote.outputs.stable_tag }}
+          STABLE_VER: ${{ steps.promote.outputs.stable_version }}
+          COUNTER: ${{ steps.promote.outputs.counter }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(build/stable-release/*)
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "::error::No promoted release files staged"
+            exit 1
+          fi
+          gh release create "$STABLE_TAG" "${files[@]}" \
+            --title "ommesh-fw ${STABLE_VER} (release #${COUNTER}, stable)" \
+            --notes-file build/stable-notes.md \
+            --latest

@@ -265,7 +265,7 @@ u8  g_mcrs_last_dgram[192];
  * 3. MCRS v3 Command Dispatcher (0x70)
  * ============================================================================ */
 
-static const char k_mcrs_ver[] = "ommesh-fw 1";
+static const char k_mcrs_ver[] = OMMESH_FW_VER;
 
 static u8 mcrs_resolve_board(const NodeState *node) {
     u8 bid = node ? node->board_id : 0u;

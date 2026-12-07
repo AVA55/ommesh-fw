@@ -710,22 +710,22 @@ static u32 rep_build_device_info(u8 *dst82) {
     dst82[1] = 14u;
 #if defined(ARCH_ARM)
     dst82[2] = 8u;
-    memcpy(dst82 + 20, "ommesh-fw 1 Repeater", 20u);
-    rep_strlcpy(dst82 + 60, "ommesh-fw 1-rs", 20u);
+    rep_strlcpy(dst82 + 20, OMMESH_FW_VER " Repeater", 40u);
+    rep_strlcpy(dst82 + 60, OMMESH_FW_VER_RS, 20u);
     dst82[80] = 1u;
 #elif defined(ARCH_RV32)
     dst82[2] = 100u;
     dst82[3] = 8u;
     rep_strlcpy(dst82 + 8,  "2026-12-06",     12u);
     rep_strlcpy(dst82 + 20, "Xiao-C6",        40u);
-    rep_strlcpy(dst82 + 60, "ommesh-fw 1-rs", 20u);
+    rep_strlcpy(dst82 + 60, OMMESH_FW_VER_RS, 20u);
 #else /* ARCH_XTENSA */
     dst82[2] = 100u;
     dst82[3] = 8u;
     const char *bname = *(const char * const *)(g_board_cfg + BCFG_OFF_NAME_PTR);
     rep_strlcpy(dst82 + 8,  "2026-12-06", 12u);
     rep_strlcpy(dst82 + 20, bname ? bname : "ESP32S3", 40u);
-    rep_strlcpy(dst82 + 60, "ommesh-fw 1-rs", 20u);
+    rep_strlcpy(dst82 + 60, OMMESH_FW_VER_RS, 20u);
 #endif
     return 82u;
 }
@@ -1609,7 +1609,7 @@ static void rep_boot_init(void) {
     g_ui_ota_prompt_en = 0u;
     g_rptr_screen_dirty = 1u;
     rep_refresh_ui(hal_millis());
-    rep_serial_puts("ommesh-fw 1 Repeater\r\n");
+    rep_serial_puts(OMMESH_FW_VER " Repeater\r\n");
 
     if (rep_radio_init(&g_node_state.radio) == 0u && g_rptr_trial == 1u) {
         mc_fwstate_confirm(g_fw_st);
@@ -1742,7 +1742,7 @@ static void rep_boot_init(void) {
 
     /* Init radio (up to 3 attempts on Xtensa) */
 #if defined(ARCH_RV32)
-    rep_serial_puts("\r\nommesh-fw 1 Repeater (XIAO ESP32-C6 + LR2021)\r\n");
+    rep_serial_puts("\r\n" OMMESH_FW_VER " Repeater (XIAO ESP32-C6 + LR2021)\r\n");
     rep_radio_init(&g_node_state.radio);
 #else
     u32 ok_rf = 0u;
@@ -1806,7 +1806,7 @@ static void rep_boot_init(void) {
     mc_fwstate_confirm(g_fw_st);
 
     mc_wifi_rt_set_node(&g_node_state);
-    rep_serial_puts("\r\nommesh-fw 1 Xtensa Repeater ready\r\n");
+    rep_serial_puts("\r\n" OMMESH_FW_VER " Xtensa Repeater ready\r\n");
 
     u32 now0 = hal_millis();
     g_adv_last_ms = now0;

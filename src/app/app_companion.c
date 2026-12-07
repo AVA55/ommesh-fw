@@ -1567,7 +1567,7 @@ static void comp_boot_init(void) {
     hal_display_init();
     void (*sinit)(NodeState *) = (void (*)(NodeState *))mc_weak_ptr(hal_sensors_init);
     if (sinit) sinit(&g_node_state);
-    hal_display_status((const u8 *)"ommesh-fw 1", 11u);
+    hal_display_status((const u8 *)OMMESH_FW_VER, (u32)(sizeof(OMMESH_FW_VER) - 1u));
 
     if (g_nrf_sim_flash_ptr == 0u && board_config[BCFG_DISP_TYPE] != 0u && board_config[BCFG_BTN_PIN] != 0xFFu) {
         g_ui_ota_prompt_en = 1u;

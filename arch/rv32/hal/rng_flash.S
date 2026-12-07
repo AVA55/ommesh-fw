@@ -121,9 +121,14 @@ g_esp_ota_vt:
     .word OTA_ESP_CHIP_ESP32C6      /* chip_id = 0x000D */
     .word 0                         /* load_addr = 0 */
 
+#ifndef MCFW_VERSION_STR
+#define MCFW_VERSION_STR "1"
+#endif
 .Lesp_lbl_ver:
-    .ascii "ommesh-fw 1"
-.equ ESP_LBL_VER_LEN, 11
+    .ascii "ommesh-fw "
+    .ascii MCFW_VERSION_STR
+.Lesp_lbl_ver_end:
+.equ ESP_LBL_VER_LEN, (.Lesp_lbl_ver_end - .Lesp_lbl_ver)
 
 /* ============================================================================
  * Hardware RNG & Battery Stub

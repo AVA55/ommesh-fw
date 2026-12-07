@@ -623,7 +623,7 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_kv_row(ctx, 1, 127, 16, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", b2);
         ui_fmt_uptime(b2, node->uptime_ms);
         ui_cv_kv_row(ctx, 1, 127, 29, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-        ui_cv_kv_row(ctx, 1, 127, 42, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", "ommesh-fw 1");
+        ui_cv_kv_row(ctx, 1, 127, 42, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
     } else if (page == 2u) {
         ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 1, 127, 15, "RX", b2);
         ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, 1, 127, 26, "TX", b2);
@@ -822,7 +822,7 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_right_col(ctx, 150, 23, b2, ctx->acc);
         ui_fmt_uptime(b2, node->uptime_ms);
         ui_cv_kv_row(ctx, 10, 150, 38, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-        ui_cv_kv_row(ctx, 10, 150, 53, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", "ommesh-fw 1");
+        ui_cv_kv_row(ctx, 10, 150, 53, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
     } else if (page == 2u) {
         ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 10, 76, 23, "RX", b2);
         ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, 84, 150, 23, "TX", b2);
@@ -1116,7 +1116,7 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_hline(ctx, 14, W - 14, sq ? 70 : 58, ctx->cardbd);
         ui_fmt_uptime(b2, node->uptime_ms);
         ui_cv_kv_row(ctx, 14, W - 14, sq ? 86 : 66, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 112 : 84, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", "ommesh-fw 1");
+        ui_cv_kv_row(ctx, 14, W - 14, sq ? 112 : 84, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
     } else if (page == 2u) {
         ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 14, (W >> 1) - 8, 40, "RX", b2);
         ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, (W >> 1) + 6, W - 14, 40, "TX", b2);

@@ -159,7 +159,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
 
     /* 1. ver / power / get role / erase */
     if (mc_str_eq(cmd, cmd_len, "ver")) {
-        mc_buf_puts(resp, cap, &pos, "ommesh-fw 1-rs");
+        mc_buf_puts(resp, cap, &pos, OMMESH_FW_VER_RS);
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "power")) {

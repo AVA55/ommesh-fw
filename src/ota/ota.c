@@ -79,7 +79,7 @@ typedef struct __attribute__((packed)) {
     u32 counter;
     u32 caps;
     u8  ver_len;
-    u8  ver[12];
+    u8  ver[32];
 } McrsMetaRecord;
 
 #ifndef MCFW_COUNTER
@@ -88,7 +88,7 @@ typedef struct __attribute__((packed)) {
 
 #define MCRS_META_INIT { \
     {'M','C','R','S'}, (u8)MCRS_VERSION, (u8)MCRS_META_BOARD, (u8)MCRS_META_ROLE, 0u, \
-    (u32)(MCFW_COUNTER), (u32)(MCRS_META_CAPS), 11u, "ommesh-fw 1" \
+    (u32)(MCFW_COUNTER), (u32)(MCRS_META_CAPS), (u8)(sizeof(OMMESH_FW_VER) - 1u), OMMESH_FW_VER \
 }
 
 __attribute__((section(".mcrs"), used, aligned(4)))
@@ -97,7 +97,7 @@ const McrsMetaRecord mc_mcrs_elf_meta = MCRS_META_INIT;
 __attribute__((used, aligned(4)))
 const McrsMetaRecord mc_mcrs_meta = MCRS_META_INIT;
 
-static const char k_ota_default_ver[] = "ommesh-fw 1";
+static const char k_ota_default_ver[] = OMMESH_FW_VER;
 
 /* Shared 32 KiB sliding ring buffer for streaming zlib / zlib+bsdiff OTA */
 static u8 g_ota_work_buf[32768] __attribute__((aligned(4)));

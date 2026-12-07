@@ -451,7 +451,7 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
         mc_wr_le16(&reply[6], results);
     } else if (req_type == REQ_TYPE_GET_OWNER_INFO) {
         rlen = 4u;
-        mc_buf_puts(reply, 150u, &rlen, "ommesh-fw 1\n");
+        mc_buf_puts(reply, 150u, &rlen, OMMESH_FW_VER "\n");
         mc_buf_puts(reply, 150u, &rlen, (const char *)node->node_name);
         mc_buf_putc(reply, 150u, &rlen, '\n');
         mc_buf_puts(reply, 150u, &rlen, (const char *)g_rptr_owner_info);

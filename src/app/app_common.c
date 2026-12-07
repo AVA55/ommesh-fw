@@ -38,6 +38,8 @@ extern u32  hal_gpio_read(u32 pin);
 extern void hal_gpio_write(u32 pin, u32 val);
 extern void sd_ble_stop(void);
 extern void sd_disable_if_enabled(void);
+extern const u8 g_techo_inst_bin[] __attribute__((weak));
+extern const u8 g_techo_inst_end[] __attribute__((weak));
 
 extern u32 mc_storage_save_pair_safe(const void *fl, u32 sec_a, u32 sec_b,
                                      const u8 *data, u32 len);
@@ -394,6 +396,21 @@ void _app_apply_ota_if_ready(void) {
         const volatile u32 *inst = (const volatile u32 *)(uintptr_t)OTA_TECHO_INSTALLER;
         u32 sp_v = inst[0];
         u32 rs_v = inst[1];
+        if ((sp_v & 0xFFF00000u) != 0x20000000u) {
+            const u8 *ib = (const u8 *)mc_weak_ptr((void *)g_techo_inst_bin);
+            const u8 *ie = (const u8 *)mc_weak_ptr((void *)g_techo_inst_end);
+            if (ib && ie && ie > ib) {
+                u32 ilen = (u32)(ie - ib);
+                if (ilen <= 12288u) {
+                    for (u32 off = 0u; off < ilen; off += 4096u) {
+                        hal_flash_erase_page(OTA_TECHO_INSTALLER + off);
+                    }
+                    hal_flash_write(OTA_TECHO_INSTALLER, ib, (ilen + 3u) & ~3u);
+                    sp_v = inst[0];
+                    rs_v = inst[1];
+                }
+            }
+        }
         if ((sp_v & 0xFFF00000u) == 0x20000000u) {
             _sram_switch_to_installer(SD_APP_VECTORS, sp_v, rs_v);
         }

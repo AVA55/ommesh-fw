@@ -400,7 +400,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         return pos;
     }
     if (mc_str_eq(cmd, len, "get mqtt.client_version")) {
-        mc_buf_puts(resp, cap, &pos, "> ommesh-fw 1-rs");
+        mc_buf_puts(resp, cap, &pos, "> " OMMESH_FW_VER_RS);
         return pos;
     }
     if (mc_str_eq(cmd, len, "get mqtt.ommesh")) {
@@ -475,7 +475,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
 
     /* fw / fw check / fw update / fw install / fw rollback */
     if (mc_str_eq(cmd, len, "fw")) {
-        mc_buf_puts(resp, cap, &pos, "> ommesh-fw 1 (");
+        mc_buf_puts(resp, cap, &pos, "> " OMMESH_FW_VER " (");
         mc_buf_puts(resp, cap, &pos, cp->fw_channel ? "dev" : "stable");
         mc_buf_puts(resp, cap, &pos, ", ");
         mc_buf_puts(resp, cap, &pos, (cp->fw_mode == 2u) ? "install"

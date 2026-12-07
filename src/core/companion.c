@@ -5,7 +5,7 @@
 #include "mc_comp.h"
 
 static const char k_cmp_build[] = "2026-12-04";
-static const char k_cmp_fw[]    = "ommesh-fw 1-rs";
+static const char k_cmp_fw[]    = OMMESH_FW_VER_RS;
 #if defined(TARGET_BOARD_PROMICRO)
 static const char k_cmp_mfr[]   = "ProMicro (ommesh-fw)";
 #elif defined(TARGET_BOARD_T_ECHO)

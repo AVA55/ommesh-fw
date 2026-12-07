@@ -233,7 +233,7 @@ u32 mc_mqtt_format_status_json(const void *node_ptr, const u8 *model_cstr,
     pos = mqu_puts(out, cap, pos, "\",\"model\":\"");
     const char *mod = (model_cstr && model_cstr[0]) ? (const char *)model_cstr : "ommesh-fw";
     pos = mqu_puts(out, cap, pos, mod);
-    pos = mqu_puts(out, cap, pos, "\",\"firmware_version\":\"ommesh-fw #1\",\"radio\":\"");
+    pos = mqu_puts(out, cap, pos, "\",\"firmware_version\":\"" OMMESH_FW_VER_MQ "\",\"radio\":\"");
 
     u32 f_rem = 0;
     u32 f_mhz = mc_udivmod32(node->radio.freq_hz, 1000000u, &f_rem);

@@ -122,9 +122,15 @@ g_esp_ota_reboot_req:       .word 0
 
     .section .rodata
     .align 4
+#ifndef MCFW_VERSION_STR
+#define MCFW_VERSION_STR "1"
+#endif
 .Lesp_fw_ver_str:
-    .asciz "ommesh-fw 1"
-.equ ESP_LBL_VER_LEN, 11
+    .ascii "ommesh-fw "
+    .ascii MCFW_VERSION_STR
+.Lesp_fw_ver_end:
+    .byte 0
+.equ ESP_LBL_VER_LEN, (.Lesp_fw_ver_end - .Lesp_fw_ver_str)
 
     .align 4
     .global g_esp_flash_ops

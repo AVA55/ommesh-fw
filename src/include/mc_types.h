@@ -18,6 +18,14 @@ typedef int16_t  i16;
 typedef int32_t  i32;
 typedef int64_t  i64;
 
+/* Firmware version string (overridden via -DMCFW_VERSION_STR="..." from toolchain.py / CI) */
+#ifndef MCFW_VERSION_STR
+#define MCFW_VERSION_STR "1"
+#endif
+#define OMMESH_FW_VER     "ommesh-fw " MCFW_VERSION_STR
+#define OMMESH_FW_VER_RS  "ommesh-fw " MCFW_VERSION_STR "-rs"
+#define OMMESH_FW_VER_MQ  "ommesh-fw #" MCFW_VERSION_STR
+
 /* Freestanding memory primitives (provided by src/runtime/mem.c or tests/test_runtime.c) */
 void *memcpy(void *dst, const void *src, size_t n);
 void *memset(void *dst, int v, size_t n);

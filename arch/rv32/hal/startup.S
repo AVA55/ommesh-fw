@@ -12,8 +12,13 @@ g_esp_app_desc:
     .word 0xABCD5432                /* magic_word */
     .word 0                         /* secure_version */
     .word 0, 0                      /* reserv1[2] */
-    .ascii "ommesh-fw 1"            /* version[32] */
-    .space 21
+#ifndef MCFW_VERSION_STR
+#define MCFW_VERSION_STR "1"
+#endif
+.Lapp_desc_ver:
+    .ascii "ommesh-fw "
+    .ascii MCFW_VERSION_STR         /* version[32] */
+    .space 32 - (. - .Lapp_desc_ver)
     .ascii "ommesh-fw"              /* project_name[32] */
     .space 23
     .ascii "00:00:00"               /* time[16] */

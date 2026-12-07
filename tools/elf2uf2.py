@@ -4,7 +4,9 @@ Compatible with Promicro, LilyGO T-Echo, Heltec T114, Heltec T096, and Heltec Me
 """
 import argparse
 import hashlib
+import json
 import struct
+import zipfile
 
 UF2_MAGIC_START0 = 0x0A324655
 UF2_MAGIC_START1 = 0x9E5D5157
@@ -15,6 +17,8 @@ NRF52840_FAMILY = 0xADA52840
 TRAILER_MAGIC = b"MCRS-NRF"
 NRF52840_CHIP = 0x52840
 UF2_FLASH_END = 0xEA000
+DFU_DEVICE_TYPE = 0x0052
+DFU_SD_S140_6_1_1 = 0x00B6
 
 
 def load_segments(path):
@@ -98,6 +102,37 @@ def to_uf2(regions, family):
     return bytes(out)
 
 
+def dfu_zip(path, image):
+    """Write a deterministic legacy Nordic DFU package (dfu_version 0.5, S140 6.1.1)."""
+    crc = crc16(image)
+    init = struct.pack("<HHIHHH", DFU_DEVICE_TYPE, 0xFFFF, 0xFFFF_FFFF, 1, DFU_SD_S140_6_1_1, crc)
+    manifest = {
+        "manifest": {
+            "application": {
+                "bin_file": "firmware.bin",
+                "dat_file": "firmware.dat",
+                "init_packet_data": {
+                    "application_version": 0xFFFF_FFFF,
+                    "device_revision": 0xFFFF,
+                    "device_type": DFU_DEVICE_TYPE,
+                    "firmware_crc16": crc,
+                    "softdevice_req": [DFU_SD_S140_6_1_1],
+                },
+            },
+            "dfu_version": 0.5,
+        }
+    }
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for fname, payload in (
+            ("firmware.bin", image),
+            ("firmware.dat", init),
+            ("manifest.json", json.dumps(manifest, indent=4).encode("utf-8")),
+        ):
+            zi = zipfile.ZipInfo(fname, date_time=(2026, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(zi, payload)
+
+
 def data_region(arg):
     path, _, addr = arg.rpartition("@")
     data = open(path, "rb").read()
@@ -109,6 +144,7 @@ def main():
     ap.add_argument("elf")
     ap.add_argument("uf2")
     ap.add_argument("--bin", dest="bin_out")
+    ap.add_argument("--dfu-zip", dest="dfu_zip", help="Also write legacy Nordic Serial/BLE DFU .zip")
     ap.add_argument("--family", type=lambda x: int(x, 0), default=NRF52840_FAMILY)
     ap.add_argument("--data", action="append", default=[], metavar="FILE@ADDR", help="Additional flash region for UF2")
     ap.add_argument("--zero-crc", action="store_true", help="Pad so Nordic CRC-16 of image == 0x0000")
@@ -122,6 +158,8 @@ def main():
     open(args.uf2, "wb").write(uf2)
     if args.bin_out:
         open(args.bin_out, "wb").write(img)
+    if args.dfu_zip:
+        dfu_zip(args.dfu_zip, img)
 
 
 if __name__ == "__main__":

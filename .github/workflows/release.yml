@@ -1,0 +1,289 @@
+name: Release Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1, 2-dev.1, 2)"
+        required: true
+      channel:
+        description: "Release channel: dev (prerelease) or stable (latest)"
+        type: choice
+        options: [dev, stable]
+        default: dev
+      counter:
+        description: "Monotonic build counter (leave empty for last + 1; e.g. 300)"
+        required: false
+        default: ""
+      allow_unchanged:
+        description: "Allow releasing identical code under a new counter (update-path test)"
+        type: boolean
+        default: false
+      notes:
+        description: "Optional release notes (add a standalone 'hold' line to mark dev as held)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ommesh-fw-release
+  cancel-in-progress: false
+
+env:
+  MCFW_RELEASE_ROOT: 7da3cdc4aca52140a5e650646d58df737625536027bd16e78fa50f1b88a012ea
+  XTENSA_RELEASE: esp-15.2.0_20250920
+  XTENSA_ARCHIVE: xtensa-esp-elf-15.2.0_20250920-x86_64-linux-gnu.tar.xz
+  XTENSA_SHA256: e3d77ad14544814527bbe7a2d0f79ec4592a4e23392c51c7388c0e686b6a6977
+  ESPTOOL_VERSION: 4.8.1
+
+jobs:
+  build-and-sign:
+    name: Clean Build, Verify & Sign (${{ inputs.version }}, ${{ inputs.channel }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      version: ${{ steps.meta.outputs.version }}
+      counter: ${{ steps.counter.outputs.counter }}
+      channel: ${{ steps.meta.outputs.channel }}
+    steps:
+      - name: Enforce releases from main branch only
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref }}" != "refs/heads/main" ]]; then
+            echo "::error::Releases must be triggered from main branch (got ${{ github.ref }})"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+
+      - name: Validate inputs and resolve release counter
+        id: counter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_COUNTER: ${{ inputs.counter }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.+-]*$ ]] || {
+            echo "::error::Invalid version '$INPUT_VERSION': letters, digits, '.', '+' and '-' only"
+            exit 1
+          }
+          full_ver="ommesh-fw $INPUT_VERSION"
+          if [[ "${#full_ver}" -gt 31 ]]; then
+            echo "::error::Version string '$full_ver' exceeds 31 bytes"
+            exit 1
+          fi
+          python3 tools/release_ops.py check-counter \
+            --repo "${{ github.repository }}" \
+            --counter "$INPUT_COUNTER" \
+            --run-number "${{ github.run_number }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Compute release metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          ver="${{ inputs.version }}"
+          ctr="${{ steps.counter.outputs.counter }}"
+          ch="${{ inputs.channel }}"
+          tag="v${ver}-r${ctr}"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "channel=$ch" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$tag" >> "$GITHUB_OUTPUT"
+          echo "Resolved signed release: tag=$tag version=$ver counter=$ctr channel=$ch"
+
+      - name: Install LLVM 22, QEMU, and Python tooling (clean, no cache)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-22 \
+            lld-22 \
+            llvm-22 \
+            qemu-user-static \
+            python3-venv \
+            xz-utils
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          echo "LLVM_BIN=/usr/lib/llvm-22/bin" >> "$GITHUB_ENV"
+          python3 -m venv "$HOME/.venv-ci"
+          "$HOME/.venv-ci/bin/pip" install --no-cache-dir \
+            "esptool==${ESPTOOL_VERSION}" \
+            "cryptography>=43,<45" \
+            "zopfli>=0.2.3"
+          echo "$HOME/.venv-ci/bin" >> "$GITHUB_PATH"
+
+      - name: Download Xtensa ESP-ELF toolchain (verified SHA-256)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.toolchains"
+          url="https://github.com/espressif/crosstool-NG/releases/download/${XTENSA_RELEASE}/${XTENSA_ARCHIVE}"
+          curl -fsSL --retry 4 "$url" -o "/tmp/${XTENSA_ARCHIVE}"
+          echo "${XTENSA_SHA256}  /tmp/${XTENSA_ARCHIVE}" | sha256sum -c -
+          tar -xJf "/tmp/${XTENSA_ARCHIVE}" -C "$HOME/.toolchains"
+          rm -f "/tmp/${XTENSA_ARCHIVE}"
+          xt_bin="$HOME/.toolchains/xtensa-esp-elf/bin"
+          test -x "$xt_bin/xtensa-esp32s3-elf-gcc"
+          test -x "$xt_bin/xtensa-esp32-elf-gcc"
+          echo "$xt_bin" >> "$GITHUB_PATH"
+          echo "XTENSA_BIN=$xt_bin" >> "$GITHUB_ENV"
+
+      - name: Verify signing key secret before building
+        env:
+          MCFW_ROOT_KEY: ${{ secrets.MCFW_ROOT_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$MCFW_ROOT_KEY" ]]; then
+            echo "::error::Secret MCFW_ROOT_KEY is not configured in repository settings"
+            exit 1
+          fi
+          fp="$(python3 tools/ota_sign.py fingerprint --key-env MCFW_ROOT_KEY | awk '/fingerprint/{print $2}')"
+          if [[ "$fp" != "$MCFW_RELEASE_ROOT" ]]; then
+            echo "::error::MCFW_ROOT_KEY fingerprint ($fp) != expected MCFW_RELEASE_ROOT ($MCFW_RELEASE_ROOT)"
+            exit 1
+          fi
+          echo "Verified root key fingerprint: $fp"
+
+      - name: Test autonomous ota_sign.py
+        run: python3 -m unittest discover -s tools -p "test_ota_sign.py" -v
+
+      - name: Build deterministic content hashes (content.txt)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [[ "${{ inputs.allow_unchanged }}" == "true" ]]; then
+            extra+=(--allow-unchanged)
+          fi
+          python3 tools/release_ops.py content-build \
+            --out build/content-bin \
+            --content-out build/content.txt \
+            --unchanged-out build/unchanged.txt \
+            --root "$MCFW_RELEASE_ROOT" \
+            --compare-repo "${{ github.repository }}" \
+            --channel "${{ steps.meta.outputs.channel }}" \
+            --no-cache \
+            "${extra[@]}"
+
+      - name: Clean full verification & build of all 20 release images
+        env:
+          MCFW_VERSION: ${{ steps.meta.outputs.version }}
+          MCFW_COUNTER: ${{ steps.counter.outputs.counter }}
+          MCFW_ROOT: ${{ env.MCFW_RELEASE_ROOT }}
+        run: |
+          python3 tools/verify_all.py --no-cache --json-out build/verify-report.json
+
+      - name: Fetch previous ommesh-fw releases for .mcfd deltas
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/release_ops.py fetch-bases \
+            --repo "${{ github.repository }}" \
+            --channel "${{ steps.meta.outputs.channel }}" \
+            --out build/bases
+
+      - name: Sign .mcfw, build verified .mcfd deltas & stage release bundle
+        env:
+          MCFW_ROOT_KEY: ${{ secrets.MCFW_ROOT_KEY }}
+          CUSTOM_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short HEAD)"
+          python3 tools/package_release.py \
+            --dist dist \
+            --out build/release \
+            --elf-out build/debug-elf \
+            --report build/verify-report.json \
+            --notes-out build/release-notes.md \
+            --content-file build/content.txt \
+            --unchanged-file build/unchanged.txt \
+            --tag "${{ steps.meta.outputs.tag_name }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --counter "${{ steps.counter.outputs.counter }}" \
+            --channel "${{ steps.meta.outputs.channel }}" \
+            --commit "${short_sha}" \
+            --ref-name "${{ github.ref_name }}" \
+            --custom-notes "$CUSTOM_NOTES" \
+            --sign \
+            --expected-root "$MCFW_RELEASE_ROOT" \
+            --base-dir build/bases
+          cat build/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload signed release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ommesh-fw-signed-release
+          path: build/release/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload debug ELF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ommesh-fw-debug-elf
+          path: build/debug-elf/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ommesh-fw-release-notes
+          path: build/release-notes.md
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release (${{ needs.build-and-sign.outputs.tag_name }})
+    needs: build-and-sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed release files
+        uses: actions/download-artifact@v4
+        with:
+          name: ommesh-fw-signed-release
+          path: release
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: ommesh-fw-release-notes
+          path: notes
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ needs.build-and-sign.outputs.tag_name }}
+          VERSION: ${{ needs.build-and-sign.outputs.version }}
+          COUNTER: ${{ needs.build-and-sign.outputs.counter }}
+          CHANNEL: ${{ needs.build-and-sign.outputs.channel }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(release/*)
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "::error::No release files staged"
+            exit 1
+          fi
+          title="ommesh-fw ${VERSION} (release #${COUNTER}, ${CHANNEL})"
+          flags=(--title "$title" --notes-file notes/release-notes.md --target "${{ github.sha }}")
+          if [[ "$CHANNEL" == "dev" ]]; then
+            flags+=(--prerelease)
+          else
+            flags+=(--latest)
+          fi
+          gh release create "$TAG_NAME" "${files[@]}" "${flags[@]}"

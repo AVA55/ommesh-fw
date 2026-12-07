@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""CI release operations for ommesh-fw (content hashes, counter guard, base fetch,
+PR delta-report, and manual dev->stable promotion).
+
+All commands work cleanly both in GitHub Actions (using `gh` CLI) and locally.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import ota_sign  # noqa: E402
+import package_release  # noqa: E402
+import toolchain  # noqa: E402
+
+COUNTER_TAG_RE = re.compile(r"-r(\d+)$")
+
+
+def _sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _gh_json(args: list[str], repo: str | None = None) -> object:
+    cmd = ["gh", *args]
+    if repo:
+        cmd += ["-R", repo]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def _gh_download_retry(tag: str, pattern: str, out_dir: Path, repo: str | None = None) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = ["gh", "release", "download", tag, "-p", pattern, "-D", str(out_dir), "--clobber"]
+    if repo:
+        cmd += ["-R", repo]
+    for attempt in range(1, 5):
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            return
+        print(f"::warning::gh release download {tag} {pattern} failed (try {attempt}): {res.stderr.strip()}", file=sys.stderr)
+        time.sleep(attempt * 5)
+    subprocess.run(cmd, check=True)
+
+
+def _list_signed_releases(repo: str | None, limit: int = 30) -> list[dict]:
+    try:
+        rels = _gh_json(
+            ["release", "list", "--limit", str(limit), "--exclude-drafts", "--json", "tagName,isPrerelease,publishedAt"],
+            repo=repo,
+        )
+    except Exception as e:
+        print(f"::warning::Could not list releases: {e}", file=sys.stderr)
+        return []
+    out = []
+    for r in rels:
+        m = COUNTER_TAG_RE.search(r["tagName"])
+        if m:
+            r["counter"] = int(m.group(1))
+            out.append(r)
+    return out
+
+
+# =============================================================================
+# 1. content-build: deterministic content.txt (MCFW_COUNTER=0, fixed version/commit)
+# =============================================================================
+def cmd_content_build(args: argparse.Namespace) -> int:
+    out_dir: Path = args.out
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    env = {
+        **os.environ,
+        "MCFW_COUNTER": "0",
+        "MCFW_VERSION": "0",
+        "MCFW_ROOT": args.root,
+        "OMMESH_BUILD_COMMIT": "content",
+    }
+    if args.no_cache:
+        env["MESHCORE_NO_CACHE"] = "1"
+
+    tasks = [(b, r) for b, cfg in toolchain.BOARDS.items() for r in cfg["roles"]]
+    # Pre-build t-echo installer once to avoid race conditions
+    toolchain.build_installer("t-echo", quiet=True)
+
+    def _build_one(board: str, role: str) -> tuple[str, str]:
+        cmd = [
+            sys.executable, str(ROOT / "tools" / "toolchain.py"),
+            *(["--no-cache"] if args.no_cache else []),
+            "build", "--board", board, "--role", role,
+            "--version", "0", "--counter", "0", "--root", args.root,
+            "--dist-dir", str(out_dir),
+        ]
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"Content build failed for {board}-{role}:\n{res.stdout}\n{res.stderr}")
+        bin_p = out_dir / f"{board}-{role}.bin"
+        canon = f"{package_release.OTA_SIGN_BOARDS[board]}-{role}"
+        return canon, _sha256_file(bin_p)
+
+    hashes: list[tuple[str, str]] = []
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        futs = [pool.submit(_build_one, b, r) for b, r in tasks]
+        for fut in as_completed(futs):
+            hashes.append(fut.result())
+
+    hashes.sort(key=lambda x: x[0])
+    content_txt = args.content_out or (out_dir / "content.txt")
+    content_txt.parent.mkdir(parents=True, exist_ok=True)
+    content_txt.write_text(
+        "\n".join(f"{h}  {name}" for name, h in hashes) + "\n",
+        encoding="utf-8", newline="\n",
+    )
+    print(f"[OK] Wrote deterministic content hashes ({len(hashes)} targets) -> {content_txt}")
+
+    # Optional comparison against previous release content.txt
+    if args.compare_repo:
+        rels = _list_signed_releases(args.compare_repo, limit=30)
+        if args.channel == "stable":
+            rels = [r for r in rels if not r.get("isPrerelease")]
+        prev_tag = rels[0]["tagName"] if rels else ""
+        unchanged: list[str] = []
+        if prev_tag:
+            with tempfile.TemporaryDirectory() as td:
+                prev_dir = Path(td)
+                res = subprocess.run(
+                    ["gh", "release", "download", prev_tag, "-p", "content.txt", "-D", str(prev_dir), "--clobber",
+                     "-R", args.compare_repo],
+                    capture_output=True, text=True,
+                )
+                if res.returncode == 0 and (prev_dir / "content.txt").is_file():
+                    prev_lines = set((prev_dir / "content.txt").read_text(encoding="utf-8").splitlines())
+                    for name, h in hashes:
+                        if f"{h}  {name}" in prev_lines:
+                            unchanged.append(name)
+        if args.unchanged_out:
+            args.unchanged_out.write_text("\n".join(unchanged) + ("\n" if unchanged else ""), encoding="utf-8", newline="\n")
+        if prev_tag and len(unchanged) == len(hashes):
+            if not args.allow_unchanged:
+                print(
+                    f"::error::No board's code changed since {prev_tag} ({len(hashes)}/{len(hashes)} identical). "
+                    "Pass allow_unchanged=true to force an update-path test release.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"[WARN] All {len(hashes)} targets match {prev_tag}; proceeding due to --allow-unchanged")
+        elif unchanged:
+            print(f"[INFO] Unchanged since {prev_tag}: {', '.join(unchanged)}")
+    return 0
+
+
+# =============================================================================
+# 2. check-counter: enforce monotonic release counter + typo guard
+# =============================================================================
+def cmd_check_counter(args: argparse.Namespace) -> int:
+    rels = _list_signed_releases(args.repo, limit=100)
+    last = max((r["counter"] for r in rels), default=0)
+    raw = (args.counter or "").strip()
+    if raw:
+        if not re.match(r"^[1-9][0-9]{0,8}$", raw):
+            print(f"::error::Invalid counter '{raw}': expected positive integer (1..999999999)", file=sys.stderr)
+            return 1
+        ctr = int(raw)
+    else:
+        ctr = max(last + 1, args.min_default)
+
+    if ctr <= last:
+        print(f"::error::counter {ctr} <= last published release #{last}; devices would refuse it", file=sys.stderr)
+        return 1
+    cap = max(last, args.run_number, args.min_default) + 1000
+    if ctr > cap:
+        print(f"::error::counter {ctr} is far ahead of last #{last} (limit {cap}) — typo?", file=sys.stderr)
+        return 1
+
+    print(f"counter={ctr}")
+    print(f"last_counter={last}")
+    if args.github_output:
+        with Path(args.github_output).open("a", encoding="utf-8") as f:
+            f.write(f"counter={ctr}\nlast_counter={last}\n")
+    return 0
+
+
+# =============================================================================
+# 3. fetch-bases: fetch previous ommesh-fw .mcfw releases for .mcfd delta generation
+# =============================================================================
+def _pick_base_tags(repo: str | None, channel: str, exclude_tag: str = "") -> list[str]:
+    rels = [r for r in _list_signed_releases(repo, limit=30) if r["tagName"] != exclude_tag]
+    chosen: list[str] = []
+    # Last 3 releases of any channel
+    for r in rels[:3]:
+        chosen.append(r["tagName"])
+    # Plus last 2 stable releases when releasing/promoting to stable
+    if channel == "stable":
+        stables = [r["tagName"] for r in rels if not r.get("isPrerelease")][:2]
+        for t in stables:
+            if t not in chosen:
+                chosen.append(t)
+    return chosen
+
+
+def cmd_fetch_bases(args: argparse.Namespace) -> int:
+    out_dir: Path = args.out
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tags = _pick_base_tags(args.repo, args.channel, exclude_tag=args.exclude_tag or "")
+    if not tags:
+        print("[INFO] No previous signed ommesh-fw releases found — first release will have no .mcfd deltas.")
+        return 0
+    print(f"[INFO] Fetching base .mcfw assets from {len(tags)} previous ommesh-fw release(s): {', '.join(tags)}")
+    for tag in tags:
+        _gh_download_retry(tag, "*.mcfw", out_dir / tag, repo=args.repo)
+    return 0
+
+
+# =============================================================================
+# 4. delta-report: PR / push forecast of .mcfd sizes vs latest dev & stable
+# =============================================================================
+def cmd_delta_report(args: argparse.Namespace) -> int:
+    rels = _list_signed_releases(args.repo, limit=30)
+    if not rels:
+        msg = "### Delta Report\n\n_No prior signed `ommesh-fw` GitHub Releases yet — delta sizes will be reported after the first release._\n"
+        print(msg)
+        if args.out_md:
+            args.out_md.write_text(msg, encoding="utf-8", newline="\n")
+        return 0
+
+    latest_any = rels[0]["tagName"]
+    latest_stable = next((r["tagName"] for r in rels if not r.get("isPrerelease")), None)
+    compare_tags = [latest_any]
+    if latest_stable and latest_stable != latest_any:
+        compare_tags.append(latest_stable)
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        base_map: dict[str, Path] = {}
+        for tag in compare_tags:
+            sub = td_p / tag
+            _gh_download_retry(tag, "*.mcfw", sub, repo=args.repo)
+            base_map[tag] = sub
+
+        # Compute raw patch + zlib/zopfli sizes in parallel
+        jobs_list = []
+        for board, cfg in toolchain.BOARDS.items():
+            ota_board = package_release.OTA_SIGN_BOARDS[board]
+            lora_limit = package_release.LORA_LIMIT_T096 if board in ("t096", "mesh-pocket") else package_release.LORA_LIMIT_DEFAULT
+            for role in cfg["roles"]:
+                new_bin = args.dist / f"{board}-{role}.bin"
+                if not new_bin.is_file():
+                    continue
+                for tag in compare_tags:
+                    matches = sorted(base_map[tag].glob(f"{ota_board}-{role}-*.mcfw"))
+                    if matches:
+                        jobs_list.append((f"{ota_board}-{role}", tag, matches[0], new_bin, lora_limit))
+
+        def _calc(target: str, tag: str, base_mcfw: Path, new_bin: Path, lora_limit: int):
+            _, base_img = ota_sign._open_mcfw(base_mcfw)
+            new_img = new_bin.read_bytes()
+            patch = ota_sign.bsdiff_diff(base_img, new_img)
+            zpatch = ota_sign.compress_zlib(patch, use_zopfli=not args.fast)
+            est_size = len(zpatch) + 220  # envelope + 36B base header
+            return target, tag, est_size, lora_limit
+
+        results = []
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            futs = [pool.submit(_calc, *j) for j in jobs_list]
+            for fut in as_completed(futs):
+                results.append(fut.result())
+
+        results.sort(key=lambda x: (x[0], x[1]))
+        lines = [
+            "### Forecast `.mcfd` Delta Sizes",
+            "",
+            "| Target | From Release | Est. `.mcfd` | LoRa Budget | Status |",
+            "|---|---|---:|---:|---|",
+        ]
+        for target, tag, est, lim in results:
+            ok = est <= lim
+            st = "OK" if ok else "OVER LORA LIMIT"
+            if not ok:
+                print(
+                    f"::warning title=Delta over LoRa limit::{target} from {tag} is {est / 1024:.1f} KiB "
+                    f"(limit {lim / 1024:.1f} KiB)"
+                )
+            lines.append(f"| `{target}` | `{tag}` | {est / 1024:.1f} KiB | {lim / 1024:.1f} KiB | {st} |")
+        lines.append("")
+        md = "\n".join(lines)
+        print(md)
+        if args.out_md:
+            args.out_md.write_text(md, encoding="utf-8", newline="\n")
+    return 0
+
+
+# =============================================================================
+# 5. promote: manual dev -> stable re-sign without rebuilding firmware
+# =============================================================================
+def cmd_promote(args: argparse.Namespace) -> int:
+    sign_cmd = [sys.executable, str(ROOT / "tools" / "ota_sign.py")]
+    root_fp, root_txt = package_release._fingerprint(sign_cmd, args.root_key, "MCFW_ROOT_KEY")
+    if not args.allow_any_root and args.expected_root and root_fp != args.expected_root.lower():
+        raise RuntimeError(f"Root key fingerprint mismatch: got {root_fp}, expected {args.expected_root.lower()}")
+
+    out_dir: Path = args.out
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        dev_dir = td_p / "dev"
+        base_dir = td_p / "bases"
+
+        if args.local_dev_dir:
+            shutil.copytree(args.local_dev_dir, dev_dir)
+        else:
+            dev_dir.mkdir(parents=True, exist_ok=True)
+            _gh_download_retry(args.tag, "*", dev_dir, repo=args.repo)
+
+        dev_mcfws = sorted(dev_dir.glob("*.mcfw"))
+        if not dev_mcfws:
+            raise FileNotFoundError(f"No .mcfw files found in dev release {args.tag}")
+
+        # Inspect dev manifest to extract exact counter and dev version
+        first_env, _ = ota_sign._open_mcfw(dev_mcfws[0])
+        counter = first_env.manifest.counter
+        dev_version = first_env.manifest.version
+        stable_version = args.version.strip() if args.version else re.sub(r"-dev\.\d+$", "", dev_version)
+        if not stable_version or stable_version == dev_version:
+            raise ValueError(
+                f"Stable version '{stable_version}' matches dev version '{dev_version}' — pass --version explicitly"
+            )
+        stable_tag = f"v{stable_version}-r{counter}"
+
+        # Re-sign every .mcfw for channel=stable with the exact same image bytes & counter
+        staged: list[Path] = []
+        root_txt_path = out_dir / "root.txt"
+        root_txt_path.write_text(root_txt, encoding="utf-8", newline="\n")
+        staged.append(root_txt_path)
+
+        promoted_map: dict[tuple[str, str], Path] = {}
+        for dev_mcfw in dev_mcfws:
+            env, _ = ota_sign._open_mcfw(dev_mcfw)
+            if env.manifest.counter != counter:
+                raise RuntimeError(f"Counter mismatch in {dev_mcfw.name}: {env.manifest.counter} != {counter}")
+            bname = ota_sign.BOARD_ID_TO_NAME[env.manifest.board]
+            rname = ota_sign.ROLE_ID_TO_NAME[env.manifest.role]
+            out_mcfw = out_dir / f"{bname}-{rname}-{stable_version}-r{counter}.mcfw"
+            subprocess.run(
+                [*sign_cmd, "promote", str(dev_mcfw),
+                 "--version", stable_version, "--channel", "stable",
+                 *package_release._key_args(args.root_key, "MCFW_ROOT_KEY"),
+                 "-o", str(out_mcfw)],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                [*sign_cmd, "verify", str(out_mcfw), "--root", root_fp],
+                check=True, capture_output=True, text=True,
+            )
+            promoted_map[(bname, rname)] = out_mcfw
+            staged.append(out_mcfw)
+
+        # Carry over unchanged factory files (.uf2, .zip, *-merged.bin, app .bin, installers, content.txt, compat.json)
+        for p in sorted(dev_dir.iterdir()):
+            if not p.is_file():
+                continue
+            if p.suffix in (".uf2", ".zip", ".bin") or p.name in ("content.txt", "compat.json"):
+                dst = out_dir / p.name
+                shutil.copy2(p, dst)
+                staged.append(dst)
+
+        # Fetch previous releases (last 3 + last 2 stable) and build .mcfd deltas
+        base_dirs: list[Path] = list(args.base_dir or [])
+        if not args.local_dev_dir and args.repo:
+            tags = _pick_base_tags(args.repo, "stable", exclude_tag=args.tag)
+            for t in tags:
+                _gh_download_retry(t, "*.mcfw", base_dir / t, repo=args.repo)
+            if base_dir.exists():
+                base_dirs.append(base_dir)
+
+        delta_jobs = []
+        delta_rows: dict[tuple[str, str], list[dict]] = {k: [] for k in promoted_map}
+        for (bname, rname), out_mcfw in sorted(promoted_map.items()):
+            lora_limit = package_release.LORA_LIMIT_T096 if bname in ("heltec-t096", "heltec-mesh-pocket") else package_release.LORA_LIMIT_DEFAULT
+            for base_lbl, base_path in package_release._find_base_files(base_dirs, bname, rname):
+                mcfd_path = out_dir / f"{bname}-{rname}-{stable_version}-r{counter}.from-{base_lbl}.mcfd"
+                delta_jobs.append(((bname, rname), base_lbl, base_path, out_mcfw, mcfd_path, lora_limit))
+
+        if delta_jobs:
+            with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+                futs = {
+                    pool.submit(
+                        package_release._build_one_delta,
+                        sign_cmd, base_lbl, base_path, out_mcfw, mcfd_path, root_fp, "", lora_limit,
+                    ): (key, mcfd_path)
+                    for (key, base_lbl, base_path, out_mcfw, mcfd_path, lora_limit) in delta_jobs
+                }
+                for fut in as_completed(futs):
+                    key, mcfd_path = futs[fut]
+                    delta_rows[key].append(fut.result())
+                    staged.append(mcfd_path)
+
+        # Write DELTAS.md & SHA256SUMS.txt
+        dlines = [
+            f"### Подписанные OTA-пакеты и дельты (`{stable_version}` `r{counter}`, канал `stable`)",
+            "",
+            f"- **Промоушен из dev-выпуска:** `{args.tag}` (`{dev_version}`, без пересборки байтов прошивки)",
+            f"- **Корневой ключ (`fw.root`):** `{root_fp}`",
+            "",
+            "| Цель | `.mcfw` | Дельты `.mcfd` |",
+            "|---|---:|---|",
+        ]
+        for (bname, rname), out_mcfw in sorted(promoted_map.items()):
+            dlist = sorted(delta_rows[(bname, rname)], key=lambda d: d["base"])
+            ds = "<br>".join(
+                f"`{d['base']}`: {d['size'] / 1024:.1f} KiB ({'OK LoRa' if d['fits_lora_auto'] else 'OVER LoRa limit'})"
+                for d in dlist
+            ) or "—"
+            dlines.append(f"| `{bname}-{rname}` | {out_mcfw.stat().st_size / 1024:.1f} KiB | {ds} |")
+        dlines.append("")
+        deltas_md = out_dir / "DELTAS.md"
+        deltas_md.write_text("\n".join(dlines), encoding="utf-8", newline="\n")
+        staged.append(deltas_md)
+
+        staged = sorted(set(staged), key=lambda p: p.name)
+        checksums = out_dir / "SHA256SUMS.txt"
+        checksums.write_text(
+            "\n".join(f"{_sha256_file(p)}  {p.name}" for p in staged) + "\n",
+            encoding="utf-8", newline="\n",
+        )
+
+        notes = [
+            f"## ommesh-fw `{stable_version}` (сборка `#{counter}`, `stable`)",
+            "",
+            f"Стабильный выпуск: побайтово идентичные образы из проверенного `dev`-выпуска `{args.tag}` (`{dev_version}`), "
+            f"переподписанные для канала `stable` под тем же номером сборки `#{counter}`. "
+            "Узлы на канале `dev` уже работают на этих же байтах и ничего не скачивают повторно.",
+            "",
+            f"- **Установка из браузера:** [fw.ommesh.ru](https://fw.ommesh.ru)",
+            f"- **Корневой ключ (`fw.root`):** `{root_fp}`",
+            f"- **Дата публикации:** {dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+            "",
+            deltas_md.read_text(encoding="utf-8"),
+        ]
+        if args.notes_out:
+            args.notes_out.parent.mkdir(parents=True, exist_ok=True)
+            args.notes_out.write_text("\n".join(notes), encoding="utf-8", newline="\n")
+
+        if args.github_output:
+            with Path(args.github_output).open("a", encoding="utf-8") as f:
+                f.write(f"stable_tag={stable_tag}\nstable_version={stable_version}\ncounter={counter}\n")
+
+        print(f"[OK] Promoted {args.tag} -> {stable_tag} ({len(promoted_map)} .mcfw + {len(delta_jobs)} .mcfd)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ommesh-fw CI release helper")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("content-build", help="Build deterministic content hashes (content.txt)")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--content-out", type=Path, default=None)
+    p.add_argument("--root", default="nw")
+    p.add_argument("--compare-repo", default="")
+    p.add_argument("--channel", choices=("dev", "stable"), default="dev")
+    p.add_argument("--allow-unchanged", action="store_true")
+    p.add_argument("--unchanged-out", type=Path, default=None)
+    p.add_argument("--no-cache", action="store_true")
+    p.add_argument("-j", "--jobs", type=int, default=min(6, os.cpu_count() or 2))
+
+    p = sub.add_parser("check-counter", help="Resolve & validate monotonic release counter")
+    p.add_argument("--repo", default="")
+    p.add_argument("--counter", default="")
+    p.add_argument("--min-default", type=int, default=1)
+    p.add_argument("--run-number", type=int, default=1)
+    p.add_argument("--github-output", default="")
+
+    p = sub.add_parser("fetch-bases", help="Download previous ommesh-fw .mcfw releases for delta generation")
+    p.add_argument("--repo", default="")
+    p.add_argument("--channel", choices=("dev", "stable"), default="dev")
+    p.add_argument("--exclude-tag", default="")
+    p.add_argument("--out", type=Path, required=True)
+
+    p = sub.add_parser("delta-report", help="Forecast .mcfd delta sizes against latest releases")
+    p.add_argument("--repo", default="")
+    p.add_argument("--dist", type=Path, default=ROOT / "dist")
+    p.add_argument("--out-md", type=Path, default=None)
+    p.add_argument("--fast", action="store_true", help="Use zlib level 9 instead of zopfli for faster PR forecast")
+    p.add_argument("-j", "--jobs", type=int, default=min(6, os.cpu_count() or 2))
+
+    p = sub.add_parser("promote", help="Manually promote a dev release to stable without rebuilding")
+    p.add_argument("--repo", default="")
+    p.add_argument("--tag", required=True)
+    p.add_argument("--version", default="")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--notes-out", type=Path, default=None)
+    p.add_argument("--root-key", type=Path, default=None)
+    p.add_argument("--expected-root", default=toolchain.DEFAULT_RELEASE_ROOT)
+    p.add_argument("--allow-any-root", action="store_true")
+    p.add_argument("--local-dev-dir", type=Path, default=None, help="Local dir instead of downloading from GitHub (testing)")
+    p.add_argument("--base-dir", type=Path, action="append", default=[])
+    p.add_argument("--github-output", default="")
+    p.add_argument("-j", "--jobs", type=int, default=min(6, os.cpu_count() or 2))
+
+    args = ap.parse_args()
+    handlers = {
+        "content-build": cmd_content_build,
+        "check-counter": cmd_check_counter,
+        "fetch-bases": cmd_fetch_bases,
+        "delta-report": cmd_delta_report,
+        "promote": cmd_promote,
+    }
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

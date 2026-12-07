@@ -148,7 +148,7 @@ static u8         g_fwf_sec[4096] __attribute__((aligned(4)));
 static const char k_om_host[]   = "nw.ommesh.ru";
 static const char k_hex_upper[] = "0123456789ABCDEF";
 static const char k_fw_brand[]  = "ommesh-fw";
-static const char k_fw_ver[]    = "ommesh-fw 1-rs";
+static const char k_fw_ver[]    = OMMESH_FW_VER_RS;
 
 static void wrt_tx_raw(const u8 *frame, u32 len) {
     i32 (*fn)(const u8 *, u32) = (i32 (*)(const u8 *, u32))mc_weak_ptr(hal_wifi_tx_raw);

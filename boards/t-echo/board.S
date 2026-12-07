@@ -83,3 +83,13 @@ board_init:
     bl      hal_radio_gpio_spi_init
     pop     {r4, pc}
     .size board_init, . - board_init
+
+    /* Embedded ~2.2 KiB pure-ASM QSPI OTA installer for UF2-flashed T-Echo boards
+     * whose 0xED000 page is empty (Adafruit UF2 stops at 0xEA000). */
+    .section .rodata.techo_installer, "a", %progbits
+    .align 4
+    .globl g_techo_inst_bin
+    .globl g_techo_inst_end
+g_techo_inst_bin:
+    .incbin "t-echo-installer.bin"
+g_techo_inst_end:

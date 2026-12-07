@@ -4,6 +4,7 @@ Supports all 3 architectures (ARM Thumb-2, RISC-V RV32IMAC, Xtensa ESP32-S3) and
 """
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -22,16 +23,47 @@ _CACHE_VERSION = "v1"
 _INC_RE = re.compile(r'^\s*(?:#\s*include|\.include|\.incbin)\s*["<]([^">]+)[">]', re.MULTILINE)
 
 _CACHE_LOCK = threading.Lock()
+_INSTALLER_LOCK = threading.Lock()
 _FILE_META_CACHE: dict[tuple[str, int, int], tuple[str, tuple[str, ...], bool, bool, bool]] = {}
 _TOOL_SIG_CACHE: dict[str, str] = {}
 _CACHE_STATS = {"hits": 0, "misses": 0}
 
 # Production root key fingerprint pinned by nw.ommesh.ru / meshcore-rs releases.
 DEFAULT_RELEASE_ROOT = "7da3cdc4aca52140a5e650646d58df737625536027bd16e78fa50f1b88a012ea"
+_VER_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
 
 
-def mcfw_defines(mcfw_counter: int | None = None, mcfw_root: str | None = None) -> list[str]:
-    """Build preprocessor -D flags for MCFW_COUNTER and compiled-in MCFW_ROOT."""
+def default_firmware_version() -> str:
+    """Read latest sequential version from compat.json (fallback '1')."""
+    p = ROOT / "compat.json"
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            vers = data.get("versions") or []
+            if vers:
+                return str(vers[-1]["version"])
+        except Exception:
+            pass
+    return "1"
+
+
+def resolve_mcfw_version(mcfw_version: str | None = None) -> str:
+    ver = (mcfw_version if mcfw_version is not None else os.environ.get("MCFW_VERSION", "")).strip()
+    if not ver:
+        ver = default_firmware_version()
+    if not _VER_RE.match(ver):
+        raise ValueError(f"Invalid MCFW_VERSION '{ver}': only [0-9A-Za-z.+-] allowed")
+    if len(f"ommesh-fw {ver}".encode("utf-8")) > 31:
+        raise ValueError(f"MCFW_VERSION '{ver}' too long: 'ommesh-fw {ver}' exceeds 31 bytes")
+    return ver
+
+
+def mcfw_defines(
+    mcfw_counter: int | None = None,
+    mcfw_root: str | None = None,
+    mcfw_version: str | None = None,
+) -> list[str]:
+    """Build preprocessor -D flags for MCFW_COUNTER, MCFW_VERSION_STR, and MCFW_ROOT."""
     if mcfw_counter is None:
         raw_ctr = os.environ.get("MCFW_COUNTER", "").strip()
         mcfw_counter = int(raw_ctr, 0) if raw_ctr else 0
@@ -45,7 +77,8 @@ def mcfw_defines(mcfw_counter: int | None = None, mcfw_root: str | None = None) 
     if mcfw_root.lower() in ("nw", "default", "ommesh"):
         mcfw_root = DEFAULT_RELEASE_ROOT
 
-    defs = [f"MCFW_COUNTER={mcfw_counter}"]
+    ver = resolve_mcfw_version(mcfw_version)
+    defs = [f"MCFW_COUNTER={mcfw_counter}", f'MCFW_VERSION_STR="{ver}"']
     if mcfw_root:
         raw = bytes.fromhex(mcfw_root)
         if len(raw) != 32:
@@ -390,6 +423,9 @@ _BUILD_COMMIT = None
 
 
 def _get_build_commit() -> str:
+    env_commit = os.environ.get("OMMESH_BUILD_COMMIT", "").strip()
+    if env_commit:
+        return env_commit
     global _BUILD_COMMIT
     if _BUILD_COMMIT is None:
         try:
@@ -406,7 +442,7 @@ def _get_build_commit() -> str:
 
 
 def assemble(arch: str, src: Path, obj: Path, defines=None):
-    inc_dirs = [ROOT / "include", src.parent]
+    inc_dirs = [ROOT / "include", src.parent, ROOT / "build" / "t-echo-installer"]
     inc = [f"-I{d}" for d in inc_dirs]
     def_list = [f'OMMESH_BUILD_COMMIT="{_get_build_commit()}"', *(defines or [])]
     if arch == "arm":
@@ -545,11 +581,13 @@ def size_elf(arch: str, elf: Path) -> str:
     return res.stdout.strip()
 
 
-def package_uf2(elf: Path, uf2_path: Path, bin_path: Path = None, zero_crc: bool = True):
+def package_uf2(elf: Path, uf2_path: Path, bin_path: Path = None, zero_crc: bool = True, dfu_zip_path: Path = None):
     uf2_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, ROOT / "tools" / "elf2uf2.py", elf, uf2_path]
     if bin_path:
         cmd += ["--bin", bin_path]
+    if dfu_zip_path:
+        cmd += ["--dfu-zip", dfu_zip_path]
     if zero_crc:
         cmd += ["--zero-crc"]
     run(cmd)
@@ -636,27 +674,33 @@ def build_installer(board: str, quiet: bool = False):
     inst_ld = ROOT / "boards" / board / "installer.ld"
     if not inst_src.exists() or not inst_ld.exists():
         return None
-    out_dir = ROOT / "build" / f"{board}-installer"
-    dist_dir = ROOT / "dist"
-    dist_dir.mkdir(parents=True, exist_ok=True)
-    obj = out_dir / "installer.o"
-    assemble("arm", inst_src, obj, defines=[f"TARGET_BOARD_{board.upper().replace('-', '_')}=1"])
-    elf = dist_dir / f"{board}-installer.elf"
-    link_elf("arm", [obj], elf, ld_script=inst_ld)
-    bin_path = dist_dir / f"{board}-installer.bin"
-    run([LLVM_OBJCOPY, "-O", "binary", elf, bin_path])
-    if not quiet:
-        print(f"[OK] {board}-installer (arm):")
-        print(size_elf("arm", elf))
-    return bin_path
+    with _INSTALLER_LOCK:
+        out_dir = ROOT / "build" / f"{board}-installer"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dist_dir = ROOT / "dist"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        obj = out_dir / "installer.o"
+        assemble("arm", inst_src, obj, defines=[f"TARGET_BOARD_{board.upper().replace('-', '_')}=1"])
+        elf = dist_dir / f"{board}-installer.elf"
+        link_elf("arm", [obj], elf, ld_script=inst_ld)
+        bin_path = dist_dir / f"{board}-installer.bin"
+        run([LLVM_OBJCOPY, "-O", "binary", elf, bin_path])
+        shutil.copy2(bin_path, out_dir / f"{board}-installer.bin")
+        if not quiet:
+            print(f"[OK] {board}-installer (arm):")
+            print(size_elf("arm", elf))
+        return bin_path
 
 
 def build_board(board: str, role: str, quiet: bool = False,
-                mcfw_counter: int | None = None, mcfw_root: str | None = None):
+                mcfw_counter: int | None = None, mcfw_root: str | None = None,
+                mcfw_version: str | None = None, dist_dir: Path | None = None):
     cfg = BOARDS[board]
     arch = cfg["arch"]
+    if board == "t-echo":
+        build_installer("t-echo", quiet=True)
     out_dir = ROOT / "build" / f"{board}-{role}"
-    dist_dir = ROOT / "dist"
+    dist_dir = Path(dist_dir) if dist_dir is not None else (ROOT / "dist")
     dist_dir.mkdir(parents=True, exist_ok=True)
 
     srcs = collect_board_sources(board, role)
@@ -665,8 +709,11 @@ def build_board(board: str, role: str, quiet: bool = False,
 
     role_macro = f"ROLE_{role.upper()}=1"
     board_macro = f"TARGET_BOARD_{board.upper().replace('-', '_')}=1"
-    rel_macros = mcfw_defines(mcfw_counter=mcfw_counter, mcfw_root=mcfw_root)
-    asm_rel_macros = [d[:-1] if d.startswith("MCFW_ROOT_W") and d.endswith("u") else d for d in rel_macros]
+    rel_macros = mcfw_defines(mcfw_counter=mcfw_counter, mcfw_root=mcfw_root, mcfw_version=mcfw_version)
+    asm_rel_macros = [
+        d[:-1] if d.startswith("MCFW_ROOT_W") and d.endswith("u") else d
+        for d in rel_macros
+    ]
     obj_root = out_dir / "obj"
     if obj_root.exists():
         shutil.rmtree(obj_root)
@@ -687,7 +734,8 @@ def build_board(board: str, role: str, quiet: bool = False,
     link_elf(arch, objs, elf, ld_script=ld_script)
 
     if cfg["pkg"] == "uf2":
-        package_uf2(elf, dist_dir / f"{board}-{role}.uf2", dist_dir / f"{board}-{role}.bin")
+        zip_path = (dist_dir / f"{board}-{role}.zip") if (board == "promicro" and role == "companion") else None
+        package_uf2(elf, dist_dir / f"{board}-{role}.uf2", dist_dir / f"{board}-{role}.bin", dfu_zip_path=zip_path)
     else:
         package_esp_bin(cfg["pkg"], elf, dist_dir / f"{board}-{role}.bin", cfg.get("flash_size", "4MB"))
 
@@ -704,10 +752,14 @@ def main():
     p_build = sub.add_parser("build", help="Build one or all board images")
     p_build.add_argument("--board", default="all", help="Board name or 'all'")
     p_build.add_argument("--role", default="all", help="repeater, companion, or 'all'")
+    p_build.add_argument("--version", default=None,
+                         help="Firmware version string (MCFW_VERSION, default env or compat.json)")
     p_build.add_argument("--counter", type=lambda s: int(s, 0), default=None,
                          help="Monotonic release build counter (MCFW_COUNTER, default env or 0)")
     p_build.add_argument("--root", default=None,
                          help="Compiled-in default root key fingerprint (64 hex or 'nw', default env or none)")
+    p_build.add_argument("--dist-dir", type=Path, default=None,
+                         help="Output directory for built .elf/.bin/.uf2 (default: dist/)")
     p_build.add_argument("--no-cache", action="store_true", help="Disable incremental .o object cache")
 
     p_qemu = sub.add_parser("qemu", help="Assemble, link and run a QEMU test ELF")
@@ -725,7 +777,8 @@ def main():
             roles = BOARDS[b]["roles"] if args.role == "all" else [args.role]
             for r in roles:
                 if r in BOARDS[b]["roles"]:
-                    build_board(b, r, mcfw_counter=args.counter, mcfw_root=args.root)
+                    build_board(b, r, mcfw_counter=args.counter, mcfw_root=args.root,
+                                mcfw_version=args.version, dist_dir=args.dist_dir)
         if args.board == "all":
             for inst_board in ("promicro", "t-echo"):
                 build_installer(inst_board)
