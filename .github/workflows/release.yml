@@ -59,10 +59,12 @@ jobs:
       channel: ${{ steps.meta.outputs.channel }}
     steps:
       - name: Enforce releases from main branch only
+        env:
+          GITHUB_REF_VAL: ${{ github.ref }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.ref }}" != "refs/heads/main" ]]; then
-            echo "::error::Releases must be triggered from main branch (got ${{ github.ref }})"
+          if [[ "$GITHUB_REF_VAL" != "refs/heads/main" ]]; then
+            echo "::error::Releases must be triggered from main branch (got $GITHUB_REF_VAL)"
             exit 1
           fi
 

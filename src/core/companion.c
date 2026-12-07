@@ -4,6 +4,8 @@
  * ============================================================================ */
 #include "mc_comp.h"
 
+u8 g_comp_cli_non_serial;
+
 static const char k_cmp_build[] = "2026-12-04";
 static const char k_cmp_fw[]    = OMMESH_FW_VER_RS;
 #if defined(TARGET_BOARD_PROMICRO)
@@ -320,11 +322,11 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         } else {
             put_cstr(w, "Error, must be 0,1, or 2");
         }
-    } else if (w->pos < w->cap && (r = mc_cli_radio_prefs(node, 1u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
+    } else if (w->pos < w->cap && (r = mc_cli_radio_prefs(node, (g_comp_cli_non_serial == 0u) ? 1u : 0u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
     } else if (w->pos < w->cap && (r = mc_cli_wifi_mqtt_cmd(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
-    } else if (w->pos < w->cap && (r = mc_cli_fw_ota_cmd(node, 1u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
+    } else if (w->pos < w->cap && (r = mc_cli_fw_ota_cmd(node, (g_comp_cli_non_serial == 0u) ? 1u : 0u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
     } else if (w->pos < w->cap && (r = mc_cli_gps_ext(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
@@ -772,8 +774,10 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (pin != 0u && (pin < 100000u || pin > 999999u)) {
             return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         }
-        g_comp_ble_pin   = pin;
-        g_comp_pin_dirty = 1u;
+        g_comp_ble_pin          = pin;
+        g_comp_pin_dirty        = 1u;
+        g_cli_prefs.ble_pin     = pin;
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
     }
 
@@ -1200,6 +1204,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         g_comp_conn_cnt    = 0u;
         g_comp_ch_inited   = 0u;
         mc_companion_init_channels();
+        g_cli_prefs.erase_req = 1u;
         node->flags |= NODE_FLAG_REBOOT;
         return finish_ok(out_frame, &w);
 

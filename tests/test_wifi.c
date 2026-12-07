@@ -1023,6 +1023,84 @@ static void test_wifi_apps(void) {
         CHECK_EQ(tx_frm[24 + 8 + 8], 0u, "GM2 KeyLength == 0");
         t_pass("WPA2 EAPOL_M3 DEAUTH Recovery + Group Key Rekey GM2 (0x0302)");
     }
+
+    /* 8. Security Regressions: C1 (TCP ip_tot overflow), C2 (Zero-PTK M3/M4), C2a (plaintext on WPA2), H10 (CCMP replay) */
+    {
+        /* C1: IP total length = 0xFFFF inside a 60B Ethernet TCP segment MUST be rejected without overflow */
+        static u8 c1_srv[NET_STATE_SIZE] ALIGN4;
+        static u8 c1_cli[NET_STATE_SIZE] ALIGN4;
+        static u8 c1_eth_a[128] ALIGN4, c1_eth_b[128] ALIGN4;
+        static u8 c1_app[64] ALIGN4;
+        const u8 m_srv[6] = { 0x02,0x10,0x20,0x30,0x40,0x50 };
+        const u8 m_cli[6] = { 0x02,0x10,0x20,0x30,0x40,0x51 };
+        u32 tl = 0, al = 0, ask = 0;
+        mc_net_init(c1_srv, m_srv, 1);
+        mc_net_init(c1_cli, m_cli, 0);
+        wr_le32(c1_cli + NET_OFF_IP, 0x0204A8C0u);
+        mc_net_arp_update(c1_srv, 0x0204A8C0u, m_cli);
+        mc_net_arp_update(c1_cli, 0x0104A8C0u, m_srv);
+        mc_tcp_listen(c1_srv, 5000, TCP_ROLE_COMPANION);
+        i32 csk = mc_tcp_connect(c1_cli, 0x0104A8C0u, 5000, TCP_ROLE_COMPANION, c1_eth_a, &tl);
+        mc_net_rx_eth(c1_srv, c1_eth_a, tl, 100, c1_eth_b, &tl, c1_app, &al, &ask);
+        mc_net_rx_eth(c1_cli, c1_eth_b, tl, 110, c1_eth_a, &tl, c1_app, &al, &ask);
+        mc_net_rx_eth(c1_srv, c1_eth_a, tl, 120, c1_eth_b, &tl, c1_app, &al, &ask);
+        /* Build valid 6-byte TCP data frame, then tamper IP Total Length to 0xFFFF */
+        u32 dlen = mc_tcp_send(c1_cli, (u32)csk, (const u8 *)"ATTACK", 6, c1_eth_a);
+        c1_eth_a[16] = 0xFF; c1_eth_a[17] = 0xFF;
+        memset(c1_app, 0xA5, sizeof(c1_app));
+        i32 cev = mc_net_rx_eth(c1_srv, c1_eth_a, dlen, 130, c1_eth_b, &tl, c1_app, &al, &ask);
+        CHECK_EQ((u32)cev, 0u, "C1: ip_tot=0xFFFF dropped");
+        CHECK_EQ(al, 0u, "C1: app_len == 0");
+        CHECK_EQ(c1_app[0], 0xA5u, "C1: app_buf untouched");
+
+        /* C2: Zero-PTK M3 bypass on STA (in EAPOL_M1) and M4 bypass on AP (before M2) MUST be rejected */
+        static u8 z_sta[WIFI_STATE_SIZE] ALIGN4, z_ap[WIFI_STATE_SIZE] ALIGN4;
+        static u8 z_frm[256] ALIGN4, z_tx[256] ALIGN4, z_eth[256] ALIGN4;
+        const u8 z_smac[6] = { 0x02,0x22,0x33,0x44,0x55,0x66 };
+        const u8 z_amac[6] = { 0x02,0x77,0x88,0x99,0xAA,0xBB };
+        mc_wifi_init(z_sta, z_smac, WIFI_MODE_STA, (const u8 *)"SecAP", 5, (const u8 *)"password123", 11);
+        mc_wifi_init(z_ap,  z_amac, WIFI_MODE_AP,  (const u8 *)"SecAP", 5, (const u8 *)"password123", 11);
+        memcpy(z_sta + WIFI_OFF_BSSID, z_amac, 6);
+        z_sta[WIFI_OFF_STATE] = WIFI_ST_EAPOL_M1;
+        memcpy(z_ap + WIFI_OFF_PEER_MAC, z_smac, 6);
+        z_ap[WIFI_OFF_FLAGS] |= WIFI_FLG_AP_CLI_ASSOC;
+        /* Forged M3 signed with all-zero PTK sent directly to STA in EAPOL_M1 */
+        u32 fm3 = mc_wifi_build_eapol(z_ap, 3, z_frm);
+        u32 ztxl = 0, zethl = 0;
+        CHECK_EQ((u32)mc_wifi_handle_rx(z_sta, z_frm, fm3, z_tx, &ztxl, z_eth, &zethl), 0u, "C2: STA zero-PTK M3 rejected");
+        CHECK_EQ(z_sta[WIFI_OFF_FLAGS] & WIFI_FLG_PTK_VALID, 0u, "C2: STA PTK still invalid");
+        /* Forged M4 signed with all-zero PTK sent directly to AP before M2 */
+        u32 fm4 = mc_wifi_build_eapol(z_sta, 4, z_frm);
+        CHECK_EQ((u32)mc_wifi_handle_rx(z_ap, z_frm, fm4, z_tx, &ztxl, z_eth, &zethl), 0u, "C2: AP zero-PTK M4 rejected");
+        CHECK_EQ(z_ap[WIFI_OFF_FLAGS] & WIFI_FLG_AP_CLI_AUTH, 0u, "C2: AP client still unauth");
+
+        /* C2a + H10: After real handshake, plaintext data MUST be rejected, and CCMP replay MUST be rejected */
+        u32 rm1 = mc_wifi_build_eapol(z_ap, 1, z_frm);
+        mc_wifi_handle_rx(z_sta, z_frm, rm1, z_tx, &ztxl, z_eth, &zethl); /* M1 -> M2 */
+        mc_wifi_handle_rx(z_ap,  z_tx,  ztxl, z_frm, &ztxl, z_eth, &zethl); /* M2 -> M3 */
+        mc_wifi_handle_rx(z_sta, z_frm, ztxl, z_tx, &ztxl, z_eth, &zethl); /* M3 -> M4 */
+        mc_wifi_handle_rx(z_ap,  z_tx,  ztxl, z_frm, &ztxl, z_eth, &zethl); /* M4 -> AUTH */
+        CHECK((z_ap[WIFI_OFF_FLAGS] & WIFI_FLG_AP_CLI_AUTH) != 0u, "C2: real handshake succeeds");
+
+        /* Plaintext IPv4 Data frame (no Protected bit) to WPA2 AP MUST be rejected */
+        u8 plain802[64];
+        memset(plain802, 0, sizeof(plain802));
+        plain802[0] = WLAN_FC_TYPE_DATA; plain802[1] = WLAN_FC1_TODS;
+        memcpy(plain802 + 4, z_amac, 6); memcpy(plain802 + 10, z_smac, 6); memcpy(plain802 + 16, z_amac, 6);
+        const u8 llc_ip[8] = { 0xAA,0xAA,0x03,0x00,0x00,0x00,0x08,0x00 };
+        memcpy(plain802 + 24, llc_ip, 8);
+        CHECK_EQ((u32)mc_wifi_handle_rx(z_ap, plain802, 48, z_tx, &ztxl, z_eth, &zethl), 0u, "C2a: plaintext IPv4 on WPA2 rejected");
+
+        /* CCMP replay: 1st delivery succeeds, 2nd identical frame (same PN) MUST be rejected */
+        u8 eth_d[42];
+        memcpy(eth_d, z_amac, 6); memcpy(eth_d + 6, z_smac, 6);
+        eth_d[12] = 0x08; eth_d[13] = 0x00;
+        memcpy(eth_d + 14, "CCMP-REPLAY-TEST-0123456789!", 28);
+        u32 enc_l = mc_wifi_wrap_data(z_sta, eth_d, 42, z_frm, sizeof(z_frm));
+        CHECK_EQ((u32)mc_wifi_handle_rx(z_ap, z_frm, enc_l, z_tx, &ztxl, z_eth, &zethl), 1u, "H10: 1st CCMP accepted");
+        CHECK_EQ((u32)mc_wifi_handle_rx(z_ap, z_frm, enc_l, z_tx, &ztxl, z_eth, &zethl), 0u, "H10: CCMP replay rejected");
+        t_pass("Security Regressions: C1 (TCP OOB) + C2 (Zero-PTK) + C2a (Plaintext) + H10 (CCMP Replay)");
+    }
 }
 
 int test_main(void) {

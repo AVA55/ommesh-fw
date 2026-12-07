@@ -357,6 +357,8 @@ def cmd_promote(args: argparse.Namespace) -> int:
             raise ValueError(
                 f"Stable version '{stable_version}' matches dev version '{dev_version}' — pass --version explicitly"
             )
+        if not re.match(r"^[A-Za-z0-9._+-]{1,31}$", stable_version):
+            raise ValueError(f"Invalid stable version: '{stable_version}'")
         stable_tag = stable_version if re.match(r"^[SR]?\d+$", stable_version) else f"v{stable_version}-r{counter}"
 
         # Re-sign every .mcfw for channel=stable with the exact same image bytes & counter
@@ -367,6 +369,11 @@ def cmd_promote(args: argparse.Namespace) -> int:
 
         promoted_map: dict[tuple[str, str], Path] = {}
         for dev_mcfw in dev_mcfws:
+            # M4: Verify incoming dev .mcfw signature against expected root BEFORE re-signing!
+            subprocess.run(
+                [*sign_cmd, "verify", str(dev_mcfw), "--root", root_fp],
+                check=True, capture_output=True, text=True,
+            )
             env, _ = ota_sign._open_mcfw(dev_mcfw)
             if env.manifest.counter != counter:
                 raise RuntimeError(f"Counter mismatch in {dev_mcfw.name}: {env.manifest.counter} != {counter}")

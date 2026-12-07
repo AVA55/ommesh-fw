@@ -190,7 +190,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     g_rptr_wifi_en      = 1u;
     g_rptr_mqtt_brokers = 0x08u;
 
-    i32 prefs_len = mc_storage_load_pair_safe(fl, data_base + 0x2000u, data_base + 0x3000u, scratch_4k, 3072u);
+    i32 prefs_len = mc_storage_load_pair_safe(fl, data_base + 0x2000u, data_base + 0x3000u, scratch_4k, 3584u);
     if (prefs_len > 0) {
         scratch_4k[prefs_len] = 0u;
         u8 *cur = scratch_4k;
@@ -478,7 +478,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     }
 
     /* 5. Blob::Regions (+0xA000 / +0xB000): meshcore-rs text RegionMap */
-    i32 reg_len = mc_storage_load_pair_safe(fl, data_base + 0xA000u, data_base + 0xB000u, scratch_4k, 3072u);
+    i32 reg_len = mc_storage_load_pair_safe(fl, data_base + 0xA000u, data_base + 0xB000u, scratch_4k, 3584u);
     if (reg_len > 0) {
         mc_cli_region_deserialize(scratch_4k, (u32)reg_len);
     }
@@ -490,7 +490,10 @@ static void kv_str(u8 *out, u32 cap, u32 *pos, const char *k, const char *v) {
     if (!v || !v[0]) return;
     mc_buf_puts(out, cap, pos, k);
     mc_buf_putc(out, cap, pos, '=');
-    mc_buf_puts(out, cap, pos, v);
+    /* M19: strip CR/LF so arbitrary string values cannot inject key=value lines */
+    for (; *v; v++) {
+        if (*v != '\r' && *v != '\n') mc_buf_putc(out, cap, pos, (u8)*v);
+    }
     mc_buf_putc(out, cap, pos, '\n');
 }
 
@@ -567,20 +570,21 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
 
-    /* Radio */
+    /* Radio (M18: never persist temporary tempradio parameters to flash!) */
+    const RadioParams *rp = (cp->temp_radio_state == 2u) ? &cp->saved_radio : &node->radio;
     u32 freq_rem = 0u;
-    u32 freq_mhz = mc_udivmod32(node->radio.freq_hz, 1000000u, &freq_rem);
+    u32 freq_mhz = mc_udivmod32(rp->freq_hz, 1000000u, &freq_rem);
     mc_buf_puts(scratch_4k, cap, &pos, "freq=");
     mc_buf_put_u32(scratch_4k, cap, &pos, freq_mhz);
     mc_buf_putc(scratch_4k, cap, &pos, '.');
     mc_buf_put_3dig(scratch_4k, cap, &pos, mc_udiv32(freq_rem, 1000u));
     mc_buf_putc(scratch_4k, cap, &pos, '\n');
 
-    kv_fixed(scratch_4k, cap, &pos, "bw", node->radio.bw_hz, 1000u);
-    kv_u32(scratch_4k, cap, &pos, "sf", node->radio.sf);
-    kv_u32(scratch_4k, cap, &pos, "cr", node->radio.cr);
-    kv_i32(scratch_4k, cap, &pos, "tx", (i32)node->radio.tx_power);
-    kv_u32(scratch_4k, cap, &pos, "rxgain", (node->radio.flags & 1u) ? 1u : 0u);
+    kv_fixed(scratch_4k, cap, &pos, "bw", rp->bw_hz, 1000u);
+    kv_u32(scratch_4k, cap, &pos, "sf", rp->sf);
+    kv_u32(scratch_4k, cap, &pos, "cr", rp->cr);
+    kv_i32(scratch_4k, cap, &pos, "tx", (i32)rp->tx_power);
+    kv_u32(scratch_4k, cap, &pos, "rxgain", (rp->flags & 1u) ? 1u : 0u);
     kv_u32(scratch_4k, cap, &pos, "fem_rxgain", cp->fem_rxgain);
     kv_u32(scratch_4k, cap, &pos, "fem_txgain", cp->fem_txgain);
 

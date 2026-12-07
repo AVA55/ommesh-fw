@@ -793,7 +793,10 @@ u32 mc_cli_tempradio_tick(NodeState *node, u32 now_ms) {
         node->radio.preamble_len = (cp->temp_radio_sf <= 8u) ? 32u : 16u;
         node->flags           |= NODE_FLAG_RADIO_DIRTY;
 
-        u32 dur_ms = (u32)cp->temp_radio_mins * 60000u;
+        /* M18: clamp mins <= 35000 so dur_ms fits in signed i32 (< 2^31 ms) */
+        u32 mins = cp->temp_radio_mins;
+        if (mins > 35000u) mins = 35000u;
+        u32 dur_ms = mins * 60000u;
         cp->temp_radio_deadline_ms = now_ms + dur_ms;
         cp->temp_radio_state       = 2u;
         return 1u; /* applied */

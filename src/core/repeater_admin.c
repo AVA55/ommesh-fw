@@ -26,14 +26,15 @@ u32 mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_
     for (u32 i = 0u; i < cnt; i++) {
         AdminAclEntry *e = &g_rptr_admin_acl[i];
         if (memcmp(e->pub32, pub32, MC_PUB_KEY_SIZE) == 0) {
-            /* #4014: shared login must not downgrade/overwrite saved entry */
+            /* #4014: shared login must not downgrade/overwrite saved entry;
+             * H5: never lower last_ts on re-login/upsert (prevents replay window). */
             if (shared_login && e->perm != 0u && e->shared_login == 0u) {
-                e->last_ts = last_ts;
+                if (last_ts > e->last_ts) e->last_ts = last_ts;
                 return 1u;
             }
             e->perm         = perm;
             e->shared_login = (u8)shared_login;
-            e->last_ts      = last_ts;
+            if (last_ts > e->last_ts) e->last_ts = last_ts;
             return 1u;
         }
     }
@@ -204,7 +205,22 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
         return 0u;
     }
 
-    if (!mc_repeater_acl_upsert_ex(&pkt->payload[1], perm, 0u, shared_login)) {
+    /* H5: reject replayed login packets (non-increasing timestamp for existing peer) */
+    u32 login_ts = mc_rd_le32(&plain[0]);
+    {
+        u32 acnt = g_rptr_admin_cnt;
+        if (acnt > 16u) acnt = 16u;
+        for (u32 i = 0u; i < acnt; i++) {
+            if (memcmp(g_rptr_admin_acl[i].pub32, &pkt->payload[1], MC_PUB_KEY_SIZE) == 0) {
+                if (g_rptr_admin_acl[i].last_ts != 0u && login_ts <= g_rptr_admin_acl[i].last_ts) {
+                    return 0u;
+                }
+                break;
+            }
+        }
+    }
+
+    if (!mc_repeater_acl_upsert_ex(&pkt->payload[1], perm, login_ts, shared_login)) {
         return 0u;
     }
     if (!shared_login && mc_acl_add) {
@@ -259,7 +275,7 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
     }
 
     u32 sender_ts = mc_rd_le32(&plain[0]);
-    if (sender_ts < acl->last_ts) {
+    if (sender_ts == 0u || sender_ts <= acl->last_ts) {
         return 1u; /* replay -> ignore */
     }
     acl->last_ts        = sender_ts;
@@ -286,9 +302,11 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
     }
 
     u8 reply[160];
-    g_rptr_cli_sender_ts = sender_ts;
+    g_rptr_cli_non_serial = 1u;
+    g_rptr_cli_sender_ts  = sender_ts;
     u32 rlen = mc_repeater_cli(node, &plain[5], text_len, &reply[5], 135u);
-    g_rptr_cli_sender_ts = 0u;
+    g_rptr_cli_sender_ts  = 0u;
+    g_rptr_cli_non_serial = 0u;
 
     if (rlen > 0u && out_reply_pkt) {
         u32 rts = node->rtc_sec;
@@ -507,12 +525,29 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
             !mc_ota_dispatch_active) {
             return 0u;
         }
-        u32 n = mc_ota_dispatch_active(req_type, &plain[5], (u32)dec_len - 5u, &reply[4], 140u);
-        if (n == 0u) {
-            out_reply_pkt->payload_len = 0u;
-            return 1u;
+        /* H1/H2: Over LoRa, unsigned OTA is never allowed ("none over LoRa");
+         * require a pinned root key before opening or committing an OTA session. */
+        if ((req_type == REQ_TYPE_OTA_BEGIN || req_type == REQ_TYPE_OTA_COMMIT) &&
+            g_rptr_ota_policy.root_cnt == 0u) {
+            reply[4] = (u8)OTA_ERR_UNSIGNED;
+            rlen = 5u;
+        } else {
+            const u8 *ota_in = &plain[5];
+            u32 ota_in_len = (u32)dec_len - 5u;
+            u8 safe_commit = 0u;
+            if (req_type == REQ_TYPE_OTA_COMMIT) {
+                /* H1: remote LoRa peers cannot request OTA_COMMIT_ALLOW_NO_ROLLBACK */
+                safe_commit = (ota_in_len > 0u) ? (u8)(ota_in[0] & (u8)~OTA_COMMIT_ALLOW_NO_ROLLBACK) : 0u;
+                ota_in = &safe_commit;
+                ota_in_len = (ota_in_len > 0u) ? 1u : 0u;
+            }
+            u32 n = mc_ota_dispatch_active(req_type, ota_in, ota_in_len, &reply[4], 140u);
+            if (n == 0u) {
+                out_reply_pkt->payload_len = 0u;
+                return 1u;
+            }
+            rlen = 4u + n;
         }
-        rlen = 4u + n;
     } else {
         return 0u;
     }

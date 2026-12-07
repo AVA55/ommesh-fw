@@ -823,7 +823,9 @@ static void rep_dispatch_bin_frame(u32 plen, u32 now_ms) {
         }
     }
     if (g_rptr_reply_link != 0u && op >= 0x20u && op <= 0x7Eu) {
+        g_rptr_cli_non_serial = 1u;
         u32 n = mc_repeater_cli(&g_node_state, body, plen, g_frm_out + 3, 238u);
+        g_rptr_cli_non_serial = 0u;
         if (n > 0u) {
             g_frm_out[3 + n] = '\r';
             g_frm_out[4 + n] = '\n';
@@ -921,7 +923,11 @@ static u32 rep_poll_ble(u32 now_ms) {
             while (n > 0u && (g_ble_rx_frame[n - 1u] == '\r' || g_ble_rx_frame[n - 1u] == '\n')) n--;
             if (n == 0u) continue;
             u32 rn = mc_wifi_rt_cli(g_ble_rx_frame, n, now_ms, g_ble_tx_frame, 256u);
-            if (rn == 0u) rn = mc_repeater_cli(&g_node_state, g_ble_rx_frame, n, g_ble_tx_frame, 256u);
+            if (rn == 0u) {
+                g_rptr_cli_non_serial = 1u;
+                rn = mc_repeater_cli(&g_node_state, g_ble_rx_frame, n, g_ble_tx_frame, 256u);
+                g_rptr_cli_non_serial = 0u;
+            }
             if (rn > 0u) hal_ble_send_frame(g_ble_tx_frame, rn);
         }
     }
@@ -1248,16 +1254,10 @@ static void rep_poll_radio_rx(u32 now_ms) {
             mc_room_ack(g_room_state, mc_rd_le32(g_pkt.payload));
         } else if (pt == MC_PT_ANON_REQ || pt == MC_PT_REQ) {
             if (mc_pass_throttle_check(&g_node_state, now_ms, 0u) == 0u) return;
-        } else if (pt == MC_PT_RAW_CUSTOM && g_pkt.payload_len > 0u) {
-            u8 op = g_pkt.payload[0];
-            if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
-                rep_set_ota_src("LoRa");
-                mc_ota_handle_req(g_ota_sess, op, g_pkt.payload + 1,
-                                  (u32)g_pkt.payload_len - 1u, g_frm_out, 256u);
-                if (mc_rd_le32(g_ota_sess + 12u) != 0u) rep_ota_plan_and_backoff();
-                return;
-            }
-            if (g_pkt.payload_len >= 3u && g_pkt.payload[0] == 'R' && g_pkt.payload[1] == 'M') {
+        } else if (pt == MC_PT_RAW_CUSTOM && g_pkt.payload_len >= 3u) {
+            /* H1: Raw unauthenticated LoRa OTA is disabled; OTA over LoRa requires
+             * authenticated ADMIN MC_PT_REQ (with pinned root) or signed fwpull. */
+            if (g_pkt.payload[0] == 'R' && g_pkt.payload[1] == 'M') {
                 if (mc_room_handle_post(g_room_state, g_node_state.pub_key, g_node_state.rtc_sec,
                                         g_pkt.payload + 2, (u32)g_pkt.payload_len - 2u) != 0u) {
                     mc_room_push_next(g_room_state, 0u, g_frm_out, 256u);

@@ -772,6 +772,29 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
  * Binary Frame Dispatcher (USB / ARM BLE NUS)
  *   g_frm_in[0..plen+3): '<', len_lo, len_hi, body[0..plen-1]
  * ============================================================================ */
+static void comp_factory_erase_flash(void) {
+    if (g_cli_prefs.erase_req == 0u) return;
+    g_cli_prefs.erase_req = 0u;
+#if defined(ARCH_ARM)
+    if (g_nrf_sim_flash_ptr != 0u) return;
+    if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
+        mc_repeater_erase_storage((const FlashOps *)g_app_flash_ops, g_comp_mcrs_base);
+    }
+    _app_fl_erase(NULL, BLE_BONDS_FLASH_A, OTA_SECTOR_SIZE);
+    _app_fl_erase(NULL, BLE_BONDS_FLASH_B, OTA_SECTOR_SIZE);
+#else
+    if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u) return;
+    u32 lim = (g_esp_comp_size < 0x10000u) ? g_esp_comp_size : 0x10000u;
+    for (u32 off = 0u; off + 0x1000u <= lim; off += 0x1000u) {
+#if defined(ARCH_RV32)
+        ((i32 (*)(void *, u32))(void *)g_esp_flash_ops.erase)(g_esp_flash_ops.ctx, g_esp_comp_base + off);
+#else
+        g_esp_flash_ops.erase(g_esp_flash_ops.ctx, g_esp_comp_base + off, 0x1000u);
+#endif
+    }
+#endif
+}
+
 static void comp_dispatch_frame(u32 plen, u32 now_ms) {
     if (plen == 0u) return;
     comp_flush_pending_tx();
@@ -859,7 +882,13 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 #endif
 
     /* 3. Standard Companion v14 (+ MCRS v3 on ARM) */
+#if defined(ARCH_ARM)
+    g_comp_cli_non_serial = (g_comp_reply_link != 0u) ? 1u : 0u;
+#else
+    g_comp_cli_non_serial = 0u;
+#endif
     u32 out_len = mc_companion_handle_frame(&g_node_state, g_frm_in, plen + 3u, g_frm_out, 260u);
+    g_comp_cli_non_serial = 0u;
     if (out_len > 0u) {
         comp_send_reply(g_frm_out, out_len);
         comp_sync_ble_cfg();
@@ -908,6 +937,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 #endif
         }
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
+            comp_factory_erase_flash();
             hal_delay_ms(50u);
             hal_reboot();
         }
@@ -992,7 +1022,9 @@ static void comp_poll_ble(u32 now_ms) {
             g_frm_in[1] = (u8)(plen & 0xFFu);
             g_frm_in[2] = (u8)(plen >> 8);
             memcpy(g_frm_in + 3, g_ble_rx_frame, plen);
+            g_comp_cli_non_serial = 1u;
             u32 n = mc_companion_handle_frame(&g_node_state, g_frm_in, plen + 3u, g_frm_out, 260u);
+            g_comp_cli_non_serial = 0u;
             if (n >= 4u) hal_ble_send_frame(g_frm_out + 3, n - 3u);
             comp_sync_ble_cfg();
             comp_flush_pending_tx();
@@ -1221,24 +1253,6 @@ static void comp_poll_radio_rx(u32 now_ms) {
             mc_room_handle_post(g_room, g_node_state.pub_key, g_node_state.rtc_sec,
                                 g_pkt.payload, g_pkt.payload_len);
 #endif
-        } else if (ptype == MC_PT_RAW_CUSTOM && g_pkt.payload_len > 0u) {
-            u8 op = g_pkt.payload[0];
-            if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
-                comp_set_ota_src("LoRa");
-                g_frm_out[3] = op;
-                u32 rn = mc_ota_handle_req(g_ota_sess, op, g_pkt.payload + 1,
-                                           (u32)g_pkt.payload_len - 1u, g_frm_out + 4, 255u);
-                if (rn > 0u) comp_wrap_and_reply(rn + 1u);
-#if defined(ARCH_RV32)
-                if (mc_rd_le32(g_ota_sess + 12u) != 0u) {
-                    mc_fwpull_next_backoff_ms(0u, 200u);
-                    mc_inplace_build_plan(g_app_ota_slot, 4096u, g_app_ota_slot, 4096u, 4096u,
-                                          g_inplace_plan, INPLACE_PLAN_CAP);
-                }
-#endif
-                ui_dirty = 1u;
-                consumed = 1u;
-            }
         }
     }
 #endif
@@ -1960,6 +1974,7 @@ void app_main(void) {
         }
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
+            comp_factory_erase_flash();
 #if defined(ARCH_ARM)
             sd_ble_stop();
             hal_reboot();

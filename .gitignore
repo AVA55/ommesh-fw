@@ -11,3 +11,7 @@ backups/
 __pycache__/
 _smoke_tmp/
 _xt_check*/
+*.key
+*.pem
+.env
+.env.*

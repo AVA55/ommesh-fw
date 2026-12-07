@@ -584,7 +584,7 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
 
     /* 29. get acl (serial-only!) */
     if (mc_str_eq(cmd, cmd_len, "get acl")) {
-        if (g_rptr_cli_sender_ts != 0u) {
+        if (g_rptr_cli_non_serial != 0u || g_rptr_cli_sender_ts != 0u) {
             mc_buf_puts(resp, resp_cap, &pos, "Unknown command");
             return pos;
         }

@@ -38,6 +38,8 @@ extern u32  mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts);
 extern u32  mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_login);
 extern u32  mc_mesh_route_rx(void *node, void *pkt);
 extern u32  mc_repeater_cli(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+extern u8   g_rptr_cli_non_serial;
+extern u8   g_comp_cli_non_serial;
 extern void mc_telem_sub_reset(void);
 extern u32  mc_telem_push_check(void *node, const u8 *lpp_buf, u32 lpp_len,
                                 u8 *out_pub32, u8 *out_resp, u32 out_cap);
@@ -2329,6 +2331,113 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
     t_pass("mesh_lora_fwpull_companion_and_repeater");
 }
 
+/* ============================================================================
+ * TEST 17: Security Regressions (H3/H4 serial-only BLE, H5 admin replay, H6 ts==0)
+ * ============================================================================ */
+static void test_17_security_regressions(void) {
+    /* H4: Non-serial (BLE) repeater CLI MUST NOT execute get prv.key, set prv.key, erase, get acl */
+    g_rptr_cli_non_serial = 1u;
+    u32 n = mc_repeater_cli(t_node_r, (const u8 *)"get prv.key", 11u, t_out, 160u);
+    CHECK(n >= 2u && memcmp(t_out, "??", 2) == 0, "h4_ble_get_prv_denied");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"erase", 5u, t_out, 160u);
+    CHECK(n >= 7u && memcmp(t_out, "Unknown", 7) == 0, "h4_ble_erase_denied");
+    n = mc_repeater_cli(t_node_r, (const u8 *)"get acl", 7u, t_out, 160u);
+    CHECK(n >= 7u && memcmp(t_out, "Unknown", 7) == 0, "h4_ble_get_acl_denied");
+    g_rptr_cli_non_serial = 0u;
+
+    /* H3: Non-serial (BLE) companion CLI MUST NOT unpin fw.root or read wifi.pwd */
+    {
+        u8 cmd[96];
+        cmd[0] = CMD_RUN_CLI_COMMAND;
+        memcpy(cmd + 1, "set fw.root 1111111111111111111111111111111111111111111111111111111111111111", 76);
+        send_cmd(t_node_a, cmd, 77u); /* serial=1 pins root */
+        CHECK(t_out[3] == RESP_CODE_CLI_REPLY && memcmp(t_out + 4, "OK", 2) == 0, "h3_pin_root_serial");
+
+        g_comp_cli_non_serial = 1u;
+        memcpy(cmd + 1, "set fw.root off", 15);
+        send_cmd(t_node_a, cmd, 16u);
+        CHECK(t_out[3] == RESP_CODE_CLI_REPLY && memcmp(t_out + 4, "Error", 5) == 0, "h3_ble_unpin_denied");
+        memcpy(cmd + 1, "get wifi.pwd", 12);
+        send_cmd(t_node_a, cmd, 13u);
+        CHECK(t_out[3] == RESP_CODE_CLI_REPLY && memcmp(t_out + 4, "Error", 5) == 0, "h3_ble_wifi_pwd_denied");
+        g_comp_cli_non_serial = 0u;
+
+        /* Clean up pinned root via serial */
+        memcpy(cmd + 1, "set fw.root off", 15);
+        send_cmd(t_node_a, cmd, 16u);
+        CHECK(t_out[3] == RESP_CODE_CLI_REPLY && memcmp(t_out + 4, "OK", 2) == 0, "h3_unpin_serial_ok");
+    }
+
+    /* H5 + H6: Radio admin replay (same ts / after re-login) & ts==0 escalation MUST be rejected */
+    {
+        memset(g_rptr_admin_acl, 0, 16 * 40);
+        g_rptr_admin_cnt = 0;
+        strcpy((char *)(t_node_r + NODE_OFF_ADMIN_PASS), "adminsec");
+        u8 shared_a[32], plain[40];
+        CHECK_EQ(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, shared_a), 1u, "h5_ecdh");
+
+        /* Login #1 at ts=1000 */
+        wr_le32(plain, 1000u);
+        memcpy(plain + 4, "adminsec", 9);
+        memset(t_pkt1, 0, sizeof(t_pkt1));
+        t_pkt1[PKT_OFF_HEADER] = (MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT;
+        t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+        memcpy(t_pkt1 + PKT_OFF_PAYLOAD + 1, t_node_a + NODE_OFF_PUB_KEY, 32);
+        u32 en = mc_encrypt_then_mac(shared_a, t_pkt1 + PKT_OFF_PAYLOAD + 33, plain, 13);
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(33 + en));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "h5_login1_ok");
+
+        /* Replay of exact same login packet MUST be rejected */
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "h5_login_replay_rejected");
+
+        /* Radio admin CLI at ts=1005 executes */
+        wr_le32(plain, 1005u);
+        plain[4] = (MC_TXT_TYPE_CLI_COMMAND << 2);
+        memcpy(plain + 5, "ver", 4);
+        memset(t_pkt1, 0, sizeof(t_pkt1));
+        t_pkt1[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+        t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+        t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+        en = mc_encrypt_then_mac(shared_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 9);
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2 + en));
+        memset(t_pkt2, 0, sizeof(t_pkt2));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "h5_cmd1_ok");
+        CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) > 0u, "h5_cmd1_replied");
+
+        /* Replay of exact same CLI command (ts==1005) MUST NOT produce a reply */
+        memset(t_pkt2, 0, sizeof(t_pkt2));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "h5_cmd1_replay_ignored");
+        CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "h5_cmd1_replay_no_reply");
+
+        /* Fresh re-login at ts=2000 MUST NOT allow replaying old ts=1005 command */
+        u8 login2[128];
+        memset(login2, 0, sizeof(login2));
+        wr_le32(plain, 2000u);
+        memcpy(plain + 4, "adminsec", 9);
+        login2[PKT_OFF_HEADER] = (MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT;
+        login2[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+        memcpy(login2 + PKT_OFF_PAYLOAD + 1, t_node_a + NODE_OFF_PUB_KEY, 32);
+        en = mc_encrypt_then_mac(shared_a, login2 + PKT_OFF_PAYLOAD + 33, plain, 13);
+        wr_le16(login2 + PKT_OFF_PAYLOAD_LEN, (u16)(33 + en));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, login2, t_pkt2, 0), 1u, "h5_login2_ok");
+        memset(t_pkt2, 0, sizeof(t_pkt2));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "h5_cmd1_after_relogin_ignored");
+        CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "h5_cmd1_after_relogin_no_reply");
+
+        /* H6: Radio admin sending sender_ts == 0 MUST be ignored (and cannot escalate to serial) */
+        wr_le32(plain, 0u);
+        plain[4] = (MC_TXT_TYPE_CLI_COMMAND << 2);
+        memcpy(plain + 5, "get prv.key", 12);
+        en = mc_encrypt_then_mac(shared_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 17);
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2 + en));
+        memset(t_pkt2, 0, sizeof(t_pkt2));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "h6_ts0_ignored");
+        CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "h6_ts0_no_reply");
+    }
+
+    t_pass("security_regressions_h3_h4_h5_h6");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -2347,6 +2456,7 @@ int test_main(void) {
     test_14_mcrs_v2_v3_and_powersaving();
     test_15_repeater_path_hash_mode();
     test_16_mesh_lora_fwpull_end_to_end();
+    test_17_security_regressions();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

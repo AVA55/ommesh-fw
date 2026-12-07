@@ -693,6 +693,22 @@ void mc_ota_set_policy(void *sess, const ReleasePolicy *pol, u8 board, u8 role, 
 #endif
 }
 
+void mc_ota_sync_active_policy(const ReleasePolicy *pol) {
+    OtaSession *s = (OtaSession *)g_ota_active_sess;
+    if (!s || !pol) return;
+#if defined(ARCH_ARM)
+    s->policy = pol;
+#else
+    u8  board = s->policy.board;
+    u8  role  = s->policy.role;
+    u32 ctr   = s->policy.min_counter;
+    s->policy = *pol;
+    if (board != 0u) s->policy.board = board;
+    if (role  != 0u) s->policy.role  = role;
+    if (ctr > s->policy.min_counter) s->policy.min_counter = ctr;
+#endif
+}
+
 u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
     if (!g_ota_active_sess) return 0u;
     return mc_ota_handle_req(g_ota_active_sess, req_type, in, in_len, out, out_cap);
@@ -844,10 +860,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
             err = OTA_ERR_INSTALLED;
             goto beg_err;
         }
-        os_set_state(s, 0u);
-        os_set_owner(s, 0u);
-        s->session_gen++;
-
+        /* Validate all preconditions BEFORE tearing down any active session (H1) */
         if (!s->vt) { err = OTA_ERR_NO_TARGET; goto beg_err; }
         if (in_len < 38u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
 
@@ -872,14 +885,13 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         if (chunk_size == 0u || (chunk_size & 3u) != 0u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
 
         u8 flags = (in_len >= 39u) ? in[38] : 0u;
-        s->flags = flags;
 
         u32 raw_size = size;
         if (flags & OTA_FLAG_ZLIB) {
             if (in_len < 43u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
             raw_size = mc_rd_le32(in + 39u);
         }
-        s->raw_size = raw_size;
+        if (size > 0xFFFFF000u || raw_size > 0xFFFFF000u) { err = OTA_ERR_TOO_LARGE; goto beg_err; }
 
         const ReleasePolicy *pol = os_get_policy(s);
         if (pol && pol->roots_count != 0u) {
@@ -892,18 +904,17 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         }
 
         u32 cap = s->vt->capacity(s->ctx);
+        u32 base_offset = 0u;
+        u32 base_len    = 0u;
         if (!(flags & OTA_FLAG_ZLIB)) {
             if (size <= 64u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
             if (size > cap)  { err = OTA_ERR_TOO_LARGE;  goto beg_err; }
-            s->base_offset = 0u;
-            s->base_len    = 0u;
         } else {
             if (size == 0u || raw_size <= 64u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
-            s->base_len = 0u;
             if (flags & OTA_FLAG_DELTA) {
                 if (in_len < 79u) { err = OTA_ERR_BAD_PARAMS; goto beg_err; }
                 u32 blen = mc_rd_le32(in + 43u);
-                s->base_len = blen;
+                base_len = blen;
                 if (blen == 0u || !s->vt->running_capacity || blen > s->vt->running_capacity(s->ctx)) {
                     err = OTA_ERR_BASE_MISMATCH;
                     goto beg_err;
@@ -914,14 +925,11 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
                     err = OTA_ERR_BASE_MISMATCH;
                     goto beg_err;
                 }
-#if !defined(ARCH_XTENSA)
-                memcpy(s->base_sha256, in + 47u, 32u);
-#endif
             }
             u32 asize = (size + 4095u) & ~4095u;
             u32 araw  = (raw_size + 4095u) & ~4095u;
-            if (asize + araw > cap) { err = OTA_ERR_TOO_LARGE; goto beg_err; }
-            s->base_offset = (cap & ~4095u) - asize;
+            if (asize > cap || araw > cap - asize) { err = OTA_ERR_TOO_LARGE; goto beg_err; }
+            base_offset = (cap & ~4095u) - asize;
         }
 
         u32 total_chunks = mc_udiv32(size + chunk_size - 1u, chunk_size);
@@ -929,6 +937,16 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
             err = OTA_ERR_BAD_PARAMS;
             goto beg_err;
         }
+
+        /* All checks passed — atomically activate new session */
+        s->session_gen++;
+        s->flags        = flags;
+        s->raw_size     = raw_size;
+        s->base_offset  = base_offset;
+        s->base_len     = base_len;
+#if !defined(ARCH_XTENSA)
+        if (flags & OTA_FLAG_DELTA) memcpy(s->base_sha256, in + 47u, 32u);
+#endif
         s->size         = size;
         s->chunk_size   = chunk_size;
         s->total_chunks = total_chunks;

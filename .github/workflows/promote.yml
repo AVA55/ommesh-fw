@@ -39,6 +39,16 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - name: Enforce promotion from main branch only
+        env:
+          GITHUB_REF_VAL: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_VAL" != "refs/heads/main" ]]; then
+            echo "::error::Promotions must be triggered from main branch (got $GITHUB_REF_VAL)"
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -48,6 +58,9 @@ jobs:
         id: promote
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_VERSION: ${{ inputs.version }}
           MCFW_ROOT_KEY: ${{ secrets.MCFW_ROOT_KEY }}
         run: |
           set -euo pipefail
@@ -55,10 +68,18 @@ jobs:
             echo "::error::Secret MCFW_ROOT_KEY is not configured in repository settings"
             exit 1
           fi
+          if [[ ! "$INPUT_TAG" =~ ^[A-Za-z0-9._+-]{1,64}$ ]]; then
+            echo "::error::Invalid tag format"
+            exit 1
+          fi
+          if [[ -n "$INPUT_VERSION" && ! "$INPUT_VERSION" =~ ^[A-Za-z0-9._+-]{1,31}$ ]]; then
+            echo "::error::Invalid version format"
+            exit 1
+          fi
           python3 tools/release_ops.py promote \
-            --repo "${{ github.repository }}" \
-            --tag "${{ inputs.tag }}" \
-            --version "${{ inputs.version }}" \
+            --repo "$GH_REPO" \
+            --tag "$INPUT_TAG" \
+            --version "$INPUT_VERSION" \
             --out build/stable-release \
             --notes-out build/stable-notes.md \
             --expected-root "$MCFW_RELEASE_ROOT" \

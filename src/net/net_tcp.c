@@ -81,10 +81,24 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
     (void)now_ms;
     if (eth_len < 54u) return 0;
 
+    /* Validate IPv4 header version, IHL, non-fragmented, and total length within eth_len */
+    if ((eth[14] >> 4) != 4u) return 0;
+    u32 ip_ihl = ((u32)(eth[14] & 0x0Fu)) << 2;
+    if (ip_ihl < 20u || 14u + ip_ihl + 20u > eth_len) return 0;
+    if ((mc_rd_be16(eth + 20u) & 0x3FFFu) != 0u) return 0; /* drop IP fragments */
+    u32 ip_tot = (u32)mc_rd_be16(eth + 16u);
+    if (ip_tot < ip_ihl + 20u || 14u + ip_tot > eth_len) return 0;
+
+    u32 tcp_off = 14u + ip_ihl;
+    u32 th_len  = ((u32)(eth[tcp_off + 12u] >> 4)) << 2;
+    if (th_len < 20u || ip_ihl + th_len > ip_tot || tcp_off + th_len > eth_len) return 0;
+    u32 pay_len = ip_tot - ip_ihl - th_len;
+    if (pay_len > 1460u) return 0;
+
     u32 src_ip = mc_rd_le32(eth + 26u);
-    u16 sport  = mc_rd_be16(eth + 34u);
-    u16 dport  = mc_rd_be16(eth + 36u);
-    u8  rflags = eth[47];
+    u16 sport  = mc_rd_be16(eth + tcp_off + 0u);
+    u16 dport  = mc_rd_be16(eth + tcp_off + 2u);
+    u8  rflags = eth[tcp_off + 13u];
 
     i32 match = -1;
     for (u32 i = 0; i < (u32)TCPSOCK_MAX; i++) {
@@ -109,14 +123,17 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
     if (app_sock_out) *app_sock_out = (u32)match;
 
     TcpSock *sk = &net->socks[match];
-    u32 rx_seq  = mc_rd_be32(eth + 38u);
-    u32 rx_ack  = mc_rd_be32(eth + 42u);
-    u32 th_len  = ((u32)(eth[46] >> 4)) << 2;
-    i32 pay_len = (i32)mc_rd_be16(eth + 16u) - 20 - (i32)th_len;
-    if (pay_len < 0) pay_len = 0;
-    const u8 *pay = eth + 34u + th_len;
+    u32 rx_seq  = mc_rd_be32(eth + tcp_off + 4u);
+    u32 rx_ack  = mc_rd_be32(eth + tcp_off + 8u);
+    const u8 *pay = eth + tcp_off + th_len;
 
     if (rflags & (u8)TCP_FLG_RST) {
+        if (sk->state == (u8)TCP_ST_LISTEN) return 0;
+        if (sk->state == (u8)TCP_ST_SYN_SENT) {
+            if (!(rflags & (u8)TCP_FLG_ACK) || rx_ack != sk->snd_nxt) return 0;
+        } else if (rx_seq != sk->rcv_nxt) {
+            return 0;
+        }
         sk->state = (u8)TCP_ST_CLOSED;
         return 2;
     }
@@ -126,8 +143,9 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
         sk->rport   = sport;
         sk->rip     = src_ip;
         sk->rcv_nxt = rx_seq + 1u;
-        sk->snd_nxt = 0x20002000u;
-        sk->snd_una = 0x20002000u;
+        u32 isn     = 0x20002000u ^ now_ms ^ (net->sntp_epoch << 7) ^ ((u32)net->ip_id << 16) ^ rx_seq;
+        sk->snd_nxt = isn;
+        sk->snd_una = isn;
         sk->state   = (u8)TCP_ST_SYN_RCVD;
         *tx_len_out = tcp_build_seg(net, sk, (u8)(TCP_FLG_SYN | TCP_FLG_ACK), 0, 0u, tx_out);
         return 0;
@@ -135,6 +153,7 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
 
     if (sk->state == (u8)TCP_ST_SYN_SENT) {
         if ((rflags & (TCP_FLG_SYN | TCP_FLG_ACK)) != (u8)(TCP_FLG_SYN | TCP_FLG_ACK)) return 0;
+        if (rx_ack != sk->snd_nxt) return 0;
         sk->snd_una = rx_ack;
         sk->rcv_nxt = rx_seq + 1u;
         sk->state   = (u8)TCP_ST_ESTABLISHED;
@@ -144,16 +163,18 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
 
     if (sk->state == (u8)TCP_ST_SYN_RCVD) {
         if (!(rflags & (u8)TCP_FLG_ACK)) return 0;
+        if (rx_ack != sk->snd_nxt) return 0;
         sk->snd_una = rx_ack;
         sk->state   = (u8)TCP_ST_ESTABLISHED;
-        if (pay_len == 0) return 3;
+        if (pay_len == 0u) return 3;
         goto deliver_data;
     }
 
     if (sk->state == (u8)TCP_ST_ESTABLISHED) {
         sk->snd_una = rx_ack;
-        if (pay_len != 0) goto deliver_data;
+        if (pay_len != 0u) goto deliver_data;
         if (rflags & (u8)TCP_FLG_FIN) {
+            if (rx_seq != sk->rcv_nxt) return 0;
             sk->rcv_nxt++;
             *tx_len_out = tcp_build_seg(net, sk, (u8)(TCP_FLG_FIN | TCP_FLG_ACK), 0, 0u, tx_out);
             sk->state = (u8)TCP_ST_CLOSED;
@@ -164,6 +185,7 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
 
     if (sk->state == (u8)TCP_ST_FIN_WAIT1) {
         if (!(rflags & (u8)TCP_FLG_FIN)) return 0;
+        if (rx_seq != sk->rcv_nxt) return 0;
         sk->rcv_nxt++;
         *tx_len_out = tcp_build_seg(net, sk, (u8)TCP_FLG_ACK, 0, 0u, tx_out);
         sk->state = (u8)TCP_ST_CLOSED;
@@ -176,9 +198,9 @@ deliver_data:
         *tx_len_out = tcp_build_seg(net, sk, (u8)TCP_FLG_ACK, 0, 0u, tx_out);
         return 0;
     }
-    memcpy(app_out, pay, (u32)pay_len);
-    *app_len_out = (u32)pay_len;
-    sk->rcv_nxt += (u32)pay_len;
+    memcpy(app_out, pay, pay_len);
+    *app_len_out = pay_len;
+    sk->rcv_nxt += pay_len;
     if (rflags & (u8)TCP_FLG_FIN) {
         sk->rcv_nxt++;
         sk->state = (u8)TCP_ST_CLOSED;

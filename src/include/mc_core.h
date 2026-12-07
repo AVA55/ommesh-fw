@@ -340,6 +340,8 @@ extern u32           g_rptr_flood_ttl;
 extern u32           g_rptr_af;
 extern u32           g_rptr_af_set;
 extern u32           g_rptr_cli_sender_ts;
+extern u8            g_rptr_cli_non_serial;
+extern u8            g_comp_cli_non_serial;
 extern Packet        g_rptr_ts_tx_pkt;
 extern u32           g_rptr_ts_tx_ready;
 extern u32           g_rptr_admin_cnt;

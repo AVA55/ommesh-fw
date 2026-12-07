@@ -14,6 +14,8 @@ extern u32  mc_ui_cli_screen(const NodeState *node, const u8 *arg, u32 arg_len, 
 extern void hal_esp_ota_select_slot(u32 slot, u32 st) __attribute__((weak));
 extern u32  g_esp_booted_slot __attribute__((weak));
 extern void *g_ota_active_sess __attribute__((weak));
+extern void mc_ota_sync_active_policy(const void *pol) __attribute__((weak));
+extern u8   g_comp_cli_non_serial __attribute__((weak));
 extern u32  mc_fwpull_install_now(void *node, void *ota_sess, u8 *resp, u32 cap) __attribute__((weak));
 extern void mc_fwpull_abort_if_off(void *ota_sess) __attribute__((weak));
 extern u32  mc_fwpull_format_status(u8 *out, u32 cap) __attribute__((weak));
@@ -204,6 +206,11 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         return pos;
     }
     if (is_comp && mc_str_eq(cmd, len, "get wifi.pwd")) {
+        u8 *ns = (u8 *)mc_weak_ptr((void *)&g_comp_cli_non_serial);
+        if (ns && *ns != 0u) {
+            mc_buf_puts(resp, cap, &pos, "Error: wifi.pwd can only be read on the serial console");
+            return pos;
+        }
         mc_buf_puts(resp, cap, &pos, "> ");
         mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_wifi_pwd);
         return pos;
@@ -584,6 +591,8 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
                 cpol->roots    = crts;
                 cpol->root_cnt = cnt;
             }
+            void (*sync_pol)(const void *) = (void (*)(const void *))mc_weak_ptr((void *)mc_ota_sync_active_policy);
+            if (sync_pol) sync_pol((is_comp && cpol) ? (const void *)cpol : (const void *)&g_rptr_ota_policy);
         }
         if (cnt == 0u) {
             mc_buf_puts(resp, cap, &pos, "OK - unsigned updates accepted over BLE, Wi-Fi and USB, none over LoRa");
@@ -640,6 +649,8 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
                 cpol->owners    = cown;
                 cpol->owner_cnt = cnt;
             }
+            void (*sync_pol)(const void *) = (void (*)(const void *))mc_weak_ptr((void *)mc_ota_sync_active_policy);
+            if (sync_pol) sync_pol((is_comp && cpol) ? (const void *)cpol : (const void *)&g_rptr_ota_policy);
         }
         mc_buf_puts(resp, cap, &pos, cnt ? "OK - owner key pinned" : "OK - the root's signature is enough");
         return pos;

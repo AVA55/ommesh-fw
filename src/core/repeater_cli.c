@@ -21,6 +21,7 @@ u32           g_rptr_flood_ttl;
 u32           g_rptr_af;
 u32           g_rptr_af_set;
 u32           g_rptr_cli_sender_ts;
+u8            g_rptr_cli_non_serial;
 Packet        g_rptr_ts_tx_pkt;
 u32           g_rptr_ts_tx_ready;
 u32           g_rptr_admin_cnt;
@@ -139,7 +140,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
 
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
-    u32 serial = (g_rptr_cli_sender_ts == 0u) ? 1u : 0u;
+    u32 serial = (g_rptr_cli_non_serial == 0u && g_rptr_cli_sender_ts == 0u) ? 1u : 0u;
     u32 pos = 0u;
     u32 pfx;
     u32 r;
@@ -316,6 +317,10 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "set prv.key ")) != 0u) {
+        if (!serial) {
+            mc_buf_puts(resp, cap, &pos, "Error: serial only");
+            return pos;
+        }
         const u8 *hex = cmd + pfx;
         u32 hlen = cmd_len - pfx;
         u8 new_prv[64], new_pub[32];
