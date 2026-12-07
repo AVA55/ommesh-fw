@@ -658,11 +658,10 @@ def run_isa_harness(arch: str, payload_asm: str, expected_bytes: int) -> bytes:
     }
     asm_src = templates[arch] + "\n" + payload_asm + "\n" + RAM_BSS_DECLARATIONS
     h_src = BUILD_DIR / f"_tmp_{arch}_harness.S"
-    obj_sgu = BUILD_DIR / f"sgu_{arch}.o"
     obj_har = BUILD_DIR / f"preview_{arch}_har.o"
     elf = BUILD_DIR / f"ui_preview_{arch}.elf"
 
-    objs = [obj_sgu, obj_har]
+    objs = []
     try:
         h_src.write_text(asm_src, encoding="utf-8")
         if arch == "xtensa":
@@ -671,9 +670,23 @@ def run_isa_harness(arch: str, payload_asm: str, expected_bytes: int) -> bytes:
             if not xt_div_p.exists():
                 xt_div_p = ROOT / "arch" / "xtensa" / "core" / "radio_math.S"
             toolchain.assemble("xtensa", xt_div_p, obj_rm)
-            objs.insert(0, obj_rm)
-        toolchain.assemble(arch, ROOT / "arch" / arch / "proto" / "ui_engine.S", obj_sgu)
+            objs.append(obj_rm)
+        for rt_c in sorted((ROOT / "src" / "runtime").glob("*.c")):
+            o = BUILD_DIR / f"rt_{rt_c.stem}_{arch}.o"
+            toolchain.compile_c(arch, rt_c, o, firmware=True)
+            objs.append(o)
+        ui_c_files = sorted((ROOT / "src" / "proto").glob("ui_*.c"))
+        if ui_c_files:
+            for uc in ui_c_files:
+                o = BUILD_DIR / f"{uc.stem}_{arch}.o"
+                toolchain.compile_c(arch, uc, o, firmware=True)
+                objs.append(o)
+        else:
+            obj_sgu = BUILD_DIR / f"sgu_{arch}.o"
+            toolchain.assemble(arch, ROOT / "arch" / arch / "proto" / "ui_engine.S", obj_sgu)
+            objs.append(obj_sgu)
         toolchain.assemble(arch, h_src, obj_har)
+        objs.append(obj_har)
     finally:
         h_src.unlink(missing_ok=True)
 
