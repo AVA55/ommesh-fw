@@ -1424,6 +1424,17 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
             u32 blen = mc_wifi_build_mgmt(&g_wifi_mac, WLAN_SUB_BEACON, g_wifi_tx802);
             wrt_tx_raw(g_wifi_tx802, blen);
         }
+        if ((g_wifi_mac.flags & (WIFI_FLG_WPA2 | WIFI_FLG_AP_CLI_ASSOC)) ==
+                (WIFI_FLG_WPA2 | WIFI_FLG_AP_CLI_ASSOC) &&
+            !(g_wifi_mac.flags & WIFI_FLG_AP_CLI_AUTH) &&
+            g_wifi_hs_tries < 15u &&
+            (u32)(now_ms - g_wifi_scan_ms) >= 400u) {
+            g_wifi_scan_ms = now_ms;
+            g_wifi_hs_tries++;
+            u32 msg = (g_wifi_mac.flags & 0x40u) ? 3u : 1u;
+            u32 elen = mc_wifi_build_eapol(&g_wifi_mac, msg, g_wifi_tx802);
+            if (elen > 0u) wrt_tx_raw(g_wifi_tx802, elen);
+        }
     } else if (g_wifi_mac.state == WIFI_ST_SCAN) {
 #if !defined(ARCH_ARM)
         u32 scan_iv =
@@ -1653,6 +1664,19 @@ rx_poll:;
     if (tx_len > 0u) {
         g_wifi_tx_cnt++;
         wrt_tx_raw(g_wifi_tx802, tx_len);
+        if (g_wifi_mac.mode == WIFI_MODE_AP &&
+            g_wifi_rx802[0] == (u8)WLAN_SUB_ASSOC_REQ &&
+            (g_wifi_mac.flags & WIFI_FLG_WPA2) != 0u) {
+            g_wifi_hs_tries = 0u;
+            g_wifi_scan_ms  = now_ms;
+            void (*dly)(u32) = (void (*)(u32))mc_weak_ptr(hal_delay_ms);
+            if (dly) dly(5u);
+            u32 m1_len = mc_wifi_build_eapol(&g_wifi_mac, 1u, g_wifi_tx802);
+            if (m1_len > 0u) {
+                g_wifi_tx_cnt++;
+                wrt_tx_raw(g_wifi_tx802, m1_len);
+            }
+        }
         if (g_wifi_mac.state == WIFI_ST_CONNECTED && g_wifi_net.dhcp_ms == 0u) {
             u32 t = now_ms - 1700u;
             g_wifi_net.dhcp_ms = (t != 0u) ? t : 1u;
@@ -1687,6 +1711,12 @@ rx_poll:;
                 g_wifi_comp_rx_len = 0u;
                 i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
                 g_wifi_app.comp_listen_sock = (u8)lsk;
+            } else if (app_sock == (u32)g_wifi_app.ota_sock) {
+                g_wifi_app.ota_phase = 0u;
+                if (g_wifi_app.ota_active != 0u) {
+                    i32 osk = mc_tcp_listen(&g_wifi_net, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA);
+                    if (osk >= 0) g_wifi_app.ota_sock = (u8)osk;
+                }
             }
         } else if (ev == 1) {
             if (g_wifi_mqtt_st != 0u && app_sock == g_wifi_mqtt_sk) {
@@ -1716,9 +1746,18 @@ rx_poll:;
                 wrt_comp_rx(app_sock, g_wifi_app_rx, app_len);
             } else if (app_sock == (u32)g_wifi_app.ota_sock) {
                 u32 rsp_len = 0, chunk_len = 0;
-                mc_wapp_ota_handle_http(&g_wifi_app, g_wifi_app_rx, app_len, now_ms,
-                                        g_wifi_app_tx, &rsp_len, g_wifi_eth_rx, &chunk_len);
+                i32 hrc = mc_wapp_ota_handle_http(&g_wifi_app, g_wifi_app_rx, app_len, now_ms,
+                                                  g_wifi_app_tx, &rsp_len, g_wifi_eth_rx, &chunk_len);
                 if (rsp_len > 0u) wrt_tcp_tx(app_sock, g_wifi_app_tx, rsp_len);
+                if (hrc == 1 || hrc == 2 || hrc == 4 || hrc < 0) {
+                    u32 clen = mc_tcp_close(&g_wifi_net, app_sock, g_wifi_eth_tx);
+                    if (clen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, clen);
+                    if (g_wifi_net.socks[app_sock].state == TCP_ST_CLOSED &&
+                        g_wifi_app.ota_active != 0u) {
+                        i32 osk = mc_tcp_listen(&g_wifi_net, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA);
+                        if (osk >= 0) g_wifi_app.ota_sock = (u8)osk;
+                    }
+                }
             }
         }
     } else if (ev == 2) {

@@ -112,7 +112,8 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
             match = (i32)i;
             break;
         }
-        if (sk->role == (u8)TCP_ROLE_COMPANION &&
+        if ((sk->role == (u8)TCP_ROLE_COMPANION ||
+             (sk->role == (u8)TCP_ROLE_HTTP_OTA && sk->state == (u8)TCP_ST_FIN_WAIT1)) &&
             (rflags & (TCP_FLG_SYN | TCP_FLG_ACK)) == (u8)TCP_FLG_SYN) {
             sk->state = (u8)TCP_ST_LISTEN;
             match = (i32)i;

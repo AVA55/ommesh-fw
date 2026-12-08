@@ -6,11 +6,11 @@
 
 static const char k_wa_hex[] = "0123456789abcdef";
 static const char k_wa_ota_html[] =
-    "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n"
+    "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
     "<h1>ommesh-fw OTA</h1><form method=POST action=/update>"
     "<input type=file name=f><button>Flash</button></form>\n";
-static const char k_wa_http_403[] = "HTTP/1.0 403 Forbidden\r\n\r\nBad code\n";
-static const char k_wa_http_200[] = "HTTP/1.0 200 OK\r\n\r\nOK\n";
+static const char k_wa_http_403[] = "HTTP/1.0 403 Forbidden\r\nConnection: close\r\n\r\nBad code\n";
+static const char k_wa_http_200[] = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nOK\n";
 static const u8   k_wa_bcast[6]   = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
 static i32 wa_find(const u8 *hay, u32 hlen, const char *needle, u32 nlen) {

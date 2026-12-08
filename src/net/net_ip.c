@@ -319,12 +319,14 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
             else if (msg_type == (u8)DHCP_MSG_REQUEST) rsp_type = (u8)DHCP_MSG_ACK;
             else return 0;
 
+            u32 yiaddr = 0x0004A8C0u | ((u32)net->ap_next_host << 24);
             u8 rsp[276];
             memset(rsp, 0, sizeof(rsp));
             rsp[0] = 2u; rsp[1] = 1u; rsp[2] = 6u;
             memcpy(rsp + 4u,  eth + 46u, 4u);
+            rsp[10] = eth[52]; rsp[11] = eth[53];
             memcpy(rsp + 28u, eth + 70u, 6u);
-            mc_wr_le32(rsp + 16u, 0x0004A8C0u | ((u32)net->ap_next_host << 24));
+            mc_wr_le32(rsp + 16u, yiaddr);
             mc_wr_le32(rsp + 20u, net->ip);
             memcpy(rsp + 236u, k_dhcp_magic, 4u);
             rsp[240] = 53u; rsp[241] = 1u; rsp[242] = rsp_type;
@@ -335,7 +337,9 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
             rsp[267] = 6u;  rsp[268] = 4u; mc_wr_le32(rsp + 269u, net->ip);
             rsp[273] = 255u;
 
-            *tx_len_out = mc_net_build_udp(net, k_eth_bcast, 0xFFFFFFFFu,
+            mc_net_arp_update(net, yiaddr, eth + 6u);
+            u32 dst_ip = (eth[52] & 0x80u) ? 0xFFFFFFFFu : yiaddr;
+            *tx_len_out = mc_net_build_udp(net, eth + 6u, dst_ip,
                                            (u32)UDP_PORT_DHCP_SRV, (u32)UDP_PORT_DHCP_CLI,
                                            rsp, sizeof(rsp), tx_out);
             return 3;

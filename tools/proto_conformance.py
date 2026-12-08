@@ -594,9 +594,9 @@ def run_companion_conformance(tr: Transport, tag: str, rep: ConformanceReport):
     else:
         rep.fail(f"{tag}:error_peer_data_app_id_zero", f"expected RESP_ERR(6), got {resp!r}")
 
-    # 8. Malformed oversized frame header recovery
+    # 8. Malformed oversized frame header recovery (wait past 400ms PR #56 discard timeout)
     tr.send_raw(b"<" + struct.pack("<H", 0xFFFF))
-    time.sleep(0.05)
+    time.sleep(0.50)
     resp = tr.send_binary(bytes([CMD_DEVICE_QUERY, 0x03]))
     if resp and resp[0] == RESP_DEVICE_INFO:
         rep.ok(f"{tag}:malformed_frame_recovery", "recovered cleanly after oversized '<' header")

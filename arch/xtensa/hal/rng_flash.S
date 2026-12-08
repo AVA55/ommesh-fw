@@ -92,6 +92,7 @@ g_esp_flash_unlocked:       .word 0
 g_batt_ema_q4:              .word 0
 g_batt_rep_mv:              .word 0
 g_batt_cal_code:            .word 0
+g_batt_v3_pol_flip:         .word 0
 g_tsens_inited:             .word 0
 g_tsens_delta_dC:           .word 0
 
@@ -363,8 +364,17 @@ hal_read_batt_mv:
 .Lbatt_load_ctrl:
     l8ui    a5, a4, BCFG_OFF_BATT_CTRL
     l8ui    a6, a4, BCFG_OFF_BATT_POL
+    l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
+    movi    a9, BOARD_HELTEC_V3
+    bne     a8, a9, .Lbatt_store_ctrl
+    movi    a8, g_batt_v3_pol_flip
+    l32i    a8, a8, 0
+    xor     a6, a6, a8
+.Lbatt_store_ctrl:
     s32i    a5, sp, 12
     s32i    a6, sp, 16
+    movi    a8, 0
+    s32i    a8, sp, 24              /* sp+24 = tried_v3_flip (0) */
 
     /* On UART0 boards using GPIO19/20 (Heltec Paper), detach USB_SERIAL_JTAG PHY pads
      * BEFORE toggling GPIO19 divider switch or sampling GPIO20 ADC2_CH9! */
@@ -717,9 +727,9 @@ hal_read_batt_mv:
     call8   hal_gpio_write
 
 .Lbatt_calc:
-    beqz    a7, .Lbatt_nom
+    beqz    a7, .Lbatt_try_flip
     movi    a8, 4095
-    beq     a7, a8, .Lbatt_nom
+    beq     a7, a8, .Lbatt_try_flip
 
     /* pin_mv = (avg_raw * 850 + cal_code/2) / cal_code */
     l32i    a11, sp, 8              /* cal_code */
@@ -748,9 +758,9 @@ hal_read_batt_mv:
 
 .Lbatt_chk_rng:
     movi    a8, 1500
-    bltu    a7, a8, .Lbatt_nom
+    bltu    a7, a8, .Lbatt_try_flip
     movi    a8, 5500
-    bltu    a8, a7, .Lbatt_nom
+    bltu    a8, a7, .Lbatt_try_flip
 
     /* EMA (alpha=1/4, Q4 fixed-point) + 25 mV hysteresis deadband to prevent status-bar/EPD flicker */
     movi    a4, g_batt_ema_q4
@@ -784,6 +794,27 @@ hal_read_batt_mv:
 .Lbatt_keep_rep:
     mov     a2, a8
     retw.n
+
+.Lbatt_try_flip:
+    /* Heltec V3.1 uses GPIO37 active-LOW (pol=0), V3.2 uses active-HIGH (pol=1).
+     * If reading is out of range on V3, flip polarity once and retry. */
+    movi    a4, g_board_cfg
+    l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
+    movi    a9, BOARD_HELTEC_V3
+    bne     a8, a9, .Lbatt_nom
+    l32i    a8, sp, 24
+    bnez    a8, .Lbatt_nom
+    movi    a8, 1
+    s32i    a8, sp, 24
+    movi    a4, g_batt_v3_pol_flip
+    l32i    a9, a4, 0
+    xor     a9, a9, a8
+    s32i    a9, a4, 0
+    l32i    a5, sp, 12
+    l32i    a6, sp, 16
+    xor     a6, a6, a8
+    s32i    a6, sp, 16
+    j       .Lbatt_en_ctrl
 
 .Lbatt_nom:
     movi    a2, 3850
