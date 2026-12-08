@@ -24,6 +24,12 @@ extern u32  mc_repeater_save_identity(const void *node, const void *fl, u32 data
 extern u32  mc_repeater_erase_storage(const void *fl, u32 data_base);
 extern u32  mc_companion_save_prefs(void *node, const void *fl, u32 comp_base, u8 *scratch_4k);
 extern u32  mc_companion_load_prefs(void *node, const void *fl, u32 comp_base, u8 *scratch_4k);
+extern u32  mc_companion_save_contacts(const void *fl, u32 comp_base, u32 comp_size);
+extern u32  mc_companion_load_contacts(const void *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k);
+extern u32  g_comp_contact_cnt;
+extern u32  g_comp_contacts_dirty;
+extern u32  g_comp_mclg_off;
+extern u8   g_comp_contacts[];
 extern void mc_cli_region_reset(void);
 extern void mc_cli_prefs_reset(void);
 extern u32  mc_cli_tempradio_tick(void *node, u32 now_ms);
@@ -1474,7 +1480,7 @@ static void test_sec16_companion_cli(void) {
 /* ============================================================================
  * 17. Flash Persistence Roundtrip (Repeater Prefs/Regions/Identity + Companion)
  * ============================================================================ */
-#define CON_SIM_FLASH_SIZE 0x10000u
+#define CON_SIM_FLASH_SIZE 0x3C000u
 static ALIGN4 u8 g_con_flash[CON_SIM_FLASH_SIZE];
 static ALIGN4 u8 g_con_scratch[4096];
 
@@ -1686,6 +1692,105 @@ static void test_sec17_persistence(void) {
     n = comp_cmd("get fw.auto");            expect_eq("persist: comp fw.auto", t_resp, n, "> install");
     n = comp_cmd("get fw.channel");         expect_eq("persist: comp fw.channel", t_resp, n, "> dev");
     n = comp_cmd("get fw.server");          expect_eq("persist: comp fw.server", t_resp, n, "> comp.ota");
+
+    /* --- 17C. Companion 350 contacts MCLG flash save -> reboot -> load --- */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    init_nodes();
+    g_comp_contact_cnt = 0u;
+    g_comp_contacts_dirty = 0u;
+    g_comp_mclg_off = 0u;
+
+    /* Verify CMD_DEVICE_QUERY reports COMP_MAX_CONTACTS (350 => 175 * 2) */
+    {
+        u8 qin[5] = { '<', 2u, 0u, CMD_DEVICE_QUERY, 3u };
+        u8 qout[128];
+        u32 qn = mc_companion_handle_frame(t_node_c, qin, 5u, qout, sizeof(qout));
+        expect_cond("persist: device_query max_contacts==350",
+                    qn >= 7u && qout[3] == RESP_CODE_DEVICE_INFO && qout[5] == (u8)(COMP_MAX_CONTACTS / 2u),
+                    "175");
+    }
+
+    /* Populate all 350 contacts via CMD_ADD_UPDATE_CONTACT */
+    {
+        u8 fin[140];
+        u8 fout[32];
+        for (u32 i = 0u; i < COMP_MAX_CONTACTS; i++) {
+            memset(fin, 0, sizeof(fin));
+            fin[0] = '<';
+            fin[1] = 132u;
+            fin[2] = 0u;
+            fin[3] = CMD_ADD_UPDATE_CONTACT;
+            fin[4] = (u8)(i & 0xFFu);
+            fin[5] = (u8)((i >> 8) & 0xFFu);
+            fin[6] = 0xA5u;
+            fin[35] = (u8)(0x5Au ^ (i & 0xFFu));
+            fin[36] = (u8)((i & 3u) ? (i & 3u) : 1u); /* type 1..3 */
+            fin[37] = (u8)(i & 3u);                   /* flags */
+            fin[38] = (u8)(i & 3u);                   /* out_path_len */
+            fin[39] = (u8)(0x10u + (i & 0x3Fu));      /* out_path[0] */
+            fin[103] = 'C';
+            fin[104] = (u8)('A' + ((i >> 8) & 0x0Fu));
+            fin[105] = (u8)('A' + ((i >> 4) & 0x0Fu));
+            fin[106] = (u8)('A' + (i & 0x0Fu));
+            u32 fn = mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+            if (fn < 4u || fout[3] != RESP_CODE_OK) break;
+        }
+        expect_cond("persist: 350 contacts added", g_comp_contact_cnt == COMP_MAX_CONTACTS, "350");
+        expect_cond("persist: contacts dirty flag set", g_comp_contacts_dirty == 1u, "dirty");
+
+        /* Save all 350 contacts to 224 KiB (0x38000, t096 worst-case) region @ base=0x2000 */
+        expect_cond("persist: save 350 contacts to MCLG",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u, "ok");
+
+        /* Wipe RAM & reload */
+        g_comp_contact_cnt = 0u;
+        g_comp_mclg_off = 0u;
+        memset(g_comp_contacts, 0, COMP_MAX_CONTACTS * COMP_CONT_STRIDE);
+
+        expect_cond("persist: load 350 contacts from MCLG",
+                    mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u, "ok");
+        expect_cond("persist: 350 contacts count restored", g_comp_contact_cnt == COMP_MAX_CONTACTS, "350");
+
+        u32 all_match = 1u;
+        for (u32 i = 0u; i < COMP_MAX_CONTACTS; i++) {
+            const u8 *c = g_comp_contacts + i * COMP_CONT_STRIDE;
+            u8 exp_type = (u8)((i & 3u) ? (i & 3u) : 1u);
+            if (c[0] != (u8)(i & 0xFFu) || c[1] != (u8)((i >> 8) & 0xFFu) ||
+                c[2] != 0xA5u || c[31] != (u8)(0x5Au ^ (i & 0xFFu)) ||
+                c[32] != 'C' || c[33] != (u8)('A' + ((i >> 8) & 0x0Fu)) ||
+                c[34] != (u8)('A' + ((i >> 4) & 0x0Fu)) || c[35] != (u8)('A' + (i & 0x0Fu)) ||
+                c[64] != exp_type || c[65] != (u8)(i & 3u) ||
+                c[66] != (u8)(i & 3u) || c[68] != (u8)(0x10u + (i & 0x3Fu))) {
+                all_match = 0u;
+                break;
+            }
+        }
+        expect_cond("persist: all 350 contacts verified byte-exact", all_match == 1u, "exact");
+
+        /* Remove contact #349, save second snapshot (tests ring ping-pong in 144 KiB), reload */
+        memset(fin, 0, 40u);
+        fin[0] = '<'; fin[1] = 33u; fin[2] = 0u;
+        fin[3] = CMD_REMOVE_CONTACT;
+        fin[4] = (u8)(349u & 0xFFu); fin[5] = (u8)(349u >> 8);
+        fin[6] = 0xA5u; fin[35] = (u8)(0x5Au ^ (349u & 0xFFu));
+        g_comp_contacts_dirty = 0u;
+        mc_companion_handle_frame(t_node_c, fin, 36u, fout, sizeof(fout));
+        expect_cond("persist: remove contact sets dirty", g_comp_contact_cnt == 349u && g_comp_contacts_dirty == 1u, "349");
+        expect_cond("persist: save 349 contacts (ring slot 2)",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u, "ok");
+        g_comp_contact_cnt = 0u;
+        memset(g_comp_contacts, 0, COMP_MAX_CONTACTS * COMP_CONT_STRIDE);
+        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch);
+        expect_cond("persist: 349 contacts restored after ring append", g_comp_contact_cnt == 349u, "349");
+
+        /* Save 0 contacts (empty snapshot) -> reload == 0 */
+        g_comp_contact_cnt = 0u;
+        expect_cond("persist: save 0 contacts",
+                    mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u, "ok");
+        g_comp_contact_cnt = 42u;
+        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch);
+        expect_cond("persist: 0 contacts restored", g_comp_contact_cnt == 0u, "0");
+    }
 
     sec_end();
 }

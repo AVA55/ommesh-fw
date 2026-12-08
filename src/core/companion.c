@@ -674,6 +674,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             slot->name[31] = 0u;
         }
         slot->lastmod = node->rtc_sec;
+        g_comp_contacts_dirty = 1u;
         return finish_ok(out_frame, &w);
     }
 
@@ -689,6 +690,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                     memmove(&g_comp_contacts[i], &g_comp_contacts[i + 1u],
                             (cnt - i) * sizeof(CompContact));
                 }
+                g_comp_contacts_dirty = 1u;
                 return finish_ok(out_frame, &w);
             }
         }
@@ -762,6 +764,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         for (u32 i = 0; i < cnt; i++) {
             if (memcmp(g_comp_contacts[i].pub_key, in + 1u, 32u) == 0) {
                 g_comp_contacts[i].out_path_len = OUT_PATH_UNKNOWN;
+                g_comp_contacts_dirty = 1u;
                 break;
             }
         }
@@ -1214,7 +1217,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen < 6u || memcmp(in + 1u, "reset", 5u) != 0) {
             return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         }
-        g_comp_contact_cnt = 0u;
+        g_comp_contact_cnt    = 0u;
+        g_comp_contacts_dirty = 0u;
         g_msgq_count       = 0u;
         g_msgq_head        = 0u;
         g_comp_conn_cnt    = 0u;

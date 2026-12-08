@@ -601,6 +601,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             rc.slot->out_path_len = out_plen;
             rc.slot->lastmod      = node->rtc_sec;
             if (out_bytes > 0u) memcpy(rc.slot->out_path, rc.plain + 1u, out_bytes);
+            g_comp_contacts_dirty = 1u;
         }
 
         if (extra_type == MC_PT_ACK && k + 5u <= (u32)dlen) {
@@ -693,6 +694,7 @@ void mc_companion_upsert_advert(NodeState *node, const Packet *pkt) {
     slot->last_advert_ts = mc_rd_le32(pay + 32u);
     slot->lastmod        = node->rtc_sec;
     slot->type           = flags & 0x0Fu;
+    g_comp_contacts_dirty = 1u;
 
     u32 off = 101u;
     if (flags & MC_ADV_LATLON_MASK) {

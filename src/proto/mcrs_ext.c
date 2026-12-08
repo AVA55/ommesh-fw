@@ -434,6 +434,7 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         u8  *carr_p = (u8 *)mc_weak_ptr((void *)g_comp_contacts);
         if (ccnt_p && carr_p) {
             u32 ccnt = *ccnt_p;
+            if (ccnt > COMP_MAX_CONTACTS) ccnt = COMP_MAX_CONTACTS;
             for (u32 i = 0; i < ccnt; i++) {
                 const u8 *c = carr_p + i * 152u;
                 if (memcmp(c, dst6, 6) == 0) {

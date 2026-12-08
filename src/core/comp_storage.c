@@ -5,6 +5,12 @@
 #include "mc_comp.h"
 
 extern u32 mc_storage_save_pair_safe(const FlashOps *fl, u32 a, u32 b, const u8 *in, u32 len) __attribute__((weak));
+extern u32 mc_storage_log_append_stream(const void *fl_ptr, u32 start, u32 end,
+                                        u32 len,
+                                        void (*read_fn)(void *sctx, u32 offset, u8 *dst, u32 len),
+                                        void *sctx) __attribute__((weak));
+extern i32 mc_storage_log_find_latest(const void *fl_ptr, u32 start, u32 end,
+                                      u32 *out_data_addr) __attribute__((weak));
 
 OtaPolicy g_comp_ota_policy;
 u8        g_comp_ota_roots[128];
@@ -316,27 +322,40 @@ static void load_clock_journal(NodeState *node, const FlashOps *fl, u32 addr0, u
 }
 
 static void load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratch_4k) {
-    u32 best_seq = 0, best_data = 0, best_len = 0;
-    u32 at = base;
-    while (at + 16u <= end) {
-        if (fl->read(fl->ctx, at, scratch_4k, 16u) != MC_FL_OK) break;
-        if (mc_rd_le32(scratch_4k) != 0x474C434Du) { /* "MCLG" */
-            at = ((at >> 12) + 1u) << 12;
-            continue;
+    u32 best_data = 0u, best_len = 0u;
+    if (mc_storage_log_find_latest) {
+        i32 n = mc_storage_log_find_latest(fl, base, end, &best_data);
+        if (n < 0) return;
+        best_len = (u32)n;
+    } else {
+        u32 best_seq = 0u;
+        u32 at = base;
+        while (at + 16u <= end) {
+            if (fl->read(fl->ctx, at, scratch_4k, 16u) != MC_FL_OK) break;
+            if (mc_rd_le32(scratch_4k) != 0x474C434Du) { /* "MCLG" */
+                at = ((at >> 12) + 1u) << 12;
+                continue;
+            }
+            u32 seq = mc_rd_le32(scratch_4k + 4u);
+            u32 len = mc_rd_le32(scratch_4k + 8u);
+            u32 dstart = at + 16u;
+            if (dstart + len > end) {
+                at = ((at >> 12) + 1u) << 12;
+                continue;
+            }
+            if (best_seq == 0u || (i32)(seq - best_seq) > 0) {
+                best_seq = seq;
+                best_data = dstart;
+                best_len = len;
+            }
+            at += (len + 19u) & ~3u;
         }
-        u32 seq = mc_rd_le32(scratch_4k + 4u);
-        u32 len = mc_rd_le32(scratch_4k + 8u);
-        u32 dstart = at + 16u;
-        if (dstart + len > end) break;
-        if (best_seq == 0u || (i32)(seq - best_seq) > 0) {
-            best_seq = seq;
-            best_data = dstart;
-            best_len = len;
-        }
-        at += (len + 19u) & ~3u;
     }
 
-    if (best_len < COMP_CONT_DISK_LEN) return;
+    if (best_len < COMP_CONT_DISK_LEN) {
+        g_comp_contact_cnt = 0u;
+        return;
+    }
     u32 cnt = 0;
     while (best_len >= COMP_CONT_DISK_LEN && cnt < COMP_MAX_CONTACTS) {
         if (fl->read(fl->ctx, best_data, scratch_4k, COMP_CONT_DISK_LEN) != MC_FL_OK) break;
@@ -544,6 +563,7 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     }
 
     g_comp_mcrs_base = comp_base;
+    g_comp_mcrs_size = comp_size;
     apply_id(node, scratch_4k);
     got_id = 1u;
 
@@ -565,6 +585,7 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     u32 log_off = 0x28000u;
     n = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, scratch_4k, 32u);
     if (n == 4 && mc_rd_le32(scratch_4k) == 0x676E6972u) log_off = 0x14000u; /* "ring" */
+    g_comp_mclg_off = log_off;
     if (log_off < comp_size) {
         load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
     }
@@ -753,6 +774,8 @@ u32 mc_companion_lnt_take_back(NodeState *node, const FlashOps *fl, u8 *scratch_
     }
     g_comp_mcrs_lent = 0u;
     g_comp_mcrs_base = comp_base;
+    g_comp_mcrs_size = comp_size;
+    g_comp_mclg_off  = 0x14000u;
     return 1u;
 }
 
@@ -807,9 +830,13 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     n = mc_storage_load_pair_safe(fl, comp_base + 0x4000u, comp_base + 0x5000u, scratch_4k, 3072u);
     if (n >= 65) apply_channels(scratch_4k, (u32)n);
 
+    g_comp_mcrs_base = comp_base;
+    g_comp_mcrs_size = comp_size;
+
     u32 log_off = 0x28000u;
     n = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, scratch_4k, 32u);
     if (n == 4 && mc_rd_le32(scratch_4k) == 0x676E6972u) log_off = 0x14000u; /* "ring" */
+    g_comp_mclg_off = log_off;
     if (log_off < comp_size) {
         load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
     }
@@ -940,6 +967,79 @@ u32 mc_companion_load_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     i32 n = mc_storage_load_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, 3584u);
     if (n <= 0) return 0u;
     apply_prefs(node, scratch_4k, (u32)n, 0);
+    return 1u;
+}
+
+static void pack_contacts_stream(void *sctx, u32 offset, u8 *dst, u32 len) {
+    u32 cnt = *(const u32 *)sctx;
+    u32 rem = len;
+    u32 pos = 0u;
+    u32 rec_idx = mc_udivmod32(offset, COMP_CONT_DISK_LEN, &pos);
+    while (rem > 0u) {
+        if (rec_idx >= cnt) {
+            *dst++ = 0u;
+            rem--;
+            continue;
+        }
+        const u8 *raw = (const u8 *)&g_comp_contacts[rec_idx];
+        u32 take = COMP_CONT_DISK_LEN - pos;
+        if (take > rem) take = rem;
+        for (u32 i = 0u; i < take; i++) {
+            u32 ro = pos + i;
+            *dst++ = (ro < 67u) ? raw[ro] : raw[ro + 1u];
+        }
+        rem -= take;
+        pos += take;
+        if (pos >= COMP_CONT_DISK_LEN) {
+            pos = 0u;
+            rec_idx++;
+        }
+    }
+}
+
+u32 mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size) {
+    if (!fl || comp_base == 0u || comp_size <= 0x14000u || !mc_storage_log_append_stream) return 0u;
+    u32 cnt = g_comp_contact_cnt;
+    if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
+    u32 len = cnt * COMP_CONT_DISK_LEN;
+    u32 total = (16u + len + 3u) & ~3u;
+
+    u32 log_off = g_comp_mclg_off;
+    u32 need_ring_tag = 0u;
+    if (log_off == 0u) {
+        log_off = 0x14000u;
+        need_ring_tag = 1u;
+    } else if (log_off == 0x28000u &&
+               (comp_size <= 0x28000u || total > ((comp_size - 0x28000u) >> 1)) &&
+               total <= ((comp_size - 0x14000u) >> 1)) {
+        /* Upgrade legacy 0x28000 layout -> 0x14000 "ring" layout power-fail-safely */
+        log_off = 0x14000u;
+        need_ring_tag = 1u;
+    }
+    if (log_off >= comp_size) return 0u;
+
+    if (!mc_storage_log_append_stream(fl, comp_base + log_off, comp_base + comp_size,
+                                      len, pack_contacts_stream, &cnt)) {
+        return 0u;
+    }
+    if (need_ring_tag && mc_storage_save_pair_safe) {
+        static const u8 ring_tag[4] = { 'r', 'i', 'n', 'g' };
+        mc_storage_save_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, ring_tag, 4u);
+    }
+    g_comp_mclg_off = log_off;
+    return 1u;
+}
+
+u32 mc_companion_load_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k) {
+    if (!fl || comp_base == 0u || comp_size <= 0x14000u || !scratch_4k) return 0u;
+    u32 log_off = 0x28000u;
+    if (mc_storage_load_pair_safe) {
+        i32 n = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, scratch_4k, 32u);
+        if (n == 4 && mc_rd_le32(scratch_4k) == 0x676E6972u) log_off = 0x14000u; /* "ring" */
+    }
+    g_comp_mclg_off = log_off;
+    if (log_off >= comp_size) return 0u;
+    load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
     return 1u;
 }
 

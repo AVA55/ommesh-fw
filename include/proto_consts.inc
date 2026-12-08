@@ -6,6 +6,7 @@
 /* --- Companion Table Strides & Limits --- */
 .equ COMP_CONT_DISK_LEN,     151
 .equ COMP_CONT_STRIDE,       152
+.equ COMP_MAX_CONTACTS,      350
 .equ COMP_CHAN_STRIDE,       68
 .equ COMP_MAX_CHANNELS,      40
 .equ COMP_MSGQ_STRIDE,       180

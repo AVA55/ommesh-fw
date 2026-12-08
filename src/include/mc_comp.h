@@ -8,7 +8,9 @@
 #include "mc_core.h"
 
 #define COMP_FW_VER_CODE        14u
-#define COMP_MAX_CONTACTS       128u
+#ifndef COMP_MAX_CONTACTS
+#define COMP_MAX_CONTACTS       350u
+#endif
 #define COMP_MSGQ_SLOTS         32u
 #define COMP_CONN_STRIDE        36u
 
@@ -177,7 +179,10 @@ extern u32          g_comp_ble_pin;
 extern u32          g_comp_pin;          /* alias for g_comp_ble_pin (Xtensa app_companion.S) */
 extern u32          g_comp_pin_dirty;
 extern u32          g_comp_name_dirty;
+extern u32          g_comp_contacts_dirty;
 extern u32          g_comp_mcrs_base;
+extern u32          g_comp_mcrs_size;
+extern u32          g_comp_mclg_off;
 extern u32          g_comp_mcrs_lent;
 extern u32          g_comp_bonds_len;
 extern u8           g_comp_bonds_buf[200];
@@ -214,6 +219,8 @@ u32  mc_companion_ota_check_trigger(NodeState *node, void *ota_sess, Packet *out
 u32  mc_companion_ota_check_rx(NodeState *node, const Packet *pkt);
 
 u32  mc_companion_find_pub_by_prefix6(const u8 *prefix6, u8 *out_pub32);
+u32  mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size);
+u32  mc_companion_load_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k);
 #if defined(ARCH_ARM)
 u32  mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
                                   u8 *scratch_4k, u32 *out_fem_lna);

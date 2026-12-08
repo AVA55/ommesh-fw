@@ -719,6 +719,7 @@
 /* === From include/proto_consts.inc === */
 #define COMP_CONT_DISK_LEN               (151)
 #define COMP_CONT_STRIDE                 (152)
+#define COMP_MAX_CONTACTS                (350)
 #define COMP_CHAN_STRIDE                 (68)
 #define COMP_MAX_CHANNELS                (40)
 #define COMP_MSGQ_STRIDE                 (180)

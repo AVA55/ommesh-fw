@@ -139,6 +139,42 @@ static u32 sfs_write_chunked(const SfsFlashOps *fl, u32 addr, const u8 *data, u3
     return 1;
 }
 
+typedef void (*SfsStreamFn)(void *sctx, u32 offset, u8 *dst, u32 len);
+
+static u32 sfs_stream_crc32(u32 len, SfsStreamFn fn, void *sctx) {
+    u8 buf[64];
+    u32 crc = 0xFFFFFFFFu;
+    u32 off = 0u;
+    while (off < len) {
+        u32 n = len - off;
+        if (n > 64u) n = 64u;
+        fn(sctx, off, buf, n);
+        crc = sfs_crc32_update(crc, buf, n);
+        off += n;
+    }
+    return ~crc;
+}
+
+static u32 sfs_write_stream(const SfsFlashOps *fl, u32 addr, u32 len,
+                            SfsStreamFn fn, void *sctx) {
+    __attribute__((aligned(4))) u8 buf[64];
+    u32 off = 0u;
+    while (off < len) {
+        u32 n = len - off;
+        if (n > 64u) n = 64u;
+        u32 alen = (n + 3u) & ~3u;
+        fn(sctx, off, buf, n);
+        for (u32 i = n; i < alen; i++) buf[i] = 0xFFu;
+        if (!fl_write(fl, addr + off, buf, alen)) return 0u;
+        off += n;
+    }
+    return 1u;
+}
+
+static void sfs_mem_stream_fn(void *sctx, u32 offset, u8 *dst, u32 len) {
+    memcpy(dst, (const u8 *)sctx + offset, len);
+}
+
 /* ============================================================================
  * 1. Power-Fail-Safe Ring Log (#54/#55/#51/#26/#33)
  * ============================================================================ */
@@ -209,8 +245,8 @@ static u32 log_addr_safe(u32 at, u32 total, u32 latest_s, u32 latest_e, u32 end)
     return 0;
 }
 
-static u32 log_core_append(const SfsFlashOps *fl, LogCore *lc, u32 need_scan,
-                           const u8 *data, u32 len) {
+static u32 log_core_append_stream(const SfsFlashOps *fl, LogCore *lc, u32 need_scan,
+                                  u32 len, SfsStreamFn read_fn, void *sctx) {
     u32 hdr[4];
 
     /* 1. Resolve any pending ambiguous commit (#51) */
@@ -281,11 +317,11 @@ static u32 log_core_append(const SfsFlashOps *fl, LogCore *lc, u32 need_scan,
     hdr[0] = SFS_LOG_MAGIC;
     hdr[1] = seq;
     hdr[2] = len;
-    hdr[3] = sfs_crc32(data, len);
+    hdr[3] = sfs_stream_crc32(len, read_fn, sctx);
 
     /* Write hdr[4..15] FIRST, body SECOND, LOG_MAGIC LAST (#54) */
     if (!sfs_write_chunked(fl, addr + 4u, (const u8 *)&hdr[1], 12u) ||
-        !sfs_write_chunked(fl, addr + SFS_HEADER, data, len)) {
+        !sfs_write_stream(fl, addr + SFS_HEADER, len, read_fn, sctx)) {
         lc->head = ceil_sec(addr + total);
         lc->seq = seq + 1u;
         return 0;
@@ -304,6 +340,33 @@ static u32 log_core_append(const SfsFlashOps *fl, LogCore *lc, u32 need_scan,
     lc->head = addr + total;
     lc->seq = seq + 1u;
     return 1;
+}
+
+static u32 log_core_append(const SfsFlashOps *fl, LogCore *lc, u32 need_scan,
+                           const u8 *data, u32 len) {
+    return log_core_append_stream(fl, lc, need_scan, len, sfs_mem_stream_fn, (void *)(uintptr_t)data);
+}
+
+u32 mc_storage_log_append_stream(const void *fl_ptr, u32 start, u32 end,
+                                 u32 len,
+                                 void (*read_fn)(void *sctx, u32 offset, u8 *dst, u32 len),
+                                 void *sctx) {
+    const SfsFlashOps *fl = (const SfsFlashOps *)fl_ptr;
+    if (!fl || end <= start || (len > 0u && !read_fn)) return 0u;
+    LogCore lc = { start, end, 0, 0, 0, 0, 0, 0 };
+    return log_core_append_stream(fl, &lc, 1u, len, read_fn, sctx);
+}
+
+i32 mc_storage_log_find_latest(const void *fl_ptr, u32 start, u32 end, u32 *out_data_addr) {
+    const SfsFlashOps *fl = (const SfsFlashOps *)fl_ptr;
+    u32 hdr[4];
+    if (!fl || !out_data_addr || end <= start) return -1;
+    LogCore lc = { start, end, 0, 0, 0, 0, 0, 0 };
+    if (!log_core_scan(fl, &lc)) return -1;
+    if (lc.latest_s == lc.latest_e) return -1;
+    if (!fl_read(fl, lc.latest_s, (u8 *)hdr, SFS_HEADER)) return -1;
+    *out_data_addr = lc.latest_s + SFS_HEADER;
+    return (i32)hdr[2];
 }
 
 static i32 log_core_read_latest(const SfsFlashOps *fl, LogCore *lc, u8 *out, u32 cap) {

@@ -636,7 +636,48 @@ static void comp_mcui_load(void) {
     }
 }
 
+static u32 s_contacts_dirty_ms;
+
+static void comp_contacts_poll_save(u32 force) {
+    if (g_comp_contacts_dirty == 0u) {
+        s_contacts_dirty_ms = 0u;
+        return;
+    }
+    u32 now_ms = hal_millis();
+    if (!force) {
+        if (s_contacts_dirty_ms == 0u) {
+            s_contacts_dirty_ms = now_ms ? now_ms : 1u;
+            return;
+        }
+        if ((u32)(now_ms - s_contacts_dirty_ms) < 2000u) return;
+#if defined(ARCH_XTENSA)
+        /* Defer ESP32-S3 SPI flash erase while BLE is connected (rsil 15 would stall link) */
+        if (hal_ble_is_connected() != 0u) return;
+#endif
+    }
+    g_comp_contacts_dirty = 0u;
+    s_contacts_dirty_ms = 0u;
+#if !defined(ARCH_RV32)
+    hal_wdt_feed();
+#endif
+#if defined(ARCH_ARM)
+    if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u &&
+        g_comp_mcrs_base != 0u && g_comp_mcrs_size != 0u) {
+        mc_companion_save_contacts((const FlashOps *)g_app_flash_ops,
+                                   g_comp_mcrs_base, g_comp_mcrs_size);
+    }
+#else
+    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size != 0u) {
+        mc_companion_save_contacts(&g_esp_flash_ops, g_esp_comp_base, g_esp_comp_size);
+    }
+#endif
+#if !defined(ARCH_RV32)
+    hal_wdt_feed();
+#endif
+}
+
 static void comp_mcui_poll_save(void) {
+    comp_contacts_poll_save(0u);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     if (ps && ps->prefs_dirty != 0u) {
         ps->prefs_dirty = 0u;
@@ -908,6 +949,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
         }
         if (g_node_state.flags & NODE_FLAG_ADVERT) comp_send_advert();
         if (g_node_state.flags & NODE_FLAG_POWEROFF) {
+            comp_contacts_poll_save(1u);
             comp_mcui_poll_save();
             comp_refresh_ui(now_ms);
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_POWEROFF);
@@ -943,6 +985,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 #endif
         }
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
+            if (g_cli_prefs.erase_req == 0u) comp_contacts_poll_save(1u);
             comp_factory_erase_flash();
             hal_delay_ms(50u);
             hal_reboot();
@@ -1565,6 +1608,26 @@ static void comp_boot_init(void) {
                 mc_log_append_safe(g_app_flash_ops, g_log_st, id_buf, 96u);
             }
         }
+        if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_base == 0u) {
+            u32 cb = 0x0008F000u, cs = 0x00042000u;
+            if (bid == BOARD_T096 || bid == BOARD_MESHPOCKET) {
+                cb = 0x0009C000u; cs = 0x00038000u;
+            } else if (bid == BOARD_TECHO) {
+                cb = 0x01010000u; cs = 0x00100000u;
+            }
+            u32 probe = 0u;
+            if (_app_fl_read(NULL, cb, (u8 *)&probe, 4u) == MC_FL_OK &&
+                probe == 0xFFFFFFFFu) {
+                u8 mcrs_id[96];
+                memcpy(mcrs_id, g_node_state.prv_key, 64u);
+                memcpy(mcrs_id + 64u, g_node_state.pub_key, 32u);
+                if (mc_storage_save_pair_safe(g_app_flash_ops, cb, cb + 0x1000u, mcrs_id, 96u)) {
+                    g_comp_mcrs_base = cb;
+                    g_comp_mcrs_size = cs;
+                    g_comp_mclg_off  = 0u;
+                }
+            }
+        }
     }
 
     comp_mcui_load();
@@ -1740,6 +1803,17 @@ static void comp_boot_init(void) {
             u8 seed[MC_SEED_SIZE];
             hal_rng_fill(seed, MC_SEED_SIZE);
             mc_ed25519_from_seed(seed, g_node_state.prv_key, g_node_state.pub_key);
+        }
+        if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size > 0x14000u) {
+            u8 mcrs_id[96];
+            memcpy(mcrs_id, g_node_state.prv_key, 64u);
+            memcpy(mcrs_id + 64u, g_node_state.pub_key, 32u);
+            if (mc_storage_save_pair_safe(&g_esp_flash_ops, g_esp_comp_base,
+                                          g_esp_comp_base + 0x1000u, mcrs_id, 96u)) {
+                g_comp_mcrs_base = g_esp_comp_base;
+                g_comp_mcrs_size = g_esp_comp_size;
+                g_comp_mclg_off  = 0u;
+            }
         }
     }
 
@@ -1965,6 +2039,7 @@ void app_main(void) {
         }
 #endif
         if (g_node_state.flags & NODE_FLAG_POWEROFF) {
+            comp_contacts_poll_save(1u);
             comp_mcui_poll_save();
             comp_refresh_ui(now_ms);
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_POWEROFF);
@@ -2001,6 +2076,7 @@ void app_main(void) {
         }
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
+            if (g_cli_prefs.erase_req == 0u) comp_contacts_poll_save(1u);
             comp_factory_erase_flash();
 #if defined(ARCH_ARM)
             sd_ble_stop();

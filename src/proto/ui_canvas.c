@@ -597,7 +597,7 @@ void ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, 
     u8  *carr   = (u8 *)mc_weak_ptr((void *)g_comp_contacts);
     if (ccnt_p && carr) {
         u32 cnt = *ccnt_p;
-        if (cnt > 128u) cnt = 128u;
+        if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
         for (u32 i = 0; i < cnt; i++) {
             const u8 *c = carr + i * COMP_CONT_STRIDE_UI;
             if (memcmp(c, nbr, 8) == 0 && c[32] != 0) {
