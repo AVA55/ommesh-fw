@@ -13,9 +13,22 @@ extern u32 mc_ui_btn_event(void *st, u32 down, u32 now_ms);
  * ARM Cortex-M4 (nRF52840): NVMC FlashOps, OTA Staging + SRAM Self-Updater
  * ============================================================================ */
 #define SD_APP_VECTORS          0x00026000u
-#define OTA_NRF_STAGE_BASE      0x0004C000u
-#define OTA_NRF_STAGE_CAP_STD   0x00040000u
+#if defined(ROLE_COMPANION)
+/* Companion flash map (promicro/t114/t096/mesh-pocket):
+ *   0x26000..0x4FFFF (168 KiB) running app
+ *   0x50000..0x89FFF (232 KiB std / 224 KiB t096) OTA staging (below BLE_BONDS @ 0x8A000) */
+#define OTA_NRF_STAGE_BASE      0x00050000u
+#define OTA_NRF_STAGE_CAP_STD   0x0003A000u
 #define OTA_NRF_STAGE_CAP_T096  0x00038000u
+#else
+/* Repeater flash map (promicro/t114):
+ *   0x26000..0x5FFFF (232 KiB) running app
+ *   0x60000..0xD7FFF (480 KiB) OTA staging (below SAVED_FIRST @ 0xD8000 / flash_data @ 0xDA000) */
+#define OTA_NRF_STAGE_BASE      0x00060000u
+#define OTA_NRF_STAGE_CAP_STD   0x00078000u
+#define OTA_NRF_STAGE_CAP_T096  0x00038000u
+#endif
+#define OTA_NRF_MAX_APP_LEN     (OTA_NRF_STAGE_BASE - SD_APP_VECTORS)
 #define OTA_TECHO_STAGE_BASE    0x01110000u
 #define OTA_TECHO_STAGE_CAP     0x000E0000u
 #define OTA_TECHO_SAVED_FIRST   0x011FE000u
@@ -193,10 +206,13 @@ u32 _app_ota_activate(void *ctx, u32 img_len, u32 allow_no_rollback) {
         mc_wr_le32(rec + 16u, old_len);
         mc_wr_le32(rec + 20u, ~old_len);
         _app_fl_write(0, OTA_TECHO_RECORD, rec, 24u);
-    } else if (g_nrf_sim_flash_ptr == 0u) {
-        mc_inplace_build_plan((const u8 *)(uintptr_t)SD_APP_VECTORS, OTA_SECTOR_SIZE,
-                              (const u8 *)(uintptr_t)OTA_NRF_STAGE_BASE, OTA_SECTOR_SIZE,
-                              OTA_SECTOR_SIZE, g_plan_buf, sizeof(g_plan_buf));
+    } else {
+        if (img_len > OTA_NRF_MAX_APP_LEN) return OTA_ERR_TOO_LARGE;
+        if (g_nrf_sim_flash_ptr == 0u) {
+            mc_inplace_build_plan((const u8 *)(uintptr_t)SD_APP_VECTORS, OTA_SECTOR_SIZE,
+                                  (const u8 *)(uintptr_t)OTA_NRF_STAGE_BASE, OTA_SECTOR_SIZE,
+                                  OTA_SECTOR_SIZE, g_plan_buf, sizeof(g_plan_buf));
+        }
     }
 
     u32 trial_sec = 0x000E2000u;
@@ -279,12 +295,14 @@ void _sram_switch_to_installer(u32 app_start, u32 inst_sp, u32 inst_reset) {
     );
 }
 
-/* SRAM-resident NVMC self-updater: copies 0x4C000.. -> 0x26000.. and resets.
- * Copies pages 1..N-1 FIRST, then page 0 (0x26000) LAST with word 0 (SP) written last! */
+/* SRAM-resident NVMC self-updater: copies stage_base.. -> 0x26000.. and resets.
+ * Copies pages 1..N-1 FIRST, then page 0 (0x26000) LAST with word 0 (SP) written last!
+ * Precondition: len_aligned <= stage_base - 0x26000 so src and dst are strictly disjoint. */
 __attribute__((section(".data.sram_ota_apply"), naked, noinline))
-void _sram_nvmc_apply_app(u32 len_aligned) {
+void _sram_nvmc_apply_app(u32 len_aligned, u32 stage_base) {
     __asm__ volatile(
         "cpsid   i\n"
+        "mov     r8, r1\n"
         "movw    r1, #0x0600\n"
         "movt    r1, #0x4001\n"
         "movw    r2, #0x4635\n"
@@ -299,8 +317,7 @@ void _sram_nvmc_apply_app(u32 len_aligned) {
         "movt    r3, #0x4001\n"
         "movw    r4, #0x7000\n"
         "movt    r4, #0x0002\n"
-        "movw    r5, #0xD000\n"
-        "movt    r5, #0x0004\n"
+        "add.w   r5, r8, #4096\n"
         "movw    r6, #0x6000\n"
         "movt    r6, #0x0002\n"
         "adds    r6, r6, r0\n"
@@ -327,8 +344,7 @@ void _sram_nvmc_apply_app(u32 len_aligned) {
         "20:\n"
         "movw    r4, #0x6000\n"
         "movt    r4, #0x0002\n"
-        "movw    r5, #0xC000\n"
-        "movt    r5, #0x0004\n"
+        "mov     r5, r8\n"
         "str     r2, [r1, #0]\n"
         "21: ldr r7, [r3, #0x400]; tst r7, #1; beq 21b\n"
         "movs    r7, #2; str r7, [r3, #0x504]\n"
@@ -416,7 +432,7 @@ void _app_apply_ota_if_ready(void) {
         }
         return;
     }
-    _sram_nvmc_apply_app((len + 3u) & ~3u);
+    _sram_nvmc_apply_app((len + 3u) & ~3u, OTA_NRF_STAGE_BASE);
 }
 
 u32 app_techo_rollback(void) {

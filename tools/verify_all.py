@@ -384,8 +384,17 @@ def _build_and_verify_board(board: str, role: str, cfg, quiet: bool = False):
         uf2 = ROOT / "dist" / f"{board}-{role}.uf2"
         binf = ROOT / "dist" / f"{board}-{role}.bin"
         nblk, app_len = verify_uf2(uf2, binf)
-        detail = f"UF2 {nblk} blks, CRC16=0, MCRS-NRF OK"
         pkg_sz = binf.stat().st_size
+        # Guard: internal-flash nRF52840 images must stay strictly below OTA_NRF_STAGE_BASE
+        # so OTA staging never erases running code and _sram_nvmc_apply_app src/dst stay disjoint.
+        if board != "t-echo":
+            stage_base = 0x60000 if role == "repeater" else 0x50000
+            max_app = stage_base - 0x26000
+            assert pkg_sz <= max_app, (
+                f"{board}-{role}.bin ({pkg_sz} B) exceeds nRF52840 OTA_NRF_STAGE_BASE "
+                f"0x{stage_base:X} budget ({max_app} B)"
+            )
+        detail = f"UF2 {nblk} blks, CRC16=0, MCRS-NRF OK"
     else:
         binf = ROOT / "dist" / f"{board}-{role}.bin"
         entry = verify_esp_image(cfg["pkg"], binf)
