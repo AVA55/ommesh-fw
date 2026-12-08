@@ -214,6 +214,7 @@ static void rptr_handle_radio_rx(const u8 *buf, u32 len) {
     g_pkt[PKT_OFF_PATH_LEN] = post_plen;
     if (route >= ROUTE_FORWARD_FLOOD) {
         rptr_tx_packet(g_pkt);
+        wr_le32(g_node + NODE_OFF_FWD_COUNT, rd_le32(g_node + NODE_OFF_FWD_COUNT) + 1u);
     }
 }
 

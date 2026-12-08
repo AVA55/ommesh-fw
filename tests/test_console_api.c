@@ -34,6 +34,32 @@ extern void mc_cli_region_reset(void);
 extern void mc_cli_prefs_reset(void);
 extern u32  mc_cli_tempradio_tick(void *node, u32 now_ms);
 extern u32  mc_cli_build_discover_pkt(const void *node, u32 tag, void *out_pkt);
+extern u32  mc_advert_build_packet(const void *node, void *pkt);
+extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *out_reply, void *out_ack);
+extern void mc_packet_hash(const void *pkt, u8 *hash8);
+extern u32  mc_rptr_get_af(void);
+extern u32  mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h);
+extern void mc_txq_init(void *q);
+extern u32  mc_txq_calc_delay_ms(const void *node, const void *pkt, u32 route_act, u32 enc_len);
+extern u32  mc_txq_enqueue(void *q, void *node, const void *pkt, const u8 *hash8,
+                           u32 now_ms, u32 delay_ms, u8 flags,
+                           void (*log_write)(const u8 *buf, u32 len));
+extern u32  mc_txq_poll(void *q, void *node, u32 now_ms, void *duty_st, const void *ops);
+extern void mc_rptr_log_rx(void (*log_write)(const u8 *buf, u32 len),
+                           const void *pkt, u32 raw_len, i16 rssi_dbm);
+extern u32  mc_repeater_flush_dirty(void *node, void *ps, const void *fl, u32 data_base,
+                                    u8 *scratch_4k, u32 now_ms, void *retry,
+                                    void (*log_write)(const u8 *buf, u32 len));
+extern u32  mc_dutycycle_allow(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 factor);
+extern u32  g_rptr_txq_len;
+#if !defined(ARCH_RV32)
+extern u32  sx1262_init(const void *cfg);
+extern u32  sx1262_set_rx(void);
+extern void mock_hal_reset_state(void);
+extern u32  mock_reg_rxgain;
+extern u32  mock_cmd_count;
+extern u8   mock_cmd_log[];
+#endif
 extern void mc_region_transport_key(const u8 *name, u32 len, u8 *key16);
 extern u16  mc_region_pkt_code(const u8 *key16, const void *pkt);
 extern u32  g_comp_ble_pin;
@@ -1498,8 +1524,13 @@ static u32 cfl_read(void *ctx, u32 addr, u8 *dst, u32 len) {
     memcpy(dst, g_con_flash + addr, len);
     return CFL_OK;
 }
+static u32 g_cfl_fail_writes = 0u;
 static u32 cfl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
     (void)ctx;
+    if (g_cfl_fail_writes != 0u) {
+        g_cfl_fail_writes--;
+        return CFL_ERR;
+    }
     if (addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
     for (u32 i = 0; i < len; i++) g_con_flash[addr + i] &= src[i];
     return CFL_OK;
@@ -1920,6 +1951,375 @@ static void test_sec18_runtime(void) {
     sec_end();
 }
 
+/* ============================================================================
+ * 19. Repeater Issues Regression Suite (#2, #4-#13)
+ * ============================================================================ */
+typedef struct {
+    u32  (*duty_allow)(void *duty_st, u32 now_ms, u32 airtime_ms, u32 factor);
+    u32  (*radio_cad)(void);
+    u32  (*radio_tx)(const u8 *buf, u32 len);
+    void (*radio_set_rx)(void);
+    void (*led_set)(u32 on);
+    void (*log_write)(const u8 *buf, u32 len);
+} TestTxOps;
+
+typedef struct {
+    u32 next_retry_ms;
+    u8  fail_streak;
+    u8  _pad[3];
+} TestPersistRetry;
+
+static ALIGN4 u8 t_txq[2560];
+static ALIGN4 u8 t_duty[24];
+static ALIGN4 u8 t_node_aux[NODE_STRUCT_SIZE];
+static u32 g_t19_cad_calls;
+static u32 g_t19_cad_busy_left;
+static u32 g_t19_tx_calls;
+static u32 g_t19_tx_rc;
+static u32 g_t19_last_af;
+static u32 g_t19_duty_calls;
+static u8  g_t19_log_buf[512];
+static u32 g_t19_log_len;
+
+static u32 t19_duty_cb(void *d, u32 now_ms, u32 air, u32 factor) {
+    g_t19_duty_calls++;
+    g_t19_last_af = factor;
+    return mc_dutycycle_allow(d, now_ms, air, factor);
+}
+static u32 t19_cad_cb(void) {
+    g_t19_cad_calls++;
+    if (g_t19_cad_busy_left > 0u) {
+        g_t19_cad_busy_left--;
+        return 1u;
+    }
+    return 0u;
+}
+static u32 t19_tx_cb(const u8 *buf, u32 len) {
+    (void)buf; (void)len;
+    g_t19_tx_calls++;
+    return g_t19_tx_rc;
+}
+static void t19_log_cb(const u8 *buf, u32 len) {
+    for (u32 i = 0u; i < len && g_t19_log_len + 1u < sizeof(g_t19_log_buf); i++) {
+        g_t19_log_buf[g_t19_log_len++] = buf[i];
+    }
+    g_t19_log_buf[g_t19_log_len] = 0u;
+}
+
+static void test_sec19_issues_regression(void) {
+    sec_begin("19. Repeater Issues Regression (#2, #4-#13)");
+    static ALIGN4 u8 pkt[PKT_STRUCT_SIZE];
+    static ALIGN4 u8 rep[PKT_STRUCT_SIZE];
+    static ALIGN4 u8 ack[PKT_STRUCT_SIZE];
+
+    init_nodes();
+    mc_cli_prefs_reset();
+    mc_cli_region_reset();
+    mc_stats_reset(t_node_r);
+    t_node_r[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1760000100u);
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, 0u);
+    memset(t_node_r + NODE_OFF_SEEN, 0, SEEN_STRUCT_SIZE);
+
+    /* --- Issue #2: Direct neighbors (0-hop repeaters only, oldest eviction, discover resp) --- */
+    /* A -> B -> C: relayed Repeater advert (1 hop) MUST NOT enter C's direct neighbors */
+    memset(t_node_aux, 0, sizeof(t_node_aux));
+    u8 seed_a[32]; memset(seed_a, 0xA1, 32u);
+    mc_ed25519_from_seed(seed_a, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
+    t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    wr_le32(t_node_aux + NODE_OFF_RTC_SEC, 1760000100u);
+    memcpy(t_node_aux + NODE_OFF_NAME, "NodeA", 6u);
+    mc_advert_build_packet(t_node_aux, pkt);
+    pkt[PKT_OFF_PATH_LEN] = 1u; /* relayed via B (1 hop) */
+    pkt[PKT_OFF_PATH + 0] = 0xBBu;
+    pkt[PKT_OFF_SNR] = 20;
+    mc_mesh_route_rx(t_node_r, pkt);
+    expect_cond("#2: multi-hop advert excluded from neighbors",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 0u, "cnt==0");
+
+    /* 0-hop CHAT advert MUST NOT enter repeater's direct neighbors */
+    t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_CHAT;
+    wr_le32(t_node_aux + NODE_OFF_RTC_SEC, 1760000101u);
+    mc_advert_build_packet(t_node_aux, pkt);
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    mc_mesh_route_rx(t_node_r, pkt);
+    expect_cond("#2: 0-hop chat advert excluded from neighbors",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 0u, "cnt==0");
+
+    /* 0-hop REPEATER advert from B MUST enter C's direct neighbors */
+    u8 seed_b[32]; memset(seed_b, 0xB2, 32u);
+    mc_ed25519_from_seed(seed_b, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
+    t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    wr_le32(t_node_aux + NODE_OFF_RTC_SEC, 1760000102u);
+    mc_advert_build_packet(t_node_aux, pkt);
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    pkt[PKT_OFF_SNR] = 16;
+    mc_mesh_route_rx(t_node_r, pkt);
+    expect_cond("#2: 0-hop repeater advert added",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 1u &&
+                memcmp(t_node_r + NODE_OFF_NEIGHBORS, t_node_aux + NODE_OFF_PUB_KEY, 32u) == 0,
+                "B added");
+
+    /* Overflow eviction: fill 16 slots, slot 5 oldest (ts=1005), slot 0 newest (ts=2000) */
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, NEIGHBOR_MAX);
+    for (u32 i = 0u; i < NEIGHBOR_MAX; i++) {
+        u8 *nb = t_node_r + NODE_OFF_NEIGHBORS + i * NEIGHBOR_STRIDE;
+        memset(nb, 0, NEIGHBOR_STRIDE);
+        nb[0] = (u8)(0x10u + i);
+        nb[1] = 0x77u;
+        wr_le32(nb + 32u, (i == 5u) ? 1005u : (2000u - i));
+    }
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 2500u);
+    u8 seed_new_nb[32]; memset(seed_new_nb, 0xD4, 32u);
+    mc_ed25519_from_seed(seed_new_nb, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
+    t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    wr_le32(t_node_aux + NODE_OFF_RTC_SEC, 2500u);
+    mc_advert_build_packet(t_node_aux, pkt);
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    mc_mesh_route_rx(t_node_r, pkt);
+    expect_cond("#2: overflow evicts oldest (slot 5), keeps slot 0",
+                t_node_r[NODE_OFF_NEIGHBORS + 0 * NEIGHBOR_STRIDE] == 0x10u &&
+                memcmp(t_node_r + NODE_OFF_NEIGHBORS + 5 * NEIGHBOR_STRIDE,
+                       t_node_aux + NODE_OFF_PUB_KEY, 32u) == 0,
+                "oldest evicted");
+
+    /* discover.neighbors response updates neighbor table (and rejects mismatched tag) */
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, 0u);
+    mc_cli_build_discover_pkt(t_node_r, 0x22334455u, pkt);
+    u8 pub_e[32]; memset(pub_e, 0xE5, 32u);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER]   = (u8)((MC_PT_CONTROL << 2) | MC_ROUTE_DIRECT);
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    pkt[PKT_OFF_SNR]      = 24;
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 38u);
+    pkt[PKT_OFF_PAYLOAD + 0] = (u8)(CTL_TYPE_NODE_DISCOVER_RESP | MC_ADV_TYPE_REPEATER);
+    pkt[PKT_OFF_PAYLOAD + 1] = 20u;
+    wr_le32(pkt + PKT_OFF_PAYLOAD + 2, 0x99999999u); /* wrong tag */
+    memcpy(pkt + PKT_OFF_PAYLOAD + 6, pub_e, 32u);
+    mc_repeater_rx_admin_pkt(t_node_r, pkt, rep, ack);
+    expect_cond("#2: discover resp wrong tag ignored",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 0u, "wrong tag ignored");
+    wr_le32(pkt + PKT_OFF_PAYLOAD + 2, 0x22334455u); /* matching tag */
+    mc_repeater_rx_admin_pkt(t_node_r, pkt, rep, ack);
+    expect_cond("#2: discover resp updates neighbors",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 1u &&
+                memcmp(t_node_r + NODE_OFF_NEIGHBORS, pub_e, 32u) == 0,
+                "E added");
+
+    /* --- Issue #4: dutycycle & af respected by mc_rptr_get_af() & TX queue --- */
+    rptr_cmd("set dutycycle 10");
+    expect_cond("#4: dutycycle 10 -> af=9", mc_rptr_get_af() == 9u, "af=9");
+    rptr_cmd("set dutycycle 50");
+    expect_cond("#4: dutycycle 50 -> af=1", mc_rptr_get_af() == 1u, "af=1");
+    rptr_cmd("set af 0");
+    expect_cond("#4: af 0 -> af=0", mc_rptr_get_af() == 0u, "af=0");
+    rptr_cmd("set af 4");
+    expect_cond("#4: af 4 -> af=4", mc_rptr_get_af() == 4u, "af=4");
+
+    /* --- Issue #6: flood.advert.interval honored, 0 disables scheduled flood --- */
+    expect_cond("#6: flood interval 0 never fires",
+                mc_rptr_flood_advert_due(21600000u, 0u, 0u) == 0u &&
+                mc_rptr_flood_advert_due(86400000u, 0u, 0u) == 0u, "0=off");
+    expect_cond("#6: flood interval 3h fires at 10800000ms",
+                mc_rptr_flood_advert_due(10799999u, 0u, 3u) == 0u &&
+                mc_rptr_flood_advert_due(10800000u, 0u, 3u) == 1u, "3h");
+    expect_cond("#6: flood interval 12h does not fire at 6h, fires at 12h",
+                mc_rptr_flood_advert_due(21600000u, 0u, 12u) == 0u &&
+                mc_rptr_flood_advert_due(43200000u, 0u, 12u) == 1u, "12h");
+
+    /* --- Issues #5 & #9: radio.rxgain updates radio.flags, RADIO_DIRTY, SX1262 reg --- */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    rptr_cmd("set radio.rxgain off");
+    expect_cond("#9: radio.rxgain off clears flag & sets RADIO_DIRTY",
+                (t_node_r[NODE_OFF_RADIO + RCFG_OFF_FLAGS] & 1u) == 0u &&
+                (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_RADIO_DIRTY) != 0u, "off");
+#if !defined(ARCH_RV32)
+    mock_hal_reset_state();
+    sx1262_init(t_node_r + NODE_OFF_RADIO);
+    expect_cond("#9: SX1262 RX_GAIN reg = 0x94 when off", mock_reg_rxgain == 0x94u, "0x94");
+#endif
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    rptr_cmd("set radio.rxgain on");
+    expect_cond("#9: radio.rxgain on sets flag & sets RADIO_DIRTY",
+                (t_node_r[NODE_OFF_RADIO + RCFG_OFF_FLAGS] & 1u) == 1u &&
+                (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_RADIO_DIRTY) != 0u, "on");
+#if !defined(ARCH_RV32)
+    mock_hal_reset_state();
+    sx1262_init(t_node_r + NODE_OFF_RADIO);
+    expect_cond("#9: SX1262 RX_GAIN reg = 0x96 when on", mock_reg_rxgain == 0x96u, "0x96");
+    mock_cmd_count = 0u;
+    sx1262_set_rx();
+    {
+        u32 saw_set_rx = 0u;
+        for (u32 i = 0u; i < mock_cmd_count; i++) {
+            if (mock_cmd_log[i] == SX1262_CMD_SET_RX) saw_set_rx = 1u;
+        }
+        expect_cond("#5: sx1262_set_rx restarts RX (AGC reset)", saw_set_rx == 1u, "SET_RX");
+    }
+#endif
+
+    /* --- Issues #7, #8, #10, #12: txdelay/direct.txdelay, CAD toggle, CAD retry, fwd_count, log --- */
+    TestTxOps ops = { t19_duty_cb, t19_cad_cb, t19_tx_cb, 0, 0, t19_log_cb };
+    mc_txq_init(t_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    mc_stats_reset(t_node_r);
+    memset(t_node_r + NODE_OFF_SEEN, 0, SEEN_STRUCT_SIZE);
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD);
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 12u);
+    pkt[PKT_OFF_PAYLOAD + 0] = 0x42u;
+
+    /* #7: separate flood & direct delays */
+    rptr_cmd("set txdelay 0");
+    rptr_cmd("set direct.txdelay 0");
+    expect_cond("#7: flood delay == 0 when txdelay=0",
+                mc_txq_calc_delay_ms(t_node_r, pkt, ROUTE_FORWARD_FLOOD, 20u) == 0u, "0ms");
+    expect_cond("#7: direct delay == 0 when direct.txdelay=0",
+                mc_txq_calc_delay_ms(t_node_r, pkt, ROUTE_FORWARD_DIRECT, 20u) == 0u, "0ms");
+    rptr_cmd("set txdelay 1.0");
+    rptr_cmd("set direct.txdelay 0.5");
+    u32 d_flood = mc_txq_calc_delay_ms(t_node_r, pkt, ROUTE_FORWARD_FLOOD, 20u);
+    u32 d_direct = mc_txq_calc_delay_ms(t_node_r, pkt, ROUTE_FORWARD_DIRECT, 20u);
+    expect_cond("#7: non-zero flood & direct delays", d_flood > 0u && d_direct > 0u, "delays>0");
+
+    /* #8: CAD off skips radio_cad() */
+    rptr_cmd("set cad off");
+    rptr_cmd("set af 2");
+    rptr_cmd("log stop");
+    g_t19_cad_calls = 0u; g_t19_cad_busy_left = 5u; g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+    g_t19_duty_calls = 0u; g_t19_last_af = 99u; g_t19_log_len = 0u;
+    mc_txq_enqueue(t_txq, t_node_r, pkt, 0, 1000u, d_direct, 0x06u, t19_log_cb);
+    expect_cond("#7: not sent before txdelay expires",
+                mc_txq_poll(t_txq, t_node_r, 1000u, t_duty, &ops) == 0u && g_t19_tx_calls == 0u, "held");
+    expect_cond("#8+#4: CAD off skips CAD, active af=2 passed, TX succeeds",
+                mc_txq_poll(t_txq, t_node_r, 1000u + d_direct, t_duty, &ops) == 1u &&
+                g_t19_cad_calls == 0u && g_t19_tx_calls == 1u && g_t19_last_af == 2u, "cad_off");
+    expect_cond("#12: log stop emits nothing", g_t19_log_len == 0u, "quiet");
+
+    /* #10 + #12: CAD busy twice -> deferred -> 3rd poll free -> TX_DONE increments fwd_count */
+    rptr_cmd("set cad on");
+    rptr_cmd("log start");
+    wr_le32(t_node_r + NODE_OFF_TX_COUNT, 0u);
+    wr_le32(t_node_r + NODE_OFF_FWD_COUNT, 0u);
+    pkt[PKT_OFF_PAYLOAD + 0] = 0x77u;
+    u8 h_fwd[8];
+    mc_packet_hash(pkt, h_fwd);
+    u32 ract = mc_mesh_route_rx(t_node_r, pkt);
+    expect_cond("#10: route_rx does not prematurely increment fwd_count",
+                ract == ROUTE_FORWARD_FLOOD && rd_le32(t_node_r + NODE_OFF_FWD_COUNT) == 0u, "fwd==0");
+    g_t19_cad_calls = 0u; g_t19_cad_busy_left = 2u; g_t19_tx_calls = 0u; g_t19_tx_rc = 0u; g_t19_log_len = 0u;
+    mc_rptr_log_rx(t19_log_cb, pkt, 20u, -75);
+    mc_txq_enqueue(t_txq, t_node_r, pkt, h_fwd, 2000u, 0u, 0x07u, t19_log_cb);
+    expect_cond("#10: CAD busy #1 defers", mc_txq_poll(t_txq, t_node_r, 2000u, t_duty, &ops) == 0u && g_rptr_txq_len == 1u, "defer1");
+    expect_cond("#10: CAD busy #2 defers", mc_txq_poll(t_txq, t_node_r, 2100u, t_duty, &ops) == 0u && g_rptr_txq_len == 1u, "defer2");
+    expect_cond("#10: CAD free #3 transmits & increments fwd_count",
+                mc_txq_poll(t_txq, t_node_r, 2300u, t_duty, &ops) == 1u &&
+                g_t19_cad_calls == 3u && g_t19_tx_calls == 1u &&
+                rd_le32(t_node_r + NODE_OFF_FWD_COUNT) == 1u && g_rptr_txq_len == 0u, "tx_done");
+    expect_cond("#12: log start emits RX, TX SKIP and TX OK",
+                t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "[LOG] RX") >= 0 &&
+                t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "[LOG] TX SKIP cad_busy") >= 0 &&
+                t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "[LOG] TX OK") >= 0, "logs");
+
+    /* #10: Permanent CAD busy past deadline -> dropped, no fwd_count, seen rolled back */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD);
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 12u);
+    pkt[PKT_OFF_PAYLOAD + 0] = 0x88u;
+    mc_packet_hash(pkt, h_fwd);
+    expect_cond("#10: second flood routed", mc_mesh_route_rx(t_node_r, pkt) == ROUTE_FORWARD_FLOOD, "fwd");
+    g_t19_cad_busy_left = 100u; g_t19_tx_calls = 0u; g_t19_log_len = 0u;
+    mc_txq_enqueue(t_txq, t_node_r, pkt, h_fwd, 5000u, 0u, 0x07u, t19_log_cb);
+    for (u32 t = 5000u; t <= 12000u && g_rptr_txq_len > 0u; t += 250u) {
+        mc_txq_poll(t_txq, t_node_r, t, t_duty, &ops);
+    }
+    expect_cond("#10: CAD timeout drops packet without fwd_count",
+                g_rptr_txq_len == 0u && g_t19_tx_calls == 0u &&
+                rd_le32(t_node_r + NODE_OFF_FWD_COUNT) == 1u &&
+                t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "[LOG] TX FAIL cad") >= 0, "cad_fail");
+    /* Re-receive exact same packet -> NOT dropped as duplicate! */
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    expect_cond("#10: dropped packet removed from seen (retry accepted)",
+                mc_mesh_route_rx(t_node_r, pkt) == ROUTE_FORWARD_FLOOD, "reaccepted");
+    rptr_cmd("log stop");
+
+    /* --- Issue #11: seen.size 160 vs 300 controls actual dedup retention --- */
+    memset(t_node_r + NODE_OFF_SEEN, 0, SEEN_STRUCT_SIZE);
+    rptr_cmd("set seen.size 160");
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD);
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 8u);
+    pkt[PKT_OFF_PAYLOAD + 0] = 0xAAu; pkt[PKT_OFF_PAYLOAD + 1] = 0x55u;
+    expect_cond("#11: P0 accepted at seen.size=160", mc_mesh_route_rx(t_node_r, pkt) == ROUTE_FORWARD_FLOOD, "p0");
+    for (u32 i = 1u; i <= 160u; i++) {
+        pkt[PKT_OFF_PATH_LEN] = 0u;
+        pkt[PKT_OFF_PAYLOAD + 0] = (u8)(i & 0xFFu);
+        pkt[PKT_OFF_PAYLOAD + 1] = (u8)((i >> 8) + 1u);
+        mc_mesh_route_rx(t_node_r, pkt);
+    }
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    pkt[PKT_OFF_PAYLOAD + 0] = 0xAAu; pkt[PKT_OFF_PAYLOAD + 1] = 0x55u;
+    expect_cond("#11: P0 evicted after 160 entries at seen.size=160",
+                mc_mesh_route_rx(t_node_r, pkt) == ROUTE_FORWARD_FLOOD, "evicted160");
+
+    memset(t_node_r + NODE_OFF_SEEN, 0, SEEN_STRUCT_SIZE);
+    rptr_cmd("set seen.size 300");
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    pkt[PKT_OFF_PAYLOAD + 0] = 0xAAu; pkt[PKT_OFF_PAYLOAD + 1] = 0x55u;
+    expect_cond("#11: P0 accepted at seen.size=300", mc_mesh_route_rx(t_node_r, pkt) == ROUTE_FORWARD_FLOOD, "p0_300");
+    for (u32 i = 1u; i <= 160u; i++) {
+        pkt[PKT_OFF_PATH_LEN] = 0u;
+        pkt[PKT_OFF_PAYLOAD + 0] = (u8)(i & 0xFFu);
+        pkt[PKT_OFF_PAYLOAD + 1] = (u8)((i >> 8) + 1u);
+        mc_mesh_route_rx(t_node_r, pkt);
+    }
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    pkt[PKT_OFF_PAYLOAD + 0] = 0xAAu; pkt[PKT_OFF_PAYLOAD + 1] = 0x55u;
+    expect_cond("#11: P0 still retained after 160 entries at seen.size=300",
+                mc_mesh_route_rx(t_node_r, pkt) == ROUTE_DROP, "retained300");
+    for (u32 i = 161u; i <= 300u; i++) {
+        pkt[PKT_OFF_PATH_LEN] = 0u;
+        pkt[PKT_OFF_PAYLOAD + 0] = (u8)(i & 0xFFu);
+        pkt[PKT_OFF_PAYLOAD + 1] = (u8)((i >> 8) + 1u);
+        mc_mesh_route_rx(t_node_r, pkt);
+    }
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    pkt[PKT_OFF_PAYLOAD + 0] = 0xAAu; pkt[PKT_OFF_PAYLOAD + 1] = 0x55u;
+    expect_cond("#11: P0 evicted after 300 entries at seen.size=300",
+                mc_mesh_route_rx(t_node_r, pkt) == ROUTE_FORWARD_FLOOD, "evicted300");
+
+    /* --- Issue #13: Flash save error preserves dirty flag, reports error, retries after pause --- */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    TestPersistRetry retry;
+    memset(&retry, 0, sizeof(retry));
+    g_t19_log_len = 0u;
+    rptr_cmd("set name RetryFlashOk");
+    g_cfl_fail_writes = 1u; /* fail first write */
+    u32 f1 = mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0x00000u,
+                                     g_con_scratch, 1000u, &retry, t19_log_cb);
+    expect_cond("#13: first flash save fails & reports error",
+                (f1 & 2u) != 0u && retry.fail_streak == 1u &&
+                t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "flash save failed") >= 0, "fail1");
+    u32 f2 = mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0x00000u,
+                                     g_con_scratch, 1500u, &retry, t19_log_cb);
+    expect_cond("#13: retry paused during backoff window", f2 == 0u && retry.fail_streak == 1u, "paused");
+    u32 f3 = mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0x00000u,
+                                     g_con_scratch, 3500u, &retry, t19_log_cb);
+    expect_cond("#13: retry succeeds after backoff & clears dirty",
+                (f3 & 1u) != 0u && (f3 & 2u) == 0u && retry.fail_streak == 0u, "retry_ok");
+    /* Verify persisted name actually landed in flash */
+    memset(t_node_aux, 0, sizeof(t_node_aux));
+    mc_repeater_load_mcrs_flash(t_node_aux, &k_con_fl, 0x00000u, g_con_scratch);
+    expect_cond("#13: persisted name recovered after retry",
+                memcmp(t_node_aux + NODE_OFF_NAME, "RetryFlashOk", 13u) == 0, "recovered");
+
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -1942,6 +2342,7 @@ void test_main(void) {
     test_sec16_companion_cli();
     test_sec17_persistence();
     test_sec18_runtime();
+    test_sec19_issues_regression();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

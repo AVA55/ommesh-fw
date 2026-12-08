@@ -294,6 +294,8 @@ static u8      g_gps_st[48]  __attribute__((aligned(4)));
 static u8      g_nf_st[16]   __attribute__((aligned(4)));
 static u8      g_duty_st[24] __attribute__((aligned(4)));
 static u8      g_telem_buf[512] __attribute__((aligned(4)));
+static McTxQueue      g_txq;
+static McPersistRetry g_persist_retry;
 
 #if defined(ARCH_ARM)
 static u8      g_room_state[3024] __attribute__((aligned(4)));
@@ -322,6 +324,7 @@ static u32     g_boot_act;
 static u32     g_uplink_en;
 static u32     g_bridge_en;
 static u32     g_wifi_auto;
+static u32     g_last_adv_ms;
 #else /* ARCH_XTENSA */
 static u8      g_ota_sess[1824]   __attribute__((aligned(4)));
 static u8      g_fw_st[16]        __attribute__((aligned(4)));
@@ -412,7 +415,7 @@ static inline u32 rep_radio_init(const RadioParams *cfg) {
 static inline void rep_radio_set_rx(void) {
 #if defined(ARCH_RV32)
     lr2021_set_rx();
-#elif defined(ARCH_ARM)
+#else
     sx1262_set_rx();
 #endif
 }
@@ -449,14 +452,34 @@ static inline u32 rep_radio_cad(void) {
 #endif
 }
 
-#if defined(ARCH_RV32)
-static u32 rep_get_af(u32 def_val) {
-    u32 *af_set = (u32 *)mc_weak_ptr(&g_rptr_af_set);
-    u32 *af = (u32 *)mc_weak_ptr(&g_rptr_af);
-    if (af_set && *af_set != 0u && af) return *af;
-    return def_val;
+static u32 rep_tx_cad_cb(void) {
+    return rep_radio_cad();
 }
-#endif
+
+static u32 rep_tx_send_cb(const u8 *buf, u32 len) {
+    return rep_radio_tx(buf, len);
+}
+
+static void rep_tx_rx_cb(void) {
+    rep_radio_set_rx();
+}
+
+static void rep_tx_led_cb(u32 on) {
+    rep_led_set(on);
+}
+
+static void rep_tx_log_cb(const u8 *buf, u32 len) {
+    if (buf && len > 0u) hal_serial_write(buf, len);
+}
+
+static const McTxOps g_rep_tx_ops = {
+    mc_dutycycle_allow,
+    rep_tx_cad_cb,
+    rep_tx_send_cb,
+    rep_tx_rx_cb,
+    rep_tx_led_cb,
+    rep_tx_log_cb,
+};
 
 static void rep_send_v14(const u8 *frame, u32 body_len) {
     if (body_len == 0u) return;
@@ -481,53 +504,47 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
     if (n <= 0) return;
     u32 len = (u32)n;
     u32 air = mc_radio_airtime_ms(&g_node_state.radio, len);
+    u32 now_ms = hal_millis();
 
     if (check_duty) {
 #if defined(ARCH_ARM)
-        mc_radio_dynamic_cr(&g_node_state.radio, g_node_state.neighbors[0].snr);
-        air = mc_radio_airtime_ms(&g_node_state.radio, len);
-        u32 af = g_rptr_af;
-        if (mc_dutycycle_allow(g_duty_st, hal_millis(), air, af) != 0u) {
-            mc_stats_note_err_event();
-            return;
-        }
-#elif defined(ARCH_RV32)
-        if (mc_dutycycle_allow(g_duty_st, g_node_state.uptime_ms, air, rep_get_af(1u)) != 0u) {
-            mc_stats_note_err_event();
-            return;
-        }
-#else
-        if (mc_dutycycle_allow(g_duty_st, g_node_state.uptime_ms, air, 10u) != 0u) {
-            mc_stats_note_err_event();
-            return;
+        if (g_cli_prefs.dyncr) {
+            mc_radio_dynamic_cr(&g_node_state.radio, g_node_state.neighbors[0].snr);
+            air = mc_radio_airtime_ms(&g_node_state.radio, len);
         }
 #endif
+        u32 af = mc_rptr_get_af();
+        u32 wait_ms = mc_dutycycle_allow(g_duty_st, now_ms, air, af);
+        if (wait_ms != 0u) {
+            mc_stats_note_err_event();
+            mc_rptr_log_tx_skip(rep_tx_log_cb, "duty", wait_ms);
+            return;
+        }
     }
 
-    if (check_cad) {
-#if defined(ARCH_ARM)
-        for (u32 tries = 3u; tries > 0u; tries--) {
-            if (rep_radio_cad() == 0u) break;
-            hal_delay_ms(20u);
-        }
-#else
+    mc_cli_prefs_ensure_init();
+    if (check_cad && g_cli_prefs.cad_enabled != 0u) {
         if (rep_radio_cad() != 0u) {
-            mc_stats_note_err_event();
+            /* Channel briefly busy: defer into TX queue for bounded CAD retry */
+            u8 qf = (u8)(MC_TXQ_FLAG_CHECK_CAD | (check_duty ? MC_TXQ_FLAG_CHECK_DUTY : 0u));
+            mc_rptr_log_tx_skip(rep_tx_log_cb, "cad_busy", 40u);
+            mc_txq_enqueue(&g_txq, &g_node_state, pkt, NULL, now_ms, 40u, qf, rep_tx_log_cb);
             return;
         }
-#endif
     }
 
     rep_led_set(1u);
     u32 rc = rep_radio_tx(g_radio_buf, len);
+    rep_radio_set_rx();
+    rep_led_set(0u);
     if (rc == 0u) {
         g_node_state.tx_count++;
         mc_stats_note_tx_packet(pkt, air);
+        mc_rptr_log_tx_ok(rep_tx_log_cb, pkt, len, air, 0u);
     } else {
         mc_stats_note_err_event();
+        mc_rptr_log_tx_fail(rep_tx_log_cb, "radio", rc);
     }
-    rep_radio_set_rx();
-    rep_led_set(0u);
 }
 
 static void rep_send_advert(u32 force_direct) {
@@ -1208,6 +1225,7 @@ static void rep_poll_radio_rx(u32 now_ms) {
     i32 n = rep_radio_poll_rx(g_radio_buf, 255u, &snr, &rssi);
     if (n == -1 || n == -2) {
         mc_stats_note_rx_err(&g_node_state);
+        mc_rptr_log_rx_err(rep_tx_log_cb, n);
         return;
     }
     if (n <= 0) return;
@@ -1240,11 +1258,13 @@ static void rep_poll_radio_rx(u32 now_ms) {
     }
     if (!parsed) {
         mc_stats_note_rx_err(&g_node_state);
+        mc_rptr_log_rx_err(rep_tx_log_cb, -3);
         return;
     }
 
     g_pkt.snr = snr;
     g_pkt.rssi = rssi;
+    mc_rptr_log_rx(rep_tx_log_cb, &g_pkt, raw_len, rssi_dbm);
 
     /* Region flood filter */
 #if defined(ARCH_XTENSA)
@@ -1253,6 +1273,8 @@ static void rep_poll_radio_rx(u32 now_ms) {
     if (mc_region_filter_check(g_rtbl, &g_pkt) == 0u) return;
 #endif
 
+    u8 rx_hash8[MC_MAX_HASH_SIZE];
+    mc_packet_hash(&g_pkt, rx_hash8);
     u8 orig_plen = g_pkt.path_len;
     u32 route_act = mc_mesh_route_rx(&g_node_state, &g_pkt);
     if (route_act == ROUTE_DROP) return;
@@ -1350,22 +1372,24 @@ static void rep_poll_radio_rx(u32 now_ms) {
     }
 #endif
 
-    /* 5. Flood / Direct Forwarding */
+    /* 5. Flood / Direct Forwarding (txdelay/direct.txdelay + CAD retry queue) */
     g_pkt.path_len = fwd_plen;
     if (route_act >= ROUTE_FORWARD_FLOOD) {
-#if defined(ARCH_ARM)
-        u32 air = mc_radio_airtime_ms(&g_node_state.radio, (u32)g_pkt.payload_len + 8u);
-        hal_delay_ms(air >> 2);
-        rep_tx_packet_raw(&g_pkt, 1u, 1u);
-#elif defined(ARCH_RV32)
-        mc_radio_dynamic_cr(&g_node_state.radio, g_pkt.snr);
+#if defined(ARCH_RV32)
+        if (g_cli_prefs.dyncr) mc_radio_dynamic_cr(&g_node_state.radio, g_pkt.snr);
         if (g_bridge_en != 0u) mc_bridge_wrap(g_bridge, &g_pkt, g_frm_out, 250u);
-        rep_tx_packet_raw(&g_pkt, 1u, 1u);
-#else /* ARCH_XTENSA */
+#elif defined(ARCH_XTENSA)
         mc_bridge_wrap(g_bridge, &g_pkt, g_telem_buf, 256u);
-        mc_radio_dynamic_cr(&g_node_state.radio, snr);
-        rep_tx_packet_raw(&g_pkt, 1u, 1u);
+        if (g_cli_prefs.dyncr) mc_radio_dynamic_cr(&g_node_state.radio, snr);
+#else
+        if (g_cli_prefs.dyncr) mc_radio_dynamic_cr(&g_node_state.radio, g_pkt.snr);
 #endif
+        u32 delay_ms = mc_txq_calc_delay_ms(&g_node_state, &g_pkt, route_act, raw_len + 4u);
+        u8 qflags = (u8)(MC_TXQ_FLAG_FWD | MC_TXQ_FLAG_CHECK_DUTY | MC_TXQ_FLAG_CHECK_CAD);
+        mc_txq_enqueue(&g_txq, &g_node_state, &g_pkt, rx_hash8, now_ms, delay_ms, qflags, rep_tx_log_cb);
+        if (delay_ms == 0u) {
+            mc_txq_poll(&g_txq, &g_node_state, now_ms, g_duty_st, &g_rep_tx_ops);
+        }
     }
 
 #if defined(ARCH_XTENSA)
@@ -1428,7 +1452,7 @@ static void rep_poll_button(u32 now_ms) {
 
 static void rep_idle_sleep(u32 now_ms, u32 active_net) {
     u32 ps_on = (g_node_state.flags & NODE_FLAG_POWERSAVING) != 0u;
-    u32 busy = (g_cli_len != 0u) || (g_frm_state != 0u) || (g_ui_ota_state != 0u);
+    u32 busy = (g_cli_len != 0u) || (g_frm_state != 0u) || (g_ui_ota_state != 0u) || (g_txq.count != 0u);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     if (ps && (i32)(now_ms - ps->awake_until_ms) < 0) busy = 1u;
 
@@ -1525,6 +1549,10 @@ static void rep_boot_init(void) {
     g_node_state.radio.preamble_len = 32u;
     g_node_state.radio.sync_word_hi = 0x14u;
     g_node_state.radio.sync_word_lo = 0x24u;
+    mc_cli_prefs_ensure_init();
+    g_cli_prefs.rx_boosted_gain = (g_node_state.radio.flags & 0x01u) ? 1u : 0u;
+    mc_txq_init(&g_txq);
+    memset(&g_persist_retry, 0, sizeof(g_persist_retry));
 
     rep_strlcpy(g_node_state.node_name, "ommesh-fw", sizeof(g_node_state.node_name));
     rep_strlcpy(g_node_state.admin_pass, "password", sizeof(g_node_state.admin_pass));
@@ -1685,6 +1713,13 @@ static void rep_boot_init(void) {
     g_node_state.role = MC_ADV_TYPE_REPEATER;
     g_node_state.max_hops = RPTR_MAX_FLOOD_HOPS;
     g_node_state.rtc_sec = 1735689600u;
+    mc_cli_prefs_ensure_init();
+    g_cli_prefs.rx_boosted_gain = (g_node_state.radio.flags & 0x01u) ? 1u : 0u;
+    mc_txq_init(&g_txq);
+    memset(&g_persist_retry, 0, sizeof(g_persist_retry));
+#if defined(ARCH_RV32)
+    g_last_adv_ms = hal_millis();
+#endif
 
     /* Trial rollback FSM + ESP32 otadata */
     hal_esp_ota_init();
@@ -1945,8 +1980,12 @@ void app_main(void) {
 
         if (rep_poll_ble(now_ms) != 0u) active_net = 1u;
 
-        /* Poll LoRa Radio RX & Serial Console */
+        /* Poll LoRa Radio RX, TX Queue & Serial Console */
         rep_poll_radio_rx(now_ms);
+        if (g_txq.count != 0u) {
+            active_net = 1u;
+            mc_txq_poll(&g_txq, &g_node_state, now_ms, g_duty_st, &g_rep_tx_ops);
+        }
         rep_poll_serial(now_ms);
 
         /* Autonomous Mesh Firmware Puller (local Wi-Fi FwStore + LoRa 0x1C/0x1D) */
@@ -1986,12 +2025,16 @@ void app_main(void) {
 
         /* Temporary radio params (tempradio apply / auto-revert) & AGC reset */
         mc_cli_tempradio_tick(&g_node_state, now_ms);
-        if (g_cli_prefs.agc_reset_s != 0u) {
+        {
             static u32 s_last_agc_ms = 0u;
-            u32 period_ms = (u32)g_cli_prefs.agc_reset_s * 1000u;
-            if ((now_ms - s_last_agc_ms) >= period_ms) {
+            if (g_cli_prefs.agc_reset_s == 0u) {
                 s_last_agc_ms = now_ms;
-                rep_radio_set_rx();
+            } else {
+                u32 period_ms = (u32)g_cli_prefs.agc_reset_s * 1000u;
+                if ((now_ms - s_last_agc_ms) >= period_ms) {
+                    s_last_agc_ms = now_ms;
+                    rep_radio_set_rx();
+                }
             }
         }
 
@@ -2017,10 +2060,10 @@ void app_main(void) {
             rep_radio_set_rx();
         }
 
-        /* Periodic / Requested Self-Advert + Clock Save */
+        /* Periodic / Requested Self-Advert + Clock Save (honors flood.advert.interval) */
 #if defined(ARCH_ARM)
         if ((g_node_state.flags & NODE_FLAG_ADVERT) != 0u
-            || (now_ms - g_last_adv_ms) >= ADVERT_INTERVAL_MS) {
+            || mc_rptr_flood_advert_due(now_ms, g_last_adv_ms, g_cli_prefs.flood_advert_interval) != 0u) {
             u32 is_zh = (g_node_state.flags & NODE_FLAG_ADVERT_ZEROHOP) != 0u;
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~(NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD | NODE_FLAG_ADVERT_ZEROHOP));
             g_last_adv_ms = now_ms;
@@ -2040,9 +2083,11 @@ void app_main(void) {
         }
 #elif defined(ARCH_RV32)
         if (g_rptr_screen_dirty != 0u) rep_refresh_ui(now_ms);
-        if (g_node_state.flags & NODE_FLAG_ADVERT) {
+        if ((g_node_state.flags & NODE_FLAG_ADVERT) != 0u
+            || mc_rptr_flood_advert_due(now_ms, g_last_adv_ms, g_cli_prefs.flood_advert_interval) != 0u) {
             u32 is_zh = (g_node_state.flags & NODE_FLAG_ADVERT_ZEROHOP) != 0u;
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~(NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD | NODE_FLAG_ADVERT_ZEROHOP));
+            g_last_adv_ms = now_ms;
             rep_send_advert(is_zh);
         }
 #else /* ARCH_XTENSA */
@@ -2056,22 +2101,26 @@ void app_main(void) {
                 i32 rtc_diff = (i32)(g_node_state.rtc_sec - g_adv_last_rtc);
                 if (rtc_diff < 0) rtc_diff = -rtc_diff;
                 if ((u32)rtc_diff >= 60u) {
-                    do_adv = 1u; save_clk = 1u;
+                    save_clk = 1u;
+                    g_adv_last_rtc = g_node_state.rtc_sec;
+                    if (g_adv_sent_boot == 0u || g_cli_prefs.flood_advert_interval != 0u) {
+                        do_adv = 1u;
+                    }
                 } else if (g_adv_sent_boot == 0u) {
                     if (mc_timesync_get_clock_state() == TIME_CLOCK_TRUSTED) {
                         do_adv = 1u; save_clk = 1u;
                     } else if ((now_ms - g_adv_last_ms) >= 15000u) {
                         do_adv = 1u;
                     }
-                } else if ((now_ms - g_adv_last_ms) >= 21600000u) {
+                } else if (mc_rptr_flood_advert_due(now_ms, g_adv_last_ms, g_cli_prefs.flood_advert_interval) != 0u) {
                     do_adv = 1u; save_clk = 1u;
                 }
             }
+            if (save_clk && hal_ble_is_connected() == 0u
+                && g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
+                mc_repeater_save_clock(&g_node_state, &g_esp_flash_ops, g_esp_mc_base);
+            }
             if (do_adv) {
-                if (save_clk && hal_ble_is_connected() == 0u
-                    && g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
-                    mc_repeater_save_clock(&g_node_state, &g_esp_flash_ops, g_esp_mc_base);
-                }
                 g_adv_sent_boot = 1u;
                 g_adv_last_ms = now_ms;
                 g_adv_last_rtc = g_node_state.rtc_sec;
@@ -2090,7 +2139,7 @@ void app_main(void) {
             }
         }
 
-        /* Persist dirty prefs / regions / identity & handle CLI `erase` */
+        /* Persist dirty prefs / regions / identity & handle CLI `erase` (#13 retry on failure) */
         {
             PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
             u8 pd = ps ? ps->prefs_dirty : 0u;
@@ -2098,63 +2147,30 @@ void app_main(void) {
                            g_cli_prefs.regions_dirty | g_cli_prefs.identity_dirty |
                            g_cli_prefs.erase_req;
             if (any_dirty != 0u) {
-#if defined(ARCH_XTENSA)
-                if (hal_ble_is_connected() == 0u)
-#endif
-                {
-                    u8 do_prefs  = pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty;
-                    u8 do_reg    = g_cli_prefs.regions_dirty;
-                    u8 do_id     = g_cli_prefs.identity_dirty;
-                    u8 do_erase  = g_cli_prefs.erase_req;
-                    if (ps) ps->prefs_dirty = 0u;
-                    g_rptr_hash_dirty          = 0u;
-                    g_cli_prefs.prefs_dirty    = 0u;
-                    g_cli_prefs.regions_dirty  = 0u;
-                    g_cli_prefs.identity_dirty = 0u;
-                    g_cli_prefs.erase_req      = 0u;
 #if defined(ARCH_ARM)
-                    if (g_nrf_sim_flash_ptr == 0u) {
-                        u32 mcrs_base = (board_config[BCFG_BOARD_ID] == BOARD_TECHO) ? 0x01000000u : 0x000DA000u;
-                        const FlashOps *fl = (const FlashOps *)g_app_flash_ops;
-                        if (do_erase) {
-                            mc_repeater_erase_storage(fl, mcrs_base);
-                            g_node_state.flags |= NODE_FLAG_REBOOT;
-                        } else {
-                            if (do_prefs) mc_repeater_save_prefs(&g_node_state, fl, mcrs_base, g_plan_buf);
-                            if (do_reg)   mc_repeater_save_regions(fl, mcrs_base, g_plan_buf);
-                            if (do_id)    mc_repeater_save_identity(&g_node_state, fl, mcrs_base);
-                        }
-                    }
-#elif defined(ARCH_RV32)
-                    if (g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
-                        if (do_erase) {
-                            mc_repeater_erase_storage(&g_esp_flash_ops, g_esp_mc_base);
-                            g_node_state.flags |= NODE_FLAG_REBOOT;
-                        } else {
-                            if (do_prefs) {
-                                memcpy(g_ota_sess + 128u, &g_rptr_ota_policy, 16u);
-                                mc_repeater_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot);
-                            }
-                            if (do_reg)   mc_repeater_save_regions(&g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot);
-                            if (do_id)    mc_repeater_save_identity(&g_node_state, &g_esp_flash_ops, g_esp_mc_base);
-                        }
-                    }
-#else
-                    if (g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
-                        if (do_erase) {
-                            mc_repeater_erase_storage(&g_esp_flash_ops, g_esp_mc_base);
-                            g_node_state.flags |= NODE_FLAG_REBOOT;
-                        } else {
-                            if (do_prefs) {
-                                memcpy(g_ota_sess + 8u, &g_rptr_ota_policy, 16u);
-                                mc_repeater_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_nvm_stage);
-                            }
-                            if (do_reg)   mc_repeater_save_regions(&g_esp_flash_ops, g_esp_mc_base, g_nvm_stage);
-                            if (do_id)    mc_repeater_save_identity(&g_node_state, &g_esp_flash_ops, g_esp_mc_base);
-                        }
-                    }
-#endif
+                if (g_nrf_sim_flash_ptr == 0u) {
+                    u32 mcrs_base = (board_config[BCFG_BOARD_ID] == BOARD_TECHO) ? 0x01000000u : 0x000DA000u;
+                    const FlashOps *fl = (const FlashOps *)g_app_flash_ops;
+                    mc_repeater_flush_dirty(&g_node_state, ps, fl, mcrs_base, g_plan_buf,
+                                            now_ms, &g_persist_retry, rep_tx_log_cb);
                 }
+#elif defined(ARCH_RV32)
+                if (g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
+                    if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
+                        memcpy(g_ota_sess + 128u, &g_rptr_ota_policy, 16u);
+                    }
+                    mc_repeater_flush_dirty(&g_node_state, ps, &g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot,
+                                            now_ms, &g_persist_retry, rep_tx_log_cb);
+                }
+#else
+                if (hal_ble_is_connected() == 0u && g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
+                    if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
+                        memcpy(g_ota_sess + 8u, &g_rptr_ota_policy, 16u);
+                    }
+                    mc_repeater_flush_dirty(&g_node_state, ps, &g_esp_flash_ops, g_esp_mc_base, g_nvm_stage,
+                                            now_ms, &g_persist_retry, rep_tx_log_cb);
+                }
+#endif
             }
         }
 

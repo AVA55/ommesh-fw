@@ -242,7 +242,12 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         mc_buf_put_u32(resp, cap, &pos, mc_udiv32(node->uptime_ms, 1000u));
         mc_buf_puts(resp, cap, &pos, ",\"errors\":");
         mc_buf_put_u32(resp, cap, &pos, g_node_stats.err_events);
-        mc_buf_puts(resp, cap, &pos, ",\"queue_len\":0}");
+        mc_buf_puts(resp, cap, &pos, ",\"queue_len\":");
+        {
+            u32 *ql = (u32 *)mc_weak_ptr(&g_rptr_txq_len);
+            mc_buf_put_u32(resp, cap, &pos, ql ? *ql : 0u);
+        }
+        mc_buf_putc(resp, cap, &pos, '}');
         return pos;
     }
     if (serial && (mc_str_eq(cmd, cmd_len, "stats-radio") || mc_str_starts(cmd, cmd_len, "stats-radio ") != 0u)) {
@@ -546,6 +551,12 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         }
         g_rptr_seen_size = (u32)ss;
         node->seen_size  = (u16)ss;
+        if (node->seen.count > (u32)ss) {
+            node->seen.count = (u32)ss;
+        }
+        if (node->seen.head >= (u32)ss) {
+            node->seen.head = mc_umod32(node->seen.head, (u32)ss);
+        }
         mc_buf_puts(resp, cap, &pos, "OK - seen table size ");
         mc_buf_put_u32(resp, cap, &pos, (u32)ss);
         return pos;

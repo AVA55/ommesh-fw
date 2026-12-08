@@ -107,16 +107,16 @@
 .equ RCFG_OFF_SW_LO,            15
 .equ RCFG_STRUCT_SIZE,          16
 
-/* --- Struct SeenTable Layout (1032 bytes) ---
- *   +0   u32  head         (ring index 0..127)
- *   +4   u32  count        (0..128)
- *   +8   u8[128 * 8] entries (1024 bytes)
+/* --- Struct SeenTable Layout (4104 bytes) ---
+ *   +0   u32  head         (ring index 0..cap-1)
+ *   +4   u32  count        (0..cap)
+ *   +8   u8[512 * 8] entries (4096 bytes)
  */
-.equ SEEN_CAPACITY,             128
+.equ SEEN_CAPACITY,             512
 .equ SEEN_OFF_HEAD,             0
 .equ SEEN_OFF_COUNT,            4
 .equ SEEN_OFF_ENTRIES,          8
-.equ SEEN_STRUCT_SIZE,          1032
+.equ SEEN_STRUCT_SIZE,          4104
 
 /* --- Struct NodeState Layout (2048 bytes) ---
  *   +0    u8[64]  prv_key       (orlp expanded 64-byte private key)
@@ -181,7 +181,7 @@
 .equ NODE_OFF_GPS_PERIOD_S,       1012  /* u16 (0=continuous; >0=periodic GPS interval secs, #3753) */
 .equ NODE_OFF_TEMP_DC,            1014  /* i16 (signed 0.1 degC internal MCU die temperature) */
 .equ NODE_OFF_SEEN,               1016
-.equ NODE_STRUCT_SIZE,            2048
+.equ NODE_STRUCT_SIZE,            5120
 .equ MC_TEMP_INVALID,             -32768  /* i16/i32 sentinel when MCU temp sensor unavailable */
 
 /* v1.19 ACL permission roles (#4014) */

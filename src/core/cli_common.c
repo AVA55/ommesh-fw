@@ -16,6 +16,7 @@ void mc_cli_prefs_reset(void) {
 void mc_cli_prefs_ensure_init(void) {
     if (g_cli_prefs.inited) return;
     g_cli_prefs.inited                = 1u;
+    g_cli_prefs.cad_enabled           = 1u;
     g_cli_prefs.rx_boosted_gain       = 1u;
     g_cli_prefs.fem_rxgain            = 1u;
     g_cli_prefs.tx_delay_x1000        = 500u;
@@ -410,7 +411,12 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, len, "set cad ")) != 0u) {
-        cp->cad_enabled = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+        u8 on = 0u;
+        if (!parse_onoff(cmd + pfx, len - pfx, &on)) {
+            mc_buf_puts(resp, cap, &pos, "Error: state must be on or off");
+            return pos;
+        }
+        cp->cad_enabled = on;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -421,7 +427,15 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, len, "set radio.rxgain ")) != 0u) {
-        cp->rx_boosted_gain = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+        u8 on = 0u;
+        if (!parse_onoff(cmd + pfx, len - pfx, &on)) {
+            mc_buf_puts(resp, cap, &pos, "Error: state must be on or off");
+            return pos;
+        }
+        cp->rx_boosted_gain = on;
+        if (on) node->radio.flags |= 0x01u;
+        else    node->radio.flags &= (u8)~0x01u;
+        node->flags |= NODE_FLAG_RADIO_DIRTY;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -818,6 +832,7 @@ u32 mc_cli_tempradio_tick(NodeState *node, u32 now_ms) {
 
 u32 mc_cli_build_discover_pkt(const NodeState *node, u32 tag, Packet *out_pkt) {
     if (!node || !out_pkt) return 0u;
+    g_cli_prefs.discover_tag = tag;
     memset(out_pkt, 0, sizeof(*out_pkt));
     out_pkt->header      = (u8)((MC_PT_CONTROL << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
     out_pkt->path_len    = 0u;

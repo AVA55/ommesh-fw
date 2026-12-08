@@ -1526,6 +1526,8 @@ static void comp_boot_init(void) {
     g_node_state.radio.preamble_len = 32u;
     g_node_state.radio.sync_word_hi = 0x14u;
     g_node_state.radio.sync_word_lo = 0x24u;
+    mc_cli_prefs_ensure_init();
+    g_cli_prefs.rx_boosted_gain = (g_node_state.radio.flags & 0x01u) ? 1u : 0u;
 
     const char *def_name = (bid == BOARD_T096) ? "ommesh-T096" : "MeshCore-Comp";
     comp_strlcpy(g_node_state.node_name, def_name, sizeof(g_node_state.node_name));
@@ -1742,6 +1744,8 @@ static void comp_boot_init(void) {
     g_node_state.max_hops = RPTR_MAX_FLOOD_HOPS;
     g_node_state.rtc_sec = 1735689600u;
     g_unix_ms = sec_to_ms64(g_node_state.rtc_sec);
+    mc_cli_prefs_ensure_init();
+    g_cli_prefs.rx_boosted_gain = (g_node_state.radio.flags & 0x01u) ? 1u : 0u;
 
     /* Trial rollback FSM + ESP32 otadata init */
     hal_esp_ota_init();

@@ -321,20 +321,41 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
 }
 
 static u32 handle_control(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {
-    if (!out_reply_pkt || pkt->payload_len < 6u) return 0u;
+    if (pkt->payload_len < 6u) return 0u;
+    /* Node discovery request/response are strictly zero-hop */
+    if ((pkt->path_len & MC_PATH_HASH_COUNT_MASK) != 0u) return 0u;
     u8 p0 = pkt->payload[0];
-    if ((p0 & 0xF0u) != CTL_TYPE_NODE_DISCOVER_REQ) return 0u;
-    if ((pkt->payload[1] & (1u << MC_ADV_TYPE_REPEATER)) == 0u) return 0u;
+    u8 ctype = (u8)(p0 & 0xF0u);
 
-    u32 klen = (p0 & 1u) ? 8u : 32u;
-    memset(out_reply_pkt, 0, PKT_OFF_PATH);
-    out_reply_pkt->header      = (u8)((MC_PT_CONTROL << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
-    out_reply_pkt->payload_len = (u16)(6u + klen);
-    out_reply_pkt->payload[0]  = (u8)(CTL_TYPE_NODE_DISCOVER_RESP | MC_ADV_TYPE_REPEATER);
-    out_reply_pkt->payload[1]  = (u8)pkt->snr;
-    memcpy(&out_reply_pkt->payload[2], &pkt->payload[2], 4u);
-    memcpy(&out_reply_pkt->payload[6], node->pub_key, klen);
-    return 1u;
+    if (ctype == CTL_TYPE_NODE_DISCOVER_REQ) {
+        if (!out_reply_pkt) return 0u;
+        if ((pkt->payload[1] & (1u << MC_ADV_TYPE_REPEATER)) == 0u) return 0u;
+
+        u32 klen = (p0 & 1u) ? 8u : 32u;
+        memset(out_reply_pkt, 0, PKT_OFF_PATH);
+        out_reply_pkt->header      = (u8)((MC_PT_CONTROL << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+        out_reply_pkt->payload_len = (u16)(6u + klen);
+        out_reply_pkt->payload[0]  = (u8)(CTL_TYPE_NODE_DISCOVER_RESP | MC_ADV_TYPE_REPEATER);
+        out_reply_pkt->payload[1]  = (u8)pkt->snr;
+        memcpy(&out_reply_pkt->payload[2], &pkt->payload[2], 4u);
+        memcpy(&out_reply_pkt->payload[6], node->pub_key, klen);
+        return 1u;
+    }
+
+    if (ctype == CTL_TYPE_NODE_DISCOVER_RESP) {
+        u8 adv_type = (u8)(p0 & 0x0Fu);
+        if (adv_type != MC_ADV_TYPE_REPEATER) return 0u;
+        if (pkt->payload_len < 6u + MC_PUB_KEY_SIZE) return 0u;
+        u32 resp_tag = mc_rd_le32(&pkt->payload[2]);
+        if (g_cli_prefs.discover_tag != 0u && resp_tag != g_cli_prefs.discover_tag) {
+            return 0u;
+        }
+        mc_mesh_upsert_neighbor(node, &pkt->payload[6], pkt->snr, pkt->rssi, adv_type);
+        if (out_reply_pkt) out_reply_pkt->payload_len = 0u;
+        return 1u;
+    }
+
+    return 0u;
 }
 
 static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {

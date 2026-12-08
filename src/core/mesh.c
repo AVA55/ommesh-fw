@@ -70,8 +70,16 @@ i16 mc_stats_get_noise_floor(void) {
     return (g_node_stats.noise_floor != 0) ? g_node_stats.noise_floor : (i16)-115;
 }
 
-static void update_neighbor(NodeState *node, const Packet *pkt) {
-    const u8 *pub = &pkt->payload[0];
+void mc_stats_note_fwd_done(NodeState *node) {
+    if (node) {
+        node->fwd_count++;
+    }
+}
+
+void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, u8 flags) {
+    if (!node || !pub32) return;
+    if (memcmp(pub32, node->pub_key, MC_PUB_KEY_SIZE) == 0) return;
+
     u32 count = node->neighbor_count;
     if (count > NEIGHBOR_MAX) {
         count = NEIGHBOR_MAX;
@@ -79,7 +87,7 @@ static void update_neighbor(NodeState *node, const Packet *pkt) {
 
     Neighbor *slot = NULL;
     for (u32 i = 0u; i < count; i++) {
-        if (memcmp(node->neighbors[i].pub_key, pub, MC_PUB_KEY_SIZE) == 0) {
+        if (memcmp(node->neighbors[i].pub_key, pub32, MC_PUB_KEY_SIZE) == 0) {
             slot = &node->neighbors[i];
             break;
         }
@@ -90,16 +98,34 @@ static void update_neighbor(NodeState *node, const Packet *pkt) {
             slot = &node->neighbors[count];
             node->neighbor_count = count + 1u;
         } else {
-            slot = &node->neighbors[0];
+            /* Evict oldest neighbor (minimum last_seen timestamp) */
+            u32 oldest_idx = 0u;
+            u32 oldest_ts  = node->neighbors[0].last_seen;
+            for (u32 i = 1u; i < NEIGHBOR_MAX; i++) {
+                if (node->neighbors[i].last_seen < oldest_ts) {
+                    oldest_ts  = node->neighbors[i].last_seen;
+                    oldest_idx = i;
+                }
+            }
+            slot = &node->neighbors[oldest_idx];
         }
-        memcpy(slot->pub_key, pub, MC_PUB_KEY_SIZE);
+        memcpy(slot->pub_key, pub32, MC_PUB_KEY_SIZE);
     }
 
     slot->last_seen = node->rtc_sec;
-    slot->snr       = pkt->snr;
-    slot->rssi      = pkt->rssi;
-    slot->hops      = (u8)(pkt->path_len & MC_PATH_HASH_COUNT_MASK);
-    slot->flags     = (pkt->payload_len > 100u) ? pkt->payload[100] : 0u;
+    slot->snr       = snr;
+    slot->rssi      = rssi;
+    slot->hops      = 0u;
+    slot->flags     = flags;
+}
+
+static void update_neighbor(NodeState *node, const Packet *pkt) {
+    /* Only directly heard (0-hop) Repeaters belong in direct neighbors */
+    if ((pkt->path_len & MC_PATH_HASH_COUNT_MASK) != 0u) return;
+    if (pkt->payload_len <= 100u) return;
+    u8 adv_flags = pkt->payload[100];
+    if ((adv_flags & 0x0Fu) != MC_ADV_TYPE_REPEATER) return;
+    mc_mesh_upsert_neighbor(node, &pkt->payload[0], pkt->snr, pkt->rssi, adv_flags);
 }
 
 u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
@@ -125,7 +151,12 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
 
     u8 hash8[MC_MAX_HASH_SIZE];
     mc_packet_hash(pkt, hash8);
-    if (mc_seen_check_add(&node->seen, hash8)) {
+    u32 seen_cap = node->seen_size;
+    if (seen_cap == 0u) seen_cap = g_rptr_seen_size;
+    if (seen_cap < RPTR_SEEN_MIN || seen_cap > RPTR_SEEN_MAX) {
+        seen_cap = RPTR_SEEN_MIN;
+    }
+    if (mc_seen_check_add_cap(&node->seen, hash8, seen_cap)) {
         node->dup_drop_count++;
         if (is_direct) {
             g_node_stats.direct_dups++;
@@ -166,7 +197,6 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
             }
             pkt->path[path_len] = (u8)pkt->snr;
             pkt->path_len = (u8)(path_len + 1u);
-            node->fwd_count++;
             return ROUTE_FORWARD_TRACE;
         }
 
@@ -197,7 +227,6 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
             memmove(&pkt->path[0], &pkt->path[hash_size], rem_bytes);
         }
         pkt->path_len = (u8)((path_len & 0xC0u) | hash_count);
-        node->fwd_count++;
         return ROUTE_FORWARD_DIRECT;
     }
 
@@ -287,6 +316,5 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
 
     memcpy(&pkt->path[hash_count * hash_size], node->pub_key, hash_size);
     pkt->path_len = (u8)((path_len & 0xC0u) | (hash_count + 1u));
-    node->fwd_count++;
     return ROUTE_FORWARD_FLOOD;
 }

@@ -179,6 +179,8 @@ u32  mc_packet_parse(const u8 *raw, u32 raw_len, Packet *pkt);
 i32  mc_packet_encode(const Packet *pkt, u8 *raw255);
 void mc_packet_hash(const Packet *pkt, u8 *hash8);
 u32  mc_seen_check_add(SeenTable *tbl, const u8 *hash8);
+u32  mc_seen_check_add_cap(SeenTable *tbl, const u8 *hash8, u32 cap);
+void mc_seen_remove(SeenTable *tbl, const u8 *hash8);
 
 /* Advertisements */
 u32 mc_advert_encode_data(u8 adv_type, i32 lat_udeg, i32 lon_udeg, u32 has_loc,
@@ -211,11 +213,13 @@ void mc_stats_reset(NodeState *node);
 void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms);
 void mc_stats_note_tx_packet(const Packet *pkt, u32 air_ms);
 void mc_stats_note_rx_err(NodeState *node);
+void mc_stats_note_fwd_done(NodeState *node);
 void mc_stats_note_err_event(void);
 void mc_stats_set_noise_floor(i16 nf_dbm);
 i16  mc_stats_get_noise_floor(void);
 
-u32 mc_mesh_route_rx(NodeState *node, Packet *pkt);
+void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, u8 flags);
+u32  mc_mesh_route_rx(NodeState *node, Packet *pkt);
 
 /* Power saving */
 typedef struct {
@@ -447,6 +451,7 @@ typedef struct {
     u8  identity_dirty;
     u8  temp_radio_state;      /* 0=idle, 1=pending_apply, 2=active_revert */
     u32 temp_radio_deadline_ms;
+    u32 discover_tag;          /* last sent discover.neighbors tag */
     RadioParams saved_radio;
 } CliPrefs;
 
@@ -467,6 +472,72 @@ u32  mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
 u32  mc_cli_gps_ext(NodeState *node, u32 is_comp,
                     const u8 *cmd, u32 len, u8 *resp, u32 cap);
 u32  mc_cli_sensor_ext(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap);
+
+/* Repeater TX queue, txdelay/direct.txdelay, CAD retry, duty/advert helpers & USB radio log */
+#define MC_TXQ_CAP              8u
+#define MC_TXQ_FLAG_FWD         0x01u
+#define MC_TXQ_FLAG_CHECK_DUTY  0x02u
+#define MC_TXQ_FLAG_CHECK_CAD   0x04u
+
+typedef struct {
+    Packet pkt;
+    u8     hash8[MC_MAX_HASH_SIZE];
+    u32    send_at_ms;
+    u32    deadline_ms;
+    u8     flags;
+    u8     cad_retries;
+    u8     active;
+    u8     _pad;
+} McTxItem;
+
+typedef struct {
+    McTxItem items[MC_TXQ_CAP];
+    u8       count;
+    u8       _pad[3];
+} McTxQueue;
+
+typedef struct {
+    u32  (*duty_allow)(void *duty_st, u32 now_ms, u32 airtime_ms, u32 factor);
+    u32  (*radio_cad)(void);
+    u32  (*radio_tx)(const u8 *buf, u32 len);
+    void (*radio_set_rx)(void);
+    void (*led_set)(u32 on);
+    void (*log_write)(const u8 *buf, u32 len);
+} McTxOps;
+
+extern u32 g_rptr_txq_len;
+
+u32  mc_rptr_get_af(void);
+u32  mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h);
+void mc_txq_init(McTxQueue *q);
+u32  mc_txq_calc_delay_ms(const NodeState *node, const Packet *pkt, u32 route_act, u32 enc_len);
+u32  mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,
+                    const u8 *hash8, u32 now_ms, u32 delay_ms, u8 flags,
+                    void (*log_write)(const u8 *buf, u32 len));
+u32  mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
+                 const McTxOps *ops);
+
+void mc_rptr_log_rx(void (*log_write)(const u8 *buf, u32 len),
+                    const Packet *pkt, u32 raw_len, i16 rssi_dbm);
+void mc_rptr_log_rx_err(void (*log_write)(const u8 *buf, u32 len), i32 code);
+void mc_rptr_log_tx_ok(void (*log_write)(const u8 *buf, u32 len),
+                       const Packet *pkt, u32 raw_len, u32 air_ms, u32 is_fwd);
+void mc_rptr_log_tx_fail(void (*log_write)(const u8 *buf, u32 len),
+                         const char *reason, u32 detail);
+void mc_rptr_log_tx_skip(void (*log_write)(const u8 *buf, u32 len),
+                         const char *reason, u32 wait_ms);
+
+/* Reliable flash persistence retry state (Issue #13) */
+typedef struct {
+    u32 next_retry_ms;
+    u8  fail_streak;
+    u8  _pad[3];
+} McPersistRetry;
+
+u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
+                            const FlashOps *fl, u32 data_base, u8 *scratch_4k,
+                            u32 now_ms, McPersistRetry *retry,
+                            void (*log_write)(const u8 *buf, u32 len));
 
 bool mc_cli_region_is_loading(void);
 u32  mc_cli_region_load_line(const u8 *line, u32 len, u8 *resp, u32 cap);

@@ -146,23 +146,63 @@ void mc_packet_hash(const Packet *pkt, u8 *hash8) {
     memcpy(hash8, digest, MC_MAX_HASH_SIZE);
 }
 
-u32 mc_seen_check_add(SeenTable *tbl, const u8 *hash8) {
+static u32 hash8_is_zero(const u8 *h) {
+    u8 acc = 0u;
+    for (u32 k = 0u; k < MC_MAX_HASH_SIZE; k++) {
+        acc |= h[k];
+    }
+    return (acc == 0u) ? 1u : 0u;
+}
+
+u32 mc_seen_check_add_cap(SeenTable *tbl, const u8 *hash8, u32 cap) {
+    if (!tbl || !hash8) return 0u;
+    if (cap == 0u || cap > SEEN_CAPACITY) {
+        cap = SEEN_CAPACITY;
+    }
+
     u32 count = tbl->count;
-    if (count > SEEN_CAPACITY) {
-        count = SEEN_CAPACITY;
+    if (count > cap) {
+        count = cap;
     }
 
     for (u32 i = 0u; i < count; i++) {
-        if (memcmp(tbl->entries[i], hash8, MC_MAX_HASH_SIZE) == 0) {
+        if (!hash8_is_zero(tbl->entries[i]) &&
+            memcmp(tbl->entries[i], hash8, MC_MAX_HASH_SIZE) == 0) {
             return 1u;
         }
     }
 
-    u32 head = tbl->head & (SEEN_CAPACITY - 1u);
+    u32 head = tbl->head;
+    if (head >= cap) {
+        head = mc_umod32(head, cap);
+    }
     memcpy(tbl->entries[head], hash8, MC_MAX_HASH_SIZE);
-    tbl->head = (head + 1u) & (SEEN_CAPACITY - 1u);
-    if (count < SEEN_CAPACITY) {
+    head++;
+    if (head >= cap) {
+        head = 0u;
+    }
+    tbl->head = head;
+    if (count < cap) {
         tbl->count = count + 1u;
+    } else {
+        tbl->count = cap;
     }
     return 0u;
+}
+
+u32 mc_seen_check_add(SeenTable *tbl, const u8 *hash8) {
+    return mc_seen_check_add_cap(tbl, hash8, SEEN_CAPACITY);
+}
+
+void mc_seen_remove(SeenTable *tbl, const u8 *hash8) {
+    if (!tbl || !hash8 || hash8_is_zero(hash8)) return;
+    u32 count = tbl->count;
+    if (count > SEEN_CAPACITY) {
+        count = SEEN_CAPACITY;
+    }
+    for (u32 i = 0u; i < count; i++) {
+        if (memcmp(tbl->entries[i], hash8, MC_MAX_HASH_SIZE) == 0) {
+            memset(tbl->entries[i], 0, MC_MAX_HASH_SIZE);
+        }
+    }
 }

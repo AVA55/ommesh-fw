@@ -265,6 +265,8 @@ u32 sx1262_init(const RadioParams *cfg) {
 u32 sx1262_set_rx(void) {
     hal_radio_fem_mode(1u);
     if (sx_set_standby() != 0u) return 2u;
+    u8 rxg = (sx_cfg.flags & 0x01u) ? 0x96u : 0x94u;
+    sx_write_reg(SX1262_REG_RX_GAIN, &rxg, 1u);
     if (sx_set_irq(0x027Eu, 0x0262u) != 0u) return 2u;
     if (sx_clear_irq(SX1262_IRQ_ALL) != 0u) return 2u;
     if (sx_set_pkt_params(255u) != 0u) return 2u;

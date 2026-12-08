@@ -139,11 +139,11 @@ int test_main(void) {
     u8 h0[8] = { 1,2,3,4,5,6,7,8 };
     CHECK_EQ(mc_seen_check_add(g_seen, h0), 0, "seen_first_new");
     CHECK_EQ(mc_seen_check_add(g_seen, h0), 1, "seen_second_dup");
-    for (u32 i = 1; i <= 128; i++) {
+    for (u32 i = 1; i <= SEEN_CAPACITY; i++) {
         u8 hx[8] = { (u8)i, (u8)(i >> 8), 0x55, 0xAA, 0, 0, 0, 1 };
         CHECK_EQ(mc_seen_check_add(g_seen, hx), 0, "seen_fill_ring");
     }
-    /* After 128 new entries, h0 was evicted */
+    /* After SEEN_CAPACITY new entries, h0 was evicted */
     CHECK_EQ(mc_seen_check_add(g_seen, h0), 0, "seen_evicted_after_wrap");
     t_pass("seen_table_dedup_and_wrap");
 

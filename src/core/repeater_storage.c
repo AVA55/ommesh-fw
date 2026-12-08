@@ -260,7 +260,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 u32 af_x1000 = parse_scaled(v, 1000u);
                 if (af_x1000 <= 99000u) {
                     cp->af_x1000  = af_x1000;
-                    g_rptr_af     = mc_udiv32(af_x1000, 1000u);
+                    g_rptr_af     = mc_udiv32(af_x1000 + 500u, 1000u);
                     g_rptr_af_set = 1u;
                 }
             } else if ((v = match_pfx(cur, "seen_size=")) != NULL) {
@@ -717,4 +717,110 @@ u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base) {
     u8 buf[4];
     mc_wr_le32(buf, rtc);
     return mc_storage_save_pair_safe(fl, data_base + 0x6000u, data_base + 0x7000u, buf, 4u);
+}
+
+static void report_flash_fail(void (*log_write)(const u8 *buf, u32 len),
+                              const char *kind, u32 wait_ms) {
+    if (!log_write) return;
+    u8 line[96];
+    u32 pos = 0u;
+    mc_buf_puts(line, sizeof(line), &pos, "ERR: flash save failed (");
+    mc_buf_puts(line, sizeof(line), &pos, kind ? kind : "prefs");
+    mc_buf_puts(line, sizeof(line), &pos, "), retry in ");
+    mc_buf_put_u32(line, sizeof(line), &pos, mc_udiv32(wait_ms + 999u, 1000u));
+    mc_buf_puts(line, sizeof(line), &pos, "s\r\n");
+    log_write(line, pos);
+}
+
+u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
+                            const FlashOps *fl, u32 data_base, u8 *scratch_4k,
+                            u32 now_ms, McPersistRetry *retry,
+                            void (*log_write)(const u8 *buf, u32 len)) {
+    if (!node || !fl || !scratch_4k) return 0u;
+
+    u8 pd = ps ? ps->prefs_dirty : 0u;
+    u8 do_prefs = pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty;
+    u8 do_reg   = g_cli_prefs.regions_dirty;
+    u8 do_id    = g_cli_prefs.identity_dirty;
+    u8 do_erase = g_cli_prefs.erase_req;
+    if ((do_prefs | do_reg | do_id | do_erase) == 0u) {
+        if (retry) {
+            retry->fail_streak   = 0u;
+            retry->next_retry_ms = 0u;
+        }
+        return 0u;
+    }
+
+    /* Honor backoff pause after a previous flash write failure */
+    if (retry && retry->fail_streak != 0u &&
+        (i32)(now_ms - retry->next_retry_ms) < 0) {
+        return 0u;
+    }
+
+    u32 res = 0u;
+    const char *failed_kind = NULL;
+
+    if (do_erase) {
+        if (mc_repeater_erase_storage(fl, data_base) != 0u) {
+            if (ps) ps->prefs_dirty    = 0u;
+            g_rptr_hash_dirty          = 0u;
+            g_cli_prefs.prefs_dirty    = 0u;
+            g_cli_prefs.regions_dirty  = 0u;
+            g_cli_prefs.identity_dirty = 0u;
+            g_cli_prefs.erase_req      = 0u;
+            node->flags |= NODE_FLAG_REBOOT;
+            res |= 5u; /* saved + erased_reboot */
+        } else {
+            failed_kind = "erase";
+            res |= 2u;
+        }
+    } else {
+        if (do_prefs) {
+            if (mc_repeater_save_prefs(node, fl, data_base, scratch_4k) != 0u) {
+                if (ps) ps->prefs_dirty = 0u;
+                g_rptr_hash_dirty       = 0u;
+                g_cli_prefs.prefs_dirty = 0u;
+                res |= 1u;
+            } else {
+                failed_kind = "prefs";
+                res |= 2u;
+            }
+        }
+        if (do_reg) {
+            if (mc_repeater_save_regions(fl, data_base, scratch_4k) != 0u) {
+                g_cli_prefs.regions_dirty = 0u;
+                res |= 1u;
+            } else {
+                if (!failed_kind) failed_kind = "regions";
+                res |= 2u;
+            }
+        }
+        if (do_id) {
+            if (mc_repeater_save_identity(node, fl, data_base) != 0u) {
+                g_cli_prefs.identity_dirty = 0u;
+                res |= 1u;
+            } else {
+                if (!failed_kind) failed_kind = "identity";
+                res |= 2u;
+            }
+        }
+    }
+
+    if ((res & 2u) != 0u) {
+        mc_stats_note_err_event();
+        u32 shift = retry ? (u32)retry->fail_streak : 0u;
+        if (shift > 4u) shift = 4u;
+        u32 wait_ms = 2000u << shift;
+        if (wait_ms > 30000u) wait_ms = 30000u;
+        if (retry) {
+            if (retry->fail_streak < 255u) retry->fail_streak++;
+            retry->next_retry_ms = now_ms + wait_ms;
+        }
+        report_flash_fail(log_write, failed_kind, wait_ms);
+    } else if (retry) {
+        retry->fail_streak   = 0u;
+        retry->next_retry_ms = 0u;
+    }
+
+    return res;
 }
