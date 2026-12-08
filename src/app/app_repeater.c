@@ -1717,7 +1717,6 @@ static void rep_boot_init(void) {
 
 #if defined(ARCH_RV32)
     rep_strlcpy(g_node_state.node_name, "XIAO-C6-Rptr", sizeof(g_node_state.node_name));
-    rep_strlcpy(g_node_state.admin_pass, "password", sizeof(g_node_state.admin_pass));
     g_node_state.board_id = BOARD_XIAO_C6;
     g_node_state.radio.tx_power = 22;
     g_node_state.radio.flags = 0x01u;
@@ -1735,6 +1734,7 @@ static void rep_boot_init(void) {
     g_node_state.radio.sync_word_lo = 0x24u;
     g_node_state.flags = 1u;
 #endif
+    rep_strlcpy(g_node_state.admin_pass, "password", sizeof(g_node_state.admin_pass));
     g_node_state.radio.freq_hz = DEFAULT_FREQ_HZ;
     g_node_state.radio.bw_hz = DEFAULT_BW_HZ;
     g_node_state.radio.sf = DEFAULT_SF;
@@ -1813,6 +1813,9 @@ static void rep_boot_init(void) {
         if (!migrated) {
             hal_rng_fill(seed, MC_SEED_SIZE);
             mc_ed25519_from_seed(seed, g_node_state.prv_key, g_node_state.pub_key);
+        }
+        if (g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
+            mc_repeater_save_identity(&g_node_state, &g_esp_flash_ops, g_esp_mc_base);
         }
     }
 

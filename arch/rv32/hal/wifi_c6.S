@@ -463,7 +463,10 @@ hal_c6_phy_init:
     jalr    t0
     la      t1, g_c6_phy_funcs
     sw      a0, 0(t1)
-    /* Patch NULL slots in ROM phyFuns table (0..95 words) + install C6 I2C & RFPLL SDM hooks! */
+    /* Patch NULL slots in ROM phy_romfuncs table (44 words: 0x4087F954..0x4087FA00) +
+     * install C6 I2C & RFPLL SDM hooks. NEVER exceed 44 words: +0xB0 is g_phyFuns,
+     * +0xB4 is *rom_spiflash_legacy_data, and +0xD0 is *rom_spiflash_legacy_funcs
+     * (overrunning past 44 words overwrites SPI flash ROM hooks with .Lc6i_nop!). */
     beqz    a0, .Lc6i_nofn
     la      t1, .Lc6_rfpll_calc_sdm; sw t1, 0x30(a0)
     la      t1, .Lc6_i2c_read_mask; sw t1, 0x3C(a0)
@@ -472,7 +475,7 @@ hal_c6_phy_init:
     la      t1, .Lc6_i2c_rd_org;    sw t1, 0x48(a0)
     la      t1, .Lc6i_nop
     li      t2, 0
-    li      t3, 96
+    li      t3, 44
 .Lc6i_patch:
     slli    t4, t2, 2
     add     t4, a0, t4
