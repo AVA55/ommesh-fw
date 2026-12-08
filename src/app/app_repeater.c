@@ -284,6 +284,7 @@ static u8      g_frm_out[264]   __attribute__((aligned(4)));
 static u32     g_frm_state;
 static u32     g_frm_need;
 static u32     g_frm_pos;
+static u32     g_frm_last_ms;
 static u32     g_cli_len;
 static u32     g_last_sec_ms;
 static u32     g_ble_ota_until;
@@ -1163,9 +1164,16 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
 static void rep_poll_serial(u32 now_ms) {
     for (;;) {
         i32 ch = hal_serial_read_byte();
-        if (ch < 0) return;
+        if (ch < 0) {
+            /* PR #60: reset stalled partial binary frame after 400 ms idle */
+            if (g_frm_state != 0u && (now_ms - g_frm_last_ms) >= 400u) {
+                g_frm_state = 0u;
+            }
+            return;
+        }
         u8 b = (u8)ch;
         mc_powersave_note_activity(now_ms, 2000u);
+        g_frm_last_ms = now_ms;
 
         if (g_frm_state != 0u) {
             if (g_frm_state == 1u) {
@@ -1175,11 +1183,18 @@ static void rep_poll_serial(u32 now_ms) {
             } else if (g_frm_state == 2u) {
                 g_frm_in[2] = b;
                 g_frm_need |= ((u32)b << 8);
-                if (g_frm_need == 0u || g_frm_need > COMP_MAX_FRAME_SIZE) {
+                if (g_frm_need == 0u) {
                     g_frm_state = 0u;
+                } else if (g_frm_need > COMP_MAX_FRAME_SIZE) {
+                    /* PR #56: discard complete oversized payload */
+                    g_frm_state = 4u;
                 } else {
                     g_frm_pos = 3u;
                     g_frm_state = 3u;
+                }
+            } else if (g_frm_state == 4u) {
+                if (--g_frm_need == 0u) {
+                    g_frm_state = 0u;
                 }
             } else {
                 g_frm_in[g_frm_pos++] = b;

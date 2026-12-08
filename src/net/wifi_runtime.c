@@ -360,11 +360,25 @@ void mc_wifi_rt_get_mqtt_info(u32 out5[5]) {
     out5[4] = (g_wifi_net.dns_result != 0u) ? 1u : 0u;
 }
 
+static u32 wrt_mqtt_enabled(void) {
+    const u32 *brk = (const u32 *)mc_weak_ptr(&g_rptr_mqtt_brokers);
+    if (brk && ((*brk & 0x08u) == 0u)) return 0u;
+    const u8 *iata = (const u8 *)mc_weak_ptr(g_rptr_mqtt_iata);
+    if (iata &&
+        (iata[0] == 0u ||
+         (iata[0] == 'U' && iata[1] == 'N' && iata[2] == 'S' &&
+          iata[3] == 'E' && iata[4] == 'T' && iata[5] == 0u))) {
+        return 0u;
+    }
+    return 1u;
+}
+
 /* ============================================================================
  * MQTT Observer Publisher Queue & Session FSM (nw.ommesh.ru)
  * ============================================================================ */
 i32 mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta) {
     if (!g_wifi_active || !raw || raw_len == 0u || raw_len > 255u) return 0;
+    if (!wrt_mqtt_enabled()) return 0;
     u32 tail = g_mqtt_q_tail;
     u32 next = (tail + 1u) & 7u;
     if (next == g_mqtt_q_head) return 0;
@@ -377,18 +391,6 @@ i32 mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta) {
 
 void mc_wifi_rt_mqtt_request_status(void) { g_wifi_mqtt_st_due = 1u; }
 void mc_wifi_rt_set_noise_floor(i32 nf)   { g_wifi_mqtt_nf = nf; }
-
-static u32 wrt_mqtt_enabled(void) {
-    const u32 *brk = (const u32 *)mc_weak_ptr(&g_rptr_mqtt_brokers);
-    if (brk && ((*brk & 0x08u) == 0u)) return 0u;
-    const u8 *iata = (const u8 *)mc_weak_ptr(g_rptr_mqtt_iata);
-    if (iata &&
-        iata[0] == 'U' && iata[1] == 'N' && iata[2] == 'S' &&
-        iata[3] == 'E' && iata[4] == 'T' && iata[5] == 0u) {
-        return 0u;
-    }
-    return 1u;
-}
 
 static void wrt_mqtt_drop(u32 now_ms, u32 backoff_ms) {
     if (g_wifi_mqtt_sk < TCPSOCK_MAX) {
@@ -1865,57 +1867,7 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
         return (u32)(wcli_cp(p, "OK mqtt status queued", 21u) - out);
     }
 
-    /* 7. "get mqtt.status" is handled uniformly by mc_cli_wifi_mqtt_cmd (USB + LoRa + BLE) */
-
-    /* 8. "get mqtt.iata" */
-    if (wcli_pfx(cmd, cmd_len, "get mqtt.iata", 13u)) {
-        p = wcli_cp(p, "> ", 2u);
-        const u8 *iata = (const u8 *)mc_weak_ptr(g_rptr_mqtt_iata);
-        if (iata && iata[0] != 0u) {
-            u32 n = 0; while (n < 7u && iata[n] != 0u) n++;
-            p = wcli_cp(p, (const char *)iata, n);
-        } else {
-            p = wcli_cp(p, "OMS", 3u);
-        }
-        return (u32)(p - out);
-    }
-
-    /* 9. "set mqtt.iata <X>" */
-    if (wcli_pfx(cmd, cmd_len, "set mqtt.iata ", 14u)) {
-        u8 *iata = (u8 *)mc_weak_ptr(g_rptr_mqtt_iata);
-        if (!iata) return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
-        u32 n = cmd_len - 14u;
-        if (n > 7u) n = 7u;
-        for (u32 i = 0; i < n; i++) {
-            u8 c = cmd[14u + i];
-            if (c >= (u8)'a' && c <= (u8)'z') c = (u8)(c - 32u);
-            iata[i] = c;
-        }
-        iata[n] = 0u;
-        return (u32)(wcli_cp(p, "OK", 2u) - out);
-    }
-
-    /* 10. "get mqtt.ommesh" */
-    if (wcli_pfx(cmd, cmd_len, "get mqtt.ommesh", 15u)) {
-        return wrt_mqtt_enabled()
-            ? (u32)(wcli_cp(p, "> on", 4u) - out)
-            : (u32)(wcli_cp(p, "> off", 5u) - out);
-    }
-
-    /* 11. "set mqtt.ommesh on|off" */
-    if (wcli_pfx(cmd, cmd_len, "set mqtt.ommesh ", 16u)) {
-        u32 *brk = (u32 *)mc_weak_ptr(&g_rptr_mqtt_brokers);
-        if (!brk || cmd_len < 17u) return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
-        u8 c0 = cmd[16];
-        u32 off = (c0 == (u8)'0') || (c0 == (u8)'o' && cmd_len >= 18u && cmd[17] == (u8)'f');
-        if (off) {
-            *brk &= ~0x08u;
-            wrt_mqtt_drop(now_ms, 0u);
-        } else {
-            *brk |= 0x08u;
-        }
-        return (u32)(wcli_cp(p, "OK", 2u) - out);
-    }
+    /* 7. "get/set mqtt.*" are handled uniformly by mc_cli_wifi_mqtt_cmd (USB + LoRa + BLE) */
 
     return 0u;
 }

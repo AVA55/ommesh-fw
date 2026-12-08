@@ -273,21 +273,48 @@ void mc_companion_init_channels(void) {
     mc_companion_set_channel(0u, (const u8 *)"Public", k_pub_psk, 16u);
 }
 
-void mc_companion_push_msg(const u8 *body, u32 body_len) {
-    if (body_len == 0u) return;
+static u32 cmp_is_channel_frame(u8 code) {
+    return (code == RESP_CODE_CHANNEL_MSG_RX ||
+            code == RESP_CODE_CHANNEL_MSG_V3 ||
+            code == RESP_CODE_CHANNEL_DATA_RECV) ? 1u : 0u;
+}
+
+u32 mc_companion_push_msg(const u8 *body, u32 body_len) {
+    if (!body || body_len == 0u) return 0u;
     if (body_len > COMP_MAX_FRAME_SIZE) body_len = COMP_MAX_FRAME_SIZE;
 
     u32 head = g_msgq_head;
     u32 cnt  = g_msgq_count;
     if (cnt >= COMP_MSGQ_SLOTS) {
-        head = (head + 1u) & (COMP_MSGQ_SLOTS - 1u);
-        g_msgq_head = head;
+        /* Make room by evicting the oldest channel message; never evict direct messages */
+        u32 evict_i = COMP_MSGQ_SLOTS;
+        for (u32 i = 0u; i < cnt; i++) {
+            u32 slot = (head + i) & (COMP_MSGQ_SLOTS - 1u);
+            if (g_msgq_slots[slot].len > 0u && cmp_is_channel_frame(g_msgq_slots[slot].data[0])) {
+                evict_i = i;
+                break;
+            }
+        }
+        if (evict_i >= cnt) {
+            return 0u;
+        }
+        if (evict_i == 0u) {
+            head = (head + 1u) & (COMP_MSGQ_SLOTS - 1u);
+            g_msgq_head = head;
+        } else {
+            for (u32 j = evict_i; j + 1u < cnt; j++) {
+                u32 dst = (head + j) & (COMP_MSGQ_SLOTS - 1u);
+                u32 src = (head + j + 1u) & (COMP_MSGQ_SLOTS - 1u);
+                g_msgq_slots[dst] = g_msgq_slots[src];
+            }
+        }
         cnt--;
     }
     u32 idx = (head + cnt) & (COMP_MSGQ_SLOTS - 1u);
     g_msgq_count = cnt + 1u;
     g_msgq_slots[idx].len = (u16)body_len;
     memcpy(g_msgq_slots[idx].data, body, body_len);
+    return 1u;
 }
 
 u32 mc_companion_pop_msg(u8 *out_body) {

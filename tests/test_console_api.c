@@ -1199,12 +1199,12 @@ static void test_sec13_wifi_mqtt(void) {
     expect_eq("rptr: get mqtt.raw -> on", t_resp, n, "> on");
 
     n = rptr_cmd("set mqtt.owner 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
-    expect_eq("rptr: set mqtt.owner valid", t_resp, n, "OK");
+    expect_eq("rptr: set mqtt.owner valid", t_resp, n, "OK - rebooting to apply");
     n = rptr_cmd("get mqtt.owner");
     expect_eq("rptr: get mqtt.owner", t_resp, n, "> 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF");
 
     n = rptr_cmd("set mqtt.email ops@ommesh.ru");
-    expect_eq("rptr: set mqtt.email", t_resp, n, "OK");
+    expect_eq("rptr: set mqtt.email", t_resp, n, "OK - rebooting to apply");
     n = rptr_cmd("get mqtt.email");
     expect_eq("rptr: get mqtt.email", t_resp, n, "> ops@ommesh.ru");
 
@@ -1212,14 +1212,49 @@ static void test_sec13_wifi_mqtt(void) {
     expect_pfx("rptr: get mqtt.client_version", t_resp, n, "> ");
 
     n = rptr_cmd("set mqtt.ommesh on");
-    expect_pfx("rptr: set mqtt.ommesh on", t_resp, n, "OK");
+    expect_eq("rptr: set mqtt.ommesh on", t_resp, n, "OK - rebooting to apply");
     n = rptr_cmd("get mqtt.ommesh");
     expect_eq("rptr: get mqtt.ommesh -> on", t_resp, n, "> on");
 
     n = rptr_cmd("set mqtt.meshcoretel on");
-    expect_pfx("rptr: set mqtt.meshcoretel on", t_resp, n, "OK");
+    expect_eq("rptr: set mqtt.meshcoretel on", t_resp, n, "OK - rebooting to apply");
     n = rptr_cmd("get mqtt.meshcoretel");
     expect_eq("rptr: get mqtt.meshcoretel -> on", t_resp, n, "> on");
+
+    /* Strict on/off validation for MQTT switches (PR #67 parity) */
+    {
+        static const char *const sw_cmds[] = {
+            "set mqtt.status 1",      "set mqtt.status 0",      "set mqtt.status",
+            "set mqtt.packets 1",     "set mqtt.packets 0",     "set mqtt.packets",
+            "set mqtt.tx 1",          "set mqtt.tx 0",          "set mqtt.tx",
+            "set mqtt.raw 1",         "set mqtt.raw 0",         "set mqtt.raw",
+            "set mqtt.ommesh 1",      "set mqtt.ommesh 0",      "set mqtt.ommesh",
+            "set mqtt.meshcoretel 1", "set mqtt.meshcoretel 0", "set mqtt.meshcoretel",
+        };
+        for (u32 i = 0u; i < 18u; i++) {
+            n = rptr_cmd(sw_cmds[i]);
+            expect_eq("rptr: mqtt switch rejects invalid value", t_resp, n, "Err - on or off");
+        }
+        /* All switches remain 'on' after rejected writes */
+        n = rptr_cmd("get mqtt.statuscfg");   expect_eq("rptr: mqtt.statuscfg intact", t_resp, n, "> on");
+        n = rptr_cmd("get mqtt.packets");     expect_eq("rptr: mqtt.packets intact", t_resp, n, "> on");
+        n = rptr_cmd("get mqtt.tx");          expect_eq("rptr: mqtt.tx intact", t_resp, n, "> on");
+        n = rptr_cmd("get mqtt.raw");         expect_eq("rptr: mqtt.raw intact", t_resp, n, "> on");
+        n = rptr_cmd("get mqtt.ommesh");      expect_eq("rptr: mqtt.ommesh intact", t_resp, n, "> on");
+        n = rptr_cmd("get mqtt.meshcoretel"); expect_eq("rptr: mqtt.meshcoretel intact", t_resp, n, "> on");
+
+        /* Empty / whitespace mqtt.iata resets to UNSET; invalid chars sanitized to '_' */
+        n = rptr_cmd("set mqtt.iata   oms!long  ");
+        expect_eq("rptr: set mqtt.iata sanitize", t_resp, n, "OK - iata OMS_LON, rebooting to apply");
+        n = rptr_cmd("get mqtt.iata");
+        expect_eq("rptr: get mqtt.iata -> OMS_LON", t_resp, n, "> OMS_LON");
+        n = rptr_cmd("set mqtt.iata");
+        expect_eq("rptr: set mqtt.iata empty -> UNSET", t_resp, n, "OK - iata UNSET, rebooting to apply");
+        n = rptr_cmd("get mqtt.iata");
+        expect_eq("rptr: get mqtt.iata -> UNSET", t_resp, n, "> UNSET");
+        n = rptr_cmd("set mqtt.iata oms");
+        expect_eq("rptr: restore mqtt.iata oms", t_resp, n, "OK - iata OMS, rebooting to apply");
+    }
 
     sec_end();
 }

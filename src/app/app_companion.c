@@ -1463,11 +1463,18 @@ static void comp_poll_serial(u32 now_ms) {
         } else if (g_frm_state == 2u) {
             g_frm_in[2] = b;
             g_frm_need |= ((u32)b << 8);
-            if (g_frm_need == 0u || g_frm_need > COMP_MAX_FRAME_SIZE) {
+            if (g_frm_need == 0u) {
                 g_frm_state = 0u;
+            } else if (g_frm_need > COMP_MAX_FRAME_SIZE) {
+                /* PR #56: discard complete oversized payload so embedded delimiters cannot inject commands */
+                g_frm_state = 4u;
             } else {
                 g_frm_pos = 3u;
                 g_frm_state = 3u;
+            }
+        } else if (g_frm_state == 4u) {
+            if (--g_frm_need == 0u) {
+                g_frm_state = 0u;
             }
         } else {
             g_frm_in[g_frm_pos++] = b;

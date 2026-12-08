@@ -203,7 +203,7 @@ void mc_companion_record_ui_msg(u32 ts, const u8 *from_cstr,
 void cmp_fmt_short_hex(const u8 *pub2, u8 *dst32);
 void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_len);
 void mc_companion_init_channels(void);
-void mc_companion_push_msg(const u8 *body, u32 body_len);
+u32  mc_companion_push_msg(const u8 *body, u32 body_len);
 u32  mc_companion_pop_msg(u8 *out_body);
 void mc_companion_apply_flood_scope(Packet *pkt);
 
@@ -276,6 +276,8 @@ extern u32  hal_sensors_poll_lpp(u8 *out, u32 cap, u32 cur_len) __attribute__((w
 extern u32  mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) __attribute__((weak));
 extern u32  mc_flood_guard_peer_data(void *fg, const u8 *pub32, u32 ts, u32 app_id, const u8 *pay, u32 plen) __attribute__((weak));
 extern u32  mc_flood_guard_peer_dup(void *fg, const u8 *pub32, u32 ts, u32 app_id, const u8 *pay, u32 plen) __attribute__((weak));
+extern u32  mc_flood_guard_peer_is_seen(void *fg, const u8 *pub32, u32 ts, u32 app_id, const u8 *pay, u32 plen) __attribute__((weak));
+extern void mc_flood_guard_peer_mark_seen(void *fg, const u8 *pub32, u32 ts, u32 app_id, const u8 *pay, u32 plen) __attribute__((weak));
 extern u32  mc_flood_guard_check(void *fg, u32 op, const u8 *pub32, u32 ts, const u8 *pay, u32 aux) __attribute__((weak));
 
 extern u8   g_ui_ota_src[24] __attribute__((weak));

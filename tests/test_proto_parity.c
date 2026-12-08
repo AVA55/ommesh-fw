@@ -78,8 +78,19 @@ extern u8   g_ps_state[];
 extern u8   g_ui_sleep_pct;
 
 extern u8  g_comp_tx_pkt[];
+extern u8  g_comp_txq[];
 extern u8  g_comp_contacts[];
 extern u32 g_comp_contact_cnt;
+extern u32 g_msgq_head;
+extern u32 g_msgq_count;
+extern u8  g_comp_fg_en;
+extern u8  g_comp_fg_state[];
+extern u32 g_comp_pending_login;
+extern void mc_comp_txq_init(void *q);
+extern u32  mc_comp_txq_push(void *q, const void *pkt);
+extern void mc_mcrs_queue_reset(void);
+extern void mc_ack_table_init(void *tbl);
+extern u32  mc_flood_guard_peer_is_seen(void *fg, const u8 *sender6, u32 ts, u32 app_id, const u8 *pay, u32 pay_len);
 extern u8  g_rptr_admin_acl[];
 extern u32 g_rptr_admin_cnt;
 extern u8  g_rptr_ro_pass[];
@@ -2623,6 +2634,242 @@ static void test_17_security_regressions(void) {
     t_pass("security_regressions_h3_h4_h5_h6");
 }
 
+/* ============================================================================
+ * TEST 18: Companion Inbox Admission, Peer Dedup & TX Queue Backpressure
+ *          (meshcore-rs PR #63, #64, #65, #66 parity)
+ * ============================================================================ */
+static void test_18_companion_admission_and_backpressure(void) {
+    ALIGN4 u8 cmd[80];
+    u8 shared[32], plain[128];
+
+    init_node(t_node_a, SEED_A, "Alice", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Bob",   MC_ADV_TYPE_CHAT);
+    g_comp_contact_cnt = 0u;
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    g_ui_msg_count = 0u;
+    g_comp_fg_en = 0u;
+    memset(g_comp_fg_state, 0, 912u);
+    mc_mcrs_queue_reset();
+    mc_comp_txq_init(g_comp_txq);
+    mc_ack_table_init(0);
+
+    /* Add Alice and Bob as contacts */
+    CHECK(mc_advert_build_packet(t_node_a, t_pkt1) != 0, "t18_adv_a");
+    mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2);
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt1) != 0, "t18_adv_b");
+    mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2);
+    CHECK(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_b + NODE_OFF_PUB_KEY, shared) != 0, "t18_ecdh");
+
+    /* --- 18a (PR #63): Full direct inbox rejects plain & signed texts with NO ACK & NO UI count --- */
+    for (u32 i = 0u; i < 32u; i++) {
+        wr_le32(plain, 1770000000u + i);
+        plain[4] = (MC_TXT_TYPE_PLAIN << 2);
+        plain[5] = (u8)('A' + (i & 15u));
+        plain[6] = (u8)('0' + (i >> 4));
+        memset(t_pkt1, 0, sizeof(t_pkt1));
+        t_pkt1[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+        t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_b[NODE_OFF_PUB_KEY];
+        t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+        u32 en = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 7u);
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+        memset(t_pkt2, 0, sizeof(t_pkt2));
+        CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t18_fill_dm");
+        CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t18_fill_dm_ack");
+    }
+    CHECK_EQ(g_msgq_count, 32u, "t18_dm_full_32");
+    u32 ui_before = g_ui_msg_count;
+
+    /* 33rd plain DM -> dropped, NO ACK, NO UI ring increment */
+    wr_le32(plain, 1770000100u);
+    plain[4] = (MC_TXT_TYPE_PLAIN << 2);
+    memcpy(plain + 5, "DROP", 4);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_b[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    u32 en = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 9u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t18_drop_plain_no_push");
+    CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t18_drop_plain_no_ack");
+    CHECK_EQ(g_ui_msg_count, ui_before, "t18_drop_plain_no_ui");
+    CHECK_EQ(g_msgq_count, 32u, "t18_drop_plain_q32");
+
+    /* 33rd signed DM -> dropped, NO ACK, NO UI ring increment */
+    wr_le32(plain, 1770000101u);
+    plain[4] = (MC_TXT_TYPE_SIGNED_PLAIN << 2);
+    plain[5] = 0xAB; plain[6] = 0xAB; plain[7] = 0xAB; plain[8] = 0xAB;
+    memcpy(plain + 9, "SDROP", 5);
+    en = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 14u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t18_drop_signed_no_push");
+    CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t18_drop_signed_no_ack");
+    CHECK_EQ(g_ui_msg_count, ui_before, "t18_drop_signed_no_ui");
+
+    /* Free 1 slot -> next signed DM is accepted, counted, and ACKed */
+    cmd[0] = CMD_SYNC_NEXT_MESSAGE;
+    CHECK(send_cmd(t_node_b, cmd, 1) > 4u, "t18_pop_one");
+    CHECK_EQ(g_msgq_count, 31u, "t18_q31");
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t18_accept_after_room");
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t18_accept_ack");
+    CHECK_EQ(g_ui_msg_count, ui_before + 1u, "t18_accept_ui");
+
+    /* --- 18b (PR #63/#65): Channel-first eviction preserves DMs; full channel queue still admits peer data --- */
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    /* 1 direct message + 31 channel messages = 32 */
+    wr_le32(plain, 1770000200u);
+    plain[4] = (MC_TXT_TYPE_PLAIN << 2);
+    memcpy(plain + 5, "KEEP", 4);
+    en = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 9u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t18_keep_dm");
+
+    for (u32 i = 0u; i < 31u; i++) {
+        cmd[0] = CMD_SEND_CHANNEL_TXT_MSG; cmd[1] = 0; cmd[2] = 0;
+        wr_le32(cmd + 3, 1770000300u + i);
+        u32 tens = 0u, rem = i;
+        while (rem >= 10u) { rem -= 10u; tens++; }
+        cmd[7] = (u8)('c'); cmd[8] = (u8)('0' + tens); cmd[9] = (u8)('0' + rem);
+        CHECK_EQ(send_cmd(t_node_a, cmd, 10u), 4u, "t18_ch_send");
+        CHECK_EQ(mc_companion_rx_packet(t_node_b, g_comp_tx_pkt, t_push, t_pkt2), 4u, "t18_ch_rx");
+    }
+    CHECK_EQ(g_msgq_count, 32u, "t18_mixed_32");
+
+    /* New DM evicts oldest channel message (c00), preserving KEEP */
+    wr_le32(plain, 1770000400u);
+    plain[4] = (MC_TXT_TYPE_PLAIN << 2);
+    memcpy(plain + 5, "NEWDM", 5);
+    en = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 10u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t18_evict_chan_ok");
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t18_evict_chan_ack");
+
+    /* Peer data is admitted into isolated PDQ even while msgq is 100% full */
+    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 0;
+    wr_le32(cmd + 3, 1770000500u);
+    memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
+    cmd[13] = 0x00; cmd[14] = 0x01;
+    memcpy(cmd + 15, "ISO", 3);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 18u), 14u, "t18_pd_send_full_ch");
+    memcpy(t_pkt3, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt3, t_push, t_pkt2), 5u, "t18_pd_rx_full_ch");
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t18_pd_ack_full_ch");
+
+    /* First popped message from msgq MUST still be KEEP (direct text never evicted) */
+    cmd[0] = CMD_SYNC_NEXT_MESSAGE;
+    u32 slen = send_cmd(t_node_b, cmd, 1);
+    CHECK(slen >= 20u, "t18_first_keep_len");
+    CHECK_EQ(t_out[3], RESP_CODE_CONTACT_MSG_V3, "t18_first_is_dm");
+    CHECK_MEM(t_out + slen - 4u, "KEEP", 4u, "t18_first_is_keep");
+    /* Second popped message MUST be c01 (c00 was evicted) */
+    slen = send_cmd(t_node_b, cmd, 1);
+    CHECK_EQ(t_out[3], RESP_CODE_CHANNEL_MSG_V3, "t18_second_is_ch");
+    CHECK_MEM(t_out + slen - 3u, "c01", 3u, "t18_c00_evicted");
+
+    /* --- 18c (PR #64): Read-only lookup does NOT insert; commit happens only after admission --- */
+    mc_mcrs_queue_reset();
+    memset(g_comp_fg_state, 0, 912u);
+    CHECK_EQ(mc_flood_guard_peer_is_seen(g_comp_fg_state, t_node_a + NODE_OFF_PUB_KEY,
+                                         1770000500u, 0x0100u, (const u8 *)"ISO", 3u), 0u, "t18_fg_readonly_1");
+    CHECK_EQ(mc_flood_guard_peer_is_seen(g_comp_fg_state, t_node_a + NODE_OFF_PUB_KEY,
+                                         1770000500u, 0x0100u, (const u8 *)"ISO", 3u), 0u, "t18_fg_readonly_2");
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt3, t_push, t_pkt2), 5u, "t18_fg_first_rx");
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t18_fg_first_ack");
+    CHECK_EQ(mc_flood_guard_peer_is_seen(g_comp_fg_state, t_node_a + NODE_OFF_PUB_KEY,
+                                         1770000500u, 0x0100u, (const u8 *)"ISO", 3u), 1u, "t18_fg_marked");
+    /* Deliver to app, then retry arrives -> ACKed, NOT re-queued */
+    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SYNC_PEER_DATA;
+    CHECK(send_cmd(t_node_b, cmd, 2) > 5u, "t18_fg_delivered");
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt3, t_push, t_pkt2), 0u, "t18_fg_dup_no_push");
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t18_fg_dup_acked");
+    CHECK_EQ(send_cmd(t_node_b, cmd, 2), 5u, "t18_fg_dup_not_requeued");
+
+    /* --- 18d (PR #66): Outbound TX queue full -> MCRS peer send errors without ACK, validation wins, pending login survives --- */
+    mc_comp_txq_init(g_comp_txq);
+    mc_ack_table_init(0);
+    g_comp_pending_login = 0xCAFEBABEu;
+    for (u32 i = 0u; i < 8u; i++) {
+        memset(t_pkt1, 0, sizeof(t_pkt1));
+        t_pkt1[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_DIRECT;
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 4u);
+        t_pkt1[PKT_OFF_PAYLOAD] = (u8)i;
+        CHECK_EQ(mc_comp_txq_push(g_comp_txq, t_pkt1), 1u, "t18_txq_fill");
+    }
+
+    /* Full TX queue rejects MCRS SUB_SEND_PEER_DATA with ERR_CODE_TABLE_FULL */
+    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 0;
+    wr_le32(cmd + 3, 1770000900u);
+    memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
+    cmd[13] = 0x00; cmd[14] = 0x01;
+    memcpy(cmd + 15, "QFULL", 5);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 5u, "t18_mcrs_qfull_len");
+    CHECK_EQ(t_out[3], RESP_CODE_ERR, "t18_mcrs_qfull_err");
+    CHECK_EQ(t_out[4], ERR_CODE_TABLE_FULL, "t18_mcrs_qfull_code");
+
+    /* Validation errors win over TABLE_FULL */
+    cmd[13] = 0x00; cmd[14] = 0x00; /* app_id == 0 -> ILLEGAL_ARG */
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 5u, "t18_mcrs_bad_app_len");
+    CHECK_EQ(t_out[4], ERR_CODE_ILLEGAL_ARG, "t18_mcrs_bad_app_wins");
+
+    cmd[13] = 0x00; cmd[14] = 0x01;
+    memset(cmd + 7, 0xEE, 6); /* unknown contact -> NOT_FOUND */
+    CHECK_EQ(send_cmd(t_node_a, cmd, 20u), 5u, "t18_mcrs_unk_len");
+    CHECK_EQ(t_out[4], ERR_CODE_NOT_FOUND, "t18_mcrs_unk_wins");
+
+    /* CMD_SEND_TXT_MSG unknown contact -> NOT_FOUND even when TX queue full */
+    cmd[0] = CMD_SEND_TXT_MSG; cmd[1] = 0; cmd[2] = 0;
+    wr_le32(cmd + 3, 1770000901u);
+    memset(cmd + 7, 0xDD, 6);
+    memcpy(cmd + 13, "Hi", 2);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 15u), 5u, "t18_txt_unk_len");
+    CHECK_EQ(t_out[4], ERR_CODE_NOT_FOUND, "t18_txt_unk_wins");
+
+    /* CMD_SEND_RAW_PACKET invalid frame -> ILLEGAL_ARG even when TX queue full */
+    cmd[0] = CMD_SEND_RAW_PACKET; cmd[1] = 0; cmd[2] = 0xFF;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 3u), 5u, "t18_raw_bad_len");
+    CHECK_EQ(t_out[4], ERR_CODE_ILLEGAL_ARG, "t18_raw_bad_wins");
+
+    /* Rejected CMD_SEND_STATUS_REQ returns TABLE_FULL and preserves pending login */
+    cmd[0] = CMD_SEND_STATUS_REQ;
+    memcpy(cmd + 1, t_node_b + NODE_OFF_PUB_KEY, 32);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 33u), 5u, "t18_sreq_qfull_len");
+    CHECK_EQ(t_out[4], ERR_CODE_TABLE_FULL, "t18_sreq_qfull_code");
+    CHECK_EQ(g_comp_pending_login, 0xCAFEBABEu, "t18_pending_login_preserved");
+
+    /* --- 18e (PR #57): Truncated CMD_SET_DEFAULT_FLOOD_SCOPE returns ILLEGAL_ARG without clearing --- */
+    memset(cmd, 0, 48u);
+    cmd[0] = CMD_SET_DEFAULT_FLOOD_SCOPE;
+    memcpy(cmd + 1, "#omsk", 5);
+    memset(cmd + 32, 0x5Au, 16);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 48u), 4u, "t18_scope_set_ok");
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "t18_scope_set_code");
+    /* Truncated 2..47 byte frame must fail with ILLEGAL_ARG and keep existing scope */
+    CHECK_EQ(send_cmd(t_node_a, cmd, 10u), 5u, "t18_scope_trunc_len");
+    CHECK_EQ(t_out[3], RESP_CODE_ERR, "t18_scope_trunc_err");
+    CHECK_EQ(t_out[4], ERR_CODE_ILLEGAL_ARG, "t18_scope_trunc_code");
+    cmd[0] = CMD_GET_DEFAULT_FLOOD_SCOPE;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 1u), 51u, "t18_scope_preserved_len");
+    CHECK_MEM(t_out + 4, "#omsk", 5, "t18_scope_preserved_name");
+    /* Explicit 1-byte command clears scope */
+    cmd[0] = CMD_SET_DEFAULT_FLOOD_SCOPE;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 1u), 4u, "t18_scope_clear_ok");
+
+    /* Clean up queue */
+    mc_comp_txq_init(g_comp_txq);
+    g_comp_pending_login = 0u;
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    t_pass("companion_admission_dedup_and_txq_backpressure");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -2642,6 +2889,7 @@ int test_main(void) {
     test_15_repeater_path_hash_mode();
     test_16_mesh_lora_fwpull_end_to_end();
     test_17_security_regressions();
+    test_18_companion_admission_and_backpressure();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

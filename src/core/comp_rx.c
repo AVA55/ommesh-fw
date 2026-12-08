@@ -263,7 +263,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             msg_body[4] = (u8)i;
             msg_body[5] = ((pkt->header & MC_PH_ROUTE_MASK) <= 1u) ? pkt->path_len : 0xFFu;
             memcpy(msg_body + 6u, rc.plain, (u32)data_len + 3u);
-            mc_companion_push_msg(msg_body, (u32)data_len + 9u);
+            if (!mc_companion_push_msg(msg_body, (u32)data_len + 9u)) return 0u;
             return emit_msg_waiting(out_push_frame);
         }
         return 0u;
@@ -299,9 +299,9 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             while (tpos < (u32)dlen && pos < COMP_MAX_FRAME_SIZE && rc.plain[tpos] != 0u) {
                 msg_body[pos++] = rc.plain[tpos++];
             }
+            if (!mc_companion_push_msg(msg_body, pos)) return 0u;
             u32 ts = node->rtc_sec ? node->rtc_sec : mc_rd_le32(rc.plain);
             mc_companion_record_ui_msg(ts, ch->name, rc.plain + 5u, tpos - 5u);
-            mc_companion_push_msg(msg_body, pos);
             return emit_msg_waiting(out_push_frame);
         }
         return 0u;
@@ -323,23 +323,10 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             if (rc.slot) rc.slot->lastmod = node->rtc_sec;
 
             u32 is_dup = 0u;
-#if defined(ARCH_ARM)
-            if (mc_flood_guard_peer_data) {
-                is_dup = mc_flood_guard_peer_data(g_comp_fg_state, rc.peer_pub32,
-                                                  sender_ts, app_id, rc.plain + 8u, pay_len);
+            if (mc_flood_guard_peer_is_seen) {
+                is_dup = mc_flood_guard_peer_is_seen(g_comp_fg_state, rc.peer_pub32,
+                                                     sender_ts, app_id, rc.plain + 8u, pay_len);
             }
-#elif defined(ARCH_RV32)
-            if (mc_flood_guard_peer_dup) {
-                is_dup = mc_flood_guard_peer_dup(g_comp_fg_state, rc.peer_pub32,
-                                                 sender_ts, app_id, rc.plain + 8u, pay_len);
-            }
-#else
-            if (mc_flood_guard_check) {
-                is_dup = mc_flood_guard_check(g_comp_fg_state, 0u, rc.peer_pub32,
-                                              sender_ts, rc.plain + 8u,
-                                              ((u32)app_id << 16) | (u32)pay_len);
-            }
-#endif
             if (!is_dup) {
                 msg_body[0] = MCRS_OPCODE;
                 msg_body[1] = MCRS_SUB_SYNC_PEER_DATA;
@@ -348,10 +335,16 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                 msg_body[9] = ((pkt->header & MC_PH_ROUTE_MASK) <= 1u) ? pkt->path_len : 0xFFu;
                 memcpy(msg_body + 10u, rc.plain, 4u);
                 memcpy(msg_body + 14u, rc.plain + 5u, (u32)pay_len + 3u);
+                u32 admitted = 0u;
                 if (mc_mcrs_push_peer_data) {
-                    mc_mcrs_push_peer_data(msg_body, (u32)pay_len + 17u);
+                    admitted = mc_mcrs_push_peer_data(msg_body, (u32)pay_len + 17u);
                 } else if (mc_mcrs_queue_peer_data) {
-                    mc_mcrs_queue_peer_data(msg_body, (u32)pay_len + 17u);
+                    admitted = mc_mcrs_queue_peer_data(msg_body, (u32)pay_len + 17u);
+                }
+                if (!admitted) return 0u;
+                if (mc_flood_guard_peer_mark_seen) {
+                    mc_flood_guard_peer_mark_seen(g_comp_fg_state, rc.peer_pub32,
+                                                  sender_ts, app_id, rc.plain + 8u, pay_len);
                 }
             }
 
@@ -412,7 +405,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
         while (tend < (u32)dlen && pos < COMP_MAX_FRAME_SIZE && rc.plain[tend] != 0u) {
             msg_body[pos++] = rc.plain[tend++];
         }
-        mc_companion_push_msg(msg_body, pos);
+        if (!mc_companion_push_msg(msg_body, pos)) return 0u;
 
         if (txt_type == MC_TXT_TYPE_PLAIN || txt_type == MC_TXT_TYPE_SIGNED_PLAIN) {
             if (rc.slot) rc.slot->lastmod = node->rtc_sec;

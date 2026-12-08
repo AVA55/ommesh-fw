@@ -173,6 +173,33 @@ u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
 /* ============================================================================
  * 2. Wi-Fi & MQTT Observer CLI (Repeater & Companion)
  * ============================================================================ */
+static i32 parse_on_off_strict(const u8 *s, u32 len) {
+    while (len > 0u && *s == ' ') { s++; len--; }
+    while (len > 0u && s[len - 1u] == ' ') { len--; }
+    if (mc_str_eq(s, len, "on"))  return 1;
+    if (mc_str_eq(s, len, "off")) return 0;
+    return -1;
+}
+
+static void sanitize_mqtt_iata(const u8 *s, u32 len, u8 *dst16) {
+    while (len > 0u && *s == ' ') { s++; len--; }
+    while (len > 0u && s[len - 1u] == ' ') { len--; }
+    if (len == 0u) {
+        memcpy(dst16, "UNSET", 6u);
+        return;
+    }
+    u32 n = (len > 7u) ? 7u : len;
+    for (u32 i = 0u; i < n; i++) {
+        u8 c = s[i];
+        if (c >= 'a' && c <= 'z') c = (u8)(c - 32u);
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            c = '_';
+        }
+        dst16[i] = c;
+    }
+    dst16[n] = 0u;
+}
+
 static void put_ipv4(u8 *out, u32 cap, u32 *pos, u32 ip) {
     mc_buf_put_u32(out, cap, pos, ip & 0xFFu);        mc_buf_putc(out, cap, pos, '.');
     mc_buf_put_u32(out, cap, pos, (ip >> 8) & 0xFFu); mc_buf_putc(out, cap, pos, '.');
@@ -335,19 +362,9 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_mqtt_iata);
         return pos;
     }
-    if ((pfx = mc_str_starts(cmd, len, "set mqtt.iata ")) != 0u) {
-        u32 n = len - pfx;
-        if (n > 7u) n = 7u;
-        u32 out_n = 0u;
-        for (u32 i = 0u; i < n; i++) {
-            u8 c = cmd[pfx + i];
-            if (c >= 'a' && c <= 'z') c = (u8)(c - 32u);
-            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-                g_rptr_mqtt_iata[out_n++] = c;
-            }
-        }
-        if (out_n == 0u) { memcpy(g_rptr_mqtt_iata, "UNSET", 6u); }
-        else             { g_rptr_mqtt_iata[out_n] = 0u; }
+    if (mc_str_eq(cmd, len, "set mqtt.iata") || (pfx = mc_str_starts(cmd, len, "set mqtt.iata ")) != 0u) {
+        u32 off = mc_str_eq(cmd, len, "set mqtt.iata") ? len : pfx;
+        sanitize_mqtt_iata(cmd + off, len - off, g_rptr_mqtt_iata);
         mc_buf_puts(resp, cap, &pos, "OK - iata ");
         mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_mqtt_iata);
         mc_buf_puts(resp, cap, &pos, ", rebooting to apply");
@@ -357,8 +374,14 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, cp->mqtt_status_cfg ? "> on" : "> off");
         return pos;
     }
-    if ((pfx = mc_str_starts(cmd, len, "set mqtt.status ")) != 0u) {
-        cp->mqtt_status_cfg = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+    if (mc_str_eq(cmd, len, "set mqtt.status") || (pfx = mc_str_starts(cmd, len, "set mqtt.status ")) != 0u) {
+        u32 off = mc_str_eq(cmd, len, "set mqtt.status") ? len : pfx;
+        i32 v = parse_on_off_strict(cmd + off, len - off);
+        if (v < 0) {
+            mc_buf_puts(resp, cap, &pos, "Err - on or off");
+            return pos;
+        }
+        cp->mqtt_status_cfg = (u8)v;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -366,8 +389,14 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, cp->mqtt_packets ? "> on" : "> off");
         return pos;
     }
-    if ((pfx = mc_str_starts(cmd, len, "set mqtt.packets ")) != 0u) {
-        cp->mqtt_packets = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+    if (mc_str_eq(cmd, len, "set mqtt.packets") || (pfx = mc_str_starts(cmd, len, "set mqtt.packets ")) != 0u) {
+        u32 off = mc_str_eq(cmd, len, "set mqtt.packets") ? len : pfx;
+        i32 v = parse_on_off_strict(cmd + off, len - off);
+        if (v < 0) {
+            mc_buf_puts(resp, cap, &pos, "Err - on or off");
+            return pos;
+        }
+        cp->mqtt_packets = (u8)v;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -375,8 +404,14 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, cp->mqtt_tx ? "> on" : "> off");
         return pos;
     }
-    if ((pfx = mc_str_starts(cmd, len, "set mqtt.tx ")) != 0u) {
-        cp->mqtt_tx = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+    if (mc_str_eq(cmd, len, "set mqtt.tx") || (pfx = mc_str_starts(cmd, len, "set mqtt.tx ")) != 0u) {
+        u32 off = mc_str_eq(cmd, len, "set mqtt.tx") ? len : pfx;
+        i32 v = parse_on_off_strict(cmd + off, len - off);
+        if (v < 0) {
+            mc_buf_puts(resp, cap, &pos, "Err - on or off");
+            return pos;
+        }
+        cp->mqtt_tx = (u8)v;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -384,8 +419,14 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, cp->mqtt_raw ? "> on" : "> off");
         return pos;
     }
-    if ((pfx = mc_str_starts(cmd, len, "set mqtt.raw ")) != 0u) {
-        cp->mqtt_raw = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) ? 1u : 0u;
+    if (mc_str_eq(cmd, len, "set mqtt.raw") || (pfx = mc_str_starts(cmd, len, "set mqtt.raw ")) != 0u) {
+        u32 off = mc_str_eq(cmd, len, "set mqtt.raw") ? len : pfx;
+        i32 v = parse_on_off_strict(cmd + off, len - off);
+        if (v < 0) {
+            mc_buf_puts(resp, cap, &pos, "Err - on or off");
+            return pos;
+        }
+        cp->mqtt_raw = (u8)v;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -394,13 +435,15 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, cp->mqtt_owner);
         return pos;
     }
-    if ((pfx = mc_str_starts(cmd, len, "set mqtt.owner ")) != 0u) {
-        const u8 *a = cmd + pfx;
-        u32 alen = len - pfx;
+    if (mc_str_eq(cmd, len, "set mqtt.owner") || (pfx = mc_str_starts(cmd, len, "set mqtt.owner ")) != 0u) {
+        u32 off = mc_str_eq(cmd, len, "set mqtt.owner") ? len : pfx;
+        const u8 *a = cmd + off;
+        u32 alen = len - off;
         while (alen > 0u && *a == ' ') { a++; alen--; }
+        while (alen > 0u && a[alen - 1u] == ' ') { alen--; }
         if (alen == 0u) {
             cp->mqtt_owner[0] = '\0';
-            mc_buf_puts(resp, cap, &pos, "OK");
+            mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
             return pos;
         }
         u8 tmp[32];
@@ -414,7 +457,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
             cp->mqtt_owner[i] = (char)c;
         }
         cp->mqtt_owner[64] = '\0';
-        mc_buf_puts(resp, cap, &pos, "OK");
+        mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         return pos;
     }
     if (mc_str_eq(cmd, len, "get mqtt.email")) {
@@ -422,12 +465,16 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, cp->mqtt_email);
         return pos;
     }
-    if ((pfx = mc_str_starts(cmd, len, "set mqtt.email ")) != 0u) {
-        u32 n = len - pfx;
+    if (mc_str_eq(cmd, len, "set mqtt.email") || (pfx = mc_str_starts(cmd, len, "set mqtt.email ")) != 0u) {
+        u32 off = mc_str_eq(cmd, len, "set mqtt.email") ? len : pfx;
+        const u8 *a = cmd + off;
+        u32 n = len - off;
+        while (n > 0u && *a == ' ') { a++; n--; }
+        while (n > 0u && a[n - 1u] == ' ') { n--; }
         if (n > 96u) n = 96u;
-        memcpy(cp->mqtt_email, cmd + pfx, n);
+        if (n > 0u) memcpy(cp->mqtt_email, a, n);
         cp->mqtt_email[n] = '\0';
-        mc_buf_puts(resp, cap, &pos, "OK");
+        mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         return pos;
     }
     if (mc_str_eq(cmd, len, "get mqtt.client_version")) {
@@ -438,9 +485,15 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, (g_rptr_mqtt_brokers & 0x08u) ? "> on" : "> off");
         return pos;
     }
-    if ((pfx = mc_str_starts(cmd, len, "set mqtt.ommesh ")) != 0u) {
-        if (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) g_rptr_mqtt_brokers |= 0x08u;
-        else                                                 g_rptr_mqtt_brokers &= ~0x08u;
+    if (mc_str_eq(cmd, len, "set mqtt.ommesh") || (pfx = mc_str_starts(cmd, len, "set mqtt.ommesh ")) != 0u) {
+        u32 off = mc_str_eq(cmd, len, "set mqtt.ommesh") ? len : pfx;
+        i32 v = parse_on_off_strict(cmd + off, len - off);
+        if (v < 0) {
+            mc_buf_puts(resp, cap, &pos, "Err - on or off");
+            return pos;
+        }
+        if (v) g_rptr_mqtt_brokers |= 0x08u;
+        else   g_rptr_mqtt_brokers &= ~0x08u;
         mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         return pos;
     }
@@ -448,9 +501,15 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         mc_buf_puts(resp, cap, &pos, (g_rptr_mqtt_brokers & 0x01u) ? "> on" : "> off");
         return pos;
     }
-    if ((pfx = mc_str_starts(cmd, len, "set mqtt.meshcoretel ")) != 0u) {
-        if (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u) g_rptr_mqtt_brokers |= 0x01u;
-        else                                                 g_rptr_mqtt_brokers &= ~0x01u;
+    if (mc_str_eq(cmd, len, "set mqtt.meshcoretel") || (pfx = mc_str_starts(cmd, len, "set mqtt.meshcoretel ")) != 0u) {
+        u32 off = mc_str_eq(cmd, len, "set mqtt.meshcoretel") ? len : pfx;
+        i32 v = parse_on_off_strict(cmd + off, len - off);
+        if (v < 0) {
+            mc_buf_puts(resp, cap, &pos, "Err - on or off");
+            return pos;
+        }
+        if (v) g_rptr_mqtt_brokers |= 0x01u;
+        else   g_rptr_mqtt_brokers &= ~0x01u;
         mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         return pos;
     }

@@ -22,6 +22,8 @@ __attribute__((weak)) extern const u8 g_board_cfg[];
 __attribute__((weak)) extern u32    g_comp_contact_cnt;
 __attribute__((weak)) extern u8     g_comp_contacts[];
 __attribute__((weak)) extern Packet g_comp_tx_pkt;
+__attribute__((weak)) extern McCompTxQueue g_comp_txq;
+__attribute__((weak)) void mc_stats_note_err_event(void);
 __attribute__((weak)) void mc_companion_apply_flood_scope(Packet *pkt);
 __attribute__((weak)) void mc_packet_hash(const Packet *pkt, u8 *out8);
 __attribute__((weak)) u32  mc_seen_check_add(SeenTable *tbl, const u8 *hash8);
@@ -463,6 +465,13 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
             out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_NOT_FOUND;
             return 2;
         }
+        McCompTxQueue *txq = (McCompTxQueue *)mc_weak_ptr((void *)&g_comp_txq);
+        if (txq && txq->count >= MC_COMP_TXQ_CAP) {
+            void (*err_fn)(void) = (void (*)(void))mc_weak_ptr((void *)mc_stats_note_err_event);
+            if (err_fn) err_fn();
+            out[0] = RESP_CODE_ERR; out[1] = ERR_CODE_TABLE_FULL;
+            return 2;
+        }
 
         u8 temp[200];
         u8 digest[32];
@@ -748,6 +757,46 @@ u32 mc_flood_guard_check(void *fg_ptr, u32 mode, u32 now_ms, const u8 *arg1, u32
     return 0;
 }
 
+u32 mc_flood_guard_peer_is_seen(void *fg_ptr, const u8 *sender6, u32 ts, u32 app_id,
+                                const u8 *payload, u32 pay_len) {
+    FloodGuardArm *fg = (FloodGuardArm *)fg_ptr;
+    if (!fg || !sender6 || pay_len > MCRS_MAX_PEER_DATA_LEN) return 0u;
+    u8 digest[32];
+    FgDedupEntry cand;
+    mc_sha256(payload, pay_len, digest);
+    memcpy(cand.sender, sender6, 6);
+    cand.app_id = (u16)app_id;
+    cand.ts = ts;
+    memcpy(cand.hash8, digest, 8);
+
+    u32 cnt = fg->dedup_count;
+    if (cnt > COMP_FLOOD_GUARD_DEDUP) cnt = COMP_FLOOD_GUARD_DEDUP;
+    for (u32 i = 0; i < cnt; i++) {
+        if (memcmp(&fg->dedup[i], &cand, sizeof(cand)) == 0) return 1u;
+    }
+    return 0u;
+}
+
+void mc_flood_guard_peer_mark_seen(void *fg_ptr, const u8 *sender6, u32 ts, u32 app_id,
+                                   const u8 *payload, u32 pay_len) {
+    FloodGuardArm *fg = (FloodGuardArm *)fg_ptr;
+    if (!fg || !sender6 || pay_len > MCRS_MAX_PEER_DATA_LEN) return;
+    u8 digest[32];
+    FgDedupEntry cand;
+    mc_sha256(payload, pay_len, digest);
+    memcpy(cand.sender, sender6, 6);
+    cand.app_id = (u16)app_id;
+    cand.ts = ts;
+    memcpy(cand.hash8, digest, 8);
+
+    u32 cnt = fg->dedup_count;
+    if (cnt > COMP_FLOOD_GUARD_DEDUP) cnt = COMP_FLOOD_GUARD_DEDUP;
+    u32 head = fg->dedup_head & (COMP_FLOOD_GUARD_DEDUP - 1u);
+    fg->dedup[head] = cand;
+    fg->dedup_head = (head + 1u) & (COMP_FLOOD_GUARD_DEDUP - 1u);
+    if (cnt < COMP_FLOOD_GUARD_DEDUP) fg->dedup_count = cnt + 1u;
+}
+
 u32 mc_flood_guard_peer_data(void *fg, const u8 *sender6, u32 ts, u32 app_id,
                              const u8 *payload, u32 pay_len) {
     u8 tmp[168];
@@ -811,11 +860,11 @@ static FgPeerRv32 *fg_rv32_find(FloodGuardRv32 *fg, const u8 *peer6, u32 create)
     return slot;
 }
 
-u32 mc_flood_guard_peer_dup(void *fg_ptr, const u8 *sender6, u32 ts,
-                            u32 app_id, const u8 *pay, u32 pay_len) {
+u32 mc_flood_guard_peer_is_seen(void *fg_ptr, const u8 *sender6, u32 ts,
+                                u32 app_id, const u8 *pay, u32 pay_len) {
     FloodGuardRv32 *fg = (FloodGuardRv32 *)fg_ptr;
     u8 digest[32];
-    if (!fg || !sender6) return 0;
+    if (!fg || !sender6) return 0u;
     mc_sha256(pay, pay_len, digest);
 
     u32 cnt = fg->dup_count;
@@ -825,9 +874,21 @@ u32 mc_flood_guard_peer_dup(void *fg_ptr, const u8 *sender6, u32 ts,
         if (e->app_id == (u16)app_id && e->ts == ts &&
             memcmp(e->sender, sender6, 6) == 0 &&
             memcmp(e->hash8, digest, 8) == 0) {
-            return 1;
+            return 1u;
         }
     }
+    return 0u;
+}
+
+void mc_flood_guard_peer_mark_seen(void *fg_ptr, const u8 *sender6, u32 ts,
+                                   u32 app_id, const u8 *pay, u32 pay_len) {
+    FloodGuardRv32 *fg = (FloodGuardRv32 *)fg_ptr;
+    u8 digest[32];
+    if (!fg || !sender6) return;
+    mc_sha256(pay, pay_len, digest);
+
+    u32 cnt = fg->dup_count;
+    if (cnt > COMP_FLOOD_GUARD_DEDUP) cnt = COMP_FLOOD_GUARD_DEDUP;
     u32 head = fg->dup_head & (COMP_FLOOD_GUARD_DEDUP - 1u);
     FgDedupRv32 *dst = &fg->dedup[head];
     memcpy(dst->sender, sender6, 6);
@@ -836,7 +897,13 @@ u32 mc_flood_guard_peer_dup(void *fg_ptr, const u8 *sender6, u32 ts,
     memcpy(dst->hash8, digest, 8);
     fg->dup_head = (head + 1u) & (COMP_FLOOD_GUARD_DEDUP - 1u);
     if (cnt < COMP_FLOOD_GUARD_DEDUP) fg->dup_count = cnt + 1u;
-    return 0;
+}
+
+u32 mc_flood_guard_peer_dup(void *fg_ptr, const u8 *sender6, u32 ts,
+                            u32 app_id, const u8 *pay, u32 pay_len) {
+    if (mc_flood_guard_peer_is_seen(fg_ptr, sender6, ts, app_id, pay, pay_len)) return 1u;
+    mc_flood_guard_peer_mark_seen(fg_ptr, sender6, ts, app_id, pay, pay_len);
+    return 0u;
 }
 
 u32 mc_flood_guard_path_allow(void *fg_ptr, const u8 *peer6, u32 now_ms) {
@@ -925,36 +992,58 @@ static FgPeerXt *fg_xt_find_or_alloc(FloodGuardXt *fg, const u8 *peer6) {
     return p;
 }
 
+u32 mc_flood_guard_peer_is_seen(void *fg_ptr, const u8 *sender6, u32 ts,
+                                u32 app_id, const u8 *pay, u32 pay_len) {
+    FloodGuardXt *fg = (FloodGuardXt *)fg_ptr;
+    if (!fg || !sender6) return 0u;
+    u8 digest[32];
+    mc_sha256(pay, pay_len, digest);
+    u32 h4 = mc_rd_le32(digest);
+
+    u32 cnt = fg->dcount;
+    if (cnt > COMP_FLOOD_GUARD_DEDUP) cnt = COMP_FLOOD_GUARD_DEDUP;
+    for (u32 i = 0; i < cnt; i++) {
+        const FgDedupXt *e = &fg->dedup[i];
+        if (e->ts == ts && e->hash4 == h4 &&
+            e->app_id == (u16)app_id && memcmp(e->sender, sender6, 6) == 0) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+void mc_flood_guard_peer_mark_seen(void *fg_ptr, const u8 *sender6, u32 ts,
+                                   u32 app_id, const u8 *pay, u32 pay_len) {
+    FloodGuardXt *fg = (FloodGuardXt *)fg_ptr;
+    if (!fg || !sender6) return;
+    u8 digest[32];
+    mc_sha256(pay, pay_len, digest);
+    u32 h4 = mc_rd_le32(digest);
+
+    u32 cnt = fg->dcount;
+    if (cnt > COMP_FLOOD_GUARD_DEDUP) cnt = COMP_FLOOD_GUARD_DEDUP;
+    u32 idx = fg->dnext & (COMP_FLOOD_GUARD_DEDUP - 1u);
+    FgDedupXt *dst = &fg->dedup[idx];
+    memcpy(dst->sender, sender6, 6);
+    dst->app_id = (u16)app_id;
+    dst->ts = ts;
+    dst->hash4 = h4;
+    fg->dnext = (idx + 1u) & (COMP_FLOOD_GUARD_DEDUP - 1u);
+    if (cnt < COMP_FLOOD_GUARD_DEDUP) fg->dcount = cnt + 1u;
+}
+
 u32 mc_flood_guard_check(void *fg_ptr, u32 op, const u8 *peer6,
                          u32 now_ms_or_ts, u32 arg1, u32 arg2) {
     FloodGuardXt *fg = (FloodGuardXt *)fg_ptr;
     if (!fg) return 0;
 
     if (op == 0u) {
-        u8 digest[32];
         u32 plen = arg2 & 0xFFFFu;
-        u16 app_id = (u16)(arg2 >> 16);
-        mc_sha256((const u8 *)(uintptr_t)arg1, plen, digest);
-        u32 h4 = mc_rd_le32(digest);
-
-        u32 cnt = fg->dcount;
-        if (cnt > COMP_FLOOD_GUARD_DEDUP) cnt = COMP_FLOOD_GUARD_DEDUP;
-        for (u32 i = 0; i < cnt; i++) {
-            const FgDedupXt *e = &fg->dedup[i];
-            if (e->ts == now_ms_or_ts && e->hash4 == h4 &&
-                e->app_id == app_id && memcmp(e->sender, peer6, 6) == 0) {
-                return 1;
-            }
-        }
-        u32 idx = fg->dnext & (COMP_FLOOD_GUARD_DEDUP - 1u);
-        FgDedupXt *dst = &fg->dedup[idx];
-        memcpy(dst->sender, peer6, 6);
-        dst->app_id = app_id;
-        dst->ts = now_ms_or_ts;
-        dst->hash4 = h4;
-        fg->dnext = (idx + 1u) & (COMP_FLOOD_GUARD_DEDUP - 1u);
-        if (cnt < COMP_FLOOD_GUARD_DEDUP) fg->dcount = cnt + 1u;
-        return 0;
+        u32 app_id = arg2 >> 16;
+        const u8 *pay = (const u8 *)(uintptr_t)arg1;
+        if (mc_flood_guard_peer_is_seen(fg_ptr, peer6, now_ms_or_ts, app_id, pay, plen)) return 1u;
+        mc_flood_guard_peer_mark_seen(fg_ptr, peer6, now_ms_or_ts, app_id, pay, plen);
+        return 0u;
     }
     if (op == 1u) {
         FgPeerXt *p = fg_xt_find_or_alloc(fg, peer6);
