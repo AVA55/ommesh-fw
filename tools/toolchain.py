@@ -679,17 +679,32 @@ def build_installer(board: str, quiet: bool = False):
         out_dir.mkdir(parents=True, exist_ok=True)
         dist_dir = ROOT / "dist"
         dist_dir.mkdir(parents=True, exist_ok=True)
-        obj = out_dir / "installer.o"
-        assemble("arm", inst_src, obj, defines=[f"TARGET_BOARD_{board.upper().replace('-', '_')}=1"])
-        elf = dist_dir / f"{board}-installer.elf"
-        link_elf("arm", [obj], elf, ld_script=inst_ld)
-        bin_path = dist_dir / f"{board}-installer.bin"
-        run([LLVM_OBJCOPY, "-O", "binary", elf, bin_path])
-        shutil.copy2(bin_path, out_dir / f"{board}-installer.bin")
-        if not quiet:
-            print(f"[OK] {board}-installer (arm):")
-            print(size_elf("arm", elf))
-        return bin_path
+        tag = f"{os.getpid()}-{threading.get_ident()}"
+        obj = out_dir / f"installer.{tag}.o"
+        elf_tmp = out_dir / f"{board}-installer.{tag}.elf"
+        bin_tmp = out_dir / f"{board}-installer.{tag}.bin"
+        bin_tmp_dist = dist_dir / f"{board}-installer.{tag}.bin"
+        try:
+            assemble("arm", inst_src, obj, defines=[f"TARGET_BOARD_{board.upper().replace('-', '_')}=1"])
+            link_elf("arm", [obj], elf_tmp, ld_script=inst_ld)
+            run([LLVM_OBJCOPY, "-O", "binary", elf_tmp, bin_tmp])
+            shutil.copy2(bin_tmp, bin_tmp_dist)
+            elf = dist_dir / f"{board}-installer.elf"
+            bin_path = dist_dir / f"{board}-installer.bin"
+            os.replace(bin_tmp, out_dir / f"{board}-installer.bin")
+            os.replace(bin_tmp_dist, bin_path)
+            elf_tmp_dist = dist_dir / f"{board}-installer.{tag}.elf"
+            shutil.copy2(elf_tmp, elf_tmp_dist)
+            os.replace(elf_tmp_dist, elf)
+            if not quiet:
+                print(f"[OK] {board}-installer (arm):")
+                print(size_elf("arm", elf))
+            return bin_path
+        finally:
+            obj.unlink(missing_ok=True)
+            elf_tmp.unlink(missing_ok=True)
+            bin_tmp.unlink(missing_ok=True)
+            bin_tmp_dist.unlink(missing_ok=True)
 
 
 def build_board(board: str, role: str, quiet: bool = False,
