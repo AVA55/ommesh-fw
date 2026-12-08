@@ -1427,6 +1427,10 @@ hal_wifi_poll_rx:
     andi    t1, t1, (C6_RX_DESC_CNT - 1)
     sw      t1, 0(t0)
 .Lc6r_none:
+    /* Clear WMAC watchdog bit (0x800) if latched while RX ring is idle */
+    li      t2, (C6_WMAC_BASE + C6_WMAC_INT_CLR)
+    li      t3, 0x00000800
+    sw      t3, 0(t2)
     li      a0, 0
     ret
     .size hal_wifi_poll_rx, .-hal_wifi_poll_rx
@@ -1456,6 +1460,21 @@ hal_wifi_tx_raw:
     beqz    t2, .Lc6t_copy
     addi    t3, t3, -1
     bnez    t3, .Lc6t_wait
+    /* Stuck TXQ0 / BB hang recovery: disarm TXQ0, clear WMAC IRQ/WDT, pulse FE TX/RX reset */
+    lw      t2, 0(t5)
+    not     t4, t4
+    and     t2, t2, t4
+    sw      t2, 0(t5)
+    fence   iorw, iorw
+    li      t4, (C6_WMAC_BASE + C6_WMAC_INT_CLR)
+    li      t2, -1
+    sw      t2, 0(t4)
+    addi    sp, sp, -16
+    sw      ra, 12(sp); sw a0, 8(sp); sw a1, 4(sp)
+    li      t0, ROM_C6_FE_TXRX_RESET
+    jalr    t0
+    lw      a1, 4(sp); lw a0, 8(sp); lw ra, 12(sp)
+    addi    sp, sp, 16
 
 .Lc6t_copy:
     /* ESP32-C6 Wi-Fi 6 TX DMA buffer requires an 8-byte TX entry header before the 802.11 MPDU:
