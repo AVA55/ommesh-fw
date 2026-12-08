@@ -238,6 +238,18 @@ hal_wifi_set_channel:
     li      t0, ROM_C6_SET_CHAN_REG
     jalr    t0
 
+    /* Restore TX PA resonant cap bank (0x6B, 1, 2 = 0x51) — ROM_C6_SET_CHAN_REG
+     * writes phy_param+0xDC (zero if uncalibrated) into 0x6B:2, detuning TX PA! */
+    li      a0, 0x6B
+    li      a1, 1
+    li      a2, 2
+    li      a3, 0x51
+    li      t0, ROM_C6_CHIP_I2C_WR
+    jalr    t0
+    li      t0, 0x600AFC04
+    li      t1, 0x0051026B
+    sw      t1, 0(t0)
+
     /* set_rx_comp_new: 0x600A702C[7:0]=0xE9, 0x600A70A0[31:24]=0xE9 */
     li      t0, 0x600A7000
     lw      t1, 0x2C(t0)
@@ -561,6 +573,7 @@ hal_c6_phy_init:
     srli    t4, t3, 11
     sb      t4, 2(a3)                       /* sdm[2] */
     sb      t2, 3(a3)                       /* sdm[3] */
+    sb      zero, 4(a3)                     /* sdm[4] = 0 for 2.4 GHz (avoid uninitialized stack byte!) */
     ret
 .Lc6i_nop:
     li      a0, 0
@@ -620,9 +633,43 @@ hal_c6_phy_init:
     li      t0, ROM_C6_I2C_SAR2_INIT;  jalr t0
 
     /* 6. Mask ROM Baseband, AGC, RX gain table, PA timing & RFPLL cap calibration */
+    li      t0, 0x400013A4;            jalr t0 /* iq_corr_enable */
     li      t0, ROM_C6_BB_REG_INIT;    jalr t0
+    /* bb_reg_init_new (exact register updates from libphy.a phy_reg.o) */
+    li      t0, 0x600A7400
+    lw      t1, 0x000(t0); li t2, 0x00006000; or  t1, t1, t2; sw t1, 0x000(t0)
+    lw      t1, 0x448(t0); li t2, 0xFF000000; and t1, t1, t2; li t2, 0x000433AF; or t1, t1, t2; sw t1, 0x448(t0)
+    lw      t1, 0x448(t0); li t2, 0xE0FFFFFF; and t1, t1, t2; li t2, 0x17000000; or t1, t1, t2; sw t1, 0x448(t0)
+    lw      t1, 0x408(t0); li t2, 0xFFFFC07F; and t1, t1, t2; li t2, 0x00003000; or t1, t1, t2; sw t1, 0x408(t0)
+    lw      t1, 0x4DC(t0); li t2, 0xFFFFC07F; and t1, t1, t2; ori t1, t1, 0x100; sw t1, 0x4DC(t0)
+    lw      t1, 0x4E4(t0); li t2, 0xFFBFFFFF; and t1, t1, t2; sw t1, 0x4E4(t0)
+    li      t0, 0x600A7800
+    lw      t1, 0x430(t0); li t2, 0xFFF00FFF; and t1, t1, t2; sw t1, 0x430(t0)
+    lw      t1, 0x10C(t0); li t2, 0xFFFFF7FF; and t1, t1, t2; sw t1, 0x10C(t0)
+    lw      t1, 0x4A8(t0); li t2, 0x00100000; or  t1, t1, t2; sw t1, 0x4A8(t0)
+    lw      t1, 0x180(t0); li t2, 0xFDFFFFFF; and t1, t1, t2; sw t1, 0x180(t0)
+    lw      t1, 0x090(t0); li t2, 0xFDFFFFFF; and t1, t1, t2; li t2, 0x01000000; or t1, t1, t2; sw t1, 0x090(t0)
+    lw      t1, 0x228(t0); li t2, 0xFFBFFFFF; and t1, t1, t2; sw t1, 0x228(t0)
+    li      t0, 0x600A7400
+    lw      t1, 0x024(t0); li t2, 0xE01FFFFF; and t1, t1, t2; li t2, 0x01000000; or t1, t1, t2; sw t1, 0x024(t0)
+    li      t0, 0x600A7C00
+    lw      t1, 0x0D0(t0); li t2, 0x000F000F; or  t1, t1, t2; sw t1, 0x0D0(t0)
+    lw      t1, 0x000(t0); ori t1, t1, 0x200; sw t1, 0x000(t0)
+    li      t0, 0x600A981C
+    lw      t1, 0(t0); li t2, 0x00000800; or t1, t1, t2; sw t1, 0(t0)
+    li      t0, 0x600A7438
+    lw      t1, 0(t0); andi t1, t1, -0x1C1; sw t1, 0(t0)
+    /* bt_filter_reg_new */
+    li      t0, 0x600A0900
+    lw      t1, 0(t0); li t2, 0x02000000; or t1, t1, t2
+    li      t2, 0xFE3FFFFF; and t1, t1, t2; sw t1, 0(t0)
+
+    li      a0, 0x4F
+    li      a1, 0x47
     li      t0, ROM_C6_AGC_REG_INIT;   jalr t0
+    li      a0, 0x00081825
     li      t0, ROM_C6_WIFI_AGC_SAT;   jalr t0
+    li      t0, 0x40001370;            jalr t0 /* bb_wdg_cfg */
     li      t0, ROM_C6_PHY_ANT_INIT;   jalr t0
     li      t0, ROM_C6_FE_ADC_ON;      jalr t0
     li      a0, 1
@@ -672,6 +719,14 @@ hal_c6_phy_init:
     addi    t2, t2, -1
     bnez    t2, .Lc6i_prng
 
+    /* Program PBUS RAM (0x200..0x23B) & full 200-entry RX AGC + BLE RX + TX PA gain RAM
+     * (0x00..0x4F Wi-Fi RX, 0x50..0x97 BLE RX, 0xA0..0xCF TX PA) while in PBUS debugmode
+     * with RX/TX clocks enabled (matching wr_rx_gain_mem / write_gain_mem_new)! */
+    li      t0, 0x600A090C; lw t1, 0(t0); li t2, 0xF7FFFFFF; and t1, t1, t2; sw t1, 0(t0)
+    li      t0, 0x600A0904; lw t1, 0(t0); ori t1, t1, 1; sw t1, 0(t0)
+    li      a0, 1; li t0, 0x40001394; jalr t0  /* set_rxclk_en(1) */
+    li      a0, 1; li t0, 0x40001390; jalr t0  /* set_txclk_en(1) */
+
     la      t0, g_c6_phy_pbus_tbl
     li      t1, 0x600A08C8
     li      t2, 0xFFE007FF
@@ -692,7 +747,6 @@ hal_c6_phy_init:
     addi    t5, t5, -1
     bnez    t5, .Lc6i_pmem
 
-    /* Program full 200-entry RX AGC + TX PA gain RAM table (0x00..0x4E RX, 0x50..0xCF TX) */
     la      s1, g_c6_phy_gain_tbl
 .Lc6i_rxg:
     lw      a3, 0(s1)
@@ -700,11 +754,17 @@ hal_c6_phy_init:
     lw      a0, 4(s1)
     lw      a1, 8(s1)
     lw      a2, 12(s1)
-    li      t0, ROM_C6_WRITE_GAIN_MEM
-    jalr    t0
+    call    _c6_write_gain_mem_new
     addi    s1, s1, 16
     j       .Lc6i_rxg
 .Lc6i_rxg_done:
+    li      a0, 0; li t0, 0x40001394; jalr t0  /* set_rxclk_en(0) */
+    li      a0, 0; li t0, 0x40001390; jalr t0  /* set_txclk_en(0) */
+    li      t0, 0x600A0904; lw t1, 0(t0); andi t1, t1, -2; sw t1, 0(t0)
+    li      t0, 0x600A090C; lw t1, 0(t0); li t2, 0x08000000; or t1, t1, t2; sw t1, 0(t0)
+
+    /* Calibrate per-chip RX DC Offset BEFORE final FE/BB operating regs & WMAC init */
+    call    _c6_cal_rxdco
 
     /* Apply C6 FE/BB TX PA/DAC, AGC & CCA operating thresholds */
     li      t0, 0x600A0000
@@ -774,6 +834,17 @@ hal_c6_phy_init:
     li      t0, ROM_C6_PBUS_WORKMODE;  jalr t0
     li      t0, ROM_C6_ENABLE_AGC;     jalr t0
     li      t0, ROM_C6_ENABLE_CCA;     jalr t0
+    /* Restore default CCA threshold -65 dBm (0xBF) in case modem wasn't power-cycled */
+    li      a0, 0
+    li      a1, 0
+    li      t0, 0x40001210;            jalr t0
+
+    /* ram_stop_tx_tone: disable TX tone generator & switch TX DAC mux back to BB (0x600A0414 |= 3) */
+    li      t0, 0x600A0400
+    li      t2, 0xFFFBFFFF
+    lw      t1, 0x20(t0); and t1, t1, t2; sw t1, 0x20(t0)
+    lw      t1, 0x24(t0); and t1, t1, t2; sw t1, 0x24(t0)
+    lw      t1, 0x14(t0); ori t1, t1, 3;  sw t1, 0x14(t0)
 
     /* Ensure ESP32-C6 APM filters are disabled so Wi-Fi & BLE DMA can access HP SRAM */
     li      t0, 0x600990C4; sw zero, 0(t0)  /* HP_APM_FUNC_CTRL */
@@ -816,6 +887,251 @@ hal_wifi_init:
     addi    sp, sp, 16
     ret
     .size hal_wifi_init, .-hal_wifi_init
+
+/* ============================================================================
+ * _c6_iq_est(void) -> a0 = I_DC (signed), a1 = Q_DC (signed)
+ *   Triggers ESP32-C6 FE IQ/DC accumulator (0x600A0470..A0, 32 blocks).
+ * ============================================================================ */
+    .section .text._c6_cal_rxdco, "ax", @progbits
+    .type _c6_iq_est, @function
+_c6_iq_est:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    li      t0, 0x600A0470
+    lw      t1, 0(t0); li t2, 0xF3FFFFFF; and t1, t1, t2; li t2, 0x04000000; or t1, t1, t2; sw t1, 0(t0)
+    lw      t1, 4(t0); li t2, 0xFFE7FFFF; and t1, t1, t2; li t2, 0x00100000; or t1, t1, t2
+    li      t2, 0xFFFE0003; and t1, t1, t2; ori t1, t1, (31 << 2); sw t1, 4(t0)
+    ori     t1, t1, 1; sw t1, 4(t0)
+    li      a0, 20; li t2, ROM_C6_ETS_DELAY_US; jalr t2
+    li      t0, 0x600A0470
+    lw      t1, 4(t0); ori t1, t1, 2; sw t1, 4(t0)
+    li      t2, 100000
+1:  lw      t1, 0x30(t0)
+    slli    t3, t1, 15
+    bltz    t3, 2f
+    addi    t2, t2, -1
+    bnez    t2, 1b
+2:  lw      a0, 0x18(t0)
+    lw      a1, 0x1C(t0)
+    lw      t1, 4(t0); andi t1, t1, -4; sw t1, 4(t0)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+
+/* _c6_pbus_wr(a0=block, a1=stage, a2=val): calls Mask ROM rom_pbus_force_test (0x400012FC) */
+    .type _c6_pbus_wr, @function
+_c6_pbus_wr:
+    li      t0, 0x400012FC
+    jr      t0
+
+/* _c6_apply_pbus_dco(a0=i1, a1=q1, a2=i2, a3=q2)
+ *   Programs stage-1 & stage-2 RX DCO DACs directly via PBUS force_test (in debugmode). */
+    .type _c6_apply_pbus_dco, @function
+_c6_apply_pbus_dco:
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    sw      s2, 16(sp)
+    sw      s3, 12(sp)
+    andi    s0, a0, 0x1FF
+    andi    s1, a1, 0x1FF
+    andi    s2, a2, 0x1FF
+    andi    s3, a3, 0x1FF
+    li      a0, 2; li a1, 1; mv a2, s0; call _c6_pbus_wr
+    li      a0, 3; li a1, 1; mv a2, s1; call _c6_pbus_wr
+    li      a0, 2; li a1, 2; mv a2, s2; call _c6_pbus_wr
+    li      a0, 3; li a1, 2; mv a2, s3; call _c6_pbus_wr
+    li      a0, 200; li t0, ROM_C6_ETS_DELAY_US; jalr t0
+    lw      s3, 12(sp)
+    lw      s2, 16(sp)
+    lw      s1, 20(sp)
+    lw      s0, 24(sp)
+    lw      ra, 28(sp)
+    addi    sp, sp, 32
+    ret
+
+/* _c6_write_gain_mem_new(a0=w0, a1=w1, a2=w2, a3=idx): write Gain RAM (addr = 0x100 + idx)
+ *   MUST clear bit 20 (0xFFE00000) because PBUS RAM writes (0x200..0x23B) leave bit 20 = 1! */
+    .type _c6_write_gain_mem_new, @function
+_c6_write_gain_mem_new:
+    li      t0, 0x600A08C8
+    sw      a0, 4(t0)                       /* 0x600A08CC */
+    sw      a1, 8(t0)                       /* 0x600A08D0 */
+    sw      a2, 12(t0)                      /* 0x600A08D4 */
+    lw      t1, 0(t0)
+    li      t2, 0xFFE00000
+    and     t1, t1, t2
+    slli    t3, a3, 11
+    li      t2, 0x00080000
+    add     t3, t3, t2
+    or      t1, t1, t3
+    sw      t1, 0(t0)                       /* 0x600A08C8 */
+    ret
+
+/* _c6_cal_rxdco(void):
+ *   Enters PBUS debug mode (matching set_rx_gain_cal_dc_new), calibrates
+ *   stage-1 (i1,q1) and stage-2 (i2,q2) RX DC offset DACs via HW IQ/DC
+ *   estimator (0x600A0470..A0), and writes all 80 Wi-Fi RX gain RAM entries. */
+    .type _c6_cal_rxdco, @function
+_c6_cal_rxdco:
+    addi    sp, sp, -48
+    sw      ra, 44(sp)
+    sw      s0, 40(sp)                      /* i1 */
+    sw      s1, 36(sp)                      /* q1 */
+    sw      s2, 32(sp)                      /* i2 */
+    sw      s3, 28(sp)                      /* q2 */
+    sw      s4, 24(sp)                      /* step */
+    sw      s5, 20(sp)                      /* pol_i (1=pos slope, 0=neg) */
+    sw      s6, 16(sp)                      /* pol_q (1=pos slope, 0=neg) */
+    sw      s7, 12(sp)                      /* I_lo */
+    sw      s8, 8(sp)                       /* Q_lo */
+    sw      s9, 4(sp)
+
+    /* Enter PBUS debug mode (ram_pbus_force_mode(1)) + enable RX/TX clocks */
+    li      t0, ROM_C6_DISABLE_AGC; jalr t0
+    li      t0, 0x600A090C; lw t1, 0(t0); li t2, 0xF7FFFFFF; and t1, t1, t2; sw t1, 0(t0)
+    li      t0, 0x600A0904; lw t1, 0(t0); ori t1, t1, 1; sw t1, 0(t0)
+    li      t0, 0x40001310; jalr t0         /* rom_pbus_xpd_tx_off */
+    li      t0, 0x40001308; jalr t0         /* rom_pbus_xpd_rx_off */
+    /* ram_pbus_xpd_rx_on(0) */
+    li      a0, 4; li a1, 1; li a2, 0;     call _c6_pbus_wr
+    li      a0, 4; li a1, 2; li a2, 1;     call _c6_pbus_wr
+    li      a0, 5; li a1, 1; li a2, 0;     call _c6_pbus_wr
+    li      a0, 0; li a1, 1; li a2, 0x40;  call _c6_pbus_wr
+    li      a0, 0; li a1, 2; li a2, 0xBF;  call _c6_pbus_wr
+    li      a0, 1; li a1, 1; li a2, 0x189; call _c6_pbus_wr
+    li      a0, 1; li a1, 2; li a2, 0;     call _c6_pbus_wr
+    li      a0, 1; li t0, 0x40001394; jalr t0  /* set_rxclk_en(1) */
+    li      a0, 1; li t0, 0x40001390; jalr t0  /* set_txclk_en(1) */
+    /* rx_pbus_reset(0): toggle PBUS(1,1) 0 -> 0x1C9 -> 0x189 */
+    li      a0, 1; li a1, 1; li a2, 0;     call _c6_pbus_wr
+    li      a0, 1; li a1, 1; li a2, 0x1C9; call _c6_pbus_wr
+    li      a0, 1; li a1, 1; li a2, 0x189; call _c6_pbus_wr
+    /* Set moderate RX BB gain via PBUS(1,2) = 0x10 (so stage 1 is visible without saturating) */
+    li      a0, 1; li a1, 2; li a2, 0x10;  call _c6_pbus_wr
+
+    /* Probe slope polarity of stage 1: (0x060 vs 0x1A0) */
+    li      a0, 0x060; li a1, 0x060; li a2, 0x100; li a3, 0x100
+    call    _c6_apply_pbus_dco
+    call    _c6_iq_est
+    mv      s7, a0                          /* I_lo */
+    mv      s8, a1                          /* Q_lo */
+    li      a0, 0x1A0; li a1, 0x1A0; li a2, 0x100; li a3, 0x100
+    call    _c6_apply_pbus_dco
+    call    _c6_iq_est
+    slt     s5, s7, a0                      /* 1 if I_hi > I_lo (positive slope) */
+    slt     s6, s8, a1                      /* 1 if Q_hi > Q_lo (positive slope) */
+
+    /* Binary search stage 1 (i1, q1) */
+    li      s0, 0x100
+    li      s1, 0x100
+    li      s2, 0x100
+    li      s3, 0x100
+    li      s4, 0x80
+.Lcal_s1:
+    mv      a0, s0; mv a1, s1; mv a2, s2; mv a3, s3
+    call    _c6_apply_pbus_dco
+    call    _c6_iq_est
+    slti    t0, a0, 0
+    xor     t0, t0, s5
+    bnez    t0, 1f
+    add     s0, s0, s4
+    j       2f
+1:  sub     s0, s0, s4
+2:  slti    t0, a1, 0
+    xor     t0, t0, s6
+    bnez    t0, 3f
+    add     s1, s1, s4
+    j       4f
+3:  sub     s1, s1, s4
+4:  srli    s4, s4, 1
+    bnez    s4, .Lcal_s1
+
+    /* Raise RX BB gain for stage 2 fine calibration: PBUS(1,2) = 0x1C0 */
+    li      a0, 1; li a1, 2; li a2, 0x1C0; call _c6_pbus_wr
+    mv      a0, s0; mv a1, s1; li a2, 0x060; li a3, 0x060
+    call    _c6_apply_pbus_dco
+    call    _c6_iq_est
+    mv      s7, a0
+    mv      s8, a1
+    mv      a0, s0; mv a1, s1; li a2, 0x1A0; li a3, 0x1A0
+    call    _c6_apply_pbus_dco
+    call    _c6_iq_est
+    slt     s5, s7, a0
+    slt     s6, s8, a1
+
+    /* Binary search stage 2 (i2, q2) */
+    li      s4, 0x80
+.Lcal_s2:
+    mv      a0, s0; mv a1, s1; mv a2, s2; mv a3, s3
+    call    _c6_apply_pbus_dco
+    call    _c6_iq_est
+    slti    t0, a0, 0
+    xor     t0, t0, s5
+    bnez    t0, 1f
+    add     s2, s2, s4
+    j       2f
+1:  sub     s2, s2, s4
+2:  slti    t0, a1, 0
+    xor     t0, t0, s6
+    bnez    t0, 3f
+    add     s3, s3, s4
+    j       4f
+3:  sub     s3, s3, s4
+4:  srli    s4, s4, 1
+    bnez    s4, .Lcal_s2
+
+    /* Clamp calibrated DCO DAC values to 9-bit range (0..0x1FF) */
+    li      t0, 0x1FF
+    and     s0, s0, t0; and s1, s1, t0; and s2, s2, t0; and s3, s3, t0
+
+    /* Write calibrated (s0,s1,s2,s3) into all 80 Wi-Fi RX gain entries (0x00..0x4F)
+     * while in PBUS debugmode with RX/TX clocks enabled (matching wr_rx_gain_mem!) */
+    li      s4, 0
+.Lcal_wr:
+    la      t0, g_c6_phy_gain_tbl
+    slli    t1, s4, 4
+    add     t0, t0, t1
+    lw      t5, 8(t0)                       /* orig_w1 */
+    lw      t6, 12(t0)                      /* orig_w2 */
+    li      t3, 0x1EE6
+    slli    t4, s1, 13; or t3, t3, t4
+    slli    t4, s3, 22; or t3, t3, t4
+    slli    t4, s0, 31; or t3, t3, t4       /* w0 */
+    li      t4, 0xFFFE0000
+    and     t5, t5, t4
+    srli    t4, s0, 1;  or t5, t5, t4
+    slli    t4, s2, 8;  or t5, t5, t4       /* w1 */
+    mv      a0, t3; mv a1, t5; mv a2, t6; mv a3, s4
+    call    _c6_write_gain_mem_new
+    addi    s4, s4, 1
+    li      t0, 0x50
+    bltu    s4, t0, .Lcal_wr
+
+    /* Exit PBUS debugmode (matching wr_rx_gain_mem + ram_pbus_force_mode(0)) */
+    li      a0, 0; li t0, 0x40001394; jalr t0  /* set_rxclk_en(0) */
+    li      a0, 0; li t0, 0x40001390; jalr t0  /* set_txclk_en(0) */
+    li      a0, 1; li a1, 2; li a2, 0; call _c6_pbus_wr
+    li      t0, 0x600A0904; lw t1, 0(t0); andi t1, t1, -2; sw t1, 0(t0)
+    li      t0, 0x600A090C; lw t1, 0(t0); li t2, 0x08000000; or t1, t1, t2; sw t1, 0(t0)
+    li      t0, ROM_C6_PBUS_WORKMODE; jalr t0
+    li      t0, ROM_C6_ENABLE_AGC;    jalr t0
+
+    lw      s9, 4(sp)
+    lw      s8, 8(sp)
+    lw      s7, 12(sp)
+    lw      s6, 16(sp)
+    lw      s5, 20(sp)
+    lw      s4, 24(sp)
+    lw      s3, 28(sp)
+    lw      s2, 32(sp)
+    lw      s1, 36(sp)
+    lw      s0, 40(sp)
+    lw      ra, 44(sp)
+    addi    sp, sp, 48
+    ret
+    .size _c6_cal_rxdco, .-_c6_cal_rxdco
 
 /* ============================================================================
  * void hal_wifi_wmac_init(const u8 *mac6)
@@ -902,9 +1218,9 @@ hal_wifi_wmac_init:
     la      t1, g_c6_last_bfl
     sw      zero, 0(t1)
 
-    /* C6 mac_txrx_init (exact sequence from hal_mac.o) */
+    /* C6 mac_txrx_init + hal_init (exact sequence from hal_mac.o) */
     li      t3, 0x600A4C8C
-    lw      t1, 0(t3); li t2, 0x9080B200; or t1, t1, t2; sw t1, 0(t3)
+    lw      t1, 0(t3); li t2, 0x9081B200; or t1, t1, t2; sw t1, 0(t3)
     li      t3, 0x600A4C98
     lw      t1, 0(t3); andi t1, t1, -9; sw t1, 0(t3)
     /* Promiscuous RX filter bits [31:16] on 0x0F8/0x0FC/0x104 (hal_sniffer_rx_set_promis) */
@@ -1203,19 +1519,20 @@ hal_wifi_tx_raw:
     li      t6, (C6_WMAC_BASE + C6_WMAC_TXQ0_DUR)
     sw      t3, 0(t6)
 
-    /* PLCP0 (0x600A4D6C): desc[19:0] | 0x00200000 | (0x01000000 if unicast -> expect ACK) | enable(31:30) */
+    /* PLCP0 (0x600A4D6C): desc[19:0] | 0x00600000 (mac_tx_set_plcp0) | (0x01000000 if unicast -> expect ACK) | enable(31:30) */
     li      t3, 0x000FFFFF
     and     t3, t0, t3
-    li      t4, 0x00200000
+    li      t4, 0x02600000
     lbu     t2, 4(a0)
     andi    t2, t2, 1
     bnez    t2, .Lc6t_mcast
-    li      t4, 0x01200000
+    li      t4, 0x01600000
 .Lc6t_mcast:
     or      t3, t3, t4
     li      t6, (C6_WMAC_BASE + C6_WMAC_TXQ0_PLCP0)
     sw      t3, 0(t6)
     fence   iorw, iorw
+    /* Arm TXQ0 natively (no CCA disable hack!) */
     li      t4, 0xC0000000
     or      t3, t3, t4
     sw      t3, 0(t6)
