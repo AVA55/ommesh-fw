@@ -245,6 +245,13 @@ int test_main(void) {
     const u8 smp_preq[7] = { 0x01, 0x02, 0x00, 0x0D, 0x10, 0x03, 0x03 };
     rlen = mc_ble_handle_smp(g_ble, 1000, smp_preq, 7, rsp, sizeof(rsp));
     CHECK(rlen == 7 && rsp[0] == 0x02, "smp_pairing_rsp");
+    CHECK_EQ(rsp[5], 0x02u, "smp_rsp_init_kdist");
+#if defined(ARCH_XTENSA)
+    /* ESP32-S3 uses a fixed Public BD_ADDR and does not send responder IRK/ID_ADDR. */
+    CHECK_EQ(rsp[6], 0x00u, "smp_rsp_resp_kdist_s3_zero");
+#else
+    CHECK_EQ(rsp[6], 0x02u, "smp_rsp_resp_kdist");
+#endif
     u8 rsp_iocap[3] = { rsp[1], rsp[2], rsp[3] }; /* io, oob, auth */
     (void)rsp_iocap;
 

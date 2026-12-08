@@ -209,7 +209,14 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
         h->smp_rsp[2] = 0x0Du; /* Bonding | MITM | SC */
         h->smp_rsp[3] = 16u;
         h->smp_rsp[4] = req[5] & 0x02u;
+#if defined(ARCH_XTENSA)
+        /* ESP32-S3 advertises a fixed Public BD_ADDR and does not distribute a
+         * responder IRK/Identity Address after encryption (prevents 30s SMP
+         * Key Distribution timeout waiting for responder keys). */
+        h->smp_rsp[5] = 0u;
+#else
         h->smp_rsp[5] = req[6] & 0x02u;
+#endif
         memset(h->smp_peer_irk, 0, 16u);
 #if defined(ARCH_ARM)
         h->smp_bonded_flag   = auth & 1u;

@@ -887,8 +887,9 @@ s3_hci_on_rx_from_ctrl:
     /* Detect bond table change (new slot, in-place LTK update on DHKEY_CHECK, or ID_ADDR) */
     l8ui    a8, a7, S3_BLE_OFF_BOND_COUNT
     bne     a8, a5, 1f
-    beqi    a6, 6, 1f               /* SMP_STAGE_ID_ADDR == 6 */
-    bnei    a6, 4, 2f               /* SMP_STAGE_DHKEY == 4 */
+    bnei    a6, 7, 4f               /* SMP_STAGE_ID_ADDR == 7 */
+    beqz    a10, 1f                 /* 0-byte reply = valid ID_ADDR stored bond */
+4:  bnei    a6, 4, 2f               /* SMP_STAGE_CHECK == 4 */
     l8ui    a8, a7, BLE_OFF_AUTH
     beqz    a8, 2f
 1:  movi    a8, 1
