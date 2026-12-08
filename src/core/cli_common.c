@@ -27,6 +27,8 @@ CliPrefs g_cli_prefs;
 
 void mc_cli_prefs_reset(void) {
     memset(&g_cli_prefs, 0, sizeof(g_cli_prefs));
+    g_rptr_af     = 0u;
+    g_rptr_af_set = 0u;
 }
 
 void mc_cli_prefs_ensure_init(void) {
@@ -290,6 +292,9 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         node->radio.sf      = (u8)sf;
         node->radio.cr      = (u8)cr;
         node->flags        |= NODE_FLAG_RADIO_DIRTY;
+        cp->temp_radio_state = 0u;
+        cp->temp_radio_saved = 0u;
+        cp->temp_radio_deadline_ms = 0u;
         mc_buf_puts(resp, cap, &pos, "OK - reboot to apply");
         return pos;
     }
@@ -818,8 +823,11 @@ u32 mc_cli_tempradio_tick(NodeState *node, u32 now_ms) {
         }
         if ((i32)(now_ms - cp->temp_radio_deadline_ms) < 0) return 0u;
 
-        /* Save original radio params and apply temporary ones */
-        cp->saved_radio        = node->radio;
+        /* Save original permanent radio params once per tempradio chain (#28) */
+        if (cp->temp_radio_saved == 0u) {
+            cp->saved_radio      = node->radio;
+            cp->temp_radio_saved = 1u;
+        }
         node->radio.freq_hz    = cp->temp_radio_freq_hz;
         node->radio.bw_hz      = cp->temp_radio_bw_hz;
         node->radio.sf         = cp->temp_radio_sf;
@@ -839,14 +847,32 @@ u32 mc_cli_tempradio_tick(NodeState *node, u32 now_ms) {
     if (cp->temp_radio_state == 2u) {
         if ((i32)(now_ms - cp->temp_radio_deadline_ms) < 0) return 0u;
 
-        /* Revert to saved radio params */
+        /* Revert to original saved permanent radio params */
         node->radio          = cp->saved_radio;
         node->flags         |= NODE_FLAG_RADIO_DIRTY;
         cp->temp_radio_state = 0u;
+        cp->temp_radio_saved = 0u;
         cp->temp_radio_deadline_ms = 0u;
         return 2u; /* reverted */
     }
 
+    return 0u;
+}
+
+u32 mc_cli_agc_reset_tick(u32 now_ms, u32 *last_ms, void (*set_rx_fn)(void)) {
+    if (!last_ms) return 0u;
+    mc_cli_prefs_ensure_init();
+    u32 secs = (u32)g_cli_prefs.agc_reset_s;
+    if (secs == 0u) {
+        *last_ms = now_ms;
+        return 0u;
+    }
+    u32 period_ms = secs * 1000u;
+    if ((now_ms - *last_ms) >= period_ms) {
+        *last_ms = now_ms;
+        if (set_rx_fn) set_rx_fn();
+        return 1u;
+    }
     return 0u;
 }
 

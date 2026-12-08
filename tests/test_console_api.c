@@ -33,6 +33,7 @@ extern u8   g_comp_contacts[];
 extern void mc_cli_region_reset(void);
 extern void mc_cli_prefs_reset(void);
 extern u32  mc_cli_tempradio_tick(void *node, u32 now_ms);
+extern u32  mc_cli_agc_reset_tick(u32 now_ms, u32 *last_ms, void (*set_rx_fn)(void));
 extern u32  mc_cli_build_discover_pkt(const void *node, u32 tag, void *out_pkt);
 extern u32  mc_advert_build_packet(const void *node, void *pkt);
 extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *out_reply, void *out_ack);
@@ -47,6 +48,14 @@ extern u32  mc_txq_enqueue(void *q, void *node, const void *pkt, const u8 *hash8
 extern u32  mc_txq_poll(void *q, void *node, u32 now_ms, void *duty_st, const void *ops);
 extern u32  mc_comp_tx_exec(void *node, const void *pkt, u32 now_ms, void *duty_st,
                             u32 af, const void *ops, u32 *out_wait_ms);
+extern void mc_comp_txq_init(void *q);
+extern u32  mc_comp_txq_poll(void *q, void *node, u32 now_ms, void *duty_st,
+                             const void *ops, const void *staged_pkt);
+extern u32  mc_comp_wifi_autostart_tick(u32 now_ms, u32 *started_flag,
+                                        i32 (*start_sta_fn)(const u8 *ssid, u32 ssid_len,
+                                                            const u8 *pwd, u32 pwd_len));
+extern u8   g_comp_tx_pkt[];
+extern u8   g_comp_txq[];
 extern u32  mc_radio_airtime_ms(const void *cfg, u32 pkt_len);
 extern u32  mc_radio_est_timeout_ms(const void *cfg, const void *pkt);
 extern u32  mc_storage_save_pair_safe(const void *fl, u32 a0, u32 a1, const u8 *buf, u32 len);
@@ -352,7 +361,7 @@ static void test_sec01_operational(void) {
     expect_pfx("rptr: XX| prefix echo", t_resp, n, "01|");
 
     n = rptr_cmd("reboot");
-    expect_eq("rptr: reboot", t_resp, n, "OK - rebooting");
+    expect_eq("rptr: reboot", t_resp, n, "OK - rebooting (~10s offline)");
 
     n = rptr_cmd("poweroff");
     expect_eq("rptr: poweroff", t_resp, n, "OK - powering off");
@@ -362,7 +371,7 @@ static void test_sec01_operational(void) {
 
     wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770000000u);
     n = rptr_cmd("clkreboot");
-    expect_eq("rptr: clkreboot reply", t_resp, n, "OK - rebooting");
+    expect_eq("rptr: clkreboot reply", t_resp, n, "OK - rebooting (~10s offline)");
     expect_cond("rptr: clkreboot resets rtc", rd_le32(t_node_r + NODE_OFF_RTC_SEC) < 1770000000u, "rtc reset");
     wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770000000u);
 
@@ -1219,14 +1228,29 @@ static void test_sec14_fw_ota(void) {
 
     n = rptr_cmd("fw");
     expect_known("rptr: fw status", t_resp, n, "fw summary");
+    expect_cond("rptr: fw <= 135B", n <= 135u, "lora limit");
+    n = rptr_cmd("fw help");
+    expect_pfx("rptr: fw help", t_resp, n, "> fw [");
+    expect_cond("rptr: fw help <= 135B", n <= 135u, "lora limit");
+    n = rptr_cmd("fw ?");
+    expect_pfx("rptr: fw ?", t_resp, n, "> fw [");
+    n = rptr_cmd("fw info");
+    expect_pfx("rptr: fw info", t_resp, n, "> ");
+    n = rptr_cmd_remote(1770005990u, "fw info");
+    expect_pfx("rptr: fw info remote", t_resp, n, "> ");
+    expect_cond("rptr: fw info remote <= 135B", n <= 135u, "lora limit");
     n = rptr_cmd("fw check");
     expect_known("rptr: fw check", t_resp, n, "OK - / Error:");
     n = rptr_cmd("fw update");
     expect_known("rptr: fw update", t_resp, n, "OK - / Error:");
     n = rptr_cmd("fw install");
-    expect_known("rptr: fw install", t_resp, n, "OK - / Error: nothing downloaded");
+    expect_known("rptr: fw install", t_resp, n, "OK - / Error: nothing ready");
+    n = rptr_cmd("fw cancel");
+    expect_pfx("rptr: fw cancel", t_resp, n, "OK - ");
     n = rptr_cmd("fw rollback");
-    expect_known("rptr: fw rollback", t_resp, n, "OK - / Error: no previous firmware");
+    expect_known("rptr: fw rollback", t_resp, n, "OK - / Error:");
+    n = rptr_cmd("fw tcp");
+    expect_known("rptr: fw tcp", t_resp, n, "OK - / Error:");
 
     n = rptr_cmd("get fw.root");
     expect_pfx("rptr: get fw.root", t_resp, n, "> ");
@@ -1487,14 +1511,26 @@ static void test_sec16_companion_cli(void) {
     /* Firmware CLI on companion */
     n = comp_cmd("fw");
     expect_cond("comp: fw", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "fw summary");
+    expect_cond("comp: fw <= 135B", n <= 135u, "lora/frame limit");
+    n = comp_cmd("fw help");
+    expect_pfx("comp: fw help", t_resp, n, "> fw [");
+    expect_cond("comp: fw help <= 135B", n <= 135u, "lora/frame limit");
+    n = comp_cmd("fw info");
+    expect_pfx("comp: fw info", t_resp, n, "> ");
     n = comp_cmd("fw check");
     expect_cond("comp: fw check", str_pfx_n(t_resp, n, "OK - ") || str_pfx_n(t_resp, n, "Error:"), "OK - / Error:");
     n = comp_cmd("fw update");
     expect_cond("comp: fw update", str_pfx_n(t_resp, n, "OK - ") || str_pfx_n(t_resp, n, "Error:"), "OK - / Error:");
     n = comp_cmd("fw install");
     expect_cond("comp: fw install", str_pfx_n(t_resp, n, "OK - ") || str_pfx_n(t_resp, n, "Error:"), "OK - / Error:");
+    n = comp_cmd("fw cancel");
+    expect_pfx("comp: fw cancel", t_resp, n, "OK - ");
     n = comp_cmd("fw rollback");
     expect_cond("comp: fw rollback", str_pfx_n(t_resp, n, "OK - ") || str_pfx_n(t_resp, n, "Error:"), "OK - / Error:");
+    n = comp_cmd("fw ble");
+    expect_pfx("comp: fw ble rejected with guidance", t_resp, n, "Error: companion accepts BLE/USB");
+    n = comp_cmd("fw wifi");
+    expect_pfx("comp: fw wifi rejected with guidance", t_resp, n, "Error: companion accepts BLE/USB");
     n = comp_cmd("get fw.root");
     expect_pfx("comp: get fw.root", t_resp, n, "> ");
     n = comp_cmd("get fw.owner");
@@ -2641,6 +2677,333 @@ static void test_sec20_issues_14_24(void) {
     sec_end();
 }
 
+/* ============================================================================
+ * 21. Issues #25-#30 Regression Suite (Companion Wi-Fi STA Auto-Start,
+ *     Pending TX Queue Protection, CAD-Busy Duty Budget Preservation,
+ *     Chained tempradio Restore, Companion dutycycle/af TX, Companion AGC Timer)
+ * ============================================================================ */
+static u32 g_t21_sta_calls;
+static u8  g_t21_sta_ssid[36];
+static u32 g_t21_sta_ssid_len;
+static u8  g_t21_sta_pwd[68];
+static u32 g_t21_sta_pwd_len;
+static i32 t21_start_sta_cb(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len) {
+    g_t21_sta_calls++;
+    g_t21_sta_ssid_len = (ssid_len < 35u) ? ssid_len : 35u;
+    if (g_t21_sta_ssid_len > 0u) memcpy(g_t21_sta_ssid, ssid, g_t21_sta_ssid_len);
+    g_t21_sta_ssid[g_t21_sta_ssid_len] = 0u;
+    g_t21_sta_pwd_len = (pwd_len < 67u) ? pwd_len : 67u;
+    if (g_t21_sta_pwd_len > 0u) memcpy(g_t21_sta_pwd, pwd, g_t21_sta_pwd_len);
+    g_t21_sta_pwd[g_t21_sta_pwd_len] = 0u;
+    return 0;
+}
+
+static u32 g_t21_tx_cap_cnt;
+static u32 g_t21_tx_cap_lens[10];
+static u8  g_t21_tx_cap_bufs[10][64];
+static u32 t21_tx_capture_cb(const u8 *buf, u32 len) {
+    g_t19_tx_calls++;
+    if (g_t21_tx_cap_cnt < 10u) {
+        u32 idx = g_t21_tx_cap_cnt++;
+        g_t21_tx_cap_lens[idx] = len;
+        u32 cl = (len < 64u) ? len : 64u;
+        if (cl > 0u) memcpy(g_t21_tx_cap_bufs[idx], buf, cl);
+    }
+    return g_t19_tx_rc;
+}
+
+static u32 g_t21_agc_calls;
+static void t21_agc_set_rx_cb(void) {
+    g_t21_agc_calls++;
+}
+
+static void test_sec21_issues_25_30(void) {
+    sec_begin("21. Issues #25-#30 Regression");
+    static ALIGN4 u8 pkt[PKT_STRUCT_SIZE];
+    static ALIGN4 u8 frame_out[256];
+    u32 n;
+
+    init_nodes();
+    mc_cli_prefs_reset();
+    mc_cli_region_reset();
+    mc_stats_reset(t_node_r);
+    mc_stats_reset(t_node_c);
+    mc_comp_txq_init(g_comp_txq);
+    t_node_r[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1760000400u);
+    wr_le16(t_node_c + NODE_OFF_FLAGS, 0u);
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, 1760000400u);
+
+    /* --- Issue #25: Companion Wi-Fi STA auto-start from saved prefs --- */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    comp_cmd("set wifi.ssid HomeTest24");
+    comp_cmd("set wifi.pwd PassWord99");
+    comp_cmd("set wifi.enabled 1");
+    mc_companion_save_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
+    /* Clear live Wi-Fi prefs, reload via Companion flash load (simulated reboot) */
+    comp_cmd("set wifi.clear");
+    comp_cmd("set wifi.enabled 0");
+    mc_companion_load_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
+
+    g_t21_sta_calls = 0u;
+    u32 wifi_started = 0u;
+    expect_cond("#25: STA does not start before 2000ms boot grace",
+                mc_comp_wifi_autostart_tick(1500u, &wifi_started, t21_start_sta_cb) == 0u &&
+                g_t21_sta_calls == 0u && wifi_started == 0u, "before_2s");
+    expect_cond("#25: Companion boot path starts Wi-Fi STA at >=2000ms with saved SSID/PWD",
+                mc_comp_wifi_autostart_tick(2000u, &wifi_started, t21_start_sta_cb) == 1u &&
+                g_t21_sta_calls == 1u && wifi_started == 1u &&
+                g_t21_sta_ssid_len == 10u && memcmp(g_t21_sta_ssid, "HomeTest24", 10u) == 0 &&
+                g_t21_sta_pwd_len == 10u && memcmp(g_t21_sta_pwd, "PassWord99", 10u) == 0,
+                "sta_started");
+    expect_cond("#25: STA auto-start is one-shot",
+                mc_comp_wifi_autostart_tick(5000u, &wifi_started, t21_start_sta_cb) == 0u &&
+                g_t21_sta_calls == 1u, "one_shot");
+    wifi_started = 0u;
+    comp_cmd("set wifi.enabled 0");
+    expect_cond("#25: wifi.enabled 0 skips STA auto-start",
+                mc_comp_wifi_autostart_tick(3000u, &wifi_started, t21_start_sta_cb) == 0u &&
+                g_t21_sta_calls == 1u, "disabled_no_sta");
+    wifi_started = 0u;
+    comp_cmd("set wifi.clear");
+    comp_cmd("set wifi.enabled 1");
+    expect_cond("#25: empty SSID skips STA auto-start",
+                mc_comp_wifi_autostart_tick(3000u, &wifi_started, t21_start_sta_cb) == 0u &&
+                g_t21_sta_calls == 1u, "empty_ssid_no_sta");
+
+    /* --- Issue #26: Companion deferred TX not overwritten by new DM --- */
+    mc_comp_txq_init(g_comp_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    g_comp_contact_cnt = 0u;
+    {
+        u8 addc[105];
+        memset(addc, 0, sizeof(addc));
+        addc[0] = CMD_ADD_UPDATE_CONTACT;
+        memcpy(addc + 1u, t_node_r + NODE_OFF_PUB_KEY, 32u);
+        addc[33] = MC_ADV_TYPE_CHAT;
+        addc[35] = 0u; /* 0-hop direct */
+        memcpy(addc + 100u, "Peer", 5u);
+        t20_comp_cmd(addc, 105u, frame_out, sizeof(frame_out));
+    }
+    comp_cmd("set cad on");
+    comp_cmd("set af 1");
+    TestTxOps ops21 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL };
+    g_t20_duty_force_wait = 0u;
+    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+    g_t19_cad_calls = 0u; g_t19_cad_busy_left = 2u;
+    g_t21_tx_cap_cnt = 0u;
+
+    /* DM #1 (shorter text) -> deferred by busy CAD */
+    u8 dm[48];
+    memset(dm, 0, sizeof(dm));
+    dm[0] = CMD_SEND_TXT_MSG; dm[1] = 0u; dm[2] = 0u;
+    wr_le32(dm + 3u, 1760000501u);
+    memcpy(dm + 7u, t_node_r + NODE_OFF_PUB_KEY, 6u);
+    memcpy(dm + 13u, "Hi", 2u);
+    n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    expect_cond("#26: DM #1 accepted", n >= 13u && frame_out[3] == RESP_CODE_SENT, "dm1_sent");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1000u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#26: DM #1 deferred on busy CAD", g_t19_tx_calls == 0u, "dm1_defer");
+
+    /* Before retry expires, send DM #2 (longer text -> distinct encoded length!) */
+    wr_le32(dm + 3u, 1760000502u);
+    memcpy(dm + 13u, "SecondLongerMessage12345", 24u);
+    n = t20_comp_cmd(dm, 37u, frame_out, sizeof(frame_out));
+    expect_cond("#26: DM #2 accepted while DM #1 deferred", n >= 13u && frame_out[3] == RESP_CODE_SENT, "dm2_sent");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1010u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#26: neither sent during backoff", g_t19_tx_calls == 0u, "still_wait");
+
+    /* Second CAD busy at t=1050, then clear at t=1100 and t=1110 */
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1050u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#26: still deferred on 2nd CAD busy", g_t19_tx_calls == 0u, "defer2");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1100u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1110u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#26: both DM #1 and DM #2 transmitted in FIFO order without overwrite",
+                g_t21_tx_cap_cnt == 2u && g_t21_tx_cap_lens[0] < g_t21_tx_cap_lens[1],
+                "fifo_preserved");
+
+    /* Queue full (8 deferred DMs) -> 9th DM explicitly rejected with ERR_CODE_TABLE_FULL */
+    g_t19_cad_busy_left = 100u;
+    g_t21_tx_cap_cnt = 0u;
+    g_t19_tx_calls = 0u;
+    u32 ok8 = 1u;
+    for (u32 qi = 0u; qi < 8u; qi++) {
+        wr_le32(dm + 3u, 1760000600u + qi);
+        n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+        if (n < 13u || frame_out[3] != RESP_CODE_SENT) ok8 = 0u;
+        mc_comp_txq_poll(g_comp_txq, t_node_c, 2000u + qi, t_duty, &ops21, g_comp_tx_pkt);
+    }
+    wr_le32(dm + 3u, 1760000699u);
+    n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    expect_cond("#26: full TX queue (8) rejects 9th DM with ERR_CODE_TABLE_FULL",
+                ok8 == 1u && n >= 5u && frame_out[3] == RESP_CODE_ERR &&
+                frame_out[4] == ERR_CODE_TABLE_FULL, "qfull_busy");
+    /* Drain all 8 once channel clears */
+    g_t19_cad_busy_left = 0u;
+    for (u32 qi = 0u; qi < 8u; qi++) {
+        mc_comp_txq_poll(g_comp_txq, t_node_c, 3000u + qi * 10u, t_duty, &ops21, g_comp_tx_pkt);
+    }
+    expect_cond("#26: all 8 queued DMs survive rejection and drain cleanly",
+                g_t19_tx_calls == 8u, "drain_8");
+
+    /* --- Issue #27: CAD busy does NOT consume airtime duty-cycle budget --- */
+    comp_cmd("set cad on");
+    comp_cmd("set af 9"); /* 10% duty cycle: cap = 360000 ms */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 20u);
+    u32 air27 = mc_radio_airtime_ms(t_node_c + NODE_OFF_RADIO, 22u);
+
+    /* 27a: Companion mc_comp_tx_exec */
+    memset(t_duty, 0, sizeof(t_duty));
+    mc_dutycycle_allow(t_duty, 1000u, 350000u, 9u); /* leave 10000ms balance */
+    i32 bal_start = (i32)rd_le32(t_duty);
+    g_t19_cad_busy_left = 4u; g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+    u32 wait27 = 0u;
+    for (u32 k = 0u; k < 4u; k++) {
+        mc_comp_tx_exec(t_node_c, pkt, 1000u, t_duty, 9u, &ops21, &wait27);
+    }
+    i32 bal_after_busy = (i32)rd_le32(t_duty);
+    expect_cond("#27: Companion CAD busy (4x) spends 0ms duty budget",
+                g_t19_tx_calls == 0u && bal_after_busy == bal_start, "comp_cad_zero_spend");
+    mc_comp_tx_exec(t_node_c, pkt, 1000u, t_duty, 9u, &ops21, &wait27);
+    i32 bal_after_tx = (i32)rd_le32(t_duty);
+    expect_cond("#27: Companion single TX after CAD clear deducts airtime once",
+                g_t19_tx_calls == 1u && bal_after_tx == bal_start - (i32)air27, "comp_tx_once");
+
+    /* 27b: Repeater mc_txq_poll */
+    mc_txq_init(t_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    mc_dutycycle_allow(t_duty, 1000u, 350000u, 9u); /* 10000ms balance */
+    bal_start = (i32)rd_le32(t_duty);
+    g_t19_cad_busy_left = 3u; g_t19_tx_calls = 0u;
+    mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0x06u, NULL);
+    mc_txq_poll(t_txq, t_node_r, 1000u, t_duty, &ops21); /* busy #1 -> +40ms */
+    mc_txq_poll(t_txq, t_node_r, 1040u, t_duty, &ops21); /* busy #2 -> +70ms */
+    mc_txq_poll(t_txq, t_node_r, 1110u, t_duty, &ops21); /* busy #3 -> +100ms */
+    bal_after_busy = (i32)rd_le32(t_duty);
+    expect_cond("#27: Repeater CAD busy (3x) never deducts airtime budget",
+                g_t19_tx_calls == 0u && bal_after_busy >= bal_start, "rptr_cad_zero_spend");
+    mc_txq_poll(t_txq, t_node_r, 1210u, t_duty, &ops21); /* free -> TX once */
+    bal_after_tx = (i32)rd_le32(t_duty);
+    /* Elapsed 100ms from 1110 to 1210 refills 100/10 = 10ms, then deducts air27 once */
+    expect_cond("#27: Repeater TX after CAD clear deducts airtime once",
+                g_t19_tx_calls == 1u && bal_after_tx == bal_after_busy + 10 - (i32)air27,
+                "rptr_tx_once");
+
+    /* 27c: Exhausted duty budget still blocks TX AND skips CAD */
+    mc_dutycycle_allow(t_duty, 1210u, 20000u, 9u); /* drive balance negative */
+    g_t19_cad_calls = 0u; g_t19_tx_calls = 0u; g_t19_cad_busy_left = 0u;
+    u32 st_over = mc_comp_tx_exec(t_node_c, pkt, 1210u, t_duty, 9u, &ops21, &wait27);
+    expect_cond("#27: exhausted duty budget blocks TX before CAD",
+                st_over == 1u && wait27 > 0u && g_t19_cad_calls == 0u && g_t19_tx_calls == 0u,
+                "over_limit_blocks");
+
+    /* --- Issue #28: Chained tempradio A -> B -> C reverts to original A --- */
+    rptr_cmd("set radio 869.618,62.5,8,5");
+    rptr_cmd("tempradio 915.0,125.0,9,6,5"); /* B */
+    mc_cli_tempradio_tick(t_node_r, 1000u);  /* arm 2s delay */
+    mc_cli_tempradio_tick(t_node_r, 3000u);  /* apply B */
+    expect_cond("#28: tempradio #1 applies profile B",
+                rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 915000000u &&
+                rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_BW_HZ) == 125000u &&
+                t_node_r[NODE_OFF_RADIO + RCFG_OFF_SF] == 9u &&
+                t_node_r[NODE_OFF_RADIO + RCFG_OFF_CR] == 6u, "profile_B");
+
+    /* While B is active, issue second tempradio C */
+    rptr_cmd("tempradio 868.1,250.0,7,8,2"); /* C for 2 mins */
+    mc_cli_tempradio_tick(t_node_r, 30000u); /* arm 2s delay */
+    mc_cli_tempradio_tick(t_node_r, 32000u); /* apply C */
+    expect_cond("#28: tempradio #2 applies profile C",
+                rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 868100000u &&
+                rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_BW_HZ) == 250000u &&
+                t_node_r[NODE_OFF_RADIO + RCFG_OFF_SF] == 7u &&
+                t_node_r[NODE_OFF_RADIO + RCFG_OFF_CR] == 8u, "profile_C");
+
+    /* After C expires (32000 + 2*60000 = 152000), must revert to original A, NOT B! */
+    u32 rev = mc_cli_tempradio_tick(t_node_r, 152000u);
+    expect_cond("#28: chained tempradio reverts to original permanent profile A",
+                rev == 2u &&
+                rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 869618000u &&
+                rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_BW_HZ) == 62500u &&
+                t_node_r[NODE_OFF_RADIO + RCFG_OFF_SF] == 8u &&
+                t_node_r[NODE_OFF_RADIO + RCFG_OFF_CR] == 5u, "reverted_to_A");
+
+    /* --- Issue #29: Companion dutycycle & af actually control TX airtime factor --- */
+    mc_comp_txq_init(g_comp_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    comp_cmd("set cad off");
+    g_t19_cad_busy_left = 0u; g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+
+    comp_cmd("set dutycycle 10"); /* af = 9 */
+    g_t19_last_af = 99u;
+    wr_le32(dm + 3u, 1760000701u);
+    t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 5000u, t_duty, &ops21, g_comp_tx_pkt);
+    u32 af_dc10 = g_t19_last_af;
+
+    comp_cmd("set dutycycle 50"); /* af = 1 */
+    g_t19_last_af = 99u;
+    wr_le32(dm + 3u, 1760000702u);
+    t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 6000u, t_duty, &ops21, g_comp_tx_pkt);
+    u32 af_dc50 = g_t19_last_af;
+
+    comp_cmd("set af 4");
+    g_t19_last_af = 99u;
+    wr_le32(dm + 3u, 1760000703u);
+    t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 7000u, t_duty, &ops21, g_comp_tx_pkt);
+    u32 af_set4 = g_t19_last_af;
+
+    comp_cmd("set af 0");
+    g_t19_last_af = 99u;
+    wr_le32(dm + 3u, 1760000704u);
+    t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 8000u, t_duty, &ops21, g_comp_tx_pkt);
+    u32 af_set0 = g_t19_last_af;
+
+    expect_cond("#29: Companion TX uses configured dutycycle/af (9, 1, 4, 0)",
+                af_dc10 == 9u && af_dc50 == 1u && af_set4 == 4u && af_set0 == 0u,
+                "comp_af_applied");
+
+    /* Companion af persistence across save/load */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    comp_cmd("set af 3");
+    mc_companion_save_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
+    mc_cli_prefs_reset();
+    mc_companion_load_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
+    expect_cond("#29: Companion af persists across flash save/load",
+                mc_rptr_get_af() == 3u, "comp_af_persist");
+
+    /* --- Issue #30: Companion agc.reset.interval timer triggers RX restart & 0 disables --- */
+    n = comp_cmd("set agc.reset.interval 12");
+    expect_eq("#30: Companion set agc.reset.interval 12 OK", t_resp, n, "OK - interval rounded to 12");
+    u32 last_agc = 1000u;
+    g_t21_agc_calls = 0u;
+    expect_cond("#30: no RX restart before 12s interval",
+                mc_cli_agc_reset_tick(12999u, &last_agc, t21_agc_set_rx_cb) == 0u &&
+                g_t21_agc_calls == 0u, "before_12s");
+    expect_cond("#30: RX restart fires at 12s",
+                mc_cli_agc_reset_tick(13000u, &last_agc, t21_agc_set_rx_cb) == 1u &&
+                g_t21_agc_calls == 1u, "at_12s");
+    expect_cond("#30: no RX restart before next 12s",
+                mc_cli_agc_reset_tick(24999u, &last_agc, t21_agc_set_rx_cb) == 0u &&
+                g_t21_agc_calls == 1u, "before_24s");
+    expect_cond("#30: RX restart fires again at 24s",
+                mc_cli_agc_reset_tick(25000u, &last_agc, t21_agc_set_rx_cb) == 1u &&
+                g_t21_agc_calls == 2u, "at_24s");
+    n = comp_cmd("set agc.reset.interval 0");
+    expect_eq("#30: Companion set agc.reset.interval 0 OK", t_resp, n, "OK - interval rounded to 0");
+    expect_cond("#30: interval 0 disables periodic RX restart",
+                mc_cli_agc_reset_tick(37000u, &last_agc, t21_agc_set_rx_cb) == 0u &&
+                mc_cli_agc_reset_tick(500000u, &last_agc, t21_agc_set_rx_cb) == 0u &&
+                g_t21_agc_calls == 2u, "disabled_0");
+
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -2665,6 +3028,7 @@ void test_main(void) {
     test_sec18_runtime();
     test_sec19_issues_regression();
     test_sec20_issues_14_24();
+    test_sec21_issues_25_30();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

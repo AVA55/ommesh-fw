@@ -133,6 +133,7 @@ extern u32          g_msgq_count;
 extern CompMsgQSlot g_msgq_slots[COMP_MSGQ_SLOTS];
 
 extern Packet       g_comp_tx_pkt;
+extern McCompTxQueue g_comp_txq;
 
 extern u32          g_ui_msg_count;
 extern CompUiMsg    g_ui_msg_ring[UI_MSG_RING_SLOTS];
@@ -250,6 +251,9 @@ void cmp_conn_upsert(const u8 *pub32, u32 ts);
 void cmp_adv_path_save(const u8 *pub7, u8 path_len, u32 ts, const u8 *path);
 void cmp_blob_put(const u8 *pub32, const u8 *raw, u32 raw_len);
 u32  cmp_blob_get(const u8 *pub32, const u8 **out_raw);
+u32  mc_comp_wifi_autostart_tick(u32 now_ms, u32 *started_flag,
+                                 i32 (*start_sta_fn)(const u8 *ssid, u32 ssid_len,
+                                                     const u8 *pwd, u32 pwd_len));
 
 /* ---- Weak cross-module hooks ---- */
 extern i32  mc_storage_load_pair_safe(const FlashOps *fl, u32 a, u32 b, u8 *out, u32 cap) __attribute__((weak));

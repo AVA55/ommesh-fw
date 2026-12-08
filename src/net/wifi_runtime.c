@@ -1088,7 +1088,11 @@ static void wrt_fwfetch_rx(const u8 *data, u32 len, u32 now_ms) {
                 return;
             }
             if (status != 200u) {
-                wrt_fwfetch_fail(now_ms, "http");
+                char hbuf[16];
+                hbuf[0] = 'h'; hbuf[1] = 't'; hbuf[2] = 't'; hbuf[3] = 'p'; hbuf[4] = ' ';
+                u8 *hp = fwf_put_u32((u8 *)(hbuf + 5), status);
+                *hp = '\0';
+                wrt_fwfetch_fail(now_ms, hbuf);
                 return;
             }
             if (clen == 0u || clen > g_fwf_job.slot_cap) {
@@ -1158,6 +1162,25 @@ static u32 wrt_fwfetch_begin_job(u32 now_ms) {
     g_wifi_net.dns_status = 0u;
     g_fwf_st              = FWF_DNS;
     return 1u;
+}
+
+u32 mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total) {
+    if (out_done)  *out_done  = g_fwf_body_rx;
+    if (out_total) *out_total = g_fwf_content_len;
+    if (g_fwf_st == FWF_IDLE) return 0u;
+    if (g_fwf_st == FWF_RX && g_fwf_hdr_done) return 2u;
+    return 1u;
+}
+
+u32 mc_wifi_rt_is_connecting(void) {
+    return (g_wifi_active != 0u && g_wifi_mac.mode == WIFI_MODE_STA && g_wifi_net.ip == 0u) ? 1u : 0u;
+}
+
+u32 mc_wifi_rt_start_tcp_ota(u32 now_ms) {
+    if (g_wifi_net.ip == 0u) return 0u;
+    g_wifi_tcp_ota_until = (now_ms + 900000u) | 1u;
+    wrt_ps_wake(now_ms, 0u);
+    return g_wifi_net.ip;
 }
 
 static u32 wrt_fwfetch_poll(u32 now_ms) {
@@ -1766,21 +1789,21 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
         return (u32)(wcli_cp(p, "OK WIFI PS ON", 13u) - out);
     }
 
-    /* 4b. "fw rollback" */
-    if (wcli_pfx(cmd, cmd_len, "fw rollback", 11u)) {
-        const u32 *booted = (const u32 *)mc_weak_ptr(&g_esp_booted_slot);
-        void (*sel)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr(hal_esp_ota_select_slot);
-        if (!booted || !sel) return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
-        sel((*booted) ^ 1u, 2u);
-        if (g_wifi_node_ptr) g_wifi_node_ptr->flags |= 0x0200u;
-        return (u32)(wcli_cp(p, "OK rollback", 11u) - out);
-    }
-
-    /* 4b2. "fw tcp" */
+    /* 4b. "fw tcp" (open local TCP OTA :5000 for 15 min) */
     if (wcli_pfx(cmd, cmd_len, "fw tcp", 6u)) {
+        if (g_wifi_net.ip == 0u) {
+            return (u32)(wcli_cp(p, "Error: wifi not connected (check 'get wifi.status')", 51u) - out);
+        }
         g_wifi_tcp_ota_until = (now_ms + 900000u) | 1u;
         wrt_ps_wake(now_ms, 0u);
-        return (u32)(wcli_cp(p, "OK TCP OTA :5000 15m", 20u) - out);
+        p = wcli_cp(p, "OK - TCP OTA open 15m on ", 25u);
+        const u8 *ipb = (const u8 *)&g_wifi_net.ip;
+        p = wcli_u32(p, ipb[0]); *p++ = (u8)'.';
+        p = wcli_u32(p, ipb[1]); *p++ = (u8)'.';
+        p = wcli_u32(p, ipb[2]); *p++ = (u8)'.';
+        p = wcli_u32(p, ipb[3]);
+        p = wcli_cp(p, ":5000", 5u);
+        return (u32)(p - out);
     }
 
     /* 4c. "wifi diag" */

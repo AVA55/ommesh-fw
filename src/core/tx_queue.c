@@ -283,10 +283,16 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
     u32 len = (u32)n;
     u32 air = mc_radio_airtime_ms(&node->radio, len);
 
-    /* 1. Duty cycle check using active CLI/prefs af setting (#4) */
-    if ((best->flags & MC_TXQ_FLAG_CHECK_DUTY) != 0u && ops->duty_allow && duty_st) {
-        u32 af = mc_rptr_get_af();
-        u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af);
+    mc_cli_prefs_ensure_init();
+    u32 do_duty = ((best->flags & MC_TXQ_FLAG_CHECK_DUTY) != 0u &&
+                   ops->duty_allow != NULL && duty_st != NULL) ? 1u : 0u;
+    u32 do_cad  = ((best->flags & MC_TXQ_FLAG_CHECK_CAD) != 0u &&
+                   g_cli_prefs.cad_enabled != 0u && ops->radio_cad != NULL) ? 1u : 0u;
+    u32 af = do_duty ? mc_rptr_get_af() : 0u;
+
+    /* 1. Pre-check duty cycle without deducting airtime when CAD will run (#27) */
+    if (do_duty && do_cad) {
+        u32 wait_ms = ops->duty_allow(duty_st, now_ms, 0u, af);
         if (wait_ms != 0u) {
             if ((i32)(now_ms + wait_ms - best->deadline_ms) <= 0) {
                 best->send_at_ms = now_ms + wait_ms;
@@ -298,10 +304,9 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
         }
     }
 
-    /* 2. CAD check gated by g_cli_prefs.cad_enabled (#8) with deferred retry (#10) */
-    mc_cli_prefs_ensure_init();
-    if ((best->flags & MC_TXQ_FLAG_CHECK_CAD) != 0u &&
-        g_cli_prefs.cad_enabled != 0u && ops->radio_cad) {
+    /* 2. CAD check gated by g_cli_prefs.cad_enabled (#8) with deferred retry (#10).
+     *    Busy CAD returns early before duty deduction so no budget is spent (#27). */
+    if (do_cad) {
         if (ops->radio_cad() != 0u) {
             u32 backoff = 40u + ((u32)(best->cad_retries & 7u) * 30u);
             if (best->cad_retries < MC_TXQ_CAD_MAX_RETRIES &&
@@ -316,7 +321,21 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
         }
     }
 
-    /* 3. Transmit over radio and account TX / FWD only on TX_DONE (#10) */
+    /* 3. Consume duty-cycle budget using active CLI/prefs af setting (#4, #27) */
+    if (do_duty) {
+        u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af);
+        if (wait_ms != 0u) {
+            if ((i32)(now_ms + wait_ms - best->deadline_ms) <= 0) {
+                best->send_at_ms = now_ms + wait_ms;
+                mc_rptr_log_tx_skip(ops->log_write, "duty", wait_ms);
+                return 0u;
+            }
+            txq_drop_item(q, node, best, ops->log_write, "duty", wait_ms, 1u);
+            return 0u;
+        }
+    }
+
+    /* 4. Transmit over radio and account TX / FWD only on TX_DONE (#10) */
     if (ops->led_set) ops->led_set(1u);
     u32 rc = ops->radio_tx(raw, len);
     if (ops->radio_set_rx) ops->radio_set_rx();
@@ -361,17 +380,31 @@ u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_s
     u32 air = mc_radio_airtime_ms(&node->radio, len);
 
     mc_cli_prefs_ensure_init();
-    if (ops->duty_allow && duty_st && af != 0u) {
-        u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af);
+    u32 do_duty = (ops->duty_allow != NULL && duty_st != NULL) ? 1u : 0u;
+    u32 do_cad  = (ops->radio_cad != NULL && g_cli_prefs.cad_enabled != 0u) ? 1u : 0u;
+
+    /* 1. Pre-check duty cycle without consuming airtime when CAD will run (#27) */
+    if (do_duty && do_cad) {
+        u32 wait_ms = ops->duty_allow(duty_st, now_ms, 0u, af);
         if (wait_ms != 0u) {
             if (out_wait_ms) *out_wait_ms = wait_ms;
             return 1u;
         }
     }
 
-    if (ops->radio_cad && g_cli_prefs.cad_enabled != 0u) {
+    /* 2. CAD check — busy defers without deducting airtime budget (#27) */
+    if (do_cad) {
         if (ops->radio_cad() != 0u) {
             if (out_wait_ms) *out_wait_ms = 40u;
+            return 1u;
+        }
+    }
+
+    /* 3. Consume airtime budget only once ready to transmit (#27) */
+    if (do_duty) {
+        u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af);
+        if (wait_ms != 0u) {
+            if (out_wait_ms) *out_wait_ms = wait_ms;
             return 1u;
         }
     }
@@ -389,4 +422,62 @@ u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_s
 
     mc_stats_note_err_event();
     return 2u;
+}
+
+/* ============================================================================
+ * Companion TX FIFO Queue (Issues #26 & #29)
+ * Preserves deferred packets while accepting new commands, and feeds active
+ * CLI dutycycle/af setting (mc_rptr_get_af()) into mc_comp_tx_exec().
+ * ============================================================================ */
+void mc_comp_txq_init(McCompTxQueue *q) {
+    if (!q) return;
+    memset(q, 0, sizeof(*q));
+}
+
+u32 mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt) {
+    if (!q || !pkt) return 0u;
+    if (q->count >= MC_COMP_TXQ_CAP) {
+        mc_stats_note_err_event();
+        return 0u;
+    }
+    q->items[q->tail] = *pkt;
+    q->tail = (u8)((q->tail + 1u) & (MC_COMP_TXQ_CAP - 1u));
+    q->count++;
+    return 1u;
+}
+
+u32 mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet *staged_pkt) {
+    if (!q || !node || !staged_pkt) return 0u;
+    if ((node->flags & NODE_FLAG_TX_PENDING) == 0u) return 0u;
+    node->flags = (u16)(node->flags & (u16)~NODE_FLAG_TX_PENDING);
+    return mc_comp_txq_push(q, staged_pkt);
+}
+
+u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
+                     const McTxOps *ops, const Packet *staged_pkt) {
+    if (!q || !node) return 0u;
+    if (staged_pkt) {
+        (void)mc_comp_txq_capture_pending(q, node, staged_pkt);
+    }
+    if (!ops || !ops->radio_tx || q->count == 0u) return 0u;
+    if (q->retry_at_ms != 0u && (i32)(now_ms - q->retry_at_ms) < 0) {
+        return 0u;
+    }
+
+    u32 wait_ms = 0u;
+    u32 af = mc_rptr_get_af();
+    u32 st = mc_comp_tx_exec(node, &q->items[q->head], now_ms, duty_st, af, ops, &wait_ms);
+    if (st == 1u && q->retries < 25u) {
+        q->retries++;
+        q->retry_at_ms = now_ms + (wait_ms ? wait_ms : 40u);
+        return 0u;
+    }
+    if (st == 1u) {
+        mc_stats_note_err_event();
+    }
+    q->head = (u8)((q->head + 1u) & (MC_COMP_TXQ_CAP - 1u));
+    q->count--;
+    q->retries = 0u;
+    q->retry_at_ms = 0u;
+    return (st == 0u) ? 1u : 0u;
 }

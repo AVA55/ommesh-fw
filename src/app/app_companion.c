@@ -165,6 +165,8 @@ extern void hal_cpu_set_xtal20(void);
 extern void hal_cpu_set_pll160(void);
 extern u32  hal_idle_sleep_ms(u32 max_ms);
 extern u32  app_poll_button(void *ui_state, u32 now_ms);
+extern void mc_wifi_rt_set_node(void *node);
+extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 extern i32  mc_wifi_rt_poll(u32 now_ms);
 
 extern void mc_flood_guard_init(void *fg);
@@ -226,6 +228,8 @@ extern u32  app_nvm_erase(void *ctx, u32 off, u32 len);
 extern void app_blit_ui(void);
 extern void app_off_ui(void);
 extern i32  app_poll_button(void *ui_state, u32 now_ms);
+extern void mc_wifi_rt_set_node(void *node);
+extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 extern i32  mc_wifi_rt_poll(u32 now_ms);
 
 extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 extra, u32 release);
@@ -265,9 +269,10 @@ static u8      g_log_st[32]  __attribute__((aligned(4)));
 static u8      g_gps_st[48]  __attribute__((aligned(4)));
 static u8      g_telem_buf[128] __attribute__((aligned(4)));
 static u8      g_duty_st[24] __attribute__((aligned(4)));
-static u32     g_comp_af = 1u;
-static u32     g_comp_tx_retry_at_ms;
-static u8      g_comp_tx_retries;
+static u32     g_last_agc_ms;
+#if !defined(ARCH_ARM)
+static u32     g_wifi_auto;
+#endif
 
 #if defined(ARCH_ARM)
 static u8      g_ui_fb[1024] __attribute__((aligned(4)));
@@ -351,10 +356,8 @@ static inline u32 radio_init_hw(const RadioParams *cfg) {
 static inline void radio_set_rx_hw(void) {
 #if defined(ARCH_RV32)
     lr2021_set_rx();
-#elif defined(ARCH_ARM)
-    sx1262_set_rx();
 #else
-    /* Xtensa sx1262_tx returns to RX internally */
+    sx1262_set_rx();
 #endif
 }
 
@@ -425,50 +428,21 @@ static const McTxOps g_comp_tx_ops = {
     NULL,
 };
 
-static u32 comp_tx_try(const Packet *pkt, u32 *out_wait_ms) {
+static void comp_flush_pending_tx(void) {
 #if defined(ARCH_ARM)
-    if (g_cli_prefs.dyncr) {
+    if (g_cli_prefs.dyncr &&
+        (g_comp_txq.count != 0u || (g_node_state.flags & NODE_FLAG_TX_PENDING) != 0u)) {
         mc_radio_dynamic_cr(&g_node_state.radio, g_node_state.neighbors[0].snr);
     }
 #endif
-    return mc_comp_tx_exec(&g_node_state, pkt, hal_millis(), g_duty_st, g_comp_af,
-                           &g_comp_tx_ops, out_wait_ms);
+    (void)mc_comp_txq_poll(&g_comp_txq, &g_node_state, hal_millis(), g_duty_st,
+                           &g_comp_tx_ops, &g_comp_tx_pkt);
 }
 
 static void comp_tx_packet(const Packet *pkt) {
-    u32 wait_ms = 0u;
-    u32 st = comp_tx_try(pkt, &wait_ms);
-    if (st == 1u) {
-        if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u) {
-            if (pkt != &g_comp_tx_pkt) g_comp_tx_pkt = *pkt;
-            g_node_state.flags |= NODE_FLAG_TX_PENDING;
-            g_comp_tx_retry_at_ms = hal_millis() + (wait_ms ? wait_ms : 40u);
-            g_comp_tx_retries = 1u;
-        } else {
-            mc_stats_note_err_event();
-        }
+    if (mc_comp_txq_push(&g_comp_txq, pkt) != 0u) {
+        comp_flush_pending_tx();
     }
-}
-
-static void comp_flush_pending_tx(void) {
-    if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u) return;
-    u32 now_ms = hal_millis();
-    if (g_comp_tx_retry_at_ms != 0u && (i32)(now_ms - g_comp_tx_retry_at_ms) < 0) {
-        return;
-    }
-    u32 wait_ms = 0u;
-    u32 st = comp_tx_try(&g_comp_tx_pkt, &wait_ms);
-    if (st == 1u && g_comp_tx_retries < 25u) {
-        g_comp_tx_retries++;
-        g_comp_tx_retry_at_ms = now_ms + (wait_ms ? wait_ms : 40u);
-        return;
-    }
-    if (st == 1u) {
-        mc_stats_note_err_event();
-    }
-    g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_TX_PENDING);
-    g_comp_tx_retry_at_ms = 0u;
-    g_comp_tx_retries = 0u;
 }
 
 static void comp_send_advert(void) {
@@ -967,6 +941,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 #endif
     u32 out_len = mc_companion_handle_frame(&g_node_state, g_frm_in, plen + 3u, g_frm_out, 260u);
     g_comp_cli_non_serial = 0u;
+    (void)mc_comp_txq_capture_pending(&g_comp_txq, &g_node_state, &g_comp_tx_pkt);
     if (out_len > 0u) {
         comp_send_reply(g_frm_out, out_len);
         comp_sync_ble_cfg();
@@ -1105,6 +1080,7 @@ static void comp_poll_ble(u32 now_ms) {
             g_comp_cli_non_serial = 1u;
             u32 n = mc_companion_handle_frame(&g_node_state, g_frm_in, plen + 3u, g_frm_out, 260u);
             g_comp_cli_non_serial = 0u;
+            (void)mc_comp_txq_capture_pending(&g_comp_txq, &g_node_state, &g_comp_tx_pkt);
             if (n >= 4u) hal_ble_send_frame(g_frm_out + 3, n - 3u);
             comp_sync_ble_cfg();
             comp_flush_pending_tx();
@@ -1463,6 +1439,7 @@ static void comp_poll_serial(u32 now_ms) {
 static void comp_idle_sleep(u32 now_ms) {
     u32 ps_on = (g_node_state.flags & NODE_FLAG_POWERSAVING) != 0u;
     u32 busy = (g_frm_state != 0u) || (g_line_len != 0u) || (g_ui_ota_state != 0u)
+             || (g_comp_txq.count != 0u)
              || ((g_node_state.flags & (NODE_FLAG_TX_PENDING | NODE_FLAG_ADVERT | NODE_FLAG_RADIO_DIRTY)) != 0u);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     if (ps && (i32)(now_ms - ps->awake_until_ms) < 0) busy = 1u;
@@ -1719,7 +1696,16 @@ static void comp_boot_init(void) {
     u32 now = hal_millis();
     g_last_sec_ms = now;
     g_last_batt_ms = now;
+    g_last_agc_ms = now;
+    mc_comp_txq_init(&g_comp_txq);
     mc_fwpull_init(now, 0u);
+    {
+        u8 has_rb = (bid == BOARD_TECHO) ? 1u : 0u;
+        u8 outc   = (g_trial_boot == 2u) ? (u8)FWP_BOOT_ROLLED_BACK
+                  : (g_trial_boot == 1u) ? (u8)FWP_BOOT_UPDATED
+                                         : (u8)FWP_BOOT_NORMAL;
+        mc_fwpull_set_boot_outcome(outc, has_rb);
+    }
     mc_powersave_init(now);
 }
 
@@ -1780,7 +1766,8 @@ static void comp_boot_init(void) {
 
     /* Trial rollback FSM + ESP32 otadata init */
     hal_esp_ota_init();
-    if (hal_esp_ota_boot_trial() == 2u) {
+    u32 esp_trial = hal_esp_ota_boot_trial();
+    if (esp_trial == 2u) {
 #if defined(ARCH_RV32)
         mc_crash_record(g_crash_log, CRASH_OTA_ROLLBACK, 0u, 0u, 2u);
 #else
@@ -1917,8 +1904,12 @@ static void comp_boot_init(void) {
 #endif
 
     comp_esp_start_ble();
+    mc_wifi_rt_set_node(&g_node_state);
+    g_wifi_auto = 0u;
+    mc_comp_txq_init(&g_comp_txq);
     u32 now = hal_millis();
     g_last_sec_ms = now;
+    g_last_agc_ms = now;
     if (g_esp_run_size >= 0xC0000u) {
         mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - 0x80000u,
                         FWSHARE_SLOT_SIZE, 2u);
@@ -1927,6 +1918,18 @@ static void comp_boot_init(void) {
                         FWSHARE_SLOT_SIZE, 1u);
     }
     mc_fwpull_init(now, 0u);
+    {
+#if defined(ARCH_RV32)
+        u8 outc = (esp_trial == 2u || g_boot_act == 2u) ? (u8)FWP_BOOT_ROLLED_BACK
+                : (esp_trial == 1u || g_boot_act == 1u) ? (u8)FWP_BOOT_UPDATED
+                                                        : (u8)FWP_BOOT_NORMAL;
+#else
+        u8 outc = (esp_trial == 2u) ? (u8)FWP_BOOT_ROLLED_BACK
+                : (esp_trial == 1u) ? (u8)FWP_BOOT_UPDATED
+                                    : (u8)FWP_BOOT_NORMAL;
+#endif
+        mc_fwpull_set_boot_outcome(outc, 1u);
+    }
     mc_powersave_init(now);
 }
 #endif
@@ -1948,7 +1951,14 @@ void app_main(void) {
         g_node_state.uptime_ms = now_ms;
 
 #if !defined(ARCH_ARM)
+        mc_comp_wifi_autostart_tick(now_ms, &g_wifi_auto, mc_wifi_rt_start_sta);
+#if defined(ARCH_RV32)
+        for (u32 k = 0u; k < 8u; k++) {
+            if (mc_wifi_rt_poll(now_ms) == 0) break;
+        }
+#else
         mc_wifi_rt_poll(now_ms);
+#endif
 #endif
         comp_poll_ble(now_ms);
         comp_mcui_poll_save();
@@ -2042,7 +2052,7 @@ void app_main(void) {
 
         /* Poll Companion OTA check, fwpull, TimeSync auto-request & pending flags */
         mc_companion_ota_check_poll(&g_node_state);
-        if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u) {
+        if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u && g_comp_txq.count < MC_COMP_TXQ_CAP) {
             if (mc_fwpull_poll(&g_node_state, g_ota_sess, now_ms, &g_comp_tx_pkt) != 0u) {
                 g_node_state.flags |= NODE_FLAG_TX_PENDING;
             } else if (mc_timesync_poll(&g_node_state, &g_comp_tx_pkt) != 0u) {
@@ -2061,6 +2071,7 @@ void app_main(void) {
             radio_init_hw(&g_node_state.radio);
             radio_set_rx_hw();
         }
+        mc_cli_agc_reset_tick(now_ms, &g_last_agc_ms, comp_tx_rx_cb);
         comp_flush_pending_tx();
         comp_send_advert();
 
@@ -2114,11 +2125,18 @@ void app_main(void) {
             if (g_cli_prefs.erase_req == 0u) comp_contacts_poll_save(1u);
             comp_factory_erase_flash();
 #if defined(ARCH_ARM)
+            if (g_nrf_sim_flash_ptr == 0u) {
+                hal_wdt_feed();
+                hal_delay_ms(400u);
+            }
             sd_ble_stop();
             hal_reboot();
 #else
             if (g_esp_sim_flash_ptr == 0u) {
-                hal_delay_ms(50u);
+#if !defined(ARCH_RV32)
+                hal_wdt_feed();
+#endif
+                hal_delay_ms(1200u);
                 hal_reboot();
             }
 #endif

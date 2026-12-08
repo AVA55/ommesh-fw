@@ -24,6 +24,7 @@ u32          g_msgq_count;
 CompMsgQSlot g_msgq_slots[COMP_MSGQ_SLOTS];
 
 Packet       g_comp_tx_pkt;
+McCompTxQueue g_comp_txq;
 
 u32          g_ui_msg_count;
 CompUiMsg    g_ui_msg_ring[UI_MSG_RING_SLOTS];
@@ -443,4 +444,20 @@ void cmp_adv_path_save(const u8 *pub7, u8 path_len, u32 ts, const u8 *path) {
     slot->recv_ts  = ts;
     memset(slot->path, 0, 64u);
     if (pbytes > 0u) memcpy(slot->path, path, pbytes);
+}
+
+/* Deferred Wi-Fi STA auto-start for Companion boot path (Issue #25) */
+u32 mc_comp_wifi_autostart_tick(u32 now_ms, u32 *started_flag,
+                                i32 (*start_sta_fn)(const u8 *ssid, u32 ssid_len,
+                                                    const u8 *pwd, u32 pwd_len)) {
+    if (!started_flag || *started_flag != 0u || now_ms < 2000u) return 0u;
+    *started_flag = 1u;
+    if (g_rptr_wifi_en == 0u || g_rptr_wifi_ssid[0] == 0u || !start_sta_fn) {
+        return 0u;
+    }
+    u32 slen = 0u;
+    while (slen < 32u && g_rptr_wifi_ssid[slen] != 0u) slen++;
+    u32 plen = 0u;
+    while (plen < 64u && g_rptr_wifi_pwd[plen] != 0u) plen++;
+    return (start_sta_fn(g_rptr_wifi_ssid, slen, g_rptr_wifi_pwd, plen) == 0) ? 1u : 0u;
 }

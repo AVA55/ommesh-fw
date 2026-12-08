@@ -220,8 +220,12 @@ u32  mc_fwshare_envelope_has_owner8(const u8 *env, u32 env_len, const u8 owner8[
 void mc_fwstore_init(const void *flash_ops, u32 region_base, u32 slot_size, u32 num_slots);
 void mc_fwstore_sync(u32 online, const char *server, u32 now_sec);
 u32  mc_fwstore_is_ready(void);
+u32  mc_fwstore_is_online(void);
+u32  mc_fwstore_in_fail_cooldown(u32 now_sec);
+u32  mc_fwstore_cached_count(void);
 void mc_fwstore_refresh(const FwQuery *q, u32 now_sec);
 void mc_fwstore_offer(const FwQuery *q, u32 now_sec, FwOffer *out);
+void mc_fwstore_offer_ex(const FwQuery *q, u32 now_sec, u32 is_self, FwOffer *out);
 i32  mc_fwstore_read(u32 id, u32 offset, u8 *buf, u32 want, u32 now_sec);
 u32  mc_fwstore_take_pending_fetch(FwFetchJob *out);
 u32  mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec);
@@ -229,16 +233,30 @@ void mc_fwstore_record_miss(const FwFetchJob *job, u32 now_sec);
 void mc_fwstore_record_fail(const FwFetchJob *job, u32 now_sec, const char *err);
 u32  mc_fwstore_any_active_transfer(u32 now_sec);
 const char *mc_fwstore_status_str(void);
+const char *mc_fwstore_last_error(void);
 u32  mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec,
                        u8 *reply_out, u32 reply_cap);
 
 /* fwpull.c — Autonomous LoRa + local-store delta puller (Companion & Repeater) */
+enum {
+    FWP_BOOT_NORMAL      = 0,
+    FWP_BOOT_TRIAL       = 1,
+    FWP_BOOT_UPDATED     = 2,
+    FWP_BOOT_ROLLED_BACK = 3,
+};
+
 void mc_fwpull_init(u32 now_ms, u8 is_repeater);
+void mc_fwpull_set_boot_outcome(u8 outcome, u8 has_rollback);
 u32  mc_fwpull_trigger(void *node, void *ota_sess, u32 now_ms, u32 install_after);
+u32  mc_fwpull_cli_start(void *node, void *ota_sess, u32 is_comp, u32 install_after,
+                         u8 *resp, u32 cap);
 u32  mc_fwpull_install_now(void *node, void *ota_sess, u8 *resp, u32 cap);
+u32  mc_fwpull_cancel(void *ota_sess, u8 *resp, u32 cap);
 void mc_fwpull_abort_if_off(void *ota_sess);
 u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_pkt);
 u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
 u32  mc_fwpull_format_status(u8 *out, u32 cap);
+u32  mc_fwpull_format_info(void *node, void *ota_sess, u32 serial, u32 is_comp,
+                           u8 *out, u32 cap);
 
 #endif /* MC_OTA_H */

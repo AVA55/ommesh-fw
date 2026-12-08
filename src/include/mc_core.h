@@ -453,6 +453,7 @@ typedef struct {
     u8  regions_dirty;
     u8  identity_dirty;
     u8  temp_radio_state;      /* 0=idle, 1=pending_apply, 2=active_revert */
+    u8  temp_radio_saved;      /* 1=saved_radio holds original permanent profile */
     u32 temp_radio_deadline_ms;
     u32 discover_tag;          /* last sent discover.neighbors tag */
     RadioParams saved_radio;
@@ -469,6 +470,7 @@ bool mc_cli_parse_i32(const u8 *s, u32 len, i32 *out);
 bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out);
 void mc_cli_put_fixed(u8 *out, u32 cap, u32 *pos, u32 val, u32 scale, u32 min_dec);
 u32  mc_cli_tempradio_tick(NodeState *node, u32 now_ms);
+u32  mc_cli_agc_reset_tick(u32 now_ms, u32 *last_ms, void (*set_rx_fn)(void));
 u32  mc_cli_build_discover_pkt(const NodeState *node, u32 tag, Packet *out_pkt);
 u32  mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
                         const u8 *cmd, u32 len, u8 *resp, u32 cap);
@@ -519,10 +521,30 @@ u32  mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,
                     void (*log_write)(const u8 *buf, u32 len));
 u32  mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                  const McTxOps *ops);
-/* Companion TX executor: enforces duty cycle (#19), CAD, and counts tx_count only on rc==0 (#20).
+/* Companion TX executor: enforces duty cycle (#19), CAD without consuming duty
+ * budget on CAD busy (#27), and counts tx_count only on rc==0 (#20).
  * Returns: 0 = TX OK, 1 = deferred (duty cycle or CAD busy; *out_wait_ms set), 2 = radio/encode error. */
 u32  mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
                      u32 af, const McTxOps *ops, u32 *out_wait_ms);
+
+/* Companion TX FIFO queue: preserves deferred packets across new commands (#26)
+ * and uses active CLI dutycycle/af setting (#29). */
+#define MC_COMP_TXQ_CAP         8u
+
+typedef struct {
+    Packet items[MC_COMP_TXQ_CAP];
+    u8     head;
+    u8     tail;
+    u8     count;
+    u8     retries;
+    u32    retry_at_ms;
+} McCompTxQueue;
+
+void mc_comp_txq_init(McCompTxQueue *q);
+u32  mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt);
+u32  mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet *staged_pkt);
+u32  mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
+                      const McTxOps *ops, const Packet *staged_pkt);
 
 void mc_rptr_log_rx(void (*log_write)(const u8 *buf, u32 len),
                     const Packet *pkt, u32 raw_len, i16 rssi_dbm);

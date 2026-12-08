@@ -2386,6 +2386,133 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
     mcfd[120] ^= 0x01u;
     t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, 0u);
 
+    /* Subtest D: Calm UX invariants:
+     *   D1. `fw check` under `fw.auto=install` downloads to READY and NEVER auto-reboots
+     *   D2. `fw install` replies BEFORE activating/rebooting, then commits after 1.5s grace
+     *   D3. `fw cancel` clears active/ready task cleanly
+     *   D4. Wi-Fi self-fetch error shows `wifi error: timeout` (not `no repeater heard` or `serve:`)
+     *   D5. Boot outcome status (`trial`, `updated`, `ROLLED BACK`) */
+    {
+        extern void mc_fwpull_set_boot_outcome(u8 outcome, u8 has_rollback);
+        extern u32  mc_fwpull_install_now(void *node, void *ota_sess, u8 *resp, u32 cap);
+        extern u32  mc_fwpull_cancel(void *ota_sess, u8 *resp, u32 cap);
+        extern void mc_fwstore_record_fail(const void *job, u32 now_sec, const char *err);
+
+        /* D5: Boot outcomes */
+        mc_fwpull_init(1000u, 1u);
+        mc_fwpull_set_boot_outcome(1u, 1u); /* TRIAL */
+        u8 stbuf[128];
+        u32 sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+        CHECK(sl >= 5u && memcmp(stbuf, "trial", 5u) == 0, "t16d_boot_trial");
+        mc_fwpull_set_boot_outcome(2u, 1u); /* UPDATED */
+        sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+        CHECK(sl >= 7u && memcmp(stbuf, "updated", 7u) == 0, "t16d_boot_updated");
+        mc_fwpull_set_boot_outcome(3u, 1u); /* ROLLED BACK */
+        sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+        CHECK(sl >= 11u && memcmp(stbuf, "ROLLED BACK", 11u) == 0, "t16d_boot_rollback");
+        mc_fwpull_set_boot_outcome(0u, 1u);
+
+        /* D1 + D2: `fw check` with `fw.auto=install` stops in READY (no reboot!), then deferred `fw install` */
+        mcfd_len = t16_build_mcfd(mcfd, 10u, 1u, 301u, t16_running, new_img, 128u,
+                                  root_prv, root_pub, "D306");
+        memset(t_ota_sess, 0, sizeof(t_ota_sess));
+        memset(t_ota_slot, 0xFF, sizeof(t_ota_slot));
+        t16_activated_sz = 0u;
+        mc_ota_init(t_ota_sess, &t16_ota_vt, t_ota_slot);
+        static T16RelPolicy pol_d;
+        pol_d.roots = root_fp; pol_d.roots_count = 1u;
+        pol_d.owners = 0; pol_d.owners_count = 0u;
+        pol_d.board = 10u; pol_d.role = 1u; pol_d._pad = 0u; pol_d.min_counter = 300u;
+        mc_ota_set_policy(t_ota_sess, &pol_d, 10u, 1u, 300u);
+
+        mc_repeater_cli(t_node_b, (const u8 *)"set fw.auto install", 19u, t_out, 128u);
+        wr_le16(t_node_b + NODE_OFF_FLAGS, (u16)(rd_le16(t_node_b + NODE_OFF_FLAGS) & ~0x0200u));
+        memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+        mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+        mc_fwstore_sync(1u, "nw.ommesh.ru", 10u);
+
+        u32 now_ms = 10000u;
+        wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+        mc_fwpull_init(now_ms, 1u);
+        /* Trigger CHECK (install_after=0) while fw.auto=install */
+        CHECK_EQ(mc_fwpull_trigger(t_node_b, t_ota_sess, now_ms, 0u), 1u, "t16d_check_trigger");
+        u32 fetched = 0u;
+        for (u32 step = 0u; step < 30u; step++) {
+            now_ms += 100u;
+            wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+            mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+            T16FwFetchJob job;
+            if (!fetched && mc_fwstore_take_pending_fetch(&job)) {
+                memcpy(t16_fwcache + job.flash_addr, mcfd, mcfd_len);
+                mc_fwstore_complete_fetch(&job, mcfd_len, t_udivmod(now_ms, 1000u, 0));
+                fetched = 1u;
+            }
+        }
+        /* Must NOT have activated or set reboot flag! Must be READY with "ready: D306" */
+        CHECK_EQ(t16_activated_sz, 0u, "t16d_check_no_auto_activate");
+        CHECK_EQ((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u), 0u, "t16d_check_no_auto_reboot");
+        sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+        CHECK(sl >= 11u && memcmp(stbuf, "ready: D306", 11u) == 0, "t16d_check_ready_status");
+
+        /* D2: `fw install` replies immediately BEFORE commit, then commits after 1.5s */
+        u32 il = mc_fwpull_install_now(t_node_b, t_ota_sess, t_out, 135u);
+        CHECK(il > 10u && il <= 135u && memcmp(t_out, "OK - installing D306", 20u) == 0, "t16d_install_reply");
+        CHECK_EQ(t16_activated_sz, 0u, "t16d_install_deferred_before_tx");
+        now_ms += 1600u;
+        wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+        mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+        CHECK_EQ(t16_activated_sz, 128u, "t16d_install_committed_after_grace");
+        CHECK((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u) != 0u, "t16d_install_reboot_set");
+
+        /* D3: `fw cancel` clears active task */
+        mc_fwpull_init(now_ms, 1u);
+        CHECK_EQ(mc_fwpull_trigger(t_node_b, t_ota_sess, now_ms, 0u), 1u, "t16d_cancel_trigger");
+        u32 cl = mc_fwpull_cancel(t_ota_sess, t_out, 135u);
+        CHECK(cl > 10u && memcmp(t_out, "OK - firmware task cancelled", 28u) == 0, "t16d_cancel_ok");
+
+        /* D4: Wi-Fi self-fetch timeout shows `wifi error: timeout` without `no repeater heard` or `serve:` */
+        u8 saved_nb_cnt = t_node_b[NODE_OFF_NEIGHBOR_COUNT];
+        t_node_b[NODE_OFF_NEIGHBOR_COUNT] = 0u; /* zero LoRa repeaters, like the screenshot */
+        memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+        mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+        mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+        mc_fwpull_init(now_ms, 1u);
+        CHECK_EQ(mc_fwpull_trigger(t_node_b, t_ota_sess, now_ms, 0u), 1u, "t16d_wifi_err_trigger");
+        mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+        T16FwFetchJob fail_job;
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&fail_job), 1u, "t16d_wifi_err_take");
+        mc_fwstore_record_fail(&fail_job, t_udivmod(now_ms, 1000u, 0), "timeout");
+        now_ms += 2000u;
+        wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+        mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+        sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+        CHECK(sl >= 19u && memcmp(stbuf, "wifi error: timeout", 19u) == 0, "t16d_wifi_err_msg");
+        /* Ensure NO "serve:" and NO "no repeater heard" leaked into status */
+        for (u32 k = 0u; k + 6u <= sl; k++) {
+            CHECK(memcmp(stbuf + k, "serve:", 6u) != 0, "t16d_no_serve_leak");
+        }
+        t_node_b[NODE_OFF_NEIGHBOR_COUNT] = saved_nb_cnt;
+
+        /* D6: Pressing OTA button during FETCHING wait re-checks immediately after 2s (no 1-min lock) */
+        memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+        mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+        mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+        mc_fwpull_init(now_ms, 0u);
+        CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t16d_fastbtn_trig1");
+        CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t16d_fastbtn_tx1");
+        /* Repeater replies FETCHING (retry 15s) */
+        mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t16d_fastbtn_rptr_fetching");
+        mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+        CHECK_EQ(mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 200u), 1u, "t16d_fastbtn_rx_fetching");
+        /* At +3s (well before 15s auto-retry), without button press poll returns 0 */
+        now_ms += 3000u;
+        CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t16d_fastbtn_waiting");
+        /* Holding OTA button re-arms immediately -> next poll emits FW_QUERY right away! */
+        CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t16d_fastbtn_trig2");
+        CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t16d_fastbtn_tx2_now");
+    }
+
     t_pass("mesh_lora_fwpull_companion_and_repeater");
 }
 

@@ -8,27 +8,37 @@
  *     RTT timeout, PendingTags[6], pause/resume, and multi-neighbor failover
  *   - Verifies Ed25519 root + optional owner key via REQ_TYPE_OTA_MANIFEST
  *     BEFORE downloading the delta patch
+ *   - Calm UX: honest source selection, 20s Wi-Fi connect grace, deferred
+ *     commit (1.5s TX grace so LoRa reply is sent first), `fw check` never
+ *     auto-reboots, and clear boot trial / updated / rollback status.
  * ============================================================================ */
 #include "mc_core.h"
 #include "mc_comp.h"
 #include "mc_ota.h"
 
-/* Optional weak UI/storage hooks (minimal QEMU suites may omit them) */
+/* Optional weak UI/storage/Wi-Fi hooks (minimal QEMU suites may omit them) */
 extern u32 g_ui_ota_state    __attribute__((weak));
 extern u32 g_ui_ota_decision __attribute__((weak));
 extern u32 g_ui_ota_done     __attribute__((weak));
-extern u32 g_ui_ota_total __attribute__((weak));
-extern u8  g_ui_ota_ver[32] __attribute__((weak));
-extern u8  g_ui_ota_chk __attribute__((weak));
-extern u8  g_comp_ts_dirty __attribute__((weak));
+extern u32 g_ui_ota_total    __attribute__((weak));
+extern u8  g_ui_ota_ver[32]  __attribute__((weak));
+extern u8  g_ui_ota_src[24]  __attribute__((weak));
+extern u8  g_ui_ota_chk      __attribute__((weak));
+extern u8  g_comp_ts_dirty   __attribute__((weak));
 extern u8  g_comp_ota_owners[128] __attribute__((weak));
 extern u32 g_comp_contact_cnt __attribute__((weak));
 extern CompContact g_comp_contacts[COMP_MAX_CONTACTS] __attribute__((weak));
+extern u32 mc_wifi_rt_get_ip(void) __attribute__((weak));
+extern u32 mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total) __attribute__((weak));
+extern u32 mc_wifi_rt_is_connecting(void) __attribute__((weak));
+extern u32 g_esp_booted_slot __attribute__((weak));
 
 #define FWP_FIRST_CHECK_MS    (10u * 60000u)
 #define FWP_CHECK_EVERY_MS    (12u * 3600000u)
 #define FWP_RETRY_LATER_MS    3600000u
 #define FWP_RESUME_RETRY_MS   (5u * 60000u)
+#define FWP_WAIT_WIFI_MS      20000u
+#define FWP_COMMIT_DELAY_MS   1500u
 #define FWP_MAX_RESUME_ROUNDS 24u
 #define FWP_ANSWER_WAIT_MS    8000u
 #define FWP_MAX_BASE_WAIT_MS  30000u
@@ -44,12 +54,14 @@ extern CompContact g_comp_contacts[COMP_MAX_CONTACTS] __attribute__((weak));
 #define FWP_HEAD_CAP          1088u
 
 enum {
-    FWP_STEP_SLEEP   = 0,
-    FWP_STEP_LOAD    = 1, /* streaming pieces from local FlashFwStore */
-    FWP_STEP_QUERY   = 2, /* waiting for LoRa 0x1C FW_QUERY reply */
-    FWP_STEP_GET     = 3, /* waiting for LoRa 0x1D FW_GET reply */
-    FWP_STEP_READY   = 4, /* downloaded & verified, awaiting fw install */
-    FWP_STEP_INSTALL = 5, /* waiting for active neighbor serve to finish */
+    FWP_STEP_SLEEP        = 0,
+    FWP_STEP_LOAD         = 1, /* streaming pieces from local FlashFwStore */
+    FWP_STEP_QUERY        = 2, /* waiting for LoRa 0x1C FW_QUERY reply */
+    FWP_STEP_GET          = 3, /* waiting for LoRa 0x1D FW_GET reply */
+    FWP_STEP_READY        = 4, /* downloaded & verified, awaiting fw install */
+    FWP_STEP_INSTALL      = 5, /* waiting for active neighbor serve to finish */
+    FWP_STEP_WAIT_WIFI    = 6, /* waiting up to 20s for Wi-Fi STA to connect */
+    FWP_STEP_COMMIT_DELAY = 7, /* 1.5s TX grace before synchronous commit + reboot */
 };
 
 enum {
@@ -83,9 +95,16 @@ typedef struct {
     u8   cand_idx;
     u8   pending_len;
     u8   has_resume;
+    u8   boot_outcome;
+    u8   has_rollback;
+    u8   status_touched;
+    u8   wifi_fetching;
 
     u32  at_ms;
     u32  wait_ms;
+    u32  last_now_ms;
+    u32  last_query_tx_ms;
+    u32  wait_wifi_end_ms;
     u32  nonce_ctr;
     u32  file_id;
     u32  file_len;
@@ -106,6 +125,8 @@ typedef struct {
     u8   peer_secret[32];
     u8   cands[FWP_MAX_CANDS][32];
 
+    char peer_label[20];
+    char last_wifi_err[32];
     char rel_ver[32];
     char status_line[96];
 
@@ -115,9 +136,49 @@ typedef struct {
 static FwPullState g_fwp;
 
 /* ============================================================================
+ * Board / Transport Capability Helpers
+ * ============================================================================ */
+static u32 fwp_board_has_wifi(void) {
+#if defined(ARCH_ARM)
+    return 0u;
+#else
+    return 1u;
+#endif
+}
+
+static u32 fwp_board_has_rollback(const NodeState *node) {
+#if defined(ARCH_ARM)
+    return (node && node->board_id == BOARD_TECHO) ? 1u : 0u;
+#else
+    (void)node;
+    return 1u;
+#endif
+}
+
+static u32 fwp_wifi_is_up(void) {
+    if (!fwp_board_has_wifi()) return 0u;
+    if (mc_fwstore_is_online()) return 1u;
+    u32 (*get_ip)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_ip);
+    return (get_ip && get_ip() != 0u) ? 1u : 0u;
+}
+
+static u32 fwp_wifi_is_connecting(void) {
+    if (!fwp_board_has_wifi()) return 0u;
+    if (fwp_wifi_is_up()) return 0u;
+    if (g_rptr_wifi_en != 0u && g_rptr_wifi_ssid[0] != 0u) return 1u;
+    u32 (*is_conn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_is_connecting);
+    return (is_conn && is_conn() != 0u) ? 1u : 0u;
+}
+
+static const char *fwp_server_str(void) {
+    return (g_cli_prefs.fw_server[0] != '\0') ? g_cli_prefs.fw_server : "nw.ommesh.ru";
+}
+
+/* ============================================================================
  * Helpers: Status Formatting, PendingTags, Adaptive RTT & Own Query
  * ============================================================================ */
 static void fwp_set_status(const char *s) {
+    g_fwp.status_touched = 1u;
     u32 i = 0u;
     while (s && s[i] != '\0' && i < sizeof(g_fwp.status_line) - 1u) {
         g_fwp.status_line[i] = s[i];
@@ -126,14 +187,47 @@ static void fwp_set_status(const char *s) {
     g_fwp.status_line[i] = '\0';
 }
 
-static void fwp_set_progress_status(const char *pfx, u32 done, u32 total) {
+static void fwp_set_status_fmt2(const char *a, const char *b, const char *c) {
+    g_fwp.status_touched = 1u;
+    u32 pos = 0u;
+    const u32 cap = sizeof(g_fwp.status_line) - 1u;
+    if (a) mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, a);
+    if (b) mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, b);
+    if (c) mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, c);
+    g_fwp.status_line[pos] = '\0';
+}
+
+static void fwp_set_wifi_error(const char *err) {
+    const char *e = (err && err[0]) ? err : "unreachable";
+    u32 i = 0u;
+    while (e[i] != '\0' && i < sizeof(g_fwp.last_wifi_err) - 1u) {
+        g_fwp.last_wifi_err[i] = e[i];
+        i++;
+    }
+    g_fwp.last_wifi_err[i] = '\0';
+
+    g_fwp.status_touched = 1u;
+    u32 pos = 0u;
+    const u32 cap = sizeof(g_fwp.status_line) - 1u;
+    mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, "wifi error: ");
+    mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, e);
+    mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, " (");
+    mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, fwp_server_str());
+    mc_buf_putc((u8 *)g_fwp.status_line, cap, &pos, ')');
+    g_fwp.status_line[pos] = '\0';
+}
+
+static void fwp_set_progress_status(const char *pfx, const char *via, u32 done, u32 total) {
+    g_fwp.status_touched = 1u;
     u32 pos = 0u;
     const u32 cap = sizeof(g_fwp.status_line) - 1u;
     mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, pfx);
     if (g_fwp.rel_ver[0]) {
         mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, g_fwp.rel_ver);
-        mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, " #");
-        mc_buf_put_u32((u8 *)g_fwp.status_line, cap, &pos, g_fwp.rel_counter);
+        mc_buf_putc((u8 *)g_fwp.status_line, cap, &pos, ' ');
+    }
+    if (via && via[0]) {
+        mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, via);
         mc_buf_putc((u8 *)g_fwp.status_line, cap, &pos, ' ');
     }
     if (total > 0u) {
@@ -150,11 +244,44 @@ static void fwp_set_progress_status(const char *pfx, u32 done, u32 total) {
     if (u_total) *u_total = total;
 }
 
+static void fwp_set_ready_status(void) {
+    g_fwp.status_touched = 1u;
+    u32 pos = 0u;
+    const u32 cap = sizeof(g_fwp.status_line) - 1u;
+    mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, "ready: ");
+    mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update");
+    mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, " - run 'fw install'");
+    g_fwp.status_line[pos] = '\0';
+}
+
 static void fwp_set_ui_chk(u8 code) {
     u8 *p = (u8 *)mc_weak_ptr(&g_ui_ota_chk);
     u8 *d = (u8 *)mc_weak_ptr(&g_comp_ts_dirty);
     if (p) *p = code;
     if (d) *d = 1u;
+}
+
+static void fwp_format_peer_label(const u8 pub32[32], char out[20]) {
+    const u32 *ccnt_p = (const u32 *)mc_weak_ptr(&g_comp_contact_cnt);
+    const CompContact *carr = (const CompContact *)mc_weak_ptr(g_comp_contacts);
+    if (ccnt_p && carr) {
+        u32 ccnt = *ccnt_p;
+        if (ccnt > COMP_MAX_CONTACTS) ccnt = COMP_MAX_CONTACTS;
+        for (u32 i = 0u; i < ccnt; i++) {
+            if (memcmp(carr[i].pub_key, pub32, 32u) == 0 && carr[i].name[0] != 0u) {
+                u32 k = 0u;
+                while (k < 15u && carr[i].name[k] != 0u) {
+                    out[k] = (char)carr[i].name[k];
+                    k++;
+                }
+                out[k] = '\0';
+                return;
+            }
+        }
+    }
+    u32 pos = 0u;
+    mc_buf_put_hex((u8 *)out, 19u, &pos, pub32, 4u);
+    out[pos] = '\0';
 }
 
 static void fwp_tags_clear(void) {
@@ -339,7 +466,7 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
             memcpy(req + 5u, ld->head + off, plen);
             u32 rlen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_MANIFEST, req, 5u + plen, rsp, sizeof(rsp));
             if (rlen < 1u || rsp[0] != (u8)OTA_ERR_OK) {
-                fwp_set_status("release refused");
+                fwp_set_status("release refused (bad sig)");
                 return -1;
             }
         }
@@ -363,7 +490,7 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
         memcpy(req + 47u, ld->hdr.base_sha256, 32u);
         u32 rlen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_BEGIN, req, 79u, rsp, sizeof(rsp));
         if (rlen < 1u || rsp[0] != (u8)OTA_ERR_OK) {
-            fwp_set_status("begin refused");
+            fwp_set_status("ota begin refused");
             return -1;
         }
 
@@ -403,9 +530,9 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
 /* ============================================================================
  * Candidate Repeater Selection & LoRa ANON_REQ Packet Building
  * ============================================================================ */
-static void fwp_collect_candidates(const NodeState *node) {
-    g_fwp.cand_cnt = 0u;
-    g_fwp.cand_idx = 0u;
+static u32 fwp_collect_candidates_into(const NodeState *node, u8 out_cands[FWP_MAX_CANDS][32]) {
+    u32 cand_cnt = 0u;
+    if (!node) return 0u;
 
     const u8 *src_pfx = g_cli_prefs.fw_source;
     u32 src_len = g_cli_prefs.fw_source_len;
@@ -425,26 +552,25 @@ static void fwp_collect_candidates(const NodeState *node) {
             if ((nb->flags & 0x0Fu) != MC_ADV_TYPE_REPEATER) continue;
         }
         i32 sc = (i32)nb->snr + 256;
-        /* Insert sorted descending by score */
         for (u32 pos = 0u; pos < FWP_MAX_CANDS; pos++) {
-            if (pos < g_fwp.cand_cnt && memcmp(g_fwp.cands[pos], nb->pub_key, 32u) == 0) break;
-            if (pos >= g_fwp.cand_cnt || sc > scores[pos]) {
-                if (g_fwp.cand_cnt < FWP_MAX_CANDS) g_fwp.cand_cnt++;
-                for (u32 k = g_fwp.cand_cnt - 1u; k > pos; k--) {
-                    memcpy(g_fwp.cands[k], g_fwp.cands[k - 1u], 32u);
+            if (pos < cand_cnt && memcmp(out_cands[pos], nb->pub_key, 32u) == 0) break;
+            if (pos >= cand_cnt || sc > scores[pos]) {
+                if (cand_cnt < FWP_MAX_CANDS) cand_cnt++;
+                for (u32 k = cand_cnt - 1u; k > pos; k--) {
+                    memcpy(out_cands[k], out_cands[k - 1u], 32u);
                     scores[k] = scores[k - 1u];
                 }
-                memcpy(g_fwp.cands[pos], nb->pub_key, 32u);
+                memcpy(out_cands[pos], nb->pub_key, 32u);
                 scores[pos] = sc;
                 break;
             }
         }
     }
 
-    /* 2. On Companion (or if contacts linked), also check 0-hop repeater contacts */
+    /* 2. On Companion, also check 0-hop repeater contacts */
     const u32 *ccnt_p = (const u32 *)mc_weak_ptr(&g_comp_contact_cnt);
     const CompContact *carr = (const CompContact *)mc_weak_ptr(g_comp_contacts);
-    if (ccnt_p && carr) {
+    if (!g_fwp.is_repeater && node->role != MC_ADV_TYPE_REPEATER && ccnt_p && carr) {
         u32 ccnt = *ccnt_p;
         if (ccnt > COMP_MAX_CONTACTS) ccnt = COMP_MAX_CONTACTS;
         for (u32 i = 0u; i < ccnt; i++) {
@@ -456,17 +582,23 @@ static void fwp_collect_candidates(const NodeState *node) {
                 continue;
             }
             u32 dup = 0u;
-            for (u32 j = 0u; j < g_fwp.cand_cnt; j++) {
-                if (memcmp(g_fwp.cands[j], c->pub_key, 32u) == 0) { dup = 1u; break; }
+            for (u32 j = 0u; j < cand_cnt; j++) {
+                if (memcmp(out_cands[j], c->pub_key, 32u) == 0) { dup = 1u; break; }
             }
             if (dup) continue;
-            if (g_fwp.cand_cnt < FWP_MAX_CANDS) {
-                memcpy(g_fwp.cands[g_fwp.cand_cnt], c->pub_key, 32u);
-                scores[g_fwp.cand_cnt] = 0;
-                g_fwp.cand_cnt++;
+            if (cand_cnt < FWP_MAX_CANDS) {
+                memcpy(out_cands[cand_cnt], c->pub_key, 32u);
+                scores[cand_cnt] = 0;
+                cand_cnt++;
             }
         }
     }
+    return cand_cnt;
+}
+
+static void fwp_collect_candidates(const NodeState *node) {
+    g_fwp.cand_cnt = (u8)fwp_collect_candidates_into(node, g_fwp.cands);
+    g_fwp.cand_idx = 0u;
 }
 
 static u32 fwp_select_next_candidate(const NodeState *node) {
@@ -474,6 +606,16 @@ static u32 fwp_select_next_candidate(const NodeState *node) {
         const u8 *pub = g_fwp.cands[g_fwp.cand_idx++];
         if (mc_ed25519_key_exchange(node->prv_key, pub, g_fwp.peer_secret)) {
             memcpy(g_fwp.peer_pub, pub, 32u);
+            fwp_format_peer_label(pub, g_fwp.peer_label);
+            u8 *usrc = (u8 *)mc_weak_ptr(g_ui_ota_src);
+            if (usrc) {
+                u32 k = 0u;
+                while (k < 19u && g_fwp.peer_label[k] != '\0') {
+                    usrc[k] = (u8)g_fwp.peer_label[k];
+                    k++;
+                }
+                usrc[k] = 0u;
+            }
             return 1u;
         }
     }
@@ -504,7 +646,7 @@ static u32 fwp_build_anon_pkt(const NodeState *node, u32 now_ms, u8 kind,
 }
 
 /* ============================================================================
- * Session Control: Pause / Reset / Finish / Commit
+ * Session Control: Pause / Reset / Finish / Deferred Commit
  * ============================================================================ */
 static void fwp_abort_owned(void *ota_sess) {
     if (ota_sess && g_fwp.owned_session != 0u && mc_ota_owns_session(ota_sess, g_fwp.owned_session)) {
@@ -513,6 +655,7 @@ static void fwp_abort_owned(void *ota_sess) {
     }
     g_fwp.owned_session = 0u;
     g_fwp.has_resume    = 0u;
+    g_fwp.wifi_fetching = 0u;
 }
 
 static void fwp_record_resume(void *ota_sess, u32 offset) {
@@ -547,7 +690,7 @@ static void fwp_pause(void *ota_sess, u32 now_ms, const char *why) {
         g_fwp.resume_rounds++;
         g_fwp.step  = FWP_STEP_SLEEP;
         g_fwp.at_ms = now_ms + FWP_RESUME_RETRY_MS;
-        fwp_set_status(why ? why : "paused");
+        fwp_set_progress_status("paused ", "(retry 5m)", g_fwp.get_offset, g_fwp.file_len);
     } else {
         fwp_abort_owned(ota_sess);
         g_fwp.step    = FWP_STEP_SLEEP;
@@ -582,7 +725,7 @@ static u32 fwp_do_commit(NodeState *node, void *ota_sess, u32 now_ms) {
         g_fwp.step          = FWP_STEP_SLEEP;
         g_fwp.at_ms         = now_ms + FWP_CHECK_EVERY_MS;
         if (node) node->flags |= (u16)NODE_FLAG_REBOOT;
-        fwp_set_status("installing: restarting");
+        fwp_set_status_fmt2("installing ", g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update", ", rebooting");
         return 1u;
     }
     fwp_abort_owned(ota_sess);
@@ -593,102 +736,360 @@ static u32 fwp_do_commit(NodeState *node, void *ota_sess, u32 now_ms) {
     return 0u;
 }
 
+static void fwp_schedule_commit(u32 now_ms) {
+    g_fwp.step  = FWP_STEP_COMMIT_DELAY;
+    g_fwp.at_ms = now_ms + FWP_COMMIT_DELAY_MS;
+    fwp_set_status_fmt2("installing ", g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update", ", rebooting");
+}
+
 static void fwp_on_download_done(NodeState *node, void *ota_sess, u32 now_ms) {
-    g_fwp.has_resume = 0u;
+    (void)node;
+    (void)ota_sess;
+    g_fwp.has_resume    = 0u;
+    g_fwp.wifi_fetching = 0u;
     fwp_tags_clear();
-    u32 want_install = (g_fwp.by_hand == FWP_HAND_UPDATE || g_cli_prefs.fw_mode == 2u) ? 1u : 0u;
+
+    /* Crucial UX rule: manual `fw check` (FWP_HAND_CHECK) NEVER auto-reboots,
+     * even if `fw.auto == install`. Only `fw update` or background auto-install does. */
+    u32 want_install = (g_fwp.by_hand == FWP_HAND_UPDATE ||
+                        (g_fwp.by_hand == FWP_HAND_NONE && g_cli_prefs.fw_mode == 2u)) ? 1u : 0u;
     if (want_install) {
         u32 now_sec = mc_udiv32(now_ms, 1000u);
         if (g_fwp.is_repeater && mc_fwstore_any_active_transfer(now_sec)) {
             g_fwp.step  = FWP_STEP_INSTALL;
             g_fwp.at_ms = now_ms + FWP_INSTALL_WAIT_MS;
-            fwp_set_status("ready (waiting for neighbour)");
+            fwp_set_status_fmt2("ready: ", g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update", " (waiting for peer)");
             return;
         }
-        fwp_do_commit(node, ota_sess, now_ms);
+        fwp_schedule_commit(now_ms);
     } else {
         g_fwp.step    = FWP_STEP_READY;
         g_fwp.by_hand = FWP_HAND_NONE;
-        fwp_set_progress_status("ready: ", g_fwp.file_len, g_fwp.file_len);
+        fwp_set_ready_status();
         fwp_set_ui_chk(OTA_CHK_AVAILABLE);
     }
+}
+
+static void fwp_put_install_ok_msg(const NodeState *node, u8 *resp, u32 cap, u32 *pos) {
+    u32 rb = fwp_board_has_rollback(node);
+    mc_buf_puts(resp, cap, pos, "OK - installing ");
+    mc_buf_puts(resp, cap, pos, g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update");
+    mc_buf_puts(resp, cap, pos, rb ? ", rebooting in 2s (~20s offline, rollback ok)"
+                                   : ", rebooting in 2s (~40s offline, no rollback)");
 }
 
 /* ============================================================================
  * Public API
  * ============================================================================ */
 void mc_fwpull_init(u32 now_ms, u8 is_repeater) {
+    u8 prev_boot = g_fwp.boot_outcome;
+    u8 prev_rb   = g_fwp.has_rollback;
     memset(&g_fwp, 0, sizeof(g_fwp));
-    g_fwp.inited      = 1u;
-    g_fwp.is_repeater = is_repeater ? 1u : 0u;
-    g_fwp.step        = FWP_STEP_SLEEP;
-    g_fwp.at_ms       = now_ms + FWP_FIRST_CHECK_MS;
-    g_fwp.wait_ms     = FWP_ANSWER_WAIT_MS;
-    fwp_set_status("idle");
+    g_fwp.inited       = 1u;
+    g_fwp.is_repeater  = is_repeater ? 1u : 0u;
+    g_fwp.step         = FWP_STEP_SLEEP;
+    g_fwp.at_ms        = now_ms + FWP_FIRST_CHECK_MS;
+    g_fwp.wait_ms      = FWP_ANSWER_WAIT_MS;
+    g_fwp.last_now_ms  = now_ms;
+    g_fwp.boot_outcome = prev_boot;
+    g_fwp.has_rollback = prev_rb;
+    g_fwp.status_line[0] = 'i'; g_fwp.status_line[1] = 'd';
+    g_fwp.status_line[2] = 'l'; g_fwp.status_line[3] = 'e';
+    g_fwp.status_line[4] = '\0';
+}
+
+void mc_fwpull_set_boot_outcome(u8 outcome, u8 has_rollback) {
+    g_fwp.boot_outcome = outcome;
+    g_fwp.has_rollback = has_rollback ? 1u : 0u;
 }
 
 u32 mc_fwpull_trigger(void *node_p, void *ota_sess, u32 now_ms, u32 install_after) {
     NodeState *node = (NodeState *)node_p;
     if (!g_fwp.inited) mc_fwpull_init(now_ms, (node && node->role == MC_ADV_TYPE_REPEATER) ? 1u : 0u);
+    g_fwp.last_now_ms = now_ms;
 
     u32 roots = 0u, slot_cap = 0u;
     FwQuery q;
     if (!fwp_build_own_query(node, ota_sess, 0u, &q, &roots, &slot_cap) || roots == 0u) {
         fwp_set_ui_chk(OTA_CHK_NO_ROOT);
-        fwp_set_status("no root key");
+        fwp_set_status("disabled: no root key (set fw.root)");
         return 0u;
     }
 
     if (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) {
         if (install_after) {
-            return fwp_do_commit(node, ota_sess, now_ms);
+            fwp_schedule_commit(now_ms);
         }
         return 1u;
     }
     if (g_fwp.step != FWP_STEP_SLEEP) {
         if (install_after) g_fwp.by_hand = FWP_HAND_UPDATE;
+        /* Allow manual button/CLI re-check during FETCHING/retry wait without waiting a full minute
+         * (2s anti-spam guard so rapid presses don't flood LoRa). */
+        if (g_fwp.step == FWP_STEP_QUERY && (u32)(now_ms - g_fwp.last_query_tx_ms) >= 2000u) {
+            g_fwp.at_ms = now_ms;
+            g_fwp.tries = 0u;
+            g_fwp.fresh = 1u;
+            fwp_set_ui_chk(OTA_CHK_CHECKING);
+        }
         return 1u;
     }
 
-    g_fwp.by_hand       = install_after ? FWP_HAND_UPDATE : FWP_HAND_CHECK;
-    g_fwp.at_ms         = now_ms;
-    g_fwp.resume_rounds = 0u;
-    g_fwp.fresh         = 1u;
-    g_fwp.server_down   = 0u;
+    g_fwp.by_hand          = install_after ? FWP_HAND_UPDATE : FWP_HAND_CHECK;
+    g_fwp.resume_rounds    = 0u;
+    g_fwp.fresh            = 1u;
+    g_fwp.server_down      = 0u;
+    g_fwp.wifi_fetching    = 0u;
+    g_fwp.last_wifi_err[0] = '\0';
+
     if (mc_fwstore_is_ready()) {
         mc_fwstore_refresh(&q, mc_udiv32(now_ms, 1000u));
     }
-    fwp_set_status("checking");
+
+    /* If Wi-Fi is configured and still connecting, give it a 20s grace window */
+    if (g_cli_prefs.fw_source_len == 0u && fwp_wifi_is_connecting()) {
+        g_fwp.step             = FWP_STEP_WAIT_WIFI;
+        g_fwp.at_ms            = now_ms + 500u;
+        g_fwp.wait_wifi_end_ms = now_ms + FWP_WAIT_WIFI_MS;
+        fwp_set_status("waiting for wifi");
+        fwp_set_ui_chk(OTA_CHK_CHECKING);
+        return 1u;
+    }
+
+    g_fwp.at_ms = now_ms;
+    if (g_cli_prefs.fw_source_len == 0u && fwp_wifi_is_up()) {
+        fwp_set_status_fmt2("checking wifi (", fwp_server_str(), ")");
+    } else {
+        fwp_set_status("checking");
+    }
     fwp_set_ui_chk(OTA_CHK_CHECKING);
     return 1u;
 }
 
-u32 mc_fwpull_install_now(void *node_p, void *ota_sess, u8 *resp, u32 cap) {
+/* Honest CLI entry point for `fw check` (install_after=0) & `fw update` (install_after=1) */
+u32 mc_fwpull_cli_start(void *node_p, void *ota_sess, u32 is_comp, u32 install_after,
+                        u8 *resp, u32 cap) {
     NodeState *node = (NodeState *)node_p;
     u32 pos = 0u;
+    u32 now_ms = node ? node->uptime_ms : 0u;
+    if (!g_fwp.inited) mc_fwpull_init(now_ms, is_comp ? 0u : 1u);
+    g_fwp.last_now_ms = now_ms;
+
+    if (g_cli_prefs.fw_root_cnt == 0u) {
+        mc_buf_puts(resp, cap, &pos, "Error: no root key pinned (run 'set fw.root <64-hex>' on serial)");
+        return pos;
+    }
+
+    /* Already ready in buffer */
     if (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) {
-        if (fwp_do_commit(node, ota_sess, node ? node->uptime_ms : 0u)) {
-            mc_buf_puts(resp, cap, &pos, "OK - installing ");
-            mc_buf_puts(resp, cap, &pos, g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update");
-            mc_buf_puts(resp, cap, &pos, ": restarting");
+        if (install_after) {
+            u32 now_sec = mc_udiv32(now_ms, 1000u);
+            if (g_fwp.is_repeater && mc_fwstore_any_active_transfer(now_sec)) {
+                g_fwp.step  = FWP_STEP_INSTALL;
+                g_fwp.at_ms = now_ms + FWP_INSTALL_WAIT_MS;
+                mc_buf_puts(resp, cap, &pos, "OK - ");
+                mc_buf_puts(resp, cap, &pos, g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update");
+                mc_buf_puts(resp, cap, &pos, " queued, will install after peer finishes; poll 'fw'");
+            } else {
+                fwp_schedule_commit(now_ms);
+                fwp_put_install_ok_msg(node, resp, cap, &pos);
+            }
         } else {
-            mc_buf_puts(resp, cap, &pos, "Error: ");
-            mc_buf_puts(resp, cap, &pos, g_fwp.status_line);
+            mc_buf_puts(resp, cap, &pos, "OK - ");
+            mc_buf_puts(resp, cap, &pos, g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update");
+            mc_buf_puts(resp, cap, &pos, " already ready; run 'fw install' (or 'fw cancel')");
         }
         return pos;
     }
-    if (g_fwp.step == FWP_STEP_LOAD || g_fwp.step == FWP_STEP_GET) {
-        mc_buf_puts(resp, cap, &pos, "Error: not downloaded yet: ");
-        mc_buf_puts(resp, cap, &pos, g_fwp.status_line);
+
+    if (g_fwp.step == FWP_STEP_COMMIT_DELAY) {
+        mc_buf_puts(resp, cap, &pos, "OK - already installing ");
+        mc_buf_puts(resp, cap, &pos, g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update");
+        mc_buf_puts(resp, cap, &pos, ", rebooting shortly");
         return pos;
     }
-    mc_buf_puts(resp, cap, &pos, "Error: nothing downloaded: fw check first");
+
+    /* Already running an active pull */
+    if (g_fwp.step != FWP_STEP_SLEEP || g_fwp.wifi_fetching) {
+        if (g_fwp.step == FWP_STEP_QUERY && (u32)(now_ms - g_fwp.last_query_tx_ms) >= 2000u) {
+            g_fwp.at_ms = now_ms;
+            g_fwp.tries = 0u;
+            g_fwp.fresh = 1u;
+            if (install_after) g_fwp.by_hand = FWP_HAND_UPDATE;
+            fwp_set_ui_chk(OTA_CHK_CHECKING);
+            mc_buf_puts(resp, cap, &pos, "OK - re-checking lora ");
+            mc_buf_puts(resp, cap, &pos, g_fwp.peer_label[0] ? g_fwp.peer_label : "peer");
+            mc_buf_puts(resp, cap, &pos, " now; poll 'fw'");
+            return pos;
+        }
+        if (install_after) {
+            g_fwp.by_hand = FWP_HAND_UPDATE;
+            mc_buf_puts(resp, cap, &pos, "OK - will install and reboot (");
+            mc_buf_puts(resp, cap, &pos, fwp_board_has_rollback(node) ? "~20s" : "~40s");
+            mc_buf_puts(resp, cap, &pos, " offline) when download finishes");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "OK - already running: ");
+            u8 st_buf[80];
+            u32 sl = mc_fwpull_format_status(st_buf, sizeof(st_buf) - 1u);
+            for (u32 i = 0u; i < sl; i++) mc_buf_putc(resp, cap, &pos, st_buf[i]);
+        }
+        return pos;
+    }
+
+    /* Idle: inspect real transport before promising anything */
+    u32 allow_wifi = (g_cli_prefs.fw_source_len == 0u && fwp_board_has_wifi()) ? 1u : 0u;
+    u32 wifi_up    = allow_wifi ? fwp_wifi_is_up() : 0u;
+    u32 wifi_conn  = (allow_wifi && !wifi_up) ? fwp_wifi_is_connecting() : 0u;
+
+    u8 tmp_cands[FWP_MAX_CANDS][32];
+    u32 n_cands = fwp_collect_candidates_into(node, tmp_cands);
+    char peer_lbl[20];
+    peer_lbl[0] = '\0';
+    if (n_cands > 0u) {
+        fwp_format_peer_label(tmp_cands[0], peer_lbl);
+    }
+
+    if (!wifi_up && !wifi_conn && n_cands == 0u) {
+        if (allow_wifi) {
+            fwp_set_status("no wifi, no lora repeater heard");
+            mc_buf_puts(resp, cap, &pos, "Error: no wifi and no lora repeater heard yet");
+        } else if (g_cli_prefs.fw_source_len > 0u) {
+            fwp_set_status("pinned lora source not heard");
+            mc_buf_puts(resp, cap, &pos, "Error: pinned fw.source repeater not heard yet");
+        } else {
+            fwp_set_status("no lora repeater heard");
+            mc_buf_puts(resp, cap, &pos, "Error: no lora repeater heard yet");
+        }
+        return pos;
+    }
+
+    /* Trigger puller now (or arm fw_action_req if ota_sess not bound yet) */
+    if (ota_sess) {
+        if (!mc_fwpull_trigger(node, ota_sess, now_ms, install_after)) {
+            mc_buf_puts(resp, cap, &pos, "Error: ");
+            mc_buf_puts(resp, cap, &pos, g_fwp.status_line);
+            return pos;
+        }
+    } else {
+        g_cli_prefs.fw_action_req = install_after ? 2u : 1u;
+    }
+
+    const char *srv = fwp_server_str();
+    const char *off_est = fwp_board_has_rollback(node) ? "~25s" : "~40s";
+    if (wifi_up) {
+        if (install_after) {
+            mc_buf_puts(resp, cap, &pos, "OK - updating via ");
+            mc_buf_puts(resp, cap, &pos, srv);
+            mc_buf_puts(resp, cap, &pos, "; if newer, will reboot (");
+            mc_buf_puts(resp, cap, &pos, off_est);
+            mc_buf_puts(resp, cap, &pos, " offline)");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "OK - checking ");
+            mc_buf_puts(resp, cap, &pos, srv);
+            mc_buf_puts(resp, cap, &pos, " via wifi (no auto-reboot); poll 'fw'");
+        }
+    } else if (wifi_conn) {
+        if (install_after) {
+            mc_buf_puts(resp, cap, &pos, "OK - waiting for wifi to update from ");
+            mc_buf_puts(resp, cap, &pos, srv);
+            mc_buf_puts(resp, cap, &pos, " (will reboot if newer)");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "OK - waiting for wifi, then checking ");
+            mc_buf_puts(resp, cap, &pos, srv);
+            mc_buf_puts(resp, cap, &pos, "; poll 'fw'");
+        }
+    } else {
+        if (install_after) {
+            mc_buf_puts(resp, cap, &pos, "OK - updating via lora ");
+            mc_buf_puts(resp, cap, &pos, peer_lbl);
+            mc_buf_puts(resp, cap, &pos, "; 1-5m then reboot (");
+            mc_buf_puts(resp, cap, &pos, off_est);
+            mc_buf_puts(resp, cap, &pos, " offline)");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "OK - asking lora repeater ");
+            mc_buf_puts(resp, cap, &pos, peer_lbl);
+            mc_buf_puts(resp, cap, &pos, " (no auto-reboot); poll 'fw'");
+        }
+    }
+    return pos;
+}
+
+u32 mc_fwpull_install_now(void *node_p, void *ota_sess, u8 *resp, u32 cap) {
+    NodeState *node = (NodeState *)node_p;
+    (void)ota_sess;
+    u32 now_ms = node ? node->uptime_ms : g_fwp.last_now_ms;
+    u32 pos = 0u;
+
+    if (g_fwp.step == FWP_STEP_COMMIT_DELAY) {
+        mc_buf_puts(resp, cap, &pos, "OK - already installing ");
+        mc_buf_puts(resp, cap, &pos, g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update");
+        mc_buf_puts(resp, cap, &pos, ", rebooting shortly");
+        return pos;
+    }
+    if (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) {
+        u32 now_sec = mc_udiv32(now_ms, 1000u);
+        if (g_fwp.is_repeater && mc_fwstore_any_active_transfer(now_sec)) {
+            g_fwp.step  = FWP_STEP_INSTALL;
+            g_fwp.at_ms = now_ms + FWP_INSTALL_WAIT_MS;
+            mc_buf_puts(resp, cap, &pos, "OK - ");
+            mc_buf_puts(resp, cap, &pos, g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update");
+            mc_buf_puts(resp, cap, &pos, " queued, will install after peer finishes; poll 'fw'");
+            return pos;
+        }
+        /* Schedule deferred commit (+1.5s) so this CLI response transmits cleanly over LoRa first! */
+        fwp_schedule_commit(now_ms);
+        fwp_put_install_ok_msg(node, resp, cap, &pos);
+        return pos;
+    }
+    if (g_fwp.step == FWP_STEP_LOAD || g_fwp.step == FWP_STEP_GET || g_fwp.wifi_fetching) {
+        mc_buf_puts(resp, cap, &pos, "Error: still downloading (");
+        u8 st_buf[64];
+        u32 sl = mc_fwpull_format_status(st_buf, sizeof(st_buf) - 1u);
+        for (u32 i = 0u; i < sl; i++) mc_buf_putc(resp, cap, &pos, st_buf[i]);
+        mc_buf_puts(resp, cap, &pos, ") - wait or run 'fw update'");
+        return pos;
+    }
+    if (g_fwp.step == FWP_STEP_WAIT_WIFI || g_fwp.step == FWP_STEP_QUERY) {
+        mc_buf_puts(resp, cap, &pos, "Error: still checking - wait and poll 'fw'");
+        return pos;
+    }
+    if (g_fwp.last_wifi_err[0] != '\0') {
+        mc_buf_puts(resp, cap, &pos, "Error: nothing ready (last: wifi ");
+        mc_buf_puts(resp, cap, &pos, g_fwp.last_wifi_err);
+        mc_buf_puts(resp, cap, &pos, ") - run 'fw check'");
+        return pos;
+    }
+    mc_buf_puts(resp, cap, &pos, "Error: nothing ready - run 'fw check' or 'fw update' first");
+    return pos;
+}
+
+u32 mc_fwpull_cancel(void *ota_sess, u8 *resp, u32 cap) {
+    u32 pos = 0u;
+    if (g_fwp.step == FWP_STEP_SLEEP && g_fwp.by_hand == FWP_HAND_NONE &&
+        !g_fwp.wifi_fetching && !g_fwp.has_resume &&
+        g_cli_prefs.fw_action_req == 0u) {
+        mc_buf_puts(resp, cap, &pos, "OK - nothing to cancel");
+        return pos;
+    }
+    fwp_abort_owned(ota_sess);
+    g_fwp.step               = FWP_STEP_SLEEP;
+    g_fwp.by_hand            = FWP_HAND_NONE;
+    g_fwp.fresh              = 0u;
+    g_fwp.wifi_fetching      = 0u;
+    g_fwp.has_resume         = 0u;
+    g_cli_prefs.fw_action_req = 0u;
+    g_fwp.at_ms              = g_fwp.last_now_ms + FWP_CHECK_EVERY_MS;
+    fwp_tags_clear();
+    fwp_set_status("cancelled");
+    fwp_set_ui_chk(OTA_CHK_IDLE);
+    mc_buf_puts(resp, cap, &pos, "OK - firmware task cancelled (auto mode unchanged)");
     return pos;
 }
 
 void mc_fwpull_abort_if_off(void *ota_sess) {
     if (g_cli_prefs.fw_mode == 0u && g_fwp.by_hand == FWP_HAND_NONE &&
-        g_fwp.step != FWP_STEP_READY && g_fwp.step != FWP_STEP_INSTALL) {
+        g_fwp.step != FWP_STEP_READY && g_fwp.step != FWP_STEP_INSTALL &&
+        g_fwp.step != FWP_STEP_COMMIT_DELAY) {
         fwp_abort_owned(ota_sess);
         g_fwp.step = FWP_STEP_SLEEP;
         fwp_tags_clear();
@@ -699,13 +1100,127 @@ void mc_fwpull_abort_if_off(void *ota_sess) {
 u32 mc_fwpull_format_status(u8 *out, u32 cap) {
     if (!out || cap == 0u) return 0u;
     u32 pos = 0u;
-    if (g_fwp.status_line[0]) {
+
+    /* 1. Dynamic live states (Wi-Fi wait countdown or active HTTP download progress) */
+    if (g_fwp.step == FWP_STEP_WAIT_WIFI) {
+        u32 rem = 0u;
+        if (g_fwp.wait_wifi_end_ms > g_fwp.last_now_ms) {
+            rem = mc_udiv32((g_fwp.wait_wifi_end_ms - g_fwp.last_now_ms) + 999u, 1000u);
+        }
+        mc_buf_puts(out, cap, &pos, "waiting for wifi (");
+        mc_buf_put_u32(out, cap, &pos, rem);
+        mc_buf_puts(out, cap, &pos, "s)");
+    } else if (g_fwp.wifi_fetching) {
+        u32 (*prog_fn)(u32 *, u32 *) =
+            (u32 (*)(u32 *, u32 *))mc_weak_ptr((void *)mc_wifi_rt_fwfetch_progress);
+        u32 done = 0u, total = 0u;
+        u32 pst = prog_fn ? prog_fn(&done, &total) : 0u;
+        if (pst == 2u && total > 0u) {
+            u32 pct = mc_udiv32(done * 100u, total);
+            if (pct > 100u) pct = 100u;
+            mc_buf_puts(out, cap, &pos, "downloading via wifi ");
+            mc_buf_put_u32(out, cap, &pos, pct);
+            mc_buf_putc(out, cap, &pos, '%');
+        } else {
+            mc_buf_puts(out, cap, &pos, "checking wifi (");
+            mc_buf_puts(out, cap, &pos, fwp_server_str());
+            mc_buf_putc(out, cap, &pos, ')');
+        }
+    } else if (g_fwp.step == FWP_STEP_SLEEP && !g_fwp.status_touched) {
+        /* Freshly booted: show meaningful boot/trial/rollback outcome */
+        if (g_fwp.boot_outcome == FWP_BOOT_TRIAL) {
+            mc_buf_puts(out, cap, &pos, g_fwp.has_rollback
+                        ? "trial (confirming, rollback ok)"
+                        : "trial (confirming)");
+        } else if (g_fwp.boot_outcome == FWP_BOOT_UPDATED) {
+            mc_buf_puts(out, cap, &pos, g_fwp.has_rollback
+                        ? "updated (rollback ok)"
+                        : "updated");
+        } else if (g_fwp.boot_outcome == FWP_BOOT_ROLLED_BACK) {
+            mc_buf_puts(out, cap, &pos, "ROLLED BACK (prev fw failed)");
+        } else {
+            mc_buf_puts(out, cap, &pos, "idle");
+        }
+    } else if (g_fwp.status_line[0]) {
         mc_buf_puts(out, cap, &pos, g_fwp.status_line);
+    } else {
+        mc_buf_puts(out, cap, &pos, "idle");
     }
+
+    /* 2. Repeater neighbor serve status — ONLY shown when actually serving/caching for peers */
     const char *st = mc_fwstore_status_str();
     if (g_fwp.is_repeater && g_cli_prefs.fw_serve && st && st[0]) {
         if (pos > 0u) mc_buf_puts(out, cap, &pos, " | ");
         mc_buf_puts(out, cap, &pos, st);
+    }
+    return pos;
+}
+
+u32 mc_fwpull_format_info(void *node_p, void *ota_sess, u32 serial, u32 is_comp,
+                          u8 *out, u32 cap) {
+    const NodeState *node = (const NodeState *)node_p;
+    (void)ota_sess;
+    u32 pos = 0u;
+    const CliPrefs *cp = &g_cli_prefs;
+
+    /* Map board_id to readable slug */
+    static const u8 k_bmap[11] = { 5, 5, 4, 7, 9, 10, 3, 1, 2, 6, 8 };
+    u8 bid = (node && node->board_id <= 10u) ? k_bmap[node->board_id] : 5u;
+
+    mc_buf_puts(out, cap, &pos, "> ");
+    mc_buf_puts(out, cap, &pos, mc_fwshare_board_name(bid));
+    mc_buf_putc(out, cap, &pos, '/');
+    mc_buf_puts(out, cap, &pos, is_comp ? "comp " : "rptr ");
+    mc_buf_puts(out, cap, &pos, OMMESH_FW_VER);
+
+    const u32 *booted = (const u32 *)mc_weak_ptr((void *)&g_esp_booted_slot);
+    if (booted) {
+        mc_buf_puts(out, cap, &pos, " slot:");
+        mc_buf_put_u32(out, cap, &pos, *booted);
+    }
+    mc_buf_puts(out, cap, &pos, fwp_board_has_rollback(node) ? " rb:ok" : " rb:no");
+
+    mc_buf_puts(out, cap, &pos, " | ch:");
+    mc_buf_puts(out, cap, &pos, cp->fw_channel ? "dev" : "stable");
+    mc_buf_puts(out, cap, &pos, " auto:");
+    mc_buf_puts(out, cap, &pos, (cp->fw_mode == 2u) ? "install"
+                              : (cp->fw_mode == 1u) ? "download" : "off");
+    mc_buf_puts(out, cap, &pos, " root:");
+    mc_buf_put_u32(out, cap, &pos, cp->fw_root_cnt);
+
+    mc_buf_puts(out, cap, &pos, " | ");
+    if (fwp_board_has_wifi() && cp->fw_source_len == 0u) {
+        if (fwp_wifi_is_up()) {
+            mc_buf_puts(out, cap, &pos, "wifi:up(");
+            mc_buf_puts(out, cap, &pos, fwp_server_str());
+            mc_buf_putc(out, cap, &pos, ')');
+        } else if (fwp_wifi_is_connecting()) {
+            mc_buf_puts(out, cap, &pos, "wifi:conn");
+        } else {
+            mc_buf_puts(out, cap, &pos, "wifi:off");
+        }
+    } else {
+        u8 tmp_cands[FWP_MAX_CANDS][32];
+        u32 nc = fwp_collect_candidates_into(node, tmp_cands);
+        mc_buf_puts(out, cap, &pos, "lora:");
+        mc_buf_put_u32(out, cap, &pos, nc);
+        mc_buf_puts(out, cap, &pos, (nc == 1u) ? " peer" : " peers");
+    }
+
+    if (!is_comp) {
+        mc_buf_puts(out, cap, &pos, cp->fw_serve ? " serve:on" : " serve:off");
+    }
+
+    /* On serial (large cap), add a compact second line with state & cache count */
+    if (serial && pos + 32u < cap) {
+        mc_buf_puts(out, cap, &pos, "\n  state: ");
+        u8 st_buf[80];
+        u32 sl = mc_fwpull_format_status(st_buf, sizeof(st_buf) - 1u);
+        for (u32 i = 0u; i < sl; i++) mc_buf_putc(out, cap, &pos, st_buf[i]);
+        if (!is_comp) {
+            mc_buf_puts(out, cap, &pos, " | cache:");
+            mc_buf_put_u32(out, cap, &pos, mc_fwstore_cached_count());
+        }
     }
     return pos;
 }
@@ -716,12 +1231,20 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
     Packet *out_pkt = (Packet *)out_tx_pkt_p;
     if (!node || !ota_sess) return 0u;
     if (!g_fwp.inited) mc_fwpull_init(now_ms, (node->role == MC_ADV_TYPE_REPEATER) ? 1u : 0u);
+    g_fwp.last_now_ms = now_ms;
 
-    /* Honour CLI fw check / fw update triggers */
+    /* Honour deferred CLI fw check / fw update triggers (fallback when ota_sess was NULL at CLI time) */
     if (g_cli_prefs.fw_action_req == 1u || g_cli_prefs.fw_action_req == 2u) {
         u32 inst = (g_cli_prefs.fw_action_req == 2u) ? 1u : 0u;
         g_cli_prefs.fw_action_req = 0u;
         mc_fwpull_trigger(node, ota_sess, now_ms, inst);
+    }
+
+    /* STEP_COMMIT_DELAY always runs even if fw.auto == off (explicit user fw install / fw update) */
+    if (g_fwp.step == FWP_STEP_COMMIT_DELAY) {
+        if ((i32)(now_ms - g_fwp.at_ms) < 0) return 0u;
+        fwp_do_commit(node, ota_sess, now_ms);
+        return 0u;
     }
 
     if (g_cli_prefs.fw_mode == 0u && g_fwp.by_hand == FWP_HAND_NONE) {
@@ -735,6 +1258,25 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
     if ((i32)(now_ms - g_fwp.at_ms) < 0) return 0u;
 
     u32 now_sec = mc_udiv32(now_ms, 1000u);
+
+    /* ---- STEP_WAIT_WIFI: wait up to 20s for Wi-Fi STA + fwstore online ---- */
+    if (g_fwp.step == FWP_STEP_WAIT_WIFI) {
+        if (mc_fwstore_is_online()) {
+            g_fwp.step  = FWP_STEP_SLEEP;
+            g_fwp.at_ms = now_ms;
+            fwp_set_status_fmt2("checking wifi (", fwp_server_str(), ")");
+            /* Fall through into STEP_SLEEP immediately */
+        } else if ((i32)(now_ms - g_fwp.wait_wifi_end_ms) >= 0) {
+            /* Timed out waiting for Wi-Fi -> remember why, try LoRa fallback if any */
+            g_fwp.step = FWP_STEP_SLEEP;
+            g_fwp.server_down = 1u;
+            fwp_set_wifi_error("not connected");
+            /* Fall through to see if a LoRa neighbor can help */
+        } else {
+            g_fwp.at_ms = now_ms + 500u;
+            return 0u;
+        }
+    }
 
     /* ---- STEP_INSTALL: deferred commit while serving neighbor ---- */
     if (g_fwp.step == FWP_STEP_INSTALL) {
@@ -757,7 +1299,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
                 fwp_abort_owned(ota_sess);
                 g_fwp.step  = FWP_STEP_SLEEP;
                 g_fwp.at_ms = now_ms + 60000u;
-                fwp_set_status("store changed");
+                fwp_set_status("cache evicted, retrying");
                 return 0u;
             }
             i32 nxt = fwp_loader_feed(ota_sess, g_fwp.get_offset, buf, (u32)got);
@@ -773,7 +1315,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
                 return 0u;
             }
             g_fwp.get_offset = (u32)nxt;
-            fwp_set_progress_status("loading ", g_fwp.get_offset, g_fwp.file_len);
+            fwp_set_progress_status("staging ", NULL, g_fwp.get_offset, g_fwp.file_len);
         }
         g_fwp.at_ms = now_ms + 10u;
         return 0u;
@@ -786,20 +1328,21 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
         if (!fwp_build_own_query(node, ota_sess, 0u, &q, &roots, &slot_cap) || roots == 0u) {
             g_fwp.by_hand = FWP_HAND_NONE;
             g_fwp.at_ms   = now_ms + FWP_CHECK_EVERY_MS;
-            fwp_set_status("no root key");
+            fwp_set_status("disabled: no root key (set fw.root)");
             return 0u;
         }
 
         /* 1. Try local Wi-Fi FlashFwStore unless fw.source pins a LoRa neighbor */
         if (mc_fwstore_is_ready() && g_cli_prefs.fw_source_len == 0u && !g_fwp.server_down) {
             FwOffer off;
-            mc_fwstore_offer(&q, now_sec, &off);
+            mc_fwstore_offer_ex(&q, now_sec, 1u, &off);
             if (off.status == FWSHARE_ST_READY) {
-                g_fwp.fresh = 0u;
+                g_fwp.fresh         = 0u;
+                g_fwp.wifi_fetching = 0u;
                 if (off.counter <= q.counter) {
                     g_fwp.by_hand = FWP_HAND_NONE;
                     g_fwp.at_ms   = now_ms + FWP_CHECK_EVERY_MS;
-                    fwp_set_status("up to date");
+                    fwp_set_status("up to date (via wifi)");
                     fwp_set_ui_chk(OTA_CHK_UP_TO_DATE);
                     return 0u;
                 }
@@ -810,26 +1353,35 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
                 g_fwp.get_offset  = fwp_prepare_loader(ota_sess, off.id, off.len, off.counter, q.channel);
                 g_fwp.step        = FWP_STEP_LOAD;
                 g_fwp.at_ms       = now_ms;
-                fwp_set_progress_status("loading ", g_fwp.get_offset, g_fwp.file_len);
+                fwp_set_progress_status("staging ", NULL, g_fwp.get_offset, g_fwp.file_len);
                 return 0u;
             }
             if (off.status == FWSHARE_ST_FETCHING) {
-                g_fwp.fresh = 0u;
-                g_fwp.at_ms = now_ms + 3000u;
-                fwp_set_status("fetching from server");
+                g_fwp.fresh         = 0u;
+                g_fwp.wifi_fetching = 1u;
+                g_fwp.at_ms         = now_ms + 1000u;
+                fwp_set_status_fmt2("checking wifi (", fwp_server_str(), ")");
                 fwp_set_ui_chk(OTA_CHK_FETCHING);
                 return 0u;
             }
             if (off.status == FWSHARE_ST_NONE) {
-                g_fwp.fresh   = 0u;
-                g_fwp.by_hand = FWP_HAND_NONE;
-                g_fwp.at_ms   = now_ms + FWP_CHECK_EVERY_MS;
-                fwp_set_status("up to date");
+                g_fwp.fresh         = 0u;
+                g_fwp.wifi_fetching = 0u;
+                g_fwp.by_hand       = FWP_HAND_NONE;
+                g_fwp.at_ms         = now_ms + FWP_CHECK_EVERY_MS;
+                fwp_set_status("up to date (via wifi)");
                 fwp_set_ui_chk(OTA_CHK_UP_TO_DATE);
                 return 0u;
             }
-            /* UNAVAILABLE -> fall back to LoRa neighbors */
-            g_fwp.server_down = 1u;
+            /* UNAVAILABLE -> record real Wi-Fi error before attempting LoRa fallback */
+            g_fwp.wifi_fetching = 0u;
+            g_fwp.server_down   = 1u;
+            const char *werr = mc_fwstore_last_error();
+            if (werr && werr[0] != '\0') {
+                fwp_set_wifi_error(werr);
+            } else if (!mc_fwstore_is_online() && fwp_board_has_wifi()) {
+                fwp_set_wifi_error("not connected");
+            }
         }
 
         /* 2. LoRa neighbor query */
@@ -838,7 +1390,14 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
             g_fwp.by_hand     = FWP_HAND_NONE;
             g_fwp.server_down = 0u;
             g_fwp.at_ms       = now_ms + FWP_RETRY_LATER_MS;
-            fwp_set_status("no repeater heard");
+            /* Preserve real Wi-Fi error instead of overwriting with misleading "no repeater heard"! */
+            if (g_fwp.last_wifi_err[0] != '\0') {
+                fwp_set_wifi_error(g_fwp.last_wifi_err);
+            } else if (fwp_board_has_wifi() && g_cli_prefs.fw_source_len == 0u) {
+                fwp_set_status("no wifi, no lora repeater heard");
+            } else {
+                fwp_set_status("no lora repeater heard");
+            }
             fwp_set_ui_chk(OTA_CHK_NO_RPTR);
             return 0u;
         }
@@ -857,7 +1416,13 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
                 fwp_tags_clear();
             } else {
                 g_fwp.server_down = 0u;
-                fwp_pause(ota_sess, now_ms, "no reply");
+                char msg[48];
+                u32 mp = 0u;
+                mc_buf_puts((u8 *)msg, sizeof(msg) - 1u, &mp, "lora no reply (");
+                mc_buf_puts((u8 *)msg, sizeof(msg) - 1u, &mp, g_fwp.peer_label[0] ? g_fwp.peer_label : "peer");
+                mc_buf_putc((u8 *)msg, sizeof(msg) - 1u, &mp, ')');
+                msg[mp] = '\0';
+                fwp_pause(ota_sess, now_ms, msg);
                 fwp_set_ui_chk(OTA_CHK_NO_REPLY);
                 return 0u;
             }
@@ -874,15 +1439,28 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
             return 0u;
         }
         g_fwp.tries++;
+        g_fwp.last_query_tx_ms = now_ms;
         g_fwp.at_ms = now_ms + fwp_retry_wait_ms(g_fwp.wait_ms, g_fwp.tries, 0u);
-        fwp_set_status("asking neighbour");
+        {
+            u32 pos = 0u;
+            const u32 cap = sizeof(g_fwp.status_line) - 1u;
+            g_fwp.status_touched = 1u;
+            mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, "asking lora ");
+            mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, g_fwp.peer_label[0] ? g_fwp.peer_label : "peer");
+            mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, " (");
+            mc_buf_put_u32((u8 *)g_fwp.status_line, cap, &pos, g_fwp.tries);
+            mc_buf_putc((u8 *)g_fwp.status_line, cap, &pos, '/');
+            mc_buf_put_u32((u8 *)g_fwp.status_line, cap, &pos, max_q);
+            mc_buf_putc((u8 *)g_fwp.status_line, cap, &pos, ')');
+            g_fwp.status_line[pos] = '\0';
+        }
         return 1u;
     }
 
     /* ---- STEP_GET: send / retry ANON_REQ_TYPE_FW_GET (0x1D) ---- */
     if (g_fwp.step == FWP_STEP_GET) {
         if (g_fwp.tries >= FWP_PIECE_TRIES) {
-            fwp_pause(ota_sess, now_ms, "paused: no reply");
+            fwp_pause(ota_sess, now_ms, "paused: lora no reply");
             return 0u;
         }
         u32 want = fwp_loader_want(g_fwp.get_offset);
@@ -912,6 +1490,7 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
     const Packet *pkt = (const Packet *)pkt_p;
     if (!node || !ota_sess || !pkt) return 0u;
     if (g_fwp.step != FWP_STEP_QUERY && g_fwp.step != FWP_STEP_GET) return 0u;
+    g_fwp.last_now_ms = now_ms;
 
     u8 ptype = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
     if (ptype != MC_PT_RESPONSE) return 0u;
@@ -954,7 +1533,7 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
                 g_fwp.step    = FWP_STEP_SLEEP;
                 g_fwp.by_hand = FWP_HAND_NONE;
                 g_fwp.at_ms   = now_ms + FWP_CHECK_EVERY_MS;
-                fwp_set_status("up to date");
+                fwp_set_status("up to date (via lora)");
                 fwp_set_ui_chk(OTA_CHK_UP_TO_DATE);
                 return 1u;
             }
@@ -962,7 +1541,8 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
                 g_fwp.step    = FWP_STEP_SLEEP;
                 g_fwp.by_hand = FWP_HAND_NONE;
                 g_fwp.at_ms   = now_ms + FWP_CHECK_EVERY_MS;
-                fwp_set_status("too large for LoRa");
+                fwp_set_status_fmt2(g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update",
+                                    " too large for lora (use usb/ble)", NULL);
                 fwp_set_ui_chk(OTA_CHK_TOO_LARGE);
                 return 1u;
             }
@@ -974,7 +1554,7 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
             g_fwp.step        = FWP_STEP_GET;
             g_fwp.tries       = 0u;
             g_fwp.at_ms       = now_ms + 300u;
-            fwp_set_progress_status("downloading ", g_fwp.get_offset, g_fwp.file_len);
+            fwp_set_progress_status("downloading ", "via lora", g_fwp.get_offset, g_fwp.file_len);
             fwp_set_ui_chk(OTA_CHK_AVAILABLE);
             return 1u;
         }
@@ -984,7 +1564,17 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
             if (retry_s > 120u) retry_s = 120u;
             g_fwp.tries = 0u;
             g_fwp.at_ms = now_ms + retry_s * 1000u;
-            fwp_set_status("neighbour fetching");
+            {
+                u32 pos = 0u;
+                const u32 cap = sizeof(g_fwp.status_line) - 1u;
+                g_fwp.status_touched = 1u;
+                mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, "lora ");
+                mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, g_fwp.peer_label[0] ? g_fwp.peer_label : "peer");
+                mc_buf_puts((u8 *)g_fwp.status_line, cap, &pos, " fetching, retry ");
+                mc_buf_put_u32((u8 *)g_fwp.status_line, cap, &pos, retry_s);
+                mc_buf_putc((u8 *)g_fwp.status_line, cap, &pos, 's');
+                g_fwp.status_line[pos] = '\0';
+            }
             fwp_set_ui_chk(OTA_CHK_FETCHING);
             return 1u;
         }
@@ -992,7 +1582,7 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
             g_fwp.step    = FWP_STEP_SLEEP;
             g_fwp.by_hand = FWP_HAND_NONE;
             g_fwp.at_ms   = now_ms + FWP_CHECK_EVERY_MS;
-            fwp_set_status("up to date");
+            fwp_set_status("up to date (via lora)");
             fwp_set_ui_chk(OTA_CHK_UP_TO_DATE);
             return 1u;
         }
@@ -1000,7 +1590,7 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
             g_fwp.step    = FWP_STEP_SLEEP;
             g_fwp.by_hand = FWP_HAND_NONE;
             g_fwp.at_ms   = now_ms + FWP_CHECK_EVERY_MS;
-            fwp_set_status("too large for LoRa");
+            fwp_set_status("too large for lora (use usb/ble)");
             fwp_set_ui_chk(OTA_CHK_TOO_LARGE);
             return 1u;
         }
@@ -1012,7 +1602,11 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
             g_fwp.step    = FWP_STEP_SLEEP;
             g_fwp.by_hand = FWP_HAND_NONE;
             g_fwp.at_ms   = now_ms + FWP_RETRY_LATER_MS;
-            fwp_set_status("unavailable");
+            if (g_fwp.last_wifi_err[0] != '\0') {
+                fwp_set_wifi_error(g_fwp.last_wifi_err);
+            } else {
+                fwp_set_status("peer has no updates");
+            }
             fwp_set_ui_chk(OTA_CHK_UNAVAIL);
         }
         return 1u;
@@ -1042,7 +1636,7 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
         g_fwp.get_offset = (u32)nxt;
         g_fwp.tries      = 0u;
         g_fwp.at_ms      = now_ms + (g_fwp.is_repeater ? FWP_GAP_RPTR_MS : FWP_GAP_COMP_MS);
-        fwp_set_progress_status("downloading ", g_fwp.get_offset, g_fwp.file_len);
+        fwp_set_progress_status("downloading ", "via lora", g_fwp.get_offset, g_fwp.file_len);
         return 1u;
     }
     if (st == FWSHARE_ST_CHANGED) {
@@ -1051,10 +1645,10 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
         g_fwp.step  = FWP_STEP_QUERY;
         g_fwp.tries = 0u;
         g_fwp.at_ms = now_ms + 5000u;
-        fwp_set_status("neighbour changed file");
+        fwp_set_status("peer changed file, retrying");
         return 1u;
     }
 
-    fwp_pause(ota_sess, now_ms, "get failed");
+    fwp_pause(ota_sess, now_ms, "lora get failed");
     return 1u;
 }

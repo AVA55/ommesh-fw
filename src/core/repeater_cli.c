@@ -390,14 +390,14 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
     /* 9. reboot / clkreboot */
     if (mc_str_eq(cmd, cmd_len, "reboot")) {
         node->flags |= 0x0200u;
-        mc_buf_puts(resp, cap, &pos, "OK - rebooting");
+        mc_buf_puts(resp, cap, &pos, "OK - rebooting (~10s offline)");
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "clkreboot")) {
         node->rtc_sec = 1715806200u;
         if (mc_timesync_note_set) mc_timesync_note_set(node, TIME_CLOCK_UNKNOWN);
         node->flags |= 0x0A00u;
-        mc_buf_puts(resp, cap, &pos, "OK - rebooting");
+        mc_buf_puts(resp, cap, &pos, "OK - rebooting (~10s offline)");
         return pos;
     }
 

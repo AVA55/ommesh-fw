@@ -532,7 +532,7 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
     /* 23. reboot */
     if (mc_str_eq(cmd, cmd_len, "reboot")) {
         node->flags |= NODE_FLAG_REBOOT;
-        mc_buf_puts(resp, resp_cap, &pos, "OK - rebooting");
+        mc_buf_puts(resp, resp_cap, &pos, "OK - rebooting (~10s offline)");
         return pos;
     }
 

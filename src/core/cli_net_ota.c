@@ -10,6 +10,7 @@ extern u32  mc_wifi_rt_get_state(void)           __attribute__((weak));
 extern void mc_wifi_rt_get_mqtt_info(u32 out5[5]) __attribute__((weak));
 extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                                     u32 ota_code, u32 now_ms) __attribute__((weak));
+extern u32  mc_wifi_rt_start_tcp_ota(u32 now_ms) __attribute__((weak));
 extern void app_start_ble_ota(u32 pin, u32 now_ms) __attribute__((weak));
 extern u32  mc_ui_cli_screen(const NodeState *node, const u8 *arg, u32 arg_len, u8 *out, u32 cap) __attribute__((weak));
 extern void hal_esp_ota_select_slot(u32 slot, u32 st) __attribute__((weak));
@@ -17,9 +18,14 @@ extern u32  g_esp_booted_slot __attribute__((weak));
 extern void *g_ota_active_sess __attribute__((weak));
 extern void mc_ota_sync_active_policy(const void *pol) __attribute__((weak));
 extern u8   g_comp_cli_non_serial __attribute__((weak));
+extern u32  mc_fwpull_cli_start(void *node, void *ota_sess, u32 is_comp, u32 install_after,
+                                u8 *resp, u32 cap) __attribute__((weak));
 extern u32  mc_fwpull_install_now(void *node, void *ota_sess, u8 *resp, u32 cap) __attribute__((weak));
+extern u32  mc_fwpull_cancel(void *ota_sess, u8 *resp, u32 cap) __attribute__((weak));
 extern void mc_fwpull_abort_if_off(void *ota_sess) __attribute__((weak));
 extern u32  mc_fwpull_format_status(u8 *out, u32 cap) __attribute__((weak));
+extern u32  mc_fwpull_format_info(void *node, void *ota_sess, u32 serial, u32 is_comp,
+                                  u8 *out, u32 cap) __attribute__((weak));
 extern OtaPolicy g_comp_ota_policy __attribute__((weak));
 extern u8   g_comp_ota_roots[128] __attribute__((weak));
 extern u8   g_comp_ota_owners[128] __attribute__((weak));
@@ -476,36 +482,96 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
     }
 
     /* start ota ble / fw ble / fw ble open */
-    if (!is_comp && (mc_str_eq(cmd, len, "fw ble") || mc_str_eq(cmd, len, "fw ble open")
-                     || mc_str_starts(cmd, len, "start ota ble") != 0u)) {
+    if (mc_str_eq(cmd, len, "fw ble") || mc_str_eq(cmd, len, "fw ble open")
+        || (!is_comp && mc_str_starts(cmd, len, "start ota ble") != 0u)) {
+        if (is_comp) {
+            mc_buf_puts(resp, cap, &pos, "Error: companion accepts BLE/USB OTA directly (use 'fw check' or app)");
+            return pos;
+        }
         u32 pin = mc_str_eq(cmd, len, "fw ble open") ? 0u : 123456u;
         void (*start_ble)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr((void *)app_start_ble_ota);
         if (start_ble) start_ble(pin, node->uptime_ms);
-        mc_buf_puts(resp, cap, &pos, "Started: BLE '");
+        mc_buf_puts(resp, cap, &pos, "OK - BLE OTA open 15m: '");
         mc_buf_puts(resp, cap, &pos, (const char *)node->node_name);
-        mc_buf_puts(resp, cap, &pos, (pin == 0u) ? "' open for 15 min" : "' PIN 123456 for 15 min");
+        mc_buf_puts(resp, cap, &pos, (pin == 0u) ? "' (no PIN)" : "' PIN 123456");
         return pos;
     }
     /* start ota / fw wifi */
-    if (!is_comp && (mc_str_eq(cmd, len, "fw wifi") || mc_str_starts(cmd, len, "start ota") != 0u)) {
+    if (mc_str_eq(cmd, len, "fw wifi") || (!is_comp && mc_str_starts(cmd, len, "start ota") != 0u)) {
+        if (is_comp) {
+            mc_buf_puts(resp, cap, &pos, "Error: companion accepts BLE/USB OTA directly (use 'fw check' or app)");
+            return pos;
+        }
         i32 (*start_ap)(const u8 *, u32, const u8 *, u32, u32, u32) =
             (i32 (*)(const u8 *, u32, const u8 *, u32, u32, u32))mc_weak_ptr((void *)mc_wifi_rt_start_ap_ota);
         if (start_ap && start_ap((const u8 *)"MeshCore-OTA", 12u, (const u8 *)"meshcore1", 9u, 123456u, node->uptime_ms) == 0) {
-            mc_buf_puts(resp, cap, &pos, "Started: http://192.168.4.1/update (Wi-Fi 'MeshCore-OTA') code 123456");
+            mc_buf_puts(resp, cap, &pos, "OK - Wi-Fi AP 'MeshCore-OTA' (pwd: meshcore1) 15m: http://192.168.4.1/update code 123456");
         } else {
-            mc_buf_puts(resp, cap, &pos, "Error: no Wi-Fi update page on this board");
+            mc_buf_puts(resp, cap, &pos, "Error: no Wi-Fi on this board (use 'fw ble' or 'fw check')");
         }
         return pos;
     }
+    /* fw tcp (Repeater & Companion on ESP32 Wi-Fi) */
+    if (mc_str_eq(cmd, len, "fw tcp")) {
+        u32 (*start_tcp)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)mc_wifi_rt_start_tcp_ota);
+        if (!start_tcp) {
+            mc_buf_puts(resp, cap, &pos, is_comp
+                        ? "Error: no Wi-Fi on this board"
+                        : "Error: no Wi-Fi on this board (use 'fw ble' or 'fw check')");
+            return pos;
+        }
+        u32 ip = start_tcp(node ? node->uptime_ms : 0u);
+        if (ip == 0u) {
+            mc_buf_puts(resp, cap, &pos, "Error: wifi not connected (check 'get wifi.status')");
+            return pos;
+        }
+        mc_buf_puts(resp, cap, &pos, "OK - TCP OTA open 15m on ");
+        put_ipv4(resp, cap, &pos, ip);
+        mc_buf_puts(resp, cap, &pos, ":5000");
+        return pos;
+    }
 
-    /* fw / fw check / fw update / fw install / fw rollback */
-    if (mc_str_eq(cmd, len, "fw")) {
-        mc_buf_puts(resp, cap, &pos, "> " OMMESH_FW_VER " (");
+    /* fw help / fw ? */
+    if (mc_str_eq(cmd, len, "fw help") || mc_str_eq(cmd, len, "fw ?")) {
+#if defined(ARCH_ARM)
+        mc_buf_puts(resp, cap, &pos, is_comp
+            ? "> fw [check|update|install|cancel|rollback|info] | set fw.{auto,channel,source,root,owner}"
+            : "> fw [check|update|install|cancel|rollback|info|ble] | set fw.{auto,channel,source,serve,root,owner}");
+#else
+        mc_buf_puts(resp, cap, &pos, is_comp
+            ? "> fw [check|update|install|cancel|rollback|info|tcp] | set fw.{auto,channel,source,server,root,owner}"
+            : "> fw [check|update|install|cancel|rollback|info|ble|wifi|tcp] | set fw.{auto,channel,source,server,serve,root,owner}");
+#endif
+        return pos;
+    }
+
+    /* fw info */
+    if (mc_str_eq(cmd, len, "fw info")) {
+        u32 (*fmt_info)(void *, void *, u32, u32, u8 *, u32) =
+            (u32 (*)(void *, void *, u32, u32, u8 *, u32))mc_weak_ptr((void *)mc_fwpull_format_info);
+        void **sess_p = (void **)mc_weak_ptr((void *)&g_ota_active_sess);
+        if (fmt_info) {
+            return fmt_info(node, sess_p ? *sess_p : NULL, serial, is_comp, resp, cap);
+        }
+        mc_buf_puts(resp, cap, &pos, "> " OMMESH_FW_VER " [ch:");
         mc_buf_puts(resp, cap, &pos, cp->fw_channel ? "dev" : "stable");
-        mc_buf_puts(resp, cap, &pos, ", ");
+        mc_buf_puts(resp, cap, &pos, " auto:");
         mc_buf_puts(resp, cap, &pos, (cp->fw_mode == 2u) ? "install"
                                    : (cp->fw_mode == 1u) ? "download" : "off");
-        mc_buf_puts(resp, cap, &pos, ")");
+        mc_buf_puts(resp, cap, &pos, " root:");
+        mc_buf_put_u32(resp, cap, &pos, cp->fw_root_cnt);
+        mc_buf_putc(resp, cap, &pos, ']');
+        return pos;
+    }
+
+    /* fw / fw check / fw update / fw install / fw cancel / fw rollback */
+    if (mc_str_eq(cmd, len, "fw")) {
+        mc_buf_puts(resp, cap, &pos, "> " OMMESH_FW_VER " [");
+        mc_buf_puts(resp, cap, &pos, cp->fw_channel ? "dev" : "stable");
+        mc_buf_puts(resp, cap, &pos, ", auto:");
+        mc_buf_puts(resp, cap, &pos, (cp->fw_mode == 2u) ? "install"
+                                   : (cp->fw_mode == 1u) ? "download" : "off");
+        mc_buf_puts(resp, cap, &pos, "]");
         u32 (*fmt_st)(u8 *, u32) = (u32 (*)(u8 *, u32))mc_weak_ptr((void *)mc_fwpull_format_status);
         if (fmt_st && pos + 4u < cap) {
             u8 st_buf[96];
@@ -514,28 +580,42 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
                 mc_buf_puts(resp, cap, &pos, " ");
                 for (u32 i = 0u; i < sl; i++) mc_buf_putc(resp, cap, &pos, st_buf[i]);
             }
+        } else {
+            mc_buf_puts(resp, cap, &pos, " idle");
         }
         return pos;
     }
     if (mc_str_eq(cmd, len, "fw check")) {
+        u32 (*start_fn)(void *, void *, u32, u32, u8 *, u32) =
+            (u32 (*)(void *, void *, u32, u32, u8 *, u32))mc_weak_ptr((void *)mc_fwpull_cli_start);
+        void **sess_p = (void **)mc_weak_ptr((void *)&g_ota_active_sess);
+        if (start_fn) {
+            return start_fn(node, sess_p ? *sess_p : NULL, is_comp, 0u, resp, cap);
+        }
         if (cp->fw_root_cnt == 0u) {
-            mc_buf_puts(resp, cap, &pos, "Error: no root key pinned (set fw.root)");
+            mc_buf_puts(resp, cap, &pos, "Error: no root key pinned (run 'set fw.root <64-hex>' on serial)");
         } else {
             cp->fw_action_req = 1u;
-            mc_buf_puts(resp, cap, &pos, "OK - asking ");
+            mc_buf_puts(resp, cap, &pos, "OK - checking ");
             mc_buf_puts(resp, cap, &pos, cp->fw_server);
-            mc_buf_puts(resp, cap, &pos, ", see fw");
+            mc_buf_puts(resp, cap, &pos, " (no auto-reboot); poll 'fw'");
         }
         return pos;
     }
     if (mc_str_eq(cmd, len, "fw update")) {
+        u32 (*start_fn)(void *, void *, u32, u32, u8 *, u32) =
+            (u32 (*)(void *, void *, u32, u32, u8 *, u32))mc_weak_ptr((void *)mc_fwpull_cli_start);
+        void **sess_p = (void **)mc_weak_ptr((void *)&g_ota_active_sess);
+        if (start_fn) {
+            return start_fn(node, sess_p ? *sess_p : NULL, is_comp, 1u, resp, cap);
+        }
         if (cp->fw_root_cnt == 0u) {
-            mc_buf_puts(resp, cap, &pos, "Error: no root key pinned (set fw.root)");
+            mc_buf_puts(resp, cap, &pos, "Error: no root key pinned (run 'set fw.root <64-hex>' on serial)");
         } else {
             cp->fw_action_req = 2u;
-            mc_buf_puts(resp, cap, &pos, "OK - asking ");
+            mc_buf_puts(resp, cap, &pos, "OK - updating via ");
             mc_buf_puts(resp, cap, &pos, cp->fw_server);
-            mc_buf_puts(resp, cap, &pos, "; if there is an update the node installs it");
+            mc_buf_puts(resp, cap, &pos, "; if newer, will reboot (~25s offline)");
         }
         return pos;
     }
@@ -543,10 +623,21 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         u32 (*inst_fn)(void *, void *, u8 *, u32) =
             (u32 (*)(void *, void *, u8 *, u32))mc_weak_ptr((void *)mc_fwpull_install_now);
         void **sess_p = (void **)mc_weak_ptr((void *)&g_ota_active_sess);
-        if (inst_fn && sess_p && *sess_p) {
-            return inst_fn(node, *sess_p, resp, cap);
+        if (inst_fn) {
+            return inst_fn(node, sess_p ? *sess_p : NULL, resp, cap);
         }
-        mc_buf_puts(resp, cap, &pos, "Error: nothing downloaded: fw check first");
+        mc_buf_puts(resp, cap, &pos, "Error: nothing ready - run 'fw check' or 'fw update' first");
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "fw cancel")) {
+        u32 (*can_fn)(void *, u8 *, u32) =
+            (u32 (*)(void *, u8 *, u32))mc_weak_ptr((void *)mc_fwpull_cancel);
+        void **sess_p = (void **)mc_weak_ptr((void *)&g_ota_active_sess);
+        if (can_fn) {
+            return can_fn(sess_p ? *sess_p : NULL, resp, cap);
+        }
+        cp->fw_action_req = 0u;
+        mc_buf_puts(resp, cap, &pos, "OK - nothing to cancel");
         return pos;
     }
     if (mc_str_eq(cmd, len, "fw rollback")) {
@@ -557,11 +648,17 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         if (booted && sel) {
             sel((*booted) ^ 1u, 2u);
             node->flags |= NODE_FLAG_REBOOT;
-            mc_buf_puts(resp, cap, &pos, "OK - back to the previous firmware: restarting");
+            mc_buf_puts(resp, cap, &pos, "OK - switching to previous fw, rebooting in 2s (~15s offline)");
         } else if (trb && trb() != 0u) {
-            mc_buf_puts(resp, cap, &pos, "OK - back to the previous firmware: restarting");
+            mc_buf_puts(resp, cap, &pos, "OK - switching to previous fw, rebooting in 2s (~15s offline)");
         } else {
-            mc_buf_puts(resp, cap, &pos, "Error: no previous firmware on this node");
+#if defined(ARCH_ARM)
+            if (node && node->board_id != BOARD_TECHO) {
+                mc_buf_puts(resp, cap, &pos, "Error: rollback not supported on this board (single slot)");
+                return pos;
+            }
+#endif
+            mc_buf_puts(resp, cap, &pos, "Error: no previous firmware stored on this node");
         }
         return pos;
     }
@@ -695,9 +792,9 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             void **sess_p = (void **)mc_weak_ptr((void *)&g_ota_active_sess);
             if (ab_fn && sess_p && *sess_p) ab_fn(*sess_p);
         }
-        mc_buf_puts(resp, cap, &pos, (cp->fw_mode == 0u) ? "OK - no updates by itself"
-                                   : (cp->fw_mode == 1u) ? "OK - downloads releases by itself"
-                                                         : "OK - installs releases by itself");
+        mc_buf_puts(resp, cap, &pos, (cp->fw_mode == 0u) ? "OK - fw.auto=off (manual only)"
+                                   : (cp->fw_mode == 1u) ? "OK - fw.auto=download (downloads in background, asks 'fw install')"
+                                                         : "OK - fw.auto=install (auto-downloads and reboots on new release)");
         return pos;
     }
 
@@ -715,8 +812,8 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: stable or dev");
             return pos;
         }
-        mc_buf_puts(resp, cap, &pos, cp->fw_channel ? "OK - following dev releases"
-                                                    : "OK - following stable releases");
+        mc_buf_puts(resp, cap, &pos, cp->fw_channel ? "OK - fw.channel=dev (prerelease builds)"
+                                                    : "OK - fw.channel=stable");
         return pos;
     }
 
@@ -736,19 +833,20 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         u32 alen = len - pfx;
         if (mc_str_eq(a, alen, "auto")) {
             cp->fw_source_len = 0u;
-            mc_buf_puts(resp, cap, &pos, "OK - updates from release server or best neighbour");
+            mc_buf_puts(resp, cap, &pos, "OK - fw.source=auto (wifi first, then best lora peer)");
             return pos;
         }
         if (alen >= 8u && alen <= 64u && (alen & 1u) == 0u) {
             u32 nb = alen >> 1;
             if (parse_hex_bytes(a, alen, cp->fw_source, nb)) {
                 cp->fw_source_len = (u8)nb;
-                mc_buf_puts(resp, cap, &pos, "OK - updates from ");
+                mc_buf_puts(resp, cap, &pos, "OK - fw.source=");
                 mc_buf_put_hex(resp, cap, &pos, cp->fw_source, (nb > 4u) ? 4u : nb);
+                mc_buf_puts(resp, cap, &pos, " (lora peer only)");
                 return pos;
             }
         }
-        mc_buf_puts(resp, cap, &pos, "Error: a name, 8+ hex digits or auto");
+        mc_buf_puts(resp, cap, &pos, "Error: 8+ hex digits or auto");
         return pos;
     }
 
@@ -766,8 +864,8 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: on or off");
             return pos;
         }
-        mc_buf_puts(resp, cap, &pos, cp->fw_serve ? "OK - updates handed on to neighbours"
-                                                  : "OK - updates not handed on");
+        mc_buf_puts(resp, cap, &pos, cp->fw_serve ? "OK - fw.serve=on (relays updates to lora peers)"
+                                                  : "OK - fw.serve=off");
         return pos;
     }
 

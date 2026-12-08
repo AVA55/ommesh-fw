@@ -10,10 +10,10 @@
 #include "mc_ota.h"
 
 #define FWS_MISS_SECS     600u
-#define FWS_REFRESH_SECS  300u
+#define FWS_REFRESH_SECS  15u
 #define FWS_FAIL_SECS     600u
 #define FWS_STALE_SECS    3600u
-#define FWS_FETCH_RETRY_S 30u
+#define FWS_FETCH_RETRY_S 10u
 #define FWS_MAX_MISSES    8u
 #define FWS_MAX_REFRESH   8u
 #define FWS_FRESH_BIT     0x80u
@@ -66,6 +66,7 @@ typedef struct {
     u32   failed_until_sec;
     char  server[64];
     char  status[96];
+    char  last_err[32];
 
     FwSlot       slots[FWSHARE_STORE_SLOTS];
     FwMiss       misses[FWS_MAX_MISSES];
@@ -73,7 +74,8 @@ typedef struct {
 
     u8         fetching;
     u8         pending_ready;
-    u16        _pad2;
+    u8         pending_self;
+    u8         _pad2;
     FwFetchJob pending_job;
 } FwStoreState;
 
@@ -268,8 +270,28 @@ u32 mc_fwstore_is_ready(void) {
     return (g_fwstore.fl != NULL && g_fwstore.num_slots > 0u && g_fwstore.slot_size >= 4096u) ? 1u : 0u;
 }
 
+u32 mc_fwstore_is_online(void) {
+    return (g_fwstore.online != 0u && g_fwstore.server[0] != '\0') ? 1u : 0u;
+}
+
+u32 mc_fwstore_in_fail_cooldown(u32 now_sec) {
+    return (g_fwstore.failed_until_sec != 0u && now_sec < g_fwstore.failed_until_sec) ? 1u : 0u;
+}
+
+u32 mc_fwstore_cached_count(void) {
+    u32 c = 0u;
+    for (u32 i = 0u; i < g_fwstore.num_slots; i++) {
+        if (g_fwstore.slots[i].used_flag) c++;
+    }
+    return c;
+}
+
 const char *mc_fwstore_status_str(void) {
     return g_fwstore.status;
+}
+
+const char *mc_fwstore_last_error(void) {
+    return g_fwstore.last_err;
 }
 
 u32 mc_fwstore_any_active_transfer(u32 now_sec) {
@@ -316,6 +338,7 @@ void mc_fwstore_refresh(const FwQuery *q, u32 now_sec) {
         }
     }
     g_fwstore.failed_until_sec = 0u;
+    g_fwstore.last_err[0]      = '\0';
 }
 
 static i32 pick_cache_slot(u32 now_sec) {
@@ -334,7 +357,7 @@ static i32 pick_cache_slot(u32 now_sec) {
     return best;
 }
 
-void mc_fwstore_offer(const FwQuery *q, u32 now_sec, FwOffer *out) {
+void mc_fwstore_offer_ex(const FwQuery *q, u32 now_sec, u32 is_self, FwOffer *out) {
     memset(out, 0, sizeof(*out));
     if (!q || !mc_fwstore_is_ready()) {
         out->status = FWSHARE_ST_UNAVAILABLE;
@@ -401,6 +424,8 @@ void mc_fwstore_offer(const FwQuery *q, u32 now_sec, FwOffer *out) {
             g_fwstore.slots[slot].used_flag = 0u;
             g_fwstore.fetching              = 1u;
             g_fwstore.pending_ready         = 1u;
+            g_fwstore.pending_self          = is_self ? 1u : 0u;
+            g_fwstore.last_err[0]           = '\0';
             g_fwstore.pending_job.query     = *q;
             g_fwstore.pending_job.slot      = (u32)slot;
             g_fwstore.pending_job.flash_addr = g_fwstore.region_base + (u32)slot * g_fwstore.slot_size;
@@ -409,7 +434,11 @@ void mc_fwstore_offer(const FwQuery *q, u32 now_sec, FwOffer *out) {
         }
     }
     out->status     = FWSHARE_ST_FETCHING;
-    out->retry_secs = (u16)(FWS_FETCH_RETRY_S * 2u);
+    out->retry_secs = 15u;
+}
+
+void mc_fwstore_offer(const FwQuery *q, u32 now_sec, FwOffer *out) {
+    mc_fwstore_offer_ex(q, now_sec, 0u, out);
 }
 
 u32 mc_fwstore_take_pending_fetch(FwFetchJob *out) {
@@ -473,13 +502,18 @@ u32 mc_fwstore_complete_fetch(const FwFetchJob *job, u32 file_len, u32 now_sec) 
     memcpy(sl->version, m->version, vl);
     sl->version[vl] = '\0';
 
-    fws_set_status_fmt("serves ", job->query.board, job->query.role,
-                       sl->version, sl->counter, sl->len, NULL);
+    g_fwstore.last_err[0] = '\0';
+    if (!g_fwstore.pending_self) {
+        fws_set_status_fmt("serves ", job->query.board, job->query.role,
+                           sl->version, sl->counter, sl->len, NULL);
+    }
     return 1u;
 }
 
 void mc_fwstore_record_miss(const FwFetchJob *job, u32 now_sec) {
+    u8 was_self = g_fwstore.pending_self;
     g_fwstore.fetching = 0u;
+    g_fwstore.last_err[0] = '\0';
     if (!job) return;
     FwKey k;
     key_from_query(&job->query, &k);
@@ -494,14 +528,26 @@ void mc_fwstore_record_miss(const FwFetchJob *job, u32 now_sec) {
     g_fwstore.misses[idx].key       = k;
     g_fwstore.misses[idx].counter   = job->query.counter;
     g_fwstore.misses[idx].until_sec = now_sec + FWS_MISS_SECS;
-    fws_set_status_fmt("serve: nothing newer for ", job->query.board, job->query.role,
-                       NULL, 0u, 0u, NULL);
+    if (!was_self) {
+        fws_set_status_fmt("serve: none for ", job->query.board, job->query.role,
+                           NULL, 0u, 0u, NULL);
+    }
 }
 
 void mc_fwstore_record_fail(const FwFetchJob *job, u32 now_sec, const char *err) {
+    u8 was_self = g_fwstore.pending_self;
+    const char *e = err ? err : "error";
     g_fwstore.fetching = 0u;
     g_fwstore.failed_until_sec = now_sec + FWS_FAIL_SECS;
-    fws_set_status_fmt("serve: fetch failed: ", 0u, 0u, NULL, 0u, 0u, err ? err : "error");
+    u32 i = 0u;
+    while (e[i] != '\0' && i < sizeof(g_fwstore.last_err) - 1u) {
+        g_fwstore.last_err[i] = e[i];
+        i++;
+    }
+    g_fwstore.last_err[i] = '\0';
+    if (!was_self) {
+        fws_set_status_fmt("serve: ", 0u, 0u, NULL, 0u, 0u, e);
+    }
     (void)job;
 }
 

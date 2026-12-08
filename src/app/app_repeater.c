@@ -338,6 +338,7 @@ static u8      g_ble_tx_frame[264] __attribute__((aligned(4)));
 static u32     g_ble_active;
 static u32     g_wifi_auto;
 static u32     g_ota_confirmed;
+static u32     g_xt_esp_trial;
 static u32     g_last_tel_ms;
 static u32     g_last_ui_ms;
 static u32     g_last_rf_ms;
@@ -506,6 +507,9 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
     u32 air = mc_radio_airtime_ms(&g_node_state.radio, len);
     u32 now_ms = hal_millis();
 
+    mc_cli_prefs_ensure_init();
+    u32 do_cad = (check_cad != 0u && g_cli_prefs.cad_enabled != 0u) ? 1u : 0u;
+    u32 af = 0u;
     if (check_duty) {
 #if defined(ARCH_ARM)
         if (g_cli_prefs.dyncr) {
@@ -513,22 +517,33 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
             air = mc_radio_airtime_ms(&g_node_state.radio, len);
         }
 #endif
-        u32 af = mc_rptr_get_af();
-        u32 wait_ms = mc_dutycycle_allow(g_duty_st, now_ms, air, af);
-        if (wait_ms != 0u) {
-            mc_stats_note_err_event();
-            mc_rptr_log_tx_skip(rep_tx_log_cb, "duty", wait_ms);
+        af = mc_rptr_get_af();
+        /* Pre-check duty cycle without deducting budget when CAD will run (#27) */
+        if (do_cad) {
+            u32 wait_ms = mc_dutycycle_allow(g_duty_st, now_ms, 0u, af);
+            if (wait_ms != 0u) {
+                mc_stats_note_err_event();
+                mc_rptr_log_tx_skip(rep_tx_log_cb, "duty", wait_ms);
+                return;
+            }
+        }
+    }
+
+    if (do_cad) {
+        if (rep_radio_cad() != 0u) {
+            /* Channel briefly busy: defer into TX queue without spending duty budget (#27) */
+            u8 qf = (u8)(MC_TXQ_FLAG_CHECK_CAD | (check_duty ? MC_TXQ_FLAG_CHECK_DUTY : 0u));
+            mc_rptr_log_tx_skip(rep_tx_log_cb, "cad_busy", 40u);
+            mc_txq_enqueue(&g_txq, &g_node_state, pkt, NULL, now_ms, 40u, qf, rep_tx_log_cb);
             return;
         }
     }
 
-    mc_cli_prefs_ensure_init();
-    if (check_cad && g_cli_prefs.cad_enabled != 0u) {
-        if (rep_radio_cad() != 0u) {
-            /* Channel briefly busy: defer into TX queue for bounded CAD retry */
-            u8 qf = (u8)(MC_TXQ_FLAG_CHECK_CAD | (check_duty ? MC_TXQ_FLAG_CHECK_DUTY : 0u));
-            mc_rptr_log_tx_skip(rep_tx_log_cb, "cad_busy", 40u);
-            mc_txq_enqueue(&g_txq, &g_node_state, pkt, NULL, now_ms, 40u, qf, rep_tx_log_cb);
+    if (check_duty) {
+        u32 wait_ms = mc_dutycycle_allow(g_duty_st, now_ms, air, af);
+        if (wait_ms != 0u) {
+            mc_stats_note_err_event();
+            mc_rptr_log_tx_skip(rep_tx_log_cb, "duty", wait_ms);
             return;
         }
     }
@@ -1669,6 +1684,13 @@ static void rep_boot_init(void) {
     g_last_sec_ms = now;
     g_last_adv_ms = now;
     mc_fwpull_init(now, 1u);
+    {
+        u8 has_rb = (bid == BOARD_TECHO) ? 1u : 0u;
+        u8 outc   = (g_rptr_trial == 2u) ? (u8)FWP_BOOT_ROLLED_BACK
+                  : (g_rptr_trial == 1u) ? (u8)FWP_BOOT_UPDATED
+                                         : (u8)FWP_BOOT_NORMAL;
+        mc_fwpull_set_boot_outcome(outc, has_rb);
+    }
     mc_powersave_init(now);
 }
 
@@ -1715,7 +1737,11 @@ static void rep_boot_init(void) {
 
     /* Trial rollback FSM + ESP32 otadata */
     hal_esp_ota_init();
-    if (hal_esp_ota_boot_trial() == 2u) {
+    u32 esp_trial = hal_esp_ota_boot_trial();
+#if defined(ARCH_XTENSA)
+    g_xt_esp_trial = esp_trial;
+#endif
+    if (esp_trial == 2u) {
 #if defined(ARCH_RV32)
         mc_crash_record(g_crash_log, CRASH_OTA_ROLLBACK, 0u, 0u, 2u);
 #else
@@ -1874,6 +1900,18 @@ static void rep_boot_init(void) {
                         FWSHARE_SLOT_SIZE, 1u);
     }
     mc_fwpull_init(now, 1u);
+    {
+#if defined(ARCH_XTENSA)
+        u8 outc = (esp_trial == 2u) ? (u8)FWP_BOOT_ROLLED_BACK
+                : (esp_trial == 1u) ? (u8)FWP_BOOT_TRIAL
+                                    : (u8)FWP_BOOT_NORMAL;
+#else
+        u8 outc = (esp_trial == 2u || g_boot_act == 2u) ? (u8)FWP_BOOT_ROLLED_BACK
+                : (esp_trial == 1u || g_boot_act == 1u) ? (u8)FWP_BOOT_UPDATED
+                                                        : (u8)FWP_BOOT_NORMAL;
+#endif
+        mc_fwpull_set_boot_outcome(outc, 1u);
+    }
     mc_powersave_init(now);
 }
 #endif
@@ -1966,6 +2004,9 @@ void app_main(void) {
         if (g_ota_confirmed == 0u && now_ms >= 60000u) {
             g_ota_confirmed = 1u;
             hal_esp_ota_confirm();
+            if (g_xt_esp_trial == 1u) {
+                mc_fwpull_set_boot_outcome((u8)FWP_BOOT_UPDATED, 1u);
+            }
         }
 #endif
 #endif
@@ -2011,15 +2052,7 @@ void app_main(void) {
         mc_cli_tempradio_tick(&g_node_state, now_ms);
         {
             static u32 s_last_agc_ms = 0u;
-            if (g_cli_prefs.agc_reset_s == 0u) {
-                s_last_agc_ms = now_ms;
-            } else {
-                u32 period_ms = (u32)g_cli_prefs.agc_reset_s * 1000u;
-                if ((now_ms - s_last_agc_ms) >= period_ms) {
-                    s_last_agc_ms = now_ms;
-                    rep_radio_set_rx();
-                }
-            }
+            mc_cli_agc_reset_tick(now_ms, &s_last_agc_ms, rep_tx_rx_cb);
         }
 
         /* Neighbor discovery zero-hop control packet */
@@ -2205,13 +2238,21 @@ void app_main(void) {
         }
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
-#if !defined(ARCH_ARM)
-            if (g_esp_sim_flash_ptr == 0u)
+#if defined(ARCH_ARM)
+            if (g_nrf_sim_flash_ptr == 0u) {
+                hal_wdt_feed();
+                hal_delay_ms(400u);
+            }
+            hal_reboot();
+#else
+            if (g_esp_sim_flash_ptr == 0u) {
+#if !defined(ARCH_RV32)
+                hal_wdt_feed();
 #endif
-            {
-                hal_delay_ms(100u);
+                hal_delay_ms(1200u);
                 hal_reboot();
             }
+#endif
         }
 
         rep_idle_sleep(now_ms, active_net);

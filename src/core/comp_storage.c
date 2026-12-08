@@ -180,6 +180,13 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         } else if ((v = match_pfx(p, "direct_txdelay=")) != 0) {
             u32 dtd = parse_scaled(v, 1000u);
             if (dtd <= 2000u) cp->direct_tx_delay_x1000 = (u16)dtd;
+        } else if ((v = match_pfx(p, "af=")) != 0) {
+            u32 af_x1000 = parse_scaled(v, 1000u);
+            if (af_x1000 <= 99000u) {
+                cp->af_x1000  = af_x1000;
+                g_rptr_af     = mc_udiv32(af_x1000 + 500u, 1000u);
+                g_rptr_af_set = 1u;
+            }
         } else if ((v = match_pfx(p, "agc_reset_interval=")) != 0) {
             u32 agc = parse_scaled(v, 1u);
             if (agc <= 1020u) cp->agc_reset_s = (u16)agc;
@@ -893,6 +900,7 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_puts(scratch_4k, cap, &pos, "rxdelay="); mc_cli_put_fixed(scratch_4k, cap, &pos, cp->rx_delay_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "txdelay="); mc_cli_put_fixed(scratch_4k, cap, &pos, cp->tx_delay_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "direct_txdelay="); mc_cli_put_fixed(scratch_4k, cap, &pos, cp->direct_tx_delay_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "af="); mc_cli_put_fixed(scratch_4k, cap, &pos, cp->af_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "agc_reset_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->agc_reset_s); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "multi_acks="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->multi_acks); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "gps_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->gps_interval_h); mc_buf_putc(scratch_4k, cap, &pos, '\n');

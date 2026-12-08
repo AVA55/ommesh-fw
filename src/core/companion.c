@@ -48,6 +48,10 @@ static u32 finish_err(u8 *out_frame, CompWriter *w, u8 code) {
     return wrap_frame(out_frame, w->pos);
 }
 
+static inline u32 cmp_txq_full(void) {
+    return (g_comp_txq.count >= MC_COMP_TXQ_CAP) ? 1u : 0u;
+}
+
 static void emit_contact_record(CompWriter *w, const CompContact *c) {
     cmp_put8(w, RESP_CODE_CONTACT);
     cmp_put_bytes(w, c->pub_key, 32u);
@@ -64,6 +68,7 @@ static void emit_contact_record(CompWriter *w, const CompContact *c) {
 
 static u32 handle_anon_common(NodeState *node, const u8 *in, u32 plen,
                               u8 *out_frame, CompWriter *w, int is_login) {
+    if (cmp_txq_full()) return finish_err(out_frame, w, ERR_CODE_TABLE_FULL);
     u8 peer_pub[32], secret32[32], plain[168];
     CompContact *slot = 0;
     if (!cmp_lookup_peer_slot(node, in + 1u, 32u, peer_pub, 0, &slot)) {
@@ -124,6 +129,7 @@ static u32 handle_anon_common(NodeState *node, const u8 *in, u32 plen,
 static u32 handle_sreq_common(NodeState *node, const u8 *in, u32 plen,
                               const u8 *pub_in, u32 kind,
                               u8 *out_frame, CompWriter *w) {
+    if (cmp_txq_full()) return finish_err(out_frame, w, ERR_CODE_TABLE_FULL);
     u8 peer_pub[32], secret32[32], plain[172];
     CompContact *slot = 0;
     if (!cmp_lookup_peer_slot(node, pub_in, 32u, peer_pub, 0, &slot)) {
@@ -430,6 +436,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (idx >= COMP_MAX_CHANNELS || !g_comp_channels[idx].used) {
             return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         }
+        if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
         const CompChannel *ch = &g_comp_channels[idx];
         u8 plain[184];
         u32 ts = mc_rd_le32(in + 3u);
@@ -472,6 +479,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (idx >= COMP_MAX_CHANNELS || !g_comp_channels[idx].used) {
             return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         }
+        if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
         const CompChannel *ch = &g_comp_channels[idx];
         u8 plain[184];
         mc_wr_le16(plain, dt);
@@ -502,6 +510,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (txt_type != 0u && txt_type != 1u && txt_type != 3u) {
             return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
         }
+        if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
         u8 attempt = in[2];
         u8 peer_pub[32], secret32[32], temp[184];
         CompContact *slot = 0;
@@ -620,6 +629,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     }
 
     case CMD_SEND_SELF_ADVERT: {
+        if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
         u32 is_flood = (plen >= 2u && in[1] == 1u) ? 1u : 0u;
         mc_advert_build_packet(node, &g_comp_tx_pkt);
         if (is_flood) {
@@ -978,6 +988,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
 
     case CMD_SHARE_CONTACT: {
         if (plen < 33u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
         const u8 *raw = 0;
         u32 rlen = cmp_blob_get(in + 1u, &raw);
         if (rlen == 0u || !mc_packet_parse(raw, rlen, &g_comp_tx_pkt)) {
@@ -1052,6 +1063,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen < pay_off + 4u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         u32 dlen = plen - pay_off;
         if (dlen > MC_MAX_PACKET_PAYLOAD) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
+        if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
         memset(&g_comp_tx_pkt, 0, 12u);
         g_comp_tx_pkt.header      = (u8)((MC_PT_RAW_CUSTOM << 2) | MC_ROUTE_DIRECT);
         g_comp_tx_pkt.path_len    = path_len;
@@ -1181,6 +1193,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if ((pbytes & (hsz - 1u)) != 0u || (pbytes >> psz) > 63u) {
             return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         }
+        if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
         u32 tag4 = mc_rd_le32(in + 1u);
         memset(&g_comp_tx_pkt, 0, 12u);
         g_comp_tx_pkt.header      = (u8)((MC_PT_TRACE << 2) | MC_ROUTE_DIRECT);
@@ -1234,6 +1247,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if ((in[1] & 0x80u) == 0u) return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
         u32 dlen = plen - 1u;
         if (dlen > MC_MAX_PACKET_PAYLOAD) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
+        if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
         memset(&g_comp_tx_pkt, 0, 12u);
         g_comp_tx_pkt.header      = (u8)((MC_PT_CONTROL << 2) | MC_ROUTE_DIRECT);
         g_comp_tx_pkt.path_len    = 0u;
@@ -1245,6 +1259,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     }
 
     case CMD_SEND_RAW_PACKET:
+        if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
         if (plen < 4u || !mc_packet_parse(in + 2u, plen - 2u, &g_comp_tx_pkt)) {
             return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         }
