@@ -41,6 +41,11 @@ extern u32  mc_room_cli(void *room, const u8 *cmd, u32 cmd_len, u8 *resp, u32 re
 extern u32  mc_room_cli(void *room, u32 now_sec, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
 #endif
 
+extern void mc_stats_reset(void *node);
+extern void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms);
+extern void mc_stats_note_err_event(void);
+extern void mc_stats_set_noise_floor(i16 nf_dbm);
+
 /* Shared CLI globals */
 extern u32 g_rptr_cli_sender_ts;
 extern u8  g_rptr_admin_acl[];
@@ -787,16 +792,24 @@ static void test_sec07_stats_logging(void) {
     wr_le32(t_node_r + NODE_OFF_RX_COUNT, 7u);
     wr_le32(t_node_r + NODE_OFF_TX_COUNT, 3u);
 
+    mc_stats_set_noise_floor(-117);
+    mc_stats_note_rx_radio(-88, -21, 3100u); /* -5.25 dB, 3s RX */
+    mc_stats_note_err_event();
+
     n = rptr_cmd("stats");
     expect_has("rptr: stats (custom summary)", t_resp, n, "rx=7");
 
     n = rptr_cmd("stats-core");
     expect_has("rptr: stats-core JSON (serial)", t_resp, n, "\"battery_mv\":");
+    expect_has("rptr: stats-core live errors", t_resp, n, "\"errors\":1");
     n = rptr_cmd_remote(1770005000u, "stats-core");
     expect_eq("rptr: stats-core (remote rejected)", t_resp, n, "Unknown command");
 
     n = rptr_cmd("stats-radio");
-    expect_has("rptr: stats-radio JSON (serial)", t_resp, n, "\"noise_floor\":");
+    expect_has("rptr: stats-radio JSON (serial)", t_resp, n, "\"noise_floor\":-117");
+    expect_has("rptr: stats-radio live rssi", t_resp, n, "\"last_rssi\":-88");
+    expect_has("rptr: stats-radio live snr", t_resp, n, "\"last_snr\":-5.25");
+    expect_has("rptr: stats-radio live rx_air", t_resp, n, "\"rx_air_secs\":3");
     n = rptr_cmd_remote(1770005001u, "stats-radio");
     expect_eq("rptr: stats-radio (remote rejected)", t_resp, n, "Unknown command");
 
@@ -808,6 +821,8 @@ static void test_sec07_stats_logging(void) {
     n = rptr_cmd("clear stats");
     expect_eq("rptr: clear stats", t_resp, n, "(OK - stats reset)");
     expect_cond("rptr: clear stats zeroes rx_count", rd_le32(t_node_r + NODE_OFF_RX_COUNT) == 0u, "rx==0");
+    n = rptr_cmd("stats-radio");
+    expect_has("rptr: clear stats zeroes rx_air", t_resp, n, "\"rx_air_secs\":0");
 
     n = rptr_cmd("log start");
     expect_eq("rptr: log start", t_resp, n, "   logging on");

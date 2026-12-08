@@ -896,21 +896,37 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (st == 0u) {
             cmp_put16(&w, node->batt_mv);
             cmp_put32(&w, mc_udiv32(node->uptime_ms, 1000u));
-            cmp_put16(&w, 0u);
+            cmp_put16(&w, g_node_stats.err_events);
             cmp_put8(&w, 0u);
         } else if (st == 1u) {
-            cmp_put16(&w, 0xFF90u);
-            cmp_put8(&w, 0xAAu);
-            cmp_put8(&w, (u8)node->neighbors[0].snr);
-            cmp_put32(&w, 0u);
-            cmp_put32(&w, 0u);
+            i32 rssi = (i32)g_node_stats.last_rssi;
+            if (rssi < -128) rssi = -128;
+            if (rssi > 127)  rssi = 127;
+            i32 snr = (i32)g_node_stats.last_snr_x4;
+            if (snr < -128) snr = -128;
+            if (snr > 127)  snr = 127;
+            cmp_put16(&w, (u16)mc_stats_get_noise_floor());
+            cmp_put8(&w, (u8)(i8)rssi);
+            cmp_put8(&w, (u8)(i8)snr);
+            cmp_put32(&w, g_node_stats.tx_air_secs);
+            cmp_put32(&w, g_node_stats.rx_air_secs);
         } else {
+            u32 sent_flood  = g_node_stats.sent_flood;
+            u32 sent_direct = g_node_stats.sent_direct;
+            if (sent_flood == 0u && sent_direct == 0u && node->tx_count != 0u) {
+                sent_flood = node->tx_count;
+            }
+            u32 recv_flood  = g_node_stats.recv_flood;
+            u32 recv_direct = g_node_stats.recv_direct;
+            if (recv_flood == 0u && recv_direct == 0u && node->rx_count != 0u) {
+                recv_flood = node->rx_count;
+            }
             cmp_put32(&w, node->rx_count);
             cmp_put32(&w, node->tx_count);
-            cmp_put32(&w, node->tx_count);
-            cmp_put32(&w, 0u);
-            cmp_put32(&w, node->rx_count);
-            cmp_put32(&w, 0u);
+            cmp_put32(&w, sent_flood);
+            cmp_put32(&w, sent_direct);
+            cmp_put32(&w, recv_flood);
+            cmp_put32(&w, recv_direct);
             cmp_put32(&w, node->err_count);
         }
         return wrap_frame(out_frame, w.pos);

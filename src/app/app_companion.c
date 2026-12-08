@@ -55,6 +55,7 @@ extern void hal_reboot(void);
 extern void hal_power_off(void) __attribute__((weak));
 extern void hal_sensors_init(NodeState *node) __attribute__((weak));
 extern i32  sx1262_get_rssi_inst(void) __attribute__((weak));
+extern i32  lr2021_get_rssi_inst(void) __attribute__((weak));
 extern i16  g_ui_noise_dbm __attribute__((weak));
 extern i16  g_ui_last_rssi __attribute__((weak));
 
@@ -397,10 +398,11 @@ static void comp_tx_packet(const Packet *pkt) {
     i32 n = mc_packet_encode(pkt, g_radio_buf);
     if (n <= 0) return;
     u32 len = (u32)n;
+    u32 air = mc_radio_airtime_ms(&g_node_state.radio, len);
 
 #if defined(ARCH_ARM)
     mc_radio_dynamic_cr(&g_node_state.radio, g_node_state.neighbors[0].snr);
-    u32 air = mc_radio_airtime_ms(&g_node_state.radio, len);
+    air = mc_radio_airtime_ms(&g_node_state.radio, len);
     mc_dutycycle_allow(g_duty_st, hal_millis(), air, g_comp_af);
 
     app_led_set(1u);
@@ -410,20 +412,24 @@ static void comp_tx_packet(const Packet *pkt) {
     }
     if (radio_tx_hw(g_radio_buf, len) == 0u) {
         g_node_state.tx_count++;
+        mc_stats_note_tx_packet(pkt, air);
+    } else {
+        mc_stats_note_err_event();
     }
     radio_set_rx_hw();
     app_led_set(0u);
 #else
     app_led_set(1u);
     u32 rc = radio_tx_hw(g_radio_buf, len);
+    if (rc == 0u) {
+        g_node_state.tx_count++;
+        mc_stats_note_tx_packet(pkt, air);
+    } else {
+        mc_stats_note_err_event();
+    }
+    app_led_set(0u);
 #if defined(ARCH_RV32)
-    if (rc == 0u) g_node_state.tx_count++;
-    app_led_set(0u);
     radio_set_rx_hw();
-#else
-    (void)rc;
-    app_led_set(0u);
-    g_node_state.tx_count++;
 #endif
 #endif
 }
@@ -1194,17 +1200,21 @@ static void comp_poll_radio_rx(u32 now_ms) {
     i8 snr = 0;
     u8 rssi = 0;
     i32 n = radio_poll_rx_hw(g_radio_buf, 255u, &snr, &rssi);
+    if (n == -1 || n == -2) {
+        mc_stats_note_rx_err(&g_node_state);
+        return;
+    }
     if (n <= 0) return;
     u32 raw_len = (u32)n;
 
     mc_powersave_note_activity(now_ms, 1500u);
+    i16 rssi_dbm = (rssi != 0u) ? (i16)(-(i32)rssi) : 0;
+    u32 rx_air = mc_radio_airtime_ms(&g_node_state.radio, raw_len);
+    mc_stats_note_rx_radio(rssi_dbm, snr, rx_air);
     {
         i16 *lr = (i16 *)mc_weak_ptr((void *)&g_ui_last_rssi);
-        if (lr && rssi != 0u) *lr = (i16)(-(i32)rssi);
+        if (lr && rssi_dbm < 0) *lr = rssi_dbm;
     }
-#if defined(ARCH_ARM)
-    mc_noise_floor_update(g_nf_st, (i16)(-(i32)rssi));
-#endif
 
     /* Emit PUSH_CODE_LOG_RX_DATA (0x88) BEFORE SeenTable dedup so repeater echoes reach app */
     if (raw_len <= 173u) {
@@ -1218,7 +1228,10 @@ static void comp_poll_radio_rx(u32 now_ms) {
         comp_send_push(g_frm_out, raw_len + 6u);
     }
 
-    if (!mc_packet_parse(g_radio_buf, raw_len, &g_pkt)) return;
+    if (!mc_packet_parse(g_radio_buf, raw_len, &g_pkt)) {
+        mc_stats_note_rx_err(&g_node_state);
+        return;
+    }
     g_pkt.snr = snr;
     g_pkt.rssi = rssi;
 
@@ -1877,6 +1890,18 @@ void app_main(void) {
             }
             comp_refresh_ui(now_ms);
 #elif defined(ARCH_RV32)
+            {
+                i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)lr2021_get_rssi_inst);
+                if (rssi_fn) {
+                    i32 inst = rssi_fn();
+                    if (inst < 0) {
+                        i16 nf = (i16)(inst < -120 ? -120 : inst);
+                        mc_stats_set_noise_floor(nf);
+                        i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
+                        if (np) *np = nf;
+                    }
+                }
+            }
             comp_sample_telemetry(mc_umod32(g_node_state.rtc_sec, 60u) == 0u);
             comp_refresh_ui(now_ms);
 #else
@@ -1885,8 +1910,10 @@ void app_main(void) {
                 if (rssi_fn) {
                     i32 inst = rssi_fn();
                     if (inst < 0) {
+                        i16 nf = (i16)(inst < -120 ? -120 : inst);
+                        mc_stats_set_noise_floor(nf);
                         i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
-                        if (np) *np = (i16)(inst < -120 ? -120 : inst);
+                        if (np) *np = nf;
                     }
                 }
             }

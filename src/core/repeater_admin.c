@@ -377,18 +377,43 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
     u8 req_type = plain[4];
 
     if (req_type == REQ_TYPE_GET_STATUS) {
+        u32 sent_flood  = g_node_stats.sent_flood;
+        u32 sent_direct = g_node_stats.sent_direct;
+        if (sent_flood == 0u && sent_direct == 0u && node->tx_count != 0u) {
+            sent_flood = node->tx_count;
+        }
+        u32 recv_flood  = g_node_stats.recv_flood;
+        u32 recv_direct = g_node_stats.recv_direct;
+        if (recv_flood == 0u && recv_direct == 0u && node->rx_count != 0u) {
+            recv_flood = node->rx_count;
+        }
+        u32 direct_dups = g_node_stats.direct_dups;
+        u32 flood_dups  = g_node_stats.flood_dups;
+        if (direct_dups == 0u && flood_dups == 0u && node->dup_drop_count != 0u) {
+            flood_dups = node->dup_drop_count;
+        }
+        if (direct_dups > 0xFFFFu) direct_dups = 0xFFFFu;
+        if (flood_dups  > 0xFFFFu) flood_dups  = 0xFFFFu;
+
         mc_wr_le16(&reply[4],  node->batt_mv);
-        mc_wr_le16(&reply[8],  (u16)(i16)-112); /* noise_floor */
-        mc_wr_le16(&reply[10], (u16)(i16)-86);  /* last_rssi */
-        mc_wr_le32(&reply[12], node->rx_count);
-        mc_wr_le32(&reply[16], node->tx_count);
-        mc_wr_le32(&reply[24], mc_udiv32(node->uptime_ms, 1000u));
-        mc_wr_le32(&reply[28], node->tx_count);
-        mc_wr_le32(&reply[36], node->rx_count);
-        u32 dup = (node->dup_drop_count > 0xFFFFu) ? 0xFFFFu : node->dup_drop_count;
-        mc_wr_le16(&reply[46], (u16)dup);
-        mc_wr_le32(&reply[52], node->err_count);
-        rlen = 56u;
+        mc_wr_le16(&reply[6],  0u);                                    /* curr_tx_queue_len */
+        mc_wr_le16(&reply[8],  (u16)mc_stats_get_noise_floor());       /* noise_floor (i16) */
+        mc_wr_le16(&reply[10], (u16)g_node_stats.last_rssi);           /* last_rssi (i16) */
+        mc_wr_le32(&reply[12], node->rx_count);                        /* n_packets_recv */
+        mc_wr_le32(&reply[16], node->tx_count);                        /* n_packets_sent */
+        mc_wr_le32(&reply[20], g_node_stats.tx_air_secs);              /* total_air_time_secs */
+        mc_wr_le32(&reply[24], mc_udiv32(node->uptime_ms, 1000u));     /* total_up_time_secs */
+        mc_wr_le32(&reply[28], sent_flood);                            /* n_sent_flood */
+        mc_wr_le32(&reply[32], sent_direct);                           /* n_sent_direct */
+        mc_wr_le32(&reply[36], recv_flood);                            /* n_recv_flood */
+        mc_wr_le32(&reply[40], recv_direct);                           /* n_recv_direct */
+        mc_wr_le16(&reply[44], g_node_stats.err_events);               /* err_events */
+        mc_wr_le16(&reply[46], (u16)g_node_stats.last_snr_x4);         /* last_snr (i16, x4) */
+        mc_wr_le16(&reply[48], (u16)direct_dups);                      /* n_direct_dups */
+        mc_wr_le16(&reply[50], (u16)flood_dups);                       /* n_flood_dups */
+        mc_wr_le32(&reply[52], g_node_stats.rx_air_secs);              /* total_rx_air_time_secs */
+        mc_wr_le32(&reply[56], node->err_count);                       /* n_recv_errors */
+        rlen = 60u;
     } else if (req_type == REQ_TYPE_GET_TELEMETRY) {
         reply[4] = 1u;
         reply[5] = 116u; /* LPP_VOLTAGE */

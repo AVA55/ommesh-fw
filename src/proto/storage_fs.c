@@ -892,10 +892,15 @@ typedef struct {
 } NoiseFloorArm;
 
 __attribute__((weak)) extern i16 g_ui_noise_dbm;
+__attribute__((weak)) extern void mc_stats_set_noise_floor(i16 nf_dbm);
 
 static void nf_publish_ui(i32 floor_dbm) {
-    i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
-    if (np && floor_dbm < 0 && floor_dbm >= -140) *np = (i16)floor_dbm;
+    if (floor_dbm < 0 && floor_dbm >= -140) {
+        i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
+        if (np) *np = (i16)floor_dbm;
+        void (*sfn)(i16) = (void (*)(i16))mc_weak_ptr((void *)mc_stats_set_noise_floor);
+        if (sfn) sfn((i16)floor_dbm);
+    }
 }
 
 u32 mc_noise_floor_update(void *nf_ptr, i16 rssi_dbm) {
@@ -942,10 +947,15 @@ typedef struct {
 } NoiseFloorRv32;
 
 __attribute__((weak)) extern i16 g_ui_noise_dbm;
+__attribute__((weak)) extern void mc_stats_set_noise_floor(i16 nf_dbm);
 
 static void nf_publish_ui(i32 floor_dbm) {
-    i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
-    if (np && floor_dbm < 0 && floor_dbm >= -140) *np = (i16)floor_dbm;
+    if (floor_dbm < 0 && floor_dbm >= -140) {
+        i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
+        if (np) *np = (i16)floor_dbm;
+        void (*sfn)(i16) = (void (*)(i16))mc_weak_ptr((void *)mc_stats_set_noise_floor);
+        if (sfn) sfn((i16)floor_dbm);
+    }
 }
 
 i32 mc_noise_floor_update(void *nf_ptr, i32 rssi_sample) {
@@ -997,10 +1007,15 @@ typedef struct {
 } NoiseFloorXt;
 
 __attribute__((weak)) extern i16 g_ui_noise_dbm;
+__attribute__((weak)) extern void mc_stats_set_noise_floor(i16 nf_dbm);
 
 static void nf_publish_ui(i32 floor_dbm) {
-    i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
-    if (np && floor_dbm < 0 && floor_dbm >= -140) *np = (i16)floor_dbm;
+    if (floor_dbm < 0 && floor_dbm >= -140) {
+        i16 *np = (i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
+        if (np) *np = (i16)floor_dbm;
+        void (*sfn)(i16) = (void (*)(i16))mc_weak_ptr((void *)mc_stats_set_noise_floor);
+        if (sfn) sfn((i16)floor_dbm);
+    }
 }
 
 u32 mc_noise_floor_update(void *nf_ptr, i32 rssi_dbm) {

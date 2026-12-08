@@ -265,7 +265,7 @@ u32 sx1262_init(const RadioParams *cfg) {
 u32 sx1262_set_rx(void) {
     hal_radio_fem_mode(1u);
     if (sx_set_standby() != 0u) return 2u;
-    if (sx_set_irq(0x027Eu, 0x0202u) != 0u) return 2u;
+    if (sx_set_irq(0x027Eu, 0x0262u) != 0u) return 2u;
     if (sx_clear_irq(SX1262_IRQ_ALL) != 0u) return 2u;
     if (sx_set_pkt_params(255u) != 0u) return 2u;
     u8 cont[3] = { 0xFFu, 0xFFu, 0xFFu };
@@ -318,7 +318,7 @@ u32 sx1262_tx(const u8 *buf, u32 len) {
 
 i32 sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
     u16 irq = 0u;
-    if (sx_get_irq(&irq) != 0u) return -1;
+    if (sx_get_irq(&irq) != 0u) return -3;
 
     if ((irq & (SX1262_IRQ_RX_DONE | SX1262_IRQ_CRC_ERR |
                 SX1262_IRQ_HEADER_ERR | SX1262_IRQ_TIMEOUT)) == 0u) {
@@ -327,12 +327,12 @@ i32 sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
 
     sx_clear_irq(SX1262_IRQ_ALL);
 
+    if (irq & (SX1262_IRQ_CRC_ERR | SX1262_IRQ_HEADER_ERR)) return -1;
+
     if ((irq & SX1262_IRQ_RX_DONE) == 0u) {
         if (irq & SX1262_IRQ_TIMEOUT) sx1262_set_rx();
         return 0;
     }
-
-    if (irq & (SX1262_IRQ_CRC_ERR | SX1262_IRQ_HEADER_ERR)) return -1;
 
     /* v1.19 (#3739): reject LoRa packets whose explicit header says CRC=0 */
     u8 hcrc = 0u;

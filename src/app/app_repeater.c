@@ -67,6 +67,7 @@ extern void hal_reboot(void);
 extern void hal_power_off(void) __attribute__((weak));
 extern void hal_sensors_init(NodeState *node) __attribute__((weak));
 extern i32  sx1262_get_rssi_inst(void) __attribute__((weak));
+extern i32  lr2021_get_rssi_inst(void) __attribute__((weak));
 extern i16  g_ui_last_rssi __attribute__((weak));
 extern u32  hal_sensors_poll_lpp(u8 *out, u32 cap, u32 cur_len) __attribute__((weak));
 
@@ -479,18 +480,27 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
     i32 n = mc_packet_encode(pkt, g_radio_buf);
     if (n <= 0) return;
     u32 len = (u32)n;
+    u32 air = mc_radio_airtime_ms(&g_node_state.radio, len);
 
     if (check_duty) {
 #if defined(ARCH_ARM)
         mc_radio_dynamic_cr(&g_node_state.radio, g_node_state.neighbors[0].snr);
-        u32 air = mc_radio_airtime_ms(&g_node_state.radio, len);
+        air = mc_radio_airtime_ms(&g_node_state.radio, len);
         u32 af = g_rptr_af;
-        if (mc_dutycycle_allow(g_duty_st, hal_millis(), air, af) != 0u) return;
+        if (mc_dutycycle_allow(g_duty_st, hal_millis(), air, af) != 0u) {
+            mc_stats_note_err_event();
+            return;
+        }
 #elif defined(ARCH_RV32)
-        if (mc_dutycycle_allow(g_duty_st, g_node_state.uptime_ms, 80u, rep_get_af(1u)) != 0u) return;
+        if (mc_dutycycle_allow(g_duty_st, g_node_state.uptime_ms, air, rep_get_af(1u)) != 0u) {
+            mc_stats_note_err_event();
+            return;
+        }
 #else
-        u32 air = mc_radio_airtime_ms(&g_node_state.radio, len);
-        if (mc_dutycycle_allow(g_duty_st, g_node_state.uptime_ms, air, 10u) != 0u) return;
+        if (mc_dutycycle_allow(g_duty_st, g_node_state.uptime_ms, air, 10u) != 0u) {
+            mc_stats_note_err_event();
+            return;
+        }
 #endif
     }
 
@@ -501,13 +511,21 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
             hal_delay_ms(20u);
         }
 #else
-        if (rep_radio_cad() != 0u) return;
+        if (rep_radio_cad() != 0u) {
+            mc_stats_note_err_event();
+            return;
+        }
 #endif
     }
 
     rep_led_set(1u);
     u32 rc = rep_radio_tx(g_radio_buf, len);
-    if (rc == 0u) g_node_state.tx_count++;
+    if (rc == 0u) {
+        g_node_state.tx_count++;
+        mc_stats_note_tx_packet(pkt, air);
+    } else {
+        mc_stats_note_err_event();
+    }
     rep_radio_set_rx();
     rep_led_set(0u);
 }
@@ -1188,26 +1206,21 @@ static void rep_poll_radio_rx(u32 now_ms) {
     i8 snr = 0;
     u8 rssi = 0;
     i32 n = rep_radio_poll_rx(g_radio_buf, 255u, &snr, &rssi);
+    if (n == -1 || n == -2) {
+        mc_stats_note_rx_err(&g_node_state);
+        return;
+    }
     if (n <= 0) return;
     u32 raw_len = (u32)n;
 
     mc_powersave_note_activity(now_ms, 1500u);
+    i16 rssi_dbm = (rssi != 0u) ? (i16)(-(i32)rssi) : 0;
+    u32 rx_air = mc_radio_airtime_ms(&g_node_state.radio, raw_len);
+    mc_stats_note_rx_radio(rssi_dbm, snr, rx_air);
     {
         i16 *lr = (i16 *)mc_weak_ptr((void *)&g_ui_last_rssi);
-        if (lr && rssi != 0u) *lr = (i16)(-(i32)rssi);
+        if (lr && rssi_dbm < 0) *lr = rssi_dbm;
     }
-
-    /* Update noise floor from signed RSSI (-rssi_abs dBm) */
-#if defined(ARCH_ARM)
-    mc_noise_floor_update(g_nf_st, (i16)(-(i32)rssi));
-#elif defined(ARCH_RV32)
-    i32 nf = mc_noise_floor_update(g_nf_st, -(i32)rssi);
-    if (nf != 0) mc_wifi_rt_set_noise_floor(nf);
-#else
-    mc_noise_floor_update(g_nf_st, -(i32)rssi);
-    i32 nf = (i32)mc_rd_le32(g_nf_st);
-    if (nf != 0) mc_wifi_rt_set_noise_floor(nf);
-#endif
 
     /* Unwrap ESP-NOW bridge or parse LoRa packet */
     u32 parsed = 0u;
@@ -1225,7 +1238,10 @@ static void rep_poll_radio_rx(u32 now_ms) {
         }
 #endif
     }
-    if (!parsed) return;
+    if (!parsed) {
+        mc_stats_note_rx_err(&g_node_state);
+        return;
+    }
 
     g_pkt.snr = snr;
     g_pkt.rssi = rssi;
@@ -1750,7 +1766,10 @@ static void rep_boot_init(void) {
         if (rep_radio_init(&g_node_state.radio) == 0u) { ok_rf = 1u; break; }
         hal_delay_ms(50u);
     }
-    if (!ok_rf) g_node_state.err_count++;
+    if (!ok_rf) {
+        g_node_state.err_count++;
+        mc_stats_note_err_event();
+    }
 #endif
 
     /* Phase 2 post-init: BLE host, Room, Bridge, Log, UI */
@@ -1864,6 +1883,16 @@ void app_main(void) {
             }
             rep_refresh_ui(now_ms);
 #elif defined(ARCH_RV32)
+            {
+                i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)lr2021_get_rssi_inst);
+                if (rssi_fn) {
+                    i32 inst = rssi_fn();
+                    if (inst < 0) {
+                        i32 nf = mc_noise_floor_update(g_nf_st, inst);
+                        if (nf < 0) mc_wifi_rt_set_noise_floor(nf);
+                    }
+                }
+            }
             rep_telemetry_step(mc_umod32(g_node_state.rtc_sec, 60u) == 0u);
             rep_refresh_ui(now_ms);
 #else

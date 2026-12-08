@@ -67,6 +67,13 @@ extern u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_
 extern u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
 extern u32  mc_fwpull_format_status(u8 *out, u32 cap);
 
+extern void mc_stats_reset(void *node);
+extern void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms);
+extern void mc_stats_note_tx_packet(const void *pkt, u32 air_ms);
+extern void mc_stats_note_rx_err(void *node);
+extern void mc_stats_note_err_event(void);
+extern void mc_stats_set_noise_floor(i16 nf_dbm);
+
 extern u8   g_ps_state[];
 extern u8   g_ui_sleep_pct;
 
@@ -1051,14 +1058,29 @@ static void test_9_v119_packet1_bugfixes(void) {
     CHECK_EQ(g_rptr_admin_acl[5 * 40], 0x15u, "t9_acl_slot5_kept");
     CHECK_EQ(g_rptr_admin_acl[0], 0x10u, "t9_acl_slot0_still_kept");
 
-    /* 2. #3688: Saturate dup_count at 0xFFFF in REQ_TYPE_GET_STATUS instead of u16 wrap */
+    /* 2. RepeaterStats 60-byte layout + u16 saturation of dup_count in REQ_TYPE_GET_STATUS */
     init_node(t_node_a, SEED_A, "Alice", MC_ADV_TYPE_CHAT);
     init_node(t_node_r, SEED_R, "Rptr", MC_ADV_TYPE_REPEATER);
+    mc_stats_reset(t_node_r);
     memset(g_rptr_admin_acl, 0, 16 * 40);
     g_rptr_admin_cnt = 0;
     CHECK_EQ(mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, 3, 0u), 1u, "t9_rptr_add_a");
+    mc_stats_set_noise_floor(-118);
+    mc_stats_note_rx_radio(-91, -25, 2500u); /* RSSI=-91 dBm, SNR=-6.25 dB (-25 x4), RX air=2.5s */
+    mc_stats_note_rx_err(t_node_r);
+    mc_stats_note_rx_err(t_node_r);
+    mc_stats_note_err_event();
+    /* Record 1 direct TX (1.2s) and 2 flood TX (0.9s each -> total 3.0s) */
+    memset(t_pkt3, 0, sizeof(t_pkt3));
+    t_pkt3[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+    mc_stats_note_tx_packet(t_pkt3, 1200u);
+    t_pkt3[PKT_OFF_HEADER] = (MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD;
+    mc_stats_note_tx_packet(t_pkt3, 900u);
+    mc_stats_note_tx_packet(t_pkt3, 900u);
+    wr_le32(t_node_r + NODE_OFF_TX_COUNT, 3u);
+    wr_le32(t_node_r + NODE_OFF_RX_COUNT, 17u);
     wr_le32(t_node_r + NODE_OFF_DUP_COUNT, 0x00012345u);
-    u8 shared[32], req_plain[8], dec[64];
+    u8 shared[32], req_plain[8], dec[80];
     CHECK_EQ(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, shared), 1u, "t9_ecdh");
     wr_le32(req_plain + 0, 1735690000u);
     req_plain[4] = REQ_TYPE_GET_STATUS;
@@ -1072,8 +1094,44 @@ static void test_9_v119_packet1_bugfixes(void) {
     u32 rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     CHECK(rpay > 2, "t9_status_reply_nz");
     i32 dlen = mc_mac_then_decrypt(shared, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
-    CHECK(dlen >= 56, "t9_status_len56");
-    CHECK_EQ(rd_le16(dec + 46), 0xFFFFu, "t9_dup_saturated_ffff");
+    CHECK(dlen >= 60, "t9_status_len60");
+    CHECK_EQ((i16)rd_le16(dec + 8),  -118,   "t9_status_noise_floor");
+    CHECK_EQ((i16)rd_le16(dec + 10), -91,    "t9_status_last_rssi");
+    CHECK_EQ(rd_le32(dec + 12),      17u,    "t9_status_rx_count");
+    CHECK_EQ(rd_le32(dec + 16),      3u,     "t9_status_tx_count");
+    CHECK_EQ(rd_le32(dec + 20),      3u,     "t9_status_tx_air_secs");
+    CHECK_EQ(rd_le32(dec + 28),      2u,     "t9_status_sent_flood");
+    CHECK_EQ(rd_le32(dec + 32),      1u,     "t9_status_sent_direct");
+    CHECK_EQ(rd_le16(dec + 44),      1u,     "t9_status_err_events");
+    CHECK_EQ((i16)rd_le16(dec + 46), -25,    "t9_status_last_snr_x4");
+    CHECK_EQ(rd_le16(dec + 48),      0u,     "t9_status_direct_dups");
+    CHECK_EQ(rd_le16(dec + 50),      0xFFFFu,"t9_status_flood_dups_saturated");
+    CHECK_EQ(rd_le32(dec + 52),      2u,     "t9_status_rx_air_secs");
+    CHECK_EQ(rd_le32(dec + 56),      2u,     "t9_status_recv_errors");
+
+    /* Also verify flood vs direct RX and dup counting through mc_mesh_route_rx */
+    mc_stats_reset(t_node_r);
+    memset(t_node_r + NODE_OFF_SEEN, 0, SEEN_STRUCT_SIZE);
+    memset(t_pkt3, 0, sizeof(t_pkt3));
+    t_pkt3[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+    t_pkt3[PKT_OFF_PAYLOAD + 0] = 0xAA;
+    t_pkt3[PKT_OFF_PAYLOAD + 1] = 0xBB;
+    wr_le16(t_pkt3 + PKT_OFF_PAYLOAD_LEN, 4u);
+    mc_mesh_route_rx(t_node_r, t_pkt3);
+    mc_mesh_route_rx(t_node_r, t_pkt3); /* direct dup */
+    t_pkt3[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD;
+    t_pkt3[PKT_OFF_PAYLOAD + 0] = 0xCC;
+    mc_mesh_route_rx(t_node_r, t_pkt3);
+    mc_mesh_route_rx(t_node_r, t_pkt3); /* flood dup */
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t9_status_handled2");
+    rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dlen = mc_mac_then_decrypt(shared, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK(dlen >= 60, "t9_status_len60_2");
+    CHECK_EQ(rd_le32(dec + 36), 2u, "t9_status_recv_flood");
+    CHECK_EQ(rd_le32(dec + 40), 2u, "t9_status_recv_direct");
+    CHECK_EQ(rd_le16(dec + 48), 1u, "t9_status_direct_dups_1");
+    CHECK_EQ(rd_le16(dec + 50), 1u, "t9_status_flood_dups_1");
+    mc_stats_reset(t_node_r);
 
     /* 3. #3639: Empty/all-zero pub_key slot must NOT decrypt forged TXT_MSG under zero shared secret */
     memset(g_comp_contacts, 0, COMP_CONT_STRIDE * 2);

@@ -3,6 +3,73 @@
  * ============================================================================ */
 #include "mc_core.h"
 
+McNodeStats g_node_stats;
+
+void mc_stats_reset(NodeState *node) {
+    if (node) {
+        node->rx_count       = 0u;
+        node->tx_count       = 0u;
+        node->fwd_count      = 0u;
+        node->dup_drop_count = 0u;
+        node->err_count      = 0u;
+    }
+    i16 nf = g_node_stats.noise_floor;
+    memset(&g_node_stats, 0, sizeof(g_node_stats));
+    g_node_stats.noise_floor = nf;
+}
+
+void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms) {
+    if (rssi_dbm < 0) {
+        g_node_stats.last_rssi = rssi_dbm;
+    }
+    g_node_stats.last_snr_x4 = (i16)snr_x4;
+    if (air_ms != 0u) {
+        u32 tot = (u32)g_node_stats.rx_air_ms_rem + air_ms;
+        u32 add = mc_udiv32(tot, 1000u);
+        g_node_stats.rx_air_secs += add;
+        g_node_stats.rx_air_ms_rem = (u16)(tot - add * 1000u);
+    }
+}
+
+void mc_stats_note_tx_packet(const Packet *pkt, u32 air_ms) {
+    if (pkt) {
+        u8 route = pkt->header & MC_PH_ROUTE_MASK;
+        if (route == MC_ROUTE_DIRECT || route == MC_ROUTE_TRANSPORT_DIRECT) {
+            g_node_stats.sent_direct++;
+        } else {
+            g_node_stats.sent_flood++;
+        }
+    }
+    if (air_ms != 0u) {
+        u32 tot = (u32)g_node_stats.tx_air_ms_rem + air_ms;
+        u32 add = mc_udiv32(tot, 1000u);
+        g_node_stats.tx_air_secs += add;
+        g_node_stats.tx_air_ms_rem = (u16)(tot - add * 1000u);
+    }
+}
+
+void mc_stats_note_rx_err(NodeState *node) {
+    if (node) {
+        node->err_count++;
+    }
+}
+
+void mc_stats_note_err_event(void) {
+    if (g_node_stats.err_events < 0xFFFFu) {
+        g_node_stats.err_events++;
+    }
+}
+
+void mc_stats_set_noise_floor(i16 nf_dbm) {
+    if (nf_dbm < 0 && nf_dbm >= -140) {
+        g_node_stats.noise_floor = nf_dbm;
+    }
+}
+
+i16 mc_stats_get_noise_floor(void) {
+    return (g_node_stats.noise_floor != 0) ? g_node_stats.noise_floor : (i16)-115;
+}
+
 static void update_neighbor(NodeState *node, const Packet *pkt) {
     const u8 *pub = &pkt->payload[0];
     u32 count = node->neighbor_count;
@@ -41,6 +108,12 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
     u8 hdr   = pkt->header;
     u8 route = hdr & MC_PH_ROUTE_MASK;
     u8 ptype = (u8)((hdr >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+    u32 is_direct = (route == MC_ROUTE_DIRECT || route == MC_ROUTE_TRANSPORT_DIRECT) ? 1u : 0u;
+    if (is_direct) {
+        g_node_stats.recv_direct++;
+    } else {
+        g_node_stats.recv_flood++;
+    }
 
     /* Phase 2 #58: reject malformed ADVERT BEFORE seen-table insertion */
     if (ptype == MC_PT_ADVERT) {
@@ -54,6 +127,11 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
     mc_packet_hash(pkt, hash8);
     if (mc_seen_check_add(&node->seen, hash8)) {
         node->dup_drop_count++;
+        if (is_direct) {
+            g_node_stats.direct_dups++;
+        } else {
+            g_node_stats.flood_dups++;
+        }
         return ROUTE_DROP;
     }
 
@@ -162,6 +240,7 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
         max_hops = RPTR_MAX_FLOOD_HOPS;
     }
     if (hash_count >= max_hops || hash_count >= RPTR_MAX_FLOOD_HOPS) {
+        g_node_stats.flood_expired++;
         return ROUTE_DROP;
     }
 
@@ -180,6 +259,7 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
     }
 
     if ((hash_count + 1u) * hash_size > MC_MAX_PATH_SIZE) {
+        g_node_stats.flood_expired++;
         return ROUTE_DROP;
     }
 

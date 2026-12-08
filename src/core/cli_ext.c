@@ -516,11 +516,7 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
 
     /* 21. clear stats */
     if (mc_str_eq(cmd, cmd_len, "clear stats")) {
-        node->rx_count       = 0u;
-        node->tx_count       = 0u;
-        node->fwd_count      = 0u;
-        node->dup_drop_count = 0u;
-        node->err_count      = 0u;
+        mc_stats_reset(node);
         mc_buf_puts(resp, resp_cap, &pos, "(OK - stats reset)");
         return pos;
     }

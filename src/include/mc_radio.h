@@ -20,6 +20,7 @@ u32 sx1262_tx(const u8 *buf, u32 len);
 i32 sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
 u32 sx1262_cad(void);
 u32 sx1262_cad_timeout_ms(const RadioParams *cfg);
+i32 sx1262_get_rssi_inst(void);
 u32 sx1262_sleep(void);
 
 /* LR2021 Driver (RV32 ESP32-C6) */
@@ -29,6 +30,7 @@ u32 lr2021_tx(const u8 *buf, u32 len);
 i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
 u32 lr2021_cad(void);
 u32 lr2021_cad_timeout_ms(const RadioParams *cfg);
+i32 lr2021_get_rssi_inst(void);
 u32 lr2021_sleep(void);
 
 #endif /* MC_RADIO_H */

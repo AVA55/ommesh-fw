@@ -243,7 +243,8 @@ u32 lr2021_set_rx(void) {
 
     u8 rxp[2] = { 0x00u, (lr_cfg.flags & 0x01u) ? LR_RX_BOOST_LEVEL : 0u };
     if ((err = lr_write(LR2021_CMD_SET_RX_PATH, rxp, 2u)) != 0u) return err;
-    if ((err = lr_set_irq(LR_IRQ_RX_DONE)) != 0u) return err;
+    if ((err = lr_set_irq(LR_IRQ_RX_DONE | LR_IRQ_CRC_ERROR |
+                          LR_IRQ_HDR_CRC_ERR | LR_IRQ_TIMEOUT)) != 0u) return err;
     if ((err = lr_clear_irq(0xFFFFFFFFu)) != 0u) return err;
     if ((err = lr_set_pkt_params(255u)) != 0u) return err;
 
@@ -287,6 +288,12 @@ u32 lr2021_tx(const u8 *buf, u32 len) {
 
 i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
     u32 irq = lr_irq_status();
+    if (irq & (LR_IRQ_CRC_ERROR | LR_IRQ_HDR_CRC_ERR)) {
+        lr_clear_irq(0xFFFFFFFFu);
+        lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u);
+        lr2021_set_rx();
+        return -1;
+    }
     if ((irq & LR_IRQ_RX_DONE) == 0u) {
         if (irq & LR_IRQ_TIMEOUT) {
             lr_clear_irq(0xFFFFFFFFu);
@@ -295,7 +302,8 @@ i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
         return 0;
     }
 
-    if ((irq & (LR_IRQ_CRC_ERROR | LR_IRQ_HDR_CRC_ERR)) || !(irq & LR_IRQ_HEADER_VALID)) {
+    if (!(irq & LR_IRQ_HEADER_VALID)) {
+        lr_clear_irq(0xFFFFFFFFu);
         lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u);
         lr2021_set_rx();
         return -1;
@@ -362,6 +370,14 @@ u32 lr2021_cad(void) {
 
     lr2021_set_rx();
     return ((irq & LR_IRQ_CAD_DONE) && !(irq & LR_IRQ_CAD_DETECTED)) ? 0u : 1u;
+}
+
+i32 lr2021_get_rssi_inst(void) {
+    if (!lr_initialized) return 0;
+    u8 raw[2] = { 0u, 0u };
+    if (lr_read(LR2021_CMD_GET_RSSI_INST, 0, 0u, raw, 2u) != 0u) return 0;
+    if (raw[0] == 0u || raw[0] == 0xFFu) return 0;
+    return -(i32)raw[0];
 }
 
 u32 lr2021_sleep(void) {

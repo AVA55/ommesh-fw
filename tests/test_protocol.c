@@ -253,9 +253,11 @@ int test_main(void) {
     CHECK_EQ(rx_snr, 24, "lr2021_rx_snr");
     CHECK_EQ(rx_rssi, 90, "lr2021_rx_rssi");
 
-    /* CRC error returns -1 */
+    /* CRC error & header CRC error (even without RX_DONE) return -1 */
     mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 0, 100, (1u << 18) | (1u << 6) | (1u << 22));
     CHECK_EQ(lr2021_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "lr2021_rx_crc_err");
+    mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 0, 100, (1u << 9));
+    CHECK_EQ(lr2021_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "lr2021_rx_hdr_err");
 
     /* v1.19 (#3739): LoRa explicit header without CRC (has_crc=0) returns -1 */
     mock_rx_has_crc = 0;
@@ -292,6 +294,12 @@ int test_main(void) {
     i8 rx_snr = 0; u8 rx_rssi = 0;
     CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), &rx_snr, &rx_rssi), (i32)sizeof(tx_msg), "sx1262_rx");
     CHECK_MEM(raw2, tx_msg, sizeof(tx_msg), "sx1262_rx_bytes");
+
+    /* Header error without RX_DONE and CRC error return -1 */
+    mock_next_irq = SX1262_IRQ_HEADER_ERR;
+    CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "sx1262_rx_hdr_err");
+    mock_next_irq = SX1262_IRQ_RX_DONE | SX1262_IRQ_CRC_ERR;
+    CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "sx1262_rx_crc_err");
 
     /* v1.19 (#3739): LoRa explicit header without CRC (reg 0x076B bit 4 == 0) returns -1 */
     mock_reg_rx_crc = 0x00;

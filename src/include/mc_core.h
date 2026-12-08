@@ -186,7 +186,35 @@ u32 mc_advert_encode_data(u8 adv_type, i32 lat_udeg, i32 lon_udeg, u32 has_loc,
 u32 mc_advert_build_packet(const NodeState *node, Packet *pkt);
 u32 mc_advert_verify_packet(const Packet *pkt);
 
-/* Mesh router */
+/* Mesh router & live radio/packet runtime statistics */
+typedef struct {
+    i16 noise_floor;    /* signed dBm (0 = unset -> default -115) */
+    i16 last_rssi;      /* signed dBm of last received packet */
+    i16 last_snr_x4;    /* signed SNR * 4 of last received packet */
+    u16 err_events;     /* saturating TX/CAD/duty-cycle/RF error events */
+    u32 sent_flood;     /* transmitted FLOOD / TRANSPORT_FLOOD packets */
+    u32 sent_direct;    /* transmitted DIRECT / TRANSPORT_DIRECT packets */
+    u32 recv_flood;     /* received FLOOD / TRANSPORT_FLOOD packets */
+    u32 recv_direct;    /* received DIRECT / TRANSPORT_DIRECT packets */
+    u32 direct_dups;    /* duplicate DIRECT packets dropped */
+    u32 flood_dups;     /* duplicate FLOOD packets dropped */
+    u32 tx_air_secs;    /* accumulated TX airtime (whole seconds) */
+    u16 tx_air_ms_rem;  /* TX airtime remainder ms (0..999) */
+    u16 rx_air_ms_rem;  /* RX airtime remainder ms (0..999) */
+    u32 rx_air_secs;    /* accumulated RX airtime (whole seconds) */
+    u32 flood_expired;  /* flood packets dropped due to max_hops / path full */
+} McNodeStats;
+
+extern McNodeStats g_node_stats;
+
+void mc_stats_reset(NodeState *node);
+void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms);
+void mc_stats_note_tx_packet(const Packet *pkt, u32 air_ms);
+void mc_stats_note_rx_err(NodeState *node);
+void mc_stats_note_err_event(void);
+void mc_stats_set_noise_floor(i16 nf_dbm);
+i16  mc_stats_get_noise_floor(void);
+
 u32 mc_mesh_route_rx(NodeState *node, Packet *pkt);
 
 /* Power saving */

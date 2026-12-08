@@ -241,26 +241,59 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         mc_buf_puts(resp, cap, &pos, ",\"uptime_secs\":");
         mc_buf_put_u32(resp, cap, &pos, mc_udiv32(node->uptime_ms, 1000u));
         mc_buf_puts(resp, cap, &pos, ",\"errors\":");
-        mc_buf_put_u32(resp, cap, &pos, node->err_count);
+        mc_buf_put_u32(resp, cap, &pos, g_node_stats.err_events);
         mc_buf_puts(resp, cap, &pos, ",\"queue_len\":0}");
         return pos;
     }
     if (serial && (mc_str_eq(cmd, cmd_len, "stats-radio") || mc_str_starts(cmd, cmd_len, "stats-radio ") != 0u)) {
-        mc_buf_puts(resp, cap, &pos, "{\"noise_floor\":-115,\"last_rssi\":0,\"last_snr\":0.00,\"tx_air_secs\":0,\"rx_air_secs\":0}");
+        static const char *const k_q2[4] = { ".00", ".25", ".50", ".75" };
+        i32 snr_x4 = (i32)g_node_stats.last_snr_x4;
+        mc_buf_puts(resp, cap, &pos, "{\"noise_floor\":");
+        mc_buf_put_i32(resp, cap, &pos, (i32)mc_stats_get_noise_floor());
+        mc_buf_puts(resp, cap, &pos, ",\"last_rssi\":");
+        mc_buf_put_i32(resp, cap, &pos, (i32)g_node_stats.last_rssi);
+        mc_buf_puts(resp, cap, &pos, ",\"last_snr\":");
+        if (snr_x4 < 0) {
+            mc_buf_putc(resp, cap, &pos, '-');
+            snr_x4 = -snr_x4;
+        }
+        mc_buf_put_u32(resp, cap, &pos, (u32)snr_x4 >> 2);
+        mc_buf_puts(resp, cap, &pos, k_q2[(u32)snr_x4 & 3u]);
+        mc_buf_puts(resp, cap, &pos, ",\"tx_air_secs\":");
+        mc_buf_put_u32(resp, cap, &pos, g_node_stats.tx_air_secs);
+        mc_buf_puts(resp, cap, &pos, ",\"rx_air_secs\":");
+        mc_buf_put_u32(resp, cap, &pos, g_node_stats.rx_air_secs);
+        mc_buf_putc(resp, cap, &pos, '}');
         return pos;
     }
     if (serial && (mc_str_eq(cmd, cmd_len, "stats-packets") || mc_str_starts(cmd, cmd_len, "stats-packets ") != 0u)) {
+        u32 sent_flood  = g_node_stats.sent_flood;
+        u32 sent_direct = g_node_stats.sent_direct;
+        if (sent_flood == 0u && sent_direct == 0u && node->tx_count != 0u) {
+            sent_flood = node->tx_count;
+        }
+        u32 recv_flood  = g_node_stats.recv_flood;
+        u32 recv_direct = g_node_stats.recv_direct;
+        if (recv_flood == 0u && recv_direct == 0u && node->rx_count != 0u) {
+            recv_flood = node->rx_count;
+        }
         mc_buf_puts(resp, cap, &pos, "{\"recv\":");
         mc_buf_put_u32(resp, cap, &pos, node->rx_count);
         mc_buf_puts(resp, cap, &pos, ",\"sent\":");
         mc_buf_put_u32(resp, cap, &pos, node->tx_count);
         mc_buf_puts(resp, cap, &pos, ",\"flood_tx\":");
-        mc_buf_put_u32(resp, cap, &pos, node->fwd_count);
-        mc_buf_puts(resp, cap, &pos, ",\"direct_tx\":0,\"flood_rx\":");
-        mc_buf_put_u32(resp, cap, &pos, node->rx_count);
-        mc_buf_puts(resp, cap, &pos, ",\"direct_rx\":0,\"recv_errors\":");
+        mc_buf_put_u32(resp, cap, &pos, sent_flood);
+        mc_buf_puts(resp, cap, &pos, ",\"direct_tx\":");
+        mc_buf_put_u32(resp, cap, &pos, sent_direct);
+        mc_buf_puts(resp, cap, &pos, ",\"flood_rx\":");
+        mc_buf_put_u32(resp, cap, &pos, recv_flood);
+        mc_buf_puts(resp, cap, &pos, ",\"direct_rx\":");
+        mc_buf_put_u32(resp, cap, &pos, recv_direct);
+        mc_buf_puts(resp, cap, &pos, ",\"recv_errors\":");
         mc_buf_put_u32(resp, cap, &pos, node->err_count);
-        mc_buf_puts(resp, cap, &pos, ",\"flood_expired\":0}");
+        mc_buf_puts(resp, cap, &pos, ",\"flood_expired\":");
+        mc_buf_put_u32(resp, cap, &pos, g_node_stats.flood_expired);
+        mc_buf_putc(resp, cap, &pos, '}');
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "log start")) {
