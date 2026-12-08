@@ -213,6 +213,7 @@ u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
             return pos;
         }
         node->flood_max_unscoped = (u8)v;
+        node->flags |= NODE_FLAG_FLOOD_UNSCOPED_SET;
         mc_buf_puts(resp, resp_cap, &pos, "OK");
         return pos;
     }
@@ -230,6 +231,7 @@ u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
             return pos;
         }
         node->flood_max_advert = (u8)v;
+        node->flags |= NODE_FLAG_FLOOD_ADVERT_SET;
         mc_buf_puts(resp, resp_cap, &pos, "OK");
         return pos;
     }

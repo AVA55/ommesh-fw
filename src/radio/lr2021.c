@@ -118,18 +118,21 @@ static u32 lr_set_pkt_params(u8 payload_len) {
     return lr_write(LR2021_CMD_SET_LORA_PKT_PARAMS, p, 4u);
 }
 
-static u8 lr_bw_code(u32 bw_hz) {
+static u32 lr_select_bw(u32 bw_hz, u8 *out_code) {
     u32 best_diff = 0xFFFFFFFFu;
+    u32 best_hz   = 62500u;
     u8  best_code = 0x03u;
     for (u32 i = 0; i < 12u; i++) {
         u32 hz   = k_bw_table[i].hz;
         u32 diff = (hz >= bw_hz) ? (hz - bw_hz) : (bw_hz - hz);
         if (diff < best_diff) {
             best_diff = diff;
+            best_hz   = hz;
             best_code = k_bw_table[i].code;
         }
     }
-    return best_code;
+    if (out_code) *out_code = best_code;
+    return best_hz;
 }
 
 u32 lr2021_cad_timeout_ms(const RadioParams *cfg) {
@@ -138,7 +141,7 @@ u32 lr2021_cad_timeout_ms(const RadioParams *cfg) {
         sf = cfg->sf;
         if (sf < 5u)  sf = 5u;
         if (sf > 12u) sf = 12u;
-        if (cfg->bw_hz != 0u) bw = cfg->bw_hz;
+        if (cfg->bw_hz != 0u) bw = lr_select_bw(cfg->bw_hz, 0);
     }
     return mc_udiv32(3000u << sf, bw) + 20u;
 }
@@ -210,9 +213,11 @@ u32 lr2021_init(const RadioParams *cfg) {
     mc_wr_be32(fb4, lr_cfg.freq_hz);
     if ((err = lr_write(LR2021_CMD_SET_RF_FREQUENCY, fb4, 4u)) != 0u) return err;
 
-    u8 bwc  = lr_bw_code(lr_cfg.bw_hz);
+    u8 bwc  = 0u;
+    u32 eff_bw = lr_select_bw(lr_cfg.bw_hz, &bwc);
+    lr_cfg.bw_hz = eff_bw;
     u8 sf   = lr_cfg.sf;
-    u8 ldro = (((1u << sf) * 125u) >= (lr_cfg.bw_hz << 1)) ? 1u : 0u;
+    u8 ldro = (((1u << sf) * 125u) >= (eff_bw << 1)) ? 1u : 0u;
     u8 cr   = lr_cfg.cr;
     if (cr < 5u) cr = 5u;
     if (cr > 8u) cr = 8u;

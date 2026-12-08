@@ -117,7 +117,7 @@ static u32 handle_anon_common(NodeState *node, const u8 *in, u32 plen,
     cmp_put8(w, RESP_CODE_SENT);
     cmp_put8(w, (u8)sent_flag);
     cmp_put32(w, tag);
-    cmp_put32(w, 5000u);
+    cmp_put32(w, mc_radio_est_timeout_ms(&node->radio, &g_comp_tx_pkt));
     return wrap_frame(out_frame, w->pos);
 }
 
@@ -175,7 +175,7 @@ static u32 handle_sreq_common(NodeState *node, const u8 *in, u32 plen,
     cmp_put8(w, RESP_CODE_SENT);
     cmp_put8(w, (u8)sent_flag);
     cmp_put32(w, ts);
-    cmp_put32(w, 5000u);
+    cmp_put32(w, mc_radio_est_timeout_ms(&node->radio, &g_comp_tx_pkt));
     return wrap_frame(out_frame, w->pos);
 }
 
@@ -554,7 +554,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         cmp_put8(&w, RESP_CODE_SENT);
         cmp_put8(&w, (u8)sent_flag);
         cmp_put32(&w, expected_ack);
-        cmp_put32(&w, 5000u);
+        cmp_put32(&w, mc_radio_est_timeout_ms(&node->radio, &g_comp_tx_pkt));
         return wrap_frame(out_frame, w.pos);
     }
 
@@ -596,12 +596,13 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         u32 bw   = mc_rd_le32(in + 5u);
         u8  sf   = in[9];
         u8  cr   = in[10];
-        if (fkhz < 150000u || fkhz > 2500000u || bw < 7000u || bw > 500000u ||
+        u32 eff_bw = 0u;
+        if (fkhz < 150000u || fkhz > 2500000u || (eff_bw = mc_radio_match_bw_hz(bw)) == 0u ||
             sf < 5u || sf > 12u || cr < 5u || cr > 8u) {
             return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         }
         node->radio.freq_hz      = fkhz * 1000u;
-        node->radio.bw_hz        = bw;
+        node->radio.bw_hz        = eff_bw;
         node->radio.sf           = sf;
         node->radio.cr           = cr;
         node->radio.preamble_len = (sf <= 8u) ? 32u : 16u;
@@ -1191,7 +1192,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         cmp_put8(&w, RESP_CODE_SENT);
         cmp_put8(&w, 0u);
         cmp_put32(&w, tag4);
-        cmp_put32(&w, 5000u);
+        cmp_put32(&w, mc_radio_est_timeout_ms(&node->radio, &g_comp_tx_pkt));
         return wrap_frame(out_frame, w.pos);
     }
 

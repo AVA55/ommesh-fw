@@ -7,6 +7,7 @@
 extern void mc_wifi_rt_mqtt_request_status(void) __attribute__((weak));
 extern u32  mc_wifi_rt_get_ip(void)              __attribute__((weak));
 extern u32  mc_wifi_rt_get_state(void)           __attribute__((weak));
+extern void mc_wifi_rt_get_mqtt_info(u32 out5[5]) __attribute__((weak));
 extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                                     u32 ota_code, u32 now_ms) __attribute__((weak));
 extern void app_start_ble_ota(u32 pin, u32 now_ms) __attribute__((weak));
@@ -292,18 +293,35 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         return pos;
     }
     if (mc_str_eq(cmd, len, "get mqtt.status")) {
-        u32 (*get_st)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_state);
-        bool up = get_st && (get_st() == 4u);
+        u32 info[5] = { 0u, 0u, 0u, 0u, 0u };
+        void (*get_info)(u32 *) = (void (*)(u32 *))mc_weak_ptr((void *)mc_wifi_rt_get_mqtt_info);
+        if (get_info) {
+            get_info(info);
+        } else {
+            u32 (*get_st)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_state);
+            info[0] = (get_st && get_st() == 6u /* WIFI_ST_CONNECTED */) ? 1u : 0u;
+        }
+        bool ommesh_en = ((g_rptr_mqtt_brokers & 0x08u) != 0u);
         mc_buf_puts(resp, cap, &pos, "> wifi:");
-        mc_buf_puts(resp, cap, &pos, up ? "up" : "down");
+        mc_buf_puts(resp, cap, &pos, info[0] ? "up" : "down");
+        mc_buf_puts(resp, cap, &pos, " ntp:");
+        mc_buf_puts(resp, cap, &pos, info[1] ? "ok" : "no");
+        if (info[0] && !info[4]) {
+            mc_buf_puts(resp, cap, &pos, " dns:no");
+        }
         mc_buf_puts(resp, cap, &pos, " iata:");
         mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_mqtt_iata);
         mc_buf_puts(resp, cap, &pos, " ommesh:");
-        mc_buf_puts(resp, cap, &pos, (g_rptr_mqtt_brokers & 0x08u) ? "on" : "off");
+        if (!ommesh_en)          mc_buf_puts(resp, cap, &pos, "off");
+        else if (info[2] == 3u)  mc_buf_puts(resp, cap, &pos, "up");
+        else if (info[2] != 0u)  mc_buf_puts(resp, cap, &pos, "conn");
+        else                     mc_buf_puts(resp, cap, &pos, "wait");
         mc_buf_puts(resp, cap, &pos, " status:");
         mc_buf_puts(resp, cap, &pos, cp->mqtt_status_cfg ? "on" : "off");
         mc_buf_puts(resp, cap, &pos, " tx:");
         mc_buf_puts(resp, cap, &pos, cp->mqtt_tx ? "on" : "off");
+        mc_buf_puts(resp, cap, &pos, " pub=");
+        mc_buf_put_u32(resp, cap, &pos, info[3]);
         return pos;
     }
     if (mc_str_eq(cmd, len, "get mqtt.iata")) {

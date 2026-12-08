@@ -503,6 +503,7 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
             return pos;
         }
         node->max_hops = (u8)v;
+        node->flags |= NODE_FLAG_FLOOD_MAX_SET;
         mc_buf_puts(resp, resp_cap, &pos, "OK");
         return pos;
     }

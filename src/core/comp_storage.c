@@ -124,7 +124,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             if (f >= 150000000u && f <= 2500000000u) node->radio.freq_hz = f;
         } else if ((v = match_pfx(p, "bw=")) != 0) {
             u32 bw = parse_scaled(v, 1000u);
-            if (bw >= 7000u && bw <= 500000u) node->radio.bw_hz = bw;
+            if (bw >= 7000u && bw <= 500000u) node->radio.bw_hz = mc_radio_snap_bw_hz(bw);
         } else if ((v = match_pfx(p, "sf=")) != 0) {
             u32 sf = parse_scaled(v, 1u);
             if (sf >= 5u && sf <= 12u) {

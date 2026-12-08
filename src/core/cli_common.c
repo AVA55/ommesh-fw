@@ -5,7 +5,23 @@
  * ============================================================================ */
 #include "mc_core.h"
 
-extern u8 g_ui_gps_valid __attribute__((weak));
+extern u8   g_ui_gps_valid __attribute__((weak));
+extern u32  g_fem_lna_en   __attribute__((weak));
+extern u32  g_fem_kind     __attribute__((weak));
+extern void hal_radio_fem_mode(u32 mode) __attribute__((weak));
+
+static bool board_has_fem_rxgain(const NodeState *node) {
+    if (!node) return false;
+    if (node->board_id == BOARD_T096) return true;
+    if (node->board_id == BOARD_HELTEC_V4) {
+        u32 *fk = (u32 *)mc_weak_ptr((void *)&g_fem_kind);
+        /* On Xtensa V4 hardware, g_fem_kind is 0 for GC1109 (V4.0/V4.2, no LNA bypass)
+         * and 1 for KCT8103L (V4.3, controllable RX LNA). When absent (non-HAL unit tests),
+         * treat BOARD_HELTEC_V4 as supporting FEM RX gain. */
+        return fk ? (*fk != 0u) : true;
+    }
+    return false;
+}
 
 CliPrefs g_cli_prefs;
 
@@ -257,19 +273,20 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         u32 fl[4];
         u32 nf = split_csv(cmd + pfx, len - pfx, f, fl, 4u);
         u32 freq_hz = 0u, bw_hz = 0u, sf = 0u, cr = 0u;
+        u32 eff_bw = 0u;
         if (nf < 4u ||
             !mc_cli_parse_scaled(f[0], fl[0], 1000000u, &freq_hz) ||
             !mc_cli_parse_scaled(f[1], fl[1], 1000u, &bw_hz) ||
             !mc_cli_parse_u32(f[2], fl[2], &sf) ||
             !mc_cli_parse_u32(f[3], fl[3], &cr) ||
             freq_hz < 150000000u || freq_hz > 2500000000u ||
-            bw_hz < 7000u || bw_hz > 500000u ||
+            (eff_bw = mc_radio_match_bw_hz(bw_hz)) == 0u ||
             sf < 5u || sf > 12u || cr < 5u || cr > 8u) {
             mc_buf_puts(resp, cap, &pos, "Error, invalid radio params");
             return pos;
         }
         node->radio.freq_hz = freq_hz;
-        node->radio.bw_hz   = bw_hz;
+        node->radio.bw_hz   = eff_bw;
         node->radio.sf      = (u8)sf;
         node->radio.cr      = (u8)cr;
         node->flags        |= NODE_FLAG_RADIO_DIRTY;
@@ -283,6 +300,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         u32 fl[5];
         u32 nf = split_csv(cmd + pfx, len - pfx, f, fl, 5u);
         u32 freq_hz = 0u, bw_hz = 0u, sf = 0u, cr = 0u, mins = 0u;
+        u32 eff_bw = 0u;
         if (nf < 5u ||
             !mc_cli_parse_scaled(f[0], fl[0], 1000000u, &freq_hz) ||
             !mc_cli_parse_scaled(f[1], fl[1], 1000u, &bw_hz) ||
@@ -290,13 +308,13 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             !mc_cli_parse_u32(f[3], fl[3], &cr) ||
             !mc_cli_parse_u32(f[4], fl[4], &mins) ||
             freq_hz < 150000000u || freq_hz > 2500000000u ||
-            bw_hz < 7000u || bw_hz > 500000u ||
+            (eff_bw = mc_radio_match_bw_hz(bw_hz)) == 0u ||
             sf < 5u || sf > 12u || cr < 5u || cr > 8u || mins == 0u) {
             mc_buf_puts(resp, cap, &pos, "Error, invalid params");
             return pos;
         }
         cp->temp_radio_freq_hz = freq_hz;
-        cp->temp_radio_bw_hz   = bw_hz;
+        cp->temp_radio_bw_hz   = eff_bw;
         cp->temp_radio_sf      = (u8)sf;
         cp->temp_radio_cr      = (u8)cr;
         cp->temp_radio_mins    = (mins > 0xFFFFu) ? 0xFFFFu : (u16)mins;
@@ -440,10 +458,9 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
 
-    /* get/set radio.fem.rxgain (Heltec V4 & T096 have controllable FEM LNA) */
+    /* get/set radio.fem.rxgain (Heltec V4.3 KCT8103L & T096 have controllable FEM LNA) */
     if (mc_str_eq(cmd, len, "get radio.fem.rxgain")) {
-        bool has_fem = (node->board_id == BOARD_HELTEC_V4 || node->board_id == BOARD_T096);
-        if (!has_fem) {
+        if (!board_has_fem_rxgain(node)) {
             mc_buf_puts(resp, cap, &pos, "Error: unsupported");
         } else {
             mc_buf_puts(resp, cap, &pos, cp->fem_rxgain ? "> on" : "> off");
@@ -451,8 +468,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, len, "set radio.fem.rxgain ")) != 0u) {
-        bool has_fem = (node->board_id == BOARD_HELTEC_V4 || node->board_id == BOARD_T096);
-        if (!has_fem) {
+        if (!board_has_fem_rxgain(node)) {
             mc_buf_puts(resp, cap, &pos, "Error: unsupported");
             return pos;
         }
@@ -462,6 +478,10 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             return pos;
         }
         cp->fem_rxgain = on;
+        u32 *lna = (u32 *)mc_weak_ptr((void *)&g_fem_lna_en);
+        if (lna) *lna = (u32)on;
+        void (*fem_fn)(u32) = (void (*)(u32))mc_weak_ptr((void *)hal_radio_fem_mode);
+        if (fem_fn) fem_fn(1u);
         mc_buf_puts(resp, cap, &pos, on ? "OK - LoRa FEM RX gain on" : "OK - LoRa FEM RX gain off");
         return pos;
     }

@@ -499,7 +499,44 @@ static void test_net_ip_tcp(void) {
         mc_net_rx_eth(cli, eth_b, nrlen, 230, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ(cli[NET_OFF_SNTP_STATUS], 1, "SNTP synced");
         CHECK_EQ(rd_le32(cli + NET_OFF_SNTP_EPOCH), 1750000000u, "SNTP Unix epoch exact");
-        t_pass("DNS A-record resolver + SNTP Unix clock sync");
+
+        /* Issue #22: Uncompressed DNS Answer RR (no 0xC0 pointer) + DNS gw fallback */
+        cli[NET_OFF_DNS_STATUS] = 0;
+        wr_le32(cli + NET_OFF_DNS_RESULT, 0u);
+        u32 saved_dns = rd_le32(cli + NET_OFF_DNS);
+        wr_le32(cli + NET_OFF_DNS, 0u); /* missing DHCP opt 6 -> fallback to gw */
+        u32 qlen2 = mc_net_build_dns(cli, (const u8 *)"nw.ommesh.ru", 12, eth_a);
+        CHECK_EQ(rd_le32(eth_a + 30), rd_le32(cli + NET_OFF_GW), "#22: DNS falls back to gw when opt6=0");
+        wr_le32(cli + NET_OFF_DNS, saved_dns);
+        u8 dns_uncomp[96];
+        memset(dns_uncomp, 0, sizeof(dns_uncomp));
+        dns_uncomp[0] = eth_a[42]; dns_uncomp[1] = eth_a[43];
+        dns_uncomp[2] = 0x81; dns_uncomp[3] = 0x80;
+        dns_uncomp[5] = 1; dns_uncomp[7] = 1;
+        u32 qsec2 = qlen2 - 42 - 12;
+        memcpy(dns_uncomp + 12, eth_a + 54, qsec2);
+        u32 ao2 = 12 + qsec2;
+        /* Full uncompressed QNAME in Answer (no 0xC0 pointer) */
+        u32 qname_len = qsec2 - 4;
+        memcpy(dns_uncomp + ao2, eth_a + 54, qname_len);
+        ao2 += qname_len;
+        dns_uncomp[ao2 + 1] = 1; dns_uncomp[ao2 + 3] = 1; /* TYPE=A, CLASS=IN */
+        dns_uncomp[ao2 + 9] = 4;                          /* RDLEN=4 */
+        dns_uncomp[ao2 + 10] = 5; dns_uncomp[ao2 + 11] = 6;
+        dns_uncomp[ao2 + 12] = 7; dns_uncomp[ao2 + 13] = 8;
+        u32 rlen2 = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001,
+                                     dns_uncomp, ao2 + 14, eth_b);
+        mc_net_rx_eth(cli, eth_b, rlen2, 240, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ(cli[NET_OFF_DNS_STATUS], 2, "#22: uncompressed DNS resolved");
+        CHECK_EQ(rd_le32(cli + NET_OFF_DNS_RESULT), 0x08070605u, "#22: uncompressed DNS A == 5.6.7.8");
+
+        /* Issue #22: Zero/invalid SNTP transmit timestamp rejected */
+        wr_be32(ntp + 40, 0u);
+        nrlen = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_SNTP, 12301, ntp, 48, eth_b);
+        mc_net_rx_eth(cli, eth_b, nrlen, 245, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ(rd_le32(cli + NET_OFF_SNTP_EPOCH), 1750000000u, "#22: invalid zero SNTP ignored");
+
+        t_pass("DNS A-record resolver + SNTP Unix clock sync + #22 regressions");
     }
 
     /* 4. Full TCP 3-Way Handshake + Bidirectional Data + FIN Close! */

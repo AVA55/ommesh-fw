@@ -339,3 +339,54 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
     txq_drop_item(q, node, best, ops->log_write, "radio", rc, 0u);
     return 0u;
 }
+
+/* ============================================================================
+ * Companion TX Executor (Issues #19 & #20)
+ * Enforces duty-cycle allow check and CAD before invoking radio_tx, and
+ * increments node->tx_count + TX radio stats strictly when radio_tx returns 0.
+ * Returns: 0 = TX OK, 1 = deferred (duty/CAD), 2 = encode/radio error.
+ * ============================================================================ */
+u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
+                    u32 af, const McTxOps *ops, u32 *out_wait_ms) {
+    if (out_wait_ms) *out_wait_ms = 0u;
+    if (!node || !pkt || !ops || !ops->radio_tx) return 2u;
+
+    u8 raw[MC_MAX_TRANS_UNIT];
+    i32 n = mc_packet_encode(pkt, raw);
+    if (n <= 0) {
+        mc_stats_note_err_event();
+        return 2u;
+    }
+    u32 len = (u32)n;
+    u32 air = mc_radio_airtime_ms(&node->radio, len);
+
+    mc_cli_prefs_ensure_init();
+    if (ops->duty_allow && duty_st && af != 0u) {
+        u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af);
+        if (wait_ms != 0u) {
+            if (out_wait_ms) *out_wait_ms = wait_ms;
+            return 1u;
+        }
+    }
+
+    if (ops->radio_cad && g_cli_prefs.cad_enabled != 0u) {
+        if (ops->radio_cad() != 0u) {
+            if (out_wait_ms) *out_wait_ms = 40u;
+            return 1u;
+        }
+    }
+
+    if (ops->led_set) ops->led_set(1u);
+    u32 rc = ops->radio_tx(raw, len);
+    if (ops->radio_set_rx) ops->radio_set_rx();
+    if (ops->led_set) ops->led_set(0u);
+
+    if (rc == 0u) {
+        node->tx_count++;
+        mc_stats_note_tx_packet(pkt, air);
+        return 0u;
+    }
+
+    mc_stats_note_err_event();
+    return 2u;
+}

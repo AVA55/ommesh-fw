@@ -61,7 +61,13 @@
 
     .bss
     .align 4
+    .global g_fem_kind
 g_fem_kind:     .space 4        /* 0 = GC1109 (V4.2), 1 = KCT8103L (V4.3) */
+
+    .data
+    .align 4
+    .global g_fem_lna_en
+g_fem_lna_en:   .word 1         /* KCT8103L RX LNA enable (1=LNA on, 0=RX bypass) */
 
     .text
 
@@ -548,13 +554,17 @@ hal_radio_fem_init:
     mov     a10, a6
     call8   hal_gpio_set_output
 
-    /* Configure control pin (GC1109 CPS=46 or KCT8103L CTX=5) LOW for RX */
+    /* Configure control pin: GC1109 CPS=46 LOW for RX, or KCT8103L CTX=5 (!g_fem_lna_en) */
     l8ui    a5, a4, BCFG_OFF_FEM_CPS
+    movi    a11, 0
     beqz    a7, .Lfemi_ctl
     l8ui    a5, a4, BCFG_OFF_FEM_CTX
+    movi    a8, g_fem_lna_en
+    l32i    a8, a8, 0
+    bnez    a8, .Lfemi_ctl
+    movi    a11, 1
 .Lfemi_ctl:
     mov     a10, a5
-    movi    a11, 0
     call8   hal_gpio_write
     mov     a10, a5
     call8   hal_gpio_set_output
@@ -575,9 +585,9 @@ hal_radio_fem_mode:
     beq     a5, a8, .Lfemm_done
 
     movi    a8, g_fem_kind
-    l32i    a8, a8, 0
+    l32i    a7, a8, 0
     l8ui    a6, a4, BCFG_OFF_FEM_CPS
-    beqz    a8, .Lfemm_switch
+    beqz    a7, .Lfemm_switch
     l8ui    a6, a4, BCFG_OFF_FEM_CTX
 
 .Lfemm_switch:
@@ -585,12 +595,18 @@ hal_radio_fem_mode:
     movi    a8, 2
     beq     a2, a8, .Lfemm_tx
 
-    /* RX mode (1): CSD=1, CTL=0 */
+    /* RX mode (1): CSD=1; GC1109 CPS=0; KCT8103L CTX=(g_fem_lna_en ? 0 : 1) */
     mov     a10, a5
     movi    a11, 1
     call8   hal_gpio_write
-    mov     a10, a6
     movi    a11, 0
+    beqz    a7, .Lfemm_rx_ctl
+    movi    a8, g_fem_lna_en
+    l32i    a8, a8, 0
+    bnez    a8, .Lfemm_rx_ctl
+    movi    a11, 1
+.Lfemm_rx_ctl:
+    mov     a10, a6
     call8   hal_gpio_write
     retw.n
 

@@ -16,6 +16,7 @@ u32 mock_irq_flags;
 u32 mock_cad_irq;
 u32 mock_reset_count;
 u32 mock_fem_mode;
+u32 mock_fem_calls;
 u32 mock_millis;
 
 u8  mock_last_freq[4];
@@ -42,6 +43,7 @@ void mock_hal_reset(void) {
     mock_cad_irq = 0;
     mock_reset_count = 0;
     mock_fem_mode = 0;
+    mock_fem_calls = 0;
     mock_millis = 0;
     memset(mock_last_freq, 0, sizeof(mock_last_freq));
     memset(mock_last_mod, 0, sizeof(mock_last_mod));
@@ -180,7 +182,7 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
 
 void hal_radio_reset(u32 level) { (void)level; mock_reset_count++; }
 u32  hal_radio_busy(void) { return 0; }
-void hal_radio_fem_mode(u32 mode) { mock_fem_mode = mode; }
+void hal_radio_fem_mode(u32 mode) { mock_fem_mode = mode; mock_fem_calls++; }
 __attribute__((weak)) void hal_delay_ms(u32 ms) { mock_millis += ms; }
 __attribute__((weak)) u32  hal_millis(void) { return mock_millis; }
 __attribute__((weak)) u32  hal_read_batt_mv(void) { return 0; }
@@ -191,6 +193,7 @@ u32 mock_cmd_count;
 u8  mock_cmd_log[128];
 u32 mock_reset_count;
 u32 mock_last_fem;
+u32 mock_fem_calls;
 u32 mock_next_irq;
 u32 mock_rf_freq;
 u8  mock_img_cal[4];
@@ -212,6 +215,7 @@ void mock_hal_reset_state(void) {
     memset(mock_cmd_log, 0, sizeof(mock_cmd_log));
     mock_reset_count = 0;
     mock_last_fem = 0;
+    mock_fem_calls = 0;
     mock_next_irq = 0;
     mock_rf_freq = 0;
     memset(mock_img_cal, 0, sizeof(mock_img_cal));
@@ -232,7 +236,7 @@ void mock_hal_reset_state(void) {
 
 void hal_radio_reset(u32 level) { (void)level; mock_reset_count++; }
 u32  hal_radio_busy(void) { return 0; }
-void hal_radio_fem_mode(u32 mode) { mock_last_fem = mode; }
+void hal_radio_fem_mode(u32 mode) { mock_last_fem = mode; mock_fem_calls++; }
 __attribute__((weak)) void hal_delay_ms(u32 ms) { mock_millis += ms; }
 __attribute__((weak)) u32  hal_millis(void) { return mock_millis; }
 __attribute__((weak)) u32  hal_read_batt_mv(void) { return 0; }

@@ -45,6 +45,20 @@ extern u32  mc_txq_enqueue(void *q, void *node, const void *pkt, const u8 *hash8
                            u32 now_ms, u32 delay_ms, u8 flags,
                            void (*log_write)(const u8 *buf, u32 len));
 extern u32  mc_txq_poll(void *q, void *node, u32 now_ms, void *duty_st, const void *ops);
+extern u32  mc_comp_tx_exec(void *node, const void *pkt, u32 now_ms, void *duty_st,
+                            u32 af, const void *ops, u32 *out_wait_ms);
+extern u32  mc_radio_airtime_ms(const void *cfg, u32 pkt_len);
+extern u32  mc_radio_est_timeout_ms(const void *cfg, const void *pkt);
+extern u32  mc_storage_save_pair_safe(const void *fl, u32 a0, u32 a1, const u8 *buf, u32 len);
+extern u32  mc_wifi_rt_pick_sntp_ip(u32 attempt);
+extern void mc_wifi_rt_get_mqtt_info(u32 out5[5]);
+extern u8   g_wifi_mac[];
+extern u8   g_wifi_net[];
+extern u32  mock_fem_calls;
+extern void mc_stats_note_tx_packet(const void *pkt, u32 air_ms);
+extern u32  g_node_stats[];
+u32 g_fem_lna_en = 1u;
+u32 g_fem_kind   = 1u;
 extern void mc_rptr_log_rx(void (*log_write)(const u8 *buf, u32 len),
                            const void *pkt, u32 raw_len, i16 rssi_dbm);
 extern u32  mc_repeater_flush_dirty(void *node, void *ps, const void *fl, u32 data_base,
@@ -2320,6 +2334,313 @@ static void test_sec19_issues_regression(void) {
     sec_end();
 }
 
+/* ============================================================================
+ * 20. Issues #14-#24 Regression Suite (Radio BW, RS Flood 0, CAD, Airtime,
+ *     Companion GET_STATS / DutyCycle / TX Count / ACK Timeout, MQTT, FEM LNA)
+ * ============================================================================ */
+static u32 g_t20_last_air;
+static u32 g_t20_duty_force_wait;
+static u32 t20_duty_cb(void *d, u32 now_ms, u32 air, u32 factor) {
+    g_t19_duty_calls++;
+    g_t19_last_af = factor;
+    g_t20_last_air = air;
+    if (g_t20_duty_force_wait != 0u) return g_t20_duty_force_wait;
+    return mc_dutycycle_allow(d, now_ms, air, factor);
+}
+
+static u32 t20_comp_cmd(const u8 *pay, u32 plen, u8 *out, u32 out_cap) {
+    u8 fin[200];
+    fin[0] = COMP_FRAME_IN;
+    fin[1] = (u8)(plen & 0xFFu);
+    fin[2] = (u8)(plen >> 8);
+    memcpy(fin + 3u, pay, plen);
+    return mc_companion_handle_frame(t_node_c, fin, 3u + plen, out, out_cap);
+}
+
+static void test_sec20_issues_14_24(void) {
+    sec_begin("20. Issues #14-#24 Regression");
+    static ALIGN4 u8 pkt[PKT_STRUCT_SIZE];
+    static ALIGN4 u8 frame_in[128];
+    static ALIGN4 u8 frame_out[256];
+    u32 n;
+
+    init_nodes();
+    mc_cli_prefs_reset();
+    mc_cli_region_reset();
+    mc_stats_reset(t_node_r);
+    t_node_r[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1760000200u);
+
+    /* --- Issue #14: Reject unsupported BW / normalize shorthand BW --- */
+    rptr_cmd("set radio 869.618,62.5,8,5");
+    n = rptr_cmd("set radio 869.618,100,8,5");
+    expect_eq("#14: set radio rejects unsupported 100 kHz BW", t_resp, n, "Error, invalid radio params");
+    n = rptr_cmd("get radio");
+    expect_eq("#14: get radio unchanged after bad BW", t_resp, n, "> 869.618,62.5,8,5");
+    n = rptr_cmd("tempradio 869.618,100,8,5,5");
+    expect_eq("#14: tempradio rejects unsupported 100 kHz BW", t_resp, n, "Error, invalid params");
+    n = rptr_cmd("set radio 869.618,31.2,8,5");
+    expect_eq("#14: shorthand 31.2 kHz accepted", t_resp, n, "OK - reboot to apply");
+    expect_cond("#14: stored bw_hz normalized to exact 31250 Hz",
+                rd_le32(t_node_r + NODE_OFF_RADIO + RCFG_OFF_BW_HZ) == 31250u, "31250");
+    /* Flash load of legacy non-standard bw=100 snaps to effective chip BW */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    const char *rs_bw = "bw=100.0\n";
+    mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u, (const u8 *)rs_bw, (u32)strlen(rs_bw));
+    memset(t_node_aux, 0, sizeof(t_node_aux));
+    mc_repeater_load_mcrs_flash(t_node_aux, &k_con_fl, 0x00000u, g_con_scratch);
+    u32 snapped_bw = rd_le32(t_node_aux + NODE_OFF_RADIO + RCFG_OFF_BW_HZ);
+#if defined(ARCH_RV32)
+    expect_cond("#14: flash bw=100 snaps to LR2021 101563 Hz", snapped_bw == 101563u, "101563");
+#else
+    expect_cond("#14: flash bw=100 snaps to SX1262 125000 Hz", snapped_bw == 125000u, "125000");
+#endif
+    rptr_cmd("set radio 869.618,62.5,8,5");
+
+    /* --- Issue #15: RS zero flood limits block forwarding individually --- */
+    /* 15a: flood_max=0 blocks ALL flood forwarding */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    const char *rs_fm0 = "disable_fwd=0\nflood_max=0\n";
+    mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u, (const u8 *)rs_fm0, (u32)strlen(rs_fm0));
+    memset(t_node_aux, 0, sizeof(t_node_aux));
+    mc_ed25519_from_seed(SEED_R, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
+    mc_repeater_load_mcrs_flash(t_node_aux, &k_con_fl, 0x00000u, g_con_scratch);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD);
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 8u);
+    pkt[PKT_OFF_PAYLOAD] = 0x11u;
+    expect_cond("#15: RS flood_max=0 blocks 0-hop flood",
+                mc_mesh_route_rx(t_node_aux, pkt) != ROUTE_FORWARD_FLOOD, "blocked_fm0");
+
+    /* 15b: flood_max_unscoped=0 blocks unscoped & scope-0 flood, allows scoped flood */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    const char *rs_fmu0 = "disable_fwd=0\nflood_max=64\nflood_max_unscoped=0\n";
+    mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u, (const u8 *)rs_fmu0, (u32)strlen(rs_fmu0));
+    memset(t_node_aux, 0, sizeof(t_node_aux));
+    mc_ed25519_from_seed(SEED_R, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
+    mc_repeater_load_mcrs_flash(t_node_aux, &k_con_fl, 0x00000u, g_con_scratch);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD);
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 8u);
+    pkt[PKT_OFF_PAYLOAD] = 0x22u;
+    expect_cond("#15: RS flood_max_unscoped=0 blocks 0-hop unscoped flood",
+                mc_mesh_route_rx(t_node_aux, pkt) == ROUTE_LOCAL, "blocked_fmu0");
+    /* Verify save -> reload preserves flood_max_unscoped=0 */
+    mc_repeater_save_prefs(t_node_aux, &k_con_fl, 0x00000u, g_con_scratch);
+    memset(t_node_aux, 0, sizeof(t_node_aux));
+    mc_ed25519_from_seed(SEED_R, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
+    mc_repeater_load_mcrs_flash(t_node_aux, &k_con_fl, 0x00000u, g_con_scratch);
+    pkt[PKT_OFF_PAYLOAD] = 0x23u;
+    expect_cond("#15: flood_max_unscoped=0 persists across save/load",
+                mc_mesh_route_rx(t_node_aux, pkt) == ROUTE_LOCAL, "persist_fmu0");
+
+    /* 15c: flood_max_advert=0 blocks 0-hop ADVERT flood, allows normal flood */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    const char *rs_fma0 = "disable_fwd=0\nflood_max=64\nflood_max_advert=0\n";
+    mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u, (const u8 *)rs_fma0, (u32)strlen(rs_fma0));
+    memset(t_node_aux, 0, sizeof(t_node_aux));
+    mc_ed25519_from_seed(SEED_R, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
+    mc_repeater_load_mcrs_flash(t_node_aux, &k_con_fl, 0x00000u, g_con_scratch);
+    memset(pkt, 0, sizeof(pkt));
+    mc_advert_build_packet(t_node_c, pkt);
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD);
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    expect_cond("#15: RS flood_max_advert=0 blocks 0-hop advert flood",
+                mc_mesh_route_rx(t_node_aux, pkt) == ROUTE_LOCAL, "blocked_fma0");
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD);
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 8u);
+    pkt[PKT_OFF_PAYLOAD] = 0x33u;
+    expect_cond("#15: RS flood_max_advert=0 still forwards non-advert flood",
+                mc_mesh_route_rx(t_node_aux, pkt) == ROUTE_FORWARD_FLOOD, "allow_grp");
+
+    /* --- Issue #16: 3+ busy CAD attempts NEVER call radio_tx --- */
+    rptr_cmd("set cad on");
+    mc_txq_init(t_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    g_t19_cad_calls = 0u; g_t19_cad_busy_left = 100u;
+    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+    g_t20_duty_force_wait = 0u;
+    TestTxOps ops20 = { t20_duty_cb, t19_cad_cb, t19_tx_cb, NULL, NULL, t19_log_cb };
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD);
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 12u);
+    mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0x06u, NULL);
+    for (u32 tm = 1000u; tm <= 10000u; tm += 300u) {
+        mc_txq_poll(t_txq, t_node_r, tm, t_duty, &ops20);
+    }
+    expect_cond("#16: repeated busy CAD never invokes radio_tx",
+                g_t19_cad_calls >= 3u && g_t19_tx_calls == 0u && g_rptr_txq_len == 0u, "no_tx_on_busy_cad");
+
+    /* --- Issue #17: Duty-cycle receives actual per-packet airtime (not constant 80ms) --- */
+    rptr_cmd("set cad off");
+    mc_txq_init(t_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u; g_t20_duty_force_wait = 0u;
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD);
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 10u);
+    mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0x02u, NULL);
+    g_t20_last_air = 0u;
+    mc_txq_poll(t_txq, t_node_r, 1000u, t_duty, &ops20);
+    u32 air_short = g_t20_last_air;
+    u32 exp_short = mc_radio_airtime_ms(t_node_r + NODE_OFF_RADIO, 12u);
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 120u);
+    mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 20000u, 0u, 0x02u, NULL);
+    g_t20_last_air = 0u;
+    mc_txq_poll(t_txq, t_node_r, 20000u, t_duty, &ops20);
+    u32 air_long = g_t20_last_air;
+    u32 exp_long = mc_radio_airtime_ms(t_node_r + NODE_OFF_RADIO, 122u);
+    expect_cond("#17: duty airtime matches packet length (short != long, != 80ms)",
+                air_short == exp_short && air_long == exp_long && air_long > air_short && air_long != 80u,
+                "exact_airtime");
+
+    /* --- Issue #18: Companion GET_STATS returns live radio metrics & direct counters --- */
+    mc_stats_reset(t_node_c);
+    mc_stats_set_noise_floor(-107);
+    mc_stats_note_rx_radio(-64, 24, 1500u); /* -64 dBm, +6.0 dB SNR, 1.5s RX */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 16u);
+    pkt[PKT_OFF_PAYLOAD] = 0x77u;
+    mc_mesh_route_rx(t_node_c, pkt);
+    mc_stats_note_tx_packet(pkt, 2200u);
+    wr_le32(t_node_c + NODE_OFF_TX_COUNT, rd_le32(t_node_c + NODE_OFF_TX_COUNT) + 1u);
+
+    frame_in[0] = CMD_GET_STATS; frame_in[1] = 1u; /* Radio stats */
+    n = t20_comp_cmd(frame_in, 2u, frame_out, sizeof(frame_out));
+    expect_cond("#18: Companion GET_STATS(radio) returns live NF/RSSI/SNR/airtime",
+                n >= 17u && frame_out[3] == RESP_CODE_STATS && frame_out[4] == 1u &&
+                (i16)rd_le16(frame_out + 5u) == -107 &&
+                (i8)frame_out[7] == -64 && (i8)frame_out[8] == 24 &&
+                rd_le32(frame_out + 9u) == 2u && rd_le32(frame_out + 13u) == 1u, "live_radio_stats");
+
+    frame_in[0] = CMD_GET_STATS; frame_in[1] = 2u; /* Packet stats */
+    n = t20_comp_cmd(frame_in, 2u, frame_out, sizeof(frame_out));
+    expect_cond("#18: Companion GET_STATS(packets) separates direct vs flood",
+                n >= 33u && frame_out[3] == RESP_CODE_STATS && frame_out[4] == 2u &&
+                rd_le32(frame_out + 13u) == 0u && /* sent_flood == 0 */
+                rd_le32(frame_out + 17u) == 1u && /* sent_direct == 1 */
+                rd_le32(frame_out + 21u) == 0u && /* recv_flood == 0 */
+                rd_le32(frame_out + 25u) == 1u,   /* recv_direct == 1 */
+                "direct_vs_flood");
+
+    /* --- Issue #19: Companion duty-cycle block prevents radio_tx_hw --- */
+    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+    g_t20_duty_force_wait = 750u;
+    u32 wait_out = 0u;
+    u32 tx_before = rd_le32(t_node_c + NODE_OFF_TX_COUNT);
+    u32 cst = mc_comp_tx_exec(t_node_c, pkt, 5000u, t_duty, 1u, &ops20, &wait_out);
+    expect_cond("#19: duty-cycle denial defers TX without calling radio_tx",
+                cst == 1u && wait_out == 750u && g_t19_tx_calls == 0u &&
+                rd_le32(t_node_c + NODE_OFF_TX_COUNT) == tx_before, "duty_blocks_tx");
+
+    /* --- Issue #20: Companion failed radio_tx does NOT increment tx_count --- */
+    g_t20_duty_force_wait = 0u;
+    memset(t_duty, 0, sizeof(t_duty));
+    g_t19_tx_calls = 0u; g_t19_tx_rc = 2u; /* fail */
+    cst = mc_comp_tx_exec(t_node_c, pkt, 10000u, t_duty, 1u, &ops20, &wait_out);
+    expect_cond("#20: failed radio_tx leaves tx_count unchanged",
+                cst == 2u && g_t19_tx_calls == 1u &&
+                rd_le32(t_node_c + NODE_OFF_TX_COUNT) == tx_before, "fail_no_tx_inc");
+    g_t19_tx_rc = 0u; /* succeed */
+    cst = mc_comp_tx_exec(t_node_c, pkt, 20000u, t_duty, 1u, &ops20, &wait_out);
+    expect_cond("#20: successful radio_tx increments tx_count by 1",
+                cst == 0u && rd_le32(t_node_c + NODE_OFF_TX_COUNT) == tx_before + 1u, "ok_tx_inc");
+
+    /* --- Issue #21: Companion CMD_SEND_TXT_MSG computes dynamic ACK timeout --- */
+    /* Add peer contact with 0-hop direct path, then update to 4-hop direct path */
+    wr_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ, 869618000u);
+    wr_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_BW_HZ, 62500u);
+    t_node_c[NODE_OFF_RADIO + RCFG_OFF_SF] = 8u;
+    t_node_c[NODE_OFF_RADIO + RCFG_OFF_CR] = 5u;
+    g_comp_contact_cnt = 0u;
+    u8 addc[105];
+    memset(addc, 0, sizeof(addc));
+    addc[0] = CMD_ADD_UPDATE_CONTACT;
+    memcpy(addc + 1u, t_node_r + NODE_OFF_PUB_KEY, 32u);
+    addc[33] = MC_ADV_TYPE_CHAT;
+    addc[35] = 0u; /* 0-hop direct */
+    memcpy(addc + 100u, "Peer", 5u);
+    t20_comp_cmd(addc, 105u, frame_out, sizeof(frame_out));
+
+    u8 sendm[32];
+    memset(sendm, 0, sizeof(sendm));
+    sendm[0] = CMD_SEND_TXT_MSG;
+    sendm[1] = 0u; /* plain txt */
+    sendm[2] = 0u; /* attempt 0 */
+    wr_le32(sendm + 3u, 1760000300u);
+    memcpy(sendm + 7u, t_node_r + NODE_OFF_PUB_KEY, 6u);
+    memcpy(sendm + 13u, "Hello!", 6u);
+    n = t20_comp_cmd(sendm, 19u, frame_out, sizeof(frame_out));
+    u32 to_0hop = (n >= 13u && frame_out[3] == RESP_CODE_SENT) ? rd_le32(frame_out + 9u) : 0u;
+
+    /* Update same contact to 4-hop direct path */
+    addc[35] = 4u;
+    addc[36] = 0x11u; addc[37] = 0x22u; addc[38] = 0x33u; addc[39] = 0x44u;
+    t20_comp_cmd(addc, 105u, frame_out, sizeof(frame_out));
+    wr_le32(sendm + 3u, 1760000301u);
+    n = t20_comp_cmd(sendm, 19u, frame_out, sizeof(frame_out));
+    u32 to_4hop = (n >= 13u && frame_out[3] == RESP_CODE_SENT) ? rd_le32(frame_out + 9u) : 0u;
+
+    /* Update same contact to flood (OUT_PATH_UNKNOWN = 0xFF) */
+    addc[35] = 0xFFu;
+    t20_comp_cmd(addc, 105u, frame_out, sizeof(frame_out));
+    wr_le32(sendm + 3u, 1760000302u);
+    n = t20_comp_cmd(sendm, 19u, frame_out, sizeof(frame_out));
+    u32 to_flood = (n >= 13u && frame_out[3] == RESP_CODE_SENT) ? rd_le32(frame_out + 9u) : 0u;
+    expect_cond("#21: ACK timeout scales with hops & route (0-hop < 4-hop, not fixed 5000ms)",
+                to_0hop > 500u && to_0hop != 5000u && to_4hop > to_0hop * 3u && to_flood > to_0hop,
+                "dynamic_ack_timeout");
+
+    /* --- Issue #22: SNTP server pool rotation + consistent get mqtt.status --- */
+    u32 ip0 = mc_wifi_rt_pick_sntp_ip(0u);
+    u32 ip1 = mc_wifi_rt_pick_sntp_ip(1u);
+    u32 ip2 = mc_wifi_rt_pick_sntp_ip(2u);
+    u32 ip3 = mc_wifi_rt_pick_sntp_ip(3u);
+    expect_cond("#22: SNTP pool rotates across 4 distinct servers (RU + global)",
+                ip0 != ip1 && ip1 != ip2 && ip2 != ip3 && ip0 != ip3 && ip3 == 0x0023EFD8u,
+                "sntp_rotation");
+    n = rptr_cmd("get mqtt.status");
+    expect_cond("#22: get mqtt.status includes wifi/ntp/iata/ommesh/pub",
+                t_strfind((const char *)t_resp, n, "wifi:") >= 0 &&
+                t_strfind((const char *)t_resp, n, "ntp:") >= 0 &&
+                t_strfind((const char *)t_resp, n, "ommesh:") >= 0 &&
+                t_strfind((const char *)t_resp, n, "pub=") >= 0, "mqtt_status_fmt");
+
+    /* --- Issues #23 & #24: radio.fem.rxgain live toggle on T096 & Heltec V4.3, rejected on V4.2 --- */
+    t_node_r[NODE_OFF_BOARD_ID] = BOARD_T096;
+    g_fem_lna_en = 1u;
+    u32 fc0 = mock_fem_calls;
+    n = rptr_cmd("set radio.fem.rxgain off");
+    expect_eq("#24: T096 set radio.fem.rxgain off OK", t_resp, n, "OK - LoRa FEM RX gain off");
+    expect_cond("#24: T096 updates g_fem_lna_en=0 & calls hal_radio_fem_mode(1) live",
+                g_fem_lna_en == 0u && mock_fem_calls == fc0 + 1u, "live_off");
+    n = rptr_cmd("set radio.fem.rxgain on");
+    expect_eq("#24: T096 set radio.fem.rxgain on OK", t_resp, n, "OK - LoRa FEM RX gain on");
+    expect_cond("#24: T096 updates g_fem_lna_en=1 & calls hal_radio_fem_mode(1) live",
+                g_fem_lna_en == 1u && mock_fem_calls == fc0 + 2u, "live_on");
+
+    t_node_r[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+    g_fem_kind = 1u; /* V4.3 KCT8103L */
+    n = rptr_cmd("set radio.fem.rxgain off");
+    expect_eq("#23: V4.3 (KCT8103L) set radio.fem.rxgain off OK", t_resp, n, "OK - LoRa FEM RX gain off");
+    expect_cond("#23: V4.3 updates g_fem_lna_en=0 & applies FEM RX mode",
+                g_fem_lna_en == 0u && mock_fem_calls == fc0 + 3u, "v43_live_off");
+    g_fem_kind = 0u; /* V4.2 GC1109 (no switchable RX LNA) */
+    n = rptr_cmd("set radio.fem.rxgain on");
+    expect_eq("#23: V4.2 (GC1109) rejects set radio.fem.rxgain", t_resp, n, "Error: unsupported");
+    n = rptr_cmd("get radio.fem.rxgain");
+    expect_eq("#23: V4.2 (GC1109) rejects get radio.fem.rxgain", t_resp, n, "Error: unsupported");
+    g_fem_kind = 1u;
+    g_fem_lna_en = 1u;
+
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -2343,6 +2664,7 @@ void test_main(void) {
     test_sec17_persistence();
     test_sec18_runtime();
     test_sec19_issues_regression();
+    test_sec20_issues_14_24();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

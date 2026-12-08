@@ -13,6 +13,7 @@ extern void mc_timeserve_set_enabled(NodeState *node, u32 en) __attribute__((wea
 extern void mc_timeserve_set_beacons(u32 en) __attribute__((weak));
 extern void mc_timeserve_set_server(const u8 *host, u32 len) __attribute__((weak));
 extern u32  mc_acl_add(const u8 *pub6, u8 perm) __attribute__((weak));
+extern u32  g_fem_lna_en __attribute__((weak));
 
 OtaPolicy g_rptr_ota_policy;
 u8  g_rptr_ota_roots[128];
@@ -230,7 +231,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 if (f >= 150000000u && f <= 2500000000u) node->radio.freq_hz = f;
             } else if ((v = match_pfx(cur, "bw=")) != NULL) {
                 u32 bw = parse_scaled(v, 1000u);
-                if (bw >= 7000u && bw <= 500000u) node->radio.bw_hz = bw;
+                if (bw >= 7000u && bw <= 500000u) node->radio.bw_hz = mc_radio_snap_bw_hz(bw);
             } else if ((v = match_pfx(cur, "sf=")) != NULL) {
                 u32 sf = parse_scaled(v, 1u);
                 if (sf >= 5u && sf <= 12u) {
@@ -249,7 +250,10 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 if (rg) node->radio.flags |= 1u;
                 else    node->radio.flags &= (u8)~1u;
             } else if ((v = match_pfx(cur, "fem_rxgain=")) != NULL) {
-                cp->fem_rxgain = parse_scaled(v, 1u) ? 1u : 0u;
+                u32 g = parse_scaled(v, 1u) ? 1u : 0u;
+                cp->fem_rxgain = (u8)g;
+                u32 *lna = (u32 *)mc_weak_ptr((void *)&g_fem_lna_en);
+                if (lna) *lna = g;
             } else if ((v = match_pfx(cur, "fem_txgain=")) != NULL) {
                 cp->fem_txgain = parse_scaled(v, 1u) ? 1u : 0u;
             } else if ((v = match_pfx(cur, "disable_fwd=")) != NULL) {
@@ -277,13 +281,22 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 }
             } else if ((v = match_pfx(cur, "flood_max=")) != NULL) {
                 u32 fm = parse_scaled(v, 1u);
-                if (fm <= 64u) node->max_hops = (u8)fm;
+                if (fm <= 64u) {
+                    node->max_hops = (u8)fm;
+                    node->flags |= NODE_FLAG_FLOOD_MAX_SET;
+                }
             } else if ((v = match_pfx(cur, "flood_max_unscoped=")) != NULL) {
                 u32 fmu = parse_scaled(v, 1u);
-                if (fmu <= 64u) node->flood_max_unscoped = (u8)fmu;
+                if (fmu <= 64u) {
+                    node->flood_max_unscoped = (u8)fmu;
+                    node->flags |= NODE_FLAG_FLOOD_UNSCOPED_SET;
+                }
             } else if ((v = match_pfx(cur, "flood_max_advert=")) != NULL) {
                 u32 fma = parse_scaled(v, 1u);
-                if (fma <= 64u) node->flood_max_advert = (u8)fma;
+                if (fma <= 64u) {
+                    node->flood_max_advert = (u8)fma;
+                    node->flags |= NODE_FLAG_FLOOD_ADVERT_SET;
+                }
             } else if ((v = match_pfx(cur, "allow_read_only=")) != NULL) {
                 cp->allow_read_only = parse_scaled(v, 1u) ? 1u : 0u;
             } else if ((v = match_pfx(cur, "loop_detect=")) != NULL) {
@@ -593,9 +606,17 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     kv_fixed(scratch_4k, cap, &pos, "af", cp->af_x1000, 1000u);
     if (node->seen_size >= RPTR_SEEN_MIN) kv_u32(scratch_4k, cap, &pos, "seen_size", node->seen_size);
     kv_u32(scratch_4k, cap, &pos, "flood_ttl", node->flood_ttl);
-    kv_u32(scratch_4k, cap, &pos, "flood_max", node->max_hops);
-    kv_u32(scratch_4k, cap, &pos, "flood_max_unscoped", node->flood_max_unscoped);
-    kv_u32(scratch_4k, cap, &pos, "flood_max_advert", node->flood_max_advert);
+    {
+        u32 fm_save = ((node->flags & NODE_FLAG_FLOOD_MAX_SET) != 0u || node->max_hops != 0u)
+                      ? (u32)node->max_hops : (u32)RPTR_MAX_FLOOD_HOPS;
+        kv_u32(scratch_4k, cap, &pos, "flood_max", fm_save);
+    }
+    if ((node->flags & NODE_FLAG_FLOOD_UNSCOPED_SET) != 0u || node->flood_max_unscoped != 0u) {
+        kv_u32(scratch_4k, cap, &pos, "flood_max_unscoped", node->flood_max_unscoped);
+    }
+    if ((node->flags & NODE_FLAG_FLOOD_ADVERT_SET) != 0u || node->flood_max_advert != 0u) {
+        kv_u32(scratch_4k, cap, &pos, "flood_max_advert", node->flood_max_advert);
+    }
     kv_u32(scratch_4k, cap, &pos, "allow_read_only", cp->allow_read_only);
     kv_u32(scratch_4k, cap, &pos, "loop_detect", cp->loop_detect);
     kv_u32(scratch_4k, cap, &pos, "advert_interval", cp->advert_interval_2m);

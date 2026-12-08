@@ -173,6 +173,9 @@ void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
 /* Radio math */
 u32 mc_radio_airtime_ms(const RadioParams *cfg, u32 pkt_len);
 u8  mc_radio_dynamic_cr(const RadioParams *cfg, i8 snr_x4);
+u32 mc_radio_match_bw_hz(u32 bw_hz);
+u32 mc_radio_snap_bw_hz(u32 bw_hz);
+u32 mc_radio_est_timeout_ms(const RadioParams *cfg, const Packet *pkt);
 
 /* Packet wire codec, hash & seen filter */
 u32  mc_packet_parse(const u8 *raw, u32 raw_len, Packet *pkt);
@@ -516,6 +519,10 @@ u32  mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,
                     void (*log_write)(const u8 *buf, u32 len));
 u32  mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                  const McTxOps *ops);
+/* Companion TX executor: enforces duty cycle (#19), CAD, and counts tx_count only on rc==0 (#20).
+ * Returns: 0 = TX OK, 1 = deferred (duty cycle or CAD busy; *out_wait_ms set), 2 = radio/encode error. */
+u32  mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
+                     u32 af, const McTxOps *ops, u32 *out_wait_ms);
 
 void mc_rptr_log_rx(void (*log_write)(const u8 *buf, u32 len),
                     const Packet *pkt, u32 raw_len, i16 rssi_dbm);

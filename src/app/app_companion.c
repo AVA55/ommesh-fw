@@ -264,11 +264,14 @@ static u8      g_flood_guard[912] __attribute__((aligned(4)));
 static u8      g_log_st[32]  __attribute__((aligned(4)));
 static u8      g_gps_st[48]  __attribute__((aligned(4)));
 static u8      g_telem_buf[128] __attribute__((aligned(4)));
+static u8      g_duty_st[24] __attribute__((aligned(4)));
+static u32     g_comp_af = 1u;
+static u32     g_comp_tx_retry_at_ms;
+static u8      g_comp_tx_retries;
 
 #if defined(ARCH_ARM)
 static u8      g_ui_fb[1024] __attribute__((aligned(4)));
 static u8      g_rtbl[136]   __attribute__((aligned(4)));
-static u8      g_duty_st[16] __attribute__((aligned(4)));
 static u8      g_nf_st[16]   __attribute__((aligned(4)));
 static u8      g_ui_btn[16]  __attribute__((aligned(4)));
 static u8      g_ui_st[24]   __attribute__((aligned(4)));
@@ -276,7 +279,6 @@ static u32     g_last_batt_ms;
 static u32     g_trial_boot;
 static u32     g_comp_reply_link; /* 0 = USB serial, 1 = BLE NUS */
 static u32     g_comp_msg_lit;
-static u32     g_comp_af = 1u;
 #elif defined(ARCH_RV32)
 static u8      g_ota_sess[1872]   __attribute__((aligned(4)));
 static u8      g_fw_st[16]        __attribute__((aligned(4)));
@@ -392,52 +394,81 @@ static void comp_set_ota_src(const char *s) {
 }
 
 /* ============================================================================
- * Radio TX Helpers
+ * Radio TX Helpers (Issues #19 & #20: duty-cycle enforcement & rc==0 tx_count)
  * ============================================================================ */
-static void comp_tx_packet(const Packet *pkt) {
-    i32 n = mc_packet_encode(pkt, g_radio_buf);
-    if (n <= 0) return;
-    u32 len = (u32)n;
-    u32 air = mc_radio_airtime_ms(&g_node_state.radio, len);
-
-#if defined(ARCH_ARM)
-    mc_radio_dynamic_cr(&g_node_state.radio, g_node_state.neighbors[0].snr);
-    air = mc_radio_airtime_ms(&g_node_state.radio, len);
-    mc_dutycycle_allow(g_duty_st, hal_millis(), air, g_comp_af);
-
-    app_led_set(1u);
-    for (u32 tries = 3u; tries > 0u; tries--) {
-        if (sx1262_cad() == 0u) break;
-        hal_delay_ms(20u);
-    }
-    if (radio_tx_hw(g_radio_buf, len) == 0u) {
-        g_node_state.tx_count++;
-        mc_stats_note_tx_packet(pkt, air);
-    } else {
-        mc_stats_note_err_event();
-    }
-    radio_set_rx_hw();
-    app_led_set(0u);
-#else
-    app_led_set(1u);
-    u32 rc = radio_tx_hw(g_radio_buf, len);
-    if (rc == 0u) {
-        g_node_state.tx_count++;
-        mc_stats_note_tx_packet(pkt, air);
-    } else {
-        mc_stats_note_err_event();
-    }
-    app_led_set(0u);
+static u32 comp_tx_cad_cb(void) {
 #if defined(ARCH_RV32)
+    return lr2021_cad();
+#else
+    return sx1262_cad();
+#endif
+}
+
+static u32 comp_tx_send_cb(const u8 *buf, u32 len) {
+    return radio_tx_hw(buf, len);
+}
+
+static void comp_tx_rx_cb(void) {
     radio_set_rx_hw();
+}
+
+static void comp_tx_led_cb(u32 on) {
+    app_led_set(on);
+}
+
+static const McTxOps g_comp_tx_ops = {
+    mc_dutycycle_allow,
+    comp_tx_cad_cb,
+    comp_tx_send_cb,
+    comp_tx_rx_cb,
+    comp_tx_led_cb,
+    NULL,
+};
+
+static u32 comp_tx_try(const Packet *pkt, u32 *out_wait_ms) {
+#if defined(ARCH_ARM)
+    if (g_cli_prefs.dyncr) {
+        mc_radio_dynamic_cr(&g_node_state.radio, g_node_state.neighbors[0].snr);
+    }
 #endif
-#endif
+    return mc_comp_tx_exec(&g_node_state, pkt, hal_millis(), g_duty_st, g_comp_af,
+                           &g_comp_tx_ops, out_wait_ms);
+}
+
+static void comp_tx_packet(const Packet *pkt) {
+    u32 wait_ms = 0u;
+    u32 st = comp_tx_try(pkt, &wait_ms);
+    if (st == 1u) {
+        if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u) {
+            if (pkt != &g_comp_tx_pkt) g_comp_tx_pkt = *pkt;
+            g_node_state.flags |= NODE_FLAG_TX_PENDING;
+            g_comp_tx_retry_at_ms = hal_millis() + (wait_ms ? wait_ms : 40u);
+            g_comp_tx_retries = 1u;
+        } else {
+            mc_stats_note_err_event();
+        }
+    }
 }
 
 static void comp_flush_pending_tx(void) {
     if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u) return;
+    u32 now_ms = hal_millis();
+    if (g_comp_tx_retry_at_ms != 0u && (i32)(now_ms - g_comp_tx_retry_at_ms) < 0) {
+        return;
+    }
+    u32 wait_ms = 0u;
+    u32 st = comp_tx_try(&g_comp_tx_pkt, &wait_ms);
+    if (st == 1u && g_comp_tx_retries < 25u) {
+        g_comp_tx_retries++;
+        g_comp_tx_retry_at_ms = now_ms + (wait_ms ? wait_ms : 40u);
+        return;
+    }
+    if (st == 1u) {
+        mc_stats_note_err_event();
+    }
     g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_TX_PENDING);
-    comp_tx_packet(&g_comp_tx_pkt);
+    g_comp_tx_retry_at_ms = 0u;
+    g_comp_tx_retries = 0u;
 }
 
 static void comp_send_advert(void) {

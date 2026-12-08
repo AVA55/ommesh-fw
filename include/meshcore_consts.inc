@@ -347,16 +347,19 @@
 .equ CTL_TYPE_NODE_DISCOVER_REQ,  0x80
 .equ CTL_TYPE_NODE_DISCOVER_RESP, 0x90
 
-.equ NODE_FLAG_LED_OFF,         0x0008
-.equ NODE_FLAG_HASH_MODE_SHIFT, 4       /* bits 4..5: path.hash.mode (0=1B, 1=2B, 2=3B hop hash) */
-.equ NODE_FLAG_HASH_MODE_MASK,  0x0030
-.equ NODE_FLAG_ADVERT,          0x0100
-.equ NODE_FLAG_REBOOT,          0x0200
-.equ NODE_FLAG_RADIO_DIRTY,     0x0400
-.equ NODE_FLAG_TX_PENDING,      0x0800
-.equ NODE_FLAG_ADVERT_FLOOD,    0x1000
-.equ NODE_FLAG_POWEROFF,        0x2000
-.equ NODE_FLAG_ADVERT_ZEROHOP,  0x4000
+.equ NODE_FLAG_LED_OFF,           0x0008
+.equ NODE_FLAG_HASH_MODE_SHIFT,   4       /* bits 4..5: path.hash.mode (0=1B, 1=2B, 2=3B hop hash) */
+.equ NODE_FLAG_HASH_MODE_MASK,    0x0030
+.equ NODE_FLAG_FLOOD_MAX_SET,     0x0040  /* max_hops explicitly configured (0 = block all flood) */
+.equ NODE_FLAG_FLOOD_UNSCOPED_SET, 0x0080 /* flood_max_unscoped explicitly configured (0 = block) */
+.equ NODE_FLAG_ADVERT,            0x0100
+.equ NODE_FLAG_REBOOT,            0x0200
+.equ NODE_FLAG_RADIO_DIRTY,       0x0400
+.equ NODE_FLAG_TX_PENDING,        0x0800
+.equ NODE_FLAG_ADVERT_FLOOD,      0x1000
+.equ NODE_FLAG_POWEROFF,          0x2000
+.equ NODE_FLAG_ADVERT_ZEROHOP,    0x4000
+.equ NODE_FLAG_FLOOD_ADVERT_SET,  0x8000  /* flood_max_advert explicitly configured (0 = block) */
 
 /* --- SX1262 Opcodes & Registers --- */
 .equ SX1262_CMD_SET_SLEEP,              0x84

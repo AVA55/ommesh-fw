@@ -166,7 +166,7 @@ u32 mc_net_build_dhcp(NetState *net, u32 msg_type, u8 *eth_out) {
                             dhcp, sizeof(dhcp), eth_out);
 }
 
-u32 mc_net_build_dns(NetState *net, const u8 *host, u32 host_len, u8 *eth_out) {
+u32 mc_net_build_dns_to(NetState *net, u32 dns_ip_nbo, const u8 *host, u32 host_len, u8 *eth_out) {
     u8 dns[128];
     memset(dns, 0, sizeof(dns));
     net->dns_xid++;
@@ -191,9 +191,18 @@ u32 mc_net_build_dns(NetState *net, const u8 *host, u32 host_len, u8 *eth_out) {
     *wptr++ = 0u; *wptr++ = 1u; /* QTYPE = A */
     *wptr++ = 0u; *wptr++ = 1u; /* QCLASS = IN */
 
+    u32 dst_dns = dns_ip_nbo;
+    if (dst_dns == 0u) dst_dns = net->dns;
+    if (dst_dns == 0u) dst_dns = net->gw;
+    if (dst_dns == 0u) dst_dns = 0x08080808u;
+
     net->dns_status = 1u;
-    return mc_net_build_udp(net, 0, net->dns, 53001u, (u32)UDP_PORT_DNS,
+    return mc_net_build_udp(net, 0, dst_dns, 53001u, (u32)UDP_PORT_DNS,
                             dns, (u32)(wptr - dns), eth_out);
+}
+
+u32 mc_net_build_dns(NetState *net, const u8 *host, u32 host_len, u8 *eth_out) {
+    return mc_net_build_dns_to(net, net->dns, host, host_len, eth_out);
 }
 
 u32 mc_net_build_sntp(NetState *net, u32 server_ip_nbo, u8 *eth_out) {
@@ -336,11 +345,30 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
             if (len < 42u + 28u || mc_rd_be16(eth + 42u) != net->dns_xid) return 0;
             if (mc_rd_be16(eth + 48u) == 0u) return 0;
             const u8 *p = eth + 54u, *end = eth + len;
-            while (p < end && *p != 0u) p += 1u + *p;
-            p += 5u;
+            while (p < end && *p != 0u) {
+                if ((*p & 0xC0u) == 0xC0u) { p += 2u; goto dns_q_done; }
+                p += 1u + *p;
+            }
+            if (p >= end) return 0;
+            p++;
+        dns_q_done:
+            p += 4u; /* QTYPE + QCLASS */
             while (p + 12u <= end) {
-                if ((*p & 0xC0u) != 0xC0u) return 0;
-                p += 2u;
+                /* Skip RR NAME: compressed pointer (0xC0xx) or uncompressed label chain */
+                while (p < end) {
+                    if ((*p & 0xC0u) == 0xC0u) {
+                        if (p + 2u > end) return 0;
+                        p += 2u;
+                        break;
+                    }
+                    if (*p == 0u) {
+                        p++;
+                        break;
+                    }
+                    u32 lab = (u32)*p + 1u;
+                    if (p + lab > end) return 0;
+                    p += lab;
+                }
                 if (p + 10u > end) return 0;
                 u16 rtype = mc_rd_be16(p + 0u);
                 u16 rlen  = mc_rd_be16(p + 8u);
@@ -349,6 +377,7 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
                     net->dns_status = 2u;
                     return 3;
                 }
+                if (p + 10u + rlen > end) return 0;
                 p += 10u + rlen;
             }
             return 0;
@@ -356,7 +385,9 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
 
         if (sport == (u16)UDP_PORT_SNTP) {
             if (len < 42u + 48u) return 0;
-            net->sntp_epoch  = mc_rd_be32(eth + 82u) - (u32)SNTP_EPOCH_OFFSET;
+            u32 ntp_sec = mc_rd_be32(eth + 82u);
+            if (ntp_sec <= (u32)SNTP_EPOCH_OFFSET) return 0;
+            net->sntp_epoch  = ntp_sec - (u32)SNTP_EPOCH_OFFSET;
             net->sntp_status = 1u;
             return 3;
         }

@@ -265,7 +265,10 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
     u32 hash_count = path_len & MC_PATH_HASH_COUNT_MASK;
 
     u32 max_hops = node->max_hops;
-    if (max_hops == 0u || max_hops > RPTR_MAX_FLOOD_HOPS) {
+    if ((node->flags & NODE_FLAG_FLOOD_MAX_SET) == 0u && max_hops == 0u) {
+        max_hops = RPTR_MAX_FLOOD_HOPS;
+    }
+    if (max_hops > RPTR_MAX_FLOOD_HOPS) {
         max_hops = RPTR_MAX_FLOOD_HOPS;
     }
     if (hash_count >= max_hops || hash_count >= RPTR_MAX_FLOOD_HOPS) {
@@ -273,15 +276,16 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
         return ROUTE_DROP;
     }
 
-    /* v1.19 (#3682): Scope 0 rule */
-    if (node->flood_max_unscoped != 0u) {
+    /* v1.19 (#3682) & RS parity (#15): Scope 0 rule (explicit 0 blocks unscoped flood) */
+    if ((node->flags & NODE_FLAG_FLOOD_UNSCOPED_SET) != 0u || node->flood_max_unscoped != 0u) {
         if (route == MC_ROUTE_FLOOD || (route == MC_ROUTE_TRANSPORT_FLOOD && pkt->tc0 == 0u)) {
             if (hash_count >= node->flood_max_unscoped) {
                 return ROUTE_LOCAL;
             }
         }
     }
-    if (ptype == MC_PT_ADVERT && node->flood_max_advert != 0u) {
+    if (ptype == MC_PT_ADVERT &&
+        ((node->flags & NODE_FLAG_FLOOD_ADVERT_SET) != 0u || node->flood_max_advert != 0u)) {
         if (hash_count >= node->flood_max_advert) {
             return ROUTE_LOCAL;
         }

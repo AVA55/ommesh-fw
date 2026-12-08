@@ -76,10 +76,12 @@ spim_tx_bounce:
     .align 2
 spim_rx_dummy:
     .space 264
+
+    .data
     .align 2
     .global g_fem_lna_en
 g_fem_lna_en:
-    .word 0
+    .word 1
 
     .text
 

@@ -552,13 +552,7 @@ static void rep_send_advert(u32 force_direct) {
     if (force_direct) {
         g_pkt.header = (u8)((g_pkt.header & (u8)~MC_PH_ROUTE_MASK) | MC_ROUTE_DIRECT);
     }
-#if defined(ARCH_ARM)
     rep_tx_packet_raw(&g_pkt, 1u, 1u);
-#elif defined(ARCH_RV32)
-    rep_tx_packet_raw(&g_pkt, 0u, 0u);
-#else
-    rep_tx_packet_raw(&g_pkt, 1u, 0u);
-#endif
 }
 
 /* ============================================================================
@@ -1318,21 +1312,19 @@ static void rep_poll_radio_rx(u32 now_ms) {
         if (g_ack_pkt.payload_len != 0u) {
 #if defined(ARCH_ARM)
             hal_delay_ms(200u);
-            rep_tx_packet_raw(&g_ack_pkt, 1u, 1u);
 #else
             if (g_esp_sim_flash_ptr == 0u) hal_delay_ms(150u);
-            rep_tx_packet_raw(&g_ack_pkt, 0u, 0u);
 #endif
+            rep_tx_packet_raw(&g_ack_pkt, 1u, 1u);
             g_ack_pkt.payload_len = 0u;
         }
         if (g_reply_pkt.payload_len != 0u) {
 #if defined(ARCH_ARM)
             hal_delay_ms(300u);
-            rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);
 #else
             if (g_esp_sim_flash_ptr == 0u) hal_delay_ms(200u);
-            rep_tx_packet_raw(&g_reply_pkt, 0u, 0u);
 #endif
+            rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);
             g_reply_pkt.payload_len = 0u;
 #if !defined(ARCH_ARM)
 #if defined(ARCH_XTENSA)
@@ -1990,11 +1982,7 @@ void app_main(void) {
 
         /* Autonomous Mesh Firmware Puller (local Wi-Fi FwStore + LoRa 0x1C/0x1D) */
         if (mc_fwpull_poll(&g_node_state, g_ota_sess, now_ms, &g_reply_pkt) != 0u) {
-#if defined(ARCH_ARM)
             rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);
-#else
-            rep_tx_packet_raw(&g_reply_pkt, 0u, 0u);
-#endif
         }
 
         /* Pending TimeSync / TimeServe outbound TX */
@@ -2015,11 +2003,7 @@ void app_main(void) {
                 }
             }
             if (send_ts && ts_pkt) {
-#if defined(ARCH_ARM)
                 rep_tx_packet_raw(ts_pkt, 1u, 1u);
-#else
-                rep_tx_packet_raw(ts_pkt, 0u, 0u);
-#endif
             }
         }
 
@@ -2045,11 +2029,7 @@ void app_main(void) {
             u32 tag = now_ms ^ (g_node_state.rtc_sec * 2654435761u);
             if (tag == 0u) tag = 1u;
             if (mc_cli_build_discover_pkt(&g_node_state, tag, &disc_pkt)) {
-#if defined(ARCH_ARM)
                 rep_tx_packet_raw(&disc_pkt, 1u, 1u);
-#else
-                rep_tx_packet_raw(&disc_pkt, 0u, 0u);
-#endif
             }
         }
 

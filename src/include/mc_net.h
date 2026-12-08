@@ -155,6 +155,7 @@ u32       mc_net_build_udp(NetState *net, const u8 *dst_mac, u32 dst_ip,
                            u32 sport, u32 dport, const u8 *pay, u32 plen, u8 *eth_out);
 u32       mc_net_build_dhcp(NetState *net, u32 msg_type, u8 *eth_out);
 u32       mc_net_build_dns(NetState *net, const u8 *host, u32 host_len, u8 *eth_out);
+u32       mc_net_build_dns_to(NetState *net, u32 dns_ip_nbo, const u8 *host, u32 host_len, u8 *eth_out);
 u32       mc_net_build_sntp(NetState *net, u32 server_ip_nbo, u8 *eth_out);
 i32       mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
                         u8 *tx_out, u32 *tx_len_out, u8 *app_out, u32 *app_len_out, u32 *app_sock_out);
@@ -277,6 +278,8 @@ i32  mc_wifi_rt_send_espnow(const u8 *pkt_wire, u32 pkt_len);
 i32  mc_wifi_rt_poll(u32 now_ms);
 u32  mc_wifi_rt_get_ip(void);
 u32  mc_wifi_rt_get_state(void);
+void mc_wifi_rt_get_mqtt_info(u32 out5[5]);
+u32  mc_wifi_rt_pick_sntp_ip(u32 attempt);
 void mc_wifi_rt_set_node(void *node);
 u32  mc_wifi_rt_is_awake(void);
 void mc_wifi_rt_wake_now(void);
