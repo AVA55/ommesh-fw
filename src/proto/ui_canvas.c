@@ -750,8 +750,8 @@ u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **ou
             return 1;
         case OTA_CHK_UP_TO_DATE:
             *out_top = "\xD0\x90\xD0\xBA\xD1\x82\xD1\x83\xD0\xB0\xD0\xBB\xD1\x8C\xD0\xBD\xD0\xBE";
-            *out_left = "\xD0\xA3\xD0\xB7\xD0\xB5\xD0\xBB";
-            *out_right = src ? src : OMMESH_FW_VER;
+            *out_left = src ? "\xD0\xA3\xD0\xB7\xD0\xB5\xD0\xBB" : NULL;
+            *out_right = src;
             return 1;
         case OTA_CHK_NO_REPLY:
             *out_top = "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD1\x82\xD0\xB2\xD0\xB5\xD1\x82\xD0\xB0";
@@ -775,13 +775,13 @@ u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **ou
             return 1;
         case OTA_CHK_AVAILABLE:
             *out_top = "\xD0\x94\xD0\xBE\xD1\x81\xD1\x82\xD1\x83\xD0\xBF\xD0\xBD\xD0\xBE OTA";
-            *out_left = "\xD0\x92\xD0\xB5\xD1\x80\xD1\x81\xD0\xB8\xD1\x8F";
+            *out_left = "\xD0\x9D\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x8F"; /* Новая */
             *out_right = ver ? ver : "USB / BLE";
             return 1;
         default:
             *out_top = "\xD0\x9D\xD0\xB5\xD1\x82 \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9";
-            *out_left = "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0";
-            *out_right = OMMESH_FW_VER;
+            *out_left = NULL;
+            *out_right = NULL;
             return 1;
     }
 }

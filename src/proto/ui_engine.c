@@ -440,6 +440,26 @@ u32 mc_ui_handle_intent(void *ui, u32 intent, u32 role, u32 now_ms)
  * 2. Screen Renderers (OLED 128x64, TFT 160x80, Large 240x135 / EPD)
  * ============================================================================ */
 
+static const char *ui_strip_fw_prefix(const char *s) {
+    static const char k_pfx[] = "ommesh-fw ";
+    if (!s) return "";
+    for (u32 i = 0; i < 10u; i++) {
+        if (s[i] != k_pfx[i]) return s;
+    }
+    return s[10] ? (s + 10) : s;
+}
+
+static void ui_fmt_ota_transition(char *dst, u32 cap, const char *ver) {
+    const char *cur = MCFW_VERSION_STR;
+    const char *sep = " -> ";
+    const char *tgt = ui_strip_fw_prefix(ver);
+    u32 pos = 0;
+    while (*cur && pos + 1u < cap) dst[pos++] = *cur++;
+    while (*sep && pos + 1u < cap) dst[pos++] = *sep++;
+    while (*tgt && pos + 1u < cap) dst[pos++] = *tgt++;
+    dst[pos] = '\0';
+}
+
 static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                            u32 page, u32 ota_state, u32 unread) {
     char b1[48], b2[48];
@@ -454,8 +474,9 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         u32 done = 0, total = 0;
         const char *ver = NULL;
         ui_ota_info(ota_state, &done, &total, &ver);
-        ctx->xmax = 88;
-        ui_cv_text_fg(ctx, 1, 15, ver);
+        ui_fmt_ota_transition(b1, sizeof(b1), ver);
+        ctx->xmax = 96;
+        ui_cv_text_fg(ctx, 1, 15, b1);
         ctx->xmax = 128;
         const u8 *sp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
         if (sp && sp[0]) ui_cv_right_col(ctx, 127, 15, (const char *)sp, 1);
@@ -483,16 +504,17 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         const char *ver = NULL;
         const char *st = ui_ota_info(ota_state, &done, &total, &ver);
         ui_fmt_ota_right(b2, ota_state, done, total);
-        ui_cv_right_col(ctx, 127, 15, b2, 1);
+        ui_cv_right_col(ctx, 127, 14, b2, 1);
         ctx->xmax = 96;
-        ui_cv_text_fg(ctx, 1, 15, st);
+        ui_cv_text_fg(ctx, 1, 14, st);
         ctx->xmax = 128;
-        ui_cv_progress(ctx, 0, 28, 128, 12, done, total);
+        ui_cv_progress(ctx, 0, 25, 128, 10, done, total);
         char *p = ui_fmt_u32(b1, done >> 10);
         p = ui_fmt_cstr(p, " / ");
         p = ui_fmt_u32(p, total >> 10);
         ui_fmt_cstr(p, " \xD0\x9A\xD0\xB8\xD0\x91");
-        ui_cv_kv_row(ctx, 1, 127, 46, b1, ver);
+        ui_cv_kv_row(ctx, 1, 127, 39, b1, ver);
+        ui_cv_kv_row(ctx, 1, 127, 51, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
         return;
     }
 
@@ -604,8 +626,13 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             }
             const char *top = NULL, *left = NULL, *right = NULL;
             u32 show = ui_ota_chk_info(&top, &left, &right);
-            ui_cv_text_fg(ctx, 1, 16, top);
-            ui_cv_kv_row(ctx, 1, 127, 30, left, right);
+            ui_cv_text_fg(ctx, 1, 15, top);
+            if (left) {
+                ui_cv_kv_row(ctx, 1, 127, 26, left, right);
+                ui_cv_kv_row(ctx, 1, 127, 37, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
+            } else {
+                ui_cv_kv_row(ctx, 1, 127, 30, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
+            }
             if (show) ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
             return;
         }
@@ -674,12 +701,13 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             p = ui_fmt_u32(p, total >> 10);
             ui_fmt_cstr(p, " \xD0\x9A\xD0\xB8\xD0\x91");
         }
-        ui_cv_right_col(ctx, 150, 23, b2, ctx->fg);
+        ui_cv_right_col(ctx, 150, 20, b2, ctx->fg);
         ctx->xmax = 88;
-        ui_cv_text_col(ctx, 10, 23, ver, ctx->acc);
+        ui_cv_text_col(ctx, 10, 20, ver, ctx->acc);
         ctx->xmax = 160;
-        ui_cv_text_col(ctx, 10, 38, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\x9E\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0", ctx->dim);
-        ui_cv_hold_pill(ctx, 10, 54, 14, "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6: \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBD\xD1\x8F\xD1\x82\xD1\x8C");
+        ui_cv_kv_row(ctx, 10, 150, 33, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
+        ui_cv_text_col(ctx, 10, 45, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\x9E\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0", ctx->dim);
+        ui_cv_hold_pill(ctx, 10, 59, 13, "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6: \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBD\xD1\x8F\xD1\x82\xD1\x8C");
         return;
     }
     if (page == UI_PAGE_BLE_PIN) {
@@ -696,16 +724,17 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         const char *ver = NULL;
         const char *st = ui_ota_info(ota_state, &done, &total, &ver);
         ui_fmt_ota_right(b2, ota_state, done, total);
-        ui_cv_right_col(ctx, 150, 24, b2, ctx->fg);
+        ui_cv_right_col(ctx, 150, 20, b2, ctx->fg);
         ctx->xmax = 114;
-        ui_cv_text_col(ctx, 10, 24, st, ctx->acc);
+        ui_cv_text_col(ctx, 10, 20, st, ctx->acc);
         ctx->xmax = 160;
-        ui_cv_progress(ctx, 10, 39, 140, 13, done, total);
+        ui_cv_progress(ctx, 10, 32, 140, 11, done, total);
         char *p = ui_fmt_u32(b1, done >> 10);
         p = ui_fmt_cstr(p, " / ");
         p = ui_fmt_u32(p, total >> 10);
         ui_fmt_cstr(p, " \xD0\x9A\xD0\xB8\xD0\x91");
-        ui_cv_kv_row(ctx, 10, 150, 58, b1, ver);
+        ui_cv_kv_row(ctx, 10, 150, 48, b1, ver);
+        ui_cv_kv_row(ctx, 10, 150, 61, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
         return;
     }
 
@@ -803,9 +832,14 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             }
             const char *top = NULL, *left = NULL, *right = NULL;
             u32 show = ui_ota_chk_info(&top, &left, &right);
-            ui_cv_text_col(ctx, 10, 23, top, ctx->acc);
-            ui_cv_kv_row(ctx, 10, 150, 38, left, right);
-            if (show) ui_cv_hold_pill(ctx, 10, 52, 13, "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
+            ui_cv_text_col(ctx, 10, 21, top, ctx->acc);
+            if (left) {
+                ui_cv_kv_row(ctx, 10, 150, 33, left, right);
+                ui_cv_kv_row(ctx, 10, 150, 45, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
+            } else {
+                ui_cv_kv_row(ctx, 10, 150, 38, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
+            }
+            if (show) ui_cv_hold_pill(ctx, 10, 59, 13, "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
             return;
         }
         ui_cv_icon_beacon(ctx, 26, 33, 11, 0);
@@ -880,14 +914,19 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             p = ui_fmt_u32(p, total >> 10);
             ui_fmt_cstr(p, " \xD0\x9A\xD0\xB8\xD0\x91");
         }
-        ui_cv_right_col(ctx, W - 14, sq ? 46 : 40, b2, ctx->fg);
+        ui_cv_right_col(ctx, W - 14, sq ? 44 : 36, b2, ctx->fg);
         ctx->xmax = (u16)(W - 78);
         ctx->scale = 2;
-        ui_cv_text_col(ctx, 14, sq ? 42 : 36, ver, ctx->acc);
+        ui_cv_text_col(ctx, 14, sq ? 40 : 32, ver, ctx->acc);
         ctx->scale = 1;
         ctx->xmax = (u16)W;
-        ui_cv_text_fg(ctx, 14, sq ? 74 : 56, "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E?");
-        ui_cv_text_col(ctx, 14, sq ? 96 : 70, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\x9E\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0", ctx->dim);
+        ui_cv_kv_row(ctx, 14, W - 14, sq ? 68 : 52, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
+        if (H >= 130) {
+            ui_cv_text_fg(ctx, 14, sq ? 90 : 66, "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C \xD0\xBE\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E?");
+            ui_cv_text_col(ctx, 14, sq ? 110 : 80, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\x9E\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0", ctx->dim);
+        } else {
+            ui_cv_text_col(ctx, 14, 67, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\x9E\xD1\x82\xD0\xBC\xD0\xB5\xD0\xBD\xD0\xB0", ctx->dim);
+        }
         ui_cv_hold_pill(ctx, 14, H - 36, 16, "\xD0\xA3\xD0\xB4\xD0\xB5\xD1\x80\xD0\xB6: \xD0\x9F\xD1\x80\xD0\xB8\xD0\xBD\xD1\x8F\xD1\x82\xD1\x8C");
         return;
     }
@@ -909,20 +948,21 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         }
         ui_fmt_ota_right(b2, ota_state, done, total);
         ctx->scale = 2;
-        ui_cv_right_col(ctx, W - 14, sq ? 44 : 38, b2, ctx->fg);
+        ui_cv_right_col(ctx, W - 14, sq ? 42 : 34, b2, ctx->fg);
         ctx->xmax = (u16)(W - 64);
-        ui_cv_text_col(ctx, 14, sq ? 44 : 38, st, ctx->acc);
+        ui_cv_text_col(ctx, 14, sq ? 42 : 34, st, ctx->acc);
         ctx->scale = 1;
         ctx->xmax = (u16)W;
-        ui_cv_progress(ctx, 14, sq ? 72 : 60, W - 28, 16, done, total);
+        ui_cv_progress(ctx, 14, sq ? 68 : 56, W - 28, sq ? 16 : 15, done, total);
         char *p = ui_fmt_u32(b1, done >> 10);
         p = ui_fmt_cstr(p, " / ");
         p = ui_fmt_u32(p, total >> 10);
         ui_fmt_cstr(p, " \xD0\x9A\xD0\xB8\xD0\x91");
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 102 : 84, b1, ver);
+        ui_cv_kv_row(ctx, 14, W - 14, sq ? 96 : 80, b1, ver);
+        ui_cv_kv_row(ctx, 14, W - 14, sq ? 116 : 96, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
         if (sq) {
             const u8 *sp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_src);
-            if (sp && sp[0]) ui_cv_kv_row(ctx, 14, W - 14, 126, "\xD0\x9A\xD0\xB0\xD0\xBD\xD0\xB0\xD0\xBB", (const char *)sp);
+            if (sp && sp[0]) ui_cv_kv_row(ctx, 14, W - 14, 136, "\xD0\x9A\xD0\xB0\xD0\xBD\xD0\xB0\xD0\xBB", (const char *)sp);
         }
         return;
     }
@@ -1091,9 +1131,14 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             const char *top = NULL, *left = NULL, *right = NULL;
             u32 show = ui_ota_chk_info(&top, &left, &right);
             ctx->scale = 2;
-            ui_cv_text_col(ctx, 14, sq ? 44 : 38, top, ctx->acc);
+            ui_cv_text_col(ctx, 14, sq ? 42 : 34, top, ctx->acc);
             ctx->scale = 1;
-            ui_cv_kv_row(ctx, 14, W - 14, sq ? 74 : 62, left, right);
+            if (left) {
+                ui_cv_kv_row(ctx, 14, W - 14, sq ? 70 : 54, left, right);
+                ui_cv_kv_row(ctx, 14, W - 14, sq ? 92 : 69, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
+            } else {
+                ui_cv_kv_row(ctx, 14, W - 14, sq ? 74 : 60, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
+            }
             if (show) ui_cv_hold_pill(ctx, 14, H - 36, 16, "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
             return;
         }
