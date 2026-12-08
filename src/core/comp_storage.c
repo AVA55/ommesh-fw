@@ -204,8 +204,13 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             u32 gi = parse_scaled(v, 1u);
             if (gi >= 1u && gi <= 168u) cp->gps_interval_h = (u8)gi;
         } else if ((v = match_pfx(p, "led=")) != 0) {
-            if (parse_scaled(v, 1u)) node->flags &= (u16)~NODE_FLAG_LED_OFF;
-            else                     node->flags |= NODE_FLAG_LED_OFF;
+            if (parse_scaled(v, 1u)) {
+                node->flags &= (u16)~NODE_FLAG_LED_OFF;
+                g_comp_led_en = 1u;
+            } else {
+                node->flags |= NODE_FLAG_LED_OFF;
+                g_comp_led_en = 0u;
+            }
         } else if ((v = match_pfx(p, "lat=")) != 0) {
             int neg = (*v == '-');
             if (neg) v++;

@@ -399,6 +399,7 @@ static void rep_set_ota_src(const char *s) {
 }
 
 static inline void rep_led_set(u32 on) {
+    if (on != 0u && (g_node_state.flags & NODE_FLAG_LED_OFF) != 0u) on = 0u;
 #if defined(ARCH_XTENSA)
     hal_gpio_write(g_board_cfg[BCFG_OFF_LED], on);
 #else

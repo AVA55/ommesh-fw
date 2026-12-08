@@ -561,11 +561,13 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         u32 alen = cmd_len - pfx;
         if (mc_str_eq(a, alen, "on") || mc_str_eq(a, alen, "1")) {
             node->flags &= (u16)~NODE_FLAG_LED_OFF;
-            if (&g_comp_led_en) g_comp_led_en = 1u;
+            u8 *le = (u8 *)mc_weak_ptr(&g_comp_led_en);
+            if (le) *le = 1u;
             mc_buf_puts(resp, resp_cap, &pos, "OK");
         } else if (mc_str_eq(a, alen, "off") || mc_str_eq(a, alen, "0")) {
             node->flags |= NODE_FLAG_LED_OFF;
-            if (&g_comp_led_en) g_comp_led_en = 0u;
+            u8 *le = (u8 *)mc_weak_ptr(&g_comp_led_en);
+            if (le) *le = 0u;
             mc_buf_puts(resp, resp_cap, &pos, "OK");
         } else {
             mc_buf_puts(resp, resp_cap, &pos, "Error: on or off");

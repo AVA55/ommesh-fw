@@ -3432,6 +3432,97 @@ static void test_sec23_issues_33_35(void) {
     sec_end();
 }
 
+static u32 g_t24_led_on_calls;
+static u32 g_t24_led_off_calls;
+
+static void t24_led_cb(u32 on) {
+    if (on) g_t24_led_on_calls++;
+    else    g_t24_led_off_calls++;
+}
+
+static void test_sec24_led_off_tx(void) {
+    sec_begin("24. TX LED Honoring set led off (Repeater + Companion)");
+    static ALIGN4 u8 pkt[PKT_STRUCT_SIZE];
+    static u8 fin[32];
+    static u8 fout[256];
+
+    init_nodes();
+    mc_cli_prefs_reset();
+    mc_txq_init(t_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    memset(pkt, 0, sizeof(pkt));
+    pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+    wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 12u);
+    pkt[PKT_OFF_PAYLOAD] = 0x55u;
+
+    TestTxOps ops = { NULL, NULL, t19_tx_cb, NULL, t24_led_cb, NULL };
+    g_t19_tx_rc = 0u;
+
+    /* 1. Repeater TX queue: led on -> led_set(1) called; set led off -> led_set(1) NOT called */
+    rptr_cmd("set led on");
+    g_t19_tx_calls = 0u; g_t24_led_on_calls = 0u; g_t24_led_off_calls = 0u;
+    mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0u, NULL);
+    mc_txq_poll(t_txq, t_node_r, 1000u, t_duty, &ops);
+    expect_cond("led: repeater TX lights LED when led=on",
+                g_t19_tx_calls == 1u && g_t24_led_on_calls == 1u && g_t24_led_off_calls == 1u,
+                "rptr_led_on");
+
+    rptr_cmd("set led off");
+    g_t19_tx_calls = 0u; g_t24_led_on_calls = 0u; g_t24_led_off_calls = 0u;
+    mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 2000u, 0u, 0u, NULL);
+    mc_txq_poll(t_txq, t_node_r, 2000u, t_duty, &ops);
+    expect_cond("led: repeater TX suppresses LED when set led off",
+                g_t19_tx_calls == 1u && g_t24_led_on_calls == 0u,
+                "rptr_led_off");
+
+    /* 2. Companion TX: led on -> led_set(1) called; set led off -> led_set(1) NOT called */
+    comp_cmd("set led on");
+    g_t19_tx_calls = 0u; g_t24_led_on_calls = 0u; g_t24_led_off_calls = 0u;
+    u32 wait_out = 0u;
+    u32 cst = mc_comp_tx_exec(t_node_c, pkt, 3000u, t_duty, 1u, &ops, &wait_out);
+    expect_cond("led: companion TX lights LED when led=on",
+                cst == 0u && g_t19_tx_calls == 1u && g_t24_led_on_calls == 1u && g_t24_led_off_calls == 1u,
+                "comp_led_on");
+
+    comp_cmd("set led off");
+    g_t19_tx_calls = 0u; g_t24_led_on_calls = 0u; g_t24_led_off_calls = 0u;
+    cst = mc_comp_tx_exec(t_node_c, pkt, 4000u, t_duty, 1u, &ops, &wait_out);
+    expect_cond("led: companion TX suppresses LED when set led off",
+                cst == 0u && g_t19_tx_calls == 1u && g_t24_led_on_calls == 0u,
+                "comp_led_off");
+
+    /* 3. Companion CMD_SET_CUSTOM_VAR led:0 syncs NODE_FLAG_LED_OFF, marks dirty, and persists */
+    comp_cmd("set led on");
+    fin[0] = CMD_SET_CUSTOM_VAR;
+    memcpy(fin + 1u, "led:0", 5u);
+    u32 fn = t20_comp_cmd(fin, 6u, fout, sizeof(fout));
+    u32 n = comp_cmd("get led");
+    expect_cond("led: CMD_SET_CUSTOM_VAR led:0 syncs get led -> off",
+                fn > 0u && (rd_le16(t_node_c + NODE_OFF_FLAGS) & NODE_FLAG_LED_OFF) != 0u &&
+                n == 5u && memcmp(t_resp, "> off", 5u) == 0,
+                "cvar_led0_sync");
+
+    g_t19_tx_calls = 0u; g_t24_led_on_calls = 0u;
+    cst = mc_comp_tx_exec(t_node_c, pkt, 5000u, t_duty, 1u, &ops, &wait_out);
+    expect_cond("led: companion TX suppresses LED after CMD_SET_CUSTOM_VAR led:0",
+                cst == 0u && g_t19_tx_calls == 1u && g_t24_led_on_calls == 0u,
+                "cvar_led0_tx");
+
+    mc_companion_save_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
+    comp_cmd("set led on");
+    mc_companion_load_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
+    fin[0] = CMD_GET_CUSTOM_VARS;
+    fn = t20_comp_cmd(fin, 1u, fout, sizeof(fout));
+    n = comp_cmd("get led");
+    expect_cond("led: companion load_prefs restores both get led -> off and custom_var led:0",
+                fn > 4u && fout[3] == RESP_CODE_CUSTOM_VARS &&
+                t_strfind((const char *)(fout + 4u), fn - 4u, "led:0") >= 0 &&
+                n == 5u && memcmp(t_resp, "> off", 5u) == 0,
+                "comp_led_persist_sync");
+
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -3459,6 +3550,7 @@ void test_main(void) {
     test_sec21_issues_25_30();
     test_sec22_issues_31_32();
     test_sec23_issues_33_35();
+    test_sec24_led_off_tx();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

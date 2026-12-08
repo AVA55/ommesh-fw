@@ -855,9 +855,16 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         }
         if (colon == 3u && k[0] == 'l' && k[1] == 'e' && k[2] == 'd') {
             if (vn == 0u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
-            if (v[0] == '1' || (vn >= 2u && v[0] == 'o' && v[1] == 'n')) g_comp_led_en = 1u;
-            else if (v[0] == '0' || (vn >= 2u && v[0] == 'o' && v[1] == 'f')) g_comp_led_en = 0u;
-            else return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            if (v[0] == '1' || (vn >= 2u && v[0] == 'o' && v[1] == 'n')) {
+                g_comp_led_en = 1u;
+                node->flags &= (u16)~NODE_FLAG_LED_OFF;
+            } else if (v[0] == '0' || (vn >= 2u && v[0] == 'o' && v[1] == 'f')) {
+                g_comp_led_en = 0u;
+                node->flags |= NODE_FLAG_LED_OFF;
+            } else {
+                return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            }
+            g_cli_prefs.prefs_dirty = 1u;
             return finish_ok(out_frame, &w);
         }
         if (colon == 6u && k[0] == 's' && k[1] == 'c') {

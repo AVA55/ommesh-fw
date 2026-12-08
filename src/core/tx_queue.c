@@ -339,7 +339,7 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
     }
 
     /* 4. Transmit over radio and account TX / FWD only on TX_DONE (#10) */
-    if (ops->led_set) ops->led_set(1u);
+    if (ops->led_set && (node->flags & NODE_FLAG_LED_OFF) == 0u) ops->led_set(1u);
     u32 rc = ops->radio_tx(raw, len);
     if (ops->radio_set_rx) ops->radio_set_rx();
     if (ops->led_set) ops->led_set(0u);
@@ -412,7 +412,7 @@ u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_s
         }
     }
 
-    if (ops->led_set) ops->led_set(1u);
+    if (ops->led_set && (node->flags & NODE_FLAG_LED_OFF) == 0u) ops->led_set(1u);
     u32 rc = ops->radio_tx(raw, len);
     if (ops->radio_set_rx) ops->radio_set_rx();
     if (ops->led_set) ops->led_set(0u);
