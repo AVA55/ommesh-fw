@@ -49,11 +49,28 @@ extern u32  mc_txq_poll(void *q, void *node, u32 now_ms, void *duty_st, const vo
 extern u32  mc_comp_tx_exec(void *node, const void *pkt, u32 now_ms, void *duty_st,
                             u32 af, const void *ops, u32 *out_wait_ms);
 extern void mc_comp_txq_init(void *q);
+extern void mc_comp_txq_bind_duty(void *q, void *duty_st);
+extern u32  mc_comp_txq_est_wait_ms(const void *q, const void *node, u32 now_ms);
+extern u32  mc_comp_txq_capture_pending(void *q, void *node, const void *staged_pkt);
 extern u32  mc_comp_txq_poll(void *q, void *node, u32 now_ms, void *duty_st,
                              const void *ops, const void *staged_pkt);
+extern u32  mc_wifi_autostart_tick(u32 now_ms, u32 *state,
+                                   i32 (*start_sta_fn)(const u8 *ssid, u32 ssid_len,
+                                                       const u8 *pwd, u32 pwd_len));
 extern u32  mc_comp_wifi_autostart_tick(u32 now_ms, u32 *started_flag,
                                         i32 (*start_sta_fn)(const u8 *ssid, u32 ssid_len,
                                                             const u8 *pwd, u32 pwd_len));
+extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
+extern void mc_wifi_rt_stop(void);
+extern i32  mc_wifi_rt_get_init_err(void);
+extern u32  mc_wifi_rt_get_init_fails(void);
+extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap);
+extern void mc_ack_table_init(void *tbl);
+#if defined(ARCH_ARM)
+extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms);
+#else
+extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms, u8 *out_pub);
+#endif
 extern u8   g_comp_tx_pkt[];
 extern u8   g_comp_txq[];
 extern u32  mc_radio_airtime_ms(const void *cfg, u32 pkt_len);
@@ -3179,6 +3196,242 @@ static void test_sec22_issues_31_32(void) {
     sec_end();
 }
 
+/* Mock Wi-Fi HAL for Issue #35 regression testing */
+static u32 g_t23_wifi_hal_en;
+static u32 g_t23_wifi_init_fail_left;
+static u32 g_t23_wifi_init_calls;
+static u32 g_t23_wifi_tx_calls;
+
+void hal_wifi_read_mac(u8 *mac6) {
+    mac6[0] = 0x02u; mac6[1] = 0x35u; mac6[2] = 0xAAu;
+    mac6[3] = 0xBBu; mac6[4] = 0xCCu; mac6[5] = 0xDDu;
+}
+
+i32 hal_wifi_init(const u8 *mac6) {
+    (void)mac6;
+    if (g_t23_wifi_hal_en == 0u) return -1;
+    g_t23_wifi_init_calls++;
+    if (g_t23_wifi_init_fail_left > 0u) {
+        g_t23_wifi_init_fail_left--;
+        return -1;
+    }
+    return 0;
+}
+
+i32 hal_wifi_tx_raw(const u8 *frame, u32 len) {
+    (void)frame; (void)len;
+    if (g_t23_wifi_hal_en != 0u) g_t23_wifi_tx_calls++;
+    return 0;
+}
+
+/* ============================================================================
+ * SECTION 23: Issues #33 & #35 Regression
+ *   - #33: Companion ACK timeout accounts for TX queue / duty-cycle delay and
+ *          refreshes ACK sent_ms on actual radio TX
+ *   - #35: Repeater Wi-Fi STA auto-start reports init error in status and
+ *          retries with pause while wifi.enabled is on
+ * ============================================================================ */
+static void test_sec23_issues_33_35(void) {
+    sec_begin("23. Issues #33 & #35 Regression");
+    static ALIGN4 u8 frame_out[256];
+    u32 n;
+
+    init_nodes();
+    mc_cli_prefs_reset();
+    mc_stats_reset(t_node_c);
+    mc_comp_txq_init(g_comp_txq);
+    mc_ack_table_init(0);
+    memset(t_duty, 0, sizeof(t_duty));
+
+    /* --- Issue #33: Companion ACK timeout accounts for TX queue delay --- */
+    wr_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ, 869618000u);
+    wr_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_BW_HZ, 62500u);
+    t_node_c[NODE_OFF_RADIO + RCFG_OFF_SF] = 8u;
+    t_node_c[NODE_OFF_RADIO + RCFG_OFF_CR] = 5u;
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 1000u);
+    g_comp_contact_cnt = 0u;
+    {
+        u8 addc[105];
+        memset(addc, 0, sizeof(addc));
+        addc[0] = CMD_ADD_UPDATE_CONTACT;
+        memcpy(addc + 1u, t_node_r + NODE_OFF_PUB_KEY, 32u);
+        addc[33] = MC_ADV_TYPE_CHAT;
+        addc[35] = 0u; /* 0-hop direct */
+        memcpy(addc + 100u, "Peer33", 7u);
+        t20_comp_cmd(addc, 105u, frame_out, sizeof(frame_out));
+    }
+    comp_cmd("set cad off");
+    comp_cmd("set af 9");
+
+    u8 sendm[32];
+    memset(sendm, 0, sizeof(sendm));
+    sendm[0] = CMD_SEND_TXT_MSG;
+    sendm[1] = 0u;
+    sendm[2] = 0u;
+    wr_le32(sendm + 3u, 1760000800u);
+    memcpy(sendm + 7u, t_node_r + NODE_OFF_PUB_KEY, 6u);
+    memcpy(sendm + 13u, "IdleDM", 6u);
+    n = t20_comp_cmd(sendm, 19u, frame_out, sizeof(frame_out));
+    u32 to_idle = (n >= 13u && frame_out[3] == RESP_CODE_SENT) ? rd_le32(frame_out + 9u) : 0u;
+    expect_cond("#33: baseline idle 0-hop ACK timeout computed",
+                to_idle > 500u && to_idle < 4000u, "to_idle");
+
+    /* 33a: Deplete duty cycle so packet is delayed in queue LONGER than to_idle (~6000ms) */
+    mc_comp_txq_init(g_comp_txq);
+    mc_ack_table_init(0);
+    memset(t_duty, 0, sizeof(t_duty));
+    /* Cap for af=9 is 360000ms; consume 360600ms -> balance = -600ms, min_credit = 1ms -> wait = 6010ms */
+    mc_dutycycle_allow(t_duty, 1000u, 360600u, 9u);
+    mc_comp_txq_bind_duty(g_comp_txq, t_duty);
+
+    TestTxOps ops33 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL };
+    g_t20_duty_force_wait = 0u;
+    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+    g_t19_cad_calls = 0u; g_t19_cad_busy_left = 0u;
+    g_t21_tx_cap_cnt = 0u;
+
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 1000u);
+    u32 dw_exp = mc_comp_txq_est_wait_ms(g_comp_txq, t_node_c, 1000u);
+    wr_le32(sendm + 3u, 1760000801u);
+    memcpy(sendm + 13u, "WaitDM", 6u);
+    n = t20_comp_cmd(sendm, 19u, frame_out, sizeof(frame_out));
+    u32 ack_crc1 = (n >= 13u && frame_out[3] == RESP_CODE_SENT) ? rd_le32(frame_out + 5u) : 0u;
+    u32 to_delayed = (n >= 13u && frame_out[3] == RESP_CODE_SENT) ? rd_le32(frame_out + 9u) : 0u;
+    expect_cond("#33: RESP_CODE_SENT timeout includes duty-cycle queue wait (> base + 6000ms)",
+                ack_crc1 != 0u && dw_exp >= 6000u && to_delayed >= to_idle + dw_exp, "to_includes_duty_wait");
+
+    /* Enqueue and poll at t=1000 and after to_idle has already elapsed (t=1000+to_idle+500) */
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1000u, t_duty, &ops33, g_comp_tx_pkt);
+    u32 t_mid = 1000u + to_idle + 500u;
+    mc_comp_txq_poll(g_comp_txq, t_node_c, t_mid, t_duty, &ops33, g_comp_tx_pkt);
+    expect_cond("#33: packet still queued past original to_idle, client timer NOT expired",
+                g_t21_tx_cap_cnt == 0u && t_mid < 1000u + to_delayed, "not_expired_before_tx");
+
+    /* Once duty wait clears at t=1000+dw_exp+50, packet transmits well before client timeout */
+    u32 t_tx1 = 1000u + dw_exp + 50u;
+    u32 sent1 = mc_comp_txq_poll(g_comp_txq, t_node_c, t_tx1, t_duty, &ops33, g_comp_tx_pkt);
+    expect_cond("#33: packet transmits after duty wait with full ACK window remaining",
+                sent1 == 1u && g_t21_tx_cap_cnt == 1u && (1000u + to_delayed) >= (t_tx1 + to_idle - 100u),
+                "tx_within_window");
+
+    /* Verify ACK table sent_ms was refreshed to actual TX time (t_tx1=7050, not enqueue t=1000) */
+    u32 ack_sent_ms = 0u;
+#if defined(ARCH_ARM)
+    u32 ack_matched = mc_ack_table_match(0, ack_crc1, &ack_sent_ms);
+#else
+    u8 ack_pub[32];
+    u32 ack_matched = mc_ack_table_match(0, ack_crc1, &ack_sent_ms, ack_pub);
+#endif
+    expect_cond("#33: ACK table sent_ms refreshed on actual TX (real radio RTT, not queue time)",
+                ack_matched == 1u && ack_sent_ms == t_tx1, "ack_sent_ms_refreshed");
+
+    /* 33b: Second DM queued behind a deferred DM #1 accounts for DM #1 deferral + airtime */
+    mc_comp_txq_init(g_comp_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    g_t21_tx_cap_cnt = 0u;
+    g_t20_duty_force_wait = 5000u; /* force DM #1 to defer by 5000ms (> to_idle) */
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 20000u);
+    wr_le32(sendm + 3u, 1760000802u);
+    memcpy(sendm + 13u, "First1", 6u);
+    t20_comp_cmd(sendm, 19u, frame_out, sizeof(frame_out));
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 20000u, t_duty, &ops33, g_comp_tx_pkt); /* deferred until 25000 */
+    expect_cond("#33: DM #1 deferred in TX queue", g_t21_tx_cap_cnt == 0u, "dm1_deferred");
+
+    /* Now enqueue DM #2 while DM #1 is waiting until 25000ms */
+    g_t20_duty_force_wait = 0u;
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 20100u);
+    wr_le32(sendm + 3u, 1760000803u);
+    memcpy(sendm + 13u, "Secnd2", 6u);
+    n = t20_comp_cmd(sendm, 19u, frame_out, sizeof(frame_out));
+    u32 to_dm2 = (n >= 13u && frame_out[3] == RESP_CODE_SENT) ? rd_le32(frame_out + 9u) : 0u;
+    expect_cond("#33: DM #2 timeout includes DM #1 queue wait + airtime (> to_idle + 4900ms)",
+                to_dm2 > to_idle + 4900u, "dm2_includes_qwait");
+    mc_comp_txq_capture_pending(g_comp_txq, t_node_c, g_comp_tx_pkt);
+    /* Drain DM #1 then DM #2 at t=25000 / t=25050 */
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 25000u, t_duty, &ops33, g_comp_tx_pkt);
+    u32 sent2 = mc_comp_txq_poll(g_comp_txq, t_node_c, 25050u, t_duty, &ops33, g_comp_tx_pkt);
+    expect_cond("#33: DM #2 transmits at t=25050 well before client timeout",
+                sent2 == 1u && g_t21_tx_cap_cnt == 2u && 25050u + to_idle <= 20100u + to_dm2,
+                "dm2_tx_before_timeout");
+
+    /* --- Issue #35: Repeater Wi-Fi autostart retries after init error & reports in status --- */
+    {
+        u8 wout[160];
+        mc_wifi_rt_stop();
+        rptr_cmd("set wifi.ssid RetryAP");
+        rptr_cmd("set wifi.pwd Secret123");
+        rptr_cmd("set wifi.enabled on");
+
+        g_t23_wifi_hal_en = 1u;
+        g_t23_wifi_init_fail_left = 1u; /* first hal_wifi_init() fails, second succeeds */
+        g_t23_wifi_init_calls = 0u;
+        g_t23_wifi_tx_calls = 0u;
+        u32 wifi_auto = 0u;
+
+        /* First attempt at t=2000ms fails */
+        u32 r1 = mc_wifi_autostart_tick(2000u, &wifi_auto, mc_wifi_rt_start_sta);
+        expect_cond("#35: first Wi-Fi init failure schedules retry instead of locking out",
+                    r1 == 0u && wifi_auto > 1u &&
+                    g_t23_wifi_init_calls == 1u && g_t23_wifi_tx_calls == 0u &&
+                    mc_wifi_rt_get_init_err() != 0 && mc_wifi_rt_get_init_fails() == 1u,
+                    "wifi_fail1_retry_sched");
+
+        /* Status commands report the init error */
+        n = rptr_cmd("get wifi.status");
+        expect_cond("#35: repeater get wifi.status reports init_error",
+                    t_strfind((const char *)t_resp, n, "status:init_error") >= 0, "rptr_wifi_err_status");
+        n = comp_cmd("get wifi.status");
+        expect_cond("#35: companion get wifi.status reports init failed error",
+                    t_strfind((const char *)t_resp, n, "error (init failed)") >= 0, "comp_wifi_err_status");
+#if !defined(ARCH_ARM)
+        u32 wn = mc_wifi_rt_cli((const u8 *)"wifi status", 11u, 3000u, wout, sizeof(wout));
+        expect_cond("#35: wifi status includes err & fails counters",
+                    t_strfind((const char *)wout, wn, "err=-1") >= 0 &&
+                    t_strfind((const char *)wout, wn, "fails=1") >= 0, "wifi_status_err");
+#else
+        (void)wout;
+#endif
+
+        /* During retry pause (<12000ms), no second attempt yet */
+        u32 r2 = mc_wifi_autostart_tick(6000u, &wifi_auto, mc_wifi_rt_start_sta);
+        u32 r3 = mc_wifi_autostart_tick(11999u, &wifi_auto, mc_wifi_rt_start_sta);
+        expect_cond("#35: retry respects backoff pause before 12000ms",
+                    r2 == 0u && r3 == 0u && g_t23_wifi_init_calls == 1u, "wifi_retry_paused");
+
+        /* After pause (t=12000ms, well within 120s), retry succeeds and starts scanning! */
+        u32 r4 = mc_wifi_autostart_tick(12000u, &wifi_auto, mc_wifi_rt_start_sta);
+        expect_cond("#35: second attempt succeeds after pause and sends scan probe",
+                    r4 == 1u && wifi_auto == 1u &&
+                    g_t23_wifi_init_calls == 2u && g_t23_wifi_tx_calls >= 1u &&
+                    mc_wifi_rt_get_init_err() == 0, "wifi_retry_ok_scans");
+        n = rptr_cmd("get wifi.status");
+        expect_cond("#35: repeater get wifi.status clears init_error once started",
+                    t_strfind((const char *)t_resp, n, "status:disconnected") >= 0, "rptr_wifi_err_cleared");
+
+        /* Once started, further ticks do not re-init */
+        u32 r5 = mc_wifi_autostart_tick(30000u, &wifi_auto, mc_wifi_rt_start_sta);
+        expect_cond("#35: no redundant init after successful start",
+                    r5 == 0u && g_t23_wifi_init_calls == 2u, "wifi_started_once");
+
+        /* Disabling Wi-Fi stops retries after an init error */
+        mc_wifi_rt_stop();
+        wifi_auto = 0u;
+        g_t23_wifi_init_fail_left = 2u;
+        mc_wifi_autostart_tick(2000u, &wifi_auto, mc_wifi_rt_start_sta);
+        rptr_cmd("set wifi.enabled off");
+        u32 calls_before_off = g_t23_wifi_init_calls;
+        u32 r6 = mc_wifi_autostart_tick(20000u, &wifi_auto, mc_wifi_rt_start_sta);
+        expect_cond("#35: disabling wifi.enabled stops pending retries",
+                    r6 == 0u && g_t23_wifi_init_calls == calls_before_off, "wifi_off_stops_retry");
+
+        mc_wifi_rt_stop();
+        g_t23_wifi_hal_en = 0u;
+    }
+
+    mc_comp_txq_init(g_comp_txq);
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -3205,6 +3458,7 @@ void test_main(void) {
     test_sec20_issues_14_24();
     test_sec21_issues_25_30();
     test_sec22_issues_31_32();
+    test_sec23_issues_33_35();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

@@ -533,14 +533,19 @@ u32  mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_
 
 typedef struct {
     Packet items[MC_COMP_TXQ_CAP];
+    u32    ack_crc[MC_COMP_TXQ_CAP]; /* expected ACK tag per slot (0 = none), touched on actual TX (#33) */
+    u32    staged_ack;
     u8     head;
     u8     tail;
     u8     count;
     u8     retries;
     u32    retry_at_ms;
+    void  *duty_st;                  /* bound DutyState for read-only queue wait estimation (#33) */
 } McCompTxQueue;
 
 void mc_comp_txq_init(McCompTxQueue *q);
+void mc_comp_txq_bind_duty(McCompTxQueue *q, void *duty_st);
+u32  mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 now_ms);
 u32  mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt);
 u32  mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet *staged_pkt);
 u32  mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
@@ -583,6 +588,9 @@ u32  mc_cli_region_allows_flood(const Packet *pkt);
 u32  mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap);
 u32  mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
                           const u8 *cmd, u32 len, u8 *resp, u32 cap);
+u32  mc_wifi_autostart_tick(u32 now_ms, u32 *state,
+                            i32 (*start_sta_fn)(const u8 *ssid, u32 ssid_len,
+                                                const u8 *pwd, u32 pwd_len));
 u32  mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
                        const u8 *cmd, u32 len, u8 *resp, u32 cap);
 

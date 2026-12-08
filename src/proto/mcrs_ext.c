@@ -79,6 +79,19 @@ void mc_ack_table_add(void *tbl_ptr, u32 ack, u32 now_ms, const u8 *pub32) {
     t->primary_next = (pidx + 1u) & (ACK_PRIMARY_SLOTS - 1u);
 }
 
+u32 mc_ack_table_touch(void *tbl_ptr, u32 ack, u32 now_ms) {
+    AckTableRv32 *t = tbl_ptr ? (AckTableRv32 *)tbl_ptr : &g_rv32_default_ack_table;
+    if (ack == 0u) return 0u;
+    for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
+        AckEntryRv32 *e = &t->entries[i];
+        if (e->valid && e->ack == ack) {
+            e->sent_ms = now_ms;
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
 u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pub32) {
     AckTableRv32 *t = tbl_ptr ? (AckTableRv32 *)tbl_ptr : &g_rv32_default_ack_table;
     for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
@@ -136,6 +149,19 @@ void mc_ack_table_add(void *tbl_ptr, u32 ack, u32 now_ms, const u8 *peer_prefix6
     slot->used = 1;
     slot->_pad = 0;
     t->primary_head = (pidx + 1u) & (ACK_PRIMARY_SLOTS - 1u);
+}
+
+u32 mc_ack_table_touch(void *tbl_ptr, u32 ack, u32 now_ms) {
+    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcrs_ack_table;
+    if (ack == 0u) return 0u;
+    for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
+        AckEntrySmall *e = &t->entries[i];
+        if (e->used && e->ack == ack) {
+            e->sent_ms = now_ms;
+            return 1u;
+        }
+    }
+    return 0u;
 }
 
 #if defined(ARCH_ARM)

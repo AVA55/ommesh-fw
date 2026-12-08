@@ -56,6 +56,14 @@ static inline u32 cmp_txq_full(void) {
     return 0u;
 }
 
+/* Estimate total ACK timeout including pending TX queue & duty-cycle wait (#33) */
+static u32 cmp_est_tx_timeout_ms(const NodeState *node, const Packet *pkt) {
+    u32 base = mc_radio_est_timeout_ms(&node->radio, pkt);
+    u32 qwait = mc_comp_txq_est_wait_ms(&g_comp_txq, node, node->uptime_ms);
+    if (qwait > 0xFFFFFFFFu - base) return 0xFFFFFFFFu;
+    return base + qwait;
+}
+
 static void emit_contact_record(CompWriter *w, const CompContact *c) {
     cmp_put8(w, RESP_CODE_CONTACT);
     cmp_put_bytes(w, c->pub_key, 32u);
@@ -126,7 +134,7 @@ static u32 handle_anon_common(NodeState *node, const u8 *in, u32 plen,
     cmp_put8(w, RESP_CODE_SENT);
     cmp_put8(w, (u8)sent_flag);
     cmp_put32(w, tag);
-    cmp_put32(w, mc_radio_est_timeout_ms(&node->radio, &g_comp_tx_pkt));
+    cmp_put32(w, cmp_est_tx_timeout_ms(node, &g_comp_tx_pkt));
     return wrap_frame(out_frame, w->pos);
 }
 
@@ -185,7 +193,7 @@ static u32 handle_sreq_common(NodeState *node, const u8 *in, u32 plen,
     cmp_put8(w, RESP_CODE_SENT);
     cmp_put8(w, (u8)sent_flag);
     cmp_put32(w, ts);
-    cmp_put32(w, mc_radio_est_timeout_ms(&node->radio, &g_comp_tx_pkt));
+    cmp_put32(w, cmp_est_tx_timeout_ms(node, &g_comp_tx_pkt));
     return wrap_frame(out_frame, w->pos);
 }
 
@@ -370,6 +378,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
 
     const u8 *in = in_frame + 3u;
     mc_companion_init_channels();
+    g_comp_txq.staged_ack = 0u;
 
     CompWriter w = { out_frame + 3u, 0u, out_cap - 3u };
     u8 cmd = in[0];
@@ -556,6 +565,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             }
             expected_ack = mc_rd_le32(hash);
             if (mc_ack_table_add) mc_ack_table_add(0, expected_ack, node->uptime_ms, peer_pub);
+            g_comp_txq.staged_ack = expected_ack;
         }
 
         memset(&g_comp_tx_pkt, 0, 12u);
@@ -569,7 +579,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         cmp_put8(&w, RESP_CODE_SENT);
         cmp_put8(&w, (u8)sent_flag);
         cmp_put32(&w, expected_ack);
-        cmp_put32(&w, mc_radio_est_timeout_ms(&node->radio, &g_comp_tx_pkt));
+        cmp_put32(&w, cmp_est_tx_timeout_ms(node, &g_comp_tx_pkt));
         return wrap_frame(out_frame, w.pos);
     }
 
@@ -1214,7 +1224,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         cmp_put8(&w, RESP_CODE_SENT);
         cmp_put8(&w, 0u);
         cmp_put32(&w, tag4);
-        cmp_put32(&w, mc_radio_est_timeout_ms(&node->radio, &g_comp_tx_pkt));
+        cmp_put32(&w, cmp_est_tx_timeout_ms(node, &g_comp_tx_pkt));
         return wrap_frame(out_frame, w.pos);
     }
 

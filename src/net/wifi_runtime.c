@@ -62,6 +62,8 @@ static u8  g_wifi_app_rx[1536] __attribute__((aligned(4)));
 static u8  g_wifi_app_tx[1280] __attribute__((aligned(4)));
 
 static u32        g_wifi_active;
+static i32        g_wifi_init_err;
+static u32        g_wifi_init_fails;
 static u32        g_wifi_eth_cnt;
 static u32        g_wifi_scan_ms;
 static u32        g_wifi_scan_ch;
@@ -291,11 +293,20 @@ static void wrt_reset_session_vars(u32 ps_enable) {
 i32 mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len) {
     void (*read_mac)(u8 *)   = (void (*)(u8 *))mc_weak_ptr(hal_wifi_read_mac);
     i32  (*hw_init)(const u8 *) = (i32 (*)(const u8 *))mc_weak_ptr(hal_wifi_init);
-    if (!read_mac || !hw_init) return -1;
+    if (!read_mac || !hw_init) {
+        g_wifi_init_err = -1;
+        g_wifi_init_fails++;
+        return -1;
+    }
 
     u8 mac[6];
     read_mac(mac);
-    if (hw_init(mac) != 0) return -1;
+    i32 rc = hw_init(mac);
+    if (rc != 0) {
+        g_wifi_init_err = rc;
+        g_wifi_init_fails++;
+        return -1;
+    }
 
     mc_wifi_init(&g_wifi_mac, mac, WIFI_MODE_STA, ssid, ssid_len, pwd, pwd_len);
     mc_net_init(&g_wifi_net, mac, 0u);
@@ -308,6 +319,7 @@ i32 mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_le
     wrt_tx_raw(g_wifi_tx802, plen);
 
     wrt_reset_session_vars(1u);
+    g_wifi_init_err = 0;
     g_wifi_active = 1u;
     return 0;
 }
@@ -317,11 +329,20 @@ i32 mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd
     void (*read_mac)(u8 *)      = (void (*)(u8 *))mc_weak_ptr(hal_wifi_read_mac);
     i32  (*hw_init)(const u8 *) = (i32 (*)(const u8 *))mc_weak_ptr(hal_wifi_init);
     void (*set_ch)(u32)         = (void (*)(u32))mc_weak_ptr(hal_wifi_set_channel);
-    if (!read_mac || !hw_init) return -1;
+    if (!read_mac || !hw_init) {
+        g_wifi_init_err = -1;
+        g_wifi_init_fails++;
+        return -1;
+    }
 
     u8 mac[6];
     read_mac(mac);
-    if (hw_init(mac) != 0) return -1;
+    i32 rc = hw_init(mac);
+    if (rc != 0) {
+        g_wifi_init_err = rc;
+        g_wifi_init_fails++;
+        return -1;
+    }
     if (set_ch) set_ch(6u);
 
     mc_wifi_init(&g_wifi_mac, mac, WIFI_MODE_AP, ssid, ssid_len, pwd, pwd_len);
@@ -333,6 +354,7 @@ i32 mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd
     mc_wapp_ota_start(&g_wifi_app, ota_code, now_ms);
 
     wrt_reset_session_vars(0u);
+    g_wifi_init_err = 0;
     g_wifi_active = 1u;
     return 0;
 }
@@ -347,8 +369,20 @@ i32 mc_wifi_rt_send_espnow(const u8 *pkt_wire, u32 pkt_len) {
     return rc;
 }
 
-u32  mc_wifi_rt_get_ip(void)    { return g_wifi_net.ip; }
-u32  mc_wifi_rt_get_state(void) { return g_wifi_mac.state; }
+void mc_wifi_rt_stop(void) {
+    g_wifi_ps_asleep  = 0u;
+    g_wifi_active     = 0u;
+    g_wifi_init_err   = 0;
+    g_wifi_init_fails = 0u;
+    void (*deinit)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_deinit);
+    if (deinit) deinit();
+}
+
+u32  mc_wifi_rt_get_ip(void)         { return g_wifi_net.ip; }
+u32  mc_wifi_rt_get_state(void)      { return g_wifi_mac.state; }
+i32  mc_wifi_rt_get_init_err(void)   { return g_wifi_init_err; }
+u32  mc_wifi_rt_get_init_fails(void) { return g_wifi_init_fails; }
+u32  mc_wifi_rt_is_active(void)      { return g_wifi_active; }
 void mc_wifi_rt_set_node(void *node) { g_wifi_node_ptr = (NodeState *)node; }
 
 void mc_wifi_rt_get_mqtt_info(u32 out5[5]) {
@@ -1771,8 +1805,10 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
         void (*sync_fn)(u32, const char *, u32) =
             (void (*)(u32, const char *, u32))mc_weak_ptr(mc_fwstore_sync);
         if (sync_fn) sync_fn(0u, k_om_host, mc_udivmod32(now_ms, 1000u, 0));
-        g_wifi_ps_asleep = 0u;
-        g_wifi_active    = 0u;
+        g_wifi_ps_asleep  = 0u;
+        g_wifi_active     = 0u;
+        g_wifi_init_err   = 0;
+        g_wifi_init_fails = 0u;
         void (*deinit)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_deinit);
         if (deinit) deinit();
         return (u32)(wcli_cp(p, "OK WIFI OFF", 11u) - out);
@@ -1858,6 +1894,17 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
 #if defined(ARCH_XTENSA)
         p = wcli_cp(p, " slp=", 5u); p = wcli_u32(p, g_wifi_ps_cnt);
 #endif
+        if (g_wifi_init_err != 0) {
+            p = wcli_cp(p, " err=", 5u);
+            if (g_wifi_init_err < 0) {
+                *p++ = (u8)'-';
+                p = wcli_u32(p, (u32)(0u - (u32)g_wifi_init_err));
+            } else {
+                p = wcli_u32(p, (u32)g_wifi_init_err);
+            }
+            p = wcli_cp(p, " fails=", 7u);
+            p = wcli_u32(p, g_wifi_init_fails);
+        }
         return (u32)(p - out);
     }
 

@@ -99,6 +99,8 @@ typedef struct {
     u8   has_rollback;
     u8   status_touched;
     u8   wifi_fetching;
+    u8   saw_none;
+    u8   saw_too_large;
 
     u32  at_ms;
     u32  wait_ms;
@@ -597,8 +599,28 @@ static u32 fwp_collect_candidates_into(const NodeState *node, u8 out_cands[FWP_M
 }
 
 static void fwp_collect_candidates(const NodeState *node) {
-    g_fwp.cand_cnt = (u8)fwp_collect_candidates_into(node, g_fwp.cands);
-    g_fwp.cand_idx = 0u;
+    g_fwp.cand_cnt      = (u8)fwp_collect_candidates_into(node, g_fwp.cands);
+    g_fwp.cand_idx      = 0u;
+    g_fwp.saw_none      = 0u;
+    g_fwp.saw_too_large = 0u;
+}
+
+static void fwp_finish_query_none_or_large(u32 now_ms) {
+    g_fwp.step        = FWP_STEP_SLEEP;
+    g_fwp.by_hand     = FWP_HAND_NONE;
+    g_fwp.server_down = 0u;
+    g_fwp.at_ms       = now_ms + FWP_CHECK_EVERY_MS;
+    if (g_fwp.saw_too_large) {
+        if (g_fwp.rel_ver[0]) {
+            fwp_set_status_fmt2(g_fwp.rel_ver, " too large for lora (use usb/ble)", NULL);
+        } else {
+            fwp_set_status("too large for lora (use usb/ble)");
+        }
+        fwp_set_ui_chk(OTA_CHK_TOO_LARGE);
+    } else {
+        fwp_set_status("up to date (via lora)");
+        fwp_set_ui_chk(OTA_CHK_UP_TO_DATE);
+    }
 }
 
 static u32 fwp_select_next_candidate(const NodeState *node) {
@@ -1414,6 +1436,9 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
             if (fwp_select_next_candidate(node)) {
                 g_fwp.tries = 0u;
                 fwp_tags_clear();
+            } else if (g_fwp.saw_too_large || g_fwp.saw_none) {
+                fwp_finish_query_none_or_large(now_ms);
+                return 0u;
             } else {
                 g_fwp.server_down = 0u;
                 char msg[48];
@@ -1530,20 +1555,23 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
 
             FwQuery q;
             if (!fwp_build_own_query(node, ota_sess, 1u, &q, NULL, NULL) || fctr <= q.counter) {
-                g_fwp.step    = FWP_STEP_SLEEP;
-                g_fwp.by_hand = FWP_HAND_NONE;
-                g_fwp.at_ms   = now_ms + FWP_CHECK_EVERY_MS;
-                fwp_set_status("up to date (via lora)");
-                fwp_set_ui_chk(OTA_CHK_UP_TO_DATE);
+                g_fwp.saw_none = 1u;
+                if (g_cli_prefs.fw_source_len == 0u && fwp_select_next_candidate(node)) {
+                    g_fwp.tries = 0u;
+                    g_fwp.at_ms = now_ms + 500u;
+                    return 1u;
+                }
+                fwp_finish_query_none_or_large(now_ms);
                 return 1u;
             }
             if (flen == 0u || flen > q.max_file) {
-                g_fwp.step    = FWP_STEP_SLEEP;
-                g_fwp.by_hand = FWP_HAND_NONE;
-                g_fwp.at_ms   = now_ms + FWP_CHECK_EVERY_MS;
-                fwp_set_status_fmt2(g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update",
-                                    " too large for lora (use usb/ble)", NULL);
-                fwp_set_ui_chk(OTA_CHK_TOO_LARGE);
+                g_fwp.saw_too_large = 1u;
+                if (g_cli_prefs.fw_source_len == 0u && fwp_select_next_candidate(node)) {
+                    g_fwp.tries = 0u;
+                    g_fwp.at_ms = now_ms + 500u;
+                    return 1u;
+                }
+                fwp_finish_query_none_or_large(now_ms);
                 return 1u;
             }
 
@@ -1579,25 +1607,31 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
             return 1u;
         }
         if (st == FWSHARE_ST_NONE) {
-            g_fwp.step    = FWP_STEP_SLEEP;
-            g_fwp.by_hand = FWP_HAND_NONE;
-            g_fwp.at_ms   = now_ms + FWP_CHECK_EVERY_MS;
-            fwp_set_status("up to date (via lora)");
-            fwp_set_ui_chk(OTA_CHK_UP_TO_DATE);
+            g_fwp.saw_none = 1u;
+            if (g_cli_prefs.fw_source_len == 0u && fwp_select_next_candidate(node)) {
+                g_fwp.tries = 0u;
+                g_fwp.at_ms = now_ms + 500u;
+                return 1u;
+            }
+            fwp_finish_query_none_or_large(now_ms);
             return 1u;
         }
         if (st == FWSHARE_ST_TOO_LARGE) {
-            g_fwp.step    = FWP_STEP_SLEEP;
-            g_fwp.by_hand = FWP_HAND_NONE;
-            g_fwp.at_ms   = now_ms + FWP_CHECK_EVERY_MS;
-            fwp_set_status("too large for lora (use usb/ble)");
-            fwp_set_ui_chk(OTA_CHK_TOO_LARGE);
+            g_fwp.saw_too_large = 1u;
+            if (g_cli_prefs.fw_source_len == 0u && fwp_select_next_candidate(node)) {
+                g_fwp.tries = 0u;
+                g_fwp.at_ms = now_ms + 500u;
+                return 1u;
+            }
+            fwp_finish_query_none_or_large(now_ms);
             return 1u;
         }
         /* UNAVAILABLE / BAD_REQUEST -> try next candidate */
         if (fwp_select_next_candidate(node)) {
             g_fwp.tries = 0u;
             g_fwp.at_ms = now_ms + 500u;
+        } else if (g_fwp.saw_too_large || g_fwp.saw_none) {
+            fwp_finish_query_none_or_large(now_ms);
         } else {
             g_fwp.step    = FWP_STEP_SLEEP;
             g_fwp.by_hand = FWP_HAND_NONE;

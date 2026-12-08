@@ -2002,14 +2002,8 @@ void app_main(void) {
         rep_poll_button(now_ms);
 
 #if !defined(ARCH_ARM)
-        /* Deferred Wi-Fi STA auto-start at t=2s from MCRS Prefs */
-        if (g_wifi_auto == 0u && now_ms >= 2000u) {
-            g_wifi_auto = 1u;
-            if (g_rptr_wifi_en != 0u && g_rptr_wifi_ssid[0] != 0u) {
-                mc_wifi_rt_start_sta(g_rptr_wifi_ssid, rep_cstrlen((const char *)g_rptr_wifi_ssid),
-                                     g_rptr_wifi_pwd,  rep_cstrlen((const char *)g_rptr_wifi_pwd));
-            }
-        }
+        /* Deferred Wi-Fi STA auto-start at t=2s from MCRS Prefs (retries with pause on init error, #35) */
+        mc_wifi_autostart_tick(now_ms, &g_wifi_auto, mc_wifi_rt_start_sta);
 #if defined(ARCH_RV32)
         for (u32 k = 0u; k < 8u; k++) {
             if (mc_wifi_rt_poll(now_ms) == 0) break;

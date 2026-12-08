@@ -274,10 +274,14 @@ extern u32          g_wifi_mqtt_pub_cnt;
 i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                              u32 ota_code, u32 now_ms);
+void mc_wifi_rt_stop(void);
 i32  mc_wifi_rt_send_espnow(const u8 *pkt_wire, u32 pkt_len);
 i32  mc_wifi_rt_poll(u32 now_ms);
 u32  mc_wifi_rt_get_ip(void);
 u32  mc_wifi_rt_get_state(void);
+i32  mc_wifi_rt_get_init_err(void);
+u32  mc_wifi_rt_get_init_fails(void);
+u32  mc_wifi_rt_is_active(void);
 void mc_wifi_rt_get_mqtt_info(u32 out5[5]);
 u32  mc_wifi_rt_pick_sntp_ip(u32 attempt);
 void mc_wifi_rt_set_node(void *node);

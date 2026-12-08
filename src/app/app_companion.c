@@ -1758,6 +1758,7 @@ static void comp_boot_init(void) {
     memset(&g_comp_persist_retry, 0, sizeof(g_comp_persist_retry));
     memset(&g_comp_ui_retry, 0, sizeof(g_comp_ui_retry));
     mc_comp_txq_init(&g_comp_txq);
+    mc_comp_txq_bind_duty(&g_comp_txq, g_duty_st);
     mc_fwpull_init(now, 0u);
     {
         u8 has_rb = (bid == BOARD_TECHO) ? 1u : 0u;
@@ -1967,6 +1968,7 @@ static void comp_boot_init(void) {
     mc_wifi_rt_set_node(&g_node_state);
     g_wifi_auto = 0u;
     mc_comp_txq_init(&g_comp_txq);
+    mc_comp_txq_bind_duty(&g_comp_txq, g_duty_st);
     memset(&g_comp_persist_retry, 0, sizeof(g_comp_persist_retry));
     memset(&g_comp_ui_retry, 0, sizeof(g_comp_ui_retry));
     u32 now = hal_millis();

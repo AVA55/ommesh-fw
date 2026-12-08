@@ -2522,6 +2522,159 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
         /* Holding OTA button re-arms immediately -> next poll emits FW_QUERY right away! */
         CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t16d_fastbtn_trig2");
         CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t16d_fastbtn_tx2_now");
+
+        /* Issue #34: Auto-source LoRa OTA failover when 1st repeater answers NONE or TOO_LARGE */
+        {
+            static ALIGN4 u8 node_r1[NODE_STRUCT_SIZE];
+            static const u8 seed_r1[32] = {
+                0xA1,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8,0xA9,0xAA,0xAB,0xAC,0xAD,0xAE,0xAF,0xB0,
+                0xB1,0xB2,0xB3,0xB4,0xB5,0xB6,0xB7,0xB8,0xB9,0xBA,0xBB,0xBC,0xBD,0xBE,0xBF,0xC0
+            };
+            memset(node_r1, 0, sizeof(node_r1));
+            mc_ed25519_from_seed(seed_r1, node_r1 + NODE_OFF_PRV_KEY, node_r1 + NODE_OFF_PUB_KEY);
+            node_r1[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+
+            /* Put node_r1 (higher SNR=+40) AND t_node_r (lower SNR=+10) as 0-hop neighbors of t_node_a */
+            u8 saved_a_nb = t_node_a[NODE_OFF_NEIGHBOR_COUNT];
+            u8 saved_a_nb0[NEIGHBOR_STRIDE], saved_a_nb1[NEIGHBOR_STRIDE];
+            memcpy(saved_a_nb0, t_node_a + NODE_OFF_NEIGHBORS, NEIGHBOR_STRIDE);
+            memcpy(saved_a_nb1, t_node_a + NODE_OFF_NEIGHBORS + NEIGHBOR_STRIDE, NEIGHBOR_STRIDE);
+
+            t_node_a[NODE_OFF_NEIGHBOR_COUNT] = 2u;
+            u8 *n0 = t_node_a + NODE_OFF_NEIGHBORS;
+            memset(n0, 0, NEIGHBOR_STRIDE);
+            memcpy(n0, node_r1 + NODE_OFF_PUB_KEY, 32u);
+            n0[36] = 40u; /* higher SNR -> queried FIRST */
+            n0[38] = 0u;  /* 0-hop */
+            n0[39] = MC_ADV_TYPE_REPEATER;
+
+            u8 *n1 = t_node_a + NODE_OFF_NEIGHBORS + NEIGHBOR_STRIDE;
+            memset(n1, 0, NEIGHBOR_STRIDE);
+            memcpy(n1, t_node_r + NODE_OFF_PUB_KEY, 32u);
+            n1[36] = 10u; /* lower SNR -> queried SECOND */
+            n1[38] = 0u;  /* 0-hop */
+            n1[39] = MC_ADV_TYPE_REPEATER;
+
+            /* Preload t_node_r's FlashFwStore with the valid signed delta */
+            mc_repeater_cli(t_node_r, (const u8 *)"set fw.source auto", 18u, t_out, 64u);
+            mc_repeater_cli(t_node_r, (const u8 *)"set fw.serve on", 15u, t_out, 64u);
+            mc_repeater_cli(t_node_r, (const u8 *)"set fw.auto download", 20u, t_out, 64u);
+
+            for (u32 mode = 0u; mode < 2u; mode++) {
+                u8 r1_status = (mode == 0u) ? 2u /* FWSHARE_ST_NONE */ : 6u /* FWSHARE_ST_TOO_LARGE */;
+                memset(t_ota_sess, 0, sizeof(t_ota_sess));
+                memset(t_ota_slot, 0xFF, sizeof(t_ota_slot));
+                t16_activated_sz = 0u;
+                mc_ota_init(t_ota_sess, &t16_ota_vt, t_ota_slot);
+                static T16RelPolicy pol34;
+                pol34.roots = root_fp; pol34.roots_count = 1u;
+                pol34.owners = 0; pol34.owners_count = 0u;
+                pol34.board = 10u; pol34.role = 1u; pol34._pad = 0u; pol34.min_counter = 300u;
+                mc_ota_set_policy(t_ota_sess, &pol34, 10u, 1u, 300u);
+
+                memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+                mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+                mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                mc_fwpull_init(now_ms, 0u);
+                CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t34_trig");
+
+                /* 1st poll MUST query node_r1 (higher SNR) */
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t34_tx_r1");
+                CHECK_EQ(t_pkt1[PKT_OFF_PAYLOAD], node_r1[NODE_OFF_PUB_KEY], "t34_dst_is_r1");
+
+                /* node_r1 decrypts tag and replies FWSHARE_ST_NONE (or TOO_LARGE) */
+                u8 sec1[32], rplain[128], ans[8];
+                CHECK_EQ(mc_ed25519_key_exchange(node_r1 + NODE_OFF_PRV_KEY, t_node_a + NODE_OFF_PUB_KEY, sec1), 1u, "t34_ecdh_r1");
+                u16 qplen = rd_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN);
+                i32 rdl = mc_mac_then_decrypt(sec1, rplain, t_pkt1 + PKT_OFF_PAYLOAD + 33u, (u32)(qplen - 33u));
+                CHECK(rdl >= 6, "t34_r1_dec_ok");
+                memcpy(ans, rplain, 4u); /* tag */
+                ans[4] = r1_status;
+
+                memset(t_pkt2, 0, PKT_OFF_PATH);
+                t_pkt2[PKT_OFF_HEADER] = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+                t_pkt2[PKT_OFF_PATH_LEN] = 0u;
+                t_pkt2[PKT_OFF_PAYLOAD + 0u] = t_node_a[NODE_OFF_PUB_KEY];
+                t_pkt2[PKT_OFF_PAYLOAD + 1u] = node_r1[NODE_OFF_PUB_KEY];
+                u32 elen = mc_encrypt_then_mac(sec1, t_pkt2 + PKT_OFF_PAYLOAD + 2u, ans, 5u);
+                wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + elen));
+                CHECK_EQ(mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 150u), 1u, "t34_rx_r1_reply");
+
+                /* Failover: next poll after 500ms MUST query 2nd repeater t_node_r and download delta! */
+                now_ms += 700u;
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t34_tx_r2");
+                CHECK_EQ(t_pkt1[PKT_OFF_PAYLOAD], t_node_r[NODE_OFF_PUB_KEY], "t34_dst_is_r2");
+
+                u32 fetched34 = 0u;
+                for (u32 st = 0u; st < 80u; st++) {
+                    mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                    if (mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0)) {
+                        mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                        mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 200u);
+                    }
+                    T16FwFetchJob job34;
+                    mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                    if (!fetched34 && mc_fwstore_take_pending_fetch(&job34)) {
+                        memcpy(t16_fwcache + job34.flash_addr, mcfd, mcfd_len);
+                        mc_fwstore_complete_fetch(&job34, mcfd_len, t_udivmod(now_ms, 1000u, 0));
+                        fetched34 = 1u;
+                    }
+                    sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                    if (sl >= 11u && memcmp(stbuf, "ready: D306", 11u) == 0) break;
+                    now_ms += 2000u;
+                    mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                    if (!mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1)) {
+                        memset(t_pkt1, 0, PKT_OFF_PAYLOAD_LEN + 2u);
+                    }
+                }
+                sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                CHECK(sl >= 11u && memcmp(stbuf, "ready: D306", 11u) == 0,
+                      (mode == 0u) ? "t34_none_failover_ready" : "t34_toolarge_failover_ready");
+            }
+
+            /* Explicit single source: NONE stops immediately without querying peer 2 */
+            {
+                static const char hex[] = "0123456789abcdef";
+                u8 scmd[24];
+                memcpy(scmd, "set fw.source ", 14u);
+                for (u32 k = 0u; k < 4u; k++) {
+                    scmd[14u + k * 2u]      = (u8)hex[node_r1[NODE_OFF_PUB_KEY + k] >> 4];
+                    scmd[14u + k * 2u + 1u] = (u8)hex[node_r1[NODE_OFF_PUB_KEY + k] & 0x0Fu];
+                }
+                mc_repeater_cli(t_node_r, scmd, 22u, t_out, 64u);
+
+                mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                mc_fwpull_init(now_ms, 0u);
+                CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t34_explicit_trig");
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t34_explicit_tx_r1");
+                CHECK_EQ(t_pkt1[PKT_OFF_PAYLOAD], node_r1[NODE_OFF_PUB_KEY], "t34_explicit_dst_r1");
+
+                u8 sec1[32], rplain[128], ans[8];
+                mc_ed25519_key_exchange(node_r1 + NODE_OFF_PRV_KEY, t_node_a + NODE_OFF_PUB_KEY, sec1);
+                u16 qplen = rd_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN);
+                mc_mac_then_decrypt(sec1, rplain, t_pkt1 + PKT_OFF_PAYLOAD + 33u, (u32)(qplen - 33u));
+                memcpy(ans, rplain, 4u);
+                ans[4] = 2u; /* FWSHARE_ST_NONE */
+                memset(t_pkt2, 0, PKT_OFF_PATH);
+                t_pkt2[PKT_OFF_HEADER] = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+                t_pkt2[PKT_OFF_PAYLOAD + 0u] = t_node_a[NODE_OFF_PUB_KEY];
+                t_pkt2[PKT_OFF_PAYLOAD + 1u] = node_r1[NODE_OFF_PUB_KEY];
+                u32 elen = mc_encrypt_then_mac(sec1, t_pkt2 + PKT_OFF_PAYLOAD + 2u, ans, 5u);
+                wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + elen));
+                CHECK_EQ(mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 150u), 1u, "t34_explicit_rx_none");
+                now_ms += 1000u;
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t34_explicit_no_r2");
+                sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                CHECK(sl >= 10u && memcmp(stbuf, "up to date", 10u) == 0, "t34_explicit_up_to_date");
+
+                mc_repeater_cli(t_node_r, (const u8 *)"set fw.source auto", 18u, t_out, 64u);
+            }
+
+            /* Restore t_node_a neighbors */
+            t_node_a[NODE_OFF_NEIGHBOR_COUNT] = saved_a_nb;
+            memcpy(t_node_a + NODE_OFF_NEIGHBORS, saved_a_nb0, NEIGHBOR_STRIDE);
+            memcpy(t_node_a + NODE_OFF_NEIGHBORS + NEIGHBOR_STRIDE, saved_a_nb1, NEIGHBOR_STRIDE);
+        }
     }
 
     t_pass("mesh_lora_fwpull_companion_and_repeater");

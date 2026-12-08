@@ -262,6 +262,7 @@ extern u32  mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *ou
 extern u32  mc_mcrs_push_peer_data(const u8 *frame, u32 len) __attribute__((weak));
 extern u32  mc_mcrs_queue_peer_data(const u8 *frame, u32 len) __attribute__((weak));
 extern u32  mc_ack_table_add(void *tbl, u32 ack_crc, u32 now_ms, const u8 *peer_pub32) __attribute__((weak));
+extern u32  mc_ack_table_touch(void *tbl, u32 ack_crc, u32 now_ms) __attribute__((weak));
 extern u32  mc_ack_table_match(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));
 extern u32  mc_timesync_rx_packet(NodeState *node, const Packet *pkt) __attribute__((weak));
 extern u32  mc_timesync_build_req(NodeState *node, Packet *out_pkt) __attribute__((weak));

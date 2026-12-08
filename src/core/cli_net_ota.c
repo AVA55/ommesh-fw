@@ -7,6 +7,8 @@
 extern void mc_wifi_rt_mqtt_request_status(void) __attribute__((weak));
 extern u32  mc_wifi_rt_get_ip(void)              __attribute__((weak));
 extern u32  mc_wifi_rt_get_state(void)           __attribute__((weak));
+extern i32  mc_wifi_rt_get_init_err(void)        __attribute__((weak));
+extern u32  mc_wifi_rt_is_active(void)           __attribute__((weak));
 extern void mc_wifi_rt_get_mqtt_info(u32 out5[5]) __attribute__((weak));
 extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                                     u32 ota_code, u32 now_ms) __attribute__((weak));
@@ -294,14 +296,20 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         return pos;
     }
     if (mc_str_eq(cmd, len, "get wifi.status")) {
-        u32 (*get_ip)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_ip);
-        u32 ip = get_ip ? get_ip() : 0u;
+        u32 (*get_ip)(void)  = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_ip);
+        i32 (*get_err)(void) = (i32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_init_err);
+        u32 ip  = get_ip  ? get_ip()  : 0u;
+        i32 err = get_err ? get_err() : 0;
         if (is_comp) {
-            mc_buf_puts(resp, cap, &pos, (ip != 0u) ? "> connected" : "> disconnected");
+            if (ip != 0u)      mc_buf_puts(resp, cap, &pos, "> connected");
+            else if (err != 0) mc_buf_puts(resp, cap, &pos, "> error (init failed)");
+            else               mc_buf_puts(resp, cap, &pos, "> disconnected");
         } else {
             mc_buf_puts(resp, cap, &pos, "> ssid:");
             mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_wifi_ssid);
-            mc_buf_puts(resp, cap, &pos, (ip != 0u) ? " status:connected ip:" : " status:disconnected ip:");
+            if (ip != 0u)      mc_buf_puts(resp, cap, &pos, " status:connected ip:");
+            else if (err != 0) mc_buf_puts(resp, cap, &pos, " status:init_error ip:");
+            else               mc_buf_puts(resp, cap, &pos, " status:disconnected ip:");
             if (ip != 0u) put_ipv4(resp, cap, &pos, ip);
             else          mc_buf_putc(resp, cap, &pos, '-');
         }
@@ -994,4 +1002,39 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
 const char *mc_cli_fw_server_str(void) {
     mc_cli_prefs_ensure_init();
     return g_cli_prefs.fw_server;
+}
+
+#define MC_WIFI_AUTOSTART_RETRY_MS 10000u
+
+/* Deferred Wi-Fi STA auto-start for Repeater & Companion (Issues #25 & #35).
+ * state encoding: 0 = boot wait (<2000ms), 1 = started OK, >=2 = next retry timestamp. */
+u32 mc_wifi_autostart_tick(u32 now_ms, u32 *state,
+                           i32 (*start_sta_fn)(const u8 *ssid, u32 ssid_len,
+                                               const u8 *pwd, u32 pwd_len)) {
+    if (!state || *state == 1u) return 0u;
+    if (*state == 0u) {
+        if (now_ms < 2000u) return 0u;
+    } else {
+        if ((i32)(now_ms - *state) < 0) return 0u;
+    }
+    if (g_rptr_wifi_en == 0u || g_rptr_wifi_ssid[0] == 0u || !start_sta_fn) {
+        return 0u;
+    }
+    u32 (*is_act)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_is_active);
+    if (is_act && is_act() != 0u) {
+        *state = 1u;
+        return 0u;
+    }
+    u32 slen = 0u;
+    while (slen < 32u && g_rptr_wifi_ssid[slen] != 0u) slen++;
+    u32 plen = 0u;
+    while (plen < 64u && g_rptr_wifi_pwd[plen] != 0u) plen++;
+    if (start_sta_fn(g_rptr_wifi_ssid, slen, g_rptr_wifi_pwd, plen) == 0) {
+        *state = 1u;
+        return 1u;
+    }
+    u32 next_ms = now_ms + MC_WIFI_AUTOSTART_RETRY_MS;
+    if (next_ms <= 1u) next_ms = 2u;
+    *state = next_ms;
+    return 0u;
 }
