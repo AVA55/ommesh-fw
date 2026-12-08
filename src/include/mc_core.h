@@ -567,6 +567,10 @@ u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
                             const FlashOps *fl, u32 data_base, u8 *scratch_4k,
                             u32 now_ms, McPersistRetry *retry,
                             void (*log_write)(const u8 *buf, u32 len));
+u32 mc_companion_flush_prefs(NodeState *node, const FlashOps *fl,
+                             u32 comp_base, u8 *scratch_4k,
+                             u32 now_ms, McPersistRetry *retry,
+                             void (*log_write)(const u8 *buf, u32 len));
 
 bool mc_cli_region_is_loading(void);
 u32  mc_cli_region_load_line(const u8 *line, u32 len, u8 *resp, u32 cap);

@@ -11,6 +11,8 @@ extern u32 mc_storage_log_append_stream(const void *fl_ptr, u32 start, u32 end,
                                         void *sctx) __attribute__((weak));
 extern i32 mc_storage_log_find_latest(const void *fl_ptr, u32 start, u32 end,
                                       u32 *out_data_addr) __attribute__((weak));
+extern u32  g_fem_lna_en __attribute__((weak));
+extern void mc_stats_note_err_event(void) __attribute__((weak));
 
 OtaPolicy g_comp_ota_policy;
 u8        g_comp_ota_roots[128];
@@ -143,9 +145,14 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             if (g) node->radio.flags |= 1u;
             else   node->radio.flags &= (u8)~1u;
         } else if ((v = match_pfx(p, "fem_rxgain=")) != 0) {
-            u32 g = parse_scaled(v, 1u);
-            cp->fem_rxgain = g ? 1u : 0u;
-            if (out_fem_lna) *out_fem_lna = g & 1u;
+            u32 g = parse_scaled(v, 1u) ? 1u : 0u;
+            cp->fem_rxgain = (u8)g;
+            if (out_fem_lna) {
+                *out_fem_lna = g;
+            } else {
+                u32 *lna = (u32 *)mc_weak_ptr((void *)&g_fem_lna_en);
+                if (lna) *lna = g;
+            }
         } else if ((v = match_pfx(p, "fem_txgain=")) != 0) {
             cp->fem_txgain = parse_scaled(v, 1u) ? 1u : 0u;
         } else if ((v = match_pfx(p, "pin=")) != 0) {
@@ -576,7 +583,7 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
 
     load_clock_journal(node, fl, comp_base + 0x6000u, scratch_4k);
 
-    i32 n = mc_storage_load_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, 3072u);
+    i32 n = mc_storage_load_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, 3584u);
     if (n > 0) apply_prefs(node, scratch_4k, (u32)n, out_fem_lna);
 
     n = mc_storage_load_pair_safe(fl, comp_base + 0x4000u, comp_base + 0x5000u, scratch_4k, 3072u);
@@ -831,7 +838,7 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
 
     load_clock_journal(node, fl, comp_base + 0x6000u, scratch_4k);
 
-    n = mc_storage_load_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, 3072u);
+    n = mc_storage_load_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, 3584u);
     if (n > 0) apply_prefs(node, scratch_4k, (u32)n, 0);
 
     n = mc_storage_load_pair_safe(fl, comp_base + 0x4000u, comp_base + 0x5000u, scratch_4k, 3072u);
@@ -976,6 +983,57 @@ u32 mc_companion_load_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     if (n <= 0) return 0u;
     apply_prefs(node, scratch_4k, (u32)n, 0);
     return 1u;
+}
+
+static void comp_report_flash_fail(void (*log_write)(const u8 *buf, u32 len),
+                                   const char *kind, u32 wait_ms) {
+    if (!log_write) return;
+    u8 line[96];
+    u32 pos = 0u;
+    mc_buf_puts(line, sizeof(line), &pos, "ERR: flash save failed (");
+    mc_buf_puts(line, sizeof(line), &pos, kind ? kind : "prefs");
+    mc_buf_puts(line, sizeof(line), &pos, "), retry in ");
+    mc_buf_put_u32(line, sizeof(line), &pos, mc_udiv32(wait_ms + 999u, 1000u));
+    mc_buf_puts(line, sizeof(line), &pos, "s\r\n");
+    log_write(line, pos);
+}
+
+u32 mc_companion_flush_prefs(NodeState *node, const FlashOps *fl,
+                             u32 comp_base, u8 *scratch_4k,
+                             u32 now_ms, McPersistRetry *retry,
+                             void (*log_write)(const u8 *buf, u32 len)) {
+    if (!node || !fl || !scratch_4k) return 0u;
+    if (g_cli_prefs.prefs_dirty == 0u) {
+        if (retry) {
+            retry->fail_streak   = 0u;
+            retry->next_retry_ms = 0u;
+        }
+        return 0u;
+    }
+    if (retry && retry->fail_streak != 0u &&
+        (i32)(now_ms - retry->next_retry_ms) < 0) {
+        return 0u;
+    }
+    if (mc_companion_save_prefs(node, fl, comp_base, scratch_4k) != 0u) {
+        g_cli_prefs.prefs_dirty = 0u;
+        if (retry) {
+            retry->fail_streak   = 0u;
+            retry->next_retry_ms = 0u;
+        }
+        return 1u;
+    }
+    void (*err_fn)(void) = (void (*)(void))mc_weak_ptr((void *)mc_stats_note_err_event);
+    if (err_fn) err_fn();
+    u32 shift = retry ? (u32)retry->fail_streak : 0u;
+    if (shift > 4u) shift = 4u;
+    u32 wait_ms = 2000u << shift;
+    if (wait_ms > 30000u) wait_ms = 30000u;
+    if (retry) {
+        if (retry->fail_streak < 255u) retry->fail_streak++;
+        retry->next_retry_ms = now_ms + wait_ms;
+    }
+    comp_report_flash_fail(log_write, "prefs", wait_ms);
+    return 2u;
 }
 
 static void pack_contacts_stream(void *sctx, u32 offset, u8 *dst, u32 len) {

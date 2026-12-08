@@ -270,6 +270,8 @@ static u8      g_gps_st[48]  __attribute__((aligned(4)));
 static u8      g_telem_buf[128] __attribute__((aligned(4)));
 static u8      g_duty_st[24] __attribute__((aligned(4)));
 static u32     g_last_agc_ms;
+static McPersistRetry g_comp_persist_retry;
+static McPersistRetry g_comp_ui_retry;
 #if !defined(ARCH_ARM)
 static u32     g_wifi_auto;
 #endif
@@ -660,29 +662,38 @@ static void comp_contacts_poll_save(u32 force) {
         if (hal_ble_is_connected() != 0u) return;
 #endif
     }
-    g_comp_contacts_dirty = 0u;
-    s_contacts_dirty_ms = 0u;
+    u32 ok = 1u;
 #if !defined(ARCH_RV32)
     hal_wdt_feed();
 #endif
 #if defined(ARCH_ARM)
     if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u &&
         g_comp_mcrs_base != 0u && g_comp_mcrs_size != 0u) {
-        mc_companion_save_contacts((const FlashOps *)g_app_flash_ops,
-                                   g_comp_mcrs_base, g_comp_mcrs_size);
+        ok = mc_companion_save_contacts((const FlashOps *)g_app_flash_ops,
+                                        g_comp_mcrs_base, g_comp_mcrs_size);
     }
 #else
     if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size != 0u) {
-        mc_companion_save_contacts(&g_esp_flash_ops, g_esp_comp_base, g_esp_comp_size);
+        ok = mc_companion_save_contacts(&g_esp_flash_ops, g_esp_comp_base, g_esp_comp_size);
     }
 #endif
 #if !defined(ARCH_RV32)
     hal_wdt_feed();
 #endif
+    if (ok != 0u) {
+        g_comp_contacts_dirty = 0u;
+        s_contacts_dirty_ms = 0u;
+    } else {
+        s_contacts_dirty_ms = hal_millis();
+    }
 }
 
-static void comp_mcui_poll_save(void) {
-    comp_contacts_poll_save(0u);
+static void comp_persist_log_cb(const u8 *buf, u32 len) {
+    if (buf && len > 0u) hal_serial_write(buf, len);
+}
+
+static void comp_mcui_poll_save(u32 force) {
+    comp_contacts_poll_save(force);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     if (ps && ps->prefs_dirty != 0u) {
         ps->prefs_dirty = 0u;
@@ -691,26 +702,45 @@ static void comp_mcui_poll_save(void) {
     if (g_comp_gps_dirty == 0u && g_cli_prefs.prefs_dirty == 0u) return;
 #if defined(ARCH_XTENSA)
     /* Defer ESP32-S3 SPI flash erase while BLE is connected (rsil 15 would stall link) */
-    if (hal_ble_is_connected() != 0u) return;
+    if (force == 0u && hal_ble_is_connected() != 0u) return;
 #endif
+    u32 now_ms = hal_millis();
+    if (force != 0u) {
+        g_comp_persist_retry.next_retry_ms = now_ms;
+        g_comp_ui_retry.next_retry_ms = now_ms;
+    }
     if (g_cli_prefs.prefs_dirty != 0u) {
-        g_cli_prefs.prefs_dirty = 0u;
 #if defined(ARCH_ARM)
         if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
-            mc_companion_save_prefs(&g_node_state, (const FlashOps *)g_app_flash_ops, g_comp_mcrs_base, g_plan_buf);
+            mc_companion_flush_prefs(&g_node_state, (const FlashOps *)g_app_flash_ops,
+                                     g_comp_mcrs_base, g_plan_buf, now_ms,
+                                     &g_comp_persist_retry, comp_persist_log_cb);
+        } else {
+            g_cli_prefs.prefs_dirty = 0u;
         }
 #elif defined(ARCH_RV32)
         if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u) {
-            mc_companion_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_comp_base, g_app_ota_slot);
+            mc_companion_flush_prefs(&g_node_state, &g_esp_flash_ops,
+                                     g_esp_comp_base, g_app_ota_slot, now_ms,
+                                     &g_comp_persist_retry, comp_persist_log_cb);
+        } else {
+            g_cli_prefs.prefs_dirty = 0u;
         }
 #else
         if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u) {
-            mc_companion_save_prefs(&g_node_state, &g_esp_flash_ops, g_esp_comp_base, g_nvm_stage);
+            mc_companion_flush_prefs(&g_node_state, &g_esp_flash_ops,
+                                     g_esp_comp_base, g_nvm_stage, now_ms,
+                                     &g_comp_persist_retry, comp_persist_log_cb);
+        } else {
+            g_cli_prefs.prefs_dirty = 0u;
         }
 #endif
     }
     if (g_comp_gps_dirty == 0u) return;
-    g_comp_gps_dirty = 0u;
+    if (g_comp_ui_retry.fail_streak != 0u &&
+        (i32)(now_ms - g_comp_ui_retry.next_retry_ms) < 0) {
+        return;
+    }
 
     u8 buf[8];
     mc_wr_le32(buf, UI_PREFS_MAGIC);
@@ -723,15 +753,37 @@ static void comp_mcui_poll_save(void) {
     buf[6] = (u8)g_node_state.tz_quarter_hrs;
     buf[7] = 0u;
 
+    u32 ui_ok = 1u;
 #if defined(ARCH_ARM)
-    if (g_nrf_sim_flash_ptr != 0u) return;
-    mc_storage_save_pair_safe(g_app_flash_ops, UI_PREFS_FLASH_A, UI_PREFS_FLASH_B, buf, 8u);
+    if (g_nrf_sim_flash_ptr == 0u) {
+        ui_ok = mc_storage_save_pair_safe(g_app_flash_ops, UI_PREFS_FLASH_A, UI_PREFS_FLASH_B, buf, 8u);
+    }
 #else
-    if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u || g_esp_comp_size < 0xE000u) return;
-    mc_storage_save_pair_safe(&g_esp_flash_ops,
-                              g_esp_comp_base + 0xC000u,
-                              g_esp_comp_base + 0xD000u, buf, 8u);
+    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0xE000u) {
+        ui_ok = mc_storage_save_pair_safe(&g_esp_flash_ops,
+                                          g_esp_comp_base + 0xC000u,
+                                          g_esp_comp_base + 0xD000u, buf, 8u);
+    }
 #endif
+    if (ui_ok != 0u) {
+        g_comp_gps_dirty = 0u;
+        g_comp_ui_retry.fail_streak   = 0u;
+        g_comp_ui_retry.next_retry_ms = 0u;
+    } else {
+        u32 shift = (u32)g_comp_ui_retry.fail_streak;
+        if (shift > 4u) shift = 4u;
+        u32 wait_ms = 2000u << shift;
+        if (wait_ms > 30000u) wait_ms = 30000u;
+        if (g_comp_ui_retry.fail_streak < 255u) g_comp_ui_retry.fail_streak++;
+        g_comp_ui_retry.next_retry_ms = now_ms + wait_ms;
+        mc_stats_note_err_event();
+        u8 line[96];
+        u32 lpos = 0u;
+        mc_buf_puts(line, sizeof(line), &lpos, "ERR: flash save failed (ui), retry in ");
+        mc_buf_put_u32(line, sizeof(line), &lpos, mc_udiv32(wait_ms + 999u, 1000u));
+        mc_buf_puts(line, sizeof(line), &lpos, "s\r\n");
+        comp_persist_log_cb(line, lpos);
+    }
 }
 
 /* ============================================================================
@@ -955,8 +1007,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
         }
         if (g_node_state.flags & NODE_FLAG_ADVERT) comp_send_advert();
         if (g_node_state.flags & NODE_FLAG_POWEROFF) {
-            comp_contacts_poll_save(1u);
-            comp_mcui_poll_save();
+            comp_mcui_poll_save(1u);
             comp_refresh_ui(now_ms);
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_POWEROFF);
 #if defined(ARCH_ARM)
@@ -1697,6 +1748,8 @@ static void comp_boot_init(void) {
     g_last_sec_ms = now;
     g_last_batt_ms = now;
     g_last_agc_ms = now;
+    memset(&g_comp_persist_retry, 0, sizeof(g_comp_persist_retry));
+    memset(&g_comp_ui_retry, 0, sizeof(g_comp_ui_retry));
     mc_comp_txq_init(&g_comp_txq);
     mc_fwpull_init(now, 0u);
     {
@@ -1907,6 +1960,8 @@ static void comp_boot_init(void) {
     mc_wifi_rt_set_node(&g_node_state);
     g_wifi_auto = 0u;
     mc_comp_txq_init(&g_comp_txq);
+    memset(&g_comp_persist_retry, 0, sizeof(g_comp_persist_retry));
+    memset(&g_comp_ui_retry, 0, sizeof(g_comp_ui_retry));
     u32 now = hal_millis();
     g_last_sec_ms = now;
     g_last_agc_ms = now;
@@ -1961,7 +2016,7 @@ void app_main(void) {
 #endif
 #endif
         comp_poll_ble(now_ms);
-        comp_mcui_poll_save();
+        comp_mcui_poll_save(0u);
 
         /* Stream next CMD_GET_CONTACTS iterator frame (paced to BLE TX room) */
 #if defined(ARCH_ARM)
@@ -2085,8 +2140,7 @@ void app_main(void) {
         }
 #endif
         if (g_node_state.flags & NODE_FLAG_POWEROFF) {
-            comp_contacts_poll_save(1u);
-            comp_mcui_poll_save();
+            comp_mcui_poll_save(1u);
             comp_refresh_ui(now_ms);
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_POWEROFF);
 #if defined(ARCH_ARM)

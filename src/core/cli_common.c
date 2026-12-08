@@ -483,6 +483,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             return pos;
         }
         cp->fem_rxgain = on;
+        cp->prefs_dirty = 1u;
         u32 *lna = (u32 *)mc_weak_ptr((void *)&g_fem_lna_en);
         if (lna) *lna = (u32)on;
         void (*fem_fn)(u32) = (void (*)(u32))mc_weak_ptr((void *)hal_radio_fem_mode);

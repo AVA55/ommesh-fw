@@ -73,6 +73,11 @@ extern void mc_rptr_log_rx(void (*log_write)(const u8 *buf, u32 len),
 extern u32  mc_repeater_flush_dirty(void *node, void *ps, const void *fl, u32 data_base,
                                     u8 *scratch_4k, u32 now_ms, void *retry,
                                     void (*log_write)(const u8 *buf, u32 len));
+extern u32  mc_companion_flush_prefs(void *node, const void *fl, u32 comp_base,
+                                     u8 *scratch_4k, u32 now_ms, void *retry,
+                                     void (*log_write)(const u8 *buf, u32 len));
+extern u32  mc_cli_radio_prefs(void *node, u32 serial, u32 is_comp,
+                               const u8 *cmd, u32 len, u8 *resp, u32 cap);
 extern u32  mc_dutycycle_allow(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 factor);
 extern u32  g_rptr_txq_len;
 #if !defined(ARCH_RV32)
@@ -3004,6 +3009,141 @@ static void test_sec21_issues_25_30(void) {
     sec_end();
 }
 
+/* ============================================================================
+ * 22. Issues #31-#32 Regression Suite (FEM RX Gain Persistence & Companion Flash Retry)
+ * ============================================================================ */
+static void test_sec22_issues_31_32(void) {
+    sec_begin("22. Issues #31-#32 Regression Suite");
+    u32 n;
+    TestPersistRetry retry;
+
+    /* --- Issue #31: set radio.fem.rxgain marks prefs_dirty directly & survives reboot --- */
+    /* 31a. Direct mc_cli_radio_prefs() call sets prefs_dirty without outer CLI wrapper */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    mc_cli_prefs_reset();
+    t_node_c[NODE_OFF_BOARD_ID] = BOARD_T096;
+    g_fem_lna_en = 1u;
+    memset(&retry, 0, sizeof(retry));
+    /* Nothing dirty yet -> flush returns 0 */
+    expect_cond("#31: clean companion prefs do not flush",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch,
+                                         1000u, &retry, t19_log_cb) == 0u, "clean_no_flush");
+    n = mc_cli_radio_prefs(t_node_c, 1u, 1u, (const u8 *)"set radio.fem.rxgain off", 24u,
+                           t_resp, sizeof(t_resp));
+    expect_eq("#31: direct mc_cli_radio_prefs set radio.fem.rxgain off OK",
+              t_resp, n, "OK - LoRa FEM RX gain off");
+    expect_cond("#31: direct set radio.fem.rxgain marks prefs_dirty & flushes",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch,
+                                         1100u, &retry, t19_log_cb) == 1u, "direct_flushed");
+    /* Simulate reboot: reset RAM prefs & restore boot default g_fem_lna_en=1, reload flash */
+    mc_cli_prefs_reset();
+    g_fem_lna_en = 1u;
+    expect_cond("#31: companion flash reload succeeds",
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch) == 1u,
+                "reload_ok");
+    n = comp_cmd("get radio.fem.rxgain");
+    expect_eq("#31: T096 Companion radio.fem.rxgain persists as off after reboot",
+              t_resp, n, "> off");
+    expect_cond("#31: T096 Companion g_fem_lna_en restored to 0 on reboot",
+                g_fem_lna_en == 0u, "lna_restored_0");
+
+    /* 31b. Heltec V4.3 Companion solo command round-trip (off -> reboot -> on -> reboot) */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    mc_cli_prefs_reset();
+    t_node_c[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+    g_fem_kind = 1u; /* KCT8103L (V4.3) */
+    g_fem_lna_en = 1u;
+    memset(&retry, 0, sizeof(retry));
+    n = comp_cmd("set radio.fem.rxgain off");
+    expect_eq("#31: V4.3 Companion set radio.fem.rxgain off OK",
+              t_resp, n, "OK - LoRa FEM RX gain off");
+    expect_cond("#31: V4.3 Companion solo command triggers flash save",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch,
+                                         2000u, &retry, t19_log_cb) == 1u, "v43_flushed");
+    mc_cli_prefs_reset();
+    g_fem_lna_en = 1u;
+    mc_companion_load_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
+    n = comp_cmd("get radio.fem.rxgain");
+    expect_eq("#31: V4.3 Companion get radio.fem.rxgain is off after reboot",
+              t_resp, n, "> off");
+    expect_cond("#31: V4.3 Companion g_fem_lna_en restored to 0 on reboot",
+                g_fem_lna_en == 0u, "v43_lna_0");
+
+    /* 31c. Repeater solo command round-trip on Heltec V4.3 */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    mc_cli_prefs_reset();
+    t_node_r[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+    g_fem_kind = 1u;
+    g_fem_lna_en = 1u;
+    memset(&retry, 0, sizeof(retry));
+    /* Flush any stale dirty flags from prior tests */
+    mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0x00000u,
+                            g_con_scratch, 2500u, &retry, t19_log_cb);
+    n = rptr_cmd("set radio.fem.rxgain off");
+    expect_eq("#31: V4.3 Repeater set radio.fem.rxgain off OK",
+              t_resp, n, "OK - LoRa FEM RX gain off");
+    expect_cond("#31: V4.3 Repeater solo command triggers flash save",
+                (mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0x00000u,
+                                         g_con_scratch, 3000u, &retry, t19_log_cb) & 1u) != 0u,
+                "rptr_flushed");
+    mc_cli_prefs_reset();
+    g_fem_lna_en = 1u;
+    mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0x00000u, g_con_scratch);
+    n = rptr_cmd("get radio.fem.rxgain");
+    expect_eq("#31: V4.3 Repeater get radio.fem.rxgain is off after reboot",
+              t_resp, n, "> off");
+    expect_cond("#31: V4.3 Repeater g_fem_lna_en restored to 0 on reboot",
+                g_fem_lna_en == 0u, "rptr_lna_0");
+
+    /* --- Issue #32: Companion flash save error preserves dirty, reports error, retries after pause --- */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    mc_cli_prefs_reset();
+    t_node_c[NODE_OFF_BOARD_ID] = BOARD_T096;
+    g_fem_lna_en = 1u;
+    memset(&retry, 0, sizeof(retry));
+    g_t19_log_len = 0u;
+    comp_cmd("set radio.fem.rxgain off");
+    comp_cmd("set af 5");
+    g_cfl_fail_writes = 1u; /* first flash write fails */
+
+    u32 cf1 = mc_companion_flush_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch,
+                                       10000u, &retry, t19_log_cb);
+    expect_cond("#32: first companion flash save fails & reports error",
+                (cf1 & 2u) != 0u && retry.fail_streak == 1u &&
+                retry.next_retry_ms == 12000u &&
+                t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "flash save failed") >= 0,
+                "comp_fail1");
+
+    u32 cf2 = mc_companion_flush_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch,
+                                       11000u, &retry, t19_log_cb);
+    expect_cond("#32: companion retry paused during backoff window",
+                cf2 == 0u && retry.fail_streak == 1u, "comp_paused");
+
+    u32 cf3 = mc_companion_flush_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch,
+                                       12500u, &retry, t19_log_cb);
+    expect_cond("#32: companion retry succeeds after backoff & clears dirty",
+                (cf3 & 1u) != 0u && (cf3 & 2u) == 0u && retry.fail_streak == 0u, "comp_retry_ok");
+
+    u32 cf4 = mc_companion_flush_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch,
+                                       15000u, &retry, t19_log_cb);
+    expect_cond("#32: subsequent companion flush is no-op once dirty cleared",
+                cf4 == 0u, "comp_clean_after");
+
+    /* Read back persisted prefs after simulated reboot */
+    mc_cli_prefs_reset();
+    g_fem_lna_en = 1u;
+    expect_cond("#32: persisted companion prefs read back after retry",
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch) == 1u,
+                "comp_reload");
+    n = comp_cmd("get radio.fem.rxgain");
+    expect_eq("#32: radio.fem.rxgain recovered after companion retry", t_resp, n, "> off");
+    expect_cond("#32: af=5 & g_fem_lna_en=0 recovered after companion retry",
+                mc_rptr_get_af() == 5u && g_fem_lna_en == 0u, "comp_vals_recovered");
+
+    g_fem_lna_en = 1u;
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -3029,6 +3169,7 @@ void test_main(void) {
     test_sec19_issues_regression();
     test_sec20_issues_14_24();
     test_sec21_issues_25_30();
+    test_sec22_issues_31_32();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);
