@@ -207,6 +207,7 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
 
     /* H5: reject replayed login packets (non-increasing timestamp for existing peer) */
     u32 login_ts = mc_rd_le32(&plain[0]);
+    bool acl_changed = !shared_login;
     {
         u32 acnt = g_rptr_admin_cnt;
         if (acnt > 16u) acnt = 16u;
@@ -214,6 +215,9 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
             if (memcmp(g_rptr_admin_acl[i].pub32, &pkt->payload[1], MC_PUB_KEY_SIZE) == 0) {
                 if (g_rptr_admin_acl[i].last_ts != 0u && login_ts <= g_rptr_admin_acl[i].last_ts) {
                     return 0u;
+                }
+                if (g_rptr_admin_acl[i].perm == perm && g_rptr_admin_acl[i].shared_login == 0u) {
+                    acl_changed = false;
                 }
                 break;
             }
@@ -225,6 +229,9 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
     }
     if (!shared_login && mc_acl_add) {
         mc_acl_add(&pkt->payload[1], perm);
+    }
+    if (acl_changed) {
+        g_cli_prefs.acl_dirty = 1u;
     }
 
     if (out_reply_pkt) {

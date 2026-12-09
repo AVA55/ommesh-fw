@@ -17,6 +17,7 @@ extern i32  hal_wifi_tx_raw(const u8 *frame, u32 len)  __attribute__((weak));
 extern void hal_wifi_deinit(void)                      __attribute__((weak));
 extern void hal_wifi_rf_sleep(void)                    __attribute__((weak));
 extern void hal_wifi_rf_wake(u32 ch)                   __attribute__((weak));
+extern void hal_wifi_recover(void)                     __attribute__((weak));
 extern void hal_wifi_diag(u32 *out6)                   __attribute__((weak));
 extern void hal_delay_ms(u32 ms)                       __attribute__((weak));
 extern void hal_esp_ota_select_slot(u32 slot, u32 st)  __attribute__((weak));
@@ -92,6 +93,8 @@ static u32 g_wifi_mqtt_rtx_len;
 static u32 g_wifi_mqtt_rtx_seq;
 static u32 g_wifi_mqtt_rtx_try;
 static u32 g_wifi_mqtt_syn_fails;
+static u32 g_wifi_rx_last_ms;
+static u32 g_wifi_rx_stalls;
 static u8  g_wifi_mqtt_rtx[1280];
 static u8  g_wifi_mqtt_topic[96];
 static u8  g_wifi_mqtt_json[1152];
@@ -271,6 +274,8 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_wifi_mqtt_pub_cnt   = 0u;
     g_wifi_mqtt_rtx_len   = 0u;
     g_wifi_mqtt_syn_fails = 0u;
+    g_wifi_rx_last_ms     = 0u;
+    g_wifi_rx_stalls      = 0u;
     g_mqtt_q_head         = 0u;
     g_mqtt_q_tail         = 0u;
     g_wifi_mqtt_nf        = -115;
@@ -542,10 +547,12 @@ static void wrt_mqtt_poll(const NodeState *node, u32 now_ms) {
             return;
         }
         if (tst == TCP_ST_CLOSED || (u32)(now_ms - g_wifi_mqtt_ms) >= 5000u) {
-#if defined(ARCH_XTENSA)
+#if !defined(ARCH_ARM)
             wrt_mqtt_drop(now_ms, 5000u);
             if (++g_wifi_mqtt_syn_fails >= 3u) {
                 g_wifi_mqtt_syn_fails = 0u;
+                void (*rec)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_recover);
+                if (rec) rec();
                 g_wifi_mac.flags &= (u8)~WIFI_FLG_PTK_VALID;
                 g_wifi_mac.state = WIFI_ST_AUTH;
             }
@@ -804,6 +811,8 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
 #if defined(ARCH_XTENSA)
                         const u32 *bcfg = (const u32 *)mc_weak_ptr(g_board_cfg);
                         if (bcfg && bcfg[7] != 0u) mname = (const char *)(uintptr_t)bcfg[7];
+#elif defined(ARCH_RV32)
+                        mname = "XIAO C6";
 #endif
                         for (u32 k = 0; k < 39u && mname[k] != 0; k++) body[20u + k] = (u8)mname[k];
                         memcpy(body + 60u, k_fw_ver, 14u);
@@ -1490,6 +1499,23 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
     } else {
         /* WIFI_ST_CONNECTED */
         g_wifi_hs_tries = 0u;
+#if !defined(ARCH_ARM)
+        if (!g_wifi_ps_asleep) {
+            if (g_wifi_rx_last_ms == 0u) {
+                g_wifi_rx_last_ms = now_ms ? now_ms : 1u;
+            } else if ((u32)(now_ms - g_wifi_rx_last_ms) >= 15000u) {
+                /* 15s total 802.11 RX silence (0 beacons): recover WMAC; re-auth on 2nd consecutive silence */
+                g_wifi_rx_last_ms = now_ms ? now_ms : 1u;
+                void (*rec)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_recover);
+                if (rec) rec();
+                if (++g_wifi_rx_stalls >= 2u) {
+                    g_wifi_rx_stalls = 0u;
+                    g_wifi_mac.flags &= (u8)~WIFI_FLG_PTK_VALID;
+                    g_wifi_mac.state = WIFI_ST_AUTH;
+                }
+            }
+        }
+#endif
         u8 dst = g_wifi_net.dhcp_state;
         if (dst == DHCP_ST_DISCOVER || dst == DHCP_ST_REQUEST) {
             if ((u32)(now_ms - g_wifi_net.dhcp_ms) >= 2000u) {
@@ -1649,6 +1675,8 @@ rx_poll:;
     }
 
     g_wifi_rx_cnt++;
+    g_wifi_rx_last_ms = now_ms ? now_ms : 1u;
+    g_wifi_rx_stalls  = 0u;
     u32 tx_len = 0, eth_len = 0;
     i32 ev = mc_wifi_handle_rx(&g_wifi_mac, g_wifi_rx802, rx_len,
                                g_wifi_tx802, &tx_len, g_wifi_eth_rx, &eth_len);

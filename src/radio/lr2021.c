@@ -354,7 +354,8 @@ i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
             return -1;
         }
         if (out_snr)  *out_snr  = (i8)st[2];
-        if (out_rssi) *out_rssi = st[3];
+        /* Clamp > 0 dBm close-range wraparound (e.g. 254 -> -1 dBm instead of -254 dBm) */
+        if (out_rssi) *out_rssi = (st[3] > 160u) ? 1u : st[3];
     }
 
     lr2021_set_rx();

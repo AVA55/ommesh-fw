@@ -452,6 +452,7 @@ typedef struct {
     u8  prefs_dirty;
     u8  regions_dirty;
     u8  identity_dirty;
+    u8  acl_dirty;
     u8  temp_radio_state;      /* 0=idle, 1=pending_apply, 2=active_revert */
     u8  temp_radio_saved;      /* 1=saved_radio holds original permanent profile */
     u32 temp_radio_deadline_ms;

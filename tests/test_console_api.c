@@ -3147,6 +3147,23 @@ static void test_sec22_issues_31_32(void) {
     expect_cond("#31: V4.3 Repeater g_fem_lna_en restored to 0 on reboot",
                 g_fem_lna_en == 0u, "rptr_lna_0");
 
+    /* 31d. Admin ACL persists across reboot via Blob::Acl (+0x4000/+0x5000) */
+    g_rptr_admin_cnt = 0u;
+    memset(g_rptr_admin_acl, 0, 16u * 40u);
+    n = rptr_cmd("setperm 0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20 3");
+    expect_eq("ACL persist: setperm admin OK", t_resp, n, "OK");
+    expect_cond("ACL persist: flush saves Blob::Acl",
+                (mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0x00000u,
+                                         g_con_scratch, 3500u, &retry, t19_log_cb) & 1u) != 0u,
+                "acl_flushed");
+    g_rptr_admin_cnt = 0u;
+    memset(g_rptr_admin_acl, 0, 16u * 40u);
+    mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0x00000u, g_con_scratch);
+    expect_cond("ACL persist: admin entry restored after reboot",
+                g_rptr_admin_cnt >= 1u && g_rptr_admin_acl[0] == 0x01u &&
+                g_rptr_admin_acl[31] == 0x20u && g_rptr_admin_acl[32] == 3u,
+                "acl_restored");
+
     /* --- Issue #32: Companion flash save error preserves dirty, reports error, retries after pause --- */
     memset(g_con_flash, 0xFF, sizeof(g_con_flash));
     mc_cli_prefs_reset();

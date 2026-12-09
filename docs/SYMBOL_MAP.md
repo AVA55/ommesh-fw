@@ -40,7 +40,7 @@
 | `hal` | `uart_usb_jtag.S` | — | — | 245 |
 | `hal` | `usb_jtag.S` | — | 175 | — |
 | `hal` | `wdt_clk.S` | — | 663 | 869 |
-| `hal` | `wifi_c6.S` | — | 1667 | — |
+| `hal` | `wifi_c6.S` | — | 1688 | — |
 | `hal` | `wifi_s3.S` | — | — | 1724 |
 
 ## Global Symbols by Subsystem
@@ -222,16 +222,17 @@
 | `hal_wdt_arm_20s` | func | — | — | `wdt_clk.S:L126-L144` (19L) |
 | `hal_wdt_disable` | func | — | `wdt_clk.S:L85-L115` (31L) | `wdt_clk.S:L66-L115` (50L) |
 | `hal_wdt_feed` | func | `clock_rtc.S:L222-L227` (6L) | — | `wdt_clk.S:L149-L160` (12L) |
-| `hal_wifi_deinit` | func | — | `wifi_c6.S:L1617-L1641` (25L) | `wifi_s3.S:L1676-L1704` (29L) |
-| `hal_wifi_diag` | func | — | `wifi_c6.S:L1646-L1667` (22L) | `wifi_s3.S:L1711-L1724` (14L) |
+| `hal_wifi_deinit` | func | — | `wifi_c6.S:L1638-L1662` (25L) | `wifi_s3.S:L1676-L1704` (29L) |
+| `hal_wifi_diag` | func | — | `wifi_c6.S:L1667-L1688` (22L) | `wifi_s3.S:L1711-L1724` (14L) |
 | `hal_wifi_init` | func | — | `wifi_c6.S:L886-L907` (22L) | `wifi_s3.S:L1082-L1273` (192L) |
 | `hal_wifi_poll_rx` | func | — | `wifi_c6.S:L1365-L1461` (97L) | `wifi_s3.S:L1283-L1335` (53L) |
 | `hal_wifi_read_mac` | func | — | `wifi_c6.S:L144-L155` (12L) | `wifi_s3.S:L302-L314` (13L) |
+| `hal_wifi_recover` | func | — | `wifi_c6.S:L1603-L1630` (28L) | — |
 | `hal_wifi_rf_sleep` | func | — | — | `wifi_s3.S:L1519-L1579` (61L) |
 | `hal_wifi_rf_wake` | func | — | — | `wifi_s3.S:L1586-L1666` (81L) |
 | `hal_wifi_set_bssid` | func | — | `wifi_c6.S:L163-L187` (25L) | `wifi_s3.S:L324-L339` (16L) |
 | `hal_wifi_set_channel` | func | — | `wifi_c6.S:L197-L321` (125L) | `wifi_s3.S:L471-L651` (181L) |
-| `hal_wifi_tx_raw` | func | — | `wifi_c6.S:L1471-L1609` (139L) | `wifi_s3.S:L1345-L1438` (94L) |
+| `hal_wifi_tx_raw` | func | — | `wifi_c6.S:L1471-L1593` (123L) | `wifi_s3.S:L1345-L1438` (94L) |
 | `hal_wifi_wmac_init` | func | — | `wifi_c6.S:L1162-L1354` (193L) | — |
 | `s3_bt_rf_hw_freq_init` | func | — | — | `ble/ble_s3_rf_freq.inc:L254-L420` (167L) |
 | `s3_bt_track_rfpll` | func | — | — | `ble/ble_s3_rf_freq.inc:L438-L546` (109L) |

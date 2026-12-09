@@ -1494,26 +1494,10 @@ hal_wifi_tx_raw:
     li      t2, 2
     bltu    t1, t2, .Lc6t_err
     sw      zero, 0(t0)
-    /* Persistent TXQ0/BB freeze recovery: full WMAC soft-reset + restore BSSID + retune channel/BB/CCA */
+    /* Persistent TXQ0/BB freeze recovery via shared hal_wifi_recover */
     addi    sp, sp, -16
     sw      ra, 12(sp); sw a0, 8(sp); sw a1, 4(sp)
-    la      a0, g_c6_mac
-    call    hal_wifi_wmac_init
-    la      t0, g_c6_bssid_set
-    lw      t0, 0(t0)
-    beqz    t0, 1f
-    la      a0, g_c6_bssid
-    call    hal_wifi_set_bssid
-1:  la      t0, g_c6_wifi_ch
-    lw      a0, 0(t0)
-    bnez    a0, 2f
-    li      a0, 1
-2:  call    hal_wifi_set_channel
-    li      t0, ROM_C6_PBUS_WORKMODE;  jalr t0
-    li      t0, ROM_C6_ENABLE_AGC;     jalr t0
-    li      t0, ROM_C6_ENABLE_CCA;     jalr t0
-    li      a0, 0; li a1, 0; li t0, 0x40001210; jalr t0
-    li      t0, 0x600A0414; lw t1, 0(t0); ori t1, t1, 3; sw t1, 0(t0)
+    call    hal_wifi_recover
     lw      a1, 4(sp); lw a0, 8(sp); lw ra, 12(sp)
     addi    sp, sp, 16
     j       .Lc6t_copy
@@ -1607,6 +1591,43 @@ hal_wifi_tx_raw:
     li      a0, -1
     ret
     .size hal_wifi_tx_raw, .-hal_wifi_tx_raw
+
+/* ============================================================================
+ * void hal_wifi_recover(void)
+ *   Full WMAC soft-reset + restore MAC/BSSID + retune channel/BB/CCA without
+ *   dropping STA association or IP (called on persistent TXQ0 or RX silence).
+ * ============================================================================ */
+    .section .text.hal_wifi_recover, "ax", @progbits
+    .globl hal_wifi_recover
+    .type hal_wifi_recover, @function
+hal_wifi_recover:
+    la      t0, g_c6_wifi_up
+    lw      t0, 0(t0)
+    beqz    t0, .Lc6rec_ret
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    la      a0, g_c6_mac
+    call    hal_wifi_wmac_init
+    la      t0, g_c6_bssid_set
+    lw      t0, 0(t0)
+    beqz    t0, 1f
+    la      a0, g_c6_bssid
+    call    hal_wifi_set_bssid
+1:  la      t0, g_c6_wifi_ch
+    lw      a0, 0(t0)
+    bnez    a0, 2f
+    li      a0, 1
+2:  call    hal_wifi_set_channel
+    li      t0, ROM_C6_PBUS_WORKMODE;  jalr t0
+    li      t0, ROM_C6_ENABLE_AGC;     jalr t0
+    li      t0, ROM_C6_ENABLE_CCA;     jalr t0
+    li      a0, 0; li a1, 0; li t0, 0x40001210; jalr t0
+    li      t0, 0x600A0414; lw t1, 0(t0); ori t1, t1, 3; sw t1, 0(t0)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+.Lc6rec_ret:
+    ret
+    .size hal_wifi_recover, .-hal_wifi_recover
 
 /* ============================================================================
  * void hal_wifi_deinit(void)

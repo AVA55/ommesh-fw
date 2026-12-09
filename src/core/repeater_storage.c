@@ -707,6 +707,28 @@ u32 mc_repeater_save_regions(const FlashOps *fl, u32 data_base, u8 *scratch_4k) 
     return mc_storage_save_pair_safe(fl, data_base + 0xA000u, data_base + 0xB000u, scratch_4k, len);
 }
 
+u32 mc_repeater_save_acl(const FlashOps *fl, u32 data_base, u8 *scratch_4k) {
+    if (!fl || !scratch_4k || !mc_storage_save_pair_safe) return 0u;
+    u32 cnt = g_rptr_admin_cnt;
+    if (cnt > 16u) cnt = 16u;
+    u32 pos = 0u;
+    for (u32 i = 0u; i < cnt; i++) {
+        const AdminAclEntry *e = &g_rptr_admin_acl[i];
+        if (e->perm == 0u || e->shared_login != 0u) continue;
+        if (pos + 136u > 3584u) break;
+        memset(scratch_4k + pos, 0, 136u);
+        memcpy(scratch_4k + pos, e->pub32, 32u);
+        scratch_4k[pos + 32u] = e->perm;
+        pos += 136u;
+    }
+    if (pos == 0u) {
+        /* Write a single cleared 136-byte tombstone record so load_mcrs_flash yields empty ACL */
+        memset(scratch_4k, 0, 136u);
+        pos = 136u;
+    }
+    return mc_storage_save_pair_safe(fl, data_base + 0x4000u, data_base + 0x5000u, scratch_4k, pos);
+}
+
 u32 mc_repeater_save_identity(const NodeState *node, const FlashOps *fl, u32 data_base) {
     if (!node || !fl || !mc_storage_save_pair_safe) return 0u;
     u8 id96[96];
@@ -763,8 +785,9 @@ u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
     u8 do_prefs = pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty;
     u8 do_reg   = g_cli_prefs.regions_dirty;
     u8 do_id    = g_cli_prefs.identity_dirty;
+    u8 do_acl   = g_cli_prefs.acl_dirty;
     u8 do_erase = g_cli_prefs.erase_req;
-    if ((do_prefs | do_reg | do_id | do_erase) == 0u) {
+    if ((do_prefs | do_reg | do_id | do_acl | do_erase) == 0u) {
         if (retry) {
             retry->fail_streak   = 0u;
             retry->next_retry_ms = 0u;
@@ -788,6 +811,7 @@ u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
             g_cli_prefs.prefs_dirty    = 0u;
             g_cli_prefs.regions_dirty  = 0u;
             g_cli_prefs.identity_dirty = 0u;
+            g_cli_prefs.acl_dirty      = 0u;
             g_cli_prefs.erase_req      = 0u;
             node->flags |= NODE_FLAG_REBOOT;
             res |= 5u; /* saved + erased_reboot */
@@ -822,6 +846,15 @@ u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
                 res |= 1u;
             } else {
                 if (!failed_kind) failed_kind = "identity";
+                res |= 2u;
+            }
+        }
+        if (do_acl) {
+            if (mc_repeater_save_acl(fl, data_base, scratch_4k) != 0u) {
+                g_cli_prefs.acl_dirty = 0u;
+                res |= 1u;
+            } else {
+                if (!failed_kind) failed_kind = "acl";
                 res |= 2u;
             }
         }

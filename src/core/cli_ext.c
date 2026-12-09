@@ -289,6 +289,7 @@ static void cmd_setperm(const u8 *arg, u32 arg_len, u8 *resp, u32 cap, u32 *pos)
         mc_buf_puts(resp, cap, pos, "Err - invalid params");
         return;
     }
+    g_cli_prefs.acl_dirty = 1u;
     mc_buf_puts(resp, cap, pos, "OK");
 }
 
