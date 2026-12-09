@@ -224,6 +224,21 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         } else if ((v = match_pfx(p, "adc_mult=")) != 0) {
             u32 am = parse_scaled(v, 1000u);
             if (am <= 10000u) node->adc_mult_x1000 = (u16)am;
+        } else if ((v = match_pfx(p, "batt_cutoff=")) != 0) {
+            u32 bc = parse_scaled(v, 1u);
+            if (bc == 0u || (bc >= BATT_CUTOFF_MIN_MV && bc <= BATT_CUTOFF_MAX_MV)) {
+                cp->batt_cutoff_mv = (u16)bc;
+            }
+        } else if ((v = match_pfx(p, "batt_resume=")) != 0) {
+            u32 br = parse_scaled(v, 1u);
+            if (br == 0u || (br >= BATT_RESUME_MIN_MV && br <= BATT_RESUME_MAX_MV)) {
+                cp->batt_resume_mv = (u16)br;
+            }
+        } else if ((v = match_pfx(p, "batt_sleep=")) != 0) {
+            u32 bs = parse_scaled(v, 1u);
+            if (bs >= BATT_SLEEP_MIN_MIN && bs <= BATT_SLEEP_MAX_MIN) {
+                cp->batt_sleep_min = (u16)bs;
+            }
         } else if ((v = match_pfx(p, "advert_loc_policy=")) != 0) {
             u32 ap = parse_scaled(v, 1u);
             if (ap <= 2u) node->advert_loc_policy = (u8)ap;
@@ -920,6 +935,9 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_puts(scratch_4k, cap, &pos, "ui_show_clock="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_ui_show_clock ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "screen="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_screen_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "adc_mult="); mc_cli_put_fixed(scratch_4k, cap, &pos, node->adc_mult_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "batt_cutoff="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_cutoff_mv); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "batt_resume="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_resume_mv); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "batt_sleep="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_sleep_min); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "advert_loc_policy="); mc_buf_put_u32(scratch_4k, cap, &pos, node->advert_loc_policy); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     if (g_comp_scope_name[0]) {
         mc_buf_puts(scratch_4k, cap, &pos, "defs_nm=");

@@ -40,6 +40,9 @@ void mc_cli_prefs_ensure_init(void) {
     g_cli_prefs.tx_delay_x1000        = 500u;
     g_cli_prefs.direct_tx_delay_x1000 = 300u;
     g_cli_prefs.af_x1000              = 1000u; /* 50.0% dutycycle */
+    g_cli_prefs.batt_cutoff_mv        = BATT_CUTOFF_DEFAULT_MV;
+    g_cli_prefs.batt_resume_mv        = BATT_RESUME_DEFAULT_MV;
+    g_cli_prefs.batt_sleep_min        = BATT_SLEEP_DEFAULT_MIN;
     g_cli_prefs.flood_advert_interval = 47u;
     g_cli_prefs.gps_interval_h        = 6u;
     g_cli_prefs.bridge_delay_ms       = 500u;
@@ -238,6 +241,100 @@ static u32 split_csv(const u8 *s, u32 len, const u8 **parts, u32 *plens, u32 max
         cur++;
     }
     return cnt;
+}
+
+static bool str_eq_ci(const u8 *a, u32 alen, const char *lit) {
+    u32 i = 0u;
+    while (lit[i] != '\0') {
+        if (i >= alen) return false;
+        u8 ca = a[i];
+        u8 cb = (u8)lit[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (u8)(ca + 32u);
+        if (cb >= 'A' && cb <= 'Z') cb = (u8)(cb + 32u);
+        if (ca != cb) return false;
+        i++;
+    }
+    return i == alen;
+}
+
+static bool parse_batt_mv_range(const u8 *a, u32 alen,
+                                u32 min_mv, u32 max_mv, u32 def_mv, u32 *out_mv) {
+    while (alen > 0u && *a == ' ') { a++; alen--; }
+    while (alen > 0u && a[alen - 1u] == ' ') alen--;
+    if (alen == 0u) return false;
+
+    if (str_eq_ci(a, alen, "off") || mc_str_eq(a, alen, "0")) {
+        *out_mv = 0u;
+        return true;
+    }
+    if (str_eq_ci(a, alen, "default")) {
+        *out_mv = def_mv;
+        return true;
+    }
+
+    bool unit_mv = false;
+    bool unit_v  = false;
+    if (alen >= 3u) {
+        u8 c1 = a[alen - 2u] | 0x20u;
+        u8 c2 = a[alen - 1u] | 0x20u;
+        if (c1 == 'm' && c2 == 'v') {
+            unit_mv = true;
+            alen -= 2u;
+        }
+    }
+    if (!unit_mv && alen >= 2u && (a[alen - 1u] | 0x20u) == 'v') {
+        unit_v = true;
+        alen -= 1u;
+    }
+    while (alen > 0u && a[alen - 1u] == ' ') alen--;
+    if (alen == 0u) return false;
+
+    u32 mv = 0u;
+    if (unit_mv) {
+        if (!mc_cli_parse_u32(a, alen, &mv)) return false;
+    } else if (unit_v) {
+        if (!mc_cli_parse_scaled(a, alen, 1000u, &mv)) return false;
+    } else {
+        bool has_dot = false;
+        for (u32 i = 0u; i < alen; i++) {
+            if (a[i] == '.') { has_dot = true; break; }
+        }
+        if (has_dot) {
+            if (!mc_cli_parse_scaled(a, alen, 1000u, &mv)) return false;
+        } else {
+            u32 raw = 0u;
+            if (!mc_cli_parse_u32(a, alen, &raw)) return false;
+            mv = (raw <= 10u) ? (raw * 1000u) : raw;
+        }
+    }
+
+    if (mv < min_mv || mv > max_mv) return false;
+    *out_mv = mv;
+    return true;
+}
+
+static bool parse_batt_sleep_min(const u8 *a, u32 alen, u32 *out_min) {
+    while (alen > 0u && *a == ' ') { a++; alen--; }
+    while (alen > 0u && a[alen - 1u] == ' ') alen--;
+    if (alen == 0u) return false;
+
+    if (str_eq_ci(a, alen, "default")) {
+        *out_min = BATT_SLEEP_DEFAULT_MIN;
+        return true;
+    }
+    if (alen >= 4u && (a[alen - 3u] | 0x20u) == 'm' &&
+        (a[alen - 2u] | 0x20u) == 'i' && (a[alen - 1u] | 0x20u) == 'n') {
+        alen -= 3u;
+    } else if (alen >= 2u && (a[alen - 1u] | 0x20u) == 'm') {
+        alen -= 1u;
+    }
+    while (alen > 0u && a[alen - 1u] == ' ') alen--;
+    u32 mins = 0u;
+    if (!mc_cli_parse_u32(a, alen, &mins) || mins < BATT_SLEEP_MIN_MIN || mins > BATT_SLEEP_MAX_MIN) {
+        return false;
+    }
+    *out_min = mins;
+    return true;
 }
 
 static bool parse_onoff(const u8 *a, u32 alen, u8 *out) {
@@ -631,6 +728,104 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
 
+    /* get/set batt.cutoff (off / 0, or 2.7-3.4V / 2700-3400mV; cannot exceed current battery) */
+    if (mc_str_eq(cmd, len, "get batt.cutoff")) {
+        if (cp->batt_cutoff_mv == 0u) {
+            mc_buf_puts(resp, cap, &pos, "> off");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "> ");
+            mc_cli_put_fixed(resp, cap, &pos, cp->batt_cutoff_mv, 1000u, 2u);
+            mc_buf_putc(resp, cap, &pos, 'V');
+        }
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set batt.cutoff ")) != 0u) {
+        u32 mv = 0u;
+        if (!parse_batt_mv_range(cmd + pfx, len - pfx,
+                                 BATT_CUTOFF_MIN_MV, BATT_CUTOFF_MAX_MV,
+                                 BATT_CUTOFF_DEFAULT_MV, &mv)) {
+            mc_buf_puts(resp, cap, &pos, "Error: range is 2.7-3.4V (2700-3400mV) or off");
+            return pos;
+        }
+        if (mv != 0u && node->batt_mv >= BATT_CUTOFF_VALID_MV && mv > (u32)node->batt_mv) {
+            mc_buf_puts(resp, cap, &pos, "Error: cannot exceed current battery (");
+            mc_cli_put_fixed(resp, cap, &pos, node->batt_mv, 1000u, 2u);
+            mc_buf_puts(resp, cap, &pos, "V)");
+            return pos;
+        }
+        if (mv != 0u && cp->batt_resume_mv != 0u && mv + BATT_HYST_MIN_MV > (u32)cp->batt_resume_mv) {
+            mc_buf_puts(resp, cap, &pos, "Error: must be at least 0.10V below batt.resume (");
+            mc_cli_put_fixed(resp, cap, &pos, cp->batt_resume_mv, 1000u, 2u);
+            mc_buf_puts(resp, cap, &pos, "V)");
+            return pos;
+        }
+        cp->batt_cutoff_mv = (u16)mv;
+        if (mv == 0u) {
+            mc_buf_puts(resp, cap, &pos, "OK - batt cutoff off");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "OK - batt cutoff ");
+            mc_cli_put_fixed(resp, cap, &pos, mv, 1000u, 2u);
+            mc_buf_putc(resp, cap, &pos, 'V');
+        }
+        return pos;
+    }
+
+    /* get/set batt.resume (off / 0 = permanent poweroff, or 2.8-4.1V / 2800-4100mV wake threshold) */
+    if (mc_str_eq(cmd, len, "get batt.resume")) {
+        if (cp->batt_resume_mv == 0u) {
+            mc_buf_puts(resp, cap, &pos, "> off");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "> ");
+            mc_cli_put_fixed(resp, cap, &pos, cp->batt_resume_mv, 1000u, 2u);
+            mc_buf_putc(resp, cap, &pos, 'V');
+        }
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set batt.resume ")) != 0u) {
+        u32 mv = 0u;
+        if (!parse_batt_mv_range(cmd + pfx, len - pfx,
+                                 BATT_RESUME_MIN_MV, BATT_RESUME_MAX_MV,
+                                 BATT_RESUME_DEFAULT_MV, &mv)) {
+            mc_buf_puts(resp, cap, &pos, "Error: range is 2.8-4.1V (2800-4100mV) or off");
+            return pos;
+        }
+        if (mv != 0u && cp->batt_cutoff_mv != 0u && mv < (u32)cp->batt_cutoff_mv + BATT_HYST_MIN_MV) {
+            mc_buf_puts(resp, cap, &pos, "Error: must be at least 0.10V above batt.cutoff (");
+            mc_cli_put_fixed(resp, cap, &pos, cp->batt_cutoff_mv, 1000u, 2u);
+            mc_buf_puts(resp, cap, &pos, "V)");
+            return pos;
+        }
+        cp->batt_resume_mv = (u16)mv;
+        if (mv == 0u) {
+            mc_buf_puts(resp, cap, &pos, "OK - batt resume off");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "OK - batt resume ");
+            mc_cli_put_fixed(resp, cap, &pos, mv, 1000u, 2u);
+            mc_buf_putc(resp, cap, &pos, 'V');
+        }
+        return pos;
+    }
+
+    /* get/set batt.sleep (5-120 min, default 30 min — wake interval while in low-batt sleep) */
+    if (mc_str_eq(cmd, len, "get batt.sleep")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, cp->batt_sleep_min);
+        mc_buf_puts(resp, cap, &pos, " min");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set batt.sleep ")) != 0u) {
+        u32 mins = 0u;
+        if (!parse_batt_sleep_min(cmd + pfx, len - pfx, &mins)) {
+            mc_buf_puts(resp, cap, &pos, "Error: range is 5-120 minutes");
+            return pos;
+        }
+        cp->batt_sleep_min = (u16)mins;
+        mc_buf_puts(resp, cap, &pos, "OK - batt sleep ");
+        mc_buf_put_u32(resp, cap, &pos, mins);
+        mc_buf_puts(resp, cap, &pos, " min");
+        return pos;
+    }
+
     /* get extra.sf */
     if (!is_comp && mc_str_eq(cmd, len, "get extra.sf")) {
         mc_buf_puts(resp, cap, &pos, "No extra SF configured");
@@ -812,6 +1007,36 @@ u32 mc_cli_sensor_ext(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
 /* ============================================================================
  * Runtime Helpers: tempradio FSM & discover.neighbors Packet Builder
  * ============================================================================ */
+u32 mc_batt_cutoff_check(NodeState *node, u32 batt_mv, u32 ext_powered, u8 *low_streak) {
+    mc_cli_prefs_ensure_init();
+    u32 cutoff = (u32)g_cli_prefs.batt_cutoff_mv;
+    if (!node || cutoff == 0u || ext_powered != 0u ||
+        batt_mv < BATT_CUTOFF_VALID_MV || batt_mv >= cutoff) {
+        if (low_streak) *low_streak = 0u;
+        return 0u;
+    }
+    u32 s = low_streak ? ((u32)(*low_streak) + 1u) : BATT_CUTOFF_STRIKES;
+    if (low_streak) *low_streak = (s > 255u) ? 255u : (u8)s;
+    if (s >= BATT_CUTOFF_STRIKES) {
+        if (g_cli_prefs.batt_resume_mv != 0u) {
+            return 2u; /* timed low-battery deep sleep with resume threshold */
+        }
+        node->flags |= NODE_FLAG_POWEROFF;
+        return 1u; /* permanent poweroff */
+    }
+    return 0u;
+}
+
+u32 mc_batt_resume_should_sleep(u32 batt_mv, u32 ext_powered) {
+    mc_cli_prefs_ensure_init();
+    u32 cutoff = (u32)g_cli_prefs.batt_cutoff_mv;
+    u32 resume = (u32)g_cli_prefs.batt_resume_mv;
+    if (cutoff == 0u || resume == 0u || ext_powered != 0u || batt_mv < BATT_CUTOFF_VALID_MV) {
+        return 0u;
+    }
+    return (batt_mv < resume) ? 1u : 0u;
+}
+
 u32 mc_cli_tempradio_tick(NodeState *node, u32 now_ms) {
     CliPrefs *cp = &g_cli_prefs;
     if (!node || cp->temp_radio_state == 0u) return 0u;

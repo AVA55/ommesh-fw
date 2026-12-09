@@ -428,6 +428,9 @@ typedef struct {
     u8  discover_req;
     u8  fw_action_req;         /* 1=check, 2=update, 3=install, 4=rollback */
     u16 agc_reset_s;
+    u16 batt_cutoff_mv;        /* 0=off, or 2700..3400 mV (default 3000) */
+    u16 batt_resume_mv;        /* 0=off (permanent poweroff), or 2800..4100 mV (default 3600) */
+    u16 batt_sleep_min;        /* timed deep-sleep check interval in minutes (5..120, default 30) */
     u16 rx_delay_x1000;        /* 0..20000 */
     u16 tx_delay_x1000;        /* 0..2000 */
     u16 direct_tx_delay_x1000; /* 0..2000 */
@@ -470,6 +473,23 @@ bool mc_cli_parse_u32(const u8 *s, u32 len, u32 *out);
 bool mc_cli_parse_i32(const u8 *s, u32 len, i32 *out);
 bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out);
 void mc_cli_put_fixed(u8 *out, u32 cap, u32 *pos, u32 val, u32 scale, u32 min_dec);
+#define BATT_CUTOFF_DEFAULT_MV  3000u
+#define BATT_CUTOFF_MIN_MV      2700u
+#define BATT_CUTOFF_MAX_MV      3400u
+#define BATT_RESUME_DEFAULT_MV  3600u
+#define BATT_RESUME_MIN_MV      2800u
+#define BATT_RESUME_MAX_MV      4100u
+#define BATT_HYST_MIN_MV        100u
+#define BATT_SLEEP_DEFAULT_MIN  30u
+#define BATT_SLEEP_MIN_MIN      5u
+#define BATT_SLEEP_MAX_MIN      120u
+#define BATT_CUTOFF_VALID_MV    1000u
+#define BATT_CUTOFF_STRIKES     3u
+
+/* Returns: 0 = OK, 1 = permanent poweroff (resume=off), 2 = timed low-batt deep sleep */
+u32  mc_batt_cutoff_check(NodeState *node, u32 batt_mv, u32 ext_powered, u8 *low_streak);
+/* Returns 1 if node waking from low-batt timer sleep should go back to sleep. */
+u32  mc_batt_resume_should_sleep(u32 batt_mv, u32 ext_powered);
 u32  mc_cli_tempradio_tick(NodeState *node, u32 now_ms);
 u32  mc_cli_agc_reset_tick(u32 now_ms, u32 *last_ms, void (*set_rx_fn)(void));
 u32  mc_cli_build_discover_pkt(const NodeState *node, u32 tag, Packet *out_pkt);

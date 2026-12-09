@@ -661,3 +661,84 @@ hal_power_off:
 .Lrpo_ret:
     ret
 .size hal_power_off, .-hal_power_off
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_deep_sleep_sec(u32 secs)
+ *   Low-power timed sleep on ESP32-C6: disables WDT/LED, sleeps in quiet WFI
+ *   for up to `secs` seconds (waking every 1s via hal_idle_sleep_ms or on
+ *   GPIO9 BOOT press). Returns 0 on timer expiry, 1 on GPIO9 press / QEMU.
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_deep_sleep_sec, "ax", @progbits
+.balign 4
+.globl hal_deep_sleep_sec
+.type hal_deep_sleep_sec, @function
+hal_deep_sleep_sec:
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Lrds_btn
+1:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    sw      s1, 4(sp)
+
+    mv      s0, a0                  /* secs */
+    bnez    s0, 2f
+    li      s0, 1
+2:  li      t0, 21600
+    bleu    s0, t0, 3f
+    mv      s0, t0
+3:  call    hal_wdt_disable
+    li      a0, 0
+    call    hal_led_set
+
+    /* Wait for GPIO9 release (+80ms debounce) */
+    li      s1, 500
+4:  li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    andi    t1, t1, (1 << 9)
+    bnez    t1, 5f
+    li      a0, 10
+    call    hal_delay_ms
+    addi    s1, s1, -1
+    bnez    s1, 4b
+5:  li      a0, 80
+    call    hal_delay_ms
+
+    /* Loop in 1s low-power WFI steps until `secs` elapsed or GPIO9 pressed */
+.Lrds_loop:
+    beqz    s0, .Lrds_timer
+    li      a0, 1000
+    call    hal_idle_sleep_ms
+    li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    andi    t1, t1, (1 << 9)
+    beqz    t1, .Lrds_btn_pop
+    addi    s0, s0, -1
+    j       .Lrds_loop
+
+.Lrds_timer:
+    li      a0, 0
+    j       .Lrds_exit
+
+.Lrds_btn_pop:
+    /* Wait for GPIO9 release before returning */
+6:  li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    andi    t1, t1, (1 << 9)
+    beqz    t1, 6b
+    li      a0, 50
+    call    hal_delay_ms
+    li      a0, 1
+.Lrds_exit:
+    lw      s1, 4(sp)
+    lw      s0, 8(sp)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+
+.Lrds_btn:
+    li      a0, 1
+    ret
+.size hal_deep_sleep_sec, .-hal_deep_sleep_sec

@@ -448,6 +448,21 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
             } else if ((v = match_pfx(cur, "adc_mult=")) != NULL) {
                 u32 am = parse_scaled(v, 1000u);
                 if (am <= 10000u) node->adc_mult_x1000 = (u16)am;
+            } else if ((v = match_pfx(cur, "batt_cutoff=")) != NULL) {
+                u32 bc = parse_scaled(v, 1u);
+                if (bc == 0u || (bc >= BATT_CUTOFF_MIN_MV && bc <= BATT_CUTOFF_MAX_MV)) {
+                    cp->batt_cutoff_mv = (u16)bc;
+                }
+            } else if ((v = match_pfx(cur, "batt_resume=")) != NULL) {
+                u32 br = parse_scaled(v, 1u);
+                if (br == 0u || (br >= BATT_RESUME_MIN_MV && br <= BATT_RESUME_MAX_MV)) {
+                    cp->batt_resume_mv = (u16)br;
+                }
+            } else if ((v = match_pfx(cur, "batt_sleep=")) != NULL) {
+                u32 bs = parse_scaled(v, 1u);
+                if (bs >= BATT_SLEEP_MIN_MIN && bs <= BATT_SLEEP_MAX_MIN) {
+                    cp->batt_sleep_min = (u16)bs;
+                }
             } else if ((v = match_pfx(cur, "advert_loc_policy=")) != NULL) {
                 u32 ap = parse_scaled(v, 1u);
                 if (ap <= 2u) node->advert_loc_policy = (u8)ap;
@@ -637,6 +652,9 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     kv_udeg(scratch_4k, cap, &pos, "lat", node->lat_udeg);
     kv_udeg(scratch_4k, cap, &pos, "lon", node->lon_udeg);
     kv_fixed(scratch_4k, cap, &pos, "adc_mult", node->adc_mult_x1000, 1000u);
+    kv_u32(scratch_4k, cap, &pos, "batt_cutoff", cp->batt_cutoff_mv);
+    kv_u32(scratch_4k, cap, &pos, "batt_resume", cp->batt_resume_mv);
+    kv_u32(scratch_4k, cap, &pos, "batt_sleep", cp->batt_sleep_min);
     kv_u32(scratch_4k, cap, &pos, "advert_loc_policy", node->advert_loc_policy);
 
     /* Bridge */

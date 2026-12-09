@@ -419,6 +419,164 @@ hal_power_off:
     .ltorg
     .size hal_power_off, . - hal_power_off
 
+/* ----------------------------------------------------------------------------
+ * u32 hal_deep_sleep_sec(u32 secs)
+ * Cuts all board peripheral rails, drops USBD, resets SAADC EMA, and sleeps
+ * in ultra-low-power System ON WFE (~2 uA, RTC1 running + WDT fed every 2s)
+ * for up to `secs` seconds. Wakes immediately on BTN press or USB VBUS.
+ * Returns: 0 = timer expired, 1 = BTN pressed, 2 = USB VBUS detected (or QEMU).
+ * Register map: r4=board_config, r5=btn_pin, r6=start_ms, r7=target_ms
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_deep_sleep_sec, "ax", %progbits
+    .global hal_deep_sleep_sec
+    .type hal_deep_sleep_sec, %function
+    .thumb_func
+hal_deep_sleep_sec:
+    push    {r4-r8, lr}
+    mov     r7, r0                  /* secs */
+    ldr     r0, =g_nrf_sim_flash_ptr
+    cmp     r0, #0
+    beq     1f
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lds_wake_usb
+1:
+    cmp     r7, #0
+    it      eq
+    moveq   r7, #1
+    movw    r1, #21600
+    cmp     r7, r1
+    it      hi
+    movhi   r7, r1
+    movw    r1, #1000
+    mul     r7, r7, r1              /* target_ms */
+
+    ldr     r4, =board_config
+
+    /* 1. Disable SPIM2 and clear DIO1 SENSE */
+    ldr     r0, =NRF_SPIM2_BASE
+    movs    r1, #0
+    str     r1, [r0, #SPIM_ENABLE]
+    ldrb    r0, [r4, #BCFG_RADIO_DIO1]
+    bl      _gpio_resolve
+    cmp     r1, #0
+    beq     2f
+    add     r0, r1, #GPIO_PIN_CNF
+    movs    r3, #2                  /* INPUT=Disconnect, SENSE=Disabled */
+    str     r3, [r0, r2, lsl #2]
+2:
+    /* 2. Cut LEDs and all peripheral power rails */
+    movs    r0, #0
+    bl      hal_led_set
+    ldrb    r0, [r4, #BCFG_RADIO_RXEN]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_FEM_CSD];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_FEM_CTX];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_FEM_PWR];    movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_TCXO_PWR];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_RADIO_PWR];  movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_VEXT_PIN];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BCFG_BATT_EN];    movs r1, #0; bl hal_gpio_write
+
+    ldrb    r0, [r4, #BCFG_BOARD_ID_GP]
+    cmp     r0, #BOARD_TECHO
+    bne     3f
+    movs    r0, #13;        movs r1, #1; bl hal_gpio_write
+    movs    r0, #14;        movs r1, #1; bl hal_gpio_write
+    movs    r0, #15;        movs r1, #1; bl hal_gpio_write
+    movs    r0, #(32 + 2);  movs r1, #0; bl hal_gpio_write
+    movs    r0, #(32 + 5);  movs r1, #0; bl hal_gpio_write
+    movs    r0, #(32 + 11); movs r1, #0; bl hal_gpio_write
+3:
+    /* 3. Drop USBD pull-up & disable USBD */
+    ldr     r0, =NRF_USBD_BASE_GP
+    movs    r1, #0
+    str     r1, [r0, #USBD_USBPULLUP_OFF]
+    str     r1, [r0, #USBD_ENABLE_OFF]
+
+    /* 4. Reset battery EMA so wake check measures fresh voltage */
+    bl      hal_batt_ema_reset
+
+    /* 5. Wait for BTN release (bounded 5s + 80ms) and arm SENSE=Low */
+    ldrb    r5, [r4, #BCFG_BTN_PIN]
+    cmp     r5, #0xFF
+    beq     5f
+    movw    r8, #500
+4:  bl      hal_wdt_feed
+    mov     r0, r5
+    bl      hal_gpio_read
+    cmp     r0, #0
+    bne     41f
+    movs    r0, #10
+    bl      hal_delay_ms
+    subs    r8, r8, #1
+    bne     4b
+41: movs    r0, #80
+    bl      hal_delay_ms
+    bl      hal_wdt_feed
+
+    mov     r0, r5
+    bl      _gpio_resolve
+    cmp     r1, #0
+    beq     5f
+    add     r0, r1, #GPIO_PIN_CNF
+    ldr     r3, =0x0003000C         /* DIR=In, INPUT=Connect, PULL=Pullup, SENSE=Low */
+    str     r3, [r0, r2, lsl #2]
+5:
+    bl      hal_millis
+    mov     r6, r0                  /* start_ms */
+
+    /* 6. System ON WFE timed sleep loop (~2 uA, feeds WDT every <=2s) */
+.Lds_loop:
+    bl      sd_usbregstatus_get
+    tst     r0, #1
+    bne     .Lds_wake_usb
+
+    cmp     r5, #0xFF
+    beq     6f
+    mov     r0, r5
+    bl      hal_gpio_read
+    cmp     r0, #0
+    beq     .Lds_wake_btn
+6:
+    bl      hal_millis
+    subs    r0, r0, r6              /* elapsed_ms */
+    cmp     r0, r7
+    bhs     .Lds_wake_timer
+    subs    r0, r7, r0              /* remaining_ms */
+    movw    r1, #2000
+    cmp     r0, r1
+    it      hi
+    movhi   r0, r1
+    bl      hal_sleep_wfe_ms
+    b       .Lds_loop
+
+.Lds_wake_timer:
+    movs    r0, #0
+    pop     {r4-r8, pc}
+
+.Lds_wake_btn:
+    /* Wait for BTN release before rebooting */
+    movw    r8, #500
+7:  bl      hal_wdt_feed
+    mov     r0, r5
+    bl      hal_gpio_read
+    cmp     r0, #0
+    bne     71f
+    movs    r0, #10
+    bl      hal_delay_ms
+    subs    r8, r8, #1
+    bne     7b
+71: movs    r0, #50
+    bl      hal_delay_ms
+    movs    r0, #1
+    pop     {r4-r8, pc}
+
+.Lds_wake_usb:
+    movs    r0, #2
+    pop     {r4-r8, pc}
+    .ltorg
+    .size hal_deep_sleep_sec, . - hal_deep_sleep_sec
+
     .text
 
 
