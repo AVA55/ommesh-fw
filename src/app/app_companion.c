@@ -724,6 +724,19 @@ static void comp_identity_poll_save(u32 force) {
     if (ok != 0u) g_comp_identity_dirty = 0u;
 }
 
+/* A controlled reset can follow import before the normal save poll runs.
+ * On S3, stop BLE before forcing a pending flash write. */
+static void comp_reboot(void) {
+#if defined(ARCH_XTENSA)
+    if (g_comp_identity_dirty != 0u && hal_ble_is_connected() != 0u) {
+        void (*stop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
+        if (stop) stop();
+    }
+#endif
+    comp_identity_poll_save(1u);
+    hal_reboot();
+}
+
 static void comp_mcui_poll_save(u32 force) {
     comp_identity_poll_save(force);
     comp_contacts_poll_save(force);
@@ -879,7 +892,7 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
             g_esp_ota_reboot_req = 0u;
             if (g_esp_sim_flash_ptr == 0u) {
                 hal_delay_ms(100u);
-                hal_reboot();
+                comp_reboot();
             }
         }
     }
@@ -899,7 +912,7 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
         g_esp_ota_reboot_req = 0u;
         if (g_esp_sim_flash_ptr == 0u) {
             hal_delay_ms(100u);
-            hal_reboot();
+            comp_reboot();
         }
     }
 #endif
@@ -912,6 +925,7 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
 static void comp_factory_erase_flash(void) {
     if (g_cli_prefs.erase_req == 0u) return;
     g_cli_prefs.erase_req = 0u;
+    g_comp_identity_dirty = 0u; /* Do not recreate the identity on factory reset. */
 #if defined(ARCH_ARM)
     if (g_nrf_sim_flash_ptr != 0u) return;
     if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
@@ -1078,7 +1092,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
             if (g_cli_prefs.erase_req == 0u) comp_contacts_poll_save(1u);
             comp_factory_erase_flash();
             hal_delay_ms(50u);
-            hal_reboot();
+            comp_reboot();
         }
 #endif
     }
@@ -2177,7 +2191,7 @@ void app_main(void) {
             g_esp_ota_reboot_req = 0u;
             if (g_esp_sim_flash_ptr == 0u) {
                 hal_delay_ms(100u);
-                hal_reboot();
+                comp_reboot();
             }
         }
 #endif
@@ -2226,14 +2240,14 @@ void app_main(void) {
                 hal_delay_ms(400u);
             }
             sd_ble_stop();
-            hal_reboot();
+            comp_reboot();
 #else
             if (g_esp_sim_flash_ptr == 0u) {
 #if !defined(ARCH_RV32)
                 hal_wdt_feed();
 #endif
                 hal_delay_ms(1200u);
-                hal_reboot();
+                comp_reboot();
             }
 #endif
         }
