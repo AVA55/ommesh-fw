@@ -165,6 +165,24 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             u32 u = parse_scaled(v, 1u);
             g_comp_autoadd_cfg = (u8)u;
             g_comp_autoadd_hops = (u8)((u >> 8u) & 0xFFu);
+        } else if ((v = match_pfx(p, "flood_max=")) != 0) {
+            u32 u = parse_scaled(v, 1u);
+            if (u <= 64u) {
+                node->max_hops = (u8)u;
+                node->flags |= NODE_FLAG_FLOOD_MAX_SET;
+            }
+        } else if ((v = match_pfx(p, "flood_max_unscoped=")) != 0) {
+            u32 u = parse_scaled(v, 1u);
+            if (u <= 64u) {
+                node->flood_max_unscoped = (u8)u;
+                node->flags |= NODE_FLAG_FLOOD_UNSCOPED_SET;
+            }
+        } else if ((v = match_pfx(p, "flood_max_advert=")) != 0) {
+            u32 u = parse_scaled(v, 1u);
+            if (u <= 64u) {
+                node->flood_max_advert = (u8)u;
+                node->flags |= NODE_FLAG_FLOOD_ADVERT_SET;
+            }
         } else if ((v = match_pfx(p, "freq=")) != 0) {
             u32 f = parse_scaled(v, 1000000u);
             if (f >= 150000000u && f <= 2500000000u) node->radio.freq_hz = f;
@@ -928,6 +946,21 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_put_3dig(scratch_4k, cap, &pos, mc_udiv32(freq_rem, 1000u));
     mc_buf_putc(scratch_4k, cap, &pos, '\n');
 
+    if ((node->flags & NODE_FLAG_FLOOD_MAX_SET) != 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "flood_max=");
+        mc_buf_put_u32(scratch_4k, cap, &pos, node->max_hops);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if ((node->flags & NODE_FLAG_FLOOD_UNSCOPED_SET) != 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "flood_max_unscoped=");
+        mc_buf_put_u32(scratch_4k, cap, &pos, node->flood_max_unscoped);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if ((node->flags & NODE_FLAG_FLOOD_ADVERT_SET) != 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "flood_max_advert=");
+        mc_buf_put_u32(scratch_4k, cap, &pos, node->flood_max_advert);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
     mc_buf_puts(scratch_4k, cap, &pos, "comp_lat_udeg="); mc_buf_put_i32(scratch_4k, cap, &pos, node->lat_udeg); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "comp_lon_udeg="); mc_buf_put_i32(scratch_4k, cap, &pos, node->lon_udeg); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "comp_rx_delay_ms="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_rx_delay_ms); mc_buf_putc(scratch_4k, cap, &pos, '\n');

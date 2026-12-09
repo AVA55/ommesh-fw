@@ -860,7 +860,7 @@ static void comp_sync_ble_cfg(void) {
         u32 i = 0u;
         for (; i < 31u && nm[i] != 0u; i++) g_ble_last_name[i] = nm[i];
         g_ble_last_name[i] = 0u;
-        hal_ble_update_name(g_node_state.node_name, 0u);
+        hal_ble_update_name(nm, 0u);
     }
 #endif
 }
@@ -1822,7 +1822,7 @@ static void comp_esp_start_ble(void) {
 
     const u8 *nm = (g_comp_ble_name[0] != 0u) ? g_comp_ble_name : g_node_state.node_name;
     comp_strlcpy(g_ble_last_name, (const char *)nm, sizeof(g_ble_last_name));
-    hal_ble_start(g_node_state.node_name, pin, blen ? g_ble_bonds_buf : NULL, blen, 0u);
+    hal_ble_start(nm, pin, blen ? g_ble_bonds_buf : NULL, blen, 0u);
 }
 
 static void comp_boot_init(void) {

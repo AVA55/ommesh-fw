@@ -232,6 +232,25 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         put_cstr(w, "> no i2c sensors");
     } else if (mc_str_eq(s, n, "log")) {
         put_cstr(w, "boot: ok");
+    } else if ((pfx = mc_str_starts(s, n, "set name ")) != 0u) {
+        const u8 *name = s + pfx;
+        u32 len = n - pfx;
+        if (!mc_cli_is_valid_name(name, len)) {
+            put_cstr(w, "Error, bad chars");
+            return wrap_frame(out_frame, w->pos);
+        }
+        if (len > 31u) len = 31u;
+        if (memcmp(node->node_name, name, len) != 0 || node->node_name[len] != 0u) {
+            memcpy(node->node_name, name, len);
+            node->node_name[len] = 0u;
+            g_comp_name_dirty = 1u;
+            g_cli_prefs.prefs_dirty = 1u;
+        }
+        put_cstr(w, "OK");
+        return wrap_frame(out_frame, w->pos);
+    } else if (mc_str_eq(s, n, "get prefs.status")) {
+        put_cstr(w, (g_cli_prefs.prefs_dirty || g_comp_gps_dirty ||
+                    g_comp_contacts_dirty || g_comp_channels_dirty) ? "> pending" : "> clean");
     } else if (mc_str_eq(s, n, "get rtpath")) {
         put_cstr(w, g_cli_prefs.rtpath ? "> on" : "> off");
     } else if ((pfx = mc_str_starts(s, n, "set rtpath ")) != 0u) {

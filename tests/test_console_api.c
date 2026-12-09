@@ -3605,6 +3605,53 @@ extern u32 g_comp_rx_delay_ms, g_comp_airtime_milli;
 extern u8 g_comp_autoadd_cfg, g_comp_autoadd_hops;
 extern u8 g_comp_manual_add, g_comp_telem_modes, g_comp_loc_policy, g_comp_multi_acks;
 
+static void test_sec27_cli_prefs(void) {
+    sec_begin("27. Companion textual preferences cold-load");
+    static const struct { const char *set; const char *get; const char *expected; } cases[] = {
+        {"set name Synthetic V4", "get name", "> Synthetic V4"},
+        {"set radio.fem.rxgain off", "get radio.fem.rxgain", "> off"},
+        {"set flood.max 23", "get flood.max", "> 23"},
+        {"set flood.max.unscoped 9", "get flood.max.unscoped", "> 9"},
+        {"set flood.max.advert 4", "get flood.max.advert", "> 4"},
+        {"set cad off", "get cad", "> off"},
+        {"set agc.reset.interval 12", "get agc.reset.interval", "> 12"},
+        {"set rtpath on", "get rtpath", "> on"},
+        {"set radio.rxgain off", "get radio.rxgain", "> off"},
+    };
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    mc_cli_prefs_reset();
+    memset(t_node_c, 0, sizeof(t_node_c));
+    t_node_c[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+    g_fem_kind = 1u;
+    g_fem_lna_en = 1u;
+    TestPersistRetry retry;
+    memset(&retry, 0, sizeof(retry));
+    for (u32 i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        comp_cmd(cases[i].set);
+        u32 n = comp_cmd(cases[i].get);
+        expect_eq("CLI: set then immediate get", t_resp, n, cases[i].expected);
+    }
+    u32 n = comp_cmd("get prefs.status");
+    expect_eq("CLI: pending before safe flash flush", t_resp, n, "> pending");
+    expect_cond("CLI: flush updates paired preferences",
+        mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1700u, &retry, NULL) == 1u, "cli_flush");
+    mc_cli_prefs_reset();
+    memset(t_node_c, 0, sizeof(t_node_c));
+    t_node_c[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+    g_fem_lna_en = 1u;
+    expect_cond("CLI: cold boot reads saved paired preferences",
+        mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u, "cli_reload");
+    for (u32 i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        n = comp_cmd(cases[i].get);
+        expect_eq("CLI: get matches after cold reload", t_resp, n, cases[i].expected);
+    }
+    expect_cond("CLI: V4 FEM hardware flag cold-loaded off", g_fem_lna_en == 0u, "cli_fem_off");
+    comp_cmd("set name Synthetic V4");
+    expect_cond("CLI: identical name does not rewrite flash",
+        mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1800u, &retry, NULL) == 0u, "cli_name_no_write");
+    sec_end();
+}
+
 static void test_sec26_restore_durability(void) {
     sec_begin("26. Restore durability");
     memset(g_con_flash, 0xFF, sizeof(g_con_flash));
@@ -3705,6 +3752,7 @@ void test_main(void) {
     test_sec24_led_off_tx();
     test_sec25_binary_radio_persistence();
     test_sec26_restore_durability();
+    test_sec27_cli_prefs();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);
