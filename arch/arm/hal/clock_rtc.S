@@ -41,8 +41,8 @@
 
     .bss
     .align 2
-rtc1_ovrflw_hi:
-    .word 0
+rtc1_ms_epoch:
+    .word 0                         /* completed RTC1 overflows in ms (mod 2^32) */
 
     .text
 
@@ -140,9 +140,10 @@ RTC1_IRQHandler:
     beq     1f
     movs    r1, #0
     str     r1, [r0, #RTC_EVENTS_OVRFLW]
-    ldr     r2, =rtc1_ovrflw_hi
+    ldr     r2, =rtc1_ms_epoch
     ldr     r3, [r2]
-    adds    r3, r3, #1
+    ldr     r12, =16384000          /* 2^24 ticks / 1024 Hz = 16384 s = 16,384,000 ms */
+    add     r3, r3, r12
     str     r3, [r2]
 1:
     ldr     r1, [r0, #RTC_EVENTS_COMPARE0]
@@ -162,24 +163,27 @@ RTC1_IRQHandler:
 
 /* ----------------------------------------------------------------------------
  * u32 hal_millis()
- * Returns monotonic milliseconds since boot: ((ticks_1024hz * 1000) >> 10).
- * ---------------------------------------------------------------------------- */
+ * Returns monotonic milliseconds since boot (mod 2^32, natural wrap 49.71 days).
+ * The RTC overflow ISR accumulates completed overflows in milliseconds
+ * (2^24 ticks = 16,384,000 ms exactly); the 24-bit counter remainder is
+ * converted by mc_rtc_to_ms(). A 32-bit *tick* value must NOT be reconstructed:
+ * it wraps after 48.54 days, 1.17 days before the millisecond word wraps, which
+ * made hal_millis() jump by +100,663,297 ms (F-STAB-001).
+ * ------------------------------------------------------------------------- */
     .global hal_millis
     .type hal_millis, %function
     .thumb_func
 hal_millis:
-    ldr     r0, =NRF_RTC1_BASE
-    ldr     r1, =rtc1_ovrflw_hi
-    ldr     r2, [r1]                /* hi (each unit = 2^24 ticks) */
-    ldr     r3, [r0, #RTC_COUNTER]  /* lo 24-bit ticks */
-    /* Combine into 32-bit ticks (wraps every ~48.5 days) */
-    orr     r3, r3, r2, lsl #24
-    /* ms = (ticks * 1000) >> 10 using 64-bit product */
-    movw    r1, #1000
-    umull   r0, r2, r3, r1          /* r2:r0 = ticks * 1000 */
-    lsrs    r0, r0, #10
-    orr     r0, r0, r2, lsl #22
-    bx      lr
+    ldr     r3, =NRF_RTC1_BASE
+    ldr     r1, =rtc1_ms_epoch
+1:  ldr     r0, [r1]                  /* epoch ms */
+    ldr     r2, [r3, #RTC_COUNTER]    /* 24-bit ticks */
+    ldr     r12, [r1]                 /* re-read epoch: retry if an overflow raced */
+    cmp     r12, r0
+    bne     1b
+    mov     r1, r2                    /* arg2 = counter, arg1 = epoch (r0) */
+    ldr     r12, =mc_rtc_to_ms
+    bx      r12
     .size hal_millis, . - hal_millis
 
 
