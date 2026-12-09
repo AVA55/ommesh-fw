@@ -2506,8 +2506,8 @@ static void test_sec20_issues_14_24(void) {
     pkt[PKT_OFF_PATH_LEN] = 0u;
     wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 8u);
     pkt[PKT_OFF_PAYLOAD] = 0x11u;
-    expect_cond("#15: RS flood_max=0 blocks 0-hop flood",
-                mc_mesh_route_rx(t_node_aux, pkt) != ROUTE_FORWARD_FLOOD, "blocked_fm0");
+    expect_cond("#15: explicit flood_max=0 keeps 0-hop flood local",
+                mc_mesh_route_rx(t_node_aux, pkt) == ROUTE_LOCAL, "local_fm0");
 
     /* 15b: flood_max_unscoped=0 blocks unscoped & scope-0 flood, allows scoped flood */
     memset(g_con_flash, 0xFF, sizeof(g_con_flash));

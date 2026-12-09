@@ -207,7 +207,7 @@ typedef struct {
     u16 tx_air_ms_rem;  /* TX airtime remainder ms (0..999) */
     u16 rx_air_ms_rem;  /* RX airtime remainder ms (0..999) */
     u32 rx_air_secs;    /* accumulated RX airtime (whole seconds) */
-    u32 flood_expired;  /* flood packets dropped due to max_hops / path full */
+    u32 flood_expired;  /* floods not forwarded due to max_hops / path full */
 } McNodeStats;
 
 extern McNodeStats g_node_stats;
