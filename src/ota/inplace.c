@@ -209,7 +209,8 @@ static u32 sim_old_read_cb(void *moved_base, u32 old_off, u8 *dst, u32 len) {
 
 u32 mc_inplace_install_one_step(u8 *flash_sim, u32 flash_size,
                                 u32 app_off, u32 plan_off, u32 req_off) {
-    if (!flash_sim || req_off + (u32)INPLACE_PAGE > flash_size || plan_off >= flash_size) return 0u;
+    if (!flash_sim || flash_size < (u32)INPLACE_PAGE ||
+        req_off > flash_size - (u32)INPLACE_PAGE || plan_off >= flash_size) return 0u;
     u8 *req = flash_sim + req_off;
     if (memcmp(req, "MCRS-IP1", 8u) != 0) return 0u;
 
@@ -220,6 +221,7 @@ u32 mc_inplace_install_one_step(u8 *flash_sim, u32 flash_size,
     u32 req_old  = mc_rd_le32(req + 24u);
     if (mc_rd_le32(req + 28u) != ~req_old) return 0u;
 
+    if (plan_at > flash_size - plan_off) return 0u;
     u32 plan_abs = plan_off + plan_at;
     if (plan_abs >= flash_size || plan_len > flash_size - plan_abs) return 0u;
     const u8 *plan = flash_sim + plan_abs;
@@ -227,7 +229,11 @@ u32 mc_inplace_install_one_step(u8 *flash_sim, u32 flash_size,
     InplaceHeader h;
     if (!mc_inplace_parse_header(plan, plan_len, &h)) return 0u;
     if (h.len != plan_len || h.old_len != req_old) return 0u;
-    if (app_off + h.old_len + h.shift > flash_size || app_off + h.new_len > flash_size) return 0u;
+    if (app_off >= flash_size) return 0u;
+    u32 room = flash_size - app_off;
+    if (h.old_len > 0xFFFFF000u || h.new_len > room) return 0u;
+    u32 moved = (h.old_len + 4095u) & ~4095u;   /* page move writes whole 4 KiB pages */
+    if (moved > room || h.shift > room - moved) return 0u;
 
     u32 old_pages = (h.old_len != 0u) ? (((h.old_len - 1u) >> 12) + 1u) : 0u;
     u32 steps = old_pages + h.pages;

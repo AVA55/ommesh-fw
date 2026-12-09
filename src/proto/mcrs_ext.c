@@ -165,7 +165,8 @@ u32 mc_ack_table_touch(void *tbl_ptr, u32 ack, u32 now_ms) {
 }
 
 #if defined(ARCH_ARM)
-u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms) {
+u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
+    (void)out_pfx6;
     AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcrs_ack_table;
     for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
         AckEntrySmall *e = &t->entries[i];

@@ -642,8 +642,8 @@ char *ui_fmt_rssi_lbl(char *p, const NodeState *node, u32 wide) {
     const i16 *rp = (const i16 *)mc_weak_ptr((void *)&g_ui_last_rssi);
     i32 rssi = rp ? (i32)(*rp) : 0;
     if (rssi == 0 && node->neighbor_count > 0) {
-        u8 ra = ((const u8 *)&node->neighbors[0])[37];
-        if (ra != 0) rssi = -(i32)ra;
+        i32 ra = (i32)(i8)((const u8 *)&node->neighbors[0])[37];
+        if (ra != 0) rssi = ra;
     }
     if (rssi == 0) return ui_fmt_cstr(p, "RX / TX");
     p = ui_fmt_cstr(p, wide ? "RSSI " : "RSSI");

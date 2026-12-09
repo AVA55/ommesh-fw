@@ -892,6 +892,12 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
             raw_size = mc_rd_le32(in + 39u);
         }
         if (size > 0xFFFFF000u || raw_size > 0xFFFFF000u) { err = OTA_ERR_TOO_LARGE; goto beg_err; }
+        /* The erased-sector marker covers only sizeof(erased_bitmap)*8 sectors of the
+         * transferred stream (V-B-009): a larger stream would re-erase written chunks. */
+        if (size > (u32)sizeof(s->erased_bitmap) * 8u * 4096u) {
+            err = OTA_ERR_TOO_LARGE;
+            goto beg_err;
+        }
 
         const ReleasePolicy *pol = os_get_policy(s);
         if (pol && pol->roots_count != 0u) {
