@@ -293,7 +293,16 @@ u32 sx1262_tx(const u8 *buf, u32 len) {
 
     hal_radio_fem_mode(2u); /* FEM TX */
 
-    u8 tx_to[3] = { 0x04u, 0xE2u, 0x00u }; /* 5000 ms hardware deadline */
+    /* Hardware deadline from the actual airtime (Rust ref: airtime*3/2 + 100 ms).
+     * A hard 5000 ms deadline silently aborted any packet with airtime > 5 s
+     * (SF12/BW62.5: even a short frame; narrow BW + SF11/12; long SF12/BW125 texts). */
+    u32 tx_to_ms = mc_radio_airtime_ms(&sx_cfg, len);
+    if (tx_to_ms == 0u) tx_to_ms = 1000u;   /* cfg not ready: conservative fallback */
+    tx_to_ms += (tx_to_ms >> 1) + 100u;
+    if (tx_to_ms > 240000u) tx_to_ms = 240000u;
+    u32 tx_ticks = tx_to_ms * 64u;          /* SX1262: 1 tick = 15.625 us */
+    if (tx_ticks > 0xFFFFFFu) tx_ticks = 0xFFFFFFu;
+    u8 tx_to[3] = { (u8)(tx_ticks >> 16), (u8)(tx_ticks >> 8), (u8)tx_ticks };
     if (sx_cmd(SX1262_CMD_SET_TX, tx_to, 3u) != 0u) {
         sx_clear_irq(SX1262_IRQ_ALL);
         sx1262_set_rx();
@@ -305,12 +314,21 @@ u32 sx1262_tx(const u8 *buf, u32 len) {
     u32  (*ms_fn)(void)   = (u32 (*)(void))mc_weak_ptr(hal_millis);
 
     u16 irq = 0u;
-    for (u32 i = 0; i < 5000u; i++) {
+    /* Wait by wall clock: one iteration is not guaranteed to take 1 ms
+     * (SPI + WFE rounding), which used to cut long SF11/12 frames short. */
+    u32 t_start = ms_fn ? ms_fn() : 0u;
+    u32 guard   = tx_to_ms + 500u;
+    for (u32 i = 0; i < 300000u; i++) {
         if (sx_get_irq(&irq) != 0u) break;
         if (irq & (SX1262_IRQ_TX_DONE | SX1262_IRQ_TIMEOUT)) break;
         if (wdt) wdt();
         if (ble) ble(ms_fn ? ms_fn() : 0u);
         hal_delay_ms(1u);
+        if (ms_fn) {
+            if ((u32)(ms_fn() - t_start) >= guard) break;
+        } else if (i >= guard) {
+            break;
+        }
     }
 
     sx_clear_irq(SX1262_IRQ_ALL);

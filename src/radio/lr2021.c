@@ -286,12 +286,18 @@ u32 lr2021_tx(const u8 *buf, u32 len) {
     hal_spi_xfer(lr_tx_buf, 0, len + 2u);
 
     if ((err = lr_clear_irq(0xFFFFFFFFu)) != 0u) return err;
+    /* Software deadline from the actual airtime (Rust ref: airtime*3/2 + 100 ms);
+     * the old fixed 5000 ms aborted any frame with airtime > 5 s. */
+    u32 tx_to_ms = mc_radio_airtime_ms(&lr_cfg, len);
+    if (tx_to_ms == 0u) tx_to_ms = 1000u;
+    tx_to_ms += (tx_to_ms >> 1) + 100u;
+    if (tx_to_ms > 240000u) tx_to_ms = 240000u;
     u8 z3[3] = { 0u, 0u, 0u };
     if ((err = lr_write(LR2021_CMD_SET_TX, z3, 3u)) != 0u) return err;
     if ((err = lr_wait_busy(50u)) != 0u) return err;
 
     u32 irq = 0u;
-    for (u32 rem = 5000u;; rem--) {
+    for (u32 rem = tx_to_ms + 100u;; rem--) {
         irq = lr_irq_status();
         if (irq & (LR_IRQ_TX_DONE | LR_IRQ_TIMEOUT)) break;
         if (rem == 0u) break;
