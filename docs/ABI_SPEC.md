@@ -1,8 +1,13 @@
-# MeshCore Pure Assembly — Architecture & ABI Specification
+# MeshCore Freestanding C + Assembly — Architecture & ABI Specification
 
-This repository (`C:\projects\meshcore_asm`) is a **100% pure hand-written assembly** port of
-`C:\projects\meshcore_rust` (MeshCore wire-compatible LoRa mesh firmware) covering **all 10
-hardware boards** across **3 CPU architectures**:
+> **Historical note (2026-12):** this document describes the original Phase-1 pure-assembly plan.
+> The current tree is a hybrid **freestanding C + hand-written asm** firmware: shared logic lives in
+> `src/**.c`, and asm remains only in `arch/*/{crypto,ble,hal}` (+ `include/*.inc`, `boards/*.S`).
+> Paths such as `arch/<isa>/{core,proto,ota,net}/*.S` no longer exist — see `AGENTS.md` / `README.md`.
+
+This repository (`ommesh-fw`) is a freestanding C + hand-written assembly firmware, wire-compatible
+with upstream `meshcore_rust` (MeshCore LoRa mesh firmware), covering **all 10 hardware boards**
+across **3 CPU architectures**:
 
 | Architecture | Toolchain | QEMU User Runner (WSL2) | Boards |
 |---|---|---|---|
@@ -148,4 +153,4 @@ Exported radio functions:
 | 9 | `heltec-paper` | Xtensa / ESP32-S3 | SX1262 | UART0 (CP2102) + SSD1682 e-paper | `repeater`, `companion` | ESP32-S3 app |
 | 10 | `t3s3` | Xtensa / ESP32-S3 | SX1262 | USB-Serial/JTAG + SSD1306 OLED | `repeater`, `companion` | ESP32-S3 app |
 
-Pinouts are copied directly from `C:\projects\meshcore_rust\firmware\models\*`.
+Pinouts are copied directly from the upstream `meshcore_rust` firmware model definitions.

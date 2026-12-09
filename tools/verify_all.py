@@ -1,8 +1,10 @@
-"""Full End-to-End Verification Suite for MeshCore-RS Pure Assembly (0.9.0-dev.28 Parity).
+"""Full End-to-End Verification Suite for the ommesh-fw freestanding C + assembly firmware
+(meshcore-rs 0.9.0-dev.28 protocol parity).
 
 Verifies:
-1. Firmware purity: 100% pure hand-written .S/.inc assembly across arch/, boards/, include/ (0 .c/.cpp/.rs).
-2. All 30 live QEMU execution suites (10 unified freestanding C suites x 3 ISAs: ARM, RV32, Xtensa):
+1. Firmware purity: arch/, boards/, include/ hold only hand-written asm/ld/inc (0 .c/.cpp/.rs);
+   shared logic lives in freestanding C under src/ (compiled -ffreestanding -nostdlib).
+2. All 33 live QEMU execution suites (11 unified freestanding C suites x 3 ISAs: ARM, RV32, Xtensa):
    - Crypto engine (SHA-256, HMAC-SHA256, SHA-512, AES-128, Ed25519 orlp, X25519 ECDH)
    - Integrated protocol + REAL crypto + radio driver (SX1262 / LR2021)
    - OTA engine (DEFLATE/zlib + zopfli, bsdiff40, Ed25519 MCFW, MCIP in-place + resume + rollback,
@@ -223,8 +225,14 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             suites.append((full_name, a, srcs))
 
     if not suites:
-        print("[SKIP] No QEMU suites matched filters")
-        return {"suites": 0, "total_checks": 0, "details": []}
+        arch_str = ",".join(sorted(arches)) if arches else "all"
+        suite_str = ",".join(sorted(suite_filter)) if suite_filter else "all"
+        print(
+            f"[ERROR] no QEMU suites matched the filters (--arch {arch_str} --suite {suite_str}); "
+            "check the spelling - refusing to report a green run with zero suites",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
     results = {}
     if jobs <= 1 or len(suites) == 1:
@@ -406,6 +414,13 @@ def _build_and_verify_board(board: str, role: str, cfg, quiet: bool = False):
 
 
 def main():
+    # The report tables are plain ASCII, but be robust on Windows consoles with legacy
+    # code pages (e.g. cp1251) instead of crashing after a successful verification run.
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
     ap = argparse.ArgumentParser(description="ommesh-fw end-to-end verification suite")
     ap.add_argument("--arch", action="append", help="Filter architectures (arm, rv32, xtensa; comma-separated or repeatable)")
     ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, ui-ota, wifi, sensors, ble-drv, or <arch>-<suite>)")
@@ -487,7 +502,7 @@ def main():
     base_bins = {b["image"]: b for b in (base.get("binaries", []) if base else [])}
 
     print(f"\n=== VERIFIED MESHCORE-RS MATRIX ({len(rows)} binaries, {time.monotonic() - t_start:.1f}s) ===")
-    print(f"{'Image':<24} {'Arch':<7} {'Radio':<7} {'text':>7} {'Δtext':>7} {'data':>6} {'bss':>6} {'bin':>7} {'Δbin':>7}  Status")
+    print(f"{'Image':<24} {'Arch':<7} {'Radio':<7} {'text':>7} {'d_text':>7} {'data':>6} {'bss':>6} {'bin':>7} {'d_bin':>7}  Status")
     print("-" * 116)
     for img, arch, radio, t, d, b, sz, det in rows:
         bb = base_bins.get(img)

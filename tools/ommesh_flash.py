@@ -222,11 +222,20 @@ def cmd_install(args: argparse.Namespace) -> int:
                 if len(parts) >= 2 and parts[-1] == fname:
                     expected = parts[0].lower()
                     break
-            if expected:
-                actual = _sha256(fw_path)
-                if actual != expected:
-                    raise RuntimeError(f"SHA-256 mismatch for {fname}: got {actual}, expected {expected}")
-                print(f"[OK] SHA-256 verified: {actual[:16]}...")
+            if expected is None:
+                raise RuntimeError(
+                    f"Asset '{fname}' is not listed in SHA256SUMS.txt of release {tag} - "
+                    "refusing to flash an unverified image"
+                )
+            actual = _sha256(fw_path)
+            if actual != expected:
+                raise RuntimeError(f"SHA-256 mismatch for {fname}: got {actual}, expected {expected}")
+            print(f"[OK] SHA-256 verified: {actual[:16]}...")
+        else:
+            raise RuntimeError(
+                f"Release {tag} has no SHA256SUMS.txt asset - refusing to flash an unverified image "
+                f"('{fname}' cannot be integrity-checked)"
+            )
 
         if args.download_only:
             dst = Path(args.download_only)

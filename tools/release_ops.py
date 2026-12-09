@@ -67,13 +67,15 @@ def _gh_download_retry(tag: str, pattern: str, out_dir: Path, repo: str | None =
     subprocess.run(cmd, check=True)
 
 
-def _list_signed_releases(repo: str | None, limit: int = 30) -> list[dict]:
+def _list_signed_releases(repo: str | None, limit: int = 30, strict: bool = False) -> list[dict]:
     try:
         rels = _gh_json(
             ["release", "list", "--limit", str(limit), "--exclude-drafts", "--json", "tagName,isPrerelease,publishedAt"],
             repo=repo,
         )
     except Exception as e:
+        if strict:
+            raise RuntimeError(f"Could not list published releases ({e}); refusing to continue without the counter guard") from e
         print(f"::warning::Could not list releases: {e}", file=sys.stderr)
         return []
     out = []
@@ -343,10 +345,43 @@ def cmd_promote(args: argparse.Namespace) -> int:
         if not dev_mcfws:
             raise FileNotFoundError(f"No .mcfw files found in dev release {args.tag}")
 
+        # The promoted release must carry a machine-readable manifest.json (fw.ommesh.ru /
+        # OTA catalog contract). It cannot be copied verbatim from the dev release: after
+        # re-signing the assets are renamed/re-hashed for channel=stable, so the dev manifest
+        # is only used as the schema source (commit) and the stable one is rebuilt below.
+        source_manifest_path = dev_dir / "manifest.json"
+        if not source_manifest_path.is_file():
+            raise FileNotFoundError(
+                f"Dev release {args.tag} has no manifest.json asset - refusing to promote a release "
+                "without the machine-readable manifest; re-publish the dev release with tools/package_release.py"
+            )
+        source_manifest = json.loads(source_manifest_path.read_text(encoding="utf-8"))
+        src_channel = source_manifest.get("channel")
+        if src_channel is not None and src_channel != "dev":
+            raise RuntimeError(
+                f"Source {args.tag} manifest channel is {src_channel!r}, expected 'dev'; "
+                "refusing to re-promote a non-dev release"
+            )
+
         # Inspect dev manifest to extract exact counter and dev version
         first_env, _ = ota_sign._open_mcfw(dev_mcfws[0])
         counter = first_env.manifest.counter
         dev_version = first_env.manifest.version
+
+        # Counter guard: a stale dev tag must never become the newest --latest stable release.
+        # Mirrors release.yml's check-counter rule (counter must be strictly greater than the
+        # last published stable counter).
+        if args.local_dev_dir:
+            print("[WARN] --local-dev-dir: skipping published-stable counter guard (local dry run)")
+        else:
+            rels = _list_signed_releases(args.repo, limit=100, strict=True)
+            last_stable = max((r["counter"] for r in rels if not r.get("isPrerelease")), default=0)
+            if counter <= last_stable:
+                raise RuntimeError(
+                    f"Source {args.tag} has counter #{counter}, which is not greater than the last "
+                    f"published stable counter #{last_stable}; refusing to publish an older build as "
+                    "--latest stable"
+                )
         if args.version and args.version.strip():
             stable_version = args.version.strip()
         elif re.match(r"^D(\d+)$", dev_version):
@@ -375,6 +410,11 @@ def cmd_promote(args: argparse.Namespace) -> int:
                 check=True, capture_output=True, text=True,
             )
             env, _ = ota_sign._open_mcfw(dev_mcfw)
+            if env.manifest.channel != "dev":
+                raise RuntimeError(
+                    f"{dev_mcfw.name}: channel is '{env.manifest.channel}', expected 'dev' - "
+                    "refusing to re-promote a non-dev .mcfw"
+                )
             if env.manifest.counter != counter:
                 raise RuntimeError(f"Counter mismatch in {dev_mcfw.name}: {env.manifest.counter} != {counter}")
             bname = ota_sign.BOARD_ID_TO_NAME[env.manifest.board]
@@ -393,6 +433,21 @@ def cmd_promote(args: argparse.Namespace) -> int:
             )
             promoted_map[(bname, rname)] = out_mcfw
             staged.append(out_mcfw)
+
+        # Every release target (18 = all (board, role) pairs) must be present: a partial dev
+        # release must not silently become a partial stable release.
+        expected_promoted = {
+            (package_release.OTA_SIGN_BOARDS[board], role)
+            for board, cfg in toolchain.BOARDS.items()
+            for role in cfg["roles"]
+        }
+        if set(promoted_map) != expected_promoted:
+            missing = sorted(expected_promoted - set(promoted_map))
+            extra = sorted(set(promoted_map) - expected_promoted)
+            raise RuntimeError(
+                f"Promoted .mcfw set is incomplete: {len(promoted_map)}/{len(expected_promoted)} targets "
+                f"(missing={missing}, unexpected={extra}); refusing to publish a partial stable release"
+            )
 
         # Carry over unchanged factory files (.uf2, .zip, *-merged.bin, app .bin, installers, content.txt, compat.json)
         for p in sorted(dev_dir.iterdir()):
@@ -434,6 +489,58 @@ def cmd_promote(args: argparse.Namespace) -> int:
                     delta_rows[key].append(fut.result())
                     staged.append(mcfd_path)
 
+        # Build the stable manifest.json (same schema as package_release.py) for the promoted
+        # asset set. The dev manifest cannot be reused as-is: it still names dev-version .mcfw
+        # files with dev hashes and channel=dev.
+        board_by_ota = {ota: board for board, ota in package_release.OTA_SIGN_BOARDS.items()}
+        manifest_targets = []
+        for (bname, rname), out_mcfw in sorted(promoted_map.items()):
+            local_board = board_by_ota.get(bname, "")
+            cfg = toolchain.BOARDS.get(local_board, {})
+            t_files: dict[str, dict] = {}
+            for key, fname in (
+                ("app_bin", f"{bname}-{rname}.bin"),
+                ("merged_bin", f"{bname}-{rname}-merged.bin"),
+                ("uf2", f"{bname}-{rname}.uf2"),
+                ("dfu_zip", f"{bname}-{rname}.zip"),
+            ):
+                p = out_dir / fname
+                if p.is_file():
+                    t_files[key] = {"file": p.name, "size": p.stat().st_size, "sha256": _sha256_file(p)}
+            t_files["mcfw"] = {
+                "file": out_mcfw.name,
+                "size": out_mcfw.stat().st_size,
+                "sha256": _sha256_file(out_mcfw),
+            }
+            manifest_targets.append({
+                "board": bname,
+                "local_board": local_board,
+                "label": package_release.BOARD_LABELS.get(local_board, bname),
+                "arch": cfg.get("arch", ""),
+                "mcu": cfg.get("mcu", ""),
+                "radio": cfg.get("radio", ""),
+                "role": rname,
+                "files": t_files,
+                "deltas": sorted(delta_rows[(bname, rname)], key=lambda d: d["base"]),
+            })
+        manifest = {
+            "firmware": "ommesh-fw",
+            "tag": stable_tag,
+            "version": stable_version,
+            "counter": counter,
+            "channel": "stable",
+            "commit": source_manifest.get("commit", ""),
+            "built_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "root_fingerprint": root_fp,
+            "owner_fingerprint": None,
+            "targets": manifest_targets,
+        }
+        manifest_path = out_dir / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+        )
+        staged.append(manifest_path)
+
         # Write DELTAS.md & SHA256SUMS.txt
         dlines = [
             f"### Подписанные OTA-пакеты и дельты (`{stable_version}` `r{counter}`, канал `stable`)",
@@ -457,6 +564,26 @@ def cmd_promote(args: argparse.Namespace) -> int:
         staged.append(deltas_md)
 
         staged = sorted(set(staged), key=lambda p: p.name)
+
+        # Completeness assertion: the staged asset names must cover every manifest-referenced
+        # file and match exactly what was written to the staging directory, so a partial
+        # promotion can never be published as a complete stable release.
+        manifest_refs = {"root.txt", "DELTAS.md", "manifest.json"}
+        for t in manifest_targets:
+            manifest_refs.update(f["file"] for f in t["files"].values())
+            manifest_refs.update(d["file"] for d in t["deltas"])
+        staged_names = {p.name for p in staged}
+        absent = sorted(manifest_refs - staged_names)
+        if absent:
+            raise RuntimeError(f"Staged release is missing manifest-referenced assets: {absent}")
+        dir_names = {p.name for p in out_dir.iterdir() if p.is_file()}
+        if dir_names != staged_names:
+            raise RuntimeError(
+                f"Staged file set ({len(staged_names)}) does not match the files written to {out_dir} "
+                f"({len(dir_names)}): missing={sorted(dir_names - staged_names)}, "
+                f"extra={sorted(staged_names - dir_names)}"
+            )
+
         checksums = out_dir / "SHA256SUMS.txt"
         checksums.write_text(
             "\n".join(f"{_sha256_file(p)}  {p.name}" for p in staged) + "\n",
