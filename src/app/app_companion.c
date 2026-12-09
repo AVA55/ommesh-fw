@@ -1086,6 +1086,11 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 /* ============================================================================
  * Native BLE Polling (ARM SoftDevice / ESP32-C6 / ESP32-S3)
  * ============================================================================ */
+#if defined(ARCH_XTENSA)
+static u32 s_cli_auto_save_armed;
+static u32 s_cli_auto_save_activity;
+#endif
+
 static void comp_poll_ble(u32 now_ms) {
 #if defined(ARCH_ARM)
     sd_ble_poll(now_ms);
@@ -1140,6 +1145,9 @@ static void comp_poll_ble(u32 now_ms) {
         if (plen == 0u) break;
         mc_powersave_note_activity(now_ms, 3000u);
         u8 op = g_ble_rx_frame[0];
+#if defined(ARCH_XTENSA)
+        if (op != CMD_RUN_CLI_COMMAND) s_cli_auto_save_armed = 0u;
+#endif
 
         if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
             comp_set_ota_src("BLE");
@@ -1160,11 +1168,17 @@ static void comp_poll_ble(u32 now_ms) {
             g_frm_in[1] = (u8)(plen & 0xFFu);
             g_frm_in[2] = (u8)(plen >> 8);
             memcpy(g_frm_in + 3, g_ble_rx_frame, plen);
+            g_comp_cli_persistent_change = 0u;
             g_comp_cli_non_serial = 1u;
             u32 n = mc_companion_handle_frame(&g_node_state, g_frm_in, plen + 3u, g_frm_out, 260u);
             g_comp_cli_non_serial = 0u;
             (void)mc_comp_txq_capture_pending(&g_comp_txq, &g_node_state, &g_comp_tx_pkt);
             if (n >= 4u) hal_ble_send_frame(g_frm_out + 3, n - 3u);
+#if defined(ARCH_XTENSA)
+            s_cli_auto_save_armed = mc_comp_cli_save_after_frame(
+                s_cli_auto_save_armed, now_ms, &s_cli_auto_save_activity,
+                op, g_comp_cli_persistent_change);
+#endif
             comp_sync_ble_cfg();
             comp_flush_pending_tx();
 #if defined(ARCH_XTENSA)
@@ -2248,6 +2262,14 @@ void app_main(void) {
             }
 #endif
         }
+#if defined(ARCH_XTENSA)
+        if (!hal_ble_is_connected()) {
+            s_cli_auto_save_armed = 0u; /* Regular poll saves without disconnecting. */
+        } else if (mc_comp_cli_save_due(s_cli_auto_save_armed, now_ms, s_cli_auto_save_activity)) {
+            s_cli_auto_save_armed = 0u; /* On failure do not repeatedly bounce the link. */
+            g_comp_explicit_save_req = 1u;
+        }
+#endif
         if (g_comp_explicit_save_req != 0u) {
             g_comp_explicit_save_req = 0u;
             if ((g_node_state.flags & NODE_FLAG_REBOOT) == 0u) (void)comp_force_save(0u);

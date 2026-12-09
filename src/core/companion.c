@@ -5,6 +5,19 @@
 #include "mc_comp.h"
 
 u8 g_comp_cli_non_serial;
+u8 g_comp_cli_persistent_change;
+
+u32 mc_comp_cli_save_after_frame(u32 armed, u32 now, u32 *last,
+                                u8 opcode, u8 changed) {
+    if (opcode != CMD_RUN_CLI_COMMAND) return 0u; /* Never interrupt a Native binary batch. */
+    if (!armed && !changed) return 0u;
+    *last = now;
+    return 1u;
+}
+
+u32 mc_comp_cli_save_due(u32 armed, u32 now, u32 last) {
+    return armed && (u32)(now - last) >= 750u;
+}
 
 static const char k_cmp_build[] = "2026-12-04";
 static const char k_cmp_fw[]    = OMMESH_FW_VER_RS;
@@ -245,6 +258,7 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
             node->node_name[len] = 0u;
             g_comp_name_dirty = 1u;
             g_cli_prefs.prefs_dirty = 1u;
+            g_comp_cli_persistent_change = 1u;
         }
         put_cstr(w, g_cli_prefs.prefs_dirty ? "OK - accepted, pending save" : "OK");
         return wrap_frame(out_frame, w->pos);
@@ -391,6 +405,7 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         if (rl > 0u && !mc_str_starts(rb, rl, "Err") && !mc_str_starts(rb, rl, "err") &&
             !mc_str_starts(rb, rl, "Unknown") && !mc_str_starts(rb, rl, "??")) {
             g_cli_prefs.prefs_dirty = 1u;
+            g_comp_cli_persistent_change = 1u;
         }
     }
     return wrap_frame(out_frame, w->pos);

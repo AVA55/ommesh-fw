@@ -3605,6 +3605,26 @@ extern u32 g_comp_rx_delay_ms, g_comp_airtime_milli;
 extern u8 g_comp_autoadd_cfg, g_comp_autoadd_hops;
 extern u8 g_comp_manual_add, g_comp_telem_modes, g_comp_loc_policy, g_comp_multi_acks;
 
+extern u32 mc_comp_cli_save_after_frame(u32 armed, u32 now, u32 *last, u8 op, u8 changed);
+extern u32 mc_comp_cli_save_due(u32 armed, u32 now, u32 last);
+static void test_cli_auto_save_window(void) {
+    sec_begin("28. Standalone CLI coalescing versus Native restore");
+    u32 t = 0u;
+    u32 armed = mc_comp_cli_save_after_frame(0u, 100u, &t, CMD_RUN_CLI_COMMAND, 1u);
+    expect_cond("auto-save: mutating CLI waits for idle", armed && !mc_comp_cli_save_due(armed, 849u, t), "idle_window");
+    armed = mc_comp_cli_save_after_frame(armed, 650u, &t, CMD_RUN_CLI_COMMAND, 0u);
+    expect_cond("auto-save: follow-up CLI reply extends window", !mc_comp_cli_save_due(armed, 1399u, t) &&
+        mc_comp_cli_save_due(armed, 1400u, t), "cli_window_extended");
+    armed = mc_comp_cli_save_after_frame(armed, 700u, &t, CMD_SET_ADVERT_NAME, 1u);
+    armed = mc_comp_cli_save_after_frame(armed, 800u, &t, CMD_SET_CHANNEL, 1u);
+    armed = mc_comp_cli_save_after_frame(armed, 900u, &t, CMD_IMPORT_PRIVATE_KEY, 1u);
+    expect_cond("auto-save: Native binary restore never triggers disconnect", !armed &&
+        !mc_comp_cli_save_due(armed, 10000u, t), "restore_not_interrupted");
+    armed = mc_comp_cli_save_after_frame(0u, 0xFFFFFF00u, &t, CMD_RUN_CLI_COMMAND, 1u);
+    expect_cond("auto-save: edge safely survives millis wrap", mc_comp_cli_save_due(armed, 494u, t), "millis_wrap");
+    sec_end();
+}
+
 static void test_sec27_cli_prefs(void) {
     sec_begin("27. Companion textual preferences cold-load");
     static const struct { const char *set; const char *get; const char *expected; } cases[] = {
@@ -3785,6 +3805,7 @@ void test_main(void) {
     test_sec25_binary_radio_persistence();
     test_sec26_restore_durability();
     test_sec27_cli_prefs();
+    test_cli_auto_save_window();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);
