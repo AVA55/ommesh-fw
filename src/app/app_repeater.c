@@ -6,6 +6,7 @@
  *   - Xtensa LX7 (ESP32-S3):    Heltec V4/V3/Paper, LilyGo T3-S3 (SX1262 + Wi-Fi/MQTT + BLE)
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_fault_marker.h"
 #include "mc_ota.h"
 #include "mc_ble.h"
 #include "mc_radio.h"
@@ -1050,6 +1051,7 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
 
     /* 1. GPS NMEA sentence ($...) */
     if (line[0] == '$') {
+        if (mc_fault_marker_local_command(line, len)) return;
         u32 ok = mc_gps_parse_nmea(g_gps_st, line, len, now_ms);
 #if defined(ARCH_RV32)
         if (ok && g_gps_st[26] != 0u) {
@@ -1800,6 +1802,8 @@ static void rep_boot_init(void) {
 #endif
     }
 
+    mc_fault_marker_report();
+
 #if defined(ARCH_RV32)
     if (mc_storage_load_pair_safe(&g_app_flash_ops, 0x0000u, 0x1000u, g_fw_st, 16u) <= 0) {
         g_fw_st[0] = 0xFFu;
@@ -1810,7 +1814,6 @@ static void rep_boot_init(void) {
     }
     mc_storage_save_pair_safe(&g_app_flash_ops, 0x0000u, 0x1000u, g_fw_st, 16u);
     u32 cl = mc_crash_format(g_crash_log, g_cli_resp, 256u);
-    mc_fault_marker_report();
     if (cl > 0u) {
         hal_serial_write(g_cli_resp, cl);
         rep_serial_puts("\r\n");

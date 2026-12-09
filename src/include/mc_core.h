@@ -177,9 +177,6 @@ u32 mc_radio_match_bw_hz(u32 bw_hz);
 u32 mc_radio_snap_bw_hz(u32 bw_hz);
 u32 mc_radio_est_timeout_ms(const RadioParams *cfg, const Packet *pkt);
 
-/* ARM fault marker -> serial report (F-STAB-003) */
-void mc_fault_marker_report(void);
-
 /* Packet wire codec, hash & seen filter */
 u32  mc_packet_parse(const u8 *raw, u32 raw_len, Packet *pkt);
 i32  mc_packet_encode(const Packet *pkt, u8 *raw255);

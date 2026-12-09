@@ -59,14 +59,17 @@ _trap_vector:
     .option push
     .option norelax
     la      t0, g_fault_marker
-    li      t1, 0x46554C54              /* "FULT" magic */
-    sw      t1, 0(t0)
+    sw      zero, 0(t0)                 /* invalidate any older record */
     csrr    t1, mepc
     sw      t1, 4(t0)
     csrr    t1, mcause
     sw      t1, 8(t0)
     csrr    t1, mtval
     sw      t1, 12(t0)
+    fence   w,w
+    li      t1, 0x46554C54              /* publish the completed record */
+    sw      t1, 0(t0)
+    fence   iorw,iorw
     la      t0, hal_reboot
     .option pop
     jr      t0

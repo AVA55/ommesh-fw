@@ -8,45 +8,6 @@
 
 extern u32 mc_ui_btn_event(void *st, u32 down, u32 now_ms);
 
-#if defined(ARCH_ARM) || defined(ARCH_RV32) || defined(ARCH_XTENSA)
-/* F-STAB-003: written by the fault/trap handler in startup.S, survives the soft reset
- * (.noinit RAM section) and is reported + cleared once serial is up. */
-u8 g_fault_marker[16] __attribute__((section(".noinit"), aligned(4)));
-extern void hal_serial_write(const u8 *buf, u32 len);
-
-static u32 fault_put_hex(u8 *out, u32 pos, u32 v) {
-    for (u32 i = 0u; i < 8u; i++) {
-        u32 nib = (v >> ((7u - i) * 4u)) & 0xFu;
-        out[pos++] = (u8)((nib < 10u) ? ('0' + nib) : ('a' + nib - 10u));
-    }
-    return pos;
-}
-
-void mc_fault_marker_report(void) {
-    if (mc_rd_le32(g_fault_marker) != 0x46554C54u) return;
-    u32 pc  = mc_rd_le32(g_fault_marker + 4u);
-    u32 lr  = mc_rd_le32(g_fault_marker + 8u);
-    u32 exc = mc_rd_le32(g_fault_marker + 12u);
-    g_fault_marker[0] = 0u;             /* clear the magic */
-    u8 b[48];
-    u32 p = 0u;
-    const char *s = "[BOOT] fault reset pc=";
-    while (*s) b[p++] = (u8)*s++;
-    p = fault_put_hex(b, p, pc);
-    s = " lr=";
-    while (*s) b[p++] = (u8)*s++;
-    p = fault_put_hex(b, p, lr);
-    s = " exc=";
-    while (*s) b[p++] = (u8)*s++;
-    p = fault_put_hex(b, p, exc);
-    b[p++] = '\r';
-    b[p++] = '\n';
-    hal_serial_write(b, p);
-}
-#else
-void mc_fault_marker_report(void) {}
-#endif
-
 #if defined(ARCH_ARM)
 /* ============================================================================
  * ARM Cortex-M4 (nRF52840): NVMC FlashOps, OTA Staging + SRAM Self-Updater
@@ -586,10 +547,6 @@ i32 app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms
         }
     }
     return 0;
-}
-
-void HardFault_Handler(void) {
-    for (;;) {}
 }
 
 #elif defined(ARCH_RV32)

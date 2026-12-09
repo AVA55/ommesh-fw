@@ -181,14 +181,34 @@ Fault_Handler:
     ite     eq
     mrseq   r1, msp
     mrsne   r1, psp
+    movs    r2, #0                  /* stacked context may be unavailable */
+    movs    r3, #0
+    ldr     r4, =0xE000ED28         /* CFSR: MSTKERR / STKERR */
+    ldr     r4, [r4]
+    ldr     r5, =0x1010
+    tst     r4, r5
+    bne     .Lfault_store
+    tst     r1, #3
+    bne     .Lfault_store
+    ldr     r4, =_sdata             /* lower bound of this app's RAM */
+    cmp     r1, r4
+    blo     .Lfault_store
+    ldr     r4, =_estack - 32
+    cmp     r1, r4
+    bhi     .Lfault_store
     ldr     r2, [r1, #24]           /* stacked PC */
     ldr     r3, [r1, #20]           /* stacked LR */
+.Lfault_store:
     ldr     r4, =g_fault_marker
-    ldr     r5, =0x46554C54         /* "FULT" magic */
+    movs    r5, #0
     str     r5, [r4]
     str     r2, [r4, #4]
     str     r3, [r4, #8]
     str     r0, [r4, #12]           /* EXC_RETURN */
+    dmb
+    ldr     r5, =0x46554C54
+    str     r5, [r4]                 /* publish last */
+    dsb
     ldr     r4, =0xE000ED0C         /* SCB->AIRCR */
     ldr     r5, =0x05FA0004         /* VECTKEY | SYSRESETREQ */
     str     r5, [r4]

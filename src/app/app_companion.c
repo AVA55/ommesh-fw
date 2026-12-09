@@ -6,6 +6,7 @@
  *   - Xtensa LX7 (ESP32-S3):    Heltec V4/V3/Paper, LilyGo T3-S3 (SX1262 + BLE + Wi-Fi)
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_fault_marker.h"
 #include "mc_comp.h"
 #include "mc_ota.h"
 #include "mc_ble.h"
@@ -1428,6 +1429,7 @@ static void comp_poll_serial(u32 now_ms) {
                     u32 n = g_line_len;
                     g_line_len = 0u;
                     if (n > 0u && g_line_buf[0] == '$') {
+                        if (mc_fault_marker_local_command(g_line_buf, n)) return;
                         u32 ok = mc_gps_parse_nmea(g_gps_st, g_line_buf, n, now_ms);
 #if defined(ARCH_RV32)
                         if (ok && g_gps_st[26] != 0u) {
@@ -1840,6 +1842,8 @@ static void comp_boot_init(void) {
 #endif
     }
 
+    mc_fault_marker_report();
+
 #if defined(ARCH_RV32)
     if (mc_storage_load_pair_safe(&g_app_flash_ops, 0x0000u, 0x1000u, g_fw_st, 16u) <= 0) {
         g_fw_st[0] = 0xFFu;
@@ -1850,7 +1854,6 @@ static void comp_boot_init(void) {
     }
     mc_storage_save_pair_safe(&g_app_flash_ops, 0x0000u, 0x1000u, g_fw_st, 16u);
     mc_crash_format(g_crash_log, g_frm_out, 256u);
-    mc_fault_marker_report();
 
     mc_ota_init(g_ota_sess, &g_esp_ota_vt, NULL);
     g_ota_sess[145] = MCRS_ROLE_COMPANION;
