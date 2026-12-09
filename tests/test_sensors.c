@@ -859,6 +859,53 @@ static void test_6_mcrs_calibration_persistence(void) {
     t_pass("mcrs_repeater_calibration_lat_lon_adc_mult");
 }
 
+#if defined(ARCH_ARM)
+extern u32 mc_companion_handle_frame(void *, const u8 *, u32, u8 *, u32);
+extern u32 mc_companion_load_prefs(void *, const void *, u32, u8 *);
+extern u32 mc_companion_save_prefs(void *, const void *, u32, u8 *);
+
+static void check_t096_adc_record(const char *prefs, u16 expect) {
+    memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
+    memset(g_node, 0, sizeof(g_node));
+    CHECK_EQ(mc_storage_save_pair_safe(&k_sim_fl, 0x2000, 0x3000,
+             (const u8 *)prefs, (u32)strlen(prefs)), 1u, "t096_adc_seed");
+    CHECK_EQ(mc_companion_load_prefs(g_node, &k_sim_fl, 0, g_scratch_4k), 1u, "t096_adc_load");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_ADC_MULT_X1000), expect, "t096_adc_value");
+}
+
+static void test_t096_adc_prefs(void) {
+    /* Actual T096 nominal scale, encoded in its ARM board_config. */
+    wr_le16(board_config + 24u, 4307u);
+
+    memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
+    memset(g_node, 0, sizeof(g_node));
+    /* Set it via the companion console command, then save and reload. */
+    static const char cmd[] = "set adc.multiplier 4.900";
+    u8 frame[4u + sizeof(cmd) - 1u], response[64];
+    frame[0] = COMP_FRAME_IN;
+    wr_le16(frame + 1u, sizeof(cmd)); /* command byte + text, without terminator */
+    frame[3] = CMD_RUN_CLI_COMMAND;
+    memcpy(frame + 4u, cmd, sizeof(cmd) - 1u);
+    CHECK(mc_companion_handle_frame(g_node, frame, sizeof(frame), response, sizeof(response)) >= 4u, "t096_adc_cli");
+    CHECK_EQ(response[3], RESP_CODE_CLI_REPLY, "t096_adc_cli_reply");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_ADC_MULT_X1000), 4900u, "t096_adc_cli_set");
+    CHECK_EQ(mc_companion_save_prefs(g_node, &k_sim_fl, 0, g_scratch_4k), 1u, "t096_adc_native_save");
+    memset(g_node, 0, sizeof(g_node));
+    CHECK_EQ(mc_companion_load_prefs(g_node, &k_sim_fl, 0, g_scratch_4k), 1u, "t096_adc_native_reload");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_ADC_MULT_X1000), 4900u, "t096_adc_native_retained");
+
+    /* With no writer signature, calibration must not be discarded. */
+    check_t096_adc_record("adc_mult=4.900\n", 4900u);
+    check_t096_adc_record("rtpath=0\nmulti_acks=0\nadc_mult=4.900\n", 4900u);
+    check_t096_adc_record("multi_ack=0\nadc_mult=4.900\nrt_path=0\n", 0u);
+    check_t096_adc_record("rt_path=0\nmulti_ack=0\nadc_mult=4.800\n", 4800u);
+    check_t096_adc_record("multi_ack=0\nadc_mult=4.900\nrt_path=0\nrtpath=0\n", 4900u);
+
+    wr_le16(board_config + 24u, 0u);
+    t_pass("t096_companion_adc_prefs");
+}
+#endif
+
 /* ============================================================================
  * Test 7: Remote Air Telemetry Request (mc_repeater_rx_admin_pkt + live I2C LPP)
  * ============================================================================ */
@@ -933,6 +980,9 @@ void test_main(void) {
     test_4_fault_injection_and_bounds();
     test_5_repeater_cli_sensors();
     test_6_mcrs_calibration_persistence();
+#if defined(ARCH_ARM)
+    test_t096_adc_prefs();
+#endif
     test_7_remote_telem_ota_lpp();
     t_puts("=== ALL SENSOR DRIVER TESTS PASSED ===\n");
     sys_exit(0);

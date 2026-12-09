@@ -115,6 +115,14 @@ static void copy_cstr_lim(const char *src, u8 *dst, u32 max_chars) {
 static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
+#if defined(ARCH_ARM)
+    /* Both serializers use adc_mult. Rust CompanionPrefs::serialize uses
+     * multi_ack/rt_path; our native save_prefs uses multi_acks/rtpath.
+     * Recognize the complete pair, regardless of record order. If absent or
+     * mixed, don't guess from the numeric calibration alone. */
+    enum { ADC_SEEN = 1u, RUST_ACK = 2u, RUST_PATH = 4u, NATIVE_PREF = 8u };
+    u32 adc_format = 0u;
+#endif
     buf[len] = 0u;
     char *p = (char *)buf;
     while (*p) {
@@ -169,7 +177,16 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             }
         } else if ((v = match_pfx(p, "ble_name=")) != 0) {
             copy_cstr_lim(v, g_comp_ble_name, 31u);
+#if defined(ARCH_ARM)
+        } else if (match_pfx(p, "multi_ack=")) {
+            adc_format |= RUST_ACK;
+        } else if (match_pfx(p, "rt_path=")) {
+            adc_format |= RUST_PATH;
+#endif
         } else if ((v = match_pfx(p, "rtpath=")) != 0) {
+#if defined(ARCH_ARM)
+            adc_format |= NATIVE_PREF;
+#endif
             cp->rtpath = parse_scaled(v, 1u) ? 1u : 0u;
         } else if ((v = match_pfx(p, "flood_guard=")) != 0) {
             g_comp_fg_en = parse_scaled(v, 1u) ? 1u : 0u;
@@ -204,6 +221,9 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             u32 agc = parse_scaled(v, 1u);
             if (agc <= 1020u) cp->agc_reset_s = (u16)agc;
         } else if ((v = match_pfx(p, "multi_acks=")) != 0) {
+#if defined(ARCH_ARM)
+            adc_format |= NATIVE_PREF;
+#endif
             u32 ma = parse_scaled(v, 1u);
             if (ma <= 1u) cp->multi_acks = (u8)ma;
         } else if ((v = match_pfx(p, "gps_interval=")) != 0) {
@@ -229,16 +249,12 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             node->lon_udeg = neg ? -(i32)mag : (i32)mag;
         } else if ((v = match_pfx(p, "adc_mult=")) != 0) {
             u32 am = parse_scaled(v, 1000u);
+            if (am <= 10000u) {
+                node->adc_mult_x1000 = (u16)am;
 #if defined(ARCH_ARM)
-            /* meshcore-rs imported upstream ADC_MULTIPLIER (e.g. 4.900) verbatim
-             * as a divider ratio, but hal_read_batt_mv treats the override as mV
-             * per ADC LSB. Convert ratio * 3600/4096 = mV/LSB and drop it when it
-             * matches the board default so the board scale is used. */
-            const u8 *bc = (const u8 *)mc_weak_ptr((void *)board_config);
-            u32 def = bc ? (u32)mc_rd_le16(bc + BCFG_BATT_MV_X1000) : 0u;
-            if (def != 0u && am != 0u && ((am * 3600u + 2048u) / 4096u) == def) am = 0u;
+                adc_format |= ADC_SEEN;
 #endif
-            if (am <= 10000u) node->adc_mult_x1000 = (u16)am;
+            }
         } else if ((v = match_pfx(p, "advert_loc_policy=")) != 0) {
             u32 ap = parse_scaled(v, 1u);
             if (ap <= 2u) node->advert_loc_policy = (u8)ap;
@@ -323,6 +339,17 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         }
         p = next;
     }
+#if defined(ARCH_ARM)
+    if (adc_format == (ADC_SEEN | RUST_ACK | RUST_PATH)) {
+        const u8 *bc = (const u8 *)mc_weak_ptr((void *)board_config);
+        u32 am = node->adc_mult_x1000;
+        /* Recognized legacy Rust record: use the default board scale only
+         * when the imported divider ratio maps to it (T096: 4.900 -> 4307).
+         * Native records already use mV per ADC LSB. */
+        if (bc && am != 0u && ((am * 3600u + 2048u) / 4096u) == mc_rd_le16(bc + BCFG_BATT_MV_X1000))
+            node->adc_mult_x1000 = 0u;
+    }
+#endif
 }
 
 static void load_clock_journal(NodeState *node, const FlashOps *fl, u32 addr0, u8 *scratch_4k) {
