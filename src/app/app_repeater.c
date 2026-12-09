@@ -91,6 +91,7 @@ extern u8   g_app_flash_ops[24];
 extern const OtaTargetVtable g_app_ota_vt;
 
 extern void hal_wdt_feed(void);
+extern void hal_wdt_arm_20s(void);
 extern void hal_usbd_poll(void);
 extern void hal_serial_init(void);
 extern void hal_led_set(u32 on);
@@ -1974,6 +1975,11 @@ static void rep_boot_init(void) {
  * ============================================================================ */
 void app_main(void) {
     rep_boot_init();
+
+#if defined(ARCH_ARM)
+    /* F-STAB-002: 20 s watchdog; the main loop feeds it every iteration. */
+    hal_wdt_arm_20s();
+#endif
 
     for (;;) {
 #if defined(ARCH_ARM)

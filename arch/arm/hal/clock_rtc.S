@@ -28,8 +28,12 @@
     .equ RTC_CC0,               0x540
 
     .equ NRF_WDT_BASE,          0x40010000
+    .equ WDT_TASKS_START,       0x000
     .equ WDT_RR0,               0x600
     .equ WDT_RELOAD_VAL,        0x6E524635
+    .equ WDT_CRV,               0x504
+    .equ WDT_RREN,              0x508
+    .equ WDT_CONFIG,            0x50C
 
     .equ NVIC_ISER0,            0xE000E100
     .equ NVIC_ICPR1,            0xE000E284
@@ -225,6 +229,32 @@ hal_wdt_feed:
     str     r1, [r0, #WDT_RR0]
     bx      lr
     .size hal_wdt_feed, . - hal_wdt_feed
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_wdt_arm_20s()
+ * Arms the nRF52840 watchdog for a 20 s safety reset (F-STAB-002).
+ * CONFIG = HALT|SLEEP keeps it running while the CPU is halted/sleeping;
+ * CRV = 20 s * 32768 Hz = 655360; RREN0 = 1; channel 0 is fed by hal_wdt_feed().
+ * Once started the WDT cannot be stopped (CONFIG.HALT=1) — boot/OTA loops feed it.
+ * ------------------------------------------------------------------------- */
+    .global hal_wdt_arm_20s
+    .type hal_wdt_arm_20s, %function
+    .thumb_func
+hal_wdt_arm_20s:
+    ldr     r0, =NRF_WDT_BASE
+    movs    r1, #1
+    str     r1, [r0, #WDT_RREN]     /* enable reload channel 0 */
+    ldr     r1, =655360             /* 20 s at 32768 Hz */
+    str     r1, [r0, #WDT_CRV]
+    movs    r1, #3                  /* CONFIG: HALT | SLEEP (keep counting) */
+    str     r1, [r0, #WDT_CONFIG]
+    movs    r1, #1
+    str     r1, [r0, #WDT_TASKS_START]
+    ldr     r1, =WDT_RELOAD_VAL
+    str     r1, [r0, #WDT_RR0]      /* initial feed */
+    bx      lr
+    .size hal_wdt_arm_20s, . - hal_wdt_arm_20s
 
 
 /* ----------------------------------------------------------------------------
