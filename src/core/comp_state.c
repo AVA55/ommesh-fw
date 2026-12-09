@@ -72,6 +72,7 @@ extern u32   g_comp_pin __attribute__((alias("g_comp_ble_pin")));
 u32          g_comp_pin_dirty;
 u32          g_comp_name_dirty;
 u32          g_comp_contacts_dirty;
+u8           g_comp_identity_dirty;
 u32          g_comp_mcrs_base;
 u32          g_comp_mcrs_size;
 u32          g_comp_mclg_off;

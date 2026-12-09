@@ -49,6 +49,7 @@ extern void hal_delay_ms(u32 ms);
 extern void hal_rng_fill(u8 *dst, u32 len);
 extern u32  hal_read_batt_mv(void);
 extern i32  hal_read_temp_dC(void);
+extern void hal_wdt_feed(void);
 extern void hal_serial_write(const u8 *buf, u32 len);
 extern i32  hal_serial_read_byte(void);
 extern void hal_reboot(void);
@@ -695,7 +696,36 @@ static void comp_persist_log_cb(const u8 *buf, u32 len) {
     if (buf && len > 0u) hal_serial_write(buf, len);
 }
 
+static void comp_identity_poll_save(u32 force) {
+    if (g_comp_identity_dirty == 0u) return;
+#if defined(ARCH_XTENSA)
+    if (force == 0u && hal_ble_is_connected() != 0u) return;
+#endif
+    u8 idb[96];
+    memcpy(idb, g_node_state.prv_key, 64u);
+    memcpy(idb + 64u, g_node_state.pub_key, 32u);
+    u32 ok = 0u;
+#if defined(ARCH_ARM)
+    if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u &&
+        g_comp_mcrs_base != 0u && g_comp_mcrs_size != 0u) {
+        hal_wdt_feed();
+        ok = mc_storage_save_pair_safe(g_app_flash_ops, g_comp_mcrs_base,
+                                       g_comp_mcrs_base + 0x1000u, idb, 96u);
+    }
+#else
+    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size > 0x14000u) {
+#if !defined(ARCH_RV32)
+        hal_wdt_feed();
+#endif
+        ok = mc_storage_save_pair_safe(&g_esp_flash_ops, g_esp_comp_base,
+                                       g_esp_comp_base + 0x1000u, idb, 96u);
+    }
+#endif
+    if (ok != 0u) g_comp_identity_dirty = 0u;
+}
+
 static void comp_mcui_poll_save(u32 force) {
+    comp_identity_poll_save(force);
     comp_contacts_poll_save(force);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     if (ps && ps->prefs_dirty != 0u) {
