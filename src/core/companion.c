@@ -9,7 +9,19 @@ u8 g_comp_cli_persistent_change;
 
 u32 mc_comp_cli_save_after_frame(u32 armed, u32 now, u32 *last,
                                 u8 opcode, u8 changed) {
-    if (opcode != CMD_RUN_CLI_COMMAND) return 0u; /* Never interrupt a Native binary batch. */
+    switch (opcode) {
+    case CMD_RUN_CLI_COMMAND:
+    case CMD_SET_ADVERT_NAME: /* Current Native restore emits the rename last. */
+        break;
+    case CMD_DEVICE_QUERY:
+    case CMD_GET_CUSTOM_VARS:
+    case CMD_GET_BATT_AND_STORAGE:
+    case CMD_GET_STATS:
+        changed = 0u; /* Follow-up probes are not competing mutations. */
+        break;
+    default:
+        return 0u; /* Other traffic, including any later restore mutation, cancels. */
+    }
     if (!armed && !changed) return 0u;
     *last = now;
     return 1u;
@@ -658,13 +670,19 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         u32 nlen = plen - 1u;
         if (nlen > 31u) nlen = 31u;
         u32 i = 0;
-        while (i < nlen && in[1u + i] != 0u) {
-            node->node_name[i] = in[1u + i];
-            i++;
+        while (i < nlen && in[1u + i] != 0u) i++;
+        if (i == 0u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        for (u32 j = 0u; j < i; ++j) {
+            if (in[1u + j] == '\n' || in[1u + j] == '\r')
+                return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         }
-        node->node_name[i] = 0u;
-        g_comp_name_dirty = 1u;
-        g_cli_prefs.prefs_dirty = 1u;
+        if (memcmp(node->node_name, in + 1u, i) != 0 || node->node_name[i] != 0u) {
+            memcpy(node->node_name, in + 1u, i);
+            node->node_name[i] = 0u;
+            g_comp_name_dirty = 1u;
+            g_cli_prefs.prefs_dirty = 1u;
+            g_comp_cli_persistent_change = 1u;
+        }
         return finish_ok(out_frame, &w);
     }
 

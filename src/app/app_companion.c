@@ -1145,11 +1145,12 @@ static void comp_poll_ble(u32 now_ms) {
         if (plen == 0u) break;
         mc_powersave_note_activity(now_ms, 3000u);
         u8 op = g_ble_rx_frame[0];
-#if defined(ARCH_XTENSA)
-        if (op != CMD_RUN_CLI_COMMAND) s_cli_auto_save_armed = 0u;
-#endif
+
 
         if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
+#if defined(ARCH_XTENSA)
+            s_cli_auto_save_armed = 0u;
+#endif
             comp_set_ota_src("BLE");
             g_ble_tx_frame[0] = op;
             u32 n = mc_ota_handle_req(g_ota_sess, op, g_ble_rx_frame + 1, plen - 1u, g_ble_tx_frame + 1, 255u);
@@ -1158,6 +1159,9 @@ static void comp_poll_ble(u32 now_ms) {
             comp_refresh_ui(now_ms);
 #endif
         } else if (op == MCRS_OPCODE) {
+#if defined(ARCH_XTENSA)
+            s_cli_auto_save_armed = 0u;
+#endif
             comp_flush_pending_tx();
             u32 n = mc_mcrs_handle_cmd(&g_node_state, g_ble_rx_frame, plen, g_ble_tx_frame, 256u);
             if (n > 0u) hal_ble_send_frame(g_ble_tx_frame, n);

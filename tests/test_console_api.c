@@ -3620,6 +3620,15 @@ static void test_cli_auto_save_window(void) {
     armed = mc_comp_cli_save_after_frame(armed, 900u, &t, CMD_IMPORT_PRIVATE_KEY, 1u);
     expect_cond("auto-save: Native binary restore never triggers disconnect", !armed &&
         !mc_comp_cli_save_due(armed, 10000u, t), "restore_not_interrupted");
+    armed = mc_comp_cli_save_after_frame(armed, 1000u, &t, CMD_SET_ADVERT_NAME, 1u);
+    expect_cond("auto-save: terminal Native rename starts after idle window", armed &&
+        !mc_comp_cli_save_due(armed, 1749u, t) && mc_comp_cli_save_due(armed, 1750u, t),
+        "native_name_auto_save");
+    armed = mc_comp_cli_save_after_frame(armed, 1100u, &t, CMD_GET_CUSTOM_VARS, 0u);
+    expect_cond("auto-save: Native readback extends window without canceling it",
+        armed && mc_comp_cli_save_due(armed, 1850u, t), "native_probe_kept_save");
+    armed = mc_comp_cli_save_after_frame(armed, 1200u, &t, CMD_REBOOT, 0u);
+    expect_cond("auto-save: controlled reboot preempts explicit disconnect", !armed, "reboot_preempts");
     armed = mc_comp_cli_save_after_frame(0u, 0xFFFFFF00u, &t, CMD_RUN_CLI_COMMAND, 1u);
     expect_cond("auto-save: edge safely survives millis wrap", mc_comp_cli_save_due(armed, 494u, t), "millis_wrap");
     sec_end();
