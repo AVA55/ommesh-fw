@@ -16,7 +16,9 @@
     .equ CLK_LFCLKSRC,          0x518
     .equ PWR_DCDCEN,            0x578
 
+    .ifndef NRF_RTC1_BASE           /* the ARM harness supplies a RAM peripheral */
     .equ NRF_RTC1_BASE,         0x40011000
+    .endif
     .equ RTC_TASKS_START,       0x000
     .equ RTC_TASKS_STOP,        0x004
     .equ RTC_TASKS_CLEAR,       0x008
@@ -24,6 +26,7 @@
     .equ RTC_EVENTS_COMPARE0,   0x140
     .equ RTC_INTENSET,          0x304
     .equ RTC_COUNTER,           0x504
+    .equ RTC_WRAP_MS,           16384000     /* 2^24 ticks at 1024 Hz */
     .equ RTC_PRESCALER,         0x508
     .equ RTC_CC0,               0x540
 
@@ -42,7 +45,7 @@
     .bss
     .align 2
 rtc1_ms_epoch:
-    .word 0                         /* completed RTC1 overflows in ms (mod 2^32) */
+    .word 0                         /* completed overflows in ms; bit 0 = ISR handoff */
 
     .text
 
@@ -138,12 +141,14 @@ RTC1_IRQHandler:
     ldr     r1, [r0, #RTC_EVENTS_OVRFLW]
     cmp     r1, #0
     beq     1f
-    movs    r1, #0
-    str     r1, [r0, #RTC_EVENTS_OVRFLW]
     ldr     r2, =rtc1_ms_epoch
     ldr     r3, [r2]
-    ldr     r12, =16384000          /* 2^24 ticks / 1024 Hz = 16384 s = 16,384,000 ms */
-    add     r3, r3, r12
+    adds    r1, r3, #1              /* mark carry before clearing hardware latch */
+    str     r1, [r2]
+    movs    r1, #0
+    str     r1, [r0, #RTC_EVENTS_OVRFLW]
+    ldr     r1, [r0, #RTC_EVENTS_OVRFLW]   /* nRF52 event-clear readback */
+    add.w   r3, r3, #RTC_WRAP_MS    /* even epoch replaces the handoff marker */
     str     r3, [r2]
 1:
     ldr     r1, [r0, #RTC_EVENTS_COMPARE0]
@@ -169,21 +174,32 @@ RTC1_IRQHandler:
  * converted by mc_rtc_to_ms(). A 32-bit *tick* value must NOT be reconstructed:
  * it wraps after 48.54 days, 1.17 days before the millisecond word wraps, which
  * made hal_millis() jump by +100,663,297 ms (F-STAB-001).
+ * A pending hardware overflow already counts even if its IRQ is masked. While
+ * clearing the latch, the ISR keeps bit 0 of its old (even) epoch set so a
+ * preempting reader sees that same pending carry. Readers never clear the event
+ * or wait for the handler. Like the hardware latch, this covers one unserviced
+ * rollover (IRQ must run at least once per 4 h 33 min).
  * ------------------------------------------------------------------------- */
     .global hal_millis
     .type hal_millis, %function
     .thumb_func
 hal_millis:
-    ldr     r3, =NRF_RTC1_BASE
-    ldr     r1, =rtc1_ms_epoch
-1:  ldr     r0, [r1]                  /* epoch ms */
-    ldr     r2, [r3, #RTC_COUNTER]    /* 24-bit ticks */
-    ldr     r12, [r1]                 /* re-read epoch: retry if an overflow raced */
-    cmp     r12, r0
+    ldr     r12, =rtc1_ms_epoch
+1:  ldr     r3, =NRF_RTC1_BASE
+    ldr     r0, [r12]
+    ldr     r1, [r3, #RTC_COUNTER]
+    ldr     r2, [r3, #RTC_EVENTS_OVRFLW]
+    orrs    r2, r0                    /* pending event OR ISR handoff bit */
+    lsls    r2, r2, #31
+    beq     2f
+    ldr     r1, [r3, #RTC_COUNTER]    /* first counter may predate the pending wrap */
+2:  ldr     r3, [r12]
+    cmp     r3, r0
     bne     1b
-    mov     r1, r2                    /* arg2 = counter, arg1 = epoch (r0) */
-    ldr     r12, =mc_rtc_to_ms
-    bx      r12
+    cbz     r2, 3f
+    bic     r0, r0, #1
+    add.w   r0, r0, #RTC_WRAP_MS     /* account for pending wrap, never acknowledge it */
+3:  b.w     mc_rtc_to_ms
     .size hal_millis, . - hal_millis
 
 

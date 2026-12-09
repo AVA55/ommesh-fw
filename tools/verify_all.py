@@ -2,7 +2,7 @@
 
 Verifies:
 1. Firmware purity: 100% pure hand-written .S/.inc assembly across arch/, boards/, include/ (0 .c/.cpp/.rs).
-2. All 30 live QEMU execution suites (10 unified freestanding C suites x 3 ISAs: ARM, RV32, Xtensa):
+2. Live QEMU execution suites for ARM, RV32, and Xtensa:
    - Crypto engine (SHA-256, HMAC-SHA256, SHA-512, AES-128, Ed25519 orlp, X25519 ECDH)
    - Integrated protocol + REAL crypto + radio driver (SX1262 / LR2021)
    - OTA engine (DEFLATE/zlib + zopfli, bsdiff40, Ed25519 MCFW, MCIP in-place + resume + rollback,
@@ -14,6 +14,7 @@ Verifies:
    - Wi-Fi / TCP / HTTP / MQTT / ESP-NOW networking stack
    - Mock-I2C sensor driver suite (all 9 sensors, power-down, fault injection, CLI, MCRS calibration, air LPP)
    - Hardware BLE driver / transport suite (ARM S140 SoftDevice, RV32 C6 host bridge, Xtensa S3 HCI bridge)
+   - RTC1 pending-overflow handoff via the actual ARM HAL/IRQ on RAM-backed registers
 3. Full build & validation of all 18 firmware images across all 10 boards + 2 standalone nRF52840 installers:
    - 8 nRF52840 .uf2 images: UF2 headers, family 0xADA52840, base 0x26000, Cortex-M4 vector table,
      MCRS-NRF SHA-256 trailer, AND zero-CRC Nordic CRC-16 == 0x0000 (dev.23)!
@@ -217,6 +218,10 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 *crt, "tests/test_ble_drv.c",
             ]),
         ]
+        if arch == "arm":
+            arch_suites.append(("rtc1-hal", "arm-rtc1-hal", arch, [
+                *crt, "tests/rtc1_hal_arm_wrap.S", "tests/test_rtc1_hal.c",
+            ]))
         for short_name, full_name, a, srcs in arch_suites:
             if suite_filter and short_name not in suite_filter and full_name not in suite_filter:
                 continue
@@ -408,7 +413,7 @@ def _build_and_verify_board(board: str, role: str, cfg, quiet: bool = False):
 def main():
     ap = argparse.ArgumentParser(description="ommesh-fw end-to-end verification suite")
     ap.add_argument("--arch", action="append", help="Filter architectures (arm, rv32, xtensa; comma-separated or repeatable)")
-    ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, ui-ota, wifi, sensors, ble-drv, or <arch>-<suite>)")
+    ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, console-api, ui-ota, wifi, sensors, ble-drv, rtc1-hal, or <arch>-<suite>)")
     ap.add_argument("--board", action="append", help="Filter board builds (comma-separated or repeatable)")
     ap.add_argument("--only-qemu", action="store_true", help="Run purity + QEMU suites only (skip firmware builds)")
     ap.add_argument("--only-build", action="store_true", help="Run purity + firmware builds only (skip QEMU suites)")
