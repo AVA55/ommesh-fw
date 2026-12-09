@@ -569,6 +569,11 @@ hal_display_init:
     movi    a8, 2
     beq     a5, a8, .Ldisp_epd_init
 
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    movi    a6, g_xt_disp_state
+    movi    a7, 0
+    s32i    a7, a6, 0
+#endif
     /* === SSD1306 OLED over I2C0 (0x60013000) === */
     /* Hardware reset pulse on pin_disp_rst (GPIO21) */
     l8ui    a6, a4, BCFG_OFF_DISP_RST
@@ -691,6 +696,9 @@ hal_display_init:
     movi    a12, .Lssd1306_init_seq
     movi    a13, SSD1306_INIT_LEN
     call8   i2c0_send_block
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    beqz    a10, .Loled_init_failed
+#endif
 
     /* FIX #20: Set full 128x64 GDDRAM window & zero all 1024 bytes while display is OFF */
     movi    a10, SSD1306_I2C_ADDR_W
@@ -698,6 +706,9 @@ hal_display_init:
     movi    a12, .Lssd1306_full_win
     movi    a13, 6
     call8   i2c0_send_block
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    beqz    a10, .Loled_init_failed
+#endif
 
     movi    a5, 64                  /* 64 * 16 = 1024 bytes */
 .Lssd_clr_ram:
@@ -706,6 +717,9 @@ hal_display_init:
     movi    a12, .Lssd1306_zero16
     movi    a13, 16
     call8   i2c0_send_block
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    beqz    a10, .Loled_init_failed
+#endif
     addi    a5, a5, -1
     bnez    a5, .Lssd_clr_ram
 
@@ -715,6 +729,12 @@ hal_display_init:
     s32i    a5, a4, 0
     retw.n
 
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+.Loled_init_failed:
+    call8   .Loled_record_fault
+    retw.n
+
+#endif
     /* === 2.13" 250x122 E-Paper (Heltec Wireless Paper V1.1 FC1 / V1.1.1+ SSD1682) === */
 .Ldisp_epd_init:
     l8ui    a10, a4, BCFG_OFF_DISP_CS
@@ -833,6 +853,10 @@ g_xt_disp_ui:    .space 48
 g_xt_disp_fb:    .space 1024
 g_xt_disp_state: .space 4
 g_xt_disp_hash:  .space 4
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+g_v4_oled_faults: .space 4
+g_v4_oled_failed_ms: .space 4
+#endif
     .global g_epd_panel
 g_epd_panel:     .space 4           /* 0 = Fitipower FC1, 1 = Solomon SSD1682 */
 g_epd_fast_cnt:  .space 4           /* 0 = next refresh full; 1..9 = fast partial */
@@ -841,6 +865,27 @@ g_epd_fb:        .space 3904        /* 122 rows * 32 bytes (250x122 landscape) *
 g_epd_ctrl:      .space 4000        /* 250 rows * 16 bytes (rotated controller RAM) */
 
     .text
+    .align 4
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    /* A failed transfer invalidates both software caches. Retry on future
+     * visible frames, no more often than one full recovery per 250 ms. */
+.Loled_record_fault:
+    entry   sp, 32
+    movi    a2, g_xt_disp_state
+    movi    a3, 0
+    s32i    a3, a2, 0
+    movi    a2, g_xt_disp_hash
+    s32i    a3, a2, 0
+    movi    a2, g_v4_oled_faults
+    l32i    a3, a2, 0
+    addi    a3, a3, 1
+    s32i    a3, a2, 0
+    call8   hal_millis
+    movi    a2, g_v4_oled_failed_ms
+    s32i    a10, a2, 0
+    retw.n
+
+#endif
     .align 4
     .global hal_display_blit_1bit
     .type hal_display_blit_1bit, @function
@@ -857,7 +902,27 @@ hal_display_blit_1bit:
     movi    a6, g_xt_disp_state
     l32i    a7, a6, 0
     bnez    a7, 2f
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    movi    a6, g_v4_oled_faults
+    l32i    a7, a6, 0
+    beqz    a7, .Lv4_oled_retry
+    call8   hal_millis
+    movi    a6, g_v4_oled_failed_ms
+    l32i    a7, a6, 0
+    sub     a7, a10, a7
+    movi    a6, 250
+    bgeu    a7, a6, .Lv4_oled_retry
+    retw.n
+.Lv4_oled_retry:
+#endif
     call8   hal_display_init
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    movi    a6, g_xt_disp_state
+    l32i    a7, a6, 0
+    bnez    a7, .Lv4_oled_ready
+    retw.n
+.Lv4_oled_ready:
+#endif
     movi    a4, g_board_cfg
     l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
 2:
@@ -885,7 +950,12 @@ hal_display_blit_1bit:
     bne     a7, a10, 4f
     l32i    a7, a9, 0
     beq     a7, a8, .Ldb_done
-4:  s32i    a8, a9, 0
+4:
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    mov     a3, a8
+#else
+    s32i    a8, a9, 0
+#endif
 
     /* Set full window & stream 64 x 16B */
     movi    a10, SSD1306_I2C_ADDR_W
@@ -893,6 +963,9 @@ hal_display_blit_1bit:
     movi    a12, .Lssd1306_full_win
     movi    a13, 6
     call8   i2c0_send_block
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    beqz    a10, .Loled_blit_failed
+#endif
 
     mov     a6, a2                  /* cur ptr */
     movi    a7, 64                  /* 64 blocks of 16 bytes = 1024 bytes */
@@ -902,6 +975,9 @@ hal_display_blit_1bit:
     mov     a12, a6
     movi    a13, 16
     call8   i2c0_send_block
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    beqz    a10, .Loled_blit_failed
+#endif
     addi    a6, a6, 16
     addi    a7, a7, -1
     bnez    a7, .Ldb_oled_lp
@@ -909,14 +985,34 @@ hal_display_blit_1bit:
     movi    a6, g_xt_disp_state
     l32i    a7, a6, 0
     movi    a8, 2
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    beq     a7, a8, .Lv4_oled_commit
+#else
     beq     a7, a8, .Ldb_done
+#endif
     movi    a10, SSD1306_I2C_ADDR_W
     movi    a11, 0x00
     movi    a12, .Lssd1306_disp_on
     movi    a13, 1
     call8   i2c0_send_block
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+    beqz    a10, .Loled_blit_failed
+    movi    a6, g_xt_disp_state
+    movi    a8, 2
+#endif
     s32i    a8, a6, 0
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+.Lv4_oled_commit:
+    movi    a9, g_xt_disp_hash
+    s32i    a3, a9, 0
+#endif
     retw.n
+#if defined(TARGET_BOARD_HELTEC_V4) && defined(ROLE_COMPANION)
+.Loled_blit_failed:
+    call8   .Loled_record_fault
+    retw.n
+#endif
+
 
 .Ldb_epd:
     /* === 250x122 E-Paper: render native wide UI (mode=4) -> hash -> rotate -> refresh === */
