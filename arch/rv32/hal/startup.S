@@ -55,7 +55,21 @@ _trap_vector:
 .option pop
 
 .Ltrap_exc_halt:
-    j       .Ltrap_exc_halt             /* synchronous exception: halt for debug */
+    /* F-STAB-003: record the trap in .noinit RAM and reboot instead of hanging. */
+    .option push
+    .option norelax
+    la      t0, g_fault_marker
+    li      t1, 0x46554C54              /* "FULT" magic */
+    sw      t1, 0(t0)
+    csrr    t1, mepc
+    sw      t1, 4(t0)
+    csrr    t1, mcause
+    sw      t1, 8(t0)
+    csrr    t1, mtval
+    sw      t1, 12(t0)
+    la      t0, hal_reboot
+    .option pop
+    jr      t0
 
 .Ltrap_irq_nop:
     mret

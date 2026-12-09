@@ -8,8 +8,8 @@
 
 extern u32 mc_ui_btn_event(void *st, u32 down, u32 now_ms);
 
-#if defined(ARCH_ARM)
-/* F-STAB-003: written by Fault_Handler in startup.S, survives the soft reset
+#if defined(ARCH_ARM) || defined(ARCH_RV32) || defined(ARCH_XTENSA)
+/* F-STAB-003: written by the fault/trap handler in startup.S, survives the soft reset
  * (.noinit RAM section) and is reported + cleared once serial is up. */
 u8 g_fault_marker[16] __attribute__((section(".noinit"), aligned(4)));
 extern void hal_serial_write(const u8 *buf, u32 len);

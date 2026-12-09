@@ -280,9 +280,26 @@ _xt_irq_dispatch_c:
     entry   sp, 48
     rsr     a2, exccause
     beqi    a2, 4, .Lxt_is_irq
-    /* Synchronous CPU exception (EXCCAUSE != 4): halt cleanly */
+    /* Synchronous CPU exception (EXCCAUSE != 4): F-STAB-003 — record the trap
+     * in .noinit RAM, then reset via RTC_CNTL.SW_SYS_RST instead of hanging. */
 .Lxt_exc_halt:
-    j       .Lxt_exc_halt
+    movi    a4, g_fault_marker
+    movi    a5, 0x46554C54          /* "FULT" magic */
+    s32i    a5, a4, 0
+    rsr     a5, epc1
+    s32i    a5, a4, 4
+    rsr     a5, exccause
+    s32i    a5, a4, 8
+    rsr     a5, excvaddr
+    s32i    a5, a4, 12
+    memw
+    movi    a4, 0x60008000          /* RTC_CNTL_BASE */
+    l32i    a5, a4, 0
+    movi    a6, 0x80000000          /* SW_SYS_RST */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+1:  j       1b
 
 .Lxt_is_irq:
     rsr     a2, interrupt

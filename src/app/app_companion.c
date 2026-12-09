@@ -1850,6 +1850,7 @@ static void comp_boot_init(void) {
     }
     mc_storage_save_pair_safe(&g_app_flash_ops, 0x0000u, 0x1000u, g_fw_st, 16u);
     mc_crash_format(g_crash_log, g_frm_out, 256u);
+    mc_fault_marker_report();
 
     mc_ota_init(g_ota_sess, &g_esp_ota_vt, NULL);
     g_ota_sess[145] = MCRS_ROLE_COMPANION;

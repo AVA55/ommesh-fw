@@ -1810,6 +1810,7 @@ static void rep_boot_init(void) {
     }
     mc_storage_save_pair_safe(&g_app_flash_ops, 0x0000u, 0x1000u, g_fw_st, 16u);
     u32 cl = mc_crash_format(g_crash_log, g_cli_resp, 256u);
+    mc_fault_marker_report();
     if (cl > 0u) {
         hal_serial_write(g_cli_resp, cl);
         rep_serial_puts("\r\n");
