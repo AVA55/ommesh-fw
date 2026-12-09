@@ -444,6 +444,27 @@ hal_read_batt_mv:
     pop     {r4-r6, pc}
     .size hal_read_batt_mv, . - hal_read_batt_mv
 
+/* ----------------------------------------------------------------------------
+ * void hal_batt_ema_reset(void)
+ * Clears SAADC battery EMA state so the next hal_read_batt_mv() returns the
+ * live voltage immediately (used after waking from timed low-battery sleep).
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_batt_ema_reset, "ax", %progbits
+    .global hal_batt_ema_reset
+    .type hal_batt_ema_reset, %function
+    .thumb_func
+hal_batt_ema_reset:
+    movs    r0, #0
+    ldr     r1, =saadc_ema_q4
+    str     r0, [r1]
+    ldr     r1, =saadc_rep_mv
+    str     r0, [r1]
+    bx      lr
+    .ltorg
+    .size hal_batt_ema_reset, . - hal_batt_ema_reset
+
+    .text
+
 
 /* ----------------------------------------------------------------------------
  * i32 hal_read_temp_dC()

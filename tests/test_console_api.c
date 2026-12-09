@@ -32,6 +32,8 @@ extern u32  g_comp_mclg_off;
 extern u8   g_comp_contacts[];
 extern void mc_cli_region_reset(void);
 extern void mc_cli_prefs_reset(void);
+extern u32  mc_batt_cutoff_check(void *node, u32 batt_mv, u32 ext_powered, u8 *low_streak);
+extern u32  mc_batt_resume_should_sleep(u32 batt_mv, u32 ext_powered);
 extern u32  mc_cli_tempradio_tick(void *node, u32 now_ms);
 extern u32  mc_cli_agc_reset_tick(u32 now_ms, u32 *last_ms, void (*set_rx_fn)(void));
 extern u32  mc_cli_build_discover_pkt(const void *node, u32 tag, void *out_pkt);
@@ -3540,8 +3542,8 @@ static void test_sec24_led_off_tx(void) {
     sec_end();
 }
 
-static void test_sec25_binary_radio_persistence(void) {
-    sec_begin("25. Companion binary radio persistence");
+static void test_sec26_binary_radio_persistence(void) {
+    sec_begin("26. Companion binary radio persistence");
     u8 data[11] = { CMD_SET_RADIO_PARAMS };
     u8 resp[32];
     u8 *radio = t_node_c + NODE_OFF_RADIO;
@@ -3606,8 +3608,8 @@ extern u32 g_comp_rx_delay_ms, g_comp_airtime_milli;
 extern u8 g_comp_autoadd_cfg, g_comp_autoadd_hops;
 extern u8 g_comp_manual_add, g_comp_telem_modes, g_comp_loc_policy, g_comp_multi_acks;
 
-static void test_sec27_cli_prefs(void) {
-    sec_begin("27. Companion textual preferences cold-load");
+static void test_sec28_cli_prefs(void) {
+    sec_begin("28. Companion textual preferences cold-load");
     static const struct { const char *set; const char *get; const char *expected; } cases[] = {
         {"set name Synthetic V4", "get name", "> Synthetic V4"},
         {"set radio.fem.rxgain off", "get radio.fem.rxgain", "> off"},
@@ -3688,8 +3690,8 @@ static void test_sec27_cli_prefs(void) {
     sec_end();
 }
 
-static void test_sec26_restore_durability(void) {
-    sec_begin("26. Restore durability");
+static void test_sec27_restore_durability(void) {
+    sec_begin("27. Restore durability");
     memset(g_con_flash, 0xFF, sizeof(g_con_flash));
     u8 cmd[50] = { CMD_SET_CHANNEL, 3u };
     u8 out[80];
@@ -3851,6 +3853,243 @@ static void test_sec26_restore_durability(void) {
     sec_end();
 }
 
+static void test_sec25_batt_cutoff(void) {
+    sec_begin("25. Low-Battery Cutoff CLI, Persistence & Auto-Shutdown (#1)");
+
+    init_nodes();
+    mc_cli_prefs_reset();
+    wr_le16(t_node_r + NODE_OFF_BATT_MV, 3950u);
+    wr_le16(t_node_c + NODE_OFF_BATT_MV, 4050u);
+
+    /* 1. Defaults: cutoff=3.00V, resume=3.60V, sleep=30 min on repeater & companion */
+    u32 n = rptr_cmd("get batt.cutoff");
+    expect_eq("batt.cutoff: default repeater 3.00V", t_resp, n, "> 3.00V");
+    n = comp_cmd("get batt.cutoff");
+    expect_eq("batt.cutoff: default companion 3.00V", t_resp, n, "> 3.00V");
+    n = rptr_cmd("get batt.resume");
+    expect_eq("batt.resume: default repeater 3.60V", t_resp, n, "> 3.60V");
+    n = comp_cmd("get batt.resume");
+    expect_eq("batt.resume: default companion 3.60V", t_resp, n, "> 3.60V");
+    n = rptr_cmd("get batt.sleep");
+    expect_eq("batt.sleep: default repeater 30 min", t_resp, n, "> 30 min");
+    n = comp_cmd("get batt.sleep");
+    expect_eq("batt.sleep: default companion 30 min", t_resp, n, "> 30 min");
+
+    /* 2. Valid range 2.7V..3.4V in Volts and mV */
+    n = rptr_cmd("set batt.cutoff 2.7");
+    expect_eq("batt.cutoff: set 2.7V", t_resp, n, "OK - batt cutoff 2.70V");
+    n = rptr_cmd("get batt.cutoff");
+    expect_eq("batt.cutoff: get 2.70V", t_resp, n, "> 2.70V");
+
+    n = rptr_cmd("set batt.cutoff 3.4V");
+    expect_eq("batt.cutoff: set 3.4V", t_resp, n, "OK - batt cutoff 3.40V");
+    n = rptr_cmd("set batt.cutoff 3");
+    expect_eq("batt.cutoff: set 3 -> 3.00V", t_resp, n, "OK - batt cutoff 3.00V");
+    n = rptr_cmd("set batt.cutoff 3150");
+    expect_eq("batt.cutoff: set 3150 mV", t_resp, n, "OK - batt cutoff 3.15V");
+    n = rptr_cmd("set batt.cutoff 2850mV");
+    expect_eq("batt.cutoff: set 2850mV", t_resp, n, "OK - batt cutoff 2.85V");
+    n = comp_cmd("set batt.cutoff 3.25");
+    expect_eq("batt.cutoff: companion set 3.25V", t_resp, n, "OK - batt cutoff 3.25V");
+    n = comp_cmd("get batt.cutoff");
+    expect_eq("batt.cutoff: companion get 3.25V", t_resp, n, "> 3.25V");
+
+    /* 3. Out-of-range & invalid inputs rejected without mutating stored value */
+    n = rptr_cmd("set batt.cutoff 2.69");
+    expect_pfx("batt.cutoff: reject 2.69V", t_resp, n, "Error:");
+    n = rptr_cmd("set batt.cutoff 3.41");
+    expect_pfx("batt.cutoff: reject 3.41V", t_resp, n, "Error:");
+    n = rptr_cmd("set batt.cutoff 2699");
+    expect_pfx("batt.cutoff: reject 2699mV", t_resp, n, "Error:");
+    n = rptr_cmd("set batt.cutoff 3401");
+    expect_pfx("batt.cutoff: reject 3401mV", t_resp, n, "Error:");
+    n = rptr_cmd("set batt.cutoff -3.0");
+    expect_pfx("batt.cutoff: reject negative", t_resp, n, "Error:");
+    n = rptr_cmd("set batt.cutoff abc");
+    expect_pfx("batt.cutoff: reject non-numeric", t_resp, n, "Error:");
+    n = rptr_cmd("set batt.cutoff 3.2mv");
+    expect_pfx("batt.cutoff: reject fractional mv", t_resp, n, "Error:");
+    n = rptr_cmd("get batt.cutoff");
+    expect_eq("batt.cutoff: unchanged after errors", t_resp, n, "> 3.25V");
+
+    /* 4. Cannot set above current battery voltage (protects against bricking remote repeater) */
+    wr_le16(t_node_r + NODE_OFF_BATT_MV, 2900u);
+    n = rptr_cmd("set batt.cutoff 3.0");
+    expect_eq("batt.cutoff: reject above current battery (2.90V)", t_resp, n,
+              "Error: cannot exceed current battery (2.90V)");
+    n = rptr_cmd("set batt.cutoff 2901");
+    expect_eq("batt.cutoff: reject 2901 > 2900", t_resp, n,
+              "Error: cannot exceed current battery (2.90V)");
+    n = rptr_cmd("set batt.cutoff default");
+    expect_eq("batt.cutoff: reject default 3.00V when batt 2.90V", t_resp, n,
+              "Error: cannot exceed current battery (2.90V)");
+    n = rptr_cmd("set batt.cutoff 2.9");
+    expect_eq("batt.cutoff: allow equal to current battery (2.90V)", t_resp, n,
+              "OK - batt cutoff 2.90V");
+    n = rptr_cmd("set batt.cutoff 2.7");
+    expect_eq("batt.cutoff: allow below current battery (2.70V)", t_resp, n,
+              "OK - batt cutoff 2.70V");
+
+    /* 5. Disable via off / 0 always allowed even at low battery */
+    n = rptr_cmd("set batt.cutoff off");
+    expect_eq("batt.cutoff: set off", t_resp, n, "OK - batt cutoff off");
+    n = rptr_cmd("get batt.cutoff");
+    expect_eq("batt.cutoff: get off", t_resp, n, "> off");
+    wr_le16(t_node_r + NODE_OFF_BATT_MV, 3950u);
+    n = rptr_cmd("set batt.cutoff default");
+    expect_eq("batt.cutoff: set default -> 3.00V", t_resp, n, "OK - batt cutoff 3.00V");
+    n = rptr_cmd("set batt.cutoff 0");
+    expect_eq("batt.cutoff: set 0 -> off", t_resp, n, "OK - batt cutoff off");
+
+    /* 6. Board without battery ADC (batt_mv == 0) still accepts valid cutoff */
+    wr_le16(t_node_r + NODE_OFF_BATT_MV, 0u);
+    n = rptr_cmd("set batt.cutoff 3.1");
+    expect_eq("batt.cutoff: allow set when batt_mv == 0", t_resp, n, "OK - batt cutoff 3.10V");
+
+    /* 6b. batt.resume & batt.sleep CLI + hysteresis validation */
+    wr_le16(t_node_r + NODE_OFF_BATT_MV, 3950u);
+    rptr_cmd("set batt.cutoff 3.2");
+    n = rptr_cmd("set batt.resume 3.25");
+    expect_eq("batt.resume: reject hysteresis < 0.10V above cutoff", t_resp, n,
+              "Error: must be at least 0.10V above batt.cutoff (3.20V)");
+    n = rptr_cmd("set batt.resume 3.30");
+    expect_eq("batt.resume: allow 0.10V above cutoff", t_resp, n, "OK - batt resume 3.30V");
+    n = rptr_cmd("set batt.cutoff 3.25");
+    expect_eq("batt.cutoff: reject hysteresis < 0.10V below resume", t_resp, n,
+              "Error: must be at least 0.10V below batt.resume (3.30V)");
+    n = rptr_cmd("set batt.resume 4.1V");
+    expect_eq("batt.resume: set 4.1V", t_resp, n, "OK - batt resume 4.10V");
+    n = rptr_cmd("set batt.resume 4.11");
+    expect_pfx("batt.resume: reject 4.11V", t_resp, n, "Error:");
+    n = rptr_cmd("set batt.resume 2.79");
+    expect_pfx("batt.resume: reject 2.79V", t_resp, n, "Error:");
+    n = rptr_cmd("set batt.resume off");
+    expect_eq("batt.resume: set off", t_resp, n, "OK - batt resume off");
+    n = rptr_cmd("get batt.resume");
+    expect_eq("batt.resume: get off", t_resp, n, "> off");
+    n = rptr_cmd("set batt.resume default");
+    expect_eq("batt.resume: set default -> 3.60V", t_resp, n, "OK - batt resume 3.60V");
+
+    n = rptr_cmd("set batt.sleep 60");
+    expect_eq("batt.sleep: set 60", t_resp, n, "OK - batt sleep 60 min");
+    n = rptr_cmd("set batt.sleep 45min");
+    expect_eq("batt.sleep: set 45min", t_resp, n, "OK - batt sleep 45 min");
+    n = rptr_cmd("set batt.sleep 5m");
+    expect_eq("batt.sleep: set 5m", t_resp, n, "OK - batt sleep 5 min");
+    n = rptr_cmd("set batt.sleep 4");
+    expect_pfx("batt.sleep: reject 4", t_resp, n, "Error:");
+    n = rptr_cmd("set batt.sleep 121");
+    expect_pfx("batt.sleep: reject 121", t_resp, n, "Error:");
+    n = rptr_cmd("set batt.sleep default");
+    expect_eq("batt.sleep: default 30 min", t_resp, n, "OK - batt sleep 30 min");
+
+    /* 7. Flash persistence round-trip (Repeater + Companion, cutoff + resume + sleep) */
+    wr_le16(t_node_r + NODE_OFF_BATT_MV, 3950u);
+    rptr_cmd("set batt.cutoff 2.85");
+    rptr_cmd("set batt.resume 3.75");
+    rptr_cmd("set batt.sleep 60");
+    mc_repeater_save_prefs(t_node_r, &k_con_fl, 0x00000u, g_con_scratch);
+    mc_cli_prefs_reset();
+    mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0x00000u, g_con_scratch);
+    n = rptr_cmd("get batt.cutoff");
+    expect_eq("batt.cutoff: repeater flash persists 2.85V", t_resp, n, "> 2.85V");
+    n = rptr_cmd("get batt.resume");
+    expect_eq("batt.resume: repeater flash persists 3.75V", t_resp, n, "> 3.75V");
+    n = rptr_cmd("get batt.sleep");
+    expect_eq("batt.sleep: repeater flash persists 60 min", t_resp, n, "> 60 min");
+
+    rptr_cmd("set batt.cutoff off");
+    rptr_cmd("set batt.resume off");
+    mc_repeater_save_prefs(t_node_r, &k_con_fl, 0x00000u, g_con_scratch);
+    mc_cli_prefs_reset();
+    mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0x00000u, g_con_scratch);
+    n = rptr_cmd("get batt.cutoff");
+    expect_eq("batt.cutoff: repeater flash persists off", t_resp, n, "> off");
+    n = rptr_cmd("get batt.resume");
+    expect_eq("batt.resume: repeater flash persists off", t_resp, n, "> off");
+
+    comp_cmd("set batt.cutoff 3.30");
+    comp_cmd("set batt.resume 3.80");
+    comp_cmd("set batt.sleep 45");
+    mc_companion_save_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
+    mc_cli_prefs_reset();
+    mc_companion_load_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
+    n = comp_cmd("get batt.cutoff");
+    expect_eq("batt.cutoff: companion flash persists 3.30V", t_resp, n, "> 3.30V");
+    n = comp_cmd("get batt.resume");
+    expect_eq("batt.resume: companion flash persists 3.80V", t_resp, n, "> 3.80V");
+    n = comp_cmd("get batt.sleep");
+    expect_eq("batt.sleep: companion flash persists 45 min", t_resp, n, "> 45 min");
+
+    comp_cmd("set batt.cutoff off");
+    mc_companion_save_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
+    mc_cli_prefs_reset();
+    mc_companion_load_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
+    n = comp_cmd("get batt.cutoff");
+    expect_eq("batt.cutoff: companion flash persists off", t_resp, n, "> off");
+
+    /* 8. Runtime auto-shutdown & timed deep-sleep FSM (3 consecutive low samples, resume wake) */
+    mc_cli_prefs_reset();
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    u8 streak = 0u;
+    expect_cond("batt.cutoff FSM: >= cutoff resets streak",
+                mc_batt_cutoff_check(t_node_r, 3000u, 0u, &streak) == 0u && streak == 0u, "eq_cutoff");
+    expect_cond("batt.cutoff FSM: batt_mv=0 (no ADC) ignored",
+                mc_batt_cutoff_check(t_node_r, 0u, 0u, &streak) == 0u && streak == 0u, "zero_mv");
+    expect_cond("batt.cutoff FSM: batt_mv=999 (<1V invalid) ignored",
+                mc_batt_cutoff_check(t_node_r, 999u, 0u, &streak) == 0u && streak == 0u, "invalid_mv");
+    expect_cond("batt.cutoff FSM: dip 1..2 does not trigger",
+                mc_batt_cutoff_check(t_node_r, 2950u, 0u, &streak) == 0u && streak == 1u &&
+                mc_batt_cutoff_check(t_node_r, 2940u, 0u, &streak) == 0u && streak == 2u &&
+                (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_POWEROFF) == 0u, "dip2");
+    expect_cond("batt.cutoff FSM: recovery resets streak",
+                mc_batt_cutoff_check(t_node_r, 3050u, 0u, &streak) == 0u && streak == 0u, "recover");
+    expect_cond("batt.cutoff FSM: ext_powered resets streak and blocks sleep",
+                mc_batt_cutoff_check(t_node_r, 2800u, 0u, &streak) == 0u && streak == 1u &&
+                mc_batt_cutoff_check(t_node_r, 2800u, 0u, &streak) == 0u && streak == 2u &&
+                mc_batt_cutoff_check(t_node_r, 2800u, 1u, &streak) == 0u && streak == 0u &&
+                (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_POWEROFF) == 0u, "ext_pwr");
+    expect_cond("batt.cutoff FSM: default resume=3.60V -> 3 low samples return 2 (timed deep sleep)",
+                mc_batt_cutoff_check(t_node_r, 2999u, 0u, &streak) == 0u && streak == 1u &&
+                mc_batt_cutoff_check(t_node_r, 2950u, 0u, &streak) == 0u && streak == 2u &&
+                mc_batt_cutoff_check(t_node_r, 2900u, 0u, &streak) == 2u && streak == 3u &&
+                (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_POWEROFF) == 0u, "timed_sleep3");
+
+    /* Resume threshold check on timer wakeup */
+    expect_cond("batt.resume FSM: below 3.60V stays asleep",
+                mc_batt_resume_should_sleep(3200u, 0u) == 1u &&
+                mc_batt_resume_should_sleep(3599u, 0u) == 1u, "resume_sleep");
+    expect_cond("batt.resume FSM: >= 3.60V or ext_powered or no-ADC wakes up",
+                mc_batt_resume_should_sleep(3600u, 0u) == 0u &&
+                mc_batt_resume_should_sleep(3800u, 0u) == 0u &&
+                mc_batt_resume_should_sleep(3100u, 1u) == 0u &&
+                mc_batt_resume_should_sleep(0u, 0u) == 0u &&
+                mc_batt_resume_should_sleep(999u, 0u) == 0u, "resume_wake");
+
+    /* With batt.resume=off: 3 low samples return 1 and set NODE_FLAG_POWEROFF (permanent poweroff) */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    rptr_cmd("set batt.resume off");
+    streak = 0u;
+    expect_cond("batt.cutoff FSM: resume=off -> 3 low samples trigger permanent NODE_FLAG_POWEROFF",
+                mc_batt_cutoff_check(t_node_r, 2900u, 0u, &streak) == 0u &&
+                mc_batt_cutoff_check(t_node_r, 2900u, 0u, &streak) == 0u &&
+                mc_batt_cutoff_check(t_node_r, 2900u, 0u, &streak) == 1u &&
+                (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_POWEROFF) != 0u &&
+                mc_batt_resume_should_sleep(3100u, 0u) == 0u, "perm_off3");
+
+    /* Disabled cutoff (off) never triggers even on 3+ low samples */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    rptr_cmd("set batt.cutoff off");
+    streak = 0u;
+    expect_cond("batt.cutoff FSM: off never sleeps or powers off",
+                mc_batt_cutoff_check(t_node_r, 2500u, 0u, &streak) == 0u &&
+                mc_batt_cutoff_check(t_node_r, 2500u, 0u, &streak) == 0u &&
+                mc_batt_cutoff_check(t_node_r, 2500u, 0u, &streak) == 0u &&
+                (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_POWEROFF) == 0u, "off_guard");
+
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -3879,9 +4118,10 @@ void test_main(void) {
     test_sec22_issues_31_32();
     test_sec23_issues_33_35();
     test_sec24_led_off_tx();
-    test_sec25_binary_radio_persistence();
-    test_sec26_restore_durability();
-    test_sec27_cli_prefs();
+    test_sec25_batt_cutoff();
+    test_sec26_binary_radio_persistence();
+    test_sec27_restore_durability();
+    test_sec28_cli_prefs();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

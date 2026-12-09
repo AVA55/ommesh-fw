@@ -14,6 +14,7 @@
  * Constants & Cross-Module Declarations
  * ============================================================================ */
 #define ADVERT_INTERVAL_MS      300000u
+#define BATT_POLL_INTERVAL_MS   60000u
 #define UI_SCREEN_TIMEOUT_MS    60000u
 #define DEFAULT_FREQ_HZ         869618000u
 #define DEFAULT_BW_HZ           62500u
@@ -65,6 +66,8 @@ extern void hal_serial_write(const u8 *buf, u32 len);
 extern i32  hal_serial_read_byte(void);
 extern void hal_reboot(void);
 extern void hal_power_off(void) __attribute__((weak));
+extern u32  hal_deep_sleep_sec(u32 secs) __attribute__((weak));
+extern u32  hal_woke_from_low_batt(void) __attribute__((weak));
 extern void hal_sensors_init(NodeState *node) __attribute__((weak));
 extern i32  sx1262_get_rssi_inst(void) __attribute__((weak));
 extern i32  lr2021_get_rssi_inst(void) __attribute__((weak));
@@ -289,6 +292,8 @@ static u32     g_frm_last_ms;
 static u32     g_cli_len;
 static u32     g_last_sec_ms;
 static u32     g_ble_ota_until;
+static u8      g_batt_low_streak;
+static u8      g_low_batt_sleep_req;
 
 static BleHost g_ble_host    __attribute__((aligned(4)));
 static u8      g_log_st[32]  __attribute__((aligned(4)));
@@ -306,6 +311,7 @@ static u8      g_ui_fb[1024]      __attribute__((aligned(4)));
 static u8      g_ui_btn[16]       __attribute__((aligned(4)));
 static u8      g_ui_st[24]        __attribute__((aligned(4)));
 static u32     g_last_adv_ms;
+static u32     g_last_batt_ms;
 static u32     g_rptr_trial;
 static u32     g_rptr_reply_link;
 #elif defined(ARCH_RV32)
@@ -691,6 +697,38 @@ static void rep_uplink_emit(void) {
     mc_ws_frame_encode(0x82u, g_frm_out, mlen, NULL, g_telem_buf, 512u);
 }
 #endif
+
+static u32 rep_is_ext_powered(void) {
+#if defined(ARCH_ARM)
+    return ((sd_usbregstatus_get() & 1u) != 0u) ? 1u : 0u;
+#else
+    PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
+    return (ps && ps->usb_active != 0u) ? 1u : 0u;
+#endif
+}
+
+static void rep_check_batt_cutoff(void) {
+    u32 act = mc_batt_cutoff_check(&g_node_state, g_node_state.batt_mv,
+                                   rep_is_ext_powered(), &g_batt_low_streak);
+    if (act == 0u) return;
+    u8 msg[80];
+    u32 pos = 0u;
+    mc_buf_puts(msg, sizeof(msg), &pos, "LOW BATT: ");
+    mc_buf_put_u32(msg, sizeof(msg), &pos, g_node_state.batt_mv);
+    mc_buf_puts(msg, sizeof(msg), &pos, " mV < ");
+    mc_buf_put_u32(msg, sizeof(msg), &pos, g_cli_prefs.batt_cutoff_mv);
+    if (act == 2u) {
+        g_low_batt_sleep_req = 1u;
+        mc_buf_puts(msg, sizeof(msg), &pos, " mV, deep sleep ");
+        mc_buf_put_u32(msg, sizeof(msg), &pos, g_cli_prefs.batt_sleep_min);
+        mc_buf_puts(msg, sizeof(msg), &pos, "m (wake ");
+        mc_buf_put_u32(msg, sizeof(msg), &pos, g_cli_prefs.batt_resume_mv);
+        mc_buf_puts(msg, sizeof(msg), &pos, "mV)\r\n");
+    } else {
+        mc_buf_puts(msg, sizeof(msg), &pos, " mV, powering off\r\n");
+    }
+    hal_serial_write(msg, pos);
+}
 
 static void rep_telemetry_step(u32 sample_temp_and_sensors) {
     u32 mv = hal_read_batt_mv();
@@ -1697,6 +1735,16 @@ static void rep_boot_init(void) {
     mc_ble_find_bond(&g_ble_host, 1u, g_node_state.pub_key);
 
     g_node_state.batt_mv = (u16)hal_read_batt_mv();
+#if defined(ARCH_XTENSA)
+    if (g_esp_sim_flash_ptr == 0u) {
+        u32 (*wlb)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_woke_from_low_batt);
+        u32 (*dslp)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)hal_deep_sleep_sec);
+        if (wlb && dslp && wlb() != 0u &&
+            mc_batt_resume_should_sleep(g_node_state.batt_mv, rep_is_ext_powered()) != 0u) {
+            dslp((u32)g_cli_prefs.batt_sleep_min * 60u);
+        }
+    }
+#endif
     i32 t0 = hal_read_temp_dC();
     if (t0 != (i32)MC_TEMP_INVALID) {
         g_node_state.temp_dc = (i16)t0;
@@ -1733,6 +1781,9 @@ static void rep_boot_init(void) {
     u32 now = hal_millis();
     g_last_sec_ms = now;
     g_last_adv_ms = now;
+    g_last_batt_ms = now;
+    g_batt_low_streak = 0u;
+    g_low_batt_sleep_req = 0u;
     mc_fwpull_init(now, 1u);
     {
         u8 has_rb = (bid == BOARD_TECHO) ? 1u : 0u;
@@ -1854,6 +1905,16 @@ static void rep_boot_init(void) {
     }
 
     g_node_state.batt_mv = (u16)hal_read_batt_mv();
+#if defined(ARCH_XTENSA)
+    if (g_esp_sim_flash_ptr == 0u) {
+        u32 (*wlb)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_woke_from_low_batt);
+        u32 (*dslp)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)hal_deep_sleep_sec);
+        if (wlb && dslp && wlb() != 0u &&
+            mc_batt_resume_should_sleep(g_node_state.batt_mv, rep_is_ext_powered()) != 0u) {
+            dslp((u32)g_cli_prefs.batt_sleep_min * 60u);
+        }
+    }
+#endif
     i32 t0 = hal_read_temp_dC();
     if (t0 != (i32)MC_TEMP_INVALID) {
         g_node_state.temp_dc = (i16)t0;
@@ -1945,6 +2006,11 @@ static void rep_boot_init(void) {
 
     u32 now = hal_millis();
     g_last_sec_ms = now;
+    g_batt_low_streak = 0u;
+    g_low_batt_sleep_req = 0u;
+#if defined(ARCH_XTENSA)
+    g_last_tel_ms = now;
+#endif
     if (g_esp_run_size >= 0xC0000u) {
         mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - 0x80000u,
                         FWSHARE_SLOT_SIZE, 2u);
@@ -1992,6 +2058,11 @@ void app_main(void) {
             g_last_sec_ms += 1000u;
             g_node_state.rtc_sec++;
 #if defined(ARCH_ARM)
+            if ((now_ms - g_last_batt_ms) >= BATT_POLL_INTERVAL_MS) {
+                g_last_batt_ms = now_ms;
+                rep_telemetry_step(1u);
+                rep_check_batt_cutoff();
+            }
             {
                 i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)sx1262_get_rssi_inst);
                 if (rssi_fn) {
@@ -2011,7 +2082,11 @@ void app_main(void) {
                     }
                 }
             }
-            rep_telemetry_step(mc_umod32(g_node_state.rtc_sec, 60u) == 0u);
+            {
+                u32 sample_slow = (mc_umod32(g_node_state.rtc_sec, 60u) == 0u) ? 1u : 0u;
+                rep_telemetry_step(sample_slow);
+                if (sample_slow) rep_check_batt_cutoff();
+            }
             rep_refresh_ui(now_ms);
 #else
             g_adv_last_rtc++;
@@ -2031,9 +2106,10 @@ void app_main(void) {
         }
 
 #if defined(ARCH_XTENSA)
-        if ((now_ms - g_last_tel_ms) >= 60000u) {
+        if ((now_ms - g_last_tel_ms) >= BATT_POLL_INTERVAL_MS) {
             g_last_tel_ms = now_ms;
             rep_telemetry_step(1u);
+            rep_check_batt_cutoff();
         }
 #endif
 
@@ -2250,6 +2326,58 @@ void app_main(void) {
             }
         }
 #endif
+        if (g_low_batt_sleep_req != 0u) {
+            g_low_batt_sleep_req = 0u;
+            g_batt_low_streak = 0u;
+            rep_refresh_ui(now_ms);
+            u32 sleep_s = (u32)g_cli_prefs.batt_sleep_min * 60u;
+            u32 (*dslp)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)hal_deep_sleep_sec);
+#if defined(ARCH_ARM)
+            if (g_nrf_sim_flash_ptr == 0u && dslp) {
+                for (u32 i = 0u; i < 50u; i++) {
+                    hal_wdt_feed();
+                    hal_usbd_poll();
+                    hal_delay_ms(10u);
+                }
+                rep_radio_sleep();
+                sd_ble_stop();
+                hal_display_off();
+                hal_delay_ms(10u);
+                for (;;) {
+                    u32 wake = dslp(sleep_s);
+                    if (wake != 0u) break;
+                    u32 mv = hal_read_batt_mv();
+                    if (!mc_batt_resume_should_sleep(mv, rep_is_ext_powered())) break;
+                }
+                hal_reboot();
+            }
+#elif defined(ARCH_RV32)
+            if (g_esp_sim_flash_ptr == 0u && dslp) {
+                hal_delay_ms(500u);
+                rep_radio_sleep();
+                hal_ble_stop();
+                for (;;) {
+                    u32 wake = dslp(sleep_s);
+                    if (wake != 0u) break;
+                    u32 mv = hal_read_batt_mv();
+                    if (!mc_batt_resume_should_sleep(mv, rep_is_ext_powered())) break;
+                }
+                hal_reboot();
+            }
+#else
+            if (g_esp_sim_flash_ptr == 0u && dslp) {
+                hal_delay_ms(500u);
+                rep_radio_sleep();
+                hal_ble_stop();
+                void (*wslp)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wifi_rf_sleep);
+                if (wslp) wslp();
+                app_off_ui();
+                hal_delay_ms(10u);
+                dslp(sleep_s);
+                hal_reboot();
+            }
+#endif
+        }
         if (g_node_state.flags & NODE_FLAG_POWEROFF) {
             rep_refresh_ui(now_ms);
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_POWEROFF);
