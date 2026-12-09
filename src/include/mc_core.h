@@ -348,6 +348,8 @@ u32 mc_repeater_save_regions(const FlashOps *fl, u32 data_base, u8 *scratch_4k);
 u32 mc_repeater_save_identity(const NodeState *node, const FlashOps *fl, u32 data_base);
 u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base);
 u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base);
+u32 mc_companion_save_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
+u32 mc_companion_load_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
 u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
 u32 mc_companion_load_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
 

@@ -11,6 +11,7 @@ u8           g_comp_send_unscoped;
 u8           g_comp_hash_mode;
 u32          g_comp_app_ver;
 u32          g_comp_ch_inited;
+u32          g_comp_channels_dirty;
 CompChannel  g_comp_channels[COMP_MAX_CHANNELS];
 
 u32          g_comp_contact_cnt;
@@ -71,6 +72,7 @@ u32          g_comp_ble_pin;
 extern u32   g_comp_pin __attribute__((alias("g_comp_ble_pin")));
 u32          g_comp_pin_dirty;
 u32          g_comp_name_dirty;
+u8           g_comp_explicit_save_req;
 u32          g_comp_contacts_dirty;
 u32          g_comp_mcrs_base;
 u32          g_comp_mcrs_size;
