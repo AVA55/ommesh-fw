@@ -149,6 +149,17 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
         }
     }
 
+    /* A DIRECT frame addressed to another node must not consume a SeenTable
+     * slot: only a matching next-hop hash may mark it seen. TRACE is excluded
+     * (its path_len is a hop counter, not a next-hop hash). */
+    if (is_direct && ptype != MC_PT_TRACE &&
+        (pkt->path_len & MC_PATH_HASH_COUNT_MASK) != 0u) {
+        u32 hm = (u32)(pkt->path_len >> 6);
+        if (hm != 3u && memcmp(pkt->path, node->pub_key, hm + 1u) != 0) {
+            return ROUTE_DROP;
+        }
+    }
+
     u8 hash8[MC_MAX_HASH_SIZE];
     mc_packet_hash(pkt, hash8);
     u32 seen_cap = node->seen_size;

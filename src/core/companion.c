@@ -590,16 +590,24 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
 
     case CMD_SET_DEVICE_TIME:
         if (plen < 5u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
-        node->rtc_sec = mc_rd_le32(in + 1u);
+        u32 new_ts = mc_rd_le32(in + 1u);
+        if (new_ts < node->rtc_sec) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        node->rtc_sec = new_ts;
         if (mc_timesync_note_set) mc_timesync_note_set(node, TIME_CLOCK_APPROX);
         g_comp_ts_dirty = 1u;
         return finish_ok(out_frame, &w);
 
-    case CMD_SET_ADVERT_LATLON:
+    case CMD_SET_ADVERT_LATLON: {
         if (plen < 9u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
-        node->lat_udeg = (i32)mc_rd_le32(in + 1u);
-        node->lon_udeg = (i32)mc_rd_le32(in + 5u);
+        i32 lat = (i32)mc_rd_le32(in + 1u);
+        i32 lon = (i32)mc_rd_le32(in + 5u);
+        if (lat < -90000000 || lat > 90000000 || lon < -180000000 || lon > 180000000) {
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        }
+        node->lat_udeg = lat;
+        node->lon_udeg = lon;
         return finish_ok(out_frame, &w);
+    }
 
     case CMD_SET_ADVERT_NAME: {
         if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
@@ -687,7 +695,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                 slot = &g_comp_contacts[cnt];
                 g_comp_contact_cnt = cnt + 1u;
             } else {
-                slot = &g_comp_contacts[COMP_MAX_CONTACTS - 1u];
+                return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
             }
             memset(slot, 0, sizeof(*slot));
         }
@@ -837,7 +845,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         u32 total = plen - 1u;
         u32 colon = 0;
         while (colon < total && k[colon] != ':') colon++;
-        if (colon >= total) return finish_ok(out_frame, &w);
+        if (colon >= total) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         const u8 *v = k + colon + 1u;
         u32 vn = total - colon - 1u;
         while (vn > 0u && (v[vn - 1u] == 0u || v[vn - 1u] == ' ')) vn--;
@@ -902,7 +910,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             if (mc_timesync_set_mode) mc_timesync_set_mode(tm);
             return finish_ok(out_frame, &w);
         }
-        return finish_ok(out_frame, &w);
+        return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
     }
 
     case CMD_SET_TUNING_PARAMS:
