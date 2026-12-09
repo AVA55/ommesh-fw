@@ -14,6 +14,12 @@ extern i32 mc_storage_log_find_latest(const void *fl_ptr, u32 start, u32 end,
 extern u32  g_fem_lna_en __attribute__((weak));
 extern void mc_stats_note_err_event(void) __attribute__((weak));
 
+#if defined(ARCH_ARM)
+/* +24 of board_config is batt_mv_x1000 (hal_read_batt_mv board default, ARM layout) */
+__attribute__((weak)) extern const u8 board_config[];
+#define BCFG_BATT_MV_X1000 24u
+#endif
+
 OtaPolicy g_comp_ota_policy;
 u8        g_comp_ota_roots[128];
 u8        g_comp_ota_owners[128];
@@ -223,6 +229,15 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             node->lon_udeg = neg ? -(i32)mag : (i32)mag;
         } else if ((v = match_pfx(p, "adc_mult=")) != 0) {
             u32 am = parse_scaled(v, 1000u);
+#if defined(ARCH_ARM)
+            /* meshcore-rs imported upstream ADC_MULTIPLIER (e.g. 4.900) verbatim
+             * as a divider ratio, but hal_read_batt_mv treats the override as mV
+             * per ADC LSB. Convert ratio * 3600/4096 = mV/LSB and drop it when it
+             * matches the board default so the board scale is used. */
+            const u8 *bc = (const u8 *)mc_weak_ptr((void *)board_config);
+            u32 def = bc ? (u32)mc_rd_le16(bc + BCFG_BATT_MV_X1000) : 0u;
+            if (def != 0u && am != 0u && ((am * 3600u + 2048u) / 4096u) == def) am = 0u;
+#endif
             if (am <= 10000u) node->adc_mult_x1000 = (u16)am;
         } else if ((v = match_pfx(p, "advert_loc_policy=")) != 0) {
             u32 ap = parse_scaled(v, 1u);
