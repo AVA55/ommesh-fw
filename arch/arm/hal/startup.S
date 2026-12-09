@@ -167,16 +167,45 @@ Reset_Handler:
 Default_Handler:
     b       Default_Handler
 
+/* ----------------------------------------------------------------------------
+ * Fault_Handler (F-STAB-003): save the stacked PC/LR/EXC_RETURN in the .noinit
+ * marker, then request a system reset. A silent `b .` hang on HardFault/bus/
+ * usage faults was previously unrecoverable without a physical power cycle.
+ * ------------------------------------------------------------------------- */
+    .global Fault_Handler
+    .type Fault_Handler, %function
+    .thumb_func
+Fault_Handler:
+    mov     r0, lr
+    tst     r0, #4
+    ite     eq
+    mrseq   r1, msp
+    mrsne   r1, psp
+    ldr     r2, [r1, #24]           /* stacked PC */
+    ldr     r3, [r1, #20]           /* stacked LR */
+    ldr     r4, =g_fault_marker
+    ldr     r5, =0x46554C54         /* "FULT" magic */
+    str     r5, [r4]
+    str     r2, [r4, #4]
+    str     r3, [r4, #8]
+    str     r0, [r4, #12]           /* EXC_RETURN */
+    ldr     r4, =0xE000ED0C         /* SCB->AIRCR */
+    ldr     r5, =0x05FA0004         /* VECTKEY | SYSRESETREQ */
+    str     r5, [r4]
+    dsb
+1:  b       1b
+    .size Fault_Handler, . - Fault_Handler
+
     .weak NMI_Handler
     .thumb_set NMI_Handler, Default_Handler
     .weak HardFault_Handler
-    .thumb_set HardFault_Handler, Default_Handler
+    .thumb_set HardFault_Handler, Fault_Handler
     .weak MemManage_Handler
-    .thumb_set MemManage_Handler, Default_Handler
+    .thumb_set MemManage_Handler, Fault_Handler
     .weak BusFault_Handler
-    .thumb_set BusFault_Handler, Default_Handler
+    .thumb_set BusFault_Handler, Fault_Handler
     .weak UsageFault_Handler
-    .thumb_set UsageFault_Handler, Default_Handler
+    .thumb_set UsageFault_Handler, Fault_Handler
     .weak SVC_Handler
     .thumb_set SVC_Handler, Default_Handler
     .weak DebugMon_Handler

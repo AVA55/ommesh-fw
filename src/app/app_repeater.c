@@ -1653,6 +1653,7 @@ static void rep_boot_init(void) {
     }
     u32 clen = mc_crash_format(NULL, g_cli_resp, 128u);
     if (clen > 0u) hal_serial_write(g_cli_resp, clen);
+    mc_fault_marker_report();
 
     mc_ota_init(g_ota_sess, &g_app_ota_vt, (void *)(uintptr_t)board_config);
     mc_fwpull_next_backoff_ms(0u, 0u);

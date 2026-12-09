@@ -1645,6 +1645,7 @@ static void comp_boot_init(void) {
     }
     u32 clen = mc_crash_format(NULL, g_frm_out, 128u);
     if (clen > 0u) hal_serial_write(g_frm_out, clen);
+    mc_fault_marker_report();
 
     mc_ota_init(g_ota_sess, &g_app_ota_vt, (void *)(uintptr_t)board_config);
 
