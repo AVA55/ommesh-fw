@@ -107,6 +107,8 @@ g_c6_rx_idx:
     .space 4
 g_c6_last_bfl:
     .space 4
+g_c6_tx_stall:
+    .space 4
     .weak g_c6_ble_up
 
     .globl g_c6_wifi_up
@@ -669,7 +671,6 @@ hal_c6_phy_init:
     li      t0, ROM_C6_AGC_REG_INIT;   jalr t0
     li      a0, 0x00081825
     li      t0, ROM_C6_WIFI_AGC_SAT;   jalr t0
-    li      t0, 0x40001370;            jalr t0 /* bb_wdg_cfg */
     li      t0, ROM_C6_PHY_ANT_INIT;   jalr t0
     li      t0, ROM_C6_FE_ADC_ON;      jalr t0
     li      a0, 1
@@ -1450,17 +1451,26 @@ hal_wifi_tx_raw:
     li      t0, 1556
     bgtu    a1, t0, .Lc6t_err
 
-    /* Wait briefly for any previous TXQ0 frame to finish before touching g_c6_tx_buf */
+    /* Wait briefly (~3 ms) for previous TXQ0 frame so Wi-Fi never blocks LoRa RX/TX.
+     * On persistent TXQ0/BB stall (3 consecutive busy timeouts), disarm TXQ0 and run a
+     * full PHY/channel/WMAC recovery instead of calling bare FE_TXRX_RESET. */
     li      t5, (C6_WMAC_BASE + C6_WMAC_TXQ0_PLCP0)
     li      t4, 0xC0000000
-    li      t3, 600000
+    li      t3, 80000
 .Lc6t_wait:
     lw      t2, 0(t5)
     and     t2, t2, t4
-    beqz    t2, .Lc6t_copy
+    beqz    t2, .Lc6t_idle
     addi    t3, t3, -1
     bnez    t3, .Lc6t_wait
-    /* Stuck TXQ0 / BB hang recovery: disarm TXQ0, clear WMAC IRQ/WDT, pulse FE TX/RX reset */
+    la      t0, g_c6_tx_stall
+    lw      t1, 0(t0)
+    addi    t1, t1, 1
+    sw      t1, 0(t0)
+    li      t2, 3
+    bltu    t1, t2, .Lc6t_err
+    sw      zero, 0(t0)
+    /* Persistent TXQ0/BB freeze recovery: disarm TXQ0, clear WMAC IRQs, retune channel + restore BB/CCA */
     lw      t2, 0(t5)
     not     t4, t4
     and     t2, t2, t4
@@ -1471,10 +1481,27 @@ hal_wifi_tx_raw:
     sw      t2, 0(t4)
     addi    sp, sp, -16
     sw      ra, 12(sp); sw a0, 8(sp); sw a1, 4(sp)
-    li      t0, ROM_C6_FE_TXRX_RESET
-    jalr    t0
+    la      t0, g_c6_wifi_ch
+    lw      a0, 0(t0)
+    bnez    a0, 1f
+    li      a0, 1
+1:  call    hal_wifi_set_channel
+    li      t0, ROM_C6_PBUS_WORKMODE;  jalr t0
+    li      t0, ROM_C6_ENABLE_AGC;     jalr t0
+    li      t0, ROM_C6_ENABLE_CCA;     jalr t0
+    li      a0, 0; li a1, 0; li t0, 0x40001210; jalr t0
+    li      t0, 0x600A0414; lw t1, 0(t0); ori t1, t1, 3; sw t1, 0(t0)
+    li      t0, C6_WMAC_BASE
+    lw      t1, C6_WMAC_RX_CTRL(t0)
+    li      t2, 0x80000001
+    or      t1, t1, t2
+    sw      t1, C6_WMAC_RX_CTRL(t0)
     lw      a1, 4(sp); lw a0, 8(sp); lw ra, 12(sp)
     addi    sp, sp, 16
+    j       .Lc6t_copy
+.Lc6t_idle:
+    la      t0, g_c6_tx_stall
+    sw      zero, 0(t0)
 
 .Lc6t_copy:
     /* ESP32-C6 Wi-Fi 6 TX DMA buffer requires an 8-byte TX entry header before the 802.11 MPDU:

@@ -253,11 +253,13 @@ int test_main(void) {
     CHECK_EQ(rx_snr, 24, "lr2021_rx_snr");
     CHECK_EQ(rx_rssi, 90, "lr2021_rx_rssi");
 
-    /* CRC error & header CRC error (even without RX_DONE) return -1 */
+    /* CRC error & RX_DONE+HDR_CRC_ERR return -1; spurious HDR_CRC_ERR alone does not abort RX */
     mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 0, 100, (1u << 18) | (1u << 6) | (1u << 22));
     CHECK_EQ(lr2021_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "lr2021_rx_crc_err");
-    mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 0, 100, (1u << 9));
+    mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 0, 100, (1u << 18) | (1u << 9));
     CHECK_EQ(lr2021_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "lr2021_rx_hdr_err");
+    mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 0, 100, (1u << 9));
+    CHECK_EQ(lr2021_poll_rx(raw2, sizeof(raw2), 0, 0), 0, "lr2021_rx_spurious_hdr_err_ignored");
 
     /* v1.19 (#3739): LoRa explicit header without CRC (has_crc=0) returns -1 */
     mock_rx_has_crc = 0;

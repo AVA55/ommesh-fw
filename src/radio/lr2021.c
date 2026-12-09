@@ -248,8 +248,9 @@ u32 lr2021_set_rx(void) {
 
     u8 rxp[2] = { 0x00u, (lr_cfg.flags & 0x01u) ? LR_RX_BOOST_LEVEL : 0u };
     if ((err = lr_write(LR2021_CMD_SET_RX_PATH, rxp, 2u)) != 0u) return err;
-    if ((err = lr_set_irq(LR_IRQ_RX_DONE | LR_IRQ_CRC_ERROR |
-                          LR_IRQ_HDR_CRC_ERR | LR_IRQ_TIMEOUT)) != 0u) return err;
+    /* Enable only RX_DONE | CRC_ERROR | TIMEOUT on DIO11 (do NOT enable HDR_CRC_ERR:
+     * spurious noise preambles fire HDR_CRC_ERR continuously in continuous-RX mode). */
+    if ((err = lr_set_irq(LR_IRQ_RX_DONE | LR_IRQ_CRC_ERROR | LR_IRQ_TIMEOUT)) != 0u) return err;
     if ((err = lr_clear_irq(0xFFFFFFFFu)) != 0u) return err;
     if ((err = lr_set_pkt_params(255u)) != 0u) return err;
 
@@ -293,21 +294,25 @@ u32 lr2021_tx(const u8 *buf, u32 len) {
 
 i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
     u32 irq = lr_irq_status();
-    if (irq & (LR_IRQ_CRC_ERROR | LR_IRQ_HDR_CRC_ERR)) {
-        lr_clear_irq(0xFFFFFFFFu);
-        lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u);
-        lr2021_set_rx();
-        return -1;
-    }
     if ((irq & LR_IRQ_RX_DONE) == 0u) {
-        if (irq & LR_IRQ_TIMEOUT) {
+        if (irq & LR_IRQ_CRC_ERROR) {
             lr_clear_irq(0xFFFFFFFFu);
+            lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u);
+            lr2021_set_rx();
+            return -1;
+        }
+        /* Spurious HDR_CRC_ERR without RX_DONE: clear silently without aborting continuous RX! */
+        if (irq & LR_IRQ_HDR_CRC_ERR) {
+            lr_clear_irq(LR_IRQ_HDR_CRC_ERR);
+        }
+        if (irq & LR_IRQ_TIMEOUT) {
+            lr_clear_irq(LR_IRQ_TIMEOUT);
             lr2021_set_rx();
         }
         return 0;
     }
 
-    if (!(irq & LR_IRQ_HEADER_VALID)) {
+    if ((irq & (LR_IRQ_CRC_ERROR | LR_IRQ_HDR_CRC_ERR)) || !(irq & LR_IRQ_HEADER_VALID)) {
         lr_clear_irq(0xFFFFFFFFu);
         lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u);
         lr2021_set_rx();

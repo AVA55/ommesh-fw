@@ -158,6 +158,7 @@ extern void hal_esp_ota_confirm(void);
 extern void hal_ble_start(const u8 *name, u32 pin, const u8 *bonds, u32 bonds_len, u32 is_ota);
 extern void hal_ble_stop(void);
 extern void hal_wifi_rf_sleep(void) __attribute__((weak));
+extern u32  hal_radio_irq(void) __attribute__((weak));
 extern void hal_ble_poll(u32 now_ms);
 extern u32  hal_ble_send_frame(const u8 *buf, u32 len);
 extern u32  hal_ble_recv_frame(u8 *dst, u32 cap);
@@ -326,6 +327,7 @@ static u32     g_uplink_en;
 static u32     g_bridge_en;
 static u32     g_wifi_auto;
 static u32     g_last_adv_ms;
+static u32     g_last_rf_ms;
 #else /* ARCH_XTENSA */
 static u8      g_ota_sess[1824]   __attribute__((aligned(4)));
 static u8      g_fw_st[16]        __attribute__((aligned(4)));
@@ -1237,7 +1239,7 @@ static void rep_poll_serial(u32 now_ms) {
  * LoRa Radio RX Pipeline
  * ============================================================================ */
 static void rep_poll_radio_rx(u32 now_ms) {
-#if defined(ARCH_XTENSA)
+#if defined(ARCH_XTENSA) || defined(ARCH_RV32)
     u32 (*irq_fn)(void) = (u32 (*)(void))mc_weak_ptr(hal_radio_irq);
     if (irq_fn && irq_fn() == 0u) {
         if ((now_ms - g_last_rf_ms) < 200u) return;
