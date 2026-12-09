@@ -246,8 +246,16 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
             g_comp_name_dirty = 1u;
             g_cli_prefs.prefs_dirty = 1u;
         }
-        put_cstr(w, "OK");
+        put_cstr(w, g_cli_prefs.prefs_dirty ? "OK - accepted, pending save" : "OK");
         return wrap_frame(out_frame, w->pos);
+    } else if (mc_str_eq(s, n, "prefs save")) {
+        if (g_cli_prefs.prefs_dirty || g_comp_gps_dirty ||
+            g_comp_contacts_dirty || g_comp_channels_dirty) {
+            g_comp_explicit_save_req = 1u;
+            put_cstr(w, "OK - save requested; reconnect and check prefs.status");
+        } else {
+            put_cstr(w, "> clean");
+        }
     } else if (mc_str_eq(s, n, "get prefs.status")) {
         put_cstr(w, (g_cli_prefs.prefs_dirty || g_comp_gps_dirty ||
                     g_comp_contacts_dirty || g_comp_channels_dirty) ? "> pending" : "> clean");

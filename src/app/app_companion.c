@@ -2035,8 +2035,8 @@ static void comp_boot_init(void) {
  * ============================================================================ */
 /* A reboot acknowledgement means "requested", not "durably saved".
  * Drain once after quiescing ESP32-S3 BLE, then abort reboot on flash failure. */
-static u32 comp_prepare_normal_reboot(void) {
-    if (g_cli_prefs.erase_req != 0u) return 1u;
+static u32 comp_force_save(u32 for_reboot) {
+    if (for_reboot && g_cli_prefs.erase_req != 0u) return 1u;
     if (g_comp_contacts_dirty == 0u && g_comp_channels_dirty == 0u &&
         g_cli_prefs.prefs_dirty == 0u && g_comp_gps_dirty == 0u) return 1u;
 #if defined(ARCH_XTENSA)
@@ -2044,21 +2044,26 @@ static u32 comp_prepare_normal_reboot(void) {
     if (hal_ble_is_connected() != 0u) {
         if (!hal_ble_stop) return 0u;
         hal_wdt_feed();
-        hal_delay_ms(120u); /* allow the accepted reboot response to leave */
+        for (u32 i = 0u; i < 12u; ++i) {
+            hal_ble_poll(hal_millis());
+            hal_delay_ms(10u);
+        }
         hal_ble_stop();
         ble_stopped = 1u;
         if (hal_ble_is_connected() != 0u) return 0u;
     }
 #endif
     comp_mcui_poll_save(1u);
-    if (g_comp_contacts_dirty == 0u && g_comp_channels_dirty == 0u &&
-        g_cli_prefs.prefs_dirty == 0u && g_comp_gps_dirty == 0u) return 1u;
-    static const u8 msg[] = "ERR: reboot cancelled; restore data not saved\r\n";
-    comp_persist_log_cb(msg, sizeof(msg) - 1u);
+    u32 clean = g_comp_contacts_dirty == 0u && g_comp_channels_dirty == 0u &&
+        g_cli_prefs.prefs_dirty == 0u && g_comp_gps_dirty == 0u;
+    if (!clean) {
+        static const u8 msg[] = "ERR: companion settings not saved\r\n";
+        comp_persist_log_cb(msg, sizeof(msg) - 1u);
+    }
 #if defined(ARCH_XTENSA)
-    if (ble_stopped) comp_esp_start_ble();
+    if (ble_stopped && (!clean || !for_reboot)) comp_esp_start_ble();
 #endif
-    return 0u;
+    return clean;
 }
 
 void app_main(void) {
@@ -2243,9 +2248,13 @@ void app_main(void) {
             }
 #endif
         }
+        if (g_comp_explicit_save_req != 0u) {
+            g_comp_explicit_save_req = 0u;
+            if ((g_node_state.flags & NODE_FLAG_REBOOT) == 0u) (void)comp_force_save(0u);
+        }
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
-            if (!comp_prepare_normal_reboot()) continue;
+            if (!comp_force_save(1u)) continue;
             comp_factory_erase_flash();
 #if defined(ARCH_ARM)
             if (g_nrf_sim_flash_ptr == 0u) {

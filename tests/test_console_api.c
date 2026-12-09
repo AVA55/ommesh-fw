@@ -1414,7 +1414,7 @@ static void test_sec16_companion_cli(void) {
     expect_cond("comp: log (not bare OK)", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "boot log");
 
     n = comp_cmd("set name MyPhone");
-    expect_eq("comp: set name valid", t_resp, n, "OK");
+    expect_eq("comp: set name valid", t_resp, n, "OK - accepted, pending save");
     n = comp_cmd("get name");
     expect_eq("comp: get name", t_resp, n, "> MyPhone");
     n = comp_cmd("set name Bad[Name]");
@@ -3633,6 +3633,9 @@ static void test_sec27_cli_prefs(void) {
     }
     u32 n = comp_cmd("get prefs.status");
     expect_eq("CLI: pending before safe flash flush", t_resp, n, "> pending");
+    n = comp_cmd("prefs save");
+    expect_eq("CLI: explicit save does not claim flash already committed", t_resp, n,
+              "OK - save requested; reconnect and check prefs.status");
     expect_cond("CLI: flush updates paired preferences",
         mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1700u, &retry, NULL) == 1u, "cli_flush");
     mc_cli_prefs_reset();

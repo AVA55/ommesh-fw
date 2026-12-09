@@ -181,6 +181,7 @@ extern u32          g_comp_ble_pin;
 extern u32          g_comp_pin;          /* alias for g_comp_ble_pin (Xtensa app_companion.S) */
 extern u32          g_comp_pin_dirty;
 extern u32          g_comp_name_dirty;
+extern u8           g_comp_explicit_save_req;
 extern u32          g_comp_contacts_dirty;
 extern u32          g_comp_mcrs_base;
 extern u32          g_comp_mcrs_size;
