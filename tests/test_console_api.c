@@ -3213,6 +3213,96 @@ static void test_sec22_issues_31_32(void) {
     sec_end();
 }
 
+/* ============================================================================
+ * F-MIG-001: role-scoped storage and migration
+ * ============================================================================ */
+extern u32 mc_identity_decode(const u8 *, u32, u8 *, u8 *);
+extern u32 mc_identity_old_companion(const void *, u8, u8, u8 *);
+extern u32 mc_identity_read_pair(const void *, u32, u8 *, u32);
+extern u32 mc_identity_save_first(const void *, u32, const void *, u8 *);
+#if defined(ARCH_ARM)
+extern u32 mc_identity_reset_pair(const void *, u32, const u8 *, u8 *);
+extern u32 mc_companion_load_mcrs_flash(void *, const void *, u8 *, u32 *);
+extern u32 mc_identity_arm_fallback(void *, const void *, const u8 *, u32, u8 *, u32, u32);
+#endif
+
+/* Host flash translates just the two documented old pages to two mock pages. */
+static u32 migration_reads;
+static u32 read_r90(void *ctx, u32 addr, u8 *out, u32 n) {
+    if (addr >= 0x7B000u && addr < 0x7D000u) {
+        addr -= 0x7A000u;
+        migration_reads++;
+    } else if (addr >= 0x8F000u && addr < 0xD1000u) {
+        addr -= 0x87000u; /* current home begins at mock 0x8000 */
+    }
+    return cfl_read(ctx, addr, out, n);
+}
+static void test_role_scoped_identity_migration(void) {
+    sec_begin("F-MIG-001. Role-scoped identity storage");
+    ConFlashOps ops = k_con_fl;
+    ops.read = read_r90;
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    memset(t_node_aux, 0, sizeof(t_node_aux));
+    u8 rec[96], saved_pub[32];
+    mc_ed25519_from_seed(SEED_R, rec, rec + 64u);
+    expect_cond("identity: erased destination allows first provision",
+                mc_identity_read_pair(&ops, 0x8000u, g_con_scratch, 0u) == 0u, "empty");
+    expect_cond("identity: unavailable current destination pauses",
+                mc_identity_read_pair(&ops, CON_SIM_FLASH_SIZE, g_con_scratch, 0u) == 2u, "defer");
+    expect_cond("identity: CRC-committed r90 A/B fixture",
+                mc_storage_save_pair_safe(&ops, 0x1000u, 0x2000u, rec, 96u) != 0u, "saved");
+    /* A second valid save is a normal rotation; the reader must use the newest
+     * copy of the same pair, never first-match an overlapping neighbour. */
+    mc_ed25519_from_seed(SEED_C, rec, rec + 64u);
+    memcpy(saved_pub, rec + 64u, 32u);
+    expect_cond("identity: newer r90 B fixture committed",
+                mc_storage_save_pair_safe(&ops, 0x1000u, 0x2000u, rec, 96u) != 0u, "saved");
+    migration_reads = 0;
+    expect_cond("identity: only Pro Micro Companion probes r90",
+                mc_identity_old_companion(&ops, 1, MC_ADV_TYPE_REPEATER, g_con_scratch) == 0u &&
+                mc_identity_old_companion(&ops, 4, MC_ADV_TYPE_CHAT, g_con_scratch) == 0u &&
+                migration_reads == 0u, "other roles untouched");
+    expect_cond("identity: genuine r90 role and pair order",
+                mc_identity_old_companion(&ops, 1, MC_ADV_TYPE_CHAT, g_con_scratch) == 1u &&
+                mc_identity_decode(g_con_scratch, 0u, t_node_aux + NODE_OFF_PRV_KEY,
+                                   t_node_aux + NODE_OFF_PUB_KEY) == 1u &&
+                memcmp(t_node_aux + NODE_OFF_PUB_KEY, saved_pub, 32u) == 0, "restored");
+#if defined(ARCH_ARM)
+    t_node_aux[NODE_OFF_BOARD_ID] = 1u; t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_CHAT;
+    expect_cond("identity: production ARM migration decision selects r90",
+                mc_identity_arm_fallback(t_node_aux, &ops, g_con_flash + 0x5000, 512u,
+                                         g_con_scratch, 0x6000, 4096u) == 1u, "selected");
+    t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    expect_cond("identity: no repeater source on blank media",
+                mc_identity_arm_fallback(t_node_aux, &ops, g_con_flash + 0x5000, 512u,
+                                         g_con_scratch, 0x6000, 4096u) == 0u, "first install");
+#endif
+    expect_cond("identity: persist and verify blank canonical pair",
+                mc_identity_save_first(&ops, 0x8000u, t_node_aux, g_con_scratch) == 1u, "written");
+    memset(t_node_aux, 0, sizeof(t_node_aux));
+    expect_cond("identity: second boot reads canonical without legacy source",
+                mc_identity_read_pair(&ops, 0x8000u, g_con_scratch, 0u) == 1u &&
+                mc_identity_decode(g_con_scratch, 0u, t_node_aux + NODE_OFF_PRV_KEY,
+                                   t_node_aux + NODE_OFF_PUB_KEY) == 1u &&
+                memcmp(t_node_aux + NODE_OFF_PUB_KEY, saved_pub, 32u) == 0, "stable");
+    expect_cond("identity: never overwrite existing home on first save",
+                mc_identity_save_first(&ops, 0x8000u, t_node_aux, g_con_scratch) == 2u, "preserved");
+#if defined(ARCH_ARM)
+    t_node_aux[NODE_OFF_BOARD_ID] = 1u; t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_CHAT;
+    u32 fem = 0u;
+    migration_reads = 0u;
+    expect_cond("identity: native boot reads current pair without old storage",
+                mc_companion_load_mcrs_flash(t_node_aux, &ops, g_con_scratch, &fem) == 1u &&
+                !migration_reads && memcmp(t_node_aux + NODE_OFF_PUB_KEY, saved_pub, 32u) == 0, "current");
+    mc_ed25519_from_seed(SEED_R, rec, rec + 64u);
+    expect_cond("identity: explicit reset rotates and verifies canonical copy",
+                mc_identity_reset_pair(&ops, 0x8000u, rec, g_con_scratch) == 1u &&
+                mc_companion_load_mcrs_flash(t_node_aux, &ops, g_con_scratch, &fem) == 1u &&
+                memcmp(t_node_aux + NODE_OFF_PUB_KEY, rec + 64u, 32u) == 0 && !migration_reads, "fresh after reset");
+#endif
+    sec_end();
+}
+
 /* Mock Wi-Fi HAL for Issue #35 regression testing */
 static u32 g_t23_wifi_hal_en;
 static u32 g_t23_wifi_init_fail_left;
@@ -3540,96 +3630,6 @@ static void test_sec24_led_off_tx(void) {
     sec_end();
 }
 
-/* ============================================================================
- * 25. F-MIG-001: recover an identity written by meshcore-rs (defensive migration)
- * ============================================================================ */
-extern u32 mc_identity_decode(const u8 *, u32, u8 *, u8 *);
-extern u32 mc_identity_old_companion(const void *, u8, u8, u8 *);
-extern u32 mc_identity_read_pair(const void *, u32, u8 *, u32);
-extern u32 mc_identity_save_first(const void *, u32, const void *, u8 *);
-#if defined(ARCH_ARM)
-extern u32 mc_identity_reset_pair(const void *, u32, const u8 *, u8 *);
-extern u32 mc_companion_load_mcrs_flash(void *, const void *, u8 *, u32 *);
-extern u32 mc_identity_arm_fallback(void *, const void *, const u8 *, u32, u8 *, u32, u32);
-#endif
-
-/* Host flash translates just the two documented old pages to two mock pages. */
-static u32 migration_reads;
-static u32 read_r90(void *ctx, u32 addr, u8 *out, u32 n) {
-    if (addr >= 0x7B000u && addr < 0x7D000u) {
-        addr -= 0x7A000u;
-        migration_reads++;
-    } else if (addr >= 0x8F000u && addr < 0xD1000u) {
-        addr -= 0x87000u; /* current home begins at mock 0x8000 */
-    }
-    return cfl_read(ctx, addr, out, n);
-}
-static void test_sec25_rust_identity_recovery(void) {
-    sec_begin("25. Role-scoped identity storage");
-    ConFlashOps ops = k_con_fl;
-    ops.read = read_r90;
-    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
-    memset(t_node_aux, 0, sizeof(t_node_aux));
-    u8 rec[96], saved_pub[32];
-    mc_ed25519_from_seed(SEED_R, rec, rec + 64u);
-    expect_cond("identity: erased destination allows first provision",
-                mc_identity_read_pair(&ops, 0x8000u, g_con_scratch, 0u) == 0u, "empty");
-    expect_cond("identity: unavailable current destination pauses",
-                mc_identity_read_pair(&ops, CON_SIM_FLASH_SIZE, g_con_scratch, 0u) == 2u, "defer");
-    expect_cond("identity: CRC-committed r90 A/B fixture",
-                mc_storage_save_pair_safe(&ops, 0x1000u, 0x2000u, rec, 96u) != 0u, "saved");
-    /* A second valid save is a normal rotation; the reader must use the newest
-     * copy of the same pair, never first-match an overlapping neighbour. */
-    mc_ed25519_from_seed(SEED_C, rec, rec + 64u);
-    memcpy(saved_pub, rec + 64u, 32u);
-    expect_cond("identity: newer r90 B fixture committed",
-                mc_storage_save_pair_safe(&ops, 0x1000u, 0x2000u, rec, 96u) != 0u, "saved");
-    migration_reads = 0;
-    expect_cond("identity: only Pro Micro Companion probes r90",
-                mc_identity_old_companion(&ops, 1, MC_ADV_TYPE_REPEATER, g_con_scratch) == 0u &&
-                mc_identity_old_companion(&ops, 4, MC_ADV_TYPE_CHAT, g_con_scratch) == 0u &&
-                migration_reads == 0u, "other roles untouched");
-    expect_cond("identity: genuine r90 role and pair order",
-                mc_identity_old_companion(&ops, 1, MC_ADV_TYPE_CHAT, g_con_scratch) == 1u &&
-                mc_identity_decode(g_con_scratch, 0u, t_node_aux + NODE_OFF_PRV_KEY,
-                                   t_node_aux + NODE_OFF_PUB_KEY) == 1u &&
-                memcmp(t_node_aux + NODE_OFF_PUB_KEY, saved_pub, 32u) == 0, "restored");
-#if defined(ARCH_ARM)
-    t_node_aux[NODE_OFF_BOARD_ID] = 1u; t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_CHAT;
-    expect_cond("identity: production ARM migration decision selects r90",
-                mc_identity_arm_fallback(t_node_aux, &ops, g_con_flash + 0x5000, 512u,
-                                         g_con_scratch, 0x6000, 4096u) == 1u, "selected");
-    t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
-    expect_cond("identity: no repeater source on blank media",
-                mc_identity_arm_fallback(t_node_aux, &ops, g_con_flash + 0x5000, 512u,
-                                         g_con_scratch, 0x6000, 4096u) == 0u, "first install");
-#endif
-    expect_cond("identity: persist and verify blank canonical pair",
-                mc_identity_save_first(&ops, 0x8000u, t_node_aux, g_con_scratch) == 1u, "written");
-    memset(t_node_aux, 0, sizeof(t_node_aux));
-    expect_cond("identity: second boot reads canonical without legacy source",
-                mc_identity_read_pair(&ops, 0x8000u, g_con_scratch, 0u) == 1u &&
-                mc_identity_decode(g_con_scratch, 0u, t_node_aux + NODE_OFF_PRV_KEY,
-                                   t_node_aux + NODE_OFF_PUB_KEY) == 1u &&
-                memcmp(t_node_aux + NODE_OFF_PUB_KEY, saved_pub, 32u) == 0, "stable");
-    expect_cond("identity: never overwrite existing home on first save",
-                mc_identity_save_first(&ops, 0x8000u, t_node_aux, g_con_scratch) == 2u, "preserved");
-#if defined(ARCH_ARM)
-    t_node_aux[NODE_OFF_BOARD_ID] = 1u; t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_CHAT;
-    u32 fem = 0u;
-    migration_reads = 0u;
-    expect_cond("identity: native boot reads current pair without old storage",
-                mc_companion_load_mcrs_flash(t_node_aux, &ops, g_con_scratch, &fem) == 1u &&
-                !migration_reads && memcmp(t_node_aux + NODE_OFF_PUB_KEY, saved_pub, 32u) == 0, "current");
-    mc_ed25519_from_seed(SEED_R, rec, rec + 64u);
-    expect_cond("identity: explicit reset rotates and verifies canonical copy",
-                mc_identity_reset_pair(&ops, 0x8000u, rec, g_con_scratch) == 1u &&
-                mc_companion_load_mcrs_flash(t_node_aux, &ops, g_con_scratch, &fem) == 1u &&
-                memcmp(t_node_aux + NODE_OFF_PUB_KEY, rec + 64u, 32u) == 0 && !migration_reads, "fresh after reset");
-#endif
-    sec_end();
-}
-
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -3655,10 +3655,10 @@ void test_main(void) {
     test_sec19_issues_regression();
     test_sec20_issues_14_24();
     test_sec21_issues_25_30();
+    test_role_scoped_identity_migration();
     test_sec22_issues_31_32();
     test_sec23_issues_33_35();
     test_sec24_led_off_tx();
-    test_sec25_rust_identity_recovery();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);
