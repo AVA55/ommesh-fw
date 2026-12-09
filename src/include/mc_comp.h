@@ -182,10 +182,6 @@ extern u32          g_comp_pin;          /* alias for g_comp_ble_pin (Xtensa app
 extern u32          g_comp_pin_dirty;
 extern u32          g_comp_name_dirty;
 extern u8           g_comp_explicit_save_req;
-extern u8           g_comp_cli_persistent_change;
-u32 mc_comp_cli_save_after_frame(u32 armed, u32 now, u32 *last,
-                                u8 opcode, u8 changed);
-u32 mc_comp_cli_save_due(u32 armed, u32 now, u32 last);
 extern u32          g_comp_contacts_dirty;
 extern u32          g_comp_mcrs_base;
 extern u32          g_comp_mcrs_size;

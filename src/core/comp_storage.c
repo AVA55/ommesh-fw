@@ -148,9 +148,11 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         if ((v = match_pfx(p, "name=")) != 0) {
             if (*v != '\0') copy_cstr_lim(v, node->node_name, 31u);
         } else if ((v = match_pfx(p, "comp_lat_udeg=")) != 0) {
-            node->lat_udeg = parse_i32(v);
+            i32 lat = parse_i32(v);
+            if (lat >= -90000000 && lat <= 90000000) node->lat_udeg = lat;
         } else if ((v = match_pfx(p, "comp_lon_udeg=")) != 0) {
-            node->lon_udeg = parse_i32(v);
+            i32 lon = parse_i32(v);
+            if (lon >= -180000000 && lon <= 180000000) node->lon_udeg = lon;
         } else if ((v = match_pfx(p, "comp_rx_delay_ms=")) != 0) {
             g_comp_rx_delay_ms = parse_scaled(v, 1u);
         } else if ((v = match_pfx(p, "comp_airtime_milli=")) != 0) {
@@ -163,8 +165,9 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             g_comp_multi_acks = (u8)((u >> 24u) & 1u);
         } else if ((v = match_pfx(p, "comp_autoadd=")) != 0) {
             u32 u = parse_scaled(v, 1u);
+            u32 hops = (u >> 8u) & 0xFFu;
             g_comp_autoadd_cfg = (u8)u;
-            g_comp_autoadd_hops = (u8)((u >> 8u) & 0xFFu);
+            g_comp_autoadd_hops = (hops > 64u) ? 64u : (u8)hops;
         } else if ((v = match_pfx(p, "flood_max=")) != 0) {
             u32 u = parse_scaled(v, 1u);
             if (u <= 64u) {

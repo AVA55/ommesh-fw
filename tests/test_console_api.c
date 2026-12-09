@@ -1414,7 +1414,7 @@ static void test_sec16_companion_cli(void) {
     expect_cond("comp: log (not bare OK)", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "boot log");
 
     n = comp_cmd("set name MyPhone");
-    expect_eq("comp: set name valid", t_resp, n, "OK - accepted, pending save");
+    expect_eq("comp: set name valid", t_resp, n, "OK");
     n = comp_cmd("get name");
     expect_eq("comp: get name", t_resp, n, "> MyPhone");
     n = comp_cmd("set name Bad[Name]");
@@ -3599,40 +3599,12 @@ static void test_sec25_binary_radio_persistence(void) {
 }
 
 extern u32 g_comp_channels_dirty;
+extern u8  g_comp_gps_dirty;
 extern u32 mc_companion_save_channels(const void *fl, u32 base, u8 *scratch);
 extern u32 mc_companion_load_channels(const void *fl, u32 base, u8 *scratch);
 extern u32 g_comp_rx_delay_ms, g_comp_airtime_milli;
 extern u8 g_comp_autoadd_cfg, g_comp_autoadd_hops;
 extern u8 g_comp_manual_add, g_comp_telem_modes, g_comp_loc_policy, g_comp_multi_acks;
-
-extern u32 mc_comp_cli_save_after_frame(u32 armed, u32 now, u32 *last, u8 op, u8 changed);
-extern u32 mc_comp_cli_save_due(u32 armed, u32 now, u32 last);
-static void test_cli_auto_save_window(void) {
-    sec_begin("28. Standalone CLI coalescing versus Native restore");
-    u32 t = 0u;
-    u32 armed = mc_comp_cli_save_after_frame(0u, 100u, &t, CMD_RUN_CLI_COMMAND, 1u);
-    expect_cond("auto-save: mutating CLI waits for idle", armed && !mc_comp_cli_save_due(armed, 849u, t), "idle_window");
-    armed = mc_comp_cli_save_after_frame(armed, 650u, &t, CMD_RUN_CLI_COMMAND, 0u);
-    expect_cond("auto-save: follow-up CLI reply extends window", !mc_comp_cli_save_due(armed, 1399u, t) &&
-        mc_comp_cli_save_due(armed, 1400u, t), "cli_window_extended");
-    armed = mc_comp_cli_save_after_frame(armed, 700u, &t, CMD_SET_ADVERT_NAME, 1u);
-    armed = mc_comp_cli_save_after_frame(armed, 800u, &t, CMD_SET_CHANNEL, 1u);
-    armed = mc_comp_cli_save_after_frame(armed, 900u, &t, CMD_IMPORT_PRIVATE_KEY, 1u);
-    expect_cond("auto-save: Native binary restore never triggers disconnect", !armed &&
-        !mc_comp_cli_save_due(armed, 10000u, t), "restore_not_interrupted");
-    armed = mc_comp_cli_save_after_frame(armed, 1000u, &t, CMD_SET_ADVERT_NAME, 1u);
-    expect_cond("auto-save: terminal Native rename starts after idle window", armed &&
-        !mc_comp_cli_save_due(armed, 1749u, t) && mc_comp_cli_save_due(armed, 1750u, t),
-        "native_name_auto_save");
-    armed = mc_comp_cli_save_after_frame(armed, 1100u, &t, CMD_GET_CUSTOM_VARS, 0u);
-    expect_cond("auto-save: Native readback extends window without canceling it",
-        armed && mc_comp_cli_save_due(armed, 1850u, t), "native_probe_kept_save");
-    armed = mc_comp_cli_save_after_frame(armed, 1200u, &t, CMD_REBOOT, 0u);
-    expect_cond("auto-save: controlled reboot preempts explicit disconnect", !armed, "reboot_preempts");
-    armed = mc_comp_cli_save_after_frame(0u, 0xFFFFFF00u, &t, CMD_RUN_CLI_COMMAND, 1u);
-    expect_cond("auto-save: edge safely survives millis wrap", mc_comp_cli_save_due(armed, 494u, t), "millis_wrap");
-    sec_end();
-}
 
 static void test_sec27_cli_prefs(void) {
     sec_begin("27. Companion textual preferences cold-load");
@@ -3664,12 +3636,11 @@ static void test_sec27_cli_prefs(void) {
     comp_cmd("set radio 868.731,62.5,9,7");
     expect_cond("CLI: live SF9 selects matching 16-symbol preamble",
         t_node_c[NODE_OFF_RADIO + RCFG_OFF_SF] == 9u &&
-        t_node_c[NODE_OFF_RADIO + 12u] == 16u, "cli_live_preamble");
+        rd_le16(t_node_c + NODE_OFF_RADIO + RCFG_OFF_PREAMBLE) == 16u, "cli_live_preamble");
     u32 n = comp_cmd("get prefs.status");
     expect_eq("CLI: pending before safe flash flush", t_resp, n, "> pending");
     n = comp_cmd("prefs save");
-    expect_eq("CLI: explicit save does not claim flash already committed", t_resp, n,
-              "OK - save requested; reconnect and check prefs.status");
+    expect_eq("CLI: explicit save is transport-neutral", t_resp, n, "OK - save requested");
     expect_cond("CLI: flush updates paired preferences",
         mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1700u, &retry, NULL) == 1u, "cli_flush");
     mc_cli_prefs_reset();
@@ -3710,6 +3681,10 @@ static void test_sec27_cli_prefs(void) {
     comp_cmd("set name Synthetic V4");
     expect_cond("CLI: identical name does not rewrite flash",
         mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1800u, &retry, NULL) == 0u, "cli_name_no_write");
+    n = comp_cmd("set screen bogus");
+    expect_pfx("CLI: invalid set screen returns error", t_resp, n, "Error");
+    expect_cond("CLI: invalid set screen does not dirty prefs",
+        mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1810u, &retry, NULL) == 0u, "cli_screen_err_clean");
     sec_end();
 }
 
@@ -3780,6 +3755,99 @@ static void test_sec26_restore_durability(void) {
                 g_comp_autoadd_cfg == 3u && g_comp_autoadd_hops == 12u &&
                 g_comp_manual_add == 1u && g_comp_telem_modes == 2u &&
                 g_comp_loc_policy == 3u && g_comp_multi_acks == 1u, "settings_reload");
+
+    /* Repeated identical CMD_SET_* must not re-dirty flash */
+    t20_comp_cmd(tuning, sizeof(tuning), out, sizeof(out));
+    t20_comp_cmd(other, sizeof(other), out, sizeof(out));
+    t20_comp_cmd(aa, sizeof(aa), out, sizeof(out));
+    expect_cond("restore: repeated tuning/other/autoadd stay clean",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1610u, &retry, NULL) == 0u,
+                "repeat_set_clean");
+
+    u8 pin_cmd[5] = { CMD_SET_DEVICE_PIN };
+    wr_le32(pin_cmd + 1u, 246810u);
+    t20_comp_cmd(pin_cmd, sizeof(pin_cmd), out, sizeof(out));
+    expect_cond("restore: new PIN dirties prefs",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1620u, &retry, NULL) == 1u,
+                "pin_dirty");
+    t20_comp_cmd(pin_cmd, sizeof(pin_cmd), out, sizeof(out));
+    expect_cond("restore: repeated PIN stays clean",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1630u, &retry, NULL) == 0u,
+                "pin_repeat_clean");
+
+    u8 hm_cmd[3] = { CMD_SET_PATH_HASH_MODE, 0u, 1u };
+    t20_comp_cmd(hm_cmd, sizeof(hm_cmd), out, sizeof(out));
+    expect_cond("restore: new path hash mode dirties prefs",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1640u, &retry, NULL) == 1u,
+                "hm_dirty");
+    t20_comp_cmd(hm_cmd, sizeof(hm_cmd), out, sizeof(out));
+    expect_cond("restore: repeated path hash mode stays clean",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1650u, &retry, NULL) == 0u,
+                "hm_repeat_clean");
+
+    /* Custom vars: change dirties once, repeat stays clean */
+    u8 cv[24] = { CMD_SET_CUSTOM_VAR };
+    g_comp_gps_dirty = 0u;
+    memcpy(cv + 1u, "gps:1", 5u);
+    t20_comp_cmd(cv, 6u, out, sizeof(out));
+    g_comp_gps_dirty = 0u;
+    t20_comp_cmd(cv, 6u, out, sizeof(out));
+    expect_cond("restore: repeated custom_var gps stays clean", g_comp_gps_dirty == 0u, "cv_gps_clean");
+
+    memcpy(cv + 1u, "screen:manual", 13u);
+    t20_comp_cmd(cv, 14u, out, sizeof(out));
+    g_comp_gps_dirty = 0u;
+    t20_comp_cmd(cv, 14u, out, sizeof(out));
+    expect_cond("restore: repeated custom_var screen stays clean", g_comp_gps_dirty == 0u, "cv_screen_clean");
+
+    memcpy(cv + 1u, "led:off", 7u);
+    t20_comp_cmd(cv, 8u, out, sizeof(out));
+    (void)mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1655u, &retry, NULL);
+    t20_comp_cmd(cv, 8u, out, sizeof(out));
+    expect_cond("restore: repeated custom_var led stays clean",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1660u, &retry, NULL) == 0u,
+                "cv_led_clean");
+
+    /* CMD_SET_DEFAULT_FLOOD_SCOPE: reject CR/LF, accept 31-char name, suppress no-op dirty */
+    u8 scope[48];
+    memset(scope, 0, sizeof(scope));
+    scope[0] = CMD_SET_DEFAULT_FLOOD_SCOPE;
+    memcpy(scope + 1u, "bad\nname=evil", 13u);
+    n = t20_comp_cmd(scope, sizeof(scope), out, sizeof(out));
+    expect_cond("restore: scope rejects LF injection", n == 5u && out[3] == 1u && out[4] == 6u, "scope_lf");
+    scope[4] = '\r';
+    n = t20_comp_cmd(scope, sizeof(scope), out, sizeof(out));
+    expect_cond("restore: scope rejects CR injection", n == 5u && out[3] == 1u && out[4] == 6u, "scope_cr");
+    memset(scope + 1u, 'Z', 31u);
+    for (u32 i = 0u; i < 16u; ++i) scope[32u + i] = (u8)(0xA0u + i);
+    n = t20_comp_cmd(scope, sizeof(scope), out, sizeof(out));
+    expect_cond("restore: scope accepts 31-char name and dirties",
+                n == 4u && out[3] == 0u &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1670u, &retry, NULL) == 1u,
+                "scope_31_dirty");
+    n = t20_comp_cmd(scope, sizeof(scope), out, sizeof(out));
+    expect_cond("restore: repeated scope stays clean",
+                n == 4u && out[3] == 0u &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1680u, &retry, NULL) == 0u,
+                "scope_repeat_clean");
+
+    /* Prefs load bounds: reject out-of-range lat/lon, clamp autoadd hops <= 64 */
+    static const char bad_prefs[] =
+        "comp_lat_udeg=95000000\n"
+        "comp_lon_udeg=-190000000\n"
+        "comp_autoadd=51203\n"; /* cfg=3, hops=(51203>>8)=200 -> clamp to 64 */
+    mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u,
+                              (const u8 *)bad_prefs, (u32)(sizeof(bad_prefs) - 1u));
+    wr_le32(t_node_c + NODE_OFF_LAT, 11111111u);
+    wr_le32(t_node_c + NODE_OFF_LAT + 4u, 22222222u);
+    g_comp_autoadd_cfg = 0u;
+    g_comp_autoadd_hops = 0u;
+    expect_cond("restore: load rejects out-of-range lat/lon and clamps autoadd hops",
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u &&
+                rd_le32(t_node_c + NODE_OFF_LAT) == 11111111u &&
+                rd_le32(t_node_c + NODE_OFF_LAT + 4u) == 22222222u &&
+                g_comp_autoadd_cfg == 3u && g_comp_autoadd_hops == 64u,
+                "load_bounds");
     sec_end();
 }
 
@@ -3814,7 +3882,6 @@ void test_main(void) {
     test_sec25_binary_radio_persistence();
     test_sec26_restore_durability();
     test_sec27_cli_prefs();
-    test_cli_auto_save_window();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

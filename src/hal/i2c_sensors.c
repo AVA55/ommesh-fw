@@ -190,10 +190,12 @@ static u32 i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) {
 }
 
 #else /* ARCH_XTENSA (ESP32-S3 I2C0 MMIO) */
-extern u32 g_esp_sim_flash_ptr __attribute__((weak));
-extern u8  g_board_cfg[];
+extern u32  g_esp_sim_flash_ptr __attribute__((weak));
+extern void hal_i2c0_hw_reset(void) __attribute__((weak));
+extern u8   g_board_cfg[];
 
 #define XTS_I2C0_BASE      0x60013000u
+#define XTS_SYSTEM_BASE    0x600C0000u
 #define XTS_CTR_MASTER     0x0318u
 #define XTS_CMD_RSTART     0x3000u
 #define XTS_CMD_WR_ACK     0x0900u
@@ -204,6 +206,36 @@ extern u8  g_board_cfg[];
 #define XTS_INT_ERR        0x6520u
 
 static inline volatile u32 *xts_i2c(u32 off) { return (volatile u32 *)(uintptr_t)(XTS_I2C0_BASE + off); }
+
+static void xts_i2c_hw_reset_fallback(void) {
+    /* ESP32-S3 silicon lacks reliable I2C_CTR.FSM_RST (esp-hal has_reliable_fsm_reset=false).
+     * Pulse SYSTEM_PERIP_RST_EN0 bit 7 (I2C_EXT0_RST) and restore 400 kHz XTAL master config. */
+    volatile u32 *sys = (volatile u32 *)(uintptr_t)XTS_SYSTEM_BASE;
+    sys[0x18u / 4u] |= (1u << 7);
+    sys[0x20u / 4u] |= (1u << 7);
+    __asm__ volatile("memw" ::: "memory");
+    sys[0x20u / 4u] &= ~(1u << 7);
+    __asm__ volatile("memw" ::: "memory");
+
+    *xts_i2c(0x04u) = XTS_CTR_MASTER;
+    *xts_i2c(0x50u) = 0x0377u;
+    *xts_i2c(0x54u) = 0x00200000u;
+    *xts_i2c(0x00u) = 49u;
+    *xts_i2c(0x38u) = (23u << 9) | 27u;
+    *xts_i2c(0x30u) = 11u;
+    *xts_i2c(0x34u) = 24u;
+    *xts_i2c(0x40u) = 49u;
+    *xts_i2c(0x44u) = 49u;
+    *xts_i2c(0x48u) = 49u;
+    *xts_i2c(0x4Cu) = 49u;
+    *xts_i2c(0x0Cu) = 0x3Fu;
+    *xts_i2c(0x78u) = 23u;
+    *xts_i2c(0x7Cu) = 23u;
+    *xts_i2c(0x18u) = 0x4101u;
+    *xts_i2c(0x24u) = 0xFFFFFFFFu;
+    *xts_i2c(0x04u) = XTS_CTR_MASTER | (1u << 11);
+    __asm__ volatile("memw" ::: "memory");
+}
 
 static void xts_i2c_prep(void) {
     *xts_i2c(0x24u) = 0xFFFFFFFFu;
@@ -228,9 +260,12 @@ static u32 xts_i2c_run(void) {
             break;
         }
     }
-    *xts_i2c(0x04u) = XTS_CTR_MASTER | (1u << 10) | (1u << 11);
-    __asm__ volatile("memw" ::: "memory");
-    *xts_i2c(0x24u) = 0xFFFFFFFFu;
+    void (*rst_fn)(void) = (void (*)(void))mc_weak_ptr((void *)hal_i2c0_hw_reset);
+    if (rst_fn) {
+        rst_fn();
+    } else {
+        xts_i2c_hw_reset_fallback();
+    }
     return 1u;
 }
 
