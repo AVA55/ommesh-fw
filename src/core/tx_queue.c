@@ -21,6 +21,10 @@ u32 g_rptr_txq_len;
 #define MC_TXQ_CAD_MIN_WAIT_MS  3000u
 #define MC_TXQ_CAD_MAX_WAIT_MS  6000u
 #define MC_TXQ_CAD_MAX_RETRIES  20u
+#define MC_COMP_CAD_FAILOPEN_MS 4000u  /* companion: force TX after 4 s of busy CAD (F-LBT-002) */
+
+static u8 s_comp_defer_cad;  /* last mc_comp_tx_exec() deferral reason was CAD busy */
+static u8 s_comp_force_cad;  /* one-shot fail-open: bypass the CAD gate for this attempt */
 
 /* ============================================================================
  * Radio Event Logger (Issue #12)
@@ -383,8 +387,10 @@ u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_s
     u32 air = mc_radio_airtime_ms(&node->radio, len);
 
     mc_cli_prefs_ensure_init();
+    s_comp_defer_cad = 0u;
     u32 do_duty = (ops->duty_allow != NULL && duty_st != NULL) ? 1u : 0u;
-    u32 do_cad  = (ops->radio_cad != NULL && g_cli_prefs.cad_enabled != 0u) ? 1u : 0u;
+    u32 do_cad  = (ops->radio_cad != NULL && g_cli_prefs.cad_enabled != 0u &&
+                   s_comp_force_cad == 0u) ? 1u : 0u;
 
     /* 1. Pre-check duty cycle without consuming airtime when CAD will run (#27) */
     if (do_duty && do_cad) {
@@ -395,9 +401,12 @@ u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_s
         }
     }
 
-    /* 2. CAD check — busy defers without deducting airtime budget (#27) */
+    /* 2. CAD check — busy defers without deducting airtime budget (#27).
+     *    F-LBT-002: the companion queue remembers the first CAD-busy deferral and
+     *    force-transmits after 4 s (upstream fail-open) instead of dropping. */
     if (do_cad) {
         if (ops->radio_cad() != 0u) {
+            s_comp_defer_cad = 1u;
             if (out_wait_ms) *out_wait_ms = 40u;
             return 1u;
         }
@@ -548,10 +557,34 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
     u32 wait_ms = 0u;
     u32 af = mc_rptr_get_af();
     u32 st = mc_comp_tx_exec(node, &q->items[q->head], now_ms, duty_st, af, ops, &wait_ms);
-    if (st == 1u && q->retries < 25u) {
-        q->retries++;
-        q->retry_at_ms = now_ms + (wait_ms ? wait_ms : 40u);
-        return 0u;
+    if (st == 1u) {
+        if (s_comp_defer_cad != 0u) {
+            /* F-LBT-002: keep a CAD-busy frame for up to 4 s, then fail-open TX. */
+            if (q->cad_since_ms == 0u) q->cad_since_ms = now_ms;
+            if ((u32)(now_ms - q->cad_since_ms) >= MC_COMP_CAD_FAILOPEN_MS) {
+                s_comp_force_cad = 1u;
+                u32 wait2 = 0u;
+                st = mc_comp_tx_exec(node, &q->items[q->head], now_ms, duty_st, af, ops, &wait2);
+                s_comp_force_cad = 0u;
+                if (st == 0u) {
+                    wait_ms = 0u;
+                } else {
+                    /* duty-cycle still defers: keep the packet, fall back to retry logic */
+                    s_comp_defer_cad = 0u;
+                    wait_ms = wait2;
+                }
+            }
+            if (st == 1u && s_comp_defer_cad != 0u) {
+                q->retry_at_ms = now_ms + 40u;   /* CAD backoff */
+                if (q->retries < 250u) q->retries++;
+                return 0u;
+            }
+        }
+        if (st == 1u && q->retries < 25u) {
+            q->retries++;
+            q->retry_at_ms = now_ms + (wait_ms ? wait_ms : 40u);
+            return 0u;
+        }
     }
     if (st == 0u) {
         u32 ack = q->ack_crc[q->head];
@@ -568,5 +601,6 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
     q->count--;
     q->retries = 0u;
     q->retry_at_ms = 0u;
+    q->cad_since_ms = 0u;
     return (st == 0u) ? 1u : 0u;
 }

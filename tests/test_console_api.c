@@ -2904,6 +2904,24 @@ static void test_sec21_issues_25_30(void) {
     expect_cond("#26: all 8 queued DMs survive rejection and drain cleanly",
                 g_t19_tx_calls == 8u, "drain_8");
 
+    /* --- F-LBT-002: companion CAD fail-open after 4 s instead of dropping --- */
+    mc_comp_txq_init(g_comp_txq);
+    g_t19_cad_busy_left = 100000u;   /* permanently busy channel */
+    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+    wr_le32(dm + 3u, 1760000850u);
+    n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    expect_cond("F-LBT-002: DM queued under busy CAD", n >= 13u && frame_out[3] == RESP_CODE_SENT, "cad_fo_queued");
+    u32 t_fo_first = 40000u, t_fo_fired = 0u;
+    for (u32 k = 0u; k < 160u; k++) {
+        u32 now = t_fo_first + k * 40u;
+        (void)mc_comp_txq_poll(g_comp_txq, t_node_c, now, t_duty, &ops21, g_comp_tx_pkt);
+        if (g_t19_tx_calls > 0u) { t_fo_fired = now; break; }
+    }
+    expect_cond("F-LBT-002: CAD busy force-TX after ~4 s (no drop)",
+                t_fo_fired != 0u && (t_fo_fired - t_fo_first) >= 3960u &&
+                (t_fo_fired - t_fo_first) <= 6000u, "cad_fo_4s");
+    g_t19_cad_busy_left = 0u;
+
     /* --- Issue #27: CAD busy does NOT consume airtime duty-cycle budget --- */
     comp_cmd("set cad on");
     comp_cmd("set af 9"); /* 10% duty cycle: cap = 360000 ms */

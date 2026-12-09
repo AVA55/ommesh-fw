@@ -541,6 +541,7 @@ typedef struct {
     u8     count;
     u8     retries;
     u32    retry_at_ms;
+    u32    cad_since_ms;             /* first CAD-busy deferral time, for the 4 s fail-open (F-LBT-002) */
     void  *duty_st;                  /* bound DutyState for read-only queue wait estimation (#33) */
 } McCompTxQueue;
 
