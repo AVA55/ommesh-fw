@@ -41,7 +41,6 @@ extern u32  mc_pass_throttle_check(const NodeState *node, u32 now_ms, u32 is_fai
 extern u16  mc_region_transport_code(const u8 *name, u32 len);
 extern u32  mc_storage_save_pair_safe(const void *ops, u32 a0, u32 a1, const u8 *data, u32 len);
 extern i32  mc_storage_load_pair_safe(const void *ops, u32 a0, u32 a1, u8 *out, u32 cap);
-extern u32  mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64);
 extern u32  mc_gps_parse_nmea(void *g, const u8 *line, u32 len, u32 now_ms);
 extern u32  mc_gps_get_fresh_utc(const void *g, u32 now_ms);
 extern u32  mc_timesync_rx_packet(NodeState *node, const Packet *pkt);
@@ -116,8 +115,6 @@ extern i32  app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u3
 
 extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 p0, u32 p1, u32 p2);
 extern u32  mc_crash_format(const void *rec, u8 *out, u32 cap);
-extern u32  mc_log_append_safe(const void *fl, void *st, const u8 *data, u32 len);
-extern i32  mc_log_read_latest(const void *fl, u8 *out, u32 cap);
 extern u32  mc_noise_floor_update(void *nf, i16 rssi_dbm);
 extern u32  mc_region_filter_check(const void *tbl, const Packet *pkt);
 extern u32  mc_room_add_sub(void *r, const u8 *pub32, u8 perm);
@@ -291,7 +288,9 @@ static u32     g_last_sec_ms;
 static u32     g_ble_ota_until;
 
 static BleHost g_ble_host    __attribute__((aligned(4)));
+#if !defined(ARCH_ARM)
 static u8      g_log_st[32]  __attribute__((aligned(4)));
+#endif
 static u8      g_gps_st[48]  __attribute__((aligned(4)));
 static u8      g_nf_st[16]   __attribute__((aligned(4)));
 static u8      g_duty_st[24] __attribute__((aligned(4)));
@@ -1583,6 +1582,8 @@ static void rep_idle_sleep(u32 now_ms, u32 active_net) {
 #endif
 }
 
+#include "identity_boot.h"
+
 /* ============================================================================
  * Boot Initialization
  * ============================================================================ */
@@ -1665,28 +1666,19 @@ static void rep_boot_init(void) {
     g_rptr_ota_policy.board_id = g_ota_sess[58];
     *(const void **)(g_ota_sess + 8u) = &g_rptr_ota_policy;
 
-    if (loaded != 1u) {
-        u8 id_buf[96];
-        if (mc_log_read_latest(g_app_flash_ops, id_buf, 96u) == 96) {
-            memcpy(g_node_state.pub_key, id_buf, 32u);
-            memcpy(g_node_state.prv_key, id_buf + 32u, 64u);
-        } else if (mc_companion_recover_rust_identity(&g_node_state,
-                                                      (const FlashOps *)g_app_flash_ops,
-                                                      g_plan_buf) != 1u) {
-            if (mc_lfs_read_upstream_key((const u8 *)(uintptr_t)LFS_UPSTREAM_ADDR,
-                                         LFS_UPSTREAM_SIZE,
-                                         g_node_state.pub_key, g_node_state.prv_key) != 1u) {
-                u8 seed[MC_SEED_SIZE];
-                hal_rng_fill(seed, MC_SEED_SIZE);
-                mc_ed25519_from_seed(seed, g_node_state.prv_key, g_node_state.pub_key);
-            }
-            memcpy(id_buf, g_node_state.pub_key, 32u);
-            memcpy(id_buf + 32u, g_node_state.prv_key, 64u);
-            if (flash_base != 0u && *(const volatile u32 *)(uintptr_t)flash_base == 0xFFFFFFFFu) {
-                mc_storage_save_pair_safe(g_app_flash_ops, flash_base + 8192u, flash_base + 12288u, id_buf, 96u);
-                mc_log_append_safe(g_app_flash_ops, g_log_st, id_buf, 96u);
-            }
+    if (loaded == MC_ID_HOLD) app_identity_hold();
+    if (loaded == MC_ID_EMPTY) {
+        u32 source = mc_identity_arm_fallback(&g_node_state, (const FlashOps *)g_app_flash_ops,
+                              (const u8 *)(uintptr_t)LFS_UPSTREAM_ADDR, LFS_UPSTREAM_SIZE, g_plan_buf,
+                              flash_base, mc_rd_le32(g_app_flash_ops + 20u));
+        if (source == MC_ID_HOLD) app_identity_hold();
+        if (source == MC_ID_EMPTY) {
+            u8 seed[MC_SEED_SIZE];
+            hal_rng_fill(seed, sizeof(seed));
+            mc_ed25519_from_seed(seed, g_node_state.prv_key, g_node_state.pub_key);
         }
+        if (mc_identity_save_first((const FlashOps *)g_app_flash_ops, mcrs_base,
+                                   &g_node_state, g_plan_buf) != MC_ID_OK) app_identity_hold();
     }
 
     mc_room_add_sub(g_room_state, g_node_state.pub_key, 1u);
@@ -1835,18 +1827,20 @@ static void rep_boot_init(void) {
 #else
     memcpy(g_ota_sess + 8u, &g_rptr_ota_policy, 16u);
 #endif
-    if (loaded == 0u) {
+    if (loaded == MC_ID_HOLD) app_identity_hold();
+    if (loaded == MC_ID_EMPTY) {
         u32 migrated = 0u;
 #if defined(ARCH_RV32)
-        migrated = mc_lfs_read_upstream_key(g_app_nvm_flash, NVM_ARENA_SIZE,
+        migrated = mc_identity_upstream(g_app_nvm_flash, NVM_ARENA_SIZE,
                                             g_node_state.pub_key, g_node_state.prv_key);
 #else
         if (g_esp_sim_flash_ptr == 0u) {
-            migrated = mc_lfs_read_upstream_key((const u8 *)(uintptr_t)0x3C000020u, 1024u,
+            migrated = mc_identity_upstream((const u8 *)(uintptr_t)0x3C000020u, 1024u,
                                                 g_node_state.pub_key, g_node_state.prv_key);
         }
 #endif
-        if (!migrated) {
+        if (migrated == MC_ID_HOLD) app_identity_hold();
+        if (migrated == MC_ID_EMPTY) {
             hal_rng_fill(seed, MC_SEED_SIZE);
             mc_ed25519_from_seed(seed, g_node_state.prv_key, g_node_state.pub_key);
         }

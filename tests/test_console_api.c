@@ -3543,65 +3543,90 @@ static void test_sec24_led_off_tx(void) {
 /* ============================================================================
  * 25. F-MIG-001: recover an identity written by meshcore-rs (defensive migration)
  * ============================================================================ */
-extern u32 mc_companion_recover_identity_pages(void *node, const void *fl, u8 *scratch_4k,
-                                              const u32 *pages, u32 page_count);
+extern u32 mc_identity_decode(const u8 *, u32, u8 *, u8 *);
+extern u32 mc_identity_old_companion(const void *, u8, u8, u8 *);
+extern u32 mc_identity_read_pair(const void *, u32, u8 *, u32);
+extern u32 mc_identity_save_first(const void *, u32, const void *, u8 *);
+#if defined(ARCH_ARM)
+extern u32 mc_identity_reset_pair(const void *, u32, const u8 *, u8 *);
+extern u32 mc_companion_load_mcrs_flash(void *, const void *, u8 *, u32 *);
+extern u32 mc_identity_arm_fallback(void *, const void *, const u8 *, u32, u8 *, u32, u32);
+#endif
 
+/* Host flash translates just the two documented old pages to two mock pages. */
+static u32 migration_reads;
+static u32 read_r90(void *ctx, u32 addr, u8 *out, u32 n) {
+    if (addr >= 0x7B000u && addr < 0x7D000u) {
+        addr -= 0x7A000u;
+        migration_reads++;
+    } else if (addr >= 0x8F000u && addr < 0xD1000u) {
+        addr -= 0x87000u; /* current home begins at mock 0x8000 */
+    }
+    return cfl_read(ctx, addr, out, n);
+}
 static void test_sec25_rust_identity_recovery(void) {
-    sec_begin("25. Rust identity recovery (F-MIG-001)");
-    u8 seed[32];
-    memset(seed, 0x5Au, sizeof(seed));
-    u8 prv[64], pub[32], rec[96];
-    mc_ed25519_from_seed(seed, prv, pub);
-    u32 pages[1];
-
-    /* 1. Rust layout prv64||pub32 */
+    sec_begin("25. Role-scoped identity storage");
+    ConFlashOps ops = k_con_fl;
+    ops.read = read_r90;
     memset(g_con_flash, 0xFF, sizeof(g_con_flash));
     memset(t_node_aux, 0, sizeof(t_node_aux));
-    memcpy(rec, prv, 64u);
-    memcpy(rec + 64u, pub, 32u);
-    pages[0] = 0x1000u;
-    u32 w = mc_storage_save_pair_safe((const void *)&k_con_fl, 0x1000u, 0x2000u, rec, 96u);
-    u32 got = mc_companion_recover_identity_pages(t_node_aux, (const void *)&k_con_fl,
-                                                  g_con_scratch, pages, 1u);
-    expect_cond("mig: prv||pub MCRS identity recovered",
-                w != 0u && got == 1u &&
-                memcmp(t_node_aux + NODE_OFF_PRV_KEY, prv, 64u) == 0 &&
-                memcmp(t_node_aux + NODE_OFF_PUB_KEY, pub, 32u) == 0,
-                "rust_id_prv_pub");
-
-    /* 2. Alternative layout pub32||prv64 (older writers) */
-    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    u8 rec[96], saved_pub[32];
+    mc_ed25519_from_seed(SEED_R, rec, rec + 64u);
+    expect_cond("identity: erased destination allows first provision",
+                mc_identity_read_pair(&ops, 0x8000u, g_con_scratch, 0u) == 0u, "empty");
+    expect_cond("identity: unavailable current destination pauses",
+                mc_identity_read_pair(&ops, CON_SIM_FLASH_SIZE, g_con_scratch, 0u) == 2u, "defer");
+    expect_cond("identity: CRC-committed r90 A/B fixture",
+                mc_storage_save_pair_safe(&ops, 0x1000u, 0x2000u, rec, 96u) != 0u, "saved");
+    /* A second valid save is a normal rotation; the reader must use the newest
+     * copy of the same pair, never first-match an overlapping neighbour. */
+    mc_ed25519_from_seed(SEED_C, rec, rec + 64u);
+    memcpy(saved_pub, rec + 64u, 32u);
+    expect_cond("identity: newer r90 B fixture committed",
+                mc_storage_save_pair_safe(&ops, 0x1000u, 0x2000u, rec, 96u) != 0u, "saved");
+    migration_reads = 0;
+    expect_cond("identity: only Pro Micro Companion probes r90",
+                mc_identity_old_companion(&ops, 1, MC_ADV_TYPE_REPEATER, g_con_scratch) == 0u &&
+                mc_identity_old_companion(&ops, 4, MC_ADV_TYPE_CHAT, g_con_scratch) == 0u &&
+                migration_reads == 0u, "other roles untouched");
+    expect_cond("identity: genuine r90 role and pair order",
+                mc_identity_old_companion(&ops, 1, MC_ADV_TYPE_CHAT, g_con_scratch) == 1u &&
+                mc_identity_decode(g_con_scratch, 0u, t_node_aux + NODE_OFF_PRV_KEY,
+                                   t_node_aux + NODE_OFF_PUB_KEY) == 1u &&
+                memcmp(t_node_aux + NODE_OFF_PUB_KEY, saved_pub, 32u) == 0, "restored");
+#if defined(ARCH_ARM)
+    t_node_aux[NODE_OFF_BOARD_ID] = 1u; t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_CHAT;
+    expect_cond("identity: production ARM migration decision selects r90",
+                mc_identity_arm_fallback(t_node_aux, &ops, g_con_flash + 0x5000, 512u,
+                                         g_con_scratch, 0x6000, 4096u) == 1u, "selected");
+    t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    expect_cond("identity: no repeater source on blank media",
+                mc_identity_arm_fallback(t_node_aux, &ops, g_con_flash + 0x5000, 512u,
+                                         g_con_scratch, 0x6000, 4096u) == 0u, "first install");
+#endif
+    expect_cond("identity: persist and verify blank canonical pair",
+                mc_identity_save_first(&ops, 0x8000u, t_node_aux, g_con_scratch) == 1u, "written");
     memset(t_node_aux, 0, sizeof(t_node_aux));
-    memcpy(rec, pub, 32u);
-    memcpy(rec + 32u, prv, 64u);
-    pages[0] = 0x3000u;
-    w = mc_storage_save_pair_safe((const void *)&k_con_fl, 0x3000u, 0x4000u, rec, 96u);
-    got = mc_companion_recover_identity_pages(t_node_aux, (const void *)&k_con_fl,
-                                              g_con_scratch, pages, 1u);
-    expect_cond("mig: pub||prv MCRS identity recovered",
-                w != 0u && got == 1u &&
-                memcmp(t_node_aux + NODE_OFF_PRV_KEY, prv, 64u) == 0 &&
-                memcmp(t_node_aux + NODE_OFF_PUB_KEY, pub, 32u) == 0,
-                "rust_id_pub_prv");
-
-    /* 3. Corrupt record is rejected (no random identity swapped in) */
-    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
-    memset(t_node_aux, 0x11, sizeof(t_node_aux));
-    memset(rec, 0xAA, sizeof(rec));
-    pages[0] = 0x5000u;
-    (void)mc_storage_save_pair_safe((const void *)&k_con_fl, 0x5000u, 0x6000u, rec, 96u);
-    got = mc_companion_recover_identity_pages(t_node_aux, (const void *)&k_con_fl,
-                                              g_con_scratch, pages, 1u);
-    expect_cond("mig: corrupt record rejected",
-                got == 0u && t_node_aux[NODE_OFF_PRV_KEY] == 0x11u,
-                "rust_id_reject");
-
-    /* 4. Empty flash: nothing recovered */
-    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
-    pages[0] = 0x1000u;
-    got = mc_companion_recover_identity_pages(t_node_aux, (const void *)&k_con_fl,
-                                              g_con_scratch, pages, 1u);
-    expect_cond("mig: empty flash returns 0", got == 0u, "rust_id_empty");
+    expect_cond("identity: second boot reads canonical without legacy source",
+                mc_identity_read_pair(&ops, 0x8000u, g_con_scratch, 0u) == 1u &&
+                mc_identity_decode(g_con_scratch, 0u, t_node_aux + NODE_OFF_PRV_KEY,
+                                   t_node_aux + NODE_OFF_PUB_KEY) == 1u &&
+                memcmp(t_node_aux + NODE_OFF_PUB_KEY, saved_pub, 32u) == 0, "stable");
+    expect_cond("identity: never overwrite existing home on first save",
+                mc_identity_save_first(&ops, 0x8000u, t_node_aux, g_con_scratch) == 2u, "preserved");
+#if defined(ARCH_ARM)
+    t_node_aux[NODE_OFF_BOARD_ID] = 1u; t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_CHAT;
+    u32 fem = 0u;
+    migration_reads = 0u;
+    expect_cond("identity: native boot reads current pair without old storage",
+                mc_companion_load_mcrs_flash(t_node_aux, &ops, g_con_scratch, &fem) == 1u &&
+                !migration_reads && memcmp(t_node_aux + NODE_OFF_PUB_KEY, saved_pub, 32u) == 0, "current");
+    mc_ed25519_from_seed(SEED_R, rec, rec + 64u);
+    expect_cond("identity: explicit reset rotates and verifies canonical copy",
+                mc_identity_reset_pair(&ops, 0x8000u, rec, g_con_scratch) == 1u &&
+                mc_companion_load_mcrs_flash(t_node_aux, &ops, g_con_scratch, &fem) == 1u &&
+                memcmp(t_node_aux + NODE_OFF_PUB_KEY, rec + 64u, 32u) == 0 && !migration_reads, "fresh after reset");
+#endif
     sec_end();
 }
 

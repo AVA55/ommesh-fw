@@ -142,11 +142,10 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     }
 
     /* 1. Blob::Identity (+0x0000 / +0x1000): prv[64] || pub[32] */
-    if (mc_storage_load_pair_safe(fl, data_base, data_base + 0x1000u, scratch_4k, 128u) == 96) {
-        memcpy(node->prv_key, &scratch_4k[0], 64u);
-        memcpy(node->pub_key, &scratch_4k[64], 32u);
-        got_id = 1u;
-    }
+    got_id = mc_identity_read_pair(fl, data_base, scratch_4k, 0u);
+    if (got_id == MC_ID_OK)
+        got_id = mc_identity_decode(scratch_4k, 0u, node->prv_key, node->pub_key);
+    if (got_id == MC_ID_HOLD) return MC_ID_HOLD;
 
     /* 2. Blob::Clock (+0x6000 / +0x7000) + 8-byte journal scan */
     i32 clk_len = mc_storage_load_pair_safe(fl, data_base + 0x6000u, data_base + 0x7000u, scratch_4k, 32u);

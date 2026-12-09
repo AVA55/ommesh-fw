@@ -27,7 +27,6 @@ extern void mc_ack_table_init(void *tbl);
 extern u32  mc_dutycycle_allow(void *d, u32 now_ms, u32 airtime_ms, u32 factor);
 extern u16  mc_region_transport_code(const u8 *name, u32 len);
 extern u32  mc_storage_save_pair_safe(const void *ops, u32 a0, u32 a1, const u8 *data, u32 len);
-extern u32  mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64);
 extern u32  mc_gps_parse_nmea(void *g, const u8 *line, u32 len, u32 now_ms);
 extern u32  mc_gps_get_fresh_utc(const void *g, u32 now_ms);
 extern u32  mc_timesync_poll(const NodeState *node, Packet *out_pkt);
@@ -117,8 +116,6 @@ extern i32  app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u3
 
 extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 p0, u32 p1, u32 p2);
 extern u32  mc_crash_format(const void *rec, u8 *out, u32 cap);
-extern u32  mc_log_append_safe(const void *fl, void *st, const u8 *data, u32 len);
-extern i32  mc_log_read_latest(const void *fl, u8 *out, u32 cap);
 extern u32  mc_noise_floor_update(void *nf, i16 rssi_dbm);
 extern u32  mc_lpp_add_volt(u8 *b, u32 cap, u32 pos, u8 ch, i32 mv);
 extern u32  mc_lpp_add_temp(u8 *b, u32 cap, u32 pos, u8 ch, i32 t10);
@@ -265,7 +262,9 @@ static BleHost g_ble_host    __attribute__((aligned(4)));
 #if !defined(ARCH_ARM)
 static u8      g_flood_guard[912] __attribute__((aligned(4)));
 #endif
+#if !defined(ARCH_ARM)
 static u8      g_log_st[32]  __attribute__((aligned(4)));
+#endif
 static u8      g_gps_st[48]  __attribute__((aligned(4)));
 static u8      g_telem_buf[128] __attribute__((aligned(4)));
 static u8      g_duty_st[24] __attribute__((aligned(4)));
@@ -879,13 +878,32 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
  * Binary Frame Dispatcher (USB / ARM BLE NUS)
  *   g_frm_in[0..plen+3): '<', len_lo, len_hi, body[0..plen-1]
  * ============================================================================ */
+#include "identity_boot.h"
+
 static void comp_factory_erase_flash(void) {
     if (g_cli_prefs.erase_req == 0u) return;
     g_cli_prefs.erase_req = 0u;
 #if defined(ARCH_ARM)
     if (g_nrf_sim_flash_ptr != 0u) return;
     if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
-        mc_repeater_erase_storage((const FlashOps *)g_app_flash_ops, g_comp_mcrs_base);
+#if defined(TARGET_BOARD_PROMICRO)
+        if (g_node_state.board_id == BOARD_PROMICRO) {
+            /* Deliberate user reset, not migration: retire the current key via
+             * its own A/B pair. Never erase the historical app/staging region. */
+            u8 seed[MC_SEED_SIZE], next[96];
+            hal_rng_fill(seed, sizeof(seed));
+            mc_ed25519_from_seed(seed, next, next + 64u);
+            if (mc_identity_reset_pair((const FlashOps *)g_app_flash_ops, g_comp_mcrs_base,
+                                       next, g_plan_buf) != MC_ID_OK) app_identity_hold();
+            for (u32 off = 2u * OTA_SECTOR_SIZE; off < 0x10000u; off += OTA_SECTOR_SIZE) {
+                if (_app_fl_erase(NULL, g_comp_mcrs_base + off, OTA_SECTOR_SIZE) != MC_FL_OK)
+                    app_identity_hold();
+            }
+        } else
+#endif
+        {
+            mc_repeater_erase_storage((const FlashOps *)g_app_flash_ops, g_comp_mcrs_base);
+        }
     }
     _app_fl_erase(NULL, BLE_BONDS_FLASH_A, OTA_SECTOR_SIZE);
     _app_fl_erase(NULL, BLE_BONDS_FLASH_B, OTA_SECTOR_SIZE);
@@ -1659,48 +1677,28 @@ static void comp_boot_init(void) {
     *(const void **)(g_ota_sess + 8u) = &g_comp_ota_policy;
     g_unix_ms = sec_to_ms64(g_node_state.rtc_sec);
 
-    if (loaded != 1u) {
-        u8 id_buf[96];
-        if (mc_log_read_latest(g_app_flash_ops, id_buf, 96u) == 96) {
-            memcpy(g_node_state.pub_key, id_buf, 32u);
-            memcpy(g_node_state.prv_key, id_buf + 32u, 64u);
-        } else if (mc_companion_recover_rust_identity(&g_node_state,
-                                                      (const FlashOps *)g_app_flash_ops,
-                                                      g_plan_buf) != 1u) {
-            if (mc_lfs_read_upstream_key((const u8 *)(uintptr_t)LFS_UPSTREAM_ADDR,
-                                         LFS_UPSTREAM_SIZE,
-                                         g_node_state.pub_key, g_node_state.prv_key) != 1u) {
-                u8 seed[MC_SEED_SIZE];
-                hal_rng_fill(seed, MC_SEED_SIZE);
-                mc_ed25519_from_seed(seed, g_node_state.prv_key, g_node_state.pub_key);
-            }
-            memcpy(id_buf, g_node_state.pub_key, 32u);
-            memcpy(id_buf + 32u, g_node_state.prv_key, 64u);
-            if (flash_base != 0u && *(const volatile u32 *)(uintptr_t)flash_base == 0xFFFFFFFFu) {
-                mc_storage_save_pair_safe(g_app_flash_ops, flash_base + 8192u, flash_base + 12288u, id_buf, 96u);
-                mc_log_append_safe(g_app_flash_ops, g_log_st, id_buf, 96u);
-            }
+    if (loaded == MC_ID_HOLD) app_identity_hold();
+    if (loaded == MC_ID_EMPTY) {
+        u32 source = mc_identity_arm_fallback(&g_node_state, (const FlashOps *)g_app_flash_ops,
+                              (const u8 *)(uintptr_t)LFS_UPSTREAM_ADDR, LFS_UPSTREAM_SIZE, g_plan_buf,
+                              flash_base, mc_rd_le32(g_app_flash_ops + 20u));
+        if (source == MC_ID_HOLD) app_identity_hold();
+        if (source == MC_ID_EMPTY) {
+            u8 seed[MC_SEED_SIZE];
+            hal_rng_fill(seed, sizeof(seed));
+            mc_ed25519_from_seed(seed, g_node_state.prv_key, g_node_state.pub_key);
         }
-        if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_base == 0u) {
-            u32 cb = 0x0008F000u, cs = 0x00042000u;
-            if (bid == BOARD_T096 || bid == BOARD_MESHPOCKET) {
-                cb = 0x0009C000u; cs = 0x00038000u;
-            } else if (bid == BOARD_TECHO) {
-                cb = 0x01010000u; cs = 0x00100000u;
-            }
-            u32 probe = 0u;
-            if (_app_fl_read(NULL, cb, (u8 *)&probe, 4u) == MC_FL_OK &&
-                probe == 0xFFFFFFFFu) {
-                u8 mcrs_id[96];
-                memcpy(mcrs_id, g_node_state.prv_key, 64u);
-                memcpy(mcrs_id + 64u, g_node_state.pub_key, 32u);
-                if (mc_storage_save_pair_safe(g_app_flash_ops, cb, cb + 0x1000u, mcrs_id, 96u)) {
-                    g_comp_mcrs_base = cb;
-                    g_comp_mcrs_size = cs;
-                    g_comp_mclg_off  = 0u;
-                }
-            }
+        u32 cb = 0x0008F000u, cs = 0x00042000u;
+        if (bid == BOARD_T096 || bid == BOARD_MESHPOCKET) {
+            cb = 0x0009C000u; cs = 0x00038000u;
+        } else if (bid == BOARD_TECHO) {
+            cb = 0x01010000u; cs = 0x00100000u;
         }
+        if (mc_identity_save_first((const FlashOps *)g_app_flash_ops, cb,
+                                   &g_node_state, g_plan_buf) != MC_ID_OK) app_identity_hold();
+        g_comp_mcrs_base = cb;
+        g_comp_mcrs_size = cs;
+        g_comp_mclg_off = 0u;
     }
 
     comp_mcui_load();
@@ -1876,18 +1874,20 @@ static void comp_boot_init(void) {
 #else
     memcpy(g_ota_sess + 8u, &g_comp_ota_policy, 16u);
 #endif
-    if (loaded == 0u) {
+    if (loaded == MC_ID_HOLD) app_identity_hold();
+    if (loaded == MC_ID_EMPTY) {
         u32 migrated = 0u;
 #if defined(ARCH_RV32)
-        migrated = mc_lfs_read_upstream_key(g_app_nvm_flash, NVM_ARENA_SIZE,
+        migrated = mc_identity_upstream(g_app_nvm_flash, NVM_ARENA_SIZE,
                                             g_node_state.pub_key, g_node_state.prv_key);
 #else
         if (g_esp_sim_flash_ptr == 0u) {
-            migrated = mc_lfs_read_upstream_key((const u8 *)(uintptr_t)0x3C000020u, 1024u,
+            migrated = mc_identity_upstream((const u8 *)(uintptr_t)0x3C000020u, 1024u,
                                                 g_node_state.pub_key, g_node_state.prv_key);
         }
 #endif
-        if (!migrated) {
+        if (migrated == MC_ID_HOLD) app_identity_hold();
+        if (migrated == MC_ID_EMPTY) {
             u8 seed[MC_SEED_SIZE];
             hal_rng_fill(seed, MC_SEED_SIZE);
             mc_ed25519_from_seed(seed, g_node_state.prv_key, g_node_state.pub_key);

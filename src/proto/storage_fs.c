@@ -563,6 +563,76 @@ i32 mc_storage_load_pair_safe(const void *ops_ptr, u32 addr0, u32 addr1,
     return (i32)chosen_len;
 }
 
+/* Verify before mutating outputs. The expected order is bound to the named writer,
+ * never guessed from arbitrary flash. Only a derived public value is published. */
+u32 mc_identity_decode(const u8 *record, u32 public_first, u8 *private_out, u8 *public_out) {
+    const u8 *prv = record + (public_first ? 32u : 0u);
+    const u8 *pub = record + (public_first ? 0u : 64u);
+    u8 derived[32];
+    mc_ed25519_derive_pub(prv, derived);
+    if (memcmp(derived, pub, sizeof(derived)) != 0) return MC_ID_HOLD;
+    if (private_out) memcpy(private_out, prv, 64u);
+    if (public_out) memcpy(public_out, derived, 32u);
+    return MC_ID_OK;
+}
+
+/* Unlike generic preference reads, an unresolved identity is not permission to
+ * write. A prior application's bytes in its historical slot aren't an identity. */
+u32 mc_identity_read_pair(const FlashOps *ops, u32 base, u8 *out, u32 historical) {
+    const SfsFlashOps *fl = (const SfsFlashOps *)ops;
+    u32 seq[2] = {0, 0}, valid = 0, recognized = 0, unreadable = 0;
+    if (!fl || !fl->read || !out) return MC_ID_HOLD;
+    for (u32 i = 0; i < 2; i++) {
+        u32 addr = base + i * SFS_SECTOR, magic, n;
+        if (!fl_read(fl, addr, (u8 *)&magic, sizeof(magic))) { unreadable = 1; continue; }
+        if (magic != SFS_BLOB_MAGIC) continue;
+        recognized = 1;
+        u32 state = pair_read_slot(fl, addr, &seq[i], &n);
+        if (state == 0u) unreadable = 1;
+        if (state == 2u) {
+            if (n != 96u) return MC_ID_HOLD;
+            valid |= 1u << i;
+        }
+    }
+    /* Optional old areas may not exist. A failed read of either slot in a
+     * recognized pair, however, cannot tell us which generation is newest. */
+    if (unreadable && (!historical || recognized)) return MC_ID_HOLD;
+    if (!valid) {
+        if (recognized) return MC_ID_HOLD;
+        if (!historical) {
+            /* Check the writable home is truly blank, not torn data lacking a
+             * committed header. This scan does not run on normal boots. */
+            u32 buf[16];
+            for (u32 off = 0; off < 2u * SFS_SECTOR; off += sizeof(buf)) {
+                if (!fl_read(fl, base + off, (u8 *)buf, sizeof(buf))) return MC_ID_HOLD;
+                for (u32 k = 0; k < sizeof(buf)/sizeof(buf[0]); k++)
+                    if (buf[k] != ~0u) return MC_ID_HOLD;
+            }
+        }
+        return MC_ID_EMPTY;
+    }
+    if (valid == 3u && (seq[0] == seq[1] || seq[1] - seq[0] == 0x80000000u)) return MC_ID_HOLD;
+    u32 i = (valid == 2u || (valid == 3u && (i32)(seq[1] - seq[0]) > 0)) ? 1u : 0u;
+    return fl_read(fl, base + i * SFS_SECTOR + SFS_HEADER, out, 96u) ? MC_ID_OK : MC_ID_HOLD;
+}
+
+u32 mc_identity_old_companion(const FlashOps *fl, u8 board, u8 role, u8 *record) {
+    /* meshcore-rs Pro Micro v0.8.7-dev.6-r90: COMPANION_REGION begins here.
+     * Never write to this historical address (part of newer application slots). */
+    if (board != BOARD_PROMICRO || role != MC_ADV_TYPE_CHAT) return MC_ID_EMPTY;
+    return mc_identity_read_pair(fl, 0x7B000u, record, 1u);
+}
+
+u32 mc_identity_save_first(const FlashOps *fl, u32 base, const NodeState *node, u8 *scratch) {
+    if (mc_identity_read_pair(fl, base, scratch, 0u) != MC_ID_EMPTY) return MC_ID_HOLD;
+    memcpy(scratch, node->prv_key, 64u);
+    memcpy(scratch + 64u, node->pub_key, 32u);
+    if (!mc_storage_save_pair_safe(fl, base, base + SFS_SECTOR, scratch, 96u) ||
+        mc_identity_read_pair(fl, base, scratch, 0u) != MC_ID_OK ||
+        memcmp(scratch, node->prv_key, 64u) || memcmp(scratch + 64u, node->pub_key, 32u)) return MC_ID_HOLD;
+    return MC_ID_OK;
+}
+
 static u32 rescue_retire_core(const SfsFlashOps *fl, u32 rescue_addr) {
     static const u8 zero8[8] = { 0,0,0,0,0,0,0,0 };
     u8 rb[8];
@@ -636,8 +706,8 @@ static u32 ctz32(u32 x) {
     return c;
 }
 
-i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
-                     u32 name_len, u8 *out, u32 out_cap) {
+static i32 lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
+                         u32 name_len, u8 *out, u32 out_cap, u32 *recognized) {
     LfsDirInfo info;
     u32 ctz_blocks[16];
 
@@ -651,7 +721,7 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
     const u8 *sb = info.block_ptr + 16;
     if ((sb[0] & 0x7Fu) != LFS_TYPE_SUPERBLOCK) return -1;
     if (memcmp(sb + 24, "littlefs", 8) != 0) return -1;
-    if ((mc_rd_le32(sb + 20) >> 16) != 1u) return -1;
+    if ((mc_rd_le32(sb + 20) >> 16) != 1u) return -1; /* unsupported optional reader */
 
     block_size = mc_rd_le32(sb + 12);
     if (block_size < 64u || block_size > 4096u || (block_size & (block_size - 1u)) != 0)
@@ -659,6 +729,7 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
     block_count = mc_rd_le32(sb + 16);
     if (block_count < 4u || block_count > mc_udiv32(flash_len, block_size)) return -1;
 
+    if (recognized) *recognized = 1u; /* supported filesystem: directory I/O now matters */
     u32 pair0 = mc_rd_le32(sb + 4);
     u32 pair1 = mc_rd_le32(sb + 8);
 
@@ -685,7 +756,10 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
             off += esize;
         }
         if (found) break;
-        if (!(info.raw_size & 0x80000000u)) return -1;
+        if (!(info.raw_size & 0x80000000u)) {
+            if (recognized && off == limit) *recognized = 0u; /* clean end, name absent */
+            return -1;
+        }
         pair0 = info.tail0;
         pair1 = info.tail1;
     }
@@ -701,11 +775,11 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
         u32 skip_total = 4u * (popcount32(idx - 1u) + 2u);
         idx = mc_udiv32(last_off - skip_total, b);
     }
-    if (idx >= 16u || idx >= block_count) return -1;
+    if (idx >= 16u || idx >= block_count) return -2;
 
     u32 cur = found_head;
     for (i32 k = (i32)idx; k >= 0; k--) {
-        if (cur >= block_count) return -1;
+        if (cur >= block_count) return -2;
         ctz_blocks[k] = cur;
         if (k > 0) {
             cur = mc_rd_le32(flash + cur * block_size);
@@ -715,7 +789,7 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
     u32 copied = 0;
     for (u32 k = 0; k <= idx && copied < to_read; k++) {
         u32 skip = (k == 0) ? 0u : (4u * (ctz32(k) + 1u));
-        if (skip >= block_size) return -1;
+        if (skip >= block_size) return -2;
         u32 avail = block_size - skip;
         u32 take = to_read - copied;
         if (avail < take) take = avail;
@@ -725,17 +799,93 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
     return (i32)copied;
 }
 
-u32 mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64) {
-    u8 key96[96];
-    u8 derived[32];
-    i32 n = mc_lfs_read_file(flash, flash_len, (const u8 *)"_main.id", 8u, key96, 96u);
-    if (n < 96) return 0;
-    mc_ed25519_derive_pub(key96 + 32, derived);
-    if (memcmp(key96, derived, MC_PUB_KEY_SIZE) != 0) return 0;
-    if (out_pub32) memcpy(out_pub32, key96, MC_PUB_KEY_SIZE);
-    if (out_prv64) memcpy(out_prv64, key96 + 32, MC_PRV_KEY_SIZE);
-    return 1;
+i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
+                     u32 name_len, u8 *out, u32 out_cap) {
+    i32 n = lfs_read_file(flash, flash_len, name, name_len, out, out_cap, 0);
+    return n < 0 ? -1 : n;
 }
+
+/* Distinguish an invalid named identity from a filesystem with none. */
+u32 mc_identity_upstream(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64) {
+    u8 key[97];  /* reject a longer file instead of accepting its prefix */
+    u32 recognized = 0u;
+    i32 n = lfs_read_file(flash, flash_len, (const u8 *)"_main.id", 8u, key, sizeof(key), &recognized);
+    if (n < 0) return recognized ? MC_ID_HOLD : MC_ID_EMPTY;
+    if (n != 96) return MC_ID_HOLD;
+    return mc_identity_decode(key, 1u, out_prv64, out_pub32);
+}
+
+u32 mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64) {
+    return mc_identity_upstream(flash, flash_len, out_pub32, out_prv64) == MC_ID_OK;
+}
+
+#if defined(ARCH_ARM)
+/* An explicit factory reset must not resurrect the still-read-only r90 source.
+ * Commit the fresh identity before erasing the former slot: no power-loss window
+ * leaves both slots blank. Do not select or erase anything until readback works. */
+u32 mc_identity_reset_pair(const FlashOps *ops, u32 base, const u8 *next, u8 *scratch) {
+    const SfsFlashOps *fl = (const SfsFlashOps *)ops;
+    if (mc_identity_read_pair(ops, base, scratch, 0u) != MC_ID_OK ||
+        mc_identity_decode(scratch, 0u, NULL, NULL) != MC_ID_OK ||
+        mc_identity_decode(next, 0u, NULL, NULL) != MC_ID_OK ||
+        !mc_storage_save_pair_safe(ops, base, base + SFS_SECTOR, next, 96u) ||
+        mc_identity_read_pair(ops, base, scratch, 0u) != MC_ID_OK || memcmp(next, scratch, 96u))
+        return MC_ID_HOLD;
+    u32 a = base, len;
+    u32 state = pair_read_slot(fl, base, NULL, &len);
+    if (!state) return MC_ID_HOLD;
+    if (state == 2u && len == 96u) {
+        if (!fl_read(fl, base + SFS_HEADER, scratch, 96u)) return MC_ID_HOLD;
+        if (memcmp(scratch, next, 96u) == 0) a += SFS_SECTOR;
+    }
+    return fl_erase_sector(fl, a) ? MC_ID_OK : MC_ID_HOLD;
+}
+
+static u32 identity_arm_fallback(NodeState *node, const FlashOps *ops, const u8 *lfs, u32 lfs_size, u8 *scratch, u32 log_start, u32 log_size) {
+    /* The only alternate Rust pair with documented provenance is Pro Micro
+     * Companion r90. An upstream named identity is also a recognized source. */
+    u8 *candidate = scratch + 96u; /* canonical order: private then derived public */
+    u32 old = mc_identity_old_companion(ops, node->board_id, node->role, scratch);
+    if (old == MC_ID_HOLD || (old == MC_ID_OK &&
+        mc_identity_decode(scratch, 0u, candidate, candidate + 64u) != MC_ID_OK)) return MC_ID_HOLD;
+    u8 pub[32];
+    u32 upstream = mc_identity_upstream(lfs, lfs_size, pub, scratch);
+    if (upstream == MC_ID_HOLD) return MC_ID_HOLD;
+    if (upstream == MC_ID_OK) {
+        if (old == MC_ID_OK && memcmp(candidate + 64u, pub, 32u)) return MC_ID_HOLD;
+        memcpy(candidate + 64u, pub, 32u);
+        memcpy(candidate, scratch, 64u);
+    }
+    u32 found = old == MC_ID_OK || upstream == MC_ID_OK;
+    /* The old ASM log was shared by both roles. Never import it alone or write
+     * a new identity over it. Only a matching role/named source corroborates it. */
+    const SfsFlashOps *fl = (const SfsFlashOps *)ops;
+    if (log_size != 0u) {
+        LogCore lc = {log_start, log_start + log_size, 0, 0, 0, 0, 0, 0};
+        if (!log_core_scan(fl, &lc)) return MC_ID_HOLD;
+        if (lc.latest_s != lc.latest_e) {
+            u32 hdr[4];
+            if (!fl_read(fl, lc.latest_s, (u8 *)hdr, SFS_HEADER)) return MC_ID_HOLD;
+            if (hdr[2] == 96u) {
+                if (!found || !fl_read(fl, lc.latest_s + SFS_HEADER, scratch, 96u) ||
+                    mc_identity_decode(scratch, 1u, 0, pub) != MC_ID_OK ||
+                    memcmp(candidate + 64u, pub, 32u)) return MC_ID_HOLD;
+            }
+        } else if (lc.seq != 1u) return MC_ID_HOLD; /* recognized but no valid commit */
+    }
+    if (!found) return MC_ID_EMPTY;
+    memcpy(node->pub_key, candidate + 64u, 32u);
+    memcpy(node->prv_key, candidate, 64u);
+    return MC_ID_OK;
+}
+
+u32 mc_identity_arm_fallback(NodeState *node, const FlashOps *fl, const u8 *lfs, u32 lfs_size,
+                             u8 *scratch, u32 log_start, u32 log_size) {
+    u32 result = identity_arm_fallback(node, fl, lfs, lfs_size, scratch, log_start, log_size);
+    for (u32 i = 0; i < 192u; i++) ((volatile u8 *)scratch)[i] = 0;
+    return result;
+}
+#endif
 
 /* ============================================================================
  * 4. Crash Log Record & Format (E01..E08)

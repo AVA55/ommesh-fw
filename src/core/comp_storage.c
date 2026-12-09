@@ -75,11 +75,6 @@ static u32 parse_fps(const char *s, u8 *out128) {
     return cnt;
 }
 
-static void apply_id(NodeState *node, const u8 *buf96) {
-    memcpy(node->prv_key, buf96, 64u);
-    memcpy(node->pub_key, buf96 + 64u, 32u);
-}
-
 static void commit_one_contact(const u8 *rec151, u32 *cnt_io) {
     u32 idx = *cnt_io;
     if (idx >= COMP_MAX_CONTACTS) return;
@@ -385,45 +380,6 @@ static void load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratc
     g_comp_contact_cnt = cnt;
 }
 
-/* F-MIG-001: recover an identity left behind by meshcore-rs (MCRS pair records)
- * before falling back to a random key. Rust wrote the 96-byte identity record at
- * board-dependent pages; the pair loader already validates magic/seq/crc, and the
- * Ed25519 derivation tells us whether the payload is prv64||pub32 or pub32||prv64. */
-u32 mc_companion_recover_identity_pages(NodeState *node, const FlashOps *fl, u8 *scratch_4k,
-                                        const u32 *pages, u32 page_count) {
-    if (!node || !fl || !scratch_4k || !pages || page_count == 0u) return 0u;
-    if (!mc_storage_load_pair_safe) return 0u;
-    u8 der[32];
-    for (u32 i = 0u; i < page_count; i++) {
-        u32 p = pages[i];
-        if (mc_storage_load_pair_safe(fl, p, p + 0x1000u, scratch_4k, 96u) != 96) continue;
-        mc_ed25519_derive_pub(scratch_4k, der);
-        if (memcmp(der, scratch_4k + 64u, 32u) == 0) {
-            memcpy(node->prv_key, scratch_4k, 64u);
-            memcpy(node->pub_key, scratch_4k + 64u, 32u);
-            return 1u;
-        }
-        mc_ed25519_derive_pub(scratch_4k + 32u, der);
-        if (memcmp(der, scratch_4k, 32u) == 0) {
-            memcpy(node->pub_key, scratch_4k, 32u);
-            memcpy(node->prv_key, scratch_4k + 32u, 64u);
-            return 1u;
-        }
-    }
-    return 0u;
-}
-
-u32 mc_companion_recover_rust_identity(NodeState *node, const FlashOps *fl, u8 *scratch_4k) {
-    static const u32 pages[] = {
-        0x08E000u, 0x08F000u, 0x090000u, 0x09C000u, 0x09D000u,
-        0x0D8000u, 0x0DA000u, 0x0DB000u, 0x0DC000u, 0x0DD000u, 0x0DE000u, 0x0DF000u,
-        0x0E0000u, 0x0E1000u, 0x0E2000u, 0x0E3000u, 0x0E4000u, 0x0E5000u, 0x0E6000u, 0x0E7000u,
-        0x0E8000u, 0x0E9000u
-    };
-    return mc_companion_recover_identity_pages(node, fl, scratch_4k,
-                                               pages, (u32)(sizeof(pages) / sizeof(pages[0])));
-}
-
 #if defined(ARCH_ARM)
 
 typedef struct {
@@ -547,19 +503,17 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
 
     mc_companion_init_channels();
 
-    u32 comp_base, comp_size, fallback_base = 0u;
+    u32 comp_base, comp_size;
     LntView lv = { fl, 0u, 0u, 0u, 0u };
     if (node->board_id == BOARD_T096 || node->board_id == BOARD_MESHPOCKET) {
         comp_base = 0x0009C000u; comp_size = 0x00038000u;
         lv.a0_base = 0x00092000u; lv.a0_end = 0x0009C000u;
     } else if (node->board_id == BOARD_TECHO) {
         comp_base = 0x01010000u; comp_size = 0x00100000u;
-        fallback_base = 0x0009C000u;
     } else {
         comp_base = 0x0008F000u; comp_size = 0x00042000u;
         lv.a0_base = 0x000D1000u; lv.a0_end = 0x000D6000u;
         lv.a1_base = 0x000ED000u; lv.a1_end = 0x000F4000u;
-        fallback_base = 0x0009C000u;
     }
 
     /* Step A: MCRS-LNT lent-partition rescue */
@@ -570,22 +524,30 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
         u32 at = 16u;
         while (at + 12u <= vcap) {
             u8 hdr[12];
-            if (lnt_read(&lv, at, hdr, 12u) != 0) break;
+            if (lnt_read(&lv, at, hdr, 12u) != 0) return MC_ID_HOLD;
             if (mc_rd_le32(hdr) != 0x5252434Du) break; /* "MCRR" */
             u8  tag  = hdr[4];
             u8  key  = hdr[5];
             u16 dlen = mc_rd_le16(hdr + 6u);
             u32 want_crc = mc_rd_le32(hdr + 8u);
             u32 rec_sz = ((u32)dlen + 15u) & ~3u;
-            if (at + rec_sz > vcap) break;
-            if (lnt_crc32(&lv, at + 12u, dlen, scratch_4k) == want_crc) {
+            if (at + rec_sz > vcap) return MC_ID_HOLD;
+            u32 identity_rec = tag == 1u && key == 0u;
+            if (identity_rec && dlen != 96u) return MC_ID_HOLD;
+            u32 crc = lnt_crc32(&lv, at + 12u, dlen, scratch_4k);
+            if (identity_rec && crc != want_crc) return MC_ID_HOLD;
+            if (crc == want_crc) {
                 if (tag == 2u) {
                     lnt_stream_contacts(&lv, at + 12u, dlen, scratch_4k);
                 } else if (tag == 1u && dlen <= 3584u) {
-                    if (dlen == 0u || lnt_read(&lv, at + 12u, scratch_4k, dlen) == 0) {
-                        if (key == 0u && dlen == 96u) {
-                            apply_id(node, scratch_4k);
-                            got_id = 1u;
+                    if (dlen != 0u && lnt_read(&lv, at + 12u, scratch_4k, dlen) != 0) {
+                        if (identity_rec) return MC_ID_HOLD;
+                    } else {
+                        if (identity_rec) {
+                            /* Records are chronological: later valid rotations win. */
+                            if (mc_identity_decode(scratch_4k, 0u, node->prv_key, node->pub_key) != MC_ID_OK)
+                                return MC_ID_HOLD;
+                            got_id = MC_ID_OK;
                         } else if (key == 1u) {
                             apply_prefs(node, scratch_4k, dlen, out_fem_lna);
                         } else if (key == 2u) {
@@ -603,27 +565,20 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
             }
             at += rec_sz;
         }
-        if (got_id) {
-            g_comp_mcrs_lent = 1u;
-            return 1u;
-        }
+        /* A recognized living rescue without a readable identity is not a blank install. */
+        if (!got_id) return MC_ID_HOLD;
+        g_comp_mcrs_lent = 1u;
+        return MC_ID_OK;
     }
 
-    /* Step B: Direct COMPANION_REGION CompBlob + Clock Journal + MCLG */
-    if (!mc_storage_load_pair_safe) return 0u;
-    i32 id_len = mc_storage_load_pair_safe(fl, comp_base, comp_base + 0x1000u, scratch_4k, 128u);
-    if (id_len != 96) {
-        if (fallback_base == 0u) return 0u;
-        comp_base = fallback_base;
-        comp_size = 0x00038000u;
-        id_len = mc_storage_load_pair_safe(fl, comp_base, comp_base + 0x1000u, scratch_4k, 128u);
-        if (id_len != 96) return 0u;
-    }
-
+    /* Step B: only the current board's actual Companion pair is writable. */
+    u32 identity = mc_identity_read_pair(fl, comp_base, scratch_4k, 0u);
+    if (identity != MC_ID_OK) return identity;
+    if (mc_identity_decode(scratch_4k, 0u, node->prv_key, node->pub_key) != MC_ID_OK)
+        return MC_ID_HOLD;
     g_comp_mcrs_base = comp_base;
     g_comp_mcrs_size = comp_size;
-    apply_id(node, scratch_4k);
-    got_id = 1u;
+    got_id = MC_ID_OK;
 
     load_clock_journal(node, fl, comp_base + 0x6000u, scratch_4k);
 
@@ -876,9 +831,11 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     mc_companion_init_channels();
     if (!mc_storage_load_pair_safe) return 0u;
 
-    i32 n = mc_storage_load_pair_safe(fl, comp_base, comp_base + 0x1000u, scratch_4k, 128u);
-    if (n != 96) return 0u;
-    apply_id(node, scratch_4k);
+    u32 id = mc_identity_read_pair(fl, comp_base, scratch_4k, 0u);
+    if (id != MC_ID_OK) return id;
+    if (mc_identity_decode(scratch_4k, 0u, node->prv_key, node->pub_key) != MC_ID_OK)
+        return MC_ID_HOLD;
+    i32 n;
 
     load_clock_journal(node, fl, comp_base + 0x6000u, scratch_4k);
 

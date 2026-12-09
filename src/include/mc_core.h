@@ -349,9 +349,17 @@ u32 mc_repeater_save_identity(const NodeState *node, const FlashOps *fl, u32 dat
 u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base);
 u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base);
 u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
-u32 mc_companion_recover_rust_identity(NodeState *node, const FlashOps *fl, u8 *scratch_4k);
-u32 mc_companion_recover_identity_pages(NodeState *node, const FlashOps *fl, u8 *scratch_4k,
-                                        const u32 *pages, u32 page_count);
+/* Identity-only boot policy: unresolved storage must never authorize key generation. */
+enum { MC_ID_EMPTY = 0, MC_ID_OK = 1, MC_ID_HOLD = 2 };
+u32 mc_identity_decode(const u8 *record, u32 public_first, u8 *private_out, u8 *public_out);
+u32 mc_identity_read_pair(const FlashOps *fl, u32 base, u8 *record, u32 historical);
+u32 mc_identity_old_companion(const FlashOps *fl, u8 board, u8 role, u8 *record);
+u32 mc_identity_save_first(const FlashOps *fl, u32 base, const NodeState *node, u8 *scratch);
+u32 mc_identity_upstream(const u8 *flash, u32 len, u8 *pub, u8 *prv);
+#if defined(ARCH_ARM)
+u32 mc_identity_reset_pair(const FlashOps *fl, u32 base, const u8 *next, u8 *scratch);
+u32 mc_identity_arm_fallback(NodeState *node, const FlashOps *fl, const u8 *lfs, u32 lfs_size, u8 *scratch, u32 log_start, u32 log_size);
+#endif
 u32 mc_companion_load_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
 
 /* v1.19 CLI extensions */
