@@ -349,6 +349,9 @@ u32 mc_repeater_save_identity(const NodeState *node, const FlashOps *fl, u32 dat
 u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base);
 u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base);
 u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
+u32 mc_companion_recover_rust_identity(NodeState *node, const FlashOps *fl, u8 *scratch_4k);
+u32 mc_companion_recover_identity_pages(NodeState *node, const FlashOps *fl, u8 *scratch_4k,
+                                        const u32 *pages, u32 page_count);
 u32 mc_companion_load_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
 
 /* v1.19 CLI extensions */

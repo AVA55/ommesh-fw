@@ -3540,6 +3540,71 @@ static void test_sec24_led_off_tx(void) {
     sec_end();
 }
 
+/* ============================================================================
+ * 25. F-MIG-001: recover an identity written by meshcore-rs (defensive migration)
+ * ============================================================================ */
+extern u32 mc_companion_recover_identity_pages(void *node, const void *fl, u8 *scratch_4k,
+                                              const u32 *pages, u32 page_count);
+
+static void test_sec25_rust_identity_recovery(void) {
+    sec_begin("25. Rust identity recovery (F-MIG-001)");
+    u8 seed[32];
+    memset(seed, 0x5Au, sizeof(seed));
+    u8 prv[64], pub[32], rec[96];
+    mc_ed25519_from_seed(seed, prv, pub);
+    u32 pages[1];
+
+    /* 1. Rust layout prv64||pub32 */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    memset(t_node_aux, 0, sizeof(t_node_aux));
+    memcpy(rec, prv, 64u);
+    memcpy(rec + 64u, pub, 32u);
+    pages[0] = 0x1000u;
+    u32 w = mc_storage_save_pair_safe((const void *)&k_con_fl, 0x1000u, 0x2000u, rec, 96u);
+    u32 got = mc_companion_recover_identity_pages(t_node_aux, (const void *)&k_con_fl,
+                                                  g_con_scratch, pages, 1u);
+    expect_cond("mig: prv||pub MCRS identity recovered",
+                w != 0u && got == 1u &&
+                memcmp(t_node_aux + NODE_OFF_PRV_KEY, prv, 64u) == 0 &&
+                memcmp(t_node_aux + NODE_OFF_PUB_KEY, pub, 32u) == 0,
+                "rust_id_prv_pub");
+
+    /* 2. Alternative layout pub32||prv64 (older writers) */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    memset(t_node_aux, 0, sizeof(t_node_aux));
+    memcpy(rec, pub, 32u);
+    memcpy(rec + 32u, prv, 64u);
+    pages[0] = 0x3000u;
+    w = mc_storage_save_pair_safe((const void *)&k_con_fl, 0x3000u, 0x4000u, rec, 96u);
+    got = mc_companion_recover_identity_pages(t_node_aux, (const void *)&k_con_fl,
+                                              g_con_scratch, pages, 1u);
+    expect_cond("mig: pub||prv MCRS identity recovered",
+                w != 0u && got == 1u &&
+                memcmp(t_node_aux + NODE_OFF_PRV_KEY, prv, 64u) == 0 &&
+                memcmp(t_node_aux + NODE_OFF_PUB_KEY, pub, 32u) == 0,
+                "rust_id_pub_prv");
+
+    /* 3. Corrupt record is rejected (no random identity swapped in) */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    memset(t_node_aux, 0x11, sizeof(t_node_aux));
+    memset(rec, 0xAA, sizeof(rec));
+    pages[0] = 0x5000u;
+    (void)mc_storage_save_pair_safe((const void *)&k_con_fl, 0x5000u, 0x6000u, rec, 96u);
+    got = mc_companion_recover_identity_pages(t_node_aux, (const void *)&k_con_fl,
+                                              g_con_scratch, pages, 1u);
+    expect_cond("mig: corrupt record rejected",
+                got == 0u && t_node_aux[NODE_OFF_PRV_KEY] == 0x11u,
+                "rust_id_reject");
+
+    /* 4. Empty flash: nothing recovered */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    pages[0] = 0x1000u;
+    got = mc_companion_recover_identity_pages(t_node_aux, (const void *)&k_con_fl,
+                                              g_con_scratch, pages, 1u);
+    expect_cond("mig: empty flash returns 0", got == 0u, "rust_id_empty");
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -3568,6 +3633,7 @@ void test_main(void) {
     test_sec22_issues_31_32();
     test_sec23_issues_33_35();
     test_sec24_led_off_tx();
+    test_sec25_rust_identity_recovery();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

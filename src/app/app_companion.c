@@ -1664,7 +1664,9 @@ static void comp_boot_init(void) {
         if (mc_log_read_latest(g_app_flash_ops, id_buf, 96u) == 96) {
             memcpy(g_node_state.pub_key, id_buf, 32u);
             memcpy(g_node_state.prv_key, id_buf + 32u, 64u);
-        } else {
+        } else if (mc_companion_recover_rust_identity(&g_node_state,
+                                                      (const FlashOps *)g_app_flash_ops,
+                                                      g_plan_buf) != 1u) {
             if (mc_lfs_read_upstream_key((const u8 *)(uintptr_t)LFS_UPSTREAM_ADDR,
                                          LFS_UPSTREAM_SIZE,
                                          g_node_state.pub_key, g_node_state.prv_key) != 1u) {

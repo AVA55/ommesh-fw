@@ -385,6 +385,45 @@ static void load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratc
     g_comp_contact_cnt = cnt;
 }
 
+/* F-MIG-001: recover an identity left behind by meshcore-rs (MCRS pair records)
+ * before falling back to a random key. Rust wrote the 96-byte identity record at
+ * board-dependent pages; the pair loader already validates magic/seq/crc, and the
+ * Ed25519 derivation tells us whether the payload is prv64||pub32 or pub32||prv64. */
+u32 mc_companion_recover_identity_pages(NodeState *node, const FlashOps *fl, u8 *scratch_4k,
+                                        const u32 *pages, u32 page_count) {
+    if (!node || !fl || !scratch_4k || !pages || page_count == 0u) return 0u;
+    if (!mc_storage_load_pair_safe) return 0u;
+    u8 der[32];
+    for (u32 i = 0u; i < page_count; i++) {
+        u32 p = pages[i];
+        if (mc_storage_load_pair_safe(fl, p, p + 0x1000u, scratch_4k, 96u) != 96) continue;
+        mc_ed25519_derive_pub(scratch_4k, der);
+        if (memcmp(der, scratch_4k + 64u, 32u) == 0) {
+            memcpy(node->prv_key, scratch_4k, 64u);
+            memcpy(node->pub_key, scratch_4k + 64u, 32u);
+            return 1u;
+        }
+        mc_ed25519_derive_pub(scratch_4k + 32u, der);
+        if (memcmp(der, scratch_4k, 32u) == 0) {
+            memcpy(node->pub_key, scratch_4k, 32u);
+            memcpy(node->prv_key, scratch_4k + 32u, 64u);
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+u32 mc_companion_recover_rust_identity(NodeState *node, const FlashOps *fl, u8 *scratch_4k) {
+    static const u32 pages[] = {
+        0x08E000u, 0x08F000u, 0x090000u, 0x09C000u, 0x09D000u,
+        0x0D8000u, 0x0DA000u, 0x0DB000u, 0x0DC000u, 0x0DD000u, 0x0DE000u, 0x0DF000u,
+        0x0E0000u, 0x0E1000u, 0x0E2000u, 0x0E3000u, 0x0E4000u, 0x0E5000u, 0x0E6000u, 0x0E7000u,
+        0x0E8000u, 0x0E9000u
+    };
+    return mc_companion_recover_identity_pages(node, fl, scratch_4k,
+                                               pages, (u32)(sizeof(pages) / sizeof(pages[0])));
+}
+
 #if defined(ARCH_ARM)
 
 typedef struct {
