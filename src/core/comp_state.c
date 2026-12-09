@@ -11,6 +11,7 @@ u8           g_comp_send_unscoped;
 u8           g_comp_hash_mode;
 u32          g_comp_app_ver;
 u32          g_comp_ch_inited;
+u32          g_comp_channels_dirty;
 CompChannel  g_comp_channels[COMP_MAX_CHANNELS];
 
 u32          g_comp_contact_cnt;

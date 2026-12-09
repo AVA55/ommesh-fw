@@ -695,6 +695,40 @@ static void comp_persist_log_cb(const u8 *buf, u32 len) {
     if (buf && len > 0u) hal_serial_write(buf, len);
 }
 
+static McPersistRetry g_comp_channel_retry;
+
+static void comp_channels_poll_save(u32 force) {
+    if (g_comp_channels_dirty == 0u) return;
+    u32 now = hal_millis();
+    if (!force && g_comp_channel_retry.fail_streak != 0u &&
+        (i32)(now - g_comp_channel_retry.next_retry_ms) < 0) return;
+    u32 ok = 0u;
+#if defined(ARCH_ARM)
+    if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u)
+        ok = mc_companion_save_channels((const FlashOps *)g_app_flash_ops,
+                                        g_comp_mcrs_base, g_plan_buf);
+#elif defined(ARCH_RV32)
+    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u)
+        ok = mc_companion_save_channels(&g_esp_flash_ops, g_esp_comp_base, g_app_ota_slot);
+#else
+    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u)
+        ok = mc_companion_save_channels(&g_esp_flash_ops, g_esp_comp_base, g_nvm_stage);
+#endif
+    if (ok) {
+        g_comp_channels_dirty = 0u;
+        memset(&g_comp_channel_retry, 0, sizeof(g_comp_channel_retry));
+    } else {
+        u32 shift = g_comp_channel_retry.fail_streak;
+        if (shift > 4u) shift = 4u;
+        u32 wait = 2000u << shift;
+        if (wait > 30000u) wait = 30000u;
+        if (g_comp_channel_retry.fail_streak < 255u) g_comp_channel_retry.fail_streak++;
+        g_comp_channel_retry.next_retry_ms = now + wait;
+        static const u8 msg[] = "ERR: flash save failed (channels)\r\n";
+        comp_persist_log_cb(msg, sizeof(msg) - 1u);
+    }
+}
+
 static void comp_mcui_poll_save(u32 force) {
     comp_contacts_poll_save(force);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
@@ -702,11 +736,12 @@ static void comp_mcui_poll_save(u32 force) {
         ps->prefs_dirty = 0u;
         g_comp_gps_dirty = 1u;
     }
-    if (g_comp_gps_dirty == 0u && g_cli_prefs.prefs_dirty == 0u) return;
 #if defined(ARCH_XTENSA)
     /* Defer ESP32-S3 SPI flash erase while BLE is connected (rsil 15 would stall link) */
     if (force == 0u && hal_ble_is_connected() != 0u) return;
 #endif
+    comp_channels_poll_save(force);
+    if (g_comp_gps_dirty == 0u && g_cli_prefs.prefs_dirty == 0u) return;
     u32 now_ms = hal_millis();
     if (force != 0u) {
         g_comp_persist_retry.next_retry_ms = now_ms;
@@ -1043,12 +1078,6 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
                 if (pwr) pwr();
             }
 #endif
-        }
-        if (g_node_state.flags & NODE_FLAG_REBOOT) {
-            if (g_cli_prefs.erase_req == 0u) comp_contacts_poll_save(1u);
-            comp_factory_erase_flash();
-            hal_delay_ms(50u);
-            hal_reboot();
         }
 #endif
     }
@@ -2004,6 +2033,34 @@ static void comp_boot_init(void) {
 /* ============================================================================
  * app_main — Companion Application Entrypoint
  * ============================================================================ */
+/* A reboot acknowledgement means "requested", not "durably saved".
+ * Drain once after quiescing ESP32-S3 BLE, then abort reboot on flash failure. */
+static u32 comp_prepare_normal_reboot(void) {
+    if (g_cli_prefs.erase_req != 0u) return 1u;
+    if (g_comp_contacts_dirty == 0u && g_comp_channels_dirty == 0u &&
+        g_cli_prefs.prefs_dirty == 0u && g_comp_gps_dirty == 0u) return 1u;
+#if defined(ARCH_XTENSA)
+    u32 ble_stopped = 0u;
+    if (hal_ble_is_connected() != 0u) {
+        if (!hal_ble_stop) return 0u;
+        hal_wdt_feed();
+        hal_delay_ms(120u); /* allow the accepted reboot response to leave */
+        hal_ble_stop();
+        ble_stopped = 1u;
+        if (hal_ble_is_connected() != 0u) return 0u;
+    }
+#endif
+    comp_mcui_poll_save(1u);
+    if (g_comp_contacts_dirty == 0u && g_comp_channels_dirty == 0u &&
+        g_cli_prefs.prefs_dirty == 0u && g_comp_gps_dirty == 0u) return 1u;
+    static const u8 msg[] = "ERR: reboot cancelled; restore data not saved\r\n";
+    comp_persist_log_cb(msg, sizeof(msg) - 1u);
+#if defined(ARCH_XTENSA)
+    if (ble_stopped) comp_esp_start_ble();
+#endif
+    return 0u;
+}
+
 void app_main(void) {
     comp_boot_init();
 
@@ -2188,7 +2245,7 @@ void app_main(void) {
         }
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
-            if (g_cli_prefs.erase_req == 0u) comp_contacts_poll_save(1u);
+            if (!comp_prepare_normal_reboot()) continue;
             comp_factory_erase_flash();
 #if defined(ARCH_ARM)
             if (g_nrf_sim_flash_ptr == 0u) {

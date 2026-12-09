@@ -440,7 +440,11 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen >= 66u) return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
         if (plen < 50u)  return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         if (in[1] >= COMP_MAX_CHANNELS) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        CompChannel previous = g_comp_channels[in[1]];
         mc_companion_set_channel(in[1], in + 2u, in + 34u, 16u);
+        if (memcmp(&previous, &g_comp_channels[in[1]], sizeof(previous)) != 0) {
+            g_comp_channels_dirty = 1u;
+        }
         return finish_ok(out_frame, &w);
     }
 
@@ -595,11 +599,17 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         g_comp_ts_dirty = 1u;
         return finish_ok(out_frame, &w);
 
-    case CMD_SET_ADVERT_LATLON:
+    case CMD_SET_ADVERT_LATLON: {
         if (plen < 9u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
-        node->lat_udeg = (i32)mc_rd_le32(in + 1u);
-        node->lon_udeg = (i32)mc_rd_le32(in + 5u);
+        i32 lat = (i32)mc_rd_le32(in + 1u);
+        i32 lon = (i32)mc_rd_le32(in + 5u);
+        if (lat < -90000000 || lat > 90000000 || lon < -180000000 || lon > 180000000)
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        if (node->lat_udeg != lat || node->lon_udeg != lon) g_cli_prefs.prefs_dirty = 1u;
+        node->lat_udeg = lat;
+        node->lon_udeg = lon;
         return finish_ok(out_frame, &w);
+    }
 
     case CMD_SET_ADVERT_NAME: {
         if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
@@ -612,6 +622,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         }
         node->node_name[i] = 0u;
         g_comp_name_dirty = 1u;
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
     }
 
@@ -626,7 +637,13 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             sf < 5u || sf > 12u || cr < 5u || cr > 8u) {
             return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         }
-        node->radio.freq_hz      = fkhz * 1000u;
+        u32 freq_hz = fkhz * 1000u;
+        if (node->radio.freq_hz != freq_hz || node->radio.bw_hz != eff_bw ||
+            node->radio.sf != sf || node->radio.cr != cr) {
+            /* Apply now; let the app's flash poll save when the transport permits. */
+            g_cli_prefs.prefs_dirty = 1u;
+        }
+        node->radio.freq_hz      = freq_hz;
         node->radio.bw_hz        = eff_bw;
         node->radio.sf           = sf;
         node->radio.cr           = cr;
@@ -639,6 +656,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         i8 tx = (i8)in[1];
         if (tx < -9 || tx > 22) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if (node->radio.tx_power != tx) g_cli_prefs.prefs_dirty = 1u;
         node->radio.tx_power = tx;
         node->flags |= NODE_FLAG_RADIO_DIRTY;
         return finish_ok(out_frame, &w);
@@ -764,6 +782,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen == 1u) {
             g_comp_scope_name[0] = 0u;
             memset(g_comp_scope_key, 0, 16u);
+            g_cli_prefs.prefs_dirty = 1u;
             return finish_ok(out_frame, &w);
         }
         if (plen < 48u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
@@ -773,6 +792,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         memcpy(g_comp_scope_name, in + 1u, nlen);
         g_comp_scope_name[nlen] = 0u;
         memcpy(g_comp_scope_key, in + 32u, 16u);
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
     }
 
@@ -909,6 +929,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen < 9u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         g_comp_rx_delay_ms   = mc_rd_le32(in + 1u);
         g_comp_airtime_milli = mc_rd_le32(in + 5u);
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
 
     case CMD_GET_TUNING_PARAMS:
@@ -923,6 +944,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen >= 3u) g_comp_telem_modes = in[2];
         if (plen >= 4u) g_comp_loc_policy  = in[3];
         if (plen >= 5u) g_comp_multi_acks  = in[4] & 1u;
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
 
     case CMD_GET_STATS: {
@@ -974,6 +996,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         g_comp_autoadd_cfg = in[1];
         if (plen >= 3u) g_comp_autoadd_hops = (in[2] > 64u) ? 64u : in[2];
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
 
     case CMD_GET_AUTOADD_CONFIG:
@@ -1006,6 +1029,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         }
         g_comp_hash_mode = in[2];
+        g_cli_prefs.prefs_dirty = 1u;
         node->flags = (u16)((node->flags & ~NODE_FLAG_HASH_MODE_MASK) |
                             ((u16)in[2] << NODE_FLAG_HASH_MODE_SHIFT));
         return finish_ok(out_frame, &w);

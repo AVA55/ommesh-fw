@@ -3540,6 +3540,141 @@ static void test_sec24_led_off_tx(void) {
     sec_end();
 }
 
+static void test_sec25_binary_radio_persistence(void) {
+    sec_begin("25. Companion binary radio persistence");
+    u8 data[11] = { CMD_SET_RADIO_PARAMS };
+    u8 resp[32];
+    u8 *radio = t_node_c + NODE_OFF_RADIO;
+    TestPersistRetry retry;
+    memset(&retry, 0, sizeof(retry));
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    mc_cli_prefs_reset();
+    wr_le32(radio + RCFG_OFF_FREQ_HZ, 869618000u);
+    wr_le32(radio + RCFG_OFF_BW_HZ, 62500u);
+    radio[RCFG_OFF_SF] = 8u;
+    radio[RCFG_OFF_CR] = 5u;
+    radio[RCFG_OFF_TX_POWER] = 10u;
+    wr_le32(data + 1u, 868731u);
+    wr_le32(data + 5u, 62500u);
+    data[9] = 4u;
+    data[10] = 7u;
+    t20_comp_cmd(data, sizeof(data), resp, sizeof(resp));
+    expect_cond("radio: rejected parameters do not dirty prefs",
+                rd_le32(radio + RCFG_OFF_FREQ_HZ) == 869618000u &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 900u, &retry, NULL) == 0u,
+                "radio_reject_clean");
+    data[9] = 7u;
+    u32 n = t20_comp_cmd(data, sizeof(data), resp, sizeof(resp));
+    expect_cond("radio: SET_RADIO_PARAMS ACKs and leaves TX unchanged",
+                n == 4u && resp[3] == 0u && radio[RCFG_OFF_TX_POWER] == 10u,
+                "radio_ack_tx_unchanged");
+    expect_cond("radio: binary set queues prefs for flash",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, NULL) == 1u,
+                "radio_flushed");
+    t20_comp_cmd(data, sizeof(data), resp, sizeof(resp));
+    expect_cond("radio: repeated same value does not schedule another flash write",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1100u, &retry, NULL) == 0u,
+                "radio_no_duplicate_write");
+    u8 power[2] = { CMD_SET_RADIO_TX_POWER, 9u };
+    t20_comp_cmd(power, sizeof(power), resp, sizeof(resp));
+    expect_cond("radio: binary power set queues prefs for flash",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1200u, &retry, NULL) == 1u,
+                "radio_power_flushed");
+    mc_cli_prefs_reset();
+    memset(radio, 0u, 11u);
+    expect_cond("radio: new boot loads exact profile and power",
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u &&
+                rd_le32(radio + RCFG_OFF_FREQ_HZ) == 868731000u &&
+                rd_le32(radio + RCFG_OFF_BW_HZ) == 62500u &&
+                radio[RCFG_OFF_SF] == 7u && radio[RCFG_OFF_CR] == 7u &&
+                radio[RCFG_OFF_TX_POWER] == 9u,
+                "radio_reload");
+    n = comp_cmd("set radio 869.618,62.5,8,5");
+    expect_eq("radio: text console accepts profile", t_resp, n, "OK - reboot to apply");
+    expect_cond("radio: text console also schedules save, leaves power unchanged",
+                radio[RCFG_OFF_TX_POWER] == 9u &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1300u, &retry, NULL) == 1u,
+                "radio_cli_scheduled");
+    sec_end();
+}
+
+extern u32 g_comp_channels_dirty;
+extern u32 mc_companion_save_channels(const void *fl, u32 base, u8 *scratch);
+extern u32 mc_companion_load_channels(const void *fl, u32 base, u8 *scratch);
+extern u32 g_comp_rx_delay_ms, g_comp_airtime_milli;
+extern u8 g_comp_autoadd_cfg, g_comp_autoadd_hops;
+extern u8 g_comp_manual_add, g_comp_telem_modes, g_comp_loc_policy, g_comp_multi_acks;
+
+static void test_sec26_restore_durability(void) {
+    sec_begin("26. Restore durability");
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    u8 cmd[50] = { CMD_SET_CHANNEL, 3u };
+    u8 out[80];
+    cmd[2] = 'A';
+    for (u32 i = 0u; i < 16u; ++i) cmd[34u + i] = (u8)(i + 1u);
+    g_comp_channels_dirty = 0u;
+    u32 n = t20_comp_cmd(cmd, sizeof(cmd), out, sizeof(out));
+    expect_cond("restore: accepted channel marks durable work", n == 4u && out[3] == 0u &&
+                g_comp_channels_dirty != 0u, "channel_dirty");
+    expect_cond("restore: synthetic channel saves",
+                mc_companion_save_channels(&k_con_fl, 0u, g_con_scratch) == 1u, "first_save");
+    g_comp_channels_dirty = 0u;
+    t20_comp_cmd(cmd, sizeof(cmd), out, sizeof(out));
+    expect_cond("restore: same channel does not dirty flash", g_comp_channels_dirty == 0u, "unchanged");
+    cmd[2] = 'B';
+    t20_comp_cmd(cmd, sizeof(cmd), out, sizeof(out));
+    g_cfl_fail_writes = 4u;
+    expect_cond("restore: failed channel write signaled",
+                mc_companion_save_channels(&k_con_fl, 0u, g_con_scratch) == 0u &&
+                g_comp_channels_dirty != 0u, "fail_dirty");
+    g_cfl_fail_writes = 0u;
+    expect_cond("restore: last valid channel image survives failed update",
+                mc_companion_load_channels(&k_con_fl, 0u, g_con_scratch) == 1u, "load_previous");
+    const u8 get[] = { CMD_GET_CHANNEL, 3u };
+    n = t20_comp_cmd(get, sizeof(get), out, sizeof(out));
+    expect_cond("restore: old channel remains after simulated reboot", n >= 38u && out[5] == 'A',
+                "old_channel");
+    cmd[2] = 0u;
+    t20_comp_cmd(cmd, sizeof(cmd), out, sizeof(out));
+    expect_cond("restore: deletion durable", mc_companion_save_channels(&k_con_fl, 0u, g_con_scratch) == 1u, "save_delete");
+    cmd[2] = 'C';
+    t20_comp_cmd(cmd, sizeof(cmd), out, sizeof(out));
+    mc_companion_load_channels(&k_con_fl, 0u, g_con_scratch);
+    n = t20_comp_cmd(get, sizeof(get), out, sizeof(out));
+    expect_cond("restore: empty channel reloads as empty", n >= 38u && out[5] == 0u, "delete_reload");
+
+    u8 loc[9] = { CMD_SET_ADVERT_LATLON };
+    wr_le32(loc + 1u, (u32)-12345678);
+    wr_le32(loc + 5u, 43210987u);
+    t20_comp_cmd(loc, sizeof(loc), out, sizeof(out));
+    u8 tuning[9] = { CMD_SET_TUNING_PARAMS };
+    wr_le32(tuning + 1u, 150u);
+    wr_le32(tuning + 5u, 525u);
+    t20_comp_cmd(tuning, sizeof(tuning), out, sizeof(out));
+    const u8 other[5] = { CMD_SET_OTHER_PARAMS, 1u, 2u, 3u, 1u };
+    const u8 aa[3] = { CMD_SET_AUTOADD_CONFIG, 3u, 12u };
+    t20_comp_cmd(other, sizeof(other), out, sizeof(out));
+    t20_comp_cmd(aa, sizeof(aa), out, sizeof(out));
+    TestPersistRetry retry;
+    memset(&retry, 0, sizeof(retry));
+    expect_cond("restore: binary settings are scheduled and save",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1600u, &retry, NULL) == 1u,
+                "settings_saved");
+    memset(t_node_c + NODE_OFF_LAT, 0u, 8u);
+    g_comp_rx_delay_ms = g_comp_airtime_milli = 0u;
+    g_comp_autoadd_cfg = g_comp_autoadd_hops = 0u;
+    g_comp_manual_add = g_comp_telem_modes = g_comp_loc_policy = g_comp_multi_acks = 0u;
+    expect_cond("restore: settings survive simulated reboot",
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u &&
+                rd_le32(t_node_c + NODE_OFF_LAT) == (u32)-12345678 &&
+                rd_le32(t_node_c + NODE_OFF_LAT + 4u) == 43210987u &&
+                g_comp_rx_delay_ms == 150u && g_comp_airtime_milli == 525u &&
+                g_comp_autoadd_cfg == 3u && g_comp_autoadd_hops == 12u &&
+                g_comp_manual_add == 1u && g_comp_telem_modes == 2u &&
+                g_comp_loc_policy == 3u && g_comp_multi_acks == 1u, "settings_reload");
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -3568,6 +3703,8 @@ void test_main(void) {
     test_sec22_issues_31_32();
     test_sec23_issues_33_35();
     test_sec24_led_off_tx();
+    test_sec25_binary_radio_persistence();
+    test_sec26_restore_durability();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

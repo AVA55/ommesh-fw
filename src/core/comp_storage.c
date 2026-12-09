@@ -97,6 +97,32 @@ static void apply_channels(const u8 *buf, u32 len) {
     }
 }
 
+/* Use existing RS-compatible fixed-width records; include empty slots so
+ * deletion (including the built-in Public slot) survives restart. */
+u32 mc_companion_save_channels(const FlashOps *fl, u32 base, u8 *scratch) {
+    if (!fl || !scratch || !mc_storage_save_pair_safe) return 0u;
+    for (u32 i = 0u; i < COMP_MAX_CHANNELS; ++i) {
+        u8 *p = scratch + i * 65u;
+        const CompChannel *ch = &g_comp_channels[i];
+        memset(p, 0, 65u);
+        p[0] = (u8)i;
+        if (ch->used) {
+            memcpy(p + 1u, ch->name, 32u);
+            memcpy(p + 33u, ch->secret, 32u);
+        }
+    }
+    return mc_storage_save_pair_safe(fl, base + 0x4000u, base + 0x5000u,
+                                     scratch, COMP_MAX_CHANNELS * 65u);
+}
+
+u32 mc_companion_load_channels(const FlashOps *fl, u32 base, u8 *scratch) {
+    if (!fl || !scratch || !mc_storage_load_pair_safe) return 0u;
+    i32 n = mc_storage_load_pair_safe(fl, base + 0x4000u, base + 0x5000u, scratch, 3072u);
+    if (n < 65) return 0u;
+    apply_channels(scratch, (u32)n);
+    return 1u;
+}
+
 static void copy_cstr_lim(const char *src, u8 *dst, u32 max_chars) {
     u32 i = 0u;
     while (i < max_chars && src[i] != '\0') {
@@ -121,6 +147,24 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         const char *v;
         if ((v = match_pfx(p, "name=")) != 0) {
             if (*v != '\0') copy_cstr_lim(v, node->node_name, 31u);
+        } else if ((v = match_pfx(p, "comp_lat_udeg=")) != 0) {
+            node->lat_udeg = parse_i32(v);
+        } else if ((v = match_pfx(p, "comp_lon_udeg=")) != 0) {
+            node->lon_udeg = parse_i32(v);
+        } else if ((v = match_pfx(p, "comp_rx_delay_ms=")) != 0) {
+            g_comp_rx_delay_ms = parse_scaled(v, 1u);
+        } else if ((v = match_pfx(p, "comp_airtime_milli=")) != 0) {
+            g_comp_airtime_milli = parse_scaled(v, 1u);
+        } else if ((v = match_pfx(p, "comp_other=")) != 0) {
+            u32 u = parse_scaled(v, 1u);
+            g_comp_manual_add = (u8)(u & 1u);
+            g_comp_telem_modes = (u8)(u >> 8u);
+            g_comp_loc_policy = (u8)(u >> 16u);
+            g_comp_multi_acks = (u8)((u >> 24u) & 1u);
+        } else if ((v = match_pfx(p, "comp_autoadd=")) != 0) {
+            u32 u = parse_scaled(v, 1u);
+            g_comp_autoadd_cfg = (u8)u;
+            g_comp_autoadd_hops = (u8)((u >> 8u) & 0xFFu);
         } else if ((v = match_pfx(p, "freq=")) != 0) {
             u32 f = parse_scaled(v, 1000000u);
             if (f >= 150000000u && f <= 2500000000u) node->radio.freq_hz = f;
@@ -591,8 +635,7 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     i32 n = mc_storage_load_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, 3584u);
     if (n > 0) apply_prefs(node, scratch_4k, (u32)n, out_fem_lna);
 
-    n = mc_storage_load_pair_safe(fl, comp_base + 0x4000u, comp_base + 0x5000u, scratch_4k, 3072u);
-    if (n >= 65) apply_channels(scratch_4k, (u32)n);
+    (void)mc_companion_load_channels(fl, comp_base, scratch_4k);
 
     n = mc_storage_load_pair_safe(fl, comp_base + 0x8000u, comp_base + 0x9000u, scratch_4k, 200u);
     if (n > 0) {
@@ -846,8 +889,7 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     n = mc_storage_load_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, 3584u);
     if (n > 0) apply_prefs(node, scratch_4k, (u32)n, 0);
 
-    n = mc_storage_load_pair_safe(fl, comp_base + 0x4000u, comp_base + 0x5000u, scratch_4k, 3072u);
-    if (n >= 65) apply_channels(scratch_4k, (u32)n);
+    (void)mc_companion_load_channels(fl, comp_base, scratch_4k);
 
     g_comp_mcrs_base = comp_base;
     g_comp_mcrs_size = comp_size;
@@ -884,6 +926,17 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_put_u32(scratch_4k, cap, &pos, freq_mhz);
     mc_buf_putc(scratch_4k, cap, &pos, '.');
     mc_buf_put_3dig(scratch_4k, cap, &pos, mc_udiv32(freq_rem, 1000u));
+    mc_buf_putc(scratch_4k, cap, &pos, '\n');
+
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_lat_udeg="); mc_buf_put_i32(scratch_4k, cap, &pos, node->lat_udeg); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_lon_udeg="); mc_buf_put_i32(scratch_4k, cap, &pos, node->lon_udeg); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_rx_delay_ms="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_rx_delay_ms); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_airtime_milli="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_airtime_milli); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_other=");
+    mc_buf_put_u32(scratch_4k, cap, &pos, (u32)(g_comp_manual_add & 1u) | ((u32)g_comp_telem_modes << 8u) | ((u32)g_comp_loc_policy << 16u) | ((u32)(g_comp_multi_acks & 1u) << 24u));
+    mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_autoadd=");
+    mc_buf_put_u32(scratch_4k, cap, &pos, (u32)g_comp_autoadd_cfg | ((u32)g_comp_autoadd_hops << 8u));
     mc_buf_putc(scratch_4k, cap, &pos, '\n');
 
     mc_buf_puts(scratch_4k, cap, &pos, "bw=");
