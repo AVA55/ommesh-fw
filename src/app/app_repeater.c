@@ -511,6 +511,16 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
     u32 air = mc_radio_airtime_ms(&g_node_state.radio, len);
     u32 now_ms = hal_millis();
 
+    /* Record locally originated TX in seen-table so we never rebroadcast our own flood replies/adverts */
+    {
+        u8 hash8[MC_MAX_HASH_SIZE];
+        mc_packet_hash(pkt, hash8);
+        u32 seen_cap = g_node_state.seen_size;
+        if (seen_cap == 0u) seen_cap = g_rptr_seen_size;
+        if (seen_cap < RPTR_SEEN_MIN || seen_cap > RPTR_SEEN_MAX) seen_cap = RPTR_SEEN_MIN;
+        mc_seen_check_add_cap(&g_node_state.seen, hash8, seen_cap);
+    }
+
     mc_cli_prefs_ensure_init();
     u32 do_cad = (check_cad != 0u && g_cli_prefs.cad_enabled != 0u) ? 1u : 0u;
     u32 af = 0u;
@@ -994,6 +1004,19 @@ static void rep_put_hex8(u8 *dst, u32 val) {
     }
 }
 
+static void rep_serial_reply(const u8 *buf, u32 len) {
+    /* Upstream meshcore-rs / MeshCore serial CLI format: "  -> <reply>\r\n" */
+    rep_serial_puts("  -> ");
+    hal_serial_write(buf, len);
+    rep_serial_puts("\r\n");
+}
+
+static void rep_serial_reply_str(const char *s) {
+    rep_serial_puts("  -> ");
+    rep_serial_puts(s);
+    rep_serial_puts("\r\n");
+}
+
 static void rep_cmd_ble_diag(void) {
     u32 w[4] = {0u, 0u, 0u, 0u};
     hal_ble_diag(w);
@@ -1005,8 +1028,19 @@ static void rep_cmd_ble_diag(void) {
         rep_put_hex8(p, w[i]);
         p += 8;
     }
-    *p++ = '\r'; *p++ = '\n';
-    hal_serial_write(g_cli_resp, (u32)(p - g_cli_resp));
+    rep_serial_reply(g_cli_resp, (u32)(p - g_cli_resp));
+}
+#else
+static void rep_serial_reply(const u8 *buf, u32 len) {
+    rep_serial_puts("  -> ");
+    hal_serial_write(buf, len);
+    rep_serial_puts("\r\n");
+}
+
+static void rep_serial_reply_str(const char *s) {
+    rep_serial_puts("  -> ");
+    rep_serial_puts(s);
+    rep_serial_puts("\r\n");
 }
 #endif
 
@@ -1032,38 +1066,37 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
     if (rep_eq_str(line, len, "fw ble") || rep_eq_str(line, len, "ble")) {
         sd_ble_start(g_node_state.node_name, 123456u, NULL, 0u, 1u);
         g_ble_ota_until = now_ms + 300000u;
-        rep_serial_puts("OK BLE 300s PIN: 123456\r\n");
+        rep_serial_reply_str("OK BLE 300s PIN: 123456");
         return;
     }
     if (rep_eq_str(line, len, "ble on")) {
         sd_ble_start(g_node_state.node_name, 123456u, NULL, 0u, 0u);
         g_ble_ota_until = 0xFFFFFFFFu;
-        rep_serial_puts("OK BLE ON  PIN: 123456\r\n");
+        rep_serial_reply_str("OK BLE ON  PIN: 123456");
         return;
     }
     if (rep_eq_str(line, len, "ble off")) {
         g_ble_ota_until = 0u;
         sd_ble_stop();
-        rep_serial_puts("OK BLE OFF\r\n");
+        rep_serial_reply_str("OK BLE OFF");
         return;
     }
     if (rep_eq_str(line, len, "ble status")) {
-        if (g_ble_ota_until == 0u) rep_serial_puts("> ble=off\r\n");
-        else if (sd_ble_is_connected()) rep_serial_puts("> ble=on (connected) pin=123456\r\n");
-        else rep_serial_puts("> ble=on (advertising) pin=123456\r\n");
+        if (g_ble_ota_until == 0u) rep_serial_reply_str("> ble=off");
+        else if (sd_ble_is_connected()) rep_serial_reply_str("> ble=on (connected) pin=123456");
+        else rep_serial_reply_str("> ble=on (advertising) pin=123456");
         return;
     }
     if (len == 10u && rep_has_pfx(line, len, "fw c")) {
         mc_fwstate_confirm(g_fw_st);
-        rep_serial_puts("OK FW CONFIRM\r\n");
+        rep_serial_reply_str("OK FW CONFIRM");
         return;
     }
 
     u32 n = mc_room_cli(g_room_state, g_node_state.rtc_sec, line, len, g_cli_resp, 260u);
     if (n == 0u) n = mc_repeater_cli(&g_node_state, line, len, g_cli_resp, 260u);
     if (n > 0u) {
-        hal_serial_write(g_cli_resp, n);
-        rep_serial_puts("\r\n");
+        rep_serial_reply(g_cli_resp, n);
     }
 
 #else /* ARCH_RV32 or ARCH_XTENSA */
@@ -1100,33 +1133,33 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
         hal_ble_start(g_node_state.node_name, 0u, NULL, 0u, 1u);
         g_ble_active = 1u;
         g_ble_ota_until = now_ms + 300000u;
-        rep_serial_puts("OK - BLE OTA window active\r\n");
+        rep_serial_reply_str("OK - BLE OTA window active");
         return;
     }
     if (rep_has_pfx(line, len, "fw ble stop")) {
         hal_ble_stop();
         g_ble_active = 0u;
         g_ble_ota_until = 0u;
-        rep_serial_puts("OK - BLE stopped\r\n");
+        rep_serial_reply_str("OK - BLE stopped");
         return;
     }
     if (rep_has_pfx(line, len, "fw ble")) {
         hal_ble_start(g_node_state.node_name, 123456u, NULL, 0u, 1u);
         g_ble_active = 1u;
         g_ble_ota_until = now_ms + 300000u;
-        rep_serial_puts("OK - BLE OTA window active\r\n");
+        rep_serial_reply_str("OK - BLE OTA window active");
         return;
     }
 #if defined(ARCH_RV32)
     if (rep_has_pfx(line, len, "fw pull")) {
         rep_ota_plan_and_backoff();
-        rep_serial_puts("> OTA plan & backoff ready\r\n");
+        rep_serial_reply_str("> OTA plan & backoff ready");
         return;
     }
     if (rep_has_pfx(line, len, "uplink")) {
         g_uplink_en = 1u;
         rep_uplink_emit();
-        rep_serial_puts("> Uplink frame encoded\r\n");
+        rep_serial_reply_str("> Uplink frame encoded");
         return;
     }
 #endif
@@ -1144,8 +1177,7 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
     if (n == 0u) n = mc_wifi_rt_cli(line, len, now_ms, g_cli_resp, 256u);
     if (n == 0u) n = mc_repeater_cli(&g_node_state, line, len, g_cli_resp, 256u);
     if (n > 0u) {
-        hal_serial_write(g_cli_resp, n);
-        rep_serial_puts("\r\n");
+        rep_serial_reply(g_cli_resp, n);
 #if defined(ARCH_XTENSA)
         if (n >= 10u && g_cli_resp[0] == 'O') {
             if (n >= 11u && memcmp(g_cli_resp, "OK - reboot", 11u) == 0) {
@@ -1346,7 +1378,7 @@ static void rep_poll_radio_rx(u32 now_ms) {
 #if defined(ARCH_ARM)
             hal_delay_ms(200u);
 #else
-            if (g_esp_sim_flash_ptr == 0u) hal_delay_ms(150u);
+            if (g_esp_sim_flash_ptr == 0u) hal_delay_ms(200u);
 #endif
             rep_tx_packet_raw(&g_ack_pkt, 1u, 1u);
             g_ack_pkt.payload_len = 0u;
@@ -1355,7 +1387,7 @@ static void rep_poll_radio_rx(u32 now_ms) {
 #if defined(ARCH_ARM)
             hal_delay_ms(300u);
 #else
-            if (g_esp_sim_flash_ptr == 0u) hal_delay_ms(200u);
+            if (g_esp_sim_flash_ptr == 0u) hal_delay_ms(300u);
 #endif
             rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);
             g_reply_pkt.payload_len = 0u;

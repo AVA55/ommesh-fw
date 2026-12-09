@@ -1102,6 +1102,8 @@ static void test_9_v119_packet1_bugfixes(void) {
     u32 enc_n = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_plain, 5);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2));
     CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t9_status_handled");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT), "t9_status_direct_hdr");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t9_status_direct_plen");
     u32 rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     CHECK(rpay > 2, "t9_status_reply_nz");
     i32 dlen = mc_mac_then_decrypt(shared, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
