@@ -2904,23 +2904,65 @@ static void test_sec21_issues_25_30(void) {
     expect_cond("#26: all 8 queued DMs survive rejection and drain cleanly",
                 g_t19_tx_calls == 8u, "drain_8");
 
-    /* --- F-LBT-002: companion CAD fail-open after 4 s instead of dropping --- */
+    /* F-LBT-002: a non-clear scan never authorizes TX. The driver reports
+     * activity and an incomplete or failed scan with the same result. */
     mc_comp_txq_init(g_comp_txq);
-    g_t19_cad_busy_left = 100000u;   /* permanently busy channel */
-    g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
+    memset(t_duty, 0, sizeof(t_duty));
+    g_t19_cad_busy_left = 200u;
+    g_t19_tx_calls = 0u; g_t19_cad_calls = 0u;
+    const u8 core_stats[] = { CMD_GET_STATS, 0u };
+    t20_comp_cmd(core_stats, sizeof(core_stats), frame_out, sizeof(frame_out));
+    u32 errs_before = rd_le16(frame_out + 11u);
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 0u);
     wr_le32(dm + 3u, 1760000850u);
     n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
-    expect_cond("F-LBT-002: DM queued under busy CAD", n >= 13u && frame_out[3] == RESP_CODE_SENT, "cad_fo_queued");
-    u32 t_fo_first = 40000u, t_fo_fired = 0u;
-    for (u32 k = 0u; k < 160u; k++) {
-        u32 now = t_fo_first + k * 40u;
-        (void)mc_comp_txq_poll(g_comp_txq, t_node_c, now, t_duty, &ops21, g_comp_tx_pkt);
-        if (g_t19_tx_calls > 0u) { t_fo_fired = now; break; }
-    }
-    expect_cond("F-LBT-002: CAD busy force-TX after ~4 s (no drop)",
-                t_fo_fired != 0u && (t_fo_fired - t_fo_first) >= 3960u &&
-                (t_fo_fired - t_fo_first) <= 6000u, "cad_fo_4s");
+    expect_cond("F-LBT-002: DM accepted into busy queue", n >= 13u && frame_out[3] == RESP_CODE_SENT, "cad_queued");
+    u32 idle_timeout = rd_le32(frame_out + 9u);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 0u, t_duty, &ops21, g_comp_tx_pkt);
+    wr_le32(dm + 3u, 1760000851u);
+    n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    expect_cond("F-LBT-002: queued DM advertises the full remaining CAD window",
+                n >= 13u && frame_out[3] == RESP_CODE_SENT &&
+                rd_le32(frame_out + 9u) >= idle_timeout + 4000u, "cad_estimate");
+    for (u32 k = 1u; k <= 100u; k++)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, k * 40u, t_duty, &ops21, g_comp_tx_pkt);
+    n = t20_comp_cmd(core_stats, sizeof(core_stats), frame_out, sizeof(frame_out));
+    expect_cond("F-LBT-002: CAD expiry increments the public error counter once",
+                n >= 14u && frame_out[3] == RESP_CODE_STATS && frame_out[4] == 0u &&
+                rd_le16(frame_out + 11u) == errs_before + 1u, "cad_expiry_stats");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 4040u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("F-LBT-002: non-clear past the 4 s deadline never authorizes TX",
+                g_t19_cad_calls == 102u && g_t19_tx_calls == 0u, "cad_expire");
     g_t19_cad_busy_left = 0u;
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 4080u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 4090u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("F-LBT-002: next queued DM transmits only after its own clear scan",
+                g_t19_cad_calls == 103u && g_t19_tx_calls == 1u, "cad_next");
+
+    /* 30 actual CAD deferrals straddle a retry timestamp of zero. They must
+     * not consume any of the duty retries or charge airtime. */
+    mc_comp_txq_init(g_comp_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    g_t19_tx_calls = 0u; g_t19_cad_calls = 0u; g_t19_cad_busy_left = 30u;
+    wr_le32(dm + 3u, 1760000852u);
+    t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    for (u32 k = 0u; k < 30u; k++)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, (0u - 1200u) + k * 40u, t_duty, &ops21, g_comp_tx_pkt);
+    u32 before_rollover = g_t19_duty_calls;
+    g_t20_duty_force_wait = 3000u;
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 0u - 1u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("F-LBT-002: 30 CAD deferrals, no early TX at timer rollover",
+                g_t19_cad_calls == 30u && g_t19_tx_calls == 0u && g_t20_last_air == 0u &&
+                g_t19_duty_calls == before_rollover, "cad_wrap");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 0u, t_duty, &ops21, g_comp_tx_pkt);
+    g_t20_duty_force_wait = 0u;
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 2999u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("F-LBT-002: mixed CAD and duty defer until duty wait ends",
+                g_t19_tx_calls == 0u && g_t19_cad_calls == 30u, "cad_duty_wait");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 3000u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 3040u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("F-LBT-002: retained DM transmits once on duty grant and fresh clear CAD",
+                g_t19_tx_calls == 1u && g_t19_cad_calls == 31u && g_t20_last_air != 0u, "cad_duty_release");
 
     /* --- Issue #27: CAD busy does NOT consume airtime duty-cycle budget --- */
     comp_cmd("set cad on");

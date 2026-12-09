@@ -21,10 +21,12 @@ u32 g_rptr_txq_len;
 #define MC_TXQ_CAD_MIN_WAIT_MS  3000u
 #define MC_TXQ_CAD_MAX_WAIT_MS  6000u
 #define MC_TXQ_CAD_MAX_RETRIES  20u
-#define MC_COMP_CAD_FAILOPEN_MS 4000u  /* companion: force TX after 4 s of busy CAD (F-LBT-002) */
+#define MC_COMP_CAD_WINDOW_MS   4000u
+#define MC_COMP_CAD_BACKOFF_MS  40u
+#define MC_COMP_DUTY_RETRIES    25u
 
-static u8 s_comp_defer_cad;  /* last mc_comp_tx_exec() deferral reason was CAD busy */
-static u8 s_comp_force_cad;  /* one-shot fail-open: bypass the CAD gate for this attempt */
+/* Internal deferral reason; the public executor reports either wait as 1. */
+#define COMP_TX_WAIT_CAD        3u
 
 /* ============================================================================
  * Radio Event Logger (Issue #12)
@@ -370,10 +372,10 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
  * Companion TX Executor (Issues #19 & #20)
  * Enforces duty-cycle allow check and CAD before invoking radio_tx, and
  * increments node->tx_count + TX radio stats strictly when radio_tx returns 0.
- * Returns: 0 = TX OK, 1 = deferred (duty/CAD), 2 = encode/radio error.
+ * Internal result: 0 = TX OK, 1 = duty wait, 2 = encode/radio error, 3 = CAD wait.
  * ============================================================================ */
-u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
-                    u32 af, const McTxOps *ops, u32 *out_wait_ms) {
+static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
+                           u32 af, const McTxOps *ops, u32 *out_wait_ms) {
     if (out_wait_ms) *out_wait_ms = 0u;
     if (!node || !pkt || !ops || !ops->radio_tx) return 2u;
 
@@ -387,10 +389,8 @@ u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_s
     u32 air = mc_radio_airtime_ms(&node->radio, len);
 
     mc_cli_prefs_ensure_init();
-    s_comp_defer_cad = 0u;
     u32 do_duty = (ops->duty_allow != NULL && duty_st != NULL) ? 1u : 0u;
-    u32 do_cad  = (ops->radio_cad != NULL && g_cli_prefs.cad_enabled != 0u &&
-                   s_comp_force_cad == 0u) ? 1u : 0u;
+    u32 do_cad  = (ops->radio_cad != NULL && g_cli_prefs.cad_enabled != 0u) ? 1u : 0u;
 
     /* 1. Pre-check duty cycle without consuming airtime when CAD will run (#27) */
     if (do_duty && do_cad) {
@@ -401,15 +401,11 @@ u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_s
         }
     }
 
-    /* 2. CAD check — busy defers without deducting airtime budget (#27).
-     *    F-LBT-002: the companion queue remembers the first CAD-busy deferral and
-     *    force-transmits after 4 s (upstream fail-open) instead of dropping. */
-    if (do_cad) {
-        if (ops->radio_cad() != 0u) {
-            s_comp_defer_cad = 1u;
-            if (out_wait_ms) *out_wait_ms = 40u;
-            return 1u;
-        }
+    /* CAD cannot distinguish activity from a failed/incomplete scan. Neither
+     * admits a transmission or consumes airtime. */
+    if (do_cad && ops->radio_cad() != 0u) {
+        if (out_wait_ms) *out_wait_ms = MC_COMP_CAD_BACKOFF_MS;
+        return COMP_TX_WAIT_CAD;
     }
 
     /* 3. Consume airtime budget only once ready to transmit (#27) */
@@ -434,6 +430,12 @@ u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_s
 
     mc_stats_note_err_event();
     return 2u;
+}
+
+u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
+                    u32 af, const McTxOps *ops, u32 *out_wait_ms) {
+    u32 st = comp_tx_attempt(node, pkt, now_ms, duty_st, af, ops, out_wait_ms);
+    return st == COMP_TX_WAIT_CAD ? 1u : st;
 }
 
 /* ============================================================================
@@ -478,20 +480,18 @@ u32 mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 n
     u32 head_rem = 0u;
     u32 cad_congested = 0u;
     if (q->count > 0u) {
-        if (q->retry_at_ms != 0u) {
+        if (q->duty_retries || q->cad_pending) {
             i32 rem = (i32)(q->retry_at_ms - sim_now);
             if (rem > 0) {
                 head_rem = (u32)rem;
                 sim_now += head_rem;
             }
         }
-        if (q->retries > 0u && g_cli_prefs.cad_enabled != 0u && head_rem <= 40u) {
+        if (q->cad_pending && g_cli_prefs.cad_enabled != 0u) {
             cad_congested = 1u;
-            u32 left = (q->retries < 25u) ? (25u - (u32)q->retries) : 0u;
-            u32 cad_rem = left * 40u;
-            if (cad_rem > head_rem) {
-                sim_now += (cad_rem - head_rem);
-            }
+            u32 elapsed = now_ms - q->cad_since_ms;
+            u32 cad_rem = elapsed < MC_COMP_CAD_WINDOW_MS ? MC_COMP_CAD_WINDOW_MS - elapsed : 0u;
+            if (cad_rem > head_rem) sim_now += cad_rem - head_rem;
         }
         for (u32 i = 0u; i < (u32)q->count; i++) {
             const Packet *p = &q->items[(q->head + i) & (MC_COMP_TXQ_CAP - 1u)];
@@ -502,7 +502,7 @@ u32 mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 n
                 (void)duty_fn(sim_duty, sim_now, air, af);
             }
             if (i > 0u && cad_congested != 0u) {
-                sim_now += 25u * 40u;
+                sim_now += MC_COMP_CAD_WINDOW_MS;
             }
             sim_now += air;
         }
@@ -550,41 +550,28 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
         (void)mc_comp_txq_capture_pending(q, node, staged_pkt);
     }
     if (!ops || !ops->radio_tx || q->count == 0u) return 0u;
-    if (q->retry_at_ms != 0u && (i32)(now_ms - q->retry_at_ms) < 0) {
+    if ((q->duty_retries || q->cad_pending) && (i32)(now_ms - q->retry_at_ms) < 0) {
         return 0u;
     }
 
     u32 wait_ms = 0u;
     u32 af = mc_rptr_get_af();
-    u32 st = mc_comp_tx_exec(node, &q->items[q->head], now_ms, duty_st, af, ops, &wait_ms);
-    if (st == 1u) {
-        if (s_comp_defer_cad != 0u) {
-            /* F-LBT-002: keep a CAD-busy frame for up to 4 s, then fail-open TX. */
-            if (q->cad_since_ms == 0u) q->cad_since_ms = now_ms;
-            if ((u32)(now_ms - q->cad_since_ms) >= MC_COMP_CAD_FAILOPEN_MS) {
-                s_comp_force_cad = 1u;
-                u32 wait2 = 0u;
-                st = mc_comp_tx_exec(node, &q->items[q->head], now_ms, duty_st, af, ops, &wait2);
-                s_comp_force_cad = 0u;
-                if (st == 0u) {
-                    wait_ms = 0u;
-                } else {
-                    /* duty-cycle still defers: keep the packet, fall back to retry logic */
-                    s_comp_defer_cad = 0u;
-                    wait_ms = wait2;
-                }
-            }
-            if (st == 1u && s_comp_defer_cad != 0u) {
-                q->retry_at_ms = now_ms + 40u;   /* CAD backoff */
-                if (q->retries < 250u) q->retries++;
-                return 0u;
-            }
+    u32 st = comp_tx_attempt(node, &q->items[q->head], now_ms, duty_st, af, ops, &wait_ms);
+    if (st == COMP_TX_WAIT_CAD) {
+        if (!q->cad_pending) {
+            q->cad_pending = 1u;
+            q->cad_since_ms = now_ms;
         }
-        if (st == 1u && q->retries < 25u) {
-            q->retries++;
-            q->retry_at_ms = now_ms + (wait_ms ? wait_ms : 40u);
+        if (now_ms - q->cad_since_ms < MC_COMP_CAD_WINDOW_MS) {
+            q->retry_at_ms = now_ms + wait_ms;
             return 0u;
         }
+        /* Still non-clear at the deadline: expire, never retry without CAD. */
+        st = 1u;
+    } else if (st == 1u && q->duty_retries < MC_COMP_DUTY_RETRIES) {
+        q->duty_retries++;
+        q->retry_at_ms = now_ms + wait_ms;
+        return 0u;
     }
     if (st == 0u) {
         u32 ack = q->ack_crc[q->head];
@@ -599,8 +586,7 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
     q->ack_crc[q->head] = 0u;
     q->head = (u8)((q->head + 1u) & (MC_COMP_TXQ_CAP - 1u));
     q->count--;
-    q->retries = 0u;
-    q->retry_at_ms = 0u;
-    q->cad_since_ms = 0u;
+    q->duty_retries = 0u;
+    q->cad_pending = 0u;
     return (st == 0u) ? 1u : 0u;
 }
