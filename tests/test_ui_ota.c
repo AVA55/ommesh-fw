@@ -34,6 +34,7 @@ extern u32 mc_ui_btn_event(void *ctx, u32 pressed, u32 now_ms);
 extern u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms);
 extern u32 mc_ui_render_surface(void *ui, void *node, u32 now_ms, u8 *buf, u32 mode);
 extern u32 mc_ui_render_last_band(u32 mode, u32 y0, u32 y1, u8 *buf);
+extern u32 mc_ui_handle_screen_bin(const void *node, const u8 *in, u32 n, u8 *out, u32 cap);
 
 #if defined(ARCH_ARM)
 extern u32 mc_ui_render(void *ui, void *node, u32 now_ms, u8 *fb);
@@ -264,6 +265,27 @@ int test_main(void) {
     mc_ui_render_last_band(1, 40, 40, t_surf + 12800);
     CHECK_EQ(t_fnv1a(t_surf, 25600), h_full, "tft_160x80_band_parity");
     t_pass("ui_5_surfaces_and_band_streaming_parity");
+
+#if defined(ARCH_XTENSA)
+    /* MCRS screen META and native-band requests resolve the board_config ID. */
+    const u8 meta[] = { MCRS_OPCODE, MCRS_SUB_SCREEN, 0 };
+    const u8 boards[] = { BOARD_HELTEC_V3, BOARD_HELTEC_V4, BOARD_T3S3, BOARD_HELTEC_PAPER };
+    for (u32 b = 0; b < sizeof(boards); b++) {
+        u32 paper = boards[b] == BOARD_HELTEC_PAPER;
+        t_node[NODE_OFF_BOARD_ID] = boards[b];
+        CHECK(mc_ui_handle_screen_bin(t_node, meta, sizeof(meta), t_fb2, sizeof(t_fb2)) >= 25u, "xt_screen_meta");
+        CHECK_EQ(t_fb2[9], paper ? 4u : 0u, "xt_screen_mode");
+        CHECK_EQ(rd_le16(t_fb2 + 10), paper ? 250u : 128u, "xt_screen_width");
+        CHECK_EQ(rd_le16(t_fb2 + 12), paper ? 122u : 64u, "xt_screen_height");
+    }
+    t_node[NODE_OFF_BOARD_ID] = BOARD_HELTEC_PAPER;
+    const u8 last_row[] = { MCRS_OPCODE, MCRS_SUB_SCREEN, 1, 0xff, 121, 1, 0, 0, 40 };
+    CHECK_EQ(mc_ui_handle_screen_bin(t_node, last_row, sizeof(last_row), t_fb2, sizeof(t_fb2)),
+             8u + 32u, "paper_last_row_stride");
+    CHECK(t_fb2[3] == 4u && t_fb2[4] == 121u && t_fb2[5] == 1u &&
+          t_fb2[6] == 32u && t_fb2[7] == 1u, "paper_last_row_header");
+    t_pass("xtensa_native_screen_geometry");
+#endif
 
     /* 7. Screen Auto 60s Timeout + Wake Without Advancing Page + Timed Manual Mode */
     reset_all();
