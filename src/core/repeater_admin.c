@@ -296,9 +296,12 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
     }
 
     u32 sender_ts = mc_rd_le32(&plain[0]);
-    if (sender_ts == 0u || sender_ts <= acl->last_ts) {
+    if (sender_ts == 0u || sender_ts < acl->last_ts) {
         return 1u; /* replay -> ignore */
     }
+    /* A retried frame (same timestamp) must still be ACKed, but its command must not be
+     * executed twice: meshcore-rs row 1625-1656 (F-DAQ-001). */
+    u32 is_retry        = (sender_ts == acl->last_ts) ? 1u : 0u;
     acl->last_ts        = sender_ts;
     node->last_admin_ts = sender_ts;
 
@@ -325,24 +328,26 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
         memcpy(out_ack_pkt->payload, digest, 4u);
     }
 
-    u8 reply[160];
-    g_rptr_cli_non_serial = 1u;
-    g_rptr_cli_sender_ts  = sender_ts;
-    u32 rlen = mc_repeater_cli(node, &plain[5], text_len, &reply[5], 135u);
-    g_rptr_cli_sender_ts  = 0u;
-    g_rptr_cli_non_serial = 0u;
+    if (is_retry == 0u) {
+        u8 reply[160];
+        g_rptr_cli_non_serial = 1u;
+        g_rptr_cli_sender_ts  = sender_ts;
+        u32 rlen = mc_repeater_cli(node, &plain[5], text_len, &reply[5], 135u);
+        g_rptr_cli_sender_ts  = 0u;
+        g_rptr_cli_non_serial = 0u;
 
-    if (rlen > 0u && out_reply_pkt) {
-        u32 rts = node->rtc_sec;
-        if (rts == sender_ts) rts++;
-        mc_wr_le32(&reply[0], rts);
-        reply[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
-        u8 r_plen = 0u;
-        u8 r_route = direct_or_flood_route(pkt, &r_plen);
-        send_encrypted_pkt(node, secret, acl->pub32[0],
-                           (u8)((MC_PT_TXT_MSG << MC_PH_TYPE_SHIFT) | r_route),
-                           reply, 5u + rlen, out_reply_pkt);
-        out_reply_pkt->path_len = r_plen;
+        if (rlen > 0u && out_reply_pkt) {
+            u32 rts = node->rtc_sec;
+            if (rts == sender_ts) rts++;
+            mc_wr_le32(&reply[0], rts);
+            reply[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+            u8 r_plen = 0u;
+            u8 r_route = direct_or_flood_route(pkt, &r_plen);
+            send_encrypted_pkt(node, secret, acl->pub32[0],
+                               (u8)((MC_PT_TXT_MSG << MC_PH_TYPE_SHIFT) | r_route),
+                               reply, 5u + rlen, out_reply_pkt);
+            out_reply_pkt->path_len = r_plen;
+        }
     }
     return 1u;
 }
