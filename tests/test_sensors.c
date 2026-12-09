@@ -107,7 +107,8 @@ typedef struct {
     u8  en_bmp_77;          /* 0x77 chip_id=0x58 */
     u8  en_shtc3;           /* 0x70 */
     u8  en_ina219;          /* 0x40 */
-    u8  ina226_addr;        /* 0 = off; 0x44 on ARM/Xtensa, 0x41 on RV32 */
+    u8  ina226_addr;        /* 0 = off */
+    u16 ina226_die;
     u8  sht4x_addr;         /* 0 = off; 0x44 or 0x45 */
     u8  sht3x_addr;         /* 0 = off; 0x44 or 0x45 */
     u8  en_ds3231;          /* 0x68 */
@@ -143,6 +144,7 @@ static SimI2cBus g_bus;
 
 static void sim_bus_reset(void) {
     memset(&g_bus, 0, sizeof(g_bus));
+    g_bus.ina226_die = 0x2261u;
     g_sim_delay_ms = 0;
 }
 
@@ -368,7 +370,7 @@ static u32 sim_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len)
     if (g_bus.ina226_addr && addr == g_bus.ina226_addr) {
         u8 reg = tx[0];
         if (rx_len < 2) return 1;
-        if (reg == 0xFF) { rx[0] = 0x22; rx[1] = 0x61; return 0; } /* DIE_ID */
+        if (reg == 0xFF) { rx[0] = (u8)(g_bus.ina226_die >> 8); rx[1] = (u8)g_bus.ina226_die; return 0; }
         if (reg == 0x00) { rx[0] = (u8)(g_bus.ina226_cfg >> 8); rx[1] = (u8)g_bus.ina226_cfg; return 0; }
         if (reg == 0x06) {
             u16 m = 0x0000u;
@@ -703,6 +705,30 @@ static void test_2_full_sensor_suite(void) {
     t_pass("sensors_full_8chip_probe_lpp_powerdown_rtc");
 }
 
+/* Both INA226 revisions also ACK INA219 configuration writes at 0x40. */
+static void test_ina226_at_40(void) {
+    for (u16 die = 0x2260u; die <= 0x2261u; die++) {
+        sim_bus_reset();
+        g_bus.ina226_addr = 0x40;
+        g_bus.ina226_die = die;
+        u8 scan[64];
+        u32 n = hal_sensors_format_scan(scan, sizeof(scan));
+        CHECK(t_strfind((const char *)scan, n, "INA226 0x40") >= 0, "scan_ina226_at_40");
+        CHECK(t_strfind((const char *)scan, n, "INA219") < 0, "no_false_ina219");
+        CHECK_EQ(g_bus.ina226_cal, 2097u, "ina226_cal_at_40");
+
+        u8 lpp[32];
+        u32 len = hal_sensors_poll_lpp(lpp, sizeof(lpp), 0);
+        LppSummary sum;
+        parse_lpp_strict(lpp, len, &sum, 0);
+        CHECK_EQ(sum.volt_cnt, 1u, "ina226_voltage_at_40");
+        CHECK_EQ(sum.curr_cnt, 1u, "ina226_current_at_40");
+        CHECK_EQ(sum.pow_cnt, 1u, "ina226_power_at_40");
+        CHECK_EQ(g_bus.ina226_cfg, 0x4520u, "ina226_power_down_at_40");
+    }
+    t_pass("ina226_discovery_and_telemetry_at_40");
+}
+
 /* ============================================================================
  * Test 3: Alternate Chips (BMP280-only @ 0x76, SHT3X @ 0x44) & DS3231 OSF Reject
  * ============================================================================ */
@@ -929,6 +955,7 @@ void test_main(void) {
     t_puts("=== I2C Sensor Drivers & Calibration Suite ===\n");
     test_1_empty_bus();
     test_2_full_sensor_suite();
+    test_ina226_at_40();
     test_3_bmp280_sht3x_and_osf_reject();
     test_4_fault_injection_and_bounds();
     test_5_repeater_cli_sensors();
