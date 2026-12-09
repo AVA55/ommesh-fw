@@ -926,14 +926,18 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             g_comp_gps_dirty    = 1u;
             return finish_ok(out_frame, &w);
         }
-        if (colon == 11u && k[0] == 'f' && k[6] == 'g') {
-            if (vn == 0u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
-            if (v[0] == '1' || (vn >= 2u && v[0] == 'o' && v[1] == 'n')) g_comp_fg_en = 1u;
-            else if (v[0] == '0' || (vn >= 2u && v[0] == 'o' && v[1] == 'f')) g_comp_fg_en = 0u;
+        if (mc_str_eq(k, colon, "flood_guard")) {
+            u8 enabled;
+            if (mc_str_eq(v, vn, "1") || mc_str_eq(v, vn, "on")) enabled = 1u;
+            else if (mc_str_eq(v, vn, "0") || mc_str_eq(v, vn, "off")) enabled = 0u;
             else return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            if (enabled != g_comp_fg_en) {
+                g_comp_fg_en = enabled;
+                g_cli_prefs.prefs_dirty = 1u;
+            }
             return finish_ok(out_frame, &w);
         }
-        if (colon == 9u && k[0] == 't' && k[4] == '_') {
+        if (mc_str_eq(k, colon, "time_sync")) {
             if (vn == 3u && v[0] == 'n' && v[1] == 'o' && v[2] == 'w') {
                 if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
                 if (mc_timesync_build_req && mc_timesync_build_req(node, &g_comp_tx_pkt)) {
@@ -942,11 +946,16 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                 }
                 return finish_ok(out_frame, &w);
             }
-            if (vn == 0u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
-            u32 tm = TIME_MODE_LISTEN;
-            if (v[0] == '0' || (vn == 3u && v[0] == 'o' && v[1] == 'f')) tm = TIME_MODE_OFF;
-            else if (v[0] == '2' || v[0] == 'a') tm = TIME_MODE_AUTO;
-            if (mc_timesync_set_mode) mc_timesync_set_mode(tm);
+            u32 tm;
+            if (mc_str_eq(v, vn, "0") || mc_str_eq(v, vn, "off")) tm = TIME_MODE_OFF;
+            else if (mc_str_eq(v, vn, "2") || mc_str_eq(v, vn, "auto")) tm = TIME_MODE_AUTO;
+            else if (mc_str_eq(v, vn, "1") || mc_str_eq(v, vn, "listen")) tm = TIME_MODE_LISTEN;
+            else return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            if (!mc_timesync_set_mode) return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
+            if (!mc_timesync_get_mode || mc_timesync_get_mode() != tm) {
+                mc_timesync_set_mode(tm);
+                g_cli_prefs.prefs_dirty = 1u;
+            }
             return finish_ok(out_frame, &w);
         }
         return finish_ok(out_frame, &w);

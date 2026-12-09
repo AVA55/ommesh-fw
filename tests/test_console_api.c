@@ -3616,6 +3616,7 @@ static void test_sec27_cli_prefs(void) {
         {"set cad off", "get cad", "> off"},
         {"set agc.reset.interval 12", "get agc.reset.interval", "> 12"},
         {"set rtpath on", "get rtpath", "> on"},
+        {"set path.hash.mode 2", "get path.hash.mode", "> 2"},
         {"set radio.rxgain off", "get radio.rxgain", "> off"},
     };
     memset(g_con_flash, 0xFF, sizeof(g_con_flash));
@@ -3631,6 +3632,10 @@ static void test_sec27_cli_prefs(void) {
         u32 n = comp_cmd(cases[i].get);
         expect_eq("CLI: set then immediate get", t_resp, n, cases[i].expected);
     }
+    comp_cmd("set radio 868.731,62.5,9,7");
+    expect_cond("CLI: live SF9 selects matching 16-symbol preamble",
+        t_node_c[NODE_OFF_RADIO + RCFG_OFF_SF] == 9u &&
+        t_node_c[NODE_OFF_RADIO + 12u] == 16u, "cli_live_preamble");
     u32 n = comp_cmd("get prefs.status");
     expect_eq("CLI: pending before safe flash flush", t_resp, n, "> pending");
     n = comp_cmd("prefs save");
@@ -3649,6 +3654,30 @@ static void test_sec27_cli_prefs(void) {
         expect_eq("CLI: get matches after cold reload", t_resp, n, cases[i].expected);
     }
     expect_cond("CLI: V4 FEM hardware flag cold-loaded off", g_fem_lna_en == 0u, "cli_fem_off");
+    expect_cond("CLI: persisted path width applied to packet flags",
+        ((t_node_c[NODE_OFF_FLAGS] & NODE_FLAG_HASH_MODE_MASK) >>
+        NODE_FLAG_HASH_MODE_SHIFT) == 2u, "cli_path_flags");
+    u8 cmd[32] = { CMD_SET_CUSTOM_VAR };
+    u8 reply[32];
+    comp_cmd("set flood.guard off");
+    comp_cmd("set time.sync listen");
+    mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1750u, &retry, NULL);
+    memcpy(cmd + 1u, "flood_guard:on", 14u);
+    u32 got = t20_comp_cmd(cmd, 15u, reply, sizeof(reply));
+    expect_cond("CLI: Native flood_guard queues save", got == 4u && reply[3] == 0u &&
+         mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1760u, &retry, NULL) == 1u, "native_flood_dirty");
+    memcpy(cmd + 1u, "time_sync:off", 13u);
+    got = t20_comp_cmd(cmd, 14u, reply, sizeof(reply));
+    expect_cond("CLI: Native time_sync queues save", got == 4u && reply[3] == 0u &&
+         mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1770u, &retry, NULL) == 1u, "native_time_dirty");
+    comp_cmd("set flood.guard off");
+    comp_cmd("set time.sync listen");
+    mc_cli_prefs_reset();
+    mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch);
+    n = comp_cmd("get flood.guard");
+    expect_eq("CLI: Native flood_guard cold load", t_resp, n, "> on");
+    n = comp_cmd("get time.sync");
+    expect_eq("CLI: Native time_sync cold load", t_resp, n, "> off");
     comp_cmd("set name Synthetic V4");
     expect_cond("CLI: identical name does not rewrite flash",
         mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1800u, &retry, NULL) == 0u, "cli_name_no_write");

@@ -314,7 +314,11 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             cp->fw_source_len = (u8)sl;
         } else if ((v = match_pfx(p, "hash_mode=")) != 0) {
             u32 hm = parse_scaled(v, 1u);
-            if (hm <= 2u) g_comp_hash_mode = (u8)hm;
+            if (hm <= 2u) {
+                g_comp_hash_mode = (u8)hm;
+                node->flags = (u16)((node->flags & (u16)~NODE_FLAG_HASH_MODE_MASK) |
+                                   ((u16)hm << NODE_FLAG_HASH_MODE_SHIFT));
+            }
         } else if ((v = match_pfx(p, "defs_nm=")) != 0) {
             copy_cstr_lim(v, g_comp_scope_name, 31u);
         } else if ((v = match_pfx(p, "defs_key=")) != 0) {

@@ -290,6 +290,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         node->radio.freq_hz = freq_hz;
         node->radio.bw_hz   = eff_bw;
         node->radio.sf      = (u8)sf;
+        if (is_comp) node->radio.preamble_len = (sf <= 8u) ? 32u : 16u;
         node->radio.cr      = (u8)cr;
         node->flags        |= NODE_FLAG_RADIO_DIRTY;
         cp->temp_radio_state = 0u;
