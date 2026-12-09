@@ -26,6 +26,7 @@ u8  mock_last_txp[4];
 u8  mock_last_cad[8];
 u32 mock_last_sync;
 u32 mock_cal_seen;
+u8  mock_xosc_trim[4];
 
 u32 mock_tx_len;
 u8  mock_tx_fifo[260];
@@ -52,6 +53,7 @@ void mock_hal_reset(void) {
     memset(mock_last_cad, 0, sizeof(mock_last_cad));
     mock_last_sync = 0;
     mock_cal_seen = 0;
+    memset(mock_xosc_trim, 0xFF, sizeof(mock_xosc_trim));
     mock_tx_len = 0;
     memset(mock_tx_fifo, 0, sizeof(mock_tx_fifo));
     mock_rx_len = 0;
@@ -150,6 +152,14 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         break;
     case LR2021_CMD_CALIB_FRONT_END:
         mock_cal_seen |= 2u;
+        break;
+    case LR2021_CMD_SET_XOSC_CP_TRIM:
+        if (len >= 5) {
+            mock_xosc_trim[0] = tx[2];
+            mock_xosc_trim[1] = tx[3];
+            mock_xosc_trim[2] = tx[4];
+            mock_xosc_trim[3] = 1u;
+        }
         break;
     case LR2021_CMD_SET_RF_FREQUENCY:
         if (len >= 6) memcpy(mock_last_freq, tx + 2, 4);

@@ -109,6 +109,12 @@ g_c6_last_bfl:
     .space 4
 g_c6_tx_stall:
     .space 4
+g_c6_mac:
+    .space 8
+g_c6_bssid:
+    .space 8
+g_c6_bssid_set:
+    .space 4
     .weak g_c6_ble_up
 
     .globl g_c6_wifi_up
@@ -155,6 +161,17 @@ hal_wifi_read_mac:
     .globl hal_wifi_set_bssid
     .type hal_wifi_set_bssid, @function
 hal_wifi_set_bssid:
+    /* Save BSSID for WMAC soft-reset recovery */
+    la      t4, g_c6_bssid
+    lbu     t1, 0(a0); sb t1, 0(t4)
+    lbu     t1, 1(a0); sb t1, 1(t4)
+    lbu     t1, 2(a0); sb t1, 2(t4)
+    lbu     t1, 3(a0); sb t1, 3(t4)
+    lbu     t1, 4(a0); sb t1, 4(t4)
+    lbu     t1, 5(a0); sb t1, 5(t4)
+    la      t4, g_c6_bssid_set
+    li      t1, 1
+    sw      t1, 0(t4)
     li      t0, C6_WMAC_BASE
     lbu     t1, 0(a0)
     lbu     t2, 1(a0); slli t2, t2, 8;  or t1, t1, t2
@@ -1177,7 +1194,14 @@ hal_wifi_wmac_init:
     li      t1, -1
     sw      t1, 0(t0)
 
-    /* Program WMAC MAC0 address (0x600A405C/+0x60) */
+    /* Program WMAC MAC0 address (0x600A405C/+0x60) and save for WMAC soft-reset recovery */
+    la      t4, g_c6_mac
+    lbu     t1, 0(a0); sb t1, 0(t4)
+    lbu     t1, 1(a0); sb t1, 1(t4)
+    lbu     t1, 2(a0); sb t1, 2(t4)
+    lbu     t1, 3(a0); sb t1, 3(t4)
+    lbu     t1, 4(a0); sb t1, 4(t4)
+    lbu     t1, 5(a0); sb t1, 5(t4)
     li      t0, C6_WMAC_BASE
     lbu     t1, 0(a0)
     lbu     t2, 1(a0); slli t2, t2, 8;  or t1, t1, t2
@@ -1467,35 +1491,29 @@ hal_wifi_tx_raw:
     lw      t1, 0(t0)
     addi    t1, t1, 1
     sw      t1, 0(t0)
-    li      t2, 3
+    li      t2, 2
     bltu    t1, t2, .Lc6t_err
     sw      zero, 0(t0)
-    /* Persistent TXQ0/BB freeze recovery: disarm TXQ0, clear WMAC IRQs, retune channel + restore BB/CCA */
-    lw      t2, 0(t5)
-    not     t4, t4
-    and     t2, t2, t4
-    sw      t2, 0(t5)
-    fence   iorw, iorw
-    li      t4, (C6_WMAC_BASE + C6_WMAC_INT_CLR)
-    li      t2, -1
-    sw      t2, 0(t4)
+    /* Persistent TXQ0/BB freeze recovery: full WMAC soft-reset + restore BSSID + retune channel/BB/CCA */
     addi    sp, sp, -16
     sw      ra, 12(sp); sw a0, 8(sp); sw a1, 4(sp)
-    la      t0, g_c6_wifi_ch
+    la      a0, g_c6_mac
+    call    hal_wifi_wmac_init
+    la      t0, g_c6_bssid_set
+    lw      t0, 0(t0)
+    beqz    t0, 1f
+    la      a0, g_c6_bssid
+    call    hal_wifi_set_bssid
+1:  la      t0, g_c6_wifi_ch
     lw      a0, 0(t0)
-    bnez    a0, 1f
+    bnez    a0, 2f
     li      a0, 1
-1:  call    hal_wifi_set_channel
+2:  call    hal_wifi_set_channel
     li      t0, ROM_C6_PBUS_WORKMODE;  jalr t0
     li      t0, ROM_C6_ENABLE_AGC;     jalr t0
     li      t0, ROM_C6_ENABLE_CCA;     jalr t0
     li      a0, 0; li a1, 0; li t0, 0x40001210; jalr t0
     li      t0, 0x600A0414; lw t1, 0(t0); ori t1, t1, 3; sw t1, 0(t0)
-    li      t0, C6_WMAC_BASE
-    lw      t1, C6_WMAC_RX_CTRL(t0)
-    li      t2, 0x80000001
-    or      t1, t1, t2
-    sw      t1, C6_WMAC_RX_CTRL(t0)
     lw      a1, 4(sp); lw a0, 8(sp); lw ra, 12(sp)
     addi    sp, sp, 16
     j       .Lc6t_copy

@@ -168,6 +168,15 @@ u32 lr2021_init(const RadioParams *cfg) {
     if (lr_cfg.flags & 0x02u) {
         u8 tcxo[5] = { 0x02u, 0u, 0u, 0u, 164u };
         if ((err = lr_write(LR2021_CMD_SET_TCXO_MODE, tcxo, 5u)) != 0u) return err;
+    } else {
+        /* Passive 32 MHz crystal (Core2021-HF: 10 pF XTAL + external 12 pF caps C1/C2):
+         * trim internal XTA/XTB foot capacitance to 0x02 (~12.2 pF vs ~21 pF reset default)
+         * so total CL lands dead-center (~0 ppm vs -18.4 ppm untrimmed), and enable relative
+         * intra-packet temperature compensation for long +22 dBm TX frames. */
+        u8 xosc[3] = { 0x02u, 0x02u, 0x00u };
+        if ((err = lr_write(LR2021_CMD_SET_XOSC_CP_TRIM, xosc, 3u)) != 0u) return err;
+        u8 tcomp = 0x01u; /* TEMP_COMP_RELATIVE */
+        if ((err = lr_write(LR2021_CMD_SET_TEMP_COMP_CFG, &tcomp, 1u)) != 0u) return err;
     }
 
     u8 fb = LR_FALLBACK_STBY_RC;
@@ -245,6 +254,8 @@ u32 lr2021_set_rx(void) {
     hal_radio_fem_mode(1u);
     u32 err = lr_standby();
     if (err != 0u) return err;
+    /* Clear RX FIFO in STDBY so stale bytes from prior/partial frames never desync READ_RX_FIFO */
+    if ((err = lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u)) != 0u) return err;
 
     u8 rxp[2] = { 0x00u, (lr_cfg.flags & 0x01u) ? LR_RX_BOOST_LEVEL : 0u };
     if ((err = lr_write(LR2021_CMD_SET_RX_PATH, rxp, 2u)) != 0u) return err;
@@ -262,6 +273,7 @@ u32 lr2021_tx(const u8 *buf, u32 len) {
     if (!buf || len == 0u || len > 255u) return 3u;
     u32 err = lr_standby();
     if (err != 0u) return err;
+    if ((err = lr_write(LR2021_CMD_CLEAR_TX_FIFO, 0, 0u)) != 0u) return err;
 
     hal_radio_fem_mode(2u);
     if ((err = lr_set_pkt_params((u8)len)) != 0u) return err;
@@ -297,7 +309,6 @@ i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
     if ((irq & LR_IRQ_RX_DONE) == 0u) {
         if (irq & LR_IRQ_CRC_ERROR) {
             lr_clear_irq(0xFFFFFFFFu);
-            lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u);
             lr2021_set_rx();
             return -1;
         }
@@ -314,14 +325,12 @@ i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
 
     if ((irq & (LR_IRQ_CRC_ERROR | LR_IRQ_HDR_CRC_ERR)) || !(irq & LR_IRQ_HEADER_VALID)) {
         lr_clear_irq(0xFFFFFFFFu);
-        lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u);
         lr2021_set_rx();
         return -1;
     }
 
     u8 len2[2] = { 0u, 0u };
     if (lr_read(LR2021_CMD_GET_RX_PKT_LENGTH, 0, 0u, len2, 2u) != 0u) {
-        lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u);
         lr2021_set_rx();
         return -1;
     }
@@ -330,7 +339,6 @@ i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
     if (pkt_len > max_len) pkt_len = max_len;
 
     if (lr_wait_busy(50u) != 0u) {
-        lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u);
         lr2021_set_rx();
         return -1;
     }
@@ -342,7 +350,6 @@ i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
     u8 st[6] = { 0 };
     if (lr_read(LR2021_CMD_GET_LORA_PKT_STATUS, 0, 0u, st, 6u) == 0u) {
         if ((st[0] & 0x10u) == 0u) {
-            lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u);
             lr2021_set_rx();
             return -1;
         }
@@ -350,7 +357,6 @@ i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
         if (out_rssi) *out_rssi = st[3];
     }
 
-    lr_write(LR2021_CMD_CLEAR_RX_FIFO, 0, 0u);
     lr2021_set_rx();
     return (i32)pkt_len;
 }

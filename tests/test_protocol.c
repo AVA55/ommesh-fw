@@ -27,7 +27,7 @@ extern void mock_hal_reset(void);
 extern void mock_hal_inject_rx(const u8 *data, u32 len, i8 snr, u8 rssi, u32 irq);
 extern void mock_hal_set_cad_irq(u32 irq_val);
 extern u32  mock_cmd_count, mock_reset_count, mock_cal_seen, mock_tx_len, mock_last_sync, mock_rx_has_crc;
-extern u8   mock_tx_fifo[260];
+extern u8   mock_tx_fifo[260], mock_xosc_trim[4];
 extern u32  lr2021_init(const void *cfg);
 extern u32  lr2021_tx(const u8 *buf, u32 len);
 extern i32  lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
@@ -236,9 +236,13 @@ int test_main(void) {
     /* 11. Radio Driver (SX1262 on ARM/Xtensa, LR2021 on RV32) via Mock HAL */
 #if defined(ARCH_RV32)
     mock_hal_reset();
+    g_node[NODE_OFF_RADIO + RCFG_OFF_FLAGS] = 0x01u; /* XTAL mode (no TCXO) */
     CHECK_EQ(lr2021_init(g_node + NODE_OFF_RADIO), 0, "lr2021_init");
     CHECK(mock_reset_count >= 1, "lr2021_reset_called");
     CHECK_EQ(mock_cal_seen, 3, "lr2021_cal_and_fe");
+    CHECK_EQ(mock_xosc_trim[3], 1, "lr2021_xosc_trim_sent");
+    CHECK_EQ(mock_xosc_trim[0], 0x02, "lr2021_xosc_trim_xta");
+    CHECK_EQ(mock_xosc_trim[1], 0x02, "lr2021_xosc_trim_xtb");
     CHECK_EQ(mock_last_sync, 0x12, "lr2021_syncword");
 
     const u8 tx_msg[] = { 0x09, 0x00, 'L', 'R', '2', '0', '2', '1' };
