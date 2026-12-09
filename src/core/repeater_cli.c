@@ -634,7 +634,8 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "time ")) != 0u) {
         i32 secs_i = 0;
-        if (!parse_i32_prefix(cmd + pfx, cmd_len - pfx, &secs_i)) {
+        /* V-B-011/F-REPCLI-008: a negative value must not wrap into a huge u32 RTC. */
+        if (!parse_i32_prefix(cmd + pfx, cmd_len - pfx, &secs_i) || secs_i < 0) {
             mc_buf_puts(resp, cap, &pos, "(ERR: clock cannot go backwards)");
             return pos;
         }

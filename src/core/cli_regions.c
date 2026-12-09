@@ -308,7 +308,12 @@ u32 mc_cli_region_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
 
     if (mc_str_eq(p[1], pl[1], "load")) {
         rmap_init_state(&g_rmap_tmp);
+        /* F-REPCLI-009: mirror meshcore-rs RegionMap::cleared() — keep the id counter and
+         * the default/home settings; only the region list is rebuilt by the load lines. */
         g_rmap_tmp.slots[0].flags = g_rmap.slots[0].flags;
+        g_rmap_tmp.next_id        = g_rmap.next_id;
+        g_rmap_tmp.home_id        = g_rmap.home_id;
+        g_rmap_tmp.default_id     = g_rmap.default_id;
         memset(g_rmap_stack, 0, sizeof(g_rmap_stack));
         memset(g_rmap_stack_valid, 0, sizeof(g_rmap_stack_valid));
         g_rmap_stack[0]       = 0u;
