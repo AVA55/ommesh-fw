@@ -30,6 +30,8 @@ extern u32  mc_storage_save_pair_safe(const void *ops, u32 a0, u32 a1, const u8 
 extern u32  mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64);
 extern u32  mc_gps_parse_nmea(void *g, const u8 *line, u32 len, u32 now_ms);
 extern u32  mc_gps_get_fresh_utc(const void *g, u32 now_ms);
+extern u32  mc_gps_utc_guard(u32 utc, u32 rtc_now, u32 clock_state);
+extern u32  mc_timesync_get_clock_state(void) __attribute__((weak));
 extern u32  mc_timesync_poll(const NodeState *node, Packet *out_pkt);
 extern u32  mc_fwstate_boot_trial(void *st);
 extern void mc_fwstate_confirm(void *st);
@@ -2057,7 +2059,8 @@ void app_main(void) {
             }
             if (g_ui_gps_valid != 0xFFu) {
                 u32 utc = mc_gps_get_fresh_utc(g_gps_st, now_ms);
-                if (utc != 0u) {
+                u32 trust = mc_timesync_get_clock_state ? mc_timesync_get_clock_state() : TIME_CLOCK_UNKNOWN;
+                if (utc != 0u && mc_gps_utc_guard(utc, g_node_state.rtc_sec, trust) != 0u) {
                     g_ui_gps_valid = 1u;
                     g_node_state.rtc_sec = utc;
                     mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
