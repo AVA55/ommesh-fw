@@ -42,7 +42,9 @@ def main():
     content = "\n".join(lines) + "\n"
     for out in OUT_FILES:
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(content, encoding="utf-8")
+        # Explicit LF: the generated headers are committed and must not churn between
+        # Windows (os.linesep) and Unix checkouts.
+        out.write_text(content, encoding="utf-8", newline="\n")
         print(f"[OK] Generated {out} ({len(seen)} constants)")
 
 
