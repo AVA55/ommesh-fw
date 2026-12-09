@@ -1831,6 +1831,29 @@ static void test_sec17_persistence(void) {
     n = comp_cmd("get fw.channel");         expect_eq("persist: comp fw.channel", t_resp, n, "> dev");
     n = comp_cmd("get fw.server");          expect_eq("persist: comp fw.server", t_resp, n, "> comp.ota");
 
+    /* Companion: Rust prefs, old C prefs, and mixed records import safely. */
+    static const struct { const char *text; u8 policy; } loc_cases[] = {
+        { "adv_loc=2\n", ADVERT_LOC_PREFS },
+        { "advert_loc_policy=1\n", ADVERT_LOC_SHARE },
+        { "advert_loc_policy=2\n", ADVERT_LOC_NONE }, /* old C implicit default */
+        { "adv_loc=0\nadvert_loc_policy=1\n", ADVERT_LOC_NONE },
+        { "advert_loc_policy=0\nadv_loc=2\n", ADVERT_LOC_NONE },
+        { "adv_loc=1oops\n", ADVERT_LOC_NONE },
+        { "name=NoLocationPreference\n", ADVERT_LOC_NONE },
+    };
+    for (u32 j = 0u; j < sizeof(loc_cases)/sizeof(loc_cases[0]); j++) {
+        const char *p = loc_cases[j].text;
+        mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u, (const u8 *)p, (u32)strlen(p));
+        mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch);
+        expect_cond("persist: comp location import", t_node_c[NODE_OFF_ADVERT_LOC_POLICY] == loc_cases[j].policy, p);
+    }
+    comp_cmd("set advert.loc prefs");
+    mc_companion_save_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch);
+    t_node_c[NODE_OFF_ADVERT_LOC_POLICY] = ADVERT_LOC_NONE;
+    mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch);
+    expect_cond("persist: explicit comp prefs policy survives restart",
+                t_node_c[NODE_OFF_ADVERT_LOC_POLICY] == ADVERT_LOC_PREFS, "prefs");
+
     /* --- 17C. Companion 350 contacts MCLG flash save -> reboot -> load --- */
     memset(g_con_flash, 0xFF, sizeof(g_con_flash));
     init_nodes();
@@ -2850,6 +2873,20 @@ static void test_sec21_issues_25_30(void) {
     g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     g_t19_cad_calls = 0u; g_t19_cad_busy_left = 2u;
     g_t21_tx_cap_cnt = 0u;
+
+    /* A delayed self-advert prepared before opting out must not reach radio_tx. */
+    comp_cmd("set advert.loc share");
+    const u8 self_adv[] = { CMD_SEND_SELF_ADVERT, 1u };
+    t20_comp_cmd(self_adv, sizeof(self_adv), frame_out, sizeof(frame_out));
+    expect_cond("privacy: self-advert enqueued while opted in",
+                mc_comp_txq_capture_pending(g_comp_txq, t_node_c, g_comp_tx_pkt) == 1u, "queued");
+    const u8 phone_none[] = { CMD_SET_OTHER_PARAMS, 0u, 0u, ADVERT_LOC_NONE };
+    t20_comp_cmd(phone_none, sizeof(phone_none), frame_out, sizeof(frame_out));
+    expect_cond("privacy: phone opt-out suppresses already queued own location",
+                mc_comp_txq_poll(g_comp_txq, t_node_c, 990u, t_duty, &ops21, g_comp_tx_pkt) == 0u &&
+                g_t19_cad_calls == 0u && g_t21_tx_cap_cnt == 0u, "never_sent");
+    n = comp_cmd("get advert.loc");
+    expect_eq("privacy: CLI sees phone opt-out", t_resp, n, "> none");
 
     /* DM #1 (shorter text) -> deferred by busy CAD */
     u8 dm[48];

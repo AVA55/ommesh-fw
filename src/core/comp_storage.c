@@ -112,7 +112,14 @@ static void copy_cstr_lim(const char *src, u8 *dst, u32 max_chars) {
     dst[i] = 0u;
 }
 
+/* Only the exact stored enum is a consent to advertise location. */
+static u8 parse_advert_loc(const char *v) {
+    if ((v[0] == '1' || v[0] == '2') && v[1] == '\0') return (u8)(v[0] - '0');
+    return ADVERT_LOC_NONE;
+}
+
 static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
+    u8 rust_loc = 0xffu, old_loc = ADVERT_LOC_NONE, force_none = 0u;
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
 #if defined(ARCH_ARM)
@@ -255,9 +262,12 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 adc_format |= ADC_SEEN;
 #endif
             }
+        } else if ((v = match_pfx(p, "adv_loc=")) != 0) {
+            rust_loc = parse_advert_loc(v);
+            if (rust_loc == ADVERT_LOC_NONE) force_none = 1u;
         } else if ((v = match_pfx(p, "advert_loc_policy=")) != 0) {
-            u32 ap = parse_scaled(v, 1u);
-            if (ap <= 2u) node->advert_loc_policy = (u8)ap;
+            old_loc = parse_advert_loc(v);
+            if (old_loc == ADVERT_LOC_NONE) force_none = 1u;
         } else if ((v = match_pfx(p, "wifi_ssid=")) != 0) {
             copy_cstr_lim(v, g_rptr_wifi_ssid, 32u);
         } else if ((v = match_pfx(p, "wifi_pwd=")) != 0) {
@@ -350,6 +360,11 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             node->adc_mult_x1000 = 0u;
     }
 #endif
+    /* Legacy C wrote PREFS even without user opt-in. SHARE was explicit.
+     * If records disagree, never override an explicit opt-out. */
+    node->advert_loc_policy = force_none ? ADVERT_LOC_NONE
+                            : rust_loc != 0xffu ? rust_loc
+                            : old_loc == ADVERT_LOC_SHARE ? ADVERT_LOC_SHARE : ADVERT_LOC_NONE;
 }
 
 static void load_clock_journal(NodeState *node, const FlashOps *fl, u32 addr0, u8 *scratch_4k) {
@@ -962,6 +977,8 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_puts(scratch_4k, cap, &pos, "ui_show_clock="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_ui_show_clock ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "screen="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_screen_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "adc_mult="); mc_cli_put_fixed(scratch_4k, cap, &pos, node->adc_mult_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    /* Write both aliases so Rust and previous C versions retain opt-outs. */
+    mc_buf_puts(scratch_4k, cap, &pos, "adv_loc="); mc_buf_put_u32(scratch_4k, cap, &pos, node->advert_loc_policy); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "advert_loc_policy="); mc_buf_put_u32(scratch_4k, cap, &pos, node->advert_loc_policy); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     if (g_comp_scope_name[0]) {
         mc_buf_puts(scratch_4k, cap, &pos, "defs_nm=");

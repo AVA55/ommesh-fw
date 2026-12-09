@@ -411,7 +411,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         cmp_put32(&w, (u32)node->lat_udeg);
         cmp_put32(&w, (u32)node->lon_udeg);
         cmp_put8(&w, g_comp_multi_acks);
-        cmp_put8(&w, g_comp_loc_policy);
+        cmp_put8(&w, node->advert_loc_policy);
         cmp_put8(&w, g_comp_telem_modes);
         cmp_put8(&w, g_comp_manual_add);
         cmp_put32(&w, mc_udiv32(node->radio.freq_hz, 1000u));
@@ -927,9 +927,14 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
 
     case CMD_SET_OTHER_PARAMS:
         if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if (plen >= 4u && in[3] > ADVERT_LOC_PREFS)
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         g_comp_manual_add = in[1] & 1u;
         if (plen >= 3u) g_comp_telem_modes = in[2];
-        if (plen >= 4u) g_comp_loc_policy  = in[3];
+        if (plen >= 4u) {
+            node->advert_loc_policy = in[3];
+            g_cli_prefs.prefs_dirty = 1u;
+        }
         if (plen >= 5u) g_comp_multi_acks  = in[4] & 1u;
         return finish_ok(out_frame, &w);
 

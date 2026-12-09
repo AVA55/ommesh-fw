@@ -58,7 +58,6 @@ u8           g_comp_gps_en       = 1u;
 u8           g_comp_screen_mode  = 0u;
 u8           g_comp_autoadd_hops = 64u;
 u8           g_comp_screen_dirty;
-u8           g_comp_loc_policy;
 u8           g_comp_multi_acks;
 u8           g_comp_fg_en;
 u8           g_comp_fw_auto;

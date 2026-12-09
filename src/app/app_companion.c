@@ -1579,7 +1579,7 @@ static u32 arm_trial_sector(u8 board_id) {
 
 static void comp_boot_init(void) {
     memset(&g_node_state, 0, sizeof(g_node_state));
-    g_node_state.advert_loc_policy = ADVERT_LOC_PREFS; /* meshcore-rs default */
+    g_node_state.advert_loc_policy = ADVERT_LOC_NONE; /* Companion location is opt-in. */
 
     u8 bid = board_config[BCFG_BOARD_ID];
     g_node_state.board_id = bid;
@@ -1797,7 +1797,7 @@ static void comp_esp_start_ble(void) {
 
 static void comp_boot_init(void) {
     memset(&g_node_state, 0, sizeof(g_node_state));
-    g_node_state.advert_loc_policy = ADVERT_LOC_PREFS; /* meshcore-rs default */
+    g_node_state.advert_loc_policy = ADVERT_LOC_NONE; /* Companion location is opt-in. */
 
 #if defined(ARCH_RV32)
     comp_strlcpy(g_node_state.node_name, "XIAO-C6-Comp", sizeof(g_node_state.node_name));
