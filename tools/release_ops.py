@@ -396,6 +396,22 @@ def cmd_promote(args: argparse.Namespace) -> int:
             raise ValueError(f"Invalid stable version: '{stable_version}'")
         stable_tag = stable_version if re.match(r"^[SR]?\d+$", stable_version) else f"v{stable_version}-r{counter}"
 
+        # Define completeness from the board matrix, not from either manifest:
+        # both omit factory files that were absent when they were generated.
+        expected_promoted: set[tuple[str, str]] = set()
+        missing_factory = []
+        for board, cfg in toolchain.BOARDS.items():
+            bname = package_release.OTA_SIGN_BOARDS[board]
+            factory_suffix = ".uf2" if cfg["pkg"] == "uf2" else "-merged.bin"
+            for role in cfg["roles"]:
+                expected_promoted.add((bname, role))
+                stem = f"{bname}-{role}"
+                for name in (stem + ".bin", stem + factory_suffix):
+                    if not (dev_dir / name).is_file():
+                        missing_factory.append(name)
+        if missing_factory:
+            raise RuntimeError("Missing required factory images in dev release: " + ", ".join(sorted(missing_factory)))
+
         # Re-sign every .mcfw for channel=stable with the exact same image bytes & counter
         staged: list[Path] = []
         root_txt_path = out_dir / "root.txt"
@@ -436,11 +452,6 @@ def cmd_promote(args: argparse.Namespace) -> int:
 
         # Every release target (18 = all (board, role) pairs) must be present: a partial dev
         # release must not silently become a partial stable release.
-        expected_promoted = {
-            (package_release.OTA_SIGN_BOARDS[board], role)
-            for board, cfg in toolchain.BOARDS.items()
-            for role in cfg["roles"]
-        }
         if set(promoted_map) != expected_promoted:
             missing = sorted(expected_promoted - set(promoted_map))
             extra = sorted(set(promoted_map) - expected_promoted)

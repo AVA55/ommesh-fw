@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Unit & wire-parity tests for tools/ota_sign.py."""
+"""Signing, wire parity, and signed release-promotion tests."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -12,6 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import ota_sign  # noqa: E402
+import package_release  # noqa: E402
+import toolchain  # noqa: E402
 
 
 class OtaSignTests(unittest.TestCase):
@@ -139,6 +142,56 @@ class OtaSignTests(unittest.TestCase):
             self.assertEqual(p_env.manifest.channel, "stable")
             self.assertEqual(p_env.manifest.version, "2")
             self.assertEqual(p_env.manifest.counter, 11)
+
+    def test_promote_requires_factory_images_for_every_target(self):
+        # A partial dev manifest can omit the same file that disappeared from the
+        # release. The board registry, not the input manifest, defines the minimum.
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            dev, out = d / "dev", d / "stable"
+            dev.mkdir()
+            (dev / "manifest.json").write_text('{"channel":"dev"}', encoding="utf-8")
+            key = d / "test.key"
+            key.write_text(os.urandom(32).hex(), encoding="ascii")
+            sign = [sys.executable, str(ROOT / "tools" / "ota_sign.py")]
+            expected = {}
+            for board, cfg in toolchain.BOARDS.items():
+                ota = package_release.OTA_SIGN_BOARDS[board]
+                for role in cfg["roles"]:
+                    stem = f"{ota}-{role}"
+                    app = dev / f"{stem}.bin"
+                    app.write_bytes(stem.encode("ascii"))
+                    name = f"{stem}.uf2" if cfg["pkg"] == "uf2" else f"{stem}-merged.bin"
+                    (dev / name).write_bytes(b"factory fixture")
+                    expected[(ota, role)] = {app.name, name}
+                    bundle = dev / f"{stem}.mcfw"
+                    subprocess.run([*sign, "bundle", str(app), "--board", ota, "--role", role,
+                                    "--counter", "1", "--version", "D1", "--channel", "dev",
+                                    "-o", str(bundle)], check=True, capture_output=True)
+                    subprocess.run([*sign, "sign", str(bundle), "--key", str(key)], check=True, capture_output=True)
+
+            promote = [sys.executable, str(ROOT / "tools" / "release_ops.py"), "promote",
+                       "--tag", "D1", "--local-dev-dir", str(dev), "--root-key", str(key),
+                       "--allow-any-root", "--out", str(out)]
+            for name in ("heltec-t096-companion.uf2", "xiao-c6-repeater-merged.bin", "promicro-companion.bin"):
+                with self.subTest(missing=name):
+                    p = dev / name
+                    saved = p.read_bytes()
+                    p.unlink()
+                    try:
+                        result = subprocess.run(promote, capture_output=True, text=True)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(name, result.stderr)
+                        self.assertFalse((out / "manifest.json").exists())
+                    finally:
+                        p.write_bytes(saved)
+
+            subprocess.run(promote, check=True, capture_output=True)
+            stable = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            actual = {(t["board"], t["role"]): {r["file"] for k, r in t["files"].items() if k != "mcfw"}
+                      for t in stable["targets"]}
+            self.assertEqual(stable["channel"], "stable")
+            self.assertEqual(actual, expected)
 
 
 if __name__ == "__main__":
