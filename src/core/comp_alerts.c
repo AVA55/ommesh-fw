@@ -16,15 +16,19 @@ static u32 repeat_at;
 static struct {
     u32 start;
 #ifdef MC_ALERT_TINY
-    u32 tiny_at; /* independent timestamp when D45 is still playing */
+    u32 tiny_at; /* independent timestamp when external LED is still playing */
+#if !MC_ALERT_HW_SEQ
+    u8 tiny_phase;
+#endif
 #endif
     u8 led, tone, count, last_edge;
 } seq;
 
 static int valid(const u8 *p) {
     u16 from = mc_rd_le16(p + 3), to = mc_rd_le16(p + 5);
-    return p[0] <= MC_ALERT_MAX_LAYOUT && p[1] <= 2u && p[2] <= 2u &&
-           ((from == 0xffffu && to == 0xffffu) || (from < 1440u && to < 1440u && from != to));
+    if (p[0] > MC_ALERT_MAX_LAYOUT || p[1] > 2u || p[2] > 2u) return 0;
+    if (p[1] && !(MC_ALERT_OUTPUTS & (1u << p[1]))) return 0;
+    return (from == 0xffffu && to == 0xffffu) || (from < 1440u && to < 1440u && from != to);
 }
 
 void mc_alert_store_native(u8 yes) {
@@ -102,15 +106,40 @@ void mc_alert_silence(void) {
 
 #ifdef MC_ALERT_TINY
 
-/* PWM2 sets the three fixed 500ms slots. Wait only for cleanup, never
- * for the physical LED edges. The 2s bound is for a failed peripheral. */
-#define EXT_DONE_MS 1502u
-#define EXT_FAILSAFE_MS 2000u
+#if !MC_ALERT_HW_SEQ
+/* Software-sequenced Tiny motif (55 ms @ 3000 Hz, 45 ms gap, 75 ms @ 3367 Hz)
+ * for ESP32-S3 and ESP32-C6 LEDC hardware PWM. */
+static void sw_tiny_tick(u32 now) {
+    if (!seq.tone || seq.count != 1u) return;
+    u32 ran = now - seq.tiny_at;
+    u8 phase = (ran < 55u) ? 0u : (ran < 100u) ? 1u : (ran < 175u) ? 2u : 3u;
+    if (phase == seq.tiny_phase) return;
+    seq.tiny_phase = phase;
+    if (phase == 0u)      mc_alert_board_freq(seq.tone, 3000u);
+    else if (phase == 2u) mc_alert_board_freq(seq.tone, 3367u);
+    else                  mc_alert_board_tone(0u, 0u);
+}
+
+static u32 sw_tiny_wait(u32 now) {
+    if (!seq.tone || seq.count != 1u) return 0u;
+    u32 ran = now - seq.tiny_at;
+    if (ran < 55u)  return 55u - ran;
+    if (ran < 100u) return 100u - ran;
+    if (ran < 175u) return 175u - ran;
+    return 0u;
+}
+#endif
+
+#ifdef MC_ALERT_EXT_LED
 static u32 ext_tiny_left(u32 now) {
     u32 ran = now - seq.tiny_at;
     return seq.tone && seq.count == 1u && ran < 175u ? 175u - ran : 0u;
 }
-
+#if MC_ALERT_HW_SEQ
+/* PWM2 sets the three fixed 500ms slots. Wait only for cleanup, never
+ * for the physical LED edges. The 2s bound is for a failed peripheral. */
+#define EXT_DONE_MS 1502u
+#define EXT_FAILSAFE_MS 2000u
 static void ext_tick(u32 elapsed) {
     u32 tone_end = seq.tone && seq.count > 1u ? (2u * seq.count - 1u) * 100u : 0u;
     if (ext_led && (elapsed >= EXT_FAILSAFE_MS || mc_alert_board_ext_stopped())) alert_light(0u);
@@ -119,11 +148,11 @@ static void ext_tick(u32 elapsed) {
         return;
     }
     if (!seq.tone || seq.count == 1u) return; /* Tiny also runs independently of CPU. */
-    u8 edge = elapsed >= tone_end ? 255u : (u8)(elapsed / 100u);
+    u8 edge = elapsed >= tone_end ? 255u : (u8)mc_udiv32(elapsed, 100u);
     if (edge == seq.last_edge) return;
     seq.last_edge = edge;
     u8 tone = edge == 255u || (edge & 1u) ? 0u : seq.tone;
-    mc_alert_board_tone(tone, tone ? 100u - elapsed % 100u : 0u);
+    mc_alert_board_tone(tone, tone ? 100u - mc_umod32(elapsed, 100u) : 0u);
 }
 
 static u32 ext_wait(u32 elapsed) {
@@ -139,13 +168,51 @@ static u32 ext_wait(u32 elapsed) {
         wait = ext_tiny_left(seq.start + elapsed);
     } else {
         u32 limit = (2u * seq.count - 1u) * 100u;
-        u8 edge = elapsed >= limit ? 255u : (u8)(elapsed / 100u);
+        u8 edge = elapsed >= limit ? 255u : (u8)mc_udiv32(elapsed, 100u);
         if (edge != seq.last_edge) return 1u;
-        if (edge != 255u) wait = 100u - elapsed % 100u;
+        if (edge != 255u) wait = 100u - mc_umod32(elapsed, 100u);
     }
     if (!led) return wait ? wait : 1u;
     return !wait || led < wait ? led : wait;
 }
+#else /* !MC_ALERT_HW_SEQ: software-timed 500/500/500 ms external LED + LEDC tone */
+static void ext_tick(u32 elapsed) {
+    u32 now = seq.start + elapsed;
+    u32 tone_end = seq.tone && seq.count > 1u ? (2u * seq.count - 1u) * 100u : 0u;
+    u8 led_on = (u8)((elapsed < 500u) || (elapsed >= 1000u && elapsed < 1500u));
+    alert_light(led_on);
+    if (seq.tone && seq.count == 1u) sw_tiny_tick(now);
+    if (elapsed >= 1500u && !ext_tiny_left(now) && elapsed >= tone_end) {
+        mc_alert_silence();
+        return;
+    }
+    if (!seq.tone || seq.count == 1u) return;
+    u8 edge = elapsed >= tone_end ? 255u : (u8)mc_udiv32(elapsed, 100u);
+    if (edge == seq.last_edge) return;
+    seq.last_edge = edge;
+    u8 tone = edge == 255u || (edge & 1u) ? 0u : seq.tone;
+    mc_alert_board_tone(tone, tone ? 100u - mc_umod32(elapsed, 100u) : 0u);
+}
+
+static u32 ext_wait(u32 elapsed) {
+    u32 led = (elapsed < 500u) ? (500u - elapsed)
+            : (elapsed < 1000u) ? (1000u - elapsed)
+            : (elapsed < 1500u) ? (1500u - elapsed) : 0u;
+    if (!seq.tone) return led ? led : 1u;
+    u32 wait = 0u;
+    if (seq.count == 1u) {
+        wait = sw_tiny_wait(seq.start + elapsed);
+    } else {
+        u32 limit = (2u * seq.count - 1u) * 100u;
+        u8 edge = elapsed >= limit ? 255u : (u8)mc_udiv32(elapsed, 100u);
+        if (edge != seq.last_edge) return 1u;
+        if (edge != 255u) wait = 100u - mc_umod32(elapsed, 100u);
+    }
+    if (!led) return wait ? wait : 1u;
+    return !wait || led < wait ? led : wait;
+}
+#endif
+#endif /* MC_ALERT_EXT_LED */
 
 #endif
 
@@ -156,36 +223,47 @@ void mc_alert_tick(u32 now) {
 #endif
     u32 elapsed = now - seq.start; /* unsigned: milliseconds wrap */
 #ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_EXT_LED
     if (seq.led == 2u) { ext_tick(elapsed); return; }
+#endif
     if (seq.count == 1u && seq.tone) {
-        /* PWM1 sequences both notes autonomously; service only the LED
-         * and final peripheral detachment here. */
+#if !MC_ALERT_HW_SEQ
+        sw_tiny_tick(now);
+#endif
         if (elapsed >= 175u) { mc_alert_silence(); return; }
         alert_light((u8)(seq.led && elapsed < 100u));
         return;
     }
 #endif
     if (elapsed >= (2u * seq.count - 1u) * 100u) { mc_alert_silence(); return; }
-    u8 edge = (u8)(elapsed / 100u);
+    u8 edge = (u8)mc_udiv32(elapsed, 100u);
     if (edge == seq.last_edge) return;
     seq.last_edge = edge;
     u8 on = (u8)((edge & 1u) == 0u);
     alert_light((u8)(seq.led && on));
-    if (seq.tone) mc_alert_board_tone(on ? seq.tone : 0u, 100u - elapsed % 100u);
+    if (seq.tone) mc_alert_board_tone(on ? seq.tone : 0u, 100u - mc_umod32(elapsed, 100u));
 }
 
 u32 mc_alert_wait(u32 now) {
     if (!seq.count) return 0u;
     u32 elapsed = now - seq.start;
 #ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_EXT_LED
     if (seq.led == 2u) return ext_wait(elapsed);
+#endif
     if (seq.count == 1u && seq.tone) {
         if (elapsed >= 175u) return 1u;
+#if !MC_ALERT_HW_SEQ
+        u32 tw = sw_tiny_wait(now);
+        u32 lw = (seq.led && elapsed < 100u) ? (100u - elapsed) : (175u - elapsed);
+        return (tw && tw < lw) ? tw : lw;
+#else
         return seq.led && elapsed < 100u ? 100u - elapsed : 175u - elapsed;
+#endif
     }
 #endif
-    if (elapsed >= (2u * seq.count - 1u) * 100u || elapsed / 100u != seq.last_edge) return 1u;
-    return 100u - elapsed % 100u;
+    if (elapsed >= (2u * seq.count - 1u) * 100u || mc_udiv32(elapsed, 100u) != seq.last_edge) return 1u;
+    return 100u - mc_umod32(elapsed, 100u);
 }
 
 #ifdef MC_ALERT_TINY
@@ -228,8 +306,14 @@ static void start(u32 now, const u8 *p, u8 allow_tone) {
     seq.count = (u8)(1u + p[2]); seq.last_edge = 255u;
 #ifdef MC_ALERT_TINY
     seq.tiny_at = now;
+#if !MC_ALERT_HW_SEQ
+    seq.tiny_phase = 255u;
+#else
     if (seq.tone && seq.count == 1u) mc_alert_board_tiny_start(seq.tone);
+#endif
+#ifdef MC_ALERT_EXT_LED
     if (seq.led == 2u) alert_light(1u);
+#endif
 #endif
     mc_alert_tick(now);
 }
@@ -243,10 +327,10 @@ static u8 sound_allowed(const NodeState *node, const u8 *p) {
         u32 state = clock_state ? clock_state() : TIME_CLOCK_UNKNOWN;
         if (state == TIME_CLOCK_APPROX || state == TIME_CLOCK_TRUSTED) {
             /* Reduce UTC first so signed offset works at either end of u32 time. */
-            i32 local = (i32)(node->rtc_sec % 86400u) + ((i32)node->tz_quarter_hrs * 900);
+            i32 local = (i32)mc_umod32(node->rtc_sec, 86400u) + ((i32)node->tz_quarter_hrs * 900);
             if (local < 0) local += 86400;
             if (local >= 86400) local -= 86400;
-            u32 m = (u32)local / 60u;
+            u32 m = mc_udiv32((u32)local, 60u);
             sound = (u8)!(from < to ? (m >= from && m < to) : (m >= from || m < to));
         }
     }
@@ -262,16 +346,21 @@ static void alert_message(const NodeState *node, u8 sound) {
     if (repeat_playing) mc_alert_silence();
 #endif
     if (seq.count) {
-#ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_EXT_LED
         /* A long double flash must not create a new 1.5-second mute.
          * Coalesce only while a Tiny motif is already playing. Do not
-         * restart the D45 DMA or alter either 500 ms pulse. */
+         * restart the external LED sequence or alter either 500 ms pulse. */
         if (seq.led == 2u && seq.count == 1u && p[1] && p[2] == 0u && sound) {
             u32 now = mc_alert_board_now();
             if (!ext_tiny_left(now)) {
                 seq.tiny_at = now;
                 seq.tone = p[1];
+#if MC_ALERT_HW_SEQ
                 mc_alert_board_tiny_start(seq.tone);
+#else
+                seq.tiny_phase = 255u;
+                sw_tiny_tick(now);
+#endif
             }
         }
 #endif

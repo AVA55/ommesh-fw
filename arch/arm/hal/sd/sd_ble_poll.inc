@@ -202,7 +202,7 @@ sd_ble_send_frame:
     pop     {r4-r6, pc}
     .size sd_ble_send_frame, . - sd_ble_send_frame
 
-#if defined(TARGET_BOARD_T096) && defined(ROLE_COMPANION)
+#if defined(ROLE_COMPANION)
 #include "sd_ble_alert_notify.inc"
 #endif
 
@@ -335,7 +335,7 @@ sd_ble_poll:
 .Levt_connected:
     ldr     r0, =ble_conn_handle;     strh r6, [r0]
     movs    r0, #0
-#if defined(TARGET_BOARD_T096) && defined(ROLE_COMPANION)
+#if defined(ROLE_COMPANION)
     bl      sd_ble_alert_reset_rx
 #endif
     ldr     r1, =ble_authenticated;   strb r0, [r1]
@@ -386,7 +386,7 @@ sd_ble_poll:
     ldr     r1, =ble_authenticated; strb r0, [r1]
     ldr     r1, =g_ble_connected;   str  r0, [r1]
     ldr     r1, =ble_txq_count;     str  r0, [r1]
-#if defined(TARGET_BOARD_T096) && defined(ROLE_COMPANION)
+#if defined(ROLE_COMPANION)
     /* A deferred pull or command from the old central cannot cross reconnect. */
     bl      sd_ble_alert_reset_rx
 #endif

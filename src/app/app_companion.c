@@ -826,10 +826,20 @@ static void comp_mcui_poll_save(u32 force) {
 #endif
     comp_channels_poll_save(force);
 #ifdef MC_ALERT_FEATURE
+#if defined(ARCH_ARM)
     if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u &&
         g_comp_mcrs_base != 0u && g_comp_mcrs_size >= 0x4000u)
         mc_alert_store_poll(&g_node_state, (const FlashOps *)g_app_flash_ops,
                             g_comp_mcrs_base, g_plan_buf);
+#elif defined(ARCH_RV32)
+    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0x4000u)
+        mc_alert_store_poll(&g_node_state, &g_esp_flash_ops,
+                            g_esp_comp_base, g_app_ota_slot);
+#else
+    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0x4000u)
+        mc_alert_store_poll(&g_node_state, &g_esp_flash_ops,
+                            g_esp_comp_base, g_nvm_stage);
+#endif
 #endif
     if (g_comp_gps_dirty == 0u && g_cli_prefs.prefs_dirty == 0u) return;
     u32 now_ms = hal_millis();
@@ -1146,7 +1156,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 
     const u8 *body = g_frm_in + 3;
     u8 op = body[0];
-#ifdef MC_ALERT_TINY
+#if defined(ARCH_ARM) && defined(MC_ALERT_TINY)
     if (g_comp_reply_link && op == CMD_SYNC_NEXT_MESSAGE &&
         mc_alert_repeat_minutes && mc_alert_queue_waiting()) {
         mc_alert_ble_sync_request(hal_millis(), sd_ble_try_notify);
@@ -1180,7 +1190,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 
     /* 2. Platform-specific BLE ATT/SMP tunnel + MCRS v3 direct opcodes */
 #if defined(ARCH_ARM)
-#ifdef MC_ALERT_FEATURE
+#if defined(MC_ALERT_FEATURE) && MC_ALERT_HAS_PIEZO
     if (g_comp_reply_link && op == MCRS_OPCODE && plen >= 2u &&
         body[1] == MCRS_SUB_ALERT_FOCUS) {
         u32 n = mc_alert_focus_command(&g_node_state, body, plen, g_frm_out + 3, 244u);
@@ -1325,6 +1335,10 @@ static void comp_poll_ble(u32 now_ms) {
 #endif
 #else
     hal_ble_poll(now_ms);
+#if defined(MC_ALERT_FEATURE) && MC_ALERT_HAS_PIEZO
+    if (hal_ble_is_connected() == 0u) mc_alert_clear_focus();
+    mc_alert_repeat_tick(&g_node_state, hal_ble_is_connected());
+#endif
 
     /* Persist BLE LESC bonds (deferred while connected on ESP32-S3) */
 #if defined(ARCH_XTENSA)
@@ -1341,6 +1355,14 @@ static void comp_poll_ble(u32 now_ms) {
         if (plen == 0u) break;
         mc_powersave_note_activity(now_ms, 3000u);
         u8 op = g_ble_rx_frame[0];
+
+#if defined(MC_ALERT_FEATURE) && MC_ALERT_HAS_PIEZO
+        if (op == MCRS_OPCODE && plen >= 2u && g_ble_rx_frame[1] == MCRS_SUB_ALERT_FOCUS) {
+            u32 n = mc_alert_focus_command(&g_node_state, g_ble_rx_frame, plen, g_ble_tx_frame, 244u);
+            if (n > 0u) hal_ble_send_frame(g_ble_tx_frame, n);
+            continue;
+        }
+#endif
 
 
         if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
@@ -1779,6 +1801,13 @@ static void comp_idle_sleep(u32 now_ms) {
     }
 #elif defined(ARCH_RV32)
     if (g_frm_state != 0u || g_line_len != 0u) return;
+#ifdef MC_ALERT_FEATURE
+    u32 alert_wait = mc_alert_wait(hal_millis());
+    if (alert_wait != 0u) {
+        hal_idle_sleep_ms(alert_wait < 10u ? alert_wait : 10u);
+        return;
+    }
+#endif
     if (!ps_on) {
         hal_idle_sleep_ms(hal_ble_is_connected() ? 2u : 10u);
         return;
@@ -1804,6 +1833,13 @@ static void comp_idle_sleep(u32 now_ms) {
     hal_cpu_set_pll160();
     if (slept > 0u) mc_powersave_record(slept, hal_millis());
 #else /* ARCH_XTENSA */
+#ifdef MC_ALERT_FEATURE
+    u32 alert_wait = mc_alert_wait(hal_millis());
+    if (alert_wait != 0u) {
+        hal_idle_ms(alert_wait < 8u ? alert_wait : 8u);
+        return;
+    }
+#endif
     if (!busy) {
         if (g_ui_st[4] != 0u || g_ui_st[6] != 0u) busy = 1u; /* is_down / clicks */
         u32 (*wifi_awake)(void) = (u32 (*)(void))mc_weak_ptr(mc_wifi_rt_is_awake);
@@ -2170,6 +2206,9 @@ static void comp_boot_init(void) {
                 g_comp_mcrs_base = g_esp_comp_base;
                 g_comp_mcrs_size = g_esp_comp_size;
                 g_comp_mclg_off  = 0u;
+#ifdef MC_ALERT_FEATURE
+                mc_alert_store_native(1u);
+#endif
             }
         }
     }

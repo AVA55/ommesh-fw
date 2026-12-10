@@ -4,19 +4,34 @@
 #include "test_harness.h"
 #if defined(TARGET_BOARD_T096)
 #define BID BOARD_T096
-#define PIN_A 31u
-#define PIN_B 29u
+#define OTHER_BID BOARD_TECHO
+#define BASE 0x9c000u
+#elif defined(TARGET_BOARD_T114)
+#define BID BOARD_T114
+#define OTHER_BID BOARD_TECHO
+#define BASE 0x8f000u
+#elif defined(TARGET_BOARD_PROMICRO)
+#define BID BOARD_PROMICRO
+#define OTHER_BID BOARD_TECHO
+#define BASE 0x8f000u
+#elif defined(TARGET_BOARD_T_ECHO)
+#define BID BOARD_TECHO
+#define OTHER_BID BOARD_T096
+#define BASE 0x01010000u
+#elif defined(TARGET_BOARD_MESH_POCKET)
+#define BID BOARD_MESHPOCKET
+#define OTHER_BID BOARD_TECHO
 #define BASE 0x9c000u
 #else
-#define BID BOARD_T114
-#define PIN_A 13u
-#define PIN_B 16u
-#define BASE 0x8f000u
+#error "Unsupported ARM board in test_comp_alerts.c"
 #endif
+#define PIN_A MC_ALERT_PIEZO_A
+#define PIN_B MC_ALERT_PIEZO_B
 
 volatile u32 mc_alert_test_regs[0x580u/4u];
 #define REG(o) mc_alert_test_regs[(o)/4u]
-static u32 pins, pin_cfgs, light;
+static u64 pins;
+static u32 pin_cfgs, light;
 #ifdef MC_ALERT_EXT_LED
 volatile u32 mc_alert_test_ext_cnf=2u, mc_alert_test_ext_regs[0x580u/4u];
 #define EXT_REG(o) mc_alert_test_ext_regs[(o)/4u]
@@ -32,14 +47,14 @@ void mc_alert_board_led(u32 on) {
 }
 void mc_alert_test_gpio(u32 pin, u32 level) {
 #ifdef MC_ALERT_EXT_LED
-    if (pin == 45u) {
+    if (pin == MC_ALERT_EXT_LED_PIN) {
         CHECK_EQ(level,0,"external PWM GPIO fallback is dark");
         ++ext_rises; mc_alert_test_ext_cnf=3u; return;
     }
 #endif
     CHECK(pin == PIN_A || pin == PIN_B, "only profile pins");
     CHECK_EQ(level, 0, "safe GPIO idle preset");
-    ++pin_cfgs; pins |= 1u << pin;
+    ++pin_cfgs; pins |= 1ULL << pin;
 }
 static NodeState n, peer;
 #ifdef MC_ALERT_TINY
@@ -78,19 +93,19 @@ static void protocol(void) {
     CHECK_EQ(frame(info,2),28,"standard INFO size");
     CHECK(rd_le32(resp+12)&MCRS_CAP_ALERTS,"advertise on supported board");
 #ifdef MC_ALERT_EXT_LED
-    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERTS_EXT_LED,"T096 advertises layout 2");
-    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_TINY,"T096 advertises Tiny");
-    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_FOCUS,"T096 advertises focus");
-    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_REMINDER,"T096 advertises offline repeat");
-    CHECK(!(rd_le32(resp+12)&((1u<<22)|(1u<<23))),"no experimental mailbox or read tracking");
+    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERTS_EXT_LED,"board advertises layout 2");
 #else
-    CHECK(!(rd_le32(resp+12)&(MCRS_CAP_ALERTS_EXT_LED|MCRS_CAP_ALERT_TINY)),"T114 no bit19 or bit20");
+    CHECK(!(rd_le32(resp+12)&MCRS_CAP_ALERTS_EXT_LED),"no ext LED cap");
     cmd[2]=2u;cmd[3]=0;bad(4u);cmd[2]=1u;
 #endif
+    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_TINY,"board advertises Tiny");
+    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_FOCUS,"board advertises focus");
+    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_REMINDER,"board advertises offline repeat");
+    CHECK(!(rd_le32(resp+12)&((1u<<22)|(1u<<23))),"no experimental mailbox or read tracking");
     n.role=MC_ADV_TYPE_REPEATER;
     frame(info,2); CHECK(!(rd_le32(resp+12)&MCRS_CAP_ALERTS),"no repeater cap");
     cmd[3]=0; CHECK_EQ(frame(cmd,4),5,"reject other role"); CHECK_EQ(resp[4],1,"unsupported");
-    n.role=MC_ADV_TYPE_CHAT; n.board_id=BOARD_TECHO;
+    n.role=MC_ADV_TYPE_CHAT; n.board_id=OTHER_BID;
     CHECK_EQ(frame(cmd,4),5,"reject other board");
     n.board_id=BID;
     const u8 usb_focus[]={MCRS_OPCODE,MCRS_SUB_ALERT_FOCUS,1u};
@@ -122,7 +137,7 @@ static void preview(void) {
     CHECK_MEM(resp+9,defaults,7,"preview does not save/apply");
     CHECK_EQ(light,1,"preview light"); CHECK_EQ(REG(0x500),1,"PWM enabled");
     CHECK_EQ(REG(0x560),PIN_A,"A");CHECK_EQ(REG(0x564),PIN_B,"B");
-    CHECK_EQ(pins,(1u<<PIN_A)|(1u<<PIN_B),"only A/B claimed");
+    CHECK(pins==((1ULL<<PIN_A)|(1ULL<<PIN_B)),"only A/B claimed");
     CHECK_EQ(REG(0x568),0x80000000u,"unused disconnected");
     CHECK_EQ(REG(0x56c),0x80000000u,"unused disconnected");
     CHECK_EQ(REG(0x508),500,"2kHz top"); CHECK_EQ(REG(0x50c),4,"1MHz tick");
@@ -142,7 +157,7 @@ static void preview(void) {
     mc_alert_set_tx_led(1); mc_alert_tick(n.uptime_ms+550u);
     CHECK_EQ(mc_alert_wait(5u),0,"no repeats/deadline after finite pattern");CHECK_EQ(light,1,"finishing alert leaves TX");
     mc_alert_set_tx_led(0); pins=0;op(2,single);
-    CHECK_EQ(pins,1u<<PIN_A,"single drive does not claim B");
+    CHECK(pins==(1ULL<<PIN_A),"single drive does not claim B");
     CHECK_EQ(REG(0x564),0x80000000u,"single disconnects B");
     op(3,0);CHECK_EQ(REG(0x500)|mc_alert_wait(0),0,"silence stops");
     t_pass("real PWM register program (mock MMIO), bridge/single, idle, wrap, LED/TX and silence");
@@ -218,19 +233,23 @@ static void admission(void) {
 static u8 flash[1024u*1024u];
 static u32 erases, fail_write, restrict_to_prefs;
 extern u32 mc_storage_save_pair_safe(const FlashOps *,u32,u32,const u8 *,u32);
+static u32 map_fl(u32 a) { return (a >= 0x01000000u) ? (a - 0x01000000u) : a; }
 static i32 rd(void *ctx,u32 a,u8 *b,u32 len) {
-    (void)ctx;if (a>sizeof(flash)||len>sizeof(flash)-a) return MC_FL_ERR;
-    memcpy(b,flash+a,len);return MC_FL_OK;
+    (void)ctx; u32 o = map_fl(a);
+    if (o>sizeof(flash)||len>sizeof(flash)-o) return MC_FL_ERR;
+    memcpy(b,flash+o,len);return MC_FL_OK;
 }
 static i32 wr(void *ctx,u32 a,const u8 *b,u32 len) {
-    (void)ctx;if(a>sizeof(flash)||len>sizeof(flash)-a||fail_write)return MC_FL_ERR;
+    (void)ctx; u32 o = map_fl(a);
+    if(o>sizeof(flash)||len>sizeof(flash)-o||fail_write)return MC_FL_ERR;
     if(restrict_to_prefs) CHECK(a>=BASE+0x2000u && a+len<=BASE+0x4000u,"write within prefs only");
-    for(u32 i=0;i<len;i++)flash[a+i]&=b[i];return MC_FL_OK;
+    for(u32 i=0;i<len;i++)flash[o+i]&=b[i];return MC_FL_OK;
 }
 static i32 er(void *ctx,u32 a,u32 len) {
-    (void)ctx;if(a>sizeof(flash)||len>sizeof(flash)-a)return MC_FL_ERR;
+    (void)ctx; u32 o = map_fl(a);
+    if(o>sizeof(flash)||len>sizeof(flash)-o)return MC_FL_ERR;
     if(restrict_to_prefs) CHECK(a==BASE+0x2000u||a==BASE+0x3000u,"erase within prefs only");
-    erases++;memset(flash+a,255,len);return MC_FL_OK;
+    erases++;memset(flash+o,255,len);return MC_FL_OK;
 }
 static FlashOps ops={rd,wr,er,0};
 static void storage(void) {
@@ -240,11 +259,11 @@ static void storage(void) {
     u8 id[96]={1};const u8 pref[]="name=Test\r\nunknown_future_option=keep\n";
     CHECK(mc_storage_save_pair_safe(&ops,BASE,BASE+0x1000u,id,sizeof(id)),"fixture id");
     CHECK(mc_storage_save_pair_safe(&ops,BASE+0x2000u,BASE+0x3000u,pref,sizeof(pref)-1u),"fixture prefs");
-    flash[BASE+0x3001u]=0x55;
+    flash[map_fl(BASE)+0x3001u]=0x55;
     CHECK(mc_companion_load_mcrs_flash(&n,&ops,scratch,0),"native identity + partly occupied sibling");
     CHECK_EQ(mc_alert_store_enabled(),0,"foreign sibling protected");
     op(1,cfg);u32 old=erases;mc_alert_store_poll(&n,&ops,BASE,scratch);CHECK_EQ(erases,old,"no erasure");
-    flash[BASE+0x3001u]=255;CHECK(mc_companion_load_mcrs_flash(&n,&ops,scratch,0),"native fixture");
+    flash[map_fl(BASE)+0x3001u]=255;CHECK(mc_companion_load_mcrs_flash(&n,&ops,scratch,0),"native fixture");
     CHECK(mc_alert_store_enabled(),"existing native pair allowed");restrict_to_prefs=1;
     op(1,cfg);CHECK_EQ(resp[8],0,"not saved on SET");
     fail_write=1;mc_alert_store_poll(&n,&ops,BASE,scratch);fail_write=0;
@@ -430,7 +449,7 @@ static void notice_routing(void) {
     t_pass("DM focus, identity isolation, timed expiry, channel self-mention and disconnect");
 }
 #endif
-#ifdef MC_ALERT_TINY
+#if defined(MC_ALERT_TINY) && defined(MC_ALERT_EXT_LED)
 static void double_flash(void) {
     const u8 cfg[]={2,2,0,255,255,255,255};
     const u8 fetch[]={CMD_SYNC_NEXT_MESSAGE};
@@ -447,7 +466,7 @@ static void double_flash(void) {
     CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4,"encrypted DM admitted");
     CHECK_EQ(mc_alert_test_ext_cnf,3,"D45 PWM pin is configured");
     CHECK_EQ(EXT_REG(0x500),1,"dedicated PWM2 is running");
-    CHECK_EQ(EXT_REG(0x560),45,"only D45 is selected");
+    CHECK_EQ(EXT_REG(0x560),MC_ALERT_EXT_LED_PIN,"only ext LED pin is selected");
     CHECK_EQ(EXT_REG(0x564)&EXT_REG(0x568)&EXT_REG(0x56c),0x80000000u,"no other PWM2 outputs");
     CHECK_EQ(EXT_REG(0x510),0,"common decoder with automatic refresh");
     CHECK_EQ(EXT_REG(0x200),1,"sequence stops at final low sample");
@@ -508,7 +527,7 @@ static void double_flash(void) {
 static void group_text_reaction_does_not_sound(void) {
     const u8 pull[] = {CMD_SYNC_NEXT_MESSAGE};
     while(g_msgq_count) CHECK(frame(pull,1)>4,"drain reaction fixtures");
-    u8 cfg[]={2,2,0,255,255,255,255};cmd[2]=2u;op(1,cfg);op(3,0);
+    u8 cfg[]={MC_ALERT_MAX_LAYOUT,2,0,255,255,255,255};cmd[2]=MC_ALERT_MAX_LAYOUT;op(1,cfg);op(3,0);
     memset(n.node_name,0,sizeof(n.node_name)); memcpy(n.node_name,"Auditor",7);
     mc_companion_init_channels();
     const u8 wire[] = "\x11\x02\x01\0\0Peer: @[Auditor]\xf0\x9f\x91\x8d\n00000000";
@@ -558,7 +577,7 @@ static void repeat_settings(void) {
     u8 bad[]={MCRS_OPCODE,MCRS_SUB_ALERT_REMINDER,1u,1u,0xa1u,0x05u}; /* 1441 */
     n.role=MC_ADV_TYPE_REPEATER;
     CHECK_EQ(frame(get,sizeof(get)),5u,"repeater does not expose repeat");
-    n.role=MC_ADV_TYPE_CHAT;n.board_id=BOARD_TECHO;
+    n.role=MC_ADV_TYPE_CHAT;n.board_id=OTHER_BID;
     CHECK_EQ(frame(get,sizeof(get)),5u,"other board does not expose repeat");
     n.board_id=BID;
     CHECK_EQ(frame(bad,sizeof(bad)),5u,"1441 is invalid");
@@ -596,10 +615,10 @@ static u32 mock_ble_notify(const u8 *body, u32 len) {
 
 static void repeat_delivery(void) {
     const u8 pull[]={CMD_SYNC_NEXT_MESSAGE};
-    const u8 cfg[]={2,2,0,255,255,255,255};
+    const u8 cfg[]={MC_ALERT_MAX_LAYOUT,2,0,255,255,255,255};
     const u8 ordinary[]={RESP_CODE_CHANNEL_MSG_RX,0u};
     while(g_msgq_count) CHECK(frame(pull,1u)>4u,"drain old fixture");
-    cmd[2]=2u;op(1,cfg);op(3,0);
+    cmd[2]=MC_ALERT_MAX_LAYOUT;op(1,cfg);op(3,0);
     u8 seed[32]={5}, contact[148]={CMD_ADD_UPDATE_CONTACT};
     mc_ed25519_from_seed(seed,n.prv_key,n.pub_key); seed[0]=23;
     mc_ed25519_from_seed(seed,peer.prv_key,peer.pub_key);
@@ -613,17 +632,23 @@ static void repeat_delivery(void) {
     CHECK(mc_alert_queue_waiting(),"eligible queue item marked");
     CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4u,"second eligible item admitted");
     op(3,0);
+#ifdef MC_ALERT_EXT_LED
     const u32 rises=ext_rises;
+#endif
     mc_alert_repeat_tick(&n,0);
     n.uptime_ms=start+59999u;mc_alert_repeat_tick(&n,0);
     CHECK_EQ(REG(0x500),0u,"not before interval across wrap");
     ++n.uptime_ms;mc_alert_repeat_tick(&n,0);
     CHECK_EQ(REG(0x500),1u,"offline repeat at interval");
-    CHECK_EQ(ext_rises,rises,"repeat does not restart D45");
+#ifdef MC_ALERT_EXT_LED
+    CHECK_EQ(ext_rises,rises,"repeat does not restart ext LED");
+#endif
     mc_alert_repeat_tick(&n,1);
     CHECK_EQ(REG(0x500),0u,"connection cancels running repeat only");
     CHECK(mc_alert_queue_waiting(),"connection alone does not clear pending");
+#ifdef MC_COMP_T096_BADGE
     CHECK_EQ(mc_companion_ui_pending_messages(),2u,"both DMs still visible");
+#endif
     accept_delivery=1;
     mc_alert_ble_sync_request(n.uptime_ms,mock_ble_notify);
     CHECK(!g_comp_ble_sync_pending,"ordinary channel transferred");
@@ -636,12 +661,16 @@ static void repeat_delivery(void) {
     CHECK(mc_alert_ble_sync_poll(n.uptime_ms+20u,mock_ble_notify),
           "failure holds this reply ahead of later requests");
     CHECK_EQ(g_msgq_count,2u,"refusal leaves both messages");
+#ifdef MC_COMP_T096_BADGE
     CHECK_EQ(mc_companion_ui_pending_messages(),2u,"refusal preserves badge");
+#endif
     CHECK(mc_alert_queue_waiting(),"refusal leaves pending");
     accept_delivery=1;
     CHECK(!mc_alert_ble_sync_poll(n.uptime_ms+40u,mock_ble_notify),"retry accepts first DM");
     CHECK_EQ(g_msgq_count,1u,"only first DM removed");
+#ifdef MC_COMP_T096_BADGE
     CHECK_EQ(mc_companion_ui_pending_messages(),1u,"retry acceptance decrements badge exactly once");
+#endif
     CHECK(mc_alert_queue_waiting(),"partial drain keeps second pending");
     start=n.uptime_ms;mc_alert_repeat_tick(&n,0);
     n.uptime_ms=start+60000u;mc_alert_repeat_tick(&n,0);
@@ -660,11 +689,15 @@ static void repeat_delivery(void) {
     accept_delivery=1;
     CHECK(!mc_alert_ble_sync_poll(n.uptime_ms+20u,mock_ble_notify),"old request not retried on new link");
     CHECK_EQ(g_msgq_count,1u,"disconnect retains second DM");
+#ifdef MC_COMP_T096_BADGE
     CHECK_EQ(mc_companion_ui_pending_messages(),1u,"expiry/reconnect preserves remaining badge");
+#endif
     mc_alert_ble_sync_request(n.uptime_ms+40u,mock_ble_notify);
     CHECK(!g_comp_ble_sync_pending,"new central request transfers second DM");
     CHECK_EQ(g_msgq_count,0u,"all admitted items transferred");
+#ifdef MC_COMP_T096_BADGE
     CHECK_EQ(mc_companion_ui_pending_messages(),0u,"success on fresh pull clears the last badge");
+#endif
     CHECK(!mc_alert_queue_waiting(),"accepted last pending item clears its flag");
     mc_alert_repeat_tick(&n,0);
     CHECK_EQ(REG(0x500),0u,"drained pending stops the repeat");
@@ -731,9 +764,9 @@ static void softdevice_notify_admission(void) {
 
 static void repeat_eligible_rf(void) {
     const u8 pull[]={CMD_SYNC_NEXT_MESSAGE};
-    const u8 cfg[]={2,2,0,255,255,255,255};
+    const u8 cfg[]={MC_ALERT_MAX_LAYOUT,2,0,255,255,255,255};
     memset(n.node_name,0,sizeof(n.node_name));memcpy(n.node_name,"Auditor",7u);
-    cmd[2]=2u;op(1,cfg);op(3,0);
+    cmd[2]=MC_ALERT_MAX_LAYOUT;op(1,cfg);op(3,0);
     repeat_set(1u,0u);
     const u8 ambient[]="\x11\x02\x01\0\0Peer: ordinary";
     const u8 mention[]="\x11\x02\x01\0\0Peer: @[Auditor] hello";
@@ -749,9 +782,13 @@ static void repeat_eligible_rf(void) {
     mc_alert_repeat_tick(&n,0);
     n.uptime_ms+=60000u;mc_alert_repeat_tick(&n,0);
     CHECK_EQ(REG(0x500),1u,"eligible mention repeats");
+#ifdef MC_ALERT_EXT_LED
     const u32 rises=ext_rises;
+#endif
     CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4u,"DM during repeat admitted");
+#ifdef MC_ALERT_EXT_LED
     CHECK_EQ(ext_rises,rises+1u,"new DM gets its normal flashes during repeat");
+#endif
     op(3,0);
     while(g_msgq_count) CHECK(frame(pull,1u)>4u,"drain after mention");
     const u8 ordinary[]={RESP_CODE_CONTACT_MSG_RX,0u};
@@ -767,7 +804,7 @@ static void repeat_quiet_and_eviction(void) {
     const u8 pull[]={CMD_SYNC_NEXT_MESSAGE};
     const u8 ordinary[]={RESP_CODE_CONTACT_MSG_RX,1u}, channel[]={RESP_CODE_CHANNEL_MSG_RX,1u};
     const u8 cfg[]={0,2,0,60,0,120,0}; /* 01:00 to 02:00 */
-    cmd[2]=2u;op(1,cfg);op(3,0);mc_alert_clear_focus();
+    cmd[2]=MC_ALERT_MAX_LAYOUT;op(1,cfg);op(3,0);mc_alert_clear_focus();
     n.tz_quarter_hrs=0;n.rtc_sec=3600u;mc_timesync_note_set(&n,TIME_CLOCK_TRUSTED);
     CHECK(mc_companion_push_msg(ordinary,sizeof(ordinary)),"ordinary head");
     CHECK(mc_companion_push_msg(channel,sizeof(channel)),"channel behind head");
@@ -795,9 +832,13 @@ static void repeat_quiet_and_eviction(void) {
     CHECK_EQ(REG(0x500),0u,"zero interval means no repeat, without deleting message");
     CHECK(mc_alert_queue_waiting(),"disabling timer does not acknowledge the message");
     accept_delivery=1;
+#ifdef MC_COMP_T096_BADGE
     CHECK(mc_companion_send_legacy_next(mock_ble_notify),"regular BLE pulls flagged head after disabling reminder");
     CHECK(sent_len>0u && sent_len<=COMP_MAX_FRAME_SIZE,"metadata masked on regular BLE pull");
     CHECK_EQ(mc_companion_ui_pending_messages(),0u,"regular BLE decrements badge after repeat is disabled");
+#else
+    CHECK(frame(pull,1u)>4u,"regular pull drains flagged head after disabling reminder");
+#endif
     t_pass("quiet-hours resume, queue eviction and disabled reminders");
 }
 
@@ -811,9 +852,11 @@ int test_main(void) {
     base_sound();
 #ifdef MC_ALERT_TINY
     notice_routing();
+#ifdef MC_ALERT_EXT_LED
     double_flash();
-    group_text_reaction_does_not_sound();
     blank_native_prefs();
+#endif
+    group_text_reaction_does_not_sound();
     repeat_settings();
     repeat_delivery();
     softdevice_notify_admission();
