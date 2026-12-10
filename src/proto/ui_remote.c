@@ -67,7 +67,7 @@ static u8 resolve_native_surface(const NodeState *node) {
     if (bid == BOARD_TECHO || bid == BOARD_MESHPOCKET) return 3u;  /* 200x200 1-bit EPD */
     return 0u;                                                     /* 128x64 1-bit OLED */
 #elif defined(ARCH_XTENSA)
-    if (bid == MCRS_BOARD_HELTEC_PAPER || bid == 6u) return 4u;    /* 250x122 1-bit EPD */
+    if (bid == BOARD_HELTEC_PAPER) return 4u;                      /* 250x122 1-bit EPD */
     return 0u;                                                     /* 128x64 1-bit OLED */
 #else
     (void)bid;
