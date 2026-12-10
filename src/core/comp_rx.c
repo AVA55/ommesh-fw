@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_rx.inc.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_alerts.h"
 
 typedef struct {
     u8           secret32[32];
@@ -300,6 +301,9 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                 msg_body[pos++] = rc.plain[tpos++];
             }
             if (!mc_companion_push_msg(msg_body, pos)) return 0u;
+#ifdef MC_ALERT_FEATURE
+            (void)mc_alert_group(node, rc.plain + 5u, tpos - 5u, 1u);
+#endif
             u32 ts = node->rtc_sec ? node->rtc_sec : mc_rd_le32(rc.plain);
             mc_companion_record_ui_msg(ts, ch->name, rc.plain + 5u, tpos - 5u);
             return emit_msg_waiting(out_push_frame);
@@ -408,6 +412,12 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
         if (!mc_companion_push_msg(msg_body, pos)) return 0u;
 
         if (txt_type == MC_TXT_TYPE_PLAIN || txt_type == MC_TXT_TYPE_SIGNED_PLAIN) {
+#ifdef MC_ALERT_FEATURE
+            if (txt_type == MC_TXT_TYPE_SIGNED_PLAIN || (rc.slot && rc.slot->type == MC_ADV_TYPE_ROOM))
+                (void)mc_alert_group(node, rc.plain + text_start, tend - text_start, 0u);
+            else
+                mc_alert_for_peer(node, rc.peer_pub32);
+#endif
             if (rc.slot) rc.slot->lastmod = node->rtc_sec;
             u32 ts = node->rtc_sec ? node->rtc_sec : sender_ts;
             mc_companion_record_ui_msg(ts, rc.peer_name, rc.plain + text_start, tend - text_start);
