@@ -87,6 +87,10 @@ extern void mc_stats_note_tx_packet(const void *pkt, u32 air_ms);
 extern u32  g_node_stats[];
 u32 g_fem_lna_en = 1u;
 u32 g_fem_kind   = 1u;
+static u32 s_mock_batt_mv  = 0u;
+static u32 s_ema_reset_cnt = 0u;
+void hal_batt_ema_reset(void) { s_ema_reset_cnt++; }
+u32  hal_read_batt_mv(void)   { return s_mock_batt_mv; }
 extern void mc_rptr_log_rx(void (*log_write)(const u8 *buf, u32 len),
                            const void *pkt, u32 raw_len, i16 rssi_dbm);
 extern u32  mc_repeater_flush_dirty(void *node, void *ps, const void *fl, u32 data_base,
@@ -1076,10 +1080,36 @@ static void test_sec11_power_hw(void) {
     n = rptr_cmd("powersaving off");
     expect_eq("rptr: powersaving off", t_resp, n, "off");
 
-    n = rptr_cmd("set adc.multiplier 1.250");
-    expect_eq("rptr: set adc.multiplier 1.250", t_resp, n, "OK - multiplier set to 1.250");
-    n = rptr_cmd("get adc.multiplier");
-    expect_eq("rptr: get adc.multiplier", t_resp, n, "> 1.250");
+    {
+        u32 prev_batt = rd_le16(t_node_r + NODE_OFF_BATT_MV);
+        u32 rst0 = s_ema_reset_cnt;
+        s_mock_batt_mv = 0u;
+        n = rptr_cmd("set adc.multiplier 1.250");
+        expect_eq("rptr: set adc.multiplier 1.250", t_resp, n, "OK - multiplier set to 1.250");
+        expect_cond("rptr: adc.multiplier calls ema_reset", s_ema_reset_cnt == rst0 + 1u, "ema_reset+1");
+        expect_cond("rptr: adc.multiplier preserves batt_mv when hal=0",
+                    rd_le16(t_node_r + NODE_OFF_BATT_MV) == prev_batt, "batt_mv preserved");
+        n = rptr_cmd("get adc.multiplier");
+        expect_eq("rptr: get adc.multiplier", t_resp, n, "> 1.250");
+
+        s_mock_batt_mv = 4135u;
+        n = rptr_cmd("set adc.multiplier 4.900");
+        expect_eq("rptr: set adc.multiplier 4.900", t_resp, n, "OK - multiplier set to 4.900");
+        expect_cond("rptr: adc.multiplier refreshes batt_mv immediately",
+                    s_ema_reset_cnt == rst0 + 2u && rd_le16(t_node_r + NODE_OFF_BATT_MV) == 4135u,
+                    "ema_reset+2 & batt_mv=4135");
+
+        s_mock_batt_mv = 4080u;
+        n = rptr_cmd("set adc.multiplier 0");
+        expect_eq("rptr: set adc.multiplier 0", t_resp, n, "OK - using default board multiplier");
+        expect_cond("rptr: adc.multiplier 0 refreshes batt_mv immediately",
+                    s_ema_reset_cnt == rst0 + 3u && rd_le16(t_node_r + NODE_OFF_BATT_MV) == 4080u,
+                    "ema_reset+3 & batt_mv=4080");
+
+        s_mock_batt_mv = 0u;
+        wr_le16(t_node_r + NODE_OFF_BATT_MV, (u16)prev_batt);
+        (void)rptr_cmd("set adc.multiplier 1.250");
+    }
 
     n = rptr_cmd("get bootloader.ver");
     expect_known("rptr: get bootloader.ver", t_resp, n, "> <ver> / Error: unsupported");

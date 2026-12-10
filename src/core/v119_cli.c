@@ -15,6 +15,8 @@ extern u8  g_comp_gps_dirty __attribute__((weak));
 
 extern u32 mc_v119_gps_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) __attribute__((weak));
 extern u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) __attribute__((weak));
+extern void hal_batt_ema_reset(void) __attribute__((weak));
+extern u32  hal_read_batt_mv(void)   __attribute__((weak));
 
 u8        g_rptr_ro_pass[16];
 u8        g_comp_ble_name[32];
@@ -272,6 +274,13 @@ u32 mc_v119_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
             return pos;
         }
         node->adc_mult_x1000 = (u16)m;
+        void (*ema_rst)(void) = (void (*)(void))mc_weak_ptr((void *)hal_batt_ema_reset);
+        if (ema_rst) ema_rst();
+        u32 (*read_batt)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_read_batt_mv);
+        if (read_batt) {
+            u32 mv = read_batt();
+            if (mv != 0u) node->batt_mv = (u16)mv;
+        }
         if (m == 0u) {
             mc_buf_puts(resp, resp_cap, &pos, "OK - using default board multiplier");
         } else {
