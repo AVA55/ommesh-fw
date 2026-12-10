@@ -633,7 +633,9 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             } else {
                 ui_cv_kv_row(ctx, 1, 127, 30, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
             }
-            if (show) ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
+            if (show) ui_cv_hold_pill(ctx, 0, 49, 13,
+                                      (show == 2u) ? "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C"
+                                                   : "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
             return;
         }
         /* Advert (page 6) */
@@ -839,7 +841,9 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             } else {
                 ui_cv_kv_row(ctx, 10, 150, 38, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
             }
-            if (show) ui_cv_hold_pill(ctx, 10, 59, 13, "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
+            if (show) ui_cv_hold_pill(ctx, 10, 59, 13,
+                                      (show == 2u) ? "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C"
+                                                   : "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
             return;
         }
         ui_cv_icon_beacon(ctx, 26, 33, 11, 0);
@@ -1139,7 +1143,9 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             } else {
                 ui_cv_kv_row(ctx, 14, W - 14, sq ? 74 : 60, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
             }
-            if (show) ui_cv_hold_pill(ctx, 14, H - 36, 16, "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
+            if (show) ui_cv_hold_pill(ctx, 14, H - 36, 16,
+                                      (show == 2u) ? "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C"
+                                                   : "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
             return;
         }
         /* Advert (page 6) */

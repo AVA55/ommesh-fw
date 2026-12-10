@@ -25,6 +25,7 @@ extern u8  g_ui_ota_ver[32]  __attribute__((weak));
 extern u8  g_ui_ota_src[24]  __attribute__((weak));
 extern u8  g_ui_ota_chk      __attribute__((weak));
 extern u8  g_comp_ts_dirty   __attribute__((weak));
+extern void app_ui_mark_dirty(void) __attribute__((weak));
 extern u8  g_comp_ota_owners[128] __attribute__((weak));
 extern u32 g_comp_contact_cnt __attribute__((weak));
 extern CompContact g_comp_contacts[COMP_MAX_CONTACTS] __attribute__((weak));
@@ -39,6 +40,7 @@ extern u32 g_esp_booted_slot __attribute__((weak));
 #define FWP_RESUME_RETRY_MS   (5u * 60000u)
 #define FWP_WAIT_WIFI_MS      20000u
 #define FWP_COMMIT_DELAY_MS   1500u
+#define FWP_PROMPT_TIMEOUT_MS 60000u
 #define FWP_MAX_RESUME_ROUNDS 24u
 #define FWP_ANSWER_WAIT_MS    8000u
 #define FWP_MAX_BASE_WAIT_MS  30000u
@@ -107,6 +109,7 @@ typedef struct {
     u32  last_now_ms;
     u32  last_query_tx_ms;
     u32  wait_wifi_end_ms;
+    u32  prompt_until_ms;
     u32  nonce_ctr;
     u32  file_id;
     u32  file_len;
@@ -491,6 +494,7 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
         mc_wr_le32(req + 43u, ld->hdr.base_len);
         memcpy(req + 47u, ld->hdr.base_sha256, 32u);
         u32 rlen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_BEGIN, req, 79u, rsp, sizeof(rsp));
+        if (dec_p) *dec_p = OTA_DECISION_NONE;
         if (rlen < 1u || rsp[0] != (u8)OTA_ERR_OK) {
             fwp_set_status("ota begin refused");
             return -1;
@@ -705,6 +709,43 @@ static u32 fwp_prepare_loader(void *ota_sess, u32 id, u32 len, u32 counter, u8 c
     return 0u;
 }
 
+static void fwp_ui_mark_dirty(void) {
+    u8 *d = (u8 *)mc_weak_ptr(&g_comp_ts_dirty);
+    if (d) *d = 1u;
+    void (*dirty_fn)(void) = (void (*)(void))mc_weak_ptr((void *)app_ui_mark_dirty);
+    if (dirty_fn) dirty_fn();
+}
+
+static void fwp_clear_ui_overlay(void) {
+    u32 *st_p    = (u32 *)mc_weak_ptr(&g_ui_ota_state);
+    u32 *dec_p   = (u32 *)mc_weak_ptr(&g_ui_ota_decision);
+    u32 *u_done  = (u32 *)mc_weak_ptr(&g_ui_ota_done);
+    u32 *u_total = (u32 *)mc_weak_ptr(&g_ui_ota_total);
+    if (st_p)    *st_p    = OTA_UI_IDLE;
+    if (dec_p)   *dec_p   = OTA_DECISION_NONE;
+    if (u_done)  *u_done  = 0u;
+    if (u_total) *u_total = 0u;
+    fwp_ui_mark_dirty();
+}
+
+static void fwp_show_ready_prompt(u32 now_ms) {
+    u32 *st_p    = (u32 *)mc_weak_ptr(&g_ui_ota_state);
+    u32 *dec_p   = (u32 *)mc_weak_ptr(&g_ui_ota_decision);
+    u32 *u_done  = (u32 *)mc_weak_ptr(&g_ui_ota_done);
+    u32 *u_total = (u32 *)mc_weak_ptr(&g_ui_ota_total);
+    u8  *u_ver   = (u8  *)mc_weak_ptr(g_ui_ota_ver);
+    if (u_ver && g_fwp.rel_ver[0] != '\0') {
+        memcpy(u_ver, g_fwp.rel_ver, sizeof(g_fwp.rel_ver));
+    }
+    if (u_total) *u_total = g_fwp.file_len;
+    if (u_done)  *u_done  = g_fwp.file_len;
+    if (dec_p)   *dec_p   = OTA_DECISION_NONE;
+    if (st_p)    *st_p    = OTA_UI_PROMPT;
+    g_fwp.prompt_until_ms = now_ms + FWP_PROMPT_TIMEOUT_MS;
+    fwp_set_ui_chk(OTA_CHK_AVAILABLE);
+    fwp_ui_mark_dirty();
+}
+
 static void fwp_pause(void *ota_sess, u32 now_ms, const char *why) {
     if (g_fwp.step == FWP_STEP_GET && g_fwp.loader.started &&
         g_fwp.resume_rounds < FWP_MAX_RESUME_ROUNDS) {
@@ -713,6 +754,9 @@ static void fwp_pause(void *ota_sess, u32 now_ms, const char *why) {
         g_fwp.step  = FWP_STEP_SLEEP;
         g_fwp.at_ms = now_ms + FWP_RESUME_RETRY_MS;
         fwp_set_progress_status("paused ", "(retry 5m)", g_fwp.get_offset, g_fwp.file_len);
+        /* Release modal OTA overlay during 5m LoRa backoff so UI/button stays usable */
+        fwp_clear_ui_overlay();
+        fwp_set_ui_chk(OTA_CHK_NO_REPLY);
     } else {
         fwp_abort_owned(ota_sess);
         g_fwp.step    = FWP_STEP_SLEEP;
@@ -759,9 +803,32 @@ static u32 fwp_do_commit(NodeState *node, void *ota_sess, u32 now_ms) {
 }
 
 static void fwp_schedule_commit(u32 now_ms) {
-    g_fwp.step  = FWP_STEP_COMMIT_DELAY;
-    g_fwp.at_ms = now_ms + FWP_COMMIT_DELAY_MS;
+    g_fwp.step            = FWP_STEP_COMMIT_DELAY;
+    g_fwp.at_ms           = now_ms + FWP_COMMIT_DELAY_MS;
+    g_fwp.prompt_until_ms = 0u;
     fwp_set_status_fmt2("installing ", g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update", ", rebooting");
+    u32 *st_p    = (u32 *)mc_weak_ptr(&g_ui_ota_state);
+    u32 *dec_p   = (u32 *)mc_weak_ptr(&g_ui_ota_decision);
+    u32 *u_done  = (u32 *)mc_weak_ptr(&g_ui_ota_done);
+    u32 *u_total = (u32 *)mc_weak_ptr(&g_ui_ota_total);
+    if (u_total && g_fwp.file_len != 0u) *u_total = g_fwp.file_len;
+    if (u_done  && g_fwp.file_len != 0u) *u_done  = g_fwp.file_len;
+    if (dec_p) *dec_p = OTA_DECISION_NONE;
+    if (st_p)  *st_p  = OTA_UI_VERIFYING;
+    fwp_ui_mark_dirty();
+}
+
+static void fwp_start_install(u32 now_ms) {
+    u32 now_sec = mc_udiv32(now_ms, 1000u);
+    if (g_fwp.is_repeater && mc_fwstore_any_active_transfer(now_sec)) {
+        g_fwp.step            = FWP_STEP_INSTALL;
+        g_fwp.at_ms           = now_ms + FWP_INSTALL_WAIT_MS;
+        g_fwp.prompt_until_ms = 0u;
+        fwp_set_status_fmt2("ready: ", g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update", " (waiting for peer)");
+        fwp_clear_ui_overlay();
+        return;
+    }
+    fwp_schedule_commit(now_ms);
 }
 
 static void fwp_on_download_done(NodeState *node, void *ota_sess, u32 now_ms) {
@@ -771,24 +838,23 @@ static void fwp_on_download_done(NodeState *node, void *ota_sess, u32 now_ms) {
     g_fwp.wifi_fetching = 0u;
     fwp_tags_clear();
 
+    /* Sync UI progress to 100% of full .mcfd length (OTA_DATA reports patch_len without header). */
+    u32 *u_done  = (u32 *)mc_weak_ptr(&g_ui_ota_done);
+    u32 *u_total = (u32 *)mc_weak_ptr(&g_ui_ota_total);
+    if (u_total) *u_total = g_fwp.file_len;
+    if (u_done)  *u_done  = g_fwp.file_len;
+
     /* Crucial UX rule: manual `fw check` (FWP_HAND_CHECK) NEVER auto-reboots,
      * even if `fw.auto == install`. Only `fw update` or background auto-install does. */
     u32 want_install = (g_fwp.by_hand == FWP_HAND_UPDATE ||
                         (g_fwp.by_hand == FWP_HAND_NONE && g_cli_prefs.fw_mode == 2u)) ? 1u : 0u;
     if (want_install) {
-        u32 now_sec = mc_udiv32(now_ms, 1000u);
-        if (g_fwp.is_repeater && mc_fwstore_any_active_transfer(now_sec)) {
-            g_fwp.step  = FWP_STEP_INSTALL;
-            g_fwp.at_ms = now_ms + FWP_INSTALL_WAIT_MS;
-            fwp_set_status_fmt2("ready: ", g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update", " (waiting for peer)");
-            return;
-        }
-        fwp_schedule_commit(now_ms);
+        fwp_start_install(now_ms);
     } else {
         g_fwp.step    = FWP_STEP_READY;
         g_fwp.by_hand = FWP_HAND_NONE;
         fwp_set_ready_status();
-        fwp_set_ui_chk(OTA_CHK_AVAILABLE);
+        fwp_show_ready_prompt(now_ms);
     }
 }
 
@@ -840,7 +906,9 @@ u32 mc_fwpull_trigger(void *node_p, void *ota_sess, u32 now_ms, u32 install_afte
 
     if (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) {
         if (install_after) {
-            fwp_schedule_commit(now_ms);
+            fwp_start_install(now_ms);
+        } else if (g_fwp.step == FWP_STEP_READY) {
+            fwp_show_ready_prompt(now_ms);
         }
         return 1u;
     }
@@ -1099,11 +1167,13 @@ u32 mc_fwpull_cancel(void *ota_sess, u8 *resp, u32 cap) {
     g_fwp.fresh              = 0u;
     g_fwp.wifi_fetching      = 0u;
     g_fwp.has_resume         = 0u;
+    g_fwp.prompt_until_ms    = 0u;
     g_cli_prefs.fw_action_req = 0u;
     g_fwp.at_ms              = g_fwp.last_now_ms + FWP_CHECK_EVERY_MS;
     fwp_tags_clear();
     fwp_set_status("cancelled");
     fwp_set_ui_chk(OTA_CHK_IDLE);
+    fwp_ui_mark_dirty();
     mc_buf_puts(resp, cap, &pos, "OK - firmware task cancelled (auto mode unchanged)");
     return pos;
 }
@@ -1247,6 +1317,10 @@ u32 mc_fwpull_format_info(void *node_p, void *ota_sess, u32 serial, u32 is_comp,
     return pos;
 }
 
+u32 mc_fwpull_is_ready(void) {
+    return (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) ? 1u : 0u;
+}
+
 /* Main poll step: returns 1 if a LoRa packet was written to out_tx_pkt */
 u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p) {
     NodeState *node = (NodeState *)node_p;
@@ -1269,6 +1343,42 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
         return 0u;
     }
 
+    /* STEP_INSTALL: deferred commit while serving neighbor (runs even if fw.auto == off) */
+    if (g_fwp.step == FWP_STEP_INSTALL) {
+        if ((i32)(now_ms - g_fwp.at_ms) < 0) return 0u;
+        if (mc_fwstore_any_active_transfer(mc_udiv32(now_ms, 1000u))) {
+            g_fwp.at_ms = now_ms + FWP_INSTALL_WAIT_MS;
+            return 0u;
+        }
+        fwp_do_commit(node, ota_sess, now_ms);
+        return 0u;
+    }
+
+    /* STEP_READY: handle on-device UI prompt Accept / Reject / 60s timeout even if fw.auto == off */
+    if (g_fwp.step == FWP_STEP_READY) {
+        u32 *dec_p = (u32 *)mc_weak_ptr(&g_ui_ota_decision);
+        u32 *st_p  = (u32 *)mc_weak_ptr(&g_ui_ota_state);
+        u8 dec = dec_p ? (u8)(*dec_p) : 0u;
+        if (dec == (u8)OTA_DECISION_ACCEPT) {
+            *dec_p = OTA_DECISION_NONE;
+            fwp_start_install(now_ms);
+            return 0u;
+        }
+        if (dec == (u8)OTA_DECISION_REJECT) {
+            g_fwp.prompt_until_ms = 0u;
+            fwp_clear_ui_overlay();
+            fwp_set_ui_chk(OTA_CHK_AVAILABLE);
+            return 0u;
+        }
+        if (g_fwp.prompt_until_ms != 0u && st_p && (u8)(*st_p) == (u8)OTA_UI_PROMPT &&
+            (i32)(now_ms - g_fwp.prompt_until_ms) >= 0) {
+            g_fwp.prompt_until_ms = 0u;
+            fwp_clear_ui_overlay();
+            fwp_set_ui_chk(OTA_CHK_AVAILABLE);
+        }
+        return 0u;
+    }
+
     if (g_cli_prefs.fw_mode == 0u && g_fwp.by_hand == FWP_HAND_NONE) {
         if (g_fwp.step != FWP_STEP_SLEEP && g_fwp.step != FWP_STEP_READY) {
             mc_fwpull_abort_if_off(ota_sess);
@@ -1276,7 +1386,6 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
         return 0u;
     }
 
-    if (g_fwp.step == FWP_STEP_READY) return 0u;
     if ((i32)(now_ms - g_fwp.at_ms) < 0) return 0u;
 
     u32 now_sec = mc_udiv32(now_ms, 1000u);
@@ -1298,16 +1407,6 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
             g_fwp.at_ms = now_ms + 500u;
             return 0u;
         }
-    }
-
-    /* ---- STEP_INSTALL: deferred commit while serving neighbor ---- */
-    if (g_fwp.step == FWP_STEP_INSTALL) {
-        if (mc_fwstore_any_active_transfer(now_sec)) {
-            g_fwp.at_ms = now_ms + FWP_INSTALL_WAIT_MS;
-            return 0u;
-        }
-        fwp_do_commit(node, ota_sess, now_ms);
-        return 0u;
     }
 
     /* ---- STEP_LOAD: stream up to 8 pieces from local FlashFwStore ---- */
