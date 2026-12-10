@@ -337,7 +337,6 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
             g_comp_hash_mode = hm;
             node->flags = (u16)((node->flags & ~NODE_FLAG_HASH_MODE_MASK) |
                                 ((u16)hm << NODE_FLAG_HASH_MODE_SHIFT));
-            g_comp_gps_dirty = 1u;
             put_cstr(w, "OK");
         } else {
             put_cstr(w, "Error, must be 0,1, or 2");
@@ -364,6 +363,14 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         if (rl > 0u && !mc_str_starts(rb, rl, "Err") && !mc_str_starts(rb, rl, "err") &&
             !mc_str_starts(rb, rl, "Unknown") && !mc_str_starts(rb, rl, "??")) {
             g_cli_prefs.prefs_dirty = 1u;
+            if (mc_str_starts(s, n, "set name ")) {
+                g_comp_name_dirty = 1u;
+            } else if (mc_str_starts(s, n, "set multi.acks ")) {
+                g_comp_multi_acks = g_cli_prefs.multi_acks;
+            } else if (mc_str_starts(s, n, "set advert.loc ") ||
+                       mc_str_starts(s, n, "gps advert ")) {
+                g_comp_loc_policy = node->advert_loc_policy;
+            }
         }
     }
     return wrap_frame(out_frame, w->pos);
@@ -599,6 +606,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen < 9u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         node->lat_udeg = (i32)mc_rd_le32(in + 1u);
         node->lon_udeg = (i32)mc_rd_le32(in + 5u);
+        mc_cli_prefs_ensure_init();
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
 
     case CMD_SET_ADVERT_NAME: {
@@ -612,6 +621,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         }
         node->node_name[i] = 0u;
         g_comp_name_dirty = 1u;
+        mc_cli_prefs_ensure_init();
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
     }
 
@@ -632,6 +643,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         node->radio.cr           = cr;
         node->radio.preamble_len = (sf <= 8u) ? 32u : 16u;
         node->flags |= NODE_FLAG_RADIO_DIRTY;
+        mc_cli_prefs_ensure_init();
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
     }
 
@@ -641,6 +654,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (tx < -9 || tx > 22) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         node->radio.tx_power = tx;
         node->flags |= NODE_FLAG_RADIO_DIRTY;
+        mc_cli_prefs_ensure_init();
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
     }
 
@@ -765,6 +780,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen == 1u) {
             g_comp_scope_name[0] = 0u;
             memset(g_comp_scope_key, 0, 16u);
+            mc_cli_prefs_ensure_init();
+            g_cli_prefs.prefs_dirty = 1u;
             return finish_ok(out_frame, &w);
         }
         if (plen < 48u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
@@ -774,6 +791,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         memcpy(g_comp_scope_name, in + 1u, nlen);
         g_comp_scope_name[nlen] = 0u;
         memcpy(g_comp_scope_key, in + 32u, 16u);
+        mc_cli_prefs_ensure_init();
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
     }
 
@@ -806,6 +825,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (pin != 0u && (pin < 100000u || pin > 999999u)) {
             return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         }
+        mc_cli_prefs_ensure_init();
         g_comp_ble_pin          = pin;
         g_comp_pin_dirty        = 1u;
         g_cli_prefs.ble_pin     = pin;
@@ -866,6 +886,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             } else {
                 return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
             }
+            mc_cli_prefs_ensure_init();
             g_cli_prefs.prefs_dirty = 1u;
             return finish_ok(out_frame, &w);
         }
@@ -879,6 +900,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             g_comp_screen_mode  = m;
             g_comp_screen_dirty = 1u;
             g_comp_gps_dirty    = 1u;
+            mc_cli_prefs_ensure_init();
+            g_cli_prefs.prefs_dirty = 1u;
             return finish_ok(out_frame, &w);
         }
         if (colon == 11u && k[0] == 'f' && k[6] == 'g') {
@@ -886,6 +909,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             if (v[0] == '1' || (vn >= 2u && v[0] == 'o' && v[1] == 'n')) g_comp_fg_en = 1u;
             else if (v[0] == '0' || (vn >= 2u && v[0] == 'o' && v[1] == 'f')) g_comp_fg_en = 0u;
             else return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+            mc_cli_prefs_ensure_init();
+            g_cli_prefs.prefs_dirty = 1u;
             return finish_ok(out_frame, &w);
         }
         if (colon == 9u && k[0] == 't' && k[4] == '_') {
@@ -902,6 +927,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             if (v[0] == '0' || (vn == 3u && v[0] == 'o' && v[1] == 'f')) tm = TIME_MODE_OFF;
             else if (v[0] == '2' || v[0] == 'a') tm = TIME_MODE_AUTO;
             if (mc_timesync_set_mode) mc_timesync_set_mode(tm);
+            mc_cli_prefs_ensure_init();
+            g_cli_prefs.prefs_dirty = 1u;
             return finish_ok(out_frame, &w);
         }
         return finish_ok(out_frame, &w);
@@ -911,6 +938,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen < 9u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         g_comp_rx_delay_ms   = mc_rd_le32(in + 1u);
         g_comp_airtime_milli = mc_rd_le32(in + 5u);
+        mc_cli_prefs_ensure_init();
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
 
     case CMD_GET_TUNING_PARAMS:
@@ -921,15 +950,21 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
 
     case CMD_SET_OTHER_PARAMS:
         if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        mc_cli_prefs_ensure_init();
         g_comp_manual_add = in[1] & 1u;
         if (plen >= 3u) g_comp_telem_modes = in[2];
-        if (plen >= 4u) g_comp_loc_policy  = in[3];
-        if (plen >= 5u) g_comp_multi_acks  = in[4] & 1u;
-        if (plen >= 6u) {
-            mc_cli_prefs_ensure_init();
-            g_cli_prefs.max_resend_attempts = (in[5] <= 3u) ? in[5] : 3u;
-            g_cli_prefs.prefs_dirty = 1u;
+        if (plen >= 4u) {
+            g_comp_loc_policy = in[3];
+            node->advert_loc_policy = (in[3] <= 2u) ? in[3] : 0u;
         }
+        if (plen >= 5u) {
+            g_comp_multi_acks = in[4] & 1u;
+            g_cli_prefs.multi_acks = g_comp_multi_acks;
+        }
+        if (plen >= 6u) {
+            g_cli_prefs.max_resend_attempts = (in[5] <= 3u) ? in[5] : 3u;
+        }
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
 
     case CMD_GET_STATS: {
@@ -981,6 +1016,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         g_comp_autoadd_cfg = in[1];
         if (plen >= 3u) g_comp_autoadd_hops = (in[2] > 64u) ? 64u : in[2];
+        mc_cli_prefs_ensure_init();
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
 
     case CMD_GET_AUTOADD_CONFIG:
@@ -1015,6 +1052,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         g_comp_hash_mode = in[2];
         node->flags = (u16)((node->flags & ~NODE_FLAG_HASH_MODE_MASK) |
                             ((u16)in[2] << NODE_FLAG_HASH_MODE_SHIFT));
+        mc_cli_prefs_ensure_init();
+        g_cli_prefs.prefs_dirty = 1u;
         return finish_ok(out_frame, &w);
 
     case CMD_SHARE_CONTACT: {
@@ -1084,6 +1123,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         }
         memcpy(node->prv_key, in + 1u, 64u);
         mc_ed25519_derive_pub(node->prv_key, node->pub_key);
+        g_comp_identity_dirty = 1u;
         return finish_ok(out_frame, &w);
 
     case CMD_SEND_RAW_DATA: {
@@ -1266,6 +1306,10 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         }
         g_comp_contact_cnt    = 0u;
         g_comp_contacts_dirty = 0u;
+        g_comp_channels_dirty = 0u;
+        g_comp_identity_dirty = 0u;
+        g_comp_gps_dirty      = 0u;
+        g_cli_prefs.prefs_dirty = 0u;
         g_msgq_count       = 0u;
         g_msgq_head        = 0u;
         g_comp_conn_cnt    = 0u;

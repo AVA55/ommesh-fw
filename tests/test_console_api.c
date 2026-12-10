@@ -24,10 +24,39 @@ extern u32  mc_repeater_save_identity(const void *node, const void *fl, u32 data
 extern u32  mc_repeater_erase_storage(const void *fl, u32 data_base);
 extern u32  mc_companion_save_prefs(void *node, const void *fl, u32 comp_base, u8 *scratch_4k);
 extern u32  mc_companion_load_prefs(void *node, const void *fl, u32 comp_base, u8 *scratch_4k);
+extern u32  mc_companion_save_identity(const void *node, const void *fl, u32 comp_base);
+extern u32  mc_companion_save_channels(const void *fl, u32 comp_base, u8 *scratch_4k);
+extern u32  mc_companion_load_channels(const void *fl, u32 comp_base, u8 *scratch_4k);
 extern u32  mc_companion_save_contacts(const void *fl, u32 comp_base, u32 comp_size);
 extern u32  mc_companion_load_contacts(const void *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k);
+extern i32  mc_storage_load_pair_safe(const void *fl, u32 a0, u32 a1, u8 *out, u32 cap);
+extern void mc_timesync_set_mode(u32 mode);
+extern u32  mc_timesync_get_mode(void);
 extern u32  g_comp_contact_cnt;
 extern u32  g_comp_contacts_dirty;
+extern u32  g_comp_name_dirty;
+extern u8   g_comp_channels_dirty;
+extern u8   g_comp_identity_dirty;
+extern u8   g_comp_gps_dirty;
+extern u32  g_comp_ch_inited;
+extern u8   g_comp_channels[];
+extern u8   g_comp_scope_name[];
+extern u8   g_comp_scope_key[];
+extern u8   g_comp_manual_add;
+extern u8   g_comp_telem_modes;
+extern u8   g_comp_loc_policy;
+extern u8   g_comp_multi_acks;
+extern u8   g_comp_autoadd_cfg;
+extern u8   g_comp_autoadd_hops;
+extern u32  g_comp_rx_delay_ms;
+extern u32  g_comp_airtime_milli;
+extern u8   g_comp_led_en;
+extern u8   g_comp_ui_show_clock;
+extern u8   g_comp_screen_mode;
+extern i32  g_comp_tz_sec;
+extern u8   g_rptr_wifi_ssid[];
+extern u8   g_rptr_wifi_pwd[];
+extern u32  g_rptr_wifi_en;
 extern u32  g_comp_mclg_off;
 extern u8   g_comp_contacts[];
 extern void mc_cli_region_reset(void);
@@ -3811,6 +3840,454 @@ static void test_sec25_batt_cutoff(void) {
     sec_end();
 }
 
+/* ============================================================================
+ * 26. Exhaustive Companion Settings Flash Persistence Roundtrip
+ * ============================================================================ */
+static u32 comp_bin_cmd(const u8 *body, u32 blen) {
+    t_in[0] = COMP_FRAME_IN;
+    wr_le16(t_in + 1u, (u16)blen);
+    memcpy(t_in + 3u, body, blen);
+    memset(t_out, 0, sizeof(t_out));
+    return mc_companion_handle_frame(t_node_c, t_in, 3u + blen, t_out, sizeof(t_out));
+}
+
+static void test_sec26_comp_full_persistence(void) {
+    sec_begin("26. Companion Exhaustive Flash Persistence Roundtrip");
+    u32 n, flen;
+    TestPersistRetry retry;
+    memset(&retry, 0, sizeof(retry));
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    init_nodes();
+    mc_cli_prefs_reset();
+    g_comp_ch_inited = 0u;
+    memset(g_comp_channels, 0, COMP_MAX_CHANNELS * COMP_CHAN_STRIDE);
+    g_comp_channels_dirty = 0u;
+    g_comp_identity_dirty = 0u;
+    g_comp_name_dirty = 0u;
+    g_comp_gps_dirty = 0u;
+    memset(g_gps_cli_cfg, 0, 24u);
+
+    /* Ensure initial flush sees clean state */
+    expect_cond("c26: clean prefs_dirty before edits",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 0u, "clean");
+
+    /* --- A. Binary CMD_SET_* opcodes & dirty-flag verification --- */
+    u8 b[80];
+
+    /* 1. CMD_SET_ADVERT_NAME */
+    b[0] = CMD_SET_ADVERT_NAME;
+    memcpy(b + 1u, "CompPersist", 11u);
+    g_comp_name_dirty = 0u;
+    flen = comp_bin_cmd(b, 12u);
+    expect_cond("c26: CMD_SET_ADVERT_NAME OK + dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK && g_comp_name_dirty == 1u &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "name");
+
+    /* 2. CMD_SET_ADVERT_LATLON (signed microdegrees: -33.868820, +151.209295) */
+    b[0] = CMD_SET_ADVERT_LATLON;
+    wr_le32(b + 1u, (u32)(-33868820));
+    wr_le32(b + 5u, 151209295u);
+    flen = comp_bin_cmd(b, 9u);
+    expect_cond("c26: CMD_SET_ADVERT_LATLON OK + dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "latlon");
+
+    /* 3. CMD_SET_RADIO_PARAMS (915.125 MHz, 125 kHz, SF9, CR6) */
+    b[0] = CMD_SET_RADIO_PARAMS;
+    wr_le32(b + 1u, 915125u);
+    wr_le32(b + 5u, 125000u);
+    b[9] = 9u;
+    b[10] = 6u;
+    flen = comp_bin_cmd(b, 11u);
+    expect_cond("c26: CMD_SET_RADIO_PARAMS OK + dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "radio");
+
+    /* 4. CMD_SET_RADIO_TX_POWER (18 dBm) */
+    b[0] = CMD_SET_RADIO_TX_POWER;
+    b[1] = 18u;
+    flen = comp_bin_cmd(b, 2u);
+    expect_cond("c26: CMD_SET_RADIO_TX_POWER OK + dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "tx");
+
+    /* 5. CMD_SET_DEVICE_PIN (482910) */
+    b[0] = CMD_SET_DEVICE_PIN;
+    wr_le32(b + 1u, 482910u);
+    flen = comp_bin_cmd(b, 5u);
+    expect_cond("c26: CMD_SET_DEVICE_PIN OK + dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "pin");
+
+    /* 6. CMD_SET_DEFAULT_FLOOD_SCOPE ("#eu-west", 16B key) */
+    memset(b, 0, 48u);
+    b[0] = CMD_SET_DEFAULT_FLOOD_SCOPE;
+    memcpy(b + 1u, "#eu-west", 8u);
+    for (u32 i = 0u; i < 16u; i++) b[32u + i] = (u8)(0x10u + i);
+    flen = comp_bin_cmd(b, 48u);
+    expect_cond("c26: CMD_SET_DEFAULT_FLOOD_SCOPE OK + dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "scope");
+
+    /* 7. CMD_SET_PATH_HASH_MODE (2) */
+    b[0] = CMD_SET_PATH_HASH_MODE;
+    b[1] = 0u;
+    b[2] = 2u;
+    flen = comp_bin_cmd(b, 3u);
+    expect_cond("c26: CMD_SET_PATH_HASH_MODE OK + dirty + flags",
+                flen == 4u && t_out[3] == RESP_CODE_OK && g_comp_hash_mode == 2u &&
+                ((rd_le16(t_node_c + NODE_OFF_FLAGS) & NODE_FLAG_HASH_MODE_MASK) >> NODE_FLAG_HASH_MODE_SHIFT) == 2u &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "hash_mode");
+
+    /* 8. CMD_SET_TUNING_PARAMS (rx=1234, af=5678) */
+    b[0] = CMD_SET_TUNING_PARAMS;
+    wr_le32(b + 1u, 1234u);
+    wr_le32(b + 5u, 5678u);
+    flen = comp_bin_cmd(b, 9u);
+    expect_cond("c26: CMD_SET_TUNING_PARAMS OK + dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "tuning");
+
+    /* 9. CMD_SET_OTHER_PARAMS (manual_add=1, telem=0x07, loc=2, multi_acks=1, max_resend=3) */
+    b[0] = CMD_SET_OTHER_PARAMS;
+    b[1] = 1u; b[2] = 0x07u; b[3] = 2u; b[4] = 1u; b[5] = 3u;
+    flen = comp_bin_cmd(b, 6u);
+    expect_cond("c26: CMD_SET_OTHER_PARAMS OK + dirty + split-brain sync",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                t_node_c[NODE_OFF_ADVERT_LOC_POLICY] == 2u && g_comp_loc_policy == 2u &&
+                g_comp_multi_acks == 1u &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "other");
+    /* Verify CMD_SET_OTHER_PARAMS also dirties when plen==2 (only manual_add) */
+    b[0] = CMD_SET_OTHER_PARAMS;
+    b[1] = 1u;
+    flen = comp_bin_cmd(b, 2u);
+    expect_cond("c26: CMD_SET_OTHER_PARAMS plen=2 sets dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "other2");
+    n = comp_cmd("get multi.acks");  expect_eq("c26: CLI sees binary multi_acks", t_resp, n, "> 1");
+    n = comp_cmd("get advert.loc");  expect_eq("c26: CLI sees binary advert.loc", t_resp, n, "> prefs");
+
+    /* 10. CMD_SET_AUTOADD_CONFIG (cfg=0x05, hops=12) */
+    b[0] = CMD_SET_AUTOADD_CONFIG;
+    b[1] = 0x05u;
+    b[2] = 12u;
+    flen = comp_bin_cmd(b, 3u);
+    expect_cond("c26: CMD_SET_AUTOADD_CONFIG OK + dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "autoadd");
+
+    /* 11. CMD_SET_CUSTOM_VAR (led:0, screen:manual, flood_guard:1, time_sync:auto) */
+    b[0] = CMD_SET_CUSTOM_VAR;
+    memcpy(b + 1u, "led:0", 5u);
+    flen = comp_bin_cmd(b, 6u);
+    expect_cond("c26: custom led:0 dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "led0");
+
+    memcpy(b + 1u, "screen:manual", 13u);
+    flen = comp_bin_cmd(b, 14u);
+    expect_cond("c26: custom screen:manual dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK && g_comp_gps_dirty == 1u &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "scr");
+
+    memcpy(b + 1u, "flood_guard:1", 13u);
+    flen = comp_bin_cmd(b, 14u);
+    expect_cond("c26: custom flood_guard:1 dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "fg1");
+
+    memcpy(b + 1u, "time_sync:auto", 14u);
+    flen = comp_bin_cmd(b, 15u);
+    expect_cond("c26: custom time_sync:auto dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK &&
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "ts_auto");
+
+    /* 12. CMD_SET_CHANNEL (slots 1, 7, 39) */
+    g_comp_channels_dirty = 0u;
+    memset(b, 0, 50u);
+    b[0] = CMD_SET_CHANNEL; b[1] = 1u; memcpy(b + 2u, "TeamA", 5u);
+    for (u32 i = 0u; i < 16u; i++) b[34u + i] = (u8)(0xA1u + i);
+    flen = comp_bin_cmd(b, 50u);
+    expect_cond("c26: CMD_SET_CHANNEL #1 OK + dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK && g_comp_channels_dirty == 1u, "ch1");
+
+    memset(b, 0, 50u);
+    b[0] = CMD_SET_CHANNEL; b[1] = 7u; memcpy(b + 2u, "Ops7", 4u);
+    for (u32 i = 0u; i < 16u; i++) b[34u + i] = (u8)(0x71u + i);
+    comp_bin_cmd(b, 50u);
+
+    memset(b, 0, 50u);
+    b[0] = CMD_SET_CHANNEL; b[1] = 39u; memcpy(b + 2u, "Edge39", 6u);
+    for (u32 i = 0u; i < 16u; i++) b[34u + i] = (u8)(0x39u + i);
+    comp_bin_cmd(b, 50u);
+
+    /* 13. CMD_IMPORT_PRIVATE_KEY */
+    u8 imp_prv[64], imp_pub[32];
+    mc_ed25519_from_seed(SEED_NEW, imp_prv, imp_pub);
+    b[0] = CMD_IMPORT_PRIVATE_KEY;
+    memcpy(b + 1u, imp_prv, 64u);
+    g_comp_identity_dirty = 0u;
+    flen = comp_bin_cmd(b, 65u);
+    expect_cond("c26: CMD_IMPORT_PRIVATE_KEY OK + dirty",
+                flen == 4u && t_out[3] == RESP_CODE_OK && g_comp_identity_dirty == 1u &&
+                memcmp(t_node_c + NODE_OFF_PUB_KEY, imp_pub, 32u) == 0, "imp_key");
+
+    /* --- B. Companion CLI settings + split-brain CLI->binary sync --- */
+    g_comp_name_dirty = 0u;
+    n = comp_cmd("set name CliRename");
+    expect_cond("c26: CLI set name sets g_comp_name_dirty",
+                str_eq_n(t_resp, n, "OK") && g_comp_name_dirty == 1u, "cli_name_dirty");
+    comp_cmd("set name CompPersist");
+
+    comp_cmd("set multi.acks 0");
+    expect_cond("c26: CLI set multi.acks 0 mirrors to g_comp_multi_acks", g_comp_multi_acks == 0u, "ma0");
+    comp_cmd("set multi.acks 1");
+    expect_cond("c26: CLI set multi.acks 1 mirrors to g_comp_multi_acks", g_comp_multi_acks == 1u, "ma1");
+
+    comp_cmd("set advert.loc share");
+    expect_cond("c26: CLI set advert.loc share mirrors to g_comp_loc_policy", g_comp_loc_policy == 1u, "loc1");
+    comp_cmd("gps advert prefs");
+    expect_cond("c26: CLI gps advert prefs mirrors to g_comp_loc_policy", g_comp_loc_policy == 2u, "loc2");
+
+    comp_cmd("set repeat on");
+    comp_cmd("set flood.max 11");
+    comp_cmd("set flood.max.unscoped 4");
+    comp_cmd("set flood.max.advert 2");
+    comp_cmd("set ble.name PersistedBLE");
+    comp_cmd("set rtpath on");
+    comp_cmd("set radio.rxgain on");
+    comp_cmd("set int.thresh 15");
+    comp_cmd("set cad on");
+    comp_cmd("set rxdelay 1.75");
+    comp_cmd("set txdelay 0.6");
+    comp_cmd("set direct.txdelay 0.3");
+    comp_cmd("set af 3.5");
+    comp_cmd("set agc.reset.interval 40");
+    comp_cmd("set advert.interval 80");
+    comp_cmd("set flood.advert.interval 18");
+    comp_cmd("set ui.show_clock 1");
+    comp_cmd("set tz.offset -3.5");
+    comp_cmd("set adc.multiplier 1.725");
+    comp_cmd("set batt.cutoff 3.15");
+    comp_cmd("set batt.resume 3.75");
+    comp_cmd("set batt.sleep 45");
+    comp_cmd("set wifi.ssid CompNet");
+    comp_cmd("set wifi.pwd SecretPass99");
+    comp_cmd("set wifi.enabled 1");
+    comp_cmd("set fw.auto download");
+    comp_cmd("set fw.channel dev");
+    comp_cmd("set fw.server ota.example.net");
+    comp_cmd("set fw.root off");
+    comp_cmd("gps on");
+    comp_cmd("gps period 300");
+    comp_cmd("gps firstfix 900");
+
+    /* --- C. Save identity, prefs, channels to simulated flash --- */
+    expect_cond("c26: save_identity", mc_companion_save_identity(t_node_c, &k_con_fl, 0u) == 1u, "id_save");
+    expect_cond("c26: save_prefs",    mc_companion_save_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u, "prefs_save");
+    expect_cond("c26: save_channels", mc_companion_save_channels(&k_con_fl, 0u, g_con_scratch) == 1u, "ch_save");
+
+    /* --- D. Wipe ALL Companion RAM state to defaults --- */
+    memset(t_node_c, 0, sizeof(t_node_c));
+    t_node_c[NODE_OFF_ROLE] = MC_ADV_TYPE_CHAT;
+    mc_cli_prefs_reset();
+    g_comp_ble_pin       = 0u;
+    memset(g_comp_ble_name, 0, 32u);
+    g_comp_hash_mode     = 0u;
+    g_comp_fg_en         = 0u;
+    g_comp_manual_add    = 0u;
+    g_comp_telem_modes   = 0x02u;
+    g_comp_loc_policy    = 0u;
+    g_comp_multi_acks    = 0u;
+    g_comp_autoadd_cfg   = 0u;
+    g_comp_autoadd_hops  = 64u;
+    g_comp_rx_delay_ms   = 0u;
+    g_comp_airtime_milli = 0u;
+    memset(g_comp_scope_name, 0, 32u);
+    memset(g_comp_scope_key, 0, 16u);
+    g_comp_led_en        = 1u;
+    g_comp_ui_show_clock = 0u;
+    g_comp_screen_mode   = 0u;
+    g_comp_tz_sec        = 0;
+    g_comp_ch_inited     = 0u;
+    memset(g_comp_channels, 0, COMP_MAX_CHANNELS * COMP_CHAN_STRIDE);
+    g_comp_channels_dirty = 0u;
+    g_comp_identity_dirty = 0u;
+    memset(g_gps_cli_cfg, 0, 24u);
+    memset(g_rptr_wifi_ssid, 0, 36u);
+    memset(g_rptr_wifi_pwd, 0, 68u);
+    g_rptr_wifi_en       = 0u;
+    mc_timesync_set_mode(TIME_MODE_LISTEN);
+
+    /* Simulate MCFW_DEFAULT_ROOT_EN pre-populating a default root before prefs load */
+    comp_cmd("set fw.root bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+    /* --- E. Reload identity, prefs, channels from simulated flash --- */
+    i32 id_n = mc_storage_load_pair_safe(&k_con_fl, 0u, 0x1000u, g_con_scratch, 128u);
+    expect_cond("c26: load identity 96B", id_n == 96, "96B");
+    if (id_n == 96) {
+        memcpy(t_node_c + NODE_OFF_PRV_KEY, g_con_scratch, 64u);
+        memcpy(t_node_c + NODE_OFF_PUB_KEY, g_con_scratch + 64u, 32u);
+    }
+    expect_cond("c26: load_prefs",    mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u, "prefs_ld");
+    expect_cond("c26: load_channels", mc_companion_load_channels(&k_con_fl, 0u, g_con_scratch) == 1u, "ch_ld");
+    expect_cond("c26: load_channels does not dirty", g_comp_channels_dirty == 0u, "clean_ch");
+
+    /* --- F. Assert EVERY SINGLE SETTING survived --- */
+    /* Identity */
+    expect_cond("c26: imported prv_key restored", memcmp(t_node_c + NODE_OFF_PRV_KEY, imp_prv, 64u) == 0, "prv");
+    expect_cond("c26: imported pub_key restored", memcmp(t_node_c + NODE_OFF_PUB_KEY, imp_pub, 32u) == 0, "pub");
+
+    /* Binary CMD_APP_START (SELF_INFO) */
+    b[0] = CMD_APP_START;
+    flen = comp_bin_cmd(b, 1u);
+    expect_cond("c26: SELF_INFO frame", flen > 57u && t_out[3] == RESP_CODE_SELF_INFO, "self_info");
+    expect_cond("c26: SELF_INFO tx=18", (i8)t_out[5] == 18, "tx18");
+    expect_cond("c26: SELF_INFO lat=-33868820", (i32)rd_le32(t_out + 39u) == -33868820, "lat");
+    expect_cond("c26: SELF_INFO lon=151209295", (i32)rd_le32(t_out + 43u) == 151209295, "lon");
+    expect_cond("c26: SELF_INFO multi_acks=1", t_out[47] == 1u, "ma1");
+    expect_cond("c26: SELF_INFO loc_policy=2", t_out[48] == 2u, "loc2");
+    expect_cond("c26: SELF_INFO telem_modes=0x07", t_out[49] == 0x07u, "telem7");
+    expect_cond("c26: SELF_INFO manual_add=1", t_out[50] == 1u, "madd1");
+    expect_cond("c26: SELF_INFO freq=915125kHz", rd_le32(t_out + 51u) == 915125u, "freq");
+    expect_cond("c26: SELF_INFO bw=125000", rd_le32(t_out + 55u) == 125000u, "bw");
+    expect_cond("c26: SELF_INFO sf=9 cr=6", t_out[59] == 9u && t_out[60] == 6u, "sf9cr6");
+    expect_cond("c26: SELF_INFO name=CompPersist", memcmp(t_out + 61u, "CompPersist", 11u) == 0, "nm");
+
+    /* Binary CMD_DEVICE_QUERY (pin, client_repeat, hash_mode) */
+    b[0] = CMD_DEVICE_QUERY; b[1] = 3u;
+    flen = comp_bin_cmd(b, 2u);
+    expect_cond("c26: DEVICE_INFO pin=482910", rd_le32(t_out + 7u) == 482910u, "pin");
+    expect_cond("c26: DEVICE_INFO client_repeat=1", t_out[83] == 1u, "repeat1");
+    expect_cond("c26: DEVICE_INFO hash_mode=2", t_out[84] == 2u, "hm2");
+    expect_cond("c26: node->flags hash_mode=2 restored",
+                ((rd_le16(t_node_c + NODE_OFF_FLAGS) & NODE_FLAG_HASH_MODE_MASK) >> NODE_FLAG_HASH_MODE_SHIFT) == 2u, "flag_hm2");
+
+    /* Binary CMD_GET_TUNING_PARAMS */
+    b[0] = CMD_GET_TUNING_PARAMS;
+    flen = comp_bin_cmd(b, 1u);
+    expect_cond("c26: tuning_params restored",
+                flen == 12u && t_out[3] == RESP_CODE_TUNING_PARAMS &&
+                rd_le32(t_out + 4u) == 1234u && rd_le32(t_out + 8u) == 5678u, "tune");
+
+    /* Binary CMD_GET_AUTOADD_CONFIG */
+    b[0] = CMD_GET_AUTOADD_CONFIG;
+    flen = comp_bin_cmd(b, 1u);
+    expect_cond("c26: autoadd_cfg restored",
+                flen == 6u && t_out[3] == 25u &&
+                t_out[4] == 0x05u && t_out[5] == 12u, "autoadd");
+
+    /* Binary CMD_GET_DEFAULT_FLOOD_SCOPE */
+    b[0] = CMD_GET_DEFAULT_FLOOD_SCOPE;
+    flen = comp_bin_cmd(b, 1u);
+    {
+        u32 key_ok = (flen == 51u && t_out[3] == RESP_CODE_DEFAULT_FLOOD_SCOPE &&
+                      memcmp(t_out + 4u, "#eu-west", 8u) == 0);
+        for (u32 i = 0u; i < 16u && key_ok; i++) {
+            if (t_out[35u + i] != (u8)(0x10u + i)) key_ok = 0u;
+        }
+        expect_cond("c26: default_flood_scope restored", key_ok, "scope");
+    }
+
+    /* Binary CMD_GET_CUSTOM_VARS */
+    b[0] = CMD_GET_CUSTOM_VARS;
+    flen = comp_bin_cmd(b, 1u);
+    expect_has("c26: custom vars screen:manual", t_out + 4u, flen - 4u, "screen:manual");
+    expect_has("c26: custom vars led:0", t_out + 4u, flen - 4u, "led:0");
+    expect_has("c26: custom vars flood_guard:1", t_out + 4u, flen - 4u, "flood_guard:1");
+    expect_has("c26: custom vars time_sync:auto", t_out + 4u, flen - 4u, "time_sync:auto");
+
+    /* Binary CMD_GET_CHANNEL (0=Public, 1=TeamA, 7=Ops7, 39=Edge39) */
+    b[0] = CMD_GET_CHANNEL; b[1] = 0u;
+    flen = comp_bin_cmd(b, 2u);
+    expect_cond("c26: ch0 Public intact", flen == 53u && memcmp(t_out + 5u, "Public", 6u) == 0, "ch0");
+    b[1] = 1u; flen = comp_bin_cmd(b, 2u);
+    expect_cond("c26: ch1 TeamA restored",
+                flen == 53u && memcmp(t_out + 5u, "TeamA", 5u) == 0 && t_out[37] == 0xA1u && t_out[52] == 0xB0u, "ch1");
+    b[1] = 7u; flen = comp_bin_cmd(b, 2u);
+    expect_cond("c26: ch7 Ops7 restored",
+                flen == 53u && memcmp(t_out + 5u, "Ops7", 4u) == 0 && t_out[37] == 0x71u && t_out[52] == 0x80u, "ch7");
+    b[1] = 39u; flen = comp_bin_cmd(b, 2u);
+    expect_cond("c26: ch39 Edge39 restored",
+                flen == 53u && memcmp(t_out + 5u, "Edge39", 6u) == 0 && t_out[37] == 0x39u && t_out[52] == 0x48u, "ch39");
+
+    /* CLI getters verify every single CLI setting */
+    n = comp_cmd("get name");                  expect_eq("c26: get name", t_resp, n, "> CompPersist");
+    n = comp_cmd("get lat");                   expect_eq("c26: get lat", t_resp, n, "> -33.868820");
+    n = comp_cmd("get lon");                   expect_eq("c26: get lon", t_resp, n, "> 151.209295");
+    n = comp_cmd("get repeat");                expect_eq("c26: get repeat", t_resp, n, "> on");
+    n = comp_cmd("get flood.max");             expect_eq("c26: get flood.max", t_resp, n, "> 11");
+    n = comp_cmd("get flood.max.unscoped");    expect_eq("c26: get flood.max.unscoped", t_resp, n, "> 4");
+    n = comp_cmd("get flood.max.advert");      expect_eq("c26: get flood.max.advert", t_resp, n, "> 2");
+    n = comp_cmd("get ble.name");              expect_eq("c26: get ble.name", t_resp, n, "> PersistedBLE");
+    n = comp_cmd("get rtpath");                expect_eq("c26: get rtpath", t_resp, n, "> on");
+    n = comp_cmd("get radio.rxgain");          expect_eq("c26: get radio.rxgain", t_resp, n, "> on");
+    n = comp_cmd("get int.thresh");            expect_eq("c26: get int.thresh", t_resp, n, "> 15");
+    n = comp_cmd("get cad");                   expect_eq("c26: get cad", t_resp, n, "> on");
+    n = comp_cmd("get rxdelay");               expect_eq("c26: get rxdelay", t_resp, n, "> 1.75");
+    n = comp_cmd("get txdelay");               expect_eq("c26: get txdelay", t_resp, n, "> 0.6");
+    n = comp_cmd("get direct.txdelay");        expect_eq("c26: get direct.txdelay", t_resp, n, "> 0.3");
+    n = comp_cmd("get af");                    expect_eq("c26: get af", t_resp, n, "> 3.5");
+    n = comp_cmd("get agc.reset.interval");    expect_eq("c26: get agc.reset.interval", t_resp, n, "> 40");
+    n = comp_cmd("get advert.interval");       expect_eq("c26: get advert.interval", t_resp, n, "> 80");
+    n = comp_cmd("get flood.advert.interval"); expect_eq("c26: get flood.advert.interval", t_resp, n, "> 18");
+    n = comp_cmd("get multi.acks");            expect_eq("c26: get multi.acks", t_resp, n, "> 1");
+    n = comp_cmd("get max.resend");            expect_has("c26: get max.resend", t_resp, n, "> 3, resends ");
+    n = comp_cmd("get advert.loc");            expect_eq("c26: get advert.loc", t_resp, n, "> prefs");
+    n = comp_cmd("get ui.show_clock");         expect_eq("c26: get ui.show_clock", t_resp, n, "> 1");
+    n = comp_cmd("get screen");                expect_eq("c26: get screen", t_resp, n, "> manual");
+    n = comp_cmd("get led");                   expect_eq("c26: get led", t_resp, n, "> off");
+    n = comp_cmd("get tz.offset");             expect_eq("c26: get tz.offset", t_resp, n, "> -3.5");
+    n = comp_cmd("get adc.multiplier");        expect_eq("c26: get adc.multiplier", t_resp, n, "> 1.725");
+    n = comp_cmd("get batt.cutoff");           expect_eq("c26: get batt.cutoff", t_resp, n, "> 3.15V");
+    n = comp_cmd("get batt.resume");           expect_eq("c26: get batt.resume", t_resp, n, "> 3.75V");
+    n = comp_cmd("get batt.sleep");            expect_eq("c26: get batt.sleep", t_resp, n, "> 45 min");
+    n = comp_cmd("get wifi.ssid");             expect_eq("c26: get wifi.ssid", t_resp, n, "> CompNet");
+    n = comp_cmd("get wifi.pwd");              expect_eq("c26: get wifi.pwd", t_resp, n, "> SecretPass99");
+    n = comp_cmd("get wifi.enabled");          expect_eq("c26: get wifi.enabled", t_resp, n, "> 1");
+    n = comp_cmd("get fw.auto");               expect_eq("c26: get fw.auto", t_resp, n, "> download");
+    n = comp_cmd("get fw.channel");            expect_eq("c26: get fw.channel", t_resp, n, "> dev");
+    n = comp_cmd("get fw.server");             expect_eq("c26: get fw.server", t_resp, n, "> ota.example.net");
+    n = comp_cmd("get fw.root");               expect_pfx("c26: get fw.root stays off (no default resurrection)", t_resp, n, "> none");
+    n = comp_cmd("gps");                       expect_pfx("c26: gps on restored", t_resp, n, "> on");
+    n = comp_cmd("gps period");                expect_eq("c26: gps period 300s", t_resp, n, "> 300s");
+    n = comp_cmd("gps firstfix");              expect_eq("c26: gps firstfix 900s", t_resp, n, "> 900s");
+
+    /* --- G. Channel deletion (including slot 0 Public) & scope clear persistence --- */
+    memset(b, 0, 50u);
+    b[0] = CMD_SET_CHANNEL; b[1] = 0u; /* empty name deletes Public */
+    comp_bin_cmd(b, 50u);
+    b[1] = 7u; /* delete Ops7 */
+    comp_bin_cmd(b, 50u);
+    expect_cond("c26: channel delete marks dirty", g_comp_channels_dirty == 1u, "ch_del_dirty");
+    expect_cond("c26: save deleted channels", mc_companion_save_channels(&k_con_fl, 0u, g_con_scratch) == 1u, "ch_del_save");
+
+    /* Clear default flood scope */
+    b[0] = CMD_SET_DEFAULT_FLOOD_SCOPE;
+    comp_bin_cmd(b, 1u);
+    expect_cond("c26: clear scope flushes prefs",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, 0) == 1u, "clr_scope");
+
+    /* Wipe channels & scope, reload */
+    g_comp_ch_inited = 0u;
+    memset(g_comp_channels, 0, COMP_MAX_CHANNELS * COMP_CHAN_STRIDE);
+    memset(g_comp_scope_name, 0, 32u);
+    memset(g_comp_scope_key, 0, 16u);
+    mc_companion_load_channels(&k_con_fl, 0u, g_con_scratch);
+    mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch);
+
+    b[0] = CMD_GET_CHANNEL; b[1] = 0u; flen = comp_bin_cmd(b, 2u);
+    expect_cond("c26: ch0 Public stayed deleted", flen == 53u && t_out[5] == 0u, "ch0_del");
+    b[1] = 7u; flen = comp_bin_cmd(b, 2u);
+    expect_cond("c26: ch7 Ops7 stayed deleted", flen == 53u && t_out[5] == 0u, "ch7_del");
+    b[1] = 1u; flen = comp_bin_cmd(b, 2u);
+    expect_cond("c26: ch1 TeamA still intact", flen == 53u && memcmp(t_out + 5u, "TeamA", 5u) == 0, "ch1_ok");
+    b[0] = CMD_GET_DEFAULT_FLOOD_SCOPE; flen = comp_bin_cmd(b, 1u);
+    expect_cond("c26: default scope stayed cleared", flen == 4u && t_out[3] == RESP_CODE_DEFAULT_FLOOD_SCOPE, "scope_clr");
+
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -3840,6 +4317,7 @@ void test_main(void) {
     test_sec23_issues_33_35();
     test_sec24_led_off_tx();
     test_sec25_batt_cutoff();
+    test_sec26_comp_full_persistence();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

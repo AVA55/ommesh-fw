@@ -191,6 +191,8 @@ extern u8           g_comp_autoadd_cfg;
 extern u8           g_comp_ui_show_clock;
 extern u8           g_comp_ts_dirty;
 extern u8           g_comp_gps_dirty;
+extern u8           g_comp_channels_dirty;
+extern u8           g_comp_identity_dirty;
 extern u8           g_comp_rx_consumed;
 extern u32          g_comp_ack_delay_ms;
 extern i32          g_comp_tz_sec;
@@ -222,6 +224,9 @@ u32  mc_companion_ota_check_trigger(NodeState *node, void *ota_sess, Packet *out
 u32  mc_companion_ota_check_rx(NodeState *node, const Packet *pkt);
 
 u32  mc_companion_find_pub_by_prefix6(const u8 *prefix6, u8 *out_pub32);
+u32  mc_companion_save_identity(const NodeState *node, const FlashOps *fl, u32 comp_base);
+u32  mc_companion_save_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
+u32  mc_companion_load_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
 u32  mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size);
 u32  mc_companion_load_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k);
 #if defined(ARCH_ARM)

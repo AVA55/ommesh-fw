@@ -82,6 +82,8 @@ u8           g_comp_autoadd_cfg;
 u8           g_comp_ui_show_clock;
 u8           g_comp_ts_dirty;
 u8           g_comp_gps_dirty;
+u8           g_comp_channels_dirty;
+u8           g_comp_identity_dirty;
 u8           g_comp_rx_consumed;
 u32          g_comp_ack_delay_ms;
 i32          g_comp_tz_sec;
@@ -249,6 +251,7 @@ void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_le
     if (idx >= COMP_MAX_CHANNELS) return;
     CompChannel *slot = &g_comp_channels[idx];
     memset(slot, 0, sizeof(*slot));
+    g_comp_channels_dirty = 1u;
     if (!name) return;
 
     u32 nlen = 0;
@@ -272,7 +275,9 @@ void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_le
 void mc_companion_init_channels(void) {
     if (g_comp_ch_inited) return;
     g_comp_ch_inited = 1u;
+    u8 saved_dirty = g_comp_channels_dirty;
     mc_companion_set_channel(0u, (const u8 *)"Public", k_pub_psk, 16u);
+    g_comp_channels_dirty = saved_dirty;
 }
 
 static u32 cmp_is_channel_frame(u8 code) {

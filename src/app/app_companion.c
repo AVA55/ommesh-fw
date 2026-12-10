@@ -707,17 +707,63 @@ static void comp_mcui_poll_save(u32 force) {
         ps->prefs_dirty = 0u;
         g_comp_gps_dirty = 1u;
     }
-    if (g_comp_gps_dirty == 0u && g_cli_prefs.prefs_dirty == 0u) return;
+    if (g_comp_gps_dirty == 0u && g_cli_prefs.prefs_dirty == 0u &&
+        g_comp_channels_dirty == 0u && g_comp_identity_dirty == 0u) {
+        return;
+    }
 #if defined(ARCH_XTENSA)
     /* Defer ESP32-S3 SPI flash erase while BLE is connected (rsil 15 would stall link) */
     if (force == 0u && hal_ble_is_connected() != 0u) return;
 #endif
     u32 now_ms = hal_millis();
     if (force != 0u) {
+        g_comp_persist_retry.fail_streak   = 0u;
         g_comp_persist_retry.next_retry_ms = now_ms;
-        g_comp_ui_retry.next_retry_ms = now_ms;
+        g_comp_ui_retry.fail_streak        = 0u;
+        g_comp_ui_retry.next_retry_ms      = now_ms;
+    }
+    if (g_comp_identity_dirty != 0u) {
+        u32 id_ok = 1u;
+#if !defined(ARCH_RV32)
+        hal_wdt_feed();
+#endif
+#if defined(ARCH_ARM)
+        if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
+            id_ok = mc_companion_save_identity(&g_node_state, (const FlashOps *)g_app_flash_ops,
+                                               g_comp_mcrs_base);
+        }
+#else
+        if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u) {
+            id_ok = mc_companion_save_identity(&g_node_state, &g_esp_flash_ops, g_esp_comp_base);
+        }
+#endif
+        if (id_ok != 0u) g_comp_identity_dirty = 0u;
+    }
+    if (g_comp_channels_dirty != 0u) {
+        u32 ch_ok = 1u;
+#if !defined(ARCH_RV32)
+        hal_wdt_feed();
+#endif
+#if defined(ARCH_ARM)
+        if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
+            ch_ok = mc_companion_save_channels((const FlashOps *)g_app_flash_ops,
+                                               g_comp_mcrs_base, g_plan_buf);
+        }
+#elif defined(ARCH_RV32)
+        if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u) {
+            ch_ok = mc_companion_save_channels(&g_esp_flash_ops, g_esp_comp_base, g_app_ota_slot);
+        }
+#else
+        if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u) {
+            ch_ok = mc_companion_save_channels(&g_esp_flash_ops, g_esp_comp_base, g_nvm_stage);
+        }
+#endif
+        if (ch_ok != 0u) g_comp_channels_dirty = 0u;
     }
     if (g_cli_prefs.prefs_dirty != 0u) {
+#if !defined(ARCH_RV32)
+        hal_wdt_feed();
+#endif
 #if defined(ARCH_ARM)
         if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
             mc_companion_flush_prefs(&g_node_state, (const FlashOps *)g_app_flash_ops,
@@ -745,7 +791,7 @@ static void comp_mcui_poll_save(u32 force) {
 #endif
     }
     if (g_comp_gps_dirty == 0u) return;
-    if (g_comp_ui_retry.fail_streak != 0u &&
+    if (force == 0u && g_comp_ui_retry.fail_streak != 0u &&
         (i32)(now_ms - g_comp_ui_retry.next_retry_ms) < 0) {
         return;
     }
@@ -792,6 +838,49 @@ static void comp_mcui_poll_save(u32 force) {
         mc_buf_puts(line, sizeof(line), &lpos, "s\r\n");
         comp_persist_log_cb(line, lpos);
     }
+}
+
+static void comp_flush_ble_bonds(u32 force) {
+#if defined(ARCH_ARM)
+    (void)force;
+    const u8 *bptr = NULL;
+    u32 blen = sd_ble_take_bonds_dirty(&bptr);
+    if (blen > 0u && bptr != NULL) {
+        if (g_nrf_sim_flash_ptr == 0u) {
+            mc_storage_save_pair_safe(g_app_flash_ops, BLE_BONDS_FLASH_A, BLE_BONDS_FLASH_B, bptr, blen);
+        }
+        if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
+            mc_storage_save_pair_safe(g_app_flash_ops,
+                                      g_comp_mcrs_base + 0x8000u,
+                                      g_comp_mcrs_base + 0x9000u, bptr, blen);
+        }
+    }
+#else
+#if defined(ARCH_XTENSA)
+    if (force == 0u && hal_ble_is_connected() != 0u) return;
+#else
+    (void)force;
+#endif
+    const u8 *bptr = NULL;
+    u32 blen = hal_ble_take_bonds_dirty(&bptr);
+    if (blen > 0u && bptr != NULL && g_esp_sim_flash_ptr == 0u
+        && g_esp_comp_base != 0u && g_esp_comp_size >= 0xA000u) {
+        mc_storage_save_pair_safe(&g_esp_flash_ops,
+                                  g_esp_comp_base + 0x8000u,
+                                  g_esp_comp_base + 0x9000u, bptr, blen);
+    }
+#endif
+}
+
+static void comp_flush_before_shutdown(void) {
+#if defined(ARCH_XTENSA)
+    if (g_esp_sim_flash_ptr == 0u) {
+        void (*bstop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
+        if (bstop) bstop();
+    }
+#endif
+    comp_mcui_poll_save(1u);
+    comp_flush_ble_bonds(1u);
 }
 
 /* ============================================================================
@@ -854,6 +943,7 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
             g_esp_ota_reboot_req = 0u;
             if (g_esp_sim_flash_ptr == 0u) {
                 hal_delay_ms(100u);
+                comp_flush_before_shutdown();
                 hal_reboot();
             }
         }
@@ -874,6 +964,7 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
         g_esp_ota_reboot_req = 0u;
         if (g_esp_sim_flash_ptr == 0u) {
             hal_delay_ms(100u);
+            comp_flush_before_shutdown();
             hal_reboot();
         }
     }
@@ -890,17 +981,24 @@ static void comp_factory_erase_flash(void) {
 #if defined(ARCH_ARM)
     if (g_nrf_sim_flash_ptr != 0u) return;
     if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
-        mc_repeater_erase_storage((const FlashOps *)g_app_flash_ops, g_comp_mcrs_base);
+        u32 sz = (g_comp_mcrs_size != 0u) ? g_comp_mcrs_size : 0x10000u;
+        for (u32 off = 0u; off + OTA_SECTOR_SIZE <= sz; off += OTA_SECTOR_SIZE) {
+            hal_wdt_feed();
+            _app_fl_erase(NULL, g_comp_mcrs_base + off, OTA_SECTOR_SIZE);
+        }
     }
     _app_fl_erase(NULL, BLE_BONDS_FLASH_A, OTA_SECTOR_SIZE);
     _app_fl_erase(NULL, BLE_BONDS_FLASH_B, OTA_SECTOR_SIZE);
+    _app_fl_erase(NULL, UI_PREFS_FLASH_A, OTA_SECTOR_SIZE);
+    _app_fl_erase(NULL, UI_PREFS_FLASH_B, OTA_SECTOR_SIZE);
 #else
     if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u) return;
-    u32 lim = (g_esp_comp_size < 0x10000u) ? g_esp_comp_size : 0x10000u;
+    u32 lim = g_esp_comp_size;
     for (u32 off = 0u; off + 0x1000u <= lim; off += 0x1000u) {
 #if defined(ARCH_RV32)
         ((i32 (*)(void *, u32))(void *)g_esp_flash_ops.erase)(g_esp_flash_ops.ctx, g_esp_comp_base + off);
 #else
+        hal_wdt_feed();
         g_esp_flash_ops.erase(g_esp_flash_ops.ctx, g_esp_comp_base + off, 0x1000u);
 #endif
     }
@@ -1017,97 +1115,54 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
         if (g_low_batt_sleep_req != 0u) {
             g_low_batt_sleep_req = 0u;
             g_batt_low_streak = 0u;
-            comp_mcui_poll_save(1u);
             comp_refresh_ui(now_ms);
             u32 sleep_s = (u32)g_cli_prefs.batt_sleep_min * 60u;
             u32 (*dslp)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)hal_deep_sleep_sec);
-#if defined(ARCH_ARM)
-            if (g_nrf_sim_flash_ptr == 0u && dslp) {
-                for (u32 i = 0u; i < 50u; i++) {
-                    hal_wdt_feed();
-                    hal_usbd_poll();
-                    hal_delay_ms(10u);
-                }
-                radio_sleep_hw();
-                sd_ble_stop();
-                hal_display_off();
-                hal_delay_ms(10u);
-                for (;;) {
-                    u32 wake = dslp(sleep_s);
-                    if (wake != 0u) break;
-                    u32 mv = hal_read_batt_mv();
-                    if (!mc_batt_resume_should_sleep(mv, comp_is_ext_powered())) break;
-                }
-                hal_reboot();
-            }
-#elif defined(ARCH_RV32)
             if (g_esp_sim_flash_ptr == 0u && dslp) {
                 hal_delay_ms(500u);
                 radio_sleep_hw();
-                void (*bstop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
-                if (bstop) bstop();
-                for (;;) {
-                    u32 wake = dslp(sleep_s);
-                    if (wake != 0u) break;
-                    u32 mv = hal_read_batt_mv();
-                    if (!mc_batt_resume_should_sleep(mv, comp_is_ext_powered())) break;
-                }
-                hal_reboot();
-            }
-#else
-            if (g_esp_sim_flash_ptr == 0u && dslp) {
-                hal_delay_ms(500u);
-                radio_sleep_hw();
-                void (*bstop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
-                if (bstop) bstop();
+                comp_flush_before_shutdown();
                 void (*wslp)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wifi_rf_sleep);
                 if (wslp) wslp();
                 app_off_ui();
                 hal_delay_ms(10u);
                 dslp(sleep_s);
                 hal_reboot();
+            } else {
+                comp_flush_before_shutdown();
             }
-#endif
         }
         if (g_node_state.flags & NODE_FLAG_POWEROFF) {
-            comp_mcui_poll_save(1u);
             comp_refresh_ui(now_ms);
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_POWEROFF);
-#if defined(ARCH_ARM)
-            if (g_nrf_sim_flash_ptr == 0u) {
-                for (u32 i = 0u; i < 50u; i++) {
-                    hal_wdt_feed();
-                    hal_usbd_poll();
-                    hal_delay_ms(10u);
-                }
-                radio_sleep_hw();
-                sd_ble_stop();
-                hal_display_off();
-                hal_delay_ms(10u);
-                void (*pwr)(void) = (void (*)(void))mc_weak_ptr((void *)hal_power_off);
-                if (pwr) pwr();
-            }
-#else
             if (g_esp_sim_flash_ptr == 0u) {
                 hal_delay_ms(500u);
                 radio_sleep_hw();
-                void (*bstop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
-                if (bstop) bstop();
-#if defined(ARCH_XTENSA)
+                comp_flush_before_shutdown();
                 void (*wslp)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wifi_rf_sleep);
                 if (wslp) wslp();
                 app_off_ui();
                 hal_delay_ms(10u);
-#endif
                 void (*pwr)(void) = (void (*)(void))mc_weak_ptr((void *)hal_power_off);
                 if (pwr) pwr();
+            } else {
+                comp_flush_before_shutdown();
             }
-#endif
         }
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
-            if (g_cli_prefs.erase_req == 0u) comp_contacts_poll_save(1u);
-            comp_factory_erase_flash();
-            hal_delay_ms(50u);
+            g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
+            if (g_esp_sim_flash_ptr == 0u) {
+                hal_wdt_feed();
+                hal_delay_ms(50u);
+                void (*bstop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
+                if (bstop) bstop();
+            }
+            if (g_cli_prefs.erase_req == 0u) {
+                comp_mcui_poll_save(1u);
+                comp_flush_ble_bonds(1u);
+            } else {
+                comp_factory_erase_flash();
+            }
             hal_reboot();
         }
 #endif
@@ -1125,18 +1180,7 @@ static void comp_poll_ble(u32 now_ms) {
         comp_refresh_ui(now_ms);
     }
 
-    const u8 *bptr = NULL;
-    u32 blen = sd_ble_take_bonds_dirty(&bptr);
-    if (blen > 0u && bptr != NULL) {
-        if (g_nrf_sim_flash_ptr == 0u) {
-            mc_storage_save_pair_safe(g_app_flash_ops, BLE_BONDS_FLASH_A, BLE_BONDS_FLASH_B, bptr, blen);
-        }
-        if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
-            mc_storage_save_pair_safe(g_app_flash_ops,
-                                      g_comp_mcrs_base + 0x8000u,
-                                      g_comp_mcrs_base + 0x9000u, bptr, blen);
-        }
-    }
+    comp_flush_ble_bonds(0u);
 
     for (;;) {
         u32 n = sd_ble_recv_frame(g_frm_in + 3, 244u);
@@ -1152,19 +1196,7 @@ static void comp_poll_ble(u32 now_ms) {
     hal_ble_poll(now_ms);
 
     /* Persist BLE LESC bonds (deferred while connected on ESP32-S3) */
-#if defined(ARCH_XTENSA)
-    if (hal_ble_is_connected() == 0u)
-#endif
-    {
-        const u8 *bptr = NULL;
-        u32 blen = hal_ble_take_bonds_dirty(&bptr);
-        if (blen > 0u && bptr != NULL && g_esp_sim_flash_ptr == 0u
-            && g_esp_comp_base != 0u && g_esp_comp_size >= 0xA000u) {
-            mc_storage_save_pair_safe(&g_esp_flash_ops,
-                                      g_esp_comp_base + 0x8000u,
-                                      g_esp_comp_base + 0x9000u, bptr, blen);
-        }
-    }
+    comp_flush_ble_bonds(0u);
 
     for (;;) {
         u32 plen = hal_ble_recv_frame(g_ble_rx_frame, 256u);
@@ -2252,6 +2284,7 @@ void app_main(void) {
             g_esp_ota_reboot_req = 0u;
             if (g_esp_sim_flash_ptr == 0u) {
                 hal_delay_ms(100u);
+                comp_flush_before_shutdown();
                 hal_reboot();
             }
         }
@@ -2259,11 +2292,11 @@ void app_main(void) {
         if (g_low_batt_sleep_req != 0u) {
             g_low_batt_sleep_req = 0u;
             g_batt_low_streak = 0u;
-            comp_mcui_poll_save(1u);
             comp_refresh_ui(now_ms);
             u32 sleep_s = (u32)g_cli_prefs.batt_sleep_min * 60u;
             u32 (*dslp)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)hal_deep_sleep_sec);
 #if defined(ARCH_ARM)
+            comp_flush_before_shutdown();
             if (g_nrf_sim_flash_ptr == 0u && dslp) {
                 for (u32 i = 0u; i < 50u; i++) {
                     hal_wdt_feed();
@@ -2283,6 +2316,7 @@ void app_main(void) {
                 hal_reboot();
             }
 #elif defined(ARCH_RV32)
+            comp_flush_before_shutdown();
             if (g_esp_sim_flash_ptr == 0u && dslp) {
                 hal_delay_ms(500u);
                 radio_sleep_hw();
@@ -2300,22 +2334,23 @@ void app_main(void) {
             if (g_esp_sim_flash_ptr == 0u && dslp) {
                 hal_delay_ms(500u);
                 radio_sleep_hw();
-                void (*bstop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
-                if (bstop) bstop();
+                comp_flush_before_shutdown();
                 void (*wslp)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wifi_rf_sleep);
                 if (wslp) wslp();
                 app_off_ui();
                 hal_delay_ms(10u);
                 dslp(sleep_s);
                 hal_reboot();
+            } else {
+                comp_flush_before_shutdown();
             }
 #endif
         }
         if (g_node_state.flags & NODE_FLAG_POWEROFF) {
-            comp_mcui_poll_save(1u);
             comp_refresh_ui(now_ms);
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_POWEROFF);
 #if defined(ARCH_ARM)
+            comp_flush_before_shutdown();
             if (g_nrf_sim_flash_ptr == 0u) {
                 for (u32 i = 0u; i < 50u; i++) {
                     hal_wdt_feed();
@@ -2329,31 +2364,43 @@ void app_main(void) {
                 void (*pwr)(void) = (void (*)(void))mc_weak_ptr((void *)hal_power_off);
                 if (pwr) pwr();
             }
-#else
+#elif defined(ARCH_RV32)
+            comp_flush_before_shutdown();
             if (g_esp_sim_flash_ptr == 0u) {
                 hal_delay_ms(500u);
                 radio_sleep_hw();
                 void (*bstop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
                 if (bstop) bstop();
-#if defined(ARCH_XTENSA)
+                void (*pwr)(void) = (void (*)(void))mc_weak_ptr((void *)hal_power_off);
+                if (pwr) pwr();
+            }
+#else
+            if (g_esp_sim_flash_ptr == 0u) {
+                hal_delay_ms(500u);
+                radio_sleep_hw();
+                comp_flush_before_shutdown();
                 void (*wslp)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wifi_rf_sleep);
                 if (wslp) wslp();
                 app_off_ui();
                 hal_delay_ms(10u);
-#endif
                 void (*pwr)(void) = (void (*)(void))mc_weak_ptr((void *)hal_power_off);
                 if (pwr) pwr();
+            } else {
+                comp_flush_before_shutdown();
             }
 #endif
         }
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
-            if (g_cli_prefs.erase_req == 0u) comp_contacts_poll_save(1u);
-            comp_factory_erase_flash();
 #if defined(ARCH_ARM)
             if (g_nrf_sim_flash_ptr == 0u) {
                 hal_wdt_feed();
                 hal_delay_ms(400u);
+            }
+            if (g_cli_prefs.erase_req == 0u) {
+                comp_flush_before_shutdown();
+            } else {
+                comp_factory_erase_flash();
             }
             sd_ble_stop();
             hal_reboot();
@@ -2363,6 +2410,18 @@ void app_main(void) {
                 hal_wdt_feed();
 #endif
                 hal_delay_ms(1200u);
+#if defined(ARCH_XTENSA)
+                void (*bstop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
+                if (bstop) bstop();
+#endif
+            }
+            if (g_cli_prefs.erase_req == 0u) {
+                comp_mcui_poll_save(1u);
+                comp_flush_ble_bonds(1u);
+            } else {
+                comp_factory_erase_flash();
+            }
+            if (g_esp_sim_flash_ptr == 0u) {
                 hal_reboot();
             }
 #endif

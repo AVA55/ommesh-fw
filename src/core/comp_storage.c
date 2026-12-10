@@ -12,6 +12,7 @@ extern u32 mc_storage_log_append_stream(const void *fl_ptr, u32 start, u32 end,
 extern i32 mc_storage_log_find_latest(const void *fl_ptr, u32 start, u32 end,
                                       u32 *out_data_addr) __attribute__((weak));
 extern u32  g_fem_lna_en __attribute__((weak));
+extern GpsCliCfg g_gps_cli_cfg __attribute__((weak));
 extern void mc_stats_note_err_event(void) __attribute__((weak));
 
 OtaPolicy g_comp_ota_policy;
@@ -92,9 +93,11 @@ static void commit_one_contact(const u8 *rec151, u32 *cnt_io) {
 }
 
 static void apply_channels(const u8 *buf, u32 len) {
+    u8 saved_dirty = g_comp_channels_dirty;
     for (u32 off = 0; off + 65u <= len; off += 65u) {
         mc_companion_set_channel(buf[off], buf + off + 1u, buf + off + 33u, 32u);
     }
+    g_comp_channels_dirty = saved_dirty;
 }
 
 static void copy_cstr_lim(const char *src, u8 *dst, u32 max_chars) {
@@ -199,7 +202,10 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             if (agc <= 1020u) cp->agc_reset_s = (u16)agc;
         } else if ((v = match_pfx(p, "multi_acks=")) != 0) {
             u32 ma = parse_scaled(v, 1u);
-            if (ma <= 1u) cp->multi_acks = (u8)ma;
+            if (ma <= 1u) {
+                cp->multi_acks    = (u8)ma;
+                g_comp_multi_acks = (u8)ma;
+            }
         } else if ((v = match_pfx(p, "max_resend=")) != 0) {
             u32 mr = parse_scaled(v, 1u);
             cp->max_resend_attempts = (mr <= 3u) ? (u8)mr : 3u;
@@ -244,7 +250,69 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             }
         } else if ((v = match_pfx(p, "advert_loc_policy=")) != 0) {
             u32 ap = parse_scaled(v, 1u);
-            if (ap <= 2u) node->advert_loc_policy = (u8)ap;
+            if (ap <= 2u) {
+                node->advert_loc_policy = (u8)ap;
+                g_comp_loc_policy       = (u8)ap;
+            }
+        } else if ((v = match_pfx(p, "manual_add=")) != 0) {
+            g_comp_manual_add = parse_scaled(v, 1u) ? 1u : 0u;
+        } else if ((v = match_pfx(p, "telem_modes=")) != 0) {
+            u32 tm = parse_scaled(v, 1u);
+            if (tm <= 255u) g_comp_telem_modes = (u8)tm;
+        } else if ((v = match_pfx(p, "autoadd_cfg=")) != 0) {
+            u32 ac = parse_scaled(v, 1u);
+            if (ac <= 255u) g_comp_autoadd_cfg = (u8)ac;
+        } else if ((v = match_pfx(p, "autoadd_hops=")) != 0) {
+            u32 ah = parse_scaled(v, 1u);
+            if (ah <= 64u) g_comp_autoadd_hops = (u8)ah;
+        } else if ((v = match_pfx(p, "tune_rx_ms=")) != 0) {
+            g_comp_rx_delay_ms = parse_scaled(v, 1u);
+        } else if ((v = match_pfx(p, "tune_af=")) != 0) {
+            g_comp_airtime_milli = parse_scaled(v, 1u);
+        } else if ((v = match_pfx(p, "repeat=")) != 0) {
+            if (parse_scaled(v, 1u)) node->flags |= 1u;
+            else                     node->flags &= (u16)~1u;
+        } else if ((v = match_pfx(p, "flood_max=")) != 0) {
+            u32 fm = parse_scaled(v, 1u);
+            if (fm <= 64u) {
+                node->max_hops = (u8)fm;
+                node->flags |= NODE_FLAG_FLOOD_MAX_SET;
+            }
+        } else if ((v = match_pfx(p, "flood_max_unscoped=")) != 0) {
+            u32 fmu = parse_scaled(v, 1u);
+            if (fmu <= 64u) {
+                node->flood_max_unscoped = (u8)fmu;
+                node->flags |= NODE_FLAG_FLOOD_UNSCOPED_SET;
+            }
+        } else if ((v = match_pfx(p, "flood_max_advert=")) != 0) {
+            u32 fma = parse_scaled(v, 1u);
+            if (fma <= 64u) {
+                node->flood_max_advert = (u8)fma;
+                node->flags |= NODE_FLAG_FLOOD_ADVERT_SET;
+            }
+        } else if ((v = match_pfx(p, "gps_en=")) != 0) {
+            u8 en = parse_scaled(v, 1u) ? 1u : 0u;
+            GpsCliCfg *gps = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+            if (gps) {
+                gps->enabled = en;
+                gps->hw_on   = en;
+            }
+        } else if ((v = match_pfx(p, "gps_period=")) != 0) {
+            u32 ps = parse_scaled(v, 1u);
+            if (ps <= 86400u) {
+                node->gps_period_s = (ps > 0xFFFFu) ? 0xFFFFu : (u16)ps;
+                GpsCliCfg *gps = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+                if (gps) gps->period_s = ps;
+            }
+        } else if ((v = match_pfx(p, "gps_firstfix=")) != 0) {
+            u32 ff = parse_scaled(v, 1u);
+            if (ff <= 86400u) {
+                GpsCliCfg *gps = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+                if (gps) {
+                    gps->firstfix_s = ff;
+                    gps->flags     |= 0x08u; /* GPS_FLAG_FIRSTFIX_SET */
+                }
+            }
         } else if ((v = match_pfx(p, "wifi_ssid=")) != 0) {
             copy_cstr_lim(v, g_rptr_wifi_ssid, 32u);
         } else if ((v = match_pfx(p, "wifi_pwd=")) != 0) {
@@ -270,7 +338,11 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             cp->fw_source_len = (u8)sl;
         } else if ((v = match_pfx(p, "hash_mode=")) != 0) {
             u32 hm = parse_scaled(v, 1u);
-            if (hm <= 2u) g_comp_hash_mode = (u8)hm;
+            if (hm <= 2u) {
+                g_comp_hash_mode = (u8)hm;
+                node->flags = (u16)((node->flags & (u16)~NODE_FLAG_HASH_MODE_MASK) |
+                                    ((u16)hm << NODE_FLAG_HASH_MODE_SHIFT));
+            }
         } else if ((v = match_pfx(p, "defs_nm=")) != 0) {
             copy_cstr_lim(v, g_comp_scope_name, 31u);
         } else if ((v = match_pfx(p, "defs_key=")) != 0) {
@@ -282,9 +354,14 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 v += 2;
             }
         } else if ((v = match_pfx(p, "ota_root=")) != 0) {
-            u32 rc = parse_fps(v, g_comp_ota_roots);
-            g_comp_ota_policy.root_cnt = rc;
-            cp->fw_root_cnt = (u8)rc;
+            if (*v == '\0' || match_pfx(v, "off") != 0) {
+                g_comp_ota_policy.root_cnt = 0u;
+                cp->fw_root_cnt = 0u;
+            } else {
+                u32 rc = parse_fps(v, g_comp_ota_roots);
+                g_comp_ota_policy.root_cnt = rc;
+                cp->fw_root_cnt = (u8)rc;
+            }
         } else if ((v = match_pfx(p, "ota_owner=")) != 0) {
             u32 oc = parse_fps(v, g_comp_ota_owners);
             g_comp_ota_policy.owner_cnt = oc;
@@ -882,6 +959,64 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
 
 #endif
 
+static void comp_put_udeg(u8 *out, u32 cap, u32 *pos, const char *k, i32 udeg) {
+    mc_buf_puts(out, cap, pos, k);
+    mc_buf_putc(out, cap, pos, '=');
+    u32 mag;
+    if (udeg < 0) {
+        mc_buf_putc(out, cap, pos, '-');
+        mag = (u32)(0u - (u32)udeg);
+    } else {
+        mag = (u32)udeg;
+    }
+    u32 rem = 0u;
+    u32 deg = mc_udivmod32(mag, 1000000u, &rem);
+    mc_buf_put_u32(out, cap, pos, deg);
+    mc_buf_putc(out, cap, pos, '.');
+    u32 lo = 0u;
+    u32 hi = mc_udivmod32(rem, 1000u, &lo);
+    mc_buf_put_3dig(out, cap, pos, hi);
+    mc_buf_put_3dig(out, cap, pos, lo);
+    mc_buf_putc(out, cap, pos, '\n');
+}
+
+u32 mc_companion_save_identity(const NodeState *node, const FlashOps *fl, u32 comp_base) {
+    if (!node || !fl || !mc_storage_save_pair_safe) return 0u;
+    u8 id96[96];
+    memcpy(id96,       node->prv_key, 64u);
+    memcpy(id96 + 64u, node->pub_key, 32u);
+    return mc_storage_save_pair_safe(fl, comp_base, comp_base + 0x1000u, id96, 96u);
+}
+
+u32 mc_companion_save_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k) {
+    if (!fl || !scratch_4k || !mc_storage_save_pair_safe) return 0u;
+    u32 pos = 0u;
+    if (g_comp_channels[0].used == 0u) {
+        /* Explicit zero tombstone for slot 0 so default "Public" does not resurrect */
+        memset(scratch_4k, 0, 65u);
+        pos = 65u;
+    }
+    for (u32 i = 0u; i < COMP_MAX_CHANNELS; i++) {
+        const CompChannel *ch = &g_comp_channels[i];
+        if (!ch->used) continue;
+        if (pos + 65u > 3072u) break;
+        scratch_4k[pos] = (u8)i;
+        memcpy(scratch_4k + pos + 1u,  ch->name,   32u);
+        memcpy(scratch_4k + pos + 33u, ch->secret, 32u);
+        pos += 65u;
+    }
+    return mc_storage_save_pair_safe(fl, comp_base + 0x4000u, comp_base + 0x5000u, scratch_4k, pos);
+}
+
+u32 mc_companion_load_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k) {
+    if (!fl || !scratch_4k || !mc_storage_load_pair_safe) return 0u;
+    mc_companion_init_channels();
+    i32 n = mc_storage_load_pair_safe(fl, comp_base + 0x4000u, comp_base + 0x5000u, scratch_4k, 3072u);
+    if (n < 65) return 0u;
+    apply_channels(scratch_4k, (u32)n);
+    return 1u;
+}
+
 u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k) {
     if (!node || !fl || !scratch_4k || !mc_storage_save_pair_safe) return 0u;
     mc_cli_prefs_ensure_init();
@@ -943,6 +1078,49 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_puts(scratch_4k, cap, &pos, "batt_resume="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_resume_mv); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "batt_sleep="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_sleep_min); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "advert_loc_policy="); mc_buf_put_u32(scratch_4k, cap, &pos, node->advert_loc_policy); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    comp_put_udeg(scratch_4k, cap, &pos, "lat", node->lat_udeg);
+    comp_put_udeg(scratch_4k, cap, &pos, "lon", node->lon_udeg);
+    mc_buf_puts(scratch_4k, cap, &pos, "manual_add="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_manual_add ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "telem_modes="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_telem_modes); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "autoadd_cfg="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_autoadd_cfg); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "autoadd_hops="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_autoadd_hops); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "tune_rx_ms="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_rx_delay_ms); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "tune_af="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_airtime_milli); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "repeat="); mc_buf_put_u32(scratch_4k, cap, &pos, (node->flags & 1u) ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    {
+        u32 fm_save = ((node->flags & NODE_FLAG_FLOOD_MAX_SET) != 0u || node->max_hops != 0u)
+                      ? (u32)node->max_hops : (u32)RPTR_MAX_FLOOD_HOPS;
+        mc_buf_puts(scratch_4k, cap, &pos, "flood_max="); mc_buf_put_u32(scratch_4k, cap, &pos, fm_save); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if ((node->flags & NODE_FLAG_FLOOD_UNSCOPED_SET) != 0u || node->flood_max_unscoped != 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "flood_max_unscoped="); mc_buf_put_u32(scratch_4k, cap, &pos, node->flood_max_unscoped); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if ((node->flags & NODE_FLAG_FLOOD_ADVERT_SET) != 0u || node->flood_max_advert != 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "flood_max_advert="); mc_buf_put_u32(scratch_4k, cap, &pos, node->flood_max_advert); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    {
+        GpsCliCfg *gps = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+        if (gps) {
+            mc_buf_puts(scratch_4k, cap, &pos, "gps_en="); mc_buf_put_u32(scratch_4k, cap, &pos, gps->enabled ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+            mc_buf_puts(scratch_4k, cap, &pos, "gps_period="); mc_buf_put_u32(scratch_4k, cap, &pos, gps->period_s); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+            if (gps->flags & 0x08u) {
+                mc_buf_puts(scratch_4k, cap, &pos, "gps_firstfix="); mc_buf_put_u32(scratch_4k, cap, &pos, gps->firstfix_s); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+            }
+        } else if (node->gps_period_s != 0u) {
+            mc_buf_puts(scratch_4k, cap, &pos, "gps_period="); mc_buf_put_u32(scratch_4k, cap, &pos, node->gps_period_s); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+        }
+    }
+    {
+        i32 q = (i32)node->tz_quarter_hrs;
+        mc_buf_puts(scratch_4k, cap, &pos, "tz_offset=");
+        if (q < 0) { mc_buf_putc(scratch_4k, cap, &pos, '-'); q = -q; }
+        mc_buf_put_u32(scratch_4k, cap, &pos, (u32)q >> 2);
+        u32 rq = (u32)q & 3u;
+        if (rq == 1u)      mc_buf_puts(scratch_4k, cap, &pos, ".25");
+        else if (rq == 2u) mc_buf_puts(scratch_4k, cap, &pos, ".5");
+        else if (rq == 3u) mc_buf_puts(scratch_4k, cap, &pos, ".75");
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
     if (g_comp_scope_name[0]) {
         mc_buf_puts(scratch_4k, cap, &pos, "defs_nm=");
         mc_buf_puts(scratch_4k, cap, &pos, (const char *)g_comp_scope_name);
@@ -991,6 +1169,8 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
             mc_buf_put_hex(scratch_4k, cap, &pos, g_comp_ota_roots + i * 32u, 32u);
         }
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    } else {
+        mc_buf_puts(scratch_4k, cap, &pos, "ota_root=off\n");
     }
     if (g_comp_ota_policy.owner_cnt > 0u) {
         mc_buf_puts(scratch_4k, cap, &pos, "ota_owner=");
