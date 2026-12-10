@@ -14,6 +14,8 @@ u16 mock_cmd_log[64];
 u32 mock_pending_cmd;
 u32 mock_irq_flags;
 u32 mock_cad_irq;
+u32 mock_tx_irq;
+u32 mock_irq_read_ms;
 u32 mock_reset_count;
 u32 mock_fem_mode;
 u32 mock_fem_calls;
@@ -42,6 +44,8 @@ void mock_hal_reset(void) {
     mock_pending_cmd = 0;
     mock_irq_flags = 0;
     mock_cad_irq = 0;
+    mock_tx_irq = (1u << 19);
+    mock_irq_read_ms = 0;
     mock_reset_count = 0;
     mock_fem_mode = 0;
     mock_fem_calls = 0;
@@ -112,6 +116,7 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
             return;
         }
         if (len >= 6) {
+            mock_millis += mock_irq_read_ms;
             wr_be32(rx + 2, mock_irq_flags);
         }
         return;
@@ -180,7 +185,7 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         if (len >= 9) memcpy(mock_last_cad, tx + 2, 7);
         break;
     case LR2021_CMD_SET_TX:
-        mock_irq_flags = (1u << 19);
+        mock_irq_flags = mock_tx_irq;
         break;
     case LR2021_CMD_SET_LORA_CAD:
         mock_irq_flags = mock_cad_irq;

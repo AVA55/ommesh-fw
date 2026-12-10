@@ -28,6 +28,7 @@ extern void mock_hal_inject_rx(const u8 *data, u32 len, i8 snr, u8 rssi, u32 irq
 extern void mock_hal_set_cad_irq(u32 irq_val);
 extern u32  mock_cmd_count, mock_reset_count, mock_cal_seen, mock_tx_len, mock_last_sync, mock_rx_has_crc;
 extern u8   mock_tx_fifo[260], mock_xosc_trim[4];
+extern u32  mock_millis, mock_tx_irq, mock_irq_read_ms;
 extern u32  lr2021_init(const void *cfg);
 extern u32  lr2021_tx(const u8 *buf, u32 len);
 extern i32  lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
@@ -249,6 +250,19 @@ int test_main(void) {
     CHECK_EQ(lr2021_tx(tx_msg, sizeof(tx_msg)), 0, "lr2021_tx");
     CHECK_EQ(mock_tx_len, sizeof(tx_msg), "lr2021_tx_len");
     CHECK_MEM(mock_tx_fifo, tx_msg, sizeof(tx_msg), "lr2021_tx_bytes");
+
+    /* The deadline uses elapsed time, including slow IRQ reads and timer wrap. */
+    u32 tx_air = mc_radio_airtime_ms(g_node + NODE_OFF_RADIO, sizeof(tx_msg));
+    u32 tx_budget = tx_air + (tx_air >> 1) + 200u;
+    mock_millis = 0xfffffff0u;
+    u32 tx_start = mock_millis;
+    mock_tx_irq = 0u;         /* no completion IRQ */
+    mock_irq_read_ms = 9u;   /* time spent reading status, besides delay_ms(1) */
+    CHECK_EQ(lr2021_tx(tx_msg, sizeof(tx_msg)), 4u, "lr2021_tx_no_done");
+    u32 elapsed = mock_millis - tx_start;
+    CHECK(elapsed >= tx_budget && elapsed < tx_budget + 11u, "lr2021_tx_elapsed_deadline");
+    mock_tx_irq = 1u << 19;
+    mock_irq_read_ms = 0u;
 
     mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 24, 90, (1u << 18) | (1u << 6)); /* RX_DONE | HEADER_VALID */
     i8 rx_snr = 0; u8 rx_rssi = 0;
