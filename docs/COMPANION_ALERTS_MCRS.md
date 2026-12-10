@@ -9,6 +9,7 @@ repeaters and older clients continue to use their existing behavior.
   A and ground. For bridge operation put the transducer across A/B;
   neither pin may be grounded. D45/P1.13 is a separate active-high LED
   output with an appropriate series resistor, high impedance when idle.
+  Use D45 only if the optional U8 SPI flash is not fitted and D45 is unused.
 * Tiny is a two-note motif plus a gap around 55/45/75 ms. The two D45
   flashes and the gap are each 500 ms. PWM1 and PWM2 run independently,
   so RF TX does not stretch either D45 pulse or skip the second Tiny
