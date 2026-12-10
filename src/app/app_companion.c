@@ -1562,14 +1562,15 @@ static void comp_poll_radio_rx(u32 now_ms) {
         }
 
         if (g_ack_pkt.payload_len != 0u) {
-#if defined(ARCH_ARM)
-            hal_delay_ms(200u);
-#endif
-            comp_tx_packet(&g_ack_pkt);
+            if (mc_comp_txq_push_ack(&g_comp_txq, &g_ack_pkt, now_ms,
+                                     g_comp_ack_delay_ms, g_comp_multi_acks) != 0u &&
+                g_comp_ack_delay_ms == 0u) {
+                comp_flush_pending_tx();
+            }
         }
     }
 
-    if (route_act >= ROUTE_FORWARD_FLOOD) {
+    if (!consumed && route_act >= ROUTE_FORWARD_FLOOD && g_comp_rx_consumed == 0u) {
         g_pkt.path_len = fwd_plen;
 #if defined(ARCH_ARM)
         hal_delay_ms(50u);

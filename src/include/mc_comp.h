@@ -195,6 +195,8 @@ extern u8           g_comp_autoadd_cfg;
 extern u8           g_comp_ui_show_clock;
 extern u8           g_comp_ts_dirty;
 extern u8           g_comp_gps_dirty;
+extern u8           g_comp_rx_consumed;
+extern u32          g_comp_ack_delay_ms;
 extern i32          g_comp_tz_sec;
 
 extern OtaPolicy    g_comp_ota_policy;
@@ -274,6 +276,7 @@ extern u32  mc_mcrs_queue_peer_data(const u8 *frame, u32 len) __attribute__((wea
 extern u32  mc_ack_table_add(void *tbl, u32 ack_crc, u32 now_ms, const u8 *peer_pub32) __attribute__((weak));
 extern u32  mc_ack_table_touch(void *tbl, u32 ack_crc, u32 now_ms) __attribute__((weak));
 extern u32  mc_ack_table_match(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));
+extern u32  mc_ack_table_match_ex(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));
 extern u32  mc_timesync_rx_packet(NodeState *node, const Packet *pkt) __attribute__((weak));
 extern u32  mc_timesync_build_req(NodeState *node, Packet *out_pkt) __attribute__((weak));
 extern void mc_timesync_note_set(NodeState *node, u32 state) __attribute__((weak));

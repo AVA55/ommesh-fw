@@ -120,13 +120,59 @@ static void rx_build_return_pkt(NodeState *node, const Packet *rx_pkt,
     cmp_mark_own_pkt(node, out_ack_pkt);
 }
 
-static u32 emit_ack_match(const NodeState *node, u32 ack_crc, u8 *out_push) {
-    u32 sent_ms = 0;
-    u8 pub32[32];
-    if (!mc_ack_table_match || mc_ack_table_match(0, ack_crc, &sent_ms, pub32) != 1u) return 0u;
+static void rx_build_reciprocal_path(NodeState *node, const Packet *rx_pkt,
+                                     const CompContact *slot, const u8 *secret32,
+                                     Packet *out_path_pkt, u32 delay_ms) {
+    if (!node || !rx_pkt || !slot || !secret32 || !out_path_pkt) return;
+    if (slot->out_path_len == OUT_PATH_UNKNOWN) return;
+
+    u32 in_valid = 0u, out_valid = 0u;
+    u32 in_bytes  = cmp_path_bytes(rx_pkt->path_len, &in_valid);
+    u32 out_bytes = cmp_path_bytes(slot->out_path_len, &out_valid);
+    if (!in_valid || !out_valid || in_bytes + 6u > 160u) return;
+
+    u8 pbuf[164];
+    pbuf[0] = rx_pkt->path_len;
+    if (in_bytes > 0u) memcpy(pbuf + 1u, rx_pkt->path, in_bytes);
+    pbuf[1u + in_bytes] = 0xFFu; /* dummy extra_type (Mesh::createPathReturn) */
+    u32 uniq = node->uptime_ms ^ (node->rtc_sec * 2654435761u) ^ (node->rx_count << 16);
+    mc_wr_le32(pbuf + 2u + in_bytes, uniq);
+
+    memset(out_path_pkt, 0, PKT_OFF_PATH);
+    out_path_pkt->header = (u8)((MC_PT_PATH << 2) | MC_ROUTE_DIRECT);
+    out_path_pkt->path_len = slot->out_path_len;
+    if (out_bytes > 0u) memcpy(out_path_pkt->path, slot->out_path, out_bytes);
+    out_path_pkt->payload[0] = slot->pub_key[0];
+    out_path_pkt->payload[1] = node->pub_key[0];
+    u32 elen = mc_encrypt_then_mac(secret32, out_path_pkt->payload + 2u, pbuf, 6u + in_bytes);
+    out_path_pkt->payload_len = (u16)(elen + 2u);
+    cmp_mark_own_pkt(node, out_path_pkt);
+    g_comp_ack_delay_ms = delay_ms;
+}
+
+static u32 emit_ack_match(const NodeState *node, u32 ack_crc, u8 *out_push,
+                          u8 *out_pfx6, u32 *out_matched) {
+    u32 sent_ms = 0u;
+    u8 pfx6[6];
+    memset(pfx6, 0, sizeof(pfx6));
+    if (out_matched) *out_matched = 0u;
+
+    u32 ok = 0u;
+    if (mc_ack_table_match_ex) {
+        ok = mc_ack_table_match_ex(0, ack_crc, &sent_ms, pfx6);
+    } else if (mc_ack_table_match) {
+        u8 tmp32[32];
+        memset(tmp32, 0, sizeof(tmp32));
+        ok = mc_ack_table_match(0, ack_crc, &sent_ms, tmp32);
+        memcpy(pfx6, tmp32, 6u);
+    }
+    if (ok != 1u) return 0u;
+    if (out_matched) *out_matched = 1u;
+    if (out_pfx6) memcpy(out_pfx6, pfx6, 6u);
+
 #if defined(ARCH_XTENSA)
     if (mc_flood_guard_check) {
-        mc_flood_guard_check(g_comp_fg_state, 2u, pub32, node->uptime_ms, 0, 0u);
+        mc_flood_guard_check(g_comp_fg_state, 2u, pfx6, node->uptime_ms, 0, 0u);
     }
 #endif
     if (!out_push) return 0u;
@@ -138,6 +184,30 @@ static u32 emit_ack_match(const NodeState *node, u32 ack_crc, u8 *out_push) {
     mc_wr_le32(out_push + 4u, ack_crc);
     mc_wr_le32(out_push + 8u, rtt);
     return 12u;
+}
+
+static u32 handle_rx_ack(NodeState *node, const Packet *pkt, u32 ack_crc,
+                         u8 *out_push_frame, Packet *out_ack_pkt) {
+    u8 pfx6[6];
+    u32 matched = 0u;
+    u32 plen = emit_ack_match(node, ack_crc, out_push_frame, pfx6, &matched);
+    if (matched) {
+        /* Upstream PR #3903: test flood route BEFORE marking do-not-retransmit */
+        u8 route = pkt->header & MC_PH_ROUTE_MASK;
+        if (route == MC_ROUTE_FLOOD || route == MC_ROUTE_TRANSPORT_FLOOD) {
+            u8 peer_pub32[32];
+            CompContact *slot = 0;
+            if (cmp_lookup_peer_slot(node, pfx6, 6u, peer_pub32, 0, &slot) == 1 &&
+                slot && slot->out_path_len != OUT_PATH_UNKNOWN) {
+                u8 secret32[32];
+                if (mc_ed25519_key_exchange(node->prv_key, slot->pub_key, secret32)) {
+                    rx_build_reciprocal_path(node, pkt, slot, secret32, out_ack_pkt, 3000u);
+                }
+            }
+        }
+        g_comp_rx_consumed = 1u;
+    }
+    return plen;
 }
 
 static u32 handle_resp_data(const RxPeerCtx *rc, const u8 *data, u32 dlen, u8 *out_push) {
@@ -229,6 +299,8 @@ static u32 emit_msg_waiting(u8 *out_push) {
 u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                            u8 *out_push_frame, Packet *out_ack_pkt) {
     if (out_ack_pkt) out_ack_pkt->payload_len = 0u;
+    g_comp_ack_delay_ms = 200u;
+    g_comp_rx_consumed  = 0u;
     mc_companion_init_channels();
 
     u8 ptype = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
@@ -310,6 +382,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
     if (ptype == MC_PT_TXT_MSG) {
         i32 dlen = rx_decrypt_peer_dg(node, pkt, &rc, 5);
         if (dlen < 5) return 0u;
+        g_comp_rx_consumed = 1u;
         u32 sender_ts = mc_rd_le32(rc.plain);
         u8  txt_type  = (u8)(rc.plain[4] >> 2);
 
@@ -426,6 +499,8 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
 
     if (ptype == MC_PT_ADVERT) {
         if (pkt->payload_len < 101u) return 0u;
+        /* Upstream PR #3946: ignore adverts with ADV_TYPE_NONE (0) */
+        if ((pkt->payload[100] & 0x0Fu) == MC_ADV_TYPE_NONE) return 0u;
         u32 valid = 0;
         cmp_path_bytes(pkt->path_len, &valid);
         if (valid) {
@@ -499,14 +574,21 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
         return 36u;
     }
 
+    if (ptype == MC_PT_MULTIPART) {
+        /* Upstream PR #3573 / Mesh.cpp: unwrap multipart ACK */
+        if (pkt->payload_len < 5u || (pkt->payload[0] & 0x0Fu) != MC_PT_ACK) return 0u;
+        return handle_rx_ack(node, pkt, mc_rd_le32(pkt->payload + 1u), out_push_frame, out_ack_pkt);
+    }
+
     if (ptype == MC_PT_ACK) {
         if (pkt->payload_len < 4u) return 0u;
-        return emit_ack_match(node, mc_rd_le32(pkt->payload), out_push_frame);
+        return handle_rx_ack(node, pkt, mc_rd_le32(pkt->payload), out_push_frame, out_ack_pkt);
     }
 
     if (ptype == MC_PT_REQ) {
         i32 dlen = rx_decrypt_peer_dg(node, pkt, &rc, 5);
         if (dlen < 5) return 0u;
+        g_comp_rx_consumed = 1u;
         u8 req_type = rc.plain[4];
         if (req_type == REQ_TYPE_GET_TELEMETRY) {
             u8 mode = g_comp_telem_modes & 3u;
@@ -550,12 +632,19 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
         if (mc_companion_ota_check_rx(node, pkt)) return 0u;
         i32 dlen = rx_decrypt_peer_dg(node, pkt, &rc, 4);
         if (dlen < 4) return 0u;
+        g_comp_rx_consumed = 1u;
+        u8 route = pkt->header & MC_PH_ROUTE_MASK;
+        if ((route == MC_ROUTE_FLOOD || route == MC_ROUTE_TRANSPORT_FLOOD) &&
+            rc.slot && rc.slot->out_path_len != OUT_PATH_UNKNOWN) {
+            rx_build_reciprocal_path(node, pkt, rc.slot, rc.secret32, out_ack_pkt, 3000u);
+        }
         return handle_resp_data(&rc, rc.plain, (u32)dlen, out_push_frame);
     }
 
     if (ptype == MC_PT_PATH) {
         i32 dlen = rx_decrypt_peer_dg(node, pkt, &rc, 2);
         if (dlen < 2) return 0u;
+        g_comp_rx_consumed = 1u;
         u8 out_plen = rc.plain[0];
         u32 valid = 0;
         u32 out_bytes = cmp_path_bytes(out_plen, &valid);
@@ -595,10 +684,15 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             rc.slot->lastmod      = node->rtc_sec;
             if (out_bytes > 0u) memcpy(rc.slot->out_path, rc.plain + 1u, out_bytes);
             g_comp_contacts_dirty = 1u;
+            u8 route = pkt->header & MC_PH_ROUTE_MASK;
+            if (route == MC_ROUTE_FLOOD || route == MC_ROUTE_TRANSPORT_FLOOD) {
+                /* Upstream Mesh.cpp:175-179: send reciprocal return path directly after 500 ms */
+                rx_build_reciprocal_path(node, pkt, rc.slot, rc.secret32, out_ack_pkt, 500u);
+            }
         }
 
         if (extra_type == MC_PT_ACK && k + 5u <= (u32)dlen) {
-            return emit_ack_match(node, mc_rd_le32(rc.plain + k + 1u), out_push_frame);
+            return emit_ack_match(node, mc_rd_le32(rc.plain + k + 1u), out_push_frame, 0, 0);
         }
         if (extra_type == MC_PT_RESPONSE && k + 1u < (u32)dlen) {
             return handle_resp_data(&rc, rc.plain + k + 1u, (u32)dlen - (k + 1u), out_push_frame);
@@ -662,6 +756,8 @@ void mc_companion_upsert_advert(NodeState *node, const Packet *pkt) {
     u32 plen = pkt->payload_len;
     if (plen < 101u) return;
     const u8 *pay = pkt->payload;
+    /* Upstream PR #3946: ignore adverts with ADV_TYPE_NONE (0) */
+    if ((pay[100] & 0x0Fu) == MC_ADV_TYPE_NONE) return;
 
     u32 cnt = g_comp_contact_cnt;
     if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;

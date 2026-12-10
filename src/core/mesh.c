@@ -128,6 +128,21 @@ static void update_neighbor(NodeState *node, const Packet *pkt) {
     mc_mesh_upsert_neighbor(node, &pkt->payload[0], pkt->snr, pkt->rssi, adv_flags);
 }
 
+void mc_mesh_dedup_hash(const Packet *pkt, u8 *hash8) {
+    u8 ptype = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+    if (ptype == MC_PT_MULTIPART && pkt->payload_len >= 5u &&
+        (pkt->payload[0] & 0x0Fu) == MC_PT_ACK) {
+        Packet inner;
+        inner.header = (u8)((MC_PT_ACK << MC_PH_TYPE_SHIFT) | (pkt->header & MC_PH_ROUTE_MASK));
+        inner.path_len = 0u;
+        inner.payload_len = (u16)(pkt->payload_len - 1u);
+        memcpy(inner.payload, pkt->payload + 1u, inner.payload_len);
+        mc_packet_hash(&inner, hash8);
+        return;
+    }
+    mc_packet_hash(pkt, hash8);
+}
+
 u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
     node->rx_count++;
 
@@ -161,7 +176,7 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
     }
 
     u8 hash8[MC_MAX_HASH_SIZE];
-    mc_packet_hash(pkt, hash8);
+    mc_mesh_dedup_hash(pkt, hash8);
     u32 seen_cap = node->seen_size;
     if (seen_cap == 0u) seen_cap = g_rptr_seen_size;
     if (seen_cap < RPTR_SEEN_MIN || seen_cap > RPTR_SEEN_MAX) {
@@ -229,6 +244,10 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
             return ROUTE_DROP;
         }
         if ((node->flags & 1u) == 0u) {
+            return ROUTE_DROP;
+        }
+        if (ptype == MC_PT_MULTIPART &&
+            (pkt->payload_len < 5u || (pkt->payload[0] & 0x0Fu) != MC_PT_ACK)) {
             return ROUTE_DROP;
         }
 

@@ -267,6 +267,69 @@ u32 mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,
     return 1u;
 }
 
+u32 mc_txq_enqueue_direct_ack(McTxQueue *q, NodeState *node, const Packet *pkt,
+                              const u8 *hash8, u32 now_ms, u32 base_delay_ms,
+                              u8 flags, void (*log_write)(const u8 *buf, u32 len)) {
+    if (!q || !pkt) return 0u;
+    u8 ptype = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+    const u8 *ack_pay = pkt->payload;
+    u16 ack_len = pkt->payload_len;
+    u32 delay = base_delay_ms;
+
+    if (ptype == MC_PT_MULTIPART) {
+        if (pkt->payload_len < 5u || (pkt->payload[0] & 0x0Fu) != MC_PT_ACK) {
+            return 0u;
+        }
+        u32 remaining = (u32)(pkt->payload[0] >> 4);
+        /* Upstream PR #3573: preserve direct.txdelay + (remaining + 1) * 300 ms */
+        delay += (remaining + 1u) * 300u;
+        ack_pay = pkt->payload + 1u;
+        ack_len = (u16)(pkt->payload_len - 1u);
+    } else if (ptype != MC_PT_ACK || pkt->payload_len < 4u) {
+        return mc_txq_enqueue(q, node, pkt, hash8, now_ms, base_delay_ms, flags, log_write);
+    }
+
+    u32 hcnt = pkt->path_len & MC_PATH_HASH_COUNT_MASK;
+    u32 hsz  = ((u32)(pkt->path_len >> 6) & 3u) + 1u;
+    u32 pbytes = (hsz <= 3u) ? (hcnt * hsz) : 0u;
+    if (pbytes > MC_MAX_PATH_SIZE) pbytes = 0u;
+
+    mc_cli_prefs_ensure_init();
+    u32 extra = g_cli_prefs.multi_acks;
+    if (extra > 3u) extra = 3u;
+
+    u32 queued = 0u;
+    Packet tmp;
+    while (extra > 0u) {
+        if ((u32)ack_len + 1u <= MC_MAX_PACKET_PAYLOAD) {
+            memset(&tmp, 0, PKT_OFF_PATH);
+            tmp.header = (u8)((MC_PT_MULTIPART << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+            tmp.path_len = pkt->path_len;
+            if (pbytes > 0u) memcpy(tmp.path, pkt->path, pbytes);
+            tmp.payload[0] = (u8)((extra << 4) | MC_PT_ACK);
+            memcpy(tmp.payload + 1u, ack_pay, ack_len);
+            tmp.payload_len = (u16)(ack_len + 1u);
+            if (mc_txq_enqueue(q, node, &tmp, NULL, now_ms, delay, flags, log_write) != 0u) {
+                queued++;
+            }
+            /* Upstream PR #3573: 300 ms gap after each multi-ACK before final ACK */
+            delay += 300u;
+        }
+        extra--;
+    }
+
+    memset(&tmp, 0, PKT_OFF_PATH);
+    tmp.header = (u8)((MC_PT_ACK << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    tmp.path_len = pkt->path_len;
+    if (pbytes > 0u) memcpy(tmp.path, pkt->path, pbytes);
+    memcpy(tmp.payload, ack_pay, ack_len);
+    tmp.payload_len = ack_len;
+    if (mc_txq_enqueue(q, node, &tmp, hash8, now_ms, delay, flags, log_write) != 0u) {
+        queued++;
+    }
+    return queued;
+}
+
 u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                 const McTxOps *ops) {
     if (!q || !node || !ops || !ops->radio_tx || q->count == 0u) return 0u;
@@ -501,7 +564,11 @@ u32 mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 n
             if (cad_rem > head_rem) sim_now += cad_rem - head_rem;
         }
         for (u32 i = 0u; i < (u32)q->count; i++) {
-            const Packet *p = &q->items[(q->head + i) & (MC_COMP_TXQ_CAP - 1u)];
+            u32 s = (q->head + i) & (MC_COMP_TXQ_CAP - 1u);
+            if (q->send_at_ms[s] != 0u && (i32)(q->send_at_ms[s] - sim_now) > 0) {
+                continue;
+            }
+            const Packet *p = &q->items[s];
             u32 air = mc_radio_airtime_ms(&node->radio, comp_txq_pkt_wire_len(p));
             if (has_duty) {
                 u32 dw = duty_fn(sim_duty, sim_now, 0u, af);
@@ -523,7 +590,7 @@ u32 mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 n
     return sim_now - now_ms;
 }
 
-static u32 comp_txq_push_ex(McCompTxQueue *q, const Packet *pkt, u32 ack_crc) {
+static u32 comp_txq_push_ex(McCompTxQueue *q, const Packet *pkt, u32 ack_crc, u32 send_at_ms) {
     if (!q || !pkt) return 0u;
     if (q->count >= MC_COMP_TXQ_CAP) {
         mc_stats_note_err_event();
@@ -531,13 +598,57 @@ static u32 comp_txq_push_ex(McCompTxQueue *q, const Packet *pkt, u32 ack_crc) {
     }
     q->items[q->tail] = *pkt;
     q->ack_crc[q->tail] = ack_crc;
+    q->send_at_ms[q->tail] = send_at_ms;
     q->tail = (u8)((q->tail + 1u) & (MC_COMP_TXQ_CAP - 1u));
     q->count++;
     return 1u;
 }
 
 u32 mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt) {
-    return comp_txq_push_ex(q, pkt, 0u);
+    return comp_txq_push_ex(q, pkt, 0u, 0u);
+}
+
+u32 mc_comp_txq_push_delayed(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms) {
+    u32 at = 0u;
+    if (delay_ms != 0u) {
+        at = now_ms + delay_ms;
+        if (at == 0u) at = 1u; /* 0 means immediate */
+    }
+    return comp_txq_push_ex(q, pkt, 0u, at);
+}
+
+u32 mc_comp_txq_push_ack(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms, u8 multi_acks) {
+    if (!q || !pkt) return 0u;
+    u8 ptype = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+    u8 route = pkt->header & MC_PH_ROUTE_MASK;
+    u32 d = delay_ms;
+    u32 queued = 0u;
+
+    if (multi_acks != 0u && ptype == MC_PT_ACK &&
+        (route == MC_ROUTE_DIRECT || route == MC_ROUTE_TRANSPORT_DIRECT) &&
+        pkt->payload_len >= 4u && (u32)pkt->payload_len + 1u <= MC_MAX_PACKET_PAYLOAD) {
+        Packet a1;
+        memset(&a1, 0, PKT_OFF_PATH);
+        a1.header = (u8)((MC_PT_MULTIPART << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+        a1.path_len = pkt->path_len;
+        u32 hcnt = a1.path_len & MC_PATH_HASH_COUNT_MASK;
+        u32 hsz  = ((u32)(a1.path_len >> 6) & 3u) + 1u;
+        u32 pbytes = (hsz <= 3u) ? (hcnt * hsz) : 0u;
+        if (pbytes > 0u && pbytes <= MC_MAX_PATH_SIZE) {
+            memcpy(a1.path, pkt->path, pbytes);
+        }
+        a1.payload[0] = (u8)((1u << 4) | MC_PT_ACK);
+        memcpy(a1.payload + 1u, pkt->payload, pkt->payload_len);
+        a1.payload_len = (u16)(pkt->payload_len + 1u);
+        if (mc_comp_txq_push_delayed(q, &a1, now_ms, d) != 0u) {
+            queued++;
+        }
+        d += 300u; /* Upstream BaseChatMesh::sendAckTo + PR #3573: 300 ms gap */
+    }
+    if (mc_comp_txq_push_delayed(q, pkt, now_ms, d) != 0u) {
+        queued++;
+    }
+    return queued;
 }
 
 u32 mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet *staged_pkt) {
@@ -546,7 +657,7 @@ u32 mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet 
     node->flags = (u16)(node->flags & (u16)~NODE_FLAG_TX_PENDING);
     u32 ack = q->staged_ack;
     q->staged_ack = 0u;
-    return comp_txq_push_ex(q, staged_pkt, ack);
+    return comp_txq_push_ex(q, staged_pkt, ack, 0u);
 }
 
 u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
@@ -561,9 +672,22 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
         return 0u;
     }
 
+    u32 ready_rel = q->count;
+    for (u32 i = 0u; i < (u32)q->count; i++) {
+        u32 s = (q->head + i) & (MC_COMP_TXQ_CAP - 1u);
+        if (q->send_at_ms[s] == 0u || (i32)(now_ms - q->send_at_ms[s]) >= 0) {
+            ready_rel = i;
+            break;
+        }
+    }
+    if (ready_rel >= (u32)q->count) {
+        return 0u;
+    }
+
+    u32 slot = (q->head + ready_rel) & (MC_COMP_TXQ_CAP - 1u);
     u32 wait_ms = 0u;
     u32 af = mc_rptr_get_af();
-    u32 st = comp_tx_attempt(node, &q->items[q->head], now_ms, duty_st, af, ops, &wait_ms);
+    u32 st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, af, ops, &wait_ms);
     if (st == COMP_TX_WAIT_CAD) {
         if (!q->cad_pending) {
             q->cad_pending = 1u;
@@ -581,7 +705,7 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
         return 0u;
     }
     if (st == 0u) {
-        u32 ack = q->ack_crc[q->head];
+        u32 ack = q->ack_crc[slot];
         if (ack != 0u) {
             u32 (*touch_fn)(void *, u32, u32) =
                 (u32 (*)(void *, u32, u32))mc_weak_ptr((void *)mc_ack_table_touch);
@@ -590,8 +714,23 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
     } else if (st == 1u) {
         mc_stats_note_err_event();
     }
-    q->ack_crc[q->head] = 0u;
-    q->head = (u8)((q->head + 1u) & (MC_COMP_TXQ_CAP - 1u));
+
+    if (ready_rel == 0u) {
+        q->ack_crc[slot] = 0u;
+        q->send_at_ms[slot] = 0u;
+        q->head = (u8)((q->head + 1u) & (MC_COMP_TXQ_CAP - 1u));
+    } else {
+        for (u32 i = ready_rel; i + 1u < (u32)q->count; i++) {
+            u32 dst = (q->head + i) & (MC_COMP_TXQ_CAP - 1u);
+            u32 src = (q->head + i + 1u) & (MC_COMP_TXQ_CAP - 1u);
+            q->items[dst]      = q->items[src];
+            q->ack_crc[dst]    = q->ack_crc[src];
+            q->send_at_ms[dst] = q->send_at_ms[src];
+        }
+        q->tail = (u8)((q->tail - 1u) & (MC_COMP_TXQ_CAP - 1u));
+        q->ack_crc[q->tail] = 0u;
+        q->send_at_ms[q->tail] = 0u;
+    }
     q->count--;
     q->duty_retries = 0u;
     q->cad_pending = 0u;

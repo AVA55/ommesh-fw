@@ -226,6 +226,7 @@ void mc_stats_set_noise_floor(i16 nf_dbm);
 i16  mc_stats_get_noise_floor(void);
 
 void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, u8 flags);
+void mc_mesh_dedup_hash(const Packet *pkt, u8 *hash8);
 u32  mc_mesh_route_rx(NodeState *node, Packet *pkt);
 
 /* Power saving */
@@ -546,6 +547,9 @@ u32  mc_txq_calc_delay_ms(const NodeState *node, const Packet *pkt, u32 route_ac
 u32  mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,
                     const u8 *hash8, u32 now_ms, u32 delay_ms, u8 flags,
                     void (*log_write)(const u8 *buf, u32 len));
+u32  mc_txq_enqueue_direct_ack(McTxQueue *q, NodeState *node, const Packet *pkt,
+                               const u8 *hash8, u32 now_ms, u32 base_delay_ms,
+                               u8 flags, void (*log_write)(const u8 *buf, u32 len));
 u32  mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                  const McTxOps *ops);
 /* Companion TX executor: enforces duty cycle (#19), CAD without consuming duty
@@ -561,6 +565,7 @@ u32  mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_
 typedef struct {
     Packet items[MC_COMP_TXQ_CAP];
     u32    ack_crc[MC_COMP_TXQ_CAP]; /* expected ACK tag per slot (0 = none), touched on actual TX (#33) */
+    u32    send_at_ms[MC_COMP_TXQ_CAP]; /* 0 = ready immediately; else earliest TX uptime_ms */
     u32    staged_ack;
     u8     head;
     u8     tail;
@@ -576,6 +581,8 @@ void mc_comp_txq_init(McCompTxQueue *q);
 void mc_comp_txq_bind_duty(McCompTxQueue *q, void *duty_st);
 u32  mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 now_ms);
 u32  mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt);
+u32  mc_comp_txq_push_delayed(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms);
+u32  mc_comp_txq_push_ack(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms, u8 multi_acks);
 u32  mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet *staged_pkt);
 u32  mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                       const McTxOps *ops, const Packet *staged_pkt);
