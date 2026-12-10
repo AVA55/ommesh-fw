@@ -447,6 +447,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             return pos;
         }
         node->radio.freq_hz = f;
+        if (cp->temp_radio_state == 2u) cp->saved_radio.freq_hz = f;
         node->flags        |= NODE_FLAG_RADIO_DIRTY;
         mc_buf_puts(resp, cap, &pos, "OK - reboot to apply");
         return pos;
@@ -465,6 +466,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             return pos;
         }
         node->radio.tx_power = (i8)tx;
+        if (cp->temp_radio_state == 2u) cp->saved_radio.tx_power = (i8)tx;
         node->flags         |= NODE_FLAG_RADIO_DIRTY;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
@@ -556,6 +558,10 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         cp->rx_boosted_gain = on;
         if (on) node->radio.flags |= 0x01u;
         else    node->radio.flags &= (u8)~0x01u;
+        if (cp->temp_radio_state == 2u) {
+            if (on) cp->saved_radio.flags |= 0x01u;
+            else    cp->saved_radio.flags &= (u8)~0x01u;
+        }
         node->flags |= NODE_FLAG_RADIO_DIRTY;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;

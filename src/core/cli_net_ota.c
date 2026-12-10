@@ -31,6 +31,7 @@ extern u32  mc_fwpull_format_info(void *node, void *ota_sess, u32 serial, u32 is
 extern OtaPolicy g_comp_ota_policy __attribute__((weak));
 extern u8   g_comp_ota_roots[128] __attribute__((weak));
 extern u8   g_comp_ota_owners[128] __attribute__((weak));
+extern void mc_timesync_set_key(const u8 *pub32_or_null) __attribute__((weak));
 
 static bool parse_hex_bytes(const u8 *s, u32 len, u8 *dst, u32 expected_bytes) {
     if (len != expected_bytes * 2u) return false;
@@ -984,11 +985,15 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         u32 alen = len - pfx;
         if (mc_str_eq(a, alen, "default")) {
             cp->time_key_custom = 0u;
+            void (*ts_key)(const u8 *) = (void (*)(const u8 *))mc_weak_ptr((void *)mc_timesync_set_key);
+            if (ts_key) ts_key(NULL);
             mc_buf_puts(resp, cap, &pos, "OK - the built-in key");
             return pos;
         }
         if (parse_hex_bytes(a, alen, cp->time_key_pub, 32u)) {
             cp->time_key_custom = 1u;
+            void (*ts_key)(const u8 *) = (void (*)(const u8 *))mc_weak_ptr((void *)mc_timesync_set_key);
+            if (ts_key) ts_key(cp->time_key_pub);
             mc_buf_puts(resp, cap, &pos, "OK - time server key set");
             return pos;
         }

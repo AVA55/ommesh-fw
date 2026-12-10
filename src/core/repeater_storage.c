@@ -14,6 +14,9 @@ extern void mc_timeserve_set_beacons(u32 en) __attribute__((weak));
 extern void mc_timeserve_set_server(const u8 *host, u32 len) __attribute__((weak));
 extern u32  mc_acl_add(const u8 *pub6, u8 perm) __attribute__((weak));
 extern u32  g_fem_lna_en __attribute__((weak));
+extern u8   g_tserve[96] __attribute__((weak));
+extern GpsCliCfg g_gps_cli_cfg __attribute__((weak));
+extern u8   g_comp_ble_name[32] __attribute__((weak));
 
 OtaPolicy g_rptr_ota_policy;
 u8  g_rptr_ota_roots[128];
@@ -193,6 +196,8 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
 
     i32 prefs_len = mc_storage_load_pair_safe(fl, data_base + 0x2000u, data_base + 0x3000u, scratch_4k, 3584u);
     if (prefs_len > 0) {
+        u8 *bname_rst = (u8 *)mc_weak_ptr((void *)g_comp_ble_name);
+        if (bname_rst) bname_rst[0] = 0u;
         scratch_4k[prefs_len] = 0u;
         u8 *cur = scratch_4k;
         while (*cur) {
@@ -360,9 +365,14 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 u32 bb = parse_scaled(v, 1u);
                 if (bb >= 9600u && bb <= 115200u) cp->bridge_baud = bb;
             } else if ((v = match_pfx(cur, "ota_root=")) != NULL) {
-                u32 rc = parse_fps(v, g_rptr_ota_roots);
-                g_rptr_ota_policy.root_cnt = rc;
-                cp->fw_root_cnt = (u8)rc;
+                if (*v == 0u || (v[0] == 'o' && v[1] == 'f' && v[2] == 'f' && v[3] == 0u)) {
+                    g_rptr_ota_policy.root_cnt = 0u;
+                    cp->fw_root_cnt = 0u;
+                } else {
+                    u32 rc = parse_fps(v, g_rptr_ota_roots);
+                    g_rptr_ota_policy.root_cnt = rc;
+                    cp->fw_root_cnt = (u8)rc;
+                }
             } else if ((v = match_pfx(cur, "ota_owner=")) != NULL) {
                 u32 oc = parse_fps(v, g_rptr_ota_owners);
                 g_rptr_ota_policy.owner_cnt = oc;
@@ -425,14 +435,17 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 }
             } else if ((v = match_pfx(cur, "time_serve=")) != NULL) {
                 u32 en = parse_scaled(v, 1u);
-                if (mc_timeserve_set_enabled) mc_timeserve_set_enabled(node, en);
+                void (*fn)(NodeState *, u32) = (void (*)(NodeState *, u32))mc_weak_ptr((void *)mc_timeserve_set_enabled);
+                if (fn) fn(node, en);
             } else if ((v = match_pfx(cur, "time_beacons=")) != NULL) {
                 u32 en = parse_scaled(v, 1u);
-                if (mc_timeserve_set_beacons) mc_timeserve_set_beacons(en);
+                void (*fn)(u32) = (void (*)(u32))mc_weak_ptr((void *)mc_timeserve_set_beacons);
+                if (fn) fn(en);
             } else if ((v = match_pfx(cur, "time_server=")) != NULL) {
                 u32 len = 0u;
                 while (len < 63u && v[len] != 0u) len++;
-                if (len > 0u && mc_timeserve_set_server) mc_timeserve_set_server(v, len);
+                void (*fn)(const u8 *, u32) = (void (*)(const u8 *, u32))mc_weak_ptr((void *)mc_timeserve_set_server);
+                if (len > 0u && fn) fn(v, len);
             } else if ((v = match_pfx(cur, "screen=")) != NULL) {
                 u32 sm = parse_scaled(v, 1u);
                 if (sm > 2u) sm = 0u;
@@ -482,6 +495,37 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                     node->flags = (u16)((node->flags & ~NODE_FLAG_HASH_MODE_MASK) |
                                         (hm << NODE_FLAG_HASH_MODE_SHIFT));
                 }
+            } else if ((v = match_pfx(cur, "gps_en=")) != NULL) {
+                u32 ge = parse_scaled(v, 1u) ? 1u : 0u;
+                GpsCliCfg *gcfg = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+                if (gcfg) {
+                    gcfg->enabled = (u8)ge;
+                    gcfg->hw_on   = (u8)ge;
+                }
+            } else if ((v = match_pfx(cur, "gps_period=")) != NULL) {
+                u32 gp = parse_scaled(v, 1u);
+                if (gp <= 86400u) {
+                    node->gps_period_s = (gp > 0xFFFFu) ? 0xFFFFu : (u16)gp;
+                    GpsCliCfg *gcfg = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+                    if (gcfg) gcfg->period_s = gp;
+                }
+            } else if ((v = match_pfx(cur, "gps_firstfix=")) != NULL) {
+                u32 ff = parse_scaled(v, 1u);
+                if (ff <= 86400u) {
+                    GpsCliCfg *gcfg = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+                    if (gcfg) {
+                        gcfg->firstfix_s = ff;
+                        gcfg->flags |= 0x08u; /* GPS_FLAG_FIRSTFIX_SET */
+                    }
+                }
+            } else if ((v = match_pfx(cur, "tz_offset=")) != NULL) {
+                i32 tz = parse_i32(v);
+                if (tz >= -48 && tz <= 56) {
+                    node->tz_quarter_hrs = (i8)tz;
+                }
+            } else if ((v = match_pfx(cur, "ble_name=")) != NULL) {
+                u8 *bname = (u8 *)mc_weak_ptr((void *)g_comp_ble_name);
+                if (bname) copy_cstr(v, bname, 31u);
             }
 
             cur = next;
@@ -605,10 +649,13 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     const RadioParams *rp = (cp->temp_radio_state == 2u) ? &cp->saved_radio : &node->radio;
     u32 freq_rem = 0u;
     u32 freq_mhz = mc_udivmod32(rp->freq_hz, 1000000u, &freq_rem);
+    u32 freq_lo  = 0u;
+    u32 freq_hi  = mc_udivmod32(freq_rem, 1000u, &freq_lo);
     mc_buf_puts(scratch_4k, cap, &pos, "freq=");
     mc_buf_put_u32(scratch_4k, cap, &pos, freq_mhz);
     mc_buf_putc(scratch_4k, cap, &pos, '.');
-    mc_buf_put_3dig(scratch_4k, cap, &pos, mc_udiv32(freq_rem, 1000u));
+    mc_buf_put_3dig(scratch_4k, cap, &pos, freq_hi);
+    mc_buf_put_3dig(scratch_4k, cap, &pos, freq_lo);
     mc_buf_putc(scratch_4k, cap, &pos, '\n');
 
     kv_fixed(scratch_4k, cap, &pos, "bw", rp->bw_hz, 1000u);
@@ -683,7 +730,11 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     kv_str(scratch_4k, cap, &pos, "mqtt_email", cp->mqtt_email);
 
     /* OTA / Time */
-    kv_fps(scratch_4k, cap, &pos, "ota_root", g_rptr_ota_roots, g_rptr_ota_policy.root_cnt);
+    if (g_rptr_ota_policy.root_cnt == 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "ota_root=off\n");
+    } else {
+        kv_fps(scratch_4k, cap, &pos, "ota_root", g_rptr_ota_roots, g_rptr_ota_policy.root_cnt);
+    }
     kv_fps(scratch_4k, cap, &pos, "ota_owner", g_rptr_ota_owners, g_rptr_ota_policy.owner_cnt);
     kv_u32(scratch_4k, cap, &pos, "fw_mode", cp->fw_mode);
     kv_u32(scratch_4k, cap, &pos, "fw_channel", cp->fw_channel);
@@ -702,6 +753,14 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
         mc_buf_put_hex(scratch_4k, cap, &pos, cp->time_key_pub, 32u);
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
+    {
+        const u8 *tsrv = (const u8 *)mc_weak_ptr((void *)g_tserve);
+        if (tsrv && tsrv[2] != 0u) {
+            kv_u32(scratch_4k, cap, &pos, "time_serve", tsrv[0] ? 1u : 0u);
+            kv_u32(scratch_4k, cap, &pos, "time_beacons", (u32)tsrv[1]);
+            kv_str(scratch_4k, cap, &pos, "time_server", (const char *)(tsrv + 28u));
+        }
+    }
 
     /* Sensors */
     for (u32 i = 0u; i < cp->sensor_desc_cnt && i < 8u; i++) {
@@ -714,6 +773,28 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     u32 hm = (node->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u;
     if (hm > 2u) hm = 0u;
     kv_u32(scratch_4k, cap, &pos, "hash_mode", hm);
+
+    /* v1.19 periodic GPS, timezone offset & BLE name */
+    {
+        const GpsCliCfg *gcfg = (const GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+        if (gcfg) {
+            kv_u32(scratch_4k, cap, &pos, "gps_en", gcfg->enabled ? 1u : 0u);
+            u32 gp = gcfg->period_s ? gcfg->period_s : (u32)node->gps_period_s;
+            kv_u32(scratch_4k, cap, &pos, "gps_period", gp);
+            if ((gcfg->flags & 0x08u) != 0u) {
+                kv_u32(scratch_4k, cap, &pos, "gps_firstfix", gcfg->firstfix_s);
+            }
+        } else if (node->gps_period_s != 0u) {
+            kv_u32(scratch_4k, cap, &pos, "gps_period", (u32)node->gps_period_s);
+        }
+    }
+    kv_i32(scratch_4k, cap, &pos, "tz_offset", (i32)node->tz_quarter_hrs);
+    {
+        const u8 *bname = (const u8 *)mc_weak_ptr((void *)g_comp_ble_name);
+        if (bname && bname[0] != 0u) {
+            kv_str(scratch_4k, cap, &pos, "ble_name", (const char *)bname);
+        }
+    }
 
     return mc_storage_save_pair_safe(fl, data_base + 0x2000u, data_base + 0x3000u, scratch_4k, pos);
 }
@@ -899,4 +980,15 @@ u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
     }
 
     return res;
+}
+
+u32 mc_repeater_flush_dirty_force(NodeState *node, PowerSaveState *ps,
+                                  const FlashOps *fl, u32 data_base, u8 *scratch_4k,
+                                  u32 now_ms, McPersistRetry *retry,
+                                  void (*log_write)(const u8 *buf, u32 len)) {
+    if (retry) {
+        retry->fail_streak   = 0u;
+        retry->next_retry_ms = 0u;
+    }
+    return mc_repeater_flush_dirty(node, ps, fl, data_base, scratch_4k, now_ms, retry, log_write);
 }
