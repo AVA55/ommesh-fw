@@ -1091,6 +1091,13 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 
     const u8 *body = g_frm_in + 3;
     u8 op = body[0];
+#ifdef MC_COMP_T096_BADGE
+    if (g_comp_reply_link && op == CMD_SYNC_NEXT_MESSAGE && plen <= COMP_MAX_FRAME_SIZE) {
+        (void)mc_companion_send_legacy_next(sd_ble_send_frame);
+        return;
+    }
+    const u32 pending_before = op == CMD_SYNC_NEXT_MESSAGE ? mc_companion_ui_pending_messages() : 0u;
+#endif
 
     /* 1. Binary OTA (0xF0..0xF6) — reply prefixed with req_type byte */
     if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
@@ -1184,7 +1191,11 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
         comp_send_reply(g_frm_out, out_len);
         comp_sync_ble_cfg();
 #if defined(ARCH_ARM)
-        if (g_comp_screen_dirty != 0u) comp_refresh_ui(hal_millis());
+        if (g_comp_screen_dirty != 0u
+#ifdef MC_COMP_T096_BADGE
+            || (op == CMD_SYNC_NEXT_MESSAGE && pending_before != mc_companion_ui_pending_messages())
+#endif
+        ) comp_refresh_ui(hal_millis());
 #elif defined(ARCH_XTENSA)
         comp_flush_pending_tx();
         if (g_node_state.flags & NODE_FLAG_RADIO_DIRTY) {
@@ -1221,6 +1232,9 @@ static void comp_poll_ble(u32 now_ms) {
         }
     }
 
+#ifdef MC_COMP_T096_BADGE
+    const u32 pending_before = mc_companion_ui_pending_messages();
+#endif
     for (;;) {
         /* F-COMP-002/B6: defer BLE RX while the USB frame assembler owns g_frm_in. */
         if (g_frm_state != 0u) break;
@@ -1233,6 +1247,10 @@ static void comp_poll_ble(u32 now_ms) {
         comp_dispatch_frame(n, now_ms);
         mc_powersave_note_activity(now_ms, 1500u);
     }
+#ifdef MC_COMP_T096_BADGE
+    /* Once per drain burst; do not restart the history-driven screen wake timer. */
+    if (pending_before != mc_companion_ui_pending_messages()) comp_refresh_ui(hal_millis());
+#endif
 #else
     hal_ble_poll(now_ms);
 

@@ -66,7 +66,9 @@ _Static_assert(sizeof(CompContact)                   == COMP_CONT_STRIDE, "CompC
 
 typedef struct {
     u16 len;
-    u8  data[COMP_MSGQ_STRIDE - 2];
+    u8  data[COMP_MAX_FRAME_SIZE];
+    u8  ui_pending;
+    u8  _pad;
 } CompMsgQSlot;
 
 _Static_assert(sizeof(CompMsgQSlot) == COMP_MSGQ_STRIDE, "CompMsgQSlot size");
@@ -207,6 +209,12 @@ void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_le
 void mc_companion_init_channels(void);
 u32  mc_companion_push_msg(const u8 *body, u32 body_len);
 u32  mc_companion_pop_msg(u8 *out_body);
+#if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
+#define MC_COMP_T096_BADGE 1
+u32  mc_companion_ui_pending_messages(void);
+void mc_companion_ui_mark_seen(void);
+u32  mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32));
+#endif
 void mc_companion_apply_flood_scope(Packet *pkt);
 
 u32  mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
