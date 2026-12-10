@@ -286,7 +286,7 @@ static Packet  g_reply_pkt   __attribute__((aligned(4)));
 static Packet  g_ack_pkt     __attribute__((aligned(4)));
 static u8      g_radio_buf[264] __attribute__((aligned(4)));
 static u8      g_cli_line[192]  __attribute__((aligned(4)));
-static u8      g_cli_resp[264]  __attribute__((aligned(4)));
+static u8      g_cli_resp[1280] __attribute__((aligned(4)));
 static u8      g_frm_in[264]    __attribute__((aligned(4)));
 static u8      g_frm_out[264]   __attribute__((aligned(4)));
 static u32     g_frm_state;
@@ -1239,9 +1239,9 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
         rep_has_pfx(line, len, "room.") || rep_has_pfx(line, len, "room ")) {
         const u8 *arg = rep_has_pfx(line, len, "room ") ? (line + 5) : line;
         u32 alen = rep_has_pfx(line, len, "room ") ? (len - 5u) : len;
-        n = mc_room_cli(g_room_state, g_node_state.rtc_sec, arg, alen, g_cli_resp, 260u);
+        n = mc_room_cli(g_room_state, g_node_state.rtc_sec, arg, alen, g_cli_resp, (u32)(sizeof(g_cli_resp) - 4u));
     }
-    if (n == 0u) n = mc_repeater_cli(&g_node_state, line, len, g_cli_resp, 260u);
+    if (n == 0u) n = mc_repeater_cli(&g_node_state, line, len, g_cli_resp, (u32)(sizeof(g_cli_resp) - 4u));
     if (n > 0u) {
         rep_serial_reply(g_cli_resp, n);
     }
@@ -1316,13 +1316,13 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
         const u8 *arg = rep_has_pfx(line, len, "room ") ? (line + 5) : line;
         u32 alen = rep_has_pfx(line, len, "room ") ? (len - 5u) : len;
 #if defined(ARCH_RV32)
-        n = mc_room_cli(g_room_state, arg, alen, g_cli_resp, 256u);
+        n = mc_room_cli(g_room_state, arg, alen, g_cli_resp, (u32)(sizeof(g_cli_resp) - 4u));
 #else
-        n = mc_room_cli(g_room_state, g_node_state.rtc_sec, arg, alen, g_cli_resp, 256u);
+        n = mc_room_cli(g_room_state, g_node_state.rtc_sec, arg, alen, g_cli_resp, (u32)(sizeof(g_cli_resp) - 4u));
 #endif
     }
-    if (n == 0u) n = mc_wifi_rt_cli(line, len, now_ms, g_cli_resp, 256u);
-    if (n == 0u) n = mc_repeater_cli(&g_node_state, line, len, g_cli_resp, 256u);
+    if (n == 0u) n = mc_wifi_rt_cli(line, len, now_ms, g_cli_resp, (u32)(sizeof(g_cli_resp) - 4u));
+    if (n == 0u) n = mc_repeater_cli(&g_node_state, line, len, g_cli_resp, (u32)(sizeof(g_cli_resp) - 4u));
     if (n > 0u) {
         rep_serial_reply(g_cli_resp, n);
 #if defined(ARCH_XTENSA)
