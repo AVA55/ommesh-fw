@@ -46,6 +46,7 @@ extern i32  mc_storage_load_pair_safe(const void *ops, u32 a0, u32 a1, u8 *out, 
 extern u32  mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64);
 extern u32  mc_gps_parse_nmea(void *g, const u8 *line, u32 len, u32 now_ms);
 extern u32  mc_gps_get_fresh_utc(const void *g, u32 now_ms);
+extern u32  mc_gps_utc_guard(u32 utc, u32 rtc_now, u32 clock_state);
 extern u32  mc_timesync_rx_packet(NodeState *node, const Packet *pkt);
 extern u32  mc_timesync_poll(const NodeState *node, Packet *out_pkt);
 extern u32  mc_timesync_get_clock_state(void);
@@ -751,7 +752,10 @@ static void rep_telemetry_step(u32 sample_temp_and_sensors) {
 
     u32 utc = mc_gps_get_fresh_utc(g_gps_st, hal_millis());
     if (utc != 0u) {
-        g_node_state.rtc_sec = utc;
+        u32 gps_trust = mc_timesync_get_clock_state ? mc_timesync_get_clock_state() : TIME_CLOCK_UNKNOWN;
+        if (mc_gps_utc_guard(utc, g_node_state.rtc_sec, gps_trust) != 0u) {
+            g_node_state.rtc_sec = utc;
+        }
         g_node_state.lat_udeg = (i32)mc_rd_le32(g_gps_st + 0u);
         g_node_state.lon_udeg = (i32)mc_rd_le32(g_gps_st + 4u);
     }

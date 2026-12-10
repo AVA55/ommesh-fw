@@ -4170,6 +4170,28 @@ static void test_sec29_rtc_millis(void) {
     sec_end();
 }
 
+/* ============================================================================
+ * 30. GpsGuard: GPS UTC range/window validation before trusting it as clock
+ * ============================================================================ */
+extern u32 mc_gps_utc_guard(u32 utc, u32 rtc_now, u32 clock_state);
+
+static void test_sec30_gps_guard(void) {
+    sec_begin("30. GpsGuard (GPS clock validation)");
+    expect_cond("gpsguard: pre-2020 rejected",
+                mc_gps_utc_guard(1577836799u, 1700000000u, TIME_CLOCK_UNKNOWN) == 0u, "gps_old");
+    expect_cond("gpsguard: post-2100 rejected",
+                mc_gps_utc_guard(4102444801u, 1700000000u, TIME_CLOCK_UNKNOWN) == 0u, "gps_future");
+    expect_cond("gpsguard: sane UTC with unknown clock accepted",
+                mc_gps_utc_guard(1700000000u, 1700000000u, TIME_CLOCK_UNKNOWN) == 1u, "gps_unknown_ok");
+    expect_cond("gpsguard: trusted clock accepts +1 day",
+                mc_gps_utc_guard(1700000000u + 86400u, 1700000000u, TIME_CLOCK_TRUSTED) == 1u, "gps_window_ok");
+    expect_cond("gpsguard: trusted clock rejects +4 days (rollover/spoof)",
+                mc_gps_utc_guard(1700000000u + 4u * 86400u, 1700000000u, TIME_CLOCK_TRUSTED) == 0u, "gps_window_fwd");
+    expect_cond("gpsguard: trusted clock rejects -4 days",
+                mc_gps_utc_guard(1700000000u - 4u * 86400u, 1700000000u, TIME_CLOCK_TRUSTED) == 0u, "gps_window_back");
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -4203,6 +4225,7 @@ void test_main(void) {
     test_sec27_restore_durability();
     test_sec28_cli_prefs();
     test_sec29_rtc_millis();
+    test_sec30_gps_guard();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);
