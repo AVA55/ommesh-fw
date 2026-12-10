@@ -109,6 +109,10 @@ extern void sd_ble_start(const u8 *name, u32 pin, const u8 *bonds, u32 bonds_len
 extern void sd_ble_stop(void);
 extern void sd_ble_poll(u32 now_ms);
 extern u32  sd_ble_send_frame(const u8 *buf, u32 len);
+#ifdef MC_ALERT_TINY
+extern u32 sd_ble_try_notify(const u8 *buf, u32 len);
+extern u32 sd_ble_alert_has_link(void);
+#endif
 extern u32  sd_ble_recv_frame(u8 *dst, u32 cap);
 extern u32  sd_ble_is_connected(void);
 extern u32  sd_ble_tx_has_room(void);
@@ -1133,6 +1137,13 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 
     /* 2. Platform-specific BLE ATT/SMP tunnel + MCRS v3 direct opcodes */
 #if defined(ARCH_ARM)
+#ifdef MC_ALERT_TINY
+    if (g_comp_reply_link && op == CMD_SYNC_NEXT_MESSAGE &&
+        mc_alert_repeat_minutes && mc_alert_queue_waiting()) {
+        mc_alert_ble_sync_request(hal_millis(), sd_ble_try_notify);
+        return;
+    }
+#endif
 #ifdef MC_ALERT_FEATURE
     if (g_comp_reply_link && op == MCRS_OPCODE && plen >= 2u &&
         body[1] == MCRS_SUB_ALERT_FOCUS) {
@@ -1233,8 +1244,15 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 static void comp_poll_ble(u32 now_ms) {
 #if defined(ARCH_ARM)
     sd_ble_poll(now_ms);
-#ifdef MC_ALERT_FEATURE
-    if (!sd_ble_is_connected()) mc_alert_clear_focus();
+#ifdef MC_ALERT_TINY
+    if (!sd_ble_is_connected()) {
+        mc_alert_clear_focus();
+        g_comp_ble_sync_pending = 0u;
+    }
+    mc_alert_repeat_tick(&g_node_state, sd_ble_alert_has_link());
+    /* Do not reorder later replies ahead of a pending pull. The bounded
+     * retry does not stall the client indefinitely on a missing subscription. */
+    if (mc_alert_ble_sync_poll(now_ms, sd_ble_try_notify)) return;
 #endif
     if (g_ui_ble_redraw != 0u) {
         g_ui_ble_redraw = 0u;
@@ -1265,6 +1283,9 @@ static void comp_poll_ble(u32 now_ms) {
         g_comp_reply_link = 1u;
         comp_dispatch_frame(n, now_ms);
         mc_powersave_note_activity(now_ms, 1500u);
+#ifdef MC_ALERT_TINY
+        if (g_comp_ble_sync_pending) break;
+#endif
     }
 #else
     hal_ble_poll(now_ms);
@@ -1701,6 +1722,13 @@ static void comp_idle_sleep(u32 now_ms) {
     if (ps && (i32)(now_ms - ps->awake_until_ms) < 0) busy = 1u;
 
 #if defined(ARCH_ARM)
+#ifdef MC_ALERT_TINY
+    if (g_comp_ble_sync_pending && g_frm_state == 0u) {
+        /* Wake to retry inside the bounded hold even with no RF/USB events. */
+        (void)hal_sleep_wfe_ms(20u);
+        return;
+    }
+#endif
     if (ps_on && !busy && g_comp_contact_iter == 0u) {
         u32 ms = sd_ble_is_connected() ? 100u : 1000u;
 #ifdef MC_ALERT_FEATURE

@@ -10,7 +10,8 @@ repeaters and older clients continue to use their existing behavior.
   neither pin may be grounded. D45/P1.13 is a separate active-high LED
   output with an appropriate series resistor, high impedance when idle.
   Use D45 only if the optional U8 SPI flash is not fitted and D45 is unused.
-* Tiny is a two-note motif plus a gap around 55/45/75 ms. The two D45
+* Tiny uses approximately 3,000 Hz and 3,367 Hz with a 55/45/75 ms
+  note/gap/note rhythm. The two D45
   flashes and the gap are each 500 ms. PWM1 and PWM2 run independently,
   so RF TX does not stretch either D45 pulse or skip the second Tiny
   note. The ARM companion's existing receive-ACK wait stays 200 ms.
@@ -18,8 +19,9 @@ repeaters and older clients continue to use their existing behavior.
 ## MCRS commands
 
 INFO bits 18 (profile), 19 (opt-in fixed D45), 20 (Tiny pattern 0), 21
-(BLE focus) announce these commands. No repeat or reliable mailbox
-capabilities are announced. Standard message pulls remain unchanged.
+(BLE focus), and 24 (offline reminder) announce these commands.
+Bits 22 and 23 are not advertised. There is no reliable mailbox,
+read-ack feature, or change to the standard message pull frames.
 
 `70 06 <schema> <op>` reads (op 0) or stops (op 3). SET (1) and local
 preview (2) append seven bytes: LED (0 off, 1 stock, 2 D45), buzzer mode
@@ -39,7 +41,23 @@ Normal channel chatter, reactions, ACK and packet retries do not trigger
 the alert. Only admitted private text or exact group mentions do. Quiet
 hours suppress automatic sound; an explicit local preview is allowed.
 
-Native T096 preference pairs use an additive tagged row and confirmed
+`70 08 01 00` reads the reminder interval; `70 08 01 01 <minutes LE16>`
+writes it. Reply: `70 08 01 <op> <minutes LE16> <durable>`.
+0 turns repeat off; 1–1440 minutes set the interval (default 15).
+Repeat uses the selected buzzer sound without flashing. It requires a
+configured buzzer, no active BLE link, and an eligible notification still
+in the standard device inbox. Quiet hours are respected. Connecting pauses
+reminders without removing messages; upon disconnect the interval starts
+again if a qualifying message remains. Successful standard BLE pull
+notification submission removes just that entry; backpressure retains it.
+A blocked pull retries for up to 500 ms while the same central is connected;
+a subsequent sync request or reconnect can fetch an entry still queued.
+USB pulls also remove their transferred entries. An entry evicted by the
+existing queue policy can no longer trigger reminders. This is not a
+confirmation that Android committed or read a message, and the RAM inbox
+does not survive reboot. No message is written to flash by this feature.
+
+Native T096 preference pairs use additive tagged rows and confirmed
 readback; an occupied unrecognized or invalid sector prevents alert writes.
 Existing unsupported/foreign layouts report the setting as volatile. All
 other storage and OTA paths use the stock firmware's unchanged HAL.

@@ -8,6 +8,11 @@
  * Opt-in: until configured, receiving an ordinary DM does nothing. */
 u8 mc_alert_config[MC_ALERT_CFG_LEN] = {0, 0, 0, 255, 255, 255, 255};
 static u8 native_store, committed, pending, tx_led, alert_led;
+#ifdef MC_ALERT_TINY
+u16 mc_alert_repeat_minutes = 15u;
+static u8 repeat_saved, repeat_armed, repeat_playing;
+static u32 repeat_at;
+#endif
 static struct {
     u32 start;
 #ifdef MC_ALERT_TINY
@@ -22,10 +27,21 @@ static int valid(const u8 *p) {
            ((from == 0xffffu && to == 0xffffu) || (from < 1440u && to < 1440u && from != to));
 }
 
-void mc_alert_store_native(u8 yes) { native_store = yes; committed = 0u; }
+void mc_alert_store_native(u8 yes) {
+    native_store = yes; committed = pending = 0u;
+#ifdef MC_ALERT_TINY
+    repeat_saved = repeat_armed = 0u;
+    mc_alert_repeat_minutes = 15u;
+#endif
+}
 u32 mc_alert_store_take_pending(void) { u8 v = pending; pending = 0u; return v; }
 u32 mc_alert_store_enabled(void) { return native_store; }
-void mc_alert_store_committed(void) { committed = native_store; pending = 0u; }
+void mc_alert_store_committed(void) {
+    committed = native_store; pending = 0u;
+#ifdef MC_ALERT_TINY
+    repeat_saved = native_store;
+#endif
+}
 #ifdef MC_ALERT_EXT_LED
 static void load_layout(const char *hex, u8 layout) {
 #else
@@ -74,6 +90,9 @@ static void alert_light(u8 on) {
 }
 
 void mc_alert_silence(void) {
+#ifdef MC_ALERT_TINY
+    repeat_playing = 0u;
+#endif
     if (seq.count) {
         if (seq.tone) mc_alert_board_tone(0u, 0u);
         alert_light(0u);
@@ -238,6 +257,10 @@ static void alert_message(const NodeState *node, u8 sound) {
     const u8 *p = mc_alert_config;
     if (!p[0] && !p[1]) return;
     sound = (u8)(sound && sound_allowed(node, p));
+#ifdef MC_ALERT_TINY
+    /* A real arriving message has priority over the sound-only reminder. */
+    if (repeat_playing) mc_alert_silence();
+#endif
     if (seq.count) {
 #ifdef MC_ALERT_TINY
         /* A long double flash must not create a new 1.5-second mute.
@@ -277,9 +300,11 @@ u32 mc_alert_focus_command(const NodeState *node, const u8 *in, u32 len, u8 *out
     return 3u;
 }
 
-void mc_alert_for_peer(const NodeState *node, const u8 *key) {
+u32 mc_alert_for_peer(const NodeState *node, const u8 *key) {
     if (focus_active && (i32)(node->uptime_ms - focus_deadline) >= 0) mc_alert_clear_focus();
-    alert_message(node, (u8)!(focus_active && !memcmp(focus_key, key, sizeof(focus_key))));
+    u8 sound = (u8)!(focus_active && !memcmp(focus_key, key, sizeof(focus_key)));
+    alert_message(node, sound);
+    return sound;
 }
 
 static u32 mention_boundary(u8 c) {
@@ -388,6 +413,68 @@ u32 mc_alert_group(const NodeState *node, const u8 *body, u32 len, u32 channel) 
     return 0u;
 }
 
+void mc_alert_load_repeat(const char *hex) {
+    if (!native_store) return;
+    u8 b[2];
+    for (u32 i = 0u; i < 2u; ++i) {
+        i32 h = mc_hex_nibble((u8)*hex++);
+        if (h < 0) return;
+        i32 l = mc_hex_nibble((u8)*hex++);
+        if (l < 0) return;
+        b[i] = (u8)((h << 4) | l);
+    }
+    u16 v = mc_rd_le16(b);
+    if (!*hex && v <= MC_ALERT_REPEAT_MAX_MINUTES) {
+        mc_alert_repeat_minutes = v;
+        repeat_saved = 1u;
+    }
+}
+
+void mc_alert_repeat_tick(const NodeState *node, u32 connected) {
+    if (connected || !mc_alert_repeat_minutes || !mc_alert_config[1] || !mc_alert_queue_waiting()) {
+        if (repeat_playing) mc_alert_silence();
+        repeat_armed = 0u;
+        return;
+    }
+    u32 delay = 60000u * mc_alert_repeat_minutes;
+    if (!repeat_armed) { repeat_at = node->uptime_ms + delay; repeat_armed = 1u; return; }
+    if ((i32)(node->uptime_ms - repeat_at) < 0) return;
+    /* Quiet hours defer checks without generating a backlog of missed tones. */
+    if (!sound_allowed(node, mc_alert_config) || seq.count) {
+        repeat_at = node->uptime_ms + 1000u;
+        return;
+    }
+    u8 p[MC_ALERT_CFG_LEN];
+    memcpy(p, mc_alert_config, sizeof(p));
+    p[0] = 0u;
+    start(node->uptime_ms, p, 1u);
+    repeat_playing = 1u;
+    repeat_at = node->uptime_ms + delay;
+}
+
+u32 mc_alert_repeat_command(const u8 *in, u32 len, u8 *out, u32 cap) {
+    if (cap < 2u) return 0u;
+    if (len < 4u || in[2] != 1u || in[3] > 1u ||
+        len != (in[3] ? 6u : 4u)) goto malformed;
+    if (cap < 7u) return 0u;
+    if (in[3]) {
+        u16 v = mc_rd_le16(in + 4u);
+        if (v > MC_ALERT_REPEAT_MAX_MINUTES) goto malformed;
+        if (v != mc_alert_repeat_minutes) {
+            mc_alert_repeat_minutes = v;
+            repeat_saved = 0u;
+            repeat_armed = 0u;
+            if (repeat_playing) mc_alert_silence();
+        }
+        if (!repeat_saved && native_store) pending = 1u;
+    }
+    out[0] = MCRS_OPCODE; out[1] = MCRS_SUB_ALERT_REMINDER; out[2] = 1u; out[3] = in[3];
+    mc_wr_le16(out + 4u, mc_alert_repeat_minutes);
+    out[6] = repeat_saved && native_store;
+    return 7u;
+malformed:
+    out[0] = RESP_CODE_ERR; out[1] = 6u; return 2u;
+}
 #endif
 
 u32 mc_alert_command(NodeState *node, const u8 *in, u32 len, u8 *out, u32 cap) {

@@ -146,12 +146,12 @@ void mc_alert_board_tone(u8 mode, u32 duration_ms) {
  * REFRESH rates differ between sequences. Each ends in a zero-duty sample;
  * sequence 0's zero lasts the gap, sequence 1's zero is already safe when
  * LOOPSDONE->STOP releases both pins to their low OUT latch.
- * 115*7645/16MHz = 54.948 ms; 115*6261/16MHz = 45.001 ms;
- * 176*6811/16MHz = 74.921 ms. Neither RF nor flash can skip the second tone. */
+ * 165*5333/16MHz = 54.997 ms; 165*4364/16MHz = 45.004 ms;
+ * 252*4752/16MHz = 74.844 ms. Neither RF nor flash can skip the second tone. */
 static volatile u16 tiny0[8] __attribute__((aligned(4))) =
-    {3822u, 0x8000u | 3822u, PWM_LOW, 7645u, PWM_LOW, PWM_LOW, PWM_LOW, 6261u};
+    {2666u, 0x8000u | 2666u, PWM_LOW, 5333u, PWM_LOW, PWM_LOW, PWM_LOW, 4364u};
 static volatile u16 tiny1[8] __attribute__((aligned(4))) =
-    {3405u, 0x8000u | 3405u, PWM_LOW, 6811u, PWM_LOW, PWM_LOW, PWM_LOW, 6811u};
+    {2376u, 0x8000u | 2376u, PWM_LOW, 4752u, PWM_LOW, PWM_LOW, PWM_LOW, 4752u};
 
 void mc_alert_board_tiny_start(u8 mode) {
     tone_stop();
@@ -163,11 +163,11 @@ void mc_alert_board_tiny_start(u8 mode) {
     PWM1_REG(0x200) = 16u;  /* LOOPSDONE_STOP */
     PWM1_REG(0x520) = (u32)(uintptr_t)tiny0;
     PWM1_REG(0x524) = 8u;
-    PWM1_REG(0x528) = 114u;
+    PWM1_REG(0x528) = 164u;
     PWM1_REG(0x52c) = 0u;
     PWM1_REG(0x540) = (u32)(uintptr_t)tiny1;
     PWM1_REG(0x544) = 8u;
-    PWM1_REG(0x548) = 175u;
+    PWM1_REG(0x548) = 251u;
     PWM1_REG(0x54c) = 0u;
     __asm__ volatile ("dmb" ::: "memory");
     PWM1_REG(0x008) = 1u;

@@ -10,7 +10,8 @@ for board in ("t096",):
     src = [*modules("crypto"), *modules("core"), *modules("proto"),
            *modules("ota"), *modules("runtime"),
            toolchain.resolve_module_source("arm", "radio", "sx1262"),
-           "src/hal/alert_pwm.c", "tests/mock_hal.c", "tests/crt0_arm.S",
+           "src/hal/alert_pwm.c", "tests/mock_hal.c", "tests/mock_softdevice_alert_notify.S",
+           "tests/crt0_arm.S",
            "tests/test_runtime.c", "tests/test_comp_alerts.c"]
     elf = root / "build" / "comp-alerts" / board / "suite.elf"
     toolchain.build_qemu_elf("arm", src, elf, defines=["ROLE_COMPANION=1",

@@ -81,7 +81,8 @@ static void protocol(void) {
     CHECK(rd_le32(resp+12)&MCRS_CAP_ALERTS_EXT_LED,"T096 advertises layout 2");
     CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_TINY,"T096 advertises Tiny");
     CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_FOCUS,"T096 advertises focus");
-    CHECK(!(rd_le32(resp+12)&((1u<<22)|(1u<<23))),"no unpublished capabilities");
+    CHECK(rd_le32(resp+12)&MCRS_CAP_ALERT_REMINDER,"T096 advertises offline repeat");
+    CHECK(!(rd_le32(resp+12)&((1u<<22)|(1u<<23))),"no experimental mailbox or read tracking");
 #else
     CHECK(!(rd_le32(resp+12)&(MCRS_CAP_ALERTS_EXT_LED|MCRS_CAP_ALERT_TINY)),"T114 no bit19 or bit20");
     cmd[2]=2u;cmd[3]=0;bad(4u);cmd[2]=1u;
@@ -93,11 +94,11 @@ static void protocol(void) {
     CHECK_EQ(frame(cmd,4),5,"reject other board");
     n.board_id=BID;
     const u8 usb_focus[]={MCRS_OPCODE,MCRS_SUB_ALERT_FOCUS,1u};
-    const u8 omitted[]={MCRS_OPCODE,0x08u,1u,0u};
+    const u8 mailbox[]={MCRS_OPCODE,0x09u,1u,0u};
     CHECK_EQ(frame(usb_focus,sizeof(usb_focus)),5u,"USB cannot acquire BLE focus");
     CHECK_EQ(resp[4],1u,"focus unsupported on USB");
-    CHECK_EQ(frame(omitted,sizeof(omitted)),5u,"no experimental repeat opcode");
-    CHECK_EQ(resp[4],1u,"repeat unsupported");
+    CHECK_EQ(frame(mailbox,sizeof(mailbox)),5u,"no experimental mailbox opcode");
+    CHECK_EQ(resp[4],1u,"mailbox unsupported");
     op(0,0); CHECK_EQ(resp[8],0,"fresh unconfirmed");
     CHECK_MEM(resp+9,defaults,7,"default all silent");
     CHECK_EQ(pin_cfgs|light|mc_alert_wait(0),0,"no pin claim/deadline on boot");
@@ -345,13 +346,13 @@ static void base_sound(void) {
     CHECK_EQ(REG(0x200),16,"loop end generates hardware STOP");
     CHECK_EQ(REG(0x524),8,"first sequence note and silent slot");
     CHECK_EQ(REG(0x544),8,"second sequence note and safe terminal slot");
-    CHECK_EQ(REG(0x528),114,"115 periods of lower note and gap");
-    CHECK_EQ(REG(0x548),175,"176 periods of upper note");
+    CHECK_EQ(REG(0x528),164,"165 periods of lower note and gap");
+    CHECK_EQ(REG(0x548),251,"252 periods of upper note");
     const u16 *s0=(const u16 *)(uintptr_t)REG(0x520);
     const u16 *s1=(const u16 *)(uintptr_t)REG(0x540);
-    CHECK_EQ(s0[3],7645,"2093 Hz lower note programmed up front");
-    CHECK_EQ(s0[7],6261,"45 ms silence at first refresh rate");
-    CHECK_EQ(s1[3],6811,"2349 Hz upper note programmed up front");
+    CHECK_EQ(s0[3],5333,"3000 Hz lower note programmed up front");
+    CHECK_EQ(s0[7],4364,"45 ms silence at first refresh rate");
+    CHECK_EQ(s1[3],4752,"3367 Hz upper note programmed up front");
     CHECK_EQ(s0[0]^s0[1],0x8000,"lower bridge complement");
     CHECK_EQ(s1[0]^s1[1],0x8000,"upper bridge complement");
     CHECK_EQ((s0[4]&s0[5]&s1[4]&s1[5]),0x8000u,"gap and terminal falling-edge with zero duty");
@@ -536,6 +537,263 @@ static void group_text_reaction_does_not_sound(void) {
 }
 
 
+static void repeat_get(u32 minutes, u32 saved) {
+    const u8 req[]={MCRS_OPCODE,MCRS_SUB_ALERT_REMINDER,1u,0u};
+    CHECK_EQ(frame(req,sizeof(req)),10u,"repeat GET size");
+    CHECK_MEM(resp+3,req,sizeof(req),"repeat GET echo");
+    CHECK_EQ(rd_le16(resp+7),minutes,"repeat value");
+    CHECK_EQ(resp[9],saved,"repeat committed");
+}
+
+static void repeat_set(u16 minutes, u32 saved) {
+    u8 req[]={MCRS_OPCODE,MCRS_SUB_ALERT_REMINDER,1u,1u,0u,0u};
+    wr_le16(req+4,minutes);
+    CHECK_EQ(frame(req,sizeof(req)),10u,"repeat SET size");
+    CHECK_MEM(resp+3,req,sizeof(req),"repeat SET echo and value");
+    CHECK_EQ(resp[9],saved,"repeat SET durable status");
+}
+
+static void repeat_settings(void) {
+    const u8 get[]={MCRS_OPCODE,MCRS_SUB_ALERT_REMINDER,1u,0u};
+    u8 bad[]={MCRS_OPCODE,MCRS_SUB_ALERT_REMINDER,1u,1u,0xa1u,0x05u}; /* 1441 */
+    n.role=MC_ADV_TYPE_REPEATER;
+    CHECK_EQ(frame(get,sizeof(get)),5u,"repeater does not expose repeat");
+    n.role=MC_ADV_TYPE_CHAT;n.board_id=BOARD_TECHO;
+    CHECK_EQ(frame(get,sizeof(get)),5u,"other board does not expose repeat");
+    n.board_id=BID;
+    CHECK_EQ(frame(bad,sizeof(bad)),5u,"1441 is invalid");
+    CHECK_EQ(resp[4],6u,"interval bounds");
+    bad[2]=2u;CHECK_EQ(frame(bad,sizeof(bad)),5u,"unknown repeat schema");
+    bad[2]=1u;CHECK_EQ(frame(bad,5u),5u,"partial minutes rejected");
+    /* Previous test built a native preferences pair, including the default. */
+    repeat_get(15u,1u);
+    u32 old=erases;
+    repeat_set(2u,0u);
+    fail_write=1;mc_alert_store_poll(&n,&ops,BASE,scratch);fail_write=0;
+    repeat_get(2u,0u);
+    repeat_set(2u,0u);mc_alert_store_poll(&n,&ops,BASE,scratch);
+    repeat_get(2u,1u);
+    CHECK(erases>old,"retry performed a write");
+    old=erases;
+    repeat_set(2u,1u);mc_alert_store_poll(&n,&ops,BASE,scratch);
+    CHECK_EQ(erases,old,"unchanged repeat setting avoids wear");
+    mc_alert_store_native(0);
+    repeat_get(15u,0u);
+    CHECK(mc_companion_load_mcrs_flash(&n,&ops,scratch,0),"reload native preferences");
+    repeat_get(2u,1u);
+    mc_alert_load_repeat("a105");
+    mc_alert_load_repeat("01");
+    mc_alert_load_repeat("020000");
+    repeat_get(2u,1u);
+    t_pass("repeat capability, wire format, bounds, failed save and persistent interval");
+}
+
+static u32 accept_delivery, sent_code, sent_len, send_attempts;
+static u32 mock_ble_notify(const u8 *body, u32 len) {
+    ++send_attempts;sent_len=len;sent_code=body[0];
+    return accept_delivery;
+}
+
+static void repeat_delivery(void) {
+    const u8 pull[]={CMD_SYNC_NEXT_MESSAGE};
+    const u8 cfg[]={2,2,0,255,255,255,255};
+    const u8 ordinary[]={RESP_CODE_CHANNEL_MSG_RX,0u};
+    while(g_msgq_count) CHECK(frame(pull,1u)>4u,"drain old fixture");
+    cmd[2]=2u;op(1,cfg);op(3,0);
+    u8 seed[32]={5}, contact[148]={CMD_ADD_UPDATE_CONTACT};
+    mc_ed25519_from_seed(seed,n.prv_key,n.pub_key); seed[0]=23;
+    mc_ed25519_from_seed(seed,peer.prv_key,peer.pub_key);
+    memcpy(contact+1,peer.pub_key,32u);contact[33]=MC_ADV_TYPE_CHAT;contact[35]=OUT_PATH_UNKNOWN;
+    CHECK_EQ(frame(contact,sizeof(contact)),4,"add known peer after flash reload");
+    CHECK(mc_ed25519_key_exchange(peer.prv_key,n.pub_key,shared),"shared key after flash reload");
+    repeat_set(1u,0u);
+    u32 start=0xffffff00u;n.uptime_ms=start;
+    CHECK(mc_companion_push_msg(ordinary,sizeof(ordinary)),"unrelated channel message admitted");
+    CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4u,"encrypted DM admitted");
+    CHECK(mc_alert_queue_waiting(),"eligible queue item marked");
+    CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4u,"second eligible item admitted");
+    op(3,0);
+    const u32 rises=ext_rises;
+    mc_alert_repeat_tick(&n,0);
+    n.uptime_ms=start+59999u;mc_alert_repeat_tick(&n,0);
+    CHECK_EQ(REG(0x500),0u,"not before interval across wrap");
+    ++n.uptime_ms;mc_alert_repeat_tick(&n,0);
+    CHECK_EQ(REG(0x500),1u,"offline repeat at interval");
+    CHECK_EQ(ext_rises,rises,"repeat does not restart D45");
+    mc_alert_repeat_tick(&n,1);
+    CHECK_EQ(REG(0x500),0u,"connection cancels running repeat only");
+    CHECK(mc_alert_queue_waiting(),"connection alone does not clear pending");
+    accept_delivery=1;
+    mc_alert_ble_sync_request(n.uptime_ms,mock_ble_notify);
+    CHECK(!g_comp_ble_sync_pending,"ordinary channel transferred");
+    CHECK_EQ(sent_code,RESP_CODE_CHANNEL_MSG_RX,"standard channel reply");
+    CHECK_EQ(sent_len,sizeof(ordinary),"unmodified wire length");
+    CHECK(mc_alert_queue_waiting(),"ordinary channel transfer does not clear DM");
+    accept_delivery=0;
+    mc_alert_ble_sync_request(n.uptime_ms,mock_ble_notify);
+    CHECK(g_comp_ble_sync_pending,"BLE admission refused");
+    CHECK(mc_alert_ble_sync_poll(n.uptime_ms+20u,mock_ble_notify),
+          "failure holds this reply ahead of later requests");
+    CHECK_EQ(g_msgq_count,2u,"refusal leaves both messages");
+    CHECK(mc_alert_queue_waiting(),"refusal leaves pending");
+    accept_delivery=1;
+    CHECK(!mc_alert_ble_sync_poll(n.uptime_ms+40u,mock_ble_notify),"retry accepts first DM");
+    CHECK_EQ(g_msgq_count,1u,"only first DM removed");
+    CHECK(mc_alert_queue_waiting(),"partial drain keeps second pending");
+    start=n.uptime_ms;mc_alert_repeat_tick(&n,0);
+    n.uptime_ms=start+60000u;mc_alert_repeat_tick(&n,0);
+    CHECK_EQ(REG(0x500),1u,"disconnect resumes timer with pending items");
+    accept_delivery=0;
+    mc_alert_ble_sync_request(0xffffff00u,mock_ble_notify);
+    CHECK(g_comp_ble_sync_pending,"second DM temporarily blocked");
+    const u32 attempts=send_attempts;
+    accept_delivery=1;
+    CHECK(!mc_alert_ble_sync_poll(0xffffff00u+500u,mock_ble_notify),"retry bounded across millis wrap");
+    CHECK_EQ(send_attempts,attempts,"an expired request cannot transfer anything");
+    accept_delivery=0;
+    mc_alert_ble_sync_request(n.uptime_ms,mock_ble_notify);
+    CHECK(g_comp_ble_sync_pending,"central request waiting");
+    g_comp_ble_sync_pending=0; /* same cancellation as BLE disconnect event */
+    accept_delivery=1;
+    CHECK(!mc_alert_ble_sync_poll(n.uptime_ms+20u,mock_ble_notify),"old request not retried on new link");
+    CHECK_EQ(g_msgq_count,1u,"disconnect retains second DM");
+    mc_alert_ble_sync_request(n.uptime_ms+40u,mock_ble_notify);
+    CHECK(!g_comp_ble_sync_pending,"new central request transfers second DM");
+    CHECK_EQ(g_msgq_count,0u,"all admitted items transferred");
+    CHECK(!mc_alert_queue_waiting(),"accepted last pending item clears its flag");
+    mc_alert_repeat_tick(&n,0);
+    CHECK_EQ(REG(0x500),0u,"drained pending stops the repeat");
+    n.uptime_ms+=60000u;mc_alert_repeat_tick(&n,0);
+    CHECK_EQ(REG(0x500),0u,"after drain no re-alert");
+    mc_alert_ble_sync_request(n.uptime_ms,mock_ble_notify);
+    CHECK(!g_comp_ble_sync_pending,"empty queue reply");
+    CHECK_EQ(sent_code,RESP_CODE_NO_MORE_MSGS,"standard no-more reply");
+    t_pass("offline repeat, BLE backpressure, partial drain, wraparound and sound-only playback");
+}
+
+/* Real ARM glue, with only the SoftDevice supervisor call mocked. */
+extern u32 g_ble_connected, ble_txq_count, ble_rxq_count, ble_rxq_head, ble_rxq_tail;
+extern u16 ble_conn_handle, ble_tx_handle;
+extern u32 sd_ble_try_notify(const u8 *,u32), sd_ble_alert_has_link(void);
+extern void sd_ble_alert_reset_rx(void);
+static u32 hvx_calls, hvx_status, hvx_short;
+u32 mc_alert_test_hvx(u32 handle, const u8 *p) {
+    CHECK_EQ(handle,0x12u,"connection handle from current link");
+    CHECK_EQ(rd_le16(p),0x38u,"NUS TX handle");
+    CHECK_EQ(p[2],1u,"notification type");
+    CHECK_EQ(p[3]|rd_le16(p+4),0u,"no flags or offset");
+    u16 *len=*(u16 *const *)(p+8);
+    const u8 *body=*(const u8 *const *)(p+12);
+    CHECK_EQ(*len,2u,"complete queue frame passed to SoftDevice");
+    CHECK_EQ(body[0],RESP_CODE_CONTACT_MSG_RX,"standard payload only");
+    ++hvx_calls;
+    if(hvx_short) *len=1u;
+    return hvx_status;
+}
+static void softdevice_notify_admission(void) {
+    const u8 frame[]={RESP_CODE_CONTACT_MSG_RX,42u};
+    ble_conn_handle=0xffffu;g_ble_connected=0u;
+    CHECK(!sd_ble_alert_has_link(),"no link before connection");
+    CHECK(!sd_ble_try_notify(frame,sizeof(frame)),"no notify while disconnected");
+    ble_conn_handle=0x12u;ble_tx_handle=0x38u;
+    CHECK(sd_ble_alert_has_link(),"physical connection before authentication");
+    CHECK(!sd_ble_try_notify(frame,sizeof(frame)),"no notify while unauthenticated");
+    g_ble_connected=1u;ble_txq_count=1u;
+    CHECK(!sd_ble_try_notify(frame,sizeof(frame)),"earlier normal reply given priority");
+    CHECK_EQ(hvx_calls,0u,"protected path never jumps past existing notification");
+    ble_txq_count=0u;
+    CHECK(mc_companion_push_msg(frame,sizeof(frame)),"hold standard RF inbox frame");
+    mc_alert_queue_mark_latest();
+    hvx_status=19u; /* NRF_ERROR_RESOURCES */
+    mc_alert_ble_sync_request(10u,sd_ble_try_notify);
+    CHECK(g_comp_ble_sync_pending && mc_alert_queue_waiting(),"SoftDevice backpressure retains exact queue entry");
+    hvx_status=8u; /* NRF_ERROR_INVALID_STATE (e.g. unsubscribed CCCD) */
+    CHECK(mc_alert_ble_sync_poll(30u,sd_ble_try_notify),"CCCD refusal cannot acknowledge");
+    hvx_status=0u;hvx_short=1u;
+    CHECK(mc_alert_ble_sync_poll(50u,sd_ble_try_notify),"short admission cannot acknowledge");
+    CHECK_EQ(g_msgq_count,1u,"no complete BLE admission yet");
+    hvx_short=0u;ble_rxq_count=2u;ble_rxq_head=4u;ble_rxq_tail=2u;
+    sd_ble_alert_reset_rx();
+    CHECK_EQ(g_comp_ble_sync_pending|ble_rxq_count|ble_rxq_head|ble_rxq_tail,0u,
+             "disconnect clears only pending command and old link RX");
+    CHECK_EQ(g_msgq_count,1u,"disconnect leaves exact message");
+    CHECK(!mc_alert_ble_sync_poll(70u,sd_ble_try_notify),"no stale push on next link");
+    mc_alert_ble_sync_request(80u,sd_ble_try_notify);
+    CHECK_EQ(hvx_calls,4u,"new-request transfer makes fourth mock call");
+    CHECK_EQ(g_comp_ble_sync_pending|g_msgq_count,0u,"complete accepted notification consumes exact slot");
+    t_pass("ARM SoftDevice notification glue: ordering, busy, CCCD, length, disconnect and re-pull (mock SVC)");
+}
+
+static void repeat_eligible_rf(void) {
+    const u8 pull[]={CMD_SYNC_NEXT_MESSAGE};
+    const u8 cfg[]={2,2,0,255,255,255,255};
+    memset(n.node_name,0,sizeof(n.node_name));memcpy(n.node_name,"Auditor",7u);
+    cmd[2]=2u;op(1,cfg);op(3,0);
+    repeat_set(1u,0u);
+    const u8 ambient[]="\x11\x02\x01\0\0Peer: ordinary";
+    const u8 mention[]="\x11\x02\x01\0\0Peer: @[Auditor] hello";
+    memset(&pkt,0,sizeof(pkt));
+    pkt.header=(MC_PT_GRP_TXT<<2)|MC_ROUTE_FLOOD;pkt.payload[0]=g_comp_channels[0].hash;
+    pkt.payload_len=(u16)(1u+mc_encrypt_then_mac(g_comp_channels[0].secret,pkt.payload+1,ambient,sizeof(ambient)));
+    CHECK_EQ(mc_companion_rx_packet(&n,&pkt,push,&ret),4u,"encrypted ordinary channel text admitted");
+    CHECK(!mc_alert_queue_waiting(),"ordinary channel text does not arm repeat");
+    pkt.payload_len=(u16)(1u+mc_encrypt_then_mac(g_comp_channels[0].secret,pkt.payload+1,mention,sizeof(mention)));
+    CHECK_EQ(mc_companion_rx_packet(&n,&pkt,push,&ret),4u,"encrypted exact mention admitted");
+    CHECK(mc_alert_queue_waiting(),"exact channel mention arms repeat");
+    op(3,0);
+    mc_alert_repeat_tick(&n,0);
+    n.uptime_ms+=60000u;mc_alert_repeat_tick(&n,0);
+    CHECK_EQ(REG(0x500),1u,"eligible mention repeats");
+    const u32 rises=ext_rises;
+    CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4u,"DM during repeat admitted");
+    CHECK_EQ(ext_rises,rises+1u,"new DM gets its normal flashes during repeat");
+    op(3,0);
+    while(g_msgq_count) CHECK(frame(pull,1u)>4u,"drain after mention");
+    const u8 ordinary[]={RESP_CODE_CONTACT_MSG_RX,0u};
+    for(u32 i=0u;i<COMP_MSGQ_SLOTS;++i)
+        CHECK(mc_companion_push_msg(ordinary,sizeof(ordinary)),"fill only unflagged direct slots");
+    CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),0u,"full non-evictable queue refuses DM");
+    CHECK(!mc_alert_queue_waiting(),"refused DM cannot mark another item");
+    while(g_msgq_count) CHECK(frame(pull,1u)>4u,"drain refusal fixture");
+    t_pass("only admitted genuine RF text arms repeat, and new flashes take priority");
+}
+
+static void repeat_quiet_and_eviction(void) {
+    const u8 pull[]={CMD_SYNC_NEXT_MESSAGE};
+    const u8 ordinary[]={RESP_CODE_CONTACT_MSG_RX,1u}, channel[]={RESP_CODE_CHANNEL_MSG_RX,1u};
+    const u8 cfg[]={0,2,0,60,0,120,0}; /* 01:00 to 02:00 */
+    cmd[2]=2u;op(1,cfg);op(3,0);mc_alert_clear_focus();
+    n.tz_quarter_hrs=0;n.rtc_sec=3600u;mc_timesync_note_set(&n,TIME_CLOCK_TRUSTED);
+    CHECK(mc_companion_push_msg(ordinary,sizeof(ordinary)),"ordinary head");
+    CHECK(mc_companion_push_msg(channel,sizeof(channel)),"channel behind head");
+    mc_alert_queue_mark_latest();
+    CHECK(mc_companion_push_msg(ordinary,sizeof(ordinary)),"ordinary message after tracked channel");
+    mc_alert_queue_mark_latest();
+    for(u32 i=3u;i<COMP_MSGQ_SLOTS;++i) CHECK(mc_companion_push_msg(ordinary,sizeof(ordinary)),"fill wrapped queue");
+    CHECK(mc_companion_push_msg(ordinary,sizeof(ordinary)),"evict oldest eligible channel slot, compact ring");
+    CHECK(mc_alert_queue_waiting(),"later flagged slot survives compaction");
+    CHECK(frame(pull,1u)>4u,"USB ordinary first");
+    CHECK(mc_alert_queue_waiting(),"USB first preserves shifted tracked slot");
+    u32 start=n.uptime_ms;mc_alert_repeat_tick(&n,1);
+    mc_alert_repeat_tick(&n,0);
+    n.uptime_ms=start+60000u;mc_alert_repeat_tick(&n,0);
+    CHECK_EQ(REG(0x500),0u,"quiet hours block repeat");
+    n.rtc_sec=7200u;n.uptime_ms+=1000u;mc_alert_repeat_tick(&n,0);
+    CHECK_EQ(REG(0x500),1u,"repeat resumes after quiet without backlog");
+    op(3,0);
+    CHECK(frame(pull,1u)>4u,"USB legacy drains shifted tracked slot");
+    CHECK(!mc_alert_queue_waiting(),"evicted flag and transferred flag both gone");
+    while (g_msgq_count) CHECK(frame(pull,1u)>4u,"drain channel-eviction fixture");
+    CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4u,"new eligible message");
+    op(3,0);repeat_set(0u,0u);
+    mc_alert_repeat_tick(&n,0);n.uptime_ms+=120000u;mc_alert_repeat_tick(&n,0);
+    CHECK_EQ(REG(0x500),0u,"zero interval means no repeat, without deleting message");
+    CHECK(mc_alert_queue_waiting(),"disabling timer does not acknowledge the message");
+    CHECK(frame(pull,1u)>4u,"USB legacy consumes remaining queue entry");
+    t_pass("quiet-hours resume, queue eviction and disabled reminders");
+}
+
+
 #endif
 int test_main(void) {
     protocol();preview();quiet();admission();storage();
@@ -548,6 +806,11 @@ int test_main(void) {
     double_flash();
     group_text_reaction_does_not_sound();
     blank_native_prefs();
+    repeat_settings();
+    repeat_delivery();
+    softdevice_notify_admission();
+    repeat_eligible_rf();
+    repeat_quiet_and_eviction();
 #endif
     return 0;
 }

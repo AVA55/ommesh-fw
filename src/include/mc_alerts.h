@@ -31,9 +31,19 @@ void mc_alert_store_committed(void);
 u32 mc_alert_command(NodeState *node, const u8 *in, u32 len, u8 *out, u32 cap);
 void mc_alert_dm(const NodeState *node);
 #ifdef MC_ALERT_TINY
-void mc_alert_for_peer(const NodeState *node, const u8 *key);
+u32 mc_alert_for_peer(const NodeState *node, const u8 *key);
 u32 mc_alert_group(const NodeState *node, const u8 *body, u32 len, u32 channel);
 void mc_alert_clear_focus(void);
+#define MC_ALERT_REPEAT_MAX_MINUTES 1440u
+extern u16 mc_alert_repeat_minutes;
+void mc_alert_load_repeat(const char *hex);
+void mc_alert_repeat_tick(const NodeState *node, u32 connected);
+u32 mc_alert_repeat_command(const u8 *in, u32 len, u8 *out, u32 cap);
+void mc_alert_queue_mark_latest(void);
+u32 mc_alert_queue_waiting(void);
+extern u8 g_comp_ble_sync_pending; /* cleared by SoftDevice glue on disconnect */
+void mc_alert_ble_sync_request(u32 now, u32 (*send)(const u8 *, u32));
+u32 mc_alert_ble_sync_poll(u32 now, u32 (*send)(const u8 *, u32));
 u32 mc_alert_focus_command(const NodeState *node, const u8 *in, u32 len, u8 *out, u32 cap);
 #endif
 void mc_alert_silence(void);

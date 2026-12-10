@@ -172,6 +172,10 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             mc_alert_store_load_v2(v);
         } else if ((v = match_pfx(p, "alert_v1=")) != 0) {
             mc_alert_store_load(v);
+#ifdef MC_ALERT_TINY
+        } else if ((v = match_pfx(p, "alert_r1=")) != 0) {
+            mc_alert_load_repeat(v);
+#endif
         } else
 #endif
         if ((v = match_pfx(p, "name=")) != 0) {
@@ -666,7 +670,13 @@ static u32 alert_slots_ok(const FlashOps *fl, u32 base, u8 *buf) {
 }
 
 static const char alert_key[] = "alert_v1=";
-#define ALERT_ROWS (sizeof(alert_key) + 2u * MC_ALERT_CFG_LEN)
+#ifdef MC_ALERT_TINY
+static const char reminder_key[] = "alert_r1=";
+#define REMINDER_ROW (sizeof(reminder_key) + 4u)
+#else
+#define REMINDER_ROW 0u
+#endif
+#define ALERT_ROWS (sizeof(alert_key) + 2u * MC_ALERT_CFG_LEN + REMINDER_ROW)
 static u32 alert_append(u8 *buf, u32 *pos) {
     if (3584u - *pos < ALERT_ROWS) return 0u;
 #ifdef MC_ALERT_EXT_LED
@@ -678,6 +688,13 @@ static u32 alert_append(u8 *buf, u32 *pos) {
     mc_buf_puts(buf, 3584u, pos, key);
     mc_buf_put_hex(buf, 3584u, pos, mc_alert_config, MC_ALERT_CFG_LEN);
     mc_buf_putc(buf, 3584u, pos, '\n');
+#ifdef MC_ALERT_TINY
+    u8 minutes[2];
+    mc_wr_le16(minutes, mc_alert_repeat_minutes);
+    mc_buf_puts(buf, 3584u, pos, reminder_key);
+    mc_buf_put_hex(buf, 3584u, pos, minutes, sizeof(minutes));
+    mc_buf_putc(buf, 3584u, pos, '\n');
+#endif
     return 1u;
 }
 
@@ -714,6 +731,10 @@ void mc_alert_store_poll(NodeState *node, const FlashOps *fl, u32 base, u8 *buf)
 #ifdef MC_ALERT_EXT_LED
         if (!ours && i - begin >= sizeof(alert_key) - 1u &&
             (!memcmp(buf + begin, "alert_v2=", sizeof(alert_key) - 1u) )) ours = 1u;
+#endif
+#ifdef MC_ALERT_TINY
+        if (!ours && i - begin >= sizeof(reminder_key) - 1u &&
+            !memcmp(buf + begin, reminder_key, sizeof(reminder_key) - 1u)) ours = 1u;
 #endif
         while (i < (u32)n && (buf[i] == '\r' || buf[i] == '\n')) ++i;
         if (!ours) { memmove(buf + pos, buf + begin, i - begin); pos += i - begin; }
