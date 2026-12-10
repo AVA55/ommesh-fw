@@ -1117,6 +1117,20 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 
     const u8 *body = g_frm_in + 3;
     u8 op = body[0];
+#ifdef MC_ALERT_TINY
+    if (g_comp_reply_link && op == CMD_SYNC_NEXT_MESSAGE &&
+        mc_alert_repeat_minutes && mc_alert_queue_waiting()) {
+        mc_alert_ble_sync_request(hal_millis(), sd_ble_try_notify);
+        return;
+    }
+#endif
+#ifdef MC_COMP_T096_BADGE
+    if (g_comp_reply_link && op == CMD_SYNC_NEXT_MESSAGE && plen <= COMP_MAX_FRAME_SIZE) {
+        (void)mc_companion_send_legacy_next(sd_ble_send_frame);
+        return;
+    }
+    const u32 pending_before = op == CMD_SYNC_NEXT_MESSAGE ? mc_companion_ui_pending_messages() : 0u;
+#endif
 
     /* 1. Binary OTA (0xF0..0xF6) — reply prefixed with req_type byte */
     if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
@@ -1137,13 +1151,6 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 
     /* 2. Platform-specific BLE ATT/SMP tunnel + MCRS v3 direct opcodes */
 #if defined(ARCH_ARM)
-#ifdef MC_ALERT_TINY
-    if (g_comp_reply_link && op == CMD_SYNC_NEXT_MESSAGE &&
-        mc_alert_repeat_minutes && mc_alert_queue_waiting()) {
-        mc_alert_ble_sync_request(hal_millis(), sd_ble_try_notify);
-        return;
-    }
-#endif
 #ifdef MC_ALERT_FEATURE
     if (g_comp_reply_link && op == MCRS_OPCODE && plen >= 2u &&
         body[1] == MCRS_SUB_ALERT_FOCUS) {
@@ -1225,7 +1232,11 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
         comp_send_reply(g_frm_out, out_len);
         comp_sync_ble_cfg();
 #if defined(ARCH_ARM)
-        if (g_comp_screen_dirty != 0u) comp_refresh_ui(hal_millis());
+        if (g_comp_screen_dirty != 0u
+#ifdef MC_COMP_T096_BADGE
+            || (op == CMD_SYNC_NEXT_MESSAGE && pending_before != mc_companion_ui_pending_messages())
+#endif
+        ) comp_refresh_ui(hal_millis());
 #elif defined(ARCH_XTENSA)
         comp_flush_pending_tx();
         if (g_node_state.flags & NODE_FLAG_RADIO_DIRTY) {
@@ -1244,6 +1255,9 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 static void comp_poll_ble(u32 now_ms) {
 #if defined(ARCH_ARM)
     sd_ble_poll(now_ms);
+#ifdef MC_COMP_T096_BADGE
+    const u32 pending_before = mc_companion_ui_pending_messages();
+#endif
 #ifdef MC_ALERT_TINY
     if (!sd_ble_is_connected()) {
         mc_alert_clear_focus();
@@ -1287,6 +1301,10 @@ static void comp_poll_ble(u32 now_ms) {
         if (g_comp_ble_sync_pending) break;
 #endif
     }
+#ifdef MC_COMP_T096_BADGE
+    /* Once per drain burst; do not restart the history-driven screen wake timer. */
+    if (pending_before != mc_companion_ui_pending_messages()) comp_refresh_ui(hal_millis());
+#endif
 #else
     hal_ble_poll(now_ms);
 
@@ -1598,16 +1616,15 @@ static void comp_poll_radio_rx(u32 now_ms) {
         }
 
         if (g_ack_pkt.payload_len != 0u) {
-#if defined(MC_ALERT_FEATURE)
-            mc_alert_rx_dwell(200u, hal_delay_ms);
-#elif defined(ARCH_ARM)
-            hal_delay_ms(200u);
-#endif
-            comp_tx_packet(&g_ack_pkt);
+            if (mc_comp_txq_push_ack(&g_comp_txq, &g_ack_pkt, now_ms,
+                                     g_comp_ack_delay_ms, g_comp_multi_acks) != 0u &&
+                g_comp_ack_delay_ms == 0u) {
+                comp_flush_pending_tx();
+            }
         }
     }
 
-    if (route_act >= ROUTE_FORWARD_FLOOD) {
+    if (!consumed && route_act >= ROUTE_FORWARD_FLOOD && g_comp_rx_consumed == 0u) {
         g_pkt.path_len = fwd_plen;
 #if defined(ARCH_ARM)
         hal_delay_ms(50u);

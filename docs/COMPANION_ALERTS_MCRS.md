@@ -14,7 +14,7 @@ repeaters and older clients continue to use their existing behavior.
   note/gap/note rhythm. The two D45
   flashes and the gap are each 500 ms. PWM1 and PWM2 run independently,
   so RF TX does not stretch either D45 pulse or skip the second Tiny
-  note. The ARM companion's existing receive-ACK wait stays 200 ms.
+  note. The upstream receive-ACK scheduler and timing stay unchanged.
 
 ## MCRS commands
 

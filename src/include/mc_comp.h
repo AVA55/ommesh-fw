@@ -66,7 +66,9 @@ _Static_assert(sizeof(CompContact)                   == COMP_CONT_STRIDE, "CompC
 
 typedef struct {
     u16 len;
-    u8  data[COMP_MSGQ_STRIDE - 2];
+    u8  data[COMP_MAX_FRAME_SIZE];
+    u8  ui_pending;
+    u8  _pad;
 } CompMsgQSlot;
 
 _Static_assert(sizeof(CompMsgQSlot) == COMP_MSGQ_STRIDE, "CompMsgQSlot size");
@@ -193,6 +195,8 @@ extern u8           g_comp_autoadd_cfg;
 extern u8           g_comp_ui_show_clock;
 extern u8           g_comp_ts_dirty;
 extern u8           g_comp_gps_dirty;
+extern u8           g_comp_rx_consumed;
+extern u32          g_comp_ack_delay_ms;
 extern i32          g_comp_tz_sec;
 
 extern OtaPolicy    g_comp_ota_policy;
@@ -207,6 +211,12 @@ void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_le
 void mc_companion_init_channels(void);
 u32  mc_companion_push_msg(const u8 *body, u32 body_len);
 u32  mc_companion_pop_msg(u8 *out_body);
+#if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
+#define MC_COMP_T096_BADGE 1
+u32  mc_companion_ui_pending_messages(void);
+void mc_companion_ui_mark_seen(void);
+u32  mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32));
+#endif
 void mc_companion_apply_flood_scope(Packet *pkt);
 
 u32  mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
@@ -266,6 +276,7 @@ extern u32  mc_mcrs_queue_peer_data(const u8 *frame, u32 len) __attribute__((wea
 extern u32  mc_ack_table_add(void *tbl, u32 ack_crc, u32 now_ms, const u8 *peer_pub32) __attribute__((weak));
 extern u32  mc_ack_table_touch(void *tbl, u32 ack_crc, u32 now_ms) __attribute__((weak));
 extern u32  mc_ack_table_match(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));
+extern u32  mc_ack_table_match_ex(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));
 extern u32  mc_timesync_rx_packet(NodeState *node, const Packet *pkt) __attribute__((weak));
 extern u32  mc_timesync_build_req(NodeState *node, Packet *out_pkt) __attribute__((weak));
 extern void mc_timesync_note_set(NodeState *node, u32 state) __attribute__((weak));

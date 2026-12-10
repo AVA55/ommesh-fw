@@ -623,6 +623,7 @@ static void repeat_delivery(void) {
     mc_alert_repeat_tick(&n,1);
     CHECK_EQ(REG(0x500),0u,"connection cancels running repeat only");
     CHECK(mc_alert_queue_waiting(),"connection alone does not clear pending");
+    CHECK_EQ(mc_companion_ui_pending_messages(),2u,"both DMs still visible");
     accept_delivery=1;
     mc_alert_ble_sync_request(n.uptime_ms,mock_ble_notify);
     CHECK(!g_comp_ble_sync_pending,"ordinary channel transferred");
@@ -635,10 +636,12 @@ static void repeat_delivery(void) {
     CHECK(mc_alert_ble_sync_poll(n.uptime_ms+20u,mock_ble_notify),
           "failure holds this reply ahead of later requests");
     CHECK_EQ(g_msgq_count,2u,"refusal leaves both messages");
+    CHECK_EQ(mc_companion_ui_pending_messages(),2u,"refusal preserves badge");
     CHECK(mc_alert_queue_waiting(),"refusal leaves pending");
     accept_delivery=1;
     CHECK(!mc_alert_ble_sync_poll(n.uptime_ms+40u,mock_ble_notify),"retry accepts first DM");
     CHECK_EQ(g_msgq_count,1u,"only first DM removed");
+    CHECK_EQ(mc_companion_ui_pending_messages(),1u,"retry acceptance decrements badge exactly once");
     CHECK(mc_alert_queue_waiting(),"partial drain keeps second pending");
     start=n.uptime_ms;mc_alert_repeat_tick(&n,0);
     n.uptime_ms=start+60000u;mc_alert_repeat_tick(&n,0);
@@ -657,9 +660,11 @@ static void repeat_delivery(void) {
     accept_delivery=1;
     CHECK(!mc_alert_ble_sync_poll(n.uptime_ms+20u,mock_ble_notify),"old request not retried on new link");
     CHECK_EQ(g_msgq_count,1u,"disconnect retains second DM");
+    CHECK_EQ(mc_companion_ui_pending_messages(),1u,"expiry/reconnect preserves remaining badge");
     mc_alert_ble_sync_request(n.uptime_ms+40u,mock_ble_notify);
     CHECK(!g_comp_ble_sync_pending,"new central request transfers second DM");
     CHECK_EQ(g_msgq_count,0u,"all admitted items transferred");
+    CHECK_EQ(mc_companion_ui_pending_messages(),0u,"success on fresh pull clears the last badge");
     CHECK(!mc_alert_queue_waiting(),"accepted last pending item clears its flag");
     mc_alert_repeat_tick(&n,0);
     CHECK_EQ(REG(0x500),0u,"drained pending stops the repeat");
@@ -789,7 +794,10 @@ static void repeat_quiet_and_eviction(void) {
     mc_alert_repeat_tick(&n,0);n.uptime_ms+=120000u;mc_alert_repeat_tick(&n,0);
     CHECK_EQ(REG(0x500),0u,"zero interval means no repeat, without deleting message");
     CHECK(mc_alert_queue_waiting(),"disabling timer does not acknowledge the message");
-    CHECK(frame(pull,1u)>4u,"USB legacy consumes remaining queue entry");
+    accept_delivery=1;
+    CHECK(mc_companion_send_legacy_next(mock_ble_notify),"regular BLE pulls flagged head after disabling reminder");
+    CHECK(sent_len>0u && sent_len<=COMP_MAX_FRAME_SIZE,"metadata masked on regular BLE pull");
+    CHECK_EQ(mc_companion_ui_pending_messages(),0u,"regular BLE decrements badge after repeat is disabled");
     t_pass("quiet-hours resume, queue eviction and disabled reminders");
 }
 

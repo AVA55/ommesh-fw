@@ -24,6 +24,21 @@ CompContact  g_comp_contacts[COMP_MAX_CONTACTS];
 u32          g_msgq_head;
 u32          g_msgq_count;
 CompMsgQSlot g_msgq_slots[COMP_MSGQ_SLOTS];
+#ifdef MC_COMP_T096_BADGE
+static u32 ui_pending_count;
+u32 mc_companion_ui_pending_messages(void) { return ui_pending_count; }
+void mc_companion_ui_mark_seen(void) {
+    if (!ui_pending_count) return;
+    for (u32 i = 0u; i < g_msgq_count; ++i) {
+        g_msgq_slots[(g_msgq_head + i) & (COMP_MSGQ_SLOTS - 1u)].ui_pending = 0u;
+    }
+    ui_pending_count = 0u;
+}
+static void cmp_ui_remove_pending(u32 slot) {
+    if (g_msgq_slots[slot].ui_pending && ui_pending_count) --ui_pending_count;
+    g_msgq_slots[slot].ui_pending = 0u;
+}
+#endif
 
 Packet       g_comp_tx_pkt;
 McCompTxQueue g_comp_txq;
@@ -85,6 +100,8 @@ u8           g_comp_autoadd_cfg;
 u8           g_comp_ui_show_clock;
 u8           g_comp_ts_dirty;
 u8           g_comp_gps_dirty;
+u8           g_comp_rx_consumed;
+u32          g_comp_ack_delay_ms;
 i32          g_comp_tz_sec;
 
 static const u8 k_pub_psk[16] = {
@@ -206,6 +223,17 @@ void mc_companion_record_ui_msg(u32 ts, const u8 *from_cstr,
     g_last_msg_text[i < 63u ? i : 63u] = 0u;
 
     g_ui_msg_count = cnt + 1u;
+#ifdef MC_COMP_T096_BADGE
+    /* Both RF text paths record history after successful queue insertion.
+     * CLI/control frames do not create history entries or show a badge. */
+    if (g_msgq_count) {
+        u32 slot_idx = (g_msgq_head + g_msgq_count - 1u) & (COMP_MSGQ_SLOTS - 1u);
+        if (!g_msgq_slots[slot_idx].ui_pending) {
+            g_msgq_slots[slot_idx].ui_pending = 1u;
+            ++ui_pending_count;
+        }
+    }
+#endif
 }
 
 void cmp_mark_own_pkt(NodeState *node, const Packet *pkt) {
@@ -301,6 +329,9 @@ u32 mc_companion_push_msg(const u8 *body, u32 body_len) {
         if (evict_i >= cnt) {
             return 0u;
         }
+#ifdef MC_COMP_T096_BADGE
+        cmp_ui_remove_pending((head + evict_i) & (COMP_MSGQ_SLOTS - 1u));
+#endif
         if (evict_i == 0u) {
             head = (head + 1u) & (COMP_MSGQ_SLOTS - 1u);
             g_msgq_head = head;
@@ -316,14 +347,36 @@ u32 mc_companion_push_msg(const u8 *body, u32 body_len) {
     u32 idx = (head + cnt) & (COMP_MSGQ_SLOTS - 1u);
     g_msgq_count = cnt + 1u;
     g_msgq_slots[idx].len = (u16)body_len;
+#ifdef MC_COMP_T096_BADGE
+    g_msgq_slots[idx].ui_pending = 0u;
+#endif
     memcpy(g_msgq_slots[idx].data, body, body_len);
     return 1u;
+}
+
+static void cmp_drop_message_head(void) {
+#ifdef MC_COMP_T096_BADGE
+    cmp_ui_remove_pending(g_msgq_head);
+#endif
+    g_msgq_head = (g_msgq_head + 1u) & (COMP_MSGQ_SLOTS - 1u);
+    --g_msgq_count;
 }
 
 #ifdef MC_ALERT_TINY
 /* Private length bit travels with the slot on ring moves/eviction. Never sent. */
 #define COMP_MSGQ_ALERT_FLAG 0x8000u
 _Static_assert(COMP_MAX_FRAME_SIZE < COMP_MSGQ_ALERT_FLAG, "queue alert flag");
+#endif
+
+static u32 cmp_message_len(const CompMsgQSlot *s) {
+#ifdef MC_ALERT_TINY
+    return s->len & ~COMP_MSGQ_ALERT_FLAG;
+#else
+    return s->len;
+#endif
+}
+
+#ifdef MC_ALERT_TINY
 
 void mc_alert_queue_mark_latest(void) {
     if (g_msgq_count)
@@ -343,11 +396,10 @@ static u32 alert_ble_sync(u32 (*send)(const u8 *, u32)) {
         return send(&none, 1u);
     }
     const CompMsgQSlot *s = &g_msgq_slots[g_msgq_head];
-    u32 len = s->len & ~COMP_MSGQ_ALERT_FLAG;
-    /* SoftDevice refusal must leave both the actual message and its flag. */
-    if (!send(s->data, len)) return 0u;
-    g_msgq_head = (g_msgq_head + 1u) & (COMP_MSGQ_SLOTS - 1u);
-    --g_msgq_count;
+    const u32 len = cmp_message_len(s);
+    /* SoftDevice refusal must leave the message, badge and repeat flag. */
+    if (!len || len > COMP_MAX_FRAME_SIZE || !send(s->data, len)) return 0u;
+    cmp_drop_message_head();
     return 1u;
 }
 
@@ -368,20 +420,30 @@ u32 mc_alert_ble_sync_poll(u32 now, u32 (*send)(const u8 *, u32)) {
 #endif
 
 u32 mc_companion_pop_msg(u8 *out_body) {
-    u32 cnt = g_msgq_count;
-    if (cnt == 0u) return 0u;
-    u32 head = g_msgq_head;
-    CompMsgQSlot *s = &g_msgq_slots[head];
-    g_msgq_head  = (head + 1u) & (COMP_MSGQ_SLOTS - 1u);
-    g_msgq_count = cnt - 1u;
-    u32 len = s->len;
-#ifdef MC_ALERT_TINY
-    len &= ~COMP_MSGQ_ALERT_FLAG;
-#endif
+    if (!g_msgq_count) return 0u;
+    const CompMsgQSlot *s = &g_msgq_slots[g_msgq_head];
+    u32 len = cmp_message_len(s);
     if (len > COMP_MAX_FRAME_SIZE) len = COMP_MAX_FRAME_SIZE;
     memcpy(out_body, s->data, len);
+    cmp_drop_message_head();
     return len;
 }
+
+#ifdef MC_COMP_T096_BADGE
+/* Stock BLE has no application ACK; do not remove a record when local
+ * notification admission fails (e.g. TX queue full or disconnected). */
+u32 mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32)) {
+    if (!g_msgq_count) {
+        const u8 empty = RESP_CODE_NO_MORE_MSGS;
+        return queue(&empty, 1u);
+    }
+    const CompMsgQSlot *s = &g_msgq_slots[g_msgq_head];
+    const u32 len = cmp_message_len(s);
+    if (!len || len > COMP_MAX_FRAME_SIZE || !queue(s->data, len)) return 0u;
+    cmp_drop_message_head();
+    return 1u;
+}
+#endif
 
 i32 cmp_lookup_peer_slot(const NodeState *node, const u8 *pfx, u32 pfx_len,
                          u8 *out_pub32, u8 *out_name32, CompContact **out_slot) {

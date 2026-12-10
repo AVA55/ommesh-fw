@@ -1364,7 +1364,7 @@ static void rep_poll_radio_rx(u32 now_ms) {
     mc_rptr_log_rx(rep_tx_log_cb, &g_pkt, raw_len, rssi_dbm);
 
     u8 rx_hash8[MC_MAX_HASH_SIZE];
-    mc_packet_hash(&g_pkt, rx_hash8);
+    mc_mesh_dedup_hash(&g_pkt, rx_hash8);
     u8 orig_plen = g_pkt.path_len;
     u32 route_act = mc_mesh_route_rx(&g_node_state, &g_pkt);
     if (route_act == ROUTE_DROP) return;
@@ -1474,7 +1474,15 @@ static void rep_poll_radio_rx(u32 now_ms) {
 #endif
         u32 delay_ms = mc_txq_calc_delay_ms(&g_node_state, &g_pkt, route_act, raw_len + 4u);
         u8 qflags = (u8)(MC_TXQ_FLAG_FWD | MC_TXQ_FLAG_CHECK_DUTY | MC_TXQ_FLAG_CHECK_CAD);
-        mc_txq_enqueue(&g_txq, &g_node_state, &g_pkt, rx_hash8, now_ms, delay_ms, qflags, rep_tx_log_cb);
+        u8 fwd_pt = (u8)((g_pkt.header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+        if (route_act == ROUTE_FORWARD_DIRECT &&
+            (fwd_pt == MC_PT_ACK || fwd_pt == MC_PT_MULTIPART)) {
+            mc_txq_enqueue_direct_ack(&g_txq, &g_node_state, &g_pkt, rx_hash8,
+                                      now_ms, delay_ms, qflags, rep_tx_log_cb);
+        } else {
+            mc_txq_enqueue(&g_txq, &g_node_state, &g_pkt, rx_hash8,
+                           now_ms, delay_ms, qflags, rep_tx_log_cb);
+        }
         if (delay_ms == 0u) {
             mc_txq_poll(&g_txq, &g_node_state, now_ms, g_duty_st, &g_rep_tx_ops);
         }
