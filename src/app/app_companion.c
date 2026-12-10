@@ -52,6 +52,7 @@ extern void hal_delay_ms(u32 ms);
 extern void hal_rng_fill(u8 *dst, u32 len);
 extern u32  hal_read_batt_mv(void);
 extern i32  hal_read_temp_dC(void);
+extern void hal_wdt_feed(void);
 extern void hal_serial_write(const u8 *buf, u32 len);
 extern i32  hal_serial_read_byte(void);
 extern void hal_reboot(void);
@@ -751,7 +752,53 @@ static void comp_channels_poll_save(u32 force) {
     }
 }
 
+static void comp_identity_poll_save(u32 force) {
+    if (g_comp_identity_dirty == 0u) return;
+#if defined(ARCH_XTENSA)
+    if (force == 0u && hal_ble_is_connected() != 0u) return;
+#endif
+    u8 idb[96];
+    memcpy(idb, g_node_state.prv_key, 64u);
+    memcpy(idb + 64u, g_node_state.pub_key, 32u);
+    u32 ok = 0u;
+#if defined(ARCH_ARM)
+    if (g_nrf_sim_flash_ptr != 0u || g_comp_mcrs_lent != 0u ||
+        g_comp_mcrs_base == 0u || g_comp_mcrs_size == 0u) {
+        ok = 1u;
+    } else {
+        hal_wdt_feed();
+        ok = mc_storage_save_pair_safe(g_app_flash_ops, g_comp_mcrs_base,
+                                       g_comp_mcrs_base + 0x1000u, idb, 96u);
+    }
+#else
+    if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u || g_esp_comp_size <= 0x14000u) {
+        ok = 1u;
+    } else {
+#if !defined(ARCH_RV32)
+        hal_wdt_feed();
+#endif
+        ok = mc_storage_save_pair_safe(&g_esp_flash_ops, g_esp_comp_base,
+                                       g_esp_comp_base + 0x1000u, idb, 96u);
+    }
+#endif
+    if (ok != 0u) g_comp_identity_dirty = 0u;
+}
+
+/* A controlled reset can follow import before the normal save poll runs.
+ * On S3, stop BLE before forcing a pending flash write. */
+static void comp_reboot(void) {
+#if defined(ARCH_XTENSA)
+    if (g_comp_identity_dirty != 0u && hal_ble_is_connected() != 0u) {
+        void (*stop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
+        if (stop) stop();
+    }
+#endif
+    comp_identity_poll_save(1u);
+    hal_reboot();
+}
+
 static void comp_mcui_poll_save(u32 force) {
+    comp_identity_poll_save(force);
     comp_contacts_poll_save(force);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     if (ps && ps->prefs_dirty != 0u) {
@@ -986,7 +1033,7 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
             g_esp_ota_reboot_req = 0u;
             if (g_esp_sim_flash_ptr == 0u) {
                 hal_delay_ms(100u);
-                hal_reboot();
+                comp_reboot();
             }
         }
     }
@@ -1006,7 +1053,7 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
         g_esp_ota_reboot_req = 0u;
         if (g_esp_sim_flash_ptr == 0u) {
             hal_delay_ms(100u);
-            hal_reboot();
+            comp_reboot();
         }
     }
 #endif
@@ -1019,6 +1066,7 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
 static void comp_factory_erase_flash(void) {
     if (g_cli_prefs.erase_req == 0u) return;
     g_cli_prefs.erase_req = 0u;
+    g_comp_identity_dirty = 0u; /* Do not recreate the identity on factory reset. */
 #if defined(ARCH_ARM)
     if (g_nrf_sim_flash_ptr != 0u) return;
     if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
@@ -2155,8 +2203,9 @@ static u32 comp_force_save(u32 for_reboot) {
     }
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     u32 ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
-    u32 any_dirty = (g_comp_contacts_dirty != 0u) || (g_comp_channels_dirty != 0u) ||
-                    (g_cli_prefs.prefs_dirty != 0u) || (g_comp_gps_dirty != 0u) || (ps_dirty != 0u);
+    u32 any_dirty = (g_comp_identity_dirty != 0u) || (g_comp_contacts_dirty != 0u) ||
+                    (g_comp_channels_dirty != 0u) || (g_cli_prefs.prefs_dirty != 0u) ||
+                    (g_comp_gps_dirty != 0u) || (ps_dirty != 0u);
     u32 bonds_ok = 1u;
 #if defined(ARCH_XTENSA)
     u32 ble_conn = (hal_ble_is_connected() != 0u) ? 1u : 0u;
@@ -2194,9 +2243,9 @@ static u32 comp_force_save(u32 for_reboot) {
 #endif
     if (any_dirty) comp_mcui_poll_save(1u);
     ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
-    u32 clean = (bonds_ok != 0u) && (g_comp_contacts_dirty == 0u) &&
-                (g_comp_channels_dirty == 0u) && (g_cli_prefs.prefs_dirty == 0u) &&
-                (g_comp_gps_dirty == 0u) && (ps_dirty == 0u);
+    u32 clean = (bonds_ok != 0u) && (g_comp_identity_dirty == 0u) &&
+                (g_comp_contacts_dirty == 0u) && (g_comp_channels_dirty == 0u) &&
+                (g_cli_prefs.prefs_dirty == 0u) && (g_comp_gps_dirty == 0u) && (ps_dirty == 0u);
     if (!clean) {
         static const u8 msg[] = "ERR: companion settings not saved\r\n";
         comp_persist_log_cb(msg, sizeof(msg) - 1u);
@@ -2362,7 +2411,7 @@ void app_main(void) {
             g_esp_ota_reboot_req = 0u;
             if (g_esp_sim_flash_ptr == 0u) {
                 hal_delay_ms(100u);
-                hal_reboot();
+                comp_reboot();
             }
         }
 #endif
@@ -2438,14 +2487,14 @@ void app_main(void) {
                 hal_delay_ms(400u);
             }
             sd_ble_stop();
-            hal_reboot();
+            comp_reboot();
 #else
             if (g_esp_sim_flash_ptr == 0u) {
 #if !defined(ARCH_RV32)
                 hal_wdt_feed();
 #endif
                 hal_delay_ms(1200u);
-                hal_reboot();
+                comp_reboot();
             }
 #endif
         }

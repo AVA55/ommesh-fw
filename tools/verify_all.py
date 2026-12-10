@@ -217,6 +217,10 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 *crt, "tests/test_ble_drv.c",
             ]),
         ]
+        if arch == "xtensa":
+            arch_suites.append(("comp-identity", "xtensa-comp-identity", arch, [
+                *crt, "src/proto/storage_fs.c", "tests/test_comp_identity_reboot.c",
+            ]))
         for short_name, full_name, a, srcs in arch_suites:
             if suite_filter and short_name not in suite_filter and full_name not in suite_filter:
                 continue
@@ -417,7 +421,7 @@ def _build_and_verify_board(board: str, role: str, cfg, quiet: bool = False):
 def main():
     ap = argparse.ArgumentParser(description="ommesh-fw end-to-end verification suite")
     ap.add_argument("--arch", action="append", help="Filter architectures (arm, rv32, xtensa; comma-separated or repeatable)")
-    ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, ui-ota, wifi, sensors, ble-drv, or <arch>-<suite>)")
+    ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, ui-ota, wifi, sensors, ble-drv, comp-identity, or <arch>-<suite>)")
     ap.add_argument("--board", action="append", help="Filter board builds (comma-separated or repeatable)")
     ap.add_argument("--only-qemu", action="store_true", help="Run purity + QEMU suites only (skip firmware builds)")
     ap.add_argument("--only-build", action="store_true", help="Run purity + firmware builds only (skip QEMU suites)")

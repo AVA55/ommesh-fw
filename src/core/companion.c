@@ -1199,6 +1199,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         }
         memcpy(node->prv_key, in + 1u, 64u);
         mc_ed25519_derive_pub(node->prv_key, node->pub_key);
+        g_comp_identity_dirty = 1u;   /* persist imported identity to flash */
         return finish_ok(out_frame, &w);
 
     case CMD_SEND_RAW_DATA: {

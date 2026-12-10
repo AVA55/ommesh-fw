@@ -183,6 +183,7 @@ extern u32          g_comp_pin_dirty;
 extern u32          g_comp_name_dirty;
 extern u8           g_comp_explicit_save_req;
 extern u32          g_comp_contacts_dirty;
+extern u8           g_comp_identity_dirty;
 extern u32          g_comp_mcrs_base;
 extern u32          g_comp_mcrs_size;
 extern u32          g_comp_mclg_off;
