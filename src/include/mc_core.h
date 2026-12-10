@@ -561,8 +561,10 @@ typedef struct {
     u8     head;
     u8     tail;
     u8     count;
-    u8     retries;
+    u8     duty_retries : 7;          /* bounded to 25; keep queue size unchanged */
+    u8     cad_pending  : 1;          /* first non-clear scan may occur at millis() == 0 */
     u32    retry_at_ms;
+    u32    cad_since_ms;             /* first non-clear scan for the current queue head */
     void  *duty_st;                  /* bound DutyState for read-only queue wait estimation (#33) */
 } McCompTxQueue;
 
