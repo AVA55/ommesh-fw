@@ -745,7 +745,7 @@ static void rep_telemetry_step(u32 sample_temp_and_sensors) {
 
     u32 utc = mc_gps_get_fresh_utc(g_gps_st, hal_millis());
     if (utc != 0u) {
-        u32 gps_trust = mc_timesync_get_clock_state ? mc_timesync_get_clock_state() : TIME_CLOCK_UNKNOWN;
+        u32 gps_trust = mc_timesync_get_clock_state();
         if (mc_gps_utc_guard(utc, g_node_state.rtc_sec, gps_trust) != 0u) {
             g_node_state.rtc_sec = utc;
         }
