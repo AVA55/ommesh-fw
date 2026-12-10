@@ -222,6 +222,15 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 continue
             suites.append((full_name, a, srcs))
 
+    if "arm" in target_arches and (
+        not suite_filter or "rtc1-hal" in suite_filter or "arm-rtc1-hal" in suite_filter
+    ):
+        suites.append(("arm-rtc1-hal", "arm", [
+            "tests/crt0_arm.S", "tests/test_runtime.c",
+            "src/runtime/rtcmillis.c",
+            "tests/rtc1_hal_arm_wrap.S", "tests/test_rtc1_hal.c",
+        ]))
+
     if not suites:
         print("[SKIP] No QEMU suites matched filters")
         return {"suites": 0, "total_checks": 0, "details": []}

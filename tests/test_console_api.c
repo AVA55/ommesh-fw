@@ -40,6 +40,7 @@ extern u32  mc_cli_build_discover_pkt(const void *node, u32 tag, void *out_pkt);
 extern u32  mc_advert_build_packet(const void *node, void *pkt);
 extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *out_reply, void *out_ack);
 extern void mc_packet_hash(const void *pkt, u8 *hash8);
+extern u32  mc_rtc_to_ms(u32 epoch_ms, u32 counter);
 extern u32  mc_rptr_get_af(void);
 extern u32  mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h);
 extern void mc_txq_init(void *q);
@@ -4150,6 +4151,25 @@ static void test_sec25_batt_cutoff(void) {
     sec_end();
 }
 
+static void test_sec29_rtc_millis(void) {
+    sec_begin("29. RTC 1024 Hz -> ms monotonic wrap");
+    /* F-STAB-001: 1024 Hz RTC ticks -> monotonic milliseconds (mod 2^32) */
+    expect_cond("rtc: ms(0,0)==0", mc_rtc_to_ms(0u, 0u) == 0u, "rtc0");
+    expect_cond("rtc: ms(0,1024)==1000", mc_rtc_to_ms(0u, 1024u) == 1000u, "rtc1s");
+    expect_cond("rtc: ms(0,1023)==999", mc_rtc_to_ms(0u, 1023u) == 999u, "rtcfrac");
+    expect_cond("rtc: last 24-bit tick == 16,383,999",
+                mc_rtc_to_ms(0u, 0xFFFFFFu) == 16383999u, "rtcmax");
+    expect_cond("rtc: overflow boundary advances by 1 ms",
+                (mc_rtc_to_ms(16384000u, 0u) - mc_rtc_to_ms(0u, 0xFFFFFFu)) == 1u, "rtcwrap");
+    expect_cond("rtc: epoch carries whole overflows",
+                mc_rtc_to_ms(16384000u, 1024u) == 16385000u, "rtcepoch");
+    u32 before = mc_rtc_to_ms(0xFFFFFF00u, 0u);
+    u32 after  = mc_rtc_to_ms(0xFFFFFF00u, 1024u);
+    expect_cond("rtc: natural 2^32 wrap stays monotonic",
+                after == 744u && (u32)(after - before) == 1000u, "rtcu32");
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -4182,6 +4202,7 @@ void test_main(void) {
     test_sec26_binary_radio_persistence();
     test_sec27_restore_durability();
     test_sec28_cli_prefs();
+    test_sec29_rtc_millis();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

@@ -177,6 +177,9 @@ u32 mc_radio_match_bw_hz(u32 bw_hz);
 u32 mc_radio_snap_bw_hz(u32 bw_hz);
 u32 mc_radio_est_timeout_ms(const RadioParams *cfg, const Packet *pkt);
 
+/* RTC time math: 1024 Hz counter -> monotonic milliseconds (mod 2^32) */
+u32 mc_rtc_to_ms(u32 epoch_ms, u32 counter);
+
 /* Packet wire codec, hash & seen filter */
 u32  mc_packet_parse(const u8 *raw, u32 raw_len, Packet *pkt);
 i32  mc_packet_encode(const Packet *pkt, u8 *raw255);
