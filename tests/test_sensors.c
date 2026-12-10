@@ -107,7 +107,8 @@ typedef struct {
     u8  en_bmp_77;          /* 0x77 chip_id=0x58 */
     u8  en_shtc3;           /* 0x70 */
     u8  en_ina219;          /* 0x40 */
-    u8  ina226_addr;        /* 0 = off; 0x44 on ARM/Xtensa, 0x41 on RV32 */
+    u8  ina226_addr;        /* 0 = off */
+    u16 ina226_die;
     u8  sht4x_addr;         /* 0 = off; 0x44 or 0x45 */
     u8  sht3x_addr;         /* 0 = off; 0x44 or 0x45 */
     u8  en_ds3231;          /* 0x68 */
@@ -143,6 +144,7 @@ static SimI2cBus g_bus;
 
 static void sim_bus_reset(void) {
     memset(&g_bus, 0, sizeof(g_bus));
+    g_bus.ina226_die = 0x2261u;
     g_sim_delay_ms = 0;
 }
 
@@ -368,7 +370,7 @@ static u32 sim_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len)
     if (g_bus.ina226_addr && addr == g_bus.ina226_addr) {
         u8 reg = tx[0];
         if (rx_len < 2) return 1;
-        if (reg == 0xFF) { rx[0] = 0x22; rx[1] = 0x61; return 0; } /* DIE_ID */
+        if (reg == 0xFF) { rx[0] = (u8)(g_bus.ina226_die >> 8); rx[1] = (u8)g_bus.ina226_die; return 0; }
         if (reg == 0x00) { rx[0] = (u8)(g_bus.ina226_cfg >> 8); rx[1] = (u8)g_bus.ina226_cfg; return 0; }
         if (reg == 0x06) {
             u16 m = 0x0000u;
@@ -703,6 +705,30 @@ static void test_2_full_sensor_suite(void) {
     t_pass("sensors_full_8chip_probe_lpp_powerdown_rtc");
 }
 
+/* Both INA226 revisions also ACK INA219 configuration writes at 0x40. */
+static void test_ina226_at_40(void) {
+    for (u16 die = 0x2260u; die <= 0x2261u; die++) {
+        sim_bus_reset();
+        g_bus.ina226_addr = 0x40;
+        g_bus.ina226_die = die;
+        u8 scan[64];
+        u32 n = hal_sensors_format_scan(scan, sizeof(scan));
+        CHECK(t_strfind((const char *)scan, n, "INA226 0x40") >= 0, "scan_ina226_at_40");
+        CHECK(t_strfind((const char *)scan, n, "INA219") < 0, "no_false_ina219");
+        CHECK_EQ(g_bus.ina226_cal, 2097u, "ina226_cal_at_40");
+
+        u8 lpp[32];
+        u32 len = hal_sensors_poll_lpp(lpp, sizeof(lpp), 0);
+        LppSummary sum;
+        parse_lpp_strict(lpp, len, &sum, 0);
+        CHECK_EQ(sum.volt_cnt, 1u, "ina226_voltage_at_40");
+        CHECK_EQ(sum.curr_cnt, 1u, "ina226_current_at_40");
+        CHECK_EQ(sum.pow_cnt, 1u, "ina226_power_at_40");
+        CHECK_EQ(g_bus.ina226_cfg, 0x4520u, "ina226_power_down_at_40");
+    }
+    t_pass("ina226_discovery_and_telemetry_at_40");
+}
+
 /* ============================================================================
  * Test 3: Alternate Chips (BMP280-only @ 0x76, SHT3X @ 0x44) & DS3231 OSF Reject
  * ============================================================================ */
@@ -859,6 +885,53 @@ static void test_6_mcrs_calibration_persistence(void) {
     t_pass("mcrs_repeater_calibration_lat_lon_adc_mult");
 }
 
+#if defined(ARCH_ARM)
+extern u32 mc_companion_handle_frame(void *, const u8 *, u32, u8 *, u32);
+extern u32 mc_companion_load_prefs(void *, const void *, u32, u8 *);
+extern u32 mc_companion_save_prefs(void *, const void *, u32, u8 *);
+
+static void check_t096_adc_record(const char *prefs, u16 expect) {
+    memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
+    memset(g_node, 0, sizeof(g_node));
+    CHECK_EQ(mc_storage_save_pair_safe(&k_sim_fl, 0x2000, 0x3000,
+             (const u8 *)prefs, (u32)strlen(prefs)), 1u, "t096_adc_seed");
+    CHECK_EQ(mc_companion_load_prefs(g_node, &k_sim_fl, 0, g_scratch_4k), 1u, "t096_adc_load");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_ADC_MULT_X1000), expect, "t096_adc_value");
+}
+
+static void test_t096_adc_prefs(void) {
+    /* Actual T096 nominal scale, encoded in its ARM board_config. */
+    wr_le16(board_config + 24u, 4307u);
+
+    memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
+    memset(g_node, 0, sizeof(g_node));
+    /* Set it via the companion console command, then save and reload. */
+    static const char cmd[] = "set adc.multiplier 4.900";
+    u8 frame[4u + sizeof(cmd) - 1u], response[64];
+    frame[0] = COMP_FRAME_IN;
+    wr_le16(frame + 1u, sizeof(cmd)); /* command byte + text, without terminator */
+    frame[3] = CMD_RUN_CLI_COMMAND;
+    memcpy(frame + 4u, cmd, sizeof(cmd) - 1u);
+    CHECK(mc_companion_handle_frame(g_node, frame, sizeof(frame), response, sizeof(response)) >= 4u, "t096_adc_cli");
+    CHECK_EQ(response[3], RESP_CODE_CLI_REPLY, "t096_adc_cli_reply");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_ADC_MULT_X1000), 4900u, "t096_adc_cli_set");
+    CHECK_EQ(mc_companion_save_prefs(g_node, &k_sim_fl, 0, g_scratch_4k), 1u, "t096_adc_native_save");
+    memset(g_node, 0, sizeof(g_node));
+    CHECK_EQ(mc_companion_load_prefs(g_node, &k_sim_fl, 0, g_scratch_4k), 1u, "t096_adc_native_reload");
+    CHECK_EQ(rd_le16(g_node + NODE_OFF_ADC_MULT_X1000), 4900u, "t096_adc_native_retained");
+
+    /* With no writer signature, calibration must not be discarded. */
+    check_t096_adc_record("adc_mult=4.900\n", 4900u);
+    check_t096_adc_record("rtpath=0\nmulti_acks=0\nadc_mult=4.900\n", 4900u);
+    check_t096_adc_record("multi_ack=0\nadc_mult=4.900\nrt_path=0\n", 0u);
+    check_t096_adc_record("rt_path=0\nmulti_ack=0\nadc_mult=4.800\n", 4800u);
+    check_t096_adc_record("multi_ack=0\nadc_mult=4.900\nrt_path=0\nrtpath=0\n", 4900u);
+
+    wr_le16(board_config + 24u, 0u);
+    t_pass("t096_companion_adc_prefs");
+}
+#endif
+
 /* ============================================================================
  * Test 7: Remote Air Telemetry Request (mc_repeater_rx_admin_pkt + live I2C LPP)
  * ============================================================================ */
@@ -929,10 +1002,14 @@ void test_main(void) {
     t_puts("=== I2C Sensor Drivers & Calibration Suite ===\n");
     test_1_empty_bus();
     test_2_full_sensor_suite();
+    test_ina226_at_40();
     test_3_bmp280_sht3x_and_osf_reject();
     test_4_fault_injection_and_bounds();
     test_5_repeater_cli_sensors();
     test_6_mcrs_calibration_persistence();
+#if defined(ARCH_ARM)
+    test_t096_adc_prefs();
+#endif
     test_7_remote_telem_ota_lpp();
     t_puts("=== ALL SENSOR DRIVER TESTS PASSED ===\n");
     sys_exit(0);

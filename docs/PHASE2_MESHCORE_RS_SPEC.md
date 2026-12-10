@@ -1,7 +1,13 @@
-# MeshCore Pure Assembly — Phase 2 Specification (Full `meshcore-rs` 0.9.0-dev.28 Parity)
+# MeshCore Freestanding C + Assembly — Phase 2 Specification (Full `meshcore-rs` 0.9.0-dev.28 Parity)
 
-This document specifies all Phase 2 subsystems ported from `C:\projects\meshcore_rust` into 100% pure
-hand-written assembly across **ARM Cortex-M4F (Thumb-2)**, **RISC-V RV32IMAC**, and **Xtensa LX7**
+> **Historical note (2026-12):** this document describes the original Phase-1 pure-assembly plan.
+> The current tree is a hybrid **freestanding C + hand-written asm** firmware: shared logic lives in
+> `src/**.c`, and asm remains only in `arch/*/{crypto,ble,hal}` (+ `include/*.inc`, `boards/*.S`).
+> Paths such as `arch/<isa>/{core,proto,ota,net}/*.S` no longer exist — see `AGENTS.md` / `README.md`.
+
+This document specifies all Phase 2 subsystems ported from upstream `meshcore_rust` into freestanding
+C under `src/` (with hand-written asm crypto/HAL/radio) across **ARM Cortex-M4F (Thumb-2)**,
+**RISC-V RV32IMAC**, and **Xtensa LX7**
 (still strictly obeying the Xtensa `dc232b` + ESP32-S3 compatibility rule: ZERO `muluh`/`mulsh`/`quou`/`remu`!).
 
 ---

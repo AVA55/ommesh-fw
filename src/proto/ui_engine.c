@@ -5,6 +5,11 @@
  * ============================================================================ */
 
 #include "mc_ui.h"
+#if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
+#define MC_COMP_T096_BADGE 1
+extern u32 mc_companion_ui_pending_messages(void);
+extern void mc_companion_ui_mark_seen(void);
+#endif
 
 /* ============================================================================
  * 1. Per-ISA UiState / UiBtnState Accessors & Button/Intent State Machine
@@ -1306,9 +1311,14 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         page = 0;
     }
 
-    /* Sync Companion unread count */
+    /* On T096 the badge reflects pending transfers, not local history size. */
     u32 unread = ui_get_unread(ui);
     if (is_comp) {
+#ifdef MC_COMP_T096_BADGE
+        if (page == 1u) mc_companion_ui_mark_seen();
+        unread = mc_companion_ui_pending_messages();
+        ui_set_unread(ui, (u8)unread); /* Bounded by COMP_MSGQ_SLOTS. */
+#else
         const u32 *mcp = (const u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
         if (mcp) {
             u32 total_m = *mcp;
@@ -1320,6 +1330,7 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
             if (unread > 9999u) unread = 9999u;
             ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread));
         }
+#endif
     }
 
     /* Setup palette */
@@ -1468,6 +1479,9 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
         out->has_st  = 1u;
         out->ui_mode = ui_get_mode(ui);
         out->unread  = ui_get_unread(ui);
+#ifdef MC_COMP_T096_BADGE
+        if (is_comp) out->unread = (u8)mc_companion_ui_pending_messages();
+#endif
         page         = ui_get_page(ui);
         if (!pwroff && !pin_act && ota_st == OTA_UI_IDLE) {
             if (out->ui_mode == UI_MODE_OFF) {

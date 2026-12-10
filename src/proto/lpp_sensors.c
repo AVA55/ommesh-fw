@@ -142,7 +142,7 @@ u32 mc_sensor_decode_ina226(u16 die_id, u16 bus, i16 cur, u16 pwr, i32 *out3) {
     if (!out3) return 0u;
     if (die_id != 0x2260u && die_id != 0x2261u) return 0u;
     out3[0] = (i32)(((u32)bus * 5u) >> 2);
-    out3[1] = mc_sdiv32((i32)cur * 250, 1024);
+    out3[1] = mc_sdiv32((i32)cur * 800, 32768);
     out3[2] = (i32)(((u32)pwr * 625u) >> 10);
     return 1u;
 }

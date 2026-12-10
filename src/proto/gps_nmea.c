@@ -250,6 +250,19 @@ u32 mc_gps_parse_nmea(GpsState *g, const u8 *line, u32 len, u32 now_ms) {
     return 1u;
 }
 
+
+/* GpsGuard (upstream e4f89eb9): only accept a GPS UTC that is sane in absolute
+ * terms and, once the local clock is trusted, plausible relative to it. Protects
+ * RTC/signed telemetry from GPS rollover, cold-start garbage and spoofed dates. */
+u32 mc_gps_utc_guard(u32 utc, u32 rtc_now, u32 clock_state) {
+    if (utc < 1577836800u || utc > 4102444800u) return 0u; /* 2020-01-01 .. 2100-01-01 */
+    if (clock_state == TIME_CLOCK_TRUSTED) {
+        u32 diff = (utc >= rtc_now) ? (utc - rtc_now) : (rtc_now - utc);
+        if (diff > 259200u) return 0u; /* +-3 days around the trusted clock */
+    }
+    return 1u;
+}
+
 u32 mc_gps_get_fresh_utc(const GpsState *g, u32 now_ms) {
     if (!g || !g->has_utc) return 0u;
     if ((now_ms - g->rmc_at_ms) >= GPS_FRESH_MS) return 0u;

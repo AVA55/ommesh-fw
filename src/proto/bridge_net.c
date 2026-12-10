@@ -274,6 +274,8 @@ u32 mc_mqtt_encode_publish(const u8 *topic, u32 tlen, const u8 *pay, u32 plen,
 /* ---- WebSocket RFC 6455 ---- */
 u32 mc_ws_frame_encode(u8 opcode, const u8 *pay, u32 plen,
                        const u8 *mask4, u8 *out, u32 cap) {
+    static const u8 k_ws_zero_mask[4] = { 0u, 0u, 0u, 0u };
+    if (!mask4) mask4 = k_ws_zero_mask;
     u32 hdr = (plen < 126u) ? 6u : ((plen <= 0xFFFFu) ? 8u : 14u);
     if (hdr + plen > cap) return 0u;
 

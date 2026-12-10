@@ -91,7 +91,7 @@ u32 mc_advert_build_packet(const NodeState *node, Packet *pkt) {
         name_len++;
     }
 
-    u32 has_loc = (node->lat_udeg != 0 || node->lon_udeg != 0) ? 1u : 0u;
+    u32 has_loc = (node->advert_loc_policy != ADVERT_LOC_NONE) ? 1u : 0u;
 
     /* sign_msg = pub_key(32) || rtc_sec(4 LE) || app_data(1..32) */
     u8 sign_msg[36u + MC_MAX_ADVERT_DATA_SIZE];

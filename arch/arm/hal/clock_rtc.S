@@ -16,7 +16,9 @@
     .equ CLK_LFCLKSRC,          0x518
     .equ PWR_DCDCEN,            0x578
 
+    .ifndef NRF_RTC1_BASE           /* the ARM harness supplies a RAM peripheral */
     .equ NRF_RTC1_BASE,         0x40011000
+    .endif
     .equ RTC_TASKS_START,       0x000
     .equ RTC_TASKS_STOP,        0x004
     .equ RTC_TASKS_CLEAR,       0x008
@@ -24,12 +26,19 @@
     .equ RTC_EVENTS_COMPARE0,   0x140
     .equ RTC_INTENSET,          0x304
     .equ RTC_COUNTER,           0x504
+    .equ RTC_WRAP_MS,           16384000     /* 2^24 ticks at 1024 Hz */
     .equ RTC_PRESCALER,         0x508
     .equ RTC_CC0,               0x540
 
     .equ NRF_WDT_BASE,          0x40010000
+    .equ WDT_TASKS_START,       0x000
     .equ WDT_RR0,               0x600
     .equ WDT_RELOAD_VAL,        0x6E524635
+    .equ WDT_CRV,               0x504
+    .equ WDT_RREN,              0x508
+    .equ WDT_CONFIG,            0x50C
+    .equ WDT_CONFIG_RUN_SLEEP,  (1 << 0)
+    .equ WDT_CONFIG_RUN_HALT,   (1 << 3)
 
     .equ NVIC_ISER0,            0xE000E100
     .equ NVIC_ICPR1,            0xE000E284
@@ -41,8 +50,8 @@
 
     .bss
     .align 2
-rtc1_ovrflw_hi:
-    .word 0
+rtc1_ms_epoch:
+    .word 0                         /* completed overflows in ms; bit 0 = ISR handoff */
 
     .text
 
@@ -138,11 +147,14 @@ RTC1_IRQHandler:
     ldr     r1, [r0, #RTC_EVENTS_OVRFLW]
     cmp     r1, #0
     beq     1f
+    ldr     r2, =rtc1_ms_epoch
+    ldr     r3, [r2]
+    adds    r1, r3, #1              /* mark carry before clearing hardware latch */
+    str     r1, [r2]
     movs    r1, #0
     str     r1, [r0, #RTC_EVENTS_OVRFLW]
-    ldr     r2, =rtc1_ovrflw_hi
-    ldr     r3, [r2]
-    adds    r3, r3, #1
+    ldr     r1, [r0, #RTC_EVENTS_OVRFLW]   /* nRF52 event-clear readback */
+    add.w   r3, r3, #RTC_WRAP_MS    /* even epoch replaces the handoff marker */
     str     r3, [r2]
 1:
     ldr     r1, [r0, #RTC_EVENTS_COMPARE0]
@@ -162,24 +174,38 @@ RTC1_IRQHandler:
 
 /* ----------------------------------------------------------------------------
  * u32 hal_millis()
- * Returns monotonic milliseconds since boot: ((ticks_1024hz * 1000) >> 10).
- * ---------------------------------------------------------------------------- */
+ * Returns monotonic milliseconds since boot (mod 2^32, natural wrap 49.71 days).
+ * The RTC overflow ISR accumulates completed overflows in milliseconds
+ * (2^24 ticks = 16,384,000 ms exactly); the 24-bit counter remainder is
+ * converted by mc_rtc_to_ms(). A 32-bit *tick* value must NOT be reconstructed:
+ * it wraps after 48.54 days, 1.17 days before the millisecond word wraps, which
+ * made hal_millis() jump by +100,663,297 ms (F-STAB-001).
+ * A pending hardware overflow already counts even if its IRQ is masked. While
+ * clearing the latch, the ISR keeps bit 0 of its old (even) epoch set so a
+ * preempting reader sees that same pending carry. Readers never clear the event
+ * or wait for the handler. Like the hardware latch, this covers one unserviced
+ * rollover (IRQ must run at least once per 4 h 33 min).
+ * ------------------------------------------------------------------------- */
     .global hal_millis
     .type hal_millis, %function
     .thumb_func
 hal_millis:
-    ldr     r0, =NRF_RTC1_BASE
-    ldr     r1, =rtc1_ovrflw_hi
-    ldr     r2, [r1]                /* hi (each unit = 2^24 ticks) */
-    ldr     r3, [r0, #RTC_COUNTER]  /* lo 24-bit ticks */
-    /* Combine into 32-bit ticks (wraps every ~48.5 days) */
-    orr     r3, r3, r2, lsl #24
-    /* ms = (ticks * 1000) >> 10 using 64-bit product */
-    movw    r1, #1000
-    umull   r0, r2, r3, r1          /* r2:r0 = ticks * 1000 */
-    lsrs    r0, r0, #10
-    orr     r0, r0, r2, lsl #22
-    bx      lr
+    ldr     r12, =rtc1_ms_epoch
+1:  ldr     r3, =NRF_RTC1_BASE
+    ldr     r0, [r12]
+    ldr     r1, [r3, #RTC_COUNTER]
+    ldr     r2, [r3, #RTC_EVENTS_OVRFLW]
+    orrs    r2, r0                    /* pending event OR ISR handoff bit */
+    lsls    r2, r2, #31
+    beq     2f
+    ldr     r1, [r3, #RTC_COUNTER]    /* first counter may predate the pending wrap */
+2:  ldr     r3, [r12]
+    cmp     r3, r0
+    bne     1b
+    cbz     r2, 3f
+    bic     r0, r0, #1
+    add.w   r0, r0, #RTC_WRAP_MS     /* account for pending wrap, never acknowledge it */
+3:  b.w     mc_rtc_to_ms
     .size hal_millis, . - hal_millis
 
 
@@ -225,6 +251,32 @@ hal_wdt_feed:
     str     r1, [r0, #WDT_RR0]
     bx      lr
     .size hal_wdt_feed, . - hal_wdt_feed
+
+
+/* ----------------------------------------------------------------------------
+ * void hal_wdt_arm_20s()
+ * Arms the nRF52840 watchdog for a 20 s safety reset (F-STAB-002).
+ * CONFIG = HALT|SLEEP keeps it running while the CPU is halted/sleeping;
+ * CRV = 20 s * 32768 Hz = 655360; RREN0 = 1; channel 0 is fed by hal_wdt_feed().
+ * CRV, RREN, and CONFIG are locked once the WDT starts.
+ * ------------------------------------------------------------------------- */
+    .global hal_wdt_arm_20s
+    .type hal_wdt_arm_20s, %function
+    .thumb_func
+hal_wdt_arm_20s:
+    ldr     r0, =NRF_WDT_BASE
+    movs    r1, #1
+    str     r1, [r0, #WDT_RREN]     /* enable reload channel 0 */
+    ldr     r1, =655360             /* 20 s at 32768 Hz */
+    str     r1, [r0, #WDT_CRV]
+    movs    r1, #(WDT_CONFIG_RUN_SLEEP | WDT_CONFIG_RUN_HALT)
+    str     r1, [r0, #WDT_CONFIG]
+    movs    r1, #1
+    str     r1, [r0, #WDT_TASKS_START]
+    ldr     r1, =WDT_RELOAD_VAL
+    str     r1, [r0, #WDT_RR0]      /* initial feed */
+    bx      lr
+    .size hal_wdt_arm_20s, . - hal_wdt_arm_20s
 
 
 /* ----------------------------------------------------------------------------

@@ -237,7 +237,7 @@ hal_delay_ms:
  * void hal_reboot()
  *   Triggers ESP32-C6 HP system software reset via LP_AON.SYS_CFG[31].
  * ---------------------------------------------------------------------------- */
-.section .text.hal_reboot, "ax", @progbits
+.section .iram.hal_reboot, "ax", @progbits
 .balign 4
 .globl hal_reboot
 .type hal_reboot, @function

@@ -624,15 +624,22 @@ static u32 read_ina219(i32 out3[3]) {
     return ok;
 }
 
-static void probe_ina226(void) {
-    /* Probe 0x44 (ARM/Xtensa default) and 0x40..0x43 (RV32 / custom straps) via DIE_ID */
+static u16 ina226_die_at(u8 addr) {
+    u16 die;
+    if (i2c_rd_be16(addr, 0xFFu, &die) != 0u) return 0u;
+    return (die == 0x2260u || die == 0x2261u) ? die : 0u;
+}
+
+static void probe_ina(void) {
+    /* At 0x40 both chips accept the INA219 config/cal writes. Check the
+     * INA226 DIE_ID first and keep the existing INA226 address preference. */
+    u16 die40 = ina226_die_at(0x40u);
+    if (!die40) probe_ina219();
     static const u8 k_addrs[5] = { 0x44u, 0x41u, 0x42u, 0x43u, 0x40u };
     for (u32 i = 0; i < 5u; i++) {
         u8 addr = k_addrs[i];
-        if (addr == g_s_addr[IDX_INA219]) continue;
-        u16 die = 0u;
-        if (i2c_rd_be16(addr, 0xFFu, &die) != 0u) continue;
-        if (die != 0x2260u && die != 0x2261u) continue;
+        u16 die = (addr == 0x40u) ? die40 : ina226_die_at(addr);
+        if (!die) continue;
         if (i2c_wr_be16(addr, 0x00u, 0x4520u) != 0u) continue;
         if (i2c_wr_be16(addr, 0x05u, 2097u) != 0u) continue;
         g_s_addr[IDX_INA226] = addr;
@@ -834,8 +841,7 @@ void hal_sensors_init(void *node_ptr) {
     probe_ahtx0();
     probe_bmx280();
     probe_shtc3();
-    probe_ina219();
-    probe_ina226();
+    probe_ina();
     probe_sht4x();
     probe_sht3x();
     probe_ds3231((NodeState *)node_ptr);

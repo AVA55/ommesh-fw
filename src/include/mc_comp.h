@@ -66,7 +66,9 @@ _Static_assert(sizeof(CompContact)                   == COMP_CONT_STRIDE, "CompC
 
 typedef struct {
     u16 len;
-    u8  data[COMP_MSGQ_STRIDE - 2];
+    u8  data[COMP_MAX_FRAME_SIZE];
+    u8  ui_pending;
+    u8  _pad;
 } CompMsgQSlot;
 
 _Static_assert(sizeof(CompMsgQSlot) == COMP_MSGQ_STRIDE, "CompMsgQSlot size");
@@ -121,6 +123,7 @@ extern u8           g_comp_hash_mode;
 extern u32          g_comp_app_ver;
 extern u32          g_comp_ch_inited;
 extern CompChannel  g_comp_channels[COMP_MAX_CHANNELS];
+extern u32          g_comp_channels_dirty;
 
 extern u32          g_comp_contact_cnt;
 extern u32          g_comp_contact_iter;
@@ -167,7 +170,6 @@ extern u8           g_comp_gps_en;
 extern u8           g_comp_screen_mode;
 extern u8           g_comp_autoadd_hops;
 extern u8           g_comp_screen_dirty;
-extern u8           g_comp_loc_policy;
 extern u8           g_comp_multi_acks;
 extern u8           g_comp_fg_en;
 extern u8           g_comp_fw_auto;
@@ -180,7 +182,9 @@ extern u32          g_comp_ble_pin;
 extern u32          g_comp_pin;          /* alias for g_comp_ble_pin (Xtensa app_companion.S) */
 extern u32          g_comp_pin_dirty;
 extern u32          g_comp_name_dirty;
+extern u8           g_comp_explicit_save_req;
 extern u32          g_comp_contacts_dirty;
+extern u8           g_comp_identity_dirty;
 extern u32          g_comp_mcrs_base;
 extern u32          g_comp_mcrs_size;
 extern u32          g_comp_mclg_off;
@@ -191,8 +195,6 @@ extern u8           g_comp_autoadd_cfg;
 extern u8           g_comp_ui_show_clock;
 extern u8           g_comp_ts_dirty;
 extern u8           g_comp_gps_dirty;
-extern u8           g_comp_channels_dirty;
-extern u8           g_comp_identity_dirty;
 extern u8           g_comp_rx_consumed;
 extern u32          g_comp_ack_delay_ms;
 extern i32          g_comp_tz_sec;
@@ -209,6 +211,12 @@ void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_le
 void mc_companion_init_channels(void);
 u32  mc_companion_push_msg(const u8 *body, u32 body_len);
 u32  mc_companion_pop_msg(u8 *out_body);
+#if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
+#define MC_COMP_T096_BADGE 1
+u32  mc_companion_ui_pending_messages(void);
+void mc_companion_ui_mark_seen(void);
+u32  mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32));
+#endif
 void mc_companion_apply_flood_scope(Packet *pkt);
 
 u32  mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
