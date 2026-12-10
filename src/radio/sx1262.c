@@ -388,6 +388,28 @@ i32 sx1262_get_rssi_inst(void) {
     return -(i32)(raw >> 1);
 }
 
+/* Non-invasive LBT check for DIRECT resends (PR #2670): stays in continuous RX
+ * so downstream forwarding echoes are never missed. Checks active preamble/header
+ * IRQ or live RSSI >= noise_floor + 12 dB. Clears latched PREAMBLE_DETECTED when
+ * no HEADER_VALID is present so a spurious noise preamble cannot stick busy. */
+u32 sx1262_channel_active(i16 noise_floor_dbm) {
+    u16 irq = 0u;
+    if (sx_get_irq(&irq) == 0u) {
+        if ((irq & (SX1262_IRQ_HEADER_VALID | 0x0008u)) != 0u) {
+            return 1u;
+        }
+        if ((irq & SX1262_IRQ_PREAMBLE_DETECTED) != 0u) {
+            (void)sx_clear_irq(SX1262_IRQ_PREAMBLE_DETECTED);
+            return 1u;
+        }
+    }
+    i32 rssi = sx1262_get_rssi_inst();
+    if (rssi < 0 && rssi >= (i32)noise_floor_dbm + 12) {
+        return 1u;
+    }
+    return 0u;
+}
+
 u32 sx1262_sleep(void) {
     hal_radio_fem_mode(0u);
     (void)sx_set_standby();

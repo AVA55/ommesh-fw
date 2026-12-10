@@ -1704,6 +1704,7 @@ static void test_sec17_persistence(void) {
     rptr_cmd("set direct.txdelay 0.25");
     rptr_cmd("set agc.reset.interval 60");
     rptr_cmd("set multi.acks 1");
+    rptr_cmd("set max.resend 3");
     rptr_cmd("set dyncr on");
     rptr_cmd("set room on");
     rptr_cmd("set led off");
@@ -1765,6 +1766,7 @@ static void test_sec17_persistence(void) {
     n = rptr_cmd("get direct.txdelay");        expect_eq("persist: direct.txdelay", t_resp, n, "> 0.25");
     n = rptr_cmd("get agc.reset.interval");    expect_eq("persist: agc.reset.interval", t_resp, n, "> 60");
     n = rptr_cmd("get multi.acks");            expect_eq("persist: multi.acks", t_resp, n, "> 1");
+    n = rptr_cmd("get max.resend");            expect_has("persist: max.resend", t_resp, n, "> 3, resends ");
     n = rptr_cmd("get dyncr");                 expect_eq("persist: dyncr", t_resp, n, "> on");
     n = rptr_cmd("get room");                  expect_eq("persist: room", t_resp, n, "> on");
     n = rptr_cmd("get led");                   expect_eq("persist: led", t_resp, n, "> off");

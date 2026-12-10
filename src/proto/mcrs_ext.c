@@ -105,6 +105,13 @@ u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pub32) {
     }
     return 0;
 }
+
+u32 mc_ack_table_match_ex(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
+    u8 pub32[32];
+    if (mc_ack_table_match(tbl_ptr, ack, out_ms, pub32) != 1u) return 0u;
+    if (out_pfx6) memcpy(out_pfx6, pub32, 6u);
+    return 1u;
+}
 #else /* ARM & Xtensa: 16B entries, 520B table */
 typedef struct {
     u32 ack;
@@ -194,6 +201,22 @@ u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
     return 0;
 }
 #endif
+
+u32 mc_ack_table_match_ex(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
+    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcrs_ack_table;
+    if (ack == 0u) return 0u;
+    for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
+        AckEntrySmall *e = &t->entries[i];
+        if (e->used && e->ack == ack) {
+            if (out_ms) *out_ms = e->sent_ms;
+            if (out_pfx6) memcpy(out_pfx6, e->prefix6, 6u);
+            e->ack = 0u;
+            e->used = 0u;
+            return 1u;
+        }
+    }
+    return 0u;
+}
 #endif
 
 /* ============================================================================

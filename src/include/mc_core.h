@@ -208,6 +208,7 @@ typedef struct {
     u16 rx_air_ms_rem;  /* RX airtime remainder ms (0..999) */
     u32 rx_air_secs;    /* accumulated RX airtime (whole seconds) */
     u32 flood_expired;  /* flood packets dropped due to max_hops / path full */
+    u32 resent_direct;  /* subset of sent_direct that were PR #2670 resends */
 } McNodeStats;
 
 extern McNodeStats g_node_stats;
@@ -222,6 +223,10 @@ void mc_stats_set_noise_floor(i16 nf_dbm);
 i16  mc_stats_get_noise_floor(void);
 
 void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, u8 flags);
+void mc_mesh_dedup_hash(const Packet *pkt, u8 *hash8);
+u32  mc_ack_dedup_check_add(const NodeState *node, const Packet *pkt);
+void mc_ack_dedup_remove(const NodeState *node, const Packet *pkt);
+void mc_ack_dedup_reset(const NodeState *node);
 u32  mc_mesh_route_rx(NodeState *node, Packet *pkt);
 
 /* Power saving */
@@ -402,6 +407,7 @@ typedef struct {
     u8  fem_rxgain;
     u8  fem_txgain;
     u8  multi_acks;
+    u8  max_resend_attempts;   /* PR #2670: 0..3 direct-route resends (default 2) */
     u8  dyncr;
     u8  loop_detect;           /* 0=off, 1=minimal, 2=moderate, 3=strict */
     u8  advert_interval_2m;    /* minutes / 2 */
@@ -499,28 +505,46 @@ u32  mc_cli_gps_ext(NodeState *node, u32 is_comp,
                     const u8 *cmd, u32 len, u8 *resp, u32 cap);
 u32  mc_cli_sensor_ext(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap);
 
-/* Repeater TX queue, txdelay/direct.txdelay, CAD retry, duty/advert helpers & USB radio log */
-#define MC_TXQ_CAP              8u
-#define MC_TXQ_FLAG_FWD         0x01u
-#define MC_TXQ_FLAG_CHECK_DUTY  0x02u
-#define MC_TXQ_FLAG_CHECK_CAD   0x04u
+/* Repeater TX queue, txdelay/direct.txdelay, CAD retry, PR #2670 direct resend
+ * with echo-cancellation, duty/advert helpers & USB radio log */
+#define MC_TXQ_CAP               8u
+#define MC_TXQ_SHED_FREE         2u
+#define MC_TXQ_FB_ENTRIES        8u
+#define MC_TXQ_FB_MAX_MISSES     3u
+#define MC_TXQ_FLAG_FWD          0x01u
+#define MC_TXQ_FLAG_CHECK_DUTY   0x02u
+#define MC_TXQ_FLAG_CHECK_CAD    0x04u
+#define MC_TXQ_FLAG_FINAL_HOP    0x08u /* final-hop DIRECT TXT_MSG: 1 ACK-cancellable resend */
+#define MC_TXQ_FLAG_NO_RETRY     0x10u /* suppress resend (e.g. terminal-hop TRACE) */
 
 typedef struct {
     Packet pkt;
     u8     hash8[MC_MAX_HASH_SIZE];
     u32    send_at_ms;
     u32    deadline_ms;
+    u32    cad_busy_start;   /* per-packet busy-gate start ms (0 = not waiting) */
     u8     flags;
     u8     cad_retries;
     u8     active;
-    u8     _pad;
+    u8     sending_attempts; /* 0 = primary TX, 1..3 = PR #2670 resend attempt */
 } McTxItem;
 
 typedef struct {
-    McTxItem items[MC_TXQ_CAP];
-    u8       count;
-    u8       _pad[3];
+    u8 key[4];
+    u8 key_len; /* 0 = unused */
+    u8 misses;  /* consecutive packets whose 2nd resend fired without echo */
+    u8 _pad[2];
+} McResendFeedback;
+
+typedef struct {
+    McTxItem         items[MC_TXQ_CAP];
+    McResendFeedback fb[MC_TXQ_FB_ENTRIES];
+    u32            (*resend_busy)(void);
+    u8               count;
+    u8               _pad[3];
 } McTxQueue;
+
+_Static_assert(sizeof(McTxQueue) <= 2560u, "McTxQueue must fit 2560-byte test arenas");
 
 typedef struct {
     u32  (*duty_allow)(void *duty_st, u32 now_ms, u32 airtime_ms, u32 factor);
@@ -536,10 +560,18 @@ extern u32 g_rptr_txq_len;
 u32  mc_rptr_get_af(void);
 u32  mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h);
 void mc_txq_init(McTxQueue *q);
+void mc_txq_set_resend_busy_cb(McTxQueue *q, u32 (*cb)(void));
+u32  mc_txq_resend_window_ms(u32 airtime_ms, u8 attempt);
 u32  mc_txq_calc_delay_ms(const NodeState *node, const Packet *pkt, u32 route_act, u32 enc_len);
 u32  mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,
                     const u8 *hash8, u32 now_ms, u32 delay_ms, u8 flags,
                     void (*log_write)(const u8 *buf, u32 len));
+u32  mc_txq_enqueue_direct_ack(McTxQueue *q, NodeState *node, const Packet *pkt,
+                               const u8 *hash8, u32 now_ms, u32 base_delay_ms,
+                               u8 flags, void (*log_write)(const u8 *buf, u32 len));
+u32  mc_txq_cancel_on_rx(McTxQueue *q, const NodeState *node, const Packet *rx_pkt,
+                         void (*log_write)(const u8 *buf, u32 len));
+u32  mc_txq_cancel_final_hop_ack(McTxQueue *q, void (*log_write)(const u8 *buf, u32 len));
 u32  mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                  const McTxOps *ops);
 /* Companion TX executor: enforces duty cycle (#19), CAD without consuming duty
@@ -555,6 +587,7 @@ u32  mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_
 typedef struct {
     Packet items[MC_COMP_TXQ_CAP];
     u32    ack_crc[MC_COMP_TXQ_CAP]; /* expected ACK tag per slot (0 = none), touched on actual TX (#33) */
+    u32    send_at_ms[MC_COMP_TXQ_CAP]; /* 0 = ready immediately; else earliest TX uptime_ms */
     u32    staged_ack;
     u8     head;
     u8     tail;
@@ -568,6 +601,8 @@ void mc_comp_txq_init(McCompTxQueue *q);
 void mc_comp_txq_bind_duty(McCompTxQueue *q, void *duty_st);
 u32  mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 now_ms);
 u32  mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt);
+u32  mc_comp_txq_push_delayed(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms);
+u32  mc_comp_txq_push_ack(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms, u8 multi_acks);
 u32  mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet *staged_pkt);
 u32  mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                       const McTxOps *ops, const Packet *staged_pkt);

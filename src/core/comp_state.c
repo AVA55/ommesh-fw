@@ -82,6 +82,8 @@ u8           g_comp_autoadd_cfg;
 u8           g_comp_ui_show_clock;
 u8           g_comp_ts_dirty;
 u8           g_comp_gps_dirty;
+u8           g_comp_rx_consumed;
+u32          g_comp_ack_delay_ms;
 i32          g_comp_tz_sec;
 
 static const u8 k_pub_psk[16] = {

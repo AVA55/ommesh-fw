@@ -66,6 +66,7 @@ extern u32  mc_fwpull_trigger(void *node, void *ota_sess, u32 now_ms, u32 instal
 extern u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_pkt);
 extern u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
 extern u32  mc_fwpull_format_status(u8 *out, u32 cap);
+extern u32  mc_fwpull_is_ready(void);
 
 extern void mc_stats_reset(void *node);
 extern void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms);
@@ -81,6 +82,8 @@ extern u8  g_comp_tx_pkt[];
 extern u8  g_comp_txq[];
 extern u8  g_comp_contacts[];
 extern u32 g_comp_contact_cnt;
+extern u8  g_comp_rx_consumed;
+extern u32 g_comp_ack_delay_ms;
 extern u32 g_msgq_head;
 extern u32 g_msgq_count;
 extern u8  g_comp_fg_en;
@@ -88,8 +91,33 @@ extern u8  g_comp_fg_state[];
 extern u32 g_comp_pending_login;
 extern void mc_comp_txq_init(void *q);
 extern u32  mc_comp_txq_push(void *q, const void *pkt);
+extern u32  mc_comp_txq_push_delayed(void *q, const void *pkt, u32 now_ms, u32 delay_ms);
+extern u32  mc_comp_txq_push_ack(void *q, const void *pkt, u32 now_ms, u32 delay_ms, u8 multi_acks);
+extern u32  mc_comp_txq_poll(void *q, void *node, u32 now_ms, void *duty_st, const void *ops, const void *staged_pkt);
+extern void mc_txq_init(void *q);
+extern void mc_txq_set_resend_busy_cb(void *q, u32 (*cb)(void));
+extern u32  mc_txq_resend_window_ms(u32 airtime_ms, u8 attempt);
+extern u32  mc_txq_calc_delay_ms(const void *node, const void *pkt, u32 route_act, u32 enc_len);
+extern u32  mc_txq_enqueue(void *q, void *node, const void *pkt, const u8 *hash8,
+                           u32 now_ms, u32 delay_ms, u8 flags,
+                           void (*log_write)(const u8 *buf, u32 len));
+extern u32  mc_txq_enqueue_direct_ack(void *q, void *node, const void *pkt, const u8 *hash8,
+                                      u32 now_ms, u32 base_delay_ms, u8 flags,
+                                      void (*log_write)(const u8 *buf, u32 len));
+extern u32  mc_txq_cancel_on_rx(void *q, const void *node, const void *rx_pkt,
+                                void (*log_write)(const u8 *buf, u32 len));
+extern u32  mc_txq_cancel_final_hop_ack(void *q, void (*log_write)(const u8 *buf, u32 len));
+extern u32  mc_txq_poll(void *q, void *node, u32 now_ms, void *duty_st, const void *ops);
+extern u32  mc_ack_dedup_check_add(const void *node, const void *pkt);
+extern void mc_ack_dedup_reset(const void *node);
+extern u32  mc_radio_airtime_ms(const void *cfg, u32 pkt_len);
+extern void mc_stats_reset(void *node);
+extern u32  g_rptr_txq_len;
 extern void mc_mcrs_queue_reset(void);
 extern void mc_ack_table_init(void *tbl);
+extern void mc_ack_table_add(void *tbl, u32 ack, u32 now_ms, const u8 *peer);
+extern u32  mc_packet_parse(const u8 *raw, u32 raw_len, void *pkt);
+extern void mc_companion_upsert_advert(void *node, const void *pkt);
 extern u32  mc_flood_guard_peer_is_seen(void *fg, const u8 *sender6, u32 ts, u32 app_id, const u8 *pay, u32 pay_len);
 extern u8  g_rptr_admin_acl[];
 extern u32 g_rptr_admin_cnt;
@@ -2461,13 +2489,78 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                 fetched = 1u;
             }
         }
-        /* Must NOT have activated or set reboot flag! Must be READY with "ready: D306" */
+        /* Must NOT have activated or set reboot flag! Must be READY with "ready: D306", 100% progress, and OTA_UI_PROMPT */
         CHECK_EQ(t16_activated_sz, 0u, "t16d_check_no_auto_activate");
         CHECK_EQ((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u), 0u, "t16d_check_no_auto_reboot");
+        CHECK_EQ(mc_fwpull_is_ready(), 1u, "t16d_check_is_ready");
+        CHECK_EQ(g_ui_ota_done, mcfd_len, "t16d_check_progress_100");
+        CHECK_EQ(g_ui_ota_total, mcfd_len, "t16d_check_total_full");
+        CHECK_EQ(g_ui_ota_state, OTA_UI_PROMPT, "t16d_check_ui_prompt");
+        CHECK_EQ(g_ui_ota_decision, OTA_DECISION_NONE, "t16d_check_ui_dec_none");
         sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
         CHECK(sl >= 11u && memcmp(stbuf, "ready: D306", 11u) == 0, "t16d_check_ready_status");
 
-        /* D2: `fw install` replies immediately BEFORE commit, then commits after 1.5s */
+        /* D1b: Dismissing UI prompt (click -> REJECT) clears overlay but keeps update staged,
+         * and Accepting from UI prompt (hold -> ACCEPT) installs even when fw.auto=off! */
+        mc_repeater_cli(t_node_b, (const u8 *)"set fw.auto off", 15u, t_out, 128u);
+        g_ui_ota_decision = OTA_DECISION_REJECT;
+        g_ui_ota_state    = OTA_UI_IDLE;
+        now_ms += 100u;
+        wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+        mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+        CHECK_EQ(mc_fwpull_is_ready(), 1u, "t16d_dismiss_keeps_ready");
+        CHECK_EQ(g_ui_ota_state, OTA_UI_IDLE, "t16d_dismiss_ui_idle");
+        CHECK_EQ(g_ui_ota_total, 0u, "t16d_dismiss_clears_total");
+        CHECK_EQ(t16_activated_sz, 0u, "t16d_dismiss_no_activate");
+
+        /* Re-open prompt via check trigger, then verify 60s prompt timeout auto-dismisses */
+        CHECK_EQ(mc_fwpull_trigger(t_node_b, t_ota_sess, now_ms, 0u), 1u, "t16d_reopen_prompt");
+        CHECK_EQ(g_ui_ota_state, OTA_UI_PROMPT, "t16d_reopen_prompt_state");
+        now_ms += 61000u;
+        wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+        mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+        CHECK_EQ(g_ui_ota_state, OTA_UI_IDLE, "t16d_prompt_timeout_idle");
+        CHECK_EQ(mc_fwpull_is_ready(), 1u, "t16d_prompt_timeout_keeps_ready");
+
+        /* Accept from UI prompt (hold -> OTA_DECISION_ACCEPT) with fw.auto=off schedules commit! */
+        CHECK_EQ(mc_fwpull_trigger(t_node_b, t_ota_sess, now_ms, 0u), 1u, "t16d_reopen_for_accept");
+        g_ui_ota_decision = OTA_DECISION_ACCEPT;
+        now_ms += 100u;
+        wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+        mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+        CHECK_EQ(g_ui_ota_state, OTA_UI_VERIFYING, "t16d_ui_accept_verifying");
+        CHECK_EQ(t16_activated_sz, 0u, "t16d_ui_accept_deferred");
+        now_ms += 1600u;
+        wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+        mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+        CHECK_EQ(t16_activated_sz, 128u, "t16d_ui_accept_committed");
+        CHECK((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u) != 0u, "t16d_ui_accept_reboot_set");
+
+        /* D2: Re-stage and verify `fw install` replies immediately BEFORE commit, then commits after 1.5s */
+        memset(t_ota_sess, 0, sizeof(t_ota_sess));
+        memset(t_ota_slot, 0xFF, sizeof(t_ota_slot));
+        t16_activated_sz = 0u;
+        mc_ota_init(t_ota_sess, &t16_ota_vt, t_ota_slot);
+        mc_ota_set_policy(t_ota_sess, &pol_d, 10u, 1u, 300u);
+        mc_repeater_cli(t_node_b, (const u8 *)"set fw.auto install", 19u, t_out, 128u);
+        wr_le16(t_node_b + NODE_OFF_FLAGS, (u16)(rd_le16(t_node_b + NODE_OFF_FLAGS) & ~0x0200u));
+        memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+        mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+        mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+        mc_fwpull_init(now_ms, 1u);
+        CHECK_EQ(mc_fwpull_trigger(t_node_b, t_ota_sess, now_ms, 0u), 1u, "t16d_d2_trigger");
+        fetched = 0u;
+        for (u32 step = 0u; step < 30u; step++) {
+            now_ms += 100u;
+            wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+            mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+            T16FwFetchJob job;
+            if (!fetched && mc_fwstore_take_pending_fetch(&job)) {
+                memcpy(t16_fwcache + job.flash_addr, mcfd, mcfd_len);
+                mc_fwstore_complete_fetch(&job, mcfd_len, t_udivmod(now_ms, 1000u, 0));
+                fetched = 1u;
+            }
+        }
         u32 il = mc_fwpull_install_now(t_node_b, t_ota_sess, t_out, 135u);
         CHECK(il > 10u && il <= 135u && memcmp(t_out, "OK - installing D306", 20u) == 0, "t16d_install_reply");
         CHECK_EQ(t16_activated_sz, 0u, "t16d_install_deferred_before_tx");
@@ -3025,6 +3118,713 @@ static void test_18_companion_admission_and_backpressure(void) {
     t_pass("companion_admission_dedup_and_txq_backpressure");
 }
 
+/* ============================================================================
+ * Test 19: Merged Upstream MeshCore DM/ACK Parity (#3573, #3903, #3946)
+ * ============================================================================ */
+static u8  t19_tx_log[8][260];
+static u32 t19_tx_lens[8];
+static u32 t19_tx_times[8];
+static u32 t19_tx_cnt;
+static u32 t19_cur_ms;
+
+static u32 t19_radio_tx(const u8 *buf, u32 len) {
+    if (t19_tx_cnt < 8u && len <= 260u) {
+        memcpy(t19_tx_log[t19_tx_cnt], buf, len);
+        t19_tx_lens[t19_tx_cnt] = len;
+        t19_tx_times[t19_tx_cnt] = t19_cur_ms;
+        t19_tx_cnt++;
+    }
+    return 0u;
+}
+
+typedef struct {
+    u32  (*duty_allow)(void *duty_st, u32 now_ms, u32 airtime_ms, u32 factor);
+    u32  (*radio_cad)(void);
+    u32  (*radio_tx)(const u8 *buf, u32 len);
+    void (*radio_set_rx)(void);
+    void (*led_set)(u32 on);
+    void (*log_write)(const u8 *buf, u32 len);
+} T19TxOps;
+
+static u8 t19_rptr_txq[2600] __attribute__((aligned(4)));
+
+static void test_19_upstream_dm_ack_parity(void) {
+    static const T19TxOps ops = { NULL, NULL, t19_radio_tx, NULL, NULL, NULL };
+
+    init_node(t_node_a, SEED_A, "Alice19", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Bob19", MC_ADV_TYPE_CHAT);
+    wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1770010000u);
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770010000u);
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 5000u);
+    wr_le32(t_node_b + NODE_OFF_UPTIME_MS, 5000u);
+
+    g_comp_contact_cnt = 0u;
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    mc_ack_table_init(0);
+    mc_comp_txq_init(g_comp_txq);
+
+    /* Add Bob to Alice's contacts with direct path [0x11, 0x22] */
+    u8 cmd[160];
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = CMD_ADD_UPDATE_CONTACT;
+    memcpy(cmd + 1, t_node_b + NODE_OFF_PUB_KEY, 32);
+    cmd[33] = MC_ADV_TYPE_CHAT;
+    cmd[35] = 2u; /* 2-hop 1-byte path */
+    cmd[36] = 0x11u;
+    cmd[37] = 0x22u;
+    memcpy(cmd + 100, "Bob19", 5);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 132u), 4u, "t19_add_bob");
+
+    /* --- 19a (PR #3903): Flood ACK triggers 3000 ms reciprocal DIRECT MC_PT_PATH --- */
+    cmd[0] = CMD_SEND_TXT_MSG; cmd[1] = MC_TXT_TYPE_PLAIN; cmd[2] = 0u;
+    wr_le32(cmd + 3, 1770010010u);
+    memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
+    memcpy(cmd + 13, "HelloBob", 8);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 21u), 13u, "t19_send_dm1");
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "t19_dm1_sent");
+    u32 ack1 = rd_le32(t_out + 5);
+    CHECK(ack1 != 0u, "t19_ack1_nz");
+
+    /* Bob replies with FLOOD ACK (path [0x33]) because Bob lost return path */
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_FLOOD;
+    t_pkt1[PKT_OFF_PATH_LEN] = 1u;
+    t_pkt1[PKT_OFF_PATH] = 0x33u;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 4u);
+    wr_le32(t_pkt1 + PKT_OFF_PAYLOAD, ack1);
+
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2), 12u, "t19_flood_ack_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_SEND_CONFIRMED, "t19_flood_ack_push");
+    CHECK_EQ(rd_le32(t_push + 4), ack1, "t19_flood_ack_tag");
+    CHECK_EQ(g_comp_rx_consumed, 1u, "t19_flood_ack_consumed");
+    CHECK_EQ(g_comp_ack_delay_ms, 3000u, "t19_rpath_delay_3s");
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) > 0u, "t19_rpath_built");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (MC_PT_PATH << 2) | MC_ROUTE_DIRECT, "t19_rpath_direct");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 2u, "t19_rpath_out_plen");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH + 0], 0x11u, "t19_rpath_out_h0");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH + 1], 0x22u, "t19_rpath_out_h1");
+
+    /* Switch contact table to Bob (with Alice as unknown-path contact) and deliver reciprocal PATH */
+    g_comp_contact_cnt = 0u;
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = CMD_ADD_UPDATE_CONTACT;
+    memcpy(cmd + 1, t_node_a + NODE_OFF_PUB_KEY, 32);
+    cmd[33] = MC_ADV_TYPE_CHAT;
+    cmd[35] = OUT_PATH_UNKNOWN;
+    memcpy(cmd + 100, "Alice19", 7);
+    CHECK_EQ(send_cmd(t_node_b, cmd, 132u), 4u, "t19_add_alice");
+
+    t_pkt2[PKT_OFF_PATH_LEN] = 0u; /* arrived at Bob after relays popped hops */
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt2, t_push, t_pkt3), 36u, "t19_bob_rpath_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_PATH_UPDATED, "t19_bob_path_upd_push");
+    CHECK_EQ(g_comp_contacts[0 * COMP_CONT_STRIDE + 66], 1u, "t19_bob_learned_plen");
+    CHECK_EQ(g_comp_contacts[0 * COMP_CONT_STRIDE + 68], 0x33u, "t19_bob_learned_h0");
+    /* Direct PATH must NOT trigger another reciprocal PATH (no ping-pong) */
+    CHECK_EQ(rd_le16(t_pkt3 + PKT_OFF_PAYLOAD_LEN), 0u, "t19_bob_no_pingpong");
+
+    /* Direct ACK must NOT trigger reciprocal PATH retry */
+    g_comp_contact_cnt = 0u;
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = CMD_ADD_UPDATE_CONTACT;
+    memcpy(cmd + 1, t_node_b + NODE_OFF_PUB_KEY, 32);
+    cmd[33] = MC_ADV_TYPE_CHAT;
+    cmd[35] = 2u; cmd[36] = 0x11u; cmd[37] = 0x22u;
+    memcpy(cmd + 100, "Bob19", 5);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 132u), 4u, "t19_readd_bob");
+
+    cmd[0] = CMD_SEND_TXT_MSG; cmd[1] = MC_TXT_TYPE_PLAIN; cmd[2] = 0u;
+    wr_le32(cmd + 3, 1770010020u);
+    memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
+    memcpy(cmd + 13, "DirectOK", 8);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 21u), 13u, "t19_send_dm2");
+    u32 ack2 = rd_le32(t_out + 5);
+
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_DIRECT;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 4u);
+    wr_le32(t_pkt1 + PKT_OFF_PAYLOAD, ack2);
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2), 12u, "t19_dir_ack_rx");
+    CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t19_dir_ack_no_rpath");
+
+    /* --- 19b (PR #3573): Companion Multipart ACK RX + Inner-ACK Dedup + TX Timing --- */
+    cmd[0] = CMD_SEND_TXT_MSG; cmd[1] = MC_TXT_TYPE_PLAIN; cmd[2] = 0u;
+    wr_le32(cmd + 3, 1770010030u);
+    memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
+    memcpy(cmd + 13, "MultiAck", 8);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 21u), 13u, "t19_send_dm3");
+    u32 ack3 = rd_le32(t_out + 5);
+
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_MULTIPART << 2) | MC_ROUTE_DIRECT;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 5u);
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = (u8)((1u << 4) | MC_PT_ACK);
+    wr_le32(t_pkt1 + PKT_OFF_PAYLOAD + 1, ack3);
+
+    CHECK_EQ(mc_mesh_route_rx(t_node_a, t_pkt1), ROUTE_LOCAL, "t19_mp_ack_route_local");
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2), 12u, "t19_mp_ack_rx");
+    CHECK_EQ(t_push[3], PUSH_CODE_SEND_CONFIRMED, "t19_mp_ack_push");
+    CHECK_EQ(rd_le32(t_push + 4), ack3, "t19_mp_ack_tag");
+    CHECK_EQ(g_comp_rx_consumed, 1u, "t19_mp_ack_consumed");
+
+    /* Subsequent plain ACK with same inner ACK bytes is deduplicated by SeenTable */
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    t_pkt2[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_DIRECT;
+    wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, 4u);
+    wr_le32(t_pkt2 + PKT_OFF_PAYLOAD, ack3);
+    CHECK_EQ(mc_mesh_route_rx(t_node_a, t_pkt2), ROUTE_DROP, "t19_plain_ack_deduped");
+
+    /* Companion TX queue: multi_acks=1 sends MULTIPART at +200ms and plain ACK at +500ms,
+     * while an immediate packet pushed afterward is NOT head-of-line blocked. */
+    mc_comp_txq_init(g_comp_txq);
+    t19_tx_cnt = 0u;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PATH_LEN] = 1u;
+    t_pkt1[PKT_OFF_PATH] = 0x55u;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 4u);
+    wr_le32(t_pkt1 + PKT_OFF_PAYLOAD, 0xAABBCCDDu);
+    CHECK_EQ(mc_comp_txq_push_ack(g_comp_txq, t_pkt1, 1000u, 200u, 1u), 2u, "t19_comp_mp_push");
+
+    /* Immediate packet should fire at t=1050ms without waiting for the 1200ms ACK */
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    t_pkt2[PKT_OFF_HEADER] = (MC_PT_RAW_CUSTOM << 2) | MC_ROUTE_DIRECT;
+    wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, 2u);
+    t_pkt2[PKT_OFF_PAYLOAD] = 0x99u;
+    CHECK_EQ(mc_comp_txq_push(g_comp_txq, t_pkt2), 1u, "t19_comp_imm_push");
+
+    t19_cur_ms = 1050u;
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_a, t19_cur_ms, NULL, &ops, NULL), 1u, "t19_imm_fires");
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_a, 1199u, NULL, &ops, NULL), 0u, "t19_mp_not_early");
+    t19_cur_ms = 1200u;
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_a, t19_cur_ms, NULL, &ops, NULL), 1u, "t19_mp_fires_200");
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_a, 1499u, NULL, &ops, NULL), 0u, "t19_ack_gap_300");
+    t19_cur_ms = 1500u;
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_a, t19_cur_ms, NULL, &ops, NULL), 1u, "t19_ack_fires_500");
+    CHECK_EQ(t19_tx_cnt, 3u, "t19_comp_tx3");
+    CHECK_EQ((t19_tx_log[0][0] >> 2) & 0x0Fu, MC_PT_RAW_CUSTOM, "t19_tx0_imm");
+    CHECK_EQ((t19_tx_log[1][0] >> 2) & 0x0Fu, MC_PT_MULTIPART, "t19_tx1_mp");
+    CHECK_EQ((t19_tx_log[2][0] >> 2) & 0x0Fu, MC_PT_ACK, "t19_tx2_ack");
+    CHECK_EQ(t19_tx_times[2] - t19_tx_times[1], 300u, "t19_comp_300ms_gap");
+
+    /* --- 19c (PR #3573): Repeater Direct ACK & Multipart Forwarding Timing --- */
+    u8 cli_out[64];
+    mc_repeater_cli(t_node_b, (const u8 *)"set direct.txdelay 1.0", 22u, cli_out, sizeof(cli_out));
+    mc_repeater_cli(t_node_b, (const u8 *)"set multi.acks 1", 16u, cli_out, sizeof(cli_out));
+    mc_txq_init(t19_rptr_txq);
+    t19_tx_cnt = 0u;
+
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PATH_LEN] = 1u;
+    t_pkt1[PKT_OFF_PATH] = 0x77u;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 4u);
+    wr_le32(t_pkt1 + PKT_OFF_PAYLOAD, 0x11223344u);
+
+    u32 d_dir = mc_txq_calc_delay_ms(t_node_b, t_pkt1, ROUTE_FORWARD_DIRECT, 11u);
+    CHECK(d_dir > 0u, "t19_rptr_ddir_nz");
+    CHECK_EQ(mc_txq_enqueue_direct_ack(t19_rptr_txq, t_node_b, t_pkt1, NULL, 2000u, d_dir, 0x01u, NULL), 2u, "t19_rptr_ack_enq");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 2000u + d_dir - 1u, NULL, &ops), 0u, "t19_rptr_ack_not_zero_delay");
+    t19_cur_ms = 2000u + d_dir;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t19_cur_ms, NULL, &ops), 1u, "t19_rptr_mp_fires");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 2000u + d_dir + 299u, NULL, &ops), 0u, "t19_rptr_gap_held");
+    t19_cur_ms = 2000u + d_dir + 300u;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t19_cur_ms, NULL, &ops), 1u, "t19_rptr_final_fires");
+    CHECK_EQ(t19_tx_cnt, 2u, "t19_rptr_tx2");
+    CHECK_EQ((t19_tx_log[0][0] >> 2) & 0x0Fu, MC_PT_MULTIPART, "t19_rptr_tx0_mp");
+    CHECK_EQ((t19_tx_log[1][0] >> 2) & 0x0Fu, MC_PT_ACK, "t19_rptr_tx1_ack");
+    CHECK_EQ(t19_tx_times[1] - t19_tx_times[0], 300u, "t19_rptr_300ms_gap");
+
+    /* Multipart ACK forward adds (remaining + 1) * 300 ms on top of direct.txdelay */
+    mc_txq_init(t19_rptr_txq);
+    t19_tx_cnt = 0u;
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    t_pkt2[PKT_OFF_HEADER] = (MC_PT_MULTIPART << 2) | MC_ROUTE_DIRECT;
+    t_pkt2[PKT_OFF_PATH_LEN] = 1u;
+    t_pkt2[PKT_OFF_PATH] = 0x77u;
+    wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, 5u);
+    t_pkt2[PKT_OFF_PAYLOAD + 0] = (u8)((1u << 4) | MC_PT_ACK); /* remaining = 1 -> +600 ms */
+    wr_le32(t_pkt2 + PKT_OFF_PAYLOAD + 1, 0x55667788u);
+
+    CHECK_EQ(mc_txq_enqueue_direct_ack(t19_rptr_txq, t_node_b, t_pkt2, NULL, 5000u, d_dir, 0x01u, NULL), 2u, "t19_rptr_mp_enq");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 5000u + d_dir + 599u, NULL, &ops), 0u, "t19_rptr_mp_delay_held");
+    t19_cur_ms = 5000u + d_dir + 600u;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t19_cur_ms, NULL, &ops), 1u, "t19_rptr_mp_fwd1");
+    t19_cur_ms = 5000u + d_dir + 900u;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t19_cur_ms, NULL, &ops), 1u, "t19_rptr_mp_fwd2");
+    CHECK_EQ(t19_tx_times[1] - t19_tx_times[0], 300u, "t19_rptr_mp_300ms_gap");
+
+    /* Restore CLI defaults */
+    mc_repeater_cli(t_node_b, (const u8 *)"set multi.acks 0", 16u, cli_out, sizeof(cli_out));
+    mc_repeater_cli(t_node_b, (const u8 *)"set direct.txdelay 0.5", 22u, cli_out, sizeof(cli_out));
+
+    /* --- 19d (PR #3946): Ignore adverts with ADV_TYPE_NONE (0) --- */
+    u32 cnt_before = g_comp_contact_cnt;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD;
+    memset(t_pkt1 + PKT_OFF_PAYLOAD, 0x42u, 32u); /* fake pubkey */
+    wr_le32(t_pkt1 + PKT_OFF_PAYLOAD + 32u, 1770010099u);
+    t_pkt1[PKT_OFF_PAYLOAD + 100u] = (u8)(MC_ADV_TYPE_NONE | MC_ADV_NAME_MASK);
+    memcpy(t_pkt1 + PKT_OFF_PAYLOAD + 101u, "Ghost", 5u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 106u);
+
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2), 0u, "t19_adv_none_rx_drop");
+    CHECK_EQ(g_comp_contact_cnt, cnt_before, "t19_adv_none_no_slot");
+    mc_companion_upsert_advert(t_node_a, t_pkt1);
+    CHECK_EQ(g_comp_contact_cnt, cnt_before, "t19_adv_none_upsert_drop");
+
+    mc_comp_txq_init(g_comp_txq);
+    t_pass("upstream_dm_ack_parity_3573_3903_3946");
+}
+
+/* ============================================================================
+ * Test 20: PR #2670 Direct Resend w/ Echo-Cancel + PR #3260 + PR #2569 Refined
+ * ============================================================================ */
+static u32 t20_resend_busy_flag;
+static u32 t20_resend_busy_calls;
+static u32 t20_cad_busy_flag;
+static u32 t20_cad_calls;
+
+static u32 t20_resend_busy_cb(void) {
+    t20_resend_busy_calls++;
+    return t20_resend_busy_flag;
+}
+
+static u32 t20_cad_cb(void) {
+    t20_cad_calls++;
+    return t20_cad_busy_flag;
+}
+
+static void test_20_direct_resend_and_ack_reliability(void) {
+    static const T19TxOps ops_nocad = { NULL, NULL, t19_radio_tx, NULL, NULL, NULL };
+    static const T19TxOps ops_cad   = { NULL, t20_cad_cb, t19_radio_tx, NULL, NULL, NULL };
+
+    init_node(t_node_a, SEED_A, "Alice20", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Bob20",   MC_ADV_TYPE_REPEATER);
+    wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1770020000u);
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770020000u);
+    wr_le32(t_node_a + NODE_OFF_UPTIME_MS, 5000u);
+    wr_le32(t_node_b + NODE_OFF_UPTIME_MS, 5000u);
+    mc_stats_reset(t_node_b);
+
+    /* --- 20a: CLI get/set max.resend & CMD_SET_OTHER_PARAMS byte 5 --- */
+    u8 cli_out[96];
+    u32 clen = mc_repeater_cli(t_node_b, (const u8 *)"get max.resend", 14u, cli_out, sizeof(cli_out));
+    cli_out[clen] = 0;
+    CHECK(clen >= 10u && memcmp(cli_out, "> 2, resends 0/0 (0%)", 21u) == 0, "t20_max_resend_def");
+
+    clen = mc_repeater_cli(t_node_b, (const u8 *)"set max.resend 4", 16u, cli_out, sizeof(cli_out));
+    cli_out[clen] = 0;
+    CHECK(clen >= 5u && memcmp(cli_out, "ERROR", 5u) == 0, "t20_max_resend_reject4");
+
+    clen = mc_repeater_cli(t_node_b, (const u8 *)"set max.resend 0", 16u, cli_out, sizeof(cli_out));
+    CHECK(clen == 2u && memcmp(cli_out, "OK", 2u) == 0, "t20_max_resend_set0");
+    clen = mc_repeater_cli(t_node_b, (const u8 *)"get max.resend", 14u, cli_out, sizeof(cli_out));
+    CHECK(clen == 3u && memcmp(cli_out, "> 0", 3u) == 0, "t20_max_resend_get0_plain");
+
+    /* CMD_SET_OTHER_PARAMS optional 5th data byte sets max_resend_attempts */
+    u8 cmd[160];
+    cmd[0] = CMD_SET_OTHER_PARAMS;
+    cmd[1] = 0u; cmd[2] = 0u; cmd[3] = 0u; cmd[4] = 0u; cmd[5] = 3u;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 6u), 4u, "t20_other_params_mr3");
+    clen = mc_repeater_cli(t_node_b, (const u8 *)"get max.resend", 14u, cli_out, sizeof(cli_out));
+    CHECK(clen >= 4u && memcmp(cli_out, "> 3,", 4u) == 0, "t20_max_resend_from_cmd");
+    mc_repeater_cli(t_node_b, (const u8 *)"set max.resend 2", 16u, cli_out, sizeof(cli_out));
+
+    /* --- 20b: Cancel window formula --- */
+    CHECK_EQ(mc_txq_resend_window_ms(50u, 1u), 1640u, "t20_win_50_a1");
+    CHECK_EQ(mc_txq_resend_window_ms(50u, 2u), 1650u, "t20_win_50_a2_cap");
+    CHECK_EQ(mc_txq_resend_window_ms(300u, 1u), 2140u, "t20_win_300_a1");
+    CHECK_EQ(mc_txq_resend_window_ms(300u, 2u), 2240u, "t20_win_300_a2");
+    CHECK_EQ(mc_txq_resend_window_ms(300u, 3u), 2340u, "t20_win_300_a3");
+
+    /* --- 20c: Dedicated 64-entry ACK dedup table (5-byte key, flood table untouched) --- */
+    mc_stats_reset(t_node_b);
+    memset(t_node_b + NODE_OFF_SEEN, 0, SEEN_STRUCT_SIZE);
+    u32 seen_before = rd_le32(t_node_b + NODE_OFF_SEEN + SEEN_OFF_COUNT);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_DIRECT;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 6u);
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = 0x11u; t_pkt1[PKT_OFF_PAYLOAD + 1] = 0x22u;
+    t_pkt1[PKT_OFF_PAYLOAD + 2] = 0x33u; t_pkt1[PKT_OFF_PAYLOAD + 3] = 0x44u;
+    t_pkt1[PKT_OFF_PAYLOAD + 4] = 0x00u; /* attempt 0 */
+    t_pkt1[PKT_OFF_PAYLOAD + 5] = 0xAAu; /* rand byte 1 */
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "t20_ack6_first");
+    /* Same CRC + attempt, different random 6th byte -> deduplicated */
+    t_pkt1[PKT_OFF_PAYLOAD + 5] = 0xBBu;
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_DROP, "t20_ack6_rand_dedup");
+    /* Same CRC + attempt 4 (5th byte differs) -> NOT deduplicated */
+    t_pkt1[PKT_OFF_PAYLOAD + 4] = 0x04u;
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "t20_ack6_att4_distinct");
+    /* Flood seen table was NOT touched by ACKs */
+    CHECK_EQ(rd_le32(t_node_b + NODE_OFF_SEEN + SEEN_OFF_COUNT), seen_before, "t20_ack_no_seen_evict");
+
+    /* --- 20d: DIRECT resend scheduling + strictly-downstream echo cancellation --- */
+    mc_stats_reset(t_node_b);
+    mc_txq_init(t19_rptr_txq);
+    t19_tx_cnt = 0u;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PATH_LEN] = 2u;
+    t_pkt1[PKT_OFF_PATH + 0] = 0xAAu;
+    t_pkt1[PKT_OFF_PATH + 1] = 0xBBu;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 12u);
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = 0x5Au;
+
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, 1000u, 0u, 0x01u, NULL), 1u, "t20_enq_dir");
+    t19_cur_ms = 1000u;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 1000u, NULL, &ops_nocad), 1u, "t20_dir_tx0");
+    CHECK_EQ(g_rptr_txq_len, 1u, "t20_dir_resend_queued");
+    CHECK_EQ(rd_le32(t_node_b + NODE_OFF_FWD_COUNT), 1u, "t20_dir_fwd1");
+
+    /* Upstream copy (3 hops, first hop != us) must NOT cancel queued 2-hop resend */
+    memcpy(t_pkt2, t_pkt1, sizeof(t_pkt1));
+    t_pkt2[PKT_OFF_PATH_LEN] = 3u;
+    t_pkt2[PKT_OFF_PATH + 0] = (u8)(t_node_b[NODE_OFF_PUB_KEY] ^ 0xFFu);
+    t_pkt2[PKT_OFF_PATH + 1] = 0xAAu;
+    t_pkt2[PKT_OFF_PATH + 2] = 0xBBu;
+    CHECK_EQ(mc_txq_cancel_on_rx(t19_rptr_txq, t_node_b, t_pkt2, NULL), 0u, "t20_upstream_no_cancel");
+    CHECK_EQ(g_rptr_txq_len, 1u, "t20_upstream_kept");
+
+    /* Same-hop copy (2 hops) must NOT cancel */
+    CHECK_EQ(mc_txq_cancel_on_rx(t19_rptr_txq, t_node_b, t_pkt1, NULL), 0u, "t20_samehop_no_cancel");
+    CHECK_EQ(g_rptr_txq_len, 1u, "t20_samehop_kept");
+
+    /* Downstream copy (1 hop [0xBB]) DOES cancel */
+    memcpy(t_pkt2, t_pkt1, sizeof(t_pkt1));
+    t_pkt2[PKT_OFF_PATH_LEN] = 1u;
+    t_pkt2[PKT_OFF_PATH + 0] = 0xBBu;
+    CHECK_EQ(mc_txq_cancel_on_rx(t19_rptr_txq, t_node_b, t_pkt2, NULL), 2u, "t20_downstream_cancels");
+    CHECK_EQ(g_rptr_txq_len, 0u, "t20_downstream_cleared");
+
+    /* --- 20e: Uncancelled DIRECT fires 2 resends + updates resend ratio --- */
+    mc_stats_reset(t_node_b);
+    mc_txq_init(t19_rptr_txq);
+    t19_tx_cnt = 0u;
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, 1000u, 0u, 0x01u, NULL), 1u, "t20_e_enq");
+    u32 air1 = mc_radio_airtime_ms(t_node_b + NODE_OFF_RADIO, 16u);
+    u32 w1   = mc_txq_resend_window_ms(air1, 1u);
+    u32 w2   = mc_txq_resend_window_ms(air1, 2u);
+    t19_cur_ms = 1000u;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t19_cur_ms, NULL, &ops_nocad), 1u, "t20_e_tx0");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 1000u + w1 - 1u, NULL, &ops_nocad), 0u, "t20_e_w1_held");
+    t19_cur_ms = 1000u + w1;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t19_cur_ms, NULL, &ops_nocad), 1u, "t20_e_tx1");
+    CHECK_EQ(g_rptr_txq_len, 1u, "t20_e_q_after_r1");
+    t19_cur_ms = 1000u + w1 + w2;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t19_cur_ms, NULL, &ops_nocad), 1u, "t20_e_tx2");
+    CHECK_EQ(g_rptr_txq_len, 0u, "t20_e_done");
+    CHECK_EQ(t19_tx_cnt, 3u, "t20_e_3tx");
+    CHECK_EQ(rd_le32(t_node_b + NODE_OFF_FWD_COUNT), 1u, "t20_e_fwd_once");
+    clen = mc_repeater_cli(t_node_b, (const u8 *)"get max.resend", 14u, cli_out, sizeof(cli_out));
+    cli_out[clen] = 0;
+    CHECK(memcmp(cli_out, "> 2, resends 2/3 (66%)", 22u) == 0, "t20_e_ratio");
+
+    /* --- 20f: Non-invasive LBT gate, per-hop {120,240,360}ms recheck, 4s drop (never forced) --- */
+    mc_txq_init(t19_rptr_txq);
+    mc_txq_set_resend_busy_cb(t19_rptr_txq, t20_resend_busy_cb);
+    t19_tx_cnt = 0u;
+    t20_resend_busy_flag = 1u; t20_resend_busy_calls = 0u;
+    t20_cad_busy_flag = 0u;    t20_cad_calls = 0u;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PATH_LEN] = 1u; /* 1 % 3 = 1 -> 240ms recheck bucket */
+    t_pkt1[PKT_OFF_PATH + 0] = 0xDDu;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 12u);
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = 0x6Bu;
+    u32 air_f = mc_radio_airtime_ms(t_node_b + NODE_OFF_RADIO, 15u);
+    u32 wf1   = mc_txq_resend_window_ms(air_f, 1u);
+
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, 1000u, 0u, 0x05u, NULL), 1u, "t20_f_enq");
+    t19_cur_ms = 1000u;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 1000u, NULL, &ops_cad), 1u, "t20_f_tx0");
+    CHECK_EQ(t20_cad_calls, 1u, "t20_f_primary_uses_cad");
+    CHECK_EQ(t20_resend_busy_calls, 0u, "t20_f_primary_no_lbt");
+
+    /* At t_due, resend uses non-invasive resend_busy (NOT radio_cad) and backs off by 240ms */
+    u32 t_due = 1000u + wf1;
+    t20_cad_busy_flag = 1u;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t_due, NULL, &ops_cad), 0u, "t20_f_busy1");
+    CHECK_EQ(t20_resend_busy_calls, 1u, "t20_f_lbt_called");
+    CHECK_EQ(t20_cad_calls, 1u, "t20_f_no_cad_during_lbt");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t_due + 239u, NULL, &ops_cad), 0u, "t20_f_240_held");
+    CHECK_EQ(t20_resend_busy_calls, 1u, "t20_f_not_rechecked_early");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t_due + 240u, NULL, &ops_cad), 0u, "t20_f_240_recheck");
+    CHECK_EQ(t20_resend_busy_calls, 2u, "t20_f_rechecked_at_240");
+
+    /* Past 4000ms busy: final radio_cad check -> still busy -> resend DROPPED (never forced) */
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t_due + 4100u, NULL, &ops_cad), 0u, "t20_f_4s_drop");
+    CHECK_EQ(t20_cad_calls, 2u, "t20_f_final_cad_check");
+    CHECK_EQ(g_rptr_txq_len, 0u, "t20_f_dropped");
+    CHECK_EQ(t19_tx_cnt, 1u, "t20_f_never_forced");
+
+    /* Primary send (sending_attempts==0) preempts an already-due resend (sending_attempts>0) */
+    mc_txq_init(t19_rptr_txq);
+    t19_tx_cnt = 0u;
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, 1000u, 0u, 0x01u, NULL), 1u, "t20_f_pri_enq1");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 1000u, NULL, &ops_nocad), 1u, "t20_f_pri_tx1");
+    /* Queue a fresh primary GRP_TXT due at t=5000 while resend of t_pkt1 is already due earlier */
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    t_pkt2[PKT_OFF_HEADER] = (MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD;
+    wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, 8u);
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt2, NULL, 5000u, 0u, 0u, NULL), 1u, "t20_f_pri_enq2");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 5000u, NULL, &ops_nocad), 1u, "t20_f_pri_preempt");
+    CHECK_EQ((t19_tx_log[1][0] >> 2) & 0x0Fu, MC_PT_GRP_TXT, "t20_f_pri_primary_first");
+
+    /* --- 20g: Per-next-hop echo feedback (3 misses -> cap to 1 resend; echo restores 2) --- */
+    mc_txq_init(t19_rptr_txq);
+    t19_tx_cnt = 0u;
+    t_pkt1[PKT_OFF_PATH + 0] = 0xCCu;
+    u32 tm = 10000u;
+    for (u32 k = 0u; k < 3u; k++) {
+        t_pkt1[PKT_OFF_PAYLOAD + 1] = (u8)(0x10u + k);
+        CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, tm, 0u, 0x01u, NULL), 1u, "t20_g_enq");
+        CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, tm, NULL, &ops_nocad), 1u, "t20_g_p0");
+        tm += 5000u;
+        CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, tm, NULL, &ops_nocad), 1u, "t20_g_r1");
+        tm += 5000u;
+        CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, tm, NULL, &ops_nocad), 1u, "t20_g_r2");
+        CHECK_EQ(g_rptr_txq_len, 0u, "t20_g_empty");
+        tm += 1000u;
+    }
+    /* 4th packet to 0xCC must be capped to 1 resend (2 TXs total) */
+    t19_tx_cnt = 0u;
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = 0x20u;
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, tm, 0u, 0x01u, NULL), 1u, "t20_g_enq4");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, tm, NULL, &ops_nocad), 1u, "t20_g_p4");
+    tm += 5000u;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, tm, NULL, &ops_nocad), 1u, "t20_g_r4_1");
+    CHECK_EQ(g_rptr_txq_len, 0u, "t20_g_capped_at_1");
+    CHECK_EQ(t19_tx_cnt, 2u, "t20_g_2tx_only");
+
+    /* 5th packet: overhear downstream echo -> restores full 2 resends on 6th packet */
+    tm += 1000u;
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = 0x21u;
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, tm, 0u, 0x01u, NULL), 1u, "t20_g_enq5");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, tm, NULL, &ops_nocad), 1u, "t20_g_p5");
+    memcpy(t_pkt2, t_pkt1, sizeof(t_pkt1));
+    t_pkt2[PKT_OFF_PATH_LEN] = 0u;
+    CHECK_EQ(mc_txq_cancel_on_rx(t19_rptr_txq, t_node_b, t_pkt2, NULL), 2u, "t20_g_echo5");
+
+    tm += 1000u;
+    t19_tx_cnt = 0u;
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = 0x22u;
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, tm, 0u, 0x01u, NULL), 1u, "t20_g_enq6");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, tm, NULL, &ops_nocad), 1u, "t20_g_p6");
+    tm += 5000u;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, tm, NULL, &ops_nocad), 1u, "t20_g_r6_1");
+    CHECK_EQ(g_rptr_txq_len, 1u, "t20_g_restored_r2_queued");
+    tm += 5000u;
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, tm, NULL, &ops_nocad), 1u, "t20_g_r6_2");
+    CHECK_EQ(t19_tx_cnt, 3u, "t20_g_restored_3tx");
+
+    /* --- 20h: Pool-shedding skips redundant resend when free slots < MC_TXQ_SHED_FREE --- */
+    mc_txq_init(t19_rptr_txq);
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    t_pkt2[PKT_OFF_HEADER] = (MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD;
+    wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, 8u);
+    for (u32 k = 0u; k < 7u; k++) {
+        CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt2, NULL, 1000u, 5000u, 0u, NULL), 1u, "t20_h_fill");
+    }
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, 1000u, 0u, 0x01u, NULL), 1u, "t20_h_enq_dir");
+    CHECK_EQ(g_rptr_txq_len, 8u, "t20_h_full8");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 1000u, NULL, &ops_nocad), 1u, "t20_h_tx_ok");
+    CHECK_EQ(g_rptr_txq_len, 7u, "t20_h_resend_shed");
+
+    /* --- 20i: TRACE echo cancellation & terminal-hop NO_RETRY --- */
+    mc_txq_init(t19_rptr_txq);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_TRACE << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PATH_LEN] = 1u; /* 1 SNR recorded, 2 hops total -> non-terminal */
+    t_pkt1[PKT_OFF_PATH + 0] = 0x10u;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 11u); /* 9 header + 2 1-byte hops */
+    t_pkt1[PKT_OFF_PAYLOAD + 8] = 0u; /* sz = 0 (1-byte hop hashes) */
+    t_pkt1[PKT_OFF_PAYLOAD + 9] = 0x11u;
+    t_pkt1[PKT_OFF_PAYLOAD + 10] = 0x22u;
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, 1000u, 0u, 0x01u, NULL), 1u, "t20_i_tr_enq");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 1000u, NULL, &ops_nocad), 1u, "t20_i_tr_tx0");
+    CHECK_EQ(g_rptr_txq_len, 1u, "t20_i_tr_resend_q");
+    /* Downstream TRACE forward (path_len=2, same SNR prefix [0x10, 0x20]) cancels */
+    memcpy(t_pkt2, t_pkt1, sizeof(t_pkt1));
+    t_pkt2[PKT_OFF_PATH_LEN] = 2u;
+    t_pkt2[PKT_OFF_PATH + 1] = 0x20u;
+    CHECK_EQ(mc_txq_cancel_on_rx(t19_rptr_txq, t_node_b, t_pkt2, NULL), 1u, "t20_i_tr_cancel");
+    CHECK_EQ(g_rptr_txq_len, 0u, "t20_i_tr_cleared");
+    /* Terminal TRACE with MC_TXQ_FLAG_NO_RETRY (0x10) does NOT queue a resend */
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt2, NULL, 2000u, 0u, 0x11u, NULL), 1u, "t20_i_term_enq");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 2000u, NULL, &ops_nocad), 1u, "t20_i_term_tx0");
+    CHECK_EQ(g_rptr_txq_len, 0u, "t20_i_term_no_resend");
+
+    /* --- 20j: Final-hop TXT_MSG ACK-cancellable resend (max 1 resend, FIFO cancel) --- */
+    mc_txq_init(t19_rptr_txq);
+    t19_tx_cnt = 0u;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PATH_LEN] = 0u;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 12u);
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = 0x7Cu;
+    /* MC_TXQ_FLAG_FWD (0x01) | MC_TXQ_FLAG_FINAL_HOP (0x08) */
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, 1000u, 100u, 0x09u, NULL), 1u, "t20_j_enq");
+    /* ACK arriving BEFORE primary TX must NOT cancel the original forward */
+    CHECK_EQ(mc_txq_cancel_final_hop_ack(t19_rptr_txq, NULL), 0u, "t20_j_no_cancel_primary");
+    CHECK_EQ(g_rptr_txq_len, 1u, "t20_j_primary_kept");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 1100u, NULL, &ops_nocad), 1u, "t20_j_primary_tx");
+    CHECK_EQ(g_rptr_txq_len, 1u, "t20_j_resend_queued");
+    /* ACK arriving AFTER primary TX cancels the pending final-hop resend */
+    CHECK_EQ(mc_txq_cancel_final_hop_ack(t19_rptr_txq, NULL), 1u, "t20_j_ack_cancels");
+    CHECK_EQ(g_rptr_txq_len, 0u, "t20_j_cleared");
+
+    /* Without ACK, final-hop TXT_MSG gets strictly 1 resend (2 TXs total) even with max.resend=2 */
+    t19_tx_cnt = 0u;
+    CHECK_EQ(mc_txq_enqueue(t19_rptr_txq, t_node_b, t_pkt1, NULL, 5000u, 0u, 0x09u, NULL), 1u, "t20_j_enq2");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 5000u, NULL, &ops_nocad), 1u, "t20_j_p2");
+    CHECK_EQ(g_rptr_txq_len, 1u, "t20_j_r2_queued");
+    CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, 10000u, NULL, &ops_nocad), 1u, "t20_j_r2_tx");
+    CHECK_EQ(g_rptr_txq_len, 0u, "t20_j_max1_resend");
+    CHECK_EQ(t19_tx_cnt, 2u, "t20_j_2tx_total");
+
+    /* --- 20k: PR #3260 Flood ACK on DM retries (Companion & Repeater Admin) --- */
+    init_node(t_node_a, SEED_A, "Alice20", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Bob20",   MC_ADV_TYPE_CHAT);
+    wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1770020100u);
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770020100u);
+    g_comp_contact_cnt = 0u;
+    g_msgq_head = 0u; g_msgq_count = 0u;
+    mc_ack_table_init(0);
+
+    /* Bob has direct out_path [0x11, 0x22] to Alice */
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = CMD_ADD_UPDATE_CONTACT;
+    memcpy(cmd + 1, t_node_a + NODE_OFF_PUB_KEY, 32);
+    cmd[33] = MC_ADV_TYPE_CHAT;
+    cmd[35] = 2u; cmd[36] = 0x11u; cmd[37] = 0x22u;
+    memcpy(cmd + 100, "Alice20", 7);
+    CHECK_EQ(send_cmd(t_node_b, cmd, 132u), 4u, "t20_k_add_alice");
+
+    /* Build encrypted DIRECT DM from Alice to Bob (attempt=0 vs attempt=1) */
+    u8 secret_ab[32], dm_plain[32];
+    CHECK_EQ(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_b + NODE_OFF_PUB_KEY, secret_ab), 1u, "t20_k_ecdh");
+    wr_le32(dm_plain, 1770020110u);
+    dm_plain[4] = (u8)((MC_TXT_TYPE_PLAIN << 2) | 0u); /* attempt = 0 */
+    memcpy(dm_plain + 5, "Ping0", 6);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_b[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    u32 enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, dm_plain, 10u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
+
+    CHECK(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2) > 0u, "t20_k_rx_att0");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (MC_PT_ACK << 2) | MC_ROUTE_DIRECT, "t20_k_att0_direct_ack");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 2u, "t20_k_att0_path2");
+
+    /* Retry attempt = 1 -> Bob replies with FLOOD ACK */
+    dm_plain[4] = (u8)((MC_TXT_TYPE_PLAIN << 2) | 1u);
+    enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, dm_plain, 10u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
+    CHECK(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2) > 0u, "t20_k_rx_att1");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t20_k_att1_flood_ack");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t20_k_att1_flood_plen0");
+
+    /* Repeater admin PR #3260: direct CLI TXT_MSG attempt=0 -> DIRECT ACK; attempt=1 -> FLOOD ACK */
+    init_node(t_node_b, SEED_B, "Rptr20", MC_ADV_TYPE_REPEATER);
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770020200u);
+    g_rptr_admin_cnt = 0u;
+    mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 1770020100u);
+    wr_le32(dm_plain, 1770020210u);
+    dm_plain[4] = (u8)((MC_TXT_TYPE_PLAIN << 2) | 0u);
+    memcpy(dm_plain + 5, "ver", 4);
+    enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, dm_plain, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "t20_k_rptr_att0");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (MC_PT_ACK << 2) | MC_ROUTE_DIRECT, "t20_k_rptr_att0_dir");
+
+    wr_le32(dm_plain, 1770020211u);
+    dm_plain[4] = (u8)((MC_TXT_TYPE_PLAIN << 2) | 1u);
+    enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, dm_plain, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "t20_k_rptr_att1");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (MC_PT_ACK << 2) | MC_ROUTE_FLOOD, "t20_k_rptr_att1_flood");
+
+    /* --- 20l: Refined PR #2569 (10s path stickiness + 3x staggered flood ACK) --- */
+    init_node(t_node_b, SEED_B, "Bob20", MC_ADV_TYPE_CHAT);
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770021000u);
+    g_comp_contact_cnt = 0u;
+    mc_ack_table_init(0);
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = CMD_ADD_UPDATE_CONTACT;
+    memcpy(cmd + 1, t_node_a + NODE_OFF_PUB_KEY, 32);
+    cmd[33] = MC_ADV_TYPE_CHAT;
+    cmd[35] = OUT_PATH_UNKNOWN;
+    memcpy(cmd + 100, "Alice20", 7);
+    CHECK_EQ(send_cmd(t_node_b, cmd, 132u), 4u, "t20_l_add_alice");
+
+    /* Build MC_PT_PATH #1 with path [0x11] at rtc = 1770021000 -> accepted */
+    u8 pbuf[32];
+    pbuf[0] = 1u; pbuf[1] = 0x11u; pbuf[2] = 0xFFu; wr_le32(pbuf + 3, 1u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_PATH << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_b[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, pbuf, 7u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 36u, "t20_l_path1_ok");
+    CHECK_EQ(g_comp_contacts[66], 1u, "t20_l_p1_len");
+    CHECK_EQ(g_comp_contacts[68], 0x11u, "t20_l_p1_hop");
+
+    /* 5s later (<10s), multipath MC_PT_PATH #2 [0x22, 0x33] with embedded ACK:
+     * path stays locked to [0x11], embedded ACK is STILL delivered! */
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770021005u);
+    mc_ack_table_add(0, 0xCAFEBABEu, 4000u, t_node_a + NODE_OFF_PUB_KEY);
+    pbuf[0] = 2u; pbuf[1] = 0x22u; pbuf[2] = 0x33u; pbuf[3] = MC_PT_ACK;
+    wr_le32(pbuf + 4, 0xCAFEBABEu);
+    enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, pbuf, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 12u, "t20_l_p2_ack_still_ok");
+    CHECK_EQ(t_push[3], PUSH_CODE_SEND_CONFIRMED, "t20_l_p2_push_ack");
+    CHECK_EQ(g_comp_contacts[66], 1u, "t20_l_p2_locked_len");
+    CHECK_EQ(g_comp_contacts[68], 0x11u, "t20_l_p2_locked_hop");
+
+    /* 11s after PATH #1 (>=10s), MC_PT_PATH #3 [0x44] IS accepted */
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770021011u);
+    pbuf[0] = 1u; pbuf[1] = 0x44u; pbuf[2] = 0xFFu; wr_le32(pbuf + 3, 2u);
+    enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2, pbuf, 7u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 36u, "t20_l_path3_ok");
+    CHECK_EQ(g_comp_contacts[68], 0x44u, "t20_l_p3_updated");
+
+    /* 3x staggered flood ACK (200 / 800 / 2000 ms) when multi_acks=1; 1x when multi_acks=0 */
+    mc_comp_txq_init(g_comp_txq);
+    t19_tx_cnt = 0u;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_FLOOD;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 4u);
+    wr_le32(t_pkt1 + PKT_OFF_PAYLOAD, 0xDEADBEEFu);
+    CHECK_EQ(mc_comp_txq_push_ack(g_comp_txq, t_pkt1, 1000u, 200u, 0u), 1u, "t20_l_fack_m0_1x");
+    t19_cur_ms = 1200u;
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_b, 1200u, NULL, &ops_nocad, NULL), 1u, "t20_l_fack_m0_tx");
+
+    mc_comp_txq_init(g_comp_txq);
+    t19_tx_cnt = 0u;
+    CHECK_EQ(mc_comp_txq_push_ack(g_comp_txq, t_pkt1, 2000u, 200u, 1u), 3u, "t20_l_fack_m1_3x");
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_b, 2199u, NULL, &ops_nocad, NULL), 0u, "t20_l_fack_t0_held");
+    t19_cur_ms = 2200u;
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_b, 2200u, NULL, &ops_nocad, NULL), 1u, "t20_l_fack_t1_200");
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_b, 2799u, NULL, &ops_nocad, NULL), 0u, "t20_l_fack_t2_held");
+    t19_cur_ms = 2800u;
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_b, 2800u, NULL, &ops_nocad, NULL), 1u, "t20_l_fack_t2_800");
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_b, 3999u, NULL, &ops_nocad, NULL), 0u, "t20_l_fack_t3_held");
+    t19_cur_ms = 4000u;
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_b, 4000u, NULL, &ops_nocad, NULL), 1u, "t20_l_fack_t3_2000");
+    CHECK_EQ(t19_tx_cnt, 3u, "t20_l_fack_3tx");
+    CHECK_EQ(t19_tx_times[1] - t19_tx_times[0], 600u,  "t20_l_fack_gap1_600");
+    CHECK_EQ(t19_tx_times[2] - t19_tx_times[0], 1800u, "t20_l_fack_gap2_1800");
+
+    mc_comp_txq_init(g_comp_txq);
+    mc_txq_init(t19_rptr_txq);
+    t_pass("direct_resend_2670_retry_ack_3260_stickiness_2569");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -3045,6 +3845,8 @@ int test_main(void) {
     test_16_mesh_lora_fwpull_end_to_end();
     test_17_security_regressions();
     test_18_companion_admission_and_backpressure();
+    test_19_upstream_dm_ack_parity();
+    test_20_direct_resend_and_ack_reliability();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

@@ -39,6 +39,7 @@ void mc_cli_prefs_ensure_init(void) {
     g_cli_prefs.fem_rxgain            = 1u;
     g_cli_prefs.tx_delay_x1000        = 500u;
     g_cli_prefs.direct_tx_delay_x1000 = 300u;
+    g_cli_prefs.max_resend_attempts   = 2u;
     g_cli_prefs.af_x1000              = 1000u; /* 50.0% dutycycle */
     g_cli_prefs.batt_cutoff_mv        = BATT_CUTOFF_DEFAULT_MV;
     g_cli_prefs.batt_resume_mv        = BATT_RESUME_DEFAULT_MV;
@@ -677,6 +678,36 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
         u32 v = 0u;
         (void)mc_cli_parse_u32(cmd + pfx, len - pfx, &v);
         cp->multi_acks = (v > 0u) ? 1u : 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+
+    /* get/set max.resend (0..3, PR #2670 direct-route repeated sending) */
+    if (mc_str_eq(cmd, len, "get max.resend")) {
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, cp->max_resend_attempts);
+        if (cp->max_resend_attempts != 0u) {
+            u32 sent = g_node_stats.sent_direct;
+            u32 res  = g_node_stats.resent_direct;
+            u32 pct  = (sent > 0u) ? mc_udiv32(res * 100u, sent) : 0u;
+            mc_buf_puts(resp, cap, &pos, ", resends ");
+            mc_buf_put_u32(resp, cap, &pos, res);
+            mc_buf_putc(resp, cap, &pos, '/');
+            mc_buf_put_u32(resp, cap, &pos, sent);
+            mc_buf_puts(resp, cap, &pos, " (");
+            mc_buf_put_u32(resp, cap, &pos, pct);
+            mc_buf_puts(resp, cap, &pos, "%)");
+        }
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set max.resend ")) != 0u) {
+        u32 v = 0u;
+        if (!mc_cli_parse_u32(cmd + pfx, len - pfx, &v) || v > 3u) {
+            mc_buf_puts(resp, cap, &pos, "ERROR: max.resend must be 0-3");
+            return pos;
+        }
+        cp->max_resend_attempts = (u8)v;
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }

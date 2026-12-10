@@ -397,6 +397,24 @@ i32 lr2021_get_rssi_inst(void) {
     return -(i32)raw[0];
 }
 
+/* Non-invasive LBT check for DIRECT resends (PR #2670): stays in continuous RX. */
+u32 lr2021_channel_active(i16 noise_floor_dbm) {
+    if (!lr_initialized) return 0u;
+    u32 irq = lr_irq_status();
+    if ((irq & LR_IRQ_HEADER_VALID) != 0u) {
+        return 1u;
+    }
+    if ((irq & LR_IRQ_PREAMBLE_DET) != 0u) {
+        (void)lr_clear_irq(LR_IRQ_PREAMBLE_DET);
+        return 1u;
+    }
+    i32 rssi = lr2021_get_rssi_inst();
+    if (rssi < 0 && rssi >= (i32)noise_floor_dbm + 12) {
+        return 1u;
+    }
+    return 0u;
+}
+
 u32 lr2021_sleep(void) {
     (void)lr_standby();
     (void)lr_clear_irq(0xFFFFFFFFu);

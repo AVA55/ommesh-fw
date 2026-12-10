@@ -16,6 +16,9 @@ void mc_stats_reset(NodeState *node) {
     i16 nf = g_node_stats.noise_floor;
     memset(&g_node_stats, 0, sizeof(g_node_stats));
     g_node_stats.noise_floor = nf;
+    if (node) {
+        mc_ack_dedup_reset(node);
+    }
 }
 
 void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms) {
@@ -128,7 +131,150 @@ static void update_neighbor(NodeState *node, const Packet *pkt) {
     mc_mesh_upsert_neighbor(node, &pkt->payload[0], pkt->snr, pkt->rssi, adv_flags);
 }
 
+void mc_mesh_dedup_hash(const Packet *pkt, u8 *hash8) {
+    u8 ptype = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+    if (ptype == MC_PT_MULTIPART && pkt->payload_len >= 5u &&
+        (pkt->payload[0] & 0x0Fu) == MC_PT_ACK) {
+        Packet inner;
+        inner.header = (u8)((MC_PT_ACK << MC_PH_TYPE_SHIFT) | (pkt->header & MC_PH_ROUTE_MASK));
+        inner.path_len = 0u;
+        inner.payload_len = (u16)(pkt->payload_len - 1u);
+        memcpy(inner.payload, pkt->payload + 1u, inner.payload_len);
+        mc_packet_hash(&inner, hash8);
+        return;
+    }
+    mc_packet_hash(pkt, hash8);
+}
+
+/* ============================================================================
+ * Dedicated 64-Entry ACK Deduplication Table (PR #2670)
+ * Keyed on up to the first 5 bytes of the ACK payload: ack_crc[4] + extended
+ * attempt byte (the random 6th byte is intentionally ignored). Multi-ACK and
+ * ACK resend traffic never evicts flood hashes from NodeState.seen.
+ * Supports up to 3 independent NodeState owners for multi-node tests while
+ * keeping NodeState ABI offsets untouched.
+ * ============================================================================ */
+#define MC_ACK_DEDUP_CAP     64u
+#define MC_ACK_DEDUP_KEY_LEN 5u
+#define MC_ACK_DEDUP_OWNERS  3u
+
+typedef struct {
+    uintptr_t owner;
+    u32       lru_tick;
+    u32       last_seen_count;
+    u32       next_idx;
+    u8        keys[MC_ACK_DEDUP_CAP][MC_ACK_DEDUP_KEY_LEN];
+    u8        lens[MC_ACK_DEDUP_CAP];
+} McAckDedupTbl;
+
+static McAckDedupTbl g_ack_dedup[MC_ACK_DEDUP_OWNERS];
+static u32           g_ack_dedup_tick;
+
+static u32 ack_extract_key(const Packet *pkt, u8 *key5, u8 *out_len) {
+    if (!pkt) return 0u;
+    u8 ptype = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+    const u8 *src = NULL;
+    u32 slen = 0u;
+    if (ptype == MC_PT_ACK) {
+        if (pkt->payload_len == 0u) return 0u;
+        src  = pkt->payload;
+        slen = pkt->payload_len;
+    } else if (ptype == MC_PT_MULTIPART && pkt->payload_len >= 5u &&
+               (pkt->payload[0] & 0x0Fu) == MC_PT_ACK) {
+        src  = pkt->payload + 1u;
+        slen = (u32)pkt->payload_len - 1u;
+    } else {
+        return 0u;
+    }
+    u8 klen = (slen < MC_ACK_DEDUP_KEY_LEN) ? (u8)slen : (u8)MC_ACK_DEDUP_KEY_LEN;
+    memcpy(key5, src, klen);
+    *out_len = klen;
+    return 1u;
+}
+
+static McAckDedupTbl *ack_dedup_get(const NodeState *node, u32 create) {
+    uintptr_t id = (uintptr_t)node;
+    McAckDedupTbl *free_slot = NULL;
+    McAckDedupTbl *lru_slot  = &g_ack_dedup[0];
+    for (u32 i = 0u; i < MC_ACK_DEDUP_OWNERS; i++) {
+        if (g_ack_dedup[i].owner == id) {
+            g_ack_dedup[i].lru_tick = ++g_ack_dedup_tick;
+            if (node && node->seen.count == 0u && g_ack_dedup[i].last_seen_count > 0u) {
+                memset(g_ack_dedup[i].keys, 0, sizeof(g_ack_dedup[i].keys));
+                memset(g_ack_dedup[i].lens, 0, sizeof(g_ack_dedup[i].lens));
+                g_ack_dedup[i].next_idx = 0u;
+                g_ack_dedup[i].last_seen_count = 0u;
+            }
+            return &g_ack_dedup[i];
+        }
+        if (g_ack_dedup[i].owner == 0u && !free_slot) {
+            free_slot = &g_ack_dedup[i];
+        }
+        if (g_ack_dedup[i].lru_tick < lru_slot->lru_tick) {
+            lru_slot = &g_ack_dedup[i];
+        }
+    }
+    if (!create) return NULL;
+    McAckDedupTbl *slot = free_slot ? free_slot : lru_slot;
+    memset(slot, 0, sizeof(*slot));
+    slot->owner    = id;
+    slot->lru_tick = ++g_ack_dedup_tick;
+    return slot;
+}
+
+void mc_ack_dedup_reset(const NodeState *node) {
+    if (!node) {
+        memset(g_ack_dedup, 0, sizeof(g_ack_dedup));
+        return;
+    }
+    McAckDedupTbl *tbl = ack_dedup_get(node, 0u);
+    if (tbl) {
+        memset(tbl->keys, 0, sizeof(tbl->keys));
+        memset(tbl->lens, 0, sizeof(tbl->lens));
+        tbl->next_idx        = 0u;
+        tbl->last_seen_count = 0u;
+    }
+}
+
+u32 mc_ack_dedup_check_add(const NodeState *node, const Packet *pkt) {
+    u8 key[MC_ACK_DEDUP_KEY_LEN];
+    u8 klen = 0u;
+    if (!node || !ack_extract_key(pkt, key, &klen)) return 0u;
+    McAckDedupTbl *tbl = ack_dedup_get(node, 1u);
+    tbl->last_seen_count = node->seen.count;
+
+    for (u32 i = 0u; i < MC_ACK_DEDUP_CAP; i++) {
+        if (tbl->lens[i] == klen && memcmp(tbl->keys[i], key, klen) == 0) {
+            return 1u;
+        }
+    }
+
+    u32 idx = tbl->next_idx;
+    if (idx >= MC_ACK_DEDUP_CAP) idx = 0u;
+    memset(tbl->keys[idx], 0, MC_ACK_DEDUP_KEY_LEN);
+    memcpy(tbl->keys[idx], key, klen);
+    tbl->lens[idx] = klen;
+    tbl->next_idx  = (idx + 1u) & (MC_ACK_DEDUP_CAP - 1u);
+    return 0u;
+}
+
+void mc_ack_dedup_remove(const NodeState *node, const Packet *pkt) {
+    u8 key[MC_ACK_DEDUP_KEY_LEN];
+    u8 klen = 0u;
+    if (!node || !ack_extract_key(pkt, key, &klen)) return;
+    McAckDedupTbl *tbl = ack_dedup_get(node, 0u);
+    if (!tbl) return;
+    for (u32 i = 0u; i < MC_ACK_DEDUP_CAP; i++) {
+        if (tbl->lens[i] == klen && memcmp(tbl->keys[i], key, klen) == 0) {
+            tbl->lens[i] = 0u;
+        }
+    }
+}
+
 u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
+    if (node->rx_count == 0u) {
+        mc_ack_dedup_reset(node);
+    }
     node->rx_count++;
 
     u8 hdr   = pkt->header;
@@ -149,14 +295,22 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
         }
     }
 
-    u8 hash8[MC_MAX_HASH_SIZE];
-    mc_packet_hash(pkt, hash8);
-    u32 seen_cap = node->seen_size;
-    if (seen_cap == 0u) seen_cap = g_rptr_seen_size;
-    if (seen_cap < RPTR_SEEN_MIN || seen_cap > RPTR_SEEN_MAX) {
-        seen_cap = RPTR_SEEN_MIN;
+    u32 is_dup = 0u;
+    if ((ptype == MC_PT_ACK && pkt->payload_len > 0u) ||
+        (ptype == MC_PT_MULTIPART && pkt->payload_len >= 5u &&
+         (pkt->payload[0] & 0x0Fu) == MC_PT_ACK)) {
+        is_dup = mc_ack_dedup_check_add(node, pkt);
+    } else {
+        u8 hash8[MC_MAX_HASH_SIZE];
+        mc_mesh_dedup_hash(pkt, hash8);
+        u32 seen_cap = node->seen_size;
+        if (seen_cap == 0u) seen_cap = g_rptr_seen_size;
+        if (seen_cap < RPTR_SEEN_MIN || seen_cap > RPTR_SEEN_MAX) {
+            seen_cap = RPTR_SEEN_MIN;
+        }
+        is_dup = mc_seen_check_add_cap(&node->seen, hash8, seen_cap);
     }
-    if (mc_seen_check_add_cap(&node->seen, hash8, seen_cap)) {
+    if (is_dup) {
         node->dup_drop_count++;
         if (is_direct) {
             g_node_stats.direct_dups++;
@@ -218,6 +372,10 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
             return ROUTE_DROP;
         }
         if ((node->flags & 1u) == 0u) {
+            return ROUTE_DROP;
+        }
+        if (ptype == MC_PT_MULTIPART &&
+            (pkt->payload_len < 5u || (pkt->payload[0] & 0x0Fu) != MC_PT_ACK)) {
             return ROUTE_DROP;
         }
 

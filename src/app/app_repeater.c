@@ -467,6 +467,15 @@ static u32 rep_tx_cad_cb(void) {
     return rep_radio_cad();
 }
 
+static u32 rep_tx_resend_busy_cb(void) {
+    i16 nf = mc_stats_get_noise_floor();
+#if defined(ARCH_RV32)
+    return lr2021_channel_active(nf);
+#else
+    return sx1262_channel_active(nf);
+#endif
+}
+
 static u32 rep_tx_send_cb(const u8 *buf, u32 len) {
     return rep_radio_tx(buf, len);
 }
@@ -1370,13 +1379,30 @@ static void rep_poll_radio_rx(u32 now_ms) {
     if (mc_region_filter_check(g_rtbl, &g_pkt) == 0u) return;
 #endif
 
+    /* PR #2670: check for downstream echo to cancel queued DIRECT/TRACE resend
+     * BEFORE mc_mesh_route_rx() drops duplicates via seen/ack_dedup tables. */
+    if (mc_txq_cancel_on_rx(&g_txq, &g_node_state, &g_pkt, rep_tx_log_cb) == 2u) {
+        return;
+    }
+
     u8 rx_hash8[MC_MAX_HASH_SIZE];
-    mc_packet_hash(&g_pkt, rx_hash8);
+    mc_mesh_dedup_hash(&g_pkt, rx_hash8);
     u8 orig_plen = g_pkt.path_len;
     u32 route_act = mc_mesh_route_rx(&g_node_state, &g_pkt);
     if (route_act == ROUTE_DROP) return;
     u8 fwd_plen = g_pkt.path_len;
     g_pkt.path_len = orig_plen;
+
+    /* PR #2670: first-seen ACK heard straight from destination (0-hop flood/direct)
+     * or returning through us as direct next hop cancels oldest final-hop resend. */
+    {
+        u8 rx_pt = (u8)((g_pkt.header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+        if (rx_pt == MC_PT_ACK && g_pkt.payload_len >= 4u) {
+            if ((orig_plen & MC_PATH_HASH_COUNT_MASK) == 0u || route_act == ROUTE_FORWARD_DIRECT) {
+                mc_txq_cancel_final_hop_ack(&g_txq, rep_tx_log_cb);
+            }
+        }
+    }
 
     /* 1. Signed Network Time Sync */
     mc_timesync_rx_packet(&g_node_state, &g_pkt);
@@ -1413,12 +1439,15 @@ static void rep_poll_radio_rx(u32 now_ms) {
     g_ack_pkt.payload_len = 0u;
     if (mc_repeater_rx_admin_pkt(&g_node_state, &g_pkt, &g_reply_pkt, &g_ack_pkt) != 0u) {
         if (g_ack_pkt.payload_len != 0u) {
-#if defined(ARCH_ARM)
-            hal_delay_ms(200u);
-#else
-            if (g_esp_sim_flash_ptr == 0u) hal_delay_ms(200u);
-#endif
-            rep_tx_packet_raw(&g_ack_pkt, 1u, 1u);
+            u8 aq_flags = (u8)(MC_TXQ_FLAG_CHECK_DUTY | MC_TXQ_FLAG_CHECK_CAD);
+            u8 ar = g_ack_pkt.header & MC_PH_ROUTE_MASK;
+            if (ar == MC_ROUTE_DIRECT || ar == MC_ROUTE_TRANSPORT_DIRECT) {
+                mc_txq_enqueue_direct_ack(&g_txq, &g_node_state, &g_ack_pkt, NULL,
+                                          now_ms, 200u, aq_flags, rep_tx_log_cb);
+            } else {
+                mc_txq_enqueue(&g_txq, &g_node_state, &g_ack_pkt, NULL,
+                               now_ms, 200u, aq_flags, rep_tx_log_cb);
+            }
             g_ack_pkt.payload_len = 0u;
         }
         if (g_reply_pkt.payload_len != 0u) {
@@ -1481,7 +1510,32 @@ static void rep_poll_radio_rx(u32 now_ms) {
 #endif
         u32 delay_ms = mc_txq_calc_delay_ms(&g_node_state, &g_pkt, route_act, raw_len + 4u);
         u8 qflags = (u8)(MC_TXQ_FLAG_FWD | MC_TXQ_FLAG_CHECK_DUTY | MC_TXQ_FLAG_CHECK_CAD);
-        mc_txq_enqueue(&g_txq, &g_node_state, &g_pkt, rx_hash8, now_ms, delay_ms, qflags, rep_tx_log_cb);
+        u8 fwd_pt = (u8)((g_pkt.header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+        if (route_act == ROUTE_FORWARD_DIRECT) {
+            /* PR #2670: final relay hop of TXT_MSG gets 1 ACK-cancellable resend */
+            if (fwd_pt == MC_PT_TXT_MSG &&
+                (orig_plen & MC_PATH_HASH_COUNT_MASK) == 1u &&
+                (fwd_plen & MC_PATH_HASH_COUNT_MASK) == 0u) {
+                qflags |= MC_TXQ_FLAG_FINAL_HOP;
+            }
+        } else if (route_act == ROUTE_FORWARD_TRACE) {
+            /* PR #2670: terminal TRACE forward sends once via normal gate, no retry */
+            if (g_pkt.payload_len >= 9u) {
+                u32 sz = (u32)(g_pkt.payload[8] & 3u);
+                u32 avail = (u32)g_pkt.payload_len - 9u;
+                if (((u32)fwd_plen << sz) >= avail) {
+                    qflags |= MC_TXQ_FLAG_NO_RETRY;
+                }
+            }
+        }
+        if (route_act == ROUTE_FORWARD_DIRECT &&
+            (fwd_pt == MC_PT_ACK || fwd_pt == MC_PT_MULTIPART)) {
+            mc_txq_enqueue_direct_ack(&g_txq, &g_node_state, &g_pkt, rx_hash8,
+                                      now_ms, delay_ms, qflags, rep_tx_log_cb);
+        } else {
+            mc_txq_enqueue(&g_txq, &g_node_state, &g_pkt, rx_hash8,
+                           now_ms, delay_ms, qflags, rep_tx_log_cb);
+        }
         if (delay_ms == 0u) {
             mc_txq_poll(&g_txq, &g_node_state, now_ms, g_duty_st, &g_rep_tx_ops);
         }
@@ -1647,6 +1701,7 @@ static void rep_boot_init(void) {
     mc_cli_prefs_ensure_init();
     g_cli_prefs.rx_boosted_gain = (g_node_state.radio.flags & 0x01u) ? 1u : 0u;
     mc_txq_init(&g_txq);
+    mc_txq_set_resend_busy_cb(&g_txq, rep_tx_resend_busy_cb);
     memset(&g_persist_retry, 0, sizeof(g_persist_retry));
 
     rep_strlcpy(g_node_state.node_name, "ommesh-fw", sizeof(g_node_state.node_name));
@@ -1831,6 +1886,7 @@ static void rep_boot_init(void) {
     mc_cli_prefs_ensure_init();
     g_cli_prefs.rx_boosted_gain = (g_node_state.radio.flags & 0x01u) ? 1u : 0u;
     mc_txq_init(&g_txq);
+    mc_txq_set_resend_busy_cb(&g_txq, rep_tx_resend_busy_cb);
     memset(&g_persist_retry, 0, sizeof(g_persist_retry));
 #if defined(ARCH_RV32)
     g_last_adv_ms = hal_millis();
@@ -2207,7 +2263,10 @@ void app_main(void) {
             rep_send_advert(is_zh);
         }
         if (g_rptr_screen_dirty != 0u) rep_refresh_ui(now_ms);
-        if (g_ota_apply_len != 0u) _app_apply_ota_if_ready();
+        if (g_ota_apply_len != 0u) {
+            rep_refresh_ui(now_ms);
+            _app_apply_ota_if_ready();
+        }
         if (g_node_state.flags & 0x0800u) {
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~0x0800u);
             u32 fbase = mc_rd_le32(board_config + BCFG_FLASH_ADDR);

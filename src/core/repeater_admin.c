@@ -289,7 +289,8 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
     }
     if (!acl) return 0u;
 
-    u8 txt_type = (u8)(plain[4] >> 2);
+    u8  txt_type = (u8)(plain[4] >> 2);
+    u32 is_retry = ((plain[4] & 3u) != 0u) ? 1u : 0u;
     if (txt_type > MC_TXT_TYPE_CLI_COMMAND || txt_type == MC_TXT_TYPE_SIGNED_PLAIN) {
         return 0u;
     }
@@ -316,7 +317,8 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
         mc_sha256_final(sha_ctx, digest);
 
         u8 a_plen = 0u;
-        u8 a_route = direct_or_flood_route(pkt, &a_plen);
+        /* PR #3260: flood ACK on retried DM (attempt > 0) to survive broken reverse paths */
+        u8 a_route = is_retry ? MC_ROUTE_FLOOD : direct_or_flood_route(pkt, &a_plen);
         memset(out_ack_pkt, 0, PKT_OFF_PATH);
         out_ack_pkt->header      = (u8)((MC_PT_ACK << MC_PH_TYPE_SHIFT) | a_route);
         out_ack_pkt->path_len    = a_plen;

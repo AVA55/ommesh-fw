@@ -695,6 +695,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         slot->type         = in[33];
         slot->flags        = in[34];
         slot->out_path_len = in[35];
+        slot->out_path_ts  = 0u;
         if (plen >= 100u) memcpy(slot->out_path, in + 36u, 64u);
         if (plen >= 132u) {
             memcpy(slot->name, in + 100u, 31u);
@@ -791,6 +792,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         for (u32 i = 0; i < cnt; i++) {
             if (memcmp(g_comp_contacts[i].pub_key, in + 1u, 32u) == 0) {
                 g_comp_contacts[i].out_path_len = OUT_PATH_UNKNOWN;
+                g_comp_contacts[i].out_path_ts  = 0u;
                 g_comp_contacts_dirty = 1u;
                 break;
             }
@@ -923,6 +925,11 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen >= 3u) g_comp_telem_modes = in[2];
         if (plen >= 4u) g_comp_loc_policy  = in[3];
         if (plen >= 5u) g_comp_multi_acks  = in[4] & 1u;
+        if (plen >= 6u) {
+            mc_cli_prefs_ensure_init();
+            g_cli_prefs.max_resend_attempts = (in[5] <= 3u) ? in[5] : 3u;
+            g_cli_prefs.prefs_dirty = 1u;
+        }
         return finish_ok(out_frame, &w);
 
     case CMD_GET_STATS: {

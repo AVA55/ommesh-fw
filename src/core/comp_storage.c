@@ -200,6 +200,9 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         } else if ((v = match_pfx(p, "multi_acks=")) != 0) {
             u32 ma = parse_scaled(v, 1u);
             if (ma <= 1u) cp->multi_acks = (u8)ma;
+        } else if ((v = match_pfx(p, "max_resend=")) != 0) {
+            u32 mr = parse_scaled(v, 1u);
+            cp->max_resend_attempts = (mr <= 3u) ? (u8)mr : 3u;
         } else if ((v = match_pfx(p, "gps_interval=")) != 0) {
             u32 gi = parse_scaled(v, 1u);
             if (gi >= 1u && gi <= 168u) cp->gps_interval_h = (u8)gi;
@@ -930,6 +933,7 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_puts(scratch_4k, cap, &pos, "af="); mc_cli_put_fixed(scratch_4k, cap, &pos, cp->af_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "agc_reset_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->agc_reset_s); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "multi_acks="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->multi_acks); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "max_resend="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->max_resend_attempts); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "gps_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->gps_interval_h); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "led="); mc_buf_put_u32(scratch_4k, cap, &pos, (node->flags & NODE_FLAG_LED_OFF) ? 0u : 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "ui_show_clock="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_ui_show_clock ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');

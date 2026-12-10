@@ -328,6 +328,9 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
             } else if ((v = match_pfx(cur, "multi_acks=")) != NULL) {
                 u32 ma = parse_scaled(v, 1u);
                 if (ma <= 1u) cp->multi_acks = (u8)ma;
+            } else if ((v = match_pfx(cur, "max_resend=")) != NULL) {
+                u32 mr = parse_scaled(v, 1u);
+                cp->max_resend_attempts = (mr <= 3u) ? (u8)mr : 3u;
             } else if ((v = match_pfx(cur, "dyncr=")) != NULL) {
                 cp->dyncr = parse_scaled(v, 1u) ? 1u : 0u;
             } else if ((v = match_pfx(cur, "room=")) != NULL) {
@@ -643,6 +646,7 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     kv_fixed(scratch_4k, cap, &pos, "direct_txdelay", cp->direct_tx_delay_x1000, 1000u);
     kv_u32(scratch_4k, cap, &pos, "agc_reset_interval", cp->agc_reset_s);
     kv_u32(scratch_4k, cap, &pos, "multi_acks", cp->multi_acks);
+    kv_u32(scratch_4k, cap, &pos, "max_resend", cp->max_resend_attempts);
     kv_u32(scratch_4k, cap, &pos, "dyncr", cp->dyncr);
     kv_u32(scratch_4k, cap, &pos, "room", cp->hosted_room);
     kv_u32(scratch_4k, cap, &pos, "buzzer_quiet", cp->buzzer_quiet);
