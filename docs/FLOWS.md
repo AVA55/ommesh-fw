@@ -208,3 +208,15 @@ Serial/Net Bridge:       proto/bridge_net.S (mc_bridge_*)
 | Check struct offsets or magic constants | `python tools/symbol_index.py --const <pattern>` |
 | Inspect a specific companion command (`0x..`) | `python tools/symbol_index.py --outline mc_companion_handle_frame --arch <isa>` |
 | Verify fix quickly before full matrix | `python tools/verify_all.py --only-qemu --suite <suite>` or `--only-build --board <board>` |
+
+### Last CPU fault (wired serial only)
+After a supported CPU fault the app attempts a soft reset and prints the **last retained**
+record at startup. If USB was not listening, send `$OMMESH,FAULT` plus a newline on the
+physical serial port to read it; `$OMMESH,CLEARFAULT` explicitly clears it. These are not
+remote radio commands. A new fault replaces the old record. Retention is best effort in
+ordinary RAM, not persistent logging; power loss or a bootloader can invalidate it. ARM
+PC/LR are zero if a stacked frame is unavailable. Xtensa double exceptions are not covered.
+
+Maintainer checks: `sh tools/test_fault_marker.sh` exercises valid synthetic records; after a
+normal release build, run `python3 tools/check_fault_images.py dist/*-companion.elf dist/*-repeater.elf`
+to check the actual vectors, boot reporter and memory placement (without simulating faults).
