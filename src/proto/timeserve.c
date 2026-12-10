@@ -374,7 +374,8 @@ u32 mc_timeserve_poll(NodeState *node, Packet *out_pkt) {
     if (start_fn(g_tserve.bnonce, g_tserve.server)) {
         g_tserve.beacon_st = 2;
         g_tserve.asked_ms = now;
-    } else if (g_tserve.beacon_st == 0) {
+    } else {
+        g_tserve.beacon_st = 0;                   /* manual flag must not stick */
         g_tserve.next_ms = now + TSRV_RETRY_MS;
     }
     return 0;

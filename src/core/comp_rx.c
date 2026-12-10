@@ -672,6 +672,9 @@ void mc_companion_upsert_advert(NodeState *node, const Packet *pkt) {
             break;
         }
     }
+    /* Replay guard: an existing contact only accepts newer signed adverts */
+    u32 adv_ts = mc_rd_le32(pay + 32u);
+    if (slot && adv_ts <= slot->last_advert_ts) return;
     if (!slot) {
         if (cnt >= COMP_MAX_CONTACTS) return;
         slot = &g_comp_contacts[cnt];
@@ -684,7 +687,7 @@ void mc_companion_upsert_advert(NodeState *node, const Packet *pkt) {
     u8 flags = pay[100];
     if (mc_timesync_learn_pub) mc_timesync_learn_pub(pay, flags & 0x0Fu);
 
-    slot->last_advert_ts = mc_rd_le32(pay + 32u);
+    slot->last_advert_ts = adv_ts;
     slot->lastmod        = node->rtc_sec;
     slot->type           = flags & 0x0Fu;
     g_comp_contacts_dirty = 1u;

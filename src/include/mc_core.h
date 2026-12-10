@@ -53,6 +53,7 @@ _Static_assert(offsetof(Packet, tc1)         == PKT_OFF_TC1,         "PKT_OFF_TC
 _Static_assert(offsetof(Packet, payload_len) == PKT_OFF_PAYLOAD_LEN, "PKT_OFF_PAYLOAD_LEN mismatch");
 _Static_assert(offsetof(Packet, path)        == PKT_OFF_PATH,        "PKT_OFF_PATH mismatch");
 _Static_assert(offsetof(Packet, payload)     == PKT_OFF_PAYLOAD,     "PKT_OFF_PAYLOAD mismatch");
+_Static_assert(sizeof(Packet)                == PKT_STRUCT_SIZE,     "PKT_STRUCT_SIZE mismatch");
 
 typedef struct {
     u32 head;

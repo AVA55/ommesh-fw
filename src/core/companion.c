@@ -449,7 +449,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         cmp_put32(&w, (u32)node->lat_udeg);
         cmp_put32(&w, (u32)node->lon_udeg);
         cmp_put8(&w, g_comp_multi_acks);
-        cmp_put8(&w, g_comp_loc_policy);
+        cmp_put8(&w, node->advert_loc_policy);
         cmp_put8(&w, g_comp_telem_modes);
         cmp_put8(&w, g_comp_manual_add);
         cmp_put32(&w, mc_udiv32(node->radio.freq_hz, 1000u));
@@ -632,7 +632,9 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
 
     case CMD_SET_DEVICE_TIME:
         if (plen < 5u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
-        node->rtc_sec = mc_rd_le32(in + 1u);
+        u32 new_ts = mc_rd_le32(in + 1u);
+        if (new_ts < node->rtc_sec) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        node->rtc_sec = new_ts;
         if (mc_timesync_note_set) mc_timesync_note_set(node, TIME_CLOCK_APPROX);
         g_comp_ts_dirty = 1u;
         return finish_ok(out_frame, &w);
@@ -641,8 +643,9 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (plen < 9u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
         i32 lat = (i32)mc_rd_le32(in + 1u);
         i32 lon = (i32)mc_rd_le32(in + 5u);
-        if (lat < -90000000 || lat > 90000000 || lon < -180000000 || lon > 180000000)
+        if (lat < -90000000 || lat > 90000000 || lon < -180000000 || lon > 180000000) {
             return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
+        }
         if (node->lat_udeg != lat || node->lon_udeg != lon) g_cli_prefs.prefs_dirty = 1u;
         node->lat_udeg = lat;
         node->lon_udeg = lon;
@@ -748,7 +751,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                 slot = &g_comp_contacts[cnt];
                 g_comp_contact_cnt = cnt + 1u;
             } else {
-                slot = &g_comp_contacts[COMP_MAX_CONTACTS - 1u];
+                return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
             }
             memset(slot, 0, sizeof(*slot));
         }
@@ -917,7 +920,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         u32 total = plen - 1u;
         u32 colon = 0;
         while (colon < total && k[colon] != ':') colon++;
-        if (colon >= total) return finish_ok(out_frame, &w);
+        if (colon >= total) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         const u8 *v = k + colon + 1u;
         u32 vn = total - colon - 1u;
         while (vn > 0u && (v[vn - 1u] == 0u || v[vn - 1u] == ' ')) vn--;
@@ -1000,7 +1003,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             }
             return finish_ok(out_frame, &w);
         }
-        return finish_ok(out_frame, &w);
+        return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
     }
 
     case CMD_SET_TUNING_PARAMS: {
@@ -1023,16 +1026,18 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
 
     case CMD_SET_OTHER_PARAMS: {
         if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_NOT_FOUND);
+        if (plen >= 4u && in[3] > ADVERT_LOC_PREFS)
+            return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
         u8 man = in[1] & 1u;
         u8 tel = (plen >= 3u) ? in[2] : g_comp_telem_modes;
-        u8 loc = (plen >= 4u) ? in[3] : g_comp_loc_policy;
+        u8 loc = (plen >= 4u) ? in[3] : node->advert_loc_policy;
         u8 ma  = (plen >= 5u) ? (in[4] & 1u) : g_comp_multi_acks;
         if (g_comp_manual_add != man || g_comp_telem_modes != tel ||
-            g_comp_loc_policy != loc || g_comp_multi_acks != ma) {
-            g_comp_manual_add  = man;
-            g_comp_telem_modes = tel;
-            g_comp_loc_policy  = loc;
-            g_comp_multi_acks  = ma;
+            node->advert_loc_policy != loc || g_comp_multi_acks != ma) {
+            g_comp_manual_add       = man;
+            g_comp_telem_modes      = tel;
+            node->advert_loc_policy = loc;
+            g_comp_multi_acks       = ma;
             g_cli_prefs.prefs_dirty = 1u;
         }
         return finish_ok(out_frame, &w);

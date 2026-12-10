@@ -379,6 +379,13 @@ static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void 
     if (out_wait_ms) *out_wait_ms = 0u;
     if (!node || !pkt || !ops || !ops->radio_tx) return 2u;
 
+    /* CAD/duty cycle can defer a signed self-advert past a user's opt-out.
+     * Drop it rather than editing signed bytes or suppressing forwarded contacts. */
+    if (node->advert_loc_policy == ADVERT_LOC_NONE &&
+        ((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK) == MC_PT_ADVERT &&
+        pkt->payload_len > 100u && (pkt->payload[100] & MC_ADV_LATLON_MASK) &&
+        memcmp(pkt->payload, node->pub_key, MC_PUB_KEY_SIZE) == 0) return 2u;
+
     u8 raw[MC_MAX_TRANS_UNIT];
     i32 n = mc_packet_encode(pkt, raw);
     if (n <= 0) {

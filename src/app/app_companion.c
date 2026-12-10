@@ -26,7 +26,6 @@
 /* Shared C subsystem prototypes (src/proto/, src/core/, src/net/) */
 extern void mc_ack_table_init(void *tbl);
 extern u32  mc_dutycycle_allow(void *d, u32 now_ms, u32 airtime_ms, u32 factor);
-extern u16  mc_region_transport_code(const u8 *name, u32 len);
 extern u32  mc_storage_save_pair_safe(const void *ops, u32 a0, u32 a1, const u8 *data, u32 len);
 extern u32  mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64);
 extern u32  mc_gps_parse_nmea(void *g, const u8 *line, u32 len, u32 now_ms);
@@ -288,7 +287,6 @@ static u32     g_wifi_auto;
 
 #if defined(ARCH_ARM)
 static u8      g_ui_fb[1024] __attribute__((aligned(4)));
-static u8      g_rtbl[136]   __attribute__((aligned(4)));
 static u8      g_nf_st[16]   __attribute__((aligned(4)));
 static u8      g_ui_btn[16]  __attribute__((aligned(4)));
 static u8      g_ui_st[24]   __attribute__((aligned(4)));
@@ -1224,6 +1222,8 @@ static void comp_poll_ble(u32 now_ms) {
     }
 
     for (;;) {
+        /* F-COMP-002/B6: defer BLE RX while the USB frame assembler owns g_frm_in. */
+        if (g_frm_state != 0u) break;
         u32 n = sd_ble_recv_frame(g_frm_in + 3, 244u);
         if (n == 0u) break;
         g_frm_in[0] = COMP_FRAME_IN;
@@ -1245,6 +1245,8 @@ static void comp_poll_ble(u32 now_ms) {
     }
 
     for (;;) {
+        /* F-COMP-002/B6: defer BLE RX while the USB frame assembler owns g_frm_in. */
+        if (g_frm_state != 0u) break;
         u32 plen = hal_ble_recv_frame(g_ble_rx_frame, 256u);
         if (plen == 0u) break;
         mc_powersave_note_activity(now_ms, 3000u);
@@ -1735,6 +1737,7 @@ static u32 arm_trial_sector(u8 board_id) {
 
 static void comp_boot_init(void) {
     memset(&g_node_state, 0, sizeof(g_node_state));
+    g_node_state.advert_loc_policy = ADVERT_LOC_NONE; /* Companion location is opt-in. */
 
     u8 bid = board_config[BCFG_BOARD_ID];
     g_node_state.board_id = bid;
@@ -1806,10 +1809,6 @@ static void comp_boot_init(void) {
     mc_fault_marker_report();
 
     mc_ota_init(g_ota_sess, &g_app_ota_vt, (void *)(uintptr_t)board_config);
-
-    u16 eu = mc_region_transport_code((const u8 *)"#Europe", 7u);
-    mc_wr_le16(g_rtbl + 8u, eu);
-    mc_wr_le32(g_rtbl, 1u);
     mc_ack_table_init(NULL);
 
     /* Load MCRS CompBlob + MCLG contacts */
@@ -1960,6 +1959,7 @@ static void comp_esp_start_ble(void) {
 
 static void comp_boot_init(void) {
     memset(&g_node_state, 0, sizeof(g_node_state));
+    g_node_state.advert_loc_policy = ADVERT_LOC_NONE; /* Companion location is opt-in. */
 
 #if defined(ARCH_RV32)
     comp_strlcpy(g_node_state.node_name, "XIAO-C6-Comp", sizeof(g_node_state.node_name));

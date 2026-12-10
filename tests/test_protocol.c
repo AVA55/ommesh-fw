@@ -222,6 +222,31 @@ int test_main(void) {
     CHECK(rlen >= 38 && out[0] == '>' && out[3] == RESP_CODE_SELF_INFO, "comp_app_start");
     CHECK_MEM(out + 7, g_node + NODE_OFF_PUB_KEY, 32, "comp_self_info_pub");
 
+    /* The phone and the signed advert must use the same per-node setting. */
+    u8 other[] = { '<', 4u, 0u, CMD_SET_OTHER_PARAMS, 0u, 0u, ADVERT_LOC_SHARE };
+    wr_le32(g_node + NODE_OFF_LAT, 12345678u);
+    wr_le32(g_node + NODE_OFF_LON, 23456789u);
+    CHECK_EQ(mc_advert_build_packet(g_node, g_pkt), 1u, "comp_default_advert_valid");
+    CHECK_EQ(g_pkt[PKT_OFF_PAYLOAD + 100u] & MC_ADV_LATLON_MASK, 0u, "comp_default_no_loc");
+    mc_companion_handle_frame(g_node, other, sizeof(other), out, sizeof(out));
+    CHECK_EQ(out[3], RESP_CODE_OK, "comp_set_loc_share");
+    mc_companion_handle_frame(g_node, f_as, sizeof(f_as), out, sizeof(out));
+    CHECK_EQ(out[48], ADVERT_LOC_SHARE, "comp_self_info_loc_share");
+    CHECK_EQ(mc_advert_build_packet(g_node, g_pkt), 1u, "comp_share_advert_valid");
+    CHECK(g_pkt[PKT_OFF_PAYLOAD + 100u] & MC_ADV_LATLON_MASK, "comp_share_loc_present");
+    other[6] = ADVERT_LOC_NONE;
+    mc_companion_handle_frame(g_node, other, sizeof(other), out, sizeof(out));
+    CHECK_EQ(out[3], RESP_CODE_OK, "comp_set_loc_none");
+    mc_companion_handle_frame(g_node, f_as, sizeof(f_as), out, sizeof(out));
+    CHECK_EQ(out[48], ADVERT_LOC_NONE, "comp_self_info_loc_none");
+    CHECK_EQ(mc_advert_build_packet(g_node, g_pkt), 1u, "comp_opt_out_advert_valid");
+    CHECK_EQ(g_pkt[PKT_OFF_PAYLOAD + 100u] & MC_ADV_LATLON_MASK, 0u, "comp_opt_out_no_loc");
+    CHECK_EQ(mc_advert_verify_packet(g_pkt), 1u, "comp_opt_out_signature_valid");
+    other[6] = 3u;
+    mc_companion_handle_frame(g_node, other, sizeof(other), out, sizeof(out));
+    CHECK_EQ(out[3], RESP_CODE_ERR, "comp_bad_loc_rejected");
+    CHECK_EQ(g_node[NODE_OFF_ADVERT_LOC_POLICY], ADVERT_LOC_NONE, "comp_bad_loc_keeps_opt_out");
+
     /* CMD_SET_DEVICE_TIME + CMD_GET_DEVICE_TIME */
     u8 f_st[] = { '<', 0x05, 0x00, CMD_SET_DEVICE_TIME, 0,0,0,0 };
     wr_le32(f_st + 4, 1735000000u);

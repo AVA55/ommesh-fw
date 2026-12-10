@@ -168,7 +168,6 @@ extern u8           g_comp_gps_en;
 extern u8           g_comp_screen_mode;
 extern u8           g_comp_autoadd_hops;
 extern u8           g_comp_screen_dirty;
-extern u8           g_comp_loc_policy;
 extern u8           g_comp_multi_acks;
 extern u8           g_comp_fg_en;
 extern u8           g_comp_fw_auto;

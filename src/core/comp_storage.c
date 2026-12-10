@@ -14,6 +14,12 @@ extern i32 mc_storage_log_find_latest(const void *fl_ptr, u32 start, u32 end,
 extern u32  g_fem_lna_en __attribute__((weak));
 extern void mc_stats_note_err_event(void) __attribute__((weak));
 
+#if defined(ARCH_ARM)
+/* +24 of board_config is batt_mv_x1000 (hal_read_batt_mv board default, ARM layout) */
+__attribute__((weak)) extern const u8 board_config[];
+#define BCFG_BATT_MV_X1000 24u
+#endif
+
 OtaPolicy g_comp_ota_policy;
 u8        g_comp_ota_roots[128];
 u8        g_comp_ota_owners[128];
@@ -132,9 +138,24 @@ static void copy_cstr_lim(const char *src, u8 *dst, u32 max_chars) {
     dst[i] = 0u;
 }
 
+/* Only the exact stored enum is a consent to advertise location. */
+static u8 parse_advert_loc(const char *v) {
+    if ((v[0] == '1' || v[0] == '2') && v[1] == '\0') return (u8)(v[0] - '0');
+    return ADVERT_LOC_NONE;
+}
+
 static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
+    u8 rust_loc = 0xffu, old_loc = ADVERT_LOC_NONE, force_none = 0u;
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
+#if defined(ARCH_ARM)
+    /* Both serializers use adc_mult. Rust CompanionPrefs::serialize uses
+     * multi_ack/rt_path; our native save_prefs uses multi_acks/rtpath.
+     * Recognize the complete pair, regardless of record order. If absent or
+     * mixed, don't guess from the numeric calibration alone. */
+    enum { ADC_SEEN = 1u, RUST_ACK = 2u, RUST_PATH = 4u, NATIVE_PREF = 8u };
+    u32 adc_format = 0u;
+#endif
     buf[len] = 0u;
     char *p = (char *)buf;
     while (*p) {
@@ -161,7 +182,6 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             u32 u = parse_scaled(v, 1u);
             g_comp_manual_add = (u8)(u & 1u);
             g_comp_telem_modes = (u8)(u >> 8u);
-            g_comp_loc_policy = (u8)(u >> 16u);
             g_comp_multi_acks = (u8)((u >> 24u) & 1u);
         } else if ((v = match_pfx(p, "comp_autoadd=")) != 0) {
             u32 u = parse_scaled(v, 1u);
@@ -228,7 +248,16 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             }
         } else if ((v = match_pfx(p, "ble_name=")) != 0) {
             copy_cstr_lim(v, g_comp_ble_name, 31u);
+#if defined(ARCH_ARM)
+        } else if (match_pfx(p, "multi_ack=")) {
+            adc_format |= RUST_ACK;
+        } else if (match_pfx(p, "rt_path=")) {
+            adc_format |= RUST_PATH;
+#endif
         } else if ((v = match_pfx(p, "rtpath=")) != 0) {
+#if defined(ARCH_ARM)
+            adc_format |= NATIVE_PREF;
+#endif
             cp->rtpath = parse_scaled(v, 1u) ? 1u : 0u;
         } else if ((v = match_pfx(p, "flood_guard=")) != 0) {
             g_comp_fg_en = parse_scaled(v, 1u) ? 1u : 0u;
@@ -263,6 +292,9 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             u32 agc = parse_scaled(v, 1u);
             if (agc <= 1020u) cp->agc_reset_s = (u16)agc;
         } else if ((v = match_pfx(p, "multi_acks=")) != 0) {
+#if defined(ARCH_ARM)
+            adc_format |= NATIVE_PREF;
+#endif
             u32 ma = parse_scaled(v, 1u);
             if (ma <= 1u) cp->multi_acks = (u8)ma;
         } else if ((v = match_pfx(p, "gps_interval=")) != 0) {
@@ -288,7 +320,12 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             node->lon_udeg = neg ? -(i32)mag : (i32)mag;
         } else if ((v = match_pfx(p, "adc_mult=")) != 0) {
             u32 am = parse_scaled(v, 1000u);
-            if (am <= 10000u) node->adc_mult_x1000 = (u16)am;
+            if (am <= 10000u) {
+                node->adc_mult_x1000 = (u16)am;
+#if defined(ARCH_ARM)
+                adc_format |= ADC_SEEN;
+#endif
+            }
         } else if ((v = match_pfx(p, "batt_cutoff=")) != 0) {
             u32 bc = parse_scaled(v, 1u);
             if (bc == 0u || (bc >= BATT_CUTOFF_MIN_MV && bc <= BATT_CUTOFF_MAX_MV)) {
@@ -304,9 +341,12 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             if (bs >= BATT_SLEEP_MIN_MIN && bs <= BATT_SLEEP_MAX_MIN) {
                 cp->batt_sleep_min = (u16)bs;
             }
+        } else if ((v = match_pfx(p, "adv_loc=")) != 0) {
+            rust_loc = parse_advert_loc(v);
+            if (rust_loc == ADVERT_LOC_NONE) force_none = 1u;
         } else if ((v = match_pfx(p, "advert_loc_policy=")) != 0) {
-            u32 ap = parse_scaled(v, 1u);
-            if (ap <= 2u) node->advert_loc_policy = (u8)ap;
+            old_loc = parse_advert_loc(v);
+            if (old_loc == ADVERT_LOC_NONE) force_none = 1u;
         } else if ((v = match_pfx(p, "wifi_ssid=")) != 0) {
             copy_cstr_lim(v, g_rptr_wifi_ssid, 32u);
         } else if ((v = match_pfx(p, "wifi_pwd=")) != 0) {
@@ -392,6 +432,22 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         }
         p = next;
     }
+#if defined(ARCH_ARM)
+    if (adc_format == (ADC_SEEN | RUST_ACK | RUST_PATH)) {
+        const u8 *bc = (const u8 *)mc_weak_ptr((void *)board_config);
+        u32 am = node->adc_mult_x1000;
+        /* Recognized legacy Rust record: use the default board scale only
+         * when the imported divider ratio maps to it (T096: 4.900 -> 4307).
+         * Native records already use mV per ADC LSB. */
+        if (bc && am != 0u && ((am * 3600u + 2048u) / 4096u) == mc_rd_le16(bc + BCFG_BATT_MV_X1000))
+            node->adc_mult_x1000 = 0u;
+    }
+#endif
+    /* Legacy C wrote PREFS even without user opt-in. SHARE was explicit.
+     * If records disagree, never override an explicit opt-out. */
+    node->advert_loc_policy = force_none ? ADVERT_LOC_NONE
+                            : rust_loc != 0xffu ? rust_loc
+                            : old_loc == ADVERT_LOC_SHARE ? ADVERT_LOC_SHARE : ADVERT_LOC_NONE;
 }
 
 static void load_clock_journal(NodeState *node, const FlashOps *fl, u32 addr0, u8 *scratch_4k) {
@@ -988,7 +1044,7 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_puts(scratch_4k, cap, &pos, "comp_rx_delay_ms="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_rx_delay_ms); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "comp_airtime_milli="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_airtime_milli); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "comp_other=");
-    mc_buf_put_u32(scratch_4k, cap, &pos, (u32)(g_comp_manual_add & 1u) | ((u32)g_comp_telem_modes << 8u) | ((u32)g_comp_loc_policy << 16u) | ((u32)(g_comp_multi_acks & 1u) << 24u));
+    mc_buf_put_u32(scratch_4k, cap, &pos, (u32)(g_comp_manual_add & 1u) | ((u32)g_comp_telem_modes << 8u) | ((u32)node->advert_loc_policy << 16u) | ((u32)(g_comp_multi_acks & 1u) << 24u));
     mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "comp_autoadd=");
     mc_buf_put_u32(scratch_4k, cap, &pos, (u32)g_comp_autoadd_cfg | ((u32)g_comp_autoadd_hops << 8u));
@@ -1031,6 +1087,8 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_puts(scratch_4k, cap, &pos, "batt_cutoff="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_cutoff_mv); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "batt_resume="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_resume_mv); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "batt_sleep="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_sleep_min); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    /* Write both aliases so Rust and previous C versions retain opt-outs. */
+    mc_buf_puts(scratch_4k, cap, &pos, "adv_loc="); mc_buf_put_u32(scratch_4k, cap, &pos, node->advert_loc_policy); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "advert_loc_policy="); mc_buf_put_u32(scratch_4k, cap, &pos, node->advert_loc_policy); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     if (g_comp_scope_name[0]) {
         mc_buf_puts(scratch_4k, cap, &pos, "defs_nm=");

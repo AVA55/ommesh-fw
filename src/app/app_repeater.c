@@ -40,7 +40,6 @@ extern u32  mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *ou
 extern void mc_mcrs_queue_reset(void);
 extern u32  mc_dutycycle_allow(void *d, u32 now_ms, u32 airtime_ms, u32 factor);
 extern u32  mc_pass_throttle_check(const NodeState *node, u32 now_ms, u32 is_fail);
-extern u16  mc_region_transport_code(const u8 *name, u32 len);
 extern u32  mc_storage_save_pair_safe(const void *ops, u32 a0, u32 a1, const u8 *data, u32 len);
 extern i32  mc_storage_load_pair_safe(const void *ops, u32 a0, u32 a1, u8 *out, u32 cap);
 extern u32  mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64);
@@ -125,7 +124,6 @@ extern u32  mc_crash_format(const void *rec, u8 *out, u32 cap);
 extern u32  mc_log_append_safe(const void *fl, void *st, const u8 *data, u32 len);
 extern i32  mc_log_read_latest(const void *fl, u8 *out, u32 cap);
 extern u32  mc_noise_floor_update(void *nf, i16 rssi_dbm);
-extern u32  mc_region_filter_check(const void *tbl, const Packet *pkt);
 extern u32  mc_room_add_sub(void *r, const u8 *pub32, u8 perm);
 extern u32  mc_room_handle_post(void *r, const u8 *author32, u32 ts, const u8 *text, u32 text_len);
 extern u32  mc_room_ack_push(void *r, u32 ack);
@@ -187,7 +185,6 @@ extern void mc_crash_record(void *log, u32 code, u32 pc, u32 lr, u32 detail);
 extern u32  mc_crash_format(const void *log, u8 *out, u32 cap);
 extern u32  mc_log_append_safe(void *st, const void *ops, const u8 *data, u32 len);
 extern i32  mc_noise_floor_update(void *nf, i32 rssi_sample);
-extern u32  mc_region_filter_check(const void *tbl, const Packet *pkt);
 extern void mc_room_init(void *r, const u8 *seed32);
 extern u32  mc_room_handle_post(void *r, const u8 *author32, u32 ts, const u8 *text, u32 text_len);
 extern u32  mc_room_push_next(void *r, u32 sub_idx, u8 *out, u32 out_cap);
@@ -262,7 +259,6 @@ extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 
 extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 extra, u32 release);
 extern u32  mc_log_append_safe(const void *ops, void *st, const u8 *data, u32 len);
 extern u32  mc_noise_floor_update(void *nf, i32 rssi_dbm);
-extern u32  mc_region_filter_check(const void *tbl, u16 tc);
 extern u32  mc_room_handle_post(void *r, const u8 *author32, u32 ts, const u8 *text, u32 text_len);
 extern u32  mc_room_cli(void *r, u32 now_sec, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
 extern u32  mc_bridge_wrap(void *b, const Packet *pkt, u8 *out, u32 cap);
@@ -309,7 +305,6 @@ static McPersistRetry g_persist_retry;
 
 #if defined(ARCH_ARM)
 static u8      g_room_state[3024] __attribute__((aligned(4)));
-static u8      g_rtbl[136]        __attribute__((aligned(4)));
 static u8      g_ui_fb[1024]      __attribute__((aligned(4)));
 static u8      g_ui_btn[16]       __attribute__((aligned(4)));
 static u8      g_ui_st[24]        __attribute__((aligned(4)));
@@ -322,7 +317,6 @@ static u8      g_ota_sess[1872]   __attribute__((aligned(4)));
 static u8      g_fw_st[16]        __attribute__((aligned(4)));
 static u8      g_crash_log[24]    __attribute__((aligned(4)));
 static u8      g_room_state[6644] __attribute__((aligned(4)));
-static u8      g_rtbl[324]        __attribute__((aligned(4)));
 static u8      g_bridge[1068]     __attribute__((aligned(4)));
 static u8      g_ui_st[32]        __attribute__((aligned(4)));
 static u8      g_ui_fb[1024]      __attribute__((aligned(4)));
@@ -342,7 +336,6 @@ static u8      g_ota_sess[1824]   __attribute__((aligned(4)));
 static u8      g_fw_st[16]        __attribute__((aligned(4)));
 static u8      g_crash_log[24]    __attribute__((aligned(4)));
 static u8      g_room_state[2872] __attribute__((aligned(4)));
-static u8      g_rtbl[136]        __attribute__((aligned(4)));
 static u8      g_bridge[1056]     __attribute__((aligned(4)));
 static u8      g_ui_st[48]        __attribute__((aligned(4)));
 static u8      g_ble_rx_frame[264] __attribute__((aligned(4)));
@@ -1370,13 +1363,6 @@ static void rep_poll_radio_rx(u32 now_ms) {
     g_pkt.rssi = rssi;
     mc_rptr_log_rx(rep_tx_log_cb, &g_pkt, raw_len, rssi_dbm);
 
-    /* Region flood filter */
-#if defined(ARCH_XTENSA)
-    if (mc_region_filter_check(g_rtbl, g_pkt.tc0) == 0u) return;
-#else
-    if (mc_region_filter_check(g_rtbl, &g_pkt) == 0u) return;
-#endif
-
     u8 rx_hash8[MC_MAX_HASH_SIZE];
     mc_packet_hash(&g_pkt, rx_hash8);
     u8 orig_plen = g_pkt.path_len;
@@ -1634,6 +1620,7 @@ static void rep_idle_sleep(u32 now_ms, u32 active_net) {
 #if defined(ARCH_ARM)
 static void rep_boot_init(void) {
     memset(&g_node_state, 0, sizeof(g_node_state));
+    g_node_state.advert_loc_policy = ADVERT_LOC_PREFS; /* meshcore-rs default */
     u8 bid = board_config[BCFG_BOARD_ID];
     g_node_state.board_id = bid;
     g_node_state.role = MC_ADV_TYPE_REPEATER;
@@ -1702,10 +1689,6 @@ static void rep_boot_init(void) {
 
     mc_ota_init(g_ota_sess, &g_app_ota_vt, (void *)(uintptr_t)board_config);
     mc_fwpull_next_backoff_ms(0u, 0u);
-
-    u16 eu = mc_region_transport_code((const u8 *)"#Europe", 7u);
-    mc_wr_le16(g_rtbl + 8u, eu);
-    mc_wr_le32(g_rtbl, 1u);
 
     u32 loaded = mc_repeater_load_mcrs_flash(&g_node_state, (const FlashOps *)g_app_flash_ops, mcrs_base, g_plan_buf);
     g_rptr_ota_policy.board_id = g_ota_sess[58];
@@ -1807,6 +1790,7 @@ static void rep_boot_init(void) {
 
 static void rep_boot_init(void) {
     memset(&g_node_state, 0, sizeof(g_node_state));
+    g_node_state.advert_loc_policy = ADVERT_LOC_PREFS; /* meshcore-rs default */
 
 #if defined(ARCH_RV32)
     rep_strlcpy(g_node_state.node_name, "XIAO-C6-Rptr", sizeof(g_node_state.node_name));
