@@ -8,12 +8,12 @@ for group in ("crypto", "core", "proto", "ota", "runtime"):
     sources.extend(toolchain.list_arch_sources("arm", group))
 sources.extend([
     toolchain.resolve_module_source("arm", "radio", "sx1262"),
-    "tests/mock_hal.c", "tests/crt0_arm.S", "tests/test_runtime.c",
+    "src/hal/alert_pwm.c", "tests/mock_hal.c", "tests/crt0_arm.S", "tests/test_runtime.c",
     "tests/test_t096_inbox_badge.c",
 ])
 elf = root / "build" / "t096-inbox-test" / "suite.elf"
 toolchain.build_qemu_elf("arm", sources, elf,
-                         defines=["ROLE_COMPANION=1", "TARGET_BOARD_T096=1"])
+                         defines=["ROLE_COMPANION=1", "TARGET_BOARD_T096=1", "MC_ALERT_TEST_REGS=1"])
 result = toolchain.run_qemu_capture("arm", elf)
 print(result.stdout + result.stderr, end="")
 raise SystemExit(result.returncode)

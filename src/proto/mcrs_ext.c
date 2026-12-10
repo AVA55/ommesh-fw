@@ -5,6 +5,7 @@
 
 #include "mc_types.h"
 #include "mc_core.h"
+#include "mc_alerts.h"
 
 #define MCRS_ERR_UNSUPPORTED    1u
 #define MCRS_ERR_NOT_FOUND      2u
@@ -365,6 +366,14 @@ static u32 mcrs_compute_caps(const NodeState *node, u8 wire_board, u8 wire_role)
     }
     if (wire_role == MCRS_ROLE_COMPANION) {
         caps |= MCRS_CAP_PEER_DATA;
+#ifdef MC_ALERT_FEATURE
+        if (wire_board == MC_ALERT_WIRE_BOARD) {
+            caps |= MCRS_CAP_ALERTS | MCRS_CAP_ALERTS_EXT_LED | MCRS_CAP_ALERT_TINY | MCRS_CAP_ALERT_FOCUS;
+#ifdef MC_ALERT_TINY
+            caps |= MCRS_CAP_ALERT_REMINDER;
+#endif
+        }
+#endif
     } else {
         caps |= MCRS_CAP_ACL_PAGES | MCRS_CAP_BLE_OTA;
         if (node && ((node->flags & 0x0004u) || node->role == MC_ADV_TYPE_ROOM)) {
@@ -452,6 +461,17 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         memcpy(out + 14, k_mcrs_ver, 11u);
         return 25u;
     }
+
+#ifdef MC_ALERT_FEATURE
+    if (sub == MCRS_SUB_ALERTS && node && node->role == MC_ADV_TYPE_CHAT &&
+        mcrs_resolve_board(node) == MC_ALERT_WIRE_BOARD)
+        return mc_alert_command(node, in, in_len, out, out_cap);
+#ifdef MC_ALERT_TINY
+    if (sub == MCRS_SUB_ALERT_REMINDER && node && node->role == MC_ADV_TYPE_CHAT &&
+        mcrs_resolve_board(node) == MC_ALERT_WIRE_BOARD)
+        return mc_alert_repeat_command(in, in_len, out, out_cap);
+#endif
+#endif
 
     /* --- 0x70 0x01 SUB_SEND_PEER_DATA --- */
     if (sub == MCRS_SUB_SEND_PEER_DATA) {

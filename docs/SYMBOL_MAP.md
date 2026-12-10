@@ -30,8 +30,9 @@
 | `hal` | `nvmc_rng.S` | 597 | — | — |
 | `hal` | `qspi.S` | 366 | — | — |
 | `hal` | `rng_flash.S` | — | 1438 | 2002 |
+| `hal` | `sd/sd_ble_alert_notify.inc` | 93 | — | — |
 | `hal` | `sd/sd_ble_init.inc` | 758 | — | — |
-| `hal` | `sd/sd_ble_poll.inc` | 813 | — | — |
+| `hal` | `sd/sd_ble_poll.inc` | 824 | — | — |
 | `hal` | `sd/sd_soc.inc` | 647 | — | — |
 | `hal` | `softdevice_svc.S` | 9 | — | — |
 | `hal` | `startup.S` | 244 | 230 | 436 |
@@ -243,18 +244,21 @@
 | `s3_bt_track_rfpll` | func | — | — | `ble/ble_s3_rf_freq.inc:L438-L546` (109L) |
 | `s3_hci_on_rx_from_ctrl` | func | — | — | `ble/ble_s3_hci.inc:L368-L935` (568L) |
 | `s3_set_chan_freq_sw_start` | func | — | — | `wifi_s3.S:L353-L459` (107L) |
+| `sd_ble_alert_has_link` | func | `sd/sd_ble_alert_notify.inc:L60-L69` (10L) | — | — |
+| `sd_ble_alert_reset_rx` | func | `sd/sd_ble_alert_notify.inc:L80-L91` (12L) | — | — |
 | `sd_ble_enable` | func | `sd/sd_soc.inc:L328-L334` (7L) | — | — |
 | `sd_ble_gap_adv_start` | func | `sd/sd_soc.inc:L335-L348` (14L) | — | — |
 | `sd_ble_init_hook` | func | `sd/sd_ble_init.inc:L721-L733` (13L) | — | — |
-| `sd_ble_is_connected` | func | `sd/sd_ble_poll.inc:L228-L232` (5L) | — | — |
-| `sd_ble_poll` | func | `sd/sd_ble_poll.inc:L260-L813` (554L) | — | — |
+| `sd_ble_is_connected` | func | `sd/sd_ble_poll.inc:L232-L236` (5L) | — | — |
+| `sd_ble_poll` | func | `sd/sd_ble_poll.inc:L264-L824` (561L) | — | — |
 | `sd_ble_recv_frame` | func | `sd/sd_ble_poll.inc:L56-L86` (31L) | — | — |
 | `sd_ble_send_frame` | func | `sd/sd_ble_poll.inc:L165-L203` (39L) | — | — |
 | `sd_ble_set_pin` | func | `sd/sd_ble_init.inc:L376-L424` (49L) | — | — |
 | `sd_ble_start` | func | `sd/sd_ble_init.inc:L463-L715` (253L) | — | — |
 | `sd_ble_stop` | func | `sd/sd_ble_init.inc:L739-L756` (18L) | — | — |
-| `sd_ble_take_bonds_dirty` | func | `sd/sd_ble_poll.inc:L238-L254` (17L) | — | — |
-| `sd_ble_tx_has_room` | func | `sd/sd_ble_poll.inc:L209-L222` (14L) | — | — |
+| `sd_ble_take_bonds_dirty` | func | `sd/sd_ble_poll.inc:L242-L258` (17L) | — | — |
+| `sd_ble_try_notify` | func | `sd/sd_ble_alert_notify.inc:L10-L54` (45L) | — | — |
+| `sd_ble_tx_has_room` | func | `sd/sd_ble_poll.inc:L213-L226` (14L) | — | — |
 | `sd_ble_update_name` | func | `sd/sd_ble_init.inc:L430-L456` (27L) | — | — |
 | `sd_clock_hfclk_request` | func | `sd/sd_soc.inc:L314-L320` (7L) | — | — |
 | `sd_ensure_usb_hfclk` | func | `sd/sd_soc.inc:L384-L414` (31L) | — | — |

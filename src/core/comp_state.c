@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_state.inc.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_alerts.h"
 
 u8           g_comp_scope_name[32];
 u8           g_comp_scope_key[16];
@@ -368,10 +369,67 @@ static void cmp_drop_message_head(void) {
     --g_msgq_count;
 }
 
+#ifdef MC_ALERT_TINY
+/* Private length bit travels with the slot on ring moves/eviction. Never sent. */
+#define COMP_MSGQ_ALERT_FLAG 0x8000u
+_Static_assert(COMP_MAX_FRAME_SIZE < COMP_MSGQ_ALERT_FLAG, "queue alert flag");
+#endif
+
+static u32 cmp_message_len(const CompMsgQSlot *s) {
+#ifdef MC_ALERT_TINY
+    return s->len & ~COMP_MSGQ_ALERT_FLAG;
+#else
+    return s->len;
+#endif
+}
+
+#ifdef MC_ALERT_TINY
+
+void mc_alert_queue_mark_latest(void) {
+    if (g_msgq_count)
+        g_msgq_slots[(g_msgq_head + g_msgq_count - 1u) & (COMP_MSGQ_SLOTS - 1u)].len |= COMP_MSGQ_ALERT_FLAG;
+}
+
+u32 mc_alert_queue_waiting(void) {
+    for (u32 i = 0u; i < g_msgq_count; ++i)
+        if (g_msgq_slots[(g_msgq_head + i) & (COMP_MSGQ_SLOTS - 1u)].len & COMP_MSGQ_ALERT_FLAG)
+            return 1u;
+    return 0u;
+}
+
+static u32 alert_ble_sync(u32 (*send)(const u8 *, u32)) {
+    if (!g_msgq_count) {
+        const u8 none = RESP_CODE_NO_MORE_MSGS;
+        return send(&none, 1u);
+    }
+    const CompMsgQSlot *s = &g_msgq_slots[g_msgq_head];
+    const u32 len = cmp_message_len(s);
+    /* SoftDevice refusal must leave the message, badge and repeat flag. */
+    if (!len || len > COMP_MAX_FRAME_SIZE || !send(s->data, len)) return 0u;
+    cmp_drop_message_head();
+    return 1u;
+}
+
+u8 g_comp_ble_sync_pending;
+static u32 alert_ble_sync_deadline;
+
+void mc_alert_ble_sync_request(u32 now, u32 (*send)(const u8 *, u32)) {
+    g_comp_ble_sync_pending = (u8)!alert_ble_sync(send);
+    if (g_comp_ble_sync_pending) alert_ble_sync_deadline = now + 500u;
+}
+
+u32 mc_alert_ble_sync_poll(u32 now, u32 (*send)(const u8 *, u32)) {
+    if (g_comp_ble_sync_pending &&
+        ((i32)(now - alert_ble_sync_deadline) >= 0 || alert_ble_sync(send)))
+        g_comp_ble_sync_pending = 0u;
+    return g_comp_ble_sync_pending;
+}
+#endif
+
 u32 mc_companion_pop_msg(u8 *out_body) {
     if (!g_msgq_count) return 0u;
     const CompMsgQSlot *s = &g_msgq_slots[g_msgq_head];
-    u32 len = s->len;
+    u32 len = cmp_message_len(s);
     if (len > COMP_MAX_FRAME_SIZE) len = COMP_MAX_FRAME_SIZE;
     memcpy(out_body, s->data, len);
     cmp_drop_message_head();
@@ -387,7 +445,8 @@ u32 mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32)) {
         return queue(&empty, 1u);
     }
     const CompMsgQSlot *s = &g_msgq_slots[g_msgq_head];
-    if (!s->len || s->len > COMP_MAX_FRAME_SIZE || !queue(s->data, s->len)) return 0u;
+    const u32 len = cmp_message_len(s);
+    if (!len || len > COMP_MAX_FRAME_SIZE || !queue(s->data, len)) return 0u;
     cmp_drop_message_head();
     return 1u;
 }

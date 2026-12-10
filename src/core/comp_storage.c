@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_storage.inc.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_alerts.h"
 
 extern u32 mc_storage_save_pair_safe(const FlashOps *fl, u32 a, u32 b, const u8 *in, u32 len) __attribute__((weak));
 extern u32 mc_storage_log_append_stream(const void *fl_ptr, u32 start, u32 end,
@@ -170,6 +171,17 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         *end = '\0';
 
         const char *v;
+#ifdef MC_ALERT_FEATURE
+        if ((v = match_pfx(p, "alert_v2=")) != 0) {
+            mc_alert_store_load_v2(v);
+        } else if ((v = match_pfx(p, "alert_v1=")) != 0) {
+            mc_alert_store_load(v);
+#ifdef MC_ALERT_TINY
+        } else if ((v = match_pfx(p, "alert_r1=")) != 0) {
+            mc_alert_load_repeat(v);
+#endif
+        } else
+#endif
         if ((v = match_pfx(p, "name=")) != 0) {
             if (*v != '\0') copy_cstr_lim(v, node->node_name, 31u);
         } else if ((v = match_pfx(p, "comp_lat_udeg=")) != 0) {
@@ -694,10 +706,110 @@ static void comp_init_ota_policy(u8 board_id) {
 #endif
 }
 
+#ifdef MC_ALERT_FEATURE
+/* Only recognize existing text prefs in the documented primary pair; never
+ * reinterpret a valid generic blob (e.g. identity/keys) as prefs. */
+static u32 alert_is_prefs(const u8 *buf, u32 n) {
+    if (n < 5u || (memcmp(buf, "name=", 5u) && memcmp(buf, "freq=", 5u))) return 0u;
+    for (u32 i = 0u; i < n; ++i) if (!buf[i]) return 0u;
+    return 1u;
+}
+static u32 alert_slot_ok(const FlashOps *fl, u32 addr, u8 *buf) {
+    i32 n = mc_storage_load_pair_safe(fl, addr, addr, buf, 3584u);
+    if (n > 0) return alert_is_prefs(buf, (u32)n);
+    /* An unreadable, corrupt, occupied or partly erased sibling is NOT free. */
+    if (fl->read(fl->ctx, addr, buf, 4096u) != MC_FL_OK) return 0u;
+    for (u32 i = 0u; i < 4096u; ++i) if (buf[i] != 255u) return 0u;
+    return 1u;
+}
+static u32 alert_slots_ok(const FlashOps *fl, u32 base, u8 *buf) {
+    return alert_slot_ok(fl, base + 0x2000u, buf) && alert_slot_ok(fl, base + 0x3000u, buf);
+}
+
+static const char alert_key[] = "alert_v1=";
+#ifdef MC_ALERT_TINY
+static const char reminder_key[] = "alert_r1=";
+#define REMINDER_ROW (sizeof(reminder_key) + 4u)
+#else
+#define REMINDER_ROW 0u
+#endif
+#define ALERT_ROWS (sizeof(alert_key) + 2u * MC_ALERT_CFG_LEN + REMINDER_ROW)
+static u32 alert_append(u8 *buf, u32 *pos) {
+    if (3584u - *pos < ALERT_ROWS) return 0u;
+#ifdef MC_ALERT_EXT_LED
+    /* Rollback: old firmware must never interpret LED=2 as its onboard LED. */
+    const char *key = mc_alert_config[0] == 2u ? "alert_v2=" : alert_key;
+#else
+    const char *key = alert_key;
+#endif
+    mc_buf_puts(buf, 3584u, pos, key);
+    mc_buf_put_hex(buf, 3584u, pos, mc_alert_config, MC_ALERT_CFG_LEN);
+    mc_buf_putc(buf, 3584u, pos, '\n');
+#ifdef MC_ALERT_TINY
+    u8 minutes[2];
+    mc_wr_le16(minutes, mc_alert_repeat_minutes);
+    mc_buf_puts(buf, 3584u, pos, reminder_key);
+    mc_buf_put_hex(buf, 3584u, pos, minutes, sizeof(minutes));
+    mc_buf_putc(buf, 3584u, pos, '\n');
+#endif
+    return 1u;
+}
+
+static void alert_verify_commit(const FlashOps *fl, u32 base, u8 *buf, u32 pos) {
+    /* Read through the CRC+generation selector and verify the appended line. */
+    u8 expect[ALERT_ROWS];
+    memcpy(expect, buf + pos - sizeof(expect), sizeof(expect));
+    if (mc_storage_load_pair_safe(fl, base + 0x2000u, base + 0x3000u, buf, 3584u) == (i32)pos &&
+        !memcmp(buf + pos - sizeof(expect), expect, sizeof(expect))) mc_alert_store_committed();
+}
+
+/* SET alone must not rewrite the rest of the user's prefs (unknown fields
+ * included). Copy their bytes verbatim, changing only our tagged line(s).
+ * A failed attempt is not reported as durable; the next SET can retry. */
+void mc_alert_store_poll(NodeState *node, const FlashOps *fl, u32 base, u8 *buf) {
+    if (!mc_alert_store_take_pending() || !mc_alert_store_enabled() || !node || !fl || !base) return;
+    if (!alert_slots_ok(fl, base, buf)) return;
+    i32 n = mc_storage_load_pair_safe(fl, base + 0x2000u, base + 0x3000u, buf, 3584u);
+    if (n <= 0) {
+        /* Only let the native serializer initialize a verified empty pair. */
+        for (u32 off = 0x2000u; off <= 0x3000u; off += 0x1000u) {
+            if (fl->read(fl->ctx, base + off, buf, 4096u) != MC_FL_OK) return;
+            for (u32 i = 0u; i < 4096u; ++i) if (buf[i] != 255u) return;
+        }
+        (void)mc_companion_save_prefs(node, fl, base, buf);
+        return;
+    }
+    if (!alert_is_prefs(buf, (u32)n)) return;
+    u32 pos = 0u;
+    for (u32 i = 0u; i < (u32)n; ) {
+        u32 begin = i;
+        while (i < (u32)n && buf[i] != '\r' && buf[i] != '\n') ++i;
+        u32 ours = (i - begin >= sizeof(alert_key) - 1u && !memcmp(buf + begin, alert_key, sizeof(alert_key) - 1u));
+#ifdef MC_ALERT_EXT_LED
+        if (!ours && i - begin >= sizeof(alert_key) - 1u &&
+            (!memcmp(buf + begin, "alert_v2=", sizeof(alert_key) - 1u) )) ours = 1u;
+#endif
+#ifdef MC_ALERT_TINY
+        if (!ours && i - begin >= sizeof(reminder_key) - 1u &&
+            !memcmp(buf + begin, reminder_key, sizeof(reminder_key) - 1u)) ours = 1u;
+#endif
+        while (i < (u32)n && (buf[i] == '\r' || buf[i] == '\n')) ++i;
+        if (!ours) { memmove(buf + pos, buf + begin, i - begin); pos += i - begin; }
+    }
+    if (pos && buf[pos-1u] != '\n' && buf[pos-1u] != '\r') mc_buf_putc(buf, 3584u, &pos, '\n');
+    if (!alert_append(buf, &pos)) return;
+    if (!mc_storage_save_pair_safe(fl, base + 0x2000u, base + 0x3000u, buf, pos)) return;
+    alert_verify_commit(fl, base, buf, pos);
+}
+#endif
+
 u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
                                  u8 *scratch_4k, u32 *out_fem_lna) {
     u32 got_id = 0u;
     comp_init_ota_policy(0u);
+#ifdef MC_ALERT_FEATURE
+    mc_alert_store_native(0u);
+#endif
     g_comp_ble_pin   = 0u;
     g_comp_bonds_len = 0u;
     g_comp_mcrs_base = 0u;
@@ -767,6 +879,9 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
         }
     }
 
+#ifdef MC_ALERT_FEATURE
+    const u32 primary_base = comp_base;
+#endif
     /* Step B: Direct COMPANION_REGION CompBlob + Clock Journal + MCLG */
     if (!mc_storage_load_pair_safe) return 0u;
     i32 id_len = mc_storage_load_pair_safe(fl, comp_base, comp_base + 0x1000u, scratch_4k, 128u);
@@ -784,6 +899,10 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     got_id = 1u;
 
     load_clock_journal(node, fl, comp_base + 0x6000u, scratch_4k);
+#ifdef MC_ALERT_FEATURE
+    if (comp_base == primary_base && alert_slots_ok(fl, comp_base, scratch_4k))
+        mc_alert_store_native(1u);
+#endif
 
     i32 n = mc_storage_load_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, 3584u);
     if (n > 0) apply_prefs(node, scratch_4k, (u32)n, out_fem_lna);
@@ -1263,7 +1382,14 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
 
-    return mc_storage_save_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, pos);
+#ifdef MC_ALERT_FEATURE
+    if (mc_alert_store_enabled() && !alert_append(scratch_4k, &pos)) return 0u;
+#endif
+    u32 ok = mc_storage_save_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, pos);
+#ifdef MC_ALERT_FEATURE
+    if (ok && mc_alert_store_enabled()) alert_verify_commit(fl, comp_base, scratch_4k, pos);
+#endif
+    return ok;
 }
 
 u32 mc_companion_load_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k) {

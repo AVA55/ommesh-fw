@@ -1,4 +1,5 @@
 #include "mc_comp.h"
+#include "mc_alerts.h"
 #include "test_harness.h"
 
 extern u32 mc_ui_render(void *, const NodeState *, u32, u8 *);
@@ -8,6 +9,14 @@ extern u32 mc_ui_format_state(const NodeState *, u8 *, u32);
 static NodeState node, peer;
 static u8 ui[72], fb[25600], shared[32], notify_buf[COMP_MAX_FRAME_SIZE];
 static u32 accept, notify_len;
+#ifdef MC_ALERT_TINY
+volatile u32 mc_alert_test_regs[0x580u/4u], mc_alert_test_ext_regs[0x580u/4u];
+volatile u32 mc_alert_test_ext_cnf=2u;
+void mc_alert_board_led(u32 on) { (void)on; }
+u32 mc_alert_board_light_allowed(void) { return 1u; }
+u32 mc_alert_board_now(void) { return node.uptime_ms; }
+void mc_alert_test_gpio(u32 pin, u32 level) { (void)pin; (void)level; }
+#endif
 
 static u32 notify(const u8 *body, u32 len) {
     notify_len = len;

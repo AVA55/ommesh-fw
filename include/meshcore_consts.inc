@@ -498,6 +498,9 @@
 .equ MCRS_SUB_PEER_DATA_WAITING,    0x03
 .equ MCRS_SUB_ACL_PAGE,             0x04
 .equ MCRS_SUB_SCREEN,               0x05
+.equ MCRS_SUB_ALERTS,               0x06
+.equ MCRS_SUB_ALERT_FOCUS,          0x07
+.equ MCRS_SUB_ALERT_REMINDER,       0x08
 .equ MCRS_MAX_PEER_DATA_LEN,        150
 .equ MC_TXT_TYPE_PEER_DATA,         0x38
 
@@ -520,6 +523,12 @@
 .equ MCRS_CAP_MQTT,                 (1 << 15)
 .equ MCRS_CAP_PEER_DATA,            (1 << 16)
 .equ MCRS_CAP_ACL_PAGES,            (1 << 17)
+.equ MCRS_CAP_ALERTS,               (1 << 18)
+.equ MCRS_CAP_ALERTS_EXT_LED,       (1 << 19)
+.equ MCRS_CAP_ALERT_TINY,           (1 << 20)
+.equ MCRS_CAP_ALERT_FOCUS,          (1 << 21)
+/* Bits 22–23 were used by experimental mailbox/read-tracking builds. */
+.equ MCRS_CAP_ALERT_REMINDER,       (1 << 24)
 
 /* --- OTA Protocol (crates/meshcore/src/ota.rs) --- */
 .equ OTA_SECTOR_SIZE,               4096
