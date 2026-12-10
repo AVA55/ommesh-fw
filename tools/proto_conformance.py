@@ -818,6 +818,34 @@ def run_emu_mesh_conformance(arches: tuple[str, str, str], rep: ConformanceRepor
                 rep.fail(f"{tag}:remote_lora_req_mcrs", "no PUSH_BINARY_RESPONSE for remote LoRa REQ_TYPE_MCRS(0x70)")
         else:
             rep.fail(f"{tag}:remote_lora_req_mcrs", f"CMD_SEND_BINARY_REQ failed: {bresp!r}")
+
+        # A second repeater is the destination, one hop beyond Relay. Its flood.max
+        # limits forwarding, not requests addressed to itself. Virtual transport only.
+        edge = emu.EmuNode(r_arch, "repeater", name="Edge")
+        bus.add_node(edge)
+        bus.set_link(relay.name, edge.name)
+        try:
+            edge.start()
+            add_contact(alice, edge, 2)
+            limit = edge.send_cli("set flood.max 1")
+            start = len(bus.trace)
+            alice.drain_pushes()
+            sent = alice.send_binary_cmd(bytes([CMD_SEND_LOGIN]) + edge.pub_key + b"meshcore")
+            reply = (alice.wait_push(lambda p: p[:1] == bytes([PUSH_LOGIN_SUCCESS]), timeout=3.0)
+                     if sent and sent[0] == RESP_SENT else None)
+            # A CLI round trip also drains the endpoint's synchronous RX/TX dispatch.
+            readback = edge.send_cli("get flood.max")
+            requests = [r for r in bus.trace[start:] if r["ptype"] == "ANON_REQ"]
+            at_limit = any(r["src"] == relay.name and edge.name in r["dsts"] and
+                           r["route"] == "FLOOD" and (r["path_len"] & 0x3f) == 1 for r in requests)
+            forwarded = any(r["src"] == edge.name for r in requests)
+            if "OK" in limit and "> 1" in readback and at_limit and reply and not forwarded:
+                rep.ok(f"{tag}:flood_max_local_only", "1-hop addressed request reached Edge; reply received, original not retransmitted")
+            else:
+                rep.fail(f"{tag}:flood_max_local_only",
+                         f"limit={readback!r}, reached hop 1={at_limit}, local reply={bool(reply)}, original forwarded={forwarded}")
+        finally:
+            edge.stop()
     finally:
         for n in (alice, relay, bob):
             n.stop()

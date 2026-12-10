@@ -273,7 +273,8 @@ u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
     }
     if (hash_count >= max_hops || hash_count >= RPTR_MAX_FLOOD_HOPS) {
         g_node_stats.flood_expired++;
-        return ROUTE_DROP;
+        /* flood.max is a forwarding limit; the addressed role may still consume the packet. */
+        return ROUTE_LOCAL;
     }
 
     /* v1.19 (#3682) & RS parity (#15): Scope 0 rule (explicit 0 blocks unscoped flood) */
