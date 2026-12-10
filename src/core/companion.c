@@ -1390,6 +1390,9 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         g_comp_channels_dirty = 0u;
         g_msgq_count       = 0u;
         g_msgq_head        = 0u;
+#ifdef MC_COMP_T096_BADGE
+        mc_companion_ui_mark_seen();
+#endif
         g_comp_conn_cnt    = 0u;
         g_comp_ch_inited   = 0u;
         mc_companion_init_channels();
