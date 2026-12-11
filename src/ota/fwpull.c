@@ -512,9 +512,17 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
         u32 idx = mc_udiv32(offset - ld->patch_off, FWSHARE_PIECE_LEN);
         u8 req[2u + FWSHARE_PIECE_LEN];
         u8 rsp[8];
+        if (!mc_ota_owns_session(ota_sess, g_fwp.owned_session)) {
+            fwp_set_status("session taken over");
+            return -1;
+        }
         mc_wr_le16(req, (u16)idx);
         memcpy(req + 2u, piece, want);
         mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_DATA, req, 2u + want, rsp, sizeof(rsp));
+        if (!mc_ota_has_chunk(ota_sess, g_fwp.owned_session, idx)) {
+            fwp_set_status("flash write failed");
+            return -1;
+        }
     }
 
     if (next < ld->file_len) {
@@ -609,7 +617,12 @@ static void fwp_collect_candidates(const NodeState *node) {
     g_fwp.saw_too_large = 0u;
 }
 
-static void fwp_finish_query_none_or_large(u32 now_ms) {
+static u32 fwp_retry_resume(void *ota_sess, u32 now_ms);
+static void fwp_abort_owned(void *ota_sess);
+
+static void fwp_finish_query_none_or_large(void *ota_sess, u32 now_ms) {
+    if (fwp_retry_resume(ota_sess, now_ms)) return;
+    if (g_fwp.has_resume) fwp_abort_owned(ota_sess);
     g_fwp.step        = FWP_STEP_SLEEP;
     g_fwp.by_hand     = FWP_HAND_NONE;
     g_fwp.server_down = 0u;
@@ -746,24 +759,29 @@ static void fwp_show_ready_prompt(u32 now_ms) {
     fwp_ui_mark_dirty();
 }
 
+static u32 fwp_retry_resume(void *ota_sess, u32 now_ms) {
+    if (g_fwp.resume_rounds >= FWP_MAX_RESUME_ROUNDS || !g_fwp.has_resume ||
+        !mc_ota_owns_session(ota_sess, g_fwp.res_session)) return 0u;
+    g_fwp.resume_rounds++;
+    g_fwp.step = FWP_STEP_SLEEP;
+    g_fwp.at_ms = now_ms + FWP_RESUME_RETRY_MS;
+    fwp_set_progress_status("paused ", "(retry 5m)", g_fwp.res_offset, g_fwp.res_file_len);
+    /* Release the modal overlay while rediscovering a source. */
+    fwp_clear_ui_overlay();
+    fwp_set_ui_chk(OTA_CHK_NO_REPLY);
+    fwp_tags_clear();
+    return 1u;
+}
+
 static void fwp_pause(void *ota_sess, u32 now_ms, const char *why) {
-    if (g_fwp.step == FWP_STEP_GET && g_fwp.loader.started &&
-        g_fwp.resume_rounds < FWP_MAX_RESUME_ROUNDS) {
-        fwp_record_resume(ota_sess, g_fwp.get_offset);
-        g_fwp.resume_rounds++;
-        g_fwp.step  = FWP_STEP_SLEEP;
-        g_fwp.at_ms = now_ms + FWP_RESUME_RETRY_MS;
-        fwp_set_progress_status("paused ", "(retry 5m)", g_fwp.get_offset, g_fwp.file_len);
-        /* Release modal OTA overlay during 5m LoRa backoff so UI/button stays usable */
-        fwp_clear_ui_overlay();
-        fwp_set_ui_chk(OTA_CHK_NO_REPLY);
-    } else {
-        fwp_abort_owned(ota_sess);
-        g_fwp.step    = FWP_STEP_SLEEP;
-        g_fwp.by_hand = FWP_HAND_NONE;
-        g_fwp.at_ms   = now_ms + FWP_RETRY_LATER_MS;
-        fwp_set_status(why ? why : "retry later");
-    }
+    if (g_fwp.step == FWP_STEP_GET) fwp_record_resume(ota_sess, g_fwp.get_offset);
+    if (fwp_retry_resume(ota_sess, now_ms)) return;
+
+    fwp_abort_owned(ota_sess);
+    g_fwp.step    = FWP_STEP_SLEEP;
+    g_fwp.by_hand = FWP_HAND_NONE;
+    g_fwp.at_ms   = now_ms + FWP_RETRY_LATER_MS;
+    fwp_set_status(why ? why : "retry later");
     fwp_tags_clear();
 }
 
@@ -816,6 +834,18 @@ static void fwp_schedule_commit(u32 now_ms) {
     if (dec_p) *dec_p = OTA_DECISION_NONE;
     if (st_p)  *st_p  = OTA_UI_VERIFYING;
     fwp_ui_mark_dirty();
+}
+
+static u32 fwp_install_pending(void) {
+    return g_fwp.step == FWP_STEP_INSTALL || g_fwp.step == FWP_STEP_COMMIT_DELAY;
+}
+
+static void fwp_disarm_auto_install(void) {
+    g_fwp.step = FWP_STEP_READY;
+    g_fwp.prompt_until_ms = 0u;
+    fwp_clear_ui_overlay();
+    fwp_set_ready_status();
+    fwp_set_ui_chk(OTA_CHK_AVAILABLE);
 }
 
 static void fwp_start_install(u32 now_ms) {
@@ -904,9 +934,13 @@ u32 mc_fwpull_trigger(void *node_p, void *ota_sess, u32 now_ms, u32 install_afte
         return 0u;
     }
 
-    if (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) {
+    if (!install_after && fwp_install_pending() && g_fwp.by_hand == FWP_HAND_NONE) {
+        fwp_disarm_auto_install();
+    }
+    if (g_fwp.step == FWP_STEP_READY || fwp_install_pending()) {
         if (install_after) {
-            fwp_start_install(now_ms);
+            g_fwp.by_hand = FWP_HAND_UPDATE;
+            if (g_fwp.step != FWP_STEP_COMMIT_DELAY) fwp_start_install(now_ms);
         } else if (g_fwp.step == FWP_STEP_READY) {
             fwp_show_ready_prompt(now_ms);
         }
@@ -914,6 +948,7 @@ u32 mc_fwpull_trigger(void *node_p, void *ota_sess, u32 now_ms, u32 install_afte
     }
     if (g_fwp.step != FWP_STEP_SLEEP) {
         if (install_after) g_fwp.by_hand = FWP_HAND_UPDATE;
+        else if (g_fwp.by_hand == FWP_HAND_NONE) g_fwp.by_hand = FWP_HAND_CHECK;
         /* Allow manual button/CLI re-check during FETCHING/retry wait without waiting a full minute
          * (2s anti-spam guard so rapid presses don't flood LoRa). */
         if (g_fwp.step == FWP_STEP_QUERY && (u32)(now_ms - g_fwp.last_query_tx_ms) >= 2000u) {
@@ -925,7 +960,8 @@ u32 mc_fwpull_trigger(void *node_p, void *ota_sess, u32 now_ms, u32 install_afte
         return 1u;
     }
 
-    g_fwp.by_hand          = install_after ? FWP_HAND_UPDATE : FWP_HAND_CHECK;
+    if (install_after || g_fwp.by_hand != FWP_HAND_UPDATE)
+        g_fwp.by_hand = install_after ? FWP_HAND_UPDATE : FWP_HAND_CHECK;
     g_fwp.resume_rounds    = 0u;
     g_fwp.fresh            = 1u;
     g_fwp.server_down      = 0u;
@@ -970,9 +1006,18 @@ u32 mc_fwpull_cli_start(void *node_p, void *ota_sess, u32 is_comp, u32 install_a
         return pos;
     }
 
+    if (!install_after && fwp_install_pending() && g_fwp.by_hand == FWP_HAND_NONE) {
+        fwp_disarm_auto_install();
+    }
+    if (fwp_install_pending() && g_fwp.by_hand == FWP_HAND_UPDATE) {
+        mc_buf_puts(resp, cap, &pos, "OK - explicit install pending; poll 'fw' (or run 'fw cancel')");
+        return pos;
+    }
+
     /* Already ready in buffer */
     if (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) {
         if (install_after) {
+            g_fwp.by_hand = FWP_HAND_UPDATE;
             u32 now_sec = mc_udiv32(now_ms, 1000u);
             if (g_fwp.is_repeater && mc_fwstore_any_active_transfer(now_sec)) {
                 g_fwp.step  = FWP_STEP_INSTALL;
@@ -993,6 +1038,7 @@ u32 mc_fwpull_cli_start(void *node_p, void *ota_sess, u32 is_comp, u32 install_a
     }
 
     if (g_fwp.step == FWP_STEP_COMMIT_DELAY) {
+        if (install_after) g_fwp.by_hand = FWP_HAND_UPDATE;
         mc_buf_puts(resp, cap, &pos, "OK - already installing ");
         mc_buf_puts(resp, cap, &pos, g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update");
         mc_buf_puts(resp, cap, &pos, ", rebooting shortly");
@@ -1001,6 +1047,7 @@ u32 mc_fwpull_cli_start(void *node_p, void *ota_sess, u32 is_comp, u32 install_a
 
     /* Already running an active pull */
     if (g_fwp.step != FWP_STEP_SLEEP || g_fwp.wifi_fetching) {
+        if (!install_after && g_fwp.by_hand == FWP_HAND_NONE) g_fwp.by_hand = FWP_HAND_CHECK;
         if (g_fwp.step == FWP_STEP_QUERY && (u32)(now_ms - g_fwp.last_query_tx_ms) >= 2000u) {
             g_fwp.at_ms = now_ms;
             g_fwp.tries = 0u;
@@ -1024,6 +1071,15 @@ u32 mc_fwpull_cli_start(void *node_p, void *ota_sess, u32 is_comp, u32 install_a
             for (u32 i = 0u; i < sl; i++) mc_buf_putc(resp, cap, &pos, st_buf[i]);
         }
         return pos;
+    }
+
+    /* Paused pulls still have an intent; do not turn an explicit update into a check. */
+    if (!install_after && g_fwp.has_resume) {
+        if (g_fwp.by_hand == FWP_HAND_NONE) g_fwp.by_hand = FWP_HAND_CHECK;
+        if (g_fwp.by_hand == FWP_HAND_UPDATE) {
+            mc_buf_puts(resp, cap, &pos, "OK - explicit update paused; poll 'fw' (or run 'fw cancel')");
+            return pos;
+        }
     }
 
     /* Idle: inspect real transport before promising anything */
@@ -1111,12 +1167,14 @@ u32 mc_fwpull_install_now(void *node_p, void *ota_sess, u8 *resp, u32 cap) {
     u32 pos = 0u;
 
     if (g_fwp.step == FWP_STEP_COMMIT_DELAY) {
+        g_fwp.by_hand = FWP_HAND_UPDATE;
         mc_buf_puts(resp, cap, &pos, "OK - already installing ");
         mc_buf_puts(resp, cap, &pos, g_fwp.rel_ver[0] ? g_fwp.rel_ver : "update");
         mc_buf_puts(resp, cap, &pos, ", rebooting shortly");
         return pos;
     }
     if (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) {
+        g_fwp.by_hand = FWP_HAND_UPDATE;
         u32 now_sec = mc_udiv32(now_ms, 1000u);
         if (g_fwp.is_repeater && mc_fwstore_any_active_transfer(now_sec)) {
             g_fwp.step  = FWP_STEP_INSTALL;
@@ -1179,6 +1237,10 @@ u32 mc_fwpull_cancel(void *ota_sess, u8 *resp, u32 cap) {
 }
 
 void mc_fwpull_abort_if_off(void *ota_sess) {
+    if (g_cli_prefs.fw_mode == 0u && g_fwp.by_hand == FWP_HAND_NONE && fwp_install_pending()) {
+        fwp_disarm_auto_install();
+        return;
+    }
     if (g_cli_prefs.fw_mode == 0u && g_fwp.by_hand == FWP_HAND_NONE &&
         g_fwp.step != FWP_STEP_READY && g_fwp.step != FWP_STEP_INSTALL &&
         g_fwp.step != FWP_STEP_COMMIT_DELAY) {
@@ -1336,7 +1398,12 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
         mc_fwpull_trigger(node, ota_sess, now_ms, inst);
     }
 
-    /* STEP_COMMIT_DELAY always runs even if fw.auto == off (explicit user fw install / fw update) */
+    /* Re-check live policy until commit. Explicit installs do not depend on fw.auto. */
+    if (fwp_install_pending() && g_fwp.by_hand == FWP_HAND_NONE && g_cli_prefs.fw_mode != 2u) {
+        fwp_disarm_auto_install();
+    }
+
+    /* Explicit user fw install / fw update runs even if fw.auto == off. */
     if (g_fwp.step == FWP_STEP_COMMIT_DELAY) {
         if ((i32)(now_ms - g_fwp.at_ms) < 0) return 0u;
         fwp_do_commit(node, ota_sess, now_ms);
@@ -1361,6 +1428,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
         u8 dec = dec_p ? (u8)(*dec_p) : 0u;
         if (dec == (u8)OTA_DECISION_ACCEPT) {
             *dec_p = OTA_DECISION_NONE;
+            g_fwp.by_hand = FWP_HAND_UPDATE;
             fwp_start_install(now_ms);
             return 0u;
         }
@@ -1457,7 +1525,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
         if (mc_fwstore_is_ready() && g_cli_prefs.fw_source_len == 0u && !g_fwp.server_down) {
             FwOffer off;
             mc_fwstore_offer_ex(&q, now_sec, 1u, &off);
-            if (off.status == FWSHARE_ST_READY) {
+            if (off.status == FWSHARE_ST_READY && (off.counter > q.counter || !g_fwp.has_resume)) {
                 g_fwp.fresh         = 0u;
                 g_fwp.wifi_fetching = 0u;
                 if (off.counter <= q.counter) {
@@ -1485,7 +1553,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
                 fwp_set_ui_chk(OTA_CHK_FETCHING);
                 return 0u;
             }
-            if (off.status == FWSHARE_ST_NONE) {
+            if (off.status == FWSHARE_ST_NONE && !g_fwp.has_resume) {
                 g_fwp.fresh         = 0u;
                 g_fwp.wifi_fetching = 0u;
                 g_fwp.by_hand       = FWP_HAND_NONE;
@@ -1508,6 +1576,8 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
         /* 2. LoRa neighbor query */
         fwp_collect_candidates(node);
         if (!fwp_select_next_candidate(node)) {
+            if (fwp_retry_resume(ota_sess, now_ms)) return 0u;
+            if (g_fwp.has_resume) fwp_abort_owned(ota_sess);
             g_fwp.by_hand     = FWP_HAND_NONE;
             g_fwp.server_down = 0u;
             g_fwp.at_ms       = now_ms + FWP_RETRY_LATER_MS;
@@ -1536,7 +1606,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
                 g_fwp.tries = 0u;
                 fwp_tags_clear();
             } else if (g_fwp.saw_too_large || g_fwp.saw_none) {
-                fwp_finish_query_none_or_large(now_ms);
+                fwp_finish_query_none_or_large(ota_sess, now_ms);
                 return 0u;
             } else {
                 g_fwp.server_down = 0u;
@@ -1660,7 +1730,7 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
                     g_fwp.at_ms = now_ms + 500u;
                     return 1u;
                 }
-                fwp_finish_query_none_or_large(now_ms);
+                fwp_finish_query_none_or_large(ota_sess, now_ms);
                 return 1u;
             }
             if (flen == 0u || flen > q.max_file) {
@@ -1670,7 +1740,7 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
                     g_fwp.at_ms = now_ms + 500u;
                     return 1u;
                 }
-                fwp_finish_query_none_or_large(now_ms);
+                fwp_finish_query_none_or_large(ota_sess, now_ms);
                 return 1u;
             }
 
@@ -1712,7 +1782,7 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
                 g_fwp.at_ms = now_ms + 500u;
                 return 1u;
             }
-            fwp_finish_query_none_or_large(now_ms);
+            fwp_finish_query_none_or_large(ota_sess, now_ms);
             return 1u;
         }
         if (st == FWSHARE_ST_TOO_LARGE) {
@@ -1722,7 +1792,7 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
                 g_fwp.at_ms = now_ms + 500u;
                 return 1u;
             }
-            fwp_finish_query_none_or_large(now_ms);
+            fwp_finish_query_none_or_large(ota_sess, now_ms);
             return 1u;
         }
         /* UNAVAILABLE / BAD_REQUEST -> try next candidate */
@@ -1730,8 +1800,10 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
             g_fwp.tries = 0u;
             g_fwp.at_ms = now_ms + 500u;
         } else if (g_fwp.saw_too_large || g_fwp.saw_none) {
-            fwp_finish_query_none_or_large(now_ms);
+            fwp_finish_query_none_or_large(ota_sess, now_ms);
         } else {
+            if (fwp_retry_resume(ota_sess, now_ms)) return 1u;
+            if (g_fwp.has_resume) fwp_abort_owned(ota_sess);
             g_fwp.step    = FWP_STEP_SLEEP;
             g_fwp.by_hand = FWP_HAND_NONE;
             g_fwp.at_ms   = now_ms + FWP_RETRY_LATER_MS;
