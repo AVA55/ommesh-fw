@@ -256,8 +256,8 @@ extern u32  mc_ed25519_key_exchange(const u8 *prv64, const u8 *pub32, u8 *secret
 extern u32  mc_encrypt_then_mac(const u8 *sec32, u8 *out, const u8 *plain, u32 plen);
 extern i32  mc_mac_then_decrypt(const u8 *sec32, u8 *out, const u8 *ct, u32 clen);
 
-/* ---------- Simulated 16KB NOR flash (1->0 only, nWRITE <= 2) ---------- */
-#define SIM_FLASH_SZ 16384u
+/* ---------- Simulated 64KB NOR flash (1->0 only, nWRITE <= 2) ---------- */
+#define SIM_FLASH_SZ 65536u
 static ALIGN4 u8 g_flash[SIM_FLASH_SZ];
 static u8  g_nwrite[SIM_FLASH_SZ / 4];
 static u32 g_fl_viol;
@@ -1059,6 +1059,444 @@ int test_main(void) {
         CHECK(g_ota_mock_last_len >= 4u, "lora_ota_data_in_len");
         CHECK_EQ(rd_le16(g_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "lora_ota_data_no_reply");
         t_pass("lora_ota_admin_dispatch_and_data_noreply");
+    }
+
+    /* 17. Exhaustive Repeater / Room Server MCRS Flash Persistence Round-Trip */
+    {
+        extern u32  mc_repeater_load_mcrs_flash(void *node, const void *fl, u32 data_base, u8 *scratch_4k);
+        extern u32  mc_repeater_flush_dirty(void *node, void *ps, const void *fl, u32 data_base,
+                                            u8 *scratch_4k, u32 now_ms, void *retry,
+                                            void (*log_write)(const u8 *, u32));
+        extern u32  mc_repeater_flush_dirty_force(void *node, void *ps, const void *fl, u32 data_base,
+                                                  u8 *scratch_4k, u32 now_ms, void *retry,
+                                                  void (*log_write)(const u8 *, u32));
+        extern u32  mc_repeater_save_clock(void *node, const void *fl, u32 data_base);
+        extern u32  mc_cli_tempradio_tick(void *node, u32 now_ms);
+        extern void mc_cli_prefs_reset(void);
+        extern void mc_cli_region_reset(void);
+        extern void mc_powersave_init(u32 now_ms);
+        extern u8   g_ps_state[32];
+        extern u8   g_gps_cli_cfg[24];
+        extern u8   g_comp_ble_name[32];
+        extern u8   g_tserve[96];
+        extern u8   g_ts_ctx[72];
+        extern u32  g_rptr_admin_cnt;
+        extern u8   g_rptr_admin_acl[16 * 40];
+        extern u8   g_rptr_owner_info[128];
+        extern u8   g_rptr_ro_pass[16];
+        extern u32  g_rptr_seen_size;
+        extern u32  g_rptr_flood_ttl;
+        extern u32  g_rptr_af;
+        extern u32  g_rptr_af_set;
+        extern u8   g_rptr_screen_mode;
+        extern u8   g_rptr_hash_dirty;
+        extern u8   g_rptr_wifi_ssid[36];
+        extern u8   g_rptr_wifi_pwd[68];
+        extern u32  g_rptr_wifi_en;
+        extern u8   g_rptr_mqtt_iata[16];
+        extern u32  g_rptr_mqtt_brokers;
+        extern u8   g_rptr_ota_policy[24];
+        extern u8   g_rptr_ota_roots[128];
+        extern u8   g_rptr_ota_owners[128];
+
+        static ALIGN4 u8 scratch4k[4096];
+        static ALIGN4 u8 retry_st[8];
+#if defined(ARCH_ARM)
+        const void *fl = &g_flops_all;
+#else
+        const void *fl = &g_flops;
+#endif
+        sim_fl_reset();
+        memset(retry_st, 0, sizeof(retry_st));
+        mc_cli_prefs_reset();
+        mc_cli_region_reset();
+        memset(g_ps_state, 0, 32);
+        mc_powersave_init(5000u);
+        memset(g_gps_cli_cfg, 0, 24);
+        memset(g_comp_ble_name, 0, 32);
+        memset(g_tserve, 0, 96);
+        memset(g_ts_ctx, 0, 72);
+        g_rptr_admin_cnt = 0;
+        memset(g_rptr_admin_acl, 0, sizeof(g_rptr_admin_acl));
+        memset(g_rptr_owner_info, 0, sizeof(g_rptr_owner_info));
+        memset(g_rptr_ro_pass, 0, sizeof(g_rptr_ro_pass));
+        g_rptr_seen_size = 0; g_rptr_flood_ttl = 0; g_rptr_af = 0; g_rptr_af_set = 0;
+        g_rptr_screen_mode = 0; g_rptr_hash_dirty = 0;
+        memset(g_rptr_wifi_ssid, 0, sizeof(g_rptr_wifi_ssid));
+        memset(g_rptr_wifi_pwd, 0, sizeof(g_rptr_wifi_pwd));
+        g_rptr_wifi_en = 1u;
+        memset(g_rptr_mqtt_iata, 0, sizeof(g_rptr_mqtt_iata));
+        g_rptr_mqtt_brokers = 0x08u;
+        memset(g_rptr_ota_policy, 0, sizeof(g_rptr_ota_policy));
+        memset(g_rptr_ota_roots, 0, sizeof(g_rptr_ota_roots));
+        memset(g_rptr_ota_owners, 0, sizeof(g_rptr_ota_owners));
+#if defined(ARCH_ARM)
+        mc_acl_clear();
+#elif defined(ARCH_XTENSA)
+        mc_mcrs_acl_clear();
+#endif
+
+        mk_node(g_nodeA, SEED_A, MC_ADV_TYPE_REPEATER);
+        g_nodeA[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+        wr_le32(g_nodeA + NODE_OFF_RTC_SEC, 1735689600u);
+        wr_le32(g_nodeA + NODE_OFF_UPTIME_MS, 5000u);
+
+        /* Nothing dirty initially */
+        CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 5000u, retry_st, 0), 0u, "rt_clean_init");
+
+        /* A. Verify individual dirty triggers: identity, ACL (+ MCRS runtime sync), regions */
+        /* A1. set prv.key -> identity_dirty */
+        u8 new_prv[64], new_pub[32];
+        mc_ed25519_from_seed(SEED_B, new_prv, new_pub);
+        {
+            char cmd_id[160];
+            static const char hx[] = "0123456789abcdef";
+            strcpy(cmd_id, "set prv.key ");
+            for (u32 i = 0; i < 64u; i++) {
+                cmd_id[12u + i * 2u]      = hx[new_prv[i] >> 4];
+                cmd_id[12u + i * 2u + 1u] = hx[new_prv[i] & 0x0Fu];
+            }
+            cmd_id[12u + 128u] = '\0';
+            n = run_cli(cmd_id);
+            CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_set_prv_key");
+        }
+        CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 5100u, retry_st, 0), 1u, "rt_flush_id");
+        CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 5100u, retry_st, 0), 0u, "rt_id_cleared");
+
+        /* A2. setperm -> acl_dirty AND immediate MCRS ACL page sync */
+        const char *acl_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
+        {
+            char cmd_acl[96];
+            strcpy(cmd_acl, "setperm ");
+            strcpy(cmd_acl + 8, acl_hex);
+            strcpy(cmd_acl + 72, " 3");
+            n = run_cli(cmd_acl);
+            CHECK(n == 2u && memcmp(g_out, "OK", 2) == 0, "rt_setperm_ok");
+        }
+#if defined(ARCH_ARM) || defined(ARCH_XTENSA)
+        {
+            u8 acl_req[3] = { MCRS_OPCODE, MCRS_SUB_ACL_PAGE, 0u };
+            u32 alen = mc_mcrs_handle_cmd(g_nodeA, acl_req, 3u, g_out, sizeof(g_out));
+            CHECK(alen == 11u && g_out[2] == 1u && g_out[3] == 1u &&
+                  g_out[4] == 0xA1u && g_out[9] == 0xF6u && g_out[10] == 3u, "rt_setperm_mcrs_sync");
+        }
+#endif
+        CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 5200u, retry_st, 0), 1u, "rt_flush_acl");
+        CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 5200u, retry_st, 0), 0u, "rt_acl_cleared");
+
+        /* A3. regions -> regions_dirty */
+        n = run_cli("region put #testreg");
+        CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_reg_put");
+        n = run_cli("region allowf #testreg");
+        CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_reg_allowf");
+        n = run_cli("region save");
+        CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_reg_save");
+        CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 5300u, retry_st, 0), 1u, "rt_flush_reg");
+        CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 5300u, retry_st, 0), 0u, "rt_reg_cleared");
+
+        /* B. Set EVERY Repeater / Room Server pref via CLI */
+        const char *prefs_cmds[] = {
+            "set name PersistRptr",
+            "password AdminSecret1",
+            "set guest.password GuestSecret2",
+            "set ro.password RoSecret3",
+            "set owner.info LineOne|LineTwo",
+            "set radio 869.618125,62.5,9,7",
+            "set tx 17",
+            "set radio.rxgain off",
+            "set radio.fem.rxgain off",
+            "set repeat off",
+            "set af 2.5",
+            "set seen.size 256",
+            "set flood.ttl 25",
+            "set flood.max 12",
+            "set flood.max.unscoped 5",
+            "set flood.max.advert 3",
+            "set allow.read.only on",
+            "set loop.detect moderate",
+            "set advert.interval 120",
+            "set flood.advert.interval 12",
+            "set int.thresh 14",
+            "set cad off",
+            "set rxdelay 1.25",
+            "set txdelay 0.75",
+            "set direct.txdelay 0.45",
+            "set agc.reset.interval 300",
+            "set multi.acks 1",
+            "set max.resend 3",
+            "set dyncr on",
+            "set path.hash.mode 2",
+            "set room on",
+            "set led off",
+            "set screen manual",
+            "set lat -33.868820",
+            "set lon 151.209295",
+            "set advert.loc share",
+            "set adc.multiplier 1.735",
+            "set batt.cutoff 3150",
+            "set batt.resume 3750",
+            "set batt.sleep 45",
+            "set bridge.enabled on",
+            "set bridge.delay 750",
+            "set bridge.source rx",
+            "set bridge.channel 6",
+            "set bridge.secret MYBRIDGE",
+            "set bridge.baud 57600",
+            "set wifi.ssid TestMeshAP",
+            "set wifi.pwd SuperSecretWifi",
+            "set wifi.enabled off",
+            "set mqtt.iata SVO",
+            "set mqtt.ommesh on",
+            "set mqtt.status off",
+            "set mqtt.packets off",
+            "set mqtt.tx off",
+            "set mqtt.raw on",
+            "set mqtt.owner 4444444444444444444444444444444444444444444444444444444444444444",
+            "set mqtt.email ops@ommesh.ru",
+            "set fw.root 1111111111111111111111111111111111111111111111111111111111111111",
+            "set fw.owner 2222222222222222222222222222222222222222222222222222222222222222",
+            "set fw.auto download",
+            "set fw.channel dev",
+            "set fw.serve on",
+            "set fw.server ota.example.org:8443",
+            "set fw.source aabbccddeeff",
+            "set time.sync auto",
+            "set time.key 3333333333333333333333333333333333333333333333333333333333333333",
+            "set time.serve on",
+            "set time.beacon 12",
+            "set time.server ntp.example.org",
+            "gps on",
+            "gps period 15m",
+            "gps firstfix 20m",
+            "set tz.offset +5.5",
+            "set ble.name CustomBleRptr",
+            "time 1795000123",
+        };
+        for (u32 i = 0; i < (u32)(sizeof(prefs_cmds) / sizeof(prefs_cmds[0])); i++) {
+            n = run_cli(prefs_cmds[i]);
+            CHECK(n >= 2u && memcmp(g_out, "Err", 3) != 0 && memcmp(g_out, "ERR", 3) != 0 &&
+                  memcmp(g_out, "Unknown", 7) != 0, prefs_cmds[i]);
+        }
+
+        /* Verify set time.key immediately updated runtime g_ts_ctx (Bug #11) */
+        CHECK_EQ(g_ts_ctx[18], 1u, "rt_time_key_rt_en");
+        CHECK_EQ(g_ts_ctx[40], 0x33u, "rt_time_key_rt_byte0");
+        CHECK_EQ(g_ts_ctx[71], 0x33u, "rt_time_key_rt_byte31");
+
+        /* Verify set freq / set tx / set radio.rxgain during active tempradio (Bug #11) */
+        n = run_cli("tempradio 915.0,125,7,5,10");
+        CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_tempradio_start");
+        mc_cli_tempradio_tick(g_nodeA, 6000u);
+        mc_cli_tempradio_tick(g_nodeA, 8500u);
+        CHECK_EQ(rd_le32(g_nodeA + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ), 915000000u, "rt_tempradio_active");
+        n = run_cli("set freq 868.123456");
+        CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_set_freq_during_temp");
+        n = run_cli("set tx 14");
+        CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_set_tx_during_temp");
+        n = run_cli("set radio.rxgain on");
+        CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_set_rxgain_during_temp");
+
+        /* Verify backoff honored by normal flush and bypassed by force flush (Bug #5) */
+        wr_le32(retry_st + 0u, 50000u); /* next_retry_ms */
+        retry_st[4] = 2u;               /* fail_streak */
+        CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 6100u, retry_st, 0), 0u, "rt_backoff_skips");
+        CHECK_EQ(mc_repeater_flush_dirty_force(g_nodeA, g_ps_state, fl, 0u, scratch4k, 6100u, retry_st, 0), 1u, "rt_force_flushes");
+        CHECK_EQ(retry_st[4], 0u, "rt_force_clears_streak");
+        CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 6200u, retry_st, 0), 0u, "rt_all_clean_after_force");
+
+        /* Save Blob::Clock (0x0800u raised by `time 1795000123`) */
+        CHECK((rd_le16(g_nodeA + NODE_OFF_FLAGS) & 0x0800u) != 0u, "rt_clk_flag_set");
+        CHECK_EQ(mc_repeater_save_clock(g_nodeA, fl, 0u), 1u, "rt_save_clock");
+        CHECK_EQ(g_fl_viol, 0u, "rt_nor_rules_save");
+
+        /* C. WIPE ALL RAM STATE to simulate cold reboot */
+        memset(g_nodeA, 0, NODE_STRUCT_SIZE);
+        g_nodeA[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+        g_nodeA[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+        wr_le16(g_nodeA + NODE_OFF_FLAGS, 1u);
+        wr_le32(g_nodeA + NODE_OFF_RTC_SEC, 1700000000u);
+        mc_cli_prefs_reset();
+        mc_cli_region_reset();
+        memset(g_ps_state, 0, 32);
+        mc_powersave_init(5000u);
+        memset(g_gps_cli_cfg, 0, 24);
+        memset(g_comp_ble_name, 0, 32);
+        memset(g_tserve, 0, 96);
+        memset(g_ts_ctx, 0, 72);
+        g_rptr_admin_cnt = 0;
+        memset(g_rptr_admin_acl, 0, sizeof(g_rptr_admin_acl));
+        memset(g_rptr_owner_info, 0, sizeof(g_rptr_owner_info));
+        memset(g_rptr_ro_pass, 0, sizeof(g_rptr_ro_pass));
+        g_rptr_seen_size = 0; g_rptr_flood_ttl = 0; g_rptr_af = 0; g_rptr_af_set = 0;
+        g_rptr_screen_mode = 0; g_rptr_hash_dirty = 0;
+        memset(g_rptr_wifi_ssid, 0, sizeof(g_rptr_wifi_ssid));
+        memset(g_rptr_wifi_pwd, 0, sizeof(g_rptr_wifi_pwd));
+        g_rptr_wifi_en = 1u;
+        memset(g_rptr_mqtt_iata, 0, sizeof(g_rptr_mqtt_iata));
+        g_rptr_mqtt_brokers = 0u;
+        memset(g_rptr_ota_policy, 0, sizeof(g_rptr_ota_policy));
+        memset(g_rptr_ota_roots, 0, sizeof(g_rptr_ota_roots));
+        memset(g_rptr_ota_owners, 0, sizeof(g_rptr_ota_owners));
+#if defined(ARCH_ARM)
+        mc_acl_clear();
+#elif defined(ARCH_XTENSA)
+        mc_mcrs_acl_clear();
+#endif
+
+        /* D. Reload from flash and simulate boot init (preserve bridge_active across powersave_init) */
+        CHECK_EQ(mc_repeater_load_mcrs_flash(g_nodeA, fl, 0u, scratch4k), 1u, "rt_reload_id");
+        {
+            u8 br_act = g_ps_state[PS_OFF_BRIDGE_ACTIVE];
+            mc_powersave_init(100u);
+            g_ps_state[PS_OFF_BRIDGE_ACTIVE] = br_act;
+        }
+
+        /* E. Assert EVERY SINGLE SETTING survived 100% identically */
+        CHECK_MEM(g_nodeA + NODE_OFF_PRV_KEY, new_prv, 64, "rt_id_prv");
+        CHECK_MEM(g_nodeA + NODE_OFF_PUB_KEY, new_pub, 32, "rt_id_pub");
+        CHECK_EQ(rd_le32(g_nodeA + NODE_OFF_RTC_SEC), 1795000124u, "rt_clock_persisted");
+        CHECK_MEM(g_nodeA + NODE_OFF_NAME, "PersistRptr", 12, "rt_name");
+        CHECK_MEM(g_nodeA + NODE_OFF_ADMIN_PASS, "AdminSecret1", 13, "rt_admin_pass");
+        CHECK_MEM(g_nodeA + NODE_OFF_GUEST_PASS, "GuestSecret2", 13, "rt_guest_pass");
+        CHECK_MEM(g_rptr_ro_pass, "RoSecret3", 10, "rt_ro_pass");
+        CHECK_MEM(g_rptr_owner_info, "LineOne\nLineTwo", 16, "rt_owner_info");
+
+        /* Radio: exact 6-digit Hz precision + tempradio didn't overwrite bw/sf/cr! */
+        CHECK_EQ(rd_le32(g_nodeA + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ), 868123456u, "rt_freq_hz_exact");
+        CHECK_EQ(rd_le32(g_nodeA + NODE_OFF_RADIO + RCFG_OFF_BW_HZ), 62500u, "rt_bw_kept");
+        CHECK_EQ(g_nodeA[NODE_OFF_RADIO + RCFG_OFF_SF], 9u, "rt_sf_kept");
+        CHECK_EQ(g_nodeA[NODE_OFF_RADIO + RCFG_OFF_CR], 7u, "rt_cr_kept");
+        CHECK_EQ((i32)(i8)g_nodeA[NODE_OFF_RADIO + RCFG_OFF_TX_POWER], 14, "rt_tx_during_temp");
+        CHECK_EQ(g_nodeA[NODE_OFF_RADIO + RCFG_OFF_FLAGS] & 1u, 1u, "rt_rxgain_during_temp");
+
+        /* NodeState fields & flags */
+        CHECK_EQ(rd_le16(g_nodeA + NODE_OFF_FLAGS) & 1u, 0u, "rt_repeat_off");
+        CHECK((rd_le16(g_nodeA + NODE_OFF_FLAGS) & NODE_FLAG_LED_OFF) != 0u, "rt_led_off");
+        CHECK((rd_le16(g_nodeA + NODE_OFF_FLAGS) & NODE_FLAG_POWERSAVING) == 0u, "rt_ps_off_with_bridge");
+        CHECK_EQ((rd_le16(g_nodeA + NODE_OFF_FLAGS) >> NODE_FLAG_HASH_MODE_SHIFT) & 3u, 2u, "rt_hash_mode");
+        CHECK_EQ(g_nodeA[NODE_OFF_MAX_HOPS], 12u, "rt_flood_max");
+        CHECK_EQ(g_nodeA[NODE_OFF_FLOOD_MAX_UNSCOPED], 5u, "rt_flood_unscoped");
+        CHECK_EQ(g_nodeA[NODE_OFF_FLOOD_MAX_ADVERT], 3u, "rt_flood_advert");
+        CHECK_EQ(rd_le16(g_nodeA + 1002u), 256u, "rt_seen_size");
+        CHECK_EQ(g_nodeA[1004u], 25u, "rt_flood_ttl");
+        CHECK_EQ((i32)rd_le32(g_nodeA + NODE_OFF_LAT), -33868820, "rt_lat");
+        CHECK_EQ((i32)rd_le32(g_nodeA + NODE_OFF_LON), 151209295, "rt_lon");
+        CHECK_EQ(g_nodeA[NODE_OFF_ADVERT_LOC_POLICY], (u32)ADVERT_LOC_SHARE, "rt_advert_loc");
+        CHECK_EQ(rd_le16(g_nodeA + NODE_OFF_ADC_MULT_X1000), 1735u, "rt_adc_mult");
+        CHECK_EQ((i32)(i8)g_nodeA[NODE_OFF_TZ_QUARTER_HRS], 22, "rt_tz_offset");
+        CHECK_EQ(rd_le16(g_nodeA + NODE_OFF_GPS_PERIOD_S), 900u, "rt_node_gps_period");
+
+        /* v1.19 GPS periodic, BLE name, TimeServe, TimeSync, Bridge, Wi-Fi, MQTT, OTA, ACL */
+        CHECK_EQ(g_gps_cli_cfg[0], 1u, "rt_gps_en");
+        CHECK_EQ(rd_le32(g_gps_cli_cfg + 4u), 900u, "rt_gps_period");
+        CHECK_EQ(rd_le32(g_gps_cli_cfg + 8u), 1200u, "rt_gps_firstfix");
+        CHECK((g_gps_cli_cfg[2] & 0x08u) != 0u, "rt_gps_firstfix_flag");
+        CHECK_MEM(g_comp_ble_name, "CustomBleRptr", 14, "rt_ble_name");
+
+        CHECK_EQ(g_tserve[0], 1u, "rt_tserve_en");
+        CHECK_EQ(g_tserve[1], 12u, "rt_tserve_beacons");
+        CHECK_MEM(g_tserve + 28u, "ntp.example.org", 16, "rt_tserve_server");
+        CHECK_EQ(g_ts_ctx[18], 1u, "rt_time_key_reloaded");
+        CHECK_EQ(g_ts_ctx[40], 0x33u, "rt_time_key_reloaded_val");
+
+        CHECK_EQ(g_ps_state[PS_OFF_BRIDGE_ACTIVE], 1u, "rt_bridge_en");
+        CHECK_EQ(g_rptr_screen_mode, 1u, "rt_screen_manual");
+        CHECK_MEM(g_rptr_wifi_ssid, "TestMeshAP", 11, "rt_wifi_ssid");
+        CHECK_MEM(g_rptr_wifi_pwd, "SuperSecretWifi", 16, "rt_wifi_pwd");
+        CHECK_EQ(g_rptr_wifi_en, 0u, "rt_wifi_en_off");
+        CHECK_MEM(g_rptr_mqtt_iata, "SVO", 4, "rt_mqtt_iata");
+        CHECK_EQ(rd_le32(g_rptr_ota_policy + 4u), 1u, "rt_fw_root_cnt");
+        CHECK_EQ(g_rptr_ota_roots[0], 0x11u, "rt_fw_root_val");
+        CHECK_EQ(rd_le32(g_rptr_ota_policy + 12u), 1u, "rt_fw_owner_cnt");
+        CHECK_EQ(g_rptr_ota_owners[0], 0x22u, "rt_fw_owner_val");
+
+        CHECK_EQ(g_rptr_admin_cnt, 1u, "rt_acl_cnt");
+        CHECK_EQ(g_rptr_admin_acl[0], 0xA1u, "rt_acl_pub0");
+        CHECK_EQ(g_rptr_admin_acl[32], 3u, "rt_acl_perm");
+
+        /* CLI get verification for every CliPrefs & region field */
+        const char *expect_pairs[][2] = {
+            { "get radio.fem.rxgain",      "> off" },
+            { "get af",                    "> 2.5" },
+            { "get allow.read.only",       "> on" },
+            { "get loop.detect",           "> moderate" },
+            { "get advert.interval",       "> 120" },
+            { "get flood.advert.interval", "> 12" },
+            { "get int.thresh",            "> 14" },
+            { "get cad",                   "> off" },
+            { "get rxdelay",               "> 1.25" },
+            { "get txdelay",               "> 0.75" },
+            { "get direct.txdelay",        "> 0.45" },
+            { "get agc.reset.interval",    "> 300" },
+            { "get multi.acks",            "> 1" },
+            { "get dyncr",                 "> on" },
+            { "get room",                  "> on" },
+            { "get batt.cutoff",           "> 3.15V" },
+            { "get batt.resume",           "> 3.75V" },
+            { "get batt.sleep",            "> 45 min" },
+            { "get bridge.delay",          "> 750" },
+            { "get bridge.source",         "> logRx" },
+            { "get bridge.channel",        "> 6" },
+            { "get bridge.secret",         "> MYBRIDGE" },
+            { "get bridge.baud",           "> 57600" },
+            { "get mqtt.statuscfg",        "> off" },
+            { "get mqtt.packets",          "> off" },
+            { "get mqtt.tx",               "> off" },
+            { "get mqtt.raw",              "> on" },
+            { "get mqtt.owner",            "> 4444444444444444444444444444444444444444444444444444444444444444" },
+            { "get mqtt.email",            "> ops@ommesh.ru" },
+            { "get fw.auto",               "> download" },
+            { "get fw.channel",            "> dev" },
+            { "get fw.serve",              "> on" },
+            { "get fw.server",             "> ota.example.org:8443" },
+            { "get fw.source",             "> AABBCCDD" },
+            { "get time.sync",             "> auto" },
+            { "get time.beacon",           "> 12" },
+            { "get time.server",           "> ntp.example.org" },
+            { "gps",                       "> on (active)" },
+            { "gps period",                "> 900s" },
+            { "gps firstfix",              "> 1200s" },
+            { "get tz.offset",             "> 5.5" },
+            { "get ble.name",              "> CustomBleRptr" },
+        };
+        for (u32 i = 0; i < (u32)(sizeof(expect_pairs) / sizeof(expect_pairs[0])); i++) {
+            n = run_cli(expect_pairs[i][0]);
+            u32 elen = (u32)strlen(expect_pairs[i][1]);
+            CHECK(n == elen && memcmp(g_out, expect_pairs[i][1], elen) == 0, expect_pairs[i][0]);
+        }
+        n = run_cli("get max.resend");
+        CHECK(n >= 3u && memcmp(g_out, "> 3", 3) == 0, "get max.resend");
+        n = run_cli("region");
+        CHECK(n > 0u && t_memfind(g_out, n, "#testreg", 8) >= 0, "rt_region_reloaded");
+
+        /* F. Verify `set fw.root off` persists root_cnt == 0 (never resurrects default root),
+         *    `set time.key default` clears runtime custom key immediately (Bugs #4 & #11),
+         *    and `set bridge.enabled off` + `powersaving on` round-trips cleanly */
+        n = run_cli("set fw.root off");
+        CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_fw_root_off");
+        n = run_cli("set time.key default");
+        CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_time_key_def");
+        CHECK_EQ(g_ts_ctx[18], 0u, "rt_time_key_rt_cleared");
+        n = run_cli("set bridge.enabled off");
+        CHECK(n >= 2u && memcmp(g_out, "OK", 2) == 0, "rt_bridge_off");
+        n = run_cli("powersaving on");
+        CHECK(n >= 2u && memcmp(g_out, "on", 2) == 0, "rt_ps_on_cmd");
+        CHECK_EQ(mc_repeater_flush_dirty_force(g_nodeA, g_ps_state, fl, 0u, scratch4k, 7000u, retry_st, 0), 1u, "rt_flush_root_off");
+
+        /* Simulate pre-populated built-in root before reload, then reload */
+        memset(g_rptr_ota_roots, 0xAA, 32);
+        wr_le32(g_rptr_ota_policy + 4u, 1u);
+        wr_le16(g_nodeA + NODE_OFF_FLAGS, 1u);
+        mc_cli_prefs_reset();
+        CHECK_EQ(mc_repeater_load_mcrs_flash(g_nodeA, fl, 0u, scratch4k), 1u, "rt_reload_root_off");
+        CHECK_EQ(rd_le32(g_rptr_ota_policy + 4u), 0u, "rt_fw_root_stays_off");
+        CHECK((rd_le16(g_nodeA + NODE_OFF_FLAGS) & NODE_FLAG_POWERSAVING) != 0u, "rt_ps_on_reloaded");
+        CHECK_EQ(g_ps_state[PS_OFF_BRIDGE_ACTIVE], 0u, "rt_bridge_off_reloaded");
+        n = run_cli("get fw.root");
+        CHECK(n > 0u && t_memfind(g_out, n, "none", 4) >= 0, "rt_get_fw_root_none");
+        CHECK_EQ(g_fl_viol, 0u, "rt_nor_rules_final");
+
+        t_pass("repeater_exhaustive_flash_roundtrip");
     }
 
     t_puts("=== ALL RS-EXT TESTS PASSED ===\n");

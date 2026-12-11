@@ -147,6 +147,10 @@ _xt_level1_handler:
      * and/or GPIO wakeup (bit 14) fired (preserving BLE IRQs 12/13!). */
     wsr     a2, excsave1
     wsr     a3, misc0
+    rsr     a2, exccause
+    beqi    a2, 4, .Lxt_level1_irq
+    j       .Lxt_fault              /* do not use the interrupted stack/IRQ path */
+.Lxt_level1_irq:
     rsr     a2, interrupt
     rsr     a3, intenable
     and     a2, a2, a3
@@ -170,6 +174,28 @@ _xt_level1_handler:
     rsr     a3, misc0
     rsr     a2, excsave1
     rfe
+
+.Lxt_fault:
+    movi    a4, g_fault_marker
+    movi    a5, 0                   /* invalidate any older record */
+    s32i    a5, a4, 0
+    rsr     a5, epc1
+    s32i    a5, a4, 4
+    rsr     a5, exccause
+    s32i    a5, a4, 8
+    rsr     a5, excvaddr
+    s32i    a5, a4, 12
+    memw
+    movi    a5, 0x46554C54          /* publish the completed record */
+    s32i    a5, a4, 0
+    memw
+    movi    a4, 0x60008000          /* RTC_CNTL_BASE */
+    l32i    a5, a4, 0
+    movi    a6, 0x80000000          /* SW_SYS_RST */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+1:  j       1b
 
 .Lxt_irq_full:
     /* Full 64-register-file save (Windowed-ABI safe, PS.EXCM=1 throughout save) */
@@ -278,13 +304,6 @@ _xt_level1_handler:
     .type _xt_irq_dispatch_c, @function
 _xt_irq_dispatch_c:
     entry   sp, 48
-    rsr     a2, exccause
-    beqi    a2, 4, .Lxt_is_irq
-    /* Synchronous CPU exception (EXCCAUSE != 4): halt cleanly */
-.Lxt_exc_halt:
-    j       .Lxt_exc_halt
-
-.Lxt_is_irq:
     rsr     a2, interrupt
     rsr     a3, intenable
     and     a4, a2, a3              /* a4 = active enabled IRQs */

@@ -49,7 +49,7 @@ typedef struct {
     u32 lastmod;
     i32 out_lat;
     i32 out_lon;
-    u32 _rsv;
+    u32 out_path_ts; /* RTC sec when out_path was last accepted (PR #2569 10s stickiness) */
 } CompContact;
 
 _Static_assert(offsetof(CompContact, pub_key)        == 0,   "CompContact pub_key");
@@ -66,7 +66,9 @@ _Static_assert(sizeof(CompContact)                   == COMP_CONT_STRIDE, "CompC
 
 typedef struct {
     u16 len;
-    u8  data[COMP_MSGQ_STRIDE - 2];
+    u8  data[COMP_MAX_FRAME_SIZE];
+    u8  ui_pending;
+    u8  _pad;
 } CompMsgQSlot;
 
 _Static_assert(sizeof(CompMsgQSlot) == COMP_MSGQ_STRIDE, "CompMsgQSlot size");
@@ -121,6 +123,7 @@ extern u8           g_comp_hash_mode;
 extern u32          g_comp_app_ver;
 extern u32          g_comp_ch_inited;
 extern CompChannel  g_comp_channels[COMP_MAX_CHANNELS];
+extern u32          g_comp_channels_dirty;
 
 extern u32          g_comp_contact_cnt;
 extern u32          g_comp_contact_iter;
@@ -167,7 +170,6 @@ extern u8           g_comp_gps_en;
 extern u8           g_comp_screen_mode;
 extern u8           g_comp_autoadd_hops;
 extern u8           g_comp_screen_dirty;
-extern u8           g_comp_loc_policy;
 extern u8           g_comp_multi_acks;
 extern u8           g_comp_fg_en;
 extern u8           g_comp_fw_auto;
@@ -180,7 +182,9 @@ extern u32          g_comp_ble_pin;
 extern u32          g_comp_pin;          /* alias for g_comp_ble_pin (Xtensa app_companion.S) */
 extern u32          g_comp_pin_dirty;
 extern u32          g_comp_name_dirty;
+extern u8           g_comp_explicit_save_req;
 extern u32          g_comp_contacts_dirty;
+extern u8           g_comp_identity_dirty;
 extern u32          g_comp_mcrs_base;
 extern u32          g_comp_mcrs_size;
 extern u32          g_comp_mclg_off;
@@ -191,6 +195,8 @@ extern u8           g_comp_autoadd_cfg;
 extern u8           g_comp_ui_show_clock;
 extern u8           g_comp_ts_dirty;
 extern u8           g_comp_gps_dirty;
+extern u8           g_comp_rx_consumed;
+extern u32          g_comp_ack_delay_ms;
 extern i32          g_comp_tz_sec;
 
 extern OtaPolicy    g_comp_ota_policy;
@@ -205,6 +211,12 @@ void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_le
 void mc_companion_init_channels(void);
 u32  mc_companion_push_msg(const u8 *body, u32 body_len);
 u32  mc_companion_pop_msg(u8 *out_body);
+#if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
+#define MC_COMP_T096_BADGE 1
+u32  mc_companion_ui_pending_messages(void);
+void mc_companion_ui_mark_seen(void);
+u32  mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32));
+#endif
 void mc_companion_apply_flood_scope(Packet *pkt);
 
 u32  mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
@@ -220,9 +232,20 @@ u32  mc_companion_ota_check_trigger(NodeState *node, void *ota_sess, Packet *out
 u32  mc_companion_ota_check_rx(NodeState *node, const Packet *pkt);
 
 u32  mc_companion_find_pub_by_prefix6(const u8 *prefix6, u8 *out_pub32);
+u32  mc_companion_save_identity(const NodeState *node, const FlashOps *fl, u32 comp_base);
+u32  mc_companion_save_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
+u32  mc_companion_load_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
 u32  mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size);
 u32  mc_companion_load_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k);
 #if defined(ARCH_ARM)
+u32 mc_identity_decode(const u8 *record, u32 public_first, u8 *private_out, u8 *public_out);
+u32 mc_identity_read_pair(const FlashOps *ops, u32 base, u8 *out, u32 historical);
+u32 mc_identity_read_lfs(const u8 *flash, u32 len, u8 *out);
+u32 mc_identity_proven_blank(const FlashOps *ops, u32 start, u32 len);
+u32 mc_promicro_companion_identity_boot(NodeState *node, const FlashOps *fl, u8 *scratch,
+                                       u32 *out_fem_lna, const u8 *lfs, u32 lfs_size,
+                                       void (*rng_fill)(u8 *, u32));
+
 u32  mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
                                   u8 *scratch_4k, u32 *out_fem_lna);
 u32  mc_companion_lnt_take_back(NodeState *node, const FlashOps *fl, u8 *scratch_4k);
@@ -264,6 +287,7 @@ extern u32  mc_mcrs_queue_peer_data(const u8 *frame, u32 len) __attribute__((wea
 extern u32  mc_ack_table_add(void *tbl, u32 ack_crc, u32 now_ms, const u8 *peer_pub32) __attribute__((weak));
 extern u32  mc_ack_table_touch(void *tbl, u32 ack_crc, u32 now_ms) __attribute__((weak));
 extern u32  mc_ack_table_match(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));
+extern u32  mc_ack_table_match_ex(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));
 extern u32  mc_timesync_rx_packet(NodeState *node, const Packet *pkt) __attribute__((weak));
 extern u32  mc_timesync_build_req(NodeState *node, Packet *out_pkt) __attribute__((weak));
 extern void mc_timesync_note_set(NodeState *node, u32 state) __attribute__((weak));

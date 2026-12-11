@@ -392,18 +392,39 @@ hal_read_batt_mv:
     cmp     r0, #0
     it      lt
     movlt   r0, #0
-    ldrh    r1, [r4, #BCFG_BATT_MV_X1000]
     ldr     r2, =g_node_state
     cmp     r2, #0
-    beq     10f
+    beq     .Lbatt_def_scale
     ldrh    r3, [r2, #NODE_OFF_ADC_MULT_X1000]
     cmp     r3, #0
-    it      ne
-    movne   r1, r3
-10:
+    beq     .Lbatt_def_scale
+
+    /* Custom adc.multiplier (divider ratio x1000): compute pin_mv from 12-bit
+     * SAADC sample and BCFG_BATT_GAIN (600 mV internal ref: gain 0..5 -> V_fs = (6-gain)*600 mV),
+     * then batt_mv = (pin_mv * adc_mult_x1000 + 500) / 1000. */
+    ldrb    r1, [r4, #BCFG_BATT_GAIN]
+    cmp     r1, #5
+    it      hi
+    movhi   r1, #0                  /* guard invalid gain -> GAIN1_6 (3600 mV) */
+    rsb     r1, r1, #6              /* 6 - gain (1..6) */
+    movw    r2, #600
+    mul     r1, r1, r2              /* V_fs in mV (600..3600) */
+    mul     r0, r0, r1              /* raw * V_fs (max 4095*3600 = 14,742,000) */
+    add     r0, r0, #2048
+    lsrs    r0, r0, #12             /* pin_mv = (raw * V_fs + 2048) >> 12 */
+    mul     r0, r0, r3              /* pin_mv * adc_mult_x1000 (max 3600*10000 = 36,000,000) */
+    addw    r0, r0, #500
+    movw    r1, #1000
+    udiv    r0, r0, r1
+    b       .Lbatt_ema_chk
+
+.Lbatt_def_scale:
+    ldrh    r1, [r4, #BCFG_BATT_MV_X1000]
     mul     r0, r0, r1
     movw    r1, #1000
     udiv    r0, r0, r1
+
+.Lbatt_ema_chk:
 
     /* EMA (alpha=1/4, Q4 fixed-point) + 25 mV hysteresis deadband to prevent status-bar/EPD flicker */
     ldr     r4, =saadc_ema_q4
@@ -443,6 +464,27 @@ hal_read_batt_mv:
     movw    r0, #3700               /* fallback nominal 3.7 V */
     pop     {r4-r6, pc}
     .size hal_read_batt_mv, . - hal_read_batt_mv
+
+/* ----------------------------------------------------------------------------
+ * void hal_batt_ema_reset(void)
+ * Clears SAADC battery EMA state so the next hal_read_batt_mv() returns the
+ * live voltage immediately (used after waking from timed low-battery sleep).
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_batt_ema_reset, "ax", %progbits
+    .global hal_batt_ema_reset
+    .type hal_batt_ema_reset, %function
+    .thumb_func
+hal_batt_ema_reset:
+    movs    r0, #0
+    ldr     r1, =saadc_ema_q4
+    str     r0, [r1]
+    ldr     r1, =saadc_rep_mv
+    str     r0, [r1]
+    bx      lr
+    .ltorg
+    .size hal_batt_ema_reset, . - hal_batt_ema_reset
+
+    .text
 
 
 /* ----------------------------------------------------------------------------

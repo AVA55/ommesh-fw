@@ -76,6 +76,7 @@
 | **Потоковая дельта-OTA** (`zlib` + `bsdiff40`, `Ed25519 MCFW`, `MCIP`, миграция `meshcore-rs`) | **C + ASM установщики** | ✅ USB / BLE / LoRa + установщики | ✅ USB / LoRa / Wi-Fi TCP | ✅ USB / BLE / LoRa / Wi-Fi TCP |
 | **Отказоустойчивое хранилище** (`MCRS`/`MCLG`, `MCUI v2`, `MCRS-LNT`, миграция `LittleFS`) | **C + ASM Flash/QSPI** | ✅ + внешняя `QSPI` (T-Echo) | ✅ | ✅ |
 | **Русский UI и экраны** (автосон, `2×` шрифты, экраны `OTA` и `BLE PIN`) | **C + ASM Display HAL** | ✅ OLED / TFT / E-Paper | ➖ *(headless плата)* | ✅ OLED / E-Paper |
+| **Звук и свет компаньона** (`Tiny` пьезо «Один пин»/«Мост`, внешний/встроенный LED, тихие часы, [схемы подключения](docs/alerts/README.md)) | **C + Hardware PWM/LEDC** | ✅ `PWM1/PWM2` EasyDMA | ✅ `LEDC` 40 МГц XTAL | ✅ `LEDC` 40 МГц XTAL |
 | **GPS и телеметрия** (когерентный `NMEA`, `GpsGuard`, 9 I2C-чипов `CayenneLPP`, `ADC`, `TSENS/TEMP`) | **C + ASM I2C/ADC** | ✅ | ✅ | ✅ |
 | **Энергосбережение** (`WFI`/`waiti`, `Modem-Sleep`, 40 МГц idle, гашение дисплея) | **C + ASM Clock/PM** | ✅ `WFI` + автосон экрана | ✅ `waiti` + `Modem-Sleep` | ✅ `waiti` + `Deep Modem-Sleep` + автосон |
 | **Хост-консоль** (Serial / автосброс в загрузчик) | **Pure ASM HAL** | ✅ USB CDC-ACM (`USBD`) | ✅ USB-Serial/JTAG | ✅ USB-Serial/JTAG / UART0 |

@@ -84,6 +84,13 @@ SECTIONS
         _bss_end = .;
     } > RAM
 
+    /* Survives a soft reset: fault marker written by the trap handler (F-STAB-003). */
+    .noinit (NOLOAD) : ALIGN(4)
+    {
+        KEEP(*(.noinit .noinit.*))
+        . = ALIGN(4);
+    } > RAM
+
     _stack_top = (ORIGIN(RAM) + LENGTH(RAM)) & ~15;
 
     /DISCARD/ :

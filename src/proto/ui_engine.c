@@ -5,6 +5,11 @@
  * ============================================================================ */
 
 #include "mc_ui.h"
+#if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
+#define MC_COMP_T096_BADGE 1
+extern u32 mc_companion_ui_pending_messages(void);
+extern void mc_companion_ui_mark_seen(void);
+#endif
 
 /* ============================================================================
  * 1. Per-ISA UiState / UiBtnState Accessors & Button/Intent State Machine
@@ -633,7 +638,9 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             } else {
                 ui_cv_kv_row(ctx, 1, 127, 30, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
             }
-            if (show) ui_cv_hold_pill(ctx, 0, 49, 13, "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
+            if (show) ui_cv_hold_pill(ctx, 0, 49, 13,
+                                      (show == 2u) ? "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C"
+                                                   : "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
             return;
         }
         /* Advert (page 6) */
@@ -839,7 +846,9 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             } else {
                 ui_cv_kv_row(ctx, 10, 150, 38, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
             }
-            if (show) ui_cv_hold_pill(ctx, 10, 59, 13, "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
+            if (show) ui_cv_hold_pill(ctx, 10, 59, 13,
+                                      (show == 2u) ? "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C"
+                                                   : "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
             return;
         }
         ui_cv_icon_beacon(ctx, 26, 33, 11, 0);
@@ -1139,7 +1148,9 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
             } else {
                 ui_cv_kv_row(ctx, 14, W - 14, sq ? 74 : 60, "\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x83\xD1\x89\xD0\xB0\xD1\x8F", OMMESH_FW_VER);
             }
-            if (show) ui_cv_hold_pill(ctx, 14, H - 36, 16, "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
+            if (show) ui_cv_hold_pill(ctx, 14, H - 36, 16,
+                                      (show == 2u) ? "\xD0\xA3\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xB8\xD1\x82\xD1\x8C"
+                                                   : "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB2\xD0\xB5\xD1\x80\xD0\xB8\xD1\x82\xD1\x8C");
             return;
         }
         /* Advert (page 6) */
@@ -1300,9 +1311,14 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         page = 0;
     }
 
-    /* Sync Companion unread count */
+    /* On T096 the badge reflects pending transfers, not local history size. */
     u32 unread = ui_get_unread(ui);
     if (is_comp) {
+#ifdef MC_COMP_T096_BADGE
+        if (page == 1u) mc_companion_ui_mark_seen();
+        unread = mc_companion_ui_pending_messages();
+        ui_set_unread(ui, (u8)unread); /* Bounded by COMP_MSGQ_SLOTS. */
+#else
         const u32 *mcp = (const u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
         if (mcp) {
             u32 total_m = *mcp;
@@ -1314,6 +1330,7 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
             if (unread > 9999u) unread = 9999u;
             ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread));
         }
+#endif
     }
 
     /* Setup palette */
@@ -1462,6 +1479,9 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
         out->has_st  = 1u;
         out->ui_mode = ui_get_mode(ui);
         out->unread  = ui_get_unread(ui);
+#ifdef MC_COMP_T096_BADGE
+        if (is_comp) out->unread = (u8)mc_companion_ui_pending_messages();
+#endif
         page         = ui_get_page(ui);
         if (!pwroff && !pin_act && ota_st == OTA_UI_IDLE) {
             if (out->ui_mode == UI_MODE_OFF) {

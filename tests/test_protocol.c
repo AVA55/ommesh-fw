@@ -28,6 +28,7 @@ extern void mock_hal_inject_rx(const u8 *data, u32 len, i8 snr, u8 rssi, u32 irq
 extern void mock_hal_set_cad_irq(u32 irq_val);
 extern u32  mock_cmd_count, mock_reset_count, mock_cal_seen, mock_tx_len, mock_last_sync, mock_rx_has_crc;
 extern u8   mock_tx_fifo[260], mock_xosc_trim[4];
+extern u32  mock_millis, mock_tx_irq, mock_irq_read_ms;
 extern u32  lr2021_init(const void *cfg);
 extern u32  lr2021_tx(const u8 *buf, u32 len);
 extern i32  lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
@@ -221,6 +222,31 @@ int test_main(void) {
     CHECK(rlen >= 38 && out[0] == '>' && out[3] == RESP_CODE_SELF_INFO, "comp_app_start");
     CHECK_MEM(out + 7, g_node + NODE_OFF_PUB_KEY, 32, "comp_self_info_pub");
 
+    /* The phone and the signed advert must use the same per-node setting. */
+    u8 other[] = { '<', 4u, 0u, CMD_SET_OTHER_PARAMS, 0u, 0u, ADVERT_LOC_SHARE };
+    wr_le32(g_node + NODE_OFF_LAT, 12345678u);
+    wr_le32(g_node + NODE_OFF_LON, 23456789u);
+    CHECK_EQ(mc_advert_build_packet(g_node, g_pkt), 1u, "comp_default_advert_valid");
+    CHECK_EQ(g_pkt[PKT_OFF_PAYLOAD + 100u] & MC_ADV_LATLON_MASK, 0u, "comp_default_no_loc");
+    mc_companion_handle_frame(g_node, other, sizeof(other), out, sizeof(out));
+    CHECK_EQ(out[3], RESP_CODE_OK, "comp_set_loc_share");
+    mc_companion_handle_frame(g_node, f_as, sizeof(f_as), out, sizeof(out));
+    CHECK_EQ(out[48], ADVERT_LOC_SHARE, "comp_self_info_loc_share");
+    CHECK_EQ(mc_advert_build_packet(g_node, g_pkt), 1u, "comp_share_advert_valid");
+    CHECK(g_pkt[PKT_OFF_PAYLOAD + 100u] & MC_ADV_LATLON_MASK, "comp_share_loc_present");
+    other[6] = ADVERT_LOC_NONE;
+    mc_companion_handle_frame(g_node, other, sizeof(other), out, sizeof(out));
+    CHECK_EQ(out[3], RESP_CODE_OK, "comp_set_loc_none");
+    mc_companion_handle_frame(g_node, f_as, sizeof(f_as), out, sizeof(out));
+    CHECK_EQ(out[48], ADVERT_LOC_NONE, "comp_self_info_loc_none");
+    CHECK_EQ(mc_advert_build_packet(g_node, g_pkt), 1u, "comp_opt_out_advert_valid");
+    CHECK_EQ(g_pkt[PKT_OFF_PAYLOAD + 100u] & MC_ADV_LATLON_MASK, 0u, "comp_opt_out_no_loc");
+    CHECK_EQ(mc_advert_verify_packet(g_pkt), 1u, "comp_opt_out_signature_valid");
+    other[6] = 3u;
+    mc_companion_handle_frame(g_node, other, sizeof(other), out, sizeof(out));
+    CHECK_EQ(out[3], RESP_CODE_ERR, "comp_bad_loc_rejected");
+    CHECK_EQ(g_node[NODE_OFF_ADVERT_LOC_POLICY], ADVERT_LOC_NONE, "comp_bad_loc_keeps_opt_out");
+
     /* CMD_SET_DEVICE_TIME + CMD_GET_DEVICE_TIME */
     u8 f_st[] = { '<', 0x05, 0x00, CMD_SET_DEVICE_TIME, 0,0,0,0 };
     wr_le32(f_st + 4, 1735000000u);
@@ -249,6 +275,19 @@ int test_main(void) {
     CHECK_EQ(lr2021_tx(tx_msg, sizeof(tx_msg)), 0, "lr2021_tx");
     CHECK_EQ(mock_tx_len, sizeof(tx_msg), "lr2021_tx_len");
     CHECK_MEM(mock_tx_fifo, tx_msg, sizeof(tx_msg), "lr2021_tx_bytes");
+
+    /* The deadline uses elapsed time, including slow IRQ reads and timer wrap. */
+    u32 tx_air = mc_radio_airtime_ms(g_node + NODE_OFF_RADIO, sizeof(tx_msg));
+    u32 tx_budget = tx_air + (tx_air >> 1) + 200u;
+    mock_millis = 0xfffffff0u;
+    u32 tx_start = mock_millis;
+    mock_tx_irq = 0u;         /* no completion IRQ */
+    mock_irq_read_ms = 9u;   /* time spent reading status, besides delay_ms(1) */
+    CHECK_EQ(lr2021_tx(tx_msg, sizeof(tx_msg)), 4u, "lr2021_tx_no_done");
+    u32 elapsed = mock_millis - tx_start;
+    CHECK(elapsed >= tx_budget && elapsed < tx_budget + 11u, "lr2021_tx_elapsed_deadline");
+    mock_tx_irq = 1u << 19;
+    mock_irq_read_ms = 0u;
 
     mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 24, 90, (1u << 18) | (1u << 6)); /* RX_DONE | HEADER_VALID */
     i8 rx_snr = 0; u8 rx_rssi = 0;

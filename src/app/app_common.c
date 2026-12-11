@@ -549,10 +549,6 @@ i32 app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms
     return 0;
 }
 
-void HardFault_Handler(void) {
-    for (;;) {}
-}
-
 #elif defined(ARCH_RV32)
 /* ============================================================================
  * RISC-V RV32IMAC (ESP32-C6): NVM Arena, OTA Slot Vtable & GPIO9 Button

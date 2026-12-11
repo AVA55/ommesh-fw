@@ -139,13 +139,76 @@
     .text
 
 /* ----------------------------------------------------------------------------
+ * void hal_i2c0_hw_reset(void)
+ *   ESP32-S3 silicon lacks reliable I2C_CTR.FSM_RST (esp-hal has_reliable_fsm_reset=false).
+ *   Reset I2C0 cleanly via SYSTEM_PERIP_RST_EN0 bit 7 and restore 400 kHz master config.
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_i2c0_hw_reset, "ax", @progbits
+    .align 4
+    .global hal_i2c0_hw_reset
+    .type hal_i2c0_hw_reset, @function
+hal_i2c0_hw_reset:
+    entry   sp, 16
+    movi    a5, SYSTEM_BASE
+    l32i    a8, a5, 0x18
+    movi    a9, (1 << 7)
+    or      a8, a8, a9
+    s32i    a8, a5, 0x18
+    l32i    a8, a5, 0x20
+    or      a8, a8, a9
+    s32i    a8, a5, 0x20
+    memw
+    movi    a10, -1
+    xor     a9, a9, a10
+    and     a8, a8, a9
+    s32i    a8, a5, 0x20
+    memw
+
+    /* Configure I2C0 master @ 400 kHz (40 MHz XTAL -> half_cycle = 50, esp-hal v3 timings) */
+    movi    a5, I2C0_BASE
+    movi    a8, I2C_CTR_MASTER_VAL
+    s32i    a8, a5, I2C_CTR_OFF
+    movi    a8, 0x0377              /* SCL_FILTER_EN | SDA_FILTER_EN | thres=7 */
+    s32i    a8, a5, I2C_FILTER_CFG_OFF
+    movi    a8, 0x00200000          /* SCLK_ACTIVE=1, SCLK_SEL=0 (40MHz XTAL), div=1 */
+    s32i    a8, a5, I2C_CLK_CONF_OFF
+    movi    a8, 49                  /* scl_low_period = half_cycle - 1 */
+    s32i    a8, a5, I2C_SCL_LOW_OFF
+    movi    a8, (23 << 9) | 27      /* scl_wait_high=23, scl_high=27 */
+    s32i    a8, a5, I2C_SCL_HIGH_OFF
+    movi    a8, 11                  /* sda_hold = 50/4 - 1 */
+    s32i    a8, a5, I2C_SDA_HOLD_OFF
+    movi    a8, 24                  /* sda_sample = 50/2 - 1 */
+    s32i    a8, a5, I2C_SDA_SAMPLE_OFF
+    movi    a8, 49                  /* start/rstart/stop setup & hold = half_cycle - 1 */
+    s32i    a8, a5, I2C_SCL_START_OFF
+    s32i    a8, a5, I2C_SCL_RSTART_OFF
+    s32i    a8, a5, I2C_SCL_STOP_HOLD_OFF
+    s32i    a8, a5, I2C_SCL_STOP_SETUP_OFF
+    movi    a8, 0x3F                /* TIME_OUT_EN=1, TIME_OUT_VALUE=31 */
+    s32i    a8, a5, I2C_TO_OFF
+    movi    a8, 23                  /* SCL_ST_TO <= 23, SCL_MAIN_ST_TO <= 23 */
+    s32i    a8, a5, I2C_SCL_ST_TO_OFF
+    s32i    a8, a5, I2C_SCL_MAIN_ST_TO_OFF
+    movi    a8, 0x4101              /* FIFO_PRT_EN=1, NONFIFO_EN=0 */
+    s32i    a8, a5, I2C_FIFO_CONF_OFF
+    movi    a8, -1
+    s32i    a8, a5, I2C_INT_CLR_OFF
+    movi    a8, I2C_CTR_MASTER_VAL | (1 << 11)
+    s32i    a8, a5, I2C_CTR_OFF     /* CONF_UPGATE */
+    memw
+    retw.n
+    .size hal_i2c0_hw_reset, .-hal_i2c0_hw_reset
+
+/* ----------------------------------------------------------------------------
  * Internal helper: I2C0 master send buffer (a2 = i2c_addr_w, a3 = ctrl_byte,
  *                  a4 = data_ptr, a5 = len <= 28)
  * ---------------------------------------------------------------------------- */
+    .section .text.i2c0_send_block, "ax", @progbits
     .align 4
     .type i2c0_send_block, @function
 i2c0_send_block:
-    entry   sp, 16
+    entry   sp, 32
     movi    a6, I2C0_BASE
 
     /* Clear pending interrupts and reset TX/RX FIFOs */
@@ -218,15 +281,13 @@ i2c0_send_block:
     retw.n
 
 .Li2c_err:
-    /* Reset I2C FSM on timeout/NACK so subsequent transfers cannot wedge */
-    movi    a8, I2C_CTR_MASTER_VAL | (1 << 10) | (1 << 11)
-    s32i    a8, a6, I2C_CTR_OFF     /* FSM_RST | CONF_UPGATE */
-    memw
-    movi    a8, -1
-    s32i    a8, a6, I2C_INT_CLR_OFF
+    /* ESP32-S3 silicon erratum: FSM_RST (bit 10) wedges I2C0; do peripheral reset + reinit */
+    call8   hal_i2c0_hw_reset
     movi    a2, 0
     retw.n
     .size i2c0_send_block, .-i2c0_send_block
+
+    .text
 
 
 /* ----------------------------------------------------------------------------
@@ -555,6 +616,7 @@ epd_set_s82_window:
  * void hal_display_init(void)
  *   Initializes SSD1306 OLED (display_type=1) or SSD1682 e-paper (display_type=2).
  * ---------------------------------------------------------------------------- */
+    .section .text.hal_display_init, "ax", @progbits
     .align 4
     .global hal_display_init
     .type hal_display_init, @function
@@ -569,39 +631,28 @@ hal_display_init:
     movi    a8, 2
     beq     a5, a8, .Ldisp_epd_init
 
+    movi    a6, g_xt_disp_state
+    movi    a7, 0
+    s32i    a7, a6, 0
+
     /* === SSD1306 OLED over I2C0 (0x60013000) === */
-    /* Hardware reset pulse on pin_disp_rst (GPIO21) */
+    /* Hardware reset pulse on pin_disp_rst (10 ms LOW -> 10 ms HIGH) */
     l8ui    a6, a4, BCFG_OFF_DISP_RST
     mov     a10, a6
     movi    a11, 0
     call8   hal_gpio_write
     mov     a10, a6
     call8   hal_gpio_set_output
-    movi    a10, 2
+    movi    a10, 10
     call8   hal_delay_ms
     mov     a10, a6
     movi    a11, 1
     call8   hal_gpio_write
-    movi    a10, 5
+    movi    a10, 10
     call8   hal_delay_ms
 
-    /* Enable I2C0 clock in SYSTEM_PERIP_CLK_EN0 (bit 7) and pulse peripheral reset */
-    movi    a5, SYSTEM_BASE
-    l32i    a8, a5, 0x18
-    movi    a9, (1 << 7)
-    or      a8, a8, a9
-    s32i    a8, a5, 0x18
-    l32i    a8, a5, 0x20
-    or      a8, a8, a9
-    s32i    a8, a5, 0x20
-    memw
-    movi    a10, -1
-    xor     a9, a9, a10
-    and     a8, a8, a9
-    s32i    a8, a5, 0x20
-    memw
-
     /* Route I2C0 SCL & SDA via GPIO Matrix (open-drain + internal pullup + OE enabled) */
+    movi    a4, g_board_cfg
     l8ui    a6, a4, BCFG_OFF_DISP_SCL
     l8ui    a7, a4, BCFG_OFF_DISP_SDA
 
@@ -653,51 +704,33 @@ hal_display_init:
     s32i    a10, a9, 0
     memw
 
-    /* Configure I2C0 master @ 400 kHz (40 MHz XTAL -> half_cycle = 50, esp-hal v3 timings) */
-    movi    a5, I2C0_BASE
-    movi    a8, I2C_CTR_MASTER_VAL
-    s32i    a8, a5, I2C_CTR_OFF
-    movi    a8, 0x0377              /* SCL_FILTER_EN | SDA_FILTER_EN | thres=7 */
-    s32i    a8, a5, I2C_FILTER_CFG_OFF
-    movi    a8, 0x00200000          /* SCLK_ACTIVE=1, SCLK_SEL=0 (40MHz XTAL), div=1 */
-    s32i    a8, a5, I2C_CLK_CONF_OFF
-    movi    a8, 49                  /* scl_low_period = half_cycle - 1 */
-    s32i    a8, a5, I2C_SCL_LOW_OFF
-    movi    a8, (23 << 9) | 27      /* scl_wait_high=23, scl_high=27 */
-    s32i    a8, a5, I2C_SCL_HIGH_OFF
-    movi    a8, 11                  /* sda_hold = 50/4 - 1 */
-    s32i    a8, a5, I2C_SDA_HOLD_OFF
-    movi    a8, 24                  /* sda_sample = 50/2 - 1 */
-    s32i    a8, a5, I2C_SDA_SAMPLE_OFF
-    movi    a8, 49                  /* start/rstart/stop setup & hold = half_cycle - 1 */
-    s32i    a8, a5, I2C_SCL_START_OFF
-    s32i    a8, a5, I2C_SCL_RSTART_OFF
-    s32i    a8, a5, I2C_SCL_STOP_HOLD_OFF
-    s32i    a8, a5, I2C_SCL_STOP_SETUP_OFF
-    movi    a8, 0x3F                /* TIME_OUT_EN=1, TIME_OUT_VALUE=31 */
-    s32i    a8, a5, I2C_TO_OFF
-    movi    a8, 23                  /* SCL_ST_TO <= 23, SCL_MAIN_ST_TO <= 23 */
-    s32i    a8, a5, I2C_SCL_ST_TO_OFF
-    s32i    a8, a5, I2C_SCL_MAIN_ST_TO_OFF
-    movi    a8, 0x4101              /* FIFO_PRT_EN=1, NONFIFO_EN=0 */
-    s32i    a8, a5, I2C_FIFO_CONF_OFF
-    movi    a8, I2C_CTR_MASTER_VAL | (1 << 11)
-    s32i    a8, a5, I2C_CTR_OFF     /* CONF_UPGATE */
-    memw
+    /* Reset & configure I2C0 master @ 400 kHz from 40 MHz XTAL */
+    call8   hal_i2c0_hw_reset
 
-    /* Send SSD1306 init sequence with display OFF (24 bytes, ctrl=0x00) */
+    /* Send SSD1306 init sequence with display OFF (24 bytes, ctrl=0x00), retry once if settling */
     movi    a10, SSD1306_I2C_ADDR_W
     movi    a11, 0x00               /* Co=0, D/C#=0 (command stream) */
     movi    a12, .Lssd1306_init_seq
     movi    a13, SSD1306_INIT_LEN
     call8   i2c0_send_block
+    bnez    a10, .Lssd_init_ok
+    movi    a10, 15
+    call8   hal_delay_ms
+    movi    a10, SSD1306_I2C_ADDR_W
+    movi    a11, 0x00
+    movi    a12, .Lssd1306_init_seq
+    movi    a13, SSD1306_INIT_LEN
+    call8   i2c0_send_block
+    beqz    a10, .Loled_init_failed
 
+.Lssd_init_ok:
     /* FIX #20: Set full 128x64 GDDRAM window & zero all 1024 bytes while display is OFF */
     movi    a10, SSD1306_I2C_ADDR_W
     movi    a11, 0x00
     movi    a12, .Lssd1306_full_win
     movi    a13, 6
     call8   i2c0_send_block
+    beqz    a10, .Loled_init_failed
 
     movi    a5, 64                  /* 64 * 16 = 1024 bytes */
 .Lssd_clr_ram:
@@ -706,6 +739,7 @@ hal_display_init:
     movi    a12, .Lssd1306_zero16
     movi    a13, 16
     call8   i2c0_send_block
+    beqz    a10, .Loled_init_failed
     addi    a5, a5, -1
     bnez    a5, .Lssd_clr_ram
 
@@ -713,8 +747,14 @@ hal_display_init:
     movi    a4, g_xt_disp_state
     movi    a5, 1
     s32i    a5, a4, 0
+    movi    a4, g_oled_fault_pend
+    movi    a5, 0
+    s32i    a5, a4, 0
     retw.n
 
+.Loled_init_failed:
+    call8   oled_record_fault
+    retw.n
     /* === 2.13" 250x122 E-Paper (Heltec Wireless Paper V1.1 FC1 / V1.1.1+ SSD1682) === */
 .Ldisp_epd_init:
     l8ui    a10, a4, BCFG_OFF_DISP_CS
@@ -831,8 +871,10 @@ hal_display_init:
     .align 4
 g_xt_disp_ui:    .space 48
 g_xt_disp_fb:    .space 1024
-g_xt_disp_state: .space 4
-g_xt_disp_hash:  .space 4
+g_xt_disp_state:   .space 4
+g_xt_disp_hash:    .space 4
+g_oled_fault_pend: .space 4
+g_oled_failed_ms:  .space 4
     .global g_epd_panel
 g_epd_panel:     .space 4           /* 0 = Fitipower FC1, 1 = Solomon SSD1682 */
 g_epd_fast_cnt:  .space 4           /* 0 = next refresh full; 1..9 = fast partial */
@@ -840,7 +882,28 @@ g_epd_lut:       .space 156         /* 153B SSD1682 OTP waveform + HOLD buffer *
 g_epd_fb:        .space 3904        /* 122 rows * 32 bytes (250x122 landscape) */
 g_epd_ctrl:      .space 4000        /* 250 rows * 16 bytes (rotated controller RAM) */
 
-    .text
+/* A failed OLED I2C transfer invalidates software caches and arms a 250 ms
+ * recovery cooldown so visible frames retry cleanly without bus thrashing. */
+    .section .text.oled_record_fault, "ax", @progbits
+    .align 4
+    .type oled_record_fault, @function
+oled_record_fault:
+    entry   sp, 32
+    movi    a2, g_xt_disp_state
+    movi    a3, 0
+    s32i    a3, a2, 0
+    movi    a2, g_xt_disp_hash
+    s32i    a3, a2, 0
+    movi    a2, g_oled_fault_pend
+    movi    a3, 1
+    s32i    a3, a2, 0
+    call8   hal_millis
+    movi    a2, g_oled_failed_ms
+    s32i    a10, a2, 0
+    retw.n
+    .size oled_record_fault, .-oled_record_fault
+
+    .section .text.hal_display_blit_1bit, "ax", @progbits
     .align 4
     .global hal_display_blit_1bit
     .type hal_display_blit_1bit, @function
@@ -857,7 +920,23 @@ hal_display_blit_1bit:
     movi    a6, g_xt_disp_state
     l32i    a7, a6, 0
     bnez    a7, 2f
+    movi    a6, g_oled_fault_pend
+    l32i    a7, a6, 0
+    beqz    a7, .Loled_retry
+    call8   hal_millis
+    movi    a6, g_oled_failed_ms
+    l32i    a7, a6, 0
+    sub     a7, a10, a7
+    movi    a6, 250
+    bgeu    a7, a6, .Loled_retry
+    retw.n
+.Loled_retry:
     call8   hal_display_init
+    movi    a6, g_xt_disp_state
+    l32i    a7, a6, 0
+    bnez    a7, .Loled_ready
+    retw.n
+.Loled_ready:
     movi    a4, g_board_cfg
     l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
 2:
@@ -885,7 +964,8 @@ hal_display_blit_1bit:
     bne     a7, a10, 4f
     l32i    a7, a9, 0
     beq     a7, a8, .Ldb_done
-4:  s32i    a8, a9, 0
+4:
+    mov     a3, a8
 
     /* Set full window & stream 64 x 16B */
     movi    a10, SSD1306_I2C_ADDR_W
@@ -893,6 +973,7 @@ hal_display_blit_1bit:
     movi    a12, .Lssd1306_full_win
     movi    a13, 6
     call8   i2c0_send_block
+    beqz    a10, .Loled_blit_failed
 
     mov     a6, a2                  /* cur ptr */
     movi    a7, 64                  /* 64 blocks of 16 bytes = 1024 bytes */
@@ -902,6 +983,7 @@ hal_display_blit_1bit:
     mov     a12, a6
     movi    a13, 16
     call8   i2c0_send_block
+    beqz    a10, .Loled_blit_failed
     addi    a6, a6, 16
     addi    a7, a7, -1
     bnez    a7, .Ldb_oled_lp
@@ -909,14 +991,24 @@ hal_display_blit_1bit:
     movi    a6, g_xt_disp_state
     l32i    a7, a6, 0
     movi    a8, 2
-    beq     a7, a8, .Ldb_done
+    beq     a7, a8, .Loled_commit
     movi    a10, SSD1306_I2C_ADDR_W
     movi    a11, 0x00
     movi    a12, .Lssd1306_disp_on
     movi    a13, 1
     call8   i2c0_send_block
+    beqz    a10, .Loled_blit_failed
+    movi    a6, g_xt_disp_state
+    movi    a8, 2
     s32i    a8, a6, 0
+.Loled_commit:
+    movi    a9, g_xt_disp_hash
+    s32i    a3, a9, 0
     retw.n
+.Loled_blit_failed:
+    call8   oled_record_fault
+    retw.n
+
 
 .Ldb_epd:
     /* === 250x122 E-Paper: render native wide UI (mode=4) -> hash -> rotate -> refresh === */
@@ -1186,11 +1278,15 @@ hal_display_blit_1bit:
  * void hal_display_off(void)
  *   Turns SSD1306 OLED OFF (0xAE) or puts SSD1682 E-Paper controller in deep sleep.
  * ---------------------------------------------------------------------------- */
+    .section .text.hal_display_off, "ax", @progbits
     .align 4
     .global hal_display_off
     .type hal_display_off, @function
 hal_display_off:
     entry   sp, 32
+    movi    a4, g_oled_fault_pend
+    movi    a5, 0
+    s32i    a5, a4, 0
     movi    a4, g_xt_disp_state
     l32i    a5, a4, 0
     beqz    a5, .Ldoff_done
@@ -1235,6 +1331,7 @@ hal_display_off:
  * void hal_display_status(const NodeState *node)
  *   Renders full Russian MeshCore screen for `node` and blits to OLED/E-Paper.
  * ---------------------------------------------------------------------------- */
+    .section .text.hal_display_status, "ax", @progbits
     .align 4
     .global hal_display_status
     .type hal_display_status, @function

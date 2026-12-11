@@ -32,9 +32,18 @@
 .equ SYSTEM_PERIP_CLK_EN0_OFF,  0x18
 .equ SYSTEM_PERIP_CLK_EN1_OFF,  0x1C
 .equ SYSTEM_SYSCLK_CONF_OFF,    0x60
+.equ RTC_CNTL_SLP_TIMER0_OFF,   0x04
+.equ RTC_CNTL_SLP_TIMER1_OFF,   0x08
+.equ RTC_CNTL_TIME_UPDATE_OFF,  0x0C
+.equ RTC_CNTL_TIME_LOW0_OFF,    0x10
+.equ RTC_CNTL_TIME_HIGH0_OFF,   0x14
+.equ RTC_CNTL_STORE0_OFF,       0x50
+.equ RTC_CNTL_CLK_CONF_OFF,     0x74
 .equ RTC_CNTL_DIG_PWC_OFF,      0x90
 .equ RTC_CNTL_DIG_ISO_OFF,      0x94
+.equ RTC_CNTL_WAKEUP_CAUSE_OFF, 0x130
 .equ RTC_CNTL_DATE_OFF,         0x1FC
+.equ LOW_BATT_RTC_MAGIC,        0x4C424154
 .equ EXTMEM_BASE_CLK,           0x600C4000
 .equ SYSCON_CLKGATE_FORCE_ON,   0x600260A8
 .equ SPI0_CLK_GATE_REG,         0x600030E8
@@ -834,8 +843,9 @@ hal_power_off:
     or      a7, a7, a8
     s32i    a7, a4, RTC_CNTL_DIG_PWC_OFF
 
-    /* Disable sleep rejection (+0x68 = 0) and clear pending RTC interrupts (+0x4C = -1) */
+    /* Disable sleep rejection (+0x68 = 0), clear low-batt marker (+0x50), clear pending RTC IRQs */
     movi    a7, 0
+    s32i    a7, a4, RTC_CNTL_STORE0_OFF
     s32i    a7, a4, 0x68
     movi    a7, -1
     s32i    a7, a4, 0x4C
@@ -867,3 +877,263 @@ hal_power_off:
 .Lxpo_ret:
     retw.n
     .size hal_power_off, .-hal_power_off
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_woke_from_low_batt(void)
+ *   Returns 1 iff this ESP32-S3 boot came from our timed low-battery deep sleep
+ *   timer wakeup (RTC_CNTL_STORE0 == "LBAT" AND WAKEUP_CAUSE bit 3 = TIMER).
+ *   Always clears RTC_CNTL_STORE0 so a button press or reset boots normally.
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_woke_from_low_batt, "ax", @progbits
+    .align 4
+    .global hal_woke_from_low_batt
+    .type hal_woke_from_low_batt, @function
+hal_woke_from_low_batt:
+    entry   sp, 16
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Lwlb_no
+1:
+    movi    a4, RTC_CNTL_BASE
+    l32i    a5, a4, RTC_CNTL_STORE0_OFF
+    movi    a6, 0
+    s32i    a6, a4, RTC_CNTL_STORE0_OFF
+    memw
+    movi    a6, LOW_BATT_RTC_MAGIC
+    bne     a5, a6, .Lwlb_no
+    l32i    a5, a4, RTC_CNTL_WAKEUP_CAUSE_OFF
+    extui   a2, a5, 3, 1            /* bit 3 = RTC_TIMER_TRIG_EN */
+    retw.n
+.Lwlb_no:
+    movi    a2, 0
+    retw.n
+    .size hal_woke_from_low_batt, .-hal_woke_from_low_batt
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_deep_sleep_sec(u32 secs)
+ *   Cuts ESP32-S3 board peripherals, arms BOTH EXT0 (BTN LOW) and RTC main
+ *   timer wakeup for `secs` seconds (clamped 1..21600, ZERO muluh/quou/remu!),
+ *   marks RTC_CNTL_STORE0="LBAT", and enters true ESP32-S3 Deep Sleep (~10 uA).
+ *   No-op (returns 1) under QEMU simulation (g_esp_sim_flash_ptr != 0).
+ *   Register map: a4=MMIO/g_board_cfg, a5=btn_pin, a6=wakeup_ena, a7=secs
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_deep_sleep_sec, "ax", @progbits
+    .align 4
+    .global hal_deep_sleep_sec
+    .type hal_deep_sleep_sec, @function
+hal_deep_sleep_sec:
+    entry   sp, 48
+    mov     a7, a2                  /* secs */
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Lxds_qemu
+1:
+    bnez    a7, 11f
+    movi    a7, 1
+11: movi    a8, 21600
+    bltu    a7, a8, 12f
+    mov     a7, a8
+12:
+    call8   hal_wdt_disable
+
+    /* 1. Power off board peripherals via g_board_cfg */
+    movi    a4, g_board_cfg
+    movi    a5, 0xFF
+    beqz    a4, .Lxds_sleep
+
+    l8ui    a10, a4, 17             /* LED -> 0 */
+    movi    a8, 0xFF
+    beq     a10, a8, 2f
+    movi    a11, 0
+    call8   hal_gpio_write
+2:  l8ui    a10, a4, 13             /* FEM CSD -> 0 */
+    movi    a8, 0xFF
+    beq     a10, a8, 3f
+    movi    a11, 0
+    call8   hal_gpio_write
+3:  l8ui    a10, a4, 14             /* FEM CPS -> 0 */
+    movi    a8, 0xFF
+    beq     a10, a8, 4f
+    movi    a11, 0
+    call8   hal_gpio_write
+4:  l8ui    a10, a4, 15             /* FEM CTX -> 0 */
+    movi    a8, 0xFF
+    beq     a10, a8, 5f
+    movi    a11, 0
+    call8   hal_gpio_write
+5:  l8ui    a10, a4, 12             /* FEM LDO -> 0 */
+    movi    a8, 0xFF
+    beq     a10, a8, 6f
+    movi    a11, 0
+    call8   hal_gpio_write
+6:  l8ui    a10, a4, 16             /* VEXT active-LOW -> 1 */
+    movi    a8, 0xFF
+    beq     a10, a8, 7f
+    movi    a11, 1
+    call8   hal_gpio_write
+7:  l8ui    a10, a4, 26             /* BATT_CTRL -> inactive */
+    movi    a8, 0xFF
+    beq     a10, a8, 8f
+    l8ui    a11, a4, 27
+    movi    a8, 1
+    xor     a11, a11, a8
+    call8   hal_gpio_write
+8:
+    /* 2. Wait for BTN release (+80ms debounce) */
+    l8ui    a5, a4, 18
+    movi    a8, 0xFF
+    beq     a5, a8, .Lxds_sleep
+    movi    a6, 500
+.Lxds_wrel:
+    mov     a10, a5
+    call8   hal_gpio_read
+    bnez    a10, .Lxds_deb
+    movi    a10, 10
+    call8   hal_delay_ms
+    addi    a6, a6, -1
+    bnez    a6, .Lxds_wrel
+.Lxds_deb:
+    movi    a10, 80
+    call8   hal_delay_ms
+
+.Lxds_sleep:
+    /* 3. Switch CPU to 40 MHz XTAL */
+    call8   hal_cpu_set_xtal40
+
+    /* 4. Configure EXT0 wake on BTN (RTC_GPIO0..21) LOW + TIMER wake (bit 18) */
+    movi    a6, (1 << 18)           /* RTC_TIMER_TRIG_EN */
+    movi    a8, 22
+    bgeu    a5, a8, .Lxds_timer
+
+    movi    a4, 0x60008800
+    l32i    a9, a4, 0x104
+    movi    a8, 0x80000000
+    or      a9, a9, a8
+    s32i    a9, a4, 0x104
+    memw
+
+    movi    a4, 0x60008484
+    addx4   a4, a5, a4
+    l32i    a9, a4, 0
+    movi    a8, ~(1 << 28)
+    and     a9, a9, a8
+    movi    a8, ((1 << 27) | (1 << 19) | (1 << 13))
+    or      a9, a9, a8
+    s32i    a9, a4, 0
+
+    movi    a4, 0x600084BC
+    slli    a9, a5, 27
+    s32i    a9, a4, 0
+
+    movi    a4, RTC_CNTL_BASE
+    l32i    a9, a4, 0x64
+    movi    a8, ~(1 << 30)
+    and     a9, a9, a8
+    s32i    a9, a4, 0x64
+
+    l32i    a9, a4, 0x88
+    movi    a8, ~(1 << 20)
+    and     a9, a9, a8
+    movi    a8, (1 << 19)
+    or      a9, a9, a8
+    s32i    a9, a4, 0x88
+
+    movi    a8, (1 << 15)           /* RTC_EXT0_TRIG_EN */
+    or      a6, a6, a8
+
+.Lxds_timer:
+    /* 5. Mark low-battery sleep in RTC_CNTL_STORE0 and latch 48-bit RTC counter */
+    movi    a4, RTC_CNTL_BASE
+    movi    a8, LOW_BATT_RTC_MAGIC
+    s32i    a8, a4, RTC_CNTL_STORE0_OFF
+    movi    a8, 0x80000000
+    s32i    a8, a4, RTC_CNTL_TIME_UPDATE_OFF
+    memw
+    movi    a10, 1
+    call8   hal_delay_ms
+
+    /* Determine RTC_SLOW_CLK frequency from RTC_CNTL_CLK_CONF[31:30] */
+    movi    a4, RTC_CNTL_BASE
+    l32i    a8, a4, RTC_CNTL_CLK_CONF_OFF
+    srli    a8, a8, 30
+    bnez    a8, 21f
+    movi    a9, 136000              /* RC_SLOW_CLK ~136 kHz */
+    j       23f
+21: movi    a9, 1
+    bne     a8, a9, 22f
+    movi    a9, 32768               /* XTAL32K */
+    j       23f
+22: movi    a9, 68359               /* 8MD256 */
+23:
+    mull    a9, a7, a9              /* delta_lo = secs * slow_hz (< 2^32) */
+
+    l32i    a10, a4, RTC_CNTL_TIME_LOW0_OFF
+    l32i    a11, a4, RTC_CNTL_TIME_HIGH0_OFF
+    add     a12, a10, a9            /* target_lo */
+    bgeu    a12, a10, 24f
+    addi    a11, a11, 1             /* carry into high 16 bits */
+24: movi    a8, 0xFFFF
+    and     a11, a11, a8
+    movi    a8, (1 << 16)           /* RTC_CNTL_MAIN_TIMER_ALARM_EN */
+    or      a11, a11, a8
+    s32i    a12, a4, RTC_CNTL_SLP_TIMER0_OFF
+    s32i    a11, a4, RTC_CNTL_SLP_TIMER1_OFF
+    s32i    a6, a4, 0x3C            /* RTC_CNTL_WAKEUP_STATE_REG */
+    memw
+
+    /* 6. Power down digital core, Wi-Fi, BT domains & trigger Deep Sleep */
+    l32i    a9, a4, RTC_CNTL_DIG_ISO_OFF
+    movi    a8, ~((1 << 31) | (1 << 29) | (1 << 23))
+    and     a9, a9, a8
+    movi    a8, ((1 << 28) | (1 << 22))
+    or      a9, a9, a8
+    s32i    a9, a4, RTC_CNTL_DIG_ISO_OFF
+
+    l32i    a9, a4, RTC_CNTL_DIG_PWC_OFF
+    movi    a8, ~((1 << 20) | (1 << 18) | (1 << 12))
+    and     a9, a9, a8
+    movi    a8, ((1 << 31) | (1 << 30) | (1 << 17) | (1 << 11))
+    or      a9, a9, a8
+    s32i    a9, a4, RTC_CNTL_DIG_PWC_OFF
+
+    movi    a8, 0
+    s32i    a8, a4, 0x68
+    movi    a8, -1
+    s32i    a8, a4, 0x4C
+    memw
+
+    l32i    a9, a4, 0x18
+    movi    a8, ~(1 << 31)
+    and     a9, a9, a8
+    s32i    a9, a4, 0x18
+    memw
+    movi    a8, (1 << 31)
+    or      a9, a9, a8
+    s32i    a9, a4, 0x18
+    memw
+
+    /* Fallback if sleep rejected: wait `secs` (or BTN) then return 0 */
+    movi    a8, 1000
+    mull    a7, a7, a8              /* target_ms */
+    call8   hal_millis
+    mov     a6, a10                 /* start_ms */
+.Lxds_fb:
+    movi    a10, 50
+    call8   hal_delay_ms
+    movi    a8, 0xFF
+    beq     a5, a8, 25f
+    mov     a10, a5
+    call8   hal_gpio_read
+    beqz    a10, .Lxds_qemu
+25: call8   hal_millis
+    sub     a10, a10, a6
+    bltu    a10, a7, .Lxds_fb
+    movi    a2, 0
+    retw.n
+
+.Lxds_qemu:
+    movi    a2, 1
+    retw.n
+    .size hal_deep_sleep_sec, .-hal_deep_sleep_sec

@@ -1,7 +1,9 @@
 # ommesh-fw — End-to-End Subsystem Flows & Hardware Map
 
-> **Agent Fast-Path**: Read this file (~200 lines) *before* opening any `.S` file.
+> **Agent Fast-Path**: Read this file (~200 lines) *before* opening any firmware source file.
 > Use `python tools/symbol_index.py` (`--board`, `--refs`, `--outline`, `--const`) to jump straight to the exact 50–100 lines you need.
+>
+> **Historical note (2026-12):** the diagram paths below (`arch/<isa>/{core,proto,ota,net}/*.S`, `*.inc` UI files) are from the Phase-1 pure-asm tree. Current shared logic is `src/**.c` (`src/core`, `src/proto`, `src/ota`, `src/app`, …); asm remains only in `arch/*/{crypto,ble,hal}`. Function names are unchanged — use `symbol_index.py` to find the real `file:Lstart-Lend`.
 
 ---
 
@@ -202,9 +204,21 @@ Serial/Net Bridge:       proto/bridge_net.S (mc_bridge_*)
 | Symptom | Run These Commands First |
 |---|---|
 | Button / display / sleep issue on `<board>` | `python tools/symbol_index.py --board <board>` then `--refs app_poll_button` |
-| Edit a specific UI screen (Home/Msg/GPS/OTA/…) | Open `arch/<isa>/proto/ui/screens/scr_<name>.inc` directly (all 3 display sizes inside) |
+| Edit a specific UI screen (Home/Msg/GPS/OTA/…) | Open `src/proto/ui_canvas.c` / `src/proto/ui_engine.c` (per-screen layouts) directly |
 | Trace where inside `app_main` a feature runs | `python tools/symbol_index.py --outline app_main --arch <isa> --file companion` |
 | Find all callers of any `mc_*` / `hal_*` function | `python tools/symbol_index.py --refs <symbol>` |
 | Check struct offsets or magic constants | `python tools/symbol_index.py --const <pattern>` |
 | Inspect a specific companion command (`0x..`) | `python tools/symbol_index.py --outline mc_companion_handle_frame --arch <isa>` |
 | Verify fix quickly before full matrix | `python tools/verify_all.py --only-qemu --suite <suite>` or `--only-build --board <board>` |
+
+### Last CPU fault (wired serial only)
+After a supported CPU fault the app attempts a soft reset and prints the **last retained**
+record at startup. If USB was not listening, send `$OMMESH,FAULT` plus a newline on the
+physical serial port to read it; `$OMMESH,CLEARFAULT` explicitly clears it. These are not
+remote radio commands. A new fault replaces the old record. Retention is best effort in
+ordinary RAM, not persistent logging; power loss or a bootloader can invalidate it. ARM
+PC/LR are zero if a stacked frame is unavailable. Xtensa double exceptions are not covered.
+
+Maintainer checks: `sh tools/test_fault_marker.sh` exercises valid synthetic records; after a
+normal release build, run `python3 tools/check_fault_images.py dist/*-companion.elf dist/*-repeater.elf`
+to check the actual vectors, boot reporter and memory placement (without simulating faults).

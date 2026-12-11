@@ -10,10 +10,10 @@
 #include "mc_ota.h"
 
 #define FWS_MISS_SECS     600u
-#define FWS_REFRESH_SECS  15u
+#define FWS_REFRESH_SECS  300u   /* Rust fwstore.rs REFRESH_SECS */
 #define FWS_FAIL_SECS     600u
 #define FWS_STALE_SECS    3600u
-#define FWS_FETCH_RETRY_S 10u
+#define FWS_FETCH_RETRY_S 30u    /* Rust fwstore.rs FETCH_RETRY_SECS */
 #define FWS_MAX_MISSES    8u
 #define FWS_MAX_REFRESH   8u
 #define FWS_FRESH_BIT     0x80u
@@ -434,7 +434,7 @@ void mc_fwstore_offer_ex(const FwQuery *q, u32 now_sec, u32 is_self, FwOffer *ou
         }
     }
     out->status     = FWSHARE_ST_FETCHING;
-    out->retry_secs = 15u;
+    out->retry_secs = 60u;      /* Rust fwstore.rs: FETCH_RETRY_SECS * 2 */
 }
 
 void mc_fwstore_offer(const FwQuery *q, u32 now_sec, FwOffer *out) {

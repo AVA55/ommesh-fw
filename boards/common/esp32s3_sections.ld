@@ -46,6 +46,13 @@ SECTIONS
         _bss_end = .;
     } > dram_seg
 
+    /* Survives a soft reset: fault marker written by the exception handler (F-STAB-003). */
+    .noinit (NOLOAD) : ALIGN(4)
+    {
+        KEEP(*(.noinit .noinit.*))
+        . = ALIGN(4);
+    } > dram_seg
+
     .flash.rodata :
     {
         _rodata_start = .;

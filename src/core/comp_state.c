@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_state.inc.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_alerts.h"
 
 u8           g_comp_scope_name[32];
 u8           g_comp_scope_key[16];
@@ -11,6 +12,7 @@ u8           g_comp_send_unscoped;
 u8           g_comp_hash_mode;
 u32          g_comp_app_ver;
 u32          g_comp_ch_inited;
+u32          g_comp_channels_dirty;
 CompChannel  g_comp_channels[COMP_MAX_CHANNELS];
 
 u32          g_comp_contact_cnt;
@@ -22,6 +24,21 @@ CompContact  g_comp_contacts[COMP_MAX_CONTACTS];
 u32          g_msgq_head;
 u32          g_msgq_count;
 CompMsgQSlot g_msgq_slots[COMP_MSGQ_SLOTS];
+#ifdef MC_COMP_T096_BADGE
+static u32 ui_pending_count;
+u32 mc_companion_ui_pending_messages(void) { return ui_pending_count; }
+void mc_companion_ui_mark_seen(void) {
+    if (!ui_pending_count) return;
+    for (u32 i = 0u; i < g_msgq_count; ++i) {
+        g_msgq_slots[(g_msgq_head + i) & (COMP_MSGQ_SLOTS - 1u)].ui_pending = 0u;
+    }
+    ui_pending_count = 0u;
+}
+static void cmp_ui_remove_pending(u32 slot) {
+    if (g_msgq_slots[slot].ui_pending && ui_pending_count) --ui_pending_count;
+    g_msgq_slots[slot].ui_pending = 0u;
+}
+#endif
 
 Packet       g_comp_tx_pkt;
 McCompTxQueue g_comp_txq;
@@ -58,7 +75,6 @@ u8           g_comp_gps_en       = 1u;
 u8           g_comp_screen_mode  = 0u;
 u8           g_comp_autoadd_hops = 64u;
 u8           g_comp_screen_dirty;
-u8           g_comp_loc_policy;
 u8           g_comp_multi_acks;
 u8           g_comp_fg_en;
 u8           g_comp_fw_auto;
@@ -71,7 +87,9 @@ u32          g_comp_ble_pin;
 extern u32   g_comp_pin __attribute__((alias("g_comp_ble_pin")));
 u32          g_comp_pin_dirty;
 u32          g_comp_name_dirty;
+u8           g_comp_explicit_save_req;
 u32          g_comp_contacts_dirty;
+u8           g_comp_identity_dirty;
 u32          g_comp_mcrs_base;
 u32          g_comp_mcrs_size;
 u32          g_comp_mclg_off;
@@ -82,6 +100,8 @@ u8           g_comp_autoadd_cfg;
 u8           g_comp_ui_show_clock;
 u8           g_comp_ts_dirty;
 u8           g_comp_gps_dirty;
+u8           g_comp_rx_consumed;
+u32          g_comp_ack_delay_ms;
 i32          g_comp_tz_sec;
 
 static const u8 k_pub_psk[16] = {
@@ -203,6 +223,17 @@ void mc_companion_record_ui_msg(u32 ts, const u8 *from_cstr,
     g_last_msg_text[i < 63u ? i : 63u] = 0u;
 
     g_ui_msg_count = cnt + 1u;
+#ifdef MC_COMP_T096_BADGE
+    /* Both RF text paths record history after successful queue insertion.
+     * CLI/control frames do not create history entries or show a badge. */
+    if (g_msgq_count) {
+        u32 slot_idx = (g_msgq_head + g_msgq_count - 1u) & (COMP_MSGQ_SLOTS - 1u);
+        if (!g_msgq_slots[slot_idx].ui_pending) {
+            g_msgq_slots[slot_idx].ui_pending = 1u;
+            ++ui_pending_count;
+        }
+    }
+#endif
 }
 
 void cmp_mark_own_pkt(NodeState *node, const Packet *pkt) {
@@ -246,31 +277,38 @@ void mc_companion_apply_flood_scope(Packet *pkt) {
 void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_len) {
     if (idx >= COMP_MAX_CHANNELS) return;
     CompChannel *slot = &g_comp_channels[idx];
-    memset(slot, 0, sizeof(*slot));
-    if (!name) return;
+    CompChannel next;
+    memset(&next, 0, sizeof(next));
+    if (name) {
+        u32 nlen = 0;
+        while (nlen < 31u && name[nlen] != 0u) {
+            next.name[nlen] = name[nlen];
+            nlen++;
+        }
+        if (nlen > 0u) {
+            if (key_len > 32u) key_len = 32u;
+            if (key && key_len > 0u) memcpy(next.secret, key, key_len);
 
-    u32 nlen = 0;
-    while (nlen < 31u && name[nlen] != 0u) {
-        slot->name[nlen] = name[nlen];
-        nlen++;
+            u32 hi_or = 0;
+            for (u32 i = 16u; i < 32u; i++) hi_or |= next.secret[i];
+            u8 digest[32];
+            mc_sha256(next.secret, hi_or == 0u ? 16u : 32u, digest);
+            next.hash = digest[0];
+            next.used = 1u;
+        }
     }
-    if (nlen == 0u) return;
-
-    if (key_len > 32u) key_len = 32u;
-    if (key && key_len > 0u) memcpy(slot->secret, key, key_len);
-
-    u32 hi_or = 0;
-    for (u32 i = 16u; i < 32u; i++) hi_or |= slot->secret[i];
-    u8 digest[32];
-    mc_sha256(slot->secret, hi_or == 0u ? 16u : 32u, digest);
-    slot->hash = digest[0];
-    slot->used = 1u;
+    if (memcmp(slot, &next, sizeof(*slot)) != 0) {
+        *slot = next;
+        g_comp_channels_dirty = 1u;
+    }
 }
 
 void mc_companion_init_channels(void) {
     if (g_comp_ch_inited) return;
     g_comp_ch_inited = 1u;
+    u32 saved_dirty = g_comp_channels_dirty;
     mc_companion_set_channel(0u, (const u8 *)"Public", k_pub_psk, 16u);
+    g_comp_channels_dirty = saved_dirty;
 }
 
 static u32 cmp_is_channel_frame(u8 code) {
@@ -298,6 +336,9 @@ u32 mc_companion_push_msg(const u8 *body, u32 body_len) {
         if (evict_i >= cnt) {
             return 0u;
         }
+#ifdef MC_COMP_T096_BADGE
+        cmp_ui_remove_pending((head + evict_i) & (COMP_MSGQ_SLOTS - 1u));
+#endif
         if (evict_i == 0u) {
             head = (head + 1u) & (COMP_MSGQ_SLOTS - 1u);
             g_msgq_head = head;
@@ -313,22 +354,103 @@ u32 mc_companion_push_msg(const u8 *body, u32 body_len) {
     u32 idx = (head + cnt) & (COMP_MSGQ_SLOTS - 1u);
     g_msgq_count = cnt + 1u;
     g_msgq_slots[idx].len = (u16)body_len;
+#ifdef MC_COMP_T096_BADGE
+    g_msgq_slots[idx].ui_pending = 0u;
+#endif
     memcpy(g_msgq_slots[idx].data, body, body_len);
     return 1u;
 }
 
+static void cmp_drop_message_head(void) {
+#ifdef MC_COMP_T096_BADGE
+    cmp_ui_remove_pending(g_msgq_head);
+#endif
+    g_msgq_head = (g_msgq_head + 1u) & (COMP_MSGQ_SLOTS - 1u);
+    --g_msgq_count;
+}
+
+#ifdef MC_ALERT_TINY
+/* Private length bit travels with the slot on ring moves/eviction. Never sent. */
+#define COMP_MSGQ_ALERT_FLAG 0x8000u
+_Static_assert(COMP_MAX_FRAME_SIZE < COMP_MSGQ_ALERT_FLAG, "queue alert flag");
+#endif
+
+static u32 cmp_message_len(const CompMsgQSlot *s) {
+#ifdef MC_ALERT_TINY
+    return s->len & ~COMP_MSGQ_ALERT_FLAG;
+#else
+    return s->len;
+#endif
+}
+
+#ifdef MC_ALERT_TINY
+
+void mc_alert_queue_mark_latest(void) {
+    if (g_msgq_count)
+        g_msgq_slots[(g_msgq_head + g_msgq_count - 1u) & (COMP_MSGQ_SLOTS - 1u)].len |= COMP_MSGQ_ALERT_FLAG;
+}
+
+u32 mc_alert_queue_waiting(void) {
+    for (u32 i = 0u; i < g_msgq_count; ++i)
+        if (g_msgq_slots[(g_msgq_head + i) & (COMP_MSGQ_SLOTS - 1u)].len & COMP_MSGQ_ALERT_FLAG)
+            return 1u;
+    return 0u;
+}
+
+static u32 alert_ble_sync(u32 (*send)(const u8 *, u32)) {
+    if (!g_msgq_count) {
+        const u8 none = RESP_CODE_NO_MORE_MSGS;
+        return send(&none, 1u);
+    }
+    const CompMsgQSlot *s = &g_msgq_slots[g_msgq_head];
+    const u32 len = cmp_message_len(s);
+    /* SoftDevice refusal must leave the message, badge and repeat flag. */
+    if (!len || len > COMP_MAX_FRAME_SIZE || !send(s->data, len)) return 0u;
+    cmp_drop_message_head();
+    return 1u;
+}
+
+u8 g_comp_ble_sync_pending;
+static u32 alert_ble_sync_deadline;
+
+void mc_alert_ble_sync_request(u32 now, u32 (*send)(const u8 *, u32)) {
+    g_comp_ble_sync_pending = (u8)!alert_ble_sync(send);
+    if (g_comp_ble_sync_pending) alert_ble_sync_deadline = now + 500u;
+}
+
+u32 mc_alert_ble_sync_poll(u32 now, u32 (*send)(const u8 *, u32)) {
+    if (g_comp_ble_sync_pending &&
+        ((i32)(now - alert_ble_sync_deadline) >= 0 || alert_ble_sync(send)))
+        g_comp_ble_sync_pending = 0u;
+    return g_comp_ble_sync_pending;
+}
+#endif
+
 u32 mc_companion_pop_msg(u8 *out_body) {
-    u32 cnt = g_msgq_count;
-    if (cnt == 0u) return 0u;
-    u32 head = g_msgq_head;
-    CompMsgQSlot *s = &g_msgq_slots[head];
-    g_msgq_head  = (head + 1u) & (COMP_MSGQ_SLOTS - 1u);
-    g_msgq_count = cnt - 1u;
-    u32 len = s->len;
+    if (!g_msgq_count) return 0u;
+    const CompMsgQSlot *s = &g_msgq_slots[g_msgq_head];
+    u32 len = cmp_message_len(s);
     if (len > COMP_MAX_FRAME_SIZE) len = COMP_MAX_FRAME_SIZE;
     memcpy(out_body, s->data, len);
+    cmp_drop_message_head();
     return len;
 }
+
+#ifdef MC_COMP_T096_BADGE
+/* Stock BLE has no application ACK; do not remove a record when local
+ * notification admission fails (e.g. TX queue full or disconnected). */
+u32 mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32)) {
+    if (!g_msgq_count) {
+        const u8 empty = RESP_CODE_NO_MORE_MSGS;
+        return queue(&empty, 1u);
+    }
+    const CompMsgQSlot *s = &g_msgq_slots[g_msgq_head];
+    const u32 len = cmp_message_len(s);
+    if (!len || len > COMP_MAX_FRAME_SIZE || !queue(s->data, len)) return 0u;
+    cmp_drop_message_head();
+    return 1u;
+}
+#endif
 
 i32 cmp_lookup_peer_slot(const NodeState *node, const u8 *pfx, u32 pfx_len,
                          u8 *out_pub32, u8 *out_name32, CompContact **out_slot) {

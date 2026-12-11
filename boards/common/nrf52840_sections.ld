@@ -53,6 +53,13 @@ SECTIONS
         _ebss = .;
     } > RAM :ram
 
+    /* Survives a soft reset: fault marker written by Fault_Handler (F-STAB-003). */
+    .noinit (NOLOAD) : ALIGN(4)
+    {
+        KEEP(*(.noinit .noinit.*))
+        . = ALIGN(4);
+    } > RAM :ram
+
     /DISCARD/ :
     {
         *(.ARM.exidx* .ARM.extab* .ARM.attributes .comment)

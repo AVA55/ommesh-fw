@@ -332,6 +332,7 @@ hal_rng_fill:
  *   Locals: sp+0=pin, sp+4=ch, sp+8=cal_code, sp+12=ctrl_pin, sp+16=ctrl_pol,
  *           sp+20=is_adc2.
  * ---------------------------------------------------------------------------- */
+    .weak g_node_state
     .align 4
     .global hal_read_batt_mv
     .type hal_read_batt_mv, @function
@@ -739,7 +740,29 @@ hal_read_batt_mv:
     add     a10, a10, a9
     call8   xt_udiv32               /* a10 = pin_mv */
 
-    /* Apply board voltage divider: T3-S3 & Heltec Paper = 2.0x, Heltec V3/V4 = 4.9x */
+    /* Apply custom adc.multiplier (g_node_state.adc_mult_x1000) if non-zero,
+     * else board default divider: T3-S3 & Heltec Paper = 2.0x, Heltec V3/V4 = 4.9x */
+    movi    a4, g_node_state
+    beqz    a4, .Lbatt_def_div
+    movi    a8, NODE_OFF_ADC_MULT_X1000
+    add     a4, a4, a8
+    l16ui   a8, a4, 0               /* a8 = adc_mult_x1000 (0 = board default) */
+    beqz    a8, .Lbatt_def_div
+    movi    a9, 100
+    bltu    a10, a9, .Lbatt_try_flip /* divider switch off (e.g. V3.2 wrong polarity) */
+    mull    a10, a10, a8            /* pin_mv * adc_mult_x1000 (max ~3866*10000 fits u32) */
+    movi    a8, 500
+    add     a10, a10, a8
+    movi    a11, 1000
+    call8   xt_udiv32               /* a10 = (pin_mv * adc_mult_x1000 + 500) / 1000 */
+    mov     a7, a10
+    movi    a8, 500
+    bltu    a7, a8, .Lbatt_nom
+    movi    a8, 15000
+    bltu    a8, a7, .Lbatt_nom
+    j       .Lbatt_ema
+
+.Lbatt_def_div:
     movi    a4, g_board_cfg
     l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
     movi    a9, BOARD_T3S3
@@ -762,6 +785,7 @@ hal_read_batt_mv:
     movi    a8, 5500
     bltu    a8, a7, .Lbatt_try_flip
 
+.Lbatt_ema:
     /* EMA (alpha=1/4, Q4 fixed-point) + 25 mV hysteresis deadband to prevent status-bar/EPD flicker */
     movi    a4, g_batt_ema_q4
     l32i    a5, a4, 0
@@ -820,6 +844,27 @@ hal_read_batt_mv:
     movi    a2, 3850
     retw.n
     .size hal_read_batt_mv, .-hal_read_batt_mv
+
+/* ----------------------------------------------------------------------------
+ * void hal_batt_ema_reset(void)
+ * Clears battery ADC EMA state so the next hal_read_batt_mv() returns the
+ * live voltage immediately (used on adc.multiplier change or sleep wake).
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_batt_ema_reset, "ax", @progbits
+    .align 4
+    .global hal_batt_ema_reset
+    .type hal_batt_ema_reset, @function
+hal_batt_ema_reset:
+    entry   sp, 16
+    movi    a8, 0
+    movi    a9, g_batt_ema_q4
+    s32i    a8, a9, 0
+    movi    a9, g_batt_rep_mv
+    s32i    a8, a9, 0
+    retw.n
+    .size hal_batt_ema_reset, .-hal_batt_ema_reset
+
+    .text
 
 /* ----------------------------------------------------------------------------
  * i32 hal_read_temp_dC(void)

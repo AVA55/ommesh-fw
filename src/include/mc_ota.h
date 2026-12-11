@@ -258,5 +258,6 @@ u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_
 u32  mc_fwpull_format_status(u8 *out, u32 cap);
 u32  mc_fwpull_format_info(void *node, void *ota_sess, u32 serial, u32 is_comp,
                            u8 *out, u32 cap);
+u32  mc_fwpull_is_ready(void);
 
 #endif /* MC_OTA_H */

@@ -5,6 +5,7 @@
 
 #include "mc_types.h"
 #include "mc_core.h"
+#include "mc_alerts.h"
 
 #define MCRS_ERR_UNSUPPORTED    1u
 #define MCRS_ERR_NOT_FOUND      2u
@@ -105,6 +106,13 @@ u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pub32) {
     }
     return 0;
 }
+
+u32 mc_ack_table_match_ex(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
+    u8 pub32[32];
+    if (mc_ack_table_match(tbl_ptr, ack, out_ms, pub32) != 1u) return 0u;
+    if (out_pfx6) memcpy(out_pfx6, pub32, 6u);
+    return 1u;
+}
 #else /* ARM & Xtensa: 16B entries, 520B table */
 typedef struct {
     u32 ack;
@@ -165,7 +173,8 @@ u32 mc_ack_table_touch(void *tbl_ptr, u32 ack, u32 now_ms) {
 }
 
 #if defined(ARCH_ARM)
-u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms) {
+u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
+    (void)out_pfx6;
     AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcrs_ack_table;
     for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
         AckEntrySmall *e = &t->entries[i];
@@ -194,6 +203,22 @@ u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
     return 0;
 }
 #endif
+
+u32 mc_ack_table_match_ex(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
+    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcrs_ack_table;
+    if (ack == 0u) return 0u;
+    for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
+        AckEntrySmall *e = &t->entries[i];
+        if (e->used && e->ack == ack) {
+            if (out_ms) *out_ms = e->sent_ms;
+            if (out_pfx6) memcpy(out_pfx6, e->prefix6, 6u);
+            e->ack = 0u;
+            e->used = 0u;
+            return 1u;
+        }
+    }
+    return 0u;
+}
 #endif
 
 /* ============================================================================
@@ -329,6 +354,20 @@ static u8 mcrs_resolve_board(const NodeState *node) {
 #endif
 }
 
+#ifdef MC_ALERT_FEATURE
+static u32 mcrs_alert_caps(u8 wire_board) {
+    if (wire_board != MC_ALERT_WIRE_BOARD) return 0u;
+    u32 c = MCRS_CAP_ALERTS;
+#ifdef MC_ALERT_EXT_LED
+    c |= MCRS_CAP_ALERTS_EXT_LED;
+#endif
+#if MC_ALERT_HAS_PIEZO
+    c |= MCRS_CAP_ALERT_TINY | MCRS_CAP_ALERT_FOCUS | MCRS_CAP_ALERT_REMINDER;
+#endif
+    return c;
+}
+#endif
+
 static u32 mcrs_compute_caps(const NodeState *node, u8 wire_board, u8 wire_role) {
 #if defined(ARCH_ARM)
     u32 caps = MCRS_CAP_SCREEN | MCRS_CAP_LED | MCRS_CAP_ADC_MULT | MCRS_CAP_SENSORS |
@@ -341,6 +380,9 @@ static u32 mcrs_compute_caps(const NodeState *node, u8 wire_board, u8 wire_role)
     }
     if (wire_role == MCRS_ROLE_COMPANION) {
         caps |= MCRS_CAP_PEER_DATA;
+#ifdef MC_ALERT_FEATURE
+        caps |= mcrs_alert_caps(wire_board);
+#endif
     } else {
         caps |= MCRS_CAP_ACL_PAGES | MCRS_CAP_BLE_OTA;
         if (node && ((node->flags & 0x0004u) || node->role == MC_ADV_TYPE_ROOM)) {
@@ -349,11 +391,17 @@ static u32 mcrs_compute_caps(const NodeState *node, u8 wire_board, u8 wire_role)
     }
     return caps;
 #elif defined(ARCH_RV32)
-    (void)wire_board;
     if (wire_role == MCRS_ROLE_COMPANION) {
-        return MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK |
-               MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_POWERSAVING | MCRS_CAP_PEER_DATA;
+        u32 caps = MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK |
+                   MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_POWERSAVING | MCRS_CAP_PEER_DATA;
+#ifdef MC_ALERT_FEATURE
+        caps |= mcrs_alert_caps(wire_board);
+#else
+        (void)wire_board;
+#endif
+        return caps;
     }
+    (void)wire_board;
     u32 caps = MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK |
                MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_BLE_OTA | MCRS_CAP_WIFI_OTA |
                MCRS_CAP_POWERSAVING | MCRS_CAP_MQTT | MCRS_CAP_ACL_PAGES;
@@ -370,6 +418,9 @@ static u32 mcrs_compute_caps(const NodeState *node, u8 wire_board, u8 wire_role)
     }
     if (wire_role == MCRS_ROLE_COMPANION) {
         caps |= MCRS_CAP_PEER_DATA;
+#ifdef MC_ALERT_FEATURE
+        caps |= mcrs_alert_caps(wire_board);
+#endif
     } else {
         caps |= MCRS_CAP_ACL_PAGES | MCRS_CAP_MQTT | MCRS_CAP_WIFI_OTA | MCRS_CAP_BLE_OTA;
         if (node && ((node->flags & 0x0004u) || node->role == MC_ADV_TYPE_ROOM)) {
@@ -428,6 +479,17 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         memcpy(out + 14, k_mcrs_ver, 11u);
         return 25u;
     }
+
+#ifdef MC_ALERT_FEATURE
+    if (sub == MCRS_SUB_ALERTS && node && node->role == MC_ADV_TYPE_CHAT &&
+        mcrs_resolve_board(node) == MC_ALERT_WIRE_BOARD)
+        return mc_alert_command(node, in, in_len, out, out_cap);
+#if MC_ALERT_HAS_PIEZO
+    if (sub == MCRS_SUB_ALERT_REMINDER && node && node->role == MC_ADV_TYPE_CHAT &&
+        mcrs_resolve_board(node) == MC_ALERT_WIRE_BOARD)
+        return mc_alert_repeat_command(in, in_len, out, out_cap);
+#endif
+#endif
 
     /* --- 0x70 0x01 SUB_SEND_PEER_DATA --- */
     if (sub == MCRS_SUB_SEND_PEER_DATA) {

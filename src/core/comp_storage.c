@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_storage.inc.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_alerts.h"
 
 extern u32 mc_storage_save_pair_safe(const FlashOps *fl, u32 a, u32 b, const u8 *in, u32 len) __attribute__((weak));
 extern u32 mc_storage_log_append_stream(const void *fl_ptr, u32 start, u32 end,
@@ -12,7 +13,14 @@ extern u32 mc_storage_log_append_stream(const void *fl_ptr, u32 start, u32 end,
 extern i32 mc_storage_log_find_latest(const void *fl_ptr, u32 start, u32 end,
                                       u32 *out_data_addr) __attribute__((weak));
 extern u32  g_fem_lna_en __attribute__((weak));
+extern GpsCliCfg g_gps_cli_cfg __attribute__((weak));
 extern void mc_stats_note_err_event(void) __attribute__((weak));
+
+#if defined(ARCH_ARM)
+/* +24 of board_config is batt_mv_x1000 (hal_read_batt_mv board default, ARM layout) */
+__attribute__((weak)) extern const u8 board_config[];
+#define BCFG_BATT_MV_X1000 24u
+#endif
 
 OtaPolicy g_comp_ota_policy;
 u8        g_comp_ota_roots[128];
@@ -75,6 +83,11 @@ static u32 parse_fps(const char *s, u8 *out128) {
     return cnt;
 }
 
+static void apply_id(NodeState *node, const u8 *buf96) {
+    memcpy(node->prv_key, buf96, 64u);
+    memcpy(node->pub_key, buf96 + 64u, 32u);
+}
+
 static void commit_one_contact(const u8 *rec151, u32 *cnt_io) {
     u32 idx = *cnt_io;
     if (idx >= COMP_MAX_CONTACTS) return;
@@ -87,9 +100,38 @@ static void commit_one_contact(const u8 *rec151, u32 *cnt_io) {
 }
 
 static void apply_channels(const u8 *buf, u32 len) {
+    u32 saved_dirty = g_comp_channels_dirty;
     for (u32 off = 0; off + 65u <= len; off += 65u) {
         mc_companion_set_channel(buf[off], buf + off + 1u, buf + off + 33u, 32u);
     }
+    g_comp_channels_dirty = saved_dirty;
+}
+
+/* Use existing RS-compatible fixed-width records; include empty slots so
+ * deletion (including the built-in Public slot) survives restart. */
+u32 mc_companion_save_channels(const FlashOps *fl, u32 base, u8 *scratch) {
+    if (!fl || !scratch || !mc_storage_save_pair_safe) return 0u;
+    for (u32 i = 0u; i < COMP_MAX_CHANNELS; ++i) {
+        u8 *p = scratch + i * 65u;
+        const CompChannel *ch = &g_comp_channels[i];
+        memset(p, 0, 65u);
+        p[0] = (u8)i;
+        if (ch->used) {
+            memcpy(p + 1u, ch->name, 32u);
+            memcpy(p + 33u, ch->secret, 32u);
+        }
+    }
+    return mc_storage_save_pair_safe(fl, base + 0x4000u, base + 0x5000u,
+                                     scratch, COMP_MAX_CHANNELS * 65u);
+}
+
+u32 mc_companion_load_channels(const FlashOps *fl, u32 base, u8 *scratch) {
+    if (!fl || !scratch || !mc_storage_load_pair_safe) return 0u;
+    mc_companion_init_channels();
+    i32 n = mc_storage_load_pair_safe(fl, base + 0x4000u, base + 0x5000u, scratch, 3072u);
+    if (n < 65) return 0u;
+    apply_channels(scratch, (u32)n);
+    return 1u;
 }
 
 static void copy_cstr_lim(const char *src, u8 *dst, u32 max_chars) {
@@ -101,9 +143,24 @@ static void copy_cstr_lim(const char *src, u8 *dst, u32 max_chars) {
     dst[i] = 0u;
 }
 
+/* Only the exact stored enum is a consent to advertise location. */
+static u8 parse_advert_loc(const char *v) {
+    if ((v[0] == '1' || v[0] == '2') && v[1] == '\0') return (u8)(v[0] - '0');
+    return ADVERT_LOC_NONE;
+}
+
 static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
+    u8 rust_loc = 0xffu, old_loc = ADVERT_LOC_NONE, force_none = 0u;
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
+#if defined(ARCH_ARM)
+    /* Both serializers use adc_mult. Rust CompanionPrefs::serialize uses
+     * multi_ack/rt_path; our native save_prefs uses multi_acks/rtpath.
+     * Recognize the complete pair, regardless of record order. If absent or
+     * mixed, don't guess from the numeric calibration alone. */
+    enum { ADC_SEEN = 1u, RUST_ACK = 2u, RUST_PATH = 4u, NATIVE_PREF = 8u };
+    u32 adc_format = 0u;
+#endif
     buf[len] = 0u;
     char *p = (char *)buf;
     while (*p) {
@@ -114,8 +171,61 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         *end = '\0';
 
         const char *v;
+#ifdef MC_ALERT_FEATURE
+#ifdef MC_ALERT_EXT_LED
+        if ((v = match_pfx(p, "alert_v2=")) != 0) {
+            mc_alert_store_load_v2(v);
+        } else
+#endif
+        if ((v = match_pfx(p, "alert_v1=")) != 0) {
+            mc_alert_store_load(v);
+#ifdef MC_ALERT_TINY
+        } else if ((v = match_pfx(p, "alert_r1=")) != 0) {
+            mc_alert_load_repeat(v);
+#endif
+        } else
+#endif
         if ((v = match_pfx(p, "name=")) != 0) {
             if (*v != '\0') copy_cstr_lim(v, node->node_name, 31u);
+        } else if ((v = match_pfx(p, "comp_lat_udeg=")) != 0) {
+            i32 lat = parse_i32(v);
+            if (lat >= -90000000 && lat <= 90000000) node->lat_udeg = lat;
+        } else if ((v = match_pfx(p, "comp_lon_udeg=")) != 0) {
+            i32 lon = parse_i32(v);
+            if (lon >= -180000000 && lon <= 180000000) node->lon_udeg = lon;
+        } else if ((v = match_pfx(p, "comp_rx_delay_ms=")) != 0) {
+            g_comp_rx_delay_ms = parse_scaled(v, 1u);
+        } else if ((v = match_pfx(p, "comp_airtime_milli=")) != 0) {
+            g_comp_airtime_milli = parse_scaled(v, 1u);
+        } else if ((v = match_pfx(p, "comp_other=")) != 0) {
+            u32 u = parse_scaled(v, 1u);
+            g_comp_manual_add = (u8)(u & 1u);
+            g_comp_telem_modes = (u8)(u >> 8u);
+            g_comp_multi_acks = (u8)((u >> 24u) & 1u);
+            cp->multi_acks    = g_comp_multi_acks;
+        } else if ((v = match_pfx(p, "comp_autoadd=")) != 0) {
+            u32 u = parse_scaled(v, 1u);
+            u32 hops = (u >> 8u) & 0xFFu;
+            g_comp_autoadd_cfg = (u8)u;
+            g_comp_autoadd_hops = (hops > 64u) ? 64u : (u8)hops;
+        } else if ((v = match_pfx(p, "flood_max=")) != 0) {
+            u32 u = parse_scaled(v, 1u);
+            if (u <= 64u) {
+                node->max_hops = (u8)u;
+                node->flags |= NODE_FLAG_FLOOD_MAX_SET;
+            }
+        } else if ((v = match_pfx(p, "flood_max_unscoped=")) != 0) {
+            u32 u = parse_scaled(v, 1u);
+            if (u <= 64u) {
+                node->flood_max_unscoped = (u8)u;
+                node->flags |= NODE_FLAG_FLOOD_UNSCOPED_SET;
+            }
+        } else if ((v = match_pfx(p, "flood_max_advert=")) != 0) {
+            u32 u = parse_scaled(v, 1u);
+            if (u <= 64u) {
+                node->flood_max_advert = (u8)u;
+                node->flags |= NODE_FLAG_FLOOD_ADVERT_SET;
+            }
         } else if ((v = match_pfx(p, "freq=")) != 0) {
             u32 f = parse_scaled(v, 1000000u);
             if (f >= 150000000u && f <= 2500000000u) node->radio.freq_hz = f;
@@ -158,7 +268,16 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             }
         } else if ((v = match_pfx(p, "ble_name=")) != 0) {
             copy_cstr_lim(v, g_comp_ble_name, 31u);
+#if defined(ARCH_ARM)
+        } else if (match_pfx(p, "multi_ack=")) {
+            adc_format |= RUST_ACK;
+        } else if (match_pfx(p, "rt_path=")) {
+            adc_format |= RUST_PATH;
+#endif
         } else if ((v = match_pfx(p, "rtpath=")) != 0) {
+#if defined(ARCH_ARM)
+            adc_format |= NATIVE_PREF;
+#endif
             cp->rtpath = parse_scaled(v, 1u) ? 1u : 0u;
         } else if ((v = match_pfx(p, "flood_guard=")) != 0) {
             g_comp_fg_en = parse_scaled(v, 1u) ? 1u : 0u;
@@ -193,8 +312,17 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             u32 agc = parse_scaled(v, 1u);
             if (agc <= 1020u) cp->agc_reset_s = (u16)agc;
         } else if ((v = match_pfx(p, "multi_acks=")) != 0) {
+#if defined(ARCH_ARM)
+            adc_format |= NATIVE_PREF;
+#endif
             u32 ma = parse_scaled(v, 1u);
-            if (ma <= 1u) cp->multi_acks = (u8)ma;
+            if (ma <= 1u) {
+                cp->multi_acks    = (u8)ma;
+                g_comp_multi_acks = (u8)ma;
+            }
+        } else if ((v = match_pfx(p, "max_resend=")) != 0) {
+            u32 mr = parse_scaled(v, 1u);
+            cp->max_resend_attempts = (mr <= 3u) ? (u8)mr : 3u;
         } else if ((v = match_pfx(p, "gps_interval=")) != 0) {
             u32 gi = parse_scaled(v, 1u);
             if (gi >= 1u && gi <= 168u) cp->gps_interval_h = (u8)gi;
@@ -218,10 +346,74 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             node->lon_udeg = neg ? -(i32)mag : (i32)mag;
         } else if ((v = match_pfx(p, "adc_mult=")) != 0) {
             u32 am = parse_scaled(v, 1000u);
-            if (am <= 10000u) node->adc_mult_x1000 = (u16)am;
+            if (am <= 10000u) {
+                node->adc_mult_x1000 = (u16)am;
+#if defined(ARCH_ARM)
+                adc_format |= ADC_SEEN;
+#endif
+            }
+        } else if ((v = match_pfx(p, "batt_cutoff=")) != 0) {
+            u32 bc = parse_scaled(v, 1u);
+            if (bc == 0u || (bc >= BATT_CUTOFF_MIN_MV && bc <= BATT_CUTOFF_MAX_MV)) {
+                cp->batt_cutoff_mv = (u16)bc;
+            }
+        } else if ((v = match_pfx(p, "batt_resume=")) != 0) {
+            u32 br = parse_scaled(v, 1u);
+            if (br == 0u || (br >= BATT_RESUME_MIN_MV && br <= BATT_RESUME_MAX_MV)) {
+                cp->batt_resume_mv = (u16)br;
+            }
+        } else if ((v = match_pfx(p, "batt_sleep=")) != 0) {
+            u32 bs = parse_scaled(v, 1u);
+            if (bs >= BATT_SLEEP_MIN_MIN && bs <= BATT_SLEEP_MAX_MIN) {
+                cp->batt_sleep_min = (u16)bs;
+            }
+        } else if ((v = match_pfx(p, "adv_loc=")) != 0) {
+            rust_loc = parse_advert_loc(v);
+            if (rust_loc == ADVERT_LOC_NONE) force_none = 1u;
         } else if ((v = match_pfx(p, "advert_loc_policy=")) != 0) {
-            u32 ap = parse_scaled(v, 1u);
-            if (ap <= 2u) node->advert_loc_policy = (u8)ap;
+            old_loc = parse_advert_loc(v);
+            if (old_loc == ADVERT_LOC_NONE) force_none = 1u;
+        } else if ((v = match_pfx(p, "manual_add=")) != 0) {
+            g_comp_manual_add = parse_scaled(v, 1u) ? 1u : 0u;
+        } else if ((v = match_pfx(p, "telem_modes=")) != 0) {
+            u32 tm = parse_scaled(v, 1u);
+            if (tm <= 255u) g_comp_telem_modes = (u8)tm;
+        } else if ((v = match_pfx(p, "autoadd_cfg=")) != 0) {
+            u32 ac = parse_scaled(v, 1u);
+            if (ac <= 255u) g_comp_autoadd_cfg = (u8)ac;
+        } else if ((v = match_pfx(p, "autoadd_hops=")) != 0) {
+            u32 ah = parse_scaled(v, 1u);
+            if (ah <= 64u) g_comp_autoadd_hops = (u8)ah;
+        } else if ((v = match_pfx(p, "tune_rx_ms=")) != 0) {
+            g_comp_rx_delay_ms = parse_scaled(v, 1u);
+        } else if ((v = match_pfx(p, "tune_af=")) != 0) {
+            g_comp_airtime_milli = parse_scaled(v, 1u);
+        } else if ((v = match_pfx(p, "repeat=")) != 0) {
+            if (parse_scaled(v, 1u)) node->flags |= 1u;
+            else                     node->flags &= (u16)~1u;
+        } else if ((v = match_pfx(p, "gps_en=")) != 0) {
+            u8 en = parse_scaled(v, 1u) ? 1u : 0u;
+            GpsCliCfg *gps = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+            if (gps) {
+                gps->enabled = en;
+                gps->hw_on   = en;
+            }
+        } else if ((v = match_pfx(p, "gps_period=")) != 0) {
+            u32 ps = parse_scaled(v, 1u);
+            if (ps <= 86400u) {
+                node->gps_period_s = (ps > 0xFFFFu) ? 0xFFFFu : (u16)ps;
+                GpsCliCfg *gps = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+                if (gps) gps->period_s = ps;
+            }
+        } else if ((v = match_pfx(p, "gps_firstfix=")) != 0) {
+            u32 ff = parse_scaled(v, 1u);
+            if (ff <= 86400u) {
+                GpsCliCfg *gps = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+                if (gps) {
+                    gps->firstfix_s = ff;
+                    gps->flags     |= 0x08u; /* GPS_FLAG_FIRSTFIX_SET */
+                }
+            }
         } else if ((v = match_pfx(p, "wifi_ssid=")) != 0) {
             copy_cstr_lim(v, g_rptr_wifi_ssid, 32u);
         } else if ((v = match_pfx(p, "wifi_pwd=")) != 0) {
@@ -247,7 +439,11 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             cp->fw_source_len = (u8)sl;
         } else if ((v = match_pfx(p, "hash_mode=")) != 0) {
             u32 hm = parse_scaled(v, 1u);
-            if (hm <= 2u) g_comp_hash_mode = (u8)hm;
+            if (hm <= 2u) {
+                g_comp_hash_mode = (u8)hm;
+                node->flags = (u16)((node->flags & (u16)~NODE_FLAG_HASH_MODE_MASK) |
+                                    ((u16)hm << NODE_FLAG_HASH_MODE_SHIFT));
+            }
         } else if ((v = match_pfx(p, "defs_nm=")) != 0) {
             copy_cstr_lim(v, g_comp_scope_name, 31u);
         } else if ((v = match_pfx(p, "defs_key=")) != 0) {
@@ -259,9 +455,14 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 v += 2;
             }
         } else if ((v = match_pfx(p, "ota_root=")) != 0) {
-            u32 rc = parse_fps(v, g_comp_ota_roots);
-            g_comp_ota_policy.root_cnt = rc;
-            cp->fw_root_cnt = (u8)rc;
+            if (*v == '\0' || match_pfx(v, "off") != 0) {
+                g_comp_ota_policy.root_cnt = 0u;
+                cp->fw_root_cnt = 0u;
+            } else {
+                u32 rc = parse_fps(v, g_comp_ota_roots);
+                g_comp_ota_policy.root_cnt = rc;
+                cp->fw_root_cnt = (u8)rc;
+            }
         } else if ((v = match_pfx(p, "ota_owner=")) != 0) {
             u32 oc = parse_fps(v, g_comp_ota_owners);
             g_comp_ota_policy.owner_cnt = oc;
@@ -303,6 +504,22 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         }
         p = next;
     }
+#if defined(ARCH_ARM)
+    if (adc_format == (ADC_SEEN | RUST_ACK | RUST_PATH)) {
+        const u8 *bc = (const u8 *)mc_weak_ptr((void *)board_config);
+        u32 am = node->adc_mult_x1000;
+        /* Recognized legacy Rust record: use the default board scale only
+         * when the imported divider ratio maps to it (T096: 4.900 -> 4307).
+         * Native records already use mV per ADC LSB. */
+        if (bc && am != 0u && ((am * 3600u + 2048u) / 4096u) == mc_rd_le16(bc + BCFG_BATT_MV_X1000))
+            node->adc_mult_x1000 = 0u;
+    }
+#endif
+    /* Legacy C wrote PREFS even without user opt-in. SHARE was explicit.
+     * If records disagree, never override an explicit opt-out. */
+    node->advert_loc_policy = force_none ? ADVERT_LOC_NONE
+                            : rust_loc != 0xffu ? rust_loc
+                            : old_loc == ADVERT_LOC_SHARE ? ADVERT_LOC_SHARE : ADVERT_LOC_NONE;
 }
 
 static void load_clock_journal(NodeState *node, const FlashOps *fl, u32 addr0, u8 *scratch_4k) {
@@ -379,6 +596,103 @@ static void load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratc
     }
     g_comp_contact_cnt = cnt;
 }
+
+#ifdef MC_ALERT_FEATURE
+/* Only recognize existing text prefs in the documented primary pair; never
+ * reinterpret a valid generic blob (e.g. identity/keys) as prefs. */
+static u32 alert_is_prefs(const u8 *buf, u32 n) {
+    if (n < 5u || (memcmp(buf, "name=", 5u) && memcmp(buf, "freq=", 5u))) return 0u;
+    for (u32 i = 0u; i < n; ++i) if (!buf[i]) return 0u;
+    return 1u;
+}
+static u32 alert_slot_ok(const FlashOps *fl, u32 addr, u8 *buf) {
+    i32 n = mc_storage_load_pair_safe(fl, addr, addr, buf, 3584u);
+    if (n > 0) return alert_is_prefs(buf, (u32)n);
+    /* An unreadable, corrupt, occupied or partly erased sibling is NOT free. */
+    if (fl->read(fl->ctx, addr, buf, 4096u) != MC_FL_OK) return 0u;
+    for (u32 i = 0u; i < 4096u; ++i) if (buf[i] != 255u) return 0u;
+    return 1u;
+}
+static u32 alert_slots_ok(const FlashOps *fl, u32 base, u8 *buf) {
+    return alert_slot_ok(fl, base + 0x2000u, buf) && alert_slot_ok(fl, base + 0x3000u, buf);
+}
+
+static const char alert_key[] = "alert_v1=";
+#ifdef MC_ALERT_TINY
+static const char reminder_key[] = "alert_r1=";
+#define REMINDER_ROW (sizeof(reminder_key) + 4u)
+#else
+#define REMINDER_ROW 0u
+#endif
+#define ALERT_ROWS (sizeof(alert_key) + 2u * MC_ALERT_CFG_LEN + REMINDER_ROW)
+static u32 alert_append(u8 *buf, u32 *pos) {
+    if (3584u - *pos < ALERT_ROWS) return 0u;
+#ifdef MC_ALERT_EXT_LED
+    /* Rollback: old firmware must never interpret LED=2 as its onboard LED. */
+    const char *key = mc_alert_config[0] == 2u ? "alert_v2=" : alert_key;
+#else
+    const char *key = alert_key;
+#endif
+    mc_buf_puts(buf, 3584u, pos, key);
+    mc_buf_put_hex(buf, 3584u, pos, mc_alert_config, MC_ALERT_CFG_LEN);
+    mc_buf_putc(buf, 3584u, pos, '\n');
+#ifdef MC_ALERT_TINY
+    u8 minutes[2];
+    mc_wr_le16(minutes, mc_alert_repeat_minutes);
+    mc_buf_puts(buf, 3584u, pos, reminder_key);
+    mc_buf_put_hex(buf, 3584u, pos, minutes, sizeof(minutes));
+    mc_buf_putc(buf, 3584u, pos, '\n');
+#endif
+    return 1u;
+}
+
+static void alert_verify_commit(const FlashOps *fl, u32 base, u8 *buf, u32 pos) {
+    /* Read through the CRC+generation selector and verify the appended line. */
+    u8 expect[ALERT_ROWS];
+    memcpy(expect, buf + pos - sizeof(expect), sizeof(expect));
+    if (mc_storage_load_pair_safe(fl, base + 0x2000u, base + 0x3000u, buf, 3584u) == (i32)pos &&
+        !memcmp(buf + pos - sizeof(expect), expect, sizeof(expect))) mc_alert_store_committed();
+}
+
+/* SET alone must not rewrite the rest of the user's prefs (unknown fields
+ * included). Copy their bytes verbatim, changing only our tagged line(s).
+ * A failed attempt is not reported as durable; the next SET can retry. */
+void mc_alert_store_poll(NodeState *node, const FlashOps *fl, u32 base, u8 *buf) {
+    if (!mc_alert_store_take_pending() || !mc_alert_store_enabled() || !node || !fl || !base) return;
+    if (!alert_slots_ok(fl, base, buf)) return;
+    i32 n = mc_storage_load_pair_safe(fl, base + 0x2000u, base + 0x3000u, buf, 3584u);
+    if (n <= 0) {
+        /* Only let the native serializer initialize a verified empty pair. */
+        for (u32 off = 0x2000u; off <= 0x3000u; off += 0x1000u) {
+            if (fl->read(fl->ctx, base + off, buf, 4096u) != MC_FL_OK) return;
+            for (u32 i = 0u; i < 4096u; ++i) if (buf[i] != 255u) return;
+        }
+        (void)mc_companion_save_prefs(node, fl, base, buf);
+        return;
+    }
+    if (!alert_is_prefs(buf, (u32)n)) return;
+    u32 pos = 0u;
+    for (u32 i = 0u; i < (u32)n; ) {
+        u32 begin = i;
+        while (i < (u32)n && buf[i] != '\r' && buf[i] != '\n') ++i;
+        u32 ours = (i - begin >= sizeof(alert_key) - 1u && !memcmp(buf + begin, alert_key, sizeof(alert_key) - 1u));
+#ifdef MC_ALERT_EXT_LED
+        if (!ours && i - begin >= sizeof(alert_key) - 1u &&
+            (!memcmp(buf + begin, "alert_v2=", sizeof(alert_key) - 1u) )) ours = 1u;
+#endif
+#ifdef MC_ALERT_TINY
+        if (!ours && i - begin >= sizeof(reminder_key) - 1u &&
+            !memcmp(buf + begin, reminder_key, sizeof(reminder_key) - 1u)) ours = 1u;
+#endif
+        while (i < (u32)n && (buf[i] == '\r' || buf[i] == '\n')) ++i;
+        if (!ours) { memmove(buf + pos, buf + begin, i - begin); pos += i - begin; }
+    }
+    if (pos && buf[pos-1u] != '\n' && buf[pos-1u] != '\r') mc_buf_putc(buf, 3584u, &pos, '\n');
+    if (!alert_append(buf, &pos)) return;
+    if (!mc_storage_save_pair_safe(fl, base + 0x2000u, base + 0x3000u, buf, pos)) return;
+    alert_verify_commit(fl, base, buf, pos);
+}
+#endif
 
 #if defined(ARCH_ARM)
 
@@ -492,10 +806,16 @@ static void comp_init_ota_policy(u8 board_id) {
 #endif
 }
 
-u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
-                                 u8 *scratch_4k, u32 *out_fem_lna) {
+static u32 comp_load_mcrs_flash(NodeState *node, const FlashOps *fl,
+                                 u8 *scratch_4k, u32 *out_fem_lna, u32 strict_id) {
+#if defined(ROLE_COMPANION) && !defined(TARGET_BOARD_PROMICRO)
+    strict_id = 0u;
+#endif
     u32 got_id = 0u;
     comp_init_ota_policy(0u);
+#ifdef MC_ALERT_FEATURE
+    mc_alert_store_native(0u);
+#endif
     g_comp_ble_pin   = 0u;
     g_comp_bonds_len = 0u;
     g_comp_mcrs_base = 0u;
@@ -503,51 +823,60 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
 
     mc_companion_init_channels();
 
-    u32 comp_base, comp_size;
+    u32 comp_base, comp_size, fallback_base = 0u;
     LntView lv = { fl, 0u, 0u, 0u, 0u };
     if (node->board_id == BOARD_T096 || node->board_id == BOARD_MESHPOCKET) {
         comp_base = 0x0009C000u; comp_size = 0x00038000u;
         lv.a0_base = 0x00092000u; lv.a0_end = 0x0009C000u;
     } else if (node->board_id == BOARD_TECHO) {
         comp_base = 0x01010000u; comp_size = 0x00100000u;
+        fallback_base = 0x0009C000u;
     } else {
         comp_base = 0x0008F000u; comp_size = 0x00042000u;
         lv.a0_base = 0x000D1000u; lv.a0_end = 0x000D6000u;
         lv.a1_base = 0x000ED000u; lv.a1_end = 0x000F4000u;
+        fallback_base = 0x0009C000u;
     }
 
     /* Step A: MCRS-LNT lent-partition rescue */
-    if (lv.a0_base != 0u && lnt_read(&lv, 0u, scratch_4k, 16u) == 0 &&
+    i32 lent = lv.a0_base != 0u ? lnt_read(&lv, 0u, scratch_4k, 16u) : -1;
+    if (strict_id && lent != 0) return MC_ID_HOLD;
+    if (lv.a0_base != 0u && lent == 0 &&
         mc_rd_le32(scratch_4k) == 0x5352434Du &&
         mc_rd_le32(scratch_4k + 4u) == 0x544E4C2Du) {
         u32 vcap = (lv.a0_end - lv.a0_base) + (lv.a1_end - lv.a1_base);
         u32 at = 16u;
         while (at + 12u <= vcap) {
             u8 hdr[12];
-            if (lnt_read(&lv, at, hdr, 12u) != 0) return MC_ID_HOLD;
+            if (lnt_read(&lv, at, hdr, 12u) != 0) {
+                if (strict_id) return MC_ID_HOLD;
+                break;
+            }
             if (mc_rd_le32(hdr) != 0x5252434Du) break; /* "MCRR" */
             u8  tag  = hdr[4];
             u8  key  = hdr[5];
             u16 dlen = mc_rd_le16(hdr + 6u);
             u32 want_crc = mc_rd_le32(hdr + 8u);
             u32 rec_sz = ((u32)dlen + 15u) & ~3u;
-            if (at + rec_sz > vcap) return MC_ID_HOLD;
-            u32 identity_rec = tag == 1u && key == 0u;
-            if (identity_rec && dlen != 96u) return MC_ID_HOLD;
-            u32 crc = lnt_crc32(&lv, at + 12u, dlen, scratch_4k);
-            if (identity_rec && crc != want_crc) return MC_ID_HOLD;
-            if (crc == want_crc) {
+            if (at + rec_sz > vcap) {
+                if (strict_id) return MC_ID_HOLD;
+                break;
+            }
+            u32 crc_ok = lnt_crc32(&lv, at + 12u, dlen, scratch_4k) == want_crc;
+            if (strict_id && tag == 1u && key == 0u && (dlen != 96u || !crc_ok))
+                return MC_ID_HOLD;
+            if (crc_ok) {
                 if (tag == 2u) {
                     lnt_stream_contacts(&lv, at + 12u, dlen, scratch_4k);
                 } else if (tag == 1u && dlen <= 3584u) {
-                    if (dlen != 0u && lnt_read(&lv, at + 12u, scratch_4k, dlen) != 0) {
-                        if (identity_rec) return MC_ID_HOLD;
-                    } else {
-                        if (identity_rec) {
-                            /* Records are chronological: later valid rotations win. */
-                            if (mc_identity_decode(scratch_4k, 0u, node->prv_key, node->pub_key) != MC_ID_OK)
+                    if (dlen == 0u || lnt_read(&lv, at + 12u, scratch_4k, dlen) == 0) {
+                        if (key == 0u && dlen == 96u) {
+                            if (strict_id && mc_identity_decode(scratch_4k, 0u, NULL, NULL) != MC_ID_OK)
                                 return MC_ID_HOLD;
-                            got_id = MC_ID_OK;
+                            if (strict_id && got_id && memcmp(node->pub_key, scratch_4k + 64u, 32u))
+                                return MC_ID_HOLD;
+                            apply_id(node, scratch_4k);
+                            got_id = 1u;
                         } else if (key == 1u) {
                             apply_prefs(node, scratch_4k, dlen, out_fem_lna);
                         } else if (key == 2u) {
@@ -560,33 +889,68 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
                             g_comp_bonds_len = blen;
                             memcpy(g_comp_bonds_buf, scratch_4k, blen);
                         }
+                    } else if (strict_id && key == 0u) {
+                        return MC_ID_HOLD;
                     }
                 }
             }
             at += rec_sz;
         }
-        /* A recognized living rescue without a readable identity is not a blank install. */
-        if (!got_id) return MC_ID_HOLD;
-        g_comp_mcrs_lent = 1u;
-        return MC_ID_OK;
+        if (got_id) {
+            if (strict_id) {
+                u32 native = mc_identity_read_pair(fl, comp_base, scratch_4k, 0u);
+                if (native == MC_ID_HOLD ||
+                    (native == MC_ID_OK &&
+                     (mc_identity_decode(scratch_4k, 0u, NULL, NULL) != MC_ID_OK ||
+                      memcmp(node->pub_key, scratch_4k + 64u, 32u)))) return MC_ID_HOLD;
+            }
+            g_comp_mcrs_lent = 1u;
+            return 1u;
+        }
+        if (strict_id) return MC_ID_HOLD;
     }
 
-    /* Step B: only the current board's actual Companion pair is writable. */
-    u32 identity = mc_identity_read_pair(fl, comp_base, scratch_4k, 0u);
-    if (identity != MC_ID_OK) return identity;
-    if (mc_identity_decode(scratch_4k, 0u, node->prv_key, node->pub_key) != MC_ID_OK)
-        return MC_ID_HOLD;
+#ifdef MC_ALERT_FEATURE
+    const u32 primary_base = comp_base;
+#endif
+    /* Step B: Direct COMPANION_REGION CompBlob + Clock Journal + MCLG */
+    if (!mc_storage_load_pair_safe) return 0u;
+    if (strict_id) {
+        u32 evidence = mc_identity_read_pair(fl, comp_base, scratch_4k, 0u);
+        if (evidence == MC_ID_EMPTY && fallback_base != 0u) {
+            comp_base = fallback_base;
+            comp_size = 0x00038000u;
+            evidence = mc_identity_read_pair(fl, comp_base, scratch_4k, 1u);
+        }
+        if (evidence != MC_ID_OK) return evidence;
+        if (mc_identity_decode(scratch_4k, 0u, NULL, NULL) != MC_ID_OK) return MC_ID_HOLD;
+    } else {
+    i32 id_len = mc_storage_load_pair_safe(fl, comp_base, comp_base + 0x1000u, scratch_4k, 128u);
+    if (id_len != 96) {
+        if (fallback_base == 0u) return 0u;
+        comp_base = fallback_base;
+        comp_size = 0x00038000u;
+        id_len = mc_storage_load_pair_safe(fl, comp_base, comp_base + 0x1000u, scratch_4k, 128u);
+        if (id_len != 96) return 0u;
+    }
+
+    }
+
     g_comp_mcrs_base = comp_base;
     g_comp_mcrs_size = comp_size;
-    got_id = MC_ID_OK;
+    apply_id(node, scratch_4k);
+    got_id = 1u;
 
     load_clock_journal(node, fl, comp_base + 0x6000u, scratch_4k);
+#ifdef MC_ALERT_FEATURE
+    if (comp_base == primary_base && alert_slots_ok(fl, comp_base, scratch_4k))
+        mc_alert_store_native(1u);
+#endif
 
     i32 n = mc_storage_load_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, 3584u);
     if (n > 0) apply_prefs(node, scratch_4k, (u32)n, out_fem_lna);
 
-    n = mc_storage_load_pair_safe(fl, comp_base + 0x4000u, comp_base + 0x5000u, scratch_4k, 3072u);
-    if (n >= 65) apply_channels(scratch_4k, (u32)n);
+    (void)mc_companion_load_channels(fl, comp_base, scratch_4k);
 
     n = mc_storage_load_pair_safe(fl, comp_base + 0x8000u, comp_base + 0x9000u, scratch_4k, 200u);
     if (n > 0) {
@@ -603,6 +967,66 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
         load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
     }
     return got_id;
+}
+
+u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
+                                 u8 *scratch_4k, u32 *out_fem_lna) {
+    return comp_load_mcrs_flash(node, fl, scratch_4k, out_fem_lna, 0u);
+}
+
+u32 mc_promicro_companion_identity_boot(NodeState *node, const FlashOps *fl, u8 *scratch,
+                                       u32 *out_fem_lna, const u8 *lfs, u32 lfs_size,
+                                       void (*rng_fill)(u8 *, u32)) {
+    const u32 home = 0x0008F000u, home_len = 0x00042000u;
+    if (!node || !fl || !scratch || node->board_id != BOARD_PROMICRO ||
+        node->role != MC_ADV_TYPE_CHAT) return MC_ID_HOLD;
+    u32 result = comp_load_mcrs_flash(node, fl, scratch, out_fem_lna, 1u);
+    if (result != MC_ID_EMPTY) return result;
+
+    /* Only documented r90 Companion slots. Never write these old addresses. */
+    u8 legacy[96];
+    u32 old = mc_identity_read_pair(fl, 0x0007B000u, legacy, 1u);
+    if (old == MC_ID_HOLD ||
+        (old == MC_ID_OK &&
+         mc_identity_decode(legacy, 0u, node->prv_key, node->pub_key) != MC_ID_OK))
+        return MC_ID_HOLD;
+
+    /* _main.id is a verified named source; a nonblank unreadable filesystem
+     * is not a blank device. No import from the role-shared ASM log. */
+    if (!lfs || lfs_size == 0u) return MC_ID_HOLD;
+    u32 named = mc_identity_read_lfs(lfs, lfs_size, scratch);
+    if (named == MC_ID_HOLD) return MC_ID_HOLD;
+    if (named == MC_ID_OK &&
+        ((old == MC_ID_OK && memcmp(node->pub_key, scratch, 32u)) ||
+         mc_identity_decode(scratch, 1u, node->prv_key, node->pub_key) != MC_ID_OK))
+        return MC_ID_HOLD;
+
+    if (old == MC_ID_EMPTY && named == MC_ID_EMPTY) {
+        if (!mc_identity_proven_blank(fl, 0x000ED000u, lfs_size)) return MC_ID_HOLD;
+        /* Inspect fixed role-owned and shared settings/log regions for occupancy,
+         * never scan for or import keys from arbitrary application bytes. */
+        if (!rng_fill || !mc_identity_proven_blank(fl, home, home_len) ||
+            !mc_identity_proven_blank(fl, 0x0008A000u, 0x00004000u) ||
+            !mc_identity_proven_blank(fl, 0x000D1000u, 0x00005000u) ||
+            !mc_identity_proven_blank(fl, 0x000D9000u, 0x00011000u)) return MC_ID_HOLD;
+        u8 seed[MC_SEED_SIZE];
+        rng_fill(seed, sizeof(seed));
+        mc_ed25519_from_seed(seed, node->prv_key, node->pub_key);
+    }
+
+    memcpy(legacy, node->prv_key, 64u);
+    memcpy(legacy + 64u, node->pub_key, 32u);
+    if (!mc_storage_save_pair_safe ||
+        !mc_storage_save_pair_safe(fl, home, home + 0x1000u, legacy, 96u) ||
+        mc_identity_read_pair(fl, home, scratch, 0u) != MC_ID_OK ||
+        memcmp(legacy, scratch, 96u) != 0) return MC_ID_HOLD;
+    g_comp_mcrs_base = home;
+    g_comp_mcrs_size = home_len;
+    g_comp_mclg_off = 0u;
+#ifdef MC_ALERT_FEATURE
+    mc_alert_store_native(1u);
+#endif
+    return MC_ID_OK;
 }
 
 static u32 crc32_step(u32 crc, u8 byte) {
@@ -829,21 +1253,25 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
 #endif
 
     mc_companion_init_channels();
+#ifdef MC_ALERT_FEATURE
+    mc_alert_store_native(0u);
+#endif
     if (!mc_storage_load_pair_safe) return 0u;
 
-    u32 id = mc_identity_read_pair(fl, comp_base, scratch_4k, 0u);
-    if (id != MC_ID_OK) return id;
-    if (mc_identity_decode(scratch_4k, 0u, node->prv_key, node->pub_key) != MC_ID_OK)
-        return MC_ID_HOLD;
-    i32 n;
+    i32 n = mc_storage_load_pair_safe(fl, comp_base, comp_base + 0x1000u, scratch_4k, 128u);
+    if (n != 96) return 0u;
+    apply_id(node, scratch_4k);
 
     load_clock_journal(node, fl, comp_base + 0x6000u, scratch_4k);
+#ifdef MC_ALERT_FEATURE
+    if (alert_slots_ok(fl, comp_base, scratch_4k))
+        mc_alert_store_native(1u);
+#endif
 
     n = mc_storage_load_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, 3584u);
     if (n > 0) apply_prefs(node, scratch_4k, (u32)n, 0);
 
-    n = mc_storage_load_pair_safe(fl, comp_base + 0x4000u, comp_base + 0x5000u, scratch_4k, 3072u);
-    if (n >= 65) apply_channels(scratch_4k, (u32)n);
+    (void)mc_companion_load_channels(fl, comp_base, scratch_4k);
 
     g_comp_mcrs_base = comp_base;
     g_comp_mcrs_size = comp_size;
@@ -859,6 +1287,35 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
 }
 
 #endif
+
+static void comp_put_udeg(u8 *out, u32 cap, u32 *pos, const char *k, i32 udeg) {
+    mc_buf_puts(out, cap, pos, k);
+    mc_buf_putc(out, cap, pos, '=');
+    u32 mag;
+    if (udeg < 0) {
+        mc_buf_putc(out, cap, pos, '-');
+        mag = (u32)(0u - (u32)udeg);
+    } else {
+        mag = (u32)udeg;
+    }
+    u32 rem = 0u;
+    u32 deg = mc_udivmod32(mag, 1000000u, &rem);
+    mc_buf_put_u32(out, cap, pos, deg);
+    mc_buf_putc(out, cap, pos, '.');
+    u32 lo = 0u;
+    u32 hi = mc_udivmod32(rem, 1000u, &lo);
+    mc_buf_put_3dig(out, cap, pos, hi);
+    mc_buf_put_3dig(out, cap, pos, lo);
+    mc_buf_putc(out, cap, pos, '\n');
+}
+
+u32 mc_companion_save_identity(const NodeState *node, const FlashOps *fl, u32 comp_base) {
+    if (!node || !fl || !mc_storage_save_pair_safe) return 0u;
+    u8 id96[96];
+    memcpy(id96,       node->prv_key, 64u);
+    memcpy(id96 + 64u, node->pub_key, 32u);
+    return mc_storage_save_pair_safe(fl, comp_base, comp_base + 0x1000u, id96, 96u);
+}
 
 u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k) {
     if (!node || !fl || !scratch_4k || !mc_storage_save_pair_safe) return 0u;
@@ -880,6 +1337,32 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_put_u32(scratch_4k, cap, &pos, freq_mhz);
     mc_buf_putc(scratch_4k, cap, &pos, '.');
     mc_buf_put_3dig(scratch_4k, cap, &pos, mc_udiv32(freq_rem, 1000u));
+    mc_buf_putc(scratch_4k, cap, &pos, '\n');
+
+    if ((node->flags & NODE_FLAG_FLOOD_MAX_SET) != 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "flood_max=");
+        mc_buf_put_u32(scratch_4k, cap, &pos, node->max_hops);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if ((node->flags & NODE_FLAG_FLOOD_UNSCOPED_SET) != 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "flood_max_unscoped=");
+        mc_buf_put_u32(scratch_4k, cap, &pos, node->flood_max_unscoped);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    if ((node->flags & NODE_FLAG_FLOOD_ADVERT_SET) != 0u) {
+        mc_buf_puts(scratch_4k, cap, &pos, "flood_max_advert=");
+        mc_buf_put_u32(scratch_4k, cap, &pos, node->flood_max_advert);
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_lat_udeg="); mc_buf_put_i32(scratch_4k, cap, &pos, node->lat_udeg); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_lon_udeg="); mc_buf_put_i32(scratch_4k, cap, &pos, node->lon_udeg); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_rx_delay_ms="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_rx_delay_ms); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_airtime_milli="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_airtime_milli); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_other=");
+    mc_buf_put_u32(scratch_4k, cap, &pos, (u32)(g_comp_manual_add & 1u) | ((u32)g_comp_telem_modes << 8u) | ((u32)node->advert_loc_policy << 16u) | ((u32)(g_comp_multi_acks & 1u) << 24u));
+    mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_autoadd=");
+    mc_buf_put_u32(scratch_4k, cap, &pos, (u32)g_comp_autoadd_cfg | ((u32)g_comp_autoadd_hops << 8u));
     mc_buf_putc(scratch_4k, cap, &pos, '\n');
 
     mc_buf_puts(scratch_4k, cap, &pos, "bw=");
@@ -911,12 +1394,44 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_puts(scratch_4k, cap, &pos, "af="); mc_cli_put_fixed(scratch_4k, cap, &pos, cp->af_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "agc_reset_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->agc_reset_s); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "multi_acks="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->multi_acks); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "max_resend="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->max_resend_attempts); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "gps_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->gps_interval_h); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "led="); mc_buf_put_u32(scratch_4k, cap, &pos, (node->flags & NODE_FLAG_LED_OFF) ? 0u : 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "ui_show_clock="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_ui_show_clock ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "screen="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_screen_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "adc_mult="); mc_cli_put_fixed(scratch_4k, cap, &pos, node->adc_mult_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "batt_cutoff="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_cutoff_mv); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "batt_resume="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_resume_mv); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "batt_sleep="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->batt_sleep_min); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    /* Write both aliases so Rust and previous C versions retain opt-outs. */
+    mc_buf_puts(scratch_4k, cap, &pos, "adv_loc="); mc_buf_put_u32(scratch_4k, cap, &pos, node->advert_loc_policy); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "advert_loc_policy="); mc_buf_put_u32(scratch_4k, cap, &pos, node->advert_loc_policy); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    comp_put_udeg(scratch_4k, cap, &pos, "lat", node->lat_udeg);
+    comp_put_udeg(scratch_4k, cap, &pos, "lon", node->lon_udeg);
+    mc_buf_puts(scratch_4k, cap, &pos, "repeat="); mc_buf_put_u32(scratch_4k, cap, &pos, (node->flags & 1u) ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    {
+        GpsCliCfg *gps = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
+        if (gps) {
+            mc_buf_puts(scratch_4k, cap, &pos, "gps_en="); mc_buf_put_u32(scratch_4k, cap, &pos, gps->enabled ? 1u : 0u); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+            mc_buf_puts(scratch_4k, cap, &pos, "gps_period="); mc_buf_put_u32(scratch_4k, cap, &pos, gps->period_s); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+            if (gps->flags & 0x08u) {
+                mc_buf_puts(scratch_4k, cap, &pos, "gps_firstfix="); mc_buf_put_u32(scratch_4k, cap, &pos, gps->firstfix_s); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+            }
+        } else if (node->gps_period_s != 0u) {
+            mc_buf_puts(scratch_4k, cap, &pos, "gps_period="); mc_buf_put_u32(scratch_4k, cap, &pos, node->gps_period_s); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+        }
+    }
+    {
+        i32 q = (i32)node->tz_quarter_hrs;
+        mc_buf_puts(scratch_4k, cap, &pos, "tz_offset=");
+        if (q < 0) { mc_buf_putc(scratch_4k, cap, &pos, '-'); q = -q; }
+        mc_buf_put_u32(scratch_4k, cap, &pos, (u32)q >> 2);
+        u32 rq = (u32)q & 3u;
+        if (rq == 1u)      mc_buf_puts(scratch_4k, cap, &pos, ".25");
+        else if (rq == 2u) mc_buf_puts(scratch_4k, cap, &pos, ".5");
+        else if (rq == 3u) mc_buf_puts(scratch_4k, cap, &pos, ".75");
+        mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    }
     if (g_comp_scope_name[0]) {
         mc_buf_puts(scratch_4k, cap, &pos, "defs_nm=");
         mc_buf_puts(scratch_4k, cap, &pos, (const char *)g_comp_scope_name);
@@ -965,6 +1480,8 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
             mc_buf_put_hex(scratch_4k, cap, &pos, g_comp_ota_roots + i * 32u, 32u);
         }
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    } else {
+        mc_buf_puts(scratch_4k, cap, &pos, "ota_root=off\n");
     }
     if (g_comp_ota_policy.owner_cnt > 0u) {
         mc_buf_puts(scratch_4k, cap, &pos, "ota_owner=");
@@ -975,7 +1492,14 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
         mc_buf_putc(scratch_4k, cap, &pos, '\n');
     }
 
-    return mc_storage_save_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, pos);
+#ifdef MC_ALERT_FEATURE
+    if (mc_alert_store_enabled() && !alert_append(scratch_4k, &pos)) return 0u;
+#endif
+    u32 ok = mc_storage_save_pair_safe(fl, comp_base + 0x2000u, comp_base + 0x3000u, scratch_4k, pos);
+#ifdef MC_ALERT_FEATURE
+    if (ok && mc_alert_store_enabled()) alert_verify_commit(fl, comp_base, scratch_4k, pos);
+#endif
+    return ok;
 }
 
 u32 mc_companion_load_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k) {

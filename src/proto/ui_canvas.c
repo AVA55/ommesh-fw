@@ -5,6 +5,8 @@
 
 #include "mc_ui.h"
 
+__attribute__((weak)) extern u32 mc_fwpull_is_ready(void);
+
 /* ============================================================================
  * 1. Clipped Pixel, Span & Rounded Geometry Primitives
  * ============================================================================ */
@@ -642,8 +644,8 @@ char *ui_fmt_rssi_lbl(char *p, const NodeState *node, u32 wide) {
     const i16 *rp = (const i16 *)mc_weak_ptr((void *)&g_ui_last_rssi);
     i32 rssi = rp ? (i32)(*rp) : 0;
     if (rssi == 0 && node->neighbor_count > 0) {
-        u8 ra = ((const u8 *)&node->neighbors[0])[37];
-        if (ra != 0) rssi = -(i32)ra;
+        i32 ra = (i32)(i8)((const u8 *)&node->neighbors[0])[37];
+        if (ra != 0) rssi = ra;
     }
     if (rssi == 0) return ui_fmt_cstr(p, "RX / TX");
     p = ui_fmt_cstr(p, wide ? "RSSI " : "RSSI");
@@ -731,6 +733,14 @@ u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **ou
     const char *src = (sp && sp[0]) ? (const char *)sp : NULL;
     const u8 *vp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_ver);
     const char *ver = (vp && vp[0]) ? (const char *)vp : NULL;
+
+    u32 (*ready_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_fwpull_is_ready);
+    if (ready_fn && ready_fn() != 0u) {
+        *out_top = "\xD0\x93\xD0\xBE\xD1\x82\xD0\xBE\xD0\xB2\xD0\xBE OTA"; /* Готово OTA */
+        *out_left = "\xD0\x9D\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x8F"; /* Новая */
+        *out_right = ver ? ver : "OTA";
+        return 2;
+    }
 
     switch (chk) {
         case OTA_CHK_CHECKING:

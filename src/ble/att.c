@@ -33,7 +33,17 @@ void ble_flip_copy(u8 *dst, const u8 *src, u32 len) {
     for (u32 i = 0; i < len; i++) dst[i] = src[len - 1u - i];
 }
 
+/* Chokepoint for LESC secrets: use the hardware TRNG wherever it is linked (all
+ * ISAs + the emulator harness). The weak reference keeps unit-test links that do
+ * not provide hal_rng_fill (tests/test_ble.c) working deterministically. */
+extern void hal_rng_fill(u8 *dst, u32 len) __attribute__((weak));
+
 void ble_prng_bytes(BleHost *h, u8 *dst, u32 len) {
+    void (*rng_fn)(u8 *, u32) = (void (*)(u8 *, u32))mc_weak_ptr((void *)hal_rng_fill);
+    if (rng_fn) {
+        rng_fn(dst, len);
+        return;
+    }
     u32 x = h->prng_state;
     if (x == 0u) x = 0x6D2B79F5u;
     for (u32 i = 0; i < len; i++) {

@@ -60,7 +60,7 @@
 .equ MC_ADV_FEAT2_MASK,         0x40
 .equ MC_ADV_NAME_MASK,          0x80
 
-/* --- Struct Packet Layout (264 bytes, 4-byte aligned) ---
+/* --- Struct Packet Layout (260 bytes, 4-byte aligned) ---
  *   +0   u8   header
  *   +1   u8   path_len
  *   +2   i8   snr          (SNR * 4)
@@ -71,8 +71,7 @@
  *   +10  u16  _pad
  *   +12  u8[64]  path
  *   +76  u8[184] payload
- *   +260 u32  _reserved
- * Total: 264 bytes
+ * Total: 260 bytes
  */
 .equ PKT_OFF_HEADER,            0
 .equ PKT_OFF_PATH_LEN,          1
@@ -83,7 +82,7 @@
 .equ PKT_OFF_PAYLOAD_LEN,       8
 .equ PKT_OFF_PATH,              12
 .equ PKT_OFF_PAYLOAD,           76
-.equ PKT_STRUCT_SIZE,           264
+.equ PKT_STRUCT_SIZE,           260
 
 /* --- Struct RadioParams Layout (16 bytes, 4-byte aligned) ---
  *   +0   u32  freq_hz      (e.g. 869618000)
@@ -499,6 +498,9 @@
 .equ MCRS_SUB_PEER_DATA_WAITING,    0x03
 .equ MCRS_SUB_ACL_PAGE,             0x04
 .equ MCRS_SUB_SCREEN,               0x05
+.equ MCRS_SUB_ALERTS,               0x06
+.equ MCRS_SUB_ALERT_FOCUS,          0x07
+.equ MCRS_SUB_ALERT_REMINDER,       0x08
 .equ MCRS_MAX_PEER_DATA_LEN,        150
 .equ MC_TXT_TYPE_PEER_DATA,         0x38
 
@@ -521,6 +523,12 @@
 .equ MCRS_CAP_MQTT,                 (1 << 15)
 .equ MCRS_CAP_PEER_DATA,            (1 << 16)
 .equ MCRS_CAP_ACL_PAGES,            (1 << 17)
+.equ MCRS_CAP_ALERTS,               (1 << 18)
+.equ MCRS_CAP_ALERTS_EXT_LED,       (1 << 19)
+.equ MCRS_CAP_ALERT_TINY,           (1 << 20)
+.equ MCRS_CAP_ALERT_FOCUS,          (1 << 21)
+/* Bits 22–23 were used by experimental mailbox/read-tracking builds. */
+.equ MCRS_CAP_ALERT_REMINDER,       (1 << 24)
 
 /* --- OTA Protocol (crates/meshcore/src/ota.rs) --- */
 .equ OTA_SECTOR_SIZE,               4096
@@ -561,7 +569,7 @@
 .equ OTA_ERR_WRONG_TARGET,          12
 .equ OTA_ERR_DOWNGRADE,             13
 .equ OTA_ERR_BAD_MANIFEST,          14
-.equ OTA_ERR_NO_ROLLBACK_SPACE,     15
+.equ OTA_ERR_NO_ROLLBACK_SPACE,     18
 
 /* --- In-Place Plan Format (crates/inplace/src/lib.rs) --- */
 .equ INPLACE_PAGE,                  4096

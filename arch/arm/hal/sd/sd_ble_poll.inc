@@ -202,6 +202,10 @@ sd_ble_send_frame:
     pop     {r4-r6, pc}
     .size sd_ble_send_frame, . - sd_ble_send_frame
 
+#if defined(ROLE_COMPANION)
+#include "sd_ble_alert_notify.inc"
+#endif
+
 /* u32 sd_ble_tx_has_room() -> 1 if TX queue has room (or BLE disconnected), 0 if full */
     .global sd_ble_tx_has_room
     .type sd_ble_tx_has_room, %function
@@ -331,6 +335,9 @@ sd_ble_poll:
 .Levt_connected:
     ldr     r0, =ble_conn_handle;     strh r6, [r0]
     movs    r0, #0
+#if defined(ROLE_COMPANION)
+    bl      sd_ble_alert_reset_rx
+#endif
     ldr     r1, =ble_authenticated;   strb r0, [r1]
     ldr     r1, =ble_pairing_started; strb r0, [r1]
     ldr     r1, =ble_txq_head;        str  r0, [r1]
@@ -379,6 +386,10 @@ sd_ble_poll:
     ldr     r1, =ble_authenticated; strb r0, [r1]
     ldr     r1, =g_ble_connected;   str  r0, [r1]
     ldr     r1, =ble_txq_count;     str  r0, [r1]
+#if defined(ROLE_COMPANION)
+    /* A deferred pull or command from the old central cannot cross reconnect. */
+    bl      sd_ble_alert_reset_rx
+#endif
     bl      _sd_start_advertising
     b       .Lsbp_evt_loop
 

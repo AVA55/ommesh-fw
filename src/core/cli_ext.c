@@ -6,6 +6,9 @@
 extern u32 mc_mcrs_format_cli(NodeState *node, u8 *out, u32 cap) __attribute__((weak));
 extern u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
 extern u8  g_comp_led_en __attribute__((weak));
+extern u32 mc_acl_add(const u8 *pub6, u8 perm) __attribute__((weak));
+extern void mc_acl_clear(void) __attribute__((weak));
+extern void mc_mcrs_acl_clear(void) __attribute__((weak));
 
 static const char *const k_board_names[10] = {
     "promicro",
@@ -288,6 +291,25 @@ static void cmd_setperm(const u8 *arg, u32 arg_len, u8 *resp, u32 cap, u32 *pos)
     if (!mc_repeater_acl_upsert(pub, (u8)perm, 0u)) {
         mc_buf_puts(resp, cap, pos, "Err - invalid params");
         return;
+    }
+    {
+        u32 (*acl_add)(const u8 *, u8) = (u32 (*)(const u8 *, u8))mc_weak_ptr((void *)mc_acl_add);
+        if (acl_add) {
+            void (*acl_clr)(void) = (void (*)(void))mc_weak_ptr((void *)mc_acl_clear);
+            if (!acl_clr) acl_clr = (void (*)(void))mc_weak_ptr((void *)mc_mcrs_acl_clear);
+            if (acl_clr) {
+                acl_clr();
+                u32 acnt = g_rptr_admin_cnt;
+                if (acnt > 16u) acnt = 16u;
+                for (u32 i = 0u; i < acnt; i++) {
+                    if (g_rptr_admin_acl[i].perm != 0u && g_rptr_admin_acl[i].shared_login == 0u) {
+                        acl_add(g_rptr_admin_acl[i].pub32, g_rptr_admin_acl[i].perm);
+                    }
+                }
+            } else if (perm != 0u) {
+                acl_add(pub, (u8)perm);
+            }
+        }
     }
     g_cli_prefs.acl_dirty = 1u;
     mc_buf_puts(resp, cap, pos, "OK");

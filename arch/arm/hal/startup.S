@@ -167,16 +167,65 @@ Reset_Handler:
 Default_Handler:
     b       Default_Handler
 
+/* ----------------------------------------------------------------------------
+ * Fault_Handler (F-STAB-003): save the stacked PC/LR/EXC_RETURN in the .noinit
+ * marker, then request a system reset. A silent `b .` hang on HardFault/bus/
+ * usage faults was previously unrecoverable without a physical power cycle.
+ * ------------------------------------------------------------------------- */
+    .global Fault_Handler
+    .type Fault_Handler, %function
+    .thumb_func
+Fault_Handler:
+    mov     r0, lr
+    tst     r0, #4
+    ite     eq
+    mrseq   r1, msp
+    mrsne   r1, psp
+    movs    r2, #0                  /* stacked context may be unavailable */
+    movs    r3, #0
+    ldr     r4, =0xE000ED28         /* CFSR: MSTKERR / STKERR */
+    ldr     r4, [r4]
+    ldr     r5, =0x1010
+    tst     r4, r5
+    bne     .Lfault_store
+    tst     r1, #3
+    bne     .Lfault_store
+    ldr     r4, =_sdata             /* lower bound of this app's RAM */
+    cmp     r1, r4
+    blo     .Lfault_store
+    ldr     r4, =_estack - 32
+    cmp     r1, r4
+    bhi     .Lfault_store
+    ldr     r2, [r1, #24]           /* stacked PC */
+    ldr     r3, [r1, #20]           /* stacked LR */
+.Lfault_store:
+    ldr     r4, =g_fault_marker
+    movs    r5, #0
+    str     r5, [r4]
+    str     r2, [r4, #4]
+    str     r3, [r4, #8]
+    str     r0, [r4, #12]           /* EXC_RETURN */
+    dmb
+    ldr     r5, =0x46554C54
+    str     r5, [r4]                 /* publish last */
+    dsb
+    ldr     r4, =0xE000ED0C         /* SCB->AIRCR */
+    ldr     r5, =0x05FA0004         /* VECTKEY | SYSRESETREQ */
+    str     r5, [r4]
+    dsb
+1:  b       1b
+    .size Fault_Handler, . - Fault_Handler
+
     .weak NMI_Handler
     .thumb_set NMI_Handler, Default_Handler
     .weak HardFault_Handler
-    .thumb_set HardFault_Handler, Default_Handler
+    .thumb_set HardFault_Handler, Fault_Handler
     .weak MemManage_Handler
-    .thumb_set MemManage_Handler, Default_Handler
+    .thumb_set MemManage_Handler, Fault_Handler
     .weak BusFault_Handler
-    .thumb_set BusFault_Handler, Default_Handler
+    .thumb_set BusFault_Handler, Fault_Handler
     .weak UsageFault_Handler
-    .thumb_set UsageFault_Handler, Default_Handler
+    .thumb_set UsageFault_Handler, Fault_Handler
     .weak SVC_Handler
     .thumb_set SVC_Handler, Default_Handler
     .weak DebugMon_Handler

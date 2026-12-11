@@ -8,6 +8,10 @@
 #include "mc_consts.h"
 #include "mc_types.h"
 
+#if defined(ARCH_ARM)
+enum { MC_ID_EMPTY = 0u, MC_ID_OK = 1u, MC_ID_HOLD = 2u };
+#endif
+
 typedef struct {
     u32 freq_hz;
     u32 bw_hz;
@@ -53,6 +57,7 @@ _Static_assert(offsetof(Packet, tc1)         == PKT_OFF_TC1,         "PKT_OFF_TC
 _Static_assert(offsetof(Packet, payload_len) == PKT_OFF_PAYLOAD_LEN, "PKT_OFF_PAYLOAD_LEN mismatch");
 _Static_assert(offsetof(Packet, path)        == PKT_OFF_PATH,        "PKT_OFF_PATH mismatch");
 _Static_assert(offsetof(Packet, payload)     == PKT_OFF_PAYLOAD,     "PKT_OFF_PAYLOAD mismatch");
+_Static_assert(sizeof(Packet)                == PKT_STRUCT_SIZE,     "PKT_STRUCT_SIZE mismatch");
 
 typedef struct {
     u32 head;
@@ -177,6 +182,9 @@ u32 mc_radio_match_bw_hz(u32 bw_hz);
 u32 mc_radio_snap_bw_hz(u32 bw_hz);
 u32 mc_radio_est_timeout_ms(const RadioParams *cfg, const Packet *pkt);
 
+/* RTC time math: 1024 Hz counter -> monotonic milliseconds (mod 2^32) */
+u32 mc_rtc_to_ms(u32 epoch_ms, u32 counter);
+
 /* Packet wire codec, hash & seen filter */
 u32  mc_packet_parse(const u8 *raw, u32 raw_len, Packet *pkt);
 i32  mc_packet_encode(const Packet *pkt, u8 *raw255);
@@ -207,7 +215,8 @@ typedef struct {
     u16 tx_air_ms_rem;  /* TX airtime remainder ms (0..999) */
     u16 rx_air_ms_rem;  /* RX airtime remainder ms (0..999) */
     u32 rx_air_secs;    /* accumulated RX airtime (whole seconds) */
-    u32 flood_expired;  /* flood packets dropped due to max_hops / path full */
+    u32 flood_expired;  /* floods not forwarded due to max_hops / path full */
+    u32 resent_direct;  /* subset of sent_direct that were PR #2670 resends */
 } McNodeStats;
 
 extern McNodeStats g_node_stats;
@@ -222,6 +231,10 @@ void mc_stats_set_noise_floor(i16 nf_dbm);
 i16  mc_stats_get_noise_floor(void);
 
 void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, u8 flags);
+void mc_mesh_dedup_hash(const Packet *pkt, u8 *hash8);
+u32  mc_ack_dedup_check_add(const NodeState *node, const Packet *pkt);
+void mc_ack_dedup_remove(const NodeState *node, const Packet *pkt);
+void mc_ack_dedup_reset(const NodeState *node);
 u32  mc_mesh_route_rx(NodeState *node, Packet *pkt);
 
 /* Power saving */
@@ -348,18 +361,9 @@ u32 mc_repeater_save_regions(const FlashOps *fl, u32 data_base, u8 *scratch_4k);
 u32 mc_repeater_save_identity(const NodeState *node, const FlashOps *fl, u32 data_base);
 u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base);
 u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base);
+u32 mc_companion_save_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
+u32 mc_companion_load_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
 u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
-/* Identity-only boot policy: unresolved storage must never authorize key generation. */
-enum { MC_ID_EMPTY = 0, MC_ID_OK = 1, MC_ID_HOLD = 2 };
-u32 mc_identity_decode(const u8 *record, u32 public_first, u8 *private_out, u8 *public_out);
-u32 mc_identity_read_pair(const FlashOps *fl, u32 base, u8 *record, u32 historical);
-u32 mc_identity_old_companion(const FlashOps *fl, u8 board, u8 role, u8 *record);
-u32 mc_identity_save_first(const FlashOps *fl, u32 base, const NodeState *node, u8 *scratch);
-u32 mc_identity_upstream(const u8 *flash, u32 len, u8 *pub, u8 *prv);
-#if defined(ARCH_ARM)
-u32 mc_identity_reset_pair(const FlashOps *fl, u32 base, const u8 *next, u8 *scratch);
-u32 mc_identity_arm_fallback(NodeState *node, const FlashOps *fl, const u8 *lfs, u32 lfs_size, u8 *scratch, u32 log_start, u32 log_size);
-#endif
 u32 mc_companion_load_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, u8 *scratch_4k);
 
 /* v1.19 CLI extensions */
@@ -413,6 +417,7 @@ typedef struct {
     u8  fem_rxgain;
     u8  fem_txgain;
     u8  multi_acks;
+    u8  max_resend_attempts;   /* PR #2670: 0..3 direct-route resends (default 2) */
     u8  dyncr;
     u8  loop_detect;           /* 0=off, 1=minimal, 2=moderate, 3=strict */
     u8  advert_interval_2m;    /* minutes / 2 */
@@ -439,6 +444,9 @@ typedef struct {
     u8  discover_req;
     u8  fw_action_req;         /* 1=check, 2=update, 3=install, 4=rollback */
     u16 agc_reset_s;
+    u16 batt_cutoff_mv;        /* 0=off, or 2700..3400 mV (default 3000) */
+    u16 batt_resume_mv;        /* 0=off (permanent poweroff), or 2800..4100 mV (default 3600) */
+    u16 batt_sleep_min;        /* timed deep-sleep check interval in minutes (5..120, default 30) */
     u16 rx_delay_x1000;        /* 0..20000 */
     u16 tx_delay_x1000;        /* 0..2000 */
     u16 direct_tx_delay_x1000; /* 0..2000 */
@@ -481,6 +489,23 @@ bool mc_cli_parse_u32(const u8 *s, u32 len, u32 *out);
 bool mc_cli_parse_i32(const u8 *s, u32 len, i32 *out);
 bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out);
 void mc_cli_put_fixed(u8 *out, u32 cap, u32 *pos, u32 val, u32 scale, u32 min_dec);
+#define BATT_CUTOFF_DEFAULT_MV  3000u
+#define BATT_CUTOFF_MIN_MV      2700u
+#define BATT_CUTOFF_MAX_MV      3400u
+#define BATT_RESUME_DEFAULT_MV  3600u
+#define BATT_RESUME_MIN_MV      2800u
+#define BATT_RESUME_MAX_MV      4100u
+#define BATT_HYST_MIN_MV        100u
+#define BATT_SLEEP_DEFAULT_MIN  30u
+#define BATT_SLEEP_MIN_MIN      5u
+#define BATT_SLEEP_MAX_MIN      120u
+#define BATT_CUTOFF_VALID_MV    1000u
+#define BATT_CUTOFF_STRIKES     3u
+
+/* Returns: 0 = OK, 1 = permanent poweroff (resume=off), 2 = timed low-batt deep sleep */
+u32  mc_batt_cutoff_check(NodeState *node, u32 batt_mv, u32 ext_powered, u8 *low_streak);
+/* Returns 1 if node waking from low-batt timer sleep should go back to sleep. */
+u32  mc_batt_resume_should_sleep(u32 batt_mv, u32 ext_powered);
 u32  mc_cli_tempradio_tick(NodeState *node, u32 now_ms);
 u32  mc_cli_agc_reset_tick(u32 now_ms, u32 *last_ms, void (*set_rx_fn)(void));
 u32  mc_cli_build_discover_pkt(const NodeState *node, u32 tag, Packet *out_pkt);
@@ -490,28 +515,46 @@ u32  mc_cli_gps_ext(NodeState *node, u32 is_comp,
                     const u8 *cmd, u32 len, u8 *resp, u32 cap);
 u32  mc_cli_sensor_ext(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap);
 
-/* Repeater TX queue, txdelay/direct.txdelay, CAD retry, duty/advert helpers & USB radio log */
-#define MC_TXQ_CAP              8u
-#define MC_TXQ_FLAG_FWD         0x01u
-#define MC_TXQ_FLAG_CHECK_DUTY  0x02u
-#define MC_TXQ_FLAG_CHECK_CAD   0x04u
+/* Repeater TX queue, txdelay/direct.txdelay, CAD retry, PR #2670 direct resend
+ * with echo-cancellation, duty/advert helpers & USB radio log */
+#define MC_TXQ_CAP               8u
+#define MC_TXQ_SHED_FREE         2u
+#define MC_TXQ_FB_ENTRIES        8u
+#define MC_TXQ_FB_MAX_MISSES     3u
+#define MC_TXQ_FLAG_FWD          0x01u
+#define MC_TXQ_FLAG_CHECK_DUTY   0x02u
+#define MC_TXQ_FLAG_CHECK_CAD    0x04u
+#define MC_TXQ_FLAG_FINAL_HOP    0x08u /* final-hop DIRECT TXT_MSG: 1 ACK-cancellable resend */
+#define MC_TXQ_FLAG_NO_RETRY     0x10u /* suppress resend (e.g. terminal-hop TRACE) */
 
 typedef struct {
     Packet pkt;
     u8     hash8[MC_MAX_HASH_SIZE];
     u32    send_at_ms;
     u32    deadline_ms;
+    u32    cad_busy_start;   /* per-packet busy-gate start ms (0 = not waiting) */
     u8     flags;
     u8     cad_retries;
     u8     active;
-    u8     _pad;
+    u8     sending_attempts; /* 0 = primary TX, 1..3 = PR #2670 resend attempt */
 } McTxItem;
 
 typedef struct {
-    McTxItem items[MC_TXQ_CAP];
-    u8       count;
-    u8       _pad[3];
+    u8 key[4];
+    u8 key_len; /* 0 = unused */
+    u8 misses;  /* consecutive packets whose 2nd resend fired without echo */
+    u8 _pad[2];
+} McResendFeedback;
+
+typedef struct {
+    McTxItem         items[MC_TXQ_CAP];
+    McResendFeedback fb[MC_TXQ_FB_ENTRIES];
+    u32            (*resend_busy)(void);
+    u8               count;
+    u8               _pad[3];
 } McTxQueue;
+
+_Static_assert(sizeof(McTxQueue) <= 2560u, "McTxQueue must fit 2560-byte test arenas");
 
 typedef struct {
     u32  (*duty_allow)(void *duty_st, u32 now_ms, u32 airtime_ms, u32 factor);
@@ -527,10 +570,18 @@ extern u32 g_rptr_txq_len;
 u32  mc_rptr_get_af(void);
 u32  mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h);
 void mc_txq_init(McTxQueue *q);
+void mc_txq_set_resend_busy_cb(McTxQueue *q, u32 (*cb)(void));
+u32  mc_txq_resend_window_ms(u32 airtime_ms, u8 attempt);
 u32  mc_txq_calc_delay_ms(const NodeState *node, const Packet *pkt, u32 route_act, u32 enc_len);
 u32  mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,
                     const u8 *hash8, u32 now_ms, u32 delay_ms, u8 flags,
                     void (*log_write)(const u8 *buf, u32 len));
+u32  mc_txq_enqueue_direct_ack(McTxQueue *q, NodeState *node, const Packet *pkt,
+                               const u8 *hash8, u32 now_ms, u32 base_delay_ms,
+                               u8 flags, void (*log_write)(const u8 *buf, u32 len));
+u32  mc_txq_cancel_on_rx(McTxQueue *q, const NodeState *node, const Packet *rx_pkt,
+                         void (*log_write)(const u8 *buf, u32 len));
+u32  mc_txq_cancel_final_hop_ack(McTxQueue *q, void (*log_write)(const u8 *buf, u32 len));
 u32  mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                  const McTxOps *ops);
 /* Companion TX executor: enforces duty cycle (#19), CAD without consuming duty
@@ -546,12 +597,15 @@ u32  mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_
 typedef struct {
     Packet items[MC_COMP_TXQ_CAP];
     u32    ack_crc[MC_COMP_TXQ_CAP]; /* expected ACK tag per slot (0 = none), touched on actual TX (#33) */
+    u32    send_at_ms[MC_COMP_TXQ_CAP]; /* 0 = ready immediately; else earliest TX uptime_ms */
     u32    staged_ack;
     u8     head;
     u8     tail;
     u8     count;
-    u8     retries;
+    u8     duty_retries : 7;          /* bounded to 25; keep queue size unchanged */
+    u8     cad_pending  : 1;          /* first non-clear scan may occur at millis() == 0 */
     u32    retry_at_ms;
+    u32    cad_since_ms;             /* first non-clear scan for the current queue head */
     void  *duty_st;                  /* bound DutyState for read-only queue wait estimation (#33) */
 } McCompTxQueue;
 
@@ -559,6 +613,8 @@ void mc_comp_txq_init(McCompTxQueue *q);
 void mc_comp_txq_bind_duty(McCompTxQueue *q, void *duty_st);
 u32  mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 now_ms);
 u32  mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt);
+u32  mc_comp_txq_push_delayed(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms);
+u32  mc_comp_txq_push_ack(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 delay_ms, u8 multi_acks);
 u32  mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet *staged_pkt);
 u32  mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                       const McTxOps *ops, const Packet *staged_pkt);
