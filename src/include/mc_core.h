@@ -474,7 +474,13 @@ typedef struct {
     u32 temp_radio_deadline_ms;
     u32 discover_tag;          /* last sent discover.neighbors tag */
     RadioParams saved_radio;
+    /* Companion-only opt-ins. Never inherit the shared/repeater defaults. */
+    u8 comp_local_2m, comp_flood_h;
+    u8 comp_advert_rearm; /* volatile bit mask; not serialized */
 } CliPrefs;
+
+#define MC_COMP_ADV_LOCAL 1u
+#define MC_COMP_ADV_FLOOD 2u
 
 extern CliPrefs g_cli_prefs;
 
@@ -604,7 +610,10 @@ typedef struct {
     u32    retry_at_ms;
     u32    cad_since_ms;             /* first non-clear scan for the current queue head */
     void  *duty_st;                  /* bound DutyState for read-only queue wait estimation (#33) */
+    u8     periodic_head; /* kind bit; periodic adverts enter an empty queue only */
 } McCompTxQueue;
+
+void mc_comp_txq_cancel_periodic(McCompTxQueue *q, u32 kinds);
 
 void mc_comp_txq_init(McCompTxQueue *q);
 void mc_comp_txq_bind_duty(McCompTxQueue *q, void *duty_st);

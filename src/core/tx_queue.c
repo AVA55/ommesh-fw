@@ -935,6 +935,16 @@ static u32 comp_txq_push_ex(McCompTxQueue *q, const Packet *pkt, u32 ack_crc, u3
     return 1u;
 }
 
+/* Only the periodic producer marks its immediate packet, and only on an empty
+ * FIFO. It therefore remains at head until consumed; user items behind it stay put. */
+void mc_comp_txq_cancel_periodic(McCompTxQueue *q, u32 kinds) {
+    if (!(q->periodic_head & kinds)) return;
+    q->periodic_head = 0u;
+    q->head = (u8)((q->head + 1u) & (MC_COMP_TXQ_CAP - 1u));
+    q->count--;
+    q->duty_retries = q->cad_pending = 0u;
+}
+
 u32 mc_comp_txq_push(McCompTxQueue *q, const Packet *pkt) {
     return comp_txq_push_ex(q, pkt, 0u, 0u);
 }
@@ -1007,6 +1017,12 @@ u32 mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet 
 u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                      const McTxOps *ops, const Packet *staged_pkt) {
     if (!q || !node) return 0u;
+    if (q->periodic_head) {
+        u32 cancel = g_cli_prefs.comp_advert_rearm;
+        if (node->flags & (NODE_FLAG_REBOOT | NODE_FLAG_POWEROFF))
+            cancel = MC_COMP_ADV_LOCAL | MC_COMP_ADV_FLOOD;
+        mc_comp_txq_cancel_periodic(q, cancel);
+    }
     if (duty_st) q->duty_st = duty_st;
     if (staged_pkt) {
         (void)mc_comp_txq_capture_pending(q, node, staged_pkt);
@@ -1060,6 +1076,7 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
     }
 
     if (ready_rel == 0u) {
+        q->periodic_head = 0u;
         q->ack_crc[slot] = 0u;
         q->send_at_ms[slot] = 0u;
         q->head = (u8)((q->head + 1u) & (MC_COMP_TXQ_CAP - 1u));

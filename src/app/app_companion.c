@@ -458,7 +458,20 @@ static const McTxOps g_comp_tx_ops = {
     NULL,
 };
 
+/* Piggyback on normal radio/RTC idle wakes; never schedule another wake source. */
+static u32 comp_periodic_inhibited(void) {
+    return g_batt_low_streak || g_low_batt_sleep_req ||
+#if defined(ARCH_ARM)
+           g_ota_apply_len ||
+#else
+           g_esp_ota_reboot_req ||
+#endif
+           (g_node_state.flags & (NODE_FLAG_POWEROFF | NODE_FLAG_REBOOT));
+}
+
 static void comp_flush_pending_tx(void) {
+    if (g_comp_txq.periodic_head && comp_periodic_inhibited())
+        mc_comp_txq_cancel_periodic(&g_comp_txq, MC_COMP_ADV_LOCAL | MC_COMP_ADV_FLOOD);
 #if defined(ARCH_ARM)
     if (g_cli_prefs.dyncr &&
         (g_comp_txq.count != 0u || (g_node_state.flags & NODE_FLAG_TX_PENDING) != 0u)) {
@@ -2555,6 +2568,7 @@ void app_main(void) {
             radio_set_rx_hw();
         }
         mc_cli_agc_reset_tick(now_ms, &g_last_agc_ms, comp_tx_rx_cb);
+        mc_companion_periodic_advert_poll(&g_node_state, now_ms, &g_pkt, comp_periodic_inhibited());
         comp_flush_pending_tx();
         comp_send_advert();
 

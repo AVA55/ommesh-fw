@@ -218,6 +218,8 @@ void mc_companion_ui_mark_seen(void);
 u32  mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32));
 #endif
 void mc_companion_apply_flood_scope(Packet *pkt);
+u32  cmp_build_self_advert(NodeState *node, Packet *pkt, u32 flood, u32 automatic);
+void mc_companion_periodic_advert_poll(NodeState *node, u32 now_ms, Packet *scratch, u32 inhibit);
 
 u32  mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                                u8 *out_frame, u32 out_cap);

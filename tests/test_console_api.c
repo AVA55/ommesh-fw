@@ -4769,6 +4769,268 @@ static void test_sec30_gps_guard(void) {
     sec_end();
 }
 
+/* Exercise the periodic producer and the real queue/encoder, not the radio. */
+extern void mc_companion_periodic_advert_poll(void *node, u32 now_ms, void *pkt, u32 inhibit);
+extern u32 mc_comp_txq_push(void *q, const void *pkt);
+extern u32 mc_packet_parse(const u8 *raw, u32 raw_len, void *pkt);
+extern u32 mc_advert_verify_packet(const void *pkt);
+
+static ALIGN4 u8 t_adv_pkt[PKT_STRUCT_SIZE];
+static u8 t_adv_raw[256];
+static u32 t_adv_raw_len;
+
+static u32 t_adv_capture(const u8 *buf, u32 len) {
+    t_adv_raw_len = len < sizeof(t_adv_raw) ? len : sizeof(t_adv_raw);
+    memcpy(t_adv_raw, buf, t_adv_raw_len);
+    return 0u;
+}
+
+static u32 t_adv_pop(u32 now) {
+    const TestTxOps ops = { NULL, NULL, t_adv_capture, NULL, NULL, NULL };
+    t_adv_raw_len = 0u;
+    return mc_comp_txq_poll(g_comp_txq, t_node_c, now, t_duty, &ops, g_comp_tx_pkt);
+}
+
+static void t_adv_poll(u32 now, u32 inhibit) {
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, now);
+    mc_companion_periodic_advert_poll(t_node_c, now, t_adv_pkt, inhibit);
+}
+
+static int t_adv_wire(u32 route, u32 loc) {
+    return t_adv_raw_len != 0u &&
+           mc_packet_parse(t_adv_raw, t_adv_raw_len, t_adv_pkt) != 0u &&
+           (t_adv_pkt[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK) == route &&
+           (t_adv_pkt[PKT_OFF_PATH_LEN] & 0x3Fu) == 0u &&
+           mc_advert_verify_packet(t_adv_pkt) != 0u &&
+           memcmp(t_adv_pkt + PKT_OFF_PAYLOAD, t_node_c + NODE_OFF_PUB_KEY, 32u) == 0 &&
+           ((t_adv_pkt[PKT_OFF_PAYLOAD + 100u] & MC_ADV_LATLON_MASK) != 0u) == loc;
+}
+
+static void test_sec31_periodic_comp_adverts(void) {
+    static const u8 legacy[] = "advert_interval=30\nflood_advert_interval=47\n";
+    const u32 hour = 3600000u;
+    u32 n;
+    TestPersistRetry retry = {0};
+    sec_begin("31. Companion periodic self-adverts");
+    init_nodes();
+    mc_cli_prefs_reset();
+    mc_comp_txq_init(g_comp_txq);
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+
+    n = rptr_cmd("get flood.advert.interval");
+    expect_eq("periodic: repeater default remains 47 h", t_resp, n, "> 47");
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: fresh companion local is off", t_resp, n, "> 0");
+    n = comp_cmd("get flood.advert.interval");
+    expect_eq("periodic: fresh companion flood is off", t_resp, n, "> 0");
+    expect_cond("periodic: legacy prefs pair loads",
+                mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u, legacy, sizeof(legacy) - 1u) &&
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch), "legacy pair");
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: ignore pre-feature local setting", t_resp, n, "> 0");
+    n = comp_cmd("get flood.advert.interval");
+    expect_eq("periodic: ignore legacy 47 h", t_resp, n, "> 0");
+    t_adv_poll(0u, 0u);
+    t_adv_poll(168u * hour, 0u);
+    expect_cond("periodic: legacy and fresh prefs never enqueue", t_adv_pop(168u * hour) == 0u, "queue empty");
+
+    static const u8 malformed[] = "comp_local_2m=30oops\ncomp_flood_h=2\n";
+    expect_cond("periodic: malformed opt-in prefs pair loads",
+                mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u, malformed, sizeof(malformed) - 1u) &&
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch), "opt-in pair");
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: malformed local opt-in remains off", t_resp, n, "> 0");
+    n = comp_cmd("get flood.advert.interval");
+    expect_eq("periodic: out-of-range flood opt-in remains off", t_resp, n, "> 0");
+
+    n = comp_cmd("set advert.interval 59");
+    expect_pfx("periodic: local range below 60 rejected", t_resp, n, "Error:");
+    n = comp_cmd("set advert.interval 241");
+    expect_pfx("periodic: local range above 240 rejected", t_resp, n, "Error:");
+    n = comp_cmd("set flood.advert.interval 2");
+    expect_pfx("periodic: flood range below 3 rejected", t_resp, n, "Error:");
+    n = comp_cmd("set flood.advert.interval 169");
+    expect_pfx("periodic: flood range above 168 rejected", t_resp, n, "Error:");
+    n = comp_cmd("set advert.interval 61");
+    expect_eq("periodic: odd local minutes accepted", t_resp, n, "OK");
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: local interval rounds down to even minutes", t_resp, n, "> 60");
+    n = comp_cmd("set flood.advert.interval 168");
+    expect_eq("periodic: max flood accepted", t_resp, n, "OK");
+    expect_cond("periodic: CLI settings marked dirty and flushed",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 1000u, &retry, NULL) == 1u, "saved");
+    mc_cli_prefs_reset();
+    expect_cond("periodic: explicit settings reload",
+                mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u, "reloaded");
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: reload effective local minutes", t_resp, n, "> 60");
+    n = comp_cmd("get flood.advert.interval");
+    expect_eq("periodic: reload effective flood hours", t_resp, n, "> 168");
+    n = rptr_cmd("get flood.advert.interval");
+    expect_eq("periodic: companion update leaves repeater default", t_resp, n, "> 47");
+
+    /* Isolate the longest period and force millis wrap between arm and due. */
+    comp_cmd("set advert.interval 0");
+    const u32 wrap = 0xFFF00000u;
+    const u32 due = wrap + 168u * hour;
+    memset(g_comp_scope_key, 0, 16u);
+    g_comp_scope_name[0] = 0u;
+    t_adv_poll(wrap, 0u);
+    expect_cond("periodic: persisted enable waits on first poll", t_adv_pop(wrap) == 0u, "queue empty");
+    t_adv_poll(due - 1u, 0u);
+    expect_cond("periodic: 168 h not due before boundary across wrap", t_adv_pop(due - 1u) == 0u, "queue empty");
+    t_adv_poll(due, 0u);
+    expect_cond("periodic: 168 h sends signed unscoped flood on boundary",
+                t_adv_pop(due) == 1u && t_adv_wire(MC_ROUTE_FLOOD, 0u), "signed flood");
+    t_adv_poll(due, 0u);
+    expect_cond("periodic: same-time poll cannot duplicate flood", t_adv_pop(due) == 0u, "queue empty");
+
+    /* Simultaneous due timers, persisted flood scope, and an unrelated phone override. */
+    comp_cmd("set flood.advert.interval 3");
+    comp_cmd("set advert.interval 180");
+    strcpy((char *)g_comp_scope_name, "scoped-no-key");
+    t_adv_poll(due, 0u);
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, 1770010800u);
+    t_adv_poll(due + 3u * hour, 0u);
+    expect_cond("periodic: named scope without key blocks flood but not local",
+                t_adv_pop(due + 3u * hour) == 1u &&
+                t_adv_wire(MC_ROUTE_DIRECT, 0u), "signed local only");
+    t_adv_poll(due + 3u * hour + 5000u, 0u);
+    expect_cond("periodic: named scope without key never falls back to public flood",
+                t_adv_pop(due + 3u * hour + 5000u) == 0u, "queue empty");
+    g_comp_scope_name[0] = 0u;
+
+    const u32 phase = due + 4u * hour;
+    comp_cmd("set flood.advert.interval 0");
+    comp_cmd("set advert.interval 0");
+    t_adv_poll(phase, 0u);
+    comp_cmd("set advert.interval 180");
+    comp_cmd("set flood.advert.interval 3");
+    static const u8 unscoped[] = { CMD_SET_FLOOD_SCOPE_KEY, 1u };
+    static const u8 default_scope[] = { CMD_SET_FLOOD_SCOPE_KEY, 0u };
+    static const u8 manual_flood[] = { CMD_SEND_SELF_ADVERT, 1u };
+    static const u8 manual_local[] = { CMD_SEND_SELF_ADVERT, 0u };
+    memset(g_comp_scope_key, 0x6B, 16u);
+    (void)comp_bin_cmd(unscoped, sizeof(unscoped));
+    u32 at = phase + 30000u;
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: enabling both does not send immediately", t_adv_pop(at) == 0u, "queue empty");
+    at += 3u * hour;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, 1770025200u);
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: scoped automatic flood ignores phone unscoped override",
+                t_adv_pop(at) == 1u && t_adv_wire(MC_ROUTE_TRANSPORT_FLOOD, 0u) &&
+                rd_le16(t_adv_pkt + PKT_OFF_TC0) == mc_region_pkt_code(g_comp_scope_key, t_adv_pkt) &&
+                rd_le16(t_adv_pkt + PKT_OFF_TC1) == 0u, "scoped flood");
+    u32 flood_ts = rd_le32(t_adv_pkt + PKT_OFF_PAYLOAD + 32u);
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: simultaneous local does not queue in same poll window", t_adv_pop(at) == 0u, "queue empty");
+
+    at += 5000u;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, flood_ts + 5u);
+    wr_le32(t_node_c + NODE_OFF_LAT, 12345678u);
+    wr_le32(t_node_c + NODE_OFF_LAT + 4u, 23456789u);
+    t_node_c[NODE_OFF_ADVERT_LOC_POLICY] = ADVERT_LOC_PREFS;
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: second timer sends distinctly signed zero-hop local",
+                t_adv_pop(at) == 1u && t_adv_wire(MC_ROUTE_DIRECT, 1u) &&
+                t_adv_pkt[PKT_OFF_PATH_LEN] == 0u &&
+                rd_le16(t_adv_pkt + PKT_OFF_TC0) == 0u && rd_le16(t_adv_pkt + PKT_OFF_TC1) == 0u &&
+                rd_le32(t_adv_pkt + PKT_OFF_PAYLOAD + 32u) == flood_ts + 5u &&
+                rd_le32(t_adv_pkt + PKT_OFF_PAYLOAD + 101u) == 12345678u, "signed zero-hop with location");
+
+    (void)comp_bin_cmd(manual_flood, sizeof(manual_flood));
+    expect_cond("periodic: manual flood still uses phone unscoped override",
+                t_out[3] == RESP_CODE_OK && t_adv_pop(at) == 1u &&
+                t_adv_wire(MC_ROUTE_FLOOD, 1u), "manual flood");
+    (void)comp_bin_cmd(manual_local, sizeof(manual_local));
+    expect_cond("periodic: manual advert still uses zero-hop direct",
+                t_out[3] == RESP_CODE_OK && t_adv_pop(at) == 1u &&
+                t_adv_wire(MC_ROUTE_DIRECT, 1u), "manual local");
+    (void)comp_bin_cmd(default_scope, sizeof(default_scope));
+    memset(g_comp_scope_key, 0, 16u);
+
+    /* Live reconfiguration resets this timer, and filling the queue must not overwrite
+     * unrelated traffic, create extra packets, or give up on the due advert. */
+    comp_cmd("set flood.advert.interval 0");
+    comp_cmd("set advert.interval 60");
+    t_adv_poll(at, 0u);
+    at += hour - 1u;
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: setting change starts a fresh local countdown", t_adv_pop(at) == 0u, "queue empty");
+
+    (void)comp_bin_cmd(manual_local, sizeof(manual_local));
+    (void)mc_comp_txq_capture_pending(g_comp_txq, t_node_c, g_comp_tx_pkt);
+    u32 fills = 1u;
+    while (fills < 8u && mc_comp_txq_push(g_comp_txq, g_comp_tx_pkt)) ++fills;
+    expect_cond("periodic: fill real queue to capacity", fills == 8u, "8 items");
+    ++at;
+    t_adv_poll(at, 1u);
+    t_adv_poll(at, 0u);
+    u32 drained = 0u;
+    while (drained < 9u && t_adv_pop(at)) ++drained;
+    expect_cond("periodic: inhibited/full queue does not add or clobber traffic", drained == 8u, "8 original items");
+
+    at += 20000u;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, flood_ts + 25u);
+    t_adv_poll(at, 1u);
+    expect_cond("periodic: low-power inhibit prevents due advert", t_adv_pop(at) == 0u, "queue empty");
+    at += 20000u;
+    t_adv_poll(at, 0u);
+    t_node_c[NODE_OFF_ADVERT_LOC_POLICY] = ADVERT_LOC_NONE;
+    expect_cond("periodic: already-queued location is dropped on opt-out", t_adv_pop(at) == 0u && t_adv_raw_len == 0u,
+                "no encoded frame");
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: do not retry an already-admitted frame", t_adv_pop(at) == 0u, "queue empty");
+
+    at += 3u * hour;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, flood_ts + 4u * 3600u);
+    t_adv_poll(at, 0u);
+    expect_cond("periodic: late poll admits just one fresh local advert",
+                t_adv_pop(at) == 1u && t_adv_wire(MC_ROUTE_DIRECT, 0u), "one valid no-location advert");
+    t_adv_poll(at + 20000u, 0u);
+    expect_cond("periodic: no catch-up emissions for missed periods", t_adv_pop(at + 20000u) == 0u, "queue empty");
+
+    /* The USB setter must suppress a scheduled advert even if idle TX was
+     * blocked earlier. A manual advert already behind it is retained. */
+    at += hour;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, flood_ts + 5u * 3600u);
+    t_adv_poll(at, 0u);
+    const TestTxOps cad_ops = { NULL, t19_cad_cb, t_adv_capture, NULL, NULL, NULL };
+    comp_cmd("set cad on");
+    g_t19_cad_busy_left = 1u;
+    t_adv_raw_len = 0u;
+    expect_cond("periodic: CAD busy defers existing periodic packet",
+                mc_comp_txq_poll(g_comp_txq, t_node_c, at, t_duty, &cad_ops, g_comp_tx_pkt) == 0u &&
+                t_adv_raw_len == 0u && g_t19_cad_busy_left == 0u, "no encoded frame");
+    static const u8 data[] = { CMD_SEND_RAW_DATA, 0u, 't', 'a', 'i', 'l' };
+    (void)comp_bin_cmd(data, sizeof(data));
+    expect_cond("periodic: unrelated data queues behind held advert",
+                t_out[3] == RESP_CODE_OK &&
+                mc_comp_txq_capture_pending(g_comp_txq, t_node_c, g_comp_tx_pkt) == 1u, "second item");
+    comp_cmd("set advert.interval 0");
+    expect_cond("periodic: disabling cancels CAD-held advert but retains the tail intact",
+                t_adv_pop(at) == 1u &&
+                mc_packet_parse(t_adv_raw, t_adv_raw_len, t_adv_pkt) != 0u &&
+                t_adv_pkt[PKT_OFF_HEADER] == ((MC_PT_RAW_CUSTOM << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT) &&
+                rd_le16(t_adv_pkt + PKT_OFF_PAYLOAD_LEN) == sizeof(data) - 2u &&
+                memcmp(t_adv_pkt + PKT_OFF_PAYLOAD, data + 2u, sizeof(data) - 2u) == 0 &&
+                t_adv_pop(at) == 0u, "only exact tail remains");
+    comp_cmd("set flood.advert.interval 0");
+    t_adv_poll(at + 20000u, 0u);
+    t_adv_poll(at + 170u * hour, 0u);
+    expect_cond("periodic: setting both to zero stops both schedules", t_adv_pop(at + 170u * hour) == 0u, "queue empty");
+    expect_cond("periodic: disabling persists",
+                mc_companion_flush_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch, 2000u, &retry, NULL) == 1u, "saved");
+    mc_cli_prefs_reset();
+    (void)mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch);
+    n = comp_cmd("get advert.interval");
+    expect_eq("periodic: local remains off after reload", t_resp, n, "> 0");
+    n = comp_cmd("get flood.advert.interval");
+    expect_eq("periodic: flood remains off after reload", t_resp, n, "> 0");
+    sec_end();
+}
+
 void test_main(void) {
     t_puts("=== MeshCore Full Console API (CLI) Test Suite ===\n");
     init_nodes();
@@ -4804,6 +5066,7 @@ void test_main(void) {
     test_sec29_rtc_millis();
     test_sec30_gps_guard();
     test_sec26_comp_full_persistence();
+    test_sec31_periodic_comp_adverts();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);

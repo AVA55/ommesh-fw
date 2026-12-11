@@ -722,7 +722,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
     /* get/set advert.interval (0 or 60..240 minutes, stored as mins/2) */
     if (mc_str_eq(cmd, len, "get advert.interval")) {
         mc_buf_puts(resp, cap, &pos, "> ");
-        mc_buf_put_u32(resp, cap, &pos, (u32)cp->advert_interval_2m * 2u);
+        mc_buf_put_u32(resp, cap, &pos, (u32)(is_comp ? cp->comp_local_2m : cp->advert_interval_2m) * 2u);
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, len, "set advert.interval ")) != 0u) {
@@ -732,7 +732,12 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: interval range is 60-240 minutes");
             return pos;
         }
-        cp->advert_interval_2m = (u8)(mins >> 1);
+        u8 v = (u8)(mins >> 1);
+        if (!is_comp) cp->advert_interval_2m = v;
+        else if (cp->comp_local_2m != v) {
+            cp->comp_local_2m = v;
+            cp->comp_advert_rearm |= MC_COMP_ADV_LOCAL;
+        }
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -740,7 +745,7 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
     /* get/set flood.advert.interval (0 or 3..168 hours) */
     if (mc_str_eq(cmd, len, "get flood.advert.interval")) {
         mc_buf_puts(resp, cap, &pos, "> ");
-        mc_buf_put_u32(resp, cap, &pos, cp->flood_advert_interval);
+        mc_buf_put_u32(resp, cap, &pos, is_comp ? cp->comp_flood_h : cp->flood_advert_interval);
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, len, "set flood.advert.interval ")) != 0u) {
@@ -750,7 +755,11 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: interval range is 3-168 hours");
             return pos;
         }
-        cp->flood_advert_interval = (u8)hrs;
+        if (!is_comp) cp->flood_advert_interval = (u8)hrs;
+        else if (cp->comp_flood_h != hrs) {
+            cp->comp_flood_h = (u8)hrs;
+            cp->comp_advert_rearm |= MC_COMP_ADV_FLOOD;
+        }
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }

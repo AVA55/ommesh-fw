@@ -242,19 +242,19 @@ void cmp_mark_own_pkt(NodeState *node, const Packet *pkt) {
     mc_seen_check_add(&node->seen, h8);
 }
 
-void mc_companion_apply_flood_scope(Packet *pkt) {
-    pkt->path_len = (u8)(g_comp_hash_mode << 6);
-    if (g_comp_send_unscoped) return;
-
-    const u8 *key = 0;
-    u32 acc = 0;
-    for (u32 i = 0; i < 16u; i++) acc |= g_comp_send_scope[i];
-    if (acc != 0u) {
-        key = g_comp_send_scope;
-    } else {
-        for (u32 i = 0; i < 16u; i++) acc |= g_comp_scope_key[i];
-        if (acc != 0u) key = g_comp_scope_key;
+static const u8 *flood_key(u32 default_only) {
+    if (!default_only) {
+        if (g_comp_send_unscoped) return 0;
+        for (u32 i = 0u; i < 16u; ++i)
+            if (g_comp_send_scope[i]) return g_comp_send_scope;
     }
+    for (u32 i = 0u; i < 16u; ++i)
+        if (g_comp_scope_key[i]) return g_comp_scope_key;
+    return 0;
+}
+
+static void apply_scope_key(Packet *pkt, const u8 *key) {
+    pkt->path_len = (u8)(g_comp_hash_mode << 6);
     if (!key) return;
 
     u32 plen = pkt->payload_len;
@@ -272,6 +272,24 @@ void mc_companion_apply_flood_scope(Packet *pkt) {
     pkt->tc0 = tc;
     pkt->tc1 = 0u;
     pkt->header &= (u8)(~MC_PH_ROUTE_MASK); /* MC_ROUTE_TRANSPORT_FLOOD = 0 */
+}
+
+void mc_companion_apply_flood_scope(Packet *pkt) {
+    apply_scope_key(pkt, flood_key(0u));
+}
+
+u32 cmp_build_self_advert(NodeState *node, Packet *pkt, u32 flood, u32 automatic) {
+    const u8 *key = flood ? flood_key(automatic) : 0;
+    /* Missing key for a named default scope: do not advertise globally. */
+    if (automatic && flood && !key && g_comp_scope_name[0]) return 0u;
+    if (!mc_advert_build_packet(node, pkt)) return 0u;
+    if (flood) {
+        apply_scope_key(pkt, key);
+        return 1u;
+    }
+    pkt->header = (u8)((MC_PT_ADVERT << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    pkt->path_len = 0u;
+    return 1u; /* builder zeroes tc0/tc1 */
 }
 
 void mc_companion_set_channel(u32 idx, const u8 *name, const u8 *key, u32 key_len) {
