@@ -295,6 +295,7 @@ static u32     g_frm_last_ms;
 static u32     g_cli_len;
 static u32     g_last_sec_ms;
 static u32     g_ble_ota_until;
+static u32     g_net_reboot_at_ms;
 static u8      g_batt_low_streak;
 static u8      g_low_batt_sleep_req;
 
@@ -1326,14 +1327,10 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
     if (n > 0u) {
         rep_serial_reply(g_cli_resp, n);
 #if defined(ARCH_XTENSA)
-        if (n >= 10u && g_cli_resp[0] == 'O') {
-            if (n >= 11u && memcmp(g_cli_resp, "OK - reboot", 11u) == 0) {
-                g_node_state.flags |= NODE_FLAG_REBOOT;
-            } else if (g_cli_resp[5] == 'A') {
-                g_adv_sent_boot = 1u;
-                g_adv_last_ms = now_ms;
-                rep_send_advert(0u);
-            }
+        if (n >= 10u && g_cli_resp[0] == 'O' && g_cli_resp[5] == 'A') {
+            g_adv_sent_boot = 1u;
+            g_adv_last_ms = now_ms;
+            rep_send_advert(0u);
         }
 #endif
     }
@@ -1355,6 +1352,10 @@ static void rep_poll_serial(u32 now_ms) {
         }
         u8 b = (u8)ch;
         mc_powersave_note_activity(now_ms, 2000u);
+        if (g_net_reboot_at_ms != 0u) {
+            u32 dl = now_ms + 3000u;
+            g_net_reboot_at_ms = (dl != 0u) ? dl : 1u;
+        }
         g_frm_last_ms = now_ms;
 
         if (g_frm_state != 0u) {
@@ -1699,7 +1700,8 @@ static void rep_poll_button(u32 now_ms) {
 
 static void rep_idle_sleep(u32 now_ms, u32 active_net) {
     u32 ps_on = (g_node_state.flags & NODE_FLAG_POWERSAVING) != 0u;
-    u32 busy = (g_cli_len != 0u) || (g_frm_state != 0u) || (g_ui_ota_state != 0u) || (g_txq.count != 0u);
+    u32 busy = (g_cli_len != 0u) || (g_frm_state != 0u) || (g_ui_ota_state != 0u)
+             || (g_txq.count != 0u) || (g_net_reboot_at_ms != 0u);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     if (ps && (i32)(now_ms - ps->awake_until_ms) < 0) busy = 1u;
 
@@ -2599,7 +2601,19 @@ void app_main(void) {
             }
 #endif
         }
+        /* Deferred 3s network-config reboot (meshcore-rs parity: resets on every batch command) */
+        if (g_cli_prefs.net_reboot_req != 0u) {
+            g_cli_prefs.net_reboot_req = 0u;
+            u32 dl = now_ms + 3000u;
+            g_net_reboot_at_ms = (dl != 0u) ? dl : 1u;
+            mc_powersave_note_activity(now_ms, 3500u);
+        }
+        if (g_net_reboot_at_ms != 0u && (i32)(now_ms - g_net_reboot_at_ms) >= 0) {
+            g_net_reboot_at_ms = 0u;
+            g_node_state.flags |= NODE_FLAG_REBOOT;
+        }
         if (g_node_state.flags & NODE_FLAG_REBOOT) {
+            g_net_reboot_at_ms = 0u;
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
 #if defined(ARCH_ARM)
             if (g_nrf_sim_flash_ptr == 0u) {

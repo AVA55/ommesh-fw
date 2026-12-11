@@ -1851,6 +1851,32 @@ static void test_sec17_persistence(void) {
     expect_cond("persist: reload after erase == 0",
                 mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch) == 0u, "erased");
 
+    /* Issue #40 regression: Wi-Fi / MQTT / Bridge setters must mark prefs_dirty for
+     * automatic flush_dirty() without setting immediate NODE_FLAG_REBOOT mid-batch. */
+    memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+    init_nodes();
+    mc_cli_prefs_reset();
+    (void)mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0u, g_con_scratch, 100u, NULL, NULL);
+    {
+        static const char *const dirty_cmds[] = {
+            "set wifi.ssid BatchNet",
+            "set wifi.pwd BatchPass",
+            "set wifi.enabled on",
+            "set mqtt.iata OMS",
+            "set mqtt.ommesh on",
+            "set mqtt.status off",
+            "set bridge.delay 333",
+        };
+        for (u32 i = 0u; i < 7u; i++) {
+            rptr_cmd(dirty_cmds[i]);
+            expect_cond("persist: net cmd no immediate reboot",
+                        (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) == 0u, "deferred");
+            u32 fr = mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0u,
+                                             g_con_scratch, 200u + i * 10u, NULL, NULL);
+            expect_cond("persist: net cmd sets prefs_dirty", (fr & 1u) != 0u, "flushed");
+        }
+    }
+
     /* --- 17B. Companion prefs save -> reboot -> load --- */
     memset(g_con_flash, 0xFF, sizeof(g_con_flash));
     init_nodes();

@@ -439,6 +439,7 @@ typedef struct {
     u8  erase_req;
     u8  discover_req;
     u8  fw_action_req;         /* 1=check, 2=update, 3=install, 4=rollback */
+    u8  net_reboot_req;        /* deferred 3s reboot on Wi-Fi/MQTT/bridge change */
     u16 agc_reset_s;
     u16 batt_cutoff_mv;        /* 0=off, or 2700..3400 mV (default 3000) */
     u16 batt_resume_mv;        /* 0=off (permanent poweroff), or 2800..4100 mV (default 3600) */

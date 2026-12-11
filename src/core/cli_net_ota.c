@@ -97,6 +97,7 @@ u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
         bool on = (mc_str_starts(cmd + pfx, len - pfx, "on") != 0u);
         g_ps_state.bridge_active = on ? 1u : 0u;
         if (on) node->flags &= (u16)~NODE_FLAG_POWERSAVING;
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -112,6 +113,7 @@ u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
             return pos;
         }
         cp->bridge_delay_ms = (u16)ms;
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -124,6 +126,7 @@ u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
         u32 alen = len - pfx;
         cp->bridge_source_rx = (mc_str_eq(a, alen, "rx") || mc_str_eq(a, alen, "logRx") ||
                                 mc_str_eq(a, alen, "logrx")) ? 1u : 0u;
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -139,6 +142,7 @@ u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
             return pos;
         }
         cp->bridge_channel = (u8)ch;
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -152,6 +156,7 @@ u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
         if (n > 15u) n = 15u;
         memcpy(cp->bridge_secret, cmd + pfx, n);
         cp->bridge_secret[n] = '\0';
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -167,6 +172,7 @@ u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
             return pos;
         }
         cp->bridge_baud = baud;
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -233,11 +239,13 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         if (n > 32u) n = 32u;
         memcpy(g_rptr_wifi_ssid, cmd + pfx, n);
         g_rptr_wifi_ssid[n] = 0u;
+        cp->prefs_dirty = 1u;
         if (is_comp) {
             mc_buf_puts(resp, cap, &pos, "> wifi.ssid is now ");
             mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_wifi_ssid);
             mc_buf_puts(resp, cap, &pos, " (set wifi.pwd too, then reboot)");
         } else {
+            cp->net_reboot_req = 1u;
             mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         }
         return pos;
@@ -257,6 +265,8 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         if (n > 64u) n = 64u;
         memcpy(g_rptr_wifi_pwd, cmd + pfx, n);
         g_rptr_wifi_pwd[n] = 0u;
+        cp->prefs_dirty = 1u;
+        if (!is_comp) cp->net_reboot_req = 1u;
         mc_buf_puts(resp, cap, &pos, is_comp ? "> wifi.pwd updated (reboot to apply)"
                                              : "OK - rebooting to apply");
         return pos;
@@ -264,6 +274,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
     if (is_comp && mc_str_eq(cmd, len, "set wifi.clear")) {
         g_rptr_wifi_ssid[0] = 0u;
         g_rptr_wifi_pwd[0]  = 0u;
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "> wifi config cleared (reboot to apply)");
         return pos;
     }
@@ -282,6 +293,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
             u32 v = 0u;
             (void)mc_cli_parse_u32(a, alen, &v);
             g_rptr_wifi_en = (v != 0u || mc_str_eq(a, alen, "on")) ? 1u : 0u;
+            cp->prefs_dirty = 1u;
             mc_buf_puts(resp, cap, &pos, g_rptr_wifi_en
                         ? "> wifi.enabled is now 1 (reboot to apply)"
                         : "> wifi.enabled is now 0 (reboot to apply)");
@@ -292,6 +304,8 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
                 mc_buf_puts(resp, cap, &pos, "Err - on or off");
                 return pos;
             }
+            cp->prefs_dirty = 1u;
+            cp->net_reboot_req = 1u;
             mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         }
         return pos;
@@ -374,6 +388,8 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
     if (mc_str_eq(cmd, len, "set mqtt.iata") || (pfx = mc_str_starts(cmd, len, "set mqtt.iata ")) != 0u) {
         u32 off = mc_str_eq(cmd, len, "set mqtt.iata") ? len : pfx;
         sanitize_mqtt_iata(cmd + off, len - off, g_rptr_mqtt_iata);
+        cp->prefs_dirty = 1u;
+        cp->net_reboot_req = 1u;
         mc_buf_puts(resp, cap, &pos, "OK - iata ");
         mc_buf_puts(resp, cap, &pos, (const char *)g_rptr_mqtt_iata);
         mc_buf_puts(resp, cap, &pos, ", rebooting to apply");
@@ -391,6 +407,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
             return pos;
         }
         cp->mqtt_status_cfg = (u8)v;
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -406,6 +423,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
             return pos;
         }
         cp->mqtt_packets = (u8)v;
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -421,6 +439,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
             return pos;
         }
         cp->mqtt_tx = (u8)v;
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -436,6 +455,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
             return pos;
         }
         cp->mqtt_raw = (u8)v;
+        cp->prefs_dirty = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -452,6 +472,8 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         while (alen > 0u && a[alen - 1u] == ' ') { alen--; }
         if (alen == 0u) {
             cp->mqtt_owner[0] = '\0';
+            cp->prefs_dirty = 1u;
+            cp->net_reboot_req = 1u;
             mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
             return pos;
         }
@@ -466,6 +488,8 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
             cp->mqtt_owner[i] = (char)c;
         }
         cp->mqtt_owner[64] = '\0';
+        cp->prefs_dirty = 1u;
+        cp->net_reboot_req = 1u;
         mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         return pos;
     }
@@ -483,6 +507,8 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         if (n > 96u) n = 96u;
         if (n > 0u) memcpy(cp->mqtt_email, a, n);
         cp->mqtt_email[n] = '\0';
+        cp->prefs_dirty = 1u;
+        cp->net_reboot_req = 1u;
         mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         return pos;
     }
@@ -503,6 +529,8 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         }
         if (v) g_rptr_mqtt_brokers |= 0x08u;
         else   g_rptr_mqtt_brokers &= ~0x08u;
+        cp->prefs_dirty = 1u;
+        cp->net_reboot_req = 1u;
         mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         return pos;
     }
@@ -519,6 +547,8 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         }
         if (v) g_rptr_mqtt_brokers |= 0x01u;
         else   g_rptr_mqtt_brokers &= ~0x01u;
+        cp->prefs_dirty = 1u;
+        cp->net_reboot_req = 1u;
         mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         return pos;
     }
