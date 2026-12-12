@@ -40,6 +40,7 @@ extern u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
 extern void mc_powersave_init(u32 now_ms);
 extern void mc_powersave_note_activity(u32 now_ms, u32 grace_ms);
 extern void mc_powersave_record(u32 slept_ms, u32 now_ms);
+extern void mc_ui_msg_next(void);
 extern u8   g_comp_ble_name[32];
 
 /* Shared UI/OTA globals (defined in src/ota/ota.c) */
@@ -1522,6 +1523,8 @@ static void comp_poll_button(u32 now_ms) {
         u32 act = mc_ui_handle_intent(g_ui_st, (u32)ev, MC_ADV_TYPE_CHAT, now_ms);
         if (act == 1u) {
             g_node_state.flags |= NODE_FLAG_POWEROFF;
+        } else if (act == 2u) {
+            mc_ui_msg_next();
         } else if (act == 5u) {
             comp_toggle_gps();
         } else if (act == 6u) {
@@ -1541,6 +1544,8 @@ static void comp_poll_button(u32 now_ms) {
         u8 page = g_ui_st[21]; /* UI_PAGE_IDX */
         if (page == 0u) {
             g_node_state.flags |= NODE_FLAG_POWEROFF;
+        } else if (page == 1u) {
+            mc_ui_msg_next();
         } else if (page == 4u) {
             comp_toggle_gps();
         } else if (page == 5u) {
@@ -1564,6 +1569,9 @@ static void comp_poll_button(u32 now_ms) {
             if (act == 0x11u) {
                 mc_wr_le32(g_ui_st + 44u, 0u);
                 g_node_state.flags |= NODE_FLAG_POWEROFF;
+            } else if (act == 0x12u) {
+                mc_wr_le32(g_ui_st + 44u, 0u);
+                mc_ui_msg_next();
             } else if (act == 0x15u) {
                 mc_wr_le32(g_ui_st + 44u, 0u);
                 comp_toggle_gps();

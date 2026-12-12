@@ -76,7 +76,7 @@ _Static_assert(sizeof(CompMsgQSlot) == COMP_MSGQ_STRIDE, "CompMsgQSlot size");
 typedef struct {
     u32 ts;
     u8  from[32];
-    u8  text[68];
+    u8  text[192];
 } CompUiMsg;
 
 _Static_assert(offsetof(CompUiMsg, ts)   == UI_MSG_OFF_TS,   "CompUiMsg ts");
@@ -141,7 +141,7 @@ extern McCompTxQueue g_comp_txq;
 extern u32          g_ui_msg_count;
 extern CompUiMsg    g_ui_msg_ring[UI_MSG_RING_SLOTS];
 extern u8           g_last_msg_from[32];
-extern u8           g_last_msg_text[68];
+extern u8           g_last_msg_text[192];
 extern u32          g_last_msg_ts;
 
 extern u32          g_comp_last_unique_ts;

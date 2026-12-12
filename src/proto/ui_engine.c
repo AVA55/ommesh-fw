@@ -39,6 +39,8 @@ static void *g_ui_last_st;
 static const NodeState *g_ui_last_node;
 static u32 g_ui_last_ms;
 static u32 g_ui_ota_err_since_ms;
+static u32 g_ui_msg_idx;
+static u32 g_ui_msg_last_cnt;
 #if defined(ARCH_RV32)
 static u32 g_rv_last_press_ms;
 #endif
@@ -485,6 +487,100 @@ static void ui_fmt_ota_transition(char *dst, u32 cap, const char *ver) {
     dst[pos] = '\0';
 }
 
+static u32 ui_msg_sync_idx(void) {
+    const u32 *mcp = (const u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
+    u32 cnt = mcp ? *mcp : 0u;
+    if (cnt != g_ui_msg_last_cnt) {
+        g_ui_msg_last_cnt = cnt;
+        g_ui_msg_idx = 0u;
+    }
+    return cnt;
+}
+
+void mc_ui_msg_next(void) {
+    ui_msg_sync_idx();
+    const char *f = NULL, *t = NULL;
+    u32 ts = 0u;
+    u32 avail = ui_get_msg(0u, &f, &t, &ts);
+    if (avail > 1u) {
+        g_ui_msg_idx++;
+        if (g_ui_msg_idx >= avail) g_ui_msg_idx = 0u;
+    } else {
+        g_ui_msg_idx = 0u;
+    }
+}
+
+static u32 ui_cur_msg(const char **out_from, const char **out_text,
+                      u32 *out_ts, u32 *out_idx) {
+    ui_msg_sync_idx();
+    u32 avail = ui_get_msg(g_ui_msg_idx, out_from, out_text, out_ts);
+    if (avail == 0u && g_ui_msg_idx != 0u) {
+        g_ui_msg_idx = 0u;
+        avail = ui_get_msg(0u, out_from, out_text, out_ts);
+    }
+    if (out_idx) *out_idx = g_ui_msg_idx;
+    return avail;
+}
+
+static const char *ui_split_channel_sender(const char *from, const char *text,
+                                           char *sender_out, u32 sender_cap) {
+    sender_out[0] = '\0';
+    if (!from || from[0] != '#' || !text) return text ? text : "";
+    for (u32 i = 0u; i < 36u && text[i] != '\0'; i++) {
+        if (text[i] == ':' && text[i + 1u] == ' ' && i > 0u) {
+            u32 n = (i < sender_cap - 1u) ? i : (sender_cap - 1u);
+            memcpy(sender_out, text, n);
+            sender_out[n] = '\0';
+            return text + i + 2u;
+        }
+        if (text[i] == '\n') break;
+    }
+    return text;
+}
+
+static void ui_draw_msg_meta(CvCtx *ctx, const NodeState *node,
+                             i32 x0, i32 x1, i32 y, i32 pill_h,
+                             u32 compact, u32 show_idx, u32 idx, u32 avail,
+                             const char *m_from, const char *sender, u32 m_ts) {
+    char rbuf[32];
+    char *p = ui_fmt_msg_ts_ex(rbuf, node, m_ts, compact);
+    if (show_idx && avail >= 2u) {
+        if (p != rbuf) p = ui_fmt_cstr(p, " \xC2\xB7 ");
+        p = ui_fmt_u32(p, idx + 1u);
+        p = ui_fmt_chr(p, '/');
+        ui_fmt_u32(p, avail);
+    }
+    i32 meta_max = x1;
+    if (rbuf[0] != '\0') {
+        u32 rw = ui_cv_utf8_width(rbuf, 1u);
+        ui_cv_right_col(ctx, x1, y, rbuf, ctx->dim);
+        meta_max = x1 - (i32)rw - 5;
+        if (meta_max < x0) meta_max = x0;
+    }
+
+    if (m_from && m_from[0] == '#') {
+        i32 pad = (pill_h >= 11) ? 4 : 2;
+        i32 pw = (i32)ui_cv_utf8_width(m_from, 1u) + pad * 2;
+        if (x0 + pw > meta_max) pw = meta_max - x0;
+        if (pw >= 8) {
+            i32 py = y - ((pill_h - 7) >> 1);
+            ui_cv_round_fill(ctx, x0, py, pw, pill_h, ctx->acc);
+            u32 pfg = (ctx->mode == 1u || ctx->mode == 2u) ? COL_TFT_DARKTXT : ctx->bg;
+            ctx->xmax = (u16)(x0 + pw - (pad >> 1));
+            ui_cv_text_col(ctx, x0 + pad, y, m_from, pfg);
+            i32 sx = x0 + pw + ((pill_h >= 11) ? 5 : 3);
+            if (sender && sender[0] != '\0' && sx + 12 < meta_max) {
+                ctx->xmax = (u16)meta_max;
+                ui_cv_text_fg(ctx, sx, y, sender);
+            }
+        }
+    } else if (m_from) {
+        ctx->xmax = (u16)meta_max;
+        ui_cv_text_col(ctx, x0, y, m_from, ctx->acc);
+    }
+    ctx->xmax = ctx->w;
+}
+
 static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                            u32 page, u32 ota_state, u32 unread) {
     char b1[48], b2[48];
@@ -592,19 +688,18 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         }
         if (page == 1u) { /* Messages */
             const char *m_from = NULL, *m_text = NULL;
-            u32 m_ts = 0;
-            if (!ui_get_msg(0, &m_from, &m_text, &m_ts)) {
+            u32 m_ts = 0u, m_idx = 0u;
+            u32 avail = ui_cur_msg(&m_from, &m_text, &m_ts, &m_idx);
+            if (avail == 0u) {
                 ui_cv_icon_env(ctx, 55, 18, 18, 12, 0);
                 ui_cv_center_col(ctx, 64, 37, "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9", 1);
                 return;
             }
-            ui_fmt_msg_ts(b2, node, m_ts);
-            ui_cv_right_col(ctx, 126, 15, b2, 1);
-            ctx->xmax = 98;
-            ui_cv_text_fg(ctx, 2, 15, m_from);
-            ctx->xmax = 128;
-            ui_cv_fill_rect(ctx, 0, 27, 2, 22, 1);
-            ui_cv_draw_wrapped(ctx, 5, 27, 122, 12, 2, m_text);
+            const char *body = ui_split_channel_sender(m_from, m_text, b1, sizeof(b1));
+            ui_draw_msg_meta(ctx, node, 1, 127, 14, 9, 1u, 0u, m_idx, avail, m_from, b1, m_ts);
+            u32 lines = ui_cv_draw_wrapped_ex(ctx, 5, 26, 122, 11, 3, body, 1u);
+            if (lines == 0u) lines = 1u;
+            ui_cv_fill_rect(ctx, 1, 26, 2, (i32)(lines * 11u - 3u), 1);
             return;
         }
         if (page == 3u) { /* Radio */
@@ -803,19 +898,19 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         }
         if (page == 1u) {
             const char *m_from = NULL, *m_text = NULL;
-            u32 m_ts = 0;
-            if (!ui_get_msg(0, &m_from, &m_text, &m_ts)) {
+            u32 m_ts = 0u, m_idx = 0u;
+            u32 avail = ui_cur_msg(&m_from, &m_text, &m_ts, &m_idx);
+            if (avail == 0u) {
                 ui_cv_icon_env(ctx, 69, 26, 22, 14, 0);
                 ui_cv_center_col(ctx, 80, 48, "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB9", ctx->dim);
                 return;
             }
-            ui_fmt_msg_ts(b2, node, m_ts);
-            ui_cv_right_col(ctx, 150, 23, b2, ctx->dim);
-            ctx->xmax = 118;
-            ui_cv_text_col(ctx, 10, 23, m_from, ctx->acc);
-            ctx->xmax = 160;
-            ui_cv_fill_rect(ctx, 9, 36, 2, 24, ctx->acc);
-            ui_cv_draw_wrapped(ctx, 15, 37, 136, 13, 2, m_text);
+            const char *body = ui_split_channel_sender(m_from, m_text, b1, sizeof(b1));
+            ui_draw_msg_meta(ctx, node, 5, 155, 19, 9, 1u, 1u, m_idx, avail, m_from, b1, m_ts);
+            ui_cv_hline(ctx, 5, 155, 29, ctx->cardbd);
+            u32 lines = ui_cv_draw_wrapped_ex(ctx, 10, 33, 145, 11, 4, body, 1u);
+            if (lines == 0u) lines = 1u;
+            ui_cv_fill_rect(ctx, 5, 33, 2, (i32)(lines * 11u - 3u), ctx->acc);
             return;
         }
         if (page == 3u) {
@@ -1051,9 +1146,9 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         }
         if (page == 1u) {
             const char *m_from = NULL, *m_text = NULL;
-            u32 m_ts = 0;
-            u32 avail = ui_get_msg(0, &m_from, &m_text, &m_ts);
-            if (avail == 0) {
+            u32 m_ts = 0u, m_idx = 0u;
+            u32 avail = ui_cur_msg(&m_from, &m_text, &m_ts, &m_idx);
+            if (avail == 0u) {
                 i32 cy = (H + 26) >> 1;
                 ui_cv_icon_env(ctx, (W - 36) >> 1, cy - 24, 36, 24, 0);
                 ctx->scale = 2;
@@ -1061,50 +1156,42 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                 ctx->scale = 1;
                 return;
             }
-            if (avail >= 2u && sq) {
-                ui_fmt_msg_ts(b2, node, m_ts);
-                ui_cv_right_col(ctx, W - 14, 42, b2, ctx->dim);
-                ctx->xmax = (u16)(W - 46); ctx->scale = 2;
-                ui_cv_text_col(ctx, 14, 38, m_from, ctx->acc);
-                ctx->scale = 1; ctx->xmax = (u16)W;
-                ui_cv_fill_rect(ctx, 14, 58, 3, 26, ctx->acc);
-                ui_cv_draw_wrapped(ctx, 22, 60, W - 36, 14, 2, m_text);
-                ui_cv_hline(ctx, 14, W - 14, 96, ctx->cardbd);
-                if (ui_get_msg(1, &m_from, &m_text, &m_ts)) {
-                    ui_fmt_msg_ts(b2, node, m_ts);
-                    ui_cv_right_col(ctx, W - 14, 108, b2, ctx->dim);
-                    ctx->xmax = (u16)(W - 46); ctx->scale = 2;
-                    ui_cv_text_fg(ctx, 14, 104, m_from);
-                    ctx->scale = 1; ctx->xmax = (u16)W;
-                    ui_cv_draw_wrapped(ctx, 14, 126, W - 28, 14, 2, m_text);
-                }
-            } else if (avail >= 2u && H >= 130) {
-                ui_fmt_msg_ts(b2, node, m_ts);
-                ui_cv_right_col(ctx, W - 14, 36, b2, ctx->dim);
-                ctx->xmax = (u16)(W - 46);
-                ui_cv_text_col(ctx, 14, 36, m_from, ctx->acc);
-                ctx->xmax = (u16)W;
-                ui_cv_fill_rect(ctx, 14, 48, 2, 20, ctx->acc);
-                ui_cv_draw_wrapped(ctx, 20, 48, W - 34, 11, 2, m_text);
-                ui_cv_hline(ctx, 14, W - 14, 73, ctx->cardbd);
-                if (ui_get_msg(1, &m_from, &m_text, &m_ts)) {
-                    ui_fmt_msg_ts(b2, node, m_ts);
-                    ui_cv_right_col(ctx, W - 14, 79, b2, ctx->dim);
-                    ctx->xmax = (u16)(W - 46);
-                    ui_cv_text_col(ctx, 14, 79, m_from, ctx->acc);
-                    ctx->xmax = (u16)W;
-                    ui_cv_fill_rect(ctx, 14, 91, 2, 20, ctx->dim);
-                    ui_cv_draw_wrapped(ctx, 20, 91, W - 34, 11, 2, m_text);
-                }
+            const char *body = ui_split_channel_sender(m_from, m_text, b1, sizeof(b1));
+            i32 pad_x = 8;
+            i32 meta_y = 30;
+            ui_draw_msg_meta(ctx, node, pad_x, W - pad_x, meta_y, 11, 0u, 1u,
+                             m_idx, avail, m_from, b1, m_ts);
+            i32 sep_y = meta_y + 11;
+            if (ctx->mode >= 3u) {
+                for (i32 dx = pad_x; dx < W - pad_x; dx += 3) ui_cv_pset(ctx, dx, sep_y, ctx->fg);
             } else {
-                ui_fmt_msg_ts(b2, node, m_ts);
-                ui_cv_right_col(ctx, W - 14, 42, b2, ctx->dim);
-                ctx->xmax = (u16)(W - 48); ctx->scale = 2;
-                ui_cv_text_col(ctx, 14, 38, m_from, ctx->acc);
-                ctx->scale = 1; ctx->xmax = (u16)W;
-                ui_cv_fill_rect(ctx, 14, 58, 3, (H >= 130) ? 40 : 28, ctx->acc);
-                ui_cv_draw_wrapped(ctx, 22, 60, W - 36, 14, (H >= 130) ? 3u : 2u, m_text);
+                ui_cv_hline(ctx, pad_x, W - pad_x, sep_y, ctx->cardbd);
             }
+
+            i32 body_y = sep_y + 4;
+            i32 avail_h = H - body_y - 3;
+            i32 bx = pad_x + 6;
+            i32 bw = W - pad_x - bx;
+            u32 max_l2 = mc_udiv32((u32)(avail_h + 4), 18u);
+            u32 max_l1 = mc_udiv32((u32)(avail_h + 3), 10u);
+            if (max_l2 == 0u) max_l2 = 1u;
+            if (max_l1 == 0u) max_l1 = 1u;
+
+            u32 lines;
+            i32 bar_h;
+            if (ui_cv_fits_wrapped(body, bw, 2u, max_l2)) {
+                ctx->scale = 2;
+                lines = ui_cv_draw_wrapped_ex(ctx, bx, body_y, bw, 18u, max_l2, body, 0u);
+                ctx->scale = 1;
+                if (lines == 0u) lines = 1u;
+                bar_h = (i32)(lines * 18u - 4u);
+            } else {
+                lines = ui_cv_draw_wrapped_ex(ctx, bx, body_y, bw, 10u, max_l1, body, 1u);
+                if (lines == 0u) lines = 1u;
+                bar_h = (i32)(lines * 10u - 3u);
+            }
+            if (bar_h > avail_h) bar_h = avail_h;
+            ui_cv_fill_rect(ctx, pad_x, body_y, 2, bar_h, ctx->acc);
             return;
         }
         if (page == 3u) {
@@ -1333,6 +1420,10 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         page = UI_PAGE_OTA_STATUS;
     } else if (page >= pcnt) {
         page = 0;
+    }
+
+    if (!is_comp || page != 1u) {
+        g_ui_msg_idx = 0u;
     }
 
     /* On T096 the badge reflects pending transfers, not local history size. */

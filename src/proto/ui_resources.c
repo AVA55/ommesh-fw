@@ -23,9 +23,10 @@ const char * const k_ui_rptr_titles[UI_RPTR_PAGES] = {
     "\xD0\xA1\xD0\xB8\xD1\x81\xD1\x82\xD0\xB5\xD0\xBC\xD0\xB0"          /* Система */
 };
 
-const u8 k_ui_glyph_flame_5x7[5]  = { 0x30, 0x78, 0x7E, 0x7D, 0x30 };
-const u8 k_ui_glyph_middot_5x7[5] = { 0x00, 0x18, 0x18, 0x00, 0x00 };
-const u8 k_ui_glyph_ble_5x7[5]    = { 0x22, 0x14, 0x7F, 0x2A, 0x14 };
+const u8 k_ui_glyph_flame_5x7[5]    = { 0x30, 0x78, 0x7E, 0x7D, 0x30 };
+const u8 k_ui_glyph_middot_5x7[5]   = { 0x00, 0x18, 0x18, 0x00, 0x00 };
+const u8 k_ui_glyph_ble_5x7[5]      = { 0x22, 0x14, 0x7F, 0x2A, 0x14 };
+const u8 k_ui_glyph_ellipsis_5x7[5] = { 0x40, 0x00, 0x40, 0x00, 0x40 };
 
 /* 5x7 ASCII Font (0x20..0x7E, 95 chars x 5 bytes, column-major, bit0=top row) */
 const u8 k_ui_font_ascii_5x7[95 * 5] = {

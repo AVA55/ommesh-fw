@@ -6,7 +6,7 @@
 
 /* UI global symbols expected by sensors_gps_ui.S */
 u32 g_ui_msg_count;
-ALIGN4 u8  g_ui_msg_ring[416];
+ALIGN4 u8  g_ui_msg_ring[UI_MSG_RING_CAP * UI_MSG_STRIDE];
 u8  g_ui_ota_state;
 u8  g_ui_ota_decision;
 u8  g_ui_ota_chk;
@@ -35,6 +35,8 @@ extern u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms);
 extern u32 mc_ui_render_surface(void *ui, void *node, u32 now_ms, u8 *buf, u32 mode);
 extern u32 mc_ui_render_last_band(u32 mode, u32 y0, u32 y1, u8 *buf);
 extern u32 mc_ui_handle_screen_bin(const void *node, const u8 *in, u32 n, u8 *out, u32 cap);
+extern void mc_ui_msg_next(void);
+extern char *ui_fmt_msg_ts_ex(char *p, const void *node, u32 msg_ts, u32 compact);
 
 #if defined(ARCH_ARM)
 extern u32 mc_ui_render(void *ui, void *node, u32 now_ms, u8 *fb);
@@ -146,9 +148,9 @@ int test_main(void) {
     u32 h_epd1 = t_fnv1a(t_surf, 5000);
 
     g_ui_msg_count = 2;
-    wr_le32(g_ui_msg_ring + 104 + 0, 1700076570u);
-    strcpy((char *)(g_ui_msg_ring + 104 + 4), "Ольга");
-    strcpy((char *)(g_ui_msg_ring + 104 + 36), "Сигнал отличный +12 дБ");
+    wr_le32(g_ui_msg_ring + UI_MSG_STRIDE + 0, 1700076570u);
+    strcpy((char *)(g_ui_msg_ring + UI_MSG_STRIDE + 4), "Ольга");
+    strcpy((char *)(g_ui_msg_ring + UI_MSG_STRIDE + 36), "Сигнал отличный +12 дБ");
     CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 3) != 0, "epd_200x200_2msg");
     CHECK(t_fnv1a(t_surf, 5000) != h_epd1, "epd_200x200_2msg_differs");
     t_pass("ui_mock_free_messages_cyrillic_and_epd");
@@ -478,6 +480,63 @@ int test_main(void) {
     wr_le16(t_node + NODE_OFF_FLAGS, 0u);
     CHECK_EQ(ui_call_render(t_ui, t_node, 5000, t_fb2), 0u, "poweroff_cleared_back_to_off");
     t_pass("ui_home_long_press_and_poweroff_screen");
+
+    /* 9. Redesigned Messages UI: adaptive 2x->1x, #channel pill+sender, HH:MM/DD.MM, emoji VS16 cleanup & history cycling */
+    reset_all();
+    ui_set_mode(t_ui, 1); /* MANUAL lit */
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    ui_set_page(t_ui, 1); /* Messages */
+    g_comp_tz_sec = 6 * 3600;
+    /* 2026-12-12 12:34:00 UTC -> 18:34 local (+6) */
+    wr_le32(t_node + NODE_OFF_RTC_SEC, 1797078840u);
+
+    char tsbuf[32];
+    ui_fmt_msg_ts_ex(tsbuf, t_node, 1797078840u, 0u);
+    CHECK_MEM(tsbuf, "18:34", 6, "msg_ts_today_hhmm");
+    ui_fmt_msg_ts_ex(tsbuf, t_node, 1797078840u - 86400u, 0u);
+    CHECK_MEM(tsbuf, "11.12 18:34", 12, "msg_ts_yesterday_ddmm_hhmm");
+    ui_fmt_msg_ts_ex(tsbuf, t_node, 1797078840u - 86400u, 1u);
+    CHECK_MEM(tsbuf, "11.12", 6, "msg_ts_yesterday_compact");
+    /* Unsynced RTC fallback (< 2025): explicit "23ч назад" / "-23ч" */
+    wr_le32(t_node + NODE_OFF_RTC_SEC, 90000u);
+    ui_fmt_msg_ts_ex(tsbuf, t_node, 90000u - 23u * 3600u, 0u);
+    CHECK_MEM(tsbuf, "23\xD1\x87 \xD0\xBD\xD0\xB0\xD0\xB7\xD0\xB0\xD0\xB4", 15, "msg_ts_unsynced_ago");
+    ui_fmt_msg_ts_ex(tsbuf, t_node, 90000u - 23u * 3600u, 1u);
+    CHECK_MEM(tsbuf, "-23\xD1\x87", 6, "msg_ts_unsynced_compact");
+
+    /* Emoji U+FE0F & ZWJ modifiers must be skipped (identical render to clean emoji) */
+    wr_le32(t_node + NODE_OFF_RTC_SEC, 1797078840u);
+    g_ui_msg_count = 1;
+    wr_le32(g_ui_msg_ring + 0, 1797078840u);
+    strcpy((char *)(g_ui_msg_ring + 4), "#flood");
+    strcpy((char *)(g_ui_msg_ring + 36), "AVA6 \xF0\x9F\x94\xA5: @[Wan_\xF0\x9F\x94\xA5] \xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82!");
+    CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 4) != 0, "epd250_emoji_clean");
+    u32 h_clean = t_fnv1a(t_surf, 3904);
+    strcpy((char *)(g_ui_msg_ring + 36), "AVA6 \xF0\x9F\x94\xA5\xEF\xB8\x8F: @[Wan_\xF0\x9F\x94\xA5\xEF\xB8\x8F\xE2\x80\x8D] \xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82!");
+    CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, 4) != 0, "epd250_emoji_vs16_zwj");
+    CHECK_EQ(t_fnv1a(t_surf, 3904), h_clean, "emoji_vs16_zwj_stripped_cleanly");
+
+    /* Long 150+ byte Cyrillic message fits beyond old 67-byte limit & switches to compact 1x */
+    g_ui_msg_count = 2;
+    wr_le32(g_ui_msg_ring + UI_MSG_STRIDE + 0, 1797078840u);
+    strcpy((char *)(g_ui_msg_ring + UI_MSG_STRIDE + 4), "#omsk");
+    strcpy((char *)(g_ui_msg_ring + UI_MSG_STRIDE + 36),
+           "Sergey: \xD0\x9F\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0\xD0\xB2\xD0\xB8\xD0\xBB \xD1\x80\xD0\xB5\xD0\xBF\xD0\xB8\xD1\x82\xD0\xB5\xD1\x80 \xD0\xBD\xD0\xB0 \xD0\xBA\xD1\x80\xD1\x8B\xD1\x88\xD0\xB5 16-\xD1\x8D\xD1\x82\xD0\xB0\xD0\xB6\xD0\xBA\xD0\xB8, \xD1\x82\xD0\xB5\xD1\x81\xD1\x82\xD0\xB8\xD1\x80\xD1\x83\xD0\xB5\xD0\xBC \xD0\xBF\xD0\xBE\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82\xD0\xB8\xD0\xB5 \xD0\xB2 \xD1\x81\xD1\x82\xD0\xBE\xD1\x80\xD0\xBE\xD0\xBD\xD1\x83 \xD0\x9B\xD0\xB5\xD0\xB2\xD0\xBE\xD0\xB3\xD0\xBE \xD0\xB1\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB3\xD0\xB0!");
+    for (u32 m = 0; m < 5u; m++) {
+        CHECK(ui_call_surface(t_ui, t_node, 0, t_surf, m) != 0, "msg_long_all_5_surfaces");
+    }
+    u32 h_newest = t_fnv1a(t_surf, 3904);
+
+    /* Long-press cycles history 1/2 -> 2/2 -> 1/2 */
+    CHECK_EQ(ui_call_btn(t_ui, 3, MC_ADV_TYPE_CHAT, 100), 2u, "msg_hold_returns_act2");
+    mc_ui_msg_next();
+    CHECK(ui_call_surface(t_ui, t_node, 100, t_surf, 4) != 0, "epd250_msg_cycle_2of2");
+    u32 h_older = t_fnv1a(t_surf, 3904);
+    CHECK(h_older != h_newest, "msg_cycle_changes_view");
+    mc_ui_msg_next();
+    CHECK(ui_call_surface(t_ui, t_node, 100, t_surf, 4) != 0, "epd250_msg_cycle_wrap_1of2");
+    CHECK_EQ(t_fnv1a(t_surf, 3904), h_newest, "msg_cycle_wraps_to_newest");
+    t_pass("ui_messages_adaptive_layout_ts_emoji_and_history");
 
     t_puts("=== ALL UI + OTA TESTS PASSED ===\n");
     return 0;

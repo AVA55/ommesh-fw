@@ -620,7 +620,7 @@
 
 /* --- Shared OLED/E-Ink UI Ring Buffer & OTA Prompt/Progress Contract --- */
 .equ UI_MSG_RING_SLOTS,             4
-.equ UI_MSG_SLOT_STRIDE,            104
+.equ UI_MSG_SLOT_STRIDE,            228
 .equ OTA_UI_IDLE,                   0
 .equ OTA_UI_PROMPT,                 1
 .equ OTA_UI_RECEIVING,             2

@@ -46,7 +46,7 @@ McCompTxQueue g_comp_txq;
 u32          g_ui_msg_count;
 CompUiMsg    g_ui_msg_ring[UI_MSG_RING_SLOTS];
 u8           g_last_msg_from[32];
-u8           g_last_msg_text[68];
+u8           g_last_msg_text[192];
 u32          g_last_msg_ts;
 
 u32          g_comp_last_unique_ts;
@@ -192,6 +192,33 @@ void cmp_fmt_short_hex(const u8 *pub2, u8 *dst32) {
     dst32[5] = 0u;
 }
 
+static u32 cmp_copy_utf8_trunc(u8 *dst, u32 cap, const u8 *src, u32 src_len) {
+    if (!cap) return 0u;
+    u32 lim = cap - 1u;
+    if (!src) { dst[0] = 0u; return 0u; }
+    u32 i = 0u;
+    while (i < src_len && src[i] != 0u) {
+        u8 b = src[i];
+        u32 clen = (b < 0x80u) ? 1u : (b < 0xC0u) ? 1u :
+                   (b < 0xE0u) ? 2u : (b < 0xF0u) ? 3u : 4u;
+        if (i + clen > src_len || i + clen > lim) break;
+        u32 ok = 1u;
+        for (u32 k = 1u; k < clen; k++) {
+            if ((src[i + k] & 0xC0u) != 0x80u) { ok = 0u; break; }
+        }
+        if (!ok) {
+            if (i + 1u > lim) break;
+            dst[i] = src[i];
+            i++;
+            continue;
+        }
+        for (u32 k = 0u; k < clen; k++) dst[i + k] = src[i + k];
+        i += clen;
+    }
+    dst[i] = 0u;
+    return i;
+}
+
 void mc_companion_record_ui_msg(u32 ts, const u8 *from_cstr,
                                 const u8 *text_ptr, u32 text_len) {
     g_last_msg_ts = ts;
@@ -200,27 +227,11 @@ void mc_companion_record_ui_msg(u32 ts, const u8 *from_cstr,
     memset(slot, 0, sizeof(*slot));
     slot->ts = ts;
 
-    u32 i = 0;
-    if (from_cstr) {
-        while (i < 31u && from_cstr[i] != 0u) {
-            g_last_msg_from[i] = from_cstr[i];
-            slot->from[i]      = from_cstr[i];
-            i++;
-        }
-    }
-    g_last_msg_from[i] = 0u;
-    slot->from[i]      = 0u;
+    u32 flen = cmp_copy_utf8_trunc(slot->from, sizeof(slot->from), from_cstr, 31u);
+    memcpy(g_last_msg_from, slot->from, flen + 1u);
 
-    i = 0;
-    if (text_ptr) {
-        while (i < text_len && i < 67u && text_ptr[i] != 0u) {
-            slot->text[i] = text_ptr[i];
-            if (i < 63u) g_last_msg_text[i] = text_ptr[i];
-            i++;
-        }
-    }
-    slot->text[i] = 0u;
-    g_last_msg_text[i < 63u ? i : 63u] = 0u;
+    u32 tlen = cmp_copy_utf8_trunc(slot->text, sizeof(slot->text), text_ptr, text_len);
+    memcpy(g_last_msg_text, slot->text, tlen + 1u);
 
     g_ui_msg_count = cnt + 1u;
 #ifdef MC_COMP_T096_BADGE

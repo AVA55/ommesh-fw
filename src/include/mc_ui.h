@@ -43,6 +43,7 @@ typedef struct {
 extern const u8 k_ui_glyph_flame_5x7[5];
 extern const u8 k_ui_glyph_middot_5x7[5];
 extern const u8 k_ui_glyph_ble_5x7[5];
+extern const u8 k_ui_glyph_ellipsis_5x7[5];
 extern const u8 k_ui_font_ascii_5x7[95 * 5];
 extern const u8 k_ui_font_cyr_5x7[33 * 5];
 extern const u8 k_ui_font_cyr_lo_5x7[33 * 5];
@@ -95,6 +96,8 @@ void ui_cv_right_col(CvCtx *ctx, i32 x_right, i32 y, const char *s, u32 col);
 void ui_cv_center_col(CvCtx *ctx, i32 cx, i32 y, const char *s, u32 col);
 void ui_cv_kv_row(CvCtx *ctx, i32 x0, i32 x1, i32 y, const char *lbl, const char *val);
 u32  ui_cv_draw_wrapped(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 line_step, u32 max_lines, const char *text);
+u32  ui_cv_draw_wrapped_ex(CvCtx *ctx, i32 x, i32 y, i32 max_w, u32 line_step, u32 max_lines, const char *text, u32 add_ellipsis);
+u32  ui_cv_fits_wrapped(const char *text, i32 max_w, u32 scale, u32 max_lines);
 
 /* Widgets (ui_canvas.c) */
 void ui_cv_icon_ble(CvCtx *ctx, i32 x, i32 y, u32 big);
@@ -117,7 +120,9 @@ char *ui_fmt_volts(char *p, u32 mv, u32 space);
 char *ui_fmt_udeg(char *p, i32 udeg);
 char *ui_fmt_uptime(char *p, u32 ms);
 char *ui_fmt_msg_ts(char *p, const NodeState *node, u32 msg_ts);
+char *ui_fmt_msg_ts_ex(char *p, const NodeState *node, u32 msg_ts, u32 compact);
 u32   ui_get_msg(u32 age_idx, const char **out_from, const char **out_text, u32 *out_ts);
+void  mc_ui_msg_next(void);
 void  ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, u32 wide);
 char *ui_fmt_noise(char *p, u32 with_unit);
 char *ui_fmt_rssi_lbl(char *p, const NodeState *node, u32 wide);
