@@ -826,20 +826,22 @@ static void comp_mcui_poll_save(u32 force) {
 #endif
     comp_channels_poll_save(force);
 #ifdef MC_ALERT_FEATURE
+    if (g_cli_prefs.prefs_dirty == 0u) {
 #if defined(ARCH_ARM)
-    if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u &&
-        g_comp_mcrs_base != 0u && g_comp_mcrs_size >= 0x4000u)
-        mc_alert_store_poll(&g_node_state, (const FlashOps *)g_app_flash_ops,
-                            g_comp_mcrs_base, g_plan_buf);
+        if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_lent == 0u &&
+            g_comp_mcrs_base != 0u && g_comp_mcrs_size >= 0x4000u)
+            mc_alert_store_poll(&g_node_state, (const FlashOps *)g_app_flash_ops,
+                                g_comp_mcrs_base, g_plan_buf);
 #elif defined(ARCH_RV32)
-    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0x4000u)
-        mc_alert_store_poll(&g_node_state, &g_esp_flash_ops,
-                            g_esp_comp_base, g_app_ota_slot);
+        if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0x4000u)
+            mc_alert_store_poll(&g_node_state, &g_esp_flash_ops,
+                                g_esp_comp_base, g_app_ota_slot);
 #else
-    if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0x4000u)
-        mc_alert_store_poll(&g_node_state, &g_esp_flash_ops,
-                            g_esp_comp_base, g_nvm_stage);
+        if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size >= 0x4000u)
+            mc_alert_store_poll(&g_node_state, &g_esp_flash_ops,
+                                g_esp_comp_base, g_nvm_stage);
 #endif
+    }
 #endif
     if (g_comp_gps_dirty == 0u && g_cli_prefs.prefs_dirty == 0u) return;
     u32 now_ms = hal_millis();
@@ -1191,8 +1193,8 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
     /* 2. Platform-specific BLE ATT/SMP tunnel + MCRS v3 direct opcodes */
 #if defined(ARCH_ARM)
 #if defined(MC_ALERT_FEATURE) && MC_ALERT_HAS_PIEZO
-    if (g_comp_reply_link && op == MCRS_OPCODE && plen >= 2u &&
-        body[1] == MCRS_SUB_ALERT_FOCUS) {
+    if (g_comp_reply_link && op == MCEP_OPCODE && plen >= 2u &&
+        body[1] == MCEP_SUB_ALERT_FOCUS) {
         u32 n = mc_alert_focus_command(&g_node_state, body, plen, g_frm_out + 3, 244u);
         if (n) comp_wrap_and_reply(n);
         return;
@@ -1209,8 +1211,8 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
         return;
     }
 #elif defined(ARCH_RV32)
-    if (op == MCRS_OPCODE) {
-        u32 n = mc_mcrs_handle_cmd(&g_node_state, body, plen, g_frm_out + 3, 256u);
+    if (op == MCEP_OPCODE) {
+        u32 n = mc_mcep_handle_cmd(&g_node_state, body, plen, g_frm_out + 3, 256u);
         comp_wrap_and_reply(n);
         return;
     }
@@ -1250,8 +1252,8 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
         comp_flush_pending_tx();
         return;
     }
-    if (op == MCRS_OPCODE) {
-        u32 n = mc_mcrs_handle_cmd(&g_node_state, body, plen, g_frm_out + 3, 256u);
+    if (op == MCEP_OPCODE) {
+        u32 n = mc_mcep_handle_cmd(&g_node_state, body, plen, g_frm_out + 3, 256u);
         comp_wrap_and_reply(n);
         comp_flush_pending_tx();
         return;
@@ -1357,7 +1359,7 @@ static void comp_poll_ble(u32 now_ms) {
         u8 op = g_ble_rx_frame[0];
 
 #if defined(MC_ALERT_FEATURE) && MC_ALERT_HAS_PIEZO
-        if (op == MCRS_OPCODE && plen >= 2u && g_ble_rx_frame[1] == MCRS_SUB_ALERT_FOCUS) {
+        if (op == MCEP_OPCODE && plen >= 2u && g_ble_rx_frame[1] == MCEP_SUB_ALERT_FOCUS) {
             u32 n = mc_alert_focus_command(&g_node_state, g_ble_rx_frame, plen, g_ble_tx_frame, 244u);
             if (n > 0u) hal_ble_send_frame(g_ble_tx_frame, n);
             continue;
@@ -1373,9 +1375,9 @@ static void comp_poll_ble(u32 now_ms) {
 #if defined(ARCH_XTENSA)
             comp_refresh_ui(now_ms);
 #endif
-        } else if (op == MCRS_OPCODE) {
+        } else if (op == MCEP_OPCODE) {
             comp_flush_pending_tx();
-            u32 n = mc_mcrs_handle_cmd(&g_node_state, g_ble_rx_frame, plen, g_ble_tx_frame, 256u);
+            u32 n = mc_mcep_handle_cmd(&g_node_state, g_ble_rx_frame, plen, g_ble_tx_frame, 256u);
             if (n > 0u) hal_ble_send_frame(g_ble_tx_frame, n);
             comp_flush_pending_tx();
         } else if (plen <= COMP_MAX_FRAME_SIZE) {
@@ -2158,12 +2160,12 @@ static void comp_boot_init(void) {
     mc_crash_format(g_crash_log, g_frm_out, 256u);
 
     mc_ota_init(g_ota_sess, &g_esp_ota_vt, NULL);
-    g_ota_sess[145] = MCRS_ROLE_COMPANION;
+    g_ota_sess[145] = MCEP_ROLE_COMPANION;
 #else
     mc_fwstate_boot_trial(g_fw_st);
     mc_crash_record(g_crash_log, 8u, 0u, 0u, 1u, 28u);
     mc_ota_init(g_ota_sess, &g_esp_ota_vt, NULL);
-    g_ota_sess[25] = MCRS_ROLE_COMPANION;
+    g_ota_sess[25] = MCEP_ROLE_COMPANION;
 #endif
 
     /* Load MCRS blobs + MCLG contacts from companion partition */
@@ -2349,9 +2351,14 @@ static u32 comp_force_save(u32 for_reboot) {
     }
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     u32 ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
+#ifdef MC_ALERT_FEATURE
+    u32 alert_dirty = mc_alert_store_is_pending();
+#else
+    u32 alert_dirty = 0u;
+#endif
     u32 any_dirty = (g_comp_identity_dirty != 0u) || (g_comp_contacts_dirty != 0u) ||
                     (g_comp_channels_dirty != 0u) || (g_cli_prefs.prefs_dirty != 0u) ||
-                    (g_comp_gps_dirty != 0u) || (ps_dirty != 0u);
+                    (g_comp_gps_dirty != 0u) || (ps_dirty != 0u) || (alert_dirty != 0u);
     u32 bonds_ok = 1u;
 #if defined(ARCH_XTENSA)
     u32 ble_conn = (hal_ble_is_connected() != 0u) ? 1u : 0u;
@@ -2389,9 +2396,15 @@ static u32 comp_force_save(u32 for_reboot) {
 #endif
     if (any_dirty) comp_mcui_poll_save(1u);
     ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
+#ifdef MC_ALERT_FEATURE
+    alert_dirty = mc_alert_store_is_pending();
+#else
+    alert_dirty = 0u;
+#endif
     u32 clean = (bonds_ok != 0u) && (g_comp_identity_dirty == 0u) &&
                 (g_comp_contacts_dirty == 0u) && (g_comp_channels_dirty == 0u) &&
-                (g_cli_prefs.prefs_dirty == 0u) && (g_comp_gps_dirty == 0u) && (ps_dirty == 0u);
+                (g_cli_prefs.prefs_dirty == 0u) && (g_comp_gps_dirty == 0u) &&
+                (ps_dirty == 0u) && (alert_dirty == 0u);
     if (!clean) {
         static const u8 msg[] = "ERR: companion settings not saved\r\n";
         comp_persist_log_cb(msg, sizeof(msg) - 1u);

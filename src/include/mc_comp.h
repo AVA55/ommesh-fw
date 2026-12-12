@@ -273,9 +273,9 @@ u32  mc_comp_wifi_autostart_tick(u32 now_ms, u32 *started_flag,
 /* ---- Weak cross-module hooks ---- */
 extern i32  mc_storage_load_pair_safe(const FlashOps *fl, u32 a, u32 b, u8 *out, u32 cap) __attribute__((weak));
 extern u32  mc_log_find_latest_addr(const FlashOps *fl, u32 base, u32 size, u32 *out_len) __attribute__((weak));
-extern u32  mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap) __attribute__((weak));
-extern u32  mc_mcrs_push_peer_data(const u8 *frame, u32 len) __attribute__((weak));
-extern u32  mc_mcrs_queue_peer_data(const u8 *frame, u32 len) __attribute__((weak));
+extern u32  mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap) __attribute__((weak));
+extern u32  mc_mcep_push_peer_data(const u8 *frame, u32 len) __attribute__((weak));
+extern u32  mc_mcep_queue_peer_data(const u8 *frame, u32 len) __attribute__((weak));
 extern u32  mc_ack_table_add(void *tbl, u32 ack_crc, u32 now_ms, const u8 *peer_pub32) __attribute__((weak));
 extern u32  mc_ack_table_touch(void *tbl, u32 ack_crc, u32 now_ms) __attribute__((weak));
 extern u32  mc_ack_table_match(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));

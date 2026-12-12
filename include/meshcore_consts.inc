@@ -473,62 +473,59 @@
  * Phase 2 — Full meshcore-rs (0.9.0-dev.28) Constants & Wire Formats
  * ============================================================================ */
 
-/* --- meshcore-rs Wire Board IDs (crates/meshcore/src/release.rs) --- */
-.equ MCRS_BOARD_HELTEC_V4,          1
-.equ MCRS_BOARD_HELTEC_V3,          2
-.equ MCRS_BOARD_XIAO_C6,            3
-.equ MCRS_BOARD_T_ECHO,             4
-.equ MCRS_BOARD_PROMICRO,           5
-.equ MCRS_BOARD_HELTEC_PAPER,       6
-.equ MCRS_BOARD_HELTEC_T114,        7
-.equ MCRS_BOARD_T3S3,               8
-.equ MCRS_BOARD_HELTEC_T096,        9
-.equ MCRS_BOARD_HELTEC_MESH_POCKET, 10
+/* --- MCEP Wire Board IDs (MeshCore Extension Protocol) --- */
+.equ MCEP_BOARD_HELTEC_V4,          1
+.equ MCEP_BOARD_HELTEC_V3,          2
+.equ MCEP_BOARD_XIAO_C6,            3
+.equ MCEP_BOARD_T_ECHO,             4
+.equ MCEP_BOARD_PROMICRO,           5
+.equ MCEP_BOARD_HELTEC_PAPER,       6
+.equ MCEP_BOARD_HELTEC_T114,        7
+.equ MCEP_BOARD_T3S3,               8
+.equ MCEP_BOARD_HELTEC_T096,        9
+.equ MCEP_BOARD_HELTEC_MESH_POCKET, 10
 
-.equ MCRS_ROLE_REPEATER,            1
-.equ MCRS_ROLE_COMPANION,           2
+.equ MCEP_ROLE_REPEATER,            1
+.equ MCEP_ROLE_COMPANION,           2
 
-/* --- MCRS v3 Extension Protocol (crates/meshcore/src/mcrs.rs) --- */
-.equ MCRS_VERSION,                  3
-.equ MCRS_OPCODE,                   0x70
-.equ MCRS_PUSH_OPCODE,              0xE0
-.equ MCRS_SUB_INFO,                 0x00
-.equ MCRS_SUB_SEND_PEER_DATA,       0x01
-.equ MCRS_SUB_SYNC_PEER_DATA,       0x02
-.equ MCRS_SUB_PEER_DATA_WAITING,    0x03
-.equ MCRS_SUB_ACL_PAGE,             0x04
-.equ MCRS_SUB_SCREEN,               0x05
-.equ MCRS_SUB_ALERTS,               0x06
-.equ MCRS_SUB_ALERT_FOCUS,          0x07
-.equ MCRS_SUB_ALERT_REMINDER,       0x08
-.equ MCRS_MAX_PEER_DATA_LEN,        150
+/* --- MCEP v4 Extension Protocol (opcode 0x70, push 0xE0) --- */
+.equ MCEP_VERSION,                  4
+.equ MCEP_OPCODE,                   0x70
+.equ MCEP_PUSH_OPCODE,              0xE0
+.equ MCEP_SUB_INFO,                 0x00
+.equ MCEP_SUB_SEND_PEER_DATA,       0x01
+.equ MCEP_SUB_SYNC_PEER_DATA,       0x02
+.equ MCEP_SUB_PEER_DATA_WAITING,    0x03
+.equ MCEP_SUB_ACL_PAGE,             0x04
+.equ MCEP_SUB_SCREEN,               0x05
+.equ MCEP_SUB_ALERT_FOCUS,          0x07
+.equ MCEP_MAX_PEER_DATA_LEN,        150
 .equ MC_TXT_TYPE_PEER_DATA,         0x38
 
-/* MCRS capability bitmask */
-.equ MCRS_CAP_SCREEN,               (1 << 0)
-.equ MCRS_CAP_LED,                  (1 << 1)
-.equ MCRS_CAP_BUZZER,               (1 << 2)
-.equ MCRS_CAP_GPS,                  (1 << 3)
-.equ MCRS_CAP_WIFI,                 (1 << 4)
-.equ MCRS_CAP_FEM_LNA,              (1 << 5)
-.equ MCRS_CAP_ADC_MULT,             (1 << 6)
-.equ MCRS_CAP_OTA,                  (1 << 7)
-.equ MCRS_CAP_ROLLBACK,             (1 << 8)
-.equ MCRS_CAP_TIMESYNC,             (1 << 9)
-.equ MCRS_CAP_SENSORS,              (1 << 10)
-.equ MCRS_CAP_ROOM,                 (1 << 11)
-.equ MCRS_CAP_BLE_OTA,              (1 << 12)
-.equ MCRS_CAP_WIFI_OTA,             (1 << 13)
-.equ MCRS_CAP_POWERSAVING,          (1 << 14)
-.equ MCRS_CAP_MQTT,                 (1 << 15)
-.equ MCRS_CAP_PEER_DATA,            (1 << 16)
-.equ MCRS_CAP_ACL_PAGES,            (1 << 17)
-.equ MCRS_CAP_ALERTS,               (1 << 18)
-.equ MCRS_CAP_ALERTS_EXT_LED,       (1 << 19)
-.equ MCRS_CAP_ALERT_TINY,           (1 << 20)
-.equ MCRS_CAP_ALERT_FOCUS,          (1 << 21)
-/* Bits 22–23 were used by experimental mailbox/read-tracking builds. */
-.equ MCRS_CAP_ALERT_REMINDER,       (1 << 24)
+/* MCEP v4 versioned feature IDs: (u8 feat_id, u8 feat_ver) pairs in SUB_INFO */
+.equ MCEP_FEAT_SCREEN,              0x01
+.equ MCEP_FEAT_LED,                 0x02
+.equ MCEP_FEAT_GPS,                 0x03
+.equ MCEP_FEAT_WIFI,                0x04
+.equ MCEP_FEAT_FEM_LNA,             0x05
+.equ MCEP_FEAT_ADC_MULT,            0x06
+.equ MCEP_FEAT_OTA,                 0x07
+.equ MCEP_FEAT_ROLLBACK,            0x08
+.equ MCEP_FEAT_TIMESYNC,            0x09
+.equ MCEP_FEAT_SENSORS,             0x0A
+.equ MCEP_FEAT_ROOM,                0x0B
+.equ MCEP_FEAT_BLE_OTA,             0x0C
+.equ MCEP_FEAT_WIFI_OTA,            0x0D
+.equ MCEP_FEAT_POWERSAVE,           0x0E
+.equ MCEP_FEAT_MQTT,                0x0F
+.equ MCEP_FEAT_PEER_DATA,           0x10
+.equ MCEP_FEAT_ACL_PAGES,           0x11
+.equ MCEP_FEAT_ALERTS,              0x12
+.equ MCEP_FEAT_ALERT_PIEZO,         0x13
+.equ MCEP_FEAT_ALERT_EXT_LED,       0x14
+.equ MCEP_FEAT_ALERT_FOCUS,         0x15
+.equ MCEP_FEAT_ALERT_REMINDER,      0x16
+.equ MCEP_FEAT_MAX,                 0x16
 
 /* --- OTA Protocol (crates/meshcore/src/ota.rs) --- */
 .equ OTA_SECTOR_SIZE,               4096

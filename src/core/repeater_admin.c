@@ -5,7 +5,7 @@
 
 extern u32  mc_pass_throttle_check(NodeState *node, u32 now_ms, u32 record_fail) __attribute__((weak));
 extern void mc_acl_add(const u8 *pub32, u8 perm) __attribute__((weak));
-extern u32  mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
+extern u32  mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
 extern u32  mc_ota_dispatch_active(u8 req_type, const u8 *data, u32 len, u8 *reply, u32 cap) __attribute__((weak));
 extern u32  mc_timeserve_handle_req(NodeState *node, const Packet *pkt, const u8 *secret32,
                                     const u8 *plain, u32 plain_len, Packet *out_reply_pkt) __attribute__((weak));
@@ -557,17 +557,17 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
         u32 n = mc_telem_handle_unsub(node, (const u8 *)acl_slot, &reply[4]);
         if (n == 0u) return 0u;
         rlen = 4u + n;
-    } else if (req_type == MCRS_OPCODE) {
+    } else if (req_type == MCEP_OPCODE) {
         if (dec_len < 6) return 0u;
         u8 subcmd = plain[5];
-        if (subcmd == MCRS_SUB_INFO) {
-            if (!mc_mcrs_handle_cmd) return 0u;
-            u32 n = mc_mcrs_handle_cmd(node, &plain[4], 2u, &reply[4], 120u);
-            if (n < 2u || reply[4] != MCRS_OPCODE) return 0u;
+        if (subcmd == MCEP_SUB_INFO) {
+            if (!mc_mcep_handle_cmd) return 0u;
+            u32 n = mc_mcep_handle_cmd(node, &plain[4], 2u, &reply[4], 120u);
+            if (n < 2u || reply[4] != MCEP_OPCODE) return 0u;
             /* Strip leading 0x70 */
             memmove(&reply[4], &reply[5], n - 1u);
             rlen = 4u + (n - 1u);
-        } else if (subcmd == MCRS_SUB_ACL_PAGE) {
+        } else if (subcmd == MCEP_SUB_ACL_PAGE) {
             if (!acl_slot || (acl_slot->perm & PERM_ACL_ROLE_MASK) != PERM_ACL_ADMIN) {
                 return 0u;
             }
@@ -576,7 +576,7 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
             for (u32 i = 0u; i < admin_cnt; i++) {
                 if (g_rptr_admin_acl[i].perm != 0u) total++;
             }
-            reply[4] = MCRS_SUB_ACL_PAGE;
+            reply[4] = MCEP_SUB_ACL_PAGE;
             reply[5] = total;
             rlen = 7u;
             u8 returned = 0u;

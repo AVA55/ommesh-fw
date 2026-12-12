@@ -550,7 +550,11 @@ static void test_sec03_info_identity_acl(void) {
     expect_eq("rptr: board", t_resp, n, "promicro");
 
     n = rptr_cmd("mcrs");
-    expect_pfx("rptr: mcrs", t_resp, n, "> MCRS v3");
+    expect_pfx("rptr: mcrs", t_resp, n, "> MCEP v4");
+    n = rptr_cmd("mcep");
+    expect_pfx("rptr: mcep", t_resp, n, "> MCEP v4");
+    n = rptr_cmd("mcep features");
+    expect_has("rptr: mcep features", t_resp, n, "ota:1");
 
     n = rptr_cmd("power");
     expect_has("rptr: power", t_resp, n, "batt:");
@@ -1468,7 +1472,11 @@ static void test_sec16_companion_cli(void) {
     n = comp_cmd("board");
     expect_known("comp: board", t_resp, n, "board");
     n = comp_cmd("mcrs");
-    expect_pfx("comp: mcrs", t_resp, n, "> MCRS v3");
+    expect_pfx("comp: mcrs", t_resp, n, "> MCEP v4");
+    n = comp_cmd("mcep");
+    expect_pfx("comp: mcep", t_resp, n, "> MCEP v4");
+    n = comp_cmd("mcep features");
+    expect_has("comp: mcep features", t_resp, n, "peer_data:1");
     n = comp_cmd("sensor scan");
     expect_cond("comp: sensor scan (not bare OK)", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "scan reply");
     n = comp_cmd("log");

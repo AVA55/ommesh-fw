@@ -115,8 +115,8 @@ static void rptr_dispatch_frame(void) {
         return;
     }
 
-    if (cmd == MCRS_OPCODE) {
-        u32 n = mc_mcrs_handle_cmd(g_node, g_frm_in + 3, plen, g_frm_out + 3, 256u);
+    if (cmd == MCEP_OPCODE) {
+        u32 n = mc_mcep_handle_cmd(g_node, g_frm_in + 3, plen, g_frm_out + 3, 256u);
         if (n > 0) rptr_send_bin(g_frm_out + 3, n);
         return;
     }

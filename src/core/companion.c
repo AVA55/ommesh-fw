@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_frame.inc.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_alerts.h"
 
 u8 g_comp_cli_non_serial;
 
@@ -228,6 +229,10 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         put_cstr(w, k_cmp_fw);
     } else if (mc_str_eq(s, n, "board")) {
         put_cstr(w, k_cmp_mfr);
+    } else if (mc_str_eq(s, n, "mcep") || mc_str_eq(s, n, "mcrs")) {
+        w->pos += mc_cli_format_mcep(node, w->buf + w->pos, w->cap - w->pos);
+    } else if (mc_str_eq(s, n, "mcep features") || mc_str_eq(s, n, "get features")) {
+        w->pos += mc_cli_format_mcep_features(node, w->buf + w->pos, w->cap - w->pos);
     } else if (mc_str_eq(s, n, "sensor scan")) {
         put_cstr(w, "> no i2c sensors");
     } else if (mc_str_eq(s, n, "log")) {
@@ -251,8 +256,13 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
     } else if (mc_str_eq(s, n, "prefs save")) {
         PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
         u32 ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
+#ifdef MC_ALERT_FEATURE
+        u32 alert_dirty = mc_alert_store_is_pending();
+#else
+        u32 alert_dirty = 0u;
+#endif
         if (g_cli_prefs.prefs_dirty || g_comp_gps_dirty ||
-            g_comp_contacts_dirty || g_comp_channels_dirty || ps_dirty) {
+            g_comp_contacts_dirty || g_comp_channels_dirty || ps_dirty || alert_dirty) {
             g_comp_explicit_save_req = 1u;
             put_cstr(w, "OK - save requested");
         } else {
@@ -261,8 +271,13 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
     } else if (mc_str_eq(s, n, "get prefs.status")) {
         PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
         u32 ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
+#ifdef MC_ALERT_FEATURE
+        u32 alert_dirty = mc_alert_store_is_pending();
+#else
+        u32 alert_dirty = 0u;
+#endif
         put_cstr(w, (g_cli_prefs.prefs_dirty || g_comp_gps_dirty ||
-                    g_comp_contacts_dirty || g_comp_channels_dirty || ps_dirty) ? "> pending" : "> clean");
+                    g_comp_contacts_dirty || g_comp_channels_dirty || ps_dirty || alert_dirty) ? "> pending" : "> clean");
     } else if (mc_str_eq(s, n, "get rtpath")) {
         put_cstr(w, g_cli_prefs.rtpath ? "> on" : "> off");
     } else if ((pfx = mc_str_starts(s, n, "set rtpath ")) != 0u) {
@@ -379,6 +394,10 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         } else {
             put_cstr(w, "Error, must be 0,1, or 2");
         }
+#ifdef MC_ALERT_FEATURE
+    } else if (w->pos < w->cap && (r = mc_alert_cli_cmd(node, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
+        w->pos += r;
+#endif
     } else if (w->pos < w->cap && (r = mc_cli_radio_prefs(node, (g_comp_cli_non_serial == 0u) ? 1u : 0u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
     } else if (w->pos < w->cap && (r = mc_cli_wifi_mqtt_cmd(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
@@ -394,7 +413,9 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
     } else {
         put_cstr(w, "Unknown command");
     }
-    if (mc_str_starts(s, n, "set ") || mc_str_starts(s, n, "gps ")) {
+    if ((mc_str_starts(s, n, "set ") && !mc_str_starts(s, n, "set alert.") &&
+         !mc_str_starts(s, n, "set alert ")) ||
+        mc_str_starts(s, n, "gps ")) {
         const u8 *rb = w->buf + 1u;
         u32 rl = (w->pos > 1u) ? (w->pos - 1u) : 0u;
         if (rl >= 3u && rb[2] == '|') { rb += 3u; rl -= 3u; }
@@ -1463,15 +1484,15 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     case CMD_RUN_CLI_COMMAND:
         return handle_cli_cmd(node, in, plen, out_frame, &w);
 
-    case MCRS_OPCODE: {
+    case MCEP_OPCODE: {
         if (plen < 2u) return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
-        if (in[1] == MCRS_SUB_SEND_PEER_DATA) {
-            if (plen < 15u || plen > 15u + MCRS_MAX_PEER_DATA_LEN ||
+        if (in[1] == MCEP_SUB_SEND_PEER_DATA) {
+            if (plen < 15u || plen > 15u + MCEP_MAX_PEER_DATA_LEN ||
                 (in[13] | in[14]) == 0u) {
                 return finish_err(out_frame, &w, ERR_CODE_ILLEGAL_ARG);
             }
         }
-        u32 mlen = mc_mcrs_handle_cmd ? mc_mcrs_handle_cmd(node, in, plen, w.buf, w.cap) : 0u;
+        u32 mlen = mc_mcep_handle_cmd ? mc_mcep_handle_cmd(node, in, plen, w.buf, w.cap) : 0u;
         if (mlen == 0u) return finish_err(out_frame, &w, ERR_CODE_UNSUPPORTED_CMD);
         return wrap_frame(out_frame, mlen);
     }

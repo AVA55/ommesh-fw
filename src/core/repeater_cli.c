@@ -5,7 +5,7 @@
 #include "mc_core.h"
 
 extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 uptime_ms, u8 *resp, u32 cap) __attribute__((weak));
-extern u32  mc_mcrs_format_cli(NodeState *node, u8 *out, u32 cap) __attribute__((weak));
+/* Weak hook to mcep_ext */
 extern u32  mc_timeserve_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) __attribute__((weak));
 extern void mc_timesync_note_set(NodeState *node, u32 clock_state) __attribute__((weak));
 extern u32  mc_timesync_build_req(NodeState *node, Packet *pkt) __attribute__((weak));
@@ -401,13 +401,12 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
 
-    /* 10. mcrs */
-    if (mc_str_eq(cmd, cmd_len, "mcrs")) {
-        if (mc_mcrs_format_cli) {
-            u32 n = mc_mcrs_format_cli(node, resp, cap);
-            if (n != 0u) return n;
-        }
-        return mc_cli_format_mcrs(node, resp, cap);
+    /* 10. mcep / mcep features (alias: mcrs) */
+    if (mc_str_eq(cmd, cmd_len, "mcep features") || mc_str_eq(cmd, cmd_len, "get features")) {
+        return mc_cli_format_mcep_features(node, resp, cap);
+    }
+    if (mc_str_eq(cmd, cmd_len, "mcep") || mc_str_eq(cmd, cmd_len, "mcrs")) {
+        return mc_cli_format_mcep(node, resp, cap);
     }
 
     /* 11. allow.read.only, loop.detect, room, bootloader.ver, pwrmgt.*, buzzer */

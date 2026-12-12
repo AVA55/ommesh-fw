@@ -1,5 +1,5 @@
 /* ============================================================================
- * MeshCore Shared Freestanding C — MCRS v3 Extension Protocol & Core Guards
+ * MeshCore Shared Freestanding C — MCEP v4 Extension Protocol & Core Guards
  * Replaces arch/{arm,rv32,xtensa}/proto/mcrs_ext.S
  * ============================================================================ */
 
@@ -7,9 +7,9 @@
 #include "mc_core.h"
 #include "mc_alerts.h"
 
-#define MCRS_ERR_UNSUPPORTED    1u
-#define MCRS_ERR_NOT_FOUND      2u
-#define MCRS_ERR_ILLEGAL_ARG    6u
+#define MCEP_ERR_UNSUPPORTED    1u
+#define MCEP_ERR_NOT_FOUND      2u
+#define MCEP_ERR_ILLEGAL_ARG    6u
 #define ACL_MAX_SLOTS           32u
 #define ACL_MAX_PER_PAGE        21u
 #define DUTY_MIN_CREDIT_MS      100u
@@ -129,15 +129,15 @@ typedef struct {
 } AckTableSmall;
 
 _Static_assert(sizeof(AckTableSmall) == 520, "AckTableSmall must be 520 bytes");
-AckTableSmall g_mcrs_ack_table;
+AckTableSmall g_mcep_ack_table;
 
 void mc_ack_table_init(void *tbl_ptr) {
-    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcrs_ack_table;
+    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcep_ack_table;
     memset(t, 0, sizeof(*t));
 }
 
 void mc_ack_table_add(void *tbl_ptr, u32 ack, u32 now_ms, const u8 *peer_prefix6) {
-    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcrs_ack_table;
+    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcep_ack_table;
     u32 pidx = t->primary_head & (ACK_PRIMARY_SLOTS - 1u);
     AckEntrySmall *slot = &t->entries[pidx];
 
@@ -160,7 +160,7 @@ void mc_ack_table_add(void *tbl_ptr, u32 ack, u32 now_ms, const u8 *peer_prefix6
 }
 
 u32 mc_ack_table_touch(void *tbl_ptr, u32 ack, u32 now_ms) {
-    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcrs_ack_table;
+    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcep_ack_table;
     if (ack == 0u) return 0u;
     for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
         AckEntrySmall *e = &t->entries[i];
@@ -175,7 +175,7 @@ u32 mc_ack_table_touch(void *tbl_ptr, u32 ack, u32 now_ms) {
 #if defined(ARCH_ARM)
 u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
     (void)out_pfx6;
-    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcrs_ack_table;
+    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcep_ack_table;
     for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
         AckEntrySmall *e = &t->entries[i];
         if (e->used && e->ack == ack) {
@@ -188,7 +188,7 @@ u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
 }
 #else /* ARCH_XTENSA */
 u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
-    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcrs_ack_table;
+    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcep_ack_table;
     if (ack == 0) return 0;
     for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
         AckEntrySmall *e = &t->entries[i];
@@ -205,7 +205,7 @@ u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
 #endif
 
 u32 mc_ack_table_match_ex(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
-    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcrs_ack_table;
+    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcep_ack_table;
     if (ack == 0u) return 0u;
     for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
         AckEntrySmall *e = &t->entries[i];
@@ -234,7 +234,7 @@ static u32     g_pdq_head;
 static u32     g_pdq_count;
 static PdqSlot g_pdq_slots[PDQ_SLOTS];
 
-void mc_mcrs_queue_reset(void) {
+void mc_mcep_queue_reset(void) {
     g_pdq_head = 0;
     g_pdq_count = 0;
 }
@@ -242,7 +242,7 @@ void mc_mcrs_queue_reset(void) {
 static u32 pdq_enqueue(const u8 *frame, u32 len) {
     if (!frame || len == 0 || len > COMP_MAX_FRAME_SIZE) return 0;
 #if defined(ARCH_XTENSA)
-    if (frame[0] != MCRS_OPCODE) return 0;
+    if (frame[0] != MCEP_OPCODE) return 0;
 #endif
     if (g_pdq_count >= PDQ_SLOTS) {
         g_pdq_head = (g_pdq_head + 1u) & (PDQ_SLOTS - 1u);
@@ -255,11 +255,11 @@ static u32 pdq_enqueue(const u8 *frame, u32 len) {
     return 1;
 }
 
-u32 mc_mcrs_push_peer_data(const u8 *frame, u32 len) {
+u32 mc_mcep_push_peer_data(const u8 *frame, u32 len) {
     return pdq_enqueue(frame, len);
 }
 
-u32 mc_mcrs_queue_peer_data(const u8 *frame, u32 len) {
+u32 mc_mcep_queue_peer_data(const u8 *frame, u32 len) {
     return pdq_enqueue(frame, len);
 }
 
@@ -268,18 +268,18 @@ typedef struct {
     u8 pub6[6];
     u8 perm;
     u8 _pad;
-} McrsAclEntry;
+} McepAclEntry;
 
-u32 g_mcrs_acl_count;
-static McrsAclEntry g_mcrs_acl_entries[ACL_MAX_SLOTS];
+u32 g_mcep_acl_count;
+static McepAclEntry g_mcep_acl_entries[ACL_MAX_SLOTS];
 
 static void acl_clear_impl(void) {
-    g_mcrs_acl_count = 0;
+    g_mcep_acl_count = 0;
 }
 
 static u32 acl_add_impl(const u8 *pub6, u8 perm) {
-    if (g_mcrs_acl_count >= ACL_MAX_SLOTS) return 0;
-    McrsAclEntry *e = &g_mcrs_acl_entries[g_mcrs_acl_count++];
+    if (g_mcep_acl_count >= ACL_MAX_SLOTS) return 0;
+    McepAclEntry *e = &g_mcep_acl_entries[g_mcep_acl_count++];
     memcpy(e->pub6, pub6, 6);
     e->perm = perm;
     e->_pad = 0;
@@ -290,37 +290,37 @@ static u32 acl_add_impl(const u8 *pub6, u8 perm) {
 void mc_acl_clear(void) { acl_clear_impl(); }
 u32  mc_acl_add(const u8 *pub6, u8 perm) { return acl_add_impl(pub6, perm); }
 #else
-void mc_mcrs_acl_clear(void) { acl_clear_impl(); }
-u32  mc_mcrs_acl_add(const u8 *pub6, u8 perm) { return acl_add_impl(pub6, perm); }
+void mc_mcep_acl_clear(void) { acl_clear_impl(); }
+u32  mc_mcep_acl_add(const u8 *pub6, u8 perm) { return acl_add_impl(pub6, perm); }
 u32  mc_acl_add(const u8 *pub6, u8 perm) { return acl_add_impl(pub6, perm); }
 #endif
 #endif
 
 /* Exported last encrypted datagram buffers */
 #if defined(ARCH_ARM)
-u32 g_mcrs_last_tx_len;
-u8  g_mcrs_last_tx_buf[192];
-#define LAST_DGRAM_BUF g_mcrs_last_tx_buf
-#define LAST_DGRAM_LEN g_mcrs_last_tx_len
+u32 g_mcep_last_tx_len;
+u8  g_mcep_last_tx_buf[192];
+#define LAST_DGRAM_BUF g_mcep_last_tx_buf
+#define LAST_DGRAM_LEN g_mcep_last_tx_len
 #elif defined(ARCH_RV32)
-u32 mc_mcrs_last_dgram_len;
-u8  mc_mcrs_last_dgram[192];
-#define LAST_DGRAM_BUF mc_mcrs_last_dgram
-#define LAST_DGRAM_LEN mc_mcrs_last_dgram_len
+u32 mc_mcep_last_dgram_len;
+u8  mc_mcep_last_dgram[192];
+#define LAST_DGRAM_BUF mc_mcep_last_dgram
+#define LAST_DGRAM_LEN mc_mcep_last_dgram_len
 #else
-u32 g_mcrs_last_dgram_len;
-u8  g_mcrs_last_dgram[192];
-#define LAST_DGRAM_BUF g_mcrs_last_dgram
-#define LAST_DGRAM_LEN g_mcrs_last_dgram_len
+u32 g_mcep_last_dgram_len;
+u8  g_mcep_last_dgram[192];
+#define LAST_DGRAM_BUF g_mcep_last_dgram
+#define LAST_DGRAM_LEN g_mcep_last_dgram_len
 #endif
 
 /* ============================================================================
- * 3. MCRS v3 Command Dispatcher (0x70)
+ * 3. MCEP v4 Command Dispatcher (0x70)
  * ============================================================================ */
 
-static const char k_mcrs_ver[] = OMMESH_FW_VER;
+static const char k_mcep_ver[] = OMMESH_FW_VER;
 
-static u8 mcrs_resolve_board(const NodeState *node) {
+static u8 mcep_resolve_board(const NodeState *node) {
     u8 bid = node ? node->board_id : 0u;
 #if defined(ARCH_ARM)
     if (bid == 0) {
@@ -328,15 +328,15 @@ static u8 mcrs_resolve_board(const NodeState *node) {
         if (bc) bid = bc[0];
     }
     switch (bid) {
-        case BOARD_TECHO:      return MCRS_BOARD_T_ECHO;
-        case BOARD_T114:       return MCRS_BOARD_HELTEC_T114;
-        case BOARD_T096:       return MCRS_BOARD_HELTEC_T096;
-        case BOARD_MESHPOCKET: return MCRS_BOARD_HELTEC_MESH_POCKET;
+        case BOARD_TECHO:      return MCEP_BOARD_T_ECHO;
+        case BOARD_T114:       return MCEP_BOARD_HELTEC_T114;
+        case BOARD_T096:       return MCEP_BOARD_HELTEC_T096;
+        case BOARD_MESHPOCKET: return MCEP_BOARD_HELTEC_MESH_POCKET;
         case BOARD_PROMICRO:
-        default:               return MCRS_BOARD_PROMICRO;
+        default:               return MCEP_BOARD_PROMICRO;
     }
 #elif defined(ARCH_RV32)
-    if (bid == 0 || bid == BOARD_XIAO_C6) return MCRS_BOARD_XIAO_C6;
+    if (bid == 0 || bid == BOARD_XIAO_C6) return MCEP_BOARD_XIAO_C6;
     return bid;
 #else /* ARCH_XTENSA */
     if (bid == 0) {
@@ -345,170 +345,216 @@ static u8 mcrs_resolve_board(const NodeState *node) {
     }
     switch (bid) {
         case 0:
-        case BOARD_HELTEC_V4:    return MCRS_BOARD_HELTEC_V4;
-        case BOARD_HELTEC_V3:    return MCRS_BOARD_HELTEC_V3;
-        case BOARD_HELTEC_PAPER: return MCRS_BOARD_HELTEC_PAPER;
-        case BOARD_T3S3:         return MCRS_BOARD_T3S3;
+        case BOARD_HELTEC_V4:    return MCEP_BOARD_HELTEC_V4;
+        case BOARD_HELTEC_V3:    return MCEP_BOARD_HELTEC_V3;
+        case BOARD_HELTEC_PAPER: return MCEP_BOARD_HELTEC_PAPER;
+        case BOARD_T3S3:         return MCEP_BOARD_T3S3;
         default:                 return bid;
     }
 #endif
 }
 
+static u32 mcep_push_feat(u8 *dst, u32 cnt, u32 max_cnt, u8 id, u8 ver) {
+    if (cnt >= max_cnt) return cnt;
+    dst[cnt * 2u]      = id;
+    dst[cnt * 2u + 1u] = ver;
+    return cnt + 1u;
+}
+
+static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_role,
+                               u8 *dst, u32 max_cnt) {
+    u32 n = 0u;
+#if defined(ARCH_ARM)
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SCREEN, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_LED, 1u);
+    if (wire_board == MCEP_BOARD_T_ECHO || wire_board == MCEP_BOARD_HELTEC_T114) {
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_GPS, 1u);
+    }
+    if (wire_board == MCEP_BOARD_HELTEC_T096) {
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_FEM_LNA, 1u);
+    }
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ADC_MULT, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_OTA, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROLLBACK, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_TIMESYNC, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SENSORS, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_POWERSAVE, 1u);
+    if (wire_role == MCEP_ROLE_COMPANION) {
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_PEER_DATA, 1u);
 #ifdef MC_ALERT_FEATURE
-static u32 mcrs_alert_caps(u8 wire_board) {
-    if (wire_board != MC_ALERT_WIRE_BOARD) return 0u;
-    u32 c = MCRS_CAP_ALERTS;
+        if (wire_board == MC_ALERT_WIRE_BOARD) {
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERTS, 1u);
+#if MC_ALERT_HAS_PIEZO
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_PIEZO, 1u);
+#endif
 #ifdef MC_ALERT_EXT_LED
-    c |= MCRS_CAP_ALERTS_EXT_LED;
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_EXT_LED, 1u);
 #endif
 #if MC_ALERT_HAS_PIEZO
-    c |= MCRS_CAP_ALERT_TINY | MCRS_CAP_ALERT_FOCUS | MCRS_CAP_ALERT_REMINDER;
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_FOCUS, 1u);
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_REMINDER, 1u);
 #endif
-    return c;
-}
-#endif
-
-static u32 mcrs_compute_caps(const NodeState *node, u8 wire_board, u8 wire_role) {
-#if defined(ARCH_ARM)
-    u32 caps = MCRS_CAP_SCREEN | MCRS_CAP_LED | MCRS_CAP_ADC_MULT | MCRS_CAP_SENSORS |
-               MCRS_CAP_TIMESYNC | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_POWERSAVING;
-    if (wire_board == MCRS_BOARD_T_ECHO || wire_board == MCRS_BOARD_HELTEC_T114) {
-        caps |= MCRS_CAP_GPS;
-    }
-    if (wire_board == MCRS_BOARD_HELTEC_T096) {
-        caps |= MCRS_CAP_FEM_LNA;
-    }
-    if (wire_role == MCRS_ROLE_COMPANION) {
-        caps |= MCRS_CAP_PEER_DATA;
-#ifdef MC_ALERT_FEATURE
-        caps |= mcrs_alert_caps(wire_board);
+        }
 #endif
     } else {
-        caps |= MCRS_CAP_ACL_PAGES | MCRS_CAP_BLE_OTA;
         if (node && ((node->flags & 0x0004u) || node->role == MC_ADV_TYPE_ROOM)) {
-            caps |= MCRS_CAP_ROOM;
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROOM, 1u);
         }
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_BLE_OTA, 1u);
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ACL_PAGES, 1u);
     }
-    return caps;
 #elif defined(ARCH_RV32)
-    if (wire_role == MCRS_ROLE_COMPANION) {
-        u32 caps = MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK |
-                   MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_POWERSAVING | MCRS_CAP_PEER_DATA;
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_LED, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_WIFI, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_OTA, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROLLBACK, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_TIMESYNC, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SENSORS, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_POWERSAVE, 1u);
+    if (wire_role == MCEP_ROLE_COMPANION) {
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_PEER_DATA, 1u);
 #ifdef MC_ALERT_FEATURE
-        caps |= mcrs_alert_caps(wire_board);
+        if (wire_board == MC_ALERT_WIRE_BOARD) {
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERTS, 1u);
+#if MC_ALERT_HAS_PIEZO
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_PIEZO, 1u);
+#endif
+#ifdef MC_ALERT_EXT_LED
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_EXT_LED, 1u);
+#endif
+#if MC_ALERT_HAS_PIEZO
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_FOCUS, 1u);
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_REMINDER, 1u);
+#endif
+        }
 #else
         (void)wire_board;
 #endif
-        return caps;
+    } else {
+        (void)wire_board;
+        if (node && ((node->flags & 0x0004u) || node->role == MC_ADV_TYPE_ROOM)) {
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROOM, 1u);
+        }
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_BLE_OTA, 1u);
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_WIFI_OTA, 1u);
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_MQTT, 1u);
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ACL_PAGES, 1u);
     }
-    (void)wire_board;
-    u32 caps = MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK |
-               MCRS_CAP_TIMESYNC | MCRS_CAP_SENSORS | MCRS_CAP_BLE_OTA | MCRS_CAP_WIFI_OTA |
-               MCRS_CAP_POWERSAVING | MCRS_CAP_MQTT | MCRS_CAP_ACL_PAGES;
-    if (node && ((node->flags & 0x0004u) || node->role == MC_ADV_TYPE_ROOM)) {
-        caps |= MCRS_CAP_ROOM;
-    }
-    return caps;
 #else /* ARCH_XTENSA */
-    u32 caps = MCRS_CAP_SCREEN | MCRS_CAP_LED | MCRS_CAP_WIFI | MCRS_CAP_ADC_MULT |
-               MCRS_CAP_SENSORS | MCRS_CAP_OTA | MCRS_CAP_ROLLBACK | MCRS_CAP_TIMESYNC |
-               MCRS_CAP_POWERSAVING;
-    if (wire_board == MCRS_BOARD_HELTEC_V4) {
-        caps |= MCRS_CAP_FEM_LNA;
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SCREEN, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_LED, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_WIFI, 1u);
+    if (wire_board == MCEP_BOARD_HELTEC_V4) {
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_FEM_LNA, 1u);
     }
-    if (wire_role == MCRS_ROLE_COMPANION) {
-        caps |= MCRS_CAP_PEER_DATA;
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ADC_MULT, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_OTA, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROLLBACK, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_TIMESYNC, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SENSORS, 1u);
+    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_POWERSAVE, 1u);
+    if (wire_role == MCEP_ROLE_COMPANION) {
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_PEER_DATA, 1u);
 #ifdef MC_ALERT_FEATURE
-        caps |= mcrs_alert_caps(wire_board);
+        if (wire_board == MC_ALERT_WIRE_BOARD) {
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERTS, 1u);
+#if MC_ALERT_HAS_PIEZO
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_PIEZO, 1u);
+#endif
+#ifdef MC_ALERT_EXT_LED
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_EXT_LED, 1u);
+#endif
+#if MC_ALERT_HAS_PIEZO
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_FOCUS, 1u);
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_REMINDER, 1u);
+#endif
+        }
 #endif
     } else {
-        caps |= MCRS_CAP_ACL_PAGES | MCRS_CAP_MQTT | MCRS_CAP_WIFI_OTA | MCRS_CAP_BLE_OTA;
         if (node && ((node->flags & 0x0004u) || node->role == MC_ADV_TYPE_ROOM)) {
-            caps |= MCRS_CAP_ROOM;
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROOM, 1u);
         }
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_BLE_OTA, 1u);
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_WIFI_OTA, 1u);
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_MQTT, 1u);
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ACL_PAGES, 1u);
     }
-    return caps;
 #endif
+    return n;
 }
 
-u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
+u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
     if (!in || !out || out_cap < 2u) return 0;
     if (in_len < 2u) {
-        out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_ILLEGAL_ARG;
+        out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
         return 2;
     }
-    if (in[0] != MCRS_OPCODE) {
+    if (in[0] != MCEP_OPCODE) {
 #if defined(ARCH_RV32)
         return 0;
 #elif defined(ARCH_XTENSA)
-        out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_ILLEGAL_ARG;
+        out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
         return 2;
 #else
-        out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_UNSUPPORTED;
+        out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_UNSUPPORTED;
         return 2;
 #endif
     }
 
     u8 sub = in[1];
 
-    /* --- 0x70 0x00 SUB_INFO (25B) --- */
-    if (sub == MCRS_SUB_INFO) {
-        if (out_cap < 25u) {
+    /* --- 0x70 0x00 SUB_INFO (MCEP v4: versioned feature list, no legacy u32 caps) --- */
+    if (sub == MCEP_SUB_INFO) {
+        u32 vlen = (u32)(sizeof(k_mcep_ver) - 1u);
+        if (vlen > MCFW_VERSION_MAX) vlen = MCFW_VERSION_MAX;
+        u32 base = 10u + vlen + 1u; /* hdr(10) + ver(L) + feat_count(1) */
+        if (out_cap < base) {
 #if defined(ARCH_RV32)
-            out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_ILLEGAL_ARG;
+            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
             return 2;
 #else
             return 0;
 #endif
         }
-        u8 wb = mcrs_resolve_board(node);
-        u8 wr = (node && node->role == MC_ADV_TYPE_CHAT) ? MCRS_ROLE_COMPANION : MCRS_ROLE_REPEATER;
-        u32 caps = mcrs_compute_caps(node, wb, wr);
+        u8 wb = mcep_resolve_board(node);
+        u8 wr = (node && node->role == MC_ADV_TYPE_CHAT) ? MCEP_ROLE_COMPANION : MCEP_ROLE_REPEATER;
+        u32 max_feats = (out_cap - base) >> 1;
+        if (max_feats > 64u) max_feats = 64u;
+        u32 fcnt = mcep_build_features(node, wb, wr, out + base, max_feats);
 
-        out[0] = MCRS_OPCODE;
-        out[1] = MCRS_SUB_INFO;
-        out[2] = MCRS_VERSION;
+        out[0] = MCEP_OPCODE;
+        out[1] = MCEP_SUB_INFO;
+        out[2] = MCEP_VERSION;
         out[3] = wb;
         out[4] = wr;
 #ifndef MCFW_COUNTER
 #define MCFW_COUNTER 0u
 #endif
         mc_wr_le32(out + 5, (u32)(MCFW_COUNTER));
-        mc_wr_le32(out + 9, caps);
-        out[13] = 11u;
-        memcpy(out + 14, k_mcrs_ver, 11u);
-        return 25u;
+        out[9] = (u8)vlen;
+        memcpy(out + 10, k_mcep_ver, vlen);
+        out[10u + vlen] = (u8)fcnt;
+        return base + fcnt * 2u;
     }
 
-#ifdef MC_ALERT_FEATURE
-    if (sub == MCRS_SUB_ALERTS && node && node->role == MC_ADV_TYPE_CHAT &&
-        mcrs_resolve_board(node) == MC_ALERT_WIRE_BOARD)
-        return mc_alert_command(node, in, in_len, out, out_cap);
-#if MC_ALERT_HAS_PIEZO
-    if (sub == MCRS_SUB_ALERT_REMINDER && node && node->role == MC_ADV_TYPE_CHAT &&
-        mcrs_resolve_board(node) == MC_ALERT_WIRE_BOARD)
-        return mc_alert_repeat_command(in, in_len, out, out_cap);
-#endif
-#endif
-
     /* --- 0x70 0x01 SUB_SEND_PEER_DATA --- */
-    if (sub == MCRS_SUB_SEND_PEER_DATA) {
+    if (sub == MCEP_SUB_SEND_PEER_DATA) {
         if (in_len < 15u) {
-            out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_ILLEGAL_ARG;
+            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
             return 2;
         }
         if (out_cap < 11u) return 0;
         u32 pay_len = in_len - 15u;
-        if (pay_len > MCRS_MAX_PEER_DATA_LEN) {
-            out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_ILLEGAL_ARG;
+        if (pay_len > MCEP_MAX_PEER_DATA_LEN) {
+            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
             return 2;
         }
         if ((in[13] | in[14]) == 0) {
-            out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_ILLEGAL_ARG;
+            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
             return 2;
         }
         if (!node) {
-            out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_NOT_FOUND;
+            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_NOT_FOUND;
             return 2;
         }
 
@@ -550,7 +596,7 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
             }
         }
         if (!found) {
-            out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_NOT_FOUND;
+            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_NOT_FOUND;
             return 2;
         }
         McCompTxQueue *txq = (McCompTxQueue *)mc_weak_ptr((void *)&g_comp_txq);
@@ -634,8 +680,8 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
             node->flags |= NODE_FLAG_TX_PENDING;
         }
 
-        out[0] = MCRS_OPCODE;
-        out[1] = MCRS_SUB_SEND_PEER_DATA;
+        out[0] = MCEP_OPCODE;
+        out[1] = MCEP_SUB_SEND_PEER_DATA;
         out[2] = sent_flag;
         memcpy(out + 3, digest, 4);
         mc_wr_le32(out + 7, 4000u);
@@ -643,16 +689,16 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
     }
 
     /* --- 0x70 0x02 SUB_SYNC_PEER_DATA --- */
-    if (sub == MCRS_SUB_SYNC_PEER_DATA) {
+    if (sub == MCEP_SUB_SYNC_PEER_DATA) {
         if (g_pdq_count == 0) {
-            out[0] = MCRS_OPCODE;
-            out[1] = MCRS_SUB_SYNC_PEER_DATA;
+            out[0] = MCEP_OPCODE;
+            out[1] = MCEP_SUB_SYNC_PEER_DATA;
             return 2u;
         }
         PdqSlot *s = &g_pdq_slots[g_pdq_head];
         if (s->len > out_cap) {
 #if defined(ARCH_RV32)
-            out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_ILLEGAL_ARG;
+            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
             return 2u;
 #else
             return 0;
@@ -666,10 +712,10 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
     }
 
     /* --- 0x70 0x04 SUB_ACL_PAGE (#31) --- */
-    if (sub == MCRS_SUB_ACL_PAGE) {
+    if (sub == MCEP_SUB_ACL_PAGE) {
         if (out_cap < 4u) {
 #if defined(ARCH_RV32)
-            out[0] = RESP_CODE_ERR; out[1] = MCRS_ERR_ILLEGAL_ARG;
+            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
             return 2u;
 #else
             return 0;
@@ -695,16 +741,16 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
             }
             total++;
         }
-        out[0] = MCRS_OPCODE;
-        out[1] = MCRS_SUB_ACL_PAGE;
+        out[0] = MCEP_OPCODE;
+        out[1] = MCEP_SUB_ACL_PAGE;
         out[2] = (u8)total;
         out[3] = (u8)ret;
         return 4u + ret * 7u;
 #else
         if (cap_rows > ACL_MAX_PER_PAGE) cap_rows = ACL_MAX_PER_PAGE;
-        u32 total = g_mcrs_acl_count;
-        out[0] = MCRS_OPCODE;
-        out[1] = MCRS_SUB_ACL_PAGE;
+        u32 total = g_mcep_acl_count;
+        out[0] = MCEP_OPCODE;
+        out[1] = MCEP_SUB_ACL_PAGE;
         out[2] = (u8)total;
         if (offset >= total) {
             out[3] = 0;
@@ -714,7 +760,7 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         if (ret > cap_rows) ret = cap_rows;
         out[3] = (u8)ret;
         for (u32 i = 0; i < ret; i++) {
-            const McrsAclEntry *e = &g_mcrs_acl_entries[offset + i];
+            const McepAclEntry *e = &g_mcep_acl_entries[offset + i];
             memcpy(out + 4u + i * 7u, e->pub6, 6);
             out[4u + i * 7u + 6u] = e->perm;
         }
@@ -723,7 +769,7 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
     }
 
     /* --- 0x70 0x05 SUB_SCREEN (remote UI state & live framebuffer dump) --- */
-    if (sub == MCRS_SUB_SCREEN) {
+    if (sub == MCEP_SUB_SCREEN) {
         u32 (*scr_fn)(const NodeState *, const u8 *, u32, u8 *, u32) =
             (u32 (*)(const NodeState *, const u8 *, u32, u8 *, u32))mc_weak_ptr((void *)mc_ui_handle_screen_bin);
         if (scr_fn) {
@@ -731,12 +777,12 @@ u32 mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
             if (n > 0u) return n;
         }
         out[0] = RESP_CODE_ERR;
-        out[1] = MCRS_ERR_UNSUPPORTED;
+        out[1] = MCEP_ERR_UNSUPPORTED;
         return 2u;
     }
 
     out[0] = RESP_CODE_ERR;
-    out[1] = MCRS_ERR_UNSUPPORTED;
+    out[1] = MCEP_ERR_UNSUPPORTED;
     return 2u;
 }
 
@@ -848,7 +894,7 @@ u32 mc_flood_guard_check(void *fg_ptr, u32 mode, u32 now_ms, const u8 *arg1, u32
 u32 mc_flood_guard_peer_is_seen(void *fg_ptr, const u8 *sender6, u32 ts, u32 app_id,
                                 const u8 *payload, u32 pay_len) {
     FloodGuardArm *fg = (FloodGuardArm *)fg_ptr;
-    if (!fg || !sender6 || pay_len > MCRS_MAX_PEER_DATA_LEN) return 0u;
+    if (!fg || !sender6 || pay_len > MCEP_MAX_PEER_DATA_LEN) return 0u;
     u8 digest[32];
     FgDedupEntry cand;
     mc_sha256(payload, pay_len, digest);
@@ -868,7 +914,7 @@ u32 mc_flood_guard_peer_is_seen(void *fg_ptr, const u8 *sender6, u32 ts, u32 app
 void mc_flood_guard_peer_mark_seen(void *fg_ptr, const u8 *sender6, u32 ts, u32 app_id,
                                    const u8 *payload, u32 pay_len) {
     FloodGuardArm *fg = (FloodGuardArm *)fg_ptr;
-    if (!fg || !sender6 || pay_len > MCRS_MAX_PEER_DATA_LEN) return;
+    if (!fg || !sender6 || pay_len > MCEP_MAX_PEER_DATA_LEN) return;
     u8 digest[32];
     FgDedupEntry cand;
     mc_sha256(payload, pay_len, digest);
@@ -888,7 +934,7 @@ void mc_flood_guard_peer_mark_seen(void *fg_ptr, const u8 *sender6, u32 ts, u32 
 u32 mc_flood_guard_peer_data(void *fg, const u8 *sender6, u32 ts, u32 app_id,
                              const u8 *payload, u32 pay_len) {
     u8 tmp[168];
-    if (pay_len > MCRS_MAX_PEER_DATA_LEN) return 0;
+    if (pay_len > MCEP_MAX_PEER_DATA_LEN) return 0;
     memcpy(tmp + 0, sender6, 6);
     mc_wr_le32(tmp + 6, ts);
     mc_wr_le16(tmp + 10, (u16)app_id);
@@ -1231,53 +1277,3 @@ u32 mc_dutycycle_allow(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 factor) {
     d->balance_ms -= (i32)airtime_ms;
     return 0;
 }
-
-#if defined(ARCH_ARM)
-u32 mc_mcrs_format_cli(NodeState *node, u8 *out, u32 cap) {
-    static const char hex[] = "0123456789abcdef";
-    u8 cmd[2] = { MCRS_OPCODE, MCRS_SUB_INFO };
-    u8 info[40];
-    if (!out || cap < 16u) return 0;
-    u32 n = mc_mcrs_handle_cmd(node, cmd, 2u, info, sizeof(info));
-    if (n < 14u) return 0;
-
-    u32 pos = 0;
-    const char *pfx = "> MCRS v3 (";
-    while (*pfx && pos < cap) out[pos++] = (u8)*pfx++;
-
-    u32 vlen = info[13];
-    if (vlen > 24u) vlen = 24u;
-    for (u32 i = 0; i < vlen && pos < cap; i++) out[pos++] = info[14u + i];
-
-    const char *sep = ", ";
-    while (*sep && pos < cap) out[pos++] = (u8)*sep++;
-
-    const char *bname = "promicro";
-    switch (info[3]) {
-        case MCRS_BOARD_T_ECHO:             bname = "t-echo"; break;
-        case MCRS_BOARD_HELTEC_T114:        bname = "t114"; break;
-        case MCRS_BOARD_HELTEC_T096:        bname = "t096"; break;
-        case MCRS_BOARD_HELTEC_MESH_POCKET: bname = "mesh-pocket"; break;
-        default: break;
-    }
-    while (*bname && pos < cap) out[pos++] = (u8)*bname++;
-
-    const char *rname = (info[4] == MCRS_ROLE_COMPANION) ? "/companion" : "/repeater";
-    while (*rname && pos < cap) out[pos++] = (u8)*rname++;
-
-    const char *cs = ", caps 0x";
-    while (*cs && pos < cap) out[pos++] = (u8)*cs++;
-
-    u32 caps = mc_rd_le32(info + 9);
-    u32 started = 0;
-    for (i32 sh = 28; sh >= 0; sh -= 4) {
-        u32 nib = (caps >> sh) & 0xFu;
-        if (started || nib || sh == 0) {
-            started = 1;
-            if (pos < cap) out[pos++] = (u8)hex[nib];
-        }
-    }
-    if (pos < cap) out[pos++] = ')';
-    return pos;
-}
-#endif

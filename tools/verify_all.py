@@ -179,7 +179,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
         arch_suites = [
             ("crypto", f"{arch}-crypto", arch, [*crypto, *crt, "tests/test_crypto.c"]),
             ("protocol", f"{arch}-protocol", arch, [
-                *crypto, *core, _rel_mod(arch, "proto", "mcrs_ext"), radio,
+                *crypto, *core, _rel_mod(arch, "proto", "mcep_ext"), radio,
                 *crt, "tests/mock_hal.c", "tests/test_protocol.c",
             ]),
             ("ota", f"{arch}-ota", arch, [*crypto, *xt_div, *ota, *crt, "tests/test_ota.c"]),
@@ -207,7 +207,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ]),
             ("sensors", f"{arch}-sensors", arch, [
                 *crypto, *core,
-                _rel_mod(arch, "proto", "mcrs_ext"),
+                _rel_mod(arch, "proto", "mcep_ext"),
                 _rel_mod(arch, "proto", "lpp_sensors"),
                 _rel_mod(arch, "proto", "storage_fs"),
                 _rel_mod(arch, "hal", "i2c_sensors"),
@@ -369,7 +369,7 @@ REQUIRED_LIVE_SYMBOLS = (
     "mc_p256_ecdh",
     "mc_ble_handle_att",
     "mc_ble_handle_smp",
-    "mc_mcrs_handle_cmd",
+    "mc_mcep_handle_cmd",
     "mc_timesync_verify_token",
     "mc_gps_parse_nmea",
     "mc_ui_render",

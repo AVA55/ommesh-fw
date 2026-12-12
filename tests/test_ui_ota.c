@@ -268,7 +268,7 @@ int test_main(void) {
 
 #if defined(ARCH_XTENSA)
     /* MCRS screen META and native-band requests resolve the board_config ID. */
-    const u8 meta[] = { MCRS_OPCODE, MCRS_SUB_SCREEN, 0 };
+    const u8 meta[] = { MCEP_OPCODE, MCEP_SUB_SCREEN, 0 };
     const u8 boards[] = { BOARD_HELTEC_V3, BOARD_HELTEC_V4, BOARD_T3S3, BOARD_HELTEC_PAPER };
     for (u32 b = 0; b < sizeof(boards); b++) {
         u32 paper = boards[b] == BOARD_HELTEC_PAPER;
@@ -279,7 +279,7 @@ int test_main(void) {
         CHECK_EQ(rd_le16(t_fb2 + 12), paper ? 122u : 64u, "xt_screen_height");
     }
     t_node[NODE_OFF_BOARD_ID] = BOARD_HELTEC_PAPER;
-    const u8 last_row[] = { MCRS_OPCODE, MCRS_SUB_SCREEN, 1, 0xff, 121, 1, 0, 0, 40 };
+    const u8 last_row[] = { MCEP_OPCODE, MCEP_SUB_SCREEN, 1, 0xff, 121, 1, 0, 0, 40 };
     CHECK_EQ(mc_ui_handle_screen_bin(t_node, last_row, sizeof(last_row), t_fb2, sizeof(t_fb2)),
              8u + 32u, "paper_last_row_stride");
     CHECK(t_fb2[3] == 4u && t_fb2[4] == 121u && t_fb2[5] == 1u &&

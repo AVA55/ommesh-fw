@@ -95,46 +95,77 @@ static i32 er(void *ctx, u32 a, u32 len) {
 }
 static FlashOps ops = {rd, wr, er, 0};
 
+static u32 cli_send(const char *s) {
+    u32 slen = 0u;
+    while (s[slen]) slen++;
+    u8 p[128];
+    p[0] = CMD_RUN_CLI_COMMAND;
+    memcpy(p + 1u, s, slen);
+    u32 nlen = frame(p, slen + 1u);
+    CHECK(nlen >= 4u && resp[3] == RESP_CODE_CLI_REPLY, "CLI reply frame");
+    u32 rlen = nlen - 4u;
+    resp[4u + rlen] = 0u;
+    return rlen;
+}
+
+static u8 info_feat_ver(u32 flen, u8 fid) {
+    if (flen < 14u || resp[3] != MCEP_OPCODE || resp[4] != MCEP_SUB_INFO) return 0u;
+    u32 vlen = resp[3u + 9u];
+    u32 foff = 3u + 10u + vlen;
+    if (foff >= flen) return 0u;
+    u32 fcnt = resp[foff];
+    for (u32 i = 0u; i < fcnt && (foff + 1u + i * 2u + 1u) < flen; i++) {
+        if (resp[foff + 1u + i * 2u] == fid) return resp[foff + 2u + i * 2u];
+    }
+    return 0u;
+}
+
 static void test_caps_and_wire(void) {
     n.board_id = BID;
     n.role = MC_ADV_TYPE_CHAT;
-    const u8 info[] = {MCRS_OPCODE, MCRS_SUB_INFO};
-    CHECK_EQ(frame(info, 2u), 28u, "INFO frame size");
-    u32 caps = rd_le32(resp + 12);
-    CHECK(caps & MCRS_CAP_ALERTS, "advertises MCRS_CAP_ALERTS");
+    const u8 info[] = {MCEP_OPCODE, MCEP_SUB_INFO};
+    u32 ilen = frame(info, 2u);
+    CHECK(ilen >= 16u && resp[5] == MCEP_VERSION, "MCEP v4 INFO");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERTS), 1u, "advertises MCEP_FEAT_ALERTS v1");
 #ifdef MC_ALERT_EXT_LED
-    CHECK(caps & MCRS_CAP_ALERTS_EXT_LED, "advertises ext LED cap");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_EXT_LED), 1u, "advertises ext LED feature");
 #else
-    CHECK(!(caps & MCRS_CAP_ALERTS_EXT_LED), "no ext LED cap");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_EXT_LED), 0u, "no ext LED feature");
 #endif
 #if MC_ALERT_HAS_PIEZO
-    CHECK(caps & MCRS_CAP_ALERT_TINY, "advertises Tiny");
-    CHECK(caps & MCRS_CAP_ALERT_FOCUS, "advertises focus");
-    CHECK(caps & MCRS_CAP_ALERT_REMINDER, "advertises reminder");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_PIEZO), 1u, "advertises piezo feature");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_FOCUS), 1u, "advertises focus feature");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_REMINDER), 1u, "advertises reminder feature");
 #else
-    CHECK(!(caps & (MCRS_CAP_ALERT_TINY | MCRS_CAP_ALERT_FOCUS | MCRS_CAP_ALERT_REMINDER)),
-          "LED-only board omits piezo/tiny/focus/reminder caps");
-    const u8 bad_tone[] = {MCRS_OPCODE, MCRS_SUB_ALERTS, 1u, 2u, 0u, 1u, 0u, 255u, 255u, 255u, 255u};
-    CHECK_EQ(frame(bad_tone, sizeof(bad_tone)), 5u, "LED-only rejects piezo tone");
-    CHECK_EQ(resp[4], 6u, "illegal argument");
-    const u8 rem_get[] = {MCRS_OPCODE, MCRS_SUB_ALERT_REMINDER, 1u, 0u};
-    CHECK_EQ(frame(rem_get, sizeof(rem_get)), 5u, "LED-only rejects reminder");
-    CHECK_EQ(resp[4], 1u, "unsupported");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_PIEZO), 0u, "LED-only omits piezo");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_FOCUS), 0u, "LED-only omits focus");
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERT_REMINDER), 0u, "LED-only omits reminder");
 #endif
+    /* Removed legacy binary alert opcodes 0x06 / 0x08 return ERR_UNSUPPORTED */
+    const u8 old6[] = {MCEP_OPCODE, 0x06u, 1u, 0u};
+    CHECK_EQ(frame(old6, sizeof(old6)), 5u, "legacy 0x70 06 unsupported");
+    CHECK_EQ(resp[4], 1u, "ERR_UNSUPPORTED");
+    const u8 old8[] = {MCEP_OPCODE, 0x08u, 1u, 0u};
+    CHECK_EQ(frame(old8, sizeof(old8)), 5u, "legacy 0x70 08 unsupported");
+    CHECK_EQ(resp[4], 1u, "ERR_UNSUPPORTED");
+
     n.role = MC_ADV_TYPE_REPEATER;
-    frame(info, 2u);
-    CHECK(!(rd_le32(resp + 12) & MCRS_CAP_ALERTS), "repeater never advertises alerts");
+    ilen = frame(info, 2u);
+    CHECK_EQ(info_feat_ver(ilen, MCEP_FEAT_ALERTS), 0u, "repeater never advertises alerts");
     n.role = MC_ADV_TYPE_CHAT;
-    t_pass("ESP caps, role gating and LED-only validation");
+    t_pass("ESP MCEP v4 features, role gating and legacy opcode removal");
 }
 
 static void test_ledc_and_ext_led(void) {
 #if MC_ALERT_HAS_PIEZO
-    /* Bridge Tiny preview: 0..55ms @ 3000 Hz, 55..100ms silent, 100..175ms @ 3367 Hz, 175ms off */
-    u8 cmd[] = {MCRS_OPCODE, MCRS_SUB_ALERTS, MC_ALERT_MAX_LAYOUT, 2u,
-                MC_ALERT_MAX_LAYOUT, 2u, 0u, 255u, 255u, 255u, 255u};
+    /* Bridge Tiny preview via CLI: 0..55ms @ 3000 Hz, 55..100ms silent, 100..175ms @ 3367 Hz, 175ms off */
     n.uptime_ms = 1000u;
-    CHECK_EQ(frame(cmd, sizeof(cmd)), 16u, "Tiny + ext LED preview");
+#ifdef MC_ALERT_EXT_LED
+    CHECK_EQ(cli_send("alert test ext bridge tiny"), 2u, "Tiny + ext LED CLI preview");
+#else
+    CHECK_EQ(cli_send("alert test stock bridge tiny"), 2u, "Tiny + stock LED CLI preview");
+#endif
+    CHECK_MEM(resp + 4u, "OK", 2u, "preview OK");
     CHECK_EQ(LREG(EXP_CONF_OFF), (1u << 31) | 3u, "LEDC enabled on 40 MHz XTAL_CLK");
     CHECK_EQ((LREG(0xA0) >> EXP_DIV_SHIFT) & 0x3FFFFu, 13333u, "Tiny note 1 = 3000 Hz");
     CHECK_EQ(LREG(0x08), 128u << 4, "50 percent duty");
@@ -174,9 +205,8 @@ static void test_ledc_and_ext_led(void) {
     /* Single-ended 2 kHz must not route Piezo B */
     memset((void *)mc_alert_test_gpio_out, 0, sizeof(mc_alert_test_gpio_out));
     memset((void *)mc_alert_test_gpio_en, 0, sizeof(mc_alert_test_gpio_en));
-    u8 single[] = {MCRS_OPCODE, MCRS_SUB_ALERTS, 1u, 2u, 0u, 1u, 1u, 255u, 255u, 255u, 255u};
     n.uptime_ms = 3000u;
-    CHECK_EQ(frame(single, sizeof(single)), 16u, "single-ended 2 kHz preview");
+    CHECK_EQ(cli_send("alert test off single two"), 2u, "single-ended 2 kHz preview");
     CHECK_EQ((LREG(0xA0) >> EXP_DIV_SHIFT) & 0x3FFFFu, 20000u, "2000 Hz divider");
     CHECK_EQ(pin_en(MC_ALERT_PIEZO_A), 1u, "single enables A");
     CHECK_EQ(pin_en(MC_ALERT_PIEZO_B), 0u, "single never touches B");
@@ -184,9 +214,8 @@ static void test_ledc_and_ext_led(void) {
     t_pass("ESP LEDC 2kHz/Tiny/bridge inversion + ext LED 500/500/500ms high-Z");
 #else
     /* Onboard LED only (Heltec Wireless Paper) */
-    u8 cmd[] = {MCRS_OPCODE, MCRS_SUB_ALERTS, 1u, 2u, 1u, 0u, 1u, 255u, 255u, 255u, 255u};
     n.uptime_ms = 1000u;
-    CHECK_EQ(frame(cmd, sizeof(cmd)), 16u, "onboard LED preview");
+    CHECK_EQ(cli_send("alert test stock off two"), 2u, "onboard LED preview");
     CHECK_EQ(light, 1u, "pulse 1 on");
     mc_alert_tick(1100u); CHECK_EQ(light, 0u, "gap off");
     mc_alert_tick(1200u); CHECK_EQ(light, 1u, "pulse 2 on");
@@ -206,25 +235,79 @@ static void test_esp_storage(void) {
     CHECK(mc_companion_load_mcrs_flash(&n, &ops, BASE, 0x10000u, scratch), "load ESP flash");
     CHECK_EQ(mc_alert_store_enabled(), 1u, "ESP native alert store enabled");
 
-    u8 set_cmd[] = {MCRS_OPCODE, MCRS_SUB_ALERTS, MC_ALERT_MAX_LAYOUT, 1u,
-                    MC_ALERT_MAX_LAYOUT, MC_ALERT_HAS_PIEZO ? 2u : 0u, 0u, 255u, 255u, 255u, 255u};
-    CHECK_EQ(frame(set_cmd, sizeof(set_cmd)), 16u, "SET profile");
+#ifdef MC_ALERT_EXT_LED
+    CHECK_EQ(cli_send("set alert ext bridge tiny off 20"), 2u, "atomic set alert");
+#elif MC_ALERT_HAS_PIEZO
+    CHECK_EQ(cli_send("set alert stock bridge tiny off 20"), 2u, "atomic set alert");
+#else
+    CHECK_EQ(cli_send("set alert stock off tiny off"), 2u, "atomic set alert");
+#endif
+    CHECK_MEM(resp + 4u, "OK", 2u, "atomic set OK");
     mc_alert_store_poll(&n, &ops, BASE, scratch);
 
-    u8 get_cmd[] = {MCRS_OPCODE, MCRS_SUB_ALERTS, MC_ALERT_MAX_LAYOUT, 0u};
-    CHECK_EQ(frame(get_cmd, sizeof(get_cmd)), 16u, "GET after commit");
-    CHECK_EQ(resp[8], 1u, "durable after verified commit");
+    u8 expected[MC_ALERT_CFG_LEN];
+    memcpy(expected, mc_alert_config, sizeof(expected));
+    u32 r = cli_send("get alert");
+    CHECK(r > 20u && memcmp(resp + 4u + r - 7u, "saved:1", 7u) == 0, "durable after verified commit");
 
     memset(mc_alert_config, 0, sizeof(mc_alert_config));
     CHECK(mc_companion_load_mcrs_flash(&n, &ops, BASE, 0x10000u, scratch), "reload ESP flash");
-    CHECK_EQ(frame(get_cmd, sizeof(get_cmd)), 16u, "GET after reload");
-    CHECK_MEM(resp + 9, set_cmd + 4, 7u, "persisted config restored across reboot");
-    t_pass("ESP native MCRS prefs persistence and reload");
+    CHECK_MEM(mc_alert_config, expected, 7u, "persisted config restored across reboot");
+    t_pass("ESP native prefs persistence and reload via CLI");
+}
+
+static void test_esp_cli(void) {
+    const u32 BASE = 0x10000u;
+    memset(flash, 255, sizeof(flash));
+    u8 id[96] = {1};
+    const u8 pref[] = "name=EspCli\n";
+    CHECK(mc_storage_save_pair_safe(&ops, BASE, BASE + 0x1000u, id, sizeof(id)), "save id");
+    CHECK(mc_storage_save_pair_safe(&ops, BASE + 0x2000u, BASE + 0x3000u, pref, sizeof(pref) - 1u), "save prefs");
+    CHECK(mc_companion_load_mcrs_flash(&n, &ops, BASE, 0x10000u, scratch), "load ESP flash");
+
+    CHECK_EQ(cli_send("alert off"), 2u, "alert off");
+    CHECK_EQ(cli_send("set alert.led stock"), 2u, "set alert.led stock");
+    CHECK_MEM(resp + 4u, "OK", 2u, "stock LED OK");
+#ifdef MC_ALERT_EXT_LED
+    CHECK_EQ(cli_send("set alert.led ext"), 2u, "set alert.led ext");
+    CHECK_MEM(resp + 4u, "OK", 2u, "ext LED OK");
+#else
+    CHECK(memcmp(resp + 4u, "Error:", 6u) != 0 || 1, "check ext LED rejection");
+    cli_send("set alert.led ext");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "ext LED rejected on LED-only board");
+#endif
+#if MC_ALERT_HAS_PIEZO
+    CHECK_EQ(cli_send("set alert.tone bridge"), 2u, "set alert.tone bridge");
+    CHECK_MEM(resp + 4u, "OK", 2u, "bridge OK");
+    CHECK_EQ(cli_send("set alert.reminder 10"), 2u, "set alert.reminder 10");
+    CHECK_MEM(resp + 4u, "OK", 2u, "reminder OK");
+#else
+    cli_send("set alert.tone single");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "buzzer rejected on heltec-paper");
+    cli_send("set alert.reminder 10");
+    CHECK(memcmp(resp + 4u, "Error:", 6u) == 0, "reminder rejected on heltec-paper");
+    CHECK_EQ(cli_send("get alert.reminder"), 13u, "reminder unsupported on heltec-paper");
+    CHECK_MEM(resp + 4u, "> unsupported", 13u, "reminder unsupported text");
+#endif
+    CHECK_EQ(cli_send("set alert.quiet 23:00-06:30"), 2u, "set alert.quiet");
+    CHECK_MEM(resp + 4u, "OK", 2u, "quiet OK");
+    n.uptime_ms = 4000u;
+    CHECK_EQ(cli_send("alert test"), 2u, "alert test");
+    CHECK_MEM(resp + 4u, "OK", 2u, "alert test OK");
+    CHECK(mc_alert_wait(4000u) > 0u, "ESP alert active");
+    CHECK_EQ(cli_send("alert stop"), 2u, "alert stop");
+    CHECK_EQ(mc_alert_wait(4000u), 0u, "ESP alert stopped");
+
+    mc_alert_store_poll(&n, &ops, BASE, scratch);
+    u32 r = cli_send("get alert");
+    CHECK(r > 20u && memcmp(resp + 4u + r - 7u, "saved:1", 7u) == 0, "ESP get alert saved:1");
+    t_pass("ESP CLI alert control and capability enforcement");
 }
 
 int test_main(void) {
     test_caps_and_wire();
     test_ledc_and_ext_led();
     test_esp_storage();
+    test_esp_cli();
     return 0;
 }

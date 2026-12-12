@@ -786,7 +786,7 @@ static void comp_init_ota_policy(u8 board_id) {
     g_comp_ota_policy.owners    = g_comp_ota_owners;
     g_comp_ota_policy.owner_cnt = 0u;
     g_comp_ota_policy.board_id  = board_id;
-    g_comp_ota_policy.role_id   = MCRS_ROLE_COMPANION;
+    g_comp_ota_policy.role_id   = MCEP_ROLE_COMPANION;
     g_comp_ota_policy._pad      = 0u;
     g_comp_ota_policy.min_build = (u32)(MCFW_COUNTER);
 
@@ -1129,11 +1129,11 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     g_comp_ota_policy.owners    = g_comp_ota_owners;
     g_comp_ota_policy.owner_cnt = 0u;
 #if defined(ARCH_RV32)
-    g_comp_ota_policy.board_id  = MCRS_BOARD_XIAO_C6;
+    g_comp_ota_policy.board_id  = MCEP_BOARD_XIAO_C6;
 #else
     g_comp_ota_policy.board_id  = 0u;
 #endif
-    g_comp_ota_policy.role_id   = MCRS_ROLE_COMPANION;
+    g_comp_ota_policy.role_id   = MCEP_ROLE_COMPANION;
     g_comp_ota_policy._pad      = 0u;
     g_comp_ota_policy.min_build = (u32)(MCFW_COUNTER);
 
@@ -1547,7 +1547,7 @@ u32 mc_companion_find_pub_by_prefix6(const u8 *prefix6, u8 *out_pub32) {
 }
 
 /* Weak fallbacks when mcrs_ext / timesync are not linked (e.g. minimal QEMU suites) */
-__attribute__((weak)) u32  mc_mcrs_handle_cmd(NodeState *n, const u8 *i, u32 il, u8 *o, u32 oc) { (void)n; (void)i; (void)il; (void)o; (void)oc; return 0u; }
+__attribute__((weak)) u32  mc_mcep_handle_cmd(NodeState *n, const u8 *i, u32 il, u8 *o, u32 oc) { (void)n; (void)i; (void)il; (void)o; (void)oc; return 0u; }
 __attribute__((weak)) u32  mc_timesync_rx_packet(NodeState *n, const Packet *p) { (void)n; (void)p; return 0u; }
 __attribute__((weak)) u32  mc_timesync_build_req(NodeState *n, Packet *p) { (void)n; (void)p; return 0u; }
 __attribute__((weak)) void mc_timesync_note_set(NodeState *n, u32 s) { (void)n; (void)s; }
@@ -1556,7 +1556,7 @@ __attribute__((weak)) void mc_timesync_set_mode(u32 m) { (void)m; }
 __attribute__((weak)) u32  mc_timesync_get_clock_state(void) { return TIME_CLOCK_UNKNOWN; }
 __attribute__((weak)) void mc_timesync_set_key(const u8 *k) { (void)k; }
 __attribute__((weak)) void mc_timesync_learn_pub(const u8 *p, u8 t) { (void)p; (void)t; }
-__attribute__((weak)) u32  mc_mcrs_push_peer_data(const u8 *f, u32 l) { (void)f; (void)l; return 0u; }
+__attribute__((weak)) u32  mc_mcep_push_peer_data(const u8 *f, u32 l) { (void)f; (void)l; return 0u; }
 __attribute__((weak)) u32  mc_flood_guard_peer_data(void *fg, const u8 *p, u32 ts, u32 a, const u8 *d, u32 l) { (void)fg; (void)p; (void)ts; (void)a; (void)d; (void)l; return 0u; }
 __attribute__((weak)) u32  mc_flood_guard_peer_is_seen(void *fg, const u8 *p, u32 ts, u32 a, const u8 *d, u32 l) { (void)fg; (void)p; (void)ts; (void)a; (void)d; (void)l; return 0u; }
 __attribute__((weak)) void mc_flood_guard_peer_mark_seen(void *fg, const u8 *p, u32 ts, u32 a, const u8 *d, u32 l) { (void)fg; (void)p; (void)ts; (void)a; (void)d; (void)l; }

@@ -22,7 +22,7 @@ extern void hal_wifi_diag(u32 *out6)                   __attribute__((weak));
 extern void hal_delay_ms(u32 ms)                       __attribute__((weak));
 extern void hal_esp_ota_select_slot(u32 slot, u32 st)  __attribute__((weak));
 extern u32  mc_ota_dispatch_active(u8 req, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
-extern u32  mc_mcrs_handle_cmd(void *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
+extern u32  mc_mcep_handle_cmd(void *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
 extern void mc_timesync_note_set(void *node, u32 trust) __attribute__((weak));
 extern u32  mc_timesync_verify_token(const u8 *tok85, const u8 *server_pub32,
                                      const u8 *expected_nonce8_or_null, u64 *out_unix_ms) __attribute__((weak));
@@ -821,14 +821,14 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem) {
                         g_wifi_app_tx[2] = 0u;
                         wrt_tcp_tx(sock, g_wifi_app_tx, 85u);
                         replied = 1u;
-                    } else if (cmd == MCRS_OPCODE) {
-                        u32 (*mcrs_fn)(void *, const u8 *, u32, u8 *, u32) =
-                            (u32 (*)(void *, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_mcrs_handle_cmd);
+                    } else if (cmd == MCEP_OPCODE) {
+                        u32 (*mcep_fn)(void *, const u8 *, u32, u8 *, u32) =
+                            (u32 (*)(void *, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_mcep_handle_cmd);
                         NodeState *nd = g_wifi_node_ptr ? g_wifi_node_ptr
                                                         : (NodeState *)mc_weak_ptr(&g_node_state);
-                        if (mcrs_fn && nd && flen >= 2u
-                            && (g_wifi_comp_rx[4] == MCRS_SUB_INFO || g_wifi_comp_rx[4] == MCRS_SUB_SCREEN)) {
-                            u32 rlen = mcrs_fn(nd, g_wifi_comp_rx + 3u, flen, g_wifi_app_tx + 3u, 255u);
+                        if (mcep_fn && nd && flen >= 2u
+                            && (g_wifi_comp_rx[4] == MCEP_SUB_INFO || g_wifi_comp_rx[4] == MCEP_SUB_SCREEN)) {
+                            u32 rlen = mcep_fn(nd, g_wifi_comp_rx + 3u, flen, g_wifi_app_tx + 3u, 255u);
                             if (rlen > 0u) {
                                 g_wifi_app_tx[0] = COMP_FRAME_OUT;
                                 g_wifi_app_tx[1] = (u8)(rlen & 0xFFu);

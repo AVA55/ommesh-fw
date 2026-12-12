@@ -36,8 +36,8 @@ extern u8   g_ui_ota_src[24]   __attribute__((weak));
 
 extern u32  mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
 extern u32  mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt, Packet *out_reply, Packet *out_ack);
-extern u32  mc_mcrs_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
-extern void mc_mcrs_queue_reset(void);
+extern u32  mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+extern void mc_mcep_queue_reset(void);
 extern u32  mc_dutycycle_allow(void *d, u32 now_ms, u32 airtime_ms, u32 factor);
 extern u32  mc_pass_throttle_check(const NodeState *node, u32 now_ms, u32 is_fail);
 extern u32  mc_storage_save_pair_safe(const void *ops, u32 a0, u32 a1, const u8 *data, u32 len);
@@ -996,8 +996,8 @@ static void rep_dispatch_bin_frame(u32 plen, u32 now_ms) {
     }
 
     /* 3. MCRS v3 (0x70) */
-    if (op == MCRS_OPCODE) {
-        u32 n = mc_mcrs_handle_cmd(&g_node_state, body, plen, g_frm_out + 3, 256u);
+    if (op == MCEP_OPCODE) {
+        u32 n = mc_mcep_handle_cmd(&g_node_state, body, plen, g_frm_out + 3, 256u);
         rep_send_v14(g_frm_out, n);
         return;
     }
@@ -1111,8 +1111,8 @@ static u32 rep_poll_ble(u32 now_ms) {
 #if defined(ARCH_XTENSA)
             rep_refresh_ui(now_ms);
 #endif
-        } else if (op == MCRS_OPCODE) {
-            u32 rn = mc_mcrs_handle_cmd(&g_node_state, g_ble_rx_frame, n, g_ble_tx_frame, 256u);
+        } else if (op == MCEP_OPCODE) {
+            u32 rn = mc_mcep_handle_cmd(&g_node_state, g_ble_rx_frame, n, g_ble_tx_frame, 256u);
             if (rn > 0u) hal_ble_send_frame(g_ble_tx_frame, rn);
         } else {
             while (n > 0u && (g_ble_rx_frame[n - 1u] == '\r' || g_ble_rx_frame[n - 1u] == '\n')) n--;
@@ -1255,8 +1255,8 @@ static void rep_exec_cli_line(u32 len, u32 now_ms) {
         if (n > 0u) hal_serial_write(g_cli_resp, n);
         return;
     }
-    if (line[0] == MCRS_OPCODE && len >= 2u && line[1] < 0x05u) {
-        u32 n = mc_mcrs_handle_cmd(&g_node_state, line, len, g_cli_resp, 256u);
+    if (line[0] == MCEP_OPCODE && len >= 2u && line[1] < 0x05u) {
+        u32 n = mc_mcep_handle_cmd(&g_node_state, line, len, g_cli_resp, 256u);
         if (n > 0u) hal_serial_write(g_cli_resp, n);
         return;
     }
@@ -2027,14 +2027,14 @@ static void rep_boot_init(void) {
         rep_serial_puts("\r\n");
     }
     mc_ota_init(g_ota_sess, &g_esp_ota_vt, NULL);
-    g_ota_sess[145] = MCRS_ROLE_REPEATER;
+    g_ota_sess[145] = MCEP_ROLE_REPEATER;
 
     u32 loaded = mc_repeater_load_mcrs_flash(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot);
 #else
     mc_fwstate_boot_trial(g_fw_st);
     mc_crash_record(g_crash_log, 8u, 0u, 0u, 1u, 28u);
     mc_ota_init(g_ota_sess, &g_esp_ota_vt, NULL);
-    g_ota_sess[25] = MCRS_ROLE_REPEATER;
+    g_ota_sess[25] = MCEP_ROLE_REPEATER;
 
     u32 loaded = mc_repeater_load_mcrs_flash(&g_node_state, &g_esp_flash_ops, g_esp_mc_base, g_nvm_stage);
 #endif
@@ -2119,7 +2119,7 @@ static void rep_boot_init(void) {
 
     mc_room_init(g_room_state, seed);
     mc_bridge_init(g_bridge, NULL, 0u);
-    mc_mcrs_queue_reset();
+    mc_mcep_queue_reset();
 
     mc_wr_le32(g_log_st + 0u, 0x2000u);
     mc_wr_le32(g_log_st + 4u, 0x4000u);

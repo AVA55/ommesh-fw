@@ -113,7 +113,7 @@ extern void mc_ack_dedup_reset(const void *node);
 extern u32  mc_radio_airtime_ms(const void *cfg, u32 pkt_len);
 extern void mc_stats_reset(void *node);
 extern u32  g_rptr_txq_len;
-extern void mc_mcrs_queue_reset(void);
+extern void mc_mcep_queue_reset(void);
 extern void mc_ack_table_init(void *tbl);
 extern void mc_ack_table_add(void *tbl, u32 ack, u32 now_ms, const u8 *peer);
 extern u32  mc_packet_parse(const u8 *raw, u32 raw_len, void *pkt);
@@ -450,37 +450,37 @@ static void test_2_direct_reactions_and_ui_ring(void) {
 static void test_3_mcrs_peer_data(void) {
     ALIGN4 u8 cmd[80];
 
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_INFO;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_INFO;
     CHECK(send_cmd(t_node_a, cmd, 2) >= 19, "t3_info_len");
-    CHECK_EQ(t_out[3], MCRS_OPCODE, "t3_info_op");
-    CHECK_EQ(t_out[4], MCRS_SUB_INFO, "t3_info_sub");
-    CHECK_EQ(t_out[5], MCRS_VERSION, "t3_info_ver");
+    CHECK_EQ(t_out[3], MCEP_OPCODE, "t3_info_op");
+    CHECK_EQ(t_out[4], MCEP_SUB_INFO, "t3_info_sub");
+    CHECK_EQ(t_out[5], MCEP_VERSION, "t3_info_ver");
 
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 2;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SEND_PEER_DATA; cmd[2] = 2;
     wr_le32(cmd + 3, 0x12345678u);
     memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
     cmd[13] = 0xEF; cmd[14] = 0xBE;
     memcpy(cmd + 15, "PING", 4);
     CHECK_EQ(send_cmd(t_node_a, cmd, 19), 14u, "t3_send_len");
-    CHECK_EQ(t_out[3], MCRS_OPCODE, "t3_send_op");
-    CHECK_EQ(t_out[4], MCRS_SUB_SEND_PEER_DATA, "t3_send_sub");
+    CHECK_EQ(t_out[3], MCEP_OPCODE, "t3_send_op");
+    CHECK_EQ(t_out[4], MCEP_SUB_SEND_PEER_DATA, "t3_send_sub");
     u32 exp_ack = rd_le32(t_out + 6);
 
     memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
     memset(t_pkt2, 0, PKT_STRUCT_SIZE);
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 5u, "t3_rx_len");
-    CHECK_EQ(t_push[3], MCRS_PUSH_OPCODE, "t3_rx_push_op");
-    CHECK_EQ(t_push[4], MCRS_SUB_PEER_DATA_WAITING, "t3_rx_push_sub");
+    CHECK_EQ(t_push[3], MCEP_PUSH_OPCODE, "t3_rx_push_op");
+    CHECK_EQ(t_push[4], MCEP_SUB_PEER_DATA_WAITING, "t3_rx_push_sub");
     CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t3_auto_ack");
     CHECK_EQ(g_ui_msg_count, 2u, "t3_no_ui");
 
     cmd[0] = CMD_SYNC_NEXT_MESSAGE; send_cmd(t_node_b, cmd, 1);
     CHECK_EQ(t_out[3], RESP_CODE_NO_MORE_MSGS, "t3_msgq_isolated");
 
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SYNC_PEER_DATA;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SYNC_PEER_DATA;
     CHECK_EQ(send_cmd(t_node_b, cmd, 2), 24u, "t3_sync_len");
-    CHECK_EQ(t_out[3], MCRS_OPCODE, "t3_sync_op");
-    CHECK_EQ(t_out[4], MCRS_SUB_SYNC_PEER_DATA, "t3_sync_sub");
+    CHECK_EQ(t_out[3], MCEP_OPCODE, "t3_sync_op");
+    CHECK_EQ(t_out[4], MCEP_SUB_SYNC_PEER_DATA, "t3_sync_sub");
     CHECK_EQ(t_out[17], 0xEF, "t3_app0"); CHECK_EQ(t_out[18], 0xBE, "t3_app1");
     CHECK_EQ(t_out[19], 4, "t3_dlen");
     CHECK_MEM(t_out + 20, "PING", 4, "t3_body");
@@ -854,11 +854,11 @@ static void test_7_qa_adversarial_parity(void) {
     CHECK(rd_le16(g_comp_tx_pkt + PKT_OFF_TC0) != 0 && rd_le16(g_comp_tx_pkt + PKT_OFF_TC1) == 0, "t7_sc_tc");
 
     add_contact_cmd(t_node_a, t_node_b, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 0;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SEND_PEER_DATA; cmd[2] = 0;
     wr_le32(cmd + 3, 0x13572468u);
     memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
     cmd[13] = 0xEF; cmd[14] = 0xBE; cmd[15] = 'O'; cmd[16] = 'K';
-    send_cmd(t_node_a, cmd, 17); CHECK_EQ(t_out[3], MCRS_OPCODE, "t7_mcrs_sc");
+    send_cmd(t_node_a, cmd, 17); CHECK_EQ(t_out[3], MCEP_OPCODE, "t7_mcrs_sc");
     CHECK_EQ(g_comp_tx_pkt[PKT_OFF_HEADER], (MC_PT_TXT_MSG << 2) | MC_ROUTE_TRANSPORT_FLOOD, "t7_mcrs_hdr");
     CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], 0x40, "t7_mcrs_plen");
     CHECK(rd_le16(g_comp_tx_pkt + PKT_OFF_TC0) != 0 && rd_le16(g_comp_tx_pkt + PKT_OFF_TC1) == 0, "t7_mcrs_tc");
@@ -1005,8 +1005,8 @@ static void test_8_companion_ota_check_engine(void) {
     CHECK(tag != 0u, "t8_tag_nz");
     CHECK_EQ(plain[4], ANON_REQ_TYPE_FW_QUERY, "t8_opcode_1c");
     CHECK_EQ(plain[5], 0u, "t8_reply_plen0");
-    CHECK_EQ(plain[6], MCRS_BOARD_HELTEC_T114, "t8_mcrs_board");
-    CHECK_EQ(plain[7], MCRS_ROLE_COMPANION, "t8_mcrs_role");
+    CHECK_EQ(plain[6], MCEP_BOARD_HELTEC_T114, "t8_mcrs_board");
+    CHECK_EQ(plain[7], MCEP_ROLE_COMPANION, "t8_mcrs_role");
     CHECK_EQ(plain[24], 0x80u, "t8_fresh_stable");
     CHECK_MEM(plain + 25, g_comp_ota_owners, 8, "t8_owner8");
     CHECK_EQ(rd_le32(plain + 33), 163840u, "t8_max_file");
@@ -1796,7 +1796,7 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     n = run_comp_cli(t_node_a, "get tx", cres, sizeof(cres));
     CHECK_MEM(cres, "> 17", 4, "t13_comp_gtx");
     n = run_comp_cli(t_node_a, "mcrs", cres, sizeof(cres));
-    CHECK_MEM(cres, "> MCRS v3", 9, "t13_comp_mcrs");
+    CHECK_MEM(cres, "> MCEP v4", 9, "t13_comp_mcep");
     n = run_comp_cli(t_node_a, "fw", cres, sizeof(cres));
     CHECK_MEM(cres, "> ommesh-fw 1", 13, "t13_comp_fw");
     n = run_comp_cli(t_node_a, "reboot", cres, sizeof(cres));
@@ -1964,20 +1964,33 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     CHECK(fwlen >= 3u && fw[fwlen - 3] == '-' && fw[fwlen - 2] == 'r' && fw[fwlen - 1] == 's',
           "t14_dev_info_rs_suffix");
 
-    /* 2. MCRS SUB_INFO exposes MCRS_CAP_POWERSAVING & MCRS_CAP_PEER_DATA */
-    cmd[0] = MCRS_OPCODE;
-    cmd[1] = MCRS_SUB_INFO;
+    /* 2. MCEP v4 SUB_INFO exposes versioned features (powersave:1 & peer_data:1) */
+    cmd[0] = MCEP_OPCODE;
+    cmd[1] = MCEP_SUB_INFO;
     u32 mlen = send_cmd(t_node_a, cmd, 2);
-    CHECK(mlen >= 18u && t_out[3] == MCRS_OPCODE && t_out[4] == MCRS_SUB_INFO, "t14_mcrs_info");
-    CHECK_EQ(t_out[5], MCRS_VERSION, "t14_mcrs_ver");
-    u32 caps = rd_le32(t_out + 3 + 9);
-    CHECK((caps & MCRS_CAP_POWERSAVING) != 0u, "t14_cap_powersaving");
-    CHECK((caps & MCRS_CAP_PEER_DATA) != 0u, "t14_cap_peer_data");
+    CHECK(mlen >= 16u && t_out[3] == MCEP_OPCODE && t_out[4] == MCEP_SUB_INFO, "t14_mcep_info");
+    CHECK_EQ(t_out[5], MCEP_VERSION, "t14_mcep_ver");
+    {
+        u32 vlen = t_out[3u + 9u];
+        u32 foff = 3u + 10u + vlen;
+        CHECK(foff < mlen, "t14_mcep_feat_hdr");
+        u32 fcnt = t_out[foff];
+        CHECK(foff + 1u + fcnt * 2u == mlen, "t14_mcep_feat_len");
+        u8 ps_v = 0u, pd_v = 0u;
+        for (u32 fi = 0u; fi < fcnt; fi++) {
+            u8 fid = t_out[foff + 1u + fi * 2u];
+            u8 fver = t_out[foff + 2u + fi * 2u];
+            if (fid == MCEP_FEAT_POWERSAVE) ps_v = fver;
+            if (fid == MCEP_FEAT_PEER_DATA) pd_v = fver;
+        }
+        CHECK_EQ(ps_v, 1u, "t14_feat_powersave");
+        CHECK_EQ(pd_v, 1u, "t14_feat_peer_data");
+    }
 
     /* 3. Duplicate TXT_TYPE_PEER_DATA suppresses PUSH_MCRS [0xE0,0x03], still sends 6B ACK */
     add_contact_cmd(t_node_a, t_node_b, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
     add_contact_cmd(t_node_b, t_node_a, MC_ADV_TYPE_CHAT, OUT_PATH_UNKNOWN);
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 1;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SEND_PEER_DATA; cmd[2] = 1;
     wr_le32(cmd + 3, 1760009999u);
     memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
     cmd[13] = 0x34; cmd[14] = 0x12;
@@ -1986,14 +1999,14 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
     memset(t_pkt2, 0, PKT_STRUCT_SIZE);
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 5u, "t14_pd_first_push");
-    CHECK_EQ(t_push[3], MCRS_PUSH_OPCODE, "t14_pd_first_op");
+    CHECK_EQ(t_push[3], MCEP_PUSH_OPCODE, "t14_pd_first_op");
     CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 6u, "t14_pd_ack_6b");
     /* Replay exact same packet -> duplicate: no PUSH_MCRS (returns 0), still emits 6B ACK */
     memset(t_pkt2, 0, PKT_STRUCT_SIZE);
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t14_pd_dup_no_push");
     CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 6u, "t14_pd_dup_still_acks");
     /* Drain the one queued frame */
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SYNC_PEER_DATA;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SYNC_PEER_DATA;
     CHECK(send_cmd(t_node_b, cmd, 2) >= 24u, "t14_pd_drain_1");
     CHECK_EQ(send_cmd(t_node_b, cmd, 2), 5u, "t14_pd_drain_empty");
 
@@ -2005,8 +2018,8 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
 
     /* 4a. Companion LoRa REQ_TYPE_MCRS SUB_INFO */
     wr_le32(req_pl, 0x55667788u);
-    req_pl[4] = MCRS_OPCODE;
-    req_pl[5] = MCRS_SUB_INFO;
+    req_pl[4] = MCEP_OPCODE;
+    req_pl[5] = MCEP_SUB_INFO;
     memset(t_pkt1, 0, sizeof(t_pkt1));
     t_pkt1[PKT_OFF_HEADER] = (MC_PT_REQ << 2) | MC_ROUTE_DIRECT;
     t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_b[NODE_OFF_PUB_KEY];
@@ -2020,8 +2033,8 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     i32 dl = mc_mac_then_decrypt(sh_ab, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
     CHECK(dl >= 17, "t14_comp_lora_mcrs_dlen");
     CHECK_EQ(rd_le32(dec), 0x55667788u, "t14_comp_lora_mcrs_tag");
-    CHECK_EQ(dec[4], MCRS_SUB_INFO, "t14_comp_lora_mcrs_no_0x70");
-    CHECK_EQ(dec[5], MCRS_VERSION, "t14_comp_lora_mcrs_ver");
+    CHECK_EQ(dec[4], MCEP_SUB_INFO, "t14_comp_lora_mcrs_no_0x70");
+    CHECK_EQ(dec[5], MCEP_VERSION, "t14_comp_lora_mcrs_ver");
 
     /* 4b. Repeater LoRa REQ_TYPE_MCRS SUB_INFO & SUB_ACL_PAGE (admin only, NO 0x70!) */
     g_rptr_admin_cnt = 0;
@@ -2037,11 +2050,11 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     dl = mc_mac_then_decrypt(sh_br, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
     CHECK(dl >= 17, "t14_rptr_sub_info_dlen");
-    CHECK_EQ(dec[4], MCRS_SUB_INFO, "t14_rptr_sub_info_no_0x70");
-    CHECK_EQ(dec[5], MCRS_VERSION, "t14_rptr_sub_info_ver");
+    CHECK_EQ(dec[4], MCEP_SUB_INFO, "t14_rptr_sub_info_no_0x70");
+    CHECK_EQ(dec[5], MCEP_VERSION, "t14_rptr_sub_info_ver");
 
     /* SUB_ACL_PAGE: RO client silently rejected */
-    req_pl[5] = MCRS_SUB_ACL_PAGE;
+    req_pl[5] = MCEP_SUB_ACL_PAGE;
     req_pl[6] = 0u;
     en = mc_encrypt_then_mac(sh_br, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 7u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
@@ -2055,7 +2068,7 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
     rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     dl = mc_mac_then_decrypt(sh_ar, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
     CHECK(dl >= 7 + 14, "t14_rptr_acl_page_dlen");
-    CHECK_EQ(dec[4], MCRS_SUB_ACL_PAGE, "t14_rptr_acl_page_no_0x70");
+    CHECK_EQ(dec[4], MCEP_SUB_ACL_PAGE, "t14_rptr_acl_page_no_0x70");
     CHECK_EQ(dec[5], 2u, "t14_rptr_acl_total");
     CHECK_EQ(dec[6], 2u, "t14_rptr_acl_returned");
     CHECK_MEM(dec + 7, t_node_a + NODE_OFF_PUB_KEY, 6, "t14_rptr_acl_row0");
@@ -2898,7 +2911,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     g_ui_msg_count = 0u;
     g_comp_fg_en = 0u;
     memset(g_comp_fg_state, 0, 912u);
-    mc_mcrs_queue_reset();
+    mc_mcep_queue_reset();
     mc_comp_txq_init(g_comp_txq);
     mc_ack_table_init(0);
 
@@ -2998,7 +3011,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t18_evict_chan_ack");
 
     /* Peer data is admitted into isolated PDQ even while msgq is 100% full */
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 0;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SEND_PEER_DATA; cmd[2] = 0;
     wr_le32(cmd + 3, 1770000500u);
     memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
     cmd[13] = 0x00; cmd[14] = 0x01;
@@ -3021,7 +3034,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     CHECK_MEM(t_out + slen - 3u, "c01", 3u, "t18_c00_evicted");
 
     /* --- 18c (PR #64): Read-only lookup does NOT insert; commit happens only after admission --- */
-    mc_mcrs_queue_reset();
+    mc_mcep_queue_reset();
     memset(g_comp_fg_state, 0, 912u);
     CHECK_EQ(mc_flood_guard_peer_is_seen(g_comp_fg_state, t_node_a + NODE_OFF_PUB_KEY,
                                          1770000500u, 0x0100u, (const u8 *)"ISO", 3u), 0u, "t18_fg_readonly_1");
@@ -3033,7 +3046,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     CHECK_EQ(mc_flood_guard_peer_is_seen(g_comp_fg_state, t_node_a + NODE_OFF_PUB_KEY,
                                          1770000500u, 0x0100u, (const u8 *)"ISO", 3u), 1u, "t18_fg_marked");
     /* Deliver to app, then retry arrives -> ACKed, NOT re-queued */
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SYNC_PEER_DATA;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SYNC_PEER_DATA;
     CHECK(send_cmd(t_node_b, cmd, 2) > 5u, "t18_fg_delivered");
     memset(t_pkt2, 0, sizeof(t_pkt2));
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt3, t_push, t_pkt2), 0u, "t18_fg_dup_no_push");
@@ -3053,7 +3066,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     }
 
     /* Full TX queue rejects MCRS SUB_SEND_PEER_DATA with ERR_CODE_TABLE_FULL */
-    cmd[0] = MCRS_OPCODE; cmd[1] = MCRS_SUB_SEND_PEER_DATA; cmd[2] = 0;
+    cmd[0] = MCEP_OPCODE; cmd[1] = MCEP_SUB_SEND_PEER_DATA; cmd[2] = 0;
     wr_le32(cmd + 3, 1770000900u);
     memcpy(cmd + 7, t_node_b + NODE_OFF_PUB_KEY, 6);
     cmd[13] = 0x00; cmd[14] = 0x01;

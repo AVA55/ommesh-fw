@@ -403,7 +403,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             u16 app_id = mc_rd_le16(rc.plain + 5u);
             if (app_id == 0u) return 0u;
             u8 pay_len = rc.plain[7];
-            if (pay_len > MCRS_MAX_PEER_DATA_LEN || (i32)(pay_len + 8u) > dlen) return 0u;
+            if (pay_len > MCEP_MAX_PEER_DATA_LEN || (i32)(pay_len + 8u) > dlen) return 0u;
             u8 ext_attempt = ((i32)(pay_len + 8u) < dlen) ? rc.plain[8u + pay_len] : 0u;
             if (rc.slot) rc.slot->lastmod = node->rtc_sec;
 
@@ -413,18 +413,18 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                                                      sender_ts, app_id, rc.plain + 8u, pay_len);
             }
             if (!is_dup) {
-                msg_body[0] = MCRS_OPCODE;
-                msg_body[1] = MCRS_SUB_SYNC_PEER_DATA;
+                msg_body[0] = MCEP_OPCODE;
+                msg_body[1] = MCEP_SUB_SYNC_PEER_DATA;
                 msg_body[2] = (u8)pkt->snr;
                 memcpy(msg_body + 3u, rc.peer_pub32, 6u);
                 msg_body[9] = ((pkt->header & MC_PH_ROUTE_MASK) <= 1u) ? pkt->path_len : 0xFFu;
                 memcpy(msg_body + 10u, rc.plain, 4u);
                 memcpy(msg_body + 14u, rc.plain + 5u, (u32)pay_len + 3u);
                 u32 admitted = 0u;
-                if (mc_mcrs_push_peer_data) {
-                    admitted = mc_mcrs_push_peer_data(msg_body, (u32)pay_len + 17u);
-                } else if (mc_mcrs_queue_peer_data) {
-                    admitted = mc_mcrs_queue_peer_data(msg_body, (u32)pay_len + 17u);
+                if (mc_mcep_push_peer_data) {
+                    admitted = mc_mcep_push_peer_data(msg_body, (u32)pay_len + 17u);
+                } else if (mc_mcep_queue_peer_data) {
+                    admitted = mc_mcep_queue_peer_data(msg_body, (u32)pay_len + 17u);
                 }
                 if (!admitted) return 0u;
                 if (mc_flood_guard_peer_mark_seen) {
@@ -451,8 +451,8 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             out_push_frame[0] = COMP_FRAME_OUT;
             out_push_frame[1] = 2u;
             out_push_frame[2] = 0u;
-            out_push_frame[3] = MCRS_PUSH_OPCODE;
-            out_push_frame[4] = MCRS_SUB_PEER_DATA_WAITING;
+            out_push_frame[3] = MCEP_PUSH_OPCODE;
+            out_push_frame[4] = MCEP_SUB_PEER_DATA_WAITING;
             return 5u;
         }
 
@@ -637,10 +637,10 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             rx_build_return_pkt(node, pkt, &rc, out_ack_pkt, MC_PT_RESPONSE, msg_body, rlen, 0u);
             return 0u;
         }
-        if (req_type == MCRS_OPCODE && dlen >= 6 && rc.plain[5] == MCRS_SUB_INFO && mc_mcrs_handle_cmd) {
+        if (req_type == MCEP_OPCODE && dlen >= 6 && rc.plain[5] == MCEP_SUB_INFO && mc_mcep_handle_cmd) {
             memcpy(msg_body, rc.plain, 4u);
-            u32 mlen = mc_mcrs_handle_cmd(node, rc.plain + 4u, 2u, msg_body + 4u, 64u);
-            if (mlen >= 2u && msg_body[4] == MCRS_OPCODE) {
+            u32 mlen = mc_mcep_handle_cmd(node, rc.plain + 4u, 2u, msg_body + 4u, 120u);
+            if (mlen >= 2u && msg_body[4] == MCEP_OPCODE) {
                 memmove(msg_body + 4u, msg_body + 5u, mlen - 1u);
                 rx_build_return_pkt(node, pkt, &rc, out_ack_pkt, MC_PT_RESPONSE, msg_body, mlen + 3u, 0u);
             }

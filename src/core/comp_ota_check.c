@@ -191,7 +191,7 @@ u32 mc_companion_ota_check_trigger(NodeState *node, void *ota_sess, Packet *out_
     if (!got_meta) {
         u32 bid = node->board_id;
         plain[6] = (bid <= 10u) ? k_mcrs_board_map[bid] : 5u;
-        plain[7] = MCRS_ROLE_COMPANION;
+        plain[7] = MCEP_ROLE_COMPANION;
     }
 
     plain[24] = (u8)((g_comp_fw_chan & 1u) | 0x80u); /* FRESH | channel */

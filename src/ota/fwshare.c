@@ -86,23 +86,23 @@ static FwStoreState g_fwstore;
  * ============================================================================ */
 const char *mc_fwshare_board_name(u8 board) {
     switch (board) {
-        case MCRS_BOARD_HELTEC_V4:          return "heltec-v4";
-        case MCRS_BOARD_HELTEC_V3:          return "heltec-v3";
-        case MCRS_BOARD_XIAO_C6:            return "xiao-c6";
-        case MCRS_BOARD_T_ECHO:             return "t-echo";
-        case MCRS_BOARD_PROMICRO:           return "promicro";
-        case MCRS_BOARD_HELTEC_PAPER:       return "heltec-paper";
-        case MCRS_BOARD_HELTEC_T114:        return "heltec-t114";
-        case MCRS_BOARD_T3S3:               return "t3s3";
-        case MCRS_BOARD_HELTEC_T096:        return "heltec-t096";
-        case MCRS_BOARD_HELTEC_MESH_POCKET: return "heltec-mesh-pocket";
+        case MCEP_BOARD_HELTEC_V4:          return "heltec-v4";
+        case MCEP_BOARD_HELTEC_V3:          return "heltec-v3";
+        case MCEP_BOARD_XIAO_C6:            return "xiao-c6";
+        case MCEP_BOARD_T_ECHO:             return "t-echo";
+        case MCEP_BOARD_PROMICRO:           return "promicro";
+        case MCEP_BOARD_HELTEC_PAPER:       return "heltec-paper";
+        case MCEP_BOARD_HELTEC_T114:        return "heltec-t114";
+        case MCEP_BOARD_T3S3:               return "t3s3";
+        case MCEP_BOARD_HELTEC_T096:        return "heltec-t096";
+        case MCEP_BOARD_HELTEC_MESH_POCKET: return "heltec-mesh-pocket";
         default:                            return "?";
     }
 }
 
 const char *mc_fwshare_role_name(u8 role) {
-    if (role == MCRS_ROLE_REPEATER)  return "repeater";
-    if (role == MCRS_ROLE_COMPANION) return "companion";
+    if (role == MCEP_ROLE_REPEATER)  return "repeater";
+    if (role == MCEP_ROLE_COMPANION) return "companion";
     return "?";
 }
 

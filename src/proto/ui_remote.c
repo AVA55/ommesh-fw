@@ -4,7 +4,7 @@
  * Exposes live display diagnostics across all 3 ISAs (ARM, RV32, Xtensa) and
  * all transports (USB, BLE, Wi-Fi TCP :5000, LoRa remote admin):
  *   - CLI: `screen` / `ui` / `screen next|prev|page N|wake|clear`
- *   - Binary MCRS v3 `0x70 0x05` (`MCRS_SUB_SCREEN`):
+ *   - Binary MCEP v4 `0x70 0x05` (`MCEP_SUB_SCREEN`):
  *       * `[0x70, 0x05]` or `[0x70, 0x05, 0x00]`         -> Screen metadata + state
  *       * `[0x70, 0x05, 0x01, mode, y0, rows, off(2), n]` -> Rendered framebuffer band slice
  *       * `[0x70, 0x05, 0x03, act, arg]`                  -> Remote UI control + updated meta
@@ -197,8 +197,8 @@ static u32 write_screen_meta(const NodeState *node, u8 *out, u32 out_cap) {
     u16 nw = 128u, nh = 64u, nstr = 128u;
     surface_geom(nmode, &nw, &nh, &nstr);
 
-    out[0] = (u8)MCRS_OPCODE;
-    out[1] = (u8)MCRS_SUB_SCREEN;
+    out[0] = (u8)MCEP_OPCODE;
+    out[1] = (u8)MCEP_SUB_SCREEN;
     out[2] = 0x00u; /* META */
     out[3] = snap.screen_on;
     out[4] = snap.ui_mode;
@@ -287,8 +287,8 @@ u32 mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 
             if (chunk > max_len) chunk = max_len;
         }
 
-        out[0] = (u8)MCRS_OPCODE;
-        out[1] = (u8)MCRS_SUB_SCREEN;
+        out[0] = (u8)MCEP_OPCODE;
+        out[1] = (u8)MCEP_SUB_SCREEN;
         out[2] = 0x01u;
         out[3] = mode;
         out[4] = (u8)y0;

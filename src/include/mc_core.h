@@ -398,7 +398,8 @@ extern u8            g_rptr_hash_dirty;
 
 u32 mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
 u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
-u32 mc_cli_format_mcrs(NodeState *node, u8 *resp, u32 cap);
+u32 mc_cli_format_mcep(NodeState *node, u8 *resp, u32 cap);
+u32 mc_cli_format_mcep_features(NodeState *node, u8 *resp, u32 cap);
 u32 mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts);
 u32 mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_login);
 u32 mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,

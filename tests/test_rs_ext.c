@@ -30,24 +30,24 @@ extern u32  mc_timeserve_poll(void *node, void *out_pkt);
 extern u32  mc_companion_handle_frame(void *node, const u8 *in, u32 len, u8 *out, u32 cap);
 extern u8   mc_radio_dynamic_cr(const void *rcfg, i8 snr_x4);
 
-/* ---------- mcrs_ext prototypes ---------- */
-extern u32  mc_mcrs_handle_cmd(void *node, const u8 *in, u32 len, u8 *out, u32 cap);
+/* ---------- mcep_ext prototypes ---------- */
+extern u32  mc_mcep_handle_cmd(void *node, const u8 *in, u32 len, u8 *out, u32 cap);
 extern u32  mc_pass_throttle_check(void *node, u32 now_ms, u32 failed);
 extern u32  mc_dutycycle_allow(void *duty, u32 now_ms, u32 airtime_ms, u32 factor);
 extern void mc_ack_table_add(void *tbl, u32 ack, u32 now_ms, const u8 *peer);
 #if defined(ARCH_ARM)
 extern void mc_ack_table_init(void *tbl);
 extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms);
-extern u32  mc_mcrs_push_peer_data(const u8 *frame, u32 len);
-extern void mc_mcrs_queue_reset(void);
+extern u32  mc_mcep_push_peer_data(const u8 *frame, u32 len);
+extern void mc_mcep_queue_reset(void);
 extern void mc_acl_clear(void);
 extern u32  mc_acl_add(const u8 *pub6, u8 perm);
 extern u32  mc_flood_guard_check(void *fg, u32 mode, u32 now_ms, const u8 *arg1, u32 arg2);
 #elif defined(ARCH_RV32)
 extern void mc_ack_table_init(void *tbl);
 extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms, u8 *out_pub32);
-extern u32  mc_mcrs_queue_peer_data(const u8 *frame, u32 len);
-extern void mc_mcrs_queue_reset(void);
+extern u32  mc_mcep_queue_peer_data(const u8 *frame, u32 len);
+extern void mc_mcep_queue_reset(void);
 extern void mc_flood_guard_init(void *fg);
 extern u32  mc_flood_guard_peer_dup(void *fg, const u8 *sender6, u32 ts, u16 app_id, const u8 *hash8);
 extern u32  mc_flood_guard_path_allow(void *fg, const u8 *peer6, u32 now_ms);
@@ -55,9 +55,9 @@ extern void mc_flood_guard_note_confirmed(void *fg, const u8 *peer6, u32 now_ms)
 extern u32  mc_flood_guard_keep_short(void *fg, const u8 *peer6, u32 old_hops, u32 now_ms);
 #else /* ARCH_XTENSA */
 extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms, u8 *out_pfx6);
-extern u32  mc_mcrs_queue_peer_data(const u8 *frame, u32 len);
-extern void mc_mcrs_acl_clear(void);
-extern u32  mc_mcrs_acl_add(const u8 *pub6, u8 perm);
+extern u32  mc_mcep_queue_peer_data(const u8 *frame, u32 len);
+extern void mc_mcep_acl_clear(void);
+extern u32  mc_mcep_acl_add(const u8 *pub6, u8 perm);
 extern u32  mc_flood_guard_check(void *fg, u32 op, const u8 *peer6, u32 now_ms, u32 arg1, u32 arg2);
 #endif
 
@@ -414,7 +414,7 @@ int test_main(void) {
 
     /* 3. #22/#23/#28 Repeater CLI & Dynamic CR */
     u32 n = run_cli("mcrs");
-    CHECK(n >= 9 && memcmp(g_out, "> MCRS v3", 9) == 0, "cli_mcrs");
+    CHECK(n >= 9 && memcmp(g_out, "> MCEP v4", 9) == 0, "cli_mcep");
     n = run_cli("fw");
     CHECK(n >= 10 && t_memfind(g_out, n, "ommesh-fw 1", 11) >= 0, "cli_fw");
     n = run_cli("set seen.size 100");
@@ -434,23 +434,23 @@ int test_main(void) {
     CHECK_EQ(mc_radio_dynamic_cr(g_nodeA + NODE_OFF_RADIO, -20), 8u, "dyncr_poor_snr");  /* margin=20<28 -> CR8 */
     t_pass("repeater_cli_22_23_28_and_dyncr");
 
-    /* 4. MCRS v3 SUB_INFO + Peer Data queue + 32-slot ACK table */
-    const u8 mcrs_info[] = { MCRS_OPCODE, MCRS_SUB_INFO };
-    n = mc_mcrs_handle_cmd(g_nodeA, mcrs_info, sizeof(mcrs_info), g_out, sizeof(g_out));
-    CHECK(n >= 16 && g_out[0] == MCRS_OPCODE && g_out[1] == MCRS_SUB_INFO && g_out[2] == MCRS_VERSION, "mcrs_info");
+    /* 4. MCEP v4 SUB_INFO + Peer Data queue + 32-slot ACK table */
+    const u8 mcep_info[] = { MCEP_OPCODE, MCEP_SUB_INFO };
+    n = mc_mcep_handle_cmd(g_nodeA, mcep_info, sizeof(mcep_info), g_out, sizeof(g_out));
+    CHECK(n >= 16 && g_out[0] == MCEP_OPCODE && g_out[1] == MCEP_SUB_INFO && g_out[2] == MCEP_VERSION, "mcep_info");
 
-    const u8 pd_frame[16] = { MCRS_OPCODE, MCRS_SUB_SYNC_PEER_DATA, 1,2,3,4,5,6,7,8,9,10,11,12,13,14 };
+    const u8 pd_frame[16] = { MCEP_OPCODE, MCEP_SUB_SYNC_PEER_DATA, 1,2,3,4,5,6,7,8,9,10,11,12,13,14 };
 #if defined(ARCH_ARM)
-    mc_mcrs_queue_reset();
-    CHECK_EQ(mc_mcrs_push_peer_data(pd_frame, sizeof(pd_frame)), 1u, "mcrs_q_push");
+    mc_mcep_queue_reset();
+    CHECK_EQ(mc_mcep_push_peer_data(pd_frame, sizeof(pd_frame)), 1u, "mcep_q_push");
 #elif defined(ARCH_RV32)
-    mc_mcrs_queue_reset();
-    CHECK_EQ(mc_mcrs_queue_peer_data(pd_frame, sizeof(pd_frame)), 1u, "mcrs_q_push");
+    mc_mcep_queue_reset();
+    CHECK_EQ(mc_mcep_queue_peer_data(pd_frame, sizeof(pd_frame)), 1u, "mcep_q_push");
 #else
-    CHECK_EQ(mc_mcrs_queue_peer_data(pd_frame, sizeof(pd_frame)), 1u, "mcrs_q_push");
+    CHECK_EQ(mc_mcep_queue_peer_data(pd_frame, sizeof(pd_frame)), 1u, "mcep_q_push");
 #endif
-    const u8 mcrs_sync[] = { MCRS_OPCODE, MCRS_SUB_SYNC_PEER_DATA };
-    n = mc_mcrs_handle_cmd(g_nodeA, mcrs_sync, sizeof(mcrs_sync), g_out, sizeof(g_out));
+    const u8 mcep_sync[] = { MCEP_OPCODE, MCEP_SUB_SYNC_PEER_DATA };
+    n = mc_mcep_handle_cmd(g_nodeA, mcep_sync, sizeof(mcep_sync), g_out, sizeof(g_out));
     CHECK_EQ(n, sizeof(pd_frame), "mcrs_q_pop_len");
     CHECK_MEM(g_out, pd_frame, sizeof(pd_frame), "mcrs_q_pop_data");
 
@@ -1133,7 +1133,7 @@ int test_main(void) {
 #if defined(ARCH_ARM)
         mc_acl_clear();
 #elif defined(ARCH_XTENSA)
-        mc_mcrs_acl_clear();
+        mc_mcep_acl_clear();
 #endif
 
         mk_node(g_nodeA, SEED_A, MC_ADV_TYPE_REPEATER);
@@ -1175,8 +1175,8 @@ int test_main(void) {
         }
 #if defined(ARCH_ARM) || defined(ARCH_XTENSA)
         {
-            u8 acl_req[3] = { MCRS_OPCODE, MCRS_SUB_ACL_PAGE, 0u };
-            u32 alen = mc_mcrs_handle_cmd(g_nodeA, acl_req, 3u, g_out, sizeof(g_out));
+            u8 acl_req[3] = { MCEP_OPCODE, MCEP_SUB_ACL_PAGE, 0u };
+            u32 alen = mc_mcep_handle_cmd(g_nodeA, acl_req, 3u, g_out, sizeof(g_out));
             CHECK(alen == 11u && g_out[2] == 1u && g_out[3] == 1u &&
                   g_out[4] == 0xA1u && g_out[9] == 0xF6u && g_out[10] == 3u, "rt_setperm_mcrs_sync");
         }
@@ -1340,7 +1340,7 @@ int test_main(void) {
 #if defined(ARCH_ARM)
         mc_acl_clear();
 #elif defined(ARCH_XTENSA)
-        mc_mcrs_acl_clear();
+        mc_mcep_acl_clear();
 #endif
 
         /* D. Reload from flash and simulate boot init (preserve bridge_active across powersave_init) */
