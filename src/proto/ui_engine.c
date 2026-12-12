@@ -11,6 +11,26 @@ extern u32 mc_companion_ui_pending_messages(void);
 extern void mc_companion_ui_mark_seen(void);
 #endif
 
+/* Compile only the non-OLED display layouts needed by the target board; OLED (mode 0)
+ * stays enabled everywhere for fast remote screen capture (`screen_grab.py`).
+ * QEMU / unit-test builds (no TARGET_BOARD_*) keep all 3 layouts compiled. */
+#if defined(TARGET_BOARD_PROMICRO) || defined(TARGET_BOARD_HELTEC_V3) || \
+    defined(TARGET_BOARD_HELTEC_V4) || defined(TARGET_BOARD_T3S3) || \
+    defined(TARGET_BOARD_XIAO_C6)
+#  define UI_HAS_TFT160 0
+#  define UI_HAS_LARGE  0
+#elif defined(TARGET_BOARD_T096)
+#  define UI_HAS_TFT160 1
+#  define UI_HAS_LARGE  0
+#elif defined(TARGET_BOARD_T114) || defined(TARGET_BOARD_T_ECHO) || \
+      defined(TARGET_BOARD_MESH_POCKET) || defined(TARGET_BOARD_HELTEC_PAPER)
+#  define UI_HAS_TFT160 0
+#  define UI_HAS_LARGE  1
+#else
+#  define UI_HAS_TFT160 1
+#  define UI_HAS_LARGE  1
+#endif
+
 /* ============================================================================
  * 1. Per-ISA UiState / UiBtnState Accessors & Button/Intent State Machine
  * ============================================================================ */
@@ -685,6 +705,7 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
     }
 }
 
+#if UI_HAS_TFT160
 static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                              u32 page, u32 ota_state, u32 unread) {
     char b1[48], b2[48];
@@ -894,7 +915,9 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_hold_pill(ctx, 10, 52, 13, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
     }
 }
+#endif
 
+#if UI_HAS_LARGE
 static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                             u32 page, u32 ota_state, u32 unread) {
     char b1[48], b2[48];
@@ -1202,6 +1225,7 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_hold_pill(ctx, 14, H - 36, 16, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
     }
 }
+#endif
 
 /* ============================================================================
  * 3. Public Render Entrypoints
@@ -1378,6 +1402,7 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         }
         draw_oled_body(&ctx, node, is_comp, page, ota_state, unread);
     } else if (mode == 1u) {
+#if UI_HAS_TFT160
         /* TFT 160x80 header */
         ui_cv_fill_rect(&ctx, 0, 0, 160, 14, COL_TFT_HDR);
         ui_cv_hline(&ctx, 0, 160, 14, COL_TFT_CARDBD);
@@ -1401,7 +1426,9 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         ctx.xmax = 160;
 
         draw_tft160_body(&ctx, node, is_comp, page, ota_state, unread);
+#endif
     } else {
+#if UI_HAS_LARGE
         /* Large surfaces (240x135 TFT, 200x200 / 250x122 EPD) header */
         i32 W = (i32)ctx.w;
         if (mode == 2u) ui_cv_fill_rect(&ctx, 0, 0, W, 22, COL_TFT_HDR);
@@ -1433,6 +1460,7 @@ u32 mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms,
         ctx.xmax = (u16)W;
 
         draw_large_body(&ctx, node, is_comp, page, ota_state, unread);
+#endif
     }
 
     return 1;

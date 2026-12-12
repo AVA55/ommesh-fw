@@ -400,8 +400,10 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
 #endif
     } else if (w->pos < w->cap && (r = mc_cli_radio_prefs(node, (g_comp_cli_non_serial == 0u) ? 1u : 0u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
+#if !(defined(ARCH_ARM) && defined(ROLE_COMPANION))
     } else if (w->pos < w->cap && (r = mc_cli_wifi_mqtt_cmd(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
+#endif
     } else if (w->pos < w->cap && (r = mc_cli_fw_ota_cmd(node, (g_comp_cli_non_serial == 0u) ? 1u : 0u, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
     } else if (w->pos < w->cap && (r = mc_cli_gps_ext(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
