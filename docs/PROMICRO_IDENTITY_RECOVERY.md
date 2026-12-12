@@ -8,11 +8,20 @@ and Repeater is not a trusted key source.
 
 When no identity can be selected safely, this build stays in USB recovery
 instead of starting LoRa or BLE. Open a normal USB CDC serial terminal and
-press Enter for status; it will neither emit keys nor accept flash writes.
-Close the terminal, then use an explicit 1200-baud USB touch (open the
-correct Pro Micro CDC port at 1200, assert DTR, then close; the usual double
-RESET is the physical alternative). This uses the existing UF2 bootloader;
-it does not itself erase flash.
+press Enter for status; it will neither emit keys nor automatically alter
+storage. To enter the UF2 bootloader without erasing flash, close the terminal
+and use an explicit 1200-baud USB touch (open the correct Pro Micro CDC port at
+1200, assert DTR, then close; the usual double RESET is the physical
+alternative).
+
+If you are intentionally repurposing a board (for example, switching from
+Repeater, Meshtastic, or another firmware) and want to start fresh with a new
+random key, type `reset` and press Enter in the USB serial terminal: this
+explicitly wipes all Companion/migration storage sectors and reboots into
+clean first-boot provisioning. Standard `CMD_FACTORY_RESET` wipes the same
+regions. In-place OTA updates using `MCRS-LNT` evacuated storage continue to
+boot normally even while `0x8F000` still holds OTA staging bytes until
+`mc_companion_lnt_take_back()` reclaims it.
 
 Keep the old backup untouched and verify that it came from the same
 physical node and Companion role. To regain the old tools, reinstall the

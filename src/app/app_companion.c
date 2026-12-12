@@ -1134,12 +1134,33 @@ static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
  * Binary Frame Dispatcher (USB / ARM BLE NUS)
  *   g_frm_in[0..plen+3): '<', len_lo, len_hi, body[0..plen-1]
  * ============================================================================ */
+#if defined(ARCH_ARM) && defined(TARGET_BOARD_PROMICRO)
+static void comp_promicro_erase_range(u32 base, u32 len) {
+    for (u32 off = 0u; off + OTA_SECTOR_SIZE <= len; off += OTA_SECTOR_SIZE) {
+        hal_wdt_feed();
+        _app_fl_erase(NULL, base + off, OTA_SECTOR_SIZE);
+    }
+}
+
+static void comp_promicro_wipe_storage(void) {
+    comp_promicro_erase_range(0x0007B000u, 0x00002000u); /* legacy r90 identity pair */
+    comp_promicro_erase_range(0x0008A000u, 0x00004000u); /* BLE bonds + UI prefs */
+    comp_promicro_erase_range(0x0008F000u, 0x00042000u); /* Companion MCRS/MCLG + 0x9C000 */
+    comp_promicro_erase_range(0x000D1000u, 0x00005000u); /* MCRS-LNT area 0 */
+    comp_promicro_erase_range(0x000D9000u, 0x00011000u); /* RECORD + shared log / OTA trial */
+    comp_promicro_erase_range(LFS_UPSTREAM_ADDR, LFS_UPSTREAM_SIZE); /* LittleFS */
+}
+#endif
+
 static void comp_factory_erase_flash(void) {
     if (g_cli_prefs.erase_req == 0u) return;
     g_cli_prefs.erase_req = 0u;
     g_comp_identity_dirty = 0u; /* Do not recreate the identity on factory reset. */
 #if defined(ARCH_ARM)
     if (g_nrf_sim_flash_ptr != 0u) return;
+#if defined(TARGET_BOARD_PROMICRO)
+    comp_promicro_wipe_storage();
+#else
     if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
         u32 sz = (g_comp_mcrs_size != 0u) ? g_comp_mcrs_size : 0x10000u;
         for (u32 off = 0u; off + OTA_SECTOR_SIZE <= sz; off += OTA_SECTOR_SIZE) {
@@ -1151,6 +1172,7 @@ static void comp_factory_erase_flash(void) {
     _app_fl_erase(NULL, BLE_BONDS_FLASH_B, OTA_SECTOR_SIZE);
     _app_fl_erase(NULL, UI_PREFS_FLASH_A, OTA_SECTOR_SIZE);
     _app_fl_erase(NULL, UI_PREFS_FLASH_B, OTA_SECTOR_SIZE);
+#endif
 #else
     if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u) return;
     u32 lim = g_esp_comp_size;
@@ -1890,11 +1912,23 @@ static u32 arm_trial_sector(u8 board_id) {
 
 #if defined(TARGET_BOARD_PROMICRO)
 #include "promicro_recovery_usb.h"
+static void comp_promicro_recovery_reset(void) {
+    comp_promicro_wipe_storage();
+    for (u32 i = 0u; i < 20u; i++) {
+        hal_wdt_feed();
+        hal_usbd_poll();
+        hal_delay_ms(10u);
+    }
+    hal_reboot();
+}
+
 /* The normal protocol dispatcher is never reached. */
 static __attribute__((noreturn)) void comp_identity_recovery(void) {
+    PromicroRecoveryUsb st = { { 0u }, 0u, 0u };
     for (;;) {
         hal_wdt_feed();
-        if (promicro_recovery_usb_poll(hal_usbd_poll, hal_serial_read_byte, hal_serial_write) < 0)
+        if (promicro_recovery_usb_poll_ex(&st, hal_usbd_poll, hal_serial_read_byte,
+                                          hal_serial_write, comp_promicro_recovery_reset) < 0)
             hal_sleep_wfe();
     }
 }

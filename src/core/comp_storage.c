@@ -907,11 +907,14 @@ static u32 comp_load_mcrs_flash(NodeState *node, const FlashOps *fl,
         }
         if (got_id) {
             if (strict_id) {
-                u32 native = mc_identity_read_pair(fl, comp_base, scratch_4k, 0u);
-                if (native == MC_ID_HOLD ||
-                    (native == MC_ID_OK &&
-                     (mc_identity_decode(scratch_4k, 0u, NULL, NULL) != MC_ID_OK ||
-                      memcmp(node->pub_key, scratch_4k + 64u, 32u)))) return MC_ID_HOLD;
+                /* During in-place OTA, comp_base (STAGING_IP) legitimately holds
+                 * raw firmware staging bytes until mc_companion_lnt_take_back().
+                 * Only hold if comp_base still contains a different valid MCRS key. */
+                u32 native = mc_identity_read_pair(fl, comp_base, scratch_4k, 1u);
+                if (native == MC_ID_OK &&
+                    (mc_identity_decode(scratch_4k, 0u, NULL, NULL) != MC_ID_OK ||
+                     memcmp(node->pub_key, scratch_4k + 64u, 32u) != 0))
+                    return MC_ID_HOLD;
             }
             g_comp_mcrs_lent = 1u;
             return 1u;
@@ -1017,7 +1020,7 @@ u32 mc_promicro_companion_identity_boot(NodeState *node, const FlashOps *fl, u8 
         if (!rng_fill || !mc_identity_proven_blank(fl, home, home_len) ||
             !mc_identity_proven_blank(fl, 0x0008A000u, 0x00004000u) ||
             !mc_identity_proven_blank(fl, 0x000D1000u, 0x00005000u) ||
-            !mc_identity_proven_blank(fl, 0x000D9000u, 0x00011000u)) return MC_ID_HOLD;
+            !mc_identity_proven_blank(fl, 0x000DA000u, 0x00010000u)) return MC_ID_HOLD;
         u8 seed[MC_SEED_SIZE];
         rng_fill(seed, sizeof(seed));
         mc_ed25519_from_seed(seed, node->prv_key, node->pub_key);

@@ -55,15 +55,42 @@ static void put_identity(u32 a, u32 seq, const u8 *id) {
     memcpy(flash_data + a + 16u, id, 96u);
 }
 
-static u32 usb_polls, usb_writes;
+static u32 usb_polls, usb_writes, usb_resets;
 static i32 usb_next = -1;
 static void test_poll(void) { usb_polls++; }
 static i32 test_read(void) { return usb_next; }
+static void test_reset(void) { usb_resets++; }
 static void test_write(const u8 *buf, u32 len) {
     static const u8 prefix[] = "Pro Micro identity unresolved. Radio/BLE off.";
+    static const u8 wiping[] = "Wiping Pro Micro storage";
+    if (len >= sizeof(wiping) - 1u && memcmp(buf, wiping, sizeof(wiping) - 1u) == 0) {
+        usb_writes++;
+        return;
+    }
     CHECK(len > sizeof(prefix), "usb_nonempty_status");
     CHECK_MEM(buf, prefix, sizeof(prefix) - 1u, "usb_fixed_status");
     usb_writes++;
+}
+
+static void put_lnt_identity(u32 a, const u8 *id) {
+    mc_wr_le32(flash_data + a + 0u, 0x5352434Du); /* "MCRS" */
+    mc_wr_le32(flash_data + a + 4u, 0x544E4C2Du); /* "-LNT" */
+    mc_wr_le32(flash_data + a + 8u, 1u);
+    mc_wr_le32(flash_data + a + 12u, 0u);
+    u32 r = a + 16u;
+    mc_wr_le32(flash_data + r + 0u, 0x5252434Du); /* "MCRR" */
+    flash_data[r + 4u] = 1u; /* TAG_BLOB */
+    flash_data[r + 5u] = 0u; /* key 0 = identity */
+    mc_wr_le16(flash_data + r + 6u, 96u);
+    mc_wr_le32(flash_data + r + 8u, mc_crc32(0u, id, 96u));
+    memcpy(flash_data + r + 12u, id, 96u);
+}
+
+static void feed_usb(PromicroRecoveryUsb *st, const char *s) {
+    while (*s) {
+        usb_next = (u8)*s++;
+        (void)promicro_recovery_usb_poll_ex(st, test_poll, test_read, test_write, test_reset);
+    }
 }
 
 void test_main(void) {
@@ -132,7 +159,9 @@ void test_main(void) {
     t_pass("interrupted_native_copy_preserves_source_and_never_automatically_reformats");
 
     clear();
-    CHECK_EQ(boot(), MC_ID_OK, "proven_blank_can_provision");
+    /* Residual installer RECORD page at 0xD9000 must not block blank provisioning. */
+    mc_wr_le32(flash_data + 0x000D9000u, 0x5352434Du);
+    CHECK_EQ(boot(), MC_ID_OK, "proven_blank_with_record_page_can_provision");
     CHECK_EQ(rng_calls, 1u, "one_new_identity");
     u8 pub[32];
     memcpy(pub, node.pub_key, 32u);
@@ -142,6 +171,23 @@ void test_main(void) {
     CHECK_EQ(writes | erases, 0u, "fresh_restart_readonly");
     CHECK_EQ(rng_calls, 1u, "no_second_key_generation");
     t_pass("blank_provisioning_readback_and_restart");
+
+    /* In-place OTA MCRS-LNT boot: HOME holds raw firmware staging bytes until take-back. */
+    clear();
+    put_lnt_identity(0x000D1000u, record);
+    memset(flash_data + HOME, 0x3Cu, 256u);
+    CHECK_EQ(boot(), MC_ID_OK, "lnt_boots_with_ota_staging_in_home");
+    CHECK_MEM(node.pub_key, record + 64u, 32u, "lnt_same_public_identity");
+    CHECK_EQ(g_comp_mcrs_lent, 1u, "lnt_flag_set_for_take_back");
+    CHECK_EQ(writes | erases | rng_calls, 0u, "lnt_boot_readonly");
+    /* Conflicting valid MCRS identity in HOME must still hold. */
+    u8 other_seed[32], other_rec[96];
+    memset(other_seed, 0x77, sizeof(other_seed));
+    mc_ed25519_from_seed(other_seed, other_rec, other_rec + 64u);
+    put_identity(HOME, 1u, other_rec);
+    CHECK_EQ(boot(), MC_ID_HOLD, "lnt_conflicting_native_identity_holds");
+    t_pass("mcrs_lnt_inplace_ota_boot_and_conflict_guard");
+
     CHECK_EQ(promicro_recovery_usb_poll(test_poll, test_read, test_write), (u32)-1, "late_usb_attach");
     usb_next = 0x71; /* other input never enters the normal dispatcher */
     (void)promicro_recovery_usb_poll(test_poll, test_read, test_write);
@@ -151,6 +197,13 @@ void test_main(void) {
     (void)promicro_recovery_usb_poll(test_poll, test_read, test_write);
     CHECK_EQ(usb_writes, 2u, "repeatable_status_on_enter");
     CHECK_EQ(usb_polls, 4u, "unconditional_usb_poll_services_touch");
-    t_pass("recovery_usb_replies_on_enter_and_always_services_stock_usb_poll");
+    PromicroRecoveryUsb rst = { { 0u }, 0u, 0u };
+    feed_usb(&rst, "<reset\n");
+    feed_usb(&rst, "reset1\n");
+    feed_usb(&rst, "re\n");
+    CHECK_EQ(usb_resets, 0u, "partial_or_binary_input_never_wipes");
+    feed_usb(&rst, "resX\bet\r");
+    CHECK_EQ(usb_resets, 1u, "exact_reset_line_triggers_wipe");
+    t_pass("recovery_usb_replies_on_enter_and_accepts_explicit_reset");
     sys_exit(0);
 }
