@@ -240,6 +240,14 @@ u32  mc_companion_load_channels(const FlashOps *fl, u32 comp_base, u8 *scratch_4
 u32  mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size);
 u32  mc_companion_load_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k);
 #if defined(ARCH_ARM)
+u32 mc_identity_decode(const u8 *record, u32 public_first, u8 *private_out, u8 *public_out);
+u32 mc_identity_read_pair(const FlashOps *ops, u32 base, u8 *out, u32 historical);
+u32 mc_identity_read_lfs(const u8 *flash, u32 len, u8 *out);
+u32 mc_identity_proven_blank(const FlashOps *ops, u32 start, u32 len);
+u32 mc_promicro_companion_identity_boot(NodeState *node, const FlashOps *fl, u8 *scratch,
+                                       u32 *out_fem_lna, const u8 *lfs, u32 lfs_size,
+                                       void (*rng_fill)(u8 *, u32));
+
 u32  mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
                                   u8 *scratch_4k, u32 *out_fem_lna);
 u32  mc_companion_lnt_take_back(NodeState *node, const FlashOps *fl, u8 *scratch_4k);

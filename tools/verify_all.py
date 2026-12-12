@@ -219,6 +219,11 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 *crt, "tests/test_ble_drv.c",
             ]),
         ]
+        if arch == "arm":
+            arch_suites.append(("promicro-identity", "arm-promicro-identity", arch, [
+                *crypto, *core, *proto_no_ui, *ota, *net, radio,
+                *crt, "tests/mock_hal.c", "tests/test_promicro_identity.c",
+            ]))
         if arch == "xtensa":
             arch_suites.append(("comp-identity", "xtensa-comp-identity", arch, [
                 *crt, "src/proto/storage_fs.c", "tests/test_comp_identity_reboot.c",

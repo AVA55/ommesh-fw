@@ -815,8 +815,11 @@ static void comp_init_ota_policy(u8 board_id) {
 #endif
 }
 
-u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
-                                 u8 *scratch_4k, u32 *out_fem_lna) {
+static u32 comp_load_mcrs_flash(NodeState *node, const FlashOps *fl,
+                                 u8 *scratch_4k, u32 *out_fem_lna, u32 strict_id) {
+#if defined(ROLE_COMPANION) && !defined(TARGET_BOARD_PROMICRO)
+    strict_id = 0u;
+#endif
     u32 got_id = 0u;
     comp_init_ota_policy(0u);
 #ifdef MC_ALERT_FEATURE
@@ -845,27 +848,42 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     }
 
     /* Step A: MCRS-LNT lent-partition rescue */
-    if (lv.a0_base != 0u && lnt_read(&lv, 0u, scratch_4k, 16u) == 0 &&
+    i32 lent = lv.a0_base != 0u ? lnt_read(&lv, 0u, scratch_4k, 16u) : -1;
+    if (strict_id && lent != 0) return MC_ID_HOLD;
+    if (lv.a0_base != 0u && lent == 0 &&
         mc_rd_le32(scratch_4k) == 0x5352434Du &&
         mc_rd_le32(scratch_4k + 4u) == 0x544E4C2Du) {
         u32 vcap = (lv.a0_end - lv.a0_base) + (lv.a1_end - lv.a1_base);
         u32 at = 16u;
         while (at + 12u <= vcap) {
             u8 hdr[12];
-            if (lnt_read(&lv, at, hdr, 12u) != 0) break;
+            if (lnt_read(&lv, at, hdr, 12u) != 0) {
+                if (strict_id) return MC_ID_HOLD;
+                break;
+            }
             if (mc_rd_le32(hdr) != 0x5252434Du) break; /* "MCRR" */
             u8  tag  = hdr[4];
             u8  key  = hdr[5];
             u16 dlen = mc_rd_le16(hdr + 6u);
             u32 want_crc = mc_rd_le32(hdr + 8u);
             u32 rec_sz = ((u32)dlen + 15u) & ~3u;
-            if (at + rec_sz > vcap) break;
-            if (lnt_crc32(&lv, at + 12u, dlen, scratch_4k) == want_crc) {
+            if (at + rec_sz > vcap) {
+                if (strict_id) return MC_ID_HOLD;
+                break;
+            }
+            u32 crc_ok = lnt_crc32(&lv, at + 12u, dlen, scratch_4k) == want_crc;
+            if (strict_id && tag == 1u && key == 0u && (dlen != 96u || !crc_ok))
+                return MC_ID_HOLD;
+            if (crc_ok) {
                 if (tag == 2u) {
                     lnt_stream_contacts(&lv, at + 12u, dlen, scratch_4k);
                 } else if (tag == 1u && dlen <= 3584u) {
                     if (dlen == 0u || lnt_read(&lv, at + 12u, scratch_4k, dlen) == 0) {
                         if (key == 0u && dlen == 96u) {
+                            if (strict_id && mc_identity_decode(scratch_4k, 0u, NULL, NULL) != MC_ID_OK)
+                                return MC_ID_HOLD;
+                            if (strict_id && got_id && memcmp(node->pub_key, scratch_4k + 64u, 32u))
+                                return MC_ID_HOLD;
                             apply_id(node, scratch_4k);
                             got_id = 1u;
                         } else if (key == 1u) {
@@ -880,15 +898,25 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
                             g_comp_bonds_len = blen;
                             memcpy(g_comp_bonds_buf, scratch_4k, blen);
                         }
+                    } else if (strict_id && key == 0u) {
+                        return MC_ID_HOLD;
                     }
                 }
             }
             at += rec_sz;
         }
         if (got_id) {
+            if (strict_id) {
+                u32 native = mc_identity_read_pair(fl, comp_base, scratch_4k, 0u);
+                if (native == MC_ID_HOLD ||
+                    (native == MC_ID_OK &&
+                     (mc_identity_decode(scratch_4k, 0u, NULL, NULL) != MC_ID_OK ||
+                      memcmp(node->pub_key, scratch_4k + 64u, 32u)))) return MC_ID_HOLD;
+            }
             g_comp_mcrs_lent = 1u;
             return 1u;
         }
+        if (strict_id) return MC_ID_HOLD;
     }
 
 #ifdef MC_ALERT_FEATURE
@@ -896,6 +924,16 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
 #endif
     /* Step B: Direct COMPANION_REGION CompBlob + Clock Journal + MCLG */
     if (!mc_storage_load_pair_safe) return 0u;
+    if (strict_id) {
+        u32 evidence = mc_identity_read_pair(fl, comp_base, scratch_4k, 0u);
+        if (evidence == MC_ID_EMPTY && fallback_base != 0u) {
+            comp_base = fallback_base;
+            comp_size = 0x00038000u;
+            evidence = mc_identity_read_pair(fl, comp_base, scratch_4k, 1u);
+        }
+        if (evidence != MC_ID_OK) return evidence;
+        if (mc_identity_decode(scratch_4k, 0u, NULL, NULL) != MC_ID_OK) return MC_ID_HOLD;
+    } else {
     i32 id_len = mc_storage_load_pair_safe(fl, comp_base, comp_base + 0x1000u, scratch_4k, 128u);
     if (id_len != 96) {
         if (fallback_base == 0u) return 0u;
@@ -903,6 +941,8 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
         comp_size = 0x00038000u;
         id_len = mc_storage_load_pair_safe(fl, comp_base, comp_base + 0x1000u, scratch_4k, 128u);
         if (id_len != 96) return 0u;
+    }
+
     }
 
     g_comp_mcrs_base = comp_base;
@@ -936,6 +976,66 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
         load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
     }
     return got_id;
+}
+
+u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
+                                 u8 *scratch_4k, u32 *out_fem_lna) {
+    return comp_load_mcrs_flash(node, fl, scratch_4k, out_fem_lna, 0u);
+}
+
+u32 mc_promicro_companion_identity_boot(NodeState *node, const FlashOps *fl, u8 *scratch,
+                                       u32 *out_fem_lna, const u8 *lfs, u32 lfs_size,
+                                       void (*rng_fill)(u8 *, u32)) {
+    const u32 home = 0x0008F000u, home_len = 0x00042000u;
+    if (!node || !fl || !scratch || node->board_id != BOARD_PROMICRO ||
+        node->role != MC_ADV_TYPE_CHAT) return MC_ID_HOLD;
+    u32 result = comp_load_mcrs_flash(node, fl, scratch, out_fem_lna, 1u);
+    if (result != MC_ID_EMPTY) return result;
+
+    /* Only documented r90 Companion slots. Never write these old addresses. */
+    u8 legacy[96];
+    u32 old = mc_identity_read_pair(fl, 0x0007B000u, legacy, 1u);
+    if (old == MC_ID_HOLD ||
+        (old == MC_ID_OK &&
+         mc_identity_decode(legacy, 0u, node->prv_key, node->pub_key) != MC_ID_OK))
+        return MC_ID_HOLD;
+
+    /* _main.id is a verified named source; a nonblank unreadable filesystem
+     * is not a blank device. No import from the role-shared ASM log. */
+    if (!lfs || lfs_size == 0u) return MC_ID_HOLD;
+    u32 named = mc_identity_read_lfs(lfs, lfs_size, scratch);
+    if (named == MC_ID_HOLD) return MC_ID_HOLD;
+    if (named == MC_ID_OK &&
+        ((old == MC_ID_OK && memcmp(node->pub_key, scratch, 32u)) ||
+         mc_identity_decode(scratch, 1u, node->prv_key, node->pub_key) != MC_ID_OK))
+        return MC_ID_HOLD;
+
+    if (old == MC_ID_EMPTY && named == MC_ID_EMPTY) {
+        if (!mc_identity_proven_blank(fl, 0x000ED000u, lfs_size)) return MC_ID_HOLD;
+        /* Inspect fixed role-owned and shared settings/log regions for occupancy,
+         * never scan for or import keys from arbitrary application bytes. */
+        if (!rng_fill || !mc_identity_proven_blank(fl, home, home_len) ||
+            !mc_identity_proven_blank(fl, 0x0008A000u, 0x00004000u) ||
+            !mc_identity_proven_blank(fl, 0x000D1000u, 0x00005000u) ||
+            !mc_identity_proven_blank(fl, 0x000D9000u, 0x00011000u)) return MC_ID_HOLD;
+        u8 seed[MC_SEED_SIZE];
+        rng_fill(seed, sizeof(seed));
+        mc_ed25519_from_seed(seed, node->prv_key, node->pub_key);
+    }
+
+    memcpy(legacy, node->prv_key, 64u);
+    memcpy(legacy + 64u, node->pub_key, 32u);
+    if (!mc_storage_save_pair_safe ||
+        !mc_storage_save_pair_safe(fl, home, home + 0x1000u, legacy, 96u) ||
+        mc_identity_read_pair(fl, home, scratch, 0u) != MC_ID_OK ||
+        memcmp(legacy, scratch, 96u) != 0) return MC_ID_HOLD;
+    g_comp_mcrs_base = home;
+    g_comp_mcrs_size = home_len;
+    g_comp_mclg_off = 0u;
+#ifdef MC_ALERT_FEATURE
+    mc_alert_store_native(1u);
+#endif
+    return MC_ID_OK;
 }
 
 static u32 crc32_step(u32 crc, u8 byte) {

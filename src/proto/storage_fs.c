@@ -636,8 +636,8 @@ static u32 ctz32(u32 x) {
     return c;
 }
 
-i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
-                     u32 name_len, u8 *out, u32 out_cap) {
+static i32 lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
+                     u32 name_len, u8 *out, u32 out_cap, u32 *recognized) {
     LfsDirInfo info;
     u32 ctz_blocks[16];
 
@@ -659,6 +659,7 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
     block_count = mc_rd_le32(sb + 16);
     if (block_count < 4u || block_count > mc_udiv32(flash_len, block_size)) return -1;
 
+    if (recognized) *recognized = 1u;
     u32 pair0 = mc_rd_le32(sb + 4);
     u32 pair1 = mc_rd_le32(sb + 8);
 
@@ -685,7 +686,10 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
             off += esize;
         }
         if (found) break;
-        if (!(info.raw_size & 0x80000000u)) return -1;
+        if (!(info.raw_size & 0x80000000u)) {
+            if (recognized && off == limit) *recognized = 0u; /* clean end, name absent */
+            return -1;
+        }
         pair0 = info.tail0;
         pair1 = info.tail1;
     }
@@ -724,6 +728,19 @@ i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
     }
     return (i32)copied;
 }
+i32 mc_lfs_read_file(const u8 *flash, u32 flash_len, const u8 *name,
+                     u32 name_len, u8 *out, u32 out_cap) {
+    return lfs_read_file(flash, flash_len, name, name_len, out, out_cap, NULL);
+}
+
+#if defined(ARCH_ARM)
+u32 mc_identity_read_lfs(const u8 *flash, u32 len, u8 *out) {
+    u32 recognized = 0u;
+    i32 n = lfs_read_file(flash, len, (const u8 *)"_main.id", 8u, out, 97u, &recognized);
+    if (n < 0) return recognized ? MC_ID_HOLD : MC_ID_EMPTY;
+    return n == 96 ? MC_ID_OK : MC_ID_HOLD;
+}
+#endif
 
 u32 mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *out_prv64) {
     u8 key96[96];
@@ -736,6 +753,80 @@ u32 mc_lfs_read_upstream_key(const u8 *flash, u32 flash_len, u8 *out_pub32, u8 *
     if (out_prv64) memcpy(out_prv64, key96 + 32, MC_PRV_KEY_SIZE);
     return 1;
 }
+
+#if defined(ARCH_ARM)
+/* Verify before mutating outputs. The expected order is bound to the named writer,
+ * never guessed from arbitrary flash. Only a derived public value is published. */
+u32 mc_identity_decode(const u8 *record, u32 public_first, u8 *private_out, u8 *public_out) {
+    const u8 *prv = record + (public_first ? 32u : 0u);
+    const u8 *pub = record + (public_first ? 0u : 64u);
+    u8 derived[32];
+    mc_ed25519_derive_pub(prv, derived);
+    if (memcmp(derived, pub, sizeof(derived)) != 0) return MC_ID_HOLD;
+    if (private_out) memcpy(private_out, prv, 64u);
+    if (public_out) memcpy(public_out, derived, 32u);
+    return MC_ID_OK;
+}
+
+/* Unlike generic preference reads, an unresolved identity is not permission to
+ * write. A prior application's bytes in its historical slot aren't an identity. */
+u32 mc_identity_read_pair(const FlashOps *ops, u32 base, u8 *out, u32 historical) {
+    const SfsFlashOps *fl = (const SfsFlashOps *)ops;
+    u32 seq[2] = {0, 0}, valid = 0, recognized = 0, unreadable = 0;
+    if (!fl || !fl->read || !out) return MC_ID_HOLD;
+    for (u32 i = 0; i < 2; i++) {
+        u32 addr = base + i * SFS_SECTOR, magic, n;
+        if (!fl_read(fl, addr, (u8 *)&magic, sizeof(magic))) { unreadable = 1; continue; }
+        if (magic != SFS_BLOB_MAGIC) {
+            if (historical && magic == 0xFFFFFFFFu) {
+                u32 meta[3];
+                if (!fl_read(fl, addr + 4u, (u8 *)meta, sizeof(meta))) return MC_ID_HOLD;
+                if (meta[0] != 0xFFFFFFFFu && meta[1] == 96u) recognized = 1u;
+            }
+            continue;
+        }
+        recognized = 1;
+        u32 state = pair_read_slot(fl, addr, &seq[i], &n);
+        if (state == 0u) unreadable = 1;
+        if (state == 2u) {
+            if (n != 96u) return MC_ID_HOLD;
+            valid |= 1u << i;
+        }
+    }
+    /* Both known on-chip slots must be readable before making a decision. */
+    if (unreadable) return MC_ID_HOLD;
+    if (!valid) {
+        if (recognized) return MC_ID_HOLD;
+        if (!historical) {
+            /* Check the writable home is truly blank, not torn data lacking a
+             * committed header. This scan does not run on normal boots. */
+            u32 buf[16];
+            for (u32 off = 0; off < 2u * SFS_SECTOR; off += sizeof(buf)) {
+                if (!fl_read(fl, base + off, (u8 *)buf, sizeof(buf))) return MC_ID_HOLD;
+                for (u32 k = 0; k < sizeof(buf)/sizeof(buf[0]); k++)
+                    if (buf[k] != ~0u) return MC_ID_HOLD;
+            }
+        }
+        return MC_ID_EMPTY;
+    }
+    if (valid == 3u && (seq[0] == seq[1] || seq[1] - seq[0] == 0x80000000u)) return MC_ID_HOLD;
+    u32 i = (valid == 2u || (valid == 3u && (i32)(seq[1] - seq[0]) > 0)) ? 1u : 0u;
+    return fl_read(fl, base + i * SFS_SECTOR + SFS_HEADER, out, 96u) ? MC_ID_OK : MC_ID_HOLD;
+}
+
+u32 mc_identity_proven_blank(const FlashOps *ops, u32 start, u32 len) {
+    u32 buf[16];
+    const SfsFlashOps *fl = (const SfsFlashOps *)ops;
+    while (len != 0u) {
+        u32 n = len < sizeof(buf) ? len : sizeof(buf);
+        if (!fl_read(fl, start, (u8 *)buf, n)) return 0u;
+        for (u32 i = 0u; i < n; i++) if (((const u8 *)buf)[i] != 0xFFu) return 0u;
+        start += n;
+        len -= n;
+    }
+    return 1u;
+}
+#endif
 
 /* ============================================================================
  * 4. Crash Log Record & Format (E01..E08)

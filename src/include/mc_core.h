@@ -8,6 +8,10 @@
 #include "mc_consts.h"
 #include "mc_types.h"
 
+#if defined(ARCH_ARM)
+enum { MC_ID_EMPTY = 0u, MC_ID_OK = 1u, MC_ID_HOLD = 2u };
+#endif
+
 typedef struct {
     u32 freq_hz;
     u32 bw_hz;

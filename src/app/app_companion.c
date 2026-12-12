@@ -1888,6 +1888,19 @@ static u32 arm_trial_sector(u8 board_id) {
     return 0x000E2000u;
 }
 
+#if defined(TARGET_BOARD_PROMICRO)
+#include "promicro_recovery_usb.h"
+/* The normal protocol dispatcher is never reached. */
+static __attribute__((noreturn)) void comp_identity_recovery(void) {
+    for (;;) {
+        hal_wdt_feed();
+        if (promicro_recovery_usb_poll(hal_usbd_poll, hal_serial_read_byte, hal_serial_write) < 0)
+            hal_sleep_wfe();
+    }
+}
+
+#endif
+
 static void comp_boot_init(void) {
     memset(&g_node_state, 0, sizeof(g_node_state));
     g_node_state.advert_loc_policy = ADVERT_LOC_NONE; /* Companion location is opt-in. */
@@ -1921,14 +1934,29 @@ static void comp_boot_init(void) {
     u32 flash_base = mc_rd_le32(board_config + BCFG_FLASH_ADDR);
     mc_wr_le32(g_app_flash_ops + 16u, flash_base);
 
+    /* Hardware only; the ARM installer simulator retains its established path.
+     * Resolve identity before RECORD cleanup, any trial writes, and RF/BLE init. */
+    u32 guarded = 0u;
+    u32 loaded = 0u;
+#if defined(TARGET_BOARD_PROMICRO)
+    guarded = bid == BOARD_PROMICRO && g_nrf_sim_flash_ptr == 0u;
+    if (guarded) {
+        loaded = mc_promicro_companion_identity_boot(&g_node_state, (const FlashOps *)g_app_flash_ops,
+                      g_plan_buf, &g_fem_lna_en, (const u8 *)(uintptr_t)LFS_UPSTREAM_ADDR,
+                      LFS_UPSTREAM_SIZE, hal_rng_fill);
+        if (loaded != MC_ID_OK) comp_identity_recovery();
+    }
+
+#endif
+
     /* Clear residual meshcore-rs / T-Echo QSPI installer RECORD page */
     u32 rec_addr = 0x000D9000u;
     if (bid == BOARD_T096 || bid == BOARD_MESHPOCKET) rec_addr = 0x0008F000u;
     else if (bid == BOARD_TECHO) rec_addr = 0x011FF000u;
     if (rec_addr != 0u) {
         u8 tmp4[4];
-        _app_fl_read(NULL, rec_addr, tmp4, 4u);
-        if (mc_rd_le32(tmp4) != 0xFFFFFFFFu) {
+        if (_app_fl_read(NULL, rec_addr, tmp4, 4u) == MC_FL_OK &&
+            mc_rd_le32(tmp4) != 0xFFFFFFFFu) {
             _app_fl_erase(NULL, rec_addr, OTA_SECTOR_SIZE);
         }
     }
@@ -1965,7 +1993,9 @@ static void comp_boot_init(void) {
     mc_ack_table_init(NULL);
 
     /* Load MCRS CompBlob + MCLG contacts */
-    u32 loaded = mc_companion_load_mcrs_flash(&g_node_state, (const FlashOps *)g_app_flash_ops, g_plan_buf, &g_fem_lna_en);
+    if (!guarded)
+        loaded = mc_companion_load_mcrs_flash(&g_node_state, (const FlashOps *)g_app_flash_ops,
+                                              g_plan_buf, &g_fem_lna_en);
     g_comp_ota_policy.board_id = g_ota_sess[58];
     *(const void **)(g_ota_sess + 8u) = &g_comp_ota_policy;
     g_unix_ms = sec_to_ms64(g_node_state.rtc_sec);
