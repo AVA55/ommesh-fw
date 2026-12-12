@@ -148,8 +148,8 @@ _Static_assert(offsetof(NodeState, neighbor_count)     == NODE_OFF_NEIGHBOR_COUN
 _Static_assert(offsetof(NodeState, neighbors)          == NODE_OFF_NEIGHBORS,          "NODE_OFF_NEIGHBORS");
 _Static_assert(offsetof(NodeState, pass_win_ms)        == NODE_OFF_PASS_WIN_MS,        "NODE_OFF_PASS_WIN_MS");
 _Static_assert(offsetof(NodeState, pass_fails)         == NODE_OFF_PASS_FAILS,         "NODE_OFF_PASS_FAILS");
-_Static_assert(offsetof(NodeState, seen_size)          == 1002,                       "NODE_OFF_SEEN_SIZE");
-_Static_assert(offsetof(NodeState, flood_ttl)          == 1004,                       "NODE_OFF_FLOOD_TTL");
+_Static_assert(offsetof(NodeState, seen_size)          == NODE_OFF_SEEN_SIZE,          "NODE_OFF_SEEN_SIZE");
+_Static_assert(offsetof(NodeState, flood_ttl)          == NODE_OFF_FLOOD_TTL,          "NODE_OFF_FLOOD_TTL");
 _Static_assert(offsetof(NodeState, temp_valid)         == NODE_OFF_TEMP_VALID,         "NODE_OFF_TEMP_VALID");
 _Static_assert(offsetof(NodeState, flood_max_unscoped) == NODE_OFF_FLOOD_MAX_UNSCOPED, "NODE_OFF_FLOOD_MAX_UNSCOPED");
 _Static_assert(offsetof(NodeState, flood_max_advert)   == NODE_OFF_FLOOD_MAX_ADVERT,   "NODE_OFF_FLOOD_MAX_ADVERT");
@@ -351,6 +351,7 @@ extern u8  g_rptr_ota_owners[128];
 extern u8  g_rptr_wifi_ssid[36];
 extern u8  g_rptr_wifi_pwd[68];
 extern u32 g_rptr_wifi_en;
+extern u32 g_rptr_ble_en;
 extern u8  g_rptr_mqtt_iata[16];
 extern u32 g_rptr_mqtt_brokers;
 
@@ -482,7 +483,7 @@ typedef struct {
     /* Companion-only opt-ins. Never inherit the shared/repeater defaults. */
     u8 comp_local_2m, comp_flood_h;
     u8 comp_advert_rearm; /* volatile bit mask; not serialized */
-    u8  wifi_app_rs;           /* explicit trusted-LAN TCP companion access, off by default */
+    u8 ble_apply_req;     /* volatile: 0=none, 1=start BLE, 2=stop BLE; not serialized */
 } CliPrefs;
 
 #define MC_COMP_ADV_LOCAL 1u

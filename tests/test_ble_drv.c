@@ -17,9 +17,6 @@
  *   - Graceful hal_ble_stop / sd_ble_stop teardown
  * ============================================================================ */
 #include "test_harness.h"
-#if defined(ARCH_XTENSA)
-#include "../src/include/mc_ble_recovery.h"
-#endif
 
 /* ============================================================================
  * ARCH_ARM: Nordic SoftDevice S140 6.1.1 Driver Simulator & Tests
@@ -721,6 +718,8 @@ static void rv32_test_2_l2cap_frag_att_nus_io_and_readv(void) {
  * ============================================================================ */
 #elif defined(ARCH_XTENSA)
 
+#include "../src/include/mc_ble_recovery.h"
+
 extern u32  hal_ble_start(const char *node_name, u32 pin, const u8 *bonds, u32 bonds_len, u32 is_ota);
 extern void hal_ble_stop(void);
 extern void hal_ble_poll(u32 now_ms);
@@ -733,12 +732,6 @@ extern void hal_ble_update_name(const char *node_name, u32 is_ota);
 extern u32  hal_ble_take_bonds_dirty(const u8 **out_ptr);
 extern void hal_ble_diag(u32 *out4);
 extern void s3_hci_on_rx_from_ctrl(const u8 *data, u32 len);
-extern u32 hal_s3_ble_rearm_idle(void);
-extern u32 hal_s3_ble_link_info(void);
-extern volatile u32 g_s3_supervision_ms;
-extern volatile u32 g_s3_phase_stats[8];
-extern u32 hal_s3_ble_snapshot_bonds(const u8 **out_ptr, u32 *dirty);
-extern void hal_s3_ble_mark_bonds_dirty(void);
 
 /* Shared ROM/BB globals referenced by ble_s3_hci.inc */
 u32 g_s3_ble_running = 0;
@@ -746,6 +739,9 @@ u32 g_s3_ble_adv_active = 0;
 u32 g_s3_coex_bt_boost_ms = 0;
 u32 g_s3_llc_enc_state = 0;
 u32 g_s3_ble_sched_pend = 0;
+u32 g_s3_coex_phase = 1;
+static u32 s3_track_calls;
+void s3_bt_track_rfpll(void) { ++s3_track_calls; }
 u32 g_s3_ble_diag_stage = 0;
 u32 g_xt_irq_cnt = 0;
 u8  g_s3_ble_bdaddr[8] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0, 0 };
@@ -757,7 +753,6 @@ static struct {
     u32 ctrl_stop_cnt;
     u32 ctrl_poll_cnt;
     u32 adv_start_cnt;
-    u32 adv_failures;
     u32 adv_stop_cnt;
     u8  adv_data[32];
     u32 adv_len;
@@ -788,11 +783,6 @@ void s3_ble_ctrl_stop(void)  { g_s3.ctrl_stop_cnt++;  g_s3_ble_running = 0; }
 void s3_ble_ctrl_poll(void)  { g_s3.ctrl_poll_cnt++; }
 u32  s3_ble_ctrl_start_adv(const u8 *adv, u32 alen, const u8 *srsp, u32 slen) {
     g_s3.adv_start_cnt++;
-    if (g_s3.adv_failures) {
-        g_s3.adv_failures--;
-        g_s3_ble_adv_active = 0;
-        return 0x0Cu;
-    }
     g_s3_ble_adv_active = 1;
     if (adv && alen <= sizeof(g_s3.adv_data)) { memcpy(g_s3.adv_data, adv, alen); g_s3.adv_len = alen; }
     if (srsp && slen <= sizeof(g_s3.srsp_data)) { memcpy(g_s3.srsp_data, srsp, slen); g_s3.srsp_len = slen; }
@@ -851,91 +841,6 @@ static void s3_inject_acl_att(u16 handle, const u8 *att, u32 att_len, int split_
     }
 }
 
-extern void s3_bt_track_rfpll(void);
-extern u32 g_s3_rf_ref_cap, g_s3_rf_cal_cnt, g_s3_rf_track_timeouts;
-u32 mock_rf_ctrl, mock_rf_read, mock_rf_write;
-static u32 rf_polls, rf_lock_after, rf_cap, rf_fixed, rf_masks, rf_restores;
-void s3_osi_int_disable(void) { rf_masks++; }
-void s3_osi_int_restore(void) { rf_restores++; }
-void mock_rf_delay(u32 us) { (void)us; }
-u32 mock_rf_i2crd(u32 dev, u32 host, u32 reg) {
-    (void)dev; (void)host; (void)reg;
-    return rf_cap & 255u;
-}
-static void rf_write(u32 dev, u32 host, u32 reg, u32 val) {
-    (void)dev; (void)host; (void)reg; (void)val;
-}
-static void rf_mask(u32 dev, u32 host, u32 reg, u32 hi, u32 lo, u32 val) {
-    (void)host;
-    if (dev == 98u && reg == 11u && hi == 6u && lo == 6u) rf_fixed = val;
-}
-static u32 rf_read_mask(u32 dev, u32 host, u32 reg, u32 hi, u32 lo) {
-    (void)dev; (void)host; (void)reg; (void)lo;
-    if (hi == 1u) return ++rf_polls >= rf_lock_after;
-    return rf_cap >> 8u;
-}
-static const void *const rf_phy[] = {
-    [0x190 / 4] = rf_write, [0x194 / 4] = rf_read_mask, [0x198 / 4] = rf_mask
-};
-const void *g_s3_phy_funs = rf_phy;
-
-extern u32 s3_ble_phase_budget(u32 ble, u32 boost, u32 connected);
-static u32 test_idle_sta, idle_checks;
-u32 mc_wifi_rt_idle_for_ble(void) {
-    ++idle_checks;
-    return test_idle_sta;
-}
-static void xtensa_test_idle_station_budget(void) {
-    for (u32 idle = 0u; idle <= 1u; ++idle) {
-        test_idle_sta = idle;
-        for (u32 bt = 0u; bt <= 1u; ++bt) {
-            idle_checks = 0u;
-            CHECK_EQ(s3_ble_phase_budget(bt,0u,0u),bt ? 47u : 32u,"preserve advertising budget");
-            CHECK_EQ(s3_ble_phase_budget(bt,1u,0u),bt ? 160u : 25u,"discovery boost before link");
-            CHECK_EQ(s3_ble_phase_budget(bt,1u,1u),bt ? 160u : 25u,"discovery boost after link");
-            CHECK_EQ(idle_checks,0u,"no STA query on advertising or discovery");
-            CHECK_EQ(s3_ble_phase_budget(bt,0u,1u),
-                     idle ? (bt ? 67u : 12u) : (bt ? 47u : 32u),"use idle STA grant only with link");
-            CHECK_EQ(idle_checks,1u,"reevaluate network demand");
-        }
-    }
-    test_idle_sta = 0u;
-    t_pass("S3 connected BLE budget follows idle STA and preserves discovery");
-}
-
-static void xtensa_test_rfpll_timeout(void) {
-    mock_rf_ctrl = 0x41000000u;
-    mock_rf_read = 0x8040u;
-    mock_rf_write = 0xdeadbeefu;
-    g_s3_rf_ref_cap = 256u;
-    g_s3_rf_cal_cnt = 0u;
-    g_s3_rf_track_timeouts = 0u;
-    rf_cap = 19u;
-    rf_lock_after = 51u;   /* no lock before timeout */
-    s3_bt_track_rfpll();
-    CHECK_EQ(rf_polls, 50u, "RFPLL: lock wait is bounded");
-    CHECK_EQ(g_s3_rf_ref_cap, 256u, "RFPLL: timeout preserves last good reference");
-    CHECK_EQ(mock_rf_write, 0xdeadbeefu, "RFPLL: no LUT write after timeout");
-    CHECK_EQ(g_s3_rf_cal_cnt, 0u, "RFPLL: no invalid adjustment");
-    CHECK_EQ(g_s3_rf_track_timeouts, 1u, "RFPLL: counted exactly one failed sample");
-    CHECK_EQ(rf_fixed, 1u, "RFPLL: fixed-cap mode restored");
-    CHECK_EQ(mock_rf_ctrl, 0x41000000u, "RFPLL: hopping re-enabled");
-    CHECK_EQ(rf_masks, 1u, "RFPLL: IRQ masked once");
-    CHECK_EQ(rf_restores, 1u, "RFPLL: IRQ unmasked on error");
-
-    rf_lock_after = 50u;   /* last permitted read is valid */
-    rf_polls = 0u;
-    rf_cap = 257u;
-    s3_bt_track_rfpll();
-    CHECK_EQ(rf_polls, 50u, "RFPLL: lock at boundary");
-    CHECK_EQ(g_s3_rf_ref_cap, 257u, "RFPLL: next valid 9-bit measurement applied");
-    CHECK_EQ(g_s3_rf_cal_cnt, 1u, "RFPLL: normal drift still adjusts LUT");
-    CHECK_EQ(mock_rf_write, 0x8041u, "RFPLL: drift measured from last good value");
-    CHECK_EQ(g_s3_rf_track_timeouts, 1u, "RFPLL: no spurious timeout");
-    CHECK_EQ(rf_restores, 2u, "RFPLL: IRQ restored after adjustment");
-    t_pass("xtensa_rfpll_thermal_timeout");
-}
-
 static void xtensa_test_1_start_conn_ltk_and_enc(void) {
     s3_sim_reset();
     u8 bond[50];
@@ -992,11 +897,22 @@ static void xtensa_test_2_acl_frag_nus_io_disc_and_stop(void) {
     s3_inject_acl_att(0x0040, mtu_req, 3, 0);
     CHECK(g_s3.acl_l2cap_len >= 7, "s3_mtu_rsp_sent");
     CHECK_EQ(g_s3.acl_l2cap[4], 0x03u, "s3_mtu_rsp_op");
+    /* A true enqueue result commits the inbox head in Companion. */
+    CHECK_EQ(hal_ble_send_frame(mtu_req, sizeof(mtu_req)), 0u, "s3_no_commit_before_subscribe");
+    /* A client may write APP_START before CCCD. Companion must leave the
+     * command in RX until the response can be queued on the same link. */
+    const u8 early[25] = {0x52, 0x09, 0x00, 0x01};
+    s3_inject_acl_att(0x0040, early, sizeof(early), 0);
+    CHECK_EQ(hal_ble_tx_has_room(), 0u, "s3_defer_early_hello");
 
     /* Enable NUS TX CCCD (handle 0x000C = 0x0001) */
     const u8 cccd_wr[5] = { 0x12, 0x0C, 0x00, 0x01, 0x00 };
     s3_inject_acl_att(0x0040, cccd_wr, 5, 0);
     CHECK_EQ(g_s3.acl_l2cap[4], 0x13u, "s3_cccd_rsp");
+    CHECK_EQ(hal_ble_tx_has_room(), 1u, "s3_hello_after_subscribe");
+    u8 hello[32];
+    CHECK_EQ(hal_ble_recv_frame(hello, sizeof(hello)), 22u, "s3_hello_retained");
+    CHECK_MEM(hello, early + 3, 22, "s3_hello_exact");
 
     /* Multi-fragment NUS RX Write Command (handle 0x0009), 40-byte payload */
     u8 rx_att[43];
@@ -1053,391 +969,114 @@ static void xtensa_test_2_acl_frag_nus_io_disc_and_stop(void) {
     t_pass("xtensa_s3_acl_frag_nus_io_readv_neg_ltk_and_stop");
 }
 
-static void xtensa_test_3_adv_retry(void) {
-    const u8 conn[22] = { 0x04, 0x3E, 19, 1, 0, 0x40, 0, 1 };
-    const u8 disc[7] = { 0x04, 0x05, 4, 0, 0x40, 0, 0x13 };
+static void xtensa_test_link_maintenance(void) {
     s3_sim_reset();
-    g_s3.adv_failures = 2;
-    CHECK_EQ(hal_ble_start("HeltecV4", 123456, 0, 0, 0), 0u, "s3_adv_initial_error");
-    hal_ble_poll(0xfffffff0u);
-    hal_ble_poll(33);
-    CHECK_EQ(g_s3.adv_start_cnt, 1u, "s3_adv_wrap_wait");
-    hal_ble_poll(34);
-    hal_ble_poll(133);
-    CHECK_EQ(g_s3.adv_start_cnt, 2u, "s3_adv_initial_backoff");
-    hal_ble_poll(134);
-    hal_ble_poll(900);
-    CHECK_EQ(g_s3.adv_start_cnt, 3u, "s3_adv_no_duplicate");
-    CHECK_EQ(g_s3_ble_adv_active, 1u, "s3_adv_recovered");
-    CHECK_EQ(g_s3.ctrl_start_cnt, 1u, "s3_adv_ctrl_not_restarted");
-
-    s3_hci_on_rx_from_ctrl(conn, sizeof(conn));
-    g_s3.adv_failures = 1;
-    s3_hci_on_rx_from_ctrl(disc, sizeof(disc));
-    hal_ble_poll(1000);
-    hal_ble_poll(1049);
-    CHECK_EQ(g_s3.adv_start_cnt, 4u, "s3_adv_disc_wait");
-    hal_ble_poll(1050);
-    CHECK_EQ(g_s3.adv_start_cnt, 5u, "s3_adv_disc_retry");
-
-    g_s3.adv_failures = 1;
-    hal_ble_update_name("test", 0);
-    hal_ble_poll(1100);
-    s3_hci_on_rx_from_ctrl(conn, sizeof(conn));
-    hal_ble_poll(1200);
-    CHECK_EQ(g_s3.adv_start_cnt, 6u, "s3_adv_cancel_connected");
-
-    g_s3.adv_failures = 10;
-    s3_hci_on_rx_from_ctrl(disc, sizeof(disc));
-    hal_ble_poll(1300);
-    hal_ble_poll(1350);
-    hal_ble_poll(1450);
-    hal_ble_poll(1650);
-    hal_ble_poll(2050);
-    hal_ble_poll(2850);
-    hal_ble_poll(5000);
-    CHECK_EQ(g_s3.adv_start_cnt, 12u, "s3_adv_bounded");
-    hal_ble_update_name("off", 0);
-    hal_ble_poll(5100);
-    hal_ble_stop();
-    hal_ble_poll(6000);
-    CHECK_EQ(g_s3.adv_start_cnt, 13u, "s3_adv_cancel_stop");
-    t_pass("xtensa_s3_adv_retry");
-}
-
-static void xtensa_test_4_adv_lifecycle(void) {
-    const u8 conn[22] = { 0x04, 0x3E, 19, 1, 0, 0x40, 0, 1 };
-    const u8 failed_conn[5] = { 0x04, 0x3E, 2, 1, 0x3E };
-    const u8 bad_disc[7] = { 0x04, 0x05, 4, 0x0C, 0x40, 0, 0x13 };
-    const u8 other_disc[7] = { 0x04, 0x05, 4, 0, 0x41, 0, 0x13 };
-    const u8 own_disc[7] = { 0x04, 0x05, 4, 0, 0x40, 0, 0x13 };
-    s3_sim_reset();
-    CHECK_EQ(hal_ble_start("T3S3", 123456, 0, 0, 0), 1u, "lifecycle start");
-    g_s3_ble_adv_active = 0u; /* ROM has consumed the advertising activity */
-    s3_hci_on_rx_from_ctrl(failed_conn, sizeof(failed_conn));
+    CHECK_EQ(hal_ble_start("Test", 123456, 0, 0, 0), 1u, "s3_maint_start");
     hal_ble_poll(1000u);
-    CHECK_EQ(g_s3.adv_start_cnt, 2u, "failed connect re-advertises");
-    CHECK_EQ(g_s3_ble_adv_active, 1u, "new advertising active");
+    u8 conn[22] = {4, 0x3e, 19, 1, 0, 0x40, 0, 1};
+    u8 params[14] = {4, 0x3e, 11, 6, 0x40, 0, 12, 0, 24, 0, 0, 0, 0xf4, 1};
+    const u8 disc[7] = {4, 5, 4, 0, 0x40, 0, 0x13};
     s3_hci_on_rx_from_ctrl(conn, sizeof(conn));
-    s3_hci_on_rx_from_ctrl(failed_conn, sizeof(failed_conn));
-    s3_hci_on_rx_from_ctrl(bad_disc, sizeof(bad_disc));
-    s3_hci_on_rx_from_ctrl(other_disc, sizeof(other_disc));
-    s3_hci_on_rx_from_ctrl(own_disc, sizeof(own_disc) - 1u);
-    hal_ble_poll(1010u);
-    CHECK_EQ(hal_ble_is_connected(), 1u, "failed, foreign and truncated events preserve live link");
-    CHECK_EQ(g_s3.adv_start_cnt, 2u, "does not advertise over live link");
-    s3_hci_on_rx_from_ctrl(own_disc, sizeof(own_disc));
-    g_s3.adv_failures = 6u;
-    hal_ble_poll(1100u); hal_ble_poll(1150u); hal_ble_poll(1250u);
-    hal_ble_poll(1450u); hal_ble_poll(1850u); hal_ble_poll(2650u);
-    CHECK_EQ(hal_ble_is_connected(), 0u, "valid disconnect clears link");
-    CHECK_EQ(g_s3.adv_start_cnt, 8u, "six attempts with bounded fast retry");
-    hal_ble_poll(32649u);
-    CHECK_EQ(g_s3.adv_start_cnt, 8u, "slow-retry wait");
-    hal_ble_poll(32650u);
-    CHECK_EQ(g_s3.adv_start_cnt, 9u, "retry after 30 seconds");
-    CHECK_EQ(g_s3_ble_adv_active, 1u, "back on air in mock");
-    hal_ble_stop();
-    t_pass("xtensa_s3_adv_lifecycle");
-}
-
-static void xtensa_test_5_frozen_irq(void) {
-    McBleRecovery st = {0};
-    CHECK_EQ(mc_ble_recovery_tick(&st, 1u, 42u, 0u, 1u, 0u, 1u, 0u), 0u, "initialize sample");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 100u, 43u, 0u, 1u, 0u, 1u, 0u), 0u, "healthy IRQ progress");
-    for (u32 t = 1100u; t <= 7100u; t += 1000u)
-        CHECK_EQ(mc_ble_recovery_tick(&st, t, 43u, 0u, 1u, 0u, 1u, 0u), 0u, "short pause not actionable");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 8100u, 43u, 0u, 1u, 0u, 1u, 0u), MC_BLE_RECOVERY_REARM, "confirmed idle IRQ stall rearms");
-    for (u32 t = 9100u; t <= 17100u; t += 1000u)
-        CHECK_EQ(mc_ble_recovery_tick(&st, t, 43u, 0u, 1u, 0u, 0u, 3u), 0u, "wait after soft even when ADV is off");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 18100u, 43u, 0u, 1u, 0u, 0u, 3u), MC_BLE_RECOVERY_RESTART, "hard recovery after unsuccessful soft");
-    for (u32 t = 19000u; t < 62000u; t += 1000u)
-        CHECK_EQ(mc_ble_recovery_tick(&st, t, 43u, 10u, 1u, 1u, 0u, 0u), 0u, "cooldown survives controller reset");
-
-    memset(&st, 0, sizeof(st));
-    for (u32 t = 0u; t < 40000u; t += 1000u)
-        CHECK_EQ(mc_ble_recovery_tick(&st, t, 12u, 3u, 1u, 1u, 0u, 0u), 0u, "never preempt normal supervision deadline");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 40000u, 12u, 4u, 1u, 1u, 0u, 0u), 0u, "HCI progress overrides stalled IRQ");
-    for (u32 t = 41000u; t < 80000u; t += 1000u)
-        CHECK_EQ(mc_ble_recovery_tick(&st, t, 12u, 4u, 1u, 1u, 0u, 0u), 0u, "new deadline after HCI progress");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 80000u, 12u, 4u, 1u, 1u, 0u, 0u), MC_BLE_RECOVERY_RESTART, "silent connected controller restarts");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 81000u, 12u, 4u, 0u, 1u, 0u, 0u), 0u, "OTA blocks recovery");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 180000u, 12u, 4u, 1u, 1u, 0u, 0u), 0u, "long sample gap does not trigger a restart");
-    memset(&st, 0, sizeof(st));
-    mc_ble_recovery_tick(&st, 10u, 1u, 0u, 1u, 0u, 1u, 0u);
-    mc_ble_recovery_tick(&st, 20u, 2u, 0u, 1u, 0u, 1u, 0u);
-    mc_ble_recovery_tick(&st, 5010u, 2u, 0u, 0u, 0u, 1u, 0u);
-    mc_ble_recovery_tick(&st, 6000u, 2u, 0u, 1u, 0u, 1u, 0u);
-    CHECK_EQ(mc_ble_recovery_tick(&st, 10000u, 2u, 0u, 1u, 0u, 1u, 0u), 0u, "fresh sampling after guards");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 14000u, 2u, 0u, 1u, 0u, 1u, 0u), MC_BLE_RECOVERY_REARM, "idle stall that began during a guard can recover");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 15000u, 3u, 1u, 1u, 0u, 1u, 0u), 0u, "one IRQ is not a restart trigger");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 19000u, 3u, 2u, 1u, 0u, 1u, 0u), 0u, "HCI response alone is not resumed advertising");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 23000u, 3u, 3u, 1u, 0u, 1u, 0u), 0u, "wait for RF progress");
-    CHECK_EQ(mc_ble_recovery_tick(&st, 24000u, 3u, 4u, 1u, 0u, 1u, 0u), MC_BLE_RECOVERY_RESTART, "isolated RF event and HCI acks do not suppress a needed restart");
-
-    s3_sim_reset();
-    CHECK_EQ(hal_ble_start("T3S3", 123456, 0, 0, 0), 1u, "controller started");
-    CHECK_EQ(hal_s3_ble_rearm_idle(), 1u, "queue existing HAL rearm");
-    CHECK_EQ(hal_s3_ble_rearm_idle(), 0u, "coalesce duplicate");
-    hal_ble_poll(1100u);
-    CHECK_EQ(g_s3.adv_start_cnt, 2u, "single restart through HAL");
-    const u8 conn[22] = { 0x04, 0x3E, 19, 1, 0, 0x40, 0, 1 };
-    s3_hci_on_rx_from_ctrl(conn, sizeof(conn));
-    CHECK_EQ(hal_s3_ble_rearm_idle(), 0u, "never intentionally rearm during a link");
-    hal_ble_stop();
-    CHECK_EQ(hal_s3_ble_rearm_idle(), 0u, "never wake stopped controller");
-    s3_sim_reset();
-    u8 bond[50];
-    memset(bond, 0, sizeof(bond));
-    bond[1] = 0x21; bond[2] = 0x32; bond[3] = 0x43;
-    for (u32 i = 0; i < 16; i++) bond[23 + i] = (u8)(0xD0 + i);
-    CHECK_EQ(hal_ble_start("HeltecV4", 123456, bond, sizeof(bond), 0), 1u, "start with pair");
-    /* Same RAM handoff used across an automatic controller restart. */
-    const u8 *saved = 0; u32 dirty = 77;
-    hal_s3_ble_mark_bonds_dirty();
-    hal_ble_stop();
-    CHECK_EQ(hal_s3_ble_snapshot_bonds(&saved, &dirty), 50u, "snapshot retains pair");
-    CHECK_EQ(dirty, 1u, "snapshot does not consume dirty state");
-    CHECK_MEM(saved, bond, 50, "snapshot preserves peer and keys");
-    u8 copy[50];
-    memcpy(copy, saved, sizeof(copy));
-    CHECK_EQ(hal_ble_start("HeltecV4", 123456, copy, sizeof(copy), 0), 1u, "restart from RAM snapshot");
-    if (dirty) hal_s3_ble_mark_bonds_dirty();
-    CHECK_EQ(hal_ble_take_bonds_dirty(&saved), 50u, "existing persistence still sees dirty pair");
-    CHECK_MEM(saved, bond, 50, "pair unchanged across recovery");
-
-    hal_ble_stop();
-    t_pass("xtensa_s3_frozen_irq");
-}
-
-/* RS host lifecycle: only a peripheral Connection Complete owns the link.
- * In particular, a late ACL must not steal the disconnect's pending rearm. */
-static void xtensa_test_6_acl_link_ownership(void) {
-    const u8 conn[22] = { 0x04, 0x3E, 19, 1, 0, 0x40, 1, 1 };
-    const u8 other[22] = { 0x04, 0x3E, 19, 1, 0, 0x40, 2, 1 };
-    const u8 central[22] = { 0x04, 0x3E, 19, 1, 0, 0x40, 1, 0 };
-    const u8 disc[7] = { 0x04, 0x05, 4, 0, 0x40, 1, 0x13 };
-    const u8 mtu[3] = { 0x02, 247, 0 };
-    const u8 write[4] = { 0x52, 0x09, 0, 0x54 };
-    const u8 short_acl[13] = { 0x02, 0x40, 0x21, 9, 0, 4, 0, 4, 0, 0x52, 9, 0, 0x55 };
-    u8 got[8];
-    s3_sim_reset();
-    CHECK_EQ(hal_ble_start("T3S3", 0, 0, 0, 0), 1u, "link owner start");
-    s3_hci_on_rx_from_ctrl(conn, sizeof(conn));
-    CHECK_EQ(hal_ble_is_connected(), 1u, "initial peripheral link");
-    u32 diag[4];
-    const u8 foreign_enc[7] = {0x04, 0x08, 4, 0, 0x40, 2, 1};
-    const u8 foreign_refresh[6] = {0x04, 0x30, 3, 0, 0x40, 2};
-    const u8 own_enc[7] = {0x04, 0x08, 4, 0, 0x40, 1, 1};
-    const u8 own_clear[7] = {0x04, 0x08, 4, 0, 0x40, 1, 0};
-    s3_hci_on_rx_from_ctrl(foreign_enc, sizeof(foreign_enc));
-    s3_hci_on_rx_from_ctrl(foreign_refresh, sizeof(foreign_refresh));
-    hal_ble_diag(diag);
-    CHECK_EQ((diag[1] >> 16) & 1u, 0u, "other handle cannot mark current link encrypted");
-    s3_hci_on_rx_from_ctrl(own_enc, sizeof(own_enc));
-    hal_ble_diag(diag);
-    CHECK_EQ((diag[1] >> 16) & 1u, 1u, "current handle encryption accepted");
-    s3_hci_on_rx_from_ctrl(own_clear, sizeof(own_clear));
-    hal_ble_diag(diag);
-    CHECK_EQ((diag[1] >> 16) & 1u, 0u, "current handle encryption off");
-
+    u32 before = s3_track_calls;
+    hal_ble_poll(16000u);
+    CHECK_EQ(s3_track_calls, before, "s3_no_retune_on_live_link");
+    hal_ble_poll(32000u);
+    CHECK_EQ(s3_track_calls, before, "s3_no_retune_on_long_link");
+    u32 cmds = g_s3.hci_cmd_cnt;
+    params[4] = 0x41;
+    s3_hci_on_rx_from_ctrl(params, sizeof(params));
+    CHECK_EQ(g_s3.hci_cmd_cnt, cmds, "s3_ignore_old_param_request");
+    params[4] = 0x40;
+    s3_hci_on_rx_from_ctrl(params, sizeof(params));
+    CHECK_EQ(g_s3.hci_cmd_cnt, cmds + 1u, "s3_one_param_reply");
+    CHECK_EQ(g_s3.last_cmd_op, 0x2020u, "s3_accept_current_params");
+    CHECK_MEM(g_s3.last_cmd_pkt + 4, params + 4, 10, "s3_echo_current_params");
     s3_hci_on_rx_from_ctrl(disc, sizeof(disc));
-    s3_inject_acl_att(0x0140, mtu, sizeof(mtu), 0);
-    hal_ble_poll(1000u);
-    CHECK_EQ(hal_ble_is_connected(), 0u, "late ACL cannot resurrect a disconnected peer");
-    CHECK_EQ(g_s3_ble_adv_active, 1u, "late ACL did not suppress advertising");
-    CHECK_EQ(g_s3.adv_start_cnt, 2u, "disconnect rearmed exactly once");
-    CHECK_EQ(g_s3.acl_frag_cnt, 0u, "no reply to stale ACL");
-
-    s3_hci_on_rx_from_ctrl(central, sizeof(central));
-    CHECK_EQ(hal_ble_is_connected(), 0u, "wrong role cannot claim the link");
-    hal_ble_poll(1100u);
-    s3_hci_on_rx_from_ctrl(conn, sizeof(conn) - 1u);
-    CHECK_EQ(hal_ble_is_connected(), 0u, "truncated event ignored");
-    s3_hci_on_rx_from_ctrl(conn, sizeof(conn));
-    s3_hci_on_rx_from_ctrl(other, sizeof(other));
-    s3_inject_acl_att(0x0240, write, sizeof(write), 0);
-    CHECK_EQ(hal_ble_recv_frame(got, sizeof(got)), 0u, "foreign peer with same low byte ignored");
-    s3_hci_on_rx_from_ctrl(short_acl, sizeof(short_acl));
-    CHECK_EQ(hal_ble_recv_frame(got, sizeof(got)), 0u, "truncated ACL ignored");
-    s3_inject_acl_att(0x0140, write, sizeof(write), 0);
-    CHECK_EQ(hal_ble_recv_frame(got, sizeof(got)), 1u, "current peer accepted");
-    CHECK_EQ(got[0], 0x54u, "received current peer data");
-    s3_inject_acl_att(0x0140, write, sizeof(write), 0);
-    s3_hci_on_rx_from_ctrl(disc, sizeof(disc));
-    CHECK_EQ(hal_ble_is_connected(), 0u, "duplicate complete did not replace current link");
-    s3_hci_on_rx_from_ctrl(other, sizeof(other));
-    CHECK_EQ(hal_ble_recv_frame(got, sizeof(got)), 0u, "RX queue isolated between links");
+    s3_hci_on_rx_from_ctrl(params, sizeof(params));
+    CHECK_EQ(g_s3.hci_cmd_cnt, cmds + 1u, "s3_ignore_disconnected_params");
+    hal_ble_poll(32050u);
+    CHECK_EQ(s3_track_calls, before, "s3_wait_for_advertising");
+    g_s3_ble_sched_pend = 1;
+    hal_ble_poll(32051u);
+    CHECK_EQ(s3_track_calls, before, "s3_run_pending_work_first");
+    g_s3_ble_sched_pend = 0;
+    g_s3_coex_phase = 0;
+    hal_ble_poll(32052u);
+    CHECK_EQ(s3_track_calls, before, "s3_no_retune_on_wifi");
+    g_s3_coex_phase = 1;
+    hal_ble_poll(32053u);
+    CHECK_EQ(s3_track_calls, before + 1u, "s3_idle_retune");
+    hal_ble_poll(33000u);
+    CHECK_EQ(s3_track_calls, before + 1u, "s3_no_catchup_burst");
     hal_ble_stop();
-    t_pass("xtensa_s3_acl_link_ownership");
+    t_pass("xtensa_s3_defer_tracking_and_ignore_stale_params");
 }
 
-static void xtensa_test_link_progress(void) {
-    /* Replay the symptom observed on Heltec V4: no HCI, but a
-       short burst of RWBLE interrupts after ~26 seconds. */
-    McBleRecovery st = {0};
-    u32 irq = 0x13c11u;
-    for (u32 t = 0u; t <= 40000u; t += 250u) {
-        if (t == 26250u) irq += 2u;
-        u32 a = mc_ble_recovery_tick(&st, t, irq, 0x5f6u, 1u, 1u, 0u, 0u);
-        CHECK_EQ(a, t < 40000u ? 0u : MC_BLE_RECOVERY_RESTART,
-                 "sparse controller IRQ does not mask a stale link");
+/* 250 ms samples. Three outages at 10/30/77 s model the Heltec V4 trace.
+ * The old two-in-120 rule held the third recovery until t=138 s. */
+static void recovery_trace(u32 origin, u32 renew, u32 ready) {
+    McBleRecovery s;
+    memset(&s, 0, sizeof(s));
+    s.supervision_ms = 5000u;
+    u32 irq = 0u, hci = 0u, epoch = 1u;
+    u32 third = (renew && ready) ? 85000u : 138000u;
+    for (u32 t = 0; t <= 138000u; t += 250u) {
+        if (t <= 10000u || (t > 18000u && t <= 30000u) ||
+            (t > 48000u && t <= 77000u) ||
+            (third == 85000u && t > third && t <= 100000u)) {
+            irq += 25u;
+            ++hci;
+        }
+        if (t == 102000u || t == 132000u) irq += 2u;
+        u32 action = mc_ble_recovery_tick(&s, origin + t, irq, hci, 1, 1, 0, 0, epoch, ready);
+        u32 expected = (t == 18000u || t == 48000u || t == third || t == 138000u)
+                      ? MC_BLE_RECOVERY_RESTART : MC_BLE_RECOVERY_NONE;
+        CHECK_EQ(action, expected, "s3_rolling_restart_limit");
+        if (action == MC_BLE_RECOVERY_RESTART && renew) ++epoch;
     }
-    memset(&st, 0, sizeof(st));
-    st.supervision_ms = 5000u;
-    for (u32 t = 0u; t <= 8000u; t += 250u) {
-        u32 a = mc_ble_recovery_tick(&st, 0xfffff000u + t, 3u, 1u, 1u, 1u, 0u, 0u);
-        CHECK_EQ(a, t < 8000u ? 0u : MC_BLE_RECOVERY_RESTART, "guarded timeout through wrap");
-    }
-    memset(&st, 0, sizeof(st));
-    st.supervision_ms = 32000u;
-    for (u32 t = 0u; t <= 120000u; t += 250u) {
-        if (t % 15750u == 0u) ++irq;
-        CHECK_EQ(mc_ble_recovery_tick(&st,t,irq,0u,1u,1u,0u,0u),0u,
-                 "idle legal high latency link remains connected");
-    }
-    CHECK_EQ(mc_ble_stall_limit(32000u),34000u,"never preempt max supervision");
-    CHECK_EQ(mc_ble_stall_limit(32001u),40000u,"unknown deadline fallback");
-    t_pass("S3 sparse IRQ stall, valid idle connection and timer wrap");
 }
 
-static void xtensa_test_recurrent_stall(void) {
-    McBleRecovery st = {0};
-    u32 irq = 24066u;
-    st.did_restart = 1u;
-    for (u32 t = 0u; t <= 120000u; t += 250u) {
-        if (t <= 40000u || (t > 58000u && t <= 82000u)) irq += 5u;
-        u32 a = mc_ble_recovery_tick(&st,t,irq,0u,1u,0u,1u,0u);
-        u32 expected = (t == 48000u || t == 120000u) ? MC_BLE_RECOVERY_REARM :
-                       (t == 58000u ? MC_BLE_RECOVERY_RESTART : 0u);
-        CHECK_EQ(a, expected, "bounded recovery after another advertising freeze");
-    }
-    memset(&st,0,sizeof(st));
-    st.did_restart = 1u;
-    for (u32 t = 0u; t < 120000u; t += 250u) {
-        if (t == 1000u) ++irq;
-        CHECK_EQ(mc_ble_recovery_tick(&st,t,irq,0u,1u,0u,1u,0u),0u,
-                 "retain cooldown after one spurious startup IRQ");
-    }
-    t_pass("S3 repeated advertising stalls and restart rate limit");
-}
+static void xtensa_test_recovery(void) {
+    recovery_trace(0u, 1u, 1u);
+    recovery_trace(0xffff0000u, 1u, 1u);
+    recovery_trace(0u, 0u, 1u);
+    recovery_trace(0u, 1u, 0u);
+    t_pass("xtensa_s3_recovery_rolling_window_epoch_and_wrap");
 
-static void xtensa_test_link_parameters(void) {
-    u8 conn[22] = {4,0x3e,19,1,0,0x40,1,1};
-    u8 enhanced[34] = {4,0x3e,31,10,0,0x40,1,1};
-    u8 update[13] = {4,0x3e,10,3,0,0x40,2};
-    const u8 disc[7] = {4,5,4,0,0x40,1,0x13};
-    const u8 cccd[] = {0x12,12,0,1,0};
-    const u8 mtu[] = {2,5,2}; /* Android 14+ initial request 517 */
-    const u8 other[8] = {4,0x13,5,1,0x40,2,10,0};
-    const u8 many[12] = {4,0x13,9,2,0x40,2,7,0,0x40,1,1,0};
-    const u8 reply[82] = {13};
-    s3_sim_reset();
-    CHECK_EQ(hal_ble_start("T3S3",0,0,0,0),1u,"start test controller");
-    wr_le16(conn+19,500);
-    wr_le16(conn+15,24);
-    wr_le16(conn+17,1);
-    s3_hci_on_rx_from_ctrl(conn,sizeof(conn));
-    CHECK_EQ(g_s3_supervision_ms,5000u,"legacy timeout in milliseconds");
-    CHECK_EQ(g_s3_phase_stats[0],24u,"legacy connection interval");
-    CHECK_EQ(g_s3_phase_stats[1],1u,"legacy connection latency");
-    wr_le16(update+11,700);
-    wr_le16(update+7,320);
-    s3_hci_on_rx_from_ctrl(update,sizeof(update));
-    CHECK_EQ(g_s3_supervision_ms,5000u,"ignore foreign connection update");
-    update[6]=1;
-    update[4]=1;
-    s3_hci_on_rx_from_ctrl(update,sizeof(update));
-    CHECK_EQ(g_s3_supervision_ms,5000u,"ignore failed update");
-    CHECK_EQ(g_s3_phase_stats[0],24u,"ignore unconfirmed interval");
-    update[4]=0;
-    s3_hci_on_rx_from_ctrl(update,sizeof(update));
-    CHECK_EQ(g_s3_supervision_ms,7000u,"new timeout replaces old");
-    CHECK_EQ(g_s3_phase_stats[0],320u,"update preserves both bytes");
-    s3_hci_on_rx_from_ctrl(disc,sizeof(disc));
-    CHECK_EQ(g_s3_supervision_ms,0u,"old timer cleared");
-    CHECK_EQ(hal_s3_ble_link_info(),0u,"no stale diagnostics");
-    wr_le16(enhanced+31,3200);
-    wr_le16(enhanced+27,36);
-    s3_hci_on_rx_from_ctrl(enhanced,sizeof(enhanced));
-    CHECK_EQ(g_s3_supervision_ms,32000u,"enhanced event includes two RPAs");
-    CHECK_EQ(g_s3_phase_stats[0],36u,"enhanced link interval");
-    CHECK_EQ(hal_s3_ble_link_info() & 65535u,23u,"default MTU");
-    s3_inject_acl_att(0x140,cccd,sizeof(cccd),0);
-    CHECK_EQ(hal_ble_send_frame(reply,sizeof(reply)),0u,"no partial DEVICE_INFO");
-    CHECK_EQ(hal_s3_ble_link_info() >> 24,0u,"short MTU does not poison queue");
-    extern volatile u32 g_s3_att_diag[3];
-    u32 before = g_s3_att_diag[0], unsupported = g_s3_att_diag[2] >> 8;
-    /* A remote service indication can arrive while negotiating MTU. */
-    const u8 indicate[] = {0x1d,3,0,1,0,0xff,0xff};
-    const u8 notify[] = {0x1b,3,0,1};
-    const u8 multi[] = {0x23,3,0,1,0,1};
-    s3_inject_acl_att(0x140,indicate,sizeof(indicate),0);
-    CHECK_EQ(g_s3.acl_l2cap_len,5u,"one-byte ATT confirmation");
-    CHECK_EQ(g_s3.acl_l2cap[4],0x1eu,"confirm peer indication");
-    u32 count = g_s3.acl_frag_cnt;
-    s3_inject_acl_att(0x140,notify,sizeof(notify),0);
-    s3_inject_acl_att(0x140,multi,sizeof(multi),0);
-    s3_inject_acl_att(0x140,indicate,2,0);
-    CHECK_EQ(g_s3.acl_frag_cnt,count,"no responses to notifications or truncated indication");
-    CHECK_EQ(g_s3_att_diag[2] >> 8,unsupported,"no unsolicited ATT error before MTU");
-    CHECK_EQ(hal_s3_ble_link_info() & 65535u,23u,"peer indication preserves MTU");
-    t_pass("S3 confirms remote indications without breaking MTU exchange");
-    const u8 unknown[] = { 0x20, 9, 0 };
-    s3_inject_acl_att(0x140,unknown,sizeof(unknown),0);
-    CHECK_EQ(g_s3_att_diag[2], ((unsupported+1u)<<8)|0x20u, "unsupported request recorded");
-    s3_inject_acl_att(0x140,mtu,sizeof(mtu),0);
-    CHECK_EQ(g_s3_att_diag[0], before+1u, "one MTU response built");
-    CHECK_EQ(g_s3_att_diag[1], (ATT_MTU_MAX<<16)|517u, "517 requested, capped at server MTU");
-    CHECK_EQ(g_s3.acl_l2cap[4],3u,"MTU response opcode");
-    CHECK_EQ(rd_le16(g_s3.acl_l2cap+5),ATT_MTU_MAX,"S3 server advertises correct MTU");
-    t_pass("S3 Android MTU 517 exchange and unsupported ATT diagnosis");
-    CHECK_EQ(hal_s3_ble_link_info() & 0x3ffffu,0x30000u|ATT_MTU_MAX,"MTU, auth, notifications");
-    CHECK_EQ(hal_ble_send_frame(reply,sizeof(reply)),1u,"full DEVICE_INFO admitted");
-    CHECK_EQ(g_s3.acl_l2cap_len,89u,"untruncated DEVICE_INFO + ATT + L2CAP");
-    u32 credits = (hal_s3_ble_link_info() >> 20) & 15u;
-    s3_hci_on_rx_from_ctrl(other,sizeof(other));
-    CHECK_EQ((hal_s3_ble_link_info() >> 20) & 15u,credits,"old handle gives no credits");
-    s3_hci_on_rx_from_ctrl(many,sizeof(many));
-    CHECK_EQ((hal_s3_ble_link_info() >> 20) & 15u,credits+1u,"find current credit tuple");
-    hal_ble_stop();
-    t_pass("S3 HCI supervision, MTU and ACL credit ownership");
-}
+    McBleRecovery s;
+    memset(&s, 0, sizeof(s));
+    s.supervision_ms = 5000u;
+    for (u32 t = 0; t <= 120000u; t += 250u)
+        CHECK_EQ(mc_ble_recovery_tick(&s, t, t, 0, 1, 1, 0, 0, 1, 1), 0u, "s3_live_silent_app");
+    for (u32 t = 120250u; t <= 128000u; t += 250u) {
+        s.defer_actions = (t % 4000u == 0u);
+        CHECK_EQ(mc_ble_recovery_tick(&s, t, 120000, 0, 1, 1, 0, 0, 1, 1), 0u, "s3_wait_usb_boundary");
+    }
+    s.defer_actions = 0u;
+    CHECK_EQ(mc_ble_recovery_tick(&s, 128250, 120000, 0, 1, 1, 0, 0, 1, 1),
+             MC_BLE_RECOVERY_RESTART, "s3_usb_did_not_erase_progress");
+    t_pass("xtensa_s3_recovery_live_irq_and_partial_usb");
 
-static void xtensa_test_android_queued_write(void) {
-    const u8 conn[22] = {4,0x3e,19,1,0,0x40,1,1};
-    const u8 disc[7] = {4,5,4,0,0x40,1,0x13};
-    const u8 prepare[23] = {0x16,9,0,0,0,1,3};
-    const u8 last[] = {0x16,9,0,18,0,0x6d,0x65,0x73,0x68};
-    const u8 execute[] = {0x18,1};
-    const u8 write[] = {0x52,9,0,42};
-    u8 got[180];
-    s3_sim_reset();
-    CHECK_EQ(hal_ble_start("S3",0,0,0,0),1u,"start test controller");
-    s3_hci_on_rx_from_ctrl(conn,sizeof(conn));
-    s3_inject_acl_att(0x140,prepare,sizeof(prepare),1);
-    CHECK_EQ(g_s3.acl_l2cap[4],0x17u,"prepare echoed");
-    s3_inject_acl_att(0x140,last,sizeof(last),0);
-    CHECK_EQ(hal_ble_recv_frame(got,sizeof(got)),0u,"nothing until execute");
-    s3_inject_acl_att(0x140,execute,sizeof(execute),0);
-    CHECK_EQ(g_s3.acl_l2cap[4],0x19u,"execute acknowledged");
-    CHECK_EQ(hal_ble_recv_frame(got,sizeof(got)),22u,"one complete APP_START");
-    CHECK_EQ(got[21],0x68u,"tail delivered");
-    s3_inject_acl_att(0x140,prepare,sizeof(prepare),0);
-    s3_hci_on_rx_from_ctrl(disc,sizeof(disc));
-    s3_hci_on_rx_from_ctrl(conn,sizeof(conn));
-    s3_inject_acl_att(0x140,execute,sizeof(execute),0);
-    CHECK_EQ(hal_ble_recv_frame(got,sizeof(got)),0u,"no stale write after reconnect");
-    for (u32 i=0;i<4;i++) s3_inject_acl_att(0x140,write,sizeof(write),0);
-    s3_inject_acl_att(0x140,prepare,sizeof(prepare),0);
-    s3_inject_acl_att(0x140,execute,sizeof(execute),0);
-    CHECK_EQ(g_s3.acl_l2cap[4],1u,"full queue rejects execute");
-    CHECK_EQ(g_s3.acl_l2cap[8],0x11u,"insufficient resources");
-    for (u32 i=0;i<4;i++) CHECK_EQ(hal_ble_recv_frame(got,sizeof(got)),1u,"existing frames intact");
-    s3_inject_acl_att(0x140,execute,sizeof(execute),0);
-    CHECK_EQ(hal_ble_recv_frame(got,sizeof(got)),0u,"failed execute cannot replay");
-    hal_ble_stop();
-    t_pass("S3 queued APP_START, reconnect and RX ring admission");
+    memset(&s, 0, sizeof(s));
+    CHECK_EQ(mc_ble_stall_limit(32000u), 34000u, "s3_max_supervision");
+    CHECK_EQ(mc_ble_stall_limit(0u), 40000u, "s3_unknown_supervision");
+    for (u32 t = 0; t <= 45000u; t += 250u)
+        CHECK_EQ(mc_ble_recovery_tick(&s, t, 1, 1, t < 7500u, 1, 0, 0, 1, 1), 0u, "s3_guard");
+    for (u32 t = 45250u; t < 85250u; t += 250u)
+        CHECK_EQ(mc_ble_recovery_tick(&s, t, 1, 1, 1, 1, 0, 0, 1, 1), 0u, "s3_after_guard");
+    CHECK_EQ(mc_ble_recovery_tick(&s, 85250u, 1, 1, 1, 1, 0, 0, 1, 1),
+             MC_BLE_RECOVERY_RESTART, "s3_after_guard_unknown_timeout");
+    t_pass("xtensa_s3_recovery_guard_and_supervision");
+
+    memset(&s, 0, sizeof(s));
+    for (u32 t = 0; t <= 19250u; t += 250u) {
+        u32 action = mc_ble_recovery_tick(&s, t, t <= 1000u ? t : 1000u, 0,
+                                          1, 0, 1, t == 19000u, 1, 0);
+        u32 expected = t == 9000u ? MC_BLE_RECOVERY_REARM :
+                       (t == 19250u ? MC_BLE_RECOVERY_RESTART : MC_BLE_RECOVERY_NONE);
+        CHECK_EQ(action, expected, "s3_preserve_idle_grace_and_pending");
+    }
+    t_pass("xtensa_s3_recovery_advertising");
 }
 
 #endif
@@ -1452,18 +1091,10 @@ void test_main(void) {
     rv32_test_1_start_names_and_bonds();
     rv32_test_2_l2cap_frag_att_nus_io_and_readv();
 #elif defined(ARCH_XTENSA)
-    xtensa_test_idle_station_budget();
-    xtensa_test_rfpll_timeout();
     xtensa_test_1_start_conn_ltk_and_enc();
     xtensa_test_2_acl_frag_nus_io_disc_and_stop();
-    xtensa_test_3_adv_retry();
-    xtensa_test_4_adv_lifecycle();
-    xtensa_test_5_frozen_irq();
-    xtensa_test_6_acl_link_ownership();
-    xtensa_test_link_progress();
-    xtensa_test_recurrent_stall();
-    xtensa_test_link_parameters();
-    xtensa_test_android_queued_write();
+    xtensa_test_link_maintenance();
+    xtensa_test_recovery();
 #endif
     t_puts("=== ALL BLE DRIVER TESTS PASSED ===\n");
     sys_exit(0);

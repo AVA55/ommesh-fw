@@ -146,13 +146,21 @@ static void check_prepare(const u8 *pdu, u32 len) {
 }
 
 static void test_queued_write(const u8 *addr) {
+    /* Peer GATT server indication (0x1D) must get Confirmation (0x1E); 0x1B/0x23 ignored. */
+    u8 rsp[23];
+    const u8 ind[] = { 0x1D, 0x05, 0x00, 0x01, 0x00, 0xFF, 0xFF };
+    const u8 ntf[] = { 0x1B, 0x05, 0x00, 0xAA };
+    mc_ble_init(g_ble, addr, 123456u);
+    CHECK(mc_ble_handle_att(g_ble, ind, sizeof(ind), rsp, sizeof(rsp)) == 1u && rsp[0] == 0x1Eu,
+          "att_indication_confirm");
+    CHECK_EQ(mc_ble_handle_att(g_ble, ntf, sizeof(ntf), rsp, sizeof(rsp)), 0u,
+             "att_notification_ignore");
+
     /* A 22-byte APP_START fits in two Prepare Writes at the default MTU. */
     u8 first[23] = { 0x16, 9, 0, 0, 0, CMD_APP_START, 3, 0, 0, 0, 0,
                      'a','b','c','d','e','f','g','h','i','j','k','l' };
     const u8 last[] = { 0x16, 9, 0, 18, 0, 'm','n','o','p' };
     const u8 execute[] = { 0x18, 1 }, cancel[] = { 0x18, 0 }, bad[] = { 0x18, 2 };
-    u8 rsp[23];
-    mc_ble_init(g_ble, addr, 123456u);
     CHECK_EQ(rd_le16(g_ble + BLE_OFF_MTU), 23, "att_prepare_default_mtu");
     u32 n = mc_ble_handle_att(g_ble, first, sizeof(first), rsp, sizeof(rsp));
     CHECK(n == 5 && rsp[0] == 1 && rsp[1] == 0x16 && rsp[4] == ATT_ERR_INSUFF_AUTH, "att_prepare_auth");

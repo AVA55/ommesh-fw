@@ -163,12 +163,12 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
         h->rx_len = 0u;
         if (op == 0x18u) { /* Execute Write */
             if (req_len != 2u || req[1] > 1u)
-                return att_write_err(rsp, rsp_cap, op, 0u, ATT_ERR_INVALID_PDU);
+                return att_write_err(rsp, rsp_cap, op, 0u, (u8)ATT_ERR_INVALID_PDU);
             if (!rsp_cap) return 0u;
             if (req[1]) {
                 if (!h->authenticated)
                     return att_write_err(rsp, rsp_cap, op, ATT_HANDLE_RX,
-                                         h->keyed ? ATT_ERR_INSUFF_ENC : ATT_ERR_INSUFF_AUTH);
+                                         h->keyed ? (u8)ATT_ERR_INSUFF_ENC : (u8)ATT_ERR_INSUFF_AUTH);
                 h->rx_len = staged;
             }
             rsp[0] = 0x19u;
@@ -176,20 +176,20 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
         }
         /* Any rejected fragment invalidates the entire staged message. */
         if (req_len < 5u || req_len > eff_mtu)
-            return att_write_err(rsp, rsp_cap, op, 0u, ATT_ERR_INVALID_PDU);
+            return att_write_err(rsp, rsp_cap, op, 0u, (u8)ATT_ERR_INVALID_PDU);
         u16 handle = mc_rd_le16(req + 1u);
         if (handle != ATT_HANDLE_RX)
-            return att_write_err(rsp, rsp_cap, op, handle, !handle || handle > ATT_HANDLE_LAST
-                                 ? ATT_ERR_INVALID_HANDLE : ATT_ERR_WRITE_NOT_PERM);
+            return att_write_err(rsp, rsp_cap, op, handle, (!handle || handle > ATT_HANDLE_LAST)
+                                 ? (u8)ATT_ERR_INVALID_HANDLE : (u8)ATT_ERR_WRITE_NOT_PERM);
         if (!h->authenticated)
             return att_write_err(rsp, rsp_cap, op, handle,
-                                 h->keyed ? ATT_ERR_INSUFF_ENC : ATT_ERR_INSUFF_AUTH);
+                                 h->keyed ? (u8)ATT_ERR_INSUFF_ENC : (u8)ATT_ERR_INSUFF_AUTH);
         u32 offset = mc_rd_le16(req + 3u);
         if (offset != staged)
-            return att_write_err(rsp, rsp_cap, op, handle, ATT_ERR_INVALID_OFFSET);
+            return att_write_err(rsp, rsp_cap, op, handle, (u8)ATT_ERR_INVALID_OFFSET);
         u32 n = req_len - 5u;
-        if (!n || offset + n > COMP_MAX_FRAME_SIZE)
-            return att_write_err(rsp, rsp_cap, op, handle, ATT_ERR_INVALID_LEN);
+        if (!n || offset + n > (u32)COMP_MAX_FRAME_SIZE)
+            return att_write_err(rsp, rsp_cap, op, handle, (u8)ATT_ERR_INVALID_LEN);
         memcpy(h->rx_buf + offset, req + 5u, n);
         h->prepared_len = offset + n;
         memcpy(rsp + 1u, req + 1u, req_len - 1u);

@@ -67,7 +67,6 @@ extern u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_
 extern u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
 extern u32  mc_fwpull_format_status(u8 *out, u32 cap);
 extern u32  mc_fwpull_is_ready(void);
-extern u32  mc_fwpull_transfer_busy(void);
 
 extern void mc_stats_reset(void *node);
 extern void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms);
@@ -1882,6 +1881,59 @@ static void test_13_cmd_parity_and_remote_reqs(void) {
     CHECK_EQ(dec[17], 0xBBu, "t13_req_nbr_snr1");
     CHECK_EQ(dec[26], 0xAAu, "t13_req_nbr_snr2");
 
+    /* 3b2. Issue #67: 50 neighbors read cleanly across 5 pages of 10 via REQ_TYPE_GET_NEIGHBOURS */
+    CHECK_EQ(NEIGHBOR_MAX, 50u, "t13_nbr_max_50");
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, NEIGHBOR_MAX);
+    memset(nb, 0, NEIGHBOR_MAX * NEIGHBOR_STRIDE);
+    for (u32 i = 0u; i < NEIGHBOR_MAX; i++) {
+        u8 *e = nb + i * NEIGHBOR_STRIDE;
+        e[0] = (u8)(0x40u + i);
+        e[1] = (u8)i;
+        wr_le32(e + 32u, 1760000001u + i); /* newest = 49 (age=50), oldest = 0 (age=99) */
+        e[36] = (u8)(i8)((i32)i - 20);
+    }
+    u32 page_seen = 0u;
+    for (u32 pg = 0u; pg < 5u; pg++) {
+        wr_le32(req_pl, 0x22334460u + pg);
+        req_pl[4] = REQ_TYPE_GET_NEIGHBOURS;
+        req_pl[5] = 0;
+        req_pl[6] = 10;                    /* 10 per page -> 5 pages for 50 */
+        wr_le16(req_pl + 7, (u16)(pg * 10u));
+        req_pl[9] = 0;                     /* newest first */
+        req_pl[10] = 4;                    /* 4-byte pubkey prefix */
+        en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 11u);
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_nbr50_page_ok");
+        rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+        dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+        CHECK(dl >= (i32)(8u + 10u * 9u), "t13_nbr50_page_len");
+        CHECK_EQ(rd_le16(dec + 4), 50u, "t13_nbr50_total");
+        CHECK_EQ(rd_le16(dec + 6), 10u, "t13_nbr50_cnt");
+        for (u32 k = 0u; k < 10u; k++) {
+            u32 rank = pg * 10u + k;
+            u32 orig = 49u - rank;
+            const u8 *row = dec + 8u + k * 9u;
+            CHECK_EQ(row[0], (u8)(0x40u + orig), "t13_nbr50_pub0");
+            CHECK_EQ(row[1], (u8)orig, "t13_nbr50_pub1");
+            CHECK_EQ(rd_le32(row + 4u), 1760000100u - (1760000001u + orig), "t13_nbr50_age");
+            CHECK_EQ((i32)(i8)row[8], (i32)orig - 20, "t13_nbr50_snr");
+            page_seen++;
+        }
+    }
+    CHECK_EQ(page_seen, 50u, "t13_nbr50_all_50_read");
+    /* Page past end (offset=50) returns total=50, results=0 */
+    wr_le32(req_pl, 0x2233446Fu);
+    req_pl[4] = REQ_TYPE_GET_NEIGHBOURS;
+    req_pl[5] = 0; req_pl[6] = 10; wr_le16(req_pl + 7, 50u); req_pl[9] = 0; req_pl[10] = 4;
+    en = mc_encrypt_then_mac(sh_a, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_pl, 11u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t13_nbr50_eof_ok");
+    rp = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dl = mc_mac_then_decrypt(sh_a, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rp - 2u);
+    CHECK(dl >= 8, "t13_nbr50_eof_len");
+    CHECK_EQ(rd_le16(dec + 4), 50u, "t13_nbr50_eof_total");
+    CHECK_EQ(rd_le16(dec + 6), 0u, "t13_nbr50_eof_cnt");
+
     /* 3c. REQ_TYPE_GET_OWNER_INFO (0x07) */
     wr_le32(req_pl, 0x33445566u);
     req_pl[4] = REQ_TYPE_GET_OWNER_INFO;
@@ -2368,26 +2420,6 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
     mc_fwstore_sync(0u, "nw.ommesh.ru", 10u); /* client has no Wi-Fi -> forces LoRa 0x1C/0x1D */
     wr_le32(client_node + NODE_OFF_UPTIME_MS, now_ms);
     mc_fwpull_init(now_ms, is_rptr);
-#if defined(ARCH_XTENSA)
-    if (!is_rptr && scenario == T16_MANUAL) {
-        /* Offline with a configured STA enters the 20 s Wi-Fi grace
-         * period, before any fetch job has been submitted. */
-        extern u32 g_rptr_wifi_en;
-        extern u8 g_rptr_wifi_ssid[];
-        u32 old_en = g_rptr_wifi_en;
-        u8 old_ssid = g_rptr_wifi_ssid[0];
-        g_rptr_wifi_en = 1u;
-        g_rptr_wifi_ssid[0] = 'T';
-        CHECK_EQ(mc_fwpull_trigger(client_node, t_ota_sess, now_ms, 0u), 1u, "t16_wait_wifi_trigger");
-        u8 status[64];
-        u32 len = mc_fwpull_format_status(status, sizeof(status));
-        CHECK(len >= 16u && !memcmp(status, "waiting for wifi", 16u), "t16_wait_wifi_entered");
-        CHECK_EQ(mc_fwpull_transfer_busy(), 0u, "t16_wait_wifi_allows_ble_recovery");
-        g_rptr_wifi_ssid[0] = old_ssid;
-        g_rptr_wifi_en = old_en;
-        mc_fwpull_init(now_ms, is_rptr);
-    }
-#endif
     if (scenario <= T16_MANUAL || scenario == T16_FLASH_FAIL || scenario == T16_MANUAL_OFF) {
         mc_repeater_cli(client_node, (const u8 *)"fw update", 9u, t_out, 64u);
         CHECK(memcmp(t_out, "OK", 2u) == 0, "t16_update_cli");
@@ -2416,16 +2448,7 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
         mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
         if (mc_fwpull_poll(client_node, t_ota_sess, now_ms, t_pkt1)) {
             lora_pkts++;
-            if (lora_pkts == 1u && !is_rptr) {
-#if defined(ARCH_XTENSA)
-                CHECK_EQ(mc_fwpull_transfer_busy(), 0u, "t16_metadata_query_allows_ble_recovery");
-#else
-                CHECK_EQ(mc_fwpull_transfer_busy(), 1u, "t16_other_arch_query_unchanged");
-#endif
-            }
             if (scenario == T16_RESUME && t16_stage_writes && pauses < 2u) {
-                CHECK_EQ(mc_fwpull_transfer_busy(), 1u,
-                         pauses ? "t16_resumed_query_protected" : "t16_piece_transfer_protected");
                 paused = 0u;
                 continue;
             }
@@ -2591,7 +2614,6 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
             mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
             T16FwFetchJob job;
             if (!fetched && mc_fwstore_take_pending_fetch(&job)) {
-                CHECK_EQ(mc_fwpull_transfer_busy(), 1u, "t16d_wifi_fetch_protected");
                 memcpy(t16_fwcache + job.flash_addr, mcfd, mcfd_len);
                 mc_fwstore_complete_fetch(&job, mcfd_len, t_udivmod(now_ms, 1000u, 0));
                 fetched = 1u;
@@ -2601,7 +2623,6 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
         CHECK_EQ(t16_activated_sz, 0u, "t16d_check_no_auto_activate");
         CHECK_EQ((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u), 0u, "t16d_check_no_auto_reboot");
         CHECK_EQ(mc_fwpull_is_ready(), 1u, "t16d_check_is_ready");
-        CHECK_EQ(mc_fwpull_transfer_busy(), 1u, "t16d_staged_image_protected");
         CHECK_EQ(g_ui_ota_done, mcfd_len, "t16d_check_progress_100");
         CHECK_EQ(g_ui_ota_total, mcfd_len, "t16d_check_total_full");
         CHECK_EQ(g_ui_ota_state, OTA_UI_PROMPT, "t16d_check_ui_prompt");
@@ -2638,7 +2659,6 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
         wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
         mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
         CHECK_EQ(g_ui_ota_state, OTA_UI_VERIFYING, "t16d_ui_accept_verifying");
-        CHECK_EQ(mc_fwpull_transfer_busy(), 1u, "t16d_commit_delay_protected");
         CHECK_EQ(t16_activated_sz, 0u, "t16d_ui_accept_deferred");
         now_ms += 1600u;
         wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);

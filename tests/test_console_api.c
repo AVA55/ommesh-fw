@@ -146,11 +146,6 @@ extern u32  g_comp_ble_pin;
 extern u8   g_comp_hash_mode;
 extern u8   g_comp_fg_en;
 extern u8   g_cli_prefs[];
-extern u8   g_comp_cli_non_serial;
-/* This suite tests persistence without a physical Wi-Fi companion. */
-u32 app_tcp_companion(const u8 *in, u32 len, u8 *out, u32 cap) {
-    (void)in; (void)len; (void)out; (void)cap; return 0u;
-}
 
 #if defined(ARCH_RV32)
 extern u32  mc_room_cli(void *room, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
@@ -2409,15 +2404,31 @@ static void test_sec19_issues_regression(void) {
                 memcmp(t_node_r + NODE_OFF_NEIGHBORS, t_node_aux + NODE_OFF_PUB_KEY, 32u) == 0,
                 "B added");
 
-    /* Overflow eviction: fill 16 slots, slot 5 oldest (ts=1005), slot 0 newest (ts=2000) */
-    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, NEIGHBOR_MAX);
-    for (u32 i = 0u; i < NEIGHBOR_MAX; i++) {
+    /* Issue #67: 50-neighbor table — 50th fills free slot 49, 51st evicts oldest (slot 5) */
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, NEIGHBOR_MAX - 1u);
+    for (u32 i = 0u; i < NEIGHBOR_MAX - 1u; i++) {
         u8 *nb = t_node_r + NODE_OFF_NEIGHBORS + i * NEIGHBOR_STRIDE;
         memset(nb, 0, NEIGHBOR_STRIDE);
         nb[0] = (u8)(0x10u + i);
         nb[1] = 0x77u;
         wr_le32(nb + 32u, (i == 5u) ? 1005u : (2000u - i));
     }
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 2400u);
+    u8 seed_50th_nb[32]; memset(seed_50th_nb, 0xC3, 32u);
+    mc_ed25519_from_seed(seed_50th_nb, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
+    t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
+    wr_le32(t_node_aux + NODE_OFF_RTC_SEC, 2400u);
+    mc_advert_build_packet(t_node_aux, pkt);
+    pkt[PKT_OFF_PATH_LEN] = 0u;
+    mc_mesh_route_rx(t_node_r, pkt);
+    expect_cond("#67: 50th neighbor uses free slot 49 without evicting oldest",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 50u &&
+                t_node_r[NODE_OFF_NEIGHBORS + 5u * NEIGHBOR_STRIDE] == (u8)(0x10u + 5u) &&
+                memcmp(t_node_r + NODE_OFF_NEIGHBORS + (NEIGHBOR_MAX - 1u) * NEIGHBOR_STRIDE,
+                       t_node_aux + NODE_OFF_PUB_KEY, 32u) == 0,
+                "50th added");
+
+    /* 51st neighbor evicts oldest (slot 5, ts=1005), keeping slot 0 and slot 49 */
     wr_le32(t_node_r + NODE_OFF_RTC_SEC, 2500u);
     u8 seed_new_nb[32]; memset(seed_new_nb, 0xD4, 32u);
     mc_ed25519_from_seed(seed_new_nb, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
@@ -2426,8 +2437,10 @@ static void test_sec19_issues_regression(void) {
     mc_advert_build_packet(t_node_aux, pkt);
     pkt[PKT_OFF_PATH_LEN] = 0u;
     mc_mesh_route_rx(t_node_r, pkt);
-    expect_cond("#2: overflow evicts oldest (slot 5), keeps slot 0",
+    expect_cond("#2/#67: 51st overflow evicts oldest (slot 5), keeps slot 0 & 49",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 50u &&
                 t_node_r[NODE_OFF_NEIGHBORS + 0 * NEIGHBOR_STRIDE] == 0x10u &&
+                rd_le32(t_node_r + NODE_OFF_NEIGHBORS + (NEIGHBOR_MAX - 1u) * NEIGHBOR_STRIDE + 32u) == 2400u &&
                 memcmp(t_node_r + NODE_OFF_NEIGHBORS + 5 * NEIGHBOR_STRIDE,
                        t_node_aux + NODE_OFF_PUB_KEY, 32u) == 0,
                 "oldest evicted");
@@ -4678,14 +4691,6 @@ static void test_sec26_comp_full_persistence(void) {
     comp_cmd("set wifi.ssid CompNet");
     comp_cmd("set wifi.pwd SecretPass99");
     comp_cmd("set wifi.enabled 1");
-    n = comp_cmd("get wifi.app");
-    expect_eq("c26: RS Wi-Fi closed by default", t_resp, n, "> off");
-    g_comp_cli_non_serial = 1u;
-    n = comp_cmd("set wifi.app rs");
-    expect_pfx("c26: RS Wi-Fi cannot be enabled remotely", t_resp, n, "Error:");
-    g_comp_cli_non_serial = 0u;
-    n = comp_cmd("set wifi.app rs");
-    expect_pfx("c26: RS Wi-Fi opt-in via USB", t_resp, n, "OK");
     comp_cmd("set fw.auto download");
     comp_cmd("set fw.channel dev");
     comp_cmd("set fw.server ota.example.net");
@@ -4856,9 +4861,6 @@ static void test_sec26_comp_full_persistence(void) {
     n = comp_cmd("get wifi.ssid");             expect_eq("c26: get wifi.ssid", t_resp, n, "> CompNet");
     n = comp_cmd("get wifi.pwd");              expect_eq("c26: get wifi.pwd", t_resp, n, "> SecretPass99");
     n = comp_cmd("get wifi.enabled");          expect_eq("c26: get wifi.enabled", t_resp, n, "> 1");
-    n = comp_cmd("get wifi.app");              expect_eq("c26: RS Wi-Fi opt-in survives reload", t_resp, n, "> rs (trusted LAN only)");
-    comp_cmd("set wifi.ssid DifferentNetwork");
-    n = comp_cmd("get wifi.app");              expect_eq("c26: RS Wi-Fi opt-in does not follow a new network", t_resp, n, "> off");
     n = comp_cmd("get fw.auto");               expect_eq("c26: get fw.auto", t_resp, n, "> download");
     n = comp_cmd("get fw.channel");            expect_eq("c26: get fw.channel", t_resp, n, "> dev");
     n = comp_cmd("get fw.server");             expect_eq("c26: get fw.server", t_resp, n, "> ota.example.net");

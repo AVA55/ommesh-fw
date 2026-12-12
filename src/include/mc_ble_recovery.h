@@ -14,15 +14,17 @@ typedef struct {
     u32 supervision_ms; /* 0 if no validated LE connection parameters */
     u32 soft_ms;
     u32 soft_irq;
-    u32 hard_ms;
-    u32 prior_hard_ms;
+    u32 hard_ms[3]; /* newest first, valid entries counted by recent */
+    u32 epoch;
+    u32 restart_epoch;
     u8  sampled;
     u8  saw_progress;
     u8  connected;
     u8  after_soft;
-    u8  did_restart;
-    u8  paired_restarts;
+    u8  recent;
+    u8  ready_samples;
     u8  live_samples;
+    u8  defer_actions; /* A partial USB command must not erase the radio history. */
 } McBleRecovery;
 
 /* A silent app can have a healthy link. Only consider interrupt cadence
@@ -35,7 +37,8 @@ static inline u32 mc_ble_stall_limit(u32 ms) {
 }
 
 static inline u32 mc_ble_recovery_tick(McBleRecovery *s, u32 now, u32 irq,
-                                       u32 hci, u32 enabled, u32 connected, u32 advertising, u32 pending) {
+                                       u32 hci, u32 enabled, u32 connected, u32 advertising,
+                                       u32 pending, u32 epoch, u32 ready) {
     if (!enabled) {
         /* Pause observation safely through flash/OTA; remember that this
          * controller was live, so a stall inside the guard is recoverable. */
@@ -45,13 +48,13 @@ static inline u32 mc_ble_recovery_tick(McBleRecovery *s, u32 now, u32 irq,
     }
     u32 gap = now - s->last_sample_ms;
     s->last_sample_ms = now;
-    if (s->did_restart && (u32)(now - s->hard_ms) >= 120000u) {
-        s->did_restart = 0u;
-        s->paired_restarts = 0u;
-    }
+    while (s->recent && (u32)(now - s->hard_ms[s->recent - 1u]) >= 120000u)
+        --s->recent;
     u32 irq_progress = s->irq != irq;
     u32 hr = s->hci != hci;
-    u32 rebaseline = !s->sampled || gap > 5000u || s->connected != connected;
+    u32 rebaseline = !s->sampled || gap > 5000u || s->connected != connected || s->epoch != epoch;
+    s->epoch = epoch;
+    if (rebaseline || !connected || !ready) s->ready_samples = 0u;
     if (connected) {
         u32 timeout = s->supervision_ms;
         if (timeout < 100u || timeout > 32000u) timeout = 32000u;
@@ -67,6 +70,8 @@ static inline u32 mc_ble_recovery_tick(McBleRecovery *s, u32 now, u32 irq,
     if (rebaseline || irq_progress || (connected && hr)) {
         if (s->sampled && irq_progress) s->saw_progress = 1u;
         if (!rebaseline && irq_progress && s->live_samples < 16u) ++s->live_samples;
+        if (!rebaseline && connected && ready && irq_progress && s->ready_samples < 16u)
+            ++s->ready_samples;
         s->sampled = 1u;
         s->connected = (u8)connected;
         s->irq = irq;
@@ -79,12 +84,14 @@ static inline u32 mc_ble_recovery_tick(McBleRecovery *s, u32 now, u32 irq,
         /* Ignore an isolated post-rearm IRQ: it does not prove that RF
          * advertising resumed. The escalation timer still runs. */
     }
-    if (s->did_restart) {
-        /* Heltec V4 resumed advertising, then froze again 40 s later. Allow
-         * a second recovery only after sustained RF progress. Maintain
-         * a rolling limit of two restarts per 120 s, at least 30 s apart. */
-        if (s->live_samples < 16u || (u32)(now - s->hard_ms) < 30000u ||
-            (s->paired_restarts && (u32)(now - s->prior_hard_ms) < 120000u))
+    if (s->defer_actions) return MC_BLE_RECOVERY_NONE;
+    if (s->recent) {
+        /* Retain the two-restart budget for advertising and incomplete links.
+         * A newly authenticated, subscribed link with sustained IRQ activity
+         * may recover once more. Never exceed three restarts in 120 seconds. */
+        if (s->live_samples < 16u || (u32)(now - s->hard_ms[0]) < 30000u ||
+            s->recent >= 3u || (s->recent == 2u &&
+                (!connected || !ready || s->ready_samples < 16u || epoch == s->restart_epoch)))
             return MC_BLE_RECOVERY_NONE;
     }
 
@@ -105,11 +112,13 @@ static inline u32 mc_ble_recovery_tick(McBleRecovery *s, u32 now, u32 irq,
         s->after_soft = 1u;
         return MC_BLE_RECOVERY_REARM;
     }
-    s->prior_hard_ms = s->hard_ms;
-    s->paired_restarts = s->did_restart;
-    s->did_restart = 1u;
+    s->hard_ms[2] = s->hard_ms[1];
+    s->hard_ms[1] = s->hard_ms[0];
+    s->hard_ms[0] = now;
+    ++s->recent;
+    s->restart_epoch = epoch;
     s->live_samples = 0u;
-    s->hard_ms = now;
+    s->ready_samples = 0u;
     s->last_progress_ms = now;
     s->sampled = 0u;
     s->saw_progress = 0u;

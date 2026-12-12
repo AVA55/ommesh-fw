@@ -145,7 +145,6 @@ u32 mc_inplace_install_step(u8 *flash_sim, u32 flash_size,
 void mc_ota_init(void *s, const OtaTargetVtable *vt, void *ctx);
 void mc_ota_set_policy(void *s, const ReleasePolicy *pol, u8 board, u8 role, u32 counter);
 u32  mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
-u32  mc_ota_session_busy(const void *session);
 #if defined(ARCH_XTENSA)
 void mc_ota_prime_running_info(void *session);
 #endif
@@ -264,6 +263,5 @@ u32  mc_fwpull_format_status(u8 *out, u32 cap);
 u32  mc_fwpull_format_info(void *node, void *ota_sess, u32 serial, u32 is_comp,
                            u8 *out, u32 cap);
 u32  mc_fwpull_is_ready(void);
-u32  mc_fwpull_transfer_busy(void);
 
 #endif /* MC_OTA_H */

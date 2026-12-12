@@ -103,9 +103,7 @@ s3_rf_calc_sdm24:
 /* ============================================================================
  * u32 s3_rf_tune_read_cap(u32 freq_mhz)
  *   Tunes RFPLL in software auto-cal mode to freq_mhz, waits for lock, and
- *   returns the 9-bit VCO capacitor code (0..511) in a2. a3 returns
- *   remaining attempts (nonzero on lock, zero on timeout). The boot
- *   calibration keeps its existing best-effort behavior.
+ *   returns the 9-bit VCO capacitor code (0..511).
  * ============================================================================ */
     .section .text.s3_rf_tune_read_cap, "ax", @progbits
     .align 4
@@ -171,7 +169,7 @@ s3_rf_tune_read_cap:
     movi    a5, 50
 .Lrftr_poll:
     movi    a10, 20
-    movi    a8, S3_RFPLL_DELAY              /* ets_delay_us */
+    movi    a8, S3_RFPLL_DELAY          /* ets_delay_us */
     callx8  a8
     movi    a10, 98
     movi    a11, 1
@@ -188,7 +186,7 @@ s3_rf_tune_read_cap:
     movi    a10, 98
     movi    a11, 1
     movi    a12, 5
-    movi    a8, S3_RFPLL_I2CRD              /* rom_i2c_readReg */
+    movi    a8, S3_RFPLL_I2CRD          /* rom_i2c_readReg */
     callx8  a8
     extui   a5, a10, 0, 8               /* cap_lo */
     movi    a10, 98
@@ -296,7 +294,7 @@ s3_bt_rf_hw_freq_init:
     s32i    a5, a4, 0
     memw
     movi    a10, 2
-    movi    a8, S3_RFPLL_DELAY              /* ets_delay_us */
+    movi    a8, S3_RFPLL_DELAY          /* ets_delay_us */
     callx8  a8
 
     movi    a2, g_s3_phy_funs
@@ -362,11 +360,11 @@ s3_bt_rf_hw_freq_init:
     movi    a10, 98; movi a11, 1; movi a12, 11; movi a13, 6; movi a14, 6; movi a15, 1
     callx8  a8
     movi    a10, 98; movi a11, 1; movi a12, 11
-    movi    a8, S3_RFPLL_I2CRD              /* rom_i2c_readReg(98,1,11) */
+    movi    a8, S3_RFPLL_I2CRD          /* rom_i2c_readReg(98,1,11) */
     callx8  a8
     extui   a4, a10, 0, 8               /* a4 = val_98_11 */
     movi    a10, 99; movi a11, 1; movi a12, 0
-    movi    a8, S3_RFPLL_I2CRD              /* rom_i2c_readReg(99,1,0) */
+    movi    a8, S3_RFPLL_I2CRD          /* rom_i2c_readReg(99,1,0) */
     callx8  a8
     extui   a5, a10, 0, 8               /* a5 = val_99_0 */
 
@@ -465,7 +463,7 @@ s3_bt_track_rfpll:
     s32i    a5, a4, 0
     memw
     movi    a10, 4
-    movi    a8, S3_RFPLL_DELAY              /* ets_delay_us(4) */
+    movi    a8, S3_RFPLL_DELAY          /* ets_delay_us(4) */
     callx8  a8
 
     /* 2. Re-measure exact 9-bit VCO cap at 2437 MHz */
@@ -497,8 +495,8 @@ s3_bt_track_rfpll:
 
     /* Shift all 85 RFPLL LUT entries (addr = 0, 3, ..., 252) in-place */
     movi    a6, S3_RFPLL_CTRL
-    movi    a7, S3_RFPLL_READ              /* LUT read port */
-    movi    a3, S3_RFPLL_WRITE              /* LUT write port */
+    movi    a7, S3_RFPLL_READ           /* LUT read port */
+    movi    a3, S3_RFPLL_WRITE          /* LUT write port */
     movi    a4, 0                       /* addr = 0..252 step 3 */
 .Lrft_lut_lp:
     memw

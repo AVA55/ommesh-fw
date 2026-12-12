@@ -606,10 +606,10 @@ static u32 ota_probe_running(const OtaTargetVtable *vt, void *ctx, u32 run_cap, 
 }
 
 #if defined(ARCH_XTENSA)
-/* Only for OTA_INFO on the S3 Companion boot session. During a firmware
- * check the puller may request these same 12 bytes once per second.
- * The delta base, staging, signature and commit checks always read the
- * actual image. No information is carried over to a new session. */
+/* Cache OTA_INFO running-image metadata once at boot before BLE/Wi-Fi start
+ * so periodic firmware checks do not re-hash ~250 KiB of SPI flash while
+ * BLE is active. Delta base, staging, signature, and commit checks still
+ * read the actual flash image. */
 static struct {
     const OtaSession *session;
     u32 capacity;
@@ -755,10 +755,6 @@ void mc_ota_sync_active_policy(const ReleasePolicy *pol) {
     if (role  != 0u) s->policy.role  = role;
     if (ctr > s->policy.min_counter) s->policy.min_counter = ctr;
 #endif
-}
-
-u32 mc_ota_session_busy(const void *session) {
-    return session && os_get_state((const OtaSession *)session) != 0u;
 }
 
 u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
