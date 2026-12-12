@@ -149,10 +149,19 @@ static u8 parse_advert_loc(const char *v) {
     return ADVERT_LOC_NONE;
 }
 
+/* A prefix of a corrupted opt-in (e.g. "47oops") is not permission. */
+static u8 parse_comp_interval(const char *v, const char *end, u8 min, u8 max) {
+    u32 value;
+    return mc_cli_parse_u32((const u8 *)v, (u32)(end - v), &value) &&
+           value >= min && value <= max ? (u8)value : 0u;
+}
+
 static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
     u8 rust_loc = 0xffu, old_loc = ADVERT_LOC_NONE, force_none = 0u;
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
+    cp->comp_local_2m = cp->comp_flood_h = 0u;
+    cp->comp_advert_rearm = MC_COMP_ADV_LOCAL | MC_COMP_ADV_FLOOD;
 #if defined(ARCH_ARM)
     /* Both serializers use adc_mult. Rust CompanionPrefs::serialize uses
      * multi_ack/rt_path; our native save_prefs uses multi_acks/rtpath.
@@ -281,12 +290,12 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             cp->rtpath = parse_scaled(v, 1u) ? 1u : 0u;
         } else if ((v = match_pfx(p, "flood_guard=")) != 0) {
             g_comp_fg_en = parse_scaled(v, 1u) ? 1u : 0u;
-        } else if ((v = match_pfx(p, "advert_interval=")) != 0) {
-            u32 ai = parse_scaled(v, 1u);
-            if (ai <= 120u) cp->advert_interval_2m = (u8)ai;
-        } else if ((v = match_pfx(p, "flood_advert_interval=")) != 0) {
-            u32 fai = parse_scaled(v, 1u);
-            if (fai <= 168u) cp->flood_advert_interval = (u8)fai;
+        /* Legacy advert_interval/flood_advert_interval were never scheduled on
+         * Companion, and even an untouched old config serializes flood=47. */
+        } else if ((v = match_pfx(p, "comp_local_2m=")) != 0) {
+            cp->comp_local_2m = parse_comp_interval(v, end, 30u, 120u);
+        } else if ((v = match_pfx(p, "comp_flood_h=")) != 0) {
+            cp->comp_flood_h = parse_comp_interval(v, end, 3u, 168u);
         } else if ((v = match_pfx(p, "int_thresh=")) != 0) {
             u32 it = parse_scaled(v, 1u);
             if (it <= 255u) cp->int_thresh = (u8)it;
@@ -1284,8 +1293,8 @@ u32 mc_companion_save_prefs(NodeState *node, const FlashOps *fl, u32 comp_base, 
     mc_buf_puts(scratch_4k, cap, &pos, "rtpath="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->rtpath); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "flood_guard="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_fg_en); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "hash_mode="); mc_buf_put_u32(scratch_4k, cap, &pos, g_comp_hash_mode); mc_buf_putc(scratch_4k, cap, &pos, '\n');
-    mc_buf_puts(scratch_4k, cap, &pos, "advert_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->advert_interval_2m); mc_buf_putc(scratch_4k, cap, &pos, '\n');
-    mc_buf_puts(scratch_4k, cap, &pos, "flood_advert_interval="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->flood_advert_interval); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_local_2m="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->comp_local_2m); mc_buf_putc(scratch_4k, cap, &pos, '\n');
+    mc_buf_puts(scratch_4k, cap, &pos, "comp_flood_h="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->comp_flood_h); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "int_thresh="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->int_thresh); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "cad="); mc_buf_put_u32(scratch_4k, cap, &pos, cp->cad_enabled); mc_buf_putc(scratch_4k, cap, &pos, '\n');
     mc_buf_puts(scratch_4k, cap, &pos, "rxdelay="); mc_cli_put_fixed(scratch_4k, cap, &pos, cp->rx_delay_x1000, 1000u, 1u); mc_buf_putc(scratch_4k, cap, &pos, '\n');

@@ -743,17 +743,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     case CMD_SEND_SELF_ADVERT: {
         if (cmp_txq_full()) return finish_err(out_frame, &w, ERR_CODE_TABLE_FULL);
         u32 is_flood = (plen >= 2u && in[1] == 1u) ? 1u : 0u;
-        mc_advert_build_packet(node, &g_comp_tx_pkt);
-        if (is_flood) {
-            g_comp_tx_pkt.header   = (u8)((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD);
-            g_comp_tx_pkt.path_len = 0u;
-            mc_companion_apply_flood_scope(&g_comp_tx_pkt);
-        } else {
-            g_comp_tx_pkt.header   = (u8)((MC_PT_ADVERT << 2) | MC_ROUTE_DIRECT);
-            g_comp_tx_pkt.path_len = 0u;
-            g_comp_tx_pkt.tc0      = 0u;
-            g_comp_tx_pkt.tc1      = 0u;
-        }
+        (void)cmp_build_self_advert(node, &g_comp_tx_pkt, is_flood, 0u);
         cmp_mark_own_pkt(node, &g_comp_tx_pkt);
         node->flags |= NODE_FLAG_TX_PENDING;
         return finish_ok(out_frame, &w);
@@ -865,6 +855,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             }
             if (had_scope) {
                 mc_cli_prefs_ensure_init();
+                mc_comp_txq_cancel_periodic(&g_comp_txq, MC_COMP_ADV_FLOOD);
                 g_comp_scope_name[0] = 0u;
                 memset(g_comp_scope_key, 0, 16u);
                 g_cli_prefs.prefs_dirty = 1u;
@@ -883,6 +874,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             g_comp_scope_name[nlen] != 0u ||
             memcmp(g_comp_scope_key, in + 32u, 16u) != 0) {
             mc_cli_prefs_ensure_init();
+            mc_comp_txq_cancel_periodic(&g_comp_txq, MC_COMP_ADV_FLOOD);
             memcpy(g_comp_scope_name, in + 1u, nlen);
             g_comp_scope_name[nlen] = 0u;
             memcpy(g_comp_scope_key, in + 32u, 16u);
