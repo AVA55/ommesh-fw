@@ -744,6 +744,13 @@ u32 mc_ota_owns_session(const void *sess, u32 expected_gen) {
     return (s->session_gen == expected_gen && os_get_owner(s) == expected_gen) ? 1u : 0u;
 }
 
+/* Local puller needs a write receipt; OTA_DATA remains fire-and-forget on the wire. */
+u32 mc_ota_has_chunk(const void *sess, u32 expected_gen, u32 idx) {
+    const OtaSession *s = (const OtaSession *)sess;
+    return mc_ota_owns_session(sess, expected_gen) && idx < s->total_chunks &&
+           (s->rx_bitmap[idx >> 3] & (u8)(1u << (idx & 7u)));
+}
+
 u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
     OtaSession *s = (OtaSession *)sess;
     s->requests++;

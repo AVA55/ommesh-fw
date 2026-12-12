@@ -2258,8 +2258,14 @@ static u32 t16_act(void *ctx, u32 sz, u32 allow_no_rb) {
     t16_activated_sz = sz;
     return OTA_ERR_OK;
 }
+static u32 t16_stage_writes, t16_fail_write;
+static u32 t16_ota_write(void *ctx, u32 off, const u8 *buf, u32 len) {
+    t16_stage_writes++;
+    if (t16_fail_write) return 0u;
+    return m_ota_write(ctx, off, buf, len);
+}
 static const OtaVt t16_ota_vt = {
-    m_ota_cap, m_ota_erase, m_ota_write, m_ota_read, t16_act, t16_rcap, t16_rread,
+    m_ota_cap, m_ota_erase, t16_ota_write, m_ota_read, t16_act, t16_rcap, t16_rread,
 #if defined(ARCH_ARM)
     m_ota_fmt, 0, 0
 #else
@@ -2318,15 +2324,28 @@ static u32 t16_build_mcfd(u8 *out, u8 board, u8 role, u32 ctr,
     return pos;
 }
 
+enum { T16_BAD_SIGNATURE, T16_MANUAL, T16_RESUME, T16_AUTO_OFF, T16_MANUAL_OFF, T16_FLASH_FAIL };
+
 static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
                               const u8 *root_fp, const u8 *mcfd, u32 mcfd_len,
-                              u32 expect_ok) {
+                              u32 scenario) {
     memset(t_ota_sess, 0, sizeof(t_ota_sess));
     memset(t_ota_slot, 0xFF, sizeof(t_ota_slot));
     t16_activated_sz = 0u;
+    t16_stage_writes = 0u;
+    t16_fail_write = scenario == T16_FLASH_FAIL;
     g_ui_ota_prompt_en = is_rptr ? 0u : 1u; /* Companion has display push-OTA prompt enabled */
     g_ui_ota_decision  = 0u;
 
+    u8 root_cmd[76];
+    static const char hex[] = "0123456789abcdef";
+    memcpy(root_cmd, "set fw.root ", 12u);
+    for (u32 k = 0u; k < 32u; k++) {
+        root_cmd[12u + k * 2u] = hex[root_fp[k] >> 4];
+        root_cmd[13u + k * 2u] = hex[root_fp[k] & 15u];
+    }
+    mc_repeater_cli(client_node, root_cmd, sizeof(root_cmd), t_out, 64u);
+    CHECK(memcmp(t_out, "OK", 2u) == 0, "t16_root_cli");
     mc_ota_init(t_ota_sess, &t16_ota_vt, t_ota_slot);
     static T16RelPolicy pol;
     pol.roots = root_fp; pol.roots_count = 1u;
@@ -2345,13 +2364,20 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
 
     u32 now_ms = 10000u;
     mc_fwstore_sync(0u, "nw.ommesh.ru", 10u); /* client has no Wi-Fi -> forces LoRa 0x1C/0x1D */
+    wr_le32(client_node + NODE_OFF_UPTIME_MS, now_ms);
     mc_fwpull_init(now_ms, is_rptr);
-    CHECK_EQ(mc_fwpull_trigger(client_node, t_ota_sess, now_ms, 1u), 1u, "t16_trigger");
+    if (scenario <= T16_MANUAL || scenario == T16_FLASH_FAIL || scenario == T16_MANUAL_OFF) {
+        mc_repeater_cli(client_node, (const u8 *)"fw update", 9u, t_out, 64u);
+        CHECK(memcmp(t_out, "OK", 2u) == 0, "t16_update_cli");
+    } else {
+        now_ms += 600000u; /* first scheduled background check */
+    }
 
     /* Simulate LoRa exchange + repeater background HTTP fetch into FlashFwStore */
-    u32 fetched = 0u, lora_pkts = 0u;
-    for (u32 step = 0u; step < 80u; step++) {
-        now_ms += 3000u;
+    u32 fetched = 0u, lora_pkts = 0u, action_sent = 0u, pauses = 0u;
+    u32 paused = 0u;
+    for (u32 step = 0u; step < 180u; step++) {
+        now_ms += (scenario == T16_RESUME && t16_stage_writes && pauses < 2u) ? 30000u : 3000u;
         wr_le32(t_node_r + NODE_OFF_UPTIME_MS, now_ms);
         wr_le32(client_node + NODE_OFF_UPTIME_MS, now_ms);
 
@@ -2368,6 +2394,10 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
         mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
         if (mc_fwpull_poll(client_node, t_ota_sess, now_ms, t_pkt1)) {
             lora_pkts++;
+            if (scenario == T16_RESUME && t16_stage_writes && pauses < 2u) {
+                paused = 0u;
+                continue;
+            }
             /* Serving repeater is online and answers 0x1C/0x1D */
             mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
             if (mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0)) {
@@ -2375,11 +2405,40 @@ static void t16_run_lora_pull(u8 *client_node, u8 is_rptr, u8 board, u8 role,
                 mc_fwpull_rx_response(client_node, t_ota_sess, t_pkt2, now_ms + 250u);
             }
         }
-        if (t16_activated_sz != 0u) break;
+        u8 ss[80];
+        u32 sl = mc_fwpull_format_status(ss, sizeof(ss));
+        if (scenario == T16_RESUME && !paused && sl >= 7u && memcmp(ss, "paused ", 7u) == 0) {
+            paused = 1u;
+            pauses++;
+        }
+        if (!action_sent && ((scenario == T16_RESUME && t16_stage_writes) ||
+             ((scenario == T16_AUTO_OFF || scenario == T16_MANUAL_OFF) &&
+              sl >= 11u && memcmp(ss, "installing ", 11u) == 0))) {
+            const char *cmd = scenario == T16_RESUME ? "fw check" : "set fw.auto off";
+            u32 n = mc_repeater_cli(client_node, (const u8 *)cmd, (u32)strlen(cmd), t_out, 64u);
+            CHECK(n >= 2u && memcmp(t_out, "OK", 2u) == 0, "t16_intervening_cli_ok");
+            action_sent = 1u;
+        }
+        if (t16_activated_sz != 0u || (scenario == T16_FLASH_FAIL && t16_stage_writes)) break;
     }
 
     CHECK(lora_pkts >= 4u, "t16_lora_pkts_exchanged");
-    if (expect_ok) {
+    if (scenario == T16_RESUME || scenario == T16_AUTO_OFF) {
+        CHECK_EQ(action_sent, 1u, "t16_manual_intervention");
+        CHECK_EQ(mc_fwpull_is_ready(), 1u, "t16_stays_ready");
+        CHECK_EQ(t16_activated_sz, 0u, "t16_no_auto_activation");
+        CHECK((rd_le16(client_node + NODE_OFF_FLAGS) & 0x0200u) == 0u, "t16_no_auto_reboot");
+        if (scenario == T16_RESUME) {
+            CHECK_EQ(pauses, 2u, "t16_partial_then_query_timeout");
+            CHECK_EQ(t16_stage_writes, 2u, "t16_resume_does_not_rewrite_first_chunk");
+        }
+    } else if (scenario == T16_FLASH_FAIL) {
+        u8 ss[64];
+        u32 sl = mc_fwpull_format_status(ss, sizeof(ss));
+        CHECK_EQ(t16_stage_writes, 1u, "t16_flash_failure_detected_on_first_chunk");
+        CHECK(sl >= 18u && memcmp(ss, "flash write failed", 18u) == 0, "t16_flash_error_reported");
+        CHECK_EQ(t16_activated_sz, 0u, "t16_flash_error_no_activation");
+    } else if (scenario == T16_MANUAL || scenario == T16_MANUAL_OFF) {
         CHECK_EQ(t16_activated_sz, 128u, "t16_activated_128");
         CHECK((rd_le16(client_node + NODE_OFF_FLAGS) & 0x0200u) != 0u, "t16_reboot_flag");
     } else {
@@ -2425,20 +2484,24 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
     u8 mcfd[600];
     u32 mcfd_len = t16_build_mcfd(mcfd, 10u, 2u, 301u, t16_running, new_img, 128u,
                                   root_prv, root_pub, "1-rs-301");
-    t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, 1u);
+    t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, T16_MANUAL);
     CHECK_MEM(t_ota_slot, new_img, 128u, "t16_comp_flash_matches_new");
+
+    for (u32 scenario = T16_RESUME; scenario <= T16_FLASH_FAIL; scenario++) {
+        t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, scenario);
+    }
 
     /* Subtest B: Repeater (board=10, role=1) <- Repeater over LoRa 0x1C/0x1D */
     mcfd_len = t16_build_mcfd(mcfd, 10u, 1u, 301u, t16_running, new_img, 128u,
                               root_prv, root_pub, "1-rs-301");
-    t16_run_lora_pull(t_node_b, 1u, 10u, 1u, root_fp, mcfd, mcfd_len, 1u);
+    t16_run_lora_pull(t_node_b, 1u, 10u, 1u, root_fp, mcfd, mcfd_len, T16_MANUAL);
     CHECK_MEM(t_ota_slot, new_img, 128u, "t16_rptr_flash_matches_new");
 
     /* Subtest C: Tampered Ed25519 signature rejected before install */
     mcfd_len = t16_build_mcfd(mcfd, 10u, 2u, 301u, t16_running, new_img, 128u,
                               root_prv, root_pub, "1-rs-301");
     mcfd[120] ^= 0x01u;
-    t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, 0u);
+    t16_run_lora_pull(t_node_a, 0u, 10u, 2u, root_fp, mcfd, mcfd_len, T16_BAD_SIGNATURE);
 
     /* Subtest D: Calm UX invariants:
      *   D1. `fw check` under `fw.auto=install` downloads to READY and NEVER auto-reboots

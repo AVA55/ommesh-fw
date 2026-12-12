@@ -147,6 +147,7 @@ void mc_ota_set_policy(void *s, const ReleasePolicy *pol, u8 board, u8 role, u32
 u32  mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 u32  mc_ota_claim_owner(void *s);
 u32  mc_ota_owns_session(const void *s, u32 expected_gen);
+u32  mc_ota_has_chunk(const void *s, u32 expected_gen, u32 idx);
 u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 u32  mc_fwstate_boot_trial(void *st);
 void mc_fwstate_confirm(void *st);
