@@ -1094,7 +1094,7 @@ hal_display_blit_1bit:
 #endif /* ARM_DISP_SSD1306 */
 
 #if ARM_DISP_ST7789
-    /* Type 2: ST7789 240x135 RGB565 TFT (Heltec T114: X_OFF=40, Y_OFF=52) */
+    /* Type 2: ST7789 240x135 RGB565 TFT (Heltec T114: X_OFF=40, Y_OFF=53) */
 .Lblit_st7789:
     movs    r8, #2                  /* mode = 2 (240x135 RGB565) */
     movs    r9, #135                /* rows = 135 */
@@ -1510,7 +1510,7 @@ hal_display_off:
 #endif
 #if ARM_DISP_ST7789
 .Lst7789_caset: .byte 0x00, 0x28, 0x01, 0x17   /* 40..279 (240w, T114) */
-.Lst7789_raset: .byte 0x00, 0x34, 0x00, 0xBA   /* 52..186 (135h, T114) */
+.Lst7789_raset: .byte 0x00, 0x35, 0x00, 0xBB   /* 53..187 (135h, T114) */
 .Lb_55: .byte 0x55
 .Lb_60: .byte 0x60
 #endif
