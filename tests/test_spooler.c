@@ -687,6 +687,29 @@ static void test_t08_ingest_isolation_and_dm_repeat(void) {
     CHECK_EQ(mc_companion_ingest_archived(&g_comp, 3u, MC_PT_TXT_MSG, dm_second.payload, dm_second.payload_len),
              MCSP_INGEST_ACCEPTED, "t08_second_same_text_accepted");
     CHECK_EQ(g_msgq_count, 2u, "t08_two_messages_total");
+
+    /* 4. Own outgoing channel message must NEVER echo back as incoming (even with empty DeliveredRing) */
+    memcpy(g_comp.node_name, "PKIO", 5u);
+    u8 ch_key[16];
+    memset(ch_key, 0x5Au, sizeof(ch_key));
+    u8 ch_hash = 0u;
+    {
+        u8 d[32];
+        mc_sha256(ch_key, 16u, d);
+        ch_hash = d[0];
+    }
+    memset(&g_comp_channels[0], 0, sizeof(g_comp_channels[0]));
+    g_comp_channels[0].used = 1u;
+    g_comp_channels[0].hash = ch_hash;
+    memcpy(g_comp_channels[0].secret, ch_key, 16u);
+    Packet own_grp, peer_grp;
+    build_grp_pkt(0u, 1765590020u, (const u8 *)"PKIO: my own msg", 16u, &own_grp);
+    build_grp_pkt(0u, 1765590021u, (const u8 *)"Wan11: peer msg", 15u, &peer_grp);
+    CHECK_EQ(mc_companion_ingest_archived(&g_comp, 4u, MC_PT_GRP_TXT, own_grp.payload, own_grp.payload_len),
+             MCSP_INGEST_DUP, "t08_own_grp_msg_filtered");
+    CHECK_EQ(mc_companion_ingest_archived(&g_comp, 5u, MC_PT_GRP_TXT, peer_grp.payload, peer_grp.payload_len),
+             MCSP_INGEST_ACCEPTED, "t08_peer_grp_msg_accepted");
+    g_comp.node_name[0] = 0u;
     t_pass("T08_ingest_isolation_and_dm_repeat");
 }
 

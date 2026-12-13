@@ -250,10 +250,22 @@ void mc_companion_record_ui_msg(u32 ts, const u8 *from_cstr,
 #endif
 }
 
+extern void mc_spool_pkt_hash8(u8 ptype, const u8 *raw_payload, u32 raw_len, u8 out8[8]) __attribute__((weak));
+extern void mc_mcsp_client_note_delivered_pkt(void *cli, const u8 pkt_hash8[8], u32 spool_seq) __attribute__((weak));
+extern u8   g_mcsp_client[] __attribute__((weak));
+
 void cmp_mark_own_pkt(NodeState *node, const Packet *pkt) {
     u8 h8[8];
     mc_packet_hash(pkt, h8);
     mc_seen_check_add(&node->seen, h8);
+    u8 ptype = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+    void *mcli = mc_weak_ptr((void *)g_mcsp_client);
+    if ((ptype == MC_PT_GRP_TXT || ptype == MC_PT_TXT_MSG) &&
+        mcli && mc_spool_pkt_hash8 && mc_mcsp_client_note_delivered_pkt) {
+        u8 sh8[8];
+        mc_spool_pkt_hash8(ptype, pkt->payload, pkt->payload_len, sh8);
+        mc_mcsp_client_note_delivered_pkt(mcli, sh8, 0u);
+    }
 }
 
 static const u8 *flood_key(u32 default_only) {
@@ -353,7 +365,6 @@ CompMsgQMeta g_msgq_meta[COMP_MSGQ_SLOTS];
 
 extern void mc_mcsp_client_on_evicted(void *cli, u32 spool_seq, const u8 pkt_hash8[8]) __attribute__((weak));
 extern void mc_mcsp_client_on_drained(void *cli, u32 spool_seq) __attribute__((weak));
-extern u8   g_mcsp_client[] __attribute__((weak));
 
 u32 mc_companion_msgq_free_slots(void) {
     return (g_msgq_count < COMP_MSGQ_SLOTS) ? (COMP_MSGQ_SLOTS - g_msgq_count) : 0u;

@@ -945,6 +945,18 @@ u32 mc_companion_ingest_archived(NodeState *node, u32 spool_seq,
             if (dlen < 5) continue;
             if ((plain[4] >> 2) != 0u) return MCSP_INGEST_IGNORED;
 
+            /* Never echo our own outgoing channel messages back as incoming (even after reboot) */
+            u32 nlen = 0u;
+            while (nlen < 31u && node->node_name[nlen] != 0u) nlen++;
+            if (nlen > 0u && (u32)dlen > 5u + nlen + 1u &&
+                memcmp(plain + 5u, node->node_name, nlen) == 0 &&
+                plain[5u + nlen] == ':' && plain[5u + nlen + 1u] == ' ') {
+                if (mcli && mc_mcsp_client_note_delivered_pkt) {
+                    mc_mcsp_client_note_delivered_pkt(mcli, hash8, spool_seq);
+                }
+                return MCSP_INGEST_DUP;
+            }
+
             u32 pos = 0u;
             if (g_comp_app_ver >= 3u) {
                 msg_body[pos++] = RESP_CODE_CHANNEL_MSG_V3;
