@@ -435,7 +435,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                     mc_mcsp_client_note_delivered_pkt(mcli, h8, 0u);
                 }
             }
-#ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_FEATURE
             if (mc_alert_group(node, rc.plain + 5u, tpos - 5u, 1u) && mc_alert_config[1])
                 mc_alert_queue_mark_latest();
 #endif
@@ -563,7 +563,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
         }
 
         if (txt_type == MC_TXT_TYPE_PLAIN || txt_type == MC_TXT_TYPE_SIGNED_PLAIN) {
-#ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_FEATURE
             u32 audible;
             if (txt_type == MC_TXT_TYPE_SIGNED_PLAIN || (rc.slot && rc.slot->type == MC_ADV_TYPE_ROOM))
                 audible = mc_alert_group(node, rc.plain + text_start, tend - text_start, 0u);

@@ -4,7 +4,6 @@
  * ============================================================================ */
     .syntax unified
     .thumb
-#undef BOARD_T114
     .include "meshcore_consts.inc"
 
     .section .rodata

@@ -75,12 +75,6 @@ extern u32  hal_display_poll(void) __attribute__((weak));
 extern i16  g_ui_noise_dbm __attribute__((weak));
 extern i16  g_ui_last_rssi __attribute__((weak));
 
-#if !(defined(ARCH_ARM) && (defined(ROLE_COMPANION) || defined(ROLE_REPEATER)) && !defined(MC_BLE_SERIAL_TUNNEL))
-#define APP_HAS_SW_BLE_TUNNEL 1
-#else
-#define APP_HAS_SW_BLE_TUNNEL 0
-#endif
-
 #if defined(ARCH_ARM)
 /* --- ARM Cortex-M4 (nRF52840) HAL & app_common --- */
 #define BCFG_BOARD_ID           0u
@@ -125,7 +119,7 @@ extern void sd_ble_start(const u8 *name, u32 pin, const u8 *bonds, u32 bonds_len
 extern void sd_ble_stop(void);
 extern void sd_ble_poll(u32 now_ms);
 extern u32  sd_ble_send_frame(const u8 *buf, u32 len);
-#ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_FEATURE
 extern u32 sd_ble_try_notify(const u8 *buf, u32 len);
 extern u32 sd_ble_alert_has_link(void);
 #endif
@@ -202,7 +196,7 @@ extern u32  mc_log_append_safe(void *st, const void *ops, const u8 *data, u32 le
 extern i32  mc_noise_floor_update(void *nf, i32 rssi_sample);
 extern u32  mc_lpp_add_volt(u8 *b, u32 cap, u8 ch, i32 cv);
 extern u32  mc_lpp_add_temp(u8 *b, u32 cap, u8 ch, i32 t10);
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
 extern u32  mc_ui_render(void *ui, const NodeState *node, u8 *fb);
 #endif
 
@@ -315,7 +309,7 @@ static u64     g_unix_ms;
 static u8      g_batt_low_streak;
 static u8      g_low_batt_sleep_req;
 
-#if APP_HAS_SW_BLE_TUNNEL
+#if MC_HAS_SW_BLE
 static BleHost g_ble_host    __attribute__((aligned(4)));
 #endif
 #if !defined(ARCH_ARM)
@@ -350,7 +344,7 @@ static u32     g_comp_msg_lit;
 static u8      g_ota_sess[1872]   __attribute__((aligned(4)));
 static u8      g_crash_log[24]    __attribute__((aligned(4)));
 static u8      g_ack_table[1416]  __attribute__((aligned(4)));
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
 static u8      g_ui_st[32]        __attribute__((aligned(4)));
 static u8      g_ui_fb[1024]      __attribute__((aligned(4)));
 #endif
@@ -685,7 +679,7 @@ static void comp_refresh_ui(u32 now_ms) {
         hal_display_off();
     }
 #elif defined(ARCH_RV32)
-#if defined(TARGET_BOARD_XIAO_C6)
+#if !MC_HAS_DISPLAY
     (void)now_ms;
     g_comp_screen_dirty = 0u;
 #else
@@ -1343,7 +1337,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
 
     const u8 *body = g_frm_in + 3;
     u8 op = body[0];
-#if defined(ARCH_ARM) && defined(MC_ALERT_TINY)
+#if defined(ARCH_ARM) && defined(MC_ALERT_FEATURE)
     if (g_comp_reply_link && op == CMD_SYNC_NEXT_MESSAGE &&
         mc_alert_repeat_minutes && mc_alert_queue_waiting()) {
         mc_alert_ble_sync_request(hal_millis(), sd_ble_try_notify);
@@ -1387,7 +1381,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
         return;
     }
 #endif
-#if APP_HAS_SW_BLE_TUNNEL
+#if MC_HAS_SW_BLE
     if (op == 0xB0u) {
         u32 n = mc_ble_handle_att(&g_ble_host, body + 1, plen - 1u, g_frm_out + 3, 251u);
         comp_wrap_and_reply(n);
@@ -1495,14 +1489,14 @@ static u32 comp_poll_ble(u32 now_ms) {
     const u32 pending_before = mc_companion_ui_pending_messages();
 #endif
     if (!sd_ble_is_connected()) {
-#ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_FEATURE
         mc_alert_clear_focus();
         g_comp_ble_sync_pending = 0u;
 #endif
         mc_companion_ble_sync_cancel();
         mc_companion_cancel_iter(COMP_LINK_BLE);
     }
-#ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_FEATURE
     mc_alert_repeat_tick(&g_node_state, sd_ble_alert_has_link());
     /* Do not reorder later replies ahead of a pending pull. The bounded
      * retry does not stall the client indefinitely on a missing subscription. */
@@ -1528,7 +1522,7 @@ static u32 comp_poll_ble(u32 now_ms) {
         g_comp_reply_link = 1u;
         comp_dispatch_frame(n, now_ms);
         mc_powersave_note_activity(now_ms, 1500u);
-#ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_FEATURE
         if (g_comp_ble_sync_pending) break;
 #endif
         if (g_comp_ble_msg_sync_pending) break;
@@ -1698,7 +1692,7 @@ static void comp_sample_telemetry(u32 sample_temp) {
 /* ============================================================================
  * Button Action Handler (GPS Toggle / OTA Check-Reboot / Self-Advert)
  * ============================================================================ */
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
 static void comp_toggle_gps(void) {
     if (g_ui_gps_valid == 0xFFu) {
         g_ui_gps_valid = 0u;
@@ -1743,7 +1737,7 @@ static void comp_poll_button(u32 now_ms) {
     }
     comp_refresh_ui(now_ms);
 #elif defined(ARCH_RV32)
-#if defined(TARGET_BOARD_XIAO_C6)
+#if !MC_HAS_DISPLAY
     (void)now_ms;
 #else
     u32 ev = app_poll_button(g_ui_st, now_ms);
@@ -2043,7 +2037,7 @@ static void comp_idle_sleep(u32 now_ms, u32 active_net) {
 
 #if defined(ARCH_ARM)
     (void)active_net;
-#ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_FEATURE
     if (g_comp_ble_sync_pending && g_frm_state == 0u) {
         /* Wake to retry inside the bounded hold even with no RF/USB events. */
         (void)hal_sleep_wfe_ms(20u);
@@ -2328,7 +2322,7 @@ static void comp_boot_init(void) {
         g_app_ble_active = 1u;
     }
 
-#if APP_HAS_SW_BLE_TUNNEL
+#if MC_HAS_SW_BLE
     /* Init BLE ATT/SMP tunnel host + TRNG PRNG seed */
     u8 rnd[8];
     hal_rng_fill(rnd, 8u);
@@ -2562,7 +2556,7 @@ static void comp_boot_init(void) {
     mc_flood_guard_init(g_flood_guard);
     hal_esp_ota_confirm();
 
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
     mc_wr_le32(g_ui_st + 8u, UI_SCREEN_TIMEOUT_MS);
     mc_wr_le32(g_ui_st + 12u, UI_SCREEN_TIMEOUT_MS);
     g_ui_st[22] = 7u; /* UI_PAGE_CNT */

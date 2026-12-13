@@ -8,18 +8,14 @@
  * Opt-in: until configured, receiving an ordinary DM does nothing. */
 u8 mc_alert_config[MC_ALERT_CFG_LEN] = {0, 0, 0, 255, 255, 255, 255};
 static u8 native_store, committed, pending, tx_led, alert_led;
-#ifdef MC_ALERT_TINY
 u16 mc_alert_repeat_minutes = 15u;
 static u8 repeat_saved, repeat_armed, repeat_playing;
 static u32 repeat_at;
-#endif
 static struct {
     u32 start;
-#ifdef MC_ALERT_TINY
     u32 tiny_at; /* independent timestamp when external LED is still playing */
 #if !MC_ALERT_HW_SEQ
     u8 tiny_phase;
-#endif
 #endif
     u8 led, tone, count, last_edge;
 } seq;
@@ -33,19 +29,15 @@ static int valid(const u8 *p) {
 
 void mc_alert_store_native(u8 yes) {
     native_store = yes; committed = pending = 0u;
-#ifdef MC_ALERT_TINY
     repeat_saved = repeat_armed = 0u;
     mc_alert_repeat_minutes = 15u;
-#endif
 }
 u32 mc_alert_store_is_pending(void) { return (pending && native_store) ? 1u : 0u; }
 u32 mc_alert_store_take_pending(void) { u8 v = pending; pending = 0u; return v; }
 u32 mc_alert_store_enabled(void) { return native_store; }
 void mc_alert_store_committed(void) {
     committed = native_store; pending = 0u;
-#ifdef MC_ALERT_TINY
     repeat_saved = native_store;
-#endif
 }
 #ifdef MC_ALERT_EXT_LED
 static void load_layout(const char *hex, u8 layout) {
@@ -95,17 +87,13 @@ static void alert_light(u8 on) {
 }
 
 void mc_alert_silence(void) {
-#ifdef MC_ALERT_TINY
     repeat_playing = 0u;
-#endif
     if (seq.count) {
         if (seq.tone) mc_alert_board_tone(0u, 0u);
         alert_light(0u);
         seq.count = 0u;
     }
 }
-
-#ifdef MC_ALERT_TINY
 
 #if !MC_ALERT_HW_SEQ
 /* Software-sequenced Tiny motif (55 ms @ 3000 Hz, 45 ms gap, 75 ms @ 3367 Hz)
@@ -215,15 +203,12 @@ static u32 ext_wait(u32 elapsed) {
 #endif
 #endif /* MC_ALERT_EXT_LED */
 
-#endif
-
 void mc_alert_tick(u32 now) {
     if (!seq.count) return;
 #ifdef MC_ALERT_EXT_LED
     if (ext_led && !mc_alert_board_light_allowed()) alert_light(0u);
 #endif
     u32 elapsed = now - seq.start; /* unsigned: milliseconds wrap */
-#ifdef MC_ALERT_TINY
 #ifdef MC_ALERT_EXT_LED
     if (seq.led == 2u) { ext_tick(elapsed); return; }
 #endif
@@ -235,7 +220,6 @@ void mc_alert_tick(u32 now) {
         alert_light((u8)(seq.led && elapsed < 100u));
         return;
     }
-#endif
     if (elapsed >= (2u * seq.count - 1u) * 100u) { mc_alert_silence(); return; }
     u8 edge = (u8)mc_udiv32(elapsed, 100u);
     if (edge == seq.last_edge) return;
@@ -248,7 +232,6 @@ void mc_alert_tick(u32 now) {
 u32 mc_alert_wait(u32 now) {
     if (!seq.count) return 0u;
     u32 elapsed = now - seq.start;
-#ifdef MC_ALERT_TINY
 #ifdef MC_ALERT_EXT_LED
     if (seq.led == 2u) return ext_wait(elapsed);
 #endif
@@ -262,12 +245,10 @@ u32 mc_alert_wait(u32 now) {
         return seq.led && elapsed < 100u ? 100u - elapsed : 175u - elapsed;
 #endif
     }
-#endif
     if (elapsed >= (2u * seq.count - 1u) * 100u || mc_udiv32(elapsed, 100u) != seq.last_edge) return 1u;
     return 100u - mc_umod32(elapsed, 100u);
 }
 
-#ifdef MC_ALERT_TINY
 /* The existing ARM post-RX ACK hold is 200ms, longer than the entire motif.
  * Keep that original deadline and only split the pre-existing wait at alert
  * boundaries. No new stall or wake is added to the normal RX/idle path. */
@@ -293,19 +274,15 @@ void mc_alert_rx_dwell(u32 budget_ms, void (*delay_ms)(u32)) {
         now = next;
     }
 }
-#endif
 
 static void start(u32 now, const u8 *p, u8 allow_tone) {
     mc_alert_silence();
     if (!p[0] && (!allow_tone || !p[1])) return;
-#ifdef MC_ALERT_TINY
     /* Decryption, routing or a previous USB call can predate the loop snapshot.
      * Timestamp the actual onset instead of losing later notes to that work. */
     if (p[0] == 2u || (allow_tone && p[1] && p[2] == 0u)) now = mc_alert_board_now();
-#endif
     seq.start = now; seq.led = p[0]; seq.tone = allow_tone ? p[1] : 0u;
     seq.count = (u8)(1u + p[2]); seq.last_edge = 255u;
-#ifdef MC_ALERT_TINY
     seq.tiny_at = now;
 #if !MC_ALERT_HW_SEQ
     seq.tiny_phase = 255u;
@@ -314,7 +291,6 @@ static void start(u32 now, const u8 *p, u8 allow_tone) {
 #endif
 #ifdef MC_ALERT_EXT_LED
     if (seq.led == 2u) alert_light(1u);
-#endif
 #endif
     mc_alert_tick(now);
 }
@@ -342,10 +318,8 @@ static void alert_message(const NodeState *node, u8 sound) {
     const u8 *p = mc_alert_config;
     if (!p[0] && !p[1]) return;
     sound = (u8)(sound && sound_allowed(node, p));
-#ifdef MC_ALERT_TINY
     /* A real arriving message has priority over the sound-only reminder. */
     if (repeat_playing) mc_alert_silence();
-#endif
     if (seq.count) {
 #ifdef MC_ALERT_EXT_LED
         /* A long double flash must not create a new 1.5-second mute.
@@ -372,7 +346,6 @@ static void alert_message(const NodeState *node, u8 sound) {
 
 void mc_alert_dm(const NodeState *node) { alert_message(node, 1u); }
 
-#ifdef MC_ALERT_TINY
 static u8 focus_key[32], focus_active;
 static u32 focus_deadline;
 void mc_alert_clear_focus(void) { focus_active = 0u; }
@@ -541,7 +514,6 @@ void mc_alert_repeat_tick(const NodeState *node, u32 connected) {
     repeat_playing = 1u;
     repeat_at = node->uptime_ms + delay;
 }
-#endif
 
 /* ============================================================================
  * Companion CLI interface for sound & light alerts
@@ -691,7 +663,7 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
 #ifdef MC_ALERT_EXT_LED
         outs |= 8u;
 #endif
-#if MC_ALERT_HAS_PIEZO && defined(MC_ALERT_TINY)
+#if MC_ALERT_HAS_PIEZO
         u32 saved = (native_store && committed && repeat_saved) ? 1u : 0u;
 #else
         u32 saved = (native_store && committed) ? 1u : 0u;
@@ -705,7 +677,7 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
         mc_buf_puts(resp, cap, &pos, " quiet:");
         alert_put_quiet(resp, cap, &pos);
         mc_buf_puts(resp, cap, &pos, " rem:");
-#if MC_ALERT_HAS_PIEZO && defined(MC_ALERT_TINY)
+#if MC_ALERT_HAS_PIEZO
         if (mc_alert_repeat_minutes == 0u) {
             mc_buf_puts(resp, cap, &pos, "off");
         } else {
@@ -829,7 +801,7 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
         u32 has_rem = 0u, rem_mins = 0u;
         tok = alert_next_tok(cmd, len, &off, &tl);
         if (tl != 0u) {
-#if MC_ALERT_HAS_PIEZO && defined(MC_ALERT_TINY)
+#if MC_ALERT_HAS_PIEZO
             if (!mc_str_eq(tok, tl, "off")) {
                 if (!mc_cli_parse_u32(tok, tl, &rem_mins) || rem_mins > MC_ALERT_REPEAT_MAX_MINUTES) {
                     mc_buf_puts(resp, cap, &pos, "Error: must be off or 0-1440");
@@ -848,7 +820,7 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
             }
         }
         alert_apply_cfg(next);
-#if MC_ALERT_HAS_PIEZO && defined(MC_ALERT_TINY)
+#if MC_ALERT_HAS_PIEZO
         if (has_rem) {
             u16 rv = (u16)rem_mins;
             if (rv != mc_alert_repeat_minutes) {
@@ -977,7 +949,7 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
 
     /* get/set alert.reminder */
     if (mc_str_eq(cmd, len, "get alert.reminder")) {
-#if MC_ALERT_HAS_PIEZO && defined(MC_ALERT_TINY)
+#if MC_ALERT_HAS_PIEZO
         mc_buf_puts(resp, cap, &pos, "> ");
         if (mc_alert_repeat_minutes == 0u) {
             mc_buf_puts(resp, cap, &pos, "off");
@@ -991,7 +963,7 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, len, "set alert.reminder ")) != 0u) {
-#if MC_ALERT_HAS_PIEZO && defined(MC_ALERT_TINY)
+#if MC_ALERT_HAS_PIEZO
         const u8 *a = cmd + pfx;
         u32 alen = len - pfx;
         while (alen > 0u && *a == ' ') { a++; alen--; }

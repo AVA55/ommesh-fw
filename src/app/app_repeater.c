@@ -92,12 +92,6 @@ extern u32  hal_display_poll(void) __attribute__((weak));
 extern i16  g_ui_last_rssi __attribute__((weak));
 extern u32  hal_sensors_poll_lpp(u8 *out, u32 cap, u32 cur_len) __attribute__((weak));
 
-#if !(defined(ARCH_ARM) && (defined(ROLE_COMPANION) || defined(ROLE_REPEATER)) && !defined(MC_BLE_SERIAL_TUNNEL))
-#define APP_HAS_SW_BLE_TUNNEL 1
-#else
-#define APP_HAS_SW_BLE_TUNNEL 0
-#endif
-
 #if defined(ARCH_ARM)
 #define BCFG_BOARD_ID           0u
 #define BCFG_RADIO_FLAGS        1u
@@ -220,7 +214,7 @@ extern i32  mc_bridge_wrap(void *b, const Packet *pkt, u8 *out, u32 cap);
 extern u32  mc_bridge_unwrap(void *b, const u8 *frame, u32 flen, Packet *out_pkt);
 extern u32  mc_lpp_add_volt(u8 *b, u32 cap, u8 ch, i32 cv);
 extern u32  mc_lpp_add_temp(u8 *b, u32 cap, u8 ch, i32 t10);
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
 extern u32  mc_ui_render(void *ui, const NodeState *node, u8 *fb);
 #endif
 
@@ -331,7 +325,7 @@ static u32     g_net_reboot_at_ms;
 static u8      g_batt_low_streak;
 static u8      g_low_batt_sleep_req;
 
-#if APP_HAS_SW_BLE_TUNNEL
+#if MC_HAS_SW_BLE
 static BleHost g_ble_host    __attribute__((aligned(4)));
 #endif
 static u8      g_gps_st[48]  __attribute__((aligned(4)));
@@ -355,7 +349,7 @@ static u8      g_ota_sess[1872]   __attribute__((aligned(4)));
 static u8      g_crash_log[24]    __attribute__((aligned(4)));
 static u8      g_room_state[6644] __attribute__((aligned(4)));
 static u8      g_bridge[1068]     __attribute__((aligned(4)));
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
 static u8      g_ui_st[32]        __attribute__((aligned(4)));
 static u8      g_ui_fb[1024]      __attribute__((aligned(4)));
 #endif
@@ -721,7 +715,7 @@ static void rep_refresh_ui(u32 now_ms) {
         hal_display_off();
     }
 #elif defined(ARCH_RV32)
-#if defined(TARGET_BOARD_XIAO_C6)
+#if !MC_HAS_DISPLAY
     (void)now_ms;
     g_rptr_screen_dirty = 0u;
 #else
@@ -1059,7 +1053,7 @@ static void rep_dispatch_bin_frame(u32 plen, u32 now_ms) {
 
     /* 4. Platform-specific BLE ATT/SMP tunnel / Bridge / BLE CLI */
 #if defined(ARCH_ARM)
-#if APP_HAS_SW_BLE_TUNNEL
+#if MC_HAS_SW_BLE
     if (g_ble_ota_until != 0u
         && (g_ble_ota_until == 0xFFFFFFFFu || (i32)(g_ble_ota_until - now_ms) > 0)) {
         if (op == 0xB0u) {
@@ -1773,7 +1767,7 @@ static void rep_poll_button(u32 now_ms) {
     }
     rep_refresh_ui(now_ms);
 #elif defined(ARCH_RV32)
-#if defined(TARGET_BOARD_XIAO_C6)
+#if !MC_HAS_DISPLAY
     (void)now_ms;
 #else
     u32 ev = app_poll_button(g_ui_st, now_ms);
@@ -1991,7 +1985,7 @@ static void rep_boot_init(void) {
 
     mc_room_add_sub(g_room_state, g_node_state.pub_key, 1u);
 
-#if APP_HAS_SW_BLE_TUNNEL
+#if MC_HAS_SW_BLE
     u8 rnd[8];
     hal_rng_fill(rnd, 8u);
     mc_ble_init(&g_ble_host, g_node_state.pub_key, mc_umod32(mc_rd_le32(rnd), 1000000u));
@@ -2001,16 +1995,6 @@ static void rep_boot_init(void) {
 #endif
 
     g_node_state.batt_mv = (u16)hal_read_batt_mv();
-#if defined(ARCH_XTENSA)
-    if (g_esp_sim_flash_ptr == 0u) {
-        u32 (*wlb)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_woke_from_low_batt);
-        u32 (*dslp)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)hal_deep_sleep_sec);
-        if (wlb && dslp && wlb() != 0u &&
-            mc_batt_resume_should_sleep(g_node_state.batt_mv, rep_is_ext_powered()) != 0u) {
-            dslp((u32)g_cli_prefs.batt_sleep_min * 60u);
-        }
-    }
-#endif
     i32 t0 = hal_read_temp_dC();
     if (t0 != (i32)MC_TEMP_INVALID) {
         g_node_state.temp_dc = (i16)t0;
@@ -2194,16 +2178,6 @@ static void rep_boot_init(void) {
     }
 
     g_node_state.batt_mv = (u16)hal_read_batt_mv();
-#if defined(ARCH_XTENSA)
-    if (g_esp_sim_flash_ptr == 0u) {
-        u32 (*wlb)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_woke_from_low_batt);
-        u32 (*dslp)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)hal_deep_sleep_sec);
-        if (wlb && dslp && wlb() != 0u &&
-            mc_batt_resume_should_sleep(g_node_state.batt_mv, rep_is_ext_powered()) != 0u) {
-            dslp((u32)g_cli_prefs.batt_sleep_min * 60u);
-        }
-    }
-#endif
     i32 t0 = hal_read_temp_dC();
     if (t0 != (i32)MC_TEMP_INVALID) {
         g_node_state.temp_dc = (i16)t0;
@@ -2245,7 +2219,7 @@ static void rep_boot_init(void) {
     mc_mcep_queue_reset();
     hal_esp_ota_confirm();
 
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
     mc_wr_le32(g_ui_st + 8u, UI_SCREEN_TIMEOUT_MS);
     mc_wr_le32(g_ui_st + 12u, UI_SCREEN_TIMEOUT_MS);
     g_ui_st[22] = 4u;

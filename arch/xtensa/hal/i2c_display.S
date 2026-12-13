@@ -8,10 +8,6 @@
  * Windowed ABI, dc232b + ESP32-S3 compatible.
  * ============================================================================ */
 
-#undef BOARD_HELTEC_V4
-#undef BOARD_HELTEC_V3
-#undef BOARD_HELTEC_PAPER
-#undef BOARD_T3S3
 #include "meshcore_consts.inc"
 
 #if defined(TARGET_BOARD_HELTEC_PAPER)

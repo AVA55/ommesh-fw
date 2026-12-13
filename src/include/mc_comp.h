@@ -8,24 +8,8 @@
 #include "mc_core.h"
 
 #define COMP_FW_VER_CODE        14u
-#ifndef COMP_MAX_CONTACTS
-#define COMP_MAX_CONTACTS       350u
-#endif
 #define COMP_MSGQ_SLOTS         32u
 #define COMP_CONN_STRIDE        36u
-
-#ifndef RESP_CODE_STATS_V14
-#define RESP_CODE_STATS_V14     24u
-#endif
-#ifndef RESP_CODE_AUTOADD_CFG
-#define RESP_CODE_AUTOADD_CFG   25u
-#endif
-#ifndef RESP_CODE_REPEAT_FREQ
-#define RESP_CODE_REPEAT_FREQ   26u
-#endif
-#ifndef PUSH_CODE_TELEM_RESP
-#define PUSH_CODE_TELEM_RESP    0x8Bu
-#endif
 
 typedef struct {
     u8  used;

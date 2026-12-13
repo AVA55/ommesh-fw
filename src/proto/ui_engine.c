@@ -25,7 +25,6 @@ extern void mc_companion_ui_mark_seen(void);
  * stays enabled everywhere for fast remote screen capture (`screen_grab.py`) and
  * T096/T114 TFT dirty-frame hashing. QEMU / unit-test builds (no TARGET_BOARD_*)
  * keep all 3 layouts compiled. */
-#define UI_HAS_OLED 1
 #if defined(TARGET_BOARD_PROMICRO) || defined(TARGET_BOARD_HELTEC_V3) || \
     defined(TARGET_BOARD_HELTEC_V4) || defined(TARGET_BOARD_T3S3) || \
     defined(TARGET_BOARD_XIAO_C6)
@@ -509,7 +508,6 @@ u32 mc_ui_handle_intent(void *ui, u32 intent, u32 role, u32 now_ms)
  * 2. Screen Renderers (OLED 128x64, TFT 160x80, Large 240x135 / EPD)
  * ============================================================================ */
 
-#if UI_HAS_OLED
 static const char *ui_strip_fw_prefix(const char *s) {
     static const char k_pfx[] = "ommesh-fw ";
     if (!s) return "";
@@ -877,7 +875,6 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
     }
 #endif
 }
-#endif /* UI_HAS_OLED */
 
 #if UI_HAS_TFT160
 static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
@@ -1451,7 +1448,7 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
  * ============================================================================ */
 
 static u32 ui_surface_supported(u8 mode) {
-    if (mode == 0u) return UI_HAS_OLED ? 1u : 0u;
+    if (mode == 0u) return 1u;
     if (mode == 1u) return UI_HAS_TFT160 ? 1u : 0u;
     if (mode >= 2u && mode <= 4u) return UI_HAS_LARGE ? 1u : 0u;
     return 0u;
@@ -1630,7 +1627,6 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
     u16 batt = node->batt_mv;
 
     if (mode == 0u) {
-#if UI_HAS_OLED
         /* OLED 128x64 header */
         if (is_comp && page < UI_PAGE_OTA_STATUS && ui_ble_icon_visible()) {
             ui_cv_icon_ble(&ctx, batt ? 90 : 120, 0, 0);
@@ -1653,7 +1649,6 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
             ui_cv_hline(&ctx, x0, x1, 11, 1);
         }
         draw_oled_body(&ctx, node, is_comp, page, ota_state, unread);
-#endif
     } else if (mode == 1u) {
 #if UI_HAS_TFT160
         /* TFT 160x80 header */

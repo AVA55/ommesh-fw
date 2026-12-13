@@ -38,6 +38,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import elf2uf2  # noqa: E402
+import gen_c_consts  # noqa: E402
 import toolchain  # noqa: E402
 
 
@@ -579,6 +580,8 @@ def main():
 
     if not args.skip_purity:
         report["purity"] = check_source_purity()
+        if gen_c_consts.check_consts() != 0:
+            raise SystemExit(1)
     if not args.only_build:
         report["qemu"] = run_qemu_suites(arches=arches, suite_filter=suite_filter, jobs=args.jobs)
     if args.only_qemu:

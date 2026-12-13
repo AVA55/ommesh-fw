@@ -26,6 +26,17 @@ typedef int64_t  i64;
 #define OMMESH_FW_VER_RS  OMMESH_FW_VER
 #define OMMESH_FW_VER_MQ  "ommesh-fw #" MCFW_VERSION_STR
 
+/* Board capability defaults (injected per-board by tools/toolchain.py; default 1 for QEMU unit suites) */
+#ifndef MC_HAS_WIFI
+#define MC_HAS_WIFI 1
+#endif
+#ifndef MC_HAS_DISPLAY
+#define MC_HAS_DISPLAY 1
+#endif
+#ifndef MC_HAS_SW_BLE
+#define MC_HAS_SW_BLE 1
+#endif
+
 /* Freestanding memory primitives (provided by src/runtime/mem.c or tests/test_runtime.c) */
 void *memcpy(void *dst, const void *src, size_t n);
 void *memset(void *dst, int v, size_t n);

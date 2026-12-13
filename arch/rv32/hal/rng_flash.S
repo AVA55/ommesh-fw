@@ -25,9 +25,6 @@
  *            g_esp_flash_ops, g_esp_ota_vt
  * ============================================================================ */
 
-#ifdef BOARD_XIAO_C6
-#undef BOARD_XIAO_C6
-#endif
 .include "meshcore_consts.inc"
 
 .equ LP_PERI_BASE,              0x600B2800

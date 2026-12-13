@@ -4,13 +4,7 @@
  * ============================================================================ */
 #include "mc_core.h"
 
-#if !(defined(ARCH_ARM) && (defined(ROLE_COMPANION) || defined(ROLE_REPEATER)))
-#define CLI_HAS_WIFI 1
-#else
-#define CLI_HAS_WIFI 0
-#endif
-
-#if CLI_HAS_WIFI
+#if MC_HAS_WIFI
 #if !defined(ROLE_COMPANION)
 extern void mc_wifi_rt_mqtt_request_status(void) __attribute__((weak));
 extern void mc_wifi_rt_get_mqtt_info(u32 out5[5]) __attribute__((weak));
@@ -30,7 +24,7 @@ extern u32  mc_wifi_rt_start_tcp_ota(u32 now_ms) __attribute__((weak));
 extern void app_start_ble_ota(u32 pin, u32 now_ms) __attribute__((weak));
 extern void mc_timesync_set_key(const u8 *pub32_or_null) __attribute__((weak));
 #endif
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
 extern u32  mc_ui_cli_screen(const NodeState *node, const u8 *arg, u32 arg_len, u8 *out, u32 cap) __attribute__((weak));
 #endif
 #if !defined(ARCH_ARM)
@@ -204,7 +198,7 @@ u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
 /* ============================================================================
  * 2. Wi-Fi & MQTT Observer CLI (Repeater & Companion)
  * ============================================================================ */
-#if CLI_HAS_WIFI
+#if MC_HAS_WIFI
 #if !defined(ROLE_COMPANION)
 static i32 parse_on_off_strict(const u8 *s, u32 len) {
     while (len > 0u && *s == ' ') { s++; len--; }
@@ -281,7 +275,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         }
         return pos;
     }
-#if !CLI_HAS_WIFI
+#if !MC_HAS_WIFI
     return 0u;
 #else
 
@@ -641,7 +635,7 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
     }
 #endif /* !ROLE_COMPANION */
     return 0u;
-#endif /* CLI_HAS_WIFI */
+#endif /* MC_HAS_WIFI */
 }
 
 /* ============================================================================
@@ -657,7 +651,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
     /* screen / ui — inspect live display state or control page/OTA overlay remotely */
     if (mc_str_eq(cmd, len, "screen") || mc_str_eq(cmd, len, "ui")
         || mc_str_starts(cmd, len, "screen ") != 0u) {
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
         u32 (*scr_cli)(const NodeState *, const u8 *, u32, u8 *, u32) =
             (u32 (*)(const NodeState *, const u8 *, u32, u8 *, u32))mc_weak_ptr((void *)mc_ui_cli_screen);
         if (scr_cli) {
@@ -692,7 +686,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: companion accepts BLE/USB OTA directly (use 'fw check' or app)");
             return pos;
         }
-#if CLI_HAS_WIFI
+#if MC_HAS_WIFI
         i32 (*start_ap)(const u8 *, u32, const u8 *, u32, u32, u32) =
             (i32 (*)(const u8 *, u32, const u8 *, u32, u32, u32))mc_weak_ptr((void *)mc_wifi_rt_start_ap_ota);
         if (start_ap && start_ap((const u8 *)"MeshCore-OTA", 12u, (const u8 *)"meshcore1", 9u, 123456u, node->uptime_ms) == 0) {
@@ -705,7 +699,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
 #endif
-#if CLI_HAS_WIFI
+#if MC_HAS_WIFI
     /* fw tcp (Repeater & Companion on ESP32 Wi-Fi) */
     if (mc_str_eq(cmd, len, "fw tcp")) {
         u32 (*start_tcp)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)mc_wifi_rt_start_tcp_ota);
@@ -1109,7 +1103,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
     }
 #endif
 
-#if CLI_HAS_WIFI
+#if MC_HAS_WIFI
     /* get/set fw.server */
     if (mc_str_eq(cmd, len, "get fw.server")) {
         mc_buf_puts(resp, cap, &pos, "> ");
@@ -1204,7 +1198,7 @@ u32 mc_cli_get_mqtt_flags(void) {
 u32 mc_wifi_autostart_tick(u32 now_ms, u32 *state,
                            i32 (*start_sta_fn)(const u8 *ssid, u32 ssid_len,
                                                const u8 *pwd, u32 pwd_len)) {
-#if !CLI_HAS_WIFI
+#if !MC_HAS_WIFI
     (void)now_ms; (void)state; (void)start_sta_fn;
     return 0u;
 #else

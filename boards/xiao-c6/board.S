@@ -7,9 +7,6 @@
  *   Console = USB Serial/JTAG (0x6000F000)
  * ============================================================================ */
 
-#ifdef BOARD_XIAO_C6
-#undef BOARD_XIAO_C6
-#endif
 .include "meshcore_consts.inc"
 
 .section .rodata.xiao_c6_board, "a", @progbits

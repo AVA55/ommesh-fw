@@ -13,10 +13,6 @@
  *   esp_rom_spiflash_unlock       = 0x40000A2C (void) -> i32
  * ============================================================================ */
 
-#undef BOARD_HELTEC_V4
-#undef BOARD_HELTEC_V3
-#undef BOARD_HELTEC_PAPER
-#undef BOARD_T3S3
 #include "meshcore_consts.inc"
 
 .equ WDEV_RND_REG,              0x6003507C

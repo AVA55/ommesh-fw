@@ -8,10 +8,6 @@
  *   - Console: UART0 (0x60000000, CP2102 bridge), 8 MB Flash
  * ============================================================================ */
 
-#undef BOARD_HELTEC_V4
-#undef BOARD_HELTEC_V3
-#undef BOARD_HELTEC_PAPER
-#undef BOARD_T3S3
 #include "meshcore_consts.inc"
 
     .section .rodata

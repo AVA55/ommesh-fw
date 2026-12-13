@@ -6,7 +6,7 @@
 #include "mc_ota.h"
 #include "mc_ui.h"
 
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
 extern u32 mc_ui_btn_event(void *st, u32 down, u32 now_ms);
 #endif
 
@@ -575,7 +575,7 @@ void app_memcpy(u8 *dst, const u8 *src, u32 len) {
 }
 
 u32 app_poll_button(void *ui_state, u32 now_ms) {
-#if defined(TARGET_BOARD_XIAO_C6)
+#if !MC_HAS_DISPLAY
     (void)ui_state; (void)now_ms;
     return 0u;
 #else

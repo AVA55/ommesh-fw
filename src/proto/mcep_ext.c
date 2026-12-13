@@ -30,7 +30,7 @@ __attribute__((weak)) void mc_companion_apply_flood_scope(Packet *pkt);
 __attribute__((weak)) void mc_stats_note_err_event(void);
 __attribute__((weak)) void mc_packet_hash(const Packet *pkt, u8 *out8);
 __attribute__((weak)) u32  mc_seen_check_add(SeenTable *tbl, const u8 *hash8);
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
 __attribute__((weak)) u32  mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 #endif
 
@@ -783,7 +783,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
 
     /* --- 0x70 0x05 SUB_SCREEN (remote UI state & live framebuffer dump) --- */
     if (sub == MCEP_SUB_SCREEN) {
-#if !defined(TARGET_BOARD_XIAO_C6)
+#if MC_HAS_DISPLAY
         u32 (*scr_fn)(const NodeState *, const u8 *, u32, u8 *, u32) =
             (u32 (*)(const NodeState *, const u8 *, u32, u8 *, u32))mc_weak_ptr((void *)mc_ui_handle_screen_bin);
         if (scr_fn) {

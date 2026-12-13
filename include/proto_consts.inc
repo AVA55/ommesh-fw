@@ -16,6 +16,10 @@
 .equ COMP_MAX_BLOBS,         16
 .equ COMP_MAX_CONNS,         16
 .equ COMP_MAX_SIGN_LEN,      8192
+.equ RESP_CODE_STATS_V14,    24
+.equ RESP_CODE_AUTOADD_CFG,  25
+.equ RESP_CODE_REPEAT_FREQ,  26
+.equ PUSH_CODE_TELEM_RESP,   0x8B
 
 /* --- MCRS Extensions (ACK Table, Duty Budget, Flood Guard, Peer Data) --- */
 .equ ACK_PRIMARY_SLOTS,      8

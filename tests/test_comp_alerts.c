@@ -57,7 +57,6 @@ void mc_alert_test_gpio(u32 pin, u32 level) {
     ++pin_cfgs; pins |= 1ULL << pin;
 }
 static NodeState n, peer;
-#ifdef MC_ALERT_TINY
 u32 mc_alert_board_now(void) { return n.uptime_ms; }
 static u32 dwell_steps, gaps[4], pitches[4], lamps[4];
 static void dwell_delay(u32 ms) {
@@ -65,7 +64,6 @@ static void dwell_delay(u32 ms) {
     gaps[dwell_steps]=ms; pitches[dwell_steps]=REG(0x500)?REG(0x508):0u; lamps[dwell_steps]=light;
     ++dwell_steps; n.uptime_ms+=ms;
 }
-#endif
 static Packet pkt, ret;
 static u8 resp[300], push[300], shared[32], scratch[4096];
 static const u8 defaults[] = {0,0,0,255,255,255,255};
@@ -293,7 +291,6 @@ static void admission(void) {
     CHECK_EQ(rx(MC_PT_REQ,0),0,"remote settings not implemented");CHECK_EQ(REG(0x500),1,"no RF silence");
     CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4,"second still queued");CHECK_EQ(cfgs,pin_cfgs,"active burst coalesced");
     op(3,0);CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_SIGNED_PLAIN),4,"signed admitted");
-#ifdef MC_ALERT_TINY
     CHECK_EQ(REG(0x500),0,"signed room post without mention silent");
     CHECK(frame(fetch,1)>4,"client sync unchanged");
     CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4,"new private text admitted");
@@ -306,7 +303,6 @@ static void admission(void) {
     CHECK_EQ(gaps[2],25,"rest of original hold");
     CHECK_EQ(REG(0x500),0,"admitted sound de-claimed after hold");
     dwell_steps=0;
-#endif
     const u8 sync[]={CMD_SYNC_NEXT_MESSAGE};op(3,0); CHECK(frame(sync,1)>4,"client sync unchanged");CHECK_EQ(REG(0x500),0,"queue fetch no new sound");
     for (u32 i=g_msgq_count;i<32u;++i) {
         CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4,"fill admitted");
@@ -431,7 +427,6 @@ static void base_sound(void) {
     cmd[2]=1; n.uptime_ms=0xffffffc0u;
     op(2,base);
     CHECK_EQ(REG(0x500),1,"starts with active tone");CHECK_EQ(light,1,"board LED starts");
-#ifdef MC_ALERT_TINY
     CHECK_EQ(REG(0x50c),0,"16 MHz base");
     CHECK_EQ(REG(0x510),3,"WaveForm decoder");
     CHECK_EQ(REG(0x514),1,"hardware chains both sequences once");
@@ -464,14 +459,7 @@ static void base_sound(void) {
     CHECK_EQ(lamps[0],1,"LED active initially");CHECK_EQ(lamps[1]|lamps[2],0,"LED not lengthened to 175ms");
     dwell_steps=0;mc_alert_rx_dwell(50u,dwell_delay);CHECK_EQ(dwell_steps,1,"inactive RX path unsplit");CHECK_EQ(gaps[0],50,"unchanged idle dwell");
     t_pass("Tiny's two notes and gap armed in hardware independent of ACK/CPU timing");
-#else
-    CHECK_EQ(REG(0x508),500,"T114 remains 2kHz");
-    CHECK_EQ(REG(0x528),199,"T114 remains 100ms");
-    mc_alert_tick(n.uptime_ms+100u);CHECK_EQ(REG(0x500)|light,0,"T114 one full pulse");
-    t_pass("legacy T114 audible and light default unchanged");
-#endif
 }
-#ifdef MC_ALERT_TINY
 static void notice_routing(void) {
     const u8 cfg[]={1,2,0,255,255,255,255};
     u8 peer1[32]={41}, peer2[32]={41}; peer2[31]=1;
@@ -522,8 +510,7 @@ static void notice_routing(void) {
     CHECK_EQ(REG(0x500),1,"disconnect restores local behavior");op(3,0);
     t_pass("DM focus, identity isolation, timed expiry, channel self-mention and disconnect");
 }
-#endif
-#if defined(MC_ALERT_TINY) && defined(MC_ALERT_EXT_LED)
+#ifdef MC_ALERT_EXT_LED
 static void double_flash(void) {
     const u8 cfg[]={2,2,0,255,255,255,255};
     const u8 fetch[]={CMD_SYNC_NEXT_MESSAGE};
@@ -597,7 +584,6 @@ static void double_flash(void) {
     t_pass("D45 autonomous 500/500/500ms, encrypted focused DM, unchanged ACK budget, high-Z cleanup");
 }
 #endif
-#ifdef MC_ALERT_TINY
 static void group_text_reaction_does_not_sound(void) {
     const u8 pull[] = {CMD_SYNC_NEXT_MESSAGE};
     while(g_msgq_count) CHECK(frame(pull,1)>4,"drain reaction fixtures");
@@ -915,7 +901,6 @@ static void repeat_quiet_and_eviction(void) {
 #endif
     t_pass("quiet-hours resume, queue eviction and disabled reminders");
 }
-#endif
 
 static void cli_control(void) {
     restrict_to_prefs = 0u;
@@ -1046,7 +1031,6 @@ int test_main(void) {
     ext_led_v2();
 #endif
     base_sound();
-#ifdef MC_ALERT_TINY
     notice_routing();
 #ifdef MC_ALERT_EXT_LED
     double_flash();
@@ -1058,7 +1042,6 @@ int test_main(void) {
     softdevice_notify_admission();
     repeat_eligible_rf();
     repeat_quiet_and_eviction();
-#endif
     cli_control();
     return 0;
 }

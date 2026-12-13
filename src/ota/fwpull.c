@@ -16,12 +16,6 @@
 #include "mc_comp.h"
 #include "mc_ota.h"
 
-#if !(defined(ARCH_ARM) && (defined(ROLE_COMPANION) || defined(ROLE_REPEATER)))
-#define FWP_HAS_WIFI 1
-#else
-#define FWP_HAS_WIFI 0
-#endif
-
 /* Optional weak UI/storage/Wi-Fi hooks (minimal QEMU suites may omit them) */
 extern u32 g_ui_ota_state    __attribute__((weak));
 extern u32 g_ui_ota_decision __attribute__((weak));
@@ -37,7 +31,7 @@ extern u8  g_comp_ota_owners[128] __attribute__((weak));
 extern u32 g_comp_contact_cnt __attribute__((weak));
 extern CompContact g_comp_contacts[COMP_MAX_CONTACTS] __attribute__((weak));
 #endif
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
 extern u32 mc_wifi_rt_get_ip(void) __attribute__((weak));
 extern u32 mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total) __attribute__((weak));
 extern u32 mc_wifi_rt_is_connecting(void) __attribute__((weak));
@@ -162,7 +156,7 @@ static u32 fwp_board_has_rollback(const NodeState *node) {
 #endif
 }
 
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
 static u32 fwp_board_has_wifi(void) {
 #if defined(ARCH_ARM)
     return 0u;
@@ -214,7 +208,7 @@ static void fwp_set_status_fmt2(const char *a, const char *b, const char *c) {
     g_fwp.status_line[pos] = '\0';
 }
 
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
 static void fwp_set_wifi_error(const char *err) {
     const char *e = (err && err[0]) ? err : "unreachable";
     u32 i = 0u;
@@ -894,7 +888,7 @@ static void fwp_disarm_auto_install(void) {
 }
 
 static void fwp_start_install(u32 now_ms) {
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
     u32 now_sec = mc_udiv32(now_ms, 1000u);
     if (g_fwp.is_repeater && mc_fwstore_any_active_transfer(now_sec)) {
         g_fwp.step            = FWP_STEP_INSTALL;
@@ -1015,7 +1009,7 @@ u32 mc_fwpull_trigger(void *node_p, void *ota_sess, u32 now_ms, u32 install_afte
     g_fwp.wifi_fetching    = 0u;
     g_fwp.last_wifi_err[0] = '\0';
 
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
     if (mc_fwstore_is_ready()) {
         mc_fwstore_refresh(&q, mc_udiv32(now_ms, 1000u));
     }
@@ -1070,7 +1064,7 @@ u32 mc_fwpull_cli_start(void *node_p, void *ota_sess, u32 is_comp, u32 install_a
     if (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) {
         if (install_after) {
             g_fwp.by_hand = FWP_HAND_UPDATE;
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
             u32 now_sec = mc_udiv32(now_ms, 1000u);
             if (g_fwp.is_repeater && mc_fwstore_any_active_transfer(now_sec)) {
                 g_fwp.step  = FWP_STEP_INSTALL;
@@ -1138,7 +1132,7 @@ u32 mc_fwpull_cli_start(void *node_p, void *ota_sess, u32 is_comp, u32 install_a
     }
 
     /* Idle: inspect real transport before promising anything */
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
     u32 allow_wifi = (g_cli_prefs.fw_source_len == 0u && fwp_board_has_wifi()) ? 1u : 0u;
     u32 wifi_up    = allow_wifi ? fwp_wifi_is_up() : 0u;
     u32 wifi_conn  = (allow_wifi && !wifi_up) ? fwp_wifi_is_connecting() : 0u;
@@ -1156,7 +1150,7 @@ u32 mc_fwpull_cli_start(void *node_p, void *ota_sess, u32 is_comp, u32 install_a
     }
 
     if (!wifi_up && !wifi_conn && n_cands == 0u) {
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
         if (allow_wifi) {
             fwp_set_status("no wifi, no lora repeater heard");
             mc_buf_puts(resp, cap, &pos, "Error: no wifi and no lora repeater heard yet");
@@ -1184,7 +1178,7 @@ u32 mc_fwpull_cli_start(void *node_p, void *ota_sess, u32 is_comp, u32 install_a
     }
 
     const char *off_est = fwp_board_has_rollback(node) ? "~25s" : "~40s";
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
     const char *srv = fwp_server_str();
     if (wifi_up) {
         if (install_after) {
@@ -1241,7 +1235,7 @@ u32 mc_fwpull_install_now(void *node_p, void *ota_sess, u8 *resp, u32 cap) {
     }
     if (g_fwp.step == FWP_STEP_READY || g_fwp.step == FWP_STEP_INSTALL) {
         g_fwp.by_hand = FWP_HAND_UPDATE;
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
         u32 now_sec = mc_udiv32(now_ms, 1000u);
         if (g_fwp.is_repeater && mc_fwstore_any_active_transfer(now_sec)) {
             g_fwp.step  = FWP_STEP_INSTALL;
@@ -1269,7 +1263,7 @@ u32 mc_fwpull_install_now(void *node_p, void *ota_sess, u8 *resp, u32 cap) {
         mc_buf_puts(resp, cap, &pos, "Error: still checking - wait and poll 'fw'");
         return pos;
     }
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
     if (g_fwp.last_wifi_err[0] != '\0') {
         mc_buf_puts(resp, cap, &pos, "Error: nothing ready (last: wifi ");
         mc_buf_puts(resp, cap, &pos, g_fwp.last_wifi_err);
@@ -1326,7 +1320,7 @@ u32 mc_fwpull_format_status(u8 *out, u32 cap) {
     u32 pos = 0u;
 
     /* 1. Dynamic live states (Wi-Fi wait countdown or active HTTP download progress) */
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
     if (g_fwp.step == FWP_STEP_WAIT_WIFI) {
         u32 rem = 0u;
         if (g_fwp.wait_wifi_end_ms > g_fwp.last_now_ms) {
@@ -1374,7 +1368,7 @@ u32 mc_fwpull_format_status(u8 *out, u32 cap) {
         mc_buf_puts(out, cap, &pos, "idle");
     }
 
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
     /* 2. Repeater neighbor serve status — ONLY shown when actually serving/caching for peers */
     const char *st = mc_fwstore_status_str();
     if (g_fwp.is_repeater && g_cli_prefs.fw_serve && st && st[0]) {
@@ -1418,7 +1412,7 @@ u32 mc_fwpull_format_info(void *node_p, void *ota_sess, u32 serial, u32 is_comp,
     mc_buf_put_u32(out, cap, &pos, cp->fw_root_cnt);
 
     mc_buf_puts(out, cap, &pos, " | ");
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
     if (fwp_board_has_wifi() && cp->fw_source_len == 0u) {
         if (fwp_wifi_is_up()) {
             mc_buf_puts(out, cap, &pos, "wifi:up(");
@@ -1449,7 +1443,7 @@ u32 mc_fwpull_format_info(void *node_p, void *ota_sess, u32 serial, u32 is_comp,
         u8 st_buf[80];
         u32 sl = mc_fwpull_format_status(st_buf, sizeof(st_buf) - 1u);
         for (u32 i = 0u; i < sl; i++) mc_buf_putc(out, cap, &pos, st_buf[i]);
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
         if (!is_comp) {
             mc_buf_puts(out, cap, &pos, " | cache:");
             mc_buf_put_u32(out, cap, &pos, mc_fwstore_cached_count());
@@ -1493,7 +1487,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
     /* STEP_INSTALL: deferred commit while serving neighbor (runs even if fw.auto == off) */
     if (g_fwp.step == FWP_STEP_INSTALL) {
         if ((i32)(now_ms - g_fwp.at_ms) < 0) return 0u;
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
         if (mc_fwstore_any_active_transfer(mc_udiv32(now_ms, 1000u))) {
             g_fwp.at_ms = now_ms + FWP_INSTALL_WAIT_MS;
             return 0u;
@@ -1538,7 +1532,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
 
     if ((i32)(now_ms - g_fwp.at_ms) < 0) return 0u;
 
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
     u32 now_sec = mc_udiv32(now_ms, 1000u);
 
     /* ---- STEP_WAIT_WIFI: wait up to 20s for Wi-Fi STA + fwstore online ---- */
@@ -1605,7 +1599,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
             return 0u;
         }
 
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
         /* 1. Try local Wi-Fi FlashFwStore unless fw.source pins a LoRa neighbor */
         if (mc_fwstore_is_ready() && g_cli_prefs.fw_source_len == 0u && !g_fwp.server_down) {
             FwOffer off;
@@ -1667,7 +1661,7 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
             g_fwp.by_hand     = FWP_HAND_NONE;
             g_fwp.server_down = 0u;
             g_fwp.at_ms       = now_ms + FWP_RETRY_LATER_MS;
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
             /* Preserve real Wi-Fi error instead of overwriting with misleading "no repeater heard"! */
             if (g_fwp.last_wifi_err[0] != '\0') {
                 fwp_set_wifi_error(g_fwp.last_wifi_err);
@@ -1896,7 +1890,7 @@ u32 mc_fwpull_rx_response(void *node_p, void *ota_sess, const void *pkt_p, u32 n
             g_fwp.step    = FWP_STEP_SLEEP;
             g_fwp.by_hand = FWP_HAND_NONE;
             g_fwp.at_ms   = now_ms + FWP_RETRY_LATER_MS;
-#if FWP_HAS_WIFI
+#if MC_HAS_WIFI
             if (g_fwp.last_wifi_err[0] != '\0') {
                 fwp_set_wifi_error(g_fwp.last_wifi_err);
             } else

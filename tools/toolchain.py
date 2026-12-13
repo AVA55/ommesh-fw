@@ -19,12 +19,17 @@ IS_WINDOWS = os.name == "nt"
 EXE = ".exe" if IS_WINDOWS else ""
 CACHE_DIR = Path(os.environ.get("MESHCORE_OBJCACHE_DIR") or (ROOT / "build" / ".objcache"))
 _CACHE_ENABLED = os.environ.get("MESHCORE_NO_CACHE", "").lower() not in ("1", "true", "yes")
-_CACHE_VERSION = "v1"
+_CACHE_VERSION = "v2"
 _INC_RE = re.compile(r'^\s*(?:#\s*include|\.include|\.incbin)\s*["<]([^">]+)[">]', re.MULTILINE)
+_BOARD_MACRO_RE = re.compile(r"\bTARGET_BOARD_[A-Z0-9_]+\b")
+_ROLE_MACRO_RE = re.compile(r"\bROLE_(?:COMPANION|REPEATER)\b")
+_COMMIT_MACRO_RE = re.compile(r"\bOMMESH_BUILD_COMMIT\b")
+_CAP_IF_RE = re.compile(r"^\s*#\s*(?:if|elif)\b(.*)$", re.MULTILINE)
+_CAP_TOK_RE = re.compile(r"\b(MC_HAS_[A-Z0-9_]+)\b")
 
 _CACHE_LOCK = threading.Lock()
 _INSTALLER_LOCK = threading.Lock()
-_FILE_META_CACHE: dict[tuple[str, int, int], tuple[str, tuple[str, ...], bool, bool, bool]] = {}
+_FILE_META_CACHE: dict[tuple[str, int, int], tuple[str, tuple[str, ...], bool, bool, bool, frozenset[str]]] = {}
 _TOOL_SIG_CACHE: dict[str, str] = {}
 _CACHE_STATS = {"hits": 0, "misses": 0}
 
@@ -193,7 +198,7 @@ def _tool_signature(tool: Path) -> str:
 
 
 def _file_meta(p: Path):
-    """Return (sha256_hex, tuple_of_includes, uses_board, uses_role, uses_commit) for a file."""
+    """Return (sha256_hex, tuple_of_includes, uses_board, uses_role, uses_commit, used_caps) for a file."""
     rp = p.resolve()
     st = rp.stat()
     ckey = (str(rp), st.st_mtime_ns, st.st_size)
@@ -205,10 +210,13 @@ def _file_meta(p: Path):
     digest = hashlib.sha256(raw).hexdigest()
     text = raw.decode("utf-8", errors="ignore")
     incs = tuple(_INC_RE.findall(text))
-    uses_board = "TARGET_BOARD_" in text
-    uses_role = "ROLE_" in text
-    uses_commit = "OMMESH_BUILD_COMMIT" in text
-    meta = (digest, incs, uses_board, uses_role, uses_commit)
+    uses_board = bool(_BOARD_MACRO_RE.search(text))
+    uses_role = bool(_ROLE_MACRO_RE.search(text))
+    uses_commit = bool(_COMMIT_MACRO_RE.search(text))
+    caps = set()
+    for m in _CAP_IF_RE.finditer(text):
+        caps.update(_CAP_TOK_RE.findall(m.group(1)))
+    meta = (digest, incs, uses_board, uses_role, uses_commit, frozenset(caps))
     with _CACHE_LOCK:
         _FILE_META_CACHE[ckey] = meta
     return meta
@@ -217,12 +225,13 @@ def _file_meta(p: Path):
 def _collect_deps(src: Path, include_dirs: list[Path]):
     """Walk transitive #include / .include / .incbin dependencies of `src`.
 
-    Returns (sorted_deps_list_of_(rel_or_abs, sha256), uses_board, uses_role, uses_commit).
+    Returns (sorted_deps_list_of_(rel_or_abs, sha256), uses_board, uses_role, uses_commit, used_caps).
     """
     visited: dict[Path, str] = {}
     uses_board = False
     uses_role = False
     uses_commit = False
+    used_caps: set[str] = set()
     stack = [src.resolve()]
     while stack:
         cur = stack.pop()
@@ -230,11 +239,13 @@ def _collect_deps(src: Path, include_dirs: list[Path]):
             continue
         if not cur.exists():
             continue
-        digest, incs, ub, ur, uc = _file_meta(cur)
+        digest, incs, ub, ur, uc, ucaps = _file_meta(cur)
         visited[cur] = digest
         uses_board |= ub
         uses_role |= ur
         uses_commit |= uc
+        if ucaps:
+            used_caps.update(ucaps)
         search_dirs = [cur.parent, *include_dirs]
         for inc_name in incs:
             for d in search_dirs:
@@ -251,7 +262,7 @@ def _collect_deps(src: Path, include_dirs: list[Path]):
             rel = str(p)
         items.append((rel, dig))
     items.sort()
-    return items, uses_board, uses_role, uses_commit
+    return items, uses_board, uses_role, uses_commit, frozenset(used_caps)
 
 
 _KEY_LOCKS: dict[str, threading.Lock] = {}
@@ -288,7 +299,7 @@ def _compute_obj_cache_key(
     src: Path,
     include_dirs: list[Path],
 ) -> str:
-    deps, uses_board, uses_role, uses_commit = _collect_deps(src, include_dirs)
+    deps, uses_board, uses_role, uses_commit, used_caps = _collect_deps(src, include_dirs)
     rel_defs = []
     for d in defines:
         name = d.split("=", 1)[0]
@@ -300,6 +311,9 @@ def _compute_obj_cache_key(
                 rel_defs.append(d)
         elif name.startswith("ROLE_"):
             if uses_role:
+                rel_defs.append(d)
+        elif name.startswith("MC_HAS_"):
+            if name in used_caps:
                 rel_defs.append(d)
         else:
             rel_defs.append(d)
@@ -668,17 +682,27 @@ def package_esp_bin(chip: str, elf: Path, bin_path: Path, flash_size: str = "4MB
 
 
 BOARDS = {
-    "promicro":     {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "uf2"},
-    "t-echo":       {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "uf2"},
-    "t114":         {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "uf2"},
-    "t096":         {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["companion"],             "pkg": "uf2"},
-    "mesh-pocket":  {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["companion"],             "pkg": "uf2"},
-    "xiao-c6":      {"arch": "rv32",   "mcu": "esp32c6",  "radio": "lr2021", "roles": ["repeater", "companion"], "pkg": "esp32c6", "flash_size": "4MB"},
-    "heltec-v4":    {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "flash_size": "16MB"},
-    "heltec-v3":    {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "flash_size": "8MB"},
-    "heltec-paper": {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "flash_size": "8MB"},
-    "t3s3":         {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "flash_size": "4MB"},
+    "promicro":     {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "uf2",     "has_wifi": False, "has_display": True,  "has_sw_ble": False},
+    "t-echo":       {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "uf2",     "has_wifi": False, "has_display": True,  "has_sw_ble": False},
+    "t114":         {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "uf2",     "has_wifi": False, "has_display": True,  "has_sw_ble": False},
+    "t096":         {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["companion"],             "pkg": "uf2",     "has_wifi": False, "has_display": True,  "has_sw_ble": False},
+    "mesh-pocket":  {"arch": "arm",    "mcu": "nrf52840", "radio": "sx1262", "roles": ["companion"],             "pkg": "uf2",     "has_wifi": False, "has_display": True,  "has_sw_ble": False},
+    "xiao-c6":      {"arch": "rv32",   "mcu": "esp32c6",  "radio": "lr2021", "roles": ["repeater", "companion"], "pkg": "esp32c6", "has_wifi": True,  "has_display": False, "has_sw_ble": True,  "flash_size": "4MB"},
+    "heltec-v4":    {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "16MB"},
+    "heltec-v3":    {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "8MB"},
+    "heltec-paper": {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "8MB"},
+    "t3s3":         {"arch": "xtensa", "mcu": "esp32s3",  "radio": "sx1262", "roles": ["repeater", "companion"], "pkg": "esp32s3", "has_wifi": True,  "has_display": True,  "has_sw_ble": True,  "flash_size": "4MB"},
 }
+
+
+def board_cap_defines(board: str) -> list[str]:
+    """Return centralized board capability -D macros derived from BOARDS[board]."""
+    cfg = BOARDS[board]
+    return [
+        f"MC_HAS_WIFI={1 if cfg['has_wifi'] else 0}",
+        f"MC_HAS_DISPLAY={1 if cfg['has_display'] else 0}",
+        f"MC_HAS_SW_BLE={1 if cfg['has_sw_ble'] else 0}",
+    ]
 
 
 def resolve_module_source(arch: str, sub: str, name: str) -> Path:
@@ -710,18 +734,18 @@ def collect_board_sources(board: str, role: str):
     rt_dir = ROOT / "src" / "runtime"
     if rt_dir.exists():
         srcs.extend(sorted(rt_dir.glob("*.c")))
-    subs = ("crypto", "core", "ota", "ble", "proto", "hal") if arch == "arm" else ("crypto", "core", "ota", "ble", "proto", "net", "hal")
+    subs = ("crypto", "core", "ota", "ble", "proto", "net", "hal") if cfg["has_wifi"] else ("crypto", "core", "ota", "ble", "proto", "hal")
     for sub in subs:
         for p in list_arch_sources(arch, sub):
             # Exclude companion-only core modules from repeater firmware so weak
             # guards never bind to comp_state.o (~56 KB dead BSS).
             if role == "repeater" and sub == "core" and (p.name == "companion.c" or p.name.startswith("comp_")):
                 continue
-            # nRF52840 firmware uses Nordic SoftDevice S140 for ATT/SMP; keep arch/arm/ble/p256.S only.
-            if arch == "arm" and sub == "ble" and p.suffix.lower() == ".c":
+            # Boards using SoftDevice S140 (has_sw_ble=False) keep arch/arm/ble/p256.S only.
+            if not cfg["has_sw_ble"] and sub == "ble" and p.suffix.lower() == ".c":
                 continue
-            # Headless XIAO ESP32-C6 has no display hardware; exclude UI engine/canvas/resources.
-            if board == "xiao-c6" and sub == "proto" and p.name.startswith("ui_"):
+            # Headless boards (has_display=False) exclude UI engine/canvas/resources.
+            if not cfg["has_display"] and sub == "proto" and p.name.startswith("ui_"):
                 continue
             srcs.append(p)
     radio_file = resolve_module_source(arch, "radio", cfg["radio"])
@@ -797,6 +821,7 @@ def build_board(board: str, role: str, quiet: bool = False,
 
     role_macro = f"ROLE_{role.upper()}=1"
     board_macro = f"TARGET_BOARD_{board.upper().replace('-', '_')}=1"
+    cap_macros = board_cap_defines(board)
     rel_macros = mcfw_defines(mcfw_counter=mcfw_counter, mcfw_root=mcfw_root, mcfw_version=mcfw_version)
     asm_rel_macros = [
         d[:-1] if d.startswith("MCFW_ROOT_W") and d.endswith("u") else d
@@ -814,9 +839,9 @@ def build_board(board: str, role: str, quiet: bool = False,
         rel = s.relative_to(ROOT).with_suffix(".o")
         obj = obj_root / rel
         if s.suffix.lower() == ".c":
-            compile_c(arch, s, obj, defines=[role_macro, board_macro, *rel_macros], firmware=True, lto=use_lto)
+            compile_c(arch, s, obj, defines=[role_macro, board_macro, *cap_macros, *rel_macros], firmware=True, lto=use_lto)
         else:
-            assemble(arch, s, obj, defines=[role_macro, board_macro, *asm_rel_macros])
+            assemble(arch, s, obj, defines=[role_macro, board_macro, *cap_macros, *asm_rel_macros])
         objs.append(obj)
 
     ld_script = ROOT / "boards" / board / "linker.ld"

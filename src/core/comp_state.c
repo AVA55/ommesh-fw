@@ -477,21 +477,21 @@ static void cmp_drop_message_head(void) {
     }
 }
 
-#ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_FEATURE
 /* Private length bit travels with the slot on ring moves/eviction. Never sent. */
 #define COMP_MSGQ_ALERT_FLAG 0x8000u
 _Static_assert(COMP_MAX_FRAME_SIZE < COMP_MSGQ_ALERT_FLAG, "queue alert flag");
 #endif
 
 static u32 cmp_message_len(const CompMsgQSlot *s) {
-#ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_FEATURE
     return s->len & ~COMP_MSGQ_ALERT_FLAG;
 #else
     return s->len;
 #endif
 }
 
-#ifdef MC_ALERT_TINY
+#ifdef MC_ALERT_FEATURE
 
 void mc_alert_queue_mark_latest(void) {
     if (g_msgq_count)

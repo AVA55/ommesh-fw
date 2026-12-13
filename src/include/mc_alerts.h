@@ -93,7 +93,6 @@
 #ifdef MC_ALERT_FEATURE
 #define MC_ALERT_CFG_LEN 7u
 #define MC_ALERT_HAS_PIEZO ((MC_ALERT_OUTPUTS & 6u) != 0u)
-#define MC_ALERT_TINY 1
 #if defined(ARCH_ARM)
 #define MC_ALERT_HW_SEQ 1 /* nRF52840 PWM1/PWM2 EasyDMA autonomous sequencer */
 #else
