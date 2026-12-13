@@ -20,18 +20,55 @@ u32 g_rptr_txq_len;
 #define MC_TXQ_MAX_DELAY_MS        4000u
 #define MC_TXQ_CAD_MIN_WAIT_MS     3000u
 #define MC_TXQ_CAD_MAX_WAIT_MS     6000u
-#define MC_TXQ_CAD_MAX_RETRIES     20u
+#define MC_TXQ_BUSY_MAX_MS         4000u
 #define MC_TXQ_RESEND_BUSY_MAX_MS  4000u
 #define MC_TXQ_RESEND_FIXED_MS     1500u
 #define MC_TXQ_RESEND_MARGIN_MS    40u
 #define MC_TXQ_RESEND_JITTER_MS    100u
 #define MC_TXQ_FLAG_BUSY_WAIT      0x20u /* internal: cad_busy_start valid */
 #define MC_COMP_CAD_WINDOW_MS      4000u
-#define MC_COMP_CAD_BACKOFF_MS     40u
 #define MC_COMP_DUTY_RETRIES       25u
 
 /* Internal deferral reason; the public executor reports either wait as 1. */
 #define COMP_TX_WAIT_CAD           3u
+
+static u32 (*s_txq_rx_busy_cb)(u32 now_ms);
+static i32 (*s_txq_rssi_cb)(void);
+static u32   s_txq_prng;
+
+static u32 txq_rand_u32(u32 mix) {
+    u32 x = s_txq_prng ^ mix ^ 0x9E3779B9u;
+    if (x == 0u) x = 0x6D2B79F5u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    s_txq_prng = x;
+    return x;
+}
+
+/* Random LBT busy backoff {120, 240, 360} ms (matches meshcore-dev / meshcore-rs). */
+static u32 txq_busy_backoff_ms(u32 seed) {
+    return (1u + mc_umod32(txq_rand_u32(seed), 3u)) * 120u;
+}
+
+static u32 txq_channel_busy(u32 now_ms, u32 do_cad, u32 (*radio_cad)(void)) {
+    if (s_txq_rx_busy_cb != NULL && s_txq_rx_busy_cb(now_ms) != 0u) {
+        return 1u;
+    }
+    if (g_cli_prefs.int_thresh != 0u && s_txq_rssi_cb != NULL) {
+        i16 nf = mc_stats_get_noise_floor();
+        if (nf < 0) {
+            i32 rssi = s_txq_rssi_cb();
+            if (rssi < 0 && rssi > (i32)nf + (i32)g_cli_prefs.int_thresh) {
+                return 1u;
+            }
+        }
+    }
+    if (do_cad && radio_cad != NULL && radio_cad() != 0u) {
+        return 1u;
+    }
+    return 0u;
+}
 
 /* ============================================================================
  * Radio Event Logger (Issue #12)
@@ -166,6 +203,14 @@ void mc_txq_init(McTxQueue *q) {
 void mc_txq_set_resend_busy_cb(McTxQueue *q, u32 (*cb)(void)) {
     if (!q) return;
     q->resend_busy = cb;
+}
+
+void mc_txq_set_rx_busy_cb(u32 (*cb)(u32 now_ms)) {
+    s_txq_rx_busy_cb = cb;
+}
+
+void mc_txq_set_rssi_cb(i32 (*cb)(void)) {
+    s_txq_rssi_cb = cb;
 }
 
 u32 mc_txq_resend_window_ms(u32 airtime_ms, u8 attempt) {
@@ -314,43 +359,29 @@ u32 mc_txq_calc_delay_ms(const NodeState *node, const Packet *pkt, u32 route_act
     mc_cli_prefs_ensure_init();
     u32 air_ms = mc_radio_airtime_ms(&node->radio, (enc_len > 0u) ? enc_len : ((u32)pkt->payload_len + 8u));
     if (air_ms == 0u) air_ms = 50u;
+    if (air_ms > 10000u) air_ms = 10000u;
+
+    u32 mix = ((u32)node->pub_key[0] << 24) ^ ((u32)node->pub_key[1] << 16) ^
+              ((u32)pkt->payload[0] << 8) ^ (u32)pkt->path_len ^ node->uptime_ms;
 
     if (route_act == ROUTE_FORWARD_DIRECT || route_act == ROUTE_FORWARD_TRACE) {
         u32 df = (u32)g_cli_prefs.direct_tx_delay_x1000;
         if (df == 0u) return 0u;
-        u32 d = mc_udiv32(air_ms * df, 1000u);
-        if (d == 0u) d = 1u;
-        if (d > MC_TXQ_MAX_DELAY_MS) d = MC_TXQ_MAX_DELAY_MS;
-        return d;
+        u32 max_d = mc_udiv32(air_ms * df, 1000u);
+        if (max_d > MC_TXQ_MAX_DELAY_MS) max_d = MC_TXQ_MAX_DELAY_MS;
+        if (max_d <= 1u) return 1u;
+        return 1u + mc_umod32(txq_rand_u32(mix), max_d);
     }
 
-    /* Flood forwarding delay: scales with airtime * txdelay and SNR score */
+    /* Flood forwarding delay: uniform random in [1, min(5 * airtime * txdelay, 4000ms)]
+     * matching meshcore-dev (MyMesh.cpp:547-554) and meshcore-rs (repeater.rs:1402-1412). */
     u32 ff = (u32)g_cli_prefs.tx_delay_x1000;
     if (ff == 0u) return 0u;
 
-    u32 base = mc_udiv32(air_ms * ff, 1000u);
-    if (base < 4u) base = 4u;
-
-    /* Higher SNR (closer to sender) waits slightly longer so distant edge
-     * repeaters forward first (score 1..5, mapped to 0.5x..1.5x of base). */
-    i32 snr_db = (i32)pkt->snr >> 2;
-    u32 mult_q4; /* in quarter-steps: 2=0.5x .. 6=1.5x */
-    if      (snr_db <= -10) mult_q4 = 2u;
-    else if (snr_db <= -4)  mult_q4 = 3u;
-    else if (snr_db <=  2)  mult_q4 = 4u;
-    else if (snr_db <=  8)  mult_q4 = 5u;
-    else                    mult_q4 = 6u;
-
-    u32 delay = (base * mult_q4) >> 2;
-    /* Small deterministic per-node/packet jitter (0..base/8) to break ties */
-    u32 jspan = (base >> 3);
-    if (jspan > 0u) {
-        u8 mix = (u8)(node->pub_key[0] ^ pkt->payload[0] ^ pkt->path_len);
-        delay += mc_umod32((u32)mix, jspan + 1u);
-    }
-    if (delay == 0u) delay = 1u;
-    if (delay > MC_TXQ_MAX_DELAY_MS) delay = MC_TXQ_MAX_DELAY_MS;
-    return delay;
+    u32 max_d = mc_udiv32(air_ms * ff * 5u, 1000u);
+    if (max_d > MC_TXQ_MAX_DELAY_MS) max_d = MC_TXQ_MAX_DELAY_MS;
+    if (max_d <= 1u) return 1u;
+    return 1u + mc_umod32(txq_rand_u32(mix), max_d);
 }
 
 static void txq_sync_len(const McTxQueue *q) {
@@ -666,8 +697,12 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
             }
         }
     } else {
-        /* 1. Pre-check duty cycle without deducting airtime when CAD will run (#27) */
-        if (do_duty && do_cad) {
+        u32 check_lbt = ((best->flags & MC_TXQ_FLAG_CHECK_CAD) != 0u &&
+                         (s_txq_rx_busy_cb != NULL || do_cad ||
+                          (g_cli_prefs.int_thresh != 0u && s_txq_rssi_cb != NULL))) ? 1u : 0u;
+
+        /* 1. Pre-check duty cycle without deducting airtime when LBT/CAD will run (#27) */
+        if (do_duty && check_lbt) {
             u32 wait_ms = ops->duty_allow(duty_st, now_ms, 0u, af);
             if (wait_ms != 0u) {
                 if ((i32)(now_ms + wait_ms - best->deadline_ms) <= 0) {
@@ -680,20 +715,32 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
             }
         }
 
-        /* 2. CAD check gated by g_cli_prefs.cad_enabled (#8) with deferred retry (#10).
-         *    Busy CAD returns early before duty deduction so no budget is spent (#27). */
-        if (do_cad) {
-            if (ops->radio_cad() != 0u) {
-                u32 backoff = 40u + ((u32)(best->cad_retries & 7u) * 30u);
-                if (best->cad_retries < MC_TXQ_CAD_MAX_RETRIES &&
-                    (i32)(now_ms + backoff - best->deadline_ms) <= 0) {
+        /* 2. Non-invasive is_receiving() + optional int_thresh + optional CAD.
+         *    Defer randomly {120, 240, 360} ms up to 4000 ms, then force TX
+         *    (matching meshcore-dev Dispatcher.cpp:289-304 & meshcore-rs mesh.rs:1087-1098). */
+        if (check_lbt) {
+            if (txq_channel_busy(now_ms, do_cad, ops->radio_cad) != 0u) {
+                if ((best->flags & MC_TXQ_FLAG_BUSY_WAIT) == 0u) {
+                    best->flags |= MC_TXQ_FLAG_BUSY_WAIT;
+                    best->cad_busy_start = now_ms;
+                }
+                if ((u32)(now_ms - best->cad_busy_start) < MC_TXQ_BUSY_MAX_MS) {
+                    u32 backoff = txq_busy_backoff_ms(now_ms ^ (u32)best->cad_retries ^ (u32)best->pkt.payload[0]);
                     best->cad_retries++;
                     best->send_at_ms = now_ms + backoff;
+                    if ((i32)(best->send_at_ms - best->deadline_ms) > 0) {
+                        best->deadline_ms = best->send_at_ms;
+                    }
                     mc_rptr_log_tx_skip(ops->log_write, "cad_busy", backoff);
                     return 0u;
                 }
-                txq_drop_item(q, node, best, ops->log_write, "cad", 0u, 0u);
-                return 0u;
+                /* Reached 4 s busy timeout: record error flag and force TX. */
+                mc_stats_note_err_event();
+                best->flags = (u8)(best->flags & (u8)~MC_TXQ_FLAG_BUSY_WAIT);
+                best->cad_busy_start = 0u;
+            } else {
+                best->flags = (u8)(best->flags & (u8)~MC_TXQ_FLAG_BUSY_WAIT);
+                best->cad_busy_start = 0u;
             }
         }
 
@@ -769,7 +816,7 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
  * Internal result: 0 = TX OK, 1 = duty wait, 2 = encode/radio error, 3 = CAD wait.
  * ============================================================================ */
 static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
-                           u32 af, const McTxOps *ops, u32 *out_wait_ms) {
+                           u32 af, const McTxOps *ops, u32 bypass_lbt, u32 *out_wait_ms) {
     if (out_wait_ms) *out_wait_ms = 0u;
     if (!node || !pkt || !ops || !ops->radio_tx) return 2u;
 
@@ -791,10 +838,12 @@ static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void 
 
     mc_cli_prefs_ensure_init();
     u32 do_duty = (ops->duty_allow != NULL && duty_st != NULL) ? 1u : 0u;
-    u32 do_cad  = (ops->radio_cad != NULL && g_cli_prefs.cad_enabled != 0u) ? 1u : 0u;
+    u32 do_cad  = (!bypass_lbt && ops->radio_cad != NULL && g_cli_prefs.cad_enabled != 0u) ? 1u : 0u;
+    u32 do_lbt  = (!bypass_lbt && (s_txq_rx_busy_cb != NULL || do_cad ||
+                                   (g_cli_prefs.int_thresh != 0u && s_txq_rssi_cb != NULL))) ? 1u : 0u;
 
-    /* 1. Pre-check duty cycle without consuming airtime when CAD will run (#27) */
-    if (do_duty && do_cad) {
+    /* 1. Pre-check duty cycle without consuming airtime when LBT/CAD will run (#27) */
+    if (do_duty && do_lbt) {
         u32 wait_ms = ops->duty_allow(duty_st, now_ms, 0u, af);
         if (wait_ms != 0u) {
             if (out_wait_ms) *out_wait_ms = wait_ms;
@@ -802,10 +851,9 @@ static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void 
         }
     }
 
-    /* CAD cannot distinguish activity from a failed/incomplete scan. Neither
-     * admits a transmission or consumes airtime. */
-    if (do_cad && ops->radio_cad() != 0u) {
-        if (out_wait_ms) *out_wait_ms = MC_COMP_CAD_BACKOFF_MS;
+    /* 2. Non-invasive is_receiving() + optional int_thresh + optional CAD. */
+    if (do_lbt && txq_channel_busy(now_ms, do_cad, ops->radio_cad) != 0u) {
+        if (out_wait_ms) *out_wait_ms = txq_busy_backoff_ms(now_ms ^ (u32)pkt->payload[0]);
         return COMP_TX_WAIT_CAD;
     }
 
@@ -835,7 +883,7 @@ static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void 
 
 u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
                     u32 af, const McTxOps *ops, u32 *out_wait_ms) {
-    u32 st = comp_tx_attempt(node, pkt, now_ms, duty_st, af, ops, out_wait_ms);
+    u32 st = comp_tx_attempt(node, pkt, now_ms, duty_st, af, ops, 0u, out_wait_ms);
     return st == COMP_TX_WAIT_CAD ? 1u : st;
 }
 
@@ -1047,19 +1095,22 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
     u32 slot = (q->head + ready_rel) & (MC_COMP_TXQ_CAP - 1u);
     u32 wait_ms = 0u;
     u32 af = mc_rptr_get_af();
-    u32 st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, af, ops, &wait_ms);
+    u32 st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, af, ops, 0u, &wait_ms);
     if (st == COMP_TX_WAIT_CAD) {
         if (!q->cad_pending) {
             q->cad_pending = 1u;
             q->cad_since_ms = now_ms;
         }
-        if (now_ms - q->cad_since_ms < MC_COMP_CAD_WINDOW_MS) {
+        if ((u32)(now_ms - q->cad_since_ms) < MC_COMP_CAD_WINDOW_MS) {
             q->retry_at_ms = now_ms + wait_ms;
             return 0u;
         }
-        /* Still non-clear at the deadline: expire, never retry without CAD. */
-        st = 1u;
-    } else if (st == 1u && q->duty_retries < MC_COMP_DUTY_RETRIES) {
+        /* Reached 4 s LBT/CAD deadline: note error and force TX (matching meshcore-dev / meshcore-rs). */
+        mc_stats_note_err_event();
+        q->cad_pending = 0u;
+        st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, af, ops, 1u, &wait_ms);
+    }
+    if (st == 1u && q->duty_retries < MC_COMP_DUTY_RETRIES) {
         q->duty_retries++;
         q->retry_at_ms = now_ms + wait_ms;
         return 0u;

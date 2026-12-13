@@ -84,6 +84,11 @@ extern u32  hal_woke_from_low_batt(void) __attribute__((weak));
 extern void hal_sensors_init(NodeState *node) __attribute__((weak));
 extern i32  sx1262_get_rssi_inst(void) __attribute__((weak));
 extern i32  lr2021_get_rssi_inst(void) __attribute__((weak));
+extern u32  sx1262_is_receiving(u32 now_ms) __attribute__((weak));
+extern u32  lr2021_is_receiving(u32 now_ms) __attribute__((weak));
+extern void sx1262_agc_reset(void) __attribute__((weak));
+extern void lr2021_agc_reset(void) __attribute__((weak));
+extern u32  hal_display_poll(void) __attribute__((weak));
 extern i16  g_ui_last_rssi __attribute__((weak));
 extern u32  hal_sensors_poll_lpp(u8 *out, u32 cap, u32 cur_len) __attribute__((weak));
 
@@ -269,6 +274,7 @@ extern u32  hal_s3_ble_rearm_idle(void) __attribute__((weak));
 extern u32  hal_usb_host_active(void);
 extern void hal_cpu_set_xtal10(void);
 extern void hal_cpu_set_xtal40(void);
+extern void hal_cpu_restore_clock(void) __attribute__((weak));
 extern u32  hal_idle_sleep_ms(u32 max_ms);
 extern void hal_idle_ms(u32 ms);
 extern void app_blit_ui(void);
@@ -495,6 +501,41 @@ static u32 rep_tx_cad_cb(void) {
     return rep_radio_cad();
 }
 
+static u32 rep_radio_is_rx(u32 now_ms) {
+#if defined(ARCH_RV32)
+    u32 (*fn)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)lr2021_is_receiving);
+#else
+    u32 (*fn)(u32) = (u32 (*)(u32))mc_weak_ptr((void *)sx1262_is_receiving);
+#endif
+    return fn ? fn(now_ms) : 0u;
+}
+
+static i32 rep_radio_rssi(void) {
+#if defined(ARCH_RV32)
+    i32 (*fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)lr2021_get_rssi_inst);
+#else
+    i32 (*fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)sx1262_get_rssi_inst);
+#endif
+    return fn ? fn() : 0;
+}
+
+static void rep_radio_agc_reset(void) {
+#if defined(ARCH_RV32)
+    void (*fn)(void) = (void (*)(void))mc_weak_ptr((void *)lr2021_agc_reset);
+#else
+    void (*fn)(void) = (void (*)(void))mc_weak_ptr((void *)sx1262_agc_reset);
+#endif
+    if (fn) fn();
+    else rep_radio_set_rx();
+}
+
+#if defined(ARCH_ARM) || defined(ARCH_XTENSA)
+static u32 rep_display_poll_busy(void) {
+    u32 (*fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_display_poll);
+    return fn ? fn() : 0u;
+}
+#endif
+
 static u32 rep_tx_resend_busy_cb(void) {
     i16 nf = mc_stats_get_noise_floor();
 #if defined(ARCH_RV32)
@@ -570,6 +611,7 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
 
     mc_cli_prefs_ensure_init();
     u32 do_cad = (check_cad != 0u && g_cli_prefs.cad_enabled != 0u) ? 1u : 0u;
+    u32 do_lbt = (check_cad != 0u) ? 1u : 0u;
     u32 af = 0u;
     if (check_duty) {
 #if defined(ARCH_ARM)
@@ -579,8 +621,8 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
         }
 #endif
         af = mc_rptr_get_af();
-        /* Pre-check duty cycle without deducting budget when CAD will run (#27) */
-        if (do_cad) {
+        /* Pre-check duty cycle without deducting budget when LBT/CAD will run (#27) */
+        if (do_lbt) {
             u32 wait_ms = mc_dutycycle_allow(g_duty_st, now_ms, 0u, af);
             if (wait_ms != 0u) {
                 mc_stats_note_err_event();
@@ -590,12 +632,22 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
         }
     }
 
-    if (do_cad) {
-        if (rep_radio_cad() != 0u) {
-            /* Channel briefly busy: defer into TX queue without spending duty budget (#27) */
+    if (do_lbt) {
+        u32 busy = rep_radio_is_rx(now_ms);
+        if (!busy && g_cli_prefs.int_thresh != 0u) {
+            i16 nf = mc_stats_get_noise_floor();
+            if (nf < 0) {
+                i32 rssi = rep_radio_rssi();
+                if (rssi < 0 && rssi > (i32)nf + (i32)g_cli_prefs.int_thresh) busy = 1u;
+            }
+        }
+        if (!busy && do_cad) busy = rep_radio_cad();
+        if (busy != 0u) {
+            /* Channel briefly busy: defer into TX queue with random {120,240,360} ms backoff */
+            u32 backoff = (1u + mc_umod32(now_ms ^ (u32)pkt->payload[0] ^ g_node_state.tx_count, 3u)) * 120u;
             u8 qf = (u8)(MC_TXQ_FLAG_CHECK_CAD | (check_duty ? MC_TXQ_FLAG_CHECK_DUTY : 0u));
-            mc_rptr_log_tx_skip(rep_tx_log_cb, "cad_busy", 40u);
-            mc_txq_enqueue(&g_txq, &g_node_state, pkt, NULL, now_ms, 40u, qf, rep_tx_log_cb);
+            mc_rptr_log_tx_skip(rep_tx_log_cb, "cad_busy", backoff);
+            mc_txq_enqueue(&g_txq, &g_node_state, pkt, NULL, now_ms, backoff, qf, rep_tx_log_cb);
             return;
         }
     }
@@ -639,6 +691,7 @@ static void rep_send_advert(u32 force_direct) {
  * ============================================================================ */
 static void rep_refresh_ui(u32 now_ms) {
 #if defined(ARCH_ARM)
+    if (rep_display_poll_busy() != 0u) return;
     if (g_rptr_screen_dirty != 0u) {
         g_rptr_screen_dirty = 0u;
         u8 sm = g_rptr_screen_mode;
@@ -689,6 +742,7 @@ static void rep_refresh_ui(u32 now_ms) {
     mc_ui_render(g_ui_st, &g_node_state, g_ui_fb);
 #endif
 #else /* ARCH_XTENSA */
+    if (rep_display_poll_busy() != 0u) return;
     if (g_rptr_screen_dirty != 0u) {
         g_rptr_screen_dirty = 0u;
         u8 sm = g_rptr_screen_mode;
@@ -1822,7 +1876,11 @@ static void rep_idle_sleep(u32 now_ms, u32 active_net) {
     u32 dur = hal_usb_host_active() ? 250u : ((now_ms < 120000u) ? 1000u : 2000u);
     hal_cpu_set_xtal10();
     u32 slept = hal_idle_sleep_ms(dur);
-    hal_cpu_set_xtal40();
+    {
+        void (*rst_clk)(void) = (void (*)(void))mc_weak_ptr((void *)hal_cpu_restore_clock);
+        if (rst_clk) rst_clk();
+        else hal_cpu_set_xtal40();
+    }
     if (slept > 0u) mc_powersave_record(slept, hal_millis());
 #endif
 }
@@ -1980,6 +2038,8 @@ static void rep_boot_init(void) {
         mc_storage_save_pair_safe(g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, (u32)tl);
     }
     rep_radio_set_rx();
+    mc_txq_set_rx_busy_cb(rep_radio_is_rx);
+    mc_txq_set_rssi_cb(rep_radio_rssi);
     rep_send_advert(0u);
 
     if (g_rptr_ble_en != 0u) {
@@ -2189,6 +2249,8 @@ static void rep_boot_init(void) {
     rep_refresh_ui(0u);
 #endif
     mc_wifi_rt_set_node(&g_node_state);
+    mc_txq_set_rx_busy_cb(rep_radio_is_rx);
+    mc_txq_set_rssi_cb(rep_radio_rssi);
     if (g_rptr_ble_en != 0u) {
         rep_start_ble(123456u, 0u, 0xFFFFFFFFu);
     }
@@ -2214,6 +2276,8 @@ static void rep_boot_init(void) {
     }
 
     mc_wifi_rt_set_node(&g_node_state);
+    mc_txq_set_rx_busy_cb(rep_radio_is_rx);
+    mc_txq_set_rssi_cb(rep_radio_rssi);
     if (g_rptr_ble_en != 0u) {
         rep_start_ble(123456u, 0u, 0xFFFFFFFFu);
     }
@@ -2349,6 +2413,9 @@ void app_main(void) {
         g_node_state.uptime_ms = now_ms;
 
         u32 active_net = 0u;
+#if defined(ARCH_ARM) || defined(ARCH_XTENSA)
+        (void)rep_display_poll_busy();
+#endif
 
         /* 1 Hz RTC / UI / Telemetry Tick */
         while ((now_ms - g_last_sec_ms) >= 1000u) {
@@ -2360,12 +2427,9 @@ void app_main(void) {
                 rep_telemetry_step(1u);
                 rep_check_batt_cutoff();
             }
-            {
-                i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)sx1262_get_rssi_inst);
-                if (rssi_fn) {
-                    i32 inst = rssi_fn();
-                    if (inst < 0) mc_noise_floor_update(g_nf_st, (i16)inst);
-                }
+            if (rep_radio_is_rx(now_ms) == 0u) {
+                i32 inst = rep_radio_rssi();
+                if (inst < 0) mc_noise_floor_update(g_nf_st, (i16)inst);
             }
             {
                 u32 utc = mc_gps_get_fresh_utc(g_gps_st, now_ms);
@@ -2389,14 +2453,11 @@ void app_main(void) {
             }
             rep_refresh_ui(now_ms);
 #elif defined(ARCH_RV32)
-            {
-                i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)lr2021_get_rssi_inst);
-                if (rssi_fn) {
-                    i32 inst = rssi_fn();
-                    if (inst < 0) {
-                        i32 nf = mc_noise_floor_update(g_nf_st, inst);
-                        if (nf < 0) mc_wifi_rt_set_noise_floor(nf);
-                    }
+            if (rep_radio_is_rx(now_ms) == 0u) {
+                i32 inst = rep_radio_rssi();
+                if (inst < 0) {
+                    i32 nf = mc_noise_floor_update(g_nf_st, inst);
+                    if (nf < 0) mc_wifi_rt_set_noise_floor(nf);
                 }
             }
             {
@@ -2408,15 +2469,12 @@ void app_main(void) {
 #else
             g_adv_last_rtc++;
             g_unix_ms += 1000u;
-            {
-                i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)sx1262_get_rssi_inst);
-                if (rssi_fn) {
-                    i32 inst = rssi_fn();
-                    if (inst < 0) {
-                        mc_noise_floor_update(g_nf_st, inst);
-                        i32 nf = (i32)mc_rd_le32(g_nf_st);
-                        mc_wifi_rt_set_noise_floor(nf != 0 ? nf : inst);
-                    }
+            if (rep_radio_is_rx(now_ms) == 0u) {
+                i32 inst = rep_radio_rssi();
+                if (inst < 0) {
+                    mc_noise_floor_update(g_nf_st, inst);
+                    i32 nf = (i32)mc_rd_le32(g_nf_st);
+                    mc_wifi_rt_set_noise_floor(nf != 0 ? nf : inst);
                 }
             }
 #endif
@@ -2509,7 +2567,7 @@ void app_main(void) {
         mc_cli_tempradio_tick(&g_node_state, now_ms);
         {
             static u32 s_last_agc_ms = 0u;
-            mc_cli_agc_reset_tick(now_ms, &s_last_agc_ms, rep_tx_rx_cb);
+            mc_cli_agc_reset_tick(now_ms, &s_last_agc_ms, rep_radio_agc_reset);
         }
 
         /* Neighbor discovery zero-hop control packet */

@@ -50,11 +50,43 @@ static const u8 k_sf6_legacy_off[11] = {
     0x00u, 0x00u, 0x00u, 0x00u
 };
 
+#define LR_IRQ_DETECT_BITS (LR_IRQ_PREAMBLE_DET | LR_IRQ_HEADER_VALID | LR_IRQ_HDR_CRC_ERR)
+
 static RadioParams lr_cfg;
 static u32         lr_cal_freq_hz;
+static u32         lr_preamble_ms    = 66u;
+static u32         lr_max_payload_ms = 3934u;
+static u32         lr_activity_at_ms = 0u;
+static u8          lr_activity_valid = 0u;
+static u8          lr_header_seen    = 0u;
 static u8          lr_initialized;
 static u8          lr_tx_buf[264] __attribute__((aligned(4)));
 static u8          lr_rx_buf[264] __attribute__((aligned(4)));
+
+static inline void lr_reset_rx_activity(void) {
+    lr_activity_at_ms = 0u;
+    lr_activity_valid = 0u;
+    lr_header_seen    = 0u;
+}
+
+static void lr_update_rx_timeouts(u32 eff_bw) {
+    u32 sf = lr_cfg.sf;
+    if (sf < 5u)  sf = 5u;
+    if (sf > 12u) sf = 12u;
+    u32 pre = lr_cfg.preamble_len;
+    if (pre == 0u) pre = (sf <= 8u) ? 32u : 16u;
+    if (pre > 256u) pre = 256u;
+    u32 tsym_us = mc_udiv32(1000000u * (1u << sf), eff_bw);
+    u32 sf_c1_x4 = (sf <= 6u) ? 25u : 17u;
+    u32 pre_ms = mc_udiv32((((pre + 8u) * 4u) + sf_c1_x4) * tsym_us, 4000u);
+    if (pre_ms < 20u) pre_ms = 20u;
+    lr_preamble_ms = pre_ms;
+
+    u32 max_air = mc_radio_airtime_ms(&lr_cfg, 255u);
+    u32 max_pay = max_air + (max_air >> 2) + 200u;
+    if (max_pay < 500u) max_pay = 500u;
+    lr_max_payload_ms = max_pay;
+}
 
 static u32 lr_wait_busy(u32 timeout_ms) {
     for (;;) {
@@ -137,6 +169,27 @@ static u32 lr_select_bw(u32 bw_hz, u8 *out_code) {
     return best_hz;
 }
 
+static u32 lr_calibrate_front_end(u32 freq_hz) {
+    u32 fe_val = mc_udiv32(freq_hz + 2000000u, 4000000u);
+    if (freq_hz > 1500000000u) fe_val |= 0x8000u;
+    u8 ebuf[2] = { 0u, 0u };
+    for (u32 tries = 0; tries < 10u; tries++) {
+        u8 fep[6] = { (u8)(fe_val >> 8), (u8)(fe_val & 0xFFu), 0u, 0u, 0u, 0u };
+        u32 err = lr_write(LR2021_CMD_CALIB_FRONT_END, fep, 6u);
+        if (err != 0u) return err;
+        if ((err = lr_wait_busy(200u)) != 0u) return err;
+        if ((err = lr_read(LR2021_CMD_GET_ERRORS, 0, 0u, ebuf, 2u)) != 0u) return err;
+        u16 errs = (u16)(((u16)ebuf[0] << 8) | ebuf[1]);
+        if ((errs & LR_ERR_CALIBRATION) == 0u) {
+            lr_cal_freq_hz = freq_hz;
+            return 0u;
+        }
+        lr_write(LR2021_CMD_CLEAR_ERRORS, 0, 0u);
+        if ((errs & LR_ERR_SRC_SATURATION) == 0u) break;
+    }
+    return 5u;
+}
+
 u32 lr2021_cad_timeout_ms(const RadioParams *cfg) {
     u32 sf = 8u, bw = 62500u;
     if (cfg) {
@@ -204,21 +257,7 @@ u32 lr2021_init(const RadioParams *cfg) {
     if ((err = lr_write(LR2021_CMD_WRITE_REG_MEM_MASK32, k_sf6_legacy_off, 11u)) != 0u) return err;
 
     /* Front-end image calibration (up to 10 retries on SRC_SATURATION) */
-    u32 fe_val = mc_udiv32(lr_cfg.freq_hz + 2000000u, 4000000u);
-    if (lr_cfg.freq_hz > 1500000000u) fe_val |= 0x8000u;
-    u32 fe_ok = 0u;
-    for (u32 tries = 0; tries < 10u; tries++) {
-        u8 fep[6] = { (u8)(fe_val >> 8), (u8)(fe_val & 0xFFu), 0u, 0u, 0u, 0u };
-        if ((err = lr_write(LR2021_CMD_CALIB_FRONT_END, fep, 6u)) != 0u) return err;
-        if ((err = lr_wait_busy(200u)) != 0u) return err;
-        if ((err = lr_read(LR2021_CMD_GET_ERRORS, 0, 0u, ebuf, 2u)) != 0u) return err;
-        u16 errs = (u16)(((u16)ebuf[0] << 8) | ebuf[1]);
-        if ((errs & LR_ERR_CALIBRATION) == 0u) { fe_ok = 1u; break; }
-        lr_write(LR2021_CMD_CLEAR_ERRORS, 0, 0u);
-        if ((errs & LR_ERR_SRC_SATURATION) == 0u) break;
-    }
-    if (!fe_ok) return 5u;
-    lr_cal_freq_hz = lr_cfg.freq_hz;
+    if ((err = lr_calibrate_front_end(lr_cfg.freq_hz)) != 0u) return err;
 
     u8 fb4[4];
     mc_wr_be32(fb4, lr_cfg.freq_hz);
@@ -227,6 +266,8 @@ u32 lr2021_init(const RadioParams *cfg) {
     u8 bwc  = 0u;
     u32 eff_bw = lr_select_bw(lr_cfg.bw_hz, &bwc);
     lr_cfg.bw_hz = eff_bw;
+    lr_update_rx_timeouts(eff_bw);
+    lr_reset_rx_activity();
     u8 sf   = lr_cfg.sf;
     u8 ldro = (((1u << sf) * 125u) >= (eff_bw << 1)) ? 1u : 0u;
     u8 cr   = lr_cfg.cr;
@@ -266,6 +307,7 @@ u32 lr2021_set_rx(void) {
     if ((err = lr_set_irq(LR_IRQ_RX_DONE | LR_IRQ_CRC_ERROR | LR_IRQ_TIMEOUT)) != 0u) return err;
     if ((err = lr_clear_irq(0xFFFFFFFFu)) != 0u) return err;
     if ((err = lr_set_pkt_params(255u)) != 0u) return err;
+    lr_reset_rx_activity();
 
     u8 cont[3] = { 0xFFu, 0xFFu, 0xFFu };
     return lr_write(LR2021_CMD_SET_RX, cont, 3u);
@@ -327,7 +369,8 @@ i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
         }
         /* Spurious HDR_CRC_ERR without RX_DONE: clear silently without aborting continuous RX! */
         if (irq & LR_IRQ_HDR_CRC_ERR) {
-            lr_clear_irq(LR_IRQ_HDR_CRC_ERR);
+            lr_clear_irq(LR_IRQ_DETECT_BITS);
+            lr_reset_rx_activity();
         }
         if (irq & LR_IRQ_TIMEOUT) {
             lr_clear_irq(LR_IRQ_TIMEOUT);
@@ -336,7 +379,9 @@ i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
         return 0;
     }
 
-    if ((irq & (LR_IRQ_CRC_ERROR | LR_IRQ_HDR_CRC_ERR)) || !(irq & LR_IRQ_HEADER_VALID)) {
+    lr_reset_rx_activity();
+    /* Do not reject a valid RX_DONE because of a stale HDR_CRC_ERR when HEADER_VALID is set. */
+    if ((irq & LR_IRQ_CRC_ERROR) || !(irq & LR_IRQ_HEADER_VALID)) {
         lr_clear_irq(0xFFFFFFFFu);
         lr2021_set_rx();
         return -1;
@@ -410,15 +455,56 @@ i32 lr2021_get_rssi_inst(void) {
     return -(i32)raw[0];
 }
 
+/* Non-invasive packet-in-flight detector (matches CustomLR2021.h:78-118 & lr2021.rs:440-482). */
+u32 lr2021_is_receiving(u32 now_ms) {
+    if (!lr_initialized) return 0u;
+    u32 irq = lr_irq_status();
+    u32 preamble = (irq & LR_IRQ_PREAMBLE_DET) ? 1u : 0u;
+    u32 header   = (irq & LR_IRQ_HEADER_VALID) ? 1u : 0u;
+
+    if (irq & LR_IRQ_HDR_CRC_ERR) {
+        (void)lr_clear_irq(LR_IRQ_DETECT_BITS);
+        lr_reset_rx_activity();
+        return 0u;
+    }
+    if (!header && lr_header_seen) {
+        lr_reset_rx_activity();
+        return 0u;
+    }
+    if (header) {
+        if (!lr_header_seen) {
+            lr_header_seen    = 1u;
+            lr_activity_at_ms = now_ms;
+            lr_activity_valid = 1u;
+        }
+        if (lr_activity_valid && (u32)(now_ms - lr_activity_at_ms) > lr_max_payload_ms) {
+            (void)lr_clear_irq(LR_IRQ_DETECT_BITS);
+            lr_reset_rx_activity();
+            return 0u;
+        }
+        return 1u;
+    }
+    if (preamble) {
+        if (!lr_activity_valid) {
+            lr_activity_at_ms = now_ms;
+            lr_activity_valid = 1u;
+        }
+        if ((u32)(now_ms - lr_activity_at_ms) > lr_preamble_ms) {
+            (void)lr_clear_irq(LR_IRQ_PREAMBLE_DET);
+            lr_activity_valid = 0u;
+            return 0u;
+        }
+        return 1u;
+    }
+    lr_reset_rx_activity();
+    return 0u;
+}
+
 /* Non-invasive LBT check for DIRECT resends (PR #2670): stays in continuous RX. */
 u32 lr2021_channel_active(i16 noise_floor_dbm) {
     if (!lr_initialized) return 0u;
-    u32 irq = lr_irq_status();
-    if ((irq & LR_IRQ_HEADER_VALID) != 0u) {
-        return 1u;
-    }
-    if ((irq & LR_IRQ_PREAMBLE_DET) != 0u) {
-        (void)lr_clear_irq(LR_IRQ_PREAMBLE_DET);
+    u32 (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
+    if (lr2021_is_receiving(ms_fn ? ms_fn() : 0u) != 0u) {
         return 1u;
     }
     i32 rssi = lr2021_get_rssi_inst();
@@ -426,6 +512,21 @@ u32 lr2021_channel_active(i16 noise_floor_dbm) {
         return 1u;
     }
     return 0u;
+}
+
+/* LR2021 AGC / front-end recalibration (matches meshcore_rust lr2021.rs:527-534). */
+void lr2021_agc_reset(void) {
+    if (!lr_initialized) return;
+    u32 (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
+    if (lr2021_is_receiving(ms_fn ? ms_fn() : 0u) != 0u) return;
+
+    if (lr_standby() != 0u) return;
+    u8 cal = LR_CALIBRATE_ALL;
+    (void)lr_write(LR2021_CMD_CALIBRATE, &cal, 1u);
+    hal_delay_ms(5u);
+    (void)lr_wait_busy(200u);
+    (void)lr_calibrate_front_end(lr_cfg.freq_hz);
+    (void)lr2021_set_rx();
 }
 
 u32 lr2021_sleep(void) {

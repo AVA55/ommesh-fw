@@ -35,9 +35,9 @@ void mc_cli_prefs_reset(void) {
 void mc_cli_prefs_ensure_init(void) {
     if (g_cli_prefs.inited) return;
     g_cli_prefs.inited                = 1u;
-    g_cli_prefs.cad_enabled           = 1u;
+    g_cli_prefs.cad_enabled           = 0u;
     g_cli_prefs.rx_boosted_gain       = 1u;
-    g_cli_prefs.fem_rxgain            = 1u;
+    g_cli_prefs.fem_rxgain            = 0u;
     g_cli_prefs.tx_delay_x1000        = 500u;
     g_cli_prefs.direct_tx_delay_x1000 = 300u;
     g_cli_prefs.max_resend_attempts   = 2u;

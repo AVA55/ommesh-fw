@@ -73,6 +73,7 @@ extern u32  mc_rptr_get_af(void);
 extern u32  mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h);
 extern void mc_txq_init(void *q);
 extern u32  mc_txq_calc_delay_ms(const void *node, const void *pkt, u32 route_act, u32 enc_len);
+extern void mc_txq_set_rx_busy_cb(u32 (*cb)(u32 now_ms));
 extern u32  mc_txq_enqueue(void *q, void *node, const void *pkt, const u8 *hash8,
                            u32 now_ms, u32 delay_ms, u8 flags,
                            void (*log_write)(const u8 *buf, u32 len));
@@ -707,6 +708,8 @@ static void test_sec04_radio(void) {
     n = rptr_cmd("get int.thresh");
     expect_eq("rptr: get int.thresh -> 14", t_resp, n, "> 14");
 
+    n = rptr_cmd("get cad");
+    expect_eq("rptr: default cad -> off", t_resp, n, "> off");
     n = rptr_cmd("set cad on");
     expect_eq("rptr: set cad on", t_resp, n, "OK");
     n = rptr_cmd("get cad");
@@ -2317,6 +2320,8 @@ static ALIGN4 u8 t_duty[24];
 static ALIGN4 u8 t_node_aux[NODE_STRUCT_SIZE];
 static u32 g_t19_cad_calls;
 static u32 g_t19_cad_busy_left;
+static u32 g_t19_rx_busy_calls;
+static u32 g_t19_rx_busy_left;
 static u32 g_t19_tx_calls;
 static u32 g_t19_tx_rc;
 static u32 g_t19_last_af;
@@ -2333,6 +2338,15 @@ static u32 t19_cad_cb(void) {
     g_t19_cad_calls++;
     if (g_t19_cad_busy_left > 0u) {
         g_t19_cad_busy_left--;
+        return 1u;
+    }
+    return 0u;
+}
+static u32 t19_rx_busy_cb(u32 now_ms) {
+    (void)now_ms;
+    g_t19_rx_busy_calls++;
+    if (g_t19_rx_busy_left > 0u) {
+        g_t19_rx_busy_left--;
         return 1u;
     }
     return 0u;
@@ -2545,6 +2559,20 @@ static void test_sec19_issues_regression(void) {
     u32 d_flood = mc_txq_calc_delay_ms(t_node_r, pkt, ROUTE_FORWARD_FLOOD, 20u);
     u32 d_direct = mc_txq_calc_delay_ms(t_node_r, pkt, ROUTE_FORWARD_DIRECT, 20u);
     expect_cond("#7: non-zero flood & direct delays", d_flood > 0u && d_direct > 0u, "delays>0");
+    {
+        u32 air20 = mc_radio_airtime_ms(t_node_r + NODE_OFF_RADIO, 20u);
+        u32 max_f = air20 * 5u;
+        if (max_f > 4000u) max_f = 4000u;
+        u32 d_min = 0xFFFFFFFFu, d_max = 0u, in_range = 1u;
+        for (u32 k = 0u; k < 16u; k++) {
+            u32 dk = mc_txq_calc_delay_ms(t_node_r, pkt, ROUTE_FORWARD_FLOOD, 20u);
+            if (dk < 1u || dk > max_f) in_range = 0u;
+            if (dk < d_min) d_min = dk;
+            if (dk > d_max) d_max = dk;
+        }
+        expect_cond("#7: flood delay randomized across [1, 5*air*txdelay]",
+                    in_range == 1u && d_max > d_min, "flood_rand_spread");
+    }
 
     /* #8: CAD off skips radio_cad() */
     rptr_cmd("set cad off");
@@ -2575,9 +2603,9 @@ static void test_sec19_issues_regression(void) {
     mc_rptr_log_rx(t19_log_cb, pkt, 20u, -75);
     mc_txq_enqueue(t_txq, t_node_r, pkt, h_fwd, 2000u, 0u, 0x07u, t19_log_cb);
     expect_cond("#10: CAD busy #1 defers", mc_txq_poll(t_txq, t_node_r, 2000u, t_duty, &ops) == 0u && g_rptr_txq_len == 1u, "defer1");
-    expect_cond("#10: CAD busy #2 defers", mc_txq_poll(t_txq, t_node_r, 2100u, t_duty, &ops) == 0u && g_rptr_txq_len == 1u, "defer2");
+    expect_cond("#10: CAD busy #2 defers", mc_txq_poll(t_txq, t_node_r, 2400u, t_duty, &ops) == 0u && g_rptr_txq_len == 1u, "defer2");
     expect_cond("#10: CAD free #3 transmits & increments fwd_count",
-                mc_txq_poll(t_txq, t_node_r, 2300u, t_duty, &ops) == 1u &&
+                mc_txq_poll(t_txq, t_node_r, 2800u, t_duty, &ops) == 1u &&
                 g_t19_cad_calls == 3u && g_t19_tx_calls == 1u &&
                 rd_le32(t_node_r + NODE_OFF_FWD_COUNT) == 1u && g_rptr_txq_len == 0u, "tx_done");
     expect_cond("#12: log start emits RX, TX SKIP and TX OK",
@@ -2585,7 +2613,7 @@ static void test_sec19_issues_regression(void) {
                 t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "[LOG] TX SKIP cad_busy") >= 0 &&
                 t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "[LOG] TX OK") >= 0, "logs");
 
-    /* #10: Permanent CAD busy past deadline -> dropped, no fwd_count, seen rolled back */
+    /* #10: Permanent CAD busy past 4 s deadline -> forces TX (matching meshcore-dev/rs) */
     memset(pkt, 0, sizeof(pkt));
     pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD);
     pkt[PKT_OFF_PATH_LEN] = 0u;
@@ -2595,17 +2623,14 @@ static void test_sec19_issues_regression(void) {
     expect_cond("#10: second flood routed", mc_mesh_route_rx(t_node_r, pkt) == ROUTE_FORWARD_FLOOD, "fwd");
     g_t19_cad_busy_left = 100u; g_t19_tx_calls = 0u; g_t19_log_len = 0u;
     mc_txq_enqueue(t_txq, t_node_r, pkt, h_fwd, 5000u, 0u, 0x07u, t19_log_cb);
-    for (u32 t = 5000u; t <= 12000u && g_rptr_txq_len > 0u; t += 250u) {
+    for (u32 t = 5000u; t < 9000u && g_rptr_txq_len > 0u; t += 400u) {
         mc_txq_poll(t_txq, t_node_r, t, t_duty, &ops);
     }
-    expect_cond("#10: CAD timeout drops packet without fwd_count",
-                g_rptr_txq_len == 0u && g_t19_tx_calls == 0u &&
-                rd_le32(t_node_r + NODE_OFF_FWD_COUNT) == 1u &&
-                t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "[LOG] TX FAIL cad") >= 0, "cad_fail");
-    /* Re-receive exact same packet -> NOT dropped as duplicate! */
-    pkt[PKT_OFF_PATH_LEN] = 0u;
-    expect_cond("#10: dropped packet removed from seen (retry accepted)",
-                mc_mesh_route_rx(t_node_r, pkt) == ROUTE_FORWARD_FLOOD, "reaccepted");
+    expect_cond("#10: held during 4 s CAD busy window", g_rptr_txq_len == 1u && g_t19_tx_calls == 0u, "held_4s");
+    expect_cond("#10: CAD timeout forces primary TX at 4 s & increments fwd_count",
+                mc_txq_poll(t_txq, t_node_r, 9000u, t_duty, &ops) == 1u &&
+                g_rptr_txq_len == 0u && g_t19_tx_calls == 1u &&
+                rd_le32(t_node_r + NODE_OFF_FWD_COUNT) == 2u, "cad_force_tx");
     rptr_cmd("log stop");
 
     /* --- Issue #11: seen.size 160 vs 300 controls actual dedup retention --- */
@@ -2803,7 +2828,7 @@ static void test_sec20_issues_14_24(void) {
     expect_cond("#15: RS flood_max_advert=0 still forwards non-advert flood",
                 mc_mesh_route_rx(t_node_aux, pkt) == ROUTE_FORWARD_FLOOD, "allow_grp");
 
-    /* --- Issue #16: 3+ busy CAD attempts NEVER call radio_tx --- */
+    /* --- Issue #16: busy CAD defers during 4 s window, then forces TX at 4 s --- */
     rptr_cmd("set cad on");
     mc_txq_init(t_txq);
     memset(t_duty, 0, sizeof(t_duty));
@@ -2815,11 +2840,14 @@ static void test_sec20_issues_14_24(void) {
     pkt[PKT_OFF_HEADER] = (u8)((MC_PT_GRP_TXT << 2) | MC_ROUTE_FLOOD);
     wr_le16(pkt + PKT_OFF_PAYLOAD_LEN, 12u);
     mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0x06u, NULL);
-    for (u32 tm = 1000u; tm <= 10000u; tm += 300u) {
+    for (u32 tm = 1000u; tm < 5000u; tm += 400u) {
         mc_txq_poll(t_txq, t_node_r, tm, t_duty, &ops20);
     }
-    expect_cond("#16: repeated busy CAD never invokes radio_tx",
-                g_t19_cad_calls >= 3u && g_t19_tx_calls == 0u && g_rptr_txq_len == 0u, "no_tx_on_busy_cad");
+    expect_cond("#16: repeated busy CAD defers during 4 s window",
+                g_t19_cad_calls >= 3u && g_t19_tx_calls == 0u && g_rptr_txq_len == 1u, "defer_on_busy_cad");
+    mc_txq_poll(t_txq, t_node_r, 5000u, t_duty, &ops20);
+    expect_cond("#16: busy CAD forces TX at 4 s timeout (no silent drop)",
+                g_t19_tx_calls == 1u && g_rptr_txq_len == 0u, "force_tx_on_4s_cad");
 
     /* --- Issue #17: Duty-cycle receives actual per-packet airtime (not constant 80ms) --- */
     rptr_cmd("set cad off");
@@ -3172,11 +3200,11 @@ static void test_sec21_issues_25_30(void) {
     mc_comp_txq_poll(g_comp_txq, t_node_c, 1010u, t_duty, &ops21, g_comp_tx_pkt);
     expect_cond("#26: neither sent during backoff", g_t19_tx_calls == 0u, "still_wait");
 
-    /* Second CAD busy at t=1050, then clear at t=1100 and t=1110 */
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 1050u, t_duty, &ops21, g_comp_tx_pkt);
+    /* Second CAD busy at t=1400 (past {120,240,360} ms backoff), then clear at t=1800 and t=1810 */
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1400u, t_duty, &ops21, g_comp_tx_pkt);
     expect_cond("#26: still deferred on 2nd CAD busy", g_t19_tx_calls == 0u, "defer2");
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 1100u, t_duty, &ops21, g_comp_tx_pkt);
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 1110u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1800u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 1810u, t_duty, &ops21, g_comp_tx_pkt);
     expect_cond("#26: both DM #1 and DM #2 transmitted in FIFO order without overwrite",
                 g_t21_tx_cap_cnt == 2u && g_t21_tx_cap_lens[0] < g_t21_tx_cap_lens[1],
                 "fifo_preserved");
@@ -3205,8 +3233,8 @@ static void test_sec21_issues_25_30(void) {
     expect_cond("#26: all 8 queued DMs survive rejection and drain cleanly",
                 g_t19_tx_calls == 8u, "drain_8");
 
-    /* F-LBT-002: a non-clear scan never authorizes TX. The driver reports
-     * activity and an incomplete or failed scan with the same result. */
+    /* LBT/CAD busy timeout: defer {120,240,360} ms during 4 s window, then force TX
+     * at 4000 ms (matching meshcore-dev Dispatcher.cpp:289-304 & meshcore-rs mesh.rs:1087-1098). */
     mc_comp_txq_init(g_comp_txq);
     memset(t_duty, 0, sizeof(t_duty));
     g_t19_cad_busy_left = 200u;
@@ -3217,53 +3245,52 @@ static void test_sec21_issues_25_30(void) {
     wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 0u);
     wr_le32(dm + 3u, 1760000850u);
     n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
-    expect_cond("F-LBT-002: DM accepted into busy queue", n >= 13u && frame_out[3] == RESP_CODE_SENT, "cad_queued");
+    expect_cond("LBT-4S: DM accepted into busy queue", n >= 13u && frame_out[3] == RESP_CODE_SENT, "cad_queued");
     u32 idle_timeout = rd_le32(frame_out + 9u);
     mc_comp_txq_poll(g_comp_txq, t_node_c, 0u, t_duty, &ops21, g_comp_tx_pkt);
     wr_le32(dm + 3u, 1760000851u);
     n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
-    expect_cond("F-LBT-002: queued DM advertises the full remaining CAD window",
+    expect_cond("LBT-4S: queued DM advertises the full remaining CAD window",
                 n >= 13u && frame_out[3] == RESP_CODE_SENT &&
                 rd_le32(frame_out + 9u) >= idle_timeout + 4000u, "cad_estimate");
-    for (u32 k = 1u; k <= 100u; k++)
-        mc_comp_txq_poll(g_comp_txq, t_node_c, k * 40u, t_duty, &ops21, g_comp_tx_pkt);
+    for (u32 t = 400u; t < 4000u; t += 400u)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, t, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("LBT-4S: held before 4 s deadline", g_t19_tx_calls == 0u, "cad_held_4s");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 4000u, t_duty, &ops21, g_comp_tx_pkt);
     n = t20_comp_cmd(core_stats, sizeof(core_stats), frame_out, sizeof(frame_out));
-    expect_cond("F-LBT-002: CAD expiry increments the public error counter once",
+    expect_cond("LBT-4S: 4 s busy timeout increments error counter and forces TX",
                 n >= 14u && frame_out[3] == RESP_CODE_STATS && frame_out[4] == 0u &&
-                rd_le16(frame_out + 11u) == errs_before + 1u, "cad_expiry_stats");
+                rd_le16(frame_out + 11u) == errs_before + 1u && g_t19_tx_calls == 1u, "cad_force_tx");
     mc_comp_txq_poll(g_comp_txq, t_node_c, 4040u, t_duty, &ops21, g_comp_tx_pkt);
-    expect_cond("F-LBT-002: non-clear past the 4 s deadline never authorizes TX",
-                g_t19_cad_calls == 102u && g_t19_tx_calls == 0u, "cad_expire");
+    expect_cond("LBT-4S: next queued DM defers on its own busy scan",
+                g_t19_tx_calls == 1u, "cad_next_defer");
     g_t19_cad_busy_left = 0u;
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 4080u, t_duty, &ops21, g_comp_tx_pkt);
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 4090u, t_duty, &ops21, g_comp_tx_pkt);
-    expect_cond("F-LBT-002: next queued DM transmits only after its own clear scan",
-                g_t19_cad_calls == 103u && g_t19_tx_calls == 1u, "cad_next");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 4500u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("LBT-4S: next queued DM transmits once channel clears",
+                g_t19_tx_calls == 2u, "cad_next_clear");
 
-    /* 30 actual CAD deferrals straddle a retry timestamp of zero. They must
-     * not consume any of the duty retries or charge airtime. */
+    /* Busy deferrals straddling 32-bit timer rollover must not consume duty retries or airtime. */
     mc_comp_txq_init(g_comp_txq);
     memset(t_duty, 0, sizeof(t_duty));
-    g_t19_tx_calls = 0u; g_t19_cad_calls = 0u; g_t19_cad_busy_left = 30u;
+    g_t19_tx_calls = 0u; g_t19_cad_calls = 0u; g_t19_cad_busy_left = 3u;
     wr_le32(dm + 3u, 1760000852u);
     t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
-    for (u32 k = 0u; k < 30u; k++)
-        mc_comp_txq_poll(g_comp_txq, t_node_c, (0u - 1200u) + k * 40u, t_duty, &ops21, g_comp_tx_pkt);
+    for (u32 k = 0u; k < 3u; k++)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, (0u - 900u) + k * 400u, t_duty, &ops21, g_comp_tx_pkt);
     u32 before_rollover = g_t19_duty_calls;
     g_t20_duty_force_wait = 3000u;
     mc_comp_txq_poll(g_comp_txq, t_node_c, 0u - 1u, t_duty, &ops21, g_comp_tx_pkt);
-    expect_cond("F-LBT-002: 30 CAD deferrals, no early TX at timer rollover",
-                g_t19_cad_calls == 30u && g_t19_tx_calls == 0u && g_t20_last_air == 0u &&
+    expect_cond("LBT-4S: 3 CAD deferrals, no early TX at timer rollover",
+                g_t19_cad_calls == 3u && g_t19_tx_calls == 0u && g_t20_last_air == 0u &&
                 g_t19_duty_calls == before_rollover, "cad_wrap");
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 0u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 300u, t_duty, &ops21, g_comp_tx_pkt);
     g_t20_duty_force_wait = 0u;
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 2999u, t_duty, &ops21, g_comp_tx_pkt);
-    expect_cond("F-LBT-002: mixed CAD and duty defer until duty wait ends",
-                g_t19_tx_calls == 0u && g_t19_cad_calls == 30u, "cad_duty_wait");
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 3000u, t_duty, &ops21, g_comp_tx_pkt);
-    mc_comp_txq_poll(g_comp_txq, t_node_c, 3040u, t_duty, &ops21, g_comp_tx_pkt);
-    expect_cond("F-LBT-002: retained DM transmits once on duty grant and fresh clear CAD",
-                g_t19_tx_calls == 1u && g_t19_cad_calls == 31u && g_t20_last_air != 0u, "cad_duty_release");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 3299u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("LBT-4S: mixed CAD and duty defer until duty wait ends",
+                g_t19_tx_calls == 0u && g_t19_cad_calls == 3u, "cad_duty_wait");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 3300u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("LBT-4S: retained DM transmits once on duty grant and fresh clear CAD",
+                g_t19_tx_calls == 1u && g_t19_cad_calls == 4u && g_t20_last_air != 0u, "cad_duty_release");
 
     /* --- Issue #27: CAD busy does NOT consume airtime duty-cycle budget --- */
     comp_cmd("set cad on");
@@ -3297,26 +3324,55 @@ static void test_sec21_issues_25_30(void) {
     bal_start = (i32)rd_le32(t_duty);
     g_t19_cad_busy_left = 3u; g_t19_tx_calls = 0u;
     mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0x06u, NULL);
-    mc_txq_poll(t_txq, t_node_r, 1000u, t_duty, &ops21); /* busy #1 -> +40ms */
-    mc_txq_poll(t_txq, t_node_r, 1040u, t_duty, &ops21); /* busy #2 -> +70ms */
-    mc_txq_poll(t_txq, t_node_r, 1110u, t_duty, &ops21); /* busy #3 -> +100ms */
+    mc_txq_poll(t_txq, t_node_r, 1000u, t_duty, &ops21); /* busy #1 -> +{120,240,360}ms */
+    mc_txq_poll(t_txq, t_node_r, 1400u, t_duty, &ops21); /* busy #2 -> +{120,240,360}ms */
+    mc_txq_poll(t_txq, t_node_r, 1800u, t_duty, &ops21); /* busy #3 -> +{120,240,360}ms */
     bal_after_busy = (i32)rd_le32(t_duty);
     expect_cond("#27: Repeater CAD busy (3x) never deducts airtime budget",
                 g_t19_tx_calls == 0u && bal_after_busy >= bal_start, "rptr_cad_zero_spend");
-    mc_txq_poll(t_txq, t_node_r, 1210u, t_duty, &ops21); /* free -> TX once */
+    mc_txq_poll(t_txq, t_node_r, 2200u, t_duty, &ops21); /* free -> TX once */
     bal_after_tx = (i32)rd_le32(t_duty);
-    /* Elapsed 100ms from 1110 to 1210 refills 100/10 = 10ms, then deducts air27 once */
+    /* Elapsed 400ms from 1800 to 2200 refills 400/10 = 40ms, then deducts air27 once */
     expect_cond("#27: Repeater TX after CAD clear deducts airtime once",
-                g_t19_tx_calls == 1u && bal_after_tx == bal_after_busy + 10 - (i32)air27,
+                g_t19_tx_calls == 1u && bal_after_tx == bal_after_busy + 40 - (i32)air27,
                 "rptr_tx_once");
 
     /* 27c: Exhausted duty budget still blocks TX AND skips CAD */
-    mc_dutycycle_allow(t_duty, 1210u, 20000u, 9u); /* drive balance negative */
+    mc_dutycycle_allow(t_duty, 2200u, 20000u, 9u); /* drive balance negative */
     g_t19_cad_calls = 0u; g_t19_tx_calls = 0u; g_t19_cad_busy_left = 0u;
-    u32 st_over = mc_comp_tx_exec(t_node_c, pkt, 1210u, t_duty, 9u, &ops21, &wait27);
+    u32 st_over = mc_comp_tx_exec(t_node_c, pkt, 2200u, t_duty, 9u, &ops21, &wait27);
     expect_cond("#27: exhausted duty budget blocks TX before CAD",
                 st_over == 1u && wait27 > 0u && g_t19_cad_calls == 0u && g_t19_tx_calls == 0u,
                 "over_limit_blocks");
+
+    /* 27d: Non-invasive is_receiving() gates TX even with cad=off and forces TX at 4 s */
+    comp_cmd("set cad off");
+    comp_cmd("set af 1");
+    mc_comp_txq_init(g_comp_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    g_t19_cad_calls = 0u; g_t19_tx_calls = 0u;
+    g_t19_rx_busy_calls = 0u; g_t19_rx_busy_left = 2u;
+    mc_txq_set_rx_busy_cb(t19_rx_busy_cb);
+    wr_le32(dm + 3u, 1760000860u);
+    t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 10000u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 10400u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#27d: is_receiving() defers TX with cad=off (0 CAD calls)",
+                g_t19_rx_busy_calls == 2u && g_t19_cad_calls == 0u && g_t19_tx_calls == 0u, "rx_busy_defer");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 10800u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#27d: TX fires once is_receiving() clears (0 CAD calls)",
+                g_t19_rx_busy_calls == 3u && g_t19_cad_calls == 0u && g_t19_tx_calls == 1u, "rx_busy_clear");
+    /* Stuck is_receiving() forces TX at 4000 ms */
+    g_t19_rx_busy_left = 50u;
+    wr_le32(dm + 3u, 1760000861u);
+    t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    for (u32 t = 20000u; t < 24000u; t += 400u)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, t, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#27d: stuck is_receiving() holds < 4 s", g_t19_tx_calls == 1u, "rx_busy_hold");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 24000u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("#27d: stuck is_receiving() forces TX at 4 s",
+                g_t19_tx_calls == 2u && g_t19_cad_calls == 0u, "rx_busy_force_tx");
+    mc_txq_set_rx_busy_cb(NULL);
 
     /* --- Issue #28: Chained tempradio A -> B -> C reverts to original A --- */
     rptr_cmd("set radio 869.618,62.5,8,5");

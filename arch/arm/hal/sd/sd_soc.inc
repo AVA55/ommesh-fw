@@ -133,6 +133,7 @@
 sd_enabled_flag:        .word 0
 sd_ble_running:         .word 0
 sd_usb_hfclk:           .word 0
+    .global sd_evt_pending
 sd_evt_pending:         .word 0
 
     .global g_ble_connected

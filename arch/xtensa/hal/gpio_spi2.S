@@ -67,7 +67,7 @@ g_fem_kind:     .space 4        /* 0 = GC1109 (V4.2), 1 = KCT8103L (V4.3) */
     .data
     .align 4
     .global g_fem_lna_en
-g_fem_lna_en:   .word 1         /* KCT8103L RX LNA enable (1=LNA on, 0=RX bypass) */
+g_fem_lna_en:   .word 0         /* KCT8103L RX LNA default OFF (bypass; matches meshcore_rust & meshcore-dev) */
 
     .text
 
@@ -525,6 +525,31 @@ hal_radio_fem_init:
     movi    a8, 0xFF
     beq     a5, a8, .Lfemi_none
 
+    /* Release any ESP32-S3 RTC pad hold latched by prior firmware deep-sleep/power-off
+     * (RTC_CNTL_PAD_HOLD_REG = 0x600080D4, bits 0..21 = GPIO0..21: FEM LDO/CSD/CTX & NSS). */
+    movi    a9, 0
+    movi    a11, 22
+    l8ui    a10, a4, BCFG_OFF_FEM_LDO
+    bgeu    a10, a11, 1f
+    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
+1:  l8ui    a10, a4, BCFG_OFF_FEM_CSD
+    bgeu    a10, a11, 2f
+    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
+2:  l8ui    a10, a4, BCFG_OFF_FEM_CTX
+    bgeu    a10, a11, 3f
+    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
+3:  l8ui    a10, a4, BCFG_OFF_RADIO_NSS
+    bgeu    a10, a11, 4f
+    movi    a8, 1; ssl a10; sll a8, a8; or a9, a9, a8
+4:  beqz    a9, 5f
+    movi    a10, 0x600080D4         /* RTC_CNTL_PAD_HOLD_REG */
+    l32i    a8, a10, 0
+    movi    a11, -1
+    xor     a9, a9, a11
+    and     a8, a8, a9
+    s32i    a8, a10, 0
+    memw
+5:
     /* Enable FEM LDO (GPIO7 HIGH) + 2ms settle */
     mov     a10, a5
     movi    a11, 1

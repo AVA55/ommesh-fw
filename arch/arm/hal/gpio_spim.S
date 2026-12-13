@@ -81,7 +81,7 @@ spim_rx_dummy:
     .align 2
     .global g_fem_lna_en
 g_fem_lna_en:
-    .word 1
+    .word 0
 
     .text
 
@@ -707,6 +707,14 @@ hal_radio_reset:
 hal_radio_busy:
     ldr     r1, =board_config
     ldrb    r0, [r1, #BCFG_RADIO_BUSY]
+    b       hal_gpio_read
+
+    .global hal_radio_irq
+    .type hal_radio_irq, %function
+    .thumb_func
+hal_radio_irq:
+    ldr     r1, =board_config
+    ldrb    r0, [r1, #BCFG_RADIO_DIO1]
     b       hal_gpio_read
 
 /* void hal_radio_fem_mode(u32 mode): 0=off, 1=rx, 2=tx */

@@ -581,6 +581,8 @@ u32  mc_rptr_get_af(void);
 u32  mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h);
 void mc_txq_init(McTxQueue *q);
 void mc_txq_set_resend_busy_cb(McTxQueue *q, u32 (*cb)(void));
+void mc_txq_set_rx_busy_cb(u32 (*cb)(u32 now_ms));
+void mc_txq_set_rssi_cb(i32 (*cb)(void));
 u32  mc_txq_resend_window_ms(u32 airtime_ms, u8 attempt);
 u32  mc_txq_calc_delay_ms(const NodeState *node, const Packet *pkt, u32 route_act, u32 enc_len);
 u32  mc_txq_enqueue(McTxQueue *q, NodeState *node, const Packet *pkt,

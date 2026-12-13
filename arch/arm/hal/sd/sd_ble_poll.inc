@@ -302,6 +302,12 @@ sd_ble_poll:
     cmp     r0, #0
     beq     .Lsbp_exit
 
+    /* Clear SWI2 pending flag BEFORE draining events so any SoftDevice IRQ firing
+     * during or after drain re-sets it and prevents hal_sleep_wfe_ms() from sleeping. */
+    ldr     r0, =sd_evt_pending
+    movs    r1, #0
+    str     r1, [r0]
+
     bl      _sd_poll_soc
 
     ldr     r0, =sd_ble_running

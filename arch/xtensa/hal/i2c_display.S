@@ -910,6 +910,7 @@ g_oled_failed_ms:  .space 4
     .global g_epd_panel
 g_epd_panel:     .space 4           /* 0 = Fitipower FC1, 1 = Solomon SSD1682 */
 g_epd_fast_cnt:  .space 4           /* 0 = next refresh full; 1..9 = fast partial */
+g_epd_phase:     .space 4           /* 0=idle, 1=S82 fast sync, 2=S82 full, 3/4=FC1 fast, 5/6=FC1 full */
 g_epd_lut:       .space 156         /* 153B SSD1682 OTP waveform + HOLD buffer */
 g_epd_fb:        .space 3904        /* 122 rows * 32 bytes (250x122 landscape) */
 g_epd_ctrl:      .space 4000        /* 250 rows * 16 bytes (rotated controller RAM) */
@@ -1069,6 +1070,10 @@ hal_display_blit_1bit:
 
 #if XTS_DISP_HAS_EPD
 .Ldb_epd:
+    /* Non-blocking: advance any in-flight EPD phase and skip new render while busy */
+    call8   hal_display_poll
+    bnez    a10, .Ldb_done
+
     /* === 250x122 E-Paper: render native wide UI (mode=4) -> hash -> rotate -> refresh === */
     movi    a8, mc_ui_render_last_band
     beqz    a8, .Ldb_done
@@ -1190,24 +1195,13 @@ hal_display_blit_1bit:
     movi    a11, g_epd_ctrl
     movi    a12, 4000
     call8   epd_send
-    movi    a10, 0x04               /* power on */
+    movi    a10, 0x04               /* power on; async FSM sends 0x12 -> 0x02 + 0x10 */
     movi    a11, 0
     movi    a12, 0
     call8   epd_send
-    call8   epd_wait_idle
-    movi    a10, 0x12               /* fast refresh */
-    movi    a11, 0
-    movi    a12, 0
-    call8   epd_send
-    call8   epd_wait_idle
-    movi    a10, 0x02               /* power off */
-    movi    a11, 0
-    movi    a12, 0
-    call8   epd_send
-    movi    a10, 0x10               /* sync base RAM for next fast refresh */
-    movi    a11, g_epd_ctrl
-    movi    a12, 4000
-    call8   epd_send
+    movi    a4, g_epd_phase
+    movi    a8, 3                   /* FC1 fast: wait power-on */
+    s32i    a8, a4, 0
     j       .Ldb_epd_inc
 
 .Ldb_fc1_full:
@@ -1227,20 +1221,13 @@ hal_display_blit_1bit:
     movi    a11, g_epd_ctrl
     movi    a12, 4000
     call8   epd_send
-    movi    a10, 0x04
+    movi    a10, 0x04               /* power on; async FSM sends 0x12 -> 0x02 */
     movi    a11, 0
     movi    a12, 0
     call8   epd_send
-    call8   epd_wait_idle
-    movi    a10, 0x12
-    movi    a11, 0
-    movi    a12, 0
-    call8   epd_send
-    call8   epd_wait_idle
-    movi    a10, 0x02
-    movi    a11, 0
-    movi    a12, 0
-    call8   epd_send
+    movi    a4, g_epd_phase
+    movi    a8, 5                   /* FC1 full: wait power-on */
+    s32i    a8, a4, 0
     j       .Ldb_epd_rst_cnt
 
 .Ldb_s82_tx:
@@ -1264,21 +1251,13 @@ hal_display_blit_1bit:
 1:  movi    a10, 0x22
     movi    a12, 1
     call8   epd_send
-    movi    a10, 0x20               /* Trigger refresh */
+    movi    a10, 0x20               /* Trigger async refresh; hal_display_poll() syncs 0x26 */
     movi    a11, 0
     movi    a12, 0
     call8   epd_send
-    call8   epd_wait_idle
-    call8   epd_set_s82_window
-    movi    a10, 0x26               /* Sync base RAM for next fast refresh */
-    movi    a11, g_epd_ctrl
-    movi    a12, 4000
-    call8   epd_send
-    movi    a10, 0x7F               /* Terminate RAM write without refresh */
-    movi    a11, 0
-    movi    a12, 0
-    call8   epd_send
-    call8   epd_wait_idle
+    movi    a4, g_epd_phase
+    movi    a8, 1                   /* SSD1682 fast: sync 0x26 when BUSY drops LOW */
+    s32i    a8, a4, 0
     j       .Ldb_epd_inc
 
 .Ldb_s82_full:
@@ -1305,11 +1284,13 @@ hal_display_blit_1bit:
 2:  movi    a10, 0x22
     movi    a12, 1
     call8   epd_send
-    movi    a10, 0x20
+    movi    a10, 0x20               /* Trigger async full refresh */
     movi    a11, 0
     movi    a12, 0
     call8   epd_send
-    call8   epd_wait_idle
+    movi    a4, g_epd_phase
+    movi    a8, 2                   /* SSD1682 full: busy until BUSY drops LOW */
+    s32i    a8, a4, 0
 
 .Ldb_epd_rst_cnt:
     movi    a4, g_epd_fast_cnt
@@ -1332,6 +1313,105 @@ hal_display_blit_1bit:
     retw.n
     .size hal_display_blit_1bit, .-hal_display_blit_1bit
 
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_display_poll(void) -> 1 if E-Paper refresh is active, 0 if idle
+ *   Non-blocking EPD FSM poller for Heltec Wireless Paper (FC1 / SSD1682).
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_display_poll, "ax", @progbits
+    .align 4
+    .global hal_display_poll
+    .type hal_display_poll, @function
+hal_display_poll:
+    entry   sp, 32
+#if XTS_DISP_HAS_EPD
+    movi    a4, g_esp_sim_flash_ptr
+    beqz    a4, 1f
+    l32i    a4, a4, 0
+    bnez    a4, .Ldp_xt_idle
+1:  movi    a4, g_board_cfg
+    l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
+    movi    a8, 2
+    bne     a5, a8, .Ldp_xt_idle
+
+    movi    a6, g_epd_phase
+    l32i    a7, a6, 0
+    beqz    a7, .Ldp_xt_idle
+
+    l8ui    a10, a4, BCFG_OFF_DISP_BUSY
+    call8   hal_gpio_read
+    movi    a4, g_epd_panel
+    l32i    a5, a4, 0               /* 0=FC1 (idle=1), 1=SSD1682 (idle=0) */
+    beqz    a5, .Ldp_xt_fc1
+
+    /* SSD1682: busy while BUSY == 1 */
+    bnez    a10, .Ldp_xt_busy
+    movi    a8, 1
+    bne     a7, a8, .Ldp_xt_clr
+    /* Phase 1: fast refresh done -> sync base RAM 0x26 from g_epd_ctrl */
+    call8   epd_set_s82_window
+    movi    a10, 0x26
+    movi    a11, g_epd_ctrl
+    movi    a12, 4000
+    call8   epd_send
+    movi    a10, 0x7F
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    j       .Ldp_xt_clr
+
+.Ldp_xt_fc1:
+    /* FC1: busy while BUSY == 0 */
+    beqz    a10, .Ldp_xt_busy
+    movi    a8, 3
+    beq     a7, a8, .Ldp_fc1_go_f
+    movi    a8, 5
+    beq     a7, a8, .Ldp_fc1_go_full
+    /* Phase 4 (fast done) or 6 (full done): send 0x02 power off */
+    movi    a10, 0x02
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    movi    a8, 4
+    bne     a7, a8, .Ldp_xt_clr
+    movi    a10, 0x10               /* sync base RAM for next fast refresh */
+    movi    a11, g_epd_ctrl
+    movi    a12, 4000
+    call8   epd_send
+    j       .Ldp_xt_clr
+
+.Ldp_fc1_go_f:
+    movi    a10, 0x12
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    movi    a8, 4
+    s32i    a8, a6, 0
+    j       .Ldp_xt_busy
+
+.Ldp_fc1_go_full:
+    movi    a10, 0x12
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    movi    a8, 6
+    s32i    a8, a6, 0
+    j       .Ldp_xt_busy
+
+.Ldp_xt_clr:
+    movi    a8, 0
+    s32i    a8, a6, 0
+.Ldp_xt_idle:
+    movi    a2, 0
+    retw.n
+.Ldp_xt_busy:
+    movi    a2, 1
+    retw.n
+#else
+    movi    a2, 0
+    retw.n
+#endif
+    .size hal_display_poll, .-hal_display_poll
 
 /* ----------------------------------------------------------------------------
  * void hal_display_off(void)
@@ -1377,6 +1457,24 @@ hal_display_off:
 
 #if XTS_DISP_HAS_EPD
 .Ldoff_epd:
+    /* Drain any in-flight async EPD refresh cleanly before entering deep sleep */
+    movi    a4, g_epd_phase
+    l32i    a6, a4, 0
+    beqz    a6, .Ldoff_epd_slp
+    call8   epd_wait_idle
+    movi    a4, g_epd_panel
+    l32i    a5, a4, 0
+    bnez    a5, .Ldoff_epd_clr
+    movi    a10, 0x02               /* FC1 power off before deep sleep */
+    movi    a11, 0
+    movi    a12, 0
+    call8   epd_send
+    call8   epd_wait_idle
+.Ldoff_epd_clr:
+    movi    a4, g_epd_phase
+    movi    a8, 0
+    s32i    a8, a4, 0
+.Ldoff_epd_slp:
     movi    a4, g_epd_panel
     l32i    a5, a4, 0
     bnez    a5, 1f

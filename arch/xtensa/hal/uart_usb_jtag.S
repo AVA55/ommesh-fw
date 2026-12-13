@@ -32,6 +32,10 @@
     .weak hal_ble_poll
     .weak hal_millis
 
+    .bss
+    .align 4
+g_usb_jtag_stalled: .space 4
+
     .text
 
 /* ----------------------------------------------------------------------------
@@ -92,17 +96,27 @@ hal_serial_write:
     l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
     bnez    a8, .Lsw_uart0
 
-    /* --- USB_SERIAL_JTAG (0x60038000) --- */
+    /* --- USB_SERIAL_JTAG (0x60038000) with fast stall latch --- */
     movi    a5, USB_JTAG_BASE
+    movi    a6, g_usb_jtag_stalled
 .Lsw_usb_loop:
-    /* Bounded wait for SERIAL_IN_EP_DATA_FREE (bit 1) */
-    movi    a9, 50000
+    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    bbsi    a8, 1, .Lsw_usb_ready
+    /* Endpoint full: drop in 0 us if already latched stalled, else bounded <1 ms wait */
+    l32i    a8, a6, 0
+    bnez    a8, .Lsw_done
+    movi    a9, 4000
 .Lsw_usb_wait:
     l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
-    bbsi    a8, 1, .Lsw_usb_put
+    bbsi    a8, 1, .Lsw_usb_ready
     addi    a9, a9, -1
     bnez    a9, .Lsw_usb_wait
-    j       .Lsw_done               /* host disconnected -> drop without hang */
+    movi    a8, 1
+    s32i    a8, a6, 0               /* latch stalled until EP frees or host sends RX */
+    j       .Lsw_done
+.Lsw_usb_ready:
+    movi    a8, 0
+    s32i    a8, a6, 0
 .Lsw_usb_put:
     l8ui    a8, a2, 0
     s32i    a8, a5, USB_JTAG_EP1_OFF
@@ -172,6 +186,9 @@ hal_serial_read_byte:
     movi    a5, USB_JTAG_BASE
     l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
     bbci    a8, 2, .Lsr_empty       /* bit 2 = SERIAL_OUT_EP_DATA_AVAIL */
+    movi    a4, g_usb_jtag_stalled
+    movi    a8, 0
+    s32i    a8, a4, 0               /* host active -> unlatch TX stall */
     l32i    a2, a5, USB_JTAG_EP1_OFF
     extui   a2, a2, 0, 8
     retw.n

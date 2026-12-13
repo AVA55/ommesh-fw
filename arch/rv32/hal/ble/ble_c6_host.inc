@@ -41,7 +41,7 @@
 
 .equ C6_BLE_MAX_PAYLOAD,        244
 .equ C6_RXQ_SLOTS,              4
-.equ C6_TXQ_SLOTS,              8
+.equ C6_TXQ_SLOTS,              32
 .equ C6_BOND_MCRS_LEN,          50
 
     .section .rodata.ble_c6_host, "a", @progbits
@@ -795,6 +795,7 @@ hal_ble_poll:
     lw      t1, 0(t0)
     addi    t1, t1, -1
     sw      t1, 0(t0)
+    bnez    t1, .Lhp_drain_tx       /* keep draining queued notifies while LL has room */
 
 .Lhp_ret:
     lw      s1, 276(sp)

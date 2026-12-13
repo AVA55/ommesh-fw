@@ -57,11 +57,28 @@
 .equ GPIO_STATUS1_W1TC_OFF,     0x58
 .equ GPIO_PIN0_OFF_CLK,         0x74
 .equ INTR_CORE0_GPIO_PRO_MAP,   0x600C2040
+.equ INTR_CORE0_UART0_MAP,      0x600C206C  /* source 27 = UART0_INTR */
+.equ INTR_CORE0_USB_DEVICE_MAP, 0x600C2180  /* source 96 = USB_DEVICE_INTR */
+
+.equ UART0_BASE_CLK,            0x60000000
+.equ UART0_INT_ENA_OFF,         0x0C
+.equ UART0_INT_CLR_OFF,         0x10
+.equ UART0_STATUS_OFF,          0x1C
+.equ UART0_CONF1_OFF,           0x20
+
+.equ USB_JTAG_BASE_CLK,         0x60038000
+.equ USB_JTAG_EP1_CONF_CLK,     0x04
+.equ USB_JTAG_INT_ENA_OFF,      0x10
+.equ USB_JTAG_INT_CLR_OFF,      0x14
 
     .weak g_esp_sim_flash_ptr
     .weak g_s3_ble_running
     .weak mc_wifi_rt_is_awake
     .weak g_board_cfg
+
+    .bss
+    .align 4
+g_s3_pre_idle_mhz: .space 4
 
     .text
 
@@ -472,6 +489,9 @@ hal_idle_ms:
     .type hal_cpu_set_xtal10, @function
 hal_cpu_set_xtal10:
     entry   sp, 32
+    movi    a4, g_s3_pre_idle_mhz
+    movi    a5, 0
+    s32i    a5, a4, 0
     movi    a4, g_esp_sim_flash_ptr
     beqz    a4, 1f
     l32i    a4, a4, 0
@@ -487,6 +507,14 @@ hal_cpu_set_xtal10:
     callx8  a8
     bnez    a10, .Lxt10_done
 3:
+    /* Remember pre-idle CPU MHz (40 or 80) so hal_cpu_restore_clock() restores accurately */
+    movi    a8, ROM_ETS_GET_CPU_FREQ
+    callx8  a8
+    bnez    a10, 4f
+    movi    a10, 40
+4:  movi    a4, g_s3_pre_idle_mhz
+    s32i    a10, a4, 0
+
     /* SOC_CLK_SEL[11:10] = 0 (XTAL), PRE_DIV_CNT[9:0] = 3 -> 40 MHz / 4 = 10 MHz */
     movi    a4, SYSTEM_BASE_CLK
     l32i    a5, a4, SYSTEM_SYSCLK_CONF_OFF
@@ -503,6 +531,32 @@ hal_cpu_set_xtal10:
 .Lxt10_done:
     retw.n
     .size hal_cpu_set_xtal10, .-hal_cpu_set_xtal10
+
+/* ----------------------------------------------------------------------------
+ * void hal_cpu_restore_clock(void)
+ *   Restores the ESP32-S3 CPU clock saved by hal_cpu_set_xtal10() (80 MHz PLL
+ *   or 40 MHz XTAL). No-op if hal_cpu_set_xtal10() did not lower the clock.
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_cpu_restore_clock, "ax", @progbits
+    .align 4
+    .global hal_cpu_restore_clock
+    .type hal_cpu_restore_clock, @function
+hal_cpu_restore_clock:
+    entry   sp, 32
+    movi    a4, g_s3_pre_idle_mhz
+    l32i    a5, a4, 0
+    beqz    a5, .Lrc_done
+    movi    a6, 0
+    s32i    a6, a4, 0
+    movi    a8, 80
+    beq     a5, a8, .Lrc_pll80
+    call8   hal_cpu_set_xtal40
+    retw.n
+.Lrc_pll80:
+    call8   hal_cpu_set_pll80
+.Lrc_done:
+    retw.n
+    .size hal_cpu_restore_clock, .-hal_cpu_restore_clock
 
 /* ----------------------------------------------------------------------------
  * u32 hal_idle_sleep_ms(u32 ms) -> actual slept ms
@@ -536,14 +590,31 @@ hal_idle_sleep_ms:
     movi    a9, 14
     s32i    a9, a8, 0
 
-    /* Load board DIO1 (+11) and BTN (+18) pins; 0xFF if unavailable */
+    /* Load board serial_type (+1), DIO1 (+11), and BTN (+18) pins; 0xFF if unavailable */
+    movi    a3, 0xFF                /* serial_type: 0=USB-JTAG, 1=UART0, 0xFF=none */
     movi    a4, 0xFF                /* dio1_pin */
     movi    a5, 0xFF                /* btn_pin */
     movi    a8, g_board_cfg
     beqz    a8, .Lism_arm
+    l8ui    a3, a8, 1               /* serial_type */
     l8ui    a4, a8, 11              /* pin_radio_dio1 */
     l8ui    a5, a8, 18              /* pin_btn */
 
+    /* If serial RX already has a byte waiting -> return 0 immediately */
+    beqz    a3, .Lism_chk_usb
+    movi    a9, 1
+    bne     a3, a9, .Lism_chk_dio
+    movi    a8, UART0_BASE_CLK
+    l32i    a8, a8, UART0_STATUS_OFF
+    extui   a8, a8, 0, 8
+    bnez    a8, .Lism_zero
+    j       .Lism_chk_dio
+.Lism_chk_usb:
+    movi    a8, USB_JTAG_BASE_CLK
+    l32i    a8, a8, USB_JTAG_EP1_CONF_CLK
+    bbsi    a8, 2, .Lism_zero
+
+.Lism_chk_dio:
     movi    a7, GPIO_BASE_CLK
     /* If DIO1 is already HIGH -> return 0 immediately (handle pin >= 32 bank 1!) */
     movi    a9, 49
@@ -612,10 +683,59 @@ hal_idle_sleep_ms:
     s32i    a8, a7, GPIO_STATUS1_W1TC_OFF
     memw
 
+    /* Arm serial RX wakeup (USB-JTAG or UART0) -> PRO CPU level-1 IRQ 14 */
+    movi    a8, 0
+    s32i    a8, sp, 0               /* saved UART0_CONF1 (0 if unused) */
+    beqz    a3, .Lism_arm_usb
+    movi    a9, 1
+    bne     a3, a9, .Lism_arm_ser_done
+    movi    a8, INTR_CORE0_UART0_MAP
+    movi    a9, 14
+    s32i    a9, a8, 0
+    movi    a8, UART0_BASE_CLK
+    l32i    a9, a8, UART0_CONF1_OFF
+    s32i    a9, sp, 0
+    movi    a10, ~0x3FF
+    and     a9, a9, a10
+    movi    a10, 1                  /* RXFIFO_FULL_THRHD = 1 -> wake on first byte */
+    or      a9, a9, a10
+    s32i    a9, a8, UART0_CONF1_OFF
+    movi    a9, -1
+    s32i    a9, a8, UART0_INT_CLR_OFF
+    movi    a9, ((1 << 0) | (1 << 8)) /* RXFIFO_FULL | RXFIFO_TOUT */
+    s32i    a9, a8, UART0_INT_ENA_OFF
+    memw
+    j       .Lism_arm_ser_done
+.Lism_arm_usb:
+    movi    a8, INTR_CORE0_USB_DEVICE_MAP
+    movi    a9, 14
+    s32i    a9, a8, 0
+    movi    a8, USB_JTAG_BASE_CLK
+    movi    a9, (1 << 2)            /* SERIAL_OUT_RECV_PKT_INT */
+    s32i    a9, a8, USB_JTAG_INT_CLR_OFF
+    s32i    a9, a8, USB_JTAG_INT_ENA_OFF
+    memw
+.Lism_arm_ser_done:
+
     /* Record t0 = hal_millis() in a6 */
     call8   hal_millis
     mov     a6, a10
 
+    /* Final race check: bail to cleanup before waiti if serial RX arrived during arm */
+    beqz    a3, .Lism_race_usb
+    movi    a9, 1
+    bne     a3, a9, .Lism_do_waiti
+    movi    a8, UART0_BASE_CLK
+    l32i    a8, a8, UART0_STATUS_OFF
+    extui   a8, a8, 0, 8
+    bnez    a8, .Lism_cleanup
+    j       .Lism_do_waiti
+.Lism_race_usb:
+    movi    a8, USB_JTAG_BASE_CLK
+    l32i    a8, a8, USB_JTAG_EP1_CONF_CLK
+    bbsi    a8, 2, .Lism_cleanup
+
+.Lism_do_waiti:
     /* Program CCOMPARE0 for ms at current CPU MHz */
     movi    a8, ROM_ETS_GET_CPU_FREQ
     callx8  a8
@@ -629,7 +749,7 @@ hal_idle_sleep_ms:
     add     a8, a8, a9
     wsr     a8, ccompare0
 
-    /* Enable TIMER0 (bit 6) and GPIO (bit 14), preserving BLE IRQs 12/13! */
+    /* Enable TIMER0 (bit 6) and GPIO/Serial (bit 14), preserving BLE IRQs 12/13! */
     rsr     a8, intenable
     movi    a9, ((1 << 6) | (1 << 14))
     or      a8, a8, a9
@@ -637,6 +757,7 @@ hal_idle_sleep_ms:
     rsync
     waiti   0
 
+.Lism_cleanup:
     /* Cleanup immediately on wake */
     rsr     a8, intenable
     movi    a9, ~((1 << 6) | (1 << 14))
@@ -646,6 +767,27 @@ hal_idle_sleep_ms:
     wsr     a8, ccompare0
     rsync
 
+    /* Disable serial RX wakeup IRQ and restore UART0_CONF1 */
+    beqz    a3, .Lism_clr_usb
+    movi    a9, 1
+    bne     a3, a9, .Lism_clr_gpio
+    movi    a8, UART0_BASE_CLK
+    movi    a9, 0
+    s32i    a9, a8, UART0_INT_ENA_OFF
+    movi    a9, -1
+    s32i    a9, a8, UART0_INT_CLR_OFF
+    l32i    a9, sp, 0
+    beqz    a9, .Lism_clr_gpio
+    s32i    a9, a8, UART0_CONF1_OFF
+    j       .Lism_clr_gpio
+.Lism_clr_usb:
+    movi    a8, USB_JTAG_BASE_CLK
+    movi    a9, 0
+    s32i    a9, a8, USB_JTAG_INT_ENA_OFF
+    movi    a9, (1 << 2)
+    s32i    a9, a8, USB_JTAG_INT_CLR_OFF
+
+.Lism_clr_gpio:
     movi    a7, GPIO_BASE_CLK
     movi    a9, 49
     movi    a12, ~0x0003FF80

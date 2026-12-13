@@ -134,6 +134,10 @@ disp_on_flag:
     .word 0
 disp_last_hash:
     .word 0
+#if ARM_DISP_SSD1681
+epd_sync_pending:
+    .word 0
+#endif
 
 /* Internal helper: _twim_cfg_pin(u32 pin=r0, u32 cnf=r1) */
     .section .text._twim_cfg_pin, "ax", %progbits
@@ -1173,8 +1177,12 @@ hal_display_blit_1bit:
 #endif /* ARM_DISP_HAS_TFT */
 
 #if ARM_DISP_SSD1681
-    /* Type 4: SSD1681 200x200 (T-Echo) with Rotation 3 & LUT_PARTIAL full/partial drive */
+    /* Type 4: SSD1681 200x200 (T-Echo) with async non-blocking partial/full drive */
 .Lblit_epd200:
+    bl      hal_display_poll
+    cmp     r0, #0
+    bne     .Lblit_done
+
     ldr     r4, =0x811C9DC5
     movs    r6, #0
     ldr     r7, =disp_dma_buf
@@ -1210,7 +1218,6 @@ hal_display_blit_1bit:
     movs    r0, #2
     str     r0, [r6]
 
-    bl      _epd_wait_busy
     cmp     r11, #2
     beq     3f
     movs    r0, #0x26
@@ -1221,16 +1228,19 @@ hal_display_blit_1bit:
     bl      _epd200_write_ram
     movs    r0, #0x22; ldr r1, =.Lb_cf; movs r2, #1; bl _disp_spi_cmd
     movs    r0, #0x20; movs r1, #0; movs r2, #0;     bl _disp_spi_cmd
-    bl      _epd_wait_busy
-    movs    r0, #0x26
-    movs    r1, #0x00               /* sync base RAM 0x26 for next partial refresh */
-    bl      _epd200_write_ram
+    /* Non-blocking: defer 0x26 base-RAM sync until BUSY goes LOW in hal_display_poll() */
+    ldr     r6, =epd_sync_pending
+    movs    r0, #1
+    str     r0, [r6]
     b       .Lblit_done
 #endif /* ARM_DISP_SSD1681 */
 
 #if ARM_DISP_SSD1680
     /* Type 5: SSD1680 250x122 (MeshPocket) E-Paper */
 .Lblit_epd250:
+    bl      hal_display_poll
+    cmp     r0, #0
+    bne     .Lblit_done
     movs    r8, #4                  /* mode = 4 (250x122 EPD) */
     movs    r9, #122
     movs    r10, #32                /* 32 B/row */
@@ -1304,6 +1314,62 @@ hal_display_blit_1bit:
     .size hal_display_blit_1bit, . - hal_display_blit_1bit
     .ltorg
 
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_display_poll() -> 1 if E-Paper refresh is active (BUSY), 0 if idle
+ *   Non-blocking: when SSD1681 BUSY drops LOW after an async 0x20 activation,
+ *   completes the deferred 0x26 base-RAM sync from the still-valid UI snapshot.
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_display_poll, "ax", %progbits
+    .balign 4
+    .global hal_display_poll
+    .type hal_display_poll, %function
+    .thumb_func
+hal_display_poll:
+#if ARM_DISP_HAS_EPD
+    push    {r4-r5, lr}
+    ldr     r4, =disp_on_flag
+    ldr     r0, [r4]
+    cmp     r0, #0
+    beq     .Ldp_idle
+    ldr     r4, =board_config
+    ldrb    r5, [r4, #BCFG_DISP_TYPE]
+    cmp     r5, #4
+    beq     1f
+    cmp     r5, #5
+    bne     .Ldp_idle
+1:  ldrb    r0, [r4, #BCFG_DISP_BUSY]
+    cmp     r0, #0xFF
+    beq     2f
+    bl      hal_gpio_read
+    cmp     r0, #0
+    bne     .Ldp_busy
+2:
+#if ARM_DISP_SSD1681
+    cmp     r5, #4
+    bne     .Ldp_idle
+    ldr     r4, =epd_sync_pending
+    ldr     r0, [r4]
+    cmp     r0, #0
+    beq     .Ldp_idle
+    movs    r0, #0
+    str     r0, [r4]
+    movs    r0, #0x26
+    movs    r1, #0x00               /* sync base RAM 0x26 for next partial refresh */
+    bl      _epd200_write_ram
+#endif
+.Ldp_idle:
+    movs    r0, #0
+    pop     {r4-r5, pc}
+.Ldp_busy:
+    movs    r0, #1
+    pop     {r4-r5, pc}
+    .ltorg
+#else
+    movs    r0, #0
+    bx      lr
+#endif
+    .size hal_display_poll, . - hal_display_poll
 
 /* ----------------------------------------------------------------------------
  * void hal_display_off()
@@ -1381,6 +1447,13 @@ hal_display_off:
 
 #if ARM_DISP_HAS_EPD
 .Ldoff_epd:
+    /* Drain any in-flight async EPD waveform before entering deep sleep (0x10 0x01) */
+    bl      _epd_wait_busy
+#if ARM_DISP_SSD1681
+    ldr     r0, =epd_sync_pending
+    movs    r1, #0
+    str     r1, [r0]
+#endif
     ldrb    r0, [r4, #BCFG_DISP_BL]
     cmp     r0, #0xFF
     beq     1f

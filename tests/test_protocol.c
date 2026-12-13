@@ -340,9 +340,15 @@ int test_main(void) {
     CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), &rx_snr, &rx_rssi), (i32)sizeof(tx_msg), "sx1262_rx");
     CHECK_MEM(raw2, tx_msg, sizeof(tx_msg), "sx1262_rx_bytes");
 
-    /* Header error without RX_DONE and CRC error return -1 */
+    /* Stray HEADER_ERR alone clears silently (returns 0); HEADER_ERR with RX_DONE
+     * rejects only when HEADER_VALID is absent; stale HEADER_ERR with HEADER_VALID|RX_DONE
+     * still delivers the valid packet (RadioLib SX126x.cpp:552). */
     mock_next_irq = SX1262_IRQ_HEADER_ERR;
-    CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "sx1262_rx_hdr_err");
+    CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), 0, "sx1262_rx_hdr_err_stray");
+    mock_next_irq = SX1262_IRQ_RX_DONE | SX1262_IRQ_HEADER_ERR;
+    CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "sx1262_rx_hdr_err_no_valid");
+    mock_next_irq = SX1262_IRQ_RX_DONE | SX1262_IRQ_HEADER_ERR | SX1262_IRQ_HEADER_VALID;
+    CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), (i32)sizeof(tx_msg), "sx1262_rx_stale_hdr_err_ok");
     mock_next_irq = SX1262_IRQ_RX_DONE | SX1262_IRQ_CRC_ERR;
     CHECK_EQ(sx1262_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "sx1262_rx_crc_err");
 

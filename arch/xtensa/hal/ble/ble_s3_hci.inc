@@ -50,7 +50,7 @@
 
 .equ S3_BLE_MAX_PAYLOAD,        244
 .equ S3_RXQ_SLOTS,              4
-.equ S3_TXQ_SLOTS,              8
+.equ S3_TXQ_SLOTS,              32
 .equ S3_ACL_FRAG_MAX,           27
 .equ S3_BOND_MCRS_LEN,          50
 
@@ -1280,7 +1280,7 @@ _s3_txq_drain:
 
     /* Advance tail & count BEFORE sending */
     addi    a7, a7, 1
-    extui   a7, a7, 0, 3            /* & 7 */
+    extui   a7, a7, 0, 5            /* & 31 (S3_TXQ_SLOTS - 1) */
     s32i    a7, a6, 0
     addi    a5, a5, -1
     s32i    a5, a4, 0
@@ -1880,7 +1880,7 @@ hal_ble_send_frame:
     add     a8, a9, a8
     s16i    a3, a8, 0
     addi    a7, a7, 1
-    extui   a7, a7, 0, 3            /* & 7 */
+    extui   a7, a7, 0, 5            /* & 31 (S3_TXQ_SLOTS - 1) */
     s32i    a7, a6, 0
     addi    a5, a5, 1
     s32i    a5, a4, 0
@@ -1924,7 +1924,10 @@ hal_s3_ble_link_info:
     or      a2, a2, a5
     movi    a4, g_s3_txq_count
     l32i    a5, a4, 0
-    slli    a5, a5, 24
+    movi    a4, 15
+    bgeu    a4, a5, 2f
+    mov     a5, a4                  /* clamp depth to 4-bit field [27:24] */
+2:  slli    a5, a5, 24
     or      a2, a2, a5
 1:  retw.n
     .size hal_s3_ble_link_info, .-hal_s3_ble_link_info

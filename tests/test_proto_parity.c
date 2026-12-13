@@ -3651,6 +3651,7 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     CHECK(memcmp(cli_out, "> 2, resends 2/3 (66%)", 22u) == 0, "t20_e_ratio");
 
     /* --- 20f: Non-invasive LBT gate, per-hop {120,240,360}ms recheck, 4s drop (never forced) --- */
+    mc_repeater_cli(t_node_b, (const u8 *)"set cad on", 10u, cli_out, sizeof(cli_out));
     mc_txq_init(t19_rptr_txq);
     mc_txq_set_resend_busy_cb(t19_rptr_txq, t20_resend_busy_cb);
     t19_tx_cnt = 0u;
@@ -3687,6 +3688,7 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     CHECK_EQ(t20_cad_calls, 2u, "t20_f_final_cad_check");
     CHECK_EQ(g_rptr_txq_len, 0u, "t20_f_dropped");
     CHECK_EQ(t19_tx_cnt, 1u, "t20_f_never_forced");
+    mc_repeater_cli(t_node_b, (const u8 *)"set cad off", 11u, cli_out, sizeof(cli_out));
 
     /* Primary send (sending_attempts==0) preempts an already-due resend (sending_attempts>0) */
     mc_txq_init(t19_rptr_txq);

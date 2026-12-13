@@ -46,7 +46,15 @@
     .equ RTC1_IRQ_BIT,          (1 << 17)
     .equ FPU_IRQ_BIT,           (1 << 6)  /* nRF52840 IRQ 38 = FPU (38 - 32 = 6) */
 
+    .equ BCFG_BTN_PIN_CLK,      20
     .equ BCFG_LFCLK_SRC,        38
+
+    .weak usbd_rx_head
+    .weak usbd_rx_tail
+    .weak sd_evt_pending
+    .weak hal_radio_irq
+    .weak hal_gpio_read
+    .weak board_config
 
     .bss
     .align 2
@@ -350,9 +358,47 @@ hal_sleep_wfe_ms:
     sev
     wfe
 
+    /* Race-free check AFTER sev;wfe and BEFORE WFE: if USB RX, SoftDevice BLE,
+     * LoRa DIO1, or BTN arrived since app_main polled them, skip WFE immediately. */
+    ldr     r0, =usbd_rx_head
+    ldr     r1, =usbd_rx_tail
+    cmp     r0, #0
+    beq     1f
+    cmp     r1, #0
+    beq     1f
+    ldr     r0, [r0]
+    ldr     r1, [r1]
+    cmp     r0, r1
+    bne     .Lsms_wake
+1:  ldr     r0, =sd_evt_pending
+    cmp     r0, #0
+    beq     2f
+    ldr     r0, [r0]
+    cmp     r0, #0
+    bne     .Lsms_wake
+2:  ldr     r0, =hal_radio_irq
+    cmp     r0, #0
+    beq     3f
+    bl      hal_radio_irq
+    cmp     r0, #0
+    bne     .Lsms_wake
+3:  ldr     r0, =board_config
+    ldr     r1, =hal_gpio_read
+    cmp     r0, #0
+    beq     4f
+    cmp     r1, #0
+    beq     4f
+    ldrb    r0, [r0, #BCFG_BTN_PIN_CLK]
+    cmp     r0, #0xFF
+    beq     4f
+    bl      hal_gpio_read
+    cmp     r0, #0
+    beq     .Lsms_wake
+4:
     /* Enter System ON WFE with Errata 87 FPU pending clear */
     bl      hal_sleep_wfe
 
+.Lsms_wake:
     /* Restore default ~10ms RTC1->CC0 cadence after wake */
     movs    r0, #0
     str     r0, [r6, #RTC_EVENTS_COMPARE0]

@@ -98,6 +98,8 @@ usbd_ep2_tx_buf:    .space 64
 usbd_rx_ring:       .space USBD_RX_RING_SIZE
 
     .align 2
+    .global usbd_rx_head
+    .global usbd_rx_tail
 usbd_rx_head:       .word 0
 usbd_rx_tail:       .word 0
 usbd_active:        .word 0
