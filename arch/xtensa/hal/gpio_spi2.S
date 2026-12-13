@@ -232,6 +232,121 @@ hal_gpio_read:
     retw.n
     .size hal_gpio_read, .-hal_gpio_read
 
+/* ----------------------------------------------------------------------------
+ * void hal_gpio_cfg_out(u32 pin=a2, u32 initial_level=a3)
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_gpio_cfg_out, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_gpio_cfg_out
+    .type hal_gpio_cfg_out, @function
+hal_gpio_cfg_out:
+    entry   sp, 32
+    mov     a10, a2
+    mov     a11, a3
+    call8   hal_gpio_write
+    mov     a10, a2
+    call8   hal_gpio_set_output
+    retw.n
+    .size hal_gpio_cfg_out, .-hal_gpio_cfg_out
+
+/* ----------------------------------------------------------------------------
+ * void hal_gpio_cfg_in(u32 pin=a2, u32 pull=a3)  (pull: 0=none, 1=down, 3=up)
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_gpio_cfg_in, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_gpio_cfg_in
+    .type hal_gpio_cfg_in, @function
+hal_gpio_cfg_in:
+    entry   sp, 16
+    movi    a8, 49
+    bgeu    a2, a8, .Lgci_done
+
+    /* IO_MUX[pin]: MCU_SEL=1 (1<<12) | FUN_IE=1 (1<<9) | pull-down(1<<7) / pull-up(1<<8) */
+    movi    a9, 0x00001200
+    beqi    a3, 1, .Lgci_pd
+    beqi    a3, 3, .Lgci_pu
+    j       .Lgci_mux
+.Lgci_pd:
+    movi    a9, 0x00001280
+    j       .Lgci_mux
+.Lgci_pu:
+    movi    a9, 0x00001300
+.Lgci_mux:
+    movi    a8, IO_MUX_BASE + 4
+    addx4   a8, a2, a8
+    s32i    a9, a8, 0
+
+    /* Disable output driver */
+    movi    a8, GPIO_BASE
+    movi    a9, 32
+    bgeu    a2, a9, .Lgci_hi
+    movi    a9, 1
+    ssl     a2
+    sll     a9, a9
+    s32i    a9, a8, GPIO_ENABLE_W1TC_OFF
+    memw
+    retw.n
+.Lgci_hi:
+    addi    a10, a2, -32
+    movi    a9, 1
+    ssl     a10
+    sll     a9, a9
+    s32i    a9, a8, GPIO_ENABLE1_W1TC_OFF
+    memw
+.Lgci_done:
+    retw.n
+    .size hal_gpio_cfg_in, .-hal_gpio_cfg_in
+
+/* ----------------------------------------------------------------------------
+ * void hal_led_set(u32 on=a2) — drives board LED pin (g_board_cfg[17], active HIGH)
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_led_set, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_led_set
+    .type hal_led_set, @function
+hal_led_set:
+    entry   sp, 32
+    movi    a4, g_board_cfg
+    l8ui    a10, a4, 17
+    movi    a8, 0xFF
+    beq     a10, a8, .Lls_done
+    movi    a11, 0
+    beqz    a2, 1f
+    movi    a11, 1
+1:  call8   hal_gpio_write
+.Lls_done:
+    retw.n
+    .size hal_led_set, .-hal_led_set
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_btn_read(void) -> 1 if active-LOW button pressed (g_board_cfg[18]), else 0
+ * ---------------------------------------------------------------------------- */
+    .section .text.hal_btn_read, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_btn_read
+    .type hal_btn_read, @function
+hal_btn_read:
+    entry   sp, 32
+    movi    a4, g_board_cfg
+    l8ui    a10, a4, 18
+    movi    a8, 0xFF
+    beq     a10, a8, .Lbr_zero
+    call8   hal_gpio_read
+    movi    a8, 1
+    xor     a2, a10, a8
+    extui   a2, a2, 0, 1
+    retw.n
+.Lbr_zero:
+    movi    a2, 0
+    retw.n
+    .size hal_btn_read, .-hal_btn_read
+
+    .text
+
 
 /* ----------------------------------------------------------------------------
  * void hal_spi_init(void)

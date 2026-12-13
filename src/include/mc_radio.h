@@ -39,4 +39,31 @@ u32  lr2021_channel_active(i16 noise_floor_dbm);
 void lr2021_agc_reset(void);
 u32  lr2021_sleep(void);
 
+/* Uniform Link-Time Radio Facade (0 B overhead; selects chip per target arch) */
+#if defined(ARCH_RV32)
+#define mc_radio_init           lr2021_init
+#define mc_radio_set_rx         lr2021_set_rx
+#define mc_radio_tx             lr2021_tx
+#define mc_radio_poll_rx        lr2021_poll_rx
+#define mc_radio_cad            lr2021_cad
+#define mc_radio_cad_timeout_ms lr2021_cad_timeout_ms
+#define mc_radio_get_rssi_inst  lr2021_get_rssi_inst
+#define mc_radio_is_receiving   lr2021_is_receiving
+#define mc_radio_channel_active lr2021_channel_active
+#define mc_radio_agc_reset      lr2021_agc_reset
+#define mc_radio_sleep          lr2021_sleep
+#else
+#define mc_radio_init           sx1262_init
+#define mc_radio_set_rx         sx1262_set_rx
+#define mc_radio_tx             sx1262_tx
+#define mc_radio_poll_rx        sx1262_poll_rx
+#define mc_radio_cad            sx1262_cad
+#define mc_radio_cad_timeout_ms sx1262_cad_timeout_ms
+#define mc_radio_get_rssi_inst  sx1262_get_rssi_inst
+#define mc_radio_is_receiving   sx1262_is_receiving
+#define mc_radio_channel_active sx1262_channel_active
+#define mc_radio_agc_reset      sx1262_agc_reset
+#define mc_radio_sleep          sx1262_sleep
+#endif
+
 #endif /* MC_RADIO_H */

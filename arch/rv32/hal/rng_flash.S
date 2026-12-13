@@ -125,6 +125,7 @@ g_esp_ota_vt:
     .word 0                         /* format_type = 0 (ESP32) */
     .word OTA_ESP_CHIP_ESP32C6      /* chip_id = 0x000D */
     .word 0                         /* load_addr = 0 */
+    .word .Lesp_lbl_ver             /* fw_ver */
 
 #ifndef MCFW_VERSION_STR
 #define MCFW_VERSION_STR "1"
@@ -133,6 +134,7 @@ g_esp_ota_vt:
     .ascii "ommesh-fw "
     .ascii MCFW_VERSION_STR
 .Lesp_lbl_ver_end:
+    .byte 0
 .equ ESP_LBL_VER_LEN, (.Lesp_lbl_ver_end - .Lesp_lbl_ver)
 
 /* ============================================================================
@@ -202,6 +204,25 @@ hal_read_batt_mv:
     li      a0, 0
     ret
 .size hal_read_batt_mv, .-hal_read_batt_mv
+
+.section .text.hal_batt_ema_reset, "ax", @progbits
+.balign 4
+.globl hal_batt_ema_reset
+.type hal_batt_ema_reset, @function
+hal_batt_ema_reset:
+    ret
+.size hal_batt_ema_reset, .-hal_batt_ema_reset
+
+.section .text.hal_is_sim, "ax", @progbits
+.balign 4
+.globl hal_is_sim
+.type hal_is_sim, @function
+hal_is_sim:
+    la      t0, g_esp_sim_flash_ptr
+    lw      a0, 0(t0)
+    snez    a0, a0
+    ret
+.size hal_is_sim, .-hal_is_sim
 
 /* ----------------------------------------------------------------------------
  * i32 hal_read_temp_dC(void)

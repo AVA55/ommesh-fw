@@ -120,8 +120,19 @@ hal_serial_read_byte:
  * u32 hal_usb_host_active(void) -> 1 if USB host SOF seen within last 3000 ms
  *   Reads USB_DEVICE.FRAM_NUM (0x6000F024) & 0x7FF and updates g_ps_state.
  * ---------------------------------------------------------------------------- */
+.section .text.hal_serial_poll, "ax", @progbits
+.balign 4
+.globl hal_serial_poll
+.type hal_serial_poll, @function
+hal_serial_poll:
+    ret
+.size hal_serial_poll, .-hal_serial_poll
+
 .section .text.hal_usb_host_active, "ax", @progbits
 .balign 4
+.globl hal_is_ext_powered
+.type hal_is_ext_powered, @function
+hal_is_ext_powered:
 .globl hal_usb_host_active
 .type hal_usb_host_active, @function
 hal_usb_host_active:

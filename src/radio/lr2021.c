@@ -4,7 +4,10 @@
  * ============================================================================ */
 #include "mc_radio.h"
 
-extern u32 hal_millis(void) __attribute__((weak));
+extern void hal_ble_poll(u32 now_ms) __attribute__((weak));
+extern u32  hal_millis(void)         __attribute__((weak));
+extern void hal_wdt_feed(void)       __attribute__((weak));
+extern u32  hal_radio_irq(void)      __attribute__((weak));
 
 #define LR_IRQ_PREAMBLE_DET    (1u << 5)
 #define LR_IRQ_HEADER_VALID    (1u << 6)
@@ -338,19 +341,41 @@ u32 lr2021_tx(const u8 *buf, u32 len) {
     if (tx_to_ms > 240000u) tx_to_ms = 240000u;
     u8 z3[3] = { 0u, 0u, 0u };
     if ((err = lr_write(LR2021_CMD_SET_TX, z3, 3u)) != 0u) return err;
-    u32 (*millis)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
+    void (*wdt)(void)    = (void (*)(void))mc_weak_ptr(hal_wdt_feed);
+    void (*ble)(u32)     = (void (*)(u32))mc_weak_ptr(hal_ble_poll);
+    u32  (*millis)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
+    u32  (*irq_fn)(void) = (u32 (*)(void))mc_weak_ptr(hal_radio_irq);
     u32 start_ms = millis ? millis() : 0u;
     if ((err = lr_wait_busy(50u)) != 0u) return err;
 
     u32 irq = 0u;
     u32 guard_ms = tx_to_ms + 100u;
-    /* IRQ polling can itself wait on BUSY. Use elapsed time on boards;
-     * keep a bounded fallback when the clock is missing or stalled. */
+    u32 t_tick   = start_ms;
+    u32 t_spi    = start_ms;
+    /* IRQ polling can itself wait on BUSY. Use elapsed time on boards, feed WDT
+     * and service BLE once per ms, and poll DIO11 tightly when available. */
     for (u32 i = 0u; i < 300000u; i++) {
-        irq = lr_irq_status();
-        if (irq & (LR_IRQ_TX_DONE | LR_IRQ_TIMEOUT)) break;
-        if ((millis ? (u32)(millis() - start_ms) : i) >= guard_ms) break;
-        hal_delay_ms(1u);
+        u32 now = millis ? millis() : i;
+        u32 do_spi = (!irq_fn || irq_fn() != 0u || !millis || (u32)(now - t_spi) >= 8u);
+        if (do_spi) {
+            t_spi = now;
+            irq = lr_irq_status();
+            if (irq & (LR_IRQ_TX_DONE | LR_IRQ_TIMEOUT)) break;
+            if (millis) now = millis();
+        }
+        if ((millis ? (u32)(now - start_ms) : i) >= guard_ms) break;
+        if (millis) {
+            if (now != t_tick) {
+                t_tick = now;
+                if (wdt) wdt();
+                if (ble) ble(now);
+            }
+            if (!irq_fn) hal_delay_ms(1u);
+        } else {
+            if (wdt) wdt();
+            if (ble) ble(0u);
+            hal_delay_ms(1u);
+        }
     }
 
     lr_clear_irq(0xFFFFFFFFu);
@@ -393,8 +418,14 @@ i32 lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi) {
         return -1;
     }
     u32 pkt_len = ((u32)len2[0] << 8) | len2[1];
-    if (pkt_len > 255u) pkt_len = 255u;
-    if (pkt_len > max_len) pkt_len = max_len;
+    if (pkt_len == 0u) {
+        lr2021_set_rx();
+        return 0;
+    }
+    if (pkt_len > 255u || pkt_len > max_len) {
+        lr2021_set_rx();
+        return -2;
+    }
 
     if (lr_wait_busy(50u) != 0u) {
         lr2021_set_rx();

@@ -569,6 +569,9 @@ hal_cpu_restore_clock:
  * ---------------------------------------------------------------------------- */
     .section .text.hal_idle_sleep_ms, "ax", @progbits
     .align 4
+    .global hal_idle_yield_ms
+    .type hal_idle_yield_ms, @function
+hal_idle_yield_ms:
     .global hal_idle_sleep_ms
     .type hal_idle_sleep_ms, @function
 hal_idle_sleep_ms:

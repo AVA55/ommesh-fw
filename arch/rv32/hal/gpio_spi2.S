@@ -24,7 +24,9 @@
 .equ GPIO_OUT_W1TS,             0x08
 .equ GPIO_OUT_W1TC,             0x0C
 .equ GPIO_ENABLE_W1TS,          0x24
+.equ GPIO_ENABLE_W1TC,          0x28
 .equ GPIO_IN,                   0x3C
+.weak g_esp_sim_flash_ptr
 .equ GPIO_FUNC_IN_SEL_BASE,     0x154
 .equ GPIO_FUNC_OUT_SEL_BASE,    0x554
 
@@ -350,3 +352,134 @@ hal_led_set:
     sw      t1, GPIO_OUT_W1TS(t0)
     ret
 .size hal_led_set, .-hal_led_set
+
+/* ----------------------------------------------------------------------------
+ * Generic GPIO, Button & Headless Display HAL (P1 uniform contract)
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_gpio_write, "ax", @progbits
+.balign 4
+.globl hal_gpio_write
+.type hal_gpio_write, @function
+hal_gpio_write:
+    li      t2, 31
+    bgeu    a0, t2, 2f
+    li      t0, GPIO_BASE
+    li      t1, 1
+    sll     t1, t1, a0
+    beqz    a1, 1f
+    sw      t1, GPIO_OUT_W1TS(t0)
+    ret
+1:  sw      t1, GPIO_OUT_W1TC(t0)
+2:  ret
+.size hal_gpio_write, .-hal_gpio_write
+
+.section .text.hal_gpio_read, "ax", @progbits
+.balign 4
+.globl hal_gpio_read
+.type hal_gpio_read, @function
+hal_gpio_read:
+    li      t2, 31
+    bgeu    a0, t2, 1f
+    li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    srl     t1, t1, a0
+    andi    a0, t1, 1
+    ret
+1:  li      a0, 0
+    ret
+.size hal_gpio_read, .-hal_gpio_read
+
+.section .text.hal_gpio_cfg_out, "ax", @progbits
+.balign 4
+.globl hal_gpio_cfg_out
+.type hal_gpio_cfg_out, @function
+hal_gpio_cfg_out:
+    li      t2, 31
+    bgeu    a0, t2, 2f
+    li      t0, GPIO_BASE
+    li      t1, 1
+    sll     t1, t1, a0
+    beqz    a1, 1f
+    sw      t1, GPIO_OUT_W1TS(t0)
+    j       3f
+1:  sw      t1, GPIO_OUT_W1TC(t0)
+3:  slli    t3, a0, 2
+    li      t4, IO_MUX_BASE + IO_MUX_GPIO_OFF
+    add     t4, t4, t3
+    li      t2, IOMUX_OUT_VAL
+    sw      t2, 0(t4)
+    li      t4, GPIO_BASE + GPIO_FUNC_OUT_SEL_BASE
+    add     t4, t4, t3
+    li      t2, SIG_GPIO_OUT
+    sw      t2, 0(t4)
+    sw      t1, GPIO_ENABLE_W1TS(t0)
+2:  ret
+.size hal_gpio_cfg_out, .-hal_gpio_cfg_out
+
+.section .text.hal_gpio_cfg_in, "ax", @progbits
+.balign 4
+.globl hal_gpio_cfg_in
+.type hal_gpio_cfg_in, @function
+hal_gpio_cfg_in:
+    li      t2, 31
+    bgeu    a0, t2, 4f
+    li      t2, IOMUX_IN_VAL
+    li      t3, 1
+    beq     a1, t3, 1f
+    li      t3, 3
+    beq     a1, t3, 2f
+    j       3f
+1:  li      t2, IOMUX_IN_PD_VAL
+    j       3f
+2:  li      t2, IOMUX_IN_PU_VAL
+3:  slli    t3, a0, 2
+    li      t4, IO_MUX_BASE + IO_MUX_GPIO_OFF
+    add     t4, t4, t3
+    sw      t2, 0(t4)
+    li      t0, GPIO_BASE
+    li      t1, 1
+    sll     t1, t1, a0
+    sw      t1, GPIO_ENABLE_W1TC(t0)
+4:  ret
+.size hal_gpio_cfg_in, .-hal_gpio_cfg_in
+
+.section .text.hal_btn_read, "ax", @progbits
+.balign 4
+.globl hal_btn_read
+.type hal_btn_read, @function
+hal_btn_read:
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, 2f
+1:  li      t0, GPIO_BASE
+    lw      a0, GPIO_IN(t0)
+    srli    a0, a0, PIN_BOOT
+    andi    a0, a0, 1
+    xori    a0, a0, 1
+    ret
+2:  li      a0, 0
+    ret
+.size hal_btn_read, .-hal_btn_read
+
+/* Headless display no-op stubs (XIAO ESP32-C6 has no display) */
+.section .text.hal_display_stubs, "ax", @progbits
+.balign 4
+.globl hal_display_init
+.type hal_display_init, @function
+hal_display_init:
+.globl hal_display_blit_1bit
+.type hal_display_blit_1bit, @function
+hal_display_blit_1bit:
+.globl hal_display_off
+.type hal_display_off, @function
+hal_display_off:
+    ret
+
+.balign 4
+.globl hal_display_poll
+.type hal_display_poll, @function
+hal_display_poll:
+    li      a0, 0
+    ret
+.size hal_display_poll, .-hal_display_poll

@@ -225,6 +225,10 @@ _twim_wait_done:
  * ---------------------------------------------------------------------------- */
     .section .text.hal_twim_init, "ax", %progbits
     .balign 4
+    .global hal_i2c_init
+    .type hal_i2c_init, %function
+    .thumb_func
+hal_i2c_init:
     .global hal_twim_init
     .type hal_twim_init, %function
     .thumb_func
@@ -299,6 +303,10 @@ hal_twim_init:
 /* u32 hal_twim_write(u32 addr7, const u8 *buf, u32 len) -> 0=ok, 1=err */
     .section .text.hal_twim_write, "ax", %progbits
     .balign 4
+    .global hal_i2c_write
+    .type hal_i2c_write, %function
+    .thumb_func
+hal_i2c_write:
     .global hal_twim_write
     .type hal_twim_write, %function
     .thumb_func
@@ -351,6 +359,10 @@ hal_twim_write:
 /* u32 hal_twim_read(u32 addr7, u8 *rx_buf, u32 rx_len) -> 0=ok, 1=err */
     .section .text.hal_twim_read, "ax", %progbits
     .balign 4
+    .global hal_i2c_read
+    .type hal_i2c_read, %function
+    .thumb_func
+hal_i2c_read:
     .global hal_twim_read
     .type hal_twim_read, %function
     .thumb_func
@@ -404,6 +416,10 @@ hal_twim_read:
  *                         u8 *rx=r3, [sp+0]=rx_len) -> 0=ok, 1=err */
     .section .text.hal_twim_write_read, "ax", %progbits
     .balign 4
+    .global hal_i2c_write_read
+    .type hal_i2c_write_read, %function
+    .thumb_func
+hal_i2c_write_read:
     .global hal_twim_write_read
     .type hal_twim_write_read, %function
     .thumb_func
@@ -474,6 +490,10 @@ hal_twim_write_read:
 /* u32 hal_twim_probe(u32 addr7=r0) -> 0=ACK, 1=ANACK (absent), 2=stuck/timeout */
     .section .text.hal_twim_probe, "ax", %progbits
     .balign 4
+    .global hal_i2c_probe
+    .type hal_i2c_probe, %function
+    .thumb_func
+hal_i2c_probe:
     .global hal_twim_probe
     .type hal_twim_probe, %function
     .thumb_func

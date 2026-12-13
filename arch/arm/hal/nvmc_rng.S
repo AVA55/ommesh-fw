@@ -192,6 +192,7 @@ hal_flash_read:
     subs    r2, r2, #1
     bne     1b
 2:
+    movs    r0, #0
     bx      lr
 .Lfr_oob:
     movs    r3, #0xFF
@@ -199,9 +200,14 @@ hal_flash_read:
     strb    r3, [r1], #1
     subs    r2, r2, #1
     bne     3b
+    movs    r0, #0
     bx      lr
 
-/* void hal_flash_erase_page(u32 page_addr) */
+/* u32 hal_flash_erase_page / hal_flash_erase_sector(u32 page_addr) -> 0=ok */
+    .global hal_flash_erase_sector
+    .type hal_flash_erase_sector, %function
+    .thumb_func
+hal_flash_erase_sector:
     .global hal_flash_erase_page
     .type hal_flash_erase_page, %function
     .thumb_func
@@ -218,6 +224,7 @@ hal_flash_erase_page:
     beq     1f
     mov     r0, r4
     bl      sd_flash_erase_sync
+    movs    r0, #0
     pop     {r4-r5, pc}
 1:
     ldr     r5, =NRF_NVMC_BASE
@@ -230,6 +237,7 @@ hal_flash_erase_page:
     movs    r0, #0                  /* REN = Read-Only */
     str     r0, [r5, #NVMC_CONFIG]
     bl      _nvmc_wait_ready
+    movs    r0, #0
     pop     {r4-r5, pc}
 
 /* void hal_flash_write(u32 addr, const u8 *src, u32 len) (4-byte aligned words) */
@@ -255,6 +263,7 @@ hal_flash_write:
     mov     r1, r5
     mov     r2, r6
     bl      sd_flash_write_sync
+    movs    r0, #0
     pop     {r4-r7, pc}
 3:
     ldr     r7, =NRF_NVMC_BASE
@@ -272,7 +281,26 @@ hal_flash_write:
     str     r0, [r7, #NVMC_CONFIG]
     bl      _nvmc_wait_ready
 2:
+    movs    r0, #0
     pop     {r4-r7, pc}
+
+/* u32 hal_is_sim(void) -> 1 if g_nrf_sim_flash_ptr != 0, else 0 */
+    .weak g_nrf_sim_flash_ptr
+    .section .text.hal_is_sim, "ax", %progbits
+    .global hal_is_sim
+    .type hal_is_sim, %function
+    .thumb_func
+hal_is_sim:
+    ldr     r0, =g_nrf_sim_flash_ptr
+    cmp     r0, #0
+    beq     1f
+    ldr     r0, [r0]
+    cmp     r0, #0
+    it      ne
+    movne   r0, #1
+1:  bx      lr
+    .size hal_is_sim, . - hal_is_sim
+    .text
 
 
 /* ----------------------------------------------------------------------------

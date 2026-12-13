@@ -286,6 +286,26 @@ hal_wdt_arm_20s:
     bx      lr
     .size hal_wdt_arm_20s, . - hal_wdt_arm_20s
 
+/* void hal_wdt_disable(void) — no-op on nRF52840 (WDT cannot be stopped once armed) */
+    .section .text.hal_wdt_disable, "ax", %progbits
+    .global hal_wdt_disable
+    .type hal_wdt_disable, %function
+    .thumb_func
+hal_wdt_disable:
+    bx      lr
+    .size hal_wdt_disable, . - hal_wdt_disable
+
+/* u32 hal_woke_from_low_batt(void) — ARM System ON WFE returns directly (always 0) */
+    .section .text.hal_woke_from_low_batt, "ax", %progbits
+    .global hal_woke_from_low_batt
+    .type hal_woke_from_low_batt, %function
+    .thumb_func
+hal_woke_from_low_batt:
+    movs    r0, #0
+    bx      lr
+    .size hal_woke_from_low_batt, . - hal_woke_from_low_batt
+    .text
+
 
 /* ----------------------------------------------------------------------------
  * void hal_sleep_wfe()
@@ -319,6 +339,14 @@ hal_sleep_wfe:
  *   - Re-arms default 10ms RTC1->CC0 on exit so normal hal_sleep_wfe never stalls
  *   - Returns elapsed ms slept
  * ---------------------------------------------------------------------------- */
+    .global hal_idle_sleep_ms
+    .type hal_idle_sleep_ms, %function
+    .thumb_func
+hal_idle_sleep_ms:
+    .global hal_idle_yield_ms
+    .type hal_idle_yield_ms, %function
+    .thumb_func
+hal_idle_yield_ms:
     .global hal_sleep_wfe_ms
     .type hal_sleep_wfe_ms, %function
     .thumb_func

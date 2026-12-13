@@ -56,6 +56,10 @@ _ble_rxq_push:
 /* u32 sd_ble_recv_frame(u8 *out_buf=r0, u32 max_len=r1) -> u32 len (0 if empty) */
     .section .text.sd_ble_recv_frame, "ax", %progbits
     .balign 4
+    .global hal_ble_recv_frame
+    .type hal_ble_recv_frame, %function
+    .thumb_func
+hal_ble_recv_frame:
     .global sd_ble_recv_frame
     .type sd_ble_recv_frame, %function
     .thumb_func
@@ -172,6 +176,10 @@ _ble_txq_drain:
 /* u32 sd_ble_send_frame(const u8 *buf=r0, u32 len=r1) -> 1=queued, 0=dropped */
     .section .text.sd_ble_send_frame, "ax", %progbits
     .balign 4
+    .global hal_ble_send_frame
+    .type hal_ble_send_frame, %function
+    .thumb_func
+hal_ble_send_frame:
     .global sd_ble_send_frame
     .type sd_ble_send_frame, %function
     .thumb_func
@@ -223,6 +231,10 @@ sd_ble_send_frame:
 /* u32 sd_ble_tx_has_room() -> 1 if TX queue has room (or BLE disconnected), 0 if full */
     .section .text.sd_ble_tx_has_room, "ax", %progbits
     .balign 4
+    .global hal_ble_tx_has_room
+    .type hal_ble_tx_has_room, %function
+    .thumb_func
+hal_ble_tx_has_room:
     .global sd_ble_tx_has_room
     .type sd_ble_tx_has_room, %function
     .thumb_func
@@ -245,6 +257,10 @@ sd_ble_tx_has_room:
 /* u32 sd_ble_is_connected() -> 0 or 1 */
     .section .text.sd_ble_is_connected, "ax", %progbits
     .balign 4
+    .global hal_ble_is_connected
+    .type hal_ble_is_connected, %function
+    .thumb_func
+hal_ble_is_connected:
     .global sd_ble_is_connected
     .type sd_ble_is_connected, %function
     .thumb_func
@@ -258,6 +274,10 @@ sd_ble_is_connected:
 /* u32 sd_ble_take_bonds_dirty(const u8 **out_ptr=r0) -> byte_len (0 if clean) */
     .section .text.sd_ble_take_bonds_dirty, "ax", %progbits
     .balign 4
+    .global hal_ble_take_bonds_dirty
+    .type hal_ble_take_bonds_dirty, %function
+    .thumb_func
+hal_ble_take_bonds_dirty:
     .global sd_ble_take_bonds_dirty
     .type sd_ble_take_bonds_dirty, %function
     .thumb_func
@@ -283,6 +303,10 @@ sd_ble_take_bonds_dirty:
 /* void sd_ble_poll(u32 now_ms=r0) — drains SoC events, BLE events, and TX notifications */
     .section .text.sd_ble_poll, "ax", %progbits
     .balign 4
+    .global hal_ble_poll
+    .type hal_ble_poll, %function
+    .thumb_func
+hal_ble_poll:
     .global sd_ble_poll
     .type sd_ble_poll, %function
     .thumb_func

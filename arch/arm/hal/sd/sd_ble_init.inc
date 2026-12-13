@@ -403,6 +403,10 @@ _sd_bond_match_peer:
 /* void sd_ble_set_pin(u32 pin) — 0 = random screen passkey; 1..999999 = fixed PIN */
     .section .text.sd_ble_set_pin, "ax", %progbits
     .balign 4
+    .global hal_ble_set_pin
+    .type hal_ble_set_pin, %function
+    .thumb_func
+hal_ble_set_pin:
     .global sd_ble_set_pin
     .type sd_ble_set_pin, %function
     .thumb_func
@@ -460,6 +464,10 @@ sd_ble_set_pin:
 /* void sd_ble_update_name(const char *node_name, u32 is_ota) */
     .section .text.sd_ble_update_name, "ax", %progbits
     .balign 4
+    .global hal_ble_update_name
+    .type hal_ble_update_name, %function
+    .thumb_func
+hal_ble_update_name:
     .global sd_ble_update_name
     .type sd_ble_update_name, %function
     .thumb_func
@@ -496,6 +504,10 @@ sd_ble_update_name:
  * Returns 1 if BLE started and advertising, 0 if SoftDevice absent/skipped. */
     .section .text.sd_ble_start, "ax", %progbits
     .balign 4
+    .global hal_ble_start
+    .type hal_ble_start, %function
+    .thumb_func
+hal_ble_start:
     .global sd_ble_start
     .type sd_ble_start, %function
     .thumb_func
@@ -778,6 +790,10 @@ sd_ble_init_hook:
 /* void sd_ble_stop() — disconnects active link and stops SoftDevice */
     .section .text.sd_ble_stop, "ax", %progbits
     .balign 4
+    .global hal_ble_stop
+    .type hal_ble_stop, %function
+    .thumb_func
+hal_ble_stop:
     .global sd_ble_stop
     .type sd_ble_stop, %function
     .thumb_func

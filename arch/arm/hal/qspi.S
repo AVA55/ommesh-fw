@@ -247,9 +247,11 @@ hal_qspi_read:
     b       .Lqr_loop
 
 .Lqr_done:
+    movs    r0, #0
     add     sp, sp, #68
     pop     {r4-r9, pc}
 .Lqr_ret0:
+    movs    r0, #0
     bx      lr
     .size hal_qspi_read, . - hal_qspi_read
 
@@ -322,9 +324,11 @@ hal_qspi_write:
     b       .Lqw_loop
 
 .Lqw_done:
+    movs    r0, #0
     add     sp, sp, #64
     pop     {r4-r8, pc}
 .Lqw_ret0:
+    movs    r0, #0
     bx      lr
     .size hal_qspi_write, . - hal_qspi_write
 
@@ -362,5 +366,6 @@ hal_qspi_erase_sector:
     bne     1b
 
 .Lqe_done:
+    movs    r0, #0
     pop     {r4-r5, pc}
     .size hal_qspi_erase_sector, . - hal_qspi_erase_sector

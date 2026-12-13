@@ -943,6 +943,21 @@ hal_batt_ema_reset:
     retw.n
     .size hal_batt_ema_reset, .-hal_batt_ema_reset
 
+    .section .text.hal_is_sim, "ax", @progbits
+    .align 4
+    .literal_position
+    .global hal_is_sim
+    .type hal_is_sim, @function
+hal_is_sim:
+    entry   sp, 16
+    movi    a4, g_esp_sim_flash_ptr
+    l32i    a4, a4, 0
+    movi    a2, 0
+    beqz    a4, 1f
+    movi    a2, 1
+1:  retw.n
+    .size hal_is_sim, .-hal_is_sim
+
     .text
 
 /* ----------------------------------------------------------------------------

@@ -901,6 +901,10 @@ hal_serial_init:
     .size hal_serial_init, . - hal_serial_init
 
 
+    .global hal_serial_poll
+    .type hal_serial_poll, %function
+    .thumb_func
+hal_serial_poll:
     .global hal_usbd_poll
     .type hal_usbd_poll, %function
     .thumb_func
@@ -957,6 +961,33 @@ hal_usbd_poll:
 3:
     pop     {r4, pc}
     .size hal_usbd_poll, . - hal_usbd_poll
+
+/* u32 hal_usb_host_active(void) -> 1 if USB CDC-ACM host enumerated, else 0 */
+    .section .text.hal_usb_host_active, "ax", %progbits
+    .global hal_usb_host_active
+    .type hal_usb_host_active, %function
+    .thumb_func
+hal_usb_host_active:
+    ldr     r0, =usbd_configured
+    ldr     r0, [r0]
+    cmp     r0, #0
+    it      ne
+    movne   r0, #1
+    bx      lr
+    .size hal_usb_host_active, . - hal_usb_host_active
+
+/* u32 hal_is_ext_powered(void) -> 1 if VBUS 5V present, else 0 */
+    .section .text.hal_is_ext_powered, "ax", %progbits
+    .global hal_is_ext_powered
+    .type hal_is_ext_powered, %function
+    .thumb_func
+hal_is_ext_powered:
+    push    {lr}
+    bl      sd_usbregstatus_get
+    ands    r0, r0, #1
+    pop     {pc}
+    .size hal_is_ext_powered, . - hal_is_ext_powered
+    .text
 
 
 /* ----------------------------------------------------------------------------

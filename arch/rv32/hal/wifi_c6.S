@@ -1692,3 +1692,14 @@ hal_wifi_diag:
     sw      t1, 20(a0)
     ret
     .size hal_wifi_diag, .-hal_wifi_diag
+
+    .section .text.hal_wifi_rf_sleep, "ax", @progbits
+    .balign 4
+    .globl hal_wifi_rf_sleep
+    .type hal_wifi_rf_sleep, @function
+hal_wifi_rf_sleep:
+    .globl hal_wifi_rf_wake
+    .type hal_wifi_rf_wake, @function
+hal_wifi_rf_wake:
+    ret
+    .size hal_wifi_rf_sleep, .-hal_wifi_rf_sleep

@@ -195,6 +195,26 @@ hal_led_set:
     bl      hal_gpio_write
     pop     {r4, pc}
 
+/* u32 hal_btn_read(void) -> 1 if active-LOW button pressed, 0 otherwise */
+    .section .text.hal_btn_read, "ax", %progbits
+    .global hal_btn_read
+    .type hal_btn_read, %function
+    .thumb_func
+hal_btn_read:
+    push    {lr}
+    ldr     r0, =board_config
+    ldrb    r0, [r0, #BCFG_BTN_PIN]
+    cmp     r0, #0xFF
+    beq     1f
+    bl      hal_gpio_read
+    eor     r0, r0, #1
+    ands    r0, r0, #1
+    pop     {pc}
+1:  movs    r0, #0
+    pop     {pc}
+    .size hal_btn_read, . - hal_btn_read
+    .text
+
 
 /* ----------------------------------------------------------------------------
  * void hal_radio_gpio_spi_init()

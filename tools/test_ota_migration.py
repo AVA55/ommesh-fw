@@ -745,6 +745,8 @@ def run_app_main_in_qemu(
         if "/hal/" in f"/{rel}":
             if arch in ("rv32", "xtensa") and p.name == "rng_flash.o":
                 base_objs.append(p)
+            elif arch == "arm" and p.name == "ota_sram.o":
+                base_objs.append(p)
             continue
         base_objs.append(p)
 

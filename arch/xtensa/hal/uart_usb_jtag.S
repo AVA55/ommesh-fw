@@ -224,8 +224,20 @@ hal_dbg_ch:
  *   On native USB-Serial/JTAG boards (Heltec V4, T3-S3), tracks SOF counter
  *   changes in USB_SERIAL_JTAG_FRAM_NUM (0x60038024) within 3000 ms window.
  * ---------------------------------------------------------------------------- */
+    .section .text.hal_serial_poll, "ax", @progbits
+    .align 4
+    .global hal_serial_poll
+    .type hal_serial_poll, @function
+hal_serial_poll:
+    entry   sp, 16
+    retw.n
+    .size hal_serial_poll, .-hal_serial_poll
+
     .section .text.hal_usb_host_active, "ax", @progbits
     .align 4
+    .global hal_is_ext_powered
+    .type hal_is_ext_powered, @function
+hal_is_ext_powered:
     .global hal_usb_host_active
     .type hal_usb_host_active, @function
 hal_usb_host_active:

@@ -18,6 +18,9 @@
 .equ TIMG0_BASE,                0x60008000
 .equ TIMG1_BASE,                0x60009000
 .equ TIMG_WDT_CONFIG0,          0x48
+.equ TIMG_WDT_CONFIG1,          0x4C
+.equ TIMG_WDT_CONFIG2,          0x50
+.equ TIMG_WDT_FEED,             0x60
 .equ TIMG_WDT_WPROTECT,         0x64
 
 .equ WDT_WKEY,                  0x50D83AA1
@@ -27,6 +30,7 @@
 .weak g_c6_wifi_up
 
 .equ PCR_BASE,                  0x60096000
+.equ PCR_TIMG0_WDT_CLK_CONF,    0x20
 .equ PCR_SYSTIMER_CONF,         0x54
 .equ PCR_INTMTX_CONF,           0x90
 .equ PCR_SYSCLK_CONF,           0x110
@@ -113,6 +117,72 @@ hal_wdt_disable:
 
     ret
 .size hal_wdt_disable, .-hal_wdt_disable
+
+/* ----------------------------------------------------------------------------
+ * void hal_wdt_arm_20s(void) / void hal_wdt_feed(void)
+ *   Arms ESP32-C6 TIMG0 WDT for 20s system-reset safety net on 40 MHz XTAL
+ *   (prescaler = 20000 -> 2 kHz, stage0 = 40000 ticks = 20s).
+ *   No-op under QEMU simulation (g_esp_sim_flash_ptr != 0).
+ * ---------------------------------------------------------------------------- */
+.section .text.hal_wdt_arm_20s, "ax", @progbits
+.balign 4
+.globl hal_wdt_arm_20s
+.type hal_wdt_arm_20s, @function
+hal_wdt_arm_20s:
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Lwa_ret
+1:
+    /* Select 40 MHz XTAL clock for TIMG0 WDT (CLK_EN=bit22, CLK_SEL=0) */
+    li      t0, PCR_BASE
+    li      t1, (1 << 22)
+    sw      t1, PCR_TIMG0_WDT_CLK_CONF(t0)
+
+    li      t0, TIMG0_BASE
+    li      t1, WDT_WKEY
+    sw      t1, TIMG_WDT_WPROTECT(t0)
+    li      t2, 0x4E200001              /* prescaler=20000 (2 kHz) | DIVCNT_RST */
+    sw      t2, TIMG_WDT_CONFIG1(t0)
+    li      t2, 40000                   /* 20 seconds at 2 kHz */
+    sw      t2, TIMG_WDT_CONFIG2(t0)
+    li      t2, 0xE05FA000              /* EN | STG0=sys_reset | CONF_UPDATE_EN | RST_LEN=7 | PROCPU */
+    sw      t2, TIMG_WDT_CONFIG0(t0)
+    li      t2, 1
+    sw      t2, TIMG_WDT_FEED(t0)
+    sw      zero, TIMG_WDT_WPROTECT(t0)
+.Lwa_ret:
+    ret
+.size hal_wdt_arm_20s, .-hal_wdt_arm_20s
+
+.section .text.hal_wdt_feed, "ax", @progbits
+.balign 4
+.globl hal_wdt_feed
+.type hal_wdt_feed, @function
+hal_wdt_feed:
+    la      t0, g_esp_sim_flash_ptr
+    beqz    t0, 1f
+    lw      t0, 0(t0)
+    bnez    t0, .Lwf_ret
+1:
+    li      t0, TIMG0_BASE
+    li      t1, WDT_WKEY
+    sw      t1, TIMG_WDT_WPROTECT(t0)
+    li      t2, 1
+    sw      t2, TIMG_WDT_FEED(t0)
+    sw      zero, TIMG_WDT_WPROTECT(t0)
+.Lwf_ret:
+    ret
+.size hal_wdt_feed, .-hal_wdt_feed
+
+.section .text.hal_woke_from_low_batt, "ax", @progbits
+.balign 4
+.globl hal_woke_from_low_batt
+.type hal_woke_from_low_batt, @function
+hal_woke_from_low_batt:
+    li      a0, 0
+    ret
+.size hal_woke_from_low_batt, .-hal_woke_from_low_batt
 
 /* ----------------------------------------------------------------------------
  * void hal_systimer_init()
@@ -412,6 +482,9 @@ hal_cpu_set_pll160:
  * ---------------------------------------------------------------------------- */
 .section .text.hal_idle_sleep_ms, "ax", @progbits
 .balign 4
+.globl hal_idle_yield_ms
+.type hal_idle_yield_ms, @function
+hal_idle_yield_ms:
 .globl hal_idle_sleep_ms
 .type hal_idle_sleep_ms, @function
 hal_idle_sleep_ms:
