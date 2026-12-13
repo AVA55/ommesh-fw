@@ -7,11 +7,11 @@
 #include "mc_alerts.h"
 
 extern u32 mc_storage_save_pair_safe(const FlashOps *fl, u32 a, u32 b, const u8 *in, u32 len) __attribute__((weak));
-extern u32 mc_storage_log_append_stream(const void *fl_ptr, u32 start, u32 end,
+extern u32 mc_storage_log_append_stream(const FlashOps *fl, u32 start, u32 end,
                                         u32 len,
                                         void (*read_fn)(void *sctx, u32 offset, u8 *dst, u32 len),
                                         void *sctx) __attribute__((weak));
-extern i32 mc_storage_log_find_latest(const void *fl_ptr, u32 start, u32 end,
+extern i32 mc_storage_log_find_latest(const FlashOps *fl, u32 start, u32 end,
                                       u32 *out_data_addr) __attribute__((weak));
 extern u32  g_fem_lna_en __attribute__((weak));
 extern GpsCliCfg g_gps_cli_cfg __attribute__((weak));

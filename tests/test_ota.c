@@ -77,13 +77,8 @@ static u32 g_wdt_feeds = 0u;
 void hal_wdt_feed(void) { g_wdt_feeds++; }
 
 static ALIGN4 u8 g_fwcache_ram[8192];
-#if defined(ARCH_XTENSA)
-#define TFL_OK  1
-#define TFL_ERR 0
-#else
 #define TFL_OK  0
 #define TFL_ERR -1
-#endif
 static i32 tfl_read(void *ctx, u32 addr, u8 *buf, u32 len) {
     (void)ctx;
     if (addr + len > sizeof(g_fwcache_ram)) return TFL_ERR;

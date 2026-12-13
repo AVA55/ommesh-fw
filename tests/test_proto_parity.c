@@ -2273,13 +2273,8 @@ static ALIGN4 u8 t16_fwcache[8192];
 static ALIGN4 u8 t16_running[128];
 static u32       t16_activated_sz;
 
-#if defined(ARCH_XTENSA)
-#define T16_FL_OK  1
-#define T16_FL_ERR 0
-#else
 #define T16_FL_OK  0
 #define T16_FL_ERR -1
-#endif
 static i32 t16_fl_read(void *ctx, u32 addr, u8 *buf, u32 len) {
     (void)ctx;
     if (addr + len > sizeof(t16_fwcache)) return T16_FL_ERR;

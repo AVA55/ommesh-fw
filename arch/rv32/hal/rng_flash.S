@@ -690,7 +690,7 @@ hal_flash_erase_sector:
     ret
 .size hal_flash_erase_sector, .-hal_flash_erase_sector
 
-/* FlashOps wrappers (ctx=a0 ignored) */
+/* FlashOps wrappers (ctx=a0 ignored; canonical 0=ok, non-zero=err) */
 esp_fops_read:
     mv      a0, a1
     mv      a1, a2
@@ -702,8 +702,33 @@ esp_fops_write:
     mv      a2, a3
     j       hal_flash_write
 esp_fops_erase:
-    mv      a0, a1
-    j       hal_flash_erase_sector
+    /* a0=ctx (ignored), a1=addr, a2=len -> 0=ok, non-zero=err */
+    beqz    a2, .Lrvfoe_ok0
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    sw      s0, 8(sp)
+    sw      s1, 4(sp)
+    mv      s0, a1
+    add     s1, a1, a2
+.Lrvfoe_loop:
+    bgeu    s0, s1, .Lrvfoe_ok
+    mv      a0, s0
+    call    hal_flash_erase_sector
+    bnez    a0, .Lrvfoe_done
+    li      t0, 4096
+    add     s0, s0, t0
+    j       .Lrvfoe_loop
+.Lrvfoe_ok:
+    li      a0, 0
+.Lrvfoe_done:
+    lw      s1, 4(sp)
+    lw      s0, 8(sp)
+    lw      ra, 12(sp)
+    addi    sp, sp, 16
+    ret
+.Lrvfoe_ok0:
+    li      a0, 0
+    ret
 
 /* ============================================================================
  * ESP-IDF otadata CRC-32 (init = 0x00000000, poly = 0xEDB88320, xor = ~0)

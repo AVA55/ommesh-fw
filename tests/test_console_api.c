@@ -98,11 +98,7 @@ extern i32  mc_wifi_rt_get_init_err(void);
 extern u32  mc_wifi_rt_get_init_fails(void);
 extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap);
 extern void mc_ack_table_init(void *tbl);
-#if defined(ARCH_ARM)
-extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms);
-#else
 extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms, u8 *out_pub);
-#endif
 extern u8   g_comp_tx_pkt[];
 extern u8   g_comp_txq[];
 extern u32  mc_radio_airtime_ms(const void *cfg, u32 pkt_len);
@@ -148,11 +144,7 @@ extern u8   g_comp_hash_mode;
 extern u8   g_comp_fg_en;
 extern u8   g_cli_prefs[];
 
-#if defined(ARCH_RV32)
-extern u32  mc_room_cli(void *room, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
-#else
 extern u32  mc_room_cli(void *room, u32 now_sec, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
-#endif
 
 extern void mc_stats_reset(void *node);
 extern void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms);
@@ -335,11 +327,7 @@ static u32 rptr_cmd_remote(u32 sender_ts, const char *cmd) {
 
 static u32 room_cmd(const char *cmd) {
     memset(t_resp, 0, sizeof(t_resp));
-#if defined(ARCH_RV32)
-    u32 n = mc_room_cli(t_room, (const u8 *)cmd, (u32)strlen(cmd), t_resp, sizeof(t_resp) - 1u);
-#else
     u32 n = mc_room_cli(t_room, 1770000000u, (const u8 *)cmd, (u32)strlen(cmd), t_resp, sizeof(t_resp) - 1u);
-#endif
     t_resp[n] = 0;
     return n;
 }
@@ -1689,13 +1677,8 @@ static void test_sec16_companion_cli(void) {
 static ALIGN4 u8 g_con_flash[CON_SIM_FLASH_SIZE];
 static ALIGN4 u8 g_con_scratch[4096];
 
-#if defined(ARCH_XTENSA)
-#define CFL_OK  1u
-#define CFL_ERR 0u
-#else
 #define CFL_OK  0u
 #define CFL_ERR 1u
-#endif
 
 static u32 g_cfl_fail_writes = 0u;
 static u32 g_cfl_fail_wr_lo  = 0u;
@@ -1731,21 +1714,6 @@ static u32 cfl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
     for (u32 i = 0; i < len; i++) g_con_flash[addr + i] &= src[i];
     return CFL_OK;
 }
-#if defined(ARCH_RV32)
-static u32 cfl_erase(void *ctx, u32 addr) {
-    (void)ctx;
-    if ((addr & 4095u) || addr + 4096u > CON_SIM_FLASH_SIZE) return CFL_ERR;
-    memset(g_con_flash + addr, 0xFF, 4096u);
-    return CFL_OK;
-}
-typedef struct {
-    u32 (*read)(void *, u32, u8 *, u32);
-    u32 (*write)(void *, u32, const u8 *, u32);
-    u32 (*erase)(void *, u32);
-    void *ctx;
-} ConFlashOps;
-static const ConFlashOps k_con_fl = { cfl_read, cfl_write, cfl_erase, 0 };
-#else
 static u32 cfl_erase(void *ctx, u32 addr, u32 len) {
     (void)ctx;
     if ((addr & 4095u) || addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
@@ -1759,7 +1727,6 @@ typedef struct {
     void *ctx;
 } ConFlashOps;
 static const ConFlashOps k_con_fl = { cfl_read, cfl_write, cfl_erase, 0 };
-#endif
 
 static void test_sec17_persistence(void) {
     sec_begin("17. Flash Persistence Roundtrip");
@@ -3750,12 +3717,8 @@ static void test_sec23_issues_33_35(void) {
 
     /* Verify ACK table sent_ms was refreshed to actual TX time (t_tx1=7050, not enqueue t=1000) */
     u32 ack_sent_ms = 0u;
-#if defined(ARCH_ARM)
-    u32 ack_matched = mc_ack_table_match(0, ack_crc1, &ack_sent_ms);
-#else
     u8 ack_pub[32];
     u32 ack_matched = mc_ack_table_match(0, ack_crc1, &ack_sent_ms, ack_pub);
-#endif
     expect_cond("#33: ACK table sent_ms refreshed on actual TX (real radio RTT, not queue time)",
                 ack_matched == 1u && ack_sent_ms == t_tx1, "ack_sent_ms_refreshed");
 

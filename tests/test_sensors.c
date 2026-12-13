@@ -499,13 +499,8 @@ static void parse_lpp_strict(const u8 *buf, u32 len, LppSummary *s, int allow_ze
 #define SIM_FLASH_SIZE    (SIM_FLASH_SECTORS * 4096)
 static ALIGN4 u8 g_sim_flash[SIM_FLASH_SIZE];
 
-#if defined(ARCH_XTENSA)
-#define SFL_OK  1u
-#define SFL_ERR 0u
-#else
 #define SFL_OK  0u
 #define SFL_ERR 1u
-#endif
 
 static u32 sim_fl_read(void *ctx, u32 addr, u8 *dst, u32 len) {
     (void)ctx;
@@ -519,21 +514,6 @@ static u32 sim_fl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
     for (u32 i = 0; i < len; i++) g_sim_flash[addr + i] &= src[i];
     return SFL_OK;
 }
-#if defined(ARCH_RV32)
-static u32 sim_fl_erase(void *ctx, u32 addr) {
-    (void)ctx;
-    if ((addr & 4095u) || addr + 4096u > SIM_FLASH_SIZE) return SFL_ERR;
-    memset(g_sim_flash + addr, 0xFF, 4096);
-    return SFL_OK;
-}
-typedef struct {
-    u32 (*read)(void *, u32, u8 *, u32);
-    u32 (*write)(void *, u32, const u8 *, u32);
-    u32 (*erase)(void *, u32);
-    void *ctx;
-} SimFlashOps;
-static const SimFlashOps k_sim_fl = { sim_fl_read, sim_fl_write, sim_fl_erase, 0 };
-#else
 static u32 sim_fl_erase(void *ctx, u32 addr, u32 len) {
     (void)ctx;
     if ((addr & 4095u) || addr + len > SIM_FLASH_SIZE) return SFL_ERR;
@@ -545,11 +525,8 @@ typedef struct {
     u32 (*write)(void *, u32, const u8 *, u32);
     u32 (*erase)(void *, u32, u32);
     void *ctx;
-    u32 base;
-    u32 size;
 } SimFlashOps;
-static const SimFlashOps k_sim_fl = { sim_fl_read, sim_fl_write, sim_fl_erase, 0, 0, SIM_FLASH_SIZE };
-#endif
+static const SimFlashOps k_sim_fl = { sim_fl_read, sim_fl_write, sim_fl_erase, 0 };
 
 static ALIGN4 u8 g_node[NODE_STRUCT_SIZE];
 static ALIGN4 u8 g_scratch_4k[4096];

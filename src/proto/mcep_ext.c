@@ -34,86 +34,6 @@ __attribute__((weak)) u32  mc_ui_handle_screen_bin(const NodeState *node, const 
  * 1. 32-Slot Expected ACK Table (8 primary + 24 overflow)
  * ============================================================================ */
 
-#if defined(ARCH_RV32)
-typedef struct {
-    u32 ack;
-    u32 sent_ms;
-    u8  valid;
-    u8  _pad[3];
-    u8  pub32[32];
-} AckEntryRv32;
-
-typedef struct {
-    u32 primary_next;
-    u32 overflow_next;
-    AckEntryRv32 entries[COMP_ACK_SLOTS];
-} AckTableRv32;
-
-_Static_assert(sizeof(AckTableRv32) == 8 + 32 * 44, "AckTableRv32 size");
-AckTableRv32 g_rv32_default_ack_table;
-
-void mc_ack_table_init(void *tbl_ptr) {
-    AckTableRv32 *t = tbl_ptr ? (AckTableRv32 *)tbl_ptr : &g_rv32_default_ack_table;
-    memset(t, 0, sizeof(*t));
-}
-
-void mc_ack_table_add(void *tbl_ptr, u32 ack, u32 now_ms, const u8 *pub32) {
-    AckTableRv32 *t = tbl_ptr ? (AckTableRv32 *)tbl_ptr : &g_rv32_default_ack_table;
-    u32 pidx = t->primary_next & (ACK_PRIMARY_SLOTS - 1u);
-    AckEntryRv32 *slot = &t->entries[pidx];
-
-    if (slot->valid) {
-        u32 oidx = t->overflow_next;
-        if (oidx >= ACK_OVERFLOW_SLOTS) oidx = 0;
-        t->entries[ACK_PRIMARY_SLOTS + oidx] = *slot;
-        oidx++;
-        if (oidx >= ACK_OVERFLOW_SLOTS) oidx = 0;
-        t->overflow_next = oidx;
-    }
-
-    slot->ack = ack;
-    slot->sent_ms = now_ms;
-    slot->valid = 1;
-    if (pub32) memcpy(slot->pub32, pub32, 32);
-    else       memset(slot->pub32, 0, 32);
-
-    t->primary_next = (pidx + 1u) & (ACK_PRIMARY_SLOTS - 1u);
-}
-
-u32 mc_ack_table_touch(void *tbl_ptr, u32 ack, u32 now_ms) {
-    AckTableRv32 *t = tbl_ptr ? (AckTableRv32 *)tbl_ptr : &g_rv32_default_ack_table;
-    if (ack == 0u) return 0u;
-    for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
-        AckEntryRv32 *e = &t->entries[i];
-        if (e->valid && e->ack == ack) {
-            e->sent_ms = now_ms;
-            return 1u;
-        }
-    }
-    return 0u;
-}
-
-u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pub32) {
-    AckTableRv32 *t = tbl_ptr ? (AckTableRv32 *)tbl_ptr : &g_rv32_default_ack_table;
-    for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
-        AckEntryRv32 *e = &t->entries[i];
-        if (e->valid && e->ack == ack) {
-            e->valid = 0;
-            if (out_ms) *out_ms = e->sent_ms;
-            if (out_pub32) memcpy(out_pub32, e->pub32, 32);
-            return 1;
-        }
-    }
-    return 0;
-}
-
-u32 mc_ack_table_match_ex(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
-    u8 pub32[32];
-    if (mc_ack_table_match(tbl_ptr, ack, out_ms, pub32) != 1u) return 0u;
-    if (out_pfx6) memcpy(out_pfx6, pub32, 6u);
-    return 1u;
-}
-#else /* ARM & Xtensa: 16B entries, 520B table */
 typedef struct {
     u32 ack;
     u32 sent_ms;
@@ -172,39 +92,7 @@ u32 mc_ack_table_touch(void *tbl_ptr, u32 ack, u32 now_ms) {
     return 0u;
 }
 
-#if defined(ARCH_ARM)
 u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
-    (void)out_pfx6;
-    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcep_ack_table;
-    for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
-        AckEntrySmall *e = &t->entries[i];
-        if (e->used && e->ack == ack) {
-            e->used = 0;
-            if (out_ms) *out_ms = e->sent_ms;
-            return 1;
-        }
-    }
-    return 0;
-}
-#else /* ARCH_XTENSA */
-u32 mc_ack_table_match(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
-    AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcep_ack_table;
-    if (ack == 0) return 0;
-    for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
-        AckEntrySmall *e = &t->entries[i];
-        if (e->used && e->ack == ack) {
-            if (out_ms) *out_ms = e->sent_ms;
-            if (out_pfx6) memcpy(out_pfx6, e->prefix6, 6);
-            e->ack = 0;
-            e->used = 0;
-            return 1;
-        }
-    }
-    return 0;
-}
-#endif
-
-u32 mc_ack_table_match_ex(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
     AckTableSmall *t = tbl_ptr ? (AckTableSmall *)tbl_ptr : &g_mcep_ack_table;
     if (ack == 0u) return 0u;
     for (u32 i = 0; i < COMP_ACK_SLOTS; i++) {
@@ -219,7 +107,10 @@ u32 mc_ack_table_match_ex(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
     }
     return 0u;
 }
-#endif
+
+u32 mc_ack_table_match_ex(void *tbl_ptr, u32 ack, u32 *out_ms, u8 *out_pfx6) {
+    return mc_ack_table_match(tbl_ptr, ack, out_ms, out_pfx6);
+}
 
 /* ============================================================================
  * 2. Peer-Data Offline Queue & ACL Table
@@ -241,9 +132,6 @@ void mc_mcep_queue_reset(void) {
 
 static u32 pdq_enqueue(const u8 *frame, u32 len) {
     if (!frame || len == 0 || len > COMP_MAX_FRAME_SIZE) return 0;
-#if defined(ARCH_XTENSA)
-    if (frame[0] != MCEP_OPCODE) return 0;
-#endif
     if (g_pdq_count >= PDQ_SLOTS) {
         g_pdq_head = (g_pdq_head + 1u) & (PDQ_SLOTS - 1u);
         g_pdq_count = PDQ_SLOTS - 1u;
@@ -263,7 +151,6 @@ u32 mc_mcep_queue_peer_data(const u8 *frame, u32 len) {
     return pdq_enqueue(frame, len);
 }
 
-#if defined(ARCH_ARM) || defined(ARCH_XTENSA)
 typedef struct {
     u8 pub6[6];
     u8 perm;
@@ -273,46 +160,24 @@ typedef struct {
 u32 g_mcep_acl_count;
 static McepAclEntry g_mcep_acl_entries[ACL_MAX_SLOTS];
 
-static void acl_clear_impl(void) {
-    g_mcep_acl_count = 0;
+void mc_acl_clear(void) {
+    g_mcep_acl_count = 0u;
 }
 
-static u32 acl_add_impl(const u8 *pub6, u8 perm) {
-    if (g_mcep_acl_count >= ACL_MAX_SLOTS) return 0;
+u32 mc_acl_add(const u8 *pub6, u8 perm) {
+    if (!pub6 || g_mcep_acl_count >= ACL_MAX_SLOTS) return 0u;
     McepAclEntry *e = &g_mcep_acl_entries[g_mcep_acl_count++];
-    memcpy(e->pub6, pub6, 6);
+    memcpy(e->pub6, pub6, 6u);
     e->perm = perm;
-    e->_pad = 0;
-    return 1;
+    e->_pad = 0u;
+    return 1u;
 }
 
-#if defined(ARCH_ARM)
-void mc_acl_clear(void) { acl_clear_impl(); }
-u32  mc_acl_add(const u8 *pub6, u8 perm) { return acl_add_impl(pub6, perm); }
-#else
-void mc_mcep_acl_clear(void) { acl_clear_impl(); }
-u32  mc_mcep_acl_add(const u8 *pub6, u8 perm) { return acl_add_impl(pub6, perm); }
-u32  mc_acl_add(const u8 *pub6, u8 perm) { return acl_add_impl(pub6, perm); }
-#endif
-#endif
-
-/* Exported last encrypted datagram buffers */
-#if defined(ARCH_ARM)
-u32 g_mcep_last_tx_len;
-u8  g_mcep_last_tx_buf[192];
-#define LAST_DGRAM_BUF g_mcep_last_tx_buf
-#define LAST_DGRAM_LEN g_mcep_last_tx_len
-#elif defined(ARCH_RV32)
-u32 mc_mcep_last_dgram_len;
-u8  mc_mcep_last_dgram[192];
-#define LAST_DGRAM_BUF mc_mcep_last_dgram
-#define LAST_DGRAM_LEN mc_mcep_last_dgram_len
-#else
+/* Exported last encrypted datagram buffer */
 u32 g_mcep_last_dgram_len;
 u8  g_mcep_last_dgram[192];
 #define LAST_DGRAM_BUF g_mcep_last_dgram
 #define LAST_DGRAM_LEN g_mcep_last_dgram_len
-#endif
 
 /* ============================================================================
  * 3. MCEP v4 Command Dispatcher (0x70)
@@ -435,15 +300,8 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         return 2;
     }
     if (in[0] != MCEP_OPCODE) {
-#if defined(ARCH_RV32)
-        return 0;
-#elif defined(ARCH_XTENSA)
-        out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
-        return 2;
-#else
         out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_UNSUPPORTED;
         return 2;
-#endif
     }
 
     u8 sub = in[1];
@@ -454,12 +312,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         if (vlen > MCFW_VERSION_MAX) vlen = MCFW_VERSION_MAX;
         u32 base = 10u + vlen + 1u; /* hdr(10) + ver(L) + feat_count(1) */
         if (out_cap < base) {
-#if defined(ARCH_RV32)
-            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
-            return 2;
-#else
             return 0;
-#endif
         }
         u8 wb = mcep_resolve_board(node);
         u8 wr = (node && node->role == MC_ADV_TYPE_CHAT) ? MCEP_ROLE_COMPANION : MCEP_ROLE_REPEATER;
@@ -578,12 +431,8 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         LAST_DGRAM_LEN = clen + 2u;
 
         u32 ack_u32 = mc_rd_le32(digest);
-#if defined(ARCH_RV32)
-        mc_ack_table_add(NULL, ack_u32, node->uptime_ms, peer_pub);
-#else
         (void)peer_pub;
         mc_ack_table_add(NULL, ack_u32, node->uptime_ms, dst6);
-#endif
 
         u8 sent_flag = 1u; /* default FLOOD */
 #if !defined(ROLE_REPEATER)
@@ -651,12 +500,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         }
         PdqSlot *s = &g_pdq_slots[g_pdq_head];
         if (s->len > out_cap) {
-#if defined(ARCH_RV32)
-            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
-            return 2u;
-#else
             return 0;
-#endif
         }
         u32 n = s->len;
         memcpy(out, s->frame, n);
@@ -668,39 +512,10 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
     /* --- 0x70 0x04 SUB_ACL_PAGE (#31) --- */
     if (sub == MCEP_SUB_ACL_PAGE) {
         if (out_cap < 4u) {
-#if defined(ARCH_RV32)
-            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG;
-            return 2u;
-#else
             return 0;
-#endif
         }
         u32 offset = (in_len >= 3u) ? (u32)in[2] : 0u;
         u32 cap_rows = mc_udiv32(out_cap - 4u, 7u);
-#if defined(ARCH_RV32)
-        if (cap_rows > 20u) cap_rows = 20u;
-        u32 ncnt = node ? node->neighbor_count : 0u;
-        if (ncnt > NEIGHBOR_MAX) ncnt = NEIGHBOR_MAX;
-        u32 total = 0, ret = 0;
-        u8 *cur = out + 4;
-        for (u32 i = 0; i < ncnt; i++) {
-            const u8 *nbr = (const u8 *)&node->neighbors[i];
-            u8 perm = nbr[39];
-            if (perm == 0) continue;
-            if (total >= offset && ret < cap_rows) {
-                memcpy(cur, nbr, 6);
-                cur[6] = perm;
-                cur += 7;
-                ret++;
-            }
-            total++;
-        }
-        out[0] = MCEP_OPCODE;
-        out[1] = MCEP_SUB_ACL_PAGE;
-        out[2] = (u8)total;
-        out[3] = (u8)ret;
-        return 4u + ret * 7u;
-#else
         if (cap_rows > ACL_MAX_PER_PAGE) cap_rows = ACL_MAX_PER_PAGE;
         u32 total = g_mcep_acl_count;
         out[0] = MCEP_OPCODE;
@@ -719,7 +534,6 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
             out[4u + i * 7u + 6u] = e->perm;
         }
         return 4u + ret * 7u;
-#endif
     }
 
     /* --- 0x70 0x05 SUB_SCREEN (remote UI state & live framebuffer dump) --- */
@@ -746,7 +560,6 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
  * 4. Flood Guard (32-pkt PEER_DATA dedup + 20s PATH+ACK + <=2h/180s)
  * ============================================================================ */
 
-#if defined(ARCH_ARM)
 typedef struct {
     u8  sender[6];
     u16 app_id;
@@ -769,11 +582,15 @@ typedef struct {
     u32          peer_count;
     FgPeerEntry  peers[FG_PEER_MAX];
     u32          _pad;
-} FloodGuardArm;
+} FloodGuard;
 
-_Static_assert(sizeof(FloodGuardArm) == 912, "FloodGuardArm must be 912 bytes");
+_Static_assert(sizeof(FloodGuard) == 912, "FloodGuard must be 912 bytes");
 
-static FgPeerEntry *fg_arm_find(FloodGuardArm *fg, const u8 *pfx6, u32 create) {
+void mc_flood_guard_init(void *fg_ptr) {
+    if (fg_ptr) memset(fg_ptr, 0, sizeof(FloodGuard));
+}
+
+static FgPeerEntry *fg_find(FloodGuard *fg, const u8 *pfx6, u32 create) {
     u32 cnt = fg->peer_count;
     if (cnt > FG_PEER_MAX) cnt = FG_PEER_MAX;
     for (u32 i = 0; i < cnt; i++) {
@@ -794,7 +611,7 @@ static FgPeerEntry *fg_arm_find(FloodGuardArm *fg, const u8 *pfx6, u32 create) {
 }
 
 u32 mc_flood_guard_check(void *fg_ptr, u32 mode, u32 now_ms, const u8 *arg1, u32 arg2) {
-    FloodGuardArm *fg = (FloodGuardArm *)fg_ptr;
+    FloodGuard *fg = (FloodGuard *)fg_ptr;
     if (!fg) return 0;
 
     if (mode == 0u) {
@@ -819,7 +636,7 @@ u32 mc_flood_guard_check(void *fg_ptr, u32 mode, u32 now_ms, const u8 *arg1, u32
         return 0;
     }
     if (mode == 1u) {
-        FgPeerEntry *p = fg_arm_find(fg, arg1, 1);
+        FgPeerEntry *p = fg_find(fg, arg1, 1);
         if (!p) return 0;
         if (now_ms == 0) now_ms = 1u;
         if (p->last_flood_ms != 0 && (now_ms - p->last_flood_ms) < COMP_FLOOD_GUARD_WINDOW_MS) {
@@ -829,7 +646,7 @@ u32 mc_flood_guard_check(void *fg_ptr, u32 mode, u32 now_ms, const u8 *arg1, u32
         return 0;
     }
     if (mode == 2u) {
-        FgPeerEntry *p = fg_arm_find(fg, arg1, 1);
+        FgPeerEntry *p = fg_find(fg, arg1, 1);
         if (!p) return 0;
         if (now_ms == 0) now_ms = 1u;
         p->cur_hops = (u8)arg2;
@@ -837,7 +654,7 @@ u32 mc_flood_guard_check(void *fg_ptr, u32 mode, u32 now_ms, const u8 *arg1, u32
         return 0;
     }
     if (mode == 3u) {
-        FgPeerEntry *p = fg_arm_find(fg, arg1, 0);
+        FgPeerEntry *p = fg_find(fg, arg1, 0);
         if (!p || p->confirmed_ms == 0) return 0;
         if ((now_ms - p->confirmed_ms) > COMP_SHORT_ROUTE_GUARD_MS) return 0;
         if (p->cur_hops > 2u) return 0;
@@ -849,7 +666,7 @@ u32 mc_flood_guard_check(void *fg_ptr, u32 mode, u32 now_ms, const u8 *arg1, u32
 
 u32 mc_flood_guard_peer_is_seen(void *fg_ptr, const u8 *sender6, u32 ts, u32 app_id,
                                 const u8 *payload, u32 pay_len) {
-    FloodGuardArm *fg = (FloodGuardArm *)fg_ptr;
+    FloodGuard *fg = (FloodGuard *)fg_ptr;
     if (!fg || !sender6 || pay_len > MCEP_MAX_PEER_DATA_LEN) return 0u;
     u8 digest[32];
     FgDedupEntry cand;
@@ -869,7 +686,7 @@ u32 mc_flood_guard_peer_is_seen(void *fg_ptr, const u8 *sender6, u32 ts, u32 app
 
 void mc_flood_guard_peer_mark_seen(void *fg_ptr, const u8 *sender6, u32 ts, u32 app_id,
                                    const u8 *payload, u32 pay_len) {
-    FloodGuardArm *fg = (FloodGuardArm *)fg_ptr;
+    FloodGuard *fg = (FloodGuard *)fg_ptr;
     if (!fg || !sender6 || pay_len > MCEP_MAX_PEER_DATA_LEN) return;
     u8 digest[32];
     FgDedupEntry cand;
@@ -897,273 +714,6 @@ u32 mc_flood_guard_peer_data(void *fg, const u8 *sender6, u32 ts, u32 app_id,
     if (pay_len) memcpy(tmp + 12, payload, pay_len);
     return mc_flood_guard_check(fg, 0u, 0u, tmp, pay_len + 12u);
 }
-
-#elif defined(ARCH_RV32)
-typedef struct {
-    u8  sender[6];
-    u16 app_id;
-    u32 ts;
-    u8  hash8[8];
-} FgDedupRv32;
-
-typedef struct {
-    u8  key6[6];
-    u8  has_flood;
-    u8  has_conf;
-    u32 flood_ms;
-    u32 conf_ms;
-} FgPeerRv32;
-
-typedef struct {
-    u32         dup_head;
-    u32         dup_count;
-    FgDedupRv32 dedup[COMP_FLOOD_GUARD_DEDUP];
-    u32         peer_next;
-    u32         peer_count;
-    FgPeerRv32  peers[FG_PEER_MAX];
-} FloodGuardRv32;
-
-_Static_assert(sizeof(FloodGuardRv32) == 912, "FloodGuardRv32 must be 912 bytes");
-
-void mc_flood_guard_init(void *fg_ptr) {
-    if (fg_ptr) memset(fg_ptr, 0, sizeof(FloodGuardRv32));
-}
-
-static FgPeerRv32 *fg_rv32_find(FloodGuardRv32 *fg, const u8 *peer6, u32 create) {
-    u32 cnt = fg->peer_count;
-    if (cnt > FG_PEER_MAX) cnt = FG_PEER_MAX;
-    for (u32 i = 0; i < cnt; i++) {
-        if (memcmp(fg->peers[i].key6, peer6, 6) == 0) return &fg->peers[i];
-    }
-    if (!create) return NULL;
-    u32 idx;
-    if (cnt < FG_PEER_MAX) {
-        idx = cnt;
-        fg->peer_count = cnt + 1u;
-    } else {
-        idx = fg->peer_next & (FG_PEER_MAX - 1u);
-        fg->peer_next = (idx + 1u) & (FG_PEER_MAX - 1u);
-    }
-    FgPeerRv32 *slot = &fg->peers[idx];
-    memset(slot, 0, sizeof(*slot));
-    memcpy(slot->key6, peer6, 6);
-    return slot;
-}
-
-u32 mc_flood_guard_peer_is_seen(void *fg_ptr, const u8 *sender6, u32 ts,
-                                u32 app_id, const u8 *pay, u32 pay_len) {
-    FloodGuardRv32 *fg = (FloodGuardRv32 *)fg_ptr;
-    u8 digest[32];
-    if (!fg || !sender6) return 0u;
-    mc_sha256(pay, pay_len, digest);
-
-    u32 cnt = fg->dup_count;
-    if (cnt > COMP_FLOOD_GUARD_DEDUP) cnt = COMP_FLOOD_GUARD_DEDUP;
-    for (u32 i = 0; i < cnt; i++) {
-        const FgDedupRv32 *e = &fg->dedup[i];
-        if (e->app_id == (u16)app_id && e->ts == ts &&
-            memcmp(e->sender, sender6, 6) == 0 &&
-            memcmp(e->hash8, digest, 8) == 0) {
-            return 1u;
-        }
-    }
-    return 0u;
-}
-
-void mc_flood_guard_peer_mark_seen(void *fg_ptr, const u8 *sender6, u32 ts,
-                                   u32 app_id, const u8 *pay, u32 pay_len) {
-    FloodGuardRv32 *fg = (FloodGuardRv32 *)fg_ptr;
-    u8 digest[32];
-    if (!fg || !sender6) return;
-    mc_sha256(pay, pay_len, digest);
-
-    u32 cnt = fg->dup_count;
-    if (cnt > COMP_FLOOD_GUARD_DEDUP) cnt = COMP_FLOOD_GUARD_DEDUP;
-    u32 head = fg->dup_head & (COMP_FLOOD_GUARD_DEDUP - 1u);
-    FgDedupRv32 *dst = &fg->dedup[head];
-    memcpy(dst->sender, sender6, 6);
-    dst->app_id = (u16)app_id;
-    dst->ts = ts;
-    memcpy(dst->hash8, digest, 8);
-    fg->dup_head = (head + 1u) & (COMP_FLOOD_GUARD_DEDUP - 1u);
-    if (cnt < COMP_FLOOD_GUARD_DEDUP) fg->dup_count = cnt + 1u;
-}
-
-u32 mc_flood_guard_peer_dup(void *fg_ptr, const u8 *sender6, u32 ts,
-                            u32 app_id, const u8 *pay, u32 pay_len) {
-    if (mc_flood_guard_peer_is_seen(fg_ptr, sender6, ts, app_id, pay, pay_len)) return 1u;
-    mc_flood_guard_peer_mark_seen(fg_ptr, sender6, ts, app_id, pay, pay_len);
-    return 0u;
-}
-
-u32 mc_flood_guard_path_allow(void *fg_ptr, const u8 *peer6, u32 now_ms) {
-    FloodGuardRv32 *fg = (FloodGuardRv32 *)fg_ptr;
-    if (!fg || !peer6) return 1;
-    FgPeerRv32 *p = fg_rv32_find(fg, peer6, 1);
-    if (!p) return 1;
-    if (p->has_flood && (now_ms - p->flood_ms) < COMP_FLOOD_GUARD_WINDOW_MS) return 0;
-    p->has_flood = 1;
-    p->flood_ms = now_ms;
-    return 1;
-}
-
-void mc_flood_guard_note_confirmed(void *fg_ptr, const u8 *peer6, u32 now_ms) {
-    FloodGuardRv32 *fg = (FloodGuardRv32 *)fg_ptr;
-    if (!fg || !peer6) return;
-    FgPeerRv32 *p = fg_rv32_find(fg, peer6, 1);
-    if (!p) return;
-    p->has_conf = 1;
-    p->conf_ms = now_ms;
-}
-
-u32 mc_flood_guard_keep_short(void *fg_ptr, const u8 *peer6,
-                              u32 old_hops, u32 new_hops, u32 now_ms) {
-    FloodGuardRv32 *fg = (FloodGuardRv32 *)fg_ptr;
-    if (!fg || !peer6 || old_hops > 2u || new_hops <= old_hops + 1u) return 0;
-    FgPeerRv32 *p = fg_rv32_find(fg, peer6, 0);
-    if (!p || !p->has_conf) return 0;
-    if ((now_ms - p->conf_ms) > COMP_SHORT_ROUTE_GUARD_MS) return 0;
-    return 1;
-}
-
-u32 mc_flood_guard_check(void *fg, u32 op, const u8 *peer6, u32 a3, u32 a4, u32 a5) {
-    if (op == 0u) {
-        return mc_flood_guard_peer_dup(fg, peer6, a3, a4 >> 16, (const u8 *)(uintptr_t)a5, a4 & 0xFFFFu);
-    }
-    if (op == 1u) return mc_flood_guard_path_allow(fg, peer6, a3);
-    if (op == 2u) { mc_flood_guard_note_confirmed(fg, peer6, a3); return 1; }
-    if (op == 3u) return mc_flood_guard_keep_short(fg, peer6, a3, a4, a5);
-    return 0;
-}
-
-#else /* ARCH_XTENSA */
-typedef struct {
-    u8  sender[6];
-    u16 app_id;
-    u32 ts;
-    u32 hash4;
-} FgDedupXt;
-
-typedef struct {
-    u8  prefix[6];
-    u8  old_hops;
-    u8  valid;
-    u32 last_flood_ms;
-    u32 confirmed_ms;
-} FgPeerXt;
-
-typedef struct {
-    u32       dnext;
-    u32       dcount;
-    FgDedupXt dedup[COMP_FLOOD_GUARD_DEDUP];
-    u32       pnext;
-    u32       pcount;
-    FgPeerXt  peers[FG_PEER_MAX];
-} FloodGuardXt;
-
-static FgPeerXt *fg_xt_find_or_alloc(FloodGuardXt *fg, const u8 *peer6) {
-    u32 cnt = fg->pcount;
-    if (cnt > FG_PEER_MAX) cnt = FG_PEER_MAX;
-    for (u32 i = 0; i < cnt; i++) {
-        if (memcmp(fg->peers[i].prefix, peer6, 6) == 0) return &fg->peers[i];
-    }
-    u32 idx;
-    if (cnt < FG_PEER_MAX) {
-        idx = cnt;
-        fg->pcount = cnt + 1u;
-    } else {
-        idx = fg->pnext & (FG_PEER_MAX - 1u);
-        fg->pnext = (idx + 1u) & (FG_PEER_MAX - 1u);
-    }
-    FgPeerXt *p = &fg->peers[idx];
-    memset(p, 0, sizeof(*p));
-    memcpy(p->prefix, peer6, 6);
-    p->valid = 1;
-    return p;
-}
-
-u32 mc_flood_guard_peer_is_seen(void *fg_ptr, const u8 *sender6, u32 ts,
-                                u32 app_id, const u8 *pay, u32 pay_len) {
-    FloodGuardXt *fg = (FloodGuardXt *)fg_ptr;
-    if (!fg || !sender6) return 0u;
-    u8 digest[32];
-    mc_sha256(pay, pay_len, digest);
-    u32 h4 = mc_rd_le32(digest);
-
-    u32 cnt = fg->dcount;
-    if (cnt > COMP_FLOOD_GUARD_DEDUP) cnt = COMP_FLOOD_GUARD_DEDUP;
-    for (u32 i = 0; i < cnt; i++) {
-        const FgDedupXt *e = &fg->dedup[i];
-        if (e->ts == ts && e->hash4 == h4 &&
-            e->app_id == (u16)app_id && memcmp(e->sender, sender6, 6) == 0) {
-            return 1u;
-        }
-    }
-    return 0u;
-}
-
-void mc_flood_guard_peer_mark_seen(void *fg_ptr, const u8 *sender6, u32 ts,
-                                   u32 app_id, const u8 *pay, u32 pay_len) {
-    FloodGuardXt *fg = (FloodGuardXt *)fg_ptr;
-    if (!fg || !sender6) return;
-    u8 digest[32];
-    mc_sha256(pay, pay_len, digest);
-    u32 h4 = mc_rd_le32(digest);
-
-    u32 cnt = fg->dcount;
-    if (cnt > COMP_FLOOD_GUARD_DEDUP) cnt = COMP_FLOOD_GUARD_DEDUP;
-    u32 idx = fg->dnext & (COMP_FLOOD_GUARD_DEDUP - 1u);
-    FgDedupXt *dst = &fg->dedup[idx];
-    memcpy(dst->sender, sender6, 6);
-    dst->app_id = (u16)app_id;
-    dst->ts = ts;
-    dst->hash4 = h4;
-    fg->dnext = (idx + 1u) & (COMP_FLOOD_GUARD_DEDUP - 1u);
-    if (cnt < COMP_FLOOD_GUARD_DEDUP) fg->dcount = cnt + 1u;
-}
-
-u32 mc_flood_guard_check(void *fg_ptr, u32 op, const u8 *peer6,
-                         u32 now_ms_or_ts, u32 arg1, u32 arg2) {
-    FloodGuardXt *fg = (FloodGuardXt *)fg_ptr;
-    if (!fg) return 0;
-
-    if (op == 0u) {
-        u32 plen = arg2 & 0xFFFFu;
-        u32 app_id = arg2 >> 16;
-        const u8 *pay = (const u8 *)(uintptr_t)arg1;
-        if (mc_flood_guard_peer_is_seen(fg_ptr, peer6, now_ms_or_ts, app_id, pay, plen)) return 1u;
-        mc_flood_guard_peer_mark_seen(fg_ptr, peer6, now_ms_or_ts, app_id, pay, plen);
-        return 0u;
-    }
-    if (op == 1u) {
-        FgPeerXt *p = fg_xt_find_or_alloc(fg, peer6);
-        if (p->last_flood_ms != 0) {
-            if (now_ms_or_ts < p->last_flood_ms ||
-                (now_ms_or_ts - p->last_flood_ms) < COMP_FLOOD_GUARD_WINDOW_MS) {
-                return 0;
-            }
-        }
-        p->last_flood_ms = now_ms_or_ts ? now_ms_or_ts : 1u;
-        return 1;
-    }
-    if (op == 2u) {
-        FgPeerXt *p = fg_xt_find_or_alloc(fg, peer6);
-        p->old_hops = (u8)(arg1 & 0x3Fu);
-        p->confirmed_ms = now_ms_or_ts ? now_ms_or_ts : 1u;
-        return 1;
-    }
-    if (op == 3u) {
-        FgPeerXt *p = fg_xt_find_or_alloc(fg, peer6);
-        if (p->confirmed_ms == 0 || now_ms_or_ts < p->confirmed_ms) return 0;
-        if ((now_ms_or_ts - p->confirmed_ms) > COMP_SHORT_ROUTE_GUARD_MS) return 0;
-        if (p->old_hops > 2u) return 0;
-        u32 new_hops = arg1 & 0x3Fu;
-        if (new_hops <= (u32)p->old_hops + 1u) return 0;
-        return 1;
-    }
-    return 0;
-}
-#endif
 
 /* ============================================================================
  * 5. Monotonic Password Brute-Force Throttle & Shared Duty-Cycle Budget

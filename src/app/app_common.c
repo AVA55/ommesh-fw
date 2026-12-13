@@ -44,9 +44,6 @@ extern void sd_disable_if_enabled(void);
 extern const u8 g_techo_inst_bin[] __attribute__((weak));
 extern const u8 g_techo_inst_end[] __attribute__((weak));
 
-extern u32 mc_storage_save_pair_safe(const void *fl, u32 sec_a, u32 sec_b,
-                                     const u8 *data, u32 len);
-
 u8  g_ota_sess[4096] __attribute__((aligned(8)));
 u8  g_plan_buf[4160] __attribute__((aligned(8)));
 u8  g_fw_st[16]      __attribute__((aligned(4)));
@@ -60,37 +57,37 @@ static u32 nrf_sim_off(u32 addr) {
     return addr;
 }
 
-u32 _app_fl_read(void *ctx, u32 addr, u8 *out, u32 len) {
+i32 _app_fl_read(void *ctx, u32 addr, u8 *out, u32 len) {
     (void)ctx;
-    if (addr == 0u) return 1u;
+    if (addr == 0u) return MC_FL_ERR;
     if (g_nrf_sim_flash_ptr != 0u) {
         const u8 *src = (const u8 *)(uintptr_t)g_nrf_sim_flash_ptr + nrf_sim_off(addr);
         memcpy(out, src, len);
-        return 0u;
+        return MC_FL_OK;
     }
     hal_flash_read(addr, out, len);
-    return 0u;
+    return MC_FL_OK;
 }
 
-u32 _app_fl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
+i32 _app_fl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
     (void)ctx;
-    if (addr == 0u) return 1u;
+    if (addr == 0u) return MC_FL_ERR;
     if (g_nrf_sim_flash_ptr != 0u) {
         u8 *dst = (u8 *)(uintptr_t)g_nrf_sim_flash_ptr + nrf_sim_off(addr);
         for (u32 i = 0; i < len; i++) dst[i] &= src[i];
-        return 0u;
+        return MC_FL_OK;
     }
     hal_flash_write(addr, src, len);
-    return 0u;
+    return MC_FL_OK;
 }
 
-u32 _app_fl_erase(void *ctx, u32 addr, u32 len) {
+i32 _app_fl_erase(void *ctx, u32 addr, u32 len) {
     (void)ctx;
-    if (addr == 0u) return 1u;
+    if (addr == 0u) return MC_FL_ERR;
     if (g_nrf_sim_flash_ptr != 0u) {
         u8 *dst = (u8 *)(uintptr_t)g_nrf_sim_flash_ptr + nrf_sim_off(addr);
         memset(dst, 0xFF, len);
-        return 0u;
+        return MC_FL_OK;
     }
     i32 rem = (i32)len;
     while (rem > 0) {
@@ -99,20 +96,11 @@ u32 _app_fl_erase(void *ctx, u32 addr, u32 len) {
         addr += OTA_SECTOR_SIZE;
         rem  -= (i32)OTA_SECTOR_SIZE;
     }
-    return 0u;
+    return MC_FL_OK;
 }
 
-typedef struct {
-    u32 (*read)(void *, u32, u8 *, u32);
-    u32 (*write)(void *, u32, const u8 *, u32);
-    u32 (*erase)(void *, u32, u32);
-    void *ctx;
-    u32 base;
-    u32 size;
-} ArmFlashOps;
-
-ArmFlashOps g_app_flash_ops = {
-    _app_fl_read, _app_fl_write, _app_fl_erase, 0, 0u, FLASH_LOG_BYTES
+const FlashOps g_app_flash_ops = {
+    _app_fl_read, _app_fl_write, _app_fl_erase, 0
 };
 
 static void _app_ota_stage_geom(const void *ctx, u32 *out_base, u32 *out_cap) {
@@ -135,7 +123,7 @@ static u32 _app_find_running_len(u32 max_cap) {
     u32 limit = max_cap - 64u;
     for (u32 off = 0u; off <= limit; off += 4u) {
         u8 hdr[20];
-        if (_app_fl_read(0, SD_APP_VECTORS + off, hdr, 20u) != 0u) return 0u;
+        if (_app_fl_read(0, SD_APP_VECTORS + off, hdr, 20u) != MC_FL_OK) return 0u;
         if (mc_rd_le32(hdr + 0u) == 0x5352434Du &&  /* "MCRS" */
             mc_rd_le32(hdr + 4u) == 0x46524E2Du &&  /* "-NRF" */
             mc_rd_le32(hdr + 8u) == off &&
@@ -157,21 +145,21 @@ u32 _app_ota_erase(void *ctx, u32 off, u32 len) {
     u32 base, cap;
     _app_ota_stage_geom(ctx, &base, &cap);
     if (off + len > cap) return 0u;
-    return 1u - _app_fl_erase(0, base + off, len);
+    return (_app_fl_erase(0, base + off, len) == MC_FL_OK) ? 1u : 0u;
 }
 
 u32 _app_ota_write(void *ctx, u32 off, const u8 *src, u32 len) {
     u32 base, cap;
     _app_ota_stage_geom(ctx, &base, &cap);
     if (off + len > cap) return 0u;
-    return 1u - _app_fl_write(0, base + off, src, len);
+    return (_app_fl_write(0, base + off, src, len) == MC_FL_OK) ? 1u : 0u;
 }
 
 u32 _app_ota_read(void *ctx, u32 off, u8 *dst, u32 len) {
     u32 base, cap;
     _app_ota_stage_geom(ctx, &base, &cap);
     if (off + len > cap) return 0u;
-    return 1u - _app_fl_read(0, base + off, dst, len);
+    return (_app_fl_read(0, base + off, dst, len) == MC_FL_OK) ? 1u : 0u;
 }
 
 u32 _app_ota_activate(void *ctx, u32 img_len, u32 allow_no_rollback) {
@@ -231,7 +219,7 @@ u32 _app_ota_run_cap(void *ctx) {
 
 u32 _app_ota_run_read(void *ctx, u32 off, u8 *dst, u32 len) {
     (void)ctx;
-    return 1u - _app_fl_read(0, SD_APP_VECTORS + off, dst, len);
+    return (_app_fl_read(0, SD_APP_VECTORS + off, dst, len) == MC_FL_OK) ? 1u : 0u;
 }
 
 u32 _app_ota_fmt(void *ctx) { (void)ctx; return 0u; }

@@ -858,11 +858,7 @@ u32 mc_repeater_save_identity(const NodeState *node, const FlashOps *fl, u32 dat
 u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base) {
     if (!fl || !fl->erase) return 0u;
     for (u32 off = 0u; off < 0x10000u; off += 0x1000u) {
-#if defined(ARCH_RV32)
-        ((i32 (*)(void *, u32))(void *)fl->erase)(fl->ctx, data_base + off);
-#else
         fl->erase(fl->ctx, data_base + off, 0x1000u);
-#endif
     }
     return 1u;
 }

@@ -212,7 +212,7 @@ static u32 emit_ack_match(const NodeState *node, u32 ack_crc, u8 *out_push,
 
 #if defined(ARCH_XTENSA)
     if (mc_flood_guard_check) {
-        mc_flood_guard_check(g_comp_fg_state, 2u, pfx6, node->uptime_ms, 0, 0u);
+        mc_flood_guard_check(g_comp_fg_state, 2u, node->uptime_ms, pfx6, 0u);
     }
 #endif
     if (!out_push) return 0u;

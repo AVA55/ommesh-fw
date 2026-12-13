@@ -116,14 +116,8 @@ static i32 wr(void *ctx, u32 a, const u8 *b, u32 len) {
 }
 static i32 er(void *ctx, u32 a, u32 len) {
     (void)ctx;
-#if defined(ARCH_RV32)
-    (void)len;
-    u32 elen = 4096u;
-#else
-    u32 elen = len;
-#endif
-    if (a > sizeof(flash) || elen > sizeof(flash) - a) return MC_FL_ERR;
-    memset(flash + a, 255, elen);
+    if (a > sizeof(flash) || len > sizeof(flash) - a) return MC_FL_ERR;
+    memset(flash + a, 255, len);
     return MC_FL_OK;
 }
 static FlashOps ops = {rd, wr, er, 0};

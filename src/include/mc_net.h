@@ -298,86 +298,37 @@ u32  mc_wifi_rt_timefetch_start(const u8 *nonce8, const char *server_cstr);
 i32  mc_wifi_rt_timefetch_take(u8 *out_nonce8, u8 *out_tok85);
 u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap);
 
-/* --- Per-ISA bridge_net.c adapters (src/proto/bridge_net.c) --- */
-#if defined(ARCH_ARM)
+/* --- Canonical bridge_net.c JWT & MQTT 3.1.1 codecs (src/proto/bridge_net.c) --- */
 extern u32 mc_jwt_build_ed25519(const u8 *prv64, const u8 *pub32,
-                                const u8 *aud_cstr, u32 iat_sec, u8 *out, u32 out_cap);
-extern u32 mc_mqtt_encode_connect(const u8 *cid_cstr, const u8 *user_cstr, const u8 *pass_cstr,
-                                  u32 keepalive, u8 *out, u32 cap);
-extern u32 mc_mqtt_encode_publish(const u8 *topic_cstr, const u8 *pay, u32 plen,
-                                  u32 flags_id, u8 *out, u32 cap);
-#elif defined(ARCH_RV32)
-extern u32 mc_jwt_build_ed25519(const u8 *prv64, const u8 *pub32,
-                                const u8 *aud, u32 aud_len, u32 iat_sec, u8 *out, u32 out_cap);
-extern u32 mc_mqtt_encode_connect(const u8 *cid, u32 clen, const u8 *user, u32 ulen,
-                                  const u8 *pass, u32 plen, u32 keepalive, u8 *out, u32 cap);
-extern u32 mc_mqtt_encode_publish(const u8 *topic, u32 tlen, const u8 *pay, u32 plen,
-                                  u32 flags_id, u8 *out, u32 cap);
-#else /* ARCH_XTENSA */
-typedef struct {
-    const u8 *cid;    u32 cid_len;
-    const u8 *user;   u32 user_len;
-    const u8 *pass;   u32 pass_len;
-    const u8 *wtopic; u32 wtopic_len;
-    const u8 *wpay;   u32 wpay_len;
-    u16 keepalive;
-    u8  wqos;
-    u8  wretain;
-} McMqttConnectOptsXt;
-extern u32 mc_jwt_build_ed25519(const u8 *prv64, const u8 *pub32,
-                                const u8 *aud_cstr, u32 iat_sec, u8 *out, u32 out_cap);
-extern u32 mc_mqtt_encode_connect(const McMqttConnectOptsXt *o, u8 *out, u32 cap);
-extern u32 mc_mqtt_encode_publish(const u8 *topic, u32 tlen, const u8 *pay, u32 plen,
-                                  u32 flags_id, u8 *out);
-#endif
+                                const u8 *aud, u32 aud_len, u32 iat_sec,
+                                u8 *out, u32 out_cap);
+extern u32 mc_mqtt_encode_connect(const u8 *cid, u32 clen,
+                                  const u8 *user, u32 ulen,
+                                  const u8 *pass, u32 plen,
+                                  u16 keepalive, u8 *out, u32 cap);
+extern u32 mc_mqtt_encode_publish(const u8 *topic, u32 tlen,
+                                  const u8 *pay, u32 plen,
+                                  u8 qos, u8 retain, u16 pkt_id,
+                                  u8 *out, u32 cap);
 
 static inline u32 mc_net_jwt_build(const u8 *prv64, const u8 *pub32,
-                                   const u8 *aud_cstr, u32 aud_len,
+                                   const u8 *aud, u32 aud_len,
                                    u32 iat_sec, u8 *out, u32 out_cap) {
-#if defined(ARCH_RV32)
-    return mc_jwt_build_ed25519(prv64, pub32, aud_cstr, aud_len, iat_sec, out, out_cap);
-#else
-    (void)aud_len;
-    return mc_jwt_build_ed25519(prv64, pub32, aud_cstr, iat_sec, out, out_cap);
-#endif
+    return mc_jwt_build_ed25519(prv64, pub32, aud, aud_len, iat_sec, out, out_cap);
 }
 
 static inline u32 mc_net_mqtt_connect(const u8 *cid, u32 clen,
                                       const u8 *user, u32 ulen,
                                       const u8 *pass, u32 plen,
                                       u16 keepalive, u8 *out, u32 cap) {
-#if defined(ARCH_ARM)
-    (void)clen; (void)ulen; (void)plen;
-    return mc_mqtt_encode_connect(cid, user, pass, keepalive, out, cap);
-#elif defined(ARCH_RV32)
     return mc_mqtt_encode_connect(cid, clen, user, ulen, pass, plen, keepalive, out, cap);
-#else
-    McMqttConnectOptsXt o;
-    memset(&o, 0, sizeof(o));
-    o.cid = cid; o.cid_len = clen;
-    o.user = user; o.user_len = ulen;
-    o.pass = pass; o.pass_len = plen;
-    o.keepalive = keepalive;
-    return mc_mqtt_encode_connect(&o, out, cap);
-#endif
 }
 
 static inline u32 mc_net_mqtt_publish(const u8 *topic, u32 tlen,
                                       const u8 *pay, u32 plen,
                                       u8 qos, u8 retain, u16 pkt_id,
                                       u8 *out, u32 cap) {
-#if defined(ARCH_ARM)
-    (void)tlen;
-    u32 fid = ((u32)pkt_id << 16) | ((u32)(retain & 1u) << 2) | (u32)(qos & 3u);
-    return mc_mqtt_encode_publish(topic, pay, plen, fid, out, cap);
-#elif defined(ARCH_RV32)
-    u32 fid = ((u32)pkt_id << 16) | ((u32)(qos & 3u) << 1) | (u32)(retain & 1u);
-    return mc_mqtt_encode_publish(topic, tlen, pay, plen, fid, out, cap);
-#else
-    (void)cap;
-    u32 fid = ((u32)(retain & 1u) << 18) | ((u32)(qos & 3u) << 16) | (u32)pkt_id;
-    return mc_mqtt_encode_publish(topic, tlen, pay, plen, fid, out);
-#endif
+    return mc_mqtt_encode_publish(topic, tlen, pay, plen, qos, retain, pkt_id, out, cap);
 }
 
 #endif /* MC_NET_H */

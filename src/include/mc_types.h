@@ -101,14 +101,9 @@ static inline void mc_wr_be32(u8 *p, u32 v) {
     p[3] = (u8)(v & 0xFFu);
 }
 
-/* FlashOps return convention (Xtensa uses 1=ok/0=err, ARM/RV32 use 0=ok/nonzero=err) */
-#if defined(ARCH_XTENSA)
-#define MC_FL_OK  1
-#define MC_FL_ERR 0
-#else
+/* Canonical FlashOps return convention across all 3 ISAs (0=ok, non-zero=err) */
 #define MC_FL_OK  0
 #define MC_FL_ERR 1
-#endif
 
 static inline void *mc_weak_ptr(void *p) {
     __asm__("" : "+r"(p));

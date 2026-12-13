@@ -295,11 +295,11 @@ u32  mc_comp_wifi_autostart_tick(u32 now_ms, u32 *started_flag,
 
 /* ---- Weak cross-module hooks ---- */
 extern i32  mc_storage_load_pair_safe(const FlashOps *fl, u32 a, u32 b, u8 *out, u32 cap) __attribute__((weak));
-extern u32  mc_log_find_latest_addr(const FlashOps *fl, u32 base, u32 size, u32 *out_len) __attribute__((weak));
+extern i32  mc_log_find_latest_addr(const FlashOps *fl, u32 start_addr, u32 end_addr, u32 *out_data_addr) __attribute__((weak));
 extern u32  mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap) __attribute__((weak));
 extern u32  mc_mcep_push_peer_data(const u8 *frame, u32 len) __attribute__((weak));
 extern u32  mc_mcep_queue_peer_data(const u8 *frame, u32 len) __attribute__((weak));
-extern u32  mc_ack_table_add(void *tbl, u32 ack_crc, u32 now_ms, const u8 *peer_pub32) __attribute__((weak));
+extern void mc_ack_table_add(void *tbl, u32 ack_crc, u32 now_ms, const u8 *peer_pfx6) __attribute__((weak));
 extern u32  mc_ack_table_touch(void *tbl, u32 ack_crc, u32 now_ms) __attribute__((weak));
 extern u32  mc_ack_table_match(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));
 extern u32  mc_ack_table_match_ex(void *tbl, u32 ack_crc, u32 *out_sent_ms, u8 *out_pfx6) __attribute__((weak));
@@ -318,7 +318,7 @@ extern u32  mc_flood_guard_peer_data(void *fg, const u8 *pub32, u32 ts, u32 app_
 extern u32  mc_flood_guard_peer_dup(void *fg, const u8 *pub32, u32 ts, u32 app_id, const u8 *pay, u32 plen) __attribute__((weak));
 extern u32  mc_flood_guard_peer_is_seen(void *fg, const u8 *pub32, u32 ts, u32 app_id, const u8 *pay, u32 plen) __attribute__((weak));
 extern void mc_flood_guard_peer_mark_seen(void *fg, const u8 *pub32, u32 ts, u32 app_id, const u8 *pay, u32 plen) __attribute__((weak));
-extern u32  mc_flood_guard_check(void *fg, u32 op, const u8 *pub32, u32 ts, u32 arg1, u32 aux) __attribute__((weak));
+extern u32  mc_flood_guard_check(void *fg, u32 mode, u32 now_ms, const u8 *arg1, u32 arg2) __attribute__((weak));
 
 extern u8   g_ui_ota_src[24] __attribute__((weak));
 extern u8   g_ui_ota_ver[32] __attribute__((weak));

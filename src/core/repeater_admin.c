@@ -4,7 +4,7 @@
 #include "mc_core.h"
 
 extern u32  mc_pass_throttle_check(NodeState *node, u32 now_ms, u32 record_fail) __attribute__((weak));
-extern void mc_acl_add(const u8 *pub32, u8 perm) __attribute__((weak));
+extern u32  mc_acl_add(const u8 *pub6, u8 perm) __attribute__((weak));
 extern u32  mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 cap) __attribute__((weak));
 extern u32  mc_ota_dispatch_active(u8 req_type, const u8 *data, u32 len, u8 *reply, u32 cap) __attribute__((weak));
 extern u32  mc_timeserve_handle_req(NodeState *node, const Packet *pkt, const u8 *secret32,

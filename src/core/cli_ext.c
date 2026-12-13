@@ -7,7 +7,6 @@ extern u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out
 extern u8  g_comp_led_en __attribute__((weak));
 extern u32 mc_acl_add(const u8 *pub6, u8 perm) __attribute__((weak));
 extern void mc_acl_clear(void) __attribute__((weak));
-extern void mc_mcep_acl_clear(void) __attribute__((weak));
 
 static const char *const k_board_names[10] = {
     "promicro",
@@ -348,7 +347,6 @@ static void cmd_setperm(const u8 *arg, u32 arg_len, u8 *resp, u32 cap, u32 *pos)
         u32 (*acl_add)(const u8 *, u8) = (u32 (*)(const u8 *, u8))mc_weak_ptr((void *)mc_acl_add);
         if (acl_add) {
             void (*acl_clr)(void) = (void (*)(void))mc_weak_ptr((void *)mc_acl_clear);
-            if (!acl_clr) acl_clr = (void (*)(void))mc_weak_ptr((void *)mc_mcep_acl_clear);
             if (acl_clr) {
                 acl_clr();
                 u32 acnt = g_rptr_admin_cnt;

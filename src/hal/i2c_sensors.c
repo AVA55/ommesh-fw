@@ -17,42 +17,6 @@
 #include "mc_board.h"
 #include "mc_hal.h"
 
-/* ---- Per-ISA CayenneLPP & sensor decoder prototypes (src/proto/lpp_sensors.c) ---- */
-extern u32 mc_sensor_decode_sht3x_4x(const u8 *raw6, u32 is_sht4x, i32 *out2);
-extern u32 mc_sensor_decode_ds3231(const u8 *cal7, u8 ctrl, u8 status, u32 *out_epoch);
-
-#if defined(ARCH_ARM)
-extern u32 mc_lpp_add_temp(u8 *b, u32 cap, u32 pos, u8 ch, i32 t10);
-extern u32 mc_lpp_add_hum(u8 *b, u32 cap, u32 pos, u8 ch, u32 h2);
-extern u32 mc_lpp_add_baro(u8 *b, u32 cap, u32 pos, u8 ch, u32 p10);
-extern u32 mc_lpp_add_volt(u8 *b, u32 cap, u32 pos, u8 ch, i32 mv);
-extern u32 mc_lpp_add_curr(u8 *b, u32 cap, u32 pos, u8 ch, i32 ma);
-extern u32 mc_lpp_add_power(u8 *b, u32 cap, u32 pos, u8 ch, i32 w);
-extern u32 mc_sensor_decode_ina219(const u8 *regs6, u16 cfg, i32 *out3);
-extern u32 mc_sensor_decode_ina226(const u8 *regs6, u16 die_id, u16 cfg, i32 *out3);
-extern u32 mc_sensor_decode_bme280(const u8 *cal33, const u8 *d8, i32 *out4);
-#elif defined(ARCH_RV32)
-extern u32 mc_lpp_add_temp(u8 *b, u32 cap, u8 ch, i32 t10);
-extern u32 mc_lpp_add_hum(u8 *b, u32 cap, u8 ch, u32 h2);
-extern u32 mc_lpp_add_baro(u8 *b, u32 cap, u8 ch, u32 p10);
-extern u32 mc_lpp_add_volt(u8 *b, u32 cap, u8 ch, i32 cv);
-extern u32 mc_lpp_add_curr(u8 *b, u32 cap, u8 ch, i32 ma);
-extern u32 mc_lpp_add_power(u8 *b, u32 cap, u8 ch, u32 w);
-extern u32 mc_sensor_decode_ina219(u16 bus, i16 cur, u16 pwr, i32 *out3);
-extern u32 mc_sensor_decode_ina226(u16 die_id, u16 bus, i16 cur, u16 pwr, i32 *out3);
-extern u32 mc_sensor_decode_bme280(const u8 *tp26, const u8 *h7, const u8 *d8, i32 *out3);
-#else /* ARCH_XTENSA */
-extern u32 mc_lpp_add_temp(u8 *b, u32 pos, u32 cap, u8 ch, i32 t10);
-extern u32 mc_lpp_add_hum(u8 *b, u32 pos, u32 cap, u8 ch, u32 h2);
-extern u32 mc_lpp_add_baro(u8 *b, u32 pos, u32 cap, u8 ch, u32 p10);
-extern u32 mc_lpp_add_volt(u8 *b, u32 pos, u32 cap, u8 ch, i32 cv);
-extern u32 mc_lpp_add_curr(u8 *b, u32 pos, u32 cap, u8 ch, i32 ma);
-extern u32 mc_lpp_add_power(u8 *b, u32 pos, u32 cap, u8 ch, u32 w);
-extern u32 mc_sensor_decode_ina219(u16 bus, i16 cur, i16 pwr, i32 *out3);
-extern u32 mc_sensor_decode_ina226(u16 die_id, u16 bus, i16 cur, u16 pwr, i32 *out3);
-extern u32 mc_sensor_decode_bme280(const u8 *tp26, const u8 *h7, const u8 *d8, i32 *out3);
-#endif
-
 /* ============================================================================
  * Unified Low-Level I2C Transport (implemented in arch/<isa>/hal/ ASM)
  * ============================================================================ */
@@ -110,128 +74,50 @@ static u32 i2c_rd_be16(u32 addr, u8 reg, u16 *out) {
     return 0u;
 }
 
-/* ---- Cross-ISA LPP & Decoder Adapters ---- */
+/* ---- Canonical LPP & Decoder Helpers ---- */
 static u32 lpp_temp(u8 *b, u32 cap, u32 pos, u8 ch, i32 t10) {
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_temp(b, cap, pos, ch, t10);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_temp(b + pos, cap - pos, ch, t10);
-#else
-    u32 r = mc_lpp_add_temp(b, pos, cap, ch, t10);
-    return r ? r : pos;
-#endif
 }
 
 static u32 lpp_hum(u8 *b, u32 cap, u32 pos, u8 ch, u32 h2) {
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_hum(b, cap, pos, ch, h2);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_hum(b + pos, cap - pos, ch, h2);
-#else
-    u32 r = mc_lpp_add_hum(b, pos, cap, ch, h2);
-    return r ? r : pos;
-#endif
 }
 
 static u32 lpp_baro(u8 *b, u32 cap, u32 pos, u8 ch, u32 p10) {
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_baro(b, cap, pos, ch, p10);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_baro(b + pos, cap - pos, ch, p10);
-#else
-    u32 r = mc_lpp_add_baro(b, pos, cap, ch, p10);
-    return r ? r : pos;
-#endif
 }
 
 static u32 lpp_volt_mv(u8 *b, u32 cap, u32 pos, u8 ch, i32 mv) {
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_volt(b, cap, pos, ch, mv);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_volt(b + pos, cap - pos, ch, mc_sdiv32(mv, 10));
-#else
-    u32 r = mc_lpp_add_volt(b, pos, cap, ch, mc_sdiv32(mv, 10));
-    return r ? r : pos;
-#endif
 }
 
 static u32 lpp_curr_ma(u8 *b, u32 cap, u32 pos, u8 ch, i32 ma) {
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_curr(b, cap, pos, ch, ma);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_curr(b + pos, cap - pos, ch, ma);
-#else
-    u32 r = mc_lpp_add_curr(b, pos, cap, ch, ma);
-    return r ? r : pos;
-#endif
 }
 
 static u32 lpp_power_w(u8 *b, u32 cap, u32 pos, u8 ch, i32 w) {
-    if (w < 0) w = -w;
-#if defined(ARCH_ARM)
     u32 r = mc_lpp_add_power(b, cap, pos, ch, w);
     return r ? r : pos;
-#elif defined(ARCH_RV32)
-    return pos + mc_lpp_add_power(b + pos, cap - pos, ch, (u32)w);
-#else
-    u32 r = mc_lpp_add_power(b, pos, cap, ch, (u32)w);
-    return r ? r : pos;
-#endif
 }
 
 static u32 decode_bme_unified(const u8 *cal33, const u8 *d8, i32 out3[3]) {
     i32 tmp[4] = { 0, 0, 0, 0 };
-#if defined(ARCH_ARM)
     if (!mc_sensor_decode_bme280(cal33, d8, tmp)) return 0u;
     out3[0] = tmp[0]; out3[1] = tmp[1]; out3[2] = tmp[2];
-#elif defined(ARCH_RV32)
-    if (!mc_sensor_decode_bme280(cal33, cal33 + 26u, d8, tmp)) return 0u;
-    out3[0] = tmp[0]; out3[1] = tmp[1]; out3[2] = (i32)(((u32)tmp[2] * 100u) >> 10);
-#else
-    if (!mc_sensor_decode_bme280(cal33, cal33 + 26u, d8, tmp)) return 0u;
-    out3[0] = tmp[0]; out3[1] = tmp[1]; out3[2] = tmp[2];
-#endif
     return 1u;
 }
 
 static u32 decode_ina219_unified(const u8 *regs6, i32 out3[3]) {
-    /* Standardized output: out3 = { bus_mv, cur_uA, pow_mW } */
-#if defined(ARCH_ARM)
     return mc_sensor_decode_ina219(regs6, 0x399Bu, out3);
-#elif defined(ARCH_RV32)
-    u16 bus = mc_rd_be16(regs6 + 0u);
-    i16 cur = (i16)mc_rd_be16(regs6 + 2u);
-    u16 pwr = mc_rd_be16(regs6 + 4u);
-    if (!mc_sensor_decode_ina219(bus, cur, pwr, out3)) return 0u;
-    out3[1] *= 100;
-    return 1u;
-#else
-    u16 bus = mc_rd_be16(regs6 + 0u);
-    i16 cur = (i16)mc_rd_be16(regs6 + 2u);
-    i16 pwr = (i16)mc_rd_be16(regs6 + 4u);
-    if (!mc_sensor_decode_ina219(bus, cur, pwr, out3)) return 0u;
-    out3[1] *= 1000;
-    return 1u;
-#endif
 }
 
 static u32 decode_ina226_unified(const u8 *regs6, u16 die_id, i32 out3[3]) {
-    /* Standardized output: out3 = { bus_mv, cur_uA, pow_mW } */
-#if defined(ARCH_ARM)
     return mc_sensor_decode_ina226(regs6, die_id, 0x4523u, out3);
-#else
-    u16 bus = mc_rd_be16(regs6 + 0u);
-    i16 cur = (i16)mc_rd_be16(regs6 + 2u);
-    u16 pwr = mc_rd_be16(regs6 + 4u);
-    if (!mc_sensor_decode_ina226(die_id, bus, cur, pwr, out3)) return 0u;
-    out3[1] *= 1000;
-    return 1u;
-#endif
 }
 
 /* ============================================================================

@@ -33,7 +33,7 @@
 | `hal` | `nvmc_rng.S` | 622 | — | — |
 | `hal` | `ota_sram.S` | 138 | — | — |
 | `hal` | `qspi.S` | 371 | — | — |
-| `hal` | `rng_flash.S` | — | 1508 | 2184 |
+| `hal` | `rng_flash.S` | — | 1533 | 2180 |
 | `hal` | `sd/sd_ble_alert_notify.inc` | 105 | — | — |
 | `hal` | `sd/sd_ble_init.inc` | 819 | — | — |
 | `hal` | `sd/sd_ble_poll.inc` | 880 | — | — |
@@ -199,11 +199,11 @@
 | `hal_display_poll` | func | `twim_display.S:L1337-L1381` (45L) | `gpio_spi2.S:L506-L509` (4L) | `i2c_display.S:L1255-L1344` (90L) |
 | `hal_display_status` | func | `twim_display.S:L1489-L1491` (3L) | — | `i2c_display.S:L1434-L1460` (27L) |
 | `hal_enter_uf2_bootloader` | func | `uart_usb.S:L875-L891` (17L) | — | — |
-| `hal_esp_ota_boot_trial` | func | — | `rng_flash.S:L1067-L1191` (125L) | `rng_flash.S:L1781-L1890` (110L) |
-| `hal_esp_ota_confirm` | func | — | `rng_flash.S:L1201-L1280` (80L) | `rng_flash.S:L1898-L1967` (70L) |
-| `hal_esp_ota_crc32` | func | — | `rng_flash.S:L714-L734` (21L) | `rng_flash.S:L1439-L1461` (23L) |
-| `hal_esp_ota_init` | func | — | `rng_flash.S:L773-L968` (196L) | `rng_flash.S:L1494-L1698` (205L) |
-| `hal_esp_ota_select_slot` | func | — | `rng_flash.S:L976-L1058` (83L) | `rng_flash.S:L1706-L1773` (68L) |
+| `hal_esp_ota_boot_trial` | func | — | `rng_flash.S:L1092-L1216` (125L) | `rng_flash.S:L1777-L1886` (110L) |
+| `hal_esp_ota_confirm` | func | — | `rng_flash.S:L1226-L1305` (80L) | `rng_flash.S:L1894-L1963` (70L) |
+| `hal_esp_ota_crc32` | func | — | `rng_flash.S:L739-L759` (21L) | `rng_flash.S:L1435-L1457` (23L) |
+| `hal_esp_ota_init` | func | — | `rng_flash.S:L798-L993` (196L) | `rng_flash.S:L1490-L1694` (205L) |
+| `hal_esp_ota_select_slot` | func | — | `rng_flash.S:L1001-L1083` (83L) | `rng_flash.S:L1702-L1769` (68L) |
 | `hal_flash_erase_page` | func | `nvmc_rng.S:L211-L243` (33L) | — | — |
 | `hal_flash_erase_sector` | func | `nvmc_rng.S:L207-L210` (4L) | `rng_flash.S:L656-L691` (36L) | `rng_flash.S:L1343-L1378` (36L) |
 | `hal_flash_read` | func | `nvmc_rng.S:L176-L206` (31L) | `rng_flash.S:L459-L544` (86L) | `rng_flash.S:L1193-L1255` (63L) |

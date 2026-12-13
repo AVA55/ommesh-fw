@@ -1377,7 +1377,7 @@ hal_flash_erase_sector:
     retw.n
     .size hal_flash_erase_sector, .-hal_flash_erase_sector
 
-/* FlashOps wrappers for Xtensa storage_fs.S (returns 1=ok, 0=err!) */
+/* FlashOps wrappers (ctx=a2 ignored; canonical 0=ok, non-zero=err) */
     .align 4
     .type esp_fops_read, @function
 esp_fops_read:
@@ -1386,10 +1386,8 @@ esp_fops_read:
     mov     a11, a4
     mov     a12, a5
     call8   hal_flash_read
-    movi    a2, 0
-    bnez    a10, 1f
-    movi    a2, 1
-1:  retw.n
+    mov     a2, a10
+    retw.n
     .size esp_fops_read, .-esp_fops_read
 
     .align 4
@@ -1400,16 +1398,14 @@ esp_fops_write:
     mov     a11, a4
     mov     a12, a5
     call8   hal_flash_write
-    movi    a2, 0
-    bnez    a10, 1f
-    movi    a2, 1
-1:  retw.n
+    mov     a2, a10
+    retw.n
     .size esp_fops_write, .-esp_fops_write
 
     .align 4
     .type esp_fops_erase, @function
 esp_fops_erase:
-    /* a2=ctx, a3=addr, a4=len -> 1=ok, 0=err */
+    /* a2=ctx, a3=addr, a4=len -> 0=ok, non-zero=err */
     entry   sp, 32
     beqz    a4, .Lxfoe_ok
     add     a5, a3, a4              /* end */
@@ -1422,10 +1418,10 @@ esp_fops_erase:
     add     a3, a3, a8
     j       .Lxfoe_loop
 .Lxfoe_ok:
-    movi    a2, 1
+    movi    a2, 0
     retw.n
 .Lxfoe_err:
-    movi    a2, 0
+    mov     a2, a10
     retw.n
     .size esp_fops_erase, .-esp_fops_erase
 
