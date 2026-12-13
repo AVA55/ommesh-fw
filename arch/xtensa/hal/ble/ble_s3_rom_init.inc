@@ -503,14 +503,111 @@ s3_llc_hci_cmd_get:
 
     .align 4
 s3_llc_llcp_pdu_get_ow:
-    /* a2 = u8 opcode -> return ROM LLCP handler table[opcode].handler */
+    /* a2 = u8 opcode -> return ROM LLCP handler table[opcode].handler.
+     * Hold TDM Phase 1 (BLE) across timing-critical LLCP instant/enc procedures
+     * (0x00 CONN_UPD_IND, 0x01 CH_MAP_IND, 0x03 ENC_REQ, 0x05 START_ENC_REQ,
+     *  0x0A PAUSE_ENC_REQ, 0x0F CONN_PARAM_REQ, 0x18 PHY_UPD_IND -> mask 0x0100842B)
+     * so Wi-Fi Phase 0 never mutes the RX transmitWindow at `instant` (prevents 0x08). */
     entry   sp, 32
     extui   a4, a2, 0, 8
+    movi    a5, 25
+    bgeu    a4, a5, .Lllcp_lookup
+    movi    a5, 0x0100842B
+    ssr     a4
+    srl     a5, a5
+    bbci    a5, 0, .Lllcp_lookup
+    movi    a5, g_s3_ble_now_ms
+    l32i    a6, a5, 0
+    movi    a7, 650
+    add     a6, a6, a7
+    bnez    a6, 1f
+    movi    a6, 1
+1:  movi    a5, g_s3_coex_llcp_hold_ms
+    s32i    a6, a5, 0
+    movi    a5, g_s3_coex_llcp_holds
+    l32i    a6, a5, 0
+    addi    a6, a6, 1
+    s32i    a6, a5, 0
+.Lllcp_lookup:
     movi    a8, ROM_LLC_LLCP_TAB_GET
     callx8  a8
     addx2   a5, a4, a4              /* opcode * 3 */
     addx4   a5, a5, a10             /* + opcode * 12 */
     l32i    a2, a5, 0
+    retw.n
+
+/* Wrappers around Mask ROM LLD instant procedures (param/ch_map/phys update + instant_proc_end):
+ * Hold TDM Phase 1 (100% BLE, no Wi-Fi Phase 0 RF mute) from the exact moment LLD arms an
+ * instant procedure until r_lld_instant_proc_end completes (or 800ms safety cap). */
+    .align 4
+_s3_llcp_hold_arm:
+    entry   sp, 16
+    movi    a4, g_s3_ble_now_ms
+    l32i    a5, a4, 0
+    movi    a6, 800
+    add     a5, a5, a6
+    bnez    a5, 1f
+    movi    a5, 1
+1:  movi    a4, g_s3_coex_llcp_hold_ms
+    s32i    a5, a4, 0
+    movi    a4, g_s3_coex_llcp_holds
+    l32i    a5, a4, 0
+    addi    a5, a5, 1
+    s32i    a5, a4, 0
+    retw.n
+
+    .align 4
+s3_lld_con_param_update_wrap:
+    /* Forward all 6 reg args (a2..a7) + up to 4 stack args ([sp+48..60] -> [sp+0..12]);
+     * frame=48 keeps [sp+16..31] (overflow8 extra save) & [sp+32..47] (base save) intact! */
+    entry   sp, 48
+    call8   _s3_llcp_hold_arm
+    l32i    a8, sp, 48; s32i a8, sp, 0
+    l32i    a8, sp, 52; s32i a8, sp, 4
+    l32i    a8, sp, 56; s32i a8, sp, 8
+    l32i    a8, sp, 60; s32i a8, sp, 12
+    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5; mov a14, a6; mov a15, a7
+    movi    a8, 0x4000429C          /* r_lld_con_param_update */
+    callx8  a8
+    mov     a2, a10
+    retw.n
+
+    .align 4
+s3_lld_con_ch_map_update_wrap:
+    entry   sp, 48
+    call8   _s3_llcp_hold_arm
+    l32i    a8, sp, 48; s32i a8, sp, 0
+    l32i    a8, sp, 52; s32i a8, sp, 4
+    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5; mov a14, a6; mov a15, a7
+    movi    a8, 0x40004194          /* r_lld_con_ch_map_update */
+    callx8  a8
+    mov     a2, a10
+    retw.n
+
+    .align 4
+s3_lld_con_phys_update_wrap:
+    entry   sp, 48
+    call8   _s3_llcp_hold_arm
+    l32i    a8, sp, 48; s32i a8, sp, 0
+    l32i    a8, sp, 52; s32i a8, sp, 4
+    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5; mov a14, a6; mov a15, a7
+    movi    a8, 0x400042A8          /* r_lld_con_phys_update */
+    callx8  a8
+    mov     a2, a10
+    retw.n
+
+    .align 4
+s3_lld_instant_proc_end_wrap:
+    entry   sp, 48
+    movi    a8, g_s3_coex_llcp_hold_ms
+    movi    a9, 0
+    s32i    a9, a8, 0
+    l32i    a8, sp, 48; s32i a8, sp, 0
+    l32i    a8, sp, 52; s32i a8, sp, 4
+    mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5; mov a14, a6; mov a15, a7
+    movi    a8, 0x400044E8          /* r_lld_instant_proc_end */
+    callx8  a8
+    mov     a2, a10
     retw.n
 
     .align 4
@@ -1305,7 +1402,19 @@ s3_ble_ctrl_start:
     movi    a4, g_s3_coex_phase;   movi a5, 1;   s32i a5, a4, 0
     movi    a4, g_s3_coex_last_us;               s32i a10, a4, 0
     movi    a4, g_s3_coex_bt_boost_ms; movi a5, 0; s32i a5, a4, 0
-    movi    a2, 0
+    movi    a4, g_s3_coex_llcp_hold_ms;            s32i a5, a4, 0
+    /* If Wi-Fi was already up before BLE started (e.g. watchdog BLE restart),
+     * schedule a channel/AGC re-arm on the very first Phase 0 Wi-Fi window
+     * because s3_bt_power_clocks_init touched shared 0x6001Cxxx BB registers. */
+    movi    a4, g_s3_wifi_up
+    beqz    a4, 2f
+    l32i    a5, a4, 0
+    beqz    a5, 2f
+    movi    a4, g_s3_wifi_ch_pend
+    beqz    a4, 2f
+    movi    a5, 1
+    s32i    a5, a4, 0
+2:  movi    a2, 0
     retw.n
     .size s3_ble_ctrl_start, .-s3_ble_ctrl_start
 
@@ -1323,6 +1432,7 @@ s3_ble_ctrl_stop:
     movi    a4, g_s3_ble_running;    movi a5, 0; s32i a5, a4, 0
     movi    a4, g_s3_ble_adv_active;             s32i a5, a4, 0
     movi    a4, g_s3_coex_phase;                 s32i a5, a4, 0
+    movi    a4, g_s3_coex_llcp_hold_ms;          s32i a5, a4, 0
     /* Disable BT HW auto-frequency hopping so Wi-Fi I2C RFPLL reg writes take effect */
     movi    a4, 0x6000E0C4
     l32i    a5, a4, 0
@@ -1398,6 +1508,33 @@ s3_ble_ctrl_poll:
     l32i    a9, a8, 0
     sub     a9, a5, a9                      /* a9 = elapsed_ms */
 
+    /* Check if timing-critical LLCP instant hold is active -> hold Phase 1 (100% BLE, no Phase 0!) */
+    movi    a10, g_s3_coex_llcp_hold_ms
+    l32i    a11, a10, 0
+    beqz    a11, .Ltdm_chk_boost
+    sub     a12, a5, a11
+    bgez    a12, .Ltdm_llcp_exp
+    bnez    a7, .Ltdm_done
+    movi    a11, 0x60033D08                 /* S3_WMAC_TXQ0_PLCP0: check Wi-Fi TX in-flight */
+    memw
+    l32i    a12, a11, 0
+    movi    a14, 0xC0000000
+    bnone   a12, a14, .Ltdm_enter_bt
+    movi    a14, 8
+    bltu    a9, a14, .Ltdm_done
+    movi    a14, 0x3FFFFFFF
+    and     a12, a12, a14
+    s32i    a12, a11, 0
+    movi    a11, 0x60033CA4
+    movi    a12, 0x00FF07FF
+    s32i    a12, a11, 0
+    memw
+    j       .Ltdm_enter_bt
+.Ltdm_llcp_exp:
+    movi    a12, 0
+    s32i    a12, a10, 0
+
+.Ltdm_chk_boost:
     /* Check if BLE GATT discovery boost is active -> a13 = 1 (160ms BT / 25ms Wi-Fi) else 0 */
     movi    a13, 0
     movi    a10, g_s3_coex_bt_boost_ms

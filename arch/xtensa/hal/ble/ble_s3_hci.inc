@@ -97,6 +97,10 @@ g_s3_hci_rx_cnt:        .space 4        /* Diagnostic counter: C2H packets seen 
 g_s3_supervision_ms:    .space 4        /* Active link only, 0 = unknown */
     .globl g_s3_link_epoch
 g_s3_link_epoch:        .space 4        /* Never reset by a controller restart */
+    .globl g_s3_coex_llcp_hold_ms
+g_s3_coex_llcp_hold_ms: .space 4        /* Hold TDM Phase 1 (BLE) across LLCP instant window */
+    .globl g_s3_coex_llcp_holds
+g_s3_coex_llcp_holds:   .space 4        /* Diagnostic count of LLCP instant holds */
 g_s3_hci_last_evt:      .space 4        /* Diagnostic: last [type,evt,subevt,status] */
 g_s3_ble_last_adv_rc:   .space 4        /* Diagnostic: return code of start_adv */
 g_s3_last_disc_reason:  .space 4        /* Persistent last HCI Disconnect reason byte */
@@ -493,6 +497,10 @@ s3_hci_on_rx_from_ctrl:
     movi    a5, g_s3_hci_conn_handle
     l32i    a5, a5, 0
     bne     a4, a5, .Lhrx_ret
+    /* Connection update instant completed on this link: release LLCP Phase-1 hold early */
+    movi    a4, g_s3_coex_llcp_hold_ms
+    movi    a5, 0
+    s32i    a5, a4, 0
     addi    a10, a2, 11
     call8   _s3_supervision
     retw.n
@@ -500,7 +508,28 @@ s3_hci_on_rx_from_ctrl:
 /* LE Remote Connection Parameter Request (subevt 0x06): accept peer parameters via 0x2020 */
 .Lhrx_conn_param_req:
     movi    a9, 14
-    bltu    a3, a9, .Lhrx_ret
+    bne     a3, a9, .Lhrx_ret
+    /* A delayed request must not change parameters after a reconnect. */
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    beqz    a4, .Lhrx_ret
+    l8ui    a4, a2, 4
+    l8ui    a5, a2, 5
+    extui   a5, a5, 0, 4
+    slli    a5, a5, 8
+    or      a4, a4, a5
+    movi    a5, g_s3_hci_conn_handle
+    l32i    a5, a5, 0
+    bne     a4, a5, .Lhrx_ret
+    /* Hold TDM Phase 1 (BLE) across the upcoming LL_CONNECTION_UPDATE_IND instant */
+    movi    a4, g_s3_ble_now_ms
+    l32i    a5, a4, 0
+    movi    a6, 650
+    add     a5, a5, a6
+    bnez    a5, 1f
+    movi    a5, 1
+1:  movi    a4, g_s3_coex_llcp_hold_ms
+    s32i    a5, a4, 0
     movi    a8, g_s3_hci_pkt_buf
     movi    a9, 0x01; s8i a9, a8, 0
     movi    a9, 0x20; s8i a9, a8, 1
@@ -784,6 +813,8 @@ s3_hci_on_rx_from_ctrl:
     movi    a5, g_s3_adv_restart_at;   s32i a6, a5, 0
     addi    a4, a4, 200
     movi    a5, g_s3_coex_bt_boost_ms; s32i a4, a5, 0
+    movi    a4, 0
+    movi    a5, g_s3_coex_llcp_hold_ms; s32i a4, a5, 0
     movi    a5, g_ui_ble_pin_active
     beqz    a5, 1f
     movi    a4, 0
@@ -1516,6 +1547,7 @@ hal_ble_stop:
     movi    a5, g_s3_txq_head;         s32i a4, a5, 0
     movi    a5, g_s3_txq_tail;         s32i a4, a5, 0
     movi    a5, g_s3_txq_count;        s32i a4, a5, 0
+    movi    a5, g_s3_coex_llcp_hold_ms; s32i a4, a5, 0
 .Lhbsp_done:
     retw.n
     .size hal_ble_stop, .-hal_ble_stop
@@ -1533,7 +1565,9 @@ hal_ble_poll:
     movi    a4, g_s3_ble_now_ms
     s32i    a2, a4, 0
 
-    /* 0. Periodic 15s thermal RFPLL VCO cap tracking (~150 us; only in BLE Phase 1) */
+    /* Tracking temporarily stops hopping and retunes the shared PLL. Leave
+       the deadline pending while connected or while the controller has work.
+       Cold-start calibration is independent of this maintenance pass. */
     movi    a4, g_s3_rf_track_ms
     l32i    a5, a4, 0
     bnez    a5, 10f
@@ -1542,6 +1576,15 @@ hal_ble_poll:
 10: sub     a6, a2, a5
     movi    a7, 15000
     bltu    a6, a7, 11f
+    movi    a7, g_s3_hci_conn_valid
+    l32i    a7, a7, 0
+    bnez    a7, 11f
+    movi    a7, g_s3_ble_adv_active
+    l32i    a7, a7, 0
+    beqz    a7, 11f
+    movi    a7, g_s3_ble_sched_pend
+    l32i    a7, a7, 0
+    bnez    a7, 11f
     movi    a7, g_s3_coex_phase
     beqz    a7, 11f
     l32i    a7, a7, 0
@@ -1687,6 +1730,11 @@ hal_ble_send_frame:
     /* A NUS packet has no continuation marker. Never report success
      * for a prefix: higher layers must retain an unaccepted message. */
     movi    a4, g_s3_ble_host
+    /* Match _s3_txq_drain before the caller commits its inbox head. */
+    l8ui    a5, a4, BLE_OFF_AUTH
+    beqz    a5, .Lhbsf_drop
+    l16ui   a5, a4, BLE_OFF_CCCD
+    bbci    a5, 0, .Lhbsf_drop
     l16ui   a5, a4, BLE_OFF_MTU
     addi    a6, a3, 3
     bltu    a5, a6, .Lhbsf_drop
@@ -1750,7 +1798,8 @@ hal_s3_ble_link_info:
 1:  retw.n
     .size hal_s3_ble_link_info, .-hal_s3_ble_link_info
 
-/* u32 hal_ble_tx_has_room(void) -> 1 if room (or disconnected), 0 if full */
+/* Keep early commands in RX until the peer can receive replies. The link's
+ * queues are flushed on disconnect, so a new session cannot inherit them. */
     .align 4
     .globl hal_ble_tx_has_room
     .type hal_ble_tx_has_room, @function
@@ -1759,6 +1808,11 @@ hal_ble_tx_has_room:
     movi    a4, g_s3_hci_conn_valid
     l32i    a4, a4, 0
     beqz    a4, 1f
+    movi    a4, g_s3_ble_host
+    l8ui    a5, a4, BLE_OFF_AUTH
+    beqz    a5, 2f
+    l16ui   a5, a4, BLE_OFF_CCCD
+    bbci    a5, 0, 2f
     movi    a4, g_s3_txq_count
     l32i    a4, a4, 0
     bgeui   a4, S3_TXQ_SLOTS, 2f

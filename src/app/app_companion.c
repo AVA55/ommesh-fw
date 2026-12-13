@@ -221,6 +221,23 @@ extern u8   g_oled_fb[1024];
 extern u8   g_nvm_stage[NVM_STAGE_SIZE];
 extern u32  g_ui_ble_pin_active __attribute__((weak));
 extern u32  g_s3_ble_running    __attribute__((weak));
+extern u32  g_s3_link_epoch     __attribute__((weak));
+extern u32  g_s3_coex_llcp_holds __attribute__((weak));
+extern u32  g_s3_coex_llcp_hold_ms __attribute__((weak));
+extern u32  hal_s3_ble_link_info(void) __attribute__((weak));
+
+static u32 comp_link_epoch(void) {
+    const u32 *p = (const u32 *)mc_weak_ptr((void *)&g_s3_link_epoch);
+    return p ? *p : 0u;
+}
+
+static u32 comp_link_ready(void) {
+    u32 (*info)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_s3_ble_link_info);
+    return info && (info() & 0x30000u) == 0x30000u;
+}
+
+static void comp_report_ble_recovery(void);
+static void comp_report_ble_llcp(void);
 extern u32  mc_wifi_rt_is_awake(void) __attribute__((weak));
 
 extern void hal_wdt_feed(void);
@@ -543,9 +560,7 @@ static void comp_send_push(const u8 *frame, u32 total_len) {
     hal_serial_write(frame, total_len);
     if (total_len > 3u) {
 #if defined(ARCH_XTENSA)
-        extern u32 hal_s3_ble_link_info(void) __attribute__((weak));
-        u32 (*linfo)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_s3_ble_link_info);
-        if (!linfo || (linfo() & 0x30000u) == 0x30000u)
+        if (comp_link_ready())
 #endif
             hal_ble_send_frame(frame + 3, total_len - 3u);
     }
@@ -1462,6 +1477,16 @@ static u32 comp_poll_ble(u32 now_ms) {
 #endif
 #else
     hal_ble_poll(now_ms);
+#if defined(ARCH_XTENSA)
+    /* A disconnect and the following connect can both happen between polls. */
+    static u32 previous_epoch;
+    u32 epoch = comp_link_epoch();
+    if (epoch != previous_epoch) {
+        previous_epoch = epoch;
+        mc_companion_ble_sync_cancel();
+        mc_companion_cancel_iter(COMP_LINK_BLE);
+    }
+#endif
     if (hal_ble_is_connected() == 0u) {
 #if defined(MC_ALERT_FEATURE) && MC_ALERT_HAS_PIEZO
         mc_alert_clear_focus();
@@ -1485,6 +1510,9 @@ static u32 comp_poll_ble(u32 now_ms) {
     for (;;) {
         /* F-COMP-002/B6: defer BLE RX while the USB frame assembler owns g_frm_in. */
         if (g_frm_state != 0u) break;
+#if defined(ARCH_XTENSA)
+        if (!hal_ble_tx_has_room()) break;
+#endif
         u32 plen = hal_ble_recv_frame(g_ble_rx_frame, 256u);
         if (plen == 0u) break;
         did_work = 1u;
@@ -1861,6 +1889,16 @@ static void comp_poll_serial(u32 now_ms) {
                     u32 n = g_line_len;
                     g_line_len = 0u;
                     if (n > 0u && g_line_buf[0] == '$') {
+#if defined(ARCH_XTENSA)
+                        if (mc_str_eq(g_line_buf, n, "$OMMESH,RECOVERY")) {
+                            comp_report_ble_recovery();
+                            return;
+                        }
+                        if (mc_str_eq(g_line_buf, n, "$OMMESH,LLCP")) {
+                            comp_report_ble_llcp();
+                            return;
+                        }
+#endif
                         if (mc_fault_marker_local_command(g_line_buf, n)) return;
                         u32 ok = mc_gps_parse_nmea(g_gps_st, g_line_buf, n, now_ms);
 #if defined(ARCH_RV32)
@@ -2705,6 +2743,43 @@ extern u32  g_s3_supervision_ms __attribute__((weak));
 
 static McBleRecovery g_comp_ble_recovery;
 static u32 g_comp_ble_last_sample;
+static u32 g_comp_ble_restarts;
+
+/* USB only. Distinguish an epoch change from a controller or board restart. */
+static void comp_report_ble_recovery(void) {
+    const McBleRecovery *s = &g_comp_ble_recovery;
+    const u32 words[] = {hal_millis(), comp_link_epoch(), g_comp_ble_restarts,
+        s->hard_ms[0], s->last_irq_ms, s->last_progress_ms, s->supervision_ms,
+        s->ready_samples, s->irq, s->hci};
+    u8 out[5u + sizeof(words) / sizeof(words[0]) * 9u + 2u];
+    memcpy(out, "[REC]", 5u);
+    u32 p = 5u;
+    for (u32 i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+        out[p++] = ' ';
+        for (u32 j = 0; j < 8u; ++j)
+            out[p++] = (u8)"0123456789ABCDEF"[(words[i] >> (28u - 4u * j)) & 15u];
+    }
+    out[p++] = '\r';
+    out[p++] = '\n';
+    hal_serial_write(out, p);
+}
+
+static void comp_report_ble_llcp(void) {
+    const u32 *hc = (const u32 *)mc_weak_ptr((void *)&g_s3_coex_llcp_holds);
+    const u32 *hm = (const u32 *)mc_weak_ptr((void *)&g_s3_coex_llcp_hold_ms);
+    const u32 words[] = {hal_millis(), hc ? *hc : 0u, hm ? *hm : 0u};
+    u8 out[6u + sizeof(words) / sizeof(words[0]) * 9u + 2u];
+    memcpy(out, "[LLCP]", 6u);
+    u32 p = 6u;
+    for (u32 i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+        out[p++] = ' ';
+        for (u32 j = 0; j < 8u; ++j)
+            out[p++] = (u8)"0123456789ABCDEF"[(words[i] >> (28u - 4u * j)) & 15u];
+    }
+    out[p++] = '\r';
+    out[p++] = '\n';
+    hal_serial_write(out, p);
+}
 
 static void comp_watch_ble_irq(u32 now_ms) {
     if (g_esp_sim_flash_ptr != 0u) return;
@@ -2719,12 +2794,14 @@ static void comp_watch_ble_irq(u32 now_ms) {
     u32 enabled = g_app_ble_active && g_rptr_ble_en && c[0] && (c[6] & (1u << 13)) &&
                   !g_esp_ota_reboot_req && !g_cli_prefs.erase_req && !g_low_batt_sleep_req &&
                   !g_comp_explicit_save_req && !(g_node_state.flags & (NODE_FLAG_REBOOT | NODE_FLAG_POWEROFF)) &&
-                  g_ui_ota_state == 0u && g_frm_state == 0u && g_line_len == 0u;
+                  g_ui_ota_state == 0u;
+    g_comp_ble_recovery.defer_actions = g_frm_state != 0u || g_line_len != 0u;
     u32 *sv = (u32 *)mc_weak_ptr((void *)&g_s3_supervision_ms);
     g_comp_ble_recovery.supervision_ms = sv ? *sv : 0u;
     u32 action = mc_ble_recovery_tick(&g_comp_ble_recovery, now_ms, c[4],
                                      h[2] >> 16u, enabled,
-                                     (h[1] >> 8u) & 1u, h[1] & 1u, c[1]);
+                                     (h[1] >> 8u) & 1u, h[1] & 1u, c[1],
+                                     comp_link_epoch(), comp_link_ready());
     if (action == MC_BLE_RECOVERY_NONE) return;
     if (action == MC_BLE_RECOVERY_REARM) {
         u32 (*rearm)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_s3_ble_rearm_idle);
@@ -2732,6 +2809,9 @@ static void comp_watch_ble_irq(u32 now_ms) {
         return;
     }
     /* Hard controller restart while preserving current pairings in RAM. */
+    ++g_comp_ble_restarts;
+    mc_companion_ble_sync_cancel();
+    mc_companion_cancel_iter(COMP_LINK_BLE);
     hal_wdt_feed();
     hal_ble_stop();
     u32 (*snap)(const u8 **, u32 *) = (u32 (*)(const u8 **, u32 *))mc_weak_ptr((void *)hal_s3_ble_snapshot_bonds);
