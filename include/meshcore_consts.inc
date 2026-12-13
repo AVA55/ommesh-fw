@@ -590,6 +590,7 @@
 .equ ANON_REQ_TYPE_FW_QUERY,        0x1C
 .equ ANON_REQ_TYPE_FW_GET,          0x1D
 .equ ANON_REQ_TYPE_TIME,            0x1E
+.equ ANON_REQ_TYPE_MCSP,            0x1F
 .equ FEAT1_TIME_SERVER,             0x4000
 .equ TIME_BEACON_DATA_TYPE,         0xFF01
 .equ TIME_CHAN_HASH,                0xE4

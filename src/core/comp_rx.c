@@ -18,6 +18,8 @@ extern u32  mc_mcsp_client_is_delivered_dm(const McspClient *cli, const u8 sende
 extern u32  mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
                                        const u8 peer_pub32[32],
                                        const u8 *plain, u32 dec_len, u32 now_ms) __attribute__((weak));
+extern void mc_mcsp_client_note_rx_path(McspClient *cli, u8 rx_hdr, u8 rx_path_len,
+                                        const u8 *rx_path) __attribute__((weak));
 extern McspClient g_mcsp_client __attribute__((weak));
 
 typedef struct {
@@ -67,6 +69,22 @@ static i32 rx_decrypt_peer_dg(const NodeState *node, const Packet *pkt,
             cmp_fmt_short_hex(rc->peer_pub32, rc->peer_name);
         }
         return dlen;
+    }
+    /* Fallback: active MCSP public catchup peer even if not yet in g_comp_contacts */
+    {
+        McspClient *mcli = (McspClient *)mc_weak_ptr(&g_mcsp_client);
+        if (mcli && (mcli->active || mcli->tx_state != MCSP_TX_IDLE) &&
+            mcli->peer_pub32[0] == src_hash) {
+            memcpy(rc->peer_pub32, mcli->peer_pub32, 32u);
+            if (mc_ed25519_key_exchange(node->prv_key, rc->peer_pub32, rc->secret32)) {
+                i32 dlen = mc_mac_then_decrypt(rc->secret32, rc->plain, pkt->payload + 2u, plen - 2u);
+                if (dlen >= min_dec_len) {
+                    rc->slot = 0;
+                    cmp_fmt_short_hex(rc->peer_pub32, rc->peer_name);
+                    return dlen;
+                }
+            }
+        }
     }
     return 0;
 }
@@ -234,12 +252,16 @@ static u32 handle_rx_ack(NodeState *node, const Packet *pkt, u32 ack_crc,
 
 static u32 emit_msg_waiting(u8 *out_push);
 
-static u32 handle_resp_data(NodeState *node, const RxPeerCtx *rc, const u8 *data, u32 dlen, u8 *out_push) {
+static u32 handle_resp_data(NodeState *node, const Packet *pkt, const RxPeerCtx *rc,
+                            const u8 *data, u32 dlen, u8 *out_push) {
     McspClient *mcli = (McspClient *)mc_weak_ptr(&g_mcsp_client);
     if (dlen >= 6u && mcli && mc_mcsp_client_handle_resp) {
         u32 prev_q = g_msgq_count;
         if (mc_mcsp_client_handle_resp(mcli, node, rc->peer_pub32,
                                        data, dlen, node ? node->uptime_ms : 0u)) {
+            if (pkt && mc_mcsp_client_note_rx_path) {
+                mc_mcsp_client_note_rx_path(mcli, pkt->header, pkt->path_len, pkt->path);
+            }
             if (g_msgq_count > prev_q) return emit_msg_waiting(out_push);
             return 0u; /* Consumed (or dropped as stale MCSP) before LOGIN/STATUS */
         }
@@ -706,7 +728,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             rc.slot && rc.slot->out_path_len != OUT_PATH_UNKNOWN) {
             rx_build_reciprocal_path(node, pkt, rc.slot, rc.secret32, out_ack_pkt, 3000u);
         }
-        return handle_resp_data(node, &rc, rc.plain, (u32)dlen, out_push_frame);
+        return handle_resp_data(node, pkt, &rc, rc.plain, (u32)dlen, out_push_frame);
     }
 
     if (ptype == MC_PT_PATH) {
@@ -775,7 +797,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             return emit_ack_match(node, mc_rd_le32(rc.plain + k + 1u), out_push_frame, 0, 0);
         }
         if (extra_type == MC_PT_RESPONSE && k + 1u < (u32)dlen) {
-            return handle_resp_data(node, &rc, rc.plain + k + 1u, (u32)dlen - (k + 1u), out_push_frame);
+            return handle_resp_data(node, pkt, &rc, rc.plain + k + 1u, (u32)dlen - (k + 1u), out_push_frame);
         }
         if (!rc.slot || !out_push_frame || path_locked) return 0u;
         out_push_frame[0] = COMP_FRAME_OUT;

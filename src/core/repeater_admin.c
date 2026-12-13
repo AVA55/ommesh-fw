@@ -9,6 +9,8 @@ extern u32  mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *ou
 extern u32  mc_ota_dispatch_active(u8 req_type, const u8 *data, u32 len, u8 *reply, u32 cap) __attribute__((weak));
 extern u32  mc_timeserve_handle_req(NodeState *node, const Packet *pkt, const u8 *secret32,
                                     const u8 *plain, u32 plain_len, Packet *out_reply_pkt) __attribute__((weak));
+extern u32  mc_spooler_rx_anon_req(NodeState *node, const Packet *pkt, const u8 secret32[32],
+                                   const u8 *plain, u32 dec_len, Packet *out_reply_pkt) __attribute__((weak));
 extern u32  mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec,
                               u8 *reply_out, u32 reply_cap) __attribute__((weak));
 extern u32  hal_sensors_poll_lpp(u8 *buf, u32 cap, u32 cur_len) __attribute__((weak));
@@ -139,6 +141,10 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
         if (kind == ANON_REQ_TYPE_TIME) {
             if (!mc_timeserve_handle_req) return 0u;
             return mc_timeserve_handle_req(node, pkt, secret, plain, (u32)dec_len, out_reply_pkt) ? 1u : 0u;
+        }
+        if (kind == ANON_REQ_TYPE_MCSP) {
+            if (!mc_spooler_rx_anon_req || !out_reply_pkt) return 0u;
+            return mc_spooler_rx_anon_req(node, pkt, secret, plain, (u32)dec_len, out_reply_pkt) ? 1u : 0u;
         }
         u32 is_fw = (kind == ANON_REQ_TYPE_FW_QUERY || kind == ANON_REQ_TYPE_FW_GET) ? 1u : 0u;
         if (!is_fw && (kind < ANON_REQ_TYPE_REGIONS || kind > ANON_REQ_TYPE_BASIC)) {

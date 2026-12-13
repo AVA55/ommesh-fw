@@ -471,6 +471,7 @@
 #define ANON_REQ_TYPE_FW_QUERY           (0x1C)
 #define ANON_REQ_TYPE_FW_GET             (0x1D)
 #define ANON_REQ_TYPE_TIME               (0x1E)
+#define ANON_REQ_TYPE_MCSP               (0x1F)
 #define FEAT1_TIME_SERVER                (0x4000)
 #define TIME_BEACON_DATA_TYPE            (0xFF01)
 #define TIME_CHAN_HASH                   (0xE4)
@@ -805,6 +806,9 @@
 #define MCSP_INGEST_FOREIGN_TAG          (4)
 #define MCSP_INGEST_QUEUE_FULL           (5)
 #define MCSP_INGEST_CORRUPT              (6)
+#define MCSP_MODE_PUBLIC                 (0)
+#define MCSP_MODE_ACL                    (1)
+#define MCSP_RATE_MIN_MS                 (400)
 
 /* === From include/wifi_consts.inc === */
 #define WLAN_FC_TYPE_MGMT                (0x00)

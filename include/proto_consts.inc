@@ -85,3 +85,6 @@
 .equ MCSP_INGEST_FOREIGN_TAG, 4
 .equ MCSP_INGEST_QUEUE_FULL, 5
 .equ MCSP_INGEST_CORRUPT,    6
+.equ MCSP_MODE_PUBLIC,       0           /* Open to any ommesh-fw companion via ANON_REQ */
+.equ MCSP_MODE_ACL,          1           /* Restricted to explicit spooler_acl entries */
+.equ MCSP_RATE_MIN_MS,       400         /* Min interval per client / public anon session */

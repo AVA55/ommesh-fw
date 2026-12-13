@@ -14,6 +14,7 @@ extern u32 mc_companion_ingest_archived(NodeState *node, u32 spool_seq,
                                         u8 ptype, const u8 *raw, u32 raw_len) __attribute__((weak));
 extern u32 mc_companion_msgq_free_slots(void) __attribute__((weak));
 extern u32 mc_companion_msgq_archive_count(void) __attribute__((weak));
+extern CliPrefs g_cli_prefs __attribute__((weak));
 
 SpoolServer g_spool_server;
 McspClient  g_mcsp_client;
@@ -256,10 +257,11 @@ u32 mc_mcsp_decode_resp_hdr(const u8 *plain, u32 dec_len, McspRespHdr *out) {
 void mc_spool_server_init(SpoolServer *srv) {
     if (!srv) return;
     memset(srv, 0, sizeof(*srv));
-    srv->allow_grp  = 1u;
-    srv->strict_ttl = 1u;
-    srv->ttl_secs   = MCSP_DEFAULT_TTL_S;
-    srv->next_seq   = 1u;
+    srv->allow_grp   = 1u;
+    srv->strict_ttl  = 1u;
+    srv->public_mode = 1u; /* MCSP v2.2: open for all companions via ANON_REQ by default */
+    srv->ttl_secs    = MCSP_DEFAULT_TTL_S;
+    srv->next_seq    = 1u;
 }
 
 static void idx_push(SpoolServer *srv, u32 seq_id, u32 flash_off,
@@ -412,6 +414,7 @@ u32 mc_spool_esp_mount_safe(SpoolServer *srv, const SpoolFlashOps *fl,
     if (!ok0 || !ok1) {
         srv->partition_valid = 0u;
         srv->needs_format    = 1u;
+        srv->enabled         = 0u; /* Never run over unformatted foreign data */
         return 0u;
     }
     return mc_spool_server_mount(srv, fl, spool_base, spool_size, 30u, default_epoch, boot_gen);
@@ -968,8 +971,138 @@ u32 mc_spool_handle_req_plain(SpoolServer *srv, const u8 client_pub32[32],
 }
 
 /* ============================================================================
- * 5. Repeater RX Hook (Read-Only spooler_acl) & CLI
+ * 5. Repeater RX Hooks (Public ANON_REQ + Read-Only ACL + Multi-Hop) & CLI
  * ============================================================================ */
+static u32 mcsp_reverse_path(u8 path_len, const u8 *in_path, u8 *out_path) {
+    u32 hsz = (u32)(path_len >> 6) + 1u;
+    if (hsz > 3u) return 0u;
+    u32 cnt = (u32)(path_len & MC_PATH_HASH_COUNT_MASK);
+    if (cnt * hsz > MC_MAX_PATH_SIZE) return 0u;
+    for (u32 i = 0u; i < cnt; i++) {
+        memcpy(out_path + i * hsz, in_path + (cnt - 1u - i) * hsz, hsz);
+    }
+    return 1u;
+}
+
+static u32 spool_acl_has(const SpoolServer *srv, const u8 pub32[32]) {
+    if (!srv || !pub32) return 0u;
+    for (u32 i = 0u; i < MCSP_ACL_MAX; i++) {
+        if (srv->acl[i].used && memcmp(srv->acl[i].pub32, pub32, 32u) == 0) return 1u;
+    }
+    return 0u;
+}
+
+static SpoolSession *spool_find_latest_session(SpoolServer *srv, const u8 pub32[32]) {
+    SpoolSession *best = NULL;
+    for (u32 i = 0u; i < SPOOL_SESS_MAX; i++) {
+        SpoolSession *s = &srv->sessions[i];
+        if (s->used && memcmp(s->client_pub32, pub32, 32u) == 0) {
+            if (!best || (i32)(s->last_act_ms - best->last_act_ms) >= 0) best = s;
+        }
+    }
+    return best;
+}
+
+static void spool_build_reply_pkt(NodeState *node, SpoolServer *srv,
+                                  const Packet *in_pkt, const u8 client_pub32[32],
+                                  const u8 secret[32], const u8 *reply_plain, u32 rlen,
+                                  Packet *out_reply_pkt) {
+    u8 in_route = in_pkt->header & MC_PH_ROUTE_MASK;
+    u32 in_is_flood = (in_route == MC_ROUTE_FLOOD || in_route == MC_ROUTE_TRANSPORT_FLOOD) ? 1u : 0u;
+    u32 in_hops = (u32)(in_pkt->path_len & MC_PATH_HASH_COUNT_MASK);
+    SpoolSession *sess = spool_find_latest_session(srv, client_pub32);
+
+    /* Learn reverse DIRECT path whenever a FLOOD request arrives via intermediate repeaters */
+    if (sess) {
+        if (in_is_flood) {
+            if (mcsp_reverse_path(in_pkt->path_len, in_pkt->path, sess->ret_path)) {
+                sess->ret_path_len   = in_pkt->path_len;
+                sess->ret_path_valid = 1u;
+                sess->ret_was_flood  = 1u;
+            }
+        } else if (!sess->ret_path_valid) {
+            sess->ret_path_len   = (u8)(in_pkt->path_len & 0xC0u);
+            sess->ret_path_valid = 1u;
+            sess->ret_was_flood  = 0u;
+        }
+    }
+
+    memset(out_reply_pkt, 0, PKT_OFF_PATH);
+    u8 out_route = MC_ROUTE_DIRECT;
+    u8 out_plen  = 0u;
+    if (in_is_flood && in_hops > 0u) {
+        /* Reply FLOOD once so Companion also learns the forward [R1..Rn] route through standard repeaters */
+        out_route = MC_ROUTE_FLOOD;
+        out_plen  = 0u;
+    } else if (sess && sess->ret_path_valid) {
+        out_route = MC_ROUTE_DIRECT;
+        out_plen  = sess->ret_path_len;
+        u32 hsz = (u32)(out_plen >> 6) + 1u;
+        u32 cnt = (u32)(out_plen & MC_PATH_HASH_COUNT_MASK);
+        if (hsz <= 3u && cnt * hsz <= MC_MAX_PATH_SIZE && cnt > 0u) {
+            memcpy(out_reply_pkt->path, sess->ret_path, cnt * hsz);
+        } else {
+            out_plen = 0u;
+        }
+    }
+
+    out_reply_pkt->header     = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | out_route);
+    out_reply_pkt->path_len   = out_plen;
+    out_reply_pkt->payload[0] = client_pub32[0];
+    out_reply_pkt->payload[1] = node->pub_key[0];
+    u32 elen = mc_encrypt_then_mac(secret, &out_reply_pkt->payload[2], reply_plain, rlen);
+    out_reply_pkt->payload_len = (u16)(elen + 2u);
+}
+
+static u32 spool_dispatch_decrypted(NodeState *node, const Packet *pkt,
+                                    const u8 client_pub32[32], const u8 secret[32],
+                                    const u8 *plain, u32 dec_len, Packet *out_reply_pkt) {
+    u8 reply_plain[MCSP_PLAIN_MAX];
+    u8 cq = (node->rtc_sec >= 1700000000u) ? 2u : 0u;
+    u32 now_ts = (cq >= 2u) ? node->rtc_sec : mc_udiv32(node->uptime_ms, 1000u);
+    u32 rlen = mc_spool_handle_req_plain(&g_spool_server, client_pub32, plain, dec_len,
+                                         now_ts, cq, node->uptime_ms,
+                                         reply_plain, sizeof(reply_plain));
+    if (rlen == 0u) {
+        out_reply_pkt->payload_len = 0u;
+        return 1u;
+    }
+    spool_build_reply_pkt(node, &g_spool_server, pkt, client_pub32, secret,
+                          reply_plain, rlen, out_reply_pkt);
+    return 1u;
+}
+
+u32 mc_spooler_rx_anon_req(NodeState *node, const Packet *pkt, const u8 secret32[32],
+                           const u8 *plain, u32 dec_len, Packet *out_reply_pkt) {
+    if (!node || !pkt || !secret32 || !plain || !out_reply_pkt) return 0u;
+    if (!g_spool_server.enabled || !g_spool_server.partition_valid) return 0u;
+    if (dec_len < 20u || dec_len > MCSP_PLAIN_MAX) return 0u;
+    if (plain[4] != (u8)ANON_REQ_TYPE_MCSP) return 0u;
+
+    const u8 *client_pub32 = &pkt->payload[1];
+    u32 in_acl = spool_acl_has(&g_spool_server, client_pub32);
+    if (!g_spool_server.public_mode && !in_acl) {
+        g_spool_server.stat_rejected++;
+        return 0u;
+    }
+
+    /* Public anti-DoS rate-limit on non-ACL ANON_REQ bursts */
+    u32 now_ms = node->uptime_ms;
+    if (!in_acl && g_spool_server.last_anon_ms != 0u &&
+        (u32)(now_ms - g_spool_server.last_anon_ms) < (u32)MCSP_RATE_MIN_MS) {
+        g_spool_server.stat_rejected++;
+        return 0u;
+    }
+    g_spool_server.last_anon_ms = now_ms ? now_ms : 1u;
+
+    /* Translate ANON_REQ_TYPE_MCSP (0x1F) -> REQ_TYPE_MCSP_PAGE (0x0A) and process */
+    u8 req_plain[MCSP_PLAIN_MAX];
+    memcpy(req_plain, plain, dec_len);
+    req_plain[4] = (u8)REQ_TYPE_MCSP_PAGE;
+    return spool_dispatch_decrypted(node, pkt, client_pub32, secret32,
+                                    req_plain, dec_len, out_reply_pkt);
+}
+
 u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {
     if (!node || !pkt || !out_reply_pkt) return 0u;
     if (!g_spool_server.enabled) return 0u;
@@ -981,6 +1114,7 @@ u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
     u8 secret[32];
     u8 plain[MC_MAX_PACKET_PAYLOAD];
 
+    /* 1. Try explicit read-only spooler_acl entries */
     for (u32 idx = mc_spool_acl_find(&g_spool_server, src_hash, 0u);
          idx < MCSP_ACL_MAX;
          idx = mc_spool_acl_find(&g_spool_server, src_hash, idx + 1u)) {
@@ -989,28 +1123,25 @@ u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
         i32 dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
         if (dec_len < 6) continue;
         if (plain[4] != REQ_TYPE_MCSP_PAGE && plain[4] != REQ_TYPE_MCSP_ACK) {
-            /* Do NOT swallow non-MCSP requests; let admin ACL handle them if eligible */
             return 0u;
         }
-        u8 reply_plain[MCSP_PLAIN_MAX];
-        u8 cq = (node->rtc_sec >= 1700000000u) ? 2u : 0u;
-        u32 now_ts = (cq >= 2u) ? node->rtc_sec : mc_udiv32(node->uptime_ms, 1000u);
-        u32 rlen = mc_spool_handle_req_plain(&g_spool_server, cand, plain, (u32)dec_len,
-                                             now_ts, cq, node->uptime_ms,
-                                             reply_plain, sizeof(reply_plain));
-        if (rlen == 0u) {
-            out_reply_pkt->payload_len = 0u;
-            return 1u;
+        return spool_dispatch_decrypted(node, pkt, cand, secret, plain, (u32)dec_len, out_reply_pkt);
+    }
+
+    /* 2. In public mode, also match active ephemeral sessions opened via MC_PT_ANON_REQ */
+    if (g_spool_server.public_mode) {
+        for (u32 i = 0u; i < SPOOL_SESS_MAX; i++) {
+            const SpoolSession *s = &g_spool_server.sessions[i];
+            if (!s->used || s->client_pub32[0] != src_hash) continue;
+            if (!mc_ed25519_key_exchange(node->prv_key, s->client_pub32, secret)) continue;
+            i32 dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
+            if (dec_len < 6) continue;
+            if (plain[4] != REQ_TYPE_MCSP_PAGE && plain[4] != REQ_TYPE_MCSP_ACK) {
+                return 0u; /* Ephemeral public session NEVER grants admin CLI/status */
+            }
+            return spool_dispatch_decrypted(node, pkt, s->client_pub32, secret,
+                                            plain, (u32)dec_len, out_reply_pkt);
         }
-        /* Strictly 1-hop MC_ROUTE_DIRECT response (never auto-fallback to FLOOD!) */
-        memset(out_reply_pkt, 0, PKT_OFF_PATH);
-        out_reply_pkt->header = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
-        out_reply_pkt->path_len = 0u;
-        out_reply_pkt->payload[0] = cand[0];
-        out_reply_pkt->payload[1] = node->pub_key[0];
-        u32 elen = mc_encrypt_then_mac(secret, &out_reply_pkt->payload[2], reply_plain, rlen);
-        out_reply_pkt->payload_len = (u16)(elen + 2u);
-        return 1u;
     }
     return 0u;
 }
@@ -1033,6 +1164,19 @@ static u32 parse_hex_pub32(const u8 *s, u32 len, u8 out32[32]) {
     return 1u;
 }
 
+static void spool_mark_prefs_dirty(void) {
+    CliPrefs *cp = (CliPrefs *)mc_weak_ptr(&g_cli_prefs);
+    if (cp) cp->prefs_dirty = 1u;
+}
+
+static void put_hex_bytes(u8 *out, u32 cap, u32 *pos, const u8 *src, u32 len) {
+    static const char hx[] = "0123456789ABCDEF";
+    for (u32 i = 0u; i < len; i++) {
+        mc_buf_putc(out, cap, pos, hx[src[i] >> 4]);
+        mc_buf_putc(out, cap, pos, hx[src[i] & 0x0Fu]);
+    }
+}
+
 u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) {
     (void)node;
     if (!cmd || !resp || cap == 0u) return 0u;
@@ -1041,6 +1185,19 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
 
     if (mc_str_eq(cmd, cmd_len, "get spooler")) {
         mc_buf_puts(resp, cap, &pos, g_spool_server.enabled ? "> on" : "> off");
+        mc_buf_puts(resp, cap, &pos, g_spool_server.public_mode ? " (public)" : " (acl)");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "set spooler mode public")) {
+        g_spool_server.public_mode = 1u;
+        spool_mark_prefs_dirty();
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "set spooler mode acl")) {
+        g_spool_server.public_mode = 0u;
+        spool_mark_prefs_dirty();
+        mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "set spooler on")) {
@@ -1051,6 +1208,7 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
             return pos;
         }
         g_spool_server.enabled = 1u;
+        spool_mark_prefs_dirty();
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -1061,12 +1219,14 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
     }
     if (mc_str_eq(cmd, cmd_len, "set spooler off")) {
         g_spool_server.enabled = 0u;
+        spool_mark_prefs_dirty();
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "spooler stats")) {
         mc_buf_puts(resp, cap, &pos, "> en=");
         mc_buf_put_u32(resp, cap, &pos, g_spool_server.enabled);
+        mc_buf_puts(resp, cap, &pos, g_spool_server.public_mode ? " mode=pub" : " mode=acl");
         mc_buf_puts(resp, cap, &pos, " ep=");
         mc_buf_put_u32(resp, cap, &pos, g_spool_server.epoch_id);
         mc_buf_puts(resp, cap, &pos, " dm=");
@@ -1082,13 +1242,32 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
+    if (mc_str_eq(cmd, cmd_len, "spooler acl list")) {
+        u32 cnt = 0u;
+        for (u32 i = 0u; i < MCSP_ACL_MAX; i++) {
+            if (g_spool_server.acl[i].used) cnt++;
+        }
+        mc_buf_puts(resp, cap, &pos, "> acl=");
+        mc_buf_put_u32(resp, cap, &pos, cnt);
+        for (u32 i = 0u; i < MCSP_ACL_MAX && pos + 14u < cap; i++) {
+            if (!g_spool_server.acl[i].used) continue;
+            mc_buf_putc(resp, cap, &pos, ' ');
+            put_hex_bytes(resp, cap, &pos, g_spool_server.acl[i].pub32, 6u);
+        }
+        return pos;
+    }
     if ((pfx = mc_str_starts(cmd, cmd_len, "spooler acl add ")) != 0u) {
         u8 pub32[32];
         if (!parse_hex_pub32(cmd + pfx, cmd_len - pfx, pub32)) {
             mc_buf_puts(resp, cap, &pos, "ERR: need 64 hex chars");
             return pos;
         }
-        mc_buf_puts(resp, cap, &pos, mc_spool_acl_add(&g_spool_server, pub32) ? "OK" : "ERR: full");
+        if (mc_spool_acl_add(&g_spool_server, pub32)) {
+            spool_mark_prefs_dirty();
+            mc_buf_puts(resp, cap, &pos, "OK");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "ERR: full");
+        }
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "spooler acl del ")) != 0u) {
@@ -1097,7 +1276,12 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
             mc_buf_puts(resp, cap, &pos, "ERR: need 64 hex chars");
             return pos;
         }
-        mc_buf_puts(resp, cap, &pos, mc_spool_acl_del(&g_spool_server, pub32) ? "OK" : "ERR: not found");
+        if (mc_spool_acl_del(&g_spool_server, pub32)) {
+            spool_mark_prefs_dirty();
+            mc_buf_puts(resp, cap, &pos, "OK");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "ERR: not found");
+        }
         return pos;
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "spooler ttl ")) != 0u) {
@@ -1110,10 +1294,72 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
             hrs = hrs * 10u + (u32)(s[i] - '0');
         }
         g_spool_server.ttl_secs = hrs * 3600u;
+        spool_mark_prefs_dirty();
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
     return 0u;
+}
+
+static const u8 *sp_match_kv(const u8 *line, const char *pfx) {
+    while (*pfx) {
+        if (*line != (u8)*pfx) return NULL;
+        line++; pfx++;
+    }
+    return line;
+}
+
+static u32 sp_parse_u32(const u8 *s) {
+    u32 v = 0u;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10u + (u32)(*s - '0');
+        s++;
+    }
+    return v;
+}
+
+void mc_spool_prefs_load_kv(const u8 *line) {
+    if (!line) return;
+    const u8 *v;
+    if ((v = sp_match_kv(line, "spooler_enabled=")) != NULL) {
+        g_spool_server.enabled = sp_parse_u32(v) ? 1u : 0u;
+    } else if ((v = sp_match_kv(line, "spooler_mode=")) != NULL) {
+        g_spool_server.public_mode = (sp_parse_u32(v) == (u32)MCSP_MODE_ACL) ? 0u : 1u;
+    } else if ((v = sp_match_kv(line, "spooler_ttl=")) != NULL) {
+        u32 hrs = sp_parse_u32(v);
+        if (hrs > 0u && hrs <= 720u) g_spool_server.ttl_secs = hrs * 3600u;
+    } else if ((v = sp_match_kv(line, "spooler_acl=")) != NULL) {
+        u32 n = 0u;
+        while (v[n] != 0u && n < 64u) n++;
+        u8 pub32[32];
+        if (n == 64u && parse_hex_pub32(v, 64u, pub32)) {
+            mc_spool_acl_add(&g_spool_server, pub32);
+        }
+    }
+}
+
+void mc_spool_prefs_save_kv(u8 *buf, u32 cap, u32 *pos) {
+    if (!buf || !pos) return;
+    mc_buf_puts(buf, cap, pos, "spooler_enabled=");
+    mc_buf_put_u32(buf, cap, pos, g_spool_server.enabled ? 1u : 0u);
+    mc_buf_putc(buf, cap, pos, '\n');
+
+    mc_buf_puts(buf, cap, pos, "spooler_mode=");
+    mc_buf_put_u32(buf, cap, pos, g_spool_server.public_mode ? (u32)MCSP_MODE_PUBLIC : (u32)MCSP_MODE_ACL);
+    mc_buf_putc(buf, cap, pos, '\n');
+
+    u32 hrs = mc_udiv32(g_spool_server.ttl_secs, 3600u);
+    if (hrs == 0u) hrs = 72u;
+    mc_buf_puts(buf, cap, pos, "spooler_ttl=");
+    mc_buf_put_u32(buf, cap, pos, hrs);
+    mc_buf_putc(buf, cap, pos, '\n');
+
+    for (u32 i = 0u; i < MCSP_ACL_MAX; i++) {
+        if (!g_spool_server.acl[i].used) continue;
+        mc_buf_puts(buf, cap, pos, "spooler_acl=");
+        put_hex_bytes(buf, cap, pos, g_spool_server.acl[i].pub32, 32u);
+        mc_buf_putc(buf, cap, pos, '\n');
+    }
 }
 
 /* ============================================================================
@@ -1272,6 +1518,9 @@ u32 mc_mcsp_client_start_session(McspClient *cli, const u8 peer_pub32[32],
     cli->frag.valid = 0u;
     cli->tx_state  = MCSP_TX_SEND_REQ;
     cli->retry_cnt = 0u;
+    cli->session_established = 0u;
+    cli->peer_path_valid     = 0u;
+    cli->peer_path_len       = 0u;
     cli->final_ack_flags  = 0u;
     cli->final_ack_reason = 0u;
     cli->stat_rx_pages    = 0u;
@@ -1411,6 +1660,7 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
     }
 
     cli->active_epoch_id = hdr.epoch_id;
+    cli->session_established = 1u;
     cli->stat_rx_pages++;
     McspCursorSlot *cur = mc_mcsp_client_get_cursor(cli, peer_pub32, hdr.epoch_id,
                                                     cli->zone_mask, cli->sub_ver, 1u);
@@ -1580,17 +1830,78 @@ u32 mc_mcsp_client_retry_deferred(McspClient *cli, NodeState *node) {
     return delivered;
 }
 
-static u32 build_encrypted_mcsp_tx(NodeState *node, const u8 peer_pub32[32],
-                                   const u8 *plain, u32 plain_len, Packet *out_pkt) {
+extern u32         g_comp_contact_cnt __attribute__((weak));
+extern CompContact g_comp_contacts[COMP_MAX_CONTACTS] __attribute__((weak));
+extern CompChannel g_comp_channels[COMP_MAX_CHANNELS] __attribute__((weak));
+extern void        mc_companion_init_channels(void) __attribute__((weak));
+
+void mc_mcsp_client_note_rx_path(McspClient *cli, u8 rx_hdr, u8 rx_path_len, const u8 *rx_path) {
+    if (!cli) return;
+    u8 route = rx_hdr & MC_PH_ROUTE_MASK;
+    if (route == MC_ROUTE_FLOOD || route == MC_ROUTE_TRANSPORT_FLOOD) {
+        if (rx_path && mcsp_reverse_path(rx_path_len, rx_path, cli->peer_path)) {
+            cli->peer_path_len   = rx_path_len;
+            cli->peer_path_valid = 1u;
+        }
+    } else if (!cli->peer_path_valid) {
+        cli->peer_path_len   = (u8)(rx_path_len & 0xC0u);
+        cli->peer_path_valid = 1u;
+    }
+}
+
+static u32 client_peer_is_known_direct0(const u8 peer_pub32[32]) {
+    u32 *ccnt_p = (u32 *)mc_weak_ptr(&g_comp_contact_cnt);
+    CompContact *ctbl = (CompContact *)mc_weak_ptr(g_comp_contacts);
+    u32 ccnt = ccnt_p ? *ccnt_p : 0u;
+    if (ccnt > COMP_MAX_CONTACTS) ccnt = COMP_MAX_CONTACTS;
+    for (u32 i = 0u; i < ccnt && ctbl; i++) {
+        if (memcmp(ctbl[i].pub_key, peer_pub32, 32u) == 0) {
+            return (ctbl[i].out_path_len != 0xFFu &&
+                    (ctbl[i].out_path_len & MC_PATH_HASH_COUNT_MASK) == 0u) ? 1u : 0u;
+        }
+    }
+    return 0u;
+}
+
+static u32 build_encrypted_mcsp_tx(const McspClient *cli, NodeState *node,
+                                   const u8 *plain, u32 plain_len,
+                                   u32 use_anon, u32 force_flood, Packet *out_pkt) {
     u8 secret[32];
-    if (!mc_ed25519_key_exchange(node->prv_key, peer_pub32, secret)) return 0u;
+    if (!mc_ed25519_key_exchange(node->prv_key, cli->peer_pub32, secret)) return 0u;
+
     memset(out_pkt, 0, PKT_OFF_PATH);
-    out_pkt->header = (u8)((MC_PT_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
-    out_pkt->path_len = 0u;
-    out_pkt->payload[0] = peer_pub32[0];
-    out_pkt->payload[1] = node->pub_key[0];
-    u32 elen = mc_encrypt_then_mac(secret, out_pkt->payload + 2u, plain, plain_len);
-    out_pkt->payload_len = (u16)(elen + 2u);
+    u8 out_route = MC_ROUTE_FLOOD;
+    u8 out_plen  = 0u;
+    if (!force_flood && cli->peer_path_valid) {
+        u32 hsz = (u32)(cli->peer_path_len >> 6) + 1u;
+        u32 cnt = (u32)(cli->peer_path_len & MC_PATH_HASH_COUNT_MASK);
+        if (hsz <= 3u && cnt * hsz <= MC_MAX_PATH_SIZE) {
+            out_route = MC_ROUTE_DIRECT;
+            out_plen  = cli->peer_path_len;
+            if (cnt > 0u) memcpy(out_pkt->path, cli->peer_path, cnt * hsz);
+        }
+    } else if (!force_flood && client_peer_is_known_direct0(cli->peer_pub32)) {
+        out_route = MC_ROUTE_DIRECT;
+        out_plen  = 0u;
+    }
+
+    out_pkt->path_len = out_plen;
+    if (use_anon && plain_len >= 5u && plain_len <= 64u) {
+        u8 aplain[64];
+        memcpy(aplain, plain, plain_len);
+        aplain[4] = (u8)ANON_REQ_TYPE_MCSP;
+        out_pkt->header = (u8)((MC_PT_ANON_REQ << MC_PH_TYPE_SHIFT) | out_route);
+        out_pkt->payload[0] = cli->peer_pub32[0];
+        memcpy(out_pkt->payload + 1u, node->pub_key, 32u);
+        u32 elen = mc_encrypt_then_mac(secret, out_pkt->payload + 33u, aplain, plain_len);
+        out_pkt->payload_len = (u16)(elen + 33u);
+    } else {
+        out_pkt->header = (u8)((MC_PT_REQ << MC_PH_TYPE_SHIFT) | out_route);
+        out_pkt->payload[0] = cli->peer_pub32[0];
+        out_pkt->payload[1] = node->pub_key[0];
+        u32 elen = mc_encrypt_then_mac(secret, out_pkt->payload + 2u, plain, plain_len);
+        out_pkt->payload_len = (u16)(elen + 2u);
+    }
     return 1u;
 }
 
@@ -1606,6 +1917,9 @@ u32 mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet 
             return 0u;
         }
         cli->retry_cnt++;
+        /* Self-heal broken multi-hop paths or rebooted public spooler on retry */
+        cli->peer_path_valid     = 0u;
+        cli->session_established = 0u;
         u32 tag = (++cli->tag_seq * 2654435761u) ^ now_ms ^ (node->rtc_sec << 8);
         if (tag == 0u) tag = 1u;
         u32 free_slots = mc_companion_msgq_free_slots ? mc_companion_msgq_free_slots() : COMP_MSGQ_SLOTS;
@@ -1617,8 +1931,8 @@ u32 mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet 
             cli->tx_state = MCSP_TX_SEND_FINAL_ACK;
             return 0u;
         }
-        cli->tx_deadline_ms = now_ms + 5000u;
-        return build_encrypted_mcsp_tx(node, cli->peer_pub32, plain, plen, out_pkt);
+        cli->tx_deadline_ms = now_ms + 7000u;
+        return build_encrypted_mcsp_tx(cli, node, plain, plen, 1u, 1u, out_pkt);
     }
 
     if (cli->tx_state == MCSP_TX_SEND_REQ) {
@@ -1633,9 +1947,11 @@ u32 mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet 
             cli->tx_state = MCSP_TX_SEND_FINAL_ACK;
             return 0u;
         }
+        u32 use_anon = cli->session_established ? 0u : 1u;
+        u32 hop_cnt  = cli->peer_path_valid ? (u32)(cli->peer_path_len & MC_PATH_HASH_COUNT_MASK) : 1u;
         cli->tx_state = MCSP_TX_WAIT_RESP;
-        cli->tx_deadline_ms = now_ms + 5000u;
-        return build_encrypted_mcsp_tx(node, cli->peer_pub32, plain, plen, out_pkt);
+        cli->tx_deadline_ms = now_ms + ((hop_cnt > 0u) ? 7000u : 5000u);
+        return build_encrypted_mcsp_tx(cli, node, plain, plen, use_anon, 0u, out_pkt);
     }
 
     if (cli->tx_state == MCSP_TX_SEND_FINAL_ACK) {
@@ -1662,15 +1978,10 @@ u32 mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet 
         cli->tx_state = MCSP_TX_IDLE;
         cli->active   = 0u;
         if (plen == 0u) return 0u;
-        return build_encrypted_mcsp_tx(node, cli->peer_pub32, plain, plen, out_pkt);
+        return build_encrypted_mcsp_tx(cli, node, plain, plen, 0u, 0u, out_pkt);
     }
     return 0u;
 }
-
-extern u32         g_comp_contact_cnt __attribute__((weak));
-extern CompContact g_comp_contacts[COMP_MAX_CONTACTS] __attribute__((weak));
-extern CompChannel g_comp_channels[COMP_MAX_CHANNELS] __attribute__((weak));
-extern void        mc_companion_init_channels(void) __attribute__((weak));
 
 static u32 parse_hex_prefix(const u8 *s, u32 len, u8 *out, u32 max_bytes) {
     u32 n = 0u;

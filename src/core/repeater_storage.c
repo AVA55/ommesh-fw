@@ -28,6 +28,9 @@ u32 g_rptr_ble_en;
 u8  g_rptr_mqtt_iata[16];
 u32 g_rptr_mqtt_brokers;
 
+extern void mc_spool_prefs_load_kv(const u8 *line) __attribute__((weak));
+extern void mc_spool_prefs_save_kv(u8 *buf, u32 cap, u32 *pos) __attribute__((weak));
+
 static const u8 *match_pfx(const u8 *line, const char *pfx) {
     while (*pfx) {
         if (*line != (u8)*pfx) {
@@ -443,6 +446,8 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                     copy_cstr(v, (u8 *)cp->sensor_descs[cp->sensor_desc_cnt], 95u);
                     cp->sensor_desc_cnt++;
                 }
+            } else if (match_pfx(cur, "spooler_") != NULL) {
+                if (mc_spool_prefs_load_kv) mc_spool_prefs_load_kv(cur);
             } else if ((v = match_pfx(cur, "time_sync=")) != NULL) {
                 u32 m = parse_scaled(v, 1u);
                 if (mc_timesync_set_mode) mc_timesync_set_mode(m);
@@ -768,6 +773,9 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     }
     if (mc_timesync_get_mode) {
         kv_u32(scratch_4k, cap, &pos, "time_sync", mc_timesync_get_mode());
+    }
+    if (mc_spool_prefs_save_kv) {
+        mc_spool_prefs_save_kv(scratch_4k, cap, &pos);
     }
     if (cp->time_key_custom) {
         mc_buf_puts(scratch_4k, cap, &pos, "time_key=");

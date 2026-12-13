@@ -796,8 +796,233 @@ static void test_t09_cli_partition_guard_and_airtime(void) {
     t_pass("T09_cli_partition_guard_and_semtech_airtime");
 }
 
+/* ============================================================================
+ * T10: Public ANON_REQ Mode (No ACL), Rate-Limit & ACL-Only Restriction
+ * ============================================================================ */
+static void test_t10_public_anon_and_acl_mode(void) {
+    CHECK_EQ(mount_fresh_spooler(0xA000u, 1u), 1u, "t10_mount");
+    /* Notice: clear ACL completely; default mode is PUBLIC (public_mode == 1) */
+    memset(g_spool_server.acl, 0, sizeof(g_spool_server.acl));
+    CHECK_EQ(g_spool_server.public_mode, 1u, "t10_default_public_mode");
+    g_spooler.uptime_ms = 5000u;
+    g_spooler.rtc_sec   = 1765592000u;
+
+    /* Archive a DM for g_bob (who is NOT in spooler_acl and NOT in admin_acl!) */
+    Packet dm_for_bob;
+    build_dm_pkt(&g_alice, &g_bob, 1765592000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"public_ok", 9u, &dm_for_bob);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm_for_bob, 1765592000u, 2u), 1u, "t10_archive_bob_dm");
+
+    /* g_bob has g_alice in contacts, but does NOT even have g_spooler in contacts! */
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    char cmd_buf[80];
+    static const char hx[] = "0123456789abcdef";
+    memcpy(cmd_buf, "catchup ", 8u);
+    for (u32 i = 0u; i < 32u; i++) {
+        cmd_buf[8u + i * 2u]      = hx[g_spooler.pub_key[i] >> 4];
+        cmd_buf[8u + i * 2u + 1u] = hx[g_spooler.pub_key[i] & 0x0Fu];
+    }
+    u8 resp[128];
+    u32 n = mc_mcsp_client_cli(&g_bob, (const u8 *)cmd_buf, 72u, resp, sizeof(resp));
+    CHECK_EQ(n > 0u && resp[0] == '>', 1u, "t10_bob_catchup_hex64_cli");
+
+    /* Page 0 goes out as MC_PT_ANON_REQ (0x1F), works with ZERO ACL! */
+    Packet tx_req, rx_rep, rx_ack;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_bob, 5000u, &tx_req), 1u, "t10_poll_tx_anon");
+    CHECK_EQ((tx_req.header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK, MC_PT_ANON_REQ, "t10_is_anon_req");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t10_public_spooler_accepts_anon");
+
+    /* Rate-limit check: immediate burst within 50ms from non-ACL peer is rejected */
+    u32 rej_before = g_spool_server.stat_rejected;
+    g_spooler.uptime_ms = 5050u;
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_ack, &rx_ack), 0u, "t10_public_rate_limited");
+    CHECK_EQ(g_spool_server.stat_rejected > rej_before, 1u, "t10_rate_reject_counted");
+
+    /* g_bob decrypts MC_PT_RESPONSE even without g_spooler in contacts -> gets message! */
+    u8 push_f[32];
+    u32 plen = mc_companion_rx_packet(&g_bob, &rx_rep, push_f, &rx_ack);
+    CHECK_EQ(plen, 4u, "t10_bob_got_msg_waiting");
+    CHECK_EQ(g_msgq_count, 1u, "t10_bob_msg_in_inbox");
+
+    /* Final ACK goes out as compact MC_PT_REQ and is matched via ephemeral session */
+    g_spooler.uptime_ms = 6000u;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_bob, 6000u, &tx_req), 1u, "t10_poll_final_ack");
+    CHECK_EQ((tx_req.header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK, MC_PT_REQ, "t10_ack_is_compact_req");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t10_ephemeral_session_accepts_ack");
+
+    /* Ephemeral public session must STILL block admin REQ_TYPE_GET_ACCESS_LIST! */
+    u8 sec[32];
+    mc_ed25519_key_exchange(g_bob.prv_key, g_spooler.pub_key, sec);
+    Packet adm_pkt;
+    memset(&adm_pkt, 0, sizeof(adm_pkt));
+    adm_pkt.header = (u8)((MC_PT_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    adm_pkt.payload[0] = g_spooler.pub_key[0];
+    adm_pkt.payload[1] = g_bob.pub_key[0];
+    u8 adm_p[7] = { 1,2,3,4, REQ_TYPE_GET_ACCESS_LIST, 0, 0 };
+    u32 elen = mc_encrypt_then_mac(sec, adm_pkt.payload + 2u, adm_p, 7u);
+    adm_pkt.payload_len = (u16)(elen + 2u);
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &adm_pkt, &rx_rep, &rx_ack), 0u, "t10_public_blocks_admin");
+
+    /* Switch to ACL-only mode -> g_bob rejected, g_comp (in ACL) allowed */
+    n = mc_cli_ext(&g_spooler, (const u8 *)"set spooler mode acl", 20u, resp, sizeof(resp));
+    CHECK_MEM(resp, "OK", 2u, "t10_cli_mode_acl");
+    CHECK_EQ(g_spool_server.public_mode, 0u, "t10_public_mode_0");
+    g_spooler.uptime_ms = 8000u;
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0A02u);
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_bob, 8000u, &tx_req), 1u, "t10_bob_req_in_acl_mode");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 0u, "t10_acl_mode_rejects_bob");
+
+    mc_spool_acl_add(&g_spool_server, g_comp.pub_key);
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0A03u);
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 9000u, &tx_req), 1u, "t10_comp_req_in_acl_mode");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t10_acl_mode_allows_comp");
+    t_pass("T10_public_anon_req_rate_limit_and_acl_mode");
+}
+
+/* ============================================================================
+ * T11: Multi-Hop Catch-Up Through Standard Intermediate Repeaters (R1 -> R2)
+ * ============================================================================ */
+static void test_t11_multihop_standard_repeaters(void) {
+    CHECK_EQ(mount_fresh_spooler(0xB000u, 1u), 1u, "t11_mount");
+    memset(g_spool_server.acl, 0, sizeof(g_spool_server.acl)); /* public mode! */
+    g_spooler.uptime_ms = 10000u;
+    g_spooler.rtc_sec   = 1765593000u;
+
+    /* Two standard unmodified repeaters R1 and R2 (2-byte path hash mode) */
+    NodeState r1, r2;
+    make_node(&r1, 0x31u, MC_ADV_TYPE_REPEATER);
+    make_node(&r2, 0x32u, MC_ADV_TYPE_REPEATER);
+    r1.flags |= 1u; /* repeat=on */
+    r2.flags |= 1u;
+
+    /* Archive 3 long DMs so catchup spans >= 2 pages */
+    for (u32 i = 0u; i < 3u; i++) {
+        u8 txt[90];
+        memset(txt, (int)('A' + i), sizeof(txt));
+        Packet dm;
+        build_dm_pkt(&g_alice, &g_comp, 1765593000u + i, MC_TXT_TYPE_PLAIN, 0u, txt, sizeof(txt), &dm);
+        CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm, 1765593000u + i, 2u), i + 1u, "t11_arch_dm");
+    }
+
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    add_contact(&g_spooler, "Spooler");
+    g_comp_contacts[1].out_path_len = 0xFFu; /* unknown path -> forces multi-hop FLOOD discovery */
+
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0B01u);
+
+    /* Page 0: Companion -> FLOOD ANON_REQ -> R1 -> R2 -> Spooler */
+    Packet pkt, rep, dummy_ack;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 10000u, &pkt), 1u, "t11_p0_tx");
+    CHECK_EQ(pkt.header & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t11_p0_is_flood");
+    pkt.path_len = 0x40u; /* 2-byte hash mode, 0 hops */
+    CHECK_EQ(mc_mesh_route_rx(&r1, &pkt), ROUTE_FORWARD_FLOOD, "t11_p0_r1_fwd");
+    CHECK_EQ(mc_mesh_route_rx(&r2, &pkt), ROUTE_FORWARD_FLOOD, "t11_p0_r2_fwd");
+    CHECK_EQ(pkt.path_len, 0x42u, "t11_p0_2hops_stamped");
+
+    /* Spooler handles FLOOD ANON_REQ -> learns [R2, R1] and replies FLOOD once */
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &pkt, &rep, &dummy_ack), 1u, "t11_p0_spooler_rx");
+    CHECK_EQ(rep.header & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t11_p0_rep_flood");
+    rep.path_len = 0x40u;
+    CHECK_EQ(mc_mesh_route_rx(&r2, &rep), ROUTE_FORWARD_FLOOD, "t11_p0_rep_r2_fwd");
+    CHECK_EQ(mc_mesh_route_rx(&r1, &rep), ROUTE_FORWARD_FLOOD, "t11_p0_rep_r1_fwd");
+
+    /* Companion receives FLOOD response -> learns forward path [R1, R2]! */
+    u8 push_f[32];
+    CHECK_EQ(mc_companion_rx_packet(&g_comp, &rep, push_f, &dummy_ack), 4u, "t11_p0_comp_rx");
+    CHECK_EQ(g_mcsp_client.peer_path_valid, 1u, "t11_comp_learned_path");
+    CHECK_EQ(g_mcsp_client.peer_path_len, 0x42u, "t11_comp_path_2hops");
+    CHECK_MEM(g_mcsp_client.peer_path, r1.pub_key, 2u, "t11_comp_hop0_r1");
+    CHECK_MEM(g_mcsp_client.peer_path + 2u, r2.pub_key, 2u, "t11_comp_hop1_r2");
+
+    /* Page 1: Companion -> DIRECT MC_PT_REQ [R1, R2] -> R1 -> R2 -> Spooler -> DIRECT [R2, R1] -> R2 -> R1 -> Companion! */
+    g_spooler.uptime_ms = 11000u;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 11000u, &pkt), 1u, "t11_p1_tx");
+    CHECK_EQ(pkt.header, (u8)((MC_PT_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT), "t11_p1_direct_req");
+    CHECK_EQ(pkt.path_len, 0x42u, "t11_p1_direct_2hops");
+    CHECK_EQ(mc_mesh_route_rx(&r1, &pkt), ROUTE_FORWARD_DIRECT, "t11_p1_r1_direct_fwd");
+    CHECK_EQ(mc_mesh_route_rx(&r2, &pkt), ROUTE_FORWARD_DIRECT, "t11_p1_r2_direct_fwd");
+    CHECK_EQ(pkt.path_len, 0x40u, "t11_p1_arrived_0hops");
+
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &pkt, &rep, &dummy_ack), 1u, "t11_p1_spooler_rx");
+    CHECK_EQ(rep.header, (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT), "t11_p1_rep_direct");
+    CHECK_EQ(rep.path_len, 0x42u, "t11_p1_rep_2hops");
+    CHECK_EQ(mc_mesh_route_rx(&r2, &rep), ROUTE_FORWARD_DIRECT, "t11_p1_rep_r2_direct_fwd");
+    CHECK_EQ(mc_mesh_route_rx(&r1, &rep), ROUTE_FORWARD_DIRECT, "t11_p1_rep_r1_direct_fwd");
+    CHECK_EQ(rep.path_len, 0x40u, "t11_p1_rep_arrived_0hops");
+
+    CHECK_EQ(mc_companion_rx_packet(&g_comp, &rep, push_f, &dummy_ack), 4u, "t11_p1_comp_rx");
+    CHECK_EQ(g_msgq_count >= 2u, 1u, "t11_msgs_delivered_multihop");
+
+    /* Simulate broken link timeout -> retry falls back to FLOOD ANON_REQ! */
+    g_mcsp_client.tx_state = MCSP_TX_WAIT_RESP;
+    g_mcsp_client.tx_deadline_ms = 12000u;
+    g_mcsp_client.active = 1u;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 20000u, &pkt), 1u, "t11_retry_fallback_tx");
+    CHECK_EQ(pkt.header, (u8)((MC_PT_ANON_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD), "t11_retry_is_flood_anon");
+    t_pass("T11_multihop_standard_repeaters_and_self_heal");
+}
+
+static u32 t12_foreign_read(void *ctx, u32 addr, u8 *out, u32 len) {
+    (void)ctx;
+    if (addr == 0x780000u && len >= 4u) {
+        out[0] = 'M'; out[1] = 'C'; out[2] = 'R'; out[3] = 'S';
+        return 1u;
+    }
+    memset(out, 0xFF, len);
+    return 1u;
+}
+
+/* ============================================================================
+ * T12: Spooler Prefs Persistence (enabled, mode, ttl, acl) Across Reboot
+ * ============================================================================ */
+static void test_t12_prefs_persistence(void) {
+    CHECK_EQ(mount_fresh_spooler(0xC000u, 1u), 1u, "t12_mount");
+    u8 resp[128];
+    CHECK_EQ(mc_cli_ext(&g_spooler, (const u8 *)"set spooler on", 14u, resp, sizeof(resp)) > 0u, 1u, "t12_en_on");
+    CHECK_EQ(mc_cli_ext(&g_spooler, (const u8 *)"set spooler mode acl", 20u, resp, sizeof(resp)) > 0u, 1u, "t12_mode_acl");
+    CHECK_EQ(mc_cli_ext(&g_spooler, (const u8 *)"spooler ttl 48", 14u, resp, sizeof(resp)) > 0u, 1u, "t12_ttl_48");
+    memset(g_spool_server.acl, 0, sizeof(g_spool_server.acl));
+    CHECK_EQ(mc_spool_acl_add(&g_spool_server, g_comp.pub_key), 1u, "t12_add_comp");
+    CHECK_EQ(mc_spool_acl_add(&g_spool_server, g_bob.pub_key), 1u, "t12_add_bob");
+    u32 n = mc_cli_ext(&g_spooler, (const u8 *)"spooler acl list", 16u, resp, sizeof(resp));
+    CHECK_EQ(n > 6u && memcmp(resp, "> acl=2", 7u) == 0, 1u, "t12_acl_list_cli");
+
+    u8 kv_buf[512];
+    u32 kv_pos = 0u;
+    mc_spool_prefs_save_kv(kv_buf, sizeof(kv_buf), &kv_pos);
+    CHECK_EQ(kv_pos > 150u && kv_pos < sizeof(kv_buf), 1u, "t12_save_kv_len");
+    kv_buf[kv_pos] = 0u;
+
+    /* Simulate reboot: fresh init -> load KV lines -> safe mount on formatted flash */
+    mc_spool_server_init(&g_spool_server);
+    u32 p = 0u;
+    while (p < kv_pos) {
+        u32 start = p;
+        while (p < kv_pos && kv_buf[p] != '\n') p++;
+        kv_buf[p] = 0u;
+        mc_spool_prefs_load_kv(kv_buf + start);
+        p++;
+    }
+    CHECK_EQ(g_spool_server.enabled, 1u, "t12_reloaded_enabled");
+    CHECK_EQ(g_spool_server.public_mode, 0u, "t12_reloaded_mode_acl");
+    CHECK_EQ(g_spool_server.ttl_secs, 48u * 3600u, "t12_reloaded_ttl");
+    CHECK_EQ(mc_spool_acl_find(&g_spool_server, g_comp.pub_key[0], 0u) < MCSP_ACL_MAX, 1u, "t12_reloaded_acl_comp");
+    CHECK_EQ(mc_spool_acl_find(&g_spool_server, g_bob.pub_key[0], 0u) < MCSP_ACL_MAX, 1u, "t12_reloaded_acl_bob");
+
+    /* Foreign data on flash MUST still force enabled=0 on safe mount */
+    SpoolFlashOps fops = { t12_foreign_read, mf_write, mf_erase, &g_mflash };
+    CHECK_EQ(mc_spool_esp_mount_safe(&g_spool_server, &fops,
+                                     0x700000u, 0x100000u,
+                                     0x10000u, 0x370000u, 0x390000u, 0x370000u,
+                                     0x380000u, 0x10000u, 1u, 1u), 0u, "t12_foreign_blocks_mount");
+    CHECK_EQ(g_spool_server.needs_format, 1u, "t12_foreign_needs_format");
+    CHECK_EQ(g_spool_server.enabled, 0u, "t12_foreign_forces_disabled");
+    t_pass("T12_spooler_prefs_persistence_and_foreign_guard");
+}
+
 int test_main(void) {
-    t_puts("=== MCSP v2.1 Spooler Acceptance Suite (T01..T09) ===\n");
+    t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T12) ===\n");
     make_node(&g_alice,   0x11u, MC_ADV_TYPE_CHAT);
     make_node(&g_bob,     0x44u, MC_ADV_TYPE_CHAT);
     make_node(&g_spooler, 0x77u, MC_ADV_TYPE_REPEATER);
@@ -812,7 +1037,10 @@ int test_main(void) {
     test_t07_deferred_acl_and_ttl();
     test_t08_ingest_isolation_and_dm_repeat();
     test_t09_cli_partition_guard_and_airtime();
+    test_t10_public_anon_and_acl_mode();
+    test_t11_multihop_standard_repeaters();
+    test_t12_prefs_persistence();
 
-    t_puts("=== ALL MCSP v2.1 SPOOLER TESTS PASSED ===\n");
+    t_puts("=== ALL MCSP v2.2 SPOOLER TESTS PASSED ===\n");
     return 0;
 }

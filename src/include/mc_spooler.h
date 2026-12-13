@@ -11,7 +11,7 @@
 #define SPOOL_ZONE_GRP          0u
 #define SPOOL_ZONE_DM           1u
 #define SPOOL_IDX_CAP           256u  /* per-instance RAM index slots (12B each = 3 KiB) */
-#define SPOOL_SESS_MAX          4u
+#define SPOOL_SESS_MAX          8u
 #define SPOOL_RECENT_TAGS       8u
 #define SPOOL_DELIV_PKT_CAP     64u
 #define SPOOL_DELIV_DM_CAP      32u
@@ -84,6 +84,11 @@ typedef struct {
     u32 last_scan_end_seq;
     u32 last_frag_seq;
     u32 last_act_ms;
+    u8  ret_path_valid;
+    u8  ret_path_len;
+    u8  ret_was_flood;
+    u8  _pad3;
+    u8  ret_path[MC_MAX_PATH_SIZE];
 } SpoolSession;
 
 typedef struct {
@@ -103,8 +108,9 @@ typedef struct {
     u8  enabled;
     u8  allow_grp;
     u8  strict_ttl;
-    u8  _pad0;
+    u8  public_mode; /* 1=open via ANON_REQ (default), 0=acl-only */
     u16 boot_gen;
+    u32 last_anon_ms;
     u32 pending_base;
     u32 pending_size;
     u32 pending_dm_pct;
@@ -245,7 +251,10 @@ typedef struct {
     u8  zone_mask;
     u8  sub_ver;
     u8  ch_cnt;
-    u8  _pad;
+    u8  session_established;
+    u8  peer_path_valid;
+    u8  peer_path_len;
+    u8  peer_path[MC_MAX_PATH_SIZE];
     u8  ch_hashes[MCSP_MAX_CHANNELS];
     u32 recent_tags[SPOOL_RECENT_TAGS];
     u8  recent_peer_pub0[SPOOL_RECENT_TAGS];
@@ -301,8 +310,12 @@ u32  mc_spool_handle_req_plain(SpoolServer *srv, const u8 client_pub32[32],
                                u8 *out_plain, u32 out_cap);
 
 /* ---- Repeater & CLI Integration Hooks ---- */
-u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt);
-u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap);
+u32  mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt);
+u32  mc_spooler_rx_anon_req(NodeState *node, const Packet *pkt, const u8 secret32[32],
+                            const u8 *plain, u32 dec_len, Packet *out_reply_pkt);
+u32  mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap);
+void mc_spool_prefs_load_kv(const u8 *line);
+void mc_spool_prefs_save_kv(u8 *buf, u32 cap, u32 *pos);
 
 /* ---- Client Engine & Delivery Tracking ---- */
 void mc_mcsp_client_init(McspClient *cli);
@@ -330,6 +343,7 @@ u32  mc_mcsp_client_is_mcsp_resp(McspClient *cli, const u8 peer_pub32[32],
 u32  mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
                                 const u8 peer_pub32[32],
                                 const u8 *plain, u32 dec_len, u32 now_ms);
+void mc_mcsp_client_note_rx_path(McspClient *cli, u8 rx_hdr, u8 rx_path_len, const u8 *rx_path);
 u32  mc_mcsp_client_retry_deferred(McspClient *cli, NodeState *node);
 u32  mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet *out_pkt);
 u32  mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap);

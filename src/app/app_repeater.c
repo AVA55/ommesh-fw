@@ -2145,6 +2145,10 @@ static void rep_boot_init(void) {
     }
 
     mc_fault_marker_report();
+#if !defined(ARCH_ARM)
+    /* Initialize SpoolServer before loading flash prefs so saved spooler_* keys populate cleanly */
+    mc_spool_server_init(&g_spool_server);
+#endif
 
 #if defined(ARCH_RV32)
     u32 cl = mc_crash_format(g_crash_log, g_cli_resp, 256u);
@@ -2308,10 +2312,9 @@ static void rep_boot_init(void) {
                         FWSHARE_SLOT_SIZE, 1u);
     }
 #if !defined(ARCH_ARM)
-    /* MCSP v2.1 safe upper-companion partition mount (strictly outside ota_0/ota_1/fwstore/meshcore;
-     * stays disabled by default until operator runs 'set spooler on'). */
+    /* MCSP v2.2 safe upper-companion partition mount (strictly outside ota_0/ota_1/fwstore/meshcore;
+     * preserves flash-loaded spooler prefs unless unformatted foreign data forces disabled). */
     {
-        mc_spool_server_init(&g_spool_server);
         if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size != 0u) {
             SpoolFlashOps sp_ops = { rep_spool_fl_read, rep_spool_fl_write, rep_spool_fl_erase,
                                      (void *)&g_esp_flash_ops };
