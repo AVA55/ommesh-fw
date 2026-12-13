@@ -888,10 +888,37 @@ static void test_sec06_neighbors(void) {
     n = rptr_cmd("neighbors");
     expect_has("rptr: neighbors format hex8:age:snr", t_resp, n, ":10:24");
 
+    u8 *other = nb + NEIGHBOR_STRIDE;
+    memcpy(other, nb, NEIGHBOR_STRIDE);
+    other[0] = 0xCC;
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, 2u);
+
     n = rptr_cmd("neighbor.remove aabb");
     expect_eq("rptr: neighbor.remove valid", t_resp, n, "OK");
+    expect_cond("rptr: prefix removal leaves the other neighbor",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 1u && nb[0] == 0xCC, "one left");
+
     n = rptr_cmd("neighbor.remove zzzz");
     expect_eq("rptr: neighbor.remove bad hex", t_resp, n, "ERR: bad pubkey");
+    n = rptr_cmd("neighbor.remove c");
+    expect_eq("rptr: neighbor.remove incomplete byte", t_resp, n, "ERR: bad pubkey");
+    n = rptr_cmd("neighbors.clear extra");
+    expect_eq("rptr: neighbors.clear rejects arguments", t_resp, n, "Unknown command");
+    expect_cond("rptr: invalid commands preserve the table",
+                rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 1u, "one left");
+
+    n = rptr_cmd("neighbors.clear");
+    expect_eq("rptr: clear neighbors", t_resp, n, "OK");
+    n = rptr_cmd("neighbors");
+    expect_eq("rptr: cleared table is empty", t_resp, n, "-none-");
+    n = rptr_cmd("neighbors.clear");
+    expect_eq("rptr: clear empty neighbors", t_resp, n, "OK");
+
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, 1u);
+    n = rptr_cmd_remote(100u, "42|neighbor.remove ");
+    expect_eq("rptr: tagged app legacy clear", t_resp, n, "42|OK");
+    n = rptr_cmd("neighbors");
+    expect_eq("rptr: legacy clear emptied table", t_resp, n, "-none-");
 
     n = rptr_cmd("discover.neighbors");
     expect_eq("rptr: discover.neighbors", t_resp, n, "OK - Discover sent");
