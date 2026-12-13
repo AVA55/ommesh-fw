@@ -138,193 +138,13 @@ u8    g_ui_ota_src[24];
 void *g_ota_active_sess;
 
 /* ============================================================================
- * Per-ISA OtaSession Layouts (exact ABI parity with existing app_*.S)
+ * Canonical OtaSession & OtaTargetVtable Helpers
  * ============================================================================ */
-#if defined(ARCH_ARM)
-#define OTA_MAX_CHUNKS_BMP 16384u
-typedef struct {
-    const OtaTargetVtable *vt;            /* +0 */
-    void                  *ctx;           /* +4 */
-    const ReleasePolicy   *policy;        /* +8 */
-    u32                    state;         /* +12: 0=idle, 1=active, 2=committed */
-    u32                    session_gen;   /* +16 */
-    u32                    owner_id;      /* +20 */
-    u32                    requests;      /* +24 */
-    u32                    size;          /* +28 */
-    u32                    raw_size;      /* +32 */
-    u32                    chunk_size;    /* +36 */
-    u32                    total_chunks;  /* +40 */
-    u32                    received_cnt;  /* +44 */
-    u32                    base_offset;   /* +48 */
-    u32                    base_len;      /* +52 */
-    u8                     flags;         /* +56 */
-    u8                     has_release;   /* +57 */
-    u8                     board;         /* +58 */
-    u8                     role;          /* +59 */
-    u32                    counter;       /* +60 */
-    u8                     exp_sha256[32];/* +64 */
-    u8                     base_sha256[32];/* +96 */
-    ReleaseManifest        manifest;      /* +128 (96B) */
-    u16                    env_len;       /* +224 */
-    u16                    env_total;     /* +226 */
-    u32                    scratch_cap;   /* +228 */
-    u8                    *scratch_buf;   /* +232 */
-    u32                    _pad236;       /* +236 */
-    u8                     env_buf[1024]; /* +240 */
-    u8                     rx_bitmap[2048];/* +1264 */
-    u8                     erased_bitmap[128];/* +3312 */
-    u8                     _tail[656];    /* -> 4096 */
-} OtaSession;
-_Static_assert(sizeof(OtaSession) == 4096u, "ARM OtaSession size");
-_Static_assert(offsetof(OtaSession, state)        == 12u,   "ARM OS_STATE");
-_Static_assert(offsetof(OtaSession, received_cnt) == 44u,   "ARM OS_RECEIVED_CNT");
-_Static_assert(offsetof(OtaSession, board)        == 58u,   "ARM OS_BOARD");
-_Static_assert(offsetof(OtaSession, rx_bitmap)    == 1264u, "ARM OS_RX_BITMAP");
-_Static_assert(offsetof(OtaSession, erased_bitmap)== 3312u, "ARM OS_ERASED_BITMAP");
-
-static inline u32 os_get_state(const OtaSession *s) { return s->state; }
-static inline void os_set_state(OtaSession *s, u32 st) { s->state = st; }
-static inline const ReleasePolicy *os_get_policy(const OtaSession *s) { return s->policy; }
-static inline u8 os_get_board(const OtaSession *s) { return s->board; }
-static inline u8 os_get_role(const OtaSession *s) { return s->role; }
-static inline u32 os_get_counter(const OtaSession *s) { return s->counter; }
-static inline u32 os_get_owner(const OtaSession *s) { return s->owner_id; }
-static inline void os_set_owner(OtaSession *s, u32 o) { s->owner_id = o; }
-
-#elif defined(ARCH_RV32)
-#define OTA_MAX_CHUNKS_BMP 4096u
-typedef struct {
-    const OtaTargetVtable *vt;            /* +0 */
-    void                  *ctx;           /* +4 */
-    u32                    active;        /* +8 */
-    u32                    committed;     /* +12 */
-    u32                    session_gen;   /* +16 */
-    u32                    owner_gen;     /* +20 */
-    u32                    requests;      /* +24 */
-    u32                    size;          /* +28 */
-    u32                    raw_size;      /* +32 */
-    u32                    chunk_size;    /* +36 */
-    u32                    total_chunks;  /* +40 */
-    u32                    received_cnt;  /* +44 */
-    u32                    base_offset;   /* +48 */
-    u32                    base_len;      /* +52 */
-    u32                    flags;         /* +56 */
-    u32                    has_sha256;    /* +60 */
-    u8                     exp_sha256[32];/* +64 */
-    u8                     base_sha256[32];/* +96 */
-    ReleasePolicy          policy;        /* +128 (24B) */
-    u32                    has_release;   /* +152 */
-    u8                     manifest_raw[84];/* +156 (84B wire-aligned ReleaseManifest prefix) */
-    u32                    env_len;       /* +240 */
-    u32                    env_total;     /* +244 */
-    u8                     env_buf[1024]; /* +248 */
-    u8                     rx_bitmap[512];/* +1272 */
-    u8                     erased_bitmap[64];/* +1784 */
-    u8                    *scratch_buf;   /* +1848 */
-    u32                    scratch_cap;   /* +1852 */
-    const char            *fw_version;    /* +1856 */
-    u8                     _tail[12];     /* -> 1872 */
-} OtaSession;
-_Static_assert(sizeof(OtaSession) == 1872u, "RV32 OtaSession size");
-_Static_assert(offsetof(OtaSession, policy)       == 128u,  "RV32 OTA_POLICY");
-_Static_assert(offsetof(OtaSession, rx_bitmap)    == 1272u, "RV32 OTA_RECV_BMP");
-_Static_assert(offsetof(OtaSession, erased_bitmap)== 1784u, "RV32 OTA_ERASED_BMP");
-
-static inline u32 os_get_state(const OtaSession *s) {
-    if (s->committed) return 2u;
-    return s->active ? 1u : 0u;
-}
-static inline void os_set_state(OtaSession *s, u32 st) {
-    s->active    = (st == 1u) ? 1u : 0u;
-    s->committed = (st == 2u) ? 1u : 0u;
-}
-static inline const ReleasePolicy *os_get_policy(const OtaSession *s) { return &s->policy; }
-static inline u8 os_get_board(const OtaSession *s) { return s->policy.board; }
-static inline u8 os_get_role(const OtaSession *s) { return s->policy.role; }
-static inline u32 os_get_counter(const OtaSession *s) { return s->policy.min_counter; }
-static inline u32 os_get_owner(const OtaSession *s) { return s->owner_gen; }
-static inline void os_set_owner(OtaSession *s, u32 o) { s->owner_gen = o; }
-
-#else /* ARCH_XTENSA */
-#define OTA_MAX_CHUNKS_BMP 4096u
-typedef struct {
-    const OtaTargetVtable *vt;            /* +0 */
-    void                  *ctx;           /* +4 */
-    ReleasePolicy          policy;        /* +8 (24B) */
-    u8                     active;        /* +32 */
-    u8                     committed;     /* +33 */
-    u8                     flags;         /* +34 */
-    u8                     has_release;   /* +35 */
-    u8                     has_sha;       /* +36 */
-    u8                     _pad37[3];     /* +37 */
-    u32                    session_gen;   /* +40 */
-    u32                    requests;      /* +44 */
-    u32                    size;          /* +48 */
-    u32                    raw_size;      /* +52 */
-    u32                    chunk_size;    /* +56 */
-    u32                    total_chunks;  /* +60 */
-    u32                    received_cnt;  /* +64 */
-    u32                    base_offset;   /* +68 */
-    u32                    base_len;      /* +72 */
-    u8                     exp_sha256[32];/* +76 */
-    u32                    env_len;       /* +108 */
-    u8                    *scratch_buf;   /* +112 */
-    u32                    scratch_cap;   /* +116 */
-    ReleaseManifest        manifest;      /* +120 (96B) */
-    u8                     erased_bitmap[64];/* +216 */
-    u8                     rx_bitmap[512];/* +280 */
-    u8                     env_buf[1024]; /* +792 */
-    u8                     _tail[8];      /* -> 1824 */
-} OtaSession;
-_Static_assert(sizeof(OtaSession) == 1824u, "Xtensa OtaSession size");
-_Static_assert(offsetof(OtaSession, policy)       == 8u,   "Xtensa OS_OFF_POLICY");
-_Static_assert(offsetof(OtaSession, received_cnt) == 64u,  "Xtensa OS_OFF_RECV_COUNT");
-_Static_assert(offsetof(OtaSession, erased_bitmap)== 216u, "Xtensa OS_OFF_ERASED_BMP");
-_Static_assert(offsetof(OtaSession, rx_bitmap)    == 280u, "Xtensa OS_OFF_RECV_BMP");
-_Static_assert(offsetof(OtaSession, env_buf)      == 792u, "Xtensa OS_OFF_ENVELOPE");
-
-static inline u32 os_get_state(const OtaSession *s) {
-    if (s->committed) return 2u;
-    return s->active ? 1u : 0u;
-}
-static inline void os_set_state(OtaSession *s, u32 st) {
-    s->active    = (st == 1u) ? 1u : 0u;
-    s->committed = (st == 2u) ? 1u : 0u;
-}
-static inline const ReleasePolicy *os_get_policy(const OtaSession *s) { return &s->policy; }
-static inline u8 os_get_board(const OtaSession *s) { return s->policy.board; }
-static inline u8 os_get_role(const OtaSession *s) { return s->policy.role; }
-static inline u32 os_get_counter(const OtaSession *s) { return s->policy.min_counter; }
-static inline u32 os_get_owner(const OtaSession *s) { return s->session_gen; }
-static inline void os_set_owner(OtaSession *s, u32 o) { (void)s; (void)o; }
-#endif
-
-static inline ReleaseManifest *os_manifest_ptr(OtaSession *s) {
-#if defined(ARCH_RV32)
-    /* Note: manifest_raw is 84B; store full 84B prefix cleanly */
-    return (ReleaseManifest *)s->manifest_raw;
-#else
-    return &s->manifest;
-#endif
-}
-
 static inline u32 vt_is_nrf(const OtaTargetVtable *vt, void *ctx, u32 *out_chip, u32 *out_load) {
-#if defined(ARCH_ARM)
-    u32 fmt = vt->get_format ? vt->get_format(ctx) : 0u;
-    if (fmt == 0u) {
-        *out_chip = vt->nrf_chip_id;
-        *out_load = vt->nrf_load_addr;
-        return 1u;
-    }
-    *out_chip = fmt;
-    *out_load = 0u;
-    return 0u;
-#else
     (void)ctx;
     *out_chip = vt->chip_id;
     *out_load = vt->load_addr;
     return (vt->format_type == 1u) ? 1u : 0u;
-#endif
 }
 
 static u32 ota_memeq(const u8 *a, const u8 *b, u32 n) {
@@ -617,7 +437,6 @@ static u32 ota_probe_running(const OtaTargetVtable *vt, void *ctx, u32 run_cap, 
     return ota_hash_running(vt, ctx, img_len, out32) ? img_len : 0u;
 }
 
-#if defined(ARCH_XTENSA)
 /* Cache OTA_INFO running-image metadata once at boot before BLE/Wi-Fi start
  * so periodic firmware checks do not re-hash ~250 KiB of SPI flash while
  * BLE is active. Delta base, staging, signature, and commit checks still
@@ -643,7 +462,6 @@ void mc_ota_prime_running_info(void *session) {
     memcpy(g_running_info.prefix, sha, sizeof(g_running_info.prefix));
     g_running_info.session = s;
 }
-#endif
 
 static u32 ota_verify_image(OtaSession *s, u32 image_len) {
     if (image_len < 64u) return OTA_ERR_BAD_IMAGE;
@@ -703,63 +521,39 @@ static u32 ota_verify_image(OtaSession *s, u32 image_len) {
  * Public OTA Session API
  * ============================================================================ */
 void mc_ota_init(void *sess, const OtaTargetVtable *vt, void *ctx) {
-#if defined(ARCH_XTENSA)
     g_running_info.session = NULL;
-#endif
     OtaSession *s = (OtaSession *)sess;
     memset(s, 0, sizeof(*s));
-    s->vt  = vt;
-    s->ctx = ctx;
-#if defined(ARCH_ARM)
-    s->board   = (u8)MCRS_META_BOARD;
-    s->role    = (u8)MCRS_META_ROLE;
-    s->counter = (u32)(MCFW_COUNTER);
-#elif defined(ARCH_RV32)
+    s->vt                 = vt;
+    s->ctx                = ctx;
     s->policy.board       = (u8)MCRS_META_BOARD;
     s->policy.role        = (u8)MCRS_META_ROLE;
     s->policy.min_counter = (u32)(MCFW_COUNTER);
     s->scratch_buf        = g_ota_work_buf;
     s->scratch_cap        = sizeof(g_ota_work_buf);
-    s->fw_version         = k_ota_default_ver;
-#else
-    s->policy.board       = (u8)MCRS_META_BOARD;
-    s->policy.role        = (u8)MCRS_META_ROLE;
-    s->policy.min_counter = (u32)(MCFW_COUNTER);
-    s->scratch_buf        = g_ota_work_buf;
-    s->scratch_cap        = sizeof(g_ota_work_buf);
-#endif
-    g_ui_ota_state    = 0u;
-    g_ui_ota_decision = 0u;
-    g_ui_ota_done     = 0u;
-    g_ui_ota_total    = 0u;
-    g_ui_ota_err      = 0u;
-    g_ui_ota_ver[0]   = 0u;
-    g_ota_active_sess = s;
+    s->fw_version         = (vt && vt->fw_ver) ? vt->fw_ver : k_ota_default_ver;
+    g_ui_ota_state        = 0u;
+    g_ui_ota_decision     = 0u;
+    g_ui_ota_done         = 0u;
+    g_ui_ota_total        = 0u;
+    g_ui_ota_err          = 0u;
+    g_ui_ota_ver[0]       = 0u;
+    g_ota_active_sess     = s;
 }
 
 void mc_ota_set_policy(void *sess, const ReleasePolicy *pol, u8 board, u8 role, u32 counter) {
     OtaSession *s = (OtaSession *)sess;
     if (!s) return;
-#if defined(ARCH_ARM)
-    s->policy  = pol;
-    s->board   = board;
-    s->role    = role;
-    s->counter = counter;
-#else
     if (pol) s->policy = *pol;
     else memset(&s->policy, 0, sizeof(s->policy));
     s->policy.board       = board;
     s->policy.role        = role;
     s->policy.min_counter = counter;
-#endif
 }
 
 void mc_ota_sync_active_policy(const ReleasePolicy *pol) {
     OtaSession *s = (OtaSession *)g_ota_active_sess;
     if (!s || !pol) return;
-#if defined(ARCH_ARM)
-    s->policy = pol;
-#else
     u8  board = s->policy.board;
     u8  role  = s->policy.role;
     u32 ctr   = s->policy.min_counter;
@@ -767,7 +561,26 @@ void mc_ota_sync_active_policy(const ReleasePolicy *pol) {
     if (board != 0u) s->policy.board = board;
     if (role  != 0u) s->policy.role  = role;
     if (ctr > s->policy.min_counter) s->policy.min_counter = ctr;
-#endif
+}
+
+void mc_ota_set_role(void *sess, u8 role) {
+    OtaSession *s = (OtaSession *)sess;
+    if (s) s->policy.role = role;
+}
+
+u32 mc_ota_get_state(const void *sess) {
+    const OtaSession *s = (const OtaSession *)sess;
+    return s ? s->state : 0u;
+}
+
+u32 mc_ota_get_received_cnt(const void *sess) {
+    const OtaSession *s = (const OtaSession *)sess;
+    return s ? s->received_cnt : 0u;
+}
+
+u8 mc_ota_get_board(const void *sess) {
+    const OtaSession *s = (const OtaSession *)sess;
+    return s ? s->policy.board : 0u;
 }
 
 u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
@@ -777,15 +590,15 @@ u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 o
 
 u32 mc_ota_claim_owner(void *sess) {
     OtaSession *s = (OtaSession *)sess;
-    if (os_get_state(s) != 1u) return 0u;
-    os_set_owner(s, s->session_gen);
+    if (s->state != 1u) return 0u;
+    s->owner_id = s->session_gen;
     return s->session_gen;
 }
 
 u32 mc_ota_owns_session(const void *sess, u32 expected_gen) {
     const OtaSession *s = (const OtaSession *)sess;
-    if (expected_gen == 0u || os_get_state(s) != 1u) return 0u;
-    return (s->session_gen == expected_gen && os_get_owner(s) == expected_gen) ? 1u : 0u;
+    if (expected_gen == 0u || s->state != 1u) return 0u;
+    return (s->session_gen == expected_gen && s->owner_id == expected_gen) ? 1u : 0u;
 }
 
 /* Local puller needs a write receipt; OTA_DATA remains fire-and-forget on the wire. */
@@ -808,11 +621,8 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         mc_wr_le32(p, cap); p += 4u;
 
         const char *ver = k_ota_default_ver;
-#if defined(ARCH_XTENSA)
         if (s->vt && s->vt->fw_ver) ver = s->vt->fw_ver;
-#elif defined(ARCH_RV32)
-        if (s->fw_version) ver = s->fw_version;
-#endif
+        else if (s->fw_version)     ver = s->fw_version;
         u32 vlen = 0;
         while (ver[vlen] != '\0' && vlen < 31u) {
             if ((u32)(p - out) + 1u + 20u >= out_cap) break;
@@ -825,30 +635,28 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         memset(run_sha, 0, sizeof(run_sha));
         if (s->vt && s->vt->running_capacity) {
             u32 rcap = s->vt->running_capacity(s->ctx);
-#if defined(ARCH_XTENSA)
             if (s == g_running_info.session && rcap == g_running_info.capacity) {
                 run_len = g_running_info.length;
                 memcpy(run_sha, g_running_info.prefix, sizeof(g_running_info.prefix));
-            } else
-#endif
-            if (rcap != 0u) run_len = ota_probe_running(s->vt, s->ctx, rcap, run_sha);
+            } else if (rcap != 0u) {
+                run_len = ota_probe_running(s->vt, s->ctx, rcap, run_sha);
+            }
             if (run_len == 0u) memset(run_sha, 0, 8u);
         }
         mc_wr_le32(p, run_len); p += 4u;
         memcpy(p, run_sha, 8u); p += 8u;
-        *p++ = os_get_board(s);
-        *p++ = os_get_role(s);
-        mc_wr_le32(p, os_get_counter(s)); p += 4u;
-        const ReleasePolicy *pol = os_get_policy(s);
-        *p++ = pol ? (u8)pol->roots_count  : 0u;
-        *p++ = pol ? (u8)pol->owners_count : 0u;
+        *p++ = s->policy.board;
+        *p++ = s->policy.role;
+        mc_wr_le32(p, s->policy.min_counter); p += 4u;
+        *p++ = (u8)s->policy.roots_count;
+        *p++ = (u8)s->policy.owners_count;
         return (u32)(p - out);
     }
 
     /* ---- REQ_TYPE_OTA_MANIFEST (0xF6) ---- */
     if (req_type == (u8)REQ_TYPE_OTA_MANIFEST) {
         if (out_cap < 3u) return 0u;
-        if (os_get_state(s) == 2u) {
+        if (s->state == 2u) {
             out[0] = (u8)OTA_ERR_INSTALLED; out[1] = 0u; out[2] = 0u;
             return 3u;
         }
@@ -860,10 +668,8 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
             u32 total = mc_rd_le16(in + 2u);
             u32 plen  = in[4];
             if (off == 0u) {
-                s->env_len = 0u;
-#if !defined(ARCH_XTENSA)
-                s->env_total = (u16)total;
-#endif
+                s->env_len     = 0u;
+                s->env_total   = (u16)total;
                 s->has_release = 0u;
             }
             if (total == 0u || total > (u32)OTA_MAX_ENVELOPE) {
@@ -889,22 +695,15 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
                         g_ui_ota_err = status;
                         g_ui_ota_state = OTA_UI_ERROR;
                     } else {
-                        const ReleasePolicy *pol = os_get_policy(s);
-                        if (pol && pol->roots_count != 0u) {
-                            status = mc_release_verify_envelope(s->env_buf, total, pol, &tmp_m);
+                        if (s->policy.roots_count != 0u) {
+                            status = mc_release_verify_envelope(s->env_buf, total, &s->policy, &tmp_m);
                             if (status != OTA_ERR_OK) {
                                 g_ui_ota_err = status;
                                 g_ui_ota_state = OTA_UI_ERROR;
                             }
                         }
                         if (status == OTA_ERR_OK) {
-                            memcpy(os_manifest_ptr(s), &tmp_m,
-#if defined(ARCH_RV32)
-                                   84u
-#else
-                                   sizeof(ReleaseManifest)
-#endif
-                            );
+                            s->manifest    = tmp_m;
                             s->has_release = 1u;
                             memcpy(g_ui_ota_ver, tmp_m.version, 31u);
                             g_ui_ota_ver[31] = 0u;
@@ -930,7 +729,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         u32 err = OTA_ERR_OK;
         u32 ui_err_update = 1u;
 
-        if (os_get_state(s) == 2u) {
+        if (s->state == 2u) {
             err = OTA_ERR_INSTALLED;
             goto beg_err;
         }
@@ -973,11 +772,9 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
             goto beg_err;
         }
 
-        const ReleasePolicy *pol = os_get_policy(s);
-        if (pol && pol->roots_count != 0u) {
+        if (s->policy.roots_count != 0u) {
             if (!s->has_release) { err = OTA_ERR_UNSIGNED; goto beg_err; }
-            const ReleaseManifest *rm = os_manifest_ptr(s);
-            if (rm->image_len != raw_size || !ota_memeq(rm->image_sha256, in + 4u, 32u)) {
+            if (s->manifest.image_len != raw_size || !ota_memeq(s->manifest.image_sha256, in + 4u, 32u)) {
                 err = OTA_ERR_HASH_MISMATCH;
                 goto beg_err;
             }
@@ -1024,9 +821,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         s->raw_size     = raw_size;
         s->base_offset  = base_offset;
         s->base_len     = base_len;
-#if !defined(ARCH_XTENSA)
         if (flags & OTA_FLAG_DELTA) memcpy(s->base_sha256, in + 47u, 32u);
-#endif
         s->size         = size;
         s->chunk_size   = chunk_size;
         s->total_chunks = total_chunks;
@@ -1035,8 +830,8 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         memset(s->rx_bitmap, 0, sizeof(s->rx_bitmap));
         memset(s->erased_bitmap, 0, sizeof(s->erased_bitmap));
 
-        os_set_state(s, 1u);
-        os_set_owner(s, s->session_gen);
+        s->state    = 1u;
+        s->owner_id = s->session_gen;
 
         g_ui_ota_total = size;
         g_ui_ota_done  = 0u;
@@ -1061,12 +856,12 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
 
     /* ---- REQ_TYPE_OTA_DATA (0xF1) — fire-and-forget ---- */
     if (req_type == (u8)REQ_TYPE_OTA_DATA) {
-        if (os_get_state(s) != 1u) return 0u;
+        if (s->state != 1u) return 0u;
         if (g_ui_ota_decision == OTA_DECISION_REJECT) {
             g_ui_ota_decision = 0u;
-            os_set_state(s, 0u);
-            os_set_owner(s, 0u);
-            g_ui_ota_state = 0u;
+            s->state          = 0u;
+            s->owner_id       = 0u;
+            g_ui_ota_state    = 0u;
             return 0u;
         }
         if (!s->vt || in_len < 2u) return 0u;
@@ -1119,7 +914,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
     /* ---- REQ_TYPE_OTA_STATUS (0xF2) ---- */
     if (req_type == (u8)REQ_TYPE_OTA_STATUS) {
         if (out_cap == 0u) return 0u;
-        if (os_get_state(s) != 1u) {
+        if (s->state != 1u) {
             out[0] = (u8)OTA_ERR_NO_SESSION;
             return 1u;
         }
@@ -1143,7 +938,7 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
     /* ---- REQ_TYPE_OTA_COMMIT (0xF3) ---- */
     if (req_type == (u8)REQ_TYPE_OTA_COMMIT) {
         if (out_cap == 0u) return 0u;
-        u32 st = os_get_state(s);
+        u32 st = s->state;
         u32 err;
         if (st == 2u)      { err = OTA_ERR_INSTALLED;  goto cm_err; }
         if (st != 1u)      { err = OTA_ERR_NO_SESSION; goto cm_err; }
@@ -1167,8 +962,8 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
         err = s->vt->activate_with(s->ctx, s->raw_size, allow_no_rb);
         if (err != OTA_ERR_OK) goto cm_err; /* keep session alive on NoRollbackSpace */
 
-        os_set_state(s, 2u);
-        os_set_owner(s, 0u);
+        s->state       = 2u;
+        s->owner_id    = 0u;
         s->has_release = 0u;
         s->session_gen++;
         g_ui_ota_err      = 0u;
@@ -1187,9 +982,9 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
     /* ---- REQ_TYPE_OTA_ABORT (0xF4) ---- */
     if (req_type == (u8)REQ_TYPE_OTA_ABORT) {
         if (out_cap == 0u) return 0u;
-        if (os_get_state(s) != 2u) {
-            os_set_state(s, 0u);
-            os_set_owner(s, 0u);
+        if (s->state != 2u) {
+            s->state       = 0u;
+            s->owner_id    = 0u;
             s->env_len     = 0u;
             s->has_release = 0u;
             g_ui_ota_state    = 0u;
@@ -1209,50 +1004,21 @@ u32 mc_ota_handle_req(void *sess, u8 req_type, const u8 *in, u32 in_len, u8 *out
 /* ============================================================================
  * 3-Boot Trial Rollback FSM (#29) & Adaptive Pull Backoff (#40)
  * ============================================================================ */
-#if defined(ARCH_ARM)
-typedef struct {
-    u8  trial_active;
-    u8  slot;
-    u8  prev_slot;
-    u8  boots;
-    u32 skip_counter;
-    u32 flags;
-    u32 reserved;
-} FwState;
-
-u32 mc_fwstate_boot_trial(void *st_ptr) {
-    FwState *st = (FwState *)st_ptr;
-    if (st->trial_active == 0u) return 0u;
-    if (st->trial_active == 2u) return 2u;
-    if (st->boots >= (u8)FW_MAX_TRIAL_BOOTS) {
-        st->trial_active = 2u;
-        st->flags |= 1u;
-        return 2u;
-    }
-    st->boots++;
-    return 1u;
+void mc_fwstate_init(FwState *st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->trial_slot = FWS_NO_TRIAL;
 }
 
-void mc_fwstate_confirm(void *st_ptr) {
-    FwState *st = (FwState *)st_ptr;
-    st->trial_active = 0u;
-    st->boots = 0u;
-    st->flags &= ~1u;
+void mc_fwstate_start_trial(FwState *st, u8 trial_slot, u8 prev_slot) {
+    if (!st) return;
+    st->trial_slot   = trial_slot;
+    st->prev_slot    = prev_slot;
+    st->boots        = 0u;
+    st->booted_slot  = trial_slot;
+    st->write_locked = 0u;
+    st->last_outcome = 0u;
 }
-#else
-#define FWS_NO_TRIAL          0xFFu
-#define FWS_ROLLBACK_PENDING  0xFFu
-#define FWS_ROLLBACK_SELECTED 0xFEu
-
-typedef struct {
-    u8  trial_slot;
-    u8  prev_slot;
-    u8  boots;
-    u8  booted_slot;
-    u32 skip_counter;
-    u32 write_locked;
-    u32 last_outcome;
-} FwState;
 
 u32 mc_fwstate_boot_trial(void *st_ptr) {
     FwState *st = (FwState *)st_ptr;
@@ -1291,7 +1057,6 @@ void mc_fwstate_confirm(void *st_ptr) {
     st->boots        = 0u;
     st->last_outcome = 0u;
 }
-#endif
 
 u32 mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms) {
     u32 wait = 8000u;

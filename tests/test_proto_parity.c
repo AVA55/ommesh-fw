@@ -233,10 +233,6 @@ static u32 m_ota_erase(void *c, u32 off, u32 len) { memset((u8 *)c + off, 0xFF, 
 static u32 m_ota_write(void *c, u32 off, const u8 *src, u32 len) { memcpy((u8 *)c + off, src, len); return 1; }
 static u32 m_ota_read(void *c, u32 off, u8 *dst, u32 len) { memcpy(dst, (const u8 *)c + off, len); return 1; }
 static u32 m_ota_act(void *c, u32 sz, u32 allow_no_rb) { (void)c; (void)sz; (void)allow_no_rb; return OTA_ERR_OK; }
-#if defined(ARCH_ARM)
-static u32 m_ota_fmt(void *c) { (void)c; return 0x0009u; }
-#endif
-
 typedef struct {
     u32 (*cap)(void *);
     u32 (*erase)(void *, u32, u32);
@@ -245,25 +241,15 @@ typedef struct {
     u32 (*activate)(void *, u32, u32);
     u32 (*rcap)(void *);
     u32 (*rread)(void *, u32, u8 *, u32);
-#if defined(ARCH_ARM)
-    u32 (*get_format)(void *);
-    u32 nrf_load_addr;
-    u32 nrf_chip_id;
-#else
     u32 format_type;
     u32 chip_id;
     u32 load_addr;
     const char *fw_ver;
-#endif
 } OtaVt;
 
 static const OtaVt g_ota_vt = {
     m_ota_cap, m_ota_erase, m_ota_write, m_ota_read, m_ota_act, 0, 0,
-#if defined(ARCH_ARM)
-    m_ota_fmt, 0, 0
-#else
     0u, 0x0009u, 0u, 0
-#endif
 };
 
 /* ============================================================================
@@ -2315,11 +2301,7 @@ static u32 t16_ota_write(void *ctx, u32 off, const u8 *buf, u32 len) {
 }
 static const OtaVt t16_ota_vt = {
     m_ota_cap, m_ota_erase, t16_ota_write, m_ota_read, t16_act, t16_rcap, t16_rread,
-#if defined(ARCH_ARM)
-    m_ota_fmt, 0, 0
-#else
     0u, 0x0009u, 0u, 0
-#endif
 };
 
 static u32 t16_build_mcfd(u8 *out, u8 board, u8 role, u32 ctr,

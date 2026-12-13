@@ -15,7 +15,7 @@ static u32 ui_ble_icon_visible(void) {
     if (en) return (*en != 0u) ? 1u : 0u;
     return 1u;
 }
-#if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
+#if defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
 #define MC_COMP_T096_BADGE 1
 extern u32 mc_companion_ui_pending_messages(void);
 extern void mc_companion_ui_mark_seen(void);
@@ -74,9 +74,6 @@ static inline u32 ui_auto_expired(u32 now_ms, u32 lit_until) {
 static inline u32 ui_manual_expired(u32 now_ms, u32 lit_until) {
     return (lit_until != 0u && (i32)(now_ms - lit_until) >= 0) ? 1u : 0u;
 }
-#if defined(ARCH_RV32)
-static u32 g_rv_last_press_ms;
-#endif
 #if !defined(ROLE_REPEATER)
 __attribute__((weak)) u32 g_ui_msg_seen;
 #endif
@@ -84,356 +81,116 @@ i16 g_ui_noise_dbm;
 i16 g_ui_last_rssi;
 __attribute__((weak)) extern void app_ui_mark_dirty(void);
 
-#if defined(ARCH_ARM)
-typedef struct {
-    u32 down_at;
-    u32 last_up;
-    u8  is_down;
-    u8  long_sent;
-    u8  clicks;
-    u8  _pad;
-} UiBtnStateArm;
-
-typedef struct {
-    u8  mode;
-    u8  page_idx;
-    u8  waking;
-    u8  unread;
-    u32 timeout_ms;
-    u32 lit_until;
-    u32 last_press;
-    u8  manual_off;
-    u8  alert_code;
-    u16 _pad;
-    u32 alert_until;
-} UiStateArm;
-
-static inline u8  ui_get_mode(const void *u) { return ((const UiStateArm *)u)->mode; }
-static inline u8  ui_get_page(const void *u) { return ((const UiStateArm *)u)->page_idx; }
-static inline void ui_set_page(void *u, u8 p) { ((UiStateArm *)u)->page_idx = p; }
-static inline u8  ui_get_waking(const void *u) { return ((const UiStateArm *)u)->waking; }
-static inline void ui_set_waking(void *u, u8 v) { ((UiStateArm *)u)->waking = v; }
-static inline u8  ui_get_unread(const void *u) { return ((const UiStateArm *)u)->unread; }
+/* Canonical McUiState accessors */
+static inline u8   ui_get_mode(const void *u) { return ((const McUiState *)u)->mode; }
+static inline u8   ui_get_page(const void *u) { return ((const McUiState *)u)->page_idx; }
+static inline void ui_set_page(void *u, u8 p) { ((McUiState *)u)->page_idx = p; }
+static inline u8   ui_get_waking(const void *u) { return ((const McUiState *)u)->waking; }
+static inline void ui_set_waking(void *u, u8 v) { ((McUiState *)u)->waking = v; }
+static inline u8   ui_get_unread(const void *u) { return ((const McUiState *)u)->unread; }
 #if !defined(ROLE_REPEATER)
-static inline void ui_set_unread(void *u, u8 v) { ((UiStateArm *)u)->unread = v; }
+static inline void ui_set_unread(void *u, u8 v) { ((McUiState *)u)->unread = v; }
 #endif
-static inline u32 ui_get_timeout(const void *u) { u32 t = ((const UiStateArm *)u)->timeout_ms; return t ? t : UI_DEFAULT_TIMEOUT_MS; }
-static inline u32 ui_get_lit(const void *u) { return ((const UiStateArm *)u)->lit_until; }
-static inline void ui_set_lit(void *u, u32 v) { ((UiStateArm *)u)->lit_until = v; }
-static inline u32 ui_get_last_press(const void *u) { return ((const UiStateArm *)u)->last_press; }
-static inline void ui_set_last_press(void *u, u32 v) { ((UiStateArm *)u)->last_press = v; }
-static inline u8  ui_get_manoff(const void *u) { return ((const UiStateArm *)u)->manual_off; }
-static inline void ui_set_manoff(void *u, u8 v) { ((UiStateArm *)u)->manual_off = v; }
-static inline u8  ui_get_alert(const void *u) { return ((const UiStateArm *)u)->alert_code; }
+static inline u32  ui_get_timeout(const void *u) { u32 t = ((const McUiState *)u)->timeout_ms; return t ? t : UI_DEFAULT_TIMEOUT_MS; }
+static inline u32  ui_get_lit(const void *u) { return ((const McUiState *)u)->lit_until; }
+static inline void ui_set_lit(void *u, u32 v) { ((McUiState *)u)->lit_until = v; }
+static inline u32  ui_get_last_press(const void *u) { return ((const McUiState *)u)->last_press; }
+static inline void ui_set_last_press(void *u, u32 v) { ((McUiState *)u)->last_press = v; }
+static inline u8   ui_get_manoff(const void *u) { return ((const McUiState *)u)->manual_off; }
+static inline void ui_set_manoff(void *u, u8 v) { ((McUiState *)u)->manual_off = v; }
+static inline u8   ui_get_alert(const void *u) { return ((const McUiState *)u)->alert_code; }
 
-u32 mc_ui_btn_event(void *b_ptr, u32 down, u32 now_ms) {
-    UiBtnStateArm *b = (UiBtnStateArm *)b_ptr;
+void mc_ui_init(McUiState *ui, u8 role, u8 page_count) {
+    if (!ui) return;
+    memset(ui, 0, sizeof(*ui));
+    ui->role       = role;
+    ui->page_count = page_count;
+    ui->timeout_ms = UI_DEFAULT_TIMEOUT_MS;
+}
+
+void mc_ui_wake(McUiState *ui, u32 now_ms) {
+    if (!ui) return;
+    ui->lit_until = ui_arm_deadline(now_ms, ui_get_timeout(ui));
+}
+
+void mc_ui_apply_screen_mode(McUiState *ui, u8 sm, u32 is_epd, u32 now_ms) {
+    if (!ui) return;
+    if (sm == UI_MODE_OFF) {
+        ui->mode      = UI_MODE_OFF;
+        ui->lit_until = 0u;
+    } else if (sm == UI_MODE_MANUAL) {
+        ui->mode       = UI_MODE_MANUAL;
+        ui->manual_off = 1u;
+        ui->waking     = 0u;
+        ui->lit_until  = 0u;
+    } else if (is_epd) {
+        /* Auto on E-Paper: always on */
+        ui->mode       = UI_MODE_MANUAL;
+        ui->manual_off = 0u;
+        ui->lit_until  = 0u;
+    } else {
+        /* Auto on OLED/TFT: wake for timeout_ms */
+        ui->mode       = UI_MODE_AUTO;
+        ui->manual_off = 0u;
+        ui->waking     = 0u;
+        ui->lit_until  = ui_arm_deadline(now_ms, ui_get_timeout(ui));
+    }
+}
+
+u32 mc_ui_is_screen_lit(const McUiState *ui, u32 now_ms) {
+    if (!ui) return 0u;
+    if (ui->mode == UI_MODE_OFF) return 0u;
+    if (ui->mode == UI_MODE_MANUAL) {
+        if (ui->manual_off || ui_manual_expired(now_ms, ui->lit_until)) return 0u;
+        return 1u;
+    }
+    return ui_auto_expired(now_ms, ui->lit_until) ? 0u : 1u;
+}
+
+u32 mc_ui_btn_busy(const McUiState *ui) {
+    if (!ui) return 0u;
+    return (ui->is_down != 0u || ui->clicks != 0u) ? 1u : 0u;
+}
+
+u32 mc_ui_btn_event(void *u_ptr, u32 down, u32 now_ms) {
+    McUiState *b = (McUiState *)u_ptr;
     if (!b) return UI_INTENT_NONE;
     if (down) {
         if (!b->is_down) {
-            b->is_down = 1;
+            b->is_down = 1u;
             b->down_at = now_ms;
             return UI_INTENT_NONE;
         }
         if (!b->long_sent && (now_ms - b->down_at) >= UI_LONG_PRESS_MS) {
-            b->long_sent = 1;
-            b->clicks = 0;
+            b->long_sent = 1u;
+            b->clicks = 0u;
             return UI_INTENT_ACT;
         }
         return UI_INTENT_NONE;
     }
     if (b->is_down) {
-        b->is_down = 0;
+        b->is_down = 0u;
         if (b->long_sent) {
-            b->long_sent = 0;
+            b->long_sent = 0u;
             return UI_INTENT_NONE;
         }
         b->clicks++;
         b->last_up = now_ms;
         if (b->clicks >= 2u) {
-            b->clicks = 0;
+            b->clicks = 0u;
             return UI_INTENT_BACK;
         }
         return UI_INTENT_NONE;
     }
     if (b->clicks == 1u && (now_ms - b->last_up) > UI_MULTI_CLICK_MS) {
-        b->clicks = 0;
+        b->clicks = 0u;
         return UI_INTENT_NEXT;
     }
     return UI_INTENT_NONE;
 }
 
-#elif defined(ARCH_RV32)
-typedef struct {
-    u32 down_at;
-    u32 last_up;
-    u32 lit_until;
-    u32 timeout_ms;
-    u8  is_down;
-    u8  long_sent;
-    u8  clicks;
-    u8  waking;
-    u8  screen_mode;
-    u8  page_idx;
-    u8  page_count;
-    u8  role;
-    u32 last_now;
-    u8  alert_code;
-    u8  unread;
-    u8  manual_off;
-    u8  _pad;
-} UiStateRv32;
-
-static inline u8  ui_get_mode(const void *u) { return ((const UiStateRv32 *)u)->screen_mode; }
-static inline u8  ui_get_page(const void *u) { return ((const UiStateRv32 *)u)->page_idx; }
-static inline void ui_set_page(void *u, u8 p) { ((UiStateRv32 *)u)->page_idx = p; }
-static inline u8  ui_get_waking(const void *u) { return ((const UiStateRv32 *)u)->waking; }
-static inline void ui_set_waking(void *u, u8 v) { ((UiStateRv32 *)u)->waking = v; }
-static inline u8  ui_get_unread(const void *u) { return ((const UiStateRv32 *)u)->unread; }
-#if !defined(ROLE_REPEATER)
-static inline void ui_set_unread(void *u, u8 v) { ((UiStateRv32 *)u)->unread = v; }
-#endif
-static inline u32 ui_get_timeout(const void *u) { u32 t = ((const UiStateRv32 *)u)->timeout_ms; return t ? t : UI_DEFAULT_TIMEOUT_MS; }
-static inline u32 ui_get_lit(const void *u) { return ((const UiStateRv32 *)u)->lit_until; }
-static inline void ui_set_lit(void *u, u32 v) { ((UiStateRv32 *)u)->lit_until = v; }
-static inline u32 ui_get_last_press(const void *u) { (void)u; return g_rv_last_press_ms; }
-static inline void ui_set_last_press(void *u, u32 v) { (void)u; g_rv_last_press_ms = v; }
-static inline u8  ui_get_manoff(const void *u) { return ((const UiStateRv32 *)u)->manual_off; }
-static inline void ui_set_manoff(void *u, u8 v) { ((UiStateRv32 *)u)->manual_off = v; }
-static inline u8  ui_get_alert(const void *u) { return ((const UiStateRv32 *)u)->alert_code; }
-
-u32 mc_ui_btn_event(void *u_ptr, u32 down, u32 now_ms) {
-    UiStateRv32 *ui = (UiStateRv32 *)u_ptr;
-    if (!ui) return UI_INTENT_NONE;
-    ui->last_now = now_ms;
-    u32 timeout = ui->timeout_ms ? ui->timeout_ms : UI_DEFAULT_TIMEOUT_MS;
-    u32 pcnt = ui->page_count ? ui->page_count :
-               ((ui->role == MC_ADV_TYPE_REPEATER) ? UI_RPTR_PAGES : UI_COMP_PAGES);
-    u32 intent = UI_INTENT_NONE;
-
-    if (down) {
-        if (!ui->is_down) {
-            ui->is_down = 1;
-            ui->down_at = now_ms;
-            u8 *os = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
-            if (os && *os) {
-                ui->lit_until = now_ms + timeout;
-                return UI_INTENT_NONE;
-            }
-            if (ui->screen_mode == UI_MODE_OFF) return UI_INTENT_NONE;
-            if (ui->screen_mode == UI_MODE_AUTO) {
-                if (ui->lit_until != 0 && ui_auto_expired(now_ms, ui->lit_until)) ui->waking = 1;
-                ui->lit_until = ui_arm_deadline(now_ms, timeout);
-                return UI_INTENT_NONE;
-            }
-            if ((ui->manual_off | ui->lit_until) == 0) return UI_INTENT_NONE;
-            u8 was_off = ui->manual_off;
-            ui->manual_off = 0;
-            if (was_off || ui_manual_expired(now_ms, ui->lit_until)) ui->waking = 1;
-            ui->lit_until = ui_arm_deadline(now_ms, timeout);
-            return UI_INTENT_NONE;
-        }
-        if (!ui->long_sent && (now_ms - ui->down_at) >= UI_LONG_PRESS_MS) {
-            ui->long_sent = 1;
-            ui->clicks = 0;
-            ui->lit_until = ui_arm_deadline(now_ms, timeout);
-            intent = UI_INTENT_ACT;
-        }
-    } else if (ui->is_down) {
-        ui->is_down = 0;
-        if (ui->long_sent) {
-            ui->long_sent = 0;
-            return UI_INTENT_NONE;
-        }
-        ui->clicks++;
-        ui->last_up = now_ms;
-        if (ui->clicks >= 2u) {
-            ui->clicks = 0;
-            ui->lit_until = ui_arm_deadline(now_ms, timeout);
-            intent = UI_INTENT_BACK;
-        }
-    } else if (ui->clicks == 1u && (now_ms - ui->last_up) > UI_MULTI_CLICK_MS) {
-        ui->clicks = 0;
-        ui->lit_until = ui_arm_deadline(now_ms, timeout);
-        intent = UI_INTENT_NEXT;
-    }
-    if (intent == UI_INTENT_NONE) return UI_INTENT_NONE;
-
-    g_rv_last_press_ms = now_ms;
-    u8 *os = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
-    if (os && *os) {
-        ui->waking = 0;
-        if (*os == OTA_UI_PROMPT) {
-            u8 *dec = (u8 *)mc_weak_ptr((void *)&g_ui_ota_decision);
-            if (intent == UI_INTENT_ACT) {
-                if (dec) *dec = OTA_DECISION_ACCEPT;
-                return UI_ACTION_OTA_ACCEPT;
-            }
-            if (dec) *dec = OTA_DECISION_REJECT;
-            *os = OTA_UI_IDLE;
-            return UI_ACTION_OTA_REJECT;
-        }
-        if (*os == OTA_UI_ERROR) {
-            *os = OTA_UI_IDLE;
-            return 1;
-        }
-        return UI_INTENT_NONE;
-    }
-    if (ui->waking) {
-        ui->waking = 0;
-        return UI_INTENT_NONE;
-    }
-    if (intent == UI_INTENT_NEXT) {
-        u32 p = ui->page_idx + 1u;
-        ui->page_idx = (u8)((p >= pcnt) ? 0u : p);
-    } else if (intent == UI_INTENT_BACK) {
-        ui->page_idx = (u8)((ui->page_idx == 0) ? (pcnt - 1u) : (ui->page_idx - 1u));
-    }
-    return intent;
-}
-
-#else /* ARCH_XTENSA */
-typedef struct {
-    u32 down_at;
-    u8  is_down;
-    u8  long_sent;
-    u8  clicks;
-    u8  waking;
-    u32 last_up;
-    u32 page_idx;
-    u32 page_count;
-    u32 screen_mode;
-    u32 lit_until;
-    u32 last_press;
-    u32 role;
-    u8  alert_code;
-    u8  unread;
-    u8  manual_off;
-    u8  _pad;
-    u32 batt_mv;
-    u32 last_action;
-} UiStateXt;
-
-static inline u8  ui_get_mode(const void *u) { return (u8)((const UiStateXt *)u)->screen_mode; }
-static inline u8  ui_get_page(const void *u) { return (u8)((const UiStateXt *)u)->page_idx; }
-static inline void ui_set_page(void *u, u8 p) { ((UiStateXt *)u)->page_idx = p; }
-static inline u8  ui_get_waking(const void *u) { return ((const UiStateXt *)u)->waking; }
-static inline void ui_set_waking(void *u, u8 v) { ((UiStateXt *)u)->waking = v; }
-static inline u8  ui_get_unread(const void *u) { return ((const UiStateXt *)u)->unread; }
-#if !defined(ROLE_REPEATER)
-static inline void ui_set_unread(void *u, u8 v) { ((UiStateXt *)u)->unread = v; }
-#endif
-static inline u32 ui_get_timeout(const void *u) { (void)u; return UI_DEFAULT_TIMEOUT_MS; }
-static inline u32 ui_get_lit(const void *u) { return ((const UiStateXt *)u)->lit_until; }
-static inline void ui_set_lit(void *u, u32 v) { ((UiStateXt *)u)->lit_until = v; }
-static inline u32 ui_get_last_press(const void *u) { return ((const UiStateXt *)u)->last_press; }
-static inline void ui_set_last_press(void *u, u32 v) { ((UiStateXt *)u)->last_press = v; }
-static inline u8  ui_get_manoff(const void *u) { return ((const UiStateXt *)u)->manual_off; }
-static inline void ui_set_manoff(void *u, u8 v) { ((UiStateXt *)u)->manual_off = v; }
-static inline u8  ui_get_alert(const void *u) { return ((const UiStateXt *)u)->alert_code; }
-
-u32 mc_ui_btn_event(void *u_ptr, u32 down, u32 now_ms) {
-    UiStateXt *ui = (UiStateXt *)u_ptr;
-    if (!ui) return UI_INTENT_NONE;
-    if (ui->page_count == 0) {
-        ui->page_count = (ui->role == MC_ADV_TYPE_REPEATER) ? UI_RPTR_PAGES : UI_COMP_PAGES;
-    }
-    u32 pcnt = ui->page_count;
-    u32 intent = UI_INTENT_NONE;
-
-    if (down) {
-        if (!ui->is_down) {
-            ui->is_down = 1;
-            ui->down_at = now_ms;
-            u8 *os = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
-            if (os && *os) {
-                ui->lit_until = ui_arm_deadline(now_ms, UI_DEFAULT_TIMEOUT_MS);
-                return UI_INTENT_NONE;
-            }
-            if (ui->screen_mode == UI_MODE_OFF) return UI_INTENT_NONE;
-            if (ui->screen_mode == UI_MODE_AUTO) {
-                if (ui->lit_until != 0 && ui_auto_expired(now_ms, ui->lit_until)) ui->waking = 1;
-                ui->lit_until = ui_arm_deadline(now_ms, UI_DEFAULT_TIMEOUT_MS);
-                return UI_INTENT_NONE;
-            }
-            if ((ui->manual_off | ui->lit_until) == 0) return UI_INTENT_NONE;
-            u8 was_off = ui->manual_off;
-            ui->manual_off = 0;
-            if (was_off || ui_manual_expired(now_ms, ui->lit_until)) ui->waking = 1;
-            ui->lit_until = ui_arm_deadline(now_ms, UI_DEFAULT_TIMEOUT_MS);
-            return UI_INTENT_NONE;
-        }
-        if (!ui->long_sent && (now_ms - ui->down_at) >= UI_LONG_PRESS_MS) {
-            ui->long_sent = 1;
-            ui->clicks = 0;
-            intent = UI_INTENT_ACT;
-        }
-    } else if (ui->is_down) {
-        ui->is_down = 0;
-        if (ui->long_sent) {
-            ui->long_sent = 0;
-            return UI_INTENT_NONE;
-        }
-        ui->clicks++;
-        ui->last_up = now_ms;
-        if (ui->clicks >= 2u) {
-            ui->clicks = 0;
-            intent = UI_INTENT_BACK;
-        }
-    } else if (ui->clicks == 1u && (now_ms - ui->last_up) > UI_MULTI_CLICK_MS) {
-        ui->clicks = 0;
-        intent = UI_INTENT_NEXT;
-    }
-    if (intent == UI_INTENT_NONE) return UI_INTENT_NONE;
-
-    ui->last_press = now_ms;
-    if (ui->screen_mode == UI_MODE_AUTO) {
-        ui->lit_until = ui_arm_deadline(now_ms, UI_DEFAULT_TIMEOUT_MS);
-    } else if (ui->screen_mode == UI_MODE_MANUAL && (ui->manual_off | ui->lit_until) != 0) {
-        ui->manual_off = 0;
-        ui->lit_until = ui_arm_deadline(now_ms, UI_DEFAULT_TIMEOUT_MS);
-    }
-
-    u8 *os = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
-    if (os && *os) {
-        ui->waking = 0;
-        if (*os == OTA_UI_PROMPT) {
-            u8 *dec = (u8 *)mc_weak_ptr((void *)&g_ui_ota_decision);
-            if (intent == UI_INTENT_ACT) {
-                if (dec) *dec = OTA_DECISION_ACCEPT;
-                return UI_ACTION_OTA_ACCEPT;
-            }
-            if (dec) *dec = OTA_DECISION_REJECT;
-            *os = OTA_UI_IDLE;
-            return UI_ACTION_OTA_REJECT;
-        }
-        if (*os == OTA_UI_ERROR) {
-            *os = OTA_UI_IDLE;
-            return 1;
-        }
-        return UI_INTENT_NONE;
-    }
-    if (ui->waking) {
-        ui->waking = 0;
-        return UI_INTENT_NONE;
-    }
-    if (intent == UI_INTENT_NEXT) {
-        u32 p = ui->page_idx + 1u;
-        ui->page_idx = (p >= pcnt) ? 0u : p;
-    } else if (intent == UI_INTENT_BACK) {
-        ui->page_idx = (ui->page_idx == 0) ? (pcnt - 1u) : (ui->page_idx - 1u);
-    } else {
-        ui->last_action = (ui->role << 4) | (ui->page_idx + 1u);
-    }
-    return intent;
-}
-#endif
-
 u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms) {
     if (!ui || intent == UI_INTENT_NONE) return 0;
-#if defined(ARCH_RV32)
-    ((UiStateRv32 *)ui)->last_now = now_ms;
-#endif
     u32 timeout = ui_get_timeout(ui);
 
     u8 *os = (u8 *)mc_weak_ptr((void *)&g_ui_ota_state);
@@ -457,7 +214,8 @@ u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms) {
         return 0;
     }
 
-    u32 pcnt = (role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES;
+    u32 pcnt = ((const McUiState *)ui)->page_count;
+    if (pcnt == 0u) pcnt = (role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES;
     u8 mode = ui_get_mode(ui);
     if (mode == UI_MODE_OFF) return 0;
     ui_set_last_press(ui, now_ms);
@@ -496,6 +254,7 @@ u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms) {
         return 0;
     }
     if (intent == UI_INTENT_ACT) {
+        ((McUiState *)ui)->last_action = (role << 4) | (page + 1u);
         return page + 1u;
     }
     return 0;
@@ -1797,13 +1556,7 @@ u32 mc_ui_remote_render_band(const NodeState *node, u32 mode, u32 band_y0, u32 b
 
     /* Copy live UiState onto stack and render read-only so remote snapshots
      * NEVER mutate page, sleep timer, history index, or unread/seen counters. */
-#if defined(ARCH_ARM)
-    UiStateArm snap_st;
-#elif defined(ARCH_RV32)
-    UiStateRv32 snap_st;
-#else
-    UiStateXt snap_st;
-#endif
+    McUiState snap_st;
     if (g_ui_last_st) {
         memcpy(&snap_st, g_ui_last_st, sizeof(snap_st));
     } else {
@@ -1853,19 +1606,9 @@ void mc_ui_remote_ctl_action(const NodeState *node, u32 action, u32 arg) {
     if (dirty_fn) dirty_fn();
 }
 
-#if defined(ARCH_RV32)
-u32 mc_ui_render(void *ui, const NodeState *node, u8 *fb) {
-    u32 now_ms = ui ? ((const UiStateRv32 *)ui)->last_now : 0u;
-    g_ui_last_st = ui;
-    g_ui_last_node = node;
-    g_ui_last_ms = now_ms;
-    return mc_ui_render_surface(ui, node, now_ms, fb, 0u);
-}
-#else
 u32 mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb) {
     g_ui_last_st = ui;
     g_ui_last_node = node;
     g_ui_last_ms = now_ms;
     return mc_ui_render_surface(ui, node, now_ms, fb, 0u);
 }
-#endif

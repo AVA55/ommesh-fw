@@ -1477,19 +1477,6 @@ hal_display_off:
     .size hal_display_off, . - hal_display_off
     .ltorg
 
-
-/* ----------------------------------------------------------------------------
- * void hal_display_status(const u8 *text, u32 len)
- * ---------------------------------------------------------------------------- */
-    .section .text.hal_display_status, "ax", %progbits
-    .balign 4
-    .global hal_display_status
-    .type hal_display_status, %function
-    .thumb_func
-hal_display_status:
-    bx      lr
-    .size hal_display_status, . - hal_display_status
-
     .section .rodata.disp, "a", %progbits
 #if ARM_DISP_SSD1306
 .Lssd1306_init_seq:

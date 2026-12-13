@@ -836,7 +836,6 @@ hal_gpio_read:
 \\sym:
     .endm
     _arm_stub0 hal_display_init
-    _arm_stub0 hal_display_status
     _arm_stub0 hal_display_blit_1bit
     _arm_stub0 hal_display_poll
     _arm_stub0 hal_display_off
@@ -1303,11 +1302,8 @@ hal_ble_tx_has_room:
     retw.n
 
     .align 4
-    .global hal_display_status
-    .type hal_display_status, @function
     .global hal_display_off
     .type hal_display_off, @function
-hal_display_status:
 hal_display_off:
     entry   sp, 16
     retw.n

@@ -828,8 +828,6 @@ hal_display_init:
  * ---------------------------------------------------------------------------- */
     .bss
     .align 4
-g_xt_disp_ui:    .space 48
-g_xt_disp_fb:    .space 1024
 g_xt_disp_state:   .space 4
 g_xt_disp_hash:    .space 4
 #if XTS_DISP_HAS_OLED
@@ -1421,40 +1419,3 @@ hal_display_off:
 .Ldoff_done:
     retw.n
     .size hal_display_off, .-hal_display_off
-
-
-/* ----------------------------------------------------------------------------
- * void hal_display_status(const NodeState *node)
- *   Renders full Russian MeshCore screen for `node` and blits to OLED/E-Paper.
- * ---------------------------------------------------------------------------- */
-    .section .text.hal_display_status, "ax", @progbits
-    .align 4
-    .global hal_display_status
-    .type hal_display_status, @function
-hal_display_status:
-    entry   sp, 32
-    beqz    a2, .Lds_done
-    movi    a4, g_board_desc
-    l8ui    a5, a4, BDESC_DISP_TYPE
-    beqz    a5, .Lds_done
-
-    movi    a6, g_xt_disp_ui
-    movi    a8, 1
-    s32i    a8, a6, 20              /* UI_OFF_MODE = 1 (manual lit) */
-    l8ui    a8, a2, NODE_OFF_ROLE
-    s32i    a8, a6, 32              /* UI_OFF_ROLE */
-    l16ui   a8, a2, NODE_OFF_BATT_MV
-    s32i    a8, a6, 40              /* UI_OFF_BATT_MV */
-
-    mov     a10, a6
-    mov     a11, a2
-    l32i    a12, a2, NODE_OFF_UPTIME_MS
-    movi    a13, g_xt_disp_fb
-    call8   mc_ui_render
-
-    movi    a10, g_xt_disp_fb
-    call8   hal_display_blit_1bit
-
-.Lds_done:
-    retw.n
-    .size hal_display_status, .-hal_display_status

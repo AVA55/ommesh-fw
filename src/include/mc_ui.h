@@ -19,6 +19,42 @@
 #define UI_MODE_MANUAL          1u
 #define UI_MODE_OFF             2u
 
+/* Canonical cross-ISA UI & button state (40 bytes) */
+typedef struct {
+    u32 down_at;      /* +0:  button press start timestamp (ms) */
+    u32 last_up;      /* +4:  button release timestamp (ms) */
+    u32 timeout_ms;   /* +8:  auto-off timeout (0 -> UI_DEFAULT_TIMEOUT_MS) */
+    u32 lit_until;    /* +12: screen lit deadline (ms) */
+    u32 last_press;   /* +16: last button interaction timestamp (ms) */
+    u32 alert_until;  /* +20: active alert overlay deadline (ms) */
+    u8  mode;         /* +24: UI_MODE_AUTO(0), UI_MODE_MANUAL(1), UI_MODE_OFF(2) */
+    u8  page_idx;     /* +25: active carousel page index */
+    u8  page_count;   /* +26: total pages (0 -> derived from role) */
+    u8  role;         /* +27: MC_ADV_TYPE_CHAT / MC_ADV_TYPE_REPEATER */
+    u8  is_down;      /* +28: debounced button currently pressed */
+    u8  long_sent;    /* +29: long-press ACT already emitted */
+    u8  clicks;       /* +30: pending short-click counter */
+    u8  waking;       /* +31: press woke a dark screen (suppresses first intent) */
+    u8  manual_off;   /* +32: MANUAL screen explicitly turned off */
+    u8  unread;       /* +33: unread message badge count */
+    u8  alert_code;   /* +34: active alert overlay code (0xFE = OTA status) */
+    u8  _pad;         /* +35 */
+    u32 last_action;  /* +36: last dispatched action code */
+} McUiState;
+_Static_assert(sizeof(McUiState) == 40u, "McUiState size");
+
+/* UI engine core (ui_engine.c) */
+void mc_ui_init(McUiState *ui, u8 role, u8 page_count);
+void mc_ui_apply_screen_mode(McUiState *ui, u8 sm, u32 is_epd, u32 now_ms);
+void mc_ui_wake(McUiState *ui, u32 now_ms);
+u32  mc_ui_is_screen_lit(const McUiState *ui, u32 now_ms);
+u32  mc_ui_btn_busy(const McUiState *ui);
+u32  mc_ui_btn_event(void *ui, u32 down, u32 now_ms);
+u32  mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms);
+u32  mc_ui_handle_intent(void *ui, u32 intent, u32 role, u32 now_ms);
+u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
+u32  mc_ui_render_surface(void *ui, const NodeState *node, u32 now_ms, u8 *buf, u32 mode_and_band);
+
 /* Canvas rendering context */
 typedef struct {
     u8  *buf;
@@ -52,7 +88,9 @@ extern const char * const k_ui_rptr_titles[UI_RPTR_PAGES];
 
 /* Weak runtime UI globals (provided by app/companion/tests) */
 __attribute__((weak)) extern u32 g_ui_msg_count;
+#ifndef MC_COMP_H
 __attribute__((weak)) extern u8  g_ui_msg_ring[];
+#endif
 __attribute__((weak)) extern u8  g_last_msg_from[];
 __attribute__((weak)) extern u8  g_last_msg_text[];
 __attribute__((weak)) extern u32 g_last_msg_ts;
@@ -79,7 +117,9 @@ __attribute__((weak)) extern u8  g_ui_sleep_pct;
 __attribute__((weak)) extern u8  g_ts_ctx[];
 __attribute__((weak)) extern i32 g_comp_tz_sec;
 __attribute__((weak)) extern u8  g_comp_ui_show_clock;
+#ifndef MC_COMP_H
 __attribute__((weak)) extern u8  g_comp_contacts[];
+#endif
 __attribute__((weak)) extern u32 g_comp_contact_cnt;
 
 /* Canvas primitives & typography (ui_canvas.c) */

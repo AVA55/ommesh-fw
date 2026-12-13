@@ -12,6 +12,7 @@
 #include "mc_comp.h"
 #include "mc_alerts.h"
 #include "mc_ota.h"
+#include "mc_ui.h"
 #include "mc_ble.h"
 #if defined(ARCH_XTENSA)
 #include "mc_ble_recovery.h"
@@ -38,13 +39,11 @@ extern u32  mc_gps_get_fresh_utc(const void *g, u32 now_ms);
 extern u32  mc_gps_utc_guard(u32 utc, u32 rtc_now, u32 clock_state);
 extern u32  mc_timesync_get_clock_state(void) __attribute__((weak));
 extern u32  mc_timesync_poll(const NodeState *node, Packet *out_pkt);
-extern u32  mc_fwstate_boot_trial(void *st);
-extern void mc_fwstate_confirm(void *st);
 extern u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
 extern void mc_powersave_init(u32 now_ms);
 extern void mc_powersave_note_activity(u32 now_ms, u32 grace_ms);
 extern void mc_powersave_record(u32 slept_ms, u32 now_ms);
-extern void mc_ui_msg_next(void);
+extern i32  app_poll_button(McUiState *ui, u32 now_ms);
 extern u8   g_comp_ble_name[32];
 
 /* Shared UI/OTA globals (defined in src/ota/ota.c) */
@@ -68,14 +67,13 @@ extern i16  g_ui_last_rssi __attribute__((weak));
 extern u32  g_fem_lna_en;
 extern u32  g_nrf_sim_flash_ptr;
 extern u32  g_ui_ble_redraw;
-extern u8   g_ota_sess[4096];
+extern OtaSession g_ota_sess;
 extern u8   g_plan_buf[4160];
-extern u8   g_fw_st[16];
+extern FwState g_fw_st;
 extern u32  g_ota_apply_len;
 extern const FlashOps        g_app_flash_ops;
 extern const OtaTargetVtable g_app_ota_vt;
 
-extern void hal_display_status(const u8 *s, u32 len);
 extern void hal_sleep_wfe(void);
 extern void hal_btn_wake_arm(u32 enable);
 
@@ -83,10 +81,6 @@ extern i32  _app_fl_read(void *ctx, u32 addr, u8 *dst, u32 len);
 extern i32  _app_fl_erase(void *ctx, u32 addr, u32 len);
 extern void _app_apply_ota_if_ready(void);
 extern u32  app_techo_rollback(void);
-extern i32  app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms);
-
-extern u32  mc_ui_handle_intent(void *ui, u32 intent, u32 role, u32 now_ms);
-extern u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
 
 #elif defined(ARCH_RV32)
 /* --- RV32IMAC (ESP32-C6) HAL & app_common --- */
@@ -109,16 +103,11 @@ extern u32  hal_esp_ota_boot_trial(void);
 extern void hal_esp_ota_confirm(void);
 extern void hal_cpu_set_xtal20(void);
 extern void hal_cpu_set_pll160(void);
-extern u32  app_poll_button(void *ui_state, u32 now_ms);
 extern u32  g_wifi_rx_cnt;
 extern void mc_wifi_rt_set_node(void *node);
 extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 extern i32  mc_wifi_rt_poll(u32 now_ms);
 extern void mc_wifi_rt_wake_now(void) __attribute__((weak));
-
-#if MC_HAS_DISPLAY
-extern u32  mc_ui_render(void *ui, const NodeState *node, u8 *fb);
-#endif
 
 #else /* ARCH_XTENSA (ESP32-S3) */
 #define NVM_STAGE_SIZE          4096u
@@ -163,14 +152,11 @@ extern void hal_cpu_restore_clock(void) __attribute__((weak));
 extern void hal_idle_ms(u32 ms);
 extern void app_blit_ui(void);
 extern void app_off_ui(void);
-extern i32  app_poll_button(void *ui_state, u32 now_ms);
 extern u32  g_wifi_rx_cnt;
 extern void mc_wifi_rt_set_node(void *node);
 extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 extern i32  mc_wifi_rt_poll(u32 now_ms);
 extern void mc_wifi_rt_wake_now(void) __attribute__((weak));
-
-extern u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
 #endif
 
 /* ============================================================================
@@ -225,19 +211,23 @@ static McPersistRetry g_comp_ui_retry;
 static u32     g_wifi_auto;
 #endif
 
+#if MC_HAS_DISPLAY
+static McUiState g_ui_st;
+static u32       g_ui_msg_lit;
+#endif
+#if !defined(ARCH_ARM)
+static OtaSession    g_ota_sess __attribute__((aligned(8)));
+static FwState       g_fw_st    __attribute__((aligned(4)));
+static McCrashRecord g_crash_log;
+#endif
+
 #if defined(ARCH_ARM)
 static u8      g_ui_fb[1024] __attribute__((aligned(4)));
-static u8      g_ui_btn[16]  __attribute__((aligned(4)));
-static u8      g_ui_st[24]   __attribute__((aligned(4)));
 static u32     g_last_batt_ms;
 static u32     g_trial_boot;
 static u32     g_comp_reply_link; /* 0 = USB serial, 1 = BLE NUS */
-static u32     g_comp_msg_lit;
 #elif defined(ARCH_RV32)
-static u8      g_ota_sess[1872]   __attribute__((aligned(4)));
-static McCrashRecord g_crash_log;
 #if MC_HAS_DISPLAY
-static u8      g_ui_st[32]        __attribute__((aligned(4)));
 static u8      g_ui_fb[1024]      __attribute__((aligned(4)));
 #endif
 static u8      g_ble_ntf[260]     __attribute__((aligned(4)));
@@ -247,10 +237,6 @@ static u8      g_ble_bonds_buf[204] __attribute__((aligned(4)));
 static u32     g_ble_last_pin;
 static u8      g_ble_last_name[32];
 #else /* ARCH_XTENSA */
-static u8      g_ota_sess[1824]   __attribute__((aligned(4)));
-static u8      g_fw_st[16]        __attribute__((aligned(4)));
-static McCrashRecord g_crash_log;
-static u8      g_ui_st[48]        __attribute__((aligned(4)));
 static u8      g_ble_rx_frame[264] __attribute__((aligned(4)));
 static u8      g_ble_tx_frame[264] __attribute__((aligned(4)));
 static u8      g_ble_bonds_buf[204] __attribute__((aligned(4)));
@@ -259,7 +245,6 @@ static u8      g_ble_last_name[32];
 static u32     g_ble_pin_ui_prev;
 static u32     g_last_tel_ms;
 static u32     g_last_ui_ms;
-static u32     g_xt_msg_lit;
 #endif
 
 /* ============================================================================
@@ -448,105 +433,37 @@ static void comp_wrap_and_reply(u32 body_len) {
  * UI Screen Mode Sync & Render
  * ============================================================================ */
 static void comp_refresh_ui(u32 now_ms) {
-#if defined(ARCH_ARM)
-    if (comp_display_poll_busy() != 0u) return;
-    if (g_comp_screen_dirty != 0u) {
-        g_comp_screen_dirty = 0u;
-        u8 sm = g_comp_screen_mode;
-        u8 dt = g_board_desc.disp_type;
-        if (sm == 2u) {
-            g_ui_st[0] = 2u; /* mode = OFF */
-            mc_wr_le32(g_ui_st + 8u, 0u);
-        } else if (sm == 1u) {
-            g_ui_st[0] = 1u; /* mode = MANUAL */
-            g_ui_st[16] = 1u; /* manual_off */
-            g_ui_st[2] = 0u; /* waking */
-            mc_wr_le32(g_ui_st + 8u, 0u);
-        } else if (dt >= DISP_TYPE_SSD1681) {
-            /* Auto on E-Paper: always on */
-            g_ui_st[0] = 1u;
-            g_ui_st[16] = 0u;
-            mc_wr_le32(g_ui_st + 8u, 0u);
-        } else {
-            /* Auto on OLED/TFT: wake 60s */
-            g_ui_st[0] = 0u;
-            g_ui_st[16] = 0u;
-            g_ui_st[2] = 0u;
-            mc_wr_le32(g_ui_st + 8u, now_ms + UI_SCREEN_TIMEOUT_MS);
-        }
-    }
-    if (g_ui_msg_count != g_comp_msg_lit) {
-        g_comp_msg_lit = g_ui_msg_count;
-        if (g_comp_screen_mode == 0u && g_ui_st[0] == 0u) {
-            mc_wr_le32(g_ui_st + 8u, now_ms + UI_SCREEN_TIMEOUT_MS);
-        }
-    }
-    if (mc_ui_render(g_ui_st, &g_node_state, now_ms, g_ui_fb) != 0u) {
-        hal_display_blit_1bit(g_ui_fb);
-    } else {
-        hal_display_off();
-    }
-#elif defined(ARCH_RV32)
 #if !MC_HAS_DISPLAY
     (void)now_ms;
     g_comp_screen_dirty = 0u;
 #else
-    if (g_comp_screen_dirty != 0u) {
-        g_comp_screen_dirty = 0u;
-        u8 sm = g_comp_screen_mode;
-        g_ui_st[20] = sm; /* UI_SCREEN_MODE */
-        if (sm == 1u) {
-            g_ui_st[30] = 1u; /* UI_MANUAL_OFF */
-            mc_wr_le32(g_ui_st + 8u, 0u);
-        } else {
-            g_ui_st[30] = 0u;
-            u32 lit = now_ms + UI_SCREEN_TIMEOUT_MS;
-            if (lit == 0u) lit = 1u;
-            mc_wr_le32(g_ui_st + 8u, lit);
-        }
-    }
-    mc_ui_render(g_ui_st, &g_node_state, g_ui_fb);
-#endif
-#else /* ARCH_XTENSA */
+#if defined(ARCH_ARM) || defined(ARCH_XTENSA)
     if (comp_display_poll_busy() != 0u) return;
+#endif
     if (g_comp_screen_dirty != 0u) {
         g_comp_screen_dirty = 0u;
-        u8 sm = g_comp_screen_mode;
-        u8 dt = g_board_desc.disp_type;
-        if (sm == 2u) {
-            mc_wr_le32(g_ui_st + 20u, 2u);
-            mc_wr_le32(g_ui_st + 24u, 0u);
-        } else if (sm == 1u) {
-            mc_wr_le32(g_ui_st + 20u, 1u);
-            g_ui_st[38] = 1u; /* manual_off */
-            mc_wr_le32(g_ui_st + 24u, 0u);
-            g_ui_st[7] = 0u;  /* waking */
-        } else if (dt >= DISP_TYPE_SSD1681) {
-            /* E-Paper auto -> always on */
-            mc_wr_le32(g_ui_st + 20u, 1u);
-            g_ui_st[38] = 0u;
-            mc_wr_le32(g_ui_st + 24u, 0u);
-        } else {
-            mc_wr_le32(g_ui_st + 20u, 0u);
-            g_ui_st[38] = 0u;
-            g_ui_st[7] = 0u;
-            u32 lit = now_ms + UI_SCREEN_TIMEOUT_MS;
-            if (lit == 0u) lit = 1u;
-            mc_wr_le32(g_ui_st + 24u, lit);
+        u32 is_epd = (g_board_desc.disp_type >= DISP_TYPE_SSD1681) ? 1u : 0u;
+        mc_ui_apply_screen_mode(&g_ui_st, g_comp_screen_mode, is_epd, now_ms);
+    }
+    if (g_ui_msg_count != g_ui_msg_lit) {
+        g_ui_msg_lit = g_ui_msg_count;
+        if (g_comp_screen_mode == UI_MODE_AUTO && g_ui_st.mode == UI_MODE_AUTO) {
+            mc_ui_wake(&g_ui_st, now_ms);
         }
     }
-    if (g_ui_msg_count != g_xt_msg_lit) {
-        g_xt_msg_lit = g_ui_msg_count;
-        if (g_comp_screen_mode == 0u && mc_rd_le32(g_ui_st + 20u) == 0u) {
-            u32 lit = now_ms + UI_SCREEN_TIMEOUT_MS;
-            if (lit == 0u) lit = 1u;
-            mc_wr_le32(g_ui_st + 24u, lit);
-        }
-    }
-    if (mc_ui_render(g_ui_st, &g_node_state, now_ms, g_oled_fb) != 0u) {
-        app_blit_ui();
+#if defined(ARCH_XTENSA)
+    u8 *fb = g_oled_fb;
+#else
+    u8 *fb = g_ui_fb;
+#endif
+    if (mc_ui_render(&g_ui_st, &g_node_state, now_ms, fb) != 0u) {
+#if defined(ARCH_ARM) || defined(ARCH_XTENSA)
+        hal_display_blit_1bit(fb);
+#endif
     } else {
-        app_off_ui();
+#if defined(ARCH_ARM) || defined(ARCH_XTENSA)
+        hal_display_off();
+#endif
     }
 #endif
 }
@@ -1012,26 +929,10 @@ static void comp_sync_ble_cfg(void) {
  * OTA Request Post-Processing & Activation
  * ============================================================================ */
 static void comp_ota_post_handle(u8 req_type, u32 now_ms) {
-#if defined(ARCH_ARM)
-    if (req_type != REQ_TYPE_OTA_DATA || (mc_rd_le32(g_ota_sess + 44u) & 15u) == 0u) {
+    if (req_type != REQ_TYPE_OTA_DATA || (mc_ota_get_received_cnt(&g_ota_sess) & 15u) == 0u) {
         comp_refresh_ui(now_ms);
     }
-#elif defined(ARCH_RV32)
-    (void)req_type;
-    comp_refresh_ui(now_ms);
-    if (mc_rd_le32(g_ota_sess + 12u) != 0u) {
-        if (g_esp_ota_reboot_req != 0u) {
-            g_esp_ota_reboot_req = 0u;
-            if (g_esp_sim_flash_ptr == 0u) {
-                hal_delay_ms(100u);
-                comp_reboot();
-            }
-        }
-    }
-#else /* ARCH_XTENSA */
-    if (req_type != REQ_TYPE_OTA_DATA || (mc_rd_le32(g_ota_sess + 64u) & 15u) == 0u) {
-        comp_refresh_ui(now_ms);
-    }
+#if !defined(ARCH_ARM)
     if (g_esp_ota_reboot_req != 0u) {
         g_esp_ota_reboot_req = 0u;
         if (g_esp_sim_flash_ptr == 0u) {
@@ -1126,7 +1027,7 @@ static void comp_dispatch_frame(u32 plen, u32 now_ms) {
         comp_set_ota_src("USB");
 #endif
         g_frm_out[3] = op;
-        u32 n = mc_ota_handle_req(g_ota_sess, op, body + 1, plen - 1u, g_frm_out + 4, 255u);
+        u32 n = mc_ota_handle_req(&g_ota_sess, op, body + 1, plen - 1u, g_frm_out + 4, 255u);
         if (n > 0u) comp_wrap_and_reply(n + 1u);
         comp_ota_post_handle(op, now_ms);
 #if defined(ARCH_ARM)
@@ -1351,7 +1252,7 @@ static u32 comp_poll_ble(u32 now_ms) {
         if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
             comp_set_ota_src("BLE");
             g_ble_tx_frame[0] = op;
-            u32 n = mc_ota_handle_req(g_ota_sess, op, g_ble_rx_frame + 1, plen - 1u, g_ble_tx_frame + 1, 255u);
+            u32 n = mc_ota_handle_req(&g_ota_sess, op, g_ble_rx_frame + 1, plen - 1u, g_ble_tx_frame + 1, 255u);
             if (n > 0u) hal_ble_send_frame(g_ble_tx_frame, n + 1u);
 #if defined(ARCH_XTENSA)
             comp_refresh_ui(now_ms);
@@ -1451,80 +1352,38 @@ static void comp_toggle_gps(void) {
 #endif
 
 static void comp_poll_button(u32 now_ms) {
-#if defined(ARCH_ARM)
-    i32 ev = app_poll_button(&g_board_desc, g_ui_btn, g_ui_st, now_ms);
-    if (ev == 0) return;
-    mc_powersave_note_activity(now_ms, 3000u);
-    if (ev > 0) {
-        u32 act = mc_ui_handle_intent(g_ui_st, (u32)ev, MC_ADV_TYPE_CHAT, now_ms);
-        if (act == 1u) {
-            g_node_state.flags |= NODE_FLAG_POWEROFF;
-        } else if (act == 2u) {
-            mc_ui_msg_next();
-        } else if (act == 5u) {
-            comp_toggle_gps();
-        } else if (act == 6u) {
-            _app_apply_ota_if_ready();
-            mc_fwpull_trigger(&g_node_state, g_ota_sess, now_ms, 1u);
-        } else if (act == 7u) {
-            g_node_state.flags |= NODE_FLAG_ADVERT;
-            mc_companion_note_advert(&g_node_state);
-        }
-    }
-    comp_refresh_ui(now_ms);
-#elif defined(ARCH_RV32)
 #if !MC_HAS_DISPLAY
     (void)now_ms;
 #else
-    u32 ev = app_poll_button(g_ui_st, now_ms);
-    if (ev == 0u) return;
-    mc_powersave_note_activity(now_ms, 3000u);
-    if (ev == 3u) {
-        u8 page = g_ui_st[21]; /* UI_PAGE_IDX */
-        if (page == 0u) {
-            g_node_state.flags |= NODE_FLAG_POWEROFF;
-        } else if (page == 1u) {
-            mc_ui_msg_next();
-        } else if (page == 4u) {
-            comp_toggle_gps();
-        } else if (page == 5u) {
-            if ((u8)g_ui_ota_state == OTA_UI_READY) {
-                g_node_state.flags |= NODE_FLAG_REBOOT;
-            } else {
-                mc_fwpull_trigger(&g_node_state, g_ota_sess, now_ms, 1u);
-            }
-        } else if (page == 6u) {
-            g_node_state.flags |= NODE_FLAG_ADVERT;
-            mc_companion_note_advert(&g_node_state);
-        }
-    }
-    comp_refresh_ui(now_ms);
-#endif
-#else /* ARCH_XTENSA */
-    i32 ev = app_poll_button(g_ui_st, now_ms);
+    i32 ev = app_poll_button(&g_ui_st, now_ms);
     if (ev != 0) {
         mc_powersave_note_activity(now_ms, 3000u);
         if (ev > 0) {
-            u32 act = mc_rd_le32(g_ui_st + 44u); /* UI_OFF_ACTION */
-            if (act == 0x11u) {
-                mc_wr_le32(g_ui_st + 44u, 0u);
+            u32 act = mc_ui_handle_intent(&g_ui_st, (u32)ev, MC_ADV_TYPE_CHAT, now_ms);
+            if (act == 1u) {
                 g_node_state.flags |= NODE_FLAG_POWEROFF;
-            } else if (act == 0x12u) {
-                mc_wr_le32(g_ui_st + 44u, 0u);
+            } else if (act == 2u) {
                 mc_ui_msg_next();
-            } else if (act == 0x15u) {
-                mc_wr_le32(g_ui_st + 44u, 0u);
+            } else if (act == 5u) {
                 comp_toggle_gps();
-            } else if (act == 0x16u) {
-                mc_wr_le32(g_ui_st + 44u, 0u);
+            } else if (act == 6u) {
+#if defined(ARCH_ARM)
+                _app_apply_ota_if_ready();
+                mc_fwpull_trigger(&g_node_state, &g_ota_sess, now_ms, 1u);
+#else
                 if ((u8)g_ui_ota_state == OTA_UI_READY) {
                     g_esp_ota_reboot_req = 1u;
+                    g_node_state.flags |= NODE_FLAG_REBOOT;
                 } else {
-                    mc_fwpull_trigger(&g_node_state, g_ota_sess, now_ms, 1u);
+                    mc_fwpull_trigger(&g_node_state, &g_ota_sess, now_ms, 1u);
                 }
-            } else if (act == 0x17u) {
-                mc_wr_le32(g_ui_st + 44u, 0u);
+#endif
+            } else if (act == 7u) {
+#if defined(ARCH_XTENSA)
                 g_node_state.flags |= (NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD);
+#else
+                g_node_state.flags |= NODE_FLAG_ADVERT;
+#endif
                 mc_companion_note_advert(&g_node_state);
             }
         }
@@ -1532,6 +1391,7 @@ static void comp_poll_button(u32 now_ms) {
         return;
     }
 
+#if defined(ARCH_XTENSA)
     mc_companion_ota_check_poll(&g_node_state);
     u32 need_ui = 0u;
     u32 *pin_act = (u32 *)mc_weak_ptr(&g_ui_ble_pin_active);
@@ -1550,6 +1410,7 @@ static void comp_poll_button(u32 now_ms) {
         g_last_ui_ms = now_ms;
         comp_refresh_ui(now_ms);
     }
+#endif
 #endif
 }
 
@@ -1607,7 +1468,7 @@ static void comp_poll_radio_rx(u32 now_ms) {
     u32 ui_dirty = 0u;
     u32 consumed = 0u;
 
-    if (mc_fwpull_rx_response(&g_node_state, g_ota_sess, &g_pkt, now_ms) != 0u) {
+    if (mc_fwpull_rx_response(&g_node_state, &g_ota_sess, &g_pkt, now_ms) != 0u) {
         ui_dirty = 1u;
         consumed = 1u;
     }
@@ -1840,7 +1701,7 @@ static void comp_idle_sleep(u32 now_ms, u32 active_net) {
     }
 #endif
     if (!busy) {
-        if (g_ui_st[4] != 0u || g_ui_st[6] != 0u) busy = 1u; /* is_down / clicks */
+        if (mc_ui_btn_busy(&g_ui_st) != 0u) busy = 1u;
         if (wifi_on || ble_on) busy = 1u;
     }
     if (!ps_on || busy) {
@@ -1956,6 +1817,7 @@ static void comp_boot_init(void) {
     }
 
     /* Check flash Blob::OtaTrial (3-boot rollback FSM #29) */
+    mc_fwstate_init(&g_fw_st);
     u32 trial_sec = arm_trial_sector(kind);
     u32 rb_hit = 0u;
     i32 tlen = mc_storage_load_pair_safe(&g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, 256u);
@@ -1967,11 +1829,11 @@ static void comp_boot_init(void) {
             g_plan_buf[0]++;
             u32 wlen = (tlen < 3) ? 3u : (u32)tlen;
             mc_storage_save_pair_safe(&g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, wlen);
-            g_fw_st[0] = 1u;
+            mc_fwstate_start_trial(&g_fw_st, 0u, 0u);
         }
     }
     if (!rb_hit) {
-        g_trial_boot = mc_fwstate_boot_trial(g_fw_st);
+        g_trial_boot = mc_fwstate_boot_trial(&g_fw_st);
     }
     if (g_trial_boot == 2u) {
         mc_crash_record(NULL, CRASH_OTA_ROLLBACK, (u32)(uintptr_t)&comp_boot_init, 0u, 0u, 0u, 0u);
@@ -1983,15 +1845,15 @@ static void comp_boot_init(void) {
     if (clen > 0u) hal_serial_write(g_frm_out, clen);
     mc_fault_marker_report();
 
-    mc_ota_init(g_ota_sess, &g_app_ota_vt, (void *)&g_board_desc);
+    mc_ota_init(&g_ota_sess, &g_app_ota_vt, (void *)&g_board_desc);
     mc_ack_table_init(NULL);
 
     /* Load MCRS CompBlob + MCLG contacts */
     if (!guarded)
         loaded = mc_companion_load_mcrs_flash(&g_node_state, &g_app_flash_ops,
                                               g_plan_buf, &g_fem_lna_en);
-    g_comp_ota_policy.board_id = g_ota_sess[58];
-    *(const void **)(g_ota_sess + 8u) = &g_comp_ota_policy;
+    g_comp_ota_policy.board_id = mc_ota_get_board(&g_ota_sess);
+    mc_ota_sync_active_policy((const ReleasePolicy *)&g_comp_ota_policy);
     g_unix_ms = sec_to_ms64(g_node_state.rtc_sec);
 
     if (loaded != 1u) {
@@ -2070,8 +1932,8 @@ static void comp_boot_init(void) {
     hal_display_init();
     void (*sinit)(NodeState *) = (void (*)(NodeState *))mc_weak_ptr(hal_sensors_init);
     if (sinit) sinit(&g_node_state);
-    hal_display_status((const u8 *)OMMESH_FW_VER, (u32)(sizeof(OMMESH_FW_VER) - 1u));
 
+    mc_ui_init(&g_ui_st, MC_ADV_TYPE_CHAT, UI_COMP_PAGES);
     if (g_nrf_sim_flash_ptr == 0u && g_board_desc.disp_type != DISP_TYPE_NONE && g_board_desc.btn_pin != BDESC_PIN_NONE) {
         g_ui_ota_prompt_en = 1u;
     }
@@ -2080,7 +1942,7 @@ static void comp_boot_init(void) {
 
     if (radio_init_hw(&g_node_state.radio) == 0u) {
         if (g_trial_boot == 1u) {
-            mc_fwstate_confirm(g_fw_st);
+            mc_fwstate_confirm(&g_fw_st);
             i32 tl = mc_storage_load_pair_safe(&g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, 256u);
             if (tl < 3) {
                 g_plan_buf[1] = 0u;
@@ -2187,17 +2049,15 @@ static void comp_boot_init(void) {
 
     mc_fault_marker_report();
 
+    mc_fwstate_init(&g_fw_st);
 #if defined(ARCH_RV32)
     mc_crash_format(&g_crash_log, g_frm_out, 256u);
-
-    mc_ota_init(g_ota_sess, &g_esp_ota_vt, NULL);
-    g_ota_sess[145] = MCEP_ROLE_COMPANION;
 #else
-    mc_fwstate_boot_trial(g_fw_st);
+    mc_fwstate_boot_trial(&g_fw_st);
     mc_crash_record(&g_crash_log, 8u, 0u, 0u, 1u, 28u, 0u);
-    mc_ota_init(g_ota_sess, &g_esp_ota_vt, NULL);
-    g_ota_sess[25] = MCEP_ROLE_COMPANION;
 #endif
+    mc_ota_init(&g_ota_sess, &g_esp_ota_vt, NULL);
+    mc_ota_set_role(&g_ota_sess, MCEP_ROLE_COMPANION);
 
     /* Load MCRS blobs + MCLG contacts from companion partition */
 #if defined(ARCH_RV32)
@@ -2208,12 +2068,7 @@ static void comp_boot_init(void) {
                                               g_esp_comp_base, g_esp_comp_size, g_nvm_stage);
 #endif
     comp_mcui_load();
-
-#if defined(ARCH_RV32)
-    memcpy(g_ota_sess + 128u, &g_comp_ota_policy, 16u);
-#else
-    memcpy(g_ota_sess + 8u, &g_comp_ota_policy, 16u);
-#endif
+    mc_ota_sync_active_policy((const ReleasePolicy *)&g_comp_ota_policy);
     if (loaded == 0u) {
         u32 migrated = 0u;
 #if defined(ARCH_XTENSA)
@@ -2277,10 +2132,8 @@ static void comp_boot_init(void) {
     hal_esp_ota_confirm();
 
 #if MC_HAS_DISPLAY
-    mc_wr_le32(g_ui_st + 8u, UI_SCREEN_TIMEOUT_MS);
-    mc_wr_le32(g_ui_st + 12u, UI_SCREEN_TIMEOUT_MS);
-    g_ui_st[22] = 7u; /* UI_PAGE_CNT */
-    g_ui_st[23] = MC_ADV_TYPE_CHAT;
+    mc_ui_init(&g_ui_st, MC_ADV_TYPE_CHAT, UI_COMP_PAGES);
+    g_comp_screen_dirty = 1u;
     comp_refresh_ui(0u);
 #endif
 #else /* ARCH_XTENSA */
@@ -2292,17 +2145,15 @@ static void comp_boot_init(void) {
         && g_board_desc.btn_pin != BDESC_PIN_NONE) {
         g_ui_ota_prompt_en = 1u;
     }
-    mc_wr_le32(g_ui_st + 16u, 7u); /* page_count */
-    mc_wr_le32(g_ui_st + 32u, 1u); /* role = Companion */
-    mc_wr_le32(g_ui_st + 40u, g_node_state.batt_mv);
+    mc_ui_init(&g_ui_st, MC_ADV_TYPE_CHAT, UI_COMP_PAGES);
     g_comp_screen_dirty = 1u;
     comp_refresh_ui(0u);
-    mc_fwstate_confirm(g_fw_st);
+    mc_fwstate_confirm(&g_fw_st);
     hal_esp_ota_confirm();
     /* Prime OTA_INFO running-image hash once before starting BLE/Wi-Fi. */
     if (!g_esp_sim_flash_ptr) {
         hal_wdt_feed();
-        mc_ota_prime_running_info(g_ota_sess);
+        mc_ota_prime_running_info(&g_ota_sess);
         hal_wdt_feed();
     }
 #endif
@@ -2731,7 +2582,7 @@ void app_main(void) {
         /* Poll Companion OTA check, fwpull, TimeSync auto-request & pending flags */
         mc_companion_ota_check_poll(&g_node_state);
         if ((g_node_state.flags & NODE_FLAG_TX_PENDING) == 0u && g_comp_txq.count < MC_COMP_TXQ_CAP) {
-            if (mc_fwpull_poll(&g_node_state, g_ota_sess, now_ms, &g_comp_tx_pkt) != 0u) {
+            if (mc_fwpull_poll(&g_node_state, &g_ota_sess, now_ms, &g_comp_tx_pkt) != 0u) {
                 g_node_state.flags |= NODE_FLAG_TX_PENDING;
             } else if (mc_timesync_poll(&g_node_state, &g_comp_tx_pkt) != 0u) {
                 g_node_state.flags |= NODE_FLAG_TX_PENDING;

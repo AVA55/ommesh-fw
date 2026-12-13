@@ -23,37 +23,16 @@ extern void mc_ble_init(void *h, const u8 *addr6, u32 passkey);
 extern u32  mc_ble_handle_att(void *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_cap);
 extern u32  mc_ble_handle_smp(void *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_cap);
 extern u32  mc_ble_build_notify(const void *h, const u8 *data, u32 len, u8 *out, u32 out_cap);
-#if defined(ARCH_RV32)
-extern i32  mc_ble_match_rpa(const void *h, u8 peer_type, const u8 *addr6_air);
-static i32  ble_match_rpa(const void *h, const u8 *addr6_air) { return mc_ble_match_rpa(h, 1, addr6_air); }
-#else
 extern i32  mc_ble_match_rpa(const void *h, const u8 *addr6_air);
 static i32  ble_match_rpa(const void *h, const u8 *addr6_air) { return mc_ble_match_rpa(h, addr6_air); }
-#endif
 
-/* Arch-specific internal BleHost fields (header bytes 0..23 are unified in ble_consts.inc!) */
-#if defined(ARCH_ARM)
-static u32 ble_rx_len(const u8 *h)        { return rd_le16(h + 64); }
-static const u8 *ble_rx_buf(const u8 *h)  { return h + 532; }
-static u32 ble_bond_cnt(const u8 *h)      { return h[71]; }
-static u32 ble_fail_cnt(const u8 *h)      { return h[69]; }
-static u32 ble_lockout(const u8 *h)       { return rd_le32(h + 72); }
-static const u8 *ble_ltk(const u8 *h)     { return h + 300; }
-#elif defined(ARCH_RV32)
-static u32 ble_rx_len(const u8 *h)        { return rd_le32(h + 336); }
-static const u8 *ble_rx_buf(const u8 *h)  { return h + 340; }
-static u32 ble_bond_cnt(const u8 *h)      { return rd_le32(h + 520); }
-static u32 ble_fail_cnt(const u8 *h)      { return rd_le32(h + 52); }
-static u32 ble_lockout(const u8 *h)       { return rd_le32(h + 56); }
-static const u8 *ble_ltk(const u8 *h)     { return h + 288; }
-#else /* ARCH_XTENSA */
-static u32 ble_rx_len(const u8 *h)        { return rd_le32(h + 252); }
-static const u8 *ble_rx_buf(const u8 *h)  { return h + 256; }
-static u32 ble_bond_cnt(const u8 *h)      { return h[30]; }
-static u32 ble_fail_cnt(const u8 *h)      { return rd_le32(h + 32); }
-static u32 ble_lockout(const u8 *h)       { return rd_le32(h + 36); }
-static const u8 *ble_ltk(const u8 *h)     { return h + 220; }
-#endif
+/* Canonical BleHost internal fields (identical across ARM, RV32, Xtensa!) */
+static u32 ble_rx_len(const u8 *h)        { return rd_le32(h + BLE_HOST_OFF_RX_LEN); }
+static const u8 *ble_rx_buf(const u8 *h)  { return h + BLE_HOST_OFF_RX_BUF; }
+static u32 ble_bond_cnt(const u8 *h)      { return h[BLE_HOST_OFF_BOND_COUNT]; }
+static u32 ble_fail_cnt(const u8 *h)      { return rd_le32(h + BLE_HOST_OFF_FAIL_COUNT); }
+static u32 ble_lockout(const u8 *h)       { return rd_le32(h + BLE_HOST_OFF_LOCKOUT); }
+static const u8 *ble_ltk(const u8 *h)     { return h + BLE_HOST_OFF_LTK; }
 
 /* Bluetooth Core Spec v5.3 Vol 2 Part G 7.1.2 Set 1 & Set 2 + Appendix D vectors */
 static const u8 P256_S1_SKA[32] = {
@@ -136,7 +115,6 @@ static void rev_copy(u8 *dst, const u8 *src, u32 n) {
     for (u32 i = 0; i < n; i++) dst[i] = src[n - 1 - i];
 }
 
-#if defined(ARCH_XTENSA)
 static void check_prepare(const u8 *pdu, u32 len) {
     u8 rsp[23];
     CHECK_EQ(mc_ble_handle_att(g_ble, pdu, len, rsp, sizeof(rsp)), len, "att_prepare_length");
@@ -218,7 +196,6 @@ static void test_queued_write(const u8 *addr) {
     CHECK_EQ(ble_rx_len(g_ble), 0, "att_oversize_clears_queue");
     t_pass("att_authenticated_queued_nus_rx_mtu23");
 }
-#endif
 
 int test_main(void) {
     u8 pubA[64], pubB[64], dh1[32], dh2[32], mac[16], mk[16], ltk[16], h3[3];
@@ -320,9 +297,7 @@ int test_main(void) {
     CHECK(rlen >= 8 && rsp[0] == 0x11, "att_primary_svc_disc");
     t_pass("att_nus_discovery_mtu_and_auth_gate");
 
-#if defined(ARCH_XTENSA)
     test_queued_write(loc_addr);
-#endif
 
     /* 6. Full 20-round SMP LESC Passkey handshake + authenticated NUS RX/TX/Notify */
     mc_ble_init(g_ble, loc_addr, 654321u);
@@ -331,15 +306,18 @@ int test_main(void) {
 
     /* Step A: PAIRING_REQ (op=0x01, io=KeyboardOnly(2), oob=0, auth=0x0D(bond|mitm|sc), maxk=16, ikd=3, rkd=3) */
     const u8 smp_preq[7] = { 0x01, 0x02, 0x00, 0x0D, 0x10, 0x03, 0x03 };
+    /* Verify Public BD_ADDR (local_addr_type == 0) suppresses responder IRK/ID_ADDR distribution */
+    g_ble[BLE_OFF_LOCAL_TYPE] = 0;
+    rlen = mc_ble_handle_smp(g_ble, 1000, smp_preq, 7, rsp, sizeof(rsp));
+    CHECK(rlen == 7 && rsp[0] == 0x02 && rsp[6] == 0x00u, "smp_rsp_resp_kdist_public_zero");
+    /* Re-init with static random local address (local_addr_type == 1) for full pairing handshake */
+    mc_ble_init(g_ble, loc_addr, 654321u);
+    g_ble[BLE_OFF_PEER_TYPE] = 1;
+    memcpy(g_ble + BLE_OFF_PEER_ADDR, peer_addr, 6);
     rlen = mc_ble_handle_smp(g_ble, 1000, smp_preq, 7, rsp, sizeof(rsp));
     CHECK(rlen == 7 && rsp[0] == 0x02, "smp_pairing_rsp");
     CHECK_EQ(rsp[5], 0x02u, "smp_rsp_init_kdist");
-#if defined(ARCH_XTENSA)
-    /* ESP32-S3 uses a fixed Public BD_ADDR and does not send responder IRK/ID_ADDR. */
-    CHECK_EQ(rsp[6], 0x00u, "smp_rsp_resp_kdist_s3_zero");
-#else
     CHECK_EQ(rsp[6], 0x02u, "smp_rsp_resp_kdist");
-#endif
     u8 rsp_iocap[3] = { rsp[1], rsp[2], rsp[3] }; /* io, oob, auth */
     (void)rsp_iocap;
 

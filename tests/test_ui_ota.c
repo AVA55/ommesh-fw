@@ -38,40 +38,20 @@ extern u32 mc_ui_handle_screen_bin(const void *node, const u8 *in, u32 n, u8 *ou
 extern void mc_ui_msg_next(void);
 extern char *ui_fmt_msg_ts_ex(char *p, const void *node, u32 msg_ts, u32 compact);
 
-#if defined(ARCH_ARM)
 extern u32 mc_ui_render(void *ui, void *node, u32 now_ms, u8 *fb);
-static void ui_set_mode(u8 *ui, u32 mode)  { ui[0] = (u8)mode; }
-static void ui_set_page(u8 *ui, u32 page)  { ui[1] = (u8)page; }
-static u32  ui_get_page(const u8 *ui)      { return ui[1]; }
-static void ui_set_lit_until(u8 *ui, u32 ms) { wr_le32(ui + 8, ms); }
-static void ui_set_manual_off(u8 *ui, u32 v) { ui[16] = (u8)v; }
-static void ui_set_role(u8 *ui, u8 *node, u32 role) { (void)ui; node[NODE_OFF_ROLE] = (u8)role; }
-static u32  ui_call_render(u8 *ui, u8 *node, u32 ms, u8 *fb)  { return mc_ui_render(ui, node, ms, fb); }
-#elif defined(ARCH_RV32)
-extern u32 mc_ui_render(void *ui, void *node, u8 *fb);
-static void ui_set_mode(u8 *ui, u32 mode)  { ui[20] = (u8)mode; }
-static void ui_set_page(u8 *ui, u32 page)  { ui[21] = (u8)page; }
-static u32  ui_get_page(const u8 *ui)      { return ui[21]; }
-static void ui_set_lit_until(u8 *ui, u32 ms) { wr_le32(ui + 8, ms); }
-static void ui_set_manual_off(u8 *ui, u32 v) { ui[30] = (u8)v; }
-static void ui_set_role(u8 *ui, u8 *node, u32 role) { ui[23] = (u8)role; node[NODE_OFF_ROLE] = (u8)role; }
-static u32  ui_call_render(u8 *ui, u8 *node, u32 ms, u8 *fb)  { wr_le32(ui + 24, ms); return mc_ui_render(ui, node, fb); }
-#else /* ARCH_XTENSA */
-extern u32 mc_ui_render(void *ui, void *node, u32 now_ms, u8 *fb);
-static void ui_set_mode(u8 *ui, u32 mode)  { wr_le32(ui + 20, mode); }
-static void ui_set_page(u8 *ui, u32 page)  { wr_le32(ui + 12, page); }
-static u32  ui_get_page(const u8 *ui)      { return rd_le32(ui + 12); }
-static void ui_set_lit_until(u8 *ui, u32 ms) { wr_le32(ui + 24, ms); }
-static void ui_set_manual_off(u8 *ui, u32 v) { ui[38] = (u8)v; }
-static void ui_set_role(u8 *ui, u8 *node, u32 role) { wr_le32(ui + 32, role); node[NODE_OFF_ROLE] = (u8)role; }
-static u32  ui_call_render(u8 *ui, u8 *node, u32 ms, u8 *fb)  { return mc_ui_render(ui, node, ms, fb); }
-#endif
-static u32 ui_call_btn(u8 *ui, u32 intent, u32 role, u32 ms) { return mc_ui_on_button(ui, intent, role, ms); }
-static u32 ui_call_surface(u8 *ui, u8 *node, u32 ms, u8 *buf, u32 mode) { return mc_ui_render_surface(ui, node, ms, buf, mode); }
+/* Canonical McUiState offsets: lit_until=+12, mode=+24, page_idx=+25, role=+27, manual_off=+32 */
+static void ui_set_mode(u8 *ui, u32 mode)    { ui[24] = (u8)mode; }
+static void ui_set_page(u8 *ui, u32 page)    { ui[25] = (u8)page; }
+static u32  ui_get_page(const u8 *ui)        { return ui[25]; }
+static void ui_set_lit_until(u8 *ui, u32 ms) { wr_le32(ui + 12, ms); }
+static void ui_set_manual_off(u8 *ui, u32 v) { ui[32] = (u8)v; }
+static void ui_set_role(u8 *ui, u8 *node, u32 role) { ui[27] = (u8)role; node[NODE_OFF_ROLE] = (u8)role; }
+static u32  ui_call_render(u8 *ui, u8 *node, u32 ms, u8 *fb) { return mc_ui_render(ui, node, ms, fb); }
+static u32  ui_call_btn(u8 *ui, u32 intent, u32 role, u32 ms) { return mc_ui_on_button(ui, intent, role, ms); }
+static u32  ui_call_surface(u8 *ui, u8 *node, u32 ms, u8 *buf, u32 mode) { return mc_ui_render_surface(ui, node, ms, buf, mode); }
 
 static ALIGN4 u8 t_node[NODE_STRUCT_SIZE];
 static ALIGN4 u8 t_ui[64];
-static ALIGN4 u8 t_btn[32];
 static ALIGN4 u8 t_fb1[1024];
 static ALIGN4 u8 t_fb2[1024];
 static ALIGN4 u8 t_surf[65536];
@@ -79,7 +59,6 @@ static ALIGN4 u8 t_surf[65536];
 static void reset_all(void) {
     memset(t_node, 0, sizeof(t_node));
     memset(t_ui, 0, sizeof(t_ui));
-    memset(t_btn, 0, sizeof(t_btn));
     g_ui_msg_count = 0;
     memset(g_ui_msg_ring, 0, sizeof(g_ui_msg_ring));
     g_ui_ota_state = 0;
@@ -99,18 +78,12 @@ static void reset_all(void) {
 int test_main(void) {
     /* 1. Button intents + OLED y=10 full divider + Companion/Repeater role split */
     reset_all();
-    void *btn_ctx =
-#if defined(ARCH_ARM)
-        t_btn;
-#else
-        t_ui;
-#endif
-    mc_ui_btn_event(btn_ctx, 1, 0);
-    mc_ui_btn_event(btn_ctx, 0, 80);
-    CHECK_EQ(mc_ui_btn_event(btn_ctx, 0, 400), 1, "btn_click_next");
+    mc_ui_btn_event(t_ui, 1, 0);
+    mc_ui_btn_event(t_ui, 0, 80);
+    CHECK_EQ(mc_ui_btn_event(t_ui, 0, 400), 1, "btn_click_next");
 
-    mc_ui_btn_event(btn_ctx, 1, 1000);
-    CHECK_EQ(mc_ui_btn_event(btn_ctx, 1, 2005), 3, "btn_hold_act");
+    mc_ui_btn_event(t_ui, 1, 1000);
+    CHECK_EQ(mc_ui_btn_event(t_ui, 1, 2005), 3, "btn_hold_act");
 
     ui_set_mode(t_ui, 1); /* MANUAL lit */
     ui_set_page(t_ui, 0);

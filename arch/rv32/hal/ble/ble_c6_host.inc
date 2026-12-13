@@ -23,21 +23,21 @@
     .weak g_ui_ble_pin_active
     .weak hal_wifi_read_mac
 
-/* Internal RV32 BleHost offsets (matching arch/rv32/ble/att.S) */
-.equ C6_BLE_OFF_NAME,           24
-.equ C6_BLE_OFF_NAME_LEN,       48
-.equ C6_BLE_OFF_SMP_STAGE,      49
-.equ C6_BLE_OFF_SMP_ROUND,      50
-.equ C6_BLE_OFF_RNG_LO,         60
-.equ C6_BLE_OFF_RSP_FEAT,       74
-.equ C6_BLE_OFF_SESSION_LTK,    288
-.equ C6_BLE_OFF_RX_LEN,         336
-.equ C6_BLE_OFF_RX_BUF,         340
-.equ C6_BLE_OFF_BOND_COUNT,     520
-.equ C6_BLE_OFF_BONDS,          524
-.equ C6_BLE_OFF_LOCAL_IRK,      700
-.equ C6_BLE_OFF_PREP_LEN,       716
-.equ C6_BLE_HOST_SIZE,          720
+/* Canonical BleHost offsets (matching include/ble_consts.inc & src/include/mc_ble.h) */
+.equ C6_BLE_OFF_NAME,           48
+.equ C6_BLE_OFF_NAME_LEN,       35
+.equ C6_BLE_OFF_SMP_STAGE,      32
+.equ C6_BLE_OFF_SMP_ROUND,      33
+.equ C6_BLE_OFF_RNG_LO,         24
+.equ C6_BLE_OFF_RSP_FEAT,       78
+.equ C6_BLE_OFF_SESSION_LTK,    300
+.equ C6_BLE_OFF_RX_LEN,         364
+.equ C6_BLE_OFF_RX_BUF,         372
+.equ C6_BLE_OFF_BOND_COUNT,     34
+.equ C6_BLE_OFF_BONDS,          552
+.equ C6_BLE_OFF_LOCAL_IRK,      348
+.equ C6_BLE_OFF_PREP_LEN,       368
+.equ C6_BLE_HOST_SIZE,          728
 
 .equ C6_BLE_MAX_PAYLOAD,        244
 .equ C6_RXQ_SLOTS,              4
@@ -397,7 +397,7 @@ _c6_host_on_l2cap_frag:
 .Ll2_smp:
     /* Call mc_ble_handle_smp(&g_c6_ble_host, now_ms, rx_buf, s0, sp+0, 256) */
     la      t0, g_c6_ble_host
-    lw      s1, C6_BLE_OFF_BOND_COUNT(t0)
+    lbu     s1, C6_BLE_OFF_BOND_COUNT(t0)
     mv      a0, t0
     la      t1, g_c6_ble_now_ms
     lw      a1, 0(t1)
@@ -424,7 +424,7 @@ _c6_host_on_l2cap_frag:
 
 .Ll2_smp_chk_bond:
     la      t0, g_c6_ble_host
-    lw      t1, C6_BLE_OFF_BOND_COUNT(t0)
+    lbu     t1, C6_BLE_OFF_BOND_COUNT(t0)
     beq     t1, s1, .Ll2_ret
     la      t2, g_c6_bonds_dirty
     li      t3, 1
@@ -671,8 +671,7 @@ hal_ble_poll:
 
     /* Check bond table for matching identity/RPA -> preload LTK into LL */
     mv      a0, s0
-    lbu     a1, BLE_OFF_PEER_TYPE(s0)
-    addi    a2, s0, BLE_OFF_PEER_ADDR
+    addi    a1, s0, BLE_OFF_PEER_ADDR
     call    mc_ble_match_rpa
     bltz    a0, .Lhp_no_bond_match
     li      t1, BLE_BOND_STRIDE

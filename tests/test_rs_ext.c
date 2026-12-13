@@ -96,11 +96,7 @@ extern u32  mc_sensor_decode_ds3231(const u8 *cal7, u8 ctrl, u8 status, u32 *out
 extern u32  mc_sensor_eval_descriptor(const void *desc, const u8 *raw, u32 rlen, i32 *out);
 extern u32  mc_gps_parse_nmea(void *gps, const u8 *line, u32 len, u32 now_ms);
 extern u32  mc_ui_btn_event(void *btn, u32 down, u32 now_ms);
-#if defined(ARCH_RV32)
-extern u32  mc_ui_render(void *ui, const void *node, u8 *fb);
-#else
 extern u32  mc_ui_render(void *ui, const void *node, u32 now_ms, u8 *fb);
-#endif
 
 /* ---------- Shared aligned buffers ---------- */
 static ALIGN4 u8 g_nodeA[NODE_STRUCT_SIZE];
@@ -744,16 +740,8 @@ int test_main(void) {
     CHECK(intent != 0u, "ui_btn_click");
 
     memset(ui, 0, sizeof(ui));
-#if defined(ARCH_ARM)
-    ui[0] = 1; /* MANUAL lit */
+    ui[24] = 1u; /* McUiState.mode = MANUAL lit */
     CHECK_EQ(mc_ui_render(ui, g_nodeA, 1000u, g_fb), 1u, "ui_render_lit");
-#elif defined(ARCH_RV32)
-    ui[20] = 1;
-    CHECK_EQ(mc_ui_render(ui, g_nodeA, g_fb), 1u, "ui_render_lit");
-#else
-    wr_le32(ui + 20, 1u);
-    CHECK_EQ(mc_ui_render(ui, g_nodeA, 1000u, g_fb), 1u, "ui_render_lit");
-#endif
     CHECK(t_popcount_buf(g_fb, sizeof(g_fb)) > 40u, "ui_render_pixels");
     t_pass("ui_button_and_oled_render");
 

@@ -34,19 +34,19 @@
     .weak s3_osi_int_disable
     .weak s3_osi_int_restore
 
-/* Internal Xtensa BleHost offsets (matching arch/xtensa/ble/att.S) */
+/* Canonical BleHost offsets (matching include/ble_consts.inc & src/include/mc_ble.h) */
 .equ S3_BLE_OFF_PRNG,           24
-.equ S3_BLE_OFF_SMP_STAGE,      28
-.equ S3_BLE_OFF_SMP_ROUND,      29
-.equ S3_BLE_OFF_BOND_COUNT,     30
-.equ S3_BLE_OFF_NAME_LEN,       31
-.equ S3_BLE_OFF_NAME,           52
-.equ S3_BLE_OFF_LTK,            220
-.equ S3_BLE_OFF_RX_LEN,         252
-.equ S3_BLE_OFF_RX_BUF,         256
-.equ S3_BLE_OFF_PREP_LEN,       612
-.equ S3_BLE_OFF_BONDS,          436
-.equ S3_BLE_HOST_SIZE,          640
+.equ S3_BLE_OFF_SMP_STAGE,      32
+.equ S3_BLE_OFF_SMP_ROUND,      33
+.equ S3_BLE_OFF_BOND_COUNT,     34
+.equ S3_BLE_OFF_NAME_LEN,       35
+.equ S3_BLE_OFF_NAME,           48
+.equ S3_BLE_OFF_LTK,            300
+.equ S3_BLE_OFF_RX_LEN,         364
+.equ S3_BLE_OFF_RX_BUF,         372
+.equ S3_BLE_OFF_PREP_LEN,       368
+.equ S3_BLE_OFF_BONDS,          552
+.equ S3_BLE_HOST_SIZE,          728
 
 .equ S3_BLE_MAX_PAYLOAD,        244
 .equ S3_RXQ_SLOTS,              4
@@ -725,7 +725,7 @@ s3_hci_on_rx_from_ctrl:
     addi    a11, a6, BLE_OFF_PEER_ADDR
     call8   mc_ble_match_rpa
     bltz    a10, .Lltk_neg
-    /* slot_ptr = g_s3_ble_host + 436 + slot * 44 */
+    /* slot_ptr = g_s3_ble_host + S3_BLE_OFF_BONDS (552) + slot * 44 */
     movi    a8, BLE_BOND_STRIDE
     mull    a8, a10, a8
     movi    a9, S3_BLE_OFF_BONDS

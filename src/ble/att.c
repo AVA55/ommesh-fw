@@ -58,24 +58,18 @@ void ble_prng_bytes(BleHost *h, u8 *dst, u32 len) {
 void mc_ble_init(BleHost *h, const u8 *addr6, u32 passkey) {
     memset(h, 0, sizeof(*h));
     if (addr6) memcpy(h->local_addr, addr6, 6u);
-    h->local_addr_type = 1u;
-    h->mtu             = (u16)ATT_MTU_DEFAULT;
-    h->passkey         = passkey;
+    h->local_addr_type   = 1u;
+    h->mtu               = (u16)ATT_MTU_DEFAULT;
+    h->passkey           = passkey;
     memcpy(h->device_name, "ommesh-fw", 10u);
-#if !defined(ARCH_ARM)
-    h->name_len = 9u;
-#endif
+    h->name_len          = 9u;
+    h->smp_last_bond_idx = 0xFFu;
     u32 seed = 0xA5A55A5Au ^ passkey;
     for (u32 i = 0; i < 6u; i++) seed = (seed * 33u) ^ h->local_addr[i];
     if (seed == 0u) seed = 0x13579BDFu;
     h->prng_state = seed;
-#if defined(ARCH_ARM)
-    h->smp_last_bond_idx = 0xFFu;
+    h->prng_hi    = seed ^ 0x9E3779B9u;
     ble_prng_bytes(h, h->local_irk, 16u);
-#elif defined(ARCH_RV32)
-    h->prng_hi = seed ^ 0x9E3779B9u;
-    ble_prng_bytes(h, h->local_irk, 16u);
-#endif
 }
 
 static u32 att_write_err(u8 *rsp, u32 rsp_cap, u8 req_op, u16 handle, u8 err_code) {
@@ -133,14 +127,6 @@ static i32 att_read_attr(const BleHost *h, u16 handle, u8 buf[24], u8 *out_err) 
     }
 }
 
-#if defined(ARCH_XTENSA)
-static inline u32 att_get_prep_len(const BleHost *h) { return h->prepared_len; }
-static inline void att_set_prep_len(BleHost *h, u32 v) { h->prepared_len = v; }
-#elif defined(ARCH_RV32)
-static inline u32 att_get_prep_len(const BleHost *h) { return mc_rd_le32(h->_pad); }
-static inline void att_set_prep_len(BleHost *h, u32 v) { mc_wr_le32(h->_pad, v); }
-#endif
-
 u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_cap) {
     if (req_len == 0u) return 0u;
     u32 eff_mtu = h->mtu;
@@ -150,7 +136,6 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
     u8 uuid_buf[16], val_buf[24];
     u8 err_code = 0;
 
-#if defined(ARCH_XTENSA) || defined(ARCH_RV32)
     /* A peer can also act as a GATT server during discovery. Its indication
      * must be confirmed even when we do not use the attribute. An ATT Error
      * here can interfere with a simultaneous client request (e.g. MTU). */
@@ -164,10 +149,10 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
     /* Android can use a queued write for APP_START even after a local
      * MTU response. Only one sequential NUS RX frame can be outstanding
      * on our single ATT bearer. The HAL consumes rx_len after each PDU. */
-    if (!h->authenticated) att_set_prep_len(h, 0u);
+    if (!h->authenticated) h->prepared_len = 0u;
     if (op == 0x16u || op == 0x18u) {
-        u32 staged = att_get_prep_len(h);
-        att_set_prep_len(h, 0u);
+        u32 staged = h->prepared_len;
+        h->prepared_len = 0u;
         h->rx_len = 0u;
         if (op == 0x18u) { /* Execute Write */
             if (req_len != 2u || req[1] > 1u)
@@ -199,12 +184,11 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
         if (!n || offset + n > (u32)COMP_MAX_FRAME_SIZE)
             return att_write_err(rsp, rsp_cap, op, handle, (u8)ATT_ERR_INVALID_LEN);
         memcpy(h->rx_buf + offset, req + 5u, n);
-        att_set_prep_len(h, offset + n);
+        h->prepared_len = offset + n;
         memcpy(rsp + 1u, req + 1u, req_len - 1u);
         rsp[0] = 0x17u;
         return req_len;
     }
-#endif
 
     if (op == (u8)ATT_OP_EXCHANGE_MTU_REQ) {
         if (req_len != 3u) return att_write_err(rsp, rsp_cap, op, 0u, (u8)ATT_ERR_INVALID_PDU);
@@ -372,15 +356,13 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
         u8 werr = 0;
 
         if (handle == ATT_HANDLE_RX) {
-#if defined(ARCH_XTENSA)
             h->prepared_len = 0u;
-#endif
             if (!h->authenticated) {
                 werr = h->keyed ? (u8)ATT_ERR_INSUFF_ENC : (u8)ATT_ERR_INSUFF_AUTH;
             } else if (vlen > (u32)COMP_MAX_FRAME_SIZE) {
                 werr = (u8)ATT_ERR_INVALID_LEN;
             } else {
-                h->rx_len = (u16)vlen;
+                h->rx_len = vlen;
                 memcpy(h->rx_buf, req + 3u, vlen);
             }
         } else if (handle == ATT_HANDLE_CCCD) {

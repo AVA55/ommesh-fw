@@ -8,10 +8,6 @@
 #include "mc_ota.h"
 #include "mc_ui.h"
 
-#if MC_HAS_DISPLAY
-extern u32 mc_ui_btn_event(void *st, u32 down, u32 now_ms);
-#endif
-
 #if defined(ARCH_ARM)
 /* ============================================================================
  * ARM Cortex-M4 (nRF52840): NVMC FlashOps, OTA Staging + SRAM Self-Updater
@@ -44,9 +40,9 @@ extern void sd_disable_if_enabled(void);
 extern const u8 g_techo_inst_bin[] __attribute__((weak));
 extern const u8 g_techo_inst_end[] __attribute__((weak));
 
-u8  g_ota_sess[4096] __attribute__((aligned(8)));
-u8  g_plan_buf[4160] __attribute__((aligned(8)));
-u8  g_fw_st[16]      __attribute__((aligned(4)));
+OtaSession g_ota_sess __attribute__((aligned(8)));
+u8         g_plan_buf[4160] __attribute__((aligned(8)));
+FwState    g_fw_st    __attribute__((aligned(4)));
 u32 g_ota_apply_len;
 u32 g_nrf_sim_flash_ptr;
 u32 g_nrf_sim_rebooted;
@@ -202,8 +198,8 @@ u32 _app_ota_activate(void *ctx, u32 img_len, u32 allow_no_rollback) {
     mc_storage_save_pair_safe(&g_app_flash_ops, trial_sec, trial_sec + 0x1000u, trial_blob, 3u);
 
     g_ota_apply_len = img_len;
-    g_fw_st[0] = 1u;
-    mc_fwstate_boot_trial(g_fw_st);
+    mc_fwstate_start_trial(&g_fw_st, 0u, 0u);
+    mc_fwstate_boot_trial(&g_fw_st);
     return OTA_ERR_OK;
 }
 
@@ -222,8 +218,6 @@ u32 _app_ota_run_read(void *ctx, u32 off, u8 *dst, u32 len) {
     return (_app_fl_read(0, SD_APP_VECTORS + off, dst, len) == MC_FL_OK) ? 1u : 0u;
 }
 
-u32 _app_ota_fmt(void *ctx) { (void)ctx; return 0u; }
-
 const OtaTargetVtable g_app_ota_vt = {
     _app_ota_cap,
     _app_ota_erase,
@@ -232,9 +226,10 @@ const OtaTargetVtable g_app_ota_vt = {
     _app_ota_activate,
     _app_ota_run_cap,
     _app_ota_run_read,
-    _app_ota_fmt,
-    SD_APP_VECTORS,
+    1u,
     OTA_NRF_CHIP_NRF52840,
+    SD_APP_VECTORS,
+    NULL,
 };
 
 /* SRAM-resident NVMC OTA apply routines (implemented in arch/arm/hal/ota_sram.S). */
@@ -242,8 +237,7 @@ extern void _sram_switch_to_installer(u32 app_start, u32 inst_sp, u32 inst_reset
 extern void _sram_nvmc_apply_app(u32 len_aligned, u32 stage_base);
 
 void _app_apply_ota_if_ready(void) {
-    u32 st = mc_rd_le32(g_ota_sess + 12u);
-    if (st != 2u) return;
+    if (mc_ota_get_state(&g_ota_sess) != 2u) return;
     u32 len = g_ota_apply_len;
     if (len == 0u) return;
     g_ota_apply_len = 0u;
@@ -370,54 +364,9 @@ u32 app_techo_rollback(void) {
     return 0u;
 }
 
-i32 app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms) {
-    const McBoardDesc *bd = board_cfg ? (const McBoardDesc *)board_cfg : &g_board_desc;
-    u8                *us = (u8 *)ui_st;
-
-    /* Capacitive touch pad (auto-calibrated polarity) -> momentary frontlight */
-    if ((bd->hw_caps & HW_CAP_TOUCH) && bd->touch_pin != BDESC_PIN_NONE) {
-        u32 lvl = hal_gpio_read(bd->touch_pin);
-        u32 on = 0u;
-        if (!g_techo_touch_st[0]) {
-            g_techo_touch_st[0] = 1u;
-            g_techo_touch_st[1] = (u8)lvl;
-        } else {
-            on = (lvl ^ g_techo_touch_st[1]) & 1u;
-        }
-        if (us[0] == 2u) on = 0u;
-        if (bd->disp_bl != BDESC_PIN_NONE) hal_gpio_write(bd->disp_bl, on);
-    }
-
-    u32 down     = hal_btn_read();
-    u8  was_down = ((const u8 *)ui_btn)[8];
-    u32 ev       = mc_ui_btn_event(ui_btn, down, now_ms);
-    if (ev != 0u) return (i32)ev;
-
-    if (down && !was_down) {
-        u32 dark = 0u;
-        u32 lit_until = mc_rd_le32(us + 8u);
-        if (us[0] == 0u) {
-            if (lit_until == 0u || (i32)(now_ms - lit_until) >= 0) dark = 1u;
-        } else if (us[0] == 1u) {
-            if (us[16] != 0u || (lit_until != 0u && (i32)(now_ms - lit_until) >= 0)) {
-                dark = 1u;
-            }
-        }
-        if (dark) {
-            u32 dl = now_ms + UI_DEFAULT_TIMEOUT_MS;
-            if (dl == 0u) dl = 1u;
-            us[2]  = 1u;
-            us[16] = 0u;
-            mc_wr_le32(us + 8u, dl);
-            return -1;
-        }
-    }
-    return 0;
-}
-
 #elif defined(ARCH_RV32)
 /* ============================================================================
- * RISC-V RV32IMAC (ESP32-C6): 4 KiB Flash Scratch & GPIO9 Button
+ * RISC-V RV32IMAC (ESP32-C6): 4 KiB Flash Scratch
  * ============================================================================ */
 #define OTA_SLOT_SIZE   4096u
 
@@ -436,19 +385,9 @@ void app_memcpy(u8 *dst, const u8 *src, u32 len) {
     memcpy(dst, src, len);
 }
 
-u32 app_poll_button(void *ui_state, u32 now_ms) {
-#if !MC_HAS_DISPLAY
-    (void)ui_state; (void)now_ms;
-    return 0u;
-#else
-    u32 down = hal_btn_read();
-    return mc_ui_btn_event(ui_state, down, now_ms);
-#endif
-}
-
 #else /* ARCH_XTENSA (ESP32-S3) */
 /* ============================================================================
- * Xtensa LX7 (ESP32-S3): 4 KiB Flash Scratch, Display Blit/Off & PRG Button
+ * Xtensa LX7 (ESP32-S3): 4 KiB Flash Scratch & Display Blit/Off
  * ============================================================================ */
 #define NVM_STAGE_SIZE  4096u
 
@@ -462,13 +401,43 @@ void app_blit_ui(void) {
 void app_off_ui(void) {
     hal_display_off();
 }
+#endif
 
-i32 app_poll_button(void *ui, u32 now_ms) {
+/* ============================================================================
+ * Unified Button & Touch Polling (All ISAs)
+ * ============================================================================ */
+i32 app_poll_button(McUiState *ui, u32 now_ms) {
+#if !MC_HAS_DISPLAY
+    (void)ui; (void)now_ms;
+    return 0;
+#else
+    if (!ui) return 0;
+#if defined(ARCH_ARM)
+    /* Capacitive touch pad (auto-calibrated polarity) -> momentary frontlight */
+    if ((g_board_desc.hw_caps & HW_CAP_TOUCH) && g_board_desc.touch_pin != BDESC_PIN_NONE) {
+        u32 lvl = hal_gpio_read(g_board_desc.touch_pin);
+        u32 on = 0u;
+        if (!g_techo_touch_st[0]) {
+            g_techo_touch_st[0] = 1u;
+            g_techo_touch_st[1] = (u8)lvl;
+        } else {
+            on = (lvl ^ g_techo_touch_st[1]) & 1u;
+        }
+        if (ui->mode == UI_MODE_OFF) on = 0u;
+        if (g_board_desc.disp_bl != BDESC_PIN_NONE) hal_gpio_write(g_board_desc.disp_bl, on);
+    }
+#endif
     u32 down     = hal_btn_read();
-    u8  was_down = ((const u8 *)ui)[4];
+    u8  was_down = ui->is_down;
     u32 ev       = mc_ui_btn_event(ui, down, now_ms);
     if (ev != 0u) return (i32)ev;
-    if (down && !was_down) return -1;
+
+    if (down && !was_down && ui->mode != UI_MODE_OFF && !mc_ui_is_screen_lit(ui, now_ms)) {
+        ui->waking     = 1u;
+        ui->manual_off = 0u;
+        mc_ui_wake(ui, now_ms);
+        return -1;
+    }
     return 0;
-}
 #endif
+}

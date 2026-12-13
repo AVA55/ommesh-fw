@@ -251,9 +251,6 @@ static u32 mt_rread(void *c, u32 off, u8 *b, u32 len) {
     (void)c; if (off + len > sizeof(g_running)) return 0;
     memcpy(b, g_running + off, len); return 1;
 }
-#if defined(ARCH_ARM)
-static u32 mt_fmt(void *c) { (void)c; return 0; }
-#endif
 
 typedef struct {
     u32 (*capacity)(void *);
@@ -263,25 +260,15 @@ typedef struct {
     u32 (*activate_with)(void *, u32, u32);
     u32 (*running_capacity)(void *);
     u32 (*read_running)(void *, u32, u8 *, u32);
-#if defined(ARCH_ARM)
-    u32 (*get_format)(void *);
-    u32 nrf_load_addr;
-    u32 nrf_chip_id;
-#else
     u32 format_type;
     u32 chip_id;
     u32 load_addr;
     const char *fw_ver;
-#endif
 } OtaVtable;
 
 static const OtaVtable g_vt = {
     mt_cap, mt_erase, mt_write, mt_read, mt_activate, mt_rcap, mt_rread,
-#if defined(ARCH_ARM)
-    mt_fmt, 0x26000u, 0x52840u
-#else
     1u, 0x52840u, 0x26000u, 0
-#endif
 };
 
 typedef struct {
@@ -562,14 +549,10 @@ int test_main(void) {
     /* 7. FwState 3-boot trial rollback FSM + Adaptive pull backoff (#29/#40) */
     ALIGN4 u8 fwst[16];
     memset(fwst, 0, sizeof(fwst));
-#if defined(ARCH_ARM)
-    fwst[0] = 1; /* trial_active = 1 */
-#else
     fwst[0] = 1; /* trial_slot = 1 */
     fwst[1] = 0; /* prev_slot = 0 */
     fwst[2] = 0; /* boots = 0 */
     fwst[3] = 1; /* booted_slot = 1 */
-#endif
     CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_boot1");
     CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_boot2");
     CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_boot3");
@@ -577,11 +560,7 @@ int test_main(void) {
 
     /* Fresh healthy trial: boot 1 -> confirm -> subsequent boot returns 0 (normal) */
     memset(fwst, 0, sizeof(fwst));
-#if defined(ARCH_ARM)
-    fwst[0] = 1;
-#else
     fwst[0] = 1; fwst[1] = 0; fwst[2] = 0; fwst[3] = 1;
-#endif
     CHECK_EQ(mc_fwstate_boot_trial(fwst), 1, "fwstate_healthy_boot1");
     mc_fwstate_confirm(fwst);
     CHECK_EQ(mc_fwstate_boot_trial(fwst), 0, "fwstate_confirmed_normal");
