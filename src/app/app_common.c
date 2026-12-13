@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/app/app_common.S.
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_hal.h"
 #include "mc_ota.h"
 #include "mc_ui.h"
 
@@ -38,20 +39,10 @@ extern u32 mc_ui_btn_event(void *st, u32 down, u32 now_ms);
 #define OTA_TECHO_INSTALLER     0x000ED000u
 #define FLASH_LOG_BYTES         16384u
 #define BCFG_BOARD_ID           0u
-#define BCFG_BTN_PIN            20u
 #define BCFG_DISP_BL            34u
 
 extern const u8 board_config[];
 
-extern void hal_flash_read(u32 addr, u8 *out, u32 len);
-extern void hal_flash_write(u32 addr, const u8 *src, u32 len);
-extern void hal_flash_erase_page(u32 addr);
-extern void hal_wdt_feed(void);
-extern void hal_usbd_poll(void);
-extern void hal_delay_ms(u32 ms);
-extern u32  hal_gpio_read(u32 pin);
-extern void hal_gpio_write(u32 pin, u32 val);
-extern void sd_ble_stop(void);
 extern void sd_disable_if_enabled(void);
 extern const u8 g_techo_inst_bin[] __attribute__((weak));
 extern const u8 g_techo_inst_end[] __attribute__((weak));
@@ -107,7 +98,7 @@ u32 _app_fl_erase(void *ctx, u32 addr, u32 len) {
     i32 rem = (i32)len;
     while (rem > 0) {
         hal_wdt_feed();
-        hal_flash_erase_page(addr);
+        (void)hal_flash_erase_sector(addr);
         addr += OTA_SECTOR_SIZE;
         rem  -= (i32)OTA_SECTOR_SIZE;
     }
@@ -288,11 +279,11 @@ void _app_apply_ota_if_ready(void) {
         return;
     }
 
-    hal_usbd_poll();
+    hal_serial_poll();
     hal_delay_ms(120u);
-    hal_usbd_poll();
+    hal_serial_poll();
 #ifdef ROLE_COMPANION
-    sd_ble_stop();
+    hal_ble_stop();
 #else
     sd_disable_if_enabled();
 #endif
@@ -307,9 +298,9 @@ void _app_apply_ota_if_ready(void) {
                 u32 ilen = (u32)(ie - ib);
                 if (ilen <= 12288u) {
                     for (u32 off = 0u; off < ilen; off += 4096u) {
-                        hal_flash_erase_page(OTA_TECHO_INSTALLER + off);
+                        (void)hal_flash_erase_sector(OTA_TECHO_INSTALLER + off);
                     }
-                    hal_flash_write(OTA_TECHO_INSTALLER, ib, (ilen + 3u) & ~3u);
+                    (void)hal_flash_write(OTA_TECHO_INSTALLER, ib, (ilen + 3u) & ~3u);
                     sp_v = inst[0];
                     rs_v = inst[1];
                 }
@@ -378,7 +369,7 @@ u32 app_techo_rollback(void) {
     }
 
 #ifdef ROLE_COMPANION
-    sd_ble_stop();
+    hal_ble_stop();
 #else
     sd_disable_if_enabled();
 #endif
@@ -409,10 +400,7 @@ i32 app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms
         hal_gpio_write(bcfg[BCFG_DISP_BL], on);
     }
 
-    u8 bpin = bcfg[BCFG_BTN_PIN];
-    if (bpin == 0xFFu) return 0;
-
-    u32 down     = hal_gpio_read(bpin) ^ 1u;
+    u32 down     = hal_btn_read();
     u8  was_down = ((const u8 *)ui_btn)[8];
     u32 ev       = mc_ui_btn_event(ui_btn, down, now_ms);
     if (ev != 0u) return (i32)ev;
@@ -465,9 +453,7 @@ u32 app_poll_button(void *ui_state, u32 now_ms) {
     (void)ui_state; (void)now_ms;
     return 0u;
 #else
-    if (g_esp_sim_flash_ptr != 0u) return 0u;
-    u32 gpio_in = *(const volatile u32 *)(uintptr_t)0x6009103Cu;
-    u32 down = ((gpio_in >> 9) & 1u) ^ 1u;
+    u32 down = hal_btn_read();
     return mc_ui_btn_event(ui_state, down, now_ms);
 #endif
 }
@@ -477,30 +463,20 @@ u32 app_poll_button(void *ui_state, u32 now_ms) {
  * Xtensa LX7 (ESP32-S3): 4 KiB Flash Scratch, Display Blit/Off & PRG Button
  * ============================================================================ */
 #define NVM_STAGE_SIZE  4096u
-#define BCFG_OFF_BTN    18u
-
-extern void hal_display_blit_1bit(const u8 *fb) __attribute__((weak));
-extern void hal_display_off(void)               __attribute__((weak));
-extern u32  hal_gpio_read(u32 pin);
-extern u8   g_board_cfg[];
 
 u8 g_oled_fb[1024]               __attribute__((aligned(4)));
 u8 g_nvm_stage[NVM_STAGE_SIZE]   __attribute__((aligned(4)));
 
 void app_blit_ui(void) {
-    void (*fn)(const u8 *) = (void (*)(const u8 *))mc_weak_ptr(hal_display_blit_1bit);
-    if (fn) fn(g_oled_fb);
+    hal_display_blit_1bit(g_oled_fb);
 }
 
 void app_off_ui(void) {
-    void (*fn)(void) = (void (*)(void))mc_weak_ptr(hal_display_off);
-    if (fn) fn();
+    hal_display_off();
 }
 
 i32 app_poll_button(void *ui, u32 now_ms) {
-    u8 bpin = g_board_cfg[BCFG_OFF_BTN];
-    if (bpin == 0xFFu) return 0;
-    u32 down     = (hal_gpio_read(bpin) == 0u) ? 1u : 0u;
+    u32 down     = hal_btn_read();
     u8  was_down = ((const u8 *)ui)[4];
     u32 ev       = mc_ui_btn_event(ui, down, now_ms);
     if (ev != 0u) return (i32)ev;

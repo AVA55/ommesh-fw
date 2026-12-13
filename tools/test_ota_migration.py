@@ -431,9 +431,9 @@ def stage1_build_and_sign_audit(key_dir: Path) -> tuple[Path, str, Path, str]:
             r_id = ROLE_IDS[role]
             bin_path = ROOT / "dist" / f"{board}-{role}.bin"
             data = bin_path.read_bytes()
-            mcrs_idx = data.rfind(bytes([0x4D, 0x43, 0x52, 0x53, 0x03, b_id, r_id, 0x00]))
+            mcrs_idx = data.rfind(bytes([0x4D, 0x43, 0x52, 0x53, 0x04, b_id, r_id, 0x00]))
             assert mcrs_idx >= 0 and data[mcrs_idx + 16 : mcrs_idx + 28] == b"\x0bommesh-fw 1", (
-                f"{bin_path.name}: missing exact .mcrs v3 metadata for board={b_id}, role={r_id}"
+                f"{bin_path.name}: missing exact .mcrs v4 metadata for board={b_id}, role={r_id}"
             )
             if cfg["pkg"] == "uf2":
                 verify_all.verify_uf2(ROOT / "dist" / f"{board}-{role}.uf2", bin_path)
@@ -838,19 +838,28 @@ hal_gpio_read:
     _arm_stub0 hal_display_init
     _arm_stub0 hal_display_status
     _arm_stub0 hal_display_blit_1bit
+    _arm_stub0 hal_display_poll
     _arm_stub0 hal_display_off
     _arm_stub0 hal_gpio_cfg_in
     _arm_stub0 hal_gpio_cfg_out
     _arm_stub0 hal_gpio_write
     _arm_stub0 hal_read_temp_dC
     _arm_stub0 hal_led_set
+    _arm_stub0 hal_btn_read
     _arm_stub0 hal_radio_gpio_spi_init
     _arm_stub0 hal_serial_init
+    _arm_stub0 hal_serial_poll
+    _arm_stub0 hal_is_ext_powered
     _arm_stub0 hal_sleep_wfe
     _arm_stub0 hal_sleep_wfe_ms
+    _arm_stub0 hal_idle_sleep_ms
     _arm_stub0 hal_btn_wake_arm
     _arm_stub0 hal_usbd_poll
+    _arm_stub0 hal_wdt_arm_20s
     _arm_stub0 hal_wdt_feed
+    _arm_stub0 hal_power_off
+    _arm_stub0 hal_deep_sleep_sec
+    _arm_stub0 hal_woke_from_low_batt
     _arm_stub0 sd_ble_init_hook
     _arm_stub0 sd_ble_start
     _arm_stub0 sd_ble_stop
@@ -861,17 +870,38 @@ hal_gpio_read:
     _arm_stub0 sd_ble_update_name
     _arm_stub0 sd_ble_take_bonds_dirty
     _arm_stub0 sd_ble_is_connected
+    _arm_stub0 hal_ble_start
+    _arm_stub0 hal_ble_stop
+    _arm_stub0 hal_ble_poll
+    _arm_stub0 hal_ble_recv_frame
+    _arm_stub0 hal_ble_send_frame
+    _arm_stub0 hal_ble_set_pin
+    _arm_stub0 hal_ble_update_name
+    _arm_stub0 hal_ble_take_bonds_dirty
+    _arm_stub0 hal_ble_is_connected
+    _arm_stub0 hal_ble_try_notify
+    _arm_stub0 hal_ble_alert_has_link
     _arm_stub0 sd_usbregstatus_get
     _arm_stub0 sd_disable_if_enabled
     _arm_stub0 hal_flash_read
     _arm_stub0 hal_flash_write
     _arm_stub0 hal_flash_erase_page
+    _arm_stub0 hal_flash_erase_sector
+    _arm_stub0 mc_fault_marker_report
+    _arm_stub0 mc_fault_marker_local_command
+    _arm_stub0 mc_alert_board_tone
+    _arm_stub0 mc_alert_board_ext_led
+    _arm_stub0 mc_alert_board_ext_stopped
+    _arm_stub0 mc_alert_board_tiny_start
+    _arm_stub0 mc_alert_board_freq
     movs    r0, #0
     bx      lr
 
     .thumb_func
     .global sd_ble_tx_has_room
+    .global hal_ble_tx_has_room
 sd_ble_tx_has_room:
+hal_ble_tx_has_room:
     movs    r0, #1
     bx      lr
 
@@ -988,10 +1018,22 @@ hal_millis:
     .globl hal_delay_ms
     .globl hal_gpio_spi2_init
     .globl hal_led_set
+    .globl hal_btn_read
     .globl hal_radio_busy
     .globl hal_radio_fem_mode
     .globl hal_radio_reset
     .globl hal_serial_init
+    .globl hal_serial_poll
+    .globl hal_is_ext_powered
+    .globl hal_wdt_arm_20s
+    .globl hal_wdt_feed
+    .globl hal_display_init
+    .globl hal_display_blit_1bit
+    .globl hal_display_poll
+    .globl hal_display_off
+    .globl hal_power_off
+    .globl hal_deep_sleep_sec
+    .globl hal_woke_from_low_batt
     .globl hal_ble_start
     .globl hal_ble_stop
     .globl hal_ble_poll
@@ -1006,13 +1048,32 @@ hal_millis:
     .globl hal_cpu_set_xtal20
     .globl hal_cpu_set_pll160
     .globl hal_idle_sleep_ms
+    .globl mc_fault_marker_report
+    .globl mc_fault_marker_local_command
+    .globl mc_alert_board_tone
+    .globl mc_alert_board_ext_led
+    .globl mc_alert_board_ext_stopped
+    .globl mc_alert_board_tiny_start
+    .globl mc_alert_board_freq
 hal_delay_ms:
 hal_gpio_spi2_init:
 hal_led_set:
+hal_btn_read:
 hal_radio_busy:
 hal_radio_fem_mode:
 hal_radio_reset:
 hal_serial_init:
+hal_serial_poll:
+hal_is_ext_powered:
+hal_wdt_arm_20s:
+hal_wdt_feed:
+hal_display_init:
+hal_display_blit_1bit:
+hal_display_poll:
+hal_display_off:
+hal_power_off:
+hal_deep_sleep_sec:
+hal_woke_from_low_batt:
 hal_ble_start:
 hal_ble_stop:
 hal_ble_poll:
@@ -1027,6 +1088,13 @@ hal_usb_host_active:
 hal_cpu_set_xtal20:
 hal_cpu_set_pll160:
 hal_idle_sleep_ms:
+mc_fault_marker_report:
+mc_fault_marker_local_command:
+mc_alert_board_tone:
+mc_alert_board_ext_led:
+mc_alert_board_ext_stopped:
+mc_alert_board_tiny_start:
+mc_alert_board_freq:
     li      a0, 0
     ret
 
@@ -1159,6 +1227,16 @@ status_word:    .space 4
     .align 4
     .global hal_display_init
     .type hal_display_init, @function
+    .global hal_display_blit_1bit
+    .global hal_display_poll
+    .global hal_led_set
+    .global hal_btn_read
+    .global hal_serial_poll
+    .global hal_is_ext_powered
+    .global hal_wdt_arm_20s
+    .global hal_power_off
+    .global hal_deep_sleep_sec
+    .global hal_woke_from_low_batt
     .global hal_ble_start
     .global hal_ble_stop
     .global hal_ble_poll
@@ -1173,7 +1251,24 @@ status_word:    .space 4
     .global hal_cpu_set_xtal10
     .global hal_cpu_set_xtal40
     .global hal_idle_sleep_ms
+    .global mc_fault_marker_report
+    .global mc_fault_marker_local_command
+    .global mc_alert_board_tone
+    .global mc_alert_board_ext_led
+    .global mc_alert_board_ext_stopped
+    .global mc_alert_board_tiny_start
+    .global mc_alert_board_freq
 hal_display_init:
+hal_display_blit_1bit:
+hal_display_poll:
+hal_led_set:
+hal_btn_read:
+hal_serial_poll:
+hal_is_ext_powered:
+hal_wdt_arm_20s:
+hal_power_off:
+hal_deep_sleep_sec:
+hal_woke_from_low_batt:
 hal_ble_start:
 hal_ble_stop:
 hal_ble_poll:
@@ -1188,6 +1283,13 @@ hal_usb_host_active:
 hal_cpu_set_xtal10:
 hal_cpu_set_xtal40:
 hal_idle_sleep_ms:
+mc_fault_marker_report:
+mc_fault_marker_local_command:
+mc_alert_board_tone:
+mc_alert_board_ext_led:
+mc_alert_board_ext_stopped:
+mc_alert_board_tiny_start:
+mc_alert_board_freq:
     entry   sp, 16
     movi    a2, 0
     retw.n
@@ -2208,6 +2310,14 @@ xt_udiv32:
     bnez    a6, 1b
 3:  mov     a2, a4
     mov     a3, a5
+    retw.n
+
+    .align 4
+    .global hal_millis
+    .type hal_millis, @function
+hal_millis:
+    entry   sp, 16
+    movi    a2, 0
     retw.n
 
     .align 4

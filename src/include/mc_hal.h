@@ -2,7 +2,7 @@
  * MeshCore Shared Freestanding C — Unified Link-Time Device HAL Contract (P1)
  *
  * All functions below are direct link-time symbols implemented per MCU in
- * arch/<isa>/hal/*.S (zero runtime vtables, zero heap, --gc-sections friendly).
+ * arch/<isa>/hal/ (zero runtime vtables, zero heap, --gc-sections friendly).
  * ============================================================================ */
 #ifndef MC_HAL_H
 #define MC_HAL_H
