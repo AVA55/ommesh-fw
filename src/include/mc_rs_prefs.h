@@ -29,15 +29,19 @@ static inline void mc_rs_copy_wifi(u8 *out, u32 cap, const u8 *src, bool rs) {
     out[count] = 0u;
 }
 
-static inline u32 mc_rs_adc_divider(u32 board, u32 saved_x1000, bool rs) {
+static inline u32 mc_rs_adc_divider(u32 board, u32 saved_x1000, bool rs, bool companion) {
     if (!rs || saved_x1000 == 0u || saved_x1000 > 10000u) return saved_x1000;
     u32 converted = saved_x1000;
     if (board == BOARD_HELTEC_V4 || board == BOARD_HELTEC_V3) {
         converted = mc_udiv32(saved_x1000 * 490u + 271u, 542u);
-    } else if (board == BOARD_T096 || board == BOARD_T114) {
+    } else if (board == BOARD_T096 || board == BOARD_T114 ||
+               board == BOARD_MESHPOCKET || board == BOARD_PROMICRO) {
         converted = mc_udiv32(saved_x1000 * 4096u + 1800u, 3600u);
-    } else if (board == BOARD_T3S3) {
-        /* RS T3-S3 reports no configurable multiplier. */
+    } else if (board == BOARD_TECHO && !companion) {
+        /* The T-Echo SAADC full scale is 3.0 V, not 3.6 V. */
+        converted = mc_udiv32(saved_x1000 * 4096u + 1500u, 3000u);
+    } else if (board == BOARD_T3S3 || board == BOARD_XIAO_C6 || board == BOARD_TECHO) {
+        /* The RS profile does not apply custom ADC on these roles. */
         return 0u;
     }
     return converted <= 10000u ? converted : 0u;

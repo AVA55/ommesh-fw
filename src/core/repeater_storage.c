@@ -492,7 +492,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 node->lon_udeg = neg ? -(i32)mag : (i32)mag;
             } else if ((v = match_pfx(cur, "adc_mult=")) != NULL) {
                 u32 am = parse_scaled(v, 1000u);
-                if (am <= 10000u) node->adc_mult_x1000 = (u16)mc_rs_adc_divider(node->board_id, am, rs);
+                if (am <= 10000u) node->adc_mult_x1000 = (u16)mc_rs_adc_divider(node->board_id, am, rs, false);
             } else if ((v = match_pfx(cur, "batt_cutoff=")) != NULL) {
                 u32 bc = parse_scaled(v, 1u);
                 if (bc == 0u || (bc >= BATT_CUTOFF_MIN_MV && bc <= BATT_CUTOFF_MAX_MV)) {

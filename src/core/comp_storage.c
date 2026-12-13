@@ -366,7 +366,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         } else if ((v = match_pfx(p, "adc_mult=")) != 0) {
             u32 am = parse_scaled(v, 1000u);
             if (am <= 10000u) {
-                node->adc_mult_x1000 = (u16)mc_rs_adc_divider(node->board_id, am, rs);
+                node->adc_mult_x1000 = (u16)mc_rs_adc_divider(node->board_id, am, rs, true);
 #if defined(ARCH_ARM)
                 adc_format |= ADC_SEEN;
 #endif
