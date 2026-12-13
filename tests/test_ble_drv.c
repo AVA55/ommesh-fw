@@ -667,10 +667,38 @@ static void rv32_test_2_l2cap_frag_att_nus_io_and_readv(void) {
     CHECK(g_c6.tx_l2cap_len >= 7, "c6_mtu_rsp_sent");
     CHECK_EQ(g_c6.tx_l2cap[4], 0x03u, "c6_mtu_rsp_op");
 
+    /* Before CCCD is subscribed, send_frame & tx_has_room must reject */
+    CHECK_EQ(hal_ble_send_frame(mtu_req, sizeof(mtu_req)), 0u, "c6_no_tx_before_cccd");
+    CHECK_EQ(hal_ble_tx_has_room(), 0u, "c6_no_room_before_cccd");
+
+    /* Android 17 ATT Indication (0x1D -> 0x1E confirm) & Notification ignore (0x1B) */
+    const u8 ind[4] = { 0x1D, 0x01, 0x00, 0xAA };
+    c6_inject_att(ind, sizeof(ind), 0);
+    CHECK_EQ(g_c6.tx_l2cap[4], 0x1Eu, "c6_att_ind_confirm");
+    u32 pdus_before = g_c6.tx_pdu_cnt;
+    const u8 ntf[4] = { 0x1B, 0x01, 0x00, 0x55 };
+    c6_inject_att(ntf, sizeof(ntf), 0);
+    CHECK_EQ(g_c6.tx_pdu_cnt, pdus_before, "c6_att_ntf_ignored");
+
     /* Enable NUS TX CCCD (handle 0x000C = 0x0001) */
     const u8 cccd_wr[5] = { 0x12, 0x0C, 0x00, 0x01, 0x00 };
     c6_inject_att(cccd_wr, 5, 0);
     CHECK_EQ(g_c6.tx_l2cap[4], 0x13u, "c6_cccd_write_rsp");
+    CHECK_EQ(hal_ble_tx_has_room(), 1u, "c6_room_after_cccd");
+
+    /* Android 17 Prepare Write (0x16) + Execute Write (0x18) on RV32 C6 */
+    const u8 prep1[9] = { 0x16, 0x09, 0x00, 0x00, 0x00, 'A', 'B', 'C', 'D' };
+    const u8 prep2[8] = { 0x16, 0x09, 0x00, 0x04, 0x00, 'E', 'F', 'G' };
+    const u8 exec_wr[2] = { 0x18, 0x01 };
+    c6_inject_att(prep1, sizeof(prep1), 0);
+    CHECK_EQ(g_c6.tx_l2cap[4], 0x17u, "c6_prep1_rsp");
+    c6_inject_att(prep2, sizeof(prep2), 0);
+    CHECK_EQ(g_c6.tx_l2cap[4], 0x17u, "c6_prep2_rsp");
+    c6_inject_att(exec_wr, sizeof(exec_wr), 0);
+    CHECK_EQ(g_c6.tx_l2cap[4], 0x19u, "c6_exec_rsp");
+    u8 prep_got[16];
+    CHECK_EQ(hal_ble_recv_frame(prep_got, sizeof(prep_got)), 7u, "c6_prep_rx_len");
+    CHECK_MEM(prep_got, "ABCDEFG", 7, "c6_prep_rx_data");
 
     /* Multi-fragment NUS RX Write Command (handle 0x0009) with 40-byte payload */
     u8 rx_att[43];
@@ -698,12 +726,20 @@ static void rv32_test_2_l2cap_frag_att_nus_io_and_readv(void) {
     CHECK_EQ(g_c6.tx_l2cap[4], 0x1Bu, "c6_tx_att_notify");
     CHECK_MEM(g_c6.tx_l2cap + 7, tx_frame, 40, "c6_tx_40b_exact");
 
-    /* Disconnect -> restarts advertising automatically */
+    /* Oversized frame (> MTU-3) must be rejected without silent truncation */
+    u8 over[245];
+    memset(over, 0x5A, sizeof(over));
+    CHECK_EQ(hal_ble_send_frame(over, sizeof(over)), 0u, "c6_tx_reject_oversize");
+
+    /* Queue an unread RX frame, then disconnect -> RXQ & link state must be flushed */
+    c6_inject_att(rx_att, 43, 0);
     u32 adv_before = g_c6.adv_cnt;
     g_c6.connected = 0;
     g_c6_ll_disc_pend = 1;
     hal_ble_poll(300);
     CHECK_EQ(g_c6.adv_cnt, adv_before + 1, "c6_disc_auto_readv");
+    CHECK_EQ(hal_ble_recv_frame(got, sizeof(got)), 0u, "c6_disc_flushed_rxq");
+    CHECK_EQ(hal_ble_send_frame(tx_frame, 40), 0u, "c6_disc_rejects_tx");
 
     /* Stop cleans up controller & hardware */
     hal_ble_stop();
@@ -722,6 +758,7 @@ static void rv32_test_2_l2cap_frag_att_nus_io_and_readv(void) {
 
 extern u32  hal_ble_start(const char *node_name, u32 pin, const u8 *bonds, u32 bonds_len, u32 is_ota);
 extern u32  g_s3_coex_llcp_hold_ms;
+extern u32  g_s3_coex_llcp_holds;
 extern void hal_ble_stop(void);
 extern void hal_ble_poll(u32 now_ms);
 extern u32  hal_ble_recv_frame(u8 *out_buf, u32 max_len);
@@ -991,33 +1028,69 @@ static void xtensa_test_link_maintenance(void) {
     CHECK_EQ(g_s3.hci_cmd_cnt, cmds, "s3_ignore_old_param_request");
     CHECK_EQ(g_s3_coex_llcp_hold_ms, 0u, "s3_no_llcp_hold_on_stale_handle");
     params[4] = 0x40;
+    u32 holds_before = g_s3_coex_llcp_holds;
     s3_hci_on_rx_from_ctrl(params, sizeof(params));
     CHECK_EQ(g_s3.hci_cmd_cnt, cmds + 1u, "s3_one_param_reply");
     CHECK_EQ(g_s3.last_cmd_op, 0x2020u, "s3_accept_current_params");
     CHECK_MEM(g_s3.last_cmd_pkt + 4, params + 4, 10, "s3_echo_current_params");
     CHECK_EQ(g_s3_coex_llcp_hold_ms, 32650u, "s3_arm_llcp_hold_on_param_req");
+    CHECK_EQ(g_s3_coex_llcp_holds, holds_before + 1u, "s3_count_llcp_hold_on_param_req");
     /* LE Connection Update Complete releases the LLCP Phase-1 hold early */
     s3_hci_on_rx_from_ctrl(upd_ok, sizeof(upd_ok));
     CHECK_EQ(g_s3_coex_llcp_hold_ms, 0u, "s3_clear_llcp_hold_on_update_complete");
-    /* Disconnect also clears any pending LLCP hold */
+    /* Encryption Change & Key Refresh also release any active LLCP hold */
     g_s3_coex_llcp_hold_ms = 33000u;
+    const u8 enc_chg[7] = {4, 0x08, 4, 0, 0x40, 0, 1};
+    s3_hci_on_rx_from_ctrl(enc_chg, sizeof(enc_chg));
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 0u, "s3_clear_llcp_hold_on_enc_chg");
+    g_s3_coex_llcp_hold_ms = 33000u;
+    const u8 key_ref[6] = {4, 0x30, 3, 0, 0x40, 0};
+    s3_hci_on_rx_from_ctrl(key_ref, sizeof(key_ref));
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 0u, "s3_clear_llcp_hold_on_key_ref");
+    /* Stale/wrong-handle LTK request must be ignored */
+    u32 cmds_ltk = g_s3.hci_cmd_cnt;
+    u8 stale_ltk[16] = {4, 0x3e, 13, 5, 0x41, 0};
+    s3_hci_on_rx_from_ctrl(stale_ltk, sizeof(stale_ltk));
+    CHECK_EQ(g_s3.hci_cmd_cnt, cmds_ltk, "s3_ignore_stale_ltk_req");
+    /* Shorter rename must NUL-terminate GAP device_name (no stale tail chars) */
+    hal_ble_update_name("VeryLongBoardName", 0);
+    hal_ble_update_name("Hi", 0);
+    const u8 rd_name[3] = { 0x0A, 0x03, 0x00 }; /* ATT Read Req handle 3 (GAP Name) */
+    s3_inject_acl_att(0x0040, rd_name, sizeof(rd_name), 0);
+    CHECK_EQ(g_s3.acl_l2cap[4], 0x0Bu, "s3_read_name_rsp");
+    CHECK_EQ(g_s3.acl_l2cap_len, 4u + 1u + 11u, "s3_short_name_nul_trimmed"); /* "MeshCore-Hi" = 11B */
+    /* Connected RFPLL tracking: quiet >=60s link without boost/hold runs thermal check */
+    g_s3_coex_bt_boost_ms = 0u;
+    g_s3_coex_llcp_hold_ms = 0u;
+    g_s3_ble_sched_pend = 0u;
+    g_s3_coex_phase = 1u;
+    hal_ble_poll(62000u);
+    CHECK_EQ(s3_track_calls, before + 1u, "s3_long_conn_idle_retune");
+    before = s3_track_calls;
+    /* Disconnect also clears any pending LLCP hold */
+    g_s3_coex_llcp_hold_ms = 63000u;
     s3_hci_on_rx_from_ctrl(disc, sizeof(disc));
     CHECK_EQ(g_s3_coex_llcp_hold_ms, 0u, "s3_clear_llcp_hold_on_disconnect");
+    /* Disconnected LTK request must be ignored */
+    cmds_ltk = g_s3.hci_cmd_cnt;
+    stale_ltk[4] = 0x40;
+    s3_hci_on_rx_from_ctrl(stale_ltk, sizeof(stale_ltk));
+    CHECK_EQ(g_s3.hci_cmd_cnt, cmds_ltk, "s3_ignore_disconnected_ltk_req");
     s3_hci_on_rx_from_ctrl(params, sizeof(params));
     CHECK_EQ(g_s3.hci_cmd_cnt, cmds + 1u, "s3_ignore_disconnected_params");
-    hal_ble_poll(32050u);
+    hal_ble_poll(78050u);
     CHECK_EQ(s3_track_calls, before, "s3_wait_for_advertising");
     g_s3_ble_sched_pend = 1;
-    hal_ble_poll(32051u);
+    hal_ble_poll(78051u);
     CHECK_EQ(s3_track_calls, before, "s3_run_pending_work_first");
     g_s3_ble_sched_pend = 0;
     g_s3_coex_phase = 0;
-    hal_ble_poll(32052u);
+    hal_ble_poll(78052u);
     CHECK_EQ(s3_track_calls, before, "s3_no_retune_on_wifi");
     g_s3_coex_phase = 1;
-    hal_ble_poll(32053u);
+    hal_ble_poll(78053u);
     CHECK_EQ(s3_track_calls, before + 1u, "s3_idle_retune");
-    hal_ble_poll(33000u);
+    hal_ble_poll(79000u);
     CHECK_EQ(s3_track_calls, before + 1u, "s3_no_catchup_burst");
     hal_ble_stop();
     t_pass("xtensa_s3_defer_tracking_llcp_hold_and_stale_params");
@@ -1088,6 +1161,18 @@ static void xtensa_test_recovery(void) {
         CHECK_EQ(action, expected, "s3_preserve_idle_grace_and_pending");
     }
     t_pass("xtensa_s3_recovery_advertising");
+
+    /* S3_ADV_COOLDOWN (advertising==0, pending==3, after_soft==0) must escalate to RESTART at 8s */
+    memset(&s, 0, sizeof(s));
+    for (u32 t = 0; t <= 9000u; t += 250u) {
+        u32 adv = (t <= 1000u) ? 1u : 0u;
+        u32 pend = (t <= 1000u) ? 0u : (t < 2000u ? 50u : 3u);
+        u32 action = mc_ble_recovery_tick(&s, t, t <= 1000u ? t : 1000u, 0,
+                                          1, 0, adv, pend, 1, 0);
+        u32 expected = (t == 9000u) ? MC_BLE_RECOVERY_RESTART : MC_BLE_RECOVERY_NONE;
+        CHECK_EQ(action, expected, "s3_adv_cooldown_escalates_restart");
+    }
+    t_pass("xtensa_s3_recovery_adv_cooldown");
 }
 
 #endif

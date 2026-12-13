@@ -183,6 +183,7 @@ extern void hal_cpu_set_xtal20(void);
 extern void hal_cpu_set_pll160(void);
 extern u32  hal_idle_sleep_ms(u32 max_ms);
 extern u32  app_poll_button(void *ui_state, u32 now_ms);
+extern u32  g_wifi_rx_cnt;
 extern void mc_wifi_rt_set_node(void *node);
 extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 extern i32  mc_wifi_rt_poll(u32 now_ms);
@@ -264,6 +265,7 @@ extern void hal_idle_ms(u32 ms);
 extern void app_blit_ui(void);
 extern void app_off_ui(void);
 extern i32  app_poll_button(void *ui_state, u32 now_ms);
+extern u32  g_wifi_rx_cnt;
 extern void mc_wifi_rt_set_node(void *node);
 extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 extern i32  mc_wifi_rt_poll(u32 now_ms);
@@ -2545,11 +2547,11 @@ static void comp_boot_init(void) {
 #if defined(ARCH_XTENSA)
     g_last_tel_ms = now;
 #endif
-    if (g_esp_run_size >= 0xC0000u) {
-        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - 0x80000u,
+    if (g_esp_run_size >= (FWSHARE_SLOT_SIZE * 2u + 0x80000u)) {
+        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - (FWSHARE_SLOT_SIZE * 2u),
                         FWSHARE_SLOT_SIZE, 2u);
-    } else if (g_esp_run_size >= 0x80000u) {
-        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - 0x40000u,
+    } else if (g_esp_run_size >= (FWSHARE_SLOT_SIZE + 0x60000u)) {
+        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - FWSHARE_SLOT_SIZE,
                         FWSHARE_SLOT_SIZE, 1u);
     }
     mc_fwpull_init(now, 0u);
@@ -2864,7 +2866,9 @@ void app_main(void) {
 #if !defined(ARCH_ARM)
         mc_comp_wifi_autostart_tick(now_ms, &g_wifi_auto, mc_wifi_rt_start_sta);
         for (u32 k = 0u; k < 8u; k++) {
-            if (mc_wifi_rt_poll(now_ms) == 0) break;
+            u32 rx_before = g_wifi_rx_cnt;
+            i32 w_ev = mc_wifi_rt_poll(now_ms);
+            if (w_ev == 0 && g_wifi_rx_cnt == rx_before) break;
             active_net = 1u;
         }
 #endif
@@ -3078,6 +3082,12 @@ void app_main(void) {
                 hal_delay_ms(500u);
                 radio_sleep_hw();
                 (void)comp_force_save(1u);
+                {
+                    /* Stop BLE unconditionally before hal_wifi_rf_sleep() so RF actually powers down */
+                    void (*bstop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
+                    if (bstop) bstop();
+                    g_app_ble_active = 0u;
+                }
                 void (*wslp)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wifi_rf_sleep);
                 if (wslp) wslp();
                 app_off_ui();

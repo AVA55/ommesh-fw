@@ -178,8 +178,9 @@ u32 mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211
     }
     wmac_next_seq(st, out80211);
 
-    u16 etype = mc_rd_be16(eth + 12u);
-    if ((st->flags & WIFI_FLG_PTK_VALID) != 0u && etype != (u16)ETHERTYPE_EAPOL) {
+    /* IEEE 802.11i: once PTK is installed, encrypt ALL unicast data frames including
+     * Group Key M2 (EAPOL); 4-way M1..M4 run before WIFI_FLG_PTK_VALID is set. */
+    if ((st->flags & WIFI_FLG_PTK_VALID) != 0u) {
         if (cap < pay_len + 48u) return 0u;
         out80211[1] |= (u8)WLAN_FC1_PROTECTED;
         u8 llc_pt[1536];
@@ -230,6 +231,7 @@ i32 mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame, u32 len, u8 *out_eth,
     if (is_protected) {
         const u8 *key;
         u8 is_mcast = (u8)(frame[4] & 1u);
+        u32 tid = (frame[0] & 0x80u) ? (u32)(frame[24] & 0x07u) : 0u;
         u8 pn6[6];
         if (is_mcast) {
             if (!(st->flags & WIFI_FLG_GTK_VALID)) return -1;
@@ -240,13 +242,16 @@ i32 mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame, u32 len, u8 *out_eth,
             pn6[0] = frame[hlen + 0u]; pn6[1] = frame[hlen + 1u];
             pn6[2] = frame[hlen + 4u]; pn6[3] = frame[hlen + 5u];
             pn6[4] = frame[hlen + 6u]; pn6[5] = frame[hlen + 7u];
-            if (!wmac_pn_gt(pn6, st->rx_pn)) return -1; /* CCMP replay check */
+            if (!wmac_pn_gt(pn6, st->rx_pn_tid[tid])) return -1; /* Per-TID CCMP replay check */
             key = st->ptk + 32u;
         }
         if (blen > sizeof(dec_buf)) return -1;
         i32 d = mc_ccmp_decrypt(key, frame, frame + hlen, blen, dec_buf);
         if (d < 0) return -1;
-        if (!is_mcast) memcpy(st->rx_pn, pn6, 6u);
+        if (!is_mcast) {
+            memcpy(st->rx_pn_tid[tid], pn6, 6u);
+            if (tid == 0u) memcpy(st->rx_pn, pn6, 6u);
+        }
         blen = (u32)d;
         llc  = dec_buf;
     }
@@ -429,6 +434,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
                 memset(st->ptk, 0, sizeof(st->ptk));
                 memset(st->tx_pn, 0, sizeof(st->tx_pn));
                 memset(st->rx_pn, 0, sizeof(st->rx_pn));
+                memset(st->rx_pn_tid, 0, sizeof(st->rx_pn_tid));
                 memset(st->replay_cnt, 0, 8u);
                 st->replay_cnt[7] = 1u;
                 *tx_len_out = mc_wifi_build_mgmt(st, (u32)WLAN_SUB_ASSOC_RESP, tx_out);
@@ -465,6 +471,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
             memset(st->ptk, 0, sizeof(st->ptk));
             memset(st->tx_pn, 0, sizeof(st->tx_pn));
             memset(st->rx_pn, 0, sizeof(st->rx_pn));
+            memset(st->rx_pn_tid, 0, sizeof(st->rx_pn_tid));
             st->state  = (u8)WIFI_ST_AUTH;
             *tx_len_out = mc_wifi_build_mgmt(st, (u32)WLAN_SUB_AUTH, tx_out);
             return 3;
@@ -535,6 +542,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
         if (!wmac_ct_eq16(calc, saved_mic)) return 0;
         memset(st->tx_pn, 0, sizeof(st->tx_pn));
         memset(st->rx_pn, 0, sizeof(st->rx_pn));
+        memset(st->rx_pn_tid, 0, sizeof(st->rx_pn_tid));
         st->flags |= (u8)(WIFI_FLG_PTK_VALID | WIFI_FLG_GTK_VALID | WIFI_FLG_AP_CLI_AUTH);
         return 3;
     }
@@ -600,6 +608,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
     if (kinfo & WPA2_KEY_INFO_PAIRWISE) {
         memset(st->tx_pn, 0, sizeof(st->tx_pn));
         memset(st->rx_pn, 0, sizeof(st->rx_pn));
+        memset(st->rx_pn_tid, 0, sizeof(st->rx_pn_tid));
     }
     st->flags  |= (u8)WIFI_FLG_PTK_VALID;
     st->state   = (u8)WIFI_ST_CONNECTED;

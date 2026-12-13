@@ -346,8 +346,13 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
         }
 
         if (sport == (u16)UDP_PORT_DNS) {
-            if (len < 42u + 28u || mc_rd_be16(eth + 42u) != net->dns_xid) return 0;
-            if (mc_rd_be16(eth + 48u) == 0u) return 0;
+            if (len < 42u + 12u || mc_rd_be16(eth + 42u) != net->dns_xid) return 0;
+            if ((eth[45] & 0x0Fu) != 0u) {
+                /* DNS error RCODE (NXDOMAIN/SERVFAIL/REFUSED) -> fast-fail */
+                net->dns_status = 3u;
+                return 3;
+            }
+            if (len < 42u + 28u || mc_rd_be16(eth + 48u) == 0u) return 0;
             const u8 *p = eth + 54u, *end = eth + len;
             while (p < end && *p != 0u) {
                 if ((*p & 0xC0u) == 0xC0u) { p += 2u; goto dns_q_done; }

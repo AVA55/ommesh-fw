@@ -163,7 +163,7 @@ u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
 #define FWSHARE_PIECE_LEN        156u
 #define FWSHARE_MAX_LORA_FILE    (160u * 1024u)
 #define FWSHARE_STORE_SLOTS      2u
-#define FWSHARE_SLOT_SIZE        (256u * 1024u)
+#define FWSHARE_SLOT_SIZE        (384u * 1024u)
 #define FWSHARE_STORE_IDLE_SECS  120u
 
 #define FWSHARE_ST_READY         0u

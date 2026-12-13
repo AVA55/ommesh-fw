@@ -23,6 +23,8 @@
 .equ ROM_RWIP_SCHEDULE,         0x40004DD0  /* r_rwip_schedule */
 .equ ROM_EM_BASE_REG_LUT,       0x3FF1F526  /* em_base_reg_lut (in Mask ROM) */
 
+    .weak s3_wifi_quiesce_rf
+
 /* --- Static Exchange Memory Arena (20 KB in DRAM .bss, 4-byte aligned) --- */
     .section .bss.s3_ble_em, "aw", @nobits
     .align 16
@@ -240,19 +242,23 @@ s3_bt_power_clocks_init:
     s32i    a5, a4, 0
     memw
 
-    /* 2. Configure BT LPCLK from 40 MHz XTAL (div=200 -> 200 kHz / 125 kHz) */
-    movi    a4, S3_SYS_BT_LPCK_INT
-    l32i    a5, a4, 0
-    movi    a6, ~0x0FFF
-    and     a5, a5, a6
-    movi    a6, 199
-    or      a5, a5, a6
-    s32i    a5, a4, 0
+    /* 2. Configure BT LPCLK from 40 MHz XTAL (ESP-IDF btdm_lpclk_select_src(XTAL) + set_div(40)):
+     *    - SYSTEM_BT_LPCK_DIV_FRAC (0x600C002C): keep DIV_A[23:12], set BIT(26) LPCLK_SEL_XTAL
+     *      (clears default BIT(25) LPCLK_SEL_8M internal uncalibrated RC!).
+     *    - SYSTEM_BT_LPCK_DIV_INT  (0x600C0028): DIV_NUM[11:0] = 40 (esp_clk_xtal_freq() / MHZ). */
     movi    a4, S3_SYS_BT_LPCK_FRAC
     l32i    a5, a4, 0
     movi    a6, 0x00FFF000
     and     a5, a5, a6
-    movi    a6, (1 << 25)           /* LPCLK_SEL_XTAL */
+    movi    a6, (1 << 26)           /* SYSTEM_LPCLK_SEL_XTAL */
+    or      a5, a5, a6
+    s32i    a5, a4, 0
+    memw
+    movi    a4, S3_SYS_BT_LPCK_INT
+    l32i    a5, a4, 0
+    movi    a6, ~0x0FFF
+    and     a5, a5, a6
+    movi    a6, 40                  /* 40 MHz XTAL / 1 MHz */
     or      a5, a5, a6
     s32i    a5, a4, 0
     memw
@@ -307,7 +313,12 @@ s3_bt_power_clocks_init:
     memw
 5:
 
-    /* 5. Enable BT filter path + 85-ch RFPLL LUT + HW auto-hopping sequencer */
+    /* 5. Quiesce active Wi-Fi WMAC RX/TXQ0 before sweeping shared RFPLL */
+    movi    a8, s3_wifi_quiesce_rf
+    beqz    a8, 6f
+    callx8  a8
+6:
+    /* Enable BT filter path + 85-ch RFPLL LUT + HW auto-hopping sequencer */
     call8   s3_bt_rf_hw_freq_init
 
     /* 6. Program BT_BB v2 + Coex PTI v2 baseband registers (runs AFTER rf_init!) */

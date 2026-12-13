@@ -62,6 +62,8 @@ extern i32  mc_tcp_connect(void *net, u32 dst_ip_nbo, u32 dst_port, u32 role,
                            u8 *tx_out, u32 *tx_len_out);
 extern u32  mc_tcp_send(void *net, u32 sock_idx, const u8 *data, u32 len, u8 *tx_out);
 extern u32  mc_tcp_close(void *net, u32 sock_idx, u8 *tx_out);
+extern u32  mc_tcp_resend_syn(void *net, u32 sock_idx, u8 *tx_out);
+extern u32  mc_tcp_send_ack(void *net, u32 sock_idx, u8 *tx_out);
 
 /* --- Part 4: All 7 MeshCore Wi-Fi Applications prototypes --- */
 extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
@@ -541,7 +543,20 @@ static void test_net_ip_tcp(void) {
         mc_net_rx_eth(cli, eth_b, nrlen, 245, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ(rd_le32(cli + NET_OFF_SNTP_EPOCH), 1750000000u, "#22: invalid zero SNTP ignored");
 
-        t_pass("DNS A-record resolver + SNTP Unix clock sync + #22 regressions");
+        /* DNS error RCODE (NXDOMAIN=3) fast-fails to dns_status=3 */
+        cli[NET_OFF_DNS_STATUS] = 0;
+        u32 qlen3 = mc_net_build_dns(cli, (const u8 *)"bad.ommesh.ru", 13, eth_a);
+        (void)qlen3;
+        u8 dns_err[12];
+        memset(dns_err, 0, sizeof(dns_err));
+        dns_err[0] = eth_a[42]; dns_err[1] = eth_a[43];
+        dns_err[2] = 0x81; dns_err[3] = 0x83; /* QR=1, RCODE=3 (NXDOMAIN) */
+        u32 rlen3 = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001, dns_err, 12, eth_b);
+        ev = mc_net_rx_eth(cli, eth_b, rlen3, 250, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ((u32)ev, 3u, "DNS NXDOMAIN handled");
+        CHECK_EQ(cli[NET_OFF_DNS_STATUS], 3u, "DNS RCODE!=0 sets dns_status=3");
+
+        t_pass("DNS A-record resolver + NXDOMAIN fast-fail + SNTP Unix clock sync + #22 regressions");
     }
 
     /* 4. Full TCP 3-Way Handshake + Bidirectional Data + FIN Close! */
@@ -551,12 +566,12 @@ static void test_net_ip_tcp(void) {
 
         i32 cs = mc_tcp_connect(cli, 0x0104A8C0u, TCP_PORT_COMPANION, TCP_ROLE_COMPANION, eth_a, &tx_len);
         CHECK_EQ((u32)cs, 0, "TCP client connect sock 0");
-        CHECK_EQ(tx_len, 54, "TCP SYN len");
-        CHECK_EQ(mc_ip_l4_checksum(0x0204A8C0u, 0x0104A8C0u, IP_PROTO_TCP, eth_a + 34, 20), 0, "TCP SYN csum");
+        CHECK_EQ(tx_len, 58, "TCP SYN len");
+        CHECK_EQ(mc_ip_l4_checksum(0x0204A8C0u, 0x0104A8C0u, IP_PROTO_TCP, eth_a + 34, 24), 0, "TCP SYN csum");
 
         /* Server RX SYN -> sends SYN|ACK */
         mc_net_rx_eth(srv, eth_a, tx_len, 300, eth_b, &tx_len, app_buf, &app_len, &app_sock);
-        CHECK_EQ(tx_len, 54, "TCP SYN|ACK len");
+        CHECK_EQ(tx_len, 58, "TCP SYN|ACK len");
         CHECK_EQ(eth_b[47], (TCP_FLG_SYN | TCP_FLG_ACK), "TCP SYN|ACK flags");
 
         /* Client RX SYN|ACK -> ESTABLISHED + sends ACK */
@@ -591,7 +606,71 @@ static void test_net_ip_tcp(void) {
         CHECK_EQ((u32)ev, 2, "TCP server closed");
         ev = mc_net_rx_eth(cli, eth_b, tx_len, 360, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ((u32)ev, 2, "TCP client closed");
-        t_pass("TCP 3-Way Handshake + Bidirectional Data + FIN Close");
+
+        /* 5. TCP Edge Cases: mc_tcp_resend_syn, overlapping retransmit trim, OOO FIN dup-ACK, PSH+ACK+FIN -> CLOSE_WAIT */
+        i32 ls2 = mc_tcp_listen(srv, 5001, TCP_ROLE_COMPANION);
+        CHECK(ls2 >= 0, "TCP edge server listen :5001");
+        i32 cs2 = mc_tcp_connect(cli, 0x0104A8C0u, 5001, TCP_ROLE_COMPANION, eth_a, &tx_len);
+        CHECK(cs2 >= 0 && tx_len == 58u, "TCP edge SYN len == 58 (MSS=1200)");
+        CHECK(eth_a[54] == 0x02u && eth_a[55] == 0x04u && eth_a[56] == 0x04u && eth_a[57] == 0xB0u,
+              "TCP SYN MSS option == 1200");
+        u32 orig_syn_seq = ((u32)eth_a[38] << 24) | ((u32)eth_a[39] << 16) | ((u32)eth_a[40] << 8) | eth_a[41];
+        u32 rsyn = mc_tcp_resend_syn(cli, (u32)cs2, eth_b);
+        CHECK_EQ(rsyn, 58u, "mc_tcp_resend_syn len == 58");
+        u32 res_syn_seq = ((u32)eth_b[38] << 24) | ((u32)eth_b[39] << 16) | ((u32)eth_b[40] << 8) | eth_b[41];
+        CHECK_EQ(res_syn_seq, orig_syn_seq, "mc_tcp_resend_syn preserves ISN");
+
+        /* Complete 3-way handshake using resent SYN */
+        mc_net_rx_eth(srv, eth_b, rsyn, 400, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        mc_net_rx_eth(cli, eth_a, tx_len, 405, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+        mc_net_rx_eth(srv, eth_b, tx_len, 410, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+
+        /* Send 4 bytes ("ABCD"), then craft coalesced overlapping retransmit ("ABCD1234" at old seq) */
+        u32 seg_base_seq = rd_le32(cli + NET_OFF_SOCKS + (u32)cs2 * TCPSOCK_SIZE + 12u); /* snd_nxt */
+        u32 d_ab = mc_tcp_send(cli, (u32)cs2, (const u8 *)"ABCD", 4, eth_a);
+        ev = mc_net_rx_eth(srv, eth_a, d_ab, 420, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ((u32)ev, 1u, "TCP edge RX first 4B");
+        CHECK_EQ(app_len, 4u, "TCP edge first 4B len");
+        /* Rewind client snd_nxt to seg_base_seq to simulate coalesced retransmit "ABCD1234" */
+        wr_le32(cli + NET_OFF_SOCKS + (u32)cs2 * TCPSOCK_SIZE + 12u, seg_base_seq);
+        u32 d_ov = mc_tcp_send(cli, (u32)cs2, (const u8 *)"ABCD1234", 8, eth_a);
+        ev = mc_net_rx_eth(srv, eth_a, d_ov, 425, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ((u32)ev, 1u, "TCP overlapping retransmit accepted");
+        CHECK_EQ(app_len, 4u, "TCP overlapping retransmit trimmed to 4 new bytes");
+        CHECK_MEM(app_buf, "1234", 4, "TCP overlapping retransmit suffix exact");
+
+        /* OOO FIN (seq = rcv_nxt + 10) must NOT close server, must send dup-ACK */
+        u32 cur_snd = rd_le32(cli + NET_OFF_SOCKS + (u32)cs2 * TCPSOCK_SIZE + 12u);
+        wr_le32(cli + NET_OFF_SOCKS + (u32)cs2 * TCPSOCK_SIZE + 12u, cur_snd + 10u);
+        u32 ooo_fin = mc_tcp_close(cli, (u32)cs2, eth_a);
+        ev = mc_net_rx_eth(srv, eth_a, ooo_fin, 430, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ((u32)ev, 0u, "TCP OOO FIN does not close");
+        CHECK_EQ(tx_len, 54u, "TCP OOO FIN sends dup-ACK");
+        CHECK_EQ(eth_b[47], (u32)TCP_FLG_ACK, "TCP OOO FIN reply is pure ACK");
+        CHECK_EQ(srv[NET_OFF_SOCKS + (u32)ls2 * TCPSOCK_SIZE + TCP_OFF_STATE], (u32)TCP_ST_ESTABLISHED,
+                 "TCP server stays ESTABLISHED after OOO FIN");
+
+        /* PSH+ACK+FIN with 3 bytes ("END") -> server delivers data & enters CLOSE_WAIT, can still send reply */
+        cli[NET_OFF_SOCKS + (u32)cs2 * TCPSOCK_SIZE + TCP_OFF_STATE] = TCP_ST_ESTABLISHED;
+        wr_le32(cli + NET_OFF_SOCKS + (u32)cs2 * TCPSOCK_SIZE + 12u, cur_snd);
+        u32 d_fin = mc_tcp_send(cli, (u32)cs2, (const u8 *)"END", 3, eth_a);
+        eth_a[47] = (u8)(TCP_FLG_PSH | TCP_FLG_ACK | TCP_FLG_FIN);
+        eth_a[50] = 0; eth_a[51] = 0;
+        u32 fcs = mc_ip_l4_checksum(0x0204A8C0u, 0x0104A8C0u, IP_PROTO_TCP, eth_a + 34, 23);
+        eth_a[50] = (u8)(fcs >> 8); eth_a[51] = (u8)(fcs & 0xFFu);
+        ev = mc_net_rx_eth(srv, eth_a, d_fin, 440, eth_b, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ((u32)ev, 1u, "TCP PSH+ACK+FIN delivers app data");
+        CHECK_EQ(app_len, 3u, "TCP PSH+ACK+FIN data len == 3");
+        CHECK_MEM(app_buf, "END", 3, "TCP PSH+ACK+FIN data exact");
+        CHECK_EQ(srv[NET_OFF_SOCKS + (u32)ls2 * TCPSOCK_SIZE + TCP_OFF_STATE], (u32)TCP_ST_CLOSE_WAIT,
+                 "TCP server enters CLOSE_WAIT");
+        u32 cw_rsp = mc_tcp_send(srv, (u32)ls2, (const u8 *)"OK", 2, eth_b);
+        CHECK_EQ(cw_rsp, 56u, "TCP server can send final reply in CLOSE_WAIT");
+        u32 cw_cls = mc_tcp_close(srv, (u32)ls2, eth_b);
+        CHECK_EQ(cw_cls, 54u, "TCP CLOSE_WAIT mc_tcp_close emits FIN|ACK");
+        CHECK_EQ(srv[NET_OFF_SOCKS + (u32)ls2 * TCPSOCK_SIZE + TCP_OFF_STATE], (u32)TCP_ST_CLOSED,
+                 "TCP CLOSE_WAIT mc_tcp_close transitions to CLOSED");
+        t_pass("TCP 3-Way Handshake + MSS=1200 + Overlap Trim + OOO FIN + CLOSE_WAIT");
     }
 }
 
@@ -642,7 +721,44 @@ static void test_wifi_apps(void) {
         rc = mc_wapp_ota_handle_http(app, (const u8 *)get_req, (u32)strlen(get_req),
                                      5000u + WAPP_OTA_IDLE_MS_LIMIT, rsp, &rsp_len, chunk, &chunk_len);
         CHECK(rc == -2, "OTA 15m idle timeout triggers");
-        t_pass("Wi-Fi OTA HTTP Server (HTML, 3-strike lock, streaming, timeout)");
+
+        /* Split HTTP headers across 2 TCP segments + lowercase content-length + multipart/form-data extraction */
+        mc_wapp_ota_start(app, 654321u, 10000u);
+        const char *mp_body =
+            "--BOUND42\r\n"
+            "Content-Disposition: form-data; name=\"f\"; filename=\"fw.mcfw\"\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n"
+            "BINPAYLOAD!"
+            "\r\n--BOUND42--\r\n";
+        const char *mp_hdr1 = "POST /update?code=654321 HTTP/1.1\r\nHost: 192.168.4.1\r\n";
+        const char *mp_hdr2 =
+            "content-type: multipart/form-data; boundary=BOUND42\r\n"
+            "content-length: 141\r\n\r\n";
+        CHECK_EQ((u32)strlen(mp_body), 141u, "multipart test body len == 141");
+        chunk_len = 0; rsp_len = 0;
+        rc = mc_wapp_ota_handle_http(app, (const u8 *)mp_hdr1, (u32)strlen(mp_hdr1),
+                                     10100u, rsp, &rsp_len, chunk, &chunk_len);
+        CHECK_EQ((u32)rc, 0u, "OTA split header part 1 waits");
+        rc = mc_wapp_ota_handle_http(app, (const u8 *)mp_hdr2, (u32)strlen(mp_hdr2),
+                                     10110u, rsp, &rsp_len, chunk, &chunk_len);
+        CHECK_EQ((u32)rc, 3u, "OTA split header part 2 parses lowercase content-length & multipart");
+        CHECK_EQ(rd_le32(app + WAPP_OFF_OTA_CONTENT_LEN), 141u, "OTA lowercase content-length == 141");
+        u8 mp_out[64];
+        u32 mp_got = 0;
+        /* Feed multipart body in two segments splitting right across the payload & closing boundary */
+        chunk_len = 0;
+        rc = mc_wapp_ota_handle_http(app, (const u8 *)mp_body, 120u,
+                                     10120u, rsp, &rsp_len, chunk, &chunk_len);
+        CHECK_EQ((u32)rc, 3u, "OTA multipart chunk 1 streams");
+        if (chunk_len > 0u) { memcpy(mp_out + mp_got, chunk, chunk_len); mp_got += chunk_len; }
+        chunk_len = 0;
+        rc = mc_wapp_ota_handle_http(app, (const u8 *)mp_body + 120u, 141u - 120u,
+                                     10130u, rsp, &rsp_len, chunk, &chunk_len);
+        CHECK_EQ((u32)rc, 4u, "OTA multipart chunk 2 completes");
+        if (chunk_len > 0u) { memcpy(mp_out + mp_got, chunk, chunk_len); mp_got += chunk_len; }
+        CHECK_EQ(mp_got, 11u, "OTA multipart extracted exact 11B file payload");
+        CHECK_MEM(mp_out, "BINPAYLOAD!", 11, "OTA multipart file bytes exact");
+        t_pass("Wi-Fi OTA HTTP Server (HTML, 3-strike lock, split hdrs, multipart, timeout)");
     }
 
     /* 2. HTTP TimeFetch Client */
@@ -783,7 +899,7 @@ static void test_wifi_apps(void) {
         CHECK(el >= 54, "Server unwrapped TCP SYN eth");
         u32 tx_l = 0, app_l = 0, app_sk = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1005u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
-        CHECK_EQ(tx_l, 54u, "Server built SYN|ACK");
+        CHECK_EQ(tx_l, 58u, "Server built SYN|ACK");
         g_hal_tx_len = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
 
@@ -825,7 +941,7 @@ static void test_wifi_apps(void) {
         g_wifi_ota_calls = 0;
         u32 syn_len = 0;
         i32 cli_sk = mc_tcp_connect(ap_net, 0x0204A8C0u, TCP_PORT_COMPANION, TCP_ROLE_COMPANION, eth_rep, &syn_len);
-        CHECK(cli_sk >= 0 && syn_len == 54u, "TCP :5000 client SYN built");
+        CHECK(cli_sk >= 0 && syn_len == 58u, "TCP :5000 client SYN built");
         g_hal_tx_qn = 0; g_hal_tx_len = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, syn_len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(2000u);
@@ -951,7 +1067,7 @@ static void test_wifi_apps(void) {
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         tx_l = 0; app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 3005u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
-        CHECK_EQ(tx_l, 54u, "Mock broker built SYN|ACK");
+        CHECK_EQ(tx_l, 58u, "Mock broker built SYN|ACK");
 
         /* Feed SYN|ACK -> STA sends ACK */
         g_hal_tx_qn = 0;
@@ -1054,7 +1170,7 @@ static void test_wifi_apps(void) {
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         tx_l = 0; app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15105u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
-        CHECK_EQ(tx_l, 54u, "Dual-MQTT: ommesh SYN|ACK built");
+        CHECK_EQ(tx_l, 58u, "Dual-MQTT: ommesh SYN|ACK built");
         u32 om_srv_sk = app_sk;
 
         static u8 mct_dns_q[128] ALIGN4;
@@ -1120,7 +1236,7 @@ static void test_wifi_apps(void) {
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         tx_l = 0; app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15175u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
-        CHECK_EQ(tx_l, 54u, "Dual-MQTT: meshcoretel SYN|ACK built");
+        CHECK_EQ(tx_l, 58u, "Dual-MQTT: meshcoretel SYN|ACK built");
         u32 mct_srv_sk = app_sk;
         CHECK(mct_srv_sk != om_srv_sk, "Dual-MQTT: meshcoretel uses distinct TCP socket from ommesh");
 
@@ -1315,6 +1431,99 @@ static void test_wifi_apps(void) {
         CHECK_EQ((u32)mc_wifi_handle_rx(z_ap, z_frm, enc_l, z_tx, &ztxl, z_eth, &zethl), 1u, "H10: 1st CCMP accepted");
         CHECK_EQ((u32)mc_wifi_handle_rx(z_ap, z_frm, enc_l, z_tx, &ztxl, z_eth, &zethl), 0u, "H10: CCMP replay rejected");
         t_pass("Security Regressions: C1 (TCP OOB) + C2 (Zero-PTK) + C2a (Plaintext) + H10 (CCMP Replay)");
+
+        /* 9. Per-TID QoS CCMP RX PN + CCMP-encrypted Group Key M2 after PTK install */
+        {
+            u8 qf_t0[128], qf_t6[256], qf_t0_next[128], qf_t6_next[128];
+            u8 llc_data[24];
+            const u8 llc_ip_hdr[8] = { 0xAA,0xAA,0x03,0x00,0x00,0x00,0x08,0x00 };
+            memcpy(llc_data, llc_ip_hdr, 8);
+            memcpy(llc_data + 8, "TID-DATA-0123456", 16);
+
+            /* AP -> STA QoS TID-0 data frame with PN = 10 */
+            memset(qf_t0, 0, sizeof(qf_t0));
+            qf_t0[0] = 0x88u; qf_t0[1] = WLAN_FC1_FROMDS | WLAN_FC1_PROTECTED;
+            memcpy(qf_t0 + 4, z_smac, 6); memcpy(qf_t0 + 10, z_amac, 6); memcpy(qf_t0 + 16, z_amac, 6);
+            qf_t0[24] = 0x00u; qf_t0[25] = 0x00u; /* QoS TID = 0 */
+            u8 pn10[6] = { 10, 0, 0, 0, 0, 0 };
+            u32 q0_len = 26u + mc_ccmp_encrypt(z_ap + WIFI_OFF_PTK + 32u, qf_t0, pn10, llc_data, 24u, qf_t0 + 26u);
+            CHECK_EQ((u32)mc_wifi_handle_rx(z_sta, qf_t0, q0_len, z_tx, &ztxl, z_eth, &zethl), 1u,
+                     "Per-TID: QoS TID-0 PN=10 accepted");
+
+            /* AP -> STA QoS TID-6 CCMP-encrypted Group Key M1 with PN = 1 (< 10!) carrying new GTK */
+            u8 new_gtk[16];
+            for (u32 i = 0; i < 16u; i++) new_gtk[i] = (u8)(0xC0u + i);
+            u8 kde_plain[24];
+            memset(kde_plain, 0, sizeof(kde_plain));
+            kde_plain[0] = 0xDDu; kde_plain[1] = 22u;
+            kde_plain[2] = 0x00u; kde_plain[3] = 0x0Fu; kde_plain[4] = 0xACu; kde_plain[5] = 0x01u;
+            kde_plain[6] = 0x02u; /* key_id=2 */
+            memcpy(kde_plain + 8u, new_gtk, 16u);
+            u8 gm1_llc[8 + 99 + 32];
+            memset(gm1_llc, 0, sizeof(gm1_llc));
+            const u8 llc_ep[8] = { 0xAA,0xAA,0x03,0x00,0x00,0x00,0x88,0x8E };
+            memcpy(gm1_llc, llc_ep, 8);
+            u8 *ep = gm1_llc + 8u;
+            ep[0] = 0x01u; ep[1] = 0x03u; /* EAPOL-Key */
+            u32 body_len = 95u + 32u;
+            ep[2] = (u8)(body_len >> 8); ep[3] = (u8)(body_len & 0xFFu);
+            ep[4] = 0x02u;                /* RSN Key Descriptor */
+            ep[5] = 0x13u; ep[6] = 0x82u; /* Group M1: EncKeyData|Secure|MIC|Ack|v2 (Pairwise=0) */
+            ep[7] = 0x00u; ep[8] = 16u;   /* KeyLength=16 */
+            ep[16] = 0x05u;               /* Replay Counter = 5 */
+            ep[97] = 0x00u; ep[98] = 32u; /* KeyDataLen = 32 (24B + 8B AES-KW) */
+            u32 kwl = mc_aes_key_wrap(z_ap + WIFI_OFF_PTK + 16u, kde_plain, 3u, ep + 99u);
+            CHECK_EQ(kwl, 32u, "GM1 AES-KW len == 32");
+            u8 mic20[20];
+            mc_hmac_sha1(z_ap + WIFI_OFF_PTK, 16u, ep, 99u + 32u, mic20);
+            memcpy(ep + 81u, mic20, 16u);
+
+            memset(qf_t6, 0, sizeof(qf_t6));
+            qf_t6[0] = 0x88u; qf_t6[1] = WLAN_FC1_FROMDS | WLAN_FC1_PROTECTED;
+            memcpy(qf_t6 + 4, z_smac, 6); memcpy(qf_t6 + 10, z_amac, 6); memcpy(qf_t6 + 16, z_amac, 6);
+            qf_t6[24] = 0x06u; qf_t6[25] = 0x00u; /* QoS TID = 6 (WMM VO) */
+            u8 pn1[6] = { 1, 0, 0, 0, 0, 0 };
+            u32 q6_len = 26u + mc_ccmp_encrypt(z_ap + WIFI_OFF_PTK + 32u, qf_t6, pn1,
+                                               gm1_llc, sizeof(gm1_llc), qf_t6 + 26u);
+            ztxl = 0; zethl = 0;
+            CHECK_EQ((u32)mc_wifi_handle_rx(z_sta, qf_t6, q6_len, z_tx, &ztxl, z_eth, &zethl), 3u,
+                     "Per-TID: QoS TID-6 GTK M1 PN=1 accepted after TID-0 PN=10");
+            CHECK_MEM(z_sta + WIFI_OFF_GTK, new_gtk, 16, "GTK M1 installed rotated GTK");
+            CHECK(ztxl > 130u, "GTK M2 built");
+            CHECK((z_tx[1] & WLAN_FC1_PROTECTED) != 0u, "GTK M2 CCMP-encrypted when PTK valid");
+
+            /* AP unwraps encrypted GTK M2 and verifies EtherType 0x888E, KeyInfo=0x0302 & HMAC MIC */
+            i32 ulen = mc_wifi_unwrap_data(z_ap, z_tx, ztxl, z_eth, sizeof(z_eth));
+            CHECK(ulen >= 14 + 99, "AP decrypted CCMP GTK M2");
+            CHECK(z_eth[12] == 0x88u && z_eth[13] == 0x8Eu, "GTK M2 EtherType == 0x888E");
+            CHECK(z_eth[14 + 5] == 0x03u && z_eth[14 + 6] == 0x02u, "GTK M2 KeyInfo == 0x0302");
+            u8 gm2_mic[16], gm2_calc[20];
+            memcpy(gm2_mic, z_eth + 14 + 81, 16u);
+            memset(z_eth + 14 + 81, 0, 16u);
+            mc_hmac_sha1(z_ap + WIFI_OFF_PTK, 16u, z_eth + 14, (u32)ulen - 14u, gm2_calc);
+            CHECK_MEM(gm2_calc, gm2_mic, 16, "GTK M2 HMAC-SHA1 MIC valid");
+
+            /* Same-TID replay must still be rejected on BOTH TID-0 and TID-6, while next PNs succeed */
+            CHECK_EQ((u32)mc_wifi_handle_rx(z_sta, qf_t6, q6_len, z_tx, &ztxl, z_eth, &zethl), 0u,
+                     "Per-TID: TID-6 PN=1 replay rejected");
+            CHECK_EQ((u32)mc_wifi_handle_rx(z_sta, qf_t0, q0_len, z_tx, &ztxl, z_eth, &zethl), 0u,
+                     "Per-TID: TID-0 PN=10 replay rejected");
+
+            memcpy(qf_t6_next, qf_t0, 26); qf_t6_next[24] = 0x06u;
+            u8 pn2[6] = { 2, 0, 0, 0, 0, 0 };
+            u32 q6n_len = 26u + mc_ccmp_encrypt(z_ap + WIFI_OFF_PTK + 32u, qf_t6_next, pn2,
+                                                llc_data, 24u, qf_t6_next + 26u);
+            CHECK_EQ((u32)mc_wifi_handle_rx(z_sta, qf_t6_next, q6n_len, z_tx, &ztxl, z_eth, &zethl), 1u,
+                     "Per-TID: TID-6 PN=2 accepted (< TID-0 PN=10)");
+
+            memcpy(qf_t0_next, qf_t0, 26); qf_t0_next[24] = 0x00u;
+            u8 pn11[6] = { 11, 0, 0, 0, 0, 0 };
+            u32 q0n_len = 26u + mc_ccmp_encrypt(z_ap + WIFI_OFF_PTK + 32u, qf_t0_next, pn11,
+                                                llc_data, 24u, qf_t0_next + 26u);
+            CHECK_EQ((u32)mc_wifi_handle_rx(z_sta, qf_t0_next, q0n_len, z_tx, &ztxl, z_eth, &zethl), 1u,
+                     "Per-TID: TID-0 PN=11 accepted");
+            t_pass("WPA2 Per-TID QoS CCMP Replay Tracking + CCMP-Encrypted GTK M2");
+        }
     }
 }
 

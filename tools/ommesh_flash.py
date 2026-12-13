@@ -164,17 +164,30 @@ def _fetch_release_by_tag(repo: str, tag: str) -> dict:
     return rel
 
 
-def _pick_release(repo: str, channel: str, tag: str | None) -> dict:
+def _pick_release(repo: str, channel: str | None, tag: str | None) -> dict:
     if tag:
         return _fetch_release_by_tag(repo, tag)
     rels = _fetch_releases(repo)
     if not rels:
         raise RuntimeError(f"No published releases found in {repo}")
+    if channel in (None, "auto"):
+        for r in rels:
+            if not r.get("prerelease"):
+                return r
+        for r in rels:
+            if r.get("prerelease"):
+                print(
+                    f"[WARN] No stable release found in {repo}; falling back to dev prerelease "
+                    f"{r['tag_name']} (run 'set fw.channel dev' on the node for dev OTA updates)",
+                    file=sys.stderr,
+                )
+                return r
+        raise RuntimeError(f"No published releases found in {repo}")
     if channel == "stable":
         for r in rels:
             if not r.get("prerelease"):
                 return r
-        raise RuntimeError(f"No stable release found in {repo} (use --channel dev)")
+        raise RuntimeError(f"No stable release found in {repo} (use --channel dev or --channel auto)")
     if channel == "dev":
         for r in rels:
             if r.get("prerelease"):
@@ -615,7 +628,12 @@ def main() -> int:
     p = sub.add_parser("install", help="Download and flash firmware to a connected board")
     p.add_argument("--board", required=True, help="Board slug (e.g. heltec-v4, xiao-c6, t-echo, promicro, heltec-t096)")
     p.add_argument("--role", choices=("repeater", "companion"), required=True)
-    p.add_argument("--channel", choices=("stable", "dev"), default="stable")
+    p.add_argument(
+        "--channel",
+        choices=("auto", "stable", "dev"),
+        default="auto",
+        help="Release channel: 'auto' prefers stable and falls back to dev if none exists (default: auto)",
+    )
     p.add_argument("--tag", default=None, help="Explicit GitHub release tag")
     p.add_argument("--port", default=None, help="Serial port (ESP32 esptool or nRF52 1200-baud touch)")
     p.add_argument("--drive", default=None, help="Explicit UF2 mount path (nRF52840)")

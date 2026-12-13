@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import struct
 import sys
 import tempfile
@@ -58,12 +59,29 @@ class TestOmmeshFlashP0(unittest.TestCase):
         with mock.patch.object(ommesh_flash, "_fetch_releases", return_value=rels):
             self.assertEqual(ommesh_flash._pick_release("org/repo", "dev", None)["tag_name"], "D11")
             self.assertEqual(ommesh_flash._pick_release("org/repo", "stable", None)["tag_name"], "S10")
+            self.assertEqual(ommesh_flash._pick_release("org/repo", "auto", None)["tag_name"], "S10")
 
         with mock.patch.object(ommesh_flash, "_http_json", return_value={"tag_name": "D1", "draft": False}) as m_http:
             res = ommesh_flash._pick_release("org/repo", "stable", "D1")
             self.assertEqual(res["tag_name"], "D1")
             m_http.assert_called_once()
             self.assertIn("/releases/tags/D1", m_http.call_args[0][0])
+
+    def test_pick_release_auto_falls_back_to_dev_when_no_stable(self):
+        dev_only = [
+            {"tag_name": "D22", "prerelease": True, "draft": False},
+            {"tag_name": "D21", "prerelease": True, "draft": False},
+        ]
+        with mock.patch.object(ommesh_flash, "_fetch_releases", return_value=dev_only):
+            stderr_buf = io.StringIO()
+            with mock.patch.object(ommesh_flash.sys, "stderr", stderr_buf):
+                picked = ommesh_flash._pick_release("org/repo", "auto", None)
+            self.assertEqual(picked["tag_name"], "D22")
+            self.assertIn("falling back to dev prerelease D22", stderr_buf.getvalue())
+
+            with self.assertRaises(RuntimeError) as ctx:
+                ommesh_flash._pick_release("org/repo", "stable", None)
+            self.assertIn("No stable release found", str(ctx.exception))
 
     def test_uf2_two_ambiguous_drives_refused(self):
         with tempfile.TemporaryDirectory() as td:

@@ -28,6 +28,9 @@
 
     .weak g_ps_state
     .weak g_esp_sim_flash_ptr
+    .weak g_s3_ble_running
+    .weak hal_ble_poll
+    .weak hal_millis
 
     .text
 
@@ -82,7 +85,7 @@ hal_serial_init:
     .global hal_serial_write
     .type hal_serial_write, @function
 hal_serial_write:
-    entry   sp, 16
+    entry   sp, 32
     beqz    a3, .Lsw_done
 
     movi    a4, g_board_cfg
@@ -114,20 +117,37 @@ hal_serial_write:
     memw
     retw.n
 
-    /* --- UART0 (0x60000000) --- */
+    /* --- UART0 (0x60000000): bounded wait + BLE poll while TXFIFO >= 120 --- */
 .Lsw_uart0:
     movi    a5, UART0_BASE
+.Lsw_u0_next:
+    movi    a6, 200000              /* bounded spin per byte so UART0 never hangs */
 .Lsw_u0_loop:
     l32i    a8, a5, UART_STATUS_OFF
     extui   a8, a8, 16, 8           /* TXFIFO_CNT */
     movi    a9, 120
-    bgeu    a8, a9, .Lsw_u0_loop
+    bltu    a8, a9, .Lsw_u0_put
+    addi    a6, a6, -1
+    beqz    a6, .Lsw_done
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Lsw_u0_loop
+    l32i    a8, a8, 0
+    beqz    a8, .Lsw_u0_loop
+    movi    a8, hal_ble_poll
+    beqz    a8, .Lsw_u0_loop
+    movi    a8, hal_millis
+    beqz    a8, .Lsw_u0_loop
+    callx8  a8                      /* a10 = now_ms (a2,a3,a5,a6 preserved) */
+    movi    a8, hal_ble_poll
+    callx8  a8
+    j       .Lsw_u0_loop
+.Lsw_u0_put:
     l8ui    a8, a2, 0
     s32i    a8, a5, UART_FIFO_OFF
     memw
     addi    a2, a2, 1
     addi    a3, a3, -1
-    bnez    a3, .Lsw_u0_loop
+    bnez    a3, .Lsw_u0_next
 
 .Lsw_done:
     retw.n

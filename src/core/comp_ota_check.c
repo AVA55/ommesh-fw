@@ -194,7 +194,7 @@ u32 mc_companion_ota_check_trigger(NodeState *node, void *ota_sess, Packet *out_
         plain[7] = MCEP_ROLE_COMPANION;
     }
 
-    plain[24] = (u8)((g_comp_fw_chan & 1u) | 0x80u); /* FRESH | channel */
+    plain[24] = (u8)((g_cli_prefs.fw_channel & 1u) | 0x80u); /* FRESH | channel */
     if (g_comp_ota_policy.owner_cnt > 0u && g_comp_ota_policy.owners) {
         memcpy(plain + 25u, g_comp_ota_policy.owners, 8u);
     }

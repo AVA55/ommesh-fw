@@ -502,24 +502,39 @@ static i32 fwp_loader_feed(void *ota_sess, u32 offset, const u8 *piece, u32 piec
             }
         }
 
-        /* 2. Open delta session via REQ_TYPE_OTA_BEGIN (flags = ZLIB|DELTA = 0x03).
+        /* 2. Open OTA session via REQ_TYPE_OTA_BEGIN.
+         * Supports both full signed .mcfw (flags=0x00, file_len == env_len + image_len)
+         * and signed .mcfd delta (flags=0x03 ZLIB|DELTA, file_len > env_len + 36).
          * Autonomous pull is already authorized by fw.auto / user trigger, so bypass push-OTA prompt. */
         u32 *dec_p = (u32 *)mc_weak_ptr(&g_ui_ota_decision);
         if (dec_p) *dec_p = OTA_DECISION_ACCEPT;
-        u32 patch_off = env_len + 36u;
-        if (patch_off >= ld->file_len) {
-            fwp_set_status("truncated delta");
-            return -1;
+        u32 is_full_mcfw = (m->image_len > 64u && ld->file_len == env_len + m->image_len) ? 1u : 0u;
+        u32 patch_off;
+        u32 rlen;
+        if (is_full_mcfw) {
+            patch_off = env_len;
+            mc_wr_le32(req + 0u, m->image_len);
+            memcpy(req + 4u, m->image_sha256, 32u);
+            mc_wr_le16(req + 36u, (u16)FWSHARE_PIECE_LEN);
+            req[38] = 0x00u; /* raw uncompressed full image */
+            rlen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_BEGIN, req, 39u, rsp, sizeof(rsp));
+        } else {
+            patch_off = env_len + 36u;
+            if (patch_off >= ld->file_len) {
+                if (dec_p) *dec_p = OTA_DECISION_NONE;
+                fwp_set_status("truncated delta");
+                return -1;
+            }
+            u32 patch_len = ld->file_len - patch_off;
+            mc_wr_le32(req + 0u, patch_len);
+            memcpy(req + 4u, m->image_sha256, 32u);
+            mc_wr_le16(req + 36u, (u16)FWSHARE_PIECE_LEN);
+            req[38] = 0x03u; /* ZLIB | DELTA */
+            mc_wr_le32(req + 39u, m->image_len);
+            mc_wr_le32(req + 43u, ld->hdr.base_len);
+            memcpy(req + 47u, ld->hdr.base_sha256, 32u);
+            rlen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_BEGIN, req, 79u, rsp, sizeof(rsp));
         }
-        u32 patch_len = ld->file_len - patch_off;
-        mc_wr_le32(req + 0u, patch_len);
-        memcpy(req + 4u, m->image_sha256, 32u);
-        mc_wr_le16(req + 36u, (u16)FWSHARE_PIECE_LEN);
-        req[38] = 0x03u; /* ZLIB | DELTA */
-        mc_wr_le32(req + 39u, m->image_len);
-        mc_wr_le32(req + 43u, ld->hdr.base_len);
-        memcpy(req + 47u, ld->hdr.base_sha256, 32u);
-        u32 rlen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_BEGIN, req, 79u, rsp, sizeof(rsp));
         if (dec_p) *dec_p = OTA_DECISION_NONE;
         if (rlen < 1u || rsp[0] != (u8)OTA_ERR_OK) {
             fwp_set_status("ota begin refused");

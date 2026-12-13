@@ -5,6 +5,13 @@
  * ============================================================================ */
 #include "mc_ota.h"
 
+extern void hal_wdt_feed(void) __attribute__((weak));
+
+static inline void ota_feed_wdt(void) {
+    void (*fn)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wdt_feed);
+    if (fn) fn();
+}
+
 /* ============================================================================
  * Board / Role .mcrs Metadata Section (keeps binary "MCRS" magic for OTA compat)
  * ============================================================================ */
@@ -380,10 +387,12 @@ static i32 ota_st_write_raw(void *ctx, const u8 *buf, u32 len) {
         c->err = OTA_ERR_BAD_IMAGE;
         return -1;
     }
+    ota_feed_wdt();
     if (!c->vt->erase(c->vctx, c->dst_off, 4096u)) {
         c->err = OTA_ERR_FLASH_ERROR;
         return -1;
     }
+    ota_feed_wdt();
     u32 aligned = len & ~3u;
     if (aligned != 0u && !c->vt->write(c->vctx, c->dst_off, buf, aligned)) {
         c->err = OTA_ERR_FLASH_ERROR;
@@ -412,10 +421,12 @@ static i32 ota_st_wbuf_append(OtaStreamCtx *c, const u8 *src, u32 len) {
         c->wbuf_fill += n;
         if (c->wbuf_fill == 256u) {
             if ((c->dst_off & 4095u) == 0u) {
+                ota_feed_wdt();
                 if (!c->vt->erase(c->vctx, c->dst_off, 4096u)) {
                     c->err = OTA_ERR_FLASH_ERROR;
                     return -1;
                 }
+                ota_feed_wdt();
             }
             if (!c->vt->write(c->vctx, c->dst_off, c->wbuf, 256u)) {
                 c->err = OTA_ERR_FLASH_ERROR;
@@ -552,6 +563,7 @@ static u32 ota_hash_running(const OtaTargetVtable *vt, void *ctx, u32 len, u8 *o
     mc_sha256_init(sha_ctx);
     u32 off = 0;
     while (off < len) {
+        if ((off & 0x3FFFu) == 0u) ota_feed_wdt();
         u32 chunk = len - off;
         if (chunk > sizeof(buf)) chunk = sizeof(buf);
         if (!vt->read_running(ctx, off, buf, chunk)) return 0u;
@@ -667,6 +679,7 @@ static u32 ota_verify_image(OtaSession *s, u32 image_len) {
 
     u32 off = 0;
     while (off < image_len) {
+        if ((off & 0x3FFFu) == 0u) ota_feed_wdt();
         u32 chunk = image_len - off;
         if (chunk > sizeof(buf)) chunk = sizeof(buf);
         if (!vt->read(ctx, off, buf, chunk)) return OTA_ERR_FLASH_ERROR;

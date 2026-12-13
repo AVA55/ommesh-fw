@@ -28,6 +28,7 @@
     .weak mc_ui_render_last_band
     .weak hal_wdt_feed
     .weak hal_ble_poll
+    .weak g_s3_ble_running
     .weak g_esp_sim_flash_ptr
 
 .equ I2C0_BASE,                 0x60013000
@@ -1025,7 +1026,21 @@ hal_display_blit_1bit:
     beqz    a10, .Loled_blit_failed
     addi    a6, a6, 16
     addi    a7, a7, -1
-    bnez    a7, .Ldb_oled_lp
+    beqz    a7, .Ldb_oled_done
+    /* Yield to BLE/TDM between OLED pages (every 8 x 16B = ~3.5ms at 400 kHz) */
+    extui   a8, a7, 0, 3
+    bnez    a8, .Ldb_oled_lp
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Ldb_oled_lp
+    l32i    a8, a8, 0
+    beqz    a8, .Ldb_oled_lp
+    movi    a8, hal_ble_poll
+    beqz    a8, .Ldb_oled_lp
+    call8   hal_millis
+    movi    a8, hal_ble_poll
+    callx8  a8
+    j       .Ldb_oled_lp
+.Ldb_oled_done:
 
     movi    a6, g_xt_disp_state
     l32i    a7, a6, 0

@@ -120,6 +120,18 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     g_rptr_ota_policy.owners    = g_rptr_ota_owners;
 #if defined(ARCH_RV32)
     g_rptr_ota_policy.board_id  = MCEP_BOARD_XIAO_C6;
+#elif defined(ARCH_XTENSA)
+  #if defined(TARGET_BOARD_HELTEC_V4)
+    g_rptr_ota_policy.board_id  = MCEP_BOARD_HELTEC_V4;
+  #elif defined(TARGET_BOARD_HELTEC_V3)
+    g_rptr_ota_policy.board_id  = MCEP_BOARD_HELTEC_V3;
+  #elif defined(TARGET_BOARD_HELTEC_PAPER)
+    g_rptr_ota_policy.board_id  = MCEP_BOARD_HELTEC_PAPER;
+  #elif defined(TARGET_BOARD_T3S3)
+    g_rptr_ota_policy.board_id  = MCEP_BOARD_T3S3;
+  #else
+    g_rptr_ota_policy.board_id  = MCEP_BOARD_HELTEC_V4;
+  #endif
 #else
     g_rptr_ota_policy.board_id  = 0u;
 #endif

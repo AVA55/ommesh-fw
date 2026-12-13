@@ -10,6 +10,9 @@
 #include "mc_ota.h"
 #include "mc_ble.h"
 #include "mc_radio.h"
+#if defined(ARCH_XTENSA)
+#include "mc_ble_recovery.h"
+#endif
 
 /* ============================================================================
  * Constants & Cross-Module Declarations
@@ -34,6 +37,7 @@ extern u32  g_ui_ota_state;
 extern u32  g_ui_ota_prompt_en;
 extern u8   g_ui_ota_src[24]   __attribute__((weak));
 
+extern void mc_ota_sync_active_policy(const ReleasePolicy *pol);
 extern u32  mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap);
 extern u32  mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt, Packet *out_reply, Packet *out_ack);
 extern u32  mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
@@ -181,6 +185,7 @@ extern void hal_cpu_set_pll160(void);
 extern u32  hal_idle_sleep_ms(u32 max_ms);
 extern u32  app_poll_button(void *ui_state, u32 now_ms);
 
+extern u32  g_wifi_rx_cnt;
 extern void mc_wifi_rt_set_node(void *node);
 extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 extern i32  mc_wifi_rt_poll(u32 now_ms);
@@ -242,8 +247,14 @@ extern void hal_wifi_rf_sleep(void) __attribute__((weak));
 extern void hal_ble_poll(u32 now_ms);
 extern u32  hal_ble_send_frame(const u8 *buf, u32 len);
 extern u32  hal_ble_recv_frame(u8 *dst, u32 cap);
+extern u32  hal_ble_tx_has_room(void);
 extern u32  hal_ble_is_connected(void);
 extern void hal_ble_diag(u32 *out4);
+extern u32  g_s3_link_epoch __attribute__((weak));
+extern u32  g_s3_supervision_ms __attribute__((weak));
+extern u32  hal_s3_ble_link_info(void) __attribute__((weak));
+extern void hal_s3_ble_diag_coex(u32 *out7) __attribute__((weak));
+extern u32  hal_s3_ble_rearm_idle(void) __attribute__((weak));
 extern u32  hal_usb_host_active(void);
 extern void hal_cpu_set_xtal10(void);
 extern void hal_cpu_set_xtal40(void);
@@ -253,6 +264,7 @@ extern void app_blit_ui(void);
 extern void app_off_ui(void);
 extern i32  app_poll_button(void *ui_state, u32 now_ms);
 
+extern u32  g_wifi_rx_cnt;
 extern void mc_wifi_rt_set_node(void *node);
 extern i32  mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 extern i32  mc_wifi_rt_poll(u32 now_ms);
@@ -348,6 +360,10 @@ static u8      g_ui_st[48]        __attribute__((aligned(4)));
 static u8      g_ble_rx_frame[264] __attribute__((aligned(4)));
 static u8      g_ble_tx_frame[264] __attribute__((aligned(4)));
 static u32     g_ble_active;
+static u32     g_ble_cur_pin;
+static u32     g_ble_cur_is_ota;
+static McBleRecovery g_rep_ble_recovery;
+static u32     g_rep_ble_last_sample;
 static u32     g_wifi_auto;
 static u32     g_ota_confirmed;
 static u32     g_xt_esp_trial;
@@ -875,7 +891,7 @@ static void rep_flush_all_before_shutdown(void) {
     if (g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
         if (any_dirty != 0u) {
             if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
-                memcpy(g_ota_sess + 128u, &g_rptr_ota_policy, 16u);
+                mc_ota_sync_active_policy((const ReleasePolicy *)&g_rptr_ota_policy);
             }
             mc_repeater_flush_dirty_force(&g_node_state, ps, &g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot,
                                           hal_millis(), &g_persist_retry, rep_tx_log_cb);
@@ -891,7 +907,7 @@ static void rep_flush_all_before_shutdown(void) {
         rep_stop_ble();
         if (any_dirty != 0u) {
             if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
-                memcpy(g_ota_sess + 8u, &g_rptr_ota_policy, 16u);
+                mc_ota_sync_active_policy((const ReleasePolicy *)&g_rptr_ota_policy);
             }
             mc_repeater_flush_dirty_force(&g_node_state, ps, &g_esp_flash_ops, g_esp_mc_base, g_nvm_stage,
                                           hal_millis(), &g_persist_retry, rep_tx_log_cb);
@@ -1043,6 +1059,10 @@ static void rep_start_ble(u32 pin, u32 is_ota, u32 until_ms) {
 #else
     void (*wake)(void) = (void (*)(void))mc_weak_ptr((void *)mc_wifi_rt_wake_now);
     if (wake) wake();
+#if defined(ARCH_XTENSA)
+    g_ble_cur_pin = pin;
+    g_ble_cur_is_ota = is_ota;
+#endif
     hal_ble_start(g_node_state.node_name, pin, NULL, 0u, is_ota);
     g_ble_active = 1u;
     g_ble_ota_until = until_ms;
@@ -1192,6 +1212,9 @@ static u32 rep_poll_ble(u32 now_ms) {
     }
     u32 did_work = 0u;
     for (;;) {
+#if defined(ARCH_XTENSA)
+        if (hal_ble_tx_has_room() == 0u) break;
+#endif
         u32 n = hal_ble_recv_frame(g_ble_rx_frame, 256u);
         if (n == 0u) break;
         did_work = 1u;
@@ -2048,11 +2071,7 @@ static void rep_boot_init(void) {
 
     u8 seed[MC_SEED_SIZE];
     memset(seed, 0, sizeof(seed));
-#if defined(ARCH_RV32)
-    memcpy(g_ota_sess + 128u, &g_rptr_ota_policy, 16u);
-#else
-    memcpy(g_ota_sess + 8u, &g_rptr_ota_policy, 16u);
-#endif
+    mc_ota_sync_active_policy((const ReleasePolicy *)&g_rptr_ota_policy);
     if (loaded == 0u) {
         u32 migrated = 0u;
 #if defined(ARCH_XTENSA)
@@ -2147,6 +2166,12 @@ static void rep_boot_init(void) {
     g_rptr_screen_dirty = 1u;
     rep_refresh_ui(0u);
     mc_fwstate_confirm(g_fw_st);
+    /* Prime OTA_INFO running-image hash once before starting BLE/Wi-Fi. */
+    if (g_esp_sim_flash_ptr == 0u) {
+        hal_wdt_feed();
+        mc_ota_prime_running_info(g_ota_sess);
+        hal_wdt_feed();
+    }
 
     mc_wifi_rt_set_node(&g_node_state);
     if (g_rptr_ble_en != 0u) {
@@ -2171,11 +2196,11 @@ static void rep_boot_init(void) {
 #if defined(ARCH_XTENSA)
     g_last_tel_ms = now;
 #endif
-    if (g_esp_run_size >= 0xC0000u) {
-        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - 0x80000u,
+    if (g_esp_run_size >= (FWSHARE_SLOT_SIZE * 2u + 0x80000u)) {
+        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - (FWSHARE_SLOT_SIZE * 2u),
                         FWSHARE_SLOT_SIZE, 2u);
-    } else if (g_esp_run_size >= 0x80000u) {
-        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - 0x40000u,
+    } else if (g_esp_run_size >= (FWSHARE_SLOT_SIZE + 0x60000u)) {
+        mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - FWSHARE_SLOT_SIZE,
                         FWSHARE_SLOT_SIZE, 1u);
     }
     mc_fwpull_init(now, 1u);
@@ -2197,6 +2222,52 @@ static void rep_boot_init(void) {
         g_ps_state.bridge_active = br_act;
     }
 }
+
+#if defined(ARCH_XTENSA)
+static u32 rep_link_epoch(void) {
+    const u32 *p = (const u32 *)mc_weak_ptr((void *)&g_s3_link_epoch);
+    return p ? *p : 0u;
+}
+
+static u32 rep_link_ready(void) {
+    u32 (*info)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_s3_ble_link_info);
+    return info && (info() & 0x30000u) == 0x30000u;
+}
+
+static void rep_watch_ble_irq(u32 now_ms) {
+    if (g_esp_sim_flash_ptr != 0u) return;
+    if ((u32)(now_ms - g_rep_ble_last_sample) < 250u) return;
+    g_rep_ble_last_sample = now_ms;
+    void (*diag_ble)(u32 *) = (void (*)(u32 *))mc_weak_ptr((void *)hal_ble_diag);
+    void (*diag_coex)(u32 *) = (void (*)(u32 *))mc_weak_ptr((void *)hal_s3_ble_diag_coex);
+    if (!diag_ble || !diag_coex) return;
+    u32 h[4], c[7];
+    diag_ble(h);
+    diag_coex(c);
+    u32 enabled = g_ble_active && c[0] && (c[6] & (1u << 13)) &&
+                  !g_esp_ota_reboot_req && !g_cli_prefs.erase_req && !g_low_batt_sleep_req &&
+                  !(g_node_state.flags & (NODE_FLAG_REBOOT | NODE_FLAG_POWEROFF)) &&
+                  g_ui_ota_state == 0u;
+    g_rep_ble_recovery.defer_actions = g_frm_state != 0u || g_cli_len != 0u;
+    u32 *sv = (u32 *)mc_weak_ptr((void *)&g_s3_supervision_ms);
+    g_rep_ble_recovery.supervision_ms = sv ? *sv : 0u;
+    u32 action = mc_ble_recovery_tick(&g_rep_ble_recovery, now_ms, c[4],
+                                      h[2] >> 16u, enabled,
+                                      (h[1] >> 8u) & 1u, h[1] & 1u, c[1],
+                                      rep_link_epoch(), rep_link_ready());
+    if (action == MC_BLE_RECOVERY_NONE) return;
+    if (action == MC_BLE_RECOVERY_REARM) {
+        u32 (*rearm)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_s3_ble_rearm_idle);
+        if (rearm) (void)rearm();
+        return;
+    }
+    hal_wdt_feed();
+    hal_ble_stop();
+    hal_ble_start(g_node_state.node_name, g_ble_cur_pin, NULL, 0u, g_ble_cur_is_ota);
+    g_ble_active = 1u;
+    hal_wdt_feed();
+}
+#endif
 #endif
 
 /* ============================================================================
@@ -2304,15 +2375,22 @@ void app_main(void) {
 
         rep_poll_button(now_ms);
 
+#if defined(ARCH_XTENSA)
+        /* Publish the current TDM RF window before Wi-Fi touches WMAC/PHY. */
+        if (rep_poll_ble(now_ms) != 0u) active_net = 1u;
+#endif
+
 #if !defined(ARCH_ARM)
         /* Deferred Wi-Fi STA auto-start at t=2s from MCRS Prefs (retries with pause on init error, #35) */
         mc_wifi_autostart_tick(now_ms, &g_wifi_auto, mc_wifi_rt_start_sta);
         for (u32 k = 0u; k < 8u; k++) {
-            if (mc_wifi_rt_poll(now_ms) == 0) break;
+            u32 rx_before = g_wifi_rx_cnt;
+            i32 w_ev = mc_wifi_rt_poll(now_ms);
+            if (w_ev == 0 && g_wifi_rx_cnt == rx_before) break;
             active_net = 1u;
         }
 #if defined(ARCH_XTENSA)
-        if (g_ota_confirmed == 0u && now_ms >= 60000u) {
+        if (g_ota_confirmed == 0u && now_ms >= 60000u && hal_ble_is_connected() == 0u) {
             g_ota_confirmed = 1u;
             hal_esp_ota_confirm();
             if (g_xt_esp_trial == 1u) {
@@ -2322,7 +2400,11 @@ void app_main(void) {
 #endif
 #endif
 
+#if !defined(ARCH_XTENSA)
         if (rep_poll_ble(now_ms) != 0u) active_net = 1u;
+#else
+        rep_watch_ble_irq(now_ms);
+#endif
 
         /* Poll LoRa Radio RX, TX Queue & Serial Console */
         rep_poll_radio_rx(now_ms);
@@ -2491,7 +2573,7 @@ void app_main(void) {
 #elif defined(ARCH_RV32)
                 if (g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
                     if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
-                        memcpy(g_ota_sess + 128u, &g_rptr_ota_policy, 16u);
+                        mc_ota_sync_active_policy((const ReleasePolicy *)&g_rptr_ota_policy);
                     }
                     mc_repeater_flush_dirty(&g_node_state, ps, &g_esp_flash_ops, g_esp_mc_base, g_app_ota_slot,
                                             now_ms, &g_persist_retry, rep_tx_log_cb);
@@ -2499,7 +2581,7 @@ void app_main(void) {
 #else
                 if (hal_ble_is_connected() == 0u && g_esp_sim_flash_ptr == 0u && g_esp_mc_base != 0u) {
                     if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
-                        memcpy(g_ota_sess + 8u, &g_rptr_ota_policy, 16u);
+                        mc_ota_sync_active_policy((const ReleasePolicy *)&g_rptr_ota_policy);
                     }
                     mc_repeater_flush_dirty(&g_node_state, ps, &g_esp_flash_ops, g_esp_mc_base, g_nvm_stage,
                                             now_ms, &g_persist_retry, rep_tx_log_cb);

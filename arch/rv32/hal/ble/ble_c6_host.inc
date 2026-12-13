@@ -36,6 +36,7 @@
 .equ C6_BLE_OFF_BOND_COUNT,     520
 .equ C6_BLE_OFF_BONDS,          524
 .equ C6_BLE_OFF_LOCAL_IRK,      700
+.equ C6_BLE_OFF_PREP_LEN,       716
 .equ C6_BLE_HOST_SIZE,          720
 
 .equ C6_BLE_MAX_PAYLOAD,        244
@@ -586,6 +587,29 @@ hal_ble_start:
     ret
     .size hal_ble_start, .-hal_ble_start
 
+/* Internal helper: flush RX/TX/L2CAP queues and reset per-link ATT/SMP state */
+    .balign 4
+_c6_reset_link_state:
+    la      t0, g_c6_l2_rx_need;  sw zero, 0(t0)
+    la      t0, g_c6_l2_rx_pos;   sw zero, 0(t0)
+    la      t0, g_c6_rxq_head;    sw zero, 0(t0)
+    la      t0, g_c6_rxq_tail;    sw zero, 0(t0)
+    la      t0, g_c6_rxq_count;   sw zero, 0(t0)
+    la      t0, g_c6_txq_head;    sw zero, 0(t0)
+    la      t0, g_c6_txq_tail;    sw zero, 0(t0)
+    la      t0, g_c6_txq_count;   sw zero, 0(t0)
+    la      t0, g_c6_ble_host
+    li      t1, ATT_MTU_DEFAULT
+    sh      t1, BLE_OFF_MTU(t0)
+    sh      zero, BLE_OFF_CCCD(t0)
+    sb      zero, BLE_OFF_AUTH(t0)
+    sb      zero, BLE_OFF_KEYED(t0)
+    sb      zero, C6_BLE_OFF_SMP_STAGE(t0)
+    sb      zero, C6_BLE_OFF_SMP_ROUND(t0)
+    sw      zero, C6_BLE_OFF_RX_LEN(t0)
+    sw      zero, C6_BLE_OFF_PREP_LEN(t0)
+    ret
+
 /* ============================================================================
  * Public API: void hal_ble_stop(void)
  * ============================================================================ */
@@ -597,6 +621,7 @@ hal_ble_stop:
     sw      ra, 12(sp)
     call    c6_ll_stop
     call    c6_ble_hw_deinit
+    call    _c6_reset_link_state
     lw      ra, 12(sp)
     addi    sp, sp, 16
     ret
@@ -629,15 +654,11 @@ hal_ble_poll:
     sw      zero, 0(t0)
 
     /* Reset ATT/SMP link state & check if peer matches a stored bond */
+    call    _c6_reset_link_state
     la      s0, g_c6_ble_host
-    li      t1, ATT_MTU_DEFAULT
-    sh      t1, BLE_OFF_MTU(s0)
-    sh      zero, BLE_OFF_CCCD(s0)
-    sb      zero, C6_BLE_OFF_SMP_STAGE(s0)
     la      t1, g_c6_ble_open_mode
     lw      t1, 0(t1)
     sb      t1, BLE_OFF_AUTH(s0)
-    sb      zero, BLE_OFF_KEYED(s0)
 
     /* Copy peer address & type into BleHost */
     la      t1, g_c6_ll_peer_addr
@@ -719,16 +740,12 @@ hal_ble_poll:
     call    _c6_host_send_l2cap
 
 .Lhp_chk_disc:
-    /* 4. Handle pending Disconnect event -> restart advertising! */
+    /* 4. Handle pending Disconnect event -> cleanup & restart advertising! */
     la      t0, g_c6_ll_disc_pend
     lw      t1, 0(t0)
     beqz    t1, .Lhp_drain_tx
     sw      zero, 0(t0)
-    la      t0, g_c6_l2_rx_need
-    sw      zero, 0(t0)
-    la      t0, g_c6_txq_head; sw zero, 0(t0)
-    la      t0, g_c6_txq_tail; sw zero, 0(t0)
-    la      t0, g_c6_txq_count; sw zero, 0(t0)
+    call    _c6_reset_link_state
     la      a0, .Lc6_adv_data
     li      a1, C6_ADV_DATA_LEN
     la      a2, g_c6_srsp_buf
@@ -849,9 +866,22 @@ hal_ble_send_frame:
     mv      s1, a1
     beqz    s1, .Lsf_drop
     li      t0, C6_BLE_MAX_PAYLOAD
-    bleu    s1, t0, 1f
-    mv      s1, t0
-1:  la      t0, g_c6_txq_count
+    bgtu    s1, t0, .Lsf_drop
+    call    c6_ll_is_connected
+    beqz    a0, .Lsf_drop
+
+    /* Match Xtensa/ARM: require authenticated + CCCD enabled + len + 3 <= MTU */
+    la      t1, g_c6_ble_host
+    lbu     t0, BLE_OFF_AUTH(t1)
+    beqz    t0, .Lsf_drop
+    lhu     t0, BLE_OFF_CCCD(t1)
+    andi    t0, t0, 1
+    beqz    t0, .Lsf_drop
+    lhu     t0, BLE_OFF_MTU(t1)
+    addi    t2, s1, 3
+    bltu    t0, t2, .Lsf_drop
+
+    la      t0, g_c6_txq_count
     lw      t1, 0(t0)
     li      t2, C6_TXQ_SLOTS
     bgeu    t1, t2, .Lsf_drop
@@ -894,10 +924,25 @@ hal_ble_send_frame:
     .globl hal_ble_tx_has_room
     .type hal_ble_tx_has_room, @function
 hal_ble_tx_has_room:
+    addi    sp, sp, -16
+    sw      ra, 12(sp)
+    call    c6_ll_is_connected
+    beqz    a0, 1f
+    la      t1, g_c6_ble_host
+    lbu     t0, BLE_OFF_AUTH(t1)
+    beqz    t0, 2f
+    lhu     t0, BLE_OFF_CCCD(t1)
+    andi    t0, t0, 1
+    beqz    t0, 2f
     la      t0, g_c6_txq_count
     lw      t0, 0(t0)
     li      t1, C6_TXQ_SLOTS
-    sltu    a0, t0, t1
+    bgeu    t0, t1, 2f
+1:  li      a0, 1
+    j       3f
+2:  li      a0, 0
+3:  lw      ra, 12(sp)
+    addi    sp, sp, 16
     ret
     .size hal_ble_tx_has_room, .-hal_ble_tx_has_room
 

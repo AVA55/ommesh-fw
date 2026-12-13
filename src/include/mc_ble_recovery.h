@@ -104,6 +104,12 @@ static inline u32 mc_ble_recovery_tick(McBleRecovery *s, u32 now, u32 irq,
            pending==3 is the idle 30 s cooldown, not an active attempt. */
         if ((u32)(now - s->soft_ms) < 10000u || (pending && pending != 3u))
             return MC_BLE_RECOVERY_NONE;
+    } else if (!advertising && pending == 3u) {
+        /* Advertising backoff exhausted into 30 s cooldown (S3_ADV_COOLDOWN)
+           after disconnect/0x3E. Once silent for >= 8 s, escalate directly to
+           hard controller restart instead of deadlocking. */
+        if (!s->saw_progress || silence < 8000u)
+            return MC_BLE_RECOVERY_NONE;
     } else {
         if (!s->saw_progress || silence < 8000u || !advertising || pending)
             return MC_BLE_RECOVERY_NONE;

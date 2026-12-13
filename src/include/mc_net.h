@@ -38,14 +38,15 @@ typedef struct {
     u8  retry;          /* +286 */
     u8  _pad287;        /* +287 */
     u8  tx_pn[8];       /* +288 (6B LE PN in bytes 0..5) */
-    u8  rx_pn[8];       /* +296 */
+    u8  rx_pn[8];       /* +296 (TID-0 mirror for ABI compatibility) */
     u8  replay_cnt[8];  /* +304 */
     u32 state_ms;       /* +312 */
     u32 beacon_ms;      /* +316 */
     u32 rx_count;       /* +320 */
     u32 tx_count;       /* +324 */
     i32 rssi;           /* +328 */
-    u8  _pad[52];       /* +332 -> 384 */
+    u8  rx_pn_tid[8][6];/* +332 (48B: per-TID 0..7 6B LE CCMP RX PN) */
+    u8  _pad[4];        /* +380 -> 384 */
 } WifiMacState;
 
 _Static_assert(sizeof(WifiMacState) == WIFI_STATE_SIZE, "WIFI_STATE_SIZE");

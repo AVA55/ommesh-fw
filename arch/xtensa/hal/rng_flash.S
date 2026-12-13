@@ -31,6 +31,7 @@
 .equ USB_DEVICE_CONF0_RF,       0x60038018
 .equ ROM_I2C_WRITE_MASK,        0x40005D6C
     .weak g_s3_ble_running
+    .weak hal_ble_poll
 
 .equ BCFG_OFF_BOARD_ID_RF,      0
 .equ BCFG_OFF_SERIAL_TYPE_RF,   1
@@ -422,7 +423,9 @@ hal_read_batt_mv:
     memw
 
 .Lbatt_en_ctrl:
-    /* Enable battery voltage divider switch + 10ms RC settle (matches meshcore_rust) */
+    /* Enable battery voltage divider switch + 10ms RC settle (matches meshcore_rust).
+     * While BLE is active, pump hal_ble_poll() during the 10ms settle instead of
+     * blind busy-waiting so Heltec V3/V4 never starve BLE/Wi-Fi TDM! */
     movi    a8, 0xFF
     beq     a5, a8, .Lbatt_adc_cfg
     mov     a10, a5
@@ -430,6 +433,24 @@ hal_read_batt_mv:
     call8   hal_gpio_write
     mov     a10, a5
     call8   hal_gpio_set_output
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Lbatt_delay_plain
+    l32i    a8, a8, 0
+    beqz    a8, .Lbatt_delay_plain
+    movi    a8, hal_ble_poll
+    beqz    a8, .Lbatt_delay_plain
+    call8   hal_millis
+    mov     a7, a10                 /* a7 = start_ms */
+.Lbatt_settle_lp:
+    call8   hal_millis
+    mov     a6, a10                 /* a6 = now_ms */
+    mov     a10, a6
+    movi    a8, hal_ble_poll
+    callx8  a8
+    sub     a8, a6, a7
+    bltui   a8, 10, .Lbatt_settle_lp
+    j       .Lbatt_adc_cfg
+.Lbatt_delay_plain:
     movi    a10, 10
     call8   hal_delay_ms
 

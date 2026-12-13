@@ -39,6 +39,7 @@ extern u32  g_esp_booted_slot __attribute__((weak));
 #endif
 extern void *g_ota_active_sess __attribute__((weak));
 extern void mc_ota_sync_active_policy(const void *pol) __attribute__((weak));
+extern void mc_fwstore_clear_cache(void) __attribute__((weak));
 #if !defined(ROLE_REPEATER)
 extern u8   g_comp_cli_non_serial __attribute__((weak));
 extern OtaPolicy g_comp_ota_policy __attribute__((weak));
@@ -1045,6 +1046,10 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "Error: stable or dev");
             return pos;
         }
+        {
+            void (*clr_fn)(void) = (void (*)(void))mc_weak_ptr((void *)mc_fwstore_clear_cache);
+            if (clr_fn) clr_fn();
+        }
         mc_buf_puts(resp, cap, &pos, cp->fw_channel ? "OK - fw.channel=dev (prerelease builds)"
                                                     : "OK - fw.channel=stable");
         return pos;
@@ -1126,6 +1131,10 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         }
         memcpy(cp->fw_server, a, alen);
         cp->fw_server[alen] = '\0';
+        {
+            void (*clr_fn)(void) = (void (*)(void))mc_weak_ptr((void *)mc_fwstore_clear_cache);
+            if (clr_fn) clr_fn();
+        }
         mc_buf_puts(resp, cap, &pos, "OK - release server ");
         mc_buf_puts(resp, cap, &pos, cp->fw_server);
         return pos;

@@ -83,7 +83,7 @@
 .equ ROM_C6_ETS_DELAY_US,       0x40000018
 
 .equ C6_RX_DESC_CNT,            16
-.equ C6_RX_BUF_SIZE,            1600
+.equ C6_RX_BUF_SIZE,            1728
 
 /* --- Static DMA Descriptor Ring & Buffers in HP SRAM (.bss) --- */
     .section .bss.wifi_c6_dma, "aw", @nobits
@@ -1380,6 +1380,12 @@ hal_wifi_poll_rx:
     li      t5, (1 << 30)                   /* bit 30 (EOF) == 1 -> frame ready! */
     and     t5, t4, t5
     bnez    t5, .Lc6r_hit
+    bltz    t4, .Lc6r_hw                    /* bit 31 (owner) == 1 -> still owned by HW */
+    /* owner==0 && EOF==0: multi-descriptor fragment / error -> recycle immediately! */
+    li      t5, (0x80000000 | (C6_RX_BUF_SIZE << 14) | C6_RX_BUF_SIZE)
+    sw      t5, 0(t3)
+    fence   iorw, iorw
+.Lc6r_hw:
     addi    t1, t1, 1
     andi    t1, t1, (C6_RX_DESC_CNT - 1)
     addi    a5, a5, -1
