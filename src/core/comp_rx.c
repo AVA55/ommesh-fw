@@ -232,11 +232,15 @@ static u32 handle_rx_ack(NodeState *node, const Packet *pkt, u32 ack_crc,
     return plen;
 }
 
+static u32 emit_msg_waiting(u8 *out_push);
+
 static u32 handle_resp_data(NodeState *node, const RxPeerCtx *rc, const u8 *data, u32 dlen, u8 *out_push) {
     McspClient *mcli = (McspClient *)mc_weak_ptr(&g_mcsp_client);
     if (dlen >= 6u && mcli && mc_mcsp_client_handle_resp) {
+        u32 prev_q = g_msgq_count;
         if (mc_mcsp_client_handle_resp(mcli, node, rc->peer_pub32,
                                        data, dlen, node ? node->uptime_ms : 0u)) {
+            if (g_msgq_count > prev_q) return emit_msg_waiting(out_push);
             return 0u; /* Consumed (or dropped as stale MCSP) before LOGIN/STATUS */
         }
     }

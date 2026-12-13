@@ -220,11 +220,23 @@ typedef struct {
     u8  raw[MC_MAX_PACKET_PAYLOAD];
 } McspDeferredRec;
 
+#define MCSP_TX_IDLE            0u
+#define MCSP_TX_SEND_REQ        1u
+#define MCSP_TX_WAIT_RESP       2u
+#define MCSP_TX_SEND_FINAL_ACK  3u
+
 typedef struct {
     u8  active;
     u8  paused_queue;
     u8  history_gap_seen;
     u8  last_status;
+    u8  tx_state;
+    u8  retry_cnt;
+    u8  final_ack_flags;
+    u8  final_ack_reason;
+    u32 tx_deadline_ms;
+    u32 tag_seq;
+    u32 stat_rx_pages;
     u8  peer_pub32[32];
     u16 sess_id;
     u16 page_seq;
@@ -319,6 +331,8 @@ u32  mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
                                 const u8 peer_pub32[32],
                                 const u8 *plain, u32 dec_len, u32 now_ms);
 u32  mc_mcsp_client_retry_deferred(McspClient *cli, NodeState *node);
+u32  mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet *out_pkt);
+u32  mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap);
 
 /* Companion archived ingest (implemented in src/core/comp_rx.c) */
 u32 mc_companion_ingest_archived(NodeState *node, u32 spool_seq,

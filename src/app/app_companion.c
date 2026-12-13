@@ -15,6 +15,7 @@
 #include "mc_ble_recovery.h"
 #endif
 #include "mc_radio.h"
+#include "mc_spooler.h"
 
 /* ============================================================================
  * Cross-module & HAL Declarations
@@ -2995,6 +2996,8 @@ void app_main(void) {
             if (mc_fwpull_poll(&g_node_state, g_ota_sess, now_ms, &g_comp_tx_pkt) != 0u) {
                 g_node_state.flags |= NODE_FLAG_TX_PENDING;
             } else if (mc_timesync_poll(&g_node_state, &g_comp_tx_pkt) != 0u) {
+                g_node_state.flags |= NODE_FLAG_TX_PENDING;
+            } else if (mc_mcsp_client_poll_tx(&g_mcsp_client, &g_node_state, now_ms, &g_comp_tx_pkt) != 0u) {
                 g_node_state.flags |= NODE_FLAG_TX_PENDING;
             }
         }

@@ -732,13 +732,19 @@ static void test_t09_cli_partition_guard_and_airtime(void) {
                                      0x010000u, 0x370000u, /* ota_0 */
                                      0x390000u, 0x400000u, /* ota_1 overlaps 0x780000! */
                                      0x380000u, 0x010000u, 1u, 1u), 0u, "t09_reject_ota_overlap");
-    /* 2. Foreign data in mock flash triggers needs_format=1, cleared by spooler format */
+    /* 2. Foreign data in mock flash is wiped cleanly by spooler format, then deferred RX + E2E catchup */
     mf_reset();
     g_mflash.mem[0] = 'M'; g_mflash.mem[1] = 'C'; g_mflash.mem[2] = 'R'; g_mflash.mem[3] = 'S';
     mc_spool_server_init(&g_spool_server);
-    /* Map mock flash [0x100000..0x110000] by passing comp_base=0x0C0000, comp_size=0x60000 -> upper 256K?
-     * Mock is 64 KiB, so test direct format guard via needs_format + deferred enqueue/flush: */
-    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u, 1u, 1u), 1u, "t09_remount");
+    g_spool_server.fl = ops;
+    g_spool_server.pending_base = MOCK_FLASH_BASE;
+    g_spool_server.pending_size = MOCK_FLASH_SIZE;
+    g_spool_server.pending_dm_pct = 30u;
+    g_spool_server.needs_format = 1u;
+    n = mc_cli_ext(&g_spooler, (const u8 *)"set spooler on", 14u, resp, sizeof(resp));
+    CHECK_EQ(n > 0u && resp[0] == 'E', 1u, "t09_needs_format_blocks_enable");
+    n = mc_cli_ext(&g_spooler, (const u8 *)"spooler format", 14u, resp, sizeof(resp));
+    CHECK_MEM(resp, "OK", 2u, "t09_cli_format_ok");
     g_spool_server.enabled = 1u;
     Packet dm_def;
     build_dm_pkt(&g_alice, &g_comp, 1765591000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"deferred", 8u, &dm_def);
@@ -747,6 +753,26 @@ static void test_t09_cli_partition_guard_and_airtime(void) {
     CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].live_count, 0u, "t09_zero_flash_io_in_rx");
     CHECK_EQ(mc_spool_poll_flush(&g_spool_server) > 0u, 1u, "t09_main_loop_flush");
     CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].live_count, 1u, "t09_archived_after_flush");
+
+    /* End-to-end Companion CLI 'catchup' -> poll_tx -> repeater -> comp_rx -> MSG_WAITING -> final ACK */
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+    add_contact(&g_spooler, "Spooler");
+    mc_spool_acl_add(&g_spool_server, g_comp.pub_key);
+    n = mc_mcsp_client_cli(&g_comp, (const u8 *)"catchup", 7u, resp, sizeof(resp));
+    CHECK_EQ(n > 0u && resp[0] == '>', 1u, "t09_comp_catchup_cli");
+    Packet tx_req, rx_rep, rx_ack;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 1000u, &tx_req), 1u, "t09_poll_tx_req");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t09_rptr_serves_req");
+    u8 push_f[32];
+    u32 push_len = mc_companion_rx_packet(&g_comp, &rx_rep, push_f, &rx_ack);
+    CHECK_EQ(push_len, 4u, "t09_comp_emits_msg_waiting");
+    CHECK_EQ(push_f[3], PUSH_CODE_MSG_WAITING, "t09_push_code_msg_waiting");
+    CHECK_EQ(g_msgq_count, 1u, "t09_e2e_msg_in_msgq");
+    /* Next poll_tx emits final MCSP_PAGE_ACK (DONE) */
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 1200u, &tx_req), 1u, "t09_poll_tx_final_ack");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t09_rptr_accepts_ack");
+    CHECK_EQ(g_mcsp_client.tx_state, MCSP_TX_IDLE, "t09_client_idle_done");
     t_pass("T09_cli_partition_guard_and_semtech_airtime");
 }
 
