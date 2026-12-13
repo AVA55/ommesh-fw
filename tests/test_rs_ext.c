@@ -785,6 +785,36 @@ int test_main(void) {
         CHECK(g_ota_mock_last_len >= 4u, "lora_ota_data_in_len");
         CHECK_EQ(rd_le16(g_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "lora_ota_data_no_reply");
         t_pass("lora_ota_admin_dispatch_and_data_noreply");
+
+        /* The normal encrypted remote CLI, as used by the app. Clear needs
+         * admin; non-admin roles leave the table intact. */
+        const char clear_cmd[] = "42|neighbor.remove";
+        wr_le32(plain, 0x11223345u);
+        plain[4] = (u8)(MC_TXT_TYPE_CLI_COMMAND << 2);
+        memcpy(plain + 5, clear_cmd, sizeof(clear_cmd));
+        g_pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+        g_pkt[PKT_OFF_PAYLOAD + 1] = gst_pub[0];
+        cl = mc_encrypt_then_mac(sec_gst, g_pkt + PKT_OFF_PAYLOAD + 2, plain, 5u + sizeof(clear_cmd));
+        wr_le16(g_pkt + PKT_OFF_PAYLOAD_LEN, (u16)(cl + 2u));
+        wr_le32(g_nodeA + NODE_OFF_NEIGHBOR_COUNT, 1u);
+        CHECK_EQ(mc_repeater_rx_admin_pkt(g_nodeA, g_pkt, g_pkt2, NULL), 0u, "neighbors_clear_guest_denied");
+        CHECK_EQ(rd_le32(g_nodeA + NODE_OFF_NEIGHBOR_COUNT), 1u, "neighbors_clear_guest_preserves");
+        CHECK_EQ(mc_repeater_acl_upsert(gst_pub, PERM_ACL_RO, 100u), 1u, "neighbors_clear_acl_read_only");
+        CHECK_EQ(mc_repeater_rx_admin_pkt(g_nodeA, g_pkt, g_pkt2, NULL), 0u, "neighbors_clear_read_only_denied");
+        CHECK_EQ(rd_le32(g_nodeA + NODE_OFF_NEIGHBOR_COUNT), 1u, "neighbors_clear_read_only_preserves");
+
+        g_pkt[PKT_OFF_PAYLOAD + 1] = adm_pub[0];
+        cl = mc_encrypt_then_mac(sec_adm, g_pkt + PKT_OFF_PAYLOAD + 2, plain, 5u + sizeof(clear_cmd));
+        wr_le16(g_pkt + PKT_OFF_PAYLOAD_LEN, (u16)(cl + 2u));
+        memset(g_pkt2, 0, sizeof(g_pkt2));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(g_nodeA, g_pkt, g_pkt2, NULL), 1u, "neighbors_clear_admin_accepted");
+        CHECK_EQ(rd_le32(g_nodeA + NODE_OFF_NEIGHBOR_COUNT), 0u, "neighbors_clear_admin_emptied");
+        rlen = rd_le16(g_pkt2 + PKT_OFF_PAYLOAD_LEN);
+        CHECK(rlen >= 20u, "neighbors_clear_admin_reply_len");
+        dl = mc_mac_then_decrypt(sec_adm, dec, g_pkt2 + PKT_OFF_PAYLOAD + 2, (u32)(rlen - 2u));
+        CHECK(dl >= 10, "neighbors_clear_admin_decrypted_reply");
+        CHECK_MEM(dec + 5, "42|OK", 5u, "neighbors_clear_admin_ack");
+        t_pass("neighbors_clear_remote_cli_acl");
     }
 
     /* 17. Exhaustive Repeater / Room Server MCRS Flash Persistence Round-Trip */

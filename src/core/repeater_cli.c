@@ -99,8 +99,11 @@ static u32 cmd_neighbor_remove(NodeState *node, const u8 *hex, u32 hlen, u8 *res
     while (hlen > 0u && *hex == ' ') { hex++; hlen--; }
     while (hlen > 0u && hex[hlen - 1u] == ' ') hlen--;
     u32 pos = 0u;
+    if (hlen == 0u || (hlen & 1u) != 0u || hlen > MC_PUB_KEY_SIZE * 2u) {
+        mc_buf_puts(resp, cap, &pos, "ERR: bad pubkey");
+        return pos;
+    }
     u32 nbytes = hlen >> 1;
-    if (nbytes > MC_PUB_KEY_SIZE) nbytes = MC_PUB_KEY_SIZE;
     u8 pfx[MC_PUB_KEY_SIZE];
     for (u32 i = 0u; i < nbytes; i++) {
         i32 hi = mc_hex_nibble(hex[i * 2u]);
@@ -111,15 +114,11 @@ static u32 cmd_neighbor_remove(NodeState *node, const u8 *hex, u32 hlen, u8 *res
         }
         pfx[i] = (u8)((hi << 4) | lo);
     }
-    if (hlen == 1u && mc_hex_nibble(hex[0]) < 0) {
-        mc_buf_puts(resp, cap, &pos, "ERR: bad pubkey");
-        return pos;
-    }
     u32 cnt = node->neighbor_count;
     if (cnt > NEIGHBOR_MAX) cnt = NEIGHBOR_MAX;
     u32 dst = 0u;
     for (u32 i = 0u; i < cnt; i++) {
-        bool match = (nbytes == 0u) || (memcmp(node->neighbors[i].pub_key, pfx, nbytes) == 0);
+        bool match = memcmp(node->neighbors[i].pub_key, pfx, nbytes) == 0;
         if (!match) {
             if (dst != i) node->neighbors[dst] = node->neighbors[i];
             dst++;
@@ -321,9 +320,17 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
 
-    /* 6. neighbors / neighbor.remove / discover.neighbors */
+    /* 6. neighbors / neighbors.clear / neighbor.remove / discover.neighbors */
     if (mc_str_eq(cmd, cmd_len, "neighbors")) {
         return fmt_neighbors(node, resp, cap);
+    }
+    /* Ommesh clients send an empty neighbor.remove argument. The CLI
+     * trims trailing whitespace, so accept the exact bare command as an alias. */
+    if (mc_str_eq(cmd, cmd_len, "neighbors.clear") ||
+        mc_str_eq(cmd, cmd_len, "neighbor.remove")) {
+        node->neighbor_count = 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "neighbor.remove ")) != 0u) {
         return cmd_neighbor_remove(node, cmd + pfx, cmd_len - pfx, resp, cap);
