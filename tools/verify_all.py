@@ -249,7 +249,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ("rs-ext", f"{arch}-rs-ext", arch, [*crypto, *core, *proto_all, *crt, "tests/test_rs_ext.c"]),
             ("proto-parity", f"{arch}-proto-parity", arch, [
                 *crypto, *core, *proto_no_ui, *ota, radio,
-                *crt, "tests/mock_hal.c", "tests/test_proto_parity.c",
+                *crt, "tests/mock_hal.c", "tests/test_proto_parity.c", "tests/test_rs291_prefs.c",
             ]),
             ("console-api", f"{arch}-console-api", arch, [
                 *crypto, *core, *proto_no_ui, *ota, *net, radio,

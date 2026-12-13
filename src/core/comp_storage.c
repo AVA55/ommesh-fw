@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_storage.inc.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_rs_prefs.h"
 #include "mc_alerts.h"
 
 extern u32 mc_storage_save_pair_safe(const FlashOps *fl, u32 a, u32 b, const u8 *in, u32 len) __attribute__((weak));
@@ -164,6 +165,7 @@ static u8 parse_comp_interval(const char *v, const char *end, u8 min, u8 max) {
 }
 
 static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
+    const bool rs = mc_rs_prefs_record(buf, len);
     u8 rust_loc = 0xffu, old_loc = ADVERT_LOC_NONE, force_none = 0u;
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
@@ -285,12 +287,12 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         } else if ((v = match_pfx(p, "ble_name=")) != 0) {
             copy_cstr_lim(v, g_comp_ble_name, 31u);
 #if defined(ARCH_ARM)
-        } else if (match_pfx(p, "multi_ack=")) {
+        } else if (!rs && match_pfx(p, "multi_ack=")) {
             adc_format |= RUST_ACK;
-        } else if (match_pfx(p, "rt_path=")) {
+        } else if (!rs && match_pfx(p, "rt_path=")) {
             adc_format |= RUST_PATH;
 #endif
-        } else if ((v = match_pfx(p, "rtpath=")) != 0) {
+        } else if ((v = match_pfx(p, "rtpath=")) != 0 || (rs && (v = match_pfx(p, "rt_path=")) != 0)) {
 #if defined(ARCH_ARM)
             adc_format |= NATIVE_PREF;
 #endif
@@ -303,7 +305,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             cp->comp_local_2m = parse_comp_interval(v, end, 30u, 120u);
         } else if ((v = match_pfx(p, "comp_flood_h=")) != 0) {
             cp->comp_flood_h = parse_comp_interval(v, end, 3u, 168u);
-        } else if ((v = match_pfx(p, "int_thresh=")) != 0) {
+        } else if ((v = match_pfx(p, "int_thresh=")) != 0 || (rs && (v = match_pfx(p, "int_thr=")) != 0)) {
             u32 it = parse_scaled(v, 1u);
             if (it <= 255u) cp->int_thresh = (u8)it;
         } else if ((v = match_pfx(p, "cad=")) != 0) {
@@ -311,10 +313,10 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         } else if ((v = match_pfx(p, "rxdelay=")) != 0) {
             u32 rd = parse_scaled(v, 1000u);
             if (rd <= 20000u) cp->rx_delay_x1000 = (u16)rd;
-        } else if ((v = match_pfx(p, "txdelay=")) != 0) {
+        } else if ((v = match_pfx(p, "txdelay=")) != 0 || (rs && (v = match_pfx(p, "f_txdelay=")) != 0)) {
             u32 td = parse_scaled(v, 1000u);
             if (td <= 2000u) cp->tx_delay_x1000 = (u16)td;
-        } else if ((v = match_pfx(p, "direct_txdelay=")) != 0) {
+        } else if ((v = match_pfx(p, "direct_txdelay=")) != 0 || (rs && (v = match_pfx(p, "d_txdelay=")) != 0)) {
             u32 dtd = parse_scaled(v, 1000u);
             if (dtd <= 2000u) cp->direct_tx_delay_x1000 = (u16)dtd;
         } else if ((v = match_pfx(p, "af=")) != 0) {
@@ -324,10 +326,11 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 g_rptr_af     = mc_udiv32(af_x1000 + 500u, 1000u);
                 g_rptr_af_set = 1u;
             }
-        } else if ((v = match_pfx(p, "agc_reset_interval=")) != 0) {
+        } else if ((v = match_pfx(p, "agc_reset_interval=")) != 0 || (rs && (v = match_pfx(p, "agc_int=")) != 0)) {
             u32 agc = parse_scaled(v, 1u);
+            if (rs && match_pfx(p, "agc_int=")) agc = agc <= 255u ? agc * 4u : 1021u;
             if (agc <= 1020u) cp->agc_reset_s = (u16)agc;
-        } else if ((v = match_pfx(p, "multi_acks=")) != 0) {
+        } else if ((v = match_pfx(p, "multi_acks=")) != 0 || (rs && (v = match_pfx(p, "multi_ack=")) != 0)) {
 #if defined(ARCH_ARM)
             adc_format |= NATIVE_PREF;
 #endif
@@ -363,7 +366,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         } else if ((v = match_pfx(p, "adc_mult=")) != 0) {
             u32 am = parse_scaled(v, 1000u);
             if (am <= 10000u) {
-                node->adc_mult_x1000 = (u16)am;
+                node->adc_mult_x1000 = (u16)mc_rs_adc_divider(node->board_id, am, rs);
 #if defined(ARCH_ARM)
                 adc_format |= ADC_SEEN;
 #endif
@@ -389,15 +392,15 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         } else if ((v = match_pfx(p, "advert_loc_policy=")) != 0) {
             old_loc = parse_advert_loc(v);
             if (old_loc == ADVERT_LOC_NONE) force_none = 1u;
-        } else if ((v = match_pfx(p, "manual_add=")) != 0) {
+        } else if ((v = match_pfx(p, "manual_add=")) != 0 || (rs && (v = match_pfx(p, "man_add=")) != 0)) {
             g_comp_manual_add = parse_scaled(v, 1u) ? 1u : 0u;
         } else if ((v = match_pfx(p, "telem_modes=")) != 0) {
             u32 tm = parse_scaled(v, 1u);
             if (tm <= 255u) g_comp_telem_modes = (u8)tm;
-        } else if ((v = match_pfx(p, "autoadd_cfg=")) != 0) {
+        } else if ((v = match_pfx(p, "autoadd_cfg=")) != 0 || (rs && (v = match_pfx(p, "auto_add=")) != 0)) {
             u32 ac = parse_scaled(v, 1u);
             if (ac <= 255u) g_comp_autoadd_cfg = (u8)ac;
-        } else if ((v = match_pfx(p, "autoadd_hops=")) != 0) {
+        } else if ((v = match_pfx(p, "autoadd_hops=")) != 0 || (rs && (v = match_pfx(p, "auto_max=")) != 0)) {
             u32 ah = parse_scaled(v, 1u);
             if (ah <= 64u) g_comp_autoadd_hops = (u8)ah;
         } else if ((v = match_pfx(p, "tune_rx_ms=")) != 0) {
@@ -407,7 +410,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         } else if ((v = match_pfx(p, "repeat=")) != 0) {
             if (parse_scaled(v, 1u)) node->flags |= 1u;
             else                     node->flags &= (u16)~1u;
-        } else if ((v = match_pfx(p, "gps_en=")) != 0) {
+        } else if ((v = match_pfx(p, "gps_en=")) != 0 || (rs && (v = match_pfx(p, "gps=")) != 0)) {
             u8 en = parse_scaled(v, 1u) ? 1u : 0u;
             GpsCliCfg *gps = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
             if (gps) {
@@ -419,7 +422,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 u8 *gv = (u8 *)mc_weak_ptr((void *)&g_ui_gps_valid);
                 if (gv) *gv = en ? 0u : 0xFFu;
             }
-        } else if ((v = match_pfx(p, "gps_period=")) != 0) {
+        } else if ((v = match_pfx(p, "gps_period=")) != 0 || (rs && (v = match_pfx(p, "gps_int=")) != 0)) {
             u32 ps = parse_scaled(v, 1u);
             if (ps <= 86400u) {
                 node->gps_period_s = (ps > 0xFFFFu) ? 0xFFFFu : (u16)ps;
@@ -436,9 +439,9 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
                 }
             }
         } else if ((v = match_pfx(p, "wifi_ssid=")) != 0) {
-            copy_cstr_lim(v, g_rptr_wifi_ssid, 32u);
+            mc_rs_copy_wifi(g_rptr_wifi_ssid, 32u, (const u8 *)v, rs);
         } else if ((v = match_pfx(p, "wifi_pwd=")) != 0) {
-            copy_cstr_lim(v, g_rptr_wifi_pwd, 64u);
+            mc_rs_copy_wifi(g_rptr_wifi_pwd, 64u, (const u8 *)v, rs);
         } else if ((v = match_pfx(p, "wifi_enabled=")) != 0) {
             g_rptr_wifi_en = parse_scaled(v, 1u);
         } else if ((v = match_pfx(p, "ble_enabled=")) != 0) {
@@ -528,7 +531,7 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
         p = next;
     }
 #if defined(ARCH_ARM)
-    if (adc_format == (ADC_SEEN | RUST_ACK | RUST_PATH)) {
+    if (!rs && adc_format == (ADC_SEEN | RUST_ACK | RUST_PATH)) {
         const u8 *bc = (const u8 *)mc_weak_ptr((void *)board_config);
         u32 am = node->adc_mult_x1000;
         /* Recognized legacy Rust record: use the default board scale only

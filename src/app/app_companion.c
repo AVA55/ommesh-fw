@@ -6,6 +6,7 @@
  *   - Xtensa LX7 (ESP32-S3):    Heltec V4/V3/Paper, LilyGo T3-S3 (SX1262 + BLE + Wi-Fi)
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_rs_prefs.h"
 #include "mc_fault_marker.h"
 #include "mc_comp.h"
 #include "mc_alerts.h"
@@ -2403,10 +2404,13 @@ static void comp_esp_start_ble(void) {
                                           g_esp_comp_base + 0x8000u,
                                           g_esp_comp_base + 0x9000u,
                                           g_ble_bonds_buf, 200u);
-        if (n >= 50) {
-            if (n > 200) n = 200;
-            blen = (u32)n;
-        }
+#if defined(ARCH_XTENSA)
+        /* Never decode RS's 41-byte records as FW's 50-byte records.
+         * Leave the flash record alone; fresh pairing can replace it. */
+        if (n > 0) blen = mc_rs_s3_bond_len((u32)n);
+#else
+        if (n >= 50 && n <= 200) blen = (u32)n;
+#endif
     }
     u32 pin = g_comp_ble_pin;
     if (pin == 0u) pin = 123456u;
