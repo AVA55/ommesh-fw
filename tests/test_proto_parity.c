@@ -4167,6 +4167,7 @@ static void test_21_plain_retry_coalescing(void) {
     t_pass("normal_companion_plain_text_retry_coalescing");
 }
 
+void test_rs291_prefs(void);
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_1_channel_reactions();
@@ -4190,6 +4191,7 @@ int test_main(void) {
     test_19_upstream_dm_ack_parity();
     test_20_direct_resend_and_ack_reliability();
     test_21_plain_retry_coalescing();
+    test_rs291_prefs();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

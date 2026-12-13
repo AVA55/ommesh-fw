@@ -5,6 +5,7 @@
  * Implements direct link-time role_* callbacks invoked by app_runtime.c.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_rs_prefs.h"
 #include "app_runtime.h"
 #include "mc_alerts.h"
 #include "mc_spooler.h"
@@ -451,10 +452,9 @@ static void comp_start_ble(void) {
     u32 blen = 0u;
     if (app_plat_ble_bonds_addrs(&ba, &bb)) {
         i32 n = mc_storage_load_pair_safe(app_plat_flash_ops(), ba, bb, g_ble_bonds_buf, 200u);
-        if (n >= 50) {
-            if (n > 200) n = 200;
-            blen = (u32)n;
-        }
+        /* Never decode RS's 41-byte records as FW's 50-byte records.
+         * Leave the flash record alone; fresh pairing can replace it. */
+        if (n > 0) blen = mc_rs_s3_bond_len((u32)n);
     }
     g_ble_last_pin = pin;
     app_rt_strlcpy(g_ble_last_name, (const char *)nm, sizeof(g_ble_last_name));

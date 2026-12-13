@@ -3,6 +3,7 @@
  * ============================================================================ */
 #include "mc_core.h"
 #include "mc_board.h"
+#include "mc_rs_prefs.h"
 
 /* Optional cross-module symbols (weak so minimal QEMU suites link cleanly) */
 extern i32  mc_storage_load_pair_safe(const FlashOps *fl, u32 a0, u32 a1, u8 *buf, u32 cap) __attribute__((weak));
@@ -203,6 +204,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
 
     i32 prefs_len = mc_storage_load_pair_safe(fl, data_base + 0x2000u, data_base + 0x3000u, scratch_4k, 3584u);
     if (prefs_len > 0) {
+        const bool rs = mc_rs_prefs_record(scratch_4k, (u32)prefs_len);
         u8 *bname_rst = (u8 *)mc_weak_ptr((void *)g_comp_ble_name);
         if (bname_rst) bname_rst[0] = 0u;
         scratch_4k[prefs_len] = 0u;
@@ -320,7 +322,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
             } else if ((v = match_pfx(cur, "flood_advert_interval=")) != NULL) {
                 u32 fai = parse_scaled(v, 1u);
                 if (fai <= 168u) cp->flood_advert_interval = (u8)fai;
-            } else if ((v = match_pfx(cur, "int_thresh=")) != NULL) {
+            } else if ((v = match_pfx(cur, "int_thresh=")) != NULL || (rs && (v = match_pfx(cur, "int_thr=")) != NULL)) {
                 u32 it = parse_scaled(v, 1u);
                 if (it <= 255u) cp->int_thresh = (u8)it;
             } else if ((v = match_pfx(cur, "cad=")) != NULL) {
@@ -328,22 +330,23 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
             } else if ((v = match_pfx(cur, "rxdelay=")) != NULL) {
                 u32 rd = parse_scaled(v, 1000u);
                 if (rd <= 20000u) cp->rx_delay_x1000 = (u16)rd;
-            } else if ((v = match_pfx(cur, "txdelay=")) != NULL) {
+            } else if ((v = match_pfx(cur, "txdelay=")) != NULL || (rs && (v = match_pfx(cur, "f_txdelay=")) != NULL)) {
                 u32 td = parse_scaled(v, 1000u);
                 if (td <= 2000u) cp->tx_delay_x1000 = (u16)td;
-            } else if ((v = match_pfx(cur, "direct_txdelay=")) != NULL) {
+            } else if ((v = match_pfx(cur, "direct_txdelay=")) != NULL || (rs && (v = match_pfx(cur, "d_txdelay=")) != NULL)) {
                 u32 dtd = parse_scaled(v, 1000u);
                 if (dtd <= 2000u) cp->direct_tx_delay_x1000 = (u16)dtd;
-            } else if ((v = match_pfx(cur, "agc_reset_interval=")) != NULL) {
+            } else if ((v = match_pfx(cur, "agc_reset_interval=")) != NULL || (rs && (v = match_pfx(cur, "agc_int=")) != NULL)) {
                 u32 agc = parse_scaled(v, 1u);
+                if (rs && match_pfx(cur, "agc_int=")) agc = agc <= 255u ? agc * 4u : 1021u;
                 if (agc <= 1020u) cp->agc_reset_s = (u16)agc;
-            } else if ((v = match_pfx(cur, "multi_acks=")) != NULL) {
+            } else if ((v = match_pfx(cur, "multi_acks=")) != NULL || (rs && (v = match_pfx(cur, "multi_ack=")) != NULL)) {
                 u32 ma = parse_scaled(v, 1u);
                 if (ma <= 1u) cp->multi_acks = (u8)ma;
             } else if ((v = match_pfx(cur, "max_resend=")) != NULL) {
                 u32 mr = parse_scaled(v, 1u);
                 cp->max_resend_attempts = (mr <= 3u) ? (u8)mr : 3u;
-            } else if ((v = match_pfx(cur, "dyncr=")) != NULL) {
+            } else if ((v = match_pfx(cur, "dyncr=")) != NULL || (rs && (v = match_pfx(cur, "dyn_cr=")) != NULL)) {
                 cp->dyncr = parse_scaled(v, 1u) ? 1u : 0u;
             } else if ((v = match_pfx(cur, "room=")) != NULL) {
                 cp->hosted_room = parse_scaled(v, 1u) ? 1u : 0u;
@@ -351,6 +354,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 cp->buzzer_quiet = parse_scaled(v, 1u) ? 1u : 0u;
             } else if ((v = match_pfx(cur, "gps_interval=")) != NULL) {
                 u32 gi = parse_scaled(v, 1u);
+                if (rs && gi >= 1u && gi <= 2880u) gi = mc_udiv32(gi + 59u, 60u);
                 if (gi >= 1u && gi <= 168u) cp->gps_interval_h = (u8)gi;
             } else if ((v = match_pfx(cur, "led=")) != NULL) {
                 u32 le = parse_scaled(v, 1u);
@@ -404,9 +408,9 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 }
                 cp->fw_source_len = (u8)sl;
             } else if ((v = match_pfx(cur, "wifi_ssid=")) != NULL) {
-                copy_cstr(v, g_rptr_wifi_ssid, 32u);
+                mc_rs_copy_wifi(g_rptr_wifi_ssid, 32u, (const u8 *)v, rs);
             } else if ((v = match_pfx(cur, "wifi_pwd=")) != NULL) {
-                copy_cstr(v, g_rptr_wifi_pwd, 64u);
+                mc_rs_copy_wifi(g_rptr_wifi_pwd, 64u, (const u8 *)v, rs);
             } else if ((v = match_pfx(cur, "wifi_enabled=")) != NULL) {
                 g_rptr_wifi_en = parse_scaled(v, 1u);
             } else if ((v = match_pfx(cur, "ble_enabled=")) != NULL) {
@@ -474,7 +478,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 node->lon_udeg = neg ? -(i32)mag : (i32)mag;
             } else if ((v = match_pfx(cur, "adc_mult=")) != NULL) {
                 u32 am = parse_scaled(v, 1000u);
-                if (am <= 10000u) node->adc_mult_x1000 = (u16)am;
+                if (am <= 10000u) node->adc_mult_x1000 = (u16)mc_rs_adc_divider(node->board_id, am, rs);
             } else if ((v = match_pfx(cur, "batt_cutoff=")) != NULL) {
                 u32 bc = parse_scaled(v, 1u);
                 if (bc == 0u || (bc >= BATT_CUTOFF_MIN_MV && bc <= BATT_CUTOFF_MAX_MV)) {
@@ -506,7 +510,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                     node->flags = (u16)((node->flags & ~NODE_FLAG_HASH_MODE_MASK) |
                                         (hm << NODE_FLAG_HASH_MODE_SHIFT));
                 }
-            } else if ((v = match_pfx(cur, "gps_en=")) != NULL) {
+            } else if ((v = match_pfx(cur, "gps_en=")) != NULL || (rs && (v = match_pfx(cur, "gps=")) != NULL)) {
                 u32 ge = parse_scaled(v, 1u) ? 1u : 0u;
                 GpsCliCfg *gcfg = (GpsCliCfg *)mc_weak_ptr((void *)&g_gps_cli_cfg);
                 if (gcfg) {
@@ -544,9 +548,16 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     }
 
     /* 4. Blob::Acl (+0x4000 / +0x5000): 136B records -> neighbors & ACL */
-    i32 acl_len = mc_storage_load_pair_safe(fl, data_base + 0x4000u, data_base + 0x5000u, scratch_4k, 3584u);
+    i32 acl_len = mc_storage_load_pair_safe(fl, data_base + 0x4000u, data_base + 0x5000u, scratch_4k, 4080u);
     if (acl_len >= 136) {
         u32 nbr_cnt = 0u;
+        u32 recs = mc_udiv32((u32)acl_len, 136u);
+        u32 tail = recs * 136u;
+        const u8 *stamps = NULL;
+        if ((u32)acl_len == tail + 2u + 4u * recs &&
+            scratch_4k[tail] == 'T' && scratch_4k[tail + 1u] == 'S') {
+            stamps = scratch_4k + tail + 2u;
+        }
         for (u32 off = 0u; off + 136u <= (u32)acl_len && nbr_cnt < NEIGHBOR_MAX; off += 136u) {
             const u8 *rec = &scratch_4k[off];
             u8 perm = rec[32];
@@ -555,7 +566,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
             memset(nb, 0, sizeof(*nb));
             memcpy(nb->pub_key, rec, 32u);
             nb->flags = perm;
-            mc_repeater_acl_upsert(nb->pub_key, perm, 0u);
+            mc_repeater_acl_upsert(nb->pub_key, perm, stamps ? mc_rd_le32(stamps + 4u * mc_udiv32(off, 136u)) : 0u);
             u32 (*acl_add)(const u8 *, u8) = (u32 (*)(const u8 *, u8))mc_weak_ptr(mc_acl_add);
             if (acl_add) acl_add(nb->pub_key, perm);
             nbr_cnt++;
@@ -830,6 +841,8 @@ u32 mc_repeater_save_acl(const FlashOps *fl, u32 data_base, u8 *scratch_4k) {
     u32 cnt = g_rptr_admin_cnt;
     if (cnt > 16u) cnt = 16u;
     u32 pos = 0u;
+    u32 stamps[16];
+    u32 nstamps = 0u;
     for (u32 i = 0u; i < cnt; i++) {
         const AdminAclEntry *e = &g_rptr_admin_acl[i];
         if (e->perm == 0u || e->shared_login != 0u) continue;
@@ -838,11 +851,17 @@ u32 mc_repeater_save_acl(const FlashOps *fl, u32 data_base, u8 *scratch_4k) {
         memcpy(scratch_4k + pos, e->pub32, 32u);
         scratch_4k[pos + 32u] = e->perm;
         pos += 136u;
+        stamps[nstamps++] = e->last_ts;
     }
     if (pos == 0u) {
         /* Write a single cleared 136-byte tombstone record so load_mcrs_flash yields empty ACL */
         memset(scratch_4k, 0, 136u);
         pos = 136u;
+    } else {
+        scratch_4k[pos++] = 'T';
+        scratch_4k[pos++] = 'S';
+        for (u32 i = 0u; i < nstamps; ++i, pos += 4u)
+            mc_wr_le32(scratch_4k + pos, stamps[i]);
     }
     return mc_storage_save_pair_safe(fl, data_base + 0x4000u, data_base + 0x5000u, scratch_4k, pos);
 }
