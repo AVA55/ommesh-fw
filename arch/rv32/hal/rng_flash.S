@@ -42,6 +42,14 @@
 .equ APB_SARADC_TSENS_CTRL,     0x58
 .equ APB_SARADC_TSENS_CTRL2,    0x5C
 .equ EFUSE_C6_BLK2_W4,          0x600B086C  /* EFUSE(0x600B0800) + 0x5C + 0x10 */
+.equ MODEM_LPCON_BASE_RF,       0x600AF000
+.equ MODEM_LPCON_I2C_CLK_RF,    0x10        /* bit0: clk_i2c_mst_sel_160m */
+.equ MODEM_LPCON_CLK_CONF_RF,   0x18        /* bit2: clk_i2c_mst_en */
+.equ MODEM_LPCON_CLK_FO_RF,     0x1C        /* bit2: clk_i2c_mst_fo */
+.equ ANA_CONFIG_REG_RF,         0x600AF81C  /* bit18: ANA_I2C_SAR_FORCE_PD */
+.equ ANA_CONFIG2_REG_RF,        0x600AF820  /* bit16: ANA_I2C_SAR_FORCE_PU */
+.equ ROM_CHIP_I2C_READREG_RF,   0x400012B8
+.equ ROM_CHIP_I2C_WRITEREG_RF,  0x400012C0
 
 .equ ROM_SPIFLASH_ERASE_SECTOR, 0x40000144
 .equ ROM_SPIFLASH_WRITE,        0x4000014C
@@ -218,6 +226,49 @@ hal_read_temp_dC:
     lw      t0, 0(t0)
     bnez    t0, .Lc6t_inv
 
+    /* 0. Enable analog SARADC I2C rail & ensure I2C_SARADC_TSENS_DAC = 0xF
+     *    (ESP-IDF temperature_sensor_attributes[2]: offset = 0, range -10..80 C) */
+    li      t0, MODEM_LPCON_BASE_RF
+    lw      t1, MODEM_LPCON_CLK_CONF_RF(t0)
+    ori     t1, t1, 0x04                /* clk_i2c_mst_en */
+    sw      t1, MODEM_LPCON_CLK_CONF_RF(t0)
+    lw      t1, MODEM_LPCON_CLK_FO_RF(t0)
+    ori     t1, t1, 0x04                /* clk_i2c_mst_fo */
+    sw      t1, MODEM_LPCON_CLK_FO_RF(t0)
+    lw      t1, MODEM_LPCON_I2C_CLK_RF(t0)
+    ori     t1, t1, 0x01                /* clk_i2c_mst_sel_160m */
+    sw      t1, MODEM_LPCON_I2C_CLK_RF(t0)
+
+    li      t0, ANA_CONFIG_REG_RF
+    lw      t1, 0(t0)
+    li      t2, ~(1 << 18)              /* clear ANA_I2C_SAR_FORCE_PD */
+    and     t1, t1, t2
+    sw      t1, 0(t0)
+    li      t0, ANA_CONFIG2_REG_RF
+    lw      t1, 0(t0)
+    li      t2, (1 << 16)               /* set ANA_I2C_SAR_FORCE_PU */
+    or      t1, t1, t2
+    sw      t1, 0(t0)
+
+    csrrci  s0, mstatus, 8              /* mask MIE during analog I2C access */
+    li      a0, 0x69                    /* I2C_SAR_ADC */
+    li      a1, 0                       /* I2C_SAR_ADC_HOSTID */
+    li      a2, 6                       /* I2C_SARADC_TSENS_DAC reg */
+    li      t0, ROM_CHIP_I2C_READREG_RF
+    jalr    ra, t0, 0
+    andi    t1, a0, 0x0F
+    li      t2, 0x0F
+    beq     t1, t2, .Lc6t_dac_ok
+    ori     a3, a0, 0x0F                /* bits[3:0] = 0xF (offset = 0) */
+    li      a0, 0x69
+    li      a1, 0
+    li      a2, 6
+    li      t0, ROM_CHIP_I2C_WRITEREG_RF
+    jalr    ra, t0, 0
+.Lc6t_dac_ok:
+    andi    s0, s0, 8
+    csrs    mstatus, s0
+
     /* 1. Enable SARADC APB clock and TSENS XTAL clock in PCR */
     li      s0, PCR_BASE_RF
     lw      t0, PCR_SARADC_CONF(s0)
@@ -244,7 +295,7 @@ hal_read_temp_dC:
     or      t0, t0, t1
     sw      t0, APB_SARADC_TSENS_CTRL(s0)
 
-    /* Wait >= 200 us for sigma-delta ADC to settle */
+    /* Wait >= 300 us for sigma-delta ADC to settle */
     li      a0, 1
     call    hal_delay_ms
 
@@ -263,14 +314,15 @@ hal_read_temp_dC:
     beqz    t2, 1f
     neg     t1, t1
 1:
-    /* 5. Convert (default hardware DAC offset = -1):
-     *    T(0.1 C) = round(4.386 * raw + 73.6) - delta_dC */
+    /* 5. Convert (TSENS_DAC = 0xF -> offset = 0, range -10..80 C):
+     *    T(0.1 C) = round(4.386 * raw - 205.2) - delta_dC
+     *             = ((4386 * raw + 300) / 1000) - 205 - delta_dC */
     li      t0, 4386
     mul     a0, s1, t0
-    li      t0, 74100
-    add     a0, a0, t0
+    addi    a0, a0, 300
     li      t0, 1000
     divu    a0, a0, t0
+    addi    a0, a0, -205
     sub     a0, a0, t1
 
     li      t0, -550
