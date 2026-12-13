@@ -41,6 +41,7 @@ u32  lr2021_sleep(void);
 
 /* Uniform Link-Time Radio Facade (0 B overhead; selects chip per target arch) */
 #if defined(ARCH_RV32)
+#define MC_RADIO_IS_LR2021      1
 #define mc_radio_init           lr2021_init
 #define mc_radio_set_rx         lr2021_set_rx
 #define mc_radio_tx             lr2021_tx
@@ -53,6 +54,7 @@ u32  lr2021_sleep(void);
 #define mc_radio_agc_reset      lr2021_agc_reset
 #define mc_radio_sleep          lr2021_sleep
 #else
+#define MC_RADIO_IS_LR2021      0
 #define mc_radio_init           sx1262_init
 #define mc_radio_set_rx         sx1262_set_rx
 #define mc_radio_tx             sx1262_tx

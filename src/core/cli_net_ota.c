@@ -28,7 +28,7 @@ extern void mc_timesync_set_key(const u8 *pub32_or_null) __attribute__((weak));
 #if MC_HAS_DISPLAY
 extern u32  mc_ui_cli_screen(const NodeState *node, const u8 *arg, u32 arg_len, u8 *out, u32 cap) __attribute__((weak));
 #endif
-#if !defined(ARCH_ARM)
+#if MC_HAS_WIFI
 extern void hal_esp_ota_select_slot(u32 slot, u32 st) __attribute__((weak));
 extern u32  g_esp_booted_slot __attribute__((weak));
 #endif
@@ -99,10 +99,10 @@ u32 mc_cli_bridge_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap
     u32 pfx;
 
     if (mc_str_eq(cmd, len, "get bridge.type")) {
-#if defined(ARCH_ARM)
-        mc_buf_puts(resp, cap, &pos, "> none");
-#else
+#if MC_HAS_WIFI
         mc_buf_puts(resp, cap, &pos, "> espnow");
+#else
+        mc_buf_puts(resp, cap, &pos, "> none");
 #endif
         return pos;
     }
@@ -724,7 +724,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
 
     /* fw help / fw ? */
     if (mc_str_eq(cmd, len, "fw help") || mc_str_eq(cmd, len, "fw ?")) {
-#if defined(ARCH_ARM)
+#if !MC_HAS_WIFI
         mc_buf_puts(resp, cap, &pos, is_comp
             ? "> fw [check|update|install|cancel|rollback|info] | set fw.{auto,channel,source,root,owner}"
             : "> fw [check|update|install|cancel|rollback|info|ble] | set fw.{auto,channel,source,serve,root,owner}");
@@ -832,7 +832,7 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         return pos;
     }
     if (mc_str_eq(cmd, len, "fw rollback")) {
-#if !defined(ARCH_ARM)
+#if MC_HAS_WIFI
         const u32 *booted = (const u32 *)mc_weak_ptr((void *)&g_esp_booted_slot);
         void (*sel)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr((void *)hal_esp_ota_select_slot);
         if (booted && sel) {

@@ -669,12 +669,7 @@ static u32 wrt_mqtt_publish(u32 idx, const NodeState *node, const char *leaf,
 
 static const u8 *wrt_board_model_cstr(void) {
     const McBoardDesc *bd = mc_board_desc();
-    if (bd && bd->name_ptr) return (const u8 *)bd->name_ptr;
-#if defined(ARCH_RV32)
-    return (const u8 *)"XIAO C6";
-#else
-    return 0;
-#endif
+    return (bd && bd->name_ptr) ? (const u8 *)bd->name_ptr : 0;
 }
 
 static void wrt_mct_dns_poll(u32 now_ms) {
@@ -782,7 +777,7 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
             return;
         }
         if (tst == TCP_ST_CLOSED || (u32)(now_ms - b->ms) >= 5000u) {
-#if !defined(ARCH_ARM)
+#if MC_HAS_WIFI
             wrt_mqtt_drop(idx, now_ms, 5000u);
             if (++b->syn_fails >= 3u) {
                 b->syn_fails = 0u;
@@ -897,7 +892,7 @@ static void wrt_mqtt_poll(const NodeState *node, u32 now_ms) {
         if (!wrt_broker_enabled(MQTT_IDX_OMMESH) && g_mqtt_brk[MQTT_IDX_OMMESH].st != 0u) {
             wrt_mqtt_close_and_drop(MQTT_IDX_OMMESH, now_ms, 0u);
         }
-#if !defined(ARCH_ARM)
+#if MC_HAS_WIFI
         if (!g_wifi_mct_dns_active && g_fwf_st != FWF_DNS && g_wifi_mct_ip != 0u &&
             (u32)(now_ms - g_wifi_dns_ms) >= 30000u) {
             g_wifi_dns_ms = now_ms;
@@ -1179,9 +1174,6 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem, u32 now_ms) {
                         const char *mname = k_fw_brand;
                         const McBoardDesc *bd = mc_board_desc();
                         if (bd && bd->name_ptr) mname = bd->name_ptr;
-#if defined(ARCH_RV32)
-                        else mname = "XIAO C6";
-#endif
                         for (u32 k = 0; k < 39u && mname[k] != 0; k++) body[20u + k] = (u8)mname[k];
                         memcpy(body + 60u, k_fw_ver, 14u);
                         g_wifi_app_tx[0] = COMP_FRAME_OUT;
@@ -2293,7 +2285,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
             if (elen > 0u) wrt_tx_raw(g_wifi_tx802, elen);
         }
     } else if (g_wifi_mac.state == WIFI_ST_SCAN) {
-#if !defined(ARCH_ARM)
+#if MC_HAS_WIFI
         u32 scan_iv =
 #if defined(ARCH_RV32)
             350u;
@@ -2323,7 +2315,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
         void (*sync_fn)(u32, const char *, u32) =
             (void (*)(u32, const char *, u32))mc_weak_ptr(mc_fwstore_sync);
         if (sync_fn) sync_fn(0u, k_om_host, mc_udivmod32(now_ms, 1000u, 0));
-#if !defined(ARCH_ARM)
+#if MC_HAS_WIFI
         u8 st = g_wifi_mac.state;
         u32 retry_sub = 0xFFu;
         if (st == WIFI_ST_EAPOL_M1 || st == WIFI_ST_EAPOL_M3) {
@@ -2352,7 +2344,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
     } else {
         /* WIFI_ST_CONNECTED */
         g_wifi_hs_tries = 0u;
-#if !defined(ARCH_ARM)
+#if MC_HAS_WIFI
         if (!g_wifi_ps_asleep) {
             if (g_wifi_rx_last_ms == 0u) {
                 g_wifi_rx_last_ms = now_ms ? now_ms : 1u;
@@ -2417,7 +2409,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                        && !(g_wifi_dns_tries >= 4u && wrt_broker_enabled(MQTT_IDX_MESHCORETEL))
 #endif
             ) {
-#if !defined(ARCH_ARM)
+#if MC_HAS_WIFI
                 if ((u32)(now_ms - g_wifi_dns_ms) >= 2000u) {
                     g_wifi_dns_ms = now_ms;
                     u32 dns_ip = wrt_pick_dns_ip(g_wifi_dns_tries++);
@@ -2462,7 +2454,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                 }
 
                 if (g_wifi_net.sntp_epoch == 0u) {
-#if !defined(ARCH_ARM)
+#if MC_HAS_WIFI
                     u32 have_clock = (nd->rtc_sec >= 1700000000u && g_wifi_sntp_tries >= 5u) ? 1u : 0u;
                     u32 sntp_iv = have_clock ? 60000u : 2000u;
                     if ((u32)(now_ms - g_wifi_dns_ms) >= sntp_iv) {
@@ -2489,7 +2481,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                     }
 #endif
                 } else {
-#if !defined(ARCH_ARM)
+#if MC_HAS_WIFI
                     if ((u32)(now_ms - g_wifi_sntp_ms) >= 21600000u) {
                         g_wifi_sntp_ms = now_ms;
                         u32 sntp_ip = mc_wifi_rt_pick_sntp_ip(g_wifi_sntp_tries++);
@@ -2738,7 +2730,7 @@ rx_poll:;
 /* ============================================================================
  * CLI Handler (stub on ARM nRF52840, full CLI on RV32 & Xtensa)
  * ============================================================================ */
-#if defined(ARCH_ARM)
+#if !MC_HAS_WIFI
 u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap) {
     (void)cmd; (void)cmd_len; (void)now_ms; (void)out; (void)out_cap;
     return 0u;

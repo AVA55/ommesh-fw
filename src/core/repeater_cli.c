@@ -3,6 +3,7 @@
  * Full parity with upstream MeshCore C++ (CommonCLI + MyMesh) & meshcore-rs.
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 
 extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 uptime_ms, u8 *resp, u32 cap) __attribute__((weak));
 /* Weak hook to mcep_ext */
@@ -452,11 +453,9 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "get bootloader.ver")) {
-#if defined(ARCH_ARM)
-        mc_buf_puts(resp, cap, &pos, "> unknown");
-#else
-        mc_buf_puts(resp, cap, &pos, "Error: unsupported");
-#endif
+        const McBoardDesc *bd = mc_board_desc();
+        mc_buf_puts(resp, cap, &pos,
+                    (bd && bd->ota_stage_kind != OTA_STAGE_ESP_PART) ? "> unknown" : "Error: unsupported");
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "get pwrmgt.support")) {

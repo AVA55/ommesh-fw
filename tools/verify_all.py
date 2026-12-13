@@ -295,7 +295,9 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ]))
         if arch == "xtensa":
             arch_suites.append(("comp-identity", "xtensa-comp-identity", arch, [
-                *crt, "src/proto/storage_fs.c", "tests/test_comp_identity_reboot.c",
+                *crt, "src/proto/storage_fs.c",
+                "src/app/app_common.c", "src/app/app_runtime.c",
+                "tests/test_comp_identity_reboot.c",
             ]))
         for short_name, full_name, a, srcs in arch_suites:
             if suite_filter and short_name not in suite_filter and full_name not in suite_filter:

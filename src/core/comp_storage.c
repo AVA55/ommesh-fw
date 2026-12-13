@@ -842,11 +842,9 @@ static void comp_init_ota_policy(u8 board_id) {
 #endif
 }
 
-static u32 comp_load_mcrs_flash(NodeState *node, const FlashOps *fl,
-                                 u8 *scratch_4k, u32 *out_fem_lna, u32 strict_id) {
-#if defined(ROLE_COMPANION) && !defined(TARGET_BOARD_PROMICRO)
-    strict_id = 0u;
-#endif
+static inline __attribute__((always_inline)) u32 comp_load_mcrs_flash(
+    NodeState *node, const FlashOps *fl,
+    u8 *scratch_4k, u32 *out_fem_lna, u32 strict_id) {
     u32 got_id = 0u;
     comp_init_ota_policy(0u);
 #ifdef MC_ALERT_FEATURE

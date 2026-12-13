@@ -194,7 +194,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
     g_rptr_wifi_en      = 1u;
-#if defined(ARCH_ARM) && defined(ROLE_REPEATER)
+#if !MC_HAS_SW_BLE && defined(ROLE_REPEATER)
     g_rptr_ble_en       = 1u;
 #else
     g_rptr_ble_en       = 0u;

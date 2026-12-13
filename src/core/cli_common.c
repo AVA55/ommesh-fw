@@ -62,7 +62,7 @@ void mc_cli_prefs_ensure_init(void) {
     g_cli_prefs.mqtt_status_cfg       = 1u;
     g_cli_prefs.mqtt_packets          = 1u;
     g_cli_prefs.mqtt_tx               = 1u;
-#if !defined(ROLE_COMPANION) && !(defined(ARCH_ARM) && defined(ROLE_REPEATER))
+#if !defined(ROLE_COMPANION) && MC_HAS_WIFI
     if (g_rptr_mqtt_iata[0] == 0u) {
         memcpy(g_rptr_mqtt_iata, "UNSET", 6u);
     }

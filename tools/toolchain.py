@@ -754,6 +754,9 @@ def collect_board_sources(board: str, role: str):
     app_common = resolve_module_source(arch, "app", "app_common")
     if app_common.exists():
         srcs.append(app_common)
+    app_runtime = resolve_module_source(arch, "app", "app_runtime")
+    if app_runtime.exists():
+        srcs.append(app_runtime)
     app_file = resolve_module_source(arch, "app", f"app_{role}")
     if app_file.exists():
         srcs.append(app_file)

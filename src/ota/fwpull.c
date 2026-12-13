@@ -153,23 +153,17 @@ static u32 fwp_board_has_rollback(const NodeState *node) {
     if (bd && (!node || node->board_id == 0u || node->board_id == bd->board_id)) {
         return (bd->hw_caps & HW_CAP_OTA_ROLLBACK) ? 1u : 0u;
     }
-#if defined(ARCH_ARM)
-    return (node && node->board_id == BOARD_TECHO) ? 1u : 0u;
-#else
-    (void)node;
+    if (node && node->board_id >= BOARD_PROMICRO && node->board_id <= BOARD_MESHPOCKET) {
+        return (node->board_id == BOARD_TECHO) ? 1u : 0u;
+    }
     return 1u;
-#endif
 }
 
 #if MC_HAS_WIFI
 static u32 fwp_board_has_wifi(void) {
     const McBoardDesc *bd = mc_board_desc();
     if (bd) return (bd->hw_caps & HW_CAP_WIFI) ? 1u : 0u;
-#if defined(ARCH_ARM)
-    return 0u;
-#else
-    return 1u;
-#endif
+    return (u32)MC_HAS_WIFI;
 }
 
 static u32 fwp_wifi_is_up(void) {
