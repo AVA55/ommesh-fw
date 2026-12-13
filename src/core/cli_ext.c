@@ -367,6 +367,8 @@ static void cmd_setperm(const u8 *arg, u32 arg_len, u8 *resp, u32 cap, u32 *pos)
     mc_buf_puts(resp, cap, pos, "OK");
 }
 
+extern u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) __attribute__((weak));
+
 u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) {
     if (!node) return 0u;
 
@@ -678,6 +680,12 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         return pos;
     }
 
-    /* 30. powersaving / bridge.enabled */
+    /* 30. MCSP spooler CLI (set spooler on|off, spooler stats|acl|ttl|clear) */
+    if (mc_spooler_cli) {
+        u32 sn = mc_spooler_cli(node, cmd, cmd_len, resp, resp_cap);
+        if (sn > 0u) return sn;
+    }
+
+    /* 31. powersaving / bridge.enabled */
     return mc_powersave_cli(node, cmd, cmd_len, resp, resp_cap);
 }

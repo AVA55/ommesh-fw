@@ -1,0 +1,1515 @@
+/* ============================================================================
+ * MeshCore Freestanding C — MCSP v2.1 Offline Catch-Up / Spooler Engine
+ * Zero-heap, Tri-ISA (ARM / RV32 / Xtensa) pilot implementation:
+ *  - Self-contained 32B-header 2-zone NOR archive (power-fail commit, CRC-32)
+ *  - Unified per-epoch seq_id + per-zone max_evicted_seq (HISTORY_GAP bit7)
+ *  - Read-only spooler_acl (no admin escalation, dst_hash from client_pub32[0])
+ *  - Strict K=1 paged codec (plain[176], 2-part fragmentation for 149..184B)
+ *  - Client engine: recent_tags[8], DeliveredRing, deferred NO_KEY, rollback
+ * ============================================================================ */
+#include "mc_spooler.h"
+#include "mc_comp.h"
+
+extern u32 mc_companion_ingest_archived(NodeState *node, u32 spool_seq,
+                                        u8 ptype, const u8 *raw, u32 raw_len) __attribute__((weak));
+extern u32 mc_companion_msgq_free_slots(void) __attribute__((weak));
+
+SpoolServer g_spool_server;
+McspClient  g_mcsp_client;
+
+/* ============================================================================
+ * 1. CRC-32, Hashing & Alignment Helpers
+ * ============================================================================ */
+static u32 crc32_update(u32 crc, const u8 *buf, u32 len) {
+    for (u32 i = 0u; i < len; i++) {
+        crc ^= buf[i];
+        for (u32 b = 0u; b < 8u; b++) {
+            crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
+        }
+    }
+    return crc;
+}
+
+u32 mc_spool_crc32(const u8 *buf, u32 len) {
+    return ~crc32_update(0xFFFFFFFFu, buf, len);
+}
+
+u32 mc_spool_record_aligned_size(u8 payload_len) {
+    return MCSP_FLASH_HDR_SIZE + (((u32)payload_len + 3u) & ~3u);
+}
+
+void mc_spool_pkt_hash8(u8 ptype, const u8 *raw_payload, u32 raw_len, u8 out8[8]) {
+    u8 sha_ctx[108];
+    u8 digest[32];
+    mc_sha256_init(sha_ctx);
+    mc_sha256_update(sha_ctx, &ptype, 1u);
+    if (raw_payload && raw_len > 0u) {
+        mc_sha256_update(sha_ctx, raw_payload, raw_len);
+    }
+    mc_sha256_final(sha_ctx, digest);
+    memcpy(out8, digest, 8u);
+}
+
+static u32 dm_text_hash4(const u8 *text, u32 text_len) {
+    u8 digest[32];
+    mc_sha256(text ? text : (const u8 *)"", text_len, digest);
+    return mc_rd_le32(digest);
+}
+
+static u32 spool_read_hdr(const SpoolFlashOps *fl, u32 addr, SpoolFlashHdr *h) {
+    u8 raw[MCSP_FLASH_HDR_SIZE];
+    if (!fl->read(fl->ctx, addr, raw, MCSP_FLASH_HDR_SIZE)) return 0u;
+    h->magic       = mc_rd_le32(raw + 0u);
+    h->seq_id      = mc_rd_le32(raw + 4u);
+    h->rx_ts       = mc_rd_le32(raw + 8u);
+    h->boot_gen    = mc_rd_le16(raw + 12u);
+    h->clock_qual  = raw[14];
+    h->flags       = raw[15];
+    h->ptype       = raw[16];
+    h->tag0        = raw[17];
+    h->tag1        = raw[18];
+    h->payload_len = raw[19];
+    memcpy(h->pkt_hash8, raw + 20u, 8u);
+    h->crc32       = mc_rd_le32(raw + 28u);
+    return 1u;
+}
+
+static void spool_pack_hdr(const SpoolFlashHdr *h, u8 raw[MCSP_FLASH_HDR_SIZE]) {
+    mc_wr_le32(raw + 0u,  h->magic);
+    mc_wr_le32(raw + 4u,  h->seq_id);
+    mc_wr_le32(raw + 8u,  h->rx_ts);
+    mc_wr_le16(raw + 12u, h->boot_gen);
+    raw[14] = h->clock_qual;
+    raw[15] = h->flags;
+    raw[16] = h->ptype;
+    raw[17] = h->tag0;
+    raw[18] = h->tag1;
+    raw[19] = h->payload_len;
+    memcpy(raw + 20u, h->pkt_hash8, 8u);
+    mc_wr_le32(raw + 28u, h->crc32);
+}
+
+static u32 spool_verify_record(const SpoolFlashOps *fl, u32 addr, u32 sec_end,
+                               SpoolFlashHdr *h, u8 *out_payload) {
+    if (addr + MCSP_FLASH_HDR_SIZE > sec_end) return 0u;
+    if (!spool_read_hdr(fl, addr, h)) return 0u;
+    if (h->magic != MCSP_FLASH_MAGIC) return 0u;
+    if (h->seq_id == 0u || h->payload_len == 0u || h->payload_len > MC_MAX_PACKET_PAYLOAD) {
+        return 0u;
+    }
+    u32 rec_sz = mc_spool_record_aligned_size(h->payload_len);
+    if (addr + rec_sz > sec_end) return 0u;
+
+    u8 tmp_pay[MC_MAX_PACKET_PAYLOAD + 4u];
+    u32 aligned_pay = ((u32)h->payload_len + 3u) & ~3u;
+    if (!fl->read(fl->ctx, addr + MCSP_FLASH_HDR_SIZE, tmp_pay, aligned_pay)) return 0u;
+
+    u8 hdr_raw[MCSP_FLASH_HDR_SIZE];
+    spool_pack_hdr(h, hdr_raw);
+    u32 crc = 0xFFFFFFFFu;
+    crc = crc32_update(crc, hdr_raw + 4u, 24u);
+    crc = crc32_update(crc, tmp_pay, h->payload_len);
+    crc = ~crc;
+    if (crc != h->crc32) return 0u;
+
+    if (out_payload) memcpy(out_payload, tmp_pay, h->payload_len);
+    return rec_sz;
+}
+
+/* ============================================================================
+ * 2. Normative MCSP v2.1 Wire Codec (Strict Validation)
+ * ============================================================================ */
+static u32 check_zero_pad(const u8 *plain, u32 used_len, u32 dec_len) {
+    if (dec_len < used_len) return 0u;
+    u32 max_padded = (used_len + 15u) & ~15u;
+    if (dec_len > max_padded) return 0u;
+    for (u32 i = used_len; i < dec_len; i++) {
+        if (plain[i] != 0u) return 0u;
+    }
+    return 1u;
+}
+
+u32 mc_mcsp_encode_req(const McspReqPage *req, u8 *out_plain, u32 cap) {
+    if (!req || !out_plain) return 0u;
+    if (req->ver != MCSP_PROTO_VER) return 0u;
+    if ((req->flags & (u8)~(MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP | MCSP_FLAG_RESUME_FRAG)) != 0u) return 0u;
+    if (req->max_items == 0u || req->max_items > (COMP_MSGQ_SLOTS - MCSP_LIVE_RESERVE)) return 0u;
+    if (req->ch_cnt > MCSP_MAX_CHANNELS) return 0u;
+    if ((req->flags & MCSP_FLAG_RESUME_FRAG) == 0u && req->frag_want != 0u) return 0u;
+    if ((req->flags & MCSP_FLAG_RESUME_FRAG) != 0u &&
+        (req->frag_want == 0u || req->frag_want >= MC_MAX_PACKET_PAYLOAD)) return 0u;
+
+    u32 need = 24u + (u32)req->ch_cnt;
+    if (need > cap) return 0u;
+
+    mc_wr_le32(out_plain + 0u,  req->req_tag);
+    out_plain[4]  = REQ_TYPE_MCSP_PAGE;
+    out_plain[5]  = req->ver;
+    out_plain[6]  = req->flags;
+    out_plain[7]  = req->max_items;
+    mc_wr_le16(out_plain + 8u,  req->sess_id);
+    mc_wr_le16(out_plain + 10u, req->page_seq);
+    mc_wr_le32(out_plain + 12u, req->epoch_id);
+    mc_wr_le32(out_plain + 16u, req->after_seq);
+    out_plain[20] = req->sub_ver;
+    out_plain[21] = req->ch_cnt;
+    mc_wr_le16(out_plain + 22u, req->frag_want);
+    if (req->ch_cnt > 0u) {
+        memcpy(out_plain + 24u, req->ch_hashes, req->ch_cnt);
+    }
+    return need;
+}
+
+u32 mc_mcsp_decode_req(const u8 *plain, u32 dec_len, McspReqPage *out) {
+    if (!plain || !out || dec_len < 24u || dec_len > MCSP_PLAIN_MAX) return 0u;
+    if (plain[4] != REQ_TYPE_MCSP_PAGE || plain[5] != MCSP_PROTO_VER) return 0u;
+
+    u8 flags = plain[6];
+    u8 max_items = plain[7];
+    u8 ch_cnt = plain[21];
+    u16 frag_want = mc_rd_le16(plain + 22u);
+
+    if ((flags & (u8)~(MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP | MCSP_FLAG_RESUME_FRAG)) != 0u) return 0u;
+    if ((flags & (MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP)) == 0u) return 0u;
+    if (max_items == 0u || max_items > (COMP_MSGQ_SLOTS - MCSP_LIVE_RESERVE)) return 0u;
+    if (ch_cnt > MCSP_MAX_CHANNELS) return 0u;
+    if ((flags & MCSP_FLAG_RESUME_FRAG) == 0u && frag_want != 0u) return 0u;
+    if ((flags & MCSP_FLAG_RESUME_FRAG) != 0u &&
+        (frag_want == 0u || frag_want >= MC_MAX_PACKET_PAYLOAD)) return 0u;
+
+    u32 used = 24u + (u32)ch_cnt;
+    if (!check_zero_pad(plain, used, dec_len)) return 0u;
+
+    memset(out, 0, sizeof(*out));
+    out->req_tag   = mc_rd_le32(plain + 0u);
+    out->op        = plain[4];
+    out->ver       = plain[5];
+    out->flags     = flags;
+    out->max_items = max_items;
+    out->sess_id   = mc_rd_le16(plain + 8u);
+    out->page_seq  = mc_rd_le16(plain + 10u);
+    out->epoch_id  = mc_rd_le32(plain + 12u);
+    out->after_seq = mc_rd_le32(plain + 16u);
+    out->sub_ver   = plain[20];
+    out->ch_cnt    = ch_cnt;
+    out->frag_want = frag_want;
+    if (ch_cnt > 0u) memcpy(out->ch_hashes, plain + 24u, ch_cnt);
+    return 1u;
+}
+
+u32 mc_mcsp_encode_ack(const McspPageAck *ack, u8 *out_plain, u32 cap) {
+    if (!ack || !out_plain || cap < 16u) return 0u;
+    if (ack->ver != MCSP_PROTO_VER) return 0u;
+    if ((ack->flags & (u8)~(MCSP_ACK_FLAG_DONE | MCSP_ACK_FLAG_PAUSED)) != 0u) return 0u;
+
+    mc_wr_le32(out_plain + 0u,  ack->req_tag);
+    out_plain[4] = REQ_TYPE_MCSP_ACK;
+    out_plain[5] = ack->ver;
+    out_plain[6] = ack->flags;
+    out_plain[7] = ack->reason;
+    mc_wr_le16(out_plain + 8u,  ack->sess_id);
+    mc_wr_le16(out_plain + 10u, ack->page_seq);
+    mc_wr_le32(out_plain + 12u, ack->acked_seq);
+    return 16u;
+}
+
+u32 mc_mcsp_decode_ack(const u8 *plain, u32 dec_len, McspPageAck *out) {
+    if (!plain || !out || dec_len < 16u || dec_len > MCSP_PLAIN_MAX) return 0u;
+    if (plain[4] != REQ_TYPE_MCSP_ACK || plain[5] != MCSP_PROTO_VER) return 0u;
+    if ((plain[6] & (u8)~(MCSP_ACK_FLAG_DONE | MCSP_ACK_FLAG_PAUSED)) != 0u) return 0u;
+    if (!check_zero_pad(plain, 16u, dec_len)) return 0u;
+
+    out->req_tag   = mc_rd_le32(plain + 0u);
+    out->op        = plain[4];
+    out->ver       = plain[5];
+    out->flags     = plain[6];
+    out->reason    = plain[7];
+    out->sess_id   = mc_rd_le16(plain + 8u);
+    out->page_seq  = mc_rd_le16(plain + 10u);
+    out->acked_seq = mc_rd_le32(plain + 12u);
+    return 1u;
+}
+
+u32 mc_mcsp_decode_resp_hdr(const u8 *plain, u32 dec_len, McspRespHdr *out) {
+    if (!plain || !out || dec_len < 22u || dec_len > MCSP_PLAIN_MAX) return 0u;
+    if (plain[4] != RESP_MCSP_PAGE || plain[5] != MCSP_PROTO_VER) return 0u;
+    u8 st_type = plain[6] & MCSP_STATUS_TYPE_MASK;
+    if (st_type > MCSP_STATUS_FORBIDDEN) return 0u;
+
+    out->req_tag      = mc_rd_le32(plain + 0u);
+    out->op           = plain[4];
+    out->ver          = plain[5];
+    out->status       = plain[6];
+    out->item_cnt     = plain[7];
+    out->sess_id      = mc_rd_le16(plain + 8u);
+    out->page_seq     = mc_rd_le16(plain + 10u);
+    out->epoch_id     = mc_rd_le32(plain + 12u);
+    out->scan_end_seq = mc_rd_le32(plain + 16u);
+    out->snap_rem     = mc_rd_le16(plain + 20u);
+    return 1u;
+}
+
+/* ============================================================================
+ * 3. Server Archive, 2-Zone Ring, Index & ACL
+ * ============================================================================ */
+void mc_spool_server_init(SpoolServer *srv) {
+    if (!srv) return;
+    memset(srv, 0, sizeof(*srv));
+    srv->allow_grp  = 1u;
+    srv->strict_ttl = 1u;
+    srv->ttl_secs   = MCSP_DEFAULT_TTL_S;
+    srv->next_seq   = 1u;
+}
+
+static void idx_push(SpoolServer *srv, u32 seq_id, u32 flash_off,
+                     u8 tag0, u8 ptype, u8 payload_len, u8 zone_dm, u8 clock_qual) {
+    u32 pos;
+    if (srv->idx_count < SPOOL_IDX_CAP) {
+        pos = srv->idx_count++;
+    } else {
+        pos = srv->idx_head;
+        srv->idx_head = (srv->idx_head + 1u) & (SPOOL_IDX_CAP - 1u);
+    }
+    SpoolIdxEntry *e = &srv->idx[pos];
+    e->seq_id      = seq_id;
+    e->flash_off   = flash_off;
+    e->tag0        = tag0;
+    e->ptype       = ptype;
+    e->payload_len = payload_len;
+    e->flags       = (u8)((zone_dm & 1u) | ((clock_qual & 3u) << 1));
+}
+
+static void zone_scan_mount(SpoolServer *srv, u32 z_idx) {
+    SpoolZone *z = &srv->zones[z_idx];
+    u32 best_seq = 0u;
+    u32 best_sec = 0u;
+    u32 best_end = 0u;
+
+    for (u32 s = 0u; s < z->sector_count; s++) {
+        u32 s_base = z->base_addr + s * SPOOL_SECTOR_SIZE;
+        u32 s_end  = s_base + SPOOL_SECTOR_SIZE;
+        u32 off    = 0u;
+        while (off + MCSP_FLASH_HDR_SIZE <= SPOOL_SECTOR_SIZE) {
+            SpoolFlashHdr h;
+            u32 rsz = spool_verify_record(&srv->fl, s_base + off, s_end, &h, NULL);
+            if (rsz == 0u) {
+                /* Check if erased 0xFFFFFFFF -> end of sector writes */
+                if (h.magic == 0xFFFFFFFFu) break;
+                /* Corrupted/incomplete tail record from power loss: stop scanning this sector */
+                break;
+            }
+            z->live_count++;
+            if (h.seq_id >= srv->next_seq) srv->next_seq = h.seq_id + 1u;
+            if (h.seq_id > best_seq) {
+                best_seq = h.seq_id;
+                best_sec = s;
+                best_end = off + rsz;
+            }
+            idx_push(srv, h.seq_id, s_base + off, h.tag0, h.ptype,
+                     h.payload_len, (u8)z_idx, h.clock_qual);
+            off += rsz;
+        }
+    }
+    z->wr_sector = best_sec;
+    z->wr_off    = best_end;
+}
+
+u32 mc_spool_server_mount(SpoolServer *srv, const SpoolFlashOps *fl,
+                          u32 base_addr, u32 total_bytes, u32 dm_pct,
+                          u32 default_epoch, u16 boot_gen) {
+    if (!srv || !fl || !fl->read || !fl->write || !fl->erase_sector) return 0u;
+    if ((base_addr & (SPOOL_SECTOR_SIZE - 1u)) != 0u) return 0u;
+    if ((total_bytes & (SPOOL_SECTOR_SIZE - 1u)) != 0u) return 0u;
+    u32 total_sec = total_bytes >> 12;
+    if (total_sec < 4u) return 0u; /* minimum 2 sectors per zone (1 active + 1 reserve) */
+
+    srv->fl = *fl;
+    srv->boot_gen = boot_gen;
+    srv->epoch_id = (default_epoch != 0u) ? default_epoch : 1u;
+    srv->next_seq = 1u;
+    srv->idx_head = 0u;
+    srv->idx_count = 0u;
+    memset(srv->sessions, 0, sizeof(srv->sessions));
+
+    if (dm_pct < 15u) dm_pct = 15u;
+    if (dm_pct > 50u) dm_pct = 50u;
+    u32 dm_sec = mc_udiv32(total_sec * dm_pct + 50u, 100u);
+    if (dm_sec < 2u) dm_sec = 2u;
+    if (dm_sec > total_sec - 2u) dm_sec = total_sec - 2u;
+    u32 grp_sec = total_sec - dm_sec;
+
+    memset(srv->zones, 0, sizeof(srv->zones));
+    srv->zones[SPOOL_ZONE_DM].base_addr     = base_addr;
+    srv->zones[SPOOL_ZONE_DM].sector_count  = dm_sec;
+    srv->zones[SPOOL_ZONE_GRP].base_addr    = base_addr + dm_sec * SPOOL_SECTOR_SIZE;
+    srv->zones[SPOOL_ZONE_GRP].sector_count = grp_sec;
+
+    zone_scan_mount(srv, SPOOL_ZONE_DM);
+    zone_scan_mount(srv, SPOOL_ZONE_GRP);
+
+    srv->partition_valid = 1u;
+    srv->needs_format    = 0u;
+    srv->pending_base    = base_addr;
+    srv->pending_size    = total_bytes;
+    srv->pending_dm_pct  = dm_pct;
+    return 1u;
+}
+
+static u32 ranges_overlap(u32 a_base, u32 a_size, u32 b_base, u32 b_size) {
+    if (a_size == 0u || b_size == 0u) return 0u;
+    u32 a_end = a_base + a_size;
+    u32 b_end = b_base + b_size;
+    if (a_end < a_base || b_end < b_base) return 1u; /* overflow -> unsafe */
+    return (a_base < b_end && b_base < a_end) ? 1u : 0u;
+}
+
+u32 mc_spool_esp_mount_safe(SpoolServer *srv, const SpoolFlashOps *fl,
+                            u32 comp_base, u32 comp_size,
+                            u32 run_base, u32 run_size,
+                            u32 tgt_base, u32 tgt_size,
+                            u32 mc_base, u32 mc_size,
+                            u32 default_epoch, u16 boot_gen) {
+    if (!srv || !fl || !fl->read || !fl->write || !fl->erase_sector) return 0u;
+
+    /* Select upper slice of companion partition (unused on ROLE_REPEATER):
+     *   comp_size >= 1 MiB (heltec-v3/v4/paper) -> upper 512 KiB (leaves lower 512 KiB untouched)
+     *   comp_size >= 384 KiB (t3s3/xiao-c6)     -> upper 256 KiB (leaves lower 128 KiB untouched) */
+    u32 spool_size = 0u;
+    if (comp_size >= 0x100000u)      spool_size = 0x80000u;
+    else if (comp_size >= 0x60000u)  spool_size = 0x40000u;
+    else return 0u;
+
+    u32 spool_base = comp_base + (comp_size - spool_size);
+    if (spool_base < 0x10000u) return 0u;
+    if ((spool_base & (SPOOL_SECTOR_SIZE - 1u)) != 0u) return 0u;
+    if (spool_base + spool_size < spool_base) return 0u;
+
+    /* Strictly forbid any overlap with bootloader/nvs/otadata, ota_0, ota_1, or meshcore */
+    if (ranges_overlap(spool_base, spool_size, 0u, 0x10000u)) return 0u;
+    if (ranges_overlap(spool_base, spool_size, run_base, run_size)) return 0u;
+    if (ranges_overlap(spool_base, spool_size, tgt_base, tgt_size)) return 0u;
+    if (ranges_overlap(spool_base, spool_size, mc_base, mc_size)) return 0u;
+
+    /* Guard against overwriting foreign Companion data (MCRS/MCLG/LittleFS) without explicit format */
+    u32 total_sec = spool_size >> 12;
+    u32 dm_sec = mc_udiv32(total_sec * 30u + 50u, 100u);
+    u8 probe0[4], probe1[4];
+    if (!fl->read(fl->ctx, spool_base, probe0, 4u)) return 0u;
+    if (!fl->read(fl->ctx, spool_base + dm_sec * SPOOL_SECTOR_SIZE, probe1, 4u)) return 0u;
+    u32 m0 = mc_rd_le32(probe0);
+    u32 m1 = mc_rd_le32(probe1);
+    u32 ok0 = (m0 == MCSP_FLASH_MAGIC || m0 == 0xFFFFFFFFu) ? 1u : 0u;
+    u32 ok1 = (m1 == MCSP_FLASH_MAGIC || m1 == 0xFFFFFFFFu) ? 1u : 0u;
+
+    srv->fl             = *fl;
+    srv->pending_base   = spool_base;
+    srv->pending_size   = spool_size;
+    srv->pending_dm_pct = 30u;
+    srv->boot_gen       = boot_gen;
+    srv->epoch_id       = (default_epoch != 0u) ? default_epoch : 1u;
+
+    if (!ok0 || !ok1) {
+        srv->partition_valid = 0u;
+        srv->needs_format    = 1u;
+        return 0u;
+    }
+    return mc_spool_server_mount(srv, fl, spool_base, spool_size, 30u, default_epoch, boot_gen);
+}
+
+u32 mc_spool_server_format(SpoolServer *srv) {
+    if (!srv || srv->pending_size < 4u * SPOOL_SECTOR_SIZE ||
+        !srv->fl.read || !srv->fl.write || !srv->fl.erase_sector) {
+        return 0u;
+    }
+    u32 total_sec = srv->pending_size >> 12;
+    for (u32 s = 0u; s < total_sec; s++) {
+        if (!srv->fl.erase_sector(srv->fl.ctx, srv->pending_base + s * SPOOL_SECTOR_SIZE)) {
+            return 0u;
+        }
+    }
+    u32 next_ep = srv->epoch_id + 1u;
+    if (next_ep == 0u) next_ep = 1u;
+    return mc_spool_server_mount(srv, &srv->fl, srv->pending_base, srv->pending_size,
+                                 srv->pending_dm_pct ? srv->pending_dm_pct : 30u,
+                                 next_ep, srv->boot_gen);
+}
+
+u32 mc_spool_enqueue_rx(SpoolServer *srv, const Packet *pkt, u32 rx_ts, u8 clock_qual) {
+    if (!srv || !pkt || !srv->enabled || !srv->partition_valid) return 0u;
+    u8 ptype = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+    if (ptype == MC_PT_TXT_MSG) {
+        if (pkt->payload_len < 20u || pkt->payload_len > MC_MAX_PACKET_PAYLOAD) return 0u;
+    } else if (ptype == MC_PT_GRP_TXT) {
+        if (!srv->allow_grp) return 0u;
+        if (pkt->payload_len < 19u || pkt->payload_len > MC_MAX_PACKET_PAYLOAD) return 0u;
+    } else {
+        return 0u;
+    }
+
+    u8 h8[8];
+    mc_spool_pkt_hash8(ptype, pkt->payload, pkt->payload_len, h8);
+
+    /* Deduplicate against pending RAM queue before queuing */
+    for (u32 i = 0u; i < srv->pend_count; i++) {
+        u32 idx = (srv->pend_head + i) & (SPOOL_PENDING_RX_CAP - 1u);
+        if (srv->pend_rx[idx].used && memcmp(srv->pend_rx[idx].pkt_hash8, h8, 8u) == 0) {
+            return 0u;
+        }
+    }
+    if (srv->pend_count >= SPOOL_PENDING_RX_CAP) {
+        srv->stat_rx_dropped++;
+        return 0u;
+    }
+    u32 tail = (srv->pend_head + srv->pend_count) & (SPOOL_PENDING_RX_CAP - 1u);
+    SpoolPendingRx *slot = &srv->pend_rx[tail];
+    slot->used        = 1u;
+    slot->ptype       = ptype;
+    slot->payload_len = (u8)pkt->payload_len;
+    slot->clock_qual  = clock_qual;
+    slot->rx_ts       = rx_ts;
+    memcpy(slot->pkt_hash8, h8, 8u);
+    memcpy(slot->payload, pkt->payload, pkt->payload_len);
+    srv->pend_count++;
+    return 1u;
+}
+
+u32 mc_spool_poll_flush(SpoolServer *srv) {
+    if (!srv || srv->pend_count == 0u || !srv->enabled || !srv->partition_valid) return 0u;
+    SpoolPendingRx *slot = &srv->pend_rx[srv->pend_head];
+    Packet p;
+    memset(&p, 0, PKT_OFF_PATH);
+    p.header = (u8)((slot->ptype << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    p.payload_len = slot->payload_len;
+    memcpy(p.payload, slot->payload, slot->payload_len);
+    u32 rx_ts = slot->rx_ts;
+    u8  cq    = slot->clock_qual;
+    slot->used = 0u;
+    srv->pend_head = (srv->pend_head + 1u) & (SPOOL_PENDING_RX_CAP - 1u);
+    srv->pend_count--;
+    return mc_spool_archive_pkt(srv, &p, rx_ts, cq);
+}
+
+void mc_spool_server_clear(SpoolServer *srv, u32 new_epoch) {
+    if (!srv || !srv->partition_valid) return;
+    for (u32 z = 0u; z < 2u; z++) {
+        for (u32 s = 0u; s < srv->zones[z].sector_count; s++) {
+            srv->fl.erase_sector(srv->fl.ctx, srv->zones[z].base_addr + s * SPOOL_SECTOR_SIZE);
+        }
+        srv->zones[z].wr_sector = 0u;
+        srv->zones[z].wr_off = 0u;
+        srv->zones[z].max_evicted_seq = 0u;
+        srv->zones[z].live_count = 0u;
+    }
+    srv->epoch_id = (new_epoch != 0u) ? new_epoch : (srv->epoch_id + 1u);
+    if (srv->epoch_id == 0u) srv->epoch_id = 1u;
+    srv->next_seq = 1u;
+    srv->idx_head = 0u;
+    srv->idx_count = 0u;
+    memset(srv->sessions, 0, sizeof(srv->sessions));
+}
+
+u32 mc_spool_acl_add(SpoolServer *srv, const u8 pub32[32]) {
+    if (!srv || !pub32) return 0u;
+    u32 free_i = MCSP_ACL_MAX;
+    for (u32 i = 0u; i < MCSP_ACL_MAX; i++) {
+        if (srv->acl[i].used) {
+            if (memcmp(srv->acl[i].pub32, pub32, 32u) == 0) return 1u;
+        } else if (free_i == MCSP_ACL_MAX) {
+            free_i = i;
+        }
+    }
+    if (free_i >= MCSP_ACL_MAX) return 0u;
+    memcpy(srv->acl[free_i].pub32, pub32, 32u);
+    srv->acl[free_i].used = 1u;
+    return 1u;
+}
+
+u32 mc_spool_acl_del(SpoolServer *srv, const u8 pub32[32]) {
+    if (!srv || !pub32) return 0u;
+    for (u32 i = 0u; i < MCSP_ACL_MAX; i++) {
+        if (srv->acl[i].used && memcmp(srv->acl[i].pub32, pub32, 32u) == 0) {
+            memset(&srv->acl[i], 0, sizeof(srv->acl[i]));
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+u32 mc_spool_acl_find(const SpoolServer *srv, u8 src_hash, u32 start_idx) {
+    if (!srv) return MCSP_ACL_MAX;
+    for (u32 i = start_idx; i < MCSP_ACL_MAX; i++) {
+        if (srv->acl[i].used && srv->acl[i].pub32[0] == src_hash) return i;
+    }
+    return MCSP_ACL_MAX;
+}
+
+static u32 zone_prepare_write(SpoolServer *srv, u32 z_idx, u32 rec_sz, u32 *out_addr) {
+    SpoolZone *z = &srv->zones[z_idx];
+    if (z->wr_off + rec_sz > SPOOL_SECTOR_SIZE) {
+        u32 next_sec = z->wr_sector + 1u;
+        if (next_sec >= z->sector_count) next_sec = 0u;
+        u32 s_base = z->base_addr + next_sec * SPOOL_SECTOR_SIZE;
+        u32 s_end  = s_base + SPOOL_SECTOR_SIZE;
+
+        /* Scan sector about to be erased to record max_evicted_seq for HISTORY_GAP */
+        u32 off = 0u;
+        while (off + MCSP_FLASH_HDR_SIZE <= SPOOL_SECTOR_SIZE) {
+            SpoolFlashHdr h;
+            u32 rsz = spool_verify_record(&srv->fl, s_base + off, s_end, &h, NULL);
+            if (rsz == 0u) break;
+            if (h.seq_id > z->max_evicted_seq) z->max_evicted_seq = h.seq_id;
+            if (z->live_count > 0u) z->live_count--;
+            off += rsz;
+        }
+        if (!srv->fl.erase_sector(srv->fl.ctx, s_base)) return 0u;
+        z->wr_sector = next_sec;
+        z->wr_off = 0u;
+    }
+    *out_addr = z->base_addr + z->wr_sector * SPOOL_SECTOR_SIZE + z->wr_off;
+    return 1u;
+}
+
+u32 mc_spool_archive_pkt(SpoolServer *srv, const Packet *pkt,
+                         u32 rx_ts, u8 clock_qual) {
+    if (!srv || !pkt || !srv->partition_valid || !srv->enabled) return 0u;
+    u8 ptype = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
+    u32 z_idx;
+    u8 tag0 = 0u, tag1 = 0u;
+
+    /* Pilot policy: archive ONLY TXT_MSG (DM) and GRP_TXT (Channels) */
+    if (ptype == MC_PT_TXT_MSG) {
+        if (pkt->payload_len < 20u || pkt->payload_len > MC_MAX_PACKET_PAYLOAD) return 0u;
+        z_idx = SPOOL_ZONE_DM;
+        tag0  = pkt->payload[0];
+        tag1  = pkt->payload[1];
+    } else if (ptype == MC_PT_GRP_TXT) {
+        if (!srv->allow_grp) return 0u;
+        if (pkt->payload_len < 19u || pkt->payload_len > MC_MAX_PACKET_PAYLOAD) return 0u;
+        z_idx = SPOOL_ZONE_GRP;
+        tag0  = pkt->payload[0];
+        tag1  = 0u;
+    } else {
+        return 0u;
+    }
+
+    u8 hash8[8];
+    mc_spool_pkt_hash8(ptype, pkt->payload, pkt->payload_len, hash8);
+
+    u32 rec_sz = mc_spool_record_aligned_size((u8)pkt->payload_len);
+    u32 addr = 0u;
+    if (!zone_prepare_write(srv, z_idx, rec_sz, &addr)) return 0u;
+
+    SpoolFlashHdr h;
+    memset(&h, 0, sizeof(h));
+    h.magic       = MCSP_FLASH_MAGIC;
+    h.seq_id      = srv->next_seq;
+    h.rx_ts       = rx_ts;
+    h.boot_gen    = srv->boot_gen;
+    h.clock_qual  = clock_qual;
+    h.flags       = (u8)(z_idx & 1u); /* bit0=zone_dm; NO ack_observed */
+    h.ptype       = ptype;
+    h.tag0        = tag0;
+    h.tag1        = tag1;
+    h.payload_len = (u8)pkt->payload_len;
+    memcpy(h.pkt_hash8, hash8, 8u);
+
+    u8 hdr_raw[MCSP_FLASH_HDR_SIZE];
+    spool_pack_hdr(&h, hdr_raw);
+    u32 crc = 0xFFFFFFFFu;
+    crc = crc32_update(crc, hdr_raw + 4u, 24u);
+    crc = crc32_update(crc, pkt->payload, pkt->payload_len);
+    h.crc32 = ~crc;
+    spool_pack_hdr(&h, hdr_raw);
+
+    u8 pay_pad[MC_MAX_PACKET_PAYLOAD + 4u];
+    u32 aligned_pay = ((u32)pkt->payload_len + 3u) & ~3u;
+    memcpy(pay_pad, pkt->payload, pkt->payload_len);
+    for (u32 i = pkt->payload_len; i < aligned_pay; i++) pay_pad[i] = 0xFFu;
+
+    /* Power-fail atomic commit: write bytes [+4..end] FIRST, magic [+0..+3] LAST */
+    if (!srv->fl.write(srv->fl.ctx, addr + 4u, hdr_raw + 4u, MCSP_FLASH_HDR_SIZE - 4u)) return 0u;
+    if (!srv->fl.write(srv->fl.ctx, addr + MCSP_FLASH_HDR_SIZE, pay_pad, aligned_pay)) return 0u;
+    if (!srv->fl.write(srv->fl.ctx, addr, hdr_raw, 4u)) return 0u;
+
+    srv->zones[z_idx].wr_off += rec_sz;
+    srv->zones[z_idx].live_count++;
+    srv->next_seq++;
+    srv->stat_archived++;
+    idx_push(srv, h.seq_id, addr, tag0, ptype, h.payload_len, (u8)z_idx, clock_qual);
+    return h.seq_id;
+}
+
+/* ============================================================================
+ * 4. Server Request Handling (K=1 Paging, Snapshot, 2-Frag, TTL, HISTORY_GAP)
+ * ============================================================================ */
+static u32 ttl_check_visible(const SpoolServer *srv, const SpoolFlashHdr *h,
+                             u32 now_ts, u8 now_clock_qual, u32 *out_uncertain) {
+    if (out_uncertain) *out_uncertain = 0u;
+    if (srv->ttl_secs == 0u) return 1u;
+
+    if (h->clock_qual >= 2u && now_clock_qual >= 2u) {
+        if (now_ts >= h->rx_ts && (now_ts - h->rx_ts) > srv->ttl_secs) return 0u;
+        return 1u;
+    }
+    if (h->clock_qual == 0u && now_clock_qual == 0u && h->boot_gen == srv->boot_gen) {
+        if (now_ts >= h->rx_ts && (now_ts - h->rx_ts) > srv->ttl_secs) return 0u;
+        return 1u;
+    }
+    /* Age cannot be verified across reboot/clock-class change */
+    if (srv->strict_ttl) {
+        if (out_uncertain) *out_uncertain = 1u;
+        return 0u;
+    }
+    return 1u;
+}
+
+static u32 req_matches_hdr(const SpoolServer *srv, const McspReqPage *req,
+                           u8 client_dm_tag, const SpoolFlashHdr *h) {
+    if (h->ptype == MC_PT_TXT_MSG) {
+        if ((req->flags & MCSP_FLAG_ZONE_DM) == 0u) return 0u;
+        /* DM tag MUST come from authenticated client_pub32[0] */
+        return (h->tag0 == client_dm_tag) ? 1u : 0u;
+    }
+    if (h->ptype == MC_PT_GRP_TXT) {
+        if (!srv->allow_grp || (req->flags & MCSP_FLAG_ZONE_GRP) == 0u) return 0u;
+        for (u32 i = 0u; i < req->ch_cnt; i++) {
+            if (req->ch_hashes[i] == h->tag0) return 1u;
+        }
+        return 0u;
+    }
+    return 0u;
+}
+
+/* Find the lowest seq_id strictly > min_seq and <= max_seq across selected zones */
+static u32 spool_find_next_record(const SpoolServer *srv, const McspReqPage *req,
+                                  u8 client_dm_tag, u32 min_seq, u32 max_seq,
+                                  u32 now_ts, u8 now_clock_qual,
+                                  SpoolFlashHdr *out_h, u8 *out_pay,
+                                  u32 *out_uncertain_blocked) {
+    u32 best_seq = 0xFFFFFFFFu;
+    u32 best_addr = 0u;
+    u32 best_sec_end = 0u;
+    u32 unc_seq = 0xFFFFFFFFu;
+
+    for (u32 z = 0u; z < 2u; z++) {
+        if (z == SPOOL_ZONE_DM && (req->flags & MCSP_FLAG_ZONE_DM) == 0u) continue;
+        if (z == SPOOL_ZONE_GRP && (req->flags & MCSP_FLAG_ZONE_GRP) == 0u) continue;
+        const SpoolZone *zn = &srv->zones[z];
+        for (u32 s = 0u; s < zn->sector_count; s++) {
+            u32 s_base = zn->base_addr + s * SPOOL_SECTOR_SIZE;
+            u32 s_end  = s_base + SPOOL_SECTOR_SIZE;
+            u32 off = 0u;
+            while (off + MCSP_FLASH_HDR_SIZE <= SPOOL_SECTOR_SIZE) {
+                SpoolFlashHdr h;
+                u32 rsz = spool_verify_record(&srv->fl, s_base + off, s_end, &h, NULL);
+                if (rsz == 0u) break;
+                if (h.seq_id > min_seq && h.seq_id <= max_seq &&
+                    req_matches_hdr(srv, req, client_dm_tag, &h)) {
+                    u32 unc = 0u;
+                    if (ttl_check_visible(srv, &h, now_ts, now_clock_qual, &unc)) {
+                        if (h.seq_id < best_seq) {
+                            best_seq = h.seq_id;
+                            best_addr = s_base + off;
+                            best_sec_end = s_end;
+                        }
+                    } else if (unc && h.seq_id < unc_seq) {
+                        unc_seq = h.seq_id;
+                    }
+                }
+                off += rsz;
+            }
+        }
+    }
+    if (unc_seq < best_seq) {
+        /* Do not skip past an age-unverifiable record under strict TTL! */
+        if (out_uncertain_blocked) *out_uncertain_blocked = unc_seq;
+        return 0u;
+    }
+    if (best_seq == 0xFFFFFFFFu) return 0u;
+    return spool_verify_record(&srv->fl, best_addr, best_sec_end, out_h, out_pay) ? 1u : 0u;
+}
+
+static SpoolSession *spool_get_session(SpoolServer *srv, const u8 pub32[32],
+                                       u16 sess_id, u32 now_ms, u32 create) {
+    SpoolSession *oldest = &srv->sessions[0];
+    for (u32 i = 0u; i < SPOOL_SESS_MAX; i++) {
+        SpoolSession *s = &srv->sessions[i];
+        if (s->used && s->sess_id == sess_id && memcmp(s->client_pub32, pub32, 32u) == 0) {
+            s->last_act_ms = now_ms;
+            return s;
+        }
+        if (!s->used) oldest = s;
+        else if (oldest->used && (i32)(s->last_act_ms - oldest->last_act_ms) < 0) oldest = s;
+    }
+    if (!create) return NULL;
+    memset(oldest, 0, sizeof(*oldest));
+    oldest->used = 1u;
+    oldest->sess_id = sess_id;
+    memcpy(oldest->client_pub32, pub32, 32u);
+    oldest->snapshot_head_seq = (srv->next_seq > 1u) ? (srv->next_seq - 1u) : 0u;
+    oldest->last_act_ms = now_ms;
+    return oldest;
+}
+
+static u32 write_resp_hdr(u8 *out, u32 req_tag, u8 status, u8 item_cnt,
+                          u16 sess_id, u16 page_seq, u32 epoch_id,
+                          u32 scan_end_seq, u16 snap_rem) {
+    mc_wr_le32(out + 0u,  req_tag);
+    out[4] = RESP_MCSP_PAGE;
+    out[5] = MCSP_PROTO_VER;
+    out[6] = status;
+    out[7] = item_cnt;
+    mc_wr_le16(out + 8u,  sess_id);
+    mc_wr_le16(out + 10u, page_seq);
+    mc_wr_le32(out + 12u, epoch_id);
+    mc_wr_le32(out + 16u, scan_end_seq);
+    mc_wr_le16(out + 20u, snap_rem);
+    return 22u;
+}
+
+u32 mc_spool_handle_req_plain(SpoolServer *srv, const u8 client_pub32[32],
+                              const u8 *plain, u32 dec_len,
+                              u32 now_ts, u8 now_clock_qual, u32 now_ms,
+                              u8 *out_plain, u32 out_cap) {
+    if (!srv || !client_pub32 || !plain || !out_plain || out_cap < MCSP_PLAIN_MAX) return 0u;
+    if (dec_len < 6u) return 0u;
+
+    /* Handle MCSP_PAGE_ACK (0x0C) */
+    if (plain[4] == REQ_TYPE_MCSP_ACK) {
+        McspPageAck ack;
+        if (!mc_mcsp_decode_ack(plain, dec_len, &ack)) {
+            srv->stat_rejected++;
+            return 0u;
+        }
+        SpoolSession *s = spool_get_session(srv, client_pub32, ack.sess_id, now_ms, 0u);
+        if (!s || s->last_page_seq != ack.page_seq) {
+            /* Stale ACK from old session or mismatched page_seq: ignore cleanly */
+            return 0u;
+        }
+        if (ack.flags & MCSP_ACK_FLAG_DONE) {
+            s->used = 0u;
+        } else if (ack.flags & MCSP_ACK_FLAG_PAUSED) {
+            s->last_frag_seq = 0u;
+        }
+        return 0u; /* ACK does not require a reply frame */
+    }
+
+    if (plain[4] != REQ_TYPE_MCSP_PAGE) return 0u;
+
+    McspReqPage req;
+    if (!mc_mcsp_decode_req(plain, dec_len, &req)) {
+        srv->stat_rejected++;
+        u32 tag = mc_rd_le32(plain);
+        return write_resp_hdr(out_plain, tag, MCSP_STATUS_BAD_REQ, 0u,
+                              0u, 0u, srv->epoch_id, 0u, 0u);
+    }
+
+    if (!srv->partition_valid || !srv->enabled) {
+        return write_resp_hdr(out_plain, req.req_tag, MCSP_STATUS_BUSY, 0u,
+                              req.sess_id, req.page_seq, srv->epoch_id, req.after_seq, 0u);
+    }
+
+    /* Check epoch mismatch (epoch_id == 0 means client initializes to current epoch) */
+    if (req.epoch_id != 0u && req.epoch_id != srv->epoch_id) {
+        return write_resp_hdr(out_plain, req.req_tag, MCSP_STATUS_STALE_EPOCH, 0u,
+                              req.sess_id, req.page_seq, srv->epoch_id, 0u, 0u);
+    }
+
+    /* Compute independent HISTORY_GAP bit across every selected zone */
+    u8 gap_bit = 0u;
+    if ((req.flags & MCSP_FLAG_ZONE_DM) && req.after_seq < srv->zones[SPOOL_ZONE_DM].max_evicted_seq) {
+        gap_bit = MCSP_STATUS_HISTORY_GAP;
+    }
+    if ((req.flags & MCSP_FLAG_ZONE_GRP) && req.after_seq < srv->zones[SPOOL_ZONE_GRP].max_evicted_seq) {
+        gap_bit = MCSP_STATUS_HISTORY_GAP;
+    }
+
+    /* RESUME_FRAG requires an existing live session (rejects cleanly after spooler reboot!) */
+    SpoolSession *sess = spool_get_session(srv, client_pub32, req.sess_id, now_ms,
+                                           (req.flags & MCSP_FLAG_RESUME_FRAG) ? 0u : 1u);
+    if (!sess) {
+        return write_resp_hdr(out_plain, req.req_tag,
+                              (u8)(MCSP_STATUS_STALE_EPOCH | gap_bit), 0u,
+                              req.sess_id, req.page_seq, srv->epoch_id, req.after_seq, 0u);
+    }
+
+    u32 snap_head = sess->snapshot_head_seq;
+    u8 dm_tag = client_pub32[0];
+
+    /* 1. Resume fragment continuation */
+    if (req.flags & MCSP_FLAG_RESUME_FRAG) {
+        if (sess->last_frag_seq == 0u) {
+            return write_resp_hdr(out_plain, req.req_tag,
+                                  (u8)(MCSP_STATUS_BAD_REQ | gap_bit), 0u,
+                                  req.sess_id, req.page_seq, srv->epoch_id, req.after_seq, 0u);
+        }
+        SpoolFlashHdr fh;
+        u8 fpay[MC_MAX_PACKET_PAYLOAD];
+        u32 unc = 0u;
+        if (!spool_find_next_record(srv, &req, dm_tag, sess->last_frag_seq - 1u,
+                                    sess->last_frag_seq, now_ts, now_clock_qual,
+                                    &fh, fpay, &unc) ||
+            fh.seq_id != sess->last_frag_seq || req.frag_want >= fh.payload_len) {
+            sess->last_frag_seq = 0u;
+            return write_resp_hdr(out_plain, req.req_tag,
+                                  (u8)(MCSP_STATUS_STALE_EPOCH | MCSP_STATUS_HISTORY_GAP), 0u,
+                                  req.sess_id, req.page_seq, srv->epoch_id, req.after_seq, 0u);
+        }
+        u32 rem = (u32)fh.payload_len - (u32)req.frag_want;
+        if (rem > MCSP_FRAG_CHUNK_MAX) rem = MCSP_FRAG_CHUNK_MAX;
+        u32 is_final = ((u32)req.frag_want + rem >= (u32)fh.payload_len) ? 1u : 0u;
+        u32 scan_end = is_final ? fh.seq_id : req.after_seq;
+        u32 snap_rem = (snap_head > scan_end) ? (snap_head - scan_end) : 0u;
+        if (snap_rem > 0xFFFFu) snap_rem = 0xFFFFu;
+
+        u32 pos = write_resp_hdr(out_plain, req.req_tag,
+                                 (u8)(MCSP_STATUS_FRAG_DATA | gap_bit), 1u,
+                                 req.sess_id, req.page_seq, srv->epoch_id,
+                                 scan_end, (u16)snap_rem);
+        mc_wr_le32(out_plain + pos, fh.seq_id);
+        out_plain[pos + 4u] = fh.ptype;
+        out_plain[pos + 5u] = fh.payload_len;
+        out_plain[pos + 6u] = (u8)req.frag_want;
+        out_plain[pos + 7u] = (u8)rem;
+        memcpy(out_plain + pos + 8u, fpay + req.frag_want, rem);
+        if (is_final) {
+            /* Keep sess->last_frag_seq intact until the next non-RESUME request or ACK
+             * so that a dropped final fragment can be retried idempotently! */
+            srv->stat_served++;
+        }
+        sess->last_page_seq = req.page_seq;
+        sess->last_scan_end_seq = scan_end;
+        return pos + 8u + rem;
+    }
+
+    /* 2. Normal page scan within (after_seq .. snap_head] */
+    u32 pos = 22u;
+    u32 item_cnt = 0u;
+    u32 cur_seq = req.after_seq;
+    u32 scan_end = req.after_seq;
+    u32 unc_blocked = 0u;
+
+    while (item_cnt < 3u && item_cnt < req.max_items && cur_seq < snap_head) {
+        SpoolFlashHdr h;
+        u8 pay[MC_MAX_PACKET_PAYLOAD];
+        if (!spool_find_next_record(srv, &req, dm_tag, cur_seq, snap_head,
+                                    now_ts, now_clock_qual, &h, pay, &unc_blocked)) {
+            if (unc_blocked == 0u) {
+                /* No more matching records up to snap_head */
+                scan_end = snap_head;
+            }
+            break;
+        }
+
+        if (h.payload_len > MCSP_UNFRAG_RAW_MAX) {
+            if (item_cnt > 0u) {
+                /* Already packed whole item(s); deliver long record on next page */
+                break;
+            }
+            /* Emit Fragment 1 (offset 0, 146B) */
+            u32 chunk = MCSP_FRAG_CHUNK_MAX;
+            if (chunk > h.payload_len) chunk = h.payload_len;
+            u32 snap_rem = (snap_head > req.after_seq) ? (snap_head - req.after_seq) : 0u;
+            if (snap_rem > 0xFFFFu) snap_rem = 0xFFFFu;
+
+            pos = write_resp_hdr(out_plain, req.req_tag,
+                                 (u8)(MCSP_STATUS_FRAG_DATA | gap_bit), 1u,
+                                 req.sess_id, req.page_seq, srv->epoch_id,
+                                 req.after_seq, (u16)snap_rem);
+            mc_wr_le32(out_plain + pos, h.seq_id);
+            out_plain[pos + 4u] = h.ptype;
+            out_plain[pos + 5u] = h.payload_len;
+            out_plain[pos + 6u] = 0u;
+            out_plain[pos + 7u] = (u8)chunk;
+            memcpy(out_plain + pos + 8u, pay, chunk);
+            sess->last_frag_seq = h.seq_id;
+            sess->last_page_seq = req.page_seq;
+            sess->last_after_seq = req.after_seq;
+            return pos + 8u + chunk;
+        }
+
+        if (pos + 6u + h.payload_len > MCSP_PLAIN_MAX) {
+            break;
+        }
+        mc_wr_le32(out_plain + pos, h.seq_id);
+        out_plain[pos + 4u] = h.ptype;
+        out_plain[pos + 5u] = h.payload_len;
+        memcpy(out_plain + pos + 6u, pay, h.payload_len);
+        pos += 6u + h.payload_len;
+        item_cnt++;
+        cur_seq = h.seq_id;
+        scan_end = h.seq_id;
+        srv->stat_served++;
+    }
+
+    if (item_cnt == 0u && unc_blocked != 0u) {
+        /* Strict TTL temporarily hides a record whose clock cannot be verified yet */
+        u32 snap_rem = (snap_head > req.after_seq) ? (snap_head - req.after_seq) : 0u;
+        if (snap_rem > 0xFFFFu) snap_rem = 0xFFFFu;
+        sess->last_page_seq = req.page_seq;
+        return write_resp_hdr(out_plain, req.req_tag,
+                              (u8)(MCSP_STATUS_BUSY | gap_bit), 0u,
+                              req.sess_id, req.page_seq, srv->epoch_id,
+                              req.after_seq, (u16)snap_rem);
+    }
+
+    u8 st = (item_cnt > 0u) ? MCSP_STATUS_OK_DATA : MCSP_STATUS_EMPTY;
+    u32 snap_rem = (snap_head > scan_end) ? (snap_head - scan_end) : 0u;
+    if (snap_rem > 0xFFFFu) snap_rem = 0xFFFFu;
+    write_resp_hdr(out_plain, req.req_tag, (u8)(st | gap_bit), (u8)item_cnt,
+                   req.sess_id, req.page_seq, srv->epoch_id,
+                   scan_end, (u16)snap_rem);
+    sess->last_page_seq = req.page_seq;
+    sess->last_after_seq = req.after_seq;
+    sess->last_scan_end_seq = scan_end;
+    sess->last_frag_seq = 0u;
+    return pos;
+}
+
+/* ============================================================================
+ * 5. Repeater RX Hook (Read-Only spooler_acl) & CLI
+ * ============================================================================ */
+u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {
+    if (!node || !pkt || !out_reply_pkt) return 0u;
+    if (!g_spool_server.enabled) return 0u;
+    u32 plen = pkt->payload_len;
+    if (plen < 20u || plen > MC_MAX_PACKET_PAYLOAD) return 0u;
+    if (pkt->payload[0] != node->pub_key[0]) return 0u;
+
+    u8 src_hash = pkt->payload[1];
+    u8 secret[32];
+    u8 plain[MC_MAX_PACKET_PAYLOAD];
+
+    for (u32 idx = mc_spool_acl_find(&g_spool_server, src_hash, 0u);
+         idx < MCSP_ACL_MAX;
+         idx = mc_spool_acl_find(&g_spool_server, src_hash, idx + 1u)) {
+        const u8 *cand = g_spool_server.acl[idx].pub32;
+        if (!mc_ed25519_key_exchange(node->prv_key, cand, secret)) continue;
+        i32 dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
+        if (dec_len < 6) continue;
+        if (plain[4] != REQ_TYPE_MCSP_PAGE && plain[4] != REQ_TYPE_MCSP_ACK) {
+            /* Do NOT swallow non-MCSP requests; let admin ACL handle them if eligible */
+            return 0u;
+        }
+        u8 reply_plain[MCSP_PLAIN_MAX];
+        u8 cq = (node->rtc_sec >= 1700000000u) ? 2u : 0u;
+        u32 now_ts = (cq >= 2u) ? node->rtc_sec : mc_udiv32(node->uptime_ms, 1000u);
+        u32 rlen = mc_spool_handle_req_plain(&g_spool_server, cand, plain, (u32)dec_len,
+                                             now_ts, cq, node->uptime_ms,
+                                             reply_plain, sizeof(reply_plain));
+        if (rlen == 0u) {
+            out_reply_pkt->payload_len = 0u;
+            return 1u;
+        }
+        /* Strictly 1-hop MC_ROUTE_DIRECT response (never auto-fallback to FLOOD!) */
+        memset(out_reply_pkt, 0, PKT_OFF_PATH);
+        out_reply_pkt->header = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+        out_reply_pkt->path_len = 0u;
+        out_reply_pkt->payload[0] = cand[0];
+        out_reply_pkt->payload[1] = node->pub_key[0];
+        u32 elen = mc_encrypt_then_mac(secret, &out_reply_pkt->payload[2], reply_plain, rlen);
+        out_reply_pkt->payload_len = (u16)(elen + 2u);
+        return 1u;
+    }
+    return 0u;
+}
+
+static u32 parse_hex_pub32(const u8 *s, u32 len, u8 out32[32]) {
+    if (len < 64u) return 0u;
+    for (u32 i = 0u; i < 32u; i++) {
+        u8 hi = s[i * 2u], lo = s[i * 2u + 1u];
+        u8 hv, lv;
+        if (hi >= '0' && hi <= '9') hv = (u8)(hi - '0');
+        else if (hi >= 'a' && hi <= 'f') hv = (u8)(hi - 'a' + 10u);
+        else if (hi >= 'A' && hi <= 'F') hv = (u8)(hi - 'A' + 10u);
+        else return 0u;
+        if (lo >= '0' && lo <= '9') lv = (u8)(lo - '0');
+        else if (lo >= 'a' && lo <= 'f') lv = (u8)(lo - 'a' + 10u);
+        else if (lo >= 'A' && lo <= 'F') lv = (u8)(lo - 'A' + 10u);
+        else return 0u;
+        out32[i] = (u8)((hv << 4) | lv);
+    }
+    return 1u;
+}
+
+u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) {
+    (void)node;
+    if (!cmd || !resp || cap == 0u) return 0u;
+    u32 pos = 0u;
+    u32 pfx;
+
+    if (mc_str_eq(cmd, cmd_len, "get spooler")) {
+        mc_buf_puts(resp, cap, &pos, g_spool_server.enabled ? "> on" : "> off");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "set spooler on")) {
+        if (!g_spool_server.partition_valid) {
+            mc_buf_puts(resp, cap, &pos,
+                        g_spool_server.needs_format ? "ERR: run 'spooler format' first"
+                                                    : "ERR: no verified flash partition");
+            return pos;
+        }
+        g_spool_server.enabled = 1u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "spooler format")) {
+        mc_buf_puts(resp, cap, &pos,
+                    mc_spool_server_format(&g_spool_server) ? "OK" : "ERR: no safe partition");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "set spooler off")) {
+        g_spool_server.enabled = 0u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "spooler stats")) {
+        mc_buf_puts(resp, cap, &pos, "> en=");
+        mc_buf_put_u32(resp, cap, &pos, g_spool_server.enabled);
+        mc_buf_puts(resp, cap, &pos, " ep=");
+        mc_buf_put_u32(resp, cap, &pos, g_spool_server.epoch_id);
+        mc_buf_puts(resp, cap, &pos, " dm=");
+        mc_buf_put_u32(resp, cap, &pos, g_spool_server.zones[SPOOL_ZONE_DM].live_count);
+        mc_buf_puts(resp, cap, &pos, " grp=");
+        mc_buf_put_u32(resp, cap, &pos, g_spool_server.zones[SPOOL_ZONE_GRP].live_count);
+        mc_buf_puts(resp, cap, &pos, " srv=");
+        mc_buf_put_u32(resp, cap, &pos, g_spool_server.stat_served);
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "spooler clear")) {
+        mc_spool_server_clear(&g_spool_server, g_spool_server.epoch_id + 1u);
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "spooler acl add ")) != 0u) {
+        u8 pub32[32];
+        if (!parse_hex_pub32(cmd + pfx, cmd_len - pfx, pub32)) {
+            mc_buf_puts(resp, cap, &pos, "ERR: need 64 hex chars");
+            return pos;
+        }
+        mc_buf_puts(resp, cap, &pos, mc_spool_acl_add(&g_spool_server, pub32) ? "OK" : "ERR: full");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "spooler acl del ")) != 0u) {
+        u8 pub32[32];
+        if (!parse_hex_pub32(cmd + pfx, cmd_len - pfx, pub32)) {
+            mc_buf_puts(resp, cap, &pos, "ERR: need 64 hex chars");
+            return pos;
+        }
+        mc_buf_puts(resp, cap, &pos, mc_spool_acl_del(&g_spool_server, pub32) ? "OK" : "ERR: not found");
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "spooler ttl ")) != 0u) {
+        u32 hrs = 0u;
+        const u8 *s = cmd + pfx;
+        u32 n = cmd_len - pfx;
+        if (n == 0u) { mc_buf_puts(resp, cap, &pos, "ERR"); return pos; }
+        for (u32 i = 0u; i < n; i++) {
+            if (s[i] < '0' || s[i] > '9') { mc_buf_puts(resp, cap, &pos, "ERR"); return pos; }
+            hrs = hrs * 10u + (u32)(s[i] - '0');
+        }
+        g_spool_server.ttl_secs = hrs * 3600u;
+        mc_buf_puts(resp, cap, &pos, "OK");
+        return pos;
+    }
+    return 0u;
+}
+
+/* ============================================================================
+ * 6. Client Engine: DeliveredRing, recent_tags[8], Reassembly, Deferred, Rollback
+ * ============================================================================ */
+void mc_mcsp_client_init(McspClient *cli) {
+    if (!cli) return;
+    memset(cli, 0, sizeof(*cli));
+}
+
+void mc_mcsp_client_note_delivered_pkt(McspClient *cli, const u8 pkt_hash8[8], u32 spool_seq) {
+    if (!cli || !pkt_hash8) return;
+    u32 pos = cli->deliv_pkt_pos & (SPOOL_DELIV_PKT_CAP - 1u);
+    cli->deliv_pkt_pos++;
+    cli->deliv_pkts[pos].used = 1u;
+    memcpy(cli->deliv_pkts[pos].pkt_hash8, pkt_hash8, 8u);
+    cli->deliv_pkts[pos].spool_seq = spool_seq;
+}
+
+u32 mc_mcsp_client_is_delivered_pkt(const McspClient *cli, const u8 pkt_hash8[8]) {
+    if (!cli || !pkt_hash8) return 0u;
+    for (u32 i = 0u; i < SPOOL_DELIV_PKT_CAP; i++) {
+        if (cli->deliv_pkts[i].used &&
+            memcmp(cli->deliv_pkts[i].pkt_hash8, pkt_hash8, 8u) == 0) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+void mc_mcsp_client_note_delivered_dm(McspClient *cli, const u8 sender_pub6[6],
+                                      u8 txt_type, u32 sender_ts,
+                                      const u8 *text, u32 text_len, u32 spool_seq) {
+    if (!cli || !sender_pub6) return;
+    u32 pos = cli->deliv_dm_pos & (SPOOL_DELIV_DM_CAP - 1u);
+    cli->deliv_dm_pos++;
+    McspDelivDm *d = &cli->deliv_dms[pos];
+    d->used       = 1u;
+    d->txt_type   = txt_type;
+    memcpy(d->sender_pub6, sender_pub6, 6u);
+    d->sender_ts  = sender_ts;
+    d->text_hash4 = dm_text_hash4(text, text_len);
+    d->spool_seq  = spool_seq;
+}
+
+u32 mc_mcsp_client_is_delivered_dm(const McspClient *cli, const u8 sender_pub6[6],
+                                   u8 txt_type, u32 sender_ts,
+                                   const u8 *text, u32 text_len) {
+    if (!cli || !sender_pub6) return 0u;
+    u32 th = dm_text_hash4(text, text_len);
+    for (u32 i = 0u; i < SPOOL_DELIV_DM_CAP; i++) {
+        const McspDelivDm *d = &cli->deliv_dms[i];
+        if (d->used && d->txt_type == txt_type && d->sender_ts == sender_ts &&
+            d->text_hash4 == th && memcmp(d->sender_pub6, sender_pub6, 6u) == 0) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+void mc_mcsp_client_on_evicted(McspClient *cli, u32 spool_seq, const u8 pkt_hash8[8]) {
+    if (!cli) return;
+    if (pkt_hash8) {
+        for (u32 i = 0u; i < SPOOL_DELIV_PKT_CAP; i++) {
+            if (cli->deliv_pkts[i].used &&
+                memcmp(cli->deliv_pkts[i].pkt_hash8, pkt_hash8, 8u) == 0) {
+                cli->deliv_pkts[i].used = 0u;
+            }
+        }
+    }
+    if (spool_seq != 0u) {
+        for (u32 i = 0u; i < SPOOL_DELIV_DM_CAP; i++) {
+            if (cli->deliv_dms[i].used && cli->deliv_dms[i].spool_seq == spool_seq) {
+                cli->deliv_dms[i].used = 0u;
+            }
+        }
+        /* Roll back RAM cursor so evicted archived item will be re-requested cleanly */
+        for (u32 c = 0u; c < SPOOL_CURSOR_SLOTS; c++) {
+            McspCursorSlot *cs = &cli->cursors[c];
+            if (cs->used && cs->cursor_ram >= spool_seq) {
+                cs->cursor_ram = spool_seq - 1u;
+            }
+        }
+    }
+}
+
+void mc_mcsp_client_on_drained(McspClient *cli, u32 spool_seq) {
+    if (!cli || spool_seq == 0u) return;
+    for (u32 c = 0u; c < SPOOL_CURSOR_SLOTS; c++) {
+        McspCursorSlot *cs = &cli->cursors[c];
+        if (cs->used && spool_seq <= cs->cursor_ram && spool_seq > cs->cursor_flash) {
+            cs->cursor_flash = spool_seq;
+        }
+    }
+}
+
+McspCursorSlot *mc_mcsp_client_get_cursor(McspClient *cli, const u8 peer_pub32[32],
+                                          u32 epoch_id, u8 zone_mask, u8 sub_ver, u32 create) {
+    if (!cli || !peer_pub32) return NULL;
+    McspCursorSlot *free_slot = NULL;
+    for (u32 i = 0u; i < SPOOL_CURSOR_SLOTS; i++) {
+        McspCursorSlot *c = &cli->cursors[i];
+        if (c->used && c->epoch_id == epoch_id && c->zone_mask == zone_mask &&
+            c->sub_ver == sub_ver && memcmp(c->spooler_pub32, peer_pub32, 32u) == 0) {
+            return c;
+        }
+        if (!c->used && !free_slot) free_slot = c;
+    }
+    if (!create) return NULL;
+    if (!free_slot) free_slot = &cli->cursors[0];
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->used = 1u;
+    memcpy(free_slot->spooler_pub32, peer_pub32, 32u);
+    free_slot->epoch_id  = epoch_id;
+    free_slot->zone_mask = zone_mask;
+    free_slot->sub_ver   = sub_ver;
+    return free_slot;
+}
+
+static void record_recent_tag(McspClient *cli, u32 tag, u8 peer_pub0) {
+    u32 p = cli->recent_tag_pos & (SPOOL_RECENT_TAGS - 1u);
+    cli->recent_tag_pos++;
+    cli->recent_tags[p] = tag;
+    cli->recent_peer_pub0[p] = peer_pub0;
+}
+
+u32 mc_mcsp_client_start_session(McspClient *cli, const u8 peer_pub32[32],
+                                 u8 zone_mask, u8 sub_ver,
+                                 const u8 *ch_hashes, u8 ch_cnt, u16 sess_id) {
+    if (!cli || !peer_pub32 || ch_cnt > MCSP_MAX_CHANNELS) return 0u;
+    cli->active = 1u;
+    cli->paused_queue = 0u;
+    cli->history_gap_seen = 0u;
+    memcpy(cli->peer_pub32, peer_pub32, 32u);
+    cli->zone_mask = zone_mask;
+    cli->sub_ver   = sub_ver;
+    cli->ch_cnt    = ch_cnt;
+    if (ch_cnt > 0u && ch_hashes) memcpy(cli->ch_hashes, ch_hashes, ch_cnt);
+    cli->sess_id   = sess_id;
+    cli->page_seq  = 0u;
+    cli->frag.valid = 0u;
+
+    /* Find existing cursor for this (peer, zone_mask, sub_ver) if any */
+    cli->active_epoch_id = 0u;
+    for (u32 i = 0u; i < SPOOL_CURSOR_SLOTS; i++) {
+        McspCursorSlot *c = &cli->cursors[i];
+        if (c->used && c->zone_mask == zone_mask && c->sub_ver == sub_ver &&
+            memcmp(c->spooler_pub32, peer_pub32, 32u) == 0) {
+            cli->active_epoch_id = c->epoch_id;
+            break;
+        }
+    }
+    return 1u;
+}
+
+u32 mc_mcsp_client_build_next_req(McspClient *cli, u32 new_req_tag,
+                                  u32 free_msgq_slots, u32 is_retry,
+                                  u8 *out_plain, u32 cap) {
+    if (!cli || !cli->active || !out_plain) return 0u;
+    if (free_msgq_slots <= MCSP_LIVE_RESERVE) {
+        cli->paused_queue = 1u;
+        return 0u;
+    }
+    u32 max_items = free_msgq_slots - MCSP_LIVE_RESERVE;
+    if (max_items > (COMP_MSGQ_SLOTS - MCSP_LIVE_RESERVE)) {
+        max_items = COMP_MSGQ_SLOTS - MCSP_LIVE_RESERVE;
+    }
+
+    if (!is_retry || cli->page_seq == 0u) {
+        cli->page_seq++;
+    }
+    cli->active_req_tag = new_req_tag;
+    record_recent_tag(cli, new_req_tag, cli->peer_pub32[0]);
+
+    u32 after_seq = 0u;
+    if (cli->active_epoch_id != 0u) {
+        McspCursorSlot *c = mc_mcsp_client_get_cursor(cli, cli->peer_pub32,
+                                                      cli->active_epoch_id,
+                                                      cli->zone_mask, cli->sub_ver, 0u);
+        if (c) after_seq = c->cursor_ram;
+    }
+
+    McspReqPage req;
+    memset(&req, 0, sizeof(req));
+    req.req_tag   = new_req_tag;
+    req.op        = REQ_TYPE_MCSP_PAGE;
+    req.ver       = MCSP_PROTO_VER;
+    req.flags     = cli->zone_mask;
+    req.max_items = (u8)max_items;
+    req.sess_id   = cli->sess_id;
+    req.page_seq  = cli->page_seq;
+    req.epoch_id  = cli->active_epoch_id;
+    req.after_seq = after_seq;
+    req.sub_ver   = cli->sub_ver;
+    req.ch_cnt    = cli->ch_cnt;
+    if (cli->ch_cnt > 0u) memcpy(req.ch_hashes, cli->ch_hashes, cli->ch_cnt);
+    if (cli->frag.valid) {
+        req.flags |= MCSP_FLAG_RESUME_FRAG;
+        req.frag_want = cli->frag.have_len;
+    }
+    return mc_mcsp_encode_req(&req, out_plain, cap);
+}
+
+u32 mc_mcsp_client_is_mcsp_resp(McspClient *cli, const u8 peer_pub32[32],
+                                const u8 *plain, u32 dec_len) {
+    if (!cli || !peer_pub32 || !plain || dec_len < 6u) return 0u;
+    if (plain[4] != RESP_MCSP_PAGE) return 0u;
+    u32 tag = mc_rd_le32(plain);
+    for (u32 i = 0u; i < SPOOL_RECENT_TAGS; i++) {
+        if (cli->recent_tags[i] == tag && cli->recent_peer_pub0[i] == peer_pub32[0]) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+static u32 store_deferred(McspClient *cli, u32 epoch_id, u32 rec_seq,
+                          u8 ptype, const u8 *raw, u8 raw_len, u8 reason, u32 now_ms) {
+    for (u32 i = 0u; i < SPOOL_DEFERRED_MAX; i++) {
+        if (cli->deferred[i].used && cli->deferred[i].rec_seq == rec_seq &&
+            cli->deferred[i].epoch_id == epoch_id) {
+            return 1u;
+        }
+    }
+    for (u32 i = 0u; i < SPOOL_DEFERRED_MAX; i++) {
+        if (!cli->deferred[i].used) {
+            McspDeferredRec *d = &cli->deferred[i];
+            d->used      = 1u;
+            d->ptype     = ptype;
+            d->raw_len   = raw_len;
+            d->reason    = reason;
+            d->rec_seq   = rec_seq;
+            d->epoch_id  = epoch_id;
+            d->stored_ms = now_ms;
+            memcpy(d->raw, raw, raw_len);
+            return 1u;
+        }
+    }
+    return 0u; /* Deferred buffer full -> caller MUST hold cursor before rec_seq! */
+}
+
+u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
+                               const u8 peer_pub32[32],
+                               const u8 *plain, u32 dec_len, u32 now_ms) {
+    if (!cli || !peer_pub32 || !plain) return 0u;
+    if (!mc_mcsp_client_is_mcsp_resp(cli, peer_pub32, plain, dec_len)) return 0u;
+
+    /* Consume late/stale response silently so it NEVER leaks into STATUS/LOGIN */
+    McspRespHdr hdr;
+    if (!mc_mcsp_decode_resp_hdr(plain, dec_len, &hdr)) return 1u;
+    if (!cli->active || hdr.req_tag != cli->active_req_tag ||
+        hdr.sess_id != cli->sess_id || hdr.page_seq != cli->page_seq ||
+        memcmp(peer_pub32, cli->peer_pub32, 32u) != 0) {
+        return 1u; /* Consumed & ignored as stale! */
+    }
+
+    cli->last_status = hdr.status;
+    if (hdr.status & MCSP_STATUS_HISTORY_GAP) cli->history_gap_seen = 1u;
+    u8 st = hdr.status & MCSP_STATUS_TYPE_MASK;
+
+    if (st == MCSP_STATUS_STALE_EPOCH) {
+        /* Drop partial fragment & switch to new epoch cursor starting at 0 */
+        cli->frag.valid = 0u;
+        cli->active_epoch_id = hdr.epoch_id;
+        mc_mcsp_client_get_cursor(cli, peer_pub32, hdr.epoch_id, cli->zone_mask, cli->sub_ver, 1u);
+        return 1u;
+    }
+    if (st == MCSP_STATUS_BUSY || st == MCSP_STATUS_BAD_REQ || st == MCSP_STATUS_FORBIDDEN) {
+        if (st == MCSP_STATUS_BAD_REQ) cli->frag.valid = 0u;
+        return 1u;
+    }
+
+    cli->active_epoch_id = hdr.epoch_id;
+    McspCursorSlot *cur = mc_mcsp_client_get_cursor(cli, peer_pub32, hdr.epoch_id,
+                                                    cli->zone_mask, cli->sub_ver, 1u);
+    if (!cur) return 1u;
+
+    if (st == MCSP_STATUS_EMPTY) {
+        if (hdr.scan_end_seq > cur->cursor_ram) cur->cursor_ram = hdr.scan_end_seq;
+        if (hdr.snap_rem == 0u) cli->active = 0u;
+        return 1u;
+    }
+
+    /* Re-check free msgq slots upon arrival (queue may have filled while in flight!) */
+    if (st == MCSP_STATUS_FRAG_DATA) {
+        if (hdr.item_cnt != 1u || dec_len < 30u) return 1u;
+        u32 rec_seq   = mc_rd_le32(plain + 22u);
+        u8  ptype     = plain[26];
+        u8  total_len = plain[27];
+        u8  frag_off  = plain[28];
+        u8  frag_len  = plain[29];
+        if (total_len == 0u || total_len > MC_MAX_PACKET_PAYLOAD ||
+            frag_len == 0u || (u32)frag_off + (u32)frag_len > (u32)total_len ||
+            30u + (u32)frag_len > dec_len) {
+            cli->frag.valid = 0u;
+            return 1u;
+        }
+        if (frag_off == 0u) {
+            cli->frag.valid     = 1u;
+            cli->frag.epoch_id  = hdr.epoch_id;
+            cli->frag.sess_id   = hdr.sess_id;
+            cli->frag.rec_seq   = rec_seq;
+            cli->frag.ptype     = ptype;
+            cli->frag.total_len = total_len;
+            cli->frag.have_len  = frag_len;
+            memcpy(cli->frag.buf, plain + 30u, frag_len);
+        } else {
+            if (!cli->frag.valid || cli->frag.epoch_id != hdr.epoch_id ||
+                cli->frag.sess_id != hdr.sess_id || cli->frag.rec_seq != rec_seq ||
+                cli->frag.ptype != ptype || cli->frag.total_len != total_len ||
+                cli->frag.have_len != frag_off) {
+                cli->frag.valid = 0u;
+                return 1u;
+            }
+            memcpy(cli->frag.buf + frag_off, plain + 30u, frag_len);
+            cli->frag.have_len = (u8)(frag_off + frag_len);
+        }
+
+        if (cli->frag.have_len == cli->frag.total_len) {
+            u32 rc = mc_companion_ingest_archived
+                ? mc_companion_ingest_archived(node, rec_seq, ptype, cli->frag.buf, total_len)
+                : MCSP_INGEST_ACCEPTED;
+            if (rc == MCSP_INGEST_QUEUE_FULL) {
+                cli->paused_queue = 1u;
+                cli->frag.valid = 0u;
+                return 1u; /* Do NOT advance cursor! */
+            }
+            if (rc == MCSP_INGEST_NO_KEY) {
+                if (!store_deferred(cli, hdr.epoch_id, rec_seq, ptype,
+                                    cli->frag.buf, total_len, MCSP_INGEST_NO_KEY, now_ms)) {
+                    cli->frag.valid = 0u;
+                    return 1u; /* Hold cursor before rec_seq! */
+                }
+            }
+            cli->frag.valid = 0u;
+            if (hdr.scan_end_seq > cur->cursor_ram) cur->cursor_ram = hdr.scan_end_seq;
+            if (hdr.snap_rem == 0u) cli->active = 0u;
+        }
+        return 1u;
+    }
+
+    if (st == MCSP_STATUS_OK_DATA) {
+        u32 pos = 22u;
+        u32 last_ok_seq = cur->cursor_ram;
+        u32 halted = 0u;
+        for (u32 i = 0u; i < hdr.item_cnt; i++) {
+            if (pos + 6u > dec_len) { halted = 1u; break; }
+            u32 rec_seq = mc_rd_le32(plain + pos);
+            u8  ptype   = plain[pos + 4u];
+            u8  rlen    = plain[pos + 5u];
+            if (rlen == 0u || rlen > MCSP_UNFRAG_RAW_MAX || pos + 6u + rlen > dec_len) {
+                halted = 1u;
+                break;
+            }
+            const u8 *raw = plain + pos + 6u;
+            pos += 6u + rlen;
+
+            u32 rc = mc_companion_ingest_archived
+                ? mc_companion_ingest_archived(node, rec_seq, ptype, raw, rlen)
+                : MCSP_INGEST_ACCEPTED;
+            if (rc == MCSP_INGEST_QUEUE_FULL) {
+                cli->paused_queue = 1u;
+                halted = 1u;
+                break;
+            }
+            if (rc == MCSP_INGEST_NO_KEY) {
+                if (!store_deferred(cli, hdr.epoch_id, rec_seq, ptype,
+                                    raw, rlen, MCSP_INGEST_NO_KEY, now_ms)) {
+                    halted = 1u;
+                    break;
+                }
+            }
+            last_ok_seq = rec_seq;
+        }
+        if (!halted) {
+            if (hdr.scan_end_seq > cur->cursor_ram) cur->cursor_ram = hdr.scan_end_seq;
+            if (hdr.snap_rem == 0u) cli->active = 0u;
+        } else {
+            if (last_ok_seq > cur->cursor_ram) cur->cursor_ram = last_ok_seq;
+        }
+        return 1u;
+    }
+    return 1u;
+}
+
+u32 mc_mcsp_client_retry_deferred(McspClient *cli, NodeState *node) {
+    if (!cli || !mc_companion_ingest_archived) return 0u;
+    u32 delivered = 0u;
+    for (u32 i = 0u; i < SPOOL_DEFERRED_MAX; i++) {
+        McspDeferredRec *d = &cli->deferred[i];
+        if (!d->used) continue;
+        u32 rc = mc_companion_ingest_archived(node, d->rec_seq, d->ptype, d->raw, d->raw_len);
+        if (rc == MCSP_INGEST_ACCEPTED || rc == MCSP_INGEST_DUP ||
+            rc == MCSP_INGEST_IGNORED || rc == MCSP_INGEST_CORRUPT) {
+            d->used = 0u;
+            if (rc == MCSP_INGEST_ACCEPTED) delivered++;
+        }
+    }
+    return delivered;
+}

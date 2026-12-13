@@ -13,6 +13,9 @@
 #if defined(ARCH_XTENSA)
 #include "mc_ble_recovery.h"
 #endif
+#if !defined(ARCH_ARM)
+#include "mc_spooler.h"
+#endif
 
 /* ============================================================================
  * Constants & Cross-Module Declarations
@@ -158,6 +161,10 @@ extern u32  mc_ui_render(void *ui, const NodeState *node, u32 now_ms, u8 *fb);
 extern u32  g_esp_sim_flash_ptr;
 extern u32  g_esp_run_base;
 extern u32  g_esp_run_size;
+extern u32  g_esp_tgt_base;
+extern u32  g_esp_tgt_size;
+extern u32  g_esp_comp_base;
+extern u32  g_esp_comp_size;
 extern u32  g_esp_mc_base;
 extern u32  g_esp_ota_reboot_req;
 extern const FlashOps        g_esp_flash_ops;
@@ -226,6 +233,10 @@ extern const u8 g_board_cfg[];
 extern u32  g_esp_sim_flash_ptr;
 extern u32  g_esp_run_base;
 extern u32  g_esp_run_size;
+extern u32  g_esp_tgt_base;
+extern u32  g_esp_tgt_size;
+extern u32  g_esp_comp_base;
+extern u32  g_esp_comp_size;
 extern u32  g_esp_mc_base;
 extern u32  g_esp_ota_reboot_req;
 extern const FlashOps        g_esp_flash_ops;
@@ -1509,6 +1520,15 @@ static void rep_poll_radio_rx(u32 now_ms) {
     g_pkt.rssi = rssi;
     mc_rptr_log_rx(rep_tx_log_cb, &g_pkt, raw_len, rssi_dbm);
 
+#if !defined(ARCH_ARM)
+    /* MCSP v2.1: non-blocking O(1) RAM enqueue before ROUTE_DROP (0 Flash I/O in RX path) */
+    if (g_spool_server.enabled != 0u) {
+        u8 cq = (g_node_state.rtc_sec >= 1700000000u) ? 2u : 0u;
+        u32 ts = (cq >= 2u) ? g_node_state.rtc_sec : mc_udiv32(now_ms, 1000u);
+        mc_spool_enqueue_rx(&g_spool_server, &g_pkt, ts, cq);
+    }
+#endif
+
     /* PR #2670: check for downstream echo to cancel queued DIRECT/TRACE resend
      * BEFORE mc_mesh_route_rx() drops duplicates via seen/ack_dedup tables. */
     if (mc_txq_cancel_on_rx(&g_txq, &g_node_state, &g_pkt, rep_tx_log_cb) == 2u) {
@@ -1989,6 +2009,26 @@ static void rep_boot_init(void) {
 
 #else /* ARCH_RV32 or ARCH_XTENSA */
 
+static u32 rep_spool_fl_read(void *ctx, u32 addr, u8 *out, u32 len) {
+    const FlashOps *fl = (const FlashOps *)ctx;
+    return (fl->read(fl->ctx, addr, out, len) == MC_FL_OK) ? 1u : 0u;
+}
+
+static u32 rep_spool_fl_write(void *ctx, u32 addr, const u8 *data, u32 len) {
+    const FlashOps *fl = (const FlashOps *)ctx;
+    return (fl->write(fl->ctx, addr, data, len) == MC_FL_OK) ? 1u : 0u;
+}
+
+static u32 rep_spool_fl_erase(void *ctx, u32 addr) {
+    const FlashOps *fl = (const FlashOps *)ctx;
+#if defined(ARCH_RV32)
+    i32 (*er2)(void *, u32) = (i32 (*)(void *, u32))(void *)fl->erase;
+    return (er2(fl->ctx, addr) == MC_FL_OK) ? 1u : 0u;
+#else
+    return (fl->erase(fl->ctx, addr, SPOOL_SECTOR_SIZE) == MC_FL_OK) ? 1u : 0u;
+#endif
+}
+
 static void rep_boot_init(void) {
     memset(&g_node_state, 0, sizeof(g_node_state));
     g_node_state.advert_loc_policy = ADVERT_LOC_PREFS; /* meshcore-rs default */
@@ -2203,6 +2243,23 @@ static void rep_boot_init(void) {
         mc_fwstore_init(&g_esp_flash_ops, g_esp_run_base + g_esp_run_size - FWSHARE_SLOT_SIZE,
                         FWSHARE_SLOT_SIZE, 1u);
     }
+#if !defined(ARCH_ARM)
+    /* MCSP v2.1 safe upper-companion partition mount (strictly outside ota_0/ota_1/fwstore/meshcore;
+     * stays disabled by default until operator runs 'set spooler on'). */
+    {
+        mc_spool_server_init(&g_spool_server);
+        if (g_esp_sim_flash_ptr == 0u && g_esp_comp_base != 0u && g_esp_comp_size != 0u) {
+            SpoolFlashOps sp_ops = { rep_spool_fl_read, rep_spool_fl_write, rep_spool_fl_erase,
+                                     (void *)&g_esp_flash_ops };
+            mc_spool_esp_mount_safe(&g_spool_server, &sp_ops,
+                                    g_esp_comp_base, g_esp_comp_size,
+                                    g_esp_run_base, g_esp_run_size,
+                                    g_esp_tgt_base, g_esp_tgt_size,
+                                    g_esp_mc_base, 0x10000u,
+                                    1u, 1u);
+        }
+    }
+#endif
     mc_fwpull_init(now, 1u);
     {
 #if defined(ARCH_XTENSA)
@@ -2414,6 +2471,12 @@ void app_main(void) {
         }
         rep_poll_serial(now_ms);
         rep_apply_ble_req();
+#if !defined(ARCH_ARM)
+        /* MCSP v2.1: flush at most 1 queued RX record to NOR Flash per main-loop tick */
+        if (g_spool_server.pend_count != 0u) {
+            mc_spool_poll_flush(&g_spool_server);
+        }
+#endif
 
         /* Autonomous Mesh Firmware Puller (local Wi-Fi FwStore + LoRa 0x1C/0x1D) */
         if (mc_fwpull_poll(&g_node_state, g_ota_sess, now_ms, &g_reply_pkt) != 0u) {

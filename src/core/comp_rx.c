@@ -4,6 +4,21 @@
  * ============================================================================ */
 #include "mc_comp.h"
 #include "mc_alerts.h"
+#include "mc_spooler.h"
+
+extern void mc_spool_pkt_hash8(u8 ptype, const u8 *raw_payload, u32 raw_len, u8 out8[8]) __attribute__((weak));
+extern void mc_mcsp_client_note_delivered_pkt(McspClient *cli, const u8 pkt_hash8[8], u32 spool_seq) __attribute__((weak));
+extern u32  mc_mcsp_client_is_delivered_pkt(const McspClient *cli, const u8 pkt_hash8[8]) __attribute__((weak));
+extern void mc_mcsp_client_note_delivered_dm(McspClient *cli, const u8 sender_pub6[6],
+                                             u8 txt_type, u32 sender_ts,
+                                             const u8 *text, u32 text_len, u32 spool_seq) __attribute__((weak));
+extern u32  mc_mcsp_client_is_delivered_dm(const McspClient *cli, const u8 sender_pub6[6],
+                                           u8 txt_type, u32 sender_ts,
+                                           const u8 *text, u32 text_len) __attribute__((weak));
+extern u32  mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
+                                       const u8 peer_pub32[32],
+                                       const u8 *plain, u32 dec_len, u32 now_ms) __attribute__((weak));
+extern McspClient g_mcsp_client __attribute__((weak));
 
 typedef struct {
     u8           secret32[32];
@@ -217,7 +232,14 @@ static u32 handle_rx_ack(NodeState *node, const Packet *pkt, u32 ack_crc,
     return plen;
 }
 
-static u32 handle_resp_data(const RxPeerCtx *rc, const u8 *data, u32 dlen, u8 *out_push) {
+static u32 handle_resp_data(NodeState *node, const RxPeerCtx *rc, const u8 *data, u32 dlen, u8 *out_push) {
+    McspClient *mcli = (McspClient *)mc_weak_ptr(&g_mcsp_client);
+    if (dlen >= 6u && mcli && mc_mcsp_client_handle_resp) {
+        if (mc_mcsp_client_handle_resp(mcli, node, rc->peer_pub32,
+                                       data, dlen, node ? node->uptime_ms : 0u)) {
+            return 0u; /* Consumed (or dropped as stale MCSP) before LOGIN/STATUS */
+        }
+    }
     if (!out_push || dlen < 4u) return 0u;
     u32 tag4 = mc_rd_le32(data);
     u32 pfx4 = mc_rd_le32(rc->peer_pub32);
@@ -379,6 +401,14 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                 msg_body[pos++] = rc.plain[tpos++];
             }
             if (!mc_companion_push_msg(msg_body, pos)) return 0u;
+            {
+                McspClient *mcli = (McspClient *)mc_weak_ptr(&g_mcsp_client);
+                if (mcli && mc_spool_pkt_hash8 && mc_mcsp_client_note_delivered_pkt) {
+                    u8 h8[8];
+                    mc_spool_pkt_hash8(MC_PT_GRP_TXT, pkt->payload, pkt->payload_len, h8);
+                    mc_mcsp_client_note_delivered_pkt(mcli, h8, 0u);
+                }
+            }
 #ifdef MC_ALERT_TINY
             if (mc_alert_group(node, rc.plain + 5u, tpos - 5u, 1u) && mc_alert_config[1])
                 mc_alert_queue_mark_latest();
@@ -492,6 +522,19 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             msg_body[pos++] = rc.plain[tend++];
         }
         if (!mc_companion_push_msg(msg_body, pos)) return 0u;
+        {
+            McspClient *mcli = (McspClient *)mc_weak_ptr(&g_mcsp_client);
+            if (mcli && mc_spool_pkt_hash8 && mc_mcsp_client_note_delivered_pkt) {
+                u8 h8[8];
+                mc_spool_pkt_hash8(MC_PT_TXT_MSG, pkt->payload, pkt->payload_len, h8);
+                mc_mcsp_client_note_delivered_pkt(mcli, h8, 0u);
+                if (txt_type == MC_TXT_TYPE_PLAIN && mc_mcsp_client_note_delivered_dm) {
+                    mc_mcsp_client_note_delivered_dm(mcli, rc.peer_pub32, txt_type,
+                                                     sender_ts, rc.plain + text_start,
+                                                     tend - text_start, 0u);
+                }
+            }
+        }
 
         if (txt_type == MC_TXT_TYPE_PLAIN || txt_type == MC_TXT_TYPE_SIGNED_PLAIN) {
 #ifdef MC_ALERT_TINY
@@ -659,7 +702,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             rc.slot && rc.slot->out_path_len != OUT_PATH_UNKNOWN) {
             rx_build_reciprocal_path(node, pkt, rc.slot, rc.secret32, out_ack_pkt, 3000u);
         }
-        return handle_resp_data(&rc, rc.plain, (u32)dlen, out_push_frame);
+        return handle_resp_data(node, &rc, rc.plain, (u32)dlen, out_push_frame);
     }
 
     if (ptype == MC_PT_PATH) {
@@ -728,7 +771,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             return emit_ack_match(node, mc_rd_le32(rc.plain + k + 1u), out_push_frame, 0, 0);
         }
         if (extra_type == MC_PT_RESPONSE && k + 1u < (u32)dlen) {
-            return handle_resp_data(&rc, rc.plain + k + 1u, (u32)dlen - (k + 1u), out_push_frame);
+            return handle_resp_data(node, &rc, rc.plain + k + 1u, (u32)dlen - (k + 1u), out_push_frame);
         }
         if (!rc.slot || !out_push_frame || path_locked) return 0u;
         out_push_frame[0] = COMP_FRAME_OUT;
@@ -837,4 +880,139 @@ void mc_companion_upsert_advert(NodeState *node, const Packet *pkt) {
         slot->name[nlen++] = pay[off++];
     }
     slot->name[nlen] = 0u;
+}
+
+/* ============================================================================
+ * MCSP v2.1 Isolated Archived Ingest (NO routing, NO ACK/PATH, NO CLI/timesync)
+ * ============================================================================ */
+u32 mc_companion_ingest_archived(NodeState *node, u32 spool_seq,
+                                 u8 ptype, const u8 *raw, u32 raw_len) {
+    if (!node || !raw || raw_len == 0u || raw_len > MC_MAX_PACKET_PAYLOAD) {
+        return MCSP_INGEST_CORRUPT;
+    }
+    if (mc_companion_msgq_free_slots() <= MCSP_LIVE_RESERVE) {
+        return MCSP_INGEST_QUEUE_FULL;
+    }
+
+    mc_companion_init_channels();
+    McspClient *mcli = (McspClient *)mc_weak_ptr(&g_mcsp_client);
+    u8 hash8[8];
+    memset(hash8, 0, sizeof(hash8));
+    if (mc_spool_pkt_hash8) {
+        mc_spool_pkt_hash8(ptype, raw, raw_len, hash8);
+    }
+    if (mcli && mc_mcsp_client_is_delivered_pkt &&
+        mc_mcsp_client_is_delivered_pkt(mcli, hash8)) {
+        return MCSP_INGEST_DUP;
+    }
+
+    u8 plain[184];
+    u8 msg_body[184];
+
+    if (ptype == MC_PT_GRP_TXT) {
+        if (raw_len < 19u) return MCSP_INGEST_CORRUPT;
+        u8 ch_hash = raw[0];
+        for (u32 i = 0u; i < COMP_MAX_CHANNELS; i++) {
+            CompChannel *ch = &g_comp_channels[i];
+            if (!ch->used || ch->hash != ch_hash) continue;
+            i32 dlen = mc_mac_then_decrypt(ch->secret, plain, raw + 1u, raw_len - 1u);
+            if (dlen < 5) continue;
+            if ((plain[4] >> 2) != 0u) return MCSP_INGEST_IGNORED;
+
+            u32 pos = 0u;
+            if (g_comp_app_ver >= 3u) {
+                msg_body[pos++] = RESP_CODE_CHANNEL_MSG_V3;
+                msg_body[pos++] = 0u; /* archived SNR = 0 */
+                msg_body[pos++] = 0u;
+                msg_body[pos++] = 0u;
+            } else {
+                msg_body[pos++] = RESP_CODE_CHANNEL_MSG_RX;
+            }
+            msg_body[pos++] = (u8)i;
+            msg_body[pos++] = 0xFFu;
+            msg_body[pos++] = 0u;
+            memcpy(msg_body + pos, plain, 4u);
+            pos += 4u;
+            u32 tpos = 5u;
+            while (tpos < (u32)dlen && pos < COMP_MAX_FRAME_SIZE && plain[tpos] != 0u) {
+                msg_body[pos++] = plain[tpos++];
+            }
+            if (!mc_companion_push_msg_ex(msg_body, pos, 1u, spool_seq, hash8)) {
+                return MCSP_INGEST_QUEUE_FULL;
+            }
+            if (mcli && mc_mcsp_client_note_delivered_pkt) {
+                mc_mcsp_client_note_delivered_pkt(mcli, hash8, spool_seq);
+            }
+            return MCSP_INGEST_ACCEPTED;
+        }
+        return MCSP_INGEST_NO_KEY;
+    }
+
+    if (ptype == MC_PT_TXT_MSG) {
+        if (raw_len < 20u) return MCSP_INGEST_CORRUPT;
+        if (raw[0] != node->pub_key[0]) return MCSP_INGEST_FOREIGN_TAG;
+
+        Packet synth;
+        memset(&synth, 0, PKT_OFF_PATH);
+        synth.header = (u8)((MC_PT_TXT_MSG << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+        synth.payload_len = (u16)raw_len;
+        memcpy(synth.payload, raw, raw_len);
+
+        RxPeerCtx rc;
+        i32 dlen = rx_decrypt_peer_dg(node, &synth, &rc, 5);
+        if (dlen < 5) {
+            /* Incomplete contact table cannot distinguish missing contact from 1/256 collision */
+            return MCSP_INGEST_NO_KEY;
+        }
+
+        u32 sender_ts = mc_rd_le32(rc.plain);
+        u8  txt_type  = (u8)(rc.plain[4] >> 2);
+        if (txt_type != MC_TXT_TYPE_PLAIN) {
+            /* Pilot strictly admits plain text DM only; CLI / PEER_DATA / SIGNED ignored */
+            return MCSP_INGEST_IGNORED;
+        }
+
+        u32 tend = 5u;
+        while (tend < (u32)dlen && rc.plain[tend] != 0u) tend++;
+        u32 text_len = tend - 5u;
+
+        /* Repeat DM dedup (different attempt changes pkt_hash8, same sender_ts+text matches) */
+        if (mcli && mc_mcsp_client_is_delivered_dm &&
+            mc_mcsp_client_is_delivered_dm(mcli, rc.peer_pub32, txt_type,
+                                           sender_ts, rc.plain + 5u, text_len)) {
+            return MCSP_INGEST_DUP;
+        }
+
+        u32 pos = 0u;
+        if (g_comp_app_ver >= 3u) {
+            msg_body[pos++] = RESP_CODE_CONTACT_MSG_V3;
+            msg_body[pos++] = 0u;
+            msg_body[pos++] = 0u;
+            msg_body[pos++] = 0u;
+        } else {
+            msg_body[pos++] = RESP_CODE_CONTACT_MSG_RX;
+        }
+        memcpy(msg_body + pos, rc.peer_pub32, 6u);
+        pos += 6u;
+        msg_body[pos++] = 0xFFu;
+        msg_body[pos++] = txt_type;
+        memcpy(msg_body + pos, rc.plain, 4u);
+        pos += 4u;
+        for (u32 k = 5u; k < tend && pos < COMP_MAX_FRAME_SIZE; k++) {
+            msg_body[pos++] = rc.plain[k];
+        }
+        if (!mc_companion_push_msg_ex(msg_body, pos, 1u, spool_seq, hash8)) {
+            return MCSP_INGEST_QUEUE_FULL;
+        }
+        if (mcli && mc_mcsp_client_note_delivered_pkt) {
+            mc_mcsp_client_note_delivered_pkt(mcli, hash8, spool_seq);
+        }
+        if (mcli && mc_mcsp_client_note_delivered_dm) {
+            mc_mcsp_client_note_delivered_dm(mcli, rc.peer_pub32, txt_type,
+                                             sender_ts, rc.plain + 5u, text_len, spool_seq);
+        }
+        return MCSP_INGEST_ACCEPTED;
+    }
+
+    return MCSP_INGEST_IGNORED;
 }

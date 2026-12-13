@@ -280,6 +280,12 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 f"tests/ble_drv_{arch}_wrap.S",
                 *crt, "tests/test_ble_drv.c",
             ]),
+            ("spooler", f"{arch}-spooler", arch, [
+                *crypto, *core,
+                _rel_mod(arch, "proto", "mcep_ext"),
+                _rel_mod(arch, "proto", "spooler"),
+                *crt, "tests/test_spooler.c",
+            ]),
         ]
         if arch == "arm":
             arch_suites.append(("promicro-identity", "arm-promicro-identity", arch, [

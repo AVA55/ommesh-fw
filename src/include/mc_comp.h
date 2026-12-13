@@ -143,6 +143,19 @@ extern u32          g_msgq_head;
 extern u32          g_msgq_count;
 extern CompMsgQSlot g_msgq_slots[COMP_MSGQ_SLOTS];
 
+typedef struct {
+    u8  is_archive;
+    u8  has_hash;
+    u8  _pad[2];
+    u32 spool_seq;
+    u8  pkt_hash8[8];
+} CompMsgQMeta;
+
+extern CompMsgQMeta g_msgq_meta[COMP_MSGQ_SLOTS];
+u32  mc_companion_msgq_free_slots(void);
+u32  mc_companion_push_msg_ex(const u8 *body, u32 body_len,
+                              u32 is_archive, u32 spool_seq, const u8 *pkt_hash8);
+
 extern Packet       g_comp_tx_pkt;
 extern McCompTxQueue g_comp_txq;
 

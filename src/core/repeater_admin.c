@@ -392,11 +392,19 @@ static u32 handle_control(NodeState *node, const Packet *pkt, Packet *out_reply_
     return 0u;
 }
 
+extern u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) __attribute__((weak));
+
 static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {
     u32 plen = pkt->payload_len;
     if (!out_reply_pkt || plen < 20u || plen > MC_MAX_PACKET_PAYLOAD ||
         pkt->payload[0] != node->pub_key[0]) {
         return 0u;
+    }
+
+    /* MCSP v2.1 read-only spooler_acl hook: runs BEFORE admin ACL, accepts ONLY
+     * REQ_TYPE_MCSP_PAGE (0x0A) & REQ_TYPE_MCSP_ACK (0x0C), never grants admin. */
+    if (mc_spooler_rx_req && mc_spooler_rx_req(node, pkt, out_reply_pkt)) {
+        return 1u;
     }
 
     u8 src_hash = pkt->payload[1];
