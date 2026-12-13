@@ -7,6 +7,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 INC_FILES = [
     "meshcore_consts.inc",
+    "board_desc_consts.inc",
     "ui_consts.inc",
     "ble_consts.inc",
     "ota_consts.inc",
