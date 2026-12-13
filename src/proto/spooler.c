@@ -13,6 +13,7 @@
 extern u32 mc_companion_ingest_archived(NodeState *node, u32 spool_seq,
                                         u8 ptype, const u8 *raw, u32 raw_len) __attribute__((weak));
 extern u32 mc_companion_msgq_free_slots(void) __attribute__((weak));
+extern u32 mc_companion_msgq_archive_count(void) __attribute__((weak));
 
 SpoolServer g_spool_server;
 McspClient  g_mcsp_client;
@@ -1199,6 +1200,20 @@ void mc_mcsp_client_on_evicted(McspClient *cli, u32 spool_seq, const u8 pkt_hash
     }
 }
 
+static void mcsp_maybe_commit_flash_cursor(McspClient *cli, McspCursorSlot *cs) {
+    if (!cli || !cs || !cs->used) return;
+    if (cs->cursor_ram <= cs->cursor_flash) return;
+    if (mc_companion_msgq_archive_count && mc_companion_msgq_archive_count() != 0u) return;
+    u32 cap_seq = cs->cursor_ram;
+    for (u32 i = 0u; i < SPOOL_DEFERRED_MAX; i++) {
+        if (cli->deferred[i].used && cli->deferred[i].rec_seq > 0u) {
+            u32 lim = cli->deferred[i].rec_seq - 1u;
+            if (lim < cap_seq) cap_seq = lim;
+        }
+    }
+    if (cap_seq > cs->cursor_flash) cs->cursor_flash = cap_seq;
+}
+
 void mc_mcsp_client_on_drained(McspClient *cli, u32 spool_seq) {
     if (!cli || spool_seq == 0u) return;
     for (u32 c = 0u; c < SPOOL_CURSOR_SLOTS; c++) {
@@ -1206,6 +1221,7 @@ void mc_mcsp_client_on_drained(McspClient *cli, u32 spool_seq) {
         if (cs->used && spool_seq <= cs->cursor_ram && spool_seq > cs->cursor_flash) {
             cs->cursor_flash = spool_seq;
         }
+        mcsp_maybe_commit_flash_cursor(cli, cs);
     }
 }
 
@@ -1402,6 +1418,7 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
 
     if (st == MCSP_STATUS_EMPTY) {
         if (hdr.scan_end_seq > cur->cursor_ram) cur->cursor_ram = hdr.scan_end_seq;
+        mcsp_maybe_commit_flash_cursor(cli, cur);
         if (hdr.snap_rem == 0u) {
             cli->active = 0u;
             cli->final_ack_flags = MCSP_ACK_FLAG_DONE;
@@ -1473,6 +1490,7 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
             }
             cli->frag.valid = 0u;
             if (hdr.scan_end_seq > cur->cursor_ram) cur->cursor_ram = hdr.scan_end_seq;
+            mcsp_maybe_commit_flash_cursor(cli, cur);
             if (hdr.snap_rem == 0u) {
                 cli->active = 0u;
                 cli->final_ack_flags = MCSP_ACK_FLAG_DONE;
@@ -1525,6 +1543,7 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
         }
         if (!halted) {
             if (hdr.scan_end_seq > cur->cursor_ram) cur->cursor_ram = hdr.scan_end_seq;
+            mcsp_maybe_commit_flash_cursor(cli, cur);
             if (hdr.snap_rem == 0u) {
                 cli->active = 0u;
                 cli->final_ack_flags = MCSP_ACK_FLAG_DONE;

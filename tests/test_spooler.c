@@ -773,6 +773,26 @@ static void test_t09_cli_partition_guard_and_airtime(void) {
     CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 1200u, &tx_req), 1u, "t09_poll_tx_final_ack");
     CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t09_rptr_accepts_ack");
     CHECK_EQ(g_mcsp_client.tx_state, MCSP_TX_IDLE, "t09_client_idle_done");
+
+    /* Verify dup-only tail advances cursor_flash once inbox has 0 pending archive slots */
+    u8 pop_tmp[COMP_MAX_FRAME_SIZE];
+    CHECK_EQ(mc_companion_pop_msg(pop_tmp) > 0u, 1u, "t09_pop_first_msg");
+    Packet dm_dup;
+    build_dm_pkt(&g_alice, &g_comp, 1765591005u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"already_live", 12u, &dm_dup);
+    /* Companion receives dm_dup live first, then drains inbox, while Spooler also archives dm_dup */
+    CHECK_EQ(mc_companion_rx_packet(&g_comp, &dm_dup, push_f, &rx_ack) > 0u, 1u, "t09_live_rx_dup");
+    CHECK_EQ(mc_companion_pop_msg(pop_tmp) > 0u, 1u, "t09_pop_live_dup");
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm_dup, 1765591005u, 2u), 2u, "t09_archive_dup");
+    n = mc_mcsp_client_cli(&g_comp, (const u8 *)"catchup", 7u, resp, sizeof(resp));
+    CHECK_EQ(n > 0u && resp[0] == '>', 1u, "t09_catchup_dup_tail");
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 2000u, &tx_req), 1u, "t09_poll_dup_req");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx_req, &rx_rep, &rx_ack), 1u, "t09_rptr_dup_resp");
+    mc_companion_rx_packet(&g_comp, &rx_rep, push_f, &rx_ack);
+    CHECK_EQ(g_msgq_count, 0u, "t09_dup_not_enqueued");
+    McspCursorSlot *c9 = mc_mcsp_client_get_cursor(&g_mcsp_client, g_spooler.pub_key,
+                                                   g_spool_server.epoch_id,
+                                                   (u8)(MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP), 0u, 0u);
+    CHECK_EQ(c9 != NULL && c9->cursor_ram == 2u && c9->cursor_flash == 2u, 1u, "t09_dup_tail_commits_flash_cursor");
     t_pass("T09_cli_partition_guard_and_semtech_airtime");
 }
 

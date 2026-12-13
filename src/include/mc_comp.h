@@ -153,6 +153,7 @@ typedef struct {
 
 extern CompMsgQMeta g_msgq_meta[COMP_MSGQ_SLOTS];
 u32  mc_companion_msgq_free_slots(void);
+u32  mc_companion_msgq_archive_count(void);
 u32  mc_companion_push_msg_ex(const u8 *body, u32 body_len,
                               u32 is_archive, u32 spool_seq, const u8 *pkt_hash8);
 

@@ -359,6 +359,16 @@ u32 mc_companion_msgq_free_slots(void) {
     return (g_msgq_count < COMP_MSGQ_SLOTS) ? (COMP_MSGQ_SLOTS - g_msgq_count) : 0u;
 }
 
+u32 mc_companion_msgq_archive_count(void) {
+    u32 arch = 0u;
+    u32 head = g_msgq_head;
+    u32 cnt  = g_msgq_count;
+    for (u32 i = 0u; i < cnt; i++) {
+        if (g_msgq_meta[(head + i) & (COMP_MSGQ_SLOTS - 1u)].is_archive != 0u) arch++;
+    }
+    return arch;
+}
+
 u32 mc_companion_push_msg_ex(const u8 *body, u32 body_len,
                              u32 is_archive, u32 spool_seq, const u8 *pkt_hash8) {
     if (!body || body_len == 0u) return 0u;
