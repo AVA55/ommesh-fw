@@ -6,27 +6,58 @@
 #define BID BOARD_T096
 #define OTHER_BID BOARD_TECHO
 #define BASE 0x9c000u
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_T096, .mcep_board_id = MCEP_BOARD_HELTEC_T096,
+    .disp_type = DISP_TYPE_ST7735,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_FEM_LNA | HW_CAP_ADC_MULT | HW_CAP_ALERT_EXT_LED,
+    .piezo_a_pin = 31u, .piezo_b_pin = 29u, .ext_led_pin = 45u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_T114)
 #define BID BOARD_T114
 #define OTHER_BID BOARD_TECHO
 #define BASE 0x8f000u
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_T114, .mcep_board_id = MCEP_BOARD_HELTEC_T114,
+    .disp_type = DISP_TYPE_ST7789,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_GPS | HW_CAP_ADC_MULT | HW_CAP_ALERT_EXT_LED,
+    .piezo_a_pin = 31u, .piezo_b_pin = 29u, .ext_led_pin = 30u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_PROMICRO)
 #define BID BOARD_PROMICRO
 #define OTHER_BID BOARD_TECHO
 #define BASE 0x8f000u
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_PROMICRO, .mcep_board_id = MCEP_BOARD_PROMICRO,
+    .disp_type = DISP_TYPE_SSD1306,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_ADC_MULT | HW_CAP_ALERT_EXT_LED | HW_CAP_DEFAULT_PIN_123456,
+    .piezo_a_pin = 38u, .piezo_b_pin = 24u, .ext_led_pin = 39u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_T_ECHO)
 #define BID BOARD_TECHO
 #define OTHER_BID BOARD_T096
 #define BASE 0x01010000u
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_TECHO, .mcep_board_id = MCEP_BOARD_T_ECHO,
+    .disp_type = DISP_TYPE_SSD1681,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_GPS | HW_CAP_ADC_MULT | HW_CAP_QSPI | HW_CAP_OTA_ROLLBACK | HW_CAP_TOUCH | HW_CAP_ALERT_EXT_LED,
+    .piezo_a_pin = 6u, .piezo_b_pin = 39u, .ext_led_pin = 38u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_MESH_POCKET)
 #define BID BOARD_MESHPOCKET
 #define OTHER_BID BOARD_TECHO
 #define BASE 0x9c000u
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_MESHPOCKET, .mcep_board_id = MCEP_BOARD_HELTEC_MESH_POCKET,
+    .disp_type = DISP_TYPE_SSD1680,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_ADC_MULT,
+    .piezo_a_pin = 7u, .piezo_b_pin = 6u, .ext_led_pin = BDESC_PIN_NONE, .alert_outputs = 7u,
+};
 #else
 #error "Unsupported ARM board in test_comp_alerts.c"
 #endif
-#define PIN_A MC_ALERT_PIEZO_A
-#define PIN_B MC_ALERT_PIEZO_B
+#define PIN_A (g_board_desc.piezo_a_pin)
+#define PIN_B (g_board_desc.piezo_b_pin)
+#define EXT_LED_PIN (g_board_desc.ext_led_pin)
 
 volatile u32 mc_alert_test_regs[0x580u/4u];
 #define REG(o) mc_alert_test_regs[(o)/4u]
@@ -47,7 +78,7 @@ void mc_alert_board_led(u32 on) {
 }
 void mc_alert_test_gpio(u32 pin, u32 level) {
 #ifdef MC_ALERT_EXT_LED
-    if (pin == MC_ALERT_EXT_LED_PIN) {
+    if (pin == EXT_LED_PIN) {
         CHECK_EQ(level,0,"external PWM GPIO fallback is dark");
         ++ext_rises; mc_alert_test_ext_cnf=3u; return;
     }
@@ -527,7 +558,7 @@ static void double_flash(void) {
     CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4,"encrypted DM admitted");
     CHECK_EQ(mc_alert_test_ext_cnf,3,"D45 PWM pin is configured");
     CHECK_EQ(EXT_REG(0x500),1,"dedicated PWM2 is running");
-    CHECK_EQ(EXT_REG(0x560),MC_ALERT_EXT_LED_PIN,"only ext LED pin is selected");
+    CHECK_EQ(EXT_REG(0x560),EXT_LED_PIN,"only ext LED pin is selected");
     CHECK_EQ(EXT_REG(0x564)&EXT_REG(0x568)&EXT_REG(0x56c),0x80000000u,"no other PWM2 outputs");
     CHECK_EQ(EXT_REG(0x510),0,"common decoder with automatic refresh");
     CHECK_EQ(EXT_REG(0x200),1,"sequence stops at final low sample");

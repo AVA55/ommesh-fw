@@ -14,16 +14,36 @@ u8  emu_board_id = EMU_DEFAULT_BOARD;
 u8 g_ui_gps_valid = 0;
 
 #if defined(ARCH_ARM)
-/* board_config[0]=board_id, [26]=I2C SDA (!=0xFF enables bus), [27]=I2C SCL */
-u8 board_config[64] = {
-    EMU_DEFAULT_BOARD, 0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-    0,0,0,0, 0,0,0,0, 0,0, 14, 15
+ALIGN4 u8 g_board_desc[BDESC_SIZE] = {
+    [BDESC_BOARD_ID]      = BOARD_PROMICRO,
+    [BDESC_MCEP_BOARD_ID] = MCEP_BOARD_PROMICRO,
+    [BDESC_DISP_TYPE]     = DISP_TYPE_SSD1306,
+    [BDESC_HW_CAPS + 0]   = (u8)((HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_ADC_MULT) & 0xFFu),
+    [BDESC_HW_CAPS + 1]   = (u8)((HW_CAP_DEFAULT_PIN_123456) >> 8),
+    [BDESC_I2C_SDA]       = 14u,
+    [BDESC_I2C_SCL]       = 15u,
 };
 #elif defined(ARCH_XTENSA)
-/* g_board_cfg[0]=board_id, [2]=display_type (1 = I2C0 bus present) */
-u8  g_board_cfg[32] = { EMU_DEFAULT_BOARD, 0, 1 };
+ALIGN4 u8 g_board_desc[BDESC_SIZE] = {
+    [BDESC_BOARD_ID]      = BOARD_HELTEC_V4,
+    [BDESC_MCEP_BOARD_ID] = MCEP_BOARD_HELTEC_V4,
+    [BDESC_DISP_TYPE]     = DISP_TYPE_SSD1306,
+    [BDESC_HW_CAPS + 0]   = (u8)((HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_FEM_LNA | HW_CAP_ADC_MULT) & 0xFFu),
+    [BDESC_HW_CAPS + 1]   = (u8)((HW_CAP_OTA_ROLLBACK | HW_CAP_DEFAULT_PIN_123456) >> 8),
+    [BDESC_I2C_SDA]       = 17u,
+    [BDESC_I2C_SCL]       = 18u,
+};
 u32 g_esp_sim_flash_ptr = 0;
 #elif defined(ARCH_RV32)
+ALIGN4 u8 g_board_desc[BDESC_SIZE] = {
+    [BDESC_BOARD_ID]      = BOARD_XIAO_C6,
+    [BDESC_MCEP_BOARD_ID] = MCEP_BOARD_XIAO_C6,
+    [BDESC_DISP_TYPE]     = DISP_TYPE_NONE,
+    [BDESC_HW_CAPS + 0]   = (u8)((HW_CAP_LED | HW_CAP_WIFI) & 0xFFu),
+    [BDESC_HW_CAPS + 1]   = (u8)((HW_CAP_OTA_ROLLBACK | HW_CAP_DEFAULT_PIN_123456) >> 8),
+    [BDESC_I2C_SDA]       = 22u,
+    [BDESC_I2C_SCL]       = 23u,
+};
 u32 g_esp_sim_flash_ptr = 0;
 #endif
 
@@ -278,11 +298,7 @@ void emu_apply_config(u8 *node, u8 role, const u8 *cfg, u32 cfg_len) {
     u8 bid = cfg[0];
     if (bid != 0) {
         emu_board_id = bid;
-#if defined(ARCH_ARM)
-        board_config[0] = bid;
-#elif defined(ARCH_XTENSA)
-        g_board_cfg[0] = bid;
-#endif
+        g_board_desc[BDESC_BOARD_ID] = bid;
     }
     u16 bmv = rd_le16(cfg + 1);
     if (bmv != 0) emu_batt_mv = bmv;

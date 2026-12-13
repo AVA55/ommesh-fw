@@ -17,6 +17,7 @@
  *   - Graceful hal_ble_stop / sd_ble_stop teardown
  * ============================================================================ */
 #include "test_harness.h"
+#include "mc_board.h"
 
 /* ============================================================================
  * ARCH_ARM: Nordic SoftDevice S140 6.1.1 Driver Simulator & Tests
@@ -50,7 +51,7 @@ extern u32 g_ui_ble_pin_active;
 extern u32 g_ui_ble_redraw;
 
 /* Board/HAL glue expected by softdevice_svc.S */
-u8 board_config[64] = { 5 };
+const McBoardDesc g_board_desc = { .board_id = 5u };
 char g_comp_ble_name[32] = { 0 };
 static u32 g_delay_ms = 0;
 static u32 g_arm_rng = 0x13579BDFu;

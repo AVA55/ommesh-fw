@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/app/app_common.S.
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 #include "mc_hal.h"
 #include "mc_ota.h"
 #include "mc_ui.h"
@@ -38,10 +39,6 @@ extern u32 mc_ui_btn_event(void *st, u32 down, u32 now_ms);
 #define OTA_TECHO_RECORD        0x011FF000u
 #define OTA_TECHO_INSTALLER     0x000ED000u
 #define FLASH_LOG_BYTES         16384u
-#define BCFG_BOARD_ID           0u
-#define BCFG_DISP_BL            34u
-
-extern const u8 board_config[];
 
 extern void sd_disable_if_enabled(void);
 extern const u8 g_techo_inst_bin[] __attribute__((weak));
@@ -119,11 +116,12 @@ ArmFlashOps g_app_flash_ops = {
 };
 
 static void _app_ota_stage_geom(const void *ctx, u32 *out_base, u32 *out_cap) {
-    u8 bid = ctx ? ((const u8 *)ctx)[BCFG_BOARD_ID] : 0u;
-    if (bid == BOARD_TECHO) {
+    const McBoardDesc *bd = ctx ? (const McBoardDesc *)ctx : &g_board_desc;
+    u8 kind = bd->ota_stage_kind;
+    if (kind == OTA_STAGE_NRF_TECHO_QSPI) {
         *out_base = OTA_TECHO_STAGE_BASE;
         *out_cap  = OTA_TECHO_STAGE_CAP;
-    } else if (bid == BOARD_T096) {
+    } else if (kind == OTA_STAGE_NRF_T096) {
         *out_base = OTA_NRF_STAGE_BASE;
         *out_cap  = OTA_NRF_STAGE_CAP_T096;
     } else {
@@ -178,10 +176,10 @@ u32 _app_ota_read(void *ctx, u32 off, u8 *dst, u32 len) {
 
 u32 _app_ota_activate(void *ctx, u32 img_len, u32 allow_no_rollback) {
     (void)allow_no_rollback;
-    const u8 *bcfg = (const u8 *)ctx;
-    u8 bid = bcfg[BCFG_BOARD_ID];
+    const McBoardDesc *bd = ctx ? (const McBoardDesc *)ctx : &g_board_desc;
+    u8 kind = bd->ota_stage_kind;
 
-    if (bid == BOARD_TECHO) {
+    if (kind == OTA_STAGE_NRF_TECHO_QSPI) {
         /* T-Echo QSPI swap: write SAVED_FIRST (QSPI+0x1FE000) + MCRS-IN2 RECORD (QSPI+0x1FF000) */
         u32 old_len = _app_find_running_len(0x000C7000u);
         if (old_len == 0u) old_len = 0x00020000u;
@@ -209,8 +207,8 @@ u32 _app_ota_activate(void *ctx, u32 img_len, u32 allow_no_rollback) {
     }
 
     u32 trial_sec = 0x000E2000u;
-    if (bid == BOARD_T096 || bid == BOARD_MESHPOCKET) trial_sec = 0x00090000u;
-    else if (bid == BOARD_TECHO)                      trial_sec = 0x01008000u;
+    if (kind == OTA_STAGE_NRF_T096 || kind == OTA_STAGE_NRF_MESHPOCKET) trial_sec = 0x00090000u;
+    else if (kind == OTA_STAGE_NRF_TECHO_QSPI)                          trial_sec = 0x01008000u;
 
     u8 trial_blob[4] = { 0u, 0u, 0u, 0u };
     mc_storage_save_pair_safe(&g_app_flash_ops, trial_sec, trial_sec + 0x1000u, trial_blob, 3u);
@@ -222,11 +220,13 @@ u32 _app_ota_activate(void *ctx, u32 img_len, u32 allow_no_rollback) {
 }
 
 u32 _app_ota_run_cap(void *ctx) {
-    u8 bid = ((const u8 *)ctx)[BCFG_BOARD_ID];
-    if (bid == BOARD_T096)       return 0x0005E000u;
-    if (bid == BOARD_MESHPOCKET) return 0x00066000u;
-    if (bid == BOARD_TECHO)      return 0x000C7000u;
-    return 0x00069000u;
+    const McBoardDesc *bd = ctx ? (const McBoardDesc *)ctx : &g_board_desc;
+    switch (bd->ota_stage_kind) {
+        case OTA_STAGE_NRF_T096:       return 0x0005E000u;
+        case OTA_STAGE_NRF_MESHPOCKET: return 0x00066000u;
+        case OTA_STAGE_NRF_TECHO_QSPI: return 0x000C7000u;
+        default:                       return 0x00069000u;
+    }
 }
 
 u32 _app_ota_run_read(void *ctx, u32 off, u8 *dst, u32 len) {
@@ -260,11 +260,11 @@ void _app_apply_ota_if_ready(void) {
     if (len == 0u) return;
     g_ota_apply_len = 0u;
 
-    u8 bid = board_config[BCFG_BOARD_ID];
+    u8 kind = g_board_desc.ota_stage_kind;
     if (g_nrf_sim_flash_ptr != 0u) {
         u32 n = (len + 4095u) & ~4095u;
         u8 *base = (u8 *)(uintptr_t)g_nrf_sim_flash_ptr;
-        if (bid == BOARD_TECHO) {
+        if (kind == OTA_STAGE_NRF_TECHO_QSPI) {
             u32 *a = (u32 *)(base + SD_APP_VECTORS);
             u32 *b = (u32 *)(base + 0x00210000u); /* QSPI + 0x110000 */
             for (u32 i = 0u; i < n / 4u; i++) {
@@ -287,7 +287,7 @@ void _app_apply_ota_if_ready(void) {
 #else
     sd_disable_if_enabled();
 #endif
-    if (bid == BOARD_TECHO) {
+    if (kind == OTA_STAGE_NRF_TECHO_QSPI) {
         const volatile u32 *inst = (const volatile u32 *)(uintptr_t)OTA_TECHO_INSTALLER;
         u32 sp_v = inst[0];
         u32 rs_v = inst[1];
@@ -315,7 +315,7 @@ void _app_apply_ota_if_ready(void) {
 }
 
 u32 app_techo_rollback(void) {
-    if (board_config[BCFG_BOARD_ID] != BOARD_TECHO) return 0u;
+    if (g_board_desc.ota_stage_kind != OTA_STAGE_NRF_TECHO_QSPI) return 0u;
 
     /* Scan QSPI staging (0x01110000..+0xC7000) for MCRS-NRF trailer -> prev_len */
     u32 prev_len = 0u;
@@ -383,12 +383,12 @@ u32 app_techo_rollback(void) {
 }
 
 i32 app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms) {
-    const u8 *bcfg = (const u8 *)board_cfg;
-    u8       *us   = (u8 *)ui_st;
+    const McBoardDesc *bd = board_cfg ? (const McBoardDesc *)board_cfg : &g_board_desc;
+    u8                *us = (u8 *)ui_st;
 
-    /* T-Echo capacitive touch pad (P0.11, auto-calibrated polarity) -> momentary frontlight */
-    if (bcfg[BCFG_BOARD_ID] == BOARD_TECHO) {
-        u32 lvl = hal_gpio_read(11u);
+    /* Capacitive touch pad (auto-calibrated polarity) -> momentary frontlight */
+    if ((bd->hw_caps & HW_CAP_TOUCH) && bd->touch_pin != BDESC_PIN_NONE) {
+        u32 lvl = hal_gpio_read(bd->touch_pin);
         u32 on = 0u;
         if (!g_techo_touch_st[0]) {
             g_techo_touch_st[0] = 1u;
@@ -397,7 +397,7 @@ i32 app_poll_button(const void *board_cfg, void *ui_btn, void *ui_st, u32 now_ms
             on = (lvl ^ g_techo_touch_st[1]) & 1u;
         }
         if (us[0] == 2u) on = 0u;
-        hal_gpio_write(bcfg[BCFG_DISP_BL], on);
+        if (bd->disp_bl != BDESC_PIN_NONE) hal_gpio_write(bd->disp_bl, on);
     }
 
     u32 down     = hal_btn_read();

@@ -14,6 +14,7 @@
  *   9. DS3231 (0x68)           -> external UTC RTC sync on boot
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 
 extern void hal_delay_ms(u32 ms);
 extern u32  hal_read_batt_mv(void)  __attribute__((weak));
@@ -59,14 +60,16 @@ extern u32 mc_sensor_decode_bme280(const u8 *tp26, const u8 *h7, const u8 *d8, i
  * Per-ISA Low-Level I2C Transport (weak on RV32/Xtensa so tests/emu override)
  * ============================================================================ */
 #if defined(ARCH_ARM)
-extern u8   board_config[];
 extern void hal_twim_init(void);
 extern u32  hal_twim_probe(u32 addr);
 extern u32  hal_twim_write(u32 addr, const u8 *tx, u32 len);
 extern u32  hal_twim_read(u32 addr, u8 *rx, u32 len);
 extern u32  hal_twim_write_read(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len);
 
-static u32 i2c_has_bus(void) { return board_config[26] != 0xFFu; }
+static u32 i2c_has_bus(void) {
+    const McBoardDesc *bd = mc_board_desc();
+    return (bd && bd->i2c_sda != BDESC_PIN_NONE) ? 1u : 0u;
+}
 static void i2c_bus_init(void) { hal_twim_init(); }
 static u32 i2c_probe(u32 addr) { return hal_twim_probe(addr); } /* 0=ACK, 1=NACK, 2=stuck */
 static u32 i2c_write(u32 addr, const u8 *tx, u32 len) { return hal_twim_write(addr, tx, len); }
@@ -192,7 +195,6 @@ static u32 i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) {
 #else /* ARCH_XTENSA (ESP32-S3 I2C0 MMIO) */
 extern u32  g_esp_sim_flash_ptr __attribute__((weak));
 extern void hal_i2c0_hw_reset(void) __attribute__((weak));
-extern u8   g_board_cfg[];
 
 #define XTS_I2C0_BASE      0x60013000u
 #define XTS_SYSTEM_BASE    0x600C0000u
@@ -325,7 +327,8 @@ __attribute__((weak)) u32 _xts_i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx,
 static u32 i2c_has_bus(void) {
     const u32 *sim = (const u32 *)mc_weak_ptr(&g_esp_sim_flash_ptr);
     if (sim && *sim != 0u) return 0u;
-    return (g_board_cfg[2] == 1u) ? 1u : 0u;
+    const McBoardDesc *bd = mc_board_desc();
+    return (bd && bd->i2c_sda != BDESC_PIN_NONE) ? 1u : 0u;
 }
 static void i2c_bus_init(void) {}
 static u32 i2c_probe(u32 addr) {

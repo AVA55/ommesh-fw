@@ -23,7 +23,7 @@ static struct {
 static int valid(const u8 *p) {
     u16 from = mc_rd_le16(p + 3), to = mc_rd_le16(p + 5);
     if (p[0] > MC_ALERT_MAX_LAYOUT || p[1] > 2u || p[2] > 2u) return 0;
-    if (p[1] && !(MC_ALERT_OUTPUTS & (1u << p[1]))) return 0;
+    if (p[1] && !(mc_alert_outputs() & (1u << p[1]))) return 0;
     return (from == 0xffffu && to == 0xffffu) || (from < 1440u && to < 1440u && from != to);
 }
 
@@ -559,7 +559,7 @@ static u32 alert_parse_tone_tok(const u8 *a, u32 alen, u8 *out, const char **err
         *err = "Error: must be off, single, or bridge";
         return 0u;
     }
-    if (v != 0u && !(MC_ALERT_OUTPUTS & (1u << v))) {
+    if (v != 0u && !(mc_alert_outputs() & (1u << v))) {
         *err = "Error: buzzer not supported";
         return 0u;
     }
@@ -659,7 +659,7 @@ u32 mc_alert_cli_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap)
 
     /* alert / get alert — compact status summary */
     if (mc_str_eq(cmd, len, "alert") || mc_str_eq(cmd, len, "get alert")) {
-        u8 outs = (u8)MC_ALERT_OUTPUTS;
+        u8 outs = mc_alert_outputs();
 #ifdef MC_ALERT_EXT_LED
         outs |= 8u;
 #endif

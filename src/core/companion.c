@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_frame.inc.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_board.h"
 #include "mc_alerts.h"
 
 u8 g_comp_cli_non_serial;
@@ -20,23 +21,10 @@ static u32 comp_call_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out
 
 static const char k_cmp_build[] = "2026-12-04";
 static const char k_cmp_fw[]    = OMMESH_FW_VER_RS;
-#if defined(TARGET_BOARD_PROMICRO)
-static const char k_cmp_mfr[]   = "ProMicro (ommesh-fw)";
-#elif defined(TARGET_BOARD_T_ECHO)
-static const char k_cmp_mfr[]   = "T-Echo (ommesh-fw)";
-#elif defined(TARGET_BOARD_T096)
-static const char k_cmp_mfr[]   = "Heltec-T096 (ommesh-fw)";
-#elif defined(TARGET_BOARD_T114)
-static const char k_cmp_mfr[]   = "Heltec-T114 (ommesh-fw)";
-#elif defined(TARGET_BOARD_MESH_POCKET)
-static const char k_cmp_mfr[]   = "MeshPocket (ommesh-fw)";
-#elif defined(TARGET_BOARD_XIAO_C6) || defined(ARCH_RV32)
-static const char k_cmp_mfr[]   = "XIAO ESP32-C6 LR2021";
-#elif defined(ARCH_XTENSA)
-static const char k_cmp_mfr[]   = "ommesh-fw ESP32-S3";
-#else
-static const char k_cmp_mfr[]   = "ommesh-fw";
-#endif
+static const char *comp_mfr_str(void) {
+    const McBoardDesc *bd = mc_board_desc();
+    return (bd && bd->mfr_ptr) ? bd->mfr_ptr : "ommesh-fw";
+}
 
 static void put_cstr(CompWriter *w, const char *s) {
     while (*s) cmp_put8(w, (u8)*s++);
@@ -239,7 +227,7 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
     if (mc_str_eq(s, n, "ver")) {
         put_cstr(w, k_cmp_fw);
     } else if (mc_str_eq(s, n, "board")) {
-        put_cstr(w, k_cmp_mfr);
+        put_cstr(w, comp_mfr_str());
     } else if (mc_str_eq(s, n, "mcep") || mc_str_eq(s, n, "mcrs")) {
         w->pos += mc_cli_format_mcep(node, w->buf + w->pos, w->cap - w->pos);
     } else if (mc_str_eq(s, n, "mcep features") || mc_str_eq(s, n, "get features")) {
@@ -521,11 +509,13 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         cmp_put8(&w, COMP_FW_VER_CODE);
         cmp_put8(&w, (u8)(COMP_MAX_CONTACTS / 2u));
         cmp_put8(&w, COMP_MAX_CHANNELS);
+        const McBoardDesc *bd = mc_board_desc();
         u32 pin = g_comp_ble_pin;
-        if (pin == 0u && node->board_id == BOARD_PROMICRO) pin = 123456u;
+        if (pin == 0u && ((bd && (bd->hw_caps & HW_CAP_DEFAULT_PIN_123456)) ||
+                          (!bd && node->board_id == BOARD_PROMICRO))) pin = 123456u;
         cmp_put32(&w, pin);
         cmp_put_str_padded(&w, k_cmp_build, 12u);
-        cmp_put_str_padded(&w, k_cmp_mfr,   40u);
+        cmp_put_str_padded(&w, comp_mfr_str(), 40u);
         cmp_put_str_padded(&w, k_cmp_fw,    20u);
         cmp_put8(&w, (u8)(node->flags & 1u));
         cmp_put8(&w, g_comp_hash_mode);

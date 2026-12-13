@@ -6,6 +6,7 @@
  *   - Xtensa LX7 (ESP32-S3):    Heltec V4/V3/Paper, LilyGo T3-S3 (SX1262 + Wi-Fi/MQTT + BLE)
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 #include "mc_hal.h"
 #include "mc_fault_marker.h"
 #include "mc_ota.h"
@@ -76,16 +77,9 @@ extern i16  g_ui_last_rssi __attribute__((weak));
 extern u32  hal_sensors_poll_lpp(u8 *out, u32 cap, u32 cur_len) __attribute__((weak));
 
 #if defined(ARCH_ARM)
-#define BCFG_BOARD_ID           0u
-#define BCFG_RADIO_FLAGS        1u
-#define BCFG_TX_POWER           2u
-#define BCFG_DISP_TYPE          3u
-#define BCFG_BTN_PIN            20u
-#define BCFG_FLASH_ADDR         48u
 #define LFS_UPSTREAM_ADDR       0x000ED000u
 #define LFS_UPSTREAM_SIZE       0x00007000u
 
-extern const u8 board_config[];
 extern u32  g_nrf_sim_flash_ptr;
 extern u8   g_ota_sess[4096];
 extern u8   g_plan_buf[4160];
@@ -175,14 +169,8 @@ extern u32  mc_ui_render(void *ui, const NodeState *node, u8 *fb);
 #endif
 
 #else /* ARCH_XTENSA (ESP32-S3) */
-#define BCFG_OFF_BOARD_ID       0u
-#define BCFG_OFF_DISPLAY_TYPE   2u
-#define BCFG_OFF_RADIO_FLAGS    3u
-#define BCFG_OFF_TX_DBM         4u
-#define BCFG_OFF_NAME_PTR       28u
 #define NVM_STAGE_SIZE          4096u
 
-extern const u8 g_board_cfg[];
 extern u32  g_esp_sim_flash_ptr;
 extern u32  g_esp_run_base;
 extern u32  g_esp_run_size;
@@ -546,7 +534,7 @@ static void rep_refresh_ui(u32 now_ms) {
     if (g_rptr_screen_dirty != 0u) {
         g_rptr_screen_dirty = 0u;
         u8 sm = g_rptr_screen_mode;
-        u8 dt = board_config[BCFG_DISP_TYPE];
+        u8 dt = g_board_desc.disp_type;
         if (sm == 2u) {
             g_ui_st[0] = 2u;
             mc_wr_le32(g_ui_st + 8u, 0u);
@@ -555,7 +543,7 @@ static void rep_refresh_ui(u32 now_ms) {
             g_ui_st[16] = 1u;
             g_ui_st[2] = 0u;
             mc_wr_le32(g_ui_st + 8u, 0u);
-        } else if (dt >= 4u) {
+        } else if (dt >= DISP_TYPE_SSD1681) {
             g_ui_st[0] = 1u;
             g_ui_st[16] = 0u;
             mc_wr_le32(g_ui_st + 8u, 0u);
@@ -597,7 +585,7 @@ static void rep_refresh_ui(u32 now_ms) {
     if (g_rptr_screen_dirty != 0u) {
         g_rptr_screen_dirty = 0u;
         u8 sm = g_rptr_screen_mode;
-        u8 dt = g_board_cfg[BCFG_OFF_DISPLAY_TYPE];
+        u8 dt = g_board_desc.disp_type;
         if (sm == 2u) {
             mc_wr_le32(g_ui_st + 20u, 2u);
             mc_wr_le32(g_ui_st + 24u, 0u);
@@ -606,7 +594,7 @@ static void rep_refresh_ui(u32 now_ms) {
             g_ui_st[38] = 1u;
             mc_wr_le32(g_ui_st + 24u, 0u);
             g_ui_st[7] = 0u;
-        } else if (dt == 2u) {
+        } else if (dt >= DISP_TYPE_SSD1681) {
             mc_wr_le32(g_ui_st + 20u, 1u);
             g_ui_st[38] = 0u;
             mc_wr_le32(g_ui_st + 24u, 0u);
@@ -738,18 +726,12 @@ static u32 rep_build_device_info(u8 *dst82) {
     rep_strlcpy(dst82 + 20, OMMESH_FW_VER " Repeater", 40u);
     rep_strlcpy(dst82 + 60, OMMESH_FW_VER_RS, 20u);
     dst82[80] = 1u;
-#elif defined(ARCH_RV32)
+#else /* ARCH_RV32 / ARCH_XTENSA */
     dst82[2] = 100u;
     dst82[3] = 8u;
-    rep_strlcpy(dst82 + 8,  "2026-12-06",     12u);
-    rep_strlcpy(dst82 + 20, "Xiao-C6",        40u);
-    rep_strlcpy(dst82 + 60, OMMESH_FW_VER_RS, 20u);
-#else /* ARCH_XTENSA */
-    dst82[2] = 100u;
-    dst82[3] = 8u;
-    const char *bname = *(const char * const *)(g_board_cfg + BCFG_OFF_NAME_PTR);
+    const char *bname = g_board_desc.name_ptr;
     rep_strlcpy(dst82 + 8,  "2026-12-06", 12u);
-    rep_strlcpy(dst82 + 20, bname ? bname : "ESP32S3", 40u);
+    rep_strlcpy(dst82 + 20, bname ? bname : "ESP32", 40u);
     rep_strlcpy(dst82 + 60, OMMESH_FW_VER_RS, 20u);
 #endif
     return 82u;
@@ -760,11 +742,11 @@ static u32 rep_build_device_info(u8 *dst82) {
  * ============================================================================ */
 #if defined(ARCH_ARM)
 static u32 rep_arm_mcrs_base(void) {
-    return (board_config[BCFG_BOARD_ID] == BOARD_TECHO) ? 0x01000000u : 0x000DA000u;
+    return (g_board_desc.ota_stage_kind == OTA_STAGE_NRF_TECHO_QSPI) ? 0x01000000u : 0x000DA000u;
 }
 
 static void rep_arm_erase_legacy_if_needed(u32 mcrs_base) {
-    u32 flash_base = mc_rd_le32(board_config + BCFG_FLASH_ADDR);
+    u32 flash_base = g_board_desc.flash_data_addr;
     if (flash_base != 0u && flash_base != mcrs_base) {
         _app_fl_erase(NULL, flash_base, 16384u);
     }
@@ -1603,7 +1585,7 @@ static void rep_poll_radio_rx(u32 now_ms) {
  * ============================================================================ */
 static void rep_poll_button(u32 now_ms) {
 #if defined(ARCH_ARM)
-    i32 ev = app_poll_button(board_config, g_ui_btn, g_ui_st, now_ms);
+    i32 ev = app_poll_button(&g_board_desc, g_ui_btn, g_ui_st, now_ms);
     if (ev == 0) return;
     mc_powersave_note_activity(now_ms, 3000u);
     if (ev > 0) {
@@ -1665,7 +1647,7 @@ static void rep_idle_sleep(u32 now_ms, u32 active_net) {
         u32 ms = 1000u;
         if (hal_is_ext_powered() == 0u && hal_ble_is_connected() == 0u) {
             u32 lit = mc_rd_le32(g_ui_st + 8u);
-            if (board_config[BCFG_DISP_TYPE] >= 4u || g_ui_st[16] != 0u
+            if (g_board_desc.disp_type >= DISP_TYPE_SSD1681 || g_ui_st[16] != 0u
                 || lit == 0u || (i32)(now_ms - lit) >= 0) {
                 ms = 2000u;
             }
@@ -1735,8 +1717,8 @@ static void rep_idle_sleep(u32 now_ms, u32 active_net) {
 static void rep_boot_init(void) {
     memset(&g_node_state, 0, sizeof(g_node_state));
     g_node_state.advert_loc_policy = ADVERT_LOC_PREFS; /* meshcore-rs default */
-    u8 bid = board_config[BCFG_BOARD_ID];
-    g_node_state.board_id = bid;
+    u8 kind = g_board_desc.ota_stage_kind;
+    g_node_state.board_id = g_board_desc.board_id;
     g_node_state.role = MC_ADV_TYPE_REPEATER;
     g_node_state.max_hops = 64u;
     g_node_state.tx_delay_factor = 10u;
@@ -1747,11 +1729,11 @@ static void rep_boot_init(void) {
     g_node_state.radio.bw_hz = DEFAULT_BW_HZ;
     g_node_state.radio.sf = DEFAULT_SF;
     g_node_state.radio.cr = DEFAULT_CR;
-    g_node_state.radio.tx_power = (i8)board_config[BCFG_TX_POWER];
-    g_node_state.radio.flags = board_config[BCFG_RADIO_FLAGS];
+    g_node_state.radio.tx_power = g_board_desc.default_tx_dbm;
+    g_node_state.radio.flags = g_board_desc.radio_flags;
     g_node_state.radio.preamble_len = 32u;
-    g_node_state.radio.sync_word_hi = 0x14u;
-    g_node_state.radio.sync_word_lo = 0x24u;
+    g_node_state.radio.sync_word_hi = g_board_desc.sync_word_hi;
+    g_node_state.radio.sync_word_lo = g_board_desc.sync_word_lo;
     mc_cli_prefs_ensure_init();
     g_cli_prefs.rx_boosted_gain = (g_node_state.radio.flags & 0x01u) ? 1u : 0u;
     mc_txq_init(&g_txq);
@@ -1763,12 +1745,12 @@ static void rep_boot_init(void) {
 
     hal_serial_init();
 
-    u32 flash_base = mc_rd_le32(board_config + BCFG_FLASH_ADDR);
+    u32 flash_base = g_board_desc.flash_data_addr;
     mc_wr_le32(g_app_flash_ops + 16u, flash_base);
 
-    u32 rec_addr  = (bid == BOARD_TECHO) ? 0x011FF000u : 0x000D9000u;
-    u32 trial_sec = (bid == BOARD_TECHO) ? 0x01008000u : 0x000E2000u;
-    u32 mcrs_base = (bid == BOARD_TECHO) ? 0x01000000u : 0x000DA000u;
+    u32 rec_addr  = (kind == OTA_STAGE_NRF_TECHO_QSPI) ? 0x011FF000u : 0x000D9000u;
+    u32 trial_sec = (kind == OTA_STAGE_NRF_TECHO_QSPI) ? 0x01008000u : 0x000E2000u;
+    u32 mcrs_base = (kind == OTA_STAGE_NRF_TECHO_QSPI) ? 0x01000000u : 0x000DA000u;
 
     if (rec_addr != 0u) {
         u8 tmp4[4];
@@ -1794,7 +1776,7 @@ static void rep_boot_init(void) {
     if (!rb_hit) g_rptr_trial = mc_fwstate_boot_trial(g_fw_st);
     if (g_rptr_trial == 2u) {
         mc_crash_record(NULL, CRASH_OTA_ROLLBACK, (u32)(uintptr_t)&rep_boot_init, 0u, 0u, 0u, 0u);
-        if (bid == BOARD_TECHO) {
+        if (kind == OTA_STAGE_NRF_TECHO_QSPI) {
             app_techo_rollback();
         }
     }
@@ -1802,7 +1784,7 @@ static void rep_boot_init(void) {
     if (clen > 0u) hal_serial_write(g_cli_resp, clen);
     mc_fault_marker_report();
 
-    mc_ota_init(g_ota_sess, &g_app_ota_vt, (void *)(uintptr_t)board_config);
+    mc_ota_init(g_ota_sess, &g_app_ota_vt, (void *)&g_board_desc);
     mc_fwpull_next_backoff_ms(0u, 0u);
 
     u32 loaded = mc_repeater_load_mcrs_flash(&g_node_state, (const FlashOps *)g_app_flash_ops, mcrs_base, g_plan_buf);
@@ -1887,7 +1869,7 @@ static void rep_boot_init(void) {
     g_low_batt_sleep_req = 0u;
     mc_fwpull_init(now, 1u);
     {
-        u8 has_rb = (bid == BOARD_TECHO) ? 1u : 0u;
+        u8 has_rb = (g_board_desc.hw_caps & HW_CAP_OTA_ROLLBACK) ? 1u : 0u;
         u8 outc   = (g_rptr_trial == 2u) ? (u8)FWP_BOOT_ROLLED_BACK
                   : (g_rptr_trial == 1u) ? (u8)FWP_BOOT_UPDATED
                                          : (u8)FWP_BOOT_NORMAL;
@@ -1928,23 +1910,17 @@ static void rep_boot_init(void) {
 
 #if defined(ARCH_RV32)
     rep_strlcpy(g_node_state.node_name, "XIAO-C6-Rptr", sizeof(g_node_state.node_name));
-    g_node_state.board_id = BOARD_XIAO_C6;
-    g_node_state.radio.tx_power = 22;
-    g_node_state.radio.flags = 0x01u;
-    g_node_state.radio.sync_word_hi = 0x12u;
-    g_node_state.radio.sync_word_lo = 0x00u;
     g_node_state.tx_delay_factor = 10u;
     g_node_state.flags = (u16)(1u | NODE_FLAG_ADVERT);
 #else /* ARCH_XTENSA */
-    const char *bname = *(const char * const *)(g_board_cfg + BCFG_OFF_NAME_PTR);
-    rep_strlcpy(g_node_state.node_name, bname ? bname : "ESP32S3-Rptr", sizeof(g_node_state.node_name));
-    g_node_state.board_id = g_board_cfg[BCFG_OFF_BOARD_ID];
-    g_node_state.radio.tx_power = (i8)g_board_cfg[BCFG_OFF_TX_DBM];
-    g_node_state.radio.flags = g_board_cfg[BCFG_OFF_RADIO_FLAGS];
-    g_node_state.radio.sync_word_hi = 0x14u;
-    g_node_state.radio.sync_word_lo = 0x24u;
+    rep_strlcpy(g_node_state.node_name, g_board_desc.name_ptr ? g_board_desc.name_ptr : "ESP32S3-Rptr", sizeof(g_node_state.node_name));
     g_node_state.flags = 1u;
 #endif
+    g_node_state.board_id = g_board_desc.board_id;
+    g_node_state.radio.tx_power = g_board_desc.default_tx_dbm;
+    g_node_state.radio.flags = g_board_desc.radio_flags;
+    g_node_state.radio.sync_word_hi = g_board_desc.sync_word_hi;
+    g_node_state.radio.sync_word_lo = g_board_desc.sync_word_lo;
     rep_strlcpy(g_node_state.admin_pass, "password", sizeof(g_node_state.admin_pass));
     g_node_state.radio.freq_hz = DEFAULT_FREQ_HZ;
     g_node_state.radio.bw_hz = DEFAULT_BW_HZ;

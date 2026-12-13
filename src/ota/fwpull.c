@@ -13,6 +13,7 @@
  *     auto-reboots, and clear boot trial / updated / rollback status.
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 #include "mc_comp.h"
 #include "mc_ota.h"
 
@@ -148,6 +149,10 @@ static FwPullState g_fwp;
  * Board / Transport Capability Helpers
  * ============================================================================ */
 static u32 fwp_board_has_rollback(const NodeState *node) {
+    const McBoardDesc *bd = mc_board_desc();
+    if (bd && (!node || node->board_id == 0u || node->board_id == bd->board_id)) {
+        return (bd->hw_caps & HW_CAP_OTA_ROLLBACK) ? 1u : 0u;
+    }
 #if defined(ARCH_ARM)
     return (node && node->board_id == BOARD_TECHO) ? 1u : 0u;
 #else
@@ -158,6 +163,8 @@ static u32 fwp_board_has_rollback(const NodeState *node) {
 
 #if MC_HAS_WIFI
 static u32 fwp_board_has_wifi(void) {
+    const McBoardDesc *bd = mc_board_desc();
+    if (bd) return (bd->hw_caps & HW_CAP_WIFI) ? 1u : 0u;
 #if defined(ARCH_ARM)
     return 0u;
 #else
@@ -413,13 +420,11 @@ static u32 fwp_build_own_query(const NodeState *node, void *ota_sess, u32 for_lo
     if (for_lora && g_fwp.by_hand != FWP_HAND_UPDATE && max_file > FWSHARE_MAX_LORA_FILE) {
         max_file = FWSHARE_MAX_LORA_FILE;
     }
-    /* On nRF52840 in-place boards, cap below 2/3 of staging if smaller */
-#if defined(ARCH_ARM)
-    if (node->board_id != BOARD_TECHO) {
+    /* On single-slot in-place boards (no rollback), cap below 2/3 of staging if smaller */
+    if (!fwp_board_has_rollback(node)) {
         u32 cap23 = mc_udiv32(slot_cap * 2u, 3u);
         if (max_file > cap23) max_file = cap23;
     }
-#endif
     q->max_file = max_file;
     return 1u;
 }
@@ -833,12 +838,7 @@ static u32 fwp_do_commit(NodeState *node, void *ota_sess, u32 now_ms) {
         g_fwp.at_ms   = now_ms + FWP_RETRY_LATER_MS;
         return 0u;
     }
-    u8 allow_nrb = 0u;
-#if defined(ARCH_ARM)
-    if (node && node->board_id != BOARD_TECHO) allow_nrb = 1u;
-#else
-    (void)node;
-#endif
+    u8 allow_nrb = !fwp_board_has_rollback(node) ? 1u : 0u;
     u8 rsp[8];
     u32 rlen = mc_ota_handle_req(ota_sess, (u8)REQ_TYPE_OTA_COMMIT, &allow_nrb, 1u, rsp, sizeof(rsp));
     if (rlen >= 1u && rsp[0] == (u8)OTA_ERR_OK) {

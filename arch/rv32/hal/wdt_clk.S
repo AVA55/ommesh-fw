@@ -9,6 +9,8 @@
  *   LP_AON   = 0x600B1000 (SYS_CFG=0x34, bit31 = HPSYS_SW_RESET)
  * ============================================================================ */
 
+.include "board_desc_consts.inc"
+
 .equ LP_WDT_BASE,               0x600B1C00
 .equ LP_WDT_CONFIG0,            0x00
 .equ LP_WDT_WPROTECT,           0x18
@@ -28,6 +30,7 @@
 .weak g_esp_sim_flash_ptr
 .weak g_c6_ble_up
 .weak g_c6_wifi_up
+.weak g_board_desc
 
 .equ PCR_BASE,                  0x60096000
 .equ PCR_TIMG0_WDT_CLK_CONF,    0x20
@@ -67,8 +70,7 @@
 .equ GPIO_BASE,                 0x60091000
 .equ GPIO_IN,                   0x3C
 .equ GPIO_STATUS_W1TC,          0x4C
-.equ GPIO_PIN1,                 0x78
-.equ GPIO_PIN9,                 0x98
+.equ GPIO_PIN_BASE,             0x74
 
 .equ USB_JTAG_BASE_WDT,         0x6000F000
 .equ USB_EP1_CONF_WDT,          0x04
@@ -493,23 +495,38 @@ hal_idle_sleep_ms:
     beqz    t0, 1f
     lw      t0, 0(t0)
     bnez    t0, .Lslp_zero
-1:  /* Immediate wake checks before arming IRQs: DIO11==1, BOOT==0, or USB RX avail */
-    li      t0, GPIO_BASE
+1:  /* Immediate wake checks before arming IRQs: DIO==1, BTN==0, or USB RX avail */
+    la      t3, g_board_desc
+    li      t4, 0xFF
+    li      t5, 0xFF
+    beqz    t3, 11f
+    lbu     t4, BDESC_RADIO_DIO_IRQ(t3)
+    lbu     t5, BDESC_BTN_PIN(t3)
+11: li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
-    andi    t2, t1, (1 << 1)
+    li      t6, 31
+    bgeu    t4, t6, 12f
+    srl     t2, t1, t4
+    andi    t2, t2, 1
     bnez    t2, .Lslp_zero
-    andi    t2, t1, (1 << 9)
+12: bgeu    t5, t6, 13f
+    srl     t2, t1, t5
+    andi    t2, t2, 1
     beqz    t2, .Lslp_zero
-    li      t0, USB_JTAG_BASE_WDT
+13: li      t0, USB_JTAG_BASE_WDT
     lw      t1, USB_EP1_CONF_WDT(t0)
     andi    t1, t1, (1 << 2)
     bnez    t1, .Lslp_zero
 
-    addi    sp, sp, -32
-    sw      ra, 28(sp)
-    sw      s0, 24(sp)
-    sw      s1, 20(sp)
-    sw      s2, 16(sp)
+    addi    sp, sp, -48
+    sw      ra, 44(sp)
+    sw      s0, 40(sp)
+    sw      s1, 36(sp)
+    sw      s2, 32(sp)
+    sw      s3, 28(sp)
+    sw      s4, 24(sp)
+    mv      s3, t4                      /* s3 = dio_pin */
+    mv      s4, t5                      /* s4 = btn_pin */
 
     li      t0, 2000
     bleu    a0, t0, 2f
@@ -561,29 +578,41 @@ hal_idle_sleep_ms:
     sw      t1, SYSTIMER_INT_CLR(t0)
     sw      t1, SYSTIMER_INT_ENA(t0)
 
-    /* Arm GPIO1 (LR2021 DIO11, high level) & GPIO9 (BOOT BTN, low level) */
+    /* Arm DIO (high level) & BTN (low level) GPIO wakeups from g_board_desc */
     li      t0, GPIO_BASE
-    li      t1, ((1 << 1) | (1 << 9))
+    li      t1, -1
     sw      t1, GPIO_STATUS_W1TC(t0)
+    li      t6, 31
+    bgeu    s3, t6, 21f
+    slli    t2, s3, 2
+    add     t2, t2, t0
     li      t1, ((5 << 7) | (1 << 13))
-    sw      t1, GPIO_PIN1(t0)
+    sw      t1, GPIO_PIN_BASE(t2)
+21: bgeu    s4, t6, 22f
+    slli    t2, s4, 2
+    add     t2, t2, t0
     li      t1, ((4 << 7) | (1 << 13))
-    sw      t1, GPIO_PIN9(t0)
-
+    sw      t1, GPIO_PIN_BASE(t2)
+22:
     /* Arm USB_DEVICE RX wakeup (SERIAL_OUT_RECV_PKT_INT = bit 2) */
     li      t0, USB_JTAG_BASE_WDT
     li      t1, (1 << 2)
     sw      t1, USB_INT_CLR_WDT(t0)
     sw      t1, USB_INT_ENA_WDT(t0)
 
-    /* Final race check: bail before WFI if DIO11/BOOT/USB just triggered */
+    /* Final race check: bail before WFI if DIO/BTN/USB just triggered */
     li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
-    andi    t2, t1, (1 << 1)
+    li      t6, 31
+    bgeu    s3, t6, 23f
+    srl     t2, t1, s3
+    andi    t2, t2, 1
     bnez    t2, .Lslp_cleanup
-    andi    t2, t1, (1 << 9)
+23: bgeu    s4, t6, 24f
+    srl     t2, t1, s4
+    andi    t2, t2, 1
     beqz    t2, .Lslp_cleanup
-    li      t0, USB_JTAG_BASE_WDT
+24: li      t0, USB_JTAG_BASE_WDT
     lw      t1, USB_EP1_CONF_WDT(t0)
     andi    t1, t1, (1 << 2)
     bnez    t1, .Lslp_cleanup
@@ -620,9 +649,16 @@ hal_idle_sleep_ms:
 
     /* Clear GPIO wakeups */
     li      t0, GPIO_BASE
-    sw      zero, GPIO_PIN1(t0)
-    sw      zero, GPIO_PIN9(t0)
-    li      t1, ((1 << 1) | (1 << 9))
+    li      t6, 31
+    bgeu    s3, t6, 31f
+    slli    t2, s3, 2
+    add     t2, t2, t0
+    sw      zero, GPIO_PIN_BASE(t2)
+31: bgeu    s4, t6, 32f
+    slli    t2, s4, 2
+    add     t2, t2, t0
+    sw      zero, GPIO_PIN_BASE(t2)
+32: li      t1, -1
     sw      t1, GPIO_STATUS_W1TC(t0)
 
     /* Restore original mstatus.MIE state (preserves BLE IRQ 1!) */
@@ -632,11 +668,13 @@ hal_idle_sleep_ms:
 4:  call    hal_millis
     sub     a0, a0, s1
 
-    lw      s2, 16(sp)
-    lw      s1, 20(sp)
-    lw      s0, 24(sp)
-    lw      ra, 28(sp)
-    addi    sp, sp, 32
+    lw      s4, 24(sp)
+    lw      s3, 28(sp)
+    lw      s2, 32(sp)
+    lw      s1, 36(sp)
+    lw      s0, 40(sp)
+    lw      ra, 44(sp)
+    addi    sp, sp, 48
     ret
 .Lslp_zero:
     li      a0, 0
@@ -660,19 +698,26 @@ hal_power_off:
     lw      t0, 0(t0)
     bnez    t0, .Lrpo_ret
 1:
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    sw      s0, 8(sp)
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    sw      s2, 16(sp)
 
     call    hal_wdt_disable
     li      a0, 0
     call    hal_led_set
 
-    /* Wait until GPIO9 (BOOT) is released (HIGH), bounded to 5s, + 80ms debounce */
+    la      t0, g_board_desc
+    lbu     s1, BDESC_BTN_PIN(t0)       /* s1 = btn_pin */
+    lbu     s2, BDESC_RADIO_DIO_IRQ(t0) /* s2 = dio_pin */
+
+    /* Wait until BTN is released (HIGH), bounded to 5s, + 80ms debounce */
     li      s0, 500
 2:  li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
-    andi    t1, t1, (1 << 9)
+    srl     t1, t1, s1
+    andi    t1, t1, 1
     bnez    t1, 3f
     li      a0, 10
     call    hal_delay_ms
@@ -681,7 +726,7 @@ hal_power_off:
 3:  li      a0, 80
     call    hal_delay_ms
 
-    /* Mask IRQs and disable SYSTIMER, USB, DIO11 wake sources */
+    /* Mask IRQs and disable SYSTIMER, USB, DIO wake sources */
     csrci   mstatus, 8
     li      t0, SYSTIMER_BASE
     sw      zero, SYSTIMER_INT_ENA(t0)
@@ -692,45 +737,55 @@ hal_power_off:
     li      t1, (1 << 2)
     sw      t1, USB_INT_CLR_WDT(t0)
 
-    /* Arm ONLY GPIO9 (BOOT, low-level IRQ -> PLIC IRQ 5) */
+    /* Arm ONLY BTN (low-level IRQ -> PLIC IRQ 5) */
     li      t0, GPIO_BASE
-    sw      zero, GPIO_PIN1(t0)
-    li      t1, ((1 << 1) | (1 << 9))
+    slli    t2, s2, 2
+    add     t2, t2, t0
+    sw      zero, GPIO_PIN_BASE(t2)
+    li      t1, -1
     sw      t1, GPIO_STATUS_W1TC(t0)
+    slli    t2, s1, 2
+    add     t2, t2, t0
     li      t1, ((4 << 7) | (1 << 13))
-    sw      t1, GPIO_PIN9(t0)
+    sw      t1, GPIO_PIN_BASE(t2)
 
     li      t0, PLIC_MX_BASE
     li      t1, (1 << 5)
     sw      t1, PLIC_ENABLE(t0)
     fence
 
-    /* Sleep in WFI until GPIO9 is pressed LOW */
+    /* Sleep in WFI until BTN is pressed LOW */
 4:  csrsi   mstatus, 8
     wfi
     csrci   mstatus, 8
     li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
-    andi    t1, t1, (1 << 9)
+    srl     t1, t1, s1
+    andi    t1, t1, 1
     bnez    t1, 4b
 
-    /* Disarm GPIO9 IRQ and wait for GPIO9 release BEFORE reboot (avoids download mode!) */
-    sw      zero, GPIO_PIN9(t0)
-    li      t1, (1 << 9)
+    /* Disarm BTN IRQ and wait for BTN release BEFORE reboot (avoids download mode!) */
+    slli    t2, s1, 2
+    add     t2, t2, t0
+    sw      zero, GPIO_PIN_BASE(t2)
+    li      t1, -1
     sw      t1, GPIO_STATUS_W1TC(t0)
     li      t0, PLIC_MX_BASE
     sw      zero, PLIC_ENABLE(t0)
 5:  li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
-    andi    t1, t1, (1 << 9)
+    srl     t1, t1, s1
+    andi    t1, t1, 1
     beqz    t1, 5b
     li      a0, 50
     call    hal_delay_ms
     call    hal_reboot
 
-    lw      s0, 8(sp)
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
+    lw      s2, 16(sp)
+    lw      s1, 20(sp)
+    lw      s0, 24(sp)
+    lw      ra, 28(sp)
+    addi    sp, sp, 32
 .Lrpo_ret:
     ret
 .size hal_power_off, .-hal_power_off
@@ -751,10 +806,11 @@ hal_deep_sleep_sec:
     lw      t0, 0(t0)
     bnez    t0, .Lrds_btn
 1:
-    addi    sp, sp, -16
-    sw      ra, 12(sp)
-    sw      s0, 8(sp)
-    sw      s1, 4(sp)
+    addi    sp, sp, -32
+    sw      ra, 28(sp)
+    sw      s0, 24(sp)
+    sw      s1, 20(sp)
+    sw      s2, 16(sp)
 
     mv      s0, a0                  /* secs */
     bnez    s0, 2f
@@ -766,11 +822,15 @@ hal_deep_sleep_sec:
     li      a0, 0
     call    hal_led_set
 
-    /* Wait for GPIO9 release (+80ms debounce) */
+    la      t0, g_board_desc
+    lbu     s2, BDESC_BTN_PIN(t0)   /* s2 = btn_pin */
+
+    /* Wait for BTN release (+80ms debounce) */
     li      s1, 500
 4:  li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
-    andi    t1, t1, (1 << 9)
+    srl     t1, t1, s2
+    andi    t1, t1, 1
     bnez    t1, 5f
     li      a0, 10
     call    hal_delay_ms
@@ -779,14 +839,15 @@ hal_deep_sleep_sec:
 5:  li      a0, 80
     call    hal_delay_ms
 
-    /* Loop in 1s low-power WFI steps until `secs` elapsed or GPIO9 pressed */
+    /* Loop in 1s low-power WFI steps until `secs` elapsed or BTN pressed */
 .Lrds_loop:
     beqz    s0, .Lrds_timer
     li      a0, 1000
     call    hal_idle_sleep_ms
     li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
-    andi    t1, t1, (1 << 9)
+    srl     t1, t1, s2
+    andi    t1, t1, 1
     beqz    t1, .Lrds_btn_pop
     addi    s0, s0, -1
     j       .Lrds_loop
@@ -796,19 +857,21 @@ hal_deep_sleep_sec:
     j       .Lrds_exit
 
 .Lrds_btn_pop:
-    /* Wait for GPIO9 release before returning */
+    /* Wait for BTN release before returning */
 6:  li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
-    andi    t1, t1, (1 << 9)
+    srl     t1, t1, s2
+    andi    t1, t1, 1
     beqz    t1, 6b
     li      a0, 50
     call    hal_delay_ms
     li      a0, 1
 .Lrds_exit:
-    lw      s1, 4(sp)
-    lw      s0, 8(sp)
-    lw      ra, 12(sp)
-    addi    sp, sp, 16
+    lw      s2, 16(sp)
+    lw      s1, 20(sp)
+    lw      s0, 24(sp)
+    lw      ra, 28(sp)
+    addi    sp, sp, 32
     ret
 
 .Lrds_btn:

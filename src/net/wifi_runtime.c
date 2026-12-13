@@ -5,6 +5,7 @@
  * ============================================================================ */
 #include "mc_core.h"
 #include "mc_net.h"
+#include "mc_board.h"
 #include "mc_ota.h"
 
 /* Optional weak HAL / app symbols */
@@ -33,7 +34,6 @@ extern u8        g_rptr_mqtt_iata[]  __attribute__((weak));
 extern u32       g_rptr_mqtt_brokers __attribute__((weak));
 extern u32       mc_cli_get_mqtt_flags(void) __attribute__((weak));
 #endif
-extern u32       g_board_cfg[]       __attribute__((weak));
 extern PowerSaveState g_ps_state     __attribute__((weak));
 extern u32       g_s3_ble_running    __attribute__((weak));
 extern u32       g_esp_booted_slot   __attribute__((weak));
@@ -668,12 +668,10 @@ static u32 wrt_mqtt_publish(u32 idx, const NodeState *node, const char *leaf,
 }
 
 static const u8 *wrt_board_model_cstr(void) {
+    const McBoardDesc *bd = mc_board_desc();
+    if (bd && bd->name_ptr) return (const u8 *)bd->name_ptr;
 #if defined(ARCH_RV32)
     return (const u8 *)"XIAO C6";
-#elif defined(ARCH_XTENSA)
-    const u32 *bcfg = (const u32 *)mc_weak_ptr(g_board_cfg);
-    if (bcfg) return (const u8 *)(uintptr_t)bcfg[7];
-    return 0;
 #else
     return 0;
 #endif
@@ -1179,11 +1177,10 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem, u32 now_ms) {
                         body[3] = 8u;
                         memcpy(body + 8u, k_fw_brand, 9u);
                         const char *mname = k_fw_brand;
-#if defined(ARCH_XTENSA)
-                        const u32 *bcfg = (const u32 *)mc_weak_ptr(g_board_cfg);
-                        if (bcfg && bcfg[7] != 0u) mname = (const char *)(uintptr_t)bcfg[7];
-#elif defined(ARCH_RV32)
-                        mname = "XIAO C6";
+                        const McBoardDesc *bd = mc_board_desc();
+                        if (bd && bd->name_ptr) mname = bd->name_ptr;
+#if defined(ARCH_RV32)
+                        else mname = "XIAO C6";
 #endif
                         for (u32 k = 0; k < 39u && mname[k] != 0; k++) body[20u + k] = (u8)mname[k];
                         memcpy(body + 60u, k_fw_ver, 14u);

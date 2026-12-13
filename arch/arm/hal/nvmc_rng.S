@@ -46,10 +46,7 @@
     .equ SCB_AIRCR,             0xE000ED0C
     .equ AIRCR_SYSRESET,        0x05FA0004
 
-    .equ BCFG_BATT_AIN,         21
-    .equ BCFG_BATT_EN,          22
-    .equ BCFG_BATT_GAIN,        23
-    .equ BCFG_BATT_MV_X1000,    24
+    .include "board_desc_consts.inc"
 
     .bss
     .align 2
@@ -305,20 +302,20 @@ hal_is_sim:
 
 /* ----------------------------------------------------------------------------
  * u32 hal_read_batt_mv()
- * Reads 12-bit SAADC sample from board_config battery pin and scales to mV.
+ * Reads 12-bit SAADC sample from g_board_desc battery pin and scales to mV.
  * ---------------------------------------------------------------------------- */
     .global hal_read_batt_mv
     .type hal_read_batt_mv, %function
     .thumb_func
 hal_read_batt_mv:
     push    {r4-r6, lr}
-    ldr     r4, =board_config
-    ldrb    r5, [r4, #BCFG_BATT_AIN]
+    ldr     r4, =g_board_desc
+    ldrb    r5, [r4, #BDESC_BATT_AIN]
     cmp     r5, #0
     beq     .Lbatt_zero
 
     /* Enable battery voltage divider if board has batt_en_pin */
-    ldrb    r0, [r4, #BCFG_BATT_EN]
+    ldrb    r0, [r4, #BDESC_BATT_EN_PIN]
     cmp     r0, #0xFF
     beq     1f
     movs    r1, #1
@@ -338,7 +335,7 @@ hal_read_batt_mv:
     str     r0, [r6, #SAADC_CH0_PSELN]
 
     /* CH0.CONFIG: GAIN=(batt_gain << 8), REFSEL=Internal(0), TACQ=40us(5<<16), BURST=1(1<<24) */
-    ldrb    r0, [r4, #BCFG_BATT_GAIN]
+    ldrb    r0, [r4, #BDESC_BATT_GAIN]
     lsls    r0, r0, #8
     orr     r0, r0, #(5 << 16)
     orr     r0, r0, #(1 << 24)
@@ -408,7 +405,7 @@ hal_read_batt_mv:
     str     r0, [r6, #SAADC_ENABLE]
 
     /* Disable divider pin */
-    ldrb    r0, [r4, #BCFG_BATT_EN]
+    ldrb    r0, [r4, #BDESC_BATT_EN_PIN]
     cmp     r0, #0xFF
     beq     9f
     movs    r1, #0
@@ -428,9 +425,9 @@ hal_read_batt_mv:
     beq     .Lbatt_def_scale
 
     /* Custom adc.multiplier (divider ratio x1000): compute pin_mv from 12-bit
-     * SAADC sample and BCFG_BATT_GAIN (600 mV internal ref: gain 0..5 -> V_fs = (6-gain)*600 mV),
+     * SAADC sample and BDESC_BATT_GAIN (600 mV internal ref: gain 0..5 -> V_fs = (6-gain)*600 mV),
      * then batt_mv = (pin_mv * adc_mult_x1000 + 500) / 1000. */
-    ldrb    r1, [r4, #BCFG_BATT_GAIN]
+    ldrb    r1, [r4, #BDESC_BATT_GAIN]
     cmp     r1, #5
     it      hi
     movhi   r1, #0                  /* guard invalid gain -> GAIN1_6 (3600 mV) */
@@ -447,7 +444,7 @@ hal_read_batt_mv:
     b       .Lbatt_ema_chk
 
 .Lbatt_def_scale:
-    ldrh    r1, [r4, #BCFG_BATT_MV_X1000]
+    ldrh    r1, [r4, #BDESC_BATT_SCALE]
     mul     r0, r0, r1
     movw    r1, #1000
     udiv    r0, r0, r1

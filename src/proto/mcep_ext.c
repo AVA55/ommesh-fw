@@ -5,6 +5,7 @@
 
 #include "mc_types.h"
 #include "mc_core.h"
+#include "mc_board.h"
 #include "mc_alerts.h"
 
 #define MCEP_ERR_UNSUPPORTED    1u
@@ -14,12 +15,7 @@
 #define ACL_MAX_PER_PAGE        21u
 #define DUTY_MIN_CREDIT_MS      100u
 
-/* Weak links to optional companion / board modules */
-#if defined(ARCH_ARM)
-__attribute__((weak)) extern const u8 board_config[];
-#elif defined(ARCH_XTENSA)
-__attribute__((weak)) extern const u8 g_board_cfg[];
-#endif
+/* Weak links to optional companion modules */
 #if !defined(ROLE_REPEATER)
 __attribute__((weak)) extern u32    g_comp_contact_cnt;
 __attribute__((weak)) extern u8     g_comp_contacts[];
@@ -325,36 +321,31 @@ u8  g_mcep_last_dgram[192];
 static const char k_mcep_ver[] = OMMESH_FW_VER;
 
 static u8 mcep_resolve_board(const NodeState *node) {
+    const McBoardDesc *bd = mc_board_desc();
     u8 bid = node ? node->board_id : 0u;
-#if defined(ARCH_ARM)
-    if (bid == 0) {
-        const u8 *bc = (const u8 *)mc_weak_ptr((void *)board_config);
-        if (bc) bid = bc[0];
+    if (bd && (bid == 0u || bid == bd->board_id)) {
+        return bd->mcep_board_id;
     }
-    switch (bid) {
-        case BOARD_TECHO:      return MCEP_BOARD_T_ECHO;
-        case BOARD_T114:       return MCEP_BOARD_HELTEC_T114;
-        case BOARD_T096:       return MCEP_BOARD_HELTEC_T096;
-        case BOARD_MESHPOCKET: return MCEP_BOARD_HELTEC_MESH_POCKET;
-        case BOARD_PROMICRO:
-        default:               return MCEP_BOARD_PROMICRO;
-    }
-#elif defined(ARCH_RV32)
-    if (bid == 0 || bid == BOARD_XIAO_C6) return MCEP_BOARD_XIAO_C6;
-    return bid;
-#else /* ARCH_XTENSA */
-    if (bid == 0) {
-        const u8 *bc = (const u8 *)mc_weak_ptr((void *)g_board_cfg);
-        if (bc) bid = bc[0];
-    }
-    switch (bid) {
-        case 0:
-        case BOARD_HELTEC_V4:    return MCEP_BOARD_HELTEC_V4;
-        case BOARD_HELTEC_V3:    return MCEP_BOARD_HELTEC_V3;
-        case BOARD_HELTEC_PAPER: return MCEP_BOARD_HELTEC_PAPER;
-        case BOARD_T3S3:         return MCEP_BOARD_T3S3;
-        default:                 return bid;
-    }
+    static const u8 k_bid_to_mcep[11] = {
+        0u,
+        MCEP_BOARD_PROMICRO,            /* 1  BOARD_PROMICRO */
+        MCEP_BOARD_T_ECHO,              /* 2  BOARD_TECHO */
+        MCEP_BOARD_HELTEC_T114,         /* 3  BOARD_T114 */
+        MCEP_BOARD_HELTEC_T096,         /* 4  BOARD_T096 */
+        MCEP_BOARD_HELTEC_MESH_POCKET,  /* 5  BOARD_MESHPOCKET */
+        MCEP_BOARD_XIAO_C6,             /* 6  BOARD_XIAO_C6 */
+        MCEP_BOARD_HELTEC_V4,           /* 7  BOARD_HELTEC_V4 */
+        MCEP_BOARD_HELTEC_V3,           /* 8  BOARD_HELTEC_V3 */
+        MCEP_BOARD_HELTEC_PAPER,        /* 9  BOARD_HELTEC_PAPER */
+        MCEP_BOARD_T3S3,                /* 10 BOARD_T3S3 */
+    };
+    if (bid >= 1u && bid <= 10u) return k_bid_to_mcep[bid];
+#if defined(ARCH_RV32)
+    return MCEP_BOARD_XIAO_C6;
+#elif defined(ARCH_XTENSA)
+    return MCEP_BOARD_HELTEC_V4;
+#else
+    return MCEP_BOARD_PROMICRO;
 #endif
 }
 
@@ -367,49 +358,33 @@ static u32 mcep_push_feat(u8 *dst, u32 cnt, u32 max_cnt, u8 id, u8 ver) {
 
 static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_role,
                                u8 *dst, u32 max_cnt) {
-    u32 n = 0u;
-#if defined(ARCH_ARM)
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SCREEN, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_LED, 1u);
-    if (wire_board == MCEP_BOARD_T_ECHO || wire_board == MCEP_BOARD_HELTEC_T114) {
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_GPS, 1u);
-    }
-    if (wire_board == MCEP_BOARD_HELTEC_T096) {
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_FEM_LNA, 1u);
-    }
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ADC_MULT, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_OTA, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROLLBACK, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_TIMESYNC, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SENSORS, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_POWERSAVE, 1u);
-    if (wire_role == MCEP_ROLE_COMPANION) {
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_PEER_DATA, 1u);
-#ifdef MC_ALERT_FEATURE
-        if (wire_board == MC_ALERT_WIRE_BOARD) {
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERTS, 1u);
-#if MC_ALERT_HAS_PIEZO
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_PIEZO, 1u);
-#endif
-#ifdef MC_ALERT_EXT_LED
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_EXT_LED, 1u);
-#endif
-#if MC_ALERT_HAS_PIEZO
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_FOCUS, 1u);
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_REMINDER, 1u);
-#endif
-        }
-#endif
+    const McBoardDesc *bd = mc_board_desc();
+    u32 caps;
+    if (bd) {
+        caps = bd->hw_caps;
     } else {
-        if (node && ((node->flags & 0x0004u) || node->role == MC_ADV_TYPE_ROOM)) {
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROOM, 1u);
+        /* Fallback for unit tests that do not link a board.S descriptor */
+#if defined(ARCH_RV32)
+        caps = HW_CAP_LED | HW_CAP_WIFI;
+#elif defined(ARCH_XTENSA)
+        caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_ADC_MULT;
+        if (wire_board == MCEP_BOARD_HELTEC_V4) caps |= HW_CAP_FEM_LNA;
+#else
+        caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_ADC_MULT;
+        if (wire_board == MCEP_BOARD_T_ECHO || wire_board == MCEP_BOARD_HELTEC_T114) {
+            caps |= HW_CAP_GPS;
         }
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_BLE_OTA, 1u);
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ACL_PAGES, 1u);
+        if (wire_board == MCEP_BOARD_HELTEC_T096) caps |= HW_CAP_FEM_LNA;
+#endif
     }
-#elif defined(ARCH_RV32)
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_LED, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_WIFI, 1u);
+
+    u32 n = 0u;
+    if (caps & HW_CAP_SCREEN)   n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SCREEN, 1u);
+    if (caps & HW_CAP_LED)      n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_LED, 1u);
+    if (caps & HW_CAP_WIFI)     n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_WIFI, 1u);
+    if (caps & HW_CAP_GPS)      n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_GPS, 1u);
+    if (caps & HW_CAP_FEM_LNA)  n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_FEM_LNA, 1u);
+    if (caps & HW_CAP_ADC_MULT) n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ADC_MULT, 1u);
     n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_OTA, 1u);
     n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROLLBACK, 1u);
     n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_TIMESYNC, 1u);
@@ -418,18 +393,22 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
     if (wire_role == MCEP_ROLE_COMPANION) {
         n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_PEER_DATA, 1u);
 #ifdef MC_ALERT_FEATURE
-        if (wire_board == MC_ALERT_WIRE_BOARD) {
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERTS, 1u);
-#if MC_ALERT_HAS_PIEZO
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_PIEZO, 1u);
-#endif
+        u8 alert_wb = mc_alert_wire_board();
+        if (wire_board == alert_wb) {
+            u32 has_piezo = bd ? ((bd->alert_outputs & 0x06u) != 0u) : (u32)MC_ALERT_HAS_PIEZO;
+            u32 has_ext   = bd ? ((caps & HW_CAP_ALERT_EXT_LED) != 0u) :
 #ifdef MC_ALERT_EXT_LED
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_EXT_LED, 1u);
+                                 1u;
+#else
+                                 0u;
 #endif
-#if MC_ALERT_HAS_PIEZO
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_FOCUS, 1u);
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_REMINDER, 1u);
-#endif
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERTS, 1u);
+            if (has_piezo) n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_PIEZO, 1u);
+            if (has_ext)   n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_EXT_LED, 1u);
+            if (has_piezo) {
+                n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_FOCUS, 1u);
+                n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_REMINDER, 1u);
+            }
         }
 #else
         (void)wire_board;
@@ -440,50 +419,12 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
             n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROOM, 1u);
         }
         n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_BLE_OTA, 1u);
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_WIFI_OTA, 1u);
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_MQTT, 1u);
+        if (caps & HW_CAP_WIFI) {
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_WIFI_OTA, 1u);
+            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_MQTT, 1u);
+        }
         n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ACL_PAGES, 1u);
     }
-#else /* ARCH_XTENSA */
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SCREEN, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_LED, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_WIFI, 1u);
-    if (wire_board == MCEP_BOARD_HELTEC_V4) {
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_FEM_LNA, 1u);
-    }
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ADC_MULT, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_OTA, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROLLBACK, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_TIMESYNC, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SENSORS, 1u);
-    n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_POWERSAVE, 1u);
-    if (wire_role == MCEP_ROLE_COMPANION) {
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_PEER_DATA, 1u);
-#ifdef MC_ALERT_FEATURE
-        if (wire_board == MC_ALERT_WIRE_BOARD) {
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERTS, 1u);
-#if MC_ALERT_HAS_PIEZO
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_PIEZO, 1u);
-#endif
-#ifdef MC_ALERT_EXT_LED
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_EXT_LED, 1u);
-#endif
-#if MC_ALERT_HAS_PIEZO
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_FOCUS, 1u);
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ALERT_REMINDER, 1u);
-#endif
-        }
-#endif
-    } else {
-        if (node && ((node->flags & 0x0004u) || node->role == MC_ADV_TYPE_ROOM)) {
-            n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ROOM, 1u);
-        }
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_BLE_OTA, 1u);
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_WIFI_OTA, 1u);
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_MQTT, 1u);
-        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ACL_PAGES, 1u);
-    }
-#endif
     return n;
 }
 

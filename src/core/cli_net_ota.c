@@ -3,6 +3,7 @@
  * Shared across all 3 ISAs (ARM, RV32, Xtensa) & both Repeater and Companion.
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 
 #if MC_HAS_WIFI
 #if !defined(ROLE_COMPANION)
@@ -847,7 +848,10 @@ u32 mc_cli_fw_ota_cmd(NodeState *node, u32 serial, u32 is_comp,
         if (trb && trb() != 0u) {
             mc_buf_puts(resp, cap, &pos, "OK - switching to previous fw, rebooting in 2s (~15s offline)");
         } else {
-            if (node && node->board_id != BOARD_TECHO) {
+            const McBoardDesc *bd = mc_board_desc();
+            u32 has_rb = bd ? ((bd->hw_caps & HW_CAP_OTA_ROLLBACK) != 0u)
+                            : (node && node->board_id == BOARD_TECHO);
+            if (!has_rb) {
                 mc_buf_puts(resp, cap, &pos, "Error: rollback not supported on this board (single slot)");
                 return pos;
             }

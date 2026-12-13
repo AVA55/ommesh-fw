@@ -599,9 +599,9 @@ sd_ble_start:
     ldr     r0, =SD_APP_VECTORS
     svc     #SVC_SD_VTOR_SET
 
-    /* LFCLK config from board_config[38]: XTAL [1,0,0,0] or RC [0,16,2,1] */
-    ldr     r0, =board_config
-    ldrb    r0, [r0, #BCFG_LFCLK_SRC]
+    /* LFCLK config from g_board_desc[BDESC_LFCLK_SRC]: XTAL [1,0,0,0] or RC [0,16,2,1] */
+    ldr     r0, =g_board_desc
+    ldrb    r0, [r0, #BDESC_LFCLK_SRC]
     cmp     r0, #1
     bne     3f
     movs    r0, #1; strb r0, [sp, #16]

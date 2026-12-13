@@ -3,6 +3,7 @@
  * Replaces arch/{arm,rv32,xtensa}/core/companion/comp_storage.inc.
  * ============================================================================ */
 #include "mc_comp.h"
+#include "mc_board.h"
 #include "mc_alerts.h"
 
 extern u32 mc_storage_save_pair_safe(const FlashOps *fl, u32 a, u32 b, const u8 *in, u32 len) __attribute__((weak));
@@ -15,12 +16,6 @@ extern i32 mc_storage_log_find_latest(const void *fl_ptr, u32 start, u32 end,
 extern u32  g_fem_lna_en __attribute__((weak));
 extern GpsCliCfg g_gps_cli_cfg __attribute__((weak));
 extern void mc_stats_note_err_event(void) __attribute__((weak));
-
-#if defined(ARCH_ARM)
-/* +24 of board_config is batt_mv_x1000 (hal_read_batt_mv board default, ARM layout) */
-__attribute__((weak)) extern const u8 board_config[];
-#define BCFG_BATT_MV_X1000 24u
-#endif
 
 OtaPolicy g_comp_ota_policy;
 u8        g_comp_ota_roots[128];
@@ -527,12 +522,12 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
     }
 #if defined(ARCH_ARM)
     if (adc_format == (ADC_SEEN | RUST_ACK | RUST_PATH)) {
-        const u8 *bc = (const u8 *)mc_weak_ptr((void *)board_config);
+        const McBoardDesc *bd = mc_board_desc();
         u32 am = node->adc_mult_x1000;
         /* Recognized legacy Rust record: use the default board scale only
          * when the imported divider ratio maps to it (T096: 4.900 -> 4307).
          * Native records already use mV per ADC LSB. */
-        if (bc && am != 0u && ((am * 3600u + 2048u) / 4096u) == mc_rd_le16(bc + BCFG_BATT_MV_X1000))
+        if (bd && am != 0u && ((am * 3600u + 2048u) / 4096u) == (u32)bd->batt_scale)
             node->adc_mult_x1000 = 0u;
     }
 #endif
@@ -1274,11 +1269,8 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     g_comp_ota_policy.root_cnt  = 0u;
     g_comp_ota_policy.owners    = g_comp_ota_owners;
     g_comp_ota_policy.owner_cnt = 0u;
-#if defined(ARCH_RV32)
-    g_comp_ota_policy.board_id  = MCEP_BOARD_XIAO_C6;
-#else
-    g_comp_ota_policy.board_id  = 0u;
-#endif
+    const McBoardDesc *bd = mc_board_desc();
+    g_comp_ota_policy.board_id  = bd ? bd->mcep_board_id : 0u;
     g_comp_ota_policy.role_id   = MCEP_ROLE_COMPANION;
     g_comp_ota_policy._pad      = 0u;
     g_comp_ota_policy.min_build = (u32)(MCFW_COUNTER);

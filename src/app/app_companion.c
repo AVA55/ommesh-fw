@@ -6,6 +6,7 @@
  *   - Xtensa LX7 (ESP32-S3):    Heltec V4/V3/Paper, LilyGo T3-S3 (SX1262 + BLE + Wi-Fi)
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 #include "mc_hal.h"
 #include "mc_fault_marker.h"
 #include "mc_comp.h"
@@ -59,14 +60,6 @@ extern i16  g_ui_last_rssi __attribute__((weak));
 
 #if defined(ARCH_ARM)
 /* --- ARM Cortex-M4 (nRF52840) HAL & app_common --- */
-#define BCFG_BOARD_ID           0u
-#define BCFG_RADIO_FLAGS        1u
-#define BCFG_TX_POWER           2u
-#define BCFG_DISP_TYPE          3u
-#define BCFG_BTN_PIN            20u
-#define BCFG_FLASH_ADDR         48u
-#define BCFG_FLASH_SIZE         52u
-
 #define LFS_UPSTREAM_ADDR       0x000ED000u
 #define LFS_UPSTREAM_SIZE       0x00007000u
 #define UI_PREFS_FLASH_A        0x0008C000u
@@ -74,7 +67,6 @@ extern i16  g_ui_last_rssi __attribute__((weak));
 #define BLE_BONDS_FLASH_A       0x0008A000u
 #define BLE_BONDS_FLASH_B       0x0008B000u
 
-extern const u8 board_config[];
 extern u32  g_fem_lna_en;
 extern u32  g_nrf_sim_flash_ptr;
 extern u32  g_ui_ble_redraw;
@@ -145,15 +137,8 @@ extern u32  mc_ui_render(void *ui, const NodeState *node, u8 *fb);
 #endif
 
 #else /* ARCH_XTENSA (ESP32-S3) */
-#define BCFG_OFF_BOARD_ID       0u
-#define BCFG_OFF_DISPLAY_TYPE   2u
-#define BCFG_OFF_RADIO_FLAGS    3u
-#define BCFG_OFF_TX_DBM         4u
-#define BCFG_OFF_BTN            18u
-#define BCFG_OFF_NAME_PTR       28u
 #define NVM_STAGE_SIZE          4096u
 
-extern const u8 g_board_cfg[];
 extern u32  g_esp_sim_flash_ptr;
 extern u32  g_esp_run_base;
 extern u32  g_esp_run_size;
@@ -489,7 +474,7 @@ static void comp_refresh_ui(u32 now_ms) {
     if (g_comp_screen_dirty != 0u) {
         g_comp_screen_dirty = 0u;
         u8 sm = g_comp_screen_mode;
-        u8 dt = board_config[BCFG_DISP_TYPE];
+        u8 dt = g_board_desc.disp_type;
         if (sm == 2u) {
             g_ui_st[0] = 2u; /* mode = OFF */
             mc_wr_le32(g_ui_st + 8u, 0u);
@@ -498,7 +483,7 @@ static void comp_refresh_ui(u32 now_ms) {
             g_ui_st[16] = 1u; /* manual_off */
             g_ui_st[2] = 0u; /* waking */
             mc_wr_le32(g_ui_st + 8u, 0u);
-        } else if (dt >= 4u) {
+        } else if (dt >= DISP_TYPE_SSD1681) {
             /* Auto on E-Paper: always on */
             g_ui_st[0] = 1u;
             g_ui_st[16] = 0u;
@@ -548,7 +533,7 @@ static void comp_refresh_ui(u32 now_ms) {
     if (g_comp_screen_dirty != 0u) {
         g_comp_screen_dirty = 0u;
         u8 sm = g_comp_screen_mode;
-        u8 dt = g_board_cfg[BCFG_OFF_DISPLAY_TYPE];
+        u8 dt = g_board_desc.disp_type;
         if (sm == 2u) {
             mc_wr_le32(g_ui_st + 20u, 2u);
             mc_wr_le32(g_ui_st + 24u, 0u);
@@ -557,7 +542,7 @@ static void comp_refresh_ui(u32 now_ms) {
             g_ui_st[38] = 1u; /* manual_off */
             mc_wr_le32(g_ui_st + 24u, 0u);
             g_ui_st[7] = 0u;  /* waking */
-        } else if (dt == 2u) {
+        } else if (dt >= DISP_TYPE_SSD1681) {
             /* E-Paper auto -> always on */
             mc_wr_le32(g_ui_st + 20u, 1u);
             g_ui_st[38] = 0u;
@@ -1015,7 +1000,7 @@ static void comp_sync_ble_cfg(void) {
     if (g_comp_pin_dirty != 0u) {
         g_comp_pin_dirty = 0u;
         u32 pin = g_comp_ble_pin;
-        if (pin == 0u && g_node_state.board_id == BOARD_PROMICRO) pin = 123456u;
+        if (pin == 0u && (g_board_desc.hw_caps & HW_CAP_DEFAULT_PIN_123456)) pin = 123456u;
         hal_ble_set_pin(pin);
     }
     if (g_comp_name_dirty != 0u) {
@@ -1514,7 +1499,7 @@ static void comp_toggle_gps(void) {
 
 static void comp_poll_button(u32 now_ms) {
 #if defined(ARCH_ARM)
-    i32 ev = app_poll_button(board_config, g_ui_btn, g_ui_st, now_ms);
+    i32 ev = app_poll_button(&g_board_desc, g_ui_btn, g_ui_st, now_ms);
     if (ev == 0) return;
     mc_powersave_note_activity(now_ms, 3000u);
     if (ev > 0) {
@@ -1925,9 +1910,9 @@ static void comp_idle_sleep(u32 now_ms, u32 active_net) {
  * Boot Initialization Helpers (per-ISA Storage / Trial Rollback / BLE Start)
  * ============================================================================ */
 #if defined(ARCH_ARM)
-static u32 arm_trial_sector(u8 board_id) {
-    if (board_id == BOARD_T096 || board_id == BOARD_MESHPOCKET) return 0x00090000u;
-    if (board_id == BOARD_TECHO) return 0x01008000u;
+static u32 arm_trial_sector(u8 stage_kind) {
+    if (stage_kind == OTA_STAGE_NRF_T096 || stage_kind == OTA_STAGE_NRF_MESHPOCKET) return 0x00090000u;
+    if (stage_kind == OTA_STAGE_NRF_TECHO_QSPI) return 0x01008000u;
     return 0x000E2000u;
 }
 
@@ -1960,7 +1945,8 @@ static void comp_boot_init(void) {
     memset(&g_node_state, 0, sizeof(g_node_state));
     g_node_state.advert_loc_policy = ADVERT_LOC_NONE; /* Companion location is opt-in. */
 
-    u8 bid = board_config[BCFG_BOARD_ID];
+    u8 bid  = g_board_desc.board_id;
+    u8 kind = g_board_desc.ota_stage_kind;
     g_node_state.board_id = bid;
     g_node_state.role = MC_ADV_TYPE_CHAT;
     g_node_state.max_hops = 64u;
@@ -1972,11 +1958,11 @@ static void comp_boot_init(void) {
     g_node_state.radio.bw_hz = DEFAULT_BW_HZ;
     g_node_state.radio.sf = DEFAULT_SF;
     g_node_state.radio.cr = DEFAULT_CR;
-    g_node_state.radio.tx_power = (i8)board_config[BCFG_TX_POWER];
-    g_node_state.radio.flags = board_config[BCFG_RADIO_FLAGS];
+    g_node_state.radio.tx_power = g_board_desc.default_tx_dbm;
+    g_node_state.radio.flags = g_board_desc.radio_flags;
     g_node_state.radio.preamble_len = 32u;
-    g_node_state.radio.sync_word_hi = 0x14u;
-    g_node_state.radio.sync_word_lo = 0x24u;
+    g_node_state.radio.sync_word_hi = g_board_desc.sync_word_hi;
+    g_node_state.radio.sync_word_lo = g_board_desc.sync_word_lo;
     mc_cli_prefs_ensure_init();
     g_rptr_ble_en = 1u;
     g_app_ble_active = 0u;
@@ -1987,8 +1973,8 @@ static void comp_boot_init(void) {
 
     hal_serial_init();
 
-    /* Configure FlashOps base from board_config[48] */
-    u32 flash_base = mc_rd_le32(board_config + BCFG_FLASH_ADDR);
+    /* Configure FlashOps base from g_board_desc */
+    u32 flash_base = g_board_desc.flash_data_addr;
     mc_wr_le32(g_app_flash_ops + 16u, flash_base);
 
     /* Hardware only; the ARM installer simulator retains its established path.
@@ -2008,8 +1994,8 @@ static void comp_boot_init(void) {
 
     /* Clear residual meshcore-rs / T-Echo QSPI installer RECORD page */
     u32 rec_addr = 0x000D9000u;
-    if (bid == BOARD_T096 || bid == BOARD_MESHPOCKET) rec_addr = 0x0008F000u;
-    else if (bid == BOARD_TECHO) rec_addr = 0x011FF000u;
+    if (kind == OTA_STAGE_NRF_T096 || kind == OTA_STAGE_NRF_MESHPOCKET) rec_addr = 0x0008F000u;
+    else if (kind == OTA_STAGE_NRF_TECHO_QSPI) rec_addr = 0x011FF000u;
     if (rec_addr != 0u) {
         u8 tmp4[4];
         if (_app_fl_read(NULL, rec_addr, tmp4, 4u) == MC_FL_OK &&
@@ -2019,7 +2005,7 @@ static void comp_boot_init(void) {
     }
 
     /* Check flash Blob::OtaTrial (3-boot rollback FSM #29) */
-    u32 trial_sec = arm_trial_sector(bid);
+    u32 trial_sec = arm_trial_sector(kind);
     u32 rb_hit = 0u;
     i32 tlen = mc_storage_load_pair_safe((const FlashOps *)g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, 256u);
     if (tlen >= 1 && g_plan_buf[0] < 0xFEu) {
@@ -2038,7 +2024,7 @@ static void comp_boot_init(void) {
     }
     if (g_trial_boot == 2u) {
         mc_crash_record(NULL, CRASH_OTA_ROLLBACK, (u32)(uintptr_t)&comp_boot_init, 0u, 0u, 0u, 0u);
-        if (bid == BOARD_TECHO) {
+        if (kind == OTA_STAGE_NRF_TECHO_QSPI) {
             app_techo_rollback();
         }
     }
@@ -2046,7 +2032,7 @@ static void comp_boot_init(void) {
     if (clen > 0u) hal_serial_write(g_frm_out, clen);
     mc_fault_marker_report();
 
-    mc_ota_init(g_ota_sess, &g_app_ota_vt, (void *)(uintptr_t)board_config);
+    mc_ota_init(g_ota_sess, &g_app_ota_vt, (void *)&g_board_desc);
     mc_ack_table_init(NULL);
 
     /* Load MCRS CompBlob + MCLG contacts */
@@ -2078,12 +2064,8 @@ static void comp_boot_init(void) {
             }
         }
         if (g_nrf_sim_flash_ptr == 0u && g_comp_mcrs_base == 0u) {
-            u32 cb = 0x0008F000u, cs = 0x00042000u;
-            if (bid == BOARD_T096 || bid == BOARD_MESHPOCKET) {
-                cb = 0x0009C000u; cs = 0x00038000u;
-            } else if (bid == BOARD_TECHO) {
-                cb = 0x01010000u; cs = 0x00100000u;
-            }
+            u32 cb = g_board_desc.comp_store_base;
+            u32 cs = g_board_desc.comp_store_size;
             u32 probe = 0u;
             if (_app_fl_read(NULL, cb, (u8 *)&probe, 4u) == MC_FL_OK &&
                 probe == 0xFFFFFFFFu) {
@@ -2115,7 +2097,7 @@ static void comp_boot_init(void) {
             memcpy(g_comp_bonds_buf, g_plan_buf, (u32)bl);
         }
         u32 pin = g_comp_ble_pin;
-        if (pin == 0u && bid == BOARD_PROMICRO) pin = 123456u;
+        if (pin == 0u && (g_board_desc.hw_caps & HW_CAP_DEFAULT_PIN_123456)) pin = 123456u;
         hal_ble_start(g_node_state.node_name, pin, g_comp_bonds_buf, g_comp_bonds_len, 0u);
         g_app_ble_active = 1u;
     }
@@ -2136,7 +2118,7 @@ static void comp_boot_init(void) {
     if (sinit) sinit(&g_node_state);
     hal_display_status((const u8 *)OMMESH_FW_VER, (u32)(sizeof(OMMESH_FW_VER) - 1u));
 
-    if (g_nrf_sim_flash_ptr == 0u && board_config[BCFG_DISP_TYPE] != 0u && board_config[BCFG_BTN_PIN] != 0xFFu) {
+    if (g_nrf_sim_flash_ptr == 0u && g_board_desc.disp_type != DISP_TYPE_NONE && g_board_desc.btn_pin != BDESC_PIN_NONE) {
         g_ui_ota_prompt_en = 1u;
     }
     g_comp_screen_dirty = 1u;
@@ -2175,7 +2157,7 @@ static void comp_boot_init(void) {
     mc_txq_set_rssi_cb(comp_radio_rssi);
     mc_fwpull_init(now, 0u);
     {
-        u8 has_rb = (bid == BOARD_TECHO) ? 1u : 0u;
+        u8 has_rb = (g_board_desc.hw_caps & HW_CAP_OTA_ROLLBACK) ? 1u : 0u;
         u8 outc   = (g_trial_boot == 2u) ? (u8)FWP_BOOT_ROLLED_BACK
                   : (g_trial_boot == 1u) ? (u8)FWP_BOOT_UPDATED
                                          : (u8)FWP_BOOT_NORMAL;
@@ -2219,21 +2201,15 @@ static void comp_boot_init(void) {
 
 #if defined(ARCH_RV32)
     comp_strlcpy(g_node_state.node_name, "XIAO-C6-Comp", sizeof(g_node_state.node_name));
-    g_node_state.board_id = BOARD_XIAO_C6;
-    g_node_state.radio.tx_power = 22;
-    g_node_state.radio.flags = 0x01u;
-    g_node_state.radio.sync_word_hi = 0x12u;
-    g_node_state.radio.sync_word_lo = 0x00u;
     g_node_state.tx_delay_factor = 10u;
 #else /* ARCH_XTENSA */
-    const char *bname = *(const char * const *)(g_board_cfg + BCFG_OFF_NAME_PTR);
-    comp_strlcpy(g_node_state.node_name, bname ? bname : "ESP32S3-Comp", sizeof(g_node_state.node_name));
-    g_node_state.board_id = g_board_cfg[BCFG_OFF_BOARD_ID];
-    g_node_state.radio.tx_power = (i8)g_board_cfg[BCFG_OFF_TX_DBM];
-    g_node_state.radio.flags = g_board_cfg[BCFG_OFF_RADIO_FLAGS];
-    g_node_state.radio.sync_word_hi = 0x14u;
-    g_node_state.radio.sync_word_lo = 0x24u;
+    comp_strlcpy(g_node_state.node_name, g_board_desc.name_ptr ? g_board_desc.name_ptr : "ESP32S3-Comp", sizeof(g_node_state.node_name));
 #endif
+    g_node_state.board_id = g_board_desc.board_id;
+    g_node_state.radio.tx_power = g_board_desc.default_tx_dbm;
+    g_node_state.radio.flags = g_board_desc.radio_flags;
+    g_node_state.radio.sync_word_hi = g_board_desc.sync_word_hi;
+    g_node_state.radio.sync_word_lo = g_board_desc.sync_word_lo;
     g_node_state.radio.freq_hz = DEFAULT_FREQ_HZ;
     g_node_state.radio.bw_hz = DEFAULT_BW_HZ;
     g_node_state.radio.sf = DEFAULT_SF;
@@ -2362,8 +2338,8 @@ static void comp_boot_init(void) {
     hal_rng_fill((u8 *)&g_ble_host.prng_state, 4u);
     if (g_ble_host.prng_state == 0u) g_ble_host.prng_state = 0x5A3C9617u;
 
-    if (g_esp_sim_flash_ptr == 0u && g_board_cfg[BCFG_OFF_DISPLAY_TYPE] != 0u
-        && g_board_cfg[BCFG_OFF_BTN] != 0xFFu) {
+    if (g_esp_sim_flash_ptr == 0u && g_board_desc.disp_type != DISP_TYPE_NONE
+        && g_board_desc.btn_pin != BDESC_PIN_NONE) {
         g_ui_ota_prompt_en = 1u;
     }
     mc_wr_le32(g_ui_st + 16u, 7u); /* page_count */
@@ -2434,11 +2410,7 @@ u32 app_ble_format_status(u8 *out, u32 cap) {
     }
     u32 conn = hal_ble_is_connected();
     u32 pin  = g_comp_ble_pin;
-#if defined(ARCH_ARM)
-    if (pin == 0u && g_node_state.board_id == BOARD_PROMICRO) pin = 123456u;
-#else
-    if (pin == 0u) pin = 123456u;
-#endif
+    if (pin == 0u && (g_board_desc.hw_caps & HW_CAP_DEFAULT_PIN_123456)) pin = 123456u;
     mc_buf_puts(out, cap, &pos, conn ? "> ble=on (connected) pin=" : "> ble=on (advertising) pin=");
     if (pin == 0u) {
         mc_buf_putc(out, cap, &pos, '0');
@@ -2478,7 +2450,7 @@ static void comp_apply_ble_req(u32 now_ms) {
 #if defined(ARCH_ARM)
             if (g_nrf_sim_flash_ptr == 0u) {
                 u32 pin = g_comp_ble_pin;
-                if (pin == 0u && g_node_state.board_id == BOARD_PROMICRO) pin = 123456u;
+                if (pin == 0u && (g_board_desc.hw_caps & HW_CAP_DEFAULT_PIN_123456)) pin = 123456u;
                 hal_ble_start(g_node_state.node_name, pin, g_comp_bonds_buf, g_comp_bonds_len, 0u);
                 g_app_ble_active = 1u;
             }

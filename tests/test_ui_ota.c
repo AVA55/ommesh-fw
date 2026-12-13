@@ -269,7 +269,7 @@ int test_main(void) {
     t_pass("ui_5_surfaces_and_band_streaming_parity");
 
 #if defined(ARCH_XTENSA)
-    /* MCRS screen META and native-band requests resolve the board_config ID. */
+    /* MCRS screen META and native-band requests resolve the board ID / g_board_desc. */
     const u8 meta[] = { MCEP_OPCODE, MCEP_SUB_SCREEN, 0 };
     const u8 boards[] = { BOARD_HELTEC_V3, BOARD_HELTEC_V4, BOARD_T3S3, BOARD_HELTEC_PAPER };
     for (u32 b = 0; b < sizeof(boards); b++) {

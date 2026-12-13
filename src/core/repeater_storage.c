@@ -2,6 +2,7 @@
  * MeshCore Core — Repeater MCRS Flash Blob Loader & OTA Policy
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 
 /* Optional cross-module symbols (weak so minimal QEMU suites link cleanly) */
 extern i32  mc_storage_load_pair_safe(const FlashOps *fl, u32 a0, u32 a1, u8 *buf, u32 cap) __attribute__((weak));
@@ -121,23 +122,8 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     memset(&g_rptr_ota_policy, 0, sizeof(g_rptr_ota_policy));
     g_rptr_ota_policy.roots     = g_rptr_ota_roots;
     g_rptr_ota_policy.owners    = g_rptr_ota_owners;
-#if defined(ARCH_RV32)
-    g_rptr_ota_policy.board_id  = MCEP_BOARD_XIAO_C6;
-#elif defined(ARCH_XTENSA)
-  #if defined(TARGET_BOARD_HELTEC_V4)
-    g_rptr_ota_policy.board_id  = MCEP_BOARD_HELTEC_V4;
-  #elif defined(TARGET_BOARD_HELTEC_V3)
-    g_rptr_ota_policy.board_id  = MCEP_BOARD_HELTEC_V3;
-  #elif defined(TARGET_BOARD_HELTEC_PAPER)
-    g_rptr_ota_policy.board_id  = MCEP_BOARD_HELTEC_PAPER;
-  #elif defined(TARGET_BOARD_T3S3)
-    g_rptr_ota_policy.board_id  = MCEP_BOARD_T3S3;
-  #else
-    g_rptr_ota_policy.board_id  = MCEP_BOARD_HELTEC_V4;
-  #endif
-#else
-    g_rptr_ota_policy.board_id  = 0u;
-#endif
+    const McBoardDesc *bd = mc_board_desc();
+    g_rptr_ota_policy.board_id  = bd ? bd->mcep_board_id : 0u;
     g_rptr_ota_policy.role_id   = MCEP_ROLE_REPEATER;
     g_rptr_ota_policy.min_build = (u32)(MCFW_COUNTER);
 

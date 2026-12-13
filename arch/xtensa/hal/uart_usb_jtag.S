@@ -7,6 +7,7 @@
  * ============================================================================ */
 
 #include "meshcore_consts.inc"
+#include "board_desc_consts.inc"
 
 .equ UART0_BASE,                0x60000000
 .equ UART_FIFO_OFF,             0x00
@@ -20,7 +21,6 @@
 .equ USB_JTAG_EP1_CONF_OFF,     0x04
 .equ USB_JTAG_FRAM_NUM_OFF,     0x24
 
-.equ BCFG_OFF_SERIAL_TYPE,      1
 
     .weak g_ps_state
     .weak g_esp_sim_flash_ptr
@@ -44,8 +44,8 @@ g_usb_jtag_stalled: .space 4
     .type hal_serial_init, @function
 hal_serial_init:
     entry   sp, 16
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    movi    a4, g_board_desc
+    l8ui    a8, a4, BDESC_SERIAL_TYPE
     beqz    a8, .Lsinit_done
 
     /* Lock UART0 core clock to 40 MHz XTAL (SCLK_SEL=3, div=1, TX/RX/SCLK_EN=1)
@@ -88,8 +88,8 @@ hal_serial_write:
     entry   sp, 32
     beqz    a3, .Lsw_done
 
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    movi    a4, g_board_desc
+    l8ui    a8, a4, BDESC_SERIAL_TYPE
     bnez    a8, .Lsw_uart0
 
     /* --- USB_SERIAL_JTAG (0x60038000) with fast stall latch --- */
@@ -174,8 +174,8 @@ hal_serial_write:
 hal_serial_read_byte:
     entry   sp, 16
 
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    movi    a4, g_board_desc
+    l8ui    a8, a4, BDESC_SERIAL_TYPE
     bnez    a8, .Lsr_uart0
 
     /* --- USB_SERIAL_JTAG (0x60038000) --- */
@@ -247,8 +247,8 @@ hal_usb_host_active:
     l32i    a4, a4, 0
     bnez    a4, .Luha_no
 1:
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE
+    movi    a4, g_board_desc
+    l8ui    a8, a4, BDESC_SERIAL_TYPE
     bnez    a8, .Luha_no
 
     movi    a4, USB_JTAG_BASE

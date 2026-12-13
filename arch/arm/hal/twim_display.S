@@ -10,6 +10,7 @@
     .syntax unified
     .thumb
     .include "meshcore_consts.inc"
+    .include "board_desc_consts.inc"
 
 #if defined(TARGET_BOARD_PROMICRO)
 #  define ARM_DISP_SSD1306  1
@@ -103,18 +104,6 @@
     .equ SPIM_FREQ_8M,          0x80000000
     .equ SPIM_FREQ_4M,          0x40000000
 
-    .equ BCFG_DISP_TYPE,        3
-    .equ BCFG_VEXT_PIN,         17
-    .equ BCFG_I2C_SDA,          26
-    .equ BCFG_I2C_SCL,          27
-    .equ BCFG_DISP_SCK,         28
-    .equ BCFG_DISP_MOSI,        29
-    .equ BCFG_DISP_CS,          30
-    .equ BCFG_DISP_DC,          31
-    .equ BCFG_DISP_RST,         32
-    .equ BCFG_DISP_BUSY,        33
-    .equ BCFG_DISP_BL,          34
-    .equ BCFG_DISP_I2C_ADDR,    35
 
     .section .bss.disp_dma_buf, "aw", %nobits
     .balign 4
@@ -239,11 +228,11 @@ hal_twim_init:
     cmp     r1, #0
     bne     .Lti_done
 
-    ldr     r4, =board_config
-    ldrb    r5, [r4, #BCFG_I2C_SDA]
+    ldr     r4, =g_board_desc
+    ldrb    r5, [r4, #BDESC_I2C_SDA]
     cmp     r5, #0xFF
     beq     .Lti_done
-    ldrb    r6, [r4, #BCFG_I2C_SCL]
+    ldrb    r6, [r4, #BDESC_I2C_SCL]
     cmp     r6, #0xFF
     beq     .Lti_done
 
@@ -545,21 +534,21 @@ hal_twim_probe:
     .thumb_func
 _disp_spim1_init:
     push    {r4-r5, lr}
-    ldr     r4, =board_config
-    ldrb    r0, [r4, #BCFG_DISP_SCK];  movs r1, #0; bl hal_gpio_cfg_out
-    ldrb    r0, [r4, #BCFG_DISP_MOSI]; movs r1, #0; bl hal_gpio_cfg_out
-    ldrb    r0, [r4, #BCFG_DISP_CS];   movs r1, #1; bl hal_gpio_cfg_out
-    ldrb    r0, [r4, #BCFG_DISP_DC];   movs r1, #0; bl hal_gpio_cfg_out
-    ldrb    r0, [r4, #BCFG_DISP_RST];  movs r1, #1; bl hal_gpio_cfg_out
+    ldr     r4, =g_board_desc
+    ldrb    r0, [r4, #BDESC_DISP_SCK];  movs r1, #0; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BDESC_DISP_MOSI]; movs r1, #0; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BDESC_DISP_CS];   movs r1, #1; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BDESC_DISP_DC];   movs r1, #0; bl hal_gpio_cfg_out
+    ldrb    r0, [r4, #BDESC_DISP_RST];  movs r1, #1; bl hal_gpio_cfg_out
 
     ldr     r5, =NRF_SPIM1_BASE
     movs    r0, #0
     str     r0, [r5, #SPIM_ENABLE]
-    ldrb    r0, [r4, #BCFG_DISP_SCK];  str r0, [r5, #SPIM_PSEL_SCK]
-    ldrb    r0, [r4, #BCFG_DISP_MOSI]; str r0, [r5, #SPIM_PSEL_MOSI]
+    ldrb    r0, [r4, #BDESC_DISP_SCK];  str r0, [r5, #SPIM_PSEL_SCK]
+    ldrb    r0, [r4, #BDESC_DISP_MOSI]; str r0, [r5, #SPIM_PSEL_MOSI]
     mov     r0, #0x80000000         /* MISO disconnected */
     str     r0, [r5, #SPIM_PSEL_MISO]
-    ldrb    r1, [r4, #BCFG_DISP_TYPE]
+    ldrb    r1, [r4, #BDESC_DISP_TYPE]
     cmp     r1, #2
     beq     1f
     cmp     r1, #3
@@ -635,10 +624,10 @@ _disp_spi_cmd:
     mov     r4, r0                  /* cmd */
     mov     r5, r1                  /* data */
     mov     r6, r2                  /* len */
-    ldr     r7, =board_config
+    ldr     r7, =g_board_desc
 
-    ldrb    r0, [r7, #BCFG_DISP_CS]; movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r7, #BCFG_DISP_DC]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r7, #BDESC_DISP_CS]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r7, #BDESC_DISP_DC]; movs r1, #0; bl hal_gpio_write
     strb    r4, [sp, #0]
     mov     r0, sp
     movs    r1, #1
@@ -646,12 +635,12 @@ _disp_spi_cmd:
 
     cmp     r6, #0
     beq     1f
-    ldrb    r0, [r7, #BCFG_DISP_DC]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r7, #BDESC_DISP_DC]; movs r1, #1; bl hal_gpio_write
     mov     r0, r5
     mov     r1, r6
     bl      _disp_spi_tx
 1:
-    ldrb    r0, [r7, #BCFG_DISP_CS]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r7, #BDESC_DISP_CS]; movs r1, #1; bl hal_gpio_write
     add     sp, sp, #4
     pop     {r4-r7, pc}
     .size _disp_spi_cmd, . - _disp_spi_cmd
@@ -666,8 +655,8 @@ _disp_spi_cmd:
     .thumb_func
 _epd_wait_busy:
     push    {r4-r5, lr}
-    ldr     r4, =board_config
-    ldrb    r4, [r4, #BCFG_DISP_BUSY]
+    ldr     r4, =g_board_desc
+    ldrb    r4, [r4, #BDESC_DISP_BUSY]
     cmp     r4, #0xFF
     beq     2f
     movw    r5, #500                /* 500 * 5ms = 2.5s max */
@@ -697,7 +686,7 @@ _epd_wait_busy:
 _epd200_write_ram:
     push    {r4-r11, lr}
     sub     sp, sp, #8
-    ldr     r4, =board_config
+    ldr     r4, =g_board_desc
     mov     r5, r0                  /* ram_cmd (0x24 or 0x26) */
     mov     r6, r1                  /* 0x00 normal or 0xFF inverted */
     ldr     r7, =disp_dma_buf
@@ -713,17 +702,17 @@ _epd200_write_ram:
     movs    r2, #2
     bl      _disp_spi_cmd
 
-    ldrb    r0, [r4, #BCFG_DISP_CS]
+    ldrb    r0, [r4, #BDESC_DISP_CS]
     movs    r1, #0
     bl      hal_gpio_write
-    ldrb    r0, [r4, #BCFG_DISP_DC]
+    ldrb    r0, [r4, #BDESC_DISP_DC]
     movs    r1, #0
     bl      hal_gpio_write
     strb    r5, [sp, #4]
     add     r0, sp, #4
     movs    r1, #1
     bl      _disp_spi_tx
-    ldrb    r0, [r4, #BCFG_DISP_DC]
+    ldrb    r0, [r4, #BDESC_DISP_DC]
     movs    r1, #1
     bl      hal_gpio_write
 
@@ -765,7 +754,7 @@ _epd200_write_ram:
     mov     r0, r7
     movs    r1, #200
     bl      _disp_spi_tx
-    ldrb    r0, [r4, #BCFG_DISP_CS]
+    ldrb    r0, [r4, #BDESC_DISP_CS]
     movs    r1, #1
     bl      hal_gpio_write
 
@@ -792,13 +781,13 @@ _epd200_write_ram:
 hal_display_init:
     push    {r4-r5, lr}
     sub     sp, sp, #4
-    ldr     r4, =board_config
+    ldr     r4, =g_board_desc
     ldr     r0, =disp_last_hash
     movs    r1, #0
     str     r1, [r0]
     bl      hal_twim_init
 
-    ldrb    r5, [r4, #BCFG_DISP_TYPE]
+    ldrb    r5, [r4, #BDESC_DISP_TYPE]
 #if ARM_DISP_SSD1306
     cmp     r5, #1
     beq     .Ldisp_ssd1306
@@ -827,7 +816,7 @@ hal_display_init:
  * (1024 bytes) while panel is dark, THEN issue display ON (0xAF)! */
 .Ldisp_ssd1306:
     push    {r6-r7}
-    ldrb    r6, [r4, #BCFG_DISP_I2C_ADDR]
+    ldrb    r6, [r4, #BDESC_DISP_I2C_ADDR]
     mov     r0, r6
     ldr     r1, =.Lssd1306_init_seq
     movs    r2, #25                 /* 0x00 + 24 init cmds ending with 0xA6 (display still OFF 0xAE) */
@@ -871,14 +860,14 @@ hal_display_init:
 #if ARM_DISP_ST7789
 /* Type 2: ST7789 SPI TFT (t114) — keeps backlight OFF (P0.15 HIGH) until first frame! */
 .Ldisp_st7789:
-    ldrb    r0, [r4, #BCFG_DISP_BL];   movs r1, #1; bl hal_gpio_cfg_out /* backlight OFF (active low) */
-    ldrb    r0, [r4, #BCFG_VEXT_PIN];  movs r1, #1; bl hal_gpio_cfg_out /* VEXT ON */
-    ldrb    r0, [r4, #BCFG_DISP_BUSY]; movs r1, #0; bl hal_gpio_cfg_out /* TFT power ON (active low) */
+    ldrb    r0, [r4, #BDESC_DISP_BL];   movs r1, #1; bl hal_gpio_cfg_out /* backlight OFF (active low) */
+    ldrb    r0, [r4, #BDESC_VEXT_PIN];  movs r1, #1; bl hal_gpio_cfg_out /* VEXT ON */
+    ldrb    r0, [r4, #BDESC_DISP_BUSY]; movs r1, #0; bl hal_gpio_cfg_out /* TFT power ON (active low) */
     bl      _disp_spim1_init
     movs    r0, #10; bl hal_delay_ms
-    ldrb    r0, [r4, #BCFG_DISP_RST];  movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_RST];  movs r1, #0; bl hal_gpio_write
     movs    r0, #10; bl hal_delay_ms
-    ldrb    r0, [r4, #BCFG_DISP_RST];  movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_RST];  movs r1, #1; bl hal_gpio_write
     movs    r0, #50; bl hal_delay_ms
     movs    r0, #0x01; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* SWRESET */
     movs    r0, #50; bl hal_delay_ms
@@ -898,16 +887,16 @@ hal_display_init:
 /* Type 3: ST7735R 160x80 SPI TFT (Heltec T096 — exact port of t096/src/tft.rs!)
  * Keeps backlight OFF (P1.12 HIGH) and panel OFF until first hal_display_blit_1bit! */
 .Ldisp_st7735:
-    ldrb    r0, [r4, #BCFG_DISP_BL];  movs r1, #1; bl hal_gpio_cfg_out /* BL off (active low) */
-    ldrb    r0, [r4, #BCFG_VEXT_PIN]; movs r1, #1; bl hal_gpio_cfg_out /* VEXT on (P0.26 high) */
+    ldrb    r0, [r4, #BDESC_DISP_BL];  movs r1, #1; bl hal_gpio_cfg_out /* BL off (active low) */
+    ldrb    r0, [r4, #BDESC_VEXT_PIN]; movs r1, #1; bl hal_gpio_cfg_out /* VEXT on (P0.26 high) */
     movs    r0, #100; bl hal_delay_ms
     bl      _disp_spim1_init
-    ldrb    r0, [r4, #BCFG_DISP_CS];  movs r1, #1; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_DISP_RST]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_CS];  movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_RST]; movs r1, #1; bl hal_gpio_write
     movs    r0, #2;  bl hal_delay_ms
-    ldrb    r0, [r4, #BCFG_DISP_RST]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_RST]; movs r1, #0; bl hal_gpio_write
     movs    r0, #10; bl hal_delay_ms
-    ldrb    r0, [r4, #BCFG_DISP_RST]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_RST]; movs r1, #1; bl hal_gpio_write
     movs    r0, #2;  bl hal_delay_ms
 
     movs    r0, #0x11; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* SLPOUT */
@@ -939,11 +928,11 @@ hal_display_init:
 #if ARM_DISP_HAS_EPD
 /* Type 4/5: E-Paper SSD1681 (t-echo) / SSD1680 (mesh-pocket) */
 .Ldisp_epaper:
-    ldrb    r0, [r4, #BCFG_DISP_BUSY]; movs r1, #0; bl hal_gpio_cfg_in
+    ldrb    r0, [r4, #BDESC_DISP_BUSY]; movs r1, #0; bl hal_gpio_cfg_in
     bl      _disp_spim1_init
-    ldrb    r0, [r4, #BCFG_DISP_RST];  movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_RST];  movs r1, #0; bl hal_gpio_write
     movs    r0, #10; bl hal_delay_ms
-    ldrb    r0, [r4, #BCFG_DISP_RST];  movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_RST];  movs r1, #1; bl hal_gpio_write
     movs    r0, #10; bl hal_delay_ms
     bl      _epd_wait_busy
     movs    r0, #0x12; movs r1, #0; movs r2, #0; bl _disp_spi_cmd /* SWRESET */
@@ -1007,8 +996,8 @@ hal_display_blit_1bit:
     push    {r4-r11, lr}
     sub     sp, sp, #12
     mov     r4, r0                  /* fb1024 */
-    ldr     r5, =board_config
-    ldrb    r0, [r5, #BCFG_DISP_TYPE]
+    ldr     r5, =g_board_desc
+    ldrb    r0, [r5, #BDESC_DISP_TYPE]
     cmp     r0, #0; beq .Lblit_done
     cmp     r0, #5; bhi .Lblit_done
 
@@ -1019,7 +1008,7 @@ hal_display_blit_1bit:
     bne     1f
     bl      hal_display_init
 1:
-    ldrb    r0, [r5, #BCFG_DISP_TYPE]
+    ldrb    r0, [r5, #BDESC_DISP_TYPE]
 #if ARM_DISP_ST7789
     cmp     r0, #2; beq .Lblit_st7789
 #endif
@@ -1056,7 +1045,7 @@ hal_display_blit_1bit:
     beq     .Lblit_done
 3:  str     r1, [r7]
 
-    ldrb    r6, [r5, #BCFG_DISP_I2C_ADDR]
+    ldrb    r6, [r5, #BDESC_DISP_I2C_ADDR]
     movs    r7, #0
 .Lblit_ssd_pg:
     movs    r0, #0x00; strb r0, [sp, #0]
@@ -1161,11 +1150,11 @@ hal_display_blit_1bit:
 #endif
 
 .Lblit_tft_stream:
-    ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r5, #BCFG_DISP_DC]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_DISP_CS]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_DISP_DC]; movs r1, #0; bl hal_gpio_write
     movs    r0, #0x2C; strb r0, [sp, #0]
     mov     r0, sp; movs r1, #1; bl _disp_spi_tx
-    ldrb    r0, [r5, #BCFG_DISP_DC]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_DISP_DC]; movs r1, #1; bl hal_gpio_write
 
     movs    r6, #0                  /* y = 0 .. rows-1 */
     ldr     r7, =disp_dma_buf
@@ -1184,7 +1173,7 @@ hal_display_blit_1bit:
     cmp     r6, r9
     blo     .Lblit_tft_row
 
-    ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_DISP_CS]; movs r1, #1; bl hal_gpio_write
 
     /* On first frame after init/wake, turn panel ON (0x29) and backlight ON (active low)! */
     ldr     r6, =disp_on_flag
@@ -1192,7 +1181,7 @@ hal_display_blit_1bit:
     cmp     r0, #2; beq .Lblit_done
     movs    r0, #2; str r0, [r6]
     movs    r0, #0x29; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
-    ldrb    r0, [r5, #BCFG_DISP_BL]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_DISP_BL]; movs r1, #0; bl hal_gpio_write
     b       .Lblit_done
 #endif /* ARM_DISP_HAS_TFT */
 
@@ -1303,11 +1292,11 @@ hal_display_blit_1bit:
     movs    r0, #0x4E; ldr r1, =.Lepd_zero2; movs r2, #1; bl _disp_spi_cmd
     movs    r0, #0x4F; ldr r1, =.Lepd_zero2; movs r2, #2; bl _disp_spi_cmd
 
-    ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r5, #BCFG_DISP_DC]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_DISP_CS]; movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_DISP_DC]; movs r1, #0; bl hal_gpio_write
     movs    r0, #0x24; strb r0, [sp, #0]
     mov     r0, sp; movs r1, #1; bl _disp_spi_tx
-    ldrb    r0, [r5, #BCFG_DISP_DC]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_DISP_DC]; movs r1, #1; bl hal_gpio_write
 
     movs    r6, #0
     ldr     r7, =disp_dma_buf
@@ -1323,7 +1312,7 @@ hal_display_blit_1bit:
     cmp     r6, r9
     blo     .Lblit_epd_band
 
-    ldrb    r0, [r5, #BCFG_DISP_CS]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r5, #BDESC_DISP_CS]; movs r1, #1; bl hal_gpio_write
     movs    r0, #0x22; ldr r1, =.Lb_f7; movs r2, #1; bl _disp_spi_cmd
     movs    r0, #0x20; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
 #endif /* ARM_DISP_SSD1680 */
@@ -1352,13 +1341,13 @@ hal_display_poll:
     ldr     r0, [r4]
     cmp     r0, #0
     beq     .Ldp_idle
-    ldr     r4, =board_config
-    ldrb    r5, [r4, #BCFG_DISP_TYPE]
+    ldr     r4, =g_board_desc
+    ldrb    r5, [r4, #BDESC_DISP_TYPE]
     cmp     r5, #4
     beq     1f
     cmp     r5, #5
     bne     .Ldp_idle
-1:  ldrb    r0, [r4, #BCFG_DISP_BUSY]
+1:  ldrb    r0, [r4, #BDESC_DISP_BUSY]
     cmp     r0, #0xFF
     beq     2f
     bl      hal_gpio_read
@@ -1415,8 +1404,8 @@ hal_display_off:
     ldr     r0, =disp_last_hash
     str     r1, [r0]
 
-    ldr     r4, =board_config
-    ldrb    r5, [r4, #BCFG_DISP_TYPE]
+    ldr     r4, =g_board_desc
+    ldrb    r5, [r4, #BDESC_DISP_TYPE]
 #if ARM_DISP_SSD1306
     cmp     r5, #1; beq .Ldoff_ssd1306
 #endif
@@ -1436,7 +1425,7 @@ hal_display_off:
 
 #if ARM_DISP_SSD1306
 .Ldoff_ssd1306:
-    ldrb    r0, [r4, #BCFG_DISP_I2C_ADDR]
+    ldrb    r0, [r4, #BDESC_DISP_I2C_ADDR]
     ldr     r1, =.Lssd1306_disp_off
     movs    r2, #2
     bl      hal_twim_write
@@ -1445,23 +1434,23 @@ hal_display_off:
 
 #if ARM_DISP_ST7789
 .Ldoff_st7789:
-    ldrb    r0, [r4, #BCFG_DISP_BL];   movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_BL];   movs r1, #1; bl hal_gpio_write
     movs    r0, #0x28; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
     movs    r0, #0x10; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
-    ldrb    r0, [r4, #BCFG_DISP_BUSY]; movs r1, #1; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_DISP_CS];   movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_DISP_DC];   movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_DISP_RST];  movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_BUSY]; movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_CS];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_DC];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_RST];  movs r1, #0; bl hal_gpio_write
     pop     {r4-r5, pc}
 #endif
 
 #if ARM_DISP_ST7735
 .Ldoff_st7735:
-    ldrb    r0, [r4, #BCFG_DISP_BL];   movs r1, #1; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_BL];   movs r1, #1; bl hal_gpio_write
     movs    r0, #0x28; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
     movs    r0, #0x10; movs r1, #0; movs r2, #0; bl _disp_spi_cmd
-    ldrb    r0, [r4, #BCFG_DISP_CS];   movs r1, #0; bl hal_gpio_write
-    ldrb    r0, [r4, #BCFG_DISP_RST];  movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_CS];   movs r1, #0; bl hal_gpio_write
+    ldrb    r0, [r4, #BDESC_DISP_RST];  movs r1, #0; bl hal_gpio_write
     pop     {r4-r5, pc}
 #endif
 
@@ -1474,7 +1463,7 @@ hal_display_off:
     movs    r1, #0
     str     r1, [r0]
 #endif
-    ldrb    r0, [r4, #BCFG_DISP_BL]
+    ldrb    r0, [r4, #BDESC_DISP_BL]
     cmp     r0, #0xFF
     beq     1f
     movs    r1, #0

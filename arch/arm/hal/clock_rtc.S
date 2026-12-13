@@ -46,15 +46,14 @@
     .equ RTC1_IRQ_BIT,          (1 << 17)
     .equ FPU_IRQ_BIT,           (1 << 6)  /* nRF52840 IRQ 38 = FPU (38 - 32 = 6) */
 
-    .equ BCFG_BTN_PIN_CLK,      20
-    .equ BCFG_LFCLK_SRC,        38
+    .include "board_desc_consts.inc"
 
     .weak usbd_rx_head
     .weak usbd_rx_tail
     .weak sd_evt_pending
     .weak hal_radio_irq
     .weak hal_gpio_read
-    .weak board_config
+    .weak g_board_desc
 
     .bss
     .align 2
@@ -65,7 +64,7 @@ rtc1_ms_epoch:
 
 /* ----------------------------------------------------------------------------
  * void hal_clock_init()
- * Enables DC/DC, starts HFCLK (32 MHz XTAL) and LFCLK (XTAL/RC per board_config),
+ * Enables DC/DC, starts HFCLK (32 MHz XTAL) and LFCLK (XTAL/RC per g_board_desc),
  * and starts RTC1 at 1024 Hz (prescaler = 31) with overflow IRQ enabled.
  * ---------------------------------------------------------------------------- */
     .global hal_clock_init
@@ -98,8 +97,8 @@ hal_clock_init:
     /* Stop LFCLK before modifying LFCLKSRC (nRF52840 PS §5.4.2.3), then start */
     movs    r0, #1
     str     r0, [r4, #CLK_TASKS_LFCLKSTOP]
-    ldr     r5, =board_config
-    ldrb    r0, [r5, #BCFG_LFCLK_SRC]
+    ldr     r5, =g_board_desc
+    ldrb    r0, [r5, #BDESC_LFCLK_SRC]
     str     r0, [r4, #CLK_LFCLKSRC]
     movs    r0, #0
     str     r0, [r4, #CLK_EVENTS_LFSTARTED]
@@ -410,13 +409,13 @@ hal_sleep_wfe_ms:
     bl      hal_radio_irq
     cmp     r0, #0
     bne     .Lsms_wake
-3:  ldr     r0, =board_config
+3:  ldr     r0, =g_board_desc
     ldr     r1, =hal_gpio_read
     cmp     r0, #0
     beq     4f
     cmp     r1, #0
     beq     4f
-    ldrb    r0, [r0, #BCFG_BTN_PIN_CLK]
+    ldrb    r0, [r0, #BDESC_BTN_PIN]
     cmp     r0, #0xFF
     beq     4f
     bl      hal_gpio_read

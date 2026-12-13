@@ -14,6 +14,7 @@
  * ============================================================================ */
 
 #include "meshcore_consts.inc"
+#include "board_desc_consts.inc"
 
 .equ WDEV_RND_REG,              0x6003507C
 .equ SENS_SAR_BASE,             0x60008800
@@ -29,11 +30,6 @@
     .weak g_s3_ble_running
     .weak hal_ble_poll
 
-.equ BCFG_OFF_BOARD_ID_RF,      0
-.equ BCFG_OFF_SERIAL_TYPE_RF,   1
-.equ BCFG_OFF_BATT_ADC,         25
-.equ BCFG_OFF_BATT_CTRL,        26
-.equ BCFG_OFF_BATT_POL,         27
 .equ BATT_DEADBAND_MV,          25
 
 .equ ROM_SPIFLASH_ERASE_SECTOR, 0x400009FC
@@ -46,32 +42,30 @@
 .equ ROM_CACHE_RESUME_DCACHE,   0x400018C0
 
 .equ DEF_OTADATA_BASE,          0x00E000
-#if defined(TARGET_BOARD_HELTEC_V4)
-.equ DEF_OTA0_BASE,             0x010000
-.equ DEF_OTA0_SIZE,             0x3F0000
-.equ DEF_OTA1_BASE,             0x410000
-.equ DEF_OTA1_SIZE,             0x3F0000
-.equ DEF_MC_BASE,               0x400000
-.equ DEF_COMP_BASE,             0x800000
-.equ DEF_COMP_SIZE,             0x100000
-#elif defined(TARGET_BOARD_T3S3)
-.equ DEF_OTA0_BASE,             0x010000
-.equ DEF_OTA0_SIZE,             0x1C0000
-.equ DEF_OTA1_BASE,             0x1D0000
-.equ DEF_OTA1_SIZE,             0x1C0000
-.equ DEF_MC_BASE,               0x390000
-.equ DEF_COMP_BASE,             0x3A0000
-.equ DEF_COMP_SIZE,             0x060000
-#else
-/* heltec-v3 & heltec-paper (8 MB flash) */
-.equ DEF_OTA0_BASE,             0x010000
-.equ DEF_OTA0_SIZE,             0x370000
-.equ DEF_OTA1_BASE,             0x390000
-.equ DEF_OTA1_SIZE,             0x370000
-.equ DEF_MC_BASE,               0x380000
-.equ DEF_COMP_BASE,             0x700000
-.equ DEF_COMP_SIZE,             0x100000
-#endif
+/* Runtime flash-size fallback layouts selected via g_board_desc[BDESC_FLASH_MB] */
+.equ DEF16_OTA0_BASE,           0x010000
+.equ DEF16_OTA0_SIZE,           0x3F0000
+.equ DEF16_OTA1_BASE,           0x410000
+.equ DEF16_OTA1_SIZE,           0x3F0000
+.equ DEF16_MC_BASE,             0x400000
+.equ DEF16_COMP_BASE,           0x800000
+.equ DEF16_COMP_SIZE,           0x100000
+
+.equ DEF8_OTA0_BASE,            0x010000
+.equ DEF8_OTA0_SIZE,            0x370000
+.equ DEF8_OTA1_BASE,            0x390000
+.equ DEF8_OTA1_SIZE,            0x370000
+.equ DEF8_MC_BASE,              0x380000
+.equ DEF8_COMP_BASE,            0x700000
+.equ DEF8_COMP_SIZE,            0x100000
+
+.equ DEF4_OTA0_BASE,            0x010000
+.equ DEF4_OTA0_SIZE,            0x1C0000
+.equ DEF4_OTA1_BASE,            0x1D0000
+.equ DEF4_OTA1_SIZE,            0x1C0000
+.equ DEF4_MC_BASE,              0x390000
+.equ DEF4_COMP_BASE,            0x3A0000
+.equ DEF4_COMP_SIZE,            0x060000
 
 .equ ESP_OTA_STATE_NEW,         0
 .equ ESP_OTA_STATE_PENDING,     1
@@ -341,8 +335,8 @@ hal_read_batt_mv:
     l32i    a4, a4, 0
     bnez    a4, .Lbatt_nom
 
-    movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_BATT_ADC
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_BATT_AIN
     beqz    a5, .Lbatt_nom
     movi    a8, 20
     bltu    a8, a5, .Lbatt_nom      /* ADC1=GPIO1..10, ADC2=GPIO11..20 */
@@ -361,13 +355,11 @@ hal_read_batt_mv:
     s32i    a6, sp, 20              /* sp+20 = is_adc2 (1) */
 
 .Lbatt_load_ctrl:
-    l8ui    a5, a4, BCFG_OFF_BATT_CTRL
-    l8ui    a6, a4, BCFG_OFF_BATT_POL
-    l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
-    movi    a9, BOARD_HELTEC_V3
-    beq     a8, a9, .Lbatt_apply_flip
-    movi    a9, BOARD_HELTEC_PAPER
-    bne     a8, a9, .Lbatt_store_ctrl
+    l8ui    a5, a4, BDESC_BATT_EN_PIN
+    l32i    a6, a4, BDESC_HW_CAPS
+    extui   a6, a6, 12, 1           /* bit 12 = HW_CAP_BATT_EN_ACT_HIGH */
+    l32i    a8, a4, BDESC_HW_CAPS
+    bbci    a8, 13, .Lbatt_store_ctrl   /* bit 13 = HW_CAP_BATT_POL_FLIP */
 .Lbatt_apply_flip:
     movi    a8, g_batt_v3_pol_flip
     l32i    a8, a8, 0
@@ -381,7 +373,7 @@ hal_read_batt_mv:
     /* On UART0 boards using GPIO19/20 (Heltec Paper), detach USB_SERIAL_JTAG PHY pads
      * and override USB D+ pull-up (PAD_PULL_OVERRIDE=1, DP_PULLUP=0) BEFORE toggling
      * GPIO19 divider switch or sampling GPIO20 ADC2_CH9! */
-    l8ui    a8, a4, BCFG_OFF_SERIAL_TYPE_RF
+    l8ui    a8, a4, BDESC_SERIAL_TYPE
     beqz    a8, .Lbatt_en_ctrl
     l32i    a8, sp, 0
     movi    a9, 19
@@ -839,21 +831,14 @@ hal_read_batt_mv:
     j       .Lbatt_ema
 
 .Lbatt_def_div:
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
-    movi    a9, BOARD_T3S3
-    beq     a8, a9, .Lbatt_div2
-    movi    a9, BOARD_HELTEC_PAPER
-    beq     a8, a9, .Lbatt_div2
-    movi    a8, 49
-    mull    a10, a10, a8
-    addi    a10, a10, 5
-    movi    a11, 10
+    movi    a4, g_board_desc
+    l16ui   a8, a4, BDESC_BATT_SCALE /* divider * 1000 (4900 on V4/V3, 2000 on T3S3/Paper) */
+    mull    a10, a10, a8            /* <= 3300*4900 = 16.2M, fits u32 */
+    movi    a8, 500
+    add     a10, a10, a8
+    movi    a11, 1000
     call8   xt_udiv32
     mov     a7, a10
-    j       .Lbatt_chk_rng
-.Lbatt_div2:
-    slli    a7, a10, 1
 
 .Lbatt_chk_rng:
     movi    a8, 1500
@@ -896,14 +881,10 @@ hal_read_batt_mv:
     retw.n
 
 .Lbatt_try_flip:
-    /* Heltec V3.1 uses GPIO37 active-LOW (pol=0), V3.2 uses active-HIGH (pol=1);
-     * also allow one-shot polarity auto-flip on Heltec Paper (GPIO19). */
-    movi    a4, g_board_cfg
-    l8ui    a8, a4, BCFG_OFF_BOARD_ID_RF
-    movi    a9, BOARD_HELTEC_V3
-    beq     a8, a9, .Lbatt_do_flip
-    movi    a9, BOARD_HELTEC_PAPER
-    bne     a8, a9, .Lbatt_nom
+    /* Allow one-shot divider polarity auto-flip on boards with HW_CAP_BATT_POL_FLIP (V3/Paper). */
+    movi    a4, g_board_desc
+    l32i    a8, a4, BDESC_HW_CAPS
+    bbci    a8, 13, .Lbatt_nom
 .Lbatt_do_flip:
     l32i    a8, sp, 24
     bnez    a8, .Lbatt_nom
@@ -1516,19 +1497,48 @@ hal_esp_ota_init:
     movi    a8, DEF_OTADATA_BASE
     movi    a9, g_esp_otadata_base
     s32i    a8, a9, 0
-    movi    a2, DEF_OTA0_BASE       /* a2 = ota0_base */
-    movi    a3, DEF_OTA0_SIZE       /* a3 = ota0_size */
-    movi    a4, DEF_OTA1_BASE       /* a4 = ota1_base */
-    movi    a5, DEF_OTA1_SIZE       /* a5 = ota1_size */
-    movi    a8, DEF_MC_BASE
-    movi    a9, g_esp_mc_base
-    s32i    a8, a9, 0
-    movi    a8, DEF_COMP_BASE
-    movi    a9, g_esp_comp_base
-    s32i    a8, a9, 0
-    movi    a8, DEF_COMP_SIZE
-    movi    a9, g_esp_comp_size
-    s32i    a8, a9, 0
+
+    /* Select default fallback partition map from g_board_desc[BDESC_FLASH_MB] (4/8/16 MB) */
+    movi    a8, g_board_desc
+    l8ui    a8, a8, BDESC_FLASH_MB
+    beqi    a8, 16, .Lxeoi_def16
+    beqi    a8, 4, .Lxeoi_def4
+    /* Default: 8 MB (Heltec V3 / Paper) */
+    movi    a2, DEF8_OTA0_BASE
+    movi    a3, DEF8_OTA0_SIZE
+    movi    a4, DEF8_OTA1_BASE
+    movi    a5, DEF8_OTA1_SIZE
+    movi    a8, DEF8_MC_BASE
+    movi    a9, g_esp_mc_base;   s32i a8, a9, 0
+    movi    a8, DEF8_COMP_BASE
+    movi    a9, g_esp_comp_base; s32i a8, a9, 0
+    movi    a8, DEF8_COMP_SIZE
+    movi    a9, g_esp_comp_size; s32i a8, a9, 0
+    j       .Lxeoi_scan_pt
+.Lxeoi_def16:
+    movi    a2, DEF16_OTA0_BASE
+    movi    a3, DEF16_OTA0_SIZE
+    movi    a4, DEF16_OTA1_BASE
+    movi    a5, DEF16_OTA1_SIZE
+    movi    a8, DEF16_MC_BASE
+    movi    a9, g_esp_mc_base;   s32i a8, a9, 0
+    movi    a8, DEF16_COMP_BASE
+    movi    a9, g_esp_comp_base; s32i a8, a9, 0
+    movi    a8, DEF16_COMP_SIZE
+    movi    a9, g_esp_comp_size; s32i a8, a9, 0
+    j       .Lxeoi_scan_pt
+.Lxeoi_def4:
+    movi    a2, DEF4_OTA0_BASE
+    movi    a3, DEF4_OTA0_SIZE
+    movi    a4, DEF4_OTA1_BASE
+    movi    a5, DEF4_OTA1_SIZE
+    movi    a8, DEF4_MC_BASE
+    movi    a9, g_esp_mc_base;   s32i a8, a9, 0
+    movi    a8, DEF4_COMP_BASE
+    movi    a9, g_esp_comp_base; s32i a8, a9, 0
+    movi    a8, DEF4_COMP_SIZE
+    movi    a9, g_esp_comp_size; s32i a8, a9, 0
+.Lxeoi_scan_pt:
 
     movi    a6, 0x8000              /* pt_addr */
     movi    a7, 16                  /* max entries */

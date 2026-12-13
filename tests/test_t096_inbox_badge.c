@@ -2,6 +2,13 @@
 #include "mc_alerts.h"
 #include "test_harness.h"
 
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_T096, .mcep_board_id = MCEP_BOARD_HELTEC_T096,
+    .disp_type = DISP_TYPE_ST7735,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_FEM_LNA | HW_CAP_ADC_MULT | HW_CAP_ALERT_EXT_LED,
+    .piezo_a_pin = 31u, .piezo_b_pin = 29u, .ext_led_pin = 45u, .alert_outputs = 7u,
+};
+
 extern u32 mc_ui_render(void *, const NodeState *, u32, u8 *);
 extern u32 mc_ui_render_surface(void *, const NodeState *, u32, u8 *, u32);
 extern u32 mc_ui_format_state(const NodeState *, u8 *, u32);

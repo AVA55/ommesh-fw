@@ -9,6 +9,7 @@
  * ============================================================================ */
 
 #include "meshcore_consts.inc"
+#include "board_desc_consts.inc"
 
 #if defined(TARGET_BOARD_HELTEC_PAPER)
 #  define XTS_DISP_HAS_OLED 0
@@ -71,13 +72,6 @@
 
 .equ SSD1306_I2C_ADDR_W,        0x78    /* 0x3C << 1 */
 
-.equ BCFG_OFF_DISPLAY_TYPE,     2
-.equ BCFG_OFF_DISP_SDA,         19
-.equ BCFG_OFF_DISP_SCL,         20
-.equ BCFG_OFF_DISP_RST,         21
-.equ BCFG_OFF_DISP_CS,          22
-.equ BCFG_OFF_DISP_DC,          23
-.equ BCFG_OFF_DISP_BUSY,        24
 
     .section .rodata
     .align 4
@@ -312,9 +306,9 @@ epd_spi_tx:
     /* a2 = buf_ptr, a3 = len (fast GPIO_OUT_W1TS/W1TC for pins < 32) */
     entry   sp, 16
     beqz    a3, .Lepd_tx_done
-    movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_DISP_SCL   /* SCK = GPIO3 */
-    l8ui    a6, a4, BCFG_OFF_DISP_SDA   /* MOSI = GPIO2 */
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_DISP_SCK   /* SCK = GPIO3 */
+    l8ui    a6, a4, BDESC_DISP_MOSI   /* MOSI = GPIO2 */
     movi    a8, 1
     ssl     a5
     sll     a5, a8                      /* a5 = 1 << SCK */
@@ -353,9 +347,9 @@ epd_spi_tx:
 epd_spi_rx:
     entry   sp, 16
     beqz    a3, .Lepd_rx_done
-    movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_DISP_SCL   /* SCK = GPIO3 */
-    l8ui    a6, a4, BCFG_OFF_DISP_SDA   /* SDA = GPIO2 */
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_DISP_SCK   /* SCK = GPIO3 */
+    l8ui    a6, a4, BDESC_DISP_MOSI   /* SDA = GPIO2 */
     movi    a8, 1
     ssl     a5
     sll     a5, a8                      /* a5 = 1 << SCK */
@@ -396,29 +390,29 @@ epd_spi_rx:
 epd_read:
     entry   sp, 32
     s8i     a2, sp, 0
-    movi    a5, g_board_cfg
-    l8ui    a10, a5, BCFG_OFF_DISP_CS
+    movi    a5, g_board_desc
+    l8ui    a10, a5, BDESC_DISP_CS
     movi    a11, 0
     call8   hal_gpio_write
-    l8ui    a10, a5, BCFG_OFF_DISP_DC
+    l8ui    a10, a5, BDESC_DISP_DC
     movi    a11, 0
     call8   hal_gpio_write
     mov     a10, sp
     movi    a11, 1
     call8   epd_spi_tx
-    l8ui    a10, a5, BCFG_OFF_DISP_SDA
+    l8ui    a10, a5, BDESC_DISP_MOSI
     movi    a11, 0
     call8   hal_gpio_set_input
-    l8ui    a10, a5, BCFG_OFF_DISP_DC
+    l8ui    a10, a5, BDESC_DISP_DC
     movi    a11, 1
     call8   hal_gpio_write
     mov     a10, a3
     mov     a11, a4
     call8   epd_spi_rx
-    l8ui    a10, a5, BCFG_OFF_DISP_CS
+    l8ui    a10, a5, BDESC_DISP_CS
     movi    a11, 1
     call8   hal_gpio_write
-    l8ui    a10, a5, BCFG_OFF_DISP_SDA
+    l8ui    a10, a5, BDESC_DISP_MOSI
     call8   hal_gpio_set_output
     retw.n
     .size epd_read, .-epd_read
@@ -527,25 +521,25 @@ epd_s82_load_waveform:
 epd_send:
     entry   sp, 32
     s8i     a2, sp, 0
-    movi    a5, g_board_cfg
-    l8ui    a10, a5, BCFG_OFF_DISP_CS
+    movi    a5, g_board_desc
+    l8ui    a10, a5, BDESC_DISP_CS
     movi    a11, 0
     call8   hal_gpio_write
-    l8ui    a10, a5, BCFG_OFF_DISP_DC
+    l8ui    a10, a5, BDESC_DISP_DC
     movi    a11, 0
     call8   hal_gpio_write
     mov     a10, sp
     movi    a11, 1
     call8   epd_spi_tx
     beqz    a4, .Lepd_snd_hi
-    l8ui    a10, a5, BCFG_OFF_DISP_DC
+    l8ui    a10, a5, BDESC_DISP_DC
     movi    a11, 1
     call8   hal_gpio_write
     mov     a10, a3
     mov     a11, a4
     call8   epd_spi_tx
 .Lepd_snd_hi:
-    l8ui    a10, a5, BCFG_OFF_DISP_CS
+    l8ui    a10, a5, BDESC_DISP_CS
     movi    a11, 1
     call8   hal_gpio_write
     retw.n
@@ -565,8 +559,8 @@ epd_wait_idle:
     l32i    a4, a4, 0
     bnez    a4, .Lepd_wi_done
 1:
-    movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_DISP_BUSY
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_DISP_BUSY
     movi    a4, g_epd_panel
     l32i    a6, a4, 0                   /* 0=FC1 (idle=1), 1=SSD1682 (idle=0) */
     call8   hal_millis
@@ -643,11 +637,11 @@ hal_display_init:
     movi    a4, g_xt_disp_hash
     movi    a5, 0
     s32i    a5, a4, 0
-    movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_DISP_TYPE
     beqz    a5, .Ldisp_done
 #if XTS_DISP_HAS_EPD
-    movi    a8, 2
+    movi    a8, DISP_TYPE_SSD1682_FC1
     beq     a5, a8, .Ldisp_epd_init
 #endif
 #if XTS_DISP_HAS_OLED
@@ -657,7 +651,7 @@ hal_display_init:
 
     /* === SSD1306 OLED over I2C0 (0x60013000) === */
     /* Hardware reset pulse on pin_disp_rst (10 ms LOW -> 10 ms HIGH) */
-    l8ui    a6, a4, BCFG_OFF_DISP_RST
+    l8ui    a6, a4, BDESC_DISP_RST
     mov     a10, a6
     movi    a11, 0
     call8   hal_gpio_write
@@ -672,9 +666,9 @@ hal_display_init:
     call8   hal_delay_ms
 
     /* Route I2C0 SCL & SDA via GPIO Matrix (open-drain + internal pullup + OE enabled) */
-    movi    a4, g_board_cfg
-    l8ui    a6, a4, BCFG_OFF_DISP_SCL
-    l8ui    a7, a4, BCFG_OFF_DISP_SDA
+    movi    a4, g_board_desc
+    l8ui    a6, a4, BDESC_I2C_SCL
+    l8ui    a7, a4, BDESC_I2C_SDA
 
     /* Pre-drive HIGH and enable GPIO output driver before switching to open-drain I2C */
     mov     a10, a6
@@ -781,36 +775,36 @@ hal_display_init:
 #if XTS_DISP_HAS_EPD
     /* === 2.13" 250x122 E-Paper (Heltec Wireless Paper V1.1 FC1 / V1.1.1+ SSD1682) === */
 .Ldisp_epd_init:
-    l8ui    a10, a4, BCFG_OFF_DISP_CS
+    l8ui    a10, a4, BDESC_DISP_CS
     movi    a11, 1
     call8   hal_gpio_write
-    l8ui    a10, a4, BCFG_OFF_DISP_CS
+    l8ui    a10, a4, BDESC_DISP_CS
     call8   hal_gpio_set_output
 
-    l8ui    a10, a4, BCFG_OFF_DISP_DC
+    l8ui    a10, a4, BDESC_DISP_DC
     movi    a11, 1
     call8   hal_gpio_write
-    l8ui    a10, a4, BCFG_OFF_DISP_DC
+    l8ui    a10, a4, BDESC_DISP_DC
     call8   hal_gpio_set_output
 
-    l8ui    a10, a4, BCFG_OFF_DISP_SCL
+    l8ui    a10, a4, BDESC_DISP_SCK
     movi    a11, 0
     call8   hal_gpio_write
-    l8ui    a10, a4, BCFG_OFF_DISP_SCL
+    l8ui    a10, a4, BDESC_DISP_SCK
     call8   hal_gpio_set_output
 
-    l8ui    a10, a4, BCFG_OFF_DISP_SDA
+    l8ui    a10, a4, BDESC_DISP_MOSI
     movi    a11, 0
     call8   hal_gpio_write
-    l8ui    a10, a4, BCFG_OFF_DISP_SDA
+    l8ui    a10, a4, BDESC_DISP_MOSI
     call8   hal_gpio_set_output
 
-    l8ui    a10, a4, BCFG_OFF_DISP_BUSY
+    l8ui    a10, a4, BDESC_DISP_BUSY
     movi    a11, 0
     call8   hal_gpio_set_input
 
     /* Hardware reset pulse + panel auto-detect (BUSY=0 -> FC1, BUSY=1 -> SSD1682) */
-    l8ui    a6, a4, BCFG_OFF_DISP_RST
+    l8ui    a6, a4, BDESC_DISP_RST
     mov     a10, a6
     movi    a11, 0
     call8   hal_gpio_write
@@ -819,7 +813,7 @@ hal_display_init:
     movi    a10, 10
     call8   hal_delay_ms
 
-    l8ui    a10, a4, BCFG_OFF_DISP_BUSY
+    l8ui    a10, a4, BDESC_DISP_BUSY
     call8   hal_gpio_read
     movi    a7, 0
     beqz    a10, 1f
@@ -944,8 +938,8 @@ hal_display_blit_1bit:
     bnez    a2, 1f
     call8   hal_display_off
     retw.n
-1:  movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
+1:  movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_DISP_TYPE
     beqz    a5, .Ldb_done
 
     /* Wake & re-init display controller if previously turned off (g_xt_disp_state == 0) */
@@ -971,11 +965,11 @@ hal_display_blit_1bit:
     bnez    a7, .Loled_ready
     retw.n
 .Loled_ready:
-    movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_DISP_TYPE
 2:
 #if XTS_DISP_HAS_EPD
-    movi    a8, 2
+    movi    a8, DISP_TYPE_SSD1682_FC1
     beq     a5, a8, .Ldb_epd
 #endif
 #if XTS_DISP_HAS_OLED
@@ -1325,16 +1319,16 @@ hal_display_poll:
     beqz    a4, 1f
     l32i    a4, a4, 0
     bnez    a4, .Ldp_xt_idle
-1:  movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
-    movi    a8, 2
+1:  movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_DISP_TYPE
+    movi    a8, DISP_TYPE_SSD1682_FC1
     bne     a5, a8, .Ldp_xt_idle
 
     movi    a6, g_epd_phase
     l32i    a7, a6, 0
     beqz    a7, .Ldp_xt_idle
 
-    l8ui    a10, a4, BCFG_OFF_DISP_BUSY
+    l8ui    a10, a4, BDESC_DISP_BUSY
     call8   hal_gpio_read
     movi    a4, g_epd_panel
     l32i    a5, a4, 0               /* 0=FC1 (idle=1), 1=SSD1682 (idle=0) */
@@ -1432,11 +1426,11 @@ hal_display_off:
     movi    a4, g_xt_disp_hash
     s32i    a5, a4, 0
 
-    movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_DISP_TYPE
     beqz    a5, .Ldoff_done
 #if XTS_DISP_HAS_EPD
-    movi    a8, 2
+    movi    a8, DISP_TYPE_SSD1682_FC1
     beq     a5, a8, .Ldoff_epd
 #endif
 #if XTS_DISP_HAS_OLED
@@ -1500,8 +1494,8 @@ hal_display_off:
 hal_display_status:
     entry   sp, 32
     beqz    a2, .Lds_done
-    movi    a4, g_board_cfg
-    l8ui    a5, a4, BCFG_OFF_DISPLAY_TYPE
+    movi    a4, g_board_desc
+    l8ui    a5, a4, BDESC_DISP_TYPE
     beqz    a5, .Lds_done
 
     movi    a6, g_xt_disp_ui

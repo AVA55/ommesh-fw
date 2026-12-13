@@ -8,21 +8,54 @@
 #if defined(TARGET_BOARD_HELTEC_V3)
 #define BID BOARD_HELTEC_V3
 #define OTHER_BID BOARD_HELTEC_V4
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_HELTEC_V3, .mcep_board_id = MCEP_BOARD_HELTEC_V3,
+    .disp_type = DISP_TYPE_SSD1306,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_ADC_MULT | HW_CAP_OTA_ROLLBACK | HW_CAP_ALERT_EXT_LED | HW_CAP_DEFAULT_PIN_123456,
+    .piezo_a_pin = 4u, .piezo_b_pin = 6u, .ext_led_pin = 7u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_HELTEC_V4)
 #define BID BOARD_HELTEC_V4
 #define OTHER_BID BOARD_HELTEC_V3
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_HELTEC_V4, .mcep_board_id = MCEP_BOARD_HELTEC_V4,
+    .disp_type = DISP_TYPE_SSD1306,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_FEM_LNA | HW_CAP_ADC_MULT | HW_CAP_OTA_ROLLBACK | HW_CAP_ALERT_EXT_LED | HW_CAP_DEFAULT_PIN_123456,
+    .piezo_a_pin = 4u, .piezo_b_pin = 6u, .ext_led_pin = 47u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_T3S3)
 #define BID BOARD_T3S3
 #define OTHER_BID BOARD_HELTEC_V4
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_T3S3, .mcep_board_id = MCEP_BOARD_T3S3,
+    .disp_type = DISP_TYPE_SSD1306,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_ADC_MULT | HW_CAP_OTA_ROLLBACK | HW_CAP_ALERT_EXT_LED | HW_CAP_DEFAULT_PIN_123456,
+    .piezo_a_pin = 15u, .piezo_b_pin = 16u, .ext_led_pin = 47u, .alert_outputs = 7u,
+};
 #elif defined(TARGET_BOARD_HELTEC_PAPER)
 #define BID BOARD_HELTEC_PAPER
 #define OTHER_BID BOARD_HELTEC_V4
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_HELTEC_PAPER, .mcep_board_id = MCEP_BOARD_HELTEC_PAPER,
+    .disp_type = DISP_TYPE_SSD1682_FC1,
+    .hw_caps = HW_CAP_SCREEN | HW_CAP_LED | HW_CAP_WIFI | HW_CAP_ADC_MULT | HW_CAP_OTA_ROLLBACK | HW_CAP_DEFAULT_PIN_123456,
+    .piezo_a_pin = BDESC_PIN_NONE, .piezo_b_pin = BDESC_PIN_NONE, .ext_led_pin = BDESC_PIN_NONE, .alert_outputs = 1u,
+};
 #elif defined(TARGET_BOARD_XIAO_C6)
 #define BID BOARD_XIAO_C6
 #define OTHER_BID BOARD_HELTEC_V4
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_XIAO_C6, .mcep_board_id = MCEP_BOARD_XIAO_C6,
+    .disp_type = DISP_TYPE_NONE,
+    .hw_caps = HW_CAP_LED | HW_CAP_WIFI | HW_CAP_OTA_ROLLBACK | HW_CAP_ALERT_EXT_LED | HW_CAP_DEFAULT_PIN_123456,
+    .piezo_a_pin = 16u, .piezo_b_pin = 17u, .ext_led_pin = 22u, .alert_outputs = 7u,
+};
 #else
 #error "Unsupported ESP board in test_comp_alerts_esp.c"
 #endif
+#define TEST_PIEZO_A     (g_board_desc.piezo_a_pin)
+#define TEST_PIEZO_B     (g_board_desc.piezo_b_pin)
+#define TEST_EXT_LED_PIN (g_board_desc.ext_led_pin)
 
 #if defined(ARCH_XTENSA)
 #define EXP_SIG_GPIO  256u
@@ -169,20 +202,20 @@ static void test_ledc_and_ext_led(void) {
     CHECK_EQ(LREG(EXP_CONF_OFF), (1u << 31) | 3u, "LEDC enabled on 40 MHz XTAL_CLK");
     CHECK_EQ((LREG(0xA0) >> EXP_DIV_SHIFT) & 0x3FFFFu, 13333u, "Tiny note 1 = 3000 Hz");
     CHECK_EQ(LREG(0x08), 128u << 4, "50 percent duty");
-    CHECK_EQ(mc_alert_test_gpio_out[MC_ALERT_PIEZO_A], EXP_SIG_LEDC, "Piezo A -> LEDC CH0");
-    CHECK_EQ(mc_alert_test_gpio_out[MC_ALERT_PIEZO_B], EXP_SIG_LEDC | EXP_INV_BIT, "Piezo B -> inverted LEDC CH0");
-    CHECK_EQ(pin_en(MC_ALERT_PIEZO_A), 1u, "Piezo A enabled");
-    CHECK_EQ(pin_en(MC_ALERT_PIEZO_B), 1u, "Piezo B enabled");
+    CHECK_EQ(mc_alert_test_gpio_out[TEST_PIEZO_A], EXP_SIG_LEDC, "Piezo A -> LEDC CH0");
+    CHECK_EQ(mc_alert_test_gpio_out[TEST_PIEZO_B], EXP_SIG_LEDC | EXP_INV_BIT, "Piezo B -> inverted LEDC CH0");
+    CHECK_EQ(pin_en(TEST_PIEZO_A), 1u, "Piezo A enabled");
+    CHECK_EQ(pin_en(TEST_PIEZO_B), 1u, "Piezo B enabled");
 #ifdef MC_ALERT_EXT_LED
-    CHECK_EQ(pin_en(MC_ALERT_EXT_LED_PIN), 1u, "Ext LED active at t=0");
-    CHECK_EQ(pin_lv(MC_ALERT_EXT_LED_PIN), 1u, "Ext LED high at t=0");
+    CHECK_EQ(pin_en(TEST_EXT_LED_PIN), 1u, "Ext LED active at t=0");
+    CHECK_EQ(pin_lv(TEST_EXT_LED_PIN), 1u, "Ext LED high at t=0");
 #endif
     CHECK_EQ(mc_alert_wait(1000u), 55u, "next edge = 55 ms");
 
     n.uptime_ms = 1055u; mc_alert_tick(n.uptime_ms);
     CHECK_EQ(LREG(EXP_CONF_OFF), 0u, "Tiny 45 ms gap stops LEDC");
-    CHECK_EQ(mc_alert_test_gpio_out[MC_ALERT_PIEZO_A], EXP_SIG_GPIO, "Piezo A idle low");
-    CHECK_EQ(mc_alert_test_gpio_out[MC_ALERT_PIEZO_B], EXP_SIG_GPIO, "Piezo B idle low");
+    CHECK_EQ(mc_alert_test_gpio_out[TEST_PIEZO_A], EXP_SIG_GPIO, "Piezo A idle low");
+    CHECK_EQ(mc_alert_test_gpio_out[TEST_PIEZO_B], EXP_SIG_GPIO, "Piezo B idle low");
     CHECK_EQ(mc_alert_wait(1055u), 45u, "next edge = 45 ms");
 
     n.uptime_ms = 1100u; mc_alert_tick(n.uptime_ms);
@@ -192,14 +225,14 @@ static void test_ledc_and_ext_led(void) {
     n.uptime_ms = 1175u; mc_alert_tick(n.uptime_ms);
     CHECK_EQ(LREG(EXP_CONF_OFF), 0u, "Tiny finishes at 175 ms");
 #ifdef MC_ALERT_EXT_LED
-    CHECK_EQ(pin_lv(MC_ALERT_EXT_LED_PIN), 1u, "Ext LED still on during first 500 ms");
+    CHECK_EQ(pin_lv(TEST_EXT_LED_PIN), 1u, "Ext LED still on during first 500 ms");
     n.uptime_ms = 1500u; mc_alert_tick(n.uptime_ms);
-    CHECK_EQ(pin_en(MC_ALERT_EXT_LED_PIN), 0u, "Ext LED high-Z during 500 ms gap");
+    CHECK_EQ(pin_en(TEST_EXT_LED_PIN), 0u, "Ext LED high-Z during 500 ms gap");
     n.uptime_ms = 2000u; mc_alert_tick(n.uptime_ms);
-    CHECK_EQ(pin_en(MC_ALERT_EXT_LED_PIN), 1u, "Ext LED second 500 ms flash on");
-    CHECK_EQ(pin_lv(MC_ALERT_EXT_LED_PIN), 1u, "Ext LED second flash high");
+    CHECK_EQ(pin_en(TEST_EXT_LED_PIN), 1u, "Ext LED second 500 ms flash on");
+    CHECK_EQ(pin_lv(TEST_EXT_LED_PIN), 1u, "Ext LED second flash high");
     n.uptime_ms = 2500u; mc_alert_tick(n.uptime_ms);
-    CHECK_EQ(pin_en(MC_ALERT_EXT_LED_PIN), 0u, "Ext LED returns high-Z at 1500 ms");
+    CHECK_EQ(pin_en(TEST_EXT_LED_PIN), 0u, "Ext LED returns high-Z at 1500 ms");
     CHECK_EQ(mc_alert_wait(2500u), 0u, "sequence complete");
 #endif
     /* Single-ended 2 kHz must not route Piezo B */
@@ -208,8 +241,8 @@ static void test_ledc_and_ext_led(void) {
     n.uptime_ms = 3000u;
     CHECK_EQ(cli_send("alert test off single two"), 2u, "single-ended 2 kHz preview");
     CHECK_EQ((LREG(0xA0) >> EXP_DIV_SHIFT) & 0x3FFFFu, 20000u, "2000 Hz divider");
-    CHECK_EQ(pin_en(MC_ALERT_PIEZO_A), 1u, "single enables A");
-    CHECK_EQ(pin_en(MC_ALERT_PIEZO_B), 0u, "single never touches B");
+    CHECK_EQ(pin_en(TEST_PIEZO_A), 1u, "single enables A");
+    CHECK_EQ(pin_en(TEST_PIEZO_B), 0u, "single never touches B");
     mc_alert_silence();
     t_pass("ESP LEDC 2kHz/Tiny/bridge inversion + ext LED 500/500/500ms high-Z");
 #else

@@ -11,6 +11,7 @@
  * ============================================================================ */
 
 #include "mc_ui.h"
+#include "mc_board.h"
 
 static void put_s(u8 *out, u32 cap, u32 *pos, const char *s) {
     if (!s) return;
@@ -61,20 +62,23 @@ static const char *ota_state_name(u32 st) {
 }
 
 static u8 resolve_native_surface(const NodeState *node) {
+    const McBoardDesc *bd = mc_board_desc();
     u8 bid = node ? node->board_id : 0u;
-#if defined(ARCH_ARM)
+    if (bd && (bid == 0u || bid == bd->board_id)) {
+        switch (bd->disp_type) {
+            case DISP_TYPE_ST7735:      return 1u; /* 160x80 RGB565 */
+            case DISP_TYPE_ST7789:      return 2u; /* 240x135 RGB565 */
+            case DISP_TYPE_SSD1681:     return 3u; /* 200x200 1-bit EPD */
+            case DISP_TYPE_SSD1680:
+            case DISP_TYPE_SSD1682_FC1: return 4u; /* 250x122 1-bit EPD */
+            default:                    return 0u; /* 128x64 1-bit OLED */
+        }
+    }
     if (bid == BOARD_T096) return 1u;                              /* 160x80 RGB565 */
     if (bid == BOARD_T114) return 2u;                              /* 240x135 RGB565 */
-    if (bid == BOARD_MESHPOCKET) return 4u;                        /* 250x122 1-bit EPD */
     if (bid == BOARD_TECHO) return 3u;                             /* 200x200 1-bit EPD */
+    if (bid == BOARD_MESHPOCKET || bid == BOARD_HELTEC_PAPER) return 4u; /* 250x122 1-bit EPD */
     return 0u;                                                     /* 128x64 1-bit OLED */
-#elif defined(ARCH_XTENSA)
-    if (bid == BOARD_HELTEC_PAPER) return 4u;                      /* 250x122 1-bit EPD */
-    return 0u;                                                     /* 128x64 1-bit OLED */
-#else
-    (void)bid;
-    return 0u;
-#endif
 }
 
 static void surface_geom(u8 mode, u16 *w, u16 *h, u16 *stride) {

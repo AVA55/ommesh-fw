@@ -38,17 +38,13 @@ extern u32  mc_encrypt_then_mac(const u8 *secret32, u8 *out_buf, const u8 *plain
 extern i32  mc_mac_then_decrypt(const u8 *secret32, u8 *out_plain, const u8 *in_buf, u32 in_len);
 
 /* ---------- Architecture board/HAL glue symbols ---------- */
-#if defined(ARCH_ARM)
-/* board_config[26] = I2C SDA pin (!= 0xFF enables bus) */
-u8 board_config[64] = {
-    0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
-    0,0,0,0, 0,0,0,0, 0,0, 14, 15
+ALIGN4 u8 g_board_desc[BDESC_SIZE] = {
+    [BDESC_BOARD_ID]  = 1u,
+    [BDESC_DISP_TYPE] = DISP_TYPE_SSD1306,
+    [BDESC_I2C_SDA]   = 14u,
+    [BDESC_I2C_SCL]   = 15u,
 };
-#elif defined(ARCH_XTENSA)
-/* g_board_cfg[2] = display_type (1 = I2C0 bus present) */
-u8 g_board_cfg[32] = { 1, 0, 1 };
-u32 g_esp_sim_flash_ptr = 0;
-#elif defined(ARCH_RV32)
+#if defined(ARCH_XTENSA) || defined(ARCH_RV32)
 u32 g_esp_sim_flash_ptr = 0;
 #endif
 
@@ -900,8 +896,8 @@ static void check_t096_adc_record(const char *prefs, u16 expect) {
 }
 
 static void test_t096_adc_prefs(void) {
-    /* Actual T096 nominal scale, encoded in its ARM board_config. */
-    wr_le16(board_config + 24u, 4307u);
+    /* Actual T096 nominal scale, encoded in its ARM g_board_desc. */
+    wr_le16(g_board_desc + BDESC_BATT_SCALE, 4307u);
 
     memset(g_sim_flash, 0xFF, sizeof(g_sim_flash));
     memset(g_node, 0, sizeof(g_node));
@@ -927,7 +923,7 @@ static void test_t096_adc_prefs(void) {
     check_t096_adc_record("rt_path=0\nmulti_ack=0\nadc_mult=4.800\n", 4800u);
     check_t096_adc_record("multi_ack=0\nadc_mult=4.900\nrt_path=0\nrtpath=0\n", 4900u);
 
-    wr_le16(board_config + 24u, 0u);
+    wr_le16(g_board_desc + BDESC_BATT_SCALE, 0u);
     t_pass("t096_companion_adc_prefs");
 }
 #endif

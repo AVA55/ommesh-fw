@@ -8,6 +8,7 @@
     .syntax unified
     .thumb
     .include "meshcore_consts.inc"
+    .include "board_desc_consts.inc"
 
     .equ NRF_QSPI_BASE,         0x40029000
     .equ QSPI_TASKS_ACT,        0x000
@@ -40,7 +41,6 @@
     .equ GPIO_OUTSET,           0x508
     .equ GPIO_PIN_CNF,          0x700
 
-    .equ BCFG_BOARD_ID,         0
 
     .bss
     .align 2
@@ -75,10 +75,10 @@ hal_qspi_init:
     bne     .Lqi_ok
 
     push    {r4-r5, lr}
-    ldr     r0, =board_config
-    ldrb    r0, [r0, #BCFG_BOARD_ID]
-    cmp     r0, #BOARD_TECHO
-    bne     .Lqi_fail
+    ldr     r0, =g_board_desc
+    ldr     r0, [r0, #BDESC_HW_CAPS]
+    tst     r0, #HW_CAP_QSPI
+    beq     .Lqi_fail
 
     /* Ensure P0.12 (3.3V peripherals) is driven high */
     ldr     r4, =NRF_P0_BASE

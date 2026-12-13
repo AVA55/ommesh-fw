@@ -43,8 +43,7 @@
     .equ PWR_INTENCLR,                  0x308
     .equ POWER_USBREGSTATUS,            0x438
 
-    .equ BCFG_BOARD_ID,                 0
-    .equ BCFG_LFCLK_SRC,                38
+    .include "board_desc_consts.inc"
 
     /* --- S140 6.1.1 Supervisor Call Numbers --- */
     .equ SVC_SD_ENABLE,                 0x10

@@ -4,6 +4,7 @@
  * Zero libc/libgcc/FPU; Xtensa dc232b safe (uses mc_udiv32/mc_udivmod32 only).
  * ============================================================================ */
 #include "mc_core.h"
+#include "mc_board.h"
 
 extern u8   g_ui_gps_valid __attribute__((weak));
 extern u8   g_ui_gps_sats __attribute__((weak));
@@ -13,12 +14,18 @@ extern void hal_radio_fem_mode(u32 mode) __attribute__((weak));
 
 static bool board_has_fem_rxgain(const NodeState *node) {
     if (!node) return false;
+    const McBoardDesc *bd = mc_board_desc();
+    if (bd && (node->board_id == 0u || node->board_id == bd->board_id)) {
+        if ((bd->hw_caps & HW_CAP_FEM_LNA) == 0u) return false;
+        u32 *fk = (u32 *)mc_weak_ptr((void *)&g_fem_kind);
+        /* On Xtensa V4 hardware, g_fem_kind is 0 for GC1109 (V4.0/V4.2, no LNA bypass)
+         * and 1 for KCT8103L (V4.3, controllable RX LNA). When absent (ARM T096 or
+         * non-HAL unit tests), treat FEM_LNA board as supporting FEM RX gain. */
+        return fk ? (*fk != 0u) : true;
+    }
     if (node->board_id == BOARD_T096) return true;
     if (node->board_id == BOARD_HELTEC_V4) {
         u32 *fk = (u32 *)mc_weak_ptr((void *)&g_fem_kind);
-        /* On Xtensa V4 hardware, g_fem_kind is 0 for GC1109 (V4.0/V4.2, no LNA bypass)
-         * and 1 for KCT8103L (V4.3, controllable RX LNA). When absent (non-HAL unit tests),
-         * treat BOARD_HELTEC_V4 as supporting FEM RX gain. */
         return fk ? (*fk != 0u) : true;
     }
     return false;
