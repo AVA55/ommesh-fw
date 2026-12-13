@@ -44,12 +44,9 @@ ALIGN4 u8 g_board_desc[BDESC_SIZE] = {
     [BDESC_I2C_SDA]   = 14u,
     [BDESC_I2C_SCL]   = 15u,
 };
-#if defined(ARCH_XTENSA) || defined(ARCH_RV32)
-u32 g_esp_sim_flash_ptr = 0;
-#endif
-
 static u32 g_sim_delay_ms = 0;
 void hal_delay_ms(u32 ms) { g_sim_delay_ms += ms; }
+u32  hal_is_sim(void) { return 0u; }
 u32  hal_read_batt_mv(void) { return 4120; }
 i32  hal_read_temp_dC(void) { return 265; } /* 26.5 C */
 
@@ -115,7 +112,7 @@ typedef struct {
     u8  bme_nack_data;      /* NACK on BME280 0xF7 data read */
     u8  ina219_nack_cur;    /* NACK on INA219 0x04 current read */
     u8  ds3231_osf_fault;   /* set OSF bit 0x80 in DS3231 status reg */
-    u8  twim_stuck_fault;   /* ARM hal_twim_probe returns 2 (bus stuck) */
+    u8  twim_stuck_fault;   /* hal_i2c_probe returns 2 (bus stuck) */
 
     /* Stateful slave tracking & assertions */
     u8  aht_last_cmd;
@@ -409,47 +406,21 @@ static u32 sim_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len)
     return 1;
 }
 
-/* ---------- Per-ISA I2C Transport Overrides ---------- */
-#if defined(ARCH_ARM)
-void hal_twim_init(void) {}
-u32  hal_twim_probe(u32 addr) {
-    if (g_bus.twim_stuck_fault) return 2;
-    return sim_addr_present(addr) ? 0 : 1;
+/* ---------- Unified I2C HAL Transport Mock (all 3 ISAs) ---------- */
+void hal_i2c_init(void) {}
+u32  hal_i2c_probe(u32 addr) {
+    if (g_bus.twim_stuck_fault) return 2u;
+    return sim_addr_present(addr) ? 0u : 1u;
 }
-u32  hal_twim_write(u32 addr, const u8 *tx, u32 len) {
+u32  hal_i2c_write(u32 addr, const u8 *tx, u32 len) {
     return sim_i2c_write(addr, tx, len);
 }
-u32  hal_twim_read(u32 addr, u8 *rx, u32 len) {
+u32  hal_i2c_read(u32 addr, u8 *rx, u32 len) {
     return sim_i2c_read(addr, rx, len);
 }
-u32  hal_twim_write_read(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len) {
+u32  hal_i2c_write_read(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len) {
     return sim_i2c_wr_rd(addr, tx, tx_len, rx, rx_len);
 }
-#elif defined(ARCH_RV32)
-void _rv_i2c_bus_init(void) {}
-u32  _rv_i2c_probe(u32 addr) {
-    return sim_addr_present(addr) ? 1 : 0; /* RV32 probe: 1=ACK, 0=NACK */
-}
-u32  _rv_i2c_write(u32 addr, const u8 *tx, u32 len) {
-    return sim_i2c_write(addr, tx, len);
-}
-u32  _rv_i2c_read(u32 addr, u8 *rx, u32 len) {
-    return sim_i2c_read(addr, rx, len);
-}
-u32  _rv_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len) {
-    return sim_i2c_wr_rd(addr, tx, tx_len, rx, rx_len);
-}
-#elif defined(ARCH_XTENSA)
-u32  _xts_i2c_write(u32 addr, const u8 *tx, u32 len) {
-    return sim_i2c_write(addr, tx, len);
-}
-u32  _xts_i2c_read(u32 addr, u8 *rx, u32 len) {
-    return sim_i2c_read(addr, rx, len);
-}
-u32  _xts_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len) {
-    return sim_i2c_wr_rd(addr, tx, tx_len, rx, rx_len);
-}
-#endif
 
 /* ---------- CayenneLPP Wire Parser Helper ---------- */
 typedef struct {
@@ -806,15 +777,13 @@ static void test_4_fault_injection_and_bounds(void) {
         CHECK_EQ(tight[i], 0x5Au, "lpp_canary_intact");
     }
 
-#if defined(ARCH_ARM)
-    /* ARM TWIM bus-stuck detection (hal_twim_probe returns 2) */
+    /* Unified I2C bus-stuck detection (hal_i2c_probe returns 2) */
     g_bus.twim_stuck_fault = 1;
     u8 scan[160];
     memset(scan, 0, sizeof(scan));
     u32 slen = hal_sensors_format_scan(scan, sizeof(scan) - 1);
-    CHECK(t_strfind((const char *)scan, slen, "stuck") >= 0, "arm_twim_stuck_reported");
+    CHECK(t_strfind((const char *)scan, slen, "stuck") >= 0, "i2c_stuck_reported");
     g_bus.twim_stuck_fault = 0;
-#endif
 
     t_pass("sensors_fault_nack_busy_powerdown_and_bounds");
 }

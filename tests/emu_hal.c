@@ -75,6 +75,7 @@ void hal_rng_fill(u8 *dst, u32 len) {
 /* ---------- Virtual Timing & ADC HAL ---------- */
 u32 hal_millis(void) { return emu_now_ms; }
 void hal_delay_ms(u32 ms) { emu_now_ms += ms; }
+u32 hal_is_sim(void) { return 0u; }
 u32 hal_read_batt_mv(void) { return emu_batt_mv; }
 i32 hal_read_temp_dC(void) { return emu_temp_dc; }
 void hal_wdt_feed(void) {}
@@ -139,23 +140,12 @@ static u32 emu_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len)
     return 1u;
 }
 
-#if defined(ARCH_ARM)
-void hal_twim_init(void) {}
-u32  hal_twim_probe(u32 addr) { return emu_i2c_present(addr) ? 0u : 1u; }
-u32  hal_twim_write(u32 addr, const u8 *tx, u32 len) { return emu_i2c_write(addr, tx, len); }
-u32  hal_twim_read(u32 addr, u8 *rx, u32 len) { return emu_i2c_read(addr, rx, len); }
-u32  hal_twim_write_read(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) { return emu_i2c_wr_rd(addr, tx, tl, rx, rl); }
-#elif defined(ARCH_RV32)
-void _rv_i2c_bus_init(void) {}
-u32  _rv_i2c_probe(u32 addr) { return emu_i2c_present(addr) ? 1u : 0u; }
-u32  _rv_i2c_write(u32 addr, const u8 *tx, u32 len) { return emu_i2c_write(addr, tx, len); }
-u32  _rv_i2c_read(u32 addr, u8 *rx, u32 len) { return emu_i2c_read(addr, rx, len); }
-u32  _rv_i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) { return emu_i2c_wr_rd(addr, tx, tl, rx, rl); }
-#elif defined(ARCH_XTENSA)
-u32  _xts_i2c_write(u32 addr, const u8 *tx, u32 len) { return emu_i2c_write(addr, tx, len); }
-u32  _xts_i2c_read(u32 addr, u8 *rx, u32 len) { return emu_i2c_read(addr, rx, len); }
-u32  _xts_i2c_wr_rd(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) { return emu_i2c_wr_rd(addr, tx, tl, rx, rl); }
-#endif
+/* ---------- Unified I2C HAL Mock (all 3 ISAs) ---------- */
+void hal_i2c_init(void) {}
+u32  hal_i2c_probe(u32 addr) { return emu_i2c_present(addr) ? 0u : 1u; }
+u32  hal_i2c_write(u32 addr, const u8 *tx, u32 len) { return emu_i2c_write(addr, tx, len); }
+u32  hal_i2c_read(u32 addr, u8 *rx, u32 len) { return emu_i2c_read(addr, rx, len); }
+u32  hal_i2c_write_read(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl) { return emu_i2c_wr_rd(addr, tx, tl, rx, rl); }
 
 /* ---------- Reliable Pipe I/O & Host-Bus Framing ---------- */
 static int read_exact(int fd, u8 *buf, u32 len) {

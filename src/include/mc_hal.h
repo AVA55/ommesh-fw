@@ -78,12 +78,12 @@ extern u32  hal_flash_read(u32 addr, u8 *dst, u32 len);
 extern u32  hal_flash_write(u32 addr, const u8 *src, u32 len);
 extern u32  hal_flash_erase_sector(u32 addr);
 
-/* ---- I2C Bus HAL (0=ok/ACK across all 3 ISAs; P3 completes RV32/Xtensa) ---- */
-extern void hal_i2c_init(void)                                                      __attribute__((weak));
-extern u32  hal_i2c_probe(u32 addr)                                                 __attribute__((weak));
-extern u32  hal_i2c_write(u32 addr, const u8 *tx, u32 len)                          __attribute__((weak));
-extern u32  hal_i2c_read(u32 addr, u8 *rx, u32 len)                                 __attribute__((weak));
-extern u32  hal_i2c_write_read(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl)      __attribute__((weak));
+/* ---- I2C Bus HAL (0=ok/ACK, 1=NACK/err, 2=bus stuck/timeout across all 3 ISAs) ---- */
+extern void hal_i2c_init(void);
+extern u32  hal_i2c_probe(u32 addr);
+extern u32  hal_i2c_write(u32 addr, const u8 *tx, u32 len);
+extern u32  hal_i2c_read(u32 addr, u8 *rx, u32 len);
+extern u32  hal_i2c_write_read(u32 addr, const u8 *tx, u32 tl, u8 *rx, u32 rl);
 
 /* ---- Wi-Fi HAL (weak; present on ESP32-C6 / ESP32-S3, absent on nRF52840) ---- */
 extern void hal_wifi_read_mac(u8 *mac6)               __attribute__((weak));

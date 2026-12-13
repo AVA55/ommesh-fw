@@ -143,67 +143,7 @@
 #endif /* XTS_DISP_HAS_EPD */
 
 #if XTS_DISP_HAS_OLED
-/* ----------------------------------------------------------------------------
- * void hal_i2c0_hw_reset(void)
- *   ESP32-S3 silicon lacks reliable I2C_CTR.FSM_RST (esp-hal has_reliable_fsm_reset=false).
- *   Reset I2C0 cleanly via SYSTEM_PERIP_RST_EN0 bit 7 and restore 400 kHz master config.
- * ---------------------------------------------------------------------------- */
-    .section .text.hal_i2c0_hw_reset, "ax", @progbits
-    .align 4
-    .global hal_i2c0_hw_reset
-    .type hal_i2c0_hw_reset, @function
-hal_i2c0_hw_reset:
-    entry   sp, 16
-    movi    a5, SYSTEM_BASE
-    l32i    a8, a5, 0x18
-    movi    a9, (1 << 7)
-    or      a8, a8, a9
-    s32i    a8, a5, 0x18
-    l32i    a8, a5, 0x20
-    or      a8, a8, a9
-    s32i    a8, a5, 0x20
-    memw
-    movi    a10, -1
-    xor     a9, a9, a10
-    and     a8, a8, a9
-    s32i    a8, a5, 0x20
-    memw
-
-    /* Configure I2C0 master @ 400 kHz (40 MHz XTAL -> half_cycle = 50, esp-hal v3 timings) */
-    movi    a5, I2C0_BASE
-    movi    a8, I2C_CTR_MASTER_VAL
-    s32i    a8, a5, I2C_CTR_OFF
-    movi    a8, 0x0377              /* SCL_FILTER_EN | SDA_FILTER_EN | thres=7 */
-    s32i    a8, a5, I2C_FILTER_CFG_OFF
-    movi    a8, 0x00200000          /* SCLK_ACTIVE=1, SCLK_SEL=0 (40MHz XTAL), div=1 */
-    s32i    a8, a5, I2C_CLK_CONF_OFF
-    movi    a8, 49                  /* scl_low_period = half_cycle - 1 */
-    s32i    a8, a5, I2C_SCL_LOW_OFF
-    movi    a8, (23 << 9) | 27      /* scl_wait_high=23, scl_high=27 */
-    s32i    a8, a5, I2C_SCL_HIGH_OFF
-    movi    a8, 11                  /* sda_hold = 50/4 - 1 */
-    s32i    a8, a5, I2C_SDA_HOLD_OFF
-    movi    a8, 24                  /* sda_sample = 50/2 - 1 */
-    s32i    a8, a5, I2C_SDA_SAMPLE_OFF
-    movi    a8, 49                  /* start/rstart/stop setup & hold = half_cycle - 1 */
-    s32i    a8, a5, I2C_SCL_START_OFF
-    s32i    a8, a5, I2C_SCL_RSTART_OFF
-    s32i    a8, a5, I2C_SCL_STOP_HOLD_OFF
-    s32i    a8, a5, I2C_SCL_STOP_SETUP_OFF
-    movi    a8, 0x3F                /* TIME_OUT_EN=1, TIME_OUT_VALUE=31 */
-    s32i    a8, a5, I2C_TO_OFF
-    movi    a8, 23                  /* SCL_ST_TO <= 23, SCL_MAIN_ST_TO <= 23 */
-    s32i    a8, a5, I2C_SCL_ST_TO_OFF
-    s32i    a8, a5, I2C_SCL_MAIN_ST_TO_OFF
-    movi    a8, 0x4101              /* FIFO_PRT_EN=1, NONFIFO_EN=0 */
-    s32i    a8, a5, I2C_FIFO_CONF_OFF
-    movi    a8, -1
-    s32i    a8, a5, I2C_INT_CLR_OFF
-    movi    a8, I2C_CTR_MASTER_VAL | (1 << 11)
-    s32i    a8, a5, I2C_CTR_OFF     /* CONF_UPGATE */
-    memw
-    retw.n
-    .size hal_i2c0_hw_reset, .-hal_i2c0_hw_reset
+/* hal_i2c0_hw_reset() is provided by arch/xtensa/hal/i2c_s3.S */
 
 /* ----------------------------------------------------------------------------
  * Internal helper: I2C0 master send buffer (a2 = i2c_addr_w, a3 = ctrl_byte,
