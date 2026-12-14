@@ -2979,6 +2979,148 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
                 mc_repeater_cli(t_node_r, (const u8 *)"set fw.source auto", 18u, t_out, 64u);
             }
 
+            /* Issues #69 & #72 regressions:
+             *   69a: Wi-Fi timeout + silent LoRa peer preserves BOTH Wi-Fi error & `lora no reply`.
+             *   69b: Wi-Fi timeout + LoRa UNAVAILABLE distinguishes unavailable from up-to-date AND
+             *        clears server_down so next automatic poll retries recovered Wi-Fi server!
+             *   69c: Distinct final statuses for UNAVAILABLE, BAD_REQUEST, and NONE.
+             *   72:  LoRa download status shows `downloading <ver> via lora from <peer> <pct>%`
+             *        (and NEVER shows `downloading ... from` during STEP_QUERY), and Wi-Fi staging
+             *        shows `staging <ver> via wifi from <host> <pct>%`. */
+            {
+                /* Leave only 1 neighbor (node_r1) on t_node_a for deterministic fallback tests */
+                t_node_a[NODE_OFF_NEIGHBOR_COUNT] = 1u;
+
+                /* 69a: Wi-Fi timeout + silent LoRa neighbor -> status preserves wifi error AND lora no reply */
+                memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+                mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+                mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                mc_fwpull_init(now_ms, 1u);
+                CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t69a_trig");
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69a_wifi_q");
+                T16FwFetchJob j69;
+                CHECK_EQ(mc_fwstore_take_pending_fetch(&j69), 1u, "t69a_wifi_take");
+                mc_fwstore_record_fail(&j69, t_udivmod(now_ms, 1000u, 0), "timeout");
+                now_ms += 2000u;
+                /* Poll through all LoRa retries with no reply */
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69a_lora_try1");
+                /* #72: during STEP_QUERY, status says `asking lora`, not `downloading ... from` */
+                sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                CHECK(t_strfind((const char *)stbuf, sl, "asking lora ") >= 0, "t72_asking_not_downloading");
+                CHECK(t_strfind((const char *)stbuf, sl, "downloading ") < 0, "t72_no_dl_during_query");
+                u32 q_exhausted = 0u;
+                for (u32 qt = 0u; qt < 12u; qt++) {
+                    now_ms += 60000u;
+                    if (mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1) == 0u) {
+                        q_exhausted = 1u;
+                        break;
+                    }
+                }
+                CHECK_EQ(q_exhausted, 1u, "t69a_lora_exhausted");
+                sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                CHECK(t_strfind((const char *)stbuf, sl, "wifi error: timeout") >= 0, "t69a_keeps_wifi_err");
+                CHECK(t_strfind((const char *)stbuf, sl, "lora no reply") >= 0, "t69a_keeps_lora_no_reply");
+
+                /* 69b: Wi-Fi timeout -> LoRa UNAVAILABLE -> server recovers -> next AUTO poll queries Wi-Fi! */
+                memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+                mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+                mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                mc_fwpull_init(now_ms, 1u);
+                CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t69b_trig");
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69b_wifi_q");
+                CHECK_EQ(mc_fwstore_take_pending_fetch(&j69), 1u, "t69b_wifi_take");
+                mc_fwstore_record_fail(&j69, t_udivmod(now_ms, 1000u, 0), "timeout");
+                now_ms += 2000u;
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69b_lora_try1");
+                {
+                    u8 sec1[32], rplain[128], ans[8];
+                    mc_ed25519_key_exchange(node_r1 + NODE_OFF_PRV_KEY, t_node_a + NODE_OFF_PUB_KEY, sec1);
+                    u16 qplen = rd_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN);
+                    mc_mac_then_decrypt(sec1, rplain, t_pkt1 + PKT_OFF_PAYLOAD + 33u, (u32)(qplen - 33u));
+                    memcpy(ans, rplain, 4u);
+                    ans[4] = 3u; /* FWSHARE_ST_UNAVAILABLE */
+                    memset(t_pkt2, 0, PKT_OFF_PATH);
+                    t_pkt2[PKT_OFF_HEADER] = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+                    t_pkt2[PKT_OFF_PAYLOAD + 0u] = t_node_a[NODE_OFF_PUB_KEY];
+                    t_pkt2[PKT_OFF_PAYLOAD + 1u] = node_r1[NODE_OFF_PUB_KEY];
+                    u32 elen = mc_encrypt_then_mac(sec1, t_pkt2 + PKT_OFF_PAYLOAD + 2u, ans, 5u);
+                    wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + elen));
+                    CHECK_EQ(mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 150u), 1u, "t69b_rx_unavail");
+                }
+                sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                CHECK(t_strfind((const char *)stbuf, sl, "wifi error: timeout") >= 0, "t69b_keeps_wifi_err");
+                CHECK(t_strfind((const char *)stbuf, sl, "lora peer unavailable") >= 0, "t69b_shows_unavail");
+                CHECK(t_strfind((const char *)stbuf, sl, "has no updates") < 0, "t69b_not_no_updates");
+
+                /* Advance past 1-hour automatic retry interval (NO manual trigger!): must re-query Wi-Fi! */
+                now_ms += 3605000u;
+                mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 0u, "t69b_auto_tries_wifi_not_lora");
+                CHECK_EQ(mc_fwstore_take_pending_fetch(&j69), 1u, "t69b_auto_requeued_wifi_fetch");
+
+                /* 69c: Pinned LoRa source (no Wi-Fi): BAD_REQUEST vs UNAVAILABLE produce distinct statuses */
+                {
+                    static const char hex[] = "0123456789abcdef";
+                    u8 scmd[24];
+                    memcpy(scmd, "set fw.source ", 14u);
+                    for (u32 k = 0u; k < 4u; k++) {
+                        scmd[14u + k * 2u]      = (u8)hex[node_r1[NODE_OFF_PUB_KEY + k] >> 4];
+                        scmd[14u + k * 2u + 1u] = (u8)hex[node_r1[NODE_OFF_PUB_KEY + k] & 0x0Fu];
+                    }
+                    mc_repeater_cli(t_node_r, scmd, 22u, t_out, 64u);
+                }
+                const u8 st_codes[2] = { 3u /* UNAVAILABLE */, 5u /* BAD_REQUEST */ };
+                const char *st_exp[2] = { "lora peer unavailable", "lora peer rejected" };
+                for (u32 ci = 0u; ci < 2u; ci++) {
+                    mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                    mc_fwpull_init(now_ms, 1u);
+                    CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t69c_trig");
+                    CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t69c_tx");
+                    u8 sec1[32], rplain[128], ans[8];
+                    mc_ed25519_key_exchange(node_r1 + NODE_OFF_PRV_KEY, t_node_a + NODE_OFF_PUB_KEY, sec1);
+                    u16 qplen = rd_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN);
+                    mc_mac_then_decrypt(sec1, rplain, t_pkt1 + PKT_OFF_PAYLOAD + 33u, (u32)(qplen - 33u));
+                    memcpy(ans, rplain, 4u);
+                    ans[4] = st_codes[ci];
+                    memset(t_pkt2, 0, PKT_OFF_PATH);
+                    t_pkt2[PKT_OFF_HEADER] = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+                    t_pkt2[PKT_OFF_PAYLOAD + 0u] = t_node_a[NODE_OFF_PUB_KEY];
+                    t_pkt2[PKT_OFF_PAYLOAD + 1u] = node_r1[NODE_OFF_PUB_KEY];
+                    u32 elen = mc_encrypt_then_mac(sec1, t_pkt2 + PKT_OFF_PAYLOAD + 2u, ans, 5u);
+                    wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + elen));
+                    CHECK_EQ(mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 150u), 1u, "t69c_rx");
+                    sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                    CHECK(t_strfind((const char *)stbuf, sl, st_exp[ci]) >= 0,
+                          (ci == 0u) ? "t69c_unavail_distinct" : "t69c_badreq_distinct");
+                    now_ms += 2000u;
+                }
+                mc_repeater_cli(t_node_r, (const u8 *)"set fw.source auto", 18u, t_out, 64u);
+
+                /* 72: LoRa download status includes `downloading D306 via lora from <peer> <pct>%` */
+                memcpy(t_node_a + NODE_OFF_NEIGHBORS, saved_a_nb0, NEIGHBOR_STRIDE); /* restore t_node_r as neighbor 0 */
+                t_node_a[NODE_OFF_NEIGHBOR_COUNT] = 1u;
+                memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+                mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+                mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                mc_fwpull_init(now_ms, 0u);
+                CHECK_EQ(mc_fwpull_trigger(t_node_a, t_ota_sess, now_ms, 0u), 1u, "t72_lora_trig");
+                CHECK_EQ(mc_fwpull_poll(t_node_a, t_ota_sess, now_ms, t_pkt1), 1u, "t72_lora_q1");
+                /* Pre-populate t_node_r's cache via one FETCHING cycle -> READY */
+                mc_fwstore_sync(1u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t72_rptr_fetching");
+                CHECK_EQ(mc_fwstore_take_pending_fetch(&j69), 1u, "t72_rptr_take");
+                memcpy(t16_fwcache + j69.flash_addr, mcfd, mcfd_len);
+                mc_fwstore_complete_fetch(&j69, mcfd_len, t_udivmod(now_ms, 1000u, 0));
+                /* Now t_node_r responds READY immediately to the query -> companion enters STEP_GET */
+                CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t72_rptr_ready");
+                mc_fwstore_sync(0u, "nw.ommesh.ru", t_udivmod(now_ms, 1000u, 0));
+                CHECK_EQ(mc_fwpull_rx_response(t_node_a, t_ota_sess, t_pkt2, now_ms + 200u), 1u, "t72_rx_ready");
+                sl = mc_fwpull_format_status(stbuf, sizeof(stbuf) - 1u);
+                CHECK(t_strfind((const char *)stbuf, sl, "downloading D306 via lora from ") >= 0,
+                      "t72_lora_dl_shows_from_peer");
+                CHECK(t_strfind((const char *)stbuf, sl, "%") >= 0, "t72_lora_dl_shows_pct");
+            }
+
             /* Restore t_node_a neighbors */
             t_node_a[NODE_OFF_NEIGHBOR_COUNT] = saved_a_nb;
             memcpy(t_node_a + NODE_OFF_NEIGHBORS, saved_a_nb0, NEIGHBOR_STRIDE);
