@@ -1273,6 +1273,7 @@ hal_esp_ota_confirm:
     mv      a3, sp
     mv      a4, s2
     call    mc_storage_save_pair_safe
+    beqz    a0, .Lec_fail
 
 .Lec_otadata:
     la      t0, g_esp_active_dslot

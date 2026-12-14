@@ -25,6 +25,7 @@ extern u32 g_ui_ota_total    __attribute__((weak));
 extern u8  g_ui_ota_ver[32]  __attribute__((weak));
 extern u8  g_ui_ota_src[24]  __attribute__((weak));
 extern void app_ui_mark_dirty(void) __attribute__((weak));
+extern u32  mc_ui_ota_page_action(void) __attribute__((weak));
 #if !defined(ROLE_REPEATER)
 extern u8  g_ui_ota_chk      __attribute__((weak));
 extern u8  g_comp_ts_dirty   __attribute__((weak));
@@ -1064,6 +1065,28 @@ u32 mc_fwpull_trigger(void *node_p, void *ota_sess, u32 now_ms, u32 install_afte
     return 1u;
 }
 
+/* Unified Companion OTA page hold handler (#88):
+ * Uses mc_ui_ota_page_action() so the executed action ALWAYS matches the drawn pill:
+ * - 1 (CHECK): triggers check-only (install_after=0, never auto-reboots)
+ * - 2 (INSTALL): if OTA_UI_READY returns 2 (caller triggers ready reboot/apply);
+ *                otherwise triggers install of the ready FwPull image (install_after=1)
+ * - 0 (DISABLED): no-op (returns 0). */
+u32 mc_fwpull_ui_ota_press(void *node_p, void *ota_sess, u32 now_ms) {
+    const u32 *os_p = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_state);
+    u8 os = os_p ? (u8)(*os_p) : (u8)OTA_UI_IDLE;
+    u32 (*act_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_ui_ota_page_action);
+    u32 act = act_fn ? act_fn()
+            : (os == (u8)OTA_UI_READY) ? 2u
+            : (os != (u8)OTA_UI_IDLE)  ? 0u
+            : mc_fwpull_is_ready()     ? 2u : 1u;
+    if (act == 0u) return 0u;
+    if (act == 2u) {
+        if (os == (u8)OTA_UI_READY) return 2u;
+        return mc_fwpull_trigger(node_p, ota_sess, now_ms, 1u) ? 1u : 0u;
+    }
+    return mc_fwpull_trigger(node_p, ota_sess, now_ms, 0u) ? 1u : 0u;
+}
+
 /* Honest CLI entry point for `fw check` (install_after=0) & `fw update` (install_after=1) */
 u32 mc_fwpull_cli_start(void *node_p, void *ota_sess, u32 is_comp, u32 install_after,
                         u8 *resp, u32 cap) {
@@ -1387,6 +1410,10 @@ u32 mc_fwpull_format_status(u8 *out, u32 cap) {
                         : "updated");
         } else if (g_fwp.boot_outcome == FWP_BOOT_ROLLED_BACK) {
             mc_buf_puts(out, cap, &pos, "ROLLED BACK (prev fw failed)");
+        } else if (g_fwp.boot_outcome == FWP_BOOT_CONFIRM_ERR) {
+            mc_buf_puts(out, cap, &pos, "trial (confirm failed)");
+        } else if (g_fwp.boot_outcome == FWP_BOOT_ROLLBACK_PEND) {
+            mc_buf_puts(out, cap, &pos, "trial failed (no rollback)");
         } else {
             mc_buf_puts(out, cap, &pos, "idle");
         }

@@ -223,3 +223,14 @@ u32 mc_gps_get_fresh_utc(const GpsState *g, u32 now_ms) {
     if ((now_ms - g->rmc_at_ms) >= GPS_FRESH_MS) return 0u;
     return g->utc_sec;
 }
+
+/* Consume fresh RMC UTC at most once per RMC sample (B3: prevents re-applying the
+ * same second across multiple 1 Hz ticks and artificially extending clock trust). */
+u32 mc_gps_consume_fresh_utc(const GpsState *g, u32 now_ms, u32 *last_rmc_cnt) {
+    if (!g || !last_rmc_cnt) return 0u;
+    if (g->rmc_cnt == *last_rmc_cnt) return 0u;
+    u32 utc = mc_gps_get_fresh_utc(g, now_ms);
+    if (utc == 0u) return 0u;
+    *last_rmc_cnt = g->rmc_cnt;
+    return utc;
+}

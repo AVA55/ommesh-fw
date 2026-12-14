@@ -247,7 +247,12 @@ static void comp_contacts_poll_save(u32 force) {
         if (app_rt_radio_is_rx(now_ms) != 0u) return;
         if (!app_plat_can_bg_flash()) return;
     }
-    u32 ok = 1u;
+    if (app_plat_is_sim()) {
+        g_comp_contacts_dirty = 0u;
+        s_contacts_dirty_ms = 0u;
+        return;
+    }
+    u32 ok = 0u;
     hal_wdt_feed();
     u32 base = 0u, size = 0u;
     if (comp_store_writable(1u, &base, &size)) {
@@ -286,7 +291,12 @@ static void comp_channels_poll_save(u32 force) {
     u32 now = hal_millis();
     if (!force && g_comp_channel_retry.fail_streak != 0u &&
         (i32)(now - g_comp_channel_retry.next_retry_ms) < 0) return;
-    u32 ok = 1u;
+    if (app_plat_is_sim()) {
+        g_comp_channels_dirty = 0u;
+        memset(&g_comp_channel_retry, 0, sizeof(g_comp_channel_retry));
+        return;
+    }
+    u32 ok = 0u;
     hal_wdt_feed();
     u32 base = 0u;
     if (comp_store_writable(0x6000u, &base, NULL)) {
@@ -305,10 +315,14 @@ static void comp_channels_poll_save(u32 force) {
 static void comp_identity_poll_save(u32 force) {
     if (g_comp_identity_dirty == 0u) return;
     if (force == 0u && !app_plat_can_bg_flash()) return;
+    if (app_plat_is_sim()) {
+        g_comp_identity_dirty = 0u;
+        return;
+    }
     u8 idb[96];
     memcpy(idb, g_node_state.prv_key, 64u);
     memcpy(idb + 64u, g_node_state.pub_key, 32u);
-    u32 ok = 1u;
+    u32 ok = 0u;
     u32 base = 0u;
     if (comp_store_writable(MC_HAS_WIFI ? 0x14001u : 1u, &base, NULL)) {
         hal_wdt_feed();
@@ -359,14 +373,18 @@ static void comp_mcui_poll_save(u32 force) {
     }
     if (g_cli_prefs.prefs_dirty != 0u) {
         hal_wdt_feed();
-        if (can4k) {
+        if (app_plat_is_sim()) {
+            g_cli_prefs.prefs_dirty = 0u;
+        } else if (can4k) {
             mc_companion_flush_prefs(&g_node_state, fl, base, scr, now_ms,
                                      &g_comp_persist_retry, app_rt_serial_log_cb);
-        } else {
-            g_cli_prefs.prefs_dirty = 0u;
         }
     }
     if (g_comp_gps_dirty == 0u) return;
+    if (app_plat_is_sim()) {
+        g_comp_gps_dirty = 0u;
+        return;
+    }
     if (force == 0u && g_comp_ui_retry.fail_streak != 0u &&
         (i32)(now_ms - g_comp_ui_retry.next_retry_ms) < 0) {
         return;
@@ -383,9 +401,9 @@ static void comp_mcui_poll_save(u32 force) {
     buf[6] = (u8)g_node_state.tz_quarter_hrs;
     buf[7] = 0u;
 
-    u32 ui_ok = 1u;
+    u32 ui_ok = 0u;
     u32 a = 0u, b = 0u;
-    if (app_plat_ui_prefs_addrs(&a, &b)) {
+    if (comp_active_store_lent() == 0u && app_plat_ui_prefs_addrs(&a, &b)) {
         ui_ok = mc_storage_save_pair_safe(app_plat_flash_ops(), a, b, buf, 8u);
     }
     if (ui_ok != 0u) {
@@ -583,16 +601,16 @@ void role_on_ui_action(u32 act, u32 now_ms) {
     } else if (act == 5u) {
         comp_toggle_gps();
     } else if (act == 6u) {
+        u32 res = mc_fwpull_ui_ota_press(&g_node_state, &g_ota_sess, now_ms);
+        if (res == 2u) {
 #if MC_HAS_WIFI
-        if ((u8)g_ui_ota_state == OTA_UI_READY) {
             app_plat_ota_request_ready_reboot();
-        } else {
-            mc_fwpull_trigger(&g_node_state, &g_ota_sess, now_ms, 1u);
-        }
 #else
-        (void)app_plat_ota_apply_now();
-        mc_fwpull_trigger(&g_node_state, &g_ota_sess, now_ms, 1u);
+            if (app_plat_ota_pending() != 0u && role_force_save(1u)) {
+                (void)app_plat_ota_apply_now();
+            }
 #endif
+        }
     } else if (act == 7u) {
         g_node_state.flags |= (u16)app_plat_comp_adv_flags_on_ui();
         mc_companion_note_advert(&g_node_state);
@@ -606,7 +624,7 @@ void role_on_ota_post(u8 op, u32 now_ms) {
     if (op != REQ_TYPE_OTA_DATA || (mc_ota_get_received_cnt(&g_ota_sess) & 15u) == 0u) {
         app_rt_refresh_ui(now_ms);
     }
-    if (app_plat_ota_pending() != 0u) {
+    if (app_plat_ota_pending() != 0u && role_force_save(1u)) {
         (void)app_plat_ota_apply_now();
     }
 }
@@ -931,9 +949,7 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
 }
 
 void role_tick_1hz(u32 now_ms) {
-#if !MC_HAS_WIFI
     app_rt_gps_1hz_tick(now_ms);
-#endif
     app_rt_noise_floor_1hz_tick(now_ms, 0u);
     if (app_plat_comp_needs_1hz_ui_poll() == 0u) {
         app_rt_refresh_ui(now_ms);

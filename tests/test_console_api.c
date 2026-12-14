@@ -1700,7 +1700,7 @@ static void test_sec16_companion_cli(void) {
 /* ============================================================================
  * 17. Flash Persistence Roundtrip (Repeater Prefs/Regions/Identity + Companion)
  * ============================================================================ */
-#define CON_SIM_FLASH_SIZE 0x3C000u
+#define CON_SIM_FLASH_SIZE 0x42000u
 static ALIGN4 u8 g_con_flash[CON_SIM_FLASH_SIZE];
 static ALIGN4 u8 g_con_scratch[4096];
 
@@ -1715,9 +1715,22 @@ static u32 g_cfl_fail_rd_hit = 0u; /* 1-based hit index to fail when len == g_cf
 static u32 g_cfl_rd_len_cnt  = 0u;
 static u32 g_cfl_wr_log_cnt  = 0u;
 static u32 g_cfl_wr_log_lo   = 0u;
+static u32 g_cfl_fail_rd_lo  = 0u;
+static u32 g_cfl_fail_rd_hi  = 0u;
+static u32 g_cfl_fail_er_lo  = 0u;
+static u32 g_cfl_fail_er_hi  = 0u;
+static u32 g_cfl_noop_er_lo  = 0u;
+static u32 g_cfl_noop_er_hi  = 0u;
+static u32 g_cfl_addr_bias   = 0u;
 
 static u32 cfl_read(void *ctx, u32 addr, u8 *dst, u32 len) {
     (void)ctx;
+    if (addr < g_cfl_addr_bias) return CFL_ERR;
+    addr -= g_cfl_addr_bias;
+    if (g_cfl_fail_rd_hi > g_cfl_fail_rd_lo &&
+        addr < g_cfl_fail_rd_hi && addr + len > g_cfl_fail_rd_lo) {
+        return CFL_ERR;
+    }
     if (g_cfl_fail_rd_len != 0u && len == g_cfl_fail_rd_len) {
         g_cfl_rd_len_cnt++;
         if (g_cfl_rd_len_cnt == g_cfl_fail_rd_hit) return CFL_ERR;
@@ -1728,6 +1741,8 @@ static u32 cfl_read(void *ctx, u32 addr, u8 *dst, u32 len) {
 }
 static u32 cfl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
     (void)ctx;
+    if (addr < g_cfl_addr_bias) return CFL_ERR;
+    addr -= g_cfl_addr_bias;
     if (g_cfl_fail_wr_hi > g_cfl_fail_wr_lo &&
         addr < g_cfl_fail_wr_hi && addr + len > g_cfl_fail_wr_lo) {
         return CFL_ERR;
@@ -1743,7 +1758,17 @@ static u32 cfl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
 }
 static u32 cfl_erase(void *ctx, u32 addr, u32 len) {
     (void)ctx;
+    if (addr < g_cfl_addr_bias) return CFL_ERR;
+    addr -= g_cfl_addr_bias;
+    if (g_cfl_fail_er_hi > g_cfl_fail_er_lo &&
+        addr < g_cfl_fail_er_hi && addr + len > g_cfl_fail_er_lo) {
+        return CFL_ERR;
+    }
     if ((addr & 4095u) || addr + len > CON_SIM_FLASH_SIZE) return CFL_ERR;
+    if (g_cfl_noop_er_hi > g_cfl_noop_er_lo &&
+        addr < g_cfl_noop_er_hi && addr + len > g_cfl_noop_er_lo) {
+        return CFL_OK; /* simulate silent erase hardware glitch */
+    }
     memset(g_con_flash + addr, 0xFF, len);
     return CFL_OK;
 }
@@ -2164,8 +2189,8 @@ static void test_sec17_persistence(void) {
 
         /* 4) Issue #87 regression: repeated failed legacy->ring migration at 271 & 272 contacts
          *    must NEVER erase legacy [0x28000, 0x38000) before the ring tag is committed! */
-        const u32 mig_targets[2] = { 271u, 272u };
-        for (u32 ti = 0u; ti < 2u; ti++) {
+        const u32 mig_targets[3] = { 271u, 272u, 350u };
+        for (u32 ti = 0u; ti < 3u; ti++) {
             u32 target_n = mig_targets[ti];
             memset(g_con_flash, 0xFF, sizeof(g_con_flash));
             g_comp_contact_cnt = 0u;
@@ -2242,6 +2267,157 @@ static void test_sec17_persistence(void) {
                         mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
                         g_comp_contact_cnt == target_n && g_comp_mclg_off == 0x14000u, "mig3_loaded");
         }
+
+        /* --- 17E (#01 tail): ring-tag read I/O error & unknown layout tag refuse overwrite --- */
+        {
+            extern u8 g_comp_contacts_load_err;
+            /* Current flash has valid 350 contacts in "ring" layout at 0x2000 + 0x14000 */
+            g_cfl_fail_rd_lo = 0x2000u + 0xA000u;
+            g_cfl_fail_rd_hi = 0x2000u + 0xC000u;
+            g_comp_contact_cnt = 123u;
+            expect_cond("audit01: ring-tag I/O error fails load & locks save",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 0u &&
+                        g_comp_contacts_load_err == 1u &&
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u, "io_err_guard");
+            g_cfl_fail_rd_lo = 0u; g_cfl_fail_rd_hi = 0u;
+
+            /* Recovery read restores all 350 contacts cleanly */
+            expect_cond("audit01: reload after transient tag read error recovers 350",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                        g_comp_contacts_load_err == 0u && g_comp_contact_cnt == 350u, "io_recover");
+
+            /* Unknown valid layout tag ("v999") must NOT be treated as empty or overwritten */
+            static const u8 bad_tag[4] = { 'v', '9', '9', '9' };
+            extern u32 mc_storage_save_pair_safe(const void *fl, u32 a, u32 b, const u8 *d, u32 l);
+            expect_cond("audit01: write unknown layout tag",
+                        mc_storage_save_pair_safe(&k_con_fl, 0x2000u + 0xA000u, 0x2000u + 0xB000u, bad_tag, 4u) == 1u, "bad_tag");
+            expect_cond("audit01: unknown layout tag fails load & blocks save",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 0u &&
+                        g_comp_contacts_load_err == 1u &&
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u, "unk_tag_guard");
+            g_comp_contacts_load_err = 0u;
+        }
+
+        /* --- 17F (#08): repeater factory erase checks all 16 sectors + read-back --- */
+        {
+            extern u32 mc_repeater_erase_storage(const void *fl, u32 data_base);
+            u32 all16_ok = 1u;
+            rptr_cmd("erase");
+            for (u32 sec = 0u; sec < 16u; sec++) {
+                memset(g_con_flash, 0x55, 0x10000u);
+                wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+                g_cfl_fail_er_lo = sec * 0x1000u;
+                g_cfl_fail_er_hi = (sec + 1u) * 0x1000u;
+                u32 rc = mc_repeater_flush_dirty(t_node_r, 0, &k_con_fl, 0u, g_con_scratch, 1000u, 0, 0);
+                g_cfl_fail_er_lo = 0u; g_cfl_fail_er_hi = 0u;
+                if ((rc & 4u) != 0u || (rc & 2u) == 0u ||
+                    (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) != 0u) {
+                    all16_ok = 0u;
+                    break;
+                }
+            }
+            expect_cond("audit08: single-sector erase failure on each of 16 sectors blocks reset/reboot",
+                        all16_ok == 1u, "16sec_fail");
+
+            /* Silent no-op erase on sector 7 caught by 0xFF read-back verification */
+            memset(g_con_flash, 0xAA, 0x10000u);
+            g_cfl_noop_er_lo = 0x7000u; g_cfl_noop_er_hi = 0x8000u;
+            expect_cond("audit08: silent no-op erase caught by read-back",
+                        mc_repeater_erase_storage(&k_con_fl, 0u) == 0u, "noop_caught");
+            g_cfl_noop_er_lo = 0u; g_cfl_noop_er_hi = 0u;
+
+            /* Clean erase (without re-issuing 'erase', proving erase_req stayed pending!) succeeds & schedules reboot */
+            wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+            u32 rc_ok = mc_repeater_flush_dirty(t_node_r, 0, &k_con_fl, 0u, g_con_scratch, 2000u, 0, 0);
+            u32 rc_after = mc_repeater_flush_dirty(t_node_r, 0, &k_con_fl, 0u, g_con_scratch, 3000u, 0, 0);
+            expect_cond("audit08: clean 16-sector erase succeeds, clears erase_req & schedules reboot",
+                        (rc_ok & 5u) == 5u && rc_after == 0u &&
+                        (rd_le16(t_node_r + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) != 0u, "clean_erase");
+        }
+
+#if defined(ARCH_ARM)
+        /* --- 17G (#06): MCRS-LNT take_back distinguishes I/O read error from EOF --- */
+        {
+            extern u32 g_comp_mcrs_lent;
+            extern u32 mc_companion_lnt_take_back(void *node, const void *fl, u8 *scratch_4k);
+            extern i32 mc_storage_load_pair_safe(const void *fl, u32 a, u32 b, u8 *out, u32 cap);
+
+            /* Map T096 addresses [0x00092000 .. 0x000D4000) into g_con_flash[0 .. 0x42000)
+             * (T096 LNT=0x92000..0x9C000 (40K), COMP=0x9C000..0xD4000 (224K), total 264K = 0x42000 <= 0x46000) */
+            static const u32 k_t096_off = 0x00092000u;
+            u32 lnt_erases_before = 0u;
+            (void)lnt_erases_before;
+            memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+
+            /* Build MCRS-LNT stream at g_con_flash[0..]: magic + Identity(key=0, 96B) + Prefs(key=1) */
+            memcpy(g_con_flash, "MCRS-LNT", 8u);
+            wr_le32(g_con_flash + 8u, 1u);
+            wr_le32(g_con_flash + 12u, 0u);
+            u8 id96[96];
+            for (u32 i = 0u; i < 96u; i++) id96[i] = (u8)(0x30u + i);
+            static const u8 ptxt[] = "name=LntNode\n";
+            u32 plen = sizeof(ptxt) - 1u;
+
+            /* CRC32 helper (IEEE 802.3) */
+            u32 crc_id = 0xFFFFFFFFu;
+            for (u32 i = 0u; i < 96u; i++) {
+                crc_id ^= id96[i];
+                for (u32 b = 0u; b < 8u; b++) crc_id = (crc_id >> 1) ^ (0xEDB88320u & -(crc_id & 1u));
+            }
+            crc_id = ~crc_id;
+            u32 crc_pf = 0xFFFFFFFFu;
+            for (u32 i = 0u; i < plen; i++) {
+                crc_pf ^= ptxt[i];
+                for (u32 b = 0u; b < 8u; b++) crc_pf = (crc_pf >> 1) ^ (0xEDB88320u & -(crc_pf & 1u));
+            }
+            crc_pf = ~crc_pf;
+
+            /* Record 1 @ +16: TAG_BLOB key=0 len=96 (rec_sz = (96+15)&~3 = 108 -> next @ +124) */
+            memcpy(g_con_flash + 16u, "MCRR", 4u);
+            g_con_flash[20u] = 1u; g_con_flash[21u] = 0u;
+            wr_le16(g_con_flash + 22u, 96u);
+            wr_le32(g_con_flash + 24u, crc_id);
+            memcpy(g_con_flash + 28u, id96, 96u);
+
+            /* Record 2 @ +124: TAG_BLOB key=1 (Prefs) */
+            memcpy(g_con_flash + 124u, "MCRR", 4u);
+            g_con_flash[128u] = 1u; g_con_flash[129u] = 1u;
+            wr_le16(g_con_flash + 130u, (u16)plen);
+            wr_le32(g_con_flash + 132u, crc_pf);
+            memcpy(g_con_flash + 136u, ptxt, plen);
+
+            /* Translate [0x92000..0xD4000) -> g_con_flash[0..0x42000) */
+            u8 saved_bid = t_node_c[NODE_OFF_BOARD_ID];
+            t_node_c[NODE_OFF_BOARD_ID] = BOARD_T096;
+            g_cfl_addr_bias = k_t096_off;
+            g_comp_mcrs_lent = 1u;
+
+            /* 1) Inject read error on 2nd header (@ +124): must abort BEFORE erasing COMP or retiring MCRS-LNT! */
+            g_cfl_fail_rd_lo = 124u;
+            g_cfl_fail_rd_hi = 136u;
+            expect_cond("audit06: read failure on 2nd LNT header aborts & preserves MCRS-LNT",
+                        mc_companion_lnt_take_back(t_node_c, &k_con_fl, g_con_scratch) == 0u &&
+                        g_comp_mcrs_lent == 1u &&
+                        memcmp(g_con_flash, "MCRS-LNT", 8u) == 0, "lnt_abort_safe");
+            g_cfl_fail_rd_lo = 0u; g_cfl_fail_rd_hi = 0u;
+
+            /* 2) Clean retry restores BOTH Identity AND Prefs, verifies read-back, then retires MCRS-LNT */
+            expect_cond("audit06: clean LNT take_back succeeds & retires MCRS-LNT",
+                        mc_companion_lnt_take_back(t_node_c, &k_con_fl, g_con_scratch) == 1u &&
+                        g_comp_mcrs_lent == 0u &&
+                        memcmp(g_con_flash, "MCRS-LNT", 8u) != 0, "lnt_retry_ok");
+
+            u8 check_id[128], check_pf[64];
+            i32 rid = mc_storage_load_pair_safe(&k_con_fl, 0x0009C000u, 0x0009D000u, check_id, sizeof(check_id));
+            i32 rpf = mc_storage_load_pair_safe(&k_con_fl, 0x0009E000u, 0x0009F000u, check_pf, sizeof(check_pf));
+            expect_cond("audit06: restored Identity & Prefs intact after clean take_back",
+                        rid == 96 && memcmp(check_id, id96, 96u) == 0 &&
+                        rpf == (i32)plen && memcmp(check_pf, ptxt, plen) == 0, "lnt_both_intact");
+
+            g_cfl_addr_bias = 0u;
+            t_node_c[NODE_OFF_BOARD_ID] = saved_bid;
+        }
+#endif
     }
 
     sec_end();

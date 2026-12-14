@@ -641,6 +641,32 @@ int test_main(void) {
     CHECK(t_fnv1a(t_fb1, 1024) != t_fnv1a(t_fb2, 1024), "gps_stale_differs_from_fresh_3d");
     t_pass("ui_long_scroll_ts_guard_and_stale_gps");
 
+    /* 11. #88 (A1): Single source of truth for Companion OTA page pill & action */
+    {
+        extern u32 mc_ui_ota_page_action(void);
+        extern u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **out_right);
+        const char *top = NULL, *left = NULL, *right = NULL;
+        reset_all();
+        g_ui_ota_state = OTA_UI_IDLE;
+        g_ui_ota_total = 0u;
+        g_ui_ota_chk = 0u;
+        CHECK_EQ(mc_ui_ota_page_action(), 1u, "ota_act_idle_is_check");
+        CHECK_EQ(ui_ota_chk_info(&top, &left, &right), 1u, "ota_pill_idle_is_check");
+
+        g_ui_ota_chk = OTA_CHK_CHECKING;
+        CHECK_EQ(mc_ui_ota_page_action(), 0u, "ota_act_checking_disabled");
+        CHECK_EQ(ui_ota_chk_info(&top, &left, &right), 0u, "ota_pill_checking_disabled");
+
+        g_ui_ota_chk = 0u;
+        g_ui_ota_state = OTA_UI_RECEIVING;
+        CHECK_EQ(mc_ui_ota_page_action(), 0u, "ota_act_receiving_disabled");
+
+        g_ui_ota_state = OTA_UI_READY;
+        CHECK_EQ(mc_ui_ota_page_action(), 2u, "ota_act_ui_ready_is_install");
+        CHECK_EQ(ui_ota_chk_info(&top, &left, &right), 2u, "ota_pill_ui_ready_is_install");
+        t_pass("ui_ota_page_action_matches_pill");
+    }
+
     t_puts("=== ALL UI + OTA TESTS PASSED ===\n");
     return 0;
 }

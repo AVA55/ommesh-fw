@@ -296,15 +296,18 @@ u32  mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec,
 
 /* fwpull.c — Autonomous LoRa + local-store delta puller (Companion & Repeater) */
 enum {
-    FWP_BOOT_NORMAL      = 0,
-    FWP_BOOT_TRIAL       = 1,
-    FWP_BOOT_UPDATED     = 2,
-    FWP_BOOT_ROLLED_BACK = 3,
+    FWP_BOOT_NORMAL        = 0,
+    FWP_BOOT_TRIAL         = 1,
+    FWP_BOOT_UPDATED       = 2,
+    FWP_BOOT_ROLLED_BACK   = 3,
+    FWP_BOOT_CONFIRM_ERR   = 4,
+    FWP_BOOT_ROLLBACK_PEND = 5,
 };
 
 void mc_fwpull_init(u32 now_ms, u8 is_repeater);
 void mc_fwpull_set_boot_outcome(u8 outcome, u8 has_rollback);
 u32  mc_fwpull_trigger(void *node, void *ota_sess, u32 now_ms, u32 install_after);
+u32  mc_fwpull_ui_ota_press(void *node, void *ota_sess, u32 now_ms);
 u32  mc_fwpull_cli_start(void *node, void *ota_sess, u32 is_comp, u32 install_after,
                          u8 *resp, u32 cap);
 u32  mc_fwpull_install_now(void *node, void *ota_sess, u8 *resp, u32 cap);

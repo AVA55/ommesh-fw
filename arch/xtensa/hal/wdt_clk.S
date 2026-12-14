@@ -72,6 +72,7 @@
 .equ USB_JTAG_INT_CLR_OFF,      0x14
 
 #include "board_desc_consts.inc"
+#include "s3_irq_consts.inc"
 
     .weak g_esp_sim_flash_ptr
     .weak g_s3_ble_running
@@ -432,9 +433,9 @@ hal_cpu_power_init:
     /* Drop CPU/APB to 40 MHz XTAL until Wi-Fi activates */
     call8   hal_cpu_set_xtal40
 
-    /* Route GPIO interrupt (source 16) -> PRO CPU level-1 IRQ 14 for waiti wakeup */
+    /* Route GPIO interrupt (source 16) -> PRO CPU level-1 S3_WAKE_CPU_IRQ for waiti wakeup */
     movi    a4, INTR_CORE0_GPIO_PRO_MAP
-    movi    a5, 14
+    movi    a5, S3_WAKE_CPU_IRQ
     s32i    a5, a4, 0
     memw
 .Lcpup_done:
@@ -596,9 +597,9 @@ hal_idle_sleep_ms:
 2:
     call8   hal_wdt_feed
 
-    /* Ensure GPIO interrupt source 16 -> PRO CPU level-1 IRQ 14 */
+    /* Ensure GPIO interrupt source 16 -> PRO CPU level-1 S3_WAKE_CPU_IRQ */
     movi    a8, INTR_CORE0_GPIO_PRO_MAP
-    movi    a9, 14
+    movi    a9, S3_WAKE_CPU_IRQ
     s32i    a9, a8, 0
 
     /* Load board serial_type, radio_dio_irq, and btn_pin from g_board_desc */
@@ -694,14 +695,14 @@ hal_idle_sleep_ms:
     s32i    a8, a7, GPIO_STATUS1_W1TC_OFF
     memw
 
-    /* Arm serial RX wakeup (USB-JTAG or UART0) -> PRO CPU level-1 IRQ 14 */
+    /* Arm serial RX wakeup (USB-JTAG or UART0) -> PRO CPU level-1 S3_WAKE_CPU_IRQ */
     movi    a8, 0
     s32i    a8, sp, 0               /* saved UART0_CONF1 (0 if unused) */
     beqz    a3, .Lism_arm_usb
     movi    a9, 1
     bne     a3, a9, .Lism_arm_ser_done
     movi    a8, INTR_CORE0_UART0_MAP
-    movi    a9, 14
+    movi    a9, S3_WAKE_CPU_IRQ
     s32i    a9, a8, 0
     movi    a8, UART0_BASE_CLK
     l32i    a9, a8, UART0_CONF1_OFF
@@ -719,7 +720,7 @@ hal_idle_sleep_ms:
     j       .Lism_arm_ser_done
 .Lism_arm_usb:
     movi    a8, INTR_CORE0_USB_DEVICE_MAP
-    movi    a9, 14
+    movi    a9, S3_WAKE_CPU_IRQ
     s32i    a9, a8, 0
     movi    a8, USB_JTAG_BASE_CLK
     movi    a9, (1 << 2)            /* SERIAL_OUT_RECV_PKT_INT */
@@ -760,9 +761,9 @@ hal_idle_sleep_ms:
     add     a8, a8, a9
     wsr     a8, ccompare0
 
-    /* Enable TIMER0 (bit 6) and GPIO/Serial (bit 14), preserving BLE IRQs 12/13! */
+    /* Enable TIMER0 (IRQ 6) and GPIO/Serial (S3_WAKE_CPU_IRQ), preserving BLE IRQs 12/13! */
     rsr     a8, intenable
-    movi    a9, ((1 << 6) | (1 << 14))
+    movi    a9, S3_WAKE_INTENABLE_MASK
     or      a8, a8, a9
     wsr     a8, intenable
     rsync
@@ -771,7 +772,7 @@ hal_idle_sleep_ms:
 .Lism_cleanup:
     /* Cleanup immediately on wake */
     rsr     a8, intenable
-    movi    a9, ~((1 << 6) | (1 << 14))
+    movi    a9, ~S3_WAKE_INTENABLE_MASK
     and     a8, a8, a9
     wsr     a8, intenable
     movi    a8, 0

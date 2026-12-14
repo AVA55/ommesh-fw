@@ -283,13 +283,27 @@ static void app_rt_poll_gps(u32 now_ms) {
     }
 }
 
+static u32 s_gps_applied_rmc_cnt;
+
 void app_rt_gps_1hz_tick(u32 now_ms) {
-    u32 utc = mc_gps_get_fresh_utc(&g_gps_st, now_ms);
+    u32 new_utc = mc_gps_consume_fresh_utc(&g_gps_st, now_ms, &s_gps_applied_rmc_cnt);
     u32 (*clk_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timesync_get_clock_state);
     u32 trust = clk_fn ? clk_fn() : TIME_CLOCK_UNKNOWN;
-    u32 utc_ok = (utc != 0u && mc_gps_utc_guard(utc, g_node_state.rtc_sec, trust) != 0u) ? 1u : 0u;
+    u32 utc_ok = (new_utc != 0u && mc_gps_utc_guard(new_utc, g_node_state.rtc_sec, trust) != 0u) ? 1u : 0u;
     u32 fresh_fix = (g_gps_st.valid != 0u && (now_ms - g_gps_st.fix_at_ms) < GPS_FRESH_MS) ? 1u : 0u;
     u32 has_fix = utc_ok ? 1u : fresh_fix;
+    u32 active_before = (g_gps_cli_cfg.hw_on != 0u || g_gps_cli_cfg.enabled != 0u) ? 1u : 0u;
+    if (active_before && has_fix) {
+        if (utc_ok) {
+            g_node_state.rtc_sec = new_utc;
+            mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
+            trust = TIME_CLOCK_TRUSTED;
+        }
+        if (g_gps_st.lat_udeg != 0 || g_gps_st.lon_udeg != 0) {
+            g_node_state.lat_udeg = g_gps_st.lat_udeg;
+            g_node_state.lon_udeg = g_gps_st.lon_udeg;
+        }
+    }
     u32 gps_on = mc_gps_periodic_tick(now_ms, has_fix, (trust == TIME_CLOCK_TRUSTED) ? 1u : 0u);
     app_rt_gps_sync_power(gps_on, now_ms);
     if (!g_gps_cli_cfg.enabled && !gps_on) {
@@ -298,14 +312,6 @@ void app_rt_gps_1hz_tick(u32 now_ms) {
     } else if (gps_on && has_fix) {
         g_ui_gps_valid = 1u;
         g_ui_gps_sats  = g_gps_st.sats;
-        if (utc_ok) {
-            g_node_state.rtc_sec = utc;
-            mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
-        }
-        if (g_gps_st.lat_udeg != 0 || g_gps_st.lon_udeg != 0) {
-            g_node_state.lat_udeg = g_gps_st.lat_udeg;
-            g_node_state.lon_udeg = g_gps_st.lon_udeg;
-        }
     } else {
         g_ui_gps_valid = 0u;
         g_ui_gps_sats  = (gps_on && (now_ms - g_gps_st.fix_at_ms) < GPS_FRESH_MS) ? g_gps_st.sats : 0u;
@@ -336,16 +342,20 @@ void app_rt_handle_nmea(const u8 *line, u32 len, u32 now_ms, u32 set_clk_flag) {
     if (mc_fault_marker_local_command(line, len)) return;
     u32 ok = mc_gps_parse_nmea(&g_gps_st, line, len, now_ms);
     if (ok) g_gps_nmea_cnt++;
-    if (app_plat_gps_uses_direct_nmea_rtc() != 0u && ok && g_gps_st.has_utc != 0u) {
-        u32 utc = g_gps_st.utc_sec;
-        if (set_clk_flag) {
-            i32 diff = (i32)(utc - g_node_state.rtc_sec);
-            if (diff < 0) diff = -diff;
-            if ((u32)diff >= 60u) g_node_state.flags |= 0x0800u;
-            g_node_state.rtc_sec = utc;
-        } else {
-            g_node_state.rtc_sec = utc;
-            mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
+    if (app_plat_gps_uses_direct_nmea_rtc() != 0u && ok) {
+        u32 utc = mc_gps_consume_fresh_utc(&g_gps_st, now_ms, &s_gps_applied_rmc_cnt);
+        u32 (*clk_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timesync_get_clock_state);
+        u32 trust = clk_fn ? clk_fn() : TIME_CLOCK_UNKNOWN;
+        if (utc != 0u && mc_gps_utc_guard(utc, g_node_state.rtc_sec, trust) != 0u) {
+            if (set_clk_flag) {
+                i32 diff = (i32)(utc - g_node_state.rtc_sec);
+                if (diff < 0) diff = -diff;
+                if ((u32)diff >= 60u) g_node_state.flags |= 0x0800u;
+                g_node_state.rtc_sec = utc;
+            } else {
+                g_node_state.rtc_sec = utc;
+                mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
+            }
         }
     }
 }
@@ -639,7 +649,11 @@ void app_main(void) {
 
         if (app_plat_ota_pending() != 0u) {
             app_rt_refresh_ui(now_ms);
-            if (APP_IS_REPEATER) role_on_before_reboot();
+            if (APP_IS_REPEATER) {
+                role_on_before_reboot();
+            } else if (!role_force_save(1u)) {
+                continue;
+            }
             (void)app_plat_ota_apply_now();
         }
 
@@ -661,6 +675,7 @@ void app_main(void) {
 #endif
             app_rt_refresh_ui(now_ms);
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_POWEROFF);
+            if (!APP_IS_REPEATER && !role_force_save(1u)) continue;
             app_plat_poweroff_hw();
         }
 

@@ -173,7 +173,12 @@ char *ui_fmt_airtime_val(char *p);
 char *ui_fmt_powersave_val(char *p, const NodeState *node);
 char *ui_fmt_duty_val(char *p);
 u32   ui_gps_info(const NodeState *node, char *status_buf);
+#define UI_OTA_ACT_DISABLED     0u
+#define UI_OTA_ACT_CHECK        1u
+#define UI_OTA_ACT_INSTALL      2u
+
 const char *ui_ota_info(u32 ota_state, u32 *done_out, u32 *total_out, const char **ver_out);
+u32   mc_ui_ota_page_action(void);
 u32   ui_ota_chk_info(const char **out_top, const char **out_left, const char **out_right);
 const char *ui_adv_comp_sub(void);
 char *ui_fmt_ota_right(char *p, u32 ota_state, u32 done, u32 total);

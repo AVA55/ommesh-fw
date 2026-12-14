@@ -13,6 +13,7 @@
 #include "mc_board.h"
 #include "mc_core.h"
 #include "mc_hal.h"
+#include "mc_ota.h"
 #include "test_harness.h"
 
 const McBoardDesc g_board_desc = { 0 };
@@ -20,6 +21,11 @@ NodeState g_node_state;
 
 extern u32 g_nrf_sim_flash_ptr;
 extern const FlashOps g_app_flash_ops;
+extern void app_plat_ota_confirm(u32 trial_boot, u32 radio_ok);
+extern u32  app_plat_boot_outcome(u32 trial_boot);
+
+static u32 fwstate_confirmed;
+void mc_fwstate_confirm(void *st) { (void)st; fwstate_confirmed++; }
 
 static u32 sd_enabled;
 static u32 sd_write_rc, sd_erase_rc, sd_erase_fail_at;
@@ -211,11 +217,47 @@ void test_main(void) {
     CHECK_EQ(mc_storage_save_pair_safe(&g_app_flash_ops, 0x01000000u, 0x01001000u,
                                        payload, sizeof(payload)), 0u, "pair_save_write_err");
     reset_state();
+    CHECK_EQ(mc_storage_load_pair_safe(&g_app_flash_ops, 0x01000000u, 0x01001000u,
+                                       out, sizeof(out)), (u32)-1, "pair_load_empty_minus1");
     qspi_read_rc = 1u;
     CHECK_EQ(mc_storage_save_pair_safe(&g_app_flash_ops, 0x01000000u, 0x01001000u,
                                        payload, sizeof(payload)), 0u, "pair_save_read_err");
     CHECK_EQ(mc_storage_load_pair_safe(&g_app_flash_ops, 0x01000000u, 0x01001000u,
-                                       out, sizeof(out)), (u32)-1, "pair_load_read_err");
+                                       out, sizeof(out)), (u32)-2, "pair_load_read_err_minus2");
     t_pass("storage_fs_propagates_arm_flashops_errors");
+
+    /* A3: ARM OTA trial confirmation & boot outcome honesty matrix */
+    static u8 sim_flash[0x100000u];
+    memset(sim_flash, 0xFF, sizeof(sim_flash));
+    reset_state();
+    g_nrf_sim_flash_ptr = (u32)(uintptr_t)sim_flash;
+
+    /* radio_ok=0 must NOT confirm trial or claim UPDATED */
+    fwstate_confirmed = 0u;
+    app_plat_ota_confirm(1u, 0u);
+    CHECK_EQ(fwstate_confirmed, 0u, "a3_radio0_no_confirm");
+    CHECK_EQ(app_plat_boot_outcome(1u), (u32)FWP_BOOT_TRIAL, "a3_radio0_stays_trial");
+
+    /* trial_boot=2 on non-T-Echo board (no rollback performed) must NOT claim ROLLED_BACK */
+    CHECK_EQ(app_plat_boot_outcome(2u), (u32)FWP_BOOT_ROLLBACK_PEND, "a3_no_rb_not_rolled_back");
+
+    /* radio_ok=1 with flash write failure must NOT claim UPDATED (reports CONFIRM_ERR) */
+    g_nrf_sim_flash_ptr = 0u;
+    sd_enabled = 1u;
+    sd_write_rc = 0u;
+    sd_erase_rc = 0u;
+    fwstate_confirmed = 0u;
+    app_plat_ota_confirm(1u, 1u);
+    CHECK_EQ(fwstate_confirmed, 0u, "a3_flash_err_no_confirm");
+    CHECK_EQ(app_plat_boot_outcome(1u), (u32)FWP_BOOT_CONFIRM_ERR, "a3_flash_err_outcome");
+
+    /* radio_ok=1 with working flash writes 0xFF, reads back, and reports UPDATED */
+    g_nrf_sim_flash_ptr = (u32)(uintptr_t)sim_flash;
+    fwstate_confirmed = 0u;
+    app_plat_ota_confirm(1u, 1u);
+    CHECK_EQ(fwstate_confirmed, 1u, "a3_ok_confirmed");
+    CHECK_EQ(app_plat_boot_outcome(1u), (u32)FWP_BOOT_UPDATED, "a3_ok_updated");
+    CHECK_EQ(app_plat_boot_outcome(0u), (u32)FWP_BOOT_NORMAL, "a3_normal_boot");
+    t_pass("arm_ota_trial_confirm_and_boot_outcome_honesty");
     sys_exit(0);
 }

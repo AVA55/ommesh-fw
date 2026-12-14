@@ -325,6 +325,7 @@ _Static_assert(sizeof(GpsState) == 36, "GpsState size");
 
 u32 mc_gps_parse_nmea(GpsState *g, const u8 *line, u32 len, u32 now_ms);
 u32 mc_gps_get_fresh_utc(const GpsState *g, u32 now_ms);
+u32 mc_gps_consume_fresh_utc(const GpsState *g, u32 now_ms, u32 *last_rmc_cnt);
 u32 mc_gps_utc_guard(u32 utc, u32 rtc_now, u32 clock_state);
 
 u32 mc_gps_periodic_tick(u32 now_ms, u32 has_valid_fix, u32 time_synced);

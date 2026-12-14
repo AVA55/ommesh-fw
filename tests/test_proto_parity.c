@@ -63,6 +63,7 @@ extern u32  mc_fwstore_take_pending_fetch(void *out);
 extern u32  mc_fwstore_complete_fetch(const void *job, u32 file_len, u32 now_sec);
 extern void mc_fwpull_init(u32 now_ms, u8 is_repeater);
 extern u32  mc_fwpull_trigger(void *node, void *ota_sess, u32 now_ms, u32 install_after);
+extern u32  mc_fwpull_ui_ota_press(void *node, void *ota_sess, u32 now_ms);
 extern u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_pkt);
 extern u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
 extern u32  mc_fwpull_format_status(u8 *out, u32 cap);
@@ -2750,6 +2751,65 @@ static void test_16_mesh_lora_fwpull_end_to_end(void) {
         CHECK_EQ(t16_activated_sz, 128u, "t16d_ui_accept_committed");
         CHECK((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u) != 0u, "t16d_ui_accept_reboot_set");
 
+        /* D1c (#88 / A1): Companion UI button "Проверить" -> READY (NO auto-install/reboot),
+         * for BOTH fw.auto=off and fw.auto=install; then explicit 2nd press "Установить" -> COMMIT! */
+        for (u32 mode_i = 0u; mode_i < 2u; mode_i++) {
+            memset(t_ota_sess, 0, sizeof(t_ota_sess));
+            memset(t_ota_slot, 0xFF, sizeof(t_ota_slot));
+            t16_activated_sz = 0u;
+            g_ui_ota_state = OTA_UI_IDLE;
+            g_ui_ota_decision = OTA_DECISION_NONE;
+            g_ui_ota_done = 0u;
+            g_ui_ota_total = 0u;
+            mc_ota_init(t_ota_sess, &t16_ota_vt, t_ota_slot);
+            mc_ota_set_policy(t_ota_sess, &pol_d, 10u, 1u, 300u);
+            if (mode_i == 0u) mc_repeater_cli(t_node_b, (const u8 *)"set fw.auto off", 15u, t_out, 128u);
+            else              mc_repeater_cli(t_node_b, (const u8 *)"set fw.auto install", 19u, t_out, 128u);
+            wr_le16(t_node_b + NODE_OFF_FLAGS, (u16)(rd_le16(t_node_b + NODE_OFF_FLAGS) & ~0x0200u));
+            memset(t16_fwcache, 0xFF, sizeof(t16_fwcache));
+            mc_fwstore_init(&t16_fl_ops, 0u, 4096u, 2u);
+            mc_fwstore_sync(1u, "nw.ommesh.ru", 10u);
+
+            now_ms = 50000u + mode_i * 20000u;
+            wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+            mc_fwpull_init(now_ms, 0u);
+            /* 1st press ("Проверить"): check-only, must NEVER auto-commit or reboot */
+            CHECK_EQ(mc_fwpull_ui_ota_press(t_node_b, t_ota_sess, now_ms), 1u, "t88_check_press");
+            u32 f88 = 0u;
+            for (u32 step = 0u; step < 30u; step++) {
+                now_ms += 100u;
+                wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+                mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+                T16FwFetchJob job;
+                if (!f88 && mc_fwstore_take_pending_fetch(&job)) {
+                    memcpy(t16_fwcache + job.flash_addr, mcfd, mcfd_len);
+                    mc_fwstore_complete_fetch(&job, mcfd_len, t_udivmod(now_ms, 1000u, 0));
+                    f88 = 1u;
+                }
+            }
+            CHECK_EQ(mc_fwpull_is_ready(), 1u, "t88_after_check_is_ready");
+            CHECK_EQ(t16_activated_sz, 0u, "t88_after_check_no_commit");
+            CHECK_EQ((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u), 0u, "t88_after_check_no_reboot");
+
+            /* Dismiss prompt -> OTA page now shows "Установить"; 2nd press explicitly commits! */
+            g_ui_ota_decision = OTA_DECISION_REJECT;
+            g_ui_ota_state    = OTA_UI_IDLE;
+            now_ms += 100u;
+            wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+            mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+            CHECK_EQ(mc_fwpull_is_ready(), 1u, "t88_ready_after_dismiss");
+            CHECK_EQ(mc_fwpull_ui_ota_press(t_node_b, t_ota_sess, now_ms), 1u, "t88_install_press");
+            now_ms += 1600u;
+            wr_le32(t_node_b + NODE_OFF_UPTIME_MS, now_ms);
+            mc_fwpull_poll(t_node_b, t_ota_sess, now_ms, t_pkt1);
+            CHECK_EQ(t16_activated_sz, 128u, "t88_install_committed");
+            CHECK((rd_le16(t_node_b + NODE_OFF_FLAGS) & 0x0200u) != 0u, "t88_install_reboot_set");
+        }
+        /* OTA_UI_READY returns 2 (caller triggers ready reboot/apply) */
+        g_ui_ota_state = OTA_UI_READY;
+        CHECK_EQ(mc_fwpull_ui_ota_press(t_node_b, t_ota_sess, now_ms), 2u, "t88_ui_ready_returns_2");
+        g_ui_ota_state = OTA_UI_IDLE;
+
         /* D2: Re-stage and verify `fw install` replies immediately BEFORE commit, then commits after 1.5s */
         memset(t_ota_sess, 0, sizeof(t_ota_sess));
         memset(t_ota_slot, 0xFF, sizeof(t_ota_slot));
@@ -4309,6 +4369,41 @@ static void test_21_plain_retry_coalescing(void) {
     t_pass("normal_companion_plain_text_retry_coalescing");
 }
 
+/* ============================================================================
+ * TEST 22: GPS RMC single-consume dedup (B3: 4999/5000ms, GGA without RMC, catch-up)
+ * ============================================================================ */
+static void test_22_gps_rmc_consume_once(void) {
+    extern u32 mc_gps_parse_nmea(void *g, const u8 *line, u32 len, u32 now_ms);
+    extern u32 mc_gps_consume_fresh_utc(const void *g, u32 now_ms, u32 *last_rmc_cnt);
+    ALIGN4 u8 gps[36];
+    memset(gps, 0, sizeof(gps));
+    u32 last_cnt = 0u;
+
+    static const u8 rmc1[] = "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230326,003.1,W*63";
+    static const u8 gga1[] = "$GPGGA,123520,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*4D";
+    static const u8 rmc2[] = "$GPRMC,123521,A,4807.038,N,01131.000,E,022.4,084.4,230326,003.1,W*68";
+
+    CHECK_EQ(mc_gps_parse_nmea(gps, rmc1, sizeof(rmc1) - 1u, 10000u), 1u, "b3_parse_rmc1");
+    /* Valid at +4999 ms, consumed exactly ONCE */
+    u32 u1 = mc_gps_consume_fresh_utc(gps, 14999u, &last_cnt);
+    CHECK(u1 >= 1700000000u, "b3_rmc1_4999_ok");
+    /* Immediate catch-up tick & subsequent ticks must NOT re-consume same RMC */
+    CHECK_EQ(mc_gps_consume_fresh_utc(gps, 14999u, &last_cnt), 0u, "b3_rmc1_catchup_zero");
+    CHECK_EQ(mc_gps_consume_fresh_utc(gps, 15000u, &last_cnt), 0u, "b3_rmc1_5000_zero");
+    /* GGA without new RMC must NOT trigger UTC consumption */
+    CHECK_EQ(mc_gps_parse_nmea(gps, gga1, sizeof(gga1) - 1u, 16000u), 1u, "b3_parse_gga1");
+    CHECK_EQ(mc_gps_consume_fresh_utc(gps, 16000u, &last_cnt), 0u, "b3_gga_no_utc");
+
+    /* Stale RMC at exact +5000 ms boundary must NOT be consumed even on first attempt */
+    CHECK_EQ(mc_gps_parse_nmea(gps, rmc2, sizeof(rmc2) - 1u, 20000u), 1u, "b3_parse_rmc2");
+    CHECK_EQ(mc_gps_consume_fresh_utc(gps, 25000u, &last_cnt), 0u, "b3_rmc2_stale_5000");
+    /* Fresh check before 5000 ms consumes rmc2 once */
+    u32 u2 = mc_gps_consume_fresh_utc(gps, 24999u, &last_cnt);
+    CHECK_EQ(u2, u1 + 2u, "b3_rmc2_4999_ok");
+    CHECK_EQ(mc_gps_consume_fresh_utc(gps, 24999u, &last_cnt), 0u, "b3_rmc2_second_zero");
+    t_pass("gps_rmc_consume_once_boundaries");
+}
+
 void test_rs291_prefs(void);
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
@@ -4333,6 +4428,7 @@ int test_main(void) {
     test_19_upstream_dm_ack_parity();
     test_20_direct_resend_and_ack_reliability();
     test_21_plain_retry_coalescing();
+    test_22_gps_rmc_consume_once();
     test_rs291_prefs();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;

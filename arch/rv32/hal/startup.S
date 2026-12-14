@@ -144,6 +144,11 @@ _trap_vector:
     sw      t2, 8(sp)
     sw      t3, 12(sp)
     li      t0, 0x60091000              /* GPIO_BASE */
+    lw      t2, 0x44(t0)                /* GPIO_STATUS (latch wake pin mask before W1TC) */
+    la      t1, g_rv_gpio_wake_mask
+    lw      t3, 0(t1)
+    or      t3, t3, t2
+    sw      t3, 0(t1)
     li      t1, -1
     sw      t1, 0x4C(t0)                /* GPIO_STATUS_W1TC = clear all pending GPIO IRQs */
     la      t1, g_board_desc
@@ -179,6 +184,12 @@ _trap_vector:
     addi    sp, sp, 16
     mret
 .size _trap_vector, .-_trap_vector
+
+.section .bss.rv_irq, "aw", @nobits
+.balign 4
+.globl g_rv_gpio_wake_mask
+g_rv_gpio_wake_mask:
+    .space 4
 
 .section .init, "ax", @progbits
 .balign 4

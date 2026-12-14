@@ -502,7 +502,14 @@ u32 app_plat_rptr_store_base(void) {
     return 0x000DA000u;
 }
 
+static u8 g_arm_trial_confirmed;
+static u8 g_arm_trial_confirm_failed;
+static u8 g_arm_rollback_verified;
+
 u32 app_plat_trial_boot(u8 *log_buf, u32 log_cap) {
+    g_arm_trial_confirmed      = 0u;
+    g_arm_trial_confirm_failed = 0u;
+    g_arm_rollback_verified    = 0u;
     u8 kind = g_board_desc.ota_stage_kind;
     u32 rec_addr = arm_record_sector(kind);
     if (rec_addr != 0u) {
@@ -534,7 +541,7 @@ u32 app_plat_trial_boot(u8 *log_buf, u32 log_cap) {
         mc_crash_record(NULL, CRASH_OTA_ROLLBACK, (u32)(uintptr_t)&app_plat_trial_boot, 0u, 0u, 0u, 0u);
 #if APP_HAS_TECHO_QSPI
         if (kind == OTA_STAGE_NRF_TECHO_QSPI) {
-            app_techo_rollback();
+            if (app_techo_rollback() != 0u) g_arm_rollback_verified = 1u;
         }
 #endif
     }
@@ -545,9 +552,10 @@ u32 app_plat_trial_boot(u8 *log_buf, u32 log_cap) {
 }
 
 void app_plat_ota_confirm(u32 trial_boot, u32 radio_ok) {
+    g_arm_trial_confirmed      = 0u;
+    g_arm_trial_confirm_failed = 0u;
     if (!radio_ok || trial_boot != 1u) return;
     u32 trial_sec = arm_trial_sector(g_board_desc.ota_stage_kind);
-    mc_fwstate_confirm(&g_fw_st);
     i32 tl = mc_storage_load_pair_safe(&g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, 256u);
     if (tl < 3) {
         g_plan_buf[1] = 0u;
@@ -555,7 +563,18 @@ void app_plat_ota_confirm(u32 trial_boot, u32 radio_ok) {
         tl = 3;
     }
     g_plan_buf[0] = 0xFFu;
-    mc_storage_save_pair_safe(&g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, (u32)tl);
+    if (!mc_storage_save_pair_safe(&g_app_flash_ops, trial_sec, trial_sec + 0x1000u, g_plan_buf, (u32)tl)) {
+        g_arm_trial_confirm_failed = 1u;
+        return;
+    }
+    u8 rb[16];
+    i32 rl = mc_storage_load_pair_safe(&g_app_flash_ops, trial_sec, trial_sec + 0x1000u, rb, sizeof(rb));
+    if (rl < 3 || rb[0] != 0xFFu) {
+        g_arm_trial_confirm_failed = 1u;
+        return;
+    }
+    mc_fwstate_confirm(&g_fw_st);
+    g_arm_trial_confirmed = 1u;
 }
 
 u32 app_plat_ota_apply_now(void) {
@@ -718,9 +737,16 @@ void app_plat_rptr_device_info(u8 *dst82) {
 }
 
 u32 app_plat_boot_outcome(u32 trial_boot) {
-    return (trial_boot == 2u) ? (u32)FWP_BOOT_ROLLED_BACK
-         : (trial_boot == 1u) ? (u32)FWP_BOOT_UPDATED
-                              : (u32)FWP_BOOT_NORMAL;
+    if (trial_boot == 2u) {
+        return g_arm_rollback_verified ? (u32)FWP_BOOT_ROLLED_BACK
+                                       : (u32)FWP_BOOT_ROLLBACK_PEND;
+    }
+    if (trial_boot == 1u) {
+        if (g_arm_trial_confirmed)      return (u32)FWP_BOOT_UPDATED;
+        if (g_arm_trial_confirm_failed) return (u32)FWP_BOOT_CONFIRM_ERR;
+        return (u32)FWP_BOOT_TRIAL;
+    }
+    return (u32)FWP_BOOT_NORMAL;
 }
 
 void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
@@ -746,7 +772,7 @@ static void _arm_shutdown_hw(void) {
         hal_serial_poll();
         hal_delay_ms(10u);
     }
-    if (APP_IS_REPEATER) role_on_before_poweroff(0u);
+    role_on_before_poweroff(0u);
     (void)mc_radio_sleep();
     if (APP_IS_REPEATER || g_app_ble_active != 0u) {
         hal_ble_stop();

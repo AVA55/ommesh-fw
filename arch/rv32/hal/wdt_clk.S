@@ -31,6 +31,7 @@
 .weak g_c6_ble_up
 .weak g_c6_wifi_up
 .weak g_board_desc
+.weak g_rv_gpio_wake_mask
 
 .equ PCR_BASE,                  0x60096000
 .equ PCR_TIMG0_WDT_CLK_CONF,    0x20
@@ -737,32 +738,51 @@ hal_power_off:
     li      t1, (1 << 2)
     sw      t1, USB_INT_CLR_WDT(t0)
 
-    /* Arm ONLY BTN (low-level IRQ -> PLIC IRQ 5) */
+    /* Disable DIO IRQ once; then re-arm ONLY BTN inside the WFI loop (#03)
+     * so a short press or spurious wake never leaves BTN IRQ permanently masked. */
     li      t0, GPIO_BASE
     slli    t2, s2, 2
     add     t2, t2, t0
     sw      zero, GPIO_PIN_BASE(t2)
+
+    /* Sleep in WFI until BTN is pressed LOW (re-arm on every iteration!) */
+4:  csrci   mstatus, 8
+    la      t0, g_rv_gpio_wake_mask
+    beqz    t0, 40f
+    sw      zero, 0(t0)
+40: li      t0, GPIO_BASE
     li      t1, -1
     sw      t1, GPIO_STATUS_W1TC(t0)
     slli    t2, s1, 2
     add     t2, t2, t0
-    li      t1, ((4 << 7) | (1 << 13))
+    li      t1, ((4 << 7) | (1 << 13))  /* low-level IRQ -> PLIC IRQ 5 */
     sw      t1, GPIO_PIN_BASE(t2)
-
     li      t0, PLIC_MX_BASE
     li      t1, (1 << 5)
     sw      t1, PLIC_ENABLE(t0)
     fence
-
-    /* Sleep in WFI until BTN is pressed LOW */
-4:  csrsi   mstatus, 8
-    wfi
-    csrci   mstatus, 8
+    /* Pre-WFI race check (with MIE disabled): catch press before entering WFI */
     li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
     srl     t1, t1, s1
     andi    t1, t1, 1
+    beqz    t1, 42f
+    csrsi   mstatus, 8
+    wfi
+    csrci   mstatus, 8
+    /* Accept either latched BTN IRQ (short press already released) or live LOW level */
+    la      t0, g_rv_gpio_wake_mask
+    beqz    t0, 41f
+    lw      t1, 0(t0)
+    srl     t1, t1, s1
+    andi    t1, t1, 1
+    bnez    t1, 42f
+41: li      t0, GPIO_BASE
+    lw      t1, GPIO_IN(t0)
+    srl     t1, t1, s1
+    andi    t1, t1, 1
     bnez    t1, 4b
+42: li      t0, GPIO_BASE
 
     /* Disarm BTN IRQ and wait for BTN release BEFORE reboot (avoids download mode!) */
     slli    t2, s1, 2
@@ -842,9 +862,18 @@ hal_deep_sleep_sec:
     /* Loop in 1s low-power WFI steps until `secs` elapsed or BTN pressed */
 .Lrds_loop:
     beqz    s0, .Lrds_timer
-    li      a0, 1000
+    la      t0, g_rv_gpio_wake_mask
+    beqz    t0, 50f
+    sw      zero, 0(t0)
+50: li      a0, 1000
     call    hal_idle_sleep_ms
-    li      t0, GPIO_BASE
+    la      t0, g_rv_gpio_wake_mask
+    beqz    t0, 51f
+    lw      t1, 0(t0)
+    srl     t1, t1, s2
+    andi    t1, t1, 1
+    bnez    t1, .Lrds_btn_pop
+51: li      t0, GPIO_BASE
     lw      t1, GPIO_IN(t0)
     srl     t1, t1, s2
     andi    t1, t1, 1

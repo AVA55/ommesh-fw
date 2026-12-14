@@ -897,7 +897,20 @@ u32 mc_repeater_save_identity(const NodeState *node, const FlashOps *fl, u32 dat
 u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base) {
     if (!fl || !fl->erase) return 0u;
     for (u32 off = 0u; off < 0x10000u; off += 0x1000u) {
-        fl->erase(fl->ctx, data_base + off, 0x1000u);
+        if (fl->erase(fl->ctx, data_base + off, 0x1000u) != MC_FL_OK) {
+            return 0u;
+        }
+        if (fl->read) {
+            u8 probe[64];
+            for (u32 p = 0u; p < 0x1000u; p += sizeof(probe)) {
+                if (fl->read(fl->ctx, data_base + off + p, probe, sizeof(probe)) != MC_FL_OK) {
+                    return 0u;
+                }
+                for (u32 i = 0u; i < sizeof(probe); i++) {
+                    if (probe[i] != 0xFFu) return 0u;
+                }
+            }
+        }
     }
     return 1u;
 }

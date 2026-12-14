@@ -460,11 +460,15 @@ u32 mc_storage_save_pair_safe(const FlashOps *fl, u32 addr0, u32 addr1,
     return 1;
 }
 
+/* Returns: >=0 = loaded payload length,
+ *          -1  = absent / empty / corrupt (no flash I/O error),
+ *          -2  = flash I/O read error,
+ *          -3  = valid payload exceeds out_cap. */
 i32 mc_storage_load_pair_safe(const FlashOps *fl, u32 addr0, u32 addr1,
                               u8 *out, u32 out_cap) {
     u32 seq0 = 0, seq1 = 0, len0 = 0, len1 = 0;
 
-    if (!fl || !out) return -1;
+    if (!fl || !out) return -2;
     u32 st0 = pair_read_slot(fl, addr0, &seq0, &len0);
     u32 st1 = pair_read_slot(fl, addr1, &seq1, &len1);
 
@@ -477,11 +481,11 @@ i32 mc_storage_load_pair_safe(const FlashOps *fl, u32 addr0, u32 addr1,
     } else if (st1 == 2) {
         chosen_addr = addr1; chosen_len = len1;
     } else {
-        return -1;
+        return (st0 == 0 || st1 == 0) ? -2 : -1;
     }
 
-    if (chosen_len > out_cap) return -1;
-    if (chosen_len > 0 && !fl_read(fl, chosen_addr + SFS_HEADER, out, chosen_len)) return -1;
+    if (chosen_len > out_cap) return -3;
+    if (chosen_len > 0 && !fl_read(fl, chosen_addr + SFS_HEADER, out, chosen_len)) return -2;
     return (i32)chosen_len;
 }
 

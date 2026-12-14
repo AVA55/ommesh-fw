@@ -873,6 +873,25 @@ const char *ui_ota_info(u32 ota_state, u32 *done_out, u32 *total_out, const char
     }
 }
 
+u32 mc_ui_ota_page_action(void) {
+#if !defined(ROLE_REPEATER)
+    const u32 *os_p = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_state);
+    u8 os = os_p ? (u8)(*os_p) : (u8)OTA_UI_IDLE;
+    if (os == (u8)OTA_UI_READY) return UI_OTA_ACT_INSTALL;
+    const u32 *tp = (const u32 *)mc_weak_ptr((void *)&g_ui_ota_total);
+    if (os != (u8)OTA_UI_IDLE || (tp && *tp != 0u)) return UI_OTA_ACT_DISABLED;
+
+    u32 (*ready_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_fwpull_is_ready);
+    if (ready_fn && ready_fn() != 0u) return UI_OTA_ACT_INSTALL;
+
+    const u8 *cp = (const u8 *)mc_weak_ptr((void *)&g_ui_ota_chk);
+    if (cp && *cp == (u8)OTA_CHK_CHECKING) return UI_OTA_ACT_DISABLED;
+    return UI_OTA_ACT_CHECK;
+#else
+    return UI_OTA_ACT_DISABLED;
+#endif
+}
+
 u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **out_right) {
 #if !defined(ROLE_REPEATER)
     const u8 *cp = (const u8 *)mc_weak_ptr((void *)&g_ui_ota_chk);
@@ -882,12 +901,12 @@ u32 ui_ota_chk_info(const char **out_top, const char **out_left, const char **ou
     const u8 *vp = (const u8 *)mc_weak_ptr((void *)g_ui_ota_ver);
     const char *ver = (vp && vp[0]) ? (const char *)vp : NULL;
 
-    u32 (*ready_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_fwpull_is_ready);
-    if (ready_fn && ready_fn() != 0u) {
+    u32 act = mc_ui_ota_page_action();
+    if (act == UI_OTA_ACT_INSTALL) {
         *out_top = "\xD0\x93\xD0\xBE\xD1\x82\xD0\xBE\xD0\xB2\xD0\xBE OTA"; /* Готово OTA */
         *out_left = "\xD0\x9D\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x8F"; /* Новая */
         *out_right = ver ? ver : "OTA";
-        return 2;
+        return UI_OTA_ACT_INSTALL;
     }
 
     switch (chk) {

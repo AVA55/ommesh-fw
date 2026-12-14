@@ -1936,6 +1936,7 @@ hal_esp_ota_confirm:
     mov     a13, sp
     mov     a14, a4
     call8   mc_storage_save_pair_safe
+    beqz    a10, .Lxec_fail
 
 .Lxec_ota:
     movi    a8, g_esp_active_dslot

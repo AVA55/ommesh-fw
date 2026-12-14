@@ -660,6 +660,41 @@ static u32 load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratch
     return 1u;
 }
 
+/* Resolve contacts layout tag at +0xA000/+0xB000 and load MCLG contacts (#01/#87):
+ * - n == -1 (genuinely absent tag): legacy 0x28000 layout
+ * - n == 4 && "ring":               wide 0x14000 ring layout
+ * - I/O read error (n == -2/-3) or unknown valid tag: refuse to guess or overwrite! */
+static u32 comp_load_layout_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k) {
+    s_ring_tag_pending = 0u;
+    u32 log_off = 0x28000u;
+    if (mc_storage_load_pair_safe) {
+        i32 n = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, scratch_4k, 32u);
+        if (n == -2 || n == -3) {
+            g_comp_contact_cnt = 0u;
+            g_comp_contacts_load_err = 1u;
+            g_comp_mclg_off = 0u;
+            return 0u;
+        }
+        if (n >= 0) {
+            if (n == 4 && mc_rd_le32(scratch_4k) == 0x676E6972u) {
+                log_off = 0x14000u; /* "ring" */
+            } else {
+                g_comp_contact_cnt = 0u;
+                g_comp_contacts_load_err = 1u;
+                g_comp_mclg_off = 0u;
+                return 0u;
+            }
+        }
+    }
+    g_comp_mclg_off = log_off;
+    if (log_off >= comp_size) {
+        g_comp_contact_cnt = 0u;
+        g_comp_contacts_load_err = 0u;
+        return 0u;
+    }
+    return load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
+}
+
 #ifdef MC_ALERT_FEATURE
 /* Only recognize existing text prefs in the documented primary pair; never
  * reinterpret a valid generic blob (e.g. identity/keys) as prefs. */
@@ -780,7 +815,7 @@ static i32 lnt_read(const LntView *v, u32 voff, u8 *dst, u32 len) {
     return 0;
 }
 
-static u32 lnt_crc32(const LntView *v, u32 voff, u32 len, u8 *buf) {
+static u32 lnt_crc32_checked(const LntView *v, u32 voff, u32 len, u8 *buf, u32 *out_crc) {
     u32 crc = 0xFFFFFFFFu;
     while (len > 0u) {
         u32 chunk = (len > 512u) ? 512u : len;
@@ -795,7 +830,13 @@ static u32 lnt_crc32(const LntView *v, u32 voff, u32 len, u8 *buf) {
         voff += chunk;
         len  -= chunk;
     }
-    return ~crc;
+    if (out_crc) *out_crc = ~crc;
+    return 1u;
+}
+
+static u32 lnt_crc32(const LntView *v, u32 voff, u32 len, u8 *buf) {
+    u32 crc = 0u;
+    return lnt_crc32_checked(v, voff, len, buf, &crc) ? crc : 0u;
 }
 
 static void lnt_stream_contacts(const LntView *v, u32 voff, u32 rem, u8 *scratch_4k) {
@@ -1019,14 +1060,7 @@ static inline __attribute__((always_inline)) u32 comp_load_mcrs_flash(
         memcpy(g_comp_bonds_buf, scratch_4k, blen);
     }
 
-    s_ring_tag_pending = 0u;
-    u32 log_off = 0x28000u;
-    n = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, scratch_4k, 32u);
-    if (n == 4 && mc_rd_le32(scratch_4k) == 0x676E6972u) log_off = 0x14000u; /* "ring" */
-    g_comp_mclg_off = log_off;
-    if (log_off < comp_size) {
-        (void)load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
-    }
+    (void)comp_load_layout_contacts(fl, comp_base, comp_size, scratch_4k);
     return got_id;
 }
 
@@ -1121,7 +1155,10 @@ u32 mc_companion_lnt_take_back(NodeState *node, const FlashOps *fl, u8 *scratch_
         return 0u;
     }
 
-    /* Step 1: Index newest valid TAG_BLOB (keys 0..4) and TAG_CONTACTS (tag 2) */
+    /* Step 1: Index newest valid TAG_BLOB (keys 0..4) and TAG_CONTACTS (tag 2).
+     * Distinguish genuine EOF (0xFFFFFFFF / non-MCRR after valid read) from flash I/O
+     * read errors (#06): ANY I/O error aborts before touching COMPANION_REGION or MCRS-LNT! */
+    if (!mc_storage_load_pair_safe) return 0u;
     u32 blob_at[6]  = {0u, 0u, 0u, 0u, 0u, 0u};
     u32 blob_len[6] = {0u, 0u, 0u, 0u, 0u, 0u};
     u32 contacts_at = 0u, contacts_len = 0u;
@@ -1129,15 +1166,17 @@ u32 mc_companion_lnt_take_back(NodeState *node, const FlashOps *fl, u8 *scratch_
     u32 at = 16u;
     while (at + 12u <= vcap) {
         u8 hdr[12];
-        if (lnt_read(&lv, at, hdr, 12u) != 0) break;
-        if (mc_rd_le32(hdr) != 0x5252434Du) break; /* "MCRR" */
+        if (lnt_read(&lv, at, hdr, 12u) != 0) return 0u;
+        if (mc_rd_le32(hdr) != 0x5252434Du) break; /* "MCRR" -> clean EOF */
         u8  tag  = hdr[4];
         u8  key  = hdr[5];
         u16 dlen = mc_rd_le16(hdr + 6u);
         u32 want_crc = mc_rd_le32(hdr + 8u);
         u32 rec_sz = ((u32)dlen + 15u) & ~3u;
-        if (at + rec_sz > vcap) break;
-        if (lnt_crc32(&lv, at + 12u, dlen, scratch_4k) == want_crc) {
+        if (at + rec_sz > vcap) return 0u;
+        u32 got_crc = 0u;
+        if (!lnt_crc32_checked(&lv, at + 12u, dlen, scratch_4k, &got_crc)) return 0u;
+        if (got_crc == want_crc) {
             if (tag == 1u && key <= 5u && dlen <= 3584u) {
                 blob_at[key]  = at + 12u;
                 blob_len[key] = dlen;
@@ -1262,7 +1301,37 @@ u32 mc_companion_lnt_take_back(NodeState *node, const FlashOps *fl, u8 *scratch_
             mc_wr_le32(mhdr + 12u, unpacked_crc);
             if (fl->write(fl->ctx, mclg_base + 4u, mhdr + 4u, 12u) != MC_FL_OK) return 0u;
             if (fl->write(fl->ctx, mclg_base, mhdr, 4u) != MC_FL_OK) return 0u;
+
+            /* Read-back verify written MCLG header + body CRC before retiring MCRS-LNT (#06) */
+            u8 vhdr[16];
+            if (fl->read(fl->ctx, mclg_base, vhdr, 16u) != MC_FL_OK) return 0u;
+            if (mc_rd_le32(vhdr + 0u) != 0x474C434Du || mc_rd_le32(vhdr + 4u) != 1u ||
+                mc_rd_le32(vhdr + 8u) != unpacked_len || mc_rd_le32(vhdr + 12u) != unpacked_crc) {
+                return 0u;
+            }
+            u32 vcrc = 0xFFFFFFFFu;
+            u32 voff = 0u;
+            while (voff < unpacked_len) {
+                u32 ch = unpacked_len - voff;
+                if (ch > 256u) ch = 256u;
+                if (fl->read(fl->ctx, mclg_base + 16u + voff, rbuf, ch) != MC_FL_OK) return 0u;
+                for (u32 i = 0u; i < ch; i++) vcrc = crc32_step(vcrc, rbuf[i]);
+                voff += ch;
+            }
+            if (~vcrc != unpacked_crc) return 0u;
         }
+    }
+
+    /* Step 5b: Read-back verify all restored CompBlobs and "ring" tag before retiring MCRS-LNT (#06) */
+    for (u32 key = 0u; key < 5u; key++) {
+        if (blob_at[key] == 0u || blob_len[key] == 0u) continue;
+        u32 sec_a = comp_base + key * 0x2000u;
+        i32 rn = mc_storage_load_pair_safe(fl, sec_a, sec_a + 0x1000u, scratch_4k, 3584u);
+        if (rn != (i32)blob_len[key]) return 0u;
+    }
+    {
+        i32 tn = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, scratch_4k, 32u);
+        if (tn != 4 || mc_rd_le32(scratch_4k) != 0x676E6972u) return 0u;
     }
 
     /* Step 6: Retire MCRS-LNT by zeroing 8-byte header magic without erasing */
@@ -1337,14 +1406,7 @@ u32 mc_companion_load_mcrs_flash(NodeState *node, const FlashOps *fl,
     g_comp_mcrs_base = comp_base;
     g_comp_mcrs_size = comp_size;
 
-    s_ring_tag_pending = 0u;
-    u32 log_off = 0x28000u;
-    n = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, scratch_4k, 32u);
-    if (n == 4 && mc_rd_le32(scratch_4k) == 0x676E6972u) log_off = 0x14000u; /* "ring" */
-    g_comp_mclg_off = log_off;
-    if (log_off < comp_size) {
-        (void)load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
-    }
+    (void)comp_load_layout_contacts(fl, comp_base, comp_size, scratch_4k);
     return 1u;
 }
 
@@ -1716,7 +1778,7 @@ u32 mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size)
          * keep legacy [0x28000, comp_size) untouched until "ring" tag is written & verified. */
         log_off = 0x14000u;
         need_ring_tag = 1u;
-        upgrading_legacy = 1u;
+        upgrading_legacy = (comp_size > 0x28000u) ? 1u : 0u;
     }
     if (log_off >= comp_size) return 0u;
     if (need_ring_tag && (!mc_storage_save_pair_safe || !mc_storage_load_pair_safe)) return 0u;
@@ -1751,15 +1813,7 @@ u32 mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size)
 
 u32 mc_companion_load_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size, u8 *scratch_4k) {
     if (!fl || comp_base == 0u || comp_size <= 0x14000u || !scratch_4k) return 0u;
-    s_ring_tag_pending = 0u;
-    u32 log_off = 0x28000u;
-    if (mc_storage_load_pair_safe) {
-        i32 n = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, scratch_4k, 32u);
-        if (n == 4 && mc_rd_le32(scratch_4k) == 0x676E6972u) log_off = 0x14000u; /* "ring" */
-    }
-    g_comp_mclg_off = log_off;
-    if (log_off >= comp_size) return 0u;
-    return load_mclg_contacts(fl, comp_base + log_off, comp_base + comp_size, scratch_4k);
+    return comp_load_layout_contacts(fl, comp_base, comp_size, scratch_4k);
 }
 
 u32 mc_companion_find_pub_by_prefix6(const u8 *prefix6, u8 *out_pub32) {

@@ -110,5 +110,18 @@ int test_main(void) {
     assert(fwstate_confirmed == 0u);
     assert(app_plat_boot_outcome(1u) == (u32)FWP_BOOT_TRIAL);
     t_pass("esp_ota_failed_confirmation_stays_trial");
+
+    /* #07: unavailable store must perform 0 erases and preserve dirty flag until retry */
+    u32 er_before = erased;
+    g_esp_comp_size = 0u;
+    g_comp_identity_dirty = 1u;
+    comp_identity_poll_save(1u);
+    assert(erased == er_before);
+    assert(g_comp_identity_dirty == 1u);
+    g_esp_comp_size = 0x15000u;
+    comp_identity_poll_save(1u);
+    assert(erased == er_before + 1u);
+    assert(g_comp_identity_dirty == 0u);
+    t_pass("comp_save_preserves_dirty_when_store_unavailable");
     return 0;
 }
