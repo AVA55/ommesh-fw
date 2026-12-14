@@ -31,6 +31,10 @@ static void put_cstr(CompWriter *w, const char *s) {
     while (*s) cmp_put8(w, (u8)*s++);
 }
 
+static void put_u32_dec(CompWriter *w, u32 v) {
+    mc_buf_put_u32(w->buf, w->cap, &w->pos, v);
+}
+
 static u32 wrap_frame(u8 *out_frame, u32 body_len) {
     out_frame[0] = COMP_FRAME_OUT;
     out_frame[1] = (u8)(body_len & 0xFFu);
@@ -363,6 +367,41 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         g_comp_gps_dirty = 1u;
         put_cstr(w, "> now ");
         cmp_put8(w, (u8)('0' + v));
+    } else if (mc_str_eq(s, n, "get screen.timeout")) {
+        mc_cli_prefs_ensure_init();
+        put_cstr(w, "> ");
+        put_u32_dec(w, g_cli_prefs.screen_timeout_s ? g_cli_prefs.screen_timeout_s : UI_SCREEN_TIMEOUT_DEFAULT_S);
+    } else if ((pfx = mc_str_starts(s, n, "set screen.timeout ")) != 0u) {
+        mc_cli_prefs_ensure_init();
+        u32 sec = 0u;
+        if (mc_cli_parse_u32(s + pfx, n - pfx, &sec) &&
+            sec >= UI_SCREEN_TIMEOUT_MIN_S && sec <= UI_SCREEN_TIMEOUT_MAX_S) {
+            g_cli_prefs.screen_timeout_s = (u16)sec;
+            g_comp_screen_dirty          = 1u;
+            g_comp_gps_dirty             = 1u;
+            put_cstr(w, "OK");
+        } else {
+            put_cstr(w, "Error, must be 5..300");
+        }
+    } else if (mc_str_eq(s, n, "get screen.home")) {
+        mc_cli_prefs_ensure_init();
+        u8 hp = (g_cli_prefs.screen_home <= 6u) ? g_cli_prefs.screen_home : 0u;
+        put_cstr(w, "> ");
+        put_u32_dec(w, hp);
+        put_cstr(w, " (");
+        put_cstr(w, mc_cli_screen_home_name(hp, 1u));
+        cmp_put8(w, ')');
+    } else if ((pfx = mc_str_starts(s, n, "set screen.home ")) != 0u) {
+        mc_cli_prefs_ensure_init();
+        u8 hp = 0u;
+        if (mc_cli_parse_screen_home(s + pfx, n - pfx, 1u, &hp)) {
+            g_cli_prefs.screen_home = hp;
+            g_comp_screen_dirty     = 1u;
+            g_comp_gps_dirty        = 1u;
+            put_cstr(w, "OK");
+        } else {
+            put_cstr(w, "Error, use 0..6 or home|msgs|nodes|radio|gps|ota|advert");
+        }
     } else if (mc_str_eq(s, n, "get screen")) {
         put_cstr(w, "> ");
         if (g_comp_screen_mode == 1u) put_cstr(w, "manual");

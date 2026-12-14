@@ -18,6 +18,7 @@ extern u32  mc_wifi_rt_get_state(void)           __attribute__((weak));
 extern i32  mc_wifi_rt_get_init_err(void)        __attribute__((weak));
 extern u32  mc_wifi_rt_is_active(void)           __attribute__((weak));
 extern void mc_wifi_rt_stop(void)                __attribute__((weak));
+extern void mc_wifi_rt_set_ps(u32 en, u32 now_ms) __attribute__((weak));
 extern u32  mc_wifi_rt_was_stopped(void)         __attribute__((weak));
 extern u32  mc_wifi_rt_start_tcp_ota(u32 now_ms) __attribute__((weak));
 #endif
@@ -374,6 +375,29 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
             cp->net_reboot_req = 1u;
             mc_buf_puts(resp, cap, &pos, "OK - rebooting to apply");
         }
+        return pos;
+    }
+    if (mc_str_eq(cmd, len, "get wifi.ps")) {
+        if (is_comp) {
+            mc_buf_puts(resp, cap, &pos, g_rptr_wifi_ps ? "> 1" : "> 0");
+        } else {
+            mc_buf_puts(resp, cap, &pos, g_rptr_wifi_ps ? "> on" : "> off");
+        }
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, len, "set wifi.ps ")) != 0u) {
+        const u8 *a = cmd + pfx;
+        u32 alen = len - pfx;
+        if (mc_str_eq(a, alen, "on") || mc_str_eq(a, alen, "1")) g_rptr_wifi_ps = 1u;
+        else if (mc_str_eq(a, alen, "off") || mc_str_eq(a, alen, "0")) g_rptr_wifi_ps = 0u;
+        else {
+            mc_buf_puts(resp, cap, &pos, "Err - on/off or 1/0");
+            return pos;
+        }
+        cp->prefs_dirty = 1u;
+        void (*set_ps)(u32, u32) = (void (*)(u32, u32))mc_weak_ptr((void *)mc_wifi_rt_set_ps);
+        if (set_ps) set_ps(g_rptr_wifi_ps, node ? node->uptime_ms : 0u);
+        mc_buf_puts(resp, cap, &pos, g_rptr_wifi_ps ? "OK - wifi.ps on" : "OK - wifi.ps off");
         return pos;
     }
     if (mc_str_eq(cmd, len, "get wifi.status")) {

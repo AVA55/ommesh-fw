@@ -35,6 +35,8 @@ extern u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms);
 extern u32 mc_ui_render_surface(void *ui, void *node, u32 now_ms, u8 *buf, u32 mode);
 extern u32 mc_ui_render_last_band(u32 mode, u32 y0, u32 y1, u8 *buf);
 extern u32 mc_ui_handle_screen_bin(const void *node, const u8 *in, u32 n, u8 *out, u32 cap);
+extern void mc_ui_apply_screen_prefs(void *ui, u16 timeout_s, u8 home_page, u32 now_ms);
+extern void mc_ui_wake_to_home(void *ui, u32 now_ms);
 extern void mc_ui_msg_next(void);
 extern char *ui_fmt_msg_ts_ex(char *p, const void *node, u32 msg_ts, u32 compact);
 
@@ -262,23 +264,23 @@ int test_main(void) {
     t_pass("xtensa_native_screen_geometry");
 #endif
 
-    /* 7. Screen Auto 60s Timeout + Wake Without Advancing Page + Timed Manual Mode */
+    /* 7. Screen Auto 15s Timeout (#86) + Favorite Home Screen (#56) + Timed Manual Mode */
     reset_all();
     ui_set_mode(t_ui, 0); /* UI_MODE_AUTO */
     ui_set_page(t_ui, 0);
-    ui_set_lit_until(t_ui, 60000);
+    ui_set_lit_until(t_ui, 15000);
     ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
 
     CHECK(ui_call_render(t_ui, t_node, 0, t_fb1) != 0, "auto_lit_at_0");
-    CHECK(ui_call_render(t_ui, t_node, 59999, t_fb1) != 0, "auto_lit_at_59999");
-    CHECK_EQ(ui_call_render(t_ui, t_node, 60000, t_fb1), 0, "auto_dark_at_60000");
+    CHECK(ui_call_render(t_ui, t_node, 14999, t_fb1) != 0, "auto_lit_at_14999");
+    CHECK_EQ(ui_call_render(t_ui, t_node, 15000, t_fb1), 0, "auto_dark_at_15000");
 
-    /* First click on dark screen wakes for 60s WITHOUT advancing page_idx */
+    /* First click on dark screen wakes for 15s WITHOUT advancing page_idx */
     ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 70000);
     CHECK_EQ(ui_get_page(t_ui), 0u, "auto_wake_keeps_page");
     CHECK(ui_call_render(t_ui, t_node, 70000, t_fb1) != 0, "auto_lit_after_wake");
-    CHECK(ui_call_render(t_ui, t_node, 129999, t_fb1) != 0, "auto_lit_before_re_expire");
-    CHECK_EQ(ui_call_render(t_ui, t_node, 130000, t_fb1), 0, "auto_dark_at_130000");
+    CHECK(ui_call_render(t_ui, t_node, 84999, t_fb1) != 0, "auto_lit_before_re_expire");
+    CHECK_EQ(ui_call_render(t_ui, t_node, 85000, t_fb1), 0, "auto_dark_at_85000");
 
     /* Wake again, then click while lit -> advances page_idx to 1 */
     ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 140000);
@@ -286,7 +288,33 @@ int test_main(void) {
     ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 140500);
     CHECK_EQ(ui_get_page(t_ui), 1u, "auto_click_while_lit_advances");
 
-    /* Timed MANUAL mode: initially dark (manual_off=1), wakes for 60s on click, then dark */
+    /* Custom timeout (10s) + favorite screen (#56: page 3 Radio) */
+    mc_ui_apply_screen_prefs(t_ui, 10u, 3u, 140500);
+    CHECK_EQ(ui_get_page(t_ui), 3u, "fav_home_applied_immediately");
+    /* Navigate away to page 5 while lit, then let 10s timeout expire */
+    ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 141000);
+    ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 141500);
+    CHECK_EQ(ui_get_page(t_ui), 5u, "fav_navigated_to_page5");
+    CHECK(ui_call_render(t_ui, t_node, 151499, t_fb1) != 0, "custom_10s_lit_at_151499");
+    CHECK_EQ(ui_call_render(t_ui, t_node, 151500, t_fb1), 0, "custom_10s_dark_at_151500");
+    /* Waking dark screen via USER button jumps straight to favorite page 3! */
+    ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 160000);
+    CHECK_EQ(ui_get_page(t_ui), 3u, "fav_wake_jumps_to_favorite_page3");
+    CHECK(ui_call_render(t_ui, t_node, 169999, t_fb1) != 0, "fav_custom_10s_re_lit");
+    CHECK_EQ(ui_call_render(t_ui, t_node, 170000, t_fb1), 0, "fav_custom_10s_re_dark");
+    /* Direct wake_to_home helper (used by app_poll_button) also opens favorite page 3 */
+    ui_set_page(t_ui, 6u);
+    mc_ui_wake_to_home(t_ui, 180000);
+    CHECK_EQ(ui_get_page(t_ui), 3u, "fav_wake_to_home_page3");
+    /* Idle return after 60s in indefinite MANUAL mode also returns to favorite page 3 */
+    ui_set_mode(t_ui, 1);
+    ui_set_lit_until(t_ui, 0);
+    ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 180500);
+    CHECK_EQ(ui_get_page(t_ui), 4u, "fav_manual_next_to_page4");
+    CHECK(ui_call_render(t_ui, t_node, 240500, t_fb1) != 0, "fav_idle_return_renders");
+    CHECK_EQ(ui_get_page(t_ui), 3u, "fav_idle_return_restores_favorite_page3");
+
+    /* Timed MANUAL mode: initially dark (manual_off=1), wakes for 15s on click, then dark */
     reset_all();
     ui_set_mode(t_ui, 1); /* UI_MODE_MANUAL */
     ui_set_manual_off(t_ui, 1);
@@ -298,9 +326,9 @@ int test_main(void) {
     ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 2000);
     CHECK_EQ(ui_get_page(t_ui), 0u, "manual_wake_keeps_page");
     CHECK(ui_call_render(t_ui, t_node, 2000, t_fb1) != 0, "manual_lit_at_2000");
-    CHECK(ui_call_render(t_ui, t_node, 61999, t_fb1) != 0, "manual_lit_at_61999");
-    CHECK_EQ(ui_call_render(t_ui, t_node, 62000, t_fb1), 0, "manual_dark_at_62000");
-    t_pass("ui_auto_60s_timeout_and_manual_wake");
+    CHECK(ui_call_render(t_ui, t_node, 16999, t_fb1) != 0, "manual_lit_at_16999");
+    CHECK_EQ(ui_call_render(t_ui, t_node, 17000, t_fb1), 0, "manual_dark_at_17000");
+    t_pass("ui_auto_15s_timeout_favorite_home_and_manual_wake");
 
     /* 8. Companion OTA Check States (OTA_CHK_*) + Advert Feedback across all 5 Surfaces */
     reset_all();
@@ -547,13 +575,13 @@ int test_main(void) {
     ui_set_mode(t_ui, 0); /* AUTO */
     ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
     ui_set_page(t_ui, 2);
-    /* Arm lit_until at 0xFFFFFF00 + 60000 = 59744 via button wake */
+    /* Arm lit_until at 0xFFFFFF00 + 15000 = 14744 via button wake */
     ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 0xFFFFFF00u);
     CHECK(ui_call_render(t_ui, t_node, 0xFFFFFF00u, t_fb1) != 0, "wrap_lit_at_start");
     CHECK(ui_call_render(t_ui, t_node, 0xFFFFFFFFu, t_fb1) != 0, "wrap_lit_before_zero");
     CHECK(ui_call_render(t_ui, t_node, 0u, t_fb1) != 0, "wrap_lit_at_zero");
-    CHECK(ui_call_render(t_ui, t_node, 59743u, t_fb1) != 0, "wrap_lit_1ms_before_expiry");
-    CHECK_EQ(ui_call_render(t_ui, t_node, 59744u, t_fb1), 0u, "wrap_dark_at_exact_expiry");
+    CHECK(ui_call_render(t_ui, t_node, 14743u, t_fb1) != 0, "wrap_lit_1ms_before_expiry");
+    CHECK_EQ(ui_call_render(t_ui, t_node, 14744u, t_fb1), 0u, "wrap_dark_at_exact_expiry");
     /* Indefinite MANUAL (E-Paper, lit_until=0) stays lit across wrap; idle home returns across wrap */
     ui_set_mode(t_ui, 1); /* MANUAL */
     ui_set_lit_until(t_ui, 0u);

@@ -99,6 +99,12 @@ static inline void ui_set_last_press(void *u, u32 v) { ((McUiState *)u)->last_pr
 static inline u8   ui_get_manoff(const void *u) { return ((const McUiState *)u)->manual_off; }
 static inline void ui_set_manoff(void *u, u8 v) { ((McUiState *)u)->manual_off = v; }
 static inline u8   ui_get_alert(const void *u) { return ((const McUiState *)u)->alert_code; }
+static inline u8   ui_get_home(const void *u) {
+    const McUiState *s = (const McUiState *)u;
+    u32 pcnt = s->page_count ? (u32)s->page_count
+                             : ((s->role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES);
+    return (s->home_page < pcnt) ? s->home_page : 0u;
+}
 
 void mc_ui_init(McUiState *ui, u8 role, u8 page_count) {
     if (!ui) return;
@@ -111,6 +117,28 @@ void mc_ui_init(McUiState *ui, u8 role, u8 page_count) {
 void mc_ui_wake(McUiState *ui, u32 now_ms) {
     if (!ui) return;
     ui->lit_until = ui_arm_deadline(now_ms, ui_get_timeout(ui));
+}
+
+void mc_ui_wake_to_home(McUiState *ui, u32 now_ms) {
+    if (!ui) return;
+    ui->page_idx  = ui_get_home(ui);
+    ui->lit_until = ui_arm_deadline(now_ms, ui_get_timeout(ui));
+}
+
+void mc_ui_apply_screen_prefs(McUiState *ui, u16 timeout_s, u8 home_page, u32 now_ms) {
+    if (!ui) return;
+    u32 ms = (timeout_s >= 5u && timeout_s <= 300u) ? ((u32)timeout_s * 1000u) : UI_DEFAULT_TIMEOUT_MS;
+    ui->timeout_ms = ms;
+    u32 pcnt = ui->page_count ? (u32)ui->page_count
+                              : ((ui->role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES);
+    u8 hp = (home_page < pcnt) ? home_page : 0u;
+    if (ui->home_page != hp) {
+        ui->home_page = hp;
+        ui->page_idx  = hp;
+    }
+    if (now_ms != 0u && ui->mode == UI_MODE_AUTO && mc_ui_is_screen_lit(ui, now_ms)) {
+        ui->lit_until = ui_arm_deadline(now_ms, ms);
+    }
 }
 
 void mc_ui_apply_screen_mode(McUiState *ui, u8 sm, u32 is_epd, u32 now_ms) {
@@ -227,7 +255,10 @@ u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms) {
             ui_set_waking(ui, 0);
             return 0;
         }
-        if (ui_auto_expired(now_ms, prev_lit)) return 0;
+        if (ui_auto_expired(now_ms, prev_lit)) {
+            ui_set_page(ui, ui_get_home(ui));
+            return 0;
+        }
     } else {
         u8 manoff = ui_get_manoff(ui);
         u32 prev_lit = ui_get_lit(ui);
@@ -235,6 +266,7 @@ u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms) {
             ui_set_manoff(ui, 0);
             ui_set_lit(ui, ui_arm_deadline(now_ms, timeout));
             if (manoff || ui_get_waking(ui) || ui_manual_expired(now_ms, prev_lit)) {
+                if (!ui_get_waking(ui)) ui_set_page(ui, ui_get_home(ui));
                 ui_set_waking(ui, 0);
                 return 0;
             }
@@ -1296,14 +1328,15 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
         }
     }
 
-    /* Idle return to home after 60s (unsigned wrap-safe; skipped for read-only snapshot) */
+    /* Idle return to favorite/home screen after 60s (unsigned wrap-safe; skipped for read-only snapshot) */
     u32 page = ui_get_page(ui);
-    if (!read_only && ota_state == OTA_UI_IDLE && ui_get_alert(ui) != 0xFEu && page != 0u) {
+    u8 home_pg = ui_get_home(ui);
+    if (!read_only && ota_state == OTA_UI_IDLE && ui_get_alert(ui) != 0xFEu && page != (u32)home_pg) {
         u32 lp = ui_get_last_press(ui);
         u32 elapsed = now_ms - lp;
         if (elapsed >= UI_HOME_AFTER_MS && elapsed < 0x80000000u) {
-            page = 0;
-            ui_set_page(ui, 0);
+            page = home_pg;
+            ui_set_page(ui, home_pg);
         }
     }
 

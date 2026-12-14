@@ -64,6 +64,8 @@ void mc_cli_prefs_ensure_init(void) {
     g_cli_prefs.mqtt_status_cfg       = 1u;
     g_cli_prefs.mqtt_packets          = 1u;
     g_cli_prefs.mqtt_tx               = 1u;
+    g_cli_prefs.screen_timeout_s      = UI_SCREEN_TIMEOUT_DEFAULT_S;
+    g_cli_prefs.screen_home           = 0u;
 #if !defined(ROLE_COMPANION) && MC_HAS_WIFI
     if (g_rptr_mqtt_iata[0] == 0u) {
         memcpy(g_rptr_mqtt_iata, "UNSET", 6u);
@@ -81,6 +83,55 @@ bool mc_cli_is_valid_name(const u8 *s, u32 len) {
         }
     }
     return true;
+}
+
+const char *mc_cli_screen_home_name(u8 page, u32 is_comp) {
+    if (is_comp) {
+        switch (page) {
+            case 0u: return "home";
+            case 1u: return "msgs";
+            case 2u: return "nodes";
+            case 3u: return "radio";
+            case 4u: return "gps";
+            case 5u: return "ota";
+            case 6u: return "advert";
+            default: return "home";
+        }
+    }
+    switch (page) {
+        case 0u: return "home";
+        case 1u: return "nodes";
+        case 2u: return "stats";
+        case 3u: return "radio";
+        case 4u: return "power";
+        default: return "home";
+    }
+}
+
+bool mc_cli_parse_screen_home(const u8 *s, u32 len, u32 is_comp, u8 *out_page) {
+    if (!s || len == 0u || !out_page) return false;
+    u32 max_p = is_comp ? 6u : 4u;
+    u32 v = 0u;
+    if (mc_cli_parse_u32(s, len, &v)) {
+        if (v > max_p) return false;
+        *out_page = (u8)v;
+        return true;
+    }
+    if (mc_str_eq(s, len, "home")) { *out_page = 0u; return true; }
+    if (is_comp) {
+        if (mc_str_eq(s, len, "msgs") || mc_str_eq(s, len, "messages")) { *out_page = 1u; return true; }
+        if (mc_str_eq(s, len, "nodes"))  { *out_page = 2u; return true; }
+        if (mc_str_eq(s, len, "radio"))  { *out_page = 3u; return true; }
+        if (mc_str_eq(s, len, "gps"))    { *out_page = 4u; return true; }
+        if (mc_str_eq(s, len, "ota"))    { *out_page = 5u; return true; }
+        if (mc_str_eq(s, len, "advert")) { *out_page = 6u; return true; }
+    } else {
+        if (mc_str_eq(s, len, "nodes"))  { *out_page = 1u; return true; }
+        if (mc_str_eq(s, len, "stats"))  { *out_page = 2u; return true; }
+        if (mc_str_eq(s, len, "radio"))  { *out_page = 3u; return true; }
+        if (mc_str_eq(s, len, "power") || mc_str_eq(s, len, "sys")) { *out_page = 4u; return true; }
+    }
+    return false;
 }
 
 static void put_2dig(u8 *out, u32 cap, u32 *pos, u32 v) {

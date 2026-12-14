@@ -689,7 +689,51 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         return pos;
     }
 
-    /* 22. get/set screen */
+    /* 22. get/set screen, screen.timeout, screen.home */
+    if (mc_str_eq(cmd, cmd_len, "get screen.timeout")) {
+        mc_cli_prefs_ensure_init();
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos,
+                       g_cli_prefs.screen_timeout_s ? g_cli_prefs.screen_timeout_s : UI_SCREEN_TIMEOUT_DEFAULT_S);
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "set screen.timeout ")) != 0u) {
+        mc_cli_prefs_ensure_init();
+        u32 sec = 0u;
+        if (mc_cli_parse_u32(cmd + pfx, cmd_len - pfx, &sec) &&
+            sec >= UI_SCREEN_TIMEOUT_MIN_S && sec <= UI_SCREEN_TIMEOUT_MAX_S) {
+            g_cli_prefs.screen_timeout_s = (u16)sec;
+            g_cli_prefs.prefs_dirty      = 1u;
+            g_rptr_screen_dirty          = 1u;
+            mc_buf_puts(resp, cap, &pos, "OK");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "Err - 5..300");
+        }
+        return pos;
+    }
+    if (mc_str_eq(cmd, cmd_len, "get screen.home")) {
+        mc_cli_prefs_ensure_init();
+        u8 hp = (g_cli_prefs.screen_home <= 4u) ? g_cli_prefs.screen_home : 0u;
+        mc_buf_puts(resp, cap, &pos, "> ");
+        mc_buf_put_u32(resp, cap, &pos, hp);
+        mc_buf_puts(resp, cap, &pos, " (");
+        mc_buf_puts(resp, cap, &pos, mc_cli_screen_home_name(hp, 0u));
+        mc_buf_putc(resp, cap, &pos, ')');
+        return pos;
+    }
+    if ((pfx = mc_str_starts(cmd, cmd_len, "set screen.home ")) != 0u) {
+        mc_cli_prefs_ensure_init();
+        u8 hp = 0u;
+        if (mc_cli_parse_screen_home(cmd + pfx, cmd_len - pfx, 0u, &hp)) {
+            g_cli_prefs.screen_home = hp;
+            g_cli_prefs.prefs_dirty = 1u;
+            g_rptr_screen_dirty     = 1u;
+            mc_buf_puts(resp, cap, &pos, "OK");
+        } else {
+            mc_buf_puts(resp, cap, &pos, "Err - 0..4 or home|nodes|stats|radio|power");
+        }
+        return pos;
+    }
     if (mc_str_eq(cmd, cmd_len, "get screen")) {
         mc_buf_puts(resp, cap, &pos, "> ");
         mc_buf_puts(resp, cap, &pos,

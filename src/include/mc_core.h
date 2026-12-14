@@ -383,6 +383,7 @@ extern u8  g_rptr_ota_owners[128];
 extern u8  g_rptr_wifi_ssid[36];
 extern u8  g_rptr_wifi_pwd[68];
 extern u32 g_rptr_wifi_en;
+extern u32 g_rptr_wifi_ps;
 extern u32 g_rptr_ble_en;
 extern u8  g_rptr_mqtt_iata[16];
 extern u32 g_rptr_mqtt_brokers;
@@ -516,6 +517,8 @@ typedef struct {
     u8 comp_local_2m, comp_flood_h;
     u8 comp_advert_rearm; /* volatile bit mask; not serialized */
     u8 ble_apply_req;     /* volatile: 0=none, 1=start BLE, 2=stop BLE; not serialized */
+    u16 screen_timeout_s; /* auto-off screen timeout in seconds (5..300, default 15) */
+    u8  screen_home;      /* favorite/home screen page index (0..pages-1, default 0) */
 } CliPrefs;
 
 #define MC_COMP_ADV_LOCAL 1u
@@ -531,6 +534,11 @@ bool mc_cli_parse_u32(const u8 *s, u32 len, u32 *out);
 bool mc_cli_parse_i32(const u8 *s, u32 len, i32 *out);
 bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out);
 void mc_cli_put_fixed(u8 *out, u32 cap, u32 *pos, u32 val, u32 scale, u32 min_dec);
+bool mc_cli_parse_screen_home(const u8 *s, u32 len, u32 is_comp, u8 *out_page);
+const char *mc_cli_screen_home_name(u8 page, u32 is_comp);
+#define UI_SCREEN_TIMEOUT_DEFAULT_S 15u
+#define UI_SCREEN_TIMEOUT_MIN_S     5u
+#define UI_SCREEN_TIMEOUT_MAX_S     300u
 #define BATT_CUTOFF_DEFAULT_MV  3000u
 #define BATT_CUTOFF_MIN_MV      2700u
 #define BATT_CUTOFF_MAX_MV      3400u

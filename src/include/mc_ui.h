@@ -8,7 +8,7 @@
 #include "mc_core.h"
 
 /* UI constants not in mc_consts.h */
-#define UI_DEFAULT_TIMEOUT_MS   60000u
+#define UI_DEFAULT_TIMEOUT_MS   15000u
 
 #define UI_INTENT_NONE          0u
 #define UI_INTENT_NEXT          1u
@@ -38,7 +38,7 @@ typedef struct {
     u8  manual_off;   /* +32: MANUAL screen explicitly turned off */
     u8  unread;       /* +33: unread message badge count */
     u8  alert_code;   /* +34: active alert overlay code (0xFE = OTA status) */
-    u8  _pad;         /* +35 */
+    u8  home_page;    /* +35: favorite/home screen page index (0..page_count-1) */
     u32 last_action;  /* +36: last dispatched action code */
 } McUiState;
 _Static_assert(sizeof(McUiState) == 40u, "McUiState size");
@@ -46,7 +46,9 @@ _Static_assert(sizeof(McUiState) == 40u, "McUiState size");
 /* UI engine core (ui_engine.c) */
 void mc_ui_init(McUiState *ui, u8 role, u8 page_count);
 void mc_ui_apply_screen_mode(McUiState *ui, u8 sm, u32 is_epd, u32 now_ms);
+void mc_ui_apply_screen_prefs(McUiState *ui, u16 timeout_s, u8 home_page, u32 now_ms);
 void mc_ui_wake(McUiState *ui, u32 now_ms);
+void mc_ui_wake_to_home(McUiState *ui, u32 now_ms);
 u32  mc_ui_is_screen_lit(const McUiState *ui, u32 now_ms);
 u32  mc_ui_btn_busy(const McUiState *ui);
 u32  mc_ui_btn_event(void *ui, u32 down, u32 now_ms);

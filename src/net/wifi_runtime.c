@@ -29,6 +29,8 @@ extern u32  mc_timesync_verify_token(const u8 *tok85, const u8 *server_pub32,
                                      const u8 *expected_nonce8_or_null, u64 *out_unix_ms) __attribute__((weak));
 
 extern NodeState g_node_state        __attribute__((weak));
+extern u32       g_rptr_wifi_ps      __attribute__((weak));
+extern CliPrefs  g_cli_prefs         __attribute__((weak));
 #if !defined(ROLE_COMPANION)
 extern u8        g_rptr_mqtt_iata[]  __attribute__((weak));
 extern u32       g_rptr_mqtt_brokers __attribute__((weak));
@@ -335,6 +337,15 @@ void mc_wifi_rt_wake_now(void) {
     if (g_wifi_ps_asleep) wrt_ps_wake(0u, 0u);
 }
 
+void mc_wifi_rt_set_ps(u32 en, u32 now_ms) {
+    g_wifi_ps_en = en ? 1u : 0u;
+    if (!g_wifi_ps_en) {
+        wrt_ps_wake(now_ms, 0u);
+    } else {
+        g_wifi_ps_ms = now_ms;
+    }
+}
+
 u32 mc_wifi_rt_is_awake(void) {
     return (g_wifi_active != 0u && g_wifi_ps_asleep == 0u) ? 1u : 0u;
 }
@@ -420,7 +431,8 @@ i32 mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_le
     u32 plen = mc_wifi_build_mgmt(&g_wifi_mac, WLAN_SUB_PROBE_REQ, g_wifi_tx802);
     wrt_tx_raw(g_wifi_tx802, plen);
 
-    wrt_reset_session_vars(1u);
+    const u32 *ps_cfg = (const u32 *)mc_weak_ptr(&g_rptr_wifi_ps);
+    wrt_reset_session_vars(ps_cfg ? (*ps_cfg ? 1u : 0u) : 1u);
     g_wifi_cli_stopped = 0u;
     g_wifi_init_err = 0;
     g_wifi_active = 1u;
@@ -2913,17 +2925,17 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
         return (u32)(wcli_cp(p, "OK WIFI OFF", 11u) - out);
     }
 
-    /* 4a. "wifi ps 0|1" */
+    /* 4a. "wifi ps 0|1" (persists in repeater/companion prefs, #71) */
     if (wcli_pfx(cmd, cmd_len, "wifi ps ", 8u)) {
         if (cmd_len < 9u) return (u32)(wcli_cp(p, "ERR wifi", 8u) - out);
-        if (cmd[8] == (u8)'0') {
-            g_wifi_ps_en = 0u;
-            wrt_ps_wake(now_ms, 0u);
-            return (u32)(wcli_cp(p, "OK WIFI PS OFF", 14u) - out);
-        }
-        g_wifi_ps_en = 1u;
-        g_wifi_ps_ms = now_ms;
-        return (u32)(wcli_cp(p, "OK WIFI PS ON", 13u) - out);
+        u32 en = (cmd[8] == (u8)'0') ? 0u : 1u;
+        mc_wifi_rt_set_ps(en, now_ms);
+        u32 *ps_cfg = (u32 *)mc_weak_ptr(&g_rptr_wifi_ps);
+        if (ps_cfg) *ps_cfg = en;
+        CliPrefs *cp = (CliPrefs *)mc_weak_ptr(&g_cli_prefs);
+        if (cp) cp->prefs_dirty = 1u;
+        return en ? (u32)(wcli_cp(p, "OK WIFI PS ON", 13u) - out)
+                  : (u32)(wcli_cp(p, "OK WIFI PS OFF", 14u) - out);
     }
 
     /* 4b. "fw tcp" (open local TCP OTA :5000 for 15 min) */
@@ -2996,6 +3008,7 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
         p = wcli_cp(p, " mct=", 5u); p = wcli_u32(p, g_mqtt_brk[MQTT_IDX_MESHCORETEL].st);
         p = wcli_cp(p, " pub=", 5u); p = wcli_u32(p, g_wifi_mqtt_pub_cnt);
 #endif
+        p = wcli_cp(p, " ps=", 4u);  p = wcli_u32(p, g_wifi_ps_en ? 1u : 0u);
 #if defined(ARCH_XTENSA)
         p = wcli_cp(p, " slp=", 5u); p = wcli_u32(p, g_wifi_ps_cnt);
 #endif

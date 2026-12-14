@@ -291,6 +291,7 @@ u32  mc_wifi_rt_pick_sntp_ip(u32 attempt);
 void mc_wifi_rt_set_node(void *node);
 u32  mc_wifi_rt_is_awake(void);
 void mc_wifi_rt_wake_now(void);
+void mc_wifi_rt_set_ps(u32 en, u32 now_ms);
 i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta);
 void mc_wifi_rt_mqtt_request_status(void);
 void mc_wifi_rt_set_noise_floor(i32 nf);

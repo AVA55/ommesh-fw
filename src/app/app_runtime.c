@@ -135,6 +135,7 @@ void app_rt_refresh_ui(u32 now_ms) {
     u8 sm = role_get_screen_mode(&dirty);
     if (dirty != 0u) {
         u32 is_epd = (g_board_desc.disp_type >= DISP_TYPE_SSD1681) ? 1u : 0u;
+        mc_ui_apply_screen_prefs(&g_ui_st, g_cli_prefs.screen_timeout_s, g_cli_prefs.screen_home, now_ms);
         mc_ui_apply_screen_mode(&g_ui_st, sm, is_epd, now_ms);
     }
     role_on_ui_render_pre(now_ms);
@@ -547,6 +548,8 @@ static void app_rt_boot(void) {
 #if MC_HAS_DISPLAY
     mc_ui_init(&g_ui_st, APP_IS_REPEATER ? g_node_state.role : MC_ADV_TYPE_CHAT,
                APP_IS_REPEATER ? UI_RPTR_PAGES : UI_COMP_PAGES);
+    mc_ui_apply_screen_prefs(&g_ui_st, g_cli_prefs.screen_timeout_s, g_cli_prefs.screen_home, 0u);
+    g_ui_st.page_idx = g_ui_st.home_page;
 #endif
     app_plat_fwstore_mount();
 #if MC_HAS_WIFI

@@ -26,6 +26,7 @@ u8  g_rptr_ota_owners[128];
 u8  g_rptr_wifi_ssid[36];
 u8  g_rptr_wifi_pwd[68];
 u32 g_rptr_wifi_en;
+u32 g_rptr_wifi_ps = 1u;
 u32 g_rptr_ble_en;
 u8  g_rptr_mqtt_iata[16];
 u32 g_rptr_mqtt_brokers;
@@ -195,6 +196,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
     mc_cli_prefs_ensure_init();
     CliPrefs *cp = &g_cli_prefs;
     g_rptr_wifi_en      = 1u;
+    g_rptr_wifi_ps      = 1u;
 #if !MC_HAS_SW_BLE && defined(ROLE_REPEATER)
     g_rptr_ble_en       = 1u;
 #else
@@ -413,6 +415,8 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 mc_rs_copy_wifi(g_rptr_wifi_pwd, 64u, (const u8 *)v, rs);
             } else if ((v = match_pfx(cur, "wifi_enabled=")) != NULL) {
                 g_rptr_wifi_en = parse_scaled(v, 1u);
+            } else if ((v = match_pfx(cur, "wifi_ps=")) != NULL) {
+                g_rptr_wifi_ps = parse_scaled(v, 1u) ? 1u : 0u;
             } else if ((v = match_pfx(cur, "ble_enabled=")) != NULL) {
                 g_rptr_ble_en = parse_scaled(v, 1u) ? 1u : 0u;
             } else if ((v = match_pfx(cur, "mqtt_iata=")) != NULL) {
@@ -466,6 +470,18 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 if (sm > 2u) sm = 0u;
                 g_rptr_screen_mode  = (u8)sm;
                 g_rptr_screen_dirty = 1u;
+            } else if ((v = match_pfx(cur, "screen_timeout=")) != NULL) {
+                u32 sec = parse_scaled(v, 1u);
+                if (sec >= UI_SCREEN_TIMEOUT_MIN_S && sec <= UI_SCREEN_TIMEOUT_MAX_S) {
+                    cp->screen_timeout_s = (u16)sec;
+                    g_rptr_screen_dirty  = 1u;
+                }
+            } else if ((v = match_pfx(cur, "screen_home=")) != NULL) {
+                u32 hp = parse_scaled(v, 1u);
+                if (hp <= 4u) {
+                    cp->screen_home     = (u8)hp;
+                    g_rptr_screen_dirty = 1u;
+                }
             } else if ((v = match_pfx(cur, "lat=")) != NULL) {
                 bool neg = (*v == '-');
                 if (neg) v++;
@@ -722,6 +738,9 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     kv_u32(scratch_4k, cap, &pos, "gps_interval", cp->gps_interval_h);
     kv_u32(scratch_4k, cap, &pos, "led", (node->flags & NODE_FLAG_LED_OFF) ? 0u : 1u);
     kv_u32(scratch_4k, cap, &pos, "screen", g_rptr_screen_mode);
+    kv_u32(scratch_4k, cap, &pos, "screen_timeout",
+           cp->screen_timeout_s ? cp->screen_timeout_s : UI_SCREEN_TIMEOUT_DEFAULT_S);
+    kv_u32(scratch_4k, cap, &pos, "screen_home", cp->screen_home);
     kv_udeg(scratch_4k, cap, &pos, "lat", node->lat_udeg);
     kv_udeg(scratch_4k, cap, &pos, "lon", node->lon_udeg);
     kv_fixed(scratch_4k, cap, &pos, "adc_mult", node->adc_mult_x1000, 1000u);
@@ -742,6 +761,7 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     kv_str(scratch_4k, cap, &pos, "wifi_ssid", (const char *)g_rptr_wifi_ssid);
     kv_str(scratch_4k, cap, &pos, "wifi_pwd", (const char *)g_rptr_wifi_pwd);
     kv_u32(scratch_4k, cap, &pos, "wifi_enabled", g_rptr_wifi_en);
+    kv_u32(scratch_4k, cap, &pos, "wifi_ps", g_rptr_wifi_ps ? 1u : 0u);
     kv_u32(scratch_4k, cap, &pos, "ble_enabled", g_rptr_ble_en ? 1u : 0u);
     kv_str(scratch_4k, cap, &pos, "mqtt_iata", (const char *)g_rptr_mqtt_iata);
     kv_u32(scratch_4k, cap, &pos, "mqtt_brokers", g_rptr_mqtt_brokers);

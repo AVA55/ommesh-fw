@@ -1550,7 +1550,7 @@ i32 app_poll_button(McUiState *ui, u32 now_ms) {
     if (down && !was_down && ui->mode != UI_MODE_OFF && !mc_ui_is_screen_lit(ui, now_ms)) {
         ui->waking     = 1u;
         ui->manual_off = 0u;
-        mc_ui_wake(ui, now_ms);
+        mc_ui_wake_to_home(ui, now_ms);
         return -1;
     }
     return 0;

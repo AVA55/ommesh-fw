@@ -3998,6 +3998,99 @@ static void test_sec23_issues_33_35(void) {
         expect_cond("#35: disabling wifi.enabled stops pending retries",
                     r6 == 0u && g_t23_wifi_init_calls == calls_before_off, "wifi_off_stops_retry");
 
+        /* Issue #71: Persist repeater Wi-Fi power-save (`wifi ps 0|1` & `get/set wifi.ps`),
+         * survive STA restart & reboot, show `ps=0|1` in `wifi status`, and default to ON
+         * when loading legacy prefs without `wifi_ps=`. */
+        {
+            extern u32 g_rptr_wifi_ps;
+            memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+            static const char k_old_cfg[] = "name=OldR\nwifi_ssid=LegacyNet\nwifi_enabled=1\n";
+            expect_cond("#71: seed legacy prefs without wifi_ps",
+                        mc_storage_save_pair_safe(&k_con_fl, 0x2000u, 0x3000u,
+                                                  (const u8 *)k_old_cfg, (u32)strlen(k_old_cfg)) == 1u, "seed");
+            g_rptr_wifi_ps = 0u; /* dirty RAM before load */
+            mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch);
+            n = rptr_cmd("get wifi.ps");
+            expect_eq("#71: legacy config defaults wifi.ps -> on", t_resp, n, "> on");
+            n = rptr_cmd("get wifi.ssid");
+            expect_eq("#71: legacy config preserves wifi.ssid", t_resp, n, "> LegacyNet");
+
+            /* Disable via `set wifi.ps off` -> persists across reboot & STA restart */
+            n = rptr_cmd("set wifi.ps off");
+            expect_eq("#71: set wifi.ps off", t_resp, n, "OK - wifi.ps off");
+            expect_cond("#71: save prefs with wifi_ps=0",
+                        mc_repeater_save_prefs(t_node_r, &k_con_fl, 0u, g_con_scratch) == 1u, "save0");
+            g_rptr_wifi_ps = 1u; /* simulate reboot */
+            mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch);
+            n = rptr_cmd("get wifi.ps");
+            expect_eq("#71: wifi.ps stays off after reboot", t_resp, n, "> off");
+#if !defined(ARCH_ARM)
+            g_t23_wifi_init_fail_left = 0u;
+            mc_wifi_rt_start_sta((const u8 *)"LegacyNet", 9u, (const u8 *)"", 0u);
+            wn = mc_wifi_rt_cli((const u8 *)"wifi status", 11u, 3000u, wout, sizeof(wout));
+            expect_cond("#71: wifi status reports ps=0 after STA restart",
+                        t_strfind((const char *)wout, wn, " ps=0") >= 0, "ps0_sta");
+            /* Re-enable via `wifi ps 1` CLI -> persists across reboot & STA restart */
+            wn = mc_wifi_rt_cli((const u8 *)"wifi ps 1", 9u, 3100u, wout, sizeof(wout));
+            expect_eq("#71: wifi ps 1 ok", wout, wn, "OK WIFI PS ON");
+            expect_cond("#71: save prefs with wifi_ps=1",
+                        mc_repeater_save_prefs(t_node_r, &k_con_fl, 0u, g_con_scratch) == 1u, "save1");
+            g_rptr_wifi_ps = 0u;
+            mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch);
+            mc_wifi_rt_start_sta((const u8 *)"LegacyNet", 9u, (const u8 *)"", 0u);
+            wn = mc_wifi_rt_cli((const u8 *)"wifi status", 11u, 3200u, wout, sizeof(wout));
+            expect_cond("#71: wifi status reports ps=1 after reboot + STA restart",
+                        t_strfind((const char *)wout, wn, " ps=1") >= 0, "ps1_sta");
+#endif
+        }
+
+        /* Issues #86 & #56: Screen auto-timeout (default 15s, 5..300s) & favorite home screen CLI + flash */
+        {
+            memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+            mc_cli_prefs_reset();
+            n = rptr_cmd("get screen.timeout");
+            expect_eq("#86: rptr default screen.timeout -> 15", t_resp, n, "> 15");
+            n = rptr_cmd("set screen.timeout 12");
+            expect_eq("#86: rptr set screen.timeout 12", t_resp, n, "OK");
+            n = rptr_cmd("set screen.timeout 2");
+            expect_pfx("#86: rptr rejects timeout < 5", t_resp, n, "Err");
+            n = rptr_cmd("get screen.home");
+            expect_eq("#56: rptr default screen.home -> 0 (home)", t_resp, n, "> 0 (home)");
+            n = rptr_cmd("set screen.home radio");
+            expect_eq("#56: rptr set screen.home radio", t_resp, n, "OK");
+            n = rptr_cmd("get screen.home");
+            expect_eq("#56: rptr get screen.home -> 3 (radio)", t_resp, n, "> 3 (radio)");
+            expect_cond("#86/#56: rptr save prefs",
+                        mc_repeater_save_prefs(t_node_r, &k_con_fl, 0u, g_con_scratch) == 1u, "rptr_save");
+            mc_cli_prefs_reset();
+            mc_repeater_load_mcrs_flash(t_node_r, &k_con_fl, 0u, g_con_scratch);
+            n = rptr_cmd("get screen.timeout");
+            expect_eq("#86: rptr screen.timeout persists across reboot", t_resp, n, "> 12");
+            n = rptr_cmd("get screen.home");
+            expect_eq("#56: rptr screen.home persists across reboot", t_resp, n, "> 3 (radio)");
+
+            /* Companion CLI + flash persistence */
+            memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+            mc_cli_prefs_reset();
+            n = comp_cmd("get screen.timeout");
+            expect_eq("#86: comp default screen.timeout -> 15", t_resp, n, "> 15");
+            n = comp_cmd("set screen.timeout 10");
+            expect_eq("#86: comp set screen.timeout 10", t_resp, n, "OK");
+            n = comp_cmd("set screen.home msgs");
+            expect_eq("#56: comp set screen.home msgs", t_resp, n, "OK");
+            n = comp_cmd("get screen.home");
+            expect_eq("#56: comp get screen.home -> 1 (msgs)", t_resp, n, "> 1 (msgs)");
+            expect_cond("#86/#56: comp save prefs",
+                        mc_companion_save_prefs(t_node_c, &k_con_fl, 0x2000u, g_con_scratch) == 1u, "comp_save");
+            mc_cli_prefs_reset();
+            mc_companion_load_prefs(t_node_c, &k_con_fl, 0x2000u, g_con_scratch);
+            n = comp_cmd("get screen.timeout");
+            expect_eq("#86: comp screen.timeout persists across reboot", t_resp, n, "> 10");
+            n = comp_cmd("get screen.home");
+            expect_eq("#56: comp screen.home persists across reboot", t_resp, n, "> 1 (msgs)");
+            mc_cli_prefs_reset();
+        }
+
         mc_wifi_rt_stop();
         g_t23_wifi_hal_en = 0u;
     }
