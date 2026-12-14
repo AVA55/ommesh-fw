@@ -3915,6 +3915,49 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "t20_k_rptr_att1");
     CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (MC_PT_ACK << 2) | MC_ROUTE_FLOOD, "t20_k_rptr_att1_flood");
 
+    /* A routed CLI command is not a plain DM/ACK. Exercise it across a relay. */
+    init_node(t_node_r, SEED_R, "CliRelay", MC_ADV_TYPE_REPEATER);
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    for (u32 mode = 0u; mode < 3u; mode++) {
+        /* Direct zero-hop, direct one-hop, and flood are separate controls. */
+        const u32 one_hop = (mode == 1u);
+        const u8 route = (mode == 2u) ? MC_ROUTE_FLOOD : MC_ROUTE_DIRECT;
+        memset(t_pkt1, 0, sizeof(t_pkt1));
+        t_pkt1[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | route);
+        t_pkt1[PKT_OFF_PAYLOAD] = t_node_b[NODE_OFF_PUB_KEY];
+        t_pkt1[PKT_OFF_PAYLOAD + 1u] = t_node_a[NODE_OFF_PUB_KEY];
+        if (one_hop) {
+            /* Use a two-byte hop to also cover the encoded hash width. */
+            t_pkt1[PKT_OFF_PATH_LEN] = 0x41u;
+            memcpy(t_pkt1 + PKT_OFF_PATH, t_node_r + NODE_OFF_PUB_KEY, 2u);
+        }
+        wr_le32(dm_plain, 1770020220u + mode);
+        dm_plain[4] = (u8)(MC_TXT_TYPE_CLI_COMMAND << 2);
+        memcpy(dm_plain + 5u, "ver", 4u);
+        enc_n = mc_encrypt_then_mac(secret_ab, t_pkt1 + PKT_OFF_PAYLOAD + 2u, dm_plain, 9u);
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
+
+        if (one_hop) {
+            CHECK_EQ(mc_mesh_route_rx(t_node_r, t_pkt1), ROUTE_FORWARD_DIRECT, "t20_cli_relay_forwards");
+            CHECK_EQ(t_pkt1[PKT_OFF_PATH_LEN], 0x40u, "t20_cli_relay_pops_hop");
+        }
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "t20_cli_command_handled");
+        CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t20_cli_no_plain_dm_ack");
+        CHECK_EQ(t_pkt3[PKT_OFF_HEADER], (MC_PT_TXT_MSG << 2) | route, "t20_cli_reply_route");
+        CHECK_EQ(t_pkt3[PKT_OFF_PATH_LEN], one_hop ? 0x40u : 0u, "t20_cli_reply_path");
+        u32 reply_len = rd_le16(t_pkt3 + PKT_OFF_PAYLOAD_LEN);
+        CHECK(reply_len >= 4u, "t20_cli_reply_present");
+        if (reply_len >= 4u) {
+            u8 reply_plain[160];
+            i32 reply_text_len = mc_mac_then_decrypt(secret_ab, reply_plain,
+                                                    t_pkt3 + PKT_OFF_PAYLOAD + 2u, reply_len - 2u);
+            CHECK(reply_text_len > 5, "t20_cli_reply_decrypts_with_text");
+            if (reply_text_len > 5) {
+                CHECK_EQ(reply_plain[4] >> 2u, MC_TXT_TYPE_CLI_DATA, "t20_cli_reply_type");
+            }
+        }
+    }
+
     /* --- 20l: Refined PR #2569 (10s path stickiness + 3x staggered flood ACK) --- */
     init_node(t_node_b, SEED_B, "Bob20", MC_ADV_TYPE_CHAT);
     wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770021000u);
