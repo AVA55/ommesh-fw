@@ -9,7 +9,7 @@ u8           g_comp_scope_name[32];
 u8           g_comp_scope_key[16];
 u8           g_comp_send_scope[16];
 u8           g_comp_send_unscoped;
-u8           g_comp_hash_mode;
+u8           g_comp_hash_mode = MC_DEFAULT_PATH_HASH_MODE;
 u32          g_comp_app_ver;
 u32          g_comp_ch_inited;
 u32          g_comp_channels_dirty;
@@ -314,7 +314,7 @@ u32 cmp_build_self_advert(NodeState *node, Packet *pkt, u32 flood, u32 automatic
         return 1u;
     }
     pkt->header = (u8)((MC_PT_ADVERT << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
-    pkt->path_len = 0u;
+    pkt->path_len = (u8)(g_comp_hash_mode << 6);
     return 1u; /* builder zeroes tc0/tc1 */
 }
 

@@ -351,6 +351,7 @@
 .equ NODE_FLAG_LED_OFF,           0x0008
 .equ NODE_FLAG_HASH_MODE_SHIFT,   4       /* bits 4..5: path.hash.mode (0=1B, 1=2B, 2=3B hop hash) */
 .equ NODE_FLAG_HASH_MODE_MASK,    0x0030
+.equ MC_DEFAULT_PATH_HASH_MODE,   1       /* default path.hash.mode: 1 = 2-byte hop hash */
 .equ NODE_FLAG_FLOOD_MAX_SET,     0x0040  /* max_hops explicitly configured (0 = block all flood) */
 .equ NODE_FLAG_FLOOD_UNSCOPED_SET, 0x0080 /* flood_max_unscoped explicitly configured (0 = block) */
 .equ NODE_FLAG_ADVERT,            0x0100

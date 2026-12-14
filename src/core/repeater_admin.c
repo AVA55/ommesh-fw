@@ -93,13 +93,19 @@ static bool pass_eq16(const u8 *a, const u8 *b) {
     return true;
 }
 
-static u8 direct_or_flood_route(const Packet *in_pkt, u8 *out_path_len) {
+static u8 node_flood_path_len(const NodeState *node) {
+    u32 hm = ((u32)node->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u;
+    if (hm > 2u) hm = MC_DEFAULT_PATH_HASH_MODE;
+    return (u8)(hm << 6);
+}
+
+static u8 direct_or_flood_route(const NodeState *node, const Packet *in_pkt, u8 *out_path_len) {
     u8 route = in_pkt->header & MC_PH_ROUTE_MASK;
     if (route >= MC_ROUTE_DIRECT && (in_pkt->path_len & MC_PATH_HASH_COUNT_MASK) == 0u) {
         *out_path_len = (u8)(in_pkt->path_len & 0xC0u);
         return MC_ROUTE_DIRECT;
     }
-    *out_path_len = 0u;
+    *out_path_len = node_flood_path_len(node);
     return MC_ROUTE_FLOOD;
 }
 
@@ -268,7 +274,7 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
         reply[7]  = resp_perm;
         reply[12] = 11u;
         u8 r_plen = 0u;
-        u8 r_route = direct_or_flood_route(pkt, &r_plen);
+        u8 r_route = direct_or_flood_route(node, pkt, &r_plen);
         send_encrypted_pkt(node, secret, pkt->payload[1],
                            (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | r_route),
                            reply, sizeof(reply), out_reply_pkt);
@@ -335,9 +341,9 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
         mc_sha256_update(sha_ctx, acl->pub32, 32u);
         mc_sha256_final(sha_ctx, digest);
 
-        u8 a_plen = 0u;
+        u8 a_plen = node_flood_path_len(node);
         /* PR #3260: flood ACK on retried DM (attempt > 0) to survive broken reverse paths */
-        u8 a_route = attempt_retry ? MC_ROUTE_FLOOD : direct_or_flood_route(pkt, &a_plen);
+        u8 a_route = attempt_retry ? MC_ROUTE_FLOOD : direct_or_flood_route(node, pkt, &a_plen);
         memset(out_ack_pkt, 0, PKT_OFF_PATH);
         out_ack_pkt->header      = (u8)((MC_PT_ACK << MC_PH_TYPE_SHIFT) | a_route);
         out_ack_pkt->path_len    = a_plen;
@@ -359,7 +365,7 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
             mc_wr_le32(&reply[0], rts);
             reply[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
             u8 r_plen = 0u;
-            u8 r_route = direct_or_flood_route(pkt, &r_plen);
+            u8 r_route = direct_or_flood_route(node, pkt, &r_plen);
             send_encrypted_pkt(node, secret, acl->pub32[0],
                                (u8)((MC_PT_TXT_MSG << MC_PH_TYPE_SHIFT) | r_route),
                                reply, 5u + rlen, out_reply_pkt);
@@ -667,13 +673,14 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
                 send_encrypted_pkt(node, secret, acl_slot->pub32[0],
                                    (u8)((MC_PT_PATH << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD),
                                    path_plain, 2u + pbytes + rlen, out_reply_pkt);
+                out_reply_pkt->path_len = node_flood_path_len(node);
                 return 1u;
             }
         }
     }
 
     u8 r_plen = 0u;
-    u8 r_route = direct_or_flood_route(pkt, &r_plen);
+    u8 r_route = direct_or_flood_route(node, pkt, &r_plen);
     send_encrypted_pkt(node, secret, acl_slot->pub32[0],
                        (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | r_route),
                        reply, rlen, out_reply_pkt);

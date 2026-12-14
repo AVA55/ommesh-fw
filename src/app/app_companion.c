@@ -1090,6 +1090,8 @@ void role_init_defaults(NodeState *n) {
     n->role              = MC_ADV_TYPE_CHAT;
     n->max_hops          = 64u;
     n->tx_delay_factor   = 10u;
+    n->flags             = (u16)((u16)MC_DEFAULT_PATH_HASH_MODE << NODE_FLAG_HASH_MODE_SHIFT);
+    g_comp_hash_mode     = MC_DEFAULT_PATH_HASH_MODE;
     g_rptr_wifi_en       = 1u;
     g_rptr_ble_en        = 1u;
 

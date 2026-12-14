@@ -264,6 +264,7 @@
 #define NODE_FLAG_LED_OFF                (0x0008)
 #define NODE_FLAG_HASH_MODE_SHIFT        (4)
 #define NODE_FLAG_HASH_MODE_MASK         (0x0030)
+#define MC_DEFAULT_PATH_HASH_MODE        (1)
 #define NODE_FLAG_FLOOD_MAX_SET          (0x0040)
 #define NODE_FLAG_FLOOD_UNSCOPED_SET     (0x0080)
 #define NODE_FLAG_ADVERT                 (0x0100)

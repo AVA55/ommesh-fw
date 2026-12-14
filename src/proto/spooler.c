@@ -1032,8 +1032,10 @@ static void spool_build_reply_pkt(NodeState *node, SpoolServer *srv,
     u8 out_plen  = 0u;
     if (in_is_flood && in_hops > 0u) {
         /* Reply FLOOD once so Companion also learns the forward [R1..Rn] route through standard repeaters */
+        u32 hm = ((u32)node->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u;
+        if (hm > 2u) hm = MC_DEFAULT_PATH_HASH_MODE;
         out_route = MC_ROUTE_FLOOD;
-        out_plen  = 0u;
+        out_plen  = (u8)(hm << 6);
     } else if (sess && sess->ret_path_valid) {
         out_route = MC_ROUTE_DIRECT;
         out_plen  = sess->ret_path_len;
@@ -1870,8 +1872,10 @@ static u32 build_encrypted_mcsp_tx(const McspClient *cli, NodeState *node,
     if (!mc_ed25519_key_exchange(node->prv_key, cli->peer_pub32, secret)) return 0u;
 
     memset(out_pkt, 0, PKT_OFF_PATH);
+    u32 hm = ((u32)node->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u;
+    if (hm > 2u) hm = MC_DEFAULT_PATH_HASH_MODE;
     u8 out_route = MC_ROUTE_FLOOD;
-    u8 out_plen  = 0u;
+    u8 out_plen  = (u8)(hm << 6);
     if (!force_flood && cli->peer_path_valid) {
         u32 hsz = (u32)(cli->peer_path_len >> 6) + 1u;
         u32 cnt = (u32)(cli->peer_path_len & MC_PATH_HASH_COUNT_MASK);

@@ -394,6 +394,8 @@ static u32 rep_build_device_info(u8 *dst82) {
     dst82[0] = RESP_CODE_DEVICE_INFO;
     dst82[1] = 14u;
     app_plat_rptr_device_info(dst82);
+    dst82[80] = (u8)(g_node_state.flags & 1u);
+    dst82[81] = (u8)((g_node_state.flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u);
     return 82u;
 }
 
@@ -889,7 +891,7 @@ void role_init_defaults(NodeState *n) {
     n->role              = MC_ADV_TYPE_REPEATER;
     n->max_hops          = RPTR_MAX_FLOOD_HOPS;
     n->tx_delay_factor   = 10u;
-    n->flags             = 1u;
+    n->flags             = (u16)(1u | ((u16)MC_DEFAULT_PATH_HASH_MODE << NODE_FLAG_HASH_MODE_SHIFT));
     app_rt_strlcpy(n->admin_pass, "password", sizeof(n->admin_pass));
     app_rt_strlcpy(n->node_name,
                    g_board_desc.name_ptr ? g_board_desc.name_ptr : "MeshCore-Rptr",

@@ -106,7 +106,8 @@ static void rptr_dispatch_frame(void) {
             if (clen > 19u) clen = 19u;
             memcpy(p + 60, ver_tmp + off, clen);
         }
-        p[80] = 1u; /* repeat_enabled */
+        p[80] = (u8)(rd_le16(g_node + NODE_OFF_FLAGS) & 1u);
+        p[81] = (u8)((rd_le16(g_node + NODE_OFF_FLAGS) >> NODE_FLAG_HASH_MODE_SHIFT) & 3u);
         rptr_send_bin(p, 82u);
         return;
     }

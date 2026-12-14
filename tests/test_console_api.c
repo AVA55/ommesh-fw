@@ -5574,7 +5574,8 @@ static void test_sec31_periodic_comp_adverts(void) {
     t_adv_poll(at, 0u);
     expect_cond("periodic: second timer sends distinctly signed zero-hop local",
                 t_adv_pop(at) == 1u && t_adv_wire(MC_ROUTE_DIRECT, 1u) &&
-                t_adv_pkt[PKT_OFF_PATH_LEN] == 0u &&
+                (t_adv_pkt[PKT_OFF_PATH_LEN] & MC_PATH_HASH_COUNT_MASK) == 0u &&
+                (t_adv_pkt[PKT_OFF_PATH_LEN] >> 6) == g_comp_hash_mode &&
                 rd_le16(t_adv_pkt + PKT_OFF_TC0) == 0u && rd_le16(t_adv_pkt + PKT_OFF_TC1) == 0u &&
                 rd_le32(t_adv_pkt + PKT_OFF_PAYLOAD + 32u) == flood_ts + 5u &&
                 rd_le32(t_adv_pkt + PKT_OFF_PAYLOAD + 101u) == 12345678u, "signed zero-hop with location");

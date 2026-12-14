@@ -1217,6 +1217,11 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem, u32 now_ms) {
                         if (bd && bd->name_ptr) mname = bd->name_ptr;
                         for (u32 k = 0; k < 39u && mname[k] != 0; k++) body[20u + k] = (u8)mname[k];
                         memcpy(body + 60u, k_fw_ver, 14u);
+                        NodeState *nd = g_wifi_node_ptr ? g_wifi_node_ptr
+                                                        : (NodeState *)mc_weak_ptr(&g_node_state);
+                        body[80] = nd ? (u8)(nd->flags & 1u) : 0u;
+                        body[81] = nd ? (u8)((nd->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u)
+                                      : (u8)MC_DEFAULT_PATH_HASH_MODE;
                         g_wifi_app_tx[0] = COMP_FRAME_OUT;
                         g_wifi_app_tx[1] = 82u;
                         g_wifi_app_tx[2] = 0u;

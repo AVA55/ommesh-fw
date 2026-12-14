@@ -260,7 +260,9 @@ void emu_node_init_defaults(u8 *node, const u8 *seed32, const char *name, u8 rol
     node[NODE_OFF_NAME + nlen] = 0;
 
     node[NODE_OFF_ROLE] = role;
-    wr_le16(node + NODE_OFF_FLAGS, (role == MC_ADV_TYPE_REPEATER) ? 1u : 0u);
+    wr_le16(node + NODE_OFF_FLAGS,
+            (u16)(((role == MC_ADV_TYPE_REPEATER) ? 1u : 0u) |
+                  ((u16)MC_DEFAULT_PATH_HASH_MODE << NODE_FLAG_HASH_MODE_SHIFT)));
     node[NODE_OFF_MAX_HOPS] = 16u;
     wr_le16(node + NODE_OFF_BATT_MV, (u16)emu_batt_mv);
     wr_le16(node + NODE_OFF_TEMP_DC, (u16)(i16)emu_temp_dc);

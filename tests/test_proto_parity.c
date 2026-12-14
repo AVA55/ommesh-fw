@@ -2304,6 +2304,29 @@ static void test_15_repeater_path_hash_mode(void) {
     CHECK_EQ(mc_advert_build_packet(t_node_r, pkt), 1u, "t15_adv_build_m1");
     CHECK_EQ(pkt[PKT_OFF_PATH_LEN], 0x40u, "t15_adv_plen_2byte");
 
+    /* Verify flood remote-admin reply (LOGIN) also uses repeater's 2-byte hash_mode (0x40) */
+    {
+        ALIGN4 u8 req_pkt[PKT_STRUCT_SIZE];
+        ALIGN4 u8 rep_pkt[PKT_STRUCT_SIZE];
+        ALIGN4 u8 ack_pkt[PKT_STRUCT_SIZE];
+        u8 secret[32], plain[16];
+        memset(req_pkt, 0, sizeof(req_pkt));
+        memset(rep_pkt, 0, sizeof(rep_pkt));
+        memset(ack_pkt, 0, sizeof(ack_pkt));
+        mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, secret);
+        wr_le32(plain, rd_le32(t_node_r + NODE_OFF_RTC_SEC) + 100u);
+        memcpy(plain + 4, t_node_r + NODE_OFF_ADMIN_PASS, 8u);
+        req_pkt[PKT_OFF_HEADER]   = (u8)((MC_PT_ANON_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD);
+        req_pkt[PKT_OFF_PATH_LEN] = 0x41u; /* 1 hop in 2B mode */
+        req_pkt[PKT_OFF_PAYLOAD]  = t_node_r[NODE_OFF_PUB_KEY];
+        memcpy(req_pkt + PKT_OFF_PAYLOAD + 1u, t_node_a + NODE_OFF_PUB_KEY, 32u);
+        u32 elen = mc_encrypt_then_mac(secret, req_pkt + PKT_OFF_PAYLOAD + 33u, plain, 12u);
+        wr_le16(req_pkt + PKT_OFF_PAYLOAD_LEN, (u16)(elen + 33u));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, req_pkt, rep_pkt, ack_pkt), 1u, "t15_login_flood_ok");
+        CHECK_EQ(rep_pkt[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "t15_login_reply_flood");
+        CHECK_EQ(rep_pkt[PKT_OFF_PATH_LEN], 0x40u, "t15_login_reply_2byte_hm");
+    }
+
     /* Set 3-byte mode (2) -> advert carries path_len = 0x80 */
     n = mc_repeater_cli(t_node_r, (const u8 *)"set path.hash.mode 2", 20u, t_out, 160u);
     CHECK_MEM(t_out, "OK", 2, "t15_phm_set2_ok");
