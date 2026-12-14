@@ -829,7 +829,8 @@ extern void hal_s3_ble_diag_coex(u32 out[7]) __attribute__((weak));
 extern u32  hal_s3_ble_rearm_idle(void) __attribute__((weak));
 extern u32  hal_s3_ble_snapshot_bonds(const u8 **out_ptr, u32 *out_dirty) __attribute__((weak));
 extern void hal_s3_ble_mark_bonds_dirty(void) __attribute__((weak));
-extern u32  mc_wifi_rt_is_awake(void) __attribute__((weak));
+extern u32  mc_wifi_rt_is_awake(void)  __attribute__((weak));
+extern u32  mc_wifi_rt_is_active(void) __attribute__((weak));
 extern void hal_cpu_set_xtal10(void);
 extern void hal_cpu_set_xtal40(void);
 extern void hal_cpu_restore_clock(void) __attribute__((weak));
@@ -1395,10 +1396,15 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
         hal_idle_ms((wifi_on || ble_on) ? 1u : idle_cap);
         return;
     }
-    u32 dur = hal_usb_host_active() ? 250u : ((now_ms < 120000u) ? 1000u : 2000u);
-    hal_cpu_set_xtal10();
+    u32 (*wifi_active_fn)(void) = (u32 (*)(void))mc_weak_ptr(mc_wifi_rt_is_active);
+    u32 wifi_act = (wifi_active_fn && wifi_active_fn() != 0u) ? 1u : 0u;
+    u32 usb_act  = hal_usb_host_active();
+    u32 dur = wifi_act ? 50u : (usb_act ? 250u : ((now_ms < 120000u) ? 1000u : 2000u));
+    /* Never drop APB to 10 MHz while USB-Serial/JTAG host or Wi-Fi Modem-Sleep is active:
+     * ESP32-S3 USB-Serial/JTAG requires >= 40 MHz APB, and 40 MHz XTAL + waiti already runs cool. */
+    if (!usb_act && !wifi_act) hal_cpu_set_xtal10();
     u32 slept = hal_idle_sleep_ms(dur);
-    {
+    if (!usb_act && !wifi_act) {
         void (*rst_clk)(void) = (void (*)(void))mc_weak_ptr((void *)hal_cpu_restore_clock);
         if (rst_clk) rst_clk();
         else hal_cpu_set_xtal40();

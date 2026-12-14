@@ -12,6 +12,7 @@ extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 
 extern void hal_ble_diag(u32 out4[4]) __attribute__((weak));
 extern u32  app_ble_format_status(u8 *out, u32 cap) __attribute__((weak));
 extern u32  mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) __attribute__((weak));
+extern i32  hal_read_temp_dC(void) __attribute__((weak));
 
 static u32 comp_call_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 cap) {
     u32 (*wcli)(const u8 *, u32, u32, u8 *, u32) =
@@ -1394,6 +1395,14 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
 
     case CMD_SEND_TELEMETRY_REQ:
         if (plen == 4u) {
+            i32 (*temp_fn)(void) = (i32 (*)(void))mc_weak_ptr((void *)hal_read_temp_dC);
+            if (temp_fn) {
+                i32 td = temp_fn();
+                if (td != (i32)MC_TEMP_INVALID) {
+                    node->temp_dc    = (i16)td;
+                    node->temp_valid = 1u;
+                }
+            }
             cmp_put8(&w, PUSH_CODE_TELEM_RESP);
             cmp_put8(&w, 0u);
             cmp_put_bytes(&w, node->pub_key, 6u);

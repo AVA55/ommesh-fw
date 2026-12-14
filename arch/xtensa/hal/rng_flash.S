@@ -1037,10 +1037,10 @@ hal_read_temp_dC:
     l32i    a4, a4, 0
     bnez    a4, .Lts_inv
 
-    /* One-time init (before Wi-Fi PHY): set TSENS_DAC=0xF (offset=0) & cache eFuse delta */
+    /* One-time eFuse TEMP_CALIB cache (BLOCK2 word 4: BLK_VERSION_MAJOR[1:0], TEMP_CALIB[12:4]) */
     movi    a4, g_tsens_inited
     l32i    a5, a4, 0
-    bnez    a5, .Lts_measure
+    bnez    a5, .Lts_cfg_i2c
 
     /* Enable APB_SARADC clock (bit 28) & clear reset in SYSTEM_PERIP_CLK_EN0/RST_EN0 */
     movi    a5, SYSTEM_BASE_RF
@@ -1054,43 +1054,6 @@ hal_read_temp_dC:
     and     a8, a8, a9
     s32i    a8, a5, 0x20
     memw
-
-    /* Power up analog I2C master (safe even if hal_read_batt_mv was not called first) */
-    movi    a5, 0x60008034          /* RTC_CNTL_ANA_CONF */
-    l32i    a8, a5, 0
-    movi    a9, 0xFFFBFFFF          /* clear I2C_RESET_POR_FORCE_PD(18) */
-    and     a8, a8, a9
-    movi    a9, 0x00480000          /* set I2C_RESET_POR_FORCE_PU(19) | SAR_I2C_PU(22) */
-    or      a8, a8, a9
-    s32i    a8, a5, 0
-    movi    a5, 0x60008000          /* RTC_CNTL_OPTIONS0 |= BB_I2C_FORCE_PU(7) */
-    l32i    a8, a5, 0
-    movi    a9, 0x80
-    or      a8, a8, a9
-    s32i    a8, a5, 0
-    memw
-
-    /* Enable I2C_SAR_ADC analog bus (regi2c_ctrl_ll_i2c_saradc_enable):
-     * ANA_CONFIG_REG (0x6000E044) &= ~BIT(18); ANA_CONFIG2_REG (0x6000E048) |= BIT(16) */
-    movi    a5, 0x6000E044
-    l32i    a8, a5, 0
-    movi    a9, ~(1 << 18)
-    and     a8, a8, a9
-    s32i    a8, a5, 0
-    l32i    a8, a5, 4               /* ANA_CONFIG2_REG = 0x6000E048 */
-    movi    a9, (1 << 16)
-    or      a8, a8, a9
-    s32i    a8, a5, 4
-    memw
-
-    /* Set I2C_SARADC_TSENS_DAC (block 0x69, host 1, reg 6, bits 3..0) = 0xF (offset 0, -10..80 C) */
-    movi    a10, 0x69
-    movi    a11, 1
-    movi    a12, 6
-    movi    a13, 3
-    movi    a14, 0
-    movi    a15, 0xF
-    call8   _s3_i2c_write_mask_safe
 
     /* Read factory eFuse BLOCK2 word 4: BLK_VERSION_MAJOR[1:0], TEMP_CALIB[12:4] */
     movi    a5, EFUSE_BLK2_BASE
@@ -1106,6 +1069,41 @@ hal_read_temp_dC:
     s32i    a7, a5, 0
     movi    a8, 1
     s32i    a8, a4, 0               /* g_tsens_inited = 1 */
+
+.Lts_cfg_i2c:
+    /* Always ensure analog I2C master + SARADC bus + TSENS_DAC=0xF (offset=0, -10..80 C)
+     * so Wi-Fi/BLE PHY I2C resets can never shift TSENS range */
+    movi    a5, 0x60008034          /* RTC_CNTL_ANA_CONF */
+    l32i    a8, a5, 0
+    movi    a9, 0xFFFBFFFF          /* clear I2C_RESET_POR_FORCE_PD(18) */
+    and     a8, a8, a9
+    movi    a9, 0x00480000          /* set I2C_RESET_POR_FORCE_PU(19) | SAR_I2C_PU(22) */
+    or      a8, a8, a9
+    s32i    a8, a5, 0
+    movi    a5, 0x60008000          /* RTC_CNTL_OPTIONS0 |= BB_I2C_FORCE_PU(7) */
+    l32i    a8, a5, 0
+    movi    a9, 0x80
+    or      a8, a8, a9
+    s32i    a8, a5, 0
+    movi    a5, 0x6000E044          /* ANA_CONFIG_REG[18]=0, ANA_CONFIG2_REG[16]=1 */
+    l32i    a8, a5, 0
+    movi    a9, ~(1 << 18)
+    and     a8, a8, a9
+    s32i    a8, a5, 0
+    l32i    a8, a5, 4
+    movi    a9, (1 << 16)
+    or      a8, a8, a9
+    s32i    a8, a5, 4
+    memw
+
+    /* Set I2C_SARADC_TSENS_DAC (block 0x69, host 1, reg 6, bits 3..0) = 0xF (offset 0, -10..80 C) */
+    movi    a10, 0x69
+    movi    a11, 1
+    movi    a12, 6
+    movi    a13, 3
+    movi    a14, 0
+    movi    a15, 0xF
+    call8   _s3_i2c_write_mask_safe
 
 .Lts_measure:
     movi    a4, SENS_SAR_BASE

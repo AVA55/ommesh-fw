@@ -509,6 +509,12 @@ hal_cpu_set_xtal10:
     callx8  a8
     bnez    a10, .Lxt10_done
 3:
+    /* ESP32-S3 USB-Serial/JTAG requires APB >= 40 MHz when a USB host is connected */
+    movi    a8, hal_usb_host_active
+    beqz    a8, 35f
+    callx8  a8
+    bnez    a10, .Lxt10_done
+35:
     /* Remember pre-idle CPU MHz (40 or 80) so hal_cpu_restore_clock() restores accurately */
     movi    a8, ROM_ETS_GET_CPU_FREQ
     callx8  a8

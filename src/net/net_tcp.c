@@ -195,6 +195,13 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
     }
 
     if (sk->state == (u8)TCP_ST_SYN_RCVD) {
+        if ((rflags & (u8)(TCP_FLG_SYN | TCP_FLG_ACK)) == (u8)TCP_FLG_SYN) {
+            /* Duplicate SYN from same peer (our SYN+ACK was lost on Wi-Fi): retransmit SYN+ACK */
+            sk->rcv_nxt = rx_seq + 1u;
+            sk->snd_nxt = sk->snd_una;
+            *tx_len_out = tcp_build_seg(net, sk, (u8)(TCP_FLG_SYN | TCP_FLG_ACK), 0, 0u, tx_out);
+            return 0;
+        }
         if (!(rflags & (u8)TCP_FLG_ACK)) return 0;
         if (rx_ack != sk->snd_nxt) return 0;
         sk->snd_una = rx_ack;
