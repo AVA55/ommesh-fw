@@ -2161,6 +2161,87 @@ static void test_sec17_persistence(void) {
         expect_cond("persist: clean reload after read faults recovers all 217",
                     mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
                     g_comp_contact_cnt == 217u, "217_recovered");
+
+        /* 4) Issue #87 regression: repeated failed legacy->ring migration at 271 & 272 contacts
+         *    must NEVER erase legacy [0x28000, 0x38000) before the ring tag is committed! */
+        const u32 mig_targets[2] = { 271u, 272u };
+        for (u32 ti = 0u; ti < 2u; ti++) {
+            u32 target_n = mig_targets[ti];
+            memset(g_con_flash, 0xFF, sizeof(g_con_flash));
+            g_comp_contact_cnt = 0u;
+            g_comp_mclg_off = 0x28000u;
+            for (u32 i = 0u; i < 216u; i++) {
+                memset(fin, 0, sizeof(fin));
+                fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+                fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x87u; fin[36] = 1u;
+                fin[103] = 'O'; fin[104] = (u8)('A' + (i & 15u));
+                mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+            }
+            expect_cond("issue87: legacy 216 saved at 0x28000",
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u &&
+                        g_comp_mclg_off == 0x28000u, "216_saved");
+
+            /* Grow to 271/272 and fail ring-tag write on first migration attempt */
+            for (u32 i = 216u; i < target_n; i++) {
+                memset(fin, 0, sizeof(fin));
+                fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+                fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x87u; fin[36] = 1u;
+                fin[103] = 'N'; fin[104] = (u8)('0' + (i & 7u));
+                mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+            }
+            g_cfl_fail_wr_lo = 0x2000u + 0xA000u;
+            g_cfl_fail_wr_hi = 0x2000u + 0xC000u;
+            expect_cond("issue87: 1st migration attempt fails on ring-tag",
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u &&
+                        g_comp_mclg_off == 0x28000u, "mig1_fail");
+            g_cfl_fail_wr_lo = 0u; g_cfl_fail_wr_hi = 0u;
+
+            /* Reboot #1: still loads legacy 216 (s_ring_tag_pending cleared) */
+            g_comp_contact_cnt = 0u;
+            g_comp_mclg_off = 0u;
+            expect_cond("issue87: reboot #1 restores legacy 216",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                        g_comp_contact_cnt == 216u && g_comp_mclg_off == 0x28000u, "rb1_216");
+
+            /* Re-add up to target_n (271/272) and interrupt 2nd migration mid-body before tag */
+            for (u32 i = 216u; i < target_n; i++) {
+                memset(fin, 0, sizeof(fin));
+                fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+                fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x87u; fin[36] = 1u;
+                fin[103] = 'N'; fin[104] = (u8)('0' + (i & 7u));
+                mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+            }
+            g_cfl_fail_wr_lo = 0x2000u + 0x18000u;
+            g_cfl_fail_wr_hi = 0x2000u + 0x19000u;
+            expect_cond("issue87: 2nd migration interrupted mid-body returns 0",
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 0u &&
+                        g_comp_mclg_off == 0x28000u, "mig2_fail");
+            g_cfl_fail_wr_lo = 0u; g_cfl_fail_wr_hi = 0u;
+
+            /* Reboot #2: legacy 216 MUST STILL be intact & loadable! */
+            g_comp_contact_cnt = 0u;
+            g_comp_mclg_off = 0u;
+            expect_cond("issue87: reboot #2 after repeated failure still loads legacy 216",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                        g_comp_contact_cnt == 216u && g_comp_mclg_off == 0x28000u, "rb2_216");
+
+            /* 3rd attempt without fault: migrates cleanly and persists all target_n (271/272) */
+            for (u32 i = 216u; i < target_n; i++) {
+                memset(fin, 0, sizeof(fin));
+                fin[0] = '<'; fin[1] = 132u; fin[2] = 0u; fin[3] = CMD_ADD_UPDATE_CONTACT;
+                fin[4] = (u8)(i & 0xFFu); fin[5] = (u8)(i >> 8); fin[6] = 0x87u; fin[36] = 1u;
+                fin[103] = 'N'; fin[104] = (u8)('0' + (i & 7u));
+                mc_companion_handle_frame(t_node_c, fin, 135u, fout, sizeof(fout));
+            }
+            expect_cond("issue87: clean retry migrates to 0x14000",
+                        mc_companion_save_contacts(&k_con_fl, 0x2000u, 0x38000u) == 1u &&
+                        g_comp_mclg_off == 0x14000u, "mig3_ok");
+            g_comp_contact_cnt = 0u;
+            g_comp_mclg_off = 0u;
+            expect_cond("issue87: reload after clean migration restores all target_n contacts",
+                        mc_companion_load_contacts(&k_con_fl, 0x2000u, 0x38000u, g_con_scratch) == 1u &&
+                        g_comp_contact_cnt == target_n && g_comp_mclg_off == 0x14000u, "mig3_loaded");
+        }
     }
 
     sec_end();

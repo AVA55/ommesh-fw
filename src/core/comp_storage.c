@@ -12,6 +12,10 @@ extern u32 mc_storage_log_append_stream(const FlashOps *fl, u32 start, u32 end,
                                         u32 len,
                                         void (*read_fn)(void *sctx, u32 offset, u8 *dst, u32 len),
                                         void *sctx) __attribute__((weak));
+extern u32 mc_storage_log_migrate_stream(const FlashOps *fl, u32 new_start, u32 old_start, u32 end,
+                                         u32 len,
+                                         void (*read_fn)(void *sctx, u32 offset, u8 *dst, u32 len),
+                                         void *sctx) __attribute__((weak));
 extern i32 mc_storage_log_find_latest(const FlashOps *fl, u32 start, u32 end,
                                       u32 *out_data_addr) __attribute__((weak));
 extern u32  g_fem_lna_en __attribute__((weak));
@@ -1648,6 +1652,17 @@ static u32 contacts_snapshot_hash(u32 cnt) {
     return h;
 }
 
+static u32 commit_and_verify_ring_tag(const FlashOps *fl, u32 comp_base) {
+    static const u8 ring_tag[4] = { 'r', 'i', 'n', 'g' };
+    u8 rb[16];
+    if (!mc_storage_save_pair_safe || !mc_storage_load_pair_safe) return 0u;
+    if (!mc_storage_save_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, ring_tag, 4u)) {
+        return 0u;
+    }
+    i32 n = mc_storage_load_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, rb, sizeof(rb));
+    return (n == 4 && mc_rd_le32(rb) == 0x676E6972u) ? 1u : 0u;
+}
+
 u32 mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size) {
     if (!fl || comp_base == 0u || comp_size <= 0x14000u || !mc_storage_log_append_stream) return 0u;
     if (g_comp_contacts_load_err != 0u) return 0u;
@@ -1656,14 +1671,12 @@ u32 mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size)
     u32 len = cnt * COMP_CONT_DISK_LEN;
     u32 total = (16u + len + 3u) & ~3u;
     u32 cur_hash = contacts_snapshot_hash(cnt);
-    static const u8 ring_tag[4] = { 'r', 'i', 'n', 'g' };
 
     /* Finish a previously interrupted ring-tag commit without appending a duplicate snapshot */
     if (s_ring_tag_pending != 0u &&
         s_ring_tag_base == comp_base && s_ring_tag_size == comp_size &&
         s_ring_tag_cnt == cnt && s_ring_tag_hash == cur_hash) {
-        if (!mc_storage_save_pair_safe) return 0u;
-        if (!mc_storage_save_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, ring_tag, 4u)) {
+        if (!commit_and_verify_ring_tag(fl, comp_base)) {
             return 0u;
         }
         s_ring_tag_pending = 0u;
@@ -1673,25 +1686,36 @@ u32 mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size)
 
     u32 log_off = g_comp_mclg_off;
     u32 need_ring_tag = 0u;
+    u32 upgrading_legacy = 0u;
     if (log_off == 0u) {
         log_off = 0x14000u;
         need_ring_tag = 1u;
     } else if (log_off == 0x28000u &&
                (comp_size <= 0x28000u || total > ((comp_size - 0x28000u) >> 1)) &&
                total <= ((comp_size - 0x14000u) >> 1)) {
-        /* Upgrade legacy 0x28000 layout -> 0x14000 "ring" layout power-fail-safely */
+        /* Upgrade legacy 0x28000 layout -> 0x14000 "ring" layout power-fail-safely (#87):
+         * keep legacy [0x28000, comp_size) untouched until "ring" tag is written & verified. */
         log_off = 0x14000u;
         need_ring_tag = 1u;
+        upgrading_legacy = 1u;
     }
     if (log_off >= comp_size) return 0u;
-    if (need_ring_tag && !mc_storage_save_pair_safe) return 0u;
+    if (need_ring_tag && (!mc_storage_save_pair_safe || !mc_storage_load_pair_safe)) return 0u;
 
-    if (!mc_storage_log_append_stream(fl, comp_base + log_off, comp_base + comp_size,
-                                      len, pack_contacts_stream, &cnt)) {
-        return 0u;
+    if (upgrading_legacy) {
+        if (!mc_storage_log_migrate_stream) return 0u;
+        if (!mc_storage_log_migrate_stream(fl, comp_base + 0x14000u, comp_base + 0x28000u,
+                                           comp_base + comp_size, len, pack_contacts_stream, &cnt)) {
+            return 0u;
+        }
+    } else {
+        if (!mc_storage_log_append_stream(fl, comp_base + log_off, comp_base + comp_size,
+                                          len, pack_contacts_stream, &cnt)) {
+            return 0u;
+        }
     }
     if (need_ring_tag) {
-        if (!mc_storage_save_pair_safe(fl, comp_base + 0xA000u, comp_base + 0xB000u, ring_tag, 4u)) {
+        if (!commit_and_verify_ring_tag(fl, comp_base)) {
             /* Snapshot bytes are already written at 0x14000; retry will commit tag only */
             s_ring_tag_pending = 1u;
             s_ring_tag_base = comp_base;

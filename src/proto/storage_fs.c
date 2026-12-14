@@ -305,6 +305,46 @@ u32 mc_storage_log_append_stream(const FlashOps *fl, u32 start, u32 end,
     return log_core_append_stream(fl, &lc, 1u, len, read_fn, sctx);
 }
 
+/* Power-fail-safe legacy->ring migration (#87): writes a new snapshot strictly
+ * inside [new_start, old_start) with seq > any record in [new_start, end), so
+ * no sector of the still-active legacy [old_start, end) log is ever erased
+ * before the new ring tag is committed and verified. */
+u32 mc_storage_log_migrate_stream(const FlashOps *fl, u32 new_start, u32 old_start, u32 end,
+                                  u32 len,
+                                  void (*read_fn)(void *sctx, u32 offset, u8 *dst, u32 len),
+                                  void *sctx) {
+    u32 hdr[4];
+    if (!fl || new_start >= old_start || old_start > end || (len > 0u && !read_fn)) return 0u;
+    if ((new_start & (SFS_SECTOR - 1u)) != 0u || (old_start & (SFS_SECTOR - 1u)) != 0u) return 0u;
+
+    u32 total = (SFS_HEADER + len + 3u) & ~3u;
+    if (total > ((end - new_start) >> 1)) return 0u;
+    if (ceil_sec(total) > (old_start - new_start)) return 0u;
+
+    LogCore lc = { new_start, end, 0, 0, 0, 0, 0, 0 };
+    if (!log_core_scan(fl, &lc)) return 0u;
+    u32 seq = lc.seq ? lc.seq : 1u;
+
+    u32 addr = new_start;
+    u32 er = addr;
+    while (er < addr + total) {
+        if (!fl_erase_sector(fl, er)) return 0u;
+        er += SFS_SECTOR;
+    }
+
+    hdr[0] = SFS_LOG_MAGIC;
+    hdr[1] = seq;
+    hdr[2] = len;
+    hdr[3] = sfs_stream_crc32(len, read_fn, sctx);
+
+    if (!sfs_write_chunked(fl, addr + 4u, (const u8 *)&hdr[1], 12u) ||
+        !sfs_write_stream(fl, addr + SFS_HEADER, len, read_fn, sctx) ||
+        !sfs_write_chunked(fl, addr, (const u8 *)&hdr[0], 4u)) {
+        return 0u;
+    }
+    return 1u;
+}
+
 i32 mc_storage_log_find_latest(const FlashOps *fl, u32 start, u32 end, u32 *out_data_addr) {
     u32 hdr[4];
     if (!fl || !out_data_addr || end <= start) return -2;
