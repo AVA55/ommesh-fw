@@ -415,16 +415,13 @@ u32 lr2021_tx_cr(const u8 *buf, u32 len, u8 cr) {
     }
 
     /* Restore the configured base modulation profile and continuous RX
-     * after either success or failure. */
-    u32 restore_err = lr_standby();
-    if (restore_err == 0u && cr != base_cr) {
-        restore_err = lr_apply_mod_params(base_cr);
+     * after either success or failure. Do not overwrite a completed TX
+     * (rc == 0) with a post-TX restore/RX error, otherwise callers treat
+     * an already-transmitted frame as unsent. */
+    if (lr_standby() == 0u && cr != base_cr) {
+        (void)lr_apply_mod_params(base_cr);
     }
-    u32 rx_err = lr2021_set_rx();
-    if (rc == 0u) {
-        if (restore_err != 0u) rc = restore_err;
-        else if (rx_err != 0u) rc = rx_err;
-    }
+    (void)lr2021_set_rx();
     return rc;
 }
 
