@@ -202,16 +202,33 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
         return 1u;
     }
 
-    /* Password login: admin -> ro (#4014) -> guest */
+    /* Password login: saved ACL blank re-login -> admin -> ro (#4014) -> guest
+     * (upstream MeshCore / meshcore-rs parity: empty guest_pass allows blank guest login). */
+    u32 login_ts = mc_rd_le32(&plain[0]);
+    AdminAclEntry *existing = NULL;
+    {
+        u32 acnt = g_rptr_admin_cnt;
+        if (acnt > 16u) acnt = 16u;
+        for (u32 i = 0u; i < acnt; i++) {
+            if (memcmp(g_rptr_admin_acl[i].pub32, &pkt->payload[1], MC_PUB_KEY_SIZE) == 0) {
+                existing = &g_rptr_admin_acl[i];
+                break;
+            }
+        }
+    }
+
     u8 perm = 0u;
     u32 shared_login = 0u;
-    if (pass_eq16(&plain[4], node->admin_pass)) {
+    if (plain[4] == 0u && existing && existing->perm != 0u && existing->shared_login == 0u) {
+        perm = existing->perm;
+        shared_login = 1u;
+    } else if (node->admin_pass[0] != 0u && pass_eq16(&plain[4], node->admin_pass)) {
         perm = PERM_ACL_ADMIN;
         shared_login = 0u;
     } else if (g_rptr_ro_pass[0] != 0u && pass_eq16(&plain[4], g_rptr_ro_pass)) {
         perm = PERM_ACL_RO;
         shared_login = 1u;
-    } else if (node->guest_pass[0] != 0u && pass_eq16(&plain[4], node->guest_pass)) {
+    } else if (pass_eq16(&plain[4], node->guest_pass)) {
         perm = PERM_ACL_GUEST;
         shared_login = 1u;
     } else {
@@ -223,22 +240,12 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
     }
 
     /* H5: reject replayed login packets (non-increasing timestamp for existing peer) */
-    u32 login_ts = mc_rd_le32(&plain[0]);
+    if (existing && existing->last_ts != 0u && login_ts <= existing->last_ts) {
+        return 0u;
+    }
     bool acl_changed = !shared_login;
-    {
-        u32 acnt = g_rptr_admin_cnt;
-        if (acnt > 16u) acnt = 16u;
-        for (u32 i = 0u; i < acnt; i++) {
-            if (memcmp(g_rptr_admin_acl[i].pub32, &pkt->payload[1], MC_PUB_KEY_SIZE) == 0) {
-                if (g_rptr_admin_acl[i].last_ts != 0u && login_ts <= g_rptr_admin_acl[i].last_ts) {
-                    return 0u;
-                }
-                if (g_rptr_admin_acl[i].perm == perm && g_rptr_admin_acl[i].shared_login == 0u) {
-                    acl_changed = false;
-                }
-                break;
-            }
-        }
+    if (existing && existing->perm == perm && existing->shared_login == 0u) {
+        acl_changed = false;
     }
 
     if (!mc_repeater_acl_upsert_ex(&pkt->payload[1], perm, login_ts, shared_login)) {
@@ -251,12 +258,14 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
         g_cli_prefs.acl_dirty = 1u;
     }
 
+    u8 resp_perm = (existing && existing->shared_login == 0u && existing->perm != 0u)
+                   ? existing->perm : perm;
     if (out_reply_pkt) {
         u8 reply[13];
         memset(reply, 0, sizeof(reply));
         mc_wr_le32(&reply[0], node->rtc_sec);
-        reply[6]  = (perm == PERM_ACL_ADMIN) ? 1u : 0u;
-        reply[7]  = perm;
+        reply[6]  = ((resp_perm & PERM_ACL_ROLE_MASK) == PERM_ACL_ADMIN) ? 1u : 0u;
+        reply[7]  = resp_perm;
         reply[12] = 11u;
         u8 r_plen = 0u;
         u8 r_route = direct_or_flood_route(pkt, &r_plen);

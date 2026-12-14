@@ -1255,6 +1255,66 @@ static void test_10_v119_packet2_ro_pass_and_scope0(void) {
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2 + enc_n));
     CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "t10_ro_cli_denied");
 
+    /* 2b. Upstream blank guest login parity:
+     *   - non-empty guest.password rejects blank password
+     *   - cleared guest.password ("") accepts blank password as PERM_ACL_GUEST (is_admin=0)
+     *   - saved PERM_ACL_ADMIN re-logging in with blank password keeps PERM_ACL_ADMIN (is_admin=1) */
+    memset(g_rptr_admin_acl, 0, 16 * 40);
+    g_rptr_admin_cnt = 0;
+    /* guest.password is currently "guest1" -> blank login must be rejected */
+    memset(plain, 0, sizeof(plain));
+    wr_le32(plain + 0, 1735690300u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    memcpy(t_pkt1 + PKT_OFF_PAYLOAD + 1, t_node_b + NODE_OFF_PUB_KEY, 32);
+    enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 33, plain, 5);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(33 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "t10_blank_rejected_when_guest_set");
+
+    /* Clear guest.password -> blank login accepted as PERM_ACL_GUEST (shared_login=1, is_admin=0) */
+    n = mc_repeater_cli(t_node_r, (const u8 *)"set guest.password", 18, t_out, 160);
+    CHECK_MEM(t_out, "OK", 2, "t10_guest_clear_ok");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t10_blank_guest_ok");
+    rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dlen = mc_mac_then_decrypt(shared_b, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK(dlen >= 13, "t10_blank_guest_resp_len");
+    CHECK_EQ(dec[6], 0u, "t10_blank_guest_not_admin");
+    CHECK_EQ(dec[7], PERM_ACL_GUEST, "t10_blank_guest_perm");
+    CHECK_EQ(g_rptr_admin_acl[33], 1u, "t10_blank_guest_shared");
+
+    /* Blank guest CANNOT execute admin CLI over TXT_MSG */
+    memset(plain, 0, sizeof(plain));
+    wr_le32(plain + 0, 1735690310u);
+    plain[4] = (MC_TXT_TYPE_CLI_COMMAND << 2);
+    memcpy(plain + 5, "ver", 4);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_b[NODE_OFF_PUB_KEY];
+    enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 9);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 0u, "t10_blank_guest_cli_denied");
+
+    /* Saved PERM_ACL_ADMIN re-logging in with blank password keeps PERM_ACL_ADMIN & is_admin=1 */
+    memset(g_rptr_admin_acl, 0, 16 * 40);
+    g_rptr_admin_cnt = 0;
+    CHECK_EQ(mc_repeater_acl_upsert_ex(t_node_b + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 1735690300u, 0u), 1u, "t10_seed_saved_admin");
+    memset(plain, 0, sizeof(plain));
+    wr_le32(plain + 0, 1735690350u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ANON_REQ << 2) | MC_ROUTE_DIRECT;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    memcpy(t_pkt1 + PKT_OFF_PAYLOAD + 1, t_node_b + NODE_OFF_PUB_KEY, 32);
+    enc_n = mc_encrypt_then_mac(shared_b, t_pkt1 + PKT_OFF_PAYLOAD + 33, plain, 5);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(33 + enc_n));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t10_saved_admin_blank_relogin_ok");
+    rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    dlen = mc_mac_then_decrypt(shared_b, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK(dlen >= 13, "t10_saved_admin_blank_resp_len");
+    CHECK_EQ(dec[6], 1u, "t10_saved_admin_blank_is_admin");
+    CHECK_EQ(dec[7], PERM_ACL_ADMIN, "t10_saved_admin_blank_perm");
+
     /* 3. Saved ACL protection: shared login cannot evict saved entries; cannot downgrade admin */
     memset(g_rptr_admin_acl, 0, 16 * 40);
     g_rptr_admin_cnt = 0;
