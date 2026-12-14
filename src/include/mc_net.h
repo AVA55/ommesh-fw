@@ -240,6 +240,7 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
 /* --- All 7 MeshCore Wi-Fi Applications (src/net/wifi_apps.c) --- */
 void mc_wapp_init(WifiAppState *app);
 void mc_wapp_ota_start(WifiAppState *app, u32 code, u32 now_ms);
+void mc_wapp_ota_abort_conn(WifiAppState *app);
 u32  mc_wapp_ota_check_code(WifiAppState *app, const u8 *req, u32 req_len);
 i32  mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now_ms,
                              u8 *http_rsp, u32 *rsp_len_out, u8 *chunk_out, u32 *chunk_len_out);

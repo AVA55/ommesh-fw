@@ -66,7 +66,15 @@ extern u32  mc_tcp_resend_syn(void *net, u32 sock_idx, u8 *tx_out);
 extern u32  mc_tcp_send_ack(void *net, u32 sock_idx, u8 *tx_out);
 
 /* --- Part 4: All 7 MeshCore Wi-Fi Applications prototypes --- */
+extern void mc_sha256(const u8 *data, u32 len, u8 *out32);
 extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
+extern void mc_ed25519_sign(const u8 *prv64, const u8 *pub32, const u8 *msg, u32 msg_len, u8 *sig64);
+extern void mc_ota_init(void *sess, const void *vt, void *ctx);
+extern void mc_ota_set_policy(void *sess, const void *pol, u8 board, u8 role, u32 counter);
+extern u32  mc_ota_get_state(const void *sess);
+extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
+                                    u32 ota_code, u32 now_ms);
+extern void mc_wifi_rt_stop(void);
 extern void mc_wapp_init(void *app);
 extern void mc_wapp_ota_start(void *app, u32 code, u32 now_ms);
 extern u32  mc_wapp_ota_check_code(void *app, const u8 *req, u32 req_len);
@@ -110,7 +118,7 @@ extern u32  mc_mqtt_format_topic(const u8 *iata, const u8 *pub32, const u8 *leaf
 extern u32  mc_mqtt_format_packet_json(const u8 *node, const u8 *raw, u32 raw_len, u32 rx_meta, u8 *out, u32 cap);
 extern u32  mc_mqtt_format_status_json(const u8 *node, const u8 *model, i32 nf, u32 online, u8 *out, u32 cap);
 
-/* Minimal in-memory 802.11 HAL loop for mc_wifi_rt_poll TimeFetch & TCP OTA loopback */
+/* Minimal in-memory 802.11 HAL loop for mc_wifi_rt_poll TimeFetch, TCP OTA & AP HTTP OTA loopback */
 static u8  g_hal_tx_buf[1600] ALIGN4;
 static u32 g_hal_tx_len = 0;
 static u8  g_hal_tx_q[4][1600] ALIGN4;
@@ -118,18 +126,66 @@ static u32 g_hal_tx_ql[4];
 static u32 g_hal_tx_qn = 0;
 static u8  g_hal_rx_buf[1600] ALIGN4;
 static u32 g_hal_rx_len = 0;
-static u32 g_wifi_ota_calls = 0;
-u32 mc_ota_dispatch_active(u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap) {
-    (void)in; (void)in_len;
-    g_wifi_ota_calls++;
-    if (req_type == 0xF5u && out_cap >= 7u) {
-        out[0] = 1;
-        wr_le32(out + 1, 0x003F0000u);
-        out[5] = 'v'; out[6] = '1';
-        return 7u;
-    }
-    return 0u;
+
+/* Mock ESP32-S3 OTA target for end-to-end TCP :5000 & AP HTTP /update tests */
+typedef struct {
+    u32 (*capacity)(void *);
+    u32 (*erase)(void *, u32, u32);
+    u32 (*write)(void *, u32, const u8 *, u32);
+    u32 (*read)(void *, u32, u8 *, u32);
+    u32 (*activate_with)(void *, u32, u32);
+    u32 (*running_capacity)(void *);
+    u32 (*read_running)(void *, u32, u8 *, u32);
+    u32 format_type;
+    u32 chip_id;
+    u32 load_addr;
+    const char *fw_ver;
+} TestOtaVtable;
+
+typedef struct {
+    const u8 *roots;
+    u32 roots_count;
+    const u8 *owners;
+    u32 owners_count;
+    u8 board;
+    u8 role;
+    u16 _pad;
+    u32 min_counter;
+} TestRelPolicy;
+
+static u8  g_test_ota_stage[8192] ALIGN4;
+static u8  g_test_ota_sess[4096] ALIGN4;
+static u32 g_test_ota_activate_cnt = 0;
+static u32 g_test_ota_activated_sz = 0;
+
+static u32 t_ota_cap(void *c) { (void)c; return sizeof(g_test_ota_stage); }
+static u32 t_ota_erase(void *c, u32 off, u32 len) {
+    (void)c; if (off + len > sizeof(g_test_ota_stage)) return 0u;
+    memset(g_test_ota_stage + off, 0xFF, len); return 1u;
 }
+static u32 t_ota_write(void *c, u32 off, const u8 *d, u32 len) {
+    (void)c; if (off + len > sizeof(g_test_ota_stage)) return 0u;
+    memcpy(g_test_ota_stage + off, d, len); return 1u;
+}
+static u32 t_ota_read(void *c, u32 off, u8 *b, u32 len) {
+    (void)c; if (off + len > sizeof(g_test_ota_stage)) return 0u;
+    memcpy(b, g_test_ota_stage + off, len); return 1u;
+}
+static u32 t_ota_activate(void *c, u32 sz, u32 allow_no_rb) {
+    (void)c; (void)allow_no_rb;
+    g_test_ota_activate_cnt++;
+    g_test_ota_activated_sz = sz;
+    return OTA_ERR_OK;
+}
+static u32 t_ota_rcap(void *c) { (void)c; return 0u; }
+static u32 t_ota_rread(void *c, u32 off, u8 *b, u32 len) {
+    (void)c; (void)off; (void)b; (void)len; return 0u;
+}
+
+static const TestOtaVtable g_test_ota_vt = {
+    t_ota_cap, t_ota_erase, t_ota_write, t_ota_read, t_ota_activate, t_ota_rcap, t_ota_rread,
+    0u, 9u, 0u, "D324" /* format_type=0 (ESP32), chip_id=9 (ESP32-S3) */
+};
 void hal_wifi_read_mac(u8 *mac6) {
     mac6[0] = 0x02; mac6[1] = 0x50; mac6[2] = 0x4B; mac6[3] = 0x49; mac6[4] = 0x4F; mac6[5] = 0x01;
 }
@@ -938,7 +994,7 @@ static void test_wifi_apps(void) {
         t_pass("Wi-Fi Runtime TimeFetch Full TCP + 2-Segment HTTP/1.0 Loopback");
 
         /* 7. Wi-Fi Runtime TCP :5000 Companion / OTA Stream Loopback + FIN auto-relisten */
-        g_wifi_ota_calls = 0;
+        mc_ota_init(g_test_ota_sess, &g_test_ota_vt, (void *)0);
         u32 syn_len = 0;
         i32 cli_sk = mc_tcp_connect(ap_net, 0x0204A8C0u, TCP_PORT_COMPANION, TCP_ROLE_COMPANION, eth_rep, &syn_len);
         CHECK(cli_sk >= 0 && syn_len == 58u, "TCP :5000 client SYN built");
@@ -959,9 +1015,8 @@ static void test_wifi_apps(void) {
         g_hal_tx_qn = 0; g_hal_tx_len = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(2020u);
-        /* Expect 2 TX frames: RESP_DEVICE_INFO (> 52 00 0D ...) + OTA_INFO (> 08 00 F5 01 ...), piggybacking TCP ACK */
+        /* Expect 2 TX frames: RESP_DEVICE_INFO (> 52 00 0D ...) + OTA_INFO (> .. .. F5 01 ...), piggybacking TCP ACK */
         CHECK_EQ(g_hal_tx_qn, 2u, "STA sent piggybacked DEVICE_INFO + OTA_INFO");
-        CHECK_EQ(g_wifi_ota_calls, 1u, "TCP :5000 invoked mc_ota_dispatch_active");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2025u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
@@ -972,7 +1027,7 @@ static void test_wifi_apps(void) {
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[1], g_hal_tx_ql[1], eth_tmp, sizeof(eth_tmp));
         app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2026u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
-        CHECK_EQ(app_l, 11u, "TCP OTA_INFO frame len == 11");
+        CHECK_EQ(app_l, 34u, "TCP OTA_INFO real frame len == 34");
         CHECK_EQ(app_in[0], (u32)'>', "TCP OTA_INFO magic");
         CHECK_EQ(app_in[3], 0xF5u, "TCP OTA_INFO cmd echo");
         CHECK_EQ(app_in[4], 1u, "TCP OTA_INFO has_slot");
@@ -1623,12 +1678,347 @@ static void test_wifi_apps(void) {
     }
 }
 
+static u32 apota_build_mcfw(u8 *out, u8 board, u8 role, u32 counter,
+                            const u8 *img, u32 img_len, const char *ver,
+                            const u8 *prv64, const u8 *pub32) {
+    u8 img_sha[32];
+    mc_sha256(img, img_len, img_sha);
+    u32 vlen = (u32)strlen(ver);
+    u32 mlen = 53u + vlen;
+    u8 man[96];
+    memcpy(man, "MCFW", 4);
+    man[4] = 1u;
+    man[5] = board;
+    man[6] = role;
+    man[7] = 0u;
+    wr_le32(man + 8, counter);
+    wr_le32(man + 12, img_len);
+    memcpy(man + 16, img_sha, 32);
+    wr_le32(man + 48, 1750000000u);
+    man[52] = (u8)vlen;
+    memcpy(man + 53, ver, vlen);
+
+    u8 smsg[8 + 96];
+    memcpy(smsg, "MCFW-SIG", 8);
+    memcpy(smsg + 8, man, mlen);
+
+    u32 pos = 0;
+    memcpy(out + pos, man, mlen); pos += mlen;
+    out[pos++] = 1u;
+    memcpy(out + pos, pub32, 32); pos += 32;
+    mc_ed25519_sign(prv64, pub32, smsg, 8u + mlen, out + pos); pos += 64;
+    memcpy(out + pos, img, img_len); pos += img_len;
+    return pos;
+}
+
+static void apota_drain_ap(u8 *cli_mac_st, u8 *cli_net, u32 *now_ms,
+                           u8 *rsp_out, u32 *rsp_len, u32 rsp_cap) {
+    static u8 eth_tmp[1536] ALIGN4;
+    static u8 eth_rep[1536] ALIGN4;
+    static u8 app_in[1536]  ALIGN4;
+    for (u32 qi = 0; qi < g_hal_tx_qn; qi++) {
+        i32 el = mc_wifi_unwrap_data(cli_mac_st, g_hal_tx_q[qi], g_hal_tx_ql[qi], eth_tmp, sizeof(eth_tmp));
+        if (el <= 0) continue;
+        u32 tx_l = 0, app_l = 0, app_sk = 0;
+        mc_net_rx_eth(cli_net, eth_tmp, (u32)el, *now_ms, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        if (app_l > 0u && rsp_out && rsp_len) {
+            u32 room = (*rsp_len < rsp_cap) ? (rsp_cap - *rsp_len) : 0u;
+            u32 take = (app_l < room) ? app_l : room;
+            if (take > 0u) {
+                memcpy(rsp_out + *rsp_len, app_in, take);
+                *rsp_len += take;
+            }
+        }
+        if (tx_l > 0u) {
+            g_hal_rx_len = mc_wifi_wrap_data(cli_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            u32 saved_qn = g_hal_tx_qn;
+            (void)saved_qn;
+            /* Send ACK/FIN reply on next poll only when caller finishes draining */
+        }
+    }
+    g_hal_tx_qn = 0;
+    g_hal_tx_len = 0;
+}
+
+static u32 apota_http_txrx(u8 *cli_mac_st, u8 *cli_net,
+                           const u8 *req, u32 req_len, u32 seg_sz, u32 close_after_send,
+                           u8 *rsp_out, u32 rsp_cap, u32 *now_ms) {
+    static u8 eth_rep[1536] ALIGN4;
+    u32 rsp_len = 0;
+    u32 syn_len = 0;
+    i32 sk = mc_tcp_connect(cli_net, 0x0104A8C0u, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA, eth_rep, &syn_len);
+    CHECK(sk >= 0 && syn_len == 58u, "AP-OTA client SYN built");
+
+    /* 3-way handshake */
+    g_hal_tx_qn = 0; g_hal_tx_len = 0;
+    g_hal_rx_len = mc_wifi_wrap_data(cli_mac_st, eth_rep, syn_len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+    mc_wifi_rt_poll(*now_ms); *now_ms += 5u;
+    CHECK(g_hal_tx_qn >= 1u, "AP-OTA replied SYN|ACK");
+    {
+        static u8 eth_tmp[1536] ALIGN4;
+        static u8 app_in[64]    ALIGN4;
+        u32 ack_tx_l = 0;
+        for (u32 qi = 0; qi < g_hal_tx_qn; qi++) {
+            i32 el = mc_wifi_unwrap_data(cli_mac_st, g_hal_tx_q[qi], g_hal_tx_ql[qi], eth_tmp, sizeof(eth_tmp));
+            if (el <= 0) continue; /* skip AP Beacon mgmt frames */
+            u32 tx_l = 0, app_l = 0, app_sk = 0;
+            mc_net_rx_eth(cli_net, eth_tmp, (u32)el, *now_ms, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+            if (tx_l > 0u) { ack_tx_l = tx_l; break; }
+        }
+        CHECK_EQ(ack_tx_l, 54u, "AP-OTA client ACK built");
+        g_hal_tx_qn = 0; g_hal_tx_len = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(cli_mac_st, eth_rep, ack_tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(*now_ms); *now_ms += 5u;
+    }
+
+    /* Stream request in seg_sz chunks */
+    u32 off = 0;
+    while (off < req_len) {
+        u32 n = req_len - off;
+        if (n > seg_sz) n = seg_sz;
+        u32 dlen = mc_tcp_send(cli_net, (u32)sk, req + off, n, eth_rep);
+        if (dlen == 0u) break;
+        off += n;
+        g_hal_tx_qn = 0; g_hal_tx_len = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(cli_mac_st, eth_rep, dlen, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(*now_ms); *now_ms += 5u;
+        apota_drain_ap(cli_mac_st, cli_net, now_ms, rsp_out, &rsp_len, rsp_cap);
+        if (cli_net[NET_OFF_SOCKS + (u32)sk * TCPSOCK_SIZE + TCP_OFF_STATE] == TCP_ST_CLOSED) break;
+    }
+
+    /* Optional client-initiated FIN (simulates interrupted browser upload) */
+    if (close_after_send && cli_net[NET_OFF_SOCKS + (u32)sk * TCPSOCK_SIZE + TCP_OFF_STATE] != TCP_ST_CLOSED) {
+        u32 flen = mc_tcp_close(cli_net, (u32)sk, eth_rep);
+        if (flen > 0u) {
+            g_hal_tx_qn = 0; g_hal_tx_len = 0;
+            g_hal_rx_len = mc_wifi_wrap_data(cli_mac_st, eth_rep, flen, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(*now_ms); *now_ms += 5u;
+            apota_drain_ap(cli_mac_st, cli_net, now_ms, rsp_out, &rsp_len, rsp_cap);
+        }
+    }
+
+    /* Flush any final client ACK/FIN back to AP so AP closes & re-listens cleanly */
+    if (g_hal_rx_len > 0u) {
+        g_hal_tx_qn = 0; g_hal_tx_len = 0;
+        mc_wifi_rt_poll(*now_ms); *now_ms += 5u;
+        apota_drain_ap(cli_mac_st, cli_net, now_ms, rsp_out, &rsp_len, rsp_cap);
+    }
+    if (cli_net[NET_OFF_SOCKS + (u32)sk * TCPSOCK_SIZE + TCP_OFF_STATE] == TCP_ST_CLOSE_WAIT) {
+        u32 flen = mc_tcp_close(cli_net, (u32)sk, eth_rep);
+        if (flen > 0u) {
+            g_hal_tx_qn = 0; g_hal_tx_len = 0;
+            g_hal_rx_len = mc_wifi_wrap_data(cli_mac_st, eth_rep, flen, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(*now_ms); *now_ms += 5u;
+            apota_drain_ap(cli_mac_st, cli_net, now_ms, rsp_out, &rsp_len, rsp_cap);
+        }
+    }
+    return rsp_len;
+}
+
+static void test_ap_http_ota_e2e(void) {
+    /* Full end-to-end SoftAP HTTP /update OTA verification (issue #68):
+     *   GET /update form, bad code 403, tampered .mcfw 400 (no slot switch),
+     *   mid-upload FIN abort + recovery, and full browser multipart signed .mcfw install. */
+    static u8 cli_mac_st[WIFI_STATE_SIZE] ALIGN4;
+    static u8 cli_net[NET_STATE_SIZE]     ALIGN4;
+    static u8 img[1024]                   ALIGN4;
+    static u8 mcfw[1400]                  ALIGN4;
+    static u8 req_buf[3600]               ALIGN4;
+    static u8 rsp_buf[768]                ALIGN4;
+
+    const u8 ap_mac[6]  = { 0x02,0x50,0x4B,0x49,0x4F,0x01 };
+    const u8 cli_mac[6] = { 0x02,0xC1,0x1E,0x00,0x00,0x02 };
+
+    /* 1. Build a real Ed25519 root keypair + fingerprint + valid ESP32-S3 image */
+    u8 root_seed[32], root_prv[64], root_pub[32], root_fp[32];
+    memset(root_seed, 0x3C, 32);
+    mc_ed25519_from_seed(root_seed, root_prv, root_pub);
+    mc_sha256(root_pub, 32, root_fp);
+
+    memset(img, 0, sizeof(img));
+    img[0] = (u8)OTA_ESP_IMAGE_MAGIC; /* 0xE9 */
+    img[1] = 4u;                      /* segment count <= 16 */
+    img[12] = 9u; img[13] = 0u;       /* chip_id = 9 (ESP32-S3) */
+    img[23] = 1u;                     /* hash_appended = 1 */
+    for (u32 i = 24u; i < sizeof(img) - 32u; i++) img[i] = (u8)((i * 37u + 11u) & 0xFFu);
+    mc_sha256(img, sizeof(img) - 32u, img + sizeof(img) - 32u);
+
+    u32 mcfw_len = apota_build_mcfw(mcfw, 1u, 1u, 325u, img, sizeof(img), "D325", root_prv, root_pub);
+    CHECK(mcfw_len > sizeof(img) + 100u, "AP-OTA signed .mcfw built");
+
+    /* 2. Init real OtaSession + policy + AP HTTP OTA runtime */
+    memset(g_test_ota_stage, 0xAA, sizeof(g_test_ota_stage));
+    g_test_ota_activate_cnt = 0;
+    g_test_ota_activated_sz = 0;
+    mc_ota_init(g_test_ota_sess, &g_test_ota_vt, (void *)0);
+    TestRelPolicy pol;
+    memset(&pol, 0, sizeof(pol));
+    pol.roots       = root_fp;
+    pol.roots_count = 1u;
+    pol.board       = 1u;
+    pol.role        = 1u;
+    pol.min_counter = 324u;
+    mc_ota_set_policy(g_test_ota_sess, &pol, 1u, 1u, 324u);
+
+    u32 now_ms = 50000u;
+    g_hal_tx_qn = 0; g_hal_tx_len = 0; g_hal_rx_len = 0;
+    CHECK_EQ((u32)mc_wifi_rt_start_ap_ota((const u8 *)"MeshCore-OTA", 12,
+                                          (const u8 *)"", 0, 654321u, now_ms), 0u,
+             "AP-OTA start_ap_ota ok");
+    g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+    g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+    memcpy(g_wifi_mac + WIFI_OFF_PEER_MAC, cli_mac, 6);
+    mc_net_arp_update(g_wifi_net, 0x0204A8C0u, cli_mac);
+
+    mc_wifi_init(cli_mac_st, cli_mac, WIFI_MODE_STA, (const u8 *)"MeshCore-OTA", 12, (const u8 *)"", 0);
+    cli_mac_st[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+    cli_mac_st[WIFI_OFF_FLAGS] = 0u;
+    memcpy(cli_mac_st + WIFI_OFF_BSSID, ap_mac, 6);
+    mc_net_init(cli_net, cli_mac, 0u);
+    wr_le32(cli_net + NET_OFF_IP,   0x0204A8C0u);
+    wr_le32(cli_net + NET_OFF_MASK, 0x00FFFFFFu);
+    wr_le32(cli_net + NET_OFF_GW,   0x0104A8C0u);
+    mc_net_arp_update(cli_net, 0x0104A8C0u, ap_mac);
+
+    /* Case A: GET /update serves HTML form with multipart/form-data, code input, file input & onsubmit */
+    {
+        const char *get_u = "GET /update HTTP/1.1\r\nHost: 192.168.4.1\r\nConnection: close\r\n\r\n";
+        u32 rl = apota_http_txrx(cli_mac_st, cli_net, (const u8 *)get_u, (u32)strlen(get_u),
+                                 256u, 0u, rsp_buf, sizeof(rsp_buf), &now_ms);
+        CHECK(t_strfind((const char *)rsp_buf, rl, "200 OK") >= 0, "AP-OTA GET /update 200 OK");
+        CHECK(t_strfind((const char *)rsp_buf, rl, "enctype=\"multipart/form-data\"") >= 0,
+              "AP-OTA form has multipart/form-data");
+        CHECK(t_strfind((const char *)rsp_buf, rl, "name=code") >= 0, "AP-OTA form has code input");
+        CHECK(t_strfind((const char *)rsp_buf, rl, "type=file") >= 0, "AP-OTA form has file input");
+        CHECK(t_strfind((const char *)rsp_buf, rl, "onsubmit=") >= 0, "AP-OTA form updates action code");
+    }
+
+    /* Case B: Wrong code -> 403 Forbidden, no slot activation */
+    {
+        const char *bad = "POST /update?code=111111 HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Length: 4\r\n\r\nTEST";
+        u32 rl = apota_http_txrx(cli_mac_st, cli_net, (const u8 *)bad, (u32)strlen(bad),
+                                 256u, 0u, rsp_buf, sizeof(rsp_buf), &now_ms);
+        CHECK(t_strfind((const char *)rsp_buf, rl, "403 Forbidden") >= 0, "AP-OTA wrong code -> 403");
+        CHECK_EQ(g_test_ota_activate_cnt, 0u, "AP-OTA wrong code does not activate slot");
+    }
+
+    /* Helper macro-like builder for browser-style multipart POST (code field BEFORE file field) */
+    const char *bdy = "----OmmeshFormBoundary7MA4YWxkTrZu0gW";
+    const char *mp_pre =
+        "------OmmeshFormBoundary7MA4YWxkTrZu0gW\r\n"
+        "Content-Disposition: form-data; name=\"code\"\r\n\r\n"
+        "654321\r\n"
+        "------OmmeshFormBoundary7MA4YWxkTrZu0gW\r\n"
+        "Content-Disposition: form-data; name=\"f\"; filename=\"heltec-v4-repeater.mcfw\"\r\n"
+        "Content-Type: application/octet-stream\r\n\r\n";
+    const char *mp_suf = "\r\n------OmmeshFormBoundary7MA4YWxkTrZu0gW--\r\n";
+    u32 pre_l = (u32)strlen(mp_pre);
+    u32 suf_l = (u32)strlen(mp_suf);
+    u32 body_l = pre_l + mcfw_len + suf_l;
+
+    /* Format decimal body_l without hardware division (Xtensa dc232b safe) */
+    char cl_str[16];
+    u32 cl_n = 0, tmp_v = body_l;
+    char rev[16];
+    do {
+        u32 q = 0;
+        while (tmp_v >= 10u) { tmp_v -= 10u; q++; }
+        rev[cl_n++] = (char)('0' + tmp_v);
+        tmp_v = q;
+    } while (tmp_v > 0u);
+    for (u32 i = 0; i < cl_n; i++) cl_str[i] = rev[cl_n - 1u - i];
+    cl_str[cl_n] = '\0';
+
+    /* Build realistic >1100B browser HTTP headers to verify large-header buffer & split-header parsing */
+    static char long_hdr[1400];
+    u32 hp = 0;
+    const char *h1 = "POST /update?code=654321 HTTP/1.1\r\nHost: 192.168.4.1\r\nConnection: close\r\nContent-Length: ";
+    memcpy(long_hdr + hp, h1, strlen(h1)); hp += (u32)strlen(h1);
+    memcpy(long_hdr + hp, cl_str, cl_n);   hp += cl_n;
+    const char *h2 = "\r\nContent-Type: multipart/form-data; boundary=";
+    memcpy(long_hdr + hp, h2, strlen(h2)); hp += (u32)strlen(h2);
+    memcpy(long_hdr + hp, bdy, strlen(bdy)); hp += (u32)strlen(bdy);
+    const char *h3 =
+        "\r\nOrigin: http://192.168.4.1\r\nReferer: http://192.168.4.1/update\r\n"
+        "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 Edg/135.0.0.0\r\n"
+        "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8\r\n"
+        "Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7\r\n";
+    memcpy(long_hdr + hp, h3, strlen(h3)); hp += (u32)strlen(h3);
+    /* Pad with realistic browser headers past 1100 bytes */
+    for (u32 k = 0; k < 10u; k++) {
+        const char *padh = "X-Browser-Test-Header: 0123456789abcdef0123456789abcdef0123456789abcdef\r\n";
+        memcpy(long_hdr + hp, padh, strlen(padh)); hp += (u32)strlen(padh);
+    }
+    memcpy(long_hdr + hp, "\r\n", 2); hp += 2u;
+    CHECK(hp > 1100u && hp < sizeof(long_hdr), "AP-OTA realistic browser HTTP headers > 1100B");
+
+    /* Case C: Corrupted .mcfw (1 bit flipped inside image -> SHA-256 mismatch) -> 400 OTA failed, no slot switch */
+    {
+        u32 rp = 0;
+        memcpy(req_buf + rp, long_hdr, hp); rp += hp;
+        memcpy(req_buf + rp, mp_pre, pre_l); rp += pre_l;
+        memcpy(req_buf + rp, mcfw, mcfw_len);
+        req_buf[rp + mcfw_len - 100u] ^= 0x01u; /* corrupt 1 bit in image payload */
+        rp += mcfw_len;
+        memcpy(req_buf + rp, mp_suf, suf_l); rp += suf_l;
+
+        u32 rl = apota_http_txrx(cli_mac_st, cli_net, req_buf, rp, 480u, 0u, rsp_buf, sizeof(rsp_buf), &now_ms);
+        CHECK(t_strfind((const char *)rsp_buf, rl, "400 Bad Request") >= 0, "AP-OTA corrupt .mcfw -> 400");
+        CHECK(t_strfind((const char *)rsp_buf, rl, "OTA failed") >= 0, "AP-OTA corrupt .mcfw body");
+        {
+            extern u32 g_ui_ota_err;
+            CHECK_EQ(g_ui_ota_err, 0u, "AP-OTA corrupt .mcfw cleaned UI error via OTA_ABORT");
+        }
+        CHECK_EQ(g_test_ota_activate_cnt, 0u, "AP-OTA corrupt .mcfw does not activate slot");
+        CHECK_EQ(mc_ota_get_state(g_test_ota_sess), 0u, "AP-OTA corrupt .mcfw aborts OtaSession");
+    }
+
+    /* Case D: Interrupted upload (client sends half of multipart .mcfw then FIN) -> no activation, clean recovery */
+    {
+        u32 rp = 0;
+        memcpy(req_buf + rp, long_hdr, hp); rp += hp;
+        memcpy(req_buf + rp, mp_pre, pre_l); rp += pre_l;
+        memcpy(req_buf + rp, mcfw, mcfw_len / 2u); rp += mcfw_len / 2u;
+
+        apota_http_txrx(cli_mac_st, cli_net, req_buf, rp, 420u, 1u, rsp_buf, sizeof(rsp_buf), &now_ms);
+        CHECK_EQ(g_test_ota_activate_cnt, 0u, "AP-OTA interrupted upload does not activate slot");
+        CHECK_EQ(mc_ota_get_state(g_test_ota_sess), 0u, "AP-OTA interrupted upload aborts OtaSession");
+
+        /* Immediately verify GET /update recovers cleanly after aborted multipart stream */
+        const char *get_u = "GET /update HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n";
+        u32 rl = apota_http_txrx(cli_mac_st, cli_net, (const u8 *)get_u, (u32)strlen(get_u),
+                                 128u, 0u, rsp_buf, sizeof(rsp_buf), &now_ms);
+        CHECK(t_strfind((const char *)rsp_buf, rl, "200 OK") >= 0, "AP-OTA GET /update recovers after abort");
+        CHECK(t_strfind((const char *)rsp_buf, rl, "ommesh-fw OTA") >= 0, "AP-OTA HTML intact after abort");
+    }
+
+    /* Case E: Valid browser multipart upload of signed .mcfw -> verifies, writes, activates slot & returns 200 OK */
+    {
+        u32 rp = 0;
+        memcpy(req_buf + rp, long_hdr, hp); rp += hp;
+        memcpy(req_buf + rp, mp_pre, pre_l); rp += pre_l;
+        memcpy(req_buf + rp, mcfw, mcfw_len); rp += mcfw_len;
+        memcpy(req_buf + rp, mp_suf, suf_l); rp += suf_l;
+
+        u32 rl = apota_http_txrx(cli_mac_st, cli_net, req_buf, rp, 420u, 0u, rsp_buf, sizeof(rsp_buf), &now_ms);
+        CHECK(t_strfind((const char *)rsp_buf, rl, "200 OK") >= 0, "AP-OTA valid signed .mcfw -> 200 OK");
+        CHECK_EQ(g_test_ota_activate_cnt, 1u, "AP-OTA activated new OTA slot exactly once");
+        CHECK_EQ(g_test_ota_activated_sz, sizeof(img), "AP-OTA activated exact image size");
+        CHECK_EQ(mc_ota_get_state(g_test_ota_sess), 2u, "AP-OTA OtaSession state == INSTALLED (2)");
+        CHECK_MEM(g_test_ota_stage, img, sizeof(img), "AP-OTA flash stage matches signed image byte-for-byte");
+    }
+
+    mc_wifi_rt_stop();
+    t_pass("AP HTTP OTA (/update) End-to-End: Form, 403, Corrupt 400, FIN Abort Recovery & Signed .mcfw Install");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Pure-ASM Lightweight Wi-Fi Stack Tests ===\n");
     test_wpa2_crypto();
     test_wifi_mac();
     test_net_ip_tcp();
     test_wifi_apps();
+    test_ap_http_ota_e2e();
     t_puts("=== ALL WI-FI TESTS COMPLETE ===\n");
     return 0;
 }

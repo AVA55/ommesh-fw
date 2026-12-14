@@ -1278,6 +1278,18 @@ static void wrt_ap_ota_reset(void) {
     g_apota_owner     = 0u;
 }
 
+static void wrt_ap_ota_abort(void) {
+    if (g_apota_st != 0u || g_apota_owner != 0u) {
+        u32 (*ota_fn)(u8, const u8 *, u32, u8 *, u32) =
+            (u32 (*)(u8, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_ota_dispatch_active);
+        if (ota_fn) {
+            u8 rsp[8];
+            ota_fn((u8)REQ_TYPE_OTA_ABORT, NULL, 0u, rsp, sizeof(rsp));
+        }
+    }
+    wrt_ap_ota_reset();
+}
+
 static u32 wrt_ap_ota_flush_chunk(u32 (*ota_fn)(u8, const u8 *, u32, u8 *, u32)) {
     if (g_apota_cbuf_len == 0u) return 1u;
     u8 req[2u + sizeof(g_apota_cbuf)];
@@ -1435,8 +1447,12 @@ static u32 wrt_ap_ota_feed(const u8 *chunk, u32 len, u32 content_len, u32 is_don
         if (!wrt_ap_ota_flush_chunk(ota_fn)) return 0u;
         u8 allow_nrb = 0u, rsp[8];
         u32 rl = ota_fn((u8)REQ_TYPE_OTA_COMMIT, &allow_nrb, 1u, rsp, sizeof(rsp));
-        wrt_ap_ota_reset();
-        return (rl >= 1u && rsp[0] == (u8)OTA_ERR_OK) ? 1u : 0u;
+        if (rl >= 1u && rsp[0] == (u8)OTA_ERR_OK) {
+            wrt_ap_ota_reset();
+            return 1u;
+        }
+        g_apota_st = 3u;
+        return 0u;
     }
     return 1u;
 }
@@ -2718,8 +2734,8 @@ rx_poll:;
                 i32 lsk = mc_tcp_listen(&g_wifi_net, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
                 if (lsk >= 0) g_wifi_app.comp_listen_sock = (u8)lsk;
             } else if (app_sock == (u32)g_wifi_app.ota_sock) {
-                g_wifi_app.ota_phase = 0u;
-                wrt_ap_ota_reset();
+                mc_wapp_ota_abort_conn(&g_wifi_app);
+                wrt_ap_ota_abort();
                 if (g_wifi_app.ota_active != 0u) {
                     i32 osk = mc_tcp_listen(&g_wifi_net, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA);
                     if (osk >= 0) g_wifi_app.ota_sock = (u8)osk;
@@ -2776,17 +2792,23 @@ rx_poll:;
                             "HTTP/1.0 400 Bad Request\r\nConnection: close\r\n\r\nOTA failed\n";
                         rsp_len = (u32)(sizeof(k_err400) - 1u);
                         memcpy(g_wifi_app_tx, k_err400, rsp_len);
-                        g_wifi_app.ota_done_ok = 0u;
-                        g_wifi_app.ota_phase   = 0u;
-                        wrt_ap_ota_reset();
+                        mc_wapp_ota_abort_conn(&g_wifi_app);
+                        wrt_ap_ota_abort();
                         hrc = -1;
                     }
                 } else if (hrc == 1 || hrc == 2 || hrc < 0) {
-                    wrt_ap_ota_reset();
+                    wrt_ap_ota_abort();
+                }
+                u32 peer_fin = (app_sock < TCPSOCK_MAX &&
+                                g_wifi_net.socks[app_sock].state == TCP_ST_CLOSE_WAIT) ? 1u : 0u;
+                if (peer_fin && (hrc == 0 || hrc == 3)) {
+                    /* Client closed connection mid-headers or mid-upload: abort cleanly */
+                    mc_wapp_ota_abort_conn(&g_wifi_app);
+                    wrt_ap_ota_abort();
+                    hrc = -1;
                 }
                 if (rsp_len > 0u) wrt_tcp_tx(app_sock, g_wifi_app_tx, rsp_len);
-                if (hrc == 1 || hrc == 2 || hrc == 4 || hrc < 0 ||
-                    (app_sock < TCPSOCK_MAX && g_wifi_net.socks[app_sock].state == TCP_ST_CLOSE_WAIT)) {
+                if (hrc == 1 || hrc == 2 || hrc == 4 || hrc < 0 || peer_fin) {
                     u32 clen = mc_tcp_close(&g_wifi_net, app_sock, g_wifi_eth_tx);
                     if (clen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, clen);
                     if (g_wifi_net.socks[app_sock].state == TCP_ST_CLOSED &&

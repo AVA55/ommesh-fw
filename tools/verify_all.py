@@ -267,7 +267,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 _rel_mod(arch, "proto", "bridge_net"),
                 _rel_mod(arch, "proto", "timesync"),
                 _rel_mod(arch, "proto", "timeserve"),
-                *net, *crt, "tests/test_wifi.c",
+                *ota, *net, *crt, "tests/test_wifi.c",
             ]),
             ("sensors", f"{arch}-sensors", arch, [
                 *crypto, *core,

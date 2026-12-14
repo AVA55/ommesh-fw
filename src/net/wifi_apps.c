@@ -15,7 +15,7 @@ static const char k_wa_http_400[] = "HTTP/1.0 400 Bad Request\r\nConnection: clo
 static const char k_wa_http_200[] = "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\nOK\n";
 static const u8   k_wa_bcast[6]   = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
-static u8  g_wa_ota_hdr[1024];
+static u8  g_wa_ota_hdr[2048];
 static u16 g_wa_ota_hdr_len;
 static u8  g_wa_ota_mp_mode;     /* 0=raw, 1=seeking file part hdr, 2=streaming file, 3=done */
 static u8  g_wa_ota_mp_bdy[72];  /* "\r\n--" + boundary */
@@ -103,6 +103,15 @@ void mc_wapp_ota_start(WifiAppState *app, u32 code, u32 now_ms) {
     app->ota_active      = 1u;
     app->ota_phase       = 0u;
     app->ota_start_ms    = now_ms;
+    app->ota_content_len = 0u;
+    app->ota_rx_bytes    = 0u;
+    app->ota_done_ok     = 0u;
+}
+
+void mc_wapp_ota_abort_conn(WifiAppState *app) {
+    wa_ota_reset_parser();
+    if (!app) return;
+    app->ota_phase       = 0u;
     app->ota_content_len = 0u;
     app->ota_rx_bytes    = 0u;
     app->ota_done_ok     = 0u;
@@ -260,6 +269,13 @@ i32 mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now
         if (cl >= 0) {
             u32 off = (u32)cl + 15u;
             app->ota_content_len = wa_parse_u32(g_wa_ota_hdr + off, hlen - off);
+        }
+        if (app->ota_content_len == 0u) {
+            u32 n = (u32)(sizeof(k_wa_http_400) - 1u);
+            memcpy(http_rsp, k_wa_http_400, n);
+            *rsp_len_out = n;
+            wa_ota_reset_parser();
+            return -1;
         }
 
         /* Detect optional multipart/form-data boundary */
