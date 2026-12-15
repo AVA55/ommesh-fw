@@ -4309,6 +4309,87 @@ static void test_21_plain_retry_coalescing(void) {
     t_pass("normal_companion_plain_text_retry_coalescing");
 }
 
+
+/* Companion A hears only relay R; target B hears only R. */
+static void test_routed_cli_return(void) {
+    u8 cmd[4] = { CMD_DEVICE_QUERY, 14u };
+    u8 secret[32], plain[12] = {0};
+    init_node(t_node_a, SEED_A, "CliSender", MC_ADV_TYPE_CHAT);
+    init_node(t_node_r, SEED_R, "CliRelay", MC_ADV_TYPE_REPEATER);
+    init_node(t_node_b, SEED_B, "CliTarget", MC_ADV_TYPE_REPEATER);
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    g_comp_contact_cnt = 0u;
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    g_rptr_admin_cnt = 0u;
+    mc_mcep_queue_reset();
+    send_cmd(t_node_a, cmd, 2u);
+    add_contact_cmd(t_node_a, t_node_b, MC_ADV_TYPE_REPEATER, OUT_PATH_UNKNOWN);
+    CHECK(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_b + NODE_OFF_PUB_KEY, secret),
+          "cli_route_pair_secret");
+    CHECK_EQ(mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 1770040100u),
+             1u, "cli_route_admin");
+
+    for (u32 mode = 0u; mode < 4u; ++mode) {
+        /* Unknown return path; learned one-hop; learned zero-hop; explicit flood. */
+        if (mode == 1u || mode == 2u) {
+            memset(t_pkt1, 0, sizeof(t_pkt1));
+            memset(plain, 0, sizeof(plain));
+            t_pkt1[PKT_OFF_HEADER] = (MC_PT_PATH << 2) | MC_ROUTE_DIRECT;
+            t_pkt1[PKT_OFF_PAYLOAD] = t_node_b[NODE_OFF_PUB_KEY];
+            t_pkt1[PKT_OFF_PAYLOAD + 1u] = t_node_a[NODE_OFF_PUB_KEY];
+            u32 npath = (mode == 1u) ? 2u : 0u;
+            plain[0] = (mode == 1u) ? 0x41u : 0u;
+            if (npath) memcpy(plain + 1u, t_node_r + NODE_OFF_PUB_KEY, npath);
+            plain[1u + npath] = 0xFFu;
+            wr_le32(plain + 2u + npath, mode);
+            u32 n = mc_encrypt_then_mac(secret, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 6u + npath);
+            wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(n + 2u));
+            if (mode == 1u) {
+                t_pkt1[PKT_OFF_PATH_LEN] = 0x41u;
+                memcpy(t_pkt1 + PKT_OFF_PATH, t_node_r + NODE_OFF_PUB_KEY, 2u);
+                CHECK_EQ(mc_mesh_route_rx(t_node_r, t_pkt1), ROUTE_FORWARD_DIRECT, "cli_path_forward");
+            }
+            CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "cli_path_rx");
+            CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "cli_path_learned");
+            CHECK_EQ(rd_le16(t_pkt3 + PKT_OFF_PAYLOAD_LEN), 0u, "cli_path_no_reply");
+        }
+
+        memset(t_pkt1, 0, sizeof(t_pkt1));
+        t_pkt1[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | (mode == 3u ? MC_ROUTE_FLOOD : MC_ROUTE_DIRECT));
+        t_pkt1[PKT_OFF_PAYLOAD] = t_node_b[NODE_OFF_PUB_KEY];
+        t_pkt1[PKT_OFF_PAYLOAD + 1u] = t_node_a[NODE_OFF_PUB_KEY];
+        wr_le32(plain, 1770040200u + mode);
+        plain[4] = (u8)(MC_TXT_TYPE_CLI_COMMAND << 2);
+        memcpy(plain + 5u, "ver", 4u);
+        u32 n = mc_encrypt_then_mac(secret, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 9u);
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(n + 2u));
+        if (mode < 2u) {
+            t_pkt1[PKT_OFF_PATH_LEN] = 0x41u;
+            memcpy(t_pkt1 + PKT_OFF_PATH, t_node_r + NODE_OFF_PUB_KEY, 2u);
+            CHECK_EQ(mc_mesh_route_rx(t_node_r, t_pkt1), ROUTE_FORWARD_DIRECT, "cli_request_forward");
+            CHECK_EQ(t_pkt1[PKT_OFF_PATH_LEN], 0x40u, "cli_request_pop");
+        }
+        wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770040300u + mode);
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "cli_target_handles_ver");
+        CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "cli_no_plain_dm_ack");
+        if (mode < 2u) {
+            u32 forward = (mode == 0u) ? ROUTE_FORWARD_FLOOD : ROUTE_FORWARD_DIRECT;
+            CHECK_EQ(mc_mesh_route_rx(t_node_r, t_pkt3), forward, "cli_reply_must_cross_relay");
+        } else {
+            CHECK_EQ(t_pkt3[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK,
+                     mode == 3u ? MC_ROUTE_FLOOD : MC_ROUTE_DIRECT, "cli_unchanged_control_route");
+        }
+        CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt3, t_push, t_pkt2), 4u, "cli_companion_receives");
+        CHECK_EQ(t_push[3], PUSH_CODE_MSG_WAITING, "cli_companion_notifies");
+        cmd[0] = CMD_SYNC_NEXT_MESSAGE;
+        CHECK(send_cmd(t_node_a, cmd, 1u) > 19u, "cli_app_can_read_reply");
+        CHECK_EQ(t_out[14], MC_TXT_TYPE_CLI_DATA, "cli_app_gets_cli_type");
+        CHECK_MEM(t_out + 19, "ommesh-fw", 9u, "cli_app_gets_ver");
+    }
+    t_pass("routed_cli_return_reaches_companion");
+}
+
 void test_rs291_prefs(void);
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
@@ -4334,6 +4415,7 @@ int test_main(void) {
     test_20_direct_resend_and_ack_reliability();
     test_21_plain_retry_coalescing();
     test_rs291_prefs();
+    test_routed_cli_return();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }
