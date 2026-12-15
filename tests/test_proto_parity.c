@@ -4390,6 +4390,133 @@ static void test_routed_cli_return(void) {
     t_pass("routed_cli_return_reaches_companion");
 }
 
+/* Exercise the normal app-facing SEND_TXT command, stored outbound route and
+ * the actual relay handlers. Only adjacent radios in this chain hear a packet. */
+static void test_multihop_cli_with_caps(void) {
+    static ALIGN4 u8 relays[3][NODE_STRUCT_SIZE];
+    const u32 caps_case_count = 7u;
+    for (u32 hops = 2u; hops <= 3u; ++hops) {
+        u32 width = hops; /* Exercise two- and three-byte hashes. */
+        const u8 width_bits = (u8)((width - 1u) << 6);
+        for (u32 c = 0u; c < caps_case_count; ++c) {
+            /* Learned return, flood cap at limit, cap one below path length,
+             * unscoped cap at limit, unscoped blocked, AVA5-like 32/16,
+             * and an alternate return link that skips one relay. */
+            u32 known = c == 0u || c == 6u;
+            u32 back_hops = (c == 6u) ? hops - 1u : hops;
+            u32 blocked = c == 2u || c == 4u;
+            u32 serial = 10u * hops + c;
+            init_node(t_node_a, SEED_A, "CliSender", MC_ADV_TYPE_CHAT);
+            init_node(t_node_b, SEED_B, "CliTarget", MC_ADV_TYPE_REPEATER);
+            wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1770060100u + serial);
+            wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770060200u + serial);
+            u8 forward[9], reverse[9], back_idx[3];
+            for (u32 i = 0u; i < hops; ++i) {
+                u8 seed[32];
+                memcpy(seed, SEED_R, sizeof(seed));
+                seed[0] ^= (u8)i;
+                init_node(relays[i], seed, "CliRelay", MC_ADV_TYPE_REPEATER);
+                u16 flags = 1u | NODE_FLAG_FLOOD_MAX_SET;
+                relays[i][NODE_OFF_MAX_HOPS] = (u8)((c <= 2u) ? hops - (c == 2u) : (c == 5u ? 32u : 63u));
+                if (known || c >= 3u) {
+                    flags |= NODE_FLAG_FLOOD_UNSCOPED_SET;
+                    relays[i][NODE_OFF_FLOOD_MAX_UNSCOPED] = (u8)((c == 3u) ? hops : (c == 5u ? 16u : 0u));
+                }
+                wr_le16(relays[i] + NODE_OFF_FLAGS, flags);
+                memcpy(forward + i * width, relays[i] + NODE_OFF_PUB_KEY, width);
+            }
+            for (u32 i = 0u; i < back_hops; ++i) {
+                back_idx[i] = (u8)(hops - 1u - i - ((c == 6u && i != 0u) ? 1u : 0u));
+                memcpy(reverse + i * width, relays[back_idx[i]] + NODE_OFF_PUB_KEY, width);
+            }
+            g_comp_contact_cnt = g_msgq_count = g_msgq_head = g_rptr_admin_cnt = 0u;
+            mc_mcep_queue_reset();
+            CHECK_EQ(mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 1770060000u),
+                     1u, "multi_cli_admin");
+            u8 cmd[148] = { CMD_DEVICE_QUERY, 14u };
+            send_cmd(t_node_a, cmd, 2u);
+            memset(cmd, 0, sizeof(cmd));
+            cmd[0] = CMD_ADD_UPDATE_CONTACT;
+            memcpy(cmd + 1u, t_node_b + NODE_OFF_PUB_KEY, 32u);
+            cmd[33] = MC_ADV_TYPE_REPEATER;
+            cmd[35] = (u8)(width_bits | hops);
+            memcpy(cmd + 36u, forward, hops * width);
+            CHECK_EQ(send_cmd(t_node_a, cmd, sizeof(cmd)), 4u, "multi_cli_contact_path_set");
+
+            if (known) {
+                u8 secret[32], plain[15] = {0};
+                CHECK(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_b + NODE_OFF_PUB_KEY, secret),
+                      "multi_cli_pair_secret");
+                memset(t_pkt1, 0, sizeof(t_pkt1));
+                t_pkt1[PKT_OFF_HEADER] = (MC_PT_PATH << 2) | MC_ROUTE_DIRECT;
+                t_pkt1[PKT_OFF_PATH_LEN] = (u8)(width_bits | hops);
+                memcpy(t_pkt1 + PKT_OFF_PATH, forward, hops * width);
+                t_pkt1[PKT_OFF_PAYLOAD] = t_node_b[NODE_OFF_PUB_KEY];
+                t_pkt1[PKT_OFF_PAYLOAD + 1u] = t_node_a[NODE_OFF_PUB_KEY];
+                plain[0] = (u8)(width_bits | back_hops);
+                memcpy(plain + 1u, reverse, back_hops * width);
+                plain[1u + back_hops * width] = 0xFFu;
+                wr_le32(plain + 2u + back_hops * width, serial);
+                u32 n = mc_encrypt_then_mac(secret, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 6u + back_hops * width);
+                wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(n + 2u));
+                for (u32 i = 0u; i < hops; ++i)
+                    CHECK_EQ(mc_mesh_route_rx(relays[i], t_pkt1), ROUTE_FORWARD_DIRECT, "multi_cli_path_forward");
+                CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "multi_cli_path_target");
+                CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "multi_cli_reverse_learned");
+            }
+
+            memset(cmd, 0, sizeof(cmd));
+            cmd[0] = CMD_SEND_TXT_MSG;
+            cmd[1] = MC_TXT_TYPE_CLI_COMMAND;
+            memcpy(cmd + 7u, t_node_b + NODE_OFF_PUB_KEY, 6u);
+            memcpy(cmd + 13u, "ver", 3u);
+            CHECK_EQ(send_cmd(t_node_a, cmd, 16u), 13u, "multi_cli_companion_sends");
+            memcpy(t_pkt1, g_comp_tx_pkt, sizeof(t_pkt1));
+            CHECK_EQ(t_pkt1[PKT_OFF_PATH_LEN], width_bits | hops, "multi_cli_forward_unchanged");
+            CHECK_MEM(t_pkt1 + PKT_OFF_PATH, forward, hops * width, "multi_cli_uses_saved_route");
+            for (u32 i = 0u; i < hops; ++i) {
+                CHECK_EQ(mc_mesh_route_rx(relays[i], t_pkt1), ROUTE_FORWARD_DIRECT, "multi_cli_ver_forward");
+                CHECK_EQ(t_pkt1[PKT_OFF_PATH_LEN], width_bits | (hops - i - 1u), "multi_cli_pop_one");
+            }
+            CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "multi_cli_ver_local");
+            CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "multi_cli_ver_exec");
+            CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "multi_cli_no_plain_ack");
+            CHECK_EQ(t_pkt3[PKT_OFF_PATH_LEN], width_bits | (known ? back_hops : 0u), "multi_cli_reply_path");
+            if (known) CHECK_MEM(t_pkt3 + PKT_OFF_PATH, reverse, back_hops * width, "multi_cli_reverse_order");
+
+            u32 forwarded = 0u;
+            for (u32 i = 0u; i < back_hops; ++i) {
+                u32 act = mc_mesh_route_rx(relays[back_idx[i]], t_pkt3);
+                if ((c == 2u && i == hops - 1u) || c == 4u) {
+                    CHECK_EQ(act, ROUTE_LOCAL, "multi_cli_respects_flood_cap");
+                    break;
+                }
+                CHECK_EQ(act, known ? ROUTE_FORWARD_DIRECT : ROUTE_FORWARD_FLOOD, "multi_cli_ver_reply_forward");
+                ++forwarded;
+            }
+            CHECK_EQ(forwarded, c == 2u ? hops - 1u : (c == 4u ? 0u : back_hops), "multi_cli_forward_count");
+            cmd[0] = CMD_SYNC_NEXT_MESSAGE;
+            if (!blocked) {
+                CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt3, t_push, t_pkt2), 4u, "multi_cli_reply_received");
+                CHECK(send_cmd(t_node_a, cmd, 1u) > 27u, "multi_cli_reply_available_to_app");
+                CHECK_EQ(t_out[14], MC_TXT_TYPE_CLI_DATA, "multi_cli_reply_type");
+                CHECK_MEM(t_out + 19u, "ommesh-fw", 9u, "multi_cli_reply_ver");
+            } else {
+                CHECK_EQ(send_cmd(t_node_a, cmd, 1u), 4u, "multi_cli_no_delivery_beyond_cap");
+                CHECK_EQ(t_out[3], RESP_CODE_NO_MORE_MSGS, "multi_cli_no_response_when_blocked");
+            }
+
+            cmd[0] = CMD_GET_CONTACT_BY_KEY;
+            memcpy(cmd + 1u, t_node_b + NODE_OFF_PUB_KEY, 32u);
+            CHECK(send_cmd(t_node_a, cmd, 33u) >= 103u, "multi_cli_read_back_route");
+            CHECK_EQ(t_out[38], width_bits | hops, "multi_cli_outbound_still_saved");
+            CHECK_MEM(t_out + 39u, forward, hops * width, "multi_cli_outbound_not_overwritten");
+        }
+        t_pass(hops == 2u ? "cli_two_hops_with_configured_flood_caps"
+                         : "cli_three_hops_with_configured_flood_caps");
+    }
+}
+
 void test_rs291_prefs(void);
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
@@ -4416,6 +4543,7 @@ int test_main(void) {
     test_21_plain_retry_coalescing();
     test_rs291_prefs();
     test_routed_cli_return();
+    test_multihop_cli_with_caps();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }
