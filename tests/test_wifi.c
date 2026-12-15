@@ -2198,6 +2198,7 @@ static void test_wifi_liveness_regressions(void) {
         g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
         wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
         wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
         wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000100u);
         mc_net_arp_update(g_wifi_net, 0x0104A8C0u, ap_mac);
 

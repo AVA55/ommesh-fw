@@ -1101,6 +1101,7 @@ static void wrt_mqtt_poll(const NodeState *node, u32 now_ms) {
                     g_wifi_dns_tries++;
                     u32 elen = mc_net_build_dns_to(&g_wifi_net, dns_ip, (const u8 *)k_om_host, 12u, g_wifi_eth_tx);
                     wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                    wrt_ps_hold_awake(now_ms, 500u);
                 }
                 g_wifi_om_dns_ms = now_ms;
             }
@@ -2594,6 +2595,9 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
             } else if (wrt_mqtt_needs_wake(now_ms)) {
                 now_ms = wrt_ps_wake(now_ms, 0u);
 #endif
+            } else if (g_wifi_net.dhcp_state == DHCP_ST_BOUND && g_wifi_net.sntp_epoch == 0u &&
+                       g_wifi_node_ptr && (u32)(now_ms - g_wifi_dns_ms) >= 60000u) {
+                now_ms = wrt_ps_wake(now_ms, 0u);
             } else if (g_wifi_net.dhcp_state == DHCP_ST_BOUND && g_wifi_unicast_rx_ms != 0u &&
                        (u32)(now_ms - g_wifi_unicast_rx_ms) >= 20000u) {
                 now_ms = wrt_ps_wake(now_ms, 0u);
@@ -2901,6 +2905,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                         g_wifi_dns_tries++;
                         u32 elen = mc_net_build_dns_to(&g_wifi_net, dns_ip, (const u8 *)k_om_host, 12u, g_wifi_eth_tx);
                         wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                        wrt_ps_hold_awake(now_ms, 500u);
                     }
 #if !defined(ROLE_COMPANION)
                     g_wifi_om_dns_ms = now_ms;
@@ -2944,6 +2949,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                         g_wifi_dns_ms = now_ms;
                         u32 tries = g_wifi_sntp_tries++;
                         if (tries >= 5u && mc_umod32(tries, 5u) == 0u &&
+                            wrt_om_ip() != 0u &&
                             !g_wifi_sntp_http_inflight && g_wifi_app.tf_state == 0u) {
                             /* Fallback to HTTP /time/<nonce> on nw.ommesh.ru when UDP 123 is blocked */
                             u8 nonce8[8];
@@ -2951,11 +2957,13 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                             mc_wr_le32(nonce8 + 4u, tries ^ mc_rd_le32(nd->pub_key));
                             if (mc_wifi_rt_timefetch_start(nonce8, k_om_host)) {
                                 g_wifi_sntp_http_inflight = 1u;
+                                wrt_ps_hold_awake(now_ms, 3000u);
                             }
                         } else {
                             u32 sntp_ip = mc_wifi_rt_pick_sntp_ip(tries);
                             u32 elen = mc_net_build_sntp(&g_wifi_net, sntp_ip, g_wifi_eth_tx);
                             wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                            wrt_ps_hold_awake(now_ms, 800u);
                         }
                     } else if (have_clock) {
 #if !defined(ROLE_COMPANION)
@@ -2970,6 +2978,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                         u32 sntp_ip = mc_wifi_rt_pick_sntp_ip(g_wifi_sntp_tries++);
                         u32 elen = mc_net_build_sntp(&g_wifi_net, sntp_ip, g_wifi_eth_tx);
                         wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                        wrt_ps_hold_awake(now_ms, 800u);
                     } else
 #endif
                     {
@@ -3233,13 +3242,19 @@ rx_poll:;
                         } else if (ca < 0) {
                             b->connack_rc = (b->connack_len >= 4u) ? b->connack_buf[3] : 0xFFu;
                             b->last_err   = 4u;
-                            wrt_mqtt_close_and_drop(bi, now_ms, wrt_mqtt_next_backoff(b));
+                            /* Broker replied CONNACK -> DNS IP is valid (do not invalidate DNS).
+                             * On ommesh JWT refusal before SNTP sync, immediately re-arm SNTP/TimeFetch
+                             * and keep radio awake so stale flash clock heals within seconds! */
+                            u32 bo = wrt_mqtt_next_backoff(b);
 #if MC_HAS_WIFI
-                            if (++b->syn_fails >= 3u) {
-                                b->syn_fails = 0u;
-                                wrt_mqtt_dns_invalidate(bi, now_ms);
+                            if (bi == MQTT_IDX_OMMESH && g_wifi_net.sntp_epoch == 0u) {
+                                g_wifi_dns_ms     = now_ms - 60000u;
+                                g_wifi_sntp_tries = 0u;
+                                wrt_ps_hold_awake(now_ms, 3000u);
+                                if (bo > 10000u) bo = 10000u;
                             }
 #endif
+                            wrt_mqtt_close_and_drop(bi, now_ms, bo);
                         }
                     }
                     break;
