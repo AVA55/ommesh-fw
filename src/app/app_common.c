@@ -32,11 +32,11 @@ FwState    g_fw_st    __attribute__((aligned(4)));
 #define SD_APP_VECTORS          0x00026000u
 #if defined(ROLE_COMPANION)
 /* Companion flash map (promicro/t114/t096/mesh-pocket):
- *   0x26000..0x4FFFF (168 KiB) running app
- *   0x50000..0x89FFF (232 KiB std / 224 KiB t096) OTA staging (below BLE_BONDS @ 0x8A000) */
-#define OTA_NRF_STAGE_BASE      0x00050000u
-#define OTA_NRF_STAGE_CAP_STD   0x0003A000u
-#define OTA_NRF_STAGE_CAP_T096  0x00038000u
+ *   0x26000..0x56FFF (196 KiB) running app
+ *   0x57000..0x89FFF (204 KiB std / 196 KiB t096) OTA staging (below BLE_BONDS @ 0x8A000) */
+#define OTA_NRF_STAGE_BASE      0x00057000u
+#define OTA_NRF_STAGE_CAP_STD   0x00033000u
+#define OTA_NRF_STAGE_CAP_T096  0x00031000u
 #else
 /* Repeater flash map (promicro/t114):
  *   0x26000..0x5FFFF (232 KiB) running app
@@ -1034,7 +1034,7 @@ void app_plat_fwstore_mount(void) {
                                 g_esp_run_base, g_esp_run_size,
                                 tb ? *tb : 0u, ts ? *ts : 0u,
                                 mb ? *mb : 0u, 0x10000u,
-                                1u, 1u);
+                                1u, 0u);
     }
 #endif
 }

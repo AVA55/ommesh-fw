@@ -112,6 +112,11 @@ extern u8            g_app_line_buf[192];
 #  define APP_LINE_BUF_CAP 190u
 #endif
 
+#if APP_IS_REPEATER
+extern u8            g_rptr_telem_lpp[128];
+extern u32           g_rptr_telem_lpp_len;
+#endif
+
 #if MC_HAS_DISPLAY
 extern McUiState     g_ui_st;
 extern u8            g_ui_fb[1024];

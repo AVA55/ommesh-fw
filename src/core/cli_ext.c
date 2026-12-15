@@ -289,6 +289,7 @@ static void cmd_set_radio(NodeState *node, const u8 *arg, u32 arg_len, u8 *resp,
     mc_buf_puts(resp, cap, pos, "OK");
 }
 
+#if !defined(ROLE_COMPANION)
 static void cmd_setperm(const u8 *arg, u32 arg_len, u8 *resp, u32 cap, u32 *pos) {
     u32 hex_len = 0u;
     while (hex_len < arg_len && arg[hex_len] != ' ') hex_len++;
@@ -366,6 +367,7 @@ static void cmd_setperm(const u8 *arg, u32 arg_len, u8 *resp, u32 cap, u32 *pos)
 }
 
 extern u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) __attribute__((weak));
+#endif /* !ROLE_COMPANION */
 
 u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) {
     if (!node) return 0u;
@@ -649,6 +651,7 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         return pos;
     }
 
+#if !defined(ROLE_COMPANION)
     /* 28. setperm */
     if ((pfx = mc_str_starts(cmd, cmd_len, "setperm ")) != 0u) {
         cmd_setperm(cmd + pfx, cmd_len - pfx, resp, resp_cap, &pos);
@@ -683,6 +686,7 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         u32 sn = mc_spooler_cli(node, cmd, cmd_len, resp, resp_cap);
         if (sn > 0u) return sn;
     }
+#endif /* !ROLE_COMPANION */
 
     /* 31. powersaving / bridge.enabled */
     return mc_powersave_cli(node, cmd, cmd_len, resp, resp_cap);

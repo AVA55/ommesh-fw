@@ -42,9 +42,9 @@
 | `hal` | `softdevice_svc.S` | 9 | — | — |
 | `hal` | `startup.S` | 244 | 259 | 449 |
 | `hal` | `twim_display.S` | 1555 | — | — |
-| `hal` | `uart_usb.S` | 1211 | — | — |
-| `hal` | `uart_usb_jtag.S` | — | — | 290 |
-| `hal` | `usb_jtag.S` | — | 186 | — |
+| `hal` | `uart_usb.S` | 1219 | — | — |
+| `hal` | `uart_usb_jtag.S` | — | — | 297 |
+| `hal` | `usb_jtag.S` | — | 192 | — |
 | `hal` | `wdt_clk.S` | — | 909 | 1291 |
 | `hal` | `wifi_c6.S` | — | 1705 | — |
 | `hal` | `wifi_s3.S` | — | — | 2314 |
@@ -192,7 +192,7 @@
 | `hal_cpu_set_xtal10` | func | — | — | `wdt_clk.S:L493-L542` (50L) |
 | `hal_cpu_set_xtal20` | func | — | `wdt_clk.S:L418-L446` (29L) | — |
 | `hal_cpu_set_xtal40` | func | — | `wdt_clk.S:L382-L408` (27L) | `wdt_clk.S:L276-L306` (31L) |
-| `hal_dbg_ch` | func | — | — | `uart_usb_jtag.S:L210-L219` (10L) |
+| `hal_dbg_ch` | func | — | — | `uart_usb_jtag.S:L217-L226` (10L) |
 | `hal_deep_sleep_sec` | func | `gpio_spim.S:L433-L572` (140L) | `wdt_clk.S:L823-L909` (87L) | `wdt_clk.S:L1078-L1291` (214L) |
 | `hal_delay_ms` | func | `clock_rtc.S:L226-L245` (20L) | `wdt_clk.S:L286-L307` (22L) | `wdt_clk.S:L232-L243` (12L) |
 | `hal_display_blit_1bit` | func | `twim_display.S:L992-L1323` (332L) | `gpio_spi2.S:L497-L499` (3L) | `i2c_display.S:L874-L1242` (369L) |
@@ -229,7 +229,7 @@
 | `hal_idle_ms` | func | — | — | `wdt_clk.S:L454-L481` (28L) |
 | `hal_idle_sleep_ms` | func | `clock_rtc.S:L344-L347` (4L) | `wdt_clk.S:L493-L683` (191L) | `wdt_clk.S:L586-L834` (249L) |
 | `hal_idle_yield_ms` | func | `clock_rtc.S:L348-L351` (4L) | `wdt_clk.S:L490-L492` (3L) | `wdt_clk.S:L583-L585` (3L) |
-| `hal_is_ext_powered` | func | `uart_usb.S:L984-L989` (6L) | `usb_jtag.S:L135-L137` (3L) | `uart_usb_jtag.S:L240-L242` (3L) |
+| `hal_is_ext_powered` | func | `uart_usb.S:L984-L989` (6L) | `usb_jtag.S:L141-L143` (3L) | `uart_usb_jtag.S:L247-L249` (3L) |
 | `hal_is_sim` | func | `nvmc_rng.S:L309-L318` (10L) | `rng_flash.S:L220-L225` (6L) | `rng_flash.S:L932-L940` (9L) |
 | `hal_led_set` | func | `gpio_spim.S:L171-L186` (16L) | `gpio_spi2.S:L353-L373` (21L) | `gpio_spi2.S:L299-L314` (16L) |
 | `hal_millis` | func | `clock_rtc.S:L199-L216` (18L) | `wdt_clk.S:L226-L276` (51L) | `wdt_clk.S:L199-L222` (24L) |
@@ -256,9 +256,10 @@
 | `hal_s3_phy_bringup` | func | — | — | `wifi_s3.S:L753-L1176` (424L) |
 | `hal_s3_wifi_reset_wmac` | func | — | — | `wifi_s3.S:L1855-L1873` (19L) |
 | `hal_serial_init` | func | `uart_usb.S:L897-L901` (5L) | `usb_jtag.S:L39-L46` (8L) | `uart_usb_jtag.S:L45-L77` (33L) |
-| `hal_serial_poll` | func | `uart_usb.S:L907-L910` (4L) | `usb_jtag.S:L127-L129` (3L) | `uart_usb_jtag.S:L231-L234` (4L) |
-| `hal_serial_read_byte` | func | `uart_usb.S:L1131-L1147` (17L) | `usb_jtag.S:L107-L117` (11L) | `uart_usb_jtag.S:L174-L205` (32L) |
-| `hal_serial_write` | func | `uart_usb.S:L1001-L1121` (121L) | `usb_jtag.S:L58-L97` (40L) | `uart_usb_jtag.S:L87-L164` (78L) |
+| `hal_serial_poll` | func | `uart_usb.S:L907-L910` (4L) | `usb_jtag.S:L133-L135` (3L) | `uart_usb_jtag.S:L238-L241` (4L) |
+| `hal_serial_read_byte` | func | `uart_usb.S:L1139-L1155` (17L) | `usb_jtag.S:L113-L123` (11L) | `uart_usb_jtag.S:L181-L212` (32L) |
+| `hal_serial_try_write` | func | `uart_usb.S:L1001-L1004` (4L) | `usb_jtag.S:L58-L60` (3L) | `uart_usb_jtag.S:L87-L89` (3L) |
+| `hal_serial_write` | func | `uart_usb.S:L1005-L1129` (125L) | `usb_jtag.S:L61-L103` (43L) | `uart_usb_jtag.S:L90-L171` (82L) |
 | `hal_sleep_wfe` | func | `clock_rtc.S:L318-L329` (12L) | — | — |
 | `hal_sleep_wfe_ms` | func | `clock_rtc.S:L352-L447` (96L) | — | — |
 | `hal_spi_init` | func | — | — | `gpio_spi2.S:L350-L447` (98L) |
@@ -269,7 +270,7 @@
 | `hal_twim_read` | func | `twim_display.S:L358-L401` (44L) | — | — |
 | `hal_twim_write` | func | `twim_display.S:L302-L345` (44L) | — | — |
 | `hal_twim_write_read` | func | `twim_display.S:L415-L476` (62L) | — | — |
-| `hal_usb_host_active` | func | `uart_usb.S:L970-L977` (8L) | `usb_jtag.S:L138-L186` (49L) | `uart_usb_jtag.S:L243-L290` (48L) |
+| `hal_usb_host_active` | func | `uart_usb.S:L970-L977` (8L) | `usb_jtag.S:L144-L192` (49L) | `uart_usb_jtag.S:L250-L297` (48L) |
 | `hal_usbd_poll` | func | `uart_usb.S:L911-L963` (53L) | — | — |
 | `hal_wdt_arm_20s` | func | `clock_rtc.S:L273-L286` (14L) | `wdt_clk.S:L134-L159` (26L) | `wdt_clk.S:L155-L173` (19L) |
 | `hal_wdt_disable` | func | `clock_rtc.S:L293-L295` (3L) | `wdt_clk.S:L92-L122` (31L) | `wdt_clk.S:L95-L144` (50L) |

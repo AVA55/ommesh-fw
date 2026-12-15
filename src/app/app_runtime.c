@@ -59,6 +59,11 @@ u8            g_telem_buf[512]    __attribute__((aligned(4)));
 u8            g_app_line_buf[192] __attribute__((aligned(4)));
 #endif
 
+#if APP_IS_REPEATER
+u8            g_rptr_telem_lpp[128] __attribute__((aligned(4)));
+u32           g_rptr_telem_lpp_len;
+#endif
+
 #if MC_HAS_DISPLAY
 McUiState     g_ui_st;
 u8            g_ui_fb[1024] __attribute__((aligned(4)));
@@ -208,8 +213,15 @@ void app_rt_sample_telemetry(u32 sample_temp, u32 poll_sensors) {
 #if APP_IS_REPEATER
     if (poll_sensors) {
         u32 (*spoll)(u8 *, u32, u32) = (u32 (*)(u8 *, u32, u32))mc_weak_ptr((void *)hal_sensors_poll_lpp);
-        if (spoll) (void)spoll(g_telem_buf, (u32)sizeof(g_telem_buf), pos);
+        if (spoll) pos = spoll(g_telem_buf, (u32)sizeof(g_telem_buf), pos);
     }
+    if (g_node_state.lat_udeg != 0 || g_node_state.lon_udeg != 0) {
+        pos = mc_lpp_add_gps(g_telem_buf, (u32)sizeof(g_telem_buf), pos, 1u,
+                             g_node_state.lat_udeg, g_node_state.lon_udeg, g_gps_st.alt_mm);
+    }
+    if (pos > sizeof(g_rptr_telem_lpp)) pos = (u32)sizeof(g_rptr_telem_lpp);
+    memcpy(g_rptr_telem_lpp, g_telem_buf, pos);
+    g_rptr_telem_lpp_len = pos;
 #else
     (void)poll_sensors;
     (void)pos;
@@ -641,9 +653,14 @@ void app_main(void) {
         role_tick_loop(now_ms, &active_net);
 
         if (g_node_state.flags & NODE_FLAG_RADIO_DIRTY) {
-            g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_RADIO_DIRTY);
-            (void)mc_radio_init(&g_node_state.radio);
-            app_rt_radio_set_rx();
+            static u32 s_radio_retry_ms;
+            if (s_radio_retry_ms == 0u || (i32)(now_ms - s_radio_retry_ms) >= 0) {
+                if (mc_radio_apply_pending(&g_node_state, mc_radio_init, mc_radio_set_rx)) {
+                    s_radio_retry_ms = 0u;
+                } else {
+                    s_radio_retry_ms = now_ms + 500u;
+                }
+            }
         }
         mc_cli_agc_reset_tick(now_ms, &g_last_agc_ms, mc_radio_agc_reset);
 

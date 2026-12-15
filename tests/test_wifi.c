@@ -866,6 +866,34 @@ static void test_wifi_apps(void) {
         CHECK_EQ(mc_wapp_mqtt_check_connack(ack_ok, 4), 1u, "MQTT CONNACK accepted");
         CHECK_EQ(mc_wapp_mqtt_check_connack(ack_bad, 4), 0u, "MQTT CONNACK rejected");
 
+        /* D1: Fragmented TCP CONNACK buffering across all split patterns */
+        {
+            extern i32 mc_wapp_mqtt_feed_connack(u8 buf4[4], u8 *io_len, const u8 *rx, u32 rx_len);
+            u8 cb[4], cl = 0u;
+            /* 1 + 0 + 3 */
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, ack_ok, 1u), 0, "MQTT feed 1/4 pending");
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, ack_ok, 0u), 0, "MQTT feed 0B pending");
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, ack_ok + 1u, 3u), 1, "MQTT feed +3/4 ok");
+            /* 2 + 2 */
+            cl = 0u;
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, ack_ok, 2u), 0, "MQTT feed 2/4 pending");
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, ack_ok + 2u, 2u), 1, "MQTT feed +2/4 ok");
+            /* 1 + 1 + 1 + 1 */
+            cl = 0u;
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, &ack_ok[0], 1u), 0, "MQTT feed 1a");
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, &ack_ok[1], 1u), 0, "MQTT feed 1b");
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, &ack_ok[2], 1u), 0, "MQTT feed 1c");
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, &ack_ok[3], 1u), 1, "MQTT feed 1d ok");
+            /* Split refusal (2 + 2) -> -1 on completion */
+            cl = 0u;
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, ack_bad, 2u), 0, "MQTT feed bad 2/4");
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, ack_bad + 2u, 2u), -1, "MQTT feed bad +2/4 reject");
+            /* Invalid first byte rejects immediately without waiting for 4 bytes */
+            cl = 0u;
+            const u8 junk[1] = { 0x30u };
+            CHECK_EQ(mc_wapp_mqtt_feed_connack(cb, &cl, junk, 1u), -1, "MQTT feed invalid hdr rejects");
+        }
+
         u8 seed[32], pub[32], prv[64];
         memset(seed, 0x42, 32);
         mc_ed25519_from_seed(seed, prv, pub);
@@ -1257,11 +1285,21 @@ static void test_wifi_apps(void) {
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15125u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
         CHECK(app_l > 400u && t_memfind(mq_rx_app, app_l, exp_om, sizeof(exp_om) - 1u) >= 0,
               "Dual-MQTT: ommesh sent JWT CONNECT with new client_id");
-        u32 om_ca = mc_tcp_send(ap_net, om_srv_sk, connack, 4, eth_rep);
+        /* D1: Deliver ommesh 4-byte CONNACK fragmented across TWO 2-byte TCP segments */
+        u32 om_ca1 = mc_tcp_send(ap_net, om_srv_sk, connack, 2, eth_rep);
         g_hal_tx_qn = 0;
-        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, om_ca, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, om_ca1, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(15128u);
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 2u, "Dual-MQTT: ommesh waits after 2/4 CONNACK bytes");
+        if (g_hal_tx_qn > 0u) {
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+            mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15129u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        }
+        u32 om_ca2 = mc_tcp_send(ap_net, om_srv_sk, connack + 2, 2, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, om_ca2, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(15130u);
-        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 3u, "Dual-MQTT: ommesh state == UP (3)");
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 3u, "Dual-MQTT: ommesh state == UP (3) after split CONNACK");
         /* Drain ommesh initial status & ACK it */
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
         mc_wifi_rt_poll(15140u);

@@ -32,6 +32,7 @@ extern u32  hal_btn_read(void);             /* 1=pressed (active-LOW normalized)
 /* ---- Serial (USB-CDC / USB-Serial-JTAG / UART0) & External Power ---- */
 extern void hal_serial_init(void);
 extern void hal_serial_write(const u8 *buf, u32 len);
+u32  hal_serial_try_write(const u8 *buf, u32 len);
 extern i32  hal_serial_read_byte(void);     /* 0..255 or -1 if empty */
 extern void hal_serial_poll(void);          /* USB hot-plug / 1200-baud UF2 poll (no-op on ESP) */
 extern u32  hal_usb_host_active(void);      /* 1 if USB host active/configured, else 0 */

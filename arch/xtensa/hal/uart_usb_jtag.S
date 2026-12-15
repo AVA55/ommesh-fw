@@ -82,11 +82,14 @@ hal_serial_init:
  *   a2 = buf, a3 = len
  * ---------------------------------------------------------------------------- */
     .align 4
+    .global hal_serial_try_write
+    .type hal_serial_try_write, @function
+hal_serial_try_write:
     .global hal_serial_write
     .type hal_serial_write, @function
 hal_serial_write:
     entry   sp, 32
-    beqz    a3, .Lsw_done
+    beqz    a3, .Lsw_ok
 
     movi    a4, g_board_desc
     l8ui    a8, a4, BDESC_SERIAL_TYPE
@@ -100,7 +103,7 @@ hal_serial_write:
     bbsi    a8, 1, .Lsw_usb_ready
     /* Endpoint full: drop in 0 us if already latched stalled, else bounded <1 ms wait */
     l32i    a8, a6, 0
-    bnez    a8, .Lsw_done
+    bnez    a8, .Lsw_fail
     movi    a9, 4000
 .Lsw_usb_wait:
     l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
@@ -109,7 +112,7 @@ hal_serial_write:
     bnez    a9, .Lsw_usb_wait
     movi    a8, 1
     s32i    a8, a6, 0               /* latch stalled until EP frees or host sends RX */
-    j       .Lsw_done
+    j       .Lsw_fail
 .Lsw_usb_ready:
     movi    a8, 0
     s32i    a8, a6, 0
@@ -125,7 +128,7 @@ hal_serial_write:
     movi    a8, 1
     s32i    a8, a5, USB_JTAG_EP1_CONF_OFF
     memw
-    retw.n
+    j       .Lsw_ok
 
     /* --- UART0 (0x60000000): bounded wait + BLE poll while TXFIFO >= 120 --- */
 .Lsw_uart0:
@@ -138,7 +141,7 @@ hal_serial_write:
     movi    a9, 120
     bltu    a8, a9, .Lsw_u0_put
     addi    a6, a6, -1
-    beqz    a6, .Lsw_done
+    beqz    a6, .Lsw_fail
     movi    a8, g_s3_ble_running
     beqz    a8, .Lsw_u0_loop
     l32i    a8, a8, 0
@@ -159,7 +162,11 @@ hal_serial_write:
     addi    a3, a3, -1
     bnez    a3, .Lsw_u0_next
 
-.Lsw_done:
+.Lsw_ok:
+    movi    a2, 1
+    retw.n
+.Lsw_fail:
+    movi    a2, 0
     retw.n
     .size hal_serial_write, .-hal_serial_write
 

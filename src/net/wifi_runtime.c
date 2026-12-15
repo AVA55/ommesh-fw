@@ -128,6 +128,9 @@ typedef struct {
     u32 rtx_seq;
     u32 rtx_try;
     u32 syn_fails;
+    u8  connack_buf[4];
+    u8  connack_len;
+    u8  _pad_ca[3];
     u8  rtx[1280];
 } MqttBrokerCtx;
 
@@ -667,11 +670,12 @@ static void wrt_mqtt_drop(u32 idx, u32 now_ms, u32 backoff_ms) {
     if (b->sk < TCPSOCK_MAX) {
         g_wifi_net.socks[b->sk].state = TCP_ST_CLOSED;
     }
-    b->sk      = TCPSOCK_MAX;
-    b->st      = 0u;
-    b->rtx_len = 0u;
-    b->ms      = now_ms;
-    b->backoff = backoff_ms;
+    b->sk          = TCPSOCK_MAX;
+    b->st          = 0u;
+    b->rtx_len     = 0u;
+    b->connack_len = 0u;
+    b->ms          = now_ms;
+    b->backoff     = backoff_ms;
 }
 
 static void wrt_mqtt_close_and_drop(u32 idx, u32 now_ms, u32 backoff_ms) {
@@ -820,8 +824,9 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
             }
             if (clen == 0u) return;
             wrt_tcp_tx(sk, g_wifi_app_tx, clen);
-            b->st = 2u;
-            b->ms = now_ms;
+            b->st          = 2u;
+            b->connack_len = 0u;
+            b->ms          = now_ms;
             return;
         }
         if (tst == TCP_ST_CLOSED || (u32)(now_ms - b->ms) >= 5000u) {
@@ -2768,20 +2773,23 @@ rx_poll:;
                     if (b->st == 3u) {
                         b->rx_ms = now_ms;
                     } else if (b->st == 2u) {
-                        if (mc_wapp_mqtt_check_connack(g_wifi_app_rx, app_len)) {
-                            b->st        = 3u;
-                            b->rx_ms     = now_ms;
-                            b->conn_ms   = now_ms;
+                        i32 ca = mc_wapp_mqtt_feed_connack(b->connack_buf, &b->connack_len,
+                                                           g_wifi_app_rx, app_len);
+                        if (ca > 0) {
+                            b->st          = 3u;
+                            b->connack_len = 0u;
+                            b->rx_ms       = now_ms;
+                            b->conn_ms     = now_ms;
                             /* Use the periodic gate for the initial report too. Keep
                              * st_due reserved for an explicit send mqtt.status. */
-                            b->st_ms     = wrt_mqtt_status_cfg_en() ? now_ms - 300000u : now_ms;
-                            b->ms        = now_ms;
-                            b->tx_ms     = 0u;
-                            b->backoff   = 0u;
-                            b->syn_fails = 0u;
-                            b->pkt_id    = 1u;
-                            b->q_head    = g_mqtt_q_tail;
-                        } else {
+                            b->st_ms       = wrt_mqtt_status_cfg_en() ? now_ms - 300000u : now_ms;
+                            b->ms          = now_ms;
+                            b->tx_ms       = 0u;
+                            b->backoff     = 0u;
+                            b->syn_fails   = 0u;
+                            b->pkt_id      = 1u;
+                            b->q_head      = g_mqtt_q_tail;
+                        } else if (ca < 0) {
                             wrt_mqtt_drop(bi, now_ms, 10000u);
                         }
                     }

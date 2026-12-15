@@ -788,6 +788,7 @@ sin_pos:        .word 0
 idle_cnt:       .word 0
 sim_ms:         .word 0
 status_word:    .word 0
+last_lr_cmd:    .word 0
     .global g_fem_lna_en
 g_fem_lna_en:   .word 0
     .global g_ui_ble_redraw
@@ -905,6 +906,9 @@ hal_ble_tx_has_room:
     bx      lr
 
     .thumb_func
+    .global hal_serial_try_write
+hal_serial_try_write:
+    .thumb_func
     .global hal_serial_write
 hal_serial_write:
     push    {{r7, lr}}
@@ -913,6 +917,7 @@ hal_serial_write:
     movs    r0, #1
     movs    r7, #4
     svc     #0
+    movs    r0, #1
     pop     {{r7, pc}}
 
     .thumb_func
@@ -1003,6 +1008,7 @@ sin_pos:        .word 0
 idle_cnt:       .word 0
 sim_ms:         .word 0
 status_word:    .word 0
+last_lr_cmd:    .word 0
 
     .section .text, "ax", @progbits
     .balign 4
@@ -1104,27 +1110,49 @@ hal_ble_tx_has_room:
 
     .globl hal_spi_xfer
 hal_spi_xfer:
-    /* Minimal LR2021 ready status response: rx[0]=0x04, rx[1..]=0 */
-    beqz    a1, 2f
-    beqz    a2, 2f
+    /* Minimal LR2021 mock: track TX cmd[0..1], return rx[0]=0x04 and ver[0]=0x01 for GET_VERSION (0x0101) */
+    bnez    a1, 3f
+    li      t0, 2
+    bltu    a2, t0, 2f
+    beqz    a0, 2f
+    lbu     t1, 0(a0)
+    lbu     t2, 1(a0)
+    slli    t1, t1, 8
+    or      t1, t1, t2
+    la      t0, last_lr_cmd
+    sw      t1, 0(t0)
+    ret
+3:  beqz    a2, 2f
     li      t0, 0x04
     sb      t0, 0(a1)
     addi    t1, a1, 1
     addi    t2, a2, -1
-1:  beqz    t2, 2f
+1:  beqz    t2, 4f
     sb      zero, 0(t1)
     addi    t1, t1, 1
     addi    t2, t2, -1
     j       1b
+4:  la      t0, last_lr_cmd
+    lw      t1, 0(t0)
+    sw      zero, 0(t0)
+    li      t2, 0x0101
+    bne     t1, t2, 2f
+    li      t2, 3
+    bltu    a2, t2, 2f
+    li      t2, 0x01
+    sb      t2, 2(a1)
 2:  ret
 
     .globl hal_serial_write
+    .globl hal_serial_try_write
 hal_serial_write:
+hal_serial_try_write:
     mv      a2, a1
     mv      a1, a0
     li      a0, 1
     li      a7, 64
     ecall
+    li      a0, 1
     ret
 
     .globl hal_serial_read_byte
@@ -1376,8 +1404,11 @@ hal_idle_ms:
 
     .align 4
     .global hal_serial_write
+    .global hal_serial_try_write
     .type hal_serial_write, @function
+    .type hal_serial_try_write, @function
 hal_serial_write:
+hal_serial_try_write:
     /* a2=buf, a3=len */
     entry   sp, 16
     mov     a4, a3
@@ -1385,6 +1416,7 @@ hal_serial_write:
     movi    a6, 1
     movi    a2, 13
     syscall
+    movi    a2, 1
     retw.n
 
     .align 4
@@ -1450,6 +1482,7 @@ _start:
     movi    a4, g_esp_sim_flash_size
     movi    a5, {fl_len}
     s32i    a5, a4, 0
+    call8   mock_hal_reset_state
     call8   app_main
     j       sim_finish_and_exit
 """

@@ -769,6 +769,7 @@ static void test_t09_cli_partition_guard_and_airtime(void) {
     n = mc_cli_ext(&g_spooler, (const u8 *)"spooler format", 14u, resp, sizeof(resp));
     CHECK_MEM(resp, "OK", 2u, "t09_cli_format_ok");
     g_spool_server.enabled = 1u;
+    g_spooler.rtc_sec = 1765591005u;
     Packet dm_def;
     build_dm_pkt(&g_alice, &g_comp, 1765591000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"deferred", 8u, &dm_def);
     CHECK_EQ(mc_spool_enqueue_rx(&g_spool_server, &dm_def, 1765591000u, 2u), 1u, "t09_enqueue_rx");
@@ -909,7 +910,7 @@ static void test_t11_multihop_standard_repeaters(void) {
     CHECK_EQ(mount_fresh_spooler(0xB000u, 1u), 1u, "t11_mount");
     memset(g_spool_server.acl, 0, sizeof(g_spool_server.acl)); /* public mode! */
     g_spooler.uptime_ms = 10000u;
-    g_spooler.rtc_sec   = 1765593000u;
+    g_spooler.rtc_sec   = 1765593010u;
 
     /* Two standard unmodified repeaters R1 and R2 (2-byte path hash mode) */
     NodeState r1, r2;
@@ -1044,11 +1045,97 @@ static void test_t12_prefs_persistence(void) {
     t_pass("T12_spooler_prefs_persistence_and_foreign_guard");
 }
 
+/* ============================================================================
+ * T13: B1 Audit — Auto boot_gen, Same-Boot UTC Anchor & Skewed Clock Guard
+ * ============================================================================ */
+static void test_t13_b1_ttl_boot_gen_and_clock_anchor(void) {
+    CHECK_EQ(mount_fresh_spooler(0xD000u, 0u), 1u, "t13_mount_bootgen0");
+    CHECK_EQ(g_spool_server.boot_gen, 1u, "t13_auto_bootgen_1");
+    g_spool_server.ttl_secs = 300u;
+    g_spool_server.strict_ttl = 1u;
+
+    /* 1) Archive a pre-sync DM (cq=0, rx_ts=100s uptime, boot_gen=1) */
+    Packet dm_pre;
+    build_dm_pkt(&g_alice, &g_comp, 1770000100u, MC_TXT_TYPE_PLAIN, 0u,
+                 (const u8 *)"PreSync", 7u, &dm_pre);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm_pre, 100u, 0u), 1u, "t13_arch_presync");
+
+    /* Establish trusted UTC anchor at uptime=200s -> UTC=1770000200s (dm_pre -> UTC 1770000100s) */
+    u8 cq = 99u;
+    g_spooler.rtc_sec = 1770000200u;
+    mc_timesync_note_set(&g_spooler, TIME_CLOCK_UNKNOWN);
+    CHECK_EQ(mc_spool_clock_sample(&g_spool_server, &g_spooler, 150000u, &cq), 150u, "t13_unsynced_uptime");
+    CHECK_EQ(cq, 0u, "t13_unsynced_cq0");
+    CHECK_EQ(g_spool_server.sync_anchored, 0u, "t13_unsynced_no_anchor");
+    mc_timesync_note_set(&g_spooler, TIME_CLOCK_TRUSTED);
+    u32 sample_ts = mc_spool_clock_sample(&g_spool_server, &g_spooler, 200000u, &cq);
+    CHECK_EQ(cq, 2u, "t13_anchor_cq2");
+    CHECK_EQ(sample_ts, 1770000200u, "t13_anchor_ts");
+    CHECK_EQ(g_spool_server.sync_anchored, 1u, "t13_sync_anchored");
+
+    /* At UTC=1770000300 (age 200s <= 300s): pre-sync record MUST be visible! */
+    McspReqPage req;
+    memset(&req, 0, sizeof(req));
+    req.req_tag = 0x1301u; req.op = REQ_TYPE_MCSP_PAGE; req.ver = MCSP_PROTO_VER;
+    req.flags = MCSP_FLAG_ZONE_DM; req.max_items = 4u; req.sess_id = 0x13u;
+    req.page_seq = 1u; req.epoch_id = 0xD000u; req.after_seq = 0u;
+    u8 req_plain[64], resp_plain[256];
+    u32 rlen = mc_mcsp_encode_req(&req, req_plain, sizeof(req_plain));
+    u32 olen = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_plain, rlen,
+                                         1770000300u, 2u, 300000u, resp_plain, sizeof(resp_plain));
+    McspRespHdr rh;
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(resp_plain, olen, &rh), 1u, "t13_vis_dec");
+    CHECK_EQ(rh.status & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_OK_DATA, "t13_vis_ok_data");
+    CHECK_EQ(rh.item_cnt, 1u, "t13_presync_visible_via_anchor");
+
+    /* At UTC=1770000450 (age 350s > 300s): pre-sync record MUST expire cleanly! */
+    req.req_tag = 0x1302u; req.sess_id = 0x14u;
+    rlen = mc_mcsp_encode_req(&req, req_plain, sizeof(req_plain));
+    olen = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_plain, rlen,
+                                     1770000450u, 2u, 450000u, resp_plain, sizeof(resp_plain));
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(resp_plain, olen, &rh), 1u, "t13_exp_dec");
+    CHECK_EQ(rh.status & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_EMPTY, "t13_exp_empty");
+    CHECK_EQ(rh.item_cnt, 0u, "t13_presync_expired_via_anchor");
+
+    /* 2) Lagging/skewed clock (now_ts < h.rx_ts) under strict_ttl -> BUSY, no cursor skip */
+    Packet dm_future;
+    build_dm_pkt(&g_alice, &g_comp, 1770005000u, MC_TXT_TYPE_PLAIN, 0u,
+                 (const u8 *)"FutureTs", 8u, &dm_future);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm_future, 1770005000u, 2u), 2u, "t13_arch_future");
+
+    req.req_tag = 0x1303u; req.sess_id = 0x15u; req.after_seq = 1u;
+    rlen = mc_mcsp_encode_req(&req, req_plain, sizeof(req_plain));
+    olen = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_plain, rlen,
+                                     1770004000u, 2u, 500000u, resp_plain, sizeof(resp_plain));
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(resp_plain, olen, &rh), 1u, "t13_skew_dec");
+    CHECK_EQ(rh.status & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_BUSY, "t13_skew_returns_busy");
+    CHECK_EQ(rh.scan_end_seq, 1u, "t13_skew_keeps_cursor");
+
+    /* Once clock catches up (now_ts >= h.rx_ts), record is delivered */
+    req.req_tag = 0x1304u; req.sess_id = 0x16u; req.after_seq = 1u;
+    rlen = mc_mcsp_encode_req(&req, req_plain, sizeof(req_plain));
+    olen = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_plain, rlen,
+                                     1770005010u, 2u, 510000u, resp_plain, sizeof(resp_plain));
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(resp_plain, olen, &rh), 1u, "t13_catchup_dec");
+    CHECK_EQ(rh.status & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_OK_DATA, "t13_catchup_ok");
+    CHECK_EQ(rh.item_cnt, 1u, "t13_catchup_delivers");
+
+    /* 3) Reboot remount with boot_gen=0 MUST auto-increment to boot_gen=2 and reset anchor */
+    SpoolFlashOps fops = mf_ops();
+    mc_spool_server_init(&g_spool_server);
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &fops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE,
+                                   30u, 0xD000u, 0u), 1u, "t13_remount_bootgen0");
+    CHECK_EQ(g_spool_server.boot_gen, 2u, "t13_auto_bootgen_2");
+    CHECK_EQ(g_spool_server.sync_anchored, 0u, "t13_anchor_reset_on_reboot");
+    t_pass("T13_b1_auto_bootgen_utc_anchor_and_skew_guard");
+}
+
 int test_main(void) {
-    t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T12) ===\n");
+    t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T13) ===\n");
     make_node(&g_alice,   0x11u, MC_ADV_TYPE_CHAT);
     make_node(&g_bob,     0x44u, MC_ADV_TYPE_CHAT);
     make_node(&g_spooler, 0x77u, MC_ADV_TYPE_REPEATER);
+    mc_timesync_note_set(&g_spooler, TIME_CLOCK_TRUSTED);
     make_node(&g_comp,    0xA5u, MC_ADV_TYPE_CHAT);
 
     test_t01_codec_and_vectors();
@@ -1063,6 +1150,7 @@ int test_main(void) {
     test_t10_public_anon_and_acl_mode();
     test_t11_multihop_standard_repeaters();
     test_t12_prefs_persistence();
+    test_t13_b1_ttl_boot_gen_and_clock_anchor();
 
     t_puts("=== ALL MCSP v2.2 SPOOLER TESTS PASSED ===\n");
     return 0;

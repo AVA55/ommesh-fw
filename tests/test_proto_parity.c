@@ -4427,6 +4427,136 @@ static void test_22_gps_rmc_consume_once(void) {
     t_pass("gps_rmc_consume_once_boundaries");
 }
 
+/* ============================================================================
+ * TEST 23: #05 Radio Dirty Pause / Init Verification & E1 Telem Push Poll
+ * ============================================================================ */
+static u32 t23_init_calls, t23_rx_calls, t23_tx_calls;
+static u32 t23_init_rc, t23_rx_rc;
+static u32 t23_mock_init(const void *rcfg) { (void)rcfg; t23_init_calls++; return t23_init_rc; }
+static u32 t23_mock_rx(void) { t23_rx_calls++; return t23_rx_rc; }
+static u32 t23_mock_duty(void *d, u32 now, u32 air, u32 fac) { (void)d; (void)now; (void)air; (void)fac; return 0u; }
+static u32 t23_mock_cad(void) { return 0u; }
+static u32 t23_mock_tx(const u8 *buf, u32 len) { (void)buf; (void)len; t23_tx_calls++; return 0u; }
+static void t23_mock_set_rx(void) {}
+
+static void test_23_radio_apply_and_telem_push(void) {
+    extern u32 mc_radio_apply_pending(void *node, u32 (*init_fn)(const void *), u32 (*rx_fn)(void));
+    extern u32 mc_telem_handle_sub(void *node, const u8 *acl_slot, const u8 *payload, u32 pay_len, u8 *reply_after_ts);
+    extern u32 mc_telem_handle_unsub(void *node, const u8 *acl_slot, u8 *reply_after_ts);
+    extern u32 mc_telem_push_poll(void *node, const u8 *lpp_buf, u32 lpp_len, u32 can_send, void *out_pkt);
+
+    /* --- Part A (#05): RADIO_DIRTY pauses both Companion & Repeater TXQ until init+rx succeed --- */
+    u8 seed_a[32], seed_r[32];
+    memset(seed_a, 0xA1, 32u);
+    memset(seed_r, 0xB2, 32u);
+    init_node(t_node_a, seed_a, "CompA", MC_ADV_TYPE_CHAT);
+    init_node(t_node_r, seed_r, "RptrB", MC_ADV_TYPE_REPEATER);
+    struct {
+        u32  (*duty_allow)(void *duty_st, u32 now_ms, u32 airtime_ms, u32 factor);
+        u32  (*radio_cad)(void);
+        u32  (*radio_tx)(const u8 *buf, u32 len);
+        void (*radio_set_rx)(void);
+        void (*led_set)(u32 on);
+        void (*log_write)(const u8 *buf, u32 len);
+    } tx_ops = { t23_mock_duty, t23_mock_cad, t23_mock_tx, t23_mock_set_rx, 0, 0 };
+    u8 duty[16];
+    memset(duty, 0, sizeof(duty));
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER] = (MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD;
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 12u);
+
+    /* Companion TXQ paused while NODE_FLAG_RADIO_DIRTY is set */
+    mc_comp_txq_init(g_comp_txq);
+    CHECK_EQ(mc_comp_txq_push(g_comp_txq, t_pkt1), 1u, "t23_comp_push");
+    wr_le16(t_node_a + NODE_OFF_FLAGS, rd_le16(t_node_a + NODE_OFF_FLAGS) | NODE_FLAG_RADIO_DIRTY);
+    t23_tx_calls = 0u;
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_a, 1000u, duty, &tx_ops, 0), 0u, "t23_comp_paused_dirty");
+    CHECK_EQ(t23_tx_calls, 0u, "t23_comp_0tx_dirty");
+
+    /* Failing radio init keeps RADIO_DIRTY set and skips rx_fn */
+    t23_init_calls = 0u; t23_rx_calls = 0u; t23_init_rc = 1u; t23_rx_rc = 0u;
+    CHECK_EQ(mc_radio_apply_pending(t_node_a, t23_mock_init, t23_mock_rx), 0u, "t23_init_fail_ret0");
+    CHECK((rd_le16(t_node_a + NODE_OFF_FLAGS) & NODE_FLAG_RADIO_DIRTY) != 0u, "t23_init_fail_stays_dirty");
+    CHECK_EQ(t23_rx_calls, 0u, "t23_init_fail_no_rx");
+
+    /* Succeeding init + failing set_rx STILL keeps RADIO_DIRTY set */
+    t23_init_rc = 0u; t23_rx_rc = 1u;
+    CHECK_EQ(mc_radio_apply_pending(t_node_a, t23_mock_init, t23_mock_rx), 0u, "t23_rx_fail_ret0");
+    CHECK((rd_le16(t_node_a + NODE_OFF_FLAGS) & NODE_FLAG_RADIO_DIRTY) != 0u, "t23_rx_fail_stays_dirty");
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_a, 1100u, duty, &tx_ops, 0), 0u, "t23_still_paused");
+
+    /* Both init and set_rx succeed -> RADIO_DIRTY cleared -> Companion TXQ resumes */
+    t23_init_rc = 0u; t23_rx_rc = 0u;
+    CHECK_EQ(mc_radio_apply_pending(t_node_a, t23_mock_init, t23_mock_rx), 1u, "t23_apply_ok");
+    CHECK((rd_le16(t_node_a + NODE_OFF_FLAGS) & NODE_FLAG_RADIO_DIRTY) == 0u, "t23_dirty_cleared");
+    CHECK_EQ(mc_comp_txq_poll(g_comp_txq, t_node_a, 1200u, duty, &tx_ops, 0), 1u, "t23_comp_resumed");
+    CHECK_EQ(t23_tx_calls, 1u, "t23_comp_1tx");
+
+    /* Repeater TXQ also paused while RADIO_DIRTY is set, then resumes after apply */
+    static ALIGN4 u8 r_txq[16384];
+    mc_txq_init(r_txq);
+    u8 h8[8] = {1,2,3,4,5,6,7,8};
+    CHECK_EQ(mc_txq_enqueue(r_txq, t_node_r, t_pkt1, h8, 1000u, 0u, 0u, 0), 1u, "t23_rptr_enq");
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) | NODE_FLAG_RADIO_DIRTY);
+    t23_tx_calls = 0u;
+    CHECK_EQ(mc_txq_poll(r_txq, t_node_r, 2000u, duty, &tx_ops), 0u, "t23_rptr_paused_dirty");
+    CHECK_EQ(t23_tx_calls, 0u, "t23_rptr_0tx_dirty");
+    CHECK_EQ(mc_radio_apply_pending(t_node_r, t23_mock_init, t23_mock_rx), 1u, "t23_rptr_apply_ok");
+    CHECK_EQ(mc_txq_poll(r_txq, t_node_r, 2100u, duty, &tx_ops), 1u, "t23_rptr_resumed");
+    CHECK_EQ(t23_tx_calls, 1u, "t23_rptr_1tx");
+
+    /* --- Part B (E1): Repeater mc_telem_push_poll preserves state when TXQ busy & emits encrypted push --- */
+    mc_telem_sub_reset();
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770010000u);
+    u8 acl_slot[34];
+    memset(acl_slot, 0, sizeof(acl_slot));
+    memcpy(acl_slot, t_node_a + NODE_OFF_PUB_KEY, 32u);
+    acl_slot[32] = PERM_ACL_RO;
+    acl_slot[33] = 0u;
+
+    /* Subscribe to ch1 temperature delta >= 1.0C (raw 10 = 0x000A) */
+    u8 sub_pl[12];
+    wr_le32(sub_pl + 0u, 0x11223344u); /* push_tag */
+    wr_le16(sub_pl + 4u, 600u);        /* timeout 600s */
+    sub_pl[6] = 0u;
+    sub_pl[7] = 4u;                    /* min_deltas_len = 4 */
+    sub_pl[8] = 1u; sub_pl[9] = 0x67u; sub_pl[10] = 0x00u; sub_pl[11] = 0x0Au;
+    u8 sub_rep[12];
+    CHECK_EQ(mc_telem_handle_sub(t_node_r, acl_slot, sub_pl, sizeof(sub_pl), sub_rep), 4u, "t23_telem_sub");
+    CHECK_EQ(rd_le16(sub_rep), 600u, "t23_telem_sub_timeout");
+
+    /* LPP sample: ch1 temp = 22.0C (220 = 0x00DC) */
+    const u8 lpp1[4] = { 1u, 0x67u, 0x00u, 0xDCu };
+    const u8 lpp2[4] = { 1u, 0x67u, 0x00u, 0xF0u }; /* 24.0C (+2.0C >= 1.0C) */
+    const u8 lpp3[4] = { 1u, 0x67u, 0x01u, 0x90u }; /* 40.0C */
+
+    /* TXQ full (can_send=0): MUST return 0 and NOT mutate prev_telem */
+    memset(t_pkt2, 0, sizeof(t_pkt2));
+    CHECK_EQ(mc_telem_push_poll(t_node_r, lpp1, sizeof(lpp1), 0u, t_pkt2), 0u, "t23_telem_busy_ret0");
+
+    /* TXQ frees (can_send=1) with SAME lpp1: MUST still emit push & decrypt cleanly */
+    CHECK_EQ(mc_telem_push_poll(t_node_r, lpp1, sizeof(lpp1), 1u, t_pkt2), 1u, "t23_telem_ready_emits");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_RESPONSE << 2) | MC_ROUTE_FLOOD), "t23_telem_pkt_hdr");
+    u8 sec_ar[32], dec[160];
+    mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, sec_ar);
+    u32 plen = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    CHECK(plen > 14u, "t23_telem_plen");
+    i32 dlen = mc_mac_then_decrypt(sec_ar, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2u, plen - 2u);
+    CHECK(dlen >= 12 && dlen <= 16, "t23_telem_dlen");
+    CHECK_EQ(rd_le32(dec), 0x11223344u, "t23_telem_push_tag");
+    CHECK_MEM(dec + 8u, lpp1, sizeof(lpp1), "t23_telem_lpp1");
+
+    /* Same LPP again -> below threshold -> no push */
+    CHECK_EQ(mc_telem_push_poll(t_node_r, lpp1, sizeof(lpp1), 1u, t_pkt2), 0u, "t23_telem_steady_0");
+    /* Delta >= 1.0C -> emits second push */
+    CHECK_EQ(mc_telem_push_poll(t_node_r, lpp2, sizeof(lpp2), 1u, t_pkt2), 1u, "t23_telem_delta_emits");
+    /* Unsubscribe -> no push even on +16C jump */
+    CHECK_EQ(mc_telem_handle_unsub(t_node_r, acl_slot, sub_rep), 10u, "t23_telem_unsub");
+    CHECK_EQ(mc_telem_push_poll(t_node_r, lpp3, sizeof(lpp3), 1u, t_pkt2), 0u, "t23_telem_after_unsub_0");
+
+    t_pass("radio_apply_dirty_pause_and_telem_push_poll");
+}
+
 void test_rs291_prefs(void);
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
@@ -4452,6 +4582,7 @@ int test_main(void) {
     test_20_direct_resend_and_ack_reliability();
     test_21_plain_retry_coalescing();
     test_22_gps_rmc_consume_once();
+    test_23_radio_apply_and_telem_push();
     test_rs291_prefs();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;

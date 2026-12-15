@@ -640,6 +640,7 @@ u32 mc_txq_cancel_final_hop_ack(McTxQueue *q, void (*log_write)(const u8 *buf, u
 u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                 const McTxOps *ops) {
     if (!q || !node || !ops || !ops->radio_tx || q->count == 0u) return 0u;
+    if ((node->flags & NODE_FLAG_RADIO_DIRTY) != 0u) return 0u;
 
     /* Select highest-priority ready item: primary sends (sending_attempts==0)
      * strictly ahead of queued resends (sending_attempts>0), then earliest send_at_ms. */
@@ -1115,6 +1116,7 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
     if (staged_pkt) {
         (void)mc_comp_txq_capture_pending(q, node, staged_pkt);
     }
+    if ((node->flags & NODE_FLAG_RADIO_DIRTY) != 0u) return 0u;
     if (!ops || !ops->radio_tx || q->count == 0u) return 0u;
     if ((q->duty_retries || q->cad_pending) && (i32)(now_ms - q->retry_at_ms) < 0) {
         return 0u;
@@ -1187,4 +1189,22 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
     q->duty_retries = 0u;
     q->cad_pending = 0u;
     return (st == 0u) ? 1u : 0u;
+}
+
+/* Apply a pending radio profile change (#05): keep NODE_FLAG_RADIO_DIRTY set
+ * (keeping TX paused) until BOTH radio init AND return to RX succeed. */
+u32 mc_radio_apply_pending(NodeState *node,
+                           u32 (*init_fn)(const RadioParams *),
+                           u32 (*rx_fn)(void)) {
+    if (!node || (node->flags & NODE_FLAG_RADIO_DIRTY) == 0u) return 1u;
+    if (!init_fn || init_fn(&node->radio) != 0u) {
+        mc_stats_note_err_event();
+        return 0u;
+    }
+    if (rx_fn && rx_fn() != 0u) {
+        mc_stats_note_err_event();
+        return 0u;
+    }
+    node->flags = (u16)(node->flags & (u16)~NODE_FLAG_RADIO_DIRTY);
+    return 1u;
 }

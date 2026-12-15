@@ -272,3 +272,32 @@ u32 mc_telem_push_check(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
 
     return 0u;
 }
+
+/* Repeater loop telemetry push poll (E1):
+ * Checks TX availability BEFORE calling mc_telem_push_check so prev_telem and
+ * push_count are NEVER mutated while the TX queue is full/busy. Builds an
+ * encrypted MC_PT_RESPONSE packet ready for mc_txq_enqueue(). */
+u32 mc_telem_push_poll(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
+                       u32 can_send, Packet *out_pkt) {
+    if (!node || !lpp_buf || lpp_len == 0u || !can_send || !out_pkt) return 0u;
+
+    u8 peer_pub[MC_PUB_KEY_SIZE];
+    u8 resp[144];
+    u32 rlen = mc_telem_push_check(node, lpp_buf, lpp_len, peer_pub, resp, sizeof(resp));
+    if (rlen == 0u) return 0u;
+
+    u8 secret[32];
+    if (!mc_ed25519_key_exchange(node->prv_key, peer_pub, secret)) return 0u;
+
+    memset(out_pkt, 0, PKT_OFF_PATH);
+    u32 hm = ((u32)node->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u;
+    if (hm > 2u) hm = 0u;
+    out_pkt->header     = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD);
+    out_pkt->path_len   = (u8)(hm << 6);
+    out_pkt->payload[0] = peer_pub[0];
+    out_pkt->payload[1] = node->pub_key[0];
+    u32 elen = mc_encrypt_then_mac(secret, &out_pkt->payload[2], resp, rlen);
+    if (elen == 0u || elen + 2u > MC_MAX_PACKET_PAYLOAD) return 0u;
+    out_pkt->payload_len = (u16)(elen + 2u);
+    return 1u;
+}

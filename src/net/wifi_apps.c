@@ -425,6 +425,22 @@ u32 mc_wapp_mqtt_check_connack(const u8 *rx, u32 rx_len) {
     return 1u;
 }
 
+/* Streaming CONNACK accumulator across arbitrary TCP segment boundaries (D1):
+ * Returns: 0 = need more bytes (<4), 1 = valid CONNACK accepted, -1 = invalid/refused. */
+i32 mc_wapp_mqtt_feed_connack(u8 buf4[4], u8 *io_len, const u8 *rx, u32 rx_len) {
+    if (!buf4 || !io_len) return -1;
+    u32 have = *io_len;
+    if (have > 4u) have = 4u;
+    for (u32 i = 0u; i < rx_len && have < 4u; i++) {
+        buf4[have++] = rx[i];
+    }
+    *io_len = (u8)have;
+    if (have >= 1u && buf4[0] != 0x20u) return -1;
+    if (have >= 2u && buf4[1] != 0x02u) return -1;
+    if (have < 4u) return 0;
+    return (buf4[3] == 0x00u) ? 1 : -1;
+}
+
 u32 mc_wapp_mqtt_build_connect_jwt(const u8 *prv64, const u8 *pub32,
                                    const u8 *cid, u32 cid_len,
                                    const u8 *host, u32 host_len,

@@ -353,6 +353,8 @@ u32  mc_telem_handle_sub(NodeState *node, const u8 *acl_slot, const u8 *payload,
 u32  mc_telem_handle_unsub(NodeState *node, const u8 *acl_slot, u8 *reply_after_ts);
 u32  mc_telem_push_check(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
                          u8 *out_pub32, u8 *out_resp, u32 out_cap);
+u32  mc_telem_push_poll(NodeState *node, const u8 *lpp_buf, u32 lpp_len,
+                        u32 can_send, Packet *out_pkt);
 
 /* Flash HAL vtable (used by storage_fs, ota, repeater_storage, companion) */
 typedef struct {
@@ -679,6 +681,9 @@ u32  mc_comp_txq_push_ack(McCompTxQueue *q, const Packet *pkt, u32 now_ms, u32 d
 u32  mc_comp_txq_capture_pending(McCompTxQueue *q, NodeState *node, const Packet *staged_pkt);
 u32  mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                       const McTxOps *ops, const Packet *staged_pkt);
+u32  mc_radio_apply_pending(NodeState *node,
+                            u32 (*init_fn)(const RadioParams *),
+                            u32 (*rx_fn)(void));
 
 void mc_rptr_log_rx(void (*log_write)(const u8 *buf, u32 len),
                     const Packet *pkt, u32 raw_len, i16 rssi_dbm);

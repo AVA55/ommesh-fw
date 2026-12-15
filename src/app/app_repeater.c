@@ -626,8 +626,8 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
 
 #if MC_HAS_WIFI
     if (g_spool_server.enabled != 0u) {
-        u8 cq = (g_node_state.rtc_sec >= 1700000000u) ? 2u : 0u;
-        u32 ts = (cq >= 2u) ? g_node_state.rtc_sec : mc_udiv32(now_ms, 1000u);
+        u8 cq = 0u;
+        u32 ts = mc_spool_clock_sample(&g_spool_server, &g_node_state, now_ms, &cq);
         mc_spool_enqueue_rx(&g_spool_server, &g_pkt, ts, cq);
     }
 #endif
@@ -766,6 +766,19 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
 
     if (mc_fwpull_poll(&g_node_state, &g_ota_sess, now_ms, &g_reply_pkt) != 0u) {
         rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);
+    }
+
+    /* Threshold telemetry push subscriber poll (E1): reserve TXQ slot before advancing prev_telem */
+    if (g_rptr_telem_lpp_len != 0u && g_txq.count < MC_TXQ_CAP &&
+        (g_node_state.flags & NODE_FLAG_RADIO_DIRTY) == 0u) {
+        if (mc_telem_push_poll(&g_node_state, g_rptr_telem_lpp, g_rptr_telem_lpp_len,
+                               1u, &g_reply_pkt) != 0u) {
+            u8 rh8[8];
+            mc_packet_hash(&g_reply_pkt, rh8);
+            mc_txq_enqueue(&g_txq, &g_node_state, &g_reply_pkt, rh8,
+                           now_ms, 0u, MC_TXQ_FLAG_CHECK_DUTY | MC_TXQ_FLAG_CHECK_CAD,
+                           app_rt_serial_log_cb);
+        }
     }
 
     /* Pending TimeSync / TimeServe outbound TX */

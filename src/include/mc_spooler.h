@@ -110,6 +110,11 @@ typedef struct {
     u8  strict_ttl;
     u8  public_mode; /* 1=open via ANON_REQ (default), 0=acl-only */
     u16 boot_gen;
+    u16 max_flash_boot_gen;
+    u8  sync_anchored;
+    u8  _pad_sync[3];
+    u32 sync_utc_s;
+    u32 sync_uptime_s;
     u32 last_anon_ms;
     u32 pending_base;
     u32 pending_size;
@@ -302,6 +307,8 @@ u32  mc_spool_poll_flush(SpoolServer *srv);
 u32  mc_spool_acl_add(SpoolServer *srv, const u8 pub32[32]);
 u32  mc_spool_acl_del(SpoolServer *srv, const u8 pub32[32]);
 u32  mc_spool_acl_find(const SpoolServer *srv, u8 src_hash, u32 start_idx);
+u32  mc_spool_clock_sample(SpoolServer *srv, const NodeState *node,
+                           u32 now_ms, u8 *out_clock_qual);
 u32  mc_spool_archive_pkt(SpoolServer *srv, const Packet *pkt,
                           u32 rx_ts, u8 clock_qual);
 u32  mc_spool_handle_req_plain(SpoolServer *srv, const u8 client_pub32[32],

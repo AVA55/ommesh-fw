@@ -136,9 +136,13 @@ static void comp_send_push(const u8 *frame, u32 total_len) {
     }
 }
 
-static u32 comp_iter_send_serial(const u8 *frame, u32 total_len) {
-    hal_serial_write(frame, total_len);
-    return 1u;
+static u32 comp_serial_send_body(const u8 *body, u32 len) {
+    if (len == 0u || len > 257u) return 0u;
+    g_frm_out[0] = COMP_FRAME_OUT;
+    g_frm_out[1] = (u8)(len & 0xFFu);
+    g_frm_out[2] = (u8)(len >> 8);
+    memcpy(g_frm_out + 3, body, len);
+    return hal_serial_try_write(g_frm_out, len + 3u);
 }
 
 static u32 comp_iter_send_ble(const u8 *frame, u32 total_len) {
@@ -620,6 +624,14 @@ void role_on_ui_action(u32 act, u32 now_ms) {
 #endif
 }
 
+static void comp_post_cmd_sync(void) {
+    comp_sync_ble_cfg();
+    if (g_node_state.flags & NODE_FLAG_RADIO_DIRTY) {
+        (void)mc_radio_apply_pending(&g_node_state, mc_radio_init, mc_radio_set_rx);
+    }
+    comp_flush_pending_tx();
+}
+
 void role_on_ota_post(u8 op, u32 now_ms) {
     if (op != REQ_TYPE_OTA_DATA || (mc_ota_get_received_cnt(&g_ota_sess) & 15u) == 0u) {
         app_rt_refresh_ui(now_ms);
@@ -649,6 +661,13 @@ void role_on_bin_frame(const u8 *body, u32 plen, u32 link, u32 now_ms) {
 #ifdef MC_COMP_T096_BADGE
     const u32 pending_before = (op == CMD_SYNC_NEXT_MESSAGE) ? mc_companion_ui_pending_messages() : 0u;
 #endif
+    if (link == APP_LINK_SERIAL && op == CMD_SYNC_NEXT_MESSAGE && plen <= COMP_MAX_FRAME_SIZE) {
+        (void)mc_companion_send_next_msg(comp_serial_send_body);
+#ifdef MC_COMP_T096_BADGE
+        if (pending_before != mc_companion_ui_pending_messages()) app_rt_refresh_ui(hal_millis());
+#endif
+        return;
+    }
 
     /* 1. Binary OTA (0xF0..0xF6) */
     if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
@@ -698,8 +717,7 @@ void role_on_bin_frame(const u8 *body, u32 plen, u32 link, u32 now_ms) {
     (void)mc_comp_txq_capture_pending(&g_comp_txq, &g_node_state, &g_comp_tx_pkt);
     if (out_len > 0u) {
         comp_send_reply(g_frm_out, out_len);
-        comp_sync_ble_cfg();
-        comp_flush_pending_tx();
+        comp_post_cmd_sync();
         if (g_comp_screen_dirty != 0u
 #ifdef MC_COMP_T096_BADGE
             || (op == CMD_SYNC_NEXT_MESSAGE && pending_before != mc_companion_ui_pending_messages())
@@ -814,13 +832,7 @@ u32 role_poll_ble(u32 now_ms) {
             g_comp_active_link    = COMP_LINK_SERIAL;
             (void)mc_comp_txq_capture_pending(&g_comp_txq, &g_node_state, &g_comp_tx_pkt);
             if (n >= 4u) hal_ble_send_frame(g_frm_out + 3, n - 3u);
-            comp_sync_ble_cfg();
-            comp_flush_pending_tx();
-            if (g_node_state.flags & NODE_FLAG_RADIO_DIRTY) {
-                g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_RADIO_DIRTY);
-                (void)mc_radio_init(&g_node_state.radio);
-                app_rt_radio_set_rx();
-            }
+            comp_post_cmd_sync();
             if (g_node_state.flags & NODE_FLAG_ADVERT) comp_send_advert();
         }
 #endif
@@ -969,7 +981,7 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
                 (void)mc_companion_poll_iter_for_link(COMP_LINK_BLE, g_frm_out, comp_iter_send_ble);
             }
         } else {
-            (void)mc_companion_poll_iter_for_link(COMP_LINK_SERIAL, g_frm_out, comp_iter_send_serial);
+            (void)mc_companion_poll_iter_for_link(COMP_LINK_SERIAL, g_frm_out, hal_serial_try_write);
         }
     }
 

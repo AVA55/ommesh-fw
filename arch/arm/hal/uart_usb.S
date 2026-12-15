@@ -995,19 +995,23 @@ hal_is_ext_powered:
  * Sends bytes over USB CDC-ACM Bulk EP2IN in <=64B packets (+ ZLP on 64B mult).
  * Bounded 250ms timeout per packet so firmware never hangs if host isn't reading.
  * ---------------------------------------------------------------------------- */
+    .global hal_serial_try_write
+    .type hal_serial_try_write, %function
+    .thumb_func
+hal_serial_try_write:
     .global hal_serial_write
     .type hal_serial_write, %function
     .thumb_func
 hal_serial_write:
-    push    {r4-r9, lr}
+    push    {r4-r10, lr}
     mov     r4, r0                  /* src */
     mov     r5, r1                  /* rem */
     cmp     r5, #0
-    beq     .Lsw_done
+    beq     .Lsw_ok
     ldr     r0, =usbd_configured
     ldr     r0, [r0]
     cmp     r0, #0
-    beq     .Lsw_done
+    beq     .Lsw_fail
 
     /* Remember whether exact non-zero multiple of 64 needs trailing ZLP */
     movs    r9, #0
@@ -1021,7 +1025,7 @@ hal_serial_write:
     cmp     r5, #0
     bne     .Lsw_has_data
     cmp     r9, #0
-    beq     .Lsw_done
+    beq     .Lsw_ok
     movs    r9, #0                  /* send single ZLP */
     movs    r7, #0
     b       .Lsw_wait_ready
@@ -1053,18 +1057,18 @@ hal_serial_write:
     ldr     r0, =usbd_dtr
     ldr     r0, [r0]
     cmp     r0, #0
-    beq     .Lsw_done
+    beq     .Lsw_fail
     ldr     r0, =usbd_tx_stalled
     ldr     r0, [r0]
     cmp     r0, #0
-    bne     .Lsw_done
+    bne     .Lsw_fail
     bl      hal_millis
     mov     r8, r0                  /* start_ms */
 2:
     ldr     r0, =usbd_configured
     ldr     r0, [r0]
     cmp     r0, #0
-    beq     .Lsw_done
+    beq     .Lsw_fail
     ldr     r0, =usbd_ep2in_ready
     ldr     r0, [r0]
     cmp     r0, #0
@@ -1078,7 +1082,7 @@ hal_serial_write:
     ldr     r0, =usbd_tx_stalled
     movs    r1, #1
     str     r1, [r0]
-    b       .Lsw_done
+    b       .Lsw_fail
 
 .Lsw_start_dma:
     /* Critical section (~2 us) masks app IRQs (P2+ via BASEPRI=0x40) without
@@ -1116,8 +1120,12 @@ hal_serial_write:
     sub     r5, r5, r7
     b       .Lsw_next
 
-.Lsw_done:
-    pop     {r4-r9, pc}
+.Lsw_ok:
+    movs    r0, #1
+    pop     {r4-r10, pc}
+.Lsw_fail:
+    movs    r0, #0
+    pop     {r4-r10, pc}
     .size hal_serial_write, . - hal_serial_write
 
 

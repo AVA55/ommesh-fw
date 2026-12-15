@@ -655,6 +655,8 @@ static void test_sec04_radio(void) {
     expect_eq("rptr: set radio invalid", t_resp, n, "Error, invalid radio params");
     /* restore */
     rptr_cmd("set radio 869.618,62.5,8,5");
+    /* Simulate main-loop radio reinit applying the new radio profile */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) & (u16)~NODE_FLAG_RADIO_DIRTY);
 
     n = rptr_cmd("tempradio 868.5,125,9,5,5");
     expect_eq("rptr: tempradio valid", t_resp, n, "OK - temp params for 5 mins");
@@ -2786,6 +2788,8 @@ static void test_sec19_issues_regression(void) {
 #endif
 
     /* --- Issues #7, #8, #10, #12: txdelay/direct.txdelay, CAD toggle, CAD retry, fwd_count, log --- */
+    /* Simulate main-loop radio reinit after #9 set radio.rxgain */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) & (u16)~NODE_FLAG_RADIO_DIRTY);
     TestTxOps ops = { t19_duty_cb, t19_cad_cb, t19_tx_cb, 0, 0, t19_log_cb };
     mc_txq_init(t_txq);
     memset(t_duty, 0, sizeof(t_duty));
@@ -2997,6 +3001,8 @@ static void test_sec20_issues_14_24(void) {
 
     /* --- Issue #14: Reject unsupported BW / normalize shorthand BW --- */
     rptr_cmd("set radio 869.618,62.5,8,5");
+    /* Simulate main-loop radio reinit applying the new radio profile */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) & (u16)~NODE_FLAG_RADIO_DIRTY);
     n = rptr_cmd("set radio 869.618,100,8,5");
     expect_eq("#14: set radio rejects unsupported 100 kHz BW", t_resp, n, "Error, invalid radio params");
     n = rptr_cmd("get radio");
@@ -3020,6 +3026,8 @@ static void test_sec20_issues_14_24(void) {
     expect_cond("#14: flash bw=100 snaps to SX1262 125000 Hz", snapped_bw == 125000u, "125000");
 #endif
     rptr_cmd("set radio 869.618,62.5,8,5");
+    /* Simulate main-loop radio reinit applying the new radio profile */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) & (u16)~NODE_FLAG_RADIO_DIRTY);
 
     /* --- Issue #15: RS zero flood limits block forwarding individually --- */
     /* 15a: flood_max=0 blocks ALL flood forwarding */
@@ -3627,6 +3635,8 @@ static void test_sec21_issues_25_30(void) {
 
     /* --- Issue #28: Chained tempradio A -> B -> C reverts to original A --- */
     rptr_cmd("set radio 869.618,62.5,8,5");
+    /* Simulate main-loop radio reinit applying the new radio profile */
+    wr_le16(t_node_r + NODE_OFF_FLAGS, rd_le16(t_node_r + NODE_OFF_FLAGS) & (u16)~NODE_FLAG_RADIO_DIRTY);
     rptr_cmd("tempradio 915.0,125.0,9,6,5"); /* B */
     mc_cli_tempradio_tick(t_node_r, 1000u);  /* arm 2s delay */
     mc_cli_tempradio_tick(t_node_r, 3000u);  /* apply B */
@@ -5676,6 +5686,7 @@ static void test_sec31_periodic_comp_adverts(void) {
  * 32. BLE Message Delivery (peek->send->commit) & Contact Walk Link Ownership
  * ============================================================================ */
 extern u32  mc_companion_push_msg(const u8 *body, u32 body_len);
+extern u32  mc_companion_send_next_msg(u32 (*send_body)(const u8 *body, u32 body_len));
 extern void mc_companion_ble_sync_request(u32 now_ms, u32 (*send)(const u8 *, u32));
 extern u32  mc_companion_ble_sync_poll(u32 now_ms, u32 (*send)(const u8 *, u32));
 extern void mc_companion_ble_sync_cancel(void);
@@ -5702,11 +5713,13 @@ static u32 s32_mock_ble_send(const u8 *buf, u32 len) {
     return 1u;
 }
 
+static u32 s32_ser_accept;
 static u32 s32_ser_sent_cnt;
 static u8  s32_ser_last[220];
 static u32 s32_ser_last_len;
 
 static u32 s32_mock_ser_send(const u8 *buf, u32 len) {
+    if (!s32_ser_accept) return 0u;
     if (len > sizeof(s32_ser_last)) len = sizeof(s32_ser_last);
     memcpy(s32_ser_last, buf, len);
     s32_ser_last_len = len;
@@ -5797,6 +5810,7 @@ static void test_sec32_ble_sync_and_iter_owner(void) {
                 g_comp_iter_owner == 2u && g_comp_contact_iter == 1u, "rejected");
 
     /* Polling Serial link MUST NOT emit BLE-owned contacts */
+    s32_ser_accept = 1u;
     s32_ser_sent_cnt = 0u;
     expect_cond("iter: Serial poll does not hijack BLE walk",
                 mc_companion_poll_iter_for_link(1u, fout, s32_mock_ser_send) == 0u &&
@@ -5830,6 +5844,52 @@ static void test_sec32_ble_sync_and_iter_owner(void) {
     expect_cond("iter: BLE disconnect cancel lets Serial start walk",
                 rn >= 8u && fout[3] == RESP_CODE_CONTACTS_START && g_comp_iter_owner == 1u,
                 "serial_ok");
+
+    /* #04: Busy Serial TX MUST NOT skip contact 0; once ready drains all 3 + END_OF_CONTACTS */
+    s32_ser_accept = 0u;
+    s32_ser_sent_cnt = 0u;
+    expect_cond("iter: busy Serial does not skip contact 0",
+                mc_companion_poll_iter_for_link(1u, fout, s32_mock_ser_send) == 0u &&
+                s32_ser_sent_cnt == 0u && g_comp_contact_iter == 1u, "ser_no_skip");
+    s32_ser_accept = 1u;
+    u32 sgot = 0u;
+    for (u32 step = 0u; step < 3u; step++) {
+        u32 n = mc_companion_poll_iter_for_link(1u, fout, s32_mock_ser_send);
+        if (n > 0u && s32_ser_last[3] == RESP_CODE_CONTACT && s32_ser_last[4] == (u8)(0xC0u + step)) sgot++;
+    }
+    u32 send_n = mc_companion_poll_iter_for_link(1u, fout, s32_mock_ser_send);
+    expect_cond("iter: Serial receives all 3 contacts in order + END_OF_CONTACTS",
+                sgot == 3u && send_n > 0u && s32_ser_last[3] == RESP_CODE_END_OF_CONTACTS &&
+                g_comp_contact_iter == 0u && g_comp_iter_owner == 0u, "ser_drained");
+
+    /* #04: Serial CMD_SYNC_NEXT_MESSAGE peek->send->commit (busy USB must not drop head) */
+    g_msgq_head = 0u;
+    g_msgq_count = 0u;
+    mc_companion_push_msg(m1, 5u);
+    mc_companion_push_msg(m2, 5u);
+    u32 saved_head = g_msgq_head;
+    s32_ser_accept = 0u;
+    s32_ser_sent_cnt = 0u;
+    expect_cond("ser_sync: busy Serial keeps M1 at head",
+                mc_companion_send_next_msg(s32_mock_ser_send) == 0u &&
+                g_msgq_count == 2u && g_msgq_head == saved_head && s32_ser_sent_cnt == 0u,
+                "ser_kept");
+    s32_ser_accept = 1u;
+    expect_cond("ser_sync: ready Serial commits M1 once",
+                mc_companion_send_next_msg(s32_mock_ser_send) == 1u &&
+                g_msgq_count == 1u && s32_ser_sent_cnt == 1u &&
+                s32_ser_last_len == 5u && memcmp(s32_ser_last, m1, 5u) == 0,
+                "ser_M1");
+    expect_cond("ser_sync: ready Serial commits M2 next",
+                mc_companion_send_next_msg(s32_mock_ser_send) == 1u &&
+                g_msgq_count == 0u && s32_ser_sent_cnt == 2u &&
+                s32_ser_last_len == 5u && memcmp(s32_ser_last, m2, 5u) == 0,
+                "ser_M2");
+    expect_cond("ser_sync: empty queue sends NO_MORE_MSGS on Serial",
+                mc_companion_send_next_msg(s32_mock_ser_send) == 1u &&
+                s32_ser_last_len == 1u && s32_ser_last[0] == RESP_CODE_NO_MORE_MSGS,
+                "ser_none");
+
     mc_companion_cancel_iter(0u);
     g_comp_active_link = 1u;
     sec_end();
@@ -5912,6 +5972,30 @@ static void test_sec33_tempradio_gps_readonly(void) {
     expect_cond("freq6: comp reload restores exact 869618500 Hz",
                 mc_companion_load_prefs(t_node_c, &k_con_fl, 0u, g_con_scratch) == 1u &&
                 rd_le32(t_node_c + NODE_OFF_RADIO + RCFG_OFF_FREQ_HZ) == 869618500u, "869618500");
+
+    /* 5) B1: Spooler clock_qual must NOT trust unsynced/approx RTC even if >= 1.7e9 */
+    {
+        extern u8   g_spool_server[];
+        extern void mc_spool_server_init(void *srv);
+        extern u32  mc_spool_clock_sample(void *srv, const void *node, u32 now_ms, u8 *out_cq);
+        extern void mc_timesync_note_set(const void *node, u32 clock_state);
+        u8 cq = 99u;
+        mc_spool_server_init(g_spool_server);
+        wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770000500u);
+        mc_timesync_note_set(t_node_r, 0u); /* TIME_CLOCK_UNKNOWN */
+        u32 ts0 = mc_spool_clock_sample(g_spool_server, t_node_r, 42000u, &cq);
+        expect_cond("b1_clock: UNKNOWN rtc>=1.7e9 yields cq=0 uptime",
+                    cq == 0u && ts0 == 42u, "cq0_unknown");
+        mc_timesync_note_set(t_node_r, 1u); /* TIME_CLOCK_APPROX */
+        u32 ts1 = mc_spool_clock_sample(g_spool_server, t_node_r, 43000u, &cq);
+        expect_cond("b1_clock: APPROX rtc>=1.7e9 yields cq=0 uptime",
+                    cq == 0u && ts1 == 43u, "cq0_approx");
+        mc_timesync_note_set(t_node_r, 2u); /* TIME_CLOCK_TRUSTED */
+        u32 ts2 = mc_spool_clock_sample(g_spool_server, t_node_r, 44000u, &cq);
+        expect_cond("b1_clock: TRUSTED rtc>=1.7e9 yields cq=2 UTC",
+                    cq == 2u && ts2 == 1770000500u, "cq2_trusted");
+        mc_timesync_note_set(t_node_r, 0u);
+    }
     sec_end();
 }
 

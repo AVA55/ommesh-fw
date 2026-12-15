@@ -285,6 +285,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ("spooler", f"{arch}-spooler", arch, [
                 *crypto, *core,
                 _rel_mod(arch, "proto", "mcep_ext"),
+                _rel_mod(arch, "proto", "timesync"),
                 _rel_mod(arch, "proto", "spooler"),
                 *crt, "tests/test_spooler.c",
             ]),
@@ -535,7 +536,7 @@ def _build_and_verify_board(board: str, role: str, cfg, quiet: bool = False):
         # _sram_nvmc_apply_app src/dst stay disjoint.
         headroom_str = ""
         if board != "t-echo":
-            stage_base = 0x60000 if role == "repeater" else 0x50000
+            stage_base = 0x60000 if role == "repeater" else 0x57000
             max_app = stage_base - 0x26000
             assert pkg_sz <= max_app and uf2_payload_len <= max_app, (
                 f"{board}-{role}.bin ({pkg_sz} B, UF2 aligned {uf2_payload_len} B) exceeds nRF52840 "

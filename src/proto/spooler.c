@@ -15,6 +15,7 @@ extern u32 mc_companion_ingest_archived(NodeState *node, u32 spool_seq,
 extern u32 mc_companion_msgq_free_slots(void) __attribute__((weak));
 extern u32 mc_companion_msgq_archive_count(void) __attribute__((weak));
 extern CliPrefs g_cli_prefs __attribute__((weak));
+extern u32 mc_timesync_get_clock_state(void) __attribute__((weak));
 
 SpoolServer g_spool_server;
 McspClient  g_mcsp_client;
@@ -303,6 +304,7 @@ static void zone_scan_mount(SpoolServer *srv, u32 z_idx) {
             }
             z->live_count++;
             if (h.seq_id >= srv->next_seq) srv->next_seq = h.seq_id + 1u;
+            if (h.boot_gen > srv->max_flash_boot_gen) srv->max_flash_boot_gen = h.boot_gen;
             if (h.seq_id > best_seq) {
                 best_seq = h.seq_id;
                 best_sec = s;
@@ -328,6 +330,10 @@ u32 mc_spool_server_mount(SpoolServer *srv, const SpoolFlashOps *fl,
 
     srv->fl = *fl;
     srv->boot_gen = boot_gen;
+    srv->max_flash_boot_gen = 0u;
+    srv->sync_anchored = 0u;
+    srv->sync_utc_s = 0u;
+    srv->sync_uptime_s = 0u;
     srv->epoch_id = (default_epoch != 0u) ? default_epoch : 1u;
     srv->next_seq = 1u;
     srv->idx_head = 0u;
@@ -349,6 +355,13 @@ u32 mc_spool_server_mount(SpoolServer *srv, const SpoolFlashOps *fl,
 
     zone_scan_mount(srv, SPOOL_ZONE_DM);
     zone_scan_mount(srv, SPOOL_ZONE_GRP);
+
+    /* Auto-assign a strictly unique boot_gen above any record on flash when boot_gen==0 (B1) */
+    if (srv->boot_gen == 0u) {
+        u16 nxt = (u16)(srv->max_flash_boot_gen + 1u);
+        if (nxt == 0u) nxt = 1u;
+        srv->boot_gen = nxt;
+    }
 
     srv->partition_valid = 1u;
     srv->needs_format    = 0u;
@@ -646,20 +659,60 @@ u32 mc_spool_archive_pkt(SpoolServer *srv, const Packet *pkt,
 /* ============================================================================
  * 4. Server Request Handling (K=1 Paging, Snapshot, 2-Frag, TTL, HISTORY_GAP)
  * ============================================================================ */
+/* Unified authoritative clock + trust sampler for archival TTL (B1):
+ * - When TimeSync is linked, clock_qual=2 ONLY if clock_state==TIME_CLOCK_TRUSTED
+ *   (never treats boot/restored unsynced RTC as trusted UTC!).
+ * - Anchors the first trusted UTC to monotonic uptime_s for current boot_gen. */
+u32 mc_spool_clock_sample(SpoolServer *srv, const NodeState *node,
+                          u32 now_ms, u8 *out_clock_qual) {
+    u32 up_s = mc_udiv32(now_ms, 1000u);
+    u8 cq = 0u;
+    if (node && node->rtc_sec >= 1700000000u) {
+        u32 (*clk_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timesync_get_clock_state);
+        if (clk_fn && clk_fn() == TIME_CLOCK_TRUSTED) {
+            cq = 2u;
+        }
+    }
+    if (out_clock_qual) *out_clock_qual = cq;
+    if (cq >= 2u && node) {
+        if (srv && !srv->sync_anchored) {
+            srv->sync_utc_s    = node->rtc_sec;
+            srv->sync_uptime_s = up_s;
+            srv->sync_anchored = 1u;
+        }
+        return node->rtc_sec;
+    }
+    return up_s;
+}
+
 static u32 ttl_check_visible(const SpoolServer *srv, const SpoolFlashHdr *h,
                              u32 now_ts, u8 now_clock_qual, u32 *out_uncertain) {
     if (out_uncertain) *out_uncertain = 0u;
     if (srv->ttl_secs == 0u) return 1u;
 
     if (h->clock_qual >= 2u && now_clock_qual >= 2u) {
-        if (now_ts >= h->rx_ts && (now_ts - h->rx_ts) > srv->ttl_secs) return 0u;
-        return 1u;
+        if (now_ts >= h->rx_ts) {
+            return ((now_ts - h->rx_ts) > srv->ttl_secs) ? 0u : 1u;
+        }
+        /* now_ts < h->rx_ts (lagging/stepped-back RTC): age is unverifiable (B1)! */
+    } else if (h->clock_qual == 0u && now_clock_qual == 0u && h->boot_gen == srv->boot_gen) {
+        if (now_ts >= h->rx_ts) {
+            return ((now_ts - h->rx_ts) > srv->ttl_secs) ? 0u : 1u;
+        }
+    } else if (h->clock_qual == 0u && now_clock_qual >= 2u &&
+               h->boot_gen == srv->boot_gen && srv->sync_anchored) {
+        /* Same boot pre-sync record converted to UTC via trusted anchor (B1) */
+        if (srv->sync_uptime_s >= h->rx_ts) {
+            u32 delta = srv->sync_uptime_s - h->rx_ts;
+            if (srv->sync_utc_s >= delta) {
+                u32 est_rx_utc = srv->sync_utc_s - delta;
+                if (now_ts >= est_rx_utc) {
+                    return ((now_ts - est_rx_utc) > srv->ttl_secs) ? 0u : 1u;
+                }
+            }
+        }
     }
-    if (h->clock_qual == 0u && now_clock_qual == 0u && h->boot_gen == srv->boot_gen) {
-        if (now_ts >= h->rx_ts && (now_ts - h->rx_ts) > srv->ttl_secs) return 0u;
-        return 1u;
-    }
-    /* Age cannot be verified across reboot/clock-class change */
+    /* Age cannot be verified across reboot/clock-class change/backward skew */
     if (srv->strict_ttl) {
         if (out_uncertain) *out_uncertain = 1u;
         return 0u;
@@ -1060,8 +1113,8 @@ static u32 spool_dispatch_decrypted(NodeState *node, const Packet *pkt,
                                     const u8 client_pub32[32], const u8 secret[32],
                                     const u8 *plain, u32 dec_len, Packet *out_reply_pkt) {
     u8 reply_plain[MCSP_PLAIN_MAX];
-    u8 cq = (node->rtc_sec >= 1700000000u) ? 2u : 0u;
-    u32 now_ts = (cq >= 2u) ? node->rtc_sec : mc_udiv32(node->uptime_ms, 1000u);
+    u8 cq = 0u;
+    u32 now_ts = mc_spool_clock_sample(&g_spool_server, node, node->uptime_ms, &cq);
     u32 rlen = mc_spool_handle_req_plain(&g_spool_server, client_pub32, plain, dec_len,
                                          now_ts, cq, node->uptime_ms,
                                          reply_plain, sizeof(reply_plain));
