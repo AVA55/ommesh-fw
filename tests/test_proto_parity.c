@@ -1147,8 +1147,8 @@ static void test_9_v119_packet1_bugfixes(void) {
     u32 enc_n = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, req_plain, 5);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2));
     CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t9_status_handled");
-    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT), "t9_status_direct_hdr");
-    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t9_status_direct_plen");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_RESPONSE << 2) | MC_ROUTE_FLOOD), "t9_status_flood_fallback_hdr");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t9_status_flood_plen");
     u32 rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
     CHECK(rpay > 2, "t9_status_reply_nz");
     i32 dlen = mc_mac_then_decrypt(shared, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2, rpay - 2);
@@ -4180,11 +4180,25 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     CHECK_EQ(g_ui_msg_count, ui_before + 1u, "t20_k_att1_no_dup_ui");
     CHECK_EQ(g_msgq_count, q_before + 1u, "t20_k_att1_no_dup_q");
 
-    /* Repeater admin PR #3260: direct CLI TXT_MSG attempt=0 -> DIRECT ACK; attempt=1 -> FLOOD ACK */
+    /* Repeater admin PR #3260: direct CLI TXT_MSG attempt=0 -> DIRECT ACK (via learned out_path);
+     * attempt=1 -> FLOOD ACK (survives broken reverse path). */
     init_node(t_node_b, SEED_B, "Rptr20", MC_ADV_TYPE_REPEATER);
     wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770020200u);
     g_rptr_admin_cnt = 0u;
     mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 1770020100u);
+    /* Deliver MC_PT_PATH setting Alice's 1-hop return path [0x5A] on Rptr20 */
+    {
+        u8 pbuf[8];
+        pbuf[0] = 1u; pbuf[1] = 0x5Au; pbuf[2] = 0xFFu;
+        wr_le32(pbuf + 3u, 0x12345678u);
+        memset(t_pkt2, 0, sizeof(t_pkt2));
+        t_pkt2[PKT_OFF_HEADER]      = (u8)((MC_PT_PATH << 2) | MC_ROUTE_DIRECT);
+        t_pkt2[PKT_OFF_PAYLOAD + 0] = t_node_b[NODE_OFF_PUB_KEY];
+        t_pkt2[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+        u32 pen = mc_encrypt_then_mac(secret_ab, t_pkt2 + PKT_OFF_PAYLOAD + 2u, pbuf, 7u);
+        wr_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN, (u16)(pen + 2u));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt2, t_pkt3, 0), 1u, "t20_k_rptr_path_set");
+    }
     wr_le32(dm_plain, 1770020210u);
     dm_plain[4] = (u8)((MC_TXT_TYPE_PLAIN << 2) | 0u);
     memcpy(dm_plain + 5, "ver", 4);
@@ -4192,6 +4206,8 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(enc_n + 2u));
     CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_b, t_pkt1, t_pkt3, t_pkt2), 1u, "t20_k_rptr_att0");
     CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (MC_PT_ACK << 2) | MC_ROUTE_DIRECT, "t20_k_rptr_att0_dir");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 1u, "t20_k_rptr_att0_plen1");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH], 0x5Au, "t20_k_rptr_att0_hop");
 
     wr_le32(dm_plain, 1770020211u);
     dm_plain[4] = (u8)((MC_TXT_TYPE_PLAIN << 2) | 1u);
@@ -4557,6 +4573,203 @@ static void test_23_radio_apply_and_telem_push(void) {
     t_pass("radio_apply_dirty_pause_and_telem_push_poll");
 }
 
+/* ============================================================================
+ * TEST 24: Repeater Multi-Hop DIRECT CLI/REQ Reply Routing & MC_PT_PATH Cache
+ * Regression: routed DIRECT packets arrive at the destination repeater with
+ * hash_count == 0 (after intermediate hops pop their hashes). The repeater
+ * must NEVER assume hash_count == 0 means 0-hop direct; it must route via the
+ * client's cached out_path (learned from MC_PT_PATH) or fall back to FLOOD.
+ * ============================================================================ */
+static void test_24_repeater_direct_out_path_routing(void) {
+    init_node(t_node_a, SEED_A, "Alice24", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "Relay24", MC_ADV_TYPE_REPEATER);
+    init_node(t_node_r, SEED_R, "Rptr24",  MC_ADV_TYPE_REPEATER);
+    wr_le16(t_node_b + NODE_OFF_FLAGS, 1u);
+    wr_le16(t_node_r + NODE_OFF_FLAGS, 1u);
+    wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1770050000u);
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1770050000u);
+    wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770050000u);
+    strcpy((char *)(t_node_r + NODE_OFF_ADMIN_PASS), "rptrpass");
+    memset(g_rptr_admin_acl, 0, 16u * 40u);
+    g_rptr_admin_cnt = 0u;
+    g_comp_contact_cnt = 0u;
+
+    /* Add Rptr24 as a contact on Alice24 (out_path_len = OUT_PATH_UNKNOWN) */
+    ALIGN4 u8 cmd[160];
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = CMD_ADD_UPDATE_CONTACT;
+    memcpy(cmd + 1u, t_node_r + NODE_OFF_PUB_KEY, 32u);
+    cmd[33] = MC_ADV_TYPE_REPEATER;
+    cmd[35] = OUT_PATH_UNKNOWN;
+    strcpy((char *)(cmd + 100u), "Rptr24");
+    send_cmd(t_node_a, cmd, 132u);
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "t24_add_contact");
+
+    u8 sec_ar[32], plain[64], dec[160];
+    u8 relay_h0 = t_node_b[NODE_OFF_PUB_KEY];
+    CHECK_EQ(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_r + NODE_OFF_PUB_KEY, sec_ar), 1u, "t24_ecdh");
+
+    /* 1. Seed ACL without out_path; send 1-hop DIRECT CLI (arrives at Rptr with hash_count=0).
+     * Without cached out_path, Rptr MUST fall back to MC_ROUTE_FLOOD (NOT 0-hop DIRECT!). */
+    CHECK_EQ(mc_repeater_acl_upsert(t_node_a + NODE_OFF_PUB_KEY, PERM_ACL_ADMIN, 1770049900u), 1u, "t24_acl_seed");
+    wr_le32(plain, 1770050010u);
+    plain[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+    memcpy(plain + 5u, "ver", 4u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+    t_pkt1[PKT_OFF_PATH_LEN]    = 0u; /* stripped by intermediate Relay24 */
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    u32 en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_cli_no_path_ok");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD), "t24_cli_no_path_flood");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t24_cli_no_path_plen0");
+
+    /* 2. Full 1-hop FLOOD login -> MC_PT_PATH return -> Alice sends reciprocal DIRECT MC_PT_PATH -> Rptr caches out_path */
+    wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1770050015u);
+    cmd[0] = CMD_SEND_LOGIN;
+    memcpy(cmd + 1u, t_node_r + NODE_OFF_PUB_KEY, 32u);
+    memcpy(cmd + 33u, "rptrpass", 8u);
+    send_cmd(t_node_a, cmd, 41u);
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "t24_login_sent");
+    /* Relay24 forwards Alice's FLOOD login to Rptr24 (appends relay_h0) */
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, g_comp_tx_pkt), ROUTE_FORWARD_FLOOD, "t24_relay_fwd_login");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH_LEN], 1u, "t24_login_1hop");
+    CHECK_EQ(g_comp_tx_pkt[PKT_OFF_PATH], relay_h0, "t24_login_hop_relay");
+    /* Rptr24 handles FLOOD login -> replies with FLOOD MC_PT_PATH + embedded RESPONSE */
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, g_comp_tx_pkt, t_pkt2, 0), 1u, "t24_rptr_login_ok");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_PATH << 2) | MC_ROUTE_FLOOD), "t24_rptr_login_path_ret");
+    /* Relay24 forwards Rptr24's FLOOD MC_PT_PATH back to Alice (appends relay_h0) */
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt2), ROUTE_FORWARD_FLOOD, "t24_relay_fwd_path_ret");
+    /* Alice receives MC_PT_PATH -> PUSH_CODE_LOGIN_SUCCESS + reciprocal DIRECT MC_PT_PATH in t_pkt3 */
+    memset(t_pkt3, 0, sizeof(t_pkt3));
+    CHECK(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3) >= 5u, "t24_alice_rx_login_path");
+    CHECK_EQ(t_push[3], PUSH_CODE_LOGIN_SUCCESS, "t24_alice_login_push");
+    CHECK_EQ(t_pkt3[PKT_OFF_HEADER], (u8)((MC_PT_PATH << 2) | MC_ROUTE_DIRECT), "t24_recip_path_direct");
+    CHECK_EQ(t_pkt3[PKT_OFF_PATH_LEN], 1u, "t24_recip_path_1hop");
+    CHECK_EQ(t_pkt3[PKT_OFF_PATH], relay_h0, "t24_recip_path_via_relay");
+    /* Relay24 forwards Alice's reciprocal DIRECT MC_PT_PATH to Rptr24 (strips relay_h0 -> path_len=0) */
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt3), ROUTE_FORWARD_DIRECT, "t24_relay_fwd_recip_path");
+    CHECK_EQ(t_pkt3[PKT_OFF_PATH_LEN], 0u, "t24_recip_path_arrives_0");
+    /* Rptr24 consumes MC_PT_PATH, caches out_path = [relay_h0], and emits NO reply */
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt3, t_pkt2, 0), 1u, "t24_rptr_rx_path");
+    CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t24_rptr_path_no_reply");
+
+    /* 3. Now send 1-hop DIRECT CLI ("ver") via Alice -> Relay24 -> Rptr24 -> Relay24 -> Alice! */
+    wr_le32(plain, 1770050020u);
+    plain[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+    memcpy(plain + 5u, "ver", 4u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+    t_pkt1[PKT_OFF_PATH_LEN]    = 1u;
+    t_pkt1[PKT_OFF_PATH]        = relay_h0;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_FORWARD_DIRECT, "t24_relay_fwd_cli_req");
+    CHECK_EQ(t_pkt1[PKT_OFF_PATH_LEN], 0u, "t24_cli_req_arrives_0");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_rptr_cli_ok");
+    /* Rptr24 MUST reply DIRECT with 1-hop path [relay_h0] so Relay24 forwards it! */
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT), "t24_rptr_cli_direct");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 1u, "t24_rptr_cli_plen1");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH], relay_h0, "t24_rptr_cli_hop_relay");
+    CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt2), ROUTE_FORWARD_DIRECT, "t24_relay_fwd_cli_rep");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0u, "t24_cli_rep_arrives_alice");
+    u32 rpay = rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN);
+    i32 dlen = mc_mac_then_decrypt(sec_ar, dec, t_pkt2 + PKT_OFF_PAYLOAD + 2u, rpay - 2u);
+    CHECK(dlen >= 14, "t24_cli_rep_dec_len");
+    CHECK_MEM(dec + 5u, "ommesh-fw", 9u, "t24_cli_rep_ver");
+
+    /* 4. DIRECT REQ (GET_STATUS) also uses cached 1-hop out_path [relay_h0] */
+    wr_le32(plain, 1770050030u);
+    plain[4] = REQ_TYPE_GET_STATUS;
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_REQ << 2) | MC_ROUTE_DIRECT);
+    t_pkt1[PKT_OFF_PATH_LEN]    = 0u;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 5u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_rptr_req_ok");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_RESPONSE << 2) | MC_ROUTE_DIRECT), "t24_rptr_req_direct");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 1u, "t24_rptr_req_plen1");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH], relay_h0, "t24_rptr_req_hop_relay");
+
+    /* 5. FLOOD CLI when out_path is cached still replies via FLOOD (survives stale route) */
+    wr_le32(plain, 1770050040u);
+    plain[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+    memcpy(plain + 5u, "ver", 4u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD);
+    t_pkt1[PKT_OFF_PATH_LEN]    = 1u;
+    t_pkt1[PKT_OFF_PATH]        = 0x99u;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_flood_cli_ok");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD), "t24_flood_cli_reply_flood");
+
+    /* 6. 2-byte hash mode (0x42 = 2 hops x 2B) via MC_PT_PATH preserved verbatim in DIRECT reply */
+    {
+        u8 pbuf[12];
+        pbuf[0] = 0x42u;
+        pbuf[1] = 0x11u; pbuf[2] = 0x22u; pbuf[3] = 0x33u; pbuf[4] = 0x44u;
+        pbuf[5] = 0xFFu;
+        wr_le32(pbuf + 6u, 0xCAFEBABEu);
+        memset(t_pkt3, 0, sizeof(t_pkt3));
+        t_pkt3[PKT_OFF_HEADER]      = (u8)((MC_PT_PATH << 2) | MC_ROUTE_DIRECT);
+        t_pkt3[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+        t_pkt3[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+        en = mc_encrypt_then_mac(sec_ar, t_pkt3 + PKT_OFF_PAYLOAD + 2u, pbuf, 10u);
+        wr_le16(t_pkt3 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt3, t_pkt2, 0), 1u, "t24_2b_path_ok");
+
+        wr_le32(plain, 1770050050u);
+        plain[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+        memcpy(plain + 5u, "ver", 4u);
+        memset(t_pkt1, 0, sizeof(t_pkt1));
+        t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+        t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+        t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+        en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 8u);
+        wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+        CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_2b_cli_ok");
+        CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT), "t24_2b_cli_direct");
+        CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], 0x42u, "t24_2b_cli_plen");
+        CHECK_MEM(t_pkt2 + PKT_OFF_PATH, pbuf + 1u, 4u, "t24_2b_cli_hops");
+    }
+
+    /* 7. New FLOOD login invalidates cached out_path -> subsequent DIRECT CLI falls back to FLOOD */
+    wr_le32(plain, 1770050060u);
+    memcpy(plain + 4u, "rptrpass", 9u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_ANON_REQ << 2) | MC_ROUTE_FLOOD);
+    t_pkt1[PKT_OFF_PATH_LEN]    = 1u;
+    t_pkt1[PKT_OFF_PATH]        = 0x88u;
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    memcpy(t_pkt1 + PKT_OFF_PAYLOAD + 1u, t_node_a + NODE_OFF_PUB_KEY, 32u);
+    en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 33u, plain, 13u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 33u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_flood_relogin_ok");
+
+    wr_le32(plain, 1770050070u);
+    plain[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+    memcpy(plain + 5u, "ver", 4u);
+    memset(t_pkt1, 0, sizeof(t_pkt1));
+    t_pkt1[PKT_OFF_HEADER]      = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);
+    t_pkt1[PKT_OFF_PAYLOAD + 0] = t_node_r[NODE_OFF_PUB_KEY];
+    t_pkt1[PKT_OFF_PAYLOAD + 1] = t_node_a[NODE_OFF_PUB_KEY];
+    en = mc_encrypt_then_mac(sec_ar, t_pkt1 + PKT_OFF_PAYLOAD + 2u, plain, 8u);
+    wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(en + 2u));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, t_pkt1, t_pkt2, 0), 1u, "t24_cli_after_relogin_ok");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER], (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_FLOOD), "t24_cli_after_relogin_flood");
+
+    t_pass("repeater_direct_out_path_routing");
+}
+
 void test_rs291_prefs(void);
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
@@ -4583,6 +4796,7 @@ int test_main(void) {
     test_21_plain_retry_coalescing();
     test_22_gps_rmc_consume_once();
     test_23_radio_apply_and_telem_push();
+    test_24_repeater_direct_out_path_routing();
     test_rs291_prefs();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;

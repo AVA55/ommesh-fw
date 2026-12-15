@@ -15,6 +15,75 @@ extern u32  mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec
                               u8 *reply_out, u32 reply_cap) __attribute__((weak));
 extern u32  hal_sensors_poll_lpp(u8 *buf, u32 cap, u32 cur_len) __attribute__((weak));
 
+typedef struct {
+    u8 pub32[MC_PUB_KEY_SIZE];
+    u8 out_path_len; /* OUT_PATH_UNKNOWN (0xFF) = unknown */
+    u8 out_path[MC_MAX_PATH_SIZE];
+} AdminClientPath;
+
+static AdminClientPath g_rptr_client_paths[16];
+
+static bool path_len_to_bytes(u8 path_len, u32 *out_bytes) {
+    if (path_len == OUT_PATH_UNKNOWN) return false;
+    u32 hsz_m1 = (u32)(path_len >> 6);
+    if (hsz_m1 >= 3u) return false;
+    u32 bytes = (hsz_m1 + 1u) * (u32)(path_len & MC_PATH_HASH_COUNT_MASK);
+    if (bytes > MC_MAX_PATH_SIZE) return false;
+    *out_bytes = bytes;
+    return true;
+}
+
+static AdminClientPath *client_path_slot(const AdminAclEntry *acl) {
+    if (!acl) return NULL;
+    uintptr_t base = (uintptr_t)&g_rptr_admin_acl[0];
+    uintptr_t cur  = (uintptr_t)acl;
+    if (cur < base) return NULL;
+    u32 idx = (u32)(acl - &g_rptr_admin_acl[0]);
+    if (idx >= 16u) return NULL;
+    return &g_rptr_client_paths[idx];
+}
+
+static void client_path_clear(const AdminAclEntry *acl) {
+    AdminClientPath *cp = client_path_slot(acl);
+    if (!cp) return;
+    memset(cp->pub32, 0, MC_PUB_KEY_SIZE);
+    cp->out_path_len = OUT_PATH_UNKNOWN;
+}
+
+static const AdminClientPath *client_path_get(const AdminAclEntry *acl) {
+    AdminClientPath *cp = client_path_slot(acl);
+    if (!cp || cp->out_path_len == OUT_PATH_UNKNOWN) return NULL;
+    /* Zero-initialized BSS has all-zero pub32; require exact pub32 match. */
+    if (memcmp(cp->pub32, acl->pub32, MC_PUB_KEY_SIZE) != 0) return NULL;
+    return cp;
+}
+
+static bool client_path_set(const AdminAclEntry *acl, u8 path_len, const u8 *path) {
+    AdminClientPath *cp = client_path_slot(acl);
+    u32 pbytes = 0u;
+    if (!cp || !path_len_to_bytes(path_len, &pbytes)) return false;
+    u8 nz = 0u;
+    for (u32 i = 0u; i < MC_PUB_KEY_SIZE; i++) nz |= acl->pub32[i];
+    if (nz == 0u) return false;
+    memcpy(cp->pub32, acl->pub32, MC_PUB_KEY_SIZE);
+    cp->out_path_len = path_len;
+    if (pbytes > 0u && path) {
+        memcpy(cp->out_path, path, pbytes);
+    }
+    return true;
+}
+
+static AdminAclEntry *find_acl_slot(const u8 *pub32) {
+    u32 cnt = g_rptr_admin_cnt;
+    if (cnt > 16u) cnt = 16u;
+    for (u32 i = 0u; i < cnt; i++) {
+        if (memcmp(g_rptr_admin_acl[i].pub32, pub32, MC_PUB_KEY_SIZE) == 0) {
+            return &g_rptr_admin_acl[i];
+        }
+    }
+    return NULL;
+}
+
 u32 mc_repeater_acl_upsert(const u8 *pub32, u8 perm, u32 last_ts) {
     return mc_repeater_acl_upsert_ex(pub32, perm, last_ts, 0u);
 }
@@ -82,6 +151,7 @@ u32 mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_
     slot->perm         = perm;
     slot->shared_login = (u8)shared_login;
     slot->last_ts      = last_ts;
+    client_path_clear(slot);
     return 1u;
 }
 
@@ -99,16 +169,6 @@ static u8 node_flood_path_len(const NodeState *node) {
     return (u8)(hm << 6);
 }
 
-static u8 direct_or_flood_route(const NodeState *node, const Packet *in_pkt, u8 *out_path_len) {
-    u8 route = in_pkt->header & MC_PH_ROUTE_MASK;
-    if (route >= MC_ROUTE_DIRECT && (in_pkt->path_len & MC_PATH_HASH_COUNT_MASK) == 0u) {
-        *out_path_len = (u8)(in_pkt->path_len & 0xC0u);
-        return MC_ROUTE_DIRECT;
-    }
-    *out_path_len = node_flood_path_len(node);
-    return MC_ROUTE_FLOOD;
-}
-
 static void send_encrypted_pkt(const NodeState *node, const u8 *secret32, u8 dest_hash,
                                u8 hdr, const u8 *plain, u32 plain_len, Packet *out_pkt) {
     memset(out_pkt, 0, PKT_OFF_PATH);
@@ -118,6 +178,50 @@ static void send_encrypted_pkt(const NodeState *node, const u8 *secret32, u8 des
     out_pkt->payload_len = (u16)(enc_len + 2u);
     out_pkt->payload[0]  = dest_hash;
     out_pkt->payload[1]  = node->pub_key[0];
+}
+
+/* Upstream MeshCore parity (simple_repeater/MyMesh.cpp):
+ * Never guess 0-hop direct from incoming hash_count == 0 (every routed DIRECT
+ * packet arrives at its final destination with hash_count == 0 after intermediate
+ * repeaters strip their hashes). Route DIRECT only via a learned client out_path
+ * (from MC_PT_PATH), otherwise fall back to FLOOD. */
+static void apply_client_reply_route(const NodeState *node, const Packet *in_pkt,
+                                     const AdminAclEntry *acl, u32 force_flood,
+                                     Packet *out_pkt) {
+    u8 in_route = in_pkt ? (u8)(in_pkt->header & MC_PH_ROUTE_MASK) : MC_ROUTE_FLOOD;
+    const AdminClientPath *cp = (!force_flood && in_route >= MC_ROUTE_DIRECT)
+                                ? client_path_get(acl) : NULL;
+    u32 pbytes = 0u;
+    if (cp && path_len_to_bytes(cp->out_path_len, &pbytes)) {
+        out_pkt->header   = (u8)((out_pkt->header & (u8)~MC_PH_ROUTE_MASK) | MC_ROUTE_DIRECT);
+        out_pkt->path_len = cp->out_path_len;
+        if (pbytes > 0u) {
+            memcpy(out_pkt->path, cp->out_path, pbytes);
+        }
+    } else {
+        out_pkt->header   = (u8)((out_pkt->header & (u8)~MC_PH_ROUTE_MASK) | MC_ROUTE_FLOOD);
+        out_pkt->path_len = node_flood_path_len(node);
+    }
+}
+
+static bool send_path_return(const NodeState *node, const Packet *in_pkt,
+                             const u8 *secret32, u8 dest_hash,
+                             u8 extra_type, const u8 *extra, u32 extra_len,
+                             Packet *out_pkt) {
+    u8 pl = in_pkt->path_len;
+    u32 pbytes = 0u;
+    if (!path_len_to_bytes(pl, &pbytes)) return false;
+    if (pbytes + extra_len + 2u > 158u) return false;
+    u8 path_plain[160];
+    path_plain[0] = pl;
+    if (pbytes > 0u) memcpy(&path_plain[1], in_pkt->path, pbytes);
+    path_plain[1u + pbytes] = extra_type;
+    if (extra_len > 0u) memcpy(&path_plain[2u + pbytes], extra, extra_len);
+    send_encrypted_pkt(node, secret32, dest_hash,
+                       (u8)((MC_PT_PATH << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD),
+                       path_plain, 2u + pbytes + extra_len, out_pkt);
+    out_pkt->path_len = node_flood_path_len(node);
+    return true;
 }
 
 static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {
@@ -264,6 +368,13 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
         g_cli_prefs.acl_dirty = 1u;
     }
 
+    AdminAclEntry *acl_slot = find_acl_slot(&pkt->payload[1]);
+    u8 in_route = pkt->header & MC_PH_ROUTE_MASK;
+    if (in_route <= 1u && acl_slot) {
+        /* Upstream MyMesh::handleLoginReq: flood login invalidates cached out_path. */
+        client_path_clear(acl_slot);
+    }
+
     u8 resp_perm = (existing && existing->shared_login == 0u && existing->perm != 0u)
                    ? existing->perm : perm;
     if (out_reply_pkt) {
@@ -273,12 +384,15 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
         reply[6]  = ((resp_perm & PERM_ACL_ROLE_MASK) == PERM_ACL_ADMIN) ? 1u : 0u;
         reply[7]  = resp_perm;
         reply[12] = 11u;
-        u8 r_plen = 0u;
-        u8 r_route = direct_or_flood_route(node, pkt, &r_plen);
+        if (in_route <= 1u &&
+            send_path_return(node, pkt, secret, pkt->payload[1],
+                             MC_PT_RESPONSE, reply, sizeof(reply), out_reply_pkt)) {
+            return 1u;
+        }
         send_encrypted_pkt(node, secret, pkt->payload[1],
-                           (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | r_route),
+                           (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD),
                            reply, sizeof(reply), out_reply_pkt);
-        out_reply_pkt->path_len = r_plen;
+        apply_client_reply_route(node, pkt, acl_slot, 0u, out_reply_pkt);
     }
     return 1u;
 }
@@ -341,14 +455,12 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
         mc_sha256_update(sha_ctx, acl->pub32, 32u);
         mc_sha256_final(sha_ctx, digest);
 
-        u8 a_plen = node_flood_path_len(node);
-        /* PR #3260: flood ACK on retried DM (attempt > 0) to survive broken reverse paths */
-        u8 a_route = attempt_retry ? MC_ROUTE_FLOOD : direct_or_flood_route(node, pkt, &a_plen);
         memset(out_ack_pkt, 0, PKT_OFF_PATH);
-        out_ack_pkt->header      = (u8)((MC_PT_ACK << MC_PH_TYPE_SHIFT) | a_route);
-        out_ack_pkt->path_len    = a_plen;
+        out_ack_pkt->header      = (u8)((MC_PT_ACK << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD);
         out_ack_pkt->payload_len = 4u;
         memcpy(out_ack_pkt->payload, digest, 4u);
+        /* PR #3260: flood ACK on retried DM (attempt > 0) to survive broken reverse paths */
+        apply_client_reply_route(node, pkt, acl, attempt_retry, out_ack_pkt);
     }
 
     if (is_retry == 0u) {
@@ -364,12 +476,10 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
             if (rts == sender_ts) rts++;
             mc_wr_le32(&reply[0], rts);
             reply[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
-            u8 r_plen = 0u;
-            u8 r_route = direct_or_flood_route(node, pkt, &r_plen);
             send_encrypted_pkt(node, secret, acl->pub32[0],
-                               (u8)((MC_PT_TXT_MSG << MC_PH_TYPE_SHIFT) | r_route),
+                               (u8)((MC_PT_TXT_MSG << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD),
                                reply, 5u + rlen, out_reply_pkt);
-            out_reply_pkt->path_len = r_plen;
+            apply_client_reply_route(node, pkt, acl, 0u, out_reply_pkt);
         }
     }
     return 1u;
@@ -659,32 +769,53 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
 
     /* If incoming REQ was flood, return MC_PT_PATH + embedded MC_PT_RESPONSE */
     u8 route = pkt->header & MC_PH_ROUTE_MASK;
-    if (route <= 1u) {
-        u8 pl = pkt->path_len;
-        u32 hsz_m1 = (u32)(pl >> 6);
-        if (hsz_m1 < 3u) {
-            u32 pbytes = (hsz_m1 + 1u) * (u32)(pl & MC_PATH_HASH_COUNT_MASK);
-            if (pbytes + rlen + 2u <= 158u) {
-                u8 path_plain[160];
-                path_plain[0] = pl;
-                if (pbytes > 0u) memcpy(&path_plain[1], pkt->path, pbytes);
-                path_plain[1u + pbytes] = MC_PT_RESPONSE;
-                memcpy(&path_plain[2u + pbytes], reply, rlen);
-                send_encrypted_pkt(node, secret, acl_slot->pub32[0],
-                                   (u8)((MC_PT_PATH << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD),
-                                   path_plain, 2u + pbytes + rlen, out_reply_pkt);
-                out_reply_pkt->path_len = node_flood_path_len(node);
-                return 1u;
-            }
-        }
+    if (route <= 1u &&
+        send_path_return(node, pkt, secret, acl_slot->pub32[0],
+                         MC_PT_RESPONSE, reply, rlen, out_reply_pkt)) {
+        return 1u;
     }
 
-    u8 r_plen = 0u;
-    u8 r_route = direct_or_flood_route(node, pkt, &r_plen);
     send_encrypted_pkt(node, secret, acl_slot->pub32[0],
-                       (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | r_route),
+                       (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD),
                        reply, rlen, out_reply_pkt);
-    out_reply_pkt->path_len = r_plen;
+    apply_client_reply_route(node, pkt, acl_slot, 0u, out_reply_pkt);
+    return 1u;
+}
+
+static u32 handle_path(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {
+    u32 plen = pkt->payload_len;
+    if (plen < 20u || plen > MC_MAX_PACKET_PAYLOAD || pkt->payload[0] != node->pub_key[0]) {
+        return 0u;
+    }
+
+    u8 src_hash = pkt->payload[1];
+    u32 cnt = g_rptr_admin_cnt;
+    if (cnt > 16u) cnt = 16u;
+
+    u8 secret[32];
+    u8 plain[MC_MAX_PACKET_PAYLOAD];
+    AdminAclEntry *acl = NULL;
+    i32 dec_len = -1;
+
+    for (u32 i = 0u; i < cnt; i++) {
+        AdminAclEntry *e = &g_rptr_admin_acl[i];
+        if (e->perm == 0u || e->pub32[0] != src_hash) continue;
+        if (!mc_ed25519_key_exchange(node->prv_key, e->pub32, secret)) continue;
+        dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
+        if (dec_len >= 2) {
+            acl = e;
+            break;
+        }
+    }
+    if (!acl) return 0u;
+
+    u8 out_plen = plain[0];
+    u32 pbytes = 0u;
+    if (!path_len_to_bytes(out_plen, &pbytes)) return 0u;
+    if (1u + pbytes >= (u32)dec_len) return 0u;
+
+    client_path_set(acl, out_plen, (pbytes > 0u) ? &plain[1] : NULL);
+    if (out_reply_pkt) out_reply_pkt->payload_len = 0u;
     return 1u;
 }
 
@@ -699,6 +830,7 @@ u32 mc_repeater_rx_admin_pkt(NodeState *node, const Packet *pkt,
         case MC_PT_ANON_REQ: return handle_anon_req(node, pkt, out_reply_pkt);
         case MC_PT_TXT_MSG:  return handle_txt_msg(node, pkt, out_reply_pkt, out_ack_pkt);
         case MC_PT_REQ:      return handle_req(node, pkt, out_reply_pkt);
+        case MC_PT_PATH:     return handle_path(node, pkt, out_reply_pkt);
         case MC_PT_CONTROL:  return handle_control(node, pkt, out_reply_pkt);
         default:             return 0u;
     }
