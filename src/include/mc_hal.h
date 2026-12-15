@@ -93,6 +93,7 @@ extern void hal_wifi_set_channel(u32 ch)              __attribute__((weak));
 extern void hal_wifi_set_bssid(const u8 *bssid6)      __attribute__((weak));
 extern u32  hal_wifi_poll_rx(u8 *out, u32 cap)        __attribute__((weak));
 extern i32  hal_wifi_tx_raw(const u8 *frame, u32 len) __attribute__((weak));
+extern i32  hal_wifi_tx_wait_ack(u32 timeout_us)      __attribute__((weak));
 extern void hal_wifi_recover(void)                    __attribute__((weak));
 extern void hal_wifi_rf_sleep(void)                   __attribute__((weak));
 extern void hal_wifi_rf_wake(u32 ch)                  __attribute__((weak));

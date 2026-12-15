@@ -111,6 +111,23 @@ static void wmac_derive_ptk_into(const WifiMacState *st, const u8 *anonce,
     mc_wpa2_prf512(st->pmk, data, 76u, out_ptk48, 48u);
 }
 
+void mc_wifi_reset_sta_keys(WifiMacState *st) {
+    st->flags &= (u8)~(WIFI_FLG_PTK_VALID | WIFI_FLG_GTK_VALID);
+    memset(st->ptk, 0, sizeof(st->ptk));
+    memset(st->tx_pn, 0, sizeof(st->tx_pn));
+    memset(st->rx_pn, 0, sizeof(st->rx_pn));
+    memset(st->rx_pn_tid, 0, sizeof(st->rx_pn_tid));
+    void (*rng)(u8 *, u32) = (void (*)(u8 *, u32))mc_weak_ptr(hal_rng_fill);
+    if (rng) {
+        rng(st->snonce, 32u);
+    } else {
+        st->snonce[0] = (u8)(st->snonce[0] + 1u);
+        for (u32 i = 1u; i < 32u; i++) {
+            st->snonce[i] ^= (u8)(st->snonce[0] + (u8)(i * 17u));
+        }
+    }
+}
+
 void mc_wifi_derive_ptk(WifiMacState *st) {
     wmac_derive_ptk_into(st, st->anonce, st->snonce, st->ptk);
 }
@@ -445,6 +462,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
 
         /* STA mode management */
         if (st->state == (u8)WIFI_ST_SCAN) {
+            if (st->ssid_len == 0u) return 0;
             if (fc0 != (u8)WLAN_SUB_BEACON && fc0 != (u8)WLAN_SUB_PROBE_RESP) return 0;
             if (len < 38u || frame[36] != 0u || frame[37] != st->ssid_len) return 0;
             if (38u + st->ssid_len > len || memcmp(frame + 38u, st->ssid, st->ssid_len) != 0) return 0;
@@ -467,11 +485,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
         if (fc0 == (u8)WLAN_SUB_DEAUTH || fc0 == (u8)WLAN_SUB_DISASSOC) {
             if (len < 26u || memcmp(frame + 4u, st->mac, 6u) != 0 ||
                 memcmp(frame + 16u, st->bssid, 6u) != 0) return 0;
-            st->flags &= (u8)~(WIFI_FLG_PTK_VALID | WIFI_FLG_GTK_VALID);
-            memset(st->ptk, 0, sizeof(st->ptk));
-            memset(st->tx_pn, 0, sizeof(st->tx_pn));
-            memset(st->rx_pn, 0, sizeof(st->rx_pn));
-            memset(st->rx_pn_tid, 0, sizeof(st->rx_pn_tid));
+            mc_wifi_reset_sta_keys(st);
             st->state  = (u8)WIFI_ST_AUTH;
             *tx_len_out = mc_wifi_build_mgmt(st, (u32)WLAN_SUB_AUTH, tx_out);
             return 3;
@@ -554,8 +568,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
         if (st->flags & WIFI_FLG_PTK_VALID) {
             /* Ignore unencrypted M1 once PTK is active (prevents DoS/downgrade) */
             if (!(frame[1] & (u8)WLAN_FC1_PROTECTED)) return 0;
-            st->flags &= (u8)~WIFI_FLG_PTK_VALID;
-            memset(st->ptk, 0, sizeof(st->ptk));
+            mc_wifi_reset_sta_keys(st);
             st->state  = (u8)WIFI_ST_AUTH;
             *tx_len_out = mc_wifi_build_mgmt(st, (u32)WLAN_SUB_AUTH, tx_out);
             return 3;

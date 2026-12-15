@@ -110,8 +110,16 @@ extern void mc_wifi_rt_mqtt_request_status(void);
 extern void mc_wifi_rt_set_noise_floor(i32 nf);
 extern void mc_wifi_rt_get_mqtt_info(u32 out5[5]);
 extern u32  mc_wifi_rt_get_mqtt_broker_state(u32 idx);
+extern u32  mc_wifi_rt_get_ip(void);
+extern u32  mc_wifi_rt_is_connecting(void);
+extern u32  mc_wifi_rt_is_awake(void);
+extern void mc_wifi_rt_set_ps(u32 en, u32 now_ms);
+extern i32  mc_wifi_rt_get_init_err(void);
+extern u32  mc_wifi_rt_is_active(void);
+extern u32  mc_tcp_tick(void *net, u32 now_ms, u32 comp_idle_ms, u8 *tx_out);
 extern u32  g_wifi_mqtt_pub_cnt;
 u32         g_rptr_mqtt_brokers = 0x08u;
+u32         g_rptr_wifi_ps      = 0u;
 static u32  g_test_mqtt_flags = 0x07u;
 u32         mc_cli_get_mqtt_flags(void) { return g_test_mqtt_flags; }
 extern u32  mc_mqtt_format_topic(const u8 *iata, const u8 *pub32, const u8 *leaf, u8 *out, u32 cap);
@@ -186,12 +194,34 @@ static const TestOtaVtable g_test_ota_vt = {
     t_ota_cap, t_ota_erase, t_ota_write, t_ota_read, t_ota_activate, t_ota_rcap, t_ota_rread,
     0u, 9u, 0u, "D324" /* format_type=0 (ESP32), chip_id=9 (ESP32-S3) */
 };
+static u32 g_mock_init_cnt     = 0;
+static u32 g_mock_deinit_cnt   = 0;
+static u32 g_mock_recover_cnt  = 0;
+static u32 g_mock_rf_sleep_cnt = 0;
+static u32 g_mock_rf_wake_cnt  = 0;
+static u32 g_mock_bssid_sets   = 0;
+static u32 g_mock_bssid_clrs   = 0;
+static i32 g_mock_init_rc      = 0;
+static i32 g_mock_tx_ack_rc    = 1;
+
 void hal_wifi_read_mac(u8 *mac6) {
     mac6[0] = 0x02; mac6[1] = 0x50; mac6[2] = 0x4B; mac6[3] = 0x49; mac6[4] = 0x4F; mac6[5] = 0x01;
 }
-i32  hal_wifi_init(const u8 *mac6) { (void)mac6; return 0; }
+i32  hal_wifi_init(const u8 *mac6) {
+    (void)mac6;
+    g_mock_init_cnt++;
+    return g_mock_init_rc;
+}
 void hal_wifi_set_channel(u32 ch) { (void)ch; }
-void hal_wifi_set_bssid(const u8 *b) { (void)b; }
+void hal_wifi_set_bssid(const u8 *b) {
+    if (!b || (b[0] | b[1] | b[2] | b[3] | b[4] | b[5]) == 0u) g_mock_bssid_clrs++;
+    else g_mock_bssid_sets++;
+}
+void hal_wifi_recover(void) { g_mock_recover_cnt++; }
+void hal_wifi_deinit(void)  { g_mock_deinit_cnt++; }
+void hal_wifi_rf_sleep(void) { g_mock_rf_sleep_cnt++; }
+void hal_wifi_rf_wake(u32 ch) { (void)ch; g_mock_rf_wake_cnt++; }
+i32  hal_wifi_tx_wait_ack(u32 timeout_us) { (void)timeout_us; return g_mock_tx_ack_rc; }
 i32  hal_wifi_tx_raw(const u8 *frame, u32 len) {
     if (len <= sizeof(g_hal_tx_buf)) {
         memcpy(g_hal_tx_buf, frame, len);
@@ -2050,6 +2080,464 @@ static void test_ap_http_ota_e2e(void) {
     t_pass("AP HTTP OTA (/update) End-to-End: Form, 403, Corrupt 400, FIN Abort Recovery & Signed .mcfw Install");
 }
 
+static void test_wifi_liveness_regressions(void) {
+    const u8 sta_mac[6] = { 0x02,0x50,0x4B,0x49,0x4F,0x01 };
+    const u8 ap_mac[6]  = { 0x02,0xAA,0xBB,0xCC,0xDD,0xEE };
+    static u8 ap_mac_st[WIFI_STATE_SIZE] ALIGN4;
+    static u8 ap_net[NET_STATE_SIZE]     ALIGN4;
+    static u8 eth_tmp[1536] ALIGN4, eth_rep[1536] ALIGN4, app_in[1536] ALIGN4;
+
+    /* A. WIFI_ST_SCAN 0-RX Stage 1 (recover) -> Stage 3 (deinit+init) + reinit_pend + espnow hidden beacon */
+    {
+        g_mock_init_cnt = 0; g_mock_deinit_cnt = 0; g_mock_recover_cnt = 0;
+        g_mock_init_rc = 0; g_rptr_wifi_ps = 0;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"TestSSID", 8, (const u8 *)"password123", 11), 0u,
+                 "Liveness: start_sta ok");
+        CHECK_EQ(mc_wifi_rt_get_ip(), 0u, "Liveness: get_ip == 0 in SCAN");
+        CHECK_EQ(mc_wifi_rt_is_connecting(), 1u, "Liveness: is_connecting == 1 in SCAN");
+
+        u8 saved_pmk[32];
+        memcpy(saved_pmk, g_wifi_mac + WIFI_OFF_PMK, 32u);
+
+        u32 t = 1000u;
+        g_hal_rx_len = 0;
+        /* Poll 1st full 13-ch scan pass with 0 RX -> Stage 1 hal_wifi_recover() */
+        mc_wifi_rt_poll(t);
+        for (u32 k = 0; k < 13u; k++) { t += 400u; mc_wifi_rt_poll(t); }
+        CHECK_EQ(g_mock_recover_cnt, 1u, "SCAN 0-RX pass 1 triggers Stage 1 hal_wifi_recover");
+        CHECK_EQ(g_mock_deinit_cnt, 0u, "SCAN 0-RX pass 1 does not cold reinit yet");
+
+        /* Poll 2nd full 13-ch scan pass with 0 RX -> Stage 3 hal_wifi_deinit + hal_wifi_init */
+        for (u32 k = 0; k < 13u; k++) { t += 400u; mc_wifi_rt_poll(t); }
+        CHECK_EQ(g_mock_deinit_cnt, 1u, "SCAN 0-RX pass 2 triggers Stage 3 hal_wifi_deinit");
+        CHECK_EQ(g_mock_init_cnt, 2u, "SCAN 0-RX pass 2 triggers Stage 3 hal_wifi_init");
+        CHECK_MEM(g_wifi_mac + WIFI_OFF_PMK, saved_pmk, 32u, "Stage 3 preserves PMK without PBKDF2");
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_SSID_LEN], 8u, "Stage 3 preserves SSID len");
+        CHECK((g_wifi_mac[WIFI_OFF_FLAGS] & WIFI_FLG_WPA2) != 0u, "Stage 3 preserves WPA2 flag");
+
+        /* Stage 3 init failure enters reinit_pend and retries cleanly after backoff */
+        g_mock_init_rc = -2;
+        t += 31000u; /* past 30s backoff */
+        for (u32 k = 0; k < 26u; k++) { t += 400u; mc_wifi_rt_poll(t); }
+        CHECK_EQ(mc_wifi_rt_is_active(), 1u, "Stage 3 init fail keeps wifi active in reinit_pend");
+        CHECK_EQ((u32)mc_wifi_rt_get_init_err(), (u32)(-2), "Stage 3 init fail records err");
+        u32 inits_before = g_mock_init_cnt;
+        g_mock_init_rc = 0;
+        t += 31000u;
+        mc_wifi_rt_poll(t);
+        CHECK_EQ(g_mock_init_cnt, inits_before + 1u, "reinit_pend retries hal_wifi_init after backoff");
+        CHECK_EQ((u32)mc_wifi_rt_get_init_err(), 0u, "reinit_pend clears err on success");
+
+        /* ESP-NOW mode (ssid_len == 0) must NOT match hidden-SSID beacons */
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"", 0, (const u8 *)"", 0), 0u, "start espnow ok");
+        u8 hidden_bcn[48];
+        memset(hidden_bcn, 0, sizeof(hidden_bcn));
+        hidden_bcn[0] = (u8)WLAN_SUB_BEACON;
+        memcpy(hidden_bcn + 16, ap_mac, 6);
+        hidden_bcn[36] = 0u; hidden_bcn[37] = 0u; /* empty SSID IE */
+        g_hal_rx_len = sizeof(hidden_bcn);
+        memcpy(g_hal_rx_buf, hidden_bcn, sizeof(hidden_bcn));
+        mc_wifi_rt_poll(t + 100u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_SCAN, "espnow ignores hidden-SSID beacon");
+        t_pass("WIFI_ST_SCAN 0-RX Stage 1->3 Cold Recovery + reinit_pend + ESP-NOW Hidden-Beacon Guard");
+    }
+
+    /* B. Truthful mc_wifi_rt_get_ip() + DEAUTH link-down teardown + snonce rotation */
+    {
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"LiveAP", 6, (const u8 *)"secret12", 8), 0u,
+                 "LinkDown: start_sta ok");
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0xA8370A0Au); /* 10.10.55.168 */
+        CHECK_EQ(mc_wifi_rt_get_ip(), 0xA8370A0Au, "get_ip returns IP when CONNECTED+BOUND");
+        CHECK_EQ(mc_wifi_rt_is_connecting(), 0u, "is_connecting == 0 when CONNECTED+BOUND");
+
+        u8 old_snonce[32];
+        memcpy(old_snonce, g_wifi_mac + WIFI_OFF_SNONCE, 32u);
+
+        /* Inject AP DEAUTH -> must clear IP, reset DHCP to DISCOVER, rotate snonce */
+        u8 deauth[26];
+        memset(deauth, 0, sizeof(deauth));
+        deauth[0] = (u8)WLAN_SUB_DEAUTH;
+        memcpy(deauth + 4, sta_mac, 6);
+        memcpy(deauth + 10, ap_mac, 6);
+        memcpy(deauth + 16, ap_mac, 6);
+        g_hal_rx_len = sizeof(deauth);
+        memcpy(g_hal_rx_buf, deauth, sizeof(deauth));
+        mc_wifi_rt_poll(2000u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_AUTH, "DEAUTH transitions to AUTH");
+        CHECK_EQ(mc_wifi_rt_get_ip(), 0u, "DEAUTH clears mc_wifi_rt_get_ip() -> 0");
+        CHECK_EQ(g_wifi_net[NET_OFF_DHCP_STATE], (u32)DHCP_ST_DISCOVER, "DEAUTH resets DHCP to DISCOVER");
+        CHECK_EQ(mc_wifi_rt_is_connecting(), 1u, "is_connecting == 1 after DEAUTH");
+        CHECK(memcmp(old_snonce, g_wifi_mac + WIFI_OFF_SNONCE, 32u) != 0, "DEAUTH rotates snonce");
+        t_pass("Truthful mc_wifi_rt_get_ip() + DEAUTH Link-Down Teardown + SNonce Rotation");
+    }
+
+    /* C. Modem-Sleep: hal_wifi_tx_wait_ack abort + >=110ms listen_only window + ev==3 GTK rekey grace */
+    {
+        g_rptr_mqtt_brokers = 0x00u; /* disable MQTT so sleep gate is isolated */
+        g_mock_rf_sleep_cnt = 0; g_mock_rf_wake_cnt = 0;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"PsAP", 4, (const u8 *)"password123", 11), 0u,
+                 "PS: start_sta ok");
+        /* Run real 4-way handshake so we can inject a valid CCMP Group Key M1 later */
+        mc_wifi_init(ap_mac_st, ap_mac, WIFI_MODE_AP, (const u8 *)"PsAP", 4, (const u8 *)"password123", 11);
+        memcpy(ap_mac_st + WIFI_OFF_PEER_MAC, sta_mac, 6);
+        ap_mac_st[WIFI_OFF_FLAGS] |= WIFI_FLG_AP_CLI_ASSOC;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6);
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_EAPOL_M1;
+        u32 ztxl = 0, zethl = 0;
+        u8 z_frm[256], z_tx[256], z_eth[256];
+        u32 m1l = mc_wifi_build_eapol(ap_mac_st, 1, z_frm);
+        mc_wifi_handle_rx(g_wifi_mac, z_frm, m1l, z_tx, &ztxl, z_eth, &zethl);
+        mc_wifi_handle_rx(ap_mac_st, z_tx, ztxl, z_frm, &ztxl, z_eth, &zethl);
+        mc_wifi_handle_rx(g_wifi_mac, z_frm, ztxl, z_tx, &ztxl, z_eth, &zethl);
+        mc_wifi_handle_rx(ap_mac_st, z_tx, ztxl, z_frm, &ztxl, z_eth, &zethl);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "PS: WPA2 handshake complete");
+
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000100u);
+        mc_net_arp_update(g_wifi_net, 0x0104A8C0u, ap_mac);
+
+        u32 t = 10000u;
+        mc_wifi_rt_set_ps(1u, t);
+        g_hal_rx_len = 0;
+
+        /* NACK on Null(PM=1) MUST abort sleep! */
+        g_mock_tx_ack_rc = 0;
+        mc_wifi_rt_poll(t + 200u);
+        CHECK_EQ(g_mock_rf_sleep_cnt, 0u, "PS: Null(PM=1) NACK aborts rf_sleep");
+        CHECK_EQ(mc_wifi_rt_is_awake(), 1u, "PS: stays awake after Null(PM=1) NACK");
+
+        /* ACK on Null(PM=1) enters sleep cleanly after hold expires */
+        g_mock_tx_ack_rc = 1;
+        t += 450u;
+        mc_wifi_rt_poll(t);
+        CHECK_EQ(g_mock_rf_sleep_cnt, 1u, "PS: Null(PM=1) ACK enters rf_sleep");
+        CHECK_EQ(mc_wifi_rt_is_awake(), 0u, "PS: asleep after rf_sleep");
+
+        /* Wake on listen_only after 300ms -> MUST stay awake >= 110ms (covers 102.4ms beacon!) */
+        t += 300u;
+        mc_wifi_rt_poll(t);
+        CHECK_EQ(g_mock_rf_wake_cnt, 1u, "PS: listen_only woke radio at +300ms");
+        CHECK_EQ(mc_wifi_rt_is_awake(), 1u, "PS: awake after listen_only");
+        mc_wifi_rt_poll(t + 50u);
+        mc_wifi_rt_poll(t + 100u);
+        CHECK_EQ(g_mock_rf_sleep_cnt, 1u, "PS: listen_only stays awake >= 100ms");
+        t += 120u;
+        mc_wifi_rt_poll(t);
+        CHECK_EQ(g_mock_rf_sleep_cnt, 2u, "PS: sleeps after >= 115ms listen_only window");
+
+        /* Wake on listen_only and receive WPA2 Group Key M1 (ev==3) -> MUST extend awake grace >= 500ms! */
+        t += 300u;
+        mc_wifi_rt_poll(t);
+        CHECK_EQ(g_mock_rf_wake_cnt, 2u, "PS: 2nd listen_only wake");
+
+        /* Build valid CCMP-encrypted Group Key M1 (TID=0, PN=1) */
+        u8 new_gtk[16], kde[24], gm1_llc[8 + 99 + 32], gm1_frm[256];
+        for (u32 i = 0; i < 16u; i++) new_gtk[i] = (u8)(0xE0u + i);
+        memset(kde, 0, sizeof(kde));
+        kde[0] = 0xDDu; kde[1] = 22u; kde[2] = 0x00u; kde[3] = 0x0Fu; kde[4] = 0xACu; kde[5] = 0x01u; kde[6] = 0x02u;
+        memcpy(kde + 8u, new_gtk, 16u);
+        memset(gm1_llc, 0, sizeof(gm1_llc));
+        const u8 llc_ep[8] = { 0xAA,0xAA,0x03,0x00,0x00,0x00,0x88,0x8E };
+        memcpy(gm1_llc, llc_ep, 8);
+        u8 *ep = gm1_llc + 8u;
+        ep[0] = 2u; ep[1] = 3u; ep[2] = 0u; ep[3] = 127u; ep[4] = 2u;
+        ep[5] = 0x13u; ep[6] = 0x82u; ep[8] = 16u; ep[16] = 9u; ep[98] = 32u;
+        mc_aes_key_wrap(ap_mac_st + WIFI_OFF_PTK + 16u, kde, 3u, ep + 99u);
+        u8 mic20[20];
+        mc_hmac_sha1(ap_mac_st + WIFI_OFF_PTK, 16u, ep, 99u + 32u, mic20);
+        memcpy(ep + 81u, mic20, 16u);
+        memset(gm1_frm, 0, sizeof(gm1_frm));
+        gm1_frm[0] = (u8)WLAN_FC_TYPE_DATA; gm1_frm[1] = (u8)(WLAN_FC1_FROMDS | WLAN_FC1_PROTECTED);
+        memcpy(gm1_frm + 4, sta_mac, 6); memcpy(gm1_frm + 10, ap_mac, 6); memcpy(gm1_frm + 16, ap_mac, 6);
+        u8 pn1[6] = { 1, 0, 0, 0, 0, 0 };
+        u32 gm1_len = 24u + mc_ccmp_encrypt(ap_mac_st + WIFI_OFF_PTK + 32u, gm1_frm, pn1,
+                                            gm1_llc, sizeof(gm1_llc), gm1_frm + 24u);
+        g_hal_rx_len = gm1_len;
+        memcpy(g_hal_rx_buf, gm1_frm, gm1_len);
+        mc_wifi_rt_poll(t + 10u);
+        CHECK_MEM(g_wifi_mac + WIFI_OFF_GTK, new_gtk, 16u, "PS: GTK rekey installed during listen_only");
+        g_hal_rx_len = 0;
+        mc_wifi_rt_poll(t + 300u);
+        CHECK_EQ(g_mock_rf_sleep_cnt, 2u, "PS: ev==3 GTK rekey holds awake >= 500ms");
+        mc_wifi_rt_poll(t + 550u);
+        CHECK_EQ(g_mock_rf_sleep_cnt, 3u, "PS: sleeps cleanly after GTK rekey grace");
+        mc_wifi_rt_set_ps(0u, t + 600u);
+        g_rptr_mqtt_brokers = 0x08u;
+        t_pass("Modem-Sleep: Null(PM=1) ACK Abort + >=110ms Listen Window + GTK Rekey Grace");
+    }
+
+    /* D. DHCP Option 51 T1/T2 renewal + OFFER ignore in BOUND + DHCP_NAK + On-Subnet ARP filter */
+    {
+        static u8 d_cli[NET_STATE_SIZE] ALIGN4;
+        static u8 d_srv[NET_STATE_SIZE] ALIGN4;
+        mc_net_init(d_cli, sta_mac, 0u);
+        mc_net_init(d_srv, ap_mac, 1u);
+        u32 xid = rd_le32(d_cli + NET_OFF_DHCP_XID);
+
+        /* Build DHCP OFFER + ACK with Option 51 = 120s (0x00000078) */
+        u8 dpkt[280];
+        memset(dpkt, 0, sizeof(dpkt));
+        dpkt[0] = 2u; dpkt[1] = 1u; dpkt[2] = 6u;
+        wr_le32(dpkt + 4, xid);
+        wr_le32(dpkt + 16, 0xA8370A0Au); /* 10.10.55.168 */
+        memcpy(dpkt + 28, sta_mac, 6);
+        dpkt[236] = 0x63; dpkt[237] = 0x82; dpkt[238] = 0x53; dpkt[239] = 0x63;
+        dpkt[240] = 53; dpkt[241] = 1; dpkt[242] = DHCP_MSG_OFFER;
+        dpkt[243] = 54; dpkt[244] = 4; wr_le32(dpkt + 245, 0x01370A0Au); /* srv 10.10.55.1 */
+        dpkt[249] = 51; dpkt[250] = 4; dpkt[251] = 0; dpkt[252] = 0; dpkt[253] = 0; dpkt[254] = 120;
+        dpkt[255] = 1;  dpkt[256] = 4; wr_le32(dpkt + 257, 0x00FFFFFFu);
+        dpkt[261] = 3;  dpkt[262] = 4; wr_le32(dpkt + 263, 0x01370A0Au);
+        dpkt[267] = 6;  dpkt[268] = 4; wr_le32(dpkt + 269, 0x01370A0Au);
+        dpkt[273] = 255;
+
+        u32 tx_l = 0, app_l = 0, app_sk = 0;
+        u32 el = mc_net_build_udp(d_srv, sta_mac, 0xFFFFFFFFu, UDP_PORT_DHCP_SRV, UDP_PORT_DHCP_CLI,
+                                  dpkt, sizeof(dpkt), eth_tmp);
+        CHECK_EQ((u32)mc_net_rx_eth(d_cli, eth_tmp, el, 1000u, eth_rep, &tx_l, app_in, &app_l, &app_sk), 3u,
+                 "DHCP: OFFER accepted in DISCOVER");
+        CHECK_EQ(d_cli[NET_OFF_DHCP_STATE], (u32)DHCP_ST_REQUEST, "DHCP: state -> REQUEST");
+
+        dpkt[242] = DHCP_MSG_ACK;
+        el = mc_net_build_udp(d_srv, sta_mac, 0xFFFFFFFFu, UDP_PORT_DHCP_SRV, UDP_PORT_DHCP_CLI,
+                              dpkt, sizeof(dpkt), eth_tmp);
+        CHECK_EQ((u32)mc_net_rx_eth(d_cli, eth_tmp, el, 2000u, eth_rep, &tx_l, app_in, &app_l, &app_sk), 3u,
+                 "DHCP: ACK accepted in REQUEST");
+        CHECK_EQ(d_cli[NET_OFF_DHCP_STATE], (u32)DHCP_ST_BOUND, "DHCP: state -> BOUND");
+        CHECK_EQ(rd_le32(d_cli + NET_OFF_IP), 0xA8370A0Au, "DHCP: IP bound");
+
+        /* Rogue/late OFFER while BOUND MUST be ignored without overwriting gw/mask/state! */
+        dpkt[242] = DHCP_MSG_OFFER;
+        wr_le32(dpkt + 263, 0x66666666u); /* bogus gw */
+        el = mc_net_build_udp(d_srv, sta_mac, 0xFFFFFFFFu, UDP_PORT_DHCP_SRV, UDP_PORT_DHCP_CLI,
+                              dpkt, sizeof(dpkt), eth_tmp);
+        CHECK_EQ((u32)mc_net_rx_eth(d_cli, eth_tmp, el, 3000u, eth_rep, &tx_l, app_in, &app_l, &app_sk), 0u,
+                 "DHCP: OFFER ignored when BOUND");
+        CHECK_EQ(d_cli[NET_OFF_DHCP_STATE], (u32)DHCP_ST_BOUND, "DHCP: stays BOUND after late OFFER");
+        CHECK_EQ(rd_le32(d_cli + NET_OFF_GW), 0x01370A0Au, "DHCP: GW untouched by late OFFER");
+
+        /* Verify T1 lease renewal in wifi_runtime.c (at 50% of 120s = 60s) sends ciaddr REQUEST */
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"DhcpAP", 6, (const u8 *)"", 0), 0u, "DHCP-RT: start");
+        memcpy(g_wifi_net, d_cli, NET_STATE_SIZE);
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6);
+        mc_net_arp_update(g_wifi_net, 0x01370A0Au, ap_mac);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000100u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x01370A0Au);
+        g_rptr_mqtt_brokers = 0x00u;
+        mc_wifi_init(ap_mac_st, ap_mac, WIFI_MODE_AP, (const u8 *)"DhcpAP", 6, (const u8 *)"", 0);
+        ap_mac_st[WIFI_OFF_FLAGS] = 0u;
+        memcpy(ap_mac_st + WIFI_OFF_PEER_MAC, sta_mac, 6);
+
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(62500u); /* 62500 - 2000 = 60500 >= T1 (60000ms) */
+        CHECK(g_hal_tx_qn >= 1u, "DHCP T1: sent renewal REQUEST at 50% lease");
+        i32 rel = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK(rel >= 42 + 244 && eth_tmp[23] == 17u && eth_tmp[37] == 67u, "DHCP T1: UDP port 67");
+        CHECK_EQ(rd_le32(eth_tmp + 42 + 12), 0xA8370A0Au, "DHCP T1: ciaddr == current IP");
+
+        /* Feed DHCP_NAK during renew -> drops IP & returns to DISCOVER */
+        dpkt[242] = 6u; /* DHCP_MSG_NAK */
+        el = mc_net_build_udp(d_srv, sta_mac, 0xFFFFFFFFu, UDP_PORT_DHCP_SRV, UDP_PORT_DHCP_CLI,
+                              dpkt, sizeof(dpkt), eth_tmp);
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_tmp, el, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(62600u);
+        CHECK_EQ(g_wifi_net[NET_OFF_DHCP_STATE], (u32)DHCP_ST_DISCOVER, "DHCP NAK resets to DISCOVER");
+        CHECK_EQ(mc_wifi_rt_get_ip(), 0u, "DHCP NAK clears IP -> 0");
+
+        /* On-subnet ARP learning filter: remote Internet IP must NOT pollute ARP table */
+        const u8 rtr_mac[6] = { 0xDE,0xAD,0xBE,0xEF,0x00,0x01 };
+        const u8 lan_mac[6] = { 0xDE,0xAD,0xBE,0xEF,0x00,0x02 };
+        u8 dummy = 0x42u;
+        wr_le32(d_srv + NET_OFF_IP, 0x1E140AB9u); /* 185.10.20.30 (off-subnet) */
+        memcpy(d_srv + NET_OFF_MAC, rtr_mac, 6);
+        el = mc_net_build_udp(d_srv, sta_mac, 0xA8370A0Au, 1883u, 50000u, &dummy, 1u, eth_tmp);
+        mc_net_rx_eth(d_cli, eth_tmp, el, 4000u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK(mc_net_arp_lookup(d_cli, 0x1E140AB9u) == 0, "ARP: off-subnet remote IP not cached");
+
+        wr_le32(d_srv + NET_OFF_IP, 0x63370A0Au); /* 10.10.55.99 (same subnet) */
+        memcpy(d_srv + NET_OFF_MAC, lan_mac, 6);
+        el = mc_net_build_udp(d_srv, sta_mac, 0xA8370A0Au, 12345u, 50000u, &dummy, 1u, eth_tmp);
+        mc_net_rx_eth(d_cli, eth_tmp, el, 4100u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        const u8 *found_mac = mc_net_arp_lookup(d_cli, 0x63370A0Au);
+        CHECK(found_mac != 0 && memcmp(found_mac, lan_mac, 6) == 0, "ARP: same-subnet LAN peer cached");
+        t_pass("DHCP Option 51 T1 Renew + Late OFFER Guard + NAK + On-Subnet ARP Filter");
+    }
+
+    /* E. TCP mc_tcp_tick timeout sweep (SYN_RCVD, FIN_WAIT1, idle :5000) + HTTP_OTA SYN_RCVD recovery */
+    {
+        static u8 t_srv[NET_STATE_SIZE] ALIGN4;
+        static u8 t_cli[NET_STATE_SIZE] ALIGN4;
+        mc_net_init(t_srv, ap_mac, 1u);
+        mc_net_init(t_cli, sta_mac, 0u);
+        wr_le32(t_cli + NET_OFF_IP, 0x0204A8C0u);
+        mc_net_arp_update(t_srv, 0x0204A8C0u, sta_mac);
+        mc_net_arp_update(t_cli, 0x0104A8C0u, ap_mac);
+
+        i32 l5000 = mc_tcp_listen(t_srv, TCP_PORT_COMPANION, TCP_ROLE_COMPANION);
+        i32 l80   = mc_tcp_listen(t_srv, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA);
+        u32 tx_l = 0, app_l = 0, app_sk = 0;
+
+        /* Half-open SYN to :5000 -> SYN_RCVD -> reaped back to LISTEN after 5s */
+        i32 c1 = mc_tcp_connect(t_cli, 0x0104A8C0u, TCP_PORT_COMPANION, TCP_ROLE_COMPANION, eth_tmp, &tx_l);
+        CHECK(c1 >= 0, "TCP tick: c1 SYN built");
+        mc_net_rx_eth(t_srv, eth_tmp, tx_l, 1000u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(t_srv[NET_OFF_SOCKS + (u32)l5000 * TCPSOCK_SIZE + TCP_OFF_STATE], (u32)TCP_ST_SYN_RCVD,
+                 "TCP tick: :5000 in SYN_RCVD");
+        mc_tcp_tick(t_srv, 5000u, 60000u, eth_rep);
+        CHECK_EQ(t_srv[NET_OFF_SOCKS + (u32)l5000 * TCPSOCK_SIZE + TCP_OFF_STATE], (u32)TCP_ST_SYN_RCVD,
+                 "TCP tick: :5000 still SYN_RCVD at 4s");
+        mc_tcp_tick(t_srv, 6500u, 60000u, eth_rep);
+        CHECK_EQ(t_srv[NET_OFF_SOCKS + (u32)l5000 * TCPSOCK_SIZE + TCP_OFF_STATE], (u32)TCP_ST_LISTEN,
+                 "TCP tick: :5000 reaped to LISTEN after 5s");
+
+        /* Half-open SYN to :80 (HTTP_OTA) recovers immediately on new SYN from another peer port */
+        i32 c2 = mc_tcp_connect(t_cli, 0x0104A8C0u, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA, eth_tmp, &tx_l);
+        CHECK(c2 >= 0, "TCP tick: c2 SYN built");
+        mc_net_rx_eth(t_srv, eth_tmp, tx_l, 7000u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(t_srv[NET_OFF_SOCKS + (u32)l80 * TCPSOCK_SIZE + TCP_OFF_STATE], (u32)TCP_ST_SYN_RCVD,
+                 "TCP tick: :80 in SYN_RCVD");
+        i32 c3 = mc_tcp_connect(t_cli, 0x0104A8C0u, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA, eth_tmp, &tx_l);
+        CHECK(c3 >= 0, "TCP tick: c3 new SYN built");
+        tx_l = 0;
+        mc_net_rx_eth(t_srv, eth_tmp, 58u, 7100u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(tx_l, 58u, "TCP tick: HTTP_OTA recovered from SYN_RCVD with fresh SYN|ACK");
+
+        /* Stuck FIN_WAIT1 on client socket reaped to CLOSED after 5s */
+        t_cli[NET_OFF_SOCKS + (u32)c1 * TCPSOCK_SIZE + TCP_OFF_STATE] = TCP_ST_ESTABLISHED;
+        mc_tcp_close(t_cli, (u32)c1, eth_tmp);
+        CHECK_EQ(t_cli[NET_OFF_SOCKS + (u32)c1 * TCPSOCK_SIZE + TCP_OFF_STATE], (u32)TCP_ST_FIN_WAIT1,
+                 "TCP tick: c1 in FIN_WAIT1");
+        mc_tcp_tick(t_cli, 10000u, 60000u, eth_rep); /* stamps timer_ms = 10000 */
+        mc_tcp_tick(t_cli, 15500u, 60000u, eth_rep); /* +5.5s -> reaps */
+        CHECK_EQ(t_cli[NET_OFF_SOCKS + (u32)c1 * TCPSOCK_SIZE + TCP_OFF_STATE], (u32)TCP_ST_CLOSED,
+                 "TCP tick: FIN_WAIT1 reaped to CLOSED after 5s");
+        t_pass("TCP mc_tcp_tick Timeout Sweep (SYN_RCVD + FIN_WAIT1) + HTTP_OTA SYN_RCVD Recovery");
+    }
+
+    /* F. MQTT st=2 CONNECT TCP ARQ Retransmit + CONNACK Refusal Exponential Backoff (10s -> 20s) */
+    {
+        static u8 mq_node[NODE_STRUCT_SIZE] ALIGN4;
+        memset(mq_node, 0, sizeof(mq_node));
+        u8 seed[32];
+        memset(seed, 0x77, 32);
+        mc_ed25519_from_seed(seed, mq_node + NODE_OFF_PRV_KEY, mq_node + NODE_OFF_PUB_KEY);
+        wr_le32(mq_node + NODE_OFF_RTC_SEC, 1750000100u);
+
+        g_rptr_mqtt_brokers = 0x08u; /* ommesh only */
+        g_rptr_wifi_ps = 0u;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"MqAP", 4, (const u8 *)"", 0), 0u, "MQTT-ARQ: start");
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000100u);
+        mc_net_arp_update(g_wifi_net, 0x0104A8C0u, ap_mac);
+        mc_wifi_rt_set_node(mq_node);
+
+        mc_wifi_init(ap_mac_st, ap_mac, WIFI_MODE_AP, (const u8 *)"MqAP", 4, (const u8 *)"", 0);
+        ap_mac_st[WIFI_OFF_FLAGS] = 0u;
+        memcpy(ap_mac_st + WIFI_OFF_PEER_MAC, sta_mac, 6);
+        mc_net_init(ap_net, ap_mac, 1u);
+        mc_net_arp_update(ap_net, 0x0204A8C0u, sta_mac);
+        i32 bsk = mc_tcp_listen(ap_net, TCP_PORT_MQTT, TCP_ROLE_MQTT1);
+        CHECK(bsk >= 0, "MQTT-ARQ: broker listen");
+
+        /* Establish TCP */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(1000u);
+        i32 el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        u32 tx_l = 0, app_l = 0, app_sk = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1005u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1010u);
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1015u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+
+        /* Poll -> sends 1st MQTT CONNECT (simulate lost in air: do NOT feed to broker) */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(1020u);
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 2u, "MQTT-ARQ: entered st=2");
+        CHECK_EQ(g_hal_tx_qn, 1u, "MQTT-ARQ: sent initial CONNECT");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        u32 seq1 = ((u32)eth_tmp[38] << 24) | ((u32)eth_tmp[39] << 16) | ((u32)eth_tmp[40] << 8) | eth_tmp[41];
+
+        /* +1100ms with no TCP ACK -> st=2 MUST retransmit CONNECT with exact same TCP SEQ! */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(2120u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "MQTT-ARQ: st=2 retransmitted unacked CONNECT");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        u32 seq2 = ((u32)eth_tmp[38] << 24) | ((u32)eth_tmp[39] << 16) | ((u32)eth_tmp[40] << 8) | eth_tmp[41];
+        CHECK_EQ(seq2, seq1, "MQTT-ARQ: CONNECT retransmit kept exact TCP SEQ");
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2125u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+
+        /* Broker refuses CONNACK (0x05 = Not Authorized) -> 1st failure backoff = 10s */
+        const u8 ca_refuse[4] = { 0x20, 0x02, 0x00, 0x05 };
+        u32 rseg = mc_tcp_send(ap_net, (u32)bsk, ca_refuse, 4, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2200u);
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 0u, "MQTT-ARQ: CONNACK refuse drops to st=0");
+
+        /* Re-arm broker listener; verify 1st backoff = 10s, then 2nd refusal -> 20s backoff! */
+        mc_net_init(ap_net, ap_mac, 1u);
+        mc_net_arp_update(ap_net, 0x0204A8C0u, sta_mac);
+        bsk = mc_tcp_listen(ap_net, TCP_PORT_MQTT, TCP_ROLE_MQTT1);
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(12300u); /* +10.1s -> dials 2nd attempt */
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 1u, "MQTT-ARQ: redials after 10s 1st backoff");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 12305u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(12310u);
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 12315u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(12320u); /* sends 2nd CONNECT */
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 12325u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        rseg = mc_tcp_send(ap_net, (u32)bsk, ca_refuse, 4, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(12400u); /* 2nd refusal -> fails=2 -> backoff=20s! */
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 0u, "MQTT-ARQ: 2nd refuse drops to st=0");
+
+        /* Keep Wi-Fi AP link alive during backoff test; at +15s (27400u) MUST still be backing off (20s); at +21s (33400u) redials! */
+        {
+            const u8 ka_b = 0u;
+            u32 ka_l = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, 19999u, 19998u, &ka_b, 1u, eth_rep);
+            g_hal_tx_qn = 0;
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, ka_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(20000u);
+            g_hal_tx_qn = 0;
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, ka_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(27400u);
+            CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 0u, "MQTT-ARQ: honors 20s 2nd exponential backoff");
+            g_hal_tx_qn = 0; g_hal_rx_len = 0;
+            mc_wifi_rt_poll(33400u);
+            CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 1u, "MQTT-ARQ: redials after 20s backoff");
+            /* Stale caller timestamp (-5ms, e.g. burst loop after wrt_ps_wake) must NOT underflow 65s timeout */
+            g_hal_tx_qn = 0; g_hal_rx_len = 0;
+            mc_wifi_rt_poll(33395u);
+            CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 1u, "MQTT-ARQ: stale -5ms now_ms clamped safely");
+        }
+
+        mc_wifi_rt_stop();
+        t_pass("MQTT st=2 CONNECT TCP ARQ + CONNACK Refusal Exponential Backoff (10s -> 20s)");
+    }
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Pure-ASM Lightweight Wi-Fi Stack Tests ===\n");
     test_wpa2_crypto();
@@ -2057,6 +2545,7 @@ int test_main(void) {
     test_net_ip_tcp();
     test_wifi_apps();
     test_ap_http_ota_e2e();
+    test_wifi_liveness_regressions();
     t_puts("=== ALL WI-FI TESTS COMPLETE ===\n");
     return 0;
 }

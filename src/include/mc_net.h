@@ -111,8 +111,12 @@ typedef struct {
     u8       ap_next_host;        /* +54 */
     u8       sock_count;          /* +55 */
     ArpEntry arp[ARP_TBL_MAX];    /* +56 (48B) */
-    TcpSock  socks[TCPSOCK_MAX];  /* +104 (256B) */
-    u8       _pad[88];            /* +360 -> 448 */
+    TcpSock  socks[TCPSOCK_MAX];  /* +104 (512B) */
+    u32      dhcp_lease_sec;      /* +616 (Option 51 lease time, seconds; 0=none) */
+    u32      dhcp_bound_ms;       /* +620 (uptime_ms when DHCP ACK received) */
+    u8       dhcp_renewing;       /* +624 (0=bound, 1=T1 renew, 2=T2 rebind) */
+    u8       _pad_dhcp[3];        /* +625..627 */
+    u8       _pad[76];            /* +628 -> 704 */
 } NetState;
 
 _Static_assert(sizeof(NetState) == NET_STATE_SIZE, "NET_STATE_SIZE");
@@ -134,6 +138,7 @@ i32  mc_ccmp_decrypt(const u8 *tk16, const u8 *hdr24, const u8 *in, u32 in_len, 
 /* --- 802.11 MAC + WPA2-PSK + ESP-NOW (src/net/wifi_mac.c) --- */
 void mc_wifi_init(WifiMacState *st, const u8 *mac6, u32 mode,
                   const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
+void mc_wifi_reset_sta_keys(WifiMacState *st);
 void mc_wifi_derive_ptk(WifiMacState *st);
 u32  mc_wifi_wrap_espnow(const u8 *dst6, const u8 *src6, const u8 *payload, u32 len, u8 *out80211);
 i32  mc_wifi_unwrap_espnow(const u8 *frame80211, u32 len, u8 *out_src6, u8 *out_pay, u32 cap);
@@ -234,6 +239,7 @@ i32 mc_tcp_listen(NetState *net, u32 local_port, u32 role);
 i32 mc_tcp_connect(NetState *net, u32 dst_ip_nbo, u32 dst_port, u32 role, u8 *tx_out, u32 *tx_len_out);
 u32 mc_tcp_send(NetState *net, u32 sock_idx, const u8 *data, u32 len, u8 *tx_out);
 u32 mc_tcp_close(NetState *net, u32 sock_idx, u8 *tx_out);
+u32 mc_tcp_tick(NetState *net, u32 now_ms, u32 comp_idle_ms, u8 *tx_out);
 i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
                  u8 *tx_out, u32 *tx_len_out, u8 *app_out, u32 *app_len_out, u32 *app_sock_out);
 

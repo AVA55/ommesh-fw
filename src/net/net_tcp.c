@@ -42,6 +42,7 @@ i32 mc_tcp_listen(NetState *net, u32 local_port, u32 role) {
             memset(&net->socks[i], 0, sizeof(TcpSock));
             net->socks[i].state = (u8)TCP_ST_LISTEN;
             net->socks[i].role  = (u8)role;
+            net->socks[i].flags = 0x02u; /* listener socket */
             net->socks[i].lport = (u16)local_port;
             return (i32)i;
         }
@@ -58,7 +59,20 @@ i32 mc_tcp_connect(NetState *net, u32 dst_ip_nbo, u32 dst_port, u32 role,
             memset(sk, 0, sizeof(*sk));
             sk->state = (u8)TCP_ST_SYN_SENT;
             sk->role  = (u8)role;
-            sk->lport = (u16)((((u32)net->ip_id + net->sntp_epoch + i) & 0x3FFFu) | 0xC000u);
+            u16 lport = (u16)((((u32)net->ip_id + net->sntp_epoch + i) & 0x3FFFu) | 0xC000u);
+            for (u32 tries = 0u; tries < (u32)TCPSOCK_MAX; tries++) {
+                u32 dup = 0u;
+                for (u32 j = 0u; j < (u32)TCPSOCK_MAX; j++) {
+                    if (j != i && net->socks[j].state != (u8)TCP_ST_CLOSED &&
+                        net->socks[j].lport == lport) {
+                        dup = 1u;
+                        break;
+                    }
+                }
+                if (!dup) break;
+                lport = (u16)((((u32)lport + 1u) & 0x3FFFu) | 0xC000u);
+            }
+            sk->lport = lport;
             sk->rport = (u16)dst_port;
             sk->rip   = dst_ip_nbo;
             u32 isn   = 0x10001000u + net->sntp_epoch + ((u32)net->ip_id << 12) + i;
@@ -87,8 +101,61 @@ u32 mc_tcp_close(NetState *net, u32 sock_idx, u8 *tx_out) {
         sk->state = (u8)TCP_ST_CLOSED;
         return n;
     }
-    sk->state = (u8)TCP_ST_FIN_WAIT1;
+    sk->state    = (u8)TCP_ST_FIN_WAIT1;
+    sk->timer_ms = 0u;
     return tcp_build_seg(net, sk, (u8)(TCP_FLG_FIN | TCP_FLG_ACK), 0, 0u, tx_out);
+}
+
+static void tcp_reap_sock(TcpSock *sk) {
+    if (sk->flags & 0x02u) {
+        sk->state    = (u8)TCP_ST_LISTEN;
+        sk->rport    = 0u;
+        sk->rip      = 0u;
+        sk->flags    = 0x02u;
+        sk->timer_ms = 0u;
+    } else {
+        sk->state    = (u8)TCP_ST_CLOSED;
+        sk->flags    = 0u;
+        sk->timer_ms = 0u;
+    }
+}
+
+u32 mc_tcp_tick(NetState *net, u32 now_ms, u32 comp_idle_ms, u8 *tx_out) {
+    u32 tx_len = 0u;
+    u32 ts = now_ms ? now_ms : 1u;
+    for (u32 i = 0u; i < (u32)TCPSOCK_MAX; i++) {
+        TcpSock *sk = &net->socks[i];
+        u8 st = sk->state;
+        if (st == (u8)TCP_ST_CLOSED || st == (u8)TCP_ST_LISTEN) continue;
+        if (st == (u8)TCP_ST_SYN_RCVD || st == (u8)TCP_ST_FIN_WAIT1) {
+            if (sk->timer_ms == 0u) {
+                sk->timer_ms = ts;
+            } else if ((u32)(now_ms - sk->timer_ms) >= 5000u) {
+                tcp_reap_sock(sk);
+            }
+        } else if (st == (u8)TCP_ST_CLOSE_WAIT) {
+            if (sk->timer_ms == 0u) {
+                sk->timer_ms = ts;
+            } else if ((u32)(now_ms - sk->timer_ms) >= 10000u) {
+                if (tx_out && tx_len == 0u) {
+                    tx_len = tcp_build_seg(net, sk, (u8)(TCP_FLG_FIN | TCP_FLG_ACK), 0, 0u, tx_out);
+                }
+                tcp_reap_sock(sk);
+            }
+        } else if (st == (u8)TCP_ST_ESTABLISHED &&
+                   (sk->flags & 0x02u) &&
+                   sk->role == (u8)TCP_ROLE_COMPANION && comp_idle_ms > 0u) {
+            if (sk->timer_ms == 0u) {
+                sk->timer_ms = ts;
+            } else if ((u32)(now_ms - sk->timer_ms) >= comp_idle_ms) {
+                if (tx_out && tx_len == 0u) {
+                    tx_len = tcp_build_seg(net, sk, (u8)(TCP_FLG_FIN | TCP_FLG_ACK), 0, 0u, tx_out);
+                }
+                tcp_reap_sock(sk);
+            }
+        }
+    }
+    return tx_len;
 }
 
 u32 mc_tcp_resend_syn(NetState *net, u32 sock_idx, u8 *tx_out) {
@@ -144,7 +211,9 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
         }
         if ((sk->role == (u8)TCP_ROLE_COMPANION ||
              (sk->role == (u8)TCP_ROLE_HTTP_OTA &&
-              (sk->state == (u8)TCP_ST_FIN_WAIT1 || sk->state == (u8)TCP_ST_CLOSE_WAIT))) &&
+              (sk->state == (u8)TCP_ST_SYN_RCVD ||
+               sk->state == (u8)TCP_ST_FIN_WAIT1 ||
+               sk->state == (u8)TCP_ST_CLOSE_WAIT))) &&
             (rflags & (TCP_FLG_SYN | TCP_FLG_ACK)) == (u8)TCP_FLG_SYN) {
             sk->state = (u8)TCP_ST_LISTEN;
             match = (i32)i;
@@ -172,25 +241,27 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
 
     if (sk->state == (u8)TCP_ST_LISTEN) {
         if (!(rflags & (u8)TCP_FLG_SYN)) return 0;
-        sk->rport   = sport;
-        sk->rip     = src_ip;
-        sk->rcv_nxt = rx_seq + 1u;
-        u32 isn     = 0x20002000u ^ now_ms ^ (net->sntp_epoch << 7) ^ ((u32)net->ip_id << 16) ^ rx_seq;
-        sk->snd_nxt = isn;
-        sk->snd_una = isn;
-        sk->flags   = 0u;
-        sk->state   = (u8)TCP_ST_SYN_RCVD;
-        *tx_len_out = tcp_build_seg(net, sk, (u8)(TCP_FLG_SYN | TCP_FLG_ACK), 0, 0u, tx_out);
+        sk->rport    = sport;
+        sk->rip      = src_ip;
+        sk->rcv_nxt  = rx_seq + 1u;
+        u32 isn      = 0x20002000u ^ now_ms ^ (net->sntp_epoch << 7) ^ ((u32)net->ip_id << 16) ^ rx_seq;
+        sk->snd_nxt  = isn;
+        sk->snd_una  = isn;
+        sk->flags   &= 0x02u;
+        sk->timer_ms = now_ms ? now_ms : 1u;
+        sk->state    = (u8)TCP_ST_SYN_RCVD;
+        *tx_len_out  = tcp_build_seg(net, sk, (u8)(TCP_FLG_SYN | TCP_FLG_ACK), 0, 0u, tx_out);
         return 0;
     }
 
     if (sk->state == (u8)TCP_ST_SYN_SENT) {
         if ((rflags & (TCP_FLG_SYN | TCP_FLG_ACK)) != (u8)(TCP_FLG_SYN | TCP_FLG_ACK)) return 0;
         if (rx_ack != sk->snd_nxt) return 0;
-        sk->snd_una = rx_ack;
-        sk->rcv_nxt = rx_seq + 1u;
-        sk->state   = (u8)TCP_ST_ESTABLISHED;
-        *tx_len_out = tcp_build_seg(net, sk, (u8)TCP_FLG_ACK, 0, 0u, tx_out);
+        sk->snd_una  = rx_ack;
+        sk->rcv_nxt  = rx_seq + 1u;
+        sk->timer_ms = now_ms ? now_ms : 1u;
+        sk->state    = (u8)TCP_ST_ESTABLISHED;
+        *tx_len_out  = tcp_build_seg(net, sk, (u8)TCP_FLG_ACK, 0, 0u, tx_out);
         return 3;
     }
 
@@ -204,14 +275,16 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
         }
         if (!(rflags & (u8)TCP_FLG_ACK)) return 0;
         if (rx_ack != sk->snd_nxt) return 0;
-        sk->snd_una = rx_ack;
-        sk->state   = (u8)TCP_ST_ESTABLISHED;
+        sk->snd_una  = rx_ack;
+        sk->timer_ms = now_ms ? now_ms : 1u;
+        sk->state    = (u8)TCP_ST_ESTABLISHED;
         if (pay_len == 0u) return 3;
         sk->flags  |= 0x01u; /* notify runtime of newly established conn with piggybacked data */
         goto deliver_data;
     }
 
     if (sk->state == (u8)TCP_ST_ESTABLISHED) {
+        sk->timer_ms = now_ms ? now_ms : 1u;
         if ((rflags & (u8)TCP_FLG_ACK) &&
             (i32)(rx_ack - sk->snd_una) > 0 && (i32)(sk->snd_nxt - rx_ack) >= 0) {
             sk->snd_una = rx_ack;
@@ -277,7 +350,8 @@ deliver_data:
     sk->rcv_nxt += pay_len;
     if (rflags & (u8)TCP_FLG_FIN) {
         sk->rcv_nxt++;
-        sk->state = (u8)TCP_ST_CLOSE_WAIT;
+        sk->state    = (u8)TCP_ST_CLOSE_WAIT;
+        sk->timer_ms = now_ms ? now_ms : 1u;
     }
     *tx_len_out = tcp_build_seg(net, sk, (u8)TCP_FLG_ACK, 0, 0u, tx_out);
     return 1;
