@@ -8,6 +8,7 @@
  *      timefetch, ESP-NOW bridge, CLI/Prefs)
  * ============================================================================ */
 #include "test_harness.h"
+#include "mc_core.h"
 
 /* --- Part 1: WPA2 Crypto prototypes --- */
 extern void mc_sha1(const u8 *data, u32 len, u8 *out20);
@@ -1155,6 +1156,14 @@ static void test_wifi_apps(void) {
         CHECK(t_strfind((const char *)mq_buf, jl, "\"radio\":\"868.731000,62.5,7,7\"") >= 0, "status radio string");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"stats\":{\"battery_mv\":4120,\"uptime_secs\":123,\"errors\":2,\"queue_len\":0,\"noise_floor\":-115,\"tx_air_secs\":0,\"rx_air_secs\":0,\"recv_errors\":2}}") >= 0, "status stats block");
 
+        /* Simulate radio accounting with distinct totals, including millisecond carry. */
+        mc_stats_note_tx_packet(0, 122750u);
+        mc_stats_note_tx_packet(0, 500u);
+        mc_stats_note_rx_radio(-95, -6, 456500u);
+        jl = mc_mqtt_format_status_json(mq_node, (const u8 *)"Heltec V4", -115, 1, mq_buf, sizeof(mq_buf));
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"tx_air_secs\":123,\"rx_air_secs\":456,") >= 0,
+              "status reports accumulated radio airtime in whole seconds");
+
         jl = mc_mqtt_format_status_json(mq_node, (const u8 *)"Heltec V4", -115, 0, mq_buf, sizeof(mq_buf));
         CHECK(t_strfind((const char *)mq_buf, jl, "\"status\":\"offline\"") >= 0, "status offline");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"stats\"") < 0, "status offline omits stats");
@@ -1238,6 +1247,8 @@ static void test_wifi_apps(void) {
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "/status") >= 0, "Status topic /status");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"status\":\"online\"") >= 0, "Status online payload");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"battery_mv\":4120") >= 0, "Status battery_mv");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"tx_air_secs\":123,\"rx_air_secs\":456,") >= 0,
+              "manual Ommesh status carries TX/RX airtime");
         CHECK_EQ(tx_l, 54u, "Mock broker built TCP ACK for status");
 
         /* Feed broker TCP ACK back to STA -> clears ARQ and allows queued LoRa packet to send */
@@ -1418,6 +1429,8 @@ static void test_wifi_apps(void) {
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 15215u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
         CHECK(app_l > 300u && mq_rx_app[0] == 0x33u && t_strfind((const char *)mq_rx_app, app_l, "/status") >= 0,
               "Dual-MQTT: meshcoretel status QoS1+Retain");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"tx_air_secs\":123,\"rx_air_secs\":456,") >= 0,
+              "automatic MeshCoreTel status carries TX/RX airtime");
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(15220u);
