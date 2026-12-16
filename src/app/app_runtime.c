@@ -615,7 +615,8 @@ void app_main(void) {
 #else
         mc_wifi_autostart_tick(now_ms, &g_wifi_auto, mc_wifi_rt_start_sta);
 #endif
-        for (u32 k = 0u; k < 8u; k++) {
+        u32 wifi_budget = (ble_first && hal_ble_is_connected() != 0u) ? 2u : 8u;
+        for (u32 k = 0u; k < wifi_budget; k++) {
             u32 rx_before = g_wifi_rx_cnt;
             i32 w_ev = mc_wifi_rt_poll(now_ms);
             if (w_ev == 0 && g_wifi_rx_cnt == rx_before) break;

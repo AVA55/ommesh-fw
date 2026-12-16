@@ -808,7 +808,11 @@ u32 role_poll_ble(u32 now_ms) {
         if (op >= REQ_TYPE_OTA_BEGIN && op <= REQ_TYPE_OTA_MANIFEST) {
             u32 n = app_rt_ota_dispatch(op, g_ble_rx_frame + 1, plen - 1u, g_ble_tx_frame, 256u, "BLE", now_ms);
             if (n > 0u) hal_ble_send_frame(g_ble_tx_frame, n);
-            if (app_plat_comp_needs_1hz_ui_poll() != 0u) app_rt_refresh_ui(now_ms);
+            if (app_plat_comp_needs_1hz_ui_poll() != 0u &&
+                (op != REQ_TYPE_OTA_DATA || (mc_ota_get_received_cnt(&g_ota_sess) & 15u) == 0u)) {
+                app_rt_refresh_ui(now_ms);
+            }
+            hal_ble_poll(hal_millis());
         } else if (op == MCEP_OPCODE) {
             comp_flush_pending_tx();
             u32 n = mc_mcep_handle_cmd(&g_node_state, g_ble_rx_frame, plen, g_ble_tx_frame, 256u);
@@ -864,7 +868,8 @@ void role_ble_watch(u32 now_ms) {
                   !g_cli_prefs.erase_req && !g_low_batt_sleep_req &&
                   !g_comp_explicit_save_req &&
                   !(g_node_state.flags & (NODE_FLAG_REBOOT | NODE_FLAG_POWEROFF)) &&
-                  g_ui_ota_state == 0u;
+                  g_ui_ota_state != OTA_UI_RECEIVING &&
+                  g_ui_ota_state != OTA_UI_VERIFYING;
     u32 defer = (g_frm_state != 0u || g_line_len != 0u) ? 1u : 0u;
     const u8 *name = (g_comp_ble_name[0] != 0u) ? g_comp_ble_name : g_node_state.node_name;
     u32 pin = app_plat_ble_pin_default(g_comp_ble_pin);

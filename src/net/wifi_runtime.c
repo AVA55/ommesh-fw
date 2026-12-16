@@ -45,6 +45,8 @@ extern const char *mc_cli_fw_server_str(void) __attribute__((weak));
 extern const FlashOps g_esp_flash_ops __attribute__((weak));
 extern void      hal_wdt_feed(void)  __attribute__((weak));
 extern u32       hal_ble_is_connected(void) __attribute__((weak));
+extern void      hal_ble_poll(u32 now_ms)   __attribute__((weak));
+extern u32       g_s3_coex_phase            __attribute__((weak));
 extern u32       g_ui_ota_decision   __attribute__((weak));
 extern void     *g_ota_active_sess   __attribute__((weak));
 extern u32       mc_ota_claim_owner(void *s) __attribute__((weak));
@@ -1801,6 +1803,11 @@ static u32 wrt_fwfetch_sector_is_blank(const FlashOps *fl, u32 addr) {
     return 1u;
 }
 
+static void wrt_fwfetch_ble_yield(void) {
+    void (*bp)(u32) = (void (*)(u32))mc_weak_ptr((void *)hal_ble_poll);
+    if (bp) bp(wrt_now_ms(0u));
+}
+
 static u32 wrt_fwfetch_flush_sector(u32 is_final) {
     g_fwf_flush_pend  = 0u;
     g_fwf_flush_final = 0u;
@@ -1820,12 +1827,16 @@ static u32 wrt_fwfetch_flush_sector(u32 is_final) {
 
     void (*wdt)(void) = (void (*)(void))mc_weak_ptr(hal_wdt_feed);
     if (wdt) wdt();
+    u32 ble_conn = wrt_fwfetch_ble_busy();
     if (!wrt_fwfetch_sector_is_blank(fl, addr)) {
+        if (ble_conn) wrt_fwfetch_ble_yield();
         if (fl->erase(fl->ctx, addr, 4096u) != MC_FL_OK) return 0u;
         if (wdt) wdt();
     }
+    if (ble_conn) wrt_fwfetch_ble_yield();
     if (fl->write(fl->ctx, addr, g_fwf_sec, wlen) != MC_FL_OK) return 0u;
     if (wdt) wdt();
+    if (ble_conn) wrt_fwfetch_ble_yield();
 
     g_fwf_flash_written += 4096u;
     g_fwf_sec_used = 0u;
@@ -2412,9 +2423,11 @@ static u32 wrt_fwfetch_poll(u32 now_ms) {
     }
 
     if (g_fwf_st == FWF_RX) {
-        /* Execute deferred sector flash flush once BLE is idle (or max 1.5s defer cap), then send held ACK */
+        /* Execute deferred sector flash flush once BLE yields Phase 0 (or max 80ms cap), then send held ACK */
         if (g_fwf_flush_pend) {
-            if (!wrt_fwfetch_ble_busy() || (u32)(now_ms - g_fwf_flush_ts) >= 1500u) {
+            const u32 *coex_ph = (const u32 *)mc_weak_ptr((void *)&g_s3_coex_phase);
+            u32 in_p0 = (coex_ph && *coex_ph == 0u) ? 1u : 0u;
+            if (!wrt_fwfetch_ble_busy() || in_p0 || (u32)(now_ms - g_fwf_flush_ts) >= 80u) {
                 u32 is_fin = g_fwf_flush_final;
                 g_fwf_flush_pend  = 0u;
                 g_fwf_flush_final = 0u;

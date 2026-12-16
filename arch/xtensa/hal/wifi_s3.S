@@ -2675,7 +2675,9 @@ hal_wifi_deinit:
     retw.n
 .Ls3de_bt:
     /* BLE is running -> WMAC clocks are active; disarm TXQ0, quiesce WMAC, clear BSSID/INT/PTI,
-     * & force g_s3_coex_phase = 0 so .Ltdm_bt_only restores BLE's full Phase 1 lock! */
+     * and immediately restore pristine Phase 1 (BLE-only) hardware + g_s3_coex_phase = 1!
+     * Leaving g_s3_coex_phase = 0 while BLE is unmuted causes an immediate hal_wifi_init()
+     * (e.g. wifi sta / wrt_hard_reinit) to smash coex/RFPLL on top of an active BLE link! */
     call8   _s3_txq0_abort
     call8   _s3_mac_quiesce
     movi    a3, S3_WMAC_BASE
@@ -2689,12 +2691,22 @@ hal_wifi_deinit:
     movi    a4, 0x60033C34; s32i a5, a4, 0
     movi    a4, 0x60033C40; movi a6, -1; s32i a6, a4, 0
     movi    a4, 0x600332AC; l32i a6, a4, 0; movi a7, 0xFFFFFF00; and a6, a6, a7; s32i a6, a4, 0
+    movi    a4, 0x60035084; l32i a6, a4, 0; movi a7, -3; and a6, a6, a7; s32i a6, a4, 0
+    movi    a4, 0x6003115C; movi a6, -1; s32i a6, a4, 0
+    movi    a4, 0x60031160;              s32i a6, a4, 0
+    movi    a4, 0x60031150; l32i a6, a4, 0; movi a7, -4; and a6, a6, a7; s32i a6, a4, 0
+    movi    a4, 0x6002600C; l32i a6, a4, 0; movi a7, -3; and a6, a6, a7; s32i a6, a4, 0
+    movi    a4, 0x600350B0; l32i a6, a4, 0; movi a7, 0xF0FFFFFF; and a6, a6, a7
+    movi    a7, 0xDF000000; or a6, a6, a7; s32i a6, a4, 0
+    movi    a4, 0x60035100; l32i a6, a4, 0; movi a7, 0xF0FFFFFF; and a6, a6, a7
+    movi    a7, 0xDF000000; or a6, a6, a7; s32i a6, a4, 0
     memw
     movi    a4, 0
     movi    a3, g_s3_rf_asleep; s32i a4, a3, 0
     movi    a3, g_s3_wifi_up;   s32i a4, a3, 0
     movi    a3, g_s3_coex_phase
     beqz    a3, .Ls3de_done
+    movi    a4, 1
     s32i    a4, a3, 0
 .Ls3de_done:
     retw.n

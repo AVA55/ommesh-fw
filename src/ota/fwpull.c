@@ -39,6 +39,7 @@ extern u32 mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total) __attribut
 extern u32 mc_wifi_rt_is_connecting(void) __attribute__((weak));
 #endif
 extern u32 g_esp_booted_slot __attribute__((weak));
+extern u32 hal_ble_is_connected(void) __attribute__((weak));
 
 #define FWP_FIRST_CHECK_MS    (10u * 60000u)
 #define FWP_CHECK_EVERY_MS    (12u * 3600000u)
@@ -1609,12 +1610,18 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
         }
     }
 
-    /* ---- STEP_LOAD: stream up to 8 pieces from local FlashFwStore ---- */
+    /* ---- STEP_LOAD: stream pieces from local FlashFwStore (paced while BLE is connected) ---- */
     if (g_fwp.step == FWP_STEP_LOAD) {
+        u32 (*ble_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_ble_is_connected);
+        u32 ble_conn = (ble_fn && ble_fn() != 0u) ? 1u : 0u;
+        u32 max_k = ble_conn ? 1u : 8u;
+        u32 did_erase = 0u;
         u8 buf[FWSHARE_PIECE_LEN];
-        for (u32 k = 0u; k < 8u; k++) {
+        for (u32 k = 0u; k < max_k; k++) {
             u32 want = fwp_loader_want(g_fwp.get_offset);
             if (want == 0u) break;
+            u32 prev_sec = (g_fwp.loader.started && g_fwp.get_offset >= g_fwp.loader.patch_off)
+                         ? ((g_fwp.get_offset - g_fwp.loader.patch_off) >> 12) : 0xFFFFFFFFu;
             i32 got = mc_fwstore_read(g_fwp.file_id, g_fwp.get_offset, buf, want, now_sec);
             if (got <= 0) {
                 fwp_abort_owned(ota_sess);
@@ -1635,10 +1642,14 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
                 fwp_on_download_done(node, ota_sess, now_ms);
                 return 0u;
             }
+            if (g_fwp.loader.started && (u32)nxt >= g_fwp.loader.patch_off) {
+                u32 next_sec = (((u32)nxt - g_fwp.loader.patch_off) >> 12);
+                if (next_sec != prev_sec) did_erase = 1u;
+            }
             g_fwp.get_offset = (u32)nxt;
             fwp_set_progress_status("staging ", "via wifi", fwp_server_str(), g_fwp.get_offset, g_fwp.file_len);
         }
-        g_fwp.at_ms = now_ms + 10u;
+        g_fwp.at_ms = now_ms + (ble_conn ? (did_erase ? 60u : 15u) : 10u);
         return 0u;
     }
 #endif

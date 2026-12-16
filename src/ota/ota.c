@@ -5,11 +5,18 @@
  * ============================================================================ */
 #include "mc_ota.h"
 
-extern void hal_wdt_feed(void) __attribute__((weak));
+extern void hal_wdt_feed(void)   __attribute__((weak));
+extern void hal_ble_poll(u32 ms) __attribute__((weak));
+extern u32  hal_millis(void)     __attribute__((weak));
 
 static inline void ota_feed_wdt(void) {
     void (*fn)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wdt_feed);
     if (fn) fn();
+    void (*bp)(u32) = (void (*)(u32))mc_weak_ptr((void *)hal_ble_poll);
+    if (bp) {
+        u32 (*ms)(void) = (u32 (*)(void))mc_weak_ptr((void *)hal_millis);
+        bp(ms ? ms() : 0u);
+    }
 }
 
 /* ============================================================================
@@ -383,7 +390,7 @@ static u32 ota_hash_running(const OtaTargetVtable *vt, void *ctx, u32 len, u8 *o
     mc_sha256_init(sha_ctx);
     u32 off = 0;
     while (off < len) {
-        if ((off & 0x3FFFu) == 0u) ota_feed_wdt();
+        if ((off & 0x0FFFu) == 0u) ota_feed_wdt();
         u32 chunk = len - off;
         if (chunk > sizeof(buf)) chunk = sizeof(buf);
         if (!vt->read_running(ctx, off, buf, chunk)) return 0u;
@@ -497,7 +504,7 @@ static u32 ota_verify_image(OtaSession *s, u32 image_len) {
 
     u32 off = 0;
     while (off < image_len) {
-        if ((off & 0x3FFFu) == 0u) ota_feed_wdt();
+        if ((off & 0x0FFFu) == 0u) ota_feed_wdt();
         u32 chunk = image_len - off;
         if (chunk > sizeof(buf)) chunk = sizeof(buf);
         if (!vt->read(ctx, off, buf, chunk)) return OTA_ERR_FLASH_ERROR;
