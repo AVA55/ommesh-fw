@@ -41,7 +41,6 @@ static u8  g_s_addr[9]; /* 0:AHT, 1:BME, 2:BMP, 3:SHTC3, 4:SHT4X, 5:INA219, 6:IN
 static u16 g_s_ina226_die;
 static u8  g_s_bme_calib[36];
 static u8  g_s_bmp_calib[36];
-u8         g_i2c_scan_str[128];
 
 enum {
     IDX_AHT = 0, IDX_BME, IDX_BMP, IDX_SHTC3, IDX_SHT4X,
@@ -463,12 +462,12 @@ void hal_sensors_init(void *node_ptr) {
     probe_ds3231((NodeState *)node_ptr);
 
     g_s_inited = 1u;
-    u32 n = sensors_build_scan_str(g_i2c_scan_str, sizeof(g_i2c_scan_str) - 1u);
-    g_i2c_scan_str[n] = 0u;
 }
 
 u32 hal_sensors_format_scan(u8 *out, u32 cap) {
     if (!i2c_has_bus()) return 0u;
+    /* Refresh supported sensors first. Only the explicit scan needs the
+     * sweep for unknown addresses, and it writes directly to the caller. */
     hal_sensors_init(0);
     return sensors_build_scan_str(out, cap);
 }
