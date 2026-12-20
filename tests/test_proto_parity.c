@@ -3641,7 +3641,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     mc_comp_txq_init(g_comp_txq);
     mc_ack_table_init(0);
     g_comp_pending_login = 0xCAFEBABEu;
-    for (u32 i = 0u; i < 8u; i++) {
+    for (u32 i = 0u; i < 7u; i++) {
         memset(t_pkt1, 0, sizeof(t_pkt1));
         t_pkt1[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_DIRECT;
         wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, 4u);

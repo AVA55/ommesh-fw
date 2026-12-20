@@ -652,12 +652,21 @@ u32  mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_
 
 /* Companion TX FIFO queue: preserves deferred packets across new commands (#26)
  * and uses active CLI dutycycle/af setting (#29). */
-#define MC_COMP_TXQ_CAP         8u
+#define MC_COMP_TXQ_CAP             8u
+#define MC_COMP_TXQ_TEXT_MS         60000u
+#define MC_COMP_TXQ_ACK_TTL_MS      6000u
+#define MC_COMP_TXQ_BUSY_BACKOFF_MS 160u
+#define MC_COMP_TX_KIND_NORMAL      0u
+#define MC_COMP_TX_KIND_TEXT        1u
+#define MC_COMP_TX_KIND_ACK         2u
 
 typedef struct {
     Packet items[MC_COMP_TXQ_CAP];
     u32    ack_crc[MC_COMP_TXQ_CAP]; /* expected ACK tag per slot (0 = none), touched on actual TX (#33) */
     u32    send_at_ms[MC_COMP_TXQ_CAP]; /* 0 = ready immediately; else earliest TX uptime_ms */
+    u32    queued_at_ms[MC_COMP_TXQ_CAP];
+    u8     kind[MC_COMP_TXQ_CAP];    /* MC_COMP_TX_KIND_* */
+    u8     staged_kind;
     u32    staged_ack;
     u8     head;
     u8     tail;
@@ -673,6 +682,7 @@ typedef struct {
 void mc_comp_txq_cancel_periodic(McCompTxQueue *q, u32 kinds);
 
 void mc_comp_txq_init(McCompTxQueue *q);
+u32  mc_comp_txq_non_ack_full(const McCompTxQueue *q);
 void mc_comp_txq_bind_duty(McCompTxQueue *q, void *duty_st);
 u32  mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 now_ms);
 u32  mc_comp_txq_est_timeout_ms(const McCompTxQueue *q, const NodeState *node, const Packet *pkt);

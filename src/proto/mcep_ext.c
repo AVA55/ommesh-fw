@@ -401,7 +401,7 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         }
 #if !defined(ROLE_REPEATER)
         McCompTxQueue *txq = (McCompTxQueue *)mc_weak_ptr((void *)&g_comp_txq);
-        if (txq && txq->count >= MC_COMP_TXQ_CAP) {
+        if (txq && mc_comp_txq_non_ack_full(txq)) {
             void (*err_fn)(void) = (void (*)(void))mc_weak_ptr((void *)mc_stats_note_err_event);
             if (err_fn) err_fn();
             out[0] = RESP_CODE_ERR; out[1] = ERR_CODE_TABLE_FULL;

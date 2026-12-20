@@ -58,7 +58,7 @@ static u32 finish_err(u8 *out_frame, CompWriter *w, u8 code) {
 }
 
 static inline u32 cmp_txq_full(void) {
-    if (g_comp_txq.count >= MC_COMP_TXQ_CAP) {
+    if (mc_comp_txq_non_ack_full(&g_comp_txq)) {
         mc_stats_note_err_event();
         return 1u;
     }
@@ -545,7 +545,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
 
     const u8 *in = in_frame + 3u;
     mc_companion_init_channels();
-    g_comp_txq.staged_ack = 0u;
+    g_comp_txq.staged_ack  = 0u;
+    g_comp_txq.staged_kind = MC_COMP_TX_KIND_NORMAL;
 
     CompWriter w = { out_frame + 3u, 0u, out_cap - 3u };
     u8 cmd = in[0];
@@ -645,6 +646,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         g_comp_tx_pkt.payload_len = (u16)(elen + 1u);
         mc_companion_apply_flood_scope(&g_comp_tx_pkt);
         cmp_mark_own_pkt(node, &g_comp_tx_pkt);
+        g_comp_txq.staged_kind = MC_COMP_TX_KIND_TEXT;
         node->flags |= NODE_FLAG_TX_PENDING;
         return finish_ok(out_frame, &w);
     }

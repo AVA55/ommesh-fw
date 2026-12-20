@@ -3462,7 +3462,7 @@ static void test_sec21_issues_25_30(void) {
     expect_eq("privacy: CLI sees phone opt-out", t_resp, n, "> none");
 
     /* DM #1 (shorter text) -> deferred by busy CAD */
-    u8 dm[48];
+    u8 dm[128];
     memset(dm, 0, sizeof(dm));
     dm[0] = CMD_SEND_TXT_MSG; dm[1] = 0u; dm[2] = 0u;
     wr_le32(dm + 3u, 1760000501u);
@@ -3490,29 +3490,76 @@ static void test_sec21_issues_25_30(void) {
                 g_t21_tx_cap_cnt == 2u && g_t21_tx_cap_lens[0] < g_t21_tx_cap_lens[1],
                 "fifo_preserved");
 
-    /* Queue full (8 deferred DMs) -> 9th DM explicitly rejected with ERR_CODE_TABLE_FULL */
+    /* Queue full (7 data slots + 1 reserved ACK slot) -> 8th DM rejected with ERR_CODE_TABLE_FULL,
+     * while an ACK still fits and bypasses deferred data. */
     g_t19_cad_busy_left = 100u;
     g_t21_tx_cap_cnt = 0u;
     g_t19_tx_calls = 0u;
-    u32 ok8 = 1u;
-    for (u32 qi = 0u; qi < 8u; qi++) {
+    u32 ok7 = 1u;
+    for (u32 qi = 0u; qi < 7u; qi++) {
+        wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 2000u + qi);
         wr_le32(dm + 3u, 1760000600u + qi);
-        n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
-        if (n < 13u || frame_out[3] != RESP_CODE_SENT) ok8 = 0u;
+        u32 tlen = 2u + qi * 16u;
+        memset(dm + 13u, (int)('a' + qi), tlen);
+        n = t20_comp_cmd(dm, 13u + tlen, frame_out, sizeof(frame_out));
+        if (n < 13u || frame_out[3] != RESP_CODE_SENT) ok7 = 0u;
         mc_comp_txq_poll(g_comp_txq, t_node_c, 2000u + qi, t_duty, &ops21, g_comp_tx_pkt);
     }
+    extern u32 mc_comp_txq_non_ack_full(const void *);
+    expect_cond("queue: background producers wait when only the ACK slot is free",
+                mc_comp_txq_non_ack_full(g_comp_txq) == 1u, "background_wait");
     wr_le32(dm + 3u, 1760000699u);
     n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
-    expect_cond("#26: full TX queue (8) rejects 9th DM with ERR_CODE_TABLE_FULL",
-                ok8 == 1u && n >= 5u && frame_out[3] == RESP_CODE_ERR &&
+    expect_cond("#26: full non-ACK queue (7) rejects 8th DM with ERR_CODE_TABLE_FULL",
+                ok7 == 1u && n >= 5u && frame_out[3] == RESP_CODE_ERR &&
                 frame_out[4] == ERR_CODE_TABLE_FULL, "qfull_busy");
-    /* Drain all 8 once channel clears */
+    extern u32 mc_comp_txq_push_ack(void *, const void *, u32, u32, u8);
+    u8 urgent_ack[PKT_STRUCT_SIZE];
+    memset(urgent_ack, 0, sizeof(urgent_ack));
+    urgent_ack[PKT_OFF_HEADER] = (MC_PT_ACK << 2) | MC_ROUTE_DIRECT;
+    wr_le16(urgent_ack + PKT_OFF_PAYLOAD_LEN, 4u);
+    expect_cond("queue: ACK still fits when 7 data slots are full",
+                mc_comp_txq_push_ack(g_comp_txq, urgent_ack, 2100u, 0u, 1u) == 1u, "ack_reserved");
+    /* Drain ACK first, then all 7 DMs in FIFO order once channel clears */
     g_t19_cad_busy_left = 0u;
-    for (u32 qi = 0u; qi < 8u; qi++) {
-        mc_comp_txq_poll(g_comp_txq, t_node_c, 3000u + qi * 10u, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 3000u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("queue: ready ACK bypasses deferred data",
+                g_t19_tx_calls == 1u && g_t21_tx_cap_cnt == 1u && g_t21_tx_cap_lens[0] == 6u, "ack_first");
+    for (u32 qi = 0u; qi < 7u; qi++) {
+        mc_comp_txq_poll(g_comp_txq, t_node_c, 3010u + qi * 10u, t_duty, &ops21, g_comp_tx_pkt);
     }
-    expect_cond("#26: all 8 queued DMs survive rejection and drain cleanly",
-                g_t19_tx_calls == 8u, "drain_8");
+    u32 fifo7 = (g_t21_tx_cap_cnt == 8u);
+    for (u32 qi = 2u; qi < 8u; qi++) {
+        if (g_t21_tx_cap_lens[qi - 1u] >= g_t21_tx_cap_lens[qi]) fifo7 = 0u;
+    }
+    expect_cond("#26: all 7 queued DMs drain in FIFO order after reserved ACK",
+                g_t19_tx_calls == 8u && fifo7 && !mc_comp_txq_non_ack_full(g_comp_txq), "drain_7_fifo");
+
+    /* Channel text waits past 4 s on busy CAD (up to 60 s across uptime wrap) without forcing TX */
+    mc_comp_txq_init(g_comp_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    g_t19_cad_busy_left = 10000u;
+    g_t19_tx_calls = 0u;
+    const u32 wrap_at = 0u - 1000u;
+    u8 chtxt[16] = { CMD_SEND_CHANNEL_TXT_MSG, 0u, 0u, 0u, 0u, 0u, 0u, 'H', 'i' };
+    wr_le32(chtxt + 3u, 1760000700u);
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, wrap_at);
+    n = t20_comp_cmd(chtxt, 9u, frame_out, sizeof(frame_out));
+    expect_cond("queue: channel text accepted", n == 4u && frame_out[3] == RESP_CODE_OK, "chtxt_ok");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, wrap_at, t_duty, &ops21, g_comp_tx_pkt);
+    for (u32 dt = 400u; dt <= 8400u; dt += 400u)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, wrap_at + dt, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("queue: channel text waits beyond 8.4 s on busy CAD without forcing TX",
+                g_t19_tx_calls == 0u, "chtxt_wait_8s");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, wrap_at + 59999u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("queue: channel text still held at 59999 ms across wrap",
+                g_t19_tx_calls == 0u, "chtxt_wait_59s");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, wrap_at + 60000u, t_duty, &ops21, g_comp_tx_pkt);
+    g_t19_cad_busy_left = 0u;
+    mc_comp_txq_poll(g_comp_txq, t_node_c, wrap_at + 60400u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("queue: channel text expired at 60000 ms without TX",
+                g_t19_tx_calls == 0u, "chtxt_expire_60s");
+    memcpy(dm + 13u, "Hi", 2u);
 
     /* LBT/CAD busy timeout: defer {120,240,360} ms during 4 s window, then force TX
      * at 4000 ms (matching meshcore-dev Dispatcher.cpp:289-304 & meshcore-rs mesh.rs:1087-1098). */
@@ -5743,14 +5790,14 @@ static void test_sec31_periodic_comp_adverts(void) {
     (void)comp_bin_cmd(manual_local, sizeof(manual_local));
     (void)mc_comp_txq_capture_pending(g_comp_txq, t_node_c, g_comp_tx_pkt);
     u32 fills = 1u;
-    while (fills < 8u && mc_comp_txq_push(g_comp_txq, g_comp_tx_pkt)) ++fills;
-    expect_cond("periodic: fill real queue to capacity", fills == 8u, "8 items");
+    while (fills < 7u && mc_comp_txq_push(g_comp_txq, g_comp_tx_pkt)) ++fills;
+    expect_cond("periodic: fill real queue to non-ACK capacity", fills == 7u, "7 items");
     ++at;
     t_adv_poll(at, 1u);
     t_adv_poll(at, 0u);
     u32 drained = 0u;
     while (drained < 9u && t_adv_pop(at)) ++drained;
-    expect_cond("periodic: inhibited/full queue does not add or clobber traffic", drained == 8u, "8 original items");
+    expect_cond("periodic: inhibited/full queue does not add or clobber traffic", drained == 7u, "7 original items");
 
     at += 20000u;
     wr_le32(t_node_c + NODE_OFF_RTC_SEC, flood_ts + 25u);
