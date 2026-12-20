@@ -4150,9 +4150,9 @@ static void test_20_direct_resend_and_ack_reliability(void) {
     CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t_due + 240u, NULL, &ops_cad), 0u, "t20_f_240_recheck");
     CHECK_EQ(t20_resend_busy_calls, 2u, "t20_f_rechecked_at_240");
 
-    /* Past 4000ms busy: final radio_cad check -> still busy -> resend DROPPED (never forced) */
+    /* Past the busy deadline, drop the resend without leaving RX for CAD. */
     CHECK_EQ(mc_txq_poll(t19_rptr_txq, t_node_b, t_due + 4100u, NULL, &ops_cad), 0u, "t20_f_4s_drop");
-    CHECK_EQ(t20_cad_calls, 2u, "t20_f_final_cad_check");
+    CHECK_EQ(t20_cad_calls, 1u, "t20_f_no_final_cad");
     CHECK_EQ(g_rptr_txq_len, 0u, "t20_f_dropped");
     CHECK_EQ(t19_tx_cnt, 1u, "t20_f_never_forced");
     mc_repeater_cli(t_node_b, (const u8 *)"set cad off", 11u, cli_out, sizeof(cli_out));

@@ -696,13 +696,12 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                 best->flags |= MC_TXQ_FLAG_BUSY_WAIT;
                 best->cad_busy_start = now_ms;
             }
-            if ((now_ms - best->cad_busy_start) > MC_TXQ_RESEND_BUSY_MAX_MS) {
-                /* Final check via normal CAD; if still busy (or no CAD), drop silently */
-                if (!do_cad || ops->radio_cad() != 0u) {
-                    mc_rptr_log_tx_skip(ops->log_write, "resend_drop", 0u);
-                    txq_release_item(q, best);
-                    return 0u;
-                }
+            if ((now_ms - best->cad_busy_start) >= MC_TXQ_RESEND_BUSY_MAX_MS ||
+                (i32)(now_ms - best->deadline_ms) >= 0) {
+                /* No final CAD: it switches out of RX and can hide an echo. */
+                mc_rptr_log_tx_skip(ops->log_write, "resend_drop", 0u);
+                txq_release_item(q, best);
+                return 0u;
             } else {
                 u32 hcnt = best->pkt.path_len & MC_PATH_HASH_COUNT_MASK;
                 u32 pos  = mc_umod32(hcnt, 3u);
