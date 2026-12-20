@@ -121,6 +121,50 @@ class TestOmmeshFlashP0(unittest.TestCase):
                     ommesh_flash._select_uf2_drive("heltec-t096", None, "COM9", timeout_s=0.01)
                 self.assertIn("No new UF2 bootloader drive", str(ctx.exception))
 
+    def test_uf2_heltec_bootloader_without_nrf_text(self):
+        # The T114 bootloader reports the module family without the CPU or display.
+        with tempfile.TemporaryDirectory() as td:
+            drive = Path(td)
+            info = "UF2 Bootloader 0.9.2\r\nModel: HT-n5262\r\nBoard-ID: HT-n5262\r\n"
+            (drive / "INFO_UF2.TXT").write_text(info, encoding="utf-8")
+            self.assertEqual(ommesh_flash._select_uf2_drive("heltec-t114", str(drive), None), drive)
+            self.assertFalse(ommesh_flash._check_uf2_drive_board(drive, "heltec-t114")[0])
+            with mock.patch.object(ommesh_flash, "_find_uf2_drives", side_effect=[[], [drive]]), \
+                 mock.patch.object(ommesh_flash, "_touch_1200_baud"):
+                self.assertEqual(ommesh_flash._select_uf2_drive("heltec-t114", None, "COM9"), drive)
+            with mock.patch.object(ommesh_flash, "_find_uf2_drives", return_value=[drive]):
+                with self.assertRaisesRegex(RuntimeError, "--drive"):
+                    ommesh_flash._select_uf2_drive("heltec-t114", None, None)
+            for board in ("t-echo", "promicro"):
+                with self.assertRaises(RuntimeError):
+                    ommesh_flash._select_uf2_drive(board, str(drive), None)
+
+    def test_uf2_shared_heltec_tokens_do_not_override_model_or_mcu(self):
+        with tempfile.TemporaryDirectory() as td:
+            drive = Path(td)
+            info = drive / "INFO_UF2.TXT"
+            for wanted, other in (("t114", "T096"), ("t096", "T114")):
+                info.write_text(f"Model: Heltec HT-N5262 {other} nRF52840\n", encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    ommesh_flash._select_uf2_drive(f"heltec-{wanted}", str(drive), None)
+            for text in ("Model: HT-n5262\nBoard-ID: RP2040", "Model: HT-n5262-test", "Notes: HT-n5262"):
+                info.write_text(text, encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    ommesh_flash._select_uf2_drive("heltec-t114", str(drive), None)
+
+    def test_uf2_heltec_family_is_not_a_unique_model_match(self):
+        with tempfile.TemporaryDirectory() as td:
+            generic, other = Path(td) / "generic", Path(td) / "other"
+            generic.mkdir()
+            other.mkdir()
+            (generic / "INFO_UF2.TXT").write_text("Model: HT-n5262\nBoard-ID: HT-n5262\n", encoding="utf-8")
+            info = other / "INFO_UF2.TXT"
+            info.write_text("Model: Heltec T096 nRF52840\n", encoding="utf-8")
+            with mock.patch.object(ommesh_flash, "_find_uf2_drives", return_value=[generic, other]):
+                with self.assertRaisesRegex(RuntimeError, "Multiple UF2 drives"):
+                    ommesh_flash._select_uf2_drive("heltec-t114", None, None)
+                self.assertEqual(ommesh_flash._select_uf2_drive("heltec-t096", None, None), other)
+
     def test_uf2_rejects_wrong_board_or_foreign_mcu(self):
         with tempfile.TemporaryDirectory() as td:
             techo = Path(td) / "techo"
