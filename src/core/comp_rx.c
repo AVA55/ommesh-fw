@@ -803,19 +803,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             if (dlen >= 6 && (rc.plain[5] & 1u) != 0u) return 0u;
 
             memcpy(msg_body, rc.plain, 4u);
-            msg_body[4] = 1u;
-            msg_body[5] = 116u;
-            u32 mv10 = mc_udiv32((u32)node->batt_mv + 5u, 10u);
-            msg_body[6] = (u8)(mv10 >> 8);
-            msg_body[7] = (u8)(mv10 & 0xFFu);
-            u32 rlen = 8u;
-            if (node->temp_valid) {
-                msg_body[8]  = 1u;
-                msg_body[9]  = LPP_TEMPERATURE;
-                msg_body[10] = (u8)((u16)node->temp_dc >> 8);
-                msg_body[11] = (u8)((u16)node->temp_dc & 0xFFu);
-                rlen = 12u;
-            }
+            u32 rlen = 4u + mc_node_telem_lpp(node, msg_body + 4u, 140u);
             if (hal_sensors_poll_lpp) {
                 rlen = hal_sensors_poll_lpp(msg_body + 4u, 140u, rlen - 4u) + 4u;
             }

@@ -815,7 +815,49 @@ static void test_5_repeater_air_and_pushes(void) {
     CHECK_EQ(t_out[17], 0x01u, "t5_telem_temp_recovered_hi");
     CHECK_EQ(t_out[18], 0x19u, "t5_telem_temp_recovered_lo");
     CHECK_EQ(t_node_a[NODE_OFF_TEMP_VALID], 1u, "t5_telem_temp_recovered_valid");
+
+    /* A board without a battery ADC still has valid MCU temperature telemetry. */
+    u16 saved_batt_a = rd_le16(t_node_a + NODE_OFF_BATT_MV);
+    u16 saved_batt_r = rd_le16(t_node_r + NODE_OFF_BATT_MV);
+    wr_le16(t_node_a + NODE_OFF_BATT_MV, 0u);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 4), 15u, "t5_telem_no_adc_temp_len");
+    CHECK_EQ(t_out[11], 1u, "t5_telem_no_adc_temp_ch");
+    CHECK_EQ(t_out[12], LPP_TEMPERATURE, "t5_telem_no_adc_temp_type");
+    CHECK_EQ(t_out[13], 0x01u, "t5_telem_no_adc_temp_hi");
+    CHECK_EQ(t_out[14], 0x19u, "t5_telem_no_adc_temp_lo");
     t_sim_temp_dc = MC_TEMP_INVALID;
+    CHECK_EQ(send_cmd(t_node_a, cmd, 4), 11u, "t5_telem_no_adc_empty");
+    CHECK_EQ(t_out[3], PUSH_CODE_TELEMETRY_RESPONSE, "t5_telem_no_adc_self_prefix");
+    wr_le16(t_node_a + NODE_OFF_BATT_MV, 3985u);
+    CHECK_EQ(send_cmd(t_node_a, cmd, 4), 15u, "t5_telem_adc_recovered");
+    CHECK_EQ(t_out[12], LPP_VOLTAGE, "t5_telem_adc_type");
+    CHECK_EQ(t_out[13], 0x01u, "t5_telem_adc_hi");
+    CHECK_EQ(t_out[14], 0x8fu, "t5_telem_adc_round_nearest");
+    wr_le16(t_node_a + NODE_OFF_BATT_MV, saved_batt_a);
+
+    wr_le16(t_node_r + NODE_OFF_BATT_MV, 0u);
+    t_node_r[NODE_OFF_TEMP_VALID] = 1u;
+    wr_le16(t_node_r + NODE_OFF_TEMP_DC, (u16)(-125));
+    memcpy(cmd + 4, t_node_r + NODE_OFF_PUB_KEY, 32);
+    send_cmd(t_node_a, cmd, 36);
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "t5_telem_no_adc_remote_sent");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, g_comp_tx_pkt, t_pkt2, 0), 1u, "t5_telem_no_adc_remote");
+    CHECK(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3) >= 15u, "t5_telem_no_adc_remote_len");
+    CHECK_EQ(t_push[3], PUSH_CODE_TELEMETRY_RESPONSE, "t5_telem_no_adc_remote_push");
+    CHECK_EQ(t_push[12], LPP_TEMPERATURE, "t5_telem_no_adc_remote_type");
+    CHECK_EQ(t_push[13], 0xffu, "t5_telem_no_adc_remote_hi");
+    CHECK_EQ(t_push[14], 0x83u, "t5_telem_no_adc_remote_lo");
+    t_node_r[NODE_OFF_TEMP_VALID] = 0u;
+    send_cmd(t_node_a, cmd, 36);
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "t5_telem_no_readings_sent");
+    CHECK_EQ(mc_repeater_rx_admin_pkt(t_node_r, g_comp_tx_pkt, t_pkt2, 0), 1u, "t5_telem_no_readings_reply");
+    u32 empty_push = mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3);
+    CHECK(empty_push >= 11u, "t5_telem_no_readings_prefix");
+    CHECK_EQ(t_push[3], PUSH_CODE_TELEMETRY_RESPONSE, "t5_telem_no_readings_push");
+    for (u32 k = 11u; k < empty_push; k++) {
+        CHECK_EQ(t_push[k], 0u, "t5_telem_no_readings_only_padding");
+    }
+    wr_le16(t_node_r + NODE_OFF_BATT_MV, saved_batt_r);
     t_node_a[NODE_OFF_TEMP_VALID] = 0;
 
     /* LOGOUT -> HAS_CONNECTION ERR */

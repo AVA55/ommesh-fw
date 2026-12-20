@@ -1495,16 +1495,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             cmp_put8(&w, PUSH_CODE_TELEM_RESP);
             cmp_put8(&w, 0u);
             cmp_put_bytes(&w, node->pub_key, 6u);
-            cmp_put8(&w, 1u);
-            cmp_put8(&w, 116u);
-            u32 mv10 = mc_udiv32((u32)node->batt_mv + 5u, 10u);
-            cmp_put8(&w, (u8)(mv10 >> 8));
-            cmp_put8(&w, (u8)(mv10 & 0xFFu));
-            if (node->temp_valid) {
-                cmp_put8(&w, 1u);
-                cmp_put8(&w, LPP_TEMPERATURE);
-                cmp_put8(&w, (u8)((u16)node->temp_dc >> 8));
-                cmp_put8(&w, (u8)((u16)node->temp_dc & 0xFFu));
+            if (w.cap >= 8u) {
+                w.pos = 8u + mc_node_telem_lpp(node, w.buf + 8u, w.cap - 8u);
             }
             if (hal_sensors_poll_lpp && w.cap >= 12u) {
                 w.pos = hal_sensors_poll_lpp(w.buf + 8u, w.cap - 8u, w.pos - 8u) + 8u;
