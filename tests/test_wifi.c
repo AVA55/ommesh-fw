@@ -1068,6 +1068,20 @@ static void test_wifi_apps(void) {
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(2010u);
 
+        /* A full companion client should learn that this is a maintenance endpoint. */
+        const u8 start[] = { '<', 12, 0, CMD_APP_START, 0, 0, 0, 0, 0, 0, 0, 'T', 'e', 's', 't' };
+        u32 start_seg = mc_tcp_send(ap_net, (u32)cli_sk, start, sizeof(start), eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, start_seg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2012u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "TCP APP_START single response");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2013u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        const u8 unsupported[] = { '>', 2, 0, RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD };
+        CHECK_EQ(app_l, sizeof(unsupported), "TCP APP_START gets a framed answer");
+        CHECK_MEM(app_in, unsupported, sizeof(unsupported), "TCP APP_START explicitly unsupported");
+
         /* Send TWO pipelined frames in ONE TCP segment: CMD_DEVICE_QUERY + REQ_TYPE_OTA_INFO */
         const u8 pipe[9] = { '<', 2, 0, 22, 3, '<', 1, 0, 0xF5 };
         u32 pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe, sizeof(pipe), eth_rep);
@@ -1090,20 +1104,6 @@ static void test_wifi_apps(void) {
         CHECK_EQ(app_in[0], (u32)'>', "TCP OTA_INFO magic");
         CHECK_EQ(app_in[3], 0xF5u, "TCP OTA_INFO cmd echo");
         CHECK_EQ(app_in[4], 1u, "TCP OTA_INFO has_slot");
-
-        /* A full companion client should learn that this is a maintenance endpoint. */
-        const u8 start[] = { '<', 12, 0, CMD_APP_START, 0, 0, 0, 0, 0, 0, 0, 'T', 'e', 's', 't' };
-        pseg = mc_tcp_send(ap_net, (u32)cli_sk, start, sizeof(start), eth_rep);
-        g_hal_tx_qn = 0;
-        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
-        mc_wifi_rt_poll(2027u);
-        CHECK_EQ(g_hal_tx_qn, 1u, "TCP APP_START single response");
-        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
-        app_l = 0;
-        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2028u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
-        const u8 unsupported[] = { '>', 2, 0, RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD };
-        CHECK_EQ(app_l, sizeof(unsupported), "TCP APP_START gets a framed answer");
-        CHECK_MEM(app_in, unsupported, sizeof(unsupported), "TCP APP_START explicitly unsupported");
 
         /* Close TCP connection -> STA must auto-reopen :5000 listener in TCP_ST_LISTEN */
         u32 fseg = mc_tcp_close(ap_net, (u32)cli_sk, eth_rep);
