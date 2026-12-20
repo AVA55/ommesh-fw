@@ -253,6 +253,10 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 *crypto, *core, *proto_no_ui, *ota, radio,
                 *crt, "tests/mock_hal.c", "tests/test_proto_parity.c", "tests/test_rs291_prefs.c",
             ]),
+            ("gps-runtime", f"{arch}-gps-runtime", arch, [
+                *crypto, *core, *proto_no_ui, *ota, *net,
+                *crt, "tests/mock_hal.c", "src/app/app_runtime.c", "tests/test_gps_runtime.c",
+            ]),
             ("comp-clock", f"{arch}-comp-clock", arch, [
                 *crypto, *core, *proto_no_ui, *ota, *net,
                 *crt, "tests/mock_hal.c", "src/app/app_companion.c", "tests/test_comp_clock.c",
@@ -574,7 +578,7 @@ def main():
 
     ap = argparse.ArgumentParser(description="ommesh-fw end-to-end verification suite")
     ap.add_argument("--arch", action="append", help="Filter architectures (arm, rv32, xtensa; comma-separated or repeatable)")
-    ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, ui-ota, wifi, sensors, ble-drv, comp-identity, or <arch>-<suite>)")
+    ap.add_argument("--suite", action="append", help="Filter QEMU suites (crypto, protocol, ota, ble, rs-ext, proto-parity, gps-runtime, ui-ota, wifi, sensors, ble-drv, comp-identity, or <arch>-<suite>)")
     ap.add_argument("--board", action="append", help="Filter board builds (comma-separated or repeatable)")
     ap.add_argument("--only-qemu", action="store_true", help="Run purity + QEMU suites only (skip firmware builds)")
     ap.add_argument("--only-build", action="store_true", help="Run purity + firmware builds only (skip QEMU suites)")

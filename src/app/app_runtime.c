@@ -49,6 +49,7 @@ static u8     s_gps_cfg_sent;
 static u32    s_gps_on_ms;
 static u8     s_gps_line_buf[128];
 static u32    s_gps_line_len;
+static u32    s_gps_applied_rmc_cnt;
 u8            g_duty_st[24] __attribute__((aligned(4)));
 McNoiseFloor  g_nf_st;
 #if !APP_IS_REPEATER
@@ -248,6 +249,8 @@ static void app_rt_gps_sync_power(u32 on, u32 now_ms) {
         s_gps_on_ms = now_ms;
     } else {
         memset(&g_gps_st, 0, sizeof(g_gps_st));
+        /* The next power window starts its RMC sequence at one again. */
+        s_gps_applied_rmc_cnt = 0u;
         g_gps_rx_bytes = 0u;
         g_gps_nmea_cnt = 0u;
     }
@@ -294,8 +297,6 @@ static void app_rt_poll_gps(u32 now_ms) {
         }
     }
 }
-
-static u32 s_gps_applied_rmc_cnt;
 
 void app_rt_gps_1hz_tick(u32 now_ms) {
     u32 new_utc = mc_gps_consume_fresh_utc(&g_gps_st, now_ms, &s_gps_applied_rmc_cnt);
@@ -360,12 +361,14 @@ void app_rt_handle_nmea(const u8 *line, u32 len, u32 now_ms, u32 set_clk_flag) {
         u32 trust = clk_fn ? clk_fn() : TIME_CLOCK_UNKNOWN;
         if (utc != 0u && mc_gps_utc_guard(utc, g_node_state.rtc_sec, trust) != 0u) {
             if (set_clk_flag) {
-                i32 diff = (i32)(utc - g_node_state.rtc_sec);
-                if (diff < 0) diff = -diff;
-                if ((u32)diff >= 60u) g_node_state.flags |= 0x0800u;
-                g_node_state.rtc_sec = utc;
-            } else {
-                g_node_state.rtc_sec = utc;
+                u32 rtc = g_node_state.rtc_sec;
+                u32 diff = (utc >= rtc) ? (utc - rtc) : (rtc - utc);
+                if (diff >= 60u) g_node_state.flags |= 0x0800u;
+            }
+            g_node_state.rtc_sec = utc;
+            /* The 1 Hz task cannot see this RMC again. Mirror its active receiver
+             * check on repeaters, keeping the existing direct companion path. */
+            if (!set_clk_flag || g_gps_cli_cfg.hw_on || g_gps_cli_cfg.enabled) {
                 mc_timesync_note_set(&g_node_state, TIME_CLOCK_TRUSTED);
             }
         }
