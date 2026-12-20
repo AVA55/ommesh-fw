@@ -4936,6 +4936,38 @@ static u32 comp_bin_cmd(const u8 *body, u32 blen) {
     return mc_companion_handle_frame(t_node_c, t_in, 3u + blen, t_out, sizeof(t_out));
 }
 
+static void test_contact_partial_then_advert(void) {
+    extern u32 g_comp_blob_cnt;
+    sec_begin("Incomplete phone record followed by a matching signed advert");
+    init_nodes();
+    u8 self = CMD_EXPORT_CONTACT;
+    wr_le32(t_node_c + NODE_OFF_LAT, 12345000u);
+    wr_le32(t_node_c + NODE_OFF_LON, 23456000u);
+    t_node_c[NODE_OFF_ADVERT_LOC_POLICY] = ADVERT_LOC_SHARE;
+    u32 n = comp_bin_cmd(&self, 1u);
+    expect_cond("signed fixture", n > 105u && n < 195u && t_out[3] == RESP_CODE_EXPORT_CONTACT, "export");
+    if (n <= 105u || n >= 195u) { sec_end(); return; }
+    u8 imp[196] = { CMD_IMPORT_CONTACT };
+    memcpy(imp + 1u, t_out + 4u, n - 4u);
+    u32 off = 3u + (imp[2] & 63u) * ((imp[2] >> 6) + 1u);
+    u8 get[33] = { CMD_GET_CONTACT_BY_KEY }, add[144] = { CMD_ADD_UPDATE_CONTACT };
+    memcpy(get + 1u, imp + off, 32u);
+    memcpy(add + 1u, imp + off, 32u);
+    add[33] = MC_ADV_TYPE_CHAT;
+    add[35] = OUT_PATH_UNKNOWN;
+    memcpy(add + 132u, imp + off + 32u, 4u);
+    for (u32 len = 136u; len < 144u; ++len) {
+        g_comp_contact_cnt = g_comp_blob_cnt = 0u;
+        expect_cond("partial update", comp_bin_cmd(add, len) == 4u && t_out[3] == RESP_CODE_OK, "edit");
+        expect_cond("import advert", comp_bin_cmd(imp, n - 3u) == 4u && t_out[3] == RESP_CODE_OK, "import");
+        expect_cond("complete pair restored", comp_bin_cmd(get, sizeof(get)) == 151u &&
+                    rd_le32(t_out + 135u) == rd_le32(add + 132u) &&
+                    rd_le32(t_out + 139u) == 12345000u && rd_le32(t_out + 143u) == 23456000u, "coords");
+    }
+    g_comp_contact_cnt = g_comp_blob_cnt = 0u;
+    sec_end();
+}
+
 static void test_contact_record_fields(void) {
     sec_begin("Companion contact record metadata");
     init_nodes();
@@ -4963,7 +4995,8 @@ static void test_contact_record_fields(void) {
     /* Legacy edits omit the tail. A frame with only latitude cannot replace a pair. */
     add[34] = 1u;
     wr_le32(add + 136u, 0u);
-    const u8 lengths[] = { 36u, 100u, 132u, 135u, 140u, 143u };
+    wr_le32(add + 132u, 1769000005u);
+    const u8 lengths[] = { 36u, 100u, 132u, 135u, 136u, 140u, 143u };
     u32 ok = 1u;
     for (u32 i = 0u; i < sizeof(lengths); ++i) {
         n = comp_bin_cmd(add, lengths[i]);
@@ -5000,9 +5033,9 @@ static void test_contact_record_fields(void) {
     wr_le32(add + 132u, 1769000011u);
     comp_bin_cmd(add, 136u);
     comp_bin_cmd(get, sizeof(get));
-    expect_cond("contact fields: timestamp without position",
-                rd_le32(t_out + 135u) == 1769000011u && rd_le32(t_out + 139u) == 50000000u &&
-                rd_le32(t_out + 143u) == (u32)-1234567, "time only");
+    expect_cond("contact fields: incomplete tail preserves advert",
+                rd_le32(t_out + 135u) == 1769000010u && rd_le32(t_out + 139u) == 50000000u &&
+                rd_le32(t_out + 143u) == (u32)-1234567, "unchanged tuple");
     comp_bin_cmd(add, 144u);
     comp_bin_cmd(get, sizeof(get));
     expect_cond("contact fields: explicit zero coordinates",
@@ -6109,6 +6142,7 @@ void test_main(void) {
     test_sec29_rtc_millis();
     test_sec30_gps_guard();
     test_contact_record_fields();
+    test_contact_partial_then_advert();
     test_sec26_comp_full_persistence();
     test_sec31_periodic_comp_adverts();
     test_sec32_ble_sync_and_iter_owner();
