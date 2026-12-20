@@ -4476,6 +4476,27 @@ static void test_companion_advert_cache_order(void) {
     CHECK(n > 4u && mc_packet_parse(t_out + 4, n - 4u, t_pkt1), "decode updated advert");
     CHECK_MEM(t_pkt1 + PKT_OFF_PAYLOAD, t_pkt3 + PKT_OFF_PAYLOAD, plen, "newer advert replaces cache");
     t_pass("companion_advert_cache_refill_and_update");
+
+    /* Advance just the contact, as with a phone edit. Keep the older blob. */
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1735689703u);
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt2), "build newest advert");
+    mc_companion_upsert_advert(t_node_a, t_pkt2);
+    send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_NOT_FOUND, "hide stale export");
+    cmd[0] = CMD_SHARE_CONTACT;
+    send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_NOT_FOUND, "do not share stale bytes");
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1735689702u);
+    CHECK(mc_advert_build_packet(t_node_b, t_pkt1), "build intermediate advert");
+    mc_companion_rx_packet(t_node_a, t_pkt1, t_push, 0);
+    cmd[0] = CMD_EXPORT_CONTACT;
+    send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK(t_out[3] == RESP_CODE_ERR && t_out[4] == ERR_CODE_NOT_FOUND, "ignore intermediate packet");
+    mc_companion_rx_packet(t_node_a, t_pkt2, t_push, 0);
+    n = send_cmd(t_node_a, cmd, sizeof(cmd));
+    CHECK(n > 4u && mc_packet_parse(t_out + 4, n - 4u, t_pkt1), "refill at contact time");
+    CHECK_MEM(t_pkt1 + PKT_OFF_PAYLOAD, t_pkt2 + PKT_OFF_PAYLOAD, plen, "matching packet available");
+    t_pass("companion_cache_after_contact_only_update");
     g_comp_contact_cnt = g_comp_blob_cnt = 0u;
 }
 
