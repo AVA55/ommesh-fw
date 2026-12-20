@@ -642,18 +642,30 @@ u32 cmp_route_to_contact(NodeState *node, Packet *pkt, const CompContact *slot) 
     return sent_flag;
 }
 
-void cmp_blob_put(const u8 *pub32, const u8 *raw, u32 raw_len) {
-    if (raw_len == 0u) return;
-    if (raw_len > 226u) raw_len = 226u;
+/* A local update can advance the contact independently of the raw cache.
+ * A matching timestamp may still supply a missing signed packet. */
+static int blob_behind_contact(const u8 *pub32, u32 ts) {
+    for (u32 i = 0; i < g_comp_contact_cnt && i < COMP_MAX_CONTACTS; i++) {
+        const CompContact *c = &g_comp_contacts[i];
+        if (ts < c->last_advert_ts && memcmp(c->pub_key, pub32, MC_PUB_KEY_SIZE) == 0) return 1;
+    }
+    return 0;
+}
+
+void cmp_blob_put(const u8 payload[static MC_PUB_KEY_SIZE + 4u], const u8 *raw, u32 raw_len) {
+    if (raw_len == 0u || raw_len > sizeof(g_comp_blobs[0].raw)) return;
+    u32 ts = mc_rd_le32(payload + MC_PUB_KEY_SIZE);
     u32 cnt = g_comp_blob_cnt;
     if (cnt > COMP_MAX_BLOBS) cnt = COMP_MAX_BLOBS;
     CompBlob *dst = 0;
     for (u32 i = 0; i < cnt; i++) {
-        if (memcmp(g_comp_blobs[i].pub_key, pub32, 32u) == 0) {
+        if (memcmp(g_comp_blobs[i].pub_key, payload, MC_PUB_KEY_SIZE) == 0) {
             dst = &g_comp_blobs[i];
+            if (ts <= dst->advert_ts) return;
             break;
         }
     }
+    if (blob_behind_contact(payload, ts)) return;
     if (!dst) {
         if (cnt < COMP_MAX_BLOBS) {
             dst = &g_comp_blobs[cnt];
@@ -661,8 +673,9 @@ void cmp_blob_put(const u8 *pub32, const u8 *raw, u32 raw_len) {
         } else {
             dst = &g_comp_blobs[0];
         }
-        memcpy(dst->pub_key, pub32, 32u);
+        memcpy(dst->pub_key, payload, MC_PUB_KEY_SIZE);
     }
+    dst->advert_ts = ts;
     dst->len = (u16)raw_len;
     memcpy(dst->raw, raw, raw_len);
 }
@@ -672,6 +685,7 @@ u32 cmp_blob_get(const u8 *pub32, const u8 **out_raw) {
     if (cnt > COMP_MAX_BLOBS) cnt = COMP_MAX_BLOBS;
     for (u32 i = 0; i < cnt; i++) {
         if (memcmp(g_comp_blobs[i].pub_key, pub32, 32u) == 0) {
+            if (blob_behind_contact(pub32, g_comp_blobs[i].advert_ts)) return 0u;
             *out_raw = g_comp_blobs[i].raw;
             return g_comp_blobs[i].len;
         }
