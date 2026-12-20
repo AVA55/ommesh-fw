@@ -22,6 +22,9 @@ static u32 comp_call_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out
 
 static const char k_cmp_build[] = "2026-12-04";
 static const char k_cmp_fw[]    = OMMESH_FW_VER_RS;
+/* Shared by the single active iterator, just like g_comp_contact_max_ts. */
+static u32 s_contact_sync_limit;
+
 static const char *comp_mfr_str(void) {
     const McBoardDesc *bd = mc_board_desc();
     return (bd && bd->mfr_ptr) ? bd->mfr_ptr : "ommesh-fw";
@@ -859,6 +862,14 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         g_comp_iter_owner     = req_owner;
         g_comp_iter_session++;
         g_comp_contact_since  = (plen >= 5u) ? mc_rd_le32(in + 1u) : 0u;
+        /* Freeze the cursor before the first frame. If an already-sent A
+         * changes before B is sent, B must not move END past the new A.
+         * Still stream the live B, allowing one repeat on the next sync. */
+        for (u32 i = 0u; i < g_comp_contact_cnt && i < COMP_MAX_CONTACTS; ++i) {
+            if (g_comp_contacts[i].lastmod > g_comp_contact_floor)
+                g_comp_contact_floor = g_comp_contacts[i].lastmod;
+        }
+        s_contact_sync_limit = g_comp_contact_floor;
         g_comp_contact_max_ts = 0u;
         g_comp_contact_iter   = 1u;
         cmp_put8(&w, RESP_CODE_CONTACTS_START);
@@ -906,7 +917,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             memcpy(slot->name, in + 100u, 31u);
             slot->name[31] = 0u;
         }
-        slot->lastmod = node->rtc_sec;
+        cmp_touch_contact(slot, node->rtc_sec);
         g_comp_contacts_dirty = 1u;
         return finish_ok(out_frame, &w);
     }
@@ -1019,6 +1030,8 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
         if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
         for (u32 i = 0; i < cnt; i++) {
             if (memcmp(g_comp_contacts[i].pub_key, in + 1u, 32u) == 0) {
+                if (g_comp_contacts[i].out_path_len != OUT_PATH_UNKNOWN)
+                    cmp_touch_contact(&g_comp_contacts[i], node->rtc_sec);
                 g_comp_contacts[i].out_path_len = OUT_PATH_UNKNOWN;
                 g_comp_contacts[i].out_path_ts  = 0u;
                 g_comp_contacts_dirty = 1u;
@@ -1664,13 +1677,15 @@ u32 mc_companion_poll_iter_for_link(u8 link, u8 *out_frame, u32 (*send_fn)(const
             if (!send_fn(out_frame, total)) return 0u;
             g_comp_contact_iter = idx + 2u;
             if (c->lastmod > g_comp_contact_max_ts) g_comp_contact_max_ts = c->lastmod;
+            if (c->lastmod > g_comp_contact_floor) g_comp_contact_floor = c->lastmod;
             return total;
         }
         idx++;
     }
 
     cmp_put8(&w, RESP_CODE_END_OF_CONTACTS);
-    cmp_put32(&w, g_comp_contact_max_ts);
+    cmp_put32(&w, g_comp_contact_max_ts < s_contact_sync_limit
+                  ? g_comp_contact_max_ts : s_contact_sync_limit);
     u32 total = wrap_frame(out_frame, w.pos);
     if (!send_fn(out_frame, total)) return 0u;
     g_comp_contact_iter = 0u;

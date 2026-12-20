@@ -106,6 +106,16 @@ static void commit_one_contact(const u8 *rec151, u32 *cnt_io) {
     *cnt_io = idx + 1u;
 }
 
+/* Both MCLG and the lent partition can contain a newer sync cursor
+ * than the clock journal. Only publish it after loading the snapshot. */
+static void publish_loaded_contacts(u32 cnt) {
+    for (u32 i = 0u; i < cnt; i++) {
+        if (g_comp_contacts[i].lastmod > g_comp_contact_floor)
+            g_comp_contact_floor = g_comp_contacts[i].lastmod;
+    }
+    g_comp_contact_cnt = cnt;
+}
+
 static void apply_channels(const u8 *buf, u32 len) {
     u32 saved_dirty = g_comp_channels_dirty;
     for (u32 off = 0; off + 65u <= len; off += 65u) {
@@ -589,6 +599,12 @@ static void load_clock_journal(NodeState *node, const FlashOps *fl, u32 addr0, u
     if (cand > node->rtc_sec) node->rtc_sec = cand;
 }
 
+/* A deleted record may have held the latest cursor. Store it in the same
+ * checksummed snapshot, only when no live record covers it. D336 readers
+ * consume whole records and ignore a short tail, even for an empty list. */
+#define CONTACT_FLOOR_TAG 0x31465343u /* CSF1 */
+#define CONTACT_FLOOR_LEN 8u
+
 static u32 load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratch_4k) {
     u32 best_data = 0u, best_len = 0u;
     if (mc_storage_log_find_latest) {
@@ -638,11 +654,6 @@ static u32 load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratch
         }
     }
 
-    if (best_len < COMP_CONT_DISK_LEN) {
-        g_comp_contact_cnt = 0u;
-        g_comp_contacts_load_err = 0u;
-        return 1u;
-    }
     u32 cnt = 0u;
     while (best_len >= COMP_CONT_DISK_LEN && cnt < COMP_MAX_CONTACTS) {
         if (fl->read(fl->ctx, best_data, scratch_4k, COMP_CONT_DISK_LEN) != MC_FL_OK) {
@@ -655,7 +666,17 @@ static u32 load_mclg_contacts(const FlashOps *fl, u32 base, u32 end, u8 *scratch
         best_data += COMP_CONT_DISK_LEN;
         best_len  -= COMP_CONT_DISK_LEN;
     }
-    g_comp_contact_cnt = cnt;
+    if (best_len == CONTACT_FLOOR_LEN) {
+        if (fl->read(fl->ctx, best_data, scratch_4k, CONTACT_FLOOR_LEN) != MC_FL_OK) {
+            g_comp_contact_cnt = 0u;
+            g_comp_contacts_load_err = 1u;
+            return 0u;
+        }
+        if (mc_rd_le32(scratch_4k) == CONTACT_FLOOR_TAG &&
+            mc_rd_le32(scratch_4k + 4u) > g_comp_contact_floor)
+            g_comp_contact_floor = mc_rd_le32(scratch_4k + 4u);
+    }
+    publish_loaded_contacts(cnt);
     g_comp_contacts_load_err = 0u;
     return 1u;
 }
@@ -869,7 +890,7 @@ static void lnt_stream_contacts(const LntView *v, u32 voff, u32 rem, u8 *scratch
             }
         }
     }
-    g_comp_contact_cnt = cnt;
+    publish_loaded_contacts(cnt);
 }
 
 #ifndef MCFW_COUNTER
@@ -1693,14 +1714,21 @@ u32 mc_companion_flush_prefs(NodeState *node, const FlashOps *fl,
     return 2u;
 }
 
+typedef struct {
+    u32 cnt;
+    u8 tail[CONTACT_FLOOR_LEN];
+} ContactSnapshot;
+
 static void pack_contacts_stream(void *sctx, u32 offset, u8 *dst, u32 len) {
-    u32 cnt = *(const u32 *)sctx;
+    const ContactSnapshot *snapshot = sctx;
+    u32 cnt = snapshot->cnt;
     u32 rem = len;
     u32 pos = 0u;
     u32 rec_idx = mc_udivmod32(offset, COMP_CONT_DISK_LEN, &pos);
     while (rem > 0u) {
         if (rec_idx >= cnt) {
-            *dst++ = 0u;
+            *dst++ = pos < CONTACT_FLOOR_LEN ? snapshot->tail[pos] : 0u;
+            ++pos;
             rem--;
             continue;
         }
@@ -1749,9 +1777,20 @@ u32 mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size)
     if (g_comp_contacts_load_err != 0u) return 0u;
     u32 cnt = g_comp_contact_cnt;
     if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
+    ContactSnapshot snapshot = { .cnt = cnt };
     u32 len = cnt * COMP_CONT_DISK_LEN;
-    u32 total = (16u + len + 3u) & ~3u;
     u32 cur_hash = contacts_snapshot_hash(cnt);
+    u32 floor = g_comp_contact_floor;
+    for (u32 i = 0u; i < cnt && floor != 0u; ++i) {
+        if (g_comp_contacts[i].lastmod >= floor) floor = 0u;
+    }
+    if (floor) {
+        mc_wr_le32(snapshot.tail, CONTACT_FLOOR_TAG);
+        mc_wr_le32(snapshot.tail + 4u, floor);
+        len += CONTACT_FLOOR_LEN;
+        cur_hash ^= floor;
+    }
+    u32 total = (16u + len + 3u) & ~3u;
 
     /* Finish a previously interrupted ring-tag commit without appending a duplicate snapshot */
     if (s_ring_tag_pending != 0u &&
@@ -1786,12 +1825,12 @@ u32 mc_companion_save_contacts(const FlashOps *fl, u32 comp_base, u32 comp_size)
     if (upgrading_legacy) {
         if (!mc_storage_log_migrate_stream) return 0u;
         if (!mc_storage_log_migrate_stream(fl, comp_base + 0x14000u, comp_base + 0x28000u,
-                                           comp_base + comp_size, len, pack_contacts_stream, &cnt)) {
+                                           comp_base + comp_size, len, pack_contacts_stream, &snapshot)) {
             return 0u;
         }
     } else {
         if (!mc_storage_log_append_stream(fl, comp_base + log_off, comp_base + comp_size,
-                                          len, pack_contacts_stream, &cnt)) {
+                                          len, pack_contacts_stream, &snapshot)) {
             return 0u;
         }
     }
