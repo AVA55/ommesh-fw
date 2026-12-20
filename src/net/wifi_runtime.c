@@ -1424,6 +1424,14 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem, u32 now_ms) {
                                 replied = 1u;
                             }
                         }
+                    } else if (cmd == CMD_APP_START) {
+                        /* This socket provides maintenance commands only. Let a companion
+                         * client stop its handshake instead of repeatedly timing out. */
+                        static const u8 unsupported[] = {
+                            COMP_FRAME_OUT, 2u, 0u, RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD
+                        };
+                        wrt_comp_tx(sock, unsupported, sizeof(unsupported), now_ms);
+                        replied = 1u;
                     } else if (cmd >= REQ_TYPE_OTA_BEGIN && cmd <= REQ_TYPE_OTA_MANIFEST) {
                         u32 (*ota_fn)(u8, const u8 *, u32, u8 *, u32) =
                             (u32 (*)(u8, const u8 *, u32, u8 *, u32))mc_weak_ptr(mc_ota_dispatch_active);
