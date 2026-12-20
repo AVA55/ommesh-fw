@@ -210,7 +210,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
             return pos;
         }
         node->rtc_sec = g_rptr_cli_sender_ts + 1u;
-        node->flags  |= 0x0800u;
+        node->flags  |= MC_RPTR_CLOCK_DIRTY;
         if (mc_timesync_note_set) mc_timesync_note_set(node, TIME_CLOCK_APPROX);
         mc_buf_puts(resp, cap, &pos, "OK - clock set: ");
         mc_cli_fmt_utc(node->rtc_sec, resp, cap, &pos);
@@ -650,7 +650,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
             return pos;
         }
         node->rtc_sec = secs;
-        node->flags  |= 0x0800u;
+        node->flags  |= MC_RPTR_CLOCK_DIRTY;
         if (mc_timesync_note_set) mc_timesync_note_set(node, TIME_CLOCK_APPROX);
         mc_buf_puts(resp, cap, &pos, "OK - clock set: ");
         mc_cli_fmt_utc(secs, resp, cap, &pos);

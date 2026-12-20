@@ -310,12 +310,10 @@ static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 
 static void rep_flush_all_before_shutdown(void) {
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     u8 pd = ps ? ps->prefs_dirty : 0u;
-    u8 was_erase = g_cli_prefs.erase_req;
     u8 any_dirty = pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty |
                    g_cli_prefs.regions_dirty | g_cli_prefs.identity_dirty |
-                   g_cli_prefs.acl_dirty | was_erase;
-    u8 clk_dirty = (g_node_state.flags & 0x0800u) ? 1u : 0u;
-    if ((any_dirty | clk_dirty) == 0u) return;
+                   g_cli_prefs.acl_dirty | g_cli_prefs.erase_req;
+    if (any_dirty == 0u && !(g_node_state.flags & MC_RPTR_CLOCK_DIRTY)) return;
 
     u32 mcrs_base = app_plat_rptr_store_base();
     if (app_plat_is_sim() || mcrs_base == 0u) return;
@@ -324,17 +322,11 @@ static void rep_flush_all_before_shutdown(void) {
     if (!app_plat_can_bg_flash()) role_stop_ble();
 
     const FlashOps *fl = app_plat_flash_ops();
-    if (any_dirty != 0u) {
-        if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
-            mc_ota_sync_active_policy((const ReleasePolicy *)&g_rptr_ota_policy);
-        }
-        (void)mc_repeater_flush_dirty_force(&g_node_state, ps, fl, mcrs_base, app_plat_scratch_4k(),
-                                            hal_millis(), &g_persist_retry, app_rt_serial_log_cb);
+    if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
+        mc_ota_sync_active_policy((const ReleasePolicy *)&g_rptr_ota_policy);
     }
-    if (clk_dirty != 0u && !was_erase) {
-        g_node_state.flags = (u16)(g_node_state.flags & (u16)~0x0800u);
-        mc_repeater_save_clock(&g_node_state, fl, mcrs_base);
-    }
+    (void)mc_repeater_flush_dirty_force(&g_node_state, ps, fl, mcrs_base, app_plat_scratch_4k(),
+                                        hal_millis(), &g_persist_retry, app_rt_serial_log_cb);
 }
 
 void role_poll_save(u32 now_ms, u32 force) {
@@ -344,7 +336,7 @@ void role_poll_save(u32 now_ms, u32 force) {
     u8 any_dirty = pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty |
                    g_cli_prefs.regions_dirty | g_cli_prefs.identity_dirty |
                    g_cli_prefs.acl_dirty | g_cli_prefs.erase_req;
-    if (any_dirty == 0u) return;
+    if (any_dirty == 0u && !(g_node_state.flags & MC_RPTR_CLOCK_DIRTY)) return;
     u32 mcrs_base = app_plat_rptr_store_base();
     if (!app_plat_can_bg_flash() || mcrs_base == 0u) return;
 
@@ -663,7 +655,7 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
     {
         u32 prev_rtc = g_node_state.rtc_sec;
         mc_timesync_rx_packet(&g_node_state, &g_pkt);
-        if (g_node_state.rtc_sec != prev_rtc) g_node_state.flags |= 0x0800u;
+        if (g_node_state.rtc_sec != prev_rtc) g_node_state.flags |= MC_RPTR_CLOCK_DIRTY;
     }
 
     /* 2. Autonomous Mesh Firmware Puller */
@@ -826,7 +818,7 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
 
     /* Periodic / Requested Self-Advert + Clock Save */
     {
-        u32 do_adv = 0u, save_clk = ((g_node_state.flags & 0x0800u) != 0u) ? 1u : 0u, is_zh = 0u;
+        u32 do_adv = 0u, save_clk = 0u, is_zh = 0u;
         if (g_node_state.flags & NODE_FLAG_ADVERT) {
             is_zh = (g_node_state.flags & NODE_FLAG_ADVERT_ZEROHOP) != 0u;
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~(NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD | NODE_FLAG_ADVERT_ZEROHOP));
@@ -849,10 +841,8 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
                 do_adv = 1u; save_clk = 1u;
             }
         }
-        if (save_clk && app_plat_can_bg_flash() && app_plat_rptr_store_base() != 0u) {
-            mc_repeater_save_clock(&g_node_state, app_plat_flash_ops(), app_plat_rptr_store_base());
-            g_node_state.flags = (u16)(g_node_state.flags & (u16)~0x0800u);
-        }
+        /* Keep the request across BLE flash exclusion or a failed write. role_poll_save retries. */
+        if (save_clk) g_node_state.flags |= MC_RPTR_CLOCK_DIRTY;
         if (do_adv) {
             g_adv_sent_boot = 1u;
             g_last_adv_ms   = now_ms;

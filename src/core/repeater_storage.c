@@ -916,12 +916,14 @@ u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base) {
     return 1u;
 }
 
+#define RPTR_CLOCK_MIN_SEC 1715806200u
+
 u32 mc_repeater_save_clock(NodeState *node, const FlashOps *fl, u32 data_base) {
     if (!node || !fl || !mc_storage_save_pair_safe) {
         return 0u;
     }
     u32 rtc = node->rtc_sec;
-    if (rtc < 1715806200u) {
+    if (rtc < RPTR_CLOCK_MIN_SEC) {
         return 0u;
     }
     u8 buf[4];
@@ -954,7 +956,13 @@ u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
     u8 do_id    = g_cli_prefs.identity_dirty;
     u8 do_acl   = g_cli_prefs.acl_dirty;
     u8 do_erase = g_cli_prefs.erase_req;
-    if ((do_prefs | do_reg | do_id | do_acl | do_erase) == 0u) {
+    u8 do_clock = (node->flags & MC_RPTR_CLOCK_DIRTY) != 0u;
+    if (do_clock && node->rtc_sec < RPTR_CLOCK_MIN_SEC) {
+        /* No usable time to store. This is not a flash error. */
+        node->flags &= (u16)~MC_RPTR_CLOCK_DIRTY;
+        do_clock = 0u;
+    }
+    if ((do_prefs | do_reg | do_id | do_acl | do_erase | do_clock) == 0u) {
         if (retry) {
             retry->fail_streak   = 0u;
             retry->next_retry_ms = 0u;
@@ -980,6 +988,7 @@ u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
             g_cli_prefs.identity_dirty = 0u;
             g_cli_prefs.acl_dirty      = 0u;
             g_cli_prefs.erase_req      = 0u;
+            node->flags &= (u16)~MC_RPTR_CLOCK_DIRTY;
             node->flags |= NODE_FLAG_REBOOT;
             res |= 5u; /* saved + erased_reboot */
             static const u8 done[] = "File system erase: OK\r\n";
@@ -1024,6 +1033,15 @@ u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
                 res |= 1u;
             } else {
                 if (!failed_kind) failed_kind = "acl";
+                res |= 2u;
+            }
+        }
+        if (do_clock) {
+            if (mc_repeater_save_clock(node, fl, data_base) != 0u) {
+                node->flags &= (u16)~MC_RPTR_CLOCK_DIRTY;
+                res |= 1u;
+            } else {
+                if (!failed_kind) failed_kind = "clock";
                 res |= 2u;
             }
         }
