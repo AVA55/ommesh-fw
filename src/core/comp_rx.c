@@ -640,20 +640,6 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
         if (pkt->payload_len < 101u) return 0u;
         /* Upstream PR #3946: ignore adverts with ADV_TYPE_NONE (0) */
         if ((pkt->payload[100] & 0x0Fu) == MC_ADV_TYPE_NONE) return 0u;
-        u32 valid = 0;
-        cmp_path_bytes(pkt->path_len, &valid);
-        if (valid) {
-            cmp_adv_path_save(pkt->payload, pkt->path_len, node->rtc_sec, pkt->path);
-        }
-
-        Packet canon = *pkt;
-        canon.header = (u8)((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD);
-        canon.tc0 = 0u;
-        canon.tc1 = 0u;
-        u8 raw_adv[256];
-        i32 rlen = mc_packet_encode(&canon, raw_adv);
-        if (rlen > 0) cmp_blob_put(pkt->payload, raw_adv, (u32)rlen);
-
         int manual_push = 0;
         /* The path counts relays. Limit 1 means direct only, 0 is unlimited. */
         u32 too_far = g_comp_autoadd_hops != 0u &&
@@ -670,6 +656,34 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                 if (too_far || mask == 0u || (g_comp_autoadd_cfg & mask) == 0u) manual_push = 1;
             }
         }
+
+        /* Manual discovery needs the raw advert even without a contact slot. */
+        if (!manual_push) {
+            u8 err = mc_companion_upsert_advert(node, pkt);
+            if (err) {
+                if (err != ERR_CODE_TABLE_FULL || !out_push_frame) return 0u;
+                out_push_frame[0] = COMP_FRAME_OUT;
+                out_push_frame[1] = 1u;
+                out_push_frame[2] = 0u;
+                out_push_frame[3] = PUSH_CODE_CONTACTS_FULL;
+                return 4u;
+            }
+        }
+
+        /* A rejected auto-add must not evict an accepted route. */
+        u32 valid = 0;
+        cmp_path_bytes(pkt->path_len, &valid);
+        if (valid) {
+            cmp_adv_path_save(pkt->payload, pkt->path_len, node->rtc_sec, pkt->path);
+        }
+
+        Packet canon = *pkt;
+        canon.header = (u8)((MC_PT_ADVERT << 2) | MC_ROUTE_FLOOD);
+        canon.tc0 = 0u;
+        canon.tc1 = 0u;
+        u8 raw_adv[256];
+        i32 rlen = mc_packet_encode(&canon, raw_adv);
+        if (rlen > 0) cmp_blob_put(pkt->payload, raw_adv, (u32)rlen);
 
         if (manual_push) {
             if (!out_push_frame) return 0u;
@@ -706,7 +720,6 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             return 151u;
         }
 
-        mc_companion_upsert_advert(node, pkt);
         if (!out_push_frame) return 0u;
         out_push_frame[0] = COMP_FRAME_OUT;
         out_push_frame[1] = 33u;
@@ -906,12 +919,12 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
     return 0u;
 }
 
-void mc_companion_upsert_advert(NodeState *node, const Packet *pkt) {
+u8 mc_companion_upsert_advert(NodeState *node, const Packet *pkt) {
     u32 plen = pkt->payload_len;
-    if (plen < 101u) return;
+    if (plen < 101u) return ERR_CODE_ILLEGAL_ARG;
     const u8 *pay = pkt->payload;
     /* Upstream PR #3946: ignore adverts with ADV_TYPE_NONE (0) */
-    if ((pay[100] & 0x0Fu) == MC_ADV_TYPE_NONE) return;
+    if ((pay[100] & 0x0Fu) == MC_ADV_TYPE_NONE) return ERR_CODE_ILLEGAL_ARG;
 
     u32 cnt = g_comp_contact_cnt;
     if (cnt > COMP_MAX_CONTACTS) cnt = COMP_MAX_CONTACTS;
@@ -924,9 +937,9 @@ void mc_companion_upsert_advert(NodeState *node, const Packet *pkt) {
     }
     /* Replay guard: an existing contact only accepts newer signed adverts */
     u32 adv_ts = mc_rd_le32(pay + 32u);
-    if (slot && adv_ts <= slot->last_advert_ts) return;
+    if (slot && adv_ts <= slot->last_advert_ts) return 0u;
     if (!slot) {
-        if (cnt >= COMP_MAX_CONTACTS) return;
+        if (cnt >= COMP_MAX_CONTACTS) return ERR_CODE_TABLE_FULL;
         slot = &g_comp_contacts[cnt];
         g_comp_contact_cnt = cnt + 1u;
         memset(slot, 0, sizeof(*slot));
@@ -944,20 +957,21 @@ void mc_companion_upsert_advert(NodeState *node, const Packet *pkt) {
 
     u32 off = 101u;
     if (flags & MC_ADV_LATLON_MASK) {
-        if (off + 8u > plen) return;
+        if (off + 8u > plen) return 0u;
         slot->out_lat = (i32)mc_rd_le32(pay + off);
         slot->out_lon = (i32)mc_rd_le32(pay + off + 4u);
         off += 8u;
     }
     if (flags & MC_ADV_FEAT1_MASK) off += 2u;
     if (flags & MC_ADV_FEAT2_MASK) off += 2u;
-    if (!(flags & MC_ADV_NAME_MASK) || off >= plen) return;
+    if (!(flags & MC_ADV_NAME_MASK) || off >= plen) return 0u;
 
     u32 nlen = 0;
     while (off < plen && nlen < 31u && pay[off] != 0u) {
         slot->name[nlen++] = pay[off++];
     }
     slot->name[nlen] = 0u;
+    return 0u;
 }
 
 /* ============================================================================
