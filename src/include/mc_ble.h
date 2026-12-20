@@ -77,7 +77,7 @@ typedef struct {
 } BleHost;
 
 _Static_assert(sizeof(BleHost) == BLE_HOST_SIZE,                     "BleHost size");
-_Static_assert(sizeof(((BleHost *)0)->rx_buf) >= COMP_MAX_FRAME_SIZE, "NUS RX frame capacity");
+_Static_assert(sizeof(((BleHost *)0)->rx_buf) >= MC_COMP_FRAME_IN_MAX, "NUS RX frame capacity");
 _Static_assert(offsetof(BleHost, prng_state)       == BLE_HOST_OFF_PRNG,       "BLE_HOST_OFF_PRNG");
 _Static_assert(offsetof(BleHost, smp_stage)        == BLE_HOST_OFF_SMP_STAGE,  "BLE_HOST_OFF_SMP_STAGE");
 _Static_assert(offsetof(BleHost, smp_round)        == BLE_HOST_OFF_SMP_ROUND,  "BLE_HOST_OFF_SMP_ROUND");

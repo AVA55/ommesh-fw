@@ -148,7 +148,7 @@ static void comp_feed_serial(const u8 *data, u32 len) {
         } else if (g_frm_state == 2) {
             g_frm_in[2] = b;
             g_frm_need |= ((u32)b << 8);
-            if (g_frm_need == 0 || g_frm_need > COMP_MAX_FRAME_SIZE) {
+            if (g_frm_need == 0 || g_frm_need > 180u /* companion tracked send wrapper */) {
                 /* Emit RESP_ERR(ERR_ILLEGAL_ARG) on malformed frame length?
                  * Mirror real firmware: reset framing state silently. */
                 g_frm_state = 0;

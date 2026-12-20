@@ -2223,15 +2223,17 @@ static void test_14_mcrs_v2_v3_and_powersaving(void) {
         CHECK(foff < mlen, "t14_mcep_feat_hdr");
         u32 fcnt = t_out[foff];
         CHECK(foff + 1u + fcnt * 2u == mlen, "t14_mcep_feat_len");
-        u8 ps_v = 0u, pd_v = 0u;
+        u8 ps_v = 0u, pd_v = 0u, tq_v = 0u;
         for (u32 fi = 0u; fi < fcnt; fi++) {
             u8 fid = t_out[foff + 1u + fi * 2u];
             u8 fver = t_out[foff + 2u + fi * 2u];
             if (fid == MCEP_FEAT_POWERSAVE) ps_v = fver;
             if (fid == MCEP_FEAT_PEER_DATA) pd_v = fver;
+            if (fid == MCEP_FEAT_TX_QUEUE) tq_v = fver;
         }
         CHECK_EQ(ps_v, 1u, "t14_feat_powersave");
         CHECK_EQ(pd_v, 1u, "t14_feat_peer_data");
+        CHECK_EQ(tq_v, 1u, "t14_feat_tx_queue");
     }
 
     /* 3. Duplicate TXT_TYPE_PEER_DATA suppresses PUSH_MCRS [0xE0,0x03], still sends 6B ACK */

@@ -503,6 +503,8 @@
 .equ MCEP_SUB_ACL_PAGE,             0x04
 .equ MCEP_SUB_SCREEN,               0x05
 .equ MCEP_SUB_ALERT_FOCUS,          0x07
+.equ MCEP_SUB_TX_QUEUE,             0x09
+.equ MCEP_SUB_TX_QUEUE_SEND,        0x0A
 .equ MCEP_MAX_PEER_DATA_LEN,        150
 .equ MC_TXT_TYPE_PEER_DATA,         0x38
 
@@ -529,7 +531,8 @@
 .equ MCEP_FEAT_ALERT_EXT_LED,       0x14
 .equ MCEP_FEAT_ALERT_FOCUS,         0x15
 .equ MCEP_FEAT_ALERT_REMINDER,      0x16
-.equ MCEP_FEAT_MAX,                 0x16
+.equ MCEP_FEAT_TX_QUEUE,            0x17
+.equ MCEP_FEAT_MAX,                 0x17
 
 /* --- OTA Protocol (crates/meshcore/src/ota.rs) --- */
 .equ OTA_SECTOR_SIZE,               4096
@@ -642,6 +645,7 @@
 .equ COMP_FLOOD_GUARD_WINDOW_MS,    20000
 .equ COMP_SHORT_ROUTE_GUARD_MS,     180000
 .equ COMP_MAX_FRAME_SIZE,           176
+.equ MC_COMP_FRAME_IN_MAX,          180
 .equ RPTR_MAX_TRACE_HOPS,           63
 .equ RPTR_MAX_FLOOD_HOPS,           63
 .equ RPTR_SEEN_MIN,                 160

@@ -181,7 +181,25 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
         if (offset != staged)
             return att_write_err(rsp, rsp_cap, op, handle, (u8)ATT_ERR_INVALID_OFFSET);
         u32 n = req_len - 5u;
-        if (!n || offset + n > (u32)COMP_MAX_FRAME_SIZE)
+        u32 rx_limit = (u32)COMP_MAX_FRAME_SIZE;
+        {
+            u8 h0 = 0u, h1 = 0u;
+            u32 have = 0u;
+            if (offset == 0u) {
+                if (n >= 1u) h0 = req[5];
+                if (n >= 2u) h1 = req[6];
+                have = n;
+            } else {
+                if (staged >= 1u) h0 = h->rx_buf[0];
+                if (staged >= 2u) h1 = h->rx_buf[1];
+                else if (staged == 1u && n >= 1u) h1 = req[5];
+                have = staged + n;
+            }
+            if (have >= 2u && h0 == MCEP_OPCODE && h1 == MCEP_SUB_TX_QUEUE_SEND) {
+                rx_limit = (u32)MC_COMP_FRAME_IN_MAX;
+            }
+        }
+        if (!n || offset + n > rx_limit)
             return att_write_err(rsp, rsp_cap, op, handle, (u8)ATT_ERR_INVALID_LEN);
         memcpy(h->rx_buf + offset, req + 5u, n);
         h->prepared_len = offset + n;
@@ -359,7 +377,9 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
             h->prepared_len = 0u;
             if (!h->authenticated) {
                 werr = h->keyed ? (u8)ATT_ERR_INSUFF_ENC : (u8)ATT_ERR_INSUFF_AUTH;
-            } else if (vlen > (u32)COMP_MAX_FRAME_SIZE) {
+            } else if (vlen > (u32)COMP_MAX_FRAME_SIZE &&
+                       (vlen > sizeof(h->rx_buf) || vlen > MC_COMP_FRAME_IN_MAX ||
+                        req[3] != MCEP_OPCODE || req[4] != MCEP_SUB_TX_QUEUE_SEND)) {
                 werr = (u8)ATT_ERR_INVALID_LEN;
             } else {
                 h->rx_len = vlen;

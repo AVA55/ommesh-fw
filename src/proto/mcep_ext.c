@@ -7,6 +7,8 @@
 #include "mc_core.h"
 #include "mc_board.h"
 #include "mc_alerts.h"
+extern u32 mc_companion_handle_frame(NodeState *, const u8 *, u32, u8 *, u32) __attribute__((weak));
+extern u32 mc_ack_table_match_ex(void *, u32, u32 *, u8 *) __attribute__((weak));
 
 #define MCEP_ERR_UNSUPPORTED    1u
 #define MCEP_ERR_NOT_FOUND      2u
@@ -257,6 +259,9 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
     n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_POWERSAVE, 1u);
     if (wire_role == MCEP_ROLE_COMPANION) {
         n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_PEER_DATA, 1u);
+#ifndef ROLE_REPEATER
+        n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_TX_QUEUE, 1u);
+#endif
 #ifdef MC_ALERT_FEATURE
         u8 alert_wb = mc_alert_wire_board();
         if (wire_board == alert_wb) {
@@ -334,6 +339,73 @@ u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 o
         out[10u + vlen] = (u8)fcnt;
         return base + fcnt * 2u;
     }
+
+    /* --- 0x70 0x09/0x0A TX queue status & tracked text admission --- */
+#if !defined(ROLE_REPEATER)
+    /* The older four-byte mailbox probe also used 0x09. Only the complete
+     * eight-byte status request belongs to this extension. */
+    if (sub == MCEP_SUB_TX_QUEUE && in_len == 8u && node && node->role == MC_ADV_TYPE_CHAT) {
+        McCompTxQueue *txq = (McCompTxQueue *)mc_weak_ptr((void *)&g_comp_txq);
+        if (!txq || in[2] != 1u || in[3] != 0u ||
+            mc_rd_le32(in + 4u) == 0u) {
+            out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG; return 2u;
+        }
+        if (out_cap < 9u) return 0u;
+        memcpy(out, in, 8u);
+        out[8] = mc_comp_txq_status(txq, mc_rd_le32(in + 4u));
+        return 9u;
+    }
+    if (sub == MCEP_SUB_TX_QUEUE_SEND && node && node->role == MC_ADV_TYPE_CHAT) {
+        McCompTxQueue *txq = (McCompTxQueue *)mc_weak_ptr((void *)&g_comp_txq);
+        Packet *txp = (Packet *)mc_weak_ptr((void *)&g_comp_tx_pkt);
+        u32 (*handle_fn)(NodeState *, const u8 *, u32, u8 *, u32) =
+            (u32 (*)(NodeState *, const u8 *, u32, u8 *, u32))
+            mc_weak_ptr((void *)mc_companion_handle_frame);
+        /* Both CMD_SEND_TXT_MSG and CMD_SEND_CHANNEL_TXT_MSG put txt_type at byte +1 (in[7]). */
+        if (!txq || !txp || !handle_fn || in_len < 8u || in_len > MC_COMP_FRAME_IN_MAX ||
+            (in[6] != CMD_SEND_CHANNEL_TXT_MSG && in[6] != CMD_SEND_TXT_MSG) || in[7] != 0u) {
+            goto queue_bad;
+        }
+        u32 token = mc_rd_le32(in + 2u);
+        if (!token || mc_comp_txq_status(txq, token) != MC_COMP_TX_UNKNOWN) goto queue_bad;
+        /* Drain any previously staged frame before staging this tracked send. */
+        if ((node->flags & NODE_FLAG_TX_PENDING) != 0u) {
+            if (!mc_comp_txq_capture_pending(txq, node, txp)) {
+                out[0] = RESP_CODE_ERR; out[1] = ERR_CODE_TABLE_FULL; return 2u;
+            }
+        }
+        u8 frame[COMP_MAX_FRAME_SIZE + 3u], resp[16u];
+        u32 len = in_len - 6u;
+        frame[0] = COMP_FRAME_IN;
+        mc_wr_le16(frame + 1u, (u16)len);
+        memcpy(frame + 3u, in + 6u, len);
+        /* Do not enqueue if this caller cannot receive a response. */
+        if (out_cap < 10u) return 0u;
+        u32 n = handle_fn(node, frame, len + 3u, resp, sizeof(resp));
+        if (n < 4u) goto queue_bad;
+        if ((node->flags & NODE_FLAG_TX_PENDING) != 0u) {
+            u32 staged_ack = txq->staged_ack;
+            txq->staged_kind = MC_COMP_TX_KIND_TEXT;
+            txq->staged_token = token;
+            if (!mc_comp_txq_capture_pending(txq, node, txp)) {
+                if (staged_ack) {
+                    u32 (*match_fn)(void *, u32, u32 *, u8 *) =
+                        (u32 (*)(void *, u32, u32 *, u8 *))mc_weak_ptr((void *)mc_ack_table_match_ex);
+                    if (match_fn) (void)match_fn(0, staged_ack, 0, 0);
+                }
+                out[0] = RESP_CODE_ERR; out[1] = ERR_CODE_TABLE_FULL; return 2u;
+            }
+        }
+        if (resp[3] == RESP_CODE_SENT && n == 13u) {
+            /* The tracked client starts this ACK budget at actual TX. */
+            mc_wr_le32(resp + 9u, mc_radio_est_timeout_ms(&node->radio, txp));
+        }
+        memcpy(out, resp + 3u, n - 3u);
+        return n - 3u;
+queue_bad:
+        out[0] = RESP_CODE_ERR; out[1] = MCEP_ERR_ILLEGAL_ARG; return 2u;
+    }
+#endif
 
     /* --- 0x70 0x01 SUB_SEND_PEER_DATA --- */
     if (sub == MCEP_SUB_SEND_PEER_DATA) {

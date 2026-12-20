@@ -1497,6 +1497,7 @@ static void test_sec16_companion_cli(void) {
     expect_pfx("comp: mcep", t_resp, n, "> MCEP v4");
     n = comp_cmd("mcep features");
     expect_has("comp: mcep features", t_resp, n, "peer_data:1");
+    expect_has("comp: mcep tx_queue feature", t_resp, n, "tx_queue:1");
     n = comp_cmd("sensor scan");
     expect_cond("comp: sensor scan (not bare OK)", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "scan reply");
     n = comp_cmd("log");
@@ -3559,6 +3560,105 @@ static void test_sec21_issues_25_30(void) {
     mc_comp_txq_poll(g_comp_txq, t_node_c, wrap_at + 60400u, t_duty, &ops21, g_comp_tx_pkt);
     expect_cond("queue: channel text expired at 60000 ms without TX",
                 g_t19_tx_calls == 0u, "chtxt_expire_60s");
+
+    /* MCEP v4 tracked TX queue (0x70 0x0A / 0x70 0x09): 7 tracked DMs wait past 8.4 s,
+     * ACK bypasses them, FIFO drains to SENT, duplicates rejected, 60 s expiry across wrap,
+     * and back-to-back tracked sends drain any prior NODE_FLAG_TX_PENDING cleanly. */
+    mc_comp_txq_init(g_comp_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    g_t19_cad_busy_left = 10000u;
+    g_t21_tx_cap_cnt = 0u;
+    g_t19_tx_calls = 0u;
+    u8 tracked[144] = { MCEP_OPCODE, MCEP_SUB_TX_QUEUE_SEND };
+    u8 pollq[8] = { MCEP_OPCODE, MCEP_SUB_TX_QUEUE, 1u, 0u };
+    memcpy(tracked + 6u, dm, 15u);
+    u32 tok_ok = 1u;
+    for (u32 qi = 0u; qi < 7u; qi++) {
+        wr_le32(t_node_c + NODE_OFF_UPTIME_MS, 2000u + qi);
+        wr_le32(tracked + 2u, 100u + qi);
+        wr_le32(tracked + 9u, 1760000710u + qi);
+        u32 tlen = 2u + qi * 16u;
+        memset(tracked + 19u, (int)('0' + qi), tlen);
+        n = t20_comp_cmd(tracked, 19u + tlen, frame_out, sizeof(frame_out));
+        if (n != 13u || frame_out[3] != RESP_CODE_SENT) tok_ok = 0u;
+        mc_comp_txq_poll(g_comp_txq, t_node_c, 2000u + qi, t_duty, &ops21, g_comp_tx_pkt);
+    }
+    wr_le32(tracked + 2u, 199u);
+    n = t20_comp_cmd(tracked, 21u, frame_out, sizeof(frame_out));
+    expect_cond("mcep txq: 7 tracked DMs accepted, 8th returns TABLE_FULL",
+                tok_ok && n == 5u && frame_out[3] == RESP_CODE_ERR && frame_out[4] == ERR_CODE_TABLE_FULL,
+                "tracked_qfull7");
+    for (u32 tm = 2040u; tm < 10400u; tm += 40u)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, tm, t_duty, &ops21, g_comp_tx_pkt);
+    u32 all_wait = 1u;
+    for (u32 qi = 0u; qi < 7u; qi++) {
+        wr_le32(pollq + 4u, 100u + qi);
+        n = t20_comp_cmd(pollq, 8u, frame_out, sizeof(frame_out));
+        if (n != 12u || frame_out[11] != 1u) all_wait = 0u;
+    }
+    expect_cond("mcep txq: all 7 tracked DMs WAITING beyond 8.4 s with 0 TX",
+                all_wait && g_t19_tx_calls == 0u, "tracked_wait_84s");
+    expect_cond("mcep txq: ACK fits while 7 tracked DMs wait",
+                mc_comp_txq_push_ack(g_comp_txq, urgent_ack, 10400u, 0u, 1u) == 1u, "tracked_ack_slot");
+    g_t19_cad_busy_left = 0u;
+    mc_comp_txq_poll(g_comp_txq, t_node_c, 10400u, t_duty, &ops21, g_comp_tx_pkt);
+    expect_cond("mcep txq: ACK sent before delayed tracked DMs",
+                g_t19_tx_calls == 1u, "tracked_ack_first");
+    for (u32 tm = 10410u; tm <= 10800u; tm += 20u)
+        mc_comp_txq_poll(g_comp_txq, t_node_c, tm, t_duty, &ops21, g_comp_tx_pkt);
+    u32 all_sent = 1u;
+    for (u32 qi = 0u; qi < 7u; qi++) {
+        wr_le32(pollq + 4u, 100u + qi);
+        n = t20_comp_cmd(pollq, 8u, frame_out, sizeof(frame_out));
+        if (n != 12u || frame_out[11] != 2u) all_sent = 0u;
+    }
+    u32 tfifo = (g_t21_tx_cap_cnt == 8u);
+    for (u32 qi = 2u; qi < 8u; qi++)
+        if (g_t21_tx_cap_lens[qi - 1u] >= g_t21_tx_cap_lens[qi]) tfifo = 0u;
+    expect_cond("mcep txq: all 7 tracked DMs SENT in FIFO order",
+                all_sent && g_t19_tx_calls == 8u && tfifo, "tracked_sent_fifo");
+
+    /* Duplicate token rejection, uptime wrap 60s expiry, and pending-stage drain */
+    mc_comp_txq_init(g_comp_txq);
+    memset(t_duty, 0, sizeof(t_duty));
+    g_t19_cad_busy_left = 10000u;
+    g_t19_tx_calls = 0u;
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, wrap_at);
+    /* Stage an uncaptured legacy DM first, then send a tracked DM without polling in between */
+    wr_le32(dm + 3u, 1760000750u);
+    memcpy(dm + 13u, "Hi", 2u);
+    n = t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
+    expect_cond("mcep txq: legacy DM staged before tracked send",
+                n == 13u && frame_out[3] == RESP_CODE_SENT, "staged_pre");
+    wr_le32(tracked + 2u, 210u);
+    wr_le32(tracked + 9u, 1760000751u);
+    n = t20_comp_cmd(tracked, 21u, frame_out, sizeof(frame_out));
+    expect_cond("mcep txq: tracked send drains prior NODE_FLAG_TX_PENDING cleanly",
+                n == 13u && frame_out[3] == RESP_CODE_SENT, "drain_staged");
+    /* Clean reset for wrap expiry test */
+    mc_comp_txq_init(g_comp_txq);
+    g_t19_tx_calls = 0u;
+    wr_le32(t_node_c + NODE_OFF_UPTIME_MS, wrap_at);
+    wr_le32(tracked + 2u, 211u);
+    wr_le32(tracked + 9u, 1760000752u);
+    n = t20_comp_cmd(tracked, 21u, frame_out, sizeof(frame_out));
+    u32 tracked_ack = (n == 13u && frame_out[3] == RESP_CODE_SENT) ? rd_le32(frame_out + 5u) : 0u;
+    n = t20_comp_cmd(tracked, 21u, frame_out, sizeof(frame_out));
+    expect_cond("mcep txq: duplicate token rejected",
+                tracked_ack != 0u && n == 5u && frame_out[3] == RESP_CODE_ERR, "token_dup");
+    extern u32 mc_comp_txq_tracked_ack_pending(const void *, u32);
+    expect_cond("mcep txq: premature ACK suppressed while WAITING",
+                mc_comp_txq_tracked_ack_pending(g_comp_txq, tracked_ack) == 1u, "ack_suppressed");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, wrap_at, t_duty, &ops21, g_comp_tx_pkt);
+    mc_comp_txq_poll(g_comp_txq, t_node_c, wrap_at + 59999u, t_duty, &ops21, g_comp_tx_pkt);
+    wr_le32(pollq + 4u, 211u);
+    n = t20_comp_cmd(pollq, 8u, frame_out, sizeof(frame_out));
+    expect_cond("mcep txq: WAITING at 59999 ms across wrap", n == 12u && frame_out[11] == 1u, "wrap_wait");
+    mc_comp_txq_poll(g_comp_txq, t_node_c, wrap_at + 60000u, t_duty, &ops21, g_comp_tx_pkt);
+    n = t20_comp_cmd(pollq, 8u, frame_out, sizeof(frame_out));
+    expect_cond("mcep txq: EXPIRED at 60000 ms without TX",
+                n == 12u && frame_out[11] == 3u && g_t19_tx_calls == 0u &&
+                mc_comp_txq_tracked_ack_pending(g_comp_txq, tracked_ack) == 0u, "wrap_expiry");
     memcpy(dm + 13u, "Hi", 2u);
 
     /* LBT/CAD busy timeout: defer {120,240,360} ms during 4 s window, then force TX

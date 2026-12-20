@@ -541,12 +541,15 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
     if (in_len < 4u || out_cap < 4u) return 0u;
     if (in_frame[0] != COMP_FRAME_IN) return 0u;
     u32 plen = mc_rd_le16(in_frame + 1u);
-    if (plen == 0u || plen > COMP_MAX_FRAME_SIZE || plen + 3u > in_len) return 0u;
+    if (plen == 0u || plen > MC_COMP_FRAME_IN_MAX || plen + 3u > in_len) return 0u;
 
     const u8 *in = in_frame + 3u;
+    if (plen > COMP_MAX_FRAME_SIZE &&
+        (in[0] != MCEP_OPCODE || in[1] != MCEP_SUB_TX_QUEUE_SEND)) return 0u;
     mc_companion_init_channels();
-    g_comp_txq.staged_ack  = 0u;
-    g_comp_txq.staged_kind = MC_COMP_TX_KIND_NORMAL;
+    g_comp_txq.staged_ack   = 0u;
+    g_comp_txq.staged_kind  = MC_COMP_TX_KIND_NORMAL;
+    g_comp_txq.staged_token = 0u;
 
     CompWriter w = { out_frame + 3u, 0u, out_cap - 3u };
     u8 cmd = in[0];
