@@ -52,6 +52,22 @@ const AppPlatEnv g_app_plat = {
 
 u32 g_app_ble_active;
 void hal_ble_poll(u32 ms) { (void)ms; }
+/* Linking the command dispatcher also pulls in reset/restart callbacks.
+ * A background clock checkpoint must never interrupt the active BLE link. */
+#if defined(ARCH_XTENSA)
+void hal_ble_stop(void) { CHECK(0, "clock stopped BLE"); }
+void app_plat_ble_pre_start(void) { CHECK(0, "clock restarted BLE"); }
+u32 hal_ble_start(const u8 *name, u32 pin, const u8 *data, u32 len, u32 ota_mode) {
+    (void)name; (void)pin; (void)data; (void)len; (void)ota_mode;
+    CHECK(0, "clock started BLE");
+    return 0u;
+}
+void app_rt_strlcpy(u8 *dst, const char *src, u32 cap) {
+    (void)dst; (void)src; (void)cap;
+    CHECK(0, "unexpected UI operation");
+}
+void app_rt_serial_log_cb(const u8 *buf, u32 len) { (void)buf; (void)len; }
+#endif
 void hal_wdt_feed(void) {}
 u32 hal_ble_is_connected(void) { return connected; }
 u32 mc_radio_is_receiving(u32 ms) { (void)ms; return rx; }
