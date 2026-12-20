@@ -77,44 +77,39 @@ u32 mc_gps_periodic_tick(u32 now_ms, u32 has_valid_fix, u32 time_synced) {
     }
 
     if (cfg->hw_on) {
-        if (has_valid_fix) {
+        if (has_valid_fix && (flags & GPS_FLAG_FIRST_FIX_DONE) == 0u) {
+            /* The initial search can take longer than a normal acquisition.
+             * Allow time to settle and obtain UTC even after a late first fix.
+             * Subsequent fix losses must not restart this deadline. */
             flags |= GPS_FLAG_FIRST_FIX_DONE;
             cfg->flags = flags;
-            if (cfg->fix_at_ms == 0u) {
-                cfg->fix_at_ms = now_ms;
-                return 1u;
-            }
-            if ((now_ms - cfg->fix_at_ms) < GPS_SETTLE_MS) {
-                return 1u;
-            }
-            /* #3845: hold window open until time sync completes */
-            if ((flags & GPS_FLAG_SYNC_NEEDED) != 0u && !time_synced) {
-                return 1u;
-            }
-            cfg->flags        = (u8)(flags & ~(GPS_FLAG_ONCE_ACTIVE | GPS_FLAG_SYNC_NEEDED));
-            cfg->hw_on        = 0u;
-            cfg->fix_at_ms    = 0u;
             cfg->win_start_ms = now_ms;
-            return 0u;
         }
 
-        cfg->fix_at_ms = 0u;
-        u32 limit_ms;
+        u32 limit_ms = GPS_PERIODIC_ACQ_TIMEOUT_MS;
         if ((flags & GPS_FLAG_FIRST_FIX_DONE) == 0u) {
             u32 ff_s = (flags & GPS_FLAG_FIRSTFIX_SET) ? cfg->firstfix_s : GPS_FIRST_FIX_DEFAULT_S;
-            if (ff_s == 0u) {
-                return 1u; /* explicit 0 = no limit */
-            }
+            if (ff_s == 0u) return 1u; /* explicit 0 = unlimited first search */
             limit_ms = ff_s * 1000u;
-        } else {
-            limit_ms = GPS_PERIODIC_ACQ_TIMEOUT_MS;
         }
 
-        if ((now_ms - cfg->win_start_ms) < limit_ms) {
-            return 1u;
+        if (!has_valid_fix) {
+            cfg->fix_at_ms = 0u;
+        } else if (cfg->fix_at_ms == 0u) {
+            cfg->fix_at_ms = now_ms;
+        } else if ((now_ms - cfg->fix_at_ms) >= GPS_SETTLE_MS &&
+                   ((flags & GPS_FLAG_SYNC_NEEDED) == 0u || time_synced)) {
+            flags &= (u8)~GPS_FLAG_SYNC_NEEDED;
+            limit_ms = 0u; /* settled with all requested data */
         }
+
+        /* A position without usable UTC must not leave the receiver powered
+         * indefinitely. Periodic mode can retry sync at the next wake. */
+        if ((now_ms - cfg->win_start_ms) < limit_ms) return 1u;
+        if (!cfg->enabled) flags &= (u8)~GPS_FLAG_SYNC_NEEDED;
         cfg->flags        = (u8)(flags & ~GPS_FLAG_ONCE_ACTIVE);
         cfg->hw_on        = 0u;
+        cfg->fix_at_ms    = 0u;
         cfg->win_start_ms = now_ms;
         return 0u;
     }
@@ -169,7 +164,7 @@ u32 mc_v119_gps_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 r
     if (mc_str_eq(cmd, cmd_len, "gps off")) {
         cfg->enabled = 0u;
         cfg->hw_on   = 0u;
-        cfg->flags  &= (u8)~GPS_FLAG_ONCE_ACTIVE;
+        cfg->flags  &= (u8)~(GPS_FLAG_ONCE_ACTIVE | GPS_FLAG_SYNC_NEEDED);
         {
             u8 *ce = (u8 *)mc_weak_ptr(&g_comp_gps_en);
             u8 *gv = (u8 *)mc_weak_ptr(&g_ui_gps_valid);
