@@ -203,18 +203,19 @@ static u32 handle_sreq_common(NodeState *node, const u8 *in, u32 plen,
     return wrap_frame(out_frame, w->pos);
 }
 
-static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
-                          u8 *out_frame, CompWriter *w) {
-    cmp_put8(w, RESP_CODE_CLI_REPLY);
-    if (plen < 2u) { put_cstr(w, "OK"); return wrap_frame(out_frame, w->pos); }
+u32 mc_companion_exec_cli(NodeState *node, const u8 *cmd, u32 cmd_len,
+                          u8 *out_reply, u32 out_cap, u32 is_remote) {
+    if (!out_reply || out_cap == 0u) return 0u;
+    CompWriter cw = { out_reply, 0u, out_cap };
+    CompWriter *w = &cw;
 
-    const u8 *s = in + 1u;
-    u32 n = plen - 1u;
+    const u8 *s = cmd;
+    u32 n = cmd_len;
     while (n > 0u && *s == ' ') { s++; n--; }
     while (n > 0u && (s[n - 1u] == 0u || s[n - 1u] == '\r' || s[n - 1u] == '\n' || s[n - 1u] == ' ')) {
         n--;
     }
-    if (n == 0u) { put_cstr(w, "OK"); return wrap_frame(out_frame, w->pos); }
+    if (n == 0u) { put_cstr(w, "OK"); return w->pos; }
 
     /* Companion CLI prefix protocol: if len > 4 && cmd[2] == '|', echo cmd[0..3] & strip */
     if (n > 4u && s[2] == '|') {
@@ -224,8 +225,11 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         s += 3u;
         n -= 3u;
         while (n > 0u && *s == ' ') { s++; n--; }
-        if (n == 0u) { put_cstr(w, "OK"); return wrap_frame(out_frame, w->pos); }
+        if (n == 0u) { put_cstr(w, "OK"); return w->pos; }
     }
+
+    u8 prev_non_serial = g_comp_cli_non_serial;
+    if (is_remote != 0u) g_comp_cli_non_serial = 1u;
 
     u32 pfx;
     u32 r;
@@ -255,7 +259,7 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
         u32 len = n - pfx;
         if (!mc_cli_is_valid_name(name, len)) {
             put_cstr(w, "Error, bad chars");
-            return wrap_frame(out_frame, w->pos);
+            goto cli_done;
         }
         if (len > 31u) len = 31u;
         if (memcmp(node->node_name, name, len) != 0 || node->node_name[len] != 0u) {
@@ -265,7 +269,7 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
             g_cli_prefs.prefs_dirty = 1u;
         }
         put_cstr(w, "OK");
-        return wrap_frame(out_frame, w->pos);
+        goto cli_done;
     } else if (mc_str_eq(s, n, "prefs save")) {
         PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
         u32 ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
@@ -510,8 +514,8 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
                          mc_str_starts(s, n, "gps interval ") != 0u ||
                          mc_str_eq(s, n, "gps setloc");
         if (is_mut_set || is_mut_gps) {
-            const u8 *rb = w->buf + 1u;
-            u32 rl = (w->pos > 1u) ? (w->pos - 1u) : 0u;
+            const u8 *rb = w->buf;
+            u32 rl = w->pos;
             if (rl >= 3u && rb[2] == '|') { rb += 3u; rl -= 3u; }
             u32 ok_reply = (rl > 0u &&
                 !mc_str_starts(rb, rl, "Err") && !mc_str_starts(rb, rl, "err") &&
@@ -528,6 +532,18 @@ static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
             }
         }
     }
+cli_done:
+    g_comp_cli_non_serial = prev_non_serial;
+    return w->pos;
+}
+
+static u32 handle_cli_cmd(NodeState *node, const u8 *in, u32 plen,
+                          u8 *out_frame, CompWriter *w) {
+    cmp_put8(w, RESP_CODE_CLI_REPLY);
+    if (plen < 2u) { put_cstr(w, "OK"); return wrap_frame(out_frame, w->pos); }
+    u32 rlen = mc_companion_exec_cli(node, in + 1u, plen - 1u,
+                                     w->buf + w->pos, w->cap - w->pos, 0u);
+    w->pos += rlen;
     return wrap_frame(out_frame, w->pos);
 }
 

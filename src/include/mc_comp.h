@@ -296,6 +296,8 @@ void cmp_touch_contact(CompContact *c, u32 rtc_sec);
 i32  cmp_lookup_peer_slot(const NodeState *node, const u8 *pfx, u32 pfx_len,
                           u8 *out_pub32, u8 *out_name32, CompContact **out_slot);
 u32  cmp_route_to_contact(NodeState *node, Packet *pkt, const CompContact *slot);
+u32  mc_companion_exec_cli(NodeState *node, const u8 *cmd, u32 cmd_len,
+                           u8 *out_reply, u32 out_cap, u32 is_remote);
 void cmp_clear_pending_reqs(void);
 void cmp_conn_upsert(const u8 *pub32, u32 ts);
 void cmp_adv_path_save(const u8 *pub7, u8 path_len, u32 ts, const u8 *path);

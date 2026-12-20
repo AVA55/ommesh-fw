@@ -1031,9 +1031,18 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
         }
 
         if (g_ack_pkt.payload_len != 0u) {
-            if (mc_comp_txq_push_ack(&g_comp_txq, &g_ack_pkt, now_ms,
-                                     g_comp_ack_delay_ms, g_comp_multi_acks) != 0u &&
-                g_comp_ack_delay_ms == 0u) {
+            if ((g_node_state.flags & (NODE_FLAG_REBOOT | NODE_FLAG_POWEROFF)) != 0u) {
+                /* Flush remote CLI reply before the main loop executes reboot/poweroff. */
+                if (!app_plat_is_sim() && g_comp_ack_delay_ms != 0u) {
+                    u32 d = g_comp_ack_delay_ms;
+                    if (d > MC_CLI_REPLY_DELAY_MS) d = MC_CLI_REPLY_DELAY_MS;
+                    hal_delay_ms(d);
+                }
+                comp_tx_packet(&g_ack_pkt);
+                g_ack_pkt.payload_len = 0u;
+            } else if (mc_comp_txq_push_ack(&g_comp_txq, &g_ack_pkt, now_ms,
+                                            g_comp_ack_delay_ms, g_comp_multi_acks) != 0u &&
+                       g_comp_ack_delay_ms == 0u) {
                 comp_flush_pending_tx();
             }
         }

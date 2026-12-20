@@ -5342,6 +5342,157 @@ static void test_26_contact_capacity(void) {
     t_pass("companion_contact_capacity");
 }
 
+static void add_comp_contact(u8 *node, const u8 *peer, u8 flags, u8 out_plen, const u8 *out_path) {
+    u8 cmd[148];
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = CMD_ADD_UPDATE_CONTACT;
+    memcpy(cmd + 1u, peer + NODE_OFF_PUB_KEY, 32u);
+    cmd[33] = MC_ADV_TYPE_CHAT;
+    cmd[34] = flags;
+    cmd[35] = out_plen;
+    if (out_path && out_plen != OUT_PATH_UNKNOWN) {
+        u32 valid = 0u;
+        u32 pbytes = cmp_path_bytes(out_plen, &valid);
+        if (valid && pbytes <= 64u) memcpy(cmd + 36u, out_path, pbytes);
+    }
+    memcpy(cmd + 100u, peer + NODE_OFF_NAME, 31u);
+    CHECK_EQ(send_cmd(node, cmd, sizeof(cmd)), 4u, "rcli_add_contact_len");
+    CHECK_EQ(t_out[3], RESP_CODE_OK, "rcli_add_contact_ok");
+}
+
+static void send_cli_txt(u8 *sender, const u8 *peer_pub, const char *text) {
+    u8 cmd[180];
+    u32 tlen = (u32)strlen(text);
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = CMD_SEND_TXT_MSG;
+    cmd[1] = MC_TXT_TYPE_CLI_COMMAND;
+    cmd[2] = 0u;
+    memcpy(cmd + 7u, peer_pub, 6u);
+    memcpy(cmd + 13u, text, tlen);
+    u32 n = send_cmd(sender, cmd, 13u + tlen);
+    CHECK_EQ(n, 13u, "rcli_send_len");
+    CHECK_EQ(t_out[3], RESP_CODE_SENT, "rcli_send_resp");
+    memcpy(t_pkt1, g_comp_tx_pkt, PKT_STRUCT_SIZE);
+}
+
+static void test_27_companion_remote_cli(void) {
+    init_node(t_node_a, SEED_A, "CompA", MC_ADV_TYPE_CHAT);
+    init_node(t_node_b, SEED_B, "CompB", MC_ADV_TYPE_CHAT);
+    wr_le32(t_node_a + NODE_OFF_RTC_SEC, 1735700000u);
+    wr_le32(t_node_b + NODE_OFF_RTC_SEC, 1735700000u);
+
+    u8 q[2] = { CMD_DEVICE_QUERY, 3u };
+    send_cmd(t_node_a, q, 2u);
+
+    /* 1. Unauthorized contact (flags = 0): no radio reply, falls back to app inbox */
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_a, t_node_b, 0u, OUT_PATH_UNKNOWN, 0);
+    send_cli_txt(t_node_a, t_node_b + NODE_OFF_PUB_KEY, "64|ver");
+
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_b, t_node_a, 0u, OUT_PATH_UNKNOWN, 0);
+    u32 push = mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2);
+    CHECK_EQ(push, 4u, "rcli_unauth_pushes_msg_waiting");
+    CHECK_EQ(t_push[3], PUSH_CODE_MSG_WAITING, "rcli_unauth_push_code");
+    CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "rcli_unauth_no_radio_reply");
+    u8 sync_cmd = CMD_SYNC_NEXT_MESSAGE;
+    u32 sn = send_cmd(t_node_b, &sync_cmd, 1u);
+    CHECK_EQ(sn, 25u, "rcli_unauth_inbox_len");
+    CHECK_EQ(t_out[14], MC_TXT_TYPE_CLI_COMMAND, "rcli_unauth_inbox_type");
+    CHECK_MEM(t_out + 19u, "64|ver", 6u, "rcli_unauth_inbox_text");
+
+    /* 2. Authorized contact (flags = MC_CONTACT_FLAG_REMOTE_CLI = 0x10), flood route */
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_a, t_node_b, 0u, OUT_PATH_UNKNOWN, 0);
+    send_cli_txt(t_node_a, t_node_b + NODE_OFF_PUB_KEY, "64|ver");
+
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_b, t_node_a, MC_CONTACT_FLAG_REMOTE_CLI, OUT_PATH_UNKNOWN, 0);
+    push = mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2);
+    CHECK_EQ(push, 0u, "rcli_auth_no_inbox_push");
+    CHECK_EQ(g_msgq_count, 0u, "rcli_auth_inbox_empty");
+    CHECK_EQ(g_comp_rx_consumed, 1u, "rcli_auth_consumed");
+    CHECK_EQ(g_comp_ack_delay_ms, MC_CLI_REPLY_DELAY_MS, "rcli_auth_delay_600ms");
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 20u, "rcli_auth_reply_built");
+    CHECK_EQ((t_pkt2[PKT_OFF_HEADER] >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK,
+             MC_PT_TXT_MSG, "rcli_auth_reply_pt_txt");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_FLOOD, "rcli_auth_reply_flood");
+
+    /* Deliver B's reply back to A */
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_a, t_node_b, 0u, OUT_PATH_UNKNOWN, 0);
+    push = mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3);
+    CHECK_EQ(push, 4u, "rcli_reply_rx_push");
+    CHECK_EQ(t_push[3], PUSH_CODE_MSG_WAITING, "rcli_reply_rx_waiting");
+    CHECK_EQ(rd_le16(t_pkt3 + PKT_OFF_PAYLOAD_LEN), 0u, "rcli_reply_no_ack");
+    sn = send_cmd(t_node_a, &sync_cmd, 1u);
+    CHECK(sn >= 31u, "rcli_reply_sync_len");
+    CHECK_EQ(t_out[14], MC_TXT_TYPE_CLI_DATA, "rcli_reply_txt_type_cli_data");
+    CHECK_MEM(t_out + 19u, "64|ommesh-fw", 12u, "rcli_reply_ver_prefix");
+
+    /* 3. Direct route + mutating command (set name) + unprefixed command (get name) + unknown */
+    const u8 direct_hop[2] = { 0xAAu, 0xBBu };
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_a, t_node_b, 0u, OUT_PATH_UNKNOWN, 0);
+    send_cli_txt(t_node_a, t_node_b + NODE_OFF_PUB_KEY, "65|set name RemoteOk");
+
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_b, t_node_a, MC_CONTACT_FLAG_REMOTE_CLI, (1u << 6) | 1u, direct_hop);
+    push = mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2);
+    CHECK_EQ(push, 0u, "rcli_set_name_no_push");
+    CHECK_EQ(t_pkt2[PKT_OFF_HEADER] & MC_PH_ROUTE_MASK, MC_ROUTE_DIRECT, "rcli_direct_route");
+    CHECK_EQ(t_pkt2[PKT_OFF_PATH_LEN], (1u << 6) | 1u, "rcli_direct_path_len");
+    CHECK_MEM(t_pkt2 + PKT_OFF_PATH, direct_hop, 2u, "rcli_direct_path_bytes");
+    CHECK_MEM(t_node_b + NODE_OFF_NAME, "RemoteOk", 9u, "rcli_name_applied");
+
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_a, t_node_b, 0u, OUT_PATH_UNKNOWN, 0);
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3), 4u, "rcli_set_name_reply_rx");
+    sn = send_cmd(t_node_a, &sync_cmd, 1u);
+    CHECK_EQ(sn, 24u, "rcli_set_name_reply_len");
+    CHECK_MEM(t_out + 19u, "65|OK", 5u, "rcli_set_name_reply_ok");
+
+    /* Unprefixed get name */
+    send_cli_txt(t_node_a, t_node_b + NODE_OFF_PUB_KEY, "get name");
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_b, t_node_a, MC_CONTACT_FLAG_REMOTE_CLI, (1u << 6) | 1u, direct_hop);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "rcli_get_name_exec");
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_a, t_node_b, 0u, OUT_PATH_UNKNOWN, 0);
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3), 4u, "rcli_get_name_reply_rx");
+    sn = send_cmd(t_node_a, &sync_cmd, 1u);
+    CHECK_EQ(sn, 29u, "rcli_get_name_reply_len");
+    CHECK_MEM(t_out + 19u, "> RemoteOk", 10u, "rcli_get_name_reply_text");
+
+    /* Unknown command reflects XX| prefix */
+    send_cli_txt(t_node_a, t_node_b + NODE_OFF_PUB_KEY, "66|bogus_cmd_xyz");
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_b, t_node_a, MC_CONTACT_FLAG_REMOTE_CLI, OUT_PATH_UNKNOWN, 0);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "rcli_unknown_exec");
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_a, t_node_b, 0u, OUT_PATH_UNKNOWN, 0);
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3), 4u, "rcli_unknown_reply_rx");
+    sn = send_cmd(t_node_a, &sync_cmd, 1u);
+    CHECK_EQ(sn, 37u, "rcli_unknown_reply_len");
+    CHECK_MEM(t_out + 19u, "66|Unknown command", 18u, "rcli_unknown_reply_text");
+
+    /* 4. Remote reboot sets NODE_FLAG_REBOOT and still produces reply packet */
+    send_cli_txt(t_node_a, t_node_b + NODE_OFF_PUB_KEY, "67|reboot");
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_b, t_node_a, MC_CONTACT_FLAG_REMOTE_CLI, OUT_PATH_UNKNOWN, 0);
+    CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "rcli_reboot_exec");
+    CHECK((rd_le16(t_node_b + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT) != 0u, "rcli_reboot_flag_set");
+    CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 20u, "rcli_reboot_reply_present");
+    g_comp_contact_cnt = 0u; g_msgq_head = 0u; g_msgq_count = 0u;
+    add_comp_contact(t_node_a, t_node_b, 0u, OUT_PATH_UNKNOWN, 0);
+    CHECK_EQ(mc_companion_rx_packet(t_node_a, t_pkt2, t_push, t_pkt3), 4u, "rcli_reboot_reply_rx");
+    sn = send_cmd(t_node_a, &sync_cmd, 1u);
+    CHECK(sn >= 30u, "rcli_reboot_reply_len");
+    CHECK_MEM(t_out + 19u, "67|OK - rebooting", 17u, "rcli_reboot_reply_text");
+
+    t_pass("companion_remote_cli");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified Protocol Parity Suite ===\n");
     test_advert_cache_retention();
@@ -5376,6 +5527,7 @@ int test_main(void) {
     test_25_multihop_cli_with_caps();
     test_rs291_prefs();
     test_26_contact_capacity();
+    test_27_companion_remote_cli();
     t_puts("=== ALL PROTOCOL PARITY TESTS PASSED ===\n");
     return 0;
 }

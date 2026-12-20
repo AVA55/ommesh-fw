@@ -626,6 +626,14 @@
 .equ MC_TXT_TYPE_SIGNED_PLAIN,      2
 .equ MC_TXT_TYPE_CLI_COMMAND,       3
 
+/* --- Companion Contact Permission Flags (CompContact.flags) --- */
+.equ MC_CONTACT_FLAG_FAV,           0x01
+.equ MC_CONTACT_FLAG_TELEM_BASE,    0x02
+.equ MC_CONTACT_FLAG_TELEM_LOC,     0x04
+.equ MC_CONTACT_FLAG_TELEM_ENV,     0x08
+.equ MC_CONTACT_FLAG_REMOTE_CLI,    0x10
+.equ MC_CLI_REPLY_DELAY_MS,         600
+
 /* --- Shared OLED/E-Ink UI Ring Buffer & OTA Prompt/Progress Contract --- */
 .equ UI_MSG_RING_SLOTS,             4
 .equ UI_MSG_SLOT_STRIDE,            228

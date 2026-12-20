@@ -538,6 +538,56 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
             return 5u;
         }
 
+        /* Upstream MeshCore v1.18+ BaseChatMesh::onPeerDataRecv / MyMesh::onCLICommandRecv:
+         * When TXT_TYPE_CLI_COMMAND arrives from a contact with Remote CLI permission
+         * (flags & 0x10), execute it locally and reply with TXT_TYPE_CLI_DATA (no ACK,
+         * no local inbox push). Unauthorized senders fall through to the app inbox. */
+        if (txt_type == MC_TXT_TYPE_CLI_COMMAND && rc.slot &&
+            (rc.slot->flags & MC_CONTACT_FLAG_REMOTE_CLI) != 0u) {
+            u32 cmd_len = 0u;
+            while (5u + cmd_len < (u32)dlen && rc.plain[5u + cmd_len] != 0u) cmd_len++;
+            cmp_conn_upsert(rc.peer_pub32, 1u);
+            cmp_touch_contact(rc.slot, node->rtc_sec);
+
+            u8 reply_plain[168];
+            u32 rlen = mc_companion_exec_cli(node, rc.plain + 5u, cmd_len,
+                                             reply_plain + 5u, 163u, 1u);
+            if (rlen > 0u && out_ack_pkt) {
+                u32 rts = cmp_unique_ts(node);
+                if (rts == sender_ts) rts = cmp_unique_ts(node);
+                mc_wr_le32(reply_plain, rts);
+                reply_plain[4] = (u8)(MC_TXT_TYPE_CLI_DATA << 2);
+
+                memset(out_ack_pkt, 0, PKT_OFF_PATH);
+                out_ack_pkt->header     = (u8)(MC_PT_TXT_MSG << MC_PH_TYPE_SHIFT);
+                out_ack_pkt->payload[0] = rc.peer_pub32[0];
+                out_ack_pkt->payload[1] = node->pub_key[0];
+                u32 elen = mc_encrypt_then_mac(rc.secret32, out_ack_pkt->payload + 2u,
+                                               reply_plain, 5u + rlen);
+                out_ack_pkt->payload_len = (u16)(elen + 2u);
+
+                int direct = 0;
+                if (rc.slot->out_path_len != OUT_PATH_UNKNOWN) {
+                    u32 valid = 0u;
+                    u32 pbytes = cmp_path_bytes(rc.slot->out_path_len, &valid);
+                    if (valid) {
+                        out_ack_pkt->header |= MC_ROUTE_DIRECT;
+                        out_ack_pkt->path_len = rc.slot->out_path_len;
+                        if (pbytes > 0u) memcpy(out_ack_pkt->path, rc.slot->out_path, pbytes);
+                        direct = 1;
+                    }
+                }
+                if (!direct) {
+                    out_ack_pkt->header |= MC_ROUTE_FLOOD;
+                    out_ack_pkt->path_len = 0u;
+                    mc_companion_apply_flood_scope(out_ack_pkt);
+                }
+                cmp_mark_own_pkt(node, out_ack_pkt);
+                g_comp_ack_delay_ms = MC_CLI_REPLY_DELAY_MS;
+            }
+            return 0u;
+        }
+
         u32 text_start;
         if (txt_type == MC_TXT_TYPE_SIGNED_PLAIN) {
             if (dlen < 9) return 0u;
@@ -749,7 +799,7 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
         if (req_type == REQ_TYPE_GET_TELEMETRY) {
             u8 mode = g_comp_telem_modes & 3u;
             if (mode == 0u) return 0u;
-            if (mode != 2u && (!rc.slot || (rc.slot->flags & 2u) == 0u)) return 0u;
+            if (mode != 2u && (!rc.slot || (rc.slot->flags & MC_CONTACT_FLAG_TELEM_BASE) == 0u)) return 0u;
             if (dlen >= 6 && (rc.plain[5] & 1u) != 0u) return 0u;
 
             memcpy(msg_body, rc.plain, 4u);
