@@ -640,12 +640,6 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
         if (pkt->payload_len < 101u) return 0u;
         /* Upstream PR #3946: ignore adverts with ADV_TYPE_NONE (0) */
         if ((pkt->payload[100] & 0x0Fu) == MC_ADV_TYPE_NONE) return 0u;
-        u32 valid = 0;
-        cmp_path_bytes(pkt->path_len, &valid);
-        if (valid) {
-            cmp_adv_path_save(pkt->payload, pkt->path_len, node->rtc_sec, pkt->path);
-        }
-
         int manual_push = 0;
         if (g_comp_manual_add & 1u) {
             u8 tmp_pub[32];
@@ -671,6 +665,13 @@ u32 mc_companion_rx_packet(NodeState *node, const Packet *pkt,
                 out_push_frame[3] = PUSH_CODE_CONTACTS_FULL;
                 return 4u;
             }
+        }
+
+        /* A rejected auto-add must not evict an accepted route. */
+        u32 valid = 0;
+        cmp_path_bytes(pkt->path_len, &valid);
+        if (valid) {
+            cmp_adv_path_save(pkt->payload, pkt->path_len, node->rtc_sec, pkt->path);
         }
 
         Packet canon = *pkt;

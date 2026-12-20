@@ -4944,6 +4944,20 @@ static void test_26_contact_capacity(void) {
     CHECK_EQ(g_comp_blob_cnt, 0u, "failed import leaves export cache unchanged");
 
     CHECK(mc_packet_parse(t_blob + 1, n - 1u, t_pkt1), "parse exported advert");
+    extern u32 g_comp_adv_path_cnt;
+    extern void cmp_adv_path_save(const u8 *, u8, u32, const u8 *);
+    g_comp_adv_path_cnt = 0u;
+    u8 route[34] = { CMD_GET_ADVERT_PATH, 0u };
+    for (u8 k = 0; k < 16u; ++k) {
+        u8 hop = 42u + k;
+        route[2] = k + 1u;
+        cmp_adv_path_save(route + 2, 1u, 1735689600u + k, &hop);
+    }
+    route[2] = 1u;
+    send_cmd(t_node_a, route, sizeof(route));
+    CHECK_EQ(t_out[3], RESP_CODE_ADVERT_PATH, "oldest route present before refusal");
+    t_pkt1[PKT_OFF_PATH_LEN] = 1u;
+    t_pkt1[PKT_OFF_PATH] = 77u;
     u32 push = mc_companion_rx_packet(t_node_a, t_pkt1, t_push, t_pkt2);
     CHECK_EQ(t_push[3], PUSH_CODE_CONTACTS_FULL, "auto-add reports table full");
     CHECK(push == 4u && rd_le16(t_push + 1) == 1u, "contacts full push length");
@@ -4951,6 +4965,11 @@ static void test_26_contact_capacity(void) {
     CHECK_EQ(g_comp_blob_cnt, 0u, "refused auto-add leaves export cache unchanged");
     CHECK_EQ(g_comp_contacts_dirty, 0u, "refusal leaves contacts clean");
     CHECK_EQ(g_comp_contact_cnt, COMP_MAX_CONTACTS, "no eviction");
+    send_cmd(t_node_a, route, sizeof(route));
+    CHECK(t_out[3] == RESP_CODE_ADVERT_PATH && t_out[9] == 42u, "refusal preserves oldest route");
+    memcpy(route + 2, get + 1, 32u);
+    send_cmd(t_node_a, route, sizeof(route));
+    CHECK_EQ(t_out[3], RESP_CODE_ERR, "no rejected path");
 
     /* Manual discovery still offers a preview. Free one slot and retry. */
     g_comp_manual_add = 1u;
@@ -4958,6 +4977,9 @@ static void test_26_contact_capacity(void) {
     CHECK(push == 151u && t_push[3] == PUSH_CODE_NEW_ADVERT, "manual preview at capacity");
     CHECK_EQ(g_comp_contacts_dirty, 0u, "preview does not add");
     CHECK_EQ(g_comp_blob_cnt, 1u, "preview remains exportable");
+    send_cmd(t_node_a, route, sizeof(route));
+    CHECK(t_out[3] == RESP_CODE_ADVERT_PATH && t_out[9] == 77u, "preview route saved");
+    g_comp_adv_path_cnt = 0u;
     add[0] = CMD_REMOVE_CONTACT;
     send_cmd(t_node_a, add, 33u);
     CHECK_EQ(t_out[3], RESP_CODE_OK, "free last slot");
