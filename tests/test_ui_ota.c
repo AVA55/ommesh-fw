@@ -35,6 +35,8 @@ extern u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms);
 extern u32 mc_ui_render_surface(void *ui, void *node, u32 now_ms, u8 *buf, u32 mode);
 extern u32 mc_ui_render_last_band(u32 mode, u32 y0, u32 y1, u8 *buf);
 extern u32 mc_ui_handle_screen_bin(const void *node, const u8 *in, u32 n, u8 *out, u32 cap);
+extern void mc_ui_apply_screen_mode(void *ui, u8 *applied_mode, u8 sm, u32 is_epd, u32 now_ms);
+extern u32 mc_ui_is_screen_lit(const void *ui, u32 now_ms);
 extern void mc_ui_apply_screen_prefs(void *ui, u16 timeout_s, u8 home_page, u32 now_ms);
 extern void mc_ui_wake_to_home(void *ui, u32 now_ms);
 extern void mc_ui_msg_next(void);
@@ -329,6 +331,47 @@ int test_main(void) {
     CHECK(ui_call_render(t_ui, t_node, 16999, t_fb1) != 0, "manual_lit_at_16999");
     CHECK_EQ(ui_call_render(t_ui, t_node, 17000, t_fb1), 0, "manual_dark_at_17000");
     t_pass("ui_auto_15s_timeout_favorite_home_and_manual_wake");
+
+    u8 applied_mode = 0xffu;
+    /* Mirror the runtime's dirty refresh, including preference-only changes. */
+    reset_all();
+    ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+    mc_ui_apply_screen_prefs(t_ui, 10u, 0u, 100u);
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 0u, 0u, 100u);
+    CHECK(mc_ui_is_screen_lit(t_ui, 100u), "mode_boot_auto_lit");
+    CHECK_EQ(mc_ui_is_screen_lit(t_ui, 10100u), 0u, "mode_auto_expired");
+    mc_ui_apply_screen_prefs(t_ui, 30u, 3u, 20000u);
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 0u, 0u, 20000u);
+    CHECK_EQ(mc_ui_is_screen_lit(t_ui, 20001u), 0u, "prefs_do_not_wake_dark_auto");
+    mc_ui_wake_to_home(t_ui, 30000u);
+    CHECK_EQ(ui_get_page(t_ui), 3u, "prefs_home_applied");
+    CHECK_EQ(rd_le32(t_ui + 12), 60000u, "prefs_next_wake_uses_timeout");
+    mc_ui_apply_screen_prefs(t_ui, 30u, 3u, 40000u);
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 0u, 0u, 40000u);
+    CHECK_EQ(rd_le32(t_ui + 12), 60000u, "dirty_refresh_preserves_deadline");
+    mc_ui_apply_screen_prefs(t_ui, 5u, 3u, 41000u);
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 0u, 0u, 41000u);
+    CHECK_EQ(rd_le32(t_ui + 12), 46000u, "lit_auto_accepts_new_timeout");
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 1u, 0u, 42000u);
+    CHECK_EQ(mc_ui_is_screen_lit(t_ui, 42000u), 0u, "mode_switch_manual_starts_dark");
+    ui_set_manual_off(t_ui, 0u);
+    mc_ui_wake_to_home(t_ui, 43000u);
+    mc_ui_apply_screen_prefs(t_ui, 5u, 2u, 44000u);
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 1u, 0u, 44000u);
+    CHECK(mc_ui_is_screen_lit(t_ui, 44000u), "prefs_preserve_manual_wake");
+    CHECK_EQ(rd_le32(t_ui + 12), 48000u, "manual_deadline_preserved");
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 2u, 0u, 45000u);
+    CHECK_EQ(mc_ui_is_screen_lit(t_ui, 45000u), 0u, "mode_switch_off");
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 0u, 0u, 46000u);
+    CHECK(mc_ui_is_screen_lit(t_ui, 46000u), "mode_switch_auto_wakes");
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 2u, 1u, 47000u);
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 0u, 1u, 48000u);
+    CHECK(mc_ui_is_screen_lit(t_ui, 100000u), "epd_auto_stays_on");
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 1u, 1u, 100001u);
+    CHECK_EQ(mc_ui_is_screen_lit(t_ui, 100002u), 0u, "epd_switch_to_manual");
+    mc_ui_apply_screen_mode(t_ui, &applied_mode, 0u, 1u, 100003u);
+    CHECK(mc_ui_is_screen_lit(t_ui, 100004u), "epd_switch_back_to_auto");
+    t_pass("screen_dirty_refresh_and_mode_changes");
 
     /* 8. Companion OTA Check States (OTA_CHK_*) + Advert Feedback across all 5 Surfaces */
     reset_all();

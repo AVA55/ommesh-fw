@@ -68,6 +68,7 @@ u32           g_rptr_telem_lpp_len;
 McUiState     g_ui_st;
 u8            g_ui_fb[1024] __attribute__((aligned(4)));
 static u32    s_last_ui_ms;
+static u8     s_applied_screen_mode;
 static u32    s_ble_pin_ui_prev;
 #endif
 #if MC_HAS_SW_BLE
@@ -141,7 +142,7 @@ void app_rt_refresh_ui(u32 now_ms) {
     if (dirty != 0u) {
         u32 is_epd = (g_board_desc.disp_type >= DISP_TYPE_SSD1681) ? 1u : 0u;
         mc_ui_apply_screen_prefs(&g_ui_st, g_cli_prefs.screen_timeout_s, g_cli_prefs.screen_home, now_ms);
-        mc_ui_apply_screen_mode(&g_ui_st, sm, is_epd, now_ms);
+        mc_ui_apply_screen_mode(&g_ui_st, &s_applied_screen_mode, sm, is_epd, now_ms);
     }
     role_on_ui_render_pre(now_ms);
     if (mc_ui_render(&g_ui_st, &g_node_state, now_ms, g_ui_fb) != 0u) {
@@ -568,6 +569,7 @@ static void app_rt_boot(void) {
 
     app_plat_sw_ble_init(&g_node_state);
 #if MC_HAS_DISPLAY
+    s_applied_screen_mode = UI_MODE_UNSET;
     mc_ui_init(&g_ui_st, APP_IS_REPEATER ? g_node_state.role : MC_ADV_TYPE_CHAT,
                APP_IS_REPEATER ? UI_RPTR_PAGES : UI_COMP_PAGES);
     mc_ui_apply_screen_prefs(&g_ui_st, g_cli_prefs.screen_timeout_s, g_cli_prefs.screen_home, 0u);

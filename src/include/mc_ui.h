@@ -18,6 +18,7 @@
 #define UI_MODE_AUTO            0u
 #define UI_MODE_MANUAL          1u
 #define UI_MODE_OFF             2u
+#define UI_MODE_UNSET           0xffu
 
 /* Canonical cross-ISA UI & button state (40 bytes) */
 typedef struct {
@@ -45,7 +46,7 @@ _Static_assert(sizeof(McUiState) == 40u, "McUiState size");
 
 /* UI engine core (ui_engine.c) */
 void mc_ui_init(McUiState *ui, u8 role, u8 page_count);
-void mc_ui_apply_screen_mode(McUiState *ui, u8 sm, u32 is_epd, u32 now_ms);
+void mc_ui_apply_screen_mode(McUiState *ui, u8 *applied_mode, u8 sm, u32 is_epd, u32 now_ms);
 void mc_ui_apply_screen_prefs(McUiState *ui, u16 timeout_s, u8 home_page, u32 now_ms);
 void mc_ui_wake(McUiState *ui, u32 now_ms);
 void mc_ui_wake_to_home(McUiState *ui, u32 now_ms);

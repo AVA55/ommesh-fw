@@ -128,6 +128,7 @@ void mc_ui_wake_to_home(McUiState *ui, u32 now_ms) {
 void mc_ui_apply_screen_prefs(McUiState *ui, u16 timeout_s, u8 home_page, u32 now_ms) {
     if (!ui) return;
     u32 ms = (timeout_s >= 5u && timeout_s <= 300u) ? ((u32)timeout_s * 1000u) : UI_DEFAULT_TIMEOUT_MS;
+    u32 timeout_changed = (ms != ui_get_timeout(ui));
     ui->timeout_ms = ms;
     u32 pcnt = ui->page_count ? (u32)ui->page_count
                               : ((ui->role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES);
@@ -136,13 +137,17 @@ void mc_ui_apply_screen_prefs(McUiState *ui, u16 timeout_s, u8 home_page, u32 no
         ui->home_page = hp;
         ui->page_idx  = hp;
     }
-    if (now_ms != 0u && ui->mode == UI_MODE_AUTO && mc_ui_is_screen_lit(ui, now_ms)) {
+    if (timeout_changed && now_ms != 0u && ui->mode == UI_MODE_AUTO &&
+        mc_ui_is_screen_lit(ui, now_ms)) {
         ui->lit_until = ui_arm_deadline(now_ms, ms);
     }
 }
 
-void mc_ui_apply_screen_mode(McUiState *ui, u8 sm, u32 is_epd, u32 now_ms) {
-    if (!ui) return;
+void mc_ui_apply_screen_mode(McUiState *ui, u8 *applied_mode, u8 sm, u32 is_epd, u32 now_ms) {
+    /* Dirty also covers preferences and BLE changes. Compare the requested
+     * mode, since E-Paper AUTO uses the MANUAL renderer internally. */
+    if (!ui || !applied_mode || *applied_mode == sm) return;
+    *applied_mode = sm;
     if (sm == UI_MODE_OFF) {
         ui->mode      = UI_MODE_OFF;
         ui->lit_until = 0u;
