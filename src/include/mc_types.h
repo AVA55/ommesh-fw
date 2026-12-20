@@ -25,6 +25,9 @@ typedef int64_t  i64;
 #define OMMESH_FW_VER     "ommesh-fw " MCFW_VERSION_STR
 #define OMMESH_FW_VER_RS  OMMESH_FW_VER
 #define OMMESH_FW_VER_MQ  "ommesh-fw #" MCFW_VERSION_STR
+/* Legacy DEVICE_INFO dates must agree across serial, BLE and Wi-Fi. */
+#define OMMESH_COMP_BUILD     "2026-12-04"
+#define OMMESH_ESP_RPTR_BUILD "2026-12-06"
 
 /* Board capability defaults (injected per-board by tools/toolchain.py; default 1 for QEMU unit suites) */
 #ifndef MC_HAS_WIFI

@@ -106,6 +106,8 @@ extern u32  mc_wifi_rt_timefetch_online(void);
 extern u32  mc_wifi_rt_timefetch_start(const u8 *nonce8, const char *server);
 extern i32  mc_wifi_rt_timefetch_take(u8 *out_nonce8, u8 *out_tok85);
 extern void mc_wifi_rt_set_node(void *node);
+/* Exercise the device query fallback without starting the MQTT poller. */
+NodeState g_node_state;
 extern i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta);
 extern void mc_wifi_rt_mqtt_request_status(void);
 extern void mc_wifi_rt_set_noise_floor(i32 nf);
@@ -1069,6 +1071,7 @@ static void test_wifi_apps(void) {
         mc_wifi_rt_poll(2010u);
 
         /* Send TWO pipelined frames in ONE TCP segment: CMD_DEVICE_QUERY + REQ_TYPE_OTA_INFO */
+        g_node_state.role = MC_ADV_TYPE_CHAT;
         const u8 pipe[9] = { '<', 2, 0, 22, 3, '<', 1, 0, 0xF5 };
         u32 pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe, sizeof(pipe), eth_rep);
         g_hal_tx_qn = 0; g_hal_tx_len = 0;
@@ -1082,7 +1085,15 @@ static void test_wifi_apps(void) {
         CHECK_EQ(app_l, 85u, "TCP DEVICE_INFO frame len == 85");
         CHECK_EQ(app_in[0], (u32)'>', "TCP DEVICE_INFO magic");
         CHECK_EQ(app_in[3], 13u, "TCP RESP_CODE_DEVICE_INFO");
-        CHECK(t_strfind((const char *)app_in, app_l, "ommesh-fw 1") >= 0, "TCP DEVICE_INFO version");
+        CHECK_EQ(app_in[4], 14u, "TCP companion protocol");
+        CHECK_EQ(app_in[5] * 2u, COMP_MAX_CONTACTS, "TCP companion contact capacity");
+        CHECK_EQ(app_in[6], COMP_MAX_CHANNELS, "TCP companion channel capacity");
+        CHECK_EQ(rd_le32(app_in + 7u), 0u, "TCP leaves the pairing field empty");
+        CHECK_MEM(app_in + 11u, "2026-12-04\0", 12u, "TCP companion build field");
+        u8 version[20] = {0};
+        u32 version_len = sizeof(OMMESH_FW_VER_RS) - 1u;
+        memcpy(version, OMMESH_FW_VER_RS, version_len < sizeof(version) ? version_len : sizeof(version));
+        CHECK_MEM(app_in + 63u, version, 20u, "TCP version field with padding");
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[1], g_hal_tx_ql[1], eth_tmp, sizeof(eth_tmp));
         app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2026u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
@@ -1090,6 +1101,23 @@ static void test_wifi_apps(void) {
         CHECK_EQ(app_in[0], (u32)'>', "TCP OTA_INFO magic");
         CHECK_EQ(app_in[3], 0xF5u, "TCP OTA_INFO cmd echo");
         CHECK_EQ(app_in[4], 1u, "TCP OTA_INFO has_slot");
+
+        /* ESP repeaters have their own legacy DEVICE_INFO layout on the serial port. */
+        g_node_state.role = MC_ADV_TYPE_REPEATER;
+        pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe, 5u, eth_rep);
+        g_hal_tx_qn = 0; g_hal_tx_len = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2027u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "STA replied to repeater DEVICE_INFO");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2028u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(app_l, 85u, "TCP repeater DEVICE_INFO length");
+        CHECK_EQ(app_in[5], 100u, "TCP repeater contact field");
+        CHECK_EQ(app_in[6], 8u, "TCP repeater channel field");
+        CHECK_MEM(app_in + 11u, "2026-12-06\0", 12u, "TCP repeater build field");
+        CHECK_MEM(app_in + 63u, version, 20u, "TCP repeater version");
+        g_node_state.role = 0u;
 
         /* Close TCP connection -> STA must auto-reopen :5000 listener in TCP_ST_LISTEN */
         u32 fseg = mc_tcp_close(ap_net, (u32)cli_sk, eth_rep);
@@ -1151,7 +1179,7 @@ static void test_wifi_apps(void) {
         jl = mc_mqtt_format_status_json(mq_node, (const u8 *)"Heltec V4", -115, 1, mq_buf, sizeof(mq_buf));
         CHECK(jl > 250 && jl < 600, "MQTT status online JSON len");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"status\":\"online\",\"timestamp\":\"2025-06-15T15:06:40.000000\"") >= 0, "status online ts");
-        CHECK(t_strfind((const char *)mq_buf, jl, "\"model\":\"Heltec V4\",\"firmware_version\":\"ommesh-fw #1\"") >= 0, "status model+fw");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"model\":\"Heltec V4\",\"firmware_version\":\"ommesh-fw #" MCFW_VERSION_STR "\"") >= 0, "status model+fw");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"client_version\":\"") >= 0, "status client_version commit");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"radio\":\"868.731000,62.5,7,7\"") >= 0, "status radio string");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"stats\":{\"battery_mv\":4120,\"uptime_secs\":123,\"errors\":2,\"queue_len\":0,\"noise_floor\":-115,\"tx_air_secs\":0,\"rx_air_secs\":0,\"recv_errors\":2}}") >= 0, "status stats block");
