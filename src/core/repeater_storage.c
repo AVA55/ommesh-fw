@@ -492,6 +492,11 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 if (neg) v++;
                 u32 mag = parse_scaled(v, 1000000u);
                 node->lon_udeg = neg ? -(i32)mag : (i32)mag;
+#if defined(ARCH_ARM)
+            } else if ((v = match_pfx(cur, "adc_mult_lsb=")) != NULL) {
+                u32 am = parse_scaled(v, 1000u);
+                if (am <= 10000u) node->adc_mult_x1000 = (u16)(am ? am | MC_ADC_SCALE_LSB : 0u);
+#endif
             } else if ((v = match_pfx(cur, "adc_mult=")) != NULL) {
                 u32 am = parse_scaled(v, 1000u);
                 if (am <= 10000u) node->adc_mult_x1000 = (u16)mc_rs_adc_divider(node->board_id, am, rs, false);
@@ -743,7 +748,9 @@ u32 mc_repeater_save_prefs(NodeState *node, const FlashOps *fl, u32 data_base, u
     kv_u32(scratch_4k, cap, &pos, "screen_home", cp->screen_home);
     kv_udeg(scratch_4k, cap, &pos, "lat", node->lat_udeg);
     kv_udeg(scratch_4k, cap, &pos, "lon", node->lon_udeg);
-    kv_fixed(scratch_4k, cap, &pos, "adc_mult", node->adc_mult_x1000, 1000u);
+    u32 adc = node->adc_mult_x1000;
+    kv_fixed(scratch_4k, cap, &pos, (adc & MC_ADC_SCALE_LSB) ? "adc_mult_lsb" : "adc_mult",
+             adc & (u32)~MC_ADC_SCALE_LSB, 1000u);
     kv_u32(scratch_4k, cap, &pos, "batt_cutoff", cp->batt_cutoff_mv);
     kv_u32(scratch_4k, cap, &pos, "batt_resume", cp->batt_resume_mv);
     kv_u32(scratch_4k, cap, &pos, "batt_sleep", cp->batt_sleep_min);
@@ -894,24 +901,18 @@ u32 mc_repeater_save_identity(const NodeState *node, const FlashOps *fl, u32 dat
     return mc_storage_save_pair_safe(fl, data_base, data_base + 0x1000u, id96, 96u);
 }
 
+#if defined(ARCH_ARM)
+extern u32 app_repeater_erase_legacy(const FlashOps *fl, u32 base) __attribute__((weak));
+#endif
+
 u32 mc_repeater_erase_storage(const FlashOps *fl, u32 data_base) {
-    if (!fl || !fl->erase) return 0u;
-    for (u32 off = 0u; off < 0x10000u; off += 0x1000u) {
-        if (fl->erase(fl->ctx, data_base + off, 0x1000u) != MC_FL_OK) {
-            return 0u;
-        }
-        if (fl->read) {
-            u8 probe[64];
-            for (u32 p = 0u; p < 0x1000u; p += sizeof(probe)) {
-                if (fl->read(fl->ctx, data_base + off + p, probe, sizeof(probe)) != MC_FL_OK) {
-                    return 0u;
-                }
-                for (u32 i = 0u; i < sizeof(probe); i++) {
-                    if (probe[i] != 0xFFu) return 0u;
-                }
-            }
-        }
-    }
+    if (!fl || !fl->read || !fl->erase) return 0u;
+#if defined(ARCH_ARM)
+    if (app_repeater_erase_legacy && !app_repeater_erase_legacy(fl, data_base)) return 0u;
+#endif
+    /* Erase the identity pair last, not before a possible data-page failure. */
+    for (u32 off = 0x10000u; off; off -= 0x1000u)
+        if (!mc_storage_erase_verified(fl, data_base + off - 0x1000u)) return 0u;
     return 1u;
 }
 
@@ -981,6 +982,8 @@ u32 mc_repeater_flush_dirty(NodeState *node, PowerSaveState *ps,
             g_cli_prefs.erase_req      = 0u;
             node->flags |= NODE_FLAG_REBOOT;
             res |= 5u; /* saved + erased_reboot */
+            static const u8 done[] = "File system erase: OK\r\n";
+            if (log_write) log_write(done, sizeof(done) - 1u);
         } else {
             failed_kind = "erase";
             res |= 2u;

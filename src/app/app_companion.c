@@ -341,14 +341,84 @@ static void comp_reboot(void) {
     hal_reboot();
 }
 
-static void comp_factory_erase_flash(void) {
-    if (g_cli_prefs.erase_req == 0u) return;
-    g_cli_prefs.erase_req = 0u;
-    g_comp_identity_dirty = 0u; /* Do not recreate the identity on factory reset. */
-    app_plat_factory_wipe_comp(comp_active_store_base(), comp_active_store_size(), comp_active_store_lent());
+/* Verified, non-atomic factory erase. Stop on the first failed page and
+ * leave the identity pair (base, base+0x1000) for last. */
+static u32 comp_factory_erase_flash(void) {
+    if (app_plat_is_sim()) return 0u;
+    const FlashOps *fl = app_plat_flash_ops();
+#if defined(TARGET_BOARD_PROMICRO)
+    if (!app_promicro_wipe_verified(fl)) return 0u;
+#else
+    if (comp_active_store_lent() != 0u) return 0u;
+    u32 base = comp_active_store_base(), size = comp_active_store_size();
+    if (!fl || !fl->erase || !fl->read || !base || size < 0x2000u ||
+        (size & (OTA_SECTOR_SIZE - 1u)) || base + size < base) return 0u;
+#if !MC_HAS_WIFI
+    u32 ba = 0u, bb = 0u, ua = 0u, ub = 0u;
+    if (!app_plat_ble_bonds_addrs(&ba, &bb) || !app_plat_ui_prefs_addrs(&ua, &ub))
+        return 0u;
+    if (!mc_storage_erase_verified(fl, ba) || !mc_storage_erase_verified(fl, bb) ||
+        !mc_storage_erase_verified(fl, ua) || !mc_storage_erase_verified(fl, ub))
+        return 0u;
+#endif
+    for (u32 off = size; off; off -= OTA_SECTOR_SIZE)
+        if (!mc_storage_erase_verified(fl, base + off - OTA_SECTOR_SIZE)) return 0u;
+#endif
+    g_comp_identity_dirty = 0u;
+    g_ble_bonds_pend_len = 0u;
+    return 1u;
 }
 
+#if defined(ARCH_XTENSA)
+static void comp_start_ble(void);
+static u32 s_erase_after_ble;
+#endif
+
+/* Called only after validating CMD_FACTORY_RESET. A serial/ARM/C6 reply
+ * reflects the erase result. S3 must first ACK over the live BLE transport:
+ * that ACK is acceptance; the serial log reports completion or failure. */
+u32 app_companion_begin_reset(void) {
+#if defined(ARCH_XTENSA)
+    u32 connected = hal_ble_is_connected();
+    if (connected) {
+        void (*bstop)(void) = (void (*)(void))mc_weak_ptr((void *)hal_ble_stop);
+        if (!bstop) return ERR_CODE_BAD_STATE;
+        if (g_comp_cli_non_serial) {
+            static const u8 msg[] = "Factory reset: pending BLE disconnect\r\n";
+            app_rt_serial_log_cb(msg, sizeof(msg) - 1u);
+            s_erase_after_ble = 1u;
+            return 0u;
+        }
+        bstop();
+        if (hal_ble_is_connected()) return ERR_CODE_BAD_STATE;
+    }
+#endif
+    if (comp_factory_erase_flash()) return 0u;
+#if defined(ARCH_XTENSA)
+    if (connected) comp_start_ble();
+#endif
+    return ERR_CODE_FILE_IO_ERROR;
+}
+
+#if defined(ARCH_XTENSA)
+static u32 comp_finish_ble_reset(void) {
+    if (!s_erase_after_ble) return 1u;
+    s_erase_after_ble = 0u;
+    if (!hal_ble_is_connected() && comp_factory_erase_flash()) {
+        static const u8 done[] = "Factory reset: OK\r\n";
+        app_rt_serial_log_cb(done, sizeof(done) - 1u);
+        return 1u;
+    }
+    static const u8 err[] = "ERR: factory reset incomplete; reboot cancelled\r\n";
+    app_rt_serial_log_cb(err, sizeof(err) - 1u);
+    g_cli_prefs.erase_req = 0u;
+    if (!hal_ble_is_connected()) comp_start_ble();
+    return 0u;
+}
+#endif
+
 static void comp_mcui_poll_save(u32 force) {
+    if (g_cli_prefs.erase_req) return;
     comp_identity_poll_save(force);
     comp_contacts_poll_save(force);
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
@@ -420,6 +490,7 @@ static void comp_mcui_poll_save(u32 force) {
 }
 
 static u32 comp_flush_ble_bonds(u32 force) {
+    if (g_cli_prefs.erase_req) return 0u;
     const u8 *bptr = NULL;
     u32 blen = hal_ble_take_bonds_dirty(&bptr);
     if (blen > 0u && bptr != NULL) {
@@ -431,9 +502,8 @@ static u32 comp_flush_ble_bonds(u32 force) {
     if (g_ble_bonds_pend_len == 0u) return 1u;
     u32 ba = 0u, bb = 0u;
     if (!app_plat_ble_bonds_addrs(&ba, &bb)) {
-        g_ble_bonds_pend_len = 0u;
-        g_ble_bonds_retry_ms = 0u;
-        return 1u;
+        g_ble_bonds_retry_ms = hal_millis() + 5000u;
+        return 0u;
     }
     if (force == 0u && g_ble_bonds_retry_ms != 0u &&
         (i32)(hal_millis() - g_ble_bonds_retry_ms) < 0) {
@@ -610,9 +680,7 @@ void role_on_ui_action(u32 act, u32 now_ms) {
 #if MC_HAS_WIFI
             app_plat_ota_request_ready_reboot();
 #else
-            if (app_plat_ota_pending() != 0u && role_force_save(1u)) {
-                (void)app_plat_ota_apply_now();
-            }
+            comp_apply_pending_ota();
 #endif
         }
     } else if (act == 7u) {
@@ -632,13 +700,32 @@ static void comp_post_cmd_sync(void) {
     comp_flush_pending_tx();
 }
 
+static u32 comp_force_save(u32 for_reboot) {
+    return role_force_save(for_reboot);
+}
+
+void comp_apply_pending_ota(void) {
+    static u32 retry_at;
+    if (app_plat_ota_pending() == 0u) return;
+    if (g_cli_prefs.erase_req != 0u ||
+        (retry_at != 0u && (i32)(hal_millis() - retry_at) < 0)) return;
+#if MC_HAS_WIFI
+    hal_delay_ms(100u);
+#endif
+    if (!comp_force_save(1u)) {
+        retry_at = hal_millis() + 3000u;
+        if (!retry_at) retry_at = 1u;
+        return;
+    }
+    retry_at = 0u;
+    (void)app_plat_ota_apply_now();
+}
+
 void role_on_ota_post(u8 op, u32 now_ms) {
     if (op != REQ_TYPE_OTA_DATA || (mc_ota_get_received_cnt(&g_ota_sess) & 15u) == 0u) {
         app_rt_refresh_ui(now_ms);
     }
-    if (app_plat_ota_pending() != 0u && role_force_save(1u)) {
-        (void)app_plat_ota_apply_now();
-    }
+    comp_apply_pending_ota();
 }
 
 void role_on_bin_frame(const u8 *body, u32 plen, u32 link, u32 now_ms) {
@@ -1060,15 +1147,16 @@ u32 role_force_save(u32 for_reboot) {
 
     if (for_reboot) comp_clock_poll(hal_millis(), 1u);
     u32 bonds_ok = 1u;
-    if (!any_dirty) {
-#if MC_HAS_WIFI
-        if (for_reboot) return comp_flush_ble_bonds(1u);
-#endif
-        return 1u;
-    }
-#if MC_HAS_WIFI
+    if (!any_dirty && !for_reboot) return 1u;
     bonds_ok = comp_flush_ble_bonds(1u);
-#endif
+    if (!any_dirty) {
+        if (!bonds_ok) {
+            static const u8 msg[] = "ERR: companion settings not saved\r\n";
+            app_rt_serial_log_cb(msg, sizeof(msg) - 1u);
+            if (ble_stopped && g_rptr_ble_en != 0u) comp_start_ble();
+        }
+        return bonds_ok;
+    }
     comp_mcui_poll_save(1u);
 
     ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
@@ -1089,7 +1177,13 @@ u32 role_force_save(u32 for_reboot) {
     return clean;
 }
 
-void role_factory_reset(void) { comp_factory_erase_flash(); }
+u32 role_factory_reset(void) {
+#if defined(ARCH_XTENSA)
+    return comp_finish_ble_reset();
+#else
+    return 1u;
+#endif
+}
 
 void role_on_before_poweroff(u32 now_ms) {
     (void)now_ms;

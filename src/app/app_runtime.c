@@ -665,14 +665,15 @@ void app_main(void) {
         }
         mc_cli_agc_reset_tick(now_ms, &g_last_agc_ms, mc_radio_agc_reset);
 
-        if (app_plat_ota_pending() != 0u) {
+        if (app_plat_ota_pending() != 0u && !g_cli_prefs.erase_req) {
             app_rt_refresh_ui(now_ms);
-            if (APP_IS_REPEATER) {
-                role_on_before_reboot();
-            } else if (!role_force_save(1u)) {
-                continue;
-            }
+#if APP_IS_REPEATER
+            role_on_before_reboot();
             (void)app_plat_ota_apply_now();
+#else
+            /* Obey the same save barrier and retry delay as the final frame. */
+            comp_apply_pending_ota();
+#endif
         }
 
         if (g_low_batt_sleep_req != 0u) {
@@ -699,13 +700,13 @@ void app_main(void) {
             app_plat_poweroff_hw();
         }
 
-        if (g_node_state.flags & NODE_FLAG_REBOOT) {
+        if ((g_node_state.flags & NODE_FLAG_REBOOT) && !(APP_IS_REPEATER && g_cli_prefs.erase_req)) {
 #ifdef MC_ALERT_FEATURE
             if (!APP_IS_REPEATER) mc_alert_silence();
 #endif
             g_node_state.flags = (u16)(g_node_state.flags & (u16)~NODE_FLAG_REBOOT);
             if (!role_force_save(1u)) continue;
-            role_factory_reset();
+            if (!role_factory_reset()) continue;
             app_plat_reboot_hw();
         }
 

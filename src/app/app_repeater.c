@@ -328,9 +328,8 @@ static void rep_flush_all_before_shutdown(void) {
         if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
             mc_ota_sync_active_policy((const ReleasePolicy *)&g_rptr_ota_policy);
         }
-        u32 res = mc_repeater_flush_dirty_force(&g_node_state, ps, fl, mcrs_base, app_plat_scratch_4k(),
-                                                hal_millis(), &g_persist_retry, app_rt_serial_log_cb);
-        if ((res & 4u) != 0u) app_plat_erase_legacy_rptr(mcrs_base);
+        (void)mc_repeater_flush_dirty_force(&g_node_state, ps, fl, mcrs_base, app_plat_scratch_4k(),
+                                            hal_millis(), &g_persist_retry, app_rt_serial_log_cb);
     }
     if (clk_dirty != 0u && !was_erase) {
         g_node_state.flags = (u16)(g_node_state.flags & (u16)~0x0800u);
@@ -352,13 +351,23 @@ void role_poll_save(u32 now_ms, u32 force) {
     if ((pd | g_rptr_hash_dirty | g_cli_prefs.prefs_dirty) != 0u) {
         mc_ota_sync_active_policy((const ReleasePolicy *)&g_rptr_ota_policy);
     }
-    u32 res = mc_repeater_flush_dirty(&g_node_state, ps, app_plat_flash_ops(), mcrs_base,
-                                      app_plat_scratch_4k(), now_ms, &g_persist_retry, app_rt_serial_log_cb);
-    if ((res & 4u) != 0u) app_plat_erase_legacy_rptr(mcrs_base);
+    (void)mc_repeater_flush_dirty(&g_node_state, ps, app_plat_flash_ops(), mcrs_base,
+                                  app_plat_scratch_4k(), now_ms, &g_persist_retry, app_rt_serial_log_cb);
 }
 
 u32  role_force_save(u32 for_reboot)       { (void)for_reboot; return 1u; }
-void role_factory_reset(void)              {}
+#if defined(ARCH_ARM)
+u32 app_repeater_erase_legacy(const FlashOps *fl, u32 mcrs_base) {
+    u32 flash_base = g_board_desc.flash_data_addr;
+    if (flash_base != 0u && flash_base != mcrs_base) {
+        for (u32 off = 0u; off < 16384u; off += 4096u)
+            if (!mc_storage_erase_verified(fl, flash_base + off)) return 0u;
+    }
+    return 1u;
+}
+#endif
+
+u32  role_factory_reset(void)              { return 1u; }
 void role_on_before_poweroff(u32 now_ms)   { (void)now_ms; rep_flush_all_before_shutdown(); }
 void role_on_before_reboot(void)           { rep_flush_all_before_shutdown(); }
 

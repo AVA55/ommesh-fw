@@ -106,6 +106,7 @@
 #define NODE_OFF_ADVERT_LOC_POLICY       (2640)
 #define NODE_OFF_TZ_QUARTER_HRS          (2641)
 #define NODE_OFF_ADC_MULT_X1000          (2642)
+#define MC_ADC_SCALE_LSB                 (0x8000)
 #define NODE_OFF_GPS_PERIOD_S            (2644)
 #define NODE_OFF_TEMP_DC                 (2646)
 #define NODE_OFF_SEEN                    (2648)

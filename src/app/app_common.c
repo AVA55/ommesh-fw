@@ -432,27 +432,30 @@ u32 app_techo_rollback(void) {
 #endif
 }
 
+/* Preserve the Pro Micro recovery map, including the legacy stores.
+ * The active native identity pair is erased last. No OTA gaps are filled. */
+u32 app_promicro_wipe_verified(const FlashOps *fl) {
+    static const struct { u32 base, size; } ranges[] = {
+        { 0x0007B000u, 0x00002000u }, /* r90 identity */
+        { 0x0008A000u, 0x00004000u }, /* BLE bonds + UI */
+        { 0x000D1000u, 0x00005000u }, /* MCRS-LNT */
+        { 0x000D9000u, 0x00011000u }, /* record + shared log */
+        { LFS_UPSTREAM_ADDR, LFS_UPSTREAM_SIZE },
+        { 0x0008F000u, 0x00042000u }, /* native MCRS/MCLG */
+    };
+    for (u32 i = 0u; i < sizeof(ranges) / sizeof(ranges[0]); ++i) {
+        for (u32 left = ranges[i].size; left; left -= OTA_SECTOR_SIZE) {
+            if (!mc_storage_erase_verified(fl, ranges[i].base + left - OTA_SECTOR_SIZE)) return 0u;
+        }
+    }
+    return 1u;
+}
+
 #if defined(TARGET_BOARD_PROMICRO) && defined(ROLE_COMPANION)
 #include "promicro_recovery_usb.h"
 
-static void _arm_promicro_erase_range(u32 base, u32 len) {
-    for (u32 off = 0u; off + OTA_SECTOR_SIZE <= len; off += OTA_SECTOR_SIZE) {
-        hal_wdt_feed();
-        _app_fl_erase(NULL, base + off, OTA_SECTOR_SIZE);
-    }
-}
-
-static void _arm_promicro_wipe_storage(void) {
-    _arm_promicro_erase_range(0x0007B000u, 0x00002000u); /* legacy r90 identity pair */
-    _arm_promicro_erase_range(0x0008A000u, 0x00004000u); /* BLE bonds + UI prefs */
-    _arm_promicro_erase_range(0x0008F000u, 0x00042000u); /* Companion MCRS/MCLG + 0x9C000 */
-    _arm_promicro_erase_range(0x000D1000u, 0x00005000u); /* MCRS-LNT area 0 */
-    _arm_promicro_erase_range(0x000D9000u, 0x00011000u); /* RECORD + shared log / OTA trial */
-    _arm_promicro_erase_range(LFS_UPSTREAM_ADDR, LFS_UPSTREAM_SIZE); /* LittleFS */
-}
-
 static void _arm_promicro_recovery_reset(void) {
-    _arm_promicro_wipe_storage();
+    if (!app_promicro_wipe_verified(&g_app_flash_ops)) return;
     for (u32 i = 0u; i < 20u; i++) {
         hal_wdt_feed();
         hal_serial_poll();
@@ -604,26 +607,6 @@ u32 app_plat_promicro_guarded_boot(NodeState *node, u32 *out_loaded) {
     (void)node; (void)out_loaded;
 #endif
     return 0u;
-}
-
-void app_plat_factory_wipe_comp(u32 mcrs_base, u32 mcrs_size, u32 mcrs_lent) {
-    if (g_nrf_sim_flash_ptr != 0u) return;
-#if defined(TARGET_BOARD_PROMICRO) && defined(ROLE_COMPANION)
-    (void)mcrs_base; (void)mcrs_size; (void)mcrs_lent;
-    _arm_promicro_wipe_storage();
-#else
-    if (mcrs_lent == 0u && mcrs_base != 0u) {
-        u32 sz = (mcrs_size != 0u) ? mcrs_size : 0x10000u;
-        for (u32 off = 0u; off + OTA_SECTOR_SIZE <= sz; off += OTA_SECTOR_SIZE) {
-            hal_wdt_feed();
-            _app_fl_erase(NULL, mcrs_base + off, OTA_SECTOR_SIZE);
-        }
-    }
-    _app_fl_erase(NULL, BLE_BONDS_FLASH_A, OTA_SECTOR_SIZE);
-    _app_fl_erase(NULL, BLE_BONDS_FLASH_B, OTA_SECTOR_SIZE);
-    _app_fl_erase(NULL, UI_PREFS_FLASH_A, OTA_SECTOR_SIZE);
-    _app_fl_erase(NULL, UI_PREFS_FLASH_B, OTA_SECTOR_SIZE);
-#endif
 }
 
 void app_plat_erase_legacy_rptr(u32 mcrs_base) {
@@ -1048,16 +1031,6 @@ u32 app_plat_migrate_upstream_key(u8 *pub32, u8 *prv64) {
     (void)pub32; (void)prv64;
 #endif
     return 0u;
-}
-
-void app_plat_factory_wipe_comp(u32 mcrs_base, u32 mcrs_size, u32 mcrs_lent) {
-    (void)mcrs_base; (void)mcrs_size; (void)mcrs_lent;
-    if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u) return;
-    u32 lim = g_esp_comp_size;
-    for (u32 off = 0u; off + 0x1000u <= lim; off += 0x1000u) {
-        hal_wdt_feed();
-        g_esp_flash_ops.erase(g_esp_flash_ops.ctx, g_esp_comp_base + off, 0x1000u);
-    }
 }
 
 u32 app_plat_comp_load_mcrs(NodeState *node) {

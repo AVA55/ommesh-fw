@@ -125,7 +125,47 @@ static void reset_state(void) {
     qspi_last_off = 0u;
 }
 
+extern u32 app_promicro_wipe_verified(const FlashOps *fl);
+static u8 reset_pages[256];
+static u32 reset_last, reset_fail;
+
+static i32 reset_read(void *ctx, u32 addr, u8 *buf, u32 len) {
+    (void)ctx;
+    if (addr >= 0x100000u || !reset_pages[addr >> 12]) return MC_FL_ERR;
+    memset(buf, 0xff, len);
+    if (addr == reset_fail) buf[len - 1u] = 0u;
+    return MC_FL_OK;
+}
+
+static i32 reset_erase(void *ctx, u32 addr, u32 len) {
+    (void)ctx;
+    if (addr >= 0x100000u || len != 4096u || (addr & 4095u)) return MC_FL_ERR;
+    reset_last = addr;
+    ++reset_pages[addr >> 12];
+    return MC_FL_OK;
+}
+
+static void test_promicro_reset(void) {
+    const FlashOps fl = { reset_read, 0, reset_erase, 0 };
+    reset_fail = 0xD9000u;
+    CHECK(!app_promicro_wipe_verified(&fl) && !reset_pages[0x8F] && !reset_pages[0x90],
+          "failed reset preserves native identity");
+    memset(reset_pages, 0, sizeof(reset_pages));
+    reset_fail = 0u;
+    CHECK(app_promicro_wipe_verified(&fl), "verified Pro Micro reset");
+    u32 correct = 1u;
+    for (u32 i = 0; i < 256u; i++) {
+        u32 wanted = (i >= 0x7B && i < 0x7D) || (i >= 0x8A && i < 0x8E) ||
+                     (i >= 0x8F && i < 0xD6) || (i >= 0xD9 && i < 0xEA) ||
+                     (i >= 0xED && i < 0xF4);
+        if (reset_pages[i] != wanted) correct = 0u;
+    }
+    CHECK(correct && reset_last == 0x8F000u, "exact recovery ranges, no gap or double erase");
+    t_pass("promicro_verified_reset_map");
+}
+
 void test_main(void) {
+    test_promicro_reset();
     u8 data[32], out[32];
     for (u32 i = 0u; i < sizeof(data); i++) data[i] = (u8)(i * 3u + 1u);
 

@@ -227,7 +227,9 @@ u32                    app_plat_trial_boot(u8 *log_buf, u32 log_cap);
 void                   app_plat_ota_confirm(u32 trial_boot, u32 radio_ok);
 u32                    app_plat_ota_apply_now(void);
 u32                    app_plat_migrate_upstream_key(u8 *pub32, u8 *prv64);
-void                   app_plat_factory_wipe_comp(u32 mcrs_base, u32 mcrs_size, u32 mcrs_lent);
+#if defined(ARCH_ARM)
+u32 app_promicro_wipe_verified(const FlashOps *fl);
+#endif
 u32                    app_plat_comp_load_mcrs(NodeState *node);
 u32                    app_plat_comp_init_native_id_addr(u32 *out_base, u32 *out_size);
 void                   app_plat_comp_legacy_id_fallback(NodeState *node);
@@ -390,7 +392,10 @@ void role_tick_1hz(u32 now_ms);
 void role_tick_loop(u32 now_ms, u32 *active_net);
 void role_poll_save(u32 now_ms, u32 force);
 u32  role_force_save(u32 for_reboot);
-void role_factory_reset(void);
+u32  role_factory_reset(void);
+#if !APP_IS_REPEATER
+void comp_apply_pending_ota(void);
+#endif
 void role_on_ota_post(u8 op, u32 now_ms);
 void role_stop_ble(void);
 void role_on_before_poweroff(u32 now_ms);

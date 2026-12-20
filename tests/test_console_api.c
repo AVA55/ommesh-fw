@@ -422,7 +422,7 @@ static void test_sec01_operational(void) {
     wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1770000000u);
 
     n = rptr_cmd("erase");
-    expect_eq("rptr: erase (serial)", t_resp, n, "File system erase: OK");
+    expect_eq("rptr: erase (serial)", t_resp, n, "File system erase: pending");
 
     n = rptr_cmd_remote(1770000100u, "erase");
     expect_eq("rptr: erase (remote rejected)", t_resp, n, "Unknown command");
@@ -1724,6 +1724,8 @@ static u32 g_cfl_fail_er_hi  = 0u;
 static u32 g_cfl_noop_er_lo  = 0u;
 static u32 g_cfl_noop_er_hi  = 0u;
 static u32 g_cfl_addr_bias   = 0u;
+static u32 g_reset_calls;
+u32 app_companion_begin_reset(void) { g_reset_calls++; return ERR_CODE_FILE_IO_ERROR; }
 
 static u32 cfl_read(void *ctx, u32 addr, u8 *dst, u32 len) {
     (void)ctx;
@@ -1998,6 +2000,26 @@ static void test_sec17_persistence(void) {
     g_comp_contact_cnt = 0u;
     g_comp_contacts_dirty = 0u;
     g_comp_mclg_off = 0u;
+
+    {
+        u8 in[9] = { '<', 6u, 0u, CMD_FACTORY_RESET, 'r','e','s','e','x' };
+        u8 out[32];
+        g_reset_calls = 0u;
+        mc_companion_handle_frame(t_node_c, in, sizeof(in), out, sizeof(out));
+        expect_cond("reset: bad confirmation cannot reach flash", !g_reset_calls, "rejected");
+        in[8] = 't';
+        g_comp_contact_cnt = 4u;
+        g_comp_contacts_dirty = 1u;
+        wr_le16(t_node_c + NODE_OFF_FLAGS, 0u);
+        u32 len = mc_companion_handle_frame(t_node_c, in, sizeof(in), out, sizeof(out));
+        expect_cond("reset: failed erase returns FILE_IO_ERROR and keeps RAM",
+                    g_reset_calls == 1u && len == 5u && out[3] == RESP_CODE_ERR &&
+                    out[4] == ERR_CODE_FILE_IO_ERROR && g_comp_contact_cnt == 4u &&
+                    g_comp_contacts_dirty && !(rd_le16(t_node_c + NODE_OFF_FLAGS) & NODE_FLAG_REBOOT),
+                    "no reboot");
+        g_comp_contact_cnt = 0u;
+        g_comp_contacts_dirty = 0u;
+    }
 
     /* Verify CMD_DEVICE_QUERY reports COMP_MAX_CONTACTS (350 => 175 * 2) */
     {

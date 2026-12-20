@@ -303,9 +303,9 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 *crt, "src/proto/storage_fs.c", "src/app/app_common.c",
                 "arch/arm/hal/nvmc_rng.S", "tests/test_arm_flashops.c",
             ]))
-        if arch == "xtensa":
-            arch_suites.append(("comp-identity", "xtensa-comp-identity", arch, [
-                *crt, "src/proto/storage_fs.c",
+        if arch in ("rv32", "xtensa"):
+            arch_suites.append(("comp-identity", f"{arch}-comp-identity", arch, [
+                *crt, *xt_div, "src/proto/storage_fs.c",
                 "src/app/app_common.c", "src/app/app_runtime.c",
                 "tests/test_comp_identity_reboot.c",
             ]))
