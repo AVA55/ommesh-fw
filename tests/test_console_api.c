@@ -6000,7 +6000,7 @@ static void test_sec33_tempradio_gps_readonly(void) {
 }
 
 extern u32  g_comp_contact_floor;
-extern void mc_companion_upsert_advert(void *node, const void *pkt);
+extern u32  mc_companion_rx_packet(void *node, const void *pkt, u8 *push, void *reply);
 extern u32  mc_companion_poll_iter_frame(u8 *out_frame);
 
 static void contact_sync_start(u32 since, u8 *out) {
@@ -6008,6 +6008,41 @@ static void contact_sync_start(u32 since, u8 *out) {
     wr_le32(cmd + 1u, since);
     expect_cond("contacts: start", t20_comp_cmd(cmd, sizeof(cmd), out, 260u) == 8u &&
                 out[3] == RESP_CODE_CONTACTS_START, "start");
+}
+
+static void test_contact_sync_interleaved(void) {
+    sec_begin("Contacts edited on the other link while streaming");
+    init_nodes();
+    u8 out[260], add[36] = { CMD_ADD_UPDATE_CONTACT, 1u };
+    add[33] = MC_ADV_TYPE_CHAT;
+    const u32 now = 1850000000u;
+    g_comp_active_link = 1u;
+    g_comp_contact_cnt = g_comp_contact_floor = 0u;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, now);
+    for (add[1] = 1u; add[1] <= 2u; ++add[1])
+        t20_comp_cmd(add, sizeof(add), out, sizeof(out));
+    contact_sync_start(0u, out);
+    expect_cond("contacts: streamed A", mc_companion_poll_iter_frame(out) == 151u &&
+                out[4] == 1u && out[37] == 0u, "old A");
+    g_comp_active_link = 2u;
+    add[34] = 1u;
+    for (add[1] = 1u; add[1] <= 2u; ++add[1]) {
+        wr_le32(t_node_c + NODE_OFF_RTC_SEC, now + add[1]);
+        t20_comp_cmd(add, sizeof(add), out, sizeof(out));
+    }
+    g_comp_active_link = 1u;
+    expect_cond("contacts: streamed B", mc_companion_poll_iter_frame(out) == 151u &&
+                out[4] == 2u && out[37] == 1u, "live B");
+    expect_cond("contacts: cursor cannot pass edited A", mc_companion_poll_iter_frame(out) == 8u &&
+                out[3] == RESP_CODE_END_OF_CONTACTS && rd_le32(out + 4u) == now, "bounded END");
+    contact_sync_start(rd_le32(out + 4u), out);
+    expect_cond("contacts: recover A and converge", mc_companion_poll_iter_frame(out) == 151u &&
+                out[4] == 1u && out[37] == 1u && mc_companion_poll_iter_frame(out) == 151u &&
+                out[4] == 2u && mc_companion_poll_iter_frame(out) == 8u &&
+                rd_le32(out + 4u) == now + 2u, "next sync");
+    contact_sync_start(now + 2u, out);
+    expect_cond("contacts: no repeated changes", mc_companion_poll_iter_frame(out) == 8u, "empty");
+    sec_end();
 }
 
 static void test_sec34_contact_clock(void) {
@@ -6065,7 +6100,8 @@ static void test_sec34_contact_clock(void) {
     wr_le32(pay + 32u, now + 30u);
     pay[100] = MC_ADV_TYPE_CHAT | MC_ADV_NAME_MASK;
     pay[101] = 'Z';
-    mc_companion_upsert_advert(t_node_c, t_adv_pkt);
+    t_adv_pkt[PKT_OFF_HEADER] = (MC_PT_ADVERT << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD;
+    mc_companion_rx_packet(t_node_c, t_adv_pkt, out, 0);
     expect_cond("contacts: accepted advert without changing RTC", g_comp_contacts_dirty &&
                 g_comp_contacts[32] == 'Z' && rd_le32(t_node_c + NODE_OFF_RTC_SEC) == old + 1u, "accepted");
     contact_sync_start(now, out);
@@ -6076,7 +6112,7 @@ static void test_sec34_contact_clock(void) {
     u32 stamp = n == 151u ? rd_le32(out + 147u) : now;
     expect_cond("contacts: no unchanged B, cursor follows A", mc_companion_poll_iter_frame(out) == 8u &&
                 out[3] == RESP_CODE_END_OF_CONTACTS && rd_le32(out + 4u) == stamp, "cursor");
-    mc_companion_upsert_advert(t_node_c, t_adv_pkt); /* Replay must stay filtered. */
+    mc_companion_rx_packet(t_node_c, t_adv_pkt, out, 0); /* Replay must stay filtered. */
     contact_sync_start(stamp, out);
     expect_cond("contacts: unchanged sync is empty", mc_companion_poll_iter_frame(out) == 8u &&
                 out[3] == RESP_CODE_END_OF_CONTACTS, "empty");
@@ -6112,6 +6148,28 @@ static void test_sec34_contact_clock(void) {
                 mc_companion_poll_iter_frame(out) == 151u && out[4] == 0xB2u && out[37] == 3u &&
                 rd_le32(out + 147u) == now + 61u && mc_companion_poll_iter_frame(out) == 8u &&
                 rd_le32(out + 4u) == now + 61u && rd_le32(t_node_c + NODE_OFF_RTC_SEC) == now + 60u, "B changed");
+    /* Remove the newest record, reload with an old clock, then remove the
+     * final record too. Neither snapshot may lose the phone's cursor. */
+    g_cfl_addr_bias = 0x92000u;
+    u8 remove[33] = { CMD_REMOVE_CONTACT, 0xB2u };
+    for (u32 left = 1u; ; --left) {
+        expect_cond("contacts: delete newest", t20_comp_cmd(remove, sizeof(remove), out, sizeof(out)) == 4u &&
+                    out[3] == RESP_CODE_OK && g_comp_contact_cnt == left, "remove");
+        expect_cond("contacts: save after removal", mc_companion_save_contacts(&k_con_fl, base, size), "save");
+        g_comp_contact_cnt = g_comp_mclg_off = g_comp_contact_floor = 0u;
+        memset(g_comp_contacts, 0, COMP_MAX_CONTACTS * COMP_CONT_STRIDE);
+        expect_cond("contacts: restored cursor after removal",
+                    mc_companion_load_contacts(&k_con_fl, base, size, g_con_scratch) &&
+                    g_comp_contact_cnt == left && g_comp_contact_floor == now + 61u, "reload");
+        if (!left) break;
+        remove[1] = 0xA1u;
+    }
+    g_cfl_addr_bias = 0u;
+    wr_le32(t_node_c + NODE_OFF_RTC_SEC, old);
+    t20_comp_cmd(add, sizeof(add), out, sizeof(out));
+    contact_sync_start(now + 61u, out);
+    expect_cond("contacts: first new edit after empty reboot", mc_companion_poll_iter_frame(out) == 151u &&
+                rd_le32(out + 147u) == now + 62u && mc_companion_poll_iter_frame(out) == 8u, "visible");
     sec_end();
 }
 
@@ -6154,6 +6212,7 @@ void test_main(void) {
     test_sec32_ble_sync_and_iter_owner();
     test_sec33_tempradio_gps_readonly();
     test_sec34_contact_clock();
+    test_contact_sync_interleaved();
 
     t_puts("\n=== CONSOLE API SUMMARY: PASS=");
     t_put_u32(g_total_pass);
