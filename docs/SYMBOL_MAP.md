@@ -46,7 +46,7 @@
 | `hal` | `uart_usb_jtag.S` | — | — | 297 |
 | `hal` | `usb_jtag.S` | — | 192 | — |
 | `hal` | `wdt_clk.S` | — | 909 | 1291 |
-| `hal` | `wifi_c6.S` | — | 2191 | — |
+| `hal` | `wifi_c6.S` | — | 2192 | — |
 | `hal` | `wifi_s3.S` | — | — | 2755 |
 
 ## Global Symbols by Subsystem
@@ -275,17 +275,17 @@
 | `hal_wdt_arm_20s` | func | `clock_rtc.S:L273-L286` (14L) | `wdt_clk.S:L134-L159` (26L) | `wdt_clk.S:L155-L173` (19L) |
 | `hal_wdt_disable` | func | `clock_rtc.S:L293-L295` (3L) | `wdt_clk.S:L92-L122` (31L) | `wdt_clk.S:L95-L144` (50L) |
 | `hal_wdt_feed` | func | `clock_rtc.S:L255-L260` (6L) | `wdt_clk.S:L165-L179` (15L) | `wdt_clk.S:L178-L189` (12L) |
-| `hal_wifi_deinit` | func | — | `wifi_c6.S:L2102-L2165` (64L) | `wifi_s3.S:L2630-L2713` (84L) |
-| `hal_wifi_diag` | func | — | `wifi_c6.S:L2170-L2191` (22L) | `wifi_s3.S:L2720-L2755` (36L) |
+| `hal_wifi_deinit` | func | — | `wifi_c6.S:L2103-L2166` (64L) | `wifi_s3.S:L2630-L2713` (84L) |
+| `hal_wifi_diag` | func | — | `wifi_c6.S:L2171-L2192` (22L) | `wifi_s3.S:L2720-L2755` (36L) |
 | `hal_wifi_init` | func | — | `wifi_c6.S:L1216-L1278` (63L) | `wifi_s3.S:L1635-L1680` (46L) |
 | `hal_wifi_poll_rx` | func | — | `wifi_c6.S:L1738-L1862` (125L) | `wifi_s3.S:L1690-L1806` (117L) |
 | `hal_wifi_read_mac` | func | — | `wifi_c6.S:L151-L162` (12L) | `wifi_s3.S:L346-L358` (13L) |
-| `hal_wifi_recover` | func | — | `wifi_c6.S:L2008-L2090` (83L) | `wifi_s3.S:L2251-L2312` (62L) |
+| `hal_wifi_recover` | func | — | `wifi_c6.S:L2009-L2091` (83L) | `wifi_s3.S:L2251-L2312` (62L) |
 | `hal_wifi_rf_sleep` | func | — | — | `wifi_s3.S:L2392-L2486` (95L) |
 | `hal_wifi_rf_wake` | func | — | — | `wifi_s3.S:L2493-L2620` (128L) |
 | `hal_wifi_set_bssid` | func | — | `wifi_c6.S:L171-L221` (51L) | `wifi_s3.S:L579-L619` (41L) |
 | `hal_wifi_set_channel` | func | — | `wifi_c6.S:L316-L462` (147L) | `wifi_s3.S:L751-L966` (216L) |
-| `hal_wifi_tx_raw` | func | — | `wifi_c6.S:L1872-L1994` (123L) | `wifi_s3.S:L2005-L2095` (91L) |
+| `hal_wifi_tx_raw` | func | — | `wifi_c6.S:L1872-L1995` (124L) | `wifi_s3.S:L2005-L2095` (91L) |
 | `hal_wifi_tx_wait_ack` | func | — | — | `wifi_s3.S:L2108-L2160` (53L) |
 | `hal_wifi_wmac_init` | func | — | `wifi_c6.S:L1533-L1727` (195L) | — |
 | `hal_woke_from_low_batt` | func | `clock_rtc.S:L302-L305` (4L) | `wdt_clk.S:L185-L188` (4L) | `wdt_clk.S:L1044-L1064` (21L) |

@@ -21,6 +21,7 @@ static u32         sx_max_payload_ms = 3934u;
 static u32         sx_activity_at_ms = 0u;
 static u8          sx_activity_valid = 0u;
 static u8          sx_header_seen    = 0u;
+static u8          sx_initialized    = 0u;
 static u8          sx_tx_buf[272] __attribute__((aligned(4)));
 static u8          sx_rx_buf[272] __attribute__((aligned(4)));
 
@@ -206,6 +207,7 @@ u32 sx1262_cad_timeout_ms(const RadioParams *cfg) {
 }
 
 u32 sx1262_init(const RadioParams *cfg) {
+    sx_initialized = 0u;
     memcpy(&sx_cfg, cfg, sizeof(sx_cfg));
     if (sx_cfg.sync_word_hi == 0u && sx_cfg.sync_word_lo == 0u) {
         sx_cfg.sync_word_hi = 0x14u;
@@ -309,7 +311,9 @@ u32 sx1262_init(const RadioParams *cfg) {
         sx_modify_reg(SX1262_REG_HELTEC_V4_PATCH, 0x01u, 0x00u);
     }
 
-    return sx1262_set_rx();
+    u32 rc = sx1262_set_rx();
+    if (rc == 0u) sx_initialized = 1u;
+    return rc;
 }
 
 u32 sx1262_set_rx(void) {
@@ -555,6 +559,7 @@ u32 sx1262_cad(void) {
 }
 
 i32 sx1262_get_rssi_inst(void) {
+    if (!sx_initialized) return 0;
     u8 raw = 0u;
     if (sx_cmd_read(SX1262_CMD_GET_RSSI_INST, 0, 0u, &raw, 1u) != 0u) return 0;
     if (raw == 0u || raw == 0xFFu) return 0;
@@ -606,6 +611,7 @@ static u32 sx_rx_activity(u16 irq, u32 now_ms) {
 }
 
 u32 sx1262_is_receiving(u32 now_ms) {
+    if (!sx_initialized) return 0u;
     u16 irq;
     return sx_get_irq(&irq) == 0u ? sx_rx_activity(irq, now_ms) : 0u;
 }
@@ -614,7 +620,7 @@ u32 sx1262_is_receiving(u32 now_ms) {
  * count as a quiet sample. Leave completion/error IRQs for the RX poll. */
 i32 sx1262_idle_rssi(u32 now_ms) {
     u16 irq;
-    if (sx_get_irq(&irq) != 0u ||
+    if (!sx_initialized || sx_get_irq(&irq) != 0u ||
         (irq & (SX1262_IRQ_RX_DONE | SX1262_IRQ_CRC_ERR | SX1262_IRQ_TIMEOUT)) ||
         sx_rx_activity(irq, now_ms)) return 0;
     return sx1262_get_rssi_inst();
@@ -624,6 +630,7 @@ i32 sx1262_idle_rssi(u32 now_ms) {
  * so downstream forwarding echoes are never missed. Uses auto-expiring
  * sx1262_is_receiving() plus live RSSI >= noise_floor + 12 dB. */
 u32 sx1262_channel_active(i16 noise_floor_dbm) {
+    if (!sx_initialized) return 0u;
     u32 (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
     if (sx1262_is_receiving(ms_fn ? ms_fn() : 0u) != 0u) {
         return 1u;
@@ -638,6 +645,7 @@ u32 sx1262_channel_active(i16 noise_floor_dbm) {
 /* True SX1262 AGC reset (matches meshcore-dev SX126xReset.h & meshcore_rust sx1262.rs:616-640):
  * warm sleep powers down the analog front end, NSS wake + full calibrate + image cal + RX settings. */
 void sx1262_agc_reset(void) {
+    if (!sx_initialized) return;
     u32 (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
     if (sx1262_is_receiving(ms_fn ? ms_fn() : 0u) != 0u) return;
 
@@ -670,6 +678,7 @@ void sx1262_agc_reset(void) {
 }
 
 u32 sx1262_sleep(void) {
+    sx_initialized = 0u;
     hal_radio_fem_mode(0u);
     (void)sx_set_standby();
     (void)sx_clear_irq(SX1262_IRQ_ALL);

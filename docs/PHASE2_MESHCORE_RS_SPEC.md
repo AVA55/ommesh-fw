@@ -113,7 +113,7 @@ Reuses `mc_aes128_expand_key` + `mc_aes128_encrypt_block` (NO duplicate AES S-bo
 - **`mc_storage_save_pair_safe`** — never erases active slot on peer-sector read error (#59); `lend`/`take_back` zeroes rescue magic instead of erasing live sector (#61/#62)!
 - **`mc_lfs_read_upstream_key`** — read-only LittleFS v1 block/CTZ scanner for migrating `_main.id` from `0xED000..0xF4000` (dev.23!).
 - **`mc_crash_record / mc_crash_format`** — persists and formats `last reset: E01..E08`!
-- **`mc_noise_floor_update`** — EWMA noise floor tracker!
+- **`mc_noise_floor_poll`** — bounded 64-sample/128-attempt idle-RSSI noise floor tracker (RS r291 `noise.rs`)!
 
 ### 3.4 `sensors_gps_ui.S` (CayenneLPP, I2C Sensors, Coherent GPS NMEA, Role-Split Russian UI)
 - **`mc_lpp_add_temp / hum / baro / volt / curr / power / gps`** — exact CayenneLPP big-endian wire encoding.

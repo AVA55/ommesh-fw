@@ -226,6 +226,7 @@ u32 lr2021_cad_timeout_ms(const RadioParams *cfg) {
 
 u32 lr2021_init(const RadioParams *cfg) {
     if (!cfg) return 3u;
+    lr_initialized = 0u;
     memcpy(&lr_cfg, cfg, sizeof(lr_cfg));
     lr_cal_freq_hz = 0u;
 
@@ -304,8 +305,9 @@ u32 lr2021_init(const RadioParams *cfg) {
     u8 txp[2] = { pe[2], LR_PA_RAMP_48U };
     if ((err = lr_write(LR2021_CMD_SET_TX_PARAMS, txp, 2u)) != 0u) return err;
 
-    lr_initialized = 1u;
-    return lr2021_set_rx();
+    u32 rc = lr2021_set_rx();
+    if (rc == 0u) lr_initialized = 1u;
+    return rc;
 }
 
 u32 lr2021_set_rx(void) {
@@ -620,6 +622,7 @@ void lr2021_agc_reset(void) {
 }
 
 u32 lr2021_sleep(void) {
+    lr_initialized = 0u;
     (void)lr_standby();
     (void)lr_clear_irq(0xFFFFFFFFu);
     u8 cfg = 0x00u; /* cold sleep, no retention, no RTC wake */

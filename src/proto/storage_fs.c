@@ -952,6 +952,7 @@ static void nf_publish_ui(i32 floor_dbm) {
  * serial, BLE and incoming LoRa packets get serviced even on a noisy link. */
 u32 mc_noise_floor_poll(McNoiseFloor *nf, u32 now_ms,
                         i32 (*sample)(u32), u32 (*millis)(void)) {
+    if (!nf || !sample || !millis) return 0u;
     if ((u32)(now_ms - nf->last_start_ms) >= 2000u) {
         nf->last_start_ms = now_ms;  /* don't replay missed intervals */
         nf->remaining = 128u;

@@ -586,6 +586,9 @@ int test_main(void) {
     /* 11. Radio Driver (SX1262 on ARM/Xtensa, LR2021 on RV32) via Mock HAL */
 #if defined(ARCH_RV32)
     mock_hal_reset();
+    mock_inst_raw = 111u; mock_inst_reads = 0u;
+    CHECK_EQ(lr2021_idle_rssi(0u), 0, "lr2021_nf_before_init");
+    CHECK_EQ(mock_cmd_count, 0u, "lr2021_nf_before_init_no_spi");
     g_node[NODE_OFF_RADIO + RCFG_OFF_FLAGS] = 0x01u; /* XTAL mode (no TCXO) */
     CHECK_EQ(lr2021_init(g_node + NODE_OFF_RADIO), 0, "lr2021_init");
     CHECK(mock_reset_count >= 1, "lr2021_reset_called");
@@ -653,6 +656,9 @@ int test_main(void) {
     t_pass("radio_lr2021_mock_init_tx_rx_cad");
 #else
     mock_hal_reset_state();
+    mock_inst_raw = 223u; mock_inst_reads = 0u;
+    CHECK_EQ(sx1262_idle_rssi(0u), 0, "sx1262_nf_before_init");
+    CHECK_EQ(mock_cmd_count, 0u, "sx1262_nf_before_init_no_spi");
     CHECK_EQ(sx1262_init(g_node + NODE_OFF_RADIO), 0, "sx1262_init");
     CHECK(mock_reset_count >= 1, "sx1262_reset_called");
     CHECK_EQ(mock_reg_rxgain, 0x96, "sx1262_rx_boost");

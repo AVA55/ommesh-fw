@@ -52,7 +52,6 @@ static u32    s_gps_line_len;
 static u32    s_gps_applied_rmc_cnt;
 u8            g_duty_st[24] __attribute__((aligned(4)));
 static McNoiseFloor s_nf;
-static u32 s_nf_radio_ready;
 #if !APP_IS_REPEATER
 u8            g_telem_buf[128]    __attribute__((aligned(4)));
 u8            g_app_line_buf[128] __attribute__((aligned(4)));
@@ -331,7 +330,7 @@ void app_rt_gps_1hz_tick(u32 now_ms) {
 
 static void app_rt_noise_floor_poll(void) {
     u32 now = hal_millis();
-    if (!s_nf_radio_ready || g_low_batt_sleep_req ||
+    if (g_low_batt_sleep_req ||
         (g_node_state.flags & (NODE_FLAG_RADIO_DIRTY | NODE_FLAG_POWEROFF | NODE_FLAG_REBOOT))) {
         s_nf.remaining = 0u;
         return;
@@ -578,7 +577,6 @@ static void app_rt_boot(void) {
 
     u32 now = hal_millis();
     s_nf.last_start_ms   = now;
-    s_nf_radio_ready     = radio_ok;
     g_last_sec_ms        = now;
     g_last_batt_ms       = now;
     g_last_agc_ms        = now;
@@ -656,7 +654,6 @@ void app_main(void) {
             static u32 s_radio_retry_ms;
             if (s_radio_retry_ms == 0u || (i32)(now_ms - s_radio_retry_ms) >= 0) {
                 if (mc_radio_apply_pending(&g_node_state, mc_radio_init, mc_radio_set_rx)) {
-                    s_nf_radio_ready = 1u;
                     s_radio_retry_ms = 0u;
                 } else {
                     s_radio_retry_ms = now_ms + 500u;
