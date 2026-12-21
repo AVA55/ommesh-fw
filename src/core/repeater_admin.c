@@ -249,8 +249,11 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
     /* Typed ANON_REQ (1..0x1F) */
     if (kind != 0u && kind < ' ') {
         if (kind == ANON_REQ_TYPE_TIME) {
-            if (!mc_timeserve_handle_req) return 0u;
-            return mc_timeserve_handle_req(node, pkt, secret, plain, (u32)dec_len, out_reply_pkt) ? 1u : 0u;
+            u32 (*ts_fn)(NodeState *, const Packet *, const u8 *, const u8 *, u32, Packet *) =
+                (u32 (*)(NodeState *, const Packet *, const u8 *, const u8 *, u32, Packet *))
+                mc_weak_ptr((void *)mc_timeserve_handle_req);
+            if (!ts_fn) return 0u;
+            return ts_fn(node, pkt, secret, plain, (u32)dec_len, out_reply_pkt) ? 1u : 0u;
         }
         if (kind == ANON_REQ_TYPE_MCSP) {
             if (!mc_spooler_rx_anon_req || !out_reply_pkt) return 0u;

@@ -244,5 +244,39 @@ int test_main(void) {
     boot();
     CHECK_EQ(g_node_state.rtc_sec, NOW + 1u, "trusted correction survives reboot");
     t_pass("bound corrections using monotonic time");
+
+#if !MC_HAS_WIFI
+    {
+        extern u32 mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap);
+        NodeState rn;
+        Packet adv;
+        u8 resp[64];
+        memset(&rn, 0, sizeof(rn));
+        rn.role = MC_ADV_TYPE_REPEATER;
+        memcpy(rn.node_name, "NoWiFi", 7u);
+        rn.rtc_sec = NOW;
+
+        u32 rl = mc_repeater_cli(&rn, (const u8 *)"set time.serve on", 17u, resp, sizeof(resp));
+        CHECK_EQ(rl, 21u, "no-wifi set time.serve on len");
+        CHECK_MEM(resp, "Error: Wi-Fi required", 21u, "no-wifi set time.serve on err");
+
+        rl = mc_repeater_cli(&rn, (const u8 *)"get time.serve", 14u, resp, sizeof(resp));
+        CHECK_EQ(rl, 16u, "no-wifi get time.serve len");
+        CHECK_MEM(resp, "> off (no Wi-Fi)", 16u, "no-wifi get time.serve text");
+
+        rl = mc_repeater_cli(&rn, (const u8 *)"set time.serve off", 18u, resp, sizeof(resp));
+        CHECK_EQ(rl, 21u, "no-wifi set time.serve off len");
+        CHECK_MEM(resp, "OK - time gateway off", 21u, "no-wifi set time.serve off ok");
+
+        rl = mc_repeater_cli(&rn, (const u8 *)"time beacon", 11u, resp, sizeof(resp));
+        CHECK_EQ(rl, 21u, "no-wifi time beacon err len");
+        CHECK_MEM(resp, "Error: Wi-Fi required", 21u, "no-wifi time beacon err");
+
+        memset(&adv, 0, sizeof(adv));
+        CHECK_EQ(mc_advert_build_packet(&rn, &adv), 1u, "no-wifi advert built");
+        CHECK_EQ((u32)(adv.payload[100] & MC_ADV_FEAT1_MASK), 0u, "no-wifi advert omits FEAT1_TIME_SERVER");
+        t_pass("non-Wi-Fi TimeServe CLI guard and no FEAT1_TIME_SERVER advert");
+    }
+#endif
     return 0;
 }

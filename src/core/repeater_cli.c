@@ -634,8 +634,12 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         }
         return pos;
     }
-    if (mc_timeserve_cli) {
-        if ((r = mc_timeserve_cli(node, cmd, cmd_len, resp, cap)) != 0u) return r;
+    {
+        u32 (*ts_cli)(NodeState *, const u8 *, u32, u8 *, u32) =
+            (u32 (*)(NodeState *, const u8 *, u32, u8 *, u32))mc_weak_ptr((void *)mc_timeserve_cli);
+        if (ts_cli) {
+            if ((r = ts_cli(node, cmd, cmd_len, resp, cap)) != 0u) return r;
+        }
     }
     if ((pfx = mc_str_starts(cmd, cmd_len, "time ")) != 0u) {
         i32 secs_i = 0;

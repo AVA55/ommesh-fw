@@ -103,29 +103,32 @@ u32 mc_advert_build_packet(const NodeState *node, Packet *pkt) {
     );
 
     /* If repeater is serving network time, splice FEAT1_TIME_SERVER (0x4000 LE) */
-    if (node->role == MC_ADV_TYPE_REPEATER && mc_timeserve_is_serving && mc_timeserve_is_serving()) {
-        u8 flags = app[0];
-        u32 ins = (flags & MC_ADV_LATLON_MASK) ? 9u : 1u;
-        u32 tail_len = app_len - ins;
-        u32 max_tail = 30u - ins; /* 32 - (ins + 2) */
-        if (tail_len > max_tail) {
-            tail_len = max_tail;
-            /* Avoid splitting a UTF-8 continuation sequence */
-            while (tail_len > 0u && (app[ins + tail_len] & 0xC0u) == 0x80u) {
-                tail_len--;
+    {
+        u32 (*tsrv_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timeserve_is_serving);
+        if (node->role == MC_ADV_TYPE_REPEATER && tsrv_fn && tsrv_fn()) {
+            u8 flags = app[0];
+            u32 ins = (flags & MC_ADV_LATLON_MASK) ? 9u : 1u;
+            u32 tail_len = app_len - ins;
+            u32 max_tail = 30u - ins; /* 32 - (ins + 2) */
+            if (tail_len > max_tail) {
+                tail_len = max_tail;
+                /* Avoid splitting a UTF-8 continuation sequence */
+                while (tail_len > 0u && (app[ins + tail_len] & 0xC0u) == 0x80u) {
+                    tail_len--;
+                }
             }
+            if (tail_len > 0u) {
+                memmove(&app[ins + 2u], &app[ins], tail_len);
+            }
+            app[ins]      = 0x00u;
+            app[ins + 1u] = 0x40u; /* FEAT1_TIME_SERVER = 0x4000 LE */
+            flags |= MC_ADV_FEAT1_MASK;
+            if (tail_len == 0u) {
+                flags &= (u8)~MC_ADV_NAME_MASK;
+            }
+            app[0] = flags;
+            app_len = ins + tail_len + 2u;
         }
-        if (tail_len > 0u) {
-            memmove(&app[ins + 2u], &app[ins], tail_len);
-        }
-        app[ins]      = 0x00u;
-        app[ins + 1u] = 0x40u; /* FEAT1_TIME_SERVER = 0x4000 LE */
-        flags |= MC_ADV_FEAT1_MASK;
-        if (tail_len == 0u) {
-            flags &= (u8)~MC_ADV_NAME_MASK;
-        }
-        app[0] = flags;
-        app_len = ins + tail_len + 2u;
     }
 
     memcpy(&sign_msg[0], node->pub_key, MC_PUB_KEY_SIZE);

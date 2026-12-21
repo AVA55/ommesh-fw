@@ -6,6 +6,8 @@
 #include "mc_types.h"
 #include "mc_core.h"
 
+#if MC_HAS_WIFI
+
 /* Weak hooks into optional Wi-Fi TimeFetch & TimeSync modules */
 __attribute__((weak)) void hal_rng_fill(u8 *buf, u32 len);
 __attribute__((weak)) u32  mc_wifi_rt_timefetch_online(void);
@@ -503,3 +505,65 @@ u32 mc_timeserve_cli(const NodeState *node, const u8 *cmd, u32 cmd_len,
 
     return 0;
 }
+
+#else /* !MC_HAS_WIFI */
+
+static u32 tscli_eq(const u8 *cmd, u32 len, const char *s) {
+    u32 i = 0;
+    while (s[i]) {
+        if (i >= len || cmd[i] != (u8)s[i]) return 0;
+        i++;
+    }
+    return i == len;
+}
+
+static u32 tscli_pfx(const u8 *cmd, u32 len, const char *s) {
+    u32 i = 0;
+    while (s[i]) {
+        if (i >= len || cmd[i] != (u8)s[i]) return 0;
+        i++;
+    }
+    return i;
+}
+
+static u32 tscli_puts(u8 *resp, u32 cap, u32 pos, const char *s) {
+    while (*s && pos < cap) {
+        resp[pos++] = (u8)*s++;
+    }
+    return pos;
+}
+
+u32 mc_timeserve_cli(const NodeState *node, const u8 *cmd, u32 cmd_len,
+                     u8 *resp, u32 resp_cap) {
+    (void)node;
+    if (tscli_eq(cmd, cmd_len, "time beacon")) {
+        return tscli_puts(resp, resp_cap, 0, "Error: Wi-Fi required");
+    }
+    if (tscli_eq(cmd, cmd_len, "get time.serve")) {
+        return tscli_puts(resp, resp_cap, 0, "> off (no Wi-Fi)");
+    }
+    u32 pfx = tscli_pfx(cmd, cmd_len, "set time.serve ");
+    if (pfx) {
+        const u8 *arg = cmd + pfx;
+        u32 alen = cmd_len - pfx;
+        if (alen >= 1 && (arg[0] == '0' || (alen == 3 && arg[0] == 'o' && arg[1] == 'f' && arg[2] == 'f'))) {
+            return tscli_puts(resp, resp_cap, 0, "OK - time gateway off");
+        }
+        return tscli_puts(resp, resp_cap, 0, "Error: Wi-Fi required");
+    }
+    if (tscli_eq(cmd, cmd_len, "get time.beacon")) {
+        return tscli_puts(resp, resp_cap, 0, "> 0 (no Wi-Fi)");
+    }
+    if (tscli_pfx(cmd, cmd_len, "set time.beacon ")) {
+        return tscli_puts(resp, resp_cap, 0, "Error: Wi-Fi required");
+    }
+    if (tscli_eq(cmd, cmd_len, "get time.server")) {
+        return tscli_puts(resp, resp_cap, 0, "> none (no Wi-Fi)");
+    }
+    if (tscli_pfx(cmd, cmd_len, "set time.server ")) {
+        return tscli_puts(resp, resp_cap, 0, "Error: Wi-Fi required");
+    }
+    return 0;
+}
+
+#endif /* MC_HAS_WIFI */

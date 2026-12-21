@@ -2655,6 +2655,208 @@ static void test_wifi_liveness_regressions(void) {
         mc_wifi_rt_stop();
         t_pass("MQTT st=2 CONNECT TCP ARQ + CONNACK Refusal Exponential Backoff (10s -> 20s)");
     }
+
+    /* 16. Custom time.server (IPv4:port + DNS + cache) & SNTP HTTP fallback take-guard */
+    {
+        static u8 ap_mac_st[WIFI_STATE_SIZE] ALIGN4;
+        static u8 ap_net[NET_STATE_SIZE] ALIGN4;
+        static u8 eth_tmp[1536] ALIGN4;
+        static u8 eth_rep[1536] ALIGN4;
+        static u8 app_in[512] ALIGN4;
+        static u8 tf_node[NODE_STRUCT_SIZE] ALIGN4;
+        const u8 ap_mac[6]  = { 0x02,0xAA,0xBB,0xCC,0xDD,0x66 };
+        const u8 sta_mac[6] = { 0x02,0x50,0x4B,0x49,0x4F,0x01 };
+        const u8 nonce_a[8] = { 0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88 };
+        u8 out_n[8], out_t[85], tok_exp[85];
+        for (u32 i = 0u; i < 85u; i++) tok_exp[i] = (u8)(0x30u + i);
+
+        memset(tf_node, 0, sizeof(tf_node));
+        g_hal_tx_qn = 0; g_hal_tx_len = 0; g_hal_rx_len = 0;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"TfAP", 4, (const u8 *)"", 0), 0u, "TF-Custom: start STA");
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS, 0x0104A8C0u);
+        /* nw.ommesh.ru is at 1.2.3.4 (0x04030201); mock custom server listens on 192.168.4.1:8080 */
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x04030201u);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000200u);
+        mc_net_arp_update(g_wifi_net, 0x0104A8C0u, ap_mac);
+        mc_wifi_rt_set_node(tf_node);
+
+        mc_wifi_init(ap_mac_st, ap_mac, WIFI_MODE_AP, (const u8 *)"TfAP", 4, (const u8 *)"", 0);
+        ap_mac_st[WIFI_OFF_FLAGS] = 0u;
+        memcpy(ap_mac_st + WIFI_OFF_PEER_MAC, sta_mac, 6);
+        mc_net_init(ap_net, ap_mac, 1u);
+        mc_net_arp_update(ap_net, 0x0204A8C0u, sta_mac);
+        i32 srv_sk = mc_tcp_listen(ap_net, 8080u, TCP_ROLE_HTTP_OTA);
+        CHECK(srv_sk >= 0, "TF-Custom: mock HTTP server listen :8080");
+
+        /* A. Reject https:// */
+        CHECK_EQ(mc_wifi_rt_timefetch_start(nonce_a, "https://time.custom.local"), 0u, "TF-Custom: rejects https://");
+
+        /* B. Custom IPv4 literal + port (192.168.4.1:8080) connects to 192.168.4.1, NOT 1.2.3.4 */
+        CHECK_EQ(mc_wifi_rt_timefetch_start(nonce_a, "192.168.4.1:8080"), 1u, "TF-Custom: IPv4:port start");
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(1000u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "TF-Custom: IPv4 sent SYN");
+        i32 el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(rd_le32(eth_tmp + 30u), 0x0104A8C0u, "TF-Custom: IPv4 SYN dst == 192.168.4.1");
+        u32 tx_l = 0, app_l = 0, app_sk = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1005u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1010u);
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1015u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(1020u);
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1025u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK(t_strfind((const char *)app_in, app_l, "Host: 192.168.4.1\r\n") > 0, "TF-Custom: IPv4 Host header");
+        u8 http_buf[160];
+        const char *hdr = "HTTP/1.0 200 OK\r\nContent-Length: 85\r\n\r\n";
+        u32 hlen = (u32)strlen(hdr);
+        memcpy(http_buf, hdr, hlen);
+        memcpy(http_buf + hlen, tok_exp, 85u);
+        u32 rseg = mc_tcp_send(ap_net, (u32)srv_sk, http_buf, hlen + 85u, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1030u);
+        CHECK_EQ((u32)mc_wifi_rt_timefetch_take(out_n, out_t), 1u, "TF-Custom: IPv4 take == 1");
+        CHECK_MEM(out_t, tok_exp, 85u, "TF-Custom: IPv4 token exact");
+        CHECK_EQ(rd_le32(g_wifi_net + NET_OFF_DNS_RESULT), 0x04030201u, "TF-Custom: nw.ommesh.ru IP untouched");
+
+        /* C. Custom hostname (time.custom.local:8080) -> DNS lookup + restore nw.ommesh.ru + TCP + cache */
+        mc_net_init(ap_net, ap_mac, 1u);
+        mc_net_arp_update(ap_net, 0x0204A8C0u, sta_mac);
+        srv_sk = mc_tcp_listen(ap_net, 8080u, TCP_ROLE_HTTP_OTA);
+        CHECK(srv_sk >= 0, "TF-Custom: relisten :8080 for DNS test");
+
+        CHECK_EQ(mc_wifi_rt_timefetch_start(nonce_a, "time.custom.local:8080"), 1u, "TF-Custom: custom host start");
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(2000u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "TF-Custom: sent DNS query");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK(el > 60 && eth_tmp[23] == 17u, "TF-Custom: frame is UDP DNS");
+        CHECK(t_strfind((const char *)eth_tmp + 54u, (u32)el - 54u, "custom") >= 0, "TF-Custom: DNS QNAME matches");
+        CHECK_EQ(mc_wifi_rt_timefetch_online(), 1u, "TF-Custom: online stays 1 during custom DNS");
+
+        /* Reply DNS A record 192.168.4.1 */
+        u8 dns_rsp[80];
+        memset(dns_rsp, 0, sizeof(dns_rsp));
+        dns_rsp[0] = eth_tmp[42]; dns_rsp[1] = eth_tmp[43];
+        dns_rsp[2] = 0x81; dns_rsp[3] = 0x80;
+        dns_rsp[5] = 1; dns_rsp[7] = 1;
+        u32 qsec = (u32)el - 54u;
+        memcpy(dns_rsp + 12u, eth_tmp + 54u, qsec);
+        u32 aoff = 12u + qsec;
+        dns_rsp[aoff + 0] = 0xC0; dns_rsp[aoff + 1] = 0x0C;
+        dns_rsp[aoff + 3] = 1;    dns_rsp[aoff + 5] = 1;
+        dns_rsp[aoff + 11] = 4;
+        dns_rsp[aoff + 12] = 192; dns_rsp[aoff + 13] = 168;
+        dns_rsp[aoff + 14] = 4;   dns_rsp[aoff + 15] = 1;
+        u32 deth = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001u,
+                                    dns_rsp, aoff + 16u, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, deth, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2010u);
+
+        /* Next poll consumes DNS, restores nw.ommesh.ru IP (1.2.3.4), and immediately dials TCP SYN to 192.168.4.1:8080 */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(2020u);
+        CHECK_EQ(rd_le32(g_wifi_net + NET_OFF_DNS_RESULT), 0x04030201u, "TF-Custom: DNS result restored to nw.ommesh.ru");
+        CHECK_EQ(g_hal_tx_qn, 1u, "TF-Custom: dialed TCP SYN after DNS");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(rd_le32(eth_tmp + 30u), 0x0104A8C0u, "TF-Custom: TCP SYN dst == resolved 192.168.4.1");
+        tx_l = 0; app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2025u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2030u);
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2035u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(2040u);
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2045u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK(t_strfind((const char *)app_in, app_l, "Host: time.custom.local\r\n") > 0, "TF-Custom: custom Host header");
+        rseg = mc_tcp_send(ap_net, (u32)srv_sk, http_buf, hlen + 85u, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(2050u);
+        CHECK_EQ((u32)mc_wifi_rt_timefetch_take(out_n, out_t), 1u, "TF-Custom: custom host take == 1");
+        CHECK_MEM(out_t, tok_exp, 85u, "TF-Custom: custom host token exact");
+
+        /* D. Second fetch to same custom host uses cached IP (TCP SYN immediately, no DNS) */
+        CHECK_EQ(mc_wifi_rt_timefetch_start(nonce_a, "time.custom.local:8080"), 1u, "TF-Custom: 2nd start hits cache");
+        CHECK_EQ(g_wifi_app[WAPP_OFF_TF_STATE], 1u, "TF-Custom: cached host enters TF_ST_CONNECT directly");
+        mc_wifi_rt_stop();
+
+        /* E. SNTP HTTP fallback race guard: mc_wifi_rt_timefetch_take() must NOT steal SNTP token */
+        memset(tf_node, 0, sizeof(tf_node));
+        g_hal_tx_qn = 0; g_hal_tx_len = 0; g_hal_rx_len = 0;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"TfAP", 4, (const u8 *)"", 0), 0u, "TF-SNTP: start STA");
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u); /* nw.ommesh.ru -> mock AP :80 */
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 0u);          /* force SNTP + HTTP fallback */
+        mc_net_arp_update(g_wifi_net, 0x0104A8C0u, ap_mac);
+        mc_wifi_rt_set_node(tf_node);
+
+        mc_net_init(ap_net, ap_mac, 1u);
+        mc_net_arp_update(ap_net, 0x0204A8C0u, sta_mac);
+        srv_sk = mc_tcp_listen(ap_net, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA);
+        CHECK(srv_sk >= 0, "TF-SNTP: mock HTTP :80 listen");
+
+        /* Drive 5 UDP SNTP misses (tries 0..4) -> 6th (try 5) launches HTTP /time/<nonce> fallback */
+        for (u32 k = 0u; k < 6u; k++) {
+            const u8 ka_b = 0u;
+            u32 ka_l = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, 19999u, 19998u, &ka_b, 1u, eth_rep);
+            g_hal_tx_qn = 0;
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, ka_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(5000u + k * 2500u);
+        }
+        CHECK_EQ(g_wifi_app[WAPP_OFF_TF_STATE], 1u, "TF-SNTP: 6th try started HTTP fallback");
+        /* Complete TCP handshake + HTTP GET + HTTP 200 85B reply */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(20000u); /* SYN */
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        tx_l = 0; app_l = 0;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 20005u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(20010u); /* ACK */
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 20015u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(20020u); /* GET /time/... */
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 20025u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        rseg = mc_tcp_send(ap_net, (u32)srv_sk, http_buf, hlen + 85u, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(20030u); /* RX HTTP 200 -> tf_state == 4 */
+        CHECK_EQ(g_wifi_app[WAPP_OFF_TF_STATE], 4u, "TF-SNTP: HTTP reply landed in tf_state=4");
+        /* External caller (mc_timeserve_poll) MUST NOT steal the SNTP fallback token! */
+        CHECK_EQ((u32)mc_wifi_rt_timefetch_take(out_n, out_t), 0u, "TF-SNTP: timefetch_take blocked during SNTP fallback");
+        CHECK_EQ(g_wifi_app[WAPP_OFF_TF_STATE], 4u, "TF-SNTP: tf_state preserved for wifi_runtime");
+        /* Next wifi_runtime poll harvests and clears tf_state -> 0 */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(20040u);
+        CHECK_EQ(g_wifi_app[WAPP_OFF_TF_STATE], 0u, "TF-SNTP: wifi_runtime harvested and returned to IDLE");
+
+        mc_wifi_rt_stop();
+        t_pass("Custom time.server (IPv4 + DNS + Cache) & SNTP HTTP Fallback Guard");
+    }
 }
 
 int test_main(void) {

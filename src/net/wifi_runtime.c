@@ -189,8 +189,23 @@ static u8  g_wifi_ps_wake_valid;
 static u32 g_wifi_last_now_ms;
 
 /* TimeFetch & TCP :5000 Companion stream state */
+#define TF_ST_IDLE    0u
+#define TF_ST_CONNECT 1u
+#define TF_ST_SYN     2u
+#define TF_ST_HTTP    3u
+#define TF_ST_OK      4u
+#define TF_ST_ERR     5u
+#define TF_ST_DNS     6u
+#define TF_ST_ARP     7u
+
 static u8  g_wifi_tf_rx[512];
 static u8  g_wifi_tf_host[64];
+static u8  g_tf_cache_host[64];
+static u32 g_tf_cache_ip;
+static u8  g_tf_dns_saved;
+static u32 g_tf_saved_dns_ip;
+static u32 g_tf_dns_tries;
+static u32 g_tf_tx_ms;
 static u8  g_wifi_comp_rx[512];
 static u32 g_wifi_comp_rx_len;
 static u32 g_wifi_tcp_ota_until;
@@ -410,6 +425,7 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_wifi_scan_ch        = 1u;
     g_wifi_scan_ms        = 0u;
     g_wifi_dns_tries      = 0u;
+    g_wifi_dns_ms         = 0u;
     g_wifi_sntp_applied   = 0u;
     g_wifi_sntp_ms        = 0u;
     g_wifi_sntp_tries     = 0u;
@@ -458,6 +474,12 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_fwf_sock            = 0xFFu;
     g_fwf_hdr_done        = 0u;
     g_fwf_dns_saved       = 0u;
+    g_tf_dns_saved        = 0u;
+    g_tf_saved_dns_ip     = 0u;
+    g_tf_dns_tries        = 0u;
+    g_tf_tx_ms            = 0u;
+    g_tf_cache_ip         = 0u;
+    g_tf_cache_host[0]    = 0u;
     g_fwf_redirects       = 0u;
     g_fwf_chunked         = 0u;
     g_fwf_eof_body        = 0u;
@@ -574,12 +596,20 @@ void mc_wifi_rt_stop(void) {
     g_apota_st            = 0u;
     g_fwf_st              = FWF_IDLE;
     g_fwf_sock            = 0xFFu;
+    g_fwf_dns_saved       = 0u;
     g_fwf_flush_pend      = 0u;
     g_fwf_ack_pend        = 0u;
+    g_tf_dns_saved        = 0u;
+    g_tf_saved_dns_ip     = 0u;
+    g_tf_dns_tries        = 0u;
+    g_tf_tx_ms            = 0u;
+    g_tf_cache_ip         = 0u;
+    g_tf_cache_host[0]    = 0u;
     g_wifi_scan_ch        = 0u;
     g_wifi_hs_tries       = 0u;
     g_wifi_dhcp_tries     = 0u;
     g_wifi_dns_tries      = 0u;
+    g_wifi_dns_ms         = 0u;
     g_wifi_sntp_applied   = 0u;
     g_wifi_sntp_tries     = 0u;
     g_wifi_sntp_http_inflight = 0u;
@@ -633,6 +663,7 @@ static u32 wrt_om_ip(void) {
     if (g_wifi_mct_dns_active) return g_wifi_mct_dns_saved;
 #endif
     if (g_fwf_dns_saved) return g_fwf_saved_dns_ip;
+    if (g_tf_dns_saved)  return g_tf_saved_dns_ip;
     return g_wifi_net.dns_result;
 }
 
@@ -659,6 +690,8 @@ static void wrt_mqtt_dns_invalidate(u32 idx, u32 now_ms) {
         g_wifi_mct_dns_saved = 0u;
     } else if (g_fwf_dns_saved) {
         g_fwf_saved_dns_ip = 0u;
+    } else if (g_tf_dns_saved) {
+        g_tf_saved_dns_ip = 0u;
     } else {
         g_wifi_net.dns_result = 0u;
         g_wifi_net.dns_status = 0u;
@@ -1103,7 +1136,7 @@ static void wrt_mqtt_poll(const NodeState *node, u32 now_ms) {
             wrt_mqtt_disable(MQTT_IDX_OMMESH, now_ms);
         }
 #if MC_HAS_WIFI
-        if (!g_wifi_mct_dns_active && g_fwf_st != FWF_DNS) {
+        if (!g_wifi_mct_dns_active && g_fwf_st != FWF_DNS && !g_tf_dns_saved) {
             u32 rcode_err = (g_wifi_net.dns_status == 3u) ? 1u : 0u;
             if (rcode_err) g_wifi_net.dns_status = 0u;
             if (rcode_err || (u32)(now_ms - g_wifi_om_dns_ms) >= 30000u) {
@@ -1185,6 +1218,47 @@ static u32 wrt_mqtt_can_sleep(u32 now_ms) {
 /* ============================================================================
  * HTTP TimeFetch Client Transport (used by src/proto/timeserve.c)
  * ============================================================================ */
+static u32 fwf_parse_ipv4(const char *s, u32 *out_ip_nbo);
+static u32 fwf_streq(const char *a, const char *b);
+static u32 fwf_parse_server(const char *srv, char *host_out, u32 host_cap, u16 *port_out);
+
+static u32 wrt_tf_busy(void) {
+    u8 st = g_wifi_app.tf_state;
+    return (st != TF_ST_IDLE && st != TF_ST_OK && st != TF_ST_ERR) ? 1u : 0u;
+}
+
+static void wrt_tf_restore_dns(void) {
+    if (g_tf_dns_saved) {
+        g_wifi_net.dns_xid++;
+        u32 restore = (g_wifi_om_ip != 0u) ? g_wifi_om_ip : g_tf_saved_dns_ip;
+        g_wifi_net.dns_result = restore;
+        g_wifi_net.dns_status = (restore != 0u) ? 2u : 0u;
+        g_tf_dns_saved = 0u;
+    }
+}
+
+static void wrt_tf_fail(void) {
+    wrt_tf_restore_dns();
+    if (g_wifi_app.tf_sock < TCPSOCK_MAX) {
+        g_wifi_net.socks[g_wifi_app.tf_sock].state = 0u;
+        g_wifi_app.tf_sock = 0xFFu;
+    }
+    if (g_tf_cache_ip != 0u &&
+        fwf_streq((const char *)g_wifi_tf_host, (const char *)g_tf_cache_host)) {
+        g_tf_cache_ip = 0u;
+    }
+    g_wifi_app.tf_state = TF_ST_ERR;
+}
+
+static u8 wrt_tf_next_state_for_ip(u32 ip) {
+    if (g_wifi_net.mask != 0u &&
+        (ip & g_wifi_net.mask) == (g_wifi_net.ip & g_wifi_net.mask) &&
+        !mc_net_arp_lookup(&g_wifi_net, ip)) {
+        return TF_ST_ARP;
+    }
+    return TF_ST_CONNECT;
+}
+
 u32 mc_wifi_rt_timefetch_online(void) {
     if (!g_wifi_active) return 0u;
     if (g_wifi_mac.state != WIFI_ST_CONNECTED) return 0u;
@@ -1194,47 +1268,60 @@ u32 mc_wifi_rt_timefetch_online(void) {
 }
 
 u32 mc_wifi_rt_timefetch_start(const u8 *nonce8, const char *server_cstr) {
-    if (!mc_wifi_rt_timefetch_online() || g_wifi_app.tf_state != 0u) return 0u;
+    if (!mc_wifi_rt_timefetch_online() || g_wifi_app.tf_state != TF_ST_IDLE) return 0u;
+
+    char host[64];
+    u16 port = (u16)TCP_PORT_HTTP;
+    if (fwf_parse_server(server_cstr, host, sizeof(host), &port) != 1u) return 0u;
+
     memcpy(g_wifi_app.tf_nonce, nonce8, 8u);
-
-    u32 port = TCP_PORT_HTTP;
     u32 hlen = 0u;
-    if (server_cstr) {
-        while (hlen < 63u && server_cstr[hlen] != 0 && server_cstr[hlen] != ':') {
-            g_wifi_tf_host[hlen] = (u8)server_cstr[hlen];
-            hlen++;
-        }
-        g_wifi_tf_host[hlen] = 0u;
-        if (server_cstr[hlen] == ':') {
-            const char *p = server_cstr + hlen + 1u;
-            u32 v = 0;
-            while (*p >= '0' && *p <= '9') { v = v * 10u + (u32)(*p - '0'); p++; }
-            if (v > 0u && v <= 65535u) port = v;
-        }
+    while (hlen < 63u && host[hlen] != 0) {
+        g_wifi_tf_host[hlen] = (u8)host[hlen];
+        hlen++;
     }
-    if (hlen == 0u) {
-        memcpy(g_wifi_tf_host, k_om_host, sizeof(k_om_host));
-    }
+    g_wifi_tf_host[hlen] = 0u;
 
-    g_wifi_app.tf_ip       = wrt_om_ip();
-    g_wifi_app.tf_port     = port;
+    g_wifi_app.tf_port     = (u32)port;
     g_wifi_app.tf_sock     = 0xFFu;
     g_wifi_app.tf_rx_len   = 0u;
     g_wifi_app.tf_start_ms = 0u;
-    g_wifi_app.tf_state    = 1u;
+    g_tf_dns_tries         = 0u;
+    g_tf_tx_ms             = 0u;
+
+    u32 ip = 0u;
+    if (fwf_parse_ipv4(host, &ip)) {
+        g_wifi_app.tf_ip    = ip;
+        g_wifi_app.tf_state = wrt_tf_next_state_for_ip(ip);
+        return 1u;
+    }
+    if (fwf_streq(host, k_om_host)) {
+        g_wifi_app.tf_ip    = wrt_om_ip();
+        g_wifi_app.tf_state = TF_ST_CONNECT;
+        return 1u;
+    }
+    if (g_tf_cache_ip != 0u && fwf_streq(host, (const char *)g_tf_cache_host)) {
+        g_wifi_app.tf_ip    = g_tf_cache_ip;
+        g_wifi_app.tf_state = wrt_tf_next_state_for_ip(g_tf_cache_ip);
+        return 1u;
+    }
+
+    g_wifi_app.tf_ip    = 0u;
+    g_wifi_app.tf_state = TF_ST_DNS;
     return 1u;
 }
 
 i32 mc_wifi_rt_timefetch_take(u8 *out_nonce8, u8 *out_tok85) {
-    if (g_wifi_app.tf_state == 4u) {
+    if (g_wifi_sntp_http_inflight) return 0;
+    if (g_wifi_app.tf_state == TF_ST_OK) {
         memcpy(out_nonce8, g_wifi_app.tf_nonce, 8u);
         memcpy(out_tok85,  g_wifi_app.tf_token, 85u);
-        g_wifi_app.tf_state = 0u;
+        g_wifi_app.tf_state = TF_ST_IDLE;
         return 1;
     }
-    if (g_wifi_app.tf_state == 5u) {
+    if (g_wifi_app.tf_state == TF_ST_ERR) {
         memcpy(out_nonce8, g_wifi_app.tf_nonce, 8u);
-        g_wifi_app.tf_state = 0u;
+        g_wifi_app.tf_state = TF_ST_IDLE;
         return -1;
     }
     return 0;
@@ -1242,53 +1329,136 @@ i32 mc_wifi_rt_timefetch_take(u8 *out_nonce8, u8 *out_tok85) {
 
 static u32 wrt_tf_poll(u32 now_ms) {
     u8 st = g_wifi_app.tf_state;
-    if (st == 1u) {
+    if (st == TF_ST_DNS) {
+        if (g_wifi_app.tf_start_ms == 0u) {
+            g_wifi_app.tf_start_ms = now_ms ? now_ms : 1u;
+            g_tf_tx_ms             = now_ms - 1500u;
+        }
+        if ((u32)(now_ms - g_wifi_app.tf_start_ms) >= 8000u) {
+            wrt_tf_fail();
+            return 0u;
+        }
+        if (!g_tf_dns_saved) {
+            if (g_fwf_dns_saved) return 0u;
+#if !defined(ROLE_COMPANION)
+            if (g_wifi_mct_dns_active) wrt_mct_dns_abort();
+#endif
+            g_tf_saved_dns_ip     = wrt_om_ip();
+            g_tf_dns_saved        = 1u;
+            g_wifi_net.dns_status = 0u;
+            g_wifi_net.dns_result = 0u;
+            g_wifi_net.dns_xid++;
+        }
+        if (g_wifi_net.dns_status == 2u && g_wifi_net.dns_result != 0u) {
+            u32 ip = g_wifi_net.dns_result;
+            g_wifi_app.tf_ip = ip;
+            g_tf_cache_ip    = ip;
+            memcpy(g_tf_cache_host, g_wifi_tf_host, sizeof(g_tf_cache_host));
+            wrt_tf_restore_dns();
+            g_wifi_app.tf_start_ms = 0u;
+            st = wrt_tf_next_state_for_ip(ip);
+            g_wifi_app.tf_state = st;
+        } else {
+            if (g_wifi_net.dns_status == 3u) {
+                g_wifi_net.dns_status = 0u;
+                if (g_tf_dns_tries >= 4u) {
+                    wrt_tf_fail();
+                    return 0u;
+                }
+                g_tf_tx_ms = now_ms - 1500u;
+            }
+            if ((u32)(now_ms - g_tf_tx_ms) >= 1500u) {
+                g_tf_tx_ms = now_ms;
+                u32 dns_ip = wrt_pick_dns_ip(g_tf_dns_tries);
+                if (g_wifi_net.mask != 0u && dns_ip != g_wifi_net.gw &&
+                    (dns_ip & g_wifi_net.mask) == (g_wifi_net.ip & g_wifi_net.mask) &&
+                    !mc_net_arp_lookup(&g_wifi_net, dns_ip)) {
+                    u32 alen = mc_net_build_arp_req(&g_wifi_net, dns_ip, g_wifi_eth_tx);
+                    wrt_wrap_and_tx(g_wifi_eth_tx, alen);
+                } else {
+                    g_tf_dns_tries++;
+                    u32 hlen = 0u;
+                    while (g_wifi_tf_host[hlen] != 0u) hlen++;
+                    u32 elen = mc_net_build_dns_to(&g_wifi_net, dns_ip, g_wifi_tf_host, hlen, g_wifi_eth_tx);
+                    wrt_wrap_and_tx(g_wifi_eth_tx, elen);
+                    wrt_ps_hold_awake(now_ms, 500u);
+                }
+            }
+            return 1u;
+        }
+    }
+    if (st == TF_ST_ARP) {
+        if (mc_net_arp_lookup(&g_wifi_net, g_wifi_app.tf_ip)) {
+            g_wifi_app.tf_start_ms = 0u;
+            st = TF_ST_CONNECT;
+            g_wifi_app.tf_state = st;
+        } else {
+            if (g_wifi_app.tf_start_ms == 0u) {
+                g_wifi_app.tf_start_ms = now_ms ? now_ms : 1u;
+                g_tf_tx_ms             = now_ms - 500u;
+            }
+            if ((u32)(now_ms - g_wifi_app.tf_start_ms) >= 5000u) {
+                wrt_tf_fail();
+                return 0u;
+            }
+            if ((u32)(now_ms - g_tf_tx_ms) >= 500u) {
+                g_tf_tx_ms = now_ms;
+                u32 alen = mc_net_build_arp_req(&g_wifi_net, g_wifi_app.tf_ip, g_wifi_eth_tx);
+                wrt_wrap_and_tx(g_wifi_eth_tx, alen);
+                wrt_ps_hold_awake(now_ms, 500u);
+            }
+            return 1u;
+        }
+    }
+    if (st == TF_ST_CONNECT) {
         u32 eth_len = 0;
         i32 sk = mc_tcp_connect(&g_wifi_net, g_wifi_app.tf_ip, g_wifi_app.tf_port,
                                 TCP_ROLE_TIMEFETCH, g_wifi_eth_tx, &eth_len);
-        if (sk < 0) { g_wifi_app.tf_state = 5u; return 0u; }
+        if (sk < 0) { wrt_tf_fail(); return 0u; }
         g_wifi_app.tf_sock     = (u8)sk;
         g_wifi_app.tf_start_ms = now_ms;
         g_wifi_app.tf_rx_len   = 0u;
-        g_wifi_app.tf_state    = 2u;
+        g_wifi_app.tf_state    = TF_ST_SYN;
         if (eth_len > 0u) {
             wrt_wrap_and_tx(g_wifi_eth_tx, eth_len);
             return 1u;
         }
         return 0u;
     }
-    if (st == 2u) {
+    if (st == TF_ST_SYN) {
         if ((u32)(now_ms - g_wifi_app.tf_start_ms) >= 8000u) {
-            if (g_wifi_app.tf_sock < TCPSOCK_MAX) g_wifi_net.socks[g_wifi_app.tf_sock].state = 0u;
-            g_wifi_app.tf_state = 5u;
+            wrt_tf_fail();
             return 0u;
         }
         u8 sk  = g_wifi_app.tf_sock;
         u8 tst = g_wifi_net.socks[sk].state;
-        if (tst == 0u) { g_wifi_app.tf_state = 5u; return 0u; }
+        if (tst == 0u) { wrt_tf_fail(); return 0u; }
         if (tst != TCP_ST_ESTABLISHED) return 0u;
 
         u32 hlen = 0;
         while (g_wifi_tf_host[hlen] != 0u) hlen++;
         u32 rlen = mc_wapp_timefetch_build_req(g_wifi_app.tf_nonce, g_wifi_tf_host, hlen, g_wifi_app_tx);
         u32 elen = mc_tcp_send(&g_wifi_net, sk, g_wifi_app_tx, rlen, g_wifi_eth_tx);
-        g_wifi_app.tf_state = 3u;
+        g_wifi_app.tf_state = TF_ST_HTTP;
         if (elen > 0u) {
             wrt_wrap_and_tx(g_wifi_eth_tx, elen);
             return 1u;
         }
         return 0u;
     }
-    if (st == 3u) {
+    if (st == TF_ST_HTTP) {
         if ((u32)(now_ms - g_wifi_app.tf_start_ms) >= 8000u) {
-            if (g_wifi_app.tf_sock < TCPSOCK_MAX) g_wifi_net.socks[g_wifi_app.tf_sock].state = 0u;
-            g_wifi_app.tf_state = 5u;
+            wrt_tf_fail();
             return 0u;
         }
         u8 sk = g_wifi_app.tf_sock;
         if (g_wifi_net.socks[sk].state != 0u) return 0u;
         i32 n = mc_wapp_timefetch_parse_rsp(g_wifi_tf_rx, g_wifi_app.tf_rx_len, g_wifi_app.tf_token);
-        g_wifi_app.tf_state = (n == 85) ? 4u : 5u;
+        if (n == 85) {
+            g_wifi_app.tf_state = TF_ST_OK;
+        } else {
+            wrt_tf_fail();
+        }
     }
     return 0u;
 }
@@ -2214,6 +2384,7 @@ static u32 wrt_fwfetch_begin_job(u32 now_ms) {
 #if !defined(ROLE_COMPANION)
     wrt_mct_dns_abort();
 #endif
+    if (g_tf_dns_saved) wrt_tf_fail();
     u32 prc = fwf_parse_server(g_fwf_job.server, g_fwf_host, sizeof(g_fwf_host), &g_fwf_port);
     if (prc == 2u) {
         wrt_fwfetch_fail(now_ms, "https");
@@ -2619,7 +2790,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
     if (g_wifi_ps_asleep) {
         if (g_fwf_st != FWF_IDLE) {
             now_ms = wrt_ps_wake(now_ms, 0u);
-        } else if (g_wifi_app.tf_state != 0u && g_wifi_app.tf_state < 4u) {
+        } else if (wrt_tf_busy()) {
             now_ms = wrt_ps_wake(now_ms, 0u);
         } else {
             u32 (*take_fn)(FwFetchJob *) =
@@ -2683,6 +2854,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
         }
 #endif
         if (g_fwf_st != FWF_IDLE) wrt_fwfetch_fail(now_ms, "wifi");
+        if (wrt_tf_busy()) wrt_tf_fail();
 #if MC_HAS_WIFI
         if (g_wifi_scan_ms == 0u) {
             g_wifi_scan_ms      = now_ms ? now_ms : 1u;
@@ -2746,6 +2918,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
         }
 #endif
         if (g_fwf_st != FWF_IDLE) wrt_fwfetch_fail(now_ms, "wifi");
+        if (wrt_tf_busy()) wrt_tf_fail();
         void (*sync_fn)(u32, const char *, u32) =
             (void (*)(u32, const char *, u32))mc_weak_ptr(mc_fwstore_sync);
         if (sync_fn) sync_fn(0u, k_om_host, mc_udivmod32(now_ms, 1000u, 0));
@@ -2919,6 +3092,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
             } else if (wrt_fwfetch_poll(now_ms)) {
                 /* Firmware HTTP fetch sent a frame or owns DNS */
             } else if (wrt_om_ip() == 0u
+                       && !g_tf_dns_saved
 #if !defined(ROLE_COMPANION)
                        && !g_wifi_mct_dns_active
                        && g_mqtt_brk[MQTT_IDX_MESHCORETEL].st == 0u
@@ -3036,7 +3210,7 @@ rx_poll:;
         void (*rf_sleep)(void) = (void (*)(void))mc_weak_ptr(hal_wifi_rf_sleep);
         if (!rf_sleep || !g_wifi_ps_en || g_wifi_ps_asleep) return 0;
         if (g_fwf_st != FWF_IDLE) return 0;
-        if (g_wifi_app.tf_state != 0u && g_wifi_app.tf_state < 4u) return 0;
+        if (wrt_tf_busy()) return 0;
         if (g_wifi_tcp_ota_until != 0u) {
             if ((i32)(now_ms - g_wifi_tcp_ota_until) < 0) return 0;
             g_wifi_tcp_ota_until = 0u;
@@ -3166,7 +3340,8 @@ rx_poll:;
                            g_wifi_eth_tx, &net_tx_len, g_wifi_app_rx, &app_len, &app_sock);
         if (ev != 0 || net_tx_len != 0u) wrt_ps_hold_awake(now_ms, 150u);
         /* Latch dedicated nw.ommesh.ru IP when primary DNS resolves */
-        if (g_wifi_net.dns_status == 2u && g_wifi_net.dns_result != 0u && !g_fwf_dns_saved
+        if (g_wifi_net.dns_status == 2u && g_wifi_net.dns_result != 0u &&
+            !g_fwf_dns_saved && !g_tf_dns_saved
 #if !defined(ROLE_COMPANION)
             && !g_wifi_mct_dns_active
 #endif
