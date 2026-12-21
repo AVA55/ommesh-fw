@@ -409,7 +409,9 @@ static u32 sim_i2c_wr_rd(u32 addr, const u8 *tx, u32 tx_len, u8 *rx, u32 rx_len)
 
 /* ---------- Unified I2C HAL Transport Mock (all 3 ISAs) ---------- */
 void hal_i2c_init(void) {}
+static u32 scan_probes;
 u32  hal_i2c_probe(u32 addr) {
+    scan_probes++;
     if (g_bus.twim_stuck_fault) return 2u;
     return sim_addr_present(addr) ? 0u : 1u;
 }
@@ -540,7 +542,9 @@ static void test_1_empty_bus(void) {
     memset(g_node, 0, sizeof(g_node));
     wr_le16(g_node + NODE_OFF_BATT_MV, 4120);
 
+    scan_probes = 0u;
     hal_sensors_init(g_node);
+    u32 startup_probes = scan_probes;
 
     u8 lpp[128];
     memset(lpp, 0xAA, sizeof(lpp));
@@ -551,6 +555,8 @@ static void test_1_empty_bus(void) {
     u8 scan[160];
     memset(scan, 0, sizeof(scan));
     u32 slen = hal_sensors_format_scan(scan, sizeof(scan) - 1);
+    CHECK_EQ(scan_probes - startup_probes, 0x77u - 0x08u + 1u, "one_explicit_scan");
+    CHECK_EQ(startup_probes, 0u, "no_unused_startup_scan");
     CHECK(slen > 0, "empty_scan_nonempty");
     CHECK(t_strfind((const char *)scan, slen, "none") >= 0 ||
           t_strfind((const char *)scan, slen, "nothing") >= 0, "empty_scan_says_none");
@@ -757,10 +763,12 @@ static void test_4_fault_injection_and_bounds(void) {
 
     /* Unified I2C bus-stuck detection (hal_i2c_probe returns 2) */
     g_bus.twim_stuck_fault = 1;
+    scan_probes = 0u;
     u8 scan[160];
     memset(scan, 0, sizeof(scan));
     u32 slen = hal_sensors_format_scan(scan, sizeof(scan) - 1);
     CHECK(t_strfind((const char *)scan, slen, "stuck") >= 0, "i2c_stuck_reported");
+    CHECK_EQ(scan_probes, 1u, "stop_after_first_stuck_probe");
     g_bus.twim_stuck_fault = 0;
 
     t_pass("sensors_fault_nack_busy_powerdown_and_bounds");
