@@ -271,21 +271,26 @@ void mc_ack_dedup_remove(const NodeState *node, const Packet *pkt) {
     }
 }
 
-u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
-    if (node->rx_count == 0u) {
-        mc_ack_dedup_reset(node);
-    }
+void mc_mesh_note_rx(NodeState *node, const Packet *pkt) {
+    if (node->rx_count == 0u) mc_ack_dedup_reset(node);
     node->rx_count++;
+    u8 route = pkt->header & MC_PH_ROUTE_MASK;
+    if (route == MC_ROUTE_DIRECT || route == MC_ROUTE_TRANSPORT_DIRECT)
+        g_node_stats.recv_direct++;
+    else
+        g_node_stats.recv_flood++;
+}
 
+u32 mc_mesh_route_rx(NodeState *node, Packet *pkt) {
+    mc_mesh_note_rx(node, pkt);
+    return mc_mesh_route_counted_rx(node, pkt);
+}
+
+u32 mc_mesh_route_counted_rx(NodeState *node, Packet *pkt) {
     u8 hdr   = pkt->header;
     u8 route = hdr & MC_PH_ROUTE_MASK;
     u8 ptype = (u8)((hdr >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
     u32 is_direct = (route == MC_ROUTE_DIRECT || route == MC_ROUTE_TRANSPORT_DIRECT) ? 1u : 0u;
-    if (is_direct) {
-        g_node_stats.recv_direct++;
-    } else {
-        g_node_stats.recv_flood++;
-    }
 
     /* Phase 2 #58: reject malformed ADVERT BEFORE seen-table insertion */
     if (ptype == MC_PT_ADVERT) {

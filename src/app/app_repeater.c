@@ -5,6 +5,7 @@
  * Implements direct link-time role_* callbacks invoked by app_runtime.c.
  * ============================================================================ */
 #include "app_runtime.h"
+#include "mc_rx_delay.h"
 #include "mc_net.h"
 #if MC_HAS_WIFI
 #include "mc_spooler.h"
@@ -38,6 +39,7 @@ static u8             g_cli_resp[1280] __attribute__((aligned(4)));
 static McRoomState    g_room_state;
 static McBridgeState  g_bridge;
 static McTxQueue      g_txq;
+static McRxDelayQueue g_rx_delay;
 static McPersistRetry g_persist_retry;
 static u32            g_ble_ota_until;
 static u32            g_net_reboot_at_ms;
@@ -596,6 +598,8 @@ u32 role_poll_ble(u32 now_ms) {
     return (!MC_HAS_SW_BLE) ? 1u : did_work;
 }
 
+static void rep_process_rx(u32 raw_len, u32 now_ms, bool counted);
+
 void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
     if (!raw) {
         mc_rptr_log_rx_err(app_rt_serial_log_cb, (i32)raw_len);
@@ -604,7 +608,8 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
     i16 rssi_dbm = (rssi != 0u) ? (i16)(-(i32)rssi) : 0;
 
     u32 parsed = 0u;
-    if (raw_len >= 2u && raw[0] == 0xC0u && raw[1] == 0x3Eu) {
+    bool bridged = raw_len >= 2u && raw[0] == 0xC0u && raw[1] == 0x3Eu;
+    if (bridged) {
         parsed = mc_bridge_unwrap(&g_bridge, raw, raw_len, &g_pkt);
     } else {
         parsed = mc_packet_parse(raw, raw_len, &g_pkt);
@@ -633,13 +638,21 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
     }
 #endif
 
+    if (!bridged && g_cli_prefs.rx_delay_x1000 &&
+        mc_rx_delay_offer(&g_rx_delay, &g_node_state, &g_pkt, raw_len, now_ms,
+                          g_cli_prefs.rx_delay_x1000)) return;
+    rep_process_rx(raw_len, now_ms, false);
+}
+
+static void rep_process_rx(u32 raw_len, u32 now_ms, bool counted) {
     if (mc_txq_cancel_on_rx(&g_txq, &g_node_state, &g_pkt, app_rt_serial_log_cb) == 2u) {
         return;
     }
     u8 rx_hash8[MC_MAX_HASH_SIZE];
     mc_mesh_dedup_hash(&g_pkt, rx_hash8);
     u8 orig_plen = g_pkt.path_len;
-    u32 route_act = mc_mesh_route_rx(&g_node_state, &g_pkt);
+    u32 route_act = counted ? mc_mesh_route_counted_rx(&g_node_state, &g_pkt) :
+                              mc_mesh_route_rx(&g_node_state, &g_pkt);
     if (route_act == ROUTE_DROP) return;
     u8 fwd_plen = g_pkt.path_len;
     g_pkt.path_len = orig_plen;
@@ -754,6 +767,12 @@ void role_tick_1hz(u32 now_ms) {
 }
 
 void role_tick_loop(u32 now_ms, u32 *active_net) {
+    /* At most one deferred dispatch per main loop, so radio/TX/USB still poll
+     * even if all sixteen become ready together. Never log RX twice. */
+    if (g_rx_delay.count) {
+        u32 len = mc_rx_delay_take(&g_rx_delay, now_ms, &g_pkt);
+        if (len) rep_process_rx(len, now_ms, true);
+    }
     if (g_txq.count != 0u) {
         *active_net = 1u;
         mc_txq_poll(&g_txq, &g_node_state, now_ms, g_duty_st, &g_rep_tx_ops);
@@ -876,6 +895,11 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
         g_net_reboot_at_ms = 0u;
         g_node_state.flags |= NODE_FLAG_REBOOT;
     }
+}
+
+u32 role_limit_idle_ms(u32 duration) {
+    if (!g_rx_delay.count) return duration;
+    return mc_rx_delay_limit_idle(&g_rx_delay, hal_millis(), duration);
 }
 
 u32 role_is_busy(u32 now_ms, u32 *out_arm_ms, u32 *out_arm_alert_hold) {

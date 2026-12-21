@@ -244,7 +244,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
             ("crypto", f"{arch}-crypto", arch, [*crypto, *crt, "tests/test_crypto.c"]),
             ("protocol", f"{arch}-protocol", arch, [
                 *crypto, *core, _rel_mod(arch, "proto", "mcep_ext"), radio,
-                *crt, "tests/mock_hal.c", "tests/test_protocol.c",
+                *crt, "tests/mock_hal.c", "tests/test_protocol.c", "tests/test_rx_delay.c",
             ]),
             ("ota", f"{arch}-ota", arch, [*crypto, *xt_div, *ota, *crt, "tests/test_ota.c"]),
             ("ble", f"{arch}-ble", arch, [*ble_crypto, *xt_div, *ble, *crt, "tests/test_ble.c"]),
