@@ -1270,7 +1270,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
             i32 snr = (i32)g_node_stats.last_snr_x4;
             if (snr < -128) snr = -128;
             if (snr > 127)  snr = 127;
-            cmp_put16(&w, (u16)mc_stats_get_noise_floor());
+            cmp_put16(&w, (u16)mc_stats_measured_noise_floor());
             cmp_put8(&w, (u8)(i8)rssi);
             cmp_put8(&w, (u8)(i8)snr);
             cmp_put32(&w, g_node_stats.tx_air_secs);

@@ -11,6 +11,7 @@
  *   GPS NMEA coherence, UI button/render.
  * ============================================================================ */
 #include "test_harness.h"
+#include "mc_noise_floor.h"
 
 /* ---------- Core & Crypto prototypes (identical across all 3 ISAs) ---------- */
 extern void mc_sha256(const u8 *data, u32 len, u8 *out32);
@@ -78,7 +79,7 @@ extern u32  mc_log_append_safe(const void *ops, void *st, const u8 *data, u32 le
 extern i32  mc_log_read_latest(const void *ops, u32 start_addr, u32 end_addr, u8 *out, u32 cap);
 extern void mc_crash_record(void *rec, u32 code, u32 pc, u32 lr, u32 cfsr, u32 extra, u32 rel);
 extern u32  mc_crash_format(const void *rec, u8 *out, u32 cap);
-extern u32  mc_noise_floor_update(void *nf, i16 rssi_dbm);
+
 
 /* ---------- sensors_gps_ui prototypes ---------- */
 extern u32  mc_lpp_add_temp(u8 *b, u32 cap, u32 pos, u8 ch, i32 t10);
@@ -253,6 +254,78 @@ static u32 run_cli(const char *cmd) {
 /* ============================================================================
  * Main Test Suite
  * ============================================================================ */
+/* Scripted idle radio: zero models an active packet or a failed SPI read. */
+static u32 nf_now, nf_calls, nf_stop, nf_cost;
+static i32 nf_dbm;
+static u32 nf_clock(void) { return nf_now; }
+static i32 nf_read(u32 now) {
+    (void)now;
+    nf_now += nf_cost;
+    return ++nf_calls == nf_stop ? 0 : nf_dbm;
+}
+static u32 nf_run(McNoiseFloor *nf, u32 start) {
+    nf_now = start;
+    u32 done;
+    do { done = mc_noise_floor_poll(nf, nf_now, nf_read, nf_clock); }
+    while (nf->remaining);
+    return done;
+}
+
+void test_noise_floor_bursts(void) {
+    McNoiseFloor nf = {0};
+    nf_calls = nf_cost = nf_stop = 0u;
+    nf_dbm = -130;
+    CHECK_EQ(nf_run(&nf, 1999u), 0u, "noise_not_due");
+    CHECK_EQ(nf_calls, 0u, "noise_no_early_io");
+    nf_now = 2000u;
+    CHECK_EQ(mc_noise_floor_poll(&nf, nf_now, nf_read, nf_clock), 0u, "noise_slice");
+    CHECK_EQ(nf_calls, 8u, "noise_yield_to_main");
+    CHECK_EQ(nf.floor, 0, "noise_no_partial_report");
+    nf_stop = 17u;
+    CHECK_EQ(nf_run(&nf, nf_now), 0u, "noise_interrupted");
+    CHECK_EQ(nf.samples, 16u, "noise_keeps_partial");
+    CHECK_EQ(nf_run(&nf, 3999u), 0u, "noise_no_retry_storm");
+    CHECK_EQ(nf_calls, 17u, "noise_until_next_interval");
+    CHECK_EQ(nf_run(&nf, 4000u), 1u, "noise_resume");
+    CHECK_EQ(nf_calls, 65u, "noise_only_remaining_48");
+    CHECK_EQ(nf.floor, -120, "noise_clamp");
+
+    nf_dbm = -106; /* exactly floor + 14: reject */
+    nf_stop = nf_calls + 101u;
+    CHECK_EQ(nf_run(&nf, 6000u), 0u, "noise_reject_then_interrupt");
+    CHECK_EQ(nf.filtered, 1u, "noise_100_rejects_do_not_reopen");
+    CHECK_EQ(nf.samples, 0u, "noise_boundary_exclusive");
+    nf_stop = 0u;
+    nf_now = 8000u;
+    nf_dbm = -107;
+    (void)mc_noise_floor_poll(&nf, nf_now, nf_read, nf_clock);
+    CHECK_EQ(nf.samples, 8u, "noise_accept_below_threshold");
+    nf_dbm = -106;
+    u32 before = nf_calls;
+    CHECK_EQ(nf_run(&nf, nf_now), 0u, "noise_budget_ends");
+    CHECK_EQ(nf_calls - before, 120u, "noise_128_attempt_budget");
+    CHECK_EQ(nf.filtered, 0u, "noise_reopen_for_next_burst");
+    CHECK_EQ(nf.samples, 0u, "noise_discard_exhausted_batch");
+    CHECK_EQ(nf.floor, -120, "noise_keep_last_published");
+
+    nf_dbm = -89; nf_cost = 4u;
+    nf_now = 10000u; before = nf_calls;
+    (void)mc_noise_floor_poll(&nf, nf_now, nf_read, nf_clock);
+    CHECK_EQ(nf_calls - before, 1u, "noise_yield_slow_spi");
+    nf_cost = 0u; nf_dbm = -90;
+    CHECK_EQ(nf_run(&nf, nf_now), 1u, "noise_recover_louder_floor");
+    CHECK_EQ(nf.floor, -89, "noise_negative_mean_truncates_to_zero");
+    before = nf_calls;
+    nf_dbm = -108;
+    CHECK_EQ(nf_run(&nf, 50000u), 1u, "noise_large_tick_gap");
+    CHECK_EQ(nf_run(&nf, 50000u), 0u, "noise_no_catchup");
+    CHECK_EQ(nf_calls - before, 64u, "noise_only_one_burst");
+    nf.last_start_ms = 0xffffff00u; before = nf_calls;
+    CHECK_EQ(nf_run(&nf, nf.last_start_ms + 1999u), 0u, "noise_wrap_not_due");
+    CHECK_EQ(nf_run(&nf, nf.last_start_ms + 2000u), 1u, "noise_wrap_due");
+    CHECK_EQ(nf_calls - before, 64u, "noise_wrap_once");
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Unified RS-Ext Test Suite ===\n");
 
@@ -635,13 +708,7 @@ int test_main(void) {
     n = mc_crash_format(crash_rec, g_out, sizeof(g_out));
     CHECK(n >= 15 && t_memfind(g_out, n, "E03 ", 4) >= 0 && t_memfind(g_out, n, "pc=00012345", 11) >= 0, "crash_fmt_e03");
 
-    ALIGN4 u8 nf[16];
-    memset(nf, 0, sizeof(nf));
-    for (u32 i = 0; i < 64; i++) {
-        mc_noise_floor_update(nf, -108);
-    }
-    i32 fl_val = (i16)rd_le16(nf);
-    CHECK(fl_val >= -112 && fl_val <= -104, "noise_floor_batch64");
+    test_noise_floor_bursts();
     t_pass("crash_log_and_noise_floor_tracker");
 
     /* 12. CayenneLPP exact wire bytes */

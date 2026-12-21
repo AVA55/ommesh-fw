@@ -452,7 +452,7 @@ static void wrt_reset_session_vars(u32 ps_enable) {
     g_wifi_mct_dns_active = 0u;
     g_wifi_om_dns_ms      = 0u;
     g_mqtt_q_tail         = 0u;
-    g_wifi_mqtt_nf        = -115;
+    /* The last measured floor belongs to the radio, not the Wi-Fi session. */
 #endif
     g_wifi_rx_last_ms     = 0u;
     g_wifi_rx_stalls      = 0u;

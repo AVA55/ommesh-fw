@@ -72,7 +72,6 @@ void hal_wdt_feed(void) {}
 u32 hal_ble_is_connected(void) { return connected; }
 u32 mc_radio_is_receiving(u32 ms) { (void)ms; return rx; }
 void app_rt_gps_1hz_tick(u32 ms) { (void)ms; }
-void app_rt_noise_floor_1hz_tick(u32 ms, u32 wifi) { (void)ms; (void)wifi; }
 void app_rt_refresh_ui(u32 ms) { (void)ms; }
 
 static void boot(void) {

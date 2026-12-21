@@ -37,6 +37,7 @@ extern u32  g_rptr_txq_len;
 
 /* Mock HAL + Radio driver prototypes */
 extern void mock_hal_reset_state(void);
+extern u32 mock_inst_raw, mock_inst_reads;
 #if defined(ARCH_RV32)
 extern void mock_hal_reset(void);
 extern void mock_hal_inject_rx(const u8 *data, u32 len, i8 snr, u8 rssi, u32 irq);
@@ -51,6 +52,8 @@ extern u32  lr2021_set_rx(void);
 extern u32  lr2021_tx(const u8 *buf, u32 len);
 extern u32  lr2021_tx_cr(const u8 *buf, u32 len, u8 cr);
 extern i32  lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
+extern i32 lr2021_idle_rssi(u32 now_ms);
+extern u32 mock_irq_flags;
 extern u32  lr2021_cad(void);
 #else
 extern u32  mock_cmd_count, mock_reset_count, mock_last_fem, mock_next_irq;
@@ -64,6 +67,7 @@ extern u32  sx1262_set_rx(void);
 extern u32  sx1262_tx(const u8 *buf, u32 len);
 extern u32  sx1262_tx_cr(const u8 *buf, u32 len, u8 cr);
 extern i32  sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
+extern i32 sx1262_idle_rssi(u32 now_ms);
 extern u32  sx1262_cad(void);
 #endif
 
@@ -590,6 +594,18 @@ int test_main(void) {
     CHECK_EQ(mock_xosc_trim[0], 0x02, "lr2021_xosc_trim_xta");
     CHECK_EQ(mock_xosc_trim[1], 0x02, "lr2021_xosc_trim_xtb");
     CHECK_EQ(mock_last_sync, 0x12, "lr2021_syncword");
+    mock_irq_flags = (1u << 5); mock_inst_raw = 111u; mock_inst_reads = 0u;
+    CHECK_EQ(lr2021_idle_rssi(1u), 0, "lr2021_nf_preamble");
+    mock_irq_flags = (1u << 18);
+    CHECK_EQ(lr2021_idle_rssi(2u), 0, "lr2021_nf_rx_done");
+    CHECK_EQ(mock_inst_reads, 0u, "lr2021_nf_busy_no_rssi_read");
+    mock_irq_flags = 0u;
+    CHECK_EQ(lr2021_idle_rssi(3u), -111, "lr2021_nf_units");
+    mock_inst_raw = 0xffu;
+    CHECK_EQ(lr2021_idle_rssi(4u), 0, "lr2021_nf_invalid_ff");
+    mock_inst_raw = 0u;
+    CHECK_EQ(lr2021_idle_rssi(5u), 0, "lr2021_nf_invalid_zero");
+
 
     const u8 tx_msg[] = { 0x09, 0x00, 'L', 'R', '2', '0', '2', '1' };
     CHECK_EQ(lr2021_tx(tx_msg, sizeof(tx_msg)), 0, "lr2021_tx");
@@ -643,6 +659,18 @@ int test_main(void) {
     CHECK_EQ(mock_reg_ocp, 0x38, "sx1262_ocp");
     CHECK_EQ(mock_reg_sw[0], 0x14, "sx1262_sw_hi");
     CHECK_EQ(mock_reg_sw[1], 0x24, "sx1262_sw_lo");
+    mock_next_irq = SX1262_IRQ_PREAMBLE_DETECTED; mock_inst_raw = 223u; mock_inst_reads = 0u;
+    CHECK_EQ(sx1262_idle_rssi(1u), 0, "sx1262_nf_preamble");
+    mock_next_irq = SX1262_IRQ_RX_DONE;
+    CHECK_EQ(sx1262_idle_rssi(2u), 0, "sx1262_nf_rx_done");
+    CHECK_EQ(mock_inst_reads, 0u, "sx1262_nf_busy_no_rssi_read");
+    mock_next_irq = 0u;
+    CHECK_EQ(sx1262_idle_rssi(3u), -111, "sx1262_nf_units");
+    mock_inst_raw = 0xffu;
+    CHECK_EQ(sx1262_idle_rssi(4u), 0, "sx1262_nf_invalid_ff");
+    mock_inst_raw = 0u;
+    CHECK_EQ(sx1262_idle_rssi(5u), 0, "sx1262_nf_invalid_zero");
+
 
     const u8 tx_msg[] = { 0x09, 0x00, 'S', 'X', '1', '2', '6', '2' };
     mock_next_irq = SX1262_IRQ_TX_DONE;

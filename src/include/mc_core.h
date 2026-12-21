@@ -5,6 +5,8 @@
 #ifndef MC_CORE_H
 #define MC_CORE_H
 
+#include "mc_noise_floor.h"
+
 #include "mc_consts.h"
 #include "mc_types.h"
 
@@ -238,7 +240,9 @@ void mc_stats_note_rx_err(NodeState *node);
 void mc_stats_note_fwd_done(NodeState *node);
 void mc_stats_note_err_event(void);
 void mc_stats_set_noise_floor(i16 nf_dbm);
+/* Only channel-access logic substitutes -115 dBm until measured. */
 i16  mc_stats_get_noise_floor(void);
+static inline i16 mc_stats_measured_noise_floor(void) { return g_node_stats.noise_floor; }
 
 void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, u8 flags);
 void mc_mesh_dedup_hash(const Packet *pkt, u8 *hash8);
@@ -781,14 +785,6 @@ typedef struct {
     u32 _pad;
 } McCrashRecord;
 
-typedef struct {
-    i16 floor;
-    u16 samples;
-    i32 sum;
-    u32 state;    /* 0=open, 1=closed, 2=reopen */
-    u32 rejected;
-} McNoiseFloor;
-
 extern McCrashRecord g_crash_record;
 
 u32  mc_log_append_safe(const FlashOps *fl, McLogState *st, const u8 *data, u32 len);
@@ -806,7 +802,6 @@ i32  mc_storage_log_find_latest(const FlashOps *fl, u32 start_addr, u32 end_addr
 u32  mc_lfs_read_upstream_key(const u8 *lfs, u32 size, u8 *out_pub32, u8 *out_prv64);
 void mc_crash_record(McCrashRecord *rec, u32 code, u32 pc, u32 lr, u32 cfsr, u32 extra, u32 release);
 u32  mc_crash_format(const McCrashRecord *rec, u8 *out, u32 out_cap);
-u32  mc_noise_floor_update(McNoiseFloor *nf, i16 rssi_dbm);
 
 /* CayenneLPP & I2C Sensor Decoders (src/proto/lpp_sensors.c) */
 typedef struct {

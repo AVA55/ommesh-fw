@@ -563,9 +563,7 @@ i32 sx1262_get_rssi_inst(void) {
 
 /* Non-invasive packet-in-flight detector (matches CustomSX1262.h:108-149 & sx1262.rs:516-558).
  * Never leaves continuous RX; auto-expires stale PREAMBLE_DETECTED / HEADER_VALID IRQs. */
-u32 sx1262_is_receiving(u32 now_ms) {
-    u16 irq = 0u;
-    if (sx_get_irq(&irq) != 0u) return 0u;
+static u32 sx_rx_activity(u16 irq, u32 now_ms) {
     u32 preamble = (irq & SX1262_IRQ_PREAMBLE_DETECTED) ? 1u : 0u;
     u32 header   = (irq & SX1262_IRQ_HEADER_VALID)      ? 1u : 0u;
 
@@ -605,6 +603,21 @@ u32 sx1262_is_receiving(u32 now_ms) {
     }
     sx_reset_rx_activity();
     return 0u;
+}
+
+u32 sx1262_is_receiving(u32 now_ms) {
+    u16 irq;
+    return sx_get_irq(&irq) == 0u ? sx_rx_activity(irq, now_ms) : 0u;
+}
+
+/* Unlike an LBT check, an unreadable IRQ or unconsumed packet must not
+ * count as a quiet sample. Leave completion/error IRQs for the RX poll. */
+i32 sx1262_idle_rssi(u32 now_ms) {
+    u16 irq;
+    if (sx_get_irq(&irq) != 0u ||
+        (irq & (SX1262_IRQ_RX_DONE | SX1262_IRQ_CRC_ERR | SX1262_IRQ_TIMEOUT)) ||
+        sx_rx_activity(irq, now_ms)) return 0;
+    return sx1262_get_rssi_inst();
 }
 
 /* Non-invasive LBT check for DIRECT resends (PR #2670): stays in continuous RX

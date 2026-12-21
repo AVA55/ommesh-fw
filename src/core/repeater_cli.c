@@ -254,7 +254,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         static const char *const k_q2[4] = { ".00", ".25", ".50", ".75" };
         i32 snr_x4 = (i32)g_node_stats.last_snr_x4;
         mc_buf_puts(resp, cap, &pos, "{\"noise_floor\":");
-        mc_buf_put_i32(resp, cap, &pos, (i32)mc_stats_get_noise_floor());
+        mc_buf_put_i32(resp, cap, &pos, (i32)mc_stats_measured_noise_floor());
         mc_buf_puts(resp, cap, &pos, ",\"last_rssi\":");
         mc_buf_put_i32(resp, cap, &pos, (i32)g_node_stats.last_rssi);
         mc_buf_puts(resp, cap, &pos, ",\"last_snr\":");
