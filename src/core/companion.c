@@ -21,7 +21,7 @@ static u32 comp_call_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out
     return wcli ? wcli(cmd, cmd_len, now_ms, out, cap) : 0u;
 }
 
-static const char k_cmp_build[] = "2026-12-04";
+static const char k_cmp_build[] = OMMESH_COMP_BUILD;
 static const char k_cmp_fw[]    = OMMESH_FW_VER_RS;
 /* Shared by the single active iterator, just like g_comp_contact_max_ts. */
 static u32 s_contact_sync_limit;

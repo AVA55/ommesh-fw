@@ -1390,16 +1390,19 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem, u32 now_ms) {
                         memset(body, 0, 82u);
                         body[0] = RESP_CODE_DEVICE_INFO;
                         body[1] = 14u;
-                        body[2] = 100u;
-                        body[3] = 8u;
-                        memcpy(body + 8u, k_fw_brand, 9u);
-                        const char *mname = k_fw_brand;
-                        const McBoardDesc *bd = mc_board_desc();
-                        if (bd && bd->name_ptr) mname = bd->name_ptr;
-                        for (u32 k = 0; k < 39u && mname[k] != 0; k++) body[20u + k] = (u8)mname[k];
-                        memcpy(body + 60u, k_fw_ver, 14u);
                         NodeState *nd = g_wifi_node_ptr ? g_wifi_node_ptr
                                                         : (NodeState *)mc_weak_ptr(&g_node_state);
+                        bool companion = nd && nd->role == MC_ADV_TYPE_CHAT;
+                        body[2] = companion ? COMP_MAX_CONTACTS / 2u : 100u;
+                        body[3] = companion ? COMP_MAX_CHANNELS : 8u;
+                        /* Match the serial metadata for this role. Leave the pairing field zero. */
+                        const char *date = companion ? OMMESH_COMP_BUILD : OMMESH_ESP_RPTR_BUILD;
+                        for (u32 k = 0u; k < 12u && date[k]; k++) body[8u + k] = (u8)date[k];
+                        const McBoardDesc *bd = mc_board_desc();
+                        const char *mname = bd ? (companion ? bd->mfr_ptr : bd->name_ptr) : NULL;
+                        if (!mname) mname = k_fw_brand;
+                        for (u32 k = 0u; k < 40u && mname[k]; k++) body[20u + k] = (u8)mname[k];
+                        for (u32 k = 0u; k < 20u && k_fw_ver[k]; k++) body[60u + k] = (u8)k_fw_ver[k];
                         body[80] = nd ? (u8)(nd->flags & 1u) : 0u;
                         body[81] = nd ? (u8)((nd->flags >> NODE_FLAG_HASH_MODE_SHIFT) & 3u)
                                       : (u8)MC_DEFAULT_PATH_HASH_MODE;
