@@ -2981,6 +2981,54 @@ static void test_sec19_issues_regression(void) {
     expect_cond("#13: persisted name recovered after retry",
                 memcmp(t_node_aux + NODE_OFF_NAME, "RetryFlashOk", 13u) == 0, "recovered");
 
+    /* Only the repeater clock is dirty. Do not lose or repeatedly erase it on a write failure. */
+    {
+        extern i32 mc_storage_load_pair_safe(const void *fl, u32 a, u32 b, u8 *out, u32 cap);
+        extern u32 mc_repeater_flush_dirty_force(void *, void *, const void *, u32, u8 *, u32, void *, void (*)(const u8 *, u32));
+        const u16 clock_bit = 0x0800u;
+        wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1800000000u);
+        wr_le16(t_node_r + NODE_OFF_FLAGS, clock_bit | NODE_FLAG_LED_OFF);
+        g_t19_log_len = 0u;
+        g_cfl_fail_writes = 1u;
+        u32 res = mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0u, g_con_scratch, 4000u, &retry, t19_log_cb);
+        expect_cond("clock: failed save remains pending and reported",
+                    (res & 2u) && retry.fail_streak == 1u && (rd_le16(t_node_r + NODE_OFF_FLAGS) & clock_bit) &&
+                    t_strfind((const char *)g_t19_log_buf, g_t19_log_len, "(clock)") >= 0, "clk_fail");
+        res = mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0u, g_con_scratch, 4200u, &retry, t19_log_cb);
+        expect_cond("clock: no immediate retry", !res && retry.fail_streak == 1u, "clk_wait");
+        wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1800000003u);
+        res = mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0u, g_con_scratch, 7000u, &retry, t19_log_cb);
+        expect_cond("clock: retry clears only the clock bit",
+                    res == 1u && retry.fail_streak == 0u && rd_le16(t_node_r + NODE_OFF_FLAGS) == NODE_FLAG_LED_OFF, "clk_done");
+        u8 saved[4];
+        expect_cond("clock: retry saved the current time",
+                    mc_storage_load_pair_safe(&k_con_fl, 0x6000u, 0x7000u, saved, 4u) == 4 && rd_le32(saved) == 1800000003u, "clk_time");
+        g_cfl_fail_writes = 1u;
+        res = mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0u, g_con_scratch, 8000u, &retry, t19_log_cb);
+        expect_cond("clock: clean poll skips flash", !res && g_cfl_fail_writes == 1u, "clk_clean");
+        wr_le16(t_node_r + NODE_OFF_FLAGS, clock_bit);
+        wr_le32(t_node_r + NODE_OFF_RTC_SEC, 0u);
+        res = mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0u, g_con_scratch, 8100u, &retry, t19_log_cb);
+        expect_cond("clock: unset time cannot start a flash error loop",
+                    !res && !retry.fail_streak && g_cfl_fail_writes == 1u, "clk_unset");
+        wr_le32(t_node_r + NODE_OFF_RTC_SEC, 1800000005u);
+        wr_le16(t_node_r + NODE_OFF_FLAGS, clock_bit);
+        res = mc_repeater_flush_dirty(t_node_r, g_ps_state, &k_con_fl, 0u, g_con_scratch, 9000u, &retry, t19_log_cb);
+        expect_cond("clock: previous time survives failed update",
+                    (res & 2u) && mc_storage_load_pair_safe(&k_con_fl, 0x6000u, 0x7000u, saved, 4u) == 4 &&
+                    rd_le32(saved) == 1800000003u, "clk_previous");
+        res = mc_repeater_flush_dirty_force(t_node_r, g_ps_state, &k_con_fl, 0u, g_con_scratch, 9001u, &retry, t19_log_cb);
+        expect_cond("clock: shutdown can retry without waiting",
+                    res == 1u && !retry.fail_streak && !(rd_le16(t_node_r + NODE_OFF_FLAGS) & clock_bit) &&
+                    mc_storage_load_pair_safe(&k_con_fl, 0x6000u, 0x7000u, saved, 4u) == 4 && rd_le32(saved) == 1800000005u,
+                    "clk_force");
+        memset(t_node_aux, 0, sizeof(t_node_aux));
+        mc_repeater_load_mcrs_flash(t_node_aux, &k_con_fl, 0u, g_con_scratch);
+        expect_cond("clock: reboot loads the confirmed checkpoint",
+                    rd_le32(t_node_aux + NODE_OFF_RTC_SEC) == 1800000006u, "clk_boot");
+        g_cfl_fail_writes = 0u;
+    }
+
     sec_end();
 }
 

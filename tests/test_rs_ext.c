@@ -826,7 +826,6 @@ int test_main(void) {
         extern u32  mc_repeater_flush_dirty_force(void *node, void *ps, const void *fl, u32 data_base,
                                                   u8 *scratch_4k, u32 now_ms, void *retry,
                                                   void (*log_write)(const u8 *, u32));
-        extern u32  mc_repeater_save_clock(void *node, const void *fl, u32 data_base);
         extern u32  mc_cli_tempradio_tick(void *node, u32 now_ms);
         extern void mc_cli_prefs_reset(void);
         extern void mc_cli_region_reset(void);
@@ -1046,13 +1045,13 @@ int test_main(void) {
         wr_le32(retry_st + 0u, 50000u); /* next_retry_ms */
         retry_st[4] = 2u;               /* fail_streak */
         CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 6100u, retry_st, 0), 0u, "rt_backoff_skips");
+        CHECK((rd_le16(g_nodeA + NODE_OFF_FLAGS) & 0x0800u) != 0u, "rt_clk_flag_set");
         CHECK_EQ(mc_repeater_flush_dirty_force(g_nodeA, g_ps_state, fl, 0u, scratch4k, 6100u, retry_st, 0), 1u, "rt_force_flushes");
         CHECK_EQ(retry_st[4], 0u, "rt_force_clears_streak");
         CHECK_EQ(mc_repeater_flush_dirty(g_nodeA, g_ps_state, fl, 0u, scratch4k, 6200u, retry_st, 0), 0u, "rt_all_clean_after_force");
 
-        /* Save Blob::Clock (0x0800u raised by `time 1795000123`) */
-        CHECK((rd_le16(g_nodeA + NODE_OFF_FLAGS) & 0x0800u) != 0u, "rt_clk_flag_set");
-        CHECK_EQ(mc_repeater_save_clock(g_nodeA, fl, 0u), 1u, "rt_save_clock");
+        /* The normal forced flush above saved Blob::Clock along with the other settings. */
+        CHECK_EQ(rd_le16(g_nodeA + NODE_OFF_FLAGS) & 0x0800u, 0u, "rt_clk_flag_cleared");
         CHECK_EQ(g_fl_viol, 0u, "rt_nor_rules_save");
 
         /* C. WIPE ALL RAM STATE to simulate cold reboot */
