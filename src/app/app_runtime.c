@@ -360,7 +360,7 @@ void app_rt_handle_nmea(const u8 *line, u32 len, u32 now_ms, u32 set_clk_flag) {
             if (set_clk_flag) {
                 u32 rtc = g_node_state.rtc_sec;
                 u32 diff = (utc >= rtc) ? (utc - rtc) : (rtc - utc);
-                if (diff >= 60u) g_node_state.flags |= 0x0800u;
+                if (diff >= 60u) g_node_state.flags |= MC_RPTR_CLOCK_DIRTY;
             }
             g_node_state.rtc_sec = utc;
             /* The 1 Hz task cannot see this RMC again. Mirror its active receiver

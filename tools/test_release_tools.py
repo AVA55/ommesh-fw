@@ -127,14 +127,15 @@ class TestOmmeshFlashP0(unittest.TestCase):
             drive = Path(td)
             info = "UF2 Bootloader 0.9.2\r\nModel: HT-n5262\r\nBoard-ID: HT-n5262\r\n"
             (drive / "INFO_UF2.TXT").write_text(info, encoding="utf-8")
-            self.assertEqual(ommesh_flash._select_uf2_drive("heltec-t114", str(drive), None), drive)
-            self.assertFalse(ommesh_flash._check_uf2_drive_board(drive, "heltec-t114")[0])
-            with mock.patch.object(ommesh_flash, "_find_uf2_drives", side_effect=[[], [drive]]), \
-                 mock.patch.object(ommesh_flash, "_touch_1200_baud"):
-                self.assertEqual(ommesh_flash._select_uf2_drive("heltec-t114", None, "COM9"), drive)
-            with mock.patch.object(ommesh_flash, "_find_uf2_drives", return_value=[drive]):
-                with self.assertRaisesRegex(RuntimeError, "--drive"):
-                    ommesh_flash._select_uf2_drive("heltec-t114", None, None)
+            for board in ("heltec-t114", "heltec-t096", "heltec-mesh-pocket"):
+                self.assertEqual(ommesh_flash._select_uf2_drive(board, str(drive), None), drive)
+                self.assertFalse(ommesh_flash._check_uf2_drive_board(drive, board)[0])
+                with mock.patch.object(ommesh_flash, "_find_uf2_drives", side_effect=[[], [drive]]), \
+                     mock.patch.object(ommesh_flash, "_touch_1200_baud"):
+                    self.assertEqual(ommesh_flash._select_uf2_drive(board, None, "COM9"), drive)
+                with mock.patch.object(ommesh_flash, "_find_uf2_drives", return_value=[drive]):
+                    with self.assertRaisesRegex(RuntimeError, "--drive"):
+                        ommesh_flash._select_uf2_drive(board, None, None)
             for board in ("t-echo", "promicro"):
                 with self.assertRaises(RuntimeError):
                     ommesh_flash._select_uf2_drive(board, str(drive), None)
@@ -143,10 +144,15 @@ class TestOmmeshFlashP0(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             drive = Path(td)
             info = drive / "INFO_UF2.TXT"
-            for wanted, other in (("t114", "T096"), ("t096", "T114")):
+            for wanted, other in (
+                ("heltec-t114", "T096"),
+                ("heltec-t096", "T114"),
+                ("heltec-mesh-pocket", "T114"),
+                ("heltec-t114", "Mesh Pocket"),
+            ):
                 info.write_text(f"Model: Heltec HT-N5262 {other} nRF52840\n", encoding="utf-8")
                 with self.assertRaises(RuntimeError):
-                    ommesh_flash._select_uf2_drive(f"heltec-{wanted}", str(drive), None)
+                    ommesh_flash._select_uf2_drive(wanted, str(drive), None)
             for text in ("Model: HT-n5262\nBoard-ID: RP2040", "Model: HT-n5262-test", "Notes: HT-n5262"):
                 info.write_text(text, encoding="utf-8")
                 with self.assertRaises(RuntimeError):
