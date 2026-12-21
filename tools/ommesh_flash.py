@@ -348,6 +348,17 @@ def _uf2_drive_summary(drive: Path) -> str:
         return str(drive)
 
 
+def _heltec_module_info(low: str) -> bool:
+    # Some Heltec UF2 volumes name only the module. Neither field identifies
+    # the display variant, so this is not a T114/T096 model match.
+    fields = {}
+    for line in low.splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            fields[key.strip()] = value.strip()
+    return fields.get("model") == "ht-n5262" and fields.get("board-id") == "ht-n5262"
+
+
 def _check_uf2_drive_board(drive: Path, board: str, force: bool = False) -> tuple[bool, str]:
     """Validate INFO_UF2.TXT against target nRF52840 board.
 
@@ -355,13 +366,15 @@ def _check_uf2_drive_board(drive: Path, board: str, force: bool = False) -> tupl
     """
     info_text = _read_uf2_info(drive)
     low = info_text.lower()
+    heltec = board in ("heltec-t114", "heltec-t096")
+    known_module = heltec and _heltec_module_info(low)
     if not force:
         for foreign_mcu in ("rp2040", "rp2350", "esp32", "samd21", "samd51", "stm32"):
             if foreign_mcu in low:
                 raise RuntimeError(
                     f"UF2 drive {drive} reports non-nRF52840 target ({foreign_mcu}) in INFO_UF2.TXT"
                 )
-        if "nrf52840" not in low and "nrf52" not in low:
+        if "nrf52840" not in low and "nrf52" not in low and not known_module:
             raise RuntimeError(
                 f"UF2 drive {drive} does not identify as nRF52840 in INFO_UF2.TXT "
                 "(pass --force to override)"
@@ -369,8 +382,10 @@ def _check_uf2_drive_board(drive: Path, board: str, force: bool = False) -> tupl
 
     target_tokens = BOARDS[board].get("uf2_tokens", ())
     specific_match = any(tok in low for tok in target_tokens)
+    if heltec:
+        specific_match = board.removeprefix("heltec-") in low
 
-    if not force and not specific_match:
+    if not force and (not specific_match or heltec):
         for other_board, ocfg in BOARDS.items():
             if other_board == board or ocfg.get("kind") != "uf2":
                 continue
@@ -427,7 +442,12 @@ def _select_uf2_drive(
             )
 
     if len(candidates) == 1:
-        _check_uf2_drive_board(candidates[0], board, force=force)
+        matched, text = _check_uf2_drive_board(candidates[0], board, force=force)
+        if not force and not port and not matched and _heltec_module_info(text.lower()):
+            raise RuntimeError(
+                "HT-n5262 does not distinguish T114 from T096. "
+                "Confirm the model with --board and select its --drive or --port."
+            )
         return candidates[0]
 
     # Multiple UF2 drives mounted: allow auto-selection ONLY if exactly one specifically matches `board`
