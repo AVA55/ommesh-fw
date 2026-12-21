@@ -565,8 +565,12 @@ u32 hal_sensors_format_readings(void *node_ptr, u8 *out, u32 cap) {
     sf_puts(&sb, "ch1 batt=");
     u32 mv = batt_fn ? batt_fn() : (node ? (u32)node->batt_mv : 0u);
     if (node && batt_fn) node->batt_mv = (u16)mv;
-    sf_u32(&sb, mv);
-    sf_puts(&sb, "mV");
+    if (mv) {
+        sf_u32(&sb, mv);
+        sf_puts(&sb, "mV");
+    } else {
+        sf_puts(&sb, "n/a");
+    }
 
     if (temp_fn) {
         i32 td = temp_fn();

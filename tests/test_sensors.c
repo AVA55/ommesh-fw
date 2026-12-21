@@ -993,6 +993,24 @@ static void test_7_remote_telem_ota_lpp(void) {
     CHECK_EQ(sum.curr_cnt, 1u, "telem_air_ina_curr");
     CHECK_EQ(sum.pow_cnt,  1u, "telem_air_ina_pow");
 
+    /* Board voltage is absent, external voltage and current still belong to ch3. */
+    u16 saved_mv = rd_le16(g_node + NODE_OFF_BATT_MV);
+    wr_le16(g_node + NODE_OFF_BATT_MV, 0u);
+    wr_le32(plain, 1750000011u);
+    enc_len = mc_encrypt_then_mac(shared, req_pkt + PKT_OFF_PAYLOAD + 2, plain, 8);
+    wr_le16(req_pkt + PKT_OFF_PAYLOAD_LEN, (u16)(2u + enc_len));
+    CHECK_EQ(mc_repeater_rx_admin_pkt(g_node, req_pkt, rep_pkt, 0), 1u, "telem_no_adc_reply");
+    rpay = rd_le16(rep_pkt + PKT_OFF_PAYLOAD_LEN);
+    CHECK(rpay > 20u, "telem_no_adc_pay_len");
+    dlen = mc_mac_then_decrypt(shared, dec, rep_pkt + PKT_OFF_PAYLOAD + 2, rpay - 2);
+    CHECK(dlen >= 31, "telem_no_adc_has_i2c");
+    CHECK_EQ(dec[5], LPP_TEMPERATURE, "telem_no_adc_temp_first");
+    parse_lpp_strict(dec + 8, (u32)(dlen - 8), &sum, 1);
+    CHECK_EQ(sum.volt_cnt, 1u, "telem_no_adc_ina_volt");
+    CHECK_EQ(sum.curr_cnt, 1u, "telem_no_adc_ina_curr");
+    CHECK_EQ(sum.temp_cnt, 1u, "telem_no_adc_air_temp");
+    wr_le16(g_node + NODE_OFF_BATT_MV, saved_mv);
+
     t_pass("repeater_air_telemetry_appends_live_i2c_lpp");
 }
 

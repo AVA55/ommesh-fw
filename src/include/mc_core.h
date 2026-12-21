@@ -820,6 +820,26 @@ typedef struct {
     u8  _pad[6];
 } SensorDesc;
 
+/* Channel 1 is the board itself. A zero from the battery HAL means no
+ * sample (e.g. no ADC on XIAO C6), not a 0 V measurement. External
+ * sensors may legitimately report zero and are appended separately. */
+static inline u32 mc_node_telem_lpp(const NodeState *node, u8 *dst, u32 cap) {
+    u32 pos = 0u;
+    if (node->batt_mv != 0u && cap >= 4u) {
+        dst[0] = 1u;
+        dst[1] = LPP_VOLTAGE;
+        mc_wr_be16(dst + 2u, (u16)mc_udiv32((u32)node->batt_mv + 5u, 10u));
+        pos = 4u;
+    }
+    if (node->temp_valid && cap - pos >= 4u) {
+        dst[pos] = 1u;
+        dst[pos + 1u] = LPP_TEMPERATURE;
+        mc_wr_be16(dst + pos + 2u, (u16)node->temp_dc);
+        pos += 4u;
+    }
+    return pos;
+}
+
 u32 mc_lpp_add_temp(u8 *b, u32 cap, u32 pos, u8 ch, i32 t10);
 u32 mc_lpp_add_hum(u8 *b, u32 cap, u32 pos, u8 ch, u32 h2);
 u32 mc_lpp_add_baro(u8 *b, u32 cap, u32 pos, u8 ch, u32 p10);

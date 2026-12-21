@@ -605,20 +605,7 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
         mc_wr_le32(&reply[56], node->err_count);                       /* n_recv_errors */
         rlen = 60u;
     } else if (req_type == REQ_TYPE_GET_TELEMETRY) {
-        reply[4] = 1u;
-        reply[5] = 116u; /* LPP_VOLTAGE */
-        u32 v10 = mc_udiv32((u32)node->batt_mv + 5u, 10u);
-        reply[6] = (u8)(v10 >> 8);
-        reply[7] = (u8)(v10 & 0xFFu);
-        rlen = 8u;
-        if (node->temp_valid) {
-            reply[8]  = 1u;
-            reply[9]  = LPP_TEMPERATURE;
-            u16 td = (u16)node->temp_dc;
-            reply[10] = (u8)(td >> 8);
-            reply[11] = (u8)(td & 0xFFu);
-            rlen = 12u;
-        }
+        rlen = 4u + mc_node_telem_lpp(node, reply + 4u, 140u);
         if (hal_sensors_poll_lpp) {
             rlen = 4u + hal_sensors_poll_lpp(&reply[4], 140u, rlen - 4u);
         }

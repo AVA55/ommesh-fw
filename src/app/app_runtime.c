@@ -202,15 +202,12 @@ static void app_rt_poll_button(u32 now_ms) {
 void app_rt_sample_telemetry(u32 sample_temp, u32 poll_sensors) {
     u32 mv = hal_read_batt_mv();
     g_node_state.batt_mv = (u16)mv;
-    u32 pos = mc_lpp_add_volt(g_telem_buf, (u32)sizeof(g_telem_buf), 0u, 1u, (i32)mv);
     if (sample_temp) {
         i32 t = hal_read_temp_dC();
         mc_node_temp_sample(&g_node_state, t);
     }
-    if (g_node_state.temp_valid != 0u) {
-        pos = mc_lpp_add_temp(g_telem_buf, (u32)sizeof(g_telem_buf), pos, 1u, (i32)g_node_state.temp_dc);
-    }
 #if APP_IS_REPEATER
+    u32 pos = mc_node_telem_lpp(&g_node_state, g_telem_buf, (u32)sizeof(g_telem_buf));
     if (poll_sensors) {
         u32 (*spoll)(u8 *, u32, u32) = (u32 (*)(u8 *, u32, u32))mc_weak_ptr((void *)hal_sensors_poll_lpp);
         if (spoll) pos = spoll(g_telem_buf, (u32)sizeof(g_telem_buf), pos);
@@ -224,7 +221,6 @@ void app_rt_sample_telemetry(u32 sample_temp, u32 poll_sensors) {
     g_rptr_telem_lpp_len = pos;
 #else
     (void)poll_sensors;
-    (void)pos;
 #endif
 }
 
