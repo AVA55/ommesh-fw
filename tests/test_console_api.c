@@ -10,6 +10,7 @@
  * plus per-section summary so missing/divergent commands are visible at once.
  * ============================================================================ */
 #include "test_harness.h"
+#include "mc_noise_floor.h"
 
 /* Core & Proto prototypes */
 extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
@@ -921,6 +922,15 @@ static void test_sec06_neighbors(void) {
 /* ============================================================================
  * 7. Statistics & Logging
  * ============================================================================ */
+static i32 console_sample_dbm;
+static u32 console_nf_clock(void) { return 2000u; }
+static i32 console_nf_read(u32 t) { (void)t; return console_sample_dbm; }
+static void measure_console_floor(i32 dbm) {
+    McNoiseFloor nf = {0};
+    console_sample_dbm = dbm;
+    do { (void)mc_noise_floor_poll(&nf, 2000u, console_nf_read, console_nf_clock); }
+    while (nf.remaining);
+}
 static void test_sec07_stats_logging(void) {
     sec_begin("07. Statistics & Logging");
     u32 n;
@@ -928,7 +938,9 @@ static void test_sec07_stats_logging(void) {
     wr_le32(t_node_r + NODE_OFF_RX_COUNT, 7u);
     wr_le32(t_node_r + NODE_OFF_TX_COUNT, 3u);
 
-    mc_stats_set_noise_floor(-117);
+    n = rptr_cmd("stats-radio");
+    expect_has("rptr: unknown floor before first batch", t_resp, n, "\"noise_floor\":0,");
+    measure_console_floor(-117);
     mc_stats_note_rx_radio(-88, -21, 3100u); /* -5.25 dB, 3s RX */
     mc_stats_note_err_event();
 
@@ -3204,7 +3216,7 @@ static void test_sec20_issues_14_24(void) {
 
     /* --- Issue #18: Companion GET_STATS returns live radio metrics & direct counters --- */
     mc_stats_reset(t_node_c);
-    mc_stats_set_noise_floor(-107);
+    measure_console_floor(-107);
     mc_stats_note_rx_radio(-64, 24, 1500u); /* -64 dBm, +6.0 dB SNR, 1.5s RX */
     memset(pkt, 0, sizeof(pkt));
     pkt[PKT_OFF_HEADER] = (u8)((MC_PT_TXT_MSG << 2) | MC_ROUTE_DIRECT);

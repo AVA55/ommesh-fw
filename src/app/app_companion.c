@@ -1080,7 +1080,6 @@ static void comp_clock_poll(u32 now_ms, u32 shutting_down) {
 void role_tick_1hz(u32 now_ms) {
     comp_clock_poll(now_ms, 0u);
     app_rt_gps_1hz_tick(now_ms);
-    app_rt_noise_floor_1hz_tick(now_ms, 0u);
     if (app_plat_comp_needs_1hz_ui_poll() == 0u) {
         app_rt_refresh_ui(now_ms);
     }

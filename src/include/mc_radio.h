@@ -22,6 +22,7 @@ i32  sx1262_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
 u32  sx1262_cad(void);
 u32  sx1262_cad_timeout_ms(const RadioParams *cfg);
 i32  sx1262_get_rssi_inst(void);
+i32  sx1262_idle_rssi(u32 now_ms);
 u32  sx1262_is_receiving(u32 now_ms);
 u32  sx1262_channel_active(i16 noise_floor_dbm);
 void sx1262_agc_reset(void);
@@ -36,6 +37,7 @@ i32  lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
 u32  lr2021_cad(void);
 u32  lr2021_cad_timeout_ms(const RadioParams *cfg);
 i32  lr2021_get_rssi_inst(void);
+i32  lr2021_idle_rssi(u32 now_ms);
 u32  lr2021_is_receiving(u32 now_ms);
 u32  lr2021_channel_active(i16 noise_floor_dbm);
 void lr2021_agc_reset(void);
@@ -52,6 +54,7 @@ u32  lr2021_sleep(void);
 #define mc_radio_cad            lr2021_cad
 #define mc_radio_cad_timeout_ms lr2021_cad_timeout_ms
 #define mc_radio_get_rssi_inst  lr2021_get_rssi_inst
+#define mc_radio_idle_rssi      lr2021_idle_rssi
 #define mc_radio_is_receiving   lr2021_is_receiving
 #define mc_radio_channel_active lr2021_channel_active
 #define mc_radio_agc_reset      lr2021_agc_reset
@@ -66,6 +69,7 @@ u32  lr2021_sleep(void);
 #define mc_radio_cad            sx1262_cad
 #define mc_radio_cad_timeout_ms sx1262_cad_timeout_ms
 #define mc_radio_get_rssi_inst  sx1262_get_rssi_inst
+#define mc_radio_idle_rssi      sx1262_idle_rssi
 #define mc_radio_is_receiving   sx1262_is_receiving
 #define mc_radio_channel_active sx1262_channel_active
 #define mc_radio_agc_reset      sx1262_agc_reset

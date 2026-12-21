@@ -748,7 +748,6 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
 void role_tick_1hz(u32 now_ms) {
     g_adv_last_rtc++;
     app_rt_gps_1hz_tick(now_ms);
-    app_rt_noise_floor_1hz_tick(now_ms, 1u);
     if (app_plat_comp_needs_1hz_ui_poll() == 0u) {
         app_rt_refresh_ui(now_ms);
     }

@@ -121,11 +121,18 @@ static u32 lr_read(u16 cmd, const u8 *args, u32 arg_len, u8 *out, u32 out_len) {
     return 0u;
 }
 
-static u32 lr_irq_status(void) {
-    if (lr_wait_busy(50u) != 0u) return 0u;
+static u32 lr_read_irq(u32 *out) {
+    if (lr_wait_busy(50u) != 0u) return 1u;
     memset(lr_tx_buf, 0, 6u);
     hal_spi_xfer(lr_tx_buf, lr_rx_buf, 6u);
-    return mc_rd_be32(lr_rx_buf + 2u);
+    *out = mc_rd_be32(lr_rx_buf + 2u);
+    return 0u;
+}
+
+static u32 lr_irq_status(void) {
+    u32 irq = 0u;
+    (void)lr_read_irq(&irq);
+    return irq;
 }
 
 static u32 lr_clear_irq(u32 mask) {
@@ -528,9 +535,7 @@ i32 lr2021_get_rssi_inst(void) {
 }
 
 /* Non-invasive packet-in-flight detector (matches CustomLR2021.h:78-118 & lr2021.rs:440-482). */
-u32 lr2021_is_receiving(u32 now_ms) {
-    if (!lr_initialized) return 0u;
-    u32 irq = lr_irq_status();
+static u32 lr_rx_activity(u32 irq, u32 now_ms) {
     u32 preamble = (irq & LR_IRQ_PREAMBLE_DET) ? 1u : 0u;
     u32 header   = (irq & LR_IRQ_HEADER_VALID) ? 1u : 0u;
 
@@ -570,6 +575,19 @@ u32 lr2021_is_receiving(u32 now_ms) {
     }
     lr_reset_rx_activity();
     return 0u;
+}
+
+u32 lr2021_is_receiving(u32 now_ms) {
+    if (!lr_initialized) return 0u;
+    return lr_rx_activity(lr_irq_status(), now_ms);
+}
+
+i32 lr2021_idle_rssi(u32 now_ms) {
+    u32 irq;
+    if (!lr_initialized || lr_read_irq(&irq) != 0u ||
+        (irq & (LR_IRQ_RX_DONE | LR_IRQ_CRC_ERROR | LR_IRQ_TIMEOUT)) ||
+        lr_rx_activity(irq, now_ms)) return 0;
+    return lr2021_get_rssi_inst();
 }
 
 /* Non-invasive LBT check for DIRECT resends (PR #2670): stays in continuous RX. */

@@ -590,7 +590,7 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
 
         mc_wr_le16(&reply[4],  node->batt_mv);
         mc_wr_le16(&reply[6],  0u);                                    /* curr_tx_queue_len */
-        mc_wr_le16(&reply[8],  (u16)mc_stats_get_noise_floor());       /* noise_floor (i16) */
+        mc_wr_le16(&reply[8],  (u16)mc_stats_measured_noise_floor());       /* noise_floor (i16) */
         mc_wr_le16(&reply[10], (u16)g_node_stats.last_rssi);           /* last_rssi (i16) */
         mc_wr_le32(&reply[12], node->rx_count);                        /* n_packets_recv */
         mc_wr_le32(&reply[16], node->tx_count);                        /* n_packets_sent */

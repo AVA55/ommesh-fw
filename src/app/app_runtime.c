@@ -51,7 +51,8 @@ static u8     s_gps_line_buf[128];
 static u32    s_gps_line_len;
 static u32    s_gps_applied_rmc_cnt;
 u8            g_duty_st[24] __attribute__((aligned(4)));
-McNoiseFloor  g_nf_st;
+static McNoiseFloor s_nf;
+static u32 s_nf_radio_ready;
 #if !APP_IS_REPEATER
 u8            g_telem_buf[128]    __attribute__((aligned(4)));
 u8            g_app_line_buf[128] __attribute__((aligned(4)));
@@ -328,22 +329,17 @@ void app_rt_gps_1hz_tick(u32 now_ms) {
     }
 }
 
-void app_rt_noise_floor_1hz_tick(u32 now_ms, u32 push_wifi_nf) {
-    if (app_rt_radio_is_rx(now_ms) != 0u) return;
-    i32 inst = app_rt_radio_rssi();
-    if (inst >= 0) return;
-    (void)mc_noise_floor_update(&g_nf_st, (i16)inst);
-#if MC_HAS_WIFI
-    if (push_wifi_nf) {
-        void (*set_nf)(i32) = (void (*)(i32))mc_weak_ptr((void *)mc_wifi_rt_set_noise_floor);
-        if (set_nf) {
-            i32 nf = (i32)g_nf_st.floor;
-            if (nf < 0) set_nf(nf);
-            else set_nf(inst);
-        }
+static void app_rt_noise_floor_poll(void) {
+    u32 now = hal_millis();
+    if (!s_nf_radio_ready || g_low_batt_sleep_req ||
+        (g_node_state.flags & (NODE_FLAG_RADIO_DIRTY | NODE_FLAG_POWEROFF | NODE_FLAG_REBOOT))) {
+        s_nf.remaining = 0u;
+        return;
     }
-#else
-    (void)push_wifi_nf;
+    if (!mc_noise_floor_poll(&s_nf, now, mc_radio_idle_rssi, hal_millis)) return;
+#if MC_HAS_WIFI && APP_IS_REPEATER
+    void (*set_nf)(i32) = (void (*)(i32))mc_weak_ptr((void *)mc_wifi_rt_set_noise_floor);
+    if (set_nf) set_nf((i32)s_nf.floor);
 #endif
 }
 
@@ -581,6 +577,8 @@ static void app_rt_boot(void) {
 #endif
 
     u32 now = hal_millis();
+    s_nf.last_start_ms   = now;
+    s_nf_radio_ready     = radio_ok;
     g_last_sec_ms        = now;
     g_last_batt_ms       = now;
     g_last_agc_ms        = now;
@@ -658,6 +656,7 @@ void app_main(void) {
             static u32 s_radio_retry_ms;
             if (s_radio_retry_ms == 0u || (i32)(now_ms - s_radio_retry_ms) >= 0) {
                 if (mc_radio_apply_pending(&g_node_state, mc_radio_init, mc_radio_set_rx)) {
+                    s_nf_radio_ready = 1u;
                     s_radio_retry_ms = 0u;
                 } else {
                     s_radio_retry_ms = now_ms + 500u;
@@ -710,6 +709,11 @@ void app_main(void) {
             if (!role_factory_reset()) continue;
             app_plat_reboot_hw();
         }
+
+        /* TX/RX, radio recovery and power transitions above have priority.
+         * Between slices service the full main loop, not a deep idle sleep. */
+        app_rt_noise_floor_poll();
+        if (s_nf.remaining) continue;
 
         u32 ps_on = (g_node_state.flags & NODE_FLAG_POWERSAVING) != 0u;
         u32 arm_ms = 1000u;

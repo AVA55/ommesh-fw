@@ -102,7 +102,6 @@ extern GpsState      g_gps_st;
 extern u32           g_gps_rx_bytes;
 extern u32           g_gps_nmea_cnt;
 extern u8            g_duty_st[24];
-extern McNoiseFloor  g_nf_st;
 #if !APP_IS_REPEATER
 extern u8            g_telem_buf[128];
 extern u8            g_app_line_buf[128];
@@ -368,7 +367,6 @@ void app_rt_led_set(u32 on);
 void app_rt_refresh_ui(u32 now_ms);
 void app_rt_sample_telemetry(u32 sample_temp, u32 poll_sensors);
 void app_rt_gps_1hz_tick(u32 now_ms);
-void app_rt_noise_floor_1hz_tick(u32 now_ms, u32 push_wifi_nf);
 void app_rt_handle_nmea(const u8 *line, u32 len, u32 now_ms, u32 set_clk_flag);
 u32  app_rt_ota_dispatch(u8 op, const u8 *in, u32 in_len, u8 *out, u32 out_cap,
                          const char *src, u32 now_ms);

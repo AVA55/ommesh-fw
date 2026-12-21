@@ -947,36 +947,40 @@ static void nf_publish_ui(i32 floor_dbm) {
     }
 }
 
-u32 mc_noise_floor_update(McNoiseFloor *nf, i16 rssi_dbm) {
-    if (!nf) return 0;
-    i32 rssi = (i32)rssi_dbm;
-    if (nf->state == 1u && rssi >= (i32)nf->floor + 14) {
-        nf->rejected++;
-        if (nf->rejected >= 64u) {
-            nf->state = 2u;
-            nf->samples = 0;
-            nf->sum = 0;
-            nf->rejected = 0;
+/* MeshCore RS r291 noise.rs: 64 accepted readings, at most 128 attempts
+ * per 2-second burst. Slice the same burst across main-loop passes so Wi-Fi,
+ * serial, BLE and incoming LoRa packets get serviced even on a noisy link. */
+u32 mc_noise_floor_poll(McNoiseFloor *nf, u32 now_ms,
+                        i32 (*sample)(u32), u32 (*millis)(void)) {
+    if ((u32)(now_ms - nf->last_start_ms) >= 2000u) {
+        nf->last_start_ms = now_ms;  /* don't replay missed intervals */
+        nf->remaining = 128u;
+    }
+    for (u32 n = 0u; nf->remaining && n < 8u; ++n) {
+        u32 t = n ? millis() : now_ms;
+        if ((u32)(t - now_ms) >= 4u) break; /* allow the current SPI read to finish */
+        i32 rssi = sample(t);
+        if (rssi >= 0) { /* receiving or invalid: keep partial mean and gate */
+            nf->remaining = 0u;
+            return 0u;
         }
-        return 0;
+        --nf->remaining;
+        if (!nf->filtered || rssi < (i32)nf->floor + 14) {
+            nf->sum += rssi;
+            if (++nf->samples == 64u) {
+                i32 avg = nf->sum / 64;  /* signed truncation, as in RS */
+                nf->floor = (i16)(avg < -120 ? -120 : avg);
+                nf->filtered = 1u;
+                nf->remaining = nf->samples = 0u;
+                nf->sum = 0;
+                nf_publish_ui(nf->floor);
+                return 1u;
+            }
+        }
+        if (!nf->remaining) { /* attempt budget spent, not just 64 rejects */
+            nf->filtered = nf->samples = 0u; /* next burst can follow a louder floor */
+            nf->sum = 0;
+        }
     }
-    nf->sum += rssi;
-    nf->samples++;
-    if (nf->state == 0u && nf->floor == 0 && rssi < 0) {
-        nf_publish_ui(rssi < -120 ? -120 : rssi);
-    }
-    if (nf->samples < 64u) return 0;
-
-    i32 sum = nf->sum;
-    nf->samples = 0;
-    nf->sum = 0;
-    nf->rejected = 0;
-    if (sum == 0) return 0;
-
-    i32 avg = (sum < 0) ? ((sum + 63) >> 6) : (sum >> 6);
-    if (avg < -120) avg = -120;
-    nf->floor = (i16)avg;
-    nf->state = 1u;
-    nf_publish_ui(avg);
-    return 1;
+    return 0u;
 }
