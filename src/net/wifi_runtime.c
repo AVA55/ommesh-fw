@@ -846,7 +846,7 @@ static u32 wrt_mqtt_publish(u32 idx, const NodeState *node, const char *leaf,
     g_wifi_mqtt_pub_cnt++;
     b->ms         = now_ms;
     b->tx_ms      = now_ms;
-    wrt_ps_hold_awake(now_ms, 200u);
+    wrt_ps_hold_awake(now_ms, 500u);
     return 1u;
 }
 
@@ -1011,16 +1011,16 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
         if (b->rtx_len != 0u) {
             if (s->snd_una == s->snd_nxt) {
                 b->rtx_len = 0u;
-            } else if ((u32)(now_ms - b->tx_ms) >= 1000u && b->rtx_try < 4u) {
+            } else if ((u32)(now_ms - b->tx_ms) >= 1000u && b->rtx_try < 5u) {
                 b->rtx_try++;
                 if (b->rtx_try >= 2u) (void)wrt_send_null(0u);
                 s->snd_nxt = b->rtx_seq;
                 wrt_tcp_tx(sk, b->rtx, b->rtx_len);
                 b->tx_ms = now_ms;
-                wrt_ps_hold_awake(now_ms, 200u);
+                wrt_ps_hold_awake(now_ms, 500u);
             }
         }
-        if ((u32)(now_ms - b->ms) >= 8000u) {
+        if ((u32)(now_ms - b->ms) >= 10000u) {
             b->last_err = 3u;
             u32 bo = wrt_mqtt_next_backoff(b);
             wrt_mqtt_close_and_drop(idx, now_ms, bo);
@@ -1048,13 +1048,16 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
     }
     TcpSock *s = &g_wifi_net.socks[sk];
 
-    /* Stop-and-Wait TCP ARQ (TCP ACK clears rtx_len; only MQTT RX payload updates rx_ms) */
+    /* Stop-and-Wait TCP ARQ (TCP ACK clears rtx_len; only MQTT RX payload updates rx_ms).
+     * Stepped RTO (3x600ms + 3x1000ms + 4x1500ms = 10.8s across 10 tries) rides out brief
+     * 2.4 GHz congestion / LoRa TX / flash flush pauses without dropping the MQTT session. */
     if (b->rtx_len != 0u) {
         if (s->snd_una == s->snd_nxt) {
             b->rtx_len = 0u;
         } else {
-            if ((u32)(now_ms - b->tx_ms) < 600u) return;
-            if (++b->rtx_try >= 6u) {
+            u32 rto = (b->rtx_try < 3u) ? 600u : ((b->rtx_try < 6u) ? 1000u : 1500u);
+            if ((u32)(now_ms - b->tx_ms) < rto) return;
+            if (++b->rtx_try >= 10u) {
                 b->last_err = 6u;
                 wrt_mqtt_close_and_drop(idx, now_ms, wrt_mqtt_next_backoff(b));
                 return;
@@ -1063,7 +1066,7 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
             s->snd_nxt = b->rtx_seq;
             wrt_tcp_tx(sk, b->rtx, b->rtx_len);
             b->tx_ms = now_ms;
-            wrt_ps_hold_awake(now_ms, 200u);
+            wrt_ps_hold_awake(now_ms, 500u);
             return;
         }
     }
@@ -2306,6 +2309,18 @@ static void wrt_fwfetch_handle_redirect(const char *loc, u32 now_ms) {
     wrt_fwfetch_start_target(now_ms);
 }
 
+/* Pace TCP receive window to remaining space in the 4 KB sector buffer so the peer
+ * never sends segments past the sector boundary while SPI NOR flash erase/write stalls CPU. */
+static void wrt_fwfetch_sync_wnd(void) {
+    if (g_fwf_sock >= TCPSOCK_MAX) return;
+    u16 wnd = 4096u;
+    if (g_fwf_hdr_done && g_fwf_sec_used < 4096u) {
+        wnd = (u16)(4096u - g_fwf_sec_used);
+        if (g_fwf_chunked && wnd < 16u) wnd = 16u;
+    }
+    g_wifi_net.socks[g_fwf_sock].rcv_wnd = wnd;
+}
+
 static void wrt_fwfetch_rx(const u8 *data, u32 len, u32 now_ms) {
     if (g_fwf_st != FWF_RX) return;
     g_fwf_ts_ms = now_ms;
@@ -2638,6 +2653,7 @@ static u32 wrt_fwfetch_poll(u32 now_ms) {
                 }
                 if (g_fwf_sock < TCPSOCK_MAX) {
                     g_fwf_ack_pend = 0u;
+                    wrt_fwfetch_sync_wnd();
                     u32 alen = mc_tcp_send_ack(&g_wifi_net, g_fwf_sock, g_wifi_eth_tx);
                     if (alen > 0u) {
                         wrt_wrap_and_tx(g_wifi_eth_tx, alen);
@@ -3370,6 +3386,7 @@ rx_poll:;
                 if (sk->state == TCP_ST_CLOSE_WAIT) {
                     wrt_fwfetch_closed(now_ms);
                 } else {
+                    wrt_fwfetch_sync_wnd();
                     u32 alen = mc_tcp_send_ack(&g_wifi_net, g_fwf_sock, g_wifi_eth_tx);
                     if (alen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, alen);
                 }

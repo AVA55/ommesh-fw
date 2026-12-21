@@ -1350,17 +1350,20 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
         }
     }
 #endif
+    u32 *wifi_up = (u32 *)mc_weak_ptr(&g_c6_wifi_up);
+    if (wifi_up && *wifi_up != 0u) {
+        u32 (*fwf_prog)(u32 *, u32 *) =
+            (u32 (*)(u32 *, u32 *))mc_weak_ptr((void *)mc_wifi_rt_fwfetch_progress);
+        if (fwf_prog && fwf_prog(0, 0) != 0u) return;
+        hal_idle_sleep_ms(1u);
+        return;
+    }
     if (!ps_on) {
         hal_idle_sleep_ms((ble_active != 0u || hal_ble_is_connected()) ? 2u : 10u);
         return;
     }
     if (busy) {
         hal_idle_sleep_ms(2u);
-        return;
-    }
-    u32 *wifi_up = (u32 *)mc_weak_ptr(&g_c6_wifi_up);
-    if (wifi_up && *wifi_up != 0u) {
-        hal_idle_sleep_ms(5u);
         return;
     }
     u32 *ble_up = (u32 *)mc_weak_ptr(&g_c6_ble_up);
@@ -1377,6 +1380,11 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
     if (active_net != 0u) return;
     u32 (*wifi_awake)(void) = (u32 (*)(void))mc_weak_ptr(mc_wifi_rt_is_awake);
     u32 wifi_on = (wifi_awake && wifi_awake() != 0u) ? 1u : 0u;
+    if (wifi_on) {
+        u32 (*fwf_prog)(u32 *, u32 *) =
+            (u32 (*)(u32 *, u32 *))mc_weak_ptr((void *)mc_wifi_rt_fwfetch_progress);
+        if (fwf_prog && fwf_prog(0, 0) != 0u) return;
+    }
     u32 *ble_run = (u32 *)mc_weak_ptr(&g_s3_ble_running);
     u32 ble_on = (ble_active != 0u || (ble_run && *ble_run != 0u)) ? 1u : 0u;
 #ifdef MC_ALERT_FEATURE

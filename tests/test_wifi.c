@@ -119,6 +119,7 @@ extern u32  mc_wifi_rt_is_awake(void);
 extern void mc_wifi_rt_set_ps(u32 en, u32 now_ms);
 extern i32  mc_wifi_rt_get_init_err(void);
 extern u32  mc_wifi_rt_is_active(void);
+extern u32  mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total);
 extern u32  mc_tcp_tick(void *net, u32 now_ms, u32 comp_idle_ms, u8 *tx_out);
 extern u32  g_wifi_mqtt_pub_cnt;
 u32         g_rptr_mqtt_brokers = 0x08u;
@@ -163,6 +164,57 @@ typedef struct {
     u16 _pad;
     u32 min_counter;
 } TestRelPolicy;
+
+typedef struct {
+    u8  board;
+    u8  role;
+    u8  channel;
+    u8  fresh;
+    u32 counter;
+    u32 base_len;
+    u8  base_sha8[8];
+    u8  owner8[8];
+    u32 max_file;
+} TestFwQuery;
+
+typedef struct {
+    u8   status;
+    u8   ver_len;
+    u16  retry_secs;
+    u32  len;
+    u32  id;
+    u32  counter;
+    char version[32];
+} TestFwOffer;
+
+extern void mc_fwstore_init(const void *flash_ops, u32 region_base, u32 slot_size, u32 num_slots);
+extern void mc_fwstore_sync(u32 online, const char *server, u32 now_sec);
+extern void mc_fwstore_offer(const TestFwQuery *q, u32 now_sec, TestFwOffer *out);
+
+static u8  g_test_fwf_flash[8192] ALIGN4;
+static u32 g_test_fwf_erase_cnt = 0;
+static u32 g_test_fwf_write_cnt = 0;
+static i32 t_fwf_fl_read(void *ctx, u32 addr, u8 *out, u32 len) {
+    (void)ctx;
+    if (addr + len > sizeof(g_test_fwf_flash)) return MC_FL_ERR;
+    memcpy(out, g_test_fwf_flash + addr, len);
+    return MC_FL_OK;
+}
+static i32 t_fwf_fl_write(void *ctx, u32 addr, const u8 *src, u32 len) {
+    (void)ctx;
+    if (addr + len > sizeof(g_test_fwf_flash)) return MC_FL_ERR;
+    memcpy(g_test_fwf_flash + addr, src, len);
+    g_test_fwf_write_cnt++;
+    return MC_FL_OK;
+}
+static i32 t_fwf_fl_erase(void *ctx, u32 addr, u32 len) {
+    (void)ctx;
+    if (addr + len > sizeof(g_test_fwf_flash)) return MC_FL_ERR;
+    memset(g_test_fwf_flash + addr, 0xFF, len);
+    g_test_fwf_erase_cnt++;
+    return MC_FL_OK;
+}
+const FlashOps g_esp_flash_ops = { t_fwf_fl_read, t_fwf_fl_write, t_fwf_fl_erase, 0 };
 
 static u8  g_test_ota_stage[8192] ALIGN4;
 static u8  g_test_ota_sess[4096] ALIGN4;
@@ -2856,6 +2908,237 @@ static void test_wifi_liveness_regressions(void) {
 
         mc_wifi_rt_stop();
         t_pass("Custom time.server (IPv4 + DNS + Cache) & SNTP HTTP Fallback Guard");
+    }
+
+    /* 17. FWF_RX TCP Sector-Buffer Window Pacing + MQTT st=3 Stepped ARQ */
+    {
+        static u8 ap_mac_st[WIFI_STATE_SIZE] ALIGN4;
+        static u8 ap_net[NET_STATE_SIZE] ALIGN4;
+        static u8 eth_tmp[1536] ALIGN4;
+        static u8 eth_rep[1536] ALIGN4;
+        static u8 app_in[512] ALIGN4;
+        static u8 seg_buf[1200] ALIGN4;
+        static u8 mq_node[NODE_STRUCT_SIZE] ALIGN4;
+        const u8 ap_mac[6]  = { 0x02,0xAA,0xBB,0xCC,0xDD,0x77 };
+        const u8 sta_mac[6] = { 0x02,0x50,0x4B,0x49,0x4F,0x01 };
+
+        /* A. FWF_RX exact sector-buffer window backpressure across 4 KB flash flush */
+        memset(g_test_fwf_flash, 0xAA, sizeof(g_test_fwf_flash));
+        g_test_fwf_erase_cnt = 0u;
+        g_test_fwf_write_cnt = 0u;
+        mc_fwstore_init(&g_esp_flash_ops, 0u, 8192u, 1u);
+        mc_fwstore_sync(1u, "192.168.4.1", 100u);
+
+        TestFwQuery q;
+        memset(&q, 0, sizeof(q));
+        q.board   = 9u; /* heltec-v4 */
+        q.role    = 1u; /* companion */
+        q.channel = 0u;
+        q.counter = 1u;
+        q.base_len = 100000u;
+        q.max_file = 8192u;
+        TestFwOffer off;
+        mc_fwstore_offer(&q, 100u, &off);
+        CHECK_EQ(off.status, 1u /* FWSHARE_ST_FETCHING */, "FWF-WND: fwstore queued fetch job");
+
+        g_rptr_mqtt_brokers = 0x00u;
+        g_rptr_wifi_ps = 0u;
+        g_hal_tx_qn = 0; g_hal_tx_len = 0; g_hal_rx_len = 0;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"FwfAP", 5, (const u8 *)"", 0), 0u, "FWF-WND: start STA");
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000300u);
+        mc_net_arp_update(g_wifi_net, 0x0104A8C0u, ap_mac);
+
+        mc_wifi_init(ap_mac_st, ap_mac, WIFI_MODE_AP, (const u8 *)"FwfAP", 5, (const u8 *)"", 0);
+        ap_mac_st[WIFI_OFF_FLAGS] = 0u;
+        memcpy(ap_mac_st + WIFI_OFF_PEER_MAC, sta_mac, 6);
+        mc_net_init(ap_net, ap_mac, 1u);
+        mc_net_arp_update(ap_net, 0x0204A8C0u, sta_mac);
+        i32 srv_sk = mc_tcp_listen(ap_net, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA);
+        CHECK(srv_sk >= 0, "FWF-WND: mock HTTP :80 listen");
+
+        /* Dial SYN -> SYN+ACK -> ACK -> HTTP GET */
+        u32 tx_l = 0, app_l = 0, app_sk = 0;
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(1000u); /* takes job + sends SYN */
+        CHECK_EQ(g_hal_tx_qn, 1u, "FWF-WND: sent SYN");
+        i32 el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(((u32)eth_tmp[48] << 8) | eth_tmp[49], 4096u, "FWF-WND: SYN advertises default wnd=4096");
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1005u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1010u); /* RX SYN+ACK -> TX ACK */
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1015u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(1020u); /* TX HTTP GET */
+        CHECK_EQ(g_hal_tx_qn, 1u, "FWF-WND: sent HTTP GET");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1025u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK(t_strfind((const char *)app_in, app_l, "GET /fw/next/") == 0, "FWF-WND: valid GET /fw/next/");
+
+        /* Stream 5000B body across 4096B sector boundary:
+         * Seg 1: 42B HTTP header + 1000B body -> expect ACK wnd == 3096
+         * Seg 2: 1200B body (sec_used=2200)   -> expect ACK wnd == 1896 (same right edge!)
+         * Seg 3: 1200B body (sec_used=3400)   -> expect ACK wnd == 696  (same right edge!)
+         * Seg 4: 696B body (sec_used=4096 -> flash erase+write -> sec_used=0) -> expect ACK wnd == 4096!
+         * Seg 5: 904B body (5000/5000 complete) */
+        const char *hdr = "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n";
+        u32 hlen = (u32)strlen(hdr);
+        memcpy(seg_buf, hdr, hlen);
+        for (u32 i = 0u; i < 1000u; i++) seg_buf[hlen + i] = (u8)(i & 0xFFu);
+        u32 rseg = mc_tcp_send(ap_net, (u32)srv_sk, seg_buf, hlen + 1000u, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1030u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "FWF-WND: ACK after Seg 1");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        u32 ack1 = ((u32)eth_tmp[42] << 24) | ((u32)eth_tmp[43] << 16) | ((u32)eth_tmp[44] << 8) | eth_tmp[45];
+        u32 wnd1 = ((u32)eth_tmp[48] << 8) | eth_tmp[49];
+        CHECK_EQ(wnd1, 3096u, "FWF-WND: Seg 1 ACK wnd == 4096 - 1000");
+        CHECK_EQ(g_test_fwf_write_cnt, 0u, "FWF-WND: no flash write yet at 1000B");
+
+        memset(seg_buf, 0x22, 1200u);
+        rseg = mc_tcp_send(ap_net, (u32)srv_sk, seg_buf, 1200u, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1040u);
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        u32 ack2 = ((u32)eth_tmp[42] << 24) | ((u32)eth_tmp[43] << 16) | ((u32)eth_tmp[44] << 8) | eth_tmp[45];
+        u32 wnd2 = ((u32)eth_tmp[48] << 8) | eth_tmp[49];
+        CHECK_EQ(wnd2, 1896u, "FWF-WND: Seg 2 ACK wnd == 4096 - 2200");
+        CHECK_EQ(ack2 + wnd2, ack1 + wnd1, "FWF-WND: Seg 2 keeps exact TCP right edge (zero shrink)");
+
+        memset(seg_buf, 0x33, 1200u);
+        rseg = mc_tcp_send(ap_net, (u32)srv_sk, seg_buf, 1200u, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1050u);
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        u32 ack3 = ((u32)eth_tmp[42] << 24) | ((u32)eth_tmp[43] << 16) | ((u32)eth_tmp[44] << 8) | eth_tmp[45];
+        u32 wnd3 = ((u32)eth_tmp[48] << 8) | eth_tmp[49];
+        CHECK_EQ(wnd3, 696u, "FWF-WND: Seg 3 ACK wnd == 4096 - 3400");
+        CHECK_EQ(ack3 + wnd3, ack2 + wnd2, "FWF-WND: Seg 3 keeps exact TCP right edge (zero shrink)");
+
+        memset(seg_buf, 0x44, 696u);
+        rseg = mc_tcp_send(ap_net, (u32)srv_sk, seg_buf, 696u, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1060u);
+        CHECK_EQ(g_test_fwf_erase_cnt, 1u, "FWF-WND: sector 0 erased at 4096B");
+        CHECK_EQ(g_test_fwf_write_cnt, 1u, "FWF-WND: sector 0 written at 4096B");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        u32 ack4 = ((u32)eth_tmp[42] << 24) | ((u32)eth_tmp[43] << 16) | ((u32)eth_tmp[44] << 8) | eth_tmp[45];
+        u32 wnd4 = ((u32)eth_tmp[48] << 8) | eth_tmp[49];
+        CHECK_EQ(wnd4, 4096u, "FWF-WND: Seg 4 reopens wnd=4096 AFTER 4KB flash flush");
+        CHECK_EQ(ack4 + wnd4, ack3 + wnd3 + 4096u, "FWF-WND: right edge advances +4096 post-flush");
+        CHECK_EQ(g_test_fwf_flash[0], 0u, "FWF-WND: sector 0 byte 0 persisted");
+        CHECK_EQ(g_test_fwf_flash[4095], 0x44u, "FWF-WND: sector 0 byte 4095 persisted");
+
+        memset(seg_buf, 0x55, 904u);
+        rseg = mc_tcp_send(ap_net, (u32)srv_sk, seg_buf, 904u, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1070u);
+        CHECK_EQ(mc_wifi_rt_fwfetch_progress(0, 0), 0u, "FWF-WND: 5000B download finished cleanly");
+        CHECK_EQ(g_test_fwf_write_cnt, 2u, "FWF-WND: final partial sector written");
+        CHECK_EQ(g_test_fwf_flash[4999], 0x55u, "FWF-WND: final byte 4999 persisted");
+        mc_wifi_rt_stop();
+
+        /* B. MQTT st=3 stepped ARQ rides out 7 missed ACKs (>6s), recovers on ACK, drops at 10 */
+        memset(mq_node, 0, sizeof(mq_node));
+        u8 seed[32];
+        memset(seed, 0x88, 32);
+        mc_ed25519_from_seed(seed, mq_node + NODE_OFF_PRV_KEY, mq_node + NODE_OFF_PUB_KEY);
+        wr_le32(mq_node + NODE_OFF_RTC_SEC, 1750000400u);
+
+        g_rptr_mqtt_brokers = 0x08u;
+        g_hal_tx_qn = 0; g_hal_tx_len = 0; g_hal_rx_len = 0;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"MqStep", 6, (const u8 *)"", 0), 0u, "MQTT-STEP: start");
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000400u);
+        mc_net_arp_update(g_wifi_net, 0x0104A8C0u, ap_mac);
+        mc_wifi_rt_set_node(mq_node);
+
+        mc_net_init(ap_net, ap_mac, 1u);
+        mc_net_arp_update(ap_net, 0x0204A8C0u, sta_mac);
+        i32 bsk = mc_tcp_listen(ap_net, TCP_PORT_MQTT, TCP_ROLE_MQTT1);
+        CHECK(bsk >= 0, "MQTT-STEP: broker listen");
+
+        /* Establish TCP + MQTT CONNACK -> st=3 */
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(1000u); /* SYN */
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1005u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1010u); /* ACK */
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1015u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(1020u); /* CONNECT */
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1025u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        const u8 ca_ok[4] = { 0x20, 0x02, 0x00, 0x00 };
+        rseg = mc_tcp_send(ap_net, (u32)bsk, ca_ok, 4u, eth_rep);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1030u); /* CONNACK -> st=3 */
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 3u, "MQTT-STEP: entered st=3");
+
+        /* Trigger status publish (simulate lost TCP ACKs for 7 stepped retries = 6.3s) */
+        mc_wifi_rt_mqtt_request_status();
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(2000u); /* initial PUBLISH */
+        CHECK_EQ(g_hal_tx_qn, 1u, "MQTT-STEP: sent initial PUBLISH");
+        const u32 step_dts[7] = { 600u, 600u, 600u, 1000u, 1000u, 1000u, 1500u };
+        u32 t = 2000u;
+        for (u32 i = 0u; i < 7u; i++) {
+            t += step_dts[i];
+            g_hal_tx_qn = 0; g_hal_rx_len = 0;
+            mc_wifi_rt_poll(t);
+            CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 3u, "MQTT-STEP: survives stepped ARQ retry");
+            CHECK(g_hal_tx_qn >= 1u, "MQTT-STEP: retransmitted PUBLISH on stepped RTO");
+        }
+        /* Deliver the 7th retransmit to broker and feed broker's TCP ACK back -> recovers! */
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[g_hal_tx_qn - 1u],
+                                 g_hal_tx_ql[g_hal_tx_qn - 1u], eth_tmp, sizeof(eth_tmp));
+        tx_l = 0u;
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, t + 5u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(t + 10u);
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 3u, "MQTT-STEP: recovered cleanly after 7 retries");
+
+        /* Now verify 10 consecutive unacked retries still drop cleanly to st=0 */
+        t += 100u;
+        mc_wifi_rt_mqtt_request_status();
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        mc_wifi_rt_poll(t); /* initial PUBLISH #2 */
+        const u32 drop_dts[10] = { 600u, 600u, 600u, 1000u, 1000u, 1000u, 1500u, 1500u, 1500u, 1500u };
+        for (u32 i = 0u; i < 10u; i++) {
+            t += drop_dts[i];
+            g_hal_tx_qn = 0; g_hal_rx_len = 0;
+            mc_wifi_rt_poll(t);
+        }
+        CHECK_EQ(mc_wifi_rt_get_mqtt_broker_state(1u), 0u, "MQTT-STEP: drops cleanly after 10th unacked retry");
+
+        mc_wifi_rt_stop();
+        t_pass("FWF_RX TCP Sector-Buffer Window Pacing + MQTT st=3 Stepped ARQ");
     }
 }
 

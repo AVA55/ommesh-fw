@@ -89,7 +89,7 @@
 .equ ROM_C6_FE_ADC_ON,          0x400013DC
 .equ ROM_C6_ETS_DELAY_US,       0x40000018
 
-.equ C6_RX_DESC_CNT,            16
+.equ C6_RX_DESC_CNT,            32
 .equ C6_RX_BUF_SIZE,            1728
 
 /* --- Static DMA Descriptor Ring & Buffers in HP SRAM (.bss) --- */
@@ -1876,12 +1876,13 @@ hal_wifi_tx_raw:
     li      t0, 1556
     bgtu    a1, t0, .Lc6t_err
 
-    /* Wait briefly (~3 ms) for previous TXQ0 frame so Wi-Fi never blocks LoRa RX/TX.
+    /* Wait (~25 ms, matching S3's 600k loop) for previous TXQ0 frame so a 1 Mbps
+     * DSSS frame with 1-4 hardware retries finishes without dropping the next packet.
      * On persistent TXQ0/BB stall (3 consecutive busy timeouts), disarm TXQ0 and run a
      * full PHY/channel/WMAC recovery instead of calling bare FE_TXRX_RESET. */
     li      t5, (C6_WMAC_BASE + C6_WMAC_TXQ0_PLCP0)
     li      t4, 0xC0000000
-    li      t3, 80000
+    li      t3, 400000
 .Lc6t_wait:
     lw      t2, 0(t5)
     and     t2, t2, t4
@@ -1892,7 +1893,7 @@ hal_wifi_tx_raw:
     lw      t1, 0(t0)
     addi    t1, t1, 1
     sw      t1, 0(t0)
-    li      t2, 2
+    li      t2, 3
     bltu    t1, t2, .Lc6t_err
     sw      zero, 0(t0)
     /* Persistent TXQ0/BB freeze recovery via shared hal_wifi_recover */

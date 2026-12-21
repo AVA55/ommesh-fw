@@ -18,7 +18,8 @@ static u32 tcp_build_seg(NetState *net, TcpSock *sk, u8 flags,
     mc_wr_be32(th + 8u, sk->rcv_nxt);
     th[12] = (u8)((hdr_len >> 2) << 4);
     th[13] = flags;
-    th[14] = 0x10u; th[15] = 0u; /* window = 4096 */
+    u16 wnd = (sk->rcv_wnd != 0u) ? sk->rcv_wnd : 4096u;
+    mc_wr_be16(th + 14u, wnd);
     th[16] = 0u;    th[17] = 0u;
     th[18] = 0u;    th[19] = 0u;
     if (opt_len != 0u) {

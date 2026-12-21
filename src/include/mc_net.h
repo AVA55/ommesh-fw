@@ -84,7 +84,8 @@ typedef struct {
     u16   user_state;   /* +30 */
     void *rx_cb;        /* +32 */
     void *ctx;          /* +36 */
-    u8    _pad[24];     /* +40 -> 64 */
+    u16   rcv_wnd;      /* +40: advertised RX window (0 => default 4096) */
+    u8    _pad[22];     /* +42 -> 64 */
 } TcpSock;
 
 _Static_assert(sizeof(TcpSock) == TCPSOCK_SIZE, "TCPSOCK_SIZE");
@@ -297,6 +298,7 @@ u32  mc_wifi_rt_get_mqtt_broker_state(u32 idx);
 u32  mc_wifi_rt_pick_sntp_ip(u32 attempt);
 void mc_wifi_rt_set_node(void *node);
 u32  mc_wifi_rt_is_awake(void);
+u32  mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total);
 void mc_wifi_rt_wake_now(void);
 void mc_wifi_rt_set_ps(u32 en, u32 now_ms);
 i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta);

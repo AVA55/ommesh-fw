@@ -68,6 +68,7 @@ extern i32  mc_wifi_rt_poll(u32 now_ms);
 extern void mc_wifi_rt_wake_now(void) __attribute__((weak));
 extern i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta) __attribute__((weak));
 extern void mc_wifi_rt_set_noise_floor(i32 nf) __attribute__((weak));
+extern u32  mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total) __attribute__((weak));
 extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap) __attribute__((weak));
 #endif
 
