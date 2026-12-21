@@ -1840,6 +1840,46 @@ static void test_12_v119_packet4_telem_push_and_gps(void) {
     n = mc_repeater_cli(t_node_r, (const u8 *)"gps once", 8, t_out, 160);
     CHECK_MEM(t_out, "OK - turning on and acquiring", 29, "t12_gps_once_turnon");
 
+    /* A position alone (e.g. GGA without usable UTC) cannot keep a
+     * synchronized one-shot powered indefinitely, even across rollover. */
+    memset(g_gps_cli_cfg, 0, 24);
+    const u32 start = 0xfffe0000u;
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, start);
+    mc_repeater_cli(t_node_r, (const u8 *)"gps once -s", 11, t_out, 160);
+    CHECK_EQ(mc_gps_periodic_tick(start, 1, 0), 1u, "t12_once_sync_first");
+    CHECK_EQ(mc_gps_periodic_tick(start + 299999u, 1, 0), 1u, "t12_once_sync_hold");
+    CHECK_EQ(mc_gps_periodic_tick(start + 300000u, 1, 0), 0u, "t12_once_sync_deadline");
+    CHECK_EQ(mc_gps_periodic_tick(start + 301000u, 1, 0), 0u, "t12_once_stays_off");
+
+    /* A subsequent plain request must not inherit the timed-out sync. */
+    wr_le32(t_node_r + NODE_OFF_UPTIME_MS, 1000u);
+    mc_repeater_cli(t_node_r, (const u8 *)"gps once", 8, t_out, 160);
+    CHECK_EQ(mc_gps_periodic_tick(1100u, 1, 0), 1u, "t12_once_plain_start");
+    CHECK_EQ(mc_gps_periodic_tick(6100u, 1, 0), 0u, "t12_once_plain_done");
+
+    /* A late first position still gets a settle window. Losing and
+     * reacquiring the fix must not keep restarting the sync deadline. */
+    memset(g_gps_cli_cfg, 0, 24);
+    mc_repeater_cli(t_node_r, (const u8 *)"gps firstfix 0", 14, t_out, 160);
+    mc_repeater_cli(t_node_r, (const u8 *)"gps period 10m", 14, t_out, 160);
+    mc_repeater_cli(t_node_r, (const u8 *)"gps on", 6, t_out, 160);
+    CHECK_EQ(mc_gps_periodic_tick(4000000u, 0, 0), 1u, "t12_ff_unlimited");
+    CHECK_EQ(mc_gps_periodic_tick(4001000u, 1, 0), 1u, "t12_late_position");
+    CHECK_EQ(mc_gps_periodic_tick(4298000u, 0, 0), 1u, "t12_short_loss");
+    CHECK_EQ(mc_gps_periodic_tick(4300000u, 1, 0), 1u, "t12_relocated");
+    CHECK_EQ(mc_gps_periodic_tick(4301000u, 1, 0), 0u, "t12_period_sync_deadline");
+    CHECK_EQ(mc_gps_periodic_tick(4900999u, 1, 0), 0u, "t12_period_wait");
+    CHECK_EQ(mc_gps_periodic_tick(4901000u, 0, 0), 1u, "t12_period_retry");
+    CHECK_EQ(mc_gps_periodic_tick(4902000u, 1, 0), 1u, "t12_retry_fix");
+    CHECK_EQ(mc_gps_periodic_tick(4908000u, 1, 0), 1u, "t12_retry_needs_time");
+    CHECK_EQ(mc_gps_periodic_tick(4909000u, 1, 1), 0u, "t12_retry_synced");
+    memset(g_gps_cli_cfg, 0, 24);
+    mc_repeater_cli(t_node_r, (const u8 *)"gps on", 6, t_out, 160);
+    CHECK_EQ(mc_gps_periodic_tick(4000000u, 1, 0), 1u, "t12_continuous_stays_on");
+    mc_repeater_cli(t_node_r, (const u8 *)"gps off", 7, t_out, 160);
+    mc_repeater_cli(t_node_r, (const u8 *)"gps once", 8, t_out, 160);
+    CHECK_EQ(mc_gps_periodic_tick(1200u, 1, 0), 1u, "t12_off_plain_settle");
+    CHECK_EQ(mc_gps_periodic_tick(6200u, 1, 0), 0u, "t12_off_cleared_sync");
     memset(g_gps_cli_cfg, 0, 24);
     t_pass("v119_packet4_telem_push_and_periodic_gps");
 }
