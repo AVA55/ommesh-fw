@@ -70,7 +70,7 @@ extern u32  mc_advert_build_packet(const void *node, void *pkt);
 extern u32  mc_repeater_rx_admin_pkt(void *node, const void *pkt, void *out_reply, void *out_ack);
 extern void mc_packet_hash(const void *pkt, u8 *hash8);
 extern u32  mc_rtc_to_ms(u32 epoch_ms, u32 counter);
-extern u32  mc_rptr_get_af(void);
+extern u32  mc_rptr_get_af_x1000(void);
 extern u32  mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h);
 extern void mc_txq_init(void *q);
 extern u32  mc_txq_calc_delay_ms(const void *node, const void *pkt, u32 route_act, u32 enc_len);
@@ -128,7 +128,7 @@ extern u32  mc_companion_flush_prefs(void *node, const void *fl, u32 comp_base,
                                      void (*log_write)(const u8 *buf, u32 len));
 extern u32  mc_cli_radio_prefs(void *node, u32 serial, u32 is_comp,
                                const u8 *cmd, u32 len, u8 *resp, u32 cap);
-extern u32  mc_dutycycle_allow(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 factor);
+extern u32  mc_dutycycle_allow_x1000(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 factor);
 extern u32  g_rptr_txq_len;
 #if !defined(ARCH_RV32)
 extern u32  sx1262_init(const void *cfg);
@@ -2620,7 +2620,7 @@ static u32 g_t19_log_len;
 static u32 t19_duty_cb(void *d, u32 now_ms, u32 air, u32 factor) {
     g_t19_duty_calls++;
     g_t19_last_af = factor;
-    return mc_dutycycle_allow(d, now_ms, air, factor);
+    return mc_dutycycle_allow_x1000(d, now_ms, air, factor);
 }
 static u32 t19_cad_cb(void) {
     g_t19_cad_calls++;
@@ -2770,15 +2770,26 @@ static void test_sec19_issues_regression(void) {
                 memcmp(t_node_r + NODE_OFF_NEIGHBORS, pub_e, 32u) == 0,
                 "E added");
 
-    /* --- Issue #4: dutycycle & af respected by mc_rptr_get_af() & TX queue --- */
+    /* --- Issue #4: dutycycle & af respected by mc_rptr_get_af_x1000() & TX queue --- */
     rptr_cmd("set dutycycle 10");
-    expect_cond("#4: dutycycle 10 -> af=9", mc_rptr_get_af() == 9u, "af=9");
+    expect_cond("#4: dutycycle 10 -> af=9", mc_rptr_get_af_x1000() == 9000u, "af=9");
     rptr_cmd("set dutycycle 50");
-    expect_cond("#4: dutycycle 50 -> af=1", mc_rptr_get_af() == 1u, "af=1");
+    expect_cond("#4: dutycycle 50 -> af=1", mc_rptr_get_af_x1000() == 1000u, "af=1");
     rptr_cmd("set af 0");
-    expect_cond("#4: af 0 -> af=0", mc_rptr_get_af() == 0u, "af=0");
+    expect_cond("#4: af 0 -> af=0", mc_rptr_get_af_x1000() == 0u, "af=0");
     rptr_cmd("set af 4");
-    expect_cond("#4: af 4 -> af=4", mc_rptr_get_af() == 4u, "af=4");
+    expect_cond("#4: af 4 -> af=4", mc_rptr_get_af_x1000() == 4000u, "af=4");
+
+    rptr_cmd("set dutycycle 1");
+    expect_cond("1% uses full factor range", mc_rptr_get_af_x1000() == 99000u, "1pct");
+    rptr_cmd("set dutycycle 80");
+    expect_cond("80% does not round to unlimited", mc_rptr_get_af_x1000() == 250u, "80pct");
+    rptr_cmd("set dutycycle 70");
+    expect_cond("non-exact percentage rounds conservatively", mc_rptr_get_af_x1000() == 429u, "70pct");
+    rptr_cmd("set af 0.5001");
+    expect_cond("extra AF precision never raises duty", mc_rptr_get_af_x1000() == 501u, "af_ceil");
+    rptr_cmd("set af 9.0001");
+    expect_cond("out-of-range AF preserves previous setting", mc_rptr_get_af_x1000() == 501u, "af_range");
 
     /* --- Issue #6: flood.advert.interval honored, 0 disables scheduled flood --- */
     expect_cond("#6: flood interval 0 never fires",
@@ -2866,16 +2877,16 @@ static void test_sec19_issues_regression(void) {
 
     /* #8: CAD off skips radio_cad() */
     rptr_cmd("set cad off");
-    rptr_cmd("set af 2");
+    rptr_cmd("set af 0.5");
     rptr_cmd("log stop");
     g_t19_cad_calls = 0u; g_t19_cad_busy_left = 5u; g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     g_t19_duty_calls = 0u; g_t19_last_af = 99u; g_t19_log_len = 0u;
     mc_txq_enqueue(t_txq, t_node_r, pkt, 0, 1000u, d_direct, 0x06u, t19_log_cb);
     expect_cond("#7: not sent before txdelay expires",
                 mc_txq_poll(t_txq, t_node_r, 1000u, t_duty, &ops) == 0u && g_t19_tx_calls == 0u, "held");
-    expect_cond("#8+#4: CAD off skips CAD, active af=2 passed, TX succeeds",
+    expect_cond("#8+#4: CAD off skips CAD, active af=0.5 passed, TX succeeds",
                 mc_txq_poll(t_txq, t_node_r, 1000u + d_direct, t_duty, &ops) == 1u &&
-                g_t19_cad_calls == 0u && g_t19_tx_calls == 1u && g_t19_last_af == 2u, "cad_off");
+                g_t19_cad_calls == 0u && g_t19_tx_calls == 1u && g_t19_last_af == 500u, "cad_off");
     expect_cond("#12: log stop emits nothing", g_t19_log_len == 0u, "quiet");
 
     /* #10 + #12: CAD busy twice -> deferred -> 3rd poll free -> TX_DONE increments fwd_count */
@@ -3055,7 +3066,7 @@ static u32 t20_duty_cb(void *d, u32 now_ms, u32 air, u32 factor) {
     g_t19_last_af = factor;
     g_t20_last_air = air;
     if (g_t20_duty_force_wait != 0u) return g_t20_duty_force_wait;
-    return mc_dutycycle_allow(d, now_ms, air, factor);
+    return mc_dutycycle_allow_x1000(d, now_ms, air, factor);
 }
 
 static u32 t20_comp_cmd(const u8 *pay, u32 plen, u8 *out, u32 out_cap) {
@@ -3250,7 +3261,7 @@ static void test_sec20_issues_14_24(void) {
     g_t20_duty_force_wait = 750u;
     u32 wait_out = 0u;
     u32 tx_before = rd_le32(t_node_c + NODE_OFF_TX_COUNT);
-    u32 cst = mc_comp_tx_exec(t_node_c, pkt, 5000u, t_duty, 1u, &ops20, &wait_out);
+    u32 cst = mc_comp_tx_exec(t_node_c, pkt, 5000u, t_duty, 1000u, &ops20, &wait_out);
     expect_cond("#19: duty-cycle denial defers TX without calling radio_tx",
                 cst == 1u && wait_out == 750u && g_t19_tx_calls == 0u &&
                 rd_le32(t_node_c + NODE_OFF_TX_COUNT) == tx_before, "duty_blocks_tx");
@@ -3259,12 +3270,12 @@ static void test_sec20_issues_14_24(void) {
     g_t20_duty_force_wait = 0u;
     memset(t_duty, 0, sizeof(t_duty));
     g_t19_tx_calls = 0u; g_t19_tx_rc = 2u; /* fail */
-    cst = mc_comp_tx_exec(t_node_c, pkt, 10000u, t_duty, 1u, &ops20, &wait_out);
+    cst = mc_comp_tx_exec(t_node_c, pkt, 10000u, t_duty, 1000u, &ops20, &wait_out);
     expect_cond("#20: failed radio_tx leaves tx_count unchanged",
                 cst == 2u && g_t19_tx_calls == 1u &&
                 rd_le32(t_node_c + NODE_OFF_TX_COUNT) == tx_before, "fail_no_tx_inc");
     g_t19_tx_rc = 0u; /* succeed */
-    cst = mc_comp_tx_exec(t_node_c, pkt, 20000u, t_duty, 1u, &ops20, &wait_out);
+    cst = mc_comp_tx_exec(t_node_c, pkt, 20000u, t_duty, 1000u, &ops20, &wait_out);
     expect_cond("#20: successful radio_tx increments tx_count by 1",
                 cst == 0u && rd_le32(t_node_c + NODE_OFF_TX_COUNT) == tx_before + 1u, "ok_tx_inc");
 
@@ -3790,17 +3801,17 @@ static void test_sec21_issues_25_30(void) {
 
     /* 27a: Companion mc_comp_tx_exec */
     memset(t_duty, 0, sizeof(t_duty));
-    mc_dutycycle_allow(t_duty, 1000u, 350000u, 9u); /* leave 10000ms balance */
+    mc_dutycycle_allow_x1000(t_duty, 1000u, 350000u, 9000u); /* leave 10000ms balance */
     i32 bal_start = (i32)rd_le32(t_duty);
     g_t19_cad_busy_left = 4u; g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
     u32 wait27 = 0u;
     for (u32 k = 0u; k < 4u; k++) {
-        mc_comp_tx_exec(t_node_c, pkt, 1000u, t_duty, 9u, &ops21, &wait27);
+        mc_comp_tx_exec(t_node_c, pkt, 1000u, t_duty, 9000u, &ops21, &wait27);
     }
     i32 bal_after_busy = (i32)rd_le32(t_duty);
     expect_cond("#27: Companion CAD busy (4x) spends 0ms duty budget",
                 g_t19_tx_calls == 0u && bal_after_busy == bal_start, "comp_cad_zero_spend");
-    mc_comp_tx_exec(t_node_c, pkt, 1000u, t_duty, 9u, &ops21, &wait27);
+    mc_comp_tx_exec(t_node_c, pkt, 1000u, t_duty, 9000u, &ops21, &wait27);
     i32 bal_after_tx = (i32)rd_le32(t_duty);
     expect_cond("#27: Companion single TX after CAD clear deducts airtime once",
                 g_t19_tx_calls == 1u && bal_after_tx == bal_start - (i32)air27, "comp_tx_once");
@@ -3808,7 +3819,7 @@ static void test_sec21_issues_25_30(void) {
     /* 27b: Repeater mc_txq_poll */
     mc_txq_init(t_txq);
     memset(t_duty, 0, sizeof(t_duty));
-    mc_dutycycle_allow(t_duty, 1000u, 350000u, 9u); /* 10000ms balance */
+    mc_dutycycle_allow_x1000(t_duty, 1000u, 350000u, 9000u); /* 10000ms balance */
     bal_start = (i32)rd_le32(t_duty);
     g_t19_cad_busy_left = 3u; g_t19_tx_calls = 0u;
     mc_txq_enqueue(t_txq, t_node_r, pkt, NULL, 1000u, 0u, 0x06u, NULL);
@@ -3826,9 +3837,9 @@ static void test_sec21_issues_25_30(void) {
                 "rptr_tx_once");
 
     /* 27c: Exhausted duty budget still blocks TX AND skips CAD */
-    mc_dutycycle_allow(t_duty, 2200u, 20000u, 9u); /* drive balance negative */
+    mc_dutycycle_allow_x1000(t_duty, 2200u, 20000u, 9000u); /* drive balance negative */
     g_t19_cad_calls = 0u; g_t19_tx_calls = 0u; g_t19_cad_busy_left = 0u;
-    u32 st_over = mc_comp_tx_exec(t_node_c, pkt, 2200u, t_duty, 9u, &ops21, &wait27);
+    u32 st_over = mc_comp_tx_exec(t_node_c, pkt, 2200u, t_duty, 9000u, &ops21, &wait27);
     expect_cond("#27: exhausted duty budget blocks TX before CAD",
                 st_over == 1u && wait27 > 0u && g_t19_cad_calls == 0u && g_t19_tx_calls == 0u,
                 "over_limit_blocks");
@@ -3907,12 +3918,12 @@ static void test_sec21_issues_25_30(void) {
     mc_comp_txq_poll(g_comp_txq, t_node_c, 5000u, t_duty, &ops21, g_comp_tx_pkt);
     u32 af_dc10 = g_t19_last_af;
 
-    comp_cmd("set dutycycle 50"); /* af = 1 */
+    comp_cmd("set dutycycle 80"); /* af = 0.25 */
     g_t19_last_af = 99u;
     wr_le32(dm + 3u, 1760000702u);
     t20_comp_cmd(dm, 15u, frame_out, sizeof(frame_out));
     mc_comp_txq_poll(g_comp_txq, t_node_c, 6000u, t_duty, &ops21, g_comp_tx_pkt);
-    u32 af_dc50 = g_t19_last_af;
+    u32 af_dc80 = g_t19_last_af;
 
     comp_cmd("set af 4");
     g_t19_last_af = 99u;
@@ -3928,18 +3939,18 @@ static void test_sec21_issues_25_30(void) {
     mc_comp_txq_poll(g_comp_txq, t_node_c, 8000u, t_duty, &ops21, g_comp_tx_pkt);
     u32 af_set0 = g_t19_last_af;
 
-    expect_cond("#29: Companion TX uses configured dutycycle/af (9, 1, 4, 0)",
-                af_dc10 == 9u && af_dc50 == 1u && af_set4 == 4u && af_set0 == 0u,
+    expect_cond("#29: Companion TX uses configured dutycycle/af (9, 0.25, 4, 0)",
+                af_dc10 == 9000u && af_dc80 == 250u && af_set4 == 4000u && af_set0 == 0u,
                 "comp_af_applied");
 
     /* Companion af persistence across save/load */
     memset(g_con_flash, 0xFF, sizeof(g_con_flash));
-    comp_cmd("set af 3");
+    comp_cmd("set af 3.125");
     mc_companion_save_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
     mc_cli_prefs_reset();
     mc_companion_load_prefs(t_node_c, &k_con_fl, 0x00000u, g_con_scratch);
     expect_cond("#29: Companion af persists across flash save/load",
-                mc_rptr_get_af() == 3u, "comp_af_persist");
+                mc_rptr_get_af_x1000() == 3125u, "comp_af_persist");
 
     /* --- Issue #30: Companion agc.reset.interval timer triggers RX restart & 0 disables --- */
     n = comp_cmd("set agc.reset.interval 12");
@@ -4114,7 +4125,7 @@ static void test_sec22_issues_31_32(void) {
     n = comp_cmd("get radio.fem.rxgain");
     expect_eq("#32: radio.fem.rxgain recovered after companion retry", t_resp, n, "> off");
     expect_cond("#32: af=5 & g_fem_lna_en=0 recovered after companion retry",
-                mc_rptr_get_af() == 5u && g_fem_lna_en == 0u, "comp_vals_recovered");
+                mc_rptr_get_af_x1000() == 5000u && g_fem_lna_en == 0u, "comp_vals_recovered");
 
     g_fem_lna_en = 1u;
     sec_end();
@@ -4205,7 +4216,7 @@ static void test_sec23_issues_33_35(void) {
     mc_ack_table_init(0);
     memset(t_duty, 0, sizeof(t_duty));
     /* Cap for af=9 is 360000ms; consume 360600ms -> balance = -600ms, min_credit = 1ms -> wait = 6010ms */
-    mc_dutycycle_allow(t_duty, 1000u, 360600u, 9u);
+    mc_dutycycle_allow_x1000(t_duty, 1000u, 360600u, 9000u);
     mc_comp_txq_bind_duty(g_comp_txq, t_duty);
 
     TestTxOps ops33 = { t20_duty_cb, t19_cad_cb, t21_tx_capture_cb, NULL, NULL, NULL };
@@ -4310,7 +4321,7 @@ static void test_sec23_issues_33_35(void) {
         mc_comp_txq_init(g_comp_txq);
         mc_ack_table_init(0);
         memset(t_duty, 0, sizeof(t_duty));
-        mc_dutycycle_allow(t_duty, 1000u, 360600u, 9u);
+        mc_dutycycle_allow_x1000(t_duty, 1000u, 360600u, 9000u);
         mc_comp_txq_bind_duty(g_comp_txq, t_duty);
         g_t20_duty_force_wait = 0u;
         g_t19_tx_calls = 0u; g_t19_tx_rc = 0u;
@@ -4561,14 +4572,14 @@ static void test_sec24_led_off_tx(void) {
     comp_cmd("set led on");
     g_t19_tx_calls = 0u; g_t24_led_on_calls = 0u; g_t24_led_off_calls = 0u;
     u32 wait_out = 0u;
-    u32 cst = mc_comp_tx_exec(t_node_c, pkt, 3000u, t_duty, 1u, &ops, &wait_out);
+    u32 cst = mc_comp_tx_exec(t_node_c, pkt, 3000u, t_duty, 1000u, &ops, &wait_out);
     expect_cond("led: companion TX lights LED when led=on",
                 cst == 0u && g_t19_tx_calls == 1u && g_t24_led_on_calls == 1u && g_t24_led_off_calls == 1u,
                 "comp_led_on");
 
     comp_cmd("set led off");
     g_t19_tx_calls = 0u; g_t24_led_on_calls = 0u; g_t24_led_off_calls = 0u;
-    cst = mc_comp_tx_exec(t_node_c, pkt, 4000u, t_duty, 1u, &ops, &wait_out);
+    cst = mc_comp_tx_exec(t_node_c, pkt, 4000u, t_duty, 1000u, &ops, &wait_out);
     expect_cond("led: companion TX suppresses LED when set led off",
                 cst == 0u && g_t19_tx_calls == 1u && g_t24_led_on_calls == 0u,
                 "comp_led_off");
@@ -4585,7 +4596,7 @@ static void test_sec24_led_off_tx(void) {
                 "cvar_led0_sync");
 
     g_t19_tx_calls = 0u; g_t24_led_on_calls = 0u;
-    cst = mc_comp_tx_exec(t_node_c, pkt, 5000u, t_duty, 1u, &ops, &wait_out);
+    cst = mc_comp_tx_exec(t_node_c, pkt, 5000u, t_duty, 1000u, &ops, &wait_out);
     expect_cond("led: companion TX suppresses LED after CMD_SET_CUSTOM_VAR led:0",
                 cst == 0u && g_t19_tx_calls == 1u && g_t24_led_on_calls == 0u,
                 "cvar_led0_tx");

@@ -19,8 +19,6 @@ extern u32  hal_sensors_format_readings(NodeState *node, u8 *out, u32 cap) __att
 u8            g_rptr_owner_info[128];
 u32           g_rptr_seen_size;
 u32           g_rptr_flood_ttl;
-u32           g_rptr_af;
-u32           g_rptr_af_set;
 u32           g_rptr_cli_sender_ts;
 u8            g_rptr_cli_non_serial;
 Packet        g_rptr_ts_tx_pkt;

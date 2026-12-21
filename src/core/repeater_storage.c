@@ -280,8 +280,6 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 u32 af_x1000 = parse_scaled(v, 1000u);
                 if (af_x1000 <= 99000u) {
                     cp->af_x1000  = af_x1000;
-                    g_rptr_af     = mc_udiv32(af_x1000 + 500u, 1000u);
-                    g_rptr_af_set = 1u;
                 }
             } else if ((v = match_pfx(cur, "seen_size=")) != NULL) {
                 u32 ss = parse_scaled(v, 1u);

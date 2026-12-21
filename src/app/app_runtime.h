@@ -42,7 +42,7 @@
 /* ============================================================================
  * Shared Core/Proto/Net Externs
  * ============================================================================ */
-extern u32  mc_dutycycle_allow(void *d, u32 now_ms, u32 airtime_ms, u32 factor);
+extern u32  mc_dutycycle_allow_x1000(void *d, u32 now_ms, u32 airtime_ms, u32 af_x1000);
 extern u32  mc_timesync_get_clock_state(void) __attribute__((weak));
 extern void mc_timesync_note_set(NodeState *node, u32 state);
 extern u32  mc_timesync_rx_packet(NodeState *node, const Packet *pkt);

@@ -12,7 +12,7 @@
  * ============================================================================ */
 #include "mc_core.h"
 
-extern u32 mc_dutycycle_allow(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 factor) __attribute__((weak));
+extern u32 mc_dutycycle_allow_x1000(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 af_x1000) __attribute__((weak));
 extern u32 mc_ack_table_match_ex(void *, u32, u32 *, u8 *) __attribute__((weak));
 extern u32 mc_ack_table_touch(void *tbl_ptr, u32 ack, u32 now_ms) __attribute__((weak));
 
@@ -176,13 +176,9 @@ void mc_rptr_log_tx_skip(void (*log_write)(const u8 *buf, u32 len),
 /* ============================================================================
  * Duty Cycle & Flood Advert Helpers (Issues #4 & #6)
  * ============================================================================ */
-u32 mc_rptr_get_af(void) {
+u32 mc_rptr_get_af_x1000(void) {
     mc_cli_prefs_ensure_init();
-    if (g_rptr_af_set != 0u) {
-        return (g_rptr_af > 99u) ? 99u : g_rptr_af;
-    }
-    u32 af = mc_udiv32(g_cli_prefs.af_x1000 + 500u, 1000u);
-    return (af > 99u) ? 99u : af;
+    return g_cli_prefs.af_x1000;
 }
 
 u32 mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h) {
@@ -681,7 +677,7 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
                    ops->duty_allow != NULL && duty_st != NULL) ? 1u : 0u;
     u32 do_cad  = ((best->flags & MC_TXQ_FLAG_CHECK_CAD) != 0u &&
                    g_cli_prefs.cad_enabled != 0u && ops->radio_cad != NULL) ? 1u : 0u;
-    u32 af = do_duty ? mc_rptr_get_af() : 0u;
+    u32 af_x1000 = do_duty ? mc_rptr_get_af_x1000() : 0u;
 
     if (is_resend) {
         /* PR #2670 non-invasive resend LBT: keep radio in RX so downstream echo
@@ -716,7 +712,7 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
         best->cad_busy_start = 0u;
 
         if (do_duty) {
-            u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af);
+            u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af_x1000);
             if (wait_ms != 0u) {
                 if ((i32)(now_ms + wait_ms - best->deadline_ms) <= 0) {
                     best->send_at_ms = now_ms + wait_ms;
@@ -735,7 +731,7 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
 
         /* 1. Pre-check duty cycle without deducting airtime when LBT/CAD will run (#27) */
         if (do_duty && check_lbt) {
-            u32 wait_ms = ops->duty_allow(duty_st, now_ms, 0u, af);
+            u32 wait_ms = ops->duty_allow(duty_st, now_ms, 0u, af_x1000);
             if (wait_ms != 0u) {
                 if ((i32)(now_ms + wait_ms - best->deadline_ms) <= 0) {
                     best->send_at_ms = now_ms + wait_ms;
@@ -778,7 +774,7 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
 
         /* 3. Consume duty-cycle budget using active CLI/prefs af setting (#4, #27) */
         if (do_duty) {
-            u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af);
+            u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af_x1000);
             if (wait_ms != 0u) {
                 if ((i32)(now_ms + wait_ms - best->deadline_ms) <= 0) {
                     best->send_at_ms = now_ms + wait_ms;
@@ -849,7 +845,7 @@ u32 mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
  * Internal result: 0 = TX OK, 1 = duty wait, 2 = encode/radio error, 3 = CAD wait.
  * ============================================================================ */
 static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
-                           u32 af, const McTxOps *ops, u32 bypass_lbt, u32 *out_wait_ms) {
+                           u32 af_x1000, const McTxOps *ops, u32 bypass_lbt, u32 *out_wait_ms) {
     if (out_wait_ms) *out_wait_ms = 0u;
     if (!node || !pkt || !ops || !ops->radio_tx) return 2u;
 
@@ -877,7 +873,7 @@ static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void 
 
     /* 1. Pre-check duty cycle without consuming airtime when LBT/CAD will run (#27) */
     if (do_duty && do_lbt) {
-        u32 wait_ms = ops->duty_allow(duty_st, now_ms, 0u, af);
+        u32 wait_ms = ops->duty_allow(duty_st, now_ms, 0u, af_x1000);
         if (wait_ms != 0u) {
             if (out_wait_ms) *out_wait_ms = wait_ms;
             return 1u;
@@ -892,7 +888,7 @@ static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void 
 
     /* 3. Consume airtime budget only once ready to transmit (#27) */
     if (do_duty) {
-        u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af);
+        u32 wait_ms = ops->duty_allow(duty_st, now_ms, air, af_x1000);
         if (wait_ms != 0u) {
             if (out_wait_ms) *out_wait_ms = wait_ms;
             return 1u;
@@ -915,15 +911,15 @@ static u32 comp_tx_attempt(NodeState *node, const Packet *pkt, u32 now_ms, void 
 }
 
 u32 mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
-                    u32 af, const McTxOps *ops, u32 *out_wait_ms) {
-    u32 st = comp_tx_attempt(node, pkt, now_ms, duty_st, af, ops, 0u, out_wait_ms);
+                    u32 af_x1000, const McTxOps *ops, u32 *out_wait_ms) {
+    u32 st = comp_tx_attempt(node, pkt, now_ms, duty_st, af_x1000, ops, 0u, out_wait_ms);
     return st == COMP_TX_WAIT_CAD ? 1u : st;
 }
 
 /* ============================================================================
  * Companion TX FIFO Queue (Issues #26, #29 & #33)
  * Preserves deferred packets while accepting new commands, feeds active CLI
- * dutycycle/af setting (mc_rptr_get_af()) into mc_comp_tx_exec(), estimates
+ * dutycycle/af setting (mc_rptr_get_af_x1000()) into mc_comp_tx_exec(), estimates
  * queued + duty-cycle wait time for RESP_CODE_SENT ACK timeout, and refreshes
  * ACK table sent_ms when the packet actually hits the air.
  * ============================================================================ */
@@ -948,10 +944,10 @@ void mc_comp_txq_bind_duty(McCompTxQueue *q, void *duty_st) {
 u32 mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 now_ms) {
     if (!q || !node) return 0u;
     u32 sim_now = now_ms;
-    u32 af = mc_rptr_get_af();
+    u32 af_x1000 = mc_rptr_get_af_x1000();
 
     u32 (*duty_fn)(void *, u32, u32, u32) =
-        (u32 (*)(void *, u32, u32, u32))mc_weak_ptr((void *)mc_dutycycle_allow);
+        (u32 (*)(void *, u32, u32, u32))mc_weak_ptr((void *)mc_dutycycle_allow_x1000);
     u32 sim_duty[4];
     u32 has_duty = (q->duty_st != NULL && duty_fn != NULL) ? 1u : 0u;
     if (has_duty) {
@@ -983,9 +979,9 @@ u32 mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 n
             const Packet *p = &q->items[s];
             u32 air = mc_radio_airtime_ms(&node->radio, comp_txq_pkt_wire_len(p));
             if (has_duty) {
-                u32 dw = duty_fn(sim_duty, sim_now, 0u, af);
+                u32 dw = duty_fn(sim_duty, sim_now, 0u, af_x1000);
                 if (dw > 0u) sim_now += dw;
-                (void)duty_fn(sim_duty, sim_now, air, af);
+                (void)duty_fn(sim_duty, sim_now, air, af_x1000);
             }
             if (i > 0u && cad_congested != 0u) {
                 sim_now += MC_COMP_CAD_WINDOW_MS;
@@ -995,7 +991,7 @@ u32 mc_comp_txq_est_wait_ms(const McCompTxQueue *q, const NodeState *node, u32 n
     }
 
     if (has_duty) {
-        u32 dw = duty_fn(sim_duty, sim_now, 0u, af);
+        u32 dw = duty_fn(sim_duty, sim_now, 0u, af_x1000);
         if (dw > 0u) sim_now += dw;
     }
 
@@ -1216,7 +1212,7 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
         (i32)(now_ms - q->retry_at_ms) < 0) return 0u;
 
     u32 wait_ms = 0u;
-    u32 st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, mc_rptr_get_af(), ops, 0u, &wait_ms);
+    u32 st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, mc_rptr_get_af_x1000(), ops, 0u, &wait_ms);
     if (kind == MC_COMP_TX_KIND_ACK && (st == COMP_TX_WAIT_CAD || st == 1u)) {
         u32 at = now_ms + wait_ms;
         q->send_at_ms[slot] = at ? at : 1u;
@@ -1241,7 +1237,7 @@ u32 mc_comp_txq_poll(McCompTxQueue *q, NodeState *node, u32 now_ms, void *duty_s
         /* Reached 4 s LBT/CAD deadline for non-text: note error and force TX. */
         mc_stats_note_err_event();
         q->cad_pending = 0u;
-        st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, mc_rptr_get_af(), ops, 1u, &wait_ms);
+        st = comp_tx_attempt(node, &q->items[slot], now_ms, duty_st, mc_rptr_get_af_x1000(), ops, 1u, &wait_ms);
     }
     if (st == 1u && (kind == MC_COMP_TX_KIND_TEXT || q->duty_retries < MC_COMP_DUTY_RETRIES)) {
         if (q->duty_retries < MC_COMP_DUTY_RETRIES) ++q->duty_retries;

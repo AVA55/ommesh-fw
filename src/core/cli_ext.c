@@ -478,42 +478,10 @@ u32 mc_cli_ext(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_c
         return pos;
     }
 
-    /* 10-11. get/set af */
-    if (mc_str_eq(cmd, cmd_len, "get af")) {
-        mc_buf_puts(resp, resp_cap, &pos, "> ");
-        mc_buf_put_u32(resp, resp_cap, &pos, g_rptr_af_set ? g_rptr_af : 1u);
-        return pos;
-    }
-    if ((pfx = mc_str_starts(cmd, cmd_len, "set af ")) != 0u) {
-        u32 af = 0u;
-        if (!parse_u32_trim(cmd + pfx, cmd_len - pfx, &af) || af > 99u) {
-            mc_buf_puts(resp, resp_cap, &pos, "Err - out of range");
-            return pos;
-        }
-        g_rptr_af     = af;
-        g_rptr_af_set = 1u;
-        mc_buf_puts(resp, resp_cap, &pos, "OK");
-        return pos;
-    }
-
-    /* 12-13. get/set dutycycle */
-    if (mc_str_eq(cmd, cmd_len, "get dutycycle")) {
-        mc_buf_puts(resp, resp_cap, &pos, "> ");
-        u32 af = g_rptr_af_set ? g_rptr_af : 1u;
-        mc_buf_put_u32(resp, resp_cap, &pos, mc_udiv32(100u, af + 1u));
-        mc_buf_putc(resp, resp_cap, &pos, '%');
-        return pos;
-    }
-    if ((pfx = mc_str_starts(cmd, cmd_len, "set dutycycle ")) != 0u) {
-        u32 dc = 0u;
-        if (!parse_u32_trim(cmd + pfx, cmd_len - pfx, &dc) || dc < 1u || dc > 100u) {
-            mc_buf_puts(resp, resp_cap, &pos, "ERROR: dutycycle must be 1-100");
-            return pos;
-        }
-        g_rptr_af     = mc_udiv32(100u, dc) - 1u;
-        g_rptr_af_set = 1u;
-        mc_buf_puts(resp, resp_cap, &pos, "OK");
-        return pos;
+    /* 10-13. A single fixed-point preference for every CLI entry point. */
+    if (mc_str_eq(cmd, cmd_len, "get af") || mc_str_starts(cmd, cmd_len, "set af ") ||
+        mc_str_eq(cmd, cmd_len, "get dutycycle") || mc_str_starts(cmd, cmd_len, "set dutycycle ")) {
+        return mc_cli_radio_prefs(node, 0u, 0u, cmd, cmd_len, resp, resp_cap);
     }
 
     /* 14-15. get/set repeat */
