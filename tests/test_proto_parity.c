@@ -3584,7 +3584,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     CHECK(mc_ed25519_key_exchange(t_node_a + NODE_OFF_PRV_KEY, t_node_b + NODE_OFF_PUB_KEY, shared) != 0, "t18_ecdh");
 
     /* --- 18a (PR #63): Full direct inbox rejects plain & signed texts with NO ACK & NO UI count --- */
-    for (u32 i = 0u; i < 32u; i++) {
+    for (u32 i = 0u; i < COMP_MSGQ_SLOTS; i++) {
         wr_le32(plain, 1770000000u + i);
         plain[4] = (MC_TXT_TYPE_PLAIN << 2);
         plain[5] = (u8)('A' + (i & 15u));
@@ -3599,11 +3599,11 @@ static void test_18_companion_admission_and_backpressure(void) {
         CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t18_fill_dm");
         CHECK(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN) >= 4u, "t18_fill_dm_ack");
     }
-    CHECK_EQ(g_msgq_count, 32u, "t18_dm_full_32");
+    CHECK_EQ(g_msgq_count, COMP_MSGQ_SLOTS, "t18_dm_full");
     u32 ui_before = g_ui_msg_count;
 
-    /* 33rd plain DM -> dropped, NO ACK, NO UI ring increment */
-    wr_le32(plain, 1770000100u);
+    /* (COMP_MSGQ_SLOTS+1)th plain DM -> dropped, NO ACK, NO UI ring increment */
+    wr_le32(plain, 1770000400u);
     plain[4] = (MC_TXT_TYPE_PLAIN << 2);
     memcpy(plain + 5, "DROP", 4);
     memset(t_pkt1, 0, sizeof(t_pkt1));
@@ -3617,10 +3617,10 @@ static void test_18_companion_admission_and_backpressure(void) {
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 0u, "t18_drop_plain_no_push");
     CHECK_EQ(rd_le16(t_pkt2 + PKT_OFF_PAYLOAD_LEN), 0u, "t18_drop_plain_no_ack");
     CHECK_EQ(g_ui_msg_count, ui_before, "t18_drop_plain_no_ui");
-    CHECK_EQ(g_msgq_count, 32u, "t18_drop_plain_q32");
+    CHECK_EQ(g_msgq_count, COMP_MSGQ_SLOTS, "t18_drop_plain_qfull");
 
-    /* 33rd signed DM -> dropped, NO ACK, NO UI ring increment */
-    wr_le32(plain, 1770000101u);
+    /* (COMP_MSGQ_SLOTS+1)th signed DM -> dropped, NO ACK, NO UI ring increment */
+    wr_le32(plain, 1770000401u);
     plain[4] = (MC_TXT_TYPE_SIGNED_PLAIN << 2);
     plain[5] = 0xAB; plain[6] = 0xAB; plain[7] = 0xAB; plain[8] = 0xAB;
     memcpy(plain + 9, "SDROP", 5);
@@ -3635,7 +3635,7 @@ static void test_18_companion_admission_and_backpressure(void) {
     /* Free 1 slot -> next signed DM is accepted, counted, and ACKed */
     cmd[0] = CMD_SYNC_NEXT_MESSAGE;
     CHECK(send_cmd(t_node_b, cmd, 1) > 4u, "t18_pop_one");
-    CHECK_EQ(g_msgq_count, 31u, "t18_q31");
+    CHECK_EQ(g_msgq_count, COMP_MSGQ_SLOTS - 1u, "t18_q_minus1");
     memset(t_pkt2, 0, sizeof(t_pkt2));
     CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_LOCAL, "t18_accept_after_room_route");
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t18_accept_after_room");
@@ -3644,32 +3644,32 @@ static void test_18_companion_admission_and_backpressure(void) {
 
     /* An accepted message must stay in the mesh dedup table. */
     CHECK_EQ(mc_mesh_route_rx(t_node_b, t_pkt1), ROUTE_DROP, "t18_retry_delivered_once");
-    CHECK_EQ(g_msgq_count, 32u, "t18_retry_q32");
+    CHECK_EQ(g_msgq_count, COMP_MSGQ_SLOTS, "t18_retry_qfull");
 
     /* --- 18b (PR #63/#65): Channel-first eviction preserves DMs; full channel queue still admits peer data --- */
     g_msgq_head = 0u;
     g_msgq_count = 0u;
-    /* 1 direct message + 31 channel messages = 32 */
-    wr_le32(plain, 1770000200u);
+    /* 1 direct message + (COMP_MSGQ_SLOTS - 1) channel messages = COMP_MSGQ_SLOTS */
+    wr_le32(plain, 1770000500u);
     plain[4] = (MC_TXT_TYPE_PLAIN << 2);
     memcpy(plain + 5, "KEEP", 4);
     en = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 9u);
     wr_le16(t_pkt1 + PKT_OFF_PAYLOAD_LEN, (u16)(2u + en));
     CHECK_EQ(mc_companion_rx_packet(t_node_b, t_pkt1, t_push, t_pkt2), 4u, "t18_keep_dm");
 
-    for (u32 i = 0u; i < 31u; i++) {
+    for (u32 i = 0u; i < (COMP_MSGQ_SLOTS - 1u); i++) {
         cmd[0] = CMD_SEND_CHANNEL_TXT_MSG; cmd[1] = 0; cmd[2] = 0;
-        wr_le32(cmd + 3, 1770000300u + i);
+        wr_le32(cmd + 3, 1770000600u + i);
         u32 tens = 0u, rem = i;
         while (rem >= 10u) { rem -= 10u; tens++; }
         cmd[7] = (u8)('c'); cmd[8] = (u8)('0' + tens); cmd[9] = (u8)('0' + rem);
         CHECK_EQ(send_cmd(t_node_a, cmd, 10u), 4u, "t18_ch_send");
         CHECK_EQ(mc_companion_rx_packet(t_node_b, g_comp_tx_pkt, t_push, t_pkt2), 4u, "t18_ch_rx");
     }
-    CHECK_EQ(g_msgq_count, 32u, "t18_mixed_32");
+    CHECK_EQ(g_msgq_count, COMP_MSGQ_SLOTS, "t18_mixed_full");
 
     /* New DM evicts oldest channel message (c00), preserving KEEP */
-    wr_le32(plain, 1770000400u);
+    wr_le32(plain, 1770001000u);
     plain[4] = (MC_TXT_TYPE_PLAIN << 2);
     memcpy(plain + 5, "NEWDM", 5);
     en = mc_encrypt_then_mac(shared, t_pkt1 + PKT_OFF_PAYLOAD + 2, plain, 10u);

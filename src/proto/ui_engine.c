@@ -1379,7 +1379,7 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
 #ifdef MC_COMP_T096_BADGE
         if (!read_only && page == 1u) mc_companion_ui_mark_seen();
         unread = mc_companion_ui_pending_messages();
-        if (!read_only) ui_set_unread(ui, (u8)unread); /* Bounded by COMP_MSGQ_SLOTS. */
+        if (!read_only) ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread)); /* Saturated to u8. */
 #else
         const u32 *mcp = (const u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
         if (mcp) {

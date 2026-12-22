@@ -335,7 +335,7 @@ static void admission(void) {
     CHECK_EQ(REG(0x500),0,"admitted sound de-claimed after hold");
     dwell_steps=0;
     const u8 sync[]={CMD_SYNC_NEXT_MESSAGE};op(3,0); CHECK(frame(sync,1)>4,"client sync unchanged");CHECK_EQ(REG(0x500),0,"queue fetch no new sound");
-    for (u32 i=g_msgq_count;i<32u;++i) {
+    for (u32 i=g_msgq_count;i<COMP_MSGQ_SLOTS;++i) {
         CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_PLAIN),4,"fill admitted");
     }
     op(3,0);CHECK_EQ(rx(MC_PT_TXT_MSG,MC_TXT_TYPE_SIGNED_PLAIN),0,"inbox refusal");CHECK_EQ(REG(0x500)|light,0,"refused DM no alert");CHECK_EQ(ret.payload_len,0,"refused no ack");

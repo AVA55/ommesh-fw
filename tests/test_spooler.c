@@ -473,7 +473,23 @@ static void test_t05_33rd_dm_and_live_priority(void) {
     reset_companion_state();
     add_contact(&g_alice, "Alice");
 
-    /* Part A: 33rd DM bug (Review Item 1) */
+    /* Verify MCSP wire cap stays <= 26 even when COMP_MSGQ_SLOTS > 32 (compat with older repeaters) */
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x004Fu);
+    u8 probe_req[64];
+    u32 probe_len = mc_mcsp_client_build_next_req(&g_mcsp_client, 0x54FFu, mc_companion_msgq_free_slots(), 0u, probe_req, sizeof(probe_req));
+    CHECK_EQ(probe_len, 24u, "t05_wire_cap_len");
+    CHECK_EQ(probe_req[7], 26u, "t05_wire_cap_26");
+    mc_mcsp_client_init(&g_mcsp_client);
+
+    /* Pre-fill (COMP_MSGQ_SLOTS - 32) non-evictable live DMs so the 32+1 archived DMs
+     * exercise exact full-queue rejection within SPOOL_DELIV_DM_CAP=32. */
+    const u32 pre = COMP_MSGQ_SLOTS - 32u;
+    const u8 dummy_dm[16] = { RESP_CODE_CONTACT_MSG_V3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0xFF, 0, 1, 0, 0, 0 };
+    for (u32 i = 0u; i < pre; i++) {
+        CHECK_EQ(mc_companion_push_msg(dummy_dm, sizeof(dummy_dm)), 1u, "t05_prefill_dm");
+    }
+
+    /* Part A: (COMP_MSGQ_SLOTS + 1)th DM bug (Review Item 1) */
     for (u32 i = 0u; i < 33u; i++) {
         u32 rem = 0u, tens = mc_udivmod32(i, 10u, &rem);
         u8 msg[8] = { 'd','m','_',(u8)('0' + tens),(u8)('0' + rem), 0 };
@@ -487,12 +503,12 @@ static void test_t05_33rd_dm_and_live_priority(void) {
         if (i < 32u) CHECK_EQ(ok > 0u, 1u, "t05_dm_1_32_ok");
         else         CHECK_EQ(ok, 0u, "t05_dm_33_rejected_full");
     }
-    CHECK_EQ(g_msgq_count, 32u, "t05_q_full_32");
+    CHECK_EQ(g_msgq_count, COMP_MSGQ_SLOTS, "t05_q_full");
 
     /* Phone drains 8 slots -> now 8 free (> LIVE_RESERVE=6), catch-up delivers #33 ONCE! */
     u8 pop_buf[COMP_MAX_FRAME_SIZE];
     for (u32 i = 0u; i < 8u; i++) CHECK_EQ(mc_companion_pop_msg(pop_buf) > 0u, 1u, "t05_drain8");
-    CHECK_EQ(g_msgq_count, 24u, "t05_q_24");
+    CHECK_EQ(g_msgq_count, COMP_MSGQ_SLOTS - 8u, "t05_q_minus8");
 
     mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x0050u);
     u8 req_p[64], resp_p[MCSP_PLAIN_MAX];
@@ -502,12 +518,15 @@ static void test_t05_33rd_dm_and_live_priority(void) {
         u32 rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, 1765586100u, 2u, 1000u + step, resp_p, sizeof(resp_p));
         mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rsl, 1000u + step);
     }
-    CHECK_EQ(g_msgq_count, 25u, "t05_dm33_delivered_once");
+    CHECK_EQ(g_msgq_count, COMP_MSGQ_SLOTS - 7u, "t05_dm33_delivered_once");
 
-    /* Part B: Live channel + 6 live DM after 26 archived DM -> evicts ARCHIVE, NOT live channel! */
+    /* Part B: Live channel + 6 live DM after filling up to LIVE_RESERVE -> evicts ARCHIVE, NOT live channel! */
     CHECK_EQ(mount_fresh_spooler(0x5100u, 1u), 1u, "t05b_mount");
     reset_companion_state();
     add_contact(&g_alice, "Alice");
+    for (u32 i = 0u; i < pre; i++) {
+        CHECK_EQ(mc_companion_push_msg(dummy_dm, sizeof(dummy_dm)), 1u, "t05b_prefill_dm");
+    }
     for (u32 i = 0u; i < 30u; i++) {
         u32 rem = 0u, tens = mc_udivmod32(i, 10u, &rem);
         u8 msg[8] = { 'a','r','c',(u8)('0' + tens),(u8)('0' + rem), 0 };
@@ -522,7 +541,7 @@ static void test_t05_33rd_dm_and_live_priority(void) {
         u32 rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, req_p, rql, 1765587100u, 2u, 2000u + step, resp_p, sizeof(resp_p));
         mc_mcsp_client_handle_resp(&g_mcsp_client, &g_comp, g_spooler.pub_key, resp_p, rsl, 2000u + step);
     }
-    CHECK_EQ(g_msgq_count, 26u, "t05b_stopped_at_26_reserve");
+    CHECK_EQ(g_msgq_count, COMP_MSGQ_SLOTS - MCSP_LIVE_RESERVE, "t05b_stopped_at_reserve");
     CHECK_EQ(g_mcsp_client.paused_queue, 1u, "t05b_paused_queue");
 
     /* Now 1 live channel + 6 live DM arrive (33rd total -> must evict archive slot #26, NOT live channel!) */

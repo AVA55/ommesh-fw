@@ -863,6 +863,7 @@
 #define COMP_CHAN_STRIDE                 (68)
 #define COMP_MAX_CHANNELS                (40)
 #define COMP_MSGQ_STRIDE                 (180)
+#define COMP_MSGQ_SLOTS                  (256)
 #define COMP_ADV_PATH_STRIDE             (76)
 #define COMP_MAX_ADV_PATHS               (16)
 #define COMP_BLOB_STRIDE                 (260)

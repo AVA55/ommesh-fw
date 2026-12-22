@@ -112,6 +112,17 @@ int test_main(void) {
     CHECK_EQ(mc_companion_send_legacy_next(notify), 1, "stock empty reply accepted");
     CHECK_EQ(notify_len, 1, "stock empty response length");
     CHECK_EQ(notify_buf[0], RESP_CODE_NO_MORE_MSGS, "stock empty response opcode");
+    /* Verify T096 u8 unread badge saturates at 255 instead of wrapping at COMP_MSGQ_SLOTS=256. */
+    ui.mode = 1u;
+    ui.page_idx = 0u;
+    for (u32 i = 0u; i < COMP_MSGQ_SLOTS; ++i) {
+        u8 dm_body[16] = { RESP_CODE_CONTACT_MSG_V3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0xFF, 0, (u8)i, 0, 0, 0 };
+        CHECK_EQ(mc_companion_push_msg(dm_body, sizeof(dm_body)), 1u, "sat fill dm");
+        mc_companion_record_ui_msg(4000u + i, (const u8 *)"peer", (const u8 *)"hi", 2u);
+    }
+    CHECK_EQ(mc_companion_ui_pending_messages(), COMP_MSGQ_SLOTS, "pending count reaches 256");
+    (void)mc_ui_render(&ui, &node, 5000, fb);
+    CHECK_EQ(ui.unread, 255u, "u8 unread badge saturates at 255");
     t_pass("T096 TFT badge updates only drained text, retains history and local seen state");
     return 0;
 }

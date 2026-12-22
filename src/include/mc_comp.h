@@ -8,8 +8,9 @@
 #include "mc_core.h"
 
 #define COMP_FW_VER_CODE        14u
-#define COMP_MSGQ_SLOTS         32u
 #define COMP_CONN_STRIDE        36u
+
+_Static_assert((COMP_MSGQ_SLOTS & (COMP_MSGQ_SLOTS - 1u)) == 0u, "COMP_MSGQ_SLOTS power of two");
 
 typedef struct {
     u8  used;

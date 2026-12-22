@@ -10,6 +10,7 @@
 .equ COMP_CHAN_STRIDE,       68
 .equ COMP_MAX_CHANNELS,      40
 .equ COMP_MSGQ_STRIDE,       180
+.equ COMP_MSGQ_SLOTS,        256
 .equ COMP_ADV_PATH_STRIDE,   76
 .equ COMP_MAX_ADV_PATHS,     16
 .equ COMP_BLOB_STRIDE,       260

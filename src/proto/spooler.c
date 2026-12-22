@@ -132,6 +132,10 @@ static u32 check_zero_pad(const u8 *plain, u32 used_len, u32 dec_len) {
     return 1u;
 }
 
+/* RFC v2.1 wire cap (1..26) for backward compatibility with older repeaters;
+ * server pages pack at most 3 items per LoRa frame anyway. */
+#define MCSP_WIRE_MAX_ITEMS     26u
+
 u32 mc_mcsp_encode_req(const McspReqPage *req, u8 *out_plain, u32 cap) {
     if (!req || !out_plain) return 0u;
     if (req->ver != MCSP_PROTO_VER) return 0u;
@@ -1602,6 +1606,9 @@ u32 mc_mcsp_client_build_next_req(McspClient *cli, u32 new_req_tag,
         return 0u;
     }
     u32 max_items = free_msgq_slots - MCSP_LIVE_RESERVE;
+    if (max_items > MCSP_WIRE_MAX_ITEMS) {
+        max_items = MCSP_WIRE_MAX_ITEMS;
+    }
     if (max_items > (COMP_MSGQ_SLOTS - MCSP_LIVE_RESERVE)) {
         max_items = COMP_MSGQ_SLOTS - MCSP_LIVE_RESERVE;
     }
