@@ -18,6 +18,7 @@
 #define SPOOL_CURSOR_SLOTS      4u
 #define SPOOL_DEFERRED_MAX      4u
 #define SPOOL_PENDING_RX_CAP    8u
+#define MCSP_PAGE_MAX_ITEMS     6u
 
 /* Unified Flash callbacks (4096 B sectors, 4-byte aligned reads/writes) */
 typedef struct {
@@ -112,7 +113,8 @@ typedef struct {
     u16 boot_gen;
     u16 max_flash_boot_gen;
     u8  sync_anchored;
-    u8  _pad_sync[3];
+    u8  last_reply_was_spool;
+    u8  _pad_sync[2];
     u32 sync_utc_s;
     u32 sync_uptime_s;
     u32 last_anon_ms;
@@ -131,6 +133,7 @@ typedef struct {
     SpoolSession   sessions[SPOOL_SESS_MAX];
     u32            idx_head;
     u32            idx_count;
+    u32            idx_floor_seq;
     SpoolIdxEntry  idx[SPOOL_IDX_CAP];
     u32            pend_head;
     u32            pend_count;

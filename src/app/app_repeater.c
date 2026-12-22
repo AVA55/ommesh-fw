@@ -137,6 +137,12 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
         if (do_lbt) {
             u32 wait_ms = mc_dutycycle_allow(g_duty_st, now_ms, 0u, af);
             if (wait_ms != 0u) {
+                if (wait_ms <= 4000u) {
+                    u8 qf = (u8)(MC_TXQ_FLAG_CHECK_DUTY | (check_cad ? MC_TXQ_FLAG_CHECK_CAD : 0u));
+                    mc_rptr_log_tx_skip(app_rt_serial_log_cb, "duty_q", wait_ms);
+                    mc_txq_enqueue(&g_txq, &g_node_state, pkt, NULL, now_ms, wait_ms, qf, app_rt_serial_log_cb);
+                    return;
+                }
                 mc_stats_note_err_event();
                 mc_rptr_log_tx_skip(app_rt_serial_log_cb, "duty", wait_ms);
                 return;
@@ -166,6 +172,12 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
     if (check_duty) {
         u32 wait_ms = mc_dutycycle_allow(g_duty_st, now_ms, air, af);
         if (wait_ms != 0u) {
+            if (wait_ms <= 4000u) {
+                u8 qf = (u8)(MC_TXQ_FLAG_CHECK_DUTY | (check_cad ? MC_TXQ_FLAG_CHECK_CAD : 0u));
+                mc_rptr_log_tx_skip(app_rt_serial_log_cb, "duty_q", wait_ms);
+                mc_txq_enqueue(&g_txq, &g_node_state, pkt, NULL, now_ms, wait_ms, qf, app_rt_serial_log_cb);
+                return;
+            }
             mc_stats_note_err_event();
             mc_rptr_log_tx_skip(app_rt_serial_log_cb, "duty", wait_ms);
             return;
@@ -685,8 +697,26 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
             g_ack_pkt.payload_len = 0u;
         }
         if (g_reply_pkt.payload_len != 0u) {
-            if (!app_plat_is_sim()) hal_delay_ms(300u);
-            rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);
+#if MC_HAS_WIFI
+            u32 is_spool_rep = g_spool_server.last_reply_was_spool;
+            g_spool_server.last_reply_was_spool = 0u;
+#else
+            u32 is_spool_rep = 0u;
+#endif
+            if (is_spool_rep != 0u && !app_plat_is_sim()) {
+                u8 rh8[8];
+                mc_packet_hash(&g_reply_pkt, rh8);
+                u32 seen_cap = g_node_state.seen_size;
+                if (seen_cap == 0u) seen_cap = g_rptr_seen_size;
+                if (seen_cap < RPTR_SEEN_MIN || seen_cap > RPTR_SEEN_MAX) seen_cap = RPTR_SEEN_MIN;
+                mc_seen_check_add_cap(&g_node_state.seen, rh8, seen_cap);
+                mc_txq_enqueue(&g_txq, &g_node_state, &g_reply_pkt, NULL,
+                               now_ms, 60u, (u8)(MC_TXQ_FLAG_CHECK_DUTY | MC_TXQ_FLAG_CHECK_CAD),
+                               app_rt_serial_log_cb);
+            } else {
+                if (!app_plat_is_sim()) hal_delay_ms(300u);
+                rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);
+            }
             g_reply_pkt.payload_len = 0u;
             if (app_plat_comp_needs_1hz_ui_poll() != 0u) app_rt_refresh_ui(now_ms);
             if (MC_HAS_WIFI) return;

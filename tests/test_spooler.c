@@ -43,6 +43,7 @@ typedef struct {
     u8  mem[MOCK_FLASH_SIZE];
     u32 fail_write_countdown; /* >0: fail when hits 1 (simulates power loss) */
     u32 erase_count;
+    u32 read_count;
 } MockFlash;
 
 static MockFlash g_mflash;
@@ -50,6 +51,7 @@ static MockFlash g_mflash;
 static u32 mf_read(void *ctx, u32 addr, u8 *out, u32 len) {
     MockFlash *mf = (MockFlash *)ctx;
     if (addr < MOCK_FLASH_BASE || addr + len > MOCK_FLASH_BASE + MOCK_FLASH_SIZE) return 0u;
+    mf->read_count++;
     memcpy(out, mf->mem + (addr - MOCK_FLASH_BASE), len);
     return 1u;
 }
@@ -80,6 +82,7 @@ static void mf_reset(void) {
     memset(g_mflash.mem, 0xFF, sizeof(g_mflash.mem));
     g_mflash.fail_write_countdown = 0u;
     g_mflash.erase_count = 0u;
+    g_mflash.read_count = 0u;
 }
 
 static SpoolFlashOps mf_ops(void) {
@@ -1000,11 +1003,17 @@ static void test_t11_multihop_standard_repeaters(void) {
     CHECK_EQ(mc_companion_rx_packet(&g_comp, &rep, push_f, &dummy_ack), 4u, "t11_p1_comp_rx");
     CHECK_EQ(g_msgq_count >= 2u, 1u, "t11_msgs_delivered_multihop");
 
-    /* Simulate broken link timeout -> retry falls back to FLOOD ANON_REQ! */
+    /* Simulate single packet loss -> 1st retry keeps established DIRECT MC_PT_REQ! */
     g_mcsp_client.tx_state = MCSP_TX_WAIT_RESP;
     g_mcsp_client.tx_deadline_ms = 12000u;
+    g_mcsp_client.retry_cnt = 0u;
     g_mcsp_client.active = 1u;
-    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 20000u, &pkt), 1u, "t11_retry_fallback_tx");
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 20000u, &pkt), 1u, "t11_retry1_direct_tx");
+    CHECK_EQ(pkt.header, (u8)((MC_PT_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT), "t11_retry1_keeps_direct");
+
+    /* Simulate broken link (2nd timeout) -> self-heal falls back to FLOOD ANON_REQ! */
+    g_mcsp_client.tx_deadline_ms = 21000u;
+    CHECK_EQ(mc_mcsp_client_poll_tx(&g_mcsp_client, &g_comp, 30000u, &pkt), 1u, "t11_retry_fallback_tx");
     CHECK_EQ(pkt.header, (u8)((MC_PT_ANON_REQ << MC_PH_TYPE_SHIFT) | MC_ROUTE_FLOOD), "t11_retry_is_flood_anon");
     t_pass("T11_multihop_standard_repeaters_and_self_heal");
 }
@@ -1240,8 +1249,65 @@ static void test_t14_mcep_features_and_ui_getters(void) {
     t_pass("T14_mcep_features_and_ui_getters");
 }
 
+/* ============================================================================
+ * T15: Fast RAM-Index Lookup, Single-Pass Header Cold Scan & 6-Item Packing
+ * ============================================================================ */
+static void test_t15_fast_index_cold_scan_and_6item_page(void) {
+    CHECK_EQ(mount_fresh_spooler(0xE000u, 1u), 1u, "t15_mount");
+    reset_companion_state();
+    add_contact(&g_alice, "Alice");
+
+    /* Archive 36 noise DMs for Bob interleaved with 6 short DMs for Comp */
+    for (u32 i = 0u; i < 36u; i++) {
+        Packet noise;
+        build_dm_pkt(&g_alice, &g_bob, 1770010000u + i, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"noise", 5u, &noise);
+        CHECK(mc_spool_archive_pkt(&g_spool_server, &noise, 1770010000u + i, 2u) > 0u, "t15_arch_noise");
+    }
+    for (u32 i = 0u; i < 6u; i++) {
+        u8 msg[4] = { 'h', 'i', (u8)('0' + i), '!' };
+        Packet dm;
+        build_dm_pkt(&g_alice, &g_comp, 1770010100u + i, MC_TXT_TYPE_PLAIN, 0u, msg, 4u, &dm);
+        CHECK(mc_spool_archive_pkt(&g_spool_server, &dm, 1770010100u + i, 2u) > 0u, "t15_arch_comp");
+    }
+
+    McspReqPage rq;
+    memset(&rq, 0, sizeof(rq));
+    rq.req_tag = 0x1501u; rq.op = REQ_TYPE_MCSP_PAGE; rq.ver = MCSP_PROTO_VER;
+    rq.flags = MCSP_FLAG_ZONE_DM; rq.max_items = 10u; rq.sess_id = 0x15u;
+    rq.page_seq = 1u; rq.epoch_id = 0xE000u; rq.after_seq = 0u;
+    u8 rqp[64], rsp[256];
+    u32 rql = mc_mcsp_encode_req(&rq, rqp, sizeof(rqp));
+
+    /* 1. RAM-index fast path: packs >= 5 short items in ONE page with <= 24 flash reads (0 noise reads!) */
+    g_mflash.read_count = 0u;
+    u32 rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, rqp, rql,
+                                        1770010200u, 2u, 200000u, rsp, sizeof(rsp));
+    u32 fast_reads = g_mflash.read_count;
+    McspRespHdr rh;
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(rsp, rsl, &rh), 1u, "t15_fast_dec");
+    CHECK_EQ(rh.status & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_OK_DATA, "t15_fast_ok");
+    CHECK(rh.item_cnt >= 5u, "t15_fast_packs_5plus_items");
+    CHECK(fast_reads <= 24u, "t15_fast_skips_noise_flash_reads");
+
+    /* 2. Cold single-pass header scan (force idx_floor_seq above after_seq): identical output, 1 pass! */
+    g_spool_server.idx_floor_seq = 9999u;
+    rq.req_tag = 0x1502u; rq.sess_id = 0x16u;
+    rql = mc_mcsp_encode_req(&rq, rqp, sizeof(rqp));
+    g_mflash.read_count = 0u;
+    u32 rsl2 = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, rqp, rql,
+                                         1770010200u, 2u, 201000u, rsp, sizeof(rsp));
+    u32 cold_reads = g_mflash.read_count;
+    McspRespHdr rh2;
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(rsp, rsl2, &rh2), 1u, "t15_cold_dec");
+    CHECK_EQ(rh2.item_cnt, rh.item_cnt, "t15_cold_matches_fast_cnt");
+    CHECK_EQ(rh2.scan_end_seq, rh.scan_end_seq, "t15_cold_matches_fast_seq");
+    /* 1-pass header scan reads ~42 headers + empty sector markers + ~10 verify reads (~65 total vs >500 before!) */
+    CHECK(cold_reads < 100u, "t15_cold_single_pass_reads_low");
+    t_pass("T15_fast_index_cold_scan_and_6item_page");
+}
+
 int test_main(void) {
-    t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T14) ===\n");
+    t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T15) ===\n");
     make_node(&g_alice,   0x11u, MC_ADV_TYPE_CHAT);
     make_node(&g_bob,     0x44u, MC_ADV_TYPE_CHAT);
     make_node(&g_spooler, 0x77u, MC_ADV_TYPE_REPEATER);
@@ -1262,6 +1328,7 @@ int test_main(void) {
     test_t12_prefs_persistence();
     test_t13_b1_ttl_boot_gen_and_clock_anchor();
     test_t14_mcep_features_and_ui_getters();
+    test_t15_fast_index_cold_scan_and_6item_page();
 
     t_puts("=== ALL MCSP v2.2 SPOOLER TESTS PASSED ===\n");
     return 0;
