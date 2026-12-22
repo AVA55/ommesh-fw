@@ -1498,6 +1498,30 @@ s3_ble_ctrl_stop:
 1:  retw.n
     .size s3_ble_ctrl_stop, .-s3_ble_ctrl_stop
 
+/* u32 _s3_et_is_active(void) -> 1 if any RWBLE Exchange Table slot [0..15]
+ * has EM_ET_STATUS_UNDER_PROCESS (bits [5:3] == 1), else 0. */
+    .section .text._s3_et_is_active, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl _s3_et_is_active
+    .type _s3_et_is_active, @function
+_s3_et_is_active:
+    entry   sp, 16
+    movi    a4, g_s3_em_et
+    movi    a5, 16
+1:  memw
+    l16ui   a6, a4, 0
+    extui   a6, a6, 3, 3
+    beqi    a6, 1, 2f
+    addi    a4, a4, 16
+    addi    a5, a5, -1
+    bnez    a5, 1b
+    movi    a2, 0
+    retw.n
+2:  movi    a2, 1
+    retw.n
+    .size _s3_et_is_active, .-_s3_et_is_active
+
     .section .text.s3_ble_ctrl_poll, "ax", @progbits
     .align 4
     .literal_position
@@ -1631,26 +1655,29 @@ s3_ble_ctrl_poll:
     memw
 
 .Ltdm_enter_bt:
-    /* Enter Phase 1 (Pristine BLE window — clear 0x60035084 bit 1 so Wi-Fi never steals T_IFS!) */
+    /* Enter Phase 1 atomically: drop Wi-Fi coex/PHY & force BT arbiter BEFORE unmuting RWBLE! */
+    call8   s3_osi_int_disable
     movi    a4, g_s3_llcp_txq_wait_ms
     movi    a9, 0
     s32i    a9, a4, 0
+    movi    a8, g_s3_coex_last_us
     s32i    a5, a8, 0
     movi    a7, 1
     s32i    a7, a6, 0
     movi    a4, 0x60035084
     l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
-    movi    a4, 0x60031160;              s32i a9, a4, 0
-    movi    a4, 0x60031150
-    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
     movi    a4, 0x6002600C
     l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
     movi    a4, 0x600350B0
     l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
     movi    a4, 0x60035100
     l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
+    movi    a4, 0x60031160;              s32i a9, a4, 0
+    movi    a4, 0x60031150
+    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
     memw
+    call8   s3_osi_int_restore
     j       .Ltdm_done
 
 .Ltdm_in_bt:
@@ -1659,7 +1686,19 @@ s3_ble_ctrl_poll:
     beqz    a13, 1f
     movi    a10, 160
 1:  bltu    a9, a10, .Ltdm_done
-    /* Enter Phase 0 (Pristine Wi-Fi window — mute BLE TX via PTI=0 + WLCOEX=1!) */
+    /* Defer Phase 1 -> Phase 0 up to +5ms if an RWBLE ET slot is UNDER_PROCESS
+     * so we never yank WLANCOEX/PHY mid-packet/mid-T_IFS (prevents FSMERROR 0x00400800). */
+    addi    a14, a10, 5
+    sub     a4, a14, a9                     /* a4 > 0 while within +5ms grace (preserved across call8) */
+    call8   s3_osi_int_disable
+    bltz    a4, 2f
+    beqz    a4, 2f
+    call8   _s3_et_is_active
+    beqz    a10, 2f
+    call8   s3_osi_int_restore
+    j       .Ltdm_done
+2:  /* Enter Phase 0 atomically (Pristine Wi-Fi window — mute BLE TX via PTI=0 + WLCOEX=1!) */
+    movi    a8, g_s3_coex_last_us
     s32i    a5, a8, 0
     movi    a7, 0
     s32i    a7, a6, 0
@@ -1676,6 +1715,7 @@ s3_ble_ctrl_poll:
     movi    a4, 0x6002600C
     l32i    a9, a4, 0; movi a10, 2; or a9, a9, a10; s32i a9, a4, 0
     memw
+    call8   s3_osi_int_restore
 
 .Ltdm_p0_service:
     /* RF-2 + RF-3: Inside Phase 0 (BLE muted, Wi-Fi owns RF), apply any deferred
@@ -1704,21 +1744,23 @@ s3_ble_ctrl_poll:
     movi    a6, g_s3_coex_phase
     l32i    a7, a6, 0
     bnez    a7, .Ltdm_done
+    call8   s3_osi_int_disable
     movi    a7, 1
     s32i    a7, a6, 0
     movi    a4, 0x60035084
     l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
-    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
-    movi    a4, 0x60031160;              s32i a9, a4, 0
-    movi    a4, 0x60031150
-    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
     movi    a4, 0x6002600C
     l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
     movi    a4, 0x600350B0
     l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
     movi    a4, 0x60035100
     l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
+    movi    a4, 0x60031160;              s32i a9, a4, 0
+    movi    a4, 0x60031150
+    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
     memw
+    call8   s3_osi_int_restore
 
 .Ltdm_done:
     retw.n

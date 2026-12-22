@@ -29,6 +29,7 @@
     .weak g_s3_rf_ref_cap
     .weak g_s3_rf_cal_cnt
     .weak s3_bt_track_rfpll
+    .weak _s3_et_is_active
     .weak hal_delay_ms
     .weak hal_millis
     .weak s3_osi_int_disable
@@ -602,10 +603,13 @@ s3_hci_on_rx_from_ctrl:
     /* Trace bit0 = LE Connection Complete seen */
     movi    a6, g_s3_smp_trace; movi a5, 0x00010000; s32i a5, a6, 0
     /* Boost BLE TDM (160ms BT / 25ms Wi-Fi) for up to 3.5s on fresh connection for instant
-     * LL + MTU + GATT discovery (cleared early once CCCD is subscribed; Wi-Fi stays alive!) */
+     * LL + MTU + GATT discovery (cleared early once CCCD is subscribed; Wi-Fi stays alive!),
+     * plus a brief 200ms immediate Phase-1 hold so the first 6 connection events never hit 0x3E! */
     movi    a6, g_s3_ble_now_ms; l32i a5, a6, 0
     movi    a6, 3500; add a5, a5, a6
     movi    a6, g_s3_coex_bt_boost_ms; s32i a5, a6, 0
+    movi    a10, 200
+    call8   _s3_hci_arm_llcp_hold
     movi    a5, 0
     movi    a6, g_s3_ble_adv_active;   s32i a5, a6, 0
     movi    a6, g_s3_hci_encrypted;    s32i a5, a6, 0
@@ -700,6 +704,10 @@ s3_hci_on_rx_from_ctrl:
     movi    a6, g_s3_hci_conn_handle
     l32i    a6, a6, 0
     bne     a7, a6, .Lhrx_ret
+    /* Hold TDM Phase 1 (BLE) across LL_ENC_RSP -> LL_START_ENC_REQ -> LL_START_ENC_RSP
+     * (released early on Encryption Change 0x08 / Key Refresh 0x30; prevents 0x3D MIC_FAILURE). */
+    movi    a10, 500
+    call8   _s3_hci_arm_llcp_hold
     movi    a6, g_s3_smp_trace; l32i a7, a6, 0; movi a8, 0x00020000; or a7, a7, a8; s32i a7, a6, 0
     movi    a6, g_s3_ble_host
     movi    a7, 0                   /* ltk_ptr = NULL */
@@ -1716,7 +1724,11 @@ hal_ble_poll:
     beqz    a7, 11f
     l32i    a7, a7, 0
     beqz    a7, 11f
-    movi    a8, s3_bt_track_rfpll
+    movi    a8, _s3_et_is_active
+    beqz    a8, 12f
+    callx8  a8
+    bnez    a10, 11f
+12: movi    a8, s3_bt_track_rfpll
     beqz    a8, 11f
     s32i    a2, a4, 0
     callx8  a8

@@ -15,6 +15,7 @@
 #define S3_RFPLL_CTRL   0x6000E0C4
 #define S3_RFPLL_READ   0x6000E0C0
 #define S3_RFPLL_WRITE  0x6000E148
+#define S3_RFPLL_BUSY   0x6000E168
 #define S3_RFPLL_DELAY  0x40000600
 #define S3_RFPLL_I2CRD  0x40005D48
 #endif
@@ -455,13 +456,24 @@ s3_bt_track_rfpll:
 
     call8   s3_osi_int_disable
 
-    /* 1. Pause HW auto-frequency hopping */
+    /* 1. Pause HW auto-frequency hopping & wait until any in-flight HW hop completes */
     movi    a4, S3_RFPLL_CTRL
     l32i    a5, a4, 0
     movi    a6, 0x02000000
     or      a5, a5, a6
     s32i    a5, a4, 0
     memw
+#ifdef S3_RFPLL_BUSY
+    movi    a4, S3_RFPLL_BUSY
+    movi    a6, 2000
+.Lrft_busy:
+    memw
+    l32i    a5, a4, 0
+    bgez    a5, .Lrft_idle
+    addi    a6, a6, -1
+    bnez    a6, .Lrft_busy
+.Lrft_idle:
+#endif
     movi    a10, 4
     movi    a8, S3_RFPLL_DELAY          /* ets_delay_us(4) */
     callx8  a8

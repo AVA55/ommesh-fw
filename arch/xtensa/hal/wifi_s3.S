@@ -2691,23 +2691,32 @@ hal_wifi_deinit:
     movi    a4, 0x60033C34; s32i a5, a4, 0
     movi    a4, 0x60033C40; movi a6, -1; s32i a6, a4, 0
     movi    a4, 0x600332AC; l32i a6, a4, 0; movi a7, 0xFFFFFF00; and a6, a6, a7; s32i a6, a4, 0
+    /* Atomically switch coex/PHY back to Phase 1 (BLE-only) under BLE IRQ mask */
+    rsil    a8, 3
     movi    a4, 0x60035084; l32i a6, a4, 0; movi a7, -3; and a6, a6, a7; s32i a6, a4, 0
-    movi    a4, 0x6003115C; movi a6, -1; s32i a6, a4, 0
-    movi    a4, 0x60031160;              s32i a6, a4, 0
-    movi    a4, 0x60031150; l32i a6, a4, 0; movi a7, -4; and a6, a6, a7; s32i a6, a4, 0
     movi    a4, 0x6002600C; l32i a6, a4, 0; movi a7, -3; and a6, a6, a7; s32i a6, a4, 0
     movi    a4, 0x600350B0; l32i a6, a4, 0; movi a7, 0xF0FFFFFF; and a6, a6, a7
     movi    a7, 0xDF000000; or a6, a6, a7; s32i a6, a4, 0
     movi    a4, 0x60035100; l32i a6, a4, 0; movi a7, 0xF0FFFFFF; and a6, a6, a7
     movi    a7, 0xDF000000; or a6, a6, a7; s32i a6, a4, 0
+    movi    a4, 0x6003115C; movi a6, -1; s32i a6, a4, 0
+    movi    a4, 0x60031160;              s32i a6, a4, 0
+    movi    a4, 0x60031150; l32i a6, a4, 0; movi a7, -4; and a6, a6, a7; s32i a6, a4, 0
     memw
     movi    a4, 0
     movi    a3, g_s3_rf_asleep; s32i a4, a3, 0
     movi    a3, g_s3_wifi_up;   s32i a4, a3, 0
     movi    a3, g_s3_coex_phase
-    beqz    a3, .Ls3de_done
+    beqz    a3, 1f
     movi    a4, 1
     s32i    a4, a3, 0
+1:  extui   a8, a8, 0, 4
+    rsr     a6, ps
+    movi    a7, ~0xF
+    and     a6, a6, a7
+    or      a6, a6, a8
+    wsr     a6, ps
+    rsync
 .Ls3de_done:
     retw.n
     .size hal_wifi_deinit, .-hal_wifi_deinit

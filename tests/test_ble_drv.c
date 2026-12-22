@@ -1017,6 +1017,7 @@ static void xtensa_test_link_maintenance(void) {
     const u8 upd_ok[13] = {4, 0x3e, 10, 3, 0, 0x40, 0, 32, 0, 0, 0, 0xf4, 1};
     const u8 disc[7] = {4, 5, 4, 0, 0x40, 0, 0x13};
     s3_hci_on_rx_from_ctrl(conn, sizeof(conn));
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 1200u, "s3_arm_initial_conn_hold");
     u32 before = s3_track_calls;
     hal_ble_poll(16000u);
     CHECK_EQ(s3_track_calls, before, "s3_no_retune_on_live_link");
@@ -1048,11 +1049,20 @@ static void xtensa_test_link_maintenance(void) {
     const u8 key_ref[6] = {4, 0x30, 3, 0, 0x40, 0};
     s3_hci_on_rx_from_ctrl(key_ref, sizeof(key_ref));
     CHECK_EQ(g_s3_coex_llcp_hold_ms, 0u, "s3_clear_llcp_hold_on_key_ref");
-    /* Stale/wrong-handle LTK request must be ignored */
+    /* Stale/wrong-handle LTK request must be ignored without arming LLCP hold */
     u32 cmds_ltk = g_s3.hci_cmd_cnt;
+    g_s3_coex_llcp_hold_ms = 0u;
     u8 stale_ltk[16] = {4, 0x3e, 13, 5, 0x41, 0};
     s3_hci_on_rx_from_ctrl(stale_ltk, sizeof(stale_ltk));
     CHECK_EQ(g_s3.hci_cmd_cnt, cmds_ltk, "s3_ignore_stale_ltk_req");
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 0u, "s3_no_llcp_hold_on_stale_ltk");
+    /* Valid-handle LTK request arms LLCP Phase-1 hold across encryption start */
+    u8 valid_ltk[16] = {4, 0x3e, 13, 5, 0x40, 0};
+    s3_hci_on_rx_from_ctrl(valid_ltk, sizeof(valid_ltk));
+    CHECK_EQ(g_s3.hci_cmd_cnt, cmds_ltk + 1u, "s3_valid_ltk_reply");
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 32500u, "s3_arm_llcp_hold_on_ltk_req");
+    s3_hci_on_rx_from_ctrl(enc_chg, sizeof(enc_chg));
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 0u, "s3_clear_ltk_llcp_hold_on_enc_chg");
     /* Shorter rename must NUL-terminate GAP device_name (no stale tail chars) */
     hal_ble_update_name("VeryLongBoardName", 0);
     hal_ble_update_name("Hi", 0);
@@ -1072,13 +1082,14 @@ static void xtensa_test_link_maintenance(void) {
     g_s3_coex_llcp_hold_ms = 63000u;
     s3_hci_on_rx_from_ctrl(disc, sizeof(disc));
     CHECK_EQ(g_s3_coex_llcp_hold_ms, 0u, "s3_clear_llcp_hold_on_disconnect");
-    /* Disconnected LTK request must be ignored */
+    /* Disconnected LTK request must be ignored without arming LLCP hold */
     cmds_ltk = g_s3.hci_cmd_cnt;
     stale_ltk[4] = 0x40;
     s3_hci_on_rx_from_ctrl(stale_ltk, sizeof(stale_ltk));
     CHECK_EQ(g_s3.hci_cmd_cnt, cmds_ltk, "s3_ignore_disconnected_ltk_req");
+    CHECK_EQ(g_s3_coex_llcp_hold_ms, 0u, "s3_no_llcp_hold_on_disconn_ltk");
     s3_hci_on_rx_from_ctrl(params, sizeof(params));
-    CHECK_EQ(g_s3.hci_cmd_cnt, cmds + 1u, "s3_ignore_disconnected_params");
+    CHECK_EQ(g_s3.hci_cmd_cnt, cmds_ltk, "s3_ignore_disconnected_params");
     hal_ble_poll(78050u);
     CHECK_EQ(s3_track_calls, before, "s3_wait_for_advertising");
     g_s3_ble_sched_pend = 1;

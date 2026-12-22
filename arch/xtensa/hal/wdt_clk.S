@@ -444,11 +444,47 @@ hal_cpu_power_init:
 
 
 /* ----------------------------------------------------------------------------
+ * void _s3_iram_arm_waiti(u32 cycles=a2, u32 wake_mask=a3)  [.iram0.text]
+ *   Executes the TIMER0 + waiti 0 critical section from IRAM (zero flash
+ *   ICache dependency). Caller MUST hold PS.INTLEVEL >= 3; returns with
+ *   PS.INTLEVEL == 3, wake_mask cleared in INTENABLE, and CCOMPARE0 == 0.
+ * ---------------------------------------------------------------------------- */
+    .section .iram0.text, "ax"
+    .align 4
+    .literal_position
+    .type _s3_iram_arm_waiti, @function
+_s3_iram_arm_waiti:
+    entry   sp, 16
+    rsr     a8, ccount
+    add     a8, a8, a2
+    wsr     a8, ccompare0
+    rsr     a8, intenable
+    or      a8, a8, a3
+    wsr     a8, intenable
+    esync
+    waiti   0
+    rsil    a8, 3
+    rsr     a8, intenable
+    movi    a9, -1
+    xor     a9, a9, a3
+    and     a8, a8, a9
+    wsr     a8, intenable
+    movi    a8, 0
+    wsr     a8, ccompare0
+    esync
+    retw.n
+    .size _s3_iram_arm_waiti, .-_s3_iram_arm_waiti
+
+/* ----------------------------------------------------------------------------
  * void hal_idle_ms(u32 ms)
  *   Gates ESP32-S3 CPU core clock via `waiti 0` for `ms` milliseconds using
- *   internal Xtensa TIMER0 (CCOMPARE0 / IRQ #6). No-op under QEMU simulation.
+ *   internal Xtensa TIMER0 (CCOMPARE0 / IRQ #6). Calls _s3_iram_arm_waiti
+ *   in IRAM under an atomic INTLEVEL=3 guard and disarms TIMER0 immediately
+ *   on wake (including early BLE IRQ wakeups). No-op under QEMU simulation.
  * ---------------------------------------------------------------------------- */
+    .section .text.hal_idle_ms, "ax", @progbits
     .align 4
+    .literal_position
     .global hal_idle_ms
     .type hal_idle_ms, @function
 hal_idle_ms:
@@ -466,16 +502,19 @@ hal_idle_ms:
 2:
     movi    a8, 1000
     mull    a9, a10, a8             /* cycles per ms */
-    mull    a9, a9, a2              /* total cycles */
-    rsr     a8, ccount
-    add     a8, a8, a9
-    wsr     a8, ccompare0
-    rsr     a8, intenable
-    movi    a9, (1 << 6)            /* XCHAL_TIMER0_INTERRUPT = 6; preserve BLE IRQs! */
-    or      a8, a8, a9
-    wsr     a8, intenable
+    mull    a10, a9, a2             /* total cycles */
+    rsil    a5, 3                   /* mask Level-1 IRQs across arm -> waiti 0 */
+    movi    a11, (1 << 6)           /* XCHAL_TIMER0_INTERRUPT = 6; preserve BLE IRQs! */
+    movi    a8, _s3_iram_arm_waiti
+    callx8  a8                      /* executes waiti 0 in IRAM & disarms TIMER0 on wake */
+    /* Restore ONLY original PS.INTLEVEL[3:0] (preserve current OWB/CALLINC/WOE/UM) */
+    extui   a5, a5, 0, 4
+    rsr     a8, ps
+    movi    a9, ~0xF
+    and     a8, a8, a9
+    or      a8, a8, a5
+    wsr     a8, ps
     rsync
-    waiti   0
 .Lidle_done:
     retw.n
     .size hal_idle_ms, .-hal_idle_ms
@@ -733,6 +772,20 @@ hal_idle_sleep_ms:
     call8   hal_millis
     mov     a6, a10
 
+    /* Compute total cycles BEFORE masking interrupts */
+    movi    a8, ROM_ETS_GET_CPU_FREQ
+    callx8  a8
+    bnez    a10, 5f
+    movi    a10, 40
+5:
+    movi    a8, 1000
+    mull    a7, a10, a8
+    mull    a7, a7, a2
+
+    /* Mask Level-1 IRQs atomically across final race check + IRAM waiti 0 */
+    rsil    a8, 3
+    s32i    a8, sp, 4               /* saved old PS (INTLEVEL[3:0]) */
+
     /* Final race check: bail to cleanup before waiti if serial RX arrived during arm */
     beqz    a3, .Lism_race_usb
     movi    a9, 1
@@ -748,35 +801,20 @@ hal_idle_sleep_ms:
     bbsi    a8, 2, .Lism_cleanup
 
 .Lism_do_waiti:
-    /* Program CCOMPARE0 for ms at current CPU MHz */
-    movi    a8, ROM_ETS_GET_CPU_FREQ
+    mov     a10, a7
+    movi    a11, S3_WAKE_INTENABLE_MASK
+    movi    a8, _s3_iram_arm_waiti
     callx8  a8
-    bnez    a10, 5f
-    movi    a10, 40
-5:
-    movi    a8, 1000
-    mull    a9, a10, a8
-    mull    a9, a9, a2
-    rsr     a8, ccount
-    add     a8, a8, a9
-    wsr     a8, ccompare0
-
-    /* Enable TIMER0 (IRQ 6) and GPIO/Serial (S3_WAKE_CPU_IRQ), preserving BLE IRQs 12/13! */
-    rsr     a8, intenable
-    movi    a9, S3_WAKE_INTENABLE_MASK
-    or      a8, a8, a9
-    wsr     a8, intenable
-    rsync
-    waiti   0
 
 .Lism_cleanup:
-    /* Cleanup immediately on wake */
-    rsr     a8, intenable
-    movi    a9, ~S3_WAKE_INTENABLE_MASK
-    and     a8, a8, a9
-    wsr     a8, intenable
-    movi    a8, 0
-    wsr     a8, ccompare0
+    /* Restore ONLY original PS.INTLEVEL[3:0] (wake mask & CCOMPARE0 already disarmed) */
+    l32i    a9, sp, 4
+    extui   a9, a9, 0, 4
+    rsr     a8, ps
+    movi    a10, ~0xF
+    and     a8, a8, a10
+    or      a8, a8, a9
+    wsr     a8, ps
     rsync
 
     /* Disable serial RX wakeup IRQ and restore UART0_CONF1 */
