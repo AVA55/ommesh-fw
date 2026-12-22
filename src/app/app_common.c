@@ -1017,7 +1017,7 @@ void app_plat_fwstore_mount(void) {
                                 g_esp_run_base, g_esp_run_size,
                                 tb ? *tb : 0u, ts ? *ts : 0u,
                                 mb ? *mb : 0u, 0x10000u,
-                                1u, 0u);
+                                g_spool_server.epoch_id ? g_spool_server.epoch_id : 1u, 0u);
     }
 #endif
 }

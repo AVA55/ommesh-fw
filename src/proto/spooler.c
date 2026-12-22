@@ -1499,7 +1499,10 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
     }
     if (mc_str_eq(cmd, cmd_len, "spooler format")) {
         u32 ok = mc_spool_server_format(&g_spool_server);
-        if (ok) spool_mark_rptr_ui_dirty();
+        if (ok) {
+            spool_mark_prefs_dirty();
+            spool_mark_rptr_ui_dirty();
+        }
         mc_buf_puts(resp, cap, &pos, ok ? "OK" : "ERR: no safe partition");
         return pos;
     }
@@ -1534,6 +1537,7 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
     }
     if (mc_str_eq(cmd, cmd_len, "spooler clear")) {
         mc_spool_server_clear(&g_spool_server, g_spool_server.epoch_id + 1u);
+        spool_mark_prefs_dirty();
         spool_mark_rptr_ui_dirty();
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
@@ -1625,6 +1629,9 @@ void mc_spool_prefs_load_kv(const u8 *line) {
     } else if ((v = sp_match_kv(line, "spooler_ttl=")) != NULL) {
         u32 hrs = sp_parse_u32(v);
         if (hrs > 0u && hrs <= 720u) g_spool_server.ttl_secs = hrs * 3600u;
+    } else if ((v = sp_match_kv(line, "spooler_epoch=")) != NULL) {
+        u32 ep = sp_parse_u32(v);
+        if (ep > 0u) g_spool_server.epoch_id = ep;
     } else if ((v = sp_match_kv(line, "spooler_acl=")) != NULL) {
         u32 n = 0u;
         while (v[n] != 0u && n < 64u) n++;
@@ -1649,6 +1656,11 @@ void mc_spool_prefs_save_kv(u8 *buf, u32 cap, u32 *pos) {
     if (hrs == 0u) hrs = 72u;
     mc_buf_puts(buf, cap, pos, "spooler_ttl=");
     mc_buf_put_u32(buf, cap, pos, hrs);
+    mc_buf_putc(buf, cap, pos, '\n');
+
+    u32 ep = g_spool_server.epoch_id ? g_spool_server.epoch_id : 1u;
+    mc_buf_puts(buf, cap, pos, "spooler_epoch=");
+    mc_buf_put_u32(buf, cap, pos, ep);
     mc_buf_putc(buf, cap, pos, '\n');
 
     for (u32 i = 0u; i < MCSP_ACL_MAX; i++) {

@@ -370,9 +370,13 @@ static u32 lr_tx_common(const u8 *buf, u32 len, u8 cr) {
     u32 guard_ms = tx_to_ms + 100u;
     u32 t_tick   = start_ms;
     u32 t_spi    = start_ms;
-    /* IRQ polling can itself wait on BUSY. Use elapsed time on boards, feed WDT
-     * and service BLE once per ms, and poll DIO11 tightly when available. */
-    for (u32 i = 0u; i < 300000u; i++) {
+    u32 stale_iters = 0u;
+    /* Wait by wall clock, polling DIO11 tightly when available so TX->RX
+     * turnaround happens in microseconds. Wall-clock (now - start_ms) >= guard_ms
+     * bounds real SF5..SF12 frames (up to 240 s); stale_iters only guards against
+     * a completely frozen clock (a fixed 300k loop cap aborts >450 ms frames on
+     * 160 MHz ESP32-C6 when hal_radio_irq skips hal_delay_ms(1)). */
+    for (u32 i = 0u; ; i++) {
         u32 now = millis ? millis() : i;
         u32 do_spi = (!irq_fn || irq_fn() != 0u || !millis || (u32)(now - t_spi) >= 8u);
         if (do_spi) {
@@ -385,8 +389,11 @@ static u32 lr_tx_common(const u8 *buf, u32 len, u8 cr) {
         if (millis) {
             if (now != t_tick) {
                 t_tick = now;
+                stale_iters = 0u;
                 if (wdt) wdt();
                 if (ble) ble(now);
+            } else if (++stale_iters >= 2000000u) {
+                break;
             }
             if (!irq_fn) hal_delay_ms(1u);
         } else {

@@ -642,14 +642,6 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
     g_pkt.rssi = rssi;
     mc_rptr_log_rx(app_rt_serial_log_cb, &g_pkt, raw_len, rssi_dbm);
 
-#if MC_HAS_WIFI
-    if (g_spool_server.enabled != 0u) {
-        u8 cq = 0u;
-        u32 ts = mc_spool_clock_sample(&g_spool_server, &g_node_state, now_ms, &cq);
-        mc_spool_enqueue_rx(&g_spool_server, &g_pkt, ts, cq);
-    }
-#endif
-
     if (mc_txq_cancel_on_rx(&g_txq, &g_node_state, &g_pkt, app_rt_serial_log_cb) == 2u) {
         return;
     }
@@ -657,7 +649,20 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
     mc_mesh_dedup_hash(&g_pkt, rx_hash8);
     u8 orig_plen = g_pkt.path_len;
     u32 route_act = mc_mesh_route_rx(&g_node_state, &g_pkt);
-    if (route_act == ROUTE_DROP) return;
+    if (route_act == ROUTE_DROP) {
+#if MC_HAS_WIFI
+        /* Still archive overheard DIRECT DMs whose next-hop is another repeater
+         * (never duplicate flood echoes or local admin CLI traffic). */
+        if (g_spool_server.enabled != 0u &&
+            (g_pkt.header & MC_PH_ROUTE_MASK) >= MC_ROUTE_DIRECT &&
+            (orig_plen & MC_PATH_HASH_COUNT_MASK) != 0u) {
+            u8 cq = 0u;
+            u32 ts = mc_spool_clock_sample(&g_spool_server, &g_node_state, now_ms, &cq);
+            mc_spool_enqueue_rx(&g_spool_server, &g_pkt, ts, cq);
+        }
+#endif
+        return;
+    }
     u8 fwd_plen = g_pkt.path_len;
     g_pkt.path_len = orig_plen;
 
@@ -683,7 +688,8 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
     /* 3. Over-the-Air Admin Login, CLI, Status/Telemetry/MCRS REQ & Node Discover */
     g_reply_pkt.payload_len = 0u;
     g_ack_pkt.payload_len   = 0u;
-    if (mc_repeater_rx_admin_pkt(&g_node_state, &g_pkt, &g_reply_pkt, &g_ack_pkt) != 0u) {
+    u32 admin_handled = mc_repeater_rx_admin_pkt(&g_node_state, &g_pkt, &g_reply_pkt, &g_ack_pkt);
+    if (admin_handled != 0u) {
         if (g_ack_pkt.payload_len != 0u) {
             u8 aq_flags = (u8)(MC_TXQ_FLAG_CHECK_DUTY | MC_TXQ_FLAG_CHECK_CAD);
             u8 ar = g_ack_pkt.header & MC_PH_ROUTE_MASK;
@@ -722,6 +728,15 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
             if (MC_HAS_WIFI) return;
         }
     }
+#if MC_HAS_WIFI
+    /* Archive chat DMs and channel messages only after admin_handled check
+     * so remote admin CLI commands addressed to this repeater never pollute the spooler. */
+    if (g_spool_server.enabled != 0u && admin_handled == 0u) {
+        u8 cq = 0u;
+        u32 ts = mc_spool_clock_sample(&g_spool_server, &g_node_state, now_ms, &cq);
+        mc_spool_enqueue_rx(&g_spool_server, &g_pkt, ts, cq);
+    }
+#endif
 
     /* 4. Local Room / ACK / Bridge handling */
     if (route_act == ROUTE_LOCAL) {
@@ -794,7 +809,8 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
         mc_txq_poll(&g_txq, &g_node_state, now_ms, g_duty_st, &g_rep_tx_ops);
     }
 #if MC_HAS_WIFI
-    if (g_spool_server.pend_count != 0u) {
+    if (g_spool_server.pend_count != 0u &&
+        ((g_txq.count == 0u && !app_rt_radio_is_rx(now_ms)) || g_spool_server.pend_count >= 12u)) {
         mc_spool_poll_flush(&g_spool_server);
     }
 #endif

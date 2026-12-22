@@ -55,6 +55,22 @@ extern i32  lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
 extern i32 lr2021_idle_rssi(u32 now_ms);
 extern u32 mock_irq_flags;
 extern u32  lr2021_cad(void);
+static u32  s_lr_spin_mode;
+static u32  s_lr_spin_polls;
+static u32  s_lr_spin_sub;
+u32 hal_radio_irq(void) {
+    if (!s_lr_spin_mode) return 1u;
+    s_lr_spin_polls++;
+    if (++s_lr_spin_sub >= 1000u) {
+        s_lr_spin_sub = 0u;
+        mock_millis++;
+    }
+    if (s_lr_spin_polls >= 350000u) {
+        mock_irq_flags = (1u << 19); /* LR_IRQ_TX_DONE */
+        return 1u;
+    }
+    return 0u;
+}
 #else
 extern u32  mock_cmd_count, mock_reset_count, mock_last_fem, mock_next_irq;
 extern u32  mock_rf_freq, mock_reg_rxgain, mock_reg_ocp, mock_tx_len, mock_rx_len;
@@ -627,6 +643,22 @@ int test_main(void) {
     CHECK(elapsed >= tx_budget && elapsed < tx_budget + 11u, "lr2021_tx_elapsed_deadline");
     mock_tx_irq = 1u << 19;
     mock_irq_read_ms = 0u;
+
+    /* Regression: fast 160 MHz DIO11 tight-spin (>300k polls in <guard_ms) must NOT abort long TX! */
+    {
+        u8 long_msg[182];
+        memset(long_msg, 0x5Au, sizeof(long_msg));
+        mock_millis = 1000u;
+        mock_tx_irq = 0u;
+        mock_irq_flags = 0u;
+        s_lr_spin_mode = 1u;
+        s_lr_spin_polls = 0u;
+        s_lr_spin_sub = 0u;
+        CHECK_EQ(lr2021_tx(long_msg, sizeof(long_msg)), 0u, "lr2021_tx_long_spin_ok");
+        CHECK(s_lr_spin_polls >= 350000u, "lr2021_tx_exceeded_300k_polls");
+        s_lr_spin_mode = 0u;
+        mock_tx_irq = 1u << 19;
+    }
 
     mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 24, 90, (1u << 18) | (1u << 6)); /* RX_DONE | HEADER_VALID */
     i8 rx_snr = 0; u8 rx_rssi = 0;

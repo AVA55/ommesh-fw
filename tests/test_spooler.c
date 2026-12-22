@@ -1062,8 +1062,20 @@ static void test_t12_prefs_persistence(void) {
     CHECK_EQ(g_spool_server.enabled, 1u, "t12_reloaded_enabled");
     CHECK_EQ(g_spool_server.public_mode, 0u, "t12_reloaded_mode_acl");
     CHECK_EQ(g_spool_server.ttl_secs, 48u * 3600u, "t12_reloaded_ttl");
+    CHECK_EQ(g_spool_server.epoch_id, 0xC000u, "t12_reloaded_epoch");
     CHECK_EQ(mc_spool_acl_find(&g_spool_server, g_comp.pub_key[0], 0u) < MCSP_ACL_MAX, 1u, "t12_reloaded_acl_comp");
     CHECK_EQ(mc_spool_acl_find(&g_spool_server, g_bob.pub_key[0], 0u) < MCSP_ACL_MAX, 1u, "t12_reloaded_acl_bob");
+
+    /* Mount formatted flash with reloaded epoch, then verify spooler clear bumps epoch & marks prefs dirty */
+    SpoolFlashOps mf_ops = { mf_read, mf_write, mf_erase, &g_mflash };
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &mf_ops, 0u, sizeof(g_mflash.mem), 30u,
+                                   g_spool_server.epoch_id ? g_spool_server.epoch_id : 1u, 1u),
+             1u, "t12_remount_with_epoch");
+    CHECK_EQ(g_spool_server.epoch_id, 0xC000u, "t12_remount_kept_epoch");
+    g_cli_prefs.prefs_dirty = 0u;
+    CHECK_EQ(mc_cli_ext(&g_spooler, (const u8 *)"spooler clear", 13u, resp, sizeof(resp)) > 0u, 1u, "t12_clear_cli");
+    CHECK_EQ(g_spool_server.epoch_id, 0xC001u, "t12_clear_bumps_epoch");
+    CHECK_EQ(g_cli_prefs.prefs_dirty, 1u, "t12_clear_marks_prefs_dirty");
 
     /* Foreign data on flash MUST still force enabled=0 on safe mount */
     SpoolFlashOps fops = { t12_foreign_read, mf_write, mf_erase, &g_mflash };
