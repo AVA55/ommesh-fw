@@ -6,14 +6,18 @@
 /* --- UI Page & Action Constants --- */
 .equ UI_COMP_PAGES,          7
 .equ UI_RPTR_PAGES,          5
+.equ UI_RPTR_MAX_PAGES,      6
+.equ UI_PAGE_RPTR_ARCHIVE,   5
 .equ UI_PAGE_COMP_OTA,       5
 .equ UI_PAGE_COMP_ADV,       6
 .equ UI_PAGE_OTA_STATUS,     7
 .equ UI_PAGE_BLE_PIN,        8
 .equ UI_PAGE_OTA_PROMPT,     9
 .equ UI_PAGE_POWEROFF,       10
+.equ UI_PAGE_CATCHUP,        11
 .equ UI_ACTION_OTA_ACCEPT,   0x81
 .equ UI_ACTION_OTA_REJECT,   0x82
+.equ UI_ACTION_CATCHUP_STOP, 0x83
 .equ UI_HOME_AFTER_MS,       60000
 .equ UI_LONG_PRESS_MS,       1000
 .equ UI_MULTI_CLICK_MS,      280

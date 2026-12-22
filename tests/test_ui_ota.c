@@ -28,7 +28,10 @@ ALIGN4 u8  g_comp_contacts[64 * 152];
 u32 g_comp_contact_cnt;
 u32 g_comp_ui_show_clock;
 i32 g_comp_tz_sec;
+ALIGN4 u8  g_ui_spool_info[24];
+ALIGN4 u8  g_ui_catchup_info[32];
 extern u32 g_ui_msg_seen __attribute__((weak));
+extern u32 mc_ui_format_state(const void *node, u8 *out, u32 cap);
 
 extern u32 mc_ui_btn_event(void *ctx, u32 pressed, u32 now_ms);
 extern u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms);
@@ -77,6 +80,8 @@ static void reset_all(void) {
     g_ui_gps_valid = 0;
     g_ui_gps_sats = 0;
     g_comp_contact_cnt = 0;
+    memset(g_ui_spool_info, 0, sizeof(g_ui_spool_info));
+    memset(g_ui_catchup_info, 0, sizeof(g_ui_catchup_info));
 }
 
 int test_main(void) {
@@ -708,6 +713,101 @@ int test_main(void) {
         CHECK_EQ(mc_ui_ota_page_action(), 2u, "ota_act_ui_ready_is_install");
         CHECK_EQ(ui_ota_chk_info(&top, &left, &right), 2u, "ota_pill_ui_ready_is_install");
         t_pass("ui_ota_page_action_matches_pill");
+    }
+
+    /* 12. Unified Repeater+Spooler dynamic 6th tab (Archive) + needs_format + Companion CatchUp overlay */
+    {
+        u8 stbuf[160];
+        reset_all();
+        ui_set_mode(t_ui, 1); /* MANUAL lit */
+        ui_set_role(t_ui, t_node, MC_ADV_TYPE_REPEATER);
+        strcpy((char *)(t_node + NODE_OFF_NAME), "Omsk-RPT");
+        wr_le16(t_node + NODE_OFF_BATT_MV, 3920u);
+
+        /* 12a. Spooler OFF -> classic 5-page Repeater carousel (4 -> NEXT -> 0) */
+        ui_set_page(t_ui, 0);
+        CHECK(ui_call_render(t_ui, t_node, 1000, t_fb1) != 0, "rptr_home_spool_off");
+        u32 h_home_off = t_fnv1a(t_fb1, 1024);
+        ui_set_page(t_ui, 4);
+        ui_call_btn(t_ui, 1, MC_ADV_TYPE_REPEATER, 1100);
+        CHECK_EQ(ui_get_page(t_ui), 0u, "rptr_spool_off_wraps_at_5");
+
+        /* 12b. Spooler ON -> dynamic 6th tab (Archive at page 5) + Home summary line */
+        g_ui_spool_info[0] = 1u; /* enabled */
+        g_ui_spool_info[1] = 0u; /* needs_format */
+        g_ui_spool_info[2] = 1u; /* public_mode */
+        g_ui_spool_info[3] = 1u; /* timesync_ok */
+        wr_le16(g_ui_spool_info + 4, 38u);  /* dm_cnt */
+        wr_le16(g_ui_spool_info + 6, 214u); /* grp_cnt */
+        wr_le16(g_ui_spool_info + 8, 36u);  /* fill_pct */
+        wr_le16(g_ui_spool_info + 10, 72u); /* ttl_hours */
+        wr_le32(g_ui_spool_info + 12, 4u);  /* epoch_id */
+        wr_le32(g_ui_spool_info + 16, 128u);/* served_cnt */
+
+        ui_set_page(t_ui, 0);
+        CHECK(ui_call_render(t_ui, t_node, 1200, t_fb2) != 0, "rptr_home_spool_on");
+        CHECK(t_fnv1a(t_fb2, 1024) != h_home_off, "rptr_home_adds_archive_row");
+
+        ui_set_page(t_ui, 4);
+        ui_call_btn(t_ui, 1, MC_ADV_TYPE_REPEATER, 1300);
+        CHECK_EQ(ui_get_page(t_ui), UI_PAGE_RPTR_ARCHIVE, "rptr_spool_on_reaches_page_5");
+        u32 slen = mc_ui_format_state(t_node, stbuf, sizeof(stbuf));
+        CHECK(t_strfind((const char *)stbuf, slen, "page=5/6") >= 0, "rptr_state_reports_5_of_6");
+        for (u32 m = 0u; m < 5u; m++) {
+            CHECK(ui_call_surface(t_ui, t_node, 1400, t_surf, m) != 0, "rptr_archive_all_5_surfaces");
+        }
+        CHECK(ui_call_render(t_ui, t_node, 1400, t_fb1) != 0, "rptr_archive_oled");
+        CHECK(t_popcount_buf(t_fb1, 1024) >= 160u, "rptr_archive_oled_pixels");
+        u32 h_arch_live = t_fnv1a(t_fb1, 1024);
+
+        /* Wrap from page 5 -> 0 */
+        ui_call_btn(t_ui, 1, MC_ADV_TYPE_REPEATER, 1500);
+        CHECK_EQ(ui_get_page(t_ui), 0u, "rptr_spool_on_wraps_at_6");
+
+        /* 12c. needs_format -> still exposes page 5 with format warning + hold action 6 */
+        g_ui_spool_info[0] = 0u;
+        g_ui_spool_info[1] = 1u; /* needs_format */
+        ui_set_page(t_ui, UI_PAGE_RPTR_ARCHIVE);
+        CHECK_EQ(ui_call_btn(t_ui, 3, MC_ADV_TYPE_REPEATER, 1600), 6u, "rptr_needs_fmt_hold_act_6");
+        CHECK(ui_call_render(t_ui, t_node, 1700, t_fb2) != 0, "rptr_needs_fmt_oled");
+        CHECK(t_fnv1a(t_fb2, 1024) != h_arch_live, "rptr_needs_fmt_differs_from_live");
+        for (u32 m = 0u; m < 5u; m++) {
+            CHECK(ui_call_surface(t_ui, t_node, 1700, t_surf, m) != 0, "rptr_needs_fmt_all_5_surfaces");
+        }
+
+        /* 12d. Companion CatchUp overlay (UI_PAGE_CATCHUP) + monotonic progress + press=Stop */
+        reset_all();
+        ui_set_mode(t_ui, 1); /* MANUAL lit */
+        ui_set_role(t_ui, t_node, MC_ADV_TYPE_CHAT);
+        wr_le16(t_node + NODE_OFF_BATT_MV, 4050u);
+        g_ui_catchup_info[0] = 1u; /* active */
+        g_ui_catchup_info[2] = 1u; /* history_gap */
+        wr_le16(g_ui_catchup_info + 4, 4u);  /* page_seq */
+        wr_le16(g_ui_catchup_info + 6, 4u);  /* rx_items */
+        wr_le16(g_ui_catchup_info + 8, 26u); /* snap_rem */
+        wr_le16(g_ui_catchup_info + 10, 30u);/* snap_total */
+        strcpy((char *)(g_ui_catchup_info + 12), "Omsk-RPT");
+
+        CHECK(ui_call_render(t_ui, t_node, 2000, t_fb1) != 0, "catchup_oled_4_of_30");
+        u32 cp0 = t_popcount_buf(t_fb1, 1024);
+        slen = mc_ui_format_state(t_node, stbuf, sizeof(stbuf));
+        CHECK(t_strfind((const char *)stbuf, slen, "page=CATCHUP") >= 0, "catchup_state_reports_catchup");
+
+        wr_le16(g_ui_catchup_info + 6, 26u);
+        wr_le16(g_ui_catchup_info + 8, 4u);
+        CHECK(ui_call_render(t_ui, t_node, 2100, t_fb2) != 0, "catchup_oled_26_of_30");
+        CHECK(t_popcount_buf(t_fb2, 1024) > cp0, "catchup_progress_bar_grows");
+        for (u32 m = 0u; m < 5u; m++) {
+            CHECK(ui_call_surface(t_ui, t_node, 2200, t_surf, m) != 0, "catchup_all_5_surfaces");
+        }
+        /* OFF mode stays dark even while catchup runs */
+        ui_set_mode(t_ui, 2);
+        CHECK_EQ(ui_call_render(t_ui, t_node, 2300, t_fb1), 0u, "catchup_respects_mode_off");
+        /* Button press stops catchup */
+        ui_set_mode(t_ui, 1);
+        CHECK_EQ(ui_call_btn(t_ui, 1, MC_ADV_TYPE_CHAT, 2400), UI_ACTION_CATCHUP_STOP, "catchup_btn_stop_ret");
+        CHECK_EQ(g_ui_catchup_info[0], 0u, "catchup_btn_stop_clears_active");
+        t_pass("ui_rptr_spooler_tab_and_comp_catchup_overlay");
     }
 
     t_puts("=== ALL UI + OTA TESTS PASSED ===\n");

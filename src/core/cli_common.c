@@ -104,13 +104,14 @@ const char *mc_cli_screen_home_name(u8 page, u32 is_comp) {
         case 2u: return "stats";
         case 3u: return "radio";
         case 4u: return "power";
+        case 5u: return "archive";
         default: return "home";
     }
 }
 
 bool mc_cli_parse_screen_home(const u8 *s, u32 len, u32 is_comp, u8 *out_page) {
     if (!s || len == 0u || !out_page) return false;
-    u32 max_p = is_comp ? 6u : 4u;
+    u32 max_p = is_comp ? 6u : 5u;
     u32 v = 0u;
     if (mc_cli_parse_u32(s, len, &v)) {
         if (v > max_p) return false;
@@ -130,6 +131,7 @@ bool mc_cli_parse_screen_home(const u8 *s, u32 len, u32 is_comp, u8 *out_page) {
         if (mc_str_eq(s, len, "stats"))  { *out_page = 2u; return true; }
         if (mc_str_eq(s, len, "radio"))  { *out_page = 3u; return true; }
         if (mc_str_eq(s, len, "power") || mc_str_eq(s, len, "sys")) { *out_page = 4u; return true; }
+        if (mc_str_eq(s, len, "archive") || mc_str_eq(s, len, "spooler")) { *out_page = 5u; return true; }
     }
     return false;
 }

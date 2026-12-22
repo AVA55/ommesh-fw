@@ -54,8 +54,11 @@ SCEN_COMP_OTA_RX = 2
 SCEN_RPTR_LIVE   = 3
 SCEN_OTA_PROMPT  = 4
 SCEN_OTA_VERIFY  = 5
-SCEN_OTA_READY   = 6
-SCEN_OTA_ERROR   = 7
+SCEN_OTA_READY           = 6
+SCEN_OTA_ERROR           = 7
+SCEN_RPTR_SPOOL_LIVE     = 8
+SCEN_RPTR_SPOOL_NF       = 9
+SCEN_COMP_CATCHUP        = 10
 
 # 8 Companion screens + 7 Repeater screens = 15 screens per display sheet
 # (2x4 + 2x4 on 4-col sheets; 3x5 = 15 full cells on 5-col 200x200 sheet)
@@ -86,7 +89,14 @@ EXTRA_OTA_SCREENS = [
     ("ota_error",        SCEN_OTA_ERROR,   1, 0, "Ошибка OTA (#3)"),
 ]
 
-ALL_SCREENS = COMP_SCREENS + RPTR_SCREENS + EXTRA_OTA_SCREENS
+SPOOLER_SCREENS = [
+    ("rptr_spool_home",  SCEN_RPTR_SPOOL_LIVE, 2, 0, "Репитер · Дом (+Архив)"),
+    ("rptr_spool_arch",  SCEN_RPTR_SPOOL_LIVE, 2, 5, "Архив (6-я вкладка)"),
+    ("rptr_spool_nf",    SCEN_RPTR_SPOOL_NF,   2, 5, "Архив (разметка Flash)"),
+    ("comp_catchup",     SCEN_COMP_CATCHUP,    1, 0, "Компаньон · Догонка"),
+]
+
+ALL_SCREENS = COMP_SCREENS + RPTR_SCREENS + EXTRA_OTA_SCREENS + SPOOLER_SCREENS
 
 # ---------------------------------------------------------------------------
 # Contiguous `.bss` RAM State Block (exact struct offsets from meshcore_consts.inc)
@@ -120,8 +130,10 @@ RAM_OFF_SHOW_CLK      = 3288    # u32 (u8 at +0) g_comp_ui_show_clock
 RAM_OFF_TZ_SEC        = 3292    # i32 g_comp_tz_sec
 RAM_OFF_CONTACT_CNT   = 3296    # u32 g_comp_contact_cnt
 RAM_OFF_CONTACTS      = 3300    # 8 * 152B = 1216B g_comp_contacts
-RAM_OFF_MSG_SEEN      = 4516    # u32 g_ui_msg_seen (+ 4B pad = 4524 -> align 8 = 4528B)
-RAM_STATE_SIZE        = 4528
+RAM_OFF_MSG_SEEN      = 4516    # u32 g_ui_msg_seen (+ 8B pad -> 4528)
+RAM_OFF_SPOOL_INFO    = 4528    # 24B UiSpoolInfo g_ui_spool_info
+RAM_OFF_CATCHUP_INFO  = 4552    # 32B UiCatchupInfo g_ui_catchup_info
+RAM_STATE_SIZE        = 4584
 
 
 def _put_cstr(buf: bytearray, off: int, max_len: int, text: str) -> None:
@@ -250,7 +262,30 @@ def build_scenarios() -> list[bytes]:
     struct.pack_into("<I", s7, RAM_OFF_OTA_ERR, 3)
     struct.pack_into("<II", s7, RAM_OFF_OTA_DONE, 27648, 49152)
 
-    return [bytes(x) for x in (s0, s1, s2, s3, s4, s5, s6, s7)]
+    # 8: Unified Repeater + Spooler active (6th tab Archive + Home line)
+    s8 = base_rptr()
+    struct.pack_into("<BBBBHHHHIIHH", s8, RAM_OFF_SPOOL_INFO,
+                     1, 0, 1, 1,   # enabled=1, needs_format=0, public=1, timesync_ok=1
+                     38, 214, 36, 72,  # dm=38, grp=214, fill=36%, ttl=72h
+                     4, 128,       # epoch=4, served=128
+                     12, 42)       # dm_pct=12, grp_pct=42
+
+    # 9: Repeater Spooler unformatted partition (needs_format=1)
+    s9 = base_rptr()
+    struct.pack_into("<BBBBHHHHIIHH", s9, RAM_OFF_SPOOL_INFO,
+                     0, 1, 1, 1,   # enabled=0, needs_format=1
+                     0, 0, 0, 72,
+                     1, 0,
+                     0, 0)
+
+    # 10: Companion active Catch-Up overlay (UI_PAGE_CATCHUP)
+    s10 = bytearray(s1)
+    struct.pack_into("<BBBBHHHH", s10, RAM_OFF_CATCHUP_INFO,
+                     1, 0, 0, 0,   # active=1, paused=0, gap=0
+                     4, 12, 18, 30) # page_seq=4, rx_items=12, snap_rem=18, snap_total=30
+    _put_cstr(s10, RAM_OFF_CATCHUP_INFO + 12, 20, "Omsk-RPT")
+
+    return [bytes(x) for x in (s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10)]
 
 
 RAM_BSS_DECLARATIONS = """
@@ -286,6 +321,8 @@ RAM_BSS_DECLARATIONS = """
     .global g_comp_contact_cnt
     .global g_comp_contacts
     .global g_ui_msg_seen
+    .global g_ui_spool_info
+    .global g_ui_catchup_info
 h_ram_state:
 h_node:               .space 2048
 g_ui_msg_count:       .space 4
@@ -316,6 +353,8 @@ g_comp_tz_sec:        .space 4
 g_comp_contact_cnt:   .space 4
 g_comp_contacts:      .space 1216
 g_ui_msg_seen:        .space 12
+g_ui_spool_info:      .space 24
+g_ui_catchup_info:    .space 32
 h_ui:                 .space 64
 h_fb:                 .space 65536
 """
@@ -377,32 +416,38 @@ _start:
     cmp     r8, r9
     bhs     .Ljob_done
 
-    /* Copy 4528B scenario snapshot into writable .bss h_ram_state */
+    /* Copy 4584B scenario snapshot into writable .bss h_ram_state */
     ldrb    r0, [r8, #1]
-    movw    r1, #4528
+    movw    r1, #4584
     mul     r0, r0, r1
     ldr     r2, =h_scenarios
     add     r2, r2, r0
     ldr     r3, =h_ram_state
-    movw    r4, #(4528 / 4)
+    movw    r4, #(4584 / 4)
 1:  ldr     r0, [r2], #4
     str     r0, [r3], #4
     subs    r4, r4, #1
     bne     1b
 
-    /* Configure ARM UiState */
+    /* Configure canonical McUiState (40B: last_press=+16, mode=+24, page=+25, role=+27, unread=+33) */
     ldr     r6, =h_ui
     movs    r0, #0
-    str     r0, [r6, #16]
+    movs    r4, #10
+    mov     r3, r6
+2:  str     r0, [r3], #4
+    subs    r4, r4, #1
+    bne     2b
+    movw    r0, #1000
+    str     r0, [r6, #16]           /* last_press */
     movs    r0, #1
-    strb    r0, [r6, #0]            /* UI_MODE_MANUAL */
+    strb    r0, [r6, #24]           /* UI_MODE_MANUAL */
     ldrb    r0, [r8, #3]
-    strb    r0, [r6, #1]            /* page_idx */
+    strb    r0, [r6, #25]           /* page_idx */
+    ldrb    r0, [r8, #2]
+    strb    r0, [r6, #27]           /* role */
     ldr     r1, =g_ui_msg_count
     ldr     r0, [r1]
-    strb    r0, [r6, #3]            /* UI_OFF_UNREAD = g_ui_msg_count */
-    movw    r0, #1000
-    str     r0, [r6, #12]           /* UI_OFF_LAST_PRESS */
+    strb    r0, [r6, #33]           /* unread */
 
     ldrb    r0, [r8, #0]            /* mode_id */
     str     r0, [sp, #0]
@@ -436,12 +481,12 @@ _start:
     bgeu    s0, s1, .Ljob_done
 
     lbu     t0, 1(s0)
-    li      t1, 4528
+    li      t1, 4584
     mul     t0, t0, t1
     la      t2, h_scenarios
     add     t2, t2, t0
     la      t3, h_ram_state
-    li      t4, (4528 / 4)
+    li      t4, (4584 / 4)
 1:  lw      t5, 0(t2)
     sw      t5, 0(t3)
     addi    t2, t2, 4
@@ -450,13 +495,18 @@ _start:
     bnez    t4, 1b
 
     la      s2, h_ui
-    sw      zero, 24(s2)
-    sw      zero, 28(s2)
-    li      t0, 1; sb t0, 20(s2)    /* MANUAL */
-    lbu     t0, 3(s0); sb t0, 21(s2)/* page_idx */
-    lbu     t0, 2(s0); sb t0, 23(s2)/* role */
+    mv      t3, s2
+    li      t4, 10
+4:  sw      zero, 0(t3)
+    addi    t3, t3, 4
+    addi    t4, t4, -1
+    bnez    t4, 4b
+    li      t0, 1000; sw t0, 16(s2) /* last_press */
+    li      t0, 1; sb t0, 24(s2)    /* UI_MODE_MANUAL */
+    lbu     t0, 3(s0); sb t0, 25(s2)/* page_idx */
+    lbu     t0, 2(s0); sb t0, 27(s2)/* role */
     la      t1, g_ui_msg_count
-    lw      t0, 0(t1); sb t0, 29(s2)/* UI_UNREAD = g_ui_msg_count */
+    lw      t0, 0(t1); sb t0, 33(s2)/* unread */
 
     mv      a0, s2
     la      a1, h_node
@@ -536,12 +586,12 @@ run_preview:
     bgeu    a2, a3, .Ljob_done
 
     l8ui    a8, a2, 1
-    movi    a9, 4528
+    movi    a9, 4584
     mull    a8, a8, a9
     movi    a10, h_scenarios
     add     a10, a10, a8
     movi    a11, h_ram_state
-    movi    a12, (4528 / 4)
+    movi    a12, (4584 / 4)
 1:  l32i    a13, a10, 0
     s32i    a13, a11, 0
     addi    a10, a10, 4
@@ -550,20 +600,24 @@ run_preview:
     bnez    a12, 1b
 
     movi    a4, h_ui
+    mov     a11, a4
+    movi    a12, 10
     movi    a8, 0
-    s32i    a8, a4, 24              /* manual_off = 0 */
-    s32i    a8, a4, 36              /* alert/unread/manoff = 0 */
+2:  s32i    a8, a11, 0
+    addi    a11, a11, 4
+    addi    a12, a12, -1
+    bnez    a12, 2b
+    movi    a8, 1000
+    s32i    a8, a4, 16              /* last_press */
+    movi    a8, 1
+    s8i     a8, a4, 24              /* UI_MODE_MANUAL */
+    l8ui    a8, a2, 3
+    s8i     a8, a4, 25              /* page_idx */
+    l8ui    a8, a2, 2
+    s8i     a8, a4, 27              /* role */
     movi    a9, g_ui_msg_count
     l32i    a8, a9, 0
-    s8i     a8, a4, 37              /* UI_OFF_UNREAD_B = g_ui_msg_count */
-    movi    a8, 1
-    s32i    a8, a4, 20              /* mode = MANUAL */
-    movi    a8, 1000
-    s32i    a8, a4, 8               /* last_press_ms */
-    l8ui    a8, a2, 3
-    s32i    a8, a4, 12              /* page_idx */
-    l8ui    a8, a2, 2
-    s32i    a8, a4, 32              /* role */
+    s8i     a8, a4, 33              /* unread */
 
     mov     a10, a4
     movi    a11, h_node
@@ -1117,19 +1171,75 @@ def build_cross_isa_sheet(
     return sheet
 
 
+def build_spooler_sheet(
+    rendered: dict[tuple[str, str], Image.Image],
+) -> Image.Image:
+    """5-display QEMU pixel-exact showcase of Unified Repeater+Spooler & Companion Catch-Up."""
+    W = 2240
+    cols4 = [
+        ("rptr_spool_home", "1. Репитер · Дом (+строка Архив)"),
+        ("rptr_spool_arch", "2. 6-я вкладка «Архив» (активный)"),
+        ("rptr_spool_nf",   "3. «Архив» (нужна разметка Flash)"),
+        ("comp_catchup",    "4. Компаньон · Догонка (UI_PAGE_CATCHUP)"),
+    ]
+    rows5 = [
+        ("oled_128x64", "OLED 128×64 SSD1306  (3× = 384×192)", 128, 64, 3, (0, 229, 255)),
+        ("tft_160x80",  "IPS TFT 160×80 RGB565 · Heltec T096  (3× = 480×240)", 160, 80, 3, (0, 230, 118)),
+        ("tft_240x135", "IPS TFT 240×135 RGB565 · Heltec T114  (2× = 480×270)", 240, 135, 2, (255, 179, 0)),
+        ("epd_250x122", "Wide E-Paper 250×122 · Wireless Paper / MeshPocket  (2× = 500×244)", 250, 122, 2, (170, 196, 255)),
+        ("epd_200x200", "Square E-Paper 200×200 · LilyGO T-Echo  (2× = 400×400)", 200, 200, 2, (232, 233, 224)),
+    ]
+    sheet = Image.new("RGB", (W, 1770), (11, 15, 23))
+    draw_header_banner(
+        sheet,
+        "ommesh-fw  ·  Репитер + Спулер и догонка Компаньона",
+        "Все 5 дисплеев · Реальный рендер src/proto/ui_engine.c · 100% ARM = RV32 = Xtensa",
+    )
+    draw = ImageDraw.Draw(sheet)
+    f_row = load_ui_font(19, bold=True)
+    f_lbl = load_ui_font(15, bold=False)
+
+    margin_x = 36
+    cur_y = 92
+    for m_slug, r_title, w, h, sc, acc_col in rows5:
+        draw.rounded_rectangle([margin_x, cur_y, margin_x + 12, cur_y + 22], radius=3, fill=acc_col)
+        draw.text((margin_x + 22, cur_y - 1), r_title, font=f_row, fill=(230, 238, 248))
+        cur_y += 30
+        sw, sh = w * sc, h * sc
+        col_step = (W - margin_x * 2 - (sw + 4)) // 3
+        bezel_col = (68, 90, 124) if "epd" not in m_slug else (112, 120, 124)
+        for c_i, (scr_slug, c_lbl) in enumerate(cols4):
+            cx = margin_x + c_i * col_step
+            im = rendered[(m_slug, scr_slug)].resize((sw, sh), Image.Resampling.NEAREST)
+            framed = frame_bezel(im, border_col=bezel_col, pad=2)
+            sheet.paste(framed, (cx, cur_y))
+            draw.text((cx + framed.width // 2, cur_y + framed.height + 5), c_lbl, font=f_lbl, fill=(170, 188, 216), anchor="ma")
+        cur_y += sh + 36
+    return sheet
+
+
 def main():
     ap = argparse.ArgumentParser(description="Render pixel-exact ommesh-fw UI previews via QEMU (ARM/RV32/Xtensa)")
     ap.add_argument("--brain-dir", type=Path, default=None, help="Optional brain artifact directory to copy showcase PNGs")
+    ap.add_argument("--spooler-only", type=Path, default=None, help="Verify parity and write only the 5-display Spooler sheet to this path")
     args = ap.parse_args()
 
-    DOCS_IMG_DIR.mkdir(parents=True, exist_ok=True)
     rendered_arm, rendered_rv32, rendered_xt = render_all_and_verify_parity()
 
+    if args.spooler_only is not None:
+        args.spooler_only.parent.mkdir(parents=True, exist_ok=True)
+        img = build_spooler_sheet(rendered_arm)
+        img.save(args.spooler_only)
+        print(f"  -> {args.spooler_only} ({img.width}x{img.height})")
+        return
+
+    DOCS_IMG_DIR.mkdir(parents=True, exist_ok=True)
     outputs: list[tuple[str, Image.Image]] = []
     for m in MODES:
         outputs.append((f"ui_{m['slug']}.png", build_class_sheet(m, rendered_arm)))
 
     outputs.append(("ui_ota_and_messages.png", build_ota_and_messages_sheet(rendered_arm)))
+    outputs.append(("ui_spooler.png", build_spooler_sheet(rendered_arm)))
     outputs.append(("ui_evolution_oled.png", build_evolution_collage_oled(rendered_arm)))
     outputs.append(("ui_evolution_tft.png", build_evolution_collage_tft(rendered_arm)))
     outputs.append(("ui_cross_isa_oled.png", build_cross_isa_sheet(rendered_arm, rendered_rv32, rendered_xt)))

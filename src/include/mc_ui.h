@@ -87,7 +87,44 @@ extern const u8 k_ui_font_ascii_5x7[95 * 5];
 extern const u8 k_ui_font_cyr_5x7[33 * 5];
 extern const u8 k_ui_font_cyr_lo_5x7[33 * 5];
 extern const char * const k_ui_comp_titles[UI_COMP_PAGES];
-extern const char * const k_ui_rptr_titles[UI_RPTR_PAGES];
+extern const char * const k_ui_rptr_titles[UI_RPTR_MAX_PAGES];
+
+/* Read-only Spooler / Catch-Up UI snapshots (decouples ui_engine from spooler.c) */
+typedef struct {
+    u8  enabled;      /* +0:  1 = active Spooler */
+    u8  needs_format; /* +1:  1 = unformatted flash partition warning */
+    u8  public_mode;  /* +2:  1 = open (public), 0 = acl */
+    u8  timesync_ok;  /* +3:  1 = trusted clock (clock_qual >= 2) */
+    u16 dm_cnt;       /* +4:  live DM records */
+    u16 grp_cnt;      /* +6:  live GRP records */
+    u16 fill_pct;     /* +8:  0..100 flash usage percent */
+    u16 ttl_hours;    /* +10: TTL in hours */
+    u32 epoch_id;     /* +12: active epoch */
+    u32 served_cnt;   /* +16: total served records */
+    u16 dm_pct;       /* +20: DM zone fill percent 0..100 */
+    u16 grp_pct;      /* +22: GRP zone fill percent 0..100 */
+} UiSpoolInfo;
+_Static_assert(sizeof(UiSpoolInfo) == 24u, "UiSpoolInfo size");
+
+typedef struct {
+    u8  active;         /* +0:  1 = catch-up active (UI_PAGE_CATCHUP) */
+    u8  paused_queue;   /* +1:  1 = paused on msgq reserve */
+    u8  history_gap;    /* +2:  1 = HISTORY_GAP observed */
+    u8  _pad;           /* +3 */
+    u16 page_seq;       /* +4:  current/completed page number */
+    u16 rx_items;       /* +6:  accepted messages in current session */
+    u16 snap_rem;       /* +8:  remaining items reported by server */
+    u16 snap_total;     /* +10: total estimate (rx_items + snap_rem) */
+    char peer_name[20]; /* +12: peer display name or "#XXXX" */
+} UiCatchupInfo;
+_Static_assert(sizeof(UiCatchupInfo) == 32u, "UiCatchupInfo size");
+
+/* Weak Spooler UI hooks (implemented in spooler.c; test/preview harnesses may use globals) */
+__attribute__((weak)) extern UiSpoolInfo   g_ui_spool_info;
+__attribute__((weak)) extern UiCatchupInfo g_ui_catchup_info;
+__attribute__((weak)) u32  mc_spool_ui_get_server_info(const NodeState *node, UiSpoolInfo *out);
+__attribute__((weak)) u32  mc_spool_ui_get_catchup_info(const NodeState *node, UiCatchupInfo *out);
+__attribute__((weak)) void mc_spool_ui_stop_catchup(void);
 
 /* Weak runtime UI globals (provided by app/companion/tests) */
 __attribute__((weak)) extern u32 g_ui_msg_count;

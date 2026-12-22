@@ -997,6 +997,7 @@ char *ui_fmt_ota_right(char *p, u32 ota_state, u32 done, u32 total) {
 
 const char *ui_resolve_title(const NodeState *node, u32 is_comp, u32 page_idx) {
     if (page_idx == UI_PAGE_POWEROFF)   return "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5";
+    if (page_idx == UI_PAGE_CATCHUP)    return "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2";
     if (page_idx == UI_PAGE_OTA_PROMPT) return "\xD0\x97\xD0\xB0\xD0\xBF\xD1\x80\xD0\xBE\xD1\x81 OTA";
     if (page_idx == UI_PAGE_BLE_PIN)    return "Bluetooth \xC2\xB7 PIN";
     if (page_idx == UI_PAGE_OTA_STATUS) return "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
@@ -1008,8 +1009,8 @@ const char *ui_resolve_title(const NodeState *node, u32 is_comp, u32 page_idx) {
     }
 #endif
 #if !defined(ROLE_COMPANION)
-    return (page_idx < UI_RPTR_PAGES) ? k_ui_rptr_titles[page_idx]
-                                      : "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
+    return (page_idx < UI_RPTR_MAX_PAGES) ? k_ui_rptr_titles[page_idx]
+                                          : "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
 #else
     return "\xD0\x9E\xD0\xB1\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\x9F\xD0\x9E";
 #endif

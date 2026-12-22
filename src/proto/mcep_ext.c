@@ -28,6 +28,8 @@ __attribute__((weak)) void mc_companion_apply_flood_scope(Packet *pkt);
 __attribute__((weak)) void mc_stats_note_err_event(void);
 __attribute__((weak)) void mc_packet_hash(const Packet *pkt, u8 *out8);
 __attribute__((weak)) u32  mc_seen_check_add(SeenTable *tbl, const u8 *hash8);
+__attribute__((weak)) u32  mc_spool_mcep_server_active(void);
+__attribute__((weak)) u32  mc_spool_mcep_client_ready(void);
 #if MC_HAS_DISPLAY
 __attribute__((weak)) u32  mc_ui_handle_screen_bin(const NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 #endif
@@ -261,6 +263,12 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
         n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_PEER_DATA, 1u);
 #ifndef ROLE_REPEATER
         n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_TX_QUEUE, 1u);
+        {
+            u32 (*sc_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_spool_mcep_client_ready);
+            if (sc_fn && sc_fn() != 0u) {
+                n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SPOOLER_CLIENT, 1u);
+            }
+        }
 #endif
 #ifdef MC_ALERT_FEATURE
         u8 alert_wb = mc_alert_wire_board();
@@ -294,6 +302,12 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
             n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_MQTT, 1u);
         }
         n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ACL_PAGES, 1u);
+        {
+            u32 (*sp_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_spool_mcep_server_active);
+            if (sp_fn && sp_fn() != 0u) {
+                n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SPOOLER, 1u);
+            }
+        }
     }
     return n;
 }

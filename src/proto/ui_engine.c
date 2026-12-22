@@ -99,10 +99,58 @@ static inline void ui_set_last_press(void *u, u32 v) { ((McUiState *)u)->last_pr
 static inline u8   ui_get_manoff(const void *u) { return ((const McUiState *)u)->manual_off; }
 static inline void ui_set_manoff(void *u, u8 v) { ((McUiState *)u)->manual_off = v; }
 static inline u8   ui_get_alert(const void *u) { return ((const McUiState *)u)->alert_code; }
-static inline u8   ui_get_home(const void *u) {
+static u32 ui_get_spool_info(const NodeState *node, UiSpoolInfo *out) {
+    if (!out) return 0u;
+    memset(out, 0, sizeof(*out));
+    u32 (*fn)(const NodeState *, UiSpoolInfo *) =
+        (u32 (*)(const NodeState *, UiSpoolInfo *))mc_weak_ptr((void *)mc_spool_ui_get_server_info);
+    if (fn) return fn(node, out);
+    const UiSpoolInfo *gp = (const UiSpoolInfo *)mc_weak_ptr((void *)&g_ui_spool_info);
+    if (gp) {
+        *out = *gp;
+        return (out->enabled != 0u || out->needs_format != 0u) ? 1u : 0u;
+    }
+    return 0u;
+}
+
+static u32 ui_get_catchup_info(const NodeState *node, UiCatchupInfo *out) {
+    if (!out) return 0u;
+    memset(out, 0, sizeof(*out));
+    u32 (*fn)(const NodeState *, UiCatchupInfo *) =
+        (u32 (*)(const NodeState *, UiCatchupInfo *))mc_weak_ptr((void *)mc_spool_ui_get_catchup_info);
+    if (fn) return fn(node, out);
+    const UiCatchupInfo *gp = (const UiCatchupInfo *)mc_weak_ptr((void *)&g_ui_catchup_info);
+    if (gp && gp->active != 0u) {
+        *out = *gp;
+        return 1u;
+    }
+    return 0u;
+}
+
+static void ui_stop_catchup_action(void) {
+    void (*fn)(void) = (void (*)(void))mc_weak_ptr((void *)mc_spool_ui_stop_catchup);
+    if (fn) fn();
+    UiCatchupInfo *gp = (UiCatchupInfo *)mc_weak_ptr((void *)&g_ui_catchup_info);
+    if (gp) gp->active = 0u;
+}
+
+static u32 ui_rptr_spool_tab_visible(const NodeState *node) {
+    UiSpoolInfo si;
+    return ui_get_spool_info(node, &si);
+}
+
+static u32 ui_effective_page_count(const McUiState *s, const NodeState *node, u32 is_comp) {
+    if (is_comp) {
+        return (s && s->page_count) ? (u32)s->page_count : (u32)UI_COMP_PAGES;
+    }
+    if (ui_rptr_spool_tab_visible(node)) return (u32)UI_RPTR_MAX_PAGES;
+    return (s && s->page_count) ? (u32)s->page_count : (u32)UI_RPTR_PAGES;
+}
+
+static inline u8 ui_get_home(const void *u) {
     const McUiState *s = (const McUiState *)u;
-    u32 pcnt = s->page_count ? (u32)s->page_count
-                             : ((s->role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES);
+    u32 is_comp = (s->role == MC_ADV_TYPE_CHAT) ? 1u : 0u;
+    u32 pcnt = ui_effective_page_count(s, g_ui_last_node, is_comp);
     return (s->home_page < pcnt) ? s->home_page : 0u;
 }
 
@@ -130,8 +178,9 @@ void mc_ui_apply_screen_prefs(McUiState *ui, u16 timeout_s, u8 home_page, u32 no
     u32 ms = (timeout_s >= 5u && timeout_s <= 300u) ? ((u32)timeout_s * 1000u) : UI_DEFAULT_TIMEOUT_MS;
     u32 timeout_changed = (ms != ui_get_timeout(ui));
     ui->timeout_ms = ms;
-    u32 pcnt = ui->page_count ? (u32)ui->page_count
-                              : ((ui->role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES);
+    u32 pcnt = (ui->role == MC_ADV_TYPE_CHAT)
+        ? (ui->page_count ? (u32)ui->page_count : (u32)UI_COMP_PAGES)
+        : (u32)UI_RPTR_MAX_PAGES;
     u8 hp = (home_page < pcnt) ? home_page : 0u;
     if (ui->home_page != hp) {
         ui->home_page = hp;
@@ -247,8 +296,21 @@ u32 mc_ui_on_button(void *ui, u32 intent, u32 role, u32 now_ms) {
         return 0;
     }
 
-    u32 pcnt = ((const McUiState *)ui)->page_count;
-    if (pcnt == 0u) pcnt = (role == MC_ADV_TYPE_CHAT) ? UI_COMP_PAGES : UI_RPTR_PAGES;
+#if !defined(ROLE_REPEATER)
+    if (role == MC_ADV_TYPE_CHAT) {
+        UiCatchupInfo ci;
+        if (ui_get_catchup_info(g_ui_last_node, &ci) != 0u) {
+            ui_set_last_press(ui, now_ms);
+            ui_set_lit(ui, ui_arm_deadline(now_ms, timeout));
+            ui_set_waking(ui, 0);
+            ui_stop_catchup_action();
+            return UI_ACTION_CATCHUP_STOP;
+        }
+    }
+#endif
+
+    u32 pcnt = ui_effective_page_count((const McUiState *)ui, g_ui_last_node,
+                                       (role == MC_ADV_TYPE_CHAT) ? 1u : 0u);
     u8 mode = ui_get_mode(ui);
     if (mode == UI_MODE_OFF) return 0;
     ui_set_last_press(ui, now_ms);
@@ -438,6 +500,71 @@ static void ui_draw_msg_meta(CvCtx *ctx, const NodeState *node,
 }
 #endif /* !ROLE_REPEATER */
 
+#if !defined(ROLE_COMPANION)
+static void ui_fmt_spool_home_val(char *dst, const UiSpoolInfo *si) {
+    if (si->needs_format) {
+        ui_fmt_cstr(dst, "\xD0\xA0\xD0\xB0\xD0\xB7\xD0\xBC\xD0\xB5\xD1\x82\xD0\xBA\xD0\xB0!");
+        return;
+    }
+    char *p = ui_fmt_cstr(dst, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 (" : "ACL (");
+    p = ui_fmt_u32(p, (u32)si->dm_cnt + (u32)si->grp_cnt);
+    ui_fmt_chr(p, ')');
+}
+#endif
+
+static void ui_catchup_progress(const UiCatchupInfo *ci, u32 *done_out, u32 *total_out) {
+    u32 done = ci->rx_items;
+    u32 total = ci->snap_total;
+    if (total < done + (u32)ci->snap_rem) total = done + (u32)ci->snap_rem;
+    if (total == 0u) {
+        total = 8u;
+        done  = ((u32)ci->page_seq & 7u) + 1u;
+    }
+    *done_out  = done;
+    *total_out = total;
+}
+
+static void ui_fmt_catchup_lines(const UiCatchupInfo *ci,
+                                 const char **st_out, char *pg_buf,
+                                 char *cnt_buf, const char **peer_out) {
+    *st_out = ci->paused_queue
+        ? "\xD0\x9F\xD0\xB0\xD1\x83\xD0\xB7\xD0\xB0 \xD0\xBE\xD1\x87\xD0\xB5\xD1\x80\xD0\xB5\xD0\xB4\xD0\xB8"
+        : "\xD0\x97\xD0\xB0\xD0\xB3\xD1\x80\xD1\x83\xD0\xB7\xD0\xBA\xD0\xB0...";
+    char *p = ui_fmt_cstr(pg_buf, "\xD1\x81\xD1\x82\xD1\x80. ");
+    ui_fmt_u32(p, ci->page_seq ? (u32)ci->page_seq : 1u);
+
+    p = ui_fmt_chr(cnt_buf, '+');
+    p = ui_fmt_u32(p, (u32)ci->rx_items);
+    p = ui_fmt_cstr(p, " \xD1\x81\xD0\xBE\xD0\xBE\xD0\xB1\xD1\x89.");
+    if (ci->history_gap) ui_fmt_cstr(p, " !");
+
+    *peer_out = (ci->peer_name[0] != '\0') ? ci->peer_name
+                                           : "\xD0\xA1\xD0\xBF\xD1\x83\xD0\xBB\xD0\xB5\xD1\x80";
+}
+
+#if !defined(ROLE_COMPANION)
+static void draw_oled_rptr_archive(CvCtx *ctx, const UiSpoolInfo *si) {
+    char b1[48], b2[48];
+    if (si->needs_format) {
+        ui_cv_text_fg(ctx, 1, 15, "\xD0\x9F\xD0\xB0\xD0\xBC\xD1\x8F\xD1\x82\xD1\x8C \xD0\xBD\xD0\xB5 \xD1\x80\xD0\xB0\xD0\xB7\xD0\xBC\xD0\xB5\xD1\x87\xD0\xB5\xD0\xBD\xD0\xB0");
+        ui_cv_text_fg(ctx, 1, 29, "spooler format");
+        ui_cv_hold_pill(ctx, 0, 48, 13, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
+        return;
+    }
+    char *p = ui_fmt_cstr(b1, "DM: "); ui_fmt_u32(p, si->dm_cnt);
+    p = ui_fmt_cstr(b2, "\xD0\x9A\xD0\xB0\xD0\xBD: "); ui_fmt_u32(p, si->grp_cnt);
+    ui_cv_kv_row(ctx, 1, 127, 16, b1, b2);
+
+    ui_cv_progress(ctx, 1, 29, 126, 10, si->fill_pct, 100u);
+
+    p = ui_fmt_cstr(b1, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 \xC2\xB7 " : "ACL \xC2\xB7 ");
+    p = ui_fmt_u32(p, si->ttl_hours);
+    ui_fmt_cstr(p, "\xD1\x87");
+    p = ui_fmt_cstr(b2, "\xD0\x92\xD1\x8B\xD0\xB4: "); ui_fmt_u32(p, si->served_cnt);
+    ui_cv_kv_row(ctx, 1, 127, 48, b1, b2);
+}
+#endif
+
 static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                            u32 page, u32 ota_state, u32 unread) {
     char b1[48], b2[48];
@@ -446,6 +573,22 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
     if (page == UI_PAGE_POWEROFF) {
         ui_cv_center_col(ctx, 64, 24, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB.", 1);
         ui_cv_center_col(ctx, 64, 40, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC. \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD0\xBA\xD0\xBB.", 1);
+        return;
+    }
+    if (page == UI_PAGE_CATCHUP) {
+        UiCatchupInfo ci;
+        ui_get_catchup_info(node, &ci);
+        const char *st = NULL, *peer = NULL;
+        u32 done = 0u, total = 0u;
+        ui_catchup_progress(&ci, &done, &total);
+        ui_fmt_catchup_lines(&ci, &st, b2, b1, &peer);
+        ui_cv_right_col(ctx, 127, 15, b2, 1);
+        ctx->xmax = 84;
+        ui_cv_text_fg(ctx, 1, 15, st);
+        ctx->xmax = 128;
+        ui_cv_progress(ctx, 1, 27, 126, 10, done, total);
+        ui_cv_kv_row(ctx, 1, 127, 41, b1, peer);
+        ui_cv_center_col(ctx, 64, 53, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\xA1\xD1\x82\xD0\xBE\xD0\xBF", 1);
         return;
     }
     if (page == UI_PAGE_OTA_PROMPT) {
@@ -639,11 +782,22 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
 #if !defined(ROLE_COMPANION)
     /* --- Repeater pages --- */
     if (page == 0u) {
+        UiSpoolInfo si;
+        u32 has_sp = ui_get_spool_info(node, &si);
         char *p = ui_fmt_cstr(b2, "#"); ui_fmt_hex(p, node->pub_key, 2);
-        ui_cv_kv_row(ctx, 1, 127, 16, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", b2);
-        ui_fmt_uptime(b2, node->uptime_ms);
-        ui_cv_kv_row(ctx, 1, 127, 29, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-        ui_cv_kv_row(ctx, 1, 127, 42, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
+        if (has_sp) {
+            ui_cv_kv_row(ctx, 1, 127, 15, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", b2);
+            ui_fmt_uptime(b2, node->uptime_ms);
+            ui_cv_kv_row(ctx, 1, 127, 27, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
+            ui_cv_kv_row(ctx, 1, 127, 39, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
+            ui_fmt_spool_home_val(b2, &si);
+            ui_cv_kv_row(ctx, 1, 127, 51, "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2", b2);
+        } else {
+            ui_cv_kv_row(ctx, 1, 127, 16, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", b2);
+            ui_fmt_uptime(b2, node->uptime_ms);
+            ui_cv_kv_row(ctx, 1, 127, 29, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
+            ui_cv_kv_row(ctx, 1, 127, 42, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
+        }
     } else if (page == 2u) {
         ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 1, 127, 15, "RX", b2);
         ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, 1, 127, 26, "TX", b2);
@@ -662,6 +816,10 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         p = ui_fmt_i32(b1, (i32)node->radio.tx_power); ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
         ui_fmt_noise(b2, 1);
         ui_cv_kv_row(ctx, 1, 127, 45, b1, b2);
+    } else if (page == UI_PAGE_RPTR_ARCHIVE) {
+        UiSpoolInfo si;
+        ui_get_spool_info(node, &si);
+        draw_oled_rptr_archive(ctx, &si);
     } else {
         ui_fmt_powersave_val(b2, node);
         ui_cv_kv_row(ctx, 1, 127, 16, "\xD0\xAD\xD0\xBD\xD0\xB5\xD1\x80\xD0\xB3\xD0\xBE\xD1\x81\xD0\xB1.", b2);
@@ -673,6 +831,36 @@ static void draw_oled_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
 }
 
 #if UI_HAS_TFT160
+#if !defined(ROLE_COMPANION)
+static void draw_tft160_rptr_archive(CvCtx *ctx, const UiSpoolInfo *si) {
+    char b1[48], b2[48];
+    if (si->needs_format) {
+        ui_cv_text_col(ctx, 10, 21, "\xD0\x9F\xD0\xB0\xD0\xBC\xD1\x8F\xD1\x82\xD1\x8C \xD0\xBD\xD0\xB5 \xD1\x80\xD0\xB0\xD0\xB7\xD0\xBC\xD0\xB5\xD1\x87\xD0\xB5\xD0\xBD\xD0\xB0", ctx->acc);
+        ui_cv_text_col(ctx, 10, 35, "\xD0\x9A\xD0\xBE\xD0\xBC\xD0\xB0\xD0\xBD\xD0\xB4\xD0\xB0: spooler format", ctx->dim);
+        ui_cv_hold_pill(ctx, 10, 53, 14, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
+        return;
+    }
+    char *p = ui_fmt_cstr(b1, "DM: "); ui_fmt_u32(p, si->dm_cnt);
+    p = ui_fmt_cstr(b2, "\xD0\x9A\xD0\xB0\xD0\xBD: "); ui_fmt_u32(p, si->grp_cnt);
+    ui_cv_text_col(ctx, 10, 21, b1, ctx->acc);
+    ui_cv_right_col(ctx, 150, 21, b2, ctx->fg);
+
+    ui_cv_progress(ctx, 10, 34, 140, 11, si->fill_pct, 100u);
+
+    p = ui_fmt_cstr(b1, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 \xC2\xB7 " : "ACL \xC2\xB7 ");
+    p = ui_fmt_u32(p, si->ttl_hours);
+    ui_fmt_cstr(p, "\xD1\x87");
+    p = ui_fmt_cstr(b2, "\xD0\x92\xD1\x8B\xD0\xB4: "); ui_fmt_u32(p, si->served_cnt);
+    ui_cv_kv_row(ctx, 10, 150, 51, b1, b2);
+
+    p = ui_fmt_cstr(b1, "\xD0\xAD\xD0\xBF.#"); ui_fmt_u32(p, si->epoch_id);
+    ui_cv_text_col(ctx, 10, 64, b1, ctx->dim);
+    ui_cv_right_col(ctx, 150, 64,
+                    si->timesync_ok ? "TimeSync OK" : "\xD0\x91\xD0\xB5\xD0\xB7 TimeSync",
+                    si->timesync_ok ? ctx->acc : ctx->dim);
+}
+#endif
+
 static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                              u32 page, u32 ota_state, u32 unread) {
     char b1[48], b2[48];
@@ -680,6 +868,22 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
     if (page == UI_PAGE_POWEROFF) {
         ui_cv_center_col(ctx, 80, 31, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB.", ctx->acc);
         ui_cv_center_col(ctx, 80, 49, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC. \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD0\xBA\xD0\xBB.", ctx->dim);
+        return;
+    }
+    if (page == UI_PAGE_CATCHUP) {
+        UiCatchupInfo ci;
+        ui_get_catchup_info(node, &ci);
+        const char *st = NULL, *peer = NULL;
+        u32 done = 0u, total = 0u;
+        ui_catchup_progress(&ci, &done, &total);
+        ui_fmt_catchup_lines(&ci, &st, b2, b1, &peer);
+        ui_cv_right_col(ctx, 150, 20, b2, ctx->fg);
+        ctx->xmax = 112;
+        ui_cv_text_col(ctx, 10, 20, st, ctx->acc);
+        ctx->xmax = 160;
+        ui_cv_progress(ctx, 10, 33, 140, 11, done, total);
+        ui_cv_kv_row(ctx, 10, 150, 49, b1, peer);
+        ui_cv_center_col(ctx, 80, 63, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\xA1\xD1\x82\xD0\xBE\xD0\xBF", ctx->dim);
         return;
     }
     if (page == UI_PAGE_OTA_PROMPT) {
@@ -873,12 +1077,24 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
 #if !defined(ROLE_COMPANION)
     /* Repeater TFT160 */
     if (page == 0u) {
-        ui_cv_text_col(ctx, 10, 23, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", ctx->dim);
+        UiSpoolInfo si;
+        u32 has_sp = ui_get_spool_info(node, &si);
         char *p = ui_fmt_cstr(b2, "#"); ui_fmt_hex(p, node->pub_key, 2);
-        ui_cv_right_col(ctx, 150, 23, b2, ctx->acc);
-        ui_fmt_uptime(b2, node->uptime_ms);
-        ui_cv_kv_row(ctx, 10, 150, 38, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-        ui_cv_kv_row(ctx, 10, 150, 53, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
+        if (has_sp) {
+            ui_cv_text_col(ctx, 10, 20, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", ctx->dim);
+            ui_cv_right_col(ctx, 150, 20, b2, ctx->acc);
+            ui_fmt_uptime(b2, node->uptime_ms);
+            ui_cv_kv_row(ctx, 10, 150, 34, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
+            ui_cv_kv_row(ctx, 10, 150, 48, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
+            ui_fmt_spool_home_val(b2, &si);
+            ui_cv_kv_row(ctx, 10, 150, 62, "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2", b2);
+        } else {
+            ui_cv_text_col(ctx, 10, 23, "ID \xD1\x83\xD0\xB7\xD0\xBB\xD0\xB0", ctx->dim);
+            ui_cv_right_col(ctx, 150, 23, b2, ctx->acc);
+            ui_fmt_uptime(b2, node->uptime_ms);
+            ui_cv_kv_row(ctx, 10, 150, 38, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
+            ui_cv_kv_row(ctx, 10, 150, 53, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
+        }
     } else if (page == 2u) {
         ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 10, 76, 23, "RX", b2);
         ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, 84, 150, 23, "TX", b2);
@@ -899,6 +1115,10 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         p = ui_fmt_i32(b1, (i32)node->radio.tx_power); ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
         ui_fmt_noise(b2, 1);
         ui_cv_kv_row(ctx, 10, 150, 54, b1, b2);
+    } else if (page == UI_PAGE_RPTR_ARCHIVE) {
+        UiSpoolInfo si;
+        ui_get_spool_info(node, &si);
+        draw_tft160_rptr_archive(ctx, &si);
     } else {
         ui_fmt_powersave_val(b2, node);
         ui_cv_kv_row(ctx, 10, 150, 23, "\xD0\xAD\xD0\xBD\xD0\xB5\xD1\x80\xD0\xB3\xD0\xBE\xD1\x81\xD0\xB1.", b2);
@@ -911,6 +1131,118 @@ static void draw_tft160_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
 #endif /* UI_HAS_TFT160 */
 
 #if UI_HAS_LARGE
+#if !defined(ROLE_COMPANION)
+static void draw_large_rptr_archive(CvCtx *ctx, const NodeState *node, const UiSpoolInfo *si) {
+    char b1[48], b2[48];
+    i32 W = (i32)ctx->w;
+    i32 H = (i32)ctx->h;
+    u32 sq = (H >= 170);
+
+    if (si->needs_format) {
+        ctx->scale = 2;
+        ui_cv_text_col(ctx, 14, sq ? 42 : 34, "\xD0\x9D\xD1\x83\xD0\xB6\xD0\xBD\xD0\xB0 \xD1\x80\xD0\xB0\xD0\xB7\xD0\xBC\xD0\xB5\xD1\x82\xD0\xBA\xD0\xB0", ctx->acc);
+        ctx->scale = 1;
+        ui_cv_draw_wrapped(ctx, 14, sq ? 74 : 56, W - 28, 12, sq ? 3 : 2,
+                           "\xD0\x92\xD1\x8B\xD0\xBF\xD0\xBE\xD0\xBB\xD0\xBD\xD0\xB8\xD1\x82\xD0\xB5 spooler format \xD0\xB8\xD0\xBB\xD0\xB8 \xD0\xBF\xD0\xBE\xD0\xB4\xD0\xB3\xD0\xBE\xD1\x82\xD0\xBE\xD0\xB2\xD1\x8C\xD1\x82\xD0\xB5 \xD0\xB2 Ommesh.");
+        ui_cv_hold_pill(ctx, 14, H - 30, 16, "\xD0\x9E\xD0\xBA\xD0\xBD\xD0\xBE BLE");
+        return;
+    }
+
+    if (ctx->mode == 2u) {
+        /* Colour IPS TFT 240x135: 2 stat cards + flash bar + meta */
+        ui_cv_round_fill(ctx, 12, 34, 103, 40, ctx->cardbg);
+        ui_cv_stroke_round(ctx, 12, 34, 103, 40, ctx->cardbd);
+        ui_cv_text_col(ctx, 20, 40, "\xD0\x9B\xD0\x98\xD0\xA7\xD0\x9D\xD0\xAB\xD0\x95 (DM)", ctx->dim);
+        ui_fmt_u32(b1, si->dm_cnt);
+        ctx->scale = 2;
+        ui_cv_text_col(ctx, 20, 53, b1, ctx->acc);
+        ctx->scale = 1;
+
+        ui_cv_round_fill(ctx, 125, 34, 103, 40, ctx->cardbg);
+        ui_cv_stroke_round(ctx, 125, 34, 103, 40, ctx->cardbd);
+        ui_cv_text_col(ctx, 133, 40, "\xD0\x9A\xD0\x90\xD0\x9D\xD0\x90\xD0\x9B\xD0\xAB", ctx->dim);
+        ui_fmt_u32(b2, si->grp_cnt);
+        ctx->scale = 2;
+        ui_cv_text_col(ctx, 133, 53, b2, ctx->acc);
+        ctx->scale = 1;
+
+        ui_cv_progress(ctx, 12, 83, 216, 12, si->fill_pct, 100u);
+
+        char *p = ui_fmt_cstr(b1, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 \xC2\xB7 " : "ACL \xC2\xB7 ");
+        p = ui_fmt_u32(p, si->ttl_hours);
+        p = ui_fmt_cstr(p, "\xD1\x87 \xC2\xB7 \xD1\x8D\xD0\xBF.#");
+        ui_fmt_u32(p, si->epoch_id);
+        p = ui_fmt_cstr(b2, "\xD0\x92\xD1\x8B\xD0\xB4: ");
+        ui_fmt_u32(p, si->served_cnt);
+        ui_cv_kv_row(ctx, 12, 228, 104, b1, b2);
+
+        p = ui_fmt_cstr(b1, "\xD0\x97\xD0\xB0\xD0\xBF\xD0\xBE\xD0\xBB\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xBE: ");
+        p = ui_fmt_u32(p, si->fill_pct);
+        ui_fmt_chr(p, '%');
+        ui_cv_text_col(ctx, 12, 118, b1, ctx->dim);
+        ui_cv_right_col(ctx, 228, 118,
+                        si->timesync_ok ? "TimeSync OK" : "\xD0\x91\xD0\xB5\xD0\xB7 TimeSync",
+                        si->timesync_ok ? ctx->acc : ctx->dim);
+        return;
+    }
+
+    if (sq) {
+        /* Square E-Paper 200x200 (T-Echo) */
+        const char *nm = (node->node_name[0] != '\0') ? (const char *)node->node_name
+                                                      : "\xD0\xA0\xD0\xB5\xD0\xBF\xD0\xB8\xD1\x82\xD0\xB5\xD1\x80";
+        char *p = ui_fmt_cstr(b2, "#"); ui_fmt_hex(p, node->pub_key, 2);
+        ui_cv_kv_row(ctx, 14, W - 14, 38, nm, b2);
+        ui_cv_hline(ctx, 14, W - 14, 52, ctx->fg);
+
+        ui_fmt_u32(b2, si->dm_cnt);
+        ui_cv_kv_row(ctx, 14, W - 14, 62, "\xD0\x9B\xD0\xB8\xD1\x87\xD0\xBD\xD1\x8B\xD0\xB5 (DM)", b2);
+        ui_fmt_u32(b2, si->grp_cnt);
+        ui_cv_kv_row(ctx, 14, W - 14, 82, "\xD0\x9A\xD0\xB0\xD0\xBD\xD0\xB0\xD0\xBB\xD1\x8B", b2);
+
+        ui_cv_progress(ctx, 14, 102, W - 28, 14, si->fill_pct, 100u);
+
+        p = ui_fmt_cstr(b2, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80 \xC2\xB7 " : "ACL \xC2\xB7 ");
+        p = ui_fmt_u32(p, si->ttl_hours);
+        ui_fmt_cstr(p, "\xD1\x87");
+        ui_cv_kv_row(ctx, 14, W - 14, 128, "\xD0\xA0\xD0\xB5\xD0\xB6\xD0\xB8\xD0\xBC", b2);
+
+        ui_fmt_u32(b2, si->served_cnt);
+        ui_cv_kv_row(ctx, 14, W - 14, 148, "\xD0\x92\xD1\x8B\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xBE", b2);
+
+        ui_cv_kv_row(ctx, 14, W - 14, 168, "\xD0\xA7\xD0\xB0\xD1\x81\xD1\x8B",
+                     si->timesync_ok ? "TimeSync OK" : "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC");
+        return;
+    }
+
+    /* Wide E-Paper 250x122 (Wireless Paper / MeshPocket) */
+    char *p = ui_fmt_cstr(b1, "DM ");
+    p = ui_fmt_u32(p, si->dm_cnt);
+    p = ui_fmt_cstr(p, " \xC2\xB7 \xD0\x9A\xD0\xB0\xD0\xBD ");
+    ui_fmt_u32(p, si->grp_cnt);
+    p = ui_fmt_u32(b2, si->fill_pct);
+    ui_fmt_chr(p, '%');
+    ui_cv_right_col(ctx, W - 14, 42, b2, ctx->fg);
+    ctx->xmax = (u16)(W - 44);
+    ctx->scale = 2;
+    ui_cv_text_fg(ctx, 14, 36, b1);
+    ctx->scale = 1;
+    ctx->xmax = (u16)W;
+
+    ui_cv_progress(ctx, 14, 62, W - 28, 13, si->fill_pct, 100u);
+
+    p = ui_fmt_cstr(b1, si->public_mode ? "\xD0\x9E\xD1\x82\xD0\xBA\xD1\x80\xD1\x8B\xD1\x82\xD1\x8B\xD0\xB9 \xC2\xB7 " : "ACL \xC2\xB7 ");
+    p = ui_fmt_u32(p, si->ttl_hours);
+    p = ui_fmt_cstr(p, "\xD1\x87 \xC2\xB7 \xD1\x8D\xD0\xBF.#");
+    ui_fmt_u32(p, si->epoch_id);
+    p = ui_fmt_cstr(b2, "\xD0\x92\xD1\x8B\xD0\xB4: ");
+    ui_fmt_u32(p, si->served_cnt);
+    ui_cv_kv_row(ctx, 14, W - 14, 84, b1, b2);
+
+    ui_cv_kv_row(ctx, 14, W - 14, 101, "\xD0\xA7\xD0\xB0\xD1\x81\xD1\x8B",
+                 si->timesync_ok ? "TimeSync OK" : "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC");
+}
+#endif
+
 static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
                             u32 page, u32 ota_state, u32 unread) {
     char b1[48], b2[48];
@@ -923,6 +1255,29 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         ui_cv_center_col(ctx, W >> 1, sq ? 84 : 56, "\xD0\x9F\xD0\xB8\xD1\x82\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB2\xD1\x8B\xD0\xBA\xD0\xBB.", ctx->acc);
         ctx->scale = 1;
         ui_cv_center_col(ctx, W >> 1, sq ? 116 : 84, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC. \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xB2\xD0\xBA\xD0\xBB.", ctx->dim);
+        return;
+    }
+    if (page == UI_PAGE_CATCHUP) {
+        UiCatchupInfo ci;
+        ui_get_catchup_info(node, &ci);
+        const char *st = NULL, *peer = NULL;
+        u32 done = 0u, total = 0u;
+        ui_catchup_progress(&ci, &done, &total);
+        ui_fmt_catchup_lines(&ci, &st, b2, b1, &peer);
+        i32 ty = sq ? 42 : 34;
+        ui_cv_right_col(ctx, W - 14, ty + 5, b2, ctx->fg);
+        ctx->xmax = (u16)(W - 64);
+        ctx->scale = 2;
+        ui_cv_text_col(ctx, 14, ty, st, ctx->acc);
+        ctx->scale = 1;
+        ctx->xmax = (u16)W;
+        ui_cv_progress(ctx, 14, sq ? 70 : 56, W - 28, sq ? 16 : 14, done, total);
+        ui_cv_kv_row(ctx, 14, W - 14, sq ? 98 : 80, b1, peer);
+        ui_cv_text_col(ctx, 14, sq ? 122 : 98, "\xD0\x9D\xD0\xB0\xD0\xB6\xD0\xBC: \xD0\xA1\xD1\x82\xD0\xBE\xD0\xBF", ctx->dim);
+        if (ci.history_gap) {
+            u32 gcol = (ctx->mode == 2u) ? COL_TFT_AMBER : ctx->fg;
+            ui_cv_right_col(ctx, W - 14, sq ? 122 : 98, "\xD0\xA0\xD0\xB0\xD0\xB7\xD1\x80\xD1\x8B\xD0\xB2 \xD0\xB8\xD1\x81\xD1\x82\xD0\xBE\xD1\x80\xD0\xB8\xD0\xB8", gcol);
+        }
         return;
     }
     if (page == UI_PAGE_OTA_PROMPT) {
@@ -1199,14 +1554,20 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
 #if !defined(ROLE_COMPANION)
     /* Repeater Large */
     if (page == 0u) {
+        UiSpoolInfo si;
+        u32 has_sp = ui_get_spool_info(node, &si);
         char *p = ui_fmt_cstr(b1, "ID #"); ui_fmt_hex(p, node->pub_key, 2);
         ctx->scale = 2;
-        ui_cv_text_col(ctx, 14, sq ? 44 : 38, b1, ctx->acc);
+        ui_cv_text_col(ctx, 14, sq ? 44 : (has_sp ? 34 : 38), b1, ctx->acc);
         ctx->scale = 1;
-        ui_cv_hline(ctx, 14, W - 14, sq ? 70 : 58, ctx->cardbd);
+        ui_cv_hline(ctx, 14, W - 14, sq ? 70 : (has_sp ? 53 : 58), ctx->cardbd);
         ui_fmt_uptime(b2, node->uptime_ms);
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 86 : 66, "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
-        ui_cv_kv_row(ctx, 14, W - 14, sq ? 112 : 84, "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
+        ui_cv_kv_row(ctx, 14, W - 14, sq ? 86 : (has_sp ? 61 : 66), "\xD0\x90\xD0\xBF\xD1\x82\xD0\xB0\xD0\xB9\xD0\xBC", b2);
+        ui_cv_kv_row(ctx, 14, W - 14, sq ? 112 : (has_sp ? 79 : 84), "\xD0\xA1\xD0\xB1\xD0\xBE\xD1\x80\xD0\xBA\xD0\xB0", OMMESH_FW_VER);
+        if (has_sp) {
+            ui_fmt_spool_home_val(b2, &si);
+            ui_cv_kv_row(ctx, 14, W - 14, sq ? 138 : 97, "\xD0\x90\xD1\x80\xD1\x85\xD0\xB8\xD0\xB2", b2);
+        }
     } else if (page == 2u) {
         ui_fmt_u32(b2, node->rx_count);  ui_cv_kv_row(ctx, 14, (W >> 1) - 8, 40, "RX", b2);
         ui_fmt_u32(b2, node->tx_count);  ui_cv_kv_row(ctx, (W >> 1) + 6, W - 14, 40, "TX", b2);
@@ -1228,6 +1589,10 @@ static void draw_large_body(CvCtx *ctx, const NodeState *node, u32 is_comp,
         p = ui_fmt_i32(b1, (i32)node->radio.tx_power); ui_fmt_cstr(p, " \xD0\xB4\xD0\x91\xD0\xBC");
         ui_fmt_noise(b2, 1);
         ui_cv_kv_row(ctx, 14, W - 14, sq ? 104 : 86, b1, b2);
+    } else if (page == UI_PAGE_RPTR_ARCHIVE) {
+        UiSpoolInfo si;
+        ui_get_spool_info(node, &si);
+        draw_large_rptr_archive(ctx, node, &si);
     } else {
         ui_fmt_powersave_val(b2, node);
         ui_cv_kv_row(ctx, 14, W - 14, sq ? 46 : 40, "\xD0\xAD\xD0\xBD\xD0\xB5\xD1\x80\xD0\xB3\xD0\xBE\xD1\x81\xD0\xB1.", b2);
@@ -1314,29 +1679,42 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
         memset(buf, 0xFF, band_rows * ctx.stride);
     }
 
-    /* Check screen lit state (Power-Off, BLE PIN or OTA auto-wakes; read_only bypasses sleep) */
+#if defined(ROLE_COMPANION)
+    u32 is_comp = 1u;
+#elif defined(ROLE_REPEATER)
+    u32 is_comp = 0u;
+#else
+    u32 is_comp = (node->role == MC_ADV_TYPE_CHAT) ? 1u : 0u;
+#endif
+    UiCatchupInfo cu_chk;
+    u32 catchup_act = is_comp ? ui_get_catchup_info(node, &cu_chk) : 0u;
+
+    /* Check screen lit state (Power-Off, BLE PIN or OTA auto-wakes; catchup keeps AUTO/MANUAL lit; read_only bypasses sleep) */
     u32 pwroff = (node->flags & NODE_FLAG_POWEROFF) ? 1u : 0u;
     const u32 *pin_act_p = (const u32 *)mc_weak_ptr((void *)&g_ui_ble_pin_active);
     u32 pin_act = pin_act_p ? *pin_act_p : 0u;
     if (!read_only && !pwroff && !pin_act && ota_state == OTA_UI_IDLE) {
         u8 smode = ui_get_mode(ui);
         if (smode == UI_MODE_OFF) return 0;
-        if (smode == UI_MODE_MANUAL) {
-            if (ui_get_manoff(ui)) return 0;
-            u32 lit = ui_get_lit(ui);
-            if (ui_manual_expired(now_ms, lit)) {
-                ui_set_manoff(ui, 1);
-                return 0;
+        if (!catchup_act) {
+            if (smode == UI_MODE_MANUAL) {
+                if (ui_get_manoff(ui)) return 0;
+                u32 lit = ui_get_lit(ui);
+                if (ui_manual_expired(now_ms, lit)) {
+                    ui_set_manoff(ui, 1);
+                    return 0;
+                }
+            } else {
+                if (ui_auto_expired(now_ms, ui_get_lit(ui))) return 0;
             }
-        } else {
-            if (ui_auto_expired(now_ms, ui_get_lit(ui))) return 0;
         }
     }
 
     /* Idle return to favorite/home screen after 60s (unsigned wrap-safe; skipped for read-only snapshot) */
     u32 page = ui_get_page(ui);
     u8 home_pg = ui_get_home(ui);
-    if (!read_only && ota_state == OTA_UI_IDLE && ui_get_alert(ui) != 0xFEu && page != (u32)home_pg) {
+    if (!read_only && ota_state == OTA_UI_IDLE && !catchup_act &&
+        ui_get_alert(ui) != 0xFEu && page != (u32)home_pg) {
         u32 lp = ui_get_last_press(ui);
         u32 elapsed = now_ms - lp;
         if (elapsed >= UI_HOME_AFTER_MS && elapsed < 0x80000000u) {
@@ -1345,14 +1723,7 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
         }
     }
 
-#if defined(ROLE_COMPANION)
-    u32 is_comp = 1u;
-#elif defined(ROLE_REPEATER)
-    u32 is_comp = 0u;
-#else
-    u32 is_comp = (node->role == MC_ADV_TYPE_CHAT) ? 1u : 0u;
-#endif
-    u32 pcnt = is_comp ? UI_COMP_PAGES : UI_RPTR_PAGES;
+    u32 pcnt = ui_effective_page_count((const McUiState *)ui, node, is_comp);
 
     if (pwroff) {
         page = UI_PAGE_POWEROFF;
@@ -1362,6 +1733,8 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
         page = UI_PAGE_OTA_PROMPT;
     } else if (ota_state != OTA_UI_IDLE || ui_get_alert(ui) == 0xFEu) {
         page = UI_PAGE_OTA_STATUS;
+    } else if (catchup_act) {
+        page = UI_PAGE_CATCHUP;
     } else if (page >= pcnt) {
         page = 0;
     }
@@ -1412,6 +1785,11 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
             ctx.acc = (ota_state == OTA_UI_ERROR) ? COL_TFT_RED : COL_TFT_AMBER;
         } else if (page == UI_PAGE_POWEROFF) {
             ctx.acc = COL_TFT_RED;
+        } else if (!is_comp && page == UI_PAGE_RPTR_ARCHIVE) {
+            UiSpoolInfo si_col;
+            if (ui_get_spool_info(node, &si_col) && si_col.needs_format) {
+                ctx.acc = COL_TFT_AMBER;
+            }
         }
         ui_cv_fill_rect(&ctx, 0, 0, ctx.w, ctx.h, COL_TFT_BG);
     } else
@@ -1531,7 +1909,7 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
     out->now_ms = now_ms;
 
     u32 is_comp = (nd && nd->role == MC_ADV_TYPE_CHAT) ? 1u : 0u;
-    u32 pcnt = is_comp ? UI_COMP_PAGES : UI_RPTR_PAGES;
+    u32 pcnt = ui_effective_page_count((const McUiState *)ui, nd, is_comp);
     out->is_comp  = (u8)is_comp;
     out->page_cnt = (u8)pcnt;
 
@@ -1558,6 +1936,8 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
     u32 page = 0u;
     u32 on = 1u;
     u32 pwroff = (nd && (nd->flags & NODE_FLAG_POWEROFF)) ? 1u : 0u;
+    UiCatchupInfo cu_snap;
+    u32 catchup_act = is_comp ? ui_get_catchup_info(nd, &cu_snap) : 0u;
     if (ui) {
         out->has_st  = 1u;
         out->ui_mode = ui_get_mode(ui);
@@ -1569,11 +1949,13 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
         if (!pwroff && !pin_act && ota_st == OTA_UI_IDLE) {
             if (out->ui_mode == UI_MODE_OFF) {
                 on = 0u;
-            } else if (out->ui_mode == UI_MODE_MANUAL) {
-                u32 lit = ui_get_lit(ui);
-                if (ui_get_manoff(ui) || ui_manual_expired(now_ms, lit)) on = 0u;
-            } else {
-                if (ui_auto_expired(now_ms, ui_get_lit(ui))) on = 0u;
+            } else if (!catchup_act) {
+                if (out->ui_mode == UI_MODE_MANUAL) {
+                    u32 lit = ui_get_lit(ui);
+                    if (ui_get_manoff(ui) || ui_manual_expired(now_ms, lit)) on = 0u;
+                } else {
+                    if (ui_auto_expired(now_ms, ui_get_lit(ui))) on = 0u;
+                }
             }
         }
     }
@@ -1581,6 +1963,7 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
     else if (pin_act) page = UI_PAGE_BLE_PIN;
     else if (ota_st == OTA_UI_PROMPT) page = UI_PAGE_OTA_PROMPT;
     else if (ota_st != OTA_UI_IDLE || (ui && ui_get_alert(ui) == 0xFEu)) page = UI_PAGE_OTA_STATUS;
+    else if (catchup_act) page = UI_PAGE_CATCHUP;
     else if (page >= pcnt) page = 0u;
 
     out->page      = (u8)page;
@@ -1610,9 +1993,9 @@ void mc_ui_remote_ctl_action(const NodeState *node, u32 action, u32 arg) {
     const NodeState *nd = node ? node : g_ui_last_node;
     u32 now_ms = nd ? nd->uptime_ms : g_ui_last_ms;
     u32 is_comp = (nd && nd->role == MC_ADV_TYPE_CHAT) ? 1u : 0u;
-    u32 pcnt = is_comp ? UI_COMP_PAGES : UI_RPTR_PAGES;
+    u32 pcnt = ui_effective_page_count((const McUiState *)ui, nd, is_comp);
 
-    if (action == 3u) { /* clear OTA error/overlay */
+    if (action == 3u) { /* clear OTA error/overlay or catch-up overlay */
         u32 *os32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_state);
         u32 *er32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_err);
         u32 *dc32 = (u32 *)mc_weak_ptr((void *)&g_ui_ota_decision);
@@ -1620,6 +2003,7 @@ void mc_ui_remote_ctl_action(const NodeState *node, u32 action, u32 arg) {
         if (er32) *er32 = 0u;
         if (dc32) *dc32 = 0u;
         g_ui_ota_err_since_ms = 0u;
+        ui_stop_catchup_action();
     }
     if (ui) {
         u32 timeout = ui_get_timeout(ui);

@@ -9,6 +9,7 @@
  * ============================================================================ */
 #include "mc_spooler.h"
 #include "mc_comp.h"
+#include "mc_ui.h"
 
 extern u32 mc_companion_ingest_archived(NodeState *node, u32 spool_seq,
                                         u8 ptype, const u8 *raw, u32 raw_len) __attribute__((weak));
@@ -16,9 +17,92 @@ extern u32 mc_companion_msgq_free_slots(void) __attribute__((weak));
 extern u32 mc_companion_msgq_archive_count(void) __attribute__((weak));
 extern CliPrefs g_cli_prefs __attribute__((weak));
 extern u32 mc_timesync_get_clock_state(void) __attribute__((weak));
+extern u8  g_rptr_screen_dirty __attribute__((weak));
+extern u8  g_comp_screen_dirty __attribute__((weak));
 
 SpoolServer g_spool_server;
 McspClient  g_mcsp_client;
+
+static void spool_mark_rptr_ui_dirty(void) {
+    u8 *p = (u8 *)mc_weak_ptr((void *)&g_rptr_screen_dirty);
+    if (p) *p = 1u;
+}
+
+static void spool_mark_comp_ui_dirty(void) {
+    u8 *p = (u8 *)mc_weak_ptr((void *)&g_comp_screen_dirty);
+    if (p) *p = 1u;
+}
+
+static u32 spool_zone_fill_pct(const SpoolZone *z) {
+    if (!z || z->sector_count == 0u) return 0u;
+    if (z->max_evicted_seq != 0u) return 100u;
+    if (z->live_count == 0u) return 0u;
+    u32 total_b = z->sector_count * SPOOL_SECTOR_SIZE;
+    u32 used_b  = z->wr_sector * SPOOL_SECTOR_SIZE + z->wr_off;
+    if (used_b >= total_b) return 100u;
+    u32 pct = (u32)mc_u64_div(mc_u64_mul((u64)used_b, 100ULL), (u64)total_b);
+    return (pct == 0u) ? 1u : pct;
+}
+
+static u32 spool_total_fill_pct(const SpoolServer *srv) {
+    if (!srv || !srv->partition_valid) return 0u;
+    u32 tot_sec = srv->zones[0].sector_count + srv->zones[1].sector_count;
+    if (tot_sec == 0u) return 0u;
+    u32 total_b = tot_sec * SPOOL_SECTOR_SIZE;
+    u32 used_b  = 0u;
+    for (u32 i = 0u; i < 2u; i++) {
+        const SpoolZone *z = &srv->zones[i];
+        if (z->max_evicted_seq != 0u) {
+            used_b += z->sector_count * SPOOL_SECTOR_SIZE;
+        } else if (z->live_count != 0u) {
+            u32 zb = z->wr_sector * SPOOL_SECTOR_SIZE + z->wr_off;
+            u32 zm = z->sector_count * SPOOL_SECTOR_SIZE;
+            used_b += (zb > zm) ? zm : zb;
+        }
+    }
+    if (used_b == 0u) return 0u;
+    if (used_b >= total_b) return 100u;
+    u32 pct = (u32)mc_u64_div(mc_u64_mul((u64)used_b, 100ULL), (u64)total_b);
+    return (pct == 0u) ? 1u : pct;
+}
+
+static u32 spool_is_timesync_ok(const NodeState *node) {
+    if (g_spool_server.sync_anchored != 0u) return 1u;
+    if (node && node->rtc_sec >= 1700000000u) {
+        u32 (*clk_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timesync_get_clock_state);
+        if (clk_fn && clk_fn() == TIME_CLOCK_TRUSTED) return 1u;
+    }
+    return 0u;
+}
+
+u32 mc_spool_mcep_server_active(void) {
+    return (g_spool_server.enabled != 0u && g_spool_server.partition_valid != 0u) ? 1u : 0u;
+}
+
+u32 mc_spool_mcep_client_ready(void) {
+    return 1u;
+}
+
+u32 mc_spool_ui_get_server_info(const NodeState *node, UiSpoolInfo *out) {
+    if (!out) return 0u;
+    memset(out, 0, sizeof(*out));
+    out->enabled      = (g_spool_server.enabled != 0u && g_spool_server.partition_valid != 0u) ? 1u : 0u;
+    out->needs_format = g_spool_server.needs_format ? 1u : 0u;
+    out->public_mode  = g_spool_server.public_mode ? 1u : 0u;
+    out->timesync_ok  = (u8)spool_is_timesync_ok(node);
+    u32 dm = g_spool_server.zones[SPOOL_ZONE_DM].live_count;
+    u32 gr = g_spool_server.zones[SPOOL_ZONE_GRP].live_count;
+    out->dm_cnt       = (u16)(dm > 65535u ? 65535u : dm);
+    out->grp_cnt      = (u16)(gr > 65535u ? 65535u : gr);
+    out->fill_pct     = (u16)spool_total_fill_pct(&g_spool_server);
+    u32 ttl_h         = mc_udiv32(g_spool_server.ttl_secs, 3600u);
+    out->ttl_hours    = (u16)(ttl_h > 65535u ? 65535u : ttl_h);
+    out->epoch_id     = g_spool_server.epoch_id;
+    out->served_cnt   = g_spool_server.stat_served;
+    out->dm_pct       = (u16)spool_zone_fill_pct(&g_spool_server.zones[SPOOL_ZONE_DM]);
+    out->grp_pct      = (u16)spool_zone_fill_pct(&g_spool_server.zones[SPOOL_ZONE_GRP]);
+    return (out->enabled || out->needs_format) ? 1u : 0u;
+}
 
 /* ============================================================================
  * 1. CRC-32, Hashing & Alignment Helpers
@@ -1237,12 +1321,15 @@ static void put_hex_bytes(u8 *out, u32 cap, u32 *pos, const u8 *src, u32 len) {
 }
 
 u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) {
-    (void)node;
     if (!cmd || !resp || cap == 0u) return 0u;
     u32 pos = 0u;
     u32 pfx;
 
     if (mc_str_eq(cmd, cmd_len, "get spooler")) {
+        if (!g_spool_server.enabled && g_spool_server.needs_format) {
+            mc_buf_puts(resp, cap, &pos, "> off (needs_format)");
+            return pos;
+        }
         mc_buf_puts(resp, cap, &pos, g_spool_server.enabled ? "> on" : "> off");
         mc_buf_puts(resp, cap, &pos, g_spool_server.public_mode ? " (public)" : " (acl)");
         return pos;
@@ -1250,12 +1337,14 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
     if (mc_str_eq(cmd, cmd_len, "set spooler mode public")) {
         g_spool_server.public_mode = 1u;
         spool_mark_prefs_dirty();
+        spool_mark_rptr_ui_dirty();
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "set spooler mode acl")) {
         g_spool_server.public_mode = 0u;
         spool_mark_prefs_dirty();
+        spool_mark_rptr_ui_dirty();
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -1268,17 +1357,20 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
         }
         g_spool_server.enabled = 1u;
         spool_mark_prefs_dirty();
+        spool_mark_rptr_ui_dirty();
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "spooler format")) {
-        mc_buf_puts(resp, cap, &pos,
-                    mc_spool_server_format(&g_spool_server) ? "OK" : "ERR: no safe partition");
+        u32 ok = mc_spool_server_format(&g_spool_server);
+        if (ok) spool_mark_rptr_ui_dirty();
+        mc_buf_puts(resp, cap, &pos, ok ? "OK" : "ERR: no safe partition");
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "set spooler off")) {
         g_spool_server.enabled = 0u;
         spool_mark_prefs_dirty();
+        spool_mark_rptr_ui_dirty();
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -1294,10 +1386,19 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
         mc_buf_put_u32(resp, cap, &pos, g_spool_server.zones[SPOOL_ZONE_GRP].live_count);
         mc_buf_puts(resp, cap, &pos, " srv=");
         mc_buf_put_u32(resp, cap, &pos, g_spool_server.stat_served);
+        mc_buf_puts(resp, cap, &pos, " ttl=");
+        mc_buf_put_u32(resp, cap, &pos, mc_udiv32(g_spool_server.ttl_secs, 3600u));
+        mc_buf_puts(resp, cap, &pos, " fill=");
+        mc_buf_put_u32(resp, cap, &pos, spool_total_fill_pct(&g_spool_server));
+        mc_buf_puts(resp, cap, &pos, " nf=");
+        mc_buf_put_u32(resp, cap, &pos, g_spool_server.needs_format ? 1u : 0u);
+        mc_buf_puts(resp, cap, &pos, " ts=");
+        mc_buf_put_u32(resp, cap, &pos, spool_is_timesync_ok(node));
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "spooler clear")) {
         mc_spool_server_clear(&g_spool_server, g_spool_server.epoch_id + 1u);
+        spool_mark_rptr_ui_dirty();
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -1354,6 +1455,7 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
         }
         g_spool_server.ttl_secs = hrs * 3600u;
         spool_mark_prefs_dirty();
+        spool_mark_rptr_ui_dirty();
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -1583,6 +1685,9 @@ u32 mc_mcsp_client_start_session(McspClient *cli, const u8 peer_pub32[32],
     cli->final_ack_flags  = 0u;
     cli->final_ack_reason = 0u;
     cli->stat_rx_pages    = 0u;
+    cli->stat_rx_items    = 0u;
+    cli->last_snap_rem    = 0u;
+    cli->snap_total       = 0u;
 
     /* Find existing cursor for this (peer, zone_mask, sub_ver) if any */
     cli->active_epoch_id = 0u;
@@ -1724,6 +1829,14 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
     cli->active_epoch_id = hdr.epoch_id;
     cli->session_established = 1u;
     cli->stat_rx_pages++;
+    cli->last_snap_rem = hdr.snap_rem;
+    {
+        u32 est = (u32)cli->stat_rx_items + (u32)hdr.snap_rem;
+        if (est > (u32)cli->snap_total) {
+            cli->snap_total = (u16)(est > 65535u ? 65535u : est);
+        }
+    }
+    spool_mark_comp_ui_dirty();
     McspCursorSlot *cur = mc_mcsp_client_get_cursor(cli, peer_pub32, hdr.epoch_id,
                                                     cli->zone_mask, cli->sub_ver, 1u);
     if (!cur) return 1u;
@@ -1800,6 +1913,13 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
                     return 1u; /* Hold cursor before rec_seq! */
                 }
             }
+            if (rc == MCSP_INGEST_ACCEPTED && cli->stat_rx_items < 65535u) {
+                cli->stat_rx_items++;
+                u32 est = (u32)cli->stat_rx_items + (u32)hdr.snap_rem;
+                if (est > (u32)cli->snap_total) {
+                    cli->snap_total = (u16)(est > 65535u ? 65535u : est);
+                }
+            }
             cli->frag.valid = 0u;
             if (hdr.scan_end_seq > cur->cursor_ram) cur->cursor_ram = hdr.scan_end_seq;
             mcsp_maybe_commit_flash_cursor(cli, cur);
@@ -1851,7 +1971,16 @@ u32 mc_mcsp_client_handle_resp(McspClient *cli, NodeState *node,
                     break;
                 }
             }
+            if (rc == MCSP_INGEST_ACCEPTED && cli->stat_rx_items < 65535u) {
+                cli->stat_rx_items++;
+            }
             last_ok_seq = rec_seq;
+        }
+        {
+            u32 est = (u32)cli->stat_rx_items + (u32)hdr.snap_rem;
+            if (est > (u32)cli->snap_total) {
+                cli->snap_total = (u16)(est > 65535u ? 65535u : est);
+            }
         }
         if (!halted) {
             if (hdr.scan_end_seq > cur->cursor_ram) cur->cursor_ram = hdr.scan_end_seq;
@@ -1978,6 +2107,7 @@ u32 mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet 
             cli->active = 0u;
             cli->tx_state = MCSP_TX_IDLE;
             cli->frag.valid = 0u;
+            spool_mark_comp_ui_dirty();
             return 0u;
         }
         cli->retry_cnt++;
@@ -2041,6 +2171,7 @@ u32 mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet 
         u32 plen = mc_mcsp_encode_ack(&ack, plain, sizeof(plain));
         cli->tx_state = MCSP_TX_IDLE;
         cli->active   = 0u;
+        spool_mark_comp_ui_dirty();
         if (plen == 0u) return 0u;
         return build_encrypted_mcsp_tx(cli, node, plain, plen, 0u, 0u, out_pkt);
     }
@@ -2093,12 +2224,17 @@ u32 mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u3
         mc_buf_put_u32(resp, cap, &pos, g_mcsp_client.history_gap_seen);
         mc_buf_puts(resp, cap, &pos, " def=");
         mc_buf_put_u32(resp, cap, &pos, def_cnt);
+        mc_buf_puts(resp, cap, &pos, " rx=");
+        mc_buf_put_u32(resp, cap, &pos, g_mcsp_client.stat_rx_items);
+        mc_buf_puts(resp, cap, &pos, " rem=");
+        mc_buf_put_u32(resp, cap, &pos, g_mcsp_client.last_snap_rem);
         return pos;
     }
     if (mc_str_eq(cmd, cmd_len, "catchup stop")) {
         g_mcsp_client.active = 0u;
         g_mcsp_client.tx_state = MCSP_TX_IDLE;
         g_mcsp_client.frag.valid = 0u;
+        spool_mark_comp_ui_dirty();
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -2167,6 +2303,7 @@ u32 mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u3
     mc_mcsp_client_start_session(&g_mcsp_client, peer_pub,
                                  (u8)(MCSP_FLAG_ZONE_DM | MCSP_FLAG_ZONE_GRP),
                                  0u, ch_hashes, ch_cnt, sid);
+    spool_mark_comp_ui_dirty();
     u32 free_q = mc_companion_msgq_free_slots ? mc_companion_msgq_free_slots() : COMP_MSGQ_SLOTS;
     mc_buf_puts(resp, cap, &pos, "> catchup started (ch=");
     mc_buf_put_u32(resp, cap, &pos, ch_cnt);
@@ -2174,4 +2311,58 @@ u32 mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u3
     mc_buf_put_u32(resp, cap, &pos, free_q);
     mc_buf_puts(resp, cap, &pos, ")");
     return pos;
+}
+
+u32 mc_spool_ui_get_catchup_info(const NodeState *node, UiCatchupInfo *out) {
+    (void)node;
+    if (!out) return 0u;
+    memset(out, 0, sizeof(*out));
+    if (g_mcsp_client.active == 0u) return 0u;
+    out->active       = 1u;
+    out->paused_queue = g_mcsp_client.paused_queue ? 1u : 0u;
+    out->history_gap  = g_mcsp_client.history_gap_seen ? 1u : 0u;
+    out->page_seq     = g_mcsp_client.page_seq ? g_mcsp_client.page_seq : 1u;
+    out->rx_items     = g_mcsp_client.stat_rx_items;
+    out->snap_rem     = g_mcsp_client.last_snap_rem;
+    out->snap_total   = g_mcsp_client.snap_total;
+
+    /* Resolve peer display name from companion contacts, else fallback "#XXXX" */
+    u32 *ccnt_p = (u32 *)mc_weak_ptr(&g_comp_contact_cnt);
+    CompContact *ctbl = (CompContact *)mc_weak_ptr(g_comp_contacts);
+    u32 ccnt = ccnt_p ? *ccnt_p : 0u;
+    if (ccnt > COMP_MAX_CONTACTS) ccnt = COMP_MAX_CONTACTS;
+    u32 named = 0u;
+    for (u32 i = 0u; i < ccnt && ctbl; i++) {
+        if (memcmp(ctbl[i].pub_key, g_mcsp_client.peer_pub32, 32u) == 0 &&
+            ctbl[i].name[0] != 0u) {
+            u32 j = 0u;
+            while (j < sizeof(out->peer_name) - 1u && ctbl[i].name[j] != 0u) {
+                out->peer_name[j] = (char)ctbl[i].name[j];
+                j++;
+            }
+            out->peer_name[j] = '\0';
+            named = 1u;
+            break;
+        }
+    }
+    if (!named) {
+        static const char hx[] = "0123456789ABCDEF";
+        out->peer_name[0] = '#';
+        out->peer_name[1] = hx[g_mcsp_client.peer_pub32[0] >> 4];
+        out->peer_name[2] = hx[g_mcsp_client.peer_pub32[0] & 0x0Fu];
+        out->peer_name[3] = hx[g_mcsp_client.peer_pub32[1] >> 4];
+        out->peer_name[4] = hx[g_mcsp_client.peer_pub32[1] & 0x0Fu];
+        out->peer_name[5] = '\0';
+    }
+    return 1u;
+}
+
+void mc_spool_ui_stop_catchup(void) {
+    if (g_mcsp_client.active == 0u) return;
+    g_mcsp_client.active = 0u;
+    g_mcsp_client.frag.valid = 0u;
+    g_mcsp_client.final_ack_flags  = MCSP_ACK_FLAG_DONE;
+    g_mcsp_client.final_ack_reason = 3u; /* ABORT */
+    g_mcsp_client.tx_state = MCSP_TX_SEND_FINAL_ACK;
+    spool_mark_comp_ui_dirty();
 }

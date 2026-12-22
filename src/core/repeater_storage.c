@@ -478,7 +478,7 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
                 }
             } else if ((v = match_pfx(cur, "screen_home=")) != NULL) {
                 u32 hp = parse_scaled(v, 1u);
-                if (hp <= 4u) {
+                if (hp <= 5u) {
                     cp->screen_home     = (u8)hp;
                     g_rptr_screen_dirty = 1u;
                 }

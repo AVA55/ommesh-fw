@@ -1510,6 +1510,7 @@ static void test_sec16_companion_cli(void) {
     n = comp_cmd("mcep features");
     expect_has("comp: mcep features", t_resp, n, "peer_data:1");
     expect_has("comp: mcep tx_queue feature", t_resp, n, "tx_queue:1");
+    expect_has("comp: mcep spooler_client feature", t_resp, n, "spooler_client:1");
     n = comp_cmd("sensor scan");
     expect_cond("comp: sensor scan (not bare OK)", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "scan reply");
     n = comp_cmd("log");
@@ -4471,6 +4472,10 @@ static void test_sec23_issues_33_35(void) {
             expect_pfx("#86: rptr rejects timeout < 5", t_resp, n, "Err");
             n = rptr_cmd("get screen.home");
             expect_eq("#56: rptr default screen.home -> 0 (home)", t_resp, n, "> 0 (home)");
+            n = rptr_cmd("set screen.home archive");
+            expect_eq("#56: rptr set screen.home archive", t_resp, n, "OK");
+            n = rptr_cmd("get screen.home");
+            expect_eq("#56: rptr get screen.home -> 5 (archive)", t_resp, n, "> 5 (archive)");
             n = rptr_cmd("set screen.home radio");
             expect_eq("#56: rptr set screen.home radio", t_resp, n, "OK");
             n = rptr_cmd("get screen.home");

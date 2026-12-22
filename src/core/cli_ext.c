@@ -178,6 +178,8 @@ static const char *const k_mcep_feat_names[MCEP_FEAT_MAX] = {
     "alert_focus",    /* 0x15 */
     "alert_reminder", /* 0x16 */
     "tx_queue",       /* 0x17 */
+    "spooler",        /* 0x18 */
+    "spooler_client", /* 0x19 */
 };
 
 u32 mc_cli_format_mcep(NodeState *node, u8 *resp, u32 cap) {

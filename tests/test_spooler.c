@@ -15,6 +15,9 @@
 #include "mc_core.h"
 #include "mc_comp.h"
 #include "mc_spooler.h"
+#include "mc_ui.h"
+
+extern u32 mc_mcep_handle_cmd(NodeState *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 
 extern void mc_ed25519_from_seed(const u8 *seed32, u8 *prv64, u8 *pub32);
 extern u32  mc_ed25519_key_exchange(const u8 *prv64, const u8 *pub32, u8 *secret32);
@@ -1149,8 +1152,96 @@ static void test_t13_b1_ttl_boot_gen_and_clock_anchor(void) {
     t_pass("T13_b1_auto_bootgen_utc_anchor_and_skew_guard");
 }
 
+static u8 mcep_find_feat_ver(const u8 *info, u32 ilen, u8 feat_id) {
+    if (ilen < 12u || info[0] != MCEP_OPCODE || info[1] != MCEP_SUB_INFO) return 0u;
+    u32 vlen = info[9];
+    u32 foff = 10u + vlen;
+    if (foff >= ilen) return 0u;
+    u32 fcnt = info[foff];
+    for (u32 i = 0u; i < fcnt && (foff + 1u + i * 2u + 1u) < ilen; i++) {
+        if (info[foff + 1u + i * 2u] == feat_id) return info[foff + 2u + i * 2u];
+    }
+    return 0u;
+}
+
+static void test_t14_mcep_features_and_ui_getters(void) {
+    u8 req[2] = { MCEP_OPCODE, MCEP_SUB_INFO };
+    u8 out[128];
+    u8 resp[160];
+
+    /* 1. Companion advertises MCEP_FEAT_SPOOLER_CLIENT:1 */
+    u32 n = mc_mcep_handle_cmd(&g_comp, req, 2u, out, sizeof(out));
+    CHECK(n >= 16u, "t14_comp_mcep_info");
+    CHECK_EQ(mcep_find_feat_ver(out, n, MCEP_FEAT_SPOOLER_CLIENT), 1u, "t14_comp_has_spooler_client");
+    CHECK_EQ(mcep_find_feat_ver(out, n, MCEP_FEAT_SPOOLER), 0u, "t14_comp_no_server_feat");
+
+    /* 2. Repeater with spooler OFF omits MCEP_FEAT_SPOOLER */
+    mount_fresh_spooler(1u, 1u);
+    g_spool_server.enabled = 0u;
+    n = mc_mcep_handle_cmd(&g_spooler, req, 2u, out, sizeof(out));
+    CHECK(n >= 16u, "t14_rptr_mcep_info_off");
+    CHECK_EQ(mcep_find_feat_ver(out, n, MCEP_FEAT_SPOOLER), 0u, "t14_rptr_off_omits_spooler");
+    UiSpoolInfo si;
+    CHECK_EQ(mc_spool_ui_get_server_info(&g_spooler, &si), 0u, "t14_ui_info_hidden_when_off");
+
+    /* 3. Repeater with spooler ON advertises MCEP_FEAT_SPOOLER:1 & fills UiSpoolInfo */
+    g_spool_server.enabled = 1u;
+    Packet dm;
+    build_dm_pkt(&g_alice, &g_comp, 1770006000u, MC_TXT_TYPE_PLAIN, 0u,
+                 (const u8 *)"HelloArchive", 12u, &dm);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &dm, 1770006000u, 2u), 1u, "t14_arch_dm1");
+    n = mc_mcep_handle_cmd(&g_spooler, req, 2u, out, sizeof(out));
+    CHECK_EQ(mcep_find_feat_ver(out, n, MCEP_FEAT_SPOOLER), 1u, "t14_rptr_on_has_spooler");
+    CHECK_EQ(mc_spool_ui_get_server_info(&g_spooler, &si), 1u, "t14_ui_info_visible_when_on");
+    CHECK_EQ(si.enabled, 1u, "t14_ui_enabled");
+    CHECK_EQ(si.dm_cnt, 1u, "t14_ui_dm_cnt");
+    CHECK(si.fill_pct >= 1u && si.fill_pct <= 100u, "t14_ui_fill_pct");
+    CHECK_EQ(si.ttl_hours, 72u, "t14_ui_ttl_72h");
+
+    u32 sn = mc_spooler_cli(&g_spooler, (const u8 *)"spooler stats", 13u, resp, sizeof(resp));
+    CHECK(t_strfind((const char *)resp, sn, "ttl=72") >= 0, "t14_stats_has_ttl");
+    CHECK(t_strfind((const char *)resp, sn, "nf=0") >= 0, "t14_stats_has_nf0");
+
+    /* 4. Unformatted partition (needs_format=1) exposes UI warning & omits MCEP_FEAT_SPOOLER */
+    g_spool_server.enabled = 0u;
+    g_spool_server.partition_valid = 0u;
+    g_spool_server.needs_format = 1u;
+    n = mc_mcep_handle_cmd(&g_spooler, req, 2u, out, sizeof(out));
+    CHECK_EQ(mcep_find_feat_ver(out, n, MCEP_FEAT_SPOOLER), 0u, "t14_nf_omits_spooler_feat");
+    CHECK_EQ(mc_spool_ui_get_server_info(&g_spooler, &si), 1u, "t14_ui_info_visible_when_nf");
+    CHECK_EQ(si.needs_format, 1u, "t14_ui_nf_flag");
+    sn = mc_spooler_cli(&g_spooler, (const u8 *)"get spooler", 11u, resp, sizeof(resp));
+    CHECK(t_strfind((const char *)resp, sn, "needs_format") >= 0, "t14_get_spooler_nf");
+
+    /* 5. Companion Catch-Up UI getter & stop helper */
+    mc_mcsp_client_init(&g_mcsp_client);
+    UiCatchupInfo ci;
+    CHECK_EQ(mc_spool_ui_get_catchup_info(&g_comp, &ci), 0u, "t14_cu_idle_hidden");
+    mc_mcsp_client_start_session(&g_mcsp_client, g_spooler.pub_key, MCSP_FLAG_ZONE_DM, 0u, NULL, 0u, 0x1401u);
+    g_mcsp_client.page_seq = 3u;
+    g_mcsp_client.stat_rx_items = 7u;
+    g_mcsp_client.last_snap_rem = 5u;
+    g_mcsp_client.snap_total = 12u;
+    CHECK_EQ(mc_spool_ui_get_catchup_info(&g_comp, &ci), 1u, "t14_cu_active_visible");
+    CHECK_EQ(ci.page_seq, 3u, "t14_cu_page_3");
+    CHECK_EQ(ci.rx_items, 7u, "t14_cu_rx_7");
+    CHECK_EQ(ci.snap_rem, 5u, "t14_cu_rem_5");
+    CHECK(ci.peer_name[0] != '\0', "t14_cu_resolved_peer_name");
+    /* Unknown peer pubkey falls back to "#XXXX" */
+    g_mcsp_client.peer_pub32[0] = 0xAAu;
+    g_mcsp_client.peer_pub32[1] = 0x55u;
+    g_mcsp_client.peer_pub32[2] = 0xEEu;
+    CHECK_EQ(mc_spool_ui_get_catchup_info(&g_comp, &ci), 1u, "t14_cu_unknown_peer");
+    CHECK_MEM(ci.peer_name, "#AA55", 6u, "t14_cu_fallback_hex_name");
+    mc_spool_ui_stop_catchup();
+    CHECK_EQ(g_mcsp_client.active, 0u, "t14_cu_stopped");
+    CHECK_EQ(g_mcsp_client.tx_state, MCSP_TX_SEND_FINAL_ACK, "t14_cu_sends_abort_ack");
+    CHECK_EQ(g_mcsp_client.final_ack_reason, 3u, "t14_cu_abort_reason");
+    t_pass("T14_mcep_features_and_ui_getters");
+}
+
 int test_main(void) {
-    t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T13) ===\n");
+    t_puts("=== MCSP v2.2 Spooler Acceptance Suite (T01..T14) ===\n");
     make_node(&g_alice,   0x11u, MC_ADV_TYPE_CHAT);
     make_node(&g_bob,     0x44u, MC_ADV_TYPE_CHAT);
     make_node(&g_spooler, 0x77u, MC_ADV_TYPE_REPEATER);
@@ -1170,6 +1261,7 @@ int test_main(void) {
     test_t11_multihop_standard_repeaters();
     test_t12_prefs_persistence();
     test_t13_b1_ttl_boot_gen_and_clock_anchor();
+    test_t14_mcep_features_and_ui_getters();
 
     t_puts("=== ALL MCSP v2.2 SPOOLER TESTS PASSED ===\n");
     return 0;

@@ -4,6 +4,7 @@
  * ============================================================================ */
 #include "mc_core.h"
 #include "mc_net.h"
+#include "mc_ui.h"
 
 #ifndef OMMESH_BUILD_COMMIT
 #define OMMESH_BUILD_COMMIT "dev"
@@ -268,7 +269,36 @@ u32 mc_mqtt_format_status_json(const void *node_ptr, const u8 *model_cstr,
         pos = mqu_put_u32(out, cap, pos, g_node_stats.rx_air_secs);
         pos = mqu_puts(out, cap, pos, ",\"recv_errors\":");
         pos = mqu_put_u32(out, cap, pos, node->err_count);
-        pos = mqu_puts(out, cap, pos, "}}");
+        pos = mqu_putc(out, cap, pos, (u8)'}');
+        {
+            u32 (*sp_fn)(const NodeState *, UiSpoolInfo *) =
+                (u32 (*)(const NodeState *, UiSpoolInfo *))mc_weak_ptr((void *)mc_spool_ui_get_server_info);
+            UiSpoolInfo si;
+            if (sp_fn && sp_fn(node, &si) != 0u) {
+                pos = mqu_puts(out, cap, pos, ",\"spooler\":{\"enabled\":");
+                pos = mqu_puts(out, cap, pos, si.enabled ? "true" : "false");
+                pos = mqu_puts(out, cap, pos, ",\"mode\":\"");
+                pos = mqu_puts(out, cap, pos, si.public_mode ? "public" : "acl");
+                pos = mqu_puts(out, cap, pos, "\",\"dm\":");
+                pos = mqu_put_u32(out, cap, pos, si.dm_cnt);
+                pos = mqu_puts(out, cap, pos, ",\"grp\":");
+                pos = mqu_put_u32(out, cap, pos, si.grp_cnt);
+                pos = mqu_puts(out, cap, pos, ",\"fill_pct\":");
+                pos = mqu_put_u32(out, cap, pos, si.fill_pct);
+                pos = mqu_puts(out, cap, pos, ",\"ttl_h\":");
+                pos = mqu_put_u32(out, cap, pos, si.ttl_hours);
+                pos = mqu_puts(out, cap, pos, ",\"epoch\":");
+                pos = mqu_put_u32(out, cap, pos, si.epoch_id);
+                pos = mqu_puts(out, cap, pos, ",\"served\":");
+                pos = mqu_put_u32(out, cap, pos, si.served_cnt);
+                pos = mqu_puts(out, cap, pos, ",\"timesync\":");
+                pos = mqu_puts(out, cap, pos, si.timesync_ok ? "true" : "false");
+                pos = mqu_puts(out, cap, pos, ",\"needs_format\":");
+                pos = mqu_puts(out, cap, pos, si.needs_format ? "true" : "false");
+                pos = mqu_putc(out, cap, pos, (u8)'}');
+            }
+        }
+        pos = mqu_putc(out, cap, pos, (u8)'}');
     } else {
         pos = mqu_putc(out, cap, pos, (u8)'}');
     }

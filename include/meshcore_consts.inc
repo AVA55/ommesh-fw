@@ -532,7 +532,9 @@
 .equ MCEP_FEAT_ALERT_FOCUS,         0x15
 .equ MCEP_FEAT_ALERT_REMINDER,      0x16
 .equ MCEP_FEAT_TX_QUEUE,            0x17
-.equ MCEP_FEAT_MAX,                 0x17
+.equ MCEP_FEAT_SPOOLER,             0x18
+.equ MCEP_FEAT_SPOOLER_CLIENT,      0x19
+.equ MCEP_FEAT_MAX,                 0x19
 
 /* --- OTA Protocol (crates/meshcore/src/ota.rs) --- */
 .equ OTA_SECTOR_SIZE,               4096

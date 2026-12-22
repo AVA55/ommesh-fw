@@ -248,6 +248,10 @@ typedef struct {
     u32 tx_deadline_ms;
     u32 tag_seq;
     u32 stat_rx_pages;
+    u16 stat_rx_items;
+    u16 last_snap_rem;
+    u16 snap_total;
+    u16 _pad_stat;
     u8  peer_pub32[32];
     u16 sess_id;
     u16 page_seq;
@@ -354,6 +358,10 @@ void mc_mcsp_client_note_rx_path(McspClient *cli, u8 rx_hdr, u8 rx_path_len, con
 u32  mc_mcsp_client_retry_deferred(McspClient *cli, NodeState *node);
 u32  mc_mcsp_client_poll_tx(McspClient *cli, NodeState *node, u32 now_ms, Packet *out_pkt);
 u32  mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap);
+
+/* MCEP v4 capability discovery helpers */
+u32  mc_spool_mcep_server_active(void);
+u32  mc_spool_mcep_client_ready(void);
 
 /* Companion archived ingest (implemented in src/core/comp_rx.c) */
 u32 mc_companion_ingest_archived(NodeState *node, u32 spool_seq,

@@ -717,7 +717,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
     }
     if (mc_str_eq(cmd, cmd_len, "get screen.home")) {
         mc_cli_prefs_ensure_init();
-        u8 hp = (g_cli_prefs.screen_home <= 4u) ? g_cli_prefs.screen_home : 0u;
+        u8 hp = (g_cli_prefs.screen_home <= 5u) ? g_cli_prefs.screen_home : 0u;
         mc_buf_puts(resp, cap, &pos, "> ");
         mc_buf_put_u32(resp, cap, &pos, hp);
         mc_buf_puts(resp, cap, &pos, " (");
@@ -734,7 +734,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
             g_rptr_screen_dirty     = 1u;
             mc_buf_puts(resp, cap, &pos, "OK");
         } else {
-            mc_buf_puts(resp, cap, &pos, "Err - 0..4 or home|nodes|stats|radio|power");
+            mc_buf_puts(resp, cap, &pos, "Err - 0..5 or home|nodes|stats|radio|power|archive");
         }
         return pos;
     }

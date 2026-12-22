@@ -378,6 +378,11 @@ void role_on_ui_action(u32 act, u32 now_ms) {
     if (act == 5u) {
         rep_start_ble(123456u, 1u, now_ms + 300000u);
     }
+#if MC_HAS_WIFI
+    else if (act == 6u && g_spool_server.needs_format != 0u) {
+        rep_start_ble(123456u, 1u, now_ms + 300000u);
+    }
+#endif
 }
 
 void role_on_ota_post(u8 op, u32 now_ms) {
