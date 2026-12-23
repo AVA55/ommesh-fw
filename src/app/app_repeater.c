@@ -45,6 +45,7 @@ static u32            g_rptr_reply_link;
 static u32            g_last_adv_ms;
 static u32            g_adv_last_rtc;
 static u32            g_adv_sent_boot;
+static u32            g_adv_defer_until_ms;
 static u32            g_ble_cur_pin;
 static u32            g_ble_cur_is_ota;
 static u32            g_bridge_en;
@@ -722,6 +723,14 @@ void role_on_radio_rx(const u8 *raw, u32 raw_len, i8 snr, u8 rssi, u32 now_ms) {
             } else {
                 if (!app_plat_is_sim()) hal_delay_ms(300u);
                 rep_tx_packet_raw(&g_reply_pkt, 1u, 1u);
+                /* Space remote-CLI-triggered advert after the CLI reply so the admin
+                 * companion finishes RX/push before the 108B advert hits the air. */
+                if (!app_plat_is_sim() && (g_node_state.flags & NODE_FLAG_ADVERT) != 0u) {
+                    u32 cur_ms = hal_millis();
+                    u32 dl = cur_ms + 500u;
+                    g_adv_defer_until_ms = (dl != 0u) ? dl : 1u;
+                    mc_powersave_note_activity(cur_ms, 800u);
+                }
             }
             g_reply_pkt.payload_len = 0u;
             if (app_plat_comp_needs_1hz_ui_poll() != 0u) app_rt_refresh_ui(now_ms);
@@ -870,9 +879,12 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
     {
         u32 do_adv = 0u, save_clk = 0u, is_zh = 0u;
         if (g_node_state.flags & NODE_FLAG_ADVERT) {
-            is_zh = (g_node_state.flags & NODE_FLAG_ADVERT_ZEROHOP) != 0u;
-            g_node_state.flags = (u16)(g_node_state.flags & (u16)~(NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD | NODE_FLAG_ADVERT_ZEROHOP));
-            do_adv = 1u;
+            if (g_adv_defer_until_ms == 0u || (i32)(now_ms - g_adv_defer_until_ms) >= 0) {
+                g_adv_defer_until_ms = 0u;
+                is_zh = (g_node_state.flags & NODE_FLAG_ADVERT_ZEROHOP) != 0u;
+                g_node_state.flags = (u16)(g_node_state.flags & (u16)~(NODE_FLAG_ADVERT | NODE_FLAG_ADVERT_FLOOD | NODE_FLAG_ADVERT_ZEROHOP));
+                do_adv = 1u;
+            }
         } else if (g_adv_sent_boot == 0u) {
             u32 (*clk_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_timesync_get_clock_state);
             if (clk_fn && clk_fn() == TIME_CLOCK_TRUSTED) {
@@ -942,7 +954,7 @@ u32 role_is_busy(u32 now_ms, u32 *out_arm_ms, u32 *out_arm_alert_hold) {
     (void)now_ms;
 #endif
     *out_arm_ms = ms;
-    return (g_txq.count != 0u) || (g_net_reboot_at_ms != 0u);
+    return (g_txq.count != 0u) || (g_net_reboot_at_ms != 0u) || (g_adv_defer_until_ms != 0u);
 }
 
 /* ============================================================================

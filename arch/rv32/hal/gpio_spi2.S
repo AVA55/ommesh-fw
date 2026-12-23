@@ -271,6 +271,14 @@ hal_spi_xfer:
     fence   rw, rw
 
     sw      t1, GPIO_OUT_W1TS(t0)       /* CS HIGH */
+    lw      t5, GPIO_IN(t0)             /* sync APB posted write so NSS is high on pad */
+    fence   rw, rw
+    /* Hold NSS high >= 3 us (>= 480 cycles @ 160 MHz) so LR2021 finishes asserting
+     * BUSY (t_NSS_BUSY) and sees t_NSS_HIGH before the next hal_radio_busy() poll. */
+    li      t4, 240
+.Lxfer_cs_hold:
+    addi    t4, t4, -1
+    bnez    t4, .Lxfer_cs_hold
 .Lxfer_ret:
     ret
 .size hal_spi_xfer, .-hal_spi_xfer

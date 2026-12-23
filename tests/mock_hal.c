@@ -31,6 +31,8 @@ u32 mock_tx_count;
 u32 mock_set_rx_count;
 u8  mock_last_pa[4];
 u8  mock_last_txp[4];
+u32 mock_pa_writes;
+u32 mock_txp_writes;
 u8  mock_last_cad[8];
 u32 mock_last_sync;
 u32 mock_cal_seen;
@@ -43,6 +45,16 @@ u32 mock_rx_snr;
 u32 mock_rx_rssi;
 u32 mock_rx_has_crc = 1;
 u8  mock_rx_fifo[260];
+u8  mock_rx_fifo_stat1 = 0x04;
+u8  mock_stat1_fail_op; /* 1=fail next stat1 after SET_TX_PARAMS */
+u32 mock_stat1_fail_left;
+u16 mock_err_word;
+u32 mock_err_left;
+u32 mock_busy_post_polls;
+u32 mock_busy_cur;
+u32 mock_busy_stuck;
+u32 mock_busy_waited_total;
+u16 mock_last_op;
 
 void mock_hal_reset(void) {
     mock_cmd_count = 0;
@@ -64,6 +76,8 @@ void mock_hal_reset(void) {
     mock_set_rx_count = 0u;
     memset(mock_last_pa, 0, sizeof(mock_last_pa));
     memset(mock_last_txp, 0, sizeof(mock_last_txp));
+    mock_pa_writes = 0u;
+    mock_txp_writes = 0u;
     memset(mock_last_cad, 0, sizeof(mock_last_cad));
     mock_last_sync = 0;
     mock_cal_seen = 0;
@@ -75,6 +89,16 @@ void mock_hal_reset(void) {
     mock_rx_rssi = 0;
     mock_rx_has_crc = 1;
     memset(mock_rx_fifo, 0, sizeof(mock_rx_fifo));
+    mock_rx_fifo_stat1 = 0x04;
+    mock_stat1_fail_op = 0u;
+    mock_stat1_fail_left = 0u;
+    mock_err_word = 0u;
+    mock_err_left = 0u;
+    mock_busy_post_polls = 0u;
+    mock_busy_cur = 0u;
+    mock_busy_stuck = 0u;
+    mock_busy_waited_total = 0u;
+    mock_last_op = 0u;
 }
 
 void mock_hal_reset_state(void) { mock_hal_reset(); }
@@ -96,10 +120,21 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
     if (len < 2) return;
     u16 op = tx ? (u16)(((u16)tx[0] << 8) | tx[1]) : 0;
 
+    if (mock_busy_post_polls != 0u) {
+        mock_busy_cur = mock_busy_post_polls;
+    }
+
     if (op == 0) {
         if (!rx) return;
         rx[0] = 0x04;
         rx[1] = 0x00;
+        if (mock_stat1_fail_left != 0u &&
+            (mock_stat1_fail_op == 0u || mock_last_op == LR2021_CMD_SET_TX_PARAMS)) {
+            mock_stat1_fail_left--;
+            rx[0] = 0x01; /* CMD_FAIL (bits [3:1] == 0) */
+            mock_pending_cmd = 0;
+            return;
+        }
         u32 pend = mock_pending_cmd;
         mock_pending_cmd = 0;
 
@@ -113,7 +148,12 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
             return;
         }
         if (pend == LR2021_CMD_GET_ERRORS) {
-            if (len >= 4) { rx[2] = 0; rx[3] = 0; }
+            u16 ew = 0u;
+            if (mock_err_left != 0u) {
+                ew = mock_err_word;
+                mock_err_left--;
+            }
+            if (len >= 4) { rx[2] = (u8)(ew >> 8); rx[3] = (u8)ew; }
             return;
         }
         if (pend == LR2021_CMD_GET_RX_PKT_LENGTH) {
@@ -140,6 +180,7 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
     if (mock_cmd_count < 64) {
         mock_cmd_log[mock_cmd_count++] = op;
     }
+    mock_last_op = op;
 
     switch (op) {
     case LR2021_CMD_GET_RSSI_INST:
@@ -157,7 +198,9 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         break;
     }
     case LR2021_CMD_READ_RX_FIFO:
-        if (rx && len > 2) {
+        if (rx && len >= 2) {
+            rx[0] = mock_rx_fifo_stat1;
+            rx[1] = 0x00;
             u32 n = len - 2;
             if (n > sizeof(mock_rx_fifo)) n = sizeof(mock_rx_fifo);
             memcpy(rx + 2, mock_rx_fifo, n);
@@ -196,10 +239,16 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
         if (len >= 3) mock_last_sync = tx[2];
         break;
     case LR2021_CMD_SET_PA_CONFIG:
-        if (len >= 5) memcpy(mock_last_pa, tx + 2, 3);
+        if (len >= 5) {
+            memcpy(mock_last_pa, tx + 2, 3);
+            mock_pa_writes++;
+        }
         break;
     case LR2021_CMD_SET_TX_PARAMS:
-        if (len >= 4) memcpy(mock_last_txp, tx + 2, 2);
+        if (len >= 4) {
+            memcpy(mock_last_txp, tx + 2, 2);
+            mock_txp_writes++;
+        }
         break;
     case LR2021_CMD_SET_LORA_CAD_PARAMS:
         if (len >= 9) memcpy(mock_last_cad, tx + 2, 7);
@@ -215,13 +264,24 @@ void hal_spi_xfer(const u8 *tx, u8 *rx, u32 len) {
     case LR2021_CMD_SET_RX:
         mock_set_rx_count++;
         break;
+    case LR2021_CMD_SET_SLEEP:
+        mock_busy_stuck = 1u;
+        break;
     default:
         break;
     }
 }
 
-void hal_radio_reset(u32 level) { (void)level; mock_reset_count++; }
-u32  hal_radio_busy(void) { return 0; }
+void hal_radio_reset(u32 level) { (void)level; mock_busy_stuck = 0u; mock_reset_count++; }
+u32  hal_radio_busy(void) {
+    if (mock_busy_stuck != 0u) return 1u;
+    if (mock_busy_cur != 0u) {
+        mock_busy_cur--;
+        mock_busy_waited_total++;
+        return 1u;
+    }
+    return 0u;
+}
 void hal_radio_fem_mode(u32 mode) { mock_fem_mode = mode; mock_fem_calls++; }
 __attribute__((weak)) void hal_delay_ms(u32 ms) { mock_millis += ms; }
 __attribute__((weak)) u32  hal_millis(void) { return mock_millis; }

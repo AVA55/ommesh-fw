@@ -47,12 +47,18 @@ extern u8   mock_tx_fifo[260], mock_xosc_trim[4];
 extern u32  mock_millis, mock_tx_irq, mock_irq_read_ms;
 extern u8   mock_last_mod[4], mock_tx_mod[4];
 extern u32  mock_mod_writes, mock_tx_count, mock_set_rx_count, mock_fem_mode;
+extern u32  mock_pa_writes, mock_txp_writes;
+extern u8   mock_rx_fifo_stat1, mock_stat1_fail_op;
+extern u32  mock_stat1_fail_left, mock_err_left;
+extern u16  mock_err_word;
+extern u32  mock_busy_post_polls, mock_busy_waited_total;
 extern u32  lr2021_init(const void *cfg);
 extern u32  lr2021_set_rx(void);
 extern u32  lr2021_tx(const u8 *buf, u32 len);
 extern u32  lr2021_tx_cr(const u8 *buf, u32 len, u8 cr);
 extern i32  lr2021_poll_rx(u8 *buf, u32 max_len, i8 *out_snr, u8 *out_rssi);
-extern i32 lr2021_idle_rssi(u32 now_ms);
+extern i32  lr2021_idle_rssi(u32 now_ms);
+extern u32  lr2021_sleep(void);
 extern u32 mock_irq_flags;
 extern u32  lr2021_cad(void);
 static u32  s_lr_spin_mode;
@@ -685,6 +691,48 @@ int test_main(void) {
     CHECK_EQ(lr2021_cad(), 0, "lr2021_cad_clear");
     mock_hal_set_cad_irq((1u << 20) | (1u << 7)); /* CAD_DONE | CAD_DETECTED */
     CHECK_EQ(lr2021_cad(), 1, "lr2021_cad_busy");
+
+    /* Regressions: LR2021 SPI BUSY post-wait, PA/TX_PARAMS verify+retry, READ_RX_FIFO stat1 & sleep */
+    /* 1. READ_RX_FIFO bad stat1 (CMD_FAIL=0x01) must reject corrupted frame */
+    mock_rx_fifo_stat1 = 0x01u;
+    mock_hal_inject_rx(tx_msg, sizeof(tx_msg), 24, 90, (1u << 18) | (1u << 6));
+    CHECK_EQ(lr2021_poll_rx(raw2, sizeof(raw2), 0, 0), -1, "lr2021_rx_fifo_bad_stat1_drop");
+    mock_rx_fifo_stat1 = 0x04u;
+
+    /* 2. SET_TX_PARAMS CMD_FAIL on attempt 1 triggers PA+TX retry and succeeds on attempt 2 */
+    mock_hal_reset();
+    mock_busy_post_polls = 3u;
+    mock_stat1_fail_op = 1u;
+    mock_stat1_fail_left = 1u;
+    u32 ms_before = mock_millis;
+    CHECK_EQ(lr2021_init(g_node + NODE_OFF_RADIO), 0u, "lr2021_init_txp_stat1_retry_ok");
+    CHECK_EQ(mock_pa_writes, 2u, "lr2021_init_txp_retry_pa_cnt");
+    CHECK_EQ(mock_txp_writes, 2u, "lr2021_init_txp_retry_txp_cnt");
+    CHECK(mock_busy_waited_total >= 30u, "lr2021_post_xfer_busy_polled");
+    /* 315 ms = 10ms reset + 300ms boot + 5ms cal; 3-poll BUSY pulses must not burn hal_delay_ms(1) */
+    CHECK_EQ(mock_millis - ms_before, 315u, "lr2021_fast_busy_no_ms_sleep");
+
+    /* 3. CHIP_BUSY_ERR (0x0100) reported by GET_ERRORS after SET_TX_PARAMS triggers retry */
+    mock_hal_reset();
+    mock_err_word = 0x0100u; /* CHIP_BUSY_ERR (ignored by calib check mask 0xFCF8, caught by PA check) */
+    mock_err_left = 3u;      /* 2 earlier init GET_ERRORS + 1st PA verify -> 2nd PA verify clean */
+    CHECK_EQ(lr2021_init(g_node + NODE_OFF_RADIO), 0u, "lr2021_init_chip_busy_err_retry_ok");
+    CHECK_EQ(mock_txp_writes, 2u, "lr2021_init_chip_busy_err_txp_cnt");
+
+    /* 4. Persistent GET_ERRORS across all 3 PA attempts fails init (never boots silently at -17.5 dB) */
+    mock_hal_reset();
+    mock_err_word = 0x0100u;
+    mock_err_left = 10u;
+    CHECK_EQ(lr2021_init(g_node + NODE_OFF_RADIO), 6u, "lr2021_init_pa_persistent_err_fails");
+    CHECK_EQ(mock_txp_writes, 3u, "lr2021_init_pa_3_attempts");
+
+    /* 5. lr2021_sleep() does not wait on BUSY after SET_SLEEP (BUSY stays high in cold sleep) */
+    mock_hal_reset();
+    CHECK_EQ(lr2021_init(g_node + NODE_OFF_RADIO), 0u, "lr2021_reinit_before_sleep");
+    u32 sleep_ms0 = mock_millis;
+    CHECK_EQ(lr2021_sleep(), 0u, "lr2021_sleep_busy_high_ok");
+    CHECK_EQ(mock_millis - sleep_ms0, 0u, "lr2021_sleep_no_busy_timeout");
+
     t_pass("radio_lr2021_mock_init_tx_rx_cad");
 #else
     mock_hal_reset_state();
