@@ -45,11 +45,16 @@
 .equ ETHERTYPE_ARP,                0x0806
 .equ ETHERTYPE_EAPOL,              0x888E
 
-/* --- WPA2-PSK / EAPOL-Key (IEEE 802.11i) --- */
+/* --- WPA2-PSK / WPA3-SAE / EAPOL-Key (IEEE 802.11i / 802.11-2020) --- */
 .equ EAPOL_VER_2,                  2
 .equ EAPOL_TYPE_KEY,               3
 .equ EAPOL_KEY_DESC_RSN,           2
+.equ EAPOL_KEY_DESC_WPA1,          254
+.equ WPA2_KEY_INFO_VER_MASK,       0x0007
+.equ WPA2_KEY_INFO_VER_AKM,        0x0000
+.equ WPA2_KEY_INFO_VER_TKIP,       0x0001
 .equ WPA2_KEY_INFO_VER_AES,        0x0002
+.equ WPA2_KEY_INFO_VER_CMAC,       0x0003
 .equ WPA2_KEY_INFO_PAIRWISE,       0x0008
 .equ WPA2_KEY_INFO_INSTALL,        0x0040
 .equ WPA2_KEY_INFO_ACK,            0x0080
@@ -66,6 +71,29 @@
 .equ WPA2_PTK_LEN,                 48
 .equ WPA2_GTK_LEN,                 16
 .equ WPA2_NONCE_LEN,               32
+
+/* --- Negotiated AP Cipher / AKM / Capabilities & PHY TX Rates --- */
+.equ WIFI_CIPHER_NONE,             0
+.equ WIFI_CIPHER_TKIP,             2
+.equ WIFI_CIPHER_CCMP,             4
+
+.equ WIFI_AKM_OPEN,                0
+.equ WIFI_AKM_WPA1_PSK,            1
+.equ WIFI_AKM_WPA2_PSK,            2
+.equ WIFI_AKM_WPA2_SHA256,         6
+.equ WIFI_AKM_WPA3_SAE,            8
+
+.equ WIFI_APCAP_PMF_CAP,           0x01
+.equ WIFI_APCAP_PMF_REQ,           0x02
+.equ WIFI_APCAP_PMF_ON,            0x04
+.equ WIFI_APCAP_OFDM,              0x08
+.equ WIFI_APCAP_REQ_HT,            0x10
+.equ WIFI_APCAP_SAE_H2E,           0x20
+.equ WIFI_APCAP_WPA1,              0x40
+.equ WIFI_APCAP_PRIVACY,           0x80
+
+.equ WIFI_TX_RATE_1M,              0x00
+.equ WIFI_TX_RATE_6M,              0x0B
 
 /* --- WifiMacState Modes & FSM States --- */
 .equ WIFI_MODE_OFF,                0
@@ -119,7 +147,7 @@
 .equ WIFI_OFF_RX_COUNT,            320
 .equ WIFI_OFF_TX_COUNT,            324
 .equ WIFI_OFF_RSSI,                328
-.equ WIFI_STATE_SIZE,              384
+.equ WIFI_STATE_SIZE,              896
 
 /* --- IPv4 / ARP / ICMP / UDP / DHCP / DNS / SNTP / TCP Constants --- */
 .equ IP_PROTO_ICMP,                1

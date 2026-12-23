@@ -23,6 +23,27 @@ extern u32  mc_ccmp_encrypt(const u8 *tk16, const u8 *hdr24, const u8 *pn6,
                             const u8 *pt, u32 pt_len, u8 *out);
 extern i32  mc_ccmp_decrypt(const u8 *tk16, const u8 *hdr24, const u8 *in,
                             u32 in_len, u8 *out_pt);
+extern void mc_wpa2_kdf_sha256(const u8 *key, u32 key_len, const char *label,
+                               const u8 *data, u32 data_len, u8 *out, u32 out_len);
+extern void mc_hkdf_expand_sha256(const u8 *prk32, const char *info, u32 info_len,
+                                  u8 *out, u32 out_len);
+extern void mc_aes128_cmac(const u8 *key16, const u8 *msg, u32 msg_len, u8 *out16);
+extern void mc_tkip_michael(const u8 *key8, const u8 *da6, const u8 *sa6, u8 prio,
+                            const u8 *data, u32 len, u8 out8[8]);
+extern i32  mc_tkip_decrypt(const u8 *tk16, const u8 *rx_mic8, const u8 *hdr24,
+                            const u8 *in, u32 in_len, u8 *out_pt);
+extern u32  mc_sae_prepare_commit(void *ctx, const u8 *sta_mac6, const u8 *ap_mac6,
+                                  const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
+                                  u32 use_h2e, const u8 *rand32, const u8 *mask32);
+extern u32  mc_sae_build_commit_body(const void *ctx, u8 *out, u32 cap);
+extern i32  mc_sae_process_commit(void *ctx, const u8 *body, u32 body_len,
+                                  u8 *out_pmk32, u8 *out_pmkid16);
+extern u32  mc_sae_build_confirm_body(void *ctx, u8 *out, u32 cap);
+extern u32  mc_sae_verify_confirm(const void *ctx, const u8 *body, u32 body_len);
+extern u32  mc_wifi_parse_beacon_ies(const u8 *frame, u32 len,
+                                     u8 *out_ch, u8 *out_group, u8 *out_akm, u8 *out_caps,
+                                     u16 *out_basic_rates, u16 *out_supp_rates);
+extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap);
 
 /* --- Part 2: 802.11 MAC + WPA2-PSK + ESP-NOW prototypes --- */
 extern void mc_wifi_init(void *st, const u8 *mac6, u32 mode,
@@ -108,6 +129,7 @@ extern i32  mc_wifi_rt_timefetch_take(u8 *out_nonce8, u8 *out_tok85);
 extern void mc_wifi_rt_set_node(void *node);
 /* Exercise the device query fallback without starting the MQTT poller. */
 NodeState g_node_state;
+CliPrefs  g_cli_prefs;
 extern i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta);
 extern void mc_wifi_rt_mqtt_request_status(void);
 extern void mc_wifi_rt_set_noise_floor(i32 nf);
@@ -258,6 +280,9 @@ static u32 g_mock_bssid_sets   = 0;
 static u32 g_mock_bssid_clrs   = 0;
 static i32 g_mock_init_rc      = 0;
 static i32 g_mock_tx_ack_rc    = 1;
+static u32 g_mock_ch           = 1;
+static u32 g_mock_tx_rate      = 0;
+static i32 g_mock_rssi         = -50;
 
 void hal_wifi_read_mac(u8 *mac6) {
     mac6[0] = 0x02; mac6[1] = 0x50; mac6[2] = 0x4B; mac6[3] = 0x49; mac6[4] = 0x4F; mac6[5] = 0x01;
@@ -267,7 +292,9 @@ i32  hal_wifi_init(const u8 *mac6) {
     g_mock_init_cnt++;
     return g_mock_init_rc;
 }
-void hal_wifi_set_channel(u32 ch) { (void)ch; }
+void hal_wifi_set_channel(u32 ch) { g_mock_ch = ch; }
+void hal_wifi_set_tx_rate(u32 rate_code) { g_mock_tx_rate = rate_code; }
+i32  hal_wifi_last_rssi(void) { return g_mock_rssi; }
 void hal_wifi_set_bssid(const u8 *b) {
     if (!b || (b[0] | b[1] | b[2] | b[3] | b[4] | b[5]) == 0u) g_mock_bssid_clrs++;
     else g_mock_bssid_sets++;
@@ -3142,6 +3169,746 @@ static void test_wifi_liveness_regressions(void) {
     }
 }
 
+/* Helper: build a custom 802.11 Beacon frame with arbitrary IEs for real-world router tests */
+static u32 t_build_custom_beacon(const u8 bssid[6], const char *ssid, u8 ch, u16 cap_info,
+                                 const u8 *rates_ie, u32 rates_len,
+                                 const u8 *ext_ie, u32 ext_len,
+                                 const u8 *sec_ie, u32 sec_len,
+                                 const u8 *extra_ie, u32 extra_len,
+                                 u8 *out) {
+    u32 slen = (u32)strlen(ssid);
+    memset(out, 0, 36u);
+    out[0] = WLAN_SUB_BEACON;
+    memset(out + 4u, 0xFF, 6u);
+    memcpy(out + 10u, bssid, 6u);
+    memcpy(out + 16u, bssid, 6u);
+    out[32] = 100u; out[33] = 0u;
+    out[34] = (u8)(cap_info & 0xFFu);
+    out[35] = (u8)(cap_info >> 8);
+    u8 *p = out + 36u;
+    *p++ = 0u; *p++ = (u8)slen;
+    memcpy(p, ssid, slen); p += slen;
+    if (rates_ie && rates_len) { memcpy(p, rates_ie, rates_len); p += rates_len; }
+    *p++ = 3u; *p++ = 1u; *p++ = ch;
+    if (ext_ie && ext_len)     { memcpy(p, ext_ie, ext_len);     p += ext_len; }
+    if (sec_ie && sec_len)     { memcpy(p, sec_ie, sec_len);     p += sec_len; }
+    if (extra_ie && extra_len) { memcpy(p, extra_ie, extra_len); p += extra_len; }
+    return (u32)(p - out);
+}
+
+/* Helper: build an 802.11 FromDS EAPOL Data frame from AP -> STA */
+static u32 t_build_ap_eapol_frame(const u8 sta_mac[6], const u8 bssid[6], const u8 sa_mac[6],
+                                  u8 desc_type, u16 key_info, u16 key_len_fld,
+                                  const u8 replay8[8], const u8 nonce32[32],
+                                  const u8 *kd, u32 kd_len,
+                                  const u8 *kck16_or_null, u32 use_cmac,
+                                  u32 trailing_pad, u8 *out) {
+    u8 ep[384];
+    memset(ep, 0, sizeof(ep));
+    ep[0] = EAPOL_VER_2;
+    ep[1] = EAPOL_TYPE_KEY;
+    mc_wr_be16(ep + 2u, (u16)(95u + kd_len));
+    ep[4] = desc_type;
+    mc_wr_be16(ep + 5u, key_info);
+    mc_wr_be16(ep + 7u, key_len_fld);
+    memcpy(ep + 9u, replay8, 8u);
+    if (nonce32) memcpy(ep + 17u, nonce32, 32u);
+    mc_wr_be16(ep + 97u, (u16)kd_len);
+    if (kd && kd_len) memcpy(ep + 99u, kd, kd_len);
+    if (kck16_or_null) {
+        u8 mic[20];
+        if (use_cmac) mc_aes128_cmac(kck16_or_null, ep, 99u + kd_len, mic);
+        else          mc_hmac_sha1(kck16_or_null, 16u, ep, 99u + kd_len, mic);
+        memcpy(ep + 81u, mic, 16u);
+    }
+    /* 802.11 FromDS Data + LLC SNAP 0x888E + EAPOL (+ optional trailing pad) */
+    memset(out, 0, 24u);
+    out[0] = 0x08u; out[1] = WLAN_FC1_FROMDS;
+    memcpy(out + 4u,  sta_mac, 6u);
+    memcpy(out + 10u, bssid,   6u);
+    memcpy(out + 16u, sa_mac,  6u);
+    static const u8 k_llc_eapol[8] = { 0xAA,0xAA,0x03,0x00,0x00,0x00,0x88,0x8E };
+    memcpy(out + 24u, k_llc_eapol, 8u);
+    memcpy(out + 32u, ep, 99u + kd_len);
+    if (trailing_pad) memset(out + 32u + 99u + kd_len, 0, trailing_pad);
+    return 32u + 99u + kd_len + trailing_pad;
+}
+
+/* Helper: find IE by tag id inside an AssocReq (body starts at offset 28) */
+static const u8 *t_find_ie(const u8 *frame, u32 len, u32 start_off, u8 tag_id, u32 *out_len) {
+    u32 off = start_off;
+    while (off + 2u <= len) {
+        u8 id = frame[off], il = frame[off + 1u];
+        if (off + 2u + il > len) break;
+        if (id == tag_id) {
+            if (out_len) *out_len = il;
+            return frame + off + 2u;
+        }
+        off += 2u + il;
+    }
+    return NULL;
+}
+
+/* Helper: derive 48B PTK from PMK (either SHA-1 PRF-384 or KDF-SHA256-384) */
+static void t_derive_ptk_ref(const u8 pmk[32], const u8 a1[6], const u8 a2[6],
+                             const u8 n1[32], const u8 n2[32], u32 use_sha256, u8 out48[48]) {
+    u8 data[76];
+    if (memcmp(a1, a2, 6) < 0) { memcpy(data, a1, 6); memcpy(data + 6, a2, 6); }
+    else                       { memcpy(data, a2, 6); memcpy(data + 6, a1, 6); }
+    if (memcmp(n1, n2, 32) < 0) { memcpy(data + 12, n1, 32); memcpy(data + 44, n2, 32); }
+    else                        { memcpy(data + 12, n2, 32); memcpy(data + 44, n1, 32); }
+    if (use_sha256) mc_wpa2_kdf_sha256(pmk, 32u, "Pairwise key expansion", data, 76u, out48, 48u);
+    else            mc_wpa2_prf512(pmk, data, 76u, out48, 48u);
+}
+
+static void test_wifi_realworld_compat(void) {
+    /* 1. Official RFC 4493 AES-128-CMAC Vectors (0B, 16B, 40B, 64B) */
+    {
+        const u8 key[16] = {
+            0x2b,0x7e,0x15,0x16, 0x28,0xae,0xd2,0xa6,
+            0xab,0xf7,0x15,0x88, 0x09,0xcf,0x4f,0x3c
+        };
+        const u8 msg64[64] = {
+            0x6b,0xc1,0xbe,0xe2, 0x2e,0x40,0x9f,0x96, 0xe9,0x3d,0x7e,0x11, 0x73,0x93,0x17,0x2a,
+            0xae,0x2d,0x8a,0x57, 0x1e,0x03,0xac,0x9c, 0x9e,0xb7,0x6f,0xac, 0x45,0xaf,0x8e,0x51,
+            0x30,0xc8,0x1c,0x46, 0xa3,0x5c,0xe4,0x11, 0xe5,0xfb,0xc1,0x19, 0x1a,0x0a,0x52,0xef,
+            0xf6,0x9f,0x24,0x45, 0xdf,0x4f,0x9b,0x17, 0xad,0x2b,0x41,0x7b, 0xe6,0x6c,0x37,0x10
+        };
+        const u8 exp0[16]  = { 0xbb,0x1d,0x69,0x29, 0xe9,0x59,0x37,0x28, 0x7f,0xa3,0x7d,0x12, 0x9b,0x75,0x67,0x46 };
+        const u8 exp16[16] = { 0x07,0x0a,0x16,0xb4, 0x6b,0x4d,0x41,0x44, 0xf7,0x9b,0xdd,0x9d, 0xd0,0x4a,0x28,0x7c };
+        const u8 exp40[16] = { 0xdf,0xa6,0x67,0x47, 0xde,0x9a,0xe6,0x30, 0x30,0xca,0x32,0x61, 0x14,0x97,0xc8,0x27 };
+        const u8 exp64[16] = { 0x51,0xf0,0xbe,0xbf, 0x7e,0x3b,0x9d,0x92, 0xfc,0x49,0x74,0x17, 0x79,0x36,0x3c,0xfe };
+        u8 out[16];
+        mc_aes128_cmac(key, msg64, 0u,  out); CHECK_MEM(out, exp0,  16, "RFC 4493 CMAC 0B");
+        mc_aes128_cmac(key, msg64, 16u, out); CHECK_MEM(out, exp16, 16, "RFC 4493 CMAC 16B");
+        mc_aes128_cmac(key, msg64, 40u, out); CHECK_MEM(out, exp40, 16, "RFC 4493 CMAC 40B");
+        mc_aes128_cmac(key, msg64, 64u, out); CHECK_MEM(out, exp64, 16, "RFC 4493 CMAC 64B");
+
+        /* RFC 5869 TC1 HKDF-Expand-SHA256 */
+        const u8 prk[32] = {
+            0x07,0x77,0x09,0x36,0x2c,0x2e,0x32,0xdf, 0x0d,0xdc,0x3f,0x0d,0xc4,0x7b,0xba,0x63,
+            0x90,0xb6,0xc7,0x3b,0xb5,0x0f,0x9c,0x31, 0x22,0xec,0x84,0x4a,0xd7,0xc2,0xb3,0xe5
+        };
+        const u8 info[10] = { 0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9 };
+        const u8 exp_hkdf[42] = {
+            0x3c,0xb2,0x5f,0x25,0xfa,0xac,0xd5,0x7a, 0x90,0x43,0x4f,0x64,0xd0,0x36,0x2f,0x2a,
+            0x2d,0x2d,0x0a,0x90,0xcf,0x1a,0x5a,0x4c, 0x5d,0xb0,0x2d,0x56,0xec,0xc4,0xc5,0xbf,
+            0x34,0x00,0x72,0x08,0xd5,0xb8,0x87,0x18, 0x58,0x65
+        };
+        u8 hkdf_out[42];
+        mc_hkdf_expand_sha256(prk, (const char *)info, 10u, hkdf_out, 42u);
+        CHECK_MEM(hkdf_out, exp_hkdf, 42, "RFC 5869 HKDF-Expand-SHA256 TC1");
+
+        /* IEEE 802.11 KDF-SHA256-384 */
+        u8 k32[32], d76[76], kdf_out[48];
+        for (u32 i = 0; i < 32u; i++) k32[i] = (u8)(i + 1u);
+        for (u32 i = 0; i < 76u; i++) d76[i] = (u8)(0xA0u + i);
+        const u8 exp_kdf[48] = {
+            0x3c,0xef,0x72,0x4c,0x57,0xbd,0xcf,0x1b, 0xdb,0x10,0xf3,0x4a,0xd8,0x9c,0x38,0x14,
+            0x70,0x48,0x92,0x5a,0x77,0x58,0xcb,0x49, 0x3c,0x11,0x69,0xb4,0xcd,0x11,0x6e,0x23,
+            0x3c,0x38,0x03,0x18,0x28,0x46,0x66,0xc2, 0x1b,0x19,0xc2,0xf4,0xae,0x09,0xcc,0x3d
+        };
+        mc_wpa2_kdf_sha256(k32, 32u, "Pairwise key expansion", d76, 76u, kdf_out, 48u);
+        CHECK_MEM(kdf_out, exp_kdf, 48, "IEEE 802.11 KDF-SHA256-384");
+        t_pass("RFC 4493 AES-128-CMAC + RFC 5869 HKDF-Expand + IEEE 802.11 KDF-SHA256-384");
+    }
+
+    /* 2. IEEE 802.11i Michael MIC + Independent TKIP Broadcast Frame Decrypt + Tamper */
+    {
+        const u8 z8[8] = {0}, z6[6] = {0};
+        const u8 exp_empty[8] = { 0x82,0x92,0x5c,0x1c, 0xa1,0xd1,0x30,0xb8 };
+        u8 mic[8];
+        mc_tkip_michael(z8, z6, z6, 0u, z6, 0u, mic);
+        CHECK_MEM(mic, exp_empty, 8, "IEEE 802.11i Annex H Michael MIC (empty)");
+
+        const u8 k_m[8] = { 0,1,2,3,4,5,6,7 };
+        const u8 exp_m[8] = { 0x07,0xd8,0xcd,0x33, 0x88,0xc4,0x61,0xa8 };
+        mc_tkip_michael(k_m, z6, z6, 0u, (const u8 *)"M", 1u, mic);
+        CHECK_MEM(mic, exp_m, 8, "IEEE 802.11i Michael MIC ('M')");
+
+        /* Full independent Python-encrypted IEEE 802.11 TKIP broadcast frame (66B) */
+        const u8 tk[16]      = { 0x12,0x34,0x56,0x78,0x90,0xab,0xcd,0xef, 0x12,0x34,0x56,0x78,0x90,0xab,0xcd,0xef };
+        const u8 mic_key[8]  = { 0xa1,0xb2,0xc3,0xd4,0xe5,0xf6,0x07,0x18 };
+        u8 tkip_frame[66] = {
+            0x08,0x42,0x00,0x00, 0xff,0xff,0xff,0xff,0xff,0xff,
+            0x02,0x03,0x04,0x05,0x06,0x07, 0x02,0x03,0x04,0x05,0x06,0x07, 0x10,0x00,
+            0x55,0x75,0x66,0x60, 0x44,0x33,0x22,0x11,
+            0x99,0xe1,0x54,0x61,0x4d,0x08,0x4c,0xe6,0x19,0x0b,0x93,0x27,0xc9,0x0f,0x31,0x0f,
+            0x4a,0x22,0x57,0x48,0x7a,0x4c,0xb7,0x69,0x2a,0xf6,0x9a,0xa0,0xfe,0x90,0xa3,0x39,0x04,0x36
+        };
+        u8 pt[64];
+        i32 dlen = mc_tkip_decrypt(tk, mic_key, tkip_frame, tkip_frame + 24u, 42u, pt);
+        CHECK_EQ((u32)dlen, 22u, "TKIP decrypt len (8B LLC + 14B payload)");
+        CHECK_MEM(pt + 8u, "TKIP-ARP-TEST!", 14, "TKIP decrypted payload exact");
+        /* Flip 1 bit in ciphertext -> ICV/Michael rejects */
+        tkip_frame[40] ^= 0x01u;
+        CHECK(mc_tkip_decrypt(tk, mic_key, tkip_frame, tkip_frame + 24u, 42u, pt) < 0, "TKIP tamper rejected");
+        tkip_frame[40] ^= 0x01u;
+        /* Wrong Michael key -> rejected */
+        u8 bad_mk[8]; memcpy(bad_mk, mic_key, 8); bad_mk[0] ^= 1u;
+        CHECK(mc_tkip_decrypt(tk, bad_mk, tkip_frame, tkip_frame + 24u, 42u, pt) < 0, "TKIP bad Michael key rejected");
+        t_pass("IEEE 802.11i Michael MIC + TKIP Phase1/2 + RC4 + ICV decrypt & tamper");
+    }
+
+    /* 3. WPA/WPA2 Mixed (Group=TKIP, Pairwise=TKIP+CCMP), Large M3 (168B KDE), Bridged SA, Pad & Retransmit M3 */
+    {
+        static u8 sta[WIFI_STATE_SIZE] ALIGN4;
+        static u8 rx[512] ALIGN4;
+        static u8 tx[512] ALIGN4;
+        static u8 eth[512] ALIGN4;
+        const u8 sta_mac[6] = { 0x02,0x11,0x22,0x33,0x44,0x55 };
+        const u8 bssid[6]   = { 0x02,0x03,0x04,0x05,0x06,0x07 };
+        const u8 bridge_sa[6] = { 0x02,0x99,0x88,0x77,0x66,0x55 }; /* CAPsMAN / bridged SA != BSSID */
+        const u8 rates_bg[10] = { 0x01,8, 0x82,0x84,0x8B,0x96, 0x0C,0x12,0x18,0x24 };
+        const u8 ext_24b[6]   = { 0x32,4, 0xB0,0x48,0x60,0x6C }; /* 24 Mbps basic in Extended Rates! */
+        /* RSN IE: Group=TKIP(02), Pairwise={TKIP(02), CCMP(04)}, AKM=PSK(02) */
+        const u8 rsn_mixed[26] = {
+            0x30, 24, 0x01,0x00,
+            0x00,0x0F,0xAC,0x02,              /* Group = TKIP */
+            0x02,0x00,                        /* Pairwise count = 2 */
+            0x00,0x0F,0xAC,0x02,              /* TKIP */
+            0x00,0x0F,0xAC,0x04,              /* CCMP */
+            0x01,0x00, 0x00,0x0F,0xAC,0x02,   /* AKM = PSK */
+            0x00,0x00
+        };
+        mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, (const u8 *)"MixedAP", 7, (const u8 *)"mixedpass123", 12);
+        u32 blen = t_build_custom_beacon(bssid, "MixedAP", 6, 0x0411,
+                                         rates_bg, sizeof(rates_bg), ext_24b, sizeof(ext_24b),
+                                         rsn_mixed, sizeof(rsn_mixed), NULL, 0, rx);
+        u32 tx_l = 0, eth_l = 0;
+        i32 ev = mc_wifi_handle_rx(sta, rx, blen, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ((u32)ev, 3u, "MixedAP: Beacon accepted");
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_AUTH, "MixedAP: -> AUTH");
+
+        /* Feed Open Auth Resp -> STA sends AssocReq */
+        memset(rx, 0, 30u);
+        rx[0] = WLAN_SUB_AUTH; memcpy(rx + 4, sta_mac, 6); memcpy(rx + 10, bssid, 6); memcpy(rx + 16, bssid, 6);
+        rx[26] = 2u; /* seq=2, status=0 */
+        ev = mc_wifi_handle_rx(sta, rx, 30u, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_ASSOC, "MixedAP: -> ASSOC");
+        /* Verify AssocReq echoes Group=TKIP in RSN IE and mirrors 24M basic bit in Tag 50! */
+        u32 ie_l = 0;
+        const u8 *ie_rsn = t_find_ie(tx, tx_l, 28u, 0x30u, &ie_l);
+        CHECK(ie_rsn != NULL && ie_l == 20u, "MixedAP: AssocReq has 20B RSN body");
+        CHECK_EQ(ie_rsn[5], WIFI_CIPHER_TKIP, "MixedAP: AssocReq RSN echoes Group=TKIP(02)");
+        CHECK_EQ(ie_rsn[11], WIFI_CIPHER_CCMP, "MixedAP: AssocReq RSN selects Pairwise=CCMP(04)");
+        const u8 *ie_ext = t_find_ie(tx, tx_l, 28u, 0x32u, &ie_l);
+        CHECK(ie_ext != NULL && ie_l == 4u && ie_ext[0] == 0xB0u, "MixedAP: AssocReq mirrors 24M basic in Tag 50");
+
+        /* Feed AssocResp -> EAPOL_M1 */
+        memset(rx, 0, 30u);
+        rx[0] = WLAN_SUB_ASSOC_RESP; memcpy(rx + 4, sta_mac, 6); memcpy(rx + 10, bssid, 6); memcpy(rx + 16, bssid, 6);
+        rx[28] = 1u; rx[29] = 0xC0u;
+        mc_wifi_handle_rx(sta, rx, 30u, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_EAPOL_M1, "MixedAP: -> EAPOL_M1");
+
+        /* Send M1 with bridged SA != BSSID + 4B trailing padding -> STA returns M2 */
+        u8 anonce[32], replay[8] = {0,0,0,0,0,0,0,1};
+        for (u32 i = 0; i < 32u; i++) anonce[i] = (u8)(0x30 + i);
+        u32 m1l = t_build_ap_eapol_frame(sta_mac, bssid, bridge_sa, EAPOL_KEY_DESC_RSN,
+                                         WPA2_M1_INFO, 16u, replay, anonce, NULL, 0, NULL, 0, 4u, rx);
+        ev = mc_wifi_handle_rx(sta, rx, m1l, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_EAPOL_M3, "MixedAP: bridged+padded M1 accepted -> M3");
+        /* Extract STA SNonce from M2 (24B hdr + 8B LLC + 17B = offset 49) */
+        u8 snonce[32], ptk[48];
+        memcpy(snonce, tx + 32u + 17u, 32u);
+        t_derive_ptk_ref(sta + WIFI_OFF_PMK, sta_mac, bssid, anonce, snonce, 0u, ptk);
+        /* Verify M2 MIC */
+        u8 m2_ep[160], m2_mic[20];
+        u32 m2_eplen = tx_l - 32u;
+        memcpy(m2_ep, tx + 32u, m2_eplen);
+        u8 m2_rx_mic[16]; memcpy(m2_rx_mic, m2_ep + 81u, 16u);
+        memset(m2_ep + 81u, 0, 16u);
+        mc_hmac_sha1(ptk, 16u, m2_ep, m2_eplen, m2_mic);
+        CHECK_MEM(m2_mic, m2_rx_mic, 16, "MixedAP: M2 HMAC-SHA1 MIC valid");
+
+        /* Build large M3 (160B plaintext -> 168B wrapped, > old 136B limit!) containing:
+         *   26B RSN IE + 94B vendor dummy KDE + 40B 32-byte TKIP GTK KDE (tk + mic_key) */
+        u8 kd_plain[160], kd_wrap[168];
+        memset(kd_plain, 0, sizeof(kd_plain));
+        memcpy(kd_plain, rsn_mixed, 26u);
+        kd_plain[26] = 0xDDu; kd_plain[27] = 92u; /* 94B padding KDE */
+        u32 go = 120u;
+        kd_plain[go + 0] = 0xDDu; kd_plain[go + 1] = 38u; /* 4 + 2 + 32 */
+        kd_plain[go + 2] = 0x00u; kd_plain[go + 3] = 0x0Fu; kd_plain[go + 4] = 0xACu; kd_plain[go + 5] = 0x01u;
+        kd_plain[go + 6] = 0x01u; kd_plain[go + 7] = 0x00u;
+        const u8 tk[16]     = { 0x12,0x34,0x56,0x78,0x90,0xab,0xcd,0xef, 0x12,0x34,0x56,0x78,0x90,0xab,0xcd,0xef };
+        const u8 mic_key[8] = { 0xa1,0xb2,0xc3,0xd4,0xe5,0xf6,0x07,0x18 };
+        memcpy(kd_plain + go + 8u,  tk, 16u);
+        memcpy(kd_plain + go + 24u, mic_key, 8u);
+        u32 wl = mc_aes_key_wrap(ptk + 16u, kd_plain, 20u, kd_wrap);
+        CHECK_EQ(wl, 168u, "MixedAP: large 168B M3 Key Data wrapped");
+
+        replay[7] = 2u;
+        u32 m3l = t_build_ap_eapol_frame(sta_mac, bssid, bridge_sa, EAPOL_KEY_DESC_RSN,
+                                         WPA2_M3_INFO, 16u, replay, anonce, kd_wrap, wl, ptk, 0, 6u, rx);
+        ev = mc_wifi_handle_rx(sta, rx, m3l, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "MixedAP: 168B padded M3 -> CONNECTED");
+        CHECK((sta[WIFI_OFF_FLAGS] & WIFI_FLG_GTK_VALID) != 0u, "MixedAP: TKIP GTK installed");
+
+        /* Feed the same Python-encrypted broadcast TKIP frame into mc_wifi_handle_rx -> Ethernet ARP! */
+        const u8 tkip_bcast[66] = {
+            0x08,0x42,0x00,0x00, 0xff,0xff,0xff,0xff,0xff,0xff,
+            0x02,0x03,0x04,0x05,0x06,0x07, 0x02,0x03,0x04,0x05,0x06,0x07, 0x10,0x00,
+            0x55,0x75,0x66,0x60, 0x44,0x33,0x22,0x11,
+            0x99,0xe1,0x54,0x61,0x4d,0x08,0x4c,0xe6,0x19,0x0b,0x93,0x27,0xc9,0x0f,0x31,0x0f,
+            0x4a,0x22,0x57,0x48,0x7a,0x4c,0xb7,0x69,0x2a,0xf6,0x9a,0xa0,0xfe,0x90,0xa3,0x39,0x04,0x36
+        };
+        ev = mc_wifi_handle_rx(sta, tkip_bcast, sizeof(tkip_bcast), tx, &tx_l, eth, &eth_l);
+        CHECK_EQ((u32)ev, 1u, "MixedAP: STA decrypted broadcast TKIP GTK frame");
+        CHECK_EQ(eth_l, 28u, "MixedAP: decrypted eth len == 14 + 14");
+        CHECK(eth[12] == 0x08u && eth[13] == 0x06u, "MixedAP: decrypted ARP ethertype");
+        CHECK_MEM(eth + 14u, "TKIP-ARP-TEST!", 14, "MixedAP: broadcast TKIP payload exact");
+
+        /* Retransmitted M3 in WIFI_ST_CONNECTED -> STA stays CONNECTED and sends plaintext M4 */
+        tx_l = 0u;
+        ev = mc_wifi_handle_rx(sta, rx, m3l, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ((u32)ev, 3u, "MixedAP: retransmitted M3 answered");
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "MixedAP: stays CONNECTED after re-M3");
+        CHECK(tx_l >= 131u && !(tx[1] & WLAN_FC1_PROTECTED), "MixedAP: re-M3 reply M4 is unencrypted");
+        t_pass("WPA/WPA2 Mixed (TKIP GTK RX) + 168B M3 + Bridged SA + Padding + Re-M3");
+    }
+
+    /* 4. WPA1-PSK (Vendor IE 00:50:F2:01, CCMP Pairwise, Desc 254) + 802.11g/n-Only AP (OFDM 6M + HT Cap) */
+    {
+        static u8 sta[WIFI_STATE_SIZE] ALIGN4;
+        static u8 rx[512] ALIGN4;
+        static u8 tx[512] ALIGN4;
+        static u8 eth[512] ALIGN4;
+        const u8 sta_mac[6] = { 0x02,0x21,0x22,0x23,0x24,0x25 };
+        const u8 bssid[6]   = { 0x02,0xB1,0xB2,0xB3,0xB4,0xB5 };
+
+        /* 4A: 802.11g/n-only AP: Basic 6/12/24M, NO 11b rates, Ext contains 0xFF (BSS_MEMBERSHIP_HT) */
+        const u8 rates_ofdm[10] = { 0x01,8, 0x8C,0x12,0x98,0x24, 0xB0,0x48,0x60,0x6C };
+        const u8 ext_htreq[3]   = { 0x32,1, 0xFF };
+        const u8 rsn_ccmp[22]   = {
+            0x30,20, 0x01,0x00, 0x00,0x0F,0xAC,0x04, 0x01,0x00, 0x00,0x0F,0xAC,0x04,
+            0x01,0x00, 0x00,0x0F,0xAC,0x02, 0x00,0x00
+        };
+        u32 blen = t_build_custom_beacon(bssid, "OfdmOnlyN", 11, 0x0411,
+                                         rates_ofdm, sizeof(rates_ofdm), ext_htreq, sizeof(ext_htreq),
+                                         rsn_ccmp, sizeof(rsn_ccmp), NULL, 0, rx);
+        u8 ch = 0, grp = 0, akm = 0, caps = 0; u16 br = 0, sr = 0;
+        CHECK_EQ(mc_wifi_parse_beacon_ies(rx, blen, &ch, &grp, &akm, &caps, &br, &sr), 1u, "OFDM-N: Beacon parsed");
+        CHECK((caps & WIFI_APCAP_OFDM) != 0u, "OFDM-N: detected OFDM-only AP");
+        CHECK((caps & WIFI_APCAP_REQ_HT) != 0u, "OFDM-N: detected require-HT (0xFF)");
+
+        mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, (const u8 *)"OfdmOnlyN", 9, (const u8 *)"ofdmpass123", 11);
+        u32 tx_l = 0, eth_l = 0;
+        mc_wifi_handle_rx(sta, rx, blen, tx, &tx_l, eth, &eth_l);
+        memset(rx, 0, 30u); rx[0] = WLAN_SUB_AUTH;
+        memcpy(rx + 4, sta_mac, 6); memcpy(rx + 10, bssid, 6); memcpy(rx + 16, bssid, 6); rx[26] = 2u;
+        mc_wifi_handle_rx(sta, rx, 30u, tx, &tx_l, eth, &eth_l);
+        u32 ie_l = 0;
+        const u8 *ie_r = t_find_ie(tx, tx_l, 28u, 0x01u, &ie_l);
+        CHECK(ie_r != NULL && ie_l == 8u && ie_r[0] == 0x8Cu && ie_r[2] == 0x98u && ie_r[4] == 0xB0u,
+              "OFDM-N: AssocReq Tag 1 has OFDM rates only + mirrored basic 6/12/24M");
+        const u8 *ie_ht = t_find_ie(tx, tx_l, 28u, 45u, &ie_l);
+        CHECK(ie_ht != NULL && ie_l == 26u && ie_ht[3] == 0xFFu,
+              "OFDM-N: AssocReq includes 26B HT Capabilities IE (MCS0-7)");
+
+        /* 4B: Legacy WPA1-PSK (Vendor IE 00:50:F2:01, Group=TKIP, Pairwise=CCMP, Desc 254) */
+        const u8 rates_b[10] = { 0x01,8, 0x82,0x84,0x8B,0x96, 0x0C,0x12,0x18,0x24 };
+        const u8 wpa1_ie[24] = {
+            0xDD,22, 0x00,0x50,0xF2,0x01, 0x01,0x00,
+            0x00,0x50,0xF2,0x02, /* Group = TKIP */
+            0x01,0x00, 0x00,0x50,0xF2,0x04, /* Pairwise = CCMP */
+            0x01,0x00, 0x00,0x50,0xF2,0x02  /* AKM = PSK */
+        };
+        blen = t_build_custom_beacon(bssid, "OldWpa1", 1, 0x0411,
+                                     rates_b, sizeof(rates_b), NULL, 0,
+                                     wpa1_ie, sizeof(wpa1_ie), NULL, 0, rx);
+        mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, (const u8 *)"OldWpa1", 7, (const u8 *)"wpa1pass123", 11);
+        mc_wifi_handle_rx(sta, rx, blen, tx, &tx_l, eth, &eth_l);
+        memset(rx, 0, 30u); rx[0] = WLAN_SUB_AUTH;
+        memcpy(rx + 4, sta_mac, 6); memcpy(rx + 10, bssid, 6); memcpy(rx + 16, bssid, 6); rx[26] = 2u;
+        mc_wifi_handle_rx(sta, rx, 30u, tx, &tx_l, eth, &eth_l);
+        const u8 *ie_w1 = t_find_ie(tx, tx_l, 28u, 0xDDu, &ie_l);
+        CHECK(ie_w1 != NULL && ie_l == 22u && ie_w1[3] == 0x01u, "WPA1: AssocReq sends Vendor IE 00:50:F2:01");
+        memset(rx, 0, 30u); rx[0] = WLAN_SUB_ASSOC_RESP;
+        memcpy(rx + 4, sta_mac, 6); memcpy(rx + 10, bssid, 6); memcpy(rx + 16, bssid, 6); rx[28] = 1u;
+        mc_wifi_handle_rx(sta, rx, 30u, tx, &tx_l, eth, &eth_l);
+
+        u8 anonce[32], snonce[32], ptk[48], replay[8] = {0,0,0,0,0,0,0,1};
+        for (u32 i = 0; i < 32u; i++) anonce[i] = (u8)(0x50 + i);
+        u32 m1l = t_build_ap_eapol_frame(sta_mac, bssid, bssid, EAPOL_KEY_DESC_WPA1,
+                                         WPA2_M1_INFO, 16u, replay, anonce, NULL, 0, NULL, 0, 0, rx);
+        mc_wifi_handle_rx(sta, rx, m1l, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(tx[32u + 4u], EAPOL_KEY_DESC_WPA1, "WPA1: M2 uses EAPOL desc type 254");
+        memcpy(snonce, tx + 32u + 17u, 32u);
+        t_derive_ptk_ref(sta + WIFI_OFF_PMK, sta_mac, bssid, anonce, snonce, 0u, ptk);
+        /* WPA1 M3: plaintext WPA1 IE, no SECURE/ENCRYPTED bit */
+        replay[7] = 2u;
+        u16 wpa1_m3_info = (u16)(WPA2_KEY_INFO_MIC | WPA2_KEY_INFO_ACK | WPA2_KEY_INFO_INSTALL |
+                                 WPA2_KEY_INFO_PAIRWISE | WPA2_KEY_INFO_VER_AES);
+        u32 m3l = t_build_ap_eapol_frame(sta_mac, bssid, bssid, EAPOL_KEY_DESC_WPA1,
+                                         wpa1_m3_info, 16u, replay, anonce, wpa1_ie, 24u, ptk, 0, 0, rx);
+        mc_wifi_handle_rx(sta, rx, m3l, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "WPA1: M3 -> CONNECTED");
+        u16 m4_kinfo = (u16)(((u16)tx[32u + 5u] << 8) | tx[32u + 6u]);
+        CHECK_EQ((u32)(m4_kinfo & WPA2_KEY_INFO_SECURE), 0u, "WPA1: M4 clears SECURE bit");
+        /* WPA1 Group Key M1 (raw 32B TKIP GTK wrapped with AES-KW) -> STA installs GTK */
+        u8 gtk32[32], gtk_wrap[40];
+        for (u32 i = 0; i < 32u; i++) gtk32[i] = (u8)(0x70 + i);
+        mc_aes_key_wrap(ptk + 16u, gtk32, 4u, gtk_wrap);
+        replay[7] = 3u;
+        u16 g1_info = (u16)(WPA2_KEY_INFO_MIC | WPA2_KEY_INFO_ACK | WPA2_KEY_INFO_SECURE |
+                            WPA2_KEY_INFO_VER_AES | (1u << 4));
+        u32 g1l = t_build_ap_eapol_frame(sta_mac, bssid, bssid, EAPOL_KEY_DESC_WPA1,
+                                         g1_info, 32u, replay, anonce, gtk_wrap, 40u, ptk, 0, 0, rx);
+        mc_wifi_handle_rx(sta, rx, g1l, tx, &tx_l, eth, &eth_l);
+        CHECK((sta[WIFI_OFF_FLAGS] & WIFI_FLG_GTK_VALID) != 0u, "WPA1: Group Key M1 installed 32B TKIP GTK");
+        CHECK_MEM(sta + WIFI_OFF_GTK, gtk32, 16, "WPA1: GTK matches exact");
+        t_pass("802.11g/n-Only OFDM+HT Cap & Legacy WPA1-PSK (Desc 254 + Group Key M1)");
+    }
+
+    /* 5. WPA2-PSK-SHA256 (AKM 06, Key Desc Ver 3, AES-CMAC) + 802.11w PMF Protected Deauth */
+    {
+        static u8 sta[WIFI_STATE_SIZE] ALIGN4;
+        static u8 rx[512] ALIGN4;
+        static u8 tx[512] ALIGN4;
+        static u8 eth[512] ALIGN4;
+        const u8 sta_mac[6] = { 0x02,0x31,0x32,0x33,0x34,0x35 };
+        const u8 bssid[6]   = { 0x02,0xC1,0xC2,0xC3,0xC4,0xC5 };
+        const u8 rates_b[10] = { 0x01,8, 0x82,0x84,0x8B,0x96, 0x0C,0x12,0x18,0x24 };
+        /* RSN IE: Group=CCMP, Pairwise=CCMP, AKM=PSK-SHA256(06), RSN Caps=0x00C0 (MFPC|MFPR) */
+        const u8 rsn_pmf[22] = {
+            0x30,20, 0x01,0x00, 0x00,0x0F,0xAC,0x04, 0x01,0x00, 0x00,0x0F,0xAC,0x04,
+            0x01,0x00, 0x00,0x0F,0xAC,0x06, 0xC0,0x00
+        };
+        mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, (const u8 *)"PmfRouter", 9, (const u8 *)"pmfsecret99", 11);
+        u32 blen = t_build_custom_beacon(bssid, "PmfRouter", 6, 0x0411,
+                                         rates_b, sizeof(rates_b), NULL, 0,
+                                         rsn_pmf, sizeof(rsn_pmf), NULL, 0, rx);
+        u32 tx_l = 0, eth_l = 0;
+        mc_wifi_handle_rx(sta, rx, blen, tx, &tx_l, eth, &eth_l);
+        memset(rx, 0, 30u); rx[0] = WLAN_SUB_AUTH;
+        memcpy(rx + 4, sta_mac, 6); memcpy(rx + 10, bssid, 6); memcpy(rx + 16, bssid, 6); rx[26] = 2u;
+        mc_wifi_handle_rx(sta, rx, 30u, tx, &tx_l, eth, &eth_l);
+        u32 ie_l = 0;
+        const u8 *ie_r = t_find_ie(tx, tx_l, 28u, 0x30u, &ie_l);
+        CHECK(ie_r != NULL && ie_r[17] == 0x06u && (ie_r[18] & 0x80u) != 0u,
+              "PMF-SHA256: AssocReq advertises AKM 06 + MFPC");
+        memset(rx, 0, 30u); rx[0] = WLAN_SUB_ASSOC_RESP;
+        memcpy(rx + 4, sta_mac, 6); memcpy(rx + 10, bssid, 6); memcpy(rx + 16, bssid, 6); rx[28] = 1u;
+        mc_wifi_handle_rx(sta, rx, 30u, tx, &tx_l, eth, &eth_l);
+
+        /* 4-Way Handshake with Key Desc Ver 3 (KDF-SHA256-384 + AES-CMAC MIC) + GTK + IGTK KDE */
+        u8 anonce[32], snonce[32], ptk[48], replay[8] = {0,0,0,0,0,0,0,1};
+        for (u32 i = 0; i < 32u; i++) anonce[i] = (u8)(0x80 + i);
+        u16 m1_v3 = (u16)(WPA2_KEY_INFO_ACK | WPA2_KEY_INFO_PAIRWISE | WPA2_KEY_INFO_VER_CMAC);
+        u32 m1l = t_build_ap_eapol_frame(sta_mac, bssid, bssid, EAPOL_KEY_DESC_RSN,
+                                         m1_v3, 16u, replay, anonce, NULL, 0, NULL, 1, 0, rx);
+        mc_wifi_handle_rx(sta, rx, m1l, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_EAPOL_M3, "PMF-SHA256: M1(ver=3) -> M3");
+        memcpy(snonce, tx + 32u + 17u, 32u);
+        t_derive_ptk_ref(sta + WIFI_OFF_PMK, sta_mac, bssid, anonce, snonce, 1u, ptk);
+        /* Verify M2 AES-128-CMAC MIC */
+        u8 m2_ep[160], m2_mic[16], m2_rx_mic[16];
+        u32 m2_eplen = tx_l - 32u;
+        memcpy(m2_ep, tx + 32u, m2_eplen);
+        memcpy(m2_rx_mic, m2_ep + 81u, 16u);
+        memset(m2_ep + 81u, 0, 16u);
+        mc_aes128_cmac(ptk, m2_ep, m2_eplen, m2_mic);
+        CHECK_MEM(m2_mic, m2_rx_mic, 16, "PMF-SHA256: M2 AES-128-CMAC MIC valid");
+
+        /* M3 with GTK KDE (24B) + IGTK KDE (30B) + padding -> 80B plaintext */
+        u8 kd_p[80], kd_w[88], gtk16[16], igtk16[16];
+        memset(kd_p, 0, sizeof(kd_p));
+        for (u32 i = 0; i < 16u; i++) { gtk16[i] = (u8)(0x10 + i); igtk16[i] = (u8)(0x90 + i); }
+        memcpy(kd_p, rsn_pmf, 22u);
+        kd_p[22] = 0xDDu; kd_p[23] = 22u;
+        kd_p[24] = 0x00u; kd_p[25] = 0x0Fu; kd_p[26] = 0xACu; kd_p[27] = 0x01u;
+        kd_p[28] = 0x01u; kd_p[29] = 0x00u;
+        memcpy(kd_p + 30u, gtk16, 16u);
+        /* IGTK KDE at +46: DD 28 00 0F AC 09 <KeyID=4,0> <IPN 6B> <IGTK 16B> */
+        kd_p[46] = 0xDDu; kd_p[47] = 28u;
+        kd_p[48] = 0x00u; kd_p[49] = 0x0Fu; kd_p[50] = 0xACu; kd_p[51] = 0x09u;
+        kd_p[52] = 0x04u; kd_p[53] = 0x00u;
+        memcpy(kd_p + 60u, igtk16, 16u);
+        kd_p[76] = 0xDDu;
+        u32 wl = mc_aes_key_wrap(ptk + 16u, kd_p, 10u, kd_w);
+        replay[7] = 2u;
+        u16 m3_v3 = (u16)(WPA2_KEY_INFO_ENC_DATA | WPA2_KEY_INFO_SECURE | WPA2_KEY_INFO_MIC |
+                          WPA2_KEY_INFO_ACK | WPA2_KEY_INFO_INSTALL | WPA2_KEY_INFO_PAIRWISE |
+                          WPA2_KEY_INFO_VER_CMAC);
+        u32 m3l = t_build_ap_eapol_frame(sta_mac, bssid, bssid, EAPOL_KEY_DESC_RSN,
+                                         m3_v3, 16u, replay, anonce, kd_w, wl, ptk, 1, 0, rx);
+        mc_wifi_handle_rx(sta, rx, m3l, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "PMF-SHA256: M3(ver=3) -> CONNECTED");
+        CHECK_MEM(sta + WIFI_OFF_GTK, gtk16, 16, "PMF-SHA256: GTK exact");
+
+        /* Forged plaintext Deauth MUST be ignored when PMF is active */
+        u8 deauth[64];
+        memset(deauth, 0, sizeof(deauth));
+        deauth[0] = WLAN_SUB_DEAUTH; deauth[1] = 0u;
+        memcpy(deauth + 4, sta_mac, 6); memcpy(deauth + 10, bssid, 6); memcpy(deauth + 16, bssid, 6);
+        deauth[24] = 7u; deauth[25] = 0u;
+        mc_wifi_handle_rx(sta, deauth, 26u, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "PMF-SHA256: forged plaintext Deauth ignored");
+
+        /* Genuine CCMP-protected Management Deauth (Priority=0x10) MUST be accepted */
+        deauth[1] = WLAN_FC1_PROTECTED;
+        const u8 pn_m[6] = { 1,0,0,0,0,0 };
+        const u8 rsn_body[2] = { 6u, 0u };
+        u32 clen = mc_ccmp_encrypt(ptk + 32u, deauth, pn_m, rsn_body, 2u, deauth + 24u);
+        i32 ev = mc_wifi_handle_rx(sta, deauth, 24u + clen, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ((u32)ev, 3u, "PMF-SHA256: protected Deauth decrypted & accepted");
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_AUTH, "PMF-SHA256: STA re-auths after valid protected Deauth");
+        t_pass("WPA2-PSK-SHA256 (Ver 3 CMAC/KDF256) + 802.11w PMF (IGTK + Protected Deauth)");
+    }
+
+    /* 6. WPA3-Personal SAE Group 19 End-to-End: Hunting-and-Pecking + H2E SSWU + Anti-Clogging Token */
+    for (u32 use_h2e = 0u; use_h2e < 2u; use_h2e++) {
+        static u8 sta[WIFI_STATE_SIZE] ALIGN4;
+        static u8 ap_sae[384] ALIGN4;
+        static u8 rx[512] ALIGN4;
+        static u8 tx[512] ALIGN4;
+        static u8 eth[512] ALIGN4;
+        const u8 sta_mac[6] = { 0x02,0x41,0x42,0x43,0x44,0x45 };
+        const u8 bssid[6]   = { 0x02,0xD1,0xD2,0xD3,0xD4,0xD5 };
+        const u8 rates_b[10] = { 0x01,8, 0x82,0x84,0x8B,0x96, 0x0C,0x12,0x18,0x24 };
+        /* RSN IE: AKM=00:0F:AC:08 (SAE), MFPC|MFPR (0x00C0) */
+        const u8 rsn_sae[22] = {
+            0x30,20, 0x01,0x00, 0x00,0x0F,0xAC,0x04, 0x01,0x00, 0x00,0x0F,0xAC,0x04,
+            0x01,0x00, 0x00,0x0F,0xAC,0x08, 0xC0,0x00
+        };
+        const u8 rsnxe_h2e[3] = { 0xF4u, 0x01u, 0x20u };
+        mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, (const u8 *)"Wpa3Net", 7, (const u8 *)"dragonfly2026", 13);
+        u32 blen = t_build_custom_beacon(bssid, "Wpa3Net", 6, 0x0411,
+                                         rates_b, sizeof(rates_b), NULL, 0,
+                                         rsn_sae, sizeof(rsn_sae),
+                                         use_h2e ? rsnxe_h2e : NULL, use_h2e ? 3u : 0u, rx);
+        u32 tx_l = 0, eth_l = 0;
+        i32 ev = mc_wifi_handle_rx(sta, rx, blen, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ((u32)ev, 3u, "WPA3-SAE: Beacon -> SAE Commit");
+        CHECK_EQ((u32)(tx[24] | ((u32)tx[25] << 8)), 3u, "WPA3-SAE: Auth algo == 3 (SAE)");
+        CHECK_EQ((u32)(tx[26] | ((u32)tx[27] << 8)), 1u, "WPA3-SAE: Auth seq == 1 (Commit)");
+        CHECK_EQ((u32)(tx[28] | ((u32)tx[29] << 8)), use_h2e ? 126u : 0u, "WPA3-SAE: Commit status (0=HnP / 126=H2E)");
+        CHECK_EQ(tx_l, 30u + 98u, "WPA3-SAE: Commit frame len == 128B");
+
+        /* Step A: AP challenges with Anti-Clogging Token (status 76) */
+        const u8 tok16[16] = { 0xA1,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8, 0xB1,0xB2,0xB3,0xB4,0xB5,0xB6,0xB7,0xB8 };
+        memset(rx, 0, 64u);
+        rx[0] = WLAN_SUB_AUTH; memcpy(rx + 4, sta_mac, 6); memcpy(rx + 10, bssid, 6); memcpy(rx + 16, bssid, 6);
+        rx[24] = 3u; rx[26] = 1u; rx[28] = 76u; rx[30] = 19u;
+        u32 act_len;
+        if (use_h2e) {
+            rx[32] = 255u; rx[33] = 17u; rx[34] = 93u;
+            memcpy(rx + 35u, tok16, 16u);
+            act_len = 51u;
+        } else {
+            memcpy(rx + 32u, tok16, 16u);
+            act_len = 48u;
+        }
+        ev = mc_wifi_handle_rx(sta, rx, act_len, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ((u32)ev, 3u, "WPA3-SAE: STA retried Commit with Anti-Clogging Token");
+        u8 sta_commit_clean[98];
+        if (use_h2e) {
+            CHECK_EQ(tx_l, 30u + 98u + 19u, "WPA3-H2E: Commit includes 19B ACT container suffix");
+            CHECK(tx[30u + 98u] == 255u && tx[30u + 100u] == 93u, "WPA3-H2E: ACT container ext=93");
+            CHECK_MEM(tx + 30u + 101u, tok16, 16, "WPA3-H2E: ACT token echoed exact");
+            memcpy(sta_commit_clean, tx + 30u, 98u);
+        } else {
+            CHECK_EQ(tx_l, 30u + 98u + 16u, "WPA3-HnP: Commit includes 16B ACT prefix");
+            CHECK_MEM(tx + 32u, tok16, 16, "WPA3-HnP: ACT token echoed exact");
+            sta_commit_clean[0] = 19u; sta_commit_clean[1] = 0u;
+            memcpy(sta_commit_clean + 2u, tx + 32u + 16u, 96u);
+        }
+
+        /* Step B: Mock AP runs peer SAE side and derives AP PMK + PMKID */
+        u8 ap_rand[32], ap_mask[32], ap_pmk[32], ap_pmkid[16];
+        for (u32 i = 0; i < 32u; i++) { ap_rand[i] = (u8)(0x21 + i * 3u); ap_mask[i] = (u8)(0x43 + i * 5u); }
+        memset(ap_sae, 0, sizeof(ap_sae));
+        CHECK_EQ(mc_sae_prepare_commit(ap_sae, bssid, sta_mac, (const u8 *)"Wpa3Net", 7,
+                                       (const u8 *)"dragonfly2026", 13, use_h2e, ap_rand, ap_mask),
+                 1u, "WPA3-SAE: AP prepared Commit");
+        CHECK_EQ((u32)mc_sae_process_commit(ap_sae, sta_commit_clean, 98u, ap_pmk, ap_pmkid),
+                 0u, "WPA3-SAE: AP processed STA Commit");
+
+        /* Feed AP Commit -> STA derives PMK + returns STA Confirm */
+        memset(rx, 0, 140u);
+        rx[0] = WLAN_SUB_AUTH; memcpy(rx + 4, sta_mac, 6); memcpy(rx + 10, bssid, 6); memcpy(rx + 16, bssid, 6);
+        rx[24] = 3u; rx[26] = 1u; rx[28] = use_h2e ? 126u : 0u;
+        u32 ap_cb = mc_sae_build_commit_body(ap_sae, rx + 30u, 110u);
+        CHECK_EQ(ap_cb, 98u, "WPA3-SAE: AP Commit body == 98B");
+        ev = mc_wifi_handle_rx(sta, rx, 30u + ap_cb, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ((u32)ev, 3u, "WPA3-SAE: STA processed AP Commit -> STA Confirm");
+        CHECK_EQ((u32)(tx[26] | ((u32)tx[27] << 8)), 2u, "WPA3-SAE: Auth seq == 2 (Confirm)");
+        CHECK_MEM(sta + WIFI_OFF_PMK, ap_pmk, 32, "WPA3-SAE: STA and AP derived IDENTICAL 32B PMK!");
+
+        /* AP verifies STA Confirm (and rejects 1-bit tamper) */
+        CHECK_EQ(mc_sae_verify_confirm(ap_sae, tx + 30u, tx_l - 30u), 1u, "WPA3-SAE: AP verified STA Confirm");
+        tx[35] ^= 0x80u;
+        CHECK_EQ(mc_sae_verify_confirm(ap_sae, tx + 30u, tx_l - 30u), 0u, "WPA3-SAE: tampered Confirm rejected");
+
+        /* Feed AP Confirm -> STA enters ASSOC and sends AssocReq (with RSNXE for H2E!) */
+        memset(rx, 0, 80u);
+        rx[0] = WLAN_SUB_AUTH; memcpy(rx + 4, sta_mac, 6); memcpy(rx + 10, bssid, 6); memcpy(rx + 16, bssid, 6);
+        rx[24] = 3u; rx[26] = 2u; rx[28] = 0u;
+        u32 ap_cf = mc_sae_build_confirm_body(ap_sae, rx + 30u, 48u);
+        CHECK_EQ(ap_cf, 34u, "WPA3-SAE: AP Confirm body == 34B");
+        ev = mc_wifi_handle_rx(sta, rx, 30u + ap_cf, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_ASSOC, "WPA3-SAE: AP Confirm verified -> ASSOC");
+        u32 ie_l = 0;
+        const u8 *ie_r = t_find_ie(tx, tx_l, 28u, 0x30u, &ie_l);
+        CHECK(ie_r != NULL && ie_r[17] == 0x08u, "WPA3-SAE: AssocReq advertises AKM 08 (SAE)");
+        const u8 *ie_xe = t_find_ie(tx, tx_l, 28u, 0xF4u, &ie_l);
+        if (use_h2e) CHECK(ie_xe != NULL && ie_l == 1u && ie_xe[0] == 0x20u, "WPA3-H2E: AssocReq includes RSNXE");
+        else         CHECK(ie_xe == NULL, "WPA3-HnP: AssocReq omits RSNXE");
+
+        /* AssocResp + 4-Way Handshake (Key Descriptor Version 0 = AKM-defined -> KDF-SHA256 + AES-CMAC) */
+        memset(rx, 0, 30u); rx[0] = WLAN_SUB_ASSOC_RESP;
+        memcpy(rx + 4, sta_mac, 6); memcpy(rx + 10, bssid, 6); memcpy(rx + 16, bssid, 6); rx[28] = 1u;
+        mc_wifi_handle_rx(sta, rx, 30u, tx, &tx_l, eth, &eth_l);
+        u8 anonce[32], snonce[32], ptk[48], replay[8] = {0,0,0,0,0,0,0,1};
+        for (u32 i = 0; i < 32u; i++) anonce[i] = (u8)(0x60 + i + use_h2e);
+        u16 m1_v0 = (u16)(WPA2_KEY_INFO_ACK | WPA2_KEY_INFO_PAIRWISE | WPA2_KEY_INFO_VER_AKM);
+        u32 m1l = t_build_ap_eapol_frame(sta_mac, bssid, bssid, EAPOL_KEY_DESC_RSN,
+                                         m1_v0, 16u, replay, anonce, NULL, 0, NULL, 1, 0, rx);
+        mc_wifi_handle_rx(sta, rx, m1l, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ((u32)(tx[32u + 6u] & 7u), 0u, "WPA3-SAE: M2 uses Key Descriptor Version 0");
+        memcpy(snonce, tx + 32u + 17u, 32u);
+        t_derive_ptk_ref(ap_pmk, sta_mac, bssid, anonce, snonce, 1u, ptk);
+        /* Verify M2 CMAC MIC using AP's independently derived SAE PMK! */
+        u8 m2_ep[160], m2_mic[16], m2_rx_mic[16];
+        u32 m2_eplen = tx_l - 32u;
+        memcpy(m2_ep, tx + 32u, m2_eplen);
+        memcpy(m2_rx_mic, m2_ep + 81u, 16u);
+        memset(m2_ep + 81u, 0, 16u);
+        mc_aes128_cmac(ptk, m2_ep, m2_eplen, m2_mic);
+        CHECK_MEM(m2_mic, m2_rx_mic, 16, "WPA3-SAE: M2 CMAC MIC matches AP-derived SAE PTK!");
+
+        u8 kd_p[48], kd_w[56], gtk16[16];
+        memset(kd_p, 0, sizeof(kd_p));
+        for (u32 i = 0; i < 16u; i++) gtk16[i] = (u8)(0xC0 + i);
+        memcpy(kd_p, rsn_sae, 22u);
+        kd_p[22] = 0xDDu; kd_p[23] = 22u;
+        kd_p[24] = 0x00u; kd_p[25] = 0x0Fu; kd_p[26] = 0xACu; kd_p[27] = 0x01u;
+        kd_p[28] = 0x01u; kd_p[29] = 0x00u;
+        memcpy(kd_p + 30u, gtk16, 16u);
+        kd_p[46] = 0xDDu;
+        u32 wl = mc_aes_key_wrap(ptk + 16u, kd_p, 6u, kd_w);
+        replay[7] = 2u;
+        u16 m3_v0 = (u16)(WPA2_KEY_INFO_ENC_DATA | WPA2_KEY_INFO_SECURE | WPA2_KEY_INFO_MIC |
+                          WPA2_KEY_INFO_ACK | WPA2_KEY_INFO_INSTALL | WPA2_KEY_INFO_PAIRWISE |
+                          WPA2_KEY_INFO_VER_AKM);
+        u32 m3l = t_build_ap_eapol_frame(sta_mac, bssid, bssid, EAPOL_KEY_DESC_RSN,
+                                         m3_v0, 16u, replay, anonce, kd_w, wl, ptk, 1, 0, rx);
+        mc_wifi_handle_rx(sta, rx, m3l, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "WPA3-SAE: full handshake -> CONNECTED!");
+        CHECK_MEM(sta + WIFI_OFF_GTK, gtk16, 16, "WPA3-SAE: GTK unwrapped exact!");
+        t_pass(use_h2e ? "WPA3-Personal SAE Group 19 H2E (SSWU + ACT Container + Ver0 4-Way)"
+                       : "WPA3-Personal SAE Group 19 HnP (ACT Prefix + Ver0 4-Way)");
+    }
+
+    /* 7. Unicast DHCP Default + Missing Opt 54 Fallback + Broadcast Fallback + Best-RSSI + BSSID Blacklist + CLI */
+    {
+        static u8 cli[NET_STATE_SIZE] ALIGN4;
+        static u8 eth_a[512] ALIGN4;
+        static u8 eth_b[512] ALIGN4;
+        static u8 app_b[64] ALIGN4;
+        const u8 cli_mac[6] = { 0x02,0x50,0x4B,0x49,0x4F,0x01 };
+        const u8 srv_mac[6] = { 0x02,0xEE,0xDD,0xCC,0xBB,0xAA };
+
+        mc_net_init(cli, cli_mac, 0u);
+        u32 dlen = mc_net_build_dhcp(cli, DHCP_MSG_DISCOVER, eth_a);
+        CHECK_EQ(dlen, 42u + 300u, "DHCP-UC: DISCOVER len");
+        CHECK_EQ(eth_a[42u + 10u], 0x00u, "DHCP-UC: default flags == 0x00 (unicast)");
+
+        /* Craft DHCP OFFER WITHOUT Option 54 (Server Identifier) -> must fall back to src_ip */
+        u8 offer[276];
+        memset(offer, 0, sizeof(offer));
+        offer[0] = 2u; offer[1] = 1u; offer[2] = 6u;
+        memcpy(offer + 4u, eth_a + 46u, 4u); /* matching XID */
+        wr_le32(offer + 16u, 0x0A01A8C0u);   /* yiaddr = 192.168.1.10 */
+        memcpy(offer + 28u, cli_mac, 6u);
+        offer[236] = 0x63; offer[237] = 0x82; offer[238] = 0x53; offer[239] = 0x63;
+        u32 o = 240u;
+        offer[o++] = 53; offer[o++] = 1; offer[o++] = DHCP_MSG_OFFER;
+        offer[o++] = 1;  offer[o++] = 4; offer[o++] = 255; offer[o++] = 255; offer[o++] = 255; offer[o++] = 0;
+        offer[o++] = 3;  offer[o++] = 4; offer[o++] = 192; offer[o++] = 168; offer[o++] = 1; offer[o++] = 1;
+        offer[o++] = 255;
+        /* Wrap in Ethernet+IPv4+UDP with src_ip = 192.168.1.1 (0x0101A8C0) */
+        static u8 fake_srv[NET_STATE_SIZE] ALIGN4;
+        mc_net_init(fake_srv, srv_mac, 1u);
+        wr_le32(fake_srv + NET_OFF_IP, 0x0101A8C0u);
+        u32 ulen = mc_net_build_udp(fake_srv, cli_mac, 0x0A01A8C0u, 67u, 68u, offer, sizeof(offer), eth_b);
+        u32 tx_l = 0, app_l = 0, app_sk = 0;
+        i32 ev = mc_net_rx_eth(cli, eth_b, ulen, 100u, eth_a, &tx_l, app_b, &app_l, &app_sk);
+        CHECK_EQ((u32)ev, 3u, "DHCP-UC: OFFER without Opt 54 accepted");
+        CHECK_EQ(cli[NET_OFF_DHCP_STATE], DHCP_ST_REQUEST, "DHCP-UC: transitioned to REQUEST");
+        CHECK_EQ(rd_le32(cli + NET_OFF_DHCP_SRV), 0x0101A8C0u, "DHCP-UC: dhcp_srv fell back to src_ip");
+
+#if !defined(ARCH_ARM)
+        /* Best-RSSI AP candidate selection across channels + CLI (RV32/Xtensa Wi-Fi HW runtime) */
+        const u8 bssid_weak[6]   = { 0x02,0x01,0x01,0x01,0x01,0x01 };
+        const u8 bssid_strong[6] = { 0x02,0x02,0x02,0x02,0x02,0x02 };
+        const u8 rates_b[10] = { 0x01,8, 0x82,0x84,0x8B,0x96, 0x0C,0x12,0x18,0x24 };
+        g_rptr_mqtt_brokers = 0x00u;
+        g_rptr_wifi_ps = 0u;
+        g_hal_tx_qn = 0; g_hal_tx_len = 0; g_hal_rx_len = 0;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"MeshMulti", 9, (const u8 *)"", 0), 0u, "RSSI: start STA");
+        /* Ch 1: inject weak AP (-82 dBm) -> should defer and keep scanning */
+        g_mock_rssi = -82;
+        g_hal_rx_len = t_build_custom_beacon(bssid_weak, "MeshMulti", 1, 0x0401,
+                                             rates_b, sizeof(rates_b), NULL, 0, NULL, 0, NULL, 0, g_hal_rx_buf);
+        mc_wifi_rt_poll(100u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_SCAN, "RSSI: weak AP (-82) deferred during sweep");
+        /* Ch 6: inject stronger AP (-71 dBm) -> still < -68 so waits for sweep end */
+        g_mock_rssi = -71;
+        g_hal_rx_len = t_build_custom_beacon(bssid_strong, "MeshMulti", 6, 0x0401,
+                                             rates_b, sizeof(rates_b), NULL, 0, NULL, 0, NULL, 0, g_hal_rx_buf);
+        mc_wifi_rt_poll(200u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_SCAN, "RSSI: -71 AP recorded as best candidate");
+        /* Sweep channels 1..14 (>13*350ms) -> commits best candidate (bssid_strong on ch 6)! */
+        for (u32 step = 1u; step <= 16u; step++) {
+            mc_wifi_rt_poll(200u + step * 400u);
+            if (g_wifi_mac[WIFI_OFF_STATE] == WIFI_ST_AUTH) break;
+        }
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_AUTH, "RSSI: sweep committed best AP -> AUTH");
+        CHECK_MEM(g_wifi_mac + WIFI_OFF_BSSID, bssid_strong, 6, "RSSI: picked stronger BSSID (-71 over -82)");
+        CHECK_EQ(g_mock_ch, 6u, "RSSI: tuned to stronger AP channel 6");
+
+        /* Test CLI: wifi rate 6 / wifi status */
+        u8 cli_out[160];
+        u32 cl = mc_wifi_rt_cli((const u8 *)"wifi rate 6", 11u, 10000u, cli_out, sizeof(cli_out));
+        CHECK(cl > 0u && g_mock_tx_rate == WIFI_TX_RATE_6M, "CLI: wifi rate 6 applied to HAL");
+        cl = mc_wifi_rt_cli((const u8 *)"wifi status", 11u, 10000u, cli_out, sizeof(cli_out));
+        CHECK(t_strfind((const char *)cli_out, cl, "rssi=-71") >= 0, "CLI: wifi status prints rssi");
+        CHECK(t_strfind((const char *)cli_out, cl, "r=6") >= 0, "CLI: wifi status prints rate r=6");
+        mc_wifi_rt_cli((const u8 *)"wifi rate 1", 11u, 10000u, cli_out, sizeof(cli_out));
+        CHECK_EQ(g_mock_tx_rate, WIFI_TX_RATE_1M, "CLI: wifi rate 1 restored");
+
+        /* Test DHCP unicast -> broadcast fallback on tries 3..5 */
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_DISCOVER;
+        g_hal_tx_qn = 0; g_hal_rx_len = 0;
+        u32 t = 15000u;
+        u8 seen_uc = 0, seen_bc = 0;
+        for (u32 k = 0; k < 4u; k++) {
+            g_hal_tx_qn = 0;
+            mc_wifi_rt_poll(t);
+            if (g_hal_tx_qn > 0u) {
+                /* 802.11(24) + LLC(8) + IP(20) + UDP(8) + BOOTP_flags(10) = offset 70 */
+                u8 fl = g_hal_tx_q[0][24u + 8u + 20u + 8u + 10u];
+                if (k < 2u && fl == 0x00u) seen_uc++;
+                if (k >= 2u && fl == 0x80u) seen_bc++;
+            }
+            t += 2100u;
+        }
+        CHECK(seen_uc >= 2u, "DHCP-FB: tries 1..2 sent unicast (0x00)");
+        CHECK(seen_bc >= 1u, "DHCP-FB: try 3+ fell back to broadcast (0x80)");
+
+        mc_wifi_rt_stop();
+        g_mock_rssi = -50;
+        g_mock_tx_rate = 0u;
+#endif
+        t_pass("Unicast DHCP + Opt54 Fallback + Broadcast Fallback + Best-RSSI + CLI");
+    }
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Pure-ASM Lightweight Wi-Fi Stack Tests ===\n");
     test_wpa2_crypto();
@@ -3150,6 +3917,7 @@ int test_main(void) {
     test_wifi_apps();
     test_ap_http_ota_e2e();
     test_wifi_liveness_regressions();
+    test_wifi_realworld_compat();
     t_puts("=== ALL WI-FI TESTS COMPLETE ===\n");
     return 0;
 }

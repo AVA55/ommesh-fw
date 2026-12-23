@@ -122,6 +122,10 @@ g_c6_bssid:
     .space 8
 g_c6_bssid_set:
     .space 4
+g_c6_tx_rate:
+    .space 4                        /* active TX PHY rate code (0x00=1M_L, 0x0B=6M) */
+g_c6_last_rssi:
+    .space 4                        /* signed dBm RSSI of last RX frame */
     .weak g_c6_ble_up
 
     .globl g_c6_wifi_up
@@ -1260,6 +1264,10 @@ hal_wifi_init:
     li      a0, 0; call _c6_pbus_force_mode
 
 .Lc6wi_wmac:
+    la      t0, g_c6_tx_rate
+    sw      zero, 0(t0)
+    la      t0, g_c6_last_rssi
+    sw      zero, 0(t0)
     /* 7. Wake ESP32-C6 WMAC & program full hal_init/mac_txrx_init/hal_he_init */
     mv      a0, s0
     call    hal_wifi_wmac_init
@@ -1819,6 +1827,9 @@ hal_wifi_poll_rx:
     or      t5, t5, t4
     li      t4, 16
     bltu    t5, t4, .Lc6r_recycle
+    lb      t4, 0(t6)                       /* rx_buf[0] = signed i8 RSSI (dBm) */
+    la      a2, g_c6_last_rssi
+    sw      t4, 0(a2)
     addi    t5, t5, -4                      /* strip 4-byte FCS */
     bleu    t5, a1, .Lc6r_cl
     mv      t5, a1
@@ -1957,7 +1968,10 @@ hal_wifi_tx_raw:
     li      t6, (C6_WMAC_BASE + C6_WMAC_TXQ0_HTSIG)
     sw      zero, 0(t6)
     li      t6, (C6_WMAC_BASE + C6_WMAC_TXQ0_PLCP1)
-    li      t3, 0x0FFF; and t3, t5, t3; sw t3, 0(t6) /* legacy 1 Mbps DSSS, mpdu_len = len+4 */
+    li      t3, 0x0FFF; and t3, t5, t3
+    la      t4, g_c6_tx_rate; lw t4, 0(t4); andi t4, t4, 0x1F; slli t4, t4, 12
+    or      t3, t3, t4
+    sw      t3, 0(t6)                               /* legacy 1M DSSS / 6M OFDM, mpdu_len = len+4 */
     li      t6, (C6_WMAC_BASE + C6_WMAC_TXQ0_PTI)
     li      t3, 0x00888880; sw t3, 0(t6)
     /* DUR from frame[2..3] (default 0x013A if 0) */
@@ -2190,3 +2204,24 @@ hal_wifi_diag:
     sw      t1, 20(a0)
     ret
     .size hal_wifi_diag, .-hal_wifi_diag
+
+    .section .text.hal_wifi_set_tx_rate, "ax", @progbits
+    .globl hal_wifi_set_tx_rate
+    .type hal_wifi_set_tx_rate, @function
+hal_wifi_set_tx_rate:
+    /* a0 = wifi_phy_rate_t (0x00=1M_L, 0x0B=6M OFDM) */
+    andi    a0, a0, 0x1F
+    la      t0, g_c6_tx_rate
+    sw      a0, 0(t0)
+    ret
+    .size hal_wifi_set_tx_rate, .-hal_wifi_set_tx_rate
+
+    .section .text.hal_wifi_last_rssi, "ax", @progbits
+    .globl hal_wifi_last_rssi
+    .type hal_wifi_last_rssi, @function
+hal_wifi_last_rssi:
+    /* Returns signed dBm RSSI of last received 802.11 frame */
+    la      t0, g_c6_last_rssi
+    lw      a0, 0(t0)
+    ret
+    .size hal_wifi_last_rssi, .-hal_wifi_last_rssi

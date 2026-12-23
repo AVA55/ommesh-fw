@@ -135,6 +135,10 @@ g_s3_mac:
     .space 8                        /* cached STA/AP MAC0 for hal_wifi_recover */
 g_s3_bssid:
     .space 8                        /* cached BSSID0 for hal_wifi_recover */
+g_s3_tx_rate:
+    .space 4                        /* active TX PHY rate code (0x00=1M_L, 0x0B=6M) */
+g_s3_last_rssi:
+    .space 4                        /* signed dBm RSSI of last RX frame */
 
 /* ============================================================================
  * u32 s3_get_i2c_hostid(u32 block) & void s3_chip_i2c_writeReg(block, host, reg, val)
@@ -1646,6 +1650,8 @@ hal_wifi_init:
     movi    a4, g_s3_wifi_rx_quiesced;  s32i a5, a4, 0
     movi    a4, g_s3_tx_stall;          s32i a5, a4, 0
     movi    a4, g_s3_bssid_set;         s32i a5, a4, 0
+    movi    a4, g_s3_tx_rate;           s32i a5, a4, 0
+    movi    a4, g_s3_last_rssi;         s32i a5, a4, 0
     movi    a4, g_s3_mac
     l8ui    a5, a2, 0; s8i a5, a4, 0
     l8ui    a5, a2, 1; s8i a5, a4, 1
@@ -1772,6 +1778,11 @@ hal_wifi_poll_rx:
     slli    a10, a10, 8
     or      a6, a9, a10                     /* a6 = MPDU len with FCS */
     bltui   a6, 16, .Ls3r_rec
+    l8ui    a9, a8, 0                       /* rx_buf[0] = signed i8 RSSI (dBm) */
+    slli    a9, a9, 24
+    srai    a9, a9, 24
+    movi    a10, g_s3_last_rssi
+    s32i    a9, a10, 0
     addi    a6, a6, -4                      /* strip 4-byte FCS */
     bgeu    a3, a6, .Ls3r_cl
     mov     a6, a3
@@ -1855,7 +1866,12 @@ _s3_wifi_tx_hw_now:
     movi    a9, 0x00400000; or a7, a6, a9
     s32i    a7, a8, 0
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP1)
-    extui   a7, a6, 0, 12                   /* 1 Mbps 11b CCK, len = frame_len + 4 */
+    extui   a7, a6, 0, 12                   /* len = frame_len + 4 */
+    movi    a9, g_s3_tx_rate
+    l32i    a9, a9, 0
+    extui   a9, a9, 0, 5
+    slli    a9, a9, 12
+    or      a7, a7, a9                      /* bits[16:12] = PHY rate (0x00=1M, 0x0B=6M) */
     s32i    a7, a8, 0
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP2)
     movi    a7, 0x00888880                  /* TX PTI fields */
@@ -2762,3 +2778,30 @@ hal_wifi_diag:
     movi    a3, 0x6001C050; l32i a4, a3, 0; s32i a4, a2, 20
     retw.n
     .size hal_wifi_diag, .-hal_wifi_diag
+
+    .section .text.hal_wifi_set_tx_rate, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl hal_wifi_set_tx_rate
+    .type hal_wifi_set_tx_rate, @function
+hal_wifi_set_tx_rate:
+    /* a2 = wifi_phy_rate_t (0x00=1M_L, 0x0B=6M OFDM) */
+    entry   sp, 16
+    extui   a2, a2, 0, 5
+    movi    a3, g_s3_tx_rate
+    s32i    a2, a3, 0
+    retw.n
+    .size hal_wifi_set_tx_rate, .-hal_wifi_set_tx_rate
+
+    .section .text.hal_wifi_last_rssi, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl hal_wifi_last_rssi
+    .type hal_wifi_last_rssi, @function
+hal_wifi_last_rssi:
+    /* Returns signed dBm RSSI of last received 802.11 frame */
+    entry   sp, 16
+    movi    a3, g_s3_last_rssi
+    l32i    a2, a3, 0
+    retw.n
+    .size hal_wifi_last_rssi, .-hal_wifi_last_rssi

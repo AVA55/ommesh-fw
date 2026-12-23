@@ -8,12 +8,31 @@
 #include "mc_types.h"
 #include "mc_consts.h"
 
-/* External ASM AES-128 primitives (arch/<isa>/crypto/aes128.S) */
+/* External ASM AES-128 & HMAC-SHA256 primitives (arch/<isa>/crypto/) */
 extern void mc_aes128_expand_key(const u8 *key16, u8 *rk176);
 extern void mc_aes128_encrypt_block(const u8 *rk176, u8 *block16);
 extern void mc_aes128_decrypt_block(const u8 *rk176, u8 *block16);
+extern void mc_hmac_sha256(const u8 *key, u32 key_len, const u8 *msg, u32 msg_len,
+                           u8 *out, u32 out_len);
 
-/* --- WifiMacState (384 bytes) --- */
+/* --- WPA3-SAE (Group 19, NIST P-256) Handshake Context (384 bytes) --- */
+typedef struct {
+    u8  pwe[64];        /* +0:   PWE point (x[32] || y[32] BE) */
+    u8  rand[32];       /* +64:  ephemeral secret rand (BE) */
+    u8  own_scalar[32]; /* +96:  own commit scalar (BE) */
+    u8  own_elem[64];   /* +128: own commit element (x || y BE) */
+    u8  peer_scalar[32];/* +192: peer commit scalar (BE) */
+    u8  peer_elem[64];  /* +224: peer commit element (x || y BE) */
+    u8  kck[32];        /* +288: SAE Key Confirmation Key */
+    u8  token[60];      /* +320: Anti-Clogging Token */
+    u16 send_confirm;   /* +380: SAE send-confirm counter */
+    u8  token_len;      /* +382: Anti-Clogging Token length (<= 60) */
+    u8  flags;          /* +383: bit0=pwe_ready, bit1=commit_built, bit2=keys_ready, bit3=use_h2e */
+} WifiSaeCtx;
+
+_Static_assert(sizeof(WifiSaeCtx) == 384u, "WifiSaeCtx size");
+
+/* --- WifiMacState (896 bytes; offsets 0..379 ABI-frozen) --- */
 typedef struct {
     u8  mode;           /* +0 */
     u8  state;          /* +1 */
@@ -46,7 +65,28 @@ typedef struct {
     u32 tx_count;       /* +324 */
     i32 rssi;           /* +328 */
     u8  rx_pn_tid[8][6];/* +332 (48B: per-TID 0..7 6B LE CCMP RX PN) */
-    u8  _pad[4];        /* +380 -> 384 */
+    u8  ap_group_cipher;/* +380: WIFI_CIPHER_* (0/2=TKIP/4=CCMP) */
+    u8  ap_akm;         /* +381: WIFI_AKM_* (0/1/2/6/8) */
+    u8  ap_caps;        /* +382: WIFI_APCAP_* bitmask */
+    u8  sae_state;      /* +383: 0=none, 1=commit, 2=confirm, 3=done */
+    u16 ap_basic_rates; /* +384: 12-bit mask of AP basic rates */
+    u16 last_status;    /* +386: last 802.11 status/reason (0x8000 bit = reason) */
+    u8  gtk_mic[16];    /* +388: TKIP GTK bytes 16..31 (0..7 = AP TX / STA RX MIC) */
+    u8  igtk[16];       /* +404: 802.11w BIP-CMAC-128 IGTK */
+    u8  pmkid[16];      /* +420: WPA3-SAE PMKID */
+    u8  igtk_id;        /* +436: IGTK key ID (4 or 5; 0=none) */
+    u8  tx_rate;        /* +437: WIFI_TX_RATE_1M (0) or WIFI_TX_RATE_6M (0x0B) */
+    u8  rsn_ie_len;     /* +438: len of negotiated RSN/WPA IE (<= 44) */
+    u8  key_desc_ver;   /* +439: negotiated EAPOL key desc ver (0/2/3) */
+    u8  rsn_ie[44];     /* +440: exact negotiated RSN or WPA1 IE (AssocReq & M2) */
+    u8  ap_supp_rates_hi;/* +484: high byte of 12-bit AP supported rates */
+    u8  ap_supp_rates_lo;/* +485: low byte of 12-bit AP supported rates */
+    u8  ap_rsnxe_len;   /* +486: 0 or 3 (0xF4, 0x01, 0x20 for H2E) */
+    u8  mgmt_rx_pn_set; /* +487: 1 if mgmt_rx_pn initialized */
+    u8  mgmt_rx_pn[6];  /* +488: 802.11w unicast protected mgmt RX PN */
+    u8  pmk_ready;      /* +494: 1 if PMK already computed for current pwd/ssid */
+    u8  _pad_mid[17];   /* +495..511 */
+    WifiSaeCtx sae;     /* +512..895 (384B) */
 } WifiMacState;
 
 _Static_assert(sizeof(WifiMacState) == WIFI_STATE_SIZE, "WIFI_STATE_SIZE");
@@ -116,7 +156,8 @@ typedef struct {
     u32      dhcp_lease_sec;      /* +616 (Option 51 lease time, seconds; 0=none) */
     u32      dhcp_bound_ms;       /* +620 (uptime_ms when DHCP ACK received) */
     u8       dhcp_renewing;       /* +624 (0=bound, 1=T1 renew, 2=T2 rebind) */
-    u8       _pad_dhcp[3];        /* +625..627 */
+    u8       dhcp_bcast_flag;     /* +625 (0=unicast DHCP default, 1=broadcast fallback) */
+    u8       _pad_dhcp[2];        /* +626..627 */
     u8       _pad[76];            /* +628 -> 704 */
 } NetState;
 
@@ -124,23 +165,47 @@ _Static_assert(sizeof(NetState) == NET_STATE_SIZE, "NET_STATE_SIZE");
 _Static_assert(offsetof(NetState, arp)   == NET_OFF_ARP_TBL, "NET_OFF_ARP_TBL");
 _Static_assert(offsetof(NetState, socks) == NET_OFF_SOCKS,   "NET_OFF_SOCKS");
 
-/* --- WPA2 Crypto (src/net/wpa2_crypto.c) --- */
+/* --- WPA2 / WPA3 Crypto (src/net/wpa2_crypto.c & src/net/wpa3_sae.c) --- */
 void mc_sha1(const u8 *data, u32 len, u8 *out20);
 void mc_hmac_sha1(const u8 *key, u32 key_len, const u8 *msg, u32 msg_len, u8 *out20);
 void mc_pbkdf2_sha1(const u8 *pass, u32 pass_len, const u8 *salt, u32 salt_len,
                     u32 iter, u8 *out32);
 void mc_wpa2_prf512(const u8 *pmk32, const u8 *data, u32 data_len, u8 *out, u32 out_len);
+void mc_wpa2_kdf_sha256(const u8 *key, u32 key_len, const char *label,
+                        const u8 *data, u32 data_len, u8 *out, u32 out_len);
+void mc_hkdf_expand_sha256(const u8 *prk32, const char *info, u32 info_len,
+                           u8 *out, u32 out_len);
+void mc_aes128_cmac(const u8 *key16, const u8 *msg, u32 msg_len, u8 *out16);
 u32  mc_aes_key_wrap(const u8 *kek16, const u8 *plain, u32 n_blocks, u8 *out);
 u32  mc_aes_key_unwrap(const u8 *kek16, const u8 *cipher, u32 n_blocks, u8 *out);
 u32  mc_ccmp_encrypt(const u8 *tk16, const u8 *hdr24, const u8 *pn6,
                      const u8 *pt, u32 pt_len, u8 *out);
 i32  mc_ccmp_decrypt(const u8 *tk16, const u8 *hdr24, const u8 *in, u32 in_len, u8 *out_pt);
+void mc_tkip_michael(const u8 *key8, const u8 *da6, const u8 *sa6, u8 prio,
+                     const u8 *data, u32 len, u8 out8[8]);
+i32  mc_tkip_decrypt(const u8 *tk16, const u8 *rx_mic8, const u8 *hdr24,
+                     const u8 *in, u32 in_len, u8 *out_pt);
 
-/* --- 802.11 MAC + WPA2-PSK + ESP-NOW (src/net/wifi_mac.c) --- */
+/* --- WPA3-SAE Group 19 (NIST P-256) (src/net/wpa3_sae.c) --- */
+u32  mc_sae_prepare_commit(WifiSaeCtx *ctx, const u8 *sta_mac6, const u8 *ap_mac6,
+                           const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
+                           u32 use_h2e, const u8 *rand32, const u8 *mask32);
+u32  mc_sae_build_commit_body(const WifiSaeCtx *ctx, u8 *out, u32 cap);
+i32  mc_sae_process_commit(WifiSaeCtx *ctx, const u8 *body, u32 body_len,
+                           u8 *out_pmk32, u8 *out_pmkid16);
+u32  mc_sae_build_confirm_body(WifiSaeCtx *ctx, u8 *out, u32 cap);
+u32  mc_sae_verify_confirm(const WifiSaeCtx *ctx, const u8 *body, u32 body_len);
+
+/* --- 802.11 MAC + WPA2/WPA3-PSK + ESP-NOW (src/net/wifi_mac.c) --- */
 void mc_wifi_init(WifiMacState *st, const u8 *mac6, u32 mode,
                   const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len);
 void mc_wifi_reset_sta_keys(WifiMacState *st);
 void mc_wifi_derive_ptk(WifiMacState *st);
+u32  mc_wifi_parse_beacon_ies(const u8 *frame, u32 len, u8 *out_ch, u8 *out_group,
+                              u8 *out_akm, u8 *out_caps, u16 *out_basic_rates,
+                              u16 *out_supp_rates);
+void mc_wifi_select_ap(WifiMacState *st, const u8 *bssid6, u8 ch, u8 group_cipher,
+                       u8 akm, u8 caps, u16 basic_rates, u16 supp_rates, i32 rssi);
 u32  mc_wifi_wrap_espnow(const u8 *dst6, const u8 *src6, const u8 *payload, u32 len, u8 *out80211);
 i32  mc_wifi_unwrap_espnow(const u8 *frame80211, u32 len, u8 *out_src6, u8 *out_pay, u32 cap);
 u32  mc_wifi_wrap_data(WifiMacState *st, const u8 *eth, u32 eth_len, u8 *out80211, u32 cap);

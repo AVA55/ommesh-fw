@@ -157,7 +157,9 @@ u32 mc_net_build_dhcp(NetState *net, u32 msg_type, u8 *eth_out) {
         mc_wr_le32(dhcp + 12u, net->ip); /* ciaddr */
         dhcp[10] = (net->dhcp_renewing == 1u && net->dhcp_srv != 0u) ? 0x00u : 0x80u;
     } else {
-        dhcp[10] = 0x80u;
+        /* Unicast OFFER/ACK by default (reliable 802.11 ACK, immune to broadcast/GTK drops);
+         * wifi_runtime flips dhcp_bcast_flag=1 as fallback if unicast gets no reply. */
+        dhcp[10] = net->dhcp_bcast_flag ? 0x80u : 0x00u;
     }
     memcpy(dhcp + 28u, net->mac, 6u);
     memcpy(dhcp + 236u, k_dhcp_magic, 4u);
@@ -310,7 +312,8 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
                 if (has_mask) net->mask     = opt_mask;
                 if (has_gw)   net->gw       = opt_gw;
                 if (has_dns)  net->dns      = opt_dns;
-                if (has_srv)  net->dhcp_srv = opt_srv;
+                if (has_srv)       net->dhcp_srv = opt_srv;
+                else if (src_ip)   net->dhcp_srv = src_ip;
                 net->dhcp_offer = mc_rd_le32(eth + 58u);
                 net->dhcp_state = (u8)DHCP_ST_REQUEST;
                 *tx_len_out = mc_net_build_dhcp(net, (u32)DHCP_MSG_REQUEST, tx_out);

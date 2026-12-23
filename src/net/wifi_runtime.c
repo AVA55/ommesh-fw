@@ -16,6 +16,8 @@ extern void hal_wifi_set_bssid(const u8 *bssid6)       __attribute__((weak));
 extern u32  hal_wifi_poll_rx(u8 *out, u32 cap)         __attribute__((weak));
 extern i32  hal_wifi_tx_raw(const u8 *frame, u32 len)  __attribute__((weak));
 extern i32  hal_wifi_tx_wait_ack(u32 timeout_us)       __attribute__((weak));
+extern void hal_wifi_set_tx_rate(u32 rate_code)        __attribute__((weak));
+extern i32  hal_wifi_last_rssi(void)                   __attribute__((weak));
 extern void hal_wifi_deinit(void)                      __attribute__((weak));
 extern void hal_wifi_rf_sleep(void)                    __attribute__((weak));
 extern void hal_wifi_rf_wake(u32 ch)                   __attribute__((weak));
@@ -114,6 +116,28 @@ static u32           g_wifi_reinit_cnt;
 static u8            g_wifi_reinit_pend;
 static u32           g_wifi_bound_ms;
 static u32           g_wifi_tcp_tick_ms;
+
+typedef struct {
+    u8  valid;
+    u8  ch;
+    u8  group_cipher;
+    u8  akm;
+    u8  caps;
+    u8  bssid[6];
+    u16 basic_rates;
+    u16 supp_rates;
+    i32 rssi;
+} WifiScanCand;
+
+typedef struct {
+    u8  valid;
+    u8  bssid[6];
+    u32 until_ms;
+} WifiBssidBan;
+
+static WifiScanCand g_wifi_cand;
+static WifiBssidBan g_wifi_ban[4];
+static u32          g_wifi_scan_pass;
 
 #if !defined(ROLE_COMPANION)
 /* Dual-Broker MQTT Observer FSM (0=meshcoretel.ru, 1=nw.ommesh.ru) + per-broker ARQ + 8-slot LoRa queue */
@@ -421,7 +445,91 @@ u32 mc_wifi_rt_is_awake(void) {
     return (g_wifi_active != 0u && g_wifi_ps_asleep == 0u) ? 1u : 0u;
 }
 
+static void wrt_apply_tx_rate(u8 rate) {
+    g_wifi_mac.tx_rate = rate;
+    void (*fn)(u32) = (void (*)(u32))mc_weak_ptr(hal_wifi_set_tx_rate);
+    if (fn) fn((u32)rate);
+}
+
+static u32 wrt_bssid_is_banned(const u8 bssid6[6], u32 now_ms) {
+    for (u32 i = 0u; i < 4u; i++) {
+        if (!g_wifi_ban[i].valid) continue;
+        if ((i32)(now_ms - g_wifi_ban[i].until_ms) >= 0) {
+            g_wifi_ban[i].valid = 0u;
+            continue;
+        }
+        if (memcmp(g_wifi_ban[i].bssid, bssid6, 6u) == 0) return 1u;
+    }
+    return 0u;
+}
+
+#if MC_HAS_WIFI
+static void wrt_bssid_ban(const u8 bssid6[6], u32 now_ms) {
+    u32 slot = 0u;
+    for (u32 i = 0u; i < 4u; i++) {
+        if (!g_wifi_ban[i].valid || memcmp(g_wifi_ban[i].bssid, bssid6, 6u) == 0) {
+            slot = i;
+            break;
+        }
+        if ((i32)(g_wifi_ban[i].until_ms - g_wifi_ban[slot].until_ms) < 0) slot = i;
+    }
+    g_wifi_ban[slot].valid    = 1u;
+    g_wifi_ban[slot].until_ms = now_ms + 30000u;
+    memcpy(g_wifi_ban[slot].bssid, bssid6, 6u);
+}
+#endif
+
+static u32 wrt_frame_matches_ssid(const u8 *frame, u32 len) {
+    u32 slen = g_wifi_mac.ssid_len;
+    if (len < 38u || slen == 0u) return 0u;
+    if (frame[36] == 0u) {
+        return (frame[37] == slen && 38u + slen <= len &&
+                memcmp(frame + 38u, g_wifi_mac.ssid, slen) == 0);
+    }
+    u32 off = 36u;
+    while (off + 2u <= len) {
+        u8 id = frame[off], ilen = frame[off + 1u];
+        if (off + 2u + (u32)ilen > len) break;
+        if (id == 0u) {
+            return (ilen == slen && memcmp(frame + off + 2u, g_wifi_mac.ssid, slen) == 0);
+        }
+        off += 2u + (u32)ilen;
+    }
+    return 0u;
+}
+
+static void wrt_commit_cand(u32 now_ms) {
+    WifiScanCand c = g_wifi_cand;
+    g_wifi_cand.valid = 0u;
+    if (!c.valid) return;
+
+    mc_wifi_select_ap(&g_wifi_mac, c.bssid, c.ch, c.group_cipher, c.akm, c.caps,
+                      c.basic_rates, c.supp_rates, c.rssi);
+    g_wifi_state_ms = now_ms ? now_ms : 1u;
+    g_wifi_scan_ms  = g_wifi_state_ms;
+    g_wifi_hs_tries = 0u;
+
+    void (*set_bssid)(const u8 *) = (void (*)(const u8 *))mc_weak_ptr(hal_wifi_set_bssid);
+    if (set_bssid) set_bssid(g_wifi_mac.bssid);
+    if (g_wifi_mac.channel != 0u && (u32)g_wifi_mac.channel != g_wifi_scan_ch) {
+        g_wifi_scan_ch = g_wifi_mac.channel;
+        void (*set_ch)(u32) = (void (*)(u32))mc_weak_ptr(hal_wifi_set_channel);
+        if (set_ch) set_ch(g_wifi_scan_ch);
+    }
+    wrt_apply_tx_rate(g_wifi_mac.tx_rate);
+    u32 alen = mc_wifi_build_mgmt(&g_wifi_mac, WLAN_SUB_AUTH, g_wifi_tx802);
+    if (alen > 0u) {
+        g_wifi_tx_cnt++;
+        wrt_tx_raw(g_wifi_tx802, alen);
+        wrt_ps_hold_awake(now_ms, 500u);
+    }
+}
+
 static void wrt_reset_session_vars(u32 ps_enable) {
+    memset(&g_wifi_cand, 0, sizeof(g_wifi_cand));
+    memset(g_wifi_ban, 0, sizeof(g_wifi_ban));
+    g_wifi_scan_pass      = 0u;
+    wrt_apply_tx_rate((u8)WIFI_TX_RATE_1M);
     g_wifi_scan_ch        = 1u;
     g_wifi_scan_ms        = 0u;
     g_wifi_dns_tries      = 0u;
@@ -2699,6 +2807,7 @@ static void wrt_on_link_down(u32 now_ms, u32 clear_bssid) {
     g_wifi_net.dhcp_lease_sec = 0u;
     g_wifi_net.dhcp_bound_ms  = 0u;
     g_wifi_net.dhcp_renewing  = 0u;
+    g_wifi_net.dhcp_bcast_flag = 0u;
     g_wifi_dhcp_tries         = 0u;
     g_wifi_bound_ms           = 0u;
     g_wifi_ka_probes          = 0u;
@@ -2767,6 +2876,10 @@ static void wrt_hard_reinit(u32 now_ms) {
     g_wifi_mac.state    = (u8)WIFI_ST_SCAN;
     g_wifi_mac.channel  = 1u;
     g_wifi_scan_ch      = 1u;
+    g_wifi_scan_pass    = 0u;
+    g_wifi_cand.valid   = 0u;
+    memset(g_wifi_ban, 0, sizeof(g_wifi_ban));
+    wrt_apply_tx_rate((u8)WIFI_TX_RATE_1M);
     g_wifi_scan_ms      = now_ms;
     g_wifi_state_ms     = now_ms;
     g_wifi_scan_rx_snap = g_wifi_rx_cnt;
@@ -2887,7 +3000,21 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
             g_wifi_scan_ms = now_ms ? now_ms : 1u;
             u32 ch = g_wifi_scan_ch + 1u;
             if (ch >= 14u) {
+                /* If we collected a weaker-RSSI AP candidate during this 13-ch sweep, connect now! */
+                if (g_wifi_cand.valid) {
+                    wrt_commit_cand(now_ms);
+                    goto rx_poll;
+                }
                 ch = 1u;
+                g_wifi_scan_pass++;
+                /* Alternate 1 Mbps DSSS and 6 Mbps OFDM ProbeReq across scan passes
+                 * so 11b-disabled / hidden-SSID routers also receive our ProbeReq! */
+                wrt_apply_tx_rate((g_wifi_scan_pass & 1u)
+                                  ? (u8)WIFI_TX_RATE_6M : (u8)WIFI_TX_RATE_1M);
+                /* Clear temporary BSSID blacklist after a full empty sweep so single-AP recovers */
+                if ((g_wifi_scan_pass & 1u) == 0u) {
+                    memset(g_wifi_ban, 0, sizeof(g_wifi_ban));
+                }
                 if (g_wifi_mac.ssid_len > 0u) {
                     if (g_wifi_rx_cnt == g_wifi_scan_rx_snap) {
                         /* Full 13-ch scan pass with 0 RX frames: Stage 1 soft recover -> Stage 3 cold re-init */
@@ -2957,7 +3084,8 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                 retry_sub = WLAN_SUB_AUTH;
             }
         } else if (st == WIFI_ST_AUTH || st == WIFI_ST_ASSOC) {
-            if ((u32)(now_ms - g_wifi_scan_ms) >= 600u) {
+            u32 auth_iv = (st == WIFI_ST_AUTH && g_wifi_mac.ap_akm == (u8)WIFI_AKM_WPA3_SAE) ? 1000u : 600u;
+            if ((u32)(now_ms - g_wifi_scan_ms) >= auth_iv) {
                 g_wifi_scan_ms = now_ms;
                 retry_sub = (st == WIFI_ST_AUTH) ? WLAN_SUB_AUTH : WLAN_SUB_ASSOC_REQ;
             }
@@ -2965,12 +3093,21 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
         if (retry_sub != 0xFFu) {
             if (++g_wifi_hs_tries >= 20u) {
                 g_wifi_hs_tries     = 0u;
+                wrt_bssid_ban(g_wifi_mac.bssid, now_ms);
                 wrt_on_link_down(now_ms, 1u);
+                g_wifi_cand.valid   = 0u;
+                wrt_apply_tx_rate((u8)WIFI_TX_RATE_1M);
                 g_wifi_mac.state    = WIFI_ST_SCAN;
                 g_wifi_state_ms     = now_ms ? now_ms : 1u;
                 g_wifi_scan_ms      = g_wifi_state_ms;
                 g_wifi_scan_rx_snap = g_wifi_rx_cnt;
             } else {
+                /* If AP isn't replying at all (status==0) after 3 tries, alternate 1M/6M OFDM TX */
+                if (g_wifi_hs_tries >= 3u && g_wifi_mac.last_status == 0u &&
+                    (g_wifi_hs_tries & 1u) != 0u) {
+                    wrt_apply_tx_rate((g_wifi_mac.tx_rate == (u8)WIFI_TX_RATE_6M)
+                                      ? (u8)WIFI_TX_RATE_1M : (u8)WIFI_TX_RATE_6M);
+                }
                 u32 mlen = mc_wifi_build_mgmt(&g_wifi_mac, retry_sub, g_wifi_tx802);
                 wrt_tx_raw(g_wifi_tx802, mlen);
             }
@@ -3020,6 +3157,10 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                     wrt_tx_raw(g_wifi_tx802, mlen);
                 } else {
                     g_wifi_dhcp_tries++;
+                    /* Unicast DHCP on tries 1..2, broadcast fallback on tries 3..5 */
+                    if (dst == DHCP_ST_DISCOVER) {
+                        g_wifi_net.dhcp_bcast_flag = (g_wifi_dhcp_tries >= 3u) ? 1u : 0u;
+                    }
                     u32 mtype = (dst == DHCP_ST_DISCOVER) ? DHCP_MSG_DISCOVER : DHCP_MSG_REQUEST;
                     u32 elen = mc_net_build_dhcp(&g_wifi_net, mtype, g_wifi_eth_tx);
                     wrt_wrap_and_tx(g_wifi_eth_tx, elen);
@@ -3285,6 +3426,45 @@ rx_poll:;
     g_wifi_rx_cnt++;
     g_wifi_rx_last_ms = now_ms ? now_ms : 1u;
     g_wifi_rx_stalls  = 0u;
+
+    i32 (*rssi_fn)(void) = (i32 (*)(void))mc_weak_ptr(hal_wifi_last_rssi);
+    i32 rx_rssi = rssi_fn ? rssi_fn() : 0;
+    if (rssi_fn && g_wifi_mac.mode == (u8)WIFI_MODE_STA && g_wifi_mac.state != (u8)WIFI_ST_SCAN &&
+        rx_len >= 16u && memcmp(g_wifi_rx802 + 10u, g_wifi_mac.bssid, 6u) == 0) {
+        g_wifi_mac.rssi = rx_rssi;
+    }
+
+    /* Best-RSSI scan & temporary BSSID blacklist (active on hardware / when RSSI or ban list used) */
+    if (g_wifi_mac.mode == (u8)WIFI_MODE_STA && g_wifi_mac.state == (u8)WIFI_ST_SCAN &&
+        rx_len >= 38u &&
+        (g_wifi_rx802[0] == (u8)WLAN_SUB_BEACON || g_wifi_rx802[0] == (u8)WLAN_SUB_PROBE_RESP) &&
+        wrt_frame_matches_ssid(g_wifi_rx802, rx_len)) {
+        if (wrt_bssid_is_banned(g_wifi_rx802 + 16u, now_ms)) {
+            return 0;
+        }
+        if (rssi_fn) {
+            u8 c_ch = 0u, c_grp = (u8)WIFI_CIPHER_CCMP, c_akm = (u8)WIFI_AKM_WPA2_PSK, c_caps = 0u;
+            u16 c_br = 0u, c_sr = 0u;
+            mc_wifi_parse_beacon_ies(g_wifi_rx802, rx_len, &c_ch, &c_grp, &c_akm, &c_caps, &c_br, &c_sr);
+            if (!g_wifi_cand.valid || rx_rssi > g_wifi_cand.rssi) {
+                g_wifi_cand.valid        = 1u;
+                g_wifi_cand.ch           = c_ch ? c_ch : (u8)g_wifi_scan_ch;
+                g_wifi_cand.group_cipher = c_grp;
+                g_wifi_cand.akm          = c_akm;
+                g_wifi_cand.caps         = c_caps;
+                g_wifi_cand.basic_rates  = c_br;
+                g_wifi_cand.supp_rates   = c_sr;
+                g_wifi_cand.rssi         = rx_rssi;
+                memcpy(g_wifi_cand.bssid, g_wifi_rx802 + 16u, 6u);
+            }
+            if (rx_rssi >= -68) {
+                wrt_commit_cand(now_ms);
+                return 3;
+            }
+            return 0;
+        }
+    }
+
     u32 tx_len = 0, eth_len = 0;
     u8  prev_state = g_wifi_mac.state;
     i32 ev = mc_wifi_handle_rx(&g_wifi_mac, g_wifi_rx802, rx_len,
@@ -3294,6 +3474,7 @@ rx_poll:;
         if (prev_state == (u8)WIFI_ST_SCAN && g_wifi_mac.state == (u8)WIFI_ST_AUTH) {
             void (*set_bssid)(const u8 *) = (void (*)(const u8 *))mc_weak_ptr(hal_wifi_set_bssid);
             if (set_bssid) set_bssid(g_wifi_mac.bssid);
+            wrt_apply_tx_rate(g_wifi_mac.tx_rate);
         } else if (prev_state == (u8)WIFI_ST_CONNECTED && g_wifi_mac.state != (u8)WIFI_ST_CONNECTED) {
             /* AP DEAUTH/DISASSOC or encrypted PTK rekey M1: clear stale IP/DHCP/sockets */
             wrt_on_link_down(now_ms, 0u);
@@ -3694,6 +3875,15 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
         return (u32)(p - out);
     }
 
+    /* 4d. "wifi rate <1|6>" (manual TX rate test: 1=1Mbps DSSS, 6=6Mbps OFDM) */
+    if (wcli_pfx(cmd, cmd_len, "wifi rate ", 10u) && cmd_len >= 11u) {
+        u8 rate = (cmd[10] == (u8)'6') ? (u8)WIFI_TX_RATE_6M : (u8)WIFI_TX_RATE_1M;
+        wrt_apply_tx_rate(rate);
+        return (rate == (u8)WIFI_TX_RATE_6M)
+               ? (u32)(wcli_cp(p, "OK WIFI RATE 6M", 15u) - out)
+               : (u32)(wcli_cp(p, "OK WIFI RATE 1M", 15u) - out);
+    }
+
     /* 5. "wifi status" */
     if (wcli_pfx(cmd, cmd_len, "wifi status", 11u)) {
         u8 mac[6];
@@ -3716,6 +3906,33 @@ u32 mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap)
         p = wcli_u32(p, ipb[3]);
         p = wcli_cp(p, " rx=", 4u);  p = wcli_u32(p, g_wifi_rx_cnt);
         p = wcli_cp(p, " ch=", 4u);  p = wcli_u32(p, g_wifi_scan_ch ? g_wifi_scan_ch : g_wifi_mac.channel);
+        if (g_wifi_mac.rssi != 0) {
+            p = wcli_cp(p, " rssi=", 6u);
+            i32 rv = g_wifi_mac.rssi;
+            if (rv < 0) { *p++ = (u8)'-'; rv = -rv; }
+            p = wcli_u32(p, (u32)rv);
+        }
+        p = wcli_cp(p, " sec=", 5u);
+        if (g_wifi_mac.ap_akm == (u8)WIFI_AKM_WPA3_SAE) {
+            p = wcli_cp(p, (g_wifi_mac.ap_caps & WIFI_APCAP_SAE_H2E) ? "wpa3h" : "wpa3",
+                        (g_wifi_mac.ap_caps & WIFI_APCAP_SAE_H2E) ? 5u : 4u);
+        } else if (g_wifi_mac.ap_akm == (u8)WIFI_AKM_WPA2_SHA256) {
+            p = wcli_cp(p, "pmf", 3u);
+        } else if (g_wifi_mac.ap_akm == (u8)WIFI_AKM_WPA1_PSK) {
+            p = wcli_cp(p, "wpa1", 4u);
+        } else if (g_wifi_mac.ap_akm == (u8)WIFI_AKM_WPA2_PSK) {
+            if (g_wifi_mac.ap_group_cipher == (u8)WIFI_CIPHER_TKIP) p = wcli_cp(p, "wpa2t", 5u);
+            else p = wcli_cp(p, "wpa2", 4u);
+        } else {
+            p = wcli_cp(p, "open", 4u);
+        }
+        p = wcli_cp(p, " r=", 3u);
+        *p++ = (g_wifi_mac.tx_rate == (u8)WIFI_TX_RATE_6M) ? (u8)'6' : (u8)'1';
+        if (g_wifi_mac.last_status != 0u) {
+            p = wcli_cp(p, " rc=", 4u);
+            if (g_wifi_mac.last_status & 0x8000u) *p++ = (u8)'R';
+            p = wcli_u32(p, g_wifi_mac.last_status & 0x7FFFu);
+        }
 #if !defined(ROLE_COMPANION)
         p = wcli_cp(p, " mq=", 4u);  p = wcli_u32(p, g_mqtt_brk[MQTT_IDX_OMMESH].st);
         p = wcli_cp(p, " mct=", 5u); p = wcli_u32(p, g_mqtt_brk[MQTT_IDX_MESHCORETEL].st);
