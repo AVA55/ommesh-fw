@@ -424,7 +424,10 @@ static void test_repeater_dyncr_tx_queue(void) {
     mc_cli_prefs_reset();
 }
 
+void test_rx_delay(void);
+
 int test_main(void) {
+    test_rx_delay();
     u8 raw[256], raw2[256], hash8[8], out[256];
 
     /* 1. Packet parse & encode FLOOD */

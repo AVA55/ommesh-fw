@@ -741,7 +741,7 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
     }
     if (ps_on && !busy) {
         hal_btn_wake_arm(1u);
-        u32 slept = hal_idle_sleep_ms(arm_ms);
+        u32 slept = hal_idle_sleep_ms(role_limit_idle_ms(arm_ms));
         hal_btn_wake_arm(0u);
         mc_powersave_record(slept, hal_millis());
     } else {
@@ -1375,7 +1375,7 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
         return;
     }
     if (!ps_on) {
-        hal_idle_sleep_ms((ble_active != 0u || hal_ble_is_connected()) ? 2u : 10u);
+        hal_idle_sleep_ms(role_limit_idle_ms((ble_active != 0u || hal_ble_is_connected()) ? 2u : 10u));
         return;
     }
     if (busy) {
@@ -1389,7 +1389,7 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
     }
     u32 dur = hal_usb_host_active() ? 250u : 1000u;
     hal_cpu_set_xtal20();
-    u32 slept = hal_idle_sleep_ms(dur);
+    u32 slept = hal_idle_sleep_ms(role_limit_idle_ms(dur));
     hal_cpu_set_pll160();
     if (slept > 0u) mc_powersave_record(slept, hal_millis());
 #else /* ARCH_XTENSA */
@@ -1421,7 +1421,7 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
     }
     if (!ps_on || busy) {
         u32 idle_cap = APP_IS_REPEATER ? 20u : 8u;
-        hal_idle_ms((wifi_on || ble_on) ? 1u : idle_cap);
+        hal_idle_ms(role_limit_idle_ms((wifi_on || ble_on) ? 1u : idle_cap));
         return;
     }
     u32 (*wifi_active_fn)(void) = (u32 (*)(void))mc_weak_ptr(mc_wifi_rt_is_active);
@@ -1432,7 +1432,7 @@ void app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,
     /* Never drop APB to 10 MHz while USB-Serial/JTAG host or Wi-Fi Modem-Sleep is active:
      * ESP32-S3 USB-Serial/JTAG requires >= 40 MHz APB, and 40 MHz XTAL + waiti already runs cool. */
     if (!usb_act && !wifi_act && !gps_act) hal_cpu_set_xtal10();
-    u32 slept = hal_idle_sleep_ms(dur);
+    u32 slept = hal_idle_sleep_ms(role_limit_idle_ms(dur));
     if (!usb_act && !wifi_act && !gps_act) {
         void (*rst_clk)(void) = (void (*)(void))mc_weak_ptr((void *)hal_cpu_restore_clock);
         if (rst_clk) rst_clk();

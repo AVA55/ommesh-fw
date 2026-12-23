@@ -399,6 +399,11 @@ void role_on_ota_post(u8 op, u32 now_ms);
 void role_stop_ble(void);
 void role_on_before_poweroff(u32 now_ms);
 void role_on_before_reboot(void);
+#if APP_IS_REPEATER
+u32 role_limit_idle_ms(u32 duration);
+#else
+static inline u32 role_limit_idle_ms(u32 duration) { return duration; }
+#endif
 u32  role_is_busy(u32 now_ms, u32 *out_arm_ms, u32 *out_arm_alert_hold);
 u32  role_led_allowed(void);
 void role_on_serial_byte(u32 now_ms);

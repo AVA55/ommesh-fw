@@ -250,6 +250,9 @@ u32  mc_ack_dedup_check_add(const NodeState *node, const Packet *pkt);
 void mc_ack_dedup_remove(const NodeState *node, const Packet *pkt);
 void mc_ack_dedup_reset(const NodeState *node);
 u32  mc_mesh_route_rx(NodeState *node, Packet *pkt);
+/* Split reception accounting from routing only for delayed inbound packets. */
+void mc_mesh_note_rx(NodeState *node, const Packet *pkt);
+u32  mc_mesh_route_counted_rx(NodeState *node, Packet *pkt);
 
 /* Power saving */
 typedef struct {
