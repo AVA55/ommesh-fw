@@ -779,6 +779,9 @@ u32 g_s3_coex_bt_boost_ms = 0;
 u32 g_s3_llc_enc_state = 0;
 u32 g_s3_ble_sched_pend = 0;
 u32 g_s3_coex_phase = 1;
+u32 g_xt_irq_rwble = 0;
+static u32 s3_et_busy = 0;
+u32 _s3_et_is_active(void) { return s3_et_busy; }
 static u32 s3_track_calls;
 void s3_bt_track_rfpll(void) { ++s3_track_calls; }
 u32 g_s3_ble_diag_stage = 0;
@@ -813,6 +816,8 @@ static void s3_sim_reset(void) {
     g_s3_ble_adv_active = 0;
     g_s3_coex_bt_boost_ms = 0;
     g_s3_llc_enc_state = 0;
+    g_xt_irq_rwble = 0;
+    s3_et_busy = 0;
     g_comp_ble_name[0] = 0;
 }
 
@@ -1104,6 +1109,27 @@ static void xtensa_test_link_maintenance(void) {
     CHECK_EQ(s3_track_calls, before + 1u, "s3_idle_retune");
     hal_ble_poll(79000u);
     CHECK_EQ(s3_track_calls, before + 1u, "s3_no_catchup_burst");
+    /* Connected post-event RFPLL tracking gate: with live g_xt_irq_rwble active,
+     * defer mid-interval and while _s3_et_is_active()!=0, fire right after event finishes. */
+    s3_hci_on_rx_from_ctrl(conn, sizeof(conn));
+    g_s3_coex_bt_boost_ms = 0u;
+    g_s3_coex_llcp_hold_ms = 0u;
+    g_s3_ble_sched_pend = 0u;
+    g_s3_coex_phase = 1u;
+    g_xt_irq_rwble = 100u;
+    before = s3_track_calls;
+    hal_ble_poll(138000u); /* < 60s since 78053 -> syncs prev_irq = 100 */
+    CHECK_EQ(s3_track_calls, before, "s3_post_evt_wait_60s");
+    hal_ble_poll(140000u); /* >= 60s, but cur_irq == prev_irq (mid-interval) -> defer */
+    CHECK_EQ(s3_track_calls, before, "s3_post_evt_defer_mid_interval");
+    g_xt_irq_rwble = 101u;
+    s3_et_busy = 1u;
+    hal_ble_poll(140001u); /* event started, ET still active -> defer without advancing prev_irq */
+    CHECK_EQ(s3_track_calls, before, "s3_post_evt_defer_et_busy");
+    s3_et_busy = 0u;
+    hal_ble_poll(140002u); /* event completed (cur_irq != prev_irq && ET idle) -> fire! */
+    CHECK_EQ(s3_track_calls, before + 1u, "s3_post_evt_fire_after_end");
+    g_xt_irq_rwble = 0u;
     hal_ble_stop();
     t_pass("xtensa_s3_defer_tracking_llcp_hold_and_stale_params");
 }

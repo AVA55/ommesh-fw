@@ -25,9 +25,15 @@
     .weak g_comp_ble_name
     .weak g_esp_sim_flash_ptr
     .weak g_s3_coex_phase
+    .weak g_s3_coex_last_us
+    .weak g_s3_coex_sw_ms
+    .weak g_s3_coex_sw_info
     .weak g_s3_ble_isr_err
     .weak g_s3_rf_ref_cap
     .weak g_s3_rf_cal_cnt
+    .weak g_s3_rf_track_timeouts
+    .weak g_s3_em_et
+    .weak g_xt_irq_rwble
     .weak s3_bt_track_rfpll
     .weak _s3_et_is_active
     .weak hal_delay_ms
@@ -114,6 +120,7 @@ g_s3_smp_trace:         .space 4        /* Diagnostic: [smp_rx|smp_tx<<8|flags<<
 g_s3_hci_log_idx:       .space 4        /* Ring index into 16-entry compact HCI/ACL log */
 g_s3_hci_log:           .space 64       /* 16 x 4B entries */
 g_s3_rf_track_ms:       .space 4        /* Last s3_bt_track_rfpll() timestamp */
+g_s3_rf_prev_irq:       .space 4        /* Snapshot of g_xt_irq_rwble for post-event RFPLL sync */
 g_s3_ble_in_poll:       .space 4        /* Re-entrancy guard for hal_ble_poll */
     .globl g_ui_ble_pin
 g_ui_ble_pin:           .space 4        /* Live 6-digit passkey for scr_ble_pin */
@@ -1507,6 +1514,7 @@ hal_ble_start:
     movi    a8, g_s3_last_disc_reason; s32i a7, a8, 0
     movi    a8, g_s3_hci_log_idx;     s32i a7, a8, 0
     movi    a8, g_s3_rf_track_ms;     s32i a7, a8, 0
+    movi    a8, g_s3_rf_prev_irq;     s32i a7, a8, 0
     movi    a8, g_ui_ble_pin;         s32i a7, a8, 0
     movi    a8, g_ui_ble_pin_active;  s32i a7, a8, 0
     movi    a7, 0xFFFF
@@ -1651,6 +1659,7 @@ hal_ble_stop:
     movi    a5, g_s3_supervision_ms;   s32i a4, a5, 0
     movi    a5, g_s3_conn_intv_ms;     s32i a4, a5, 0
     movi    a5, g_s3_ble_in_poll;      s32i a4, a5, 0
+    movi    a5, g_s3_rf_prev_irq;      s32i a4, a5, 0
     movi    a5, g_s3_hci_encrypted;    s32i a4, a5, 0
     movi    a5, g_s3_adv_restart_pend; s32i a4, a5, 0
     movi    a5, g_s3_sec_req_pend;     s32i a4, a5, 0
@@ -1684,57 +1693,78 @@ hal_ble_poll:
     movi    a4, g_s3_ble_now_ms
     s32i    a2, a4, 0
 
-    /* Periodic thermal VCO cap tracking:
+    /* 1. Pump Mask ROM RWIP scheduler FIRST (processes IRQs, RX ACL, HCI events, TDM) */
+    call8   s3_ble_ctrl_poll
+
+    /* 1b. Periodic thermal VCO cap tracking (post-poll, synchronized to completed BLE events):
      *   - While advertising: every 15s when idle in Phase 1.
      *   - While connected:   every 60s when idle in Phase 1 with no active LLCP hold,
-     *     GATT boost, pending scheduler work, or queued NUS TX (prevents VCO unlock on
-     *     long Wi-Fi+BLE sessions without disturbing short links or GATT discovery). */
+     *     GATT boost, pending scheduler work, or queued NUS TX, AND immediately AFTER an
+     *     RWBLE connection event completed (g_xt_irq_rwble advanced & _s3_et_is_active()==0),
+     *     guaranteeing >=12..39ms before the next scheduled slot so RFPLL tracking never
+     *     collides with RWBLE HW auto-hop or triggers FSMERROR 0x00400800! */
     movi    a4, g_s3_rf_track_ms
     l32i    a5, a4, 0
     bnez    a5, 10f
     s32i    a2, a4, 0
-    j       11f
+    j       .Lrft_sync_irq
 10: sub     a6, a2, a5
     movi    a7, g_s3_hci_conn_valid
     l32i    a7, a7, 0
     bnez    a7, .Lrft_conn
     movi    a7, 15000
-    bltu    a6, a7, 11f
+    bltu    a6, a7, .Lrft_sync_irq
     movi    a7, g_s3_ble_adv_active
     l32i    a7, a7, 0
-    beqz    a7, 11f
+    beqz    a7, .Lrft_sync_irq
     j       .Lrft_common
 .Lrft_conn:
     movi    a7, 60000
-    bltu    a6, a7, 11f
+    bltu    a6, a7, .Lrft_sync_irq
     movi    a7, g_s3_coex_llcp_hold_ms
     l32i    a7, a7, 0
-    bnez    a7, 11f
+    bnez    a7, .Lrft_sync_irq
     movi    a7, g_s3_coex_bt_boost_ms
     l32i    a7, a7, 0
-    bnez    a7, 11f
+    bnez    a7, .Lrft_sync_irq
     movi    a7, g_s3_txq_count
     l32i    a7, a7, 0
-    bnez    a7, 11f
+    bnez    a7, .Lrft_sync_irq
 .Lrft_common:
     movi    a7, g_s3_ble_sched_pend
     l32i    a7, a7, 0
-    bnez    a7, 11f
+    bnez    a7, .Lrft_sync_irq
     movi    a7, g_s3_coex_phase
-    beqz    a7, 11f
+    beqz    a7, .Lrft_sync_irq
     l32i    a7, a7, 0
-    beqz    a7, 11f
+    beqz    a7, .Lrft_sync_irq
     movi    a8, _s3_et_is_active
     beqz    a8, 12f
     callx8  a8
-    bnez    a10, 11f
-12: movi    a8, s3_bt_track_rfpll
+    bnez    a10, 11f                /* ET/RFPLL busy: preserve prev_irq until event completes */
+12: movi    a7, g_s3_hci_conn_valid
+    l32i    a7, a7, 0
+    beqz    a7, 13f
+    movi    a7, g_xt_irq_rwble
+    beqz    a7, 13f                 /* QEMU stub without live g_xt_irq_rwble */
+    l32i    a6, a7, 0
+    beqz    a6, 13f                 /* no live RWBLE IRQ counter */
+    movi    a7, g_s3_rf_prev_irq
+    l32i    a5, a7, 0
+    beq     a6, a5, 11f             /* mid-interval: wait for next completed connection event */
+    s32i    a6, a7, 0
+13: movi    a8, s3_bt_track_rfpll
     beqz    a8, 11f
     s32i    a2, a4, 0
     callx8  a8
+    j       11f
+.Lrft_sync_irq:
+    movi    a7, g_xt_irq_rwble
+    beqz    a7, 11f
+    l32i    a6, a7, 0
+    movi    a7, g_s3_rf_prev_irq
+    s32i    a6, a7, 0
 11:
-    /* 1. Pump Mask ROM RWIP scheduler (processes IRQs, RX ACL, HCI events) */
-    call8   s3_ble_ctrl_poll
 
     /* 2. RC-2 + APP-3: Deferred grace delay (40ms after disconnect/fail so rsil 15
      * flash saves complete before adv starts), then exponential backoff
@@ -2157,6 +2187,83 @@ hal_s3_ble_diag_coex:
     s32i    a5, a2, 24
     retw.n
     .size hal_s3_ble_diag_coex, .-hal_s3_ble_diag_coex
+    .popsection
+
+/* Read-only RWBLE error / RFPLL / Exchange Table diagnostic snapshot (15 words). */
+    .pushsection .text.hal_s3_ble_diag_err, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl hal_s3_ble_diag_err
+    .type hal_s3_ble_diag_err, @function
+hal_s3_ble_diag_err:
+    entry   sp, 16
+    movi    a5, 0
+    movi    a6, 0
+    movi    a4, g_s3_ble_isr_err
+    beqz    a4, 1f
+    l32i    a5, a4, 0
+    l32i    a6, a4, 68
+1:  s32i    a5, a2, 0               /* out[0] = g_s3_ble_isr_err[0] (ROM ERRORTYPESTAT) */
+    s32i    a6, a2, 4               /* out[1] = g_s3_ble_isr_err[68] (ROM ISR error count) */
+    movi    a5, 0
+    movi    a6, 0
+    movi    a7, 0
+    movi    a9, 0
+    movi    a4, g_s3_ble_running; l32i a8, a4, 0; beqz a8, 2f
+    movi    a4, g_esp_sim_flash_ptr; beqz a4, 11f; l32i a8, a4, 0; bnez a8, 2f
+11: movi    a4, 0x60031060; memw; l32i a5, a4, 0
+    movi    a4, 0x6003100C;       l32i a6, a4, 0
+    movi    a4, 0x60031010;       l32i a7, a4, 0
+    movi    a4, 0x6000E168;       l32i a9, a4, 0
+2:  s32i    a5, a2, 8               /* out[2] = RWBLE ERRORTYPESTAT (0x60031060) */
+    s32i    a6, a2, 12              /* out[3] = RWBLE INTCNTL0 (0x6003100C) */
+    s32i    a7, a2, 16              /* out[4] = RWBLE INTSTAT  (0x60031010) */
+    s32i    a9, a2, 56              /* out[14] = RFPLL_BUSY    (0x6000E168) */
+    movi    a5, 0; movi a4, g_s3_coex_phase;   beqz a4, 3f; l32i a5, a4, 0
+3:  s32i    a5, a2, 20              /* out[5] = g_s3_coex_phase */
+    movi    a5, 0; movi a4, g_s3_coex_last_us; beqz a4, 4f; l32i a5, a4, 0
+4:  s32i    a5, a2, 24              /* out[6] = g_s3_coex_last_us */
+    movi    a4, g_s3_rf_track_ms; l32i a5, a4, 0
+    s32i    a5, a2, 28              /* out[7] = g_s3_rf_track_ms */
+    movi    a5, 0
+    movi    a4, g_s3_rf_ref_cap; beqz a4, 5f; l32i a5, a4, 0; slli a5, a5, 16
+5:  movi    a4, g_s3_rf_cal_cnt; beqz a4, 6f; l32i a6, a4, 0; extui a6, a6, 0, 16; or a5, a5, a6
+6:  s32i    a5, a2, 32              /* out[8] = (ref_cap << 16) | cal_cnt */
+    movi    a5, 0; movi a4, g_s3_rf_track_timeouts; beqz a4, 7f; l32i a5, a4, 0
+7:  s32i    a5, a2, 36              /* out[9] = g_s3_rf_track_timeouts */
+    movi    a5, 0; movi a4, g_s3_coex_sw_ms;   beqz a4, 12f; l32i a5, a4, 0
+12: s32i    a5, a2, 48              /* out[12] = g_s3_coex_sw_ms (last live TDM switch ms) */
+    movi    a5, 0; movi a4, g_s3_coex_sw_info; beqz a4, 13f; l32i a5, a4, 0
+13: s32i    a5, a2, 52              /* out[13] = [phase | forced<<8 | total_forced<<16] */
+    movi    a5, 0
+    movi    a6, 0
+    movi    a4, g_s3_em_et
+    beqz    a4, 9f
+    addi    a7, a4, 112             /* &et[7] */
+    movi    a8, 8
+8:  memw
+    l16ui   a9, a7, 0
+    extui   a9, a9, 3, 3
+    slli    a5, a5, 4
+    or      a5, a5, a9
+    addi    a7, a7, -16
+    addi    a8, a8, -1
+    bnez    a8, 8b
+    movi    a7, 240
+    add     a7, a4, a7              /* &et[15] */
+    movi    a8, 8
+10: memw
+    l16ui   a9, a7, 0
+    extui   a9, a9, 3, 3
+    slli    a6, a6, 4
+    or      a6, a6, a9
+    addi    a7, a7, -16
+    addi    a8, a8, -1
+    bnez    a8, 10b
+9:  s32i    a5, a2, 40              /* out[10] = packed EM_ET[0..7] status nibbles */
+    s32i    a6, a2, 44              /* out[11] = packed EM_ET[8..15] status nibbles */
+    retw.n
+    .size hal_s3_ble_diag_err, .-hal_s3_ble_diag_err
     .popsection
 
 /* void hal_ble_log(u32 *out16=a2)

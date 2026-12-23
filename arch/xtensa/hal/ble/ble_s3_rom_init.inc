@@ -120,9 +120,14 @@ g_s3_ble_bdaddr:        .space 8            /* 6-byte LE public BD_ADDR from eFu
 g_s3_ble_diag_stage:    .space 4            /* boot progress diagnostic word */
 g_s3_coex_last_us:      .space 4            /* last TDM phase switch (ms) */
     .globl g_s3_coex_phase
-g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi phase (32ms), 1 = BT phase (47ms) */
-g_s3_coex_bt_boost_ms:  .space 4            /* hold BT phase until this ms (1.5s conn setup) */
+g_s3_coex_phase:        .space 4            /* 0 = Wi-Fi phase (28ms), 1 = BT phase (39ms) */
+g_s3_coex_bt_boost_ms:  .space 4            /* hold BT phase until this ms (3.5s conn setup) */
 g_s3_llcp_txq_wait_ms:  .space 4            /* start ms of bounded 2ms TXQ0 wait on LLCP hold */
+g_s3_coex_et_wait_ms:   .space 4            /* start ms of bounded ET active grace across TDM edge */
+g_s3_coex_et_forced:    .space 4            /* count of TDM edges forced past +8ms ET grace */
+g_s3_coex_sw_irq:       .space 4            /* g_xt_irq_rwble snapshot at last live TDM switch */
+g_s3_coex_sw_ms:        .space 4            /* now_ms of last TDM switch while RWBLE IRQs live */
+g_s3_coex_sw_info:      .space 4            /* [new_phase | forced<<8 | total_forced<<16] */
 g_s3_llc_enc_state:     .space 4            /* 4B LLC encryption state bitmap for ROM */
 g_s3_ble_qa_cfg:        .space 40           /* 40B ble_ll_qa_config for ROM */
 g_s3_ble_isr_err:       .space 96           /* 96B ble_isr_error_state for ROM */
@@ -626,7 +631,22 @@ s3_lld_instant_proc_end_wrap:
     movi    a8, g_s3_coex_llcp_hold_ms
     movi    a9, 0
     s32i    a9, a8, 0
-    call8   s3_osi_int_restore
+    movi    a8, g_s3_coex_et_wait_ms
+    s32i    a9, a8, 0
+    /* Keep at least a 10ms post-instant Phase-1 tail (39 - 29 = 10ms) without shortening
+     * a fresh Phase-1 window, so Phase 0 never slams on top of the instant event's reply. */
+    movi    a8, g_s3_coex_phase
+    l32i    a9, a8, 0
+    beqz    a9, 1f
+    call8   hal_millis
+    movi    a8, g_s3_coex_last_us
+    l32i    a9, a8, 0
+    sub     a11, a10, a9
+    movi    a12, 29
+    bltu    a11, a12, 1f
+    addi    a10, a10, -29
+    s32i    a10, a8, 0
+1:  call8   s3_osi_int_restore
     l32i    a8, sp, 48; s32i a8, sp, 0
     l32i    a8, sp, 52; s32i a8, sp, 4
     mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5; mov a14, a6; mov a15, a7
@@ -1428,6 +1448,12 @@ s3_ble_ctrl_start:
     movi    a4, g_s3_coex_last_us;               s32i a10, a4, 0
     movi    a4, g_s3_coex_bt_boost_ms; movi a5, 0; s32i a5, a4, 0
     movi    a4, g_s3_coex_llcp_hold_ms;            s32i a5, a4, 0
+    movi    a4, g_s3_llcp_txq_wait_ms;             s32i a5, a4, 0
+    movi    a4, g_s3_coex_et_wait_ms;              s32i a5, a4, 0
+    movi    a4, g_s3_coex_et_forced;               s32i a5, a4, 0
+    movi    a4, g_s3_coex_sw_irq;                  s32i a5, a4, 0
+    movi    a4, g_s3_coex_sw_ms;                   s32i a5, a4, 0
+    movi    a4, g_s3_coex_sw_info;                 s32i a5, a4, 0
     /* If Wi-Fi was already up before BLE started (e.g. watchdog BLE restart),
      * schedule a channel/AGC re-arm on the very first Phase 0 Wi-Fi window
      * because s3_bt_power_clocks_init touched shared 0x6001Cxxx BB registers. */
@@ -1459,6 +1485,7 @@ s3_ble_ctrl_stop:
     movi    a4, g_s3_coex_phase;                 s32i a5, a4, 0
     movi    a4, g_s3_coex_llcp_hold_ms;          s32i a5, a4, 0
     movi    a4, g_s3_llcp_txq_wait_ms;           s32i a5, a4, 0
+    movi    a4, g_s3_coex_et_wait_ms;            s32i a5, a4, 0
     /* Disable BT HW auto-frequency hopping so Wi-Fi I2C RFPLL reg writes take effect */
     movi    a4, 0x6000E0C4
     l32i    a5, a4, 0
@@ -1498,8 +1525,12 @@ s3_ble_ctrl_stop:
 1:  retw.n
     .size s3_ble_ctrl_stop, .-s3_ble_ctrl_stop
 
-/* u32 _s3_et_is_active(void) -> 1 if any RWBLE Exchange Table slot [0..15]
- * has EM_ET_STATUS_UNDER_PROCESS (bits [5:3] == 1), else 0. */
+/* u32 _s3_et_is_active(void) -> 1 if:
+ *   - HW RFPLL auto-hop sequencer is busy (0x6000E168[31]), OR
+ *   - RWBLE FINETGTINT is cleared while connected/adv (0x6003100C[11] == 0), OR
+ *   - any non-virgin RWBLE Exchange Table slot [0..15] has status < 3
+ *     (0=READY, 1=STARTED, 2=UNDER_PROCESS; 3..7=terminated/skipped;
+ *     truly virgin 16B zeroed slots at boot are ignored), else 0. */
     .section .text._s3_et_is_active, "ax", @progbits
     .align 4
     .literal_position
@@ -1507,13 +1538,36 @@ s3_ble_ctrl_stop:
     .type _s3_et_is_active, @function
 _s3_et_is_active:
     entry   sp, 16
-    movi    a4, g_s3_em_et
+    movi    a4, 0x6000E168
+    memw
+    l32i    a6, a4, 0
+    bltz    a6, 2f                  /* HW RFPLL auto-hop busy -> active */
+    movi    a4, g_s3_hci_conn_valid
+    beqz    a4, 4f
+    l32i    a6, a4, 0
+    bnez    a6, 5f
+    movi    a4, g_s3_ble_adv_active
+    beqz    a4, 4f
+    l32i    a6, a4, 0
+    beqz    a6, 4f
+5:  movi    a4, 0x6003100C
+    memw
+    l32i    a6, a4, 0
+    bbci    a6, 11, 2f              /* FINETGTINT==0 -> ET slot pushed/active in HW */
+4:  movi    a4, g_s3_em_et
     movi    a5, 16
 1:  memw
-    l16ui   a6, a4, 0
-    extui   a6, a6, 3, 3
-    beqi    a6, 1, 2f
-    addi    a4, a4, 16
+    l32i    a6, a4, 0
+    l32i    a7, a4, 4
+    l32i    a8, a4, 8
+    l32i    a9, a4, 12
+    or      a7, a7, a8
+    or      a7, a7, a9
+    or      a7, a7, a6
+    beqz    a7, 3f                  /* truly virgin 16B zeroed slot at boot -> inactive */
+    extui   a6, a6, 3, 3            /* EM_ET_STATUS: 0=READY, 1=STARTED, 2=UNDER_PROCESS */
+    bltui   a6, 3, 2f
+3:  addi    a4, a4, 16
     addi    a5, a5, -1
     bnez    a5, 1b
     movi    a2, 0
@@ -1552,10 +1606,12 @@ s3_ble_ctrl_poll:
     l32i    a5, a4, 0
     beqz    a5, .Ltdm_done
 
-    /* 2. Non-Harmonic 2-Phase TDM Coexistence Scheduler (79ms prime = 47ms BT / 32ms Wi-Fi):
+    /* 2. Non-Harmonic 2-Phase TDM Coexistence Scheduler (67ms prime = 39ms BT / 28ms Wi-Fi):
      *   - Wi-Fi OFF (g_s3_wifi_up == 0): hold Phase 1 (100% pristine BLE RF).
      *   - Wi-Fi ON  (g_s3_wifi_up != 0):
-     *     * Steady-state: 47ms BLE / 32ms Wi-Fi (79ms prime period).
+     *     * Steady-state: 39ms BLE / 28ms Wi-Fi (67ms prime; 67..72ms with +5ms ET grace
+     *       strictly avoids 15ms [60,75], 30ms [60,90], 40ms [40,80], 45ms [45,90], and
+     *       50ms [50,100] BLE interval harmonics so TDM never phase-locks onto BLE events).
      *     * GATT discovery boost (up to 3.5s on LE Connection Complete, cleared early on CCCD):
      *       160ms BLE / 25ms Wi-Fi.
      *     * LLCP instant/enc hold: hold Phase 1, with bounded 2ms TXQ0 busy wait if in Phase 0. */
@@ -1584,7 +1640,12 @@ s3_ble_ctrl_poll:
     l32i    a9, a8, 0
     sub     a9, a5, a9                      /* a9 = elapsed_ms */
     beqz    a4, .Ltdm_llcp_none
-    bnez    a7, .Ltdm_done
+    beqz    a7, .Ltdm_llcp_p0
+    movi    a10, g_s3_coex_et_wait_ms
+    movi    a12, 0
+    s32i    a12, a10, 0
+    j       .Ltdm_done
+.Ltdm_llcp_p0:
     movi    a11, 0x60033D08                 /* S3_WMAC_TXQ0_PLCP0: check Wi-Fi TX in-flight */
     memw
     l32i    a12, a11, 0
@@ -1598,10 +1659,18 @@ s3_ble_ctrl_poll:
     bnez    a13, 1f
     movi    a13, 1
 1:  s32i    a13, a10, 0
+    movi    a10, g_s3_coex_et_wait_ms
+    movi    a12, 0
+    s32i    a12, a10, 0
     j       .Ltdm_done
 .Ltdm_llcp_txq_chk:
     sub     a14, a5, a13
-    bltui   a14, 2, .Ltdm_done
+    bgeui   a14, 2, .Ltdm_llcp_txq_ab
+    movi    a10, g_s3_coex_et_wait_ms
+    movi    a12, 0
+    s32i    a12, a10, 0
+    j       .Ltdm_done
+.Ltdm_llcp_txq_ab:
     movi    a14, 0x3FFFFFFF
     and     a12, a12, a14
     s32i    a12, a11, 0
@@ -1632,19 +1701,29 @@ s3_ble_ctrl_poll:
 .Ltdm_chk_phase:
     bnez    a7, .Ltdm_in_bt
 
-    /* Currently in Phase 0 (Wi-Fi): 32ms steady-state, 25ms during GATT boost
+    /* Currently in Phase 0 (Wi-Fi): 28ms steady-state, 25ms during GATT boost
      * (defer up to +8ms grace if TXQ0 busy, then abort stuck TXQ0 so BLE never freezes!) */
-    movi    a10, 32
+    movi    a10, 28
     beqz    a13, 1f
     movi    a10, 25
-1:  bltu    a9, a10, .Ltdm_p0_service
+1:  bgeu    a9, a10, .Ltdm_p0_exp
+    movi    a10, g_s3_coex_et_wait_ms
+    movi    a12, 0
+    s32i    a12, a10, 0
+    j       .Ltdm_p0_service
+.Ltdm_p0_exp:
     movi    a11, 0x60033D08                 /* S3_WMAC_TXQ0_PLCP0: check Wi-Fi TX in-flight */
     memw
     l32i    a12, a11, 0
     movi    a14, 0xC0000000
     bnone   a12, a14, .Ltdm_enter_bt
-    addi    a14, a10, 8                     /* RF-3: max +8ms grace past Phase 0 end */
-    bltu    a9, a14, .Ltdm_done
+    addi    a14, a10, 8                     /* RF-3: max +8ms grace past Phase 0 end (<= 36ms < 40ms) */
+    bgeu    a9, a14, .Ltdm_p0_txq_ab
+    movi    a10, g_s3_coex_et_wait_ms
+    movi    a12, 0
+    s32i    a12, a10, 0
+    j       .Ltdm_done
+.Ltdm_p0_txq_ab:
     /* Past +8ms grace: abort stuck TXQ0 bits so Phase 1 (BLE) is never starved */
     movi    a14, 0x3FFFFFFF
     and     a12, a12, a14
@@ -1655,15 +1734,60 @@ s3_ble_ctrl_poll:
     memw
 
 .Ltdm_enter_bt:
-    /* Enter Phase 1 atomically: drop Wi-Fi coex/PHY & force BT arbiter BEFORE unmuting RWBLE! */
+    /* Guard Phase 0 -> Phase 1 up to +8ms if an RWBLE ET slot is READY/STARTED/UNDER_PROCESS
+     * or HW RFPLL auto-hop is busy so we never flip PHY/coex arbiter mid-slot. */
     call8   s3_osi_int_disable
+    call8   _s3_et_is_active
+    movi    a14, 0
+    beqz    a10, .Ltdm_enter_bt_go
+    movi    a8, g_s3_coex_et_wait_ms
+    l32i    a9, a8, 0
+    bnez    a9, .Ltdm_p0_et_chk
+    mov     a9, a5
+    bnez    a9, .Ltdm_p0_et_st
+    movi    a9, 1
+.Ltdm_p0_et_st:
+    s32i    a9, a8, 0
+    call8   s3_osi_int_restore
+    j       .Ltdm_done
+.Ltdm_p0_et_chk:
+    sub     a11, a5, a9
+    blti    a11, 8, .Ltdm_et_defer
+    movi    a14, 1
+    movi    a8, g_s3_coex_et_forced
+    l32i    a9, a8, 0
+    addi    a9, a9, 1
+    s32i    a9, a8, 0
+
+.Ltdm_enter_bt_go:
+    /* Enter Phase 1 atomically: drop Wi-Fi coex/PHY & force BT arbiter BEFORE unmuting RWBLE! */
     movi    a4, g_s3_llcp_txq_wait_ms
     movi    a9, 0
+    s32i    a9, a4, 0
+    movi    a4, g_s3_coex_et_wait_ms
     s32i    a9, a4, 0
     movi    a8, g_s3_coex_last_us
     s32i    a5, a8, 0
     movi    a7, 1
     s32i    a7, a6, 0
+    /* Latch last TDM switch timestamp/info while RWBLE IRQs are still advancing */
+    movi    a8, g_xt_irq_rwble
+    l32i    a9, a8, 0
+    movi    a8, g_s3_coex_sw_irq
+    l32i    a10, a8, 0
+    beq     a9, a10, 6f
+    s32i    a9, a8, 0
+    movi    a8, g_s3_coex_sw_ms
+    s32i    a5, a8, 0
+    movi    a8, g_s3_coex_et_forced
+    l32i    a9, a8, 0
+    slli    a9, a9, 16
+    slli    a10, a14, 8
+    or      a9, a9, a10
+    or      a9, a9, a7
+    movi    a8, g_s3_coex_sw_info
+    s32i    a9, a8, 0
+6:
     movi    a4, 0x60035084
     l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
     movi    a4, 0x6002600C
@@ -1681,27 +1805,69 @@ s3_ble_ctrl_poll:
     j       .Ltdm_done
 
 .Ltdm_in_bt:
-    /* Currently in Phase 1 (BLE): 47ms steady-state (79ms prime period), 160ms during GATT boost */
-    movi    a10, 47
+    /* Currently in Phase 1 (BLE): 39ms steady-state (67ms prime period), 160ms during GATT boost */
+    movi    a10, 39
     beqz    a13, 1f
     movi    a10, 160
-1:  bltu    a9, a10, .Ltdm_done
-    /* Defer Phase 1 -> Phase 0 up to +5ms if an RWBLE ET slot is UNDER_PROCESS
-     * so we never yank WLANCOEX/PHY mid-packet/mid-T_IFS (prevents FSMERROR 0x00400800). */
-    addi    a14, a10, 5
-    sub     a4, a14, a9                     /* a4 > 0 while within +5ms grace (preserved across call8) */
+1:  bgeu    a9, a10, .Ltdm_bt_exp
+    movi    a8, g_s3_coex_et_wait_ms
+    movi    a9, 0
+    s32i    a9, a8, 0
+    j       .Ltdm_done
+.Ltdm_bt_exp:
+    /* Defer Phase 1 -> Phase 0 up to +8ms if an RWBLE ET slot is READY/STARTED/UNDER_PROCESS
+     * or HW RFPLL auto-hop is busy using a dedicated wait timer (g_s3_coex_et_wait_ms), so even
+     * after a long LLCP hold release/expiry (elapsed >> 39ms) we NEVER bypass _s3_et_is_active()! */
     call8   s3_osi_int_disable
-    bltz    a4, 2f
-    beqz    a4, 2f
     call8   _s3_et_is_active
-    beqz    a10, 2f
+    movi    a14, 0
+    beqz    a10, .Ltdm_enter_p0
+    movi    a8, g_s3_coex_et_wait_ms
+    l32i    a9, a8, 0
+    bnez    a9, .Ltdm_bt_et_chk
+    mov     a9, a5
+    bnez    a9, .Ltdm_bt_et_st
+    movi    a9, 1
+.Ltdm_bt_et_st:
+    s32i    a9, a8, 0
+.Ltdm_et_defer:
     call8   s3_osi_int_restore
     j       .Ltdm_done
-2:  /* Enter Phase 0 atomically (Pristine Wi-Fi window — mute BLE TX via PTI=0 + WLCOEX=1!) */
+.Ltdm_bt_et_chk:
+    sub     a11, a5, a9
+    blti    a11, 8, .Ltdm_et_defer
+    movi    a14, 1
+    movi    a8, g_s3_coex_et_forced
+    l32i    a9, a8, 0
+    addi    a9, a9, 1
+    s32i    a9, a8, 0
+.Ltdm_enter_p0:
+    /* Enter Phase 0 atomically (Pristine Wi-Fi window — mute BLE TX via PTI=0 + WLCOEX=1!) */
+    movi    a8, g_s3_coex_et_wait_ms
+    movi    a9, 0
+    s32i    a9, a8, 0
     movi    a8, g_s3_coex_last_us
     s32i    a5, a8, 0
     movi    a7, 0
     s32i    a7, a6, 0
+    /* Latch last TDM switch timestamp/info while RWBLE IRQs are still advancing */
+    movi    a8, g_xt_irq_rwble
+    l32i    a9, a8, 0
+    movi    a8, g_s3_coex_sw_irq
+    l32i    a10, a8, 0
+    beq     a9, a10, 7f
+    s32i    a9, a8, 0
+    movi    a8, g_s3_coex_sw_ms
+    s32i    a5, a8, 0
+    movi    a8, g_s3_coex_et_forced
+    l32i    a9, a8, 0
+    slli    a9, a9, 16
+    slli    a10, a14, 8
+    or      a9, a9, a10
+    or      a9, a9, a7
+    movi    a8, g_s3_coex_sw_info
+    s32i    a9, a8, 0
+7:
     movi    a4, 0x6003115C; movi a9, 0; s32i a9, a4, 0
     movi    a4, 0x60031160;             s32i a9, a4, 0
     movi    a4, 0x60031150
@@ -1745,6 +1911,9 @@ s3_ble_ctrl_poll:
     l32i    a7, a6, 0
     bnez    a7, .Ltdm_done
     call8   s3_osi_int_disable
+    movi    a4, g_s3_coex_et_wait_ms
+    movi    a9, 0
+    s32i    a9, a4, 0
     movi    a7, 1
     s32i    a7, a6, 0
     movi    a4, 0x60035084

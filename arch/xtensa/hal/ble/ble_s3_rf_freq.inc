@@ -20,6 +20,7 @@
 #define S3_RFPLL_I2CRD  0x40005D48
 #endif
 
+    .weak _s3_et_is_active
     .section .bss.s3_rf_track, "aw", @nobits
     .align 4
 g_s3_rf_ref_cap:        .space 4        /* Last calibrated 9-bit VCO cap at 2437 MHz */
@@ -455,6 +456,16 @@ s3_bt_track_rfpll:
     beqz    a2, .Lrft_ret
 
     call8   s3_osi_int_disable
+
+    /* Atomic re-check under IRQ mask: bail out cleanly if an RWBLE ET slot or
+     * HW RFPLL auto-hop became active between caller check and int_disable. */
+    movi    a8, _s3_et_is_active
+    beqz    a8, .Lrft_go
+    callx8  a8
+    beqz    a10, .Lrft_go
+    call8   s3_osi_int_restore
+    j       .Lrft_ret
+.Lrft_go:
 
     /* 1. Pause HW auto-frequency hopping & wait until any in-flight HW hop completes */
     movi    a4, S3_RFPLL_CTRL

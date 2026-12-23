@@ -835,6 +835,7 @@ extern u32  g_s3_coex_llcp_holds   __attribute__((weak));
 extern u32  g_s3_coex_llcp_hold_ms __attribute__((weak));
 extern u32  hal_s3_ble_link_info(void) __attribute__((weak));
 extern void hal_s3_ble_diag_coex(u32 out[7]) __attribute__((weak));
+extern void hal_s3_ble_diag_err(u32 out[15]) __attribute__((weak));
 extern u32  hal_s3_ble_rearm_idle(void) __attribute__((weak));
 extern u32  hal_s3_ble_snapshot_bonds(const u8 **out_ptr, u32 *out_dirty) __attribute__((weak));
 extern void hal_s3_ble_mark_bonds_dirty(void) __attribute__((weak));
@@ -850,6 +851,7 @@ static u32           g_s3_ble_last_sample;
 static u32           g_s3_ble_restarts;
 static u32           g_s3_prev_epoch;
 static u32           g_s3_ota_pending;
+static u32           g_s3_wdog_err_snap[16];
 #endif
 
 static McCrashRecord g_crash_log;
@@ -1212,7 +1214,7 @@ u32 app_plat_ble_tunnel_dispatch(u8 op, const u8 *body, u32 plen, u32 now_ms,
 
 #if defined(ARCH_XTENSA)
 static void _s3_write_hex_words(const char *tag, u32 tag_len, const u32 *words, u32 nwords) {
-    u8 out[128];
+    u8 out[180];
     if (tag_len + nwords * 9u + 2u > sizeof(out)) return;
     memcpy(out, tag, tag_len);
     u32 p = tag_len;
@@ -1244,6 +1246,15 @@ u32 app_plat_serial_dollar_cmd(const u8 *line, u32 len) {
         const u32 *hm = (const u32 *)mc_weak_ptr((void *)&g_s3_coex_llcp_hold_ms);
         const u32 words[] = { hal_millis(), hc ? *hc : 0u, hm ? *hm : 0u };
         _s3_write_hex_words("[LLCP]", 6u, words, 3u);
+        return 1u;
+    }
+    if (mc_str_eq(line, len, "$OMMESH,BLEERR")) {
+        u32 live[15];
+        memset(live, 0, sizeof(live));
+        void (*diag_err)(u32 *) = (void (*)(u32 *))mc_weak_ptr((void *)hal_s3_ble_diag_err);
+        if (diag_err) diag_err(live);
+        _s3_write_hex_words("[BLEERR]", 8u, live, 15u);
+        _s3_write_hex_words("[WDOGERR]", 9u, g_s3_wdog_err_snap, 16u);
         return 1u;
     }
 #else
@@ -1282,6 +1293,11 @@ void app_plat_ble_watch(u32 now_ms, u32 enabled, u32 defer,
         return;
     }
     ++g_s3_ble_restarts;
+    {
+        void (*diag_err)(u32 *) = (void (*)(u32 *))mc_weak_ptr((void *)hal_s3_ble_diag_err);
+        if (diag_err) diag_err(g_s3_wdog_err_snap);
+        g_s3_wdog_err_snap[15] = g_s3_ble_rec.last_irq_ms;
+    }
     if (!APP_IS_REPEATER) role_on_ble_disconnect();
     hal_wdt_feed();
     hal_ble_stop();
