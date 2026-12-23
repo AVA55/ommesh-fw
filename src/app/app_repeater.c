@@ -10,8 +10,6 @@
 #include "mc_spooler.h"
 #endif
 
-extern u32  g_rptr_af          __attribute__((weak));
-extern u32  g_rptr_af_set      __attribute__((weak));
 extern Packet g_rptr_ts_tx_pkt __attribute__((weak));
 extern u32  g_rptr_ts_tx_ready __attribute__((weak));
 extern u8   g_rptr_screen_mode;
@@ -92,7 +90,7 @@ static u32 rep_tx_send_cb(const u8 *buf, u32 len) {
 static void rep_tx_rx_cb(void) { app_rt_radio_set_rx(); }
 
 static const McTxOps g_rep_tx_ops = {
-    mc_dutycycle_allow,
+    mc_dutycycle_allow_x1000,
     mc_radio_cad,
     rep_tx_send_cb,
     rep_tx_rx_cb,
@@ -132,11 +130,11 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
     mc_cli_prefs_ensure_init();
     u32 do_cad = (check_cad != 0u && g_cli_prefs.cad_enabled != 0u) ? 1u : 0u;
     u32 do_lbt = (check_cad != 0u) ? 1u : 0u;
-    u32 af = 0u;
+    u32 af_x1000 = 0u;
     if (check_duty) {
-        af = mc_rptr_get_af();
+        af_x1000 = mc_rptr_get_af_x1000();
         if (do_lbt) {
-            u32 wait_ms = mc_dutycycle_allow(g_duty_st, now_ms, 0u, af);
+            u32 wait_ms = mc_dutycycle_allow_x1000(g_duty_st, now_ms, 0u, af_x1000);
             if (wait_ms != 0u) {
                 if (wait_ms <= 4000u) {
                     u8 qf = (u8)(MC_TXQ_FLAG_CHECK_DUTY | (check_cad ? MC_TXQ_FLAG_CHECK_CAD : 0u));
@@ -171,7 +169,7 @@ static void rep_tx_packet_raw(const Packet *pkt, u32 check_duty, u32 check_cad) 
     }
 
     if (check_duty) {
-        u32 wait_ms = mc_dutycycle_allow(g_duty_st, now_ms, air, af);
+        u32 wait_ms = mc_dutycycle_allow_x1000(g_duty_st, now_ms, air, af_x1000);
         if (wait_ms != 0u) {
             if (wait_ms <= 4000u) {
                 u8 qf = (u8)(MC_TXQ_FLAG_CHECK_DUTY | (check_cad ? MC_TXQ_FLAG_CHECK_CAD : 0u));

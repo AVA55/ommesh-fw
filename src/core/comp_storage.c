@@ -331,8 +331,6 @@ static void apply_prefs(NodeState *node, u8 *buf, u32 len, u32 *out_fem_lna) {
             u32 af_x1000 = parse_scaled(v, 1000u);
             if (af_x1000 <= 99000u) {
                 cp->af_x1000  = af_x1000;
-                g_rptr_af     = mc_udiv32(af_x1000 + 500u, 1000u);
-                g_rptr_af_set = 1u;
             }
         } else if ((v = match_pfx(p, "agc_reset_interval=")) != 0 || (rs && (v = match_pfx(p, "agc_int=")) != 0)) {
             u32 agc = parse_scaled(v, 1u);

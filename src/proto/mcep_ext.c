@@ -833,42 +833,53 @@ u32 mc_pass_throttle_check(NodeState *n, u32 now_ms, u32 failed) {
 typedef struct {
     i32 balance_ms;
     u32 updated_at_ms;
-    u32 airtime_factor;
-    u32 initialized;
+    u32 divisor;                 /* 1000 + af_x1000; zero means uninitialized */
+    u32 remainder;               /* refill numerator modulo divisor */
 } DutyState;
 
-u32 mc_dutycycle_allow(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 factor) {
+/* Also copied by the companion wait estimator; not an on-flash structure. */
+_Static_assert(sizeof(DutyState) == 4u * sizeof(u32), "duty state size");
+
+u32 mc_dutycycle_allow_x1000(void *d_ptr, u32 now_ms, u32 airtime_ms, u32 af_x1000) {
     DutyState *d = (DutyState *)d_ptr;
-    if (factor > 99u) factor = 99u;
-    u32 new_div = factor + 1u;
-    u32 new_cap = mc_udiv32(DUTY_WINDOW_MS, new_div);
+    u32 div = 1000u + (af_x1000 > 99000u ? 99000u : af_x1000);
+    u32 cap = mc_udiv32(DUTY_WINDOW_MS * 1000u, div);
 
-    if (!d->initialized) {
-        d->balance_ms = (i32)new_cap;
-        d->updated_at_ms = now_ms;
-        d->airtime_factor = factor;
-        d->initialized = 1;
+    if (d->divisor == 0u) {
+        d->balance_ms = (i32)cap;
+        d->remainder = 0u;
     } else {
-        u32 old_div = d->airtime_factor + 1u;
+        /* Refill at the OLD rate, preserving sub-ms credit across polls.
+         * Divide before scaling so even UINT32_MAX elapsed cannot overflow. */
         u32 elapsed = now_ms - d->updated_at_ms;
-        u32 refill = mc_udiv32(elapsed, old_div);
-        if (refill > 0) {
-            d->updated_at_ms += refill * old_div;
-            i32 old_cap = (i32)mc_udiv32(DUTY_WINDOW_MS, old_div);
-            i32 bal = d->balance_ms + (i32)refill;
-            if (bal > old_cap) bal = old_cap;
-            d->balance_ms = bal;
+        u32 rem;
+        u32 whole = mc_udivmod32(elapsed, d->divisor, &rem);
+        u32 refill = whole * 1000u +
+            mc_udivmod32(rem * 1000u + d->remainder, d->divisor, &d->remainder);
+        u32 old_cap = div == d->divisor ? cap : mc_udiv32(DUTY_WINDOW_MS * 1000u, d->divisor);
+        i64 bal = (i64)d->balance_ms + refill;
+        if (bal >= (i32)old_cap) {
+            bal = (i32)old_cap;
+            d->remainder = 0u;  /* don't bank extra credit while full */
         }
-        if (d->airtime_factor != factor) {
-            d->airtime_factor = factor;
-            if (d->balance_ms > (i32)new_cap) d->balance_ms = (i32)new_cap;
+        if (div != d->divisor) {
+            if (bal > (i32)cap) bal = (i32)cap;
+            d->remainder = 0u;  /* an old-divisor fraction is no longer valid */
         }
+        d->balance_ms = (i32)bal;
     }
+    d->updated_at_ms = now_ms;
+    d->divisor = div;
 
-    u32 min_credit = (DUTY_MIN_CREDIT_MS < new_cap) ? DUTY_MIN_CREDIT_MS : new_cap;
+    u32 min_credit = DUTY_MIN_CREDIT_MS < cap ? DUTY_MIN_CREDIT_MS : cap;
     if (d->balance_ms < (i32)min_credit) {
-        return (u32)((i32)min_credit - d->balance_ms) * new_div;
+        u32 missing = (u32)((i64)min_credit - d->balance_ms);
+        u64 num = mc_u64_mul(missing, div) - d->remainder + 999u;
+        /* All queue deadlines use signed wraparound comparisons. */
+        if (num >= (u64)0x7fffffffu * 1000u) return 0x7fffffffu;
+        return mc_udiv64_32((u32)(num >> 32), (u32)num, 1000u);
     }
+    if (airtime_ms > 0x7fffffffu) return 0x7fffffffu;
     d->balance_ms -= (i32)airtime_ms;
-    return 0;
+    return 0u;
 }

@@ -431,8 +431,6 @@ _Static_assert(sizeof(AdminAclEntry) == 40, "AdminAclEntry size");
 extern u8            g_rptr_owner_info[128];
 extern u32           g_rptr_seen_size;
 extern u32           g_rptr_flood_ttl;
-extern u32           g_rptr_af;
-extern u32           g_rptr_af_set;
 extern u32           g_rptr_cli_sender_ts;
 extern u8            g_rptr_cli_non_serial;
 extern u8            g_comp_cli_non_serial;
@@ -618,7 +616,7 @@ typedef struct {
 _Static_assert(sizeof(McTxQueue) <= 2560u, "McTxQueue must fit 2560-byte test arenas");
 
 typedef struct {
-    u32  (*duty_allow)(void *duty_st, u32 now_ms, u32 airtime_ms, u32 factor);
+    u32  (*duty_allow)(void *duty_st, u32 now_ms, u32 airtime_ms, u32 af_x1000);
     u32  (*radio_cad)(void);
     u32  (*radio_tx)(const u8 *buf, u32 len);
     void (*radio_set_rx)(void);
@@ -628,7 +626,7 @@ typedef struct {
 
 extern u32 g_rptr_txq_len;
 
-u32  mc_rptr_get_af(void);
+u32  mc_rptr_get_af_x1000(void);
 u32  mc_rptr_flood_advert_due(u32 now_ms, u32 last_adv_ms, u8 flood_interval_h);
 void mc_txq_init(McTxQueue *q);
 void mc_txq_set_resend_busy_cb(McTxQueue *q, u32 (*cb)(void));
@@ -654,7 +652,7 @@ u32  mc_txq_poll(McTxQueue *q, NodeState *node, u32 now_ms, void *duty_st,
  * budget on CAD busy (#27), and counts tx_count only on rc==0 (#20).
  * Returns: 0 = TX OK, 1 = deferred (duty cycle or CAD busy; *out_wait_ms set), 2 = radio/encode error. */
 u32  mc_comp_tx_exec(NodeState *node, const Packet *pkt, u32 now_ms, void *duty_st,
-                     u32 af, const McTxOps *ops, u32 *out_wait_ms);
+                     u32 af_x1000, const McTxOps *ops, u32 *out_wait_ms);
 
 /* Companion TX FIFO queue: preserves deferred packets across new commands (#26)
  * and uses active CLI dutycycle/af setting (#29). */

@@ -99,7 +99,7 @@ Reuses `mc_aes128_expand_key` + `mc_aes128_encrypt_block` (NO duplicate AES S-bo
 - **`mc_ack_table_add/match`** — 32-slot expected ACK table (8 primary + 24 overflow, dev.23!).
 - **`mc_flood_guard_check`** — 32-entry `PEER_DATA` dedup + 20s `PATH+ACK` rate limit + ≤2-hop / 180s short-route protection (dev.23!).
 - **`mc_pass_throttle_check(NodeState *n, u32 now_ms, u32 failed) -> u32 allowed`** — blocks brute force after 10 bad passwords within 10 minutes (monotonic clock, #dev.25!).
-- **`mc_dutycycle_allow(DutyState *d, u32 now_ms, u32 airtime_ms, u32 factor_1_to_99) -> u32 wait_ms`** — shared Repeater + Room Server airtime budget supporting `airtime_factor` `1..99` (1% dutycycle preserved across reboot, #23/#28!).
+- **`mc_dutycycle_allow_x1000(DutyState *d, u32 now_ms, u32 airtime_ms, u32 af_x1000) -> u32 wait_ms`** — shared Repeater + Room Server airtime budget supporting fixed-point `airtime_factor` `0..99000` (units of 0.001) (1% dutycycle preserved across reboot, #23/#28!).
 
 ### 3.2 `region_room.S` (Regions, Room Server, Signed Time Sync, Bridge, Uplink)
 - **`mc_region_transport_code(const u8 *name, u32 len) -> u16`** — `SHA-256(name)[0..2]` LE, plus `mc_region_filter_check`.

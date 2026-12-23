@@ -70,7 +70,7 @@ static void comp_tx_led_cb(u32 on) {
 static void comp_tx_rx_cb(void) { app_rt_radio_set_rx(); }
 
 static const McTxOps g_comp_tx_ops = {
-    mc_dutycycle_allow,
+    mc_dutycycle_allow_x1000,
     mc_radio_cad,
     mc_radio_tx,
     comp_tx_rx_cb,

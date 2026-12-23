@@ -34,7 +34,7 @@ extern u8   mc_radio_dynamic_cr(const void *rcfg, i8 snr_x4);
 /* ---------- mcep_ext prototypes ---------- */
 extern u32  mc_mcep_handle_cmd(void *node, const u8 *in, u32 len, u8 *out, u32 cap);
 extern u32  mc_pass_throttle_check(void *node, u32 now_ms, u32 failed);
-extern u32  mc_dutycycle_allow(void *duty, u32 now_ms, u32 airtime_ms, u32 factor);
+extern u32  mc_dutycycle_allow_x1000(void *duty, u32 now_ms, u32 airtime_ms, u32 factor);
 extern void mc_ack_table_init(void *tbl);
 extern void mc_ack_table_add(void *tbl, u32 ack, u32 now_ms, const u8 *peer);
 extern u32  mc_ack_table_match(void *tbl, u32 ack, u32 *out_ms, u8 *out_pfx6);
@@ -428,9 +428,38 @@ int test_main(void) {
 
     ALIGN4 u8 duty[16];
     memset(duty, 0, sizeof(duty));
-    CHECK_EQ(mc_dutycycle_allow(duty, 1000u, 360000u, 9u), 0u, "duty_first_ok");
-    CHECK(mc_dutycycle_allow(duty, 1100u, 100u, 9u) > 0u, "duty_wait_required");
-    CHECK_EQ(mc_dutycycle_allow(duty, 4000000u, 100u, 9u), 0u, "duty_refilled_ok");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 1000u, 360000u, 9000u), 0u, "duty_first_ok");
+    CHECK(mc_dutycycle_allow_x1000(duty, 1100u, 100u, 9000u) > 0u, "duty_wait_required");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 4000000u, 100u, 9000u), 0u, "duty_refilled_ok");
+    /* Exhaust capacity, then wait for the existing 100-ms reserve.
+     * Starting a frame may overdraw; the next one has to repay that debt. */
+    memset(duty, 0, sizeof(duty));
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 0xfffffff0u, 2400000u, 500u), 0u, "af_half_capacity");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 0xfffffff0u, 0u, 500u), 150u, "af_half_wait");
+    u32 all_deadlines = 1u;
+    for (u32 t = 1; t < 150u; t++) {
+        if (mc_dutycycle_allow_x1000(duty, 0xfffffff0u + t, 0u, 500u) != 150u - t)
+            all_deadlines = 0u;
+    }
+    CHECK(all_deadlines, "af_half_one_ms_polls_preserve_remainder_across_wrap");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 0xfffffff0u + 150u, 101u, 500u), 0u, "af_half_ready");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 0xfffffff0u + 150u, 0u, 500u), 152u, "af_half_round_wait_up");
+
+    memset(duty, 0, sizeof(duty));
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 0u, 2880000u, 250u), 0u, "dc_80_capacity");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 0u, 0u, 250u), 125u, "dc_80_exact_wait");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 124u, 0u, 250u), 1u, "dc_80_not_early");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 125u, 0u, 250u), 0u, "dc_80_ready");
+
+    memset(duty, 0, sizeof(duty));
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 0u, 36000u, 99000u), 0u, "dc_1_capacity");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 50u, 0u, 0u), 100u, "switch_no_retroactive_refill");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 150u, 100u, 0u), 0u, "dc_100_ready");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 149u, 36000u, 99000u), 0u, "uint_max_idle_clamps_to_new_cap");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 149u, 0u, 99000u), 10000u, "dc_1_wait_after_clamp");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 10149u, 0xffffffffu, 99000u), 0x7fffffffu, "impossible_airtime_refused");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 10149u, 0x7fffffffu, 99000u), 0u, "large_debit");
+    CHECK_EQ(mc_dutycycle_allow_x1000(duty, 10149u, 0u, 99000u), 0x7fffffffu, "large_wait_saturated");
     t_pass("flood_guard_pass_throttle_and_dutycycle");
 
     /* 6. Regions (#Europe=0xA347, #Russia=0x4068) & Room Server */
@@ -908,8 +937,6 @@ int test_main(void) {
         extern u8   g_rptr_ro_pass[16];
         extern u32  g_rptr_seen_size;
         extern u32  g_rptr_flood_ttl;
-        extern u32  g_rptr_af;
-        extern u32  g_rptr_af_set;
         extern u8   g_rptr_screen_mode;
         extern u8   g_rptr_hash_dirty;
         extern u8   g_rptr_wifi_ssid[36];
@@ -938,7 +965,7 @@ int test_main(void) {
         memset(g_rptr_admin_acl, 0, sizeof(g_rptr_admin_acl));
         memset(g_rptr_owner_info, 0, sizeof(g_rptr_owner_info));
         memset(g_rptr_ro_pass, 0, sizeof(g_rptr_ro_pass));
-        g_rptr_seen_size = 0; g_rptr_flood_ttl = 0; g_rptr_af = 0; g_rptr_af_set = 0;
+        g_rptr_seen_size = 0; g_rptr_flood_ttl = 0;
         g_rptr_screen_mode = 0; g_rptr_hash_dirty = 0;
         memset(g_rptr_wifi_ssid, 0, sizeof(g_rptr_wifi_ssid));
         memset(g_rptr_wifi_pwd, 0, sizeof(g_rptr_wifi_pwd));
@@ -1139,7 +1166,7 @@ int test_main(void) {
         memset(g_rptr_admin_acl, 0, sizeof(g_rptr_admin_acl));
         memset(g_rptr_owner_info, 0, sizeof(g_rptr_owner_info));
         memset(g_rptr_ro_pass, 0, sizeof(g_rptr_ro_pass));
-        g_rptr_seen_size = 0; g_rptr_flood_ttl = 0; g_rptr_af = 0; g_rptr_af_set = 0;
+        g_rptr_seen_size = 0; g_rptr_flood_ttl = 0;
         g_rptr_screen_mode = 0; g_rptr_hash_dirty = 0;
         memset(g_rptr_wifi_ssid, 0, sizeof(g_rptr_wifi_ssid));
         memset(g_rptr_wifi_pwd, 0, sizeof(g_rptr_wifi_pwd));

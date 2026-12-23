@@ -37,8 +37,6 @@ CliPrefs g_cli_prefs;
 
 void mc_cli_prefs_reset(void) {
     memset(&g_cli_prefs, 0, sizeof(g_cli_prefs));
-    g_rptr_af     = 0u;
-    g_rptr_af_set = 0u;
 }
 
 void mc_cli_prefs_ensure_init(void) {
@@ -202,7 +200,7 @@ bool mc_cli_parse_i32(const u8 *s, u32 len, i32 *out) {
     return true;
 }
 
-bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out) {
+static bool parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out, bool round_up) {
     while (len > 0u && *s == ' ') { s++; len--; }
     while (len > 0u && s[len - 1u] == ' ') { len--; }
     if (len == 0u) return false;
@@ -211,6 +209,7 @@ bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out) {
     u32 i = 0u;
     bool saw = false;
     bool ovf = false;
+    bool tail = false;
     while (i < len && s[i] != '.') {
         if (s[i] < '0' || s[i] > '9') return false;
         saw = true;
@@ -238,13 +237,20 @@ bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out) {
                 if (whole > 0xFFFFFFFFu - add) ovf = true;
                 else whole += add;
                 wt = mc_udiv32(wt, 10u);
+            } else if (d != 0u) {
+                tail = true;
             }
             i++;
         }
     }
     if (!saw) return false;
     *out = ovf ? 0xFFFFFFFFu : whole;
+    if (round_up && tail && *out < 0xFFFFFFFFu) ++*out;
     return true;
+}
+
+bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out) {
+    return parse_scaled(s, len, scale, out, false);
 }
 
 void mc_cli_put_fixed(u8 *out, u32 cap, u32 *pos, u32 val, u32 scale, u32 min_dec) {
@@ -553,13 +559,11 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
     }
     if ((pfx = mc_str_starts(cmd, len, "set af ")) != 0u) {
         u32 af_x1000 = 0u;
-        if (!mc_cli_parse_scaled(cmd + pfx, len - pfx, 1000u, &af_x1000) || af_x1000 > 9000u) {
+        if (!parse_scaled(cmd + pfx, len - pfx, 1000u, &af_x1000, true) || af_x1000 > 9000u) {
             mc_buf_puts(resp, cap, &pos, "ERROR: af must be 0-9");
             return pos;
         }
         cp->af_x1000  = af_x1000;
-        g_rptr_af     = mc_udiv32(af_x1000 + 500u, 1000u);
-        g_rptr_af_set = 1u;
         mc_buf_puts(resp, cap, &pos, "OK");
         return pos;
     }
@@ -577,11 +581,10 @@ u32 mc_cli_radio_prefs(NodeState *node, u32 serial, u32 is_comp,
             mc_buf_puts(resp, cap, &pos, "ERROR: dutycycle must be 1-100");
             return pos;
         }
-        u32 af_x1000 = mc_udiv32(1000000u + (dc_x10 >> 1), dc_x10);
+        /* Round the divisor up, never granting more than the requested duty. */
+        u32 af_x1000 = mc_udiv32(1000000u + dc_x10 - 1u, dc_x10);
         af_x1000 = (af_x1000 > 1000u) ? (af_x1000 - 1000u) : 0u;
         cp->af_x1000  = af_x1000;
-        g_rptr_af     = mc_udiv32(af_x1000 + 500u, 1000u);
-        g_rptr_af_set = 1u;
         mc_buf_puts(resp, cap, &pos, "OK - ");
         put_dc_pct_x10(resp, cap, &pos, cp->af_x1000);
         return pos;
