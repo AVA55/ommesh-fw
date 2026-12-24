@@ -94,6 +94,9 @@ extern void mc_ed25519_sign(const u8 *prv64, const u8 *pub32, const u8 *msg, u32
 extern void mc_ota_init(void *sess, const void *vt, void *ctx);
 extern void mc_ota_set_policy(void *sess, const void *pol, u8 board, u8 role, u32 counter);
 extern u32  mc_ota_get_state(const void *sess);
+extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
+#define WIFI_OTA_PWD_LEN 10u
+extern i32  mc_wifi_rt_start_ap_ota_once(u32 now_ms, char *out_ssid, char *out_pwd, u32 *out_code);
 extern i32  mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                                     u32 ota_code, u32 now_ms);
 extern void mc_wifi_rt_stop(void);
@@ -1269,6 +1272,38 @@ static void test_wifi_apps(void) {
         CHECK_EQ(app_in[3], 0xF5u, "TCP OTA_INFO cmd echo");
         CHECK_EQ(app_in[4], 1u, "TCP OTA_INFO has_slot");
 
+        /* Anyone on the LAN reaches this socket: update opcodes stay closed until "fw tcp". */
+        {
+            u8 beg[3 + 1 + 39];
+            memset(beg, 0, sizeof(beg));
+            beg[0] = '<'; beg[1] = 40; beg[3] = REQ_TYPE_OTA_BEGIN;
+            wr_le32(beg + 4, 1024u);
+            wr_le16(beg + 4 + 36, 128u);
+            for (u32 pass = 0; pass < 2u; pass++) {
+                if (pass == 1u) {
+                    u8 cli_out[96];
+                    u32 cn = mc_wifi_rt_cli((const u8 *)"fw tcp", 6u, 2026u, cli_out, sizeof(cli_out));
+                    CHECK(t_strfind((const char *)cli_out, cn, "OK - TCP OTA open 15m") == 0, "fw tcp opens window");
+                }
+                u32 at = 2026u;
+                pseg = mc_tcp_send(ap_net, (u32)cli_sk, beg, sizeof(beg), eth_rep);
+                g_hal_tx_qn = 0; g_hal_tx_len = 0;
+                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+                mc_wifi_rt_poll(at);
+                u32 last = g_hal_tx_qn ? g_hal_tx_qn - 1u : 0u;
+                el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[last], g_hal_tx_ql[last], eth_tmp, sizeof(eth_tmp));
+                app_l = 0;
+                mc_net_rx_eth(ap_net, eth_tmp, (u32)el, at, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+                CHECK_EQ(app_l, 7u, "TCP OTA_BEGIN reply length");
+                CHECK_EQ(app_in[3], REQ_TYPE_OTA_BEGIN, "TCP OTA_BEGIN cmd echo");
+                CHECK_EQ(app_in[4], pass == 1u ? OTA_ERR_OK : OTA_ERR_NO_SESSION, "TCP OTA only inside fw tcp window");
+                CHECK_EQ(mc_ota_get_state(g_test_ota_sess), pass == 1u ? 1u : 0u, "TCP OTA session state");
+                u8 ab[8];
+                mc_ota_handle_req(g_test_ota_sess, REQ_TYPE_OTA_ABORT, 0, 0, ab, sizeof(ab));
+            }
+            t_pass("Wi-Fi Runtime TCP :5000 OTA closed outside the fw tcp window");
+        }
+
         /* M29: an SNTP answer between two halves of a frame must not touch the TCP stream */
         {
             u8 sv_net[2], sv_ep[4], sv_q[14], ntp[48];
@@ -2261,6 +2296,8 @@ static void test_ap_http_ota_e2e(void) {
         CHECK(t_strfind((const char *)rsp_buf, rl, "name=code") >= 0, "AP-OTA form has code input");
         CHECK(t_strfind((const char *)rsp_buf, rl, "type=file") >= 0, "AP-OTA form has file input");
         CHECK(t_strfind((const char *)rsp_buf, rl, "onsubmit=") >= 0, "AP-OTA form updates action code");
+        CHECK(t_strfind((const char *)rsp_buf, rl, "654321") < 0 &&
+              t_strfind((const char *)rsp_buf, rl, "123456") < 0, "AP-OTA form does not reveal the code");
     }
 
     /* Case B: Wrong code -> 403 Forbidden, no slot activation */
@@ -2379,16 +2416,37 @@ static void test_ap_http_ota_e2e(void) {
     }
 
     mc_wifi_rt_stop();
+    /* "start ota": name, password and code are new on every start and never shown by the web form */
+    {
+        char pw1[WIFI_OTA_PWD_LEN + 1u], pw2[WIFI_OTA_PWD_LEN + 1u];
+        char id1[18], id2[18];
+        u32 code1 = 0, code2 = 0;
+        CHECK_EQ((u32)mc_wifi_rt_start_ap_ota_once(now_ms, id1, pw1, &code1), 0u, "AP-OTA one-time start 1");
+        CHECK((g_wifi_mac[WIFI_OFF_FLAGS] & WIFI_FLG_WPA2) != 0u, "AP-OTA one-time AP uses WPA2");
+        CHECK_EQ((u32)mc_wifi_rt_start_ap_ota_once(now_ms, id2, pw2, &code2), 0u, "AP-OTA one-time start 2");
+        CHECK(strlen(pw1) == WIFI_OTA_PWD_LEN && strlen(pw2) == WIFI_OTA_PWD_LEN, "AP-OTA password length");
+        CHECK(memcmp(id1, "MeshCore-OTA-", 13) == 0 && strlen(id1) == 17u && memcmp(id1, id2, 17) != 0,
+              "AP-OTA network name differs per start");
+        CHECK(memcmp(pw1, pw2, WIFI_OTA_PWD_LEN) != 0 && code1 != code2, "AP-OTA credentials differ per start");
+        CHECK(code1 >= 100000u && code1 <= 999999u && code2 >= 100000u && code2 <= 999999u, "AP-OTA 6-digit code");
+        u8 cli_out[96];
+        u32 cn = mc_wifi_rt_cli((const u8 *)"start ota", 9u, now_ms, cli_out, sizeof(cli_out));
+        CHECK(t_strfind((const char *)cli_out, cn, "OK OTA AP MeshCore-OTA-") == 0 &&
+              t_strfind((const char *)cli_out, cn, " pwd=") == 27, "AP-OTA CLI prints name and password");
+        CHECK(t_strfind((const char *)cli_out, cn, "123456") < 0, "AP-OTA CLI has no fixed code");
+        mc_wifi_rt_stop();
+        t_pass("AP HTTP OTA one-time password and code");
+    }
     /* The access point closes by itself after 15 minutes, but keeps an earlier "wifi stop" */
     {
         extern u32 mc_wifi_rt_is_active(void);
         extern u32 mc_wifi_rt_was_stopped(void);
+        char id1[18], pw1[WIFI_OTA_PWD_LEN + 1u];
+        u32 code1 = 0;
         u8 cli_out[128];
         for (u32 stopped = 0u; stopped < 2u; stopped++) {
             if (stopped) (void)mc_wifi_rt_cli((const u8 *)"wifi stop", 9u, now_ms, cli_out, sizeof(cli_out));
-            CHECK_EQ((u32)mc_wifi_rt_start_ap_ota((const u8 *)"MeshCore-OTA", 12u,
-                                                  (const u8 *)"meshcore1", 9u, 123456u, now_ms),
-                     0u, "AP-OTA start for timeout");
+            CHECK_EQ((u32)mc_wifi_rt_start_ap_ota_once(now_ms, id1, pw1, &code1), 0u, "AP-OTA start for timeout");
             g_hal_rx_len = 0;
             mc_wifi_rt_poll(now_ms + 899000u);
             CHECK_EQ(mc_wifi_rt_is_active(), 1u, "AP-OTA still open before 15 min");
