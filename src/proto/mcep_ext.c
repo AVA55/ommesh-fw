@@ -7,6 +7,11 @@
 #include "mc_core.h"
 #include "mc_board.h"
 #include "mc_alerts.h"
+#include "mc_spooler.h"
+
+extern u32 mc_mcsp_proxy_handle_mcep(McspProxy *p, NodeState *node,
+                                     const u8 *in, u32 in_len, u8 *out, u32 out_cap) __attribute__((weak));
+extern McspProxy g_mcsp_proxy __attribute__((weak));
 extern u32 mc_companion_handle_frame(NodeState *, const u8 *, u32, u8 *, u32) __attribute__((weak));
 extern u32 mc_ack_table_match_ex(void *, u32, u32 *, u8 *) __attribute__((weak));
 
@@ -265,8 +270,9 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
         n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_TX_QUEUE, 1u);
         {
             u32 (*sc_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_spool_mcep_client_ready);
-            if (sc_fn && sc_fn() != 0u) {
-                n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SPOOLER_CLIENT, 1u);
+            u32 sc_ver = sc_fn ? sc_fn() : 0u;
+            if (sc_ver != 0u) {
+                n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SPOOLER_CLIENT, (u8)sc_ver);
             }
         }
 #endif
@@ -304,8 +310,9 @@ static u32 mcep_build_features(const NodeState *node, u8 wire_board, u8 wire_rol
         n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_ACL_PAGES, 1u);
         {
             u32 (*sp_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_spool_mcep_server_active);
-            if (sp_fn && sp_fn() != 0u) {
-                n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SPOOLER, 1u);
+            u32 sp_ver = sp_fn ? sp_fn() : 0u;
+            if (sp_ver != 0u) {
+                n = mcep_push_feat(dst, n, max_cnt, MCEP_FEAT_SPOOLER, (u8)sp_ver);
             }
         }
     }
@@ -639,6 +646,19 @@ queue_bad:
         out[1] = MCEP_ERR_UNSUPPORTED;
         return 2u;
     }
+
+    /* --- 0x70 0x0B SUB_MCSP (Companion Direct-to-App MCSP proxy) --- */
+#if !defined(ROLE_REPEATER)
+    if (sub == MCEP_SUB_MCSP && node && node->role == MC_ADV_TYPE_CHAT) {
+        u32 (*mfn)(McspProxy *, NodeState *, const u8 *, u32, u8 *, u32) =
+            (u32 (*)(McspProxy *, NodeState *, const u8 *, u32, u8 *, u32))
+                mc_weak_ptr((void *)mc_mcsp_proxy_handle_mcep);
+        McspProxy *px = (McspProxy *)mc_weak_ptr((void *)&g_mcsp_proxy);
+        if (mfn && px) {
+            return mfn(px, node, in, in_len, out, out_cap);
+        }
+    }
+#endif
 
     out[0] = RESP_CODE_ERR;
     out[1] = MCEP_ERR_UNSUPPORTED;

@@ -505,6 +505,11 @@
 .equ MCEP_SUB_ALERT_FOCUS,          0x07
 .equ MCEP_SUB_TX_QUEUE,             0x09
 .equ MCEP_SUB_TX_QUEUE_SEND,        0x0A
+.equ MCEP_SUB_MCSP,                 0x0B
+.equ MCEP_MCSP_OP_SEND_REQ,         0x01
+.equ MCEP_MCSP_OP_DECRYPT_DM,       0x02
+.equ MCEP_MCSP_OP_LIVE_HASHES,      0x03
+.equ MCEP_MCSP_DECRYPT_NEED_MORE,   0xFF
 .equ MCEP_MAX_PEER_DATA_LEN,        150
 .equ MC_TXT_TYPE_PEER_DATA,         0x38
 

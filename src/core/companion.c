@@ -12,7 +12,6 @@ extern u32  hal_sensors_format_scan(u8 *out, u32 cap) __attribute__((weak));
 extern u32  mc_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 out_cap) __attribute__((weak));
 extern void hal_ble_diag(u32 out4[4]) __attribute__((weak));
 extern u32  app_ble_format_status(u8 *out, u32 cap) __attribute__((weak));
-extern u32  mc_mcsp_client_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 cap) __attribute__((weak));
 extern i32  hal_read_temp_dC(void) __attribute__((weak));
 
 static u32 comp_call_wifi_rt_cli(const u8 *cmd, u32 cmd_len, u32 now_ms, u8 *out, u32 cap) {
@@ -491,9 +490,6 @@ u32 mc_companion_exec_cli(NodeState *node, const u8 *cmd, u32 cmd_len,
                (r = comp_call_wifi_rt_cli(s, n, node->uptime_ms, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
     } else if (w->pos < w->cap && (r = mc_cli_gps_ext(node, 1u, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
-        w->pos += r;
-    } else if (mc_mcsp_client_cli && w->pos < w->cap &&
-               (r = mc_mcsp_client_cli(node, s, n, w->buf + w->pos, w->cap - w->pos)) != 0u) {
         w->pos += r;
     } else if (mc_v119_cli_ext && w->pos < w->cap) {
         r = mc_v119_cli_ext(node, s, n, w->buf + w->pos, w->cap - w->pos);

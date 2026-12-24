@@ -295,6 +295,7 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 _rel_mod(arch, "proto", "mcep_ext"),
                 _rel_mod(arch, "proto", "timesync"),
                 _rel_mod(arch, "proto", "spooler"),
+                _rel_mod(arch, "proto", "mcsp_proxy"),
                 *crt, "tests/test_spooler.c",
             ]),
         ]

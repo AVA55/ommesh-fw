@@ -248,21 +248,18 @@ void mc_companion_record_ui_msg(u32 ts, const u8 *from_cstr,
 #endif
 }
 
-extern void mc_spool_pkt_hash8(u8 ptype, const u8 *raw_payload, u32 raw_len, u8 out8[8]) __attribute__((weak));
-extern void mc_mcsp_client_note_delivered_pkt(void *cli, const u8 pkt_hash8[8], u32 spool_seq) __attribute__((weak));
-extern u8   g_mcsp_client[] __attribute__((weak));
+extern void mc_mcsp_proxy_note_live_pkt(void *p, u8 ptype, const u8 *raw_payload, u32 raw_len) __attribute__((weak));
+extern u8   g_mcsp_proxy[] __attribute__((weak));
 
 void cmp_mark_own_pkt(NodeState *node, const Packet *pkt) {
     u8 h8[8];
     mc_packet_hash(pkt, h8);
     mc_seen_check_add(&node->seen, h8);
     u8 ptype = (u8)((pkt->header >> MC_PH_TYPE_SHIFT) & MC_PH_TYPE_MASK);
-    void *mcli = mc_weak_ptr((void *)g_mcsp_client);
+    void *mpx = mc_weak_ptr((void *)g_mcsp_proxy);
     if ((ptype == MC_PT_GRP_TXT || ptype == MC_PT_TXT_MSG) &&
-        mcli && mc_spool_pkt_hash8 && mc_mcsp_client_note_delivered_pkt) {
-        u8 sh8[8];
-        mc_spool_pkt_hash8(ptype, pkt->payload, pkt->payload_len, sh8);
-        mc_mcsp_client_note_delivered_pkt(mcli, sh8, 0u);
+        mpx && mc_mcsp_proxy_note_live_pkt) {
+        mc_mcsp_proxy_note_live_pkt(mpx, ptype, pkt->payload, pkt->payload_len);
     }
 }
 
@@ -359,67 +356,28 @@ static u32 cmp_is_channel_frame(u8 code) {
             code == RESP_CODE_CHANNEL_DATA_RECV) ? 1u : 0u;
 }
 
-CompMsgQMeta g_msgq_meta[COMP_MSGQ_SLOTS];
-
-extern void mc_mcsp_client_on_evicted(void *cli, u32 spool_seq, const u8 pkt_hash8[8]) __attribute__((weak));
-extern void mc_mcsp_client_on_drained(void *cli, u32 spool_seq) __attribute__((weak));
-
-u32 mc_companion_msgq_free_slots(void) {
-    return (g_msgq_count < COMP_MSGQ_SLOTS) ? (COMP_MSGQ_SLOTS - g_msgq_count) : 0u;
-}
-
-u32 mc_companion_msgq_archive_count(void) {
-    u32 arch = 0u;
-    u32 head = g_msgq_head;
-    u32 cnt  = g_msgq_count;
-    for (u32 i = 0u; i < cnt; i++) {
-        if (g_msgq_meta[(head + i) & (COMP_MSGQ_SLOTS - 1u)].is_archive != 0u) arch++;
-    }
-    return arch;
-}
-
-u32 mc_companion_push_msg_ex(const u8 *body, u32 body_len,
-                             u32 is_archive, u32 spool_seq, const u8 *pkt_hash8) {
+u32 mc_companion_push_msg(const u8 *body, u32 body_len) {
     if (!body || body_len == 0u) return 0u;
     if (body_len > COMP_MAX_FRAME_SIZE) body_len = COMP_MAX_FRAME_SIZE;
 
     u32 head = g_msgq_head;
     u32 cnt  = g_msgq_count;
 
-    if (is_archive != 0u) {
-        /* Archive admission strictly respects LIVE_RESERVE and never evicts live traffic */
-        if (cnt + MCSP_LIVE_RESERVE >= COMP_MSGQ_SLOTS) {
-            return 0u;
-        }
-    } else if (cnt >= COMP_MSGQ_SLOTS) {
-        /* Live traffic priority (Review Item 2): evict an ARCHIVE slot FIRST
-         * (newest archive slot minimizes RAM cursor rollback), and ONLY fall back
-         * to evicting the oldest live channel message when no archive slots exist. */
+    if (cnt >= COMP_MSGQ_SLOTS) {
+        /* Evict the oldest channel message to preserve DMs when queue is full. */
         u32 evict_i = COMP_MSGQ_SLOTS;
-        for (u32 k = cnt; k > 0u; k--) {
-            u32 i = k - 1u;
+        for (u32 i = 0u; i < cnt; i++) {
             u32 slot = (head + i) & (COMP_MSGQ_SLOTS - 1u);
-            if (g_msgq_meta[slot].is_archive != 0u) {
+            if (g_msgq_slots[slot].len > 0u && cmp_is_channel_frame(g_msgq_slots[slot].data[0])) {
                 evict_i = i;
                 break;
             }
         }
         if (evict_i >= cnt) {
-            for (u32 i = 0u; i < cnt; i++) {
-                u32 slot = (head + i) & (COMP_MSGQ_SLOTS - 1u);
-                if (g_msgq_slots[slot].len > 0u && cmp_is_channel_frame(g_msgq_slots[slot].data[0])) {
-                    evict_i = i;
-                    break;
-                }
-            }
-        }
-        if (evict_i >= cnt) {
             return 0u;
         }
-        u32 evict_slot = (head + evict_i) & (COMP_MSGQ_SLOTS - 1u);
-        CompMsgQMeta evicted_meta = g_msgq_meta[evict_slot];
 #ifdef MC_COMP_T096_BADGE
-        cmp_ui_remove_pending(evict_slot);
+        cmp_ui_remove_pending((head + evict_i) & (COMP_MSGQ_SLOTS - 1u));
 #endif
         if (evict_i == 0u) {
             head = (head + 1u) & (COMP_MSGQ_SLOTS - 1u);
@@ -429,15 +387,9 @@ u32 mc_companion_push_msg_ex(const u8 *body, u32 body_len,
                 u32 dst = (head + j) & (COMP_MSGQ_SLOTS - 1u);
                 u32 src = (head + j + 1u) & (COMP_MSGQ_SLOTS - 1u);
                 g_msgq_slots[dst] = g_msgq_slots[src];
-                g_msgq_meta[dst]  = g_msgq_meta[src];
             }
         }
         cnt--;
-        void *mcli = mc_weak_ptr((void *)g_mcsp_client);
-        if (evicted_meta.is_archive != 0u && mc_mcsp_client_on_evicted && mcli) {
-            mc_mcsp_client_on_evicted(mcli, evicted_meta.spool_seq,
-                                      evicted_meta.has_hash ? evicted_meta.pkt_hash8 : NULL);
-        }
     }
     u32 idx = (head + cnt) & (COMP_MSGQ_SLOTS - 1u);
     g_msgq_count = cnt + 1u;
@@ -446,33 +398,15 @@ u32 mc_companion_push_msg_ex(const u8 *body, u32 body_len,
     g_msgq_slots[idx].ui_pending = 0u;
 #endif
     memcpy(g_msgq_slots[idx].data, body, body_len);
-    memset(&g_msgq_meta[idx], 0, sizeof(g_msgq_meta[idx]));
-    g_msgq_meta[idx].is_archive = (u8)(is_archive ? 1u : 0u);
-    g_msgq_meta[idx].spool_seq  = spool_seq;
-    if (pkt_hash8) {
-        g_msgq_meta[idx].has_hash = 1u;
-        memcpy(g_msgq_meta[idx].pkt_hash8, pkt_hash8, 8u);
-    }
     return 1u;
 }
 
-u32 mc_companion_push_msg(const u8 *body, u32 body_len) {
-    return mc_companion_push_msg_ex(body, body_len, 0u, 0u, NULL);
-}
-
 static void cmp_drop_message_head(void) {
-    CompMsgQMeta dropped = g_msgq_meta[g_msgq_head];
-    memset(&g_msgq_meta[g_msgq_head], 0, sizeof(g_msgq_meta[g_msgq_head]));
 #ifdef MC_COMP_T096_BADGE
     cmp_ui_remove_pending(g_msgq_head);
 #endif
     g_msgq_head = (g_msgq_head + 1u) & (COMP_MSGQ_SLOTS - 1u);
     --g_msgq_count;
-    void *mcli = mc_weak_ptr((void *)g_mcsp_client);
-    if (dropped.is_archive != 0u && dropped.spool_seq != 0u &&
-        mc_mcsp_client_on_drained && mcli) {
-        mc_mcsp_client_on_drained(mcli, dropped.spool_seq);
-    }
 }
 
 #ifdef MC_ALERT_FEATURE

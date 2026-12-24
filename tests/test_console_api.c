@@ -1517,7 +1517,7 @@ static void test_sec16_companion_cli(void) {
     n = comp_cmd("mcep features");
     expect_has("comp: mcep features", t_resp, n, "peer_data:1");
     expect_has("comp: mcep tx_queue feature", t_resp, n, "tx_queue:1");
-    expect_has("comp: mcep spooler_client feature", t_resp, n, "spooler_client:1");
+    expect_has("comp: mcep spooler_client feature", t_resp, n, "spooler_client:2");
     n = comp_cmd("sensor scan");
     expect_cond("comp: sensor scan (not bare OK)", !is_unknown_reply(t_resp, n) && !str_eq_n(t_resp, n, "OK"), "scan reply");
     n = comp_cmd("log");

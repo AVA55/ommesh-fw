@@ -1111,8 +1111,6 @@ void role_tick_loop(u32 now_ms, u32 *active_net) {
             g_node_state.flags |= NODE_FLAG_TX_PENDING;
         } else if (mc_timesync_poll(&g_node_state, &g_comp_tx_pkt) != 0u) {
             g_node_state.flags |= NODE_FLAG_TX_PENDING;
-        } else if (mc_mcsp_client_poll_tx(&g_mcsp_client, &g_node_state, now_ms, &g_comp_tx_pkt) != 0u) {
-            g_node_state.flags |= NODE_FLAG_TX_PENDING;
         }
     }
 
@@ -1141,13 +1139,6 @@ u32 role_force_save(u32 for_reboot) {
         u32 stopped = 0u;
         (void)app_plat_ble_quiesce_for_save(1u, 1u, &stopped);
         return 1u;
-    }
-    if (for_reboot) {
-        u32 (*unsaved_fn)(void) =
-            (u32 (*)(void))mc_weak_ptr((void *)mc_mcsp_client_has_unsaved_cursor);
-        if (unsaved_fn && unsaved_fn()) {
-            g_cli_prefs.prefs_dirty = 1u;
-        }
     }
     PowerSaveState *ps = (PowerSaveState *)mc_weak_ptr(&g_ps_state);
     u32 ps_dirty = (ps && ps->prefs_dirty != 0u) ? 1u : 0u;
@@ -1213,13 +1204,9 @@ void role_on_before_reboot(void) { comp_reboot(); }
 
 u32 role_is_busy(u32 now_ms, u32 *out_arm_ms, u32 *out_arm_alert_hold) {
     (void)now_ms;
-    u32 mcsp_tx_ready = (g_mcsp_client.active != 0u &&
-                         (g_mcsp_client.tx_state == MCSP_TX_SEND_REQ ||
-                          g_mcsp_client.tx_state == MCSP_TX_SEND_FINAL_ACK)) ? 1u : 0u;
-    u32 busy = (g_comp_txq.count != 0u) || (g_comp_contact_iter != 0u) || mcsp_tx_ready ||
+    u32 busy = (g_comp_txq.count != 0u) || (g_comp_contact_iter != 0u) ||
                ((g_node_state.flags & (NODE_FLAG_TX_PENDING | NODE_FLAG_ADVERT | NODE_FLAG_RADIO_DIRTY)) != 0u);
     u32 ms = (g_app_ble_active != 0u && hal_ble_is_connected()) ? 100u : 1000u;
-    if (g_mcsp_client.active != 0u && ms > 100u) ms = 100u;
 #ifdef MC_ALERT_FEATURE
     u32 alert_wait = mc_alert_wait(hal_millis());
     if (alert_wait && alert_wait < ms) ms = alert_wait;
