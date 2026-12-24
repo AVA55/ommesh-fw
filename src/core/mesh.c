@@ -21,6 +21,37 @@ void mc_stats_reset(NodeState *node) {
     }
 }
 
+/* Per-owner table of last accepted 0-hop advert timestamps for direct neighbors.
+ * Kept out of Neighbor.reserved[8], which mirrors short UTF-8 neighbor names. */
+#define NBR_ADV_TS_OWNERS 3u
+typedef struct {
+    uintptr_t owner;
+    u32       ts[NEIGHBOR_MAX];
+} NbrAdvTsTbl;
+
+static NbrAdvTsTbl s_nbr_adv_ts[NBR_ADV_TS_OWNERS];
+static u32         s_nbr_adv_ts_next;
+
+static NbrAdvTsTbl *nbr_adv_ts_tbl(const NodeState *node, bool create) {
+    uintptr_t key = (uintptr_t)node;
+    for (u32 i = 0u; i < NBR_ADV_TS_OWNERS; i++) {
+        if (s_nbr_adv_ts[i].owner == key) return &s_nbr_adv_ts[i];
+    }
+    if (!create) return NULL;
+    for (u32 i = 0u; i < NBR_ADV_TS_OWNERS; i++) {
+        if (s_nbr_adv_ts[i].owner == 0u) {
+            memset(&s_nbr_adv_ts[i], 0, sizeof(s_nbr_adv_ts[i]));
+            s_nbr_adv_ts[i].owner = key;
+            return &s_nbr_adv_ts[i];
+        }
+    }
+    NbrAdvTsTbl *t = &s_nbr_adv_ts[s_nbr_adv_ts_next];
+    if (++s_nbr_adv_ts_next >= NBR_ADV_TS_OWNERS) s_nbr_adv_ts_next = 0u;
+    memset(t, 0, sizeof(*t));
+    t->owner = key;
+    return t;
+}
+
 void mc_stats_note_rx_radio(i16 rssi_dbm, i8 snr_x4, u32 air_ms) {
     if (rssi_dbm < 0) {
         g_node_stats.last_rssi = rssi_dbm;
@@ -162,6 +193,10 @@ void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, 
     }
 
     if (!slot) {
+        NbrAdvTsTbl *tst = nbr_adv_ts_tbl(node, false);
+        if (count == 0u && tst) {
+            memset(tst->ts, 0, sizeof(tst->ts));
+        }
         if (count < NEIGHBOR_MAX) {
             slot = &node->neighbors[count];
             node->neighbor_count = count + 1u;
@@ -179,6 +214,7 @@ void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, 
         }
         memset(slot, 0, sizeof(*slot));
         memcpy(slot->pub_key, pub32, MC_PUB_KEY_SIZE);
+        if (tst) tst->ts[(u32)(slot - node->neighbors)] = 0u;
     }
 
     slot->last_seen = node->rtc_sec ? node->rtc_sec : 1u;
@@ -188,13 +224,38 @@ void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, 
     slot->flags     = flags;
 }
 
+#define ADV_SYNCED_MIN_SEC 1767225600u     /* 2026-01-01 */
+
 static void update_neighbor(NodeState *node, const Packet *pkt) {
     /* Only directly heard (0-hop) Repeaters belong in direct neighbors */
     if ((pkt->path_len & MC_PATH_HASH_COUNT_MASK) != 0u) return;
     if (pkt->payload_len <= 100u) return;
     u8 adv_flags = pkt->payload[100];
     if ((adv_flags & 0x0Fu) != MC_ADV_TYPE_REPEATER) return;
+    /* A replayed old advert must not make a silent neighbour look alive. Unsynced clocks start
+     * before 2026 and may go back at a reboot; a stored time from the future is not trusted. */
+    u32 ts = mc_rd_le32(&pkt->payload[MC_PUB_KEY_SIZE]);
+    u32 cnt = (node->neighbor_count > NEIGHBOR_MAX) ? NEIGHBOR_MAX : node->neighbor_count;
+    NbrAdvTsTbl *tst = nbr_adv_ts_tbl(node, false);
+    for (u32 i = 0u; i < cnt; i++) {
+        const Neighbor *nb = &node->neighbors[i];
+        if (memcmp(nb->pub_key, &pkt->payload[0], MC_PUB_KEY_SIZE) != 0) continue;
+        u32 last = tst ? tst->ts[i] : 0u;
+        if (ts <= last && ts >= ADV_SYNCED_MIN_SEC &&
+            (last <= node->rtc_sec || (last - node->rtc_sec) <= 86400u)) {
+            return;
+        }
+        break;
+    }
     mc_mesh_upsert_neighbor(node, &pkt->payload[0], pkt->snr, pkt->rssi, adv_flags);
+    cnt = (node->neighbor_count > NEIGHBOR_MAX) ? NEIGHBOR_MAX : node->neighbor_count;
+    tst = nbr_adv_ts_tbl(node, true);
+    for (u32 i = 0u; i < cnt; i++) {
+        if (memcmp(node->neighbors[i].pub_key, &pkt->payload[0], MC_PUB_KEY_SIZE) == 0) {
+            if (tst) tst->ts[i] = ts;
+            break;
+        }
+    }
     if ((adv_flags & MC_ADV_NAME_MASK) != 0u) {
         u32 noff = 101u;
         if (adv_flags & MC_ADV_LATLON_MASK) noff += 8u;
@@ -476,6 +537,11 @@ u32 mc_mesh_route_counted_rx(NodeState *node, Packet *pkt) {
             return ROUTE_DROP;
         }
         if ((node->flags & 1u) == 0u) {
+            return ROUTE_DROP;
+        }
+        /* Flooded adverts are verified before they are repeated; routed ones are no better */
+        if (ptype == MC_PT_ADVERT && !mc_advert_verify_packet(pkt)) {
+            node->err_count++;
             return ROUTE_DROP;
         }
         if (ptype == MC_PT_MULTIPART &&

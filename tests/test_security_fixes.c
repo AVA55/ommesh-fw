@@ -568,7 +568,68 @@ static void test_companion_time(void) {
     t_pass("sec_low_companion_time");
 }
 
+/* Replayed 0-hop adverts must not refresh a neighbor or clobber its short UTF-8 name,
+ * and routed adverts with invalid signatures must be dropped before forwarding. */
+static void test_mesh_advert_replay_and_short_name(void) {
+    static NodeState nbr;
+    static Packet adv_old, adv_cur, adv_new, routed;
+    sec_init_node(&sec_node, 0x55u, MC_ADV_TYPE_REPEATER);
+    sec_node.flags = 1u;
+    sec_node.rtc_sec = 1780000100u;
+
+    sec_init_node(&nbr, 0x56u, MC_ADV_TYPE_REPEATER);
+    nbr.rtc_sec = 1780000000u;
+    memcpy(nbr.node_name, "R1", 3u);
+    SEC_EQ(mc_advert_build_packet(&nbr, &adv_old), 1u, "mesh_adv_build_old");
+    adv_old.snr = 12; adv_old.rssi = -70;
+
+    nbr.rtc_sec = 1780000050u;
+    memcpy(nbr.node_name, "R2", 3u);
+    SEC_EQ(mc_advert_build_packet(&nbr, &adv_cur), 1u, "mesh_adv_build_cur");
+    adv_cur.snr = 20; adv_cur.rssi = -60;
+
+    nbr.rtc_sec = 1780000090u;
+    memcpy(nbr.node_name, "R3", 3u);
+    SEC_EQ(mc_advert_build_packet(&nbr, &adv_new), 1u, "mesh_adv_build_new");
+    adv_new.snr = 32; adv_new.rssi = -50;
+
+    /* 1. Accept current advert -> records neighbor, last_seen, and short UTF-8 name in reserved[] */
+    SEC_EQ(mc_mesh_route_rx(&sec_node, &adv_cur), ROUTE_FORWARD_FLOOD, "mesh_adv_cur_ok");
+    SEC_EQ(sec_node.neighbor_count, 1u, "mesh_adv_added");
+    SEC_EQ(sec_node.neighbors[0].last_seen, 1780000100u, "mesh_adv_seen_1");
+    SEC_EQ((u8)sec_node.neighbors[0].snr, (u8)20, "mesh_adv_snr_1");
+    SEC_CHECK(memcmp(sec_node.neighbors[0].reserved, "R2", 3u) == 0, "mesh_adv_short_name_preserved");
+
+    /* 2. Replayed older advert at a later wall-clock time must NOT refresh or clobber name */
+    sec_node.rtc_sec = 1780005000u;
+    SEC_EQ(mc_mesh_route_rx(&sec_node, &adv_old), ROUTE_FORWARD_FLOOD, "mesh_adv_old_routed");
+    SEC_EQ(sec_node.neighbors[0].last_seen, 1780000100u, "mesh_adv_replay_ignored");
+    SEC_EQ((u8)sec_node.neighbors[0].snr, (u8)20, "mesh_adv_replay_snr_kept");
+    SEC_CHECK(memcmp(sec_node.neighbors[0].reserved, "R2", 3u) == 0, "mesh_adv_replay_name_kept");
+
+    /* 3. Newer advert updates both last_seen/snr and short name */
+    SEC_EQ(mc_mesh_route_rx(&sec_node, &adv_new), ROUTE_FORWARD_FLOOD, "mesh_adv_new_ok");
+    SEC_EQ(sec_node.neighbors[0].last_seen, 1780005000u, "mesh_adv_new_refreshed");
+    SEC_EQ((u8)sec_node.neighbors[0].snr, (u8)32, "mesh_adv_new_snr");
+    SEC_CHECK(memcmp(sec_node.neighbors[0].reserved, "R3", 3u) == 0, "mesh_adv_new_name");
+
+    /* 4. Routed (DIRECT with hops) advert must verify signature before forwarding */
+    nbr.rtc_sec = 1780000120u;
+    SEC_EQ(mc_advert_build_packet(&nbr, &routed), 1u, "mesh_adv_build_routed");
+    routed.header = (u8)((MC_PT_ADVERT << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+    routed.path_len = 1u;
+    routed.path[0] = sec_node.pub_key[0];
+    Packet bad_routed = routed;
+    bad_routed.payload[40] ^= 0x55u; /* corrupt Ed25519 signature */
+    u32 errs_before = sec_node.err_count;
+    SEC_EQ(mc_mesh_route_rx(&sec_node, &bad_routed), ROUTE_DROP, "mesh_routed_bad_sig_dropped");
+    SEC_EQ(sec_node.err_count, errs_before + 1u, "mesh_routed_bad_sig_counted");
+    SEC_EQ(mc_mesh_route_rx(&sec_node, &routed), ROUTE_FORWARD_DIRECT, "mesh_routed_good_sig_forwarded");
+    t_pass("sec_mesh_advert_replay_and_short_name");
+}
+
 void test_security_fixes(void) {
+    test_mesh_advert_replay_and_short_name();
     test_companion_time();
     test_future_sender_clock();
     test_clock_sync_bounds();

@@ -499,6 +499,10 @@ static void zone_scan_mount(SpoolServer *srv, u32 z_idx) {
             z->live_count++;
             if (h.seq_id >= srv->next_seq) srv->next_seq = h.seq_id + 1u;
             if (h.boot_gen > srv->max_flash_boot_gen) srv->max_flash_boot_gen = h.boot_gen;
+            if (h.clock_qual == 0u && (srv->boot_gen == 0u || h.boot_gen != srv->boot_gen) &&
+                h.seq_id > z->max_evicted_seq) {
+                z->max_evicted_seq = h.seq_id; /* undatable from now on, see ttl_check_visible_eff() */
+            }
             if (h.seq_id > best_seq) {
                 best_seq = h.seq_id;
                 best_sec = s;
@@ -511,6 +515,26 @@ static void zone_scan_mount(SpoolServer *srv, u32 z_idx) {
     }
     z->wr_sector = best_sec;
     z->wr_off    = best_end;
+
+    /* The eviction mark lives in RAM only. A zone writes its sectors in a circle, so if the
+     * sector after the newest one is in use, older records have been erased before: report a
+     * gap to clients that ask for something older than what is left. */
+    if (best_seq != 0u) {
+        SpoolFlashHdr h;
+        u32 nxt = (best_sec + 1u < z->sector_count) ? best_sec + 1u : 0u;
+        u32 nb  = z->base_addr + nxt * SPOOL_SECTOR_SIZE;
+        u32 used = spool_verify_record(&srv->fl, nb, nb + SPOOL_SECTOR_SIZE, &h, NULL);
+        /* Power lost right after the next sector was erased: the oldest records are in the one
+         * behind it. (Not across the end of the zone: a zone never filled looks the same.) */
+        if (used == 0u && nxt + 1u < z->sector_count && nxt + 1u != best_sec) {
+            nb  += SPOOL_SECTOR_SIZE;
+            used = spool_verify_record(&srv->fl, nb, nb + SPOOL_SECTOR_SIZE, &h, NULL);
+        }
+        if (used != 0u &&
+            h.seq_id > 1u && h.seq_id - 1u > z->max_evicted_seq) {
+            z->max_evicted_seq = h.seq_id - 1u;
+        }
+    }
 }
 
 u32 mc_spool_server_mount(SpoolServer *srv, const SpoolFlashOps *fl,
@@ -630,6 +654,8 @@ u32 mc_spool_esp_mount_safe(SpoolServer *srv, const SpoolFlashOps *fl,
     return mc_spool_server_mount(srv, fl, spool_base, spool_size, 30u, default_epoch, boot_gen);
 }
 
+static void spool_wdt_feed(void);
+
 u32 mc_spool_server_format(SpoolServer *srv) {
     if (!srv || srv->pending_size < 4u * SPOOL_SECTOR_SIZE ||
         !srv->fl.read || !srv->fl.write || !srv->fl.erase_sector) {
@@ -637,6 +663,7 @@ u32 mc_spool_server_format(SpoolServer *srv) {
     }
     u32 total_sec = srv->pending_size >> 12;
     for (u32 s = 0u; s < total_sec; s++) {
+        spool_wdt_feed();
         if (!srv->fl.erase_sector(srv->fl.ctx, srv->pending_base + s * SPOOL_SECTOR_SIZE)) {
             return 0u;
         }
@@ -705,10 +732,18 @@ u32 mc_spool_poll_flush(SpoolServer *srv) {
     return mc_spool_archive_pkt(srv, &p, rx_ts, cq);
 }
 
+/* Erasing a large archive takes longer than the 20 s watchdog allows */
+static void spool_wdt_feed(void) {
+    extern void hal_wdt_feed(void) __attribute__((weak));
+    void (*feed)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wdt_feed);
+    if (feed) feed();
+}
+
 void mc_spool_server_clear(SpoolServer *srv, u32 new_epoch) {
     if (!srv || !srv->partition_valid) return;
     for (u32 z = 0u; z < 2u; z++) {
         for (u32 s = 0u; s < srv->zones[z].sector_count; s++) {
+            spool_wdt_feed();
             srv->fl.erase_sector(srv->fl.ctx, srv->zones[z].base_addr + s * SPOOL_SECTOR_SIZE);
         }
         srv->zones[z].wr_sector = 0u;
@@ -762,8 +797,28 @@ u32 mc_spool_acl_find(const SpoolServer *srv, u8 src_hash, u32 start_idx) {
     return MCSP_ACL_MAX;
 }
 
+static u32 spool_is_blank(const SpoolServer *srv, u32 addr, u32 len) {
+    u8 buf[64];
+    while (len > 0u) {
+        u32 n = (len < (u32)sizeof(buf)) ? len : (u32)sizeof(buf);
+        if (!srv->fl.read(srv->fl.ctx, addr, buf, n)) return 0u;
+        for (u32 i = 0u; i < n; i++) {
+            if (buf[i] != 0xFFu) return 0u;
+        }
+        addr += n;
+        len  -= n;
+    }
+    return 1u;
+}
+
 static u32 zone_prepare_write(SpoolServer *srv, u32 z_idx, u32 rec_sz, u32 *out_addr) {
     SpoolZone *z = &srv->zones[z_idx];
+    /* A record cut off by a power loss leaves programmed bytes behind the last good record.
+     * Writing over them would damage the new record and hide the rest of the sector. */
+    if (z->wr_off + rec_sz <= SPOOL_SECTOR_SIZE &&
+        !spool_is_blank(srv, z->base_addr + z->wr_sector * SPOOL_SECTOR_SIZE + z->wr_off, rec_sz)) {
+        z->wr_off = SPOOL_SECTOR_SIZE;
+    }
     if (z->wr_off + rec_sz > SPOOL_SECTOR_SIZE) {
         u32 next_sec = z->wr_sector + 1u;
         if (next_sec >= z->sector_count) next_sec = 0u;
@@ -793,6 +848,22 @@ static u32 zone_prepare_write(SpoolServer *srv, u32 z_idx, u32 rec_sz, u32 *out_
     return 1u;
 }
 
+/* Is this very packet in the archive already? Otherwise replaying one recorded packet over and
+ * over would push everything else out. Reads flash only for entries that look the same. */
+static u32 spool_is_archived(const SpoolServer *srv, u8 ptype, u8 tag0, u8 payload_len,
+                             const u8 hash8[8]) {
+    for (u32 i = 0u; i < srv->idx_count; i++) {
+        const SpoolIdxEntry *e = &srv->idx[i];
+        if (e->seq_id == 0u || e->ptype != ptype || e->tag0 != tag0 || e->payload_len != payload_len) continue;
+        SpoolFlashHdr h;
+        if (spool_read_hdr(&srv->fl, e->flash_off, &h) && h.magic == MCSP_FLASH_MAGIC &&
+            h.seq_id == e->seq_id && memcmp(h.pkt_hash8, hash8, 8u) == 0) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
 u32 mc_spool_archive_pkt(SpoolServer *srv, const Packet *pkt,
                          u32 rx_ts, u8 clock_qual) {
     if (!srv || !pkt || !srv->partition_valid || !srv->enabled) return 0u;
@@ -817,6 +888,7 @@ u32 mc_spool_archive_pkt(SpoolServer *srv, const Packet *pkt,
 
     u8 hash8[8];
     mc_spool_pkt_hash8(ptype, pkt->payload, pkt->payload_len, hash8);
+    if (spool_is_archived(srv, ptype, tag0, (u8)pkt->payload_len, hash8)) return 0u;
 
     u32 rec_sz = mc_spool_record_aligned_size((u8)pkt->payload_len);
     u32 addr = 0u;
@@ -923,6 +995,9 @@ static u32 ttl_check_visible_eff(const SpoolServer *srv, const SpoolFlashHdr *h,
     }
     if (eff_ttl == 0u) return 1u;
     if (age_known) return (age > eff_ttl) ? 0u : 1u;
+    /* Uptime-stamped records of an earlier boot can never be dated again: skip them for good
+     * (mount reported them as HISTORY_GAP), or they would hide every newer record. */
+    if (srv->strict_ttl && h->clock_qual == 0u && h->boot_gen != srv->boot_gen) return 0u;
     if (srv->strict_ttl) {
         if (out_uncertain) *out_uncertain = 1u;
         return 0u;
@@ -1122,7 +1197,7 @@ static u32 spool_collect_candidates_rev(const SpoolServer *srv, const McspReqPag
                 cand_insert_sorted_desc(cands, &out_cnt, max_cands, h.seq_id, e->flash_off, sec_end, utc);
             } else if (unc) {
                 if (h.seq_id > unc_max) unc_max = h.seq_id;
-            } else {
+            } else if (!(srv->strict_ttl && h.clock_qual == 0u && h.boot_gen != srv->boot_gen)) {
                 hit_exp = 1u;
             }
         }
@@ -1175,7 +1250,7 @@ static u32 spool_collect_candidates_rev(const SpoolServer *srv, const McspReqPag
                         cand_insert_sorted_desc(cands, &out_cnt, max_cands, h.seq_id, s_base + off, s_end, utc);
                     } else if (unc) {
                         if (h.seq_id > unc_max) unc_max = h.seq_id;
-                    } else {
+                    } else if (!(srv->strict_ttl && h.clock_qual == 0u && h.boot_gen != srv->boot_gen)) {
                         hit_exp = 1u;
                     }
                 }
@@ -1959,6 +2034,25 @@ static u32 spool_dispatch_decrypted(NodeState *node, const Packet *pkt,
     return 1u;
 }
 
+static u32 spool_public_client_ok(SpoolServer *srv, const u8 *pub32, u32 now_ms) {
+    static u8 s_seen[MCSP_PUBLIC_NEW_MAX][6];   /* clients already counted in this window */
+    for (u32 i = 0u; i < SPOOL_SESS_MAX; i++) {
+        if (srv->sessions[i].used && memcmp(srv->sessions[i].client_pub32, pub32, 32u) == 0) return 1u;
+    }
+    if (srv->public_new_cnt == 0u ||
+        (now_ms - srv->public_new_since_ms) >= (u32)MCSP_PUBLIC_NEW_WIN_MS) {
+        srv->public_new_since_ms = now_ms;
+        srv->public_new_cnt = 0u;
+    }
+    for (u32 i = 0u; i < srv->public_new_cnt && i < (u32)MCSP_PUBLIC_NEW_MAX; i++) {
+        if (memcmp(s_seen[i], pub32, 6u) == 0) return 1u;
+    }
+    if (srv->public_new_cnt >= (u32)MCSP_PUBLIC_NEW_MAX) return 0u;
+    memcpy(s_seen[srv->public_new_cnt], pub32, 6u);
+    srv->public_new_cnt++;
+    return 1u;
+}
+
 u32 mc_spooler_rx_anon_req(NodeState *node, const Packet *pkt, const u8 secret32[32],
                            const u8 *plain, u32 dec_len, Packet *out_reply_pkt) {
     if (!node || !pkt || !secret32 || !plain || !out_reply_pkt) return 0u;
@@ -1979,6 +2073,10 @@ u32 mc_spooler_rx_anon_req(NodeState *node, const Packet *pkt, const u8 secret32
         g_spool_server.stat_rejected++;
         return 0u;
     }
+    if (!in_acl && !spool_public_client_ok(&g_spool_server, client_pub32, now_ms)) {
+        g_spool_server.stat_rejected++;
+        return 0u;
+    }
     g_spool_server.last_anon_ms = now_ms ? now_ms : 1u;
 
     u8 req_plain[MCSP_PLAIN_MAX];
@@ -1986,6 +2084,13 @@ u32 mc_spooler_rx_anon_req(NodeState *node, const Packet *pkt, const u8 secret32
     req_plain[4] = (u8)REQ_TYPE_MCSP_PAGE;
     return spool_dispatch_decrypted(node, pkt, client_pub32, secret32,
                                     req_plain, dec_len, out_reply_pkt);
+}
+
+/* Forged requests reach this point with only a one-byte address match: use the cache */
+static u32 spool_peer_secret(const NodeState *node, const u8 *pub32, u8 *secret32) {
+    u32 (*cached)(const NodeState *, const u8 *, u8 *) =
+        (u32 (*)(const NodeState *, const u8 *, u8 *))mc_weak_ptr((void *)mc_rptr_peer_secret);
+    return cached ? cached(node, pub32, secret32) : mc_ed25519_key_exchange(node->prv_key, pub32, secret32);
 }
 
 u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {
@@ -2003,7 +2108,7 @@ u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
          idx < MCSP_ACL_MAX;
          idx = mc_spool_acl_find(&g_spool_server, src_hash, idx + 1u)) {
         const u8 *cand = g_spool_server.acl[idx].pub32;
-        if (!mc_ed25519_key_exchange(node->prv_key, cand, secret)) continue;
+        if (!spool_peer_secret(node, cand, secret)) continue;
         i32 dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
         if (dec_len < 6) continue;
         if (plain[4] != REQ_TYPE_MCSP_PAGE && plain[4] != REQ_TYPE_MCSP_ACK) {
@@ -2016,7 +2121,7 @@ u32 mc_spooler_rx_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
         for (u32 i = 0u; i < SPOOL_SESS_MAX; i++) {
             const SpoolSession *s = &g_spool_server.sessions[i];
             if (!s->used || s->client_pub32[0] != src_hash) continue;
-            if (!mc_ed25519_key_exchange(node->prv_key, s->client_pub32, secret)) continue;
+            if (!spool_peer_secret(node, s->client_pub32, secret)) continue;
             i32 dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
             if (dec_len < 6) continue;
             if (plain[4] != REQ_TYPE_MCSP_PAGE && plain[4] != REQ_TYPE_MCSP_ACK) {
@@ -2196,6 +2301,11 @@ u32 mc_spooler_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 ca
         for (u32 i = 0u; i < n; i++) {
             if (s[i] < '0' || s[i] > '9') { mc_buf_puts(resp, cap, &pos, "ERR"); return pos; }
             hrs = hrs * 10u + (u32)(s[i] - '0');
+            if (hrs > 720u) break;
+        }
+        if (hrs == 0u || hrs > 720u) {      /* the same limits as when settings are loaded */
+            mc_buf_puts(resp, cap, &pos, "ERR: 1-720 hours");
+            return pos;
         }
         g_spool_server.ttl_secs = hrs * 3600u;
         spool_mark_prefs_dirty();

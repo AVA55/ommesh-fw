@@ -1219,6 +1219,212 @@ static void test_t14_companion_mcep_proxy_e2e(void) {
     t_pass("T14_companion_mcep_proxy_e2e");
 }
 
+/* ============================================================================
+ * T15 (H10): Pre-sync records from an earlier boot never block catch-up
+ * ============================================================================ */
+static void test_t15_presync_records_do_not_hide_newer_ones(void) {
+    CHECK_EQ(mount_fresh_spooler(0x1501u, 0u), 1u, "t15_mount");
+    Packet p;
+    build_dm_pkt(&g_alice, &g_comp, 1765700000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"presync", 7u, &p);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 40u, 0u), 1u, "t15_arch_presync");
+
+    SpoolFlashOps ops = mf_ops();
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u,
+                                   0x1501u, 0u), 1u, "t15_reboot");
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq, 1u, "t15_presync_marked_gap");
+
+    build_dm_pkt(&g_alice, &g_comp, 1765700100u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"after", 5u, &p);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765700100u, 2u), 2u, "t15_arch_after");
+
+    McspReqPage rq;
+    McspRespHdr rh;
+    u8 rqp[64], resp_p[MCSP_PLAIN_MAX];
+    memset(&rq, 0, sizeof(rq));
+    rq.req_tag = 0x15001u; rq.op = REQ_TYPE_MCSP_PAGE; rq.ver = 2u;
+    rq.flags = MCSP_FLAG_ZONE_DM; rq.max_items = 6u; rq.sess_id = 0x1501u; rq.page_seq = 1u;
+    u32 rql = mc_mcsp_encode_req(&rq, rqp, sizeof(rqp));
+    u32 rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, rqp, rql,
+                                        1765700200u, 2u, 1000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(resp_p, rsl, &rh), 1u, "t15_fwd_dec");
+    CHECK_EQ(rh.status & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_OK_DATA, "t15_fwd_ok_not_busy");
+    CHECK_EQ(rh.status & MCSP_STATUS_HISTORY_GAP, MCSP_STATUS_HISTORY_GAP, "t15_fwd_gap_flag");
+    CHECK_EQ(rh.item_cnt, 1u, "t15_fwd_one_newer_item");
+    CHECK_EQ(mc_rd_le32(resp_p + 22u), 2u, "t15_fwd_seq_2");
+
+    /* Also check REVERSE mode reports OK_DATA + HISTORY_GAP (not masked as normal expiry) */
+    rq.req_tag = 0x15002u; rq.flags = MCSP_FLAG_ZONE_DM | MCSP_FLAG_REVERSE;
+    rq.sess_id = 0x1502u; rq.page_seq = 1u;
+    rql = mc_mcsp_encode_req(&rq, rqp, sizeof(rqp));
+    rsl = mc_spool_handle_req_plain(&g_spool_server, g_comp.pub_key, rqp, rql,
+                                    1765700200u, 2u, 2000u, resp_p, sizeof(resp_p));
+    CHECK_EQ(mc_mcsp_decode_resp_hdr(resp_p, rsl, &rh), 1u, "t15_rev_dec");
+    CHECK_EQ(rh.status & MCSP_STATUS_TYPE_MASK, MCSP_STATUS_OK_DATA, "t15_rev_ok_not_busy");
+    CHECK_EQ(rh.status & MCSP_STATUS_HISTORY_GAP, MCSP_STATUS_HISTORY_GAP, "t15_rev_gap_flag");
+    CHECK_EQ(rh.item_cnt, 1u, "t15_rev_one_newer_item");
+    t_pass("T15_presync_records_do_not_hide_newer_ones");
+}
+
+/* ============================================================================
+ * T16 (M23): Replaying one recorded packet must not fill the archive
+ * ============================================================================ */
+static void test_t16_replay_does_not_fill_archive(void) {
+    CHECK_EQ(mount_fresh_spooler(0x2300u, 1u), 1u, "m23_mount");
+    Packet p, q;
+    build_dm_pkt(&g_alice, &g_comp, 1765800000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"first", 5u, &p);
+    build_dm_pkt(&g_alice, &g_comp, 1765800001u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"other", 5u, &q);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765800000u, 2u), 1u, "m23_first");
+    for (u32 i = 0u; i < 100u; i++) {
+        CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765800010u + i, 2u), 0u, "m23_replay_skipped");
+    }
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].live_count, 1u, "m23_one_record");
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &q, 1765800200u, 2u), 2u, "m23_other_same_size_kept");
+    SpoolFlashOps ops = mf_ops();
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u,
+                                   0x2300u, 2u), 1u, "m23_remount");
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765800300u, 2u), 0u, "m23_replay_after_reboot");
+    t_pass("T16_replay_does_not_fill_archive");
+}
+
+/* ============================================================================
+ * T17 (M24): Never write over a record cut off by a power loss
+ * ============================================================================ */
+static void test_t17_write_after_torn_record(void) {
+    CHECK_EQ(mount_fresh_spooler(0x2400u, 1u), 1u, "m24_mount");
+    Packet p;
+    build_dm_pkt(&g_alice, &g_comp, 1765900000u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"rec-0", 5u, &p);
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765900000u, 2u), 1u, "m24_rec0");
+    build_dm_pkt(&g_alice, &g_comp, 1765900001u, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"torn!", 5u, &p);
+    g_mflash.fail_write_countdown = 3u;     /* header and payload written, magic lost */
+    CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765900001u, 2u), 0u, "m24_torn");
+    SpoolFlashOps ops = mf_ops();
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u,
+                                   0x2400u, 2u), 1u, "m24_power_back");
+    for (u32 i = 0u; i < 5u; i++) {
+        u8 txt[5] = { 'n', 'e', 'w', '-', (u8)('0' + i) };
+        build_dm_pkt(&g_alice, &g_comp, 1765900010u + i, MC_TXT_TYPE_PLAIN, 0u, txt, 5u, &p);
+        CHECK_EQ(mc_spool_archive_pkt(&g_spool_server, &p, 1765900010u + i, 2u), 2u + i, "m24_new");
+    }
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u,
+                                   0x2400u, 3u), 1u, "m24_remount");
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].live_count, 6u, "m24_all_good_records_live");
+    CHECK_EQ(g_spool_server.next_seq, 7u, "m24_next_seq");
+    t_pass("T17_write_after_torn_record");
+}
+
+/* ============================================================================
+ * T18: Eviction gap survives reboot and power loss behind freshly erased sector
+ * ============================================================================ */
+static void test_t18_gap_survives_reboot(void) {
+    CHECK_EQ(mount_fresh_spooler(0x2700u, 1u), 1u, "gap_mount");
+    Packet p;
+    SpoolFlashOps ops = mf_ops();
+    u32 n = 0u;
+    for (; n < 5u; n++) {
+        build_dm_pkt(&g_alice, &g_comp, 1766000000u + n, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"gap", 3u, &p);
+        CHECK(mc_spool_archive_pkt(&g_spool_server, &p, 1766000000u + n, 2u) != 0u, "gap_few");
+    }
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u, 0x2700u, 2u), 1u, "gap_re1");
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq, 0u, "gap_none_before_wrap");
+    while (g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq == 0u && n < 4000u) {
+        build_dm_pkt(&g_alice, &g_comp, 1766000000u + n, MC_TXT_TYPE_PLAIN, 0u, (const u8 *)"gap", 3u, &p);
+        CHECK(mc_spool_archive_pkt(&g_spool_server, &p, 1766000000u + n, 2u) != 0u, "gap_fill");
+        n++;
+    }
+    u32 evicted = g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq;
+    CHECK(evicted != 0u, "gap_evicted");
+    CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u, 0x2700u, 3u), 1u, "gap_re2");
+    CHECK_EQ(g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq, evicted, "gap_kept_after_reboot");
+    /* Power lost after the next sector was erased and before its first record was written */
+    {
+        const SpoolZone *z = &g_spool_server.zones[SPOOL_ZONE_DM];
+        u32 nxt = z->wr_sector + 1u;
+        CHECK(nxt + 1u < z->sector_count, "gap_erase_inside_zone");
+        CHECK_EQ(ops.erase_sector(ops.ctx, z->base_addr + nxt * 4096u), 1u, "gap_erase_next");
+        CHECK_EQ(mc_spool_server_mount(&g_spool_server, &ops, MOCK_FLASH_BASE, MOCK_FLASH_SIZE, 30u, 0x2700u, 4u), 1u, "gap_re3");
+        CHECK(g_spool_server.zones[SPOOL_ZONE_DM].max_evicted_seq > evicted, "gap_seen_behind_erased_sector");
+    }
+    t_pass("T18_gap_survives_reboot");
+}
+
+/* ============================================================================
+ * T19 (M25 + TTL bounds): Limit new public clients, allow returning/ACL, cap TTL
+ * ============================================================================ */
+static void test_t19_public_clients_limited_and_ttl(void) {
+    static NodeState st;
+    CHECK_EQ(mount_fresh_spooler(0x2500u, 1u), 1u, "m25_mount");
+    memset(g_spool_server.acl, 0, sizeof(g_spool_server.acl));
+    g_spool_server.public_mode = 1u;
+    u32 served = 0u, first_ok = 0u;
+    Packet tx, rep, ack;
+    McspReqPage rq;
+    u8 rqp[64], mout[32];
+
+    for (u32 i = 0u; i < 40u; i++) {
+        make_node(&st, (u8)(0x90u + i), MC_ADV_TYPE_CHAT);
+        reset_companion_state();
+        memset(&rq, 0, sizeof(rq));
+        rq.req_tag = 0x25000u + i; rq.op = REQ_TYPE_MCSP_PAGE; rq.ver = 2u;
+        rq.flags = MCSP_FLAG_ZONE_DM; rq.max_items = 4u;
+        rq.sess_id = (u16)(0x2500u + i); rq.page_seq = 1u;
+        u32 rql = mc_mcsp_encode_req(&rq, rqp, sizeof(rqp));
+        st.flags &= (u16)~NODE_FLAG_TX_PENDING;
+        CHECK_EQ(mcep_send_req(&st, g_spooler.pub_key, MCSP_MCEP_SEND_TX_ANON, rqp, rql, mout, sizeof(mout)), 9u, "m25_req");
+        tx = g_comp_tx_pkt;
+        g_spooler.uptime_ms = 9000000u + i * 1000u;
+        u32 ok = mc_repeater_rx_admin_pkt(&g_spooler, &tx, &rep, &ack);
+        served += ok;
+        if (i == 0u) first_ok = ok;
+    }
+    CHECK_EQ(first_ok, 1u, "m25_first_client_served");
+    CHECK_EQ(served, 16u, "m25_sixteen_new_clients_per_window");
+    /* One of the sixteen comes back after its session has ended */
+    memset(g_spool_server.sessions, 0, sizeof(g_spool_server.sessions));
+    {
+        static NodeState again;
+        make_node(&again, 0x93u, MC_ADV_TYPE_CHAT);
+        reset_companion_state();
+        memset(&rq, 0, sizeof(rq));
+        rq.req_tag = 0x26001u; rq.op = REQ_TYPE_MCSP_PAGE; rq.ver = 2u;
+        rq.flags = MCSP_FLAG_ZONE_DM; rq.max_items = 4u;
+        rq.sess_id = 0x2601u; rq.page_seq = 1u;
+        u32 rql = mc_mcsp_encode_req(&rq, rqp, sizeof(rqp));
+        again.flags &= (u16)~NODE_FLAG_TX_PENDING;
+        CHECK_EQ(mcep_send_req(&again, g_spooler.pub_key, MCSP_MCEP_SEND_TX_ANON, rqp, rql, mout, sizeof(mout)), 9u, "m25_again_req");
+        g_spooler.uptime_ms += 1000u;
+        CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &g_comp_tx_pkt, &rep, &ack), 1u, "m25_returning_client_served");
+    }
+    /* After the window the door opens again */
+    g_spooler.uptime_ms = 9000000u + 600000u;
+    CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &tx, &rep, &ack), 1u, "m25_next_window");
+    /* A client in the ACL is never limited */
+    g_spool_server.public_new_cnt = 1000u;
+    g_spool_server.public_new_since_ms = g_spooler.uptime_ms;
+    mc_spool_acl_add(&g_spool_server, g_comp.pub_key);
+    reset_companion_state();
+    memset(&rq, 0, sizeof(rq));
+    rq.req_tag = 0x25FFFu; rq.op = REQ_TYPE_MCSP_PAGE; rq.ver = 2u;
+    rq.flags = MCSP_FLAG_ZONE_DM; rq.max_items = 4u;
+    rq.sess_id = 0x25FFu; rq.page_seq = 1u;
+    {
+        u32 rql = mc_mcsp_encode_req(&rq, rqp, sizeof(rqp));
+        g_comp.flags &= (u16)~NODE_FLAG_TX_PENDING;
+        CHECK_EQ(mcep_send_req(&g_comp, g_spooler.pub_key, MCSP_MCEP_SEND_TX_ANON, rqp, rql, mout, sizeof(mout)), 9u, "m25_acl_req");
+        g_spooler.uptime_ms += 1000u;
+        CHECK_EQ(mc_repeater_rx_admin_pkt(&g_spooler, &g_comp_tx_pkt, &rep, &ack), 1u, "m25_acl_client_served");
+    }
+    /* TTL bounds (1-720 hours) */
+    {
+        u8 resp[64];
+        u32 n = mc_cli_ext(&g_spooler, (const u8 *)"spooler ttl 0", 13u, resp, sizeof(resp));
+        CHECK(n > 3u && memcmp(resp, "ERR", 3u) == 0, "ttl_zero_rejected");
+        n = mc_cli_ext(&g_spooler, (const u8 *)"spooler ttl 9999999", 19u, resp, sizeof(resp));
+        CHECK(n > 3u && memcmp(resp, "ERR", 3u) == 0, "ttl_overflow_rejected");
+        n = mc_cli_ext(&g_spooler, (const u8 *)"spooler ttl 720", 15u, resp, sizeof(resp));
+        CHECK(n >= 2u && memcmp(resp, "OK", 2u) == 0, "ttl_720_accepted");
+    }
+    t_pass("T19_public_clients_limited_and_ttl");
+}
+
 int test_main(void) {
     t_puts("=== MCSP v2.3 Spooler + MCEP 0x0B Proxy Suite ===\n");
     make_node(&g_alice,   0x11u, MC_ADV_TYPE_CHAT);
@@ -1240,6 +1446,11 @@ int test_main(void) {
     test_t12_reverse_index_max_age_and_timestamps();
     test_t13_fetch_list_security_and_frag();
     test_t14_companion_mcep_proxy_e2e();
+    test_t15_presync_records_do_not_hide_newer_ones();
+    test_t16_replay_does_not_fill_archive();
+    test_t17_write_after_torn_record();
+    test_t18_gap_survives_reboot();
+    test_t19_public_clients_limited_and_ttl();
 
     t_puts("=== ALL MCSP v2.3 SPOOLER + MCEP 0x0B TESTS PASSED ===\n");
     return 0;
