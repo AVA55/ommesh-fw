@@ -144,7 +144,7 @@ void test_rs291_prefs(void) {
     REQ(g_cli_prefs.agc_reset_s == 12 && g_cli_prefs.int_thresh == 99 && g_cli_prefs.multi_acks == 1);
     REQ(g_cli_prefs.gps_interval_h == 1 && node.adc_mult_x1000 == 4900);
     REQ(!memcmp(g_rptr_wifi_ssid, "Lab\\mesh", 9));
-    REQ(node.neighbor_count == 26u && g_rptr_admin_cnt == 16u);
+    REQ(node.neighbor_count == 0u && g_rptr_admin_cnt == 16u);
     REQ(g_rptr_admin_acl[0].last_ts == 42u);
     REQ(mc_repeater_save_acl(&flash, 0x1000u, scratch) == 1u);
     REQ(mc_storage_load_pair_safe(&flash, 0x5000u, 0x6000u, scratch, sizeof(scratch)) == 16*140+2);

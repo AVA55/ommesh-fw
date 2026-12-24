@@ -562,10 +562,10 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
         }
     }
 
-    /* 4. Blob::Acl (+0x4000 / +0x5000): 136B records -> neighbors & ACL */
+    /* 4. Blob::Acl (+0x4000 / +0x5000): 136B records -> Admin ACL only
+     * (never populate node->neighbors[] — ACL entries are clients, not heard 0-hop repeaters). */
     i32 acl_len = mc_storage_load_pair_safe(fl, data_base + 0x4000u, data_base + 0x5000u, scratch_4k, 4080u);
     if (acl_len >= 136) {
-        u32 nbr_cnt = 0u;
         u32 recs = mc_udiv32((u32)acl_len, 136u);
         u32 tail = recs * 136u;
         const u8 *stamps = NULL;
@@ -573,20 +573,14 @@ u32 mc_repeater_load_mcrs_flash(NodeState *node, const FlashOps *fl, u32 data_ba
             scratch_4k[tail] == 'T' && scratch_4k[tail + 1u] == 'S') {
             stamps = scratch_4k + tail + 2u;
         }
-        for (u32 off = 0u; off + 136u <= (u32)acl_len && nbr_cnt < NEIGHBOR_MAX; off += 136u) {
-            const u8 *rec = &scratch_4k[off];
+        u32 (*acl_add)(const u8 *, u8) = (u32 (*)(const u8 *, u8))mc_weak_ptr(mc_acl_add);
+        for (u32 i = 0u; i < recs; i++) {
+            const u8 *rec = &scratch_4k[i * 136u];
             u8 perm = rec[32];
             if (perm == 0u) continue;
-            Neighbor *nb = &node->neighbors[nbr_cnt];
-            memset(nb, 0, sizeof(*nb));
-            memcpy(nb->pub_key, rec, 32u);
-            nb->flags = perm;
-            mc_repeater_acl_upsert(nb->pub_key, perm, stamps ? mc_rd_le32(stamps + 4u * mc_udiv32(off, 136u)) : 0u);
-            u32 (*acl_add)(const u8 *, u8) = (u32 (*)(const u8 *, u8))mc_weak_ptr(mc_acl_add);
-            if (acl_add) acl_add(nb->pub_key, perm);
-            nbr_cnt++;
+            mc_repeater_acl_upsert(rec, perm, stamps ? mc_rd_le32(stamps + 4u * i) : 0u);
+            if (acl_add) acl_add(rec, perm);
         }
-        node->neighbor_count = nbr_cnt;
     }
 
     /* 5. Blob::Regions (+0xA000 / +0xB000): meshcore-rs text RegionMap */

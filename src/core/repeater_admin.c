@@ -666,7 +666,8 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
                 memcpy(&reply[rlen], nb->pub_key, prefix_len);
                 rlen += prefix_len;
             }
-            mc_wr_le32(&reply[rlen], node->rtc_sec - nb->last_seen);
+            u32 age = (node->rtc_sec >= nb->last_seen) ? (node->rtc_sec - nb->last_seen) : 0u;
+            mc_wr_le32(&reply[rlen], age);
             rlen += 4u;
             reply[rlen++] = (u8)nb->snr;
             results++;

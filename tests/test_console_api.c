@@ -868,8 +868,15 @@ static void test_sec06_neighbors(void) {
     n = rptr_cmd("neighbors");
     expect_eq("rptr: neighbors empty -> -none-", t_resp, n, "-none-");
 
-    /* Seed 1 neighbor: pubkey starts with AA BB CC DD, heard 10s ago, snr=24 */
+    /* Seed 1 zeroed last_seen==0 stub -> MUST be skipped (returns -none-) */
     u8 *nb = t_node_r + NODE_OFF_NEIGHBORS;
+    memset(nb, 0, NEIGHBOR_STRIDE);
+    nb[0] = 0x81; nb[1] = 0x92; nb[39] = PERM_ACL_ADMIN;
+    wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, 1u);
+    n = rptr_cmd("neighbors");
+    expect_eq("rptr: neighbors skips last_seen==0 stub -> -none-", t_resp, n, "-none-");
+
+    /* Seed 1 neighbor: pubkey starts with AA BB CC DD, heard 10s ago, snr=24 */
     memset(nb, 0, NEIGHBOR_STRIDE);
     nb[0] = 0xAA; nb[1] = 0xBB; nb[2] = 0xCC; nb[3] = 0xDD;
     wr_le32(nb + 32u, rd_le32(t_node_r + NODE_OFF_RTC_SEC) - 10u);
@@ -2693,19 +2700,23 @@ static void test_sec19_issues_regression(void) {
     expect_cond("#2: 0-hop chat advert excluded from neighbors",
                 rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 0u, "cnt==0");
 
-    /* 0-hop REPEATER advert from B MUST enter C's direct neighbors */
+    /* 0-hop REPEATER advert from B MUST enter C's direct neighbors + cache its UTF-8 name */
     u8 seed_b[32]; memset(seed_b, 0xB2, 32u);
     mc_ed25519_from_seed(seed_b, t_node_aux + NODE_OFF_PRV_KEY, t_node_aux + NODE_OFF_PUB_KEY);
     t_node_aux[NODE_OFF_ROLE] = MC_ADV_TYPE_REPEATER;
     wr_le32(t_node_aux + NODE_OFF_RTC_SEC, 1760000102u);
+    memcpy(t_node_aux + NODE_OFF_NAME, "\xD0\x9C\xD0\xB0\xD1\x8F\xD0\xBA-\xD0\xAE\xD0\xB3", 14u); /* Маяк-Юг */
     mc_advert_build_packet(t_node_aux, pkt);
     pkt[PKT_OFF_PATH_LEN] = 0u;
     pkt[PKT_OFF_SNR] = 16;
     mc_mesh_route_rx(t_node_r, pkt);
-    expect_cond("#2: 0-hop repeater advert added",
+    extern const char *mc_mesh_get_neighbor_name(const u8 *pub32);
+    const char *cached_nm = mc_mesh_get_neighbor_name(t_node_aux + NODE_OFF_PUB_KEY);
+    expect_cond("#2: 0-hop repeater advert added with cached UTF-8 name",
                 rd_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT) == 1u &&
-                memcmp(t_node_r + NODE_OFF_NEIGHBORS, t_node_aux + NODE_OFF_PUB_KEY, 32u) == 0,
-                "B added");
+                memcmp(t_node_r + NODE_OFF_NEIGHBORS, t_node_aux + NODE_OFF_PUB_KEY, 32u) == 0 &&
+                cached_nm != 0 && memcmp(cached_nm, "\xD0\x9C\xD0\xB0\xD1\x8F\xD0\xBA-\xD0\xAE\xD0\xB3", 14u) == 0,
+                "B added + name");
 
     /* Issue #67: 50-neighbor table — 50th fills free slot 49, 51st evicts oldest (slot 5) */
     wr_le32(t_node_r + NODE_OFF_NEIGHBOR_COUNT, NEIGHBOR_MAX - 1u);

@@ -6,6 +6,7 @@
 #include "mc_ui.h"
 
 __attribute__((weak)) extern u32 mc_fwpull_is_ready(void);
+__attribute__((weak)) extern const char *mc_mesh_get_neighbor_name(const u8 *pub32);
 
 /* ============================================================================
  * 1. Clipped Pixel, Span & Rounded Geometry Primitives
@@ -278,9 +279,10 @@ void ui_cv_center_col(CvCtx *ctx, i32 cx, i32 y, const char *s, u32 col) {
 }
 
 void ui_cv_kv_row(CvCtx *ctx, i32 x0, i32 x1, i32 y, const char *lbl, const char *val) {
+    u32 sc = ctx->scale ? ctx->scale : 1u;
     ui_cv_right_col(ctx, x1, y, val, ctx->fg);
-    u32 vw = ui_cv_utf8_width(val, ctx->scale ? ctx->scale : 1u);
-    i32 lim = x1 - (i32)vw - 4;
+    u32 vw = ui_cv_utf8_width(val, sc);
+    i32 lim = x1 - (i32)vw - ((sc >= 2u) ? 6 : 4);
     if (lim < x0) lim = x0;
     u16 saved = ctx->xmax;
     ctx->xmax = (u16)lim;
@@ -732,10 +734,40 @@ u32 ui_get_msg(u32 age_idx, const char **out_from, const char **out_text, u32 *o
 #endif
 }
 
-void ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, u32 wide) {
-    const u8 *nbr = (const u8 *)&node->neighbors[idx];
-    const char *name = NULL;
+u32 ui_collect_neighbors(const NodeState *node, u8 *out_idx, u32 max_out) {
+    if (!node) return 0u;
+    u32 cnt = node->neighbor_count;
+    if (cnt > NEIGHBOR_MAX) cnt = NEIGHBOR_MAX;
+    u8 idx[NEIGHBOR_MAX];
+    u32 n_valid = 0u;
+    for (u32 i = 0u; i < cnt; i++) {
+        if (node->neighbors[i].last_seen != 0u) {
+            idx[n_valid++] = (u8)i;
+        }
+    }
+    /* Sort descending by last_seen (most recent first), tie-break by highest signed SNR */
+    for (u32 i = 1u; i < n_valid; i++) {
+        u8 key = idx[i];
+        u32 key_ts = node->neighbors[key].last_seen;
+        i8  key_snr = node->neighbors[key].snr;
+        u32 j = i;
+        while (j > 0u) {
+            const Neighbor *prev = &node->neighbors[idx[j - 1u]];
+            if (prev->last_seen > key_ts) break;
+            if (prev->last_seen == key_ts && prev->snr >= key_snr) break;
+            idx[j] = idx[j - 1u];
+            j--;
+        }
+        idx[j] = key;
+    }
+    u32 copy_n = (n_valid < max_out) ? n_valid : max_out;
+    if (out_idx) {
+        for (u32 i = 0u; i < copy_n; i++) out_idx[i] = idx[i];
+    }
+    return n_valid;
+}
 
+static const char *ui_resolve_nbr_name(const u8 *nbr) {
 #if !defined(ROLE_REPEATER)
     u32 *ccnt_p = (u32 *)mc_weak_ptr((void *)&g_comp_contact_cnt);
     u8  *carr   = (u8 *)mc_weak_ptr((void *)g_comp_contacts);
@@ -745,13 +777,43 @@ void ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, 
         for (u32 i = 0; i < cnt; i++) {
             const u8 *c = carr + i * COMP_CONT_STRIDE_UI;
             if (memcmp(c, nbr, 8) == 0 && c[32] != 0) {
-                name = (const char *)(c + 32);
-                break;
+                return (const char *)(c + 32);
             }
         }
     }
 #endif
-    if (!name && nbr[40] != 0) name = (const char *)(nbr + 40);
+    const char *(*gn)(const u8 *) =
+        (const char *(*)(const u8 *))mc_weak_ptr((void *)mc_mesh_get_neighbor_name);
+    if (gn) {
+        const char *cached = gn(nbr);
+        if (cached && cached[0] != '\0') return cached;
+    }
+    if (nbr[40] != 0) return (const char *)(nbr + 40);
+    return NULL;
+}
+
+static char *ui_fmt_nbr_age_short(char *p, const NodeState *node, u32 last_seen) {
+    if (!node || last_seen == 0u || node->rtc_sec < last_seen) return p;
+    if (node->rtc_sec >= 1735689600u && last_seen < 1735689600u) return p;
+    u32 diff = node->rtc_sec - last_seen;
+    if (diff >= 86400u * 99u) return p;
+    *p++ = ' ';
+    if (diff < 60u) return ui_fmt_cstr(p, "<1\xD0\xBC"); /* <1м */
+    if (diff < 3600u) {
+        p = ui_fmt_u32(p, mc_udiv32(diff, 60u));
+        return ui_fmt_cstr(p, "\xD0\xBC"); /* м */
+    }
+    if (diff < 86400u) {
+        p = ui_fmt_u32(p, mc_udiv32(diff, 3600u));
+        return ui_fmt_cstr(p, "\xD1\x87"); /* ч */
+    }
+    p = ui_fmt_u32(p, mc_udiv32(diff, 86400u));
+    return ui_fmt_cstr(p, "\xD0\xB4"); /* д */
+}
+
+void ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, u32 wide) {
+    const u8 *nbr = (const u8 *)&node->neighbors[idx];
+    const char *name = ui_resolve_nbr_name(nbr);
 
     if (name) {
         char *end = ui_fmt_utf8_trunc(buf_l, name, wide ? 18u : 14u);
@@ -773,6 +835,39 @@ void ui_fmt_nbr_entry(const NodeState *node, u32 idx, char *buf_l, char *buf_r, 
     ui_fmt_cstr(pr, " \xD0\xB4\xD0\x91"); /*  дБ */
 }
 
+void ui_fmt_nbr_entry_paper(const NodeState *node, u32 idx, u32 is_comp, char *buf_l, char *buf_r) {
+    const Neighbor *nb = &node->neighbors[idx];
+    const u8 *nbr = (const u8 *)nb;
+    const char *name = ui_resolve_nbr_name(nbr);
+
+    if (name) {
+        ui_fmt_utf8_trunc(buf_l, name, 24u);
+    } else {
+        char *p = ui_fmt_cstr(buf_l, "#");
+        ui_fmt_hex(p, nbr, 2);
+    }
+
+    char *pr = buf_r;
+    if (is_comp && nb->hops != 0u) {
+        pr = ui_fmt_u32(pr, nb->hops);
+        pr = ui_fmt_cstr(pr, "\xD1\x85 ");
+    }
+    pr = ui_fmt_snr_q4(pr, nb->snr);
+    pr = ui_fmt_cstr(pr, " \xD0\xB4\xD0\x91"); /*  дБ */
+    ui_fmt_nbr_age_short(pr, node, nb->last_seen);
+}
+
+char *ui_fmt_nbr_count_ru(char *p, u32 n) {
+    p = ui_fmt_u32(p, n);
+    u32 m100 = 0u, m10 = 0u;
+    mc_udivmod32(n, 100u, &m100);
+    mc_udivmod32(n, 10u, &m10);
+    if (m100 >= 11u && m100 <= 14u) return ui_fmt_cstr(p, " \xD1\x81\xD0\xBE\xD1\x81\xD0\xB5\xD0\xB4\xD0\xB5\xD0\xB9"); /*  соседей */
+    if (m10 == 1u)                  return ui_fmt_cstr(p, " \xD1\x81\xD0\xBE\xD1\x81\xD0\xB5\xD0\xB4"); /*  сосед */
+    if (m10 >= 2u && m10 <= 4u)     return ui_fmt_cstr(p, " \xD1\x81\xD0\xBE\xD1\x81\xD0\xB5\xD0\xB4\xD0\xB0"); /*  соседа */
+    return ui_fmt_cstr(p, " \xD1\x81\xD0\xBE\xD1\x81\xD0\xB5\xD0\xB4\xD0\xB5\xD0\xB9"); /*  соседей */
+}
+
 char *ui_fmt_noise(char *p, u32 with_unit) {
     p = ui_fmt_cstr(p, "\xD0\xA8\xD1\x83\xD0\xBC "); /* Шум  */
     const i16 *np = (const i16 *)mc_weak_ptr((void *)&g_ui_noise_dbm);
@@ -786,9 +881,12 @@ char *ui_fmt_noise(char *p, u32 with_unit) {
 char *ui_fmt_rssi_lbl(char *p, const NodeState *node, u32 wide) {
     const i16 *rp = (const i16 *)mc_weak_ptr((void *)&g_ui_last_rssi);
     i32 rssi = rp ? (i32)(*rp) : 0;
-    if (rssi == 0 && node->neighbor_count > 0) {
-        i32 ra = (i32)(i8)((const u8 *)&node->neighbors[0])[37];
-        if (ra != 0) rssi = ra;
+    if (rssi == 0 && node && node->neighbor_count > 0u) {
+        u8 top_idx = 0u;
+        if (ui_collect_neighbors(node, &top_idx, 1u) > 0u) {
+            i32 ra = (i32)node->neighbors[top_idx].rssi;
+            if (ra != 0) rssi = ra;
+        }
     }
     if (rssi == 0) return ui_fmt_cstr(p, "RX / TX");
     p = ui_fmt_cstr(p, wide ? "RSSI " : "RSSI");
@@ -1096,6 +1194,9 @@ void ui_cv_icon_env(CvCtx *ctx, i32 x, i32 y, i32 w, i32 h, u32 filled) {
     } else {
         flap_col = ctx->fg;
         ui_cv_stroke_round(ctx, x, y, w, h, flap_col);
+        if (ctx->mode == 4u && w >= 12 && h >= 12) {
+            ui_cv_stroke_round(ctx, x + 1, y + 1, w - 2, h - 2, flap_col);
+        }
     }
 
     i32 hh = h >> 1;
@@ -1130,6 +1231,10 @@ void ui_cv_icon_beacon(CvCtx *ctx, i32 x, i32 y, i32 r, u32 flood) {
             i32 dx = (sq > 0) ? (i32)ui_isqrt((u32)sq) : 0;
             ui_cv_pset(ctx, x - dx, y + dy, ctx->fg);
             ui_cv_pset(ctx, x + dx, y + dy, ctx->fg);
+            if (ctx->mode == 4u && dx > 1) {
+                ui_cv_pset(ctx, x - dx + 1, y + dy, ctx->fg);
+                ui_cv_pset(ctx, x + dx - 1, y + dy, ctx->fg);
+            }
         }
     }
 }
@@ -1144,20 +1249,31 @@ void ui_cv_sat(CvCtx *ctx, i32 x, i32 y, i32 sz) {
         i32 o = (i32)ui_isqrt((u32)(r1 * r1 - i * i));
         ui_cv_pset(ctx, x + 2 + i, y + sz - 3 - o, ctx->fg);
         ui_cv_pset(ctx, x + 2 + o, y + sz - 3 - i, ctx->fg);
+        if (ctx->mode == 4u) {
+            ui_cv_pset(ctx, x + 2 + i, y + sz - 4 - o, ctx->fg);
+            ui_cv_pset(ctx, x + 3 + o, y + sz - 3 - i, ctx->fg);
+        }
     }
     i32 r2 = sz - 3;
     for (i32 i = 0; i <= r2; i++) {
         i32 o = (i32)ui_isqrt((u32)(r2 * r2 - i * i));
         ui_cv_pset(ctx, x + 2 + i, y + sz - 3 - o, ctx->fg);
         ui_cv_pset(ctx, x + 2 + o, y + sz - 3 - i, ctx->fg);
+        if (ctx->mode == 4u) {
+            ui_cv_pset(ctx, x + 2 + i, y + sz - 4 - o, ctx->fg);
+            ui_cv_pset(ctx, x + 3 + o, y + sz - 3 - i, ctx->fg);
+        }
     }
 }
 
 void ui_cv_hold_pill(CvCtx *ctx, i32 x, i32 y, i32 h, const char *label) {
     u32 sc = ctx->scale ? ctx->scale : 1u;
     i32 tw = (i32)ui_cv_utf8_width(label, sc);
-    i32 pad = (i32)(5u * sc);
-    i32 pw = pad + h + tw + pad;
+    i32 pad = (sc >= 2u) ? 6 : (i32)(5u * sc);
+    i32 ring = (sc >= 2u) ? (h - 6) : (h - 4);
+    if (ring < 5) ring = 5;
+    i32 gap = (sc >= 2u) ? (ring + 6) : h;
+    i32 pw = pad + gap + tw + ((sc >= 2u) ? 8 : pad);
     if (pw > (i32)ctx->w - x) pw = (i32)ctx->w - x;
 
     u32 bg = ctx->fg, fg = ctx->bg;
@@ -1167,26 +1283,34 @@ void ui_cv_hold_pill(CvCtx *ctx, i32 x, i32 y, i32 h, const char *label) {
     }
     ui_cv_round_fill(ctx, x, y, pw, h, bg);
 
-    i32 ring = h - 4;
-    if (ring < 5) ring = 5;
-    ui_cv_stroke_round(ctx, x + pad, y + ((h - ring) >> 1), ring, ring, fg);
+    i32 rx = x + pad;
+    i32 ry = y + ((h - ring) >> 1);
+    ui_cv_stroke_round(ctx, rx, ry, ring, ring, fg);
+    if (sc >= 2u && ring >= 10) {
+        ui_cv_stroke_round(ctx, rx + 1, ry + 1, ring - 2, ring - 2, fg);
+    }
 
-    i32 dot = (h < 16) ? 1 : 3;
-    ui_cv_fill_rect(ctx, x + pad + ((ring - dot) >> 1), y + ((h - dot) >> 1), dot, dot, fg);
+    i32 dot = (sc >= 2u) ? 4 : ((h < 16) ? 1 : 3);
+    ui_cv_fill_rect(ctx, rx + ((ring - dot) >> 1), y + ((h - dot) >> 1), dot, dot, fg);
 
     i32 ty = y + ((h - (i32)(7u * sc)) >> 1);
-    ui_cv_text_col(ctx, x + pad + h, ty, label, fg);
+    ui_cv_text_col(ctx, x + pad + gap, ty, label, fg);
 }
 
 void ui_cv_progress(CvCtx *ctx, i32 x, i32 y, i32 w, i32 h, u32 done, u32 total) {
     ui_cv_stroke_round(ctx, x, y, w, h, ctx->fg);
+    i32 inset = 3;
+    if (ctx->mode == 4u && w >= 12 && h >= 10) {
+        ui_cv_stroke_round(ctx, x + 1, y + 1, w - 2, h - 2, ctx->fg);
+        inset = 4;
+    }
     if (total == 0) return;
     if (done > total) done = total;
-    i32 inner_w = w - 6;
+    i32 inner_w = w - inset * 2;
     if (inner_w <= 1) return;
     u32 fill_w = (u32)mc_u64_div(mc_u64_mul((u64)done, (u64)inner_w), (u64)total);
     if (fill_w == 0) return;
-    i32 inner_h = h - 6;
+    i32 inner_h = h - inset * 2;
     if (inner_h < 2) inner_h = 2;
-    ui_cv_fill_rect(ctx, x + 3, y + 3, (i32)fill_w, inner_h, ctx->acc);
+    ui_cv_fill_rect(ctx, x + inset, y + inset, (i32)fill_w, inner_h, ctx->acc);
 }

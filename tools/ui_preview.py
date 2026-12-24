@@ -147,9 +147,10 @@ def _put_cstr(buf: bytearray, off: int, max_len: int, text: str) -> None:
     buf[off : off + len(enc)] = enc
 
 
-def _put_neighbor(buf: bytearray, idx: int, pub_prefix: bytes, snr_q4: int, rssi: int = -74) -> None:
+def _put_neighbor(buf: bytearray, idx: int, pub_prefix: bytes, snr_q4: int, rssi: int = -74, last_seen: int = 1797078780) -> None:
     base = RAM_OFF_NODE + 228 + idx * 48
     buf[base : base + len(pub_prefix)] = pub_prefix
+    struct.pack_into("<I", buf, base + 32, last_seen)
     struct.pack_into("<bb", buf, base + 36, snr_q4, rssi)
 
 
@@ -185,9 +186,9 @@ def build_scenarios() -> list[bytes]:
         p0 = bytes([0x3F, 0xA2, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60])
         p1 = bytes([0xB8, 0x19, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66])
         p2 = bytes([0x07, 0xD4, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
-        _put_neighbor(b, 0, p0, 33, -68)   # +8.2 дБ
-        _put_neighbor(b, 1, p1, -11, -95)  # -2.7 дБ
-        _put_neighbor(b, 2, p2, 18, -79)   # +4.5 дБ
+        _put_neighbor(b, 0, p0, 33, -68, rtc_now - 60)    # +8.2 дБ, 1м
+        _put_neighbor(b, 1, p1, -11, -95, rtc_now - 840)  # -2.7 дБ, 14м
+        _put_neighbor(b, 2, p2, 18, -79, rtc_now - 7200)  # +4.5 дБ, 2ч
 
         struct.pack_into("<I", b, RAM_OFF_CONTACT_CNT, 3)
         _put_contact(b, 0, p0, "Борис")
@@ -213,8 +214,8 @@ def build_scenarios() -> list[bytes]:
 
         p3 = bytes([0x91, 0x4C, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
         p4 = bytes([0xE2, 0x58, 0x09, 0x08, 0x07, 0x06, 0x05, 0x04])
-        _put_neighbor(b, 3, p3, 24, -76)
-        _put_neighbor(b, 4, p4, -6, -91)
+        _put_neighbor(b, 3, p3, 24, -76, rtc_now - 300)
+        _put_neighbor(b, 4, p4, -6, -91, rtc_now - 1800)
         struct.pack_into("<I", b, RAM_OFF_CONTACT_CNT, 5)
         _put_contact(b, 3, p3, "Север-RPT")
         _put_contact(b, 4, p4, "Иртыш")

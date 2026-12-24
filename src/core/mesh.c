@@ -79,6 +79,71 @@ void mc_stats_note_fwd_done(NodeState *node) {
     }
 }
 
+#define NBR_NAME_CACHE_CAP 32u
+typedef struct {
+    u8   pub6[6];
+    char name[20];
+} NbrNameEntry;
+
+static NbrNameEntry g_nbr_names[NBR_NAME_CACHE_CAP];
+static u32          g_nbr_name_next;
+
+static u32 nbr_utf8_copy(char *dst, u32 cap, const u8 *src, u32 len) {
+    u32 off = 0u;
+    if (cap == 0u) return 0u;
+    u32 max_b = cap - 1u;
+    while (off < len && src[off] != 0u) {
+        u8 b0 = src[off];
+        u32 seq = (b0 < 0x80u) ? 1u : (b0 < 0xC2u) ? 0u : (b0 <= 0xDFu) ? 2u : (b0 <= 0xEFu) ? 3u : (b0 <= 0xF4u) ? 4u : 0u;
+        if (seq == 0u || off + seq > len || off + seq > max_b) break;
+        bool ok = true;
+        for (u32 k = 1u; k < seq; k++) {
+            if ((src[off + k] & 0xC0u) != 0x80u) { ok = false; break; }
+        }
+        if (!ok) break;
+        for (u32 k = 0u; k < seq; k++) dst[off + k] = (char)src[off + k];
+        off += seq;
+    }
+    dst[off] = '\0';
+    return off;
+}
+
+void mc_mesh_set_neighbor_name(const u8 *pub32, const u8 *name, u32 name_len) {
+    if (!pub32 || !name || name_len == 0u || name[0] == 0u) return;
+    NbrNameEntry *slot = NULL;
+    for (u32 i = 0u; i < NBR_NAME_CACHE_CAP; i++) {
+        if (g_nbr_names[i].name[0] != '\0' && memcmp(g_nbr_names[i].pub6, pub32, 6u) == 0) {
+            slot = &g_nbr_names[i];
+            break;
+        }
+    }
+    if (!slot) {
+        for (u32 i = 0u; i < NBR_NAME_CACHE_CAP; i++) {
+            if (g_nbr_names[i].name[0] == '\0') {
+                slot = &g_nbr_names[i];
+                break;
+            }
+        }
+    }
+    if (!slot) {
+        slot = &g_nbr_names[g_nbr_name_next & (NBR_NAME_CACHE_CAP - 1u)];
+        g_nbr_name_next++;
+    }
+    if (nbr_utf8_copy(slot->name, sizeof(slot->name), name, name_len) > 0u) {
+        memcpy(slot->pub6, pub32, 6u);
+    }
+}
+
+const char *mc_mesh_get_neighbor_name(const u8 *pub32) {
+    if (!pub32) return NULL;
+    for (u32 i = 0u; i < NBR_NAME_CACHE_CAP; i++) {
+        if (g_nbr_names[i].name[0] != '\0' && memcmp(g_nbr_names[i].pub6, pub32, 6u) == 0) {
+            return g_nbr_names[i].name;
+        }
+    }
+    return NULL;
+}
+
 void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, u8 flags) {
     if (!node || !pub32) return;
     if (memcmp(pub32, node->pub_key, MC_PUB_KEY_SIZE) == 0) return;
@@ -112,10 +177,11 @@ void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, 
             }
             slot = &node->neighbors[oldest_idx];
         }
+        memset(slot, 0, sizeof(*slot));
         memcpy(slot->pub_key, pub32, MC_PUB_KEY_SIZE);
     }
 
-    slot->last_seen = node->rtc_sec;
+    slot->last_seen = node->rtc_sec ? node->rtc_sec : 1u;
     slot->snr       = snr;
     slot->rssi      = rssi;
     slot->hops      = 0u;
@@ -129,6 +195,28 @@ static void update_neighbor(NodeState *node, const Packet *pkt) {
     u8 adv_flags = pkt->payload[100];
     if ((adv_flags & 0x0Fu) != MC_ADV_TYPE_REPEATER) return;
     mc_mesh_upsert_neighbor(node, &pkt->payload[0], pkt->snr, pkt->rssi, adv_flags);
+    if ((adv_flags & MC_ADV_NAME_MASK) != 0u) {
+        u32 noff = 101u;
+        if (adv_flags & MC_ADV_LATLON_MASK) noff += 8u;
+        if (adv_flags & MC_ADV_FEAT1_MASK)  noff += 2u;
+        if (adv_flags & MC_ADV_FEAT2_MASK)  noff += 2u;
+        if (noff < (u32)pkt->payload_len) {
+            u32 nlen = (u32)pkt->payload_len - noff;
+            const u8 *nptr = &pkt->payload[noff];
+            mc_mesh_set_neighbor_name(&pkt->payload[0], nptr, nlen);
+            /* Mirror short names (<=7 UTF-8 bytes) inline in Neighbor.reserved[8] */
+            u32 cnt = node->neighbor_count;
+            if (cnt > NEIGHBOR_MAX) cnt = NEIGHBOR_MAX;
+            for (u32 i = 0u; i < cnt; i++) {
+                if (memcmp(node->neighbors[i].pub_key, &pkt->payload[0], MC_PUB_KEY_SIZE) == 0) {
+                    if (nlen <= 7u) {
+                        nbr_utf8_copy((char *)node->neighbors[i].reserved, sizeof(node->neighbors[i].reserved), nptr, nlen);
+                    }
+                    break;
+                }
+            }
+        }
+    }
 }
 
 void mc_mesh_dedup_hash(const Packet *pkt, u8 *hash8) {

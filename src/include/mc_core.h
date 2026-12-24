@@ -245,6 +245,8 @@ i16  mc_stats_get_noise_floor(void);
 static inline i16 mc_stats_measured_noise_floor(void) { return g_node_stats.noise_floor; }
 
 void mc_mesh_upsert_neighbor(NodeState *node, const u8 *pub32, i8 snr, i8 rssi, u8 flags);
+void mc_mesh_set_neighbor_name(const u8 *pub32, const u8 *name, u32 name_len);
+const char *mc_mesh_get_neighbor_name(const u8 *pub32);
 void mc_mesh_dedup_hash(const Packet *pkt, u8 *hash8);
 u32  mc_ack_dedup_check_add(const NodeState *node, const Packet *pkt);
 void mc_ack_dedup_remove(const NodeState *node, const Packet *pkt);

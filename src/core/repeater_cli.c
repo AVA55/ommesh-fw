@@ -61,7 +61,9 @@ static u32 fmt_neighbors(const NodeState *node, u8 *resp, u32 cap) {
     u8 idx[NEIGHBOR_MAX];
     u32 n_valid = 0u;
     for (u32 i = 0u; i < cnt; i++) {
-        idx[n_valid++] = (u8)i;
+        if (node->neighbors[i].last_seen != 0u) {
+            idx[n_valid++] = (u8)i;
+        }
     }
     /* Insertion sort descending by last_seen (most recent first) */
     for (u32 i = 1u; i < n_valid; i++) {
@@ -84,9 +86,10 @@ static u32 fmt_neighbors(const NodeState *node, u8 *resp, u32 cap) {
         if (pos >= 134u) break;
         if (i > 0u) mc_buf_putc(resp, cap, &pos, '\n');
         const Neighbor *nb = &node->neighbors[idx[i]];
+        u32 age = (now >= nb->last_seen) ? (now - nb->last_seen) : 0u;
         mc_buf_put_hex(resp, cap, &pos, nb->pub_key, 4u);
         mc_buf_putc(resp, cap, &pos, ':');
-        mc_buf_put_u32(resp, cap, &pos, now - nb->last_seen);
+        mc_buf_put_u32(resp, cap, &pos, age);
         mc_buf_putc(resp, cap, &pos, ':');
         mc_buf_put_i32(resp, cap, &pos, (i32)nb->snr);
     }

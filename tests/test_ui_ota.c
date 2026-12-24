@@ -810,6 +810,82 @@ int test_main(void) {
         t_pass("ui_rptr_spooler_tab_and_comp_catchup_overlay");
     }
 
+    /* 13. Neighbors screen: filter last_seen==0 stubs, sort newest-first, Paper 250x122 >5 overflow */
+    {
+        reset_all();
+        ui_set_mode(t_ui, 1); /* MANUAL lit */
+        ui_set_role(t_ui, t_node, MC_ADV_TYPE_REPEATER);
+        ui_set_page(t_ui, 1); /* Соседи */
+        wr_le32(t_node + NODE_OFF_RTC_SEC, 1797078840u);
+        wr_le16(t_node + NODE_OFF_BATT_MV, 4330u);
+
+        /* Baseline empty Соседи on OLED + Paper 250x122 */
+        CHECK(ui_call_render(t_ui, t_node, 3000, t_fb1) != 0u, "nbr_empty_oled");
+        u32 h_empty_oled = t_fnv1a(t_fb1, 1024);
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, 4u) != 0u, "nbr_empty_paper");
+        u32 h_empty_paper = t_fnv1a(t_surf, 3904);
+
+        /* Three zeroed last_seen==0 stubs in slots 0..2 MUST render identically to empty */
+        u8 *nb = t_node + NODE_OFF_NEIGHBORS;
+        for (u32 i = 0u; i < 3u; i++) {
+            u8 *e = nb + i * NEIGHBOR_STRIDE;
+            memset(e, 0, NEIGHBOR_STRIDE);
+            e[0] = (u8)(0x81u + i);
+            e[1] = (u8)(0x92u + i);
+            e[39] = 3u; /* PERM_ACL_ADMIN */
+        }
+        wr_le32(t_node + NODE_OFF_NEIGHBOR_COUNT, 3u);
+        CHECK(ui_call_render(t_ui, t_node, 3000, t_fb2) != 0u, "nbr_stubs_oled");
+        CHECK_EQ(t_fnv1a(t_fb2, 1024), h_empty_oled, "nbr_stubs_ignored_oled");
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, 4u) != 0u, "nbr_stubs_paper");
+        CHECK_EQ(t_fnv1a(t_surf, 3904), h_empty_paper, "nbr_stubs_ignored_paper");
+
+        /* Real neighbors appended at slots 3..4 MUST appear even behind 3 stubs & sort newest-first */
+        u8 *e3 = nb + 3u * NEIGHBOR_STRIDE;
+        memset(e3, 0, NEIGHBOR_STRIDE);
+        e3[0] = 0xAAu; e3[1] = 0x11u;
+        wr_le32(e3 + 32u, 1797078500u); /* older */
+        e3[36] = (u8)(i8)(-12);
+        e3[37] = (u8)(i8)(-95);
+        memcpy(e3 + 40u, "OldRPT", 7u);
+
+        u8 *e4 = nb + 4u * NEIGHBOR_STRIDE;
+        memset(e4, 0, NEIGHBOR_STRIDE);
+        e4[0] = 0xBBu; e4[1] = 0x22u;
+        wr_le32(e4 + 32u, 1797078800u); /* newer */
+        e4[36] = 32;
+        e4[37] = (u8)(i8)(-72);
+        memcpy(e4 + 40u, "NewRPT", 7u);
+        wr_le32(t_node + NODE_OFF_NEIGHBOR_COUNT, 5u);
+
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, 4u) != 0u, "nbr_real_paper");
+        u32 h_two_paper = t_fnv1a(t_surf, 3904);
+        CHECK(h_two_paper != h_empty_paper, "nbr_real_visible_behind_stubs");
+
+        /* Swapping order in array must produce identical Paper output (sorted by last_seen) */
+        u8 tmp[NEIGHBOR_STRIDE];
+        memcpy(tmp, e3, NEIGHBOR_STRIDE);
+        memcpy(e3, e4, NEIGHBOR_STRIDE);
+        memcpy(e4, tmp, NEIGHBOR_STRIDE);
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, 4u) != 0u, "nbr_swapped_paper");
+        CHECK_EQ(t_fnv1a(t_surf, 3904), h_two_paper, "nbr_sorted_by_recency");
+
+        /* 6 valid neighbors on Paper 250x122 render 4 + "+2" cleanly */
+        for (u32 i = 0u; i < 6u; i++) {
+            u8 *e = nb + i * NEIGHBOR_STRIDE;
+            memset(e, 0, NEIGHBOR_STRIDE);
+            e[0] = (u8)(0x10u + i);
+            e[1] = (u8)(0xA0u + i);
+            wr_le32(e + 32u, 1797078800u - i * 120u);
+            e[36] = (u8)(i8)(28 - (i32)i * 6);
+            e[37] = (u8)(i8)(-75 - (i32)i * 3);
+        }
+        wr_le32(t_node + NODE_OFF_NEIGHBOR_COUNT, 6u);
+        CHECK(ui_call_surface(t_ui, t_node, 3000, t_surf, 4u) != 0u, "nbr_6_overflow_paper");
+        CHECK(t_fnv1a(t_surf, 3904) != h_two_paper, "nbr_6_overflow_distinct");
+        t_pass("ui_neighbors_filter_sort_and_paper250");
+    }
+
     t_puts("=== ALL UI + OTA TESTS PASSED ===\n");
     return 0;
 }
