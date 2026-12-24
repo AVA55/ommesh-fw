@@ -290,7 +290,7 @@ static i32 ota_st_write_raw(void *ctx, const u8 *buf, u32 len) {
     if (rem != 0u) {
         u8 tail[4] = {0xFFu, 0xFFu, 0xFFu, 0xFFu};
         memcpy(tail, buf + aligned, rem);
-        if (!c->vt->write(c->vctx, c->dst_off + aligned, tail, 4u)) {
+        if (!ota_img_write(c->vt, c->vctx, c->dst_off + aligned, tail, 4u)) {
             c->err = OTA_ERR_FLASH_ERROR;
             return -1;
         }

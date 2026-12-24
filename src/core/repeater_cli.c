@@ -21,6 +21,8 @@ u32           g_rptr_seen_size;
 u32           g_rptr_flood_ttl;
 u32           g_rptr_cli_sender_ts;
 u8            g_rptr_cli_non_serial;
+
+#define CLOCK_SET_MAX_SEC 4102444800u     /* 2100-01-01 */
 Packet        g_rptr_ts_tx_pkt;
 u32           g_rptr_ts_tx_ready;
 u32           g_rptr_admin_cnt;
@@ -208,6 +210,12 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
     if (mc_str_starts(cmd, cmd_len, "clock sync") != 0u) {
         if (g_rptr_cli_sender_ts <= node->rtc_sec) {
             mc_buf_puts(resp, cap, &pos, "ERR: clock cannot go backwards");
+            return pos;
+        }
+        /* Forward steps cannot be undone over the air, so a wrong clock of one admin phone must
+         * not carry the node away: no impossible dates, and no big jump from a trusted time. */
+        if (g_rptr_cli_sender_ts >= CLOCK_SET_MAX_SEC || !mc_cli_ts_plausible(node, g_rptr_cli_sender_ts)) {
+            mc_buf_puts(resp, cap, &pos, "ERR: time out of range");
             return pos;
         }
         node->rtc_sec = g_rptr_cli_sender_ts + 1u;
@@ -531,7 +539,7 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         if (n > 120u) n = 120u;
         for (u32 i = 0u; i < n; i++) {
             u8 c = cmd[pfx + i];
-            g_rptr_owner_info[i] = (c == '|') ? '\n' : c;
+            g_rptr_owner_info[i] = (c == '|') ? '\n' : (c < 0x20u) ? ' ' : c;
         }
         g_rptr_owner_info[n] = 0u;
         mc_buf_puts(resp, cap, &pos, "OK");
@@ -652,6 +660,10 @@ static u32 repeater_cli_inner(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *r
         u32 secs = (u32)secs_i;
         if (secs <= node->rtc_sec && !(serial && secs > 1715806200u)) {
             mc_buf_puts(resp, cap, &pos, "(ERR: clock cannot go backwards)");
+            return pos;
+        }
+        if (!serial && !mc_cli_ts_plausible(node, secs)) {  /* same limit as "clock sync" */
+            mc_buf_puts(resp, cap, &pos, "ERR: time out of range");
             return pos;
         }
         node->rtc_sec = secs;
@@ -824,6 +836,7 @@ static void mark_cli_dirty_if_mutated(const u8 *cmd, u32 cmd_len, const u8 *resp
 
 u32 mc_repeater_cli(NodeState *node, const u8 *cmd, u32 cmd_len, u8 *resp, u32 resp_cap) {
     /* Interactive `region load` preserves leading indentation & accepts blank line */
+    if (node) mc_cli_region_load_tick(node->uptime_ms);
     if (mc_cli_region_is_loading()) {
         return mc_cli_region_load_line(cmd, cmd_len, resp, resp_cap);
     }

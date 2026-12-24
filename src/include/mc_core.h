@@ -392,6 +392,9 @@ _Static_assert(sizeof(OtaPolicy) == 24, "OtaPolicy size");
 void mc_rng_pool_stir(const u8 *data, u32 len);
 void mc_rng_pool_extract(u8 *dst, u32 len, u32 extra);
 
+/* Shared secret with a known peer, cached (repeater_admin.c; absent on the companion) */
+u32 mc_rptr_peer_secret(const NodeState *node, const u8 *peer_pub32, u8 *secret32) __attribute__((weak));
+
 /* Repeater MCRS storage */
 extern OtaPolicy g_rptr_ota_policy;
 extern u8  g_rptr_ota_roots[128];
@@ -529,6 +532,7 @@ typedef struct {
     u8  temp_radio_saved;      /* 1=saved_radio holds original permanent profile */
     u32 temp_radio_deadline_ms;
     u32 discover_tag;          /* last sent discover.neighbors tag */
+    u32 discover_ms;           /* uptime when it was sent */
     RadioParams saved_radio;
     /* Companion-only opt-ins. Never inherit the shared/repeater defaults. */
     u8 comp_local_2m, comp_flood_h;
@@ -551,6 +555,8 @@ void mc_cli_prefs_reset(void);
 bool mc_cli_is_valid_name(const u8 *s, u32 len);
 void mc_cli_fmt_utc(u32 epoch_sec, u8 *out, u32 cap, u32 *pos);
 bool mc_cli_parse_u32(const u8 *s, u32 len, u32 *out);
+bool mc_cli_ts_plausible(const NodeState *node, u32 sender_ts);
+bool mc_cli_is_read_only(const u8 *cmd, u32 len);
 bool mc_cli_parse_i32(const u8 *s, u32 len, i32 *out);
 bool mc_cli_parse_scaled(const u8 *s, u32 len, u32 scale, u32 *out);
 void mc_cli_put_fixed(u8 *out, u32 cap, u32 *pos, u32 val, u32 scale, u32 min_dec);
@@ -754,6 +760,7 @@ u32 mc_companion_flush_prefs(NodeState *node, const FlashOps *fl,
                              void (*log_write)(const u8 *buf, u32 len));
 
 bool mc_cli_region_is_loading(void);
+void mc_cli_region_load_tick(u32 now_ms);
 u32  mc_cli_region_load_line(const u8 *line, u32 len, u8 *resp, u32 cap);
 u32  mc_cli_region_cmd(NodeState *node, const u8 *cmd, u32 len, u8 *resp, u32 cap);
 u32  mc_cli_region_serialize(u8 *out, u32 cap);

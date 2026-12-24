@@ -156,6 +156,39 @@ u32 mc_repeater_acl_upsert_ex(const u8 *pub32, u8 perm, u32 last_ts, u32 shared_
     return 1u;
 }
 
+/* Shared secrets of known peers. Every packet whose one-byte address matches a peer needs the
+ * secret before its MAC can be checked, and the key exchange is by far the slowest step: with
+ * the cache a flood of forged packets costs only the MAC. */
+typedef struct {
+    u8 peer[MC_PUB_KEY_SIZE];
+    u8 secret[32];
+    u8 valid;
+} PeerSecret;
+
+static PeerSecret s_peer_secret[16];
+static u8         s_peer_secret_own[MC_PUB_KEY_SIZE];   /* own key the cache was built with */
+static u8         s_peer_secret_next;
+
+u32 mc_rptr_peer_secret(const NodeState *node, const u8 *peer_pub32, u8 *secret32) {
+    if (memcmp(s_peer_secret_own, node->pub_key, MC_PUB_KEY_SIZE) != 0) {
+        memset(s_peer_secret, 0, sizeof(s_peer_secret));
+        memcpy(s_peer_secret_own, node->pub_key, MC_PUB_KEY_SIZE);
+    }
+    for (u32 i = 0u; i < 16u; i++) {
+        PeerSecret *ps = &s_peer_secret[i];
+        if (ps->valid && memcmp(ps->peer, peer_pub32, MC_PUB_KEY_SIZE) == 0) {
+            memcpy(secret32, ps->secret, 32u);
+            return 1u;
+        }
+    }
+    if (!mc_ed25519_key_exchange(node->prv_key, peer_pub32, secret32)) return 0u;
+    PeerSecret *ps = &s_peer_secret[s_peer_secret_next++ & 15u];
+    memcpy(ps->peer, peer_pub32, MC_PUB_KEY_SIZE);
+    memcpy(ps->secret, secret32, 32u);
+    ps->valid = 1u;
+    return 1u;
+}
+
 static bool pass_eq16(const u8 *a, const u8 *b) {
     for (u32 i = 0u; i < 16u; i++) {
         if (a[i] != b[i]) return false;
@@ -230,8 +263,15 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
     if (plen < 51u || plen > MC_MAX_PACKET_PAYLOAD || pkt->payload[0] != node->pub_key[0]) {
         return 0u;
     }
-    if (mc_pass_throttle_check && !mc_pass_throttle_check(node, node->uptime_ms, 0u)) {
-        return 0u;
+    /* Wrong passwords of strangers must not lock out peers that already have access. The key
+     * exchange below proves that the sender owns this public key. */
+    const AdminAclEntry *known = find_acl_slot(&pkt->payload[1]);
+    u32 no_password = 0u;   /* locked out: a saved non-admin may return, but not try passwords */
+    if ((!known || known->shared_login != 0u ||
+         (known->perm & PERM_ACL_ROLE_MASK) != PERM_ACL_ADMIN) &&
+        mc_pass_throttle_check && !mc_pass_throttle_check(node, node->uptime_ms, 0u)) {
+        if (!known || known->perm == 0u || known->shared_login != 0u) return 0u;
+        no_password = 1u;
     }
 
     u8 secret[32];
@@ -318,6 +358,7 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
 
     /* Password login: saved ACL blank re-login -> admin -> ro (#4014) -> guest
      * (upstream MeshCore / meshcore-rs parity: empty guest_pass allows blank guest login). */
+    if (no_password != 0u && plain[4] != 0u) return 0u;
     u32 login_ts = mc_rd_le32(&plain[0]);
     AdminAclEntry *existing = NULL;
     {
@@ -357,6 +398,7 @@ static u32 handle_anon_req(NodeState *node, const Packet *pkt, Packet *out_reply
     if (existing && existing->last_ts != 0u && login_ts <= existing->last_ts) {
         return 0u;
     }
+    if (!mc_cli_ts_plausible(node, login_ts)) return 0u;
     bool acl_changed = !shared_login;
     if (existing && existing->perm == perm && existing->shared_login == 0u) {
         acl_changed = false;
@@ -419,8 +461,8 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
 
     for (u32 i = 0u; i < cnt; i++) {
         AdminAclEntry *e = &g_rptr_admin_acl[i];
-        if (e->perm < PERM_ACL_ADMIN || e->pub32[0] != src_hash) continue;
-        if (!mc_ed25519_key_exchange(node->prv_key, e->pub32, secret)) continue;
+        if ((e->perm & PERM_ACL_ROLE_MASK) != PERM_ACL_ADMIN || e->pub32[0] != src_hash) continue;
+        if (!mc_rptr_peer_secret(node, e->pub32, secret)) continue;
         dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
         if (dec_len >= 6) {
             acl = e;
@@ -436,7 +478,7 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
     }
 
     u32 sender_ts = mc_rd_le32(&plain[0]);
-    if (sender_ts == 0u || sender_ts < acl->last_ts) {
+    if (sender_ts == 0u || sender_ts < acl->last_ts || !mc_cli_ts_plausible(node, sender_ts)) {
         return 1u; /* replay -> ignore */
     }
     /* A retried frame (same timestamp) must still be ACKed, but its command must not be
@@ -444,16 +486,17 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
     u32 is_retry        = (sender_ts == acl->last_ts) ? 1u : 0u;
     acl->last_ts        = sender_ts;
     node->last_admin_ts = sender_ts;
-    /* A replayed command must stay a replay after a reboot, "reboot" itself included. */
-    if (is_retry == 0u && g_cli_prefs.acl_ts_dirty == 0u) {
-        g_cli_prefs.acl_ts_dirty    = 1u;
-        g_cli_prefs.acl_ts_since_ms = node->uptime_ms;
-    }
 
     u32 text_len = 0u;
     u32 max_t = (u32)dec_len - 5u;
     while (text_len < max_t && plain[5u + text_len] != 0u) {
         text_len++;
+    }
+    /* A replayed command must stay a replay after a reboot, "reboot" itself included. */
+    if (is_retry == 0u && g_cli_prefs.acl_ts_dirty == 0u &&
+        !mc_cli_is_read_only(&plain[5], text_len)) {
+        g_cli_prefs.acl_ts_dirty    = 1u;
+        g_cli_prefs.acl_ts_since_ms = node->uptime_ms;
     }
 
     if (txt_type == MC_TXT_TYPE_PLAIN && out_ack_pkt) {
@@ -494,6 +537,25 @@ static u32 handle_txt_msg(NodeState *node, const Packet *pkt,
     return 1u;
 }
 
+/* Same limit as upstream simple_repeater: 4 discovery answers per 2 minutes. The request
+ * needs no key, so anyone could otherwise keep the node transmitting. */
+#define DISCOVER_RESP_MAX    4u
+#define DISCOVER_RESP_WIN_MS 120000u
+
+static bool discover_resp_allowed(u32 now_ms) {
+    static u32 s_win_start_ms;
+    static u8  s_count;
+    if (s_count == 0u || (now_ms - s_win_start_ms) >= DISCOVER_RESP_WIN_MS) {
+        s_win_start_ms = now_ms;
+        s_count = 0u;
+    }
+    if (s_count >= DISCOVER_RESP_MAX) return false;
+    s_count++;
+    return true;
+}
+
+#define DISCOVER_WAIT_MS 60000u
+
 static u32 handle_control(NodeState *node, const Packet *pkt, Packet *out_reply_pkt) {
     if (pkt->payload_len < 6u) return 0u;
     /* Node discovery request/response are strictly zero-hop */
@@ -504,6 +566,7 @@ static u32 handle_control(NodeState *node, const Packet *pkt, Packet *out_reply_
     if (ctype == CTL_TYPE_NODE_DISCOVER_REQ) {
         if (!out_reply_pkt) return 0u;
         if ((pkt->payload[1] & (1u << MC_ADV_TYPE_REPEATER)) == 0u) return 0u;
+        if (!discover_resp_allowed(node->uptime_ms)) return 0u;
 
         u32 klen = (p0 & 1u) ? 8u : 32u;
         memset(out_reply_pkt, 0, PKT_OFF_PATH);
@@ -521,7 +584,9 @@ static u32 handle_control(NodeState *node, const Packet *pkt, Packet *out_reply_
         if (adv_type != MC_ADV_TYPE_REPEATER) return 0u;
         if (pkt->payload_len < 6u + MC_PUB_KEY_SIZE) return 0u;
         u32 resp_tag = mc_rd_le32(&pkt->payload[2]);
-        if (g_cli_prefs.discover_tag != 0u && resp_tag != g_cli_prefs.discover_tag) {
+        /* The answer is not signed: take it only for our own recent question */
+        if (g_cli_prefs.discover_tag == 0u || resp_tag != g_cli_prefs.discover_tag ||
+            (node->uptime_ms - g_cli_prefs.discover_ms) >= DISCOVER_WAIT_MS) {
             return 0u;
         }
         mc_mesh_upsert_neighbor(node, &pkt->payload[6], pkt->snr, pkt->rssi, adv_type);
@@ -563,7 +628,8 @@ static u32 handle_req(NodeState *node, const Packet *pkt, Packet *out_reply_pkt)
     for (u32 i = 0u; i < admin_cnt; i++) {
         const u8 *cand = g_rptr_admin_acl[i].pub32;
         if (cand[0] != src_hash) continue;
-        if (!mc_ed25519_key_exchange(node->prv_key, cand, secret)) continue;
+        if ((g_rptr_admin_acl[i].perm & PERM_ACL_ROLE_MASK) == 0u) continue;    /* revoked */
+        if (!mc_rptr_peer_secret(node, cand, secret)) continue;
         dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
         if (dec_len >= 5) { acl_slot = &g_rptr_admin_acl[i]; break; }
     }
@@ -799,7 +865,7 @@ static u32 handle_path(NodeState *node, const Packet *pkt, Packet *out_reply_pkt
     for (u32 i = 0u; i < cnt; i++) {
         AdminAclEntry *e = &g_rptr_admin_acl[i];
         if (e->perm == 0u || e->pub32[0] != src_hash) continue;
-        if (!mc_ed25519_key_exchange(node->prv_key, e->pub32, secret)) continue;
+        if (!mc_rptr_peer_secret(node, e->pub32, secret)) continue;
         dec_len = mc_mac_then_decrypt(secret, plain, &pkt->payload[2], plen - 2u);
         if (dec_len >= 2) {
             acl = e;
