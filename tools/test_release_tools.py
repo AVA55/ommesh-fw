@@ -306,6 +306,20 @@ class TestReleaseOpsAndVerifyAll(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     esp_factory.load_factory_prefix("xiao-c6")
 
+    def test_flash_tool_checks_the_signed_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            images = self._dev_release(d)
+            for fname, key in (("promicro-companion.uf2", ("promicro", "companion")),
+                               ("xiao-c6-repeater.bin", ("xiao-c6", "repeater")),
+                               ("xiao-c6-repeater-merged.bin", ("xiao-c6", "repeater"))):
+                ommesh_flash._check_against_signed(d / fname, key[0], key[1], images[key])
+                data = bytearray((d / fname).read_bytes())
+                data[-600] ^= 1
+                (d / fname).write_bytes(bytes(data))
+                with self.assertRaises(RuntimeError):
+                    ommesh_flash._check_against_signed(d / fname, key[0], key[1], images[key])
+
     def test_verify_all_count_qemu_pass_checks_excludes_summaries(self):
         sample = "\n".join([
             "=== Suite Start ===",
