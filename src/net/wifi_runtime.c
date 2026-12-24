@@ -90,6 +90,7 @@ static u8  g_wifi_app_tx[1280] __attribute__((aligned(4)));
 
 static u32        g_wifi_active;
 static u32        g_wifi_cli_stopped;
+static u32        g_wifi_ap_was_stopped;  /* Wi-Fi was off on command when the update AP started */
 static i32        g_wifi_init_err;
 static u32        g_wifi_init_fails;
 static u32        g_wifi_eth_cnt;
@@ -648,6 +649,7 @@ i32 mc_wifi_rt_start_sta(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_le
 
 i32 mc_wifi_rt_start_ap_ota(const u8 *ssid, u32 ssid_len, const u8 *pwd, u32 pwd_len,
                             u32 ota_code, u32 now_ms) {
+    if (g_wifi_mac.mode != WIFI_MODE_AP || !g_wifi_active) g_wifi_ap_was_stopped = g_wifi_cli_stopped;
     if (g_wifi_active) mc_wifi_rt_stop();
     void (*read_mac)(u8 *)      = (void (*)(u8 *))mc_weak_ptr(hal_wifi_read_mac);
     i32  (*hw_init)(const u8 *) = (i32 (*)(const u8 *))mc_weak_ptr(hal_wifi_init);
@@ -2986,7 +2988,16 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
             g_wifi_tcp_tick_ms = now_ms ? now_ms : 1u;
             u32 comp_idle = (g_wifi_tcp_ota_until != 0u && (i32)(now_ms - g_wifi_tcp_ota_until) < 0)
                             ? 900000u : 60000u;
+            u32 http = g_wifi_app.ota_sock;
+            u32 http_up = (http < TCPSOCK_MAX &&
+                           g_wifi_net.socks[http].role == TCP_ROLE_HTTP_OTA &&
+                           g_wifi_net.socks[http].state == TCP_ST_ESTABLISHED) ? 1u : 0u;
             u32 tlen = mc_tcp_tick(&g_wifi_net, now_ms, comp_idle, g_wifi_eth_tx);
+            if (http_up && g_wifi_net.socks[http].state != TCP_ST_ESTABLISHED) {
+                /* The upload was abandoned: the next client starts from a clean state */
+                mc_wapp_ota_abort_conn(&g_wifi_app);
+                wrt_ap_ota_abort();
+            }
             if (tlen > 0u) wrt_wrap_and_tx(g_wifi_eth_tx, tlen);
         }
     }
@@ -3001,6 +3012,7 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
         if (g_wifi_app.ota_start_ms != 0u && !http_busy &&
             (u32)(now_ms - g_wifi_app.ota_start_ms) >= (u32)WAPP_OTA_IDLE_MS_LIMIT) {
             mc_wifi_rt_stop();
+            g_wifi_cli_stopped = g_wifi_ap_was_stopped;     /* "wifi stop" stays in force */
             u32 *auto_st = (u32 *)mc_weak_ptr((void *)&g_wifi_auto);
             if (auto_st) *auto_st = 0u;     /* let the autostart join again */
             return 0;
@@ -3366,8 +3378,8 @@ i32 mc_wifi_rt_poll(u32 now_ms) {
                             !g_wifi_sntp_http_inflight && g_wifi_app.tf_state == 0u) {
                             /* Fallback to HTTP /time/<nonce> on nw.ommesh.ru when UDP 123 is blocked */
                             u8 nonce8[8];
-                            mc_wr_le32(nonce8 + 0u, now_ms ^ 0x5A3C9617u);
-                            mc_wr_le32(nonce8 + 4u, tries ^ mc_rd_le32(nd->pub_key));
+                            mc_wr_le32(nonce8 + 0u, mc_net_rand32());
+                            mc_wr_le32(nonce8 + 4u, mc_net_rand32());
                             if (mc_wifi_rt_timefetch_start(nonce8, k_om_host)) {
                                 g_wifi_sntp_http_inflight = 1u;
                                 wrt_ps_hold_awake(now_ms, 3000u);
@@ -3579,7 +3591,9 @@ rx_poll:;
             g_wifi_unicast_rx_ms = now_ms ? now_ms : 1u;
             g_wifi_ka_probes     = 0u;
         }
-        u32 net_tx_len = 0, app_len = 0, app_sock = 0;
+        /* No socket until TCP names one: DNS and SNTP answers also give ev 1, and with 0 here they
+         * were taken for data of the companion session that usually sits in socket 0. */
+        u32 net_tx_len = 0, app_len = 0, app_sock = 0xFFFFFFFFu;
         ev = mc_net_rx_eth(&g_wifi_net, g_wifi_eth_rx, eth_len, now_ms,
                            g_wifi_eth_tx, &net_tx_len, g_wifi_app_rx, &app_len, &app_sock);
         if (ev != 0 || net_tx_len != 0u) wrt_ps_hold_awake(now_ms, 150u);

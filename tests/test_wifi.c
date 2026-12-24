@@ -161,6 +161,27 @@ static u32 g_hal_tx_qn = 0;
 static u8  g_hal_rx_buf[1600] ALIGN4;
 static u32 g_hal_rx_len = 0;
 
+/* Reply to a captured DNS/SNTP query: swap addresses and ports of the request */
+static u32 t_udp_reply(void *net, const u8 *query_eth, const u8 *dst_mac, const u8 *pay, u32 plen, u8 *out) {
+    u8 *n = (u8 *)net;
+    u32 own = rd_le32(n + NET_OFF_IP);
+    u32 sport = ((u32)query_eth[34] << 8) | query_eth[35];
+    u32 dport = ((u32)query_eth[36] << 8) | query_eth[37];
+    wr_le32(n + NET_OFF_IP, rd_le32(query_eth + 30));
+    u32 len = mc_net_build_udp(net, dst_mac, rd_le32(query_eth + 26), dport, sport, pay, plen, out);
+    wr_le32(n + NET_OFF_IP, own);
+    return len;
+}
+
+/* Deterministic stand-in for the hardware RNG (never repeats within a run) */
+void hal_rng_fill(u8 *dst, u32 len) {
+    static u32 s = 0x1D872B41u;
+    for (u32 i = 0u; i < len; i++) {
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        dst[i] = (u8)s;
+    }
+}
+
 /* Mock ESP32-S3 OTA target for end-to-end TCP :5000 & AP HTTP /update tests */
 typedef struct {
     u32 (*capacity)(void *);
@@ -598,6 +619,7 @@ static void test_net_ip_tcp(void) {
     static u8 srv[NET_STATE_SIZE] ALIGN4;
     static u8 eth_a[512] ALIGN4;
     static u8 eth_b[512] ALIGN4;
+    static u8 junk_tx[512] ALIGN4;
     static u8 app_buf[256] ALIGN4;
 
     const u8 cli_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
@@ -681,20 +703,46 @@ static void test_net_ip_tcp(void) {
         dns_pay[aoff+3] = 1; dns_pay[aoff+5] = 1;       /* TYPE=A, CLASS=IN */
         dns_pay[aoff+11] = 4;                           /* RDLEN=4 */
         dns_pay[aoff+12] = 1; dns_pay[aoff+13] = 2; dns_pay[aoff+14] = 3; dns_pay[aoff+15] = 4;
-        u32 rlen = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001,
-                                    dns_pay, aoff + 16, eth_b);
+        u8 q_eth[42];
+        memcpy(q_eth, eth_a, sizeof(q_eth));
+        u32 rlen = t_udp_reply(srv, q_eth, cli_mac, dns_pay, aoff + 16, eth_b);
+        /* Forged answers: other port, other server, other name, a query instead of a reply */
+        for (u32 k = 0; k < 4u; k++) {
+            u8 bad_q[42], bad_pay[64];
+            memcpy(bad_q, q_eth, sizeof(bad_q));
+            memcpy(bad_pay, dns_pay, sizeof(bad_pay));
+            if (k == 0u) bad_q[35] ^= 1u;
+            if (k == 1u) bad_q[33] ^= 1u;
+            if (k == 2u) bad_pay[13] ^= 1u;
+            if (k == 3u) bad_pay[2] = 0x01u;
+            u32 bl = t_udp_reply(srv, bad_q, cli_mac, bad_pay, aoff + 16, eth_a);
+            mc_net_rx_eth(cli, eth_a, bl, 215, junk_tx, &tx_len, app_buf, &app_len, &app_sock);
+            CHECK_EQ(cli[NET_OFF_DNS_STATUS], 1, "forged DNS reply ignored");
+        }
         ev = mc_net_rx_eth(cli, eth_b, rlen, 220, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ(cli[NET_OFF_DNS_STATUS], 2, "DNS resolved");
         CHECK_EQ(rd_le32(cli + NET_OFF_DNS_RESULT), 0x04030201u, "DNS A record == 1.2.3.4");
+
+        /* The slot is closed now: a second "answer" with the right id must not replace it */
+        dns_pay[aoff+15] = 99;
+        rlen = t_udp_reply(srv, q_eth, cli_mac, dns_pay, aoff + 16, eth_b);
+        mc_net_rx_eth(cli, eth_b, rlen, 221, eth_a, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ(rd_le32(cli + NET_OFF_DNS_RESULT), 0x04030201u, "late DNS answer cannot overwrite");
 
         /* SNTP query + reply (Unix epoch 1750000000 = 0x684EFC80 -> NTP = +0x83AA7E80) */
         u32 slen = mc_net_build_sntp(cli, 0x0104A8C0u, eth_a);
         CHECK_EQ(slen, 42 + 48, "SNTP request built");
         u8 ntp[48];
         memset(ntp, 0, 48);
-        ntp[0] = 0x24;
+        ntp[0] = 0x24; ntp[1] = 2u;
         wr_be32(ntp + 40, 1750000000u + SNTP_EPOCH_OFFSET);
-        u32 nrlen = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_SNTP, 12301, ntp, 48, eth_b);
+        memcpy(q_eth, eth_a, sizeof(q_eth));
+        /* Unsolicited packet from port 123 without our cookie must not set the clock */
+        u32 nrlen = t_udp_reply(srv, q_eth, cli_mac, ntp, 48, eth_b);
+        mc_net_rx_eth(cli, eth_b, nrlen, 225, junk_tx, &tx_len, app_buf, &app_len, &app_sock);
+        CHECK_EQ(cli[NET_OFF_SNTP_STATUS], 0, "SNTP without cookie ignored");
+        memcpy(ntp + 24, eth_a + 42 + 40, 8); /* originate = our transmit timestamp */
+        nrlen = t_udp_reply(srv, q_eth, cli_mac, ntp, 48, eth_b);
         mc_net_rx_eth(cli, eth_b, nrlen, 230, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ(cli[NET_OFF_SNTP_STATUS], 1, "SNTP synced");
         CHECK_EQ(rd_le32(cli + NET_OFF_SNTP_EPOCH), 1750000000u, "SNTP Unix epoch exact");
@@ -723,15 +771,17 @@ static void test_net_ip_tcp(void) {
         dns_uncomp[ao2 + 9] = 4;                          /* RDLEN=4 */
         dns_uncomp[ao2 + 10] = 5; dns_uncomp[ao2 + 11] = 6;
         dns_uncomp[ao2 + 12] = 7; dns_uncomp[ao2 + 13] = 8;
-        u32 rlen2 = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001,
-                                     dns_uncomp, ao2 + 14, eth_b);
+        memcpy(q_eth, eth_a, sizeof(q_eth));
+        u32 rlen2 = t_udp_reply(srv, q_eth, cli_mac, dns_uncomp, ao2 + 14, eth_b);
         mc_net_rx_eth(cli, eth_b, rlen2, 240, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ(cli[NET_OFF_DNS_STATUS], 2, "#22: uncompressed DNS resolved");
         CHECK_EQ(rd_le32(cli + NET_OFF_DNS_RESULT), 0x08070605u, "#22: uncompressed DNS A == 5.6.7.8");
 
         /* Issue #22: Zero/invalid SNTP transmit timestamp rejected */
+        mc_net_build_sntp(cli, 0x0104A8C0u, eth_a);
+        memcpy(ntp + 24, eth_a + 42 + 40, 8);
         wr_be32(ntp + 40, 0u);
-        nrlen = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_SNTP, 12301, ntp, 48, eth_b);
+        nrlen = t_udp_reply(srv, eth_a, cli_mac, ntp, 48, eth_b);
         mc_net_rx_eth(cli, eth_b, nrlen, 245, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ(rd_le32(cli + NET_OFF_SNTP_EPOCH), 1750000000u, "#22: invalid zero SNTP ignored");
 
@@ -743,7 +793,7 @@ static void test_net_ip_tcp(void) {
         memset(dns_err, 0, sizeof(dns_err));
         dns_err[0] = eth_a[42]; dns_err[1] = eth_a[43];
         dns_err[2] = 0x81; dns_err[3] = 0x83; /* QR=1, RCODE=3 (NXDOMAIN) */
-        u32 rlen3 = mc_net_build_udp(srv, cli_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001, dns_err, 12, eth_b);
+        u32 rlen3 = t_udp_reply(srv, eth_a, cli_mac, dns_err, 12, eth_b);
         ev = mc_net_rx_eth(cli, eth_b, rlen3, 250, eth_a, &tx_len, app_buf, &app_len, &app_sock);
         CHECK_EQ((u32)ev, 3u, "DNS NXDOMAIN handled");
         CHECK_EQ(cli[NET_OFF_DNS_STATUS], 3u, "DNS RCODE!=0 sets dns_status=3");
@@ -1219,6 +1269,39 @@ static void test_wifi_apps(void) {
         CHECK_EQ(app_in[3], 0xF5u, "TCP OTA_INFO cmd echo");
         CHECK_EQ(app_in[4], 1u, "TCP OTA_INFO has_slot");
 
+        /* M29: an SNTP answer between two halves of a frame must not touch the TCP stream */
+        {
+            u8 sv_net[2], sv_ep[4], sv_q[14], ntp[48];
+            memcpy(sv_net, g_wifi_net + 42u, 2); memcpy(sv_ep, g_wifi_net + 48u, 4);
+            memcpy(sv_q, g_wifi_net + 636u, 14);
+            pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe, 3u, eth_rep);
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(2026u);
+            u32 nl = mc_net_build_sntp(g_wifi_net, 0x0104A8C0u, eth_tmp);   /* our question */
+            CHECK(nl > 0u, "M29: SNTP request built");
+            u32 sport = ((u32)eth_tmp[34] << 8) | eth_tmp[35];
+            memset(ntp, 0, sizeof(ntp));
+            ntp[0] = 0x24u; ntp[1] = 1u;                /* server, stratum 1 */
+            memcpy(ntp + 24u, eth_tmp + 42u + 40u, 8u); /* originate = our cookie */
+            wr_be32(ntp + 40u, 1765000000u + 2208988800u);
+            nl = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, UDP_PORT_SNTP, sport, ntp, sizeof(ntp), eth_rep);
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, nl, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(2026u);
+            CHECK_EQ(rd_le32(g_wifi_net + 48u), 1765000000u, "M29: SNTP answer accepted");
+            memcpy(g_wifi_net + 42u, sv_net, 2); memcpy(g_wifi_net + 48u, sv_ep, 4);
+            memcpy(g_wifi_net + 636u, sv_q, 14);
+            pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe + 3u, 2u, eth_rep);
+            g_hal_tx_qn = 0; g_hal_tx_len = 0;
+            g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(2026u);
+            u32 last = g_hal_tx_qn ? g_hal_tx_qn - 1u : 0u;
+            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[last], g_hal_tx_ql[last], eth_tmp, sizeof(eth_tmp));
+            app_l = 0;
+            mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 2026u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+            CHECK_EQ(app_l, 85u, "M29: frame completed after the SNTP answer");
+            t_pass("Wi-Fi Runtime TCP :5000 stream survives DNS/SNTP answers");
+        }
+
         /* ESP repeaters have their own legacy DEVICE_INFO layout on the serial port. */
         g_node_state.role = MC_ADV_TYPE_REPEATER;
         pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe, 5u, eth_rep);
@@ -1574,8 +1657,7 @@ static void test_wifi_apps(void) {
         mct_dns_rsp[maoff + 11] = 4;
         mct_dns_rsp[maoff + 12] = 192; mct_dns_rsp[maoff + 13] = 168;
         mct_dns_rsp[maoff + 14] = 4;   mct_dns_rsp[maoff + 15] = 1;
-        u32 mct_dns_eth = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001u,
-                                           mct_dns_rsp, maoff + 16u, eth_rep);
+        u32 mct_dns_eth = t_udp_reply(ap_net, mct_dns_q, sta_mac, mct_dns_rsp, maoff + 16u, eth_rep);
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, mct_dns_eth, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(15160u);
@@ -1744,8 +1826,7 @@ static void test_wifi_apps(void) {
             memcpy(mct_dns_rsp + 12u, eth_tmp + 54u, qlen);
             memmove(mct_dns_rsp + 12u + qlen, mct_dns_rsp + maoff, 16u);
             mct_dns_rsp[27u + qlen] = 5u;
-            len = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001u,
-                                   mct_dns_rsp, 28u + qlen, eth_rep);
+            len = t_udp_reply(ap_net, eth_tmp, sta_mac, mct_dns_rsp, 28u + qlen, eth_rep);
             g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
             mc_wifi_rt_poll(t + 10u);
             g_hal_tx_qn = 0;
@@ -2298,6 +2379,25 @@ static void test_ap_http_ota_e2e(void) {
     }
 
     mc_wifi_rt_stop();
+    /* The access point closes by itself after 15 minutes, but keeps an earlier "wifi stop" */
+    {
+        extern u32 mc_wifi_rt_is_active(void);
+        extern u32 mc_wifi_rt_was_stopped(void);
+        u8 cli_out[128];
+        for (u32 stopped = 0u; stopped < 2u; stopped++) {
+            if (stopped) (void)mc_wifi_rt_cli((const u8 *)"wifi stop", 9u, now_ms, cli_out, sizeof(cli_out));
+            CHECK_EQ((u32)mc_wifi_rt_start_ap_ota((const u8 *)"MeshCore-OTA", 12u,
+                                                  (const u8 *)"meshcore1", 9u, 123456u, now_ms),
+                     0u, "AP-OTA start for timeout");
+            g_hal_rx_len = 0;
+            mc_wifi_rt_poll(now_ms + 899000u);
+            CHECK_EQ(mc_wifi_rt_is_active(), 1u, "AP-OTA still open before 15 min");
+            mc_wifi_rt_poll(now_ms + 900000u);
+            CHECK_EQ(mc_wifi_rt_is_active(), 0u, "AP-OTA closed after 15 min");
+            CHECK_EQ(mc_wifi_rt_was_stopped(), stopped, "AP-OTA keeps the earlier wifi stop");
+            now_ms += 1000000u;
+        }
+    }
     t_pass("AP HTTP OTA (/update) End-to-End: Form, 403, Corrupt 400, FIN Abort Recovery & Signed .mcfw Install");
 }
 
@@ -2649,6 +2749,24 @@ static void test_wifi_liveness_regressions(void) {
         mc_tcp_tick(t_cli, 15500u, 60000u, eth_rep); /* +5.5s -> reaps */
         CHECK_EQ(t_cli[NET_OFF_SOCKS + (u32)c1 * TCPSOCK_SIZE + TCP_OFF_STATE], (u32)TCP_ST_CLOSED,
                  "TCP tick: FIN_WAIT1 reaped to CLOSED after 5s");
+        /* M30: an abandoned upload gives port 80 back; a live :5000 session is not cut by others */
+        u8 *s80 = t_srv + NET_OFF_SOCKS + (u32)l80 * TCPSOCK_SIZE;
+        u8 *s50 = t_srv + NET_OFF_SOCKS + (u32)l5000 * TCPSOCK_SIZE;
+        s80[TCP_OFF_STATE] = TCP_ST_ESTABLISHED; wr_le32(s80 + 24u, 20000u);
+        mc_tcp_tick(t_srv, 79000u, 60000u, eth_rep);
+        CHECK_EQ(s80[TCP_OFF_STATE], (u32)TCP_ST_ESTABLISHED, "M30: active upload kept at 59 s");
+        mc_tcp_tick(t_srv, 80000u, 60000u, eth_rep);
+        CHECK_EQ(s80[TCP_OFF_STATE], (u32)TCP_ST_LISTEN, "M30: abandoned upload reaped after 60 s");
+        s50[TCP_OFF_STATE] = TCP_ST_ESTABLISHED; wr_le32(s50 + 24u, 100000u);
+        wr_le32(s50 + 8u, 0x0904A8C0u); s50[4] = 0x34u; s50[5] = 0x12u; /* session of 192.168.4.9 */
+        i32 c5 = mc_tcp_connect(t_cli, 0x0104A8C0u, TCP_PORT_COMPANION, TCP_ROLE_COMPANION, eth_tmp, &tx_l);
+        CHECK(c5 >= 0, "M30: SYN from another host built");
+        tx_l = 0;
+        mc_net_rx_eth(t_srv, eth_tmp, 58u, 105000u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(s50[TCP_OFF_STATE], (u32)TCP_ST_ESTABLISHED, "M30: live session survives a foreign SYN");
+        CHECK_EQ(tx_l, 0u, "M30: foreign SYN not answered");
+        mc_net_rx_eth(t_srv, eth_tmp, 58u, 116000u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        CHECK_EQ(s50[TCP_OFF_STATE], (u32)TCP_ST_SYN_RCVD, "M30: silent session can be taken over");
         t_pass("TCP mc_tcp_tick Timeout Sweep (SYN_RCVD + FIN_WAIT1) + HTTP_OTA SYN_RCVD Recovery");
     }
 
@@ -2872,8 +2990,7 @@ static void test_wifi_liveness_regressions(void) {
         dns_rsp[aoff + 11] = 4;
         dns_rsp[aoff + 12] = 192; dns_rsp[aoff + 13] = 168;
         dns_rsp[aoff + 14] = 4;   dns_rsp[aoff + 15] = 1;
-        u32 deth = mc_net_build_udp(ap_net, sta_mac, 0x0204A8C0u, UDP_PORT_DNS, 53001u,
-                                    dns_rsp, aoff + 16u, eth_rep);
+        u32 deth = t_udp_reply(ap_net, eth_tmp, sta_mac, dns_rsp, aoff + 16u, eth_rep);
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, deth, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(2010u);
@@ -3493,6 +3610,8 @@ static void test_wifi_realworld_compat(void) {
         CHECK_EQ(eth_l, 28u, "MixedAP: decrypted eth len == 14 + 14");
         CHECK(eth[12] == 0x08u && eth[13] == 0x06u, "MixedAP: decrypted ARP ethertype");
         CHECK_MEM(eth + 14u, "TKIP-ARP-TEST!", 14, "MixedAP: broadcast TKIP payload exact");
+        CHECK_EQ((u32)mc_wifi_handle_rx(sta, tkip_bcast, sizeof(tkip_bcast), tx, &tx_l, eth, &eth_l), 0u,
+                 "M28: replayed group frame rejected");
 
         /* Retransmitted M3 in WIFI_ST_CONNECTED -> STA stays CONNECTED and sends plaintext M4 */
         tx_l = 0u;
@@ -3500,6 +3619,8 @@ static void test_wifi_realworld_compat(void) {
         CHECK_EQ((u32)ev, 3u, "MixedAP: retransmitted M3 answered");
         CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "MixedAP: stays CONNECTED after re-M3");
         CHECK(tx_l >= 131u && !(tx[1] & WLAN_FC1_PROTECTED), "MixedAP: re-M3 reply M4 is unencrypted");
+        CHECK_EQ((u32)mc_wifi_handle_rx(sta, tkip_bcast, sizeof(tkip_bcast), tx, &tx_l, eth, &eth_l), 0u,
+                 "M28: re-M3 with the same GTK does not reopen group replay");
         t_pass("WPA/WPA2 Mixed (TKIP GTK RX) + 168B M3 + Bridged SA + Padding + Re-M3");
     }
 
