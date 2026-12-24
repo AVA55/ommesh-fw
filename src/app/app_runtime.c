@@ -158,6 +158,29 @@ void app_ui_mark_dirty(void) {
     app_rt_refresh_ui(hal_millis());
 }
 
+/* ============================================================================
+ * Seed of a new node identity
+ * On ESP32 the key is created before any 2.4 GHz radio is on, and then the hardware generator
+ * runs only on the jitter of its RC clock. One read may carry little entropy, so many reads
+ * spread over ~130 ms, the timer and the noisy analog inputs are condensed with SHA-256.
+ * ============================================================================ */
+void app_rt_identity_seed(u8 seed32[32]) {
+    for (u32 i = 0u; i < 64u; i++) {
+        u32 s[19];
+        hal_rng_fill((u8 *)s, 64u);
+        s[16] = hal_millis();
+        s[17] = hal_read_batt_mv();
+        s[18] = (u32)hal_read_temp_dC();
+        mc_rng_pool_stir((const u8 *)s, sizeof(s));
+        hal_wdt_feed();
+        hal_delay_ms(2u);
+    }
+    u8 hw[32];
+    hal_rng_fill(hw, sizeof(hw));
+    mc_rng_pool_extract(seed32, 32u, hal_millis());
+    for (u32 i = 0u; i < 32u; i++) seed32[i] ^= hw[i];
+}
+
 static void app_rt_poll_button(u32 now_ms) {
 #if !MC_HAS_DISPLAY
     (void)now_ms;

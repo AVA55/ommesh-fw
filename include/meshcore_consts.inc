@@ -697,6 +697,9 @@
 .equ SMP_OP_PUBLIC_KEY,             0x0C
 .equ SMP_OP_DHKEY_CHECK,            0x0D
 .equ BLE_MAX_BONDS,                 4
+/* Pause after 3 failed pairings: flat for a random PIN (a stranger must not lock the owner
+ * out, yet cannot try more than ~3000 PINs a day), growing for a fixed PIN. */
+.equ BLE_LOCKOUT_RANDOM_MS,         30000
 .equ BLE_LOCKOUT_BASE_MS,           60000
 .equ BLE_LOCKOUT_MAX_MS,            3600000
 

@@ -388,6 +388,10 @@ typedef struct {
 
 _Static_assert(sizeof(OtaPolicy) == 24, "OtaPolicy size");
 
+/* Entropy pool behind hal_rng_fill (rng_pool.c) */
+void mc_rng_pool_stir(const u8 *data, u32 len);
+void mc_rng_pool_extract(u8 *dst, u32 len, u32 extra);
+
 /* Repeater MCRS storage */
 extern OtaPolicy g_rptr_ota_policy;
 extern u8  g_rptr_ota_roots[128];

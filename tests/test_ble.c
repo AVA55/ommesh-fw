@@ -463,6 +463,9 @@ int test_main(void) {
     CHECK(ble_lockout(g_ble) >= 180000u, "smp_lockout_120s");
     rlen = mc_ble_handle_smp(g_ble, 182999u, smp_preq, 7, rsp, sizeof(rsp));
     CHECK(rlen == 2 && rsp[0] == 0x05 && rsp[1] == SMP_ERR_REPEATED_ATTEMPTS, "smp_lockout_120s_enforced");
+    /* Long after it expired the lockout must not come back when the ms clock wraps around */
+    rlen = mc_ble_handle_smp(g_ble, 183100u + 0x80000000u, smp_preq, 7, rsp, sizeof(rsp));
+    CHECK(rlen == 7 && rsp[0] == 0x02, "smp_lockout_not_back_after_24_days");
     t_pass("smp_lockout_backoff_60s_to_120s");
 
     t_puts("=== ALL BLE HOST TESTS PASSED ===\n");

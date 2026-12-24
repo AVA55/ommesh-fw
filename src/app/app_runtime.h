@@ -187,6 +187,8 @@ static inline u32 app_plat_ble_pin_default(u32 pin) {
     if (pin == 0u && (MC_HAS_WIFI || (g_board_desc.hw_caps & HW_CAP_DEFAULT_PIN_123456))) return 123456u;
     return pin;
 }
+/* 32 random bytes for a new node identity; slower than hal_rng_fill, see app_runtime.c */
+void app_rt_identity_seed(u8 seed32[32]);
 static inline u32 app_plat_comp_store_base(void) {
     return g_app_plat.comp_base_ptr ? *g_app_plat.comp_base_ptr : g_board_desc.comp_store_base;
 }

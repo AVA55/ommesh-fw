@@ -107,6 +107,12 @@ void mc_ble_set_peer_addr(BleHost *h, u8 kind, const u8 *addr6_air) {
 /* ============================================================================
  * SMP LESC Passkey Pairing State Machine + Lockout Backoff
  * ============================================================================ */
+static u32 smp_locked_out(const BleHost *h, u32 now_ms) {
+    if (h->smp_fail_count < 3u) return 0u;
+    u32 left = h->lockout_until_ms - now_ms;    /* an expired deadline wraps to a huge value */
+    return (left != 0u && left <= (u32)BLE_LOCKOUT_MAX_MS) ? 1u : 0u;
+}
+
 static void smp_record_fail(BleHost *h, u32 now_ms) {
     if (h->smp_fail_count < 255u) h->smp_fail_count++;
     if (h->smp_fail_count >= 3u) {
@@ -168,7 +174,7 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
         if (h->smp_stage != (u8)SMP_STAGE_IDLE) {
             return smp_fail_rsp(h, (u8)SMP_ERR_UNSPECIFIED, rsp, rsp_cap);
         }
-        if (h->smp_fail_count >= 3u && (i32)(now_ms - h->lockout_until_ms) < 0) {
+        if (smp_locked_out(h, now_ms)) {
             return smp_fail_rsp(h, (u8)SMP_ERR_REPEATED_ATTEMPTS, rsp, rsp_cap);
         }
         u8 io = req[1], oob = req[2], auth = req[3], ksz = req[4];
