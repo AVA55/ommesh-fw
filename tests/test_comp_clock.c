@@ -75,11 +75,12 @@ void app_rt_gps_1hz_tick(u32 ms) { (void)ms; }
 void app_rt_refresh_ui(u32 ms) { (void)ms; }
 
 #if !MC_HAS_WIFI
-static u32 s_ble_ota_calls, s_ble_ota_pin, s_ble_ota_ms;
-void app_start_ble_ota(u32 pin, u32 now_ms) {
+static u32 s_ble_ota_calls, s_ble_ota_no_pin, s_ble_ota_ms;
+u32 app_start_ble_ota(u32 no_pin, u32 now_ms) {
     s_ble_ota_calls++;
-    s_ble_ota_pin = pin;
+    s_ble_ota_no_pin = no_pin;
     s_ble_ota_ms  = now_ms;
+    return 0u;
 }
 #endif
 
@@ -296,11 +297,11 @@ int test_main(void) {
         CHECK_EQ(rl, 5u, "no-wifi get ble.enabled default len");
         CHECK_MEM(resp, "> off", 5u, "no-wifi get ble.enabled default off");
 
-        s_ble_ota_calls = 0u; s_ble_ota_pin = 0u; s_ble_ota_ms = 0u;
+        s_ble_ota_calls = 0u; s_ble_ota_no_pin = 99u; s_ble_ota_ms = 0u;
         rn.uptime_ms = 43210u;
         rl = mc_repeater_cli(&rn, (const u8 *)"start ota", 9u, resp, sizeof(resp));
         CHECK_EQ(s_ble_ota_calls, 1u, "no-wifi start ota triggers BLE OTA");
-        CHECK_EQ(s_ble_ota_pin, 123456u, "no-wifi start ota pin 123456");
+        CHECK_EQ(s_ble_ota_no_pin, 0u, "no-wifi start ota requires pin");
         CHECK_EQ(s_ble_ota_ms, 43210u, "no-wifi start ota passes uptime_ms");
         CHECK_EQ(rl, 42u, "no-wifi start ota reply len");
         CHECK_MEM(resp, "OK - BLE OTA open 15m: 'NoWiFi' PIN 123456", 42u, "no-wifi start ota reply");

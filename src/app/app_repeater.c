@@ -238,8 +238,22 @@ static u32 rep_ble_deadline(u32 now_ms, u32 dur_ms) {
     return (dl == 0u || dl == 0xFFFFFFFFu) ? 1u : dl;
 }
 
-void app_start_ble_ota(u32 pin, u32 now_ms) {
+/* 0 or BLE_PIN_RANDOM: a new PIN per pairing on the screen; otherwise the board default. */
+static u32 rep_ble_pin(void) {
+    return app_plat_ble_pin_default(0u);
+}
+
+static void rep_put_ble_pin(u8 *resp, u32 cap, u32 *pos) {
+    u32 pin = rep_ble_pin();
+    if (pin == 0u || pin == BLE_PIN_RANDOM) mc_buf_puts(resp, cap, pos, "on screen");
+    else                                    mc_buf_put_u32(resp, cap, pos, pin);
+}
+
+/* Returns 1 when the PIN is shown on the screen instead of being the board default. */
+u32 app_start_ble_ota(u32 no_pin, u32 now_ms) {
+    u32 pin = no_pin ? 0u : rep_ble_pin();
     rep_start_ble(pin, 1u, rep_ble_deadline(now_ms, 900000u));
+    return (!no_pin && (pin == 0u || pin == BLE_PIN_RANDOM)) ? 1u : 0u;
 }
 
 void role_apply_ble_req(u32 now_ms) {
@@ -248,7 +262,7 @@ void role_apply_ble_req(u32 now_ms) {
     if (req == 0u) return;
     g_cli_prefs.ble_apply_req = 0u;
     if (req == 1u) {
-        rep_start_ble(123456u, 0u, 0xFFFFFFFFu);
+        rep_start_ble(rep_ble_pin(), 0u, 0xFFFFFFFFu);
     } else if (req == 2u) {
         role_stop_ble();
     }
@@ -268,8 +282,9 @@ void role_ble_watch(u32 now_ms) {
 static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 cap) {
     u32 pos = 0u;
     if (app_rt_eq_str(cmd, len, "ble on")) {
-        rep_start_ble(123456u, 0u, 0xFFFFFFFFu);
-        mc_buf_puts(resp, cap, &pos, "OK BLE ON  PIN: 123456");
+        rep_start_ble(rep_ble_pin(), 0u, 0xFFFFFFFFu);
+        mc_buf_puts(resp, cap, &pos, "OK BLE ON  PIN: ");
+        rep_put_ble_pin(resp, cap, &pos);
         return pos;
     }
     if (app_rt_eq_str(cmd, len, "ble off")) {
@@ -278,15 +293,20 @@ static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 
         return pos;
     }
     if (app_rt_eq_str(cmd, len, "ble status")) {
-        if (g_app_ble_active == 0u) mc_buf_puts(resp, cap, &pos, "> ble=off");
-        else if (hal_ble_is_connected()) mc_buf_puts(resp, cap, &pos, "> ble=on (connected) pin=123456");
-        else mc_buf_puts(resp, cap, &pos, "> ble=on (advertising) pin=123456");
+        if (g_app_ble_active == 0u) {
+            mc_buf_puts(resp, cap, &pos, "> ble=off");
+            return pos;
+        }
+        mc_buf_puts(resp, cap, &pos, hal_ble_is_connected() ? "> ble=on (connected) pin="
+                                                            : "> ble=on (advertising) pin=");
+        rep_put_ble_pin(resp, cap, &pos);
         return pos;
     }
 #if !MC_HAS_SW_BLE
     if (app_rt_eq_str(cmd, len, "fw ble") || app_rt_eq_str(cmd, len, "ble")) {
-        rep_start_ble(123456u, 1u, rep_ble_deadline(now_ms, 300000u));
-        mc_buf_puts(resp, cap, &pos, "OK BLE 300s PIN: 123456");
+        rep_start_ble(rep_ble_pin(), 1u, rep_ble_deadline(now_ms, 300000u));
+        mc_buf_puts(resp, cap, &pos, "OK BLE 300s PIN: ");
+        rep_put_ble_pin(resp, cap, &pos);
         return pos;
     }
 #else
@@ -314,7 +334,7 @@ static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 
         return pos;
     }
     if (app_rt_has_pfx(cmd, len, "fw ble")) {
-        rep_start_ble(123456u, 1u, rep_ble_deadline(now_ms, 300000u));
+        rep_start_ble(rep_ble_pin(), 1u, rep_ble_deadline(now_ms, 300000u));
         mc_buf_puts(resp, cap, &pos, "OK - BLE OTA window active");
         return pos;
     }
@@ -396,11 +416,11 @@ void role_on_ui_render_pre(u32 now_ms) { (void)now_ms; }
 
 void role_on_ui_action(u32 act, u32 now_ms) {
     if (act == 5u) {
-        rep_start_ble(123456u, 1u, rep_ble_deadline(now_ms, 300000u));
+        rep_start_ble(rep_ble_pin(), 1u, rep_ble_deadline(now_ms, 300000u));
     }
 #if MC_HAS_WIFI
     else if (act == 6u && g_spool_server.needs_format != 0u) {
-        rep_start_ble(123456u, 1u, rep_ble_deadline(now_ms, 300000u));
+        rep_start_ble(rep_ble_pin(), 1u, rep_ble_deadline(now_ms, 300000u));
     }
 #endif
 }
@@ -575,6 +595,7 @@ u32 role_poll_ble(u32 now_ms) {
         return 0u;
     }
     hal_ble_poll(now_ms);
+    if (app_plat_ble_ui_redraw() != 0u) app_rt_refresh_ui(now_ms);   /* PIN screen */
     u32 did_work = 0u;
     for (;;) {
         if (app_plat_ble_tx_ready() == 0u) break;
@@ -1067,7 +1088,7 @@ void role_on_boot_ready(NodeState *n, u32 now_ms, u32 trial_boot, u32 radio_ok) 
     app_plat_ota_prime_running_info();
 
     if (g_rptr_ble_en != 0u) {
-        rep_start_ble(123456u, 0u, 0xFFFFFFFFu);
+        rep_start_ble(rep_ble_pin(), 0u, 0xFFFFFFFFu);
     }
 
     g_last_adv_ms  = now_ms;

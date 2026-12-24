@@ -697,6 +697,9 @@
 .equ SMP_OP_PUBLIC_KEY,             0x0C
 .equ SMP_OP_DHKEY_CHECK,            0x0D
 .equ BLE_MAX_BONDS,                 4
+/* Passkey value "new random PIN for every pairing, shown on the screen". A fixed PIN
+ * leaks bit by bit to anyone who records one successful LESC passkey pairing. */
+.equ BLE_PIN_RANDOM,                0xFFFFFFFF
 /* Pause after 3 failed pairings: flat for a random PIN (a stranger must not lock the owner
  * out, yet cannot try more than ~3000 PINs a day), growing for a fixed PIN. */
 .equ BLE_LOCKOUT_RANDOM_MS,         30000
