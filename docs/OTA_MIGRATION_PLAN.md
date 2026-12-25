@@ -12,7 +12,7 @@
 | `heltec-v3` | ESP32-S3 (Xtensa) | `heltec-v3` | repeater, companion | Dual-slot (`.mcfw` / `.mcfd`) | **Авто (3 бута)** + `fw rollback` | То же |
 | `heltec-paper` | ESP32-S3 (Xtensa) | `heltec-paper` | repeater, companion | Dual-slot (`.mcfw` / `.mcfd`) | **Авто (3 бута)** + `fw rollback` | То же |
 | `t3s3` | ESP32-S3 (Xtensa) | `t3s3` | repeater, companion | Dual-slot (`.mcfw` / `.mcfd`) | **Авто (3 бута)** + `fw rollback` | То же |
-| `xiao-c6` | ESP32-C6 (RV32) | `xiao-c6` | repeater, companion | Dual-slot (`.mcfw` / `.mcfd`) | **Авто (3 бута)** + `fw rollback` | Wi-Fi `start ota`, LoRa, USB/TCP (BLE пока через USB/ATT-туннель) |
+| `xiao-c6` | ESP32-C6 (RV32) | `xiao-c6` | repeater, companion | Dual-slot (`.mcfw` / `.mcfd`) | **Авто (3 бута)** + `fw rollback` | Wi-Fi `start ota`, LoRa, USB/TCP, нативный BLE |
 | `t-echo` | nRF52840 + QSPI (ARM) | `t-echo` | repeater, companion | QSPI swap `MCRS-IN2` (`.mcfw` / `.mcfd`) | **Авто (3 бута)** + `fw rollback` | SoftDevice S140 BLE + QSPI staging `0x110000` (896 KiB) |
 | `promicro` | nRF52840 (ARM) | `promicro` | repeater, companion | **Только дельта `.mcfd`** (`MCIP`) | **`--allow-no-rollback`** | `meshcore-rs >= 0.9.0-dev.24` (с #25); при старте компаньон сам делает `MCRS-LNT` `take_back()` |
 | `t114` | nRF52840 (ARM) | `heltec-t114` | repeater, companion | **Только дельта `.mcfd`** (`MCIP`) | **`--allow-no-rollback`** | То же |
@@ -40,7 +40,7 @@ $env:MCFW_ROOT    = "7da3cdc4aca52140a5e650646d58df737625536027bd16e78fa50f1b88a
 python tools/verify_all.py --json-out build/verify-report.json
 ```
 Что это гарантирует:
-- В `.mcrs`, `OTA_INFO (0xF5)`, `MCRS SUB_INFO (0x70 0x00)` и `ReleasePolicy.min_counter` всех 18 прошивок зашит `counter = 300` (выше боевого `r291`).
+- В `.mcrs`, `OTA_INFO (0xF5)`, `MCEP SUB_INFO (0x70 0x00)` и `ReleasePolicy.min_counter` всех 18 прошивок зашит `counter = 300` (выше боевого `r291`).
 - Вшитый дефолтный `MCFW_ROOT = 7da3cdc4...` активен сразу после загрузки на всех 3 ISA (если в flash `Prefs` явно прописан другой `ota_root=`, приоритет у flash, как в `meshcore-rs`).
 
 ### Шаг 2.3. Упаковать и подписать `.mcfw` + `.mcfd` (проверяет совпадение fingerprint `7da3cdc4...`)

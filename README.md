@@ -6,9 +6,9 @@
 
 # 🦊 ommesh-fw — Bare-Metal прошивка Ommesh на Freestanding C и ассемблере
 
-**Полная bare-metal прошивка с поддержкой протокола [MeshCore](https://github.com/meshcore-dev/MeshCore) и расширений [meshcore-rs](https://github.com/cm4ker/meshcore-rs), сочетающая единое ядро на freestanding C (без `libc` и динамической кучи) с рукописным ассемблером для криптографии, HAL и бесблобовых радиоконтроллеров сразу под 3 процессорные архитектуры (`ARM Thumb-2`, `RISC-V RV32`, `Xtensa LX7`).**
+**Полная bare-metal прошивка с поддержкой протокола [MeshCore](https://github.com/meshcore-dev/MeshCore) и расширений **MCEP v4**, сочетающая единое ядро на freestanding C (без `libc` и динамической кучи) с рукописным ассемблером для криптографии, HAL и бесблобовых радиоконтроллеров сразу под 3 процессорные архитектуры (`ARM Thumb-2`, `RISC-V RV32`, `Xtensa LX7`).**
 
-> Версии `ommesh-fw` нумеруются последовательно (`1`, `2`, `3`, …) с сохранением обратной совместимости по протоколу. Сопоставление каждой версии с коммитами поддержки протокола публикуется на **[fw.ommesh.ru](https://fw.ommesh.ru)** (и в [`compat.json`](compat.json)).
+> Версии `ommesh-fw` нумеруются последовательно (`1`, `2`, `3`, …) с сохранением обратной совместимости по протоколу. Сопоставление версий с коммитами поддержки протокола и справочник CLI-команд публикуются на **[fw.ommesh.ru](https://fw.ommesh.ru)** ([команды консоли](https://fw.ommesh.ru/commands), локально — [`docs/CLI_COMMANDS.md`](docs/CLI_COMMANDS.md) и [`compat.json`](compat.json)).
 
 [![Architecture: Freestanding C + ASM](https://img.shields.io/badge/Architecture-Freestanding_C_%2B_ASM-00d8ff?style=for-the-badge)](#архитектура-и-структура-исходников)
 [![Zero SDK / Zero Blobs / Zero Heap](https://img.shields.io/badge/SDK_%2F_Blobs_%2F_Heap-Zero_(No_libc)-ff5f56?style=for-the-badge)](#архитектура-и-структура-исходников)
@@ -32,7 +32,7 @@
   - Вся общая логика протокола, сетевой стек `802.11`/`WPA2`/`TCP/IP`/`MQTT`, хост-стек `BLE LESC`, потоковая дельта-OTA, хранилище `MCRS`/`MCLG`, драйверы радио (`SX1262`/`LR2021`) и 9 I2C-сенсоров, русский UI и приложения вынесены в **единую кросс-архитектурную кодовую базу на freestanding C** (`-ffreestanding -nostdlib -fno-builtin -Oz/-Os`) без `libc`, `malloc` и кучи — только статические таблицы фиксированного размера в SRAM.
 - **В 2.2–8.9 раз компактнее аналогов на Rust/C++ (и на 60% меньше кода, чем тройной ассемблер):** отказ от тройного дублирования бизнес-логики сократил исходники прошивки почти на **120 000 строк**, сохранив (а на ESP32-S3 и компаньонах nRF52840 / ESP32-C6 — даже дополнительно уменьшив) минимальный размер готовых бинарных образов.
 - **Бесшовный переход с `meshcore-rs` (по USB и напрямую по OTA):** при прошивке поверх `meshcore-rs` узел сам читает разделы `MCRS` (`Identity`, `Prefs`, `Channels`, `Clock`), `MCUI v2`, `MCRS-LNT` и журнал контактов `MCLG`, мгновенно выходя в эфир со старым ключом, именем, частотой и всеми каналами (подробный регламент миграции — в [`docs/OTA_MIGRATION_PLAN.md`](docs/OTA_MIGRATION_PLAN.md)).
-- **Полный паритет консольного API и протокола (`compat.json`):** перенесены консольные команды и ключевые возможности `MeshCore C++` (read-only пароль и сохранённый `ACL`, подписки на телеметрию, периодический GPS и `GpsGuard`, RTC guard, `advert.loc`, `adc.multiplier`, `ble.name`, дробный `tz.offset`, `Scope 0`, фильтрация LoRa без CRC) и `meshcore-rs` (хранилище `MCRS`/`MCLG`, `MCRS v3`, потоковая дельта-OTA, `TimeServe`, `BLE LESC`, внутренняя температура МК в `CayenneLPP`).
+- **Полный паритет консольного API и протокола ([`compat.json`](compat.json), [`docs/CLI_COMMANDS.md`](docs/CLI_COMMANDS.md), [fw.ommesh.ru/commands](https://fw.ommesh.ru/commands)):** перенесены консольные команды и ключевые возможности `MeshCore C++` (read-only пароль и сохранённый `ACL`, подписки на телеметрию, периодический GPS и `GpsGuard`, RTC guard, `advert.loc`, `adc.multiplier`, `ble.name`, дробный `tz.offset`, `Scope 0`, фильтрация LoRa без CRC) и расширения **ommesh-fw / MCEP v4** (хранилище `MCRS`/`MCLG`, потоковая дельта-OTA, `TimeServe`, `BLE LESC`, звуковые и световые оповещения компаньона, офлайн-архив `MCSP v2.3` Spooler, защита АКБ `batt.cutoff`/`batt.resume`/`batt.sleep`, настройки экрана `screen.timeout`/`screen.home`, внутренняя температура МК в `CayenneLPP`).
 
 <div align="center">
   <img src="docs/images/size-comparison.jpg" alt="Firmware Size Comparison — ommesh-fw up to 9x smaller" width="100%" />
@@ -66,8 +66,8 @@
 |---|---|:---:|:---:|:---:|
 | **Криптография** (`SHA-256/512`, `HMAC`, `AES-128`, `Ed25519`, `X25519` + кеш, `NIST P-256`) | **Pure ASM** | ✅ | ✅ | ✅ |
 | **LoRa-радио** (`CAD`, динамический `CR`, фильтрация без CRC, FEM) | **C + ASM SPI** | ✅ `SX1262` + FEM | ✅ `LR2021` | ✅ `SX1262` + FEM |
-| **Роли узла** (`Repeater`, `Room Server`, `Companion v14` + `MCRS v3`) | **Freestanding C** | ✅ | ✅ | ✅ |
-| **Консоль и удалённый админ** (полный паритет CLI `MeshCore C++` / `meshcore-rs`, `ro.password`, `ACL`) | **Freestanding C** | ✅ | ✅ | ✅ |
+| **Роли узла** (`Repeater`, `Room Server`, `Companion v14` + `MCEP v4`) | **Freestanding C** | ✅ | ✅ | ✅ |
+| **Консоль и удалённый админ** (полный паритет CLI MeshCore v1.19+ и `ommesh-fw`, `ro.password`, `ACL`, [справочник](docs/CLI_COMMANDS.md)) | **Freestanding C** | ✅ | ✅ | ✅ |
 | **Хост-стек BLE LESC** (`ATT/GATT NUS`, `SMP Passkey` 20 раундов, `P-256`, `RPA/IRK`) | **C + ASM `p256`/`aes`** | ✅ | ✅ | ✅ |
 | **Нативный радиоконтроллер BLE на железе** | **Pure ASM** | ✅ `SoftDevice S140` | ⏳ *(хост готов, ASM BLE 5.3 LL в работе)* | ✅ **Pure-ASM BLE 5.0** *(0 блобов, TDM с Wi-Fi)* |
 | **Бесблобовый Wi-Fi 802.11** (STA/AP, `WPA2-PSK`, `ARP`/`IPv4`/`UDP`/`DHCP`/`DNS`/`TCP`) | **ASM WMAC + C стек** | ➖ *(нет Wi-Fi в SoC)* | ✅ **Zero-Blob WMAC** | ✅ **Zero-Blob WMAC** |
@@ -76,9 +76,10 @@
 | **Потоковая дельта-OTA** (`zlib` + `bsdiff40`, `Ed25519 MCFW`, `MCIP`, миграция `meshcore-rs`) | **C + ASM установщики** | ✅ USB / BLE / LoRa + установщики | ✅ USB / LoRa / Wi-Fi TCP | ✅ USB / BLE / LoRa / Wi-Fi TCP |
 | **Отказоустойчивое хранилище** (`MCRS`/`MCLG`, `MCUI v2`, `MCRS-LNT`, миграция `LittleFS`) | **C + ASM Flash/QSPI** | ✅ + внешняя `QSPI` (T-Echo) | ✅ | ✅ |
 | **Русский UI и экраны** (автосон, `2×` шрифты, экраны `OTA` и `BLE PIN`) | **C + ASM Display HAL** | ✅ OLED / TFT / E-Paper | ➖ *(headless плата)* | ✅ OLED / E-Paper |
-| **Звук и свет компаньона** (`Tiny` пьезо «Один пин»/«Мост`, внешний/встроенный LED, тихие часы, [схемы подключения](docs/alerts/README.md)) | **C + Hardware PWM/LEDC** | ✅ `PWM1/PWM2` EasyDMA | ✅ `LEDC` 40 МГц XTAL | ✅ `LEDC` 40 МГц XTAL |
+| **Звук и свет компаньона** (`Tiny` пьезо «Один пин»/«Мост`, внешний/встроенный LED, тихие часы, оффлайн-напоминание, [схемы подключения](docs/alerts/README.md)) | **C + Hardware PWM/LEDC** | ✅ `PWM1/PWM2` EasyDMA | ✅ `LEDC` 40 МГц XTAL | ✅ `LEDC` 40 МГц XTAL |
+| **Офлайн-архив сообщений (`MCSP v2.3` / Spooler)** (репитер-спулер в NOR Flash + прокси компаньона `MCEP 0x0B`, [RFC](docs/RFC_OFFLINE_CATCHUP.md)) | **Freestanding C + Flash** | ✅ прокси компаньона | ✅ Spooler + прокси | ✅ Spooler + прокси |
 | **GPS и телеметрия** (когерентный `NMEA`, `GpsGuard`, 9 I2C-чипов `CayenneLPP`, `ADC`, `TSENS/TEMP`) | **C + ASM I2C/ADC** | ✅ | ✅ | ✅ |
-| **Энергосбережение** (`WFI`/`waiti`, `Modem-Sleep`, 40 МГц idle, гашение дисплея) | **C + ASM Clock/PM** | ✅ `WFI` + автосон экрана | ✅ `waiti` + `Modem-Sleep` | ✅ `waiti` + `Deep Modem-Sleep` + автосон |
+| **Энергосбережение и защита АКБ** (`WFI`/`waiti`, `Modem-Sleep`, `batt.cutoff`/`batt.resume`/`batt.sleep`, `screen.timeout`/`screen.home`) | **C + ASM Clock/PM** | ✅ `WFI` + автосон экрана | ✅ `waiti` + `Modem-Sleep` | ✅ `waiti` + `Deep Modem-Sleep` + автосон |
 | **Хост-консоль** (Serial / автосброс в загрузчик) | **Pure ASM HAL** | ✅ USB CDC-ACM (`USBD`) | ✅ USB-Serial/JTAG | ✅ USB-Serial/JTAG / UART0 |
 | **Автоматическая верификация в QEMU** (11 кросс-архитектурных сюитов × 3 ISA) | **QEMU CI** | ✅ PASS | ✅ PASS | ✅ PASS |
 
@@ -112,10 +113,10 @@
   - `promicro-installer` (~2.6 КБ) — в **~4.6× меньше** лимита загрузочного раздела 12 КБ;
   - `t-echo-installer` (~2.2 КБ, QSPI XIP + NVMC) — в **~5.6× меньше** лимита загрузочного раздела 12 КБ.
 
-### 📡 Полный стек MeshCore + расширения `meshcore-rs`
-- **Репитер и Room Server:** маршрутизация `FLOOD` / `DIRECT` / `TRANSPORT_FLOOD` / `TRACE` / `MULTIPART`, детектор петель, лимит 63 хопов, настраиваемый фильтр дубликатов (`seen.size`), общий бюджет эфира `dutycycle` между репитером и комнатой, динамический `CR` по `SNR` (`4/5`..`4/8`), региональные хэштег-коды (`#Europe`, `#Russia` и др.), `Scope 0`, встроенный `Room Server`, `ro.password` + сохранённый `ACL`, защита от перебора пароля и полный паритет консольного API `MeshCore C++` / `meshcore-rs`.
-- **Компаньон (протокол v14 + MCRS v3 `0x70`):** групповые каналы (`GRP_TXT`), личные сообщения с авто-подтверждением (`TXT_MSG` + `ACK`), бинарные датаграммы `PEER_DATA (0x38)`, 32-слотовая таблица ожидаемых `ACK`, `flood.guard`, `rtpath`, пагинация `SUB_ACL_PAGE`, реакции, сохранение состояния UI/GPS в `MCUI v2`.
-- **Время, датчики и русский UI:** подписанная синхронизация времени `meshcore-time/1` + шлюз `TimeServe`, отказоустойчивое NOR-хранилище (`MCRS` / `MCLG`, миграция ключей из `LittleFS v1`, коды сбоев `E01..E08`), телеметрия `CayenneLPP` по подписке (единый драйвер 9 I2C-чипов: `INA219`, `INA226`, `INA3221`, `BME280`, `BMP280`, `SHT3x`/`SHT4x`, `DS3231`, `AHT20` и др., внутренняя температура МК `TSENS`/`TEMP`, eFuse/oversampled `ADC` АКБ), когерентный NMEA GPS-парсер с `GpsGuard` и русский страничный интерфейс для `SSD1306` OLED, `ST7735`/`ST7789` IPS TFT и `SSD1680`/`SSD1681`/`SSD1682` E-Paper (с двукратными шрифтами на больших экранах и автовыключением).
+### 📡 Полный стек MeshCore + расширения MCEP v4 и ommesh-fw
+- **Репитер и Room Server:** маршрутизация `FLOOD` / `DIRECT` / `TRANSPORT_FLOOD` / `TRACE` / `MULTIPART`, детектор петель, лимит 63 хопов, настраиваемый фильтр дубликатов (`seen.size`), общий бюджет эфира `dutycycle` между репитером и комнатой, динамический `CR` по `SNR` (`4/5`..`4/8`), региональные хэштег-коды (`#Europe`, `#Russia` и др.), `Scope 0`, встроенный `Room Server`, `ro.password` + сохранённый `ACL`, защита от перебора пароля, **офлайн-архив `MCSP v2.3` (Spooler)** в выделенном разделе NOR Flash ([`docs/RFC_OFFLINE_CATCHUP.md`](docs/RFC_OFFLINE_CATCHUP.md)), защита батареи от глубокого разряда (`batt.cutoff` / `batt.resume` / `batt.sleep`) и полный справочник консольного API ([`docs/CLI_COMMANDS.md`](docs/CLI_COMMANDS.md) · [fw.ommesh.ru/commands](https://fw.ommesh.ru/commands)).
+- **Компаньон (протокол v14 + MCEP v4 `0x70`):** групповые каналы (`GRP_TXT`), личные сообщения с авто-подтверждением (`TXT_MSG` + `ACK`), бинарные датаграммы `PEER_DATA (0x38)`, 32-слотовая таблица ожидаемых `ACK`, `flood.guard`, `rtpath`, пагинация `SUB_ACL_PAGE`, управляемая очередь TX (`0x70 0x09/0x0A`), прокси офлайн-догонки `MCSP v2.3` (`0x70 0x0B`), **звуковые и световые оповещения** (`alert` / `set alert.*`, BLE-фокус `0x70 0x07`, тихие часы, оффлайн-напоминания — см. [`docs/alerts/README.md`](docs/alerts/README.md) и [`docs/COMPANION_ALERTS_MCEP.md`](docs/COMPANION_ALERTS_MCEP.md)), настраиваемый таймер и стартовая страница экрана (`screen.timeout`, `screen.home`, `ui.show_clock`), реакции и сохранение состояния UI/GPS в `MCUI v2`.
+- **Время, датчики и русский UI:** подписанная синхронизация времени `meshcore-time/1` + шлюз `TimeServe`, отказоустойчивое NOR-хранилище (`MCRS` / `MCLG`, миграция ключей из `LittleFS v1`, коды сбоев `E01..E08`), телеметрия `CayenneLPP` по подписке (единый драйвер 9 I2C-чипов: `AHTX0`, `BME280`, `BMP280`, `SHTC3`, `SHT4X`, `INA219`, `INA226`, `SHT3X`, `DS3231`, внутренняя температура МК `TSENS`/`TEMP`, eFuse/oversampled `ADC` АКБ), когерентный NMEA GPS-парсер с `GpsGuard` и русский страничный интерфейс для `SSD1306` OLED, `ST7735`/`ST7789` IPS TFT и `SSD1680`/`SSD1681`/`SSD1682` E-Paper (с двукратными шрифтами на больших экранах, автовыключением `screen.timeout` и выбором домашнего экрана `screen.home`).
 
 **Периодические анонсы компаньона** (не требуют телефона). Таймеры независимы, по умолчанию оба выключены, в том числе после обновления со старой прошивки.
 
@@ -158,14 +159,14 @@
 | `promicro-companion` | ARM / nRF52840 | SX1262 | OLED 128×64 (`SSD1306`) | LoRa + `S140 BLE` | **~2.3×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
 | `t-echo-repeater` | ARM / nRF52840 | SX1262 | E-Paper 200×200 (`SSD1681`) + QSPI + GPS | LoRa + `S140 BLE` | **~2.7×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
 | `t-echo-companion` | ARM / nRF52840 | SX1262 | E-Paper 200×200 (`SSD1681`) + QSPI + GPS | LoRa + `S140 BLE` | **~2.7×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
-| `t114-repeater` | ARM / nRF52840 | SX1262 | TFT 240×135 (`ST7789`) | LoRa + `S140 BLE` | **~2.2×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
-| `t114-companion` | ARM / nRF52840 | SX1262 | TFT 240×135 (`ST7789`) | LoRa + `S140 BLE` | **~2.3×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
+| `t114-repeater` | ARM / nRF52840 | SX1262 | TFT 240×135 (`ST7789`) + GPS | LoRa + `S140 BLE` | **~2.2×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
+| `t114-companion` | ARM / nRF52840 | SX1262 | TFT 240×135 (`ST7789`) + GPS | LoRa + `S140 BLE` | **~2.3×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
 | `t096-companion` | ARM / nRF52840 | SX1262 + `KCT8103L` | TFT 160×80 (`ST7735`) | LoRa + `S140 BLE` | **~2.3×** | **Проверен в живом эфире 868 МГц** + UF2 OK |
 | `mesh-pocket-companion` | ARM / nRF52840 | SX1262 | E-Paper 250×122 (`SSD1680`) | LoRa + `S140 BLE` | **~2.3×** | UF2, `CRC16=0`, `MCRS-NRF` OK |
 | `xiao-c6-repeater` | RV32 / ESP32-C6 | Semtech `LR2021` | Headless + USB-Serial/JTAG | LoRa + **Zero-Blob Wi-Fi** | **~5.5×** | ESP32-C6 `esptool image_info` valid |
 | `xiao-c6-companion` | RV32 / ESP32-C6 | Semtech `LR2021` | Headless + USB-Serial/JTAG | LoRa + **Zero-Blob Wi-Fi** | **~5.3×** | ESP32-C6 `esptool image_info` valid |
-| `heltec-v4-repeater` | Xtensa / ESP32-S3 | SX1262 + FEM | OLED 128×64 (`SSD1306`) + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~8.8×** | ESP32-S3 `esptool image_info` valid |
-| `heltec-v4-companion` | Xtensa / ESP32-S3 | SX1262 + FEM | OLED 128×64 (`SSD1306`) + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~8.9×** | ESP32-S3 `esptool image_info` valid |
+| `heltec-v4-repeater` | Xtensa / ESP32-S3 | SX1262 + FEM | OLED 128×64 (`SSD1306`) + GPS + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~8.8×** | ESP32-S3 `esptool image_info` valid |
+| `heltec-v4-companion` | Xtensa / ESP32-S3 | SX1262 + FEM | OLED 128×64 (`SSD1306`) + GPS + USB | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~8.9×** | ESP32-S3 `esptool image_info` valid |
 | `heltec-v3-repeater` | Xtensa / ESP32-S3 | SX1262 | OLED 128×64 (`SSD1306`) + UART0 | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~7.2×** | ESP32-S3 `esptool image_info` valid |
 | `heltec-v3-companion` | Xtensa / ESP32-S3 | SX1262 | OLED 128×64 (`SSD1306`) + UART0 | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~7.2×** | ESP32-S3 `esptool image_info` valid |
 | `heltec-paper-repeater` | Xtensa / ESP32-S3 | SX1262 | E-Paper 250×122 (`SSD1682`) + UART0 | LoRa + **Zero-Blob Wi-Fi + BLE 5.0** | **~7.2×** | ESP32-S3 `esptool image_info` valid |
@@ -199,7 +200,7 @@ flowchart TB
     subgraph CORE["Единое ядро на Freestanding C (src/* — 0 libc, 0 heap, 0 SDK)"]
         MESH["MeshCore & CLI (src/core, src/app)<br/>Packet Codec • SeenTable • Flood/Direct/Trace<br/>Full CLI Parity + ACL • Companion v14 • Room Server"]
         NET["Сеть, BLE Host и OTA (src/net, src/ble, src/ota)<br/>802.11 + WPA2-PSK + TCP/IP + MQTT Uplink<br/>BLE LESC NUS/SMP • Streaming OTA (zlib + bsdiff40 + MCIP)"]
-        EXT["Радио, датчики, хранилище и UI (src/radio, src/hal, src/proto, src/runtime)<br/>SX1262 / LR2021 • 9-Chip I2C Sensors • MCRS v3 / Regions / TimeSync<br/>NOR Safe Store / MCUI v2 • CayenneLPP • GPS • Русский UI"]
+        EXT["Радио, датчики, хранилище и UI (src/radio, src/hal, src/proto, src/runtime)<br/>SX1262 / LR2021 • 9-Chip I2C Sensors • MCEP v4 / Spooler / Regions / TimeSync<br/>NOR Safe Store / MCUI v2 • CayenneLPP • GPS • Русский UI"]
     end
 
     HW --> ASM --> CORE
@@ -211,14 +212,14 @@ include/                  # Единые ассемблерные констан
 src/                      # Единая кросс-архитектурная кодовая база на Freestanding C (0 libc, 0 heap)
   ├── include/            # Внутренние заголовки (mc_types.h, mc_consts.h, mc_core.h, mc_ble.h, mc_net.h, ...)
   ├── runtime/            # Минимальный рантайм вместо libc: mem.c, str.c, math64.c
-  ├── core/               # packet.c, advert.c, radio_math.c, mesh.c, powersave.c, companion*.c,
+  ├── core/               # packet.c, advert.c, radio_math.c, mesh.c, powersave.c, companion*.c, comp_alerts.c,
   │                       #   repeater_{cli,admin,storage}.c, cli_{common,ext,net_ota,regions}.c, v119_cli.c, ...
   ├── ble/                # Хост-стек BLE LESC: ble_crypto.c (CMAC/f4/f5/f6/g2/ah), att.c (NUS), smp.c
   ├── net/                # Бесблобовый стек: wifi_mac.c, wpa2_crypto.c, net_ip.c, net_tcp.c,
   │                       #   wifi_apps.c, wifi_runtime.c, mqtt_uplink.c
-  ├── ota/                # inflate.c (DEFLATE/zlib), release.c (MCFW), inplace.c (MCIP), ota.c, fwshare.c
-  ├── proto/              # mcrs_ext.c, region_room.c, timesync.c, timeserve.c, bridge_net.c,
-  │                       #   storage_fs.c, lpp_sensors.c, gps_nmea.c, ui_{engine,canvas,resources}.c
+  ├── ota/                # inflate.c (DEFLATE/zlib), release.c (MCFW), inplace.c (MCIP), ota.c, fwshare.c, fwpull.c
+  ├── proto/              # mcep_ext.c, spooler.c, mcsp_proxy.c, region_room.c, timesync.c, timeserve.c,
+  │                       #   bridge_net.c, storage_fs.c, lpp_sensors.c, gps_nmea.c, ui_{engine,canvas,remote,resources}.c
   ├── radio/              # Драйверы LoRa-трансиверов: sx1262.c (ARM/Xtensa), lr2021.c (RV32)
   ├── hal/                # Единый 9-чиповый драйвер I2C-датчиков: i2c_sensors.c
   └── app/                # app_common.c (с inline SRAM NVMC self-updater), app_repeater.c, app_companion.c
@@ -240,6 +241,10 @@ tools/
   symbol_index.py         # Быстрая кросс-архитектурная навигация по символам, ссылкам и платам
   package_release.py      # Упаковка и подпись релизов (.mcfw + .mcfd дельты) для fw.ommesh.ru
 docs/
+  CLI_COMMANDS.md         # Полный справочник консольных команд CLI (Repeater / Room Server / Companion)
+  COMPANION_ALERTS_MCEP.md # Спецификация оповещений компаньона и MCEP v4
+  alerts/README.md        # Схемы подключения пьезопищалки и внешнего LED для всех 10 плат
+  RFC_OFFLINE_CATCHUP.md  # Спецификация офлайн-доставки сообщений MCSP v2.3 (Spooler + MCEP 0x0B)
   FLOWS.md                # Карта плат и сквозные потоки подсистем
   OTA_MIGRATION_PLAN.md   # Регламент OTA-миграции флота с meshcore-rs на ommesh-fw
   SYMBOL_MAP.md           # Кросс-архитектурная карта символов

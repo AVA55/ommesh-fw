@@ -2,7 +2,7 @@
 
 | Поле | Значение |
 |---|---|
-| **Редакция / Статус** | **v2.1 (Прототип в ветке `feat/mcsp-offline-catchup`)** — учтены все 7 правок повторного ревью v2.0 |
+| **Редакция / Статус** | **v2.3 (Реализовано и слито в `main`)** — учтены все 7 правок ревью v2.0, MCSP v2.2 и MCSP v2.3 (`MCEP 0x0B`) |
 | **Базовый срез кода** | `ommesh-fw` (`cm4ker/ommesh-fw` @ `0dedd78`) · MeshCore v1.19.0 wire format |
 | **Область пилота (Этап 1)** | Опция `set spooler on` на Repeater (`heltec-v3`), 1-hop `DIRECT`, ручной запуск, тексты `DM` + `GRP_TXT`, `K = 1` |
 | **Модель приватности** | Хранение шифротекстов **без передачи Спулеру приватных ключей участников и ключей закрытых каналов** *(метаданные тегов/длин/времени и публичный `#public` видны Спулеру)* |
@@ -274,7 +274,7 @@
 | `src/core/repeater_admin.c` | Отдельная ветка `spooler_acl` для `op = 0x0A, 0x0C` до админ-диспетчера (не ослабляя ACL управления); явный 1-hop `DIRECT` ответ без авто-отката на `FLOOD` |
 | `src/core/comp_rx.c` + `src/core/comp_state.c` + `src/core/companion.c` | Перехват `MCSP_RESP_PAGE` (+ `recent_req_tags[8]`) до 174Б бинарного пути и `STATUS`/`LOGIN`; пометка `MSG_ORIGIN_ARCHIVE` и приоритетное вытеснение архива в `comp_state.c`; чистый `mc_companion_ingest_archived()`, раздельный `DeliveredRing`, стат. буфер фрагментов 184Б |
 | `src/core/tx_queue.c` + `src/proto/mcep_ext.c` | Низкоприоритетная постановка ответов MCSP через общий duty-бюджет; различение `TX_DONE / DEFERRED / CANCELLED` для отсчёта таймаута ACK |
-| `src/proto/timesync.c` + `src/core/cli_ext.c` | Использование `clock_qual` и `boot_gen` (учёт ненулевого `rtc_sec` на старте); CLI `set spooler on\|off`, `spooler acl add\|del\|list`, `spooler stats`, `spooler ttl <h>`, `spooler clear` |
+| `src/proto/timesync.c` + `src/proto/spooler.c` | Использование `clock_qual` и `boot_gen` (учёт ненулевого `rtc_sec` на старте); CLI `get spooler`, `set spooler on\|off`, `set spooler mode public\|acl`, `spooler format`, `spooler acl add\|del\|list`, `spooler stats`, `spooler ttl <1..720>`, `spooler clear` |
 
 ---
 

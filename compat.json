@@ -24,7 +24,7 @@
           "short": "50e1f91",
           "date": "2026-12-04",
           "pr": 68,
-          "summary": "Хранилище MCRS/MCLG, MCRS v3, потоковая дельта-OTA (bsdiff40 + zlib + MCIP), TimeServe, BLE LESC, температура МК в CayenneLPP"
+          "summary": "Хранилище MCRS/MCLG, MCEP v4, потоковая дельта-OTA (bsdiff40 + zlib + MCIP), TimeServe, BLE LESC, звуковые и световые оповещения компаньона, офлайн-архив MCSP v2.3 (Spooler), защита АКБ (batt.cutoff/resume/sleep), температура МК в CayenneLPP"
         }
       }
     }

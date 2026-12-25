@@ -1,6 +1,6 @@
 # AGENTS.md — ommesh-fw Bare-Metal C + Assembly Guide
 
-This repository (`meshcore_asm` / `ommesh-fw`) is a **bare-metal hybrid Freestanding C + Hand-Written Assembly** implementation of MeshCore (MeshCore-RS / v1.19+ wire & CLI parity) across **3 CPU ISAs** (`arm`, `rv32`, `xtensa`) and **10 hardware boards**, with **zero SDKs, zero libc/heap, and zero Espressif binary blobs**.
+This repository (`meshcore_asm` / `ommesh-fw`) is a **bare-metal hybrid Freestanding C + Hand-Written Assembly** implementation of MeshCore (v1.19+ & MCEP v4 wire & CLI parity) across **3 CPU ISAs** (`arm`, `rv32`, `xtensa`) and **10 hardware boards**, with **zero SDKs, zero libc/heap, and zero Espressif binary blobs**.
 
 ---
 
@@ -21,7 +21,7 @@ This repository (`meshcore_asm` / `ommesh-fw`) is a **bare-metal hybrid Freestan
    python tools/symbol_index.py --largest 20                      # largest functions to watch/decompose
    python tools/symbol_index.py --write-doc                       # regenerate docs/SYMBOL_MAP.md after moving/adding symbols
    ```
-3. **Static references**: `docs/SYMBOL_MAP.md` (cross-ISA symbol map), `docs/OTA_MIGRATION_PLAN.md`, `docs/ABI_SPEC.md`, and `docs/PHASE2_MESHCORE_RS_SPEC.md`.
+3. **Static references**: `docs/CLI_COMMANDS.md` (authoritative CLI catalog), `docs/SYMBOL_MAP.md` (cross-ISA symbol map), `docs/OTA_MIGRATION_PLAN.md`, `docs/ABI_SPEC.md`, and `docs/PHASE2_MESHCORE_RS_SPEC.md`.
 
 ---
 
@@ -71,7 +71,7 @@ python tools/emu.py --arch arm --role companion --tcp 5555
 python tools/emu.py --arch xtensa --role repeater
 python tools/emu.py --mesh-demo
 
-# End-to-end meshnet/MCRS v2/v3 & powersaving protocol conformance (emulator OR live USB boards):
+# End-to-end meshnet/MCEP v4 & powersaving protocol conformance (emulator OR live USB boards):
 python tools/proto_conformance.py --emu all
 python tools/proto_conformance.py --emu-mesh
 python tools/proto_conformance.py --port auto

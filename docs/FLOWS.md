@@ -93,7 +93,7 @@ Radio Driver Init & Poll:
   └─▶ Packet Decode, Dedup, Routing & Airtime Math:
         mc_pkt_* (core/packet.S), mc_mesh_* (core/mesh.S), mc_radio_* (core/radio_math.S)
         mc_advert_* (core/advert.S), mc_region_* / mc_room_* (proto/region_room.S)
-        mc_ack_table_* / mc_flood_guard_* / mc_duty_* (proto/mcrs_ext.S)
+        mc_ack_table_* / mc_flood_guard_* / mc_duty_* (src/proto/mcep_ext.c)
   └─▶ Role Consumers:
         Companion: mc_companion_rx_packet             (arch/<isa>/core/companion/comp_rx.inc)
         Repeater:  mc_repeater_rx_admin_pkt           (arch/<isa>/core/repeater_admin.S)
