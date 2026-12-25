@@ -782,14 +782,12 @@ void role_on_bin_frame(const u8 *body, u32 plen, u32 link, u32 now_ms) {
         mc_companion_ble_sync_request(now_ms, hal_ble_send_frame);
         return;
     }
-#ifdef MC_COMP_T096_BADGE
-    const u32 pending_before = (op == CMD_SYNC_NEXT_MESSAGE) ? mc_companion_ui_pending_messages() : 0u;
-#endif
     if (link == APP_LINK_SERIAL && op == CMD_SYNC_NEXT_MESSAGE && plen <= COMP_MAX_FRAME_SIZE) {
         (void)mc_companion_send_next_msg(comp_serial_send_body);
-#ifdef MC_COMP_T096_BADGE
-        if (pending_before != mc_companion_ui_pending_messages()) app_rt_refresh_ui(hal_millis());
-#endif
+        if (g_comp_ui_badge_dirty != 0u) {
+            g_comp_ui_badge_dirty = 0u;
+            app_rt_refresh_ui(hal_millis());
+        }
         return;
     }
 
@@ -842,11 +840,8 @@ void role_on_bin_frame(const u8 *body, u32 plen, u32 link, u32 now_ms) {
     if (out_len > 0u) {
         comp_send_reply(g_frm_out, out_len);
         comp_post_cmd_sync();
-        if (g_comp_screen_dirty != 0u
-#ifdef MC_COMP_T096_BADGE
-            || (op == CMD_SYNC_NEXT_MESSAGE && pending_before != mc_companion_ui_pending_messages())
-#endif
-        ) {
+        if (g_comp_screen_dirty != 0u || g_comp_ui_badge_dirty != 0u) {
+            g_comp_ui_badge_dirty = 0u;
             app_rt_refresh_ui(hal_millis());
         }
     }
@@ -882,9 +877,6 @@ u32 role_poll_ble(u32 now_ms) {
     if (g_app_ble_active == 0u) return 0u;
     u32 did_work = 0u;
     hal_ble_poll(now_ms);
-#ifdef MC_COMP_T096_BADGE
-    const u32 pending_before = mc_companion_ui_pending_messages();
-#endif
     if (app_plat_ble_epoch_changed() != 0u) {
         mc_companion_ble_sync_cancel();
         mc_companion_cancel_iter(COMP_LINK_BLE);
@@ -982,9 +974,10 @@ u32 role_poll_ble(u32 now_ms) {
         }
 #endif
     }
-#ifdef MC_COMP_T096_BADGE
-    if (pending_before != mc_companion_ui_pending_messages()) app_rt_refresh_ui(hal_millis());
-#endif
+    if (g_comp_ui_badge_dirty != 0u) {
+        g_comp_ui_badge_dirty = 0u;
+        app_rt_refresh_ui(hal_millis());
+    }
     return did_work;
 }
 

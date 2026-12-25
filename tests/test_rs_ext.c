@@ -98,6 +98,26 @@ extern u32  mc_sensor_eval_descriptor(const void *desc, const u8 *raw, u32 rlen,
 extern u32  mc_gps_parse_nmea(void *gps, const u8 *line, u32 len, u32 now_ms);
 extern u32  mc_ui_btn_event(void *btn, u32 down, u32 now_ms);
 extern u32  mc_ui_render(void *ui, const void *node, u32 now_ms, u8 *fb);
+extern u32  mc_ui_format_state(const void *node, u8 *out, u32 cap);
+extern u32  mc_companion_push_msg(const u8 *body, u32 body_len);
+extern u32  mc_companion_pop_msg(u8 *out_body);
+extern u32  mc_companion_send_next_msg(u32 (*queue)(const u8 *, u32));
+extern void mc_companion_record_ui_msg(u32 ts, const u8 *from_cstr, const u8 *text_ptr, u32 text_len);
+extern u32  mc_companion_ui_pending_messages(void);
+extern void mc_companion_ui_mark_seen(void);
+extern u32  g_msgq_head;
+extern u32  g_msgq_count;
+extern u32  g_ui_msg_count;
+extern u8   g_comp_ui_badge_dirty;
+
+static u32 g_badge_send_ok;
+static u32 g_badge_send_len;
+static u8  g_badge_send_op;
+static u32 badge_mock_send(const u8 *body, u32 len) {
+    g_badge_send_len = len;
+    g_badge_send_op = (len > 0u) ? body[0] : 0u;
+    return g_badge_send_ok;
+}
 
 /* ---------- Shared aligned buffers ---------- */
 static ALIGN4 u8 g_nodeA[NODE_STRUCT_SIZE];
@@ -1346,6 +1366,104 @@ int test_main(void) {
         CHECK_EQ(g_fl_viol, 0u, "rt_nor_rules_final");
 
         t_pass("repeater_exhaustive_flash_roundtrip");
+    }
+
+    /* 26. Tri-ISA Companion Home pending-message badge (sync decrement/clear + local seen + saturation) */
+    {
+        ALIGN4 u8 cui[40];
+        u8 st[256], pop_buf[260];
+        memset(cui, 0, sizeof(cui));
+        memset(g_nodeA, 0, sizeof(g_nodeA));
+        g_nodeA[NODE_OFF_ROLE] = MC_ADV_TYPE_CHAT;
+        wr_le32(g_nodeA + NODE_OFF_UPTIME_MS, 5000u);
+        cui[24] = 1u; /* UI_MODE_MANUAL lit */
+        cui[25] = 0u; /* page 0: Home */
+        cui[27] = MC_ADV_TYPE_CHAT;
+
+        g_msgq_head = 0u;
+        g_msgq_count = 0u;
+        g_ui_msg_count = 0u;
+        g_comp_ui_badge_dirty = 0u;
+
+        /* Render clean 0-unread baseline */
+        CHECK_EQ(mc_ui_render(cui, g_nodeA, 5000u, g_fb), 1u, "badge_render_0");
+        u32 h0 = t_fnv1a(g_fb, sizeof(g_fb));
+        CHECK_EQ(cui[33], 0u, "badge_unread_0");
+
+        /* Enqueue 1 DM (text), 1 CLI frame (non-text), 1 Channel msg (text) */
+        const u8 dm1[]  = { RESP_CODE_CONTACT_MSG_V3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0xFF, 0, 1, 0, 0, 0, 'a' };
+        const u8 cli1[] = { RESP_CODE_CONTACT_MSG_V3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0xFF, 1, 2, 0, 0, 0, 'c' };
+        const u8 ch1[]  = { RESP_CODE_CHANNEL_MSG_V3, 0, 0, 0, 0, 0xFF, 0, 3, 0, 0, 0, 'g' };
+        CHECK_EQ(mc_companion_push_msg(dm1, sizeof(dm1)), 1u, "badge_push_dm1");
+        mc_companion_record_ui_msg(100u, (const u8 *)"Alice", (const u8 *)"hi", 2u);
+        CHECK_EQ(mc_companion_push_msg(cli1, sizeof(cli1)), 1u, "badge_push_cli1");
+        CHECK_EQ(mc_companion_push_msg(ch1, sizeof(ch1)), 1u, "badge_push_ch1");
+        mc_companion_record_ui_msg(101u, (const u8 *)"#Public", (const u8 *)"Bob: yo", 7u);
+
+        CHECK_EQ(mc_companion_ui_pending_messages(), 2u, "badge_two_text_not_cli");
+        CHECK_EQ(mc_ui_render(cui, g_nodeA, 5000u, g_fb), 1u, "badge_render_2");
+        CHECK_EQ(cui[33], 2u, "badge_ui_unread_2");
+        CHECK(t_fnv1a(g_fb, sizeof(g_fb)) != h0, "badge_2_visually_differs_from_0");
+
+        /* Failed client delivery MUST NOT pop or clear badge or dirty flag */
+        g_badge_send_ok = 0u;
+        CHECK_EQ(mc_companion_send_next_msg(badge_mock_send), 0u, "badge_fail_send");
+        CHECK_EQ(mc_companion_ui_pending_messages(), 2u, "badge_fail_keeps_2");
+        CHECK_EQ(g_comp_ui_badge_dirty, 0u, "badge_fail_not_dirty");
+
+        /* Successful delivery of DM1 -> badge drops 2 -> 1 and marks dirty */
+        g_badge_send_ok = 1u;
+        CHECK_EQ(mc_companion_send_next_msg(badge_mock_send), 1u, "badge_send_dm1");
+        CHECK_EQ(g_badge_send_op, RESP_CODE_CONTACT_MSG_V3, "badge_dm1_op");
+        CHECK_EQ(mc_companion_ui_pending_messages(), 1u, "badge_after_dm1_is_1");
+        CHECK_EQ(g_comp_ui_badge_dirty, 1u, "badge_dirty_after_dm1");
+        g_comp_ui_badge_dirty = 0u;
+
+        /* Delivery of CLI frame -> badge stays 1, dirty stays 0 */
+        CHECK_EQ(mc_companion_send_next_msg(badge_mock_send), 1u, "badge_send_cli1");
+        CHECK_EQ(mc_companion_ui_pending_messages(), 1u, "badge_cli_does_not_decrement");
+        CHECK_EQ(g_comp_ui_badge_dirty, 0u, "badge_cli_not_dirty");
+
+        /* Delivery of CH1 -> badge drops 1 -> 0, home returns to exact 0-unread render */
+        CHECK_EQ(mc_companion_send_next_msg(badge_mock_send), 1u, "badge_send_ch1");
+        CHECK_EQ(g_badge_send_op, RESP_CODE_CHANNEL_MSG_V3, "badge_ch1_op");
+        CHECK_EQ(mc_companion_ui_pending_messages(), 0u, "badge_cleared_to_0");
+        CHECK_EQ(g_comp_ui_badge_dirty, 1u, "badge_dirty_after_ch1");
+        CHECK_EQ(g_ui_msg_count, 2u, "badge_history_preserved");
+        CHECK_EQ(mc_ui_render(cui, g_nodeA, 5000u, g_fb), 1u, "badge_render_back_0");
+        CHECK_EQ(cui[33], 0u, "badge_ui_unread_0_again");
+        CHECK_EQ(t_fnv1a(g_fb, sizeof(g_fb)), h0, "badge_home_restored_to_0_pixels");
+
+        /* Local Messages view clears badge without removing phone queue item */
+        CHECK_EQ(mc_companion_push_msg(dm1, sizeof(dm1)), 1u, "badge_push_local");
+        mc_companion_record_ui_msg(102u, (const u8 *)"Alice", (const u8 *)"local", 5u);
+        CHECK_EQ(mc_companion_ui_pending_messages(), 1u, "badge_local_1");
+        cui[25] = 1u; /* Messages tab */
+        CHECK_EQ(mc_ui_render(cui, g_nodeA, 5000u, g_fb), 1u, "badge_render_msgs_tab");
+        CHECK_EQ(mc_companion_ui_pending_messages(), 0u, "badge_local_seen_0");
+        CHECK_EQ(g_msgq_count, 1u, "badge_local_seen_keeps_queue");
+        CHECK(mc_companion_pop_msg(pop_buf) > 0u, "badge_phone_still_pulls_seen");
+
+        /* Channel eviction at 256 slots + u8 snapshot saturation at 255 */
+        cui[25] = 0u;
+        for (u32 i = 0u; i < COMP_MSGQ_SLOTS; ++i) {
+            CHECK_EQ(mc_companion_push_msg(ch1, sizeof(ch1)), 1u, "badge_fill_ch");
+            mc_companion_record_ui_msg(200u + i, (const u8 *)"#Public", (const u8 *)"m", 1u);
+        }
+        CHECK_EQ(mc_companion_ui_pending_messages(), COMP_MSGQ_SLOTS, "badge_full_256");
+        /* One more channel msg evicts oldest channel msg -> pending stays 256 */
+        CHECK_EQ(mc_companion_push_msg(ch1, sizeof(ch1)), 1u, "badge_evict_ch");
+        mc_companion_record_ui_msg(500u, (const u8 *)"#Public", (const u8 *)"n", 1u);
+        CHECK_EQ(mc_companion_ui_pending_messages(), COMP_MSGQ_SLOTS, "badge_evict_stays_256");
+        CHECK_EQ(mc_ui_render(cui, g_nodeA, 5000u, g_fb), 1u, "badge_render_256");
+        CHECK_EQ(cui[33], 255u, "badge_u8_saturates_255");
+        u32 slen = mc_ui_format_state(g_nodeA, st, sizeof(st));
+        CHECK(t_memfind(st, slen, " msg=255", 8u) >= 0, "badge_snapshot_saturates_255");
+
+        g_msgq_head = 0u;
+        g_msgq_count = 0u;
+        g_comp_ui_badge_dirty = 0u;
+        t_pass("comp_home_badge_sync_and_eviction");
     }
 
     t_puts("=== ALL RS-EXT TESTS PASSED ===\n");

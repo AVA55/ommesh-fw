@@ -28,21 +28,25 @@ CompContact  g_comp_contacts[COMP_MAX_CONTACTS];
 u32          g_msgq_head;
 u32          g_msgq_count;
 CompMsgQSlot g_msgq_slots[COMP_MSGQ_SLOTS];
-#ifdef MC_COMP_T096_BADGE
-static u32 ui_pending_count;
-u32 mc_companion_ui_pending_messages(void) { return ui_pending_count; }
+u8           g_comp_ui_badge_dirty;
+
+u32 mc_companion_ui_pending_messages(void) {
+    u32 cnt = g_msgq_count;
+    if (cnt > COMP_MSGQ_SLOTS) cnt = COMP_MSGQ_SLOTS;
+    u32 n = 0u;
+    for (u32 i = 0u; i < cnt; ++i) {
+        if (g_msgq_slots[(g_msgq_head + i) & (COMP_MSGQ_SLOTS - 1u)].ui_pending) ++n;
+    }
+    return n;
+}
+
 void mc_companion_ui_mark_seen(void) {
-    if (!ui_pending_count) return;
-    for (u32 i = 0u; i < g_msgq_count; ++i) {
+    u32 cnt = g_msgq_count;
+    if (cnt > COMP_MSGQ_SLOTS) cnt = COMP_MSGQ_SLOTS;
+    for (u32 i = 0u; i < cnt; ++i) {
         g_msgq_slots[(g_msgq_head + i) & (COMP_MSGQ_SLOTS - 1u)].ui_pending = 0u;
     }
-    ui_pending_count = 0u;
 }
-static void cmp_ui_remove_pending(u32 slot) {
-    if (g_msgq_slots[slot].ui_pending && ui_pending_count) --ui_pending_count;
-    g_msgq_slots[slot].ui_pending = 0u;
-}
-#endif
 
 Packet       g_comp_tx_pkt;
 McCompTxQueue g_comp_txq;
@@ -235,17 +239,12 @@ void mc_companion_record_ui_msg(u32 ts, const u8 *from_cstr,
     memcpy(g_last_msg_text, slot->text, tlen + 1u);
 
     g_ui_msg_count = cnt + 1u;
-#ifdef MC_COMP_T096_BADGE
     /* Both RF text paths record history after successful queue insertion.
      * CLI/control frames do not create history entries or show a badge. */
     if (g_msgq_count) {
         u32 slot_idx = (g_msgq_head + g_msgq_count - 1u) & (COMP_MSGQ_SLOTS - 1u);
-        if (!g_msgq_slots[slot_idx].ui_pending) {
-            g_msgq_slots[slot_idx].ui_pending = 1u;
-            ++ui_pending_count;
-        }
+        g_msgq_slots[slot_idx].ui_pending = 1u;
     }
-#endif
 }
 
 extern void mc_mcsp_proxy_note_live_pkt(void *p, u8 ptype, const u8 *raw_payload, u32 raw_len) __attribute__((weak));
@@ -376,9 +375,6 @@ u32 mc_companion_push_msg(const u8 *body, u32 body_len) {
         if (evict_i >= cnt) {
             return 0u;
         }
-#ifdef MC_COMP_T096_BADGE
-        cmp_ui_remove_pending((head + evict_i) & (COMP_MSGQ_SLOTS - 1u));
-#endif
         if (evict_i == 0u) {
             head = (head + 1u) & (COMP_MSGQ_SLOTS - 1u);
             g_msgq_head = head;
@@ -394,17 +390,16 @@ u32 mc_companion_push_msg(const u8 *body, u32 body_len) {
     u32 idx = (head + cnt) & (COMP_MSGQ_SLOTS - 1u);
     g_msgq_count = cnt + 1u;
     g_msgq_slots[idx].len = (u16)body_len;
-#ifdef MC_COMP_T096_BADGE
     g_msgq_slots[idx].ui_pending = 0u;
-#endif
     memcpy(g_msgq_slots[idx].data, body, body_len);
     return 1u;
 }
 
 static void cmp_drop_message_head(void) {
-#ifdef MC_COMP_T096_BADGE
-    cmp_ui_remove_pending(g_msgq_head);
-#endif
+    if (g_msgq_slots[g_msgq_head].ui_pending) {
+        g_msgq_slots[g_msgq_head].ui_pending = 0u;
+        g_comp_ui_badge_dirty = 1u;
+    }
     g_msgq_head = (g_msgq_head + 1u) & (COMP_MSGQ_SLOTS - 1u);
     --g_msgq_count;
 }
@@ -514,12 +509,6 @@ u32 mc_companion_ble_sync_poll(u32 now_ms, u32 (*send)(const u8 *, u32)) {
 void mc_companion_ble_sync_cancel(void) {
     g_comp_ble_msg_sync_pending = 0u;
 }
-
-#ifdef MC_COMP_T096_BADGE
-u32 mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32)) {
-    return mc_companion_send_next_msg(queue);
-}
-#endif
 
 /* GET_CONTACTS uses a strict, list-wide "since". The RTC may lag behind
  * a restored snapshot or two syncs may occur in one second. Step past the

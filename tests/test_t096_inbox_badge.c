@@ -84,11 +84,11 @@ int test_main(void) {
     rx(MC_TXT_TYPE_PLAIN, 3);
     badge(2, "queued text counts, CLI does not");
     accept = 0;
-    CHECK_EQ(mc_companion_send_legacy_next(notify), 0, "failed BLE enqueue");
+    CHECK_EQ(mc_companion_send_next_msg(notify), 0, "failed BLE enqueue");
     badge(2, "failed BLE enqueue retains unchanged counter");
     CHECK_EQ(g_msgq_count, 3, "no pop when enqueue fails");
     accept = 1;
-    CHECK_EQ(mc_companion_send_legacy_next(notify), 1, "legacy BLE accepts one");
+    CHECK_EQ(mc_companion_send_next_msg(notify), 1, "legacy BLE accepts one");
     CHECK_EQ(notify_buf[0], RESP_CODE_CONTACT_MSG_V3, "stock wire body unchanged");
     badge(1, "partial BLE sync clears exactly one");
     CHECK(frame(sync, sizeof(sync), out) > 4, "stock USB CLI response");
@@ -109,10 +109,10 @@ int test_main(void) {
     CHECK(frame(sync, sizeof(sync), out) > 4, "last message transfers");
     badge(0, "final sync clears badge without waking display");
     CHECK_EQ(g_ui_msg_count, 4, "local history not erased by transfer or opening list");
-    CHECK_EQ(mc_companion_send_legacy_next(notify), 1, "stock empty reply accepted");
+    CHECK_EQ(mc_companion_send_next_msg(notify), 1, "stock empty reply accepted");
     CHECK_EQ(notify_len, 1, "stock empty response length");
     CHECK_EQ(notify_buf[0], RESP_CODE_NO_MORE_MSGS, "stock empty response opcode");
-    /* Verify T096 u8 unread badge saturates at 255 instead of wrapping at COMP_MSGQ_SLOTS=256. */
+    /* Verify u8 unread badge and snapshot saturate at 255 instead of wrapping at COMP_MSGQ_SLOTS=256. */
     ui.mode = 1u;
     ui.page_idx = 0u;
     for (u32 i = 0u; i < COMP_MSGQ_SLOTS; ++i) {
@@ -123,6 +123,11 @@ int test_main(void) {
     CHECK_EQ(mc_companion_ui_pending_messages(), COMP_MSGQ_SLOTS, "pending count reaches 256");
     (void)mc_ui_render(&ui, &node, 5000, fb);
     CHECK_EQ(ui.unread, 255u, "u8 unread badge saturates at 255");
+    {
+        u8 st[256];
+        u32 slen = mc_ui_format_state(&node, st, sizeof(st));
+        CHECK(t_strfind((const char *)st, slen, " msg=255") >= 0, "snapshot saturates at 255");
+    }
     t_pass("T096 TFT badge updates only drained text, retains history and local seen state");
     return 0;
 }

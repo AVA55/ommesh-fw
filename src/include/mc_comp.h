@@ -216,12 +216,9 @@ void mc_companion_ble_sync_request(u32 now_ms, u32 (*send)(const u8 *, u32));
 u32  mc_companion_ble_sync_poll(u32 now_ms, u32 (*send)(const u8 *, u32));
 void mc_companion_ble_sync_cancel(void);
 extern u8 g_comp_ble_msg_sync_pending;
-#if defined(ARCH_ARM) && defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
-#define MC_COMP_T096_BADGE 1
+extern u8 g_comp_ui_badge_dirty;
 u32  mc_companion_ui_pending_messages(void);
 void mc_companion_ui_mark_seen(void);
-u32  mc_companion_send_legacy_next(u32 (*queue)(const u8 *, u32));
-#endif
 void mc_companion_apply_flood_scope(Packet *pkt);
 u32  cmp_build_self_advert(NodeState *node, Packet *pkt, u32 flood, u32 automatic);
 void mc_companion_periodic_advert_poll(NodeState *node, u32 now_ms, Packet *scratch, u32 inhibit);

@@ -15,10 +15,12 @@ static u32 ui_ble_icon_visible(void) {
     if (en) return (*en != 0u) ? 1u : 0u;
     return 1u;
 }
-#if defined(ROLE_COMPANION) && defined(TARGET_BOARD_T096)
-#define MC_COMP_T096_BADGE 1
-extern u32 mc_companion_ui_pending_messages(void);
+#if defined(ROLE_COMPANION)
+extern u32  mc_companion_ui_pending_messages(void);
 extern void mc_companion_ui_mark_seen(void);
+#elif !defined(ROLE_REPEATER)
+__attribute__((weak)) u32  mc_companion_ui_pending_messages(void);
+__attribute__((weak)) void mc_companion_ui_mark_seen(void);
 #endif
 
 /* Compile only the non-OLED display layouts needed by the target board; OLED (mode 0)
@@ -83,7 +85,7 @@ static inline u32 ui_auto_expired(u32 now_ms, u32 lit_until) {
 static inline u32 ui_manual_expired(u32 now_ms, u32 lit_until) {
     return (lit_until != 0u && (i32)(now_ms - lit_until) >= 0) ? 1u : 0u;
 }
-#if !defined(ROLE_REPEATER)
+#if !defined(ROLE_REPEATER) && !defined(ROLE_COMPANION)
 __attribute__((weak)) u32 g_ui_msg_seen;
 #endif
 i16 g_ui_noise_dbm;
@@ -2173,27 +2175,39 @@ static u32 ui_render_surface_impl(void *ui, const NodeState *node, u32 now_ms,
         g_ui_msg_next_off = 0u;
     }
 
-    /* On T096 the badge reflects pending transfers, not local history size. */
+    /* Badge reflects queued client-unfetched text messages (cleared by client
+     * sync or local Messages view), falling back to g_ui_msg_count - g_ui_msg_seen
+     * only in standalone UI-only test/preview harnesses without comp_state.c. */
     u32 unread = ui_get_unread(ui);
 #if !defined(ROLE_REPEATER)
     if (is_comp) {
-#ifdef MC_COMP_T096_BADGE
+#if defined(ROLE_COMPANION)
         if (!read_only && page == 1u) mc_companion_ui_mark_seen();
         unread = mc_companion_ui_pending_messages();
         if (!read_only) ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread)); /* Saturated to u8. */
 #else
-        const u32 *mcp = (const u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
-        if (mcp) {
-            u32 total_m = *mcp;
-            u32 seen = g_ui_msg_seen;
-            if (seen > total_m) seen = 0;
-            if (!read_only) {
-                if (page == 1u) seen = total_m;
-                g_ui_msg_seen = seen;
+        u32 (*pend_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_companion_ui_pending_messages);
+        if (pend_fn) {
+            if (!read_only && page == 1u) {
+                void (*seen_fn)(void) = (void (*)(void))mc_weak_ptr((void *)mc_companion_ui_mark_seen);
+                if (seen_fn) seen_fn();
             }
-            unread = total_m - seen;
-            if (unread > 9999u) unread = 9999u;
-            if (!read_only) ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread));
+            unread = pend_fn();
+            if (!read_only) ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread)); /* Saturated to u8. */
+        } else {
+            const u32 *mcp = (const u32 *)mc_weak_ptr((void *)&g_ui_msg_count);
+            if (mcp) {
+                u32 total_m = *mcp;
+                u32 seen = g_ui_msg_seen;
+                if (seen > total_m) seen = 0;
+                if (!read_only) {
+                    if (page == 1u) seen = total_m;
+                    g_ui_msg_seen = seen;
+                }
+                unread = total_m - seen;
+                if (unread > 9999u) unread = 9999u;
+                if (!read_only) ui_set_unread(ui, (u8)(unread > 255u ? 255u : unread));
+            }
         }
 #endif
     }
@@ -2403,8 +2417,19 @@ void mc_ui_get_snapshot(const NodeState *node, UiScreenSnapshot *out) {
         out->has_st  = 1u;
         out->ui_mode = ui_get_mode(ui);
         out->unread  = ui_get_unread(ui);
-#ifdef MC_COMP_T096_BADGE
-        if (is_comp) out->unread = (u8)mc_companion_ui_pending_messages();
+#if !defined(ROLE_REPEATER)
+        if (is_comp) {
+#if defined(ROLE_COMPANION)
+            u32 p = mc_companion_ui_pending_messages();
+            out->unread = (u8)(p > 255u ? 255u : p);
+#else
+            u32 (*pend_fn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_companion_ui_pending_messages);
+            if (pend_fn) {
+                u32 p = pend_fn();
+                out->unread = (u8)(p > 255u ? 255u : p);
+            }
+#endif
+        }
 #endif
         page         = ui_get_page(ui);
         if (!pwroff && !pin_act && ota_st == OTA_UI_IDLE) {
