@@ -92,6 +92,7 @@
     .weak s3_wifi_flush_pending_tx
     .weak hal_delay_ms
     .weak g_s3_conn_intv_ms
+    .weak mc_wifi_rt_is_awake
 
 /* --- Static BSS State & Cooperative Pool for ROM BLE Controller --- */
     .section .bss.s3_ble_ctrl, "aw", @nobits
@@ -127,7 +128,14 @@ g_s3_coex_et_wait_ms:   .space 4            /* start ms of bounded ET active gra
 g_s3_coex_et_forced:    .space 4            /* count of TDM edges forced past +8ms ET grace */
 g_s3_coex_sw_irq:       .space 4            /* g_xt_irq_rwble snapshot at last live TDM switch */
 g_s3_coex_sw_ms:        .space 4            /* now_ms of last TDM switch while RWBLE IRQs live */
-g_s3_coex_sw_info:      .space 4            /* [new_phase | forced<<8 | total_forced<<16] */
+g_s3_coex_sw_info:      .space 4            /* [new_phase | (et_skips & 0xFF)<<8 | total_forced<<16] */
+    .globl g_s3_coex_et_skips
+g_s3_coex_et_skips:     .space 4            /* P1->P0 edges deferred past the 8ms ET grace (not forced) */
+g_s3_coex_skip_pend:    .space 4            /* 1 = current P1->P0 edge already counted in et_skips */
+g_s3_tdm_irq_seen:      .space 4            /* last g_xt_irq_rwble value seen by the TDM */
+g_s3_tdm_irq_ms:        .space 4            /* now_ms when g_xt_irq_rwble last changed (BLE event end) */
+g_s3_tdm_p0_len:        .space 4            /* event-synchronous Phase 0 length in ms (0 = 28/25ms) */
+g_s3_tdm_sleep_ms:      .space 4            /* start of a Wi-Fi-asleep Phase 1 hold (0 = none) */
 g_s3_llc_enc_state:     .space 4            /* 4B LLC encryption state bitmap for ROM */
 g_s3_ble_qa_cfg:        .space 40           /* 40B ble_ll_qa_config for ROM */
 g_s3_ble_isr_err:       .space 96           /* 96B ble_isr_error_state for ROM */
@@ -542,7 +550,16 @@ s3_llc_llcp_pdu_get_ow:
     ssr     a4
     srl     a5, a5
     bbci    a5, 0, .Lllcp_lookup
-    movi    a10, 650
+    /* LL_CHANNEL_MAP_IND (0x01) is one-way (already LL-ACKed on RX, no anchor shift).
+     * When event-sync TDM is active (conn_intv_ms >= 25), every BLE event already lands
+     * in Phase 1, so skip the 650ms Wi-Fi blackout that caused ~25% Wi-Fi ping loss. */
+    bnei    a4, 1, 1f
+    movi    a5, g_s3_conn_intv_ms
+    beqz    a5, 1f
+    l32i    a5, a5, 0
+    movi    a6, 25
+    bgeu    a5, a6, .Lllcp_lookup
+1:  movi    a10, 650
     call8   _s3_llcp_hold_arm
 .Lllcp_lookup:
     movi    a8, ROM_LLC_LLCP_TAB_GET
@@ -607,9 +624,14 @@ s3_lld_con_param_update_wrap:
     .align 4
 s3_lld_con_ch_map_update_wrap:
     entry   sp, 48
-    movi    a10, 800
+    movi    a8, g_s3_conn_intv_ms
+    beqz    a8, 1f
+    l32i    a8, a8, 0
+    movi    a9, 25
+    bgeu    a8, a9, 2f
+1:  movi    a10, 800
     call8   _s3_llcp_hold_arm
-    l32i    a8, sp, 48; s32i a8, sp, 0
+2:  l32i    a8, sp, 48; s32i a8, sp, 0
     l32i    a8, sp, 52; s32i a8, sp, 4
     mov     a10, a2; mov a11, a3; mov a12, a4; mov a13, a5; mov a14, a6; mov a15, a7
     movi    a8, 0x40004194          /* r_lld_con_ch_map_update */
@@ -1460,6 +1482,12 @@ s3_ble_ctrl_start:
     movi    a4, g_s3_coex_sw_irq;                  s32i a5, a4, 0
     movi    a4, g_s3_coex_sw_ms;                   s32i a5, a4, 0
     movi    a4, g_s3_coex_sw_info;                 s32i a5, a4, 0
+    movi    a4, g_s3_coex_et_skips;                s32i a5, a4, 0
+    movi    a4, g_s3_coex_skip_pend;               s32i a5, a4, 0
+    movi    a4, g_s3_tdm_irq_seen;                 s32i a5, a4, 0
+    movi    a4, g_s3_tdm_irq_ms;                   s32i a5, a4, 0
+    movi    a4, g_s3_tdm_p0_len;                   s32i a5, a4, 0
+    movi    a4, g_s3_tdm_sleep_ms;                 s32i a5, a4, 0
     /* If Wi-Fi was already up before BLE started (e.g. watchdog BLE restart),
      * schedule a channel/AGC re-arm on the very first Phase 0 Wi-Fi window
      * because s3_bt_power_clocks_init touched shared 0x6001Cxxx BB registers. */
@@ -1645,6 +1673,18 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_coex_last_us
     l32i    a9, a8, 0
     sub     a9, a5, a9                      /* a9 = elapsed_ms */
+    /* Event-synchronous TDM: stamp now_ms whenever the RWBLE IRQ counter moves
+     * during Phase 1 (the last stamp before an idle ET is the end of a BLE event). */
+    movi    a10, g_xt_irq_rwble
+    l32i    a10, a10, 0
+    movi    a11, g_s3_tdm_irq_seen
+    l32i    a12, a11, 0
+    beq     a10, a12, .Ltdm_irq_same
+    s32i    a10, a11, 0
+    beqz    a7, .Ltdm_irq_same
+    movi    a11, g_s3_tdm_irq_ms
+    s32i    a5, a11, 0
+.Ltdm_irq_same:
     beqz    a4, .Ltdm_llcp_none
     beqz    a7, .Ltdm_llcp_p0
     movi    a10, g_s3_coex_et_wait_ms
@@ -1707,8 +1747,12 @@ s3_ble_ctrl_poll:
 .Ltdm_chk_phase:
     bnez    a7, .Ltdm_in_bt
 
-    /* Currently in Phase 0 (Wi-Fi): 28ms steady-state, 25ms during GATT boost
+    /* Currently in Phase 0 (Wi-Fi): event-synchronous window if one was armed,
+     * else 28ms steady-state / 25ms during GATT boost
      * (defer up to +8ms grace if TXQ0 busy, then abort stuck TXQ0 so BLE never freezes!) */
+    movi    a10, g_s3_tdm_p0_len
+    l32i    a10, a10, 0
+    bnez    a10, 1f
     movi    a10, 28
     beqz    a13, 1f
     movi    a10, 25
@@ -1723,8 +1767,13 @@ s3_ble_ctrl_poll:
     l32i    a12, a11, 0
     movi    a14, 0xC0000000
     bnone   a12, a14, .Ltdm_enter_bt
-    addi    a14, a10, 8                     /* RF-3: max +8ms grace past Phase 0 end (<= 36ms < 40ms) */
-    bgeu    a9, a14, .Ltdm_p0_txq_ab
+    movi    a14, g_s3_tdm_p0_len
+    l32i    a14, a14, 0
+    beqz    a14, 1f
+    addi    a14, a10, 3                     /* event-sync P0: tight +3ms TXQ0 grace so BLE anchor stays clear */
+    j       2f
+1:  addi    a14, a10, 8                     /* fixed P0: max +8ms grace past Phase 0 end (<= 36ms < 40ms) */
+2:  bgeu    a9, a14, .Ltdm_p0_txq_ab
     movi    a10, g_s3_coex_et_wait_ms
     movi    a12, 0
     s32i    a12, a10, 0
@@ -1759,11 +1808,9 @@ s3_ble_ctrl_poll:
 .Ltdm_p0_et_chk:
     sub     a11, a5, a9
     blti    a11, 8, .Ltdm_et_defer
-    movi    a14, 1
-    movi    a8, g_s3_coex_et_forced
-    l32i    a9, a8, 0
-    addi    a9, a9, 1
-    s32i    a9, a8, 0
+    /* Past the grace, give the radio back to the pending BLE event (P0 -> P1). Granting the
+     * RF to RWBLE is safe; revoking it in the middle of a live event (P1 -> P0) is what left
+     * EM_ET slots stuck in STARTED, see .Ltdm_bt_et_chk. Not counted as a forced edge. */
 
 .Ltdm_enter_bt_go:
     /* Enter Phase 1 atomically: drop Wi-Fi coex/PHY & force BT arbiter BEFORE unmuting RWBLE! */
@@ -1771,6 +1818,8 @@ s3_ble_ctrl_poll:
     movi    a9, 0
     s32i    a9, a4, 0
     movi    a4, g_s3_coex_et_wait_ms
+    s32i    a9, a4, 0
+    movi    a4, g_s3_coex_skip_pend
     s32i    a9, a4, 0
     movi    a8, g_s3_coex_last_us
     s32i    a5, a8, 0
@@ -1788,7 +1837,10 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_coex_et_forced
     l32i    a9, a8, 0
     slli    a9, a9, 16
-    slli    a10, a14, 8
+    movi    a8, g_s3_coex_et_skips
+    l32i    a10, a8, 0
+    extui   a10, a10, 0, 8
+    slli    a10, a10, 8
     or      a9, a9, a10
     or      a9, a9, a7
     movi    a8, g_s3_coex_sw_info
@@ -1811,11 +1863,104 @@ s3_ble_ctrl_poll:
     j       .Ltdm_done
 
 .Ltdm_in_bt:
-    /* Currently in Phase 1 (BLE): 39ms steady-state (67ms prime period), 160ms during GATT boost */
+    /* Currently in Phase 1 (BLE). Register map from here: a2 = event-sync Phase 0 length,
+     * a3 = conn interval ms, a5 = now_ms, a6 = &g_s3_coex_phase, a7 = phase, a9 = elapsed.
+     * a8..a15 are clobbered by every call8/callx8. */
+    bnez    a13, .Ltdm_bt_boost
+
+    /* (1) Wi-Fi up but idle or asleep at the AP (PM=1): there is nothing to receive, so do
+     * not deafen BLE. Let one Wi-Fi phase through every 300ms for deferred TX/beacons. */
+    movi    a8, mc_wifi_rt_is_awake
+    beqz    a8, .Ltdm_bt_awake
+    callx8  a8
+    bnez    a10, .Ltdm_bt_awake
+    movi    a10, g_s3_wifi_ch_pend
+    beqz    a10, 2f
+    l32i    a10, a10, 0
+    bnez    a10, .Ltdm_bt_awake             /* channel switch pending -> needs Phase 0 */
+2:  movi    a10, g_s3_tdm_sleep_ms
+    l32i    a11, a10, 0
+    bnez    a11, 3f
+    mov     a11, a5
+    bnez    a11, 4f
+    movi    a11, 1
+4:  s32i    a11, a10, 0
+    j       .Ltdm_bt_stay
+3:  sub     a12, a5, a11
+    movi    a11, 300
+    bltu    a12, a11, .Ltdm_bt_stay
+    movi    a11, 0
+    s32i    a11, a10, 0
+    j       .Ltdm_bt_decide
+.Ltdm_bt_awake:
+    movi    a10, g_s3_tdm_sleep_ms
+    movi    a11, 0
+    s32i    a11, a10, 0
+.Ltdm_bt_decide:
+    movi    a8, g_s3_coex_last_us
+    l32i    a8, a8, 0
+    sub     a9, a5, a8                      /* a9 = elapsed (recomputed after the call) */
+
+    /* (2) Event-synchronous Phase 0 on a live link: start the Wi-Fi window right after a
+     * BLE connection event ended and close it ~15ms before the next anchor, so routine
+     * connection events are never muted (muted events made the central's AFH thrash and
+     * send a CHANNEL_MAP_IND ~1/s, each arming a 650-800ms LLCP hold). */
+    movi    a10, g_s3_hci_conn_valid
+    l32i    a10, a10, 0
+    beqz    a10, .Ltdm_bt_fixed
+    movi    a10, g_s3_conn_intv_ms
+    beqz    a10, .Ltdm_bt_fixed
+    l32i    a3, a10, 0
+    movi    a10, 25
+    bltu    a3, a10, .Ltdm_bt_fixed         /* < 25ms interval: no room, fixed TDM */
+    bltui   a9, 2, .Ltdm_bt_sync_wait
+    movi    a10, g_s3_tdm_irq_ms
+    l32i    a10, a10, 0
+    sub     a11, a10, a8                    /* IRQ strictly after this Phase 1 began? */
+    blti    a11, 1, .Ltdm_bt_sync_wait
+    sub     a2, a5, a10                     /* a2 = ms since the last RWBLE IRQ */
+    bgeui   a2, 7, .Ltdm_bt_sync_wait
+    addi    a11, a3, -15
+    sub     a11, a11, a2                    /* W = interval - 15 - dt */
+    blti    a11, 10, .Ltdm_bt_sync_wait
+    movi    a12, 28
+    bge     a12, a11, 5f
+    mov     a11, a12                        /* W = min(W, 28) */
+5:  mov     a2, a11
+    call8   s3_osi_int_disable
+    call8   _s3_et_is_active
+    bnez    a10, .Ltdm_et_defer             /* event still running: try again next poll */
+    movi    a10, g_s3_tdm_p0_len
+    s32i    a2, a10, 0
+    movi    a14, 0
+    j       .Ltdm_enter_p0
+.Ltdm_bt_sync_wait:
+    /* No fresh event end yet: stay in Phase 1 up to max(39, interval + 8) ms (slave
+     * latency, missed events), then fall back to the fixed TDM edge. */
+    addi    a10, a3, 8
+    movi    a11, 39
+    bgeu    a10, a11, 6f
+    mov     a10, a11
+6:  bltu    a9, a10, .Ltdm_bt_stay
+    j       .Ltdm_bt_fixed_exp
+.Ltdm_bt_fixed:
+    /* Advertising / unknown interval: 39ms steady-state Phase 1 (67ms prime period) */
     movi    a10, 39
-    beqz    a13, 1f
+    bltu    a9, a10, .Ltdm_bt_stay
+.Ltdm_bt_fixed_exp:
+    movi    a10, g_s3_tdm_p0_len
+    movi    a11, 0
+    s32i    a11, a10, 0                     /* default 28ms Phase 0 */
+    j       .Ltdm_bt_exp
+.Ltdm_bt_boost:
+    /* GATT discovery boost: 160ms Phase 1 / 25ms Phase 0 */
     movi    a10, 160
-1:  bgeu    a9, a10, .Ltdm_bt_exp
+    bltu    a9, a10, .Ltdm_bt_stay
+    movi    a10, g_s3_tdm_p0_len
+    movi    a11, 0
+    s32i    a11, a10, 0
+    j       .Ltdm_bt_exp
+.Ltdm_bt_stay:
     movi    a8, g_s3_coex_et_wait_ms
     movi    a9, 0
     s32i    a9, a8, 0
@@ -1842,6 +1987,25 @@ s3_ble_ctrl_poll:
 .Ltdm_bt_et_chk:
     sub     a11, a5, a9
     blti    a11, 8, .Ltdm_et_defer
+    /* The RWBLE event is still busy past the 8ms grace. NEVER pull PTI/WLCOEX/arbiter from
+     * under a live event: that is what left EM_ET slots stuck in STARTED (no end-of-event
+     * IRQ, link frozen until the 8s watchdog). Skip this Wi-Fi phase instead and keep
+     * re-checking every poll: Phase 0 starts as soon as the event completes. Only a slot
+     * that stays busy for 250ms (wedged; hal_ble_poll recovers it) is still forced so
+     * Wi-Fi is never starved for good. */
+    movi    a12, 250
+    bgeu    a11, a12, .Ltdm_bt_force
+    movi    a8, g_s3_coex_skip_pend
+    l32i    a9, a8, 0
+    bnez    a9, .Ltdm_et_defer
+    movi    a9, 1
+    s32i    a9, a8, 0
+    movi    a8, g_s3_coex_et_skips
+    l32i    a9, a8, 0
+    addi    a9, a9, 1
+    s32i    a9, a8, 0
+    j       .Ltdm_et_defer
+.Ltdm_bt_force:
     movi    a14, 1
     movi    a8, g_s3_coex_et_forced
     l32i    a9, a8, 0
@@ -1851,6 +2015,8 @@ s3_ble_ctrl_poll:
     /* Enter Phase 0 atomically (Pristine Wi-Fi window — mute BLE TX via PTI=0 + WLCOEX=1!) */
     movi    a8, g_s3_coex_et_wait_ms
     movi    a9, 0
+    s32i    a9, a8, 0
+    movi    a8, g_s3_coex_skip_pend
     s32i    a9, a8, 0
     movi    a8, g_s3_coex_last_us
     s32i    a5, a8, 0
@@ -1868,7 +2034,10 @@ s3_ble_ctrl_poll:
     movi    a8, g_s3_coex_et_forced
     l32i    a9, a8, 0
     slli    a9, a9, 16
-    slli    a10, a14, 8
+    movi    a8, g_s3_coex_et_skips
+    l32i    a10, a8, 0
+    extui   a10, a10, 0, 8
+    slli    a10, a10, 8
     or      a9, a9, a10
     or      a9, a9, a7
     movi    a8, g_s3_coex_sw_info
@@ -1940,6 +2109,64 @@ s3_ble_ctrl_poll:
 .Ltdm_done:
     retw.n
     .size s3_ble_ctrl_poll, .-s3_ble_ctrl_poll
+
+/* void s3_coex_force_bt(void)
+ * Switch to TDM Phase 1 (BLE owns the RF) immediately, outside the poll cadence. Used right
+ * before a long computation inside the VHCI callback (LESC ECDH) so a frozen TDM cannot leave
+ * BLE muted in Phase 0. An in-flight Wi-Fi TXQ0 frame is aborted (as the LLCP-hold path does).
+ * Granting the RF to RWBLE is safe at any time; only revoking it mid-event is not. */
+    .section .text.s3_coex_force_bt, "ax", @progbits
+    .align 4
+    .literal_position
+    .globl s3_coex_force_bt
+    .type s3_coex_force_bt, @function
+s3_coex_force_bt:
+    entry   sp, 32
+    movi    a4, g_s3_ble_running
+    l32i    a4, a4, 0
+    beqz    a4, 9f
+    movi    a4, g_s3_coex_phase
+    l32i    a5, a4, 0
+    bnez    a5, 9f                          /* already Phase 1 (or Wi-Fi off) */
+    call8   s3_osi_int_disable
+    call8   hal_millis
+    mov     a5, a10
+    movi    a11, 0x60033D08                 /* S3_WMAC_TXQ0_PLCP0 */
+    memw
+    l32i    a12, a11, 0
+    movi    a14, 0xC0000000
+    bnone   a12, a14, 1f
+    movi    a14, 0x3FFFFFFF
+    and     a12, a12, a14
+    s32i    a12, a11, 0
+    movi    a11, 0x60033CA4
+    movi    a12, 0x00FF07FF
+    s32i    a12, a11, 0
+    memw
+1:  movi    a4, g_s3_coex_last_us;     s32i a5, a4, 0
+    movi    a6, 0
+    movi    a4, g_s3_coex_et_wait_ms;  s32i a6, a4, 0
+    movi    a4, g_s3_llcp_txq_wait_ms; s32i a6, a4, 0
+    movi    a4, g_s3_coex_skip_pend;   s32i a6, a4, 0
+    movi    a4, g_s3_coex_phase
+    movi    a6, 1
+    s32i    a6, a4, 0
+    movi    a4, 0x60035084
+    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x6002600C
+    l32i    a9, a4, 0; movi a10, -3; and a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x600350B0
+    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x60035100
+    l32i    a9, a4, 0; movi a10, 0xF0FFFFFF; and a9, a9, a10; movi a10, 0xDF000000; or a9, a9, a10; s32i a9, a4, 0
+    movi    a4, 0x6003115C; movi a9, -1; s32i a9, a4, 0
+    movi    a4, 0x60031160;              s32i a9, a4, 0
+    movi    a4, 0x60031150
+    l32i    a9, a4, 0; movi a10, -4; and a9, a9, a10; s32i a9, a4, 0
+    memw
+    call8   s3_osi_int_restore
+9:  retw.n
+    .size s3_coex_force_bt, .-s3_coex_force_bt
 
     .section .text.s3_ble_ctrl_send_hci, "ax", @progbits
     .align 4

@@ -423,7 +423,20 @@ i32 mc_net_rx_eth(NetState *net, const u8 *eth, u32 len, u32 now_ms,
             else if (msg_type == (u8)DHCP_MSG_REQUEST) rsp_type = (u8)DHCP_MSG_ACK;
             else return 0;
 
-            u32 yiaddr = 0x0004A8C0u | ((u32)net->ap_next_host << 24);
+            u32 yiaddr = 0u;
+            for (u32 i = 0u; i < (u32)ARP_TBL_MAX; i++) {
+                if (net->arp[i].valid &&
+                    (net->arp[i].ip & 0x00FFFFFFu) == 0x0004A8C0u &&
+                    memcmp(net->arp[i].mac, eth + 6u, 6u) == 0) {
+                    yiaddr = net->arp[i].ip;
+                    break;
+                }
+            }
+            if (yiaddr == 0u) {
+                if (net->ap_next_host < 2u || net->ap_next_host > 20u) net->ap_next_host = 2u;
+                yiaddr = 0x0004A8C0u | ((u32)net->ap_next_host << 24);
+                net->ap_next_host = (net->ap_next_host >= 20u) ? 2u : (u8)(net->ap_next_host + 1u);
+            }
             u8 rsp[276];
             memset(rsp, 0, sizeof(rsp));
             rsp[0] = 2u; rsp[1] = 1u; rsp[2] = 6u;

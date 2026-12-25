@@ -30,10 +30,17 @@ typedef struct {
 /* A silent app can have a healthy link. Only consider interrupt cadence
  * when HCI is quiet. Two consecutive samples with IRQ activity within
  * half a supervision interval (+ sampling slack) indicate a live radio.
- * A few isolated interrupts every ~25 s cannot renew a stale link. */
+ * A few isolated interrupts every ~25 s cannot renew a stale link.
+ *
+ * Stall limit: the spec requires (1 + latency) * interval * 2 < supervision,
+ * so a live link raises a connection-event IRQ at least every sup/2. Act at
+ * 3/4 of the supervision timeout (+ one 250 ms sample) instead of 8 s after a
+ * 5 s timeout: a wedged controller is restarted (and re-advertises) before
+ * the phone has even declared the link lost. Never below 1 s. */
 static inline u32 mc_ble_stall_limit(u32 ms) {
     if (ms < 100u || ms > 32000u) return 40000u;
-    return ms < 6000u ? 8000u : ms + 2000u;
+    u32 lim = ms - (ms >> 2) + 250u;
+    return lim < 1000u ? 1000u : lim;
 }
 
 static inline u32 mc_ble_recovery_tick(McBleRecovery *s, u32 now, u32 irq,

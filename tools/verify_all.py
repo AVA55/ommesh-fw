@@ -258,6 +258,10 @@ def run_qemu_suites(arches=None, suite_filter=None, jobs: int = 1):
                 *crypto, *core, *proto_no_ui, *ota, *net,
                 *crt, "tests/mock_hal.c", "src/app/app_runtime.c", "tests/test_gps_runtime.c",
             ]),
+            ("serial-framer", f"{arch}-serial-framer", arch, [
+                *crypto, *core, *proto_no_ui, *ota, *net,
+                *crt, "tests/mock_hal.c", "tests/test_serial_framer.c",
+            ]),
             ("comp-clock", f"{arch}-comp-clock", arch, [
                 *crypto, *core, *proto_no_ui, *ota, *net,
                 *crt, "tests/mock_hal.c", "src/app/app_companion.c", "tests/test_comp_clock.c",

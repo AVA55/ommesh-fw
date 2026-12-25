@@ -220,6 +220,19 @@ u32 mc_ble_handle_att(BleHost *h, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_c
         return 3u;
     }
 
+    /* Response to an Exchange MTU Request sent by this device (the S3 HAL asks
+     * once per link when the client never did, so replies longer than 20 bytes
+     * are not silently dropped). A response never gets a reply. */
+    if (op == (u8)ATT_OP_EXCHANGE_MTU_RSP) {
+        if (req_len == 3u) {
+            u16 m = mc_rd_le16(req + 1u);
+            if (m < (u16)ATT_MTU_DEFAULT) m = (u16)ATT_MTU_DEFAULT;
+            if (m > (u16)ATT_MTU_MAX)     m = (u16)ATT_MTU_MAX;
+            h->mtu = m;
+        }
+        return 0u;
+    }
+
     if (op == (u8)ATT_OP_FIND_INFO_REQ) {
         if (req_len != 5u) return att_write_err(rsp, rsp_cap, op, 0u, (u8)ATT_ERR_INVALID_PDU);
         u16 start = mc_rd_le16(req + 1u), end = mc_rd_le16(req + 3u);

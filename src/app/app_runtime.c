@@ -409,14 +409,22 @@ u32 app_rt_ota_dispatch(u8 op, const u8 *in, u32 in_len, u8 *out, u32 out_cap,
 static void app_rt_poll_serial(u32 now_ms) {
     u8 *lbuf = g_app_line_buf;
     const u32 lcap = APP_LINE_BUF_CAP;
+    /* Repeater: an over-long line is thrown away up to its newline (or 400 ms of silence). */
+    static u8 s_line_drop;
 
     for (;;) {
         i32 ch = hal_serial_read_byte();
         if (ch < 0) {
-            if ((g_frm_state != 0u || (!APP_IS_REPEATER && g_line_len != 0u)) &&
-                (now_ms - g_frm_last_ms) >= 400u) {
+            u32 idle = now_ms - g_frm_last_ms;
+            /* Partial binary frames, Companion '$'-lines and over-long discarded lines
+             * clear after 400 ms; interactive Repeater CLI lines get 15 s so human
+             * typing in a serial terminal is not wiped between keystrokes. */
+            if (idle >= 400u) {
                 g_frm_state = 0u;
-                if (!APP_IS_REPEATER) g_line_len = 0u;
+                s_line_drop = 0u;
+                if (!APP_IS_REPEATER || idle >= 15000u) {
+                    g_line_len = 0u;
+                }
             }
             return;
         }
@@ -455,7 +463,7 @@ static void app_rt_poll_serial(u32 now_ms) {
             continue;
         }
 
-        if (g_line_len == 0u && b == COMP_FRAME_IN) {
+        if (g_line_len == 0u && s_line_drop == 0u && b == COMP_FRAME_IN) {
             g_frm_in[0] = b;
             g_frm_state = 1u;
             continue;
@@ -485,14 +493,23 @@ static void app_rt_poll_serial(u32 now_ms) {
         if (b == '\r' || b == '\n') {
             u32 n = g_line_len;
             g_line_len = 0u;
+            if (s_line_drop != 0u) {        /* end of a discarded over-long line */
+                s_line_drop = 0u;
+                continue;
+            }
             if (n > 0u) {
                 role_on_cli_line(lbuf, n, now_ms);
                 return;
             }
             continue;
         }
+        if (s_line_drop != 0u) continue;
         if (g_line_len < lcap) {
             lbuf[g_line_len++] = b;
+        } else {
+            /* Overflow: drop the line, not just the byte, so the parser is never left full. */
+            g_line_len = 0u;
+            s_line_drop = 1u;
         }
     }
 }
@@ -641,11 +658,17 @@ void app_main(void) {
         mc_wifi_autostart_tick(now_ms, &g_wifi_auto, mc_wifi_rt_start_sta);
 #endif
         u32 wifi_budget = (ble_first && hal_ble_is_connected() != 0u) ? 2u : 32u;
+        /* On S3 the BLE controller kernel and the BLE/Wi-Fi TDM only run inside
+         * hal_ble_poll(). A long Wi-Fi burst must not hold back a CONNECT_IND
+         * (first connection event / 0x3E) or a TDM phase switch: pump BLE
+         * between every two Wi-Fi polls. */
+        void (*ble_pump)(u32) = ble_first ? (void (*)(u32))mc_weak_ptr((void *)hal_ble_poll) : NULL;
         for (u32 k = 0u; k < wifi_budget; k++) {
             u32 rx_before = g_wifi_rx_cnt;
             i32 w_ev = mc_wifi_rt_poll(now_ms);
             if (w_ev == 0 && g_wifi_rx_cnt == rx_before) break;
             active_net = 1u;
+            if (ble_pump && (k & 1u)) ble_pump(hal_millis());
         }
         if (APP_IS_REPEATER) app_plat_ota_deferred_confirm(now_ms, g_boot_trial);
 #endif

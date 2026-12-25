@@ -28,9 +28,19 @@
     .weak hal_ble_poll
     .weak hal_millis
 
+/* USB_SERIAL_JTAG TX policy (see _usb_jtag_put):
+ *   USB_TX_WAIT_MS  host must drain a committed 64 B packet within this many hal_millis() ticks
+ *                   (5 ticks = 4..5 ms = several USB full-speed frames), otherwise the host is
+ *                   treated as absent and the "stalled" latch is set.
+ *   USB_TAIL_CAP    room for the unsent rest of a frame that was cut by an absent host. */
+.equ USB_TX_WAIT_MS,            5
+.equ USB_TAIL_CAP,              320
+
     .bss
     .align 4
 g_usb_jtag_stalled: .space 4
+g_usb_tail_len:     .space 4        /* bytes of a cut frame still owed to the host */
+g_usb_tail:         .space USB_TAIL_CAP
 
     .text
 
@@ -78,8 +88,110 @@ hal_serial_init:
 
 
 /* ----------------------------------------------------------------------------
- * void hal_serial_write(const u8 *buf, u32 len)
+ * u32 _usb_jtag_put(const u8 *buf, u32 len) -> bytes NOT written (0 = all queued)
+ *   Pushes bytes into the 64 B USB_SERIAL_JTAG IN FIFO.
+ *   Register map: a2=buf a3=bytes left a4=bytes written by this call (0 = frame not
+ *   started) a5=USB base a6=&g_usb_jtag_stalled a7=bytes in the current 64 B packet;
+ *   sp+0 = wait start ms, sp+4 = last sampled ms.
+ *   - Every full 64 B packet is committed with WR_DONE at once; the last short packet
+ *     is committed at the end.
+ *   - A frame never starts while the stalled latch is set and EP1 is busy: it returns
+ *     with 0 bytes written, so nothing half-written reaches the host.
+ *   - Once a frame has started, each packet gets USB_TX_WAIT_MS for the host to drain
+ *     EP1 (an active host drains in <1 ms). BLE is polled while waiting so the Wi-Fi/BLE
+ *     TDM keeps running. Only a truly absent host runs into the timeout.
+ * ---------------------------------------------------------------------------- */
+    .align 4
+    .type _usb_jtag_put, @function
+_usb_jtag_put:
+    entry   sp, 32
+    movi    a5, USB_JTAG_BASE
+    movi    a6, g_usb_jtag_stalled
+    movi    a4, 0
+    movi    a7, 0
+.Lup_loop:
+    beqz    a3, .Lup_done
+    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    bbsi    a8, 1, .Lup_put
+    /* EP1 busy: at frame start with the latch set drop the whole frame (0 bytes written) */
+    bnez    a4, .Lup_wait
+    l32i    a8, a6, 0
+    bnez    a8, .Lup_exit
+.Lup_wait:
+    movi    a8, hal_millis
+    beqz    a8, .Lup_spin           /* no clock: bounded spin */
+    callx8  a8                      /* a10 = now_ms (a2..a7 preserved) */
+    s32i    a10, sp, 0
+    s32i    a10, sp, 4
+.Lup_wl:
+    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    bbsi    a8, 1, .Lup_put
+    l32i    a9, sp, 4
+    l32i    a8, sp, 0
+    sub     a9, a9, a8              /* elapsed ticks since the wait began */
+    movi    a8, USB_TX_WAIT_MS
+    bgeu    a9, a8, .Lup_timeout
+    movi    a8, g_s3_ble_running
+    beqz    a8, .Lup_tick
+    l32i    a8, a8, 0
+    beqz    a8, .Lup_tick
+    movi    a8, hal_ble_poll
+    beqz    a8, .Lup_tick
+    l32i    a10, sp, 4
+    callx8  a8                      /* keep the BLE/Wi-Fi TDM running while we wait */
+.Lup_tick:
+    movi    a8, hal_millis
+    callx8  a8
+    s32i    a10, sp, 4
+    j       .Lup_wl
+.Lup_spin:
+    movi    a9, 60000
+.Lup_sl:
+    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    bbsi    a8, 1, .Lup_put
+    addi    a9, a9, -1
+    bnez    a9, .Lup_sl
+.Lup_timeout:
+    movi    a8, 1
+    s32i    a8, a6, 0               /* latch: host is not draining EP1 */
+    beqz    a7, .Lup_exit
+    movi    a8, 1                   /* commit a partial packet so it is not glued to later data */
+    s32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    memw
+    j       .Lup_exit
+.Lup_put:
+    movi    a8, 0
+    s32i    a8, a6, 0               /* EP1 accepts data again: clear the latch */
+    l8ui    a8, a2, 0
+    s32i    a8, a5, USB_JTAG_EP1_OFF
+    memw
+    addi    a2, a2, 1
+    addi    a3, a3, -1
+    addi    a4, a4, 1
+    addi    a7, a7, 1
+    bnei    a7, 64, .Lup_loop
+    movi    a8, 1                   /* WR_DONE: send the full 64 B packet now */
+    s32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    memw
+    movi    a7, 0
+    j       .Lup_loop
+.Lup_done:
+    beqz    a7, .Lup_exit           /* the last packet was committed at the 64 B boundary */
+    movi    a8, 1                   /* WR_DONE for the final short packet */
+    s32i    a8, a5, USB_JTAG_EP1_CONF_OFF
+    memw
+.Lup_exit:
+    mov     a2, a3
+    retw.n
+    .size _usb_jtag_put, .-_usb_jtag_put
+
+/* ----------------------------------------------------------------------------
+ * u32 hal_serial_write(const u8 *buf, u32 len) / hal_serial_try_write -> 1 = accepted
  *   a2 = buf, a3 = len
+ *   USB_SERIAL_JTAG: 0 = nothing was written (frame dropped whole, host absent).
+ *   If the host disappears mid-frame the unsent rest is kept (g_usb_tail) and sent
+ *   before anything else once EP1 drains again, so the host never sees a truncated
+ *   frame glued to the next one; the call still returns 1 (frame accepted).
  * ---------------------------------------------------------------------------- */
     .align 4
     .global hal_serial_try_write
@@ -95,39 +207,52 @@ hal_serial_write:
     l8ui    a8, a4, BDESC_SERIAL_TYPE
     bnez    a8, .Lsw_uart0
 
-    /* --- USB_SERIAL_JTAG (0x60038000) with fast stall latch --- */
-    movi    a5, USB_JTAG_BASE
-    movi    a6, g_usb_jtag_stalled
-.Lsw_usb_loop:
-    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
-    bbsi    a8, 1, .Lsw_usb_ready
-    /* Endpoint full: drop in 0 us if already latched stalled, else bounded <1 ms wait */
-    l32i    a8, a6, 0
-    bnez    a8, .Lsw_fail
-    movi    a9, 4000
-.Lsw_usb_wait:
-    l32i    a8, a5, USB_JTAG_EP1_CONF_OFF
-    bbsi    a8, 1, .Lsw_usb_ready
-    addi    a9, a9, -1
-    bnez    a9, .Lsw_usb_wait
-    movi    a8, 1
-    s32i    a8, a6, 0               /* latch stalled until EP frees or host sends RX */
+    /* --- USB_SERIAL_JTAG (0x60038000): frame-atomic write, see _usb_jtag_put --- */
+    movi    a4, g_usb_tail_len
+    l32i    a5, a4, 0               /* a5 = bytes of an earlier, cut frame still owed */
+    beqz    a5, .Lsw_usb_frame
+    movi    a10, g_usb_tail
+    mov     a11, a5
+    call8   _usb_jtag_put           /* a10 = bytes still unsent */
+    mov     a6, a10
+    s32i    a6, a4, 0
+    beqz    a6, .Lsw_usb_frame      /* cut frame completed: now the new frame */
+    beq     a6, a5, .Lsw_fail       /* host still absent: drop this frame whole, keep the tail */
+    sub     a7, a5, a6              /* part of the tail went out: move the rest to the front */
+    movi    a8, g_usb_tail
+    add     a9, a8, a7
+.Lsw_tl_mv:
+    l8ui    a10, a9, 0
+    s8i     a10, a8, 0
+    addi    a9, a9, 1
+    addi    a8, a8, 1
+    addi    a6, a6, -1
+    bnez    a6, .Lsw_tl_mv
     j       .Lsw_fail
-.Lsw_usb_ready:
-    movi    a8, 0
-    s32i    a8, a6, 0
-.Lsw_usb_put:
-    l8ui    a8, a2, 0
-    s32i    a8, a5, USB_JTAG_EP1_OFF
-    memw
-    addi    a2, a2, 1
-    addi    a3, a3, -1
-    bnez    a3, .Lsw_usb_loop
-
-    /* Flush TX endpoint packet via WR_DONE (bit 0) */
-    movi    a8, 1
-    s32i    a8, a5, USB_JTAG_EP1_CONF_OFF
-    memw
+.Lsw_usb_frame:
+    mov     a10, a2
+    mov     a11, a3
+    call8   _usb_jtag_put           /* a10 = bytes NOT written */
+    beqz    a10, .Lsw_ok
+    beq     a10, a3, .Lsw_fail      /* nothing written: clean whole-frame drop */
+    /* Host stopped draining in the middle of the frame: keep the unsent rest */
+    sub     a7, a3, a10             /* bytes already in the FIFO */
+    add     a9, a2, a7              /* first unsent byte */
+    movi    a6, USB_TAIL_CAP
+    mov     a5, a10
+    bgeu    a6, a5, .Lsw_tl_fit
+    mov     a5, a6                  /* (never for binary frames) */
+.Lsw_tl_fit:
+    movi    a4, g_usb_tail_len
+    s32i    a5, a4, 0
+    movi    a8, g_usb_tail
+.Lsw_tl_sv:
+    l8ui    a10, a9, 0
+    s8i     a10, a8, 0
+    addi    a9, a9, 1
+    addi    a8, a8, 1
+    addi    a5, a5, -1
+    bnez    a5, .Lsw_tl_sv
     j       .Lsw_ok
 
     /* --- UART0 (0x60000000): bounded wait + BLE poll while TXFIFO >= 120 --- */

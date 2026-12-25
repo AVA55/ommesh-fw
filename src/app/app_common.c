@@ -1170,12 +1170,19 @@ u32 app_plat_ble_tx_ready(void) {
 #endif
 }
 
+/* USB/NUS-borne BLE host tunnel opcodes (ESP32 software BLE): ATT = 0xE4, SMP = 0xE6, RPA = 0xE7.
+ * They must stay clear of the Companion command range (CMD_* up to 66, incl. CMD_SEND_RAW_PACKET
+ * = 65 = 'A'), MCEP (0x70), 'B' (bridge) and OTA (0xF0..0xF6); identical on RV32 and Xtensa. */
+#define MC_BLE_TUN_ATT 0xE4u
+#define MC_BLE_TUN_SMP 0xE6u
+#define MC_BLE_TUN_RPA 0xE7u
+
 u32 app_plat_ble_tunnel_dispatch(u8 op, const u8 *body, u32 plen, u32 now_ms,
                                  u8 *out, u32 *out_len, u32 ble_allowed) {
 #if MC_HAS_SW_BLE
 #if defined(ARCH_RV32)
     if (!ble_allowed) return 0u;
-    if (op == 'A') {
+    if (op == MC_BLE_TUN_ATT) {
         app_rt_set_ota_src("BLE");
         *out_len = mc_ble_handle_att(&g_ble_host, body + 1, plen - 1u, out, 256u);
         if (g_ble_host.rx_len != 0u) {
@@ -1185,22 +1192,22 @@ u32 app_plat_ble_tunnel_dispatch(u8 op, const u8 *body, u32 plen, u32 now_ms,
         }
         return 1u;
     }
-    if (op == 'S') {
+    if (op == MC_BLE_TUN_SMP) {
         *out_len = mc_ble_handle_smp_no_ll(&g_ble_host, now_ms, body + 1, plen - 1u, out, 256u);
         return 1u;
     }
 #else /* ARCH_XTENSA */
     (void)ble_allowed;
-    if (op == 0xE4u) {
+    if (op == MC_BLE_TUN_ATT) {
         app_rt_set_ota_src("BLE");
         *out_len = mc_ble_handle_att(&g_ble_host, body + 1, plen - 1u, out, 256u);
         return 1u;
     }
-    if (op == 0xE6u) {
+    if (op == MC_BLE_TUN_SMP) {
         *out_len = mc_ble_handle_smp_no_ll(&g_ble_host, now_ms, body + 1, plen - 1u, out, 256u);
         return 1u;
     }
-    if (op == 0xE7u) {
+    if (op == MC_BLE_TUN_RPA) {
         out[0] = (u8)mc_ble_match_rpa(&g_ble_host, body + 1);
         *out_len = 1u;
         return 1u;

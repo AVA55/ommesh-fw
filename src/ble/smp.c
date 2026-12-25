@@ -18,8 +18,13 @@ static u32 is_all_zero16(const u8 p[16]) {
     return (acc == 0u) ? 1u : 0u;
 }
 
+/* Called from the S3 HCI bridge (assembly); no shared header prototype needed. */
+i32 mc_ble_bond_touch(BleHost *h, i32 idx);
+u32 mc_ble_smp_precompute(BleHost *h);
+u32 mc_ble_smp_key_ready(void);
+
 /* ============================================================================
- * 4-Slot Bond Table & IRK RPA Resolution
+ * 4-Slot Bond Table (LRU) & IRK RPA Resolution
  * ============================================================================ */
 u32 mc_ble_add_bond(BleHost *h, u8 addr_type, const u8 *addr6_air,
                     const u8 *ltk16, const u8 *irk16) {
@@ -41,7 +46,7 @@ u32 mc_ble_add_bond(BleHost *h, u8 addr_type, const u8 *addr6_air,
         }
     }
 
-    /* 2. Full table -> evict oldest slot 0, shift down */
+    /* 2. Full table -> evict the least recently used slot 0, shift down */
     if (slot == BLE_MAX_BONDS) {
         for (u32 i = 0; i + 1u < (u32)BLE_MAX_BONDS; i++) {
             h->bonds[i] = h->bonds[i + 1u];
@@ -59,6 +64,9 @@ u32 mc_ble_add_bond(BleHost *h, u8 addr_type, const u8 *addr6_air,
     dst->authenticated = 1u;
     dst->bonded        = 1u;
 
+    /* A new or re-paired peer is the most recently used one */
+    slot = (u32)mc_ble_bond_touch(h, (i32)slot);
+
     u32 cnt = 0;
     for (u32 i = 0; i < (u32)BLE_MAX_BONDS; i++) {
         if (h->bonds[i].valid) cnt++;
@@ -66,6 +74,24 @@ u32 mc_ble_add_bond(BleHost *h, u8 addr_type, const u8 *addr6_air,
     h->bond_count = (u8)cnt;
     h->smp_last_bond_idx = (u8)slot;
     return slot;
+}
+
+/* LRU order: slot 0 is the least recently used bond and is the one evicted
+ * when the table is full. Move a bond that was just used (re-encryption with
+ * its LTK, or a re-pairing) behind the last valid slot and return its new
+ * index. A second phone, a PC or a browser can no longer push out the phone
+ * that reconnects every day. */
+i32 mc_ble_bond_touch(BleHost *h, i32 idx) {
+    if (idx < 0 || idx >= (i32)BLE_MAX_BONDS || !h->bonds[idx].valid) return idx;
+    u32 last = (u32)idx;
+    for (u32 i = (u32)idx + 1u; i < (u32)BLE_MAX_BONDS; i++) {
+        if (h->bonds[i].valid) last = i;
+    }
+    if (last == (u32)idx) return idx;
+    BleBond tmp = h->bonds[idx];
+    for (u32 i = (u32)idx; i < last; i++) h->bonds[i] = h->bonds[i + 1u];
+    h->bonds[last] = tmp;
+    return (i32)last;
 }
 
 void mc_ble_bond_store(BleHost *h, u8 kind, const u8 *addr6_air,
@@ -162,6 +188,34 @@ static inline u32 smp_wants_bond(const BleHost *h) {
     return (h->smp_req[2] & 1u) ? 1u : 0u;
 }
 
+/* Pre-computed ephemeral P-256 key pair. On the S3 the SMP handler runs inside
+ * the controller's VHCI callback, so a key generation there freezes the link
+ * layer kernel and the BLE/Wi-Fi TDM for a whole scalar multiplication at
+ * 40-80 MHz. The HAL calls mc_ble_smp_precompute() while not advertising and
+ * not connected; PUBLIC_KEY then runs only the ECDH. The pair is used for one
+ * pairing attempt and then discarded. Without a pre-computed pair the handler
+ * generates one inline, as before. */
+static u8 s_pre_priv[32];
+static u8 s_pre_pub[64];
+static u8 s_pre_ready;
+
+u32 mc_ble_smp_precompute(BleHost *h) {
+    if (s_pre_ready) return 1u;
+    u8 priv[32];
+    do {
+        ble_prng_bytes(h, priv, 32u);
+        priv[0] &= 0x7Fu;
+    } while (!mc_p256_pubkey(priv, s_pre_pub));
+    memcpy(s_pre_priv, priv, 32u);
+    memset(priv, 0, sizeof(priv));
+    s_pre_ready = 1u;
+    return 1u;
+}
+
+u32 mc_ble_smp_key_ready(void) {
+    return s_pre_ready;
+}
+
 u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rsp, u32 rsp_cap) {
     if (req_len == 0u) return 0u;
     u8 op = req[0];
@@ -194,7 +248,17 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
     /* ---- 0x01 PAIRING_REQ ---- */
     if (op == (u8)SMP_OP_PAIRING_REQ) {
         if (h->smp_stage != (u8)SMP_STAGE_IDLE) {
-            return smp_fail_rsp(h, (u8)SMP_ERR_UNSPECIFIED, rsp, rsp_cap);
+            /* The central abandoned the previous attempt (its SMP timer expired,
+             * or it gave up after the DHKey check without sending its keys) and
+             * starts over on the same link. Restart instead of failing every new
+             * request until a disconnect. An abort in the middle of the passkey
+             * rounds still counts as a failed attempt for the lockout. */
+            if ((h->smp_stage >= (u8)SMP_STAGE_RANDOM && h->smp_stage <= SMP_STAGE_CHECK) ||
+                (h->smp_stage == (u8)SMP_STAGE_CONFIRM && h->smp_round > 0u)) {
+                smp_record_fail(h, now_ms);
+            }
+            h->smp_stage = (u8)SMP_STAGE_IDLE;
+            h->smp_round = 0u;
         }
         if (smp_locked_out(h, now_ms)) {
             return smp_fail_rsp(h, (u8)SMP_ERR_REPEATED_ATTEMPTS, rsp, rsp_cap);
@@ -237,10 +301,17 @@ u32 mc_ble_handle_smp(BleHost *h, u32 now_ms, const u8 *req, u32 req_len, u8 *rs
         ble_flip_copy(peer_pub_be,        req + 1u,  32u);
         ble_flip_copy(peer_pub_be + 32u,  req + 33u, 32u);
 
-        do {
-            ble_prng_bytes(h, priv, 32u);
-            priv[0] &= 0x7Fu;
-        } while (!mc_p256_pubkey(priv, pub_be));
+        if (s_pre_ready) {
+            memcpy(priv, s_pre_priv, 32u);
+            memcpy(pub_be, s_pre_pub, 64u);
+            memset(s_pre_priv, 0, sizeof(s_pre_priv));
+            s_pre_ready = 0u;
+        } else {
+            do {
+                ble_prng_bytes(h, priv, 32u);
+                priv[0] &= 0x7Fu;
+            } while (!mc_p256_pubkey(priv, pub_be));
+        }
 
         if (!mc_p256_ecdh(priv, peer_pub_be, h->smp_dhkey)) {
             smp_record_fail(h, now_ms);

@@ -28,6 +28,7 @@ extern u32  mc_repeater_flush_dirty_force(NodeState *node, PowerSaveState *ps,
                                           const FlashOps *fl, u32 data_base, u8 *scratch_4k,
                                           u32 now_ms, McPersistRetry *retry,
                                           void (*log_write)(const u8 *buf, u32 len));
+extern void hal_ble_log(u32 out16[16]) __attribute__((weak));
 
 /* ============================================================================
  * Repeater-Only State (BSS)
@@ -317,6 +318,23 @@ static u32 rep_handle_ble_cli(const u8 *cmd, u32 len, u32 now_ms, u8 *resp, u32 
         mc_buf_puts(resp, cap, &pos, "BLE ");
         for (u32 i = 0u; i < 4u; i++) {
             if (i > 0u) mc_buf_putc(resp, cap, &pos, ' ');
+            for (u32 j = 0u; j < 8u; j++) {
+                mc_buf_putc(resp, cap, &pos, (u8)k_hex[(w[i] >> (28u - j * 4u)) & 0xFu]);
+            }
+        }
+        return pos;
+    }
+    if (app_rt_has_pfx(cmd, len, "ble log")) {
+        /* 12 newest compact HCI/ACL log entries (disconnect reasons: 0x05ssHHrr),
+         * credits|txq<<8|rxq<<16|cccd<<24, ROM ISR error state, RF cap|cal count. */
+        static const char k_hex[] = "0123456789ABCDEF";
+        void (*log_fn)(u32 *) = (void (*)(u32 *))mc_weak_ptr((void *)hal_ble_log);
+        u32 w[16];
+        memset(w, 0, sizeof(w));
+        if (log_fn) log_fn(w);
+        mc_buf_puts(resp, cap, &pos, "BLELOG");
+        for (u32 i = 0u; i < 16u; i++) {
+            mc_buf_putc(resp, cap, &pos, ' ');
             for (u32 j = 0u; j < 8u; j++) {
                 mc_buf_putc(resp, cap, &pos, (u8)k_hex[(w[i] >> (28u - j * 4u)) & 0xFu]);
             }

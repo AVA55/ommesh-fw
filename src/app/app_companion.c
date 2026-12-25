@@ -45,6 +45,43 @@ static u8      g_flood_guard[912] __attribute__((aligned(4)));
 #endif
 
 /* ============================================================================
+ * Flash guard: flash erase/write mask every interrupt for tens to hundreds of ms.
+ * On the S3 a CONNECT_IND taken meanwhile can never be served (no ISR, no ROM
+ * kernel) and fails with 0x3E, so advertising is held off around every write
+ * (hal_s3_ble_flash_quiet; weak, absent on boards without the S3 HAL).
+ * ============================================================================ */
+extern void hal_s3_ble_flash_quiet(void) __attribute__((weak));
+
+static void comp_fl_quiet(void) {
+    void (*q)(void) = (void (*)(void))mc_weak_ptr((void *)hal_s3_ble_flash_quiet);
+    if (q) q();
+}
+static i32 comp_fl_read(void *ctx, u32 addr, u8 *buf, u32 len) {
+    (void)ctx;
+    const FlashOps *f = app_plat_flash_ops();
+    return f->read(f->ctx, addr, buf, len);
+}
+static i32 comp_fl_write(void *ctx, u32 addr, const u8 *buf, u32 len) {
+    (void)ctx;
+    const FlashOps *f = app_plat_flash_ops();
+    comp_fl_quiet();
+    return f->write(f->ctx, addr, buf, len);
+}
+static i32 comp_fl_erase(void *ctx, u32 addr, u32 len) {
+    (void)ctx;
+    const FlashOps *f = app_plat_flash_ops();
+    comp_fl_quiet();
+    return f->erase(f->ctx, addr, len);
+}
+static const FlashOps g_comp_fl_guard = { comp_fl_read, comp_fl_write, comp_fl_erase, NULL };
+
+static const FlashOps *comp_flash_ops(void) {
+    const FlashOps *f = app_plat_flash_ops();
+    if (!f || !f->read || !f->write || !f->erase) return f;
+    return &g_comp_fl_guard;
+}
+
+/* ============================================================================
  * LED / Alert Hooks & Radio TX Queue
  * ============================================================================ */
 void role_on_serial_byte(u32 now_ms) { (void)now_ms; }
@@ -260,7 +297,7 @@ static void comp_contacts_poll_save(u32 force) {
     hal_wdt_feed();
     u32 base = 0u, size = 0u;
     if (comp_store_writable(1u, &base, &size)) {
-        ok = mc_companion_save_contacts(app_plat_flash_ops(), base, size);
+        ok = mc_companion_save_contacts(comp_flash_ops(), base, size);
     }
     hal_wdt_feed();
     if (ok != 0u) {
@@ -304,7 +341,7 @@ static void comp_channels_poll_save(u32 force) {
     hal_wdt_feed();
     u32 base = 0u;
     if (comp_store_writable(0x6000u, &base, NULL)) {
-        ok = mc_companion_save_channels(app_plat_flash_ops(), base, app_plat_scratch_4k());
+        ok = mc_companion_save_channels(comp_flash_ops(), base, app_plat_scratch_4k());
     }
     hal_wdt_feed();
     if (ok != 0u) {
@@ -330,7 +367,7 @@ static void comp_identity_poll_save(u32 force) {
     u32 base = 0u;
     if (comp_store_writable(MC_HAS_WIFI ? 0x14001u : 1u, &base, NULL)) {
         hal_wdt_feed();
-        ok = mc_storage_save_pair_safe(app_plat_flash_ops(), base, base + 0x1000u, idb, 96u);
+        ok = mc_storage_save_pair_safe(comp_flash_ops(), base, base + 0x1000u, idb, 96u);
     }
     if (ok != 0u) g_comp_identity_dirty = 0u;
 }
@@ -345,7 +382,7 @@ static void comp_reboot(void) {
  * leave the identity pair (base, base+0x1000) for last. */
 static u32 comp_factory_erase_flash(void) {
     if (app_plat_is_sim()) return 0u;
-    const FlashOps *fl = app_plat_flash_ops();
+    const FlashOps *fl = comp_flash_ops();
 #if defined(TARGET_BOARD_PROMICRO)
     if (!app_promicro_wipe_verified(fl)) return 0u;
 #else
@@ -428,7 +465,7 @@ static void comp_mcui_poll_save(u32 force) {
     }
     if (force == 0u && !app_plat_can_bg_flash()) return;
     comp_channels_poll_save(force);
-    const FlashOps *fl = app_plat_flash_ops();
+    const FlashOps *fl = comp_flash_ops();
     u8 *scr = app_plat_scratch_4k();
     u32 base = 0u;
     u32 can4k = comp_store_writable(0x4000u, &base, NULL);
@@ -478,7 +515,7 @@ static void comp_mcui_poll_save(u32 force) {
     u32 ui_ok = 0u;
     u32 a = 0u, b = 0u;
     if (comp_active_store_lent() == 0u && app_plat_ui_prefs_addrs(&a, &b)) {
-        ui_ok = mc_storage_save_pair_safe(app_plat_flash_ops(), a, b, buf, 8u);
+        ui_ok = mc_storage_save_pair_safe(comp_flash_ops(), a, b, buf, 8u);
     }
     if (ui_ok != 0u) {
         g_comp_gps_dirty = 0u;
@@ -510,7 +547,7 @@ static u32 comp_flush_ble_bonds(u32 force) {
         return 0u;
     }
     hal_wdt_feed();
-    const FlashOps *fl = app_plat_flash_ops();
+    const FlashOps *fl = comp_flash_ops();
     u32 ok = mc_storage_save_pair_safe(fl, ba, bb, g_ble_bonds_pend_buf, g_ble_bonds_pend_len);
 #if !MC_HAS_WIFI
     if (g_comp_mcrs_lent == 0u && g_comp_mcrs_base != 0u) {
@@ -830,6 +867,17 @@ void role_on_ble_disconnect(void) {
     mc_companion_cancel_iter(COMP_LINK_BLE);
 }
 
+/* The phone just left (S3: nothing was written to flash while it was connected).
+ * Flush everything that was deferred now, in one burst behind the flash guard
+ * (advertising held off until 300 ms after the last write), instead of letting an
+ * auto-reconnecting phone land in the middle of a later save and fail with 0x3E. */
+static void comp_flush_after_disconnect(void) {
+    if (!g_app_plat.ble_blocks_flash || g_cli_prefs.erase_req || g_ota_sess.state != 0u ||
+        app_plat_ota_pending() || !app_plat_can_bg_flash()) return;
+    (void)comp_flush_ble_bonds(1u);
+    comp_mcui_poll_save(1u);
+}
+
 u32 role_poll_ble(u32 now_ms) {
     if (g_app_ble_active == 0u) return 0u;
     u32 did_work = 0u;
@@ -840,6 +888,12 @@ u32 role_poll_ble(u32 now_ms) {
     if (app_plat_ble_epoch_changed() != 0u) {
         mc_companion_ble_sync_cancel();
         mc_companion_cancel_iter(COMP_LINK_BLE);
+    }
+    {
+        static u8 s_ble_was_conn;
+        u32 conn_now = hal_ble_is_connected() ? 1u : 0u;
+        if (s_ble_was_conn && !conn_now) comp_flush_after_disconnect();
+        s_ble_was_conn = (u8)conn_now;
     }
     if (!hal_ble_is_connected()) {
         role_on_ble_disconnect();
@@ -1073,7 +1127,7 @@ static void comp_clock_poll(u32 now_ms, u32 shutting_down) {
     if (!shutting_down && (g_comp_txq.count || (g_node_state.flags & NODE_FLAG_TX_PENDING) ||
         app_rt_radio_is_rx(now_ms))) return;
     hal_wdt_feed();
-    mc_companion_checkpoint_clock(&g_node_state, app_plat_flash_ops(), base,
+    mc_companion_checkpoint_clock(&g_node_state, comp_flash_ops(), base,
                                   app_plat_scratch_4k(), now_ms);
     hal_wdt_feed();
 }
@@ -1260,7 +1314,7 @@ u32 role_load_storage(NodeState *n, const FlashOps *fl, u8 *scratch_4k) {
             u8 mcrs_id[96];
             memcpy(mcrs_id, n->prv_key, 64u);
             memcpy(mcrs_id + 64u, n->pub_key, 32u);
-            if (mc_storage_save_pair_safe(app_plat_flash_ops(), nb, nb + 0x1000u, mcrs_id, 96u)) {
+            if (mc_storage_save_pair_safe(comp_flash_ops(), nb, nb + 0x1000u, mcrs_id, 96u)) {
                 g_comp_mcrs_base = nb;
                 g_comp_mcrs_size = ns;
                 g_comp_mclg_off  = 0u;

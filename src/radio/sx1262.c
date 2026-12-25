@@ -523,6 +523,7 @@ u32 sx1262_cad(void) {
     if (sx_cmd(SX1262_CMD_SET_CAD, 0, 0u) != 0u) return 1u;
 
     void (*wdt)(void)   = (void (*)(void))mc_weak_ptr(hal_wdt_feed);
+    void (*ble)(u32)    = (void (*)(u32))mc_weak_ptr(hal_ble_poll);
     u32  (*ms_fn)(void) = (u32 (*)(void))mc_weak_ptr(hal_millis);
     u32  (*irq_fn)(void)= (u32 (*)(void))mc_weak_ptr(hal_radio_irq);
     u32 to_ms = sx1262_cad_timeout_ms(&sx_cfg);
@@ -544,11 +545,15 @@ u32 sx1262_cad(void) {
                 t_tick      = now;
                 stale_iters = 0u;
                 if (wdt) wdt();
+                /* Keep the cooperative BLE controller and the Wi-Fi/BLE TDM moving
+                 * during the CAD wait (same as the TX wait). */
+                if (ble) ble(now);
             } else if (++stale_iters >= 2000000u) {
                 break;
             }
             if (!irq_fn) hal_delay_ms(1u);
         } else {
+            if (ble) ble(0u);
             hal_delay_ms(1u);
             if (i >= to_ms) break;
         }

@@ -25,6 +25,11 @@ extern u32  mc_ble_handle_smp(void *h, u32 now_ms, const u8 *req, u32 req_len, u
 extern u32  mc_ble_build_notify(const void *h, const u8 *data, u32 len, u8 *out, u32 out_cap);
 extern i32  mc_ble_match_rpa(const void *h, const u8 *addr6_air);
 static i32  ble_match_rpa(const void *h, const u8 *addr6_air) { return mc_ble_match_rpa(h, addr6_air); }
+extern u32  mc_ble_add_bond(void *h, u8 addr_type, const u8 *addr6_air, const u8 *ltk16, const u8 *irk16);
+extern i32  mc_ble_bond_touch(void *h, i32 idx);
+extern i32  mc_ble_find_bond(const void *h, u8 addr_type, const u8 *addr6_air);
+extern u32  mc_ble_smp_precompute(void *h);
+extern u32  mc_ble_smp_key_ready(void);
 
 /* Canonical BleHost internal fields (identical across ARM, RV32, Xtensa!) */
 static u32 ble_rx_len(const u8 *h)        { return rd_le32(h + BLE_HOST_OFF_RX_LEN); }
@@ -242,6 +247,63 @@ static void test_random_pin(const u8 *loc_addr, const u8 *peer_addr) {
     CHECK_EQ(pair_rounds(peer_addr, 3000u, 482910u, 0u), 20u, "fixed_pin_still_works");
     CHECK_EQ(g_ui_ble_pin, 7u, "fixed_pin_screen_untouched");
     t_pass("smp_random_pin_per_pairing");
+}
+
+/* LRU bond table: the bond that is used again moves to the MRU end, so a full
+ * table evicts the least recently used peer instead of the first one paired. */
+static void test_bond_lru(const u8 *loc_addr) {
+    mc_ble_init(g_ble, loc_addr, 123456u);
+    u8 addr[6], ltk[16];
+    for (u32 i = 0; i < 4u; i++) {
+        memset(addr, (int)(0x10u + i), 6);
+        memset(ltk, (int)(0x20u + i), 16);
+        mc_ble_add_bond(g_ble, 0, addr, ltk, 0);
+    }
+    CHECK_EQ(ble_bond_cnt(g_ble), 4u, "lru_table_full");
+    memset(addr, 0x10, 6);
+    i32 a = mc_ble_find_bond(g_ble, 0, addr);
+    CHECK_EQ(a, 0, "lru_first_is_oldest");
+    CHECK_EQ(mc_ble_bond_touch(g_ble, a), 3, "lru_touch_moves_to_mru");
+    CHECK_EQ(mc_ble_find_bond(g_ble, 0, addr), 3, "lru_found_at_mru");
+    CHECK_EQ(mc_ble_bond_touch(g_ble, 3), 3, "lru_touch_mru_noop");
+    memset(addr, 0x50, 6);
+    memset(ltk, 0x60, 16);
+    mc_ble_add_bond(g_ble, 0, addr, ltk, 0);          /* full: evicts the LRU bond */
+    memset(addr, 0x10, 6);
+    CHECK(mc_ble_find_bond(g_ble, 0, addr) >= 0, "lru_used_bond_kept");
+    memset(addr, 0x11, 6);
+    CHECK_EQ(mc_ble_find_bond(g_ble, 0, addr), -1, "lru_stale_bond_evicted");
+    memset(addr, 0x50, 6);
+    CHECK_EQ(mc_ble_find_bond(g_ble, 0, addr), 3, "lru_new_bond_is_mru");
+    /* Re-pairing a known peer in place also makes it the MRU bond */
+    memset(addr, 0x12, 6);
+    memset(ltk, 0x77, 16);
+    CHECK_EQ(mc_ble_add_bond(g_ble, 0, addr, ltk, 0), 3u, "lru_repair_moves_to_mru");
+    CHECK_EQ(ble_bond_cnt(g_ble), 4u, "lru_repair_keeps_count");
+    t_pass("smp_bond_table_lru");
+}
+
+/* A pre-computed key pair is used for exactly one pairing; an aborted attempt can
+ * be restarted with a new PAIRING_REQ on the same link. */
+static void test_precompute_and_restart(const u8 *loc_addr, const u8 *peer_addr) {
+    mc_ble_init(g_ble, loc_addr, 482910u);
+    CHECK_EQ(mc_ble_smp_precompute(g_ble), 1u, "pre_key_generated");
+    CHECK_EQ(mc_ble_smp_key_ready(), 1u, "pre_key_ready");
+    CHECK_EQ(pair_rounds(peer_addr, 5000u, 482910u, 0u), 20u, "pre_key_pairing_works");
+    CHECK_EQ(mc_ble_smp_key_ready(), 0u, "pre_key_used_once");
+
+    static const u8 preq[7] = { 0x01, 0x02, 0x00, 0x0D, 0x10, 0x03, 0x03 };
+    u8 rsp[256];
+    mc_ble_init(g_ble, loc_addr, 482910u);
+    g_ble[BLE_OFF_PEER_TYPE] = 1;
+    memcpy(g_ble + BLE_OFF_PEER_ADDR, peer_addr, 6);
+    CHECK_EQ(mc_ble_handle_smp(g_ble, 6000u, preq, 7, rsp, sizeof(rsp)), 7u, "restart_first_preq");
+    /* The central gave up before its public key and starts over */
+    u32 n = mc_ble_handle_smp(g_ble, 7000u, preq, 7, rsp, sizeof(rsp));
+    CHECK(n == 7u && rsp[0] == 0x02u, "restart_new_preq_accepted");
+    CHECK_EQ(ble_fail_cnt(g_ble), 0u, "restart_before_rounds_not_a_failure");
+    CHECK_EQ(pair_rounds(peer_addr, 8000u, 482910u, 0u), 20u, "restart_then_pairing_works");
+    t_pass("smp_precomputed_key_and_restart");
 }
 
 int test_main(void) {
@@ -530,6 +592,8 @@ int test_main(void) {
     t_pass("smp_random_pin_not_locked_by_strangers");
 
     test_random_pin(loc_addr, peer_addr);
+    test_bond_lru(loc_addr);
+    test_precompute_and_restart(loc_addr, peer_addr);
 
     t_puts("=== ALL BLE HOST TESTS PASSED ===\n");
     return 0;

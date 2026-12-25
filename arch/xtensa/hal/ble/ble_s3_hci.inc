@@ -40,6 +40,10 @@
     .weak hal_millis
     .weak s3_osi_int_disable
     .weak s3_osi_int_restore
+    .weak s3_coex_force_bt
+    .weak mc_ble_smp_precompute
+    .weak mc_ble_smp_key_ready
+    .weak mc_ble_bond_touch
 
 /* Canonical BleHost offsets (matching include/ble_consts.inc & src/include/mc_ble.h) */
 .equ S3_BLE_OFF_PRNG,           24
@@ -79,6 +83,21 @@
     .align 4
 .Ls3_sec_req_pdu:
     .byte 0x0B, 0x0D
+
+/* 12-byte L2CAP LE Signaling Connection Parameter Update Request (CID 0x0005):
+ * code 0x12, identifier 0x5A, length 8, interval 36..48 (45..60ms), latency 0,
+ * supervision 500 (5000ms). Fits Apple's accessory rules (min >= 15ms,
+ * min + 15ms <= max, 2s <= timeout <= 6s, max * 3 < timeout) and leaves a
+ * 20-28ms gap after every connection event for the event-synchronous TDM. */
+    .align 4
+.Ls3_cpu_req_pdu:
+    .byte 0x12, 0x5A, 0x08, 0x00
+    .byte 36, 0, 48, 0, 0, 0, 0xF4, 0x01
+
+/* 3-byte ATT Exchange MTU Request (our RX MTU = 251) */
+    .align 4
+.Ls3_mtu_req_pdu:
+    .byte 0x02, 0xFB, 0x00
 
     .section .bss.s3_ble_hci, "aw", @nobits
     .align 4
@@ -126,6 +145,26 @@ g_s3_ble_in_poll:       .space 4        /* Re-entrancy guard for hal_ble_poll */
 g_ui_ble_pin:           .space 4        /* Live 6-digit passkey for scr_ble_pin */
     .globl g_ui_ble_pin_active
 g_ui_ble_pin_active:    .space 4        /* 1 while BLE passkey modal screen is active */
+/* Per-link maintenance (reset on every connect/disconnect) */
+g_s3_cpu_req_at:        .space 4        /* now_ms to send the L2CAP conn param request (0 = none) */
+g_s3_cpu_req_sent:      .space 4        /* 1 = conn param request already sent on this link */
+g_s3_mtu_req_sent:      .space 4        /* 1 = our ATT Exchange MTU Request was sent on this link */
+g_s3_mtu_req_ms:        .space 4        /* now_ms when it was sent */
+/* Credit-safe control TX: one ATT/SMP/L2CAP reply waiting for ROM ACL buffers */
+g_s3_ctl_pend_len:      .space 4
+g_s3_ctl_pend_cid:      .space 4
+g_s3_ctl_pend_buf:      .space 264
+/* Advertising held off while flash is written with all IRQs masked */
+g_s3_adv_quiet_until:   .space 4
+/* RWBLE wedge detector (EM_ET slot stuck in STARTED with no RWBLE IRQ) */
+g_s3_wedge_irq:         .space 4
+g_s3_wedge_ms:          .space 4
+g_s3_wedge_last_ms:     .space 4        /* Cooldown timestamp between self-restarts */
+    .globl g_s3_ble_wedge_cnt
+g_s3_ble_wedge_cnt:     .space 4        /* self-recoveries done by hal_ble_poll */
+/* Arguments of the last hal_ble_start / hal_ble_update_name (for self-recovery) */
+g_s3_ble_name_ptr:      .space 4
+g_s3_ble_is_ota:        .space 4
 
 /* Scan Response buffer (AD Complete Local Name, up to 31B) */
 g_s3_srsp_buf:          .space 32
@@ -298,12 +337,13 @@ _s3_rxq_push:
 
 /* ============================================================================
  * HCI ACL TX Fragmentation (L2CAP PDU -> <=27B HCI ACL fragments)
- *   void s3_hci_send_l2cap(u32 cid=a2, const u8 *pld=a3, u32 len=a4)
+ *   void _s3_l2cap_tx(u32 cid=a2, const u8 *pld=a3, u32 len=a4)       raw, no credit check
+ *   void s3_hci_send_l2cap(u32 cid=a2, const u8 *pld=a3, u32 len=a4)  control traffic
  * ============================================================================ */
     .section .text.s3_hci_send_l2cap, "ax", @progbits
     .align 4
     .literal_position
-s3_hci_send_l2cap:
+_s3_l2cap_tx:
     /* Register map: a4=rem, a5=src_ptr, a6=first_flag(1/0), a7=handle, a14=cid, a15=total_len */
     entry   sp, 64
     movi    a8, g_s3_hci_conn_valid
@@ -399,6 +439,86 @@ s3_hci_send_l2cap:
 
 .Lsl2_done:
     retw.n
+
+/* Control traffic (ATT responses, SMP, LE signaling, Security/MTU requests).
+ * Every 27B fragment takes one of the 12 ROM ACL TX buffers; overrunning them drops a
+ * fragment (the ROM asserts are no-ops), which leaves the peer waiting 30s for an ATT
+ * response (Android GATT 133 / disconnect 0x13). Send only when there are credits for
+ * every fragment, otherwise park the PDU; it goes out before any further notification.
+ * ATT and SMP are strictly request/response, so one parked PDU is enough. */
+    .align 4
+    .type s3_hci_send_l2cap, @function
+s3_hci_send_l2cap:
+    /* Register map: a2=cid, a3=payload, a4=len (all preserved across call8) */
+    entry   sp, 32
+    movi    a8, g_s3_hci_conn_valid
+    l32i    a8, a8, 0
+    beqz    a8, .Lscl_ret
+    call8   _s3_ctl_flush
+    movi    a5, g_s3_ctl_pend_len
+    l32i    a6, a5, 0
+    bnez    a6, .Lscl_raw               /* slot busy (never expected): old behaviour */
+    addi    a9, a4, 4                   /* L2CAP header + payload */
+    movi    a10, 0
+    movi    a11, 0
+1:  addi    a10, a10, 1
+    addi    a9, a9, -27
+    blt     a11, a9, 1b                 /* a10 = fragments */
+    movi    a9, g_s3_hci_tx_credits
+    l32i    a9, a9, 0
+    bgeu    a9, a10, .Lscl_raw
+    movi    a9, 264
+    bltu    a9, a4, .Lscl_raw
+    s32i    a4, a5, 0
+    movi    a9, g_s3_ctl_pend_cid
+    s32i    a2, a9, 0
+    movi    a10, g_s3_ctl_pend_buf
+    mov     a11, a3
+    mov     a12, a4
+    call8   _s3_memcpy
+    retw.n
+.Lscl_raw:
+    mov     a10, a2
+    mov     a11, a3
+    mov     a12, a4
+    call8   _s3_l2cap_tx
+.Lscl_ret:
+    retw.n
+    .size s3_hci_send_l2cap, .-s3_hci_send_l2cap
+
+/* Send the parked control PDU once the ROM has ACL buffers for all of its fragments. */
+    .align 4
+    .type _s3_ctl_flush, @function
+_s3_ctl_flush:
+    entry   sp, 32
+    movi    a4, g_s3_ctl_pend_len
+    l32i    a5, a4, 0
+    beqz    a5, .Lcfl_ret
+    movi    a6, g_s3_hci_conn_valid
+    l32i    a6, a6, 0
+    bnez    a6, 1f
+    movi    a6, 0
+    s32i    a6, a4, 0                   /* link gone: drop */
+    retw.n
+1:  addi    a9, a5, 4
+    movi    a10, 0
+    movi    a11, 0
+2:  addi    a10, a10, 1
+    addi    a9, a9, -27
+    blt     a11, a9, 2b
+    movi    a9, g_s3_hci_tx_credits
+    l32i    a9, a9, 0
+    bltu    a9, a10, .Lcfl_ret
+    movi    a6, 0
+    s32i    a6, a4, 0
+    movi    a10, g_s3_ctl_pend_cid
+    l32i    a10, a10, 0
+    movi    a11, g_s3_ctl_pend_buf
+    mov     a12, a5
+    call8   _s3_l2cap_tx
+.Lcfl_ret:
+    retw.n
+    .size _s3_ctl_flush, .-_s3_ctl_flush
 
 /* ============================================================================
  * Controller -> Host HCI Dispatcher (called from s3_vhci_send_to_host)
@@ -630,6 +750,12 @@ s3_hci_on_rx_from_ctrl:
     movi    a6, g_s3_rxq_count;        s32i a5, a6, 0
     movi    a5, 12
     movi    a6, g_s3_hci_tx_credits;   s32i a5, a6, 0
+    movi    a5, 0
+    movi    a6, g_s3_cpu_req_at;       s32i a5, a6, 0
+    movi    a6, g_s3_cpu_req_sent;     s32i a5, a6, 0
+    movi    a6, g_s3_mtu_req_sent;     s32i a5, a6, 0
+    movi    a6, g_s3_ctl_pend_len;     s32i a5, a6, 0
+    movi    a6, g_s3_wedge_ms;         s32i a5, a6, 0
 
     /* Reset per-connection ATT/SMP fields (APP-4: clear AUTH/KEYED BEFORE set_peer_addr) */
     movi    a4, g_s3_ble_host
@@ -672,6 +798,12 @@ s3_hci_on_rx_from_ctrl:
     s8i     a5, a4, BLE_OFF_AUTH
     movi    a5, 0
     s8i     a5, a4, BLE_OFF_KEYED
+    /* No encryption in open mode: ask for coex-friendly parameters after discovery */
+    movi    a6, g_s3_ble_now_ms; l32i a5, a6, 0
+    movi    a6, 3000; add a5, a5, a6
+    bnez    a5, 1f
+    movi    a5, 1
+1:  movi    a6, g_s3_cpu_req_at; s32i a5, a6, 0
     retw.n
 
 .Lhrx_le_conn_fail:
@@ -741,6 +873,19 @@ s3_hci_on_rx_from_ctrl:
     addi    a11, a6, BLE_OFF_PEER_ADDR
     call8   mc_ble_match_rpa
     bltz    a10, .Lltk_neg
+    /* LRU: the bond that re-encrypts becomes the most recently used one, so a PC or a
+     * second phone pairing later evicts a stale bond instead of this one. */
+    movi    a8, mc_ble_bond_touch
+    beqz    a8, 1f
+    mov     a7, a10
+    mov     a11, a10
+    mov     a10, a6
+    callx8  a8
+    beq     a10, a7, 1f
+    movi    a8, 1
+    movi    a9, g_s3_bonds_dirty
+    s32i    a8, a9, 0
+1:
     /* slot_ptr = g_s3_ble_host + S3_BLE_OFF_BONDS (552) + slot * 44 */
     movi    a8, BLE_BOND_STRIDE
     mull    a8, a10, a8
@@ -827,6 +972,11 @@ s3_hci_on_rx_from_ctrl:
     movi    a6, g_s3_hci_conn_handle; s32i a5, a6, 0
     movi    a5, 12
     movi    a6, g_s3_hci_tx_credits;  s32i a5, a6, 0
+    movi    a5, g_s3_cpu_req_at;      s32i a4, a5, 0
+    movi    a5, g_s3_cpu_req_sent;    s32i a4, a5, 0
+    movi    a5, g_s3_mtu_req_sent;    s32i a4, a5, 0
+    movi    a5, g_s3_ctl_pend_len;    s32i a4, a5, 0
+    movi    a5, g_s3_wedge_ms;        s32i a4, a5, 0
 
     movi    a5, g_s3_ble_host
     s8i     a4, a5, BLE_OFF_AUTH
@@ -903,6 +1053,16 @@ s3_hci_on_rx_from_ctrl:
 1:  s8i     a7, a6, BLE_OFF_KEYED
     beqz    a5, .Lhrx_ret
     movi    a6, g_s3_smp_trace; l32i a8, a6, 0; movi a9, 0x00100000; or a8, a8, a9; s32i a8, a6, 0
+    /* Encrypted: ask once per link for coex-friendly connection parameters (sent 2s
+     * later from hal_ble_poll so MTU/discovery still run at the central's fast interval) */
+    movi    a6, g_s3_cpu_req_sent; l32i a8, a6, 0
+    bnez    a8, 3f
+    movi    a6, g_s3_ble_now_ms; l32i a8, a6, 0
+    movi    a9, 2000; add a8, a8, a9
+    bnez    a8, 4f
+    movi    a8, 1
+4:  movi    a6, g_s3_cpu_req_at; s32i a8, a6, 0
+3:
     movi    a6, g_ui_ble_pin_active
     beqz    a6, 2f
     s32i    a7, a6, 0
@@ -967,6 +1127,7 @@ s3_hci_on_rx_from_ctrl:
     bgeu    a8, a7, 1f
     movi    a7, 12
 1:  s32i    a7, a6, 0
+    call8   _s3_ctl_flush           /* a parked ATT/SMP reply can go out now */
     retw.n
 
 /* --- HCI ACL Data (type == 0x02) --- */
@@ -1129,10 +1290,15 @@ s3_hci_on_rx_from_ctrl:
     j       .Ll2_att_rxchk
 
 .Ll2_att_norsp:
-    /* APP-1: Unauthenticated ATT_OP_WRITE_CMD (0x52) is silently dropped by ATT spec.
-     * Trigger SMP_OP_SECURITY_REQ once per connection so GATT-cached phones re-encrypt! */
+    /* If the peer answered our peripheral Exchange MTU Request (0x03 MTU_RSP or 0x01 ERR for 0x02),
+     * end the 2 s tx_has_room wait immediately even if the peer stayed at MTU 23. */
     movi    a8, g_s3_l2_rx_buf
     l8ui    a8, a8, 0
+    bnei    a8, 0x03, 1f
+    movi    a9, g_s3_mtu_req_sent; movi a10, 2; s32i a10, a9, 0
+    j       .Ll2_att_rxchk
+1:  /* APP-1: Unauthenticated ATT_OP_WRITE_CMD (0x52) is silently dropped by ATT spec.
+     * Trigger SMP_OP_SECURITY_REQ once per connection so GATT-cached phones re-encrypt! */
     movi    a9, 0x52
     bne     a8, a9, .Ll2_att_rxchk
     movi    a8, g_s3_ble_open_mode; l32i a8, a8, 0; bnez a8, .Ll2_att_rxchk
@@ -1157,6 +1323,22 @@ s3_hci_on_rx_from_ctrl:
     movi    a8, g_s3_coex_bt_boost_ms
     movi    a9, 0
     s32i    a9, a8, 0
+    /* Client subscribed without ever exchanging the MTU: ask for it ourselves (once), so
+     * replies longer than 20 bytes are not dropped; tx_has_room holds replies meanwhile. */
+    l16ui   a9, a7, BLE_OFF_MTU
+    movi    a10, ATT_MTU_DEFAULT
+    bltu    a10, a9, 1f
+    movi    a9, g_s3_mtu_req_sent
+    l32i    a10, a9, 0
+    bnez    a10, 1f
+    movi    a10, 1
+    s32i    a10, a9, 0
+    movi    a9, g_s3_ble_now_ms; l32i a10, a9, 0
+    movi    a9, g_s3_mtu_req_ms; s32i a10, a9, 0
+    movi    a10, 4                  /* CID = ATT */
+    movi    a11, .Ls3_mtu_req_pdu
+    movi    a12, 3
+    call8   s3_hci_send_l2cap
 1:  /* If NUS RX characteristic was written, enqueue payload into RX ring */
     l32i    a11, a7, S3_BLE_OFF_RX_LEN
     beqz    a11, .Lhrx_ret
@@ -1189,7 +1371,18 @@ s3_hci_on_rx_from_ctrl:
     movi    a8, 0
     s32i    a8, a9, 0
 .Ll2_smp_run:
-    movi    a7, g_s3_ble_host
+    /* PUBLIC_KEY runs an ECDH (plus a key generation if none was pre-computed) inside this
+     * VHCI callback, freezing the ROM kernel and the TDM for a whole scalar multiplication
+     * at 40-80 MHz. Pin BLE on the radio first so a frozen Phase 0 cannot mute the link. */
+    movi    a8, g_s3_l2_rx_buf
+    l8ui    a8, a8, 0
+    bnei    a8, 0x0C, 1f
+    movi    a10, 2500
+    call8   _s3_hci_arm_llcp_hold
+    movi    a8, s3_coex_force_bt
+    beqz    a8, 1f
+    callx8  a8
+1:  movi    a7, g_s3_ble_host
     l8ui    a5, a7, S3_BLE_OFF_BOND_COUNT
     l8ui    a6, a7, S3_BLE_OFF_SMP_STAGE
     mov     a10, a7
@@ -1272,6 +1465,9 @@ _s3_txq_drain:
     bnez    a5, .Ltxd_done
 
 .Ltxd_loop:
+    call8   _s3_ctl_flush
+    movi    a4, g_s3_ctl_pend_len; l32i a5, a4, 0
+    bnez    a5, .Ltxd_done              /* a parked ATT/SMP reply goes out first */
     movi    a4, g_s3_txq_count; l32i a5, a4, 0
     beqz    a5, .Ltxd_done
     movi    a6, g_s3_txq_tail; l32i a7, a6, 0
@@ -1313,7 +1509,7 @@ _s3_txq_drain:
     mov     a12, a10
     movi    a10, 4                  /* CID = ATT */
     movi    a11, g_s3_l2_tx_buf
-    call8   s3_hci_send_l2cap
+    call8   _s3_l2cap_tx            /* credits were checked above */
     call8   s3_ble_ctrl_poll
     j       .Ltxd_loop
 
@@ -1467,6 +1663,220 @@ _s3_try_adv:
     retw.n
     .size _s3_try_adv, .-_s3_try_adv
 
+/* Pre-compute the LESC P-256 key pair while BLE is idle (no-op in open mode or if ready). */
+    .align 4
+    .type _s3_precompute_key, @function
+_s3_precompute_key:
+    entry   sp, 32
+    movi    a4, g_s3_ble_open_mode
+    l32i    a4, a4, 0
+    bnez    a4, 9f
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    bnez    a4, 9f
+    movi    a8, mc_ble_smp_key_ready
+    beqz    a8, 9f
+    callx8  a8
+    bnez    a10, 9f
+    movi    a8, mc_ble_smp_precompute
+    beqz    a8, 9f
+    movi    a10, g_s3_ble_host
+    callx8  a8
+9:  retw.n
+    .size _s3_precompute_key, .-_s3_precompute_key
+
+/* u32 _s3_et_stuck(void) -> 1 if any used EM Exchange Table slot is STARTED (1) or
+ * UNDER_PROCESS (2). READY (0) is a normally programmed future event and is ignored. */
+    .align 4
+    .type _s3_et_stuck, @function
+_s3_et_stuck:
+    entry   sp, 16
+    movi    a2, 0
+    movi    a4, g_s3_em_et
+    beqz    a4, 9f
+    movi    a5, 16
+1:  memw
+    l32i    a6, a4, 0
+    l32i    a7, a4, 4
+    l32i    a8, a4, 8
+    l32i    a9, a4, 12
+    or      a7, a7, a8
+    or      a7, a7, a9
+    or      a7, a7, a6
+    beqz    a7, 2f                  /* virgin slot */
+    extui   a6, a6, 3, 3
+    beqz    a6, 2f                  /* READY */
+    bgeui   a6, 3, 2f               /* terminated / skipped */
+    movi    a2, 1
+    j       9f
+2:  addi    a4, a4, 16
+    addi    a5, a5, -1
+    bnez    a5, 1b
+9:  retw.n
+    .size _s3_et_stuck, .-_s3_et_stuck
+
+/* u32 _s3_wedge_check(u32 now_ms=a2) -> 1 when a link/advertising event has been stuck in
+ * STARTED/UNDER_PROCESS with g_xt_irq_rwble frozen for max(500ms, 2 * interval) <= 3000ms.
+ * Register map: a2=now, a3=irq, a4/a5 scratch addresses, a6=threshold. */
+    .align 4
+    .type _s3_wedge_check, @function
+_s3_wedge_check:
+    entry   sp, 32
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    bnez    a4, 1f
+    movi    a4, g_s3_ble_adv_active
+    l32i    a4, a4, 0
+    beqz    a4, .Lwdg_reset
+1:  movi    a4, g_xt_irq_rwble
+    beqz    a4, .Lwdg_reset
+    l32i    a3, a4, 0
+    call8   _s3_et_stuck
+    beqz    a10, .Lwdg_reset
+    movi    a4, g_s3_wedge_irq
+    l32i    a5, a4, 0
+    bne     a3, a5, .Lwdg_reset
+    movi    a4, g_s3_wedge_ms
+    l32i    a5, a4, 0
+    bnez    a5, 2f
+    mov     a5, a2
+    bnez    a5, 3f
+    movi    a5, 1
+3:  s32i    a5, a4, 0
+    movi    a2, 0
+    retw.n
+2:  movi    a6, g_s3_conn_intv_ms
+    l32i    a6, a6, 0
+    slli    a6, a6, 1
+    movi    a7, 500
+    bgeu    a6, a7, 4f
+    mov     a6, a7
+4:  movi    a7, 3000
+    bgeu    a7, a6, 5f
+    mov     a6, a7
+5:  sub     a7, a2, a5
+    bltu    a7, a6, .Lwdg_no
+    /* Rate-limit self-restarts to at most once per 10 s so a persistent fault cannot
+     * trap hal_ble_poll callers (_usb_jtag_put / sx1262_cad) in a restart loop. */
+    movi    a6, g_s3_wedge_last_ms
+    l32i    a7, a6, 0
+    beqz    a7, 7f
+    sub     a8, a2, a7
+    movi    a9, 10000
+    bltu    a8, a9, .Lwdg_no
+7:  mov     a7, a2
+    bnez    a7, 8f
+    movi    a7, 1
+8:  s32i    a7, a6, 0
+    movi    a5, 0
+    s32i    a5, a4, 0
+    movi    a2, 1
+    retw.n
+.Lwdg_reset:
+    movi    a4, g_xt_irq_rwble
+    movi    a5, 0
+    beqz    a4, 6f
+    l32i    a5, a4, 0
+6:  movi    a4, g_s3_wedge_irq
+    s32i    a5, a4, 0
+    movi    a4, g_s3_wedge_ms
+    movi    a5, 0
+    s32i    a5, a4, 0
+.Lwdg_no:
+    movi    a2, 0
+    retw.n
+    .size _s3_wedge_check, .-_s3_wedge_check
+
+/* Restart the wedged ROM controller and the host with the same name, PIN, OTA mode and
+ * bonds (a pending bond flush stays pending). Counted in g_s3_ble_wedge_cnt. */
+    .align 4
+    .type _s3_ble_self_restart, @function
+_s3_ble_self_restart:
+    /* Register map: a2=bonds_len, a3=dirty, a4=pin, a5=name, a6=is_ota */
+    entry   sp, 48
+    movi    a4, g_s3_ble_wedge_cnt
+    l32i    a5, a4, 0
+    addi    a5, a5, 1
+    s32i    a5, a4, 0
+    addi    a10, sp, 0              /* &bonds_ptr */
+    addi    a11, sp, 4              /* &dirty */
+    call8   hal_s3_ble_snapshot_bonds
+    mov     a2, a10
+    l32i    a3, sp, 4
+    movi    a4, g_s3_ble_host
+    l32i    a4, a4, BLE_OFF_PASSKEY
+    movi    a5, g_s3_ble_name_ptr
+    l32i    a5, a5, 0
+    movi    a6, g_s3_ble_is_ota
+    l32i    a6, a6, 0
+    call8   hal_ble_stop
+    mov     a10, a5
+    mov     a11, a4
+    movi    a12, g_s3_bonds_export
+    mov     a13, a2
+    mov     a14, a6
+    call8   hal_ble_start
+    beqz    a3, 1f
+    movi    a4, g_s3_bonds_dirty
+    movi    a5, 1
+    s32i    a5, a4, 0
+1:  retw.n
+    .size _s3_ble_self_restart, .-_s3_ble_self_restart
+
+/* void hal_s3_ble_flash_quiet(void)
+ * Call before every flash erase/write. Flash runs with all interrupts masked (rsil 15):
+ * a CONNECT_IND taken while it erases cannot be served (no ISR, no kernel) and fails with
+ * 0x3E. While not connected, stop advertising and keep it off until 300ms after the last
+ * flash operation (hal_ble_poll restarts it). No-op while connected or stopped. */
+    .align 4
+    .globl hal_s3_ble_flash_quiet
+    .type hal_s3_ble_flash_quiet, @function
+hal_s3_ble_flash_quiet:
+    entry   sp, 32
+    movi    a4, g_s3_ble_running
+    l32i    a4, a4, 0
+    beqz    a4, 9f
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    bnez    a4, 9f
+    movi    a8, hal_millis
+    beqz    a8, 1f
+    callx8  a8
+    mov     a5, a10
+    j       2f
+1:  movi    a4, g_s3_ble_now_ms
+    l32i    a5, a4, 0
+2:  movi    a4, 300
+    add     a5, a5, a4
+    bnez    a5, 3f
+    movi    a5, 1
+3:  movi    a4, g_s3_adv_quiet_until
+    s32i    a5, a4, 0
+    movi    a4, g_s3_ble_adv_active
+    l32i    a4, a4, 0
+    beqz    a4, 4f
+    call8   s3_ble_ctrl_stop_adv
+    call8   s3_ble_ctrl_poll        /* drain the asynchronous ROM adv stop */
+    call8   s3_ble_ctrl_poll
+    movi    a4, g_s3_hci_conn_valid
+    l32i    a4, a4, 0
+    bnez    a4, 9f                  /* a connection slipped in before the stop */
+    j       5f
+4:  movi    a4, g_s3_adv_restart_pend
+    l32i    a4, a4, 0
+    beqz    a4, 9f                  /* advertising is intentionally off */
+    movi    a4, g_s3_adv_restart_at
+    l32i    a6, a4, 0
+    sub     a6, a6, a5
+    bgez    a6, 6f                  /* already scheduled later */
+5:  movi    a4, g_s3_adv_restart_at
+    s32i    a5, a4, 0
+6:  movi    a4, g_s3_adv_restart_pend
+    movi    a6, 1
+    s32i    a6, a4, 0
+9:  retw.n
+    .size hal_s3_ble_flash_quiet, .-hal_s3_ble_flash_quiet
+
 /* u32 hal_ble_start(const char *node_name=a2, u32 pin=a3,
  *                   const u8 *bonds=a4, u32 bonds_len=a5, u32 is_ota=a6) -> 1=ok, 0=err */
     .align 4
@@ -1485,6 +1895,8 @@ hal_ble_start:
     s32i    a4, sp, 8               /* bonds */
     s32i    a5, sp, 12              /* bonds_len */
     s32i    a6, sp, 16              /* is_ota */
+    movi    a7, g_s3_ble_name_ptr;  s32i a2, a7, 0   /* kept for wedge self-recovery */
+    movi    a7, g_s3_ble_is_ota;    s32i a6, a7, 0
 
     /* If already running, just refresh PIN + name + adv without rebooting controller */
     movi    a7, g_s3_ble_running
@@ -1519,6 +1931,13 @@ hal_ble_start:
     movi    a8, g_s3_rf_prev_irq;     s32i a7, a8, 0
     movi    a8, g_ui_ble_pin;         s32i a7, a8, 0
     movi    a8, g_ui_ble_pin_active;  s32i a7, a8, 0
+    movi    a8, g_s3_cpu_req_at;      s32i a7, a8, 0
+    movi    a8, g_s3_cpu_req_sent;    s32i a7, a8, 0
+    movi    a8, g_s3_mtu_req_sent;    s32i a7, a8, 0
+    movi    a8, g_s3_ctl_pend_len;    s32i a7, a8, 0
+    movi    a8, g_s3_adv_quiet_until; s32i a7, a8, 0
+    movi    a8, g_s3_wedge_ms;        s32i a7, a8, 0
+    movi    a8, g_s3_wedge_irq;       s32i a7, a8, 0
     movi    a7, 0xFFFF
     movi    a8, g_s3_hci_conn_handle; s32i a7, a8, 0
     movi    a7, 12
@@ -1575,6 +1994,10 @@ hal_ble_start:
     movi    a8, 1
 3:  movi    a9, g_s3_ble_open_mode
     s32i    a8, a9, 0
+
+    /* 3b. Pre-compute the LESC P-256 key pair now (not advertising yet), so a pairing only
+     * runs the ECDH inside the VHCI callback. No-op in open mode or if a pair is ready. */
+    call8   _s3_precompute_key
 
     /* 4. Build SCAN_RSP name and start 2.4 GHz BLE advertising */
     l32i    a10, sp, 0              /* node_name */
@@ -1672,6 +2095,10 @@ hal_ble_stop:
     movi    a5, g_s3_txq_head;         s32i a4, a5, 0
     movi    a5, g_s3_txq_tail;         s32i a4, a5, 0
     movi    a5, g_s3_txq_count;        s32i a4, a5, 0
+    movi    a5, g_s3_ctl_pend_len;     s32i a4, a5, 0
+    movi    a5, g_s3_cpu_req_at;       s32i a4, a5, 0
+    movi    a5, g_s3_adv_quiet_until;  s32i a4, a5, 0
+    movi    a5, g_s3_wedge_ms;         s32i a4, a5, 0
     call8   _s3_hci_clear_llcp_hold
 .Lhbsp_done:
     retw.n
@@ -1697,6 +2124,15 @@ hal_ble_poll:
 
     /* 1. Pump Mask ROM RWIP scheduler FIRST (processes IRQs, RX ACL, HCI events, TDM) */
     call8   s3_ble_ctrl_poll
+
+    /* 1a. RWBLE wedge: an EM_ET slot stuck in STARTED/UNDER_PROCESS with no RWBLE IRQ for
+     * max(500ms, 2 intervals) means the baseband will never finish that event. Restart the
+     * controller right here (bonds, PIN and name kept) instead of letting the phone hit its
+     * supervision timeout and waiting for the 8s app watchdog. */
+    mov     a10, a2
+    call8   _s3_wedge_check
+    bnez    a10, .Lhbp_wedge
+    call8   _s3_ctl_flush
 
     /* 1b. Periodic thermal VCO cap tracking (post-poll, synchronized to completed BLE events):
      *   - While advertising: every 15s when idle in Phase 1.
@@ -1798,6 +2234,9 @@ hal_ble_poll:
     bnei    a5, S3_ADV_COOLDOWN, .Ladv_run
     movi    a10, S3_ADV_SLOW_MS
 .Ladv_run:
+    mov     a3, a10                 /* backoff delay survives the key generation */
+    call8   _s3_precompute_key      /* adv is off: a long P-256 here cannot cost a 0x3E */
+    mov     a10, a3
     call8   _s3_try_adv
 .Ladv_done:
     /* 2b. APP-1: Send pending SMP_OP_SECURITY_REQ on bonded reconnect */
@@ -1817,6 +2256,34 @@ hal_ble_poll:
     movi    a12, 2
     call8   s3_hci_send_l2cap
 2:
+    /* 2c. Once per link (2s after encryption): L2CAP Connection Parameter Update Request
+     * for 45..60ms / latency 0 / 5s unless the link already has such parameters. */
+    movi    a4, g_s3_cpu_req_at
+    l32i    a5, a4, 0
+    beqz    a5, 3f
+    movi    a6, g_s3_hci_conn_valid; l32i a6, a6, 0
+    beqz    a6, 3f
+    sub     a6, a2, a5
+    bltz    a6, 3f
+    movi    a6, 0
+    s32i    a6, a4, 0
+    movi    a6, g_s3_cpu_req_sent; l32i a7, a6, 0
+    bnez    a7, 3f
+    movi    a7, 1
+    s32i    a7, a6, 0
+    movi    a6, g_s3_conn_intv_ms; l32i a6, a6, 0
+    movi    a7, 45
+    bltu    a6, a7, 4f
+    movi    a7, 61
+    bgeu    a6, a7, 4f
+    movi    a6, g_s3_supervision_ms; l32i a6, a6, 0
+    movi    a7, 2000
+    bgeu    a6, a7, 3f
+4:  movi    a10, 5                  /* CID = LE signaling */
+    movi    a11, .Ls3_cpu_req_pdu
+    movi    a12, 12
+    call8   s3_hci_send_l2cap
+3:
     /* 3. Drain queued NUS TX notifications & pump scheduler once more if queued */
     call8   _s3_txq_drain
     movi    a4, g_s3_ble_sched_pend
@@ -1829,6 +2296,9 @@ hal_ble_poll:
     s32i    a5, a4, 0
 .Lhbp_ret:
     retw.n
+.Lhbp_wedge:
+    call8   _s3_ble_self_restart
+    j       .Lhbp_done
     .size hal_ble_poll, .-hal_ble_poll
 
 /* Schedule immediate re-advertising through hal_ble_poll; no ROM call here. */
@@ -1991,7 +2461,19 @@ hal_ble_tx_has_room:
     beqz    a5, 2f
     l16ui   a5, a4, BLE_OFF_CCCD
     bbci    a5, 0, 2f
-    movi    a4, g_s3_txq_count
+    /* Our MTU request is outstanding (client never exchanged): hold replies <= 2s */
+    l16ui   a5, a4, BLE_OFF_MTU
+    movi    a6, ATT_MTU_DEFAULT
+    bltu    a6, a5, 3f
+    movi    a5, g_s3_mtu_req_sent
+    l32i    a5, a5, 0
+    bnei    a5, 1, 3f
+    movi    a5, g_s3_mtu_req_ms; l32i a5, a5, 0
+    movi    a6, g_s3_ble_now_ms; l32i a6, a6, 0
+    sub     a6, a6, a5
+    movi    a5, 2000
+    bltu    a6, a5, 2f
+3:  movi    a4, g_s3_txq_count
     l32i    a4, a4, 0
     bgeui   a4, S3_TXQ_SLOTS, 2f
 1:  movi    a2, 1
@@ -2035,6 +2517,8 @@ hal_ble_set_pin:
     .type hal_ble_update_name, @function
 hal_ble_update_name:
     entry   sp, 32
+    movi    a4, g_s3_ble_name_ptr;  s32i a2, a4, 0
+    movi    a4, g_s3_ble_is_ota;    s32i a3, a4, 0
     mov     a10, a2
     mov     a11, a3
     call8   _s3_build_srsp_name
@@ -2234,7 +2718,9 @@ hal_s3_ble_diag_err:
 5:  movi    a4, g_s3_rf_cal_cnt; beqz a4, 6f; l32i a6, a4, 0; extui a6, a6, 0, 16; or a5, a5, a6
 6:  s32i    a5, a2, 32              /* out[8] = (ref_cap << 16) | cal_cnt */
     movi    a5, 0; movi a4, g_s3_rf_track_timeouts; beqz a4, 7f; l32i a5, a4, 0
-7:  s32i    a5, a2, 36              /* out[9] = g_s3_rf_track_timeouts */
+7:  extui   a5, a5, 0, 16
+    movi    a4, g_s3_ble_wedge_cnt; l32i a6, a4, 0; slli a6, a6, 16; or a5, a5, a6
+    s32i    a5, a2, 36              /* out[9] = rf_track_timeouts | (wedge_recoveries << 16) */
     movi    a5, 0; movi a4, g_s3_coex_sw_ms;   beqz a4, 12f; l32i a5, a4, 0
 12: s32i    a5, a2, 48              /* out[12] = g_s3_coex_sw_ms (last live TDM switch ms) */
     movi    a5, 0; movi a4, g_s3_coex_sw_info; beqz a4, 13f; l32i a5, a4, 0

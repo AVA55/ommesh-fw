@@ -129,13 +129,15 @@ u32 mc_wapp_ota_check_code(WifiAppState *app, const u8 *req, u32 req_len) {
     return 0u;
 }
 
-static void wa_ota_extract_multipart(const u8 *in, u32 in_len, u8 *chunk_out, u32 *chunk_len_out, u32 is_eof) {
+static void wa_ota_extract_multipart(const u8 *in, u32 in_len, u8 *chunk_out, u32 *chunk_len_out,
+                                     u32 out_cap, u32 is_eof) {
     u32 out_pos = *chunk_len_out;
     while (in_len > 0u && g_wa_ota_mp_mode != 3u) {
         if (g_wa_ota_mp_mode == 1u) {
-            /* Buffer multipart part headers until "filename=" ... "\r\n\r\n" */
+            /* Buffer multipart part headers in bounded 64B steps until "filename=" ... "\r\n\r\n" */
             u32 room = (u32)sizeof(g_wa_ota_hdr) - (u32)g_wa_ota_hdr_len;
-            u32 take = (in_len < room) ? in_len : room;
+            u32 take = (in_len < 64u) ? in_len : 64u;
+            if (take > room) take = room;
             if (take == 0u) { g_wa_ota_mp_mode = 3u; break; }
             memcpy(g_wa_ota_hdr + g_wa_ota_hdr_len, in, take);
             g_wa_ota_hdr_len = (u16)(g_wa_ota_hdr_len + take);
@@ -160,7 +162,7 @@ static void wa_ota_extract_multipart(const u8 *in, u32 in_len, u8 *chunk_out, u3
                             if (n > sizeof(tmp)) n = sizeof(tmp);
                             memcpy(tmp, g_wa_ota_hdr + pos, n);
                             pos += n;
-                            wa_ota_extract_multipart(tmp, n, chunk_out, &out_pos, 0u);
+                            wa_ota_extract_multipart(tmp, n, chunk_out, &out_pos, out_cap, 0u);
                         }
                     }
                     g_wa_ota_hdr_len = 0u;
@@ -181,9 +183,13 @@ static void wa_ota_extract_multipart(const u8 *in, u32 in_len, u8 *chunk_out, u3
         i32 bpos = wa_find(g_wa_ota_mp_buf, g_wa_ota_mp_buflen,
                            (const char *)g_wa_ota_mp_bdy, g_wa_ota_mp_blen);
         if (bpos >= 0) {
-            if (bpos > 0) {
-                memcpy(chunk_out + out_pos, g_wa_ota_mp_buf, (u32)bpos);
-                out_pos += (u32)bpos;
+            u32 emit = (u32)bpos;
+            if (out_pos < out_cap) {
+                if (emit > out_cap - out_pos) emit = out_cap - out_pos;
+                if (emit > 0u) {
+                    memcpy(chunk_out + out_pos, g_wa_ota_mp_buf, emit);
+                    out_pos += emit;
+                }
             }
             g_wa_ota_mp_buflen = 0u;
             g_wa_ota_mp_mode   = 3u;
@@ -191,8 +197,13 @@ static void wa_ota_extract_multipart(const u8 *in, u32 in_len, u8 *chunk_out, u3
         }
         if ((u32)g_wa_ota_mp_buflen > hold) {
             u32 emit = (u32)g_wa_ota_mp_buflen - hold;
-            memcpy(chunk_out + out_pos, g_wa_ota_mp_buf, emit);
-            out_pos += emit;
+            if (out_pos < out_cap) {
+                u32 cp = (emit <= out_cap - out_pos) ? emit : (out_cap - out_pos);
+                if (cp > 0u) {
+                    memcpy(chunk_out + out_pos, g_wa_ota_mp_buf, cp);
+                    out_pos += cp;
+                }
+            }
             if (hold > 0u) memmove(g_wa_ota_mp_buf, g_wa_ota_mp_buf + emit, hold);
             g_wa_ota_mp_buflen = (u16)hold;
         }
@@ -201,9 +212,12 @@ static void wa_ota_extract_multipart(const u8 *in, u32 in_len, u8 *chunk_out, u3
         i32 bpos = wa_find(g_wa_ota_mp_buf, g_wa_ota_mp_buflen,
                            (const char *)g_wa_ota_mp_bdy, g_wa_ota_mp_blen);
         u32 emit = (bpos >= 0) ? (u32)bpos : (u32)g_wa_ota_mp_buflen;
-        if (emit > 0u) {
-            memcpy(chunk_out + out_pos, g_wa_ota_mp_buf, emit);
-            out_pos += emit;
+        if (out_pos < out_cap) {
+            if (emit > out_cap - out_pos) emit = out_cap - out_pos;
+            if (emit > 0u) {
+                memcpy(chunk_out + out_pos, g_wa_ota_mp_buf, emit);
+                out_pos += emit;
+            }
         }
         g_wa_ota_mp_buflen = 0u;
         g_wa_ota_mp_mode   = 3u;
@@ -324,8 +338,9 @@ i32 mc_wapp_ota_handle_http(WifiAppState *app, const u8 *rx, u32 rx_len, u32 now
         }
         app->ota_rx_bytes += use;
         if (g_wa_ota_mp_mode != 0u) {
-            wa_ota_extract_multipart(rx, use, chunk_out, chunk_len_out, will_done);
+            wa_ota_extract_multipart(rx, use, chunk_out, chunk_len_out, 1536u, will_done);
         } else {
+            if (use > 1536u) use = 1536u;
             memcpy(chunk_out, rx, use);
             *chunk_len_out = use;
         }

@@ -123,8 +123,37 @@ static void tcp_reap_sock(TcpSock *sk) {
     }
 }
 
+static u32 tcp_build_rst(NetState *net, u32 rip, u16 lport, u16 rport,
+                         u32 seq, u32 ack, u8 *eth_out) {
+    _nip_fill_eth_ip(net, 0, rip, (u32)IP_PROTO_TCP, (u32)TCP_HDR_LEN, eth_out);
+    u8 *th = eth_out + 34u;
+    mc_wr_be16(th + 0u, lport);
+    mc_wr_be16(th + 2u, rport);
+    mc_wr_be32(th + 4u, seq);
+    mc_wr_be32(th + 8u, ack);
+    th[12] = (u8)((TCP_HDR_LEN >> 2) << 4);
+    th[13] = (u8)(TCP_FLG_RST | TCP_FLG_ACK);
+    mc_wr_be16(th + 14u, 0u);
+    th[16] = 0u; th[17] = 0u;
+    th[18] = 0u; th[19] = 0u;
+    u32 cs = mc_ip_l4_checksum(net->ip, rip, (u32)IP_PROTO_TCP, th, (u32)TCP_HDR_LEN);
+    mc_wr_be16(th + 16u, (u16)cs);
+    return 34u + (u32)TCP_HDR_LEN;
+}
+
+u32 mc_tcp_take_rst(NetState *net, u8 *tx_out) {
+    if (!net || !tx_out || net->_pad[0] == 0u) return 0u;
+    net->_pad[0] = 0u;
+    u32 rip   = mc_rd_le32(net->_pad + 4u);
+    u16 lport = mc_rd_be16(net->_pad + 8u);
+    u16 rport = mc_rd_be16(net->_pad + 10u);
+    u32 seq   = mc_rd_be32(net->_pad + 12u);
+    u32 ack   = mc_rd_be32(net->_pad + 16u);
+    return tcp_build_rst(net, rip, lport, rport, seq, ack, tx_out);
+}
+
 u32 mc_tcp_tick(NetState *net, u32 now_ms, u32 comp_idle_ms, u8 *tx_out) {
-    u32 tx_len = 0u;
+    u32 tx_len = mc_tcp_take_rst(net, tx_out);
     u32 ts = now_ms ? now_ms : 1u;
     for (u32 i = 0u; i < (u32)TCPSOCK_MAX; i++) {
         TcpSock *sk = &net->socks[i];
@@ -134,6 +163,12 @@ u32 mc_tcp_tick(NetState *net, u32 now_ms, u32 comp_idle_ms, u8 *tx_out) {
             if (sk->timer_ms == 0u) {
                 sk->timer_ms = ts;
             } else if ((u32)(now_ms - sk->timer_ms) >= 5000u) {
+                tcp_reap_sock(sk);
+            }
+        } else if (st == (u8)TCP_ST_SYN_SENT) {
+            if (sk->timer_ms == 0u) {
+                sk->timer_ms = ts;
+            } else if ((u32)(now_ms - sk->timer_ms) >= 15000u) {
                 tcp_reap_sock(sk);
             }
         } else if (st == (u8)TCP_ST_CLOSE_WAIT) {
@@ -223,6 +258,15 @@ i32 mc_tcp_rx_ip(NetState *net, const u8 *eth, u32 eth_len, u32 now_ms,
                sk->state == (u8)TCP_ST_FIN_WAIT1 ||
                sk->state == (u8)TCP_ST_CLOSE_WAIT))) &&
             (rflags & (TCP_FLG_SYN | TCP_FLG_ACK)) == (u8)TCP_FLG_SYN) {
+            if (sk->state == (u8)TCP_ST_ESTABLISHED && sk->rip != 0u) {
+                /* Stash evicted peer for RST|ACK transmission before SYN|ACK takeover */
+                net->_pad[0] = 1u;
+                mc_wr_le32(net->_pad + 4u,  sk->rip);
+                mc_wr_be16(net->_pad + 8u,  sk->lport);
+                mc_wr_be16(net->_pad + 10u, sk->rport);
+                mc_wr_be32(net->_pad + 12u, sk->snd_nxt);
+                mc_wr_be32(net->_pad + 16u, sk->rcv_nxt);
+            }
             sk->state = (u8)TCP_ST_LISTEN;
             match = (i32)i;
             break;

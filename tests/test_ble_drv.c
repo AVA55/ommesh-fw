@@ -1010,7 +1010,7 @@ static void s3_inject_acl_att(u16 handle, const u8 *att, u32 att_len, int split_
     wr_le16(sdu + 2, 0x0004);
     memcpy(sdu + 4, att, att_len);
     u32 total = 4 + att_len;
-    u8 acl[128];
+    u8 acl[280];
     if (!split_frags || total <= 12) {
         acl[0] = 0x02;
         wr_le16(acl + 1, (u16)(handle | (2u << 12))); /* PB=2 (start) */
@@ -1281,24 +1281,30 @@ static void xtensa_test_link_maintenance(void) {
     t_pass("xtensa_s3_defer_tracking_llcp_hold_and_stale_params");
 }
 
-/* 250 ms samples. Three outages at 10/30/77 s model the Heltec V4 trace.
- * The old two-in-120 rule held the third recovery until t=138 s. */
+/* 250 ms samples. Three outages model the Heltec V4 trace. The stall limit is
+ * 3/4 of the supervision timeout (+250 ms), so the first restart lands before
+ * the phone's own 5 s supervision timeout. The rolling budget (30 s spacing,
+ * three per 120 s, a third only for a renewed/ready link) is unchanged. */
 static void recovery_trace(u32 origin, u32 renew, u32 ready) {
     McBleRecovery s;
     memset(&s, 0, sizeof(s));
     s.supervision_ms = 5000u;
+    const u32 lim   = mc_ble_stall_limit(5000u);
+    const u32 r1    = 10000u + lim;             /* first outage starts after t = 10 s */
+    const u32 r2    = r1 + 30000u;              /* second outage waits for the 30 s spacing */
+    const u32 last  = r1 + 120000u;             /* the oldest restart leaves the 120 s window */
+    const u32 third = (renew && ready) ? 77000u + lim : last;
     u32 irq = 0u, hci = 0u, epoch = 1u;
-    u32 third = (renew && ready) ? 85000u : 138000u;
-    for (u32 t = 0; t <= 138000u; t += 250u) {
-        if (t <= 10000u || (t > 18000u && t <= 30000u) ||
-            (t > 48000u && t <= 77000u) ||
-            (third == 85000u && t > third && t <= 100000u)) {
+    for (u32 t = 0; t <= last; t += 250u) {
+        if (t <= 10000u || (t > r1 && t <= 30000u) ||
+            (t > r2 && t <= 77000u) ||
+            (third != last && t > third && t <= 100000u)) {
             irq += 25u;
             ++hci;
         }
         if (t == 102000u || t == 132000u) irq += 2u;
         u32 action = mc_ble_recovery_tick(&s, origin + t, irq, hci, 1, 1, 0, 0, epoch, ready);
-        u32 expected = (t == 18000u || t == 48000u || t == third || t == 138000u)
+        u32 expected = (t == r1 || t == r2 || t == third || t == last)
                       ? MC_BLE_RECOVERY_RESTART : MC_BLE_RECOVERY_NONE;
         CHECK_EQ(action, expected, "s3_rolling_restart_limit");
         if (action == MC_BLE_RECOVERY_RESTART && renew) ++epoch;
@@ -1315,19 +1321,22 @@ static void xtensa_test_recovery(void) {
     McBleRecovery s;
     memset(&s, 0, sizeof(s));
     s.supervision_ms = 5000u;
+    const u32 lim = mc_ble_stall_limit(5000u);
     for (u32 t = 0; t <= 120000u; t += 250u)
         CHECK_EQ(mc_ble_recovery_tick(&s, t, t, 0, 1, 1, 0, 0, 1, 1), 0u, "s3_live_silent_app");
-    for (u32 t = 120250u; t <= 128000u; t += 250u) {
-        s.defer_actions = (t % 4000u == 0u);
+    for (u32 t = 120250u; t <= 120000u + lim; t += 250u) {
+        s.defer_actions = (t % 2000u == 0u);
         CHECK_EQ(mc_ble_recovery_tick(&s, t, 120000, 0, 1, 1, 0, 0, 1, 1), 0u, "s3_wait_usb_boundary");
     }
     s.defer_actions = 0u;
-    CHECK_EQ(mc_ble_recovery_tick(&s, 128250, 120000, 0, 1, 1, 0, 0, 1, 1),
+    CHECK_EQ(mc_ble_recovery_tick(&s, 120250u + lim, 120000, 0, 1, 1, 0, 0, 1, 1),
              MC_BLE_RECOVERY_RESTART, "s3_usb_did_not_erase_progress");
     t_pass("xtensa_s3_recovery_live_irq_and_partial_usb");
 
     memset(&s, 0, sizeof(s));
-    CHECK_EQ(mc_ble_stall_limit(32000u), 34000u, "s3_max_supervision");
+    CHECK_EQ(mc_ble_stall_limit(5000u), 4000u, "s3_stall_before_5s_supervision");
+    CHECK_EQ(mc_ble_stall_limit(720u), 1000u, "s3_stall_floor_1s");
+    CHECK_EQ(mc_ble_stall_limit(32000u), 24250u, "s3_max_supervision");
     CHECK_EQ(mc_ble_stall_limit(0u), 40000u, "s3_unknown_supervision");
     for (u32 t = 0; t <= 45000u; t += 250u)
         CHECK_EQ(mc_ble_recovery_tick(&s, t, 1, 1, t < 7500u, 1, 0, 0, 1, 1), 0u, "s3_guard");
@@ -1360,6 +1369,177 @@ static void xtensa_test_recovery(void) {
     t_pass("xtensa_s3_recovery_adv_cooldown");
 }
 
+/* ---- Link fixes: conn param request, MTU request, credit-safe replies,
+ *      RWBLE wedge self-recovery and the flash guard ---- */
+u8 g_s3_em_et[256] __attribute__((aligned(16)));    /* weak in ble_s3_hci.inc */
+extern u32  g_s3_ble_wedge_cnt;
+extern void hal_s3_ble_flash_quiet(void);
+
+static void s3_connect(u16 handle, const u8 *peer6, u16 intv_units) {
+    u8 evt[22];
+    memset(evt, 0, sizeof(evt));
+    evt[0] = 0x04; evt[1] = 0x3E; evt[2] = 19; evt[3] = 0x01; evt[4] = 0x00;
+    wr_le16(evt + 5, handle);
+    evt[7] = 0x01; evt[8] = 0x00;
+    memcpy(evt + 9, peer6, 6);
+    wr_le16(evt + 15, intv_units);
+    wr_le16(evt + 17, 0);
+    wr_le16(evt + 19, 500);                          /* 5000 ms supervision */
+    s3_hci_on_rx_from_ctrl(evt, 22);
+}
+
+static void s3_enc_on(u16 handle) {
+    u8 e[7] = { 4, 0x08, 4, 0, (u8)handle, (u8)(handle >> 8), 1 };
+    s3_hci_on_rx_from_ctrl(e, 7);
+}
+
+static void s3_disconnect(u16 handle) {
+    u8 d[7] = { 4, 0x05, 4, 0, (u8)handle, (u8)(handle >> 8), 0x13 };
+    s3_hci_on_rx_from_ctrl(d, 7);
+}
+
+static void xtensa_test_link_fixes(void) {
+    s3_sim_reset();
+    memset(g_s3_em_et, 0, sizeof(g_s3_em_et));
+    u8 bond[50];
+    memset(bond, 0, sizeof(bond));
+    bond[1]=0x31; bond[2]=0x42; bond[3]=0x53; bond[4]=0x64; bond[5]=0x75; bond[6]=0x86;
+    for (u32 i = 0; i < 16; i++) bond[23 + i] = (u8)(0xA0 + i);
+    CHECK_EQ(hal_ble_start("Fix", 123456, bond, 50, 0), 1u, "fix_start");
+    hal_ble_poll(1000u);
+    const u8 peer[6] = { 1, 2, 3, 4, 5, 6 };
+
+    /* 1. L2CAP Connection Parameter Update Request, once per link, 2 s after encryption */
+    s3_connect(0x0040, peer, 24);                    /* 30 ms: outside 45..60 ms */
+    s3_enc_on(0x0040);
+    u32 frags = g_s3.acl_frag_cnt;
+    hal_ble_poll(2500u);
+    CHECK_EQ(g_s3.acl_frag_cnt, frags, "cpu_req_waits_2s");
+    hal_ble_poll(3001u);
+    static const u8 cpu[16] = { 12, 0, 5, 0, 0x12, 0x5A, 8, 0, 36, 0, 48, 0, 0, 0, 0xF4, 0x01 };
+    CHECK_EQ(g_s3.acl_frag_cnt, frags + 1u, "cpu_req_sent");
+    CHECK_EQ(g_s3.acl_l2cap_len, 16u, "cpu_req_len");
+    CHECK_MEM(g_s3.acl_l2cap, cpu, 16, "cpu_req_pdu");
+    frags = g_s3.acl_frag_cnt;
+    hal_ble_poll(9000u);
+    CHECK_EQ(g_s3.acl_frag_cnt, frags, "cpu_req_once_per_link");
+    s3_disconnect(0x0040);
+    hal_ble_poll(9100u);
+
+    /* A link that already runs at 50 ms / 5 s is left alone */
+    s3_connect(0x0041, peer, 40);
+    s3_enc_on(0x0041);
+    frags = g_s3.acl_frag_cnt;
+    hal_ble_poll(11200u);
+    CHECK_EQ(g_s3.acl_frag_cnt, frags, "cpu_req_skipped_when_params_ok");
+    t_pass("xtensa_s3_conn_param_update_request");
+
+    /* 2. Client subscribes without an MTU exchange -> we ask; replies wait for the answer */
+    const u8 cccd_wr[5] = { 0x12, 0x0C, 0x00, 0x01, 0x00 };
+    s3_inject_acl_att(0x0041, cccd_wr, 5, 0);
+    CHECK(g_s3.acl_l2cap[4] == 0x02u && g_s3.acl_l2cap[5] == 0xFBu && g_s3.acl_l2cap[6] == 0x00u,
+          "mtu_req_sent_after_cccd");
+    CHECK_EQ(hal_ble_tx_has_room(), 0u, "mtu_req_holds_replies");
+    const u8 mtu_rsp[3] = { 0x03, 185, 0 };
+    frags = g_s3.acl_frag_cnt;
+    s3_inject_acl_att(0x0041, mtu_rsp, 3, 0);
+    CHECK_EQ(g_s3.acl_frag_cnt, frags, "mtu_rsp_not_answered");
+    CHECK_EQ(hal_ble_tx_has_room(), 1u, "mtu_rsp_releases_replies");
+    t_pass("xtensa_s3_peripheral_mtu_request");
+
+    /* 3. Credit-safe control replies: a reply that needs more ROM ACL buffers than are
+     *    free is parked and sent before any further notification once credits return. */
+    u8 big[170];
+    for (u32 i = 0; i < sizeof(big); i++) big[i] = (u8)i;
+    const u8 nocp0[8] = { 0x04, 0x13, 5, 1, 0x41, 0x00, 12, 0 };  /* CCCD rsp + MTU req done */
+    s3_hci_on_rx_from_ctrl(nocp0, 8);
+    frags = g_s3.acl_frag_cnt;
+    CHECK_EQ(hal_ble_send_frame(big, sizeof(big)), 1u, "credit_big_notify_queued");
+    CHECK_EQ(g_s3.acl_frag_cnt, frags + 7u, "credit_big_notify_7_frags");   /* 5 credits left */
+    u8 pw[155];
+    pw[0] = 0x16; pw[1] = 0x09; pw[2] = 0x00; pw[3] = 0x00; pw[4] = 0x00;
+    for (u32 i = 5; i < sizeof(pw); i++) pw[i] = (u8)(0x30 + (i & 15));
+    frags = g_s3.acl_frag_cnt;
+    s3_inject_acl_att(0x0041, pw, sizeof(pw), 1);     /* echo = 155B + 4 = 6 fragments */
+    CHECK_EQ(g_s3.acl_frag_cnt, frags, "credit_reply_parked");
+    const u8 small[4] = { 9, 8, 7, 6 };
+    CHECK_EQ(hal_ble_send_frame(small, 4), 1u, "credit_small_notify_queued");
+    CHECK_EQ(g_s3.acl_frag_cnt, frags, "credit_notify_waits_for_reply");
+    const u8 nocp[8] = { 0x04, 0x13, 5, 1, 0x41, 0x00, 7, 0 };
+    s3_hci_on_rx_from_ctrl(nocp, 8);
+    CHECK_EQ(g_s3.acl_frag_cnt, frags + 6u, "credit_reply_sent_on_nocp");
+    CHECK_EQ(g_s3.acl_l2cap[4], 0x17u, "credit_reply_is_prepare_write_rsp");
+    CHECK_EQ(g_s3.acl_l2cap_len, 4u + sizeof(pw), "credit_reply_complete");
+    CHECK_MEM(g_s3.acl_l2cap + 9, pw + 5, sizeof(pw) - 5u, "credit_reply_exact");
+    const u8 exec_cancel[2] = { 0x18, 0x00 };
+    s3_inject_acl_att(0x0041, exec_cancel, 2, 0);
+    CHECK_EQ(g_s3.acl_l2cap[4], 0x19u, "credit_exec_rsp");
+    const u8 nocp2[8] = { 0x04, 0x13, 5, 1, 0x41, 0x00, 12, 0 };
+    s3_hci_on_rx_from_ctrl(nocp2, 8);
+    hal_ble_poll(11300u);
+    CHECK_EQ(g_s3.acl_l2cap[4], 0x1Bu, "credit_notify_after_reply");
+    CHECK_MEM(g_s3.acl_l2cap + 7, small, 4, "credit_notify_exact");
+    t_pass("xtensa_s3_credit_safe_control_replies");
+    s3_disconnect(0x0041);
+    hal_ble_poll(11400u);
+
+    /* 4. RWBLE wedge: an EM_ET slot stuck in STARTED with a frozen RWBLE IRQ counter
+     *    -> controller restarted by hal_ble_poll itself, bonds kept */
+    s3_connect(0x0042, bond + 1, 40);
+    g_xt_irq_rwble = 500u;
+    g_s3_em_et[0] = 0x01u;                          /* used slot, READY: a normal future event */
+    u32 stops = g_s3.ctrl_stop_cnt, starts = g_s3.ctrl_start_cnt;
+    for (u32 t = 12000u; t <= 14000u; t += 100u) hal_ble_poll(t);
+    CHECK_EQ(g_s3.ctrl_stop_cnt, stops, "wedge_ready_slot_ignored");
+    g_s3_em_et[2 * 16] = 0x08u;                     /* slot 2 STARTED */
+    hal_ble_poll(14100u);                            /* stuck slot seen: timer starts */
+    hal_ble_poll(14500u);
+    CHECK_EQ(g_s3.ctrl_stop_cnt, stops, "wedge_waits_500ms");
+    g_xt_irq_rwble = 501u;                           /* an IRQ means the event is alive */
+    hal_ble_poll(14700u);                            /* progress: timer reset */
+    hal_ble_poll(14800u);                            /* timer restarts */
+    hal_ble_poll(15200u);
+    CHECK_EQ(g_s3.ctrl_stop_cnt, stops, "wedge_irq_progress_resets");
+    hal_ble_poll(15301u);
+    CHECK_EQ(g_s3.ctrl_stop_cnt, stops + 1u, "wedge_ctrl_stopped");
+    CHECK_EQ(g_s3.ctrl_start_cnt, starts + 1u, "wedge_ctrl_restarted");
+    CHECK_EQ(g_s3.last_cmd_op, 0x0406u, "wedge_disconnect_sent");
+    CHECK_EQ(hal_ble_is_connected(), 0u, "wedge_link_dropped");
+    CHECK_EQ(g_s3_ble_wedge_cnt, 1u, "wedge_counted");
+    CHECK_EQ(g_s3_ble_adv_active, 1u, "wedge_readvertising");
+    CHECK_MEM(g_s3.srsp_data + 2, "MeshCore-Fix", 12, "wedge_same_name");
+    memset(g_s3_em_et, 0, sizeof(g_s3_em_et));
+    s3_connect(0x0043, bond + 1, 40);
+    u8 ltk_req[16] = { 4, 0x3e, 13, 5, 0x43, 0 };
+    s3_hci_on_rx_from_ctrl(ltk_req, sizeof(ltk_req));
+    CHECK_EQ(g_s3.last_cmd_op, 0x201Au, "wedge_bond_kept_ltk_reply");
+    CHECK_MEM(g_s3.last_cmd_pkt + 6, bond + 23, 16, "wedge_bond_kept_ltk");
+    s3_disconnect(0x0043);
+    t_pass("xtensa_s3_rwble_wedge_self_recovery");
+
+    /* 5. Flash guard: advertising stops for flash work and resumes 300 ms after it */
+    hal_ble_poll(30000u);
+    CHECK_EQ(g_s3_ble_adv_active, 1u, "quiet_adv_running");
+    u32 adv_stops = g_s3.adv_stop_cnt, adv_starts = g_s3.adv_start_cnt;
+    hal_s3_ble_flash_quiet();
+    CHECK_EQ(g_s3.adv_stop_cnt, adv_stops + 1u, "quiet_stops_adv");
+    CHECK_EQ(g_s3_ble_adv_active, 0u, "quiet_adv_off");
+    hal_ble_poll(30200u);
+    CHECK_EQ(g_s3.adv_start_cnt, adv_starts, "quiet_holds_adv");
+    hal_s3_ble_flash_quiet();                        /* next write extends the hold to 30500 */
+    CHECK_EQ(g_s3.adv_stop_cnt, adv_stops + 1u, "quiet_no_double_stop");
+    hal_ble_poll(30400u);
+    CHECK_EQ(g_s3.adv_start_cnt, adv_starts, "quiet_extended");
+    hal_ble_poll(30501u);
+    CHECK_EQ(g_s3.adv_start_cnt, adv_starts + 1u, "quiet_adv_resumes");
+    s3_connect(0x0044, peer, 40);
+    adv_stops = g_s3.adv_stop_cnt;
+    hal_s3_ble_flash_quiet();
+    CHECK_EQ(g_s3.adv_stop_cnt, adv_stops, "quiet_noop_when_connected");
+    hal_ble_stop();
+    t_pass("xtensa_s3_flash_guard_holds_advertising");
+}
+
 #endif
 
 void test_main(void) {
@@ -1377,6 +1557,7 @@ void test_main(void) {
     xtensa_test_2_acl_frag_nus_io_disc_and_stop();
     xtensa_test_link_maintenance();
     xtensa_test_recovery();
+    xtensa_test_link_fixes();
 #endif
     t_puts("=== ALL BLE DRIVER TESTS PASSED ===\n");
     sys_exit(0);

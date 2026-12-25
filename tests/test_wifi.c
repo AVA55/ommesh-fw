@@ -146,6 +146,7 @@ extern i32  mc_wifi_rt_get_init_err(void);
 extern u32  mc_wifi_rt_is_active(void);
 extern u32  mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total);
 extern u32  mc_tcp_tick(void *net, u32 now_ms, u32 comp_idle_ms, u8 *tx_out);
+extern u32  mc_tcp_take_rst(void *net, u8 *tx_out);
 extern u32  g_wifi_mqtt_pub_cnt;
 u32         g_rptr_mqtt_brokers = 0x08u;
 u32         g_rptr_wifi_ps      = 0u;
@@ -307,6 +308,8 @@ static i32 g_mock_tx_ack_rc    = 1;
 static u32 g_mock_ch           = 1;
 static u32 g_mock_tx_rate      = 0;
 static i32 g_mock_rssi         = -50;
+static u32 g_mock_ble_conn     = 0;
+u32 hal_ble_is_connected(void) { return g_mock_ble_conn; }
 
 void hal_wifi_read_mac(u8 *mac6) {
     mac6[0] = 0x02; mac6[1] = 0x50; mac6[2] = 0x4B; mac6[3] = 0x49; mac6[4] = 0x4F; mac6[5] = 0x01;
@@ -4145,6 +4148,497 @@ static void test_wifi_realworld_compat(void) {
     }
 }
 
+static void test_wifi_fixer_regressions(void) {
+    /* 1. Mixed 802.11b/g/n AP picks 6 Mbps OFDM TX while keeping 11b+g AssocReq compat */
+    {
+        static u8 sta[WIFI_STATE_SIZE] ALIGN4;
+        static u8 rx[512] ALIGN4;
+        static u8 tx[512] ALIGN4;
+        static u8 eth[512] ALIGN4;
+        const u8 sta_mac[6] = { 0x02,0x31,0x32,0x33,0x34,0x35 };
+        const u8 bssid[6]   = { 0x02,0xA1,0xA2,0xA3,0xA4,0xA5 };
+        const u8 rates_mix[10] = { 0x01,8, 0x82,0x84,0x8B,0x96, 0x0C,0x12,0x18,0x24 };
+        const u8 rates_b[6]    = { 0x01,4, 0x82,0x84,0x8B,0x96 };
+        const u8 rsn_ccmp[22]  = {
+            0x30,20, 0x01,0x00, 0x00,0x0F,0xAC,0x04, 0x01,0x00, 0x00,0x0F,0xAC,0x04,
+            0x01,0x00, 0x00,0x0F,0xAC,0x02, 0x00,0x00
+        };
+        u32 blen = t_build_custom_beacon(bssid, "MikroTik", 11, 0x0411,
+                                         rates_mix, sizeof(rates_mix), NULL, 0,
+                                         rsn_ccmp, sizeof(rsn_ccmp), NULL, 0, rx);
+        mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, (const u8 *)"MikroTik", 8, (const u8 *)"pass12345", 9);
+        u32 tx_l = 0u, eth_l = 0u;
+        mc_wifi_handle_rx(sta, rx, blen, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_AUTH, "MIXED-BG: Beacon matched -> AUTH");
+        CHECK_EQ(sta[437u], WIFI_TX_RATE_1M, "MIXED-BG: AUTH/handshake stays on 1M basic rate on mixed 11b/g/n AP");
+        CHECK_EQ(sta[382u] & WIFI_APCAP_OFDM, 0u, "MIXED-BG: AssocReq stays dual-rate compatible (not OFDM-only)");
+        /* Open ASSOC_RESP upgrades data TX rate to 6M OFDM once connected */
+        mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, (const u8 *)"MikroTik", 8, NULL, 0);
+        mc_wifi_handle_rx(sta, rx, blen, tx, &tx_l, eth, &eth_l);
+        {
+            u8 aresp[32];
+            memset(aresp, 0, sizeof(aresp));
+            aresp[0] = (u8)WLAN_SUB_AUTH;
+            memcpy(aresp + 4u, sta_mac, 6u);
+            memcpy(aresp + 10u, bssid, 6u);
+            memcpy(aresp + 16u, bssid, 6u);
+            mc_wifi_handle_rx(sta, aresp, 30u, tx, &tx_l, eth, &eth_l);
+            aresp[0] = (u8)WLAN_SUB_ASSOC_RESP;
+            aresp[28] = 1u; aresp[29] = 0xC0u;
+            mc_wifi_handle_rx(sta, aresp, 30u, tx, &tx_l, eth, &eth_l);
+            CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "MIXED-BG: reached CONNECTED");
+            CHECK_EQ(sta[437u], WIFI_TX_RATE_6M, "MIXED-BG: 6M OFDM TX enabled once CONNECTED");
+        }
+
+        blen = t_build_custom_beacon(bssid, "Pure11b", 1, 0x0411,
+                                     rates_b, sizeof(rates_b), NULL, 0,
+                                     rsn_ccmp, sizeof(rsn_ccmp), NULL, 0, rx);
+        mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, (const u8 *)"Pure11b", 7, (const u8 *)"pass12345", 9);
+        mc_wifi_handle_rx(sta, rx, blen, tx, &tx_l, eth, &eth_l);
+        CHECK_EQ(sta[437u], WIFI_TX_RATE_1M, "PURE-11B: 1M DSSS TX preserved when zero OFDM rates advertised");
+        t_pass("Mixed 802.11b/g/n 6M OFDM TX Selection + Pure-11B Preservation");
+    }
+
+    /* 2. In-place STA PTK Rekey + GTK M1 Retransmit Retry + Broadcast Deauth */
+    {
+        static u8 sta[WIFI_STATE_SIZE] ALIGN4;
+        static u8 ap[WIFI_STATE_SIZE]  ALIGN4;
+        static u8 ap2[WIFI_STATE_SIZE] ALIGN4;
+        static u8 frame_a[640] ALIGN4;
+        static u8 frame_b[640] ALIGN4;
+        static u8 frame_c[640] ALIGN4;
+        static u8 eth_a[640]   ALIGN4;
+        static u8 eth_b[640]   ALIGN4;
+        const u8 sta_mac[6] = { 0x02,0x44,0x55,0x66,0x77,0x88 };
+        const u8 ap_mac[6]  = { 0x02,0xAA,0xBB,0xCC,0xDD,0x01 };
+        const u8 ssid[8]    = "RekeyNet";
+        const u8 pwd[10]    = "Secret2026";
+        u32 tx_l = 0u, eth_l = 0u, tx2_l = 0u, eth2_l = 0u;
+
+        mc_wifi_init(sta, sta_mac, WIFI_MODE_STA, ssid, 8, pwd, 10);
+        mc_wifi_init(ap,  ap_mac,  WIFI_MODE_AP,  ssid, 8, pwd, 10);
+        u32 blen = mc_wifi_build_mgmt(ap, WLAN_SUB_BEACON, frame_a);
+        mc_wifi_handle_rx(sta, frame_a, blen, frame_b, &tx_l, eth_a, &eth_l);    /* STA TX AUTH */
+        mc_wifi_handle_rx(ap,  frame_b, tx_l, frame_a, &tx2_l, eth_b, &eth2_l); /* AP TX AUTH */
+        mc_wifi_handle_rx(sta, frame_a, tx2_l, frame_b, &tx_l, eth_a, &eth_l);  /* STA TX ASSOC_REQ */
+        mc_wifi_handle_rx(ap,  frame_b, tx_l, frame_a, &tx2_l, eth_b, &eth2_l); /* AP TX ASSOC_RESP */
+        mc_wifi_handle_rx(sta, frame_a, tx2_l, frame_b, &tx_l, eth_a, &eth_l);  /* STA -> EAPOL_M1 */
+        tx2_l = mc_wifi_build_eapol(ap, 1, frame_a);
+        mc_wifi_handle_rx(sta, frame_a, tx2_l, frame_b, &tx_l, eth_a, &eth_l);  /* STA TX M2 */
+        mc_wifi_handle_rx(ap,  frame_b, tx_l, frame_a, &tx2_l, eth_b, &eth2_l); /* AP TX M3 */
+        mc_wifi_handle_rx(sta, frame_a, tx2_l, frame_b, &tx_l, eth_a, &eth_l);  /* STA TX M4 + CONNECTED */
+        mc_wifi_handle_rx(ap,  frame_b, tx_l, frame_a, &tx2_l, eth_b, &eth2_l); /* AP AUTH */
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "PTK-REKEY: initial STA CONNECTED");
+
+        u8 old_ptk[48];
+        memcpy(old_ptk, sta + WIFI_OFF_PTK, 48u);
+
+        /* Simulate AP initiating PTK rekey via CCMP-encrypted M1 using pre-rekey TK */
+        u8 new_anonce[32];
+        for (u32 i = 0u; i < 32u; i++) new_anonce[i] = (u8)(0x5Au + i);
+        memcpy(ap2, ap, WIFI_STATE_SIZE);
+        ap2[WIFI_OFF_STATE] = WIFI_ST_EAPOL_M1;
+        memcpy(ap2 + WIFI_OFF_ANONCE, new_anonce, 32u);
+        u8 rpl[8] = { 0,0,0,0, 0,0,0,10 };
+        u32 pt_m1 = t_build_ap_eapol_frame(sta_mac, ap_mac, ap_mac, 2u, 0x008Au, 16u,
+                                           rpl, new_anonce, NULL, 0u, NULL, 0u, 0u, frame_a);
+        u8 ap_pn[6] = { 20,0,0,0,0,0 };
+        memcpy(frame_c, frame_a, 24u);
+        frame_c[1] |= WLAN_FC1_PROTECTED;
+        u32 enc_m1 = 24u + mc_ccmp_encrypt(old_ptk + 32u, frame_c, ap_pn,
+                                           frame_a + 24u, pt_m1 - 24u, frame_c + 24u);
+        tx_l = 0u; eth_l = 0u;
+        i32 ev = mc_wifi_handle_rx(sta, frame_c, enc_m1, frame_b, &tx_l, eth_a, &eth_l);
+        CHECK_EQ((u32)ev, 3u, "PTK-REKEY: encrypted M1 answered with M2");
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "PTK-REKEY: stayed CONNECTED on M1 (no link teardown!)");
+        CHECK_MEM(sta + WIFI_OFF_PTK, old_ptk, 48u, "PTK-REKEY: old PTK still active until M4");
+        CHECK((frame_b[1] & WLAN_FC1_PROTECTED) != 0u, "PTK-REKEY: M2 CCMP-encrypted under old PTK");
+
+        /* Decrypt M2 using old PTK, let ap2 derive new PTK and build M3, encrypt M3 under old PTK */
+        i32 m2_eth = mc_wifi_unwrap_data(ap, frame_b, tx_l, eth_b, sizeof(eth_b));
+        CHECK(m2_eth >= 14 + 99, "PTK-REKEY: AP decrypted encrypted M2 under old PTK");
+        memcpy(ap2 + WIFI_OFF_SNONCE, eth_b + 14u + 17u, 32u);
+        mc_wifi_derive_ptk(ap2);
+        CHECK(memcmp(ap2 + WIFI_OFF_PTK, old_ptk, 48u) != 0, "PTK-REKEY: new PTK differs from old PTK");
+        ap2[WIFI_OFF_FLAGS] &= (u8)~WIFI_FLG_PTK_VALID;
+        u32 pt_m3 = mc_wifi_build_eapol(ap2, 3, frame_a);
+        ap2[WIFI_OFF_FLAGS] |= (u8)WIFI_FLG_PTK_VALID;
+        /* Copy Replay Counter=11 into M3 and re-sign MIC with ap2 KCK */
+        frame_a[32u + 16u] = 11u;
+        memset(frame_a + 32u + 81u, 0, 16u);
+        {
+            u8 mic20[20];
+            mc_hmac_sha1(ap2 + WIFI_OFF_PTK, 16u, frame_a + 32u, pt_m3 - 32u, mic20);
+            memcpy(frame_a + 32u + 81u, mic20, 16u);
+        }
+        ap_pn[0] = 21u;
+        memcpy(frame_c, frame_a, 24u);
+        frame_c[1] |= WLAN_FC1_PROTECTED;
+        u32 enc_m3 = 24u + mc_ccmp_encrypt(old_ptk + 32u, frame_c, ap_pn,
+                                           frame_a + 24u, pt_m3 - 24u, frame_c + 24u);
+        tx_l = 0u; eth_l = 0u;
+        ev = mc_wifi_handle_rx(sta, frame_c, enc_m3, frame_b, &tx_l, eth_a, &eth_l);
+        CHECK_EQ((u32)ev, 3u, "PTK-REKEY: encrypted M3 answered with M4");
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "PTK-REKEY: still CONNECTED after M3/M4");
+        CHECK((frame_b[1] & WLAN_FC1_PROTECTED) != 0u, "PTK-REKEY: M4 CCMP-encrypted under old PTK");
+        CHECK_MEM(sta + WIFI_OFF_PTK, ap2 + WIFI_OFF_PTK, 48u, "PTK-REKEY: new PTK installed after M4!");
+        CHECK(mc_wifi_unwrap_data(ap, frame_b, tx_l, eth_b, sizeof(eth_b)) >= 14 + 99,
+              "PTK-REKEY: AP decrypted M4 under old PTK before switching");
+
+        /* Post-rekey data TX must use NEW PTK (ap decrypts with ap2's new PTK) */
+        u8 test_eth[60];
+        memset(test_eth, 0, sizeof(test_eth));
+        memcpy(test_eth, ap_mac, 6); memcpy(test_eth + 6, sta_mac, 6);
+        test_eth[12] = 0x08u; test_eth[13] = 0x00u;
+        memcpy(test_eth + 14u, "REKEY_OK", 8u);
+        u32 dl = mc_wifi_wrap_data(sta, test_eth, sizeof(test_eth), frame_a, sizeof(frame_a));
+        CHECK(mc_wifi_unwrap_data(ap2, frame_a, dl, eth_b, sizeof(eth_b)) == (i32)sizeof(test_eth),
+              "PTK-REKEY: post-rekey data decrypts under NEW PTK!");
+
+        /* Duplicate Group M1 with same replay counter retries GTK M2; strictly lower counter rejected */
+        u8 new_gtk[16], kde[24], kw[32];
+        for (u32 i = 0u; i < 16u; i++) new_gtk[i] = (u8)(0xD0u + i);
+        memset(kde, 0, sizeof(kde));
+        kde[0] = 0xDDu; kde[1] = 22u; kde[2] = 0x00u; kde[3] = 0x0Fu; kde[4] = 0xACu; kde[5] = 0x01u;
+        kde[6] = 0x01u;
+        memcpy(kde + 8u, new_gtk, 16u);
+        mc_aes_key_wrap(sta + WIFI_OFF_PTK + 16u, kde, 3u, kw);
+        u8 grpl12[8] = { 0,0,0,0, 0,0,0,12 };
+        u32 gm1_pt = t_build_ap_eapol_frame(sta_mac, ap_mac, ap_mac, 2u, 0x1382u, 16u,
+                                            grpl12, NULL, kw, 32u, sta + WIFI_OFF_PTK, 0u, 0u, frame_a);
+        ap_pn[0] = 22u;
+        memcpy(frame_c, frame_a, 24u); frame_c[1] |= WLAN_FC1_PROTECTED;
+        u32 gm1_enc = 24u + mc_ccmp_encrypt(sta + WIFI_OFF_PTK + 32u, frame_c, ap_pn,
+                                            frame_a + 24u, gm1_pt - 24u, frame_c + 24u);
+        CHECK_EQ((u32)mc_wifi_handle_rx(sta, frame_c, gm1_enc, frame_b, &tx_l, eth_a, &eth_l), 3u,
+                 "GTK-RETRY: initial Group M1 cnt=12 accepted");
+        ap_pn[0] = 23u;
+        u32 gm1_dup = 24u + mc_ccmp_encrypt(sta + WIFI_OFF_PTK + 32u, frame_c, ap_pn,
+                                            frame_a + 24u, gm1_pt - 24u, frame_c + 24u);
+        tx_l = 0u;
+        CHECK_EQ((u32)mc_wifi_handle_rx(sta, frame_c, gm1_dup, frame_b, &tx_l, eth_a, &eth_l), 3u,
+                 "GTK-RETRY: AP retransmit Group M1 same cnt=12 resends GTK M2");
+        CHECK(tx_l > 120u, "GTK-RETRY: rebuilt GTK M2");
+        grpl12[7] = 11u;
+        gm1_pt = t_build_ap_eapol_frame(sta_mac, ap_mac, ap_mac, 2u, 0x1382u, 16u,
+                                        grpl12, NULL, kw, 32u, sta + WIFI_OFF_PTK, 0u, 0u, frame_a);
+        ap_pn[0] = 24u;
+        u32 gm1_old = 24u + mc_ccmp_encrypt(sta + WIFI_OFF_PTK + 32u, frame_c, ap_pn,
+                                            frame_a + 24u, gm1_pt - 24u, frame_c + 24u);
+        CHECK_EQ((u32)mc_wifi_handle_rx(sta, frame_c, gm1_old, frame_b, &tx_l, eth_a, &eth_l), 0u,
+                 "GTK-RETRY: strictly older Group M1 cnt=11 rejected");
+
+        /* Broadcast Deauth from BSSID resets STA when PMF off, ignored when PMF on */
+        memset(frame_a, 0, 26u);
+        frame_a[0] = WLAN_SUB_DEAUTH;
+        memset(frame_a + 4u, 0xFF, 6u);
+        memcpy(frame_a + 10u, ap_mac, 6u);
+        memcpy(frame_a + 16u, ap_mac, 6u);
+        frame_a[24u] = 7u; frame_a[25u] = 0u;
+        sta[382u] |= WIFI_APCAP_PMF_ON;
+        mc_wifi_handle_rx(sta, frame_a, 26u, frame_b, &tx_l, eth_a, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "BCAST-DEAUTH: ignored when PMF active");
+        sta[382u] &= (u8)~WIFI_APCAP_PMF_ON;
+        mc_wifi_handle_rx(sta, frame_a, 26u, frame_b, &tx_l, eth_a, &eth_l);
+        CHECK_EQ(sta[WIFI_OFF_STATE], WIFI_ST_AUTH, "BCAST-DEAUTH: non-PMF broadcast deauth recovers -> AUTH");
+        t_pass("In-Place PTK Rekey + GTK M1 Retry + Broadcast Deauth");
+    }
+
+    /* 3. AP DISASSOC/REASSOC/Idle Unlock + AP DHCP .2..20 + Multipart Overflow Guard */
+    {
+        static u8 ap[WIFI_STATE_SIZE] ALIGN4;
+        static u8 ap_net[NET_STATE_SIZE] ALIGN4;
+        static u8 c1[NET_STATE_SIZE] ALIGN4;
+        static u8 c2[NET_STATE_SIZE] ALIGN4;
+        static u8 rx[512] ALIGN4;
+        static u8 tx[512] ALIGN4;
+        static u8 eth_a[600] ALIGN4;
+        static u8 eth_b[600] ALIGN4;
+        static u8 app_b[64]  ALIGN4;
+        const u8 ap_mac[6]   = { 0x02,0x50,0x4B,0x49,0x4F,0x01 };
+        const u8 cli1_mac[6] = { 0x02,0x11,0x22,0x33,0x44,0x01 };
+        const u8 cli2_mac[6] = { 0x02,0x11,0x22,0x33,0x44,0x02 };
+
+        mc_wifi_init(ap, ap_mac, WIFI_MODE_AP, (const u8 *)"APOTA", 5, (const u8 *)"pass123456", 10);
+        memcpy(ap + WIFI_OFF_PEER_MAC, cli1_mac, 6u);
+        ap[WIFI_OFF_FLAGS] |= WIFI_FLG_AP_CLI_ASSOC | WIFI_FLG_AP_CLI_AUTH | WIFI_FLG_PTK_VALID;
+        memset(rx, 0, 26u);
+        rx[0] = WLAN_SUB_DISASSOC;
+        memcpy(rx + 4u, ap_mac, 6u); memcpy(rx + 10u, cli1_mac, 6u); memcpy(rx + 16u, ap_mac, 6u);
+        rx[24u] = 8u;
+        u32 tx_l = 0u, eth_l = 0u;
+        mc_wifi_handle_rx(ap, rx, 26u, tx, &tx_l, eth_a, &eth_l);
+        CHECK_EQ(ap[WIFI_OFF_FLAGS] & (WIFI_FLG_AP_CLI_ASSOC | WIFI_FLG_AP_CLI_AUTH | WIFI_FLG_PTK_VALID), 0u,
+                 "AP-DISASSOC: cleared AP client assoc/auth/PTK lock");
+
+        rx[0] = 0x20u; /* WLAN_SUB_REASSOC_REQ */
+        tx_l = 0u;
+        i32 ev = mc_wifi_handle_rx(ap, rx, 30u, tx, &tx_l, eth_a, &eth_l);
+        CHECK_EQ((u32)ev, 3u, "AP-REASSOC: handled cleanly");
+        CHECK(tx_l >= 30u && tx[0] == 0x30u, "AP-REASSOC: emitted ReassocResp (0x30)");
+        CHECK((ap[WIFI_OFF_FLAGS] & WIFI_FLG_AP_CLI_ASSOC) != 0u, "AP-REASSOC: marked client assoc");
+
+        /* AP DHCP assigns distinct .2 and .3 to two clients, and reuses .2 for client 1 */
+        mc_net_init(ap_net, ap_mac, 1u);
+        mc_net_init(c1, cli1_mac, 0u);
+        mc_net_init(c2, cli2_mac, 0u);
+        u32 app_l = 0u, app_sk = 0u;
+        u32 dl1 = mc_net_build_dhcp(c1, DHCP_MSG_DISCOVER, eth_a);
+        mc_net_rx_eth(ap_net, eth_a, dl1, 100u, eth_b, &tx_l, app_b, &app_l, &app_sk);
+        CHECK_EQ(rd_le32(eth_b + 42u + 16u), 0x0204A8C0u, "AP-DHCP: cli1 offered 192.168.4.2");
+        mc_net_rx_eth(c1, eth_b, tx_l, 110u, eth_a, &tx_l, app_b, &app_l, &app_sk);
+        mc_net_rx_eth(ap_net, eth_a, tx_l, 120u, eth_b, &tx_l, app_b, &app_l, &app_sk);
+        mc_net_rx_eth(c1, eth_b, tx_l, 130u, eth_a, &tx_l, app_b, &app_l, &app_sk);
+        CHECK_EQ(rd_le32(c1 + NET_OFF_IP), 0x0204A8C0u, "AP-DHCP: cli1 bound 192.168.4.2");
+
+        u32 dl2 = mc_net_build_dhcp(c2, DHCP_MSG_DISCOVER, eth_a);
+        mc_net_rx_eth(ap_net, eth_a, dl2, 200u, eth_b, &tx_l, app_b, &app_l, &app_sk);
+        CHECK_EQ(rd_le32(eth_b + 42u + 16u), 0x0304A8C0u, "AP-DHCP: cli2 offered distinct 192.168.4.3");
+        mc_net_rx_eth(c2, eth_b, tx_l, 210u, eth_a, &tx_l, app_b, &app_l, &app_sk);
+        mc_net_rx_eth(ap_net, eth_a, tx_l, 220u, eth_b, &tx_l, app_b, &app_l, &app_sk);
+        mc_net_rx_eth(c2, eth_b, tx_l, 230u, eth_a, &tx_l, app_b, &app_l, &app_sk);
+        CHECK_EQ(rd_le32(c2 + NET_OFF_IP), 0x0304A8C0u, "AP-DHCP: cli2 bound 192.168.4.3");
+
+        mc_net_init(c1, cli1_mac, 0u);
+        dl1 = mc_net_build_dhcp(c1, DHCP_MSG_DISCOVER, eth_a);
+        mc_net_rx_eth(ap_net, eth_a, dl1, 300u, eth_b, &tx_l, app_b, &app_l, &app_sk);
+        CHECK_EQ(rd_le32(eth_b + 42u + 16u), 0x0204A8C0u, "AP-DHCP: cli1 reconnect reuses 192.168.4.2");
+
+        /* Multipart header/body chunk_out[1536] guard against >1536B rx */
+        static u8 app_ov[WAPP_STATE_SIZE] ALIGN4;
+        static u8 rsp_ov[512]             ALIGN4;
+        static u8 chunk_guard[1600]       ALIGN4;
+        static u8 big_mp[1920]            ALIGN4;
+        mc_wapp_init(app_ov);
+        mc_wapp_ota_start(app_ov, 654321u, 1000u);
+        const char *mp_req =
+            "POST /update?code=654321 HTTP/1.1\r\n"
+            "Host: 192.168.4.1\r\n"
+            "Content-Type: multipart/form-data; boundary=BOUND99\r\n"
+            "Content-Length: 1920\r\n\r\n";
+        u32 rl = 0u, cl = 0u;
+        memset(chunk_guard, 0xA5, sizeof(chunk_guard));
+        CHECK_EQ((u32)mc_wapp_ota_handle_http(app_ov, (const u8 *)mp_req, (u32)strlen(mp_req),
+                                              1010u, rsp_ov, &rl, chunk_guard, &cl),
+                 3u, "MP-GUARD: multipart header accepted");
+        const char *ph = "--BOUND99\r\nContent-Disposition: form-data; name=\"fw\"; filename=\"a.mcfw\"\r\n\r\n";
+        u32 phl = (u32)strlen(ph);
+        memcpy(big_mp, ph, phl);
+        memset(big_mp + phl, 0x5Au, sizeof(big_mp) - phl);
+        cl = 0u; rl = 0u;
+        mc_wapp_ota_handle_http(app_ov, big_mp, sizeof(big_mp), 1020u, rsp_ov, &rl, chunk_guard, &cl);
+        CHECK(cl <= 1536u, "MP-GUARD: chunk_len clamped <= 1536B");
+        for (u32 k = 1536u; k < sizeof(chunk_guard); k++) {
+            CHECK_EQ(chunk_guard[k], 0xA5u, "MP-GUARD: zero stack/buffer overwrite beyond 1536B");
+        }
+
+        /* AP 30s inactivity timeout clears AP_CLI_AUTH */
+        g_rptr_mqtt_brokers = 0x08u;
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        CHECK_EQ((u32)mc_wifi_rt_start_ap_ota((const u8 *)"IdleAP", 6, (const u8 *)"idlepass99", 10, 123456u, 100u),
+                 0u, "AP-IDLE: start AP");
+        g_wifi_mac[WIFI_OFF_FLAGS] |= WIFI_FLG_AP_CLI_ASSOC | WIFI_FLG_AP_CLI_AUTH;
+        mc_wifi_rt_poll(500u);
+        CHECK((g_wifi_mac[WIFI_OFF_FLAGS] & WIFI_FLG_AP_CLI_AUTH) != 0u, "AP-IDLE: stays authed < 30s");
+        mc_wifi_rt_poll(32000u);
+        CHECK((g_wifi_mac[WIFI_OFF_FLAGS] & WIFI_FLG_AP_CLI_AUTH) == 0u, "AP-IDLE: 30s idle clears AP_CLI_AUTH");
+        mc_wifi_rt_stop();
+        t_pass("AP Disassoc/Reassoc/Idle + AP DHCP .2..20 + Multipart Bounds Guard");
+    }
+
+    /* 4. TCP :5000 Takeover RST + SYN_SENT 15s Timeout + BLE Flash-Defer + DNS Unstick */
+    {
+        static u8 ap_mac_st[WIFI_STATE_SIZE] ALIGN4;
+        static u8 ap_net[NET_STATE_SIZE]     ALIGN4;
+        static u8 eth_rep[1536] ALIGN4;
+        static u8 eth_tmp[1536] ALIGN4;
+        static u8 app_in[64]    ALIGN4;
+        const u8 sta_mac[6] = { 0x02,0x50,0x4B,0x49,0x4F,0x01 };
+        const u8 ap_mac[6]  = { 0x02,0xAA,0xBB,0xCC,0xDD,0x05 };
+
+        /* 4A: SYN_SENT timeout after 15s in mc_tcp_tick */
+        mc_net_init(ap_net, ap_mac, 1u);
+        mc_net_arp_update(ap_net, 0x0204A8C0u, sta_mac);
+        u32 tx_l = 0u;
+        i32 dsk = mc_tcp_connect(ap_net, 0x0204A8C0u, 80u, TCP_ROLE_HTTP_OTA, eth_rep, &tx_l);
+        CHECK(dsk >= 0, "TCP-SYNSENT: dialed socket");
+        CHECK_EQ(ap_net[NET_OFF_SOCKS + (u32)dsk * TCPSOCK_SIZE + TCP_OFF_STATE], TCP_ST_SYN_SENT,
+                 "TCP-SYNSENT: initial state SYN_SENT");
+        mc_tcp_tick(ap_net, 100u, 0u, eth_rep);
+        CHECK_EQ(ap_net[NET_OFF_SOCKS + (u32)dsk * TCPSOCK_SIZE + TCP_OFF_STATE], TCP_ST_SYN_SENT,
+                 "TCP-SYNSENT: stays SYN_SENT before 15s timeout");
+        mc_tcp_tick(ap_net, 16000u, 0u, eth_rep);
+        CHECK_EQ(ap_net[NET_OFF_SOCKS + (u32)dsk * TCPSOCK_SIZE + TCP_OFF_STATE], TCP_ST_CLOSED,
+                 "TCP-SYNSENT: closed cleanly after 15s timeout");
+
+        /* 4B: TCP :5000 takeover sends RST|ACK to evicted peer BEFORE SYN|ACK to new peer */
+        g_rptr_mqtt_brokers = 0x08u;
+        g_rptr_wifi_ps = 0u;
+        g_hal_tx_qn = 0u; g_hal_tx_len = 0u; g_hal_rx_len = 0u;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"TakeAP", 6, (const u8 *)"", 0), 0u, "TCP-RST: start STA");
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6u);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP,   0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW,   0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000300u);
+        mc_net_arp_update(g_wifi_net, 0x0104A8C0u, ap_mac);
+
+        mc_wifi_init(ap_mac_st, ap_mac, WIFI_MODE_AP, (const u8 *)"TakeAP", 6, (const u8 *)"", 0);
+        ap_mac_st[WIFI_OFF_FLAGS] = 0u;
+        memcpy(ap_mac_st + WIFI_OFF_PEER_MAC, sta_mac, 6u);
+        mc_net_init(ap_net, ap_mac, 1u);
+        mc_net_arp_update(ap_net, 0x0204A8C0u, sta_mac);
+        mc_wifi_rt_poll(100u); /* opens TCP :5000 listener */
+
+        u32 syn_len = 0u, app_l = 0u, app_sk = 0u;
+        i32 p1_sk = mc_tcp_connect(ap_net, 0x0204A8C0u, 5000u, TCP_ROLE_COMPANION, eth_rep, &syn_len);
+        CHECK(p1_sk >= 0, "TCP-RST: peer1 dialed :5000");
+        g_hal_tx_qn = 0u;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, syn_len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(110u);
+        i32 el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 115u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0u;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(120u); /* peer1 now ESTABLISHED on :5000 */
+
+        /* Now peer2 sends a fresh SYN to :5000 -> must evict peer1 with RST|ACK AND reply SYN|ACK */
+        i32 p2_sk = mc_tcp_connect(ap_net, 0x0204A8C0u, 5000u, TCP_ROLE_COMPANION, eth_rep, &syn_len);
+        CHECK(p2_sk >= 0 && p2_sk != p1_sk, "TCP-RST: peer2 dialed :5000");
+        g_hal_tx_qn = 0u;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, syn_len, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(130u);
+        CHECK_EQ(g_hal_tx_qn, 2u, "TCP-RST: transmitted RST|ACK + SYN|ACK on takeover");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        CHECK_EQ(el, 54, "TCP-RST: frame 0 is 54B RST|ACK");
+        CHECK_EQ(eth_tmp[47u], (u8)(TCP_FLG_RST | TCP_FLG_ACK), "TCP-RST: flags == RST|ACK");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[1], g_hal_tx_ql[1], eth_tmp, sizeof(eth_tmp));
+        CHECK(el >= 54 && eth_tmp[47u] == (u8)(TCP_FLG_SYN | TCP_FLG_ACK), "TCP-RST: frame 1 is SYN|ACK for peer2");
+        mc_wifi_rt_stop();
+
+        /* 4C: wrt_fwfetch_feed_raw BLE flash-defer even when len != 0u */
+        memset(g_test_fwf_flash, 0xAA, sizeof(g_test_fwf_flash));
+        g_test_fwf_erase_cnt = 0u;
+        g_test_fwf_write_cnt = 0u;
+        g_mock_ble_conn = 0u;
+        mc_fwstore_init(&g_esp_flash_ops, 0u, 8192u, 1u);
+        mc_fwstore_sync(1u, "192.168.4.1", 100u);
+        TestFwQuery q;
+        memset(&q, 0, sizeof(q));
+        q.board = 9u; q.role = 1u; q.channel = 0u; q.counter = 1u;
+        q.base_len = 100000u; q.max_file = 8192u;
+        TestFwOffer off;
+        mc_fwstore_offer(&q, 100u, &off);
+        g_rptr_mqtt_brokers = 0x00u;
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"BleFwf", 6, (const u8 *)"", 0), 0u, "BLE-FWF: start");
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6u);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000300u);
+        mc_net_arp_update(g_wifi_net, 0x0104A8C0u, ap_mac);
+        mc_wifi_init(ap_mac_st, ap_mac, WIFI_MODE_AP, (const u8 *)"BleFwf", 6, (const u8 *)"", 0);
+        ap_mac_st[WIFI_OFF_FLAGS] = 0u;
+        memcpy(ap_mac_st + WIFI_OFF_PEER_MAC, sta_mac, 6u);
+        mc_net_init(ap_net, ap_mac, 1u);
+        mc_net_arp_update(ap_net, 0x0204A8C0u, sta_mac);
+        i32 srv_sk = mc_tcp_listen(ap_net, TCP_PORT_HTTP, TCP_ROLE_HTTP_OTA);
+        g_hal_tx_qn = 0u; g_hal_tx_len = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(1000u); /* SYN */
+        CHECK_EQ(g_hal_tx_qn, 1u, "BLE-FWF: sent SYN");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1005u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0u;
+        g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1010u); /* ACK */
+        CHECK_EQ(g_hal_tx_qn, 1u, "BLE-FWF: sent ACK");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1015u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(1020u); /* HTTP GET */
+        CHECK_EQ(g_hal_tx_qn, 1u, "BLE-FWF: sent HTTP GET");
+        el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
+        mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 1025u, eth_rep, &tx_l, app_in, &app_l, &app_sk);
+
+        static u8 seg_b[1280] ALIGN4;
+        const char *hdr = "HTTP/1.1 200 OK\r\nContent-Length: 4500\r\n\r\n";
+        u32 hlen = (u32)strlen(hdr);
+        memcpy(seg_b, hdr, hlen);
+        memset(seg_b + hlen, 0x11u, 1000u);
+        u32 rseg = mc_tcp_send(ap_net, (u32)srv_sk, seg_b, hlen + 1000u, eth_rep);
+        g_hal_tx_qn = 0u; g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1030u); /* 1000B buffered */
+        CHECK_EQ(mc_wifi_rt_fwfetch_progress(0, 0), 2u, "BLE-FWF: entered body RX");
+        memset(seg_b, 0x22u, 1200u);
+        for (u32 step = 0u; step < 2u; step++) {
+            rseg = mc_tcp_send(ap_net, (u32)srv_sk, seg_b, 1200u, eth_rep);
+            g_hal_tx_qn = 0u; g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+            mc_wifi_rt_poll(1040u + step * 10u);
+        }
+        /* Now sec_used == 3400B. Enable BLE connection and send 1100B (crosses 4096B sector boundary + 404B tail)! */
+        g_mock_ble_conn = 1u;
+        memset(seg_b, 0x33u, 696u);
+        memset(seg_b + 696u, 0x44u, 404u);
+        rseg = mc_tcp_send(ap_net, (u32)srv_sk, seg_b, 1100u, eth_rep);
+        g_hal_tx_qn = 0u; g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, rseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(1060u);
+        CHECK_EQ(g_test_fwf_erase_cnt, 0u, "BLE-FWF: sector erase deferred when BLE connected & len != 0!");
+        CHECK_EQ(g_test_fwf_write_cnt, 0u, "BLE-FWF: flash write deferred while BLE connected!");
+
+        /* BLE disconnects -> poll flushes sector 0 + stages/writes remaining 404B into sector 1 */
+        g_mock_ble_conn = 0u;
+        mc_wifi_rt_poll(1070u);
+        CHECK_EQ(g_test_fwf_erase_cnt, 2u, "BLE-FWF: sector 0 + sector 1 erased after BLE disc");
+        CHECK_EQ(g_test_fwf_write_cnt, 2u, "BLE-FWF: sector 0 + tail written after BLE disc");
+        CHECK_EQ(mc_wifi_rt_fwfetch_progress(0, 0), 0u, "BLE-FWF: deferred 4500B download finished after BLE disc");
+        CHECK_EQ(g_test_fwf_flash[0], 0x11u, "BLE-FWF: byte 0 exact");
+        CHECK_EQ(g_test_fwf_flash[4095], 0x33u, "BLE-FWF: byte 4095 exact");
+        CHECK_EQ(g_test_fwf_flash[4499], 0x44u, "BLE-FWF: final tail byte 4499 exact");
+        mc_wifi_rt_stop();
+
+        /* 4D: Unreachable DNS for nw.ommesh.ru caps at 4 tries and stops starving TimeFetch/SNTP */
+        memset(&g_node_state, 0, sizeof(g_node_state));
+        mc_wifi_rt_set_node(&g_node_state);
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"DnsCap", 6, (const u8 *)"", 0), 0u, "DNS-CAP: start");
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, ap_mac, 6u);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS, 0x0104A8C0u);
+        mc_net_arp_update(g_wifi_net, 0x0104A8C0u, ap_mac);
+
+        u32 dns_cnt = 0u, sntp_cnt = 0u;
+        for (u32 i = 0u; i < 8u; i++) {
+            g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+            mc_wifi_rt_poll(5000u + i * 3500u);
+            for (u32 qi = 0u; qi < g_hal_tx_qn; qi++) {
+                el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[qi], g_hal_tx_ql[qi], eth_tmp, sizeof(eth_tmp));
+                if (el >= 42 && eth_tmp[23u] == 17u) {
+                    u32 dp = ((u32)eth_tmp[36u] << 8) | eth_tmp[37u];
+                    if (dp == 53u) dns_cnt++;
+                    if (dp == 123u) sntp_cnt++;
+                }
+            }
+        }
+        CHECK(dns_cnt >= 4u && sntp_cnt >= 1u, "DNS-CAP: nw.ommesh.ru stops looping after 4 tries -> SNTP runs");
+        mc_wifi_rt_stop();
+        t_pass("TCP Takeover RST + SYN_SENT Timeout + BLE Flash-Defer + DNS Unstick");
+    }
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Pure-ASM Lightweight Wi-Fi Stack Tests ===\n");
     test_wpa2_crypto();
@@ -4154,6 +4648,7 @@ int test_main(void) {
     test_ap_http_ota_e2e();
     test_wifi_liveness_regressions();
     test_wifi_realworld_compat();
+    test_wifi_fixer_regressions();
     t_puts("=== ALL WI-FI TESTS COMPLETE ===\n");
     return 0;
 }
