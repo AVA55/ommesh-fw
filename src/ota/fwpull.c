@@ -35,6 +35,7 @@ extern CompContact g_comp_contacts[COMP_MAX_CONTACTS] __attribute__((weak));
 #endif
 #if MC_HAS_WIFI
 extern u32 mc_wifi_rt_get_ip(void) __attribute__((weak));
+extern u32 mc_wifi_rt_get_state(void) __attribute__((weak));
 extern u32 mc_wifi_rt_fwfetch_progress(u32 *out_done, u32 *out_total) __attribute__((weak));
 extern u32 mc_wifi_rt_is_connecting(void) __attribute__((weak));
 #endif
@@ -148,6 +149,9 @@ typedef struct {
 } FwPullState;
 
 static FwPullState g_fwp;
+#if MC_HAS_WIFI
+static u8 s_prev_fwstore_online;
+#endif
 
 /* ============================================================================
  * Board / Transport Capability Helpers
@@ -177,17 +181,31 @@ static u32 fwp_board_has_wifi(void) {
 
 static u32 fwp_wifi_is_up(void) {
     if (!fwp_board_has_wifi()) return 0u;
+    if (mc_fwstore_is_ready()) {
+        return mc_fwstore_is_online() ? 1u : 0u;
+    }
     if (mc_fwstore_is_online()) return 1u;
     u32 (*get_ip)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_ip);
-    return (get_ip && get_ip() != 0u) ? 1u : 0u;
+    if (!get_ip || get_ip() == 0u) return 0u;
+    u32 (*get_st)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_state);
+    if (get_st && get_st() != 6u /* WIFI_ST_CONNECTED */) return 0u;
+    return 1u;
 }
 
 static u32 fwp_wifi_is_connecting(void) {
     if (!fwp_board_has_wifi()) return 0u;
     if (fwp_wifi_is_up()) return 0u;
-    if (g_rptr_wifi_en != 0u && g_rptr_wifi_ssid[0] != 0u) return 1u;
+    if (mc_fwstore_is_ready() && !mc_fwstore_is_online()) {
+        u32 (*get_ip)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_ip);
+        u32 (*get_st)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_state);
+        if (get_ip && get_ip() != 0u && (!get_st || get_st() == 6u /* WIFI_ST_CONNECTED */)) {
+            return 1u;
+        }
+    }
     u32 (*is_conn)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_is_connecting);
-    return (is_conn && is_conn() != 0u) ? 1u : 0u;
+    if (is_conn) return (is_conn() != 0u) ? 1u : 0u;
+    if (g_rptr_wifi_en != 0u && g_rptr_wifi_ssid[0] != 0u) return 1u;
+    return 0u;
 }
 
 static const char *fwp_server_str(void) {
@@ -978,6 +996,9 @@ void mc_fwpull_init(u32 now_ms, u8 is_repeater) {
     u8 prev_boot = g_fwp.boot_outcome;
     u8 prev_rb   = g_fwp.has_rollback;
     memset(&g_fwp, 0, sizeof(g_fwp));
+#if MC_HAS_WIFI
+    s_prev_fwstore_online = 0u;
+#endif
     g_fwp.inited       = 1u;
     g_fwp.is_repeater  = is_repeater ? 1u : 0u;
     g_fwp.step         = FWP_STEP_SLEEP;
@@ -1527,6 +1548,24 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
     if (!g_fwp.inited) mc_fwpull_init(now_ms, (node->role == MC_ADV_TYPE_REPEATER) ? 1u : 0u);
     g_fwp.last_now_ms = now_ms;
 
+#if MC_HAS_WIFI
+    {
+        u8 cur_online = mc_fwstore_is_online() ? 1u : 0u;
+        if (!cur_online) {
+            s_prev_fwstore_online = 0u;
+        } else if (g_fwp.step == FWP_STEP_SLEEP) {
+            if (!s_prev_fwstore_online && g_cli_prefs.fw_mode != 0u &&
+                g_cli_prefs.fw_source_len == 0u &&
+                (g_fwp.last_wifi_err[0] != '\0' || g_fwp.saw_too_large)) {
+                g_fwp.at_ms         = now_ms;
+                g_fwp.server_down   = 0u;
+                g_fwp.saw_too_large = 0u;
+            }
+            s_prev_fwstore_online = 1u;
+        }
+    }
+#endif
+
     /* Honour deferred CLI fw check / fw update triggers (fallback when ota_sess was NULL at CLI time) */
     if (g_cli_prefs.fw_action_req == 1u || g_cli_prefs.fw_action_req == 2u) {
         u32 inst = (g_cli_prefs.fw_action_req == 2u) ? 1u : 0u;
@@ -1676,6 +1715,9 @@ u32 mc_fwpull_poll(void *node_p, void *ota_sess, u32 now_ms, void *out_tx_pkt_p)
         if (mc_fwstore_is_ready() && g_cli_prefs.fw_source_len == 0u && !g_fwp.server_down) {
             g_fwp.last_wifi_err[0] = '\0';
             g_fwp.peer_label[0]    = '\0';
+            if (g_fwp.fresh && mc_fwstore_is_online()) {
+                mc_fwstore_refresh(&q, now_sec);
+            }
             FwOffer off;
             mc_fwstore_offer_ex(&q, now_sec, 1u, &off);
             if (off.status == FWSHARE_ST_READY && (off.counter > q.counter || !g_fwp.has_resume)) {

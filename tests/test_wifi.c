@@ -161,6 +161,7 @@ static u8  g_hal_tx_buf[1600] ALIGN4;
 static u32 g_hal_tx_len = 0;
 static u8  g_hal_tx_q[4][1600] ALIGN4;
 static u32 g_hal_tx_ql[4];
+static u32 g_hal_tx_rates[4];
 static u32 g_hal_tx_qn = 0;
 static u8  g_hal_rx_buf[1600] ALIGN4;
 static u32 g_hal_rx_len = 0;
@@ -234,9 +235,19 @@ typedef struct {
     char version[32];
 } TestFwOffer;
 
+typedef struct {
+    TestFwQuery query;
+    u32  slot;
+    u32  flash_addr;
+    u32  slot_cap;
+    char server[64];
+} TestFwFetchJob;
+
 extern void mc_fwstore_init(const void *flash_ops, u32 region_base, u32 slot_size, u32 num_slots);
 extern void mc_fwstore_sync(u32 online, const char *server, u32 now_sec);
+extern u32  mc_fwstore_is_online(void);
 extern void mc_fwstore_offer(const TestFwQuery *q, u32 now_sec, TestFwOffer *out);
+extern u32  mc_fwstore_take_pending_fetch(TestFwFetchJob *out);
 
 static u8  g_test_fwf_flash[8192] ALIGN4;
 static u32 g_test_fwf_erase_cnt = 0;
@@ -338,6 +349,7 @@ i32  hal_wifi_tx_raw(const u8 *frame, u32 len) {
         if (g_hal_tx_qn < 4u) {
             memcpy(g_hal_tx_q[g_hal_tx_qn], frame, len);
             g_hal_tx_ql[g_hal_tx_qn] = len;
+            g_hal_tx_rates[g_hal_tx_qn] = g_mock_tx_rate;
             g_hal_tx_qn++;
         }
     }
@@ -4639,6 +4651,541 @@ static void test_wifi_fixer_regressions(void) {
     }
 }
 
+static u32 t_ccmp_hdr_pn32(const u8 *frame802) {
+    return (u32)frame802[24u] |
+           ((u32)frame802[25u] << 8) |
+           ((u32)frame802[28u] << 16) |
+           ((u32)frame802[29u] << 24);
+}
+
+static void test_wifi_d352_regressions(void) {
+    const u8 sta_mac[6]   = { 0x02,0x50,0x4B,0x49,0x4F,0x01 };
+    const u8 bssid_mix[6] = { 0x02,0xD3,0x52,0x00,0x00,0x01 };
+    const u8 bssid_11b[6] = { 0x02,0xD3,0x52,0x00,0x00,0x02 };
+    const u8 bssid_ofdm[6]= { 0x02,0xD3,0x52,0x00,0x00,0x03 };
+    const u8 rates_mix[10]= { 0x01,8, 0x82,0x84,0x8B,0x96, 0x0C,0x12,0x18,0x24 };
+    const u8 rates_b[6]   = { 0x01,4, 0x82,0x84,0x8B,0x96 };
+    const u8 rates_ofdm[6]= { 0x01,4, 0x8C,0x12,0x98,0x24 };
+    const u8 rsn_ccmp[22] = {
+        0x30,20, 0x01,0x00, 0x00,0x0F,0xAC,0x04, 0x01,0x00,0x00,0x0F,0xAC,0x04,
+        0x01,0x00,0x00,0x0F,0xAC,0x02, 0x00,0x00
+    };
+    static u8 ap_st[WIFI_STATE_SIZE] ALIGN4;
+    static u8 ap2_st[WIFI_STATE_SIZE] ALIGN4;
+    static u8 sta_st[WIFI_STATE_SIZE] ALIGN4;
+    static u8 ap_net[NET_STATE_SIZE] ALIGN4;
+    static u8 frame_a[640] ALIGN4;
+    static u8 frame_b[640] ALIGN4;
+    static u8 frame_c[640] ALIGN4;
+    static u8 m3_saved[640] ALIGN4;
+    static u8 eth_a[1536] ALIGN4;
+    static u8 eth_b[1536] ALIGN4;
+
+    g_rptr_mqtt_brokers = 0x00u;
+    g_rptr_wifi_ps      = 0u;
+    g_mock_rssi         = -45;
+    g_mock_tx_rate      = 0u;
+    g_mock_ble_conn     = 0u;
+
+    /* 1. Full WPA2 mixed-AP handshake rate ordering (AUTH/ASSOC/M2/M4 at 1M -> DHCP at 6M),
+     *    plaintext M3 retry at 1M + restore 6M, DHCP try-3 6M->1M fallback even with rate_up_pend,
+     *    pure-11b stays 1M, and WIFI_APCAP_OFDM uses 6M throughout without falling back */
+    {
+        u32 tx2_l = 0u, eth2_l = 0u, m3_len = 0u;
+        mc_wifi_init(ap_st, bssid_mix, WIFI_MODE_AP, (const u8 *)"MixD352", 7u, (const u8 *)"Secret2026", 10u);
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"MixD352", 7u, (const u8 *)"Secret2026", 10u), 0u,
+                 "D352-RATE: start mixed WPA2 STA");
+
+        /* Beacon -> AUTH at 1M */
+        g_hal_tx_qn = 0u;
+        g_hal_rx_len = t_build_custom_beacon(bssid_mix, "MixD352", 11u, 0x0411u,
+                                             rates_mix, sizeof(rates_mix), NULL, 0u,
+                                             rsn_ccmp, sizeof(rsn_ccmp), NULL, 0u, g_hal_rx_buf);
+        mc_wifi_rt_poll(1000u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_AUTH, "D352-RATE: -> AUTH");
+        CHECK(g_hal_tx_qn == 1u && g_hal_tx_q[0][0] == (u8)WLAN_SUB_AUTH, "D352-RATE: sent AUTH");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-RATE: AUTH sent at 1M");
+
+        /* AUTH_RESP -> ASSOC_REQ at 1M */
+        mc_wifi_handle_rx(ap_st, g_hal_tx_q[0], g_hal_tx_ql[0], frame_a, &tx2_l, eth_b, &eth2_l);
+        g_hal_tx_qn = 0u;
+        memcpy(g_hal_rx_buf, frame_a, tx2_l); g_hal_rx_len = tx2_l;
+        mc_wifi_rt_poll(1010u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_ASSOC, "D352-RATE: -> ASSOC");
+        CHECK(g_hal_tx_qn == 1u && g_hal_tx_q[0][0] == (u8)WLAN_SUB_ASSOC_REQ, "D352-RATE: sent ASSOC_REQ");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-RATE: ASSOC_REQ sent at 1M");
+
+        /* ASSOC_RESP -> EAPOL_M1 */
+        mc_wifi_handle_rx(ap_st, g_hal_tx_q[0], g_hal_tx_ql[0], frame_a, &tx2_l, eth_b, &eth2_l);
+        g_hal_tx_qn = 0u;
+        memcpy(g_hal_rx_buf, frame_a, tx2_l); g_hal_rx_len = tx2_l;
+        mc_wifi_rt_poll(1020u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_EAPOL_M1, "D352-RATE: -> EAPOL_M1");
+
+        /* EAPOL M1 -> M2 at 1M */
+        tx2_l = mc_wifi_build_eapol(ap_st, 1u, frame_a);
+        g_hal_tx_qn = 0u;
+        memcpy(g_hal_rx_buf, frame_a, tx2_l); g_hal_rx_len = tx2_l;
+        mc_wifi_rt_poll(1030u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_EAPOL_M3, "D352-RATE: -> EAPOL_M3");
+        CHECK_EQ(g_hal_tx_qn, 1u, "D352-RATE: sent M2");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-RATE: EAPOL M2 sent at 1M");
+
+        /* EAPOL M3 -> M4 MUST transmit at 1M (NOT 6M!), then AP accepts M4 */
+        mc_wifi_handle_rx(ap_st, g_hal_tx_q[0], g_hal_tx_ql[0], m3_saved, &m3_len, eth_b, &eth2_l);
+        CHECK(m3_len > 170u, "D352-RATE: AP built M3");
+        g_hal_tx_qn = 0u;
+        memcpy(g_hal_rx_buf, m3_saved, m3_len); g_hal_rx_len = m3_len;
+        mc_wifi_rt_poll(1040u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "D352-RATE: -> CONNECTED");
+        CHECK_EQ(g_hal_tx_qn, 1u, "D352-RATE: sent M4");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-RATE: EAPOL M4 sent at 1M basic rate!");
+        mc_wifi_handle_rx(ap_st, g_hal_tx_q[0], g_hal_tx_ql[0], frame_a, &tx2_l, eth_b, &eth2_l);
+        CHECK((ap_st[WIFI_OFF_FLAGS] & WIFI_FLG_AP_CLI_AUTH) != 0u, "D352-RATE: AP accepted M4");
+
+        /* Honest mc_wifi_rt_get_mqtt_info(): st=6 with ip=0 MUST report wifi=0 */
+        u32 minfo[5];
+        mc_wifi_rt_get_mqtt_info(minfo);
+        CHECK_EQ(minfo[0], 0u, "D352-MQTT: get_mqtt_info wifi==0 when st=6 ip=0");
+
+        /* First post-handshake data frame (DHCP DISCOVER try 1) upgrades to 6M */
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(1440u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "D352-RATE: sent DHCP DISCOVER try 1");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_6M, "D352-RATE: first post-M4 DHCP frame sent at 6M");
+
+        /* Plaintext retransmitted M3 in CONNECTED sends retry M4 at 1M, then DHCP try 2 restores 6M */
+        g_hal_tx_qn = 0u;
+        memcpy(g_hal_rx_buf, m3_saved, m3_len); g_hal_rx_len = m3_len;
+        mc_wifi_rt_poll(1500u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "D352-RATE: sent plaintext M3 retry M4");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-RATE: plaintext M3 retry M4 sent at 1M");
+        /* Retry M3 reschedules DHCP +300ms later; try 2 (unicast) and try 3 (broadcast) stay at 6M */
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(1850u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "D352-RATE: sent DHCP DISCOVER try 2 (+350ms after retry M3)");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_6M, "D352-RATE: post-retry data frame restored 6M");
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(3950u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "D352-RATE: sent DHCP DISCOVER try 3 (broadcast)");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_6M, "D352-RATE: broadcast DHCP try 3 still attempts 6M first");
+
+        /* Plaintext M3 retry right before DHCP try 4 sets rate_up_pend=1; try 4 MUST still fall back to 1M! */
+        g_hal_tx_qn = 0u;
+        memcpy(g_hal_rx_buf, m3_saved, m3_len); g_hal_rx_len = m3_len;
+        mc_wifi_rt_poll(4800u);
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-FB: pre-try4 M3 retry M4 at 1M");
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(5150u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "D352-FB: sent DHCP DISCOVER try 4");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-FB: DHCP try 4 fell back 6M->1M despite rate_up_pend");
+
+        /* DHCP 5-try timeout resets rate from 6M back to 1M BEFORE transmitting AUTH and clears ofdm_fallback */
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(7250u); /* try 5 (1M) */
+        CHECK_EQ(g_hal_tx_qn, 1u, "D352-DHCP-TO: sent DHCP DISCOVER try 5");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-DHCP-TO: try 5 stays 1M");
+        {
+            u8 cli_out[64];
+            mc_wifi_rt_cli((const u8 *)"wifi rate auto", 14u, 7300u, cli_out, sizeof(cli_out));
+            CHECK_EQ(g_mock_tx_rate, WIFI_TX_RATE_6M, "D352-DHCP-TO: rate restored to 6M before timeout");
+        }
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(9350u); /* try > 5 -> re-auth */
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_AUTH, "D352-DHCP-TO: 5-try timeout -> AUTH");
+        CHECK(g_hal_tx_qn == 1u && g_hal_tx_q[0][0] == (u8)WLAN_SUB_AUTH, "D352-DHCP-TO: sent AUTH");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-DHCP-TO: AUTH sent at 1M basic rate");
+        mc_wifi_rt_stop();
+
+        /* Pure-11b AP stays 1M after CONNECTED */
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"Pure11bD", 8u, (const u8 *)"", 0u), 0u, "D352-11B: start");
+        g_hal_tx_qn = 0u;
+        g_hal_rx_len = t_build_custom_beacon(bssid_11b, "Pure11bD", 1u, 0x0401u,
+                                             rates_b, sizeof(rates_b), NULL, 0u, NULL, 0u, NULL, 0u, g_hal_rx_buf);
+        mc_wifi_rt_poll(1000u);
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-11B: AUTH at 1M");
+        memset(frame_a, 0, 32u);
+        frame_a[0] = (u8)WLAN_SUB_AUTH;
+        memcpy(frame_a + 4u, sta_mac, 6u); memcpy(frame_a + 10u, bssid_11b, 6u); memcpy(frame_a + 16u, bssid_11b, 6u);
+        g_hal_tx_qn = 0u; memcpy(g_hal_rx_buf, frame_a, 30u); g_hal_rx_len = 30u;
+        mc_wifi_rt_poll(1010u);
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-11B: ASSOC_REQ at 1M");
+        frame_a[0] = (u8)WLAN_SUB_ASSOC_RESP; frame_a[28] = 1u; frame_a[29] = 0xC0u;
+        g_hal_tx_qn = 0u; memcpy(g_hal_rx_buf, frame_a, 30u); g_hal_rx_len = 30u;
+        mc_wifi_rt_poll(1020u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "D352-11B: -> CONNECTED");
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(1420u);
+        CHECK_EQ(g_hal_tx_qn, 1u, "D352-11B: sent DHCP DISCOVER");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-11B: data stays 1M");
+        mc_wifi_rt_stop();
+
+        /* OFDM-only AP (WIFI_APCAP_OFDM) uses 6M from AUTH through data and NEVER drops to 1M */
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"OfdmD352", 8u, (const u8 *)"", 0u), 0u, "D352-OFDM: start");
+        g_hal_tx_qn = 0u;
+        g_hal_rx_len = t_build_custom_beacon(bssid_ofdm, "OfdmD352", 6u, 0x0401u,
+                                             rates_ofdm, sizeof(rates_ofdm), NULL, 0u, NULL, 0u, NULL, 0u, g_hal_rx_buf);
+        mc_wifi_rt_poll(1000u);
+        CHECK((g_wifi_mac[382u] & WIFI_APCAP_OFDM) != 0u, "D352-OFDM: WIFI_APCAP_OFDM detected");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_6M, "D352-OFDM: AUTH at 6M");
+        memset(frame_a, 0, 32u);
+        frame_a[0] = (u8)WLAN_SUB_AUTH;
+        memcpy(frame_a + 4u, sta_mac, 6u); memcpy(frame_a + 10u, bssid_ofdm, 6u); memcpy(frame_a + 16u, bssid_ofdm, 6u);
+        g_hal_tx_qn = 0u; memcpy(g_hal_rx_buf, frame_a, 30u); g_hal_rx_len = 30u;
+        mc_wifi_rt_poll(1010u);
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_6M, "D352-OFDM: ASSOC_REQ at 6M");
+        frame_a[0] = (u8)WLAN_SUB_ASSOC_RESP; frame_a[28] = 1u; frame_a[29] = 0xC0u;
+        g_hal_tx_qn = 0u; memcpy(g_hal_rx_buf, frame_a, 30u); g_hal_rx_len = 30u;
+        mc_wifi_rt_poll(1020u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "D352-OFDM: -> CONNECTED");
+        for (u32 tries = 0u; tries < 4u; tries++) {
+            g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+            mc_wifi_rt_poll(1420u + tries * 2100u);
+            CHECK_EQ(g_hal_tx_qn, 1u, "D352-OFDM: DHCP DISCOVER sent");
+            CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_6M, "D352-OFDM: never falls back to 1M on DHCP try 3+");
+        }
+        mc_wifi_rt_stop();
+        t_pass("D352 Handshake/M4 1M Ordering + Mixed Fallback + Pure-11B + OFDM-Only");
+    }
+
+    /* 2. RX stall x2, ARP KA probe #3 fallback & 4-probe timeout, sticky wifi rate, last_status */
+    {
+        u8 cli_out[128];
+        /* 2A: RX stall x2 -> CONNECTED->AUTH resets rate 6M -> 1M */
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"StallAP", 7u, (const u8 *)"", 0u), 0u, "D352-RXS: start");
+        g_hal_rx_len = t_build_custom_beacon(bssid_mix, "StallAP", 11u, 0x0401u,
+                                             rates_mix, sizeof(rates_mix), NULL, 0u, NULL, 0u, NULL, 0u, g_hal_rx_buf);
+        mc_wifi_rt_poll(1000u);
+        memset(frame_a, 0, 32u);
+        frame_a[0] = (u8)WLAN_SUB_AUTH;
+        memcpy(frame_a + 4u, sta_mac, 6u); memcpy(frame_a + 10u, bssid_mix, 6u); memcpy(frame_a + 16u, bssid_mix, 6u);
+        memcpy(g_hal_rx_buf, frame_a, 30u); g_hal_rx_len = 30u; mc_wifi_rt_poll(1010u);
+        frame_a[0] = (u8)WLAN_SUB_ASSOC_RESP; frame_a[28] = 1u; frame_a[29] = 0xC0u;
+        memcpy(g_hal_rx_buf, frame_a, 30u); g_hal_rx_len = 30u; mc_wifi_rt_poll(1020u);
+        CHECK_EQ(g_mock_tx_rate, WIFI_TX_RATE_6M, "D352-RXS: CONNECTED at 6M");
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000100u);
+        g_hal_rx_len = 0u; g_hal_tx_qn = 0u;
+        mc_wifi_rt_poll(16100u); /* RX stall #1 -> recover, stays CONNECTED */
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "D352-RXS: stall #1 stays CONNECTED");
+        g_hal_rx_len = 0u; g_hal_tx_qn = 0u;
+        mc_wifi_rt_poll(31200u); /* RX stall #2 -> AUTH at 1M */
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_AUTH, "D352-RXS: stall #2 -> AUTH");
+        CHECK(g_hal_tx_qn >= 1u && g_hal_tx_q[0][0] == (u8)WLAN_SUB_AUTH, "D352-RXS: sent AUTH");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-RXS: RX stall x2 AUTH sent at 1M");
+        mc_wifi_rt_stop();
+
+        /* 2B: ARP KA probe #3 drops 6M->1M on mixed AP, and 4-probe timeout resets 6M->1M before AUTH */
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"KaAP", 4u, (const u8 *)"", 0u), 0u, "D352-KA: start");
+        u32 bcn_l = t_build_custom_beacon(bssid_mix, "KaAP", 11u, 0x0401u,
+                                          rates_mix, sizeof(rates_mix), NULL, 0u, NULL, 0u, NULL, 0u, frame_b);
+        memcpy(g_hal_rx_buf, frame_b, bcn_l); g_hal_rx_len = bcn_l; mc_wifi_rt_poll(1000u);
+        memset(frame_a, 0, 32u);
+        frame_a[0] = (u8)WLAN_SUB_AUTH;
+        memcpy(frame_a + 4u, sta_mac, 6u); memcpy(frame_a + 10u, bssid_mix, 6u); memcpy(frame_a + 16u, bssid_mix, 6u);
+        memcpy(g_hal_rx_buf, frame_a, 30u); g_hal_rx_len = 30u; mc_wifi_rt_poll(1010u);
+        frame_a[0] = (u8)WLAN_SUB_ASSOC_RESP; frame_a[28] = 1u; frame_a[29] = 0xC0u;
+        memcpy(g_hal_rx_buf, frame_a, 30u); g_hal_rx_len = 30u; mc_wifi_rt_poll(1020u);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000100u);
+        mc_net_arp_update(g_wifi_net, 0x0104A8C0u, bssid_mix);
+        /* Keep g_wifi_rx_last_ms fresh with non-unicast beacon so 15s RX stall doesn't interfere */
+        memcpy(g_hal_rx_buf, frame_b, bcn_l); g_hal_rx_len = bcn_l; mc_wifi_rt_poll(12000u);
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(21100u); /* KA probe #1 (ka_probes 0->1) at 6M */
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_6M, "D352-KA: probe #1 at 6M");
+        g_hal_tx_qn = 0u; memcpy(g_hal_rx_buf, frame_b, bcn_l); g_hal_rx_len = bcn_l;
+        mc_wifi_rt_poll(24200u); /* KA probe #2 (ka_probes 1->2) at 6M */
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_6M, "D352-KA: probe #2 at 6M");
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(27300u); /* KA probe #3 (ka_probes==2) -> falls back 6M->1M! */
+        CHECK(g_hal_tx_qn >= 2u, "D352-KA: probe #3 sent Null + ARP");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-KA: probe #3 fell back 6M->1M");
+        /* Restore 6M via wifi rate auto before probe #4 & timeout so KA timeout reset is verified */
+        mc_wifi_rt_cli((const u8 *)"wifi rate auto", 14u, 27400u, cli_out, sizeof(cli_out));
+        CHECK_EQ(g_mock_tx_rate, WIFI_TX_RATE_6M, "D352-KA: wifi rate auto restored 6M");
+        g_hal_tx_qn = 0u; memcpy(g_hal_rx_buf, frame_b, bcn_l); g_hal_rx_len = bcn_l;
+        mc_wifi_rt_poll(30400u); /* probe #4 (ka_probes 3->4) */
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(33500u); /* ka_probes>=4 -> re-auth at 1M */
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_AUTH, "D352-KA: 4-probe timeout -> AUTH");
+        CHECK(g_hal_tx_qn >= 1u && g_hal_tx_q[0][0] == (u8)WLAN_SUB_AUTH, "D352-KA: sent AUTH");
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-KA: 4-probe timeout AUTH sent at 1M");
+
+        /* 2C: Sticky wifi rate 1|6|auto across reconnect/CONNECTED + stale last_status clearing/alternation */
+        u32 cl = mc_wifi_rt_cli((const u8 *)"wifi rate 1", 11u, 33600u, cli_out, sizeof(cli_out));
+        CHECK(cl > 0u && t_strfind((const char *)cli_out, cl, "OK WIFI RATE 1M") >= 0, "D352-STICKY: cli rate 1 ok");
+        frame_a[0] = (u8)WLAN_SUB_AUTH; frame_a[28] = 0u; frame_a[29] = 0u;
+        g_hal_tx_qn = 0u; memcpy(g_hal_rx_buf, frame_a, 30u); g_hal_rx_len = 30u; mc_wifi_rt_poll(33610u);
+        frame_a[0] = (u8)WLAN_SUB_ASSOC_RESP; frame_a[28] = 1u; frame_a[29] = 0xC0u;
+        g_hal_tx_qn = 0u; memcpy(g_hal_rx_buf, frame_a, 30u); g_hal_rx_len = 30u; mc_wifi_rt_poll(33620u);
+        CHECK_EQ(g_wifi_mac[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "D352-STICKY: reconnected");
+        CHECK_EQ(g_mock_tx_rate, WIFI_TX_RATE_1M, "D352-STICKY: wifi rate 1 survived CONNECTED upgrade");
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(34020u); /* DHCP DISCOVER */
+        CHECK_EQ(g_hal_tx_rates[0], WIFI_TX_RATE_1M, "D352-STICKY: DHCP sent at locked 1M");
+
+        cl = mc_wifi_rt_cli((const u8 *)"wifi rate auto", 14u, 34100u, cli_out, sizeof(cli_out));
+        CHECK(cl > 0u && t_strfind((const char *)cli_out, cl, "OK WIFI RATE AUTO") >= 0, "D352-STICKY: rate auto ok");
+        CHECK_EQ(g_mock_tx_rate, WIFI_TX_RATE_6M, "D352-STICKY: wifi rate auto restored 6M in CONNECTED");
+
+        /* Inject DEAUTH (reason=2 -> last_status=0x8002) and verify 1M/6M handshake alternation is NOT blocked */
+        u8 deauth[26];
+        memset(deauth, 0, sizeof(deauth));
+        deauth[0] = (u8)WLAN_SUB_DEAUTH;
+        memcpy(deauth + 4u, sta_mac, 6u); memcpy(deauth + 10u, bssid_mix, 6u); memcpy(deauth + 16u, bssid_mix, 6u);
+        deauth[24u] = 2u; deauth[25u] = 0u;
+        g_hal_tx_qn = 0u; memcpy(g_hal_rx_buf, deauth, sizeof(deauth)); g_hal_rx_len = sizeof(deauth);
+        mc_wifi_rt_poll(34200u);
+        CHECK_EQ(rd_le16(g_wifi_mac + 386u), 0x8002u, "D352-ST: DEAUTH latched last_status=0x8002 (rc=R2)");
+        CHECK_EQ(g_mock_tx_rate, WIFI_TX_RATE_1M, "D352-ST: DEAUTH reset rate to 1M");
+        u32 saw_6m_alt = 0u;
+        for (u32 rt = 1u; rt <= 4u; rt++) {
+            g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+            mc_wifi_rt_poll(34200u + rt * 650u);
+            if (g_hal_tx_qn >= 1u && g_hal_tx_rates[0] == WIFI_TX_RATE_6M) saw_6m_alt = 1u;
+        }
+        CHECK_EQ(saw_6m_alt, 1u, "D352-ST: prior rc=R2 (0x8002) does NOT block 1M/6M AUTH alternation");
+
+        /* Reaching DHCP_ST_BOUND clears stale last_status -> 0 */
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(38000u);
+        CHECK_EQ(rd_le16(g_wifi_mac + 386u), 0u, "D352-ST: DHCP_ST_BOUND clears stale last_status");
+        mc_wifi_rt_stop();
+        t_pass("D352 RX-Stall/KA Basic-Rate Resets + Sticky Rate CLI + last_status Unblock");
+    }
+
+    /* 3. PTK rekey encrypted M3-retry CCMP PN monotonicity (no PN=1 nonce reuse under old TK) */
+    {
+        const u8 r_sta[6] = { 0x02,0x44,0x55,0x66,0x77,0x99 };
+        const u8 r_ap[6]  = { 0x02,0xAA,0xBB,0xCC,0xDD,0x99 };
+        const u8 ssid[8]  = "RekeyPN!";
+        const u8 pwd[10]  = "Secret2026";
+        u32 tx_l = 0u, eth_l = 0u, tx2_l = 0u, eth2_l = 0u;
+
+        mc_wifi_init(sta_st, r_sta, WIFI_MODE_STA, ssid, 8u, pwd, 10u);
+        mc_wifi_init(ap_st,  r_ap,  WIFI_MODE_AP,  ssid, 8u, pwd, 10u);
+        u32 blen = mc_wifi_build_mgmt(ap_st, WLAN_SUB_BEACON, frame_a);
+        mc_wifi_handle_rx(sta_st, frame_a, blen, frame_b, &tx_l, eth_a, &eth_l);
+        mc_wifi_handle_rx(ap_st,  frame_b, tx_l, frame_a, &tx2_l, eth_b, &eth2_l);
+        mc_wifi_handle_rx(sta_st, frame_a, tx2_l, frame_b, &tx_l, eth_a, &eth_l);
+        mc_wifi_handle_rx(ap_st,  frame_b, tx_l, frame_a, &tx2_l, eth_b, &eth2_l);
+        mc_wifi_handle_rx(sta_st, frame_a, tx2_l, frame_b, &tx_l, eth_a, &eth_l);
+        tx2_l = mc_wifi_build_eapol(ap_st, 1u, frame_a);
+        mc_wifi_handle_rx(sta_st, frame_a, tx2_l, frame_b, &tx_l, eth_a, &eth_l);
+        mc_wifi_handle_rx(ap_st,  frame_b, tx_l, frame_a, &tx2_l, eth_b, &eth2_l);
+        mc_wifi_handle_rx(sta_st, frame_a, tx2_l, frame_b, &tx_l, eth_a, &eth_l);
+        mc_wifi_handle_rx(ap_st,  frame_b, tx_l, frame_a, &tx2_l, eth_b, &eth2_l);
+        CHECK_EQ(sta_st[WIFI_OFF_STATE], WIFI_ST_CONNECTED, "D352-REKEY: initial CONNECTED");
+
+        /* Advance pre-rekey STA tx_pn to 5 by sending 5 encrypted data frames */
+        u8 deth[60];
+        memset(deth, 0, sizeof(deth));
+        memcpy(deth, r_ap, 6u); memcpy(deth + 6u, r_sta, 6u);
+        deth[12u] = 0x08u; deth[13u] = 0x00u;
+        for (u32 k = 0u; k < 5u; k++) {
+            u32 dl = mc_wifi_wrap_data(sta_st, deth, sizeof(deth), frame_a, sizeof(frame_a));
+            CHECK(mc_wifi_unwrap_data(ap_st, frame_a, dl, eth_b, sizeof(eth_b)) == (i32)sizeof(deth),
+                  "D352-REKEY: pre-rekey data ok");
+        }
+        u32 pre_pn = rd_le32(sta_st + WIFI_OFF_TX_PN);
+        CHECK_EQ(pre_pn, 5u, "D352-REKEY: pre-rekey tx_pn == 5");
+
+        u8 old_ptk[48];
+        memcpy(old_ptk, sta_st + WIFI_OFF_PTK, 48u);
+        u8 new_anonce[32];
+        for (u32 i = 0u; i < 32u; i++) new_anonce[i] = (u8)(0x71u + i);
+        memcpy(ap2_st, ap_st, WIFI_STATE_SIZE);
+        /* New PTK on AP resets its RX replay counters when installed after M4 */
+        memset(ap2_st + WIFI_OFF_RX_PN, 0, 8u);
+        memset(ap2_st + 332u, 0, 48u);
+        ap2_st[WIFI_OFF_STATE] = WIFI_ST_EAPOL_M1;
+        memcpy(ap2_st + WIFI_OFF_ANONCE, new_anonce, 32u);
+
+        u8 rpl[8] = { 0,0,0,0, 0,0,0,20 };
+        u32 pt_m1 = t_build_ap_eapol_frame(r_sta, r_ap, r_ap, 2u, 0x008Au, 16u,
+                                           rpl, new_anonce, NULL, 0u, NULL, 0u, 0u, frame_a);
+        u8 ap_pn[6] = { 30u, 0, 0, 0, 0, 0 };
+        memcpy(frame_c, frame_a, 24u); frame_c[1] |= WLAN_FC1_PROTECTED;
+        u32 enc_m1 = 24u + mc_ccmp_encrypt(old_ptk + 32u, frame_c, ap_pn,
+                                           frame_a + 24u, pt_m1 - 24u, frame_c + 24u);
+        tx_l = 0u; eth_l = 0u;
+        CHECK_EQ((u32)mc_wifi_handle_rx(sta_st, frame_c, enc_m1, frame_b, &tx_l, eth_a, &eth_l), 3u,
+                 "D352-REKEY: enc M1 -> M2");
+        CHECK(mc_wifi_unwrap_data(ap_st, frame_b, tx_l, eth_b, sizeof(eth_b)) >= 14 + 99,
+              "D352-REKEY: AP decrypted M2");
+        memcpy(ap2_st + WIFI_OFF_SNONCE, eth_b + 14u + 17u, 32u);
+        mc_wifi_derive_ptk(ap2_st);
+
+        ap2_st[WIFI_OFF_FLAGS] &= (u8)~WIFI_FLG_PTK_VALID;
+        u32 pt_m3 = mc_wifi_build_eapol(ap2_st, 3u, frame_a);
+        ap2_st[WIFI_OFF_FLAGS] |= (u8)WIFI_FLG_PTK_VALID;
+        frame_a[32u + 16u] = 21u;
+        memset(frame_a + 32u + 81u, 0, 16u);
+        {
+            u8 mic20[20];
+            mc_hmac_sha1(ap2_st + WIFI_OFF_PTK, 16u, frame_a + 32u, pt_m3 - 32u, mic20);
+            memcpy(frame_a + 32u + 81u, mic20, 16u);
+        }
+        ap_pn[0] = 31u;
+        memcpy(frame_c, frame_a, 24u); frame_c[1] |= WLAN_FC1_PROTECTED;
+        u32 enc_m3 = 24u + mc_ccmp_encrypt(old_ptk + 32u, frame_c, ap_pn,
+                                           frame_a + 24u, pt_m3 - 24u, frame_c + 24u);
+        tx_l = 0u; eth_l = 0u;
+        CHECK_EQ((u32)mc_wifi_handle_rx(sta_st, frame_c, enc_m3, frame_b, &tx_l, eth_a, &eth_l), 3u,
+                 "D352-REKEY: enc M3 -> M4 #1");
+        u32 pn_m4_1 = t_ccmp_hdr_pn32(frame_b);
+        CHECK(pn_m4_1 > pre_pn, "D352-REKEY: M4 #1 PN > pre-rekey PN");
+        CHECK_EQ(rd_le32(sta_st + WIFI_OFF_TX_PN), 0u, "D352-REKEY: new-TK tx_pn reset to 0");
+        CHECK(mc_wifi_unwrap_data(ap_st, frame_b, tx_l, eth_b, sizeof(eth_b)) >= 14 + 99,
+              "D352-REKEY: AP decrypted M4 #1 under old TK");
+
+        /* Simulate AP missing M4 #1 and retransmitting encrypted M3 (higher AP CCMP PN, same EAPOL replay cnt) */
+        ap_pn[0] = 32u;
+        u32 enc_m3_rtx = 24u + mc_ccmp_encrypt(old_ptk + 32u, frame_c, ap_pn,
+                                               frame_a + 24u, pt_m3 - 24u, frame_c + 24u);
+        tx_l = 0u; eth_l = 0u;
+        CHECK_EQ((u32)mc_wifi_handle_rx(sta_st, frame_c, enc_m3_rtx, frame_b, &tx_l, eth_a, &eth_l), 3u,
+                 "D352-REKEY: enc M3 retry -> M4 #2");
+        u32 pn_m4_2 = t_ccmp_hdr_pn32(frame_b);
+        CHECK_EQ(pn_m4_2, pn_m4_1 + 1u, "D352-REKEY: retry M4 #2 PN strictly monotonic (NO PN=1 nonce reuse!)");
+        CHECK_EQ(rd_le32(sta_st + WIFI_OFF_TX_PN), 0u, "D352-REKEY: new-TK tx_pn still untouched (0)");
+        CHECK(mc_wifi_unwrap_data(ap_st, frame_b, tx_l, eth_b, sizeof(eth_b)) >= 14 + 99,
+              "D352-REKEY: AP accepted retry M4 #2 without CCMP replay drop");
+        /* First new-TK data frame starts cleanly at PN=1 and decrypts on ap2 */
+        u32 new_dl = mc_wifi_wrap_data(sta_st, deth, sizeof(deth), frame_a, sizeof(frame_a));
+        CHECK_EQ(t_ccmp_hdr_pn32(frame_a), 1u, "D352-REKEY: first new-TK data frame uses PN=1");
+        CHECK(mc_wifi_unwrap_data(ap2_st, frame_a, new_dl, eth_b, sizeof(eth_b)) == (i32)sizeof(deth),
+              "D352-REKEY: ap2 decrypted first new-TK frame");
+        t_pass("D352 PTK Rekey Encrypted M3-Retry CCMP PN Monotonicity");
+    }
+
+    /* 4. Honest get_mqtt_info + DHCP expiry / DHCP NAK / mc_wifi_rt_stop fwstore teardown & server preservation */
+    {
+        TestFwQuery q;
+        TestFwOffer off;
+        TestFwFetchJob job;
+        memset(&q, 0, sizeof(q));
+        q.board = 9u; q.role = 1u; q.channel = 0u; q.counter = 1u;
+        q.base_len = 100000u; q.max_file = 8192u;
+
+        /* 4A: DHCP lease expiry -> ip=0, mqtt_info[0]=0, fwstore_sync(0), custom fw.server preserved */
+        mc_fwstore_init(&g_esp_flash_ops, 0u, 8192u, 1u);
+        mc_fwstore_sync(1u, "ota.custom.test", 100u);
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"ExpAP", 5u, (const u8 *)"", 0u), 0u, "D352-EXP: start");
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, bssid_mix, 6u);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000200u);
+        wr_le32(g_wifi_net + 616u, 60u);   /* dhcp_lease_sec = 60s */
+        wr_le32(g_wifi_net + 620u, 1000u); /* dhcp_bound_ms  = 1000 */
+        u32 minfo[5];
+        mc_wifi_rt_get_mqtt_info(minfo);
+        CHECK_EQ(minfo[0], 1u, "D352-EXP: mqtt_info wifi==1 when st=6 ip!=0");
+
+        g_hal_rx_len = 0u; g_hal_tx_qn = 0u;
+        mc_wifi_rt_poll(62000u); /* age 61000ms >= 60000ms -> lease expiry */
+        CHECK_EQ(mc_wifi_rt_get_ip(), 0u, "D352-EXP: lease expiry clears ip -> 0");
+        mc_wifi_rt_get_mqtt_info(minfo);
+        CHECK_EQ(minfo[0], 0u, "D352-EXP: mqtt_info wifi==0 after lease expiry (st=6, ip=0)");
+        CHECK_EQ(mc_fwstore_is_online(), 0u, "D352-EXP: lease expiry called mc_fwstore_sync(0)");
+        mc_fwstore_sync(1u, NULL, 200u);
+        mc_fwstore_offer(&q, 200u, &off);
+        CHECK_EQ(off.status, 1u, "D352-EXP: fwstore queues job after re-sync");
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 1u, "D352-EXP: took job");
+        CHECK(memcmp(job.server, "ota.custom.test", 16u) == 0, "D352-EXP: custom fw.server preserved across ip loss");
+        mc_fwstore_init(&g_esp_flash_ops, 0u, 8192u, 1u);
+
+        /* 4B: DHCP NAK during T1 renew -> ip=0, mqtt_info[0]=0, fwstore_sync(0) */
+        mc_fwstore_sync(1u, "ota.custom.test", 300u);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        g_wifi_net[624u] = 1u; /* dhcp_renewing = 1 (T1 renew in flight) */
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + 616u, 3600u);
+        wr_le32(g_wifi_net + 620u, 62000u);
+        u32 xid = rd_le32(g_wifi_net + NET_OFF_DHCP_XID);
+        mc_wifi_init(ap_st, bssid_mix, WIFI_MODE_AP, (const u8 *)"ExpAP", 5u, (const u8 *)"", 0u);
+        ap_st[WIFI_OFF_FLAGS] = 0u;
+        memcpy(ap_st + WIFI_OFF_PEER_MAC, sta_mac, 6u);
+        mc_net_init(ap_net, bssid_mix, 1u);
+        u8 nak[260];
+        memset(nak, 0, sizeof(nak));
+        nak[0] = 2u; nak[1] = 1u; nak[2] = 6u;
+        wr_le32(nak + 4u, xid);
+        memcpy(nak + 28u, sta_mac, 6u);
+        nak[236] = 0x63u; nak[237] = 0x82u; nak[238] = 0x53u; nak[239] = 0x63u;
+        nak[240] = 53u; nak[241] = 1u; nak[242] = 6u /* DHCP_MSG_NAK */; nak[243] = 255u;
+        u32 el = mc_net_build_udp(ap_net, sta_mac, 0xFFFFFFFFu, UDP_PORT_DHCP_SRV, UDP_PORT_DHCP_CLI,
+                                  nak, sizeof(nak), eth_a);
+        g_hal_rx_len = mc_wifi_wrap_data(ap_st, eth_a, el, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        mc_wifi_rt_poll(62100u);
+        CHECK_EQ(mc_wifi_rt_get_ip(), 0u, "D352-NAK: DHCP NAK clears ip -> 0");
+        mc_wifi_rt_get_mqtt_info(minfo);
+        CHECK_EQ(minfo[0], 0u, "D352-NAK: mqtt_info wifi==0 after DHCP NAK");
+        CHECK_EQ(mc_fwstore_is_online(), 0u, "D352-NAK: DHCP NAK called mc_fwstore_sync(0)");
+
+        /* 4C: mc_wifi_rt_stop() drains untaken pending_ready job (no fetching deadlock!) & preserves fw.server */
+        mc_fwstore_sync(1u, NULL, 400u);
+        mc_fwstore_offer(&q, 400u, &off);
+        CHECK_EQ(off.status, 1u, "D352-STOPA: queued pending job");
+        mc_wifi_rt_stop();
+        CHECK_EQ(mc_fwstore_is_online(), 0u, "D352-STOPA: stop called mc_fwstore_sync(0)");
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 0u, "D352-STOPA: untaken pending job drained on stop");
+        mc_fwstore_sync(1u, NULL, 405u);
+        mc_fwstore_offer(&q, 405u, &off);
+        CHECK_EQ(off.status, 1u, "D352-STOPA: no fetching deadlock after stop");
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 1u, "D352-STOPA: new job taken cleanly");
+        CHECK(memcmp(job.server, "ota.custom.test", 16u) == 0, "D352-STOPA: custom fw.server preserved");
+
+        /* 4D: mc_wifi_rt_stop() during active FWF_CONNECT clears fetching AND emits zero TCP FIN TX */
+        mc_fwstore_init(&g_esp_flash_ops, 0u, 8192u, 1u);
+        mc_fwstore_sync(1u, "192.168.4.1", 500u);
+        mc_fwstore_offer(&q, 500u, &off);
+        CHECK_EQ((u32)mc_wifi_rt_start_sta((const u8 *)"StopFwf", 7u, (const u8 *)"", 0u), 0u, "D352-STOPB: start");
+        g_wifi_mac[WIFI_OFF_STATE] = WIFI_ST_CONNECTED;
+        g_wifi_mac[WIFI_OFF_FLAGS] = 0u;
+        memcpy(g_wifi_mac + WIFI_OFF_BSSID, bssid_mix, 6u);
+        g_wifi_net[NET_OFF_DHCP_STATE] = DHCP_ST_BOUND;
+        wr_le32(g_wifi_net + NET_OFF_IP, 0x0204A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_MASK, 0x00FFFFFFu);
+        wr_le32(g_wifi_net + NET_OFF_GW, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_DNS_RESULT, 0x0104A8C0u);
+        wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000500u);
+        mc_net_arp_update(g_wifi_net, 0x0104A8C0u, bssid_mix);
+        g_hal_tx_qn = 0u; g_hal_rx_len = 0u;
+        mc_wifi_rt_poll(1000u); /* takes pending fetch -> FWF_CONNECT (sends SYN) */
+        CHECK_EQ(mc_wifi_rt_fwfetch_progress(0, 0), 1u, "D352-STOPB: fwfetch active in FWF_CONNECT");
+        g_hal_tx_qn = 0u;
+        mc_wifi_rt_stop();
+        CHECK_EQ(g_hal_tx_qn, 0u, "D352-STOPB: mc_wifi_rt_stop skipped live TCP FIN TX");
+        CHECK_EQ(mc_fwstore_is_online(), 0u, "D352-STOPB: fwstore offline after stop");
+        mc_fwstore_sync(1u, NULL, 510u);
+        mc_fwstore_offer(&q, 510u, &off);
+        CHECK_EQ(off.status, 1u, "D352-STOPB: no fetching deadlock after active-fetch stop");
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 1u, "D352-STOPB: new fetch job scheduled cleanly");
+
+        g_rptr_mqtt_brokers = 0x08u;
+        g_mock_rssi         = -50;
+        g_mock_tx_rate      = 0u;
+        t_pass("D352 Honest mqtt_info + DHCP Expiry/NAK/Stop fwstore Teardown");
+    }
+}
+
 int test_main(void) {
     t_puts("=== MeshCore Pure-ASM Lightweight Wi-Fi Stack Tests ===\n");
     test_wpa2_crypto();
@@ -4649,6 +5196,7 @@ int test_main(void) {
     test_wifi_liveness_regressions();
     test_wifi_realworld_compat();
     test_wifi_fixer_regressions();
+    test_wifi_d352_regressions();
     t_puts("=== ALL WI-FI TESTS COMPLETE ===\n");
     return 0;
 }

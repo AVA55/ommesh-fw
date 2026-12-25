@@ -20,6 +20,7 @@ static u8                  g_wmac_rekey_ptk[48];
 static const WifiMacState *g_wmac_prev_tk_owner;
 static u8                  g_wmac_prev_tk_valid;
 static u8                  g_wmac_prev_tk[16];
+static u8                  g_wmac_prev_tx_pn[8];
 static u8                  g_wmac_prev_rx_pn_tid[8][6];
 static const WifiMacState *g_wmac_gtk_owner;
 static u8                  g_wmac_gtk_cnt_set;
@@ -118,6 +119,7 @@ void mc_wifi_init(WifiMacState *st, const u8 *mac6, u32 mode,
         g_wmac_prev_tk_owner = 0;
         g_wmac_prev_tk_valid = 0u;
         memset(g_wmac_prev_tk, 0, sizeof(g_wmac_prev_tk));
+        memset(g_wmac_prev_tx_pn, 0, sizeof(g_wmac_prev_tx_pn));
     }
     if (g_wmac_gtk_owner == st) {
         g_wmac_gtk_owner   = 0;
@@ -213,6 +215,7 @@ void mc_wifi_reset_sta_keys(WifiMacState *st) {
         g_wmac_prev_tk_owner = 0;
         g_wmac_prev_tk_valid = 0u;
         memset(g_wmac_prev_tk, 0, sizeof(g_wmac_prev_tk));
+        memset(g_wmac_prev_tx_pn, 0, sizeof(g_wmac_prev_tx_pn));
     }
     if (g_wmac_gtk_owner == st) {
         g_wmac_gtk_owner   = 0;
@@ -629,6 +632,7 @@ i32 mc_wifi_unwrap_data(WifiMacState *st, const u8 *frame, u32 len, u8 *out_eth,
                     /* First frame decrypted with new PTK retires the old TK grace slot */
                     g_wmac_prev_tk_valid = 0u;
                     memset(g_wmac_prev_tk, 0, sizeof(g_wmac_prev_tk));
+                    memset(g_wmac_prev_tx_pn, 0, sizeof(g_wmac_prev_tx_pn));
                 }
             }
             if (d < 0 && g_wmac_prev_tk_valid != 0u && g_wmac_prev_tk_owner == st &&
@@ -1278,6 +1282,7 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
          * until the first new-TK frame arrives, then install new PTK & reset PNs in-place. */
         *tx_len_out = mc_wifi_build_eapol(st, 4u, tx_out);
         memcpy(g_wmac_prev_tk, st->ptk + 32u, 16u);
+        memcpy(g_wmac_prev_tx_pn, st->tx_pn, sizeof(g_wmac_prev_tx_pn));
         memcpy(g_wmac_prev_rx_pn_tid, st->rx_pn_tid, sizeof(g_wmac_prev_rx_pn_tid));
         g_wmac_prev_tk_owner = st;
         g_wmac_prev_tk_valid = 1u;
@@ -1299,10 +1304,15 @@ i32 mc_wifi_handle_rx(WifiMacState *st, const u8 *frame, u32 len,
         if (frame[1] & (u8)WLAN_FC1_PROTECTED) {
             if (g_wmac_prev_tk_valid != 0u && g_wmac_prev_tk_owner == st) {
                 u8 saved_new_tk[16];
+                u8 saved_new_pn[8];
                 memcpy(saved_new_tk, st->ptk + 32u, 16u);
+                memcpy(saved_new_pn, st->tx_pn, sizeof(saved_new_pn));
                 memcpy(st->ptk + 32u, g_wmac_prev_tk, 16u);
+                memcpy(st->tx_pn, g_wmac_prev_tx_pn, sizeof(st->tx_pn));
                 *tx_len_out = mc_wifi_build_eapol(st, 4u, tx_out);
+                memcpy(g_wmac_prev_tx_pn, st->tx_pn, sizeof(g_wmac_prev_tx_pn));
                 memcpy(st->ptk + 32u, saved_new_tk, 16u);
+                memcpy(st->tx_pn, saved_new_pn, sizeof(st->tx_pn));
                 memset(saved_new_tk, 0, sizeof(saved_new_tk));
             } else {
                 *tx_len_out = mc_wifi_build_eapol(st, 4u, tx_out);

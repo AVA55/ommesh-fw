@@ -353,6 +353,7 @@ hal_wifi_set_channel:
     beqz    t3, .Lc6c_rxoff
     addi    t2, t2, -1
     bnez    t2, .Lc6c_wtx
+    call    _c6_txq0_abort                  /* TXQ0 timed out still busy -> disarm before quiesce */
 .Lc6c_rxoff:
     call    _c6_mac_quiesce
     li      t0, C6_WMAC_BASE
@@ -1746,10 +1747,10 @@ hal_wifi_wmac_init:
 hal_wifi_poll_rx:
     la      t0, g_c6_wifi_up
     lw      t0, 0(t0)
-    beqz    t0, .Lc6r_none
+    beqz    t0, .Lc6r_ret0
 
     la      t0, g_c6_rx_idx
-    lw      t1, 0(t0)                       /* idx 0..7 */
+    lw      t1, 0(t0)                       /* idx 0..C6_RX_DESC_CNT-1 */
     li      a5, C6_RX_DESC_CNT
 .Lc6r_scan:
     li      t2, 12
@@ -1774,22 +1775,15 @@ hal_wifi_poll_rx:
     addi    a5, a5, -1
     bnez    a5, .Lc6r_scan
 
-    /* Check if WMAC RX DMA stalled (WDEVRX_BUF_FULLCNT delta OR RX_NEXT == 0) -> recover ring! */
-    li      t2, 0x600A4360
-    lw      t3, 0(t2)
-    la      t4, g_c6_last_bfl
-    lw      t5, 0(t4)
-    bne     t3, t5, .Lc6r_bfl_upd
+    /* Recover circular RX DMA ring ONLY if HW RX_NEXT == 0 and RX_ENABLE (bit 31) is set
+     * (never wipe queued frames on WDEVRX_BUF_FULLCNT!). */
     li      t2, C6_WMAC_BASE
     lw      t3, C6_WMAC_RX_NEXT(t2)
     bnez    t3, .Lc6r_none
-    j       .Lc6r_rec_ring
-.Lc6r_bfl_upd:
-    sw      t3, 0(t4)
 .Lc6r_rec_ring:
-    /* Pause RX_ENABLE before rewriting descriptors & RX_BASE, then reload & wait bit 0 clear */
-    li      t2, C6_WMAC_BASE
     lw      t3, C6_WMAC_RX_CTRL(t2)
+    bgez    t3, .Lc6r_none                  /* bit 31 == 0 -> RX disabled/quiesced */
+    /* Pause RX_ENABLE before rewriting descriptors & RX_BASE, then RMW reload & wait bit 0 clear */
     li      t4, 0x7FFFFFFF
     and     t3, t3, t4
     sw      t3, C6_WMAC_RX_CTRL(t2)
@@ -1807,8 +1801,11 @@ hal_wifi_poll_rx:
     li      t2, C6_WMAC_BASE
     la      t3, g_c6_rx_desc
     sw      t3, C6_WMAC_RX_BASE(t2)
-    li      t3, 0x80000001
+    lw      t3, C6_WMAC_RX_CTRL(t2)
+    li      t4, 0x80000001
+    or      t3, t3, t4
     sw      t3, C6_WMAC_RX_CTRL(t2)
+    fence   iorw, iorw
     li      t4, 4096
 .Lc6r_rec_wt:
     lw      t3, C6_WMAC_RX_CTRL(t2)
@@ -1827,10 +1824,30 @@ hal_wifi_poll_rx:
     or      t5, t5, t4
     li      t4, 16
     bltu    t5, t4, .Lc6r_recycle
+    addi    t5, t5, -4                      /* strip 4-byte FCS */
+    /* When STA has a locked BSSID0, drop foreign non-Action management frames BEFORE
+     * updating g_c6_last_rssi so neighbor beacons/probes never corrupt RSSI or burn budget! */
+    la      a2, g_c6_bssid_set
+    lw      a2, 0(a2)
+    beqz    a2, .Lc6r_keep
+    li      t4, 22
+    bltu    t5, t4, .Lc6r_keep
+    lbu     a2, 92(t6)                      /* frame[0] (802.11 MPDU starts at t6 + 92) */
+    andi    t4, a2, 0x0C                    /* type: 0 = MGMT */
+    bnez    t4, .Lc6r_keep
+    li      t4, 0xD0
+    beq     a2, t4, .Lc6r_keep              /* keep Action frames (ESP-NOW) */
+    la      a2, g_c6_bssid
+    lbu     a3, (92 + 16)(t6); lbu a4, 0(a2); bne a3, a4, .Lc6r_recycle
+    lbu     a3, (92 + 17)(t6); lbu a4, 1(a2); bne a3, a4, .Lc6r_recycle
+    lbu     a3, (92 + 18)(t6); lbu a4, 2(a2); bne a3, a4, .Lc6r_recycle
+    lbu     a3, (92 + 19)(t6); lbu a4, 3(a2); bne a3, a4, .Lc6r_recycle
+    lbu     a3, (92 + 20)(t6); lbu a4, 4(a2); bne a3, a4, .Lc6r_recycle
+    lbu     a3, (92 + 21)(t6); lbu a4, 5(a2); bne a3, a4, .Lc6r_recycle
+.Lc6r_keep:
     lb      t4, 0(t6)                       /* rx_buf[0] = signed i8 RSSI (dBm) */
     la      a2, g_c6_last_rssi
     sw      t4, 0(a2)
-    addi    t5, t5, -4                      /* strip 4-byte FCS */
     bleu    t5, a1, .Lc6r_cl
     mv      t5, a1
 .Lc6r_cl:
@@ -1863,11 +1880,14 @@ hal_wifi_poll_rx:
     addi    t1, t1, 1
     andi    t1, t1, (C6_RX_DESC_CNT - 1)
     sw      t1, 0(t0)
+    addi    a5, a5, -1
+    bnez    a5, .Lc6r_scan
 .Lc6r_none:
     /* Clear WMAC watchdog bit (0x800) if latched while RX ring is idle */
     li      t2, (C6_WMAC_BASE + C6_WMAC_INT_CLR)
     li      t3, 0x00000800
     sw      t3, 0(t2)
+.Lc6r_ret0:
     li      a0, 0
     ret
     .size hal_wifi_poll_rx, .-hal_wifi_poll_rx
@@ -1884,12 +1904,14 @@ hal_wifi_tx_raw:
     la      t0, g_c6_wifi_up
     lw      t0, 0(t0)
     beqz    t0, .Lc6t_err
+    li      t0, 5
+    bltu    a1, t0, .Lc6t_err               /* DUR and addr1[0] are read below */
     li      t0, 1556
     bgtu    a1, t0, .Lc6t_err
 
     /* Wait (~25 ms, matching S3's 600k loop) for previous TXQ0 frame so a 1 Mbps
      * DSSS frame with 1-4 hardware retries finishes without dropping the next packet.
-     * On persistent TXQ0/BB stall (3 consecutive busy timeouts), disarm TXQ0 and run a
+     * On persistent TXQ0/BB stall (2 consecutive busy timeouts), disarm TXQ0 and run a
      * full PHY/channel/WMAC recovery instead of calling bare FE_TXRX_RESET. */
     li      t5, (C6_WMAC_BASE + C6_WMAC_TXQ0_PLCP0)
     li      t4, 0xC0000000
@@ -1904,7 +1926,7 @@ hal_wifi_tx_raw:
     lw      t1, 0(t0)
     addi    t1, t1, 1
     sw      t1, 0(t0)
-    li      t2, 3
+    li      t2, 2
     bltu    t1, t2, .Lc6t_err
     sw      zero, 0(t0)
     /* Persistent TXQ0/BB freeze recovery via shared hal_wifi_recover */
@@ -1968,10 +1990,11 @@ hal_wifi_tx_raw:
     li      t6, (C6_WMAC_BASE + C6_WMAC_TXQ0_HTSIG)
     sw      zero, 0(t6)
     li      t6, (C6_WMAC_BASE + C6_WMAC_TXQ0_PLCP1)
-    li      t3, 0x0FFF; and t3, t5, t3
-    la      t4, g_c6_tx_rate; lw t4, 0(t4); andi t4, t4, 0x1F; slli t4, t4, 12
-    or      t3, t3, t4
-    sw      t3, 0(t6)                               /* legacy 1M DSSS / 6M OFDM, mpdu_len = len+4 */
+    /* C6 TXQ0_PLCP1 has a 14-bit length field; S3-copied (rate << 12) caused
+     * TXQ0_ERR_STAT=0x40A3 on live PKIO2. Keep 1M DSSS until C6 OFDM encoding
+     * is verified on local C6 hardware. */
+    li      t3, 0x3FFF; and t3, t5, t3
+    sw      t3, 0(t6)                               /* legacy 1M DSSS, mpdu_len = len+4 */
     li      t6, (C6_WMAC_BASE + C6_WMAC_TXQ0_PTI)
     li      t3, 0x00888880; sw t3, 0(t6)
     /* DUR from frame[2..3] (default 0x013A if 0) */
@@ -2185,6 +2208,17 @@ hal_wifi_deinit:
 hal_wifi_diag:
     /* a0 = u32 out[6]: [0]=TXQ0_PLCP0, [1]=TXQ0_ERR_STAT, [2]=TX_COMPLETE,
      * [3]=RX_BUF_FULLCNT, [4]=RX_NEXT, [5]=RX_LAST */
+    la      t0, g_c6_wifi_up
+    lw      t0, 0(t0)
+    bnez    t0, .Lc6dg_read
+    sw      zero, 0(a0)
+    sw      zero, 4(a0)
+    sw      zero, 8(a0)
+    sw      zero, 12(a0)
+    sw      zero, 16(a0)
+    sw      zero, 20(a0)
+    ret
+.Lc6dg_read:
     li      t0, 0x600A4D6C
     lw      t1, 0(t0)
     sw      t1, 0(a0)
@@ -2205,14 +2239,23 @@ hal_wifi_diag:
     ret
     .size hal_wifi_diag, .-hal_wifi_diag
 
+    .section .text.hal_wifi_supports_ofdm_tx, "ax", @progbits
+    .globl hal_wifi_supports_ofdm_tx
+    .type hal_wifi_supports_ofdm_tx, @function
+hal_wifi_supports_ofdm_tx:
+    /* C6 OFDM TXQ0_PLCP1 encoding awaits local C6 hardware verification
+     * (live PKIO2 showed TXQ0_ERR_STAT=0x40A3 with S3-style <<12 rate shift). */
+    li      a0, 0
+    ret
+    .size hal_wifi_supports_ofdm_tx, .-hal_wifi_supports_ofdm_tx
+
     .section .text.hal_wifi_set_tx_rate, "ax", @progbits
     .globl hal_wifi_set_tx_rate
     .type hal_wifi_set_tx_rate, @function
 hal_wifi_set_tx_rate:
-    /* a0 = wifi_phy_rate_t (0x00=1M_L, 0x0B=6M OFDM) */
-    andi    a0, a0, 0x1F
+    /* Clamp to 1M DSSS until C6 OFDM TXQ0_PLCP1 encoding is verified on HW */
     la      t0, g_c6_tx_rate
-    sw      a0, 0(t0)
+    sw      zero, 0(t0)
     ret
     .size hal_wifi_set_tx_rate, .-hal_wifi_set_tx_rate
 

@@ -453,8 +453,8 @@ u32 mc_cli_wifi_mqtt_cmd(NodeState *node, u32 is_comp,
         if (get_info) {
             get_info(info);
         } else {
-            u32 (*get_st)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_state);
-            info[0] = (get_st && get_st() == 6u /* WIFI_ST_CONNECTED */) ? 1u : 0u;
+            u32 (*get_ip)(void) = (u32 (*)(void))mc_weak_ptr((void *)mc_wifi_rt_get_ip);
+            info[0] = (get_ip && get_ip() != 0u) ? 1u : 0u;
         }
         u32 mct_st = get_bst ? get_bst(0u) : 0u;
         u32 om_st  = get_bst ? get_bst(1u) : info[2];

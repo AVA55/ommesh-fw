@@ -3,6 +3,12 @@
  * Links real arch/<isa>/crypto + ota/{inflate,release,inplace,ota}.S
  * ============================================================================ */
 #include "test_harness.h"
+#include "mc_core.h"
+
+CliPrefs g_cli_prefs;
+u8  g_rptr_ota_owners[128];
+u8  g_rptr_wifi_ssid[36];
+u32 g_rptr_wifi_en;
 
 /* Crypto & OTA assembly prototypes */
 extern void mc_sha256(const u8 *data, u32 len, u8 *out32);
@@ -35,11 +41,17 @@ extern i32  mc_inplace_reverse_plan(const u8 *old_img, u32 old_len, const u8 *ne
                                     u32 shift, u8 *rev_buf, u32 rev_cap);
 extern u32  mc_inplace_install_step(u8 *flash_sim, u32 flash_size, u32 app_off, u32 plan_off, u32 req_off);
 extern void mc_ota_init(void *s, const void *vt, void *ctx);
+extern void mc_ota_set_policy(void *s, const void *pol, u8 board, u8 role, u32 counter);
 extern u32  mc_ota_handle_req(void *s, u8 req_type, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
 extern u32  mc_ota_slot_bootable(void);
 extern u32  mc_fwstate_boot_trial(void *st);
 extern void mc_fwstate_confirm(void *st);
 extern u32  mc_fwpull_next_backoff_ms(u32 retry_idx, u32 rtt_ms);
+extern void mc_fwpull_init(u32 now_ms, u8 is_repeater);
+extern u32  mc_fwpull_trigger(void *node, void *ota_sess, u32 now_ms, u32 install_after);
+extern u32  mc_fwpull_poll(void *node, void *ota_sess, u32 now_ms, void *out_tx_pkt);
+extern u32  mc_fwpull_rx_response(void *node, void *ota_sess, const void *pkt, u32 now_ms);
+extern u32  mc_fwpull_format_status(u8 *out, u32 cap);
 
 typedef struct {
     i32  (*read)(void *ctx, u32 addr, u8 *buf, u32 len);
@@ -66,10 +78,13 @@ extern u32  mc_fwshare_encode_query(const TestFwQuery *q, u8 *out31);
 extern i32  mc_fwshare_delta_header_size(const u8 *head, u32 len);
 extern void mc_fwstore_init(const void *flash_ops, u32 region_base, u32 slot_size, u32 num_slots);
 extern void mc_fwstore_sync(u32 online, const char *server, u32 now_sec);
+extern void mc_fwstore_refresh(const TestFwQuery *q, u32 now_sec);
 extern u32  mc_fwstore_take_pending_fetch(TestFwFetchJob *out);
 extern u32  mc_fwstore_complete_fetch(const TestFwFetchJob *job, u32 file_len, u32 now_sec);
+extern void mc_fwstore_record_miss(const TestFwFetchJob *job, u32 now_sec);
 extern void mc_fwstore_record_fail(const TestFwFetchJob *job, u32 now_sec, const char *err);
 extern u32  mc_fwstore_in_fail_cooldown(u32 now_sec);
+extern const char *mc_fwstore_last_error(void);
 extern void mc_fwstore_clear_cache(void);
 extern u32  mc_fwshare_answer(u8 kind, const u8 *data, u32 data_len, u32 now_sec,
                               u8 *reply_out, u32 reply_cap);
@@ -266,6 +281,17 @@ typedef struct {
     u32 load_addr;
     const char *fw_ver;
 } OtaVtable;
+
+static ALIGN4 u8 g_fwp_running[128];
+static u32 mt_fwp_rcap(void *c) { (void)c; return sizeof(g_fwp_running); }
+static u32 mt_fwp_rread(void *c, u32 off, u8 *b, u32 len) {
+    (void)c; if (off + len > sizeof(g_fwp_running)) return 0u;
+    memcpy(b, g_fwp_running + off, len); return 1u;
+}
+static const OtaVtable g_fwp_vt = {
+    mt_cap, mt_erase, mt_write, mt_read, mt_activate, mt_fwp_rcap, mt_fwp_rread,
+    0u, 0x0009u, 0u, 0
+};
 
 static const OtaVtable g_vt = {
     mt_cap, mt_erase, mt_write, mt_read, mt_activate, mt_rcap, mt_rread,
@@ -751,9 +777,176 @@ int test_main(void) {
         mc_fwstore_clear_cache();
         CHECK_EQ(mc_fwstore_in_fail_cooldown(2500u), 0u, "fws_clear_cache_resets_cooldown");
 
+        /* D352: mc_fwstore_sync(0 -> 1) clears cooldown & last_err; 1 -> 1 keeps cooldown */
+        mc_fwstore_sync(1u, "nw.ommesh.ru", 3000u);
+        mc_fwstore_record_fail(&job, 3000u, "timeout");
+        CHECK_EQ(mc_fwstore_in_fail_cooldown(3010u), 1u, "fws_sync_cd_active");
+        CHECK(mc_fwstore_last_error()[0] != '\0', "fws_sync_last_err_set");
+        mc_fwstore_sync(1u, NULL, 3011u);
+        CHECK_EQ(mc_fwstore_in_fail_cooldown(3011u), 1u, "fws_sync_1to1_keeps_cd");
+        mc_fwstore_sync(0u, NULL, 3012u);
+        mc_fwstore_sync(1u, NULL, 3013u);
+        CHECK_EQ(mc_fwstore_in_fail_cooldown(3013u), 0u, "fws_sync_0to1_clears_cd");
+        CHECK_EQ((u32)mc_fwstore_last_error()[0], 0u, "fws_sync_0to1_clears_last_err");
+
+        /* D352: Offline mc_fwstore_refresh() does NOT consume the 300s rate-limit slot */
+        mc_fwstore_clear_cache();
+        qin.counter = 300u; qin.fresh = 0u;
+        job.query = qin;
+        mc_fwstore_record_miss(&job, 4000u);
+        mc_fwstore_sync(0u, "nw.ommesh.ru", 4010u);
+        mc_fwstore_refresh(&qin, 4010u); /* offline: must be a no-op */
+        mc_fwstore_sync(1u, "nw.ommesh.ru", 4020u);
+        mc_fwshare_encode_query(&qin, qwire);
+        rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 4020u, rsp, sizeof(rsp));
+        CHECK(rl >= 1u && rsp[0] == 2u /* NONE */, "fws_off_refresh_kept_miss");
+        qin.fresh = 1u;
+        mc_fwshare_encode_query(&qin, qwire);
+        rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 4025u, rsp, sizeof(rsp));
+        CHECK(rl >= 3u && rsp[0] == 1u /* FETCHING */, "fws_online_refresh_not_blocked_by_offline_call");
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 1u, "fws_online_refresh_queued_job");
+        /* Second refresh within 300s IS rate-limited; after 300s succeeds again */
+        mc_fwstore_record_miss(&job, 4030u);
+        rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 4040u, rsp, sizeof(rsp));
+        CHECK(rl >= 1u && rsp[0] == 2u /* NONE */, "fws_refresh_300s_ratelimit_enforced");
+        rl = mc_fwshare_answer(0x1Cu, qwire, 31u, 4330u, rsp, sizeof(rsp));
+        CHECK(rl >= 3u && rsp[0] == 1u /* FETCHING */, "fws_refresh_works_after_300s");
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&job), 1u, "fws_refresh_after_300s_job");
+
+        /* D352: fws_is_transient_err covers "slow", "ovf", and "http 502" (45s, not 600s) */
+        {
+            static const char *const k_tr[3] = { "slow", "ovf", "http 502" };
+            for (u32 ti = 0u; ti < 3u; ti++) {
+                u32 t0 = 5000u + ti * 1000u;
+                mc_fwstore_record_fail(&job, t0, k_tr[ti]);
+                CHECK_EQ(mc_fwstore_in_fail_cooldown(t0 + 30u), 1u, "fws_tr_active_30s");
+                CHECK_EQ(mc_fwstore_in_fail_cooldown(t0 + 46u), 0u, "fws_tr_expired_46s");
+            }
+            mc_fwstore_record_fail(&job, 9000u, "http 400");
+            CHECK_EQ(mc_fwstore_in_fail_cooldown(9500u), 1u, "fws_http400_perm_cooldown");
+            mc_fwstore_clear_cache();
+        }
+
         /* Verify hal_wdt_feed was exercised during OTA staging/verification above */
         CHECK(g_wdt_feeds > 0u, "ota_fed_wdt");
         t_pass("fwshare_codecs_and_flash_store");
+    }
+
+    /* 9. D352: fwpull 0->1 wake from FWP_STEP_SLEEP (including rising edge during FWP_STEP_QUERY)
+     *    and pinned fw_source_len > 0 guard against spurious wake */
+    {
+        static NodeState fwp_node;
+        static Packet fwp_tx, fwp_rx;
+        static RelPolicy fwp_pol;
+        TestFwFetchJob wjob;
+
+        memset(g_fwp_running, 0, sizeof(g_fwp_running));
+        g_fwp_running[0] = 0xE9u; g_fwp_running[1] = 1u;
+        g_fwp_running[12] = 0x09u; g_fwp_running[13] = 0x00u;
+        g_fwp_running[23] = 1u;
+        wr_le32(g_fwp_running + 28u, 48u);
+        for (u32 i = 0u; i < 48u; i++) g_fwp_running[32u + i] = (u8)(0x20u + i);
+        mc_sha256(g_fwp_running, 96u, g_fwp_running + 96u);
+
+        memset(&fwp_node, 0, sizeof(fwp_node));
+        memcpy(fwp_node.prv_key, prvA, 64u);
+        memcpy(fwp_node.pub_key, pubA, 32u);
+        fwp_node.role     = MC_ADV_TYPE_REPEATER;
+        fwp_node.board_id = 10u;
+        fwp_node.neighbor_count = 1u;
+        memcpy(fwp_node.neighbors[0].pub_key, pubB, 32u);
+        fwp_node.neighbors[0].hops  = 0u;
+        fwp_node.neighbors[0].flags = MC_ADV_TYPE_REPEATER;
+        fwp_node.neighbors[0].snr   = 40;
+
+        memset(&g_cli_prefs, 0, sizeof(g_cli_prefs));
+        g_cli_prefs.fw_mode     = 2u; /* auto:install */
+        g_cli_prefs.fw_root_cnt = 1u;
+        g_rptr_wifi_en          = 0u;
+        g_rptr_wifi_ssid[0]     = 0u;
+
+        memset(g_ota_sess, 0, sizeof(g_ota_sess));
+        mc_ota_init(g_ota_sess, &g_fwp_vt, 0);
+        fwp_pol.roots = fpA; fwp_pol.roots_count = 1u;
+        fwp_pol.owners = 0;  fwp_pol.owners_count = 0u;
+        fwp_pol.board = 10u; fwp_pol.role = 1u; fwp_pol._pad = 0u; fwp_pol.min_counter = 300u;
+        mc_ota_set_policy(g_ota_sess, &fwp_pol, 10u, 1u, 300u);
+
+        /* 9A: Wi-Fi comes online DURING FWP_STEP_QUERY -> must still wake upon entering FWP_STEP_SLEEP */
+        memset(g_fwcache_ram, 0xFF, sizeof(g_fwcache_ram));
+        mc_fwstore_init(&g_tfl_ops, 0u, 4096u, 2u);
+        mc_fwstore_sync(0u, "nw.ommesh.ru", 10u);
+        mc_fwpull_init(10000u, 1u);
+        CHECK_EQ(mc_fwpull_trigger(&fwp_node, g_ota_sess, 10000u, 0u), 1u, "fwp9a_trig");
+        CHECK_EQ(mc_fwpull_poll(&fwp_node, g_ota_sess, 10000u, &fwp_tx), 1u, "fwp9a_lora_query_tx");
+
+        /* Wi-Fi comes online while fwpull is still in FWP_STEP_QUERY */
+        mc_fwstore_sync(1u, "nw.ommesh.ru", 11u);
+        CHECK_EQ(mc_fwpull_poll(&fwp_node, g_ota_sess, 11000u, &fwp_tx), 0u, "fwp9a_poll_during_query");
+
+        /* LoRa peer replies UNAVAILABLE -> fwpull enters 1h FWP_STEP_SLEEP */
+        {
+            u8 sec[32], qplain[128], ans[8];
+            CHECK_EQ(mc_ed25519_key_exchange(prvB, pubA, sec), 1u, "fwp9a_ecdh");
+            i32 qdl = mc_mac_then_decrypt(sec, qplain, fwp_tx.payload + 33u, (u32)(fwp_tx.payload_len - 33u));
+            CHECK(qdl >= 6, "fwp9a_dec_query");
+            memcpy(ans, qplain, 4u);
+            ans[4] = 3u; /* FWSHARE_ST_UNAVAILABLE */
+            memset(&fwp_rx, 0, sizeof(fwp_rx));
+            fwp_rx.header     = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+            fwp_rx.payload[0] = pubA[0];
+            fwp_rx.payload[1] = pubB[0];
+            u32 elen = mc_encrypt_then_mac(sec, fwp_rx.payload + 2u, ans, 5u);
+            fwp_rx.payload_len = (u16)(2u + elen);
+            CHECK_EQ(mc_fwpull_rx_response(&fwp_node, g_ota_sess, &fwp_rx, 11500u), 1u, "fwp9a_rx_unavail");
+        }
+        /* Next poll 1s later MUST wake immediately from FWP_STEP_SLEEP and queue Wi-Fi fetch! */
+        CHECK_EQ(mc_fwpull_poll(&fwp_node, g_ota_sess, 12500u, &fwp_tx), 0u, "fwp9a_woke_wifi_not_lora");
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&wjob), 1u, "fwp9a_queued_wifi_fetch_on_sleep_wake");
+
+        /* 9B: Direct 0->1 wake while already in FWP_STEP_SLEEP (no LoRa neighbors) */
+        fwp_node.neighbor_count = 0u;
+        mc_fwstore_init(&g_tfl_ops, 0u, 4096u, 2u);
+        mc_fwstore_sync(0u, "nw.ommesh.ru", 20u);
+        mc_fwpull_init(20000u, 1u);
+        CHECK_EQ(mc_fwpull_trigger(&fwp_node, g_ota_sess, 20000u, 0u), 1u, "fwp9b_trig");
+        CHECK_EQ(mc_fwpull_poll(&fwp_node, g_ota_sess, 20000u, &fwp_tx), 0u, "fwp9b_sleep_offline");
+        CHECK_EQ(mc_fwpull_poll(&fwp_node, g_ota_sess, 25000u, &fwp_tx), 0u, "fwp9b_still_asleep_offline");
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&wjob), 0u, "fwp9b_no_job_offline");
+        mc_fwstore_sync(1u, "nw.ommesh.ru", 26u);
+        CHECK_EQ(mc_fwpull_poll(&fwp_node, g_ota_sess, 26000u, &fwp_tx), 0u, "fwp9b_woke_on_0to1");
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&wjob), 1u, "fwp9b_queued_wifi_fetch");
+
+        /* 9C: Pinned LoRa source (fw_source_len > 0) does NOT spuriously wake on Wi-Fi 0->1 */
+        fwp_node.neighbor_count = 1u;
+        g_cli_prefs.fw_source_len = 4u;
+        memcpy(g_cli_prefs.fw_source, pubB, 4u);
+        mc_fwstore_init(&g_tfl_ops, 0u, 4096u, 2u);
+        mc_fwstore_sync(0u, "nw.ommesh.ru", 30u);
+        mc_fwpull_init(30000u, 1u);
+        CHECK_EQ(mc_fwpull_trigger(&fwp_node, g_ota_sess, 30000u, 0u), 1u, "fwp9c_trig");
+        CHECK_EQ(mc_fwpull_poll(&fwp_node, g_ota_sess, 30000u, &fwp_tx), 1u, "fwp9c_lora_query_tx");
+        {
+            u8 sec[32], qplain[128], ans[9];
+            CHECK_EQ(mc_ed25519_key_exchange(prvB, pubA, sec), 1u, "fwp9c_ecdh");
+            i32 qdl = mc_mac_then_decrypt(sec, qplain, fwp_tx.payload + 33u, (u32)(fwp_tx.payload_len - 33u));
+            CHECK(qdl >= 6, "fwp9c_dec_query");
+            memcpy(ans, qplain, 4u);
+            ans[4] = 6u; /* FWSHARE_ST_TOO_LARGE */
+            wr_le32(ans + 5u, 200000u);
+            memset(&fwp_rx, 0, sizeof(fwp_rx));
+            fwp_rx.header     = (u8)((MC_PT_RESPONSE << MC_PH_TYPE_SHIFT) | MC_ROUTE_DIRECT);
+            fwp_rx.payload[0] = pubA[0];
+            fwp_rx.payload[1] = pubB[0];
+            u32 elen = mc_encrypt_then_mac(sec, fwp_rx.payload + 2u, ans, 9u);
+            fwp_rx.payload_len = (u16)(2u + elen);
+            CHECK_EQ(mc_fwpull_rx_response(&fwp_node, g_ota_sess, &fwp_rx, 30500u), 1u, "fwp9c_rx_too_large");
+        }
+        mc_fwstore_sync(1u, "nw.ommesh.ru", 32u);
+        CHECK_EQ(mc_fwpull_poll(&fwp_node, g_ota_sess, 32000u, &fwp_tx), 0u, "fwp9c_pinned_no_spurious_lora");
+        CHECK_EQ(mc_fwstore_take_pending_fetch(&wjob), 0u, "fwp9c_pinned_no_spurious_wifi");
+        g_cli_prefs.fw_source_len = 0u;
+        t_pass("fwpull_wifi_online_wake_and_pinned_source_guard");
     }
 
     t_puts("=== ALL OTA TESTS PASSED ===\n");

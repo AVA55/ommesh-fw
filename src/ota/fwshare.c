@@ -9,6 +9,10 @@
 #include "mc_core.h"
 #include "mc_ota.h"
 
+extern void hal_wdt_feed(void)   __attribute__((weak));
+extern void hal_ble_poll(u32 ms) __attribute__((weak));
+extern u32  hal_millis(void)     __attribute__((weak));
+
 #define FWS_MISS_SECS            600u
 #define FWS_REFRESH_SECS         300u   /* Rust fwstore.rs REFRESH_SECS */
 #define FWS_FAIL_SECS            600u
@@ -256,7 +260,12 @@ void mc_fwstore_init(const void *flash_ops, u32 region_base, u32 slot_size, u32 
 
 void mc_fwstore_sync(u32 online, const char *server, u32 now_sec) {
     (void)now_sec;
+    u32 was_online = g_fwstore.online;
     g_fwstore.online = online ? 1u : 0u;
+    if (!was_online && g_fwstore.online) {
+        g_fwstore.failed_until_sec = 0u;
+        g_fwstore.last_err[0]      = '\0';
+    }
     if (server) {
         u32 i = 0u;
         while (i < sizeof(g_fwstore.server) - 1u && server[i] != '\0') {
@@ -312,10 +321,14 @@ void mc_fwstore_clear_cache(void) {
     memset(g_fwstore.refreshed, 0, sizeof(g_fwstore.refreshed));
     g_fwstore.failed_until_sec = 0u;
     g_fwstore.last_err[0]      = '\0';
+    if (g_fwstore.pending_ready) {
+        g_fwstore.pending_ready = 0u;
+        g_fwstore.fetching      = 0u;
+    }
 }
 
 void mc_fwstore_refresh(const FwQuery *q, u32 now_sec) {
-    if (!q) return;
+    if (!q || !mc_fwstore_is_online()) return;
     FwKey k;
     key_from_query(q, &k);
 
@@ -398,7 +411,7 @@ void mc_fwstore_offer_ex(const FwQuery *q, u32 now_sec, u32 is_self, FwOffer *ou
     }
 
     /* 2. Already fetching this key? */
-    if (g_fwstore.fetching) {
+    if (g_fwstore.fetching && g_fwstore.online != 0u) {
         FwKey fk;
         key_from_query(&g_fwstore.pending_job.query, &fk);
         if (key_eq(&fk, &k)) {
@@ -458,8 +471,9 @@ u32 mc_fwstore_take_pending_fetch(FwFetchJob *out) {
 }
 
 static u32 fws_image_matches(u32 addr, u32 len, const u8 *sha32) {
-    extern void hal_wdt_feed(void) __attribute__((weak));
     void (*feed)(void) = (void (*)(void))mc_weak_ptr((void *)hal_wdt_feed);
+    void (*bp)(u32)    = (void (*)(u32))mc_weak_ptr((void *)hal_ble_poll);
+    u32  (*ms)(void)   = (u32 (*)(void))mc_weak_ptr((void *)hal_millis);
     u8 ctx[108] __attribute__((aligned(4)));
     u8 buf[256], sha[32];
     mc_sha256_init(ctx);
@@ -469,7 +483,10 @@ static u32 fws_image_matches(u32 addr, u32 len, const u8 *sha32) {
         mc_sha256_update(ctx, buf, n);
         addr += n;
         len  -= n;
-        if (feed && (len & 0xFFFu) < 256u) feed();
+        if ((len & 0xFFFu) < 256u) {
+            if (feed) feed();
+            if (bp) bp(ms ? ms() : 0u);
+        }
     }
     mc_sha256_final(ctx, sha);
     return (memcmp(sha, sha32, 32u) == 0) ? 1u : 0u;
@@ -600,9 +617,14 @@ static u32 fws_err_eq(const char *a, const char *b) {
 }
 
 static u32 fws_is_transient_err(const char *e) {
+    if (e[0] == 'h' && e[1] == 't' && e[2] == 't' &&
+        e[3] == 'p' && e[4] == ' ' && e[5] == '5') {
+        return 1u;
+    }
     return (fws_err_eq(e, "conn") || fws_err_eq(e, "timeout") || fws_err_eq(e, "sock") ||
             fws_err_eq(e, "dns")  || fws_err_eq(e, "arp")     || fws_err_eq(e, "rst")  ||
-            fws_err_eq(e, "eof")  || fws_err_eq(e, "wifi")    || fws_err_eq(e, "stop")) ? 1u : 0u;
+            fws_err_eq(e, "eof")  || fws_err_eq(e, "wifi")    || fws_err_eq(e, "stop") ||
+            fws_err_eq(e, "slow") || fws_err_eq(e, "ovf")) ? 1u : 0u;
 }
 
 void mc_fwstore_record_fail(const FwFetchJob *job, u32 now_sec, const char *err) {

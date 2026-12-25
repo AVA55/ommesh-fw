@@ -113,7 +113,7 @@ g_s3_phy_param:
 g_s3_tx_pend_buf:
     .space (S3_TX_PEND_CNT * S3_TX_PEND_STRIDE)
 g_s3_tx_pend_len:
-    .space (S3_TX_PEND_CNT * 4)     /* u32[8] lengths of deferred Wi-Fi TX slots */
+    .space (S3_TX_PEND_CNT * 4)     /* u32[] packed (rate[4:0]<<16)|len[15:0] of deferred Wi-Fi TX slots */
 g_s3_tx_pend_head:
     .space 4
 g_s3_tx_pend_tail:
@@ -1892,20 +1892,20 @@ hal_wifi_poll_rx:
     .literal_position
     .type _s3_wifi_tx_hw_now, @function
 _s3_wifi_tx_hw_now:
-    /* a2 = const u8 *frame, a3 = u32 len (caller checked wifi_up, len<=1556, TXQ0 idle) */
+    /* a2 = const u8 *frame, a3 = u32 len, a4 = u32 tx_rate (caller checked wifi_up, len<=1556, TXQ0 idle) */
     entry   sp, 16
-    movi    a4, g_s3_tx_buf
+    movi    a10, g_s3_tx_buf
     movi    a5, 0
 .Ls3t_cp:
     bgeu    a5, a3, .Ls3t_fcs
     add     a6, a2, a5; l8ui a7, a6, 0
-    add     a6, a4, a5; s8i  a7, a6, 0
+    add     a6, a10, a5; s8i a7, a6, 0
     addi    a5, a5, 1; j .Ls3t_cp
 
 .Ls3t_fcs:
     /* Zero 4-byte FCS space appended by WMAC hardware */
     movi    a7, 0
-    add     a6, a4, a3
+    add     a6, a10, a3
     s8i     a7, a6, 0
     s8i     a7, a6, 1
     s8i     a7, a6, 2
@@ -1917,7 +1917,7 @@ _s3_wifi_tx_hw_now:
     slli    a7, a6, 12; or a7, a7, a6
     movi    a8, 0xC0000000; or a7, a7, a8
     s32i    a7, a5, 0
-    s32i    a4, a5, 4
+    s32i    a10, a5, 4
     movi    a8, 0; s32i a8, a5, 8
     memw
 
@@ -1943,9 +1943,7 @@ _s3_wifi_tx_hw_now:
     s32i    a7, a8, 0
     movi    a8, (S3_WMAC_BASE + S3_WMAC_TXQ0_PLCP1)
     extui   a7, a6, 0, 12                   /* len = frame_len + 4 */
-    movi    a9, g_s3_tx_rate
-    l32i    a9, a9, 0
-    extui   a9, a9, 0, 5
+    extui   a9, a4, 0, 5
     slli    a9, a9, 12
     or      a7, a7, a9                      /* bits[16:12] = PHY rate (0x00=1M, 0x0B=6M) */
     s32i    a7, a8, 0
@@ -2008,7 +2006,13 @@ _s3_wifi_tx_pend_push:
 3:  movi    a8, g_s3_tx_pend_len
     slli    a9, a7, 2
     add     a8, a8, a9
-    s32i    a3, a8, 0
+    movi    a10, g_s3_tx_rate
+    l32i    a10, a10, 0
+    extui   a10, a10, 0, 5
+    slli    a10, a10, 16
+    extui   a11, a3, 0, 16
+    or      a10, a10, a11                   /* pack (rate[4:0] << 16) | len[15:0] */
+    s32i    a10, a8, 0
     addi    a7, a7, 1
     bltui   a7, S3_TX_PEND_CNT, 4f
     movi    a7, 0
@@ -2037,6 +2041,9 @@ s3_wifi_flush_pending_tx:
     l32i    a6, a6, 0
     beqz    a6, .Ls3tf_done
     movi    a6, g_s3_rf_asleep
+    l32i    a6, a6, 0
+    bnez    a6, .Ls3tf_done
+    movi    a6, g_s3_wifi_rec_pend
     l32i    a6, a6, 0
     bnez    a6, .Ls3tf_done
 
@@ -2078,7 +2085,9 @@ s3_wifi_flush_pending_tx:
     movi    a8, g_s3_tx_pend_len
     slli    a9, a7, 2
     add     a8, a8, a9
-    l32i    a11, a8, 0
+    l32i    a8, a8, 0
+    extui   a11, a8, 0, 16                  /* a11 = len */
+    extui   a12, a8, 16, 5                  /* a12 = per-frame saved tx_rate */
     addi    a7, a7, 1
     bltui   a7, S3_TX_PEND_CNT, 2f
     movi    a7, 0
@@ -2150,6 +2159,8 @@ hal_wifi_tx_raw:
     bany    a6, a9, .Ls3t_defer             /* TXQ0 busy -> non-blocking defer */
     mov     a10, a2
     mov     a11, a3
+    movi    a12, g_s3_tx_rate
+    l32i    a12, a12, 0
     call8   _s3_wifi_tx_hw_now
     movi    a2, 0
     retw.n
@@ -2190,6 +2201,8 @@ hal_wifi_tx_raw:
 .Ls3t_send_now:
     mov     a10, a2
     mov     a11, a3
+    movi    a12, g_s3_tx_rate
+    l32i    a12, a12, 0
     call8   _s3_wifi_tx_hw_now
     movi    a2, 0
     retw.n
