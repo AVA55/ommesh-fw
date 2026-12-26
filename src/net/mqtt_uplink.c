@@ -164,7 +164,10 @@ u32 mc_mqtt_format_topic(const u8 *iata, const u8 *pub32, const u8 *leaf, u8 *ou
 
 u32 mc_mqtt_format_packet_json(const void *node_ptr, const u8 *raw,
                                u32 raw_len, u32 rx_meta, u8 *out, u32 cap) {
+    if (!node_ptr || !raw || !out || cap == 0u || raw_len == 0u || raw_len > MC_MAX_TRANS_UNIT) return 0u;
     const NodeState *node = (const NodeState *)node_ptr;
+    Packet pkt;
+    const bool parsed = mc_packet_parse(raw, raw_len, &pkt) != 0u;
     u32 dt[6];
     mqu_epoch_to_ymdhms(node->rtc_sec, dt);
 
@@ -197,6 +200,10 @@ u32 mc_mqtt_format_packet_json(const void *node_ptr, const u8 *raw,
     pos = mqu_puts(out, cap, pos, "\",\"route\":\"");
     u8 rch = (raw_len > 0u && (raw[0] & 3u) >= 2u) ? (u8)'D' : (u8)'F';
     pos = mqu_putc(out, cap, pos, rch);
+    if (parsed) {
+        pos = mqu_puts(out, cap, pos, "\",\"payload_len\":\"");
+        pos = mqu_put_u32(out, cap, pos, pkt.payload_len);
+    }
     pos = mqu_puts(out, cap, pos, "\",\"raw\":\"");
     pos = mqu_put_hex(out, cap, pos, raw, raw_len);
     pos = mqu_puts(out, cap, pos, "\",\"SNR\":\"");
@@ -211,8 +218,26 @@ u32 mc_mqtt_format_packet_json(const void *node_ptr, const u8 *raw,
     pos = mqu_puts(out, cap, pos, "\",\"RSSI\":\"");
     i32 rssi = -(i32)((rx_meta >> 8) & 0xFFu);
     pos = mqu_put_i32(out, cap, pos, rssi);
+    if (parsed) {
+        u8 hash[MC_MAX_HASH_SIZE];
+        mc_packet_hash(&pkt, hash);
+        pos = mqu_puts(out, cap, pos, "\",\"hash\":\"");
+        pos = mqu_put_hex(out, cap, pos, hash, sizeof(hash));
+        const u32 count = pkt.path_len & MC_PATH_HASH_COUNT_MASK;
+        if (rch == (u8)'D' && count != 0u) {
+            const u32 size = (pkt.path_len >> 6) + 1u;
+            pos = mqu_puts(out, cap, pos, "\",\"path\":\"path_");
+            pos = mqu_put_u32(out, cap, pos, count);
+            pos = mqu_putc(out, cap, pos, (u8)'x');
+            pos = mqu_put_u32(out, cap, pos, size);
+            pos = mqu_putc(out, cap, pos, (u8)'_');
+            pos = mqu_put_u32(out, cap, pos, count * size);
+            pos = mqu_putc(out, cap, pos, (u8)'b');
+        }
+    }
     pos = mqu_puts(out, cap, pos, "\"}");
-    if (pos < cap) out[pos] = 0u;
+    if (pos >= cap) return 0u;
+    out[pos] = 0u;
     return pos;
 }
 

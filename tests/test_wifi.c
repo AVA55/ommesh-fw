@@ -1426,6 +1426,26 @@ static void test_wifi_apps(void) {
         CHECK(t_strfind((const char *)mq_buf, jl, "\"packet_type\":\"2\",\"route\":\"D\"") >= 0, "pkt JSON direct");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"SNR\":\"-0.3\",\"RSSI\":\"0\"}") >= 0, "pkt JSON snr -0.3 & rssi 0");
 
+        /* MeshCoreTel observer and RS r291 fields on the same structured packet. */
+        const u8 observer_rx[] = {0x0A, 3, 0xAA, 0xBB, 0xCC, 1, 2, 3, 4};
+        jl = mc_mqtt_format_packet_json(mq_node, observer_rx, sizeof(observer_rx), rx_meta, mq_buf, sizeof(mq_buf));
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"payload_len\":\"4\"") >= 0, "observer payload length in bytes");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"hash\":\"7B3FA4F005EC9FC3\"") >= 0, "observer packet identifier");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"path\":\"path_3x1_3b\"") >= 0, "observer direct path dimensions");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"raw\":\"0A03AABBCC01020304\"") >= 0, "observer raw bytes preserved");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"duration\"") < 0, "no synthetic airtime metadata");
+        const u8 observer_flood[] = {0x09, 3, 0xAA, 0xBB, 0xCC, 1, 2, 3, 4};
+        jl = mc_mqtt_format_packet_json(mq_node, observer_flood, sizeof(observer_flood), rx_meta, mq_buf, sizeof(mq_buf));
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"route\":\"F\"") >= 0, "observer flood route kept");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"hash\":\"7B3FA4F005EC9FC3\"") >= 0, "observer identifier independent of path");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"path\"") < 0, "observer flood has no path dimensions");
+        const u8 empty_direct[] = {0x0A, 0, 1, 2, 3, 4};
+        jl = mc_mqtt_format_packet_json(mq_node, empty_direct, sizeof(empty_direct), tx_meta, mq_buf, sizeof(mq_buf));
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"route\":\"D\"") >= 0, "empty direct route stays direct");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"path\"") < 0, "empty direct has no path dimensions");
+        CHECK_EQ(mc_mqtt_format_packet_json(mq_node, observer_rx, sizeof(observer_rx), rx_meta, mq_buf, 12), 0u,
+                 "observer does not publish truncated json");
+
         jl = mc_mqtt_format_status_json(mq_node, (const u8 *)"Heltec V4", -115, 1, mq_buf, sizeof(mq_buf));
         CHECK(jl > 250 && jl < 600, "MQTT status online JSON len");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"status\":\"online\",\"timestamp\":\"2025-06-15T15:06:40.000000\"") >= 0, "status online ts");
@@ -1778,35 +1798,56 @@ static void test_wifi_apps(void) {
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(17220u);
 
-        /* Push 1 LoRa RX packet -> BOTH ommesh AND meshcoretel must publish it! */
-        const u8 raw_dual[4] = { 0x11, 0xAA, 0xBB, 0xCC };
+        /* FLOOD with two-byte hops, then the same group packet after forwarding.
+         * Both brokers need the original path for each copy and one shared hash. */
+        const u8 raw_dual[] = {0x15, 0x42, 0xAA, 0xBB, 0xCC, 0xDD,
+                               1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        const u8 raw_fwd[] = {0x15, 0x43, 0xAA, 0xBB, 0xCC, 0xDD, 0x0D, 0x75,
+                              1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
         u32 pub_before = g_wifi_mqtt_pub_cnt;
-        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_dual, 4, rx_meta), 1u, "Dual-MQTT: LoRa RX queued once");
-        g_hal_tx_qn = 0; g_hal_rx_len = 0;
-        mc_wifi_rt_poll(17300u);
-        CHECK_EQ(g_hal_tx_qn, 2u, "Dual-MQTT: fan-out sent packet to BOTH brokers");
-        CHECK_EQ(g_wifi_mqtt_pub_cnt, pub_before + 2u, "Dual-MQTT: pub_cnt incremented by 2");
-        u32 seen_om_pkt = 0u, seen_mct_pkt = 0u;
-        for (u32 qi = 0u; qi < 2u; qi++) {
-            el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[qi], g_hal_tx_ql[qi], eth_tmp, sizeof(eth_tmp));
-            tx_l = 0; app_l = 0;
-            mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 17305u + qi, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
-            CHECK(mq_rx_app[0] == 0x32u && t_strfind((const char *)mq_rx_app, app_l, "\"raw\":\"11AABBCC\"") >= 0,
-                  "Dual-MQTT: broker received exact packet payload");
-            if (app_sk == om_srv_sk)  seen_om_pkt  = 1u;
-            if (app_sk == mct_srv_sk) {
-                seen_mct_pkt = 1u;
-                g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+        CHECK_EQ(mc_wifi_rt_mqtt_push(raw_dual, sizeof(raw_dual), rx_meta), 1u, "Dual-MQTT: LoRa RX queued once");
+        CHECK_EQ(mc_wifi_rt_mqtt_push(raw_fwd, sizeof(raw_fwd), 1u << 16), 1u, "Dual-MQTT: LoRa TX queued once");
+        for (u32 tx = 0u; tx < 2u; ++tx) {
+            const u32 now = 17300u + tx * 50u;
+            const char *expected_raw = tx ? "\"raw\":\"1543AABBCCDD0D750102030405060708090A0B0C\""
+                                          : "\"raw\":\"1542AABBCCDD0102030405060708090A0B0C\"";
+            g_hal_tx_qn = 0; g_hal_rx_len = 0;
+            mc_wifi_rt_poll(now);
+            CHECK_EQ(g_hal_tx_qn, 2u, "Dual-MQTT: fan-out sent packet to BOTH brokers");
+            u32 seen_om_pkt = 0u, seen_mct_pkt = 0u;
+            for (u32 qi = 0u; qi < 2u; qi++) {
+                el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[qi], g_hal_tx_ql[qi], eth_tmp, sizeof(eth_tmp));
+                tx_l = 0; app_l = 0;
+                mc_net_rx_eth(ap_net, eth_tmp, (u32)el, now + 5u + qi, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+                const char *msg = (const char *)mq_rx_app;
+                CHECK(mq_rx_app[0] == 0x32u && t_strfind(msg, app_l, "/packets") >= 0 &&
+                      t_strfind(msg, app_l, expected_raw) >= 0, "Dual-MQTT: exact packet and hop bytes");
+                CHECK(t_strfind(msg, app_l, tx ? "\"direction\":\"tx\"" : "\"direction\":\"rx\"") >= 0,
+                      "Dual-MQTT: copy direction");
+                CHECK(t_strfind(msg, app_l, "\"route\":\"F\"") >= 0 &&
+                      t_strfind(msg, app_l, "\"payload_len\":\"12\"") >= 0 &&
+                      t_strfind(msg, app_l, "\"hash\":\"09F81E7C33A533B8\"") >= 0,
+                      "Dual-MQTT: FLOOD identifier survives forwarding");
+                if (app_sk == om_srv_sk) seen_om_pkt = 1u;
+                if (app_sk == mct_srv_sk) seen_mct_pkt = 1u;
+                /* ACK both RX reports before TX. Leave the final MeshCoreTel ACK
+                 * for the next poll, which also disconnects Ommesh. */
+                if (!tx || app_sk == mct_srv_sk) {
+                    g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
+                    if (!tx) mc_wifi_rt_poll(now + 10u + qi);
+                }
             }
+            CHECK(seen_om_pkt && seen_mct_pkt, "Dual-MQTT: BOTH ommesh and meshcoretel sockets received packet");
         }
-        CHECK(seen_om_pkt && seen_mct_pkt, "Dual-MQTT: BOTH ommesh and meshcoretel sockets received packet");
+        CHECK_EQ(g_wifi_mqtt_pub_cnt, pub_before + 4u, "Dual-MQTT: two copies per broker");
+        t_pass("Dual-MQTT FLOOD paths and shared packet hash on RX and TX");
 
         /* Preference gating: mqtt_tx=0 blocks TX (bit 16) while allowing RX; mqtt_packets=0 blocks all */
         g_test_mqtt_flags = 0x03u; /* status=1, packets=1, tx=0 */
-        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_dual, 4, (1u << 16)), 0u, "Dual-MQTT: mqtt.tx=off blocks TX push");
-        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_dual, 4, rx_meta), 1u, "Dual-MQTT: mqtt.tx=off allows RX push");
+        CHECK_EQ(mc_wifi_rt_mqtt_push(raw_fwd, sizeof(raw_fwd), 1u << 16), 0u, "Dual-MQTT: mqtt.tx=off blocks TX push");
+        CHECK_EQ(mc_wifi_rt_mqtt_push(raw_dual, sizeof(raw_dual), rx_meta), 1u, "Dual-MQTT: mqtt.tx=off allows RX push");
         g_test_mqtt_flags = 0x01u; /* status=1, packets=0, tx=0 */
-        CHECK_EQ((u32)mc_wifi_rt_mqtt_push(raw_dual, 4, rx_meta), 0u, "Dual-MQTT: mqtt.packets=off blocks RX push");
+        CHECK_EQ(mc_wifi_rt_mqtt_push(raw_dual, sizeof(raw_dual), rx_meta), 0u, "Dual-MQTT: mqtt.packets=off blocks RX push");
         g_test_mqtt_flags = 0x07u;
 
         /* Disabling ommesh drops ONLY ommesh while meshcoretel stays UP */
