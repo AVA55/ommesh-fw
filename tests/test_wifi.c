@@ -1426,6 +1426,26 @@ static void test_wifi_apps(void) {
         CHECK(t_strfind((const char *)mq_buf, jl, "\"packet_type\":\"2\",\"route\":\"D\"") >= 0, "pkt JSON direct");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"SNR\":\"-0.3\",\"RSSI\":\"0\"}") >= 0, "pkt JSON snr -0.3 & rssi 0");
 
+        /* MeshCoreTel observer and RS r291 fields on the same structured packet. */
+        const u8 observer_rx[] = {0x0A, 3, 0xAA, 0xBB, 0xCC, 1, 2, 3, 4};
+        jl = mc_mqtt_format_packet_json(mq_node, observer_rx, sizeof(observer_rx), rx_meta, mq_buf, sizeof(mq_buf));
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"payload_len\":\"4\"") >= 0, "observer payload length in bytes");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"hash\":\"7B3FA4F005EC9FC3\"") >= 0, "observer packet identifier");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"path\":\"path_3x1_3b\"") >= 0, "observer direct path dimensions");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"raw\":\"0A03AABBCC01020304\"") >= 0, "observer raw bytes preserved");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"duration\"") < 0, "no synthetic airtime metadata");
+        const u8 observer_flood[] = {0x09, 3, 0xAA, 0xBB, 0xCC, 1, 2, 3, 4};
+        jl = mc_mqtt_format_packet_json(mq_node, observer_flood, sizeof(observer_flood), rx_meta, mq_buf, sizeof(mq_buf));
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"route\":\"F\"") >= 0, "observer flood route kept");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"hash\":\"7B3FA4F005EC9FC3\"") >= 0, "observer identifier independent of path");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"path\"") < 0, "observer flood has no path dimensions");
+        const u8 empty_direct[] = {0x0A, 0, 1, 2, 3, 4};
+        jl = mc_mqtt_format_packet_json(mq_node, empty_direct, sizeof(empty_direct), tx_meta, mq_buf, sizeof(mq_buf));
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"route\":\"D\"") >= 0, "empty direct route stays direct");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"path\"") < 0, "empty direct has no path dimensions");
+        CHECK_EQ(mc_mqtt_format_packet_json(mq_node, observer_rx, sizeof(observer_rx), rx_meta, mq_buf, 12), 0u,
+                 "observer does not publish truncated json");
+
         jl = mc_mqtt_format_status_json(mq_node, (const u8 *)"Heltec V4", -115, 1, mq_buf, sizeof(mq_buf));
         CHECK(jl > 250 && jl < 600, "MQTT status online JSON len");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"status\":\"online\",\"timestamp\":\"2025-06-15T15:06:40.000000\"") >= 0, "status online ts");
