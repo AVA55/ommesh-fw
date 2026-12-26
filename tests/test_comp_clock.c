@@ -70,6 +70,10 @@ void app_rt_serial_log_cb(const u8 *buf, u32 len) { (void)buf; (void)len; }
 #endif
 void hal_wdt_feed(void) {}
 u32 hal_ble_is_connected(void) { return connected; }
+u32 app_plat_comp_default_store_geom(u32 *out_base, u32 *out_size) {
+    (void)out_base; (void)out_size; return 0u;
+}
+u32 app_plat_comp_factory_wipe_extra(const FlashOps *fl) { (void)fl; return 1u; }
 u32 mc_radio_is_receiving(u32 ms) { (void)ms; return rx; }
 void app_rt_gps_1hz_tick(u32 ms) { (void)ms; }
 void app_rt_refresh_ui(u32 ms) { (void)ms; }

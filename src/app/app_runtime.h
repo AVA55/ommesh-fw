@@ -237,6 +237,8 @@ u32 app_promicro_wipe_verified(const FlashOps *fl);
 u32                    app_plat_comp_load_mcrs(NodeState *node);
 u32                    app_plat_comp_init_native_id_addr(u32 *out_base, u32 *out_size);
 void                   app_plat_comp_legacy_id_fallback(NodeState *node);
+u32                    app_plat_comp_default_store_geom(u32 *out_base, u32 *out_size);
+u32                    app_plat_comp_factory_wipe_extra(const FlashOps *fl);
 void                   app_plat_rptr_device_info(u8 *dst82);
 u32                    app_plat_boot_outcome(u32 trial_boot);
 void                   app_plat_idle_sleep(u32 now_ms, u32 ps_on, u32 busy, u32 active_net,

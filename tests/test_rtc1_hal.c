@@ -7,6 +7,8 @@ extern volatile u32 rtc1_test_regs[], rtc1_test_epoch;
 const McBoardDesc g_board_desc = {0}; /* referenced by unused hal_clock_init */
 #define COUNTER rtc1_test_regs[0x504u / 4u]
 #define OVERFLOW rtc1_test_regs[0x104u / 4u]
+#define COMPARE0 rtc1_test_regs[0x140u / 4u]
+#define CC0      rtc1_test_regs[0x540u / 4u]
 #define WRAP_MS 16384000u
 
 int test_main(void) {
@@ -46,5 +48,22 @@ int test_main(void) {
     CHECK_EQ(hal_millis(), 0u, "first wrapped millisecond");
     CHECK_EQ(hal_millis() - before, 1u, "modular millisecond increment");
     t_pass("natural millisecond wrap");
+
+    /* COMPARE0 re-arm: normal & across 24-bit counter wraparound */
+    OVERFLOW = 0;
+    COMPARE0 = 1;
+    COUNTER = 500u;
+    CC0 = 0u;
+    RTC1_IRQHandler();
+    CHECK_EQ(COMPARE0, 0u, "compare0_cleared");
+    CHECK_EQ(CC0, 510u, "compare0_rearmed_normal");
+
+    COMPARE0 = 1;
+    COUNTER = 0xFFFFFBu;
+    CC0 = 0u;
+    RTC1_IRQHandler();
+    CHECK_EQ(COMPARE0, 0u, "compare0_wrap_cleared");
+    CHECK_EQ(CC0, 5u, "compare0_rearmed_across_24bit_wrap");
+    t_pass("compare0_rearm_and_wrap");
     return 0;
 }

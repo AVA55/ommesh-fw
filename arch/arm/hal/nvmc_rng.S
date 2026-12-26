@@ -276,8 +276,24 @@ hal_flash_write:
     mov     r4, r0
     mov     r5, r1
     mov     r6, r2
+    /* Validate full padded length BEFORE writing whole-word prefix */
+    tst     r4, #3
+    bne     8f
+    cmp     r4, #FLASH_APP_START
+    blo     8f
+    ldr     r3, =FLASH_APP_END
+    cmp     r4, r3
+    bhs     8f
+    subs    r3, r3, r4
+    cmp     r6, r3
+    bhi     8f
+    adds    r0, r6, #3
+    bic     r0, r0, #3
+    cmp     r0, r3
+    bhi     8f
+    mov     r0, r4
     bic     r2, r2, #3
-    bl      .Lfw_words              /* whole words; also checks the range */
+    bl      .Lfw_words              /* whole words */
     cbnz    r0, 9f
     mvn     r3, #0
     str     r3, [sp]
@@ -293,6 +309,8 @@ hal_flash_write:
     mov     r1, sp
     movs    r2, #4
     bl      .Lfw_words
+    b       9f
+8:  movs    r0, #1
 9:  add     sp, sp, #8
     pop     {r4-r6, pc}
 
@@ -301,6 +319,8 @@ hal_flash_write:
     push    {r4-r8, lr}
     mov     r4, r0                  /* dst flash addr */
     mov     r5, r1                  /* src */
+    tst     r4, #3
+    bne     .Lfw_oob
     cmp     r4, #FLASH_APP_START
     blo     .Lfw_oob
     ldr     r3, =FLASH_APP_END

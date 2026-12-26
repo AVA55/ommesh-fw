@@ -638,14 +638,63 @@ void app_plat_comp_lnt_take_back(NodeState *node) {
 
 u32 app_plat_comp_init_native_id_addr(u32 *out_base, u32 *out_size) {
     if (g_nrf_sim_flash_ptr != 0u) return 0u;
+#if defined(ROLE_COMPANION)
+    if (g_comp_mcrs_lent != 0u || g_comp_mcrs_io_err != 0u) return 0u;
+#endif
     u32 cb = g_board_desc.comp_store_base;
     u32 cs = g_board_desc.comp_store_size;
     u32 probe = 0u;
-    if (cb == 0u || _app_fl_read(NULL, cb, (u8 *)&probe, 4u) != MC_FL_OK || probe != 0xFFFFFFFFu) {
+    if (cb == 0u || cs < 0x14000u ||
+        _app_fl_read(NULL, cb, (u8 *)&probe, 4u) != MC_FL_OK ||
+        _app_fl_read(NULL, cb + 0x1000u, (u8 *)&probe, 4u) != MC_FL_OK) {
         return 0u;
     }
     *out_base = cb;
     *out_size = cs;
+    return 1u;
+}
+
+u32 app_plat_comp_default_store_geom(u32 *out_base, u32 *out_size) {
+    if (g_nrf_sim_flash_ptr != 0u) return 0u;
+    u32 cb = g_board_desc.comp_store_base;
+    u32 cs = g_board_desc.comp_store_size;
+    if (cb == 0u || cs < 0x2000u) return 0u;
+    if (out_base) *out_base = cb;
+    if (out_size) *out_size = cs;
+    return 1u;
+}
+
+u32 app_plat_comp_factory_wipe_extra(const FlashOps *fl) {
+    if (!fl || !fl->erase || !fl->read) return 0u;
+    u8 bid = g_board_desc.board_id;
+    u32 fb = g_board_desc.flash_data_addr;
+    /* Erase MCRS-LNT aside0 if present for this board */
+    u32 lnt_base = 0u, lnt_size = 0u;
+    if (bid == BOARD_T096 || bid == BOARD_MESHPOCKET) {
+        lnt_base = 0x00092000u; lnt_size = 0x0000A000u;
+    } else if (bid != BOARD_TECHO) {
+        lnt_base = 0x000D1000u; lnt_size = 0x00005000u;
+    }
+    for (u32 off = lnt_size; off; off -= OTA_SECTOR_SIZE) {
+        if (!mc_storage_erase_verified(fl, lnt_base + off - OTA_SECTOR_SIZE)) return 0u;
+    }
+    /* T-Echo legacy internal fallback identity pair (0x9C000/0x9D000) */
+    if (bid == BOARD_TECHO) {
+        if (!mc_storage_erase_verified(fl, 0x0009D000u) ||
+            !mc_storage_erase_verified(fl, 0x0009C000u)) return 0u;
+    }
+    /* Legacy Companion MCLG log at flash_data_addr..+16K so stale keys cannot resurrect */
+    if (fb != 0u) {
+        for (u32 off = 16384u; off; off -= OTA_SECTOR_SIZE) {
+            if (!mc_storage_erase_verified(fl, fb + off - OTA_SECTOR_SIZE)) return 0u;
+        }
+    }
+    /* Upstream LittleFS _main.id (NEVER erase on T-Echo: 0xED000 holds OTA_TECHO_INSTALLER!) */
+    if (bid != BOARD_TECHO) {
+        for (u32 off = LFS_UPSTREAM_SIZE; off; off -= OTA_SECTOR_SIZE) {
+            if (!mc_storage_erase_verified(fl, LFS_UPSTREAM_ADDR + off - OTA_SECTOR_SIZE)) return 0u;
+        }
+    }
     return 1u;
 }
 
@@ -664,10 +713,13 @@ void app_plat_comp_legacy_id_fallback(NodeState *node) {
         app_rt_identity_seed(seed);
         mc_ed25519_from_seed(seed, node->prv_key, node->pub_key);
     }
-    memcpy(id_buf, node->pub_key, 32u);
-    memcpy(id_buf + 32u, node->prv_key, 64u);
-    if (flash_base != 0u && *(const volatile u32 *)(uintptr_t)flash_base == 0xFFFFFFFFu) {
-        mc_storage_save_pair_safe(&g_app_flash_ops, flash_base + 8192u, flash_base + 12288u, id_buf, 96u);
+    /* Only fall back to legacy flash_data_addr storage if the board has no native
+     * comp_store_base; otherwise role_load_storage() persists cleanly to comp_store_base
+     * without colliding with Repeater's flash_data_addr region. */
+    if (g_board_desc.comp_store_base == 0u &&
+        flash_base != 0u && *(const volatile u32 *)(uintptr_t)flash_base == 0xFFFFFFFFu) {
+        memcpy(id_buf, node->pub_key, 32u);
+        memcpy(id_buf + 32u, node->prv_key, 64u);
         s_log_st.start_addr = flash_base;
         s_log_st.end_addr   = flash_base + 16384u;
         mc_log_append_safe(&g_app_flash_ops, &s_log_st, id_buf, 96u);
@@ -1049,6 +1101,18 @@ u32 app_plat_comp_init_native_id_addr(u32 *out_base, u32 *out_size) {
     if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u || g_esp_comp_size <= 0x14000u) return 0u;
     *out_base = g_esp_comp_base;
     *out_size = g_esp_comp_size;
+    return 1u;
+}
+
+u32 app_plat_comp_default_store_geom(u32 *out_base, u32 *out_size) {
+    if (g_esp_sim_flash_ptr != 0u || g_esp_comp_base == 0u || g_esp_comp_size < 0x2000u) return 0u;
+    if (out_base) *out_base = g_esp_comp_base;
+    if (out_size) *out_size = g_esp_comp_size;
+    return 1u;
+}
+
+u32 app_plat_comp_factory_wipe_extra(const FlashOps *fl) {
+    (void)fl;
     return 1u;
 }
 

@@ -93,6 +93,10 @@
     .equ NRF_EVT_FLASH_OP_ERROR,        3
     .equ NRF_EVT_USB_DETECTED,          10
     .equ NRF_EVT_USB_REMOVED,           11
+    .equ NRF_ERROR_BUSY,                17
+    .equ FAULT_MAGIC_SD,                0x46554C54
+
+    .weak g_fault_marker
 
     .equ BLE_EVT_USER_MEM_REQ,          0x01
     .equ BLE_GAP_EVT_CONNECTED,         0x10
@@ -132,6 +136,8 @@
 sd_enabled_flag:        .word 0
 sd_ble_running:         .word 0
 sd_usb_hfclk:           .word 0
+sd_flash_busy:          .word 0
+sd_flash_bounce_buf:    .space 256      /* 64-word static RAM bounce for S140 flash writes */
     .global sd_evt_pending
 sd_evt_pending:         .word 0
 
@@ -372,14 +378,24 @@ sd_ble_gap_adv_start:
     bx      lr
     .size sd_ble_gap_adv_start, . - sd_ble_gap_adv_start
 
-/* Default fault handler for SoftDevice assertions -> safe reboot */
+/* Default fault handler for SoftDevice assertions: record {FULT, pc, id, info} -> reboot */
     .section .text._sd_fault_handler, "ax", %progbits
     .balign 4
     .type _sd_fault_handler, %function
     .thumb_func
 _sd_fault_handler:
-    b       hal_reboot
+    ldr     r3, =g_fault_marker
+    cmp     r3, #0
+    beq     1f
+    ldr     r12, =FAULT_MAGIC_SD
+    str     r12, [r3, #0]
+    str     r1,  [r3, #4]           /* pc */
+    str     r0,  [r3, #8]           /* SoftDevice fault id */
+    str     r2,  [r3, #12]          /* SoftDevice fault info */
+    dsb
+1:  b       hal_reboot
     .size _sd_fault_handler, . - _sd_fault_handler
+    .ltorg
 
 /* SWI2_EGU2_IRQHandler: latches SoftDevice BLE/SoC event wakeup */
     .section .text.SWI2_EGU2_IRQHandler, "ax", %progbits
@@ -500,6 +516,7 @@ sd_disable_if_enabled:
     str     r0, [r4]
     ldr     r1, =sd_ble_running;     str r0, [r1]
     ldr     r1, =sd_usb_hfclk;       str r0, [r1]
+    ldr     r1, =sd_flash_busy;      str r0, [r1]
     ldr     r1, =g_ble_connected;    str r0, [r1]
     ldr     r1, =g_ui_ble_pin_active;str r0, [r1]
     ldr     r1, =g_ui_ble_pin;       str r0, [r1]
@@ -536,27 +553,35 @@ sd_disable_if_enabled:
     .size sd_disable_if_enabled, . - sd_disable_if_enabled
     .ltorg
 
-/* Internal: dispatch non-flash SoC events (USB VBUS detect/remove) */
+/* Internal: dispatch SoC events (USB VBUS + stray flash completion clearing) */
     .section .text._sd_handle_soc_evt, "ax", %progbits
     .balign 4
     .type _sd_handle_soc_evt, %function
     .thumb_func
 _sd_handle_soc_evt:
     push    {lr}
-    cmp     r0, #NRF_EVT_USB_DETECTED
+    cmp     r0, #NRF_EVT_FLASH_OP_SUCCESS
+    beq     0f
+    cmp     r0, #NRF_EVT_FLASH_OP_ERROR
     bne     1f
+0:  ldr     r1, =sd_flash_busy
+    movs    r0, #0
+    str     r0, [r1]
+    pop     {pc}
+1:  cmp     r0, #NRF_EVT_USB_DETECTED
+    bne     2f
     bl      sd_ensure_usb_hfclk
     pop     {pc}
-1:  cmp     r0, #NRF_EVT_USB_REMOVED
-    bne     2f
+2:  cmp     r0, #NRF_EVT_USB_REMOVED
+    bne     3f
     ldr     r1, =sd_usb_hfclk
     ldr     r0, [r1]
     cmp     r0, #0
-    beq     2f
+    beq     3f
     movs    r0, #0
     str     r0, [r1]
     svc     #SVC_SD_HFCLK_REL
-2:  pop     {pc}
+3:  pop     {pc}
     .size _sd_handle_soc_evt, . - _sd_handle_soc_evt
     .ltorg
 
@@ -579,7 +604,8 @@ _sd_poll_soc:
     pop     {pc}
     .size _sd_poll_soc, . - _sd_poll_soc
 
-/* Internal: wait up to 2000 ms for NRF_EVT_FLASH_OP_SUCCESS(2) / ERROR(3) -> 1=ok, 0=err */
+/* Internal: wait up to 5000 ms for NRF_EVT_FLASH_OP_SUCCESS(2) / ERROR(3).
+ * Returns: 1=SUCCESS (busy cleared), 0=OP_ERROR (busy cleared), 2=TIMEOUT (still busy!). */
     .section .text._sd_wait_flash_done, "ax", %progbits
     .balign 4
     .type _sd_wait_flash_done, %function
@@ -603,18 +629,50 @@ _sd_wait_flash_done:
     b       1b
 2:  bl      hal_millis
     subs    r0, r0, r4
-    movw    r1, #2000
+    movw    r1, #5000
     cmp     r0, r1
     blo     1b
+    movs    r0, #2                  /* timeout: op may still be queued in S140! */
+    add     sp, sp, #8
+    pop     {r4, pc}
 .Lwfd_err:
+    ldr     r1, =sd_flash_busy
     movs    r0, #0
+    str     r0, [r1]
     add     sp, sp, #8
     pop     {r4, pc}
 .Lwfd_ok:
+    ldr     r1, =sd_flash_busy
+    movs    r0, #0
+    str     r0, [r1]
     movs    r0, #1
     add     sp, sp, #8
     pop     {r4, pc}
     .size _sd_wait_flash_done, . - _sd_wait_flash_done
+    .ltorg
+
+/* Internal: drain stale SoC events and wait out any previously timed-out flash op.
+ * Returns: 1=idle/ready, 0=still busy (timed out again). */
+    .section .text._sd_drain_flash_pending, "ax", %progbits
+    .balign 4
+    .type _sd_drain_flash_pending, %function
+    .thumb_func
+_sd_drain_flash_pending:
+    push    {r4, lr}
+    bl      _sd_poll_soc
+    ldr     r4, =sd_flash_busy
+    ldr     r0, [r4]
+    cmp     r0, #0
+    beq     1f
+    bl      _sd_wait_flash_done
+    cmp     r0, #2
+    beq     2f
+1:  movs    r0, #1
+    pop     {r4, pc}
+2:  movs    r0, #0
+    pop     {r4, pc}
+    .size _sd_drain_flash_pending, . - _sd_drain_flash_pending
+    .ltorg
 
 /* u32 sd_flash_erase_sync(u32 page_addr) -> 1=ok, 0=err */
     .section .text.sd_flash_erase_sync, "ax", %progbits
@@ -623,91 +681,119 @@ _sd_wait_flash_done:
     .type sd_flash_erase_sync, %function
     .thumb_func
 sd_flash_erase_sync:
-    push    {r4-r5, lr}
+    push    {r4-r6, lr}
     lsrs    r4, r0, #12             /* page number = addr / 4096 */
-    movs    r5, #8                  /* up to 8 attempts if radio busy */
-1:  mov     r0, r4
+    bl      _sd_drain_flash_pending
+    cmp     r0, #0
+    beq     .Lfes_fail
+    ldr     r6, =sd_flash_busy
+    movs    r5, #32                 /* up to 32 attempts (800 ms) under BLE contention */
+1:  bl      _sd_poll_soc
+    mov     r0, r4
     svc     #SVC_SD_FLASH_ERASE
     cmp     r0, #0
-    bne     2f
+    bne     .Lfes_svc_err
+    movs    r0, #1
+    str     r0, [r6]
     bl      _sd_wait_flash_done
-    cmp     r0, #0
-    bne     3f
-2:  movs    r0, #20
+    cmp     r0, #1
+    beq     .Lfes_ok
+    cmp     r0, #2
+    beq     .Lfes_fail              /* timed out while still in flight: do not re-issue */
+    b       .Lfes_retry             /* OP_ERROR: S140 rejected due to radio; safe to retry */
+.Lfes_svc_err:
+    cmp     r0, #NRF_ERROR_BUSY
+    bne     .Lfes_fail              /* permanent error (invalid addr / forbidden) */
+.Lfes_retry:
+    movs    r0, #25
     bl      hal_delay_ms
     bl      _sd_poll_soc
     subs    r5, r5, #1
     bne     1b
+.Lfes_fail:
     movs    r0, #0
-    pop     {r4-r5, pc}
-3:  movs    r0, #1
-    pop     {r4-r5, pc}
+    pop     {r4-r6, pc}
+.Lfes_ok:
+    movs    r0, #1
+    pop     {r4-r6, pc}
     .size sd_flash_erase_sync, . - sd_flash_erase_sync
+    .ltorg
 
 /* u32 sd_flash_write_sync(u32 addr, const u8 *src, u32 word_cnt) -> 1=ok, 0=err
- * Handles both 4-byte-aligned and unaligned src (S140 SVC 0x29 requires word-aligned p_src!). */
+ * Always stages <=64-word (~2.6 ms) chunks through static RAM sd_flash_bounce_buf:
+ *   - Eliminates stack UAF on timeout and .rodata/flash p_src rejections
+ *   - Keeps each S140 flash timeslot well under 7.5..15 ms BLE connection intervals. */
     .section .text.sd_flash_write_sync, "ax", %progbits
     .balign 4
     .global sd_flash_write_sync
     .type sd_flash_write_sync, %function
     .thumb_func
 sd_flash_write_sync:
-    push    {r4-r9, lr}
-    sub     sp, sp, #256            /* 64-word aligned bounce buffer for unaligned src */
+    push    {r4-r10, lr}
+    tst     r0, #3
+    bne     .Lfws_fail
     mov     r4, r0                  /* dst */
     mov     r5, r1                  /* src */
     mov     r6, r2                  /* rem_words */
+    bl      _sd_drain_flash_pending
+    cmp     r0, #0
+    beq     .Lfws_fail
+    ldr     r9,  =sd_flash_bounce_buf
+    ldr     r10, =sd_flash_busy
 .Lfws_chunk:
     cmp     r6, #0
     beq     .Lfws_ok
-    /* Cap chunk to remainder of 4KB page (max 1024 words) */
+    /* Cap chunk to min(rem_words, words_left_in_4KB_page, 64) */
     ubfx    r0, r4, #2, #10         /* word offset in page */
     movw    r7, #1024
     subs    r7, r7, r0
     cmp     r7, r6
     it      hi
-    movhi   r7, r6                  /* chunk_words */
-
-    /* If src is not 4-byte aligned, bounce up to 64 words through aligned stack buffer */
-    mov     r9, r5                  /* aligned_src = src */
-    tst     r5, #3
-    beq     .Lfws_send
+    movhi   r7, r6
     cmp     r7, #64
     it      hi
-    movhi   r7, #64
-    mov     r0, sp
+    movhi   r7, #64                 /* chunk_words <= 64 (~2.6 ms NVMC write) */
+
+    mov     r0, r9
     mov     r1, r5
     lsls    r2, r7, #2
     bl      _sd_memcpy
-    mov     r9, sp
 
-.Lfws_send:
-    movs    r8, #8
-1:  mov     r0, r4
+    movs    r8, #32                 /* up to 32 attempts (800 ms) under BLE contention */
+1:  bl      _sd_poll_soc
+    mov     r0, r4
     mov     r1, r9
     mov     r2, r7
     svc     #SVC_SD_FLASH_WRITE
     cmp     r0, #0
-    bne     2f
+    bne     .Lfws_svc_err
+    movs    r0, #1
+    str     r0, [r10]
     bl      _sd_wait_flash_done
-    cmp     r0, #0
-    bne     3f
-2:  movs    r0, #20
+    cmp     r0, #1
+    beq     3f
+    cmp     r0, #2
+    beq     .Lfws_fail              /* timed out while still in flight: do not double-write */
+    b       .Lfws_retry
+.Lfws_svc_err:
+    cmp     r0, #NRF_ERROR_BUSY
+    bne     .Lfws_fail
+.Lfws_retry:
+    movs    r0, #25
     bl      hal_delay_ms
     bl      _sd_poll_soc
     subs    r8, r8, #1
     bne     1b
+.Lfws_fail:
     movs    r0, #0
-    add     sp, sp, #256
-    pop     {r4-r9, pc}
+    pop     {r4-r10, pc}
 3:  add     r4, r4, r7, lsl #2
     add     r5, r5, r7, lsl #2
     subs    r6, r6, r7
     b       .Lfws_chunk
 .Lfws_ok:
     movs    r0, #1
-    add     sp, sp, #256
-    pop     {r4-r9, pc}
+    pop     {r4-r10, pc}
     .size sd_flash_write_sync, . - sd_flash_write_sync
 
     .ltorg

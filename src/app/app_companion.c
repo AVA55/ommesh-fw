@@ -32,6 +32,7 @@ static u32     s_contacts_dirty_ms;
 static McPersistRetry g_comp_persist_retry;
 static McPersistRetry g_comp_ui_retry;
 static McPersistRetry g_comp_channel_retry;
+static McPersistRetry g_comp_id_retry;
 
 #if MC_HAS_SW_BLE
 static u8      g_ble_rx_frame[264]  __attribute__((aligned(4)));
@@ -355,21 +356,38 @@ static void comp_channels_poll_save(u32 force) {
 /* Kept with exact symbol names for tests/test_comp_identity_reboot.c */
 static void comp_identity_poll_save(u32 force) {
     if (g_comp_identity_dirty == 0u) return;
-    if (force == 0u && !app_plat_can_bg_flash()) return;
+    u32 now = hal_millis();
+    if (force == 0u) {
+        if (!app_plat_can_bg_flash()) return;
+        if (g_comp_id_retry.fail_streak != 0u &&
+            (i32)(now - g_comp_id_retry.next_retry_ms) < 0) return;
+    }
     if (app_plat_is_sim()) {
         g_comp_identity_dirty = 0u;
+        memset(&g_comp_id_retry, 0, sizeof(g_comp_id_retry));
         return;
     }
-    u8 idb[96];
+    u8 idb[96], rb[96];
     memcpy(idb, g_node_state.prv_key, 64u);
     memcpy(idb + 64u, g_node_state.pub_key, 32u);
     u32 ok = 0u;
     u32 base = 0u;
     if (comp_store_writable(MC_HAS_WIFI ? 0x14001u : 1u, &base, NULL)) {
+        const FlashOps *fl = comp_flash_ops();
         hal_wdt_feed();
-        ok = mc_storage_save_pair_safe(comp_flash_ops(), base, base + 0x1000u, idb, 96u);
+        if (mc_storage_save_pair_safe(fl, base, base + 0x1000u, idb, 96u) != 0u &&
+            mc_storage_load_pair_safe(fl, base, base + 0x1000u, rb, 96u) == 96 &&
+            memcmp(rb, idb, 96u) == 0) {
+            ok = 1u;
+        }
+        hal_wdt_feed();
     }
-    if (ok != 0u) g_comp_identity_dirty = 0u;
+    if (ok != 0u) {
+        g_comp_identity_dirty = 0u;
+        memset(&g_comp_id_retry, 0, sizeof(g_comp_id_retry));
+    } else {
+        comp_retry_backoff(&g_comp_id_retry, now, "identity");
+    }
 }
 
 static void comp_reboot(void) {
@@ -388,6 +406,7 @@ static u32 comp_factory_erase_flash(void) {
 #else
     if (comp_active_store_lent() != 0u) return 0u;
     u32 base = comp_active_store_base(), size = comp_active_store_size();
+    if (!base) (void)app_plat_comp_default_store_geom(&base, &size);
     if (!fl || !fl->erase || !fl->read || !base || size < 0x2000u ||
         (size & (OTA_SECTOR_SIZE - 1u)) || base + size < base) return 0u;
 #if !MC_HAS_WIFI
@@ -398,6 +417,7 @@ static u32 comp_factory_erase_flash(void) {
         !mc_storage_erase_verified(fl, ua) || !mc_storage_erase_verified(fl, ub))
         return 0u;
 #endif
+    if (!app_plat_comp_factory_wipe_extra(fl)) return 0u;
     for (u32 off = size; off; off -= OTA_SECTOR_SIZE)
         if (!mc_storage_erase_verified(fl, base + off - OTA_SECTOR_SIZE)) return 0u;
 #endif
@@ -1287,8 +1307,23 @@ void role_init_defaults(NodeState *n) {
     app_rt_strlcpy(n->node_name, def_name, sizeof(n->node_name));
 }
 
+static u32 comp_sanitize_dirty_headers(const FlashOps *fl, u32 base, u8 *scratch_4k) {
+    if (!fl || !fl->read || !fl->erase || !scratch_4k) return 0u;
+    /* Clean dirty sectors across the 6 small pair slots [0x0000..0xC000):
+     * Identity, Prefs, Channels, Clock, Bonds, Layout. Blank sectors are skipped. */
+    for (u32 off = 0u; off < 0xC000u; off += OTA_SECTOR_SIZE) {
+        hal_wdt_feed();
+        if (fl->read(fl->ctx, base + off, scratch_4k, OTA_SECTOR_SIZE) != MC_FL_OK) return 0u;
+        u32 dirty = 0u;
+        for (u32 i = 0u; i < OTA_SECTOR_SIZE; ++i) {
+            if (scratch_4k[i] != 0xFFu) { dirty = 1u; break; }
+        }
+        if (dirty && !mc_storage_erase_verified(fl, base + off)) return 0u;
+    }
+    return 1u;
+}
+
 u32 role_load_storage(NodeState *n, const FlashOps *fl, u8 *scratch_4k) {
-    (void)scratch_4k;
     mc_ack_table_init(NULL);
 #if MC_HAS_WIFI
     mc_flood_guard_init(g_flood_guard);
@@ -1304,10 +1339,15 @@ u32 role_load_storage(NodeState *n, const FlashOps *fl, u8 *scratch_4k) {
         app_plat_comp_legacy_id_fallback(n);
         u32 nb = 0u, ns = 0u;
         if (g_comp_mcrs_base == 0u && app_plat_comp_init_native_id_addr(&nb, &ns)) {
-            u8 mcrs_id[96];
+            const FlashOps *cfl = comp_flash_ops();
+            u8 *scr = scratch_4k ? scratch_4k : app_plat_scratch_4k();
+            u8 mcrs_id[96], rb[96];
             memcpy(mcrs_id, n->prv_key, 64u);
             memcpy(mcrs_id + 64u, n->pub_key, 32u);
-            if (mc_storage_save_pair_safe(comp_flash_ops(), nb, nb + 0x1000u, mcrs_id, 96u)) {
+            if (comp_sanitize_dirty_headers(cfl, nb, scr) &&
+                mc_storage_save_pair_safe(cfl, nb, nb + 0x1000u, mcrs_id, 96u) &&
+                mc_storage_load_pair_safe(cfl, nb, nb + 0x1000u, rb, 96u) == 96 &&
+                memcmp(rb, mcrs_id, 96u) == 0) {
                 g_comp_mcrs_base = nb;
                 g_comp_mcrs_size = ns;
                 g_comp_mclg_off  = 0u;
@@ -1346,6 +1386,7 @@ void role_on_boot_ready(NodeState *n, u32 now_ms, u32 trial_boot, u32 radio_ok) 
     memset(&g_comp_persist_retry, 0, sizeof(g_comp_persist_retry));
     memset(&g_comp_ui_retry, 0, sizeof(g_comp_ui_retry));
     memset(&g_comp_channel_retry, 0, sizeof(g_comp_channel_retry));
+    memset(&g_comp_id_retry, 0, sizeof(g_comp_id_retry));
     mc_comp_txq_init(&g_comp_txq);
     mc_comp_txq_bind_duty(&g_comp_txq, g_duty_st);
 

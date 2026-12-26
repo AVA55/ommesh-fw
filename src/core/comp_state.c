@@ -104,6 +104,7 @@ u32          g_comp_mcrs_base;
 u32          g_comp_mcrs_size;
 u32          g_comp_mclg_off;
 u32          g_comp_mcrs_lent;
+u8           g_comp_mcrs_io_err;
 u32          g_comp_bonds_len;
 u8           g_comp_bonds_buf[200];
 u8           g_comp_autoadd_cfg;

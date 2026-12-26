@@ -999,12 +999,13 @@ static inline __attribute__((always_inline)) u32 comp_load_mcrs_flash(
     g_comp_ble_pin   = 0u;
     g_rptr_ble_en    = 1u;
     g_comp_bonds_len = 0u;
-    g_comp_mcrs_base = 0u;
-    g_comp_mcrs_lent = 0u;
+    g_comp_mcrs_base   = 0u;
+    g_comp_mcrs_lent   = 0u;
+    g_comp_mcrs_io_err = 0u;
 
     mc_companion_init_channels();
 
-    u32 comp_base, comp_size, fallback_base = 0u;
+    u32 comp_base, comp_size, fallback_base = 0u, fallback_size = 0x00038000u;
     LntView lv = { fl, 0u, 0u, 0u, 0u };
     if (node->board_id == BOARD_T096 || node->board_id == BOARD_MESHPOCKET) {
         comp_base = 0x0009C000u; comp_size = 0x00038000u;
@@ -1017,6 +1018,7 @@ static inline __attribute__((always_inline)) u32 comp_load_mcrs_flash(
         lv.a0_base = 0x000D1000u; lv.a0_end = 0x000D6000u;
         lv.a1_base = 0x000ED000u; lv.a1_end = 0x000F4000u;
         fallback_base = 0x0009C000u;
+        fallback_size = 0x00035000u; /* stop at 0xD1000, before MCRS-LNT aside0 */
     }
 
     /* Step A: MCRS-LNT lent-partition rescue */
@@ -1102,18 +1104,20 @@ static inline __attribute__((always_inline)) u32 comp_load_mcrs_flash(
         u32 evidence = mc_identity_read_pair(fl, comp_base, scratch_4k, 0u);
         if (evidence == MC_ID_EMPTY && fallback_base != 0u) {
             comp_base = fallback_base;
-            comp_size = 0x00038000u;
+            comp_size = fallback_size;
             evidence = mc_identity_read_pair(fl, comp_base, scratch_4k, 1u);
         }
         if (evidence != MC_ID_OK) return evidence;
         if (mc_identity_decode(scratch_4k, 0u, NULL, NULL) != MC_ID_OK) return MC_ID_HOLD;
     } else {
     i32 id_len = mc_storage_load_pair_safe(fl, comp_base, comp_base + 0x1000u, scratch_4k, 128u);
+    if (id_len == -2) { g_comp_mcrs_io_err = 1u; return 0u; }
     if (id_len != 96) {
         if (fallback_base == 0u) return 0u;
         comp_base = fallback_base;
-        comp_size = 0x00038000u;
+        comp_size = fallback_size;
         id_len = mc_storage_load_pair_safe(fl, comp_base, comp_base + 0x1000u, scratch_4k, 128u);
+        if (id_len == -2) { g_comp_mcrs_io_err = 1u; return 0u; }
         if (id_len != 96) return 0u;
     }
 

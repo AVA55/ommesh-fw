@@ -12,6 +12,7 @@
     .equ CLK_TASKS_LFCLKSTOP,   0x00C
     .equ CLK_EVENTS_HFSTARTED,  0x100
     .equ CLK_EVENTS_LFSTARTED,  0x104
+    .equ CLK_LFCLKSTAT,         0x418
     .equ POWER_USBREGSTATUS,    0x438
     .equ CLK_LFCLKSRC,          0x518
     .equ PWR_DCDCEN,            0x578
@@ -94,9 +95,22 @@ hal_clock_init:
     subs    r1, r1, #1
     bne     1b
 2:
-    /* Stop LFCLK before modifying LFCLKSRC (nRF52840 PS §5.4.2.3), then start */
+    /* Stop LFCLK before modifying LFCLKSRC (nRF52840 PS §5.4.2.3), then start.
+     * If WDT is already running across a soft reset, TASKS_LFCLKSTOP is ignored
+     * by hardware and LFCLKSTAT.STATE stays 1: keep LFCLK started and proceed. */
     movs    r0, #1
     str     r0, [r4, #CLK_TASKS_LFCLKSTOP]
+    ldr     r1, =200000
+21:
+    ldr     r0, [r4, #CLK_LFCLKSTAT]
+    tst     r0, #(1 << 16)
+    beq     22f
+    subs    r1, r1, #1
+    bne     21b
+    movs    r0, #1
+    str     r0, [r4, #CLK_TASKS_LFCLKSTART]
+    b       4f                      /* LFCLK already running (e.g. WDT-locked) */
+22:
     ldr     r5, =g_board_desc
     ldrb    r0, [r5, #BDESC_LFCLK_SRC]
     str     r0, [r4, #CLK_LFCLKSRC]
@@ -167,12 +181,24 @@ RTC1_IRQHandler:
     ldr     r1, [r0, #RTC_EVENTS_COMPARE0]
     cmp     r1, #0
     beq     2f
-    movs    r1, #0
-    str     r1, [r0, #RTC_EVENTS_COMPARE0]
+    movs    r1, #10                 /* re-arm ~10ms wake so WFE never stalls */
+3:
+    movs    r2, #0
+    str     r2, [r0, #RTC_EVENTS_COMPARE0]
     ldr     r2, [r0, #RTC_COUNTER]
-    adds    r2, r2, #10             /* re-arm ~10ms wake so WFE never stalls */
+    adds    r3, r2, r1
+    bic     r3, r3, #0xFF000000
+    str     r3, [r0, #RTC_CC0]
+    dsb
+    /* Guard against S140 (P0/P1) / USBD (P2) preemption between COUNTER read and CC0 write
+     * and nRF52840 PS §6.22.7 (+1 tick margin): retry unless (CC0 - COUNTER) in [2, r1]. */
+    ldr     r2, [r0, #RTC_COUNTER]
+    subs    r2, r3, r2
     bic     r2, r2, #0xFF000000
-    str     r2, [r0, #RTC_CC0]
+    cmp     r2, #2
+    blo     3b
+    cmp     r2, r1
+    bhi     3b
 2:
     dsb
     bx      lr
@@ -363,23 +389,31 @@ hal_sleep_wfe_ms:
     bl      hal_millis
     mov     r4, r0                  /* t0 */
 
-    /* ticks = max(2, (max_ms * 1024) / 1000) */
+    /* ticks = max(3, (max_ms * 1024) / 1000) — >=3 gives safe PS §6.22.7 margin */
     lsls    r1, r5, #10
     movw    r2, #1000
     udiv    r1, r1, r2
-    cmp     r1, #2
+    cmp     r1, #3
     it      lo
-    movlo   r1, #2
+    movlo   r1, #3
 
-    /* Program dynamic RTC1->CC0 */
+    /* Program dynamic RTC1->CC0 safely against higher-priority IRQ preemption */
     ldr     r6, =NRF_RTC1_BASE
+.Lsms_arm:
     movs    r0, #0
     str     r0, [r6, #RTC_EVENTS_COMPARE0]
     ldr     r2, [r6, #RTC_COUNTER]
-    adds    r2, r2, r1
-    bic     r2, r2, #0xFF000000
-    str     r2, [r6, #RTC_CC0]
+    adds    r3, r2, r1
+    bic     r3, r3, #0xFF000000
+    str     r3, [r6, #RTC_CC0]
     dsb
+    ldr     r2, [r6, #RTC_COUNTER]
+    subs    r2, r3, r2
+    bic     r2, r2, #0xFF000000
+    cmp     r2, #2
+    blo     .Lsms_arm
+    cmp     r2, r1
+    bhi     .Lsms_arm
     /* Clear latched ARM Cortex-M4 event register (from prior IRQ returns)
      * so the subsequent WFE genuinely sleeps until RTC1 / USBD / BLE / DIO1! */
     sev
@@ -426,14 +460,23 @@ hal_sleep_wfe_ms:
     bl      hal_sleep_wfe
 
 .Lsms_wake:
-    /* Restore default ~10ms RTC1->CC0 cadence after wake */
+    /* Restore default ~10ms RTC1->CC0 cadence after wake (preemption-safe) */
+    movs    r1, #10
+.Lsms_rearm:
     movs    r0, #0
     str     r0, [r6, #RTC_EVENTS_COMPARE0]
     ldr     r2, [r6, #RTC_COUNTER]
-    adds    r2, r2, #10
-    bic     r2, r2, #0xFF000000
-    str     r2, [r6, #RTC_CC0]
+    adds    r3, r2, r1
+    bic     r3, r3, #0xFF000000
+    str     r3, [r6, #RTC_CC0]
     dsb
+    ldr     r2, [r6, #RTC_COUNTER]
+    subs    r2, r3, r2
+    bic     r2, r2, #0xFF000000
+    cmp     r2, #2
+    blo     .Lsms_rearm
+    cmp     r2, r1
+    bhi     .Lsms_rearm
 
     bl      hal_wdt_feed
     bl      hal_millis

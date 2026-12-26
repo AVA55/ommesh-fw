@@ -16,13 +16,16 @@
 #include "mc_ota.h"
 #include "test_harness.h"
 
-const McBoardDesc g_board_desc = { 0 };
+static McBoardDesc g_board_desc_mut;
+extern const McBoardDesc g_board_desc __attribute__((alias("g_board_desc_mut")));
 NodeState g_node_state;
 
 extern u32 g_nrf_sim_flash_ptr;
 extern const FlashOps g_app_flash_ops;
 extern void app_plat_ota_confirm(u32 trial_boot, u32 radio_ok);
 extern u32  app_plat_boot_outcome(u32 trial_boot);
+extern u32  app_plat_comp_init_native_id_addr(u32 *out_base, u32 *out_size);
+extern u32  app_plat_comp_factory_wipe_extra(const FlashOps *fl);
 
 static u32 fwstate_confirmed;
 void mc_fwstate_confirm(void *st) { (void)st; fwstate_confirmed++; }
@@ -162,6 +165,36 @@ static void test_promicro_reset(void) {
     }
     CHECK(correct && reset_last == 0x8F000u, "exact recovery ranges, no gap or double erase");
     t_pass("promicro_verified_reset_map");
+
+    /* T114 factory wipe extra: MCRS-LNT (0xD1..0xD6), legacy log (0xDA..0xDE), LFS (0xED..0xF4) */
+    memset(reset_pages, 0, sizeof(reset_pages));
+    g_board_desc_mut.board_id = BOARD_T114;
+    g_board_desc_mut.flash_data_addr = 0x000DA000u;
+    g_board_desc_mut.comp_store_base = 0x0008F000u;
+    g_board_desc_mut.comp_store_size = 0x00042000u;
+    CHECK(app_plat_comp_factory_wipe_extra(&fl), "t114_factory_wipe_extra_ok");
+    correct = 1u;
+    for (u32 i = 0; i < 256u; i++) {
+        u32 wanted = (i >= 0xD1 && i < 0xD6) || (i >= 0xDA && i < 0xDE) || (i >= 0xED && i < 0xF4);
+        if (reset_pages[i] != wanted) correct = 0u;
+    }
+    CHECK(correct, "t114_factory_wipe_extra_ranges");
+
+    /* T-Echo factory wipe extra: fallback 0x9C..0x9E + legacy 0xDA..0xDE; NEVER 0xED..0xF4 installer! */
+    memset(reset_pages, 0, sizeof(reset_pages));
+    g_board_desc_mut.board_id = BOARD_TECHO;
+    g_board_desc_mut.flash_data_addr = 0x000DA000u;
+    g_board_desc_mut.comp_store_base = 0x01010000u;
+    g_board_desc_mut.comp_store_size = 0x00100000u;
+    CHECK(app_plat_comp_factory_wipe_extra(&fl), "techo_factory_wipe_extra_ok");
+    correct = 1u;
+    for (u32 i = 0; i < 256u; i++) {
+        u32 wanted = (i >= 0x9C && i < 0x9E) || (i >= 0xDA && i < 0xDE);
+        if (reset_pages[i] != wanted) correct = 0u;
+    }
+    CHECK(correct, "techo_factory_wipe_preserves_0xED000_installer");
+    memset(&g_board_desc_mut, 0, sizeof(g_board_desc_mut));
+    t_pass("t114_and_techo_factory_wipe_extra_maps");
 }
 
 extern u32 hal_flash_write(u32 addr, const u8 *src, u32 len);
@@ -195,8 +228,35 @@ static void test_nvmc_tail_and_range(void) {
     }
     CHECK(hal_flash_write(0x00025FFCu, src, 4u) != 0u, "nvmc_softdevice_write_refused");
     CHECK(hal_flash_write(0x000F3FFCu, src, 8u) != 0u, "nvmc_bootloader_write_refused");
+    CHECK(hal_flash_write(0x000F3FFCu, src, 5u) != 0u, "nvmc_tail_crossing_bootloader_refused");
+    CHECK(hal_flash_write(0x000A0001u, src, 4u) != 0u, "nvmc_unaligned_dst_refused");
+    CHECK(hal_flash_write(0x000A0001u, src, 5u) != 0u, "nvmc_unaligned_tail_dst_refused");
     CHECK(hal_flash_erase_sector(0x00025000u) != 0u, "nvmc_softdevice_erase_refused");
     CHECK(hal_flash_erase_sector(0x000F4000u) != 0u, "nvmc_bootloader_erase_refused");
+
+    /* Dirty non-0xFF bytes at comp_store_base must NOT lock out native provisioning on T114/T-Echo */
+    CHECK_EQ(map_at(0x0008F000u, 0x2000u), 0x0008F000u, "t114_map_comp_base");
+    memset((void *)(uintptr_t)0x0008F000u, 0xA5, 0x2000u);
+    g_board_desc_mut.board_id = BOARD_T114;
+    g_board_desc_mut.comp_store_base = 0x0008F000u;
+    g_board_desc_mut.comp_store_size = 0x00042000u;
+    u32 nb = 0u, ns = 0u;
+    CHECK_EQ(app_plat_comp_init_native_id_addr(&nb, &ns), 1u, "t114_dirty_flash_allows_init");
+    CHECK_EQ(nb, 0x0008F000u, "t114_init_base");
+    CHECK_EQ(ns, 0x00042000u, "t114_init_size");
+
+    /* QSPI dirty flash on T-Echo: allowed when readable, refused on read I/O error */
+    memset(qspi_mem, 0x5A, sizeof(qspi_mem));
+    g_board_desc_mut.board_id = BOARD_TECHO;
+    g_board_desc_mut.comp_store_base = 0x01000000u;
+    g_board_desc_mut.comp_store_size = 0x00100000u;
+    qspi_read_rc = 0u;
+    CHECK_EQ(app_plat_comp_init_native_id_addr(&nb, &ns), 1u, "techo_dirty_qspi_allows_init");
+    qspi_read_rc = 1u;
+    CHECK_EQ(app_plat_comp_init_native_id_addr(&nb, &ns), 0u, "techo_qspi_read_err_refuses_init");
+    qspi_read_rc = 0u;
+    memset(&g_board_desc_mut, 0, sizeof(g_board_desc_mut));
+
     sd_enabled = was;
     t_pass("arm_nvmc_tail_and_protected_ranges");
 }

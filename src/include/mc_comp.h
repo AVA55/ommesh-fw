@@ -189,6 +189,7 @@ extern u32          g_comp_mcrs_base;
 extern u32          g_comp_mcrs_size;
 extern u32          g_comp_mclg_off;
 extern u32          g_comp_mcrs_lent;
+extern u8           g_comp_mcrs_io_err;
 extern u32          g_comp_bonds_len;
 extern u8           g_comp_bonds_buf[200];
 extern u8           g_comp_autoadd_cfg;
