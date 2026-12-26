@@ -1212,6 +1212,32 @@ static void test_cpu_admin_packet(void) {
     wr_le32(t_node_r + NODE_OFF_LAST_ADMIN_TS, ts);
 }
 
+static void test_cpu_trim_recovery(void) {
+    static const char *const lower[] = {"set cpu.freq 80", "set cpu.freq 160", "set cpu.freq auto"};
+    for (u32 awake = 0u; awake < 2u; ++awake) {
+        hal_cpu_wifi_clock(awake);
+        for (u32 reg = 4u; reg <= 6u; reg += 2u) {
+            for (u32 i = 0u; i < sizeof(lower) / sizeof(lower[0]); ++i) {
+                u32 n = rptr_cmd("set cpu.freq 240");
+                expect_cond("CPU: start at high bias", str_eq_n(t_resp, n, "OK") &&
+                            cpu_test_ticks == 240u && cpu_test_trim[reg] == 28u, "240");
+                cpu_test_stuck = reg; /* one of RTC/DIG ignores the restore write */
+                n = rptr_cmd(lower[i]);
+                expect_cond("CPU: partial restore reports error and drops to auto",
+                            str_pfx_n(t_resp, n, "Error:") && !mc_cpu_freq_mode() &&
+                            hal_cpu_freq_get() == (awake ? 80u : 40u) &&
+                            cpu_test_trim[reg] == 28u, "auto");
+                cpu_test_stuck = 0u;
+                mc_cpu_freq_guard(250);
+                expect_cond("CPU: guard recovers trim without raising clock",
+                            cpu_test_trim[4] == 26u && cpu_test_trim[6] == 27u &&
+                            cpu_test_ticks == (awake ? 80u : 40u) && !mc_cpu_freq_mode(), "normal");
+            }
+        }
+    }
+    hal_cpu_wifi_clock(0u);
+}
+
 static void test_cpu_recovery(void) {
     rptr_cmd("set cpu.freq 160");
     mc_cpu_freq_prepare_reboot();
@@ -1350,6 +1376,7 @@ static void test_cpu_frequency(void) {
     hal_cpu_wifi_clock(0u);
     n = rptr_cmd("get cpu.freq");
     expect_eq("CPU: fixed 80 without Wi-Fi", t_resp, n, "> 80 current=80 MHz");
+    test_cpu_trim_recovery();
     cpu_test_efuse[0] = 1u << 24;
     cpu_test_efuse[2] = 20u << 11;
     n = rptr_cmd("set cpu.freq 240");

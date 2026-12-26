@@ -124,8 +124,11 @@ static bool set_bias(Bias bias) {
     return trim_read(TRIM_RTC) == bias.rtc && trim_read(TRIM_DIG) == bias.dig;
 }
 
-static void restore_bias(void) {
-    if (normal_bias.dig && set_bias(normal_bias)) normal_bias = (Bias){0u, 0u};
+static bool restore_bias(void) {
+    if (!normal_bias.dig) return true;
+    if (!set_bias(normal_bias)) return false;
+    normal_bias = (Bias){0u, 0u};
+    return true;
 }
 
 u32 hal_cpu_freq_get(void) {
@@ -198,7 +201,9 @@ static bool switch_clock(u32 mhz) {
     }
     u32 actual = ok ? target : old;
     update_ticks(actual);
-    if (actual != 240u) restore_bias();
+    /* A failed trim readback must cancel the override. Keep the lower clock
+     * and the saved trim so the auto guard can retry without returning to 240. */
+    if (actual != 240u && !restore_bias()) ok = false;
     if (!ok || target < old) set_ldo(actual);
 done:
     if (resume_hop) HOP_CTRL &= ~HOP_PAUSE;
@@ -231,7 +236,7 @@ bool mc_cpu_freq_apply(u32 mhz, i32 temp_dc) {
      * The stock 40/80 MHz paths also work if clock readback is unavailable. */
     fixed_mhz = 0u;
     if (!switch_clock(0u)) hal_cpu_wifi_clock(wifi_awake);
-    return !mhz && hal_cpu_freq_get() == (wifi_awake ? 80u : 40u);
+    return !mhz && !normal_bias.dig && hal_cpu_freq_get() == (wifi_awake ? 80u : 40u);
 }
 
 /* True only when an active override was cancelled, never re-arm on cooling. */
@@ -254,8 +259,8 @@ bool mc_cpu_freq_guard(i32 temp_dc) {
 void mc_cpu_freq_prepare_reboot(void) {
     u32 mhz = fixed_mhz;
     reboot_request = 0u;
-    if (mhz && hal_cpu_freq_get() == mhz && mc_cpu_freq_apply(0u, MC_TEMP_INVALID) &&
-        !normal_bias.dig) reboot_request = REBOOT_TAG | mhz;
+    if (mhz && hal_cpu_freq_get() == mhz && mc_cpu_freq_apply(0u, MC_TEMP_INVALID))
+        reboot_request = REBOOT_TAG | mhz;
 }
 
 void mc_cpu_freq_boot(i32 temp_dc) {
