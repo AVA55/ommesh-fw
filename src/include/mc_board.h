@@ -137,7 +137,7 @@ static inline bool mc_heltec_v4_has_kct8103l(void) {
  * V4.0 and V4.2, so only KCT8103L identifies a specific revision. */
 static inline const char *mc_board_model(u8 board_id, const char *fallback) {
     if (board_id != BOARD_HELTEC_V4) return fallback;
-    return mc_heltec_v4_has_kct8103l() ? "Heltec V4.3 OLED" : "Heltec V4 OLED";
+    return mc_heltec_v4_has_kct8103l() ? "Heltec V4.3" : "Heltec V4";
 }
 
 static inline u32 mc_board_has_cap(u32 cap) {
