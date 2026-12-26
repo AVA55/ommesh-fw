@@ -9,6 +9,7 @@
  *   - Real LoRa flood/direct forwarding + remote admin (`mc_repeater_rx_admin_pkt`)
  * ============================================================================ */
 #include "emu_hal.h"
+#include "mc_board.h"
 
 /* Assembly Repeater & Sensor prototypes */
 extern u32  mc_repeater_cli(void *node, const u8 *in, u32 in_len, u8 *out, u32 out_cap);
@@ -94,7 +95,8 @@ static void rptr_dispatch_frame(void) {
         p[0] = RESP_CODE_DEVICE_INFO;
         p[1] = 14u; /* firmware_ver_code */
         p[2] = 8u;  /* max_contacts / 2 */
-        memcpy(p + 20, "ommesh-fw Repeater", 18u);
+        u32 pos = 0u;
+        mc_buf_puts(p + 20, 40u, &pos, mc_board_model(g_node[NODE_OFF_BOARD_ID], "ommesh-fw Repeater"));
 
         u8 ver_tmp[64];
         u32 vn = mc_repeater_cli(g_node, (const u8 *)"ver", 3u, ver_tmp, sizeof(ver_tmp) - 1u);

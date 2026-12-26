@@ -200,7 +200,9 @@ u32 mc_cli_format_mcep(NodeState *node, u8 *resp, u32 cap) {
             }
             mc_buf_puts(resp, cap, &pos, " local, ");
             u8 bid = buf[3];
-            mc_buf_puts(resp, cap, &pos, (bid >= 1u && bid <= 10u) ? k_mcep_board_names[bid - 1u] : "ommesh-fw");
+            const char *name = (bid >= 1u && bid <= 10u) ? k_mcep_board_names[bid - 1u] : "ommesh-fw";
+            if (bid == MCEP_BOARD_HELTEC_V4) name = mc_cli_board_name(BOARD_HELTEC_V4, name);
+            mc_buf_puts(resp, cap, &pos, name);
             mc_buf_putc(resp, cap, &pos, '/');
             mc_buf_puts(resp, cap, &pos, (buf[4] == MCEP_ROLE_COMPANION) ? "companion" : "repeater");
             mc_buf_puts(resp, cap, &pos, ", ");

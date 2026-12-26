@@ -9,6 +9,7 @@
  * ============================================================================ */
 #include "test_harness.h"
 #include "mc_core.h"
+#include "mc_board.h"
 
 /* --- Part 1: WPA2 Crypto prototypes --- */
 extern void mc_sha1(const u8 *data, u32 len, u8 *out20);
@@ -133,6 +134,11 @@ extern void mc_wifi_rt_set_node(void *node);
 /* Exercise the device query fallback without starting the MQTT poller. */
 NodeState g_node_state;
 CliPrefs  g_cli_prefs;
+const McBoardDesc g_board_desc = {
+    .board_id = BOARD_HELTEC_V4, .mcep_board_id = MCEP_BOARD_HELTEC_V4,
+    .name_ptr = "Heltec V4", .mfr_ptr = "ommesh-fw ESP32-S3",
+};
+u32 g_fem_kind;
 extern i32  mc_wifi_rt_mqtt_push(const u8 *raw, u32 raw_len, u32 rx_meta);
 extern void mc_wifi_rt_mqtt_request_status(void);
 extern void mc_wifi_rt_set_noise_floor(i32 nf);
@@ -1257,6 +1263,8 @@ static void test_wifi_apps(void) {
 
         /* Send TWO pipelined frames in ONE TCP segment: CMD_DEVICE_QUERY + REQ_TYPE_OTA_INFO */
         g_node_state.role = MC_ADV_TYPE_CHAT;
+        g_node_state.board_id = BOARD_HELTEC_V4;
+        g_fem_kind = 1u; /* KCT8103L */
         const u8 pipe[9] = { '<', 2, 0, 22, 3, '<', 1, 0, 0xF5 };
         u32 pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe, sizeof(pipe), eth_rep);
         g_hal_tx_qn = 0; g_hal_tx_len = 0;
@@ -1275,6 +1283,8 @@ static void test_wifi_apps(void) {
         CHECK_EQ(app_in[6], COMP_MAX_CHANNELS, "TCP companion channel capacity");
         CHECK_EQ(rd_le32(app_in + 7u), 0u, "TCP leaves the pairing field empty");
         CHECK_MEM(app_in + 11u, "2026-12-04\0", 12u, "TCP companion build field");
+        static const u8 model_v43[40] = "Heltec V4.3 OLED";
+        CHECK_MEM(app_in + 23u, model_v43, 40u, "TCP companion V4.3 model with padding");
         u8 version[20] = {0};
         u32 version_len = sizeof(OMMESH_FW_VER_RS) - 1u;
         memcpy(version, OMMESH_FW_VER_RS, version_len < sizeof(version) ? version_len : sizeof(version));
@@ -1354,6 +1364,7 @@ static void test_wifi_apps(void) {
 
         /* ESP repeaters have their own legacy DEVICE_INFO layout on the serial port. */
         g_node_state.role = MC_ADV_TYPE_REPEATER;
+        g_fem_kind = 0u; /* GC1109 */
         pseg = mc_tcp_send(ap_net, (u32)cli_sk, pipe, 5u, eth_rep);
         g_hal_tx_qn = 0; g_hal_tx_len = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, pseg, g_hal_rx_buf, sizeof(g_hal_rx_buf));
@@ -1366,8 +1377,11 @@ static void test_wifi_apps(void) {
         CHECK_EQ(app_in[5], 100u, "TCP repeater contact field");
         CHECK_EQ(app_in[6], 8u, "TCP repeater channel field");
         CHECK_MEM(app_in + 11u, "2026-12-06\0", 12u, "TCP repeater build field");
+        static const u8 model_v4[40] = "Heltec V4 OLED";
+        CHECK_MEM(app_in + 23u, model_v4, 40u, "TCP repeater GC1109 model with padding");
         CHECK_MEM(app_in + 63u, version, 20u, "TCP repeater version");
         g_node_state.role = 0u;
+        g_node_state.board_id = 0u;
 
         /* Close TCP connection -> STA must auto-reopen :5000 listener in TCP_ST_LISTEN */
         u32 fseg = mc_tcp_close(ap_net, (u32)cli_sk, eth_rep);
@@ -1446,10 +1460,10 @@ static void test_wifi_apps(void) {
         CHECK_EQ(mc_mqtt_format_packet_json(mq_node, observer_rx, sizeof(observer_rx), rx_meta, mq_buf, 12), 0u,
                  "observer does not publish truncated json");
 
-        jl = mc_mqtt_format_status_json(mq_node, (const u8 *)"Heltec V4", -115, 1, mq_buf, sizeof(mq_buf));
+        jl = mc_mqtt_format_status_json(mq_node, model_v43, -115, 1, mq_buf, sizeof(mq_buf));
         CHECK(jl > 250 && jl < 600, "MQTT status online JSON len");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"status\":\"online\",\"timestamp\":\"2025-06-15T15:06:40.000000\"") >= 0, "status online ts");
-        CHECK(t_strfind((const char *)mq_buf, jl, "\"model\":\"Heltec V4\",\"firmware_version\":\"ommesh-fw #" MCFW_VERSION_STR "\"") >= 0, "status model+fw");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"model\":\"Heltec V4.3 OLED\",\"firmware_version\":\"ommesh-fw #" MCFW_VERSION_STR "\"") >= 0, "status model+fw");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"client_version\":\"") >= 0, "status client_version commit");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"radio\":\"868.731000,62.5,7,7\"") >= 0, "status radio string");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"stats\":{\"battery_mv\":4120,\"uptime_secs\":123,\"errors\":2,\"queue_len\":0,\"noise_floor\":-115,\"tx_air_secs\":0,\"rx_air_secs\":0,\"recv_errors\":2}}") >= 0, "status stats block");
@@ -1458,12 +1472,13 @@ static void test_wifi_apps(void) {
         mc_stats_note_tx_packet(0, 122750u);
         mc_stats_note_tx_packet(0, 500u);
         mc_stats_note_rx_radio(-95, -6, 456500u);
-        jl = mc_mqtt_format_status_json(mq_node, (const u8 *)"Heltec V4", -115, 1, mq_buf, sizeof(mq_buf));
+        jl = mc_mqtt_format_status_json(mq_node, model_v4, -115, 1, mq_buf, sizeof(mq_buf));
         CHECK(t_strfind((const char *)mq_buf, jl, "\"tx_air_secs\":123,\"rx_air_secs\":456,") >= 0,
               "status reports accumulated radio airtime in whole seconds");
 
-        jl = mc_mqtt_format_status_json(mq_node, (const u8 *)"Heltec V4", -115, 0, mq_buf, sizeof(mq_buf));
+        jl = mc_mqtt_format_status_json(mq_node, model_v4, -115, 0, mq_buf, sizeof(mq_buf));
         CHECK(t_strfind((const char *)mq_buf, jl, "\"status\":\"offline\"") >= 0, "status offline");
+        CHECK(t_strfind((const char *)mq_buf, jl, "\"model\":\"Heltec V4 OLED\"") >= 0, "status offline model");
         CHECK(t_strfind((const char *)mq_buf, jl, "\"stats\"") < 0, "status offline omits stats");
         t_pass("MQTT Uplink Formatters (topic, packet JSON, status JSON, Hinnant UTC)");
 
@@ -1473,6 +1488,7 @@ static void test_wifi_apps(void) {
         i32 brk_sk = mc_tcp_listen(ap_net, TCP_PORT_MQTT, TCP_ROLE_MQTT1);
         CHECK(brk_sk >= 0, "Mock MQTT broker listening on :1883");
 
+        mq_node[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
         mc_wifi_rt_set_node(mq_node);
         mc_wifi_rt_set_noise_floor(-115);
         wr_le32(g_wifi_net + NET_OFF_SNTP_EPOCH, 1750000100u);
@@ -1546,6 +1562,8 @@ static void test_wifi_apps(void) {
         CHECK(app_l > 300u && mq_rx_app[0] == 0x33u, "MQTT PUBLISH status QoS1+Retain (0x33)");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "/status") >= 0, "Status topic /status");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"status\":\"online\"") >= 0, "Status online payload");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"model\":\"Heltec V4 OLED\"") >= 0,
+              "manual Ommesh status identifies GC1109");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"battery_mv\":4120") >= 0, "Status battery_mv");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"tx_air_secs\":123,\"rx_air_secs\":456,") >= 0,
               "manual Ommesh status carries TX/RX airtime");
@@ -1658,6 +1676,7 @@ static void test_wifi_apps(void) {
         CHECK(brk_om >= 0 && brk_mct >= 0, "Dual-MQTT: two mock :1883 listeners ready");
 
         /* Enable both meshcoretel (0x01) + ommesh (0x08) */
+        g_fem_kind = 1u;
         g_rptr_mqtt_brokers = 0x09u;
         g_hal_tx_qn = 0; g_hal_rx_len = 0;
         mc_wifi_rt_poll(17100u);
@@ -1712,6 +1731,8 @@ static void test_wifi_apps(void) {
         el = mc_wifi_unwrap_data(ap_mac_st, g_hal_tx_q[0], g_hal_tx_ql[0], eth_tmp, sizeof(eth_tmp));
         tx_l = 0; app_l = 0;
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 17145u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"model\":\"Heltec V4.3 OLED\"") >= 0,
+              "automatic Ommesh status identifies KCT8103L");
         g_hal_tx_qn = 0;
         g_hal_rx_len = mc_wifi_wrap_data(ap_mac_st, eth_rep, tx_l, g_hal_rx_buf, sizeof(g_hal_rx_buf));
         mc_wifi_rt_poll(17150u);
@@ -1792,6 +1813,8 @@ static void test_wifi_apps(void) {
         mc_net_rx_eth(ap_net, eth_tmp, (u32)el, 17215u, eth_rep, &tx_l, mq_rx_app, &app_l, &app_sk);
         CHECK(app_l > 300u && mq_rx_app[0] == 0x33u && t_strfind((const char *)mq_rx_app, app_l, "/status") >= 0,
               "Dual-MQTT: meshcoretel status QoS1+Retain");
+        CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"model\":\"Heltec V4.3 OLED\"") >= 0,
+              "automatic MeshCoreTel status identifies KCT8103L");
         CHECK(t_strfind((const char *)mq_rx_app, app_l, "\"tx_air_secs\":123,\"rx_air_secs\":456,") >= 0,
               "automatic MeshCoreTel status carries TX/RX airtime");
         g_hal_tx_qn = 0;
