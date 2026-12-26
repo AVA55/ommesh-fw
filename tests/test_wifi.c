@@ -1383,6 +1383,29 @@ static void test_wifi_apps(void) {
         g_node_state.role = 0u;
         g_node_state.board_id = 0u;
 
+        /* Verify non-V4 and fallback selection in mc_board_desc_model() (used by wrt_board_model). */
+        {
+            static const McBoardDesc non_v4 = {
+                .board_id = BOARD_HELTEC_V3, .mcep_board_id = MCEP_BOARD_HELTEC_V3,
+                .name_ptr = "Heltec V3", .mfr_ptr = "ommesh-fw ESP32-S3",
+            };
+            static const McBoardDesc no_str = {
+                .board_id = BOARD_T3S3, .mcep_board_id = MCEP_BOARD_T3S3,
+            };
+            g_fem_kind = 1u; /* KCT8103L flag must not affect non-V4 targets */
+            const char *m = mc_board_desc_model(&non_v4, false, "ommesh-fw");
+            CHECK_MEM(m, "Heltec V3", sizeof("Heltec V3"), "non-V4 repeater/MQTT model uses name_ptr");
+            m = mc_board_desc_model(&non_v4, true, "ommesh-fw");
+            CHECK_MEM(m, "ommesh-fw ESP32-S3", sizeof("ommesh-fw ESP32-S3"), "non-V4 companion model uses mfr_ptr");
+            m = mc_board_desc_model(&no_str, false, "ommesh-fw");
+            CHECK_MEM(m, "ommesh-fw", sizeof("ommesh-fw"), "non-V4 NULL name_ptr falls back");
+            m = mc_board_desc_model(&no_str, true, "ommesh-fw");
+            CHECK_MEM(m, "ommesh-fw", sizeof("ommesh-fw"), "non-V4 NULL mfr_ptr falls back");
+            m = mc_board_desc_model(NULL, false, "ommesh-fw");
+            CHECK_MEM(m, "ommesh-fw", sizeof("ommesh-fw"), "NULL board desc falls back");
+            g_fem_kind = 0u;
+        }
+
         /* Close TCP connection -> STA must auto-reopen :5000 listener in TCP_ST_LISTEN */
         u32 fseg = mc_tcp_close(ap_net, (u32)cli_sk, eth_rep);
         g_hal_tx_qn = 0;

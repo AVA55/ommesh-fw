@@ -129,15 +129,32 @@ static inline const McBoardDesc *mc_board_desc(void) {
 
 /* GPIO2 identifies the FEM at boot. The user can switch the LNA off on V4.3. */
 static inline bool mc_heltec_v4_has_kct8103l(void) {
+#if MC_HAS_WIFI
     const u32 *kind = (const u32 *)mc_weak_ptr((void *)&g_fem_kind);
     return kind && *kind == 1u;
+#else
+    return false;
+#endif
 }
 
 /* MQTT and DEVICE_INFO use the observer model names. GC1109 is shared by
  * V4.0 and V4.2, so only KCT8103L identifies a specific revision. */
 static inline const char *mc_board_model(u8 board_id, const char *fallback) {
-    if (board_id != BOARD_HELTEC_V4) return fallback;
-    return mc_heltec_v4_has_kct8103l() ? "Heltec V4.3" : "Heltec V4";
+#if MC_HAS_WIFI
+    if (board_id == BOARD_HELTEC_V4) {
+        return mc_heltec_v4_has_kct8103l() ? "Heltec V4.3" : "Heltec V4";
+    }
+#else
+    (void)board_id;
+#endif
+    return fallback;
+}
+
+static inline const char *mc_board_desc_model(const McBoardDesc *bd, bool companion,
+                                              const char *fallback) {
+    if (!bd) return fallback;
+    const char *name = companion ? bd->mfr_ptr : bd->name_ptr;
+    return mc_board_model(bd->board_id, name ? name : fallback);
 }
 
 static inline u32 mc_board_has_cap(u32 cap) {

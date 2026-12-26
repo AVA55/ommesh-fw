@@ -873,10 +873,7 @@ u32  mc_wifi_rt_is_active(void)      { return g_wifi_active; }
 void mc_wifi_rt_set_node(void *node) { g_wifi_node_ptr = (NodeState *)node; }
 
 static const char *wrt_board_model(bool companion) {
-    const McBoardDesc *bd = mc_board_desc();
-    if (!bd) return k_fw_brand;
-    const char *name = companion ? bd->mfr_ptr : bd->name_ptr;
-    return mc_board_model(bd->board_id, name ? name : k_fw_brand);
+    return mc_board_desc_model(mc_board_desc(), companion, k_fw_brand);
 }
 
 static u32 wrt_om_ip(void) {

@@ -14,9 +14,15 @@ extern u32  g_fem_lna_en   __attribute__((weak));
 extern void hal_radio_fem_mode(u32 mode) __attribute__((weak));
 
 const char *mc_cli_board_name(u8 board_id, const char *fallback) {
-    if (board_id != BOARD_HELTEC_V4) return fallback;
-    /* Report the detected FEM variant without changing the OTA board ID. */
-    return mc_heltec_v4_has_kct8103l() ? "heltec-v4.3" : "heltec-v4";
+#if MC_HAS_WIFI
+    if (board_id == BOARD_HELTEC_V4) {
+        /* Report the detected FEM variant without changing the OTA board ID. */
+        return mc_heltec_v4_has_kct8103l() ? "heltec-v4.3" : "heltec-v4";
+    }
+#else
+    (void)board_id;
+#endif
+    return fallback;
 }
 
 static bool board_has_fem_rxgain(const NodeState *node) {
