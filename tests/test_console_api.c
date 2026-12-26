@@ -309,6 +309,8 @@ static void to_hex_lower(const u8 *src, u32 n, char *dst) {
 
 /* ---------- Command Invokers ---------- */
 
+static u32 comp_bin_cmd(const u8 *body, u32 blen);
+
 static u32 rptr_cmd(const char *cmd) {
     g_rptr_cli_sender_ts = 0u;
     memset(t_resp, 0, sizeof(t_resp));
@@ -545,17 +547,45 @@ static void test_sec03_info_identity_acl(void) {
     u32 saved_lna = g_fem_lna_en;
     t_node_r[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
     t_node_c[NODE_OFF_BOARD_ID] = BOARD_HELTEC_V4;
+    const u8 query[] = {CMD_DEVICE_QUERY};
+    const u8 info[] = {MCEP_OPCODE, MCEP_SUB_INFO};
+    static const u8 model_v4[40] = "Heltec V4";
+    static const u8 model_v43[40] = "Heltec V4.3";
     g_fem_kind = 0u; /* GC1109 */
     n = rptr_cmd("board");
     expect_eq("rptr: board GC1109", t_resp, n, "heltec-v4");
     n = comp_cmd("board");
     expect_eq("comp: board GC1109", t_resp, n, "heltec-v4");
+    n = comp_bin_cmd(query, sizeof(query));
+    expect_cond("comp: GC1109 DEVICE_INFO", n == 85u && t_out[3] == RESP_CODE_DEVICE_INFO &&
+                memcmp(t_out + 23u, model_v4, 40u) == 0, (const char *)model_v4);
+    n = comp_bin_cmd(info, sizeof(info));
+    expect_cond("comp: GC1109 keeps V4 wire ID", n > 6u && t_out[3] == MCEP_OPCODE &&
+                t_out[6] == MCEP_BOARD_HELTEC_V4, "MCEP V4");
+    n = rptr_cmd("mcep");
+    expect_has("rptr: mcep GC1109", t_resp, n, "heltec-v4/repeater");
     g_fem_kind = 1u; /* KCT8103L */
     g_fem_lna_en = 0u;
     n = rptr_cmd("board");
     expect_eq("rptr: board KCT8103L with LNA off", t_resp, n, "heltec-v4.3");
     n = comp_cmd("board");
     expect_eq("comp: board KCT8103L with LNA off", t_resp, n, "heltec-v4.3");
+    n = comp_bin_cmd(query, sizeof(query));
+    expect_cond("comp: KCT8103L DEVICE_INFO with LNA off", n == 85u && t_out[3] == RESP_CODE_DEVICE_INFO &&
+                memcmp(t_out + 23u, model_v43, 40u) == 0, (const char *)model_v43);
+    n = comp_bin_cmd(info, sizeof(info));
+    expect_cond("comp: KCT8103L keeps V4 wire ID", n > 6u && t_out[3] == MCEP_OPCODE &&
+                t_out[6] == MCEP_BOARD_HELTEC_V4, "MCEP V4");
+    n = rptr_cmd("mcep");
+    expect_has("rptr: mcep KCT8103L", t_resp, n, "heltec-v4.3/repeater");
+    n = comp_cmd("mcrs");
+    expect_has("comp: mcrs KCT8103L", t_resp, n, "heltec-v4.3/companion");
+    t_node_c[NODE_OFF_BOARD_ID] = BOARD_T114;
+    n = comp_bin_cmd(query, sizeof(query));
+    expect_cond("comp: other board keeps DEVICE_INFO fallback", n == 85u &&
+                memcmp(t_out + 23u, "ommesh-fw", sizeof("ommesh-fw")) == 0, "ommesh-fw");
+    n = comp_cmd("mcep");
+    expect_has("comp: T114 wire ID is not a V4 board ID", t_resp, n, "t114/companion");
     t_node_r[NODE_OFF_BOARD_ID] = BOARD_T096;
     n = rptr_cmd("board");
     expect_eq("rptr: board other target with KCT8103L test flag", t_resp, n, "t096");

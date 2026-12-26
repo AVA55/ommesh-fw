@@ -1410,7 +1410,7 @@ u32 app_plat_radio_rx_gate(u32 now_ms) {
 void app_plat_rptr_device_info(u8 *dst82) {
     dst82[2] = 100u;
     dst82[3] = 8u;
-    const char *bname = g_board_desc.name_ptr;
+    const char *bname = mc_board_model(g_board_desc.board_id, g_board_desc.name_ptr);
     app_rt_strlcpy(dst82 + 8,  OMMESH_ESP_RPTR_BUILD, 12u);
     app_rt_strlcpy(dst82 + 20, bname ? bname : "ESP32", 40u);
     app_rt_strlcpy(dst82 + 60, OMMESH_FW_VER_RS, 20u);

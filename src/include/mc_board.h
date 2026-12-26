@@ -121,9 +121,23 @@ _Static_assert(offsetof(McBoardDesc, ota_stage_kind)  == BDESC_OTA_STAGE_KIND,  
 _Static_assert(offsetof(McBoardDesc, flash_mb)        == BDESC_FLASH_MB,        "flash_mb offset");
 
 extern const McBoardDesc g_board_desc __attribute__((weak));
+extern u32 g_fem_kind __attribute__((weak));
 
 static inline const McBoardDesc *mc_board_desc(void) {
     return (const McBoardDesc *)mc_weak_ptr((void *)&g_board_desc);
+}
+
+/* GPIO2 identifies the FEM at boot. The user can switch the LNA off on V4.3. */
+static inline bool mc_heltec_v4_has_kct8103l(void) {
+    const u32 *kind = (const u32 *)mc_weak_ptr((void *)&g_fem_kind);
+    return kind && *kind == 1u;
+}
+
+/* MQTT and DEVICE_INFO use the observer model names. GC1109 is shared by
+ * V4.0 and V4.2, so only KCT8103L identifies a specific revision. */
+static inline const char *mc_board_model(u8 board_id, const char *fallback) {
+    if (board_id != BOARD_HELTEC_V4) return fallback;
+    return mc_heltec_v4_has_kct8103l() ? "Heltec V4.3" : "Heltec V4";
 }
 
 static inline u32 mc_board_has_cap(u32 cap) {

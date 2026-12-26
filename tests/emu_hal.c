@@ -260,6 +260,7 @@ void emu_node_init_defaults(u8 *node, const u8 *seed32, const char *name, u8 rol
     node[NODE_OFF_NAME + nlen] = 0;
 
     node[NODE_OFF_ROLE] = role;
+    node[NODE_OFF_BOARD_ID] = g_board_desc[BDESC_BOARD_ID]; /* Same internal ID as app_rt_boot. */
     wr_le16(node + NODE_OFF_FLAGS,
             (u16)(((role == MC_ADV_TYPE_REPEATER) ? 1u : 0u) |
                   ((u16)MC_DEFAULT_PATH_HASH_MODE << NODE_FLAG_HASH_MODE_SHIFT)));

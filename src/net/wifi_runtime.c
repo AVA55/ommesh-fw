@@ -872,6 +872,13 @@ u32  mc_wifi_rt_get_init_fails(void) { return g_wifi_init_fails; }
 u32  mc_wifi_rt_is_active(void)      { return g_wifi_active; }
 void mc_wifi_rt_set_node(void *node) { g_wifi_node_ptr = (NodeState *)node; }
 
+static const char *wrt_board_model(bool companion) {
+    const McBoardDesc *bd = mc_board_desc();
+    if (!bd) return k_fw_brand;
+    const char *name = companion ? bd->mfr_ptr : bd->name_ptr;
+    return mc_board_model(bd->board_id, name ? name : k_fw_brand);
+}
+
 static u32 wrt_om_ip(void) {
     if (g_wifi_om_ip != 0u) return g_wifi_om_ip;
 #if !defined(ROLE_COMPANION)
@@ -1064,11 +1071,6 @@ static u32 wrt_mqtt_publish(u32 idx, const NodeState *node, const char *leaf,
     b->tx_ms      = now_ms;
     wrt_ps_hold_awake(now_ms, 500u);
     return 1u;
-}
-
-static const u8 *wrt_board_model_cstr(void) {
-    const McBoardDesc *bd = mc_board_desc();
-    return (bd && bd->name_ptr) ? (const u8 *)bd->name_ptr : 0;
 }
 
 static void wrt_mct_dns_poll(u32 now_ms) {
@@ -1305,7 +1307,7 @@ static void wrt_mqtt_poll_one(u32 idx, const NodeState *node, u32 dst_ip, u32 no
     if (b->st_due != 0u || (st_en != 0u && (u32)(now_ms - b->st_ms) >= 300000u)) {
         b->st_due = 0u;
         b->st_ms  = now_ms;
-        u32 jlen = mc_mqtt_format_status_json(node, wrt_board_model_cstr(),
+        u32 jlen = mc_mqtt_format_status_json(node, (const u8 *)wrt_board_model(false),
                                               g_wifi_mqtt_nf, 1u,
                                               g_wifi_mqtt_json, sizeof(g_wifi_mqtt_json));
         wrt_mqtt_publish(idx, node, "status", g_wifi_mqtt_json, jlen, 1u, now_ms);
@@ -1796,9 +1798,7 @@ static u32 wrt_comp_rx(u32 sock, const u8 *data, u32 rem, u32 now_ms) {
                         /* Match the serial metadata for this role. Leave the pairing field zero. */
                         const char *date = companion ? OMMESH_COMP_BUILD : OMMESH_ESP_RPTR_BUILD;
                         for (u32 k = 0u; k < 12u && date[k]; k++) body[8u + k] = (u8)date[k];
-                        const McBoardDesc *bd = mc_board_desc();
-                        const char *mname = bd ? (companion ? bd->mfr_ptr : bd->name_ptr) : NULL;
-                        if (!mname) mname = k_fw_brand;
+                        const char *mname = wrt_board_model(companion);
                         for (u32 k = 0u; k < 40u && mname[k]; k++) body[20u + k] = (u8)mname[k];
                         for (u32 k = 0u; k < 20u && k_fw_ver[k]; k++) body[60u + k] = (u8)k_fw_ver[k];
                         body[80] = nd ? (u8)(nd->flags & 1u) : 0u;

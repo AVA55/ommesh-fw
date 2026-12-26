@@ -580,7 +580,7 @@ u32 mc_companion_handle_frame(NodeState *node, const u8 *in_frame, u32 in_len,
                           (!bd && node->board_id == BOARD_PROMICRO))) pin = 123456u;
         cmp_put32(&w, pin);
         cmp_put_str_padded(&w, k_cmp_build, 12u);
-        cmp_put_str_padded(&w, comp_mfr_str(), 40u);
+        cmp_put_str_padded(&w, mc_board_model(node->board_id, comp_mfr_str()), 40u);
         cmp_put_str_padded(&w, k_cmp_fw,    20u);
         cmp_put8(&w, (u8)(node->flags & 1u));
         cmp_put8(&w, g_comp_hash_mode);

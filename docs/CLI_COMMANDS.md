@@ -34,6 +34,22 @@
 | `mcep features` (алиас `get features`) | `> <имя>:<версия> ...` (например `> screen:1 led:1 adc_mult:1 ota:1 ...`) |
 | MQTT JSON (`mqtt_uplink.c`) | `"firmware_version": "ommesh-fw #<N>"`, `"client_version": "<git-short-sha>"` (тогда как CLI `get mqtt.client_version` возвращает `> ommesh-fw <N>`) |
 
+### Как различить Heltec V4 и V4.3
+
+При запуске прошивка определяет тип усилителя (FEM) по уровню сигнала на GPIO2. Настройка
+`radio.fem.rxgain` на название модели не влияет.
+
+| FEM | `board` и плата в ответе `mcep` / `mcrs` | `DEVICE_INFO` и поле `model` в MQTT `/status` |
+|---|---|---|
+| GC1109 (V4.0 и V4.2) | `heltec-v4` | `Heltec V4` |
+| KCT8103L (V4.3) | `heltec-v4.3` | `Heltec V4.3` |
+
+Репитер и компаньон возвращают модель по USB, BLE и Wi-Fi TCP `:5000` в ответ на
+`CMD_DEVICE_QUERY`. Для проверки статистики Ommesh и MeshCoreTel после обновления
+репитера отправьте `send mqtt.status` и проверьте модель наблюдателя на подключённых сайтах.
+В бинарном ответе `MCEP_SUB_INFO` обе версии возвращают ID платы `1`.
+Для обновления обеих версий используется один образ `heltec-v4` на каждую роль.
+
 ### Обозначения перезагрузки
 - **Нет** — применяется сразу (либо в RAM / без перезагрузки).
 - **Вручную** — сохраняется во flash, вступает в силу после команды `reboot` или сброса питания.
